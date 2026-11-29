@@ -31,7 +31,9 @@ Container Registry (`ghcr.io/nodvard/deck`, for x86 machines and Raspberry Pi); 
 
 ## Good to know, whichever way you pick
 
-- **First start:** The image (just under 400 MB) is downloaded, then the container creates its database.
+- **First start:** The image is downloaded, then the container creates its database. Its size depends on the
+  architecture and version. The compressed download is smaller than the unpacked value shown by `docker images`,
+  where shared layers can also affect the displayed size.
   Interfaces such as Portainer or the container section of a NAS show it as "starting" during that time, or
   not yet as "healthy". Up to five minutes of this is normal. If it says "unhealthy" after that, the log
   tells you why.
@@ -472,8 +474,8 @@ sudo chmod 700 /DATA/AppData/nodvard-deck
 ### Raspberry Pi
 
 - A Raspberry Pi 4 or 5 with 4 GB RAM and a **64-bit system** (`uname -m` shows `aarch64`); the image is
-  available for `linux/arm64`. When idle, Nodvard Deck needs about 100 MB of memory; the image is just
-  under 400 MB. Docker with Docker Compose has to be installed.
+  available for `linux/arm64`. When idle, Nodvard Deck needs about 100 MB of memory.
+  Docker with Docker Compose has to be installed.
 - An SD card can die: do not keep backups only on the Pi ([first setup, section 6](FIRST-SETUP.md#6-back-up-the-dashboard-itself));
   a USB SSD lasts longer than an SD card.
 - If Portainer runs on the Pi, the two Portainer ways above work the same.

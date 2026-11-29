@@ -91,6 +91,7 @@ class FakePihole:
         self.blocking = {"blocking": "enabled", "timer": None}
         self.posted: list[dict] = []
         self.domains: dict[str, set[str]] = {"allow": set(), "deny": set()}
+        self.domain_error_status = 201
 
     def expire_all(self) -> None:
         self.sessions.clear()
@@ -131,7 +132,7 @@ class FakePihole:
                 body = _body(request)
                 self.posted.append({"list": kind, **body})
                 if body["domain"] in self.domains[kind]:
-                    return httpx.Response(201, json=_fixture("domains_duplicate.json"))
+                    return httpx.Response(self.domain_error_status, json=_fixture("domains_duplicate.json"))
                 self.domains[kind].add(body["domain"])
                 return httpx.Response(201, json=_fixture("domains_added.json"))
         return httpx.Response(404, text="Not found")
@@ -503,6 +504,55 @@ async def test_add_domain_posts_exactly_this_domain_and_reports_duplicates():
     assert errors == ["UNIQUE constraint failed: domainlist.domain, domainlist.type"]
     with pytest.raises(ValueError):
         await client.add_domain("regex", "x.example.com", comment="Test")
+
+
+@pytest.mark.asyncio
+async def test_add_domain_reads_duplicate_from_an_error_response():
+    fake = FakePihole()
+    client, _, _ = _pihole(fake)
+    await client.add_domain("deny", "werbung.example.com", comment="Test")
+    fake.domain_error_status = 400
+    assert await client.add_domain("deny", "werbung.example.com", comment="Test") == [
+        "UNIQUE constraint failed: domainlist.domain, domainlist.type"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 201])
+@pytest.mark.parametrize("content", [
+    b"<html>Fehler</html>", b"", b"null", b"[]", b"{}",
+    b'{"processed": null}', b'{"processed": {}}',
+    b'{"processed": {"success": [], "errors": []}}',
+    b'{"processed": {"success": "ok", "errors": []}}',
+    b'{"processed": {"success": [{"item": "andere.example.com"}], "errors": []}}',
+])
+async def test_add_domain_requires_confirmation_of_the_domain(status, content):
+    fake = FakePihole()
+
+    def handler(request):
+        if request.url.path == "/api/domains/deny/exact":
+            return httpx.Response(status, content=content)
+        return fake(request)
+
+    client, _, _ = _pihole(handler)
+    with pytest.raises(_client_mod().PiholeError, match="keine gültige Antwort"):
+        await client.add_domain("deny", "werbung.example.com", comment="Test")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [400, 429, 500])
+@pytest.mark.parametrize("content", [b"<html>Fehler</html>", b'{"error": {"message": "Fehler"}}'])
+async def test_add_domain_keeps_http_errors_without_processed_errors(status, content):
+    fake = FakePihole()
+
+    def handler(request):
+        if request.url.path == "/api/domains/deny/exact":
+            return httpx.Response(status, content=content)
+        return fake(request)
+
+    client, _, _ = _pihole(handler)
+    with pytest.raises(_client_mod().PiholeError, match=f"HTTP {status}"):
+        await client.add_domain("deny", "werbung.example.com", comment="Test")
 
 
 def test_parsers_tolerate_missing_and_odd_fields():

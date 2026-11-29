@@ -6,7 +6,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
-from docker_stack_fakes import EXT_DIR, docker_on, result  # noqa: F401 - Fixtures
+from docker_stack_fakes import EXT_DIR, docker_on as docker_on, result
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -139,18 +139,32 @@ async def test_unknown_action_and_dry_run():
 
 
 @pytest.mark.asyncio
-async def test_through_the_gate(client, docker_on):
+@pytest.mark.parametrize("image", ["nginx:1.27", "postgres:16", "redis:7"])
+async def test_through_the_gate(client, docker_on, db_session, image):
+    from sqlalchemy import select
+
+    from nodvard_deck.models import AuditEntry
+
     url = f"/api/v1/hosts/{docker_on.host}/actions/docker.image_pull"
-    for image in ("-a", "a" * 256):
-        bad = await client.post(url, json={"payload": {"image": image}, "reason": "Test"}, headers=docker_on.owner)
+    for bad_image in ("-a", "a" * 256):
+        bad = await client.post(url, json={"payload": {"image": bad_image}, "reason": "Test"}, headers=docker_on.owner)
         assert bad.status_code in (400, 422)
     other = f"/api/v1/hosts/{docker_on.other}/actions/docker.image_pull"
     assert (await client.post(other, json={"payload": {"image": "nginx"}, "reason": "Test"}, headers=docker_on.owner)).status_code in (400, 403, 404, 422)
     assert (await client.post(url, json={"payload": {"image": "nginx"}, "reason": "Test"}, headers=docker_on.viewer)).status_code == 403
-    proposed = await client.post(url, json={"payload": {"image": "nginx:1.27"}, "reason": "Test"}, headers=docker_on.owner)
+    proposed = await client.post(url, json={"payload": {"image": image}, "reason": "Test"}, headers=docker_on.owner)
     assert proposed.status_code == 202 and proposed.json()["status"] == "proposed"
+    assert proposed.json()["risk"] == "medium"
+    stored = (await client.get(f"/api/v1/actions/{proposed.json()['id']}", headers=docker_on.owner)).json()
+    assert stored["risk"] == "medium" and stored["payload"]["image"] == image
     assert docker_on.exec.argv_calls == []
     docker_on.exec.verb = result("docker.io/library/nginx:1.27\n")
     done = (await client.post(f"/api/v1/actions/{proposed.json()['id']}/approve", headers=docker_on.owner)).json()
-    assert done["status"] == "succeeded" and done["result"]["output"] == "Image „nginx:1.27“ geholt."
-    assert docker_on.exec.argv_calls[-1] == ["docker", "pull", "-q", "nginx:1.27"]
+    assert done["status"] == "succeeded" and done["result"]["output"] == f"Image „{image}“ geholt."
+    assert done["risk"] == "medium"
+    assert docker_on.exec.argv_calls == [["docker", "pull", "-q", image]]
+    audit = (await db_session.scalars(select(AuditEntry).where(
+        AuditEntry.action == "action.executed", AuditEntry.target_id == done["id"],
+    ))).one()
+    assert audit.outcome == "success" and audit.detail["action_type"] == "docker.image_pull"
+    assert audit.reason == stored["reason"]

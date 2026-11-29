@@ -16,6 +16,7 @@ from nodvard_sdk.types import Risk
 
 from . import commands
 from .capabilities import _json_pattern, is_own_container, parse_size
+from .docker_details import parse_system_df
 from .operate import still_full
 
 if TYPE_CHECKING:
@@ -44,6 +45,7 @@ class Snapshot:
     network_error: str | None = None
     containers: list[dict[str, Any]] = field(default_factory=list)
     """Alle Container des Servers mit Name und Stack, damit sich einer mit einem Netz verbinden lässt."""
+    image_size_bytes: int | None = None
 
 
 def _labels(text: str) -> dict[str, str]:
@@ -245,6 +247,7 @@ class DockerResources:
             raise ResourceProblem("Docker lieferte eine unlesbare Antwort (docker system df).") from exc
         if not isinstance(data, dict):
             raise ResourceProblem("Docker lieferte eine unlesbare Antwort (docker system df).")
+        image_size = await self._image_size(host)
         network_error = None
         networks: list[dict[str, Any]] = []
         try:
@@ -258,8 +261,17 @@ class DockerResources:
                 network_error = _first_line(listed.stderr) or f"docker network ls endete mit {listed.exit_code}."
         return Snapshot(
             parse_images(data, await self._image_names(host, data)), parse_volumes(data), networks, network_error,
-            parse_containers(data),
+            parse_containers(data), image_size,
         )
+
+    async def _image_size(self, host: Any) -> int | None:
+        try:
+            result = await self._ctx.exec.run(host, commands.system_df(), timeout_s=DF_TIMEOUT_S)
+        except Exception:  # noqa: BLE001
+            return None
+        if result.exit_code != 0:
+            return None
+        return next((row["size"] for row in parse_system_df(result.stdout) if row["type"] == "Images"), None)
 
     async def _image_names(self, host: Any, df: dict[str, Any]) -> dict[str, list[str]]:
         """Fragt nur nach, wenn `docker system df -v` ein Image ohne Repository nennt."""

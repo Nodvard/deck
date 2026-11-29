@@ -65,7 +65,7 @@ function styleRef(values, ref) {
 }
 
 // src/SocPage.tsx
-import { useCallback as useCallback8, useContext as useContext4, useEffect as useEffect11, useMemo as useMemo2, useRef as useRef4, useState as useState13 } from "react";
+import { useCallback as useCallback9, useContext as useContext4, useEffect as useEffect12, useMemo as useMemo2, useRef as useRef5, useState as useState14 } from "react";
 
 // ../../_shared/frontend/src/ui.tsx
 import { Fragment, jsx, jsxs } from "react/jsx-runtime";
@@ -217,12 +217,12 @@ function Notice({ text, kind = "error", onClose }) {
 }
 
 // ../../_shared/frontend/src/cardTable.ts
-var CARD_TABLE = "block w-full text-sm sm:table";
-var CARD_HEAD = "hidden sm:table-header-group";
-var CARD_BODY = "block sm:table-row-group sm:divide-y sm:divide-white/5";
-var CARD_ROW = "relative mb-3 flex flex-col rounded-lg border border-white/10 p-3 sm:static sm:mb-0 sm:table-row sm:rounded-none sm:border-0 sm:p-0";
-var CARD_CELL_PLAIN = "block empty:hidden sm:table-cell sm:empty:table-cell";
-var CARD_CELL = `${CARD_CELL_PLAIN} before:mb-0.5 before:block before:text-xs before:opacity-60 before:content-[attr(data-label)] sm:before:hidden`;
+var CARD_TABLE = "block w-full text-sm min-[900px]:table";
+var CARD_HEAD = "hidden min-[900px]:table-header-group";
+var CARD_BODY = "block min-[900px]:table-row-group min-[900px]:divide-y min-[900px]:divide-white/5";
+var CARD_ROW = "relative mb-3 flex flex-col rounded-lg border border-white/10 p-3 min-[900px]:static min-[900px]:mb-0 min-[900px]:table-row min-[900px]:rounded-none min-[900px]:border-0 min-[900px]:p-0";
+var CARD_CELL_PLAIN = "block empty:hidden min-[900px]:table-cell min-[900px]:empty:table-cell";
+var CARD_CELL = `${CARD_CELL_PLAIN} before:mb-0.5 before:block before:text-xs before:opacity-60 before:content-[attr(data-label)] min-[900px]:before:hidden`;
 
 // ../../_shared/frontend/src/lifecycle.ts
 import { useEffect, useRef } from "react";
@@ -2100,8 +2100,210 @@ function SecurityChecks({ canManage }) {
 }
 
 // src/UpdatesTab.tsx
-import { useCallback as useCallback7, useContext as useContext3, useEffect as useEffect9, useState as useState10 } from "react";
-import { Fragment as Fragment6, jsx as jsx11, jsxs as jsxs10 } from "react/jsx-runtime";
+import { useCallback as useCallback8, useContext as useContext3, useEffect as useEffect10, useState as useState11 } from "react";
+
+// src/GuestUpdates.tsx
+import { useCallback as useCallback7, useEffect as useEffect9, useRef as useRef4, useState as useState10 } from "react";
+
+// ../../_shared/frontend/src/loadError.tsx
+import { jsx as jsx11, jsxs as jsxs10 } from "react/jsx-runtime";
+var UNREADABLE_ANSWER_TEXT = "Die Antwort des Servers lie\xDF sich nicht lesen.";
+async function fetchJson(path, init) {
+  const res = await authedFetch(path, init);
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(errorFromBody(body, res.status));
+  }
+  try {
+    return await res.json();
+  } catch {
+    throw new Error(UNREADABLE_ANSWER_TEXT);
+  }
+}
+function errorMessage(err) {
+  return err instanceof Error ? err.message : String(err);
+}
+function LoadError({ what, error, onRetry, hint, compact = false }) {
+  if (compact) {
+    return /* @__PURE__ */ jsxs10("div", { role: "alert", "data-testid": "load-error", className: "text-sm", children: [
+      /* @__PURE__ */ jsxs10("p", { className: "text-red-300", children: [
+        what,
+        " lie\xDF sich gerade nicht laden: ",
+        error
+      ] }),
+      hint && /* @__PURE__ */ jsx11("p", { className: "text-xs text-white/50", children: hint }),
+      onRetry && /* @__PURE__ */ jsx11("button", { type: "button", onClick: onRetry, className: "mt-1 text-xs text-white/70 underline underline-offset-2 hover:text-white", children: "Erneut versuchen" })
+    ] });
+  }
+  return /* @__PURE__ */ jsxs10("div", { role: "alert", "data-testid": "load-error", className: "mb-4 flex flex-wrap items-center gap-3 rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm", children: [
+    /* @__PURE__ */ jsxs10("div", { className: "min-w-0 flex-1", children: [
+      /* @__PURE__ */ jsxs10("p", { className: "text-red-200", children: [
+        what,
+        " lie\xDF sich gerade nicht laden: ",
+        error
+      ] }),
+      hint && /* @__PURE__ */ jsx11("p", { className: "text-xs text-white/55", children: hint })
+    ] }),
+    onRetry && /* @__PURE__ */ jsx11(Button, { small: true, onClick: onRetry, children: "Erneut versuchen" })
+  ] });
+}
+
+// src/GuestUpdates.tsx
+import { jsx as jsx12, jsxs as jsxs11 } from "react/jsx-runtime";
+var RUN_STATUS = {
+  queued: { label: "wartet", tone: "info" },
+  snapshotting: { label: "Snapshot wird angelegt", tone: "info" },
+  starting: { label: "startet", tone: "info" },
+  updating: { label: "Updates laufen", tone: "info" },
+  checking: { label: "wird gepr\xFCft", tone: "info" },
+  stopping: { label: "f\xE4hrt herunter", tone: "info" },
+  ok: { label: "letztes Update fertig", tone: "good" },
+  error: { label: "letztes Update fehlgeschlagen", tone: "bad" },
+  rolled_back: { label: "zur\xFCckgesetzt", tone: "warn" }
+};
+var RUNNING = /* @__PURE__ */ new Set(["queued", "snapshotting", "starting", "updating", "checking", "stopping"]);
+var POLL_MS = 5e3;
+var POWER = {
+  running: { label: "l\xE4uft", tone: "good" },
+  stopped: { label: "ausgeschaltet", tone: "neutral" },
+  paused: { label: "pausiert", tone: "warn" },
+  unknown: { label: "unbekannt", tone: "warn" }
+};
+function firstPerGuest(runs, keep) {
+  const out = /* @__PURE__ */ new Map();
+  for (const run of runs) if (keep(run) && !out.has(run.host_id)) out.set(run.host_id, run);
+  return out;
+}
+function GuestUpdates() {
+  const signal = useUnmountSignal();
+  const [data, setData] = useState10(null);
+  const [runs, setRuns] = useState10([]);
+  const [error, setError] = useState10(null);
+  const [busy, setBusy] = useState10(null);
+  const [notice, setNotice] = useState10(null);
+  const loading = useRef4(false);
+  const load = useCallback7(async () => {
+    if (loading.current) return;
+    loading.current = true;
+    try {
+      const guests = await call(`${API}/guests`, { signal: signal() });
+      const any = Array.isArray(guests.guests) && guests.guests.length > 0;
+      const history = any ? await call(`${API}/guests/runs`, { signal: signal() }) : { runs: [] };
+      setData(guests);
+      setRuns(Array.isArray(history.runs) ? history.runs : []);
+      setError(null);
+    } catch (e) {
+      if (!signal().aborted) setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      loading.current = false;
+    }
+  }, [signal]);
+  useEffect9(() => {
+    void load();
+  }, [load]);
+  const active = runs.some((run) => RUNNING.has(run.status));
+  useEffect9(() => {
+    if (!active) return;
+    const timer = setInterval(() => void load(), POLL_MS);
+    return () => clearInterval(timer);
+  }, [active, load]);
+  async function act(g, path, body, risk, question, confirmLabel) {
+    if (busy) return;
+    if (!await deck().confirmDialog(question, { confirmLabel, danger: risk === "high" })) return;
+    setBusy(g.host_id);
+    setNotice({ kind: "info", text: `${g.name}: l\xE4uft, du kannst die Seite offen lassen oder weiterarbeiten.` });
+    try {
+      const result = await proposeAndApprove(path, body, risk, signal());
+      setNotice({ ...result, text: `${g.name}: ${result.text}` });
+    } catch (e) {
+      if (!signal().aborted) setNotice({ kind: "error", text: `${g.name}: ${e instanceof Error ? e.message : String(e)}` });
+    } finally {
+      setBusy(null);
+      void load();
+    }
+  }
+  const upgrade = (g) => act(
+    g,
+    `${API}/guests/${encodeURIComponent(g.host_id)}/upgrade`,
+    { mode: "all" },
+    "medium",
+    `\u201E${g.name}\u201C jetzt aktualisieren? Deck legt zuerst bei Proxmox einen Snapshot an und spielt danach die Updates ein. Schl\xE4gt etwas fehl, wird der Gast nicht von selbst zur\xFCckgesetzt.`,
+    "Mit Snapshot aktualisieren"
+  );
+  const rollback = (g, run) => act(
+    g,
+    `${API}/guests/runs/${encodeURIComponent(run.id)}/rollback`,
+    {},
+    "high",
+    `\u201E${g.name}\u201C auf den Stand vor dem Update zur\xFCcksetzen (Snapshot ${run.snapshot})? Alles, was seitdem im Gast gespeichert wurde, geht verloren. L\xE4uft Deck selbst in diesem Gast, wird sein eigener Stand mit zur\xFCckgesetzt.`,
+    "Zur\xFCcksetzen"
+  );
+  const discard = (g, run) => act(
+    g,
+    `${API}/guests/runs/${encodeURIComponent(run.id)}/discard`,
+    {},
+    "medium",
+    `Snapshot ${run.snapshot} von \u201E${g.name}\u201C l\xF6schen? Danach kann Deck den Gast nicht mehr auf den Stand vor dem fehlgeschlagenen Update zur\xFCcksetzen.`,
+    "Snapshot verwerfen"
+  );
+  if (error) {
+    return /* @__PURE__ */ jsx12(Card, { title: "Proxmox-G\xE4ste", className: "mt-5", children: /* @__PURE__ */ jsx12(LoadError, { compact: true, what: "Die Liste der Proxmox-G\xE4ste", error, onRetry: () => void load() }) });
+  }
+  if (!data || !Array.isArray(data.guests) || data.guests.length === 0) return null;
+  const { summary: s } = data;
+  const mayManage = deck().hasPermission("soc.manage");
+  const lastRun = firstPerGuest(runs, () => true);
+  const rollbackRun = firstPerGuest(runs, (run) => run.can_rollback);
+  const discardRun = firstPerGuest(runs, (run) => run.can_discard === true);
+  return /* @__PURE__ */ jsxs11(
+    Card,
+    {
+      title: "Proxmox-G\xE4ste",
+      description: `${s.guests} G\xE4ste, ${s.reachable} erreichbar, ${s.no_access} ohne Zugang. G\xE4ste mit direktem Zugang aktualisiert Deck mit einem Snapshot vorher.`,
+      className: "mt-5",
+      padded: false,
+      children: [
+        !data.available && /* @__PURE__ */ jsx12("p", { className: "px-5 py-3 text-sm text-amber-200", "data-testid": "guests-no-proxmox", children: "Das Modul Proxmox ist nicht aktiv. Deck kann den Zustand der G\xE4ste deshalb nicht lesen." }),
+        notice && /* @__PURE__ */ jsx12("div", { className: "px-5 pt-3", children: /* @__PURE__ */ jsx12(RunNotice, { notice, onClose: () => setNotice(null) }) }),
+        /* @__PURE__ */ jsx12("ul", { className: "divide-y divide-white/[0.05]", "data-testid": "guest-list", children: data.guests.map((g) => {
+          const power = POWER[g.power] ?? POWER.unknown;
+          const run = lastRun.get(g.host_id);
+          const back = rollbackRun.get(g.host_id);
+          const pending = discardRun.get(g.host_id);
+          const state = run ? RUN_STATUS[run.status] : void 0;
+          const canUpgrade = mayManage && g.way === "ssh" && g.power === "running" && g.updates !== 0 && !(run && RUNNING.has(run.status)) && !pending;
+          return /* @__PURE__ */ jsxs11("li", { className: "px-5 py-2.5 text-sm", "data-testid": `guest-${g.vmid}`, children: [
+            /* @__PURE__ */ jsxs11("div", { className: "flex flex-wrap items-center gap-2", children: [
+              /* @__PURE__ */ jsx12("span", { className: "font-medium", children: g.name }),
+              /* @__PURE__ */ jsxs11("span", { className: "text-xs text-white/40", children: [
+                g.kind === "lxc" ? "LXC" : "VM",
+                " ",
+                g.vmid,
+                g.node ? ` auf ${g.node}` : ""
+              ] }),
+              /* @__PURE__ */ jsx12(Badge, { tone: power.tone, children: power.label }),
+              /* @__PURE__ */ jsx12(Badge, { tone: g.way === "none" ? "warn" : "info", children: g.way_label }),
+              g.updates != null && /* @__PURE__ */ jsx12(Badge, { tone: g.updates ? "warn" : "good", children: g.updates ? `${g.updates} offen` : "aktuell" }),
+              g.updates_unchecked && /* @__PURE__ */ jsx12(Badge, { tone: "warn", children: "noch nicht gepr\xFCft" }),
+              g.selected && /* @__PURE__ */ jsx12(Badge, { tone: "good", children: "in der Vorauswahl" }),
+              state && /* @__PURE__ */ jsx12(Badge, { tone: state.tone, children: state.label }),
+              /* @__PURE__ */ jsxs11("span", { className: "ml-auto flex flex-wrap gap-2", children: [
+                canUpgrade && /* @__PURE__ */ jsx12(Button, { small: true, disabled: busy !== null, onClick: () => void upgrade(g), children: "Mit Snapshot aktualisieren" }),
+                mayManage && back && !(run && RUNNING.has(run.status)) && /* @__PURE__ */ jsx12(Button, { small: true, variant: "danger", disabled: busy !== null, onClick: () => void rollback(g, back), children: "Zur\xFCcksetzen" }),
+                mayManage && pending && !(run && RUNNING.has(run.status)) && /* @__PURE__ */ jsx12(Button, { small: true, disabled: busy !== null, onClick: () => void discard(g, pending), children: "Snapshot verwerfen" })
+              ] })
+            ] }),
+            g.note && /* @__PURE__ */ jsx12("p", { className: "mt-1 break-words text-xs text-white/55", children: g.note }),
+            run?.summary && /* @__PURE__ */ jsx12("p", { className: "mt-1 break-words text-xs text-white/55", "data-testid": `guest-run-${g.vmid}`, children: run.summary })
+          ] }, g.host_id);
+        }) })
+      ]
+    }
+  );
+}
+
+// src/UpdatesTab.tsx
+import { Fragment as Fragment6, jsx as jsx13, jsxs as jsxs12 } from "react/jsx-runtime";
 var ACTIONS_PATH = "/actions";
 var SINGLE_APPROVAL_RISKS = ["high", "critical"];
 var reasonText = (r) => (r ?? "").replace(/\.$/, "");
@@ -2214,7 +2416,7 @@ function notIncludedNote(st, fullUpgrade = false) {
   if (!parts.length) return "";
   return ` Nicht dabei: ${parts.join("; ")}.`;
 }
-var RUN_STATUS = {
+var RUN_STATUS2 = {
   running: { label: "l\xE4uft", tone: "info" },
   ok: { label: "erfolgreich", tone: "good" },
   error: { label: "Fehler", tone: "bad" }
@@ -2249,21 +2451,21 @@ function hostState(h) {
 }
 function UpdatesTab({ canManage }) {
   const unmountSignal = useUnmountSignal();
-  const [data, setData] = useState10(null);
-  const [error, setError] = useState10(null);
-  const [notice, setNotice] = useState10(null);
+  const [data, setData] = useState11(null);
+  const [error, setError] = useState11(null);
+  const [notice, setNotice] = useState11(null);
   const page = usePageActions();
   const { keys: { busy: acting }, signal: pageSignal } = page;
-  const [open, setOpen] = useState10(null);
-  const [noteOpen, setNoteOpen] = useState10(null);
-  const [openRun, setOpenRun] = useState10(null);
-  const [pending, setPending] = useState10({});
-  const [proposing, setProposing] = useState10(null);
-  const [proposed, setProposed] = useState10(null);
+  const [open, setOpen] = useState11(null);
+  const [noteOpen, setNoteOpen] = useState11(null);
+  const [openRun, setOpenRun] = useState11(null);
+  const [pending, setPending] = useState11({});
+  const [proposing, setProposing] = useState11(null);
+  const [proposed, setProposed] = useState11(null);
   const onlyHost = useContext3(HostFilter);
-  const [follows, setFollows] = useState10(readFollows);
-  const [unreachable, setUnreachable] = useState10(0);
-  const load = useCallback7(() => {
+  const [follows, setFollows] = useState11(readFollows);
+  const [unreachable, setUnreachable] = useState11(0);
+  const load = useCallback8(() => {
     call(`${API}/updates`).then((d) => {
       setData(d);
       setError(null);
@@ -2273,23 +2475,23 @@ function UpdatesTab({ canManage }) {
       else setError(err instanceof Error ? err.message : String(err));
     });
   }, []);
-  useEffect9(() => {
+  useEffect10(() => {
     load();
   }, [load]);
   useReloadWhenSettled(acting, load);
-  useEffect9(() => {
+  useEffect10(() => {
     if (!unreachable) return;
     const t = setTimeout(load, RETRY_MS);
     return () => clearTimeout(t);
   }, [unreachable, load]);
-  useEffect9(() => writeFollows(follows), [follows]);
+  useEffect10(() => writeFollows(follows), [follows]);
   const busy = Object.keys(pending).length > 0 || Object.keys(follows).length > 0 || !!data?.hosts.some((h) => h.checking || h.busy);
-  useEffect9(() => {
+  useEffect10(() => {
     if (!busy) return;
     const t = setInterval(load, 4e3);
     return () => clearInterval(t);
   }, [busy, load]);
-  useEffect9(() => {
+  useEffect10(() => {
     if (!data) return;
     const now = Date.now();
     const done = [];
@@ -2420,22 +2622,22 @@ function UpdatesTab({ canManage }) {
   }
   const hosts = useForHost(data?.hosts ?? []);
   const runs = useForHost(data?.runs ?? []);
-  const offline = unreachable > 0 && /* @__PURE__ */ jsx11("div", { "data-testid": "updates-offline", children: /* @__PURE__ */ jsx11(Notice, { text: "Nodvard Deck ist gerade nicht erreichbar, zum Beispiel weil es nach einem Update neu startet. Die Seite versucht es in ein paar Sekunden selbst wieder." }) });
-  if (error) return /* @__PURE__ */ jsx11(Notice, { text: `Fehler: ${error}` });
-  if (!data) return offline || /* @__PURE__ */ jsx11("p", { className: "text-sm text-white/50", children: "Lade \u2026" });
+  const offline = unreachable > 0 && /* @__PURE__ */ jsx13("div", { "data-testid": "updates-offline", children: /* @__PURE__ */ jsx13(Notice, { text: "Nodvard Deck ist gerade nicht erreichbar, zum Beispiel weil es nach einem Update neu startet. Die Seite versucht es in ein paar Sekunden selbst wieder." }) });
+  if (error) return /* @__PURE__ */ jsx13(Notice, { text: `Fehler: ${error}` });
+  if (!data) return offline || /* @__PURE__ */ jsx13("p", { className: "text-sm text-white/50", children: "Lade \u2026" });
   const { summary: sm, config: c } = data;
   const unsupported = data.hosts.filter((h) => h.status?.unsupported).length;
   const errors = data.hosts.filter((h) => h.status?.error && !h.status.unsupported).length;
   const unknownHint = errors ? `Update-Stand f\xFCr ${count(errors, "Server", "Server")} unbekannt. Erst die Pr\xFCfung wiederholen.` : "";
   if (hosts.length === 0) {
-    return /* @__PURE__ */ jsx11(EmptyState, { icon: "package", title: "Keine Server", text: "Sobald Linux-Server mit SSH-Zugang angelegt sind, zeigt die Update-Zentrale hier ihre anstehenden Updates.", action: /* @__PURE__ */ jsx11(ServerSetupLink, { className: "text-sm" }) });
+    return /* @__PURE__ */ jsx13(EmptyState, { icon: "package", title: "Keine Server", text: "Sobald Linux-Server mit SSH-Zugang angelegt sind, zeigt die Update-Zentrale hier ihre anstehenden Updates.", action: /* @__PURE__ */ jsx13(ServerSetupLink, { className: "text-sm" }) });
   }
-  return /* @__PURE__ */ jsxs10(Fragment6, { children: [
+  return /* @__PURE__ */ jsxs12(Fragment6, { children: [
     offline,
-    page.notices && /* @__PURE__ */ jsx11(RunNotices, { notices: page.notices, onClose: (key) => page.report(key, null) }),
-    notice && /* @__PURE__ */ jsx11(RunNotice, { notice, onClose: () => setNotice(null) }),
-    /* @__PURE__ */ jsxs10("div", { className: "mb-4 grid grid-cols-2 gap-3 lg:grid-cols-4", children: [
-      /* @__PURE__ */ jsx11(
+    page.notices && /* @__PURE__ */ jsx13(RunNotices, { notices: page.notices, onClose: (key) => page.report(key, null) }),
+    notice && /* @__PURE__ */ jsx13(RunNotice, { notice, onClose: () => setNotice(null) }),
+    /* @__PURE__ */ jsxs12("div", { className: "mb-4 grid grid-cols-2 gap-3 lg:grid-cols-4", children: [
+      /* @__PURE__ */ jsx13(
         Stat,
         {
           label: "Server aktuell",
@@ -2447,7 +2649,7 @@ function UpdatesTab({ canManage }) {
           ].filter(Boolean).join(" \xB7 ") || void 0
         }
       ),
-      /* @__PURE__ */ jsx11(
+      /* @__PURE__ */ jsx13(
         Stat,
         {
           label: "Offene Updates",
@@ -2456,7 +2658,7 @@ function UpdatesTab({ canManage }) {
           hint: [leftOutHint(sm.packages, sm.installable, sm.not_installable), unknownHint].filter(Boolean).join(" ") || void 0
         }
       ),
-      /* @__PURE__ */ jsx11(
+      /* @__PURE__ */ jsx13(
         Stat,
         {
           label: "Sicherheitsupdates",
@@ -2465,28 +2667,28 @@ function UpdatesTab({ canManage }) {
           hint: [leftOutHint(sm.security, sm.installable_security, sm.not_installable_security), unknownHint].filter(Boolean).join(" ") || void 0
         }
       ),
-      /* @__PURE__ */ jsx11(Stat, { label: "Neustart n\xF6tig", value: errors && !sm.reboot ? "unbekannt" : sm.reboot, tone: sm.reboot ? "warn" : void 0, hint: errors ? `${count(errors, "Pr\xFCfung", "Pr\xFCfungen")} fehlgeschlagen` : void 0 })
+      /* @__PURE__ */ jsx13(Stat, { label: "Neustart n\xF6tig", value: errors && !sm.reboot ? "unbekannt" : sm.reboot, tone: sm.reboot ? "warn" : void 0, hint: errors ? `${count(errors, "Pr\xFCfung", "Pr\xFCfungen")} fehlgeschlagen` : void 0 })
     ] }),
-    /* @__PURE__ */ jsxs10("div", { className: "mb-4 flex flex-wrap items-center gap-2", children: [
-      /* @__PURE__ */ jsxs10(Badge, { tone: c.check_enabled ? "info" : "neutral", children: [
-        /* @__PURE__ */ jsx11(Icon, { name: "clock", size: 11 }),
+    /* @__PURE__ */ jsxs12("div", { className: "mb-4 flex flex-wrap items-center gap-2", children: [
+      /* @__PURE__ */ jsxs12(Badge, { tone: c.check_enabled ? "info" : "neutral", children: [
+        /* @__PURE__ */ jsx13(Icon, { name: "clock", size: 11 }),
         " Pr\xFCfung: ",
         c.check_enabled ? describeSchedule(c.check_cron, "aus") : "aus"
       ] }),
-      /* @__PURE__ */ jsxs10(Badge, { tone: c.auto_enabled ? "good" : "neutral", children: [
+      /* @__PURE__ */ jsxs12(Badge, { tone: c.auto_enabled ? "good" : "neutral", children: [
         "Automatisch einspielen: ",
         c.auto_enabled ? `${c.auto_mode === "all" ? "alle Updates" : "Sicherheitsupdates"} \xB7 ${describeSchedule(c.auto_cron, "aus")}${c.auto_tag ? ` \xB7 nur \u201E${c.auto_tag}\u201C` : ""}` : "aus"
       ] }),
-      c.auto_enabled && /* @__PURE__ */ jsxs10(Badge, { tone: c.auto_reboot ? "warn" : "neutral", children: [
+      c.auto_enabled && /* @__PURE__ */ jsxs12(Badge, { tone: c.auto_reboot ? "warn" : "neutral", children: [
         "Neustart danach: ",
         c.auto_reboot ? "automatisch" : "nein",
         c.auto_reboot && c.auto_reboot_skip?.length ? `, au\xDFer ${c.auto_reboot_skip.join(", ")}` : ""
       ] }),
-      /* @__PURE__ */ jsx11("span", { className: "flex-1" }),
+      /* @__PURE__ */ jsx13("span", { className: "flex-1" }),
       canManage && !onlyHost && ["security", "all"].map((mode) => {
         const n = proposable(mode).length;
         if (n === 0) return null;
-        return /* @__PURE__ */ jsx11(
+        return /* @__PURE__ */ jsx13(
           Button,
           {
             variant: mode === "security" ? "primary" : "secondary",
@@ -2498,14 +2700,14 @@ function UpdatesTab({ canManage }) {
           mode
         );
       }),
-      canManage && /* @__PURE__ */ jsxs10(Button, { onClick: () => void checkAll(), children: [
-        /* @__PURE__ */ jsx11(Icon, { name: "refresh", size: 14 }),
+      canManage && /* @__PURE__ */ jsxs12(Button, { onClick: () => void checkAll(), children: [
+        /* @__PURE__ */ jsx13(Icon, { name: "refresh", size: 14 }),
         " Alle jetzt pr\xFCfen"
       ] })
     ] }),
-    /* @__PURE__ */ jsx11("p", { className: "-mt-2 mb-4 text-xs text-white/50", "data-testid": "auto-explain", children: "Updates automatisch einspielen geht auf zwei Wegen: Nodvard Deck spielt sie nach seinem Zeitplan ein (\u201EUpdates automatisch einspielen\u201C in den Einstellungen von Nodvard Shield), oder ein Debian- oder Ubuntu-Server spielt Sicherheitsupdates jeden Tag selbst ein (unattended-upgrades). Einer der beiden Wege reicht." }),
-    proposed && /* @__PURE__ */ jsx11(ProposedSummary, { result: proposed, onClose: () => setProposed(null) }),
-    /* @__PURE__ */ jsx11("div", { className: "space-y-3", "data-testid": "update-hosts", children: hosts.map((h) => {
+    /* @__PURE__ */ jsx13("p", { className: "-mt-2 mb-4 text-xs text-white/50", "data-testid": "auto-explain", children: "Updates automatisch einspielen geht auf zwei Wegen: Nodvard Deck spielt sie nach seinem Zeitplan ein (\u201EUpdates automatisch einspielen\u201C in den Einstellungen von Nodvard Shield), oder ein Debian- oder Ubuntu-Server spielt Sicherheitsupdates jeden Tag selbst ein (unattended-upgrades). Einer der beiden Wege reicht." }),
+    proposed && /* @__PURE__ */ jsx13(ProposedSummary, { result: proposed, onClose: () => setProposed(null) }),
+    /* @__PURE__ */ jsx13("div", { className: "space-y-3", "data-testid": "update-hosts", children: hosts.map((h) => {
       const st = h.status;
       const readable = !!st && !st.error && !st.unsupported;
       const state = hostState(h);
@@ -2515,15 +2717,15 @@ function UpdatesTab({ canManage }) {
       const isOpen = open === h.host_id;
       const notes = updateNotes(st, h.full_upgrade);
       const openNote = notes.find((n) => `${h.host_id}:${n.key}` === noteOpen);
-      return /* @__PURE__ */ jsxs10("div", { className: "panel px-4 py-3", "data-testid": `updates-${h.host_id}`, children: [
-        /* @__PURE__ */ jsxs10("div", { className: "flex flex-wrap items-center gap-3", children: [
-          /* @__PURE__ */ jsxs10("div", { className: "min-w-0 flex-[1_1_14rem]", children: [
-            /* @__PURE__ */ jsxs10("p", { className: "flex flex-wrap items-center gap-2 text-sm font-medium", children: [
+      return /* @__PURE__ */ jsxs12("div", { className: "panel px-4 py-3", "data-testid": `updates-${h.host_id}`, children: [
+        /* @__PURE__ */ jsxs12("div", { className: "flex flex-wrap items-center gap-3", children: [
+          /* @__PURE__ */ jsxs12("div", { className: "min-w-0 flex-[1_1_14rem]", children: [
+            /* @__PURE__ */ jsxs12("p", { className: "flex flex-wrap items-center gap-2 text-sm font-medium", children: [
               h.host_name,
-              /* @__PURE__ */ jsx11(Badge, { tone: state.tone, children: state.label }),
+              /* @__PURE__ */ jsx13(Badge, { tone: state.tone, children: state.label }),
               !h.busy && !h.checking && notes.map((n) => {
                 const id = `${h.host_id}:${n.key}`;
-                return /* @__PURE__ */ jsx11(
+                return /* @__PURE__ */ jsx13(
                   "button",
                   {
                     type: "button",
@@ -2536,103 +2738,122 @@ function UpdatesTab({ canManage }) {
                   n.key
                 );
               }),
-              needsReboot && !h.busy && /* @__PURE__ */ jsx11(Badge, { tone: "warn", children: "Neustart n\xF6tig" }),
-              st?.unattended === true && /* @__PURE__ */ jsx11(Badge, { tone: "good", children: "Auto-Sicherheitsupdates an" })
+              needsReboot && !h.busy && /* @__PURE__ */ jsx13(Badge, { tone: "warn", children: "Neustart n\xF6tig" }),
+              st?.unattended === true && /* @__PURE__ */ jsx13(Badge, { tone: "good", children: "Auto-Sicherheitsupdates an" })
             ] }),
-            /* @__PURE__ */ jsxs10("p", { className: "mt-0.5 text-xs text-white/45", children: [
+            /* @__PURE__ */ jsxs12("p", { className: "mt-0.5 text-xs text-white/45", children: [
               st?.manager ? `${st.manager} \xB7 Kernel ${st.kernel ?? "?"} \xB7 l\xE4uft seit ${uptime(st.uptime_s)} \xB7 ` : "",
               st?.checked_at ? `gepr\xFCft ${ago(st.checked_at)}` : "noch nie erfolgreich gepr\xFCft",
               st?.error && !st.unsupported && st.attempted_at ? ` \xB7 letzter Versuch ${ago(st.attempted_at)} fehlgeschlagen` : ""
             ] }),
-            h.check_overdue && /* @__PURE__ */ jsx11("p", { className: "mt-1 text-xs text-amber-300", "data-testid": `updates-overdue-${h.host_id}`, children: "Die geplante Pr\xFCfung ist hier ausgeblieben (das Dashboard lief zur Pr\xFCfzeit nicht). Der Stand kann veraltet sein \u2013 \u201EPr\xFCfen\u201C holt ihn nach." }),
-            st?.error && /* @__PURE__ */ jsx11("p", { className: `mt-1 text-xs ${st.unsupported ? "text-white/50" : "text-amber-300"}`, children: st.error }),
-            st?.error && !st.unsupported && st.checked_at && /* @__PURE__ */ jsx11("p", { className: "mt-1 text-xs text-amber-300", children: "Der angezeigte Stand stammt aus der letzten erfolgreichen Pr\xFCfung und kann veraltet sein." }),
-            st?.refresh_error && /* @__PURE__ */ jsx11("p", { className: "mt-1 text-xs text-amber-300/80", children: st.refresh_error }),
-            openNote && /* @__PURE__ */ jsx11("p", { className: "mt-1 text-xs text-white/50", children: openNote.hint }),
-            needsReboot && st.reboot_reasons.length > 0 && /* @__PURE__ */ jsxs10("p", { className: "mt-1 text-xs text-white/50", children: [
+            h.check_overdue && /* @__PURE__ */ jsx13("p", { className: "mt-1 text-xs text-amber-300", "data-testid": `updates-overdue-${h.host_id}`, children: "Die geplante Pr\xFCfung ist hier ausgeblieben (das Dashboard lief zur Pr\xFCfzeit nicht). Der Stand kann veraltet sein \u2013 \u201EPr\xFCfen\u201C holt ihn nach." }),
+            st?.error && /* @__PURE__ */ jsx13("p", { className: `mt-1 text-xs ${st.unsupported ? "text-white/50" : "text-amber-300"}`, children: st.error }),
+            st?.error && !st.unsupported && st.checked_at && /* @__PURE__ */ jsx13("p", { className: "mt-1 text-xs text-amber-300", children: "Der angezeigte Stand stammt aus der letzten erfolgreichen Pr\xFCfung und kann veraltet sein." }),
+            st?.refresh_error && /* @__PURE__ */ jsx13("p", { className: "mt-1 text-xs text-amber-300/80", children: st.refresh_error }),
+            openNote && /* @__PURE__ */ jsx13("p", { className: "mt-1 text-xs text-white/50", children: openNote.hint }),
+            needsReboot && st.reboot_reasons.length > 0 && /* @__PURE__ */ jsxs12("p", { className: "mt-1 text-xs text-white/50", children: [
               "Grund: ",
               st.reboot_reasons.slice(0, 3).join(", ")
             ] }),
-            rebootSince && !h.busy && /* @__PURE__ */ jsxs10("p", { className: "mt-1 text-xs text-sky-300", children: [
+            rebootSince && !h.busy && /* @__PURE__ */ jsxs12("p", { className: "mt-1 text-xs text-sky-300", children: [
               "Neustart ausgel\xF6st (",
               clock2(rebootSince),
               ") \u2013 die n\xE4chste Pr\xFCfung zeigt den neuen Stand."
             ] }),
-            h.last_run && /* @__PURE__ */ jsxs10("p", { className: "mt-1 text-xs text-white/45", children: [
+            h.last_run && /* @__PURE__ */ jsxs12("p", { className: "mt-1 text-xs text-white/45", children: [
               "Zuletzt: ",
               h.last_run.mode_label,
               " ",
               when(h.last_run.started_at),
               " \u2013",
               " ",
-              /* @__PURE__ */ jsx11("span", { className: h.last_run.status === "error" ? "text-red-300" : "", children: h.last_run.summary ?? RUN_STATUS[h.last_run.status]?.label })
+              /* @__PURE__ */ jsx13("span", { className: h.last_run.status === "error" ? "text-red-300" : "", children: h.last_run.summary ?? RUN_STATUS2[h.last_run.status]?.label })
             ] })
           ] }),
-          canManage && /* @__PURE__ */ jsxs10("div", { className: "flex flex-wrap gap-1", children: [
-            readable && securityRunnable(st) > 0 && /* @__PURE__ */ jsx11(Button, { small: true, variant: "primary", disabled: !!running, onClick: () => void apply(h, "security"), children: "Sicherheitsupdates einspielen" }),
-            readable && installable(st, h.full_upgrade) > 0 && /* @__PURE__ */ jsx11(Button, { small: true, variant: installableSecurity(st) ? "secondary" : "primary", disabled: !!running, onClick: () => void apply(h, "all"), children: "Alle einspielen" }),
-            needsReboot && /* @__PURE__ */ jsx11(Button, { small: true, variant: "danger", disabled: !!running, onClick: () => void apply(h, "reboot"), children: "Neu starten" }),
-            /* @__PURE__ */ jsxs10(Button, { small: true, variant: "ghost", disabled: h.checking || !!running, onClick: () => void checkAll([h.host_id]), ariaLabel: `${h.host_name} pr\xFCfen`, children: [
-              /* @__PURE__ */ jsx11(Icon, { name: "refresh", size: 12 }),
+          canManage && /* @__PURE__ */ jsxs12("div", { className: "flex flex-wrap gap-1", children: [
+            readable && securityRunnable(st) > 0 && /* @__PURE__ */ jsx13(Button, { small: true, variant: "primary", disabled: !!running, onClick: () => void apply(h, "security"), children: "Sicherheitsupdates einspielen" }),
+            readable && installable(st, h.full_upgrade) > 0 && /* @__PURE__ */ jsx13(Button, { small: true, variant: installableSecurity(st) ? "secondary" : "primary", disabled: !!running, onClick: () => void apply(h, "all"), children: "Alle einspielen" }),
+            needsReboot && /* @__PURE__ */ jsx13(Button, { small: true, variant: "danger", disabled: !!running, onClick: () => void apply(h, "reboot"), children: "Neu starten" }),
+            /* @__PURE__ */ jsxs12(Button, { small: true, variant: "ghost", disabled: h.checking || !!running, onClick: () => void checkAll([h.host_id]), ariaLabel: `${h.host_name} pr\xFCfen`, children: [
+              /* @__PURE__ */ jsx13(Icon, { name: "refresh", size: 12 }),
               " Pr\xFCfen"
             ] })
           ] })
         ] }),
-        st && st.count > 0 && /* @__PURE__ */ jsxs10("button", { type: "button", onClick: () => setOpen(isOpen ? null : h.host_id), className: "mt-2 flex items-center gap-1 text-xs text-white/55 hover:text-white", children: [
-          /* @__PURE__ */ jsx11(Icon, { name: isOpen ? "chevron-down" : "chevron-right", size: 12 }),
+        st && st.count > 0 && /* @__PURE__ */ jsxs12("button", { type: "button", onClick: () => setOpen(isOpen ? null : h.host_id), className: "mt-2 flex items-center gap-1 text-xs text-white/55 hover:text-white", children: [
+          /* @__PURE__ */ jsx13(Icon, { name: isOpen ? "chevron-down" : "chevron-right", size: 12 }),
           " ",
           st.count,
           " Paket",
           st.count === 1 ? "" : "e",
           " anzeigen"
         ] }),
-        isOpen && st && /* @__PURE__ */ jsx11("div", { className: "mt-2 max-h-80 overflow-y-auto rounded-lg border border-white/[0.06] p-2 sm:p-0", children: /* @__PURE__ */ jsxs10("table", { role: "table", className: `${CARD_TABLE} text-left text-left text-xs`, children: [
-          /* @__PURE__ */ jsx11("thead", { role: "rowgroup", className: `${CARD_HEAD} sm:sticky sm:top-0 bg-[var(--color-surface-head)] text-white/45`, children: /* @__PURE__ */ jsxs10("tr", { children: [
-            /* @__PURE__ */ jsx11("th", { className: "px-3 py-1.5 font-medium", children: "Paket" }),
-            /* @__PURE__ */ jsx11("th", { className: "px-3 py-1.5 font-medium", children: "installiert" }),
-            /* @__PURE__ */ jsx11("th", { className: "px-3 py-1.5 font-medium", children: "neu" }),
-            /* @__PURE__ */ jsx11("th", { className: "px-3 py-1.5" })
+        isOpen && st && /* @__PURE__ */ jsx13("div", { className: "mt-2 max-h-80 overflow-y-auto rounded-lg border border-white/[0.06] p-2 sm:p-0", children: /* @__PURE__ */ jsxs12("table", { role: "table", className: `${CARD_TABLE} text-left text-left text-xs`, children: [
+          /* @__PURE__ */ jsx13("thead", { role: "rowgroup", className: `${CARD_HEAD} sm:sticky sm:top-0 bg-[var(--color-surface-head)] text-white/45`, children: /* @__PURE__ */ jsxs12("tr", { children: [
+            /* @__PURE__ */ jsx13("th", { className: "px-3 py-1.5 font-medium", children: "Paket" }),
+            /* @__PURE__ */ jsx13("th", { className: "px-3 py-1.5 font-medium", children: "installiert" }),
+            /* @__PURE__ */ jsx13("th", { className: "px-3 py-1.5 font-medium", children: "neu" }),
+            /* @__PURE__ */ jsx13("th", { className: "px-3 py-1.5" })
           ] }) }),
-          /* @__PURE__ */ jsx11("tbody", { role: "rowgroup", className: CARD_BODY, children: st.packages.map((p) => /* @__PURE__ */ jsxs10("tr", { role: "row", className: CARD_ROW, children: [
-            /* @__PURE__ */ jsx11("td", { role: "cell", className: `${CARD_CELL_PLAIN} min-w-0 [overflow-wrap:anywhere] sm:px-3 sm:py-1.5 font-mono`, children: p.name }),
-            /* @__PURE__ */ jsx11("td", { "data-label": "installiert", role: "cell", className: `${CARD_CELL} min-w-0 [overflow-wrap:anywhere] sm:px-3 sm:py-1.5 font-mono text-white/50`, children: p.current_version ?? "\u2013" }),
-            /* @__PURE__ */ jsx11("td", { "data-label": "neu", role: "cell", className: `${CARD_CELL} min-w-0 [overflow-wrap:anywhere] sm:px-3 sm:py-1.5 font-mono`, children: p.new_version }),
-            /* @__PURE__ */ jsxs10("td", { role: "cell", className: `${CARD_CELL_PLAIN} min-w-0 [overflow-wrap:anywhere] sm:px-3 sm:py-1.5 sm:text-right`, children: [
-              p.security && /* @__PURE__ */ jsx11(Badge, { tone: "bad", children: "Sicherheit" }),
-              p.phased && /* @__PURE__ */ jsx11("span", { title: PHASING_HINT, children: /* @__PURE__ */ jsx11(Badge, { children: "verz\xF6gert" }) }),
-              p.kept_back && !h.full_upgrade && /* @__PURE__ */ jsx11("span", { title: KEPT_BACK_HINT, children: /* @__PURE__ */ jsx11(Badge, { children: "zur\xFCckgehalten" }) }),
-              p.held && /* @__PURE__ */ jsx11("span", { title: HELD_HINT, children: /* @__PURE__ */ jsx11(Badge, { children: "gesperrt" }) })
+          /* @__PURE__ */ jsx13("tbody", { role: "rowgroup", className: CARD_BODY, children: st.packages.map((p) => /* @__PURE__ */ jsxs12("tr", { role: "row", className: CARD_ROW, children: [
+            /* @__PURE__ */ jsx13("td", { role: "cell", className: `${CARD_CELL_PLAIN} min-w-0 [overflow-wrap:anywhere] sm:px-3 sm:py-1.5 font-mono`, children: p.name }),
+            /* @__PURE__ */ jsx13("td", { "data-label": "installiert", role: "cell", className: `${CARD_CELL} min-w-0 [overflow-wrap:anywhere] sm:px-3 sm:py-1.5 font-mono text-white/50`, children: p.current_version ?? "\u2013" }),
+            /* @__PURE__ */ jsx13("td", { "data-label": "neu", role: "cell", className: `${CARD_CELL} min-w-0 [overflow-wrap:anywhere] sm:px-3 sm:py-1.5 font-mono`, children: p.new_version }),
+            /* @__PURE__ */ jsxs12("td", { role: "cell", className: `${CARD_CELL_PLAIN} min-w-0 [overflow-wrap:anywhere] sm:px-3 sm:py-1.5 sm:text-right`, children: [
+              p.security && /* @__PURE__ */ jsx13(Badge, { tone: "bad", children: "Sicherheit" }),
+              p.phased && /* @__PURE__ */ jsx13("span", { title: PHASING_HINT, children: /* @__PURE__ */ jsx13(Badge, { children: "verz\xF6gert" }) }),
+              p.kept_back && !h.full_upgrade && /* @__PURE__ */ jsx13("span", { title: KEPT_BACK_HINT, children: /* @__PURE__ */ jsx13(Badge, { children: "zur\xFCckgehalten" }) }),
+              p.held && /* @__PURE__ */ jsx13("span", { title: HELD_HINT, children: /* @__PURE__ */ jsx13(Badge, { children: "gesperrt" }) })
             ] })
           ] }, p.name)) })
         ] }) }),
-        canManage && readable && st.manager === "apt" && /* @__PURE__ */ jsxs10("p", { className: "mt-2 flex flex-wrap items-center gap-2 text-xs text-white/50", children: [
-          st.unattended === false && !(c.auto_enabled && !c.auto_tag) && /* @__PURE__ */ jsxs10(Fragment6, { children: [
+        canManage && readable && st.manager === "apt" && /* @__PURE__ */ jsxs12("p", { className: "mt-2 flex flex-wrap items-center gap-2 text-xs text-white/50", children: [
+          st.unattended === false && !(c.auto_enabled && !c.auto_tag) && /* @__PURE__ */ jsxs12(Fragment6, { children: [
             "Tipp: Der Server kann Sicherheitsupdates auch jeden Tag selbst einspielen.",
-            /* @__PURE__ */ jsx11("button", { type: "button", disabled: acting.has(unattendedKey(h.host_id)), onClick: () => void installUnattended(h), className: "text-[var(--color-accent)] hover:underline disabled:opacity-50 disabled:no-underline", children: acting.has(unattendedKey(h.host_id)) ? "Richte ein \u2026" : "Einrichten" }),
-            /* @__PURE__ */ jsx11("span", { className: "text-white/25", children: "\xB7" })
+            /* @__PURE__ */ jsx13("button", { type: "button", disabled: acting.has(unattendedKey(h.host_id)), onClick: () => void installUnattended(h), className: "text-[var(--color-accent)] hover:underline disabled:opacity-50 disabled:no-underline", children: acting.has(unattendedKey(h.host_id)) ? "Richte ein \u2026" : "Einrichten" }),
+            /* @__PURE__ */ jsx13("span", { className: "text-white/25", children: "\xB7" })
           ] }),
-          /* @__PURE__ */ jsx11("button", { type: "button", onClick: () => void apply(h, "cleanup"), className: "text-white/60 hover:text-white hover:underline", children: "Aufr\xE4umen" })
+          /* @__PURE__ */ jsx13("button", { type: "button", onClick: () => void apply(h, "cleanup"), className: "text-white/60 hover:text-white hover:underline", children: "Aufr\xE4umen" })
         ] })
       ] }, h.host_id);
     }) }),
-    /* @__PURE__ */ jsx11(Card, { title: "Verlauf", description: "Eingespielte Updates, Aufr\xE4umen und Neustarts \u2013 manuell und automatisch.", className: "mt-5", padded: false, children: /* @__PURE__ */ jsxs10("ul", { className: "divide-y divide-white/[0.05]", "data-testid": "update-runs", children: [
-      runs.length === 0 && /* @__PURE__ */ jsx11("li", { className: "px-5 py-6 text-sm text-white/50", children: "Noch nichts eingespielt." }),
+    /* @__PURE__ */ jsx13(Card, { title: "Verlauf", description: "Eingespielte Updates, Aufr\xE4umen und Neustarts \u2013 manuell und automatisch.", className: "mt-5", padded: false, children: /* @__PURE__ */ jsxs12("ul", { className: "divide-y divide-white/[0.05]", "data-testid": "update-runs", children: [
+      runs.length === 0 && /* @__PURE__ */ jsx13("li", { className: "px-5 py-6 text-sm text-white/50", children: "Noch nichts eingespielt." }),
       runs.map((r) => {
-        const rs = RUN_STATUS[r.status] ?? { label: r.status, tone: "neutral" };
-        return /* @__PURE__ */ jsxs10("li", { className: "px-5 py-2.5 text-sm", children: [
-          /* @__PURE__ */ jsxs10("div", { className: "flex flex-wrap items-center gap-2", children: [
-            /* @__PURE__ */ jsx11(Badge, { tone: rs.tone, children: rs.label }),
-            /* @__PURE__ */ jsx11("span", { className: "font-medium", children: r.host_name }),
-            /* @__PURE__ */ jsx11("span", { className: "text-white/60", children: r.mode_label }),
-            r.trigger === "schedule" && /* @__PURE__ */ jsx11(Badge, { children: "automatisch" }),
-            /* @__PURE__ */ jsx11("span", { className: "text-xs text-white/40", children: when(r.started_at) }),
-            /* @__PURE__ */ jsx11("span", { className: "min-w-0 flex-1 break-words text-xs text-white/55", children: r.summary }),
-            r.output_tail && /* @__PURE__ */ jsx11("button", { type: "button", onClick: () => setOpenRun(openRun === r.id ? null : r.id), className: "text-xs text-white/50 hover:text-white", children: openRun === r.id ? "Ausgabe ausblenden" : "Ausgabe" })
+        const rs = RUN_STATUS2[r.status] ?? { label: r.status, tone: "neutral" };
+        return /* @__PURE__ */ jsxs12("li", { className: "px-5 py-2.5 text-sm", "data-testid": `update-run-${r.id}`, children: [
+          /* @__PURE__ */ jsxs12("div", { className: "flex flex-col gap-2 min-[900px]:flex-row min-[900px]:flex-wrap min-[900px]:items-center", children: [
+            /* @__PURE__ */ jsxs12("div", { children: [
+              /* @__PURE__ */ jsx13("span", { className: "mb-0.5 block text-xs text-white/40 min-[900px]:hidden", children: "Status" }),
+              /* @__PURE__ */ jsx13(Badge, { tone: rs.tone, children: rs.label })
+            ] }),
+            /* @__PURE__ */ jsxs12("div", { children: [
+              /* @__PURE__ */ jsx13("span", { className: "mb-0.5 block text-xs text-white/40 min-[900px]:hidden", children: "Server" }),
+              /* @__PURE__ */ jsx13("span", { className: "font-medium", children: r.host_name })
+            ] }),
+            /* @__PURE__ */ jsxs12("div", { children: [
+              /* @__PURE__ */ jsx13("span", { className: "mb-0.5 block text-xs text-white/40 min-[900px]:hidden", children: "Aktion" }),
+              /* @__PURE__ */ jsx13("span", { className: "text-white/60", children: r.mode_label })
+            ] }),
+            r.trigger === "schedule" && /* @__PURE__ */ jsxs12("div", { children: [
+              /* @__PURE__ */ jsx13("span", { className: "mb-0.5 block text-xs text-white/40 min-[900px]:hidden", children: "Ausl\xF6ser" }),
+              /* @__PURE__ */ jsx13(Badge, { children: "automatisch" })
+            ] }),
+            /* @__PURE__ */ jsxs12("div", { children: [
+              /* @__PURE__ */ jsx13("span", { className: "mb-0.5 block text-xs text-white/40 min-[900px]:hidden", children: "Zeit" }),
+              /* @__PURE__ */ jsx13("span", { className: "text-xs text-white/40", children: when(r.started_at) })
+            ] }),
+            /* @__PURE__ */ jsxs12("div", { className: "min-w-0 min-[900px]:flex-1", children: [
+              /* @__PURE__ */ jsx13("span", { className: "mb-0.5 block text-xs text-white/40 min-[900px]:hidden", children: "Ergebnis" }),
+              /* @__PURE__ */ jsx13("span", { className: "whitespace-normal break-words text-xs text-white/55", children: r.summary })
+            ] }),
+            r.output_tail && /* @__PURE__ */ jsx13("button", { type: "button", onClick: () => setOpenRun(openRun === r.id ? null : r.id), className: "text-xs text-white/50 hover:text-white", children: openRun === r.id ? "Ausgabe ausblenden" : "Ausgabe" })
           ] }),
-          openRun === r.id && r.output_tail && /* @__PURE__ */ jsx11("pre", { className: "mt-2 max-h-72 overflow-auto rounded-lg bg-black/40 p-3 font-mono text-[11px] text-white/70", children: r.output_tail })
+          openRun === r.id && r.output_tail && /* @__PURE__ */ jsx13("pre", { className: "mt-2 max-h-72 overflow-auto rounded-lg bg-black/40 p-3 font-mono text-[11px] text-white/70", children: r.output_tail })
         ] }, r.id);
       })
-    ] }) })
+    ] }) }),
+    !onlyHost && /* @__PURE__ */ jsx13(GuestUpdates, {})
   ] });
 }
 function ProposedSummary({ result, onClose }) {
@@ -2645,44 +2866,44 @@ function ProposedSummary({ result, onClose }) {
   const started = c.proposed - waiting;
   const parts = [`${c.proposed} vorgeschlagen`, ...c.skipped ? [`${c.skipped} \xFCbersprungen`] : [], ...c.failed ? [`${c.failed} fehlgeschlagen`] : []];
   const tone = c.failed > 0 ? "border-amber-500/30 bg-amber-500/10 text-amber-200" : "border-emerald-500/30 bg-emerald-500/10 text-emerald-200";
-  return /* @__PURE__ */ jsxs10("div", { role: "status", "data-testid": "propose-all-result", className: `mb-4 flex items-start justify-between gap-3 rounded-lg border px-3 py-2 text-sm ${tone}`, children: [
-    /* @__PURE__ */ jsxs10("div", { className: "min-w-0 space-y-1", children: [
-      /* @__PURE__ */ jsx11("p", { children: c.proposed === 0 ? "Es wurde kein Vorschlag angelegt." : `${parts.join(", ")}.` }),
-      c.skipped > 0 && /* @__PURE__ */ jsxs10("p", { className: "break-words opacity-90", children: [
+  return /* @__PURE__ */ jsxs12("div", { role: "status", "data-testid": "propose-all-result", className: `mb-4 flex items-start justify-between gap-3 rounded-lg border px-3 py-2 text-sm ${tone}`, children: [
+    /* @__PURE__ */ jsxs12("div", { className: "min-w-0 space-y-1", children: [
+      /* @__PURE__ */ jsx13("p", { children: c.proposed === 0 ? "Es wurde kein Vorschlag angelegt." : `${parts.join(", ")}.` }),
+      c.skipped > 0 && /* @__PURE__ */ jsxs12("p", { className: "break-words opacity-90", children: [
         "\xDCbersprungen: ",
         list("skipped"),
         "."
       ] }),
-      c.failed > 0 && /* @__PURE__ */ jsxs10("p", { className: "break-words opacity-90", children: [
+      c.failed > 0 && /* @__PURE__ */ jsxs12("p", { className: "break-words opacity-90", children: [
         "Fehlgeschlagen: ",
         list("failed"),
         "."
       ] }),
-      started > 0 && /* @__PURE__ */ jsxs10("p", { className: "opacity-90", children: [
+      started > 0 && /* @__PURE__ */ jsxs12("p", { className: "opacity-90", children: [
         started === 1 ? "Bei 1 Server hat" : `Bei ${started} Servern hat`,
         " die Automatik schon freigegeben \u2013 das Einspielen l\xE4uft bereits."
       ] }),
-      waiting > 0 && /* @__PURE__ */ jsxs10("p", { children: [
-        /* @__PURE__ */ jsx11("a", { href: ACTIONS_PATH, className: "font-medium underline", children: "Zu \u201EAktionen\u201C zum Freigeben" }),
+      waiting > 0 && /* @__PURE__ */ jsxs12("p", { children: [
+        /* @__PURE__ */ jsx13("a", { href: ACTIONS_PATH, className: "font-medium underline", children: "Zu \u201EAktionen\u201C zum Freigeben" }),
         singleOnly === 0 ? collective > 1 ? " \u2013 dort geht es auch gesammelt." : "." : collective === 0 ? ` \u2013 ${singleOnly === 1 ? "dieser Vorschlag hat" : `diese ${singleOnly} Vorschl\xE4ge haben`} hohes Risiko und ${singleOnly === 1 ? "wird" : "werden"} einzeln freigegeben, nicht gesammelt.` : ` \u2013 ${collective === 1 ? "1 Vorschlag" : `${collective} Vorschl\xE4ge`} kannst du gesammelt freigeben, ${singleOnly === 1 ? "1 mit hohem Risiko" : `${singleOnly} mit hohem Risiko`} nur einzeln.`
       ] })
     ] }),
-    /* @__PURE__ */ jsx11("button", { type: "button", "aria-label": "Hinweis schlie\xDFen", onClick: onClose, className: "opacity-60 hover:opacity-100", children: /* @__PURE__ */ jsx11(Icon, { name: "x", size: 14 }) })
+    /* @__PURE__ */ jsx13("button", { type: "button", "aria-label": "Hinweis schlie\xDFen", onClick: onClose, className: "opacity-60 hover:opacity-100", children: /* @__PURE__ */ jsx13(Icon, { name: "x", size: 14 }) })
   ] });
 }
 
 // src/WatchTemplates.tsx
-import { useState as useState11 } from "react";
-import { jsx as jsx12, jsxs as jsxs11 } from "react/jsx-runtime";
+import { useState as useState12 } from "react";
+import { jsx as jsx14, jsxs as jsxs13 } from "react/jsx-runtime";
 var KIND_LABEL = {
   samba: "Samba-Freigabe",
   nfs: "NFS-Freigabe",
   nextcloud: "Nextcloud-Daten"
 };
 function WatchTemplates() {
-  const [data, setData] = useState11(null);
-  const [busy, setBusy] = useState11(null);
-  const [message, setMessage] = useState11(null);
+  const [data, setData] = useState12(null);
+  const [busy, setBusy] = useState12(null);
+  const [message, setMessage] = useState12(null);
   const canChange = deck().hasPermission("settings.write");
   async function search() {
     setBusy("search");
@@ -2717,163 +2938,140 @@ function WatchTemplates() {
       setBusy(null);
     }
   }
-  return /* @__PURE__ */ jsx12(
+  return /* @__PURE__ */ jsx14(
     Card,
     {
       title: "W\xE4chter-Vorlagen",
       description: "Ordner, in denen fremde Dateien landen: Samba- und NFS-Freigaben, die Daten einer Nextcloud. Die Suche liest nur.",
       className: "mb-4",
-      actions: /* @__PURE__ */ jsx12(Button, { small: true, onClick: () => void search(), disabled: busy !== null, children: busy === "search" ? "Suche \u2026" : data ? "Neu suchen" : "Auf den Servern suchen" }),
-      children: /* @__PURE__ */ jsxs11("div", { className: "space-y-2 text-sm", "data-testid": "watch-templates", children: [
-        message && /* @__PURE__ */ jsx12("p", { role: message.ok ? "status" : "alert", className: message.ok ? "text-emerald-300" : "text-red-300", children: message.text }),
-        data && data.suggestions.length === 0 && /* @__PURE__ */ jsx12("p", { className: "text-white/55", children: "Keine Freigaben und keine Nextcloud gefunden. Ohne root bzw. \u201Esudo\u201C ohne Passwort fehlt auf einem Server meist die Nextcloud." }),
-        data && data.suggestions.length > 0 && /* @__PURE__ */ jsx12("ul", { className: "divide-y divide-white/[0.06]", children: data.suggestions.map((s) => /* @__PURE__ */ jsxs11("li", { className: "flex flex-wrap items-center gap-2 py-2", children: [
-          /* @__PURE__ */ jsxs11("div", { className: "min-w-0 flex-[1_1_14rem]", children: [
-            /* @__PURE__ */ jsx12("p", { className: "break-all font-mono text-xs", children: s.path }),
-            /* @__PURE__ */ jsxs11("p", { className: "text-xs text-white/50", children: [
+      actions: /* @__PURE__ */ jsx14(Button, { small: true, onClick: () => void search(), disabled: busy !== null, children: busy === "search" ? "Suche \u2026" : data ? "Neu suchen" : "Auf den Servern suchen" }),
+      children: /* @__PURE__ */ jsxs13("div", { className: "space-y-2 text-sm", "data-testid": "watch-templates", children: [
+        message && /* @__PURE__ */ jsx14("p", { role: message.ok ? "status" : "alert", className: message.ok ? "text-emerald-300" : "text-red-300", children: message.text }),
+        data && data.suggestions.length === 0 && /* @__PURE__ */ jsx14("p", { className: "text-white/55", children: "Keine Freigaben und keine Nextcloud gefunden. Ohne root bzw. \u201Esudo\u201C ohne Passwort fehlt auf einem Server meist die Nextcloud." }),
+        data && data.suggestions.length > 0 && /* @__PURE__ */ jsx14("ul", { className: "divide-y divide-white/[0.06]", children: data.suggestions.map((s) => /* @__PURE__ */ jsxs13("li", { className: "flex flex-wrap items-center gap-2 py-2", children: [
+          /* @__PURE__ */ jsxs13("div", { className: "min-w-0 flex-[1_1_14rem]", children: [
+            /* @__PURE__ */ jsx14("p", { className: "break-all font-mono text-xs", children: s.path }),
+            /* @__PURE__ */ jsxs13("p", { className: "text-xs text-white/50", children: [
               s.kinds.map((k) => KIND_LABEL[k] ?? k).join(", "),
               " \xB7 auf ",
               s.hosts.join(", ")
             ] })
           ] }),
-          s.covered_by ? /* @__PURE__ */ jsx12("span", { className: "text-xs text-emerald-300", children: s.covered_by === s.path ? "wird \xFCberwacht" : `wird \xFCberwacht (\xFCber ${s.covered_by})` }) : s.excluded_by ? /* @__PURE__ */ jsxs11("span", { className: "text-xs text-amber-300", children: [
+          s.covered_by ? /* @__PURE__ */ jsx14("span", { className: "text-xs text-emerald-300", children: s.covered_by === s.path ? "wird \xFCberwacht" : `wird \xFCberwacht (\xFCber ${s.covered_by})` }) : s.excluded_by ? /* @__PURE__ */ jsxs13("span", { className: "text-xs text-amber-300", children: [
             "ausgenommen (\xFCber ",
             s.excluded_by,
             ") \u2013 dort pr\xFCft der W\xE4chter nicht"
-          ] }) : canChange ? /* @__PURE__ */ jsx12(Button, { small: true, variant: "primary", disabled: busy !== null, onClick: () => void add(s.path), children: busy === s.path ? "F\xFCge hinzu \u2026" : "Zum W\xE4chter hinzuf\xFCgen" }) : /* @__PURE__ */ jsx12("span", { className: "text-xs text-white/45", children: "Hinzuf\xFCgen braucht das Recht, Einstellungen zu \xE4ndern." })
+          ] }) : canChange ? /* @__PURE__ */ jsx14(Button, { small: true, variant: "primary", disabled: busy !== null, onClick: () => void add(s.path), children: busy === s.path ? "F\xFCge hinzu \u2026" : "Zum W\xE4chter hinzuf\xFCgen" }) : /* @__PURE__ */ jsx14("span", { className: "text-xs text-white/45", children: "Hinzuf\xFCgen braucht das Recht, Einstellungen zu \xE4ndern." })
         ] }, s.path)) }),
-        data && data.errors.length > 0 && /* @__PURE__ */ jsx12("ul", { className: "text-xs text-amber-300", children: data.errors.map((e) => /* @__PURE__ */ jsx12("li", { children: e }, e)) }),
-        /* @__PURE__ */ jsx12("p", { className: "text-xs text-white/45", children: "Der W\xE4chter sieht bei jedem Lauf alle Dateien eines Ordners an. Ein sehr gro\xDFer Ordner (etwa eine Nextcloud mit vielen Tausend Dateien) kostet deshalb jedes Mal etwas Zeit. Entfernen geht unter \u201EEinstellungen \xE4ndern\u201C \u2192 \u201E\xDCberwachte Ordner\u201C." })
+        data && data.errors.length > 0 && /* @__PURE__ */ jsx14("ul", { className: "text-xs text-amber-300", children: data.errors.map((e) => /* @__PURE__ */ jsx14("li", { children: e }, e)) }),
+        /* @__PURE__ */ jsx14("p", { className: "text-xs text-white/45", children: "Der W\xE4chter sieht bei jedem Lauf alle Dateien eines Ordners an. Ein sehr gro\xDFer Ordner (etwa eine Nextcloud mit vielen Tausend Dateien) kostet deshalb jedes Mal etwas Zeit. Entfernen geht unter \u201EEinstellungen \xE4ndern\u201C \u2192 \u201E\xDCberwachte Ordner\u201C." })
       ] })
     }
   );
 }
 
 // src/WeeklyReports.tsx
-import { useEffect as useEffect10, useState as useState12 } from "react";
-
-// ../../_shared/frontend/src/loadError.tsx
-import { jsx as jsx13, jsxs as jsxs12 } from "react/jsx-runtime";
-var UNREADABLE_ANSWER_TEXT = "Die Antwort des Servers lie\xDF sich nicht lesen.";
-async function fetchJson(path, init) {
-  const res = await authedFetch(path, init);
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
-    throw new Error(errorFromBody(body, res.status));
-  }
-  try {
-    return await res.json();
-  } catch {
-    throw new Error(UNREADABLE_ANSWER_TEXT);
-  }
-}
-function errorMessage(err) {
-  return err instanceof Error ? err.message : String(err);
-}
-function LoadError({ what, error, onRetry, hint, compact = false }) {
-  if (compact) {
-    return /* @__PURE__ */ jsxs12("div", { role: "alert", "data-testid": "load-error", className: "text-sm", children: [
-      /* @__PURE__ */ jsxs12("p", { className: "text-red-300", children: [
-        what,
-        " lie\xDF sich gerade nicht laden: ",
-        error
-      ] }),
-      hint && /* @__PURE__ */ jsx13("p", { className: "text-xs text-white/50", children: hint }),
-      onRetry && /* @__PURE__ */ jsx13("button", { type: "button", onClick: onRetry, className: "mt-1 text-xs text-white/70 underline underline-offset-2 hover:text-white", children: "Erneut versuchen" })
-    ] });
-  }
-  return /* @__PURE__ */ jsxs12("div", { role: "alert", "data-testid": "load-error", className: "mb-4 flex flex-wrap items-center gap-3 rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm", children: [
-    /* @__PURE__ */ jsxs12("div", { className: "min-w-0 flex-1", children: [
-      /* @__PURE__ */ jsxs12("p", { className: "text-red-200", children: [
-        what,
-        " lie\xDF sich gerade nicht laden: ",
-        error
-      ] }),
-      hint && /* @__PURE__ */ jsx13("p", { className: "text-xs text-white/55", children: hint })
-    ] }),
-    onRetry && /* @__PURE__ */ jsx13(Button, { small: true, onClick: onRetry, children: "Erneut versuchen" })
-  ] });
-}
-
-// src/WeeklyReports.tsx
-import { Fragment as Fragment7, jsx as jsx14, jsxs as jsxs13 } from "react/jsx-runtime";
+import { useEffect as useEffect11, useState as useState13 } from "react";
+import { Fragment as Fragment7, jsx as jsx15, jsxs as jsxs14 } from "react/jsx-runtime";
 var REPORTS = `${EXT_API}/reports`;
 var date = (ts) => new Date(ts * 1e3).toLocaleDateString("de-DE");
 var SCANS = { clean: "Sauber", infected: "Bedrohung gefunden", error: "Fehlgeschlagen", running: "L\xE4uft" };
 var FINDINGS = { detected: "Offen", quarantined: "In Quarant\xE4ne", restored: "Wiederhergestellt", deleted: "Gel\xF6scht", ignored: "Ignoriert" };
 var FAIL2BAN = { running: "L\xE4uft", stopped: "Gestoppt", none: "Nicht installiert", noaccess: "Nicht lesbar" };
+var SEVERITIES2 = { info: "Hinweis", warning: "Warnung", critical: "Kritisch" };
 function Findings({ title, rows }) {
-  return /* @__PURE__ */ jsxs13("div", { children: [
-    /* @__PURE__ */ jsxs13("h4", { className: "text-sm font-medium", children: [
+  return /* @__PURE__ */ jsxs14("div", { children: [
+    /* @__PURE__ */ jsxs14("h4", { className: "text-sm font-medium", children: [
       title,
       " (",
       rows.length,
       ")"
     ] }),
-    rows.length ? /* @__PURE__ */ jsx14("ul", { className: "mt-2 space-y-2 text-xs", children: rows.map((r) => /* @__PURE__ */ jsxs13("li", { children: [
-      /* @__PURE__ */ jsx14("p", { className: "break-all text-white/80", children: r.path }),
-      /* @__PURE__ */ jsxs13("p", { className: "text-white/50", children: [
+    rows.length ? /* @__PURE__ */ jsx15("ul", { className: "mt-2 space-y-2 text-xs", children: rows.map((r) => /* @__PURE__ */ jsxs14("li", { children: [
+      /* @__PURE__ */ jsx15("p", { className: "break-all text-white/80", children: r.path }),
+      /* @__PURE__ */ jsxs14("p", { className: "text-white/50", children: [
         r.signature,
         " \xB7 ",
         FINDINGS[r.status] ?? r.status
       ] })
-    ] }, r.id)) }) : /* @__PURE__ */ jsx14("p", { className: "mt-1 text-xs text-white/50", children: "Keine in diesem Zeitraum" })
+    ] }, r.id)) }) : /* @__PURE__ */ jsx15("p", { className: "mt-1 text-xs text-white/50", children: "Keine in diesem Zeitraum" })
   ] });
 }
 function HostReport({ host: h }) {
-  return /* @__PURE__ */ jsx14("div", { "data-testid": `report-host-${h.host_id}`, children: /* @__PURE__ */ jsxs13(Card, { title: h.host_name, children: [
-    /* @__PURE__ */ jsxs13("dl", { className: "grid gap-4 text-sm sm:grid-cols-2 lg:grid-cols-3 [&_dt]:text-xs [&_dt]:text-white/50 [&_dd]:mt-1", children: [
-      /* @__PURE__ */ jsxs13("div", { children: [
-        /* @__PURE__ */ jsx14("dt", { children: "Updates" }),
-        /* @__PURE__ */ jsx14("dd", { children: h.updates ? `${h.updates.open} offen, ${h.updates.security === null ? "Sicherheitsupdates unbekannt" : `davon ${h.updates.security} Sicherheitsupdate${h.updates.security === 1 ? "" : "s"}`}` : "Keine gespeicherten Update-Daten" }),
-        h.updates && /* @__PURE__ */ jsxs13("dd", { className: "text-xs text-white/50", children: [
+  return /* @__PURE__ */ jsx15("div", { "data-testid": `report-host-${h.host_id}`, children: /* @__PURE__ */ jsxs14(Card, { title: h.host_name, children: [
+    /* @__PURE__ */ jsxs14("dl", { className: "grid gap-4 text-sm sm:grid-cols-2 lg:grid-cols-3 [&_dt]:text-xs [&_dt]:text-white/50 [&_dd]:mt-1", children: [
+      /* @__PURE__ */ jsxs14("div", { children: [
+        /* @__PURE__ */ jsx15("dt", { children: "Updates" }),
+        /* @__PURE__ */ jsx15("dd", { children: h.updates ? `${h.updates.open} offen, ${h.updates.security === null ? "Sicherheitsupdates unbekannt" : `davon ${h.updates.security} Sicherheitsupdate${h.updates.security === 1 ? "" : "s"}`}` : "Keine gespeicherten Update-Daten" }),
+        /* @__PURE__ */ jsx15("dd", { children: h.updates?.reboot_required == null ? "Neustartbedarf unbekannt" : h.updates.reboot_required ? "Neustart n\xF6tig" : "Kein Neustart n\xF6tig" }),
+        h.updates && /* @__PURE__ */ jsxs14("dd", { className: "text-xs text-white/50", children: [
           "Stand: ",
           when(h.updates.checked_at)
         ] }),
-        h.updates?.error && /* @__PURE__ */ jsx14("dd", { className: "text-xs text-amber-300", children: h.updates.error })
+        h.updates?.error && /* @__PURE__ */ jsx15("dd", { className: "text-xs text-amber-300", children: h.updates.error })
       ] }),
-      /* @__PURE__ */ jsxs13("div", { children: [
-        /* @__PURE__ */ jsx14("dt", { children: "Letzter Virenscan" }),
-        /* @__PURE__ */ jsx14("dd", { children: h.scan ? `${SCANS[h.scan.status] ?? h.scan.status}: ${h.scan.infected} Fund${h.scan.infected === 1 ? "" : "e"}` : "Noch kein gespeicherter Virenscan" }),
-        h.scan && /* @__PURE__ */ jsxs13("dd", { className: "text-xs text-white/50", children: [
+      /* @__PURE__ */ jsxs14("div", { children: [
+        /* @__PURE__ */ jsx15("dt", { children: "Letzter Virenscan" }),
+        /* @__PURE__ */ jsx15("dd", { children: h.scan ? `${SCANS[h.scan.status] ?? h.scan.status}: ${h.scan.infected} Fund${h.scan.infected === 1 ? "" : "e"}` : "Noch kein gespeicherter Virenscan" }),
+        h.scan && /* @__PURE__ */ jsxs14("dd", { className: "text-xs text-white/50", children: [
           h.scan.files_scanned === null ? "Dateizahl unbekannt" : `${h.scan.files_scanned} Dateien gepr\xFCft`,
           " \xB7 ",
           when(h.scan.finished_at ?? h.scan.started_at)
         ] })
       ] }),
-      /* @__PURE__ */ jsxs13("div", { children: [
-        /* @__PURE__ */ jsx14("dt", { children: "Fail2ban-Sperren" }),
-        /* @__PURE__ */ jsx14("dd", { children: h.fail2ban ? h.fail2ban.banned === null ? "Anzahl der Sperren unbekannt" : `${h.fail2ban.banned} gesperrte Adressen` : "Keine gespeicherten Fail2ban-Daten" }),
-        h.fail2ban && /* @__PURE__ */ jsxs13("dd", { className: "text-xs text-white/50", children: [
+      /* @__PURE__ */ jsxs14("div", { children: [
+        /* @__PURE__ */ jsx15("dt", { children: "Fail2ban-Sperren" }),
+        /* @__PURE__ */ jsx15("dd", { children: h.fail2ban ? h.fail2ban.banned === null ? "Anzahl der Sperren unbekannt" : `${h.fail2ban.banned} gesperrte Adressen` : "Keine gespeicherten Fail2ban-Daten" }),
+        h.fail2ban && /* @__PURE__ */ jsxs14("dd", { className: "text-xs text-white/50", children: [
           FAIL2BAN[h.fail2ban.status] ?? h.fail2ban.status,
           " \xB7 Stand: ",
           when(h.fail2ban.checked_at)
         ] }),
-        h.fail2ban?.error && /* @__PURE__ */ jsx14("dd", { className: "text-xs text-amber-300", children: h.fail2ban.error })
+        h.fail2ban?.error && /* @__PURE__ */ jsx15("dd", { className: "text-xs text-amber-300", children: h.fail2ban.error })
       ] }),
-      /* @__PURE__ */ jsxs13("div", { children: [
-        /* @__PURE__ */ jsx14("dt", { children: "H\xE4rtungswert (Lynis)" }),
-        /* @__PURE__ */ jsx14("dd", { children: h.lynis ? `${h.lynis.hardening_index} / 100` : "Noch kein erfolgreicher H\xE4rtungstest" }),
-        h.lynis && /* @__PURE__ */ jsxs13("dd", { className: "text-xs text-white/50", children: [
+      /* @__PURE__ */ jsxs14("div", { children: [
+        /* @__PURE__ */ jsx15("dt", { children: "H\xE4rtungswert (Lynis)" }),
+        /* @__PURE__ */ jsx15("dd", { children: h.lynis ? `${h.lynis.hardening_index} / 100` : "Noch kein erfolgreicher H\xE4rtungstest" }),
+        h.lynis && /* @__PURE__ */ jsxs14("dd", { className: "text-xs text-white/50", children: [
           "Stand: ",
           when(h.lynis.created_at)
         ] })
       ] }),
-      /* @__PURE__ */ jsxs13("div", { children: [
-        /* @__PURE__ */ jsx14("dt", { children: "Bald ablaufende Zertifikate" }),
-        (h.expiring_certificates ?? null) === null && /* @__PURE__ */ jsx14("dd", { children: "Keine gespeicherten Zertifikatsdaten" }),
-        h.expiring_certificates?.length === 0 && /* @__PURE__ */ jsx14("dd", { children: "Keine in den n\xE4chsten 30 Tagen" }),
-        h.expiring_certificates && h.certificates_checked_at && /* @__PURE__ */ jsxs13("dd", { className: "text-xs text-white/50", children: [
+      /* @__PURE__ */ jsxs14("div", { children: [
+        /* @__PURE__ */ jsx15("dt", { children: "SSH-Pr\xFCfung" }),
+        /* @__PURE__ */ jsx15("dd", { children: !h.ssh ? "Keine gespeicherten SSH-Pr\xFCfdaten" : h.ssh.findings === null ? "SSH-Zustand unbekannt" : h.ssh.findings.length === 0 ? "Keine SSH-Auff\xE4lligkeiten im gespeicherten Stand" : `${h.ssh.findings.length} SSH-Auff\xE4lligkeiten` }),
+        h.ssh && /* @__PURE__ */ jsxs14("dd", { className: "text-xs text-white/50", children: [
+          "Stand: ",
+          when(h.ssh.checked_at)
+        ] }),
+        h.ssh?.error && /* @__PURE__ */ jsx15("dd", { className: "text-xs text-amber-300", children: h.ssh.error }),
+        h.ssh?.findings?.map((f) => /* @__PURE__ */ jsxs14("dd", { className: "text-xs", children: [
+          /* @__PURE__ */ jsx15("p", { children: f.text }),
+          /* @__PURE__ */ jsxs14("p", { className: "text-white/50", children: [
+            SEVERITIES2[f.severity] ?? f.severity,
+            " \xB7 ",
+            f.key,
+            ": ",
+            f.value
+          ] }),
+          /* @__PURE__ */ jsx15("p", { className: "text-white/50", children: f.advice })
+        ] }, f.key))
+      ] }),
+      /* @__PURE__ */ jsxs14("div", { children: [
+        /* @__PURE__ */ jsx15("dt", { children: "Bald ablaufende Zertifikate" }),
+        (h.expiring_certificates ?? null) === null && /* @__PURE__ */ jsx15("dd", { children: "Keine gespeicherten Zertifikatsdaten" }),
+        h.expiring_certificates?.length === 0 && /* @__PURE__ */ jsx15("dd", { children: "Keine in den n\xE4chsten 30 Tagen" }),
+        h.expiring_certificates && h.certificates_checked_at && /* @__PURE__ */ jsxs14("dd", { className: "text-xs text-white/50", children: [
           "Stand der Au\xDFenpr\xFCfung: ",
           when(h.certificates_checked_at)
         ] }),
-        h.expiring_certificates?.map((c) => /* @__PURE__ */ jsxs13("dd", { children: [
+        h.expiring_certificates?.map((c) => /* @__PURE__ */ jsxs14("dd", { children: [
           c.hostname,
           ":",
           c.port,
           " \xB7 ",
           c.days_remaining < 0 ? "abgelaufen" : `noch ${c.days_remaining} Tage`,
-          /* @__PURE__ */ jsxs13("span", { className: "text-xs text-white/50", children: [
+          /* @__PURE__ */ jsxs14("span", { className: "text-xs text-white/50", children: [
             " (bis ",
             date(c.expires_at),
             ")"
@@ -2881,23 +3079,39 @@ function HostReport({ host: h }) {
         ] }, `${c.hostname}:${c.port}`))
       ] })
     ] }),
-    /* @__PURE__ */ jsxs13("div", { className: "mt-5 grid gap-4 border-t border-white/[0.06] pt-4 sm:grid-cols-2", children: [
-      /* @__PURE__ */ jsx14(Findings, { title: "Neue Funde", rows: h.findings.new }),
-      /* @__PURE__ */ jsx14(Findings, { title: "Erledigte Funde", rows: h.findings.resolved })
+    /* @__PURE__ */ jsxs14("div", { className: "mt-5 grid gap-4 border-t border-white/[0.06] pt-4 sm:grid-cols-2", children: [
+      /* @__PURE__ */ jsx15(Findings, { title: "Neue Funde", rows: h.findings.new }),
+      /* @__PURE__ */ jsx15(Findings, { title: "Erledigte Funde", rows: h.findings.resolved })
+    ] }),
+    /* @__PURE__ */ jsxs14("div", { className: "mt-5 border-t border-white/[0.06] pt-4", children: [
+      /* @__PURE__ */ jsxs14("h4", { className: "text-sm font-medium", children: [
+        "Sicherheitsereignisse",
+        h.events && ` (${h.events.length})`
+      ] }),
+      h.events == null ? /* @__PURE__ */ jsx15("p", { className: "mt-1 text-xs text-white/50", children: "Ereignisse wurden in diesem Bericht nicht erfasst." }) : h.events.length === 0 ? /* @__PURE__ */ jsx15("p", { className: "mt-1 text-xs text-white/50", children: "Keine gespeicherten Ereignisse in diesem Zeitraum" }) : /* @__PURE__ */ jsx15("ul", { className: "mt-2 space-y-2 text-xs", children: h.events.map((e) => /* @__PURE__ */ jsxs14("li", { children: [
+        /* @__PURE__ */ jsx15("p", { className: "break-words", children: e.title }),
+        /* @__PURE__ */ jsxs14("p", { className: "text-white/50", children: [
+          SEVERITIES2[e.severity] ?? e.severity,
+          " \xB7 ",
+          e.acknowledged ? "Best\xE4tigt" : "Offen",
+          " \xB7 ",
+          when(e.created_at)
+        ] })
+      ] }, e.id)) })
     ] })
   ] }) });
 }
 function WeeklyReports() {
   const [params, updateUrl] = useUrlParams();
-  const [history, setHistory] = useState12(null);
-  const [historyError, setHistoryError] = useState12(null);
-  const [historyRetry, setHistoryRetry] = useState12(0);
-  const [report, setReport] = useState12(null);
-  const [reportError, setReportError] = useState12(null);
-  const [reportRetry, setReportRetry] = useState12(0);
+  const [history, setHistory] = useState13(null);
+  const [historyError, setHistoryError] = useState13(null);
+  const [historyRetry, setHistoryRetry] = useState13(0);
+  const [report, setReport] = useState13(null);
+  const [reportError, setReportError] = useState13(null);
+  const [reportRetry, setReportRetry] = useState13(0);
   const selected = params.get("report") || history?.items[0]?.id || null;
   const hosts = useForHost(report?.id === selected ? report.hosts : []);
-  useEffect10(() => {
+  useEffect11(() => {
     const controller = new AbortController();
     setHistoryError(null);
     fetchJson(REPORTS, { signal: controller.signal }).then((data) => {
@@ -2907,7 +3121,7 @@ function WeeklyReports() {
     });
     return () => controller.abort();
   }, [historyRetry]);
-  useEffect10(() => {
+  useEffect11(() => {
     if (!selected) return;
     const controller = new AbortController();
     setReport(null);
@@ -2919,15 +3133,15 @@ function WeeklyReports() {
     });
     return () => controller.abort();
   }, [selected, reportRetry]);
-  return /* @__PURE__ */ jsxs13("div", { className: "space-y-4", children: [
-    /* @__PURE__ */ jsxs13(Card, { title: "Wochenbericht", actions: deck().hasPermission("extensions.manage") && /* @__PURE__ */ jsx14("a", { href: "/settings/extensions/shield", className: "text-xs text-white/70 underline", children: "Zeitplan einstellen" }), children: [
-      /* @__PURE__ */ jsx14("p", { className: "text-sm text-white/70", children: "Verlauf der letzten 12 Wochen. Jeder Bericht h\xE4lt die bereits gespeicherten Ergebnisse fest und startet keine neuen Scans." }),
-      /* @__PURE__ */ jsx14("p", { className: "mt-1 text-xs text-white/50", children: "Der Zeitplan gilt f\xFCr die Zeitzone deiner Installation. Standard: Montag um 08:00 Uhr." })
+  return /* @__PURE__ */ jsxs14("div", { className: "space-y-4", children: [
+    /* @__PURE__ */ jsxs14(Card, { title: "Wochenbericht", actions: deck().hasPermission("extensions.manage") && /* @__PURE__ */ jsx15("a", { href: "/settings/extensions/shield", className: "text-xs text-white/70 underline", children: "Zeitplan einstellen" }), children: [
+      /* @__PURE__ */ jsx15("p", { className: "text-sm text-white/70", children: "Verlauf der letzten 12 Wochen. Jeder Bericht h\xE4lt die bereits gespeicherten Ergebnisse fest und startet keine neuen Scans." }),
+      /* @__PURE__ */ jsx15("p", { className: "mt-1 text-xs text-white/50", children: "Der Zeitplan gilt f\xFCr die Zeitzone deiner Installation. Standard: Montag um 08:00 Uhr." })
     ] }),
-    historyError && /* @__PURE__ */ jsx14(LoadError, { what: "Der Berichtsverlauf", error: historyError, onRetry: () => setHistoryRetry((n) => n + 1) }),
-    !history && !historyError && /* @__PURE__ */ jsx14("p", { className: "text-sm text-white/50", children: "Lade Wochenberichte \u2026" }),
-    history?.items.length === 0 && !selected && /* @__PURE__ */ jsx14(EmptyState, { icon: "file", title: "Noch kein Wochenbericht", text: "Der erste Bericht erscheint zum eingestellten Wochenzeitpunkt. Bereits vorhandene Pr\xFCfergebnisse werden dann zusammengefasst." }),
-    !!history?.items.length && /* @__PURE__ */ jsx14("nav", { "aria-label": "Wochenberichte", className: "flex flex-wrap gap-2", children: history.items.map((r) => /* @__PURE__ */ jsxs13(
+    historyError && /* @__PURE__ */ jsx15(LoadError, { what: "Der Berichtsverlauf", error: historyError, onRetry: () => setHistoryRetry((n) => n + 1) }),
+    !history && !historyError && /* @__PURE__ */ jsx15("p", { className: "text-sm text-white/50", children: "Lade Wochenberichte \u2026" }),
+    history?.items.length === 0 && !selected && /* @__PURE__ */ jsx15(EmptyState, { icon: "file", title: "Noch kein Wochenbericht", text: "Der erste Bericht erscheint zum eingestellten Wochenzeitpunkt. Bereits vorhandene Pr\xFCfergebnisse werden dann zusammengefasst." }),
+    !!history?.items.length && /* @__PURE__ */ jsx15("nav", { "aria-label": "Wochenberichte", className: "flex flex-wrap gap-2", children: history.items.map((r) => /* @__PURE__ */ jsxs14(
       "button",
       {
         type: "button",
@@ -2937,7 +3151,7 @@ function WeeklyReports() {
         children: [
           "Bericht vom ",
           date(r.created_at),
-          /* @__PURE__ */ jsxs13("span", { className: "mt-1 block text-xs text-white/50", children: [
+          /* @__PURE__ */ jsxs14("span", { className: "mt-1 block text-xs text-white/50", children: [
             r.host_count,
             " Server"
           ] })
@@ -2945,33 +3159,33 @@ function WeeklyReports() {
       },
       r.id
     )) }),
-    reportError && /* @__PURE__ */ jsx14(LoadError, { what: "Der Wochenbericht", error: reportError, onRetry: () => setReportRetry((n) => n + 1) }),
-    selected && !report && !reportError && /* @__PURE__ */ jsx14("p", { className: "text-sm text-white/50", children: "Lade Bericht \u2026" }),
-    report?.id === selected && /* @__PURE__ */ jsxs13(Fragment7, { children: [
-      /* @__PURE__ */ jsxs13("div", { className: "text-sm text-white/65", children: [
-        /* @__PURE__ */ jsxs13("p", { children: [
+    reportError && /* @__PURE__ */ jsx15(LoadError, { what: "Der Wochenbericht", error: reportError, onRetry: () => setReportRetry((n) => n + 1) }),
+    selected && !report && !reportError && /* @__PURE__ */ jsx15("p", { className: "text-sm text-white/50", children: "Lade Bericht \u2026" }),
+    report?.id === selected && /* @__PURE__ */ jsxs14(Fragment7, { children: [
+      /* @__PURE__ */ jsxs14("div", { className: "text-sm text-white/65", children: [
+        /* @__PURE__ */ jsxs14("p", { children: [
           date(report.period_start),
           " bis ",
           date(report.period_end),
           " \xB7 Erstellt: ",
           when(report.created_at)
         ] }),
-        /* @__PURE__ */ jsxs13("p", { className: "mt-1", children: [
+        /* @__PURE__ */ jsxs14("p", { className: "mt-1", children: [
           report.summary.new_findings,
           " neue Funde \xB7 ",
           report.summary.resolved_findings,
           " erledigte Funde"
         ] }),
-        /* @__PURE__ */ jsx14("p", { className: "mt-1 text-xs text-white/50", children: report.certificates_note })
+        /* @__PURE__ */ jsx15("p", { className: "mt-1 text-xs text-white/50", children: report.certificates_note })
       ] }),
-      hosts.map((h) => /* @__PURE__ */ jsx14(HostReport, { host: h }, h.host_id)),
-      hosts.length === 0 && /* @__PURE__ */ jsx14("p", { className: "text-sm text-white/50", children: "F\xFCr diese Ansicht enth\xE4lt der Bericht keine Serverdaten." })
+      hosts.map((h) => /* @__PURE__ */ jsx15(HostReport, { host: h }, h.host_id)),
+      hosts.length === 0 && /* @__PURE__ */ jsx15("p", { className: "text-sm text-white/50", children: "F\xFCr diese Ansicht enth\xE4lt der Bericht keine Serverdaten." })
     ] })
   ] });
 }
 
 // src/SocPage.tsx
-import { Fragment as Fragment8, jsx as jsx15, jsxs as jsxs14 } from "react/jsx-runtime";
+import { Fragment as Fragment8, jsx as jsx16, jsxs as jsxs15 } from "react/jsx-runtime";
 var AUDIT_DURATION_HINT = "Lynis braucht je nach Server einige Minuten bis \xFCber eine Stunde.";
 function auditRunText(run) {
   if (!run) return "Audit l\xE4uft \u2026";
@@ -2980,7 +3194,7 @@ function auditRunText(run) {
 }
 function AuditRunning({ run }) {
   const title = run?.waiting ? "Es laufen gerade schon mehrere Audits; dieses startet, sobald eines fertig ist." : `${AUDIT_DURATION_HINT} Das Ergebnis erscheint hier, sobald es fertig ist.`;
-  return /* @__PURE__ */ jsx15("span", { title, "data-testid": "audit-running", children: /* @__PURE__ */ jsx15(Badge, { tone: "info", children: auditRunText(run) }) });
+  return /* @__PURE__ */ jsx16("span", { title, "data-testid": "audit-running", children: /* @__PURE__ */ jsx16(Badge, { tone: "info", children: auditRunText(run) }) });
 }
 function auditStartNotice(r) {
   const audits = r.audits ?? [];
@@ -3020,15 +3234,15 @@ var SCAN_STATUS = {
   error: { label: "Fehler", tone: "warn" }
 };
 function MoreActions({ items }) {
-  const ref = useRef4(null);
-  const [open, setOpen] = useState13(false);
+  const ref = useRef5(null);
+  const [open, setOpen] = useState14(false);
   const close = (refocus) => {
     const details = ref.current;
     if (!details) return;
     if (refocus) details.querySelector("summary")?.focus();
     details.open = false;
   };
-  useEffect11(() => {
+  useEffect12(() => {
     if (!open) return;
     const outside = (e) => {
       if (ref.current && !ref.current.contains(e.target)) close(false);
@@ -3045,7 +3259,7 @@ function MoreActions({ items }) {
       document.removeEventListener("keydown", escape);
     };
   }, [open]);
-  return /* @__PURE__ */ jsxs14(
+  return /* @__PURE__ */ jsxs15(
     "details",
     {
       ref,
@@ -3056,11 +3270,11 @@ function MoreActions({ items }) {
         if (ref.current?.open && e.relatedTarget && !ref.current.contains(e.relatedTarget)) close(false);
       },
       children: [
-        /* @__PURE__ */ jsxs14("summary", { title: "Weitere Aktionen", className: `${buttonClass("secondary")} cursor-pointer list-none [&::-webkit-details-marker]:hidden`, children: [
+        /* @__PURE__ */ jsxs15("summary", { title: "Weitere Aktionen", className: `${buttonClass("secondary")} cursor-pointer list-none [&::-webkit-details-marker]:hidden`, children: [
           "Mehr ",
-          /* @__PURE__ */ jsx15(Icon, { name: "chevron-down", size: 14 })
+          /* @__PURE__ */ jsx16(Icon, { name: "chevron-down", size: 14 })
         ] }),
-        /* @__PURE__ */ jsx15("div", { className: "absolute left-0 z-20 mt-1 flex w-60 max-w-[calc(100vw-2rem)] flex-col rounded-xl border border-white/10 bg-[var(--color-surface)] p-1 shadow-xl", children: items.map((a) => /* @__PURE__ */ jsxs14(
+        /* @__PURE__ */ jsx16("div", { className: "absolute left-0 z-20 mt-1 flex w-60 max-w-[calc(100vw-2rem)] flex-col rounded-xl border border-white/10 bg-[var(--color-surface)] p-1 shadow-xl", children: items.map((a) => /* @__PURE__ */ jsxs15(
           "button",
           {
             type: "button",
@@ -3072,7 +3286,7 @@ function MoreActions({ items }) {
             },
             className: "flex items-center gap-2 rounded-md px-3 py-2 text-left text-sm hover:bg-white/[0.06] disabled:opacity-50",
             children: [
-              a.icon ? /* @__PURE__ */ jsx15(Icon, { name: a.icon, size: 14 }) : /* @__PURE__ */ jsx15("span", { className: "inline-block w-[14px]", "aria-hidden": true }),
+              a.icon ? /* @__PURE__ */ jsx16(Icon, { name: a.icon, size: 14 }) : /* @__PURE__ */ jsx16("span", { className: "inline-block w-[14px]", "aria-hidden": true }),
               " ",
               a.label
             ]
@@ -3096,12 +3310,12 @@ function hostScanBadge(h) {
   return SCAN_STATUS[h.last_scan.status] ?? { label: h.last_scan.status, tone: "neutral" };
 }
 function ScanCell({ host: h }) {
-  if (h.scanning) return /* @__PURE__ */ jsx15(Badge, { tone: "info", children: "Scan l\xE4uft \u2026" });
+  if (h.scanning) return /* @__PURE__ */ jsx16(Badge, { tone: "info", children: "Scan l\xE4uft \u2026" });
   const badge = hostScanBadge(h);
-  if (!badge) return /* @__PURE__ */ jsx15("span", { className: "text-xs text-white/40", children: "noch nie" });
-  return /* @__PURE__ */ jsxs14(Fragment8, { children: [
-    /* @__PURE__ */ jsx15(Badge, { tone: badge.tone, children: badge.label }),
-    /* @__PURE__ */ jsx15("p", { className: "mt-0.5 text-xs text-white/45", children: (h.open_findings ?? 0) > 0 ? "Details unter \u201EQuarant\xE4ne\u201C" : h.last_scan ? `${h.last_scan.kind_label} \xB7 ${ago(h.last_scan.started_at)}` : "" })
+  if (!badge) return /* @__PURE__ */ jsx16("span", { className: "text-xs text-white/40", children: "noch nie" });
+  return /* @__PURE__ */ jsxs15(Fragment8, { children: [
+    /* @__PURE__ */ jsx16(Badge, { tone: badge.tone, children: badge.label }),
+    /* @__PURE__ */ jsx16("p", { className: "mt-0.5 text-xs text-white/45", children: (h.open_findings ?? 0) > 0 ? "Details unter \u201EQuarant\xE4ne\u201C" : h.last_scan ? `${h.last_scan.kind_label} \xB7 ${ago(h.last_scan.started_at)}` : "" })
   ] });
 }
 var FINDING_STATUS = {
@@ -3129,36 +3343,36 @@ function signatureDateText(h) {
 function HardeningCell({ host: h }) {
   const shown = h.last_audit?.hardening_index != null ? h.last_audit : h.last_ok_audit?.hardening_index != null ? h.last_ok_audit : null;
   const failed = h.last_audit && h.last_audit.status !== "ok" ? h.last_audit : null;
-  return /* @__PURE__ */ jsxs14(Fragment8, { children: [
-    shown && shown.hardening_index != null && /* @__PURE__ */ jsxs14("div", { className: "w-28", children: [
-      /* @__PURE__ */ jsxs14("div", { className: "flex justify-between text-xs", children: [
-        /* @__PURE__ */ jsx15("span", { children: shown.hardening_index }),
-        /* @__PURE__ */ jsxs14("span", { className: "text-white/40", children: [
+  return /* @__PURE__ */ jsxs15(Fragment8, { children: [
+    shown && shown.hardening_index != null && /* @__PURE__ */ jsxs15("div", { className: "w-28", children: [
+      /* @__PURE__ */ jsxs15("div", { className: "flex justify-between text-xs", children: [
+        /* @__PURE__ */ jsx16("span", { children: shown.hardening_index }),
+        /* @__PURE__ */ jsxs15("span", { className: "text-white/40", children: [
           shown.warnings,
           " Warn."
         ] })
       ] }),
-      /* @__PURE__ */ jsx15("div", { className: "mt-1 h-1.5 rounded-full bg-white/10", children: /* @__PURE__ */ jsx15("div", { className: "h-1.5 rounded-full", ref: styleRef({ width: `${shown.hardening_index}%`, background: shown.hardening_index >= 70 ? "rgb(var(--emerald-400))" : "rgb(var(--amber-400))" }) }) })
+      /* @__PURE__ */ jsx16("div", { className: "mt-1 h-1.5 rounded-full bg-white/10", children: /* @__PURE__ */ jsx16("div", { className: "h-1.5 rounded-full", ref: styleRef({ width: `${shown.hardening_index}%`, background: shown.hardening_index >= 70 ? "rgb(var(--emerald-400))" : "rgb(var(--amber-400))" }) }) })
     ] }),
-    failed && /* @__PURE__ */ jsxs14("p", { className: `${shown ? "mt-1 " : ""}text-xs text-amber-300`, title: failed.error ?? void 0, "data-testid": "audit-failed", children: [
+    failed && /* @__PURE__ */ jsxs15("p", { className: `${shown ? "mt-1 " : ""}text-xs text-amber-300`, title: failed.error ?? void 0, "data-testid": "audit-failed", children: [
       "Letztes Audit fehlgeschlagen (",
       ago(failed.created_at),
       ")"
     ] }),
-    !shown && !failed && /* @__PURE__ */ jsx15("span", { className: "text-xs text-white/40", children: "\u2013" })
+    !shown && !failed && /* @__PURE__ */ jsx16("span", { className: "text-xs text-white/40", children: "\u2013" })
   ] });
 }
 function LoadError2({ what, error, onRetry }) {
-  return /* @__PURE__ */ jsxs14("div", { role: "alert", "data-testid": "load-error", className: "mb-4 flex flex-wrap items-center gap-3 rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm", children: [
-    /* @__PURE__ */ jsxs14("div", { className: "min-w-0 flex-1", children: [
-      /* @__PURE__ */ jsxs14("p", { className: "text-red-200", children: [
+  return /* @__PURE__ */ jsxs15("div", { role: "alert", "data-testid": "load-error", className: "mb-4 flex flex-wrap items-center gap-3 rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm", children: [
+    /* @__PURE__ */ jsxs15("div", { className: "min-w-0 flex-1", children: [
+      /* @__PURE__ */ jsxs15("p", { className: "text-red-200", children: [
         what,
         " lie\xDF sich gerade nicht laden: ",
         error
       ] }),
-      /* @__PURE__ */ jsx15("p", { className: "text-xs text-white/55", children: "Das hei\xDFt nicht, dass alles in Ordnung ist." })
+      /* @__PURE__ */ jsx16("p", { className: "text-xs text-white/55", children: "Das hei\xDFt nicht, dass alles in Ordnung ist." })
     ] }),
-    /* @__PURE__ */ jsx15(Button, { small: true, onClick: onRetry, children: "Erneut versuchen" })
+    /* @__PURE__ */ jsx16(Button, { small: true, onClick: onRetry, children: "Erneut versuchen" })
   ] });
 }
 function errorText(err) {
@@ -3199,10 +3413,10 @@ function ScoreRing({ score, reasons = [] }) {
   const c = 2 * Math.PI * r;
   const tone = score >= 80 ? "rgb(var(--emerald-400))" : score >= 50 ? "rgb(var(--amber-400))" : "rgb(var(--red-400))";
   const label = score >= 80 ? "Gut gesch\xFCtzt" : score >= 50 ? "Verbesserungsbedarf" : "Handlungsbedarf";
-  return /* @__PURE__ */ jsxs14("div", { className: "flex min-w-0 flex-wrap items-center gap-5", children: [
-    /* @__PURE__ */ jsxs14("svg", { width: "104", height: "104", viewBox: "0 0 104 104", role: "img", "aria-label": `Schutzwert ${score} von 100`, className: "flex-none", children: [
-      /* @__PURE__ */ jsx15("circle", { cx: "52", cy: "52", r, fill: "none", stroke: "var(--color-track)", strokeWidth: "9" }),
-      /* @__PURE__ */ jsx15(
+  return /* @__PURE__ */ jsxs15("div", { className: "flex min-w-0 flex-wrap items-center gap-5", children: [
+    /* @__PURE__ */ jsxs15("svg", { width: "104", height: "104", viewBox: "0 0 104 104", role: "img", "aria-label": `Schutzwert ${score} von 100`, className: "flex-none", children: [
+      /* @__PURE__ */ jsx16("circle", { cx: "52", cy: "52", r, fill: "none", stroke: "var(--color-track)", strokeWidth: "9" }),
+      /* @__PURE__ */ jsx16(
         "circle",
         {
           cx: "52",
@@ -3216,13 +3430,13 @@ function ScoreRing({ score, reasons = [] }) {
           transform: "rotate(-90 52 52)"
         }
       ),
-      /* @__PURE__ */ jsx15("text", { x: "52", y: "58", textAnchor: "middle", className: "fill-white text-[22px] font-semibold", children: score })
+      /* @__PURE__ */ jsx16("text", { x: "52", y: "58", textAnchor: "middle", className: "fill-white text-[22px] font-semibold", children: score })
     ] }),
-    /* @__PURE__ */ jsxs14("div", { className: "min-w-0 flex-1 basis-48", children: [
-      /* @__PURE__ */ jsx15("p", { className: "text-xs text-white/45", children: "Schutzwert" }),
-      /* @__PURE__ */ jsx15("p", { className: "text-lg font-semibold", ref: styleRef({ color: tone }), children: label }),
-      /* @__PURE__ */ jsx15("p", { className: "mt-1 max-w-[16rem] text-xs text-white/45", children: "Berechnet aus: Virenscanner installiert (ClamAV), aktuelle Signaturen und Scans, offene Funde, wie sicher die Server eingestellt sind (H\xE4rtung), offene Sicherheitsupdates, Fail2ban, SSH-Einstellungen und offene Sicherheitsereignisse." }),
-      reasons.length > 0 && /* @__PURE__ */ jsx15("ul", { className: "mt-2 max-w-[20rem] space-y-0.5 text-xs text-amber-200/80", "data-testid": "score-reasons", "aria-label": "Was den Schutzwert senkt", children: reasons.map((r2) => /* @__PURE__ */ jsxs14("li", { children: [
+    /* @__PURE__ */ jsxs15("div", { className: "min-w-0 flex-1 basis-48", children: [
+      /* @__PURE__ */ jsx16("p", { className: "text-xs text-white/45", children: "Schutzwert" }),
+      /* @__PURE__ */ jsx16("p", { className: "text-lg font-semibold", ref: styleRef({ color: tone }), children: label }),
+      /* @__PURE__ */ jsx16("p", { className: "mt-1 max-w-[16rem] text-xs text-white/45", children: "Berechnet aus: Virenscanner installiert (ClamAV), aktuelle Signaturen und Scans, offene Funde, wie sicher die Server eingestellt sind (H\xE4rtung), offene Sicherheitsupdates, Fail2ban, SSH-Einstellungen und offene Sicherheitsereignisse." }),
+      reasons.length > 0 && /* @__PURE__ */ jsx16("ul", { className: "mt-2 max-w-[20rem] space-y-0.5 text-xs text-amber-200/80", "data-testid": "score-reasons", "aria-label": "Was den Schutzwert senkt", children: reasons.map((r2) => /* @__PURE__ */ jsxs15("li", { children: [
         "\u2013 ",
         r2
       ] }, r2)) })
@@ -3235,12 +3449,12 @@ function SocPage() {
   const tabParam = urlParams.get("tab");
   const tab = TABS.find((x) => x.id === tabParam)?.id ?? "overview";
   const reportsTab = tab === "reports";
-  const setTab = useCallback8((t) => updateUrl({ tab: t === "overview" ? null : t }), [updateUrl]);
-  const [overview, setOverview] = useState13(null);
-  const [error, setError] = useState13(null);
-  const [notice, setNotice] = useState13(null);
-  const [briefingBusy, setBriefingBusy] = useState13(false);
-  const briefingLock = useRef4(false);
+  const setTab = useCallback9((t) => updateUrl({ tab: t === "overview" ? null : t }), [updateUrl]);
+  const [overview, setOverview] = useState14(null);
+  const [error, setError] = useState14(null);
+  const [notice, setNotice] = useState14(null);
+  const [briefingBusy, setBriefingBusy] = useState14(false);
+  const briefingLock = useRef5(false);
   const pageBusy = useBusyKeys();
   const actionNotices = useActionNotices();
   const pageActions = useMemo2(
@@ -3250,27 +3464,27 @@ function SocPage() {
   const canManage = deck().hasPermission("soc.manage");
   const hostFilter = urlParams.get("host") || null;
   const showAllHosts = () => updateUrl({ host: null });
-  const loadOverview = useCallback8((refresh = false) => {
+  const loadOverview = useCallback9((refresh = false) => {
     call(`${API}/overview${refresh ? "?refresh=true" : ""}`).then((o) => {
       setOverview(o);
       setError(null);
     }).catch((err) => setError(err instanceof Error ? err.message : String(err)));
   }, []);
-  useEffect11(() => {
+  useEffect12(() => {
     if (!reportsTab) loadOverview();
   }, [loadOverview, reportsTab]);
-  useEffect11(() => {
+  useEffect12(() => {
     document.querySelector('[role="tab"][aria-selected="true"]')?.scrollIntoView?.({ block: "nearest", inline: "center" });
   }, [tab]);
-  const [side, setSide] = useState13({ updates: null, guard: null });
-  useEffect11(() => {
+  const [side, setSide] = useState14({ updates: null, guard: null });
+  useEffect12(() => {
     if (reportsTab) return;
     call(`${API}/updates`).then((u) => setSide((p) => ({ ...p, updates: { ...u.summary, unsupported: u.hosts?.filter((h) => h.status?.unsupported).length ?? 0 } }))).catch(() => void 0);
     call(`${API}/guard`).then((g) => setSide((p) => ({ ...p, guard: g.summary }))).catch(() => void 0);
   }, [tab, reportsTab]);
   const scanning = !!overview?.hosts.some((h) => h.scanning);
   const auditing = !!overview?.hosts.some((h) => h.auditing);
-  useEffect11(() => {
+  useEffect12(() => {
     if (reportsTab || !scanning && !auditing) return;
     const t = setInterval(() => loadOverview(), scanning ? 5e3 : 15e3);
     return () => clearInterval(t);
@@ -3371,20 +3585,20 @@ function SocPage() {
       title: "Pr\xFCft typische Ablageorte auf Schadsoftware \u2013 in wenigen Minuten fertig."
     }
   ];
-  return /* @__PURE__ */ jsxs14(
+  return /* @__PURE__ */ jsxs15(
     Page,
     {
       title: "Nodvard Shield",
       description: "Sch\xFCtzt deine Server: Virenscans, Sicherheitsupdates, Einbruchschutz und eine Pr\xFCfung, wie sicher alles eingestellt ist \u2013 plus die KI-Wache (Nodvard KI) f\xFCr abgest\xFCrzte Docker-Container.",
       actions: canManage && !reportsTab && // Die vier Knöpfe gehören zu Übersicht und Scans. Auf den anderen Reitern schoben sie am Handy den Inhalt weit
       // nach unten: dort stehen sie unter „Mehr“.
-      (tab === "overview" || tab === "scans" ? headerActions.map((a) => /* @__PURE__ */ jsxs14(Button, { variant: a.primary ? "primary" : "secondary", onClick: a.run, disabled: a.disabled, title: a.title, children: [
-        a.icon && /* @__PURE__ */ jsx15(Icon, { name: a.icon, size: 14 }),
+      (tab === "overview" || tab === "scans" ? headerActions.map((a) => /* @__PURE__ */ jsxs15(Button, { variant: a.primary ? "primary" : "secondary", onClick: a.run, disabled: a.disabled, title: a.title, children: [
+        a.icon && /* @__PURE__ */ jsx16(Icon, { name: a.icon, size: 14 }),
         " ",
         a.label
-      ] }, a.id)) : /* @__PURE__ */ jsx15(MoreActions, { items: headerActions })),
+      ] }, a.id)) : /* @__PURE__ */ jsx16(MoreActions, { items: headerActions })),
       children: [
-        /* @__PURE__ */ jsx15("nav", { role: "tablist", "aria-label": "Bereiche", className: "mb-5 flex gap-1 overflow-x-auto border-b border-white/[0.08] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden", children: TABS.map((t) => /* @__PURE__ */ jsxs14(
+        /* @__PURE__ */ jsx16("nav", { role: "tablist", "aria-label": "Bereiche", className: "mb-5 flex gap-1 overflow-x-auto border-b border-white/[0.08] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden", children: TABS.map((t) => /* @__PURE__ */ jsxs15(
           "button",
           {
             role: "tab",
@@ -3393,26 +3607,26 @@ function SocPage() {
             className: `-mb-px whitespace-nowrap border-b-2 px-3.5 py-2 text-sm transition ${tab === t.id ? "border-[var(--color-accent)] text-white" : "border-transparent text-white/55 hover:text-white"}`,
             children: [
               t.label,
-              t.id === "quarantine" && overview && overview.summary.open_threats > 0 && /* @__PURE__ */ jsx15("span", { className: "ml-1.5 rounded-full bg-red-500/80 px-1.5 text-[10px] text-on-accent", children: overview.summary.open_threats }),
-              t.id === "updates" && !!side.updates?.security && /* @__PURE__ */ jsx15("span", { className: "ml-1.5 rounded-full bg-red-500/80 px-1.5 text-[10px] text-on-accent", title: "Sicherheitsupdates", children: side.updates.security }),
-              t.id === "guard" && !!side.guard?.open_events && /* @__PURE__ */ jsx15("span", { className: "ml-1.5 rounded-full bg-red-500/80 px-1.5 text-[10px] text-on-accent", title: "offene Ereignisse", children: side.guard.open_events })
+              t.id === "quarantine" && overview && overview.summary.open_threats > 0 && /* @__PURE__ */ jsx16("span", { className: "ml-1.5 rounded-full bg-red-500/80 px-1.5 text-[10px] text-on-accent", children: overview.summary.open_threats }),
+              t.id === "updates" && !!side.updates?.security && /* @__PURE__ */ jsx16("span", { className: "ml-1.5 rounded-full bg-red-500/80 px-1.5 text-[10px] text-on-accent", title: "Sicherheitsupdates", children: side.updates.security }),
+              t.id === "guard" && !!side.guard?.open_events && /* @__PURE__ */ jsx16("span", { className: "ml-1.5 rounded-full bg-red-500/80 px-1.5 text-[10px] text-on-accent", title: "offene Ereignisse", children: side.guard.open_events })
             ]
           },
           t.id
         )) }),
-        hostFilter && /* @__PURE__ */ jsxs14("div", { className: "mb-4 flex flex-wrap items-center gap-2 rounded-lg border border-[color-mix(in_srgb,var(--color-accent)_35%,transparent)] bg-[color-mix(in_srgb,var(--color-accent)_10%,transparent)] px-3 py-2 text-sm", "data-testid": "host-filter", children: [
-          /* @__PURE__ */ jsxs14("span", { children: [
+        hostFilter && /* @__PURE__ */ jsxs15("div", { className: "mb-4 flex flex-wrap items-center gap-2 rounded-lg border border-[color-mix(in_srgb,var(--color-accent)_35%,transparent)] bg-[color-mix(in_srgb,var(--color-accent)_10%,transparent)] px-3 py-2 text-sm", "data-testid": "host-filter", children: [
+          /* @__PURE__ */ jsxs15("span", { children: [
             "Ansicht f\xFCr ",
-            /* @__PURE__ */ jsx15("strong", { children: overview?.hosts.find((h) => h.host_id === hostFilter)?.host_name ?? "diesen Server" })
+            /* @__PURE__ */ jsx16("strong", { children: overview?.hosts.find((h) => h.host_id === hostFilter)?.host_name ?? "diesen Server" })
           ] }),
-          /* @__PURE__ */ jsx15("span", { className: "flex-1" }),
-          /* @__PURE__ */ jsx15("button", { type: "button", onClick: showAllHosts, className: "text-xs text-white/70 hover:text-white hover:underline", children: "Alle Server anzeigen" })
+          /* @__PURE__ */ jsx16("span", { className: "flex-1" }),
+          /* @__PURE__ */ jsx16("button", { type: "button", onClick: showAllHosts, className: "text-xs text-white/70 hover:text-white hover:underline", children: "Alle Server anzeigen" })
         ] }),
-        /* @__PURE__ */ jsx15(HostFilter.Provider, { value: hostFilter, children: /* @__PURE__ */ jsxs14(PageActionsContext.Provider, { value: pageActions, children: [
-          notice && /* @__PURE__ */ jsx15(RunNotice, { notice, onClose: () => setNotice(null) }),
-          /* @__PURE__ */ jsx15(RunNotices, { notices: actionNotices.notices, onClose: (key) => actionNotices.report(key, null) }),
-          error && ["overview", "scans", "quarantine", "hardening"].includes(tab) && /* @__PURE__ */ jsx15(Notice, { text: `Fehler: ${error}` }),
-          tab === "overview" && overview && /* @__PURE__ */ jsx15(
+        /* @__PURE__ */ jsx16(HostFilter.Provider, { value: hostFilter, children: /* @__PURE__ */ jsxs15(PageActionsContext.Provider, { value: pageActions, children: [
+          notice && /* @__PURE__ */ jsx16(RunNotice, { notice, onClose: () => setNotice(null) }),
+          /* @__PURE__ */ jsx16(RunNotices, { notices: actionNotices.notices, onClose: (key) => actionNotices.report(key, null) }),
+          error && ["overview", "scans", "quarantine", "hardening"].includes(tab) && /* @__PURE__ */ jsx16(Notice, { text: `Fehler: ${error}` }),
+          tab === "overview" && overview && /* @__PURE__ */ jsx16(
             OverviewTab,
             {
               overview,
@@ -3427,14 +3641,14 @@ function SocPage() {
               onOpen: setTab
             }
           ),
-          tab === "overview" && !overview && !error && /* @__PURE__ */ jsx15("p", { className: "text-sm text-white/50", children: "Lade \u2026" }),
-          tab === "scans" && /* @__PURE__ */ jsx15(ScansTab, { hosts: overview?.hosts ?? [], canManage, onStarted: () => loadOverview() }),
-          tab === "quarantine" && /* @__PURE__ */ jsx15(QuarantineTab, { canManage, onChanged: () => loadOverview() }),
-          tab === "hardening" && /* @__PURE__ */ jsx15(HardeningTab, { canManage, hosts: overview?.hosts ?? [], onAudit: (ids) => void (ids === "all" ? confirmAll("audit") : startAudit(ids)) }),
-          tab === "updates" && /* @__PURE__ */ jsx15(UpdatesTab, { canManage }),
-          tab === "guard" && /* @__PURE__ */ jsx15(GuardTab, { canManage }),
-          tab === "containers" && /* @__PURE__ */ jsx15(ContainerWatch, {}),
-          tab === "reports" && /* @__PURE__ */ jsx15(WeeklyReports, {})
+          tab === "overview" && !overview && !error && /* @__PURE__ */ jsx16("p", { className: "text-sm text-white/50", children: "Lade \u2026" }),
+          tab === "scans" && /* @__PURE__ */ jsx16(ScansTab, { hosts: overview?.hosts ?? [], canManage, onStarted: () => loadOverview() }),
+          tab === "quarantine" && /* @__PURE__ */ jsx16(QuarantineTab, { canManage, onChanged: () => loadOverview() }),
+          tab === "hardening" && /* @__PURE__ */ jsx16(HardeningTab, { canManage, hosts: overview?.hosts ?? [], onAudit: (ids) => void (ids === "all" ? confirmAll("audit") : startAudit(ids)) }),
+          tab === "updates" && /* @__PURE__ */ jsx16(UpdatesTab, { canManage }),
+          tab === "guard" && /* @__PURE__ */ jsx16(GuardTab, { canManage }),
+          tab === "containers" && /* @__PURE__ */ jsx16(ContainerWatch, {}),
+          tab === "reports" && /* @__PURE__ */ jsx16(WeeklyReports, {})
         ] }) })
       ]
     }
@@ -3442,13 +3656,13 @@ function SocPage() {
 }
 function SideLink({ title, text, tone, onClick }) {
   const dot = tone === "good" ? "bg-emerald-400" : tone === "warn" ? "bg-amber-400" : tone === "bad" ? "bg-red-400" : "bg-white/40";
-  return /* @__PURE__ */ jsxs14("button", { type: "button", onClick, className: "panel flex w-full min-w-0 items-center gap-3 px-4 py-3 text-left transition hover:bg-white/[0.04]", children: [
-    /* @__PURE__ */ jsx15("span", { className: `h-2.5 w-2.5 flex-none rounded-full ${dot}` }),
-    /* @__PURE__ */ jsxs14("span", { className: "min-w-0 flex-1", children: [
-      /* @__PURE__ */ jsx15("span", { className: "block text-xs text-white/50", children: title }),
-      /* @__PURE__ */ jsx15("span", { className: "block truncate text-sm", title: text, children: text })
+  return /* @__PURE__ */ jsxs15("button", { type: "button", onClick, className: "panel flex w-full min-w-0 items-center gap-3 px-4 py-3 text-left transition hover:bg-white/[0.04]", children: [
+    /* @__PURE__ */ jsx16("span", { className: `h-2.5 w-2.5 flex-none rounded-full ${dot}` }),
+    /* @__PURE__ */ jsxs15("span", { className: "min-w-0 flex-1", children: [
+      /* @__PURE__ */ jsx16("span", { className: "block text-xs text-white/50", children: title }),
+      /* @__PURE__ */ jsx16("span", { className: "block truncate text-sm", title: text, children: text })
     ] }),
-    /* @__PURE__ */ jsx15("span", { className: "flex-none text-white/35", children: "\u2192" })
+    /* @__PURE__ */ jsx16("span", { className: "flex-none text-white/35", children: "\u2192" })
   ] });
 }
 var INSTALL_NAME = { clamav: "ClamAV", lynis: "Lynis", signatures: "Signaturen" };
@@ -3515,12 +3729,12 @@ var GLOSSARY = [
   ["Fail2ban", "sperrt Adressen, die zu oft ein falsches Passwort probieren (Reiter \u201EEinbruchschutz\u201C)."]
 ];
 function Glossary() {
-  return /* @__PURE__ */ jsxs14("details", { className: "mb-5 rounded-lg border border-white/[0.06] px-3 py-2 text-xs text-white/55", "data-testid": "glossary", children: [
-    /* @__PURE__ */ jsx15("summary", { className: "cursor-pointer select-none text-white/70 hover:text-white", children: "Was bedeuten die Begriffe?" }),
-    /* @__PURE__ */ jsx15("dl", { className: "mt-2 space-y-1.5", children: GLOSSARY.map(([term, text]) => /* @__PURE__ */ jsxs14("div", { children: [
-      /* @__PURE__ */ jsx15("dt", { className: "inline font-medium text-white/80", children: term }),
+  return /* @__PURE__ */ jsxs15("details", { className: "mb-5 rounded-lg border border-white/[0.06] px-3 py-2 text-xs text-white/55", "data-testid": "glossary", children: [
+    /* @__PURE__ */ jsx16("summary", { className: "cursor-pointer select-none text-white/70 hover:text-white", children: "Was bedeuten die Begriffe?" }),
+    /* @__PURE__ */ jsx16("dl", { className: "mt-2 space-y-1.5", children: GLOSSARY.map(([term, text]) => /* @__PURE__ */ jsxs15("div", { children: [
+      /* @__PURE__ */ jsx16("dt", { className: "inline font-medium text-white/80", children: term }),
       " ",
-      /* @__PURE__ */ jsxs14("dd", { className: "inline", children: [
+      /* @__PURE__ */ jsxs15("dd", { className: "inline", children: [
         "\u2013 ",
         text
       ] })
@@ -3553,61 +3767,61 @@ function OverviewTab({
   const quarantine = coverageBadge(c.auto_quarantine, "Automatische Quarant\xE4ne", "an", s.protected, s.hosts);
   const stepBusy = !!step?.action?.busyKey && installing.has(step.action.busyKey);
   const installRunning = (hostId, pkg) => installing.has(installKey(hostId, pkg));
-  return /* @__PURE__ */ jsxs14(Fragment8, { children: [
-    step && /* @__PURE__ */ jsxs14("div", { className: "mb-5 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg border border-[color-mix(in_srgb,var(--color-accent)_35%,transparent)] bg-[color-mix(in_srgb,var(--color-accent)_10%,transparent)] px-4 py-3 text-sm", "data-testid": "next-step", children: [
-      /* @__PURE__ */ jsxs14("p", { className: "min-w-0 flex-1", children: [
-        /* @__PURE__ */ jsx15("strong", { className: "font-semibold", children: "N\xE4chster Schritt:" }),
+  return /* @__PURE__ */ jsxs15(Fragment8, { children: [
+    step && /* @__PURE__ */ jsxs15("div", { className: "mb-5 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg border border-[color-mix(in_srgb,var(--color-accent)_35%,transparent)] bg-[color-mix(in_srgb,var(--color-accent)_10%,transparent)] px-4 py-3 text-sm", "data-testid": "next-step", children: [
+      /* @__PURE__ */ jsxs15("p", { className: "min-w-0 flex-1", children: [
+        /* @__PURE__ */ jsx16("strong", { className: "font-semibold", children: "N\xE4chster Schritt:" }),
         " ",
         step.text
       ] }),
-      step.action && /* @__PURE__ */ jsx15(Button, { variant: "primary", small: true, disabled: stepBusy, onClick: step.action.run, children: stepBusy ? "Installiere \u2026" : step.action.label }),
-      step.link && /* @__PURE__ */ jsx15("a", { href: step.link.href, className: "text-xs underline underline-offset-2 hover:text-white", children: step.link.label })
+      step.action && /* @__PURE__ */ jsx16(Button, { variant: "primary", small: true, disabled: stepBusy, onClick: step.action.run, children: stepBusy ? "Installiere \u2026" : step.action.label }),
+      step.link && /* @__PURE__ */ jsx16("a", { href: step.link.href, className: "text-xs underline underline-offset-2 hover:text-white", children: step.link.label })
     ] }),
-    /* @__PURE__ */ jsxs14("div", { className: "mb-5 grid grid-cols-1 gap-4 lg:grid-cols-[auto_1fr]", children: [
-      noServers ? /* @__PURE__ */ jsxs14("div", { className: "panel px-6 py-4", "data-testid": "no-servers", children: [
-        /* @__PURE__ */ jsx15("p", { className: "text-xs text-white/45", children: "Schutzwert" }),
-        (s.hosts_known ?? 0) > 0 ? /* @__PURE__ */ jsxs14(Fragment8, { children: [
-          /* @__PURE__ */ jsx15("p", { className: "text-lg font-semibold", children: "Noch kein Server pr\xFCfbar \u2013 nichts zu bewerten" }),
-          /* @__PURE__ */ jsxs14("p", { className: "mt-1 max-w-xs text-xs text-white/55", children: [
+    /* @__PURE__ */ jsxs15("div", { className: "mb-5 grid grid-cols-1 gap-4 lg:grid-cols-[auto_1fr]", children: [
+      noServers ? /* @__PURE__ */ jsxs15("div", { className: "panel px-6 py-4", "data-testid": "no-servers", children: [
+        /* @__PURE__ */ jsx16("p", { className: "text-xs text-white/45", children: "Schutzwert" }),
+        (s.hosts_known ?? 0) > 0 ? /* @__PURE__ */ jsxs15(Fragment8, { children: [
+          /* @__PURE__ */ jsx16("p", { className: "text-lg font-semibold", children: "Noch kein Server pr\xFCfbar \u2013 nichts zu bewerten" }),
+          /* @__PURE__ */ jsxs15("p", { className: "mt-1 max-w-xs text-xs text-white/55", children: [
             "Du hast ",
             s.hosts_known === 1 ? "einen Server" : `${s.hosts_known} Server`,
             " angelegt, aber Nodvard Shield kann noch keinen pr\xFCfen. Daf\xFCr braucht er einen Linux-Server mit SSH-Zugang (und, falls eingestellt, der passenden Markierung).",
-            deck().hasPermission("hosts.write") && /* @__PURE__ */ jsxs14(Fragment8, { children: [
+            deck().hasPermission("hosts.write") && /* @__PURE__ */ jsxs15(Fragment8, { children: [
               " ",
-              /* @__PURE__ */ jsx15("a", { href: "/settings/hosts", className: "underline underline-offset-2 hover:text-white", children: "Zugang einrichten" })
+              /* @__PURE__ */ jsx16("a", { href: "/settings/hosts", className: "underline underline-offset-2 hover:text-white", children: "Zugang einrichten" })
             ] })
           ] })
-        ] }) : /* @__PURE__ */ jsxs14(Fragment8, { children: [
-          /* @__PURE__ */ jsx15("p", { className: "text-lg font-semibold", children: "Noch kein Server \u2013 nichts zu bewerten" }),
-          /* @__PURE__ */ jsxs14("p", { className: "mt-1 max-w-xs text-xs text-white/55", children: [
+        ] }) : /* @__PURE__ */ jsxs15(Fragment8, { children: [
+          /* @__PURE__ */ jsx16("p", { className: "text-lg font-semibold", children: "Noch kein Server \u2013 nichts zu bewerten" }),
+          /* @__PURE__ */ jsxs15("p", { className: "mt-1 max-w-xs text-xs text-white/55", children: [
             "F\xFCge zuerst einen Server hinzu.",
-            deck().hasPermission("hosts.write") && /* @__PURE__ */ jsxs14(Fragment8, { children: [
+            deck().hasPermission("hosts.write") && /* @__PURE__ */ jsxs15(Fragment8, { children: [
               " ",
-              /* @__PURE__ */ jsx15("a", { href: "/settings/hosts", className: "underline underline-offset-2 hover:text-white", children: "Server hinzuf\xFCgen" })
+              /* @__PURE__ */ jsx16("a", { href: "/settings/hosts", className: "underline underline-offset-2 hover:text-white", children: "Server hinzuf\xFCgen" })
             ] })
           ] })
         ] })
-      ] }) : /* @__PURE__ */ jsx15("div", { className: "panel flex min-w-0 items-center px-6 py-4", children: /* @__PURE__ */ jsx15(ScoreRing, { score: s.score, reasons: s.score_reasons }) }),
-      /* @__PURE__ */ jsxs14("div", { className: "grid grid-cols-2 gap-3 md:grid-cols-4", children: [
-        /* @__PURE__ */ jsx15(Stat, { label: "Gesch\xFCtzte Server", value: `${s.protected} / ${s.hosts}`, hint: "mit Virenscanner (ClamAV)", tone: noServers ? void 0 : s.protected < s.hosts ? "warn" : "good" }),
-        /* @__PURE__ */ jsx15("button", { type: "button", onClick: onOpenThreats, className: "text-left [&>div]:h-full", children: /* @__PURE__ */ jsx15(Stat, { label: "Offene Bedrohungen", value: s.open_threats, hint: s.open_threats ? "Jetzt pr\xFCfen \u2192" : "keine", tone: s.open_threats ? "bad" : "good" }) }),
-        /* @__PURE__ */ jsx15(Stat, { label: "In Quarant\xE4ne", value: s.quarantined, hint: findingsLast30Days(s.findings_30d) }),
-        /* @__PURE__ */ jsx15(Stat, { label: "H\xE4rtung (\xD8)", value: s.avg_hardening ?? "\u2013", hint: "von 100 \xB7 wie sicher die Server eingestellt sind (Lynis)", tone: s.avg_hardening == null ? void 0 : s.avg_hardening >= 70 ? "good" : "warn" })
+      ] }) : /* @__PURE__ */ jsx16("div", { className: "panel flex min-w-0 items-center px-6 py-4", children: /* @__PURE__ */ jsx16(ScoreRing, { score: s.score, reasons: s.score_reasons }) }),
+      /* @__PURE__ */ jsxs15("div", { className: "grid grid-cols-2 gap-3 md:grid-cols-4", children: [
+        /* @__PURE__ */ jsx16(Stat, { label: "Gesch\xFCtzte Server", value: `${s.protected} / ${s.hosts}`, hint: "mit Virenscanner (ClamAV)", tone: noServers ? void 0 : s.protected < s.hosts ? "warn" : "good" }),
+        /* @__PURE__ */ jsx16("button", { type: "button", onClick: onOpenThreats, className: "text-left [&>div]:h-full", children: /* @__PURE__ */ jsx16(Stat, { label: "Offene Bedrohungen", value: s.open_threats, hint: s.open_threats ? "Jetzt pr\xFCfen \u2192" : "keine", tone: s.open_threats ? "bad" : "good" }) }),
+        /* @__PURE__ */ jsx16(Stat, { label: "In Quarant\xE4ne", value: s.quarantined, hint: findingsLast30Days(s.findings_30d) }),
+        /* @__PURE__ */ jsx16(Stat, { label: "H\xE4rtung (\xD8)", value: s.avg_hardening ?? "\u2013", hint: "von 100 \xB7 wie sicher die Server eingestellt sind (Lynis)", tone: s.avg_hardening == null ? void 0 : s.avg_hardening >= 70 ? "good" : "warn" })
       ] })
     ] }),
-    attention.length > 0 && /* @__PURE__ */ jsx15("div", { className: "mb-5", "data-testid": "shield-attention", children: /* @__PURE__ */ jsx15(Card, { title: "Braucht Aufmerksamkeit", padded: false, children: /* @__PURE__ */ jsx15("ul", { className: "divide-y divide-white/[0.06]", children: attention.map((a) => {
+    attention.length > 0 && /* @__PURE__ */ jsx16("div", { className: "mb-5", "data-testid": "shield-attention", children: /* @__PURE__ */ jsx16(Card, { title: "Braucht Aufmerksamkeit", padded: false, children: /* @__PURE__ */ jsx16("ul", { className: "divide-y divide-white/[0.06]", children: attention.map((a) => {
       const host = overview.hosts.find((h) => h.host_id === a.host_id);
-      return /* @__PURE__ */ jsxs14("li", { className: "flex flex-wrap items-center gap-3 px-5 py-3 text-sm", children: [
-        /* @__PURE__ */ jsx15("span", { "aria-hidden": "true", className: `h-2 w-2 flex-none rounded-full ${a.tone === "warn" ? "bg-amber-300" : "bg-white/40"}` }),
-        /* @__PURE__ */ jsxs14("div", { className: "min-w-0 flex-[1_1_14rem]", "data-testid": `attention-text-${a.kind}-${a.host_id}`, children: [
-          /* @__PURE__ */ jsx15("p", { className: "break-words font-medium", children: a.title }),
-          /* @__PURE__ */ jsx15("p", { className: "text-xs text-white/50", children: a.hint })
+      return /* @__PURE__ */ jsxs15("li", { className: "flex flex-wrap items-center gap-3 px-5 py-3 text-sm", children: [
+        /* @__PURE__ */ jsx16("span", { "aria-hidden": "true", className: `h-2 w-2 flex-none rounded-full ${a.tone === "warn" ? "bg-amber-300" : "bg-white/40"}` }),
+        /* @__PURE__ */ jsxs15("div", { className: "min-w-0 flex-[1_1_14rem]", "data-testid": `attention-text-${a.kind}-${a.host_id}`, children: [
+          /* @__PURE__ */ jsx16("p", { className: "break-words font-medium", children: a.title }),
+          /* @__PURE__ */ jsx16("p", { className: "text-xs text-white/50", children: a.hint })
         ] }),
-        canManage && host && a.kind === "signatures" && /* @__PURE__ */ jsx15(Button, { small: true, disabled: installRunning(host.host_id, "signatures"), onClick: () => onInstall(host, "signatures"), children: installRunning(host.host_id, "signatures") ? installRunningLabel("signatures") : a.action_label })
+        canManage && host && a.kind === "signatures" && /* @__PURE__ */ jsx16(Button, { small: true, disabled: installRunning(host.host_id, "signatures"), onClick: () => onInstall(host, "signatures"), children: installRunning(host.host_id, "signatures") ? installRunningLabel("signatures") : a.action_label })
       ] }, `${a.kind}-${a.host_id}`);
     }) }) }) }),
-    (side.updates?.hosts || side.guard) && /* @__PURE__ */ jsxs14("div", { className: "mb-5 grid grid-cols-1 gap-3 md:grid-cols-2", "data-testid": "side-summary", children: [
-      !!side.updates?.hosts && /* @__PURE__ */ jsx15(
+    (side.updates?.hosts || side.guard) && /* @__PURE__ */ jsxs15("div", { className: "mb-5 grid grid-cols-1 gap-3 md:grid-cols-2", "data-testid": "side-summary", children: [
+      !!side.updates?.hosts && /* @__PURE__ */ jsx16(
         SideLink,
         {
           title: "Updates",
@@ -3616,7 +3830,7 @@ function OverviewTab({
           onClick: () => onOpen("updates")
         }
       ),
-      side.guard && /* @__PURE__ */ jsx15(
+      side.guard && /* @__PURE__ */ jsx16(
         SideLink,
         {
           title: "Einbruchschutz",
@@ -3626,82 +3840,83 @@ function OverviewTab({
         }
       )
     ] }),
-    /* @__PURE__ */ jsxs14("div", { className: "mb-5 flex flex-wrap gap-2 text-xs", children: [
-      /* @__PURE__ */ jsx15("span", { className: "max-w-full [&>span]:whitespace-normal", children: /* @__PURE__ */ jsx15(Badge, { tone: realtime.tone, children: realtime.text }) }),
-      /* @__PURE__ */ jsx15("span", { className: "max-w-full [&>span]:whitespace-normal", children: /* @__PURE__ */ jsx15(Badge, { tone: quarantine.tone, children: quarantine.text }) }),
-      /* @__PURE__ */ jsxs14(Badge, { children: [
+    /* @__PURE__ */ jsxs15("div", { className: "mb-5 flex flex-wrap gap-2 text-xs", children: [
+      /* @__PURE__ */ jsx16("span", { className: "max-w-full [&>span]:whitespace-normal", children: /* @__PURE__ */ jsx16(Badge, { tone: realtime.tone, children: realtime.text }) }),
+      /* @__PURE__ */ jsx16("span", { className: "max-w-full [&>span]:whitespace-normal", children: /* @__PURE__ */ jsx16(Badge, { tone: quarantine.tone, children: quarantine.text }) }),
+      /* @__PURE__ */ jsxs15(Badge, { children: [
         "Schnellscan: ",
         describeSchedule(c.quick_scan_cron, "aus")
       ] }),
-      /* @__PURE__ */ jsxs14(Badge, { children: [
+      /* @__PURE__ */ jsxs15(Badge, { children: [
         "Tiefenscan: ",
         describeSchedule(c.deep_scan_cron, "aus")
       ] }),
-      /* @__PURE__ */ jsxs14(Badge, { children: [
+      /* @__PURE__ */ jsxs15(Badge, { children: [
         "H\xE4rtungs-Audit: ",
         describeSchedule(c.audit_cron, "aus")
       ] }),
-      /* @__PURE__ */ jsx15("a", { href: `/settings/extensions/${EXT_ID}`, className: "text-white/50 underline-offset-2 hover:text-white hover:underline", children: "Einstellungen \xE4ndern" })
+      /* @__PURE__ */ jsx16("a", { href: `/settings/extensions/${EXT_ID}`, className: "text-white/50 underline-offset-2 hover:text-white hover:underline", children: "Einstellungen \xE4ndern" })
     ] }),
-    /* @__PURE__ */ jsx15(Glossary, {}),
-    /* @__PURE__ */ jsx15(Card, { title: "Server", padded: false, actions: /* @__PURE__ */ jsxs14(Button, { small: true, variant: "ghost", onClick: onRefresh, children: [
-      /* @__PURE__ */ jsx15(Icon, { name: "refresh", size: 12 }),
+    !c.auto_quarantine && /* @__PURE__ */ jsx16("p", { className: "-mt-3 mb-5 text-xs text-white/55", "data-testid": "quarantine-off-hint", children: "Automatische Quarant\xE4ne ist aus: Ein Fund bleibt offen, du bekommst eine Meldung und verschiebst ihn unter \u201EQuarant\xE4ne\u201C per Knopf. Einschalten kannst du sie in den Einstellungen." }),
+    /* @__PURE__ */ jsx16(Glossary, {}),
+    /* @__PURE__ */ jsx16(Card, { title: "Server", padded: false, actions: /* @__PURE__ */ jsxs15(Button, { small: true, variant: "ghost", onClick: onRefresh, children: [
+      /* @__PURE__ */ jsx16(Icon, { name: "refresh", size: 12 }),
       " Status neu pr\xFCfen"
-    ] }), children: hosts.length === 0 ? /* @__PURE__ */ jsxs14("p", { className: "px-5 py-6 text-sm text-white/50", children: [
+    ] }), children: hosts.length === 0 ? /* @__PURE__ */ jsxs15("p", { className: "px-5 py-6 text-sm text-white/50", children: [
       "Keine Linux-Server mit SSH-Zugang gefunden. Einrichten unter",
       " ",
-      deck().hasPermission("hosts.write") ? /* @__PURE__ */ jsx15("a", { href: "/settings/hosts", className: "underline underline-offset-2 hover:text-white", children: "Einstellungen \u2192 Server & Zug\xE4nge" }) : "Einstellungen \u2192 Server & Zug\xE4nge",
+      deck().hasPermission("hosts.write") ? /* @__PURE__ */ jsx16("a", { href: "/settings/hosts", className: "underline underline-offset-2 hover:text-white", children: "Einstellungen \u2192 Server & Zug\xE4nge" }) : "Einstellungen \u2192 Server & Zug\xE4nge",
       "."
-    ] }) : /* @__PURE__ */ jsx15("div", { className: "overflow-x-auto p-3 sm:p-0", children: /* @__PURE__ */ jsxs14("table", { role: "table", className: `${CARD_TABLE} text-left`, children: [
-      /* @__PURE__ */ jsx15("thead", { role: "rowgroup", className: `${CARD_HEAD} text-xs text-white/40`, children: /* @__PURE__ */ jsxs14("tr", { role: "row", className: "border-b border-white/[0.06]", children: [
-        /* @__PURE__ */ jsx15("th", { role: "columnheader", className: "px-5 py-2.5 font-medium", children: "Server" }),
-        /* @__PURE__ */ jsx15("th", { role: "columnheader", className: "px-3 py-2.5 font-medium", title: "ClamAV ist der Virenscanner auf dem Server", children: "Virenschutz" }),
-        /* @__PURE__ */ jsx15("th", { role: "columnheader", className: "px-3 py-2.5 font-medium", children: "Letzter Scan" }),
-        /* @__PURE__ */ jsx15("th", { role: "columnheader", className: "px-3 py-2.5 font-medium", title: "Wie sicher der Server eingestellt ist (gepr\xFCft von Lynis), 0 bis 100", children: "H\xE4rtung" }),
-        /* @__PURE__ */ jsx15("th", { role: "columnheader", className: "px-3 py-2.5 font-medium", children: /* @__PURE__ */ jsx15("span", { className: "sr-only", children: "Aktionen" }) })
+    ] }) : /* @__PURE__ */ jsx16("div", { className: "overflow-x-auto p-3 sm:p-0", children: /* @__PURE__ */ jsxs15("table", { role: "table", className: `${CARD_TABLE} text-left`, children: [
+      /* @__PURE__ */ jsx16("thead", { role: "rowgroup", className: `${CARD_HEAD} text-xs text-white/40`, children: /* @__PURE__ */ jsxs15("tr", { role: "row", className: "border-b border-white/[0.06]", children: [
+        /* @__PURE__ */ jsx16("th", { role: "columnheader", className: "px-5 py-2.5 font-medium", children: "Server" }),
+        /* @__PURE__ */ jsx16("th", { role: "columnheader", className: "px-3 py-2.5 font-medium", title: "ClamAV ist der Virenscanner auf dem Server", children: "Virenschutz" }),
+        /* @__PURE__ */ jsx16("th", { role: "columnheader", className: "px-3 py-2.5 font-medium", children: "Letzter Scan" }),
+        /* @__PURE__ */ jsx16("th", { role: "columnheader", className: "px-3 py-2.5 font-medium", title: "Wie sicher der Server eingestellt ist (gepr\xFCft von Lynis), 0 bis 100", children: "H\xE4rtung" }),
+        /* @__PURE__ */ jsx16("th", { role: "columnheader", className: "px-3 py-2.5 font-medium", children: /* @__PURE__ */ jsx16("span", { className: "sr-only", children: "Aktionen" }) })
       ] }) }),
-      /* @__PURE__ */ jsx15("tbody", { role: "rowgroup", className: CARD_BODY, children: hosts.map((h) => /* @__PURE__ */ jsxs14("tr", { role: "row", "data-testid": `host-${h.host_id}`, className: CARD_ROW, children: [
-        /* @__PURE__ */ jsxs14("td", { role: "cell", className: `${CARD_CELL_PLAIN} pb-1 sm:px-5 sm:py-3`, children: [
-          /* @__PURE__ */ jsx15("p", { className: "font-medium", children: h.host_name }),
-          h.rpm_ostree && h.reachable !== false && (!h.clamav_installed || !h.lynis_installed) && /* @__PURE__ */ jsxs14("div", { className: "mt-1 text-xs text-amber-300", children: [
-            /* @__PURE__ */ jsx15("p", { children: RPM_OSTREE_HINT }),
-            /* @__PURE__ */ jsxs14("p", { children: [
+      /* @__PURE__ */ jsx16("tbody", { role: "rowgroup", className: CARD_BODY, children: hosts.map((h) => /* @__PURE__ */ jsxs15("tr", { role: "row", "data-testid": `host-${h.host_id}`, className: CARD_ROW, children: [
+        /* @__PURE__ */ jsxs15("td", { role: "cell", className: `${CARD_CELL_PLAIN} pb-1 sm:px-5 sm:py-3`, children: [
+          /* @__PURE__ */ jsx16("p", { className: "font-medium", children: h.host_name }),
+          h.rpm_ostree && h.reachable !== false && (!h.clamav_installed || !h.lynis_installed) && /* @__PURE__ */ jsxs15("div", { className: "mt-1 text-xs text-amber-300", children: [
+            /* @__PURE__ */ jsx16("p", { children: RPM_OSTREE_HINT }),
+            /* @__PURE__ */ jsxs15("p", { children: [
               "Auf dem Server ausf\xFChren: ",
-              /* @__PURE__ */ jsx15("code", { className: "break-all", children: RPM_OSTREE_INSTALL }),
+              /* @__PURE__ */ jsx16("code", { className: "break-all", children: RPM_OSTREE_INSTALL }),
               ". Danach neu starten."
             ] })
           ] }),
-          h.reachable === false && /* @__PURE__ */ jsxs14("p", { className: "text-xs text-amber-300", children: [
+          h.reachable === false && /* @__PURE__ */ jsxs15("p", { className: "text-xs text-amber-300", children: [
             "nicht erreichbar",
             h.error ? ` \u2013 ${h.error}` : ""
           ] })
         ] }),
-        /* @__PURE__ */ jsx15("td", { role: "cell", "data-label": "Virenschutz", className: `${CARD_CELL} py-1 sm:px-3 sm:py-3`, children: h.clamav_installed ? /* @__PURE__ */ jsxs14(Fragment8, { children: [
-          /* @__PURE__ */ jsxs14(Badge, { tone: "good", children: [
+        /* @__PURE__ */ jsx16("td", { role: "cell", "data-label": "Virenschutz", className: `${CARD_CELL} py-1 sm:px-3 sm:py-3`, children: h.clamav_installed ? /* @__PURE__ */ jsxs15(Fragment8, { children: [
+          /* @__PURE__ */ jsxs15(Badge, { tone: "good", children: [
             "ClamAV ",
             h.clamav_version
           ] }),
-          /* @__PURE__ */ jsxs14("p", { className: "mt-0.5 text-xs text-white/45", children: [
+          /* @__PURE__ */ jsxs15("p", { className: "mt-0.5 text-xs text-white/45", children: [
             "Signaturen ",
             h.signature_version ?? "?",
             signatureDateText(h) ? ` \xB7 ${signatureDateText(h)}` : "",
-            h.signature_stale === true && /* @__PURE__ */ jsxs14("span", { className: "text-amber-300", children: [
+            h.signature_stale === true && /* @__PURE__ */ jsxs15("span", { className: "text-amber-300", children: [
               " \xB7 ",
               ageText(h.signature_age_days ?? 0),
               " alt"
             ] }),
-            h.signature_stale == null && /* @__PURE__ */ jsx15("span", { className: "text-amber-300", children: " \xB7 Alter unbekannt" }),
-            h.freshclam_active === false && /* @__PURE__ */ jsx15("span", { className: "text-amber-300", children: " \xB7 Auto-Update aus" })
+            h.signature_stale == null && /* @__PURE__ */ jsx16("span", { className: "text-amber-300", children: " \xB7 Alter unbekannt" }),
+            h.freshclam_active === false && /* @__PURE__ */ jsx16("span", { className: "text-amber-300", children: " \xB7 Auto-Update aus" })
           ] })
-        ] }) : h.reachable === false ? /* @__PURE__ */ jsx15(Badge, { children: "unbekannt" }) : /* @__PURE__ */ jsx15(Badge, { tone: "bad", children: "nicht installiert" }) }),
-        /* @__PURE__ */ jsx15("td", { role: "cell", "data-label": "Letzter Scan", className: `${CARD_CELL} py-1 sm:px-3 sm:py-3`, children: /* @__PURE__ */ jsx15(ScanCell, { host: h }) }),
-        /* @__PURE__ */ jsx15("td", { role: "cell", "data-label": "H\xE4rtung", className: `${CARD_CELL} py-1 sm:px-3 sm:py-3`, children: h.auditing ? /* @__PURE__ */ jsx15(AuditRunning, { run: h.audit_run }) : /* @__PURE__ */ jsx15(HardeningCell, { host: h }) }),
-        /* @__PURE__ */ jsx15("td", { role: "cell", className: `${CARD_CELL_PLAIN} sm:px-3 sm:py-3`, children: canManage && /* @__PURE__ */ jsxs14("div", { className: "mt-2 flex flex-wrap gap-1 sm:mt-0 sm:justify-end", children: [
-          h.clamav_installed && /* @__PURE__ */ jsx15(Button, { small: true, onClick: () => onScan(h), disabled: h.scanning, children: "Scannen" }),
-          h.clamav_installed && /* @__PURE__ */ jsx15(Button, { small: true, variant: "ghost", title: "Die Liste bekannter Schadprogramme jetzt aktualisieren", disabled: installRunning(h.host_id, "signatures"), onClick: () => onInstall(h, "signatures"), children: installRunning(h.host_id, "signatures") ? installRunningLabel("signatures") : "Signaturen" }),
-          !h.clamav_installed && !h.rpm_ostree && h.reachable !== false && /* @__PURE__ */ jsx15(Button, { small: true, variant: "primary", title: "ClamAV ist ein kostenloser Virenscanner. Er wird auf dem Server installiert.", disabled: installRunning(h.host_id, "clamav"), onClick: () => onInstall(h, "clamav"), children: installRunning(h.host_id, "clamav") ? installRunningLabel("clamav") : "ClamAV installieren" }),
-          !h.lynis_installed && !h.rpm_ostree && h.reachable !== false && /* @__PURE__ */ jsx15(Button, { small: true, title: "Lynis pr\xFCft, wie sicher der Server eingestellt ist.", disabled: installRunning(h.host_id, "lynis"), onClick: () => onInstall(h, "lynis"), children: installRunning(h.host_id, "lynis") ? installRunningLabel("lynis") : "Lynis installieren" }),
-          h.lynis_installed && /* @__PURE__ */ jsx15(
+        ] }) : h.reachable === false ? /* @__PURE__ */ jsx16(Badge, { children: "unbekannt" }) : /* @__PURE__ */ jsx16(Badge, { tone: "bad", children: "nicht installiert" }) }),
+        /* @__PURE__ */ jsx16("td", { role: "cell", "data-label": "Letzter Scan", className: `${CARD_CELL} py-1 sm:px-3 sm:py-3`, children: /* @__PURE__ */ jsx16(ScanCell, { host: h }) }),
+        /* @__PURE__ */ jsx16("td", { role: "cell", "data-label": "H\xE4rtung", className: `${CARD_CELL} py-1 sm:px-3 sm:py-3`, children: h.auditing ? /* @__PURE__ */ jsx16(AuditRunning, { run: h.audit_run }) : /* @__PURE__ */ jsx16(HardeningCell, { host: h }) }),
+        /* @__PURE__ */ jsx16("td", { role: "cell", className: `${CARD_CELL_PLAIN} sm:px-3 sm:py-3`, children: canManage && /* @__PURE__ */ jsxs15("div", { className: "mt-2 flex flex-wrap gap-1 sm:mt-0 sm:justify-end", children: [
+          h.clamav_installed && /* @__PURE__ */ jsx16(Button, { small: true, onClick: () => onScan(h), disabled: h.scanning, children: "Scannen" }),
+          h.clamav_installed && /* @__PURE__ */ jsx16(Button, { small: true, variant: "ghost", title: "Die Liste bekannter Schadprogramme jetzt aktualisieren", disabled: installRunning(h.host_id, "signatures"), onClick: () => onInstall(h, "signatures"), children: installRunning(h.host_id, "signatures") ? installRunningLabel("signatures") : "Signaturen" }),
+          !h.clamav_installed && !h.rpm_ostree && h.reachable !== false && /* @__PURE__ */ jsx16(Button, { small: true, variant: "primary", title: "ClamAV ist ein kostenloser Virenscanner. Er wird auf dem Server installiert.", disabled: installRunning(h.host_id, "clamav"), onClick: () => onInstall(h, "clamav"), children: installRunning(h.host_id, "clamav") ? installRunningLabel("clamav") : "ClamAV installieren" }),
+          !h.lynis_installed && !h.rpm_ostree && h.reachable !== false && /* @__PURE__ */ jsx16(Button, { small: true, title: "Lynis pr\xFCft, wie sicher der Server eingestellt ist.", disabled: installRunning(h.host_id, "lynis"), onClick: () => onInstall(h, "lynis"), children: installRunning(h.host_id, "lynis") ? installRunningLabel("lynis") : "Lynis installieren" }),
+          h.lynis_installed && /* @__PURE__ */ jsx16(
             Button,
             {
               small: true,
@@ -3714,7 +3929,7 @@ function OverviewTab({
         ] }) })
       ] }, h.host_id)) })
     ] }) }) }),
-    hosts.length > 0 && /* @__PURE__ */ jsx15(SecurityChecks, { canManage })
+    hosts.length > 0 && /* @__PURE__ */ jsx16(SecurityChecks, { canManage })
   ] });
 }
 function visibleScanOutput(tail) {
@@ -3728,28 +3943,28 @@ function confirmOnAllServers(kind, n) {
   );
 }
 function ScansTab({ hosts, canManage, onStarted }) {
-  const [scans, setScans] = useState13(null);
-  const [showWatch, setShowWatch] = useState13(false);
-  const [open, setOpen] = useState13(null);
-  const [kind, setKind] = useState13("quick");
-  const [target, setTarget] = useState13("all");
-  const [paths, setPaths] = useState13("");
-  const [msg, setMsg] = useState13(null);
-  const [loadError, setLoadError] = useState13(null);
+  const [scans, setScans] = useState14(null);
+  const [showWatch, setShowWatch] = useState14(false);
+  const [open, setOpen] = useState14(null);
+  const [kind, setKind] = useState14("quick");
+  const [target, setTarget] = useState14("all");
+  const [paths, setPaths] = useState14("");
+  const [msg, setMsg] = useState14(null);
+  const [loadError, setLoadError] = useState14(null);
   const hostFilter = useContext4(HostFilter);
-  useEffect11(() => {
+  useEffect12(() => {
     setTarget(hostFilter ?? "all");
   }, [hostFilter]);
-  const load = useCallback8(() => {
+  const load = useCallback9(() => {
     call(`${API}/scans?include_watch=${showWatch}${hostFilter ? `&host=${encodeURIComponent(hostFilter)}` : ""}`).then((rows) => {
       setScans(rows);
       setLoadError(null);
     }).catch((err) => setLoadError(errorText(err)));
   }, [showWatch, hostFilter]);
-  useEffect11(() => {
+  useEffect12(() => {
     load();
   }, [load]);
-  useEffect11(() => {
+  useEffect12(() => {
     if (!scans?.some((s) => s.status === "running")) return;
     const t = setInterval(load, 4e3);
     return () => clearInterval(t);
@@ -3767,76 +3982,76 @@ function ScansTab({ hosts, canManage, onStarted }) {
       setMsg({ kind: "error", text: err instanceof Error ? err.message : String(err) });
     }
   }
-  return /* @__PURE__ */ jsxs14("div", { className: "space-y-5", children: [
-    canManage && /* @__PURE__ */ jsxs14(Card, { title: "Scan starten", description: "Schnellscan pr\xFCft typische Ablageorte (tmp, home, root), der Tiefenscan das ganze System \u2013 das kann Stunden dauern.", children: [
-      msg && /* @__PURE__ */ jsx15(RunNotice, { notice: msg, onClose: () => setMsg(null) }),
-      /* @__PURE__ */ jsxs14("div", { className: "flex flex-wrap items-end gap-3", children: [
-        /* @__PURE__ */ jsxs14("label", { className: "text-sm", children: [
-          /* @__PURE__ */ jsx15("span", { className: "mb-1.5 block text-white/70", children: "Art" }),
-          /* @__PURE__ */ jsxs14("select", { "aria-label": "Scan-Art", value: kind, onChange: (e) => setKind(e.target.value), className: `${inputClass} w-44`, children: [
-            /* @__PURE__ */ jsx15("option", { value: "quick", children: "Schnellscan" }),
-            /* @__PURE__ */ jsx15("option", { value: "deep", children: "Tiefenscan" }),
-            /* @__PURE__ */ jsx15("option", { value: "custom", children: "Bestimmte Ordner" })
+  return /* @__PURE__ */ jsxs15("div", { className: "space-y-5", children: [
+    canManage && /* @__PURE__ */ jsxs15(Card, { title: "Scan starten", description: "Schnellscan pr\xFCft typische Ablageorte (tmp, home, root), der Tiefenscan das ganze System \u2013 das kann Stunden dauern.", children: [
+      msg && /* @__PURE__ */ jsx16(RunNotice, { notice: msg, onClose: () => setMsg(null) }),
+      /* @__PURE__ */ jsxs15("div", { className: "flex flex-wrap items-end gap-3", children: [
+        /* @__PURE__ */ jsxs15("label", { className: "text-sm", children: [
+          /* @__PURE__ */ jsx16("span", { className: "mb-1.5 block text-white/70", children: "Art" }),
+          /* @__PURE__ */ jsxs15("select", { "aria-label": "Scan-Art", value: kind, onChange: (e) => setKind(e.target.value), className: `${inputClass} w-44`, children: [
+            /* @__PURE__ */ jsx16("option", { value: "quick", children: "Schnellscan" }),
+            /* @__PURE__ */ jsx16("option", { value: "deep", children: "Tiefenscan" }),
+            /* @__PURE__ */ jsx16("option", { value: "custom", children: "Bestimmte Ordner" })
           ] })
         ] }),
-        /* @__PURE__ */ jsxs14("label", { className: "text-sm", children: [
-          /* @__PURE__ */ jsx15("span", { className: "mb-1.5 block text-white/70", children: "Server" }),
-          /* @__PURE__ */ jsxs14("select", { "aria-label": "Scan-Ziel", value: target, onChange: (e) => setTarget(e.target.value), className: `${inputClass} w-52`, children: [
-            /* @__PURE__ */ jsx15("option", { value: "all", children: "Alle Server" }),
-            hosts.map((h) => /* @__PURE__ */ jsx15("option", { value: h.host_id, children: h.host_name }, h.host_id))
+        /* @__PURE__ */ jsxs15("label", { className: "text-sm", children: [
+          /* @__PURE__ */ jsx16("span", { className: "mb-1.5 block text-white/70", children: "Server" }),
+          /* @__PURE__ */ jsxs15("select", { "aria-label": "Scan-Ziel", value: target, onChange: (e) => setTarget(e.target.value), className: `${inputClass} w-52`, children: [
+            /* @__PURE__ */ jsx16("option", { value: "all", children: "Alle Server" }),
+            hosts.map((h) => /* @__PURE__ */ jsx16("option", { value: h.host_id, children: h.host_name }, h.host_id))
           ] })
         ] }),
-        kind === "custom" && /* @__PURE__ */ jsxs14("label", { className: "min-w-[16rem] flex-1 text-sm", children: [
-          /* @__PURE__ */ jsx15("span", { className: "mb-1.5 block text-white/70", children: "Ordner (Komma-getrennt)" }),
-          /* @__PURE__ */ jsx15("input", { "aria-label": "Ordner", value: paths, placeholder: "/var/www, /srv/uploads", onChange: (e) => setPaths(e.target.value), className: `${inputClass} font-mono` })
+        kind === "custom" && /* @__PURE__ */ jsxs15("label", { className: "min-w-[16rem] flex-1 text-sm", children: [
+          /* @__PURE__ */ jsx16("span", { className: "mb-1.5 block text-white/70", children: "Ordner (Komma-getrennt)" }),
+          /* @__PURE__ */ jsx16("input", { "aria-label": "Ordner", value: paths, placeholder: "/var/www, /srv/uploads", onChange: (e) => setPaths(e.target.value), className: `${inputClass} font-mono` })
         ] }),
-        /* @__PURE__ */ jsxs14(Button, { variant: "primary", onClick: () => void start(), children: [
-          /* @__PURE__ */ jsx15(Icon, { name: "play", size: 13 }),
+        /* @__PURE__ */ jsxs15(Button, { variant: "primary", onClick: () => void start(), children: [
+          /* @__PURE__ */ jsx16(Icon, { name: "play", size: 13 }),
           " Starten"
         ] })
       ] })
     ] }),
-    canManage && /* @__PURE__ */ jsx15(WatchTemplates, {}),
-    /* @__PURE__ */ jsxs14(
+    canManage && /* @__PURE__ */ jsx16(WatchTemplates, {}),
+    /* @__PURE__ */ jsxs15(
       Card,
       {
         title: "Verlauf",
         padded: false,
-        actions: /* @__PURE__ */ jsxs14("label", { className: "flex items-center gap-2 text-xs text-white/55", children: [
-          /* @__PURE__ */ jsx15("input", { type: "checkbox", checked: showWatch, onChange: (e) => setShowWatch(e.target.checked) }),
+        actions: /* @__PURE__ */ jsxs15("label", { className: "flex items-center gap-2 text-xs text-white/55", children: [
+          /* @__PURE__ */ jsx16("input", { type: "checkbox", checked: showWatch, onChange: (e) => setShowWatch(e.target.checked) }),
           " saubere W\xE4chter-L\xE4ufe zeigen"
         ] }),
         children: [
-          loadError && /* @__PURE__ */ jsx15("div", { className: "px-5 pt-4", children: /* @__PURE__ */ jsx15(LoadError2, { what: "Der Verlauf", error: loadError, onRetry: load }) }),
-          !scans ? !loadError && /* @__PURE__ */ jsx15("p", { className: "px-5 py-4 text-sm text-white/50", children: "Lade \u2026" }) : scans.length === 0 ? /* @__PURE__ */ jsx15("p", { className: "px-5 py-6 text-sm text-white/50", children: "Noch keine Scans." }) : /* @__PURE__ */ jsx15("ul", { className: "divide-y divide-white/[0.05]", "data-testid": "scan-list", children: scans.map((s) => {
+          loadError && /* @__PURE__ */ jsx16("div", { className: "px-5 pt-4", children: /* @__PURE__ */ jsx16(LoadError2, { what: "Der Verlauf", error: loadError, onRetry: load }) }),
+          !scans ? !loadError && /* @__PURE__ */ jsx16("p", { className: "px-5 py-4 text-sm text-white/50", children: "Lade \u2026" }) : scans.length === 0 ? /* @__PURE__ */ jsx16("p", { className: "px-5 py-6 text-sm text-white/50", children: "Noch keine Scans." }) : /* @__PURE__ */ jsx16("ul", { className: "divide-y divide-white/[0.05]", "data-testid": "scan-list", children: scans.map((s) => {
             const st = SCAN_STATUS[s.status] ?? { label: s.status, tone: "neutral" };
             const isOpen = open === s.id;
             const output = s.output_tail ? visibleScanOutput(s.output_tail) : "";
-            return /* @__PURE__ */ jsxs14("li", { className: "px-5 py-3 text-sm", children: [
-              /* @__PURE__ */ jsxs14("button", { type: "button", onClick: () => setOpen(isOpen ? null : s.id), className: "flex w-full flex-wrap items-center gap-2 text-left", children: [
-                /* @__PURE__ */ jsx15(Icon, { name: isOpen ? "chevron-down" : "chevron-right", size: 14, className: "text-white/40" }),
-                /* @__PURE__ */ jsx15(Badge, { tone: st.tone, children: st.label }),
-                /* @__PURE__ */ jsx15("span", { className: "font-medium", children: s.host_name }),
-                /* @__PURE__ */ jsx15("span", { className: "text-white/50", children: s.kind_label }),
-                s.infected > 0 && /* @__PURE__ */ jsx15("span", { className: "text-red-300", children: count(s.infected, "Fund", "Funde") }),
-                s.files_scanned != null && /* @__PURE__ */ jsxs14("span", { className: "text-xs text-white/40", children: [
+            return /* @__PURE__ */ jsxs15("li", { className: "px-5 py-3 text-sm", children: [
+              /* @__PURE__ */ jsxs15("button", { type: "button", onClick: () => setOpen(isOpen ? null : s.id), className: "flex w-full flex-wrap items-center gap-2 text-left", children: [
+                /* @__PURE__ */ jsx16(Icon, { name: isOpen ? "chevron-down" : "chevron-right", size: 14, className: "text-white/40" }),
+                /* @__PURE__ */ jsx16(Badge, { tone: st.tone, children: st.label }),
+                /* @__PURE__ */ jsx16("span", { className: "font-medium", children: s.host_name }),
+                /* @__PURE__ */ jsx16("span", { className: "text-white/50", children: s.kind_label }),
+                s.infected > 0 && /* @__PURE__ */ jsx16("span", { className: "text-red-300", children: count(s.infected, "Fund", "Funde") }),
+                s.files_scanned != null && /* @__PURE__ */ jsxs15("span", { className: "text-xs text-white/40", children: [
                   s.files_scanned.toLocaleString("de-DE"),
                   " Dateien"
                 ] }),
-                /* @__PURE__ */ jsxs14("span", { className: "ml-auto text-xs text-white/40", children: [
+                /* @__PURE__ */ jsxs15("span", { className: "ml-auto text-xs text-white/40", children: [
                   when(s.started_at),
                   " \xB7 ",
                   s.trigger === "schedule" ? "Zeitplan" : "manuell"
                 ] })
               ] }),
-              s.error && /* @__PURE__ */ jsx15("p", { className: "ml-6 mt-1 text-xs text-amber-300", children: s.error }),
-              isOpen && /* @__PURE__ */ jsxs14("div", { className: "ml-6 mt-2 space-y-2", children: [
-                /* @__PURE__ */ jsxs14("p", { className: "text-xs text-white/45", children: [
+              s.error && /* @__PURE__ */ jsx16("p", { className: "ml-6 mt-1 text-xs text-amber-300", children: s.error }),
+              isOpen && /* @__PURE__ */ jsxs15("div", { className: "ml-6 mt-2 space-y-2", children: [
+                /* @__PURE__ */ jsxs15("p", { className: "text-xs text-white/45", children: [
                   "Ordner: ",
-                  /* @__PURE__ */ jsx15("span", { className: "font-mono", children: s.paths.join(", ") }),
+                  /* @__PURE__ */ jsx16("span", { className: "font-mono", children: s.paths.join(", ") }),
                   s.finished_at ? ` \xB7 Dauer ${Math.max(1, Math.round((s.finished_at - s.started_at) / 60))} Min.` : ""
                 ] }),
-                output && /* @__PURE__ */ jsx15("pre", { className: "max-h-64 overflow-auto whitespace-pre-wrap rounded-md bg-black/40 p-2.5 font-mono text-[11px] text-white/75", children: output })
+                output && /* @__PURE__ */ jsx16("pre", { className: "max-h-64 overflow-auto whitespace-pre-wrap rounded-md bg-black/40 p-2.5 font-mono text-[11px] text-white/75", children: output })
               ] })
             ] }, s.id);
           }) })
@@ -3932,16 +4147,16 @@ ${folder}`;
 function QuarantineTab({ canManage, onChanged }) {
   const page = usePageActions();
   const { keys: { busy }, signal: unmountSignal } = page;
-  const [items, setItems] = useState13(null);
-  const [filter, setFilter] = useState13("active");
-  const [loadError, setLoadError] = useState13(null);
-  const load = useCallback8(() => {
+  const [items, setItems] = useState14(null);
+  const [filter, setFilter] = useState14("active");
+  const [loadError, setLoadError] = useState14(null);
+  const load = useCallback9(() => {
     call(`${API}/findings`).then((rows) => {
       setItems(rows);
       setLoadError(null);
     }).catch((err) => setLoadError(errorText(err)));
   }, []);
-  useEffect11(() => {
+  useEffect12(() => {
     load();
   }, [load]);
   useReloadWhenSettled(busy, load);
@@ -4002,12 +4217,12 @@ function QuarantineTab({ canManage, onChanged }) {
     load();
     onChanged();
   }
-  const failed = loadError ? /* @__PURE__ */ jsx15(LoadError2, { what: "Die Liste der Funde", error: loadError, onRetry: load }) : null;
-  if (!items) return failed ?? /* @__PURE__ */ jsx15("p", { className: "text-sm text-white/50", children: "Lade \u2026" });
+  const failed = loadError ? /* @__PURE__ */ jsx16(LoadError2, { what: "Die Liste der Funde", error: loadError, onRetry: load }) : null;
+  if (!items) return failed ?? /* @__PURE__ */ jsx16("p", { className: "text-sm text-white/50", children: "Lade \u2026" });
   if (failed) {
-    return /* @__PURE__ */ jsxs14(Fragment8, { children: [
+    return /* @__PURE__ */ jsxs15(Fragment8, { children: [
       failed,
-      items.length > 0 && /* @__PURE__ */ jsxs14("p", { className: "text-xs text-white/45", children: [
+      items.length > 0 && /* @__PURE__ */ jsxs15("p", { className: "text-xs text-white/45", children: [
         "Zuletzt geladener Stand: ",
         count(items.length, "Eintrag", "Eintr\xE4ge"),
         "."
@@ -4015,11 +4230,12 @@ function QuarantineTab({ canManage, onChanged }) {
     ] });
   }
   if (items.length === 0) {
-    return /* @__PURE__ */ jsx15(EmptyState, { icon: "package", title: "Keine Funde", text: "Bisher wurde keine Schadsoftware gefunden. Funde landen hier \u2013 bei aktivierter automatischer Quarant\xE4ne sind sie sofort unsch\xE4dlich gemacht." });
+    return /* @__PURE__ */ jsx16(EmptyState, { icon: "package", title: "Keine Funde", text: "Bisher wurde keine Schadsoftware gefunden. Funde landen hier \u2013 bei aktivierter automatischer Quarant\xE4ne sind sie sofort unsch\xE4dlich gemacht." });
   }
   const mayExclude = canManage && deck().hasPermission("hosts.execute") && deck().hasPermission("extensions.manage");
   const crowded = mayExclude ? crowdedFolders(hostItems, items.length) : [];
   const reopenShown = /* @__PURE__ */ new Set();
+  const findingFolder = (f) => f.path.slice(0, f.path.lastIndexOf("/"));
   const reopenFolderOffer = (f) => {
     const folder = f.status === "ignored" ? excludedFolder(f) : null;
     if (!mayExclude || !folder) return false;
@@ -4029,9 +4245,9 @@ ${folder}`;
     reopenShown.add(key);
     return true;
   };
-  return /* @__PURE__ */ jsxs14(Fragment8, { children: [
-    crowded.map((g) => /* @__PURE__ */ jsxs14(Card, { title: `${folderCount(g, "Fund", "Funde")} in einem Ordner`, className: "mb-4", children: [
-      /* @__PURE__ */ jsxs14("p", { className: "text-sm text-amber-200/90", "data-testid": "crowded-folder", children: [
+  return /* @__PURE__ */ jsxs15(Fragment8, { children: [
+    crowded.map((g) => /* @__PURE__ */ jsxs15(Card, { title: `${folderCount(g, "Fund", "Funde")} in einem Ordner`, className: "mb-4", children: [
+      /* @__PURE__ */ jsxs15("p", { className: "text-sm text-amber-200/90", "data-testid": "crowded-folder", children: [
         "Auf ",
         g.host_name,
         " sind ",
@@ -4041,49 +4257,56 @@ ${folder}`;
         g.folder,
         "\u201C samt Unterordnern offen. Liegt dort Archivmaterial, etwa eine Sammlung von Testdateien oder Exploits, kannst du den Ordner unter \u201EAusgenommene Ordner\u201C eintragen. Dann wird er auf allen Servern nicht mehr gescannt. Pr\xFCfe vorher, ob die Dateien wirklich harmlos sind: Auch ein echter Befall kann viele Funde in einem Ordner haben."
       ] }),
-      /* @__PURE__ */ jsx15("div", { className: "mt-2", children: /* @__PURE__ */ jsx15(Button, { small: true, disabled: busy.has(`exclude:${g.host_id}:${g.folder}`), onClick: () => void excludeFolder(g), children: "Ordner ausnehmen und Funde schlie\xDFen" }) })
+      /* @__PURE__ */ jsx16("div", { className: "mt-2", children: /* @__PURE__ */ jsx16(Button, { small: true, disabled: busy.has(`exclude:${g.host_id}:${g.folder}`), onClick: () => void excludeFolder(g), children: "Ordner ausnehmen und Funde schlie\xDFen" }) })
     ] }, `${g.host_id}${g.folder}`)),
-    /* @__PURE__ */ jsx15(
+    /* @__PURE__ */ jsx16(
       Card,
       {
         title: "Funde & Quarant\xE4ne",
         description: "Dateien in Quarant\xE4ne sind unlesbar und nicht ausf\xFChrbar (Rechte 000) im Tresor auf dem Server, auf dem sie gefunden wurden.",
         padded: false,
-        actions: /* @__PURE__ */ jsxs14("select", { "aria-label": "Filter", value: filter, onChange: (e) => setFilter(e.target.value), className: `${inputClass} w-auto py-1 text-xs`, children: [
-          /* @__PURE__ */ jsx15("option", { value: "active", children: "Offen & in Quarant\xE4ne" }),
-          /* @__PURE__ */ jsx15("option", { value: "all", children: "Alle, inkl. erledigt" })
+        actions: /* @__PURE__ */ jsxs15("select", { "aria-label": "Filter", value: filter, onChange: (e) => setFilter(e.target.value), className: `${inputClass} w-auto py-1 text-xs`, children: [
+          /* @__PURE__ */ jsx16("option", { value: "active", children: "Offen & in Quarant\xE4ne" }),
+          /* @__PURE__ */ jsx16("option", { value: "all", children: "Alle, inkl. erledigt" })
         ] }),
-        children: /* @__PURE__ */ jsxs14("ul", { className: "divide-y divide-white/[0.05]", "data-testid": "findings", children: [
-          visible.length === 0 && /* @__PURE__ */ jsx15("li", { className: "px-5 py-6 text-sm text-white/50", children: "Nichts offen." }),
+        children: /* @__PURE__ */ jsxs15("ul", { className: "divide-y divide-white/[0.05]", "data-testid": "findings", children: [
+          visible.length === 0 && /* @__PURE__ */ jsx16("li", { className: "px-5 py-6 text-sm text-white/50", children: "Nichts offen." }),
           visible.map((f) => {
             const st = FINDING_STATUS[f.status] ?? { label: f.status, tone: "neutral" };
             const running = FINDING_ACTIONS.find((a) => busy.has(findingKey(f.id, a)));
             const label = (action, text) => running === action ? FINDING_RUNNING_LABEL[action] : text;
-            return /* @__PURE__ */ jsxs14("li", { className: "flex flex-wrap items-center gap-3 px-5 py-3 text-sm", children: [
-              /* @__PURE__ */ jsxs14("div", { className: "min-w-0 flex-[1_1_14rem]", "data-testid": `finding-text-${f.id}`, children: [
-                /* @__PURE__ */ jsxs14("p", { className: "flex flex-wrap items-center gap-2", children: [
-                  /* @__PURE__ */ jsx15(Badge, { tone: st.tone, children: st.label }),
-                  /* @__PURE__ */ jsx15("span", { className: "font-medium text-red-200", children: f.signature })
+            return /* @__PURE__ */ jsxs15("li", { className: "flex flex-wrap items-center gap-3 px-5 py-3 text-sm", children: [
+              /* @__PURE__ */ jsxs15("div", { className: "min-w-0 flex-[1_1_14rem]", "data-testid": `finding-text-${f.id}`, children: [
+                /* @__PURE__ */ jsxs15("p", { className: "flex flex-wrap items-center gap-2", children: [
+                  /* @__PURE__ */ jsx16(Badge, { tone: st.tone, children: st.label }),
+                  /* @__PURE__ */ jsx16("span", { className: "font-medium text-red-200", children: f.signature })
                 ] }),
-                /* @__PURE__ */ jsxs14("p", { className: "mt-0.5 truncate font-mono text-xs text-white/70", children: [
+                /* @__PURE__ */ jsxs15("p", { className: "mt-0.5 truncate font-mono text-xs text-white/70", children: [
                   f.host_name,
                   ": ",
                   f.path
                 ] }),
-                /* @__PURE__ */ jsxs14("p", { className: "text-xs text-white/40", children: [
+                /* @__PURE__ */ jsxs15("p", { className: "text-xs text-white/40", children: [
                   "gefunden ",
                   when(f.detected_at),
                   f.status_changed_at ? ` \xB7 ge\xE4ndert ${when(f.status_changed_at)}` : ""
                 ] }),
-                f.note && /* @__PURE__ */ jsx15("p", { className: "break-words text-xs text-amber-300", children: f.note }),
-                reopenFolderOffer(f) && /* @__PURE__ */ jsx15("p", { className: "mt-1", children: /* @__PURE__ */ jsx15(Button, { small: true, disabled: busy.has(`reopen-folder:${f.host_id}:${excludedFolder(f)}`), onClick: () => void reopenFolder(excludedFolder(f), f.host_id, f.host_name), children: "Alle Funde dieses Ordners wieder beachten" }) })
+                f.note && /* @__PURE__ */ jsx16("p", { className: "break-words text-xs text-amber-300", children: f.note }),
+                reopenFolderOffer(f) && /* @__PURE__ */ jsx16("p", { className: "mt-1", children: /* @__PURE__ */ jsx16(Button, { small: true, disabled: busy.has(`reopen-folder:${f.host_id}:${excludedFolder(f)}`), onClick: () => void reopenFolder(excludedFolder(f), f.host_id, f.host_name), children: "Alle Funde dieses Ordners wieder beachten" }) })
               ] }),
-              canManage && /* @__PURE__ */ jsxs14("div", { className: "flex gap-1", children: [
-                f.status === "detected" && /* @__PURE__ */ jsx15(Button, { small: true, variant: "primary", disabled: !!running, onClick: () => void act(f, "quarantine"), children: label("quarantine", "In Quarant\xE4ne") }),
-                f.status === "detected" && /* @__PURE__ */ jsx15(Button, { small: true, variant: "ghost", disabled: !!running, onClick: () => void act(f, "ignore"), children: label("ignore", "Ignorieren") }),
-                f.status === "quarantined" && /* @__PURE__ */ jsx15(Button, { small: true, disabled: !!running, onClick: () => void act(f, "restore"), children: label("restore", "Wiederherstellen") }),
-                f.status === "quarantined" && /* @__PURE__ */ jsx15(Button, { small: true, variant: "danger", disabled: !!running, onClick: () => void act(f, "delete"), children: label("delete", "Endg\xFCltig l\xF6schen") }),
-                (f.status === "ignored" || f.status === "restored") && /* @__PURE__ */ jsx15(Button, { small: true, variant: "ghost", disabled: !!running, onClick: () => void act(f, "reopen"), children: label("reopen", "Wieder beachten") })
+              canManage && /* @__PURE__ */ jsxs15("div", { className: "flex gap-1", children: [
+                f.status === "detected" && mayExclude && isExcludableFolder(findingFolder(f)) && /* @__PURE__ */ jsx16(Button, { small: true, disabled: busy.has(`exclude:${f.host_id}:${findingFolder(f)}`), onClick: () => void excludeFolder({
+                  host_id: f.host_id,
+                  host_name: f.host_name,
+                  folder: findingFolder(f),
+                  n: hostItems.filter((item) => item.status === "detected" && item.host_id === f.host_id && item.path.startsWith(`${findingFolder(f)}/`)).length,
+                  atLeast: items.length >= FINDINGS_LIST_LIMIT
+                }), children: "Ordner ausnehmen" }),
+                f.status === "detected" && /* @__PURE__ */ jsx16(Button, { small: true, variant: "primary", disabled: !!running, onClick: () => void act(f, "quarantine"), children: label("quarantine", "In Quarant\xE4ne") }),
+                f.status === "detected" && /* @__PURE__ */ jsx16(Button, { small: true, variant: "ghost", disabled: !!running, onClick: () => void act(f, "ignore"), children: label("ignore", "Ignorieren") }),
+                f.status === "quarantined" && /* @__PURE__ */ jsx16(Button, { small: true, disabled: !!running, onClick: () => void act(f, "restore"), children: label("restore", "Wiederherstellen") }),
+                f.status === "quarantined" && /* @__PURE__ */ jsx16(Button, { small: true, variant: "danger", disabled: !!running, onClick: () => void act(f, "delete"), children: label("delete", "Endg\xFCltig l\xF6schen") }),
+                (f.status === "ignored" || f.status === "restored") && /* @__PURE__ */ jsx16(Button, { small: true, variant: "ghost", disabled: !!running, onClick: () => void act(f, "reopen"), children: label("reopen", "Wieder beachten") })
               ] })
             ] }, f.id);
           })
@@ -4094,83 +4317,83 @@ ${folder}`;
 }
 function HardeningTab({ canManage, hosts, onAudit }) {
   const hostFilter = useContext4(HostFilter);
-  const [audits, setAudits] = useState13(null);
-  const [open, setOpen] = useState13(null);
+  const [audits, setAudits] = useState14(null);
+  const [open, setOpen] = useState14(null);
   const runningHosts = useForHost(hosts.filter((h) => h.auditing));
   const runningKey = hosts.filter((h) => h.auditing).map((h) => h.host_id).sort().join(",");
-  const [loadError, setLoadError] = useState13(null);
-  const [reload, setReload] = useState13(0);
-  useEffect11(() => {
+  const [loadError, setLoadError] = useState14(null);
+  const [reload, setReload] = useState14(0);
+  useEffect12(() => {
     call(`${API}/audits`).then((a) => {
       setAudits(a.sort((x, y) => (x.hardening_index ?? 0) - (y.hardening_index ?? 0)));
       setLoadError(null);
     }).catch((err) => setLoadError(errorText(err)));
   }, [runningKey, reload]);
   const shown = useForHost(audits ?? []);
-  const runningBox = runningHosts.length > 0 && /* @__PURE__ */ jsxs14(Card, { title: "L\xE4uft gerade", className: "mb-4", children: [
-    /* @__PURE__ */ jsx15("ul", { className: "space-y-1.5 text-sm", "data-testid": "audits-running", children: runningHosts.map((h) => /* @__PURE__ */ jsxs14("li", { className: "flex flex-wrap items-center gap-2", children: [
-      /* @__PURE__ */ jsx15("span", { className: "font-medium", children: h.host_name }),
-      /* @__PURE__ */ jsx15(AuditRunning, { run: h.audit_run })
+  const runningBox = runningHosts.length > 0 && /* @__PURE__ */ jsxs15(Card, { title: "L\xE4uft gerade", className: "mb-4", children: [
+    /* @__PURE__ */ jsx16("ul", { className: "space-y-1.5 text-sm", "data-testid": "audits-running", children: runningHosts.map((h) => /* @__PURE__ */ jsxs15("li", { className: "flex flex-wrap items-center gap-2", children: [
+      /* @__PURE__ */ jsx16("span", { className: "font-medium", children: h.host_name }),
+      /* @__PURE__ */ jsx16(AuditRunning, { run: h.audit_run })
     ] }, h.host_id)) }),
-    /* @__PURE__ */ jsxs14("p", { className: "mt-2 text-xs text-white/45", children: [
+    /* @__PURE__ */ jsxs15("p", { className: "mt-2 text-xs text-white/45", children: [
       AUDIT_DURATION_HINT,
       " Das Ergebnis erscheint hier, sobald es fertig ist."
     ] })
   ] });
-  const failed = loadError ? /* @__PURE__ */ jsx15(LoadError2, { what: "Die Liste der H\xE4rtungs-Audits", error: loadError, onRetry: () => setReload((n) => n + 1) }) : null;
-  if (!audits) return /* @__PURE__ */ jsxs14(Fragment8, { children: [
+  const failed = loadError ? /* @__PURE__ */ jsx16(LoadError2, { what: "Die Liste der H\xE4rtungs-Audits", error: loadError, onRetry: () => setReload((n) => n + 1) }) : null;
+  if (!audits) return /* @__PURE__ */ jsxs15(Fragment8, { children: [
     runningBox,
-    failed ?? /* @__PURE__ */ jsx15("p", { className: "text-sm text-white/50", children: "Lade \u2026" })
+    failed ?? /* @__PURE__ */ jsx16("p", { className: "text-sm text-white/50", children: "Lade \u2026" })
   ] });
-  if (failed) return /* @__PURE__ */ jsxs14(Fragment8, { children: [
+  if (failed) return /* @__PURE__ */ jsxs15(Fragment8, { children: [
     runningBox,
     failed
   ] });
   if (shown.length === 0) {
-    return /* @__PURE__ */ jsxs14(Fragment8, { children: [
+    return /* @__PURE__ */ jsxs15(Fragment8, { children: [
       runningBox,
-      !runningBox && /* @__PURE__ */ jsx15(
+      !runningBox && /* @__PURE__ */ jsx16(
         EmptyState,
         {
           icon: "clock",
           title: "Noch kein H\xE4rtungs-Audit",
           text: "Lynis ist ein kostenloses Pr\xFCfprogramm. Es sucht auf jedem Server nach unsicheren Einstellungen (SSH, Passwortregeln, offene Dienste \u2026) und vergibt einen H\xE4rtungswert von 0 bis 100 \u2013 je h\xF6her, desto sicherer.",
-          action: canManage && /* @__PURE__ */ jsx15(Button, { variant: "primary", onClick: () => onAudit(hostFilter ? [hostFilter] : "all"), children: "Audit jetzt starten" })
+          action: canManage && /* @__PURE__ */ jsx16(Button, { variant: "primary", onClick: () => onAudit(hostFilter ? [hostFilter] : "all"), children: "Audit jetzt starten" })
         }
       )
     ] });
   }
   const top = topIssues(shown);
-  return /* @__PURE__ */ jsxs14(Fragment8, { children: [
+  return /* @__PURE__ */ jsxs15(Fragment8, { children: [
     runningBox,
-    top.length > 0 && /* @__PURE__ */ jsx15(Card, { title: "Deine wichtigsten Baustellen", description: "Die Hinweise mit der gr\xF6\xDFten Wirkung auf den angezeigten Servern.", className: "mb-4", children: /* @__PURE__ */ jsx15(TopIssues, { issues: top }) }),
-    /* @__PURE__ */ jsx15("div", { className: "grid gap-4 lg:grid-cols-2", children: shown.map((a) => /* @__PURE__ */ jsx15(
+    top.length > 0 && /* @__PURE__ */ jsx16(Card, { title: "Deine wichtigsten Baustellen", description: "Die Hinweise mit der gr\xF6\xDFten Wirkung auf den angezeigten Servern.", className: "mb-4", children: /* @__PURE__ */ jsx16(TopIssues, { issues: top }) }),
+    /* @__PURE__ */ jsx16("div", { className: "grid gap-4 lg:grid-cols-2", children: shown.map((a) => /* @__PURE__ */ jsx16(
       Card,
       {
         title: a.host_name,
         description: `${a.status === "ok" ? "Gepr\xFCft" : "Versucht"} ${when(a.created_at)}`,
-        actions: a.hardening_index != null && /* @__PURE__ */ jsx15("span", { className: `text-2xl font-semibold ${a.hardening_index >= 70 ? "text-emerald-300" : "text-amber-300"}`, children: a.hardening_index }),
-        children: a.status !== "ok" ? /* @__PURE__ */ jsxs14(Fragment8, { children: [
-          /* @__PURE__ */ jsxs14("p", { className: "text-sm text-amber-300", children: [
+        actions: a.hardening_index != null && /* @__PURE__ */ jsx16("span", { className: `text-2xl font-semibold ${a.hardening_index >= 70 ? "text-emerald-300" : "text-amber-300"}`, children: a.hardening_index }),
+        children: a.status !== "ok" ? /* @__PURE__ */ jsxs15(Fragment8, { children: [
+          /* @__PURE__ */ jsxs15("p", { className: "text-sm text-amber-300", children: [
             "Letztes Audit fehlgeschlagen (",
             ago(a.created_at),
             ")"
           ] }),
-          a.error && /* @__PURE__ */ jsx15("p", { className: "mt-1 break-words text-xs text-white/50", children: a.error })
-        ] }) : /* @__PURE__ */ jsxs14(Fragment8, { children: [
-          /* @__PURE__ */ jsxs14("p", { className: "mb-2 text-xs text-white/40", children: [
+          a.error && /* @__PURE__ */ jsx16("p", { className: "mt-1 break-words text-xs text-white/50", children: a.error })
+        ] }) : /* @__PURE__ */ jsxs15(Fragment8, { children: [
+          /* @__PURE__ */ jsxs15("p", { className: "mb-2 text-xs text-white/40", children: [
             "Warnungen (",
             a.warnings.length,
             ")"
           ] }),
-          a.warnings.length === 0 ? /* @__PURE__ */ jsx15("p", { className: "mb-3 text-sm text-emerald-300", children: "Keine Warnungen." }) : /* @__PURE__ */ jsx15("ul", { className: "mb-3 space-y-1 text-sm", children: a.warnings.map((w, i) => /* @__PURE__ */ jsx15(LynisFinding, { entry: w, help: a.help, tone: "warning" }, `${i}:${w}`)) }),
-          /* @__PURE__ */ jsxs14("button", { type: "button", onClick: () => setOpen(open === a.id ? null : a.id), className: "flex items-center gap-1 text-xs text-white/55 hover:text-white", children: [
-            /* @__PURE__ */ jsx15(Icon, { name: open === a.id ? "chevron-down" : "chevron-right", size: 12 }),
+          a.warnings.length === 0 ? /* @__PURE__ */ jsx16("p", { className: "mb-3 text-sm text-emerald-300", children: "Keine Warnungen." }) : /* @__PURE__ */ jsx16("ul", { className: "mb-3 space-y-1 text-sm", children: a.warnings.map((w, i) => /* @__PURE__ */ jsx16(LynisFinding, { entry: w, help: a.help, tone: "warning" }, `${i}:${w}`)) }),
+          /* @__PURE__ */ jsxs15("button", { type: "button", onClick: () => setOpen(open === a.id ? null : a.id), className: "flex items-center gap-1 text-xs text-white/55 hover:text-white", children: [
+            /* @__PURE__ */ jsx16(Icon, { name: open === a.id ? "chevron-down" : "chevron-right", size: 12 }),
             " ",
             a.suggestions.length,
             " Verbesserungsvorschl\xE4ge"
           ] }),
-          open === a.id && /* @__PURE__ */ jsx15("ul", { className: "mt-2 max-h-72 space-y-1 overflow-auto text-xs text-white/70", children: a.suggestions.map((s, i) => /* @__PURE__ */ jsx15(LynisFinding, { entry: s, help: a.help, tone: "suggestion" }, `${i}:${s}`)) })
+          open === a.id && /* @__PURE__ */ jsx16("ul", { className: "mt-2 max-h-72 space-y-1 overflow-auto text-xs text-white/70", children: a.suggestions.map((s, i) => /* @__PURE__ */ jsx16(LynisFinding, { entry: s, help: a.help, tone: "suggestion" }, `${i}:${s}`)) })
         ] })
       },
       a.id

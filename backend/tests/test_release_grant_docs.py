@@ -1,5 +1,6 @@
 import re
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -27,8 +28,31 @@ def test_release_summary_covers_host_keys_and_update_states():
 def test_redirect_protection_is_documented_after_0120():
     text = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     section = text.split("## [0.12.0]", 1)[0]
-    assert "ghcr.io" in re.findall(r"[\w.-]+", section)
+    urls = re.findall(r"https?://[^\s`]+|[\w.-]+", section, flags=re.IGNORECASE)
+    assert any(urlsplit(url if "://" in url else "//" + url).hostname == "ghcr.io" for url in urls)
     assert "redirects" in section
+
+
+@pytest.mark.parametrize(("url", "documented"), [
+    ("ghcr.io", True),
+    ("https://ghcr.io/v2/", True),
+    ("https://ghcr.io:443/v2/", True),
+    ("https://ghcr.io@registry.example/v2/", False),
+    ("HTTPS://ghcr.io@registry.example/v2/", False),
+    ("https://registry.example/ghcr.io", False),
+    ("https://registry.example/?host=ghcr.io", False),
+    ("https://ghcr.io.example/v2/", False),
+    ("ghcr.io.example", False),
+    ("other-ghcr.io", False),
+])
+def test_redirect_documentation_checks_the_hostname(tmp_path, monkeypatch, url, documented):
+    monkeypatch.setattr(f"{__name__}.REPO_ROOT", tmp_path)
+    (tmp_path / "CHANGELOG.md").write_text(f"redirects from {url}\n## [0.12.0]\n", encoding="utf-8")
+    if documented:
+        test_redirect_protection_is_documented_after_0120()
+    else:
+        with pytest.raises(AssertionError):
+            test_redirect_protection_is_documented_after_0120()
 
 
 def test_fragment_names_describe_the_change():

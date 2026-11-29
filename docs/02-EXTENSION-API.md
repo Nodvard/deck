@@ -11,6 +11,16 @@ für eigene Erweiterungen und für die Integrationstests. Es wird nicht im Stand
 Für einen eigenen Build lässt es sich ausdrücklich in `NODVARD_DECK_EXTENSIONS` wählen,
 siehe [Modulauswahl beim Bauen](../deploy/README.md#bauen).
 
+Manifest und Laden über den echten Erweiterungspfad prüfst du aus dem Repository ohne weitere Dienste:
+
+```bash
+PYTHONPATH=sdk/python python -c "from pathlib import Path; from nodvard_sdk import load_manifest; print(load_manifest(Path('extensions/hello-world/extension.toml')).entrypoint)"
+cd backend && pytest -q tests/test_extensions_api.py -k sdk_example
+```
+
+Der Test aktiviert die Erweiterung über den Loader und liest feste Beispieldaten unter
+`GET /api/v1/ext/hello-world/examples`. Ohne Anmeldung oder ohne `hosts.read` bleibt der Zugriff gesperrt.
+
 ---
 
 ## 1. Anatomie einer Extension
@@ -73,6 +83,9 @@ permissions = [
 [settings]                  # JSON-Schema; der Kern rendert daraus die Settings-Seite
 schema = "settings.schema.json"
 ```
+
+Ist ein Name in `permissions` unbekannt, wird das Modul nicht geladen. Die Fehlermeldung nennt die Modulkennung,
+das Manifestfeld `permissions` und den unbekannten Namen, aber keine weiteren Manifestwerte.
 
 **Paketname (`entrypoint`):** Die Python-Pakete der mitgelieferten Erweiterungen heißen
 `nodvard_deck_ext_<id>` (Bindestriche der ID werden zu `_`, aus `home-assistant` wird `nodvard_deck_ext_home_assistant`) und
@@ -186,8 +199,9 @@ Aktionen, Meldungen, Protokolleinträge, Logger und Live-Kanäle.
   mit um.
 - **Aktionen:** `ctx.actions.list()`, `result()` und `proposer_labels()` sehen auch Vorschläge unter einer alten Kennung.
   Aktionsarten ändern sich nicht; ausgeführt wird über die Art.
-- **Live-Nachrichten:** `ctx.ws.broadcast` sendet zusätzlich auf `ext.<alt>.<kanal>`, damit offene Seiten mit altem
-  Stand weiter Nachrichten bekommen.
+- **Live-Nachrichten:** `ctx.ws.broadcast` sendet nur auf `ext.<neu>.<kanal>`. Kacheln müssen in `Refresh(ws_channel=...)`
+  die neue Kennung nennen, sonst bekommen sie keine Live-Nachrichten mehr. Offene Seiten mit altem Stand bekommen sie
+  nach dem Neuladen wieder.
 - **`requires`:** Nennt eine andere Erweiterung noch die alte Kennung, sieht sie die Fähigkeiten der umbenannten weiter.
 - **Datenordner:** der erste nicht leere Ordner unter `data/ext/` in der Reihenfolge Speicher-Kennung, neue
   Kennung, alte Kennungen. Ein leerer Ordner, den etwa ein früherer Start angelegt hat, verdeckt also keinen
@@ -440,7 +454,7 @@ permission-geprüft und schreibt bei Bedarf ins Audit-Log.
 
 | Handle | Zweck | Permission |
 |---|---|---|
-| `ctx.api` | `include_router(r, permission=…, public=…)` → `/api/v1/ext/<id>/…`, ohne weitere Angabe nur mit Anmeldung (siehe „Routen und Anmeldung“ unten). Fängt eine Route `HostUnreachable` oder einen SSH-Fehler nicht selbst ab, antwortet der Kern mit `502` und dem Grund in `detail` (nicht `500`, kein Traceback im Container-Protokoll) | —; `public=True`: `api.public` |
+| `ctx.api` | `include_router(r, permission=…, public=…)` → `/api/v1/ext/<id>/…`, ohne weitere Angabe nur mit Anmeldung (siehe „Routen und Anmeldung“ unten). Fängt eine Route `HostUnreachable` oder einen SSH-Fehler nicht selbst ab, antwortet der Kern mit `502` und dem Grund in `detail` (nicht `500`, kein Traceback im Container-Protokoll). Für Antworten, die lange offen bleiben (etwa ein Live-Log), liefert `Depends(ctx.api.access_watch("<recht>"))` ein Objekt, dessen `await ended_reason()` `None` ergibt, solange Konto, Recht und Anmeldung noch gelten, sonst den Grund als Satz; die Route fragt es regelmäßig und beendet dann die Antwort | —; `public=True`: `api.public` |
 | `ctx.ui` | `register_page()`, `register_widget()`, `unregister_widget()`, `register_nav()` | — |
 | `ctx.connectors` | `register_type(ConnectorType)` | — |
 | `ctx.capabilities` | `provide(protokoll_instanz)` | je Protokoll |
@@ -455,11 +469,12 @@ permission-geprüft und schreibt bei Bedarf ins Audit-Log.
 | `ctx.events` | `publish(Event)`, `subscribe(pattern, handler)`; ein Handler kennt keinen Menschen, auch nicht den, der das Ereignis ausgelöst hat (§3, „Wer vorschlägt“) | — |
 | `ctx.notify` | `send(Notification, raise_on_failure=False)` → `NotifyResult` (`notification_id`, `suppressed`, `delivered`) – mit `raise_on_failure=True` wirft `NotificationNotDelivered`, wenn es Kanäle gab und keiner zugestellt hat (für „erneut versuchen“); `would_suppress(host_id=…, host_ids=…)` fragt nur, ob ein Wartungsfenster gerade still schalten würde (siehe unten) | `notify.send` |
 | `ctx.audit` | `log(entry)`. Erweiterungen schreiben unter eigenem Namen, zum Beispiel `<kennung>.<ereignis>`. Aktionen, deren Name mit `mfa.`, `auth.`, `login.`, `system.` oder `user.` beginnt (Groß-/Kleinschreibung und Leerzeichen am Rand zählen nicht), schreibt nur der Kern, weil er sie wieder liest und danach entscheidet: Der Aufruf wirft dann `ValueError` und schreibt nichts. Mit `actor=` steht ein Mensch nur dann als Akteur im Eintrag, wenn der Kern ihn gerade kennt: den Nutzer der laufenden Anfrage (der Kern merkt ihn sich beim Prüfen des Zugangs-Tokens, etwa über `Depends(ctx.api.current_actor)`) oder, während der Kern eine Aktion ausführt, wer sie vorgeschlagen und wer sie freigegeben hat (§3, „Wer vorschlägt“). Sonst schreibt der Kern den Eintrag unter der Erweiterung und vermerkt den genannten Akteur nur in `detail.on_behalf_of` (ältere Kerne übernahmen jeden) | `audit.write` |
-| `ctx.http` | vorkonfigurierter `httpx.AsyncClient` mit Zielprüfung, dazu `websocket(url, …)`. Die Zielprüfung gilt nur für die Start-Adresse: `websocket()` folgt Weiterleitungen (3xx) beim Verbindungsaufbau nie (`async with` wirft dann ein `ConnectionError` mit deutschem Text, eine zweite Verbindung entsteht nicht); `get()`, `post()`, `request()` und `stream()` folgen ihnen ebenfalls nie: Eine Antwort mit Status 3xx kommt unverändert zurück, und die Erweiterung fragt die neue Adresse selbst ab. `follow_redirects=True` (oder ein anderer Wahrheitswert) wirft `ValueError`, bevor eine Anfrage hinausgeht, auch mit `insecure_tls=True`; `follow_redirects=False` bleibt erlaubt. Grund: Die Prüfung der erlaubten Adressen (`net.outbound`) kennt nur die Adresse des Aufrufs, das Ziel einer Weiterleitung sähe sie nie. Einen Proxy aus der Umgebung (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, bei `websocket()` auch `WS_PROXY`, `WSS_PROXY`, `SOCKS_PROXY`) benutzt `ctx.http` nie, jede Verbindung geht direkt an die geprüfte Adresse; `SSL_CERT_FILE` und `SSL_CERT_DIR` gelten weiter. `peer_certificate(url)` liest nur das Zertifikat eines `https://`-/`wss://`-Ziels (Fingerabdruck SHA-256, `trusted`: gilt nach den Zertifizierungsstellen), ohne eine Anfrage zu senden. `pinned_sha256=` an `get()`, `post()`, `request()`, `stream()` und `websocket()` nimmt genau das Zertifikat mit diesem Fingerabdruck an und bricht sonst im TLS-Handshake mit `CertificateMismatch` ab, bevor ein Byte der Anfrage gesendet ist (für selbstsignierte Zertifikate, wenn etwas Geheimes hinausgeht; braucht wie `insecure_tls` `net.outbound.insecure_tls`). Aufrufe mit `pinned_sha256` merken sich keine Cookies des Servers. Mit nur `net.outbound:<cidr>` gehen nur IP-Adressen aus diesen Bereichen; ein DNS-Name braucht das freie Recht `net.outbound` (ältere Kerne ließen ihn ungeprüft durch) | `net.outbound:<cidr>` |
-| `ctx.ws` | `broadcast(channel, payload)` auf `ext.<id>.*` (nach einer Umbenennung zusätzlich auf `ext.<alt>.*`); empfangen nur Konten, die eine Kachel mit diesem `refresh.ws_channel` sehen dürfen, ohne Kachel nur `*` | — |
+| `ctx.http` | vorkonfigurierter `httpx.AsyncClient` mit Zielprüfung, dazu `websocket(url, …)`. Die Zielprüfung gilt nur für die Start-Adresse: `websocket()` folgt Weiterleitungen (3xx) beim Verbindungsaufbau nie (`async with` wirft dann ein `ConnectionError` mit deutschem Text, eine zweite Verbindung entsteht nicht); `get()`, `post()`, `request()` und `stream()` folgen ihnen ebenfalls nie: Eine Antwort mit Status 3xx kommt unverändert zurück, und die Erweiterung fragt die neue Adresse selbst ab. `follow_redirects=True` (oder ein anderer Wahrheitswert) wirft `ValueError`, bevor eine Anfrage hinausgeht, auch mit `insecure_tls=True`; `follow_redirects=False` bleibt erlaubt. Grund: Die Prüfung der erlaubten Adressen (`net.outbound`) kennt nur die Adresse des Aufrufs, das Ziel einer Weiterleitung sähe sie nie. Einen Proxy aus der Umgebung (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, bei `websocket()` auch `WS_PROXY`, `WSS_PROXY`, `SOCKS_PROXY`) benutzt `ctx.http` nie, jede Verbindung geht direkt an die geprüfte Adresse; `SSL_CERT_FILE` und `SSL_CERT_DIR` gelten weiter. `peer_certificate(url)` liest nur das Zertifikat eines `https://`-/`wss://`-Ziels (Fingerabdruck SHA-256, `trusted`: gilt nach den Zertifizierungsstellen), ohne eine Anfrage zu senden. `pinned_sha256=` an `get()`, `post()`, `request()`, `stream()` und `websocket()` nimmt genau das Zertifikat mit diesem Fingerabdruck an und bricht sonst im TLS-Handshake mit `CertificateMismatch` ab, bevor ein Byte der Anfrage gesendet ist (für selbstsignierte Zertifikate, wenn etwas Geheimes hinausgeht; braucht wie `insecure_tls` `net.outbound.insecure_tls`). Aufrufe mit `pinned_sha256` merken sich keine Cookies des Servers. Mit nur `net.outbound:<cidr>` gehen nur IP-Adressen aus diesen Bereichen; ein DNS-Name braucht das freie Recht `net.outbound` (ältere Kerne ließen ihn ungeprüft durch). Geprüft wird beim Verbindungsaufbau die aufgelöste Adresse, verbunden wird genau mit ihr: Adressen des Rechners selbst (127.0.0.0/8, `::1`), link-lokale Adressen (169.254.0.0/16, `fe80::/10`) und 0.0.0.0 bzw. `::` sind auch mit dem freien `net.outbound` gesperrt, ebenso als IPv4 in IPv6 (`::ffff:127.0.0.1`, `::127.0.0.1`, NAT64 `64:ff9b::7f00:1`, 6to4 `2002:7f00:1::`), als Zahl (`2130706433`) oder über einen Namen wie `localhost`. Erreichbar sind sie nur mit einem eigenen Eintrag, dessen Bereich ganz in so einem Netz liegt, etwa `net.outbound:127.0.0.1` oder `net.outbound:::1/128` (ein weiter Bereich wie `net.outbound:0.0.0.0/0` zählt nicht); sonst wirft der Aufruf `TargetAddressBlocked` (aus `nodvard_sdk`, eine Unterart von `PermissionDenied`; ein Modul darf den Text unverändert zeigen) mit einem Satz für Anwender (Adresse bzw. Name und ein Rat je nach Art: Adresse im Heimnetz eintragen, bei einem anderen Namen als `localhost` zusätzlich DNS-Filter oder hosts-Eintrag prüfen, dem Gerät eine feste Adresse geben, statt 0.0.0.0 bzw. `::` die echte Adresse eintragen, oder bei einem Namen, der darauf zeigt, die Sperrliste des DNS-Filters prüfen); den nötigen Eintrag fürs Manifest schreibt das Protokoll (`nodvard_deck.ext`, je Erweiterung, Name und Adresse höchstens alle zehn Minuten). Liefert ein Name mehrere erlaubte Adressen, versucht `ctx.http` sie der Reihe nach, jede mit einem Teil der Frist, damit eine stumme Adresse die übrigen nicht aussticht (nacheinander, nicht gleichzeitig: Hängt die erste, etwa IPv6 ohne Route, kommt die nächste nach etwa der Hälfte der Frist dran) | `net.outbound:<cidr>` |
+| `ctx.ws` | `broadcast(channel, payload)` auf `ext.<id>.*` (nach einer Umbenennung nur unter der neuen Kennung); empfangen nur Konten, die eine Kachel mit diesem `refresh.ws_channel` sehen dürfen, ohne Kachel nur `*` | — |
 | `ctx.spawn` | überwachter Hintergrundtask mit Neustart-Politik; er kennt keinen Menschen, auch wenn er in einer Anfrage gestartet wurde (§3, „Wer vorschlägt“) | — |
 | `ctx.logger` | strukturierter Logger, vorgetaggt mit der Extension-ID | — |
 | `ctx.data_dir` | eigener, beschreibbarer Ordner der Extension (im Image `/app/data/ext/<id>/`, nach einer Umbenennung der Ordner der Speicher-Kennung, siehe §1). Dateien gehören hierher: Der Code im Image gehört root und ist schreibgeschützt, auch der eigene Paketordner. Neue Dateien sind nur für den Benutzer `lattice` lesbar | — |
+| `ctx.instance_file` | Pfad der Kennungsdatei einer Installation ohne Docker (Einstellung `NODVARD_DECK_INSTANCE_FILE`, auch aus der `.env`, immer absolut, Vorgabe `/etc/nodvard-deck/instance`). Module lesen den Pfad nur hier, nie selbst aus der Umgebung; derselbe Pfad gilt auf fremden Servern, wenn ein Modul dort nach Deck sucht | — |
 
 Nicht am Kontext und bewusst nicht verfügbar: direkter Zugriff auf Kern-Tabellen, das
 `asyncio`-Loop-Objekt, andere Extensions (nur über `ctx.events` und deklarierte
@@ -644,6 +659,14 @@ ctx.capabilities.provide(ProxmoxHostProvider(ctx))
 | `BackupProvider` | backups (Proxmox-Jobs, restic …) | das Backup-Center |
 | `SearchProvider` | beliebig | die globale Suche |
 | `ConnectionReceiver` | backups (Art `proxmox`) | nichts – nur zwischen Erweiterungen: proxmox legt beim Verbinden mit Passwort gleich einen Zugang für backups an |
+| `GuestOps` | proxmox | nichts – nur zwischen Erweiterungen: begrenzter Zugriff auf Gäste (Zustand, eigene `nodvard-upd-*`-Snapshots, Starten und geordnetes Herunterfahren); der Anbieter prüft Host, Snapshot-Name und Aktion selbst und protokolliert jede Änderung; die Freigabe des Nutzers holt der Aufrufer ein |
+
+**`GuestOps`: Freigabe für Gast-Eingriffe.** `ctx.capabilities.query(GuestOps)` liefert einen Wrapper.
+Lesen bleibt ohne Freigabe möglich. `power` (Starten und geordnetes Herunterfahren), `snapshot_and_wait`
+und `delete_snapshot` brauchen eine aktive, freigegebene Aktionsausführung für genau diesen Gast mit
+Risikostufe `MEDIUM`, `HIGH` oder `CRITICAL`. `LOW` erlaubt keine Änderung, auch bei Automatik
+„selbstständig bis niedrig“. `rollback_and_restore` bleibt ausschließlich unter `HIGH` erlaubt,
+auch `CRITICAL` reicht dafür nicht. Bei Ablehnung wird der Anbieter nicht aufgerufen.
 
 **`ConnectionReceiver` – Zugang für eine andere Erweiterung.** Erweiterungen importieren einander nicht, und Geheimnisse
 gehen nie über den Ereignis-Bus. Legt eine Erweiterung beim Server einen Zugang für eine andere an (etwa „Proxmox VE“
@@ -699,6 +722,9 @@ Eine neue Quelle hinzufügen heißt: ein Objekt registrieren. Kein Kern-Code än
 bei einem Abbruch der alte Inhalt weg, und zeigen Quelle und Ziel auf dieselbe Datei, schnitte das Schreiben die
 Quelle selbst ab (die SFTP-Quelle der terminal-Extension schreibt dafür, wo es geht, in eine Temp-Datei im Zielordner und benennt sie
 danach um).
+
+Trägt der Eintrag, den `open_write` zurückgibt, in `metadata` einen Text unter `notice`, zeigt der Dateimanager ihn
+nach dem Hochladen hinter der Erfolgsmeldung (höchstens 200 Zeichen, reiner Text), etwa „wirkt erst nach einem Neustart“.
 
 Optional, bewusst **kein** Pflichtmitglied des Protokolls: `async file_identity(path) -> dict | None`. Damit
 erkennt der Kern vor einem Transfer, ob Quelle und Ziel dieselbe Datei sind (Link, `..`-Umweg, zweiter Eintrag

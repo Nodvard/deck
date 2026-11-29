@@ -52,6 +52,43 @@ def test_unreleased_fragments_have_no_audit_numbers():
         assert not re.search(r"\bbefund[-_ ]*\d+\b", content, re.IGNORECASE), path.name
 
 
+def test_ubuntu_cve_cache_is_listed_as_an_improvement():
+    loaded = changelog.load_changelog()
+    entries = [*loaded.unreleased, *(entry for release in loaded.versions for entry in release.entries)]
+    matches = [entry for entry in entries if "Ubuntu-Sicherheitsdaten" in entry.text and "einmal" in entry.text]
+    assert len(matches) == 1
+    assert matches[0].kind == "verbessert"
+
+
+def _repeated_entries(root: Path) -> list[str]:
+    published = {(e.kind, e.text): r.version for r in map(changelog.read_release, sorted((root / "versions").glob("*.toml")))
+                 for e in r.entries}
+    return [
+        f"{path.name} (schon in {published[(e.kind, e.text)]})"
+        for path in sorted((root / "unreleased").glob("*.toml"))
+        for e in changelog.read_fragment(path)
+        if (e.kind, e.text) in published
+    ]
+
+
+def test_no_unreleased_entry_repeats_a_published_one():
+    assert _repeated_entries(changelog.CHANGELOG_DIR) == []
+
+
+def test_sudo_setup_note_describes_the_connection_check():
+    loaded = changelog.load_changelog()
+    entries = [*loaded.unreleased, *(entry for release in loaded.versions for entry in release.entries)]
+    assert any("Prüfsumme" in entry.text and "sudo" in entry.text for entry in entries)
+    assert not any("ohne ausdrückliche Auswahl" in entry.text and "sudo" in entry.text for entry in entries)
+
+
+def test_repeated_entry_is_found(tmp_path):
+    _version_file(tmp_path, "0.14.3")
+    _fragment(tmp_path, "patch-vom-release-zweig")
+    _fragment(tmp_path, "anderer-eintrag", ENTRY.replace("Etwas ist neu.", "Etwas anderes."))
+    assert _repeated_entries(tmp_path) == ["patch-vom-release-zweig.toml (schon in 0.14.3)"]
+
+
 def test_fragment_names_have_no_review_labels():
     for path in (changelog.CHANGELOG_DIR / "unreleased").glob("*.toml"):
         assert "befund" not in path.stem.lower(), path.name
@@ -365,7 +402,7 @@ def test_invalid_area_is_rejected(bereich):
 def test_dock_filters_releases_and_fragments_and_keeps_unscoped_entries(tmp_path):
     body = ENTRY + "".join(
         f'[[entries]]\nkind = "verbessert"\ntext = "{bereich}."\nbereich = "{bereich}"\n'
-        for bereich in ("kern", "docker", "stacks-git", "image-updates", "proxmox", "documents")
+        for bereich in ("kern", "docker", "stacks-git", "image-updates", "proxmox", "documents", "shield", "files")
     )
     _version_file(tmp_path, "0.5.0", body)
     _version_file(tmp_path, "0.6.0", ENTRY + 'bereich = "proxmox"\n')
@@ -376,9 +413,9 @@ def test_dock_filters_releases_and_fragments_and_keeps_unscoped_entries(tmp_path
     assert [e.text for e in dock.unreleased] == expected
     assert [r.version for r in dock.versions] == ["0.5.0"]
     assert [e.text for e in dock.versions[0].entries] == expected
-    assert len(deck.unreleased) == 7
+    assert len(deck.unreleased) == 9
     assert [r.version for r in deck.versions] == ["0.6.0", "0.5.0"]
-    assert len(deck.versions[1].entries) == 7
+    assert len(deck.versions[1].entries) == 9
 
 
 def test_area_filter_uses_declared_editions(monkeypatch):

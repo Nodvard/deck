@@ -190,7 +190,7 @@ def test_environment_variable_is_read_leniently(monkeypatch, caplog):
     assert [reason.split("“", 1)[0] for reason in reasons] == ["„proxy.local", "„0.0.0.0/0"]
     monkeypatch.delenv("NODVARD_DECK_TRUSTED_PROXIES")
     monkeypatch.setenv("LATTICE_TRUSTED_PROXIES", "172.18.0.7")
-    assert trusted_proxies.env_entries(Settings()) == ["172.18.0.7"], "der alte Name gilt weiter"
+    assert trusted_proxies.env_entries(Settings()) is None, "der alte Name wird nicht mehr gelesen"
 
 
 @pytest.mark.asyncio
@@ -485,6 +485,50 @@ async def test_secure_cookie_behind_an_https_proxy(client, test_settings):
     async with _proxy_client("192.168.2.66") as untrusted:
         r = await _login(untrusted, forwarded_for="192.168.2.40", proto="https")
         assert r.status_code == 200 and not _is_secure(r.headers["set-cookie"]), "Kopfzeilen eines Fremden zählen nicht"
+
+
+@pytest.mark.asyncio
+async def test_new_environment_names_keep_proxy_session_protection(client, test_settings, monkeypatch):
+    from nodvard_deck import config
+    from nodvard_deck.main import app
+
+    monkeypatch.setenv("NODVARD_DECK_TRUSTED_PROXIES", PROXY)
+    monkeypatch.setenv("NODVARD_DECK_COOKIE_SECURE", "true")
+    settings = Settings(
+        env="dev",
+        data_dir=test_settings.data_dir,
+        database_url=test_settings.database_url,
+        master_key_path=test_settings.master_key_path,
+        vault_keyring_path=test_settings.vault_keyring_path,
+        jwt_secret_path=test_settings.jwt_secret_path,
+        setup_code=test_settings.setup_code,
+    )
+    assert settings.trusted_proxies == PROXY
+    assert settings.cookie_secure is True
+    entries = trusted_proxies.env_entries(settings)
+    assert entries == [PROXY]
+    trusted_proxies.apply(entries)
+    app.dependency_overrides[config.get_settings] = lambda: settings
+
+    try:
+        async with _proxy_client() as proxy:
+            await _bootstrap(proxy)
+            login = await _login(proxy, forwarded_for="192.168.2.40", proto="https")
+            assert login.status_code == 200
+            assert _is_secure(login.headers["set-cookie"])
+            assert login.headers["strict-transport-security"] == "max-age=31536000"
+            refresh = await proxy.post(
+                "https://test/api/v1/auth/refresh", json={},
+                headers={"X-Forwarded-Proto": "https", "X-Forwarded-For": "192.168.2.40"},
+            )
+            assert refresh.status_code == 200
+            assert _is_secure(refresh.headers["set-cookie"])
+            assert refresh.headers["strict-transport-security"] == "max-age=31536000"
+        async with _proxy_client("192.168.2.66") as untrusted:
+            response = await untrusted.get("/api/v1/health", headers={"X-Forwarded-Proto": "https"})
+            assert "strict-transport-security" not in response.headers
+    finally:
+        app.dependency_overrides[config.get_settings] = lambda: test_settings
 
 
 # ---------------------------------------------------------------------------

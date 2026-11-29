@@ -1,10 +1,10 @@
 // ../../_shared/frontend/src/cardTable.ts
-var CARD_TABLE = "block w-full text-sm sm:table";
-var CARD_HEAD = "hidden sm:table-header-group";
-var CARD_BODY = "block sm:table-row-group sm:divide-y sm:divide-white/5";
-var CARD_ROW = "relative mb-3 flex flex-col rounded-lg border border-white/10 p-3 sm:static sm:mb-0 sm:table-row sm:rounded-none sm:border-0 sm:p-0";
-var CARD_CELL_PLAIN = "block empty:hidden sm:table-cell sm:empty:table-cell";
-var CARD_CELL = `${CARD_CELL_PLAIN} before:mb-0.5 before:block before:text-xs before:opacity-60 before:content-[attr(data-label)] sm:before:hidden`;
+var CARD_TABLE = "block w-full text-sm min-[900px]:table";
+var CARD_HEAD = "hidden min-[900px]:table-header-group";
+var CARD_BODY = "block min-[900px]:table-row-group min-[900px]:divide-y min-[900px]:divide-white/5";
+var CARD_ROW = "relative mb-3 flex flex-col rounded-lg border border-white/10 p-3 min-[900px]:static min-[900px]:mb-0 min-[900px]:table-row min-[900px]:rounded-none min-[900px]:border-0 min-[900px]:p-0";
+var CARD_CELL_PLAIN = "block empty:hidden min-[900px]:table-cell min-[900px]:empty:table-cell";
+var CARD_CELL = `${CARD_CELL_PLAIN} before:mb-0.5 before:block before:text-xs before:opacity-60 before:content-[attr(data-label)] min-[900px]:before:hidden`;
 
 // src/BackupsPage.tsx
 import { Fragment as Fragment4, useCallback as useCallback2, useEffect as useEffect6, useRef as useRef2, useState as useState5 } from "react";
@@ -1605,7 +1605,7 @@ function BackupsPage() {
       UnprotectedSection,
       {
         inventory,
-        defaultStorage: Object.entries((jobs ?? []).reduce((acc, j) => j.storage ? { ...acc, [j.storage]: (acc[j.storage] ?? 0) + 1 } : acc, {})).sort((a, b) => b[1] - a[1])[0]?.[0] ?? "",
+        defaultStorage: Object.entries((jobs ?? []).filter((j) => !j.read_only).reduce((acc, j) => j.storage ? { ...acc, [j.storage]: (acc[j.storage] ?? 0) + 1 } : acc, {})).sort((a, b) => b[1] - a[1])[0]?.[0] ?? "",
         onChanged: load
       }
     ),
@@ -1676,8 +1676,9 @@ function BackupsPage() {
               "button",
               {
                 type: "button",
-                disabled: busy === job.job_ref,
+                disabled: job.read_only || busy === job.job_ref,
                 onClick: () => void retry(job),
+                title: job.read_only ? "Beispieldaten k\xF6nnen nur angesehen werden." : void 0,
                 className: job.last_status === "failed" ? "rounded bg-red-500/20 px-2 py-1 text-xs hover:bg-red-500/30 disabled:opacity-40" : "px-2 py-1 text-xs border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition disabled:opacity-40",
                 children: job.last_status === "failed" ? "Erneut versuchen" : "Jetzt sichern"
               }
@@ -1686,12 +1687,14 @@ function BackupsPage() {
               "button",
               {
                 type: "button",
+                disabled: job.read_only,
                 onClick: () => setEditing(editing === job.job_ref ? null : job.job_ref),
-                className: "px-2 py-1 text-xs border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition",
+                title: job.read_only ? "Beispieldaten k\xF6nnen nur angesehen werden." : void 0,
+                className: "px-2 py-1 text-xs border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition disabled:opacity-40",
                 children: "Job bearbeiten"
               }
             ),
-            inventory && canRestore(inventory.get(`${job.connection}/${job.vmid}`)) && /* @__PURE__ */ jsx6(
+            !job.read_only && inventory && canRestore(inventory.get(`${job.connection}/${job.vmid}`)) && /* @__PURE__ */ jsx6(
               "button",
               {
                 type: "button",

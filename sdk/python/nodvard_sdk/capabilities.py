@@ -20,11 +20,16 @@ from .types import (
     FileEntry,
     FilePlace,
     FileSourceCaps,
+    GuestInfo,
+    GuestReadError,
+    GuestResult,
+    GuestSnapshot,
     Host,
     HostStatus,
     Notification,
     Page,
     SourceInfo,
+    StorageFree,
 )
 
 
@@ -165,6 +170,10 @@ class FileSource(Protocol):
     # Optional: `host_id: str | None`. Steht die Quelle für einen Server (etwa SFTP auf einen Host), nennt sie hier
     # seine Kennung; der Dateimanager zeigt dann Status und Betriebssystem des Servers neben der Quelle. Kein
     # Pflichtmitglied; der Kern liest es mit `getattr(source, "host_id", None)`.
+    #
+    # Optional: `host_paths: bool`. Zeigt eine Quelle mit `host_id` nicht die Pfade des Servers selbst, sondern eigene
+    # (etwa nur die Ordner eines Bots), setzt sie `False`. Dann öffnet der Dateimanager weder wichtige Orte noch Links
+    # auf den Server in ihr. Ohne Angabe gilt `True`.
 
     source_id: str
     label: str
@@ -340,6 +349,37 @@ class ConnectionReceiver(Protocol):
         ...
 
 
+# Der Anbieter prüft in jeder Methode selbst Host, Snapshot-Namen (Präfix `nodvard-upd-`) und Aktion, schaltet nie hart aus
+# und protokolliert jede Änderung. `ctx.capabilities.query(GuestOps)` bindet Änderungen an die aktive Freigabe für
+# diesen Gast ab MEDIUM, Zurücksetzen nur an HIGH. Der Anbieter muss in `requires` stehen.
+@runtime_checkable
+class GuestOps(Protocol):
+    """Begrenzte Eingriffe in Gäste eines Hypervisors: Zustand lesen, Update-Snapshots, Starten, Herunterfahren."""
+
+    async def guest_info(self, host: Host) -> GuestInfo | None: ...
+    async def snapshots(self, host: Host) -> list[GuestSnapshot] | GuestReadError:
+        """Snapshots ohne den Pseudo-Eintrag des laufenden Zustands; `GuestReadError` bei einem Lesefehler."""
+        ...
+    async def storage_free(self, host: Host) -> StorageFree | None:
+        """`None`, wenn der Platz nicht zu ermitteln ist."""
+        ...
+    async def busy(self, host: Host) -> str | GuestReadError | None:
+        """Ein Satz bei laufender Sicherung oder Gast-Aufgabe, `None` bei freiem Knoten, `GuestReadError` bei Lesefehlern."""
+        ...
+    async def snapshot_and_wait(self, host: Host, name: str, timeout_s: float) -> GuestResult:
+        """Legt den Snapshot an und meldet Erfolg erst, wenn die Aufgabe mit `OK` endete und der Snapshot gelistet ist.
+        Läuft sie länger als `timeout_s`, ist das ein Fehler."""
+        ...
+    async def delete_snapshot(self, host: Host, name: str) -> GuestResult: ...
+    async def power(self, host: Host, action: str, timeout_s: float) -> GuestResult:
+        """`action` ist `start` oder `shutdown`; hartes Ausschalten gibt es nicht."""
+        ...
+    async def rollback_and_restore(self, host: Host, name: str, restore_power: str) -> GuestResult:
+        """Rollt auf den Snapshot zurück und bringt den Gast danach in den Zustand `restore_power` (`running` oder
+        `stopped`)."""
+        ...
+
+
 ALL_CAPABILITIES: tuple[type, ...] = (
     HostProvider,
     MetricsProvider,
@@ -358,6 +398,7 @@ ALL_CAPABILITIES: tuple[type, ...] = (
     SearchProvider,
     CommandRunner,
     ConnectionReceiver,
+    GuestOps,
 )
 """Der Kern iteriert hierüber, um zu erkennen, welche Capability eine Registrierung
 erfüllt. Neue Protokolle müssen hier eingetragen werden, sonst sieht der Loader sie nicht."""

@@ -1,0 +1,56 @@
+# Nodvard Deck ohne Docker. Angelegt von deploy/native/install.py, Einstellungen in /etc/nodvard-deck/deck.env.
+[Unit]
+Description=Nodvard Deck
+After=network-online.target
+Wants=network-online.target
+# Startet der Dienst wiederholt nicht (etwa eine falsche Einstellung), gibt systemd nach fünf Versuchen auf.
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=nodvard-deck
+Group=nodvard-deck
+WorkingDirectory=/opt/nodvard-deck/current
+Environment=PATH=/opt/nodvard-deck/current/venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=NODVARD_DECK_ENV=prod
+Environment=NODVARD_DECK_DATA_DIR=/var/lib/nodvard-deck
+Environment=NODVARD_DECK_DATABASE_URL=sqlite+aiosqlite:////var/lib/nodvard-deck/lattice.db
+Environment=NODVARD_DECK_MASTER_KEY_PATH=/var/lib/nodvard-deck/master.key
+Environment=NODVARD_DECK_VAULT_KEYRING_PATH=/var/lib/nodvard-deck/vault_keyring.json
+Environment=NODVARD_DECK_JWT_SECRET_PATH=/var/lib/nodvard-deck/jwt_secret.key
+Environment=NODVARD_DECK_IMAGE_INFO_PATH=/opt/nodvard-deck/current/install-info.json
+Environment=NODVARD_DECK_INSTANCE_FILE=/etc/nodvard-deck/instance
+EnvironmentFile=/etc/nodvard-deck/deck.env
+ExecStart=/opt/nodvard-deck/current/deploy/start.sh /var/lib/nodvard-deck /opt/nodvard-deck/current/venv/bin/python -m uvicorn nodvard_deck.main:app --ws-max-size 1048576 --no-proxy-headers
+# 75 heißt „neu starten“ (Neustart über die Oberfläche, „Neu versuchen“ auf der Notseite), 2 ein Aufruf- oder
+# Einstellungsfehler, der beim nächsten Versuch genauso scheitert.
+Restart=on-failure
+RestartSec=2
+RestartPreventExitStatus=2
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+# Die Namensauflösung von glibc liest die eigenen Adressen über AF_NETLINK.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ReadWritePaths=/var/lib/nodvard-deck
+ReadWritePaths=-/backups
+
+[Install]
+WantedBy=multi-user.target

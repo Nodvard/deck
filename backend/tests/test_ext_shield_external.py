@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import math
 import ssl
 import sys
+import warnings
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -136,7 +139,7 @@ async def test_service_targets_keep_custom_hostname_and_ignore_other_hosts(exter
     address, ports = scan.call_args.args
     assert address == host.address
     assert {2222, 10443, 12345, 12346} <= set(ports)
-    assert 45678 not in ports
+    assert len(ports) <= 128
     targets = {(call.args[0], call.args[1]) for call in certificate.call_args_list}
     assert targets == {("app.example.test", 10443), ("metadata.example.test", 9443), ("192.0.2.10", 12346)}
 
@@ -172,14 +175,14 @@ async def test_missing_host_and_dns_failure_are_unavailable(external, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_scan_limit_marks_result_incomplete(external, monkeypatch):
+async def test_scan_includes_all_tcp_ports_without_service_limit(external, monkeypatch):
     ctx = _ctx(services=[{"host_id": "h1", "published_ports": list(range(20000, 20200))}])
     scan = AsyncMock(return_value={22: "open"})
     monkeypatch.setattr(external, "_scan_ports", scan)
-    result = await external.check_host(ctx, "h1")
-    assert len(scan.call_args.args[1]) == external.MAX_PORTS
-    assert set(external.COMMON_PORTS) <= set(scan.call_args.args[1])
-    assert result["status"] == "unavailable"
+    result = await external.check_host(ctx, "h1", scan_all_ports=True)
+    assert set(scan.call_args.args[1]) == set(range(1, 65536))
+    assert len(scan.call_args.args[1]) == 65535
+    assert result["status"] == "ok"
 
 
 @pytest.mark.asyncio
@@ -245,6 +248,81 @@ async def test_only_explicit_protocol_rejection_is_conclusive(external, monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("version, accepted", [
+    (ssl.TLSVersion.TLSv1_2, []),
+    (ssl.TLSVersion.TLSv1, ["TLS 1.0", "TLS 1.1"]),
+    (ssl.TLSVersion.TLSv1_1, ["TLS 1.1"]),
+])
+async def test_protocol_probe_overrides_local_protocol_blocks(external, monkeypatch, tmp_path, version, accepted):
+    if not ssl.HAS_TLSv1 or not ssl.HAS_TLSv1_1:
+        pytest.skip("OpenSSL wurde ohne TLS 1.0 oder TLS 1.1 gebaut")
+    der, key = _certificate("localhost", with_key=True)
+    cert_path = tmp_path / "certificate.pem"
+    key_path = tmp_path / "key.pem"
+    cert_path.write_bytes(x509.load_der_x509_certificate(der).public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
+    ))
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(cert_path, key_path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        server_context.minimum_version = version
+        server_context.maximum_version = ssl.TLSVersion.TLSv1_2
+        server_context.options &= ~(ssl.OP_NO_TLSv1 | ssl.OP_NO_TLSv1_1)
+    server_context.set_ciphers("ALL:@SECLEVEL=0")
+    unverified_context = external._unverified_context
+
+    def blocked_context():
+        context = unverified_context()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            context.options |= ssl.OP_NO_TLSv1 | ssl.OP_NO_TLSv1_1
+        return context
+
+    async def handshake(hostname, port, context):
+        client_in, client_out = ssl.MemoryBIO(), ssl.MemoryBIO()
+        server_in, server_out = ssl.MemoryBIO(), ssl.MemoryBIO()
+        client = context.wrap_bio(client_in, client_out, server_hostname=hostname)
+        server = server_context.wrap_bio(server_in, server_out, server_side=True)
+        for _ in range(10):
+            try:
+                client.do_handshake()
+                return client.getpeercert(binary_form=True), client.version()
+            except ssl.SSLWantReadError:
+                pass
+            server_in.write(client_out.read())
+            try:
+                server.do_handshake()
+            except ssl.SSLWantReadError:
+                pass
+            except ssl.SSLError:
+                if not server_out.pending:
+                    raise
+            client_in.write(server_out.read())
+        pytest.fail("TLS-Handshake wurde nicht abgeschlossen")
+
+    monkeypatch.setattr(external, "_unverified_context", blocked_context)
+    monkeypatch.setattr(external, "_handshake", handshake)
+    result = await external._certificate("localhost", 8006, datetime.now(UTC).timestamp())
+    assert result["error"] is None
+    assert result["weak_protocols"] == accepted
+    assert result["protocol_check_available"] is True
+    assert not any("vollständig" in warning for warning in result["warnings"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", [
+    "NO_PROTOCOLS_AVAILABLE", "NO_CIPHERS_AVAILABLE", "SSLV3_ALERT_HANDSHAKE_FAILURE",
+])
+async def test_local_or_ambiguous_tls_errors_remain_incomplete(external, monkeypatch, reason):
+    error = ssl.SSLError(reason)
+    error.reason = reason
+    monkeypatch.setattr(external, "_handshake", AsyncMock(side_effect=error))
+    assert await external._weak_protocols("localhost", 8006) == ([], False)
+
+
+@pytest.mark.asyncio
 async def test_connect_scan_uses_real_local_tcp_listener(external):
     connected = asyncio.Event()
 
@@ -259,6 +337,107 @@ async def test_connect_scan_uses_real_local_tcp_listener(external):
         assert await external._connect("127.0.0.1", port) == "open"
         await asyncio.wait_for(connected.wait(), 1)
     assert await external._connect("127.0.0.1", port) == "closed"
+
+
+@pytest.mark.asyncio
+async def test_external_finds_unknown_local_tcp_port(external, monkeypatch):
+    connected = asyncio.Event()
+
+    async def connection(reader, writer):
+        connected.set()
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(connection, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    connect = external._connect
+
+    async def probe(address, candidate):
+        if candidate == port:
+            return await connect(address, candidate)
+        return "closed"
+
+    monkeypatch.setattr(external, "_connect", probe)
+    ctx = _ctx(_host(address="127.0.0.1", credential_port=None))
+    async with server:
+        result = await external.check_host(ctx, "h1", scan_all_ports=True)
+        assert result["open_ports"] == [port]
+        await asyncio.wait_for(connected.wait(), 1)
+    assert result["status"] == "ok"
+    assert result["checked_ports"] == "all"
+    ctx.exec.run.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_partial_scan_keeps_found_ports_for_comparison(external, monkeypatch):
+    previous = {"status": "ok", "open_ports": [22], "checked_ports": [22, 45001]}
+    states = dict.fromkeys(range(1, 65536), "unchecked") | {22: "closed", 45001: "open"}
+    monkeypatch.setattr(external, "_scan_ports", AsyncMock(return_value=states))
+    result = await external.check_host(_ctx(), "h1", previous, scan_all_ports=True)
+    assert result["status"] == "warning"
+    assert result["open_ports"] == [45001]
+    assert result["checked_ports"] == [22, 45001]
+    assert result["error"] is None
+    assert result["new_ports"] == [45001]
+    assert any("2 von 65535" in warning for warning in result["warnings"])
+    assert previous["open_ports"] == [22]
+
+
+@pytest.mark.asyncio
+async def test_scan_timeout_keeps_completed_ports_and_closes_workers(external, monkeypatch):
+    active = 0
+
+    async def connect(address, port):
+        nonlocal active
+        if port == 1:
+            return "open"
+        active += 1
+        try:
+            await asyncio.Event().wait()
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(external, "_connect", connect)
+    monkeypatch.setattr(external, "SCAN_TIMEOUT_S", 0.01, raising=False)
+    monkeypatch.setattr(external, "MAX_PARALLEL", 2)
+    result = await asyncio.wait_for(external._scan_ports("127.0.0.1", [1, 2, 3]), 1)
+    assert result == {1: "open", 2: "unchecked", 3: "unchecked"}
+    assert active == 0
+
+
+@pytest.mark.asyncio
+async def test_scan_uses_bounded_worker_tasks(external, monkeypatch):
+    tasks = set(asyncio.all_tasks())
+    peak = 0
+
+    async def connect(address, port):
+        nonlocal peak
+        peak = max(peak, len(set(asyncio.all_tasks()) - tasks))
+        await asyncio.sleep(0)
+        return "closed"
+
+    monkeypatch.setattr(external, "_connect", connect)
+    monkeypatch.setattr(external, "MAX_PARALLEL", 2)
+    ports = list(range(1, 1001))
+    result = await external._scan_ports("127.0.0.1", ports)
+    assert result == dict.fromkeys(ports, "closed")
+    assert peak <= 2
+
+
+@pytest.mark.asyncio
+async def test_open_address_does_not_wait_for_second_address(external, monkeypatch):
+    answers = [(None, None, None, None, (address, 0)) for address in ("127.0.0.1", "::1")]
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", AsyncMock(return_value=answers))
+
+    async def connect(address, port):
+        if address == "127.0.0.1":
+            return "open"
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(external, "_connect", connect)
+    monkeypatch.setattr(external, "SCAN_TIMEOUT_S", 0.01, raising=False)
+    result = await asyncio.wait_for(external._scan_ports("localhost", [45001]), 1)
+    assert result == {45001: "open"}
 
 
 @pytest.mark.asyncio
@@ -305,8 +484,9 @@ async def test_scan_limits_concurrent_connections(external, monkeypatch):
         return "closed"
 
     monkeypatch.setattr(external, "_connect", connect)
-    result = await external._scan_ports("127.0.0.1", list(range(20, 40)))
-    assert len(result) == 20
+    ports = list(range(1, external.MAX_PARALLEL * 2 + 1))
+    result = await external._scan_ports("127.0.0.1", ports)
+    assert len(result) == len(ports)
     assert peak == external.MAX_PARALLEL
 
 
@@ -315,3 +495,140 @@ async def test_cancellation_is_propagated(external, monkeypatch):
     monkeypatch.setattr(external, "_scan_ports", AsyncMock(side_effect=asyncio.CancelledError()))
     with pytest.raises(asyncio.CancelledError):
         await external.check_host(_ctx(), "h1")
+
+
+@pytest.mark.asyncio
+async def test_drop_host_keeps_comparable_partial_result(external, monkeypatch):
+    monkeypatch.setattr(external, "SCAN_TIMEOUT_S", 0.03)
+    monkeypatch.setattr(external, "MAX_PARALLEL", 2)
+    opened = {2222}
+    active = 0
+
+    async def connect(address, port):
+        nonlocal active
+        active += 1
+        try:
+            if port in opened:
+                return "open"
+            await asyncio.sleep(0.005)
+            return "filtered"
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(external, "_connect", connect)
+    ctx = _ctx(_host(address="127.0.0.1"))
+    first = await external.check_host(ctx, "h1", scan_all_ports=True)
+    assert first["status"] == "warning"
+    assert first["open_ports"] == [2222]
+    assert active == 0
+    opened.add(1)
+    second = await external.check_host(ctx, "h1", first, scan_all_ports=True)
+    assert second["new_ports"] == [1]
+    assert active == 0
+
+
+@pytest.mark.asyncio
+async def test_host_budget_allows_slow_catalog_scan_and_certificates(external, monkeypatch):
+    timeout = asyncio.timeout
+    scale = 0.01
+    monkeypatch.setattr(external.asyncio, "timeout", lambda seconds: timeout(seconds * scale))
+
+    async def services(*args):
+        await asyncio.sleep(external.CATALOG_TIMEOUT_S * scale)
+        return [{"port": 10000 + n, "scheme": "https"} for n in range(external.MAX_CERTIFICATES)], [], True
+
+    async def scan(*args, **kwargs):
+        await asyncio.sleep(external.SCAN_TIMEOUT_S * scale)
+        return {22: "open"}
+
+    async def certificate(*args):
+        await asyncio.sleep(4 * (external.TLS_TIMEOUT_S + 0.25) * scale)
+        return {"status": "ok"}
+
+    monkeypatch.setattr(external, "_services", services)
+    monkeypatch.setattr(external, "_scan_ports", scan)
+    monkeypatch.setattr(external, "_certificate", certificate)
+    result = await external.check_host(_ctx(), "h1")
+    assert len(result["certificates"]) == external.MAX_CERTIFICATES
+    assert result["error"] is None
+    certificate_budget = math.ceil(external.MAX_CERTIFICATES / 2) * 4 * (external.TLS_TIMEOUT_S + 0.25)
+    assert external.HOST_TIMEOUT_S > external.CATALOG_TIMEOUT_S + external.SCAN_TIMEOUT_S + certificate_budget
+
+
+@pytest.mark.asyncio
+async def test_full_scan_baseline_is_compact_and_can_be_compared(external, monkeypatch):
+    scan = AsyncMock(return_value=dict.fromkeys(range(1, 65536), "closed"))
+    monkeypatch.setattr(external, "_scan_ports", scan)
+    first = await external.check_host(_ctx(), "h1", scan_all_ports=True)
+    assert len(json.dumps(first["checked_ports"])) < 100
+    scan.return_value[65000] = "open"
+    second = await external.check_host(_ctx(), "h1", first, scan_all_ports=True)
+    assert second["new_ports"] == [65000]
+
+
+@pytest.mark.asyncio
+async def test_default_scan_remains_limited_and_low_concurrency(external, monkeypatch):
+    active = 0
+    peak = 0
+    ports = set()
+
+    async def connect(address, port):
+        nonlocal active, peak
+        ports.add(port)
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+        return "closed"
+
+    monkeypatch.setattr(external, "_connect", connect)
+    result = await external.check_host(_ctx(_host(address="127.0.0.1")), "h1")
+    assert result["status"] == "ok"
+    assert {22, 443, 2222} <= ports
+    assert len(ports) <= 128
+    assert peak <= 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("previous", [None, {"status": "ok", "open_ports": [22], "checked_ports": [22]}])
+async def test_partial_warning_explains_cause_and_next_step(external, monkeypatch, previous):
+    states = dict.fromkeys(range(1, 65536), "unchecked") | {22: "open"}
+    monkeypatch.setattr(external, "_scan_ports", AsyncMock(return_value=states))
+    result = await external.check_host(_ctx(), "h1", previous, scan_all_ports=True)
+    message = " ".join(result["warnings"])
+    assert "Firewall" in message
+    assert "Prüfe" in message
+    assert "Teilergebnis" in message
+    assert result["error"] is None
+
+
+@pytest.mark.asyncio
+async def test_first_failed_scan_does_not_claim_existing_baseline(external, monkeypatch):
+    monkeypatch.setattr(external, "_scan_ports", AsyncMock(return_value={22: "unknown"}))
+    result = await external.check_host(_ctx(), "h1")
+    assert "bleibt erhalten" not in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_host_check_closes_scan_workers(external, monkeypatch):
+    entered = asyncio.Event()
+    active = 0
+
+    async def connect(address, port):
+        nonlocal active
+        active += 1
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(external, "_connect", connect)
+    task = asyncio.create_task(external.check_host(_ctx(_host(address="127.0.0.1")), "h1"))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert active == 0

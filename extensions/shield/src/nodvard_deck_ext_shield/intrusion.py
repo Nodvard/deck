@@ -170,7 +170,8 @@ class Port:
 
     @property
     def public(self) -> bool:
-        return not (self.address.startswith("127.") or self.address in ("::1", "[::1]") or self.address.startswith("[::ffff:127."))
+        address, _, device = self.address.strip("[]").partition("%")
+        return not (device == "lo" or address.startswith("127.") or address == "::1" or address.startswith("::ffff:127."))
 
 
 @dataclass
@@ -441,7 +442,6 @@ def parse_ports(lines: list[str], *, dynamic_processes: list[str] | None = None,
         addr, _, port = local.rpartition(":")
         if not port.isdigit():
             continue
-        addr = addr.split("%")[0]
         proc = m.group("proc")
         num = int(port)
         proto = m.group("proto")
@@ -452,7 +452,7 @@ def parse_ports(lines: list[str], *, dynamic_processes: list[str] | None = None,
             lower = proc.lower()
             span = next(((r.low, r.high) for r in ranges or () if r.process == lower and r.proto == proto
                          and r.low <= num <= r.high), None)
-            allowed = lower in extra or (lower in builtin and _builtin_allows(lower, proto, addr))
+            allowed = lower in extra or (lower in builtin and _builtin_allows(lower, proto, addr.split("%")[0]))
             dynamic = span is not None or (allowed and (
                 num >= dynamic_min
                 or (lower in RESERVED_DYNAMIC_PROCESSES and RESERVED_DYNAMIC_PORT_MIN <= num <= RESERVED_DYNAMIC_PORT_MAX)

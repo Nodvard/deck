@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -110,6 +111,55 @@ async def test_closes_findings_below_the_folder_and_adds_it_to_the_exclusions(sh
     assert await _status(defender) == {"a": "ignored", "b": "ignored", "c": "detected", "d": "detected", "e": "detected", "f": "detected"}
     assert stored["exclude_paths"] == ["/srv/medien", BIN]
     assert stored["auto_quarantine"] is True
+
+
+async def test_settings_changes_keep_existing_findings_open(shield, monkeypatch):
+    import nodvard_deck_ext_shield as module
+
+    defender, stored = shield
+    ctx = MagicMock()
+    ctx.settings.get = defender._ctx.settings.get
+    ctx.db.session = defender._ctx.db.session
+    for name in ("register_jobs", "register_check_job", "register_report_job"):
+        monkeypatch.setattr(module, name, AsyncMock())
+    extension = module.Extension()
+    await extension.setup(ctx)
+
+    stored["exclude_paths"] = [BIN, "/srv/upload"]
+    await extension.on_settings_changed(ctx, dict(stored))
+    assert set((await _status_all(extension._defender)).values()) == {"detected"}
+
+
+async def test_folder_actions_close_distributed_findings_only_on_the_chosen_server(shield):
+    from nodvard_deck_ext_shield.models import FindingRecord
+
+    defender, stored = shield
+    folders = [f"/usr/share/archive-{i}/files" for i in range(150)]
+    async with defender._ctx.db.session() as session:
+        for i, folder in enumerate(folders):
+            for suffix, host_id, path in (
+                ("direct", "h1", f"{folder}/1.zip"),
+                ("sub", "h1", f"{folder}/sub/2.zip"),
+                ("other", "h2", f"{folder}/1.zip"),
+            ):
+                session.add(FindingRecord(
+                    id=f"bulk-{i}-{suffix}", host_id=host_id, host_name=host_id, path=path,
+                    signature="X", status="detected", detected_at=datetime.now(UTC),
+                ))
+        session.add(FindingRecord(
+            id="quarantine", host_id="h1", host_name="h1", path=f"{folders[0]}/sicher.zip",
+            signature="X", status="quarantined", detected_at=datetime.now(UTC),
+        ))
+
+    for folder in folders:
+        assert await defender.exclude_folder_for_findings("h1", folder) == (folder, 2)
+    status = await _status_all(defender)
+    for i in range(len(folders)):
+        assert status[f"bulk-{i}-direct"] == status[f"bulk-{i}-sub"] == "ignored"
+        assert status[f"bulk-{i}-other"] == "detected"
+    assert status["quarantine"] == "quarantined"
+    assert {key: status[key] for key in "abcdef"} == dict.fromkeys("abcdef", "detected")
+    assert stored["exclude_paths"] == ["/srv/medien", *folders]
 
 
 async def test_a_folder_already_excluded_is_not_added_twice(shield):

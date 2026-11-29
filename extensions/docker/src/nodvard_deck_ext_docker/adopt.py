@@ -23,6 +23,7 @@ from .compose_errors import COMPOSE_MISSING, scrub_compose_output
 from .env_values import valid_env_names
 from .image_apply import MAX_FILES, PROJECT_RE, _valid_path, is_self_image
 from .image_updates import _write_atomic
+from .locks import StackLocks, busy_text
 from .stacks import NO_FILE, DockerStacks, Stack, StackProblem, compose_argv, first_reason, read_file
 
 log = logging.getLogger(__name__)
@@ -223,6 +224,7 @@ class _AdoptIn(BaseModel):
 
 def adopt_routes(
     ctx: Any, stacks: DockerStacks, adopted: AdoptedStacks, docker_host: Callable[[str], Awaitable[Any]],
+    locks: StackLocks,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -286,20 +288,23 @@ def adopt_routes(
     @router.delete(
         "/hosts/{host_id}/stacks/{project}/adopt",
         responses={code: {"description": HTTPStatus(code).phrase, "content": {"application/json": {}}}
-                   for code in (400, 404, 503,)},
+                   for code in (400, 404, 409, 503,)},
     )
     async def release(host_id: str, project: str, actor: Any = Depends(ctx.api.current_actor)) -> dict:
         """Vergisst die Übernahme; Stack, Datei und Container bleiben, wie sie sind."""
         host = await docker_host(host_id)
         if not PROJECT_RE.match(project):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Ungültiger Stack-Name.")
-        try:
-            removed = await adopted.remove(host.id, project)
-        except StoreProblem as exc:
-            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
-        if not removed:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Der Stack „{project}“ ist nicht übernommen.")
-        await _audit(ctx, "docker.stack_release", host.id, project, actor, {})
+        with locks.hold(host.id, project, "Übernahme aufheben") as busy:
+            if busy is not None:
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=busy_text(busy))
+            try:
+                removed = await adopted.remove(host.id, project)
+            except StoreProblem as exc:
+                raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+            if not removed:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Der Stack „{project}“ ist nicht übernommen.")
+            await _audit(ctx, "docker.stack_release", host.id, project, actor, {})
         return {"project": project, "adopted": False}
 
     return router

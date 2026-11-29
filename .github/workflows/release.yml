@@ -421,6 +421,7 @@ jobs:
             IMAGE=${{ env.DOCK_IMAGE_NAME }}
             EDITION=dock
             NODVARD_DECK_EXTENSIONS=docker
+            APT_REFRESH=${{ github.run_id }}
           cache-from: |
             type=gha
             type=gha,scope=dock

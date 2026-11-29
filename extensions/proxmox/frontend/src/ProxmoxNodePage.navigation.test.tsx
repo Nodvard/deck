@@ -11,8 +11,7 @@ import { renderInShell } from "../../../_shared/frontend/src/testShell";
 vi.mock("../../../../frontend/src/lib/catalog", () => ({
   usePages: () => ({ data: [{ ext_id: "proxmox", path: "/nodes", component: "ProxmoxNodePage" }], isLoading: false }),
 }));
-// ExtensionPage lädt das Bundle per import(url); hier wird es durch die echte Seite aus den Quellen ersetzt.
-vi.mock("/api/v1/extensions/proxmox/frontend/index.js?v=dev", async () => ({ ProxmoxNodePage: (await import("./ProxmoxNodePage")).ProxmoxNodePage }));
+const bundle = async () => ({ ProxmoxNodePage: (await import("./ProxmoxNodePage")).ProxmoxNodePage });
 
 const HOSTS = [
   { id: "h-node", name: "pve-pve2-pve2", display_name: "Proxmox-Knoten pve2", status: "up", kind: "hypervisor", provider_ref: "pve2/node/pve2" },
@@ -59,7 +58,7 @@ afterEach(async () => {
 
 describe("Proxmox-Knoten in der echten Kern-Shell", () => {
   it("Link, Filter entfernen, derselbe Link erneut: der Verlauf ist wieder nur für diesen Gast", async () => {
-    renderInShell(LINKS);
+    renderInShell(LINKS, bundle);
     await tasksShown(2);
 
     click("Aufgabenverlauf docker");
@@ -78,7 +77,7 @@ describe("Proxmox-Knoten in der echten Kern-Shell", () => {
   });
 
   it("Zurück und Vor folgen", async () => {
-    renderInShell(LINKS);
+    renderInShell(LINKS, bundle);
     await tasksShown(2);
     click("Aufgabenverlauf docker");
     await tasksShown(1);

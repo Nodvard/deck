@@ -132,7 +132,9 @@ async def test_each_module_with_a_helper_gets_one_item_after_root(client, module
     assert "helper:fake-c" not in ids, "ohne Hilfsskript kein Punkt"
     items = {item["id"]: item for item in r.json()["items"]}
     assert (items["helper:fake-a"]["status"], items["helper:fake-a"]["label"]) == ("ok", "Hilfsskript für Modul fake-a")
-    assert items["helper:fake-a"]["detail"] == "Version 2, nur root kann es ändern. Eigene sudo-Regel vorhanden."
+    assert items["helper:fake-a"]["detail"] == (
+        "Version 2, nur root kann es ändern. Eigene sudo-Regel ohne Prüfsummenbindung vorhanden."
+    )
     # Volle Regel gesetzt, Skript fehlt: ein Hinweis (gelb), kein Fehler, und nicht mehr „Alles in Ordnung“.
     assert items["helper:fake-b"]["status"] == "warn" and "Fehlt auf dem Server" in items["helper:fake-b"]["detail"]
     assert "Server neu einrichten" in items["helper:fake-b"]["hint"]
@@ -330,7 +332,9 @@ async def test_helper_rules_alone_are_enough_when_every_module_has_one(client, h
     r = await client.post(CHECK.format(host_id), headers=headers)
     items = {item["id"]: item for item in r.json()["items"]}
     assert (items["root"]["status"], items["root"]["detail"]) == ("ok", ENOUGH)
-    assert items["helper:fake-a"]["detail"] == "Version 2, nur root kann es ändern. Eigene sudo-Regel vorhanden."
+    assert items["helper:fake-a"]["detail"] == (
+        "Version 2, nur root kann es ändern. Eigene sudo-Regel ohne Prüfsummenbindung vorhanden."
+    )
     assert items["helper:fake-b"]["status"] == "ok" and r.json()["ok"] is True
 
 
@@ -347,7 +351,12 @@ async def test_a_rule_with_the_checksum_counts_only_for_that_content(
     fake_probe[check] = (0, _answer(_present(SHIELD), _present(OTHER), sudo_list=pinned), "")
     items = await _items(client, headers, host_id)
     assert (items["root"]["status"], items["root"]["detail"]) == ("ok", ENOUGH)
-    assert items["helper:fake-a"]["detail"].endswith("Eigene sudo-Regel vorhanden.")
+    assert items["helper:fake-a"]["detail"].endswith("Eigene sudo-Regel mit Prüfsummenbindung vorhanden.")
+
+    plain = _tight(SHIELD, OTHER)
+    fake_probe[check] = (0, _answer(_present(SHIELD), _present(OTHER), sudo_list=plain), "")
+    items = await _items(client, headers, host_id)
+    assert items["helper:fake-a"]["detail"].endswith("Eigene sudo-Regel ohne Prüfsummenbindung vorhanden.")
 
     # Die Regel gehört zu einem anderen Inhalt: sudo würde das Skript nicht starten.
     other = pinned.replace(SHIELD.sha256, "1" * 64)

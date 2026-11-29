@@ -101,7 +101,7 @@ def test_upgrade_heads_migrates_core_and_inventory_branches_together(tmp_path: P
         heads = {r[0] for r in db.execute("SELECT version_num FROM alembic_version").fetchall()}
         # Vier unabhängige Zweige teilen sich die Tabelle für Migrationsstände.
         assert len(heads) == 4
-        assert {"c7d8e9f0a1b2", "a7b8c9d0e1f4", "c9d0e1f2a3b4"} <= heads
+        assert {"c7d8e9f0a1b2", "a7b8c9d0e1f4", "e1f2a3b4c5d6"} <= heads
     finally:
         db.close()
 

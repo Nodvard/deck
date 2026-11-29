@@ -11,7 +11,7 @@ const INFO: SystemInfo = {
   host: { id: "h-pi", name: "Raspberry Pi", address: "192.168.1.72" },
   os: "Debian GNU/Linux 13 (trixie)", kernel: "6.18.39+rpt-rpi-v8", arch: "aarch64", hostname: "Raspberry Pi",
   uptime_s: 70454, load: [0.58, 1, 0.76], cpus: 4, cpu_percent: 3,
-  mem_total: 3885880 * 1024, mem_available: 2171408 * 1024, swap_total: 2097148 * 1024, swap_used: 1487428 * 1024,
+  mem_total: 3885880 * 1024, mem_available: 700000 * 1024, swap_total: 2097148 * 1024, swap_used: 1487428 * 1024,
   disks: [
     { device: "/dev/sda2", fstype: "ext4", mount: "/", size: 250e9, used: 70e9, available: 167e9, percent: 29.4, tone: "good" },
     { device: "/dev/sdb1", fstype: "ext4", mount: "/mnt/daten", size: 100e9, used: 95e9, available: 5e9, percent: 95, tone: "danger" },
@@ -19,7 +19,7 @@ const INFO: SystemInfo = {
   failed_units: ["nginx.service"],
   updates: [{ package: "linux-image-rpi-v8", security: false }, { package: "openssl", security: true }],
   reboot_required: true, temperature_c: 44.3,
-  findings: [{ tone: "danger", text: "/mnt/daten zu 95 % voll" }, { tone: "warn", text: "Swap zu 71 % belegt – RAM knapp" }],
+  findings: [{ tone: "danger", text: "/mnt/daten zu 95 % voll" }, { tone: "warn", text: "Swap zu 71 % belegt, RAM knapp" }],
 };
 
 const LIVE: LiveData = {
@@ -645,7 +645,7 @@ it("390 px: Live-Messwerte und Dateisysteme sind Karten", async () => {
     ["live-network", ["Status", "Empfangen", "Gesendet", "Gesamt ↓ / ↑", "Fehler / verworfen"]],
     ["live-filesystems", ["Gerät", "Belegung", "Verwendet"]],
     ["processes", ["Name", "Benutzer", "CPU", "RAM"]],
-  ] as const) await cardTable(screen.getByTestId(id), [...labels]);
+  ] as const) await cardTable(screen.getByTestId(id), [...labels], "min-[900px]");
   fireEvent.click(screen.getByRole("tab", { name: "Zustand & Updates" }));
-  await cardTable(await screen.findByTestId("disks"), ["Gerät", "Belegung", "Frei"]);
+  await cardTable(await screen.findByTestId("disks"), ["Gerät", "Belegung", "Frei"], "min-[900px]");
 }, 30000);

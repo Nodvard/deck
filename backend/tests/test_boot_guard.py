@@ -255,8 +255,8 @@ def test_the_emergency_exit_has_no_way_back_when_the_migration_fails(ctx):
     assert ctx.state()["failure"]["kind"] == "migration_failed"
 
 
-@pytest.mark.parametrize("name", ["NODVARD_DECK_SKIP_PRE_MIGRATE_BACKUP", "LATTICE_SKIP_PRE_MIGRATE_BACKUP"])
-def test_the_emergency_exit_variable_has_a_new_and_an_old_name(name, monkeypatch, tmp_path):
+@pytest.mark.parametrize(("name", "read"), [("NODVARD_DECK_SKIP_PRE_MIGRATE_BACKUP", True), ("LATTICE_SKIP_PRE_MIGRATE_BACKUP", False)])
+def test_the_emergency_exit_variable_has_only_the_new_name(name, read, monkeypatch, tmp_path):
     from nodvard_deck import config
 
     for key in list(os.environ):
@@ -265,7 +265,7 @@ def test_the_emergency_exit_variable_has_a_new_and_an_old_name(name, monkeypatch
     monkeypatch.chdir(tmp_path)
     assert config.Settings().skip_pre_migrate_backup is False
     monkeypatch.setenv(name, "1")
-    assert config.Settings().skip_pre_migrate_backup is True
+    assert config.Settings().skip_pre_migrate_backup is read
 
 
 def test_a_new_installation_migrates_without_a_copy(ctx):

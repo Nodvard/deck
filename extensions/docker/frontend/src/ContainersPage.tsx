@@ -20,11 +20,14 @@ import { Button, EmptyState } from "../../../_shared/frontend/src/ui";
 import { deck } from "../../../_shared/frontend/src/deck";
 
 import { BulkProposeButton } from "./BulkPropose";
+import { EventsSection } from "./Events";
+import { formatDockerBytes } from "./format";
 import { runHostAction } from "./hostAction";
 import { ImageUpdateAction, UpdatePanel, type AppliedState, type ApplyingState, type ImageApply } from "./ImageUpdateApply";
 import { LogPanel } from "./Logs";
 import { OPERATE_NO_IMAGE_CHECK, OperateBadge } from "./operate";
 import { RegistriesSection } from "./Registries";
+import { RESTART_LABEL, RestartPolicyPanel } from "./RestartPolicy";
 import { RESOURCE_TABS, ResourcesSection, type ResourceKind } from "./Resources";
 import { StacksSection } from "./Stacks";
 import { ToStackPanel } from "./ToStack";
@@ -59,7 +62,7 @@ function Sortierkopf({ spalte, label, sortierung, onSort, className = "" }: {
 }) {
   const richtung = sortierung?.spalte === spalte ? sortierung.richtung : undefined;
   return (
-    <th scope="col" className={`py-1 whitespace-nowrap ${className}`} aria-sort={richtung}>
+    <th scope="col" className={`px-2 py-1 whitespace-nowrap first:pl-0 ${className}`} aria-sort={richtung}>
       <button type="button" className="rounded text-left hover:underline focus-visible:outline focus-visible:outline-2"
         onClick={() => onSort(spalte)}>
         {label}{richtung && <span aria-hidden="true"> {richtung === "ascending" ? "↑" : "↓"}</span>}
@@ -95,11 +98,11 @@ const TONE_CLASS: Record<string, string> = {
 
 /** Eine Zeile der Container-Tabelle wird am Handy zur Karte (siehe Tabelle unten). */
 const CARD_ROW =
-  "max-md:flex max-md:flex-wrap max-md:items-center max-md:gap-x-3 max-md:gap-y-2 max-md:rounded-lg max-md:border max-md:border-white/10 max-md:bg-white/[0.03] max-md:p-3";
+  "max-[899px]:flex max-[899px]:flex-wrap max-[899px]:items-center max-[899px]:gap-x-3 max-[899px]:gap-y-2 max-[899px]:rounded-lg max-[899px]:border max-[899px]:border-white/10 max-[899px]:bg-white/[0.03] max-[899px]:p-3";
 /** Wert mit eigener Beschriftung (`data-label`), solange die Spaltenköpfe fehlen. */
-const CARD_LABEL = "max-md:before:mr-1 max-md:before:opacity-60 max-md:before:content-[attr(data-label)]";
+const CARD_LABEL = "max-[899px]:before:mr-1 max-[899px]:before:opacity-60 max-[899px]:before:content-[attr(data-label)]";
 /** Größere Knöpfe am Handy: ein Finger trifft die kleinen Schaltflächen sonst kaum. */
-const TOUCH = "max-md:px-3 max-md:py-2";
+const TOUCH = "max-[899px]:px-3 max-[899px]:py-2";
 
 /** Dockers Zustandswörter auf Deutsch; die Farbe kommt vom `tone` des Backends, nicht vom Text. */
 export const STATE_LABEL: Record<string, string> = {
@@ -399,9 +402,27 @@ interface ImageRow { id: string; name: string | null; dangling: boolean; size: n
 
 const PRUNE_ACTIONS: { type: string; label: string; confirm: string }[] = [
   { type: "docker.prune_images", label: "Verwaiste Images entfernen", confirm: "Images ohne Namen entfernen, die kein Container nutzt?" },
-  { type: "docker.prune_unused_images", label: "Ungenutzte Images entfernen", confirm: "Alle Images ohne Container entfernen – auch benannte? Werden sie wieder gebraucht, lädt Docker sie neu herunter." },
-  { type: "docker.prune_build_cache", label: "Build-Cache leeren", confirm: "Build-Cache leeren? Der nächste docker build auf diesem Server dauert dann deutlich länger." },
+  { type: "docker.prune_unused_images", label: "Ungenutzte Images entfernen", confirm: "Alle Images ohne Container entfernen, auch benannte? Werden sie wieder gebraucht, lädt Docker sie neu herunter; selbst gebaute musst du neu bauen." },
+  { type: "docker.prune_build_cache", label: "Build-Cache leeren", confirm: "Verwaisten Build-Cache entfernen? Ein späterer docker build auf diesem Server kann dadurch länger dauern." },
 ];
+
+function prunePreview(type: string, images: ImageRow[], disk: DiskRow[]): string {
+  if (type === "docker.prune_build_cache") {
+    return "Entfernt nur verwaisten Build-Cache. Einzelne Cache-Einträge und Platz für diese Auswahl unbekannt. Images, Container und Volumes bleiben erhalten.";
+  }
+  const listed = images.filter((image) => type === "docker.prune_unused_images" || image.dangling);
+  const unused = [...new Set(listed.filter((image) => image.in_use === false).map((image) => image.id))];
+  const unknown = new Set(listed.filter((image) => image.in_use === null).map((image) => image.id)).size;
+  const count = `${unused.length} ${unused.length === 1 ? "Image" : "Images"}`;
+  const shown = unused.slice(0, 5);
+  const names = shown.join(", ") + (unused.length > shown.length ? ` … und ${unused.length - shown.length} weitere` : "");
+  const bytes = type === "docker.prune_unused_images" ? disk.find((row) => row.type === "Images")?.reclaimable : null;
+  return `Nach letzter Liste: ${count} nachweislich ungenutzt${unused.length ? ` (${names})` : ""}. `
+    + (unknown ? `Nutzung unbekannt: ${unknown}; können ebenfalls entfernt werden. ` : "")
+    + (bytes == null ? "Platz für diese Auswahl unbekannt." : `Docker schätzt für alle ungenutzten Images: ${formatDockerBytes(bytes)} (unabhängig von dieser Liste).`)
+    + " Docker prüft die Nutzung bei der Ausführung erneut; auch gestoppte Container zählen."
+    + (type === "docker.prune_unused_images" ? " Selbst gebaute Images musst du bei Bedarf neu bauen." : "");
+}
 
 /** Docker-Speicher eines Hosts: wofür der Platz draufgeht und welche Images ungenutzt sind; Aufräumen läuft über die Freigabe. */
 function StoragePanel({ hostId }: { hostId: string }): JSX.Element {
@@ -426,7 +447,8 @@ function StoragePanel({ hostId }: { hostId: string }): JSX.Element {
   }, [hostId, reload]);
 
   async function prune(action: (typeof PRUNE_ACTIONS)[number]) {
-    const ok = await deck().confirmDialog(action.confirm, { confirmLabel: action.label });
+    const preview = data ? prunePreview(action.type, data.images, data.disk) : "";
+    const ok = await deck().confirmDialog(`${action.confirm}\n\n${preview}`, { confirmLabel: action.label });
     if (!ok) return;
     setBusy(action.type);
     setMessage(null);
@@ -449,25 +471,27 @@ function StoragePanel({ hostId }: { hostId: string }): JSX.Element {
         {data.disk.map((d) => (
           <div key={d.type} className="px-2.5 py-1.5 panel">
             <span className="block opacity-60">{d.label}{d.total != null ? ` (${d.active ?? "?"}/${d.total} aktiv)` : ""}</span>
-            <span className="text-sm font-medium">{d.size != null ? formatBytes(d.size) : "?"}</span>
-            {d.reclaimable ? <span className="ml-1.5 text-amber-300">{formatBytes(d.reclaimable)} frei machbar</span> : null}
+            <span className="text-sm font-medium">{d.size != null ? formatDockerBytes(d.size) : "?"}</span>
           </div>
         ))}
       </div>
       {canRun && (
-        <div className="mb-2 flex flex-wrap gap-1.5">
+        <div className="mb-2 grid gap-2 sm:grid-cols-3">
           {PRUNE_ACTIONS.map((a) => (
-            <button key={a.type} type="button" disabled={busy !== null} onClick={() => void prune(a)}
-              className="px-2 py-1 disabled:opacity-40 border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition">
-              {busy === a.type ? "…" : a.label}
-            </button>
+            <div key={a.type} role="group" aria-label={`Vorschau: ${a.label}`} className="min-w-0 p-2 panel">
+              <p className="mb-1 break-words opacity-70">{prunePreview(a.type, data.images, data.disk)}</p>
+              <button type="button" disabled={busy !== null} onClick={() => void prune(a)}
+                className="px-2 py-1 disabled:opacity-40 border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition">
+                {busy === a.type ? "…" : a.label}
+              </button>
+            </div>
           ))}
         </div>
       )}
       {message && <p className="mb-2 opacity-90" role="status">{message}</p>}
       {data.images.length > 0 && (
         // Ohne CARD_TABLE: dessen text-sm würde die Tabelle am Desktop größer machen als den Rest der Tafel.
-        <table className="block w-full sm:table" data-testid={`storage-images-${hostId}`}>
+        <table className="block w-full min-[900px]:table" data-testid={`storage-images-${hostId}`}>
           <thead className={cardTable.CARD_HEAD}>
             <tr className="border-b border-white/10 text-left opacity-60">
               <th className="py-1">Image</th><th className="py-1">Größe</th><th className="py-1">Erstellt</th><th className="py-1">Genutzt</th>
@@ -475,11 +499,11 @@ function StoragePanel({ hostId }: { hostId: string }): JSX.Element {
           </thead>
           <tbody className={cardTable.CARD_BODY}>
             {data.images.map((img) => (
-              <tr key={img.id} className={`${cardTable.CARD_ROW} max-sm:flex-row max-sm:flex-wrap max-sm:gap-x-5`}>
-                <td className={`${cardTable.CARD_CELL_PLAIN} break-words pb-1 max-sm:w-full sm:py-1`}>{img.name ?? <span className="opacity-60">ohne Namen ({img.id})</span>}</td>
-                <td data-label="Größe" className={`${cardTable.CARD_CELL} whitespace-nowrap py-0.5 sm:py-1`}>{img.size != null ? formatBytes(img.size) : "?"}</td>
-                <td data-label="Erstellt" className={`${cardTable.CARD_CELL} py-0.5 opacity-70 sm:py-1`}>{img.created ?? ""}</td>
-                <td data-label="Genutzt" className={`${cardTable.CARD_CELL} py-0.5 sm:py-1 ${img.in_use === false ? "text-amber-300" : "opacity-70"}`}>
+              <tr key={`${img.id}:${img.name ?? ""}`} className={`${cardTable.CARD_ROW} max-[899px]:flex-row max-[899px]:flex-wrap max-[899px]:gap-x-5`}>
+                <td className={`${cardTable.CARD_CELL_PLAIN} break-words pb-1 max-[899px]:w-full min-[900px]:py-1`}>{img.name ?? <span className="opacity-60">ohne Namen ({img.id})</span>}</td>
+                <td data-label="Größe" className={`${cardTable.CARD_CELL} whitespace-nowrap py-0.5 min-[900px]:py-1`}>{img.size != null ? formatDockerBytes(img.size) : "?"}</td>
+                <td data-label="Erstellt" className={`${cardTable.CARD_CELL} py-0.5 opacity-70 min-[900px]:py-1`}>{img.created ?? ""}</td>
+                <td data-label="Genutzt" className={`${cardTable.CARD_CELL} py-0.5 min-[900px]:py-1 ${img.in_use === false ? "text-amber-300" : "opacity-70"}`}>
                   {img.in_use == null ? "?" : img.in_use ? "ja" : "nein"}
                 </td>
               </tr>
@@ -507,15 +531,13 @@ interface InspectOut {
   network_mode: string | null;
   memory_limit: number | null;
   ports: { container: string; published: string[] }[];
+  ports_unknown?: boolean;
   mounts: { type: string | null; source: string | null; destination: string | null; read_only: boolean }[];
   networks: { name: string; ip: string | null }[];
   env_keys: string[];
   compose: { project: string; service: string | null; working_dir: string | null } | null;
 }
 
-const RESTART_LABEL: Record<string, string> = {
-  no: "nie", always: "immer", "unless-stopped": "außer manuell gestoppt", "on-failure": "bei Fehler",
-};
 const HEALTH_LABEL: Record<string, string> = { healthy: "gesund", unhealthy: "ungesund", starting: "startet" };
 
 /** Container-Details; von den Umgebungsvariablen nur die Namen, die Werte sind oft Passwörter. */
@@ -523,6 +545,7 @@ function DetailsPanel({ entry, onChanged }: { entry: ServiceEntry; onChanged?: (
   const [data, setData] = useState<InspectOut | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [toStack, setToStack] = useState(false);
+  const [policyOpen, setPolicyOpen] = useState(false);
   useEffect(() => {
     let cancelled = false;
     authedFetch(`/ext/docker/containers/${entry.host_id}/${encodeURIComponent(entry.container!)}/inspect`)
@@ -539,18 +562,35 @@ function DetailsPanel({ entry, onChanged }: { entry: ServiceEntry; onChanged?: (
   if (!data) return <p className="text-xs opacity-60">Lade Details …</p>;
   const d = data;
   const since = d.running ? d.started_at : d.finished_at;
+  const canChange = Boolean(!entry.operate_only && !entry.is_self && entry.host_id && entry.container && onChanged && deck().hasPermission("hosts.execute"));
   return (
     <div className="text-xs" data-testid={`inspect-${entry.id}`}>
       <dl className="grid grid-cols-2 gap-x-6 gap-y-1 opacity-85 sm:grid-cols-4">
         <div><dt className="opacity-60">Image</dt><dd className="break-words">{d.image ?? "?"}{d.image_id ? ` (${d.image_id})` : ""}</dd></div>
         <div><dt className="opacity-60">{d.running ? "Läuft seit" : "Beendet"}</dt><dd>{since ? new Date(since).toLocaleString("de-DE") : "–"}{!d.running && d.exit_code != null ? ` · Exit ${d.exit_code}` : ""}{d.oom_killed ? " · Speicher voll (OOM)" : ""}</dd></div>
-        <div><dt className="opacity-60">Neustart-Regel</dt><dd>{RESTART_LABEL[d.restart_policy] ?? d.restart_policy}{d.restart_count ? ` · ${d.restart_count}× neu gestartet` : ""}</dd></div>
-        <div><dt className="opacity-60">Zustand</dt><dd>{d.health ? HEALTH_LABEL[d.health] ?? d.health : "kein Healthcheck"}{d.privileged ? " · privilegiert" : ""}</dd></div>
+        <div>
+          <dt className="opacity-60">Neustart-Regel</dt>
+          <dd>
+            {RESTART_LABEL[d.restart_policy] ?? d.restart_policy}{d.restart_count ? ` · ${d.restart_count}× neu gestartet` : ""}
+            {canChange && (
+              <button type="button" onClick={() => setPolicyOpen((open) => !open)} aria-expanded={policyOpen}
+                className="ml-1.5 underline opacity-70 hover:opacity-100">ändern</button>
+            )}
+          </dd>
+        </div>
+        <div><dt className="opacity-60">Zustand</dt><dd>{!d.running ? "gestoppt" : d.health ? HEALTH_LABEL[d.health] ?? d.health : "kein Healthcheck"}{d.privileged ? " · privilegiert" : ""}</dd></div>
         {d.compose && <div><dt className="opacity-60">Compose</dt><dd className="break-words">{d.compose.project}{d.compose.service ? ` / ${d.compose.service}` : ""}{d.compose.working_dir ? ` · ${d.compose.working_dir}` : ""}</dd></div>}
         {d.memory_limit ? <div><dt className="opacity-60">RAM-Limit</dt><dd>{formatBytes(d.memory_limit)}</dd></div> : null}
       </dl>
-      <p className="mt-2 mb-0.5 font-medium opacity-60">Ports</p>
-      <p className="opacity-85">{d.ports.length === 0 ? (d.network_mode === "host" ? "Host-Netz (alle Ports direkt)" : "keine") : d.ports.map((p) => `${p.published.length ? p.published.join(", ") : "intern"} → ${p.container}`).join(" · ")}</p>
+      {canChange && policyOpen && (
+        <RestartPolicyPanel hostId={entry.host_id!} container={entry.container!} current={d.restart_policy} stack={d.compose?.project ?? null}
+          onDone={(text) => { setPolicyOpen(false); onChanged!(text); }} onClose={() => setPolicyOpen(false)} />
+      )}
+      <p className="mt-2 mb-0.5 font-medium opacity-60">{d.running ? "Ports" : "Konfigurierte Ports (Container gestoppt)"}</p>
+      <p className="opacity-85">{d.ports_unknown
+        ? "Ports unbekannt, das Hilfsskript auf diesem Server ist älter. Führe den Einrichtungsbefehl auf dem Server erneut aus."
+        : d.ports.length === 0 ? (d.network_mode === "host" ? "Host-Netz (alle Ports direkt)" : "keine")
+          : d.ports.map((p) => `${p.published.length ? p.published.join(", ") : "intern"} → ${p.container}`).join(" · ")}</p>
       <p className="mt-2 mb-0.5 font-medium opacity-60">Speicher</p>
       <ul className="space-y-0.5 opacity-85">
         {d.mounts.length === 0 && <li>keine Mounts</li>}
@@ -631,7 +671,7 @@ function OpenLink({ url }: { url: string | null | undefined }) {
   const href = safeHref(url);
   if (!href) return null;
   return (
-    <a href={href} target="_blank" rel="noreferrer" className="px-1 py-1 text-xs opacity-70 hover:opacity-100 hover:underline max-md:px-2 max-md:py-2">
+    <a href={href} target="_blank" rel="noreferrer" className="px-1 py-1 text-xs opacity-70 hover:opacity-100 hover:underline max-[899px]:px-2 max-[899px]:py-2">
       Öffnen
     </a>
   );
@@ -655,10 +695,12 @@ function NoContainers() {
   );
 }
 
-type Tab = ResourceKind | "stacks" | "registries";
-const TABS: { kind: Tab; label: string }[] = [{ kind: "stacks", label: "Stacks" }, ...RESOURCE_TABS, { kind: "registries", label: "Registries" }];
+type Tab = ResourceKind | "stacks" | "registries" | "events";
+const TABS: { kind: Tab; label: string }[] = [
+  { kind: "stacks", label: "Stacks" }, ...RESOURCE_TABS, { kind: "registries", label: "Registries" }, { kind: "events", label: "Ereignisse" },
+];
 
-/** Reiter Container, Stacks, Images, Volumes, Netze, Registries (`?tab=`); die Container-Liste fragt nur, solange ihr Reiter offen ist. */
+/** Reiter Container, Stacks, Images, Volumes, Netze, Registries, Ereignisse (`?tab=`); die Container-Liste fragt nur, solange ihr Reiter offen ist. */
 export function ContainersPage(): JSX.Element {
   const [urlParams, updateUrl] = useUrlParams();
   // Die Listen öffnen SSH wie `/hosts/{id}/docker`, deshalb erst mit `hosts.execute`.
@@ -683,6 +725,8 @@ export function ContainersPage(): JSX.Element {
         <StacksSection hostId={urlParams.get("host") || null} onHost={(id) => updateUrl({ host: id })} empty={<NoContainers />} />
       ) : tab === "registries" ? (
         <RegistriesSection hostId={urlParams.get("host") || null} onHost={(id) => updateUrl({ host: id })} empty={<NoContainers />} />
+      ) : tab === "events" ? (
+        <EventsSection hostId={urlParams.get("host") || null} onHost={(id) => updateUrl({ host: id })} empty={<NoContainers />} />
       ) : (
         <ResourcesSection kind={tab} hostId={urlParams.get("host") || null} onHost={(id) => updateUrl({ host: id })} empty={<NoContainers />} />
       )}
@@ -1007,7 +1051,7 @@ function ContainerList({ tabs }: { tabs: ReactNode }): JSX.Element {
         </p>
       )}
       {[...byHost.entries()].map(([host, entries]) => (
-        <section key={host} className="mb-6 overflow-x-auto">
+        <section key={host} className="mb-6 min-w-0">
           <div className="mb-2 flex flex-wrap items-center gap-3">
             <h3 className="text-sm font-medium opacity-60">{host}</h3>
             {entries[0]?.host_id && environments[entries[0].host_id] && (
@@ -1045,22 +1089,32 @@ function ContainerList({ tabs }: { tabs: ReactNode }): JSX.Element {
               <StoragePanel hostId={storageFor} />
             </div>
           )}
-          {/* Am Handy (unter 768 px) wird jede Zeile zur Karte, nichts liegt außerhalb des Bildschirms. Die Spaltenköpfe
+          {/* In schmaler Ansicht (unter 900 px) wird jede Zeile zur Karte, nichts liegt außerhalb des Bildschirms. Die Spaltenköpfe
               entfallen, die Werte tragen ihre Beschriftung selbst (`data-label`). Die Rollen erhalten die Tabellen-Bedeutung
               für Vorlese-Programme, die sie bei `display: block` sonst verlieren. */}
-          <table role="table" className="w-full text-sm max-md:block">
-            <thead className="max-md:hidden">
+          <div className="max-w-full overflow-x-auto overscroll-x-contain" data-testid={`container-table-scroll-${entries[0]?.host_id ?? host}`}>
+            <table role="table" className="w-full text-sm md:min-w-[68rem] md:table-fixed max-[899px]:!min-w-0 max-[899px]:block">
+              <colgroup className="max-[899px]:hidden">
+                <col className="w-[14rem]" />
+                <col className="w-[7rem]" />
+                <col className="w-[12rem]" />
+                <col className="w-[9rem]" />
+                <col className="w-[4.5rem]" />
+                <col className="w-[5.5rem]" />
+                <col className="w-[16rem]" />
+              </colgroup>
+              <thead className="max-[899px]:hidden">
               <tr className="border-b border-white/10 text-left text-xs opacity-60">
-                <Sortierkopf spalte="name" label="Container" sortierung={sortierung} onSort={onSort} className="w-1/4" />
+                <Sortierkopf spalte="name" label="Container" sortierung={sortierung} onSort={onSort} />
                 <Sortierkopf spalte="state" label="Zustand" sortierung={sortierung} onSort={onSort} />
                 <Sortierkopf spalte="uptime" label="Status/Laufzeit" sortierung={sortierung} onSort={onSort} />
-                <th className="py-1 whitespace-nowrap">Image-Update</th>
+                <th className="px-2 py-1 whitespace-nowrap">Image-Update</th>
                 <Sortierkopf spalte="cpu" label="CPU" sortierung={sortierung} onSort={onSort} />
                 <Sortierkopf spalte="ram" label="RAM" sortierung={sortierung} onSort={onSort} />
-                <th className="py-1">Aktionen</th>
+                <th className="py-1 pl-2 whitespace-nowrap">Aktionen</th>
               </tr>
-            </thead>
-            <tbody role="rowgroup" className="divide-y divide-white/5 max-md:block max-md:space-y-2 max-md:divide-y-0">
+              </thead>
+              <tbody role="rowgroup" className="divide-y divide-white/5 max-[899px]:block max-[899px]:space-y-2 max-[899px]:divide-y-0">
               {(sortierung ? sortieren(entries, sortierwert, sortierung.richtung) : entries).map((s) => {
                 const manageable = Boolean(s.host_id && s.container) && s.state !== "error";
                 const isRunning = s.state === "running" || s.state === "restarting";
@@ -1071,7 +1125,7 @@ function ContainerList({ tabs }: { tabs: ReactNode }): JSX.Element {
                 return (
                   <Fragment key={s.id}>
                     <tr role="row" className={CARD_ROW} data-testid={`row-${s.id}`}>
-                      <td role="cell" className="py-1.5 break-words max-md:w-full max-md:py-0 max-md:text-base">
+                      <td role="cell" className="py-1.5 pr-2 break-words max-[899px]:w-full max-[899px]:py-0 max-[899px]:text-base">
                         {s.name}
                         {s.is_self && <span className="ml-1.5 rounded bg-white/10 px-1 text-[10px] opacity-70">{productText("Nodvard Deck")}</span>}
                         {s.compose_project && s.operate_only && (
@@ -1090,12 +1144,12 @@ function ContainerList({ tabs }: { tabs: ReactNode }): JSX.Element {
                         )}
                         {s.image && <span className="block text-xs opacity-50">{s.image}</span>}
                       </td>
-                      <td role="cell" className="py-1.5 max-md:py-0">
+                      <td role="cell" className="px-2 py-1.5 max-[899px]:px-0 max-[899px]:py-0">
                         <span className={`rounded border px-1.5 py-0.5 text-xs ${TONE_CLASS[s.tone] ?? TONE_CLASS.neutral}`}>
                           {STATE_LABEL[s.state] ?? s.state}
                         </span>
                       </td>
-                      <td role="cell" className="py-1.5 break-words opacity-70 max-md:min-w-0 max-md:flex-1 max-md:py-0 max-md:text-xs" title={s.status !== statusText(s.status) ? s.status : undefined}>
+                      <td role="cell" className="px-2 py-1.5 break-words opacity-70 max-[899px]:min-w-0 max-[899px]:flex-1 max-[899px]:px-0 max-[899px]:py-0 max-[899px]:text-xs" title={s.status !== statusText(s.status) ? s.status : undefined}>
                         {statusText(s.status)}
                         {restarts[s.id] > 0 && (
                           <span className={`ml-1 whitespace-nowrap ${restartsAreAProblem(restarts[s.id], s.status) ? "text-amber-300" : ""}`}
@@ -1104,7 +1158,7 @@ function ContainerList({ tabs }: { tabs: ReactNode }): JSX.Element {
                           </span>
                         )}
                       </td>
-                      <td role="cell" className={`py-1.5 text-xs max-md:w-full max-md:py-0 ${imageShown ? "" : "max-md:hidden"}`}>
+                      <td role="cell" className={`px-2 py-1.5 text-xs max-[899px]:w-full max-[899px]:px-0 max-[899px]:py-0 ${imageShown ? "" : "max-[899px]:hidden"}`}>
                         <div data-testid={`image-${s.id}`}>
                           {manageable && <ImageUpdateBadge result={images?.data[s.id]} checking={Boolean(s.host_id && images?.hosts[s.host_id]?.checking)} running={isRunning}
                             operateOnly={s.operate_only} />}
@@ -1121,7 +1175,7 @@ function ContainerList({ tabs }: { tabs: ReactNode }): JSX.Element {
                           />
                         )}
                       </td>
-                      <td role="cell" data-label="CPU" className={`py-1.5 whitespace-nowrap text-xs opacity-80 max-md:py-0 ${CARD_LABEL}`} data-testid={`cpu-${s.id}`}>
+                      <td role="cell" data-label="CPU" className={`px-2 py-1.5 whitespace-nowrap text-xs opacity-80 max-[899px]:px-0 max-[899px]:py-0 ${CARD_LABEL}`} data-testid={`cpu-${s.id}`}>
                         {!statsLoaded ? (
                           <span title={MEASURING_HINT}>…</span>
                         ) : stats[s.id]?.cpu_percent != null ? (
@@ -1130,7 +1184,7 @@ function ContainerList({ tabs }: { tabs: ReactNode }): JSX.Element {
                           "–"
                         )}
                       </td>
-                      <td role="cell" data-label="RAM" className={`py-1.5 whitespace-nowrap text-xs opacity-80 max-md:py-0 ${CARD_LABEL}`} data-testid={`mem-${s.id}`}>
+                      <td role="cell" data-label="RAM" className={`px-2 py-1.5 whitespace-nowrap text-xs opacity-80 max-[899px]:px-0 max-[899px]:py-0 ${CARD_LABEL}`} data-testid={`mem-${s.id}`}>
                         {!statsLoaded ? (
                           <span title={MEASURING_HINT}>…</span>
                         ) : stats[s.id] ? (
@@ -1143,7 +1197,7 @@ function ContainerList({ tabs }: { tabs: ReactNode }): JSX.Element {
                           "–"
                         )}
                       </td>
-                      <td role="cell" className="py-1.5 max-md:w-full max-md:py-0">
+                      <td role="cell" className="py-1.5 pl-2 max-[899px]:w-full max-[899px]:py-0 max-[899px]:pl-0">
                         <div className="flex flex-wrap gap-1.5">
                           {manageable && !isRunning && (
                             <button type="button" disabled={busy("start")} onClick={() => void trigger(s, "start")}
@@ -1193,7 +1247,7 @@ function ContainerList({ tabs }: { tabs: ReactNode }): JSX.Element {
                           {manageable && s.host_id && s.container && deck().hasPermission("apps.write") && (
                             <button type="button" onClick={() => setUrlFor(urlFor === s.id ? null : s.id)} aria-expanded={urlFor === s.id}
                               title={s.url_custom ? "Eigene Adresse – hier ändern oder die erkannte wieder nehmen." : "Adresse für „Öffnen“ selbst festlegen."}
-                              className={`px-1 py-1 text-xs opacity-70 hover:opacity-100 hover:underline max-md:px-2 max-md:py-2`}>
+                              className={`px-1 py-1 text-xs opacity-70 hover:opacity-100 hover:underline max-[899px]:px-2 max-[899px]:py-2`}>
                               {s.url_custom ? "Adresse (eigene)" : "Adresse"}
                             </button>
                           )}
@@ -1201,30 +1255,30 @@ function ContainerList({ tabs }: { tabs: ReactNode }): JSX.Element {
                       </td>
                     </tr>
                     {urlFor === s.id && s.host_id && s.container && (
-                      <tr role="row" className="max-md:block">
-                        <td role="cell" colSpan={7} className="bg-black/20 p-2 max-md:block">
+                      <tr role="row" className="max-[899px]:block">
+                        <td role="cell" colSpan={7} className="bg-black/20 p-2 max-[899px]:block">
                           <UrlPanel entry={s} onSaved={load} onClose={() => setUrlFor(null)} />
                         </td>
                       </tr>
                     )}
                     {detailsFor === s.id && (
-                      <tr role="row" className="max-md:block">
-                        <td role="cell" colSpan={7} className="bg-black/20 p-2 max-md:block">
+                      <tr role="row" className="max-[899px]:block">
+                        <td role="cell" colSpan={7} className="bg-black/20 p-2 max-[899px]:block">
                           <DetailsPanel entry={s} onChanged={(text) => { setDetailsFor(null); setMessage(text); load(); }} />
                         </td>
                       </tr>
                     )}
                     {updateFor === s.id && s.host_id && s.container && (
-                      <tr role="row" className="max-md:block">
-                        <td role="cell" colSpan={7} className="bg-black/20 p-2 max-md:block">
+                      <tr role="row" className="max-[899px]:block">
+                        <td role="cell" colSpan={7} className="bg-black/20 p-2 max-[899px]:block">
                           <UpdatePanel hostId={s.host_id} container={s.container} applying={images?.applying?.[s.id]}
                             onStarted={reloadImages} onFinished={load} onClose={() => setUpdateFor(null)} />
                         </td>
                       </tr>
                     )}
                     {logsOpen && (
-                      <tr role="row" className="max-md:block">
-                        <td role="cell" colSpan={7} className="bg-black/20 p-2 max-md:block">
+                      <tr role="row" className="max-[899px]:block">
+                        <td role="cell" colSpan={7} className="bg-black/20 p-2 max-[899px]:block">
                           <LogPanel entry={s} onClose={() => setLogsFor(null)} />
                         </td>
                       </tr>
@@ -1232,8 +1286,9 @@ function ContainerList({ tabs }: { tabs: ReactNode }): JSX.Element {
                   </Fragment>
                 );
               })}
-            </tbody>
-          </table>
+              </tbody>
+            </table>
+          </div>
         </section>
       ))}
     </div>

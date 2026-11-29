@@ -1570,3 +1570,85 @@ async def test_new_address_removes_stored_ssh_password_but_keeps_key(client, db_
 
     updated = [r for r in await _audit_rows(db_session) if r.action == "host.updated"]
     assert updated[-1].detail["password_credentials_removed"] == 1
+
+
+async def _login_with_permissions(client, db_session, username: str, permissions: list[str]) -> str:
+    from nodvard_deck.core import security
+    from nodvard_deck.models import Role, RolePermission, User
+
+    user = User(username=username, password_hash=security.hash_password("whatever123"), is_active=True)
+    if permissions:
+        user.roles.append(
+            Role(name=f"rolle-{username}", permissions=[RolePermission(permission=p) for p in permissions])
+        )
+    db_session.add(user)
+    await db_session.flush()
+    login = await client.post("/api/v1/auth/login", json={"username": username, "password": "whatever123"})
+    return login.json()["access_token"]
+
+
+@pytest.mark.asyncio
+async def test_trigger_host_action_without_hosts_read_does_not_reveal_hosts_or_actions(client, db_session):
+    owner_token = await _bootstrap_owner(client)
+    host = (
+        await client.post("/api/v1/hosts", json={"name": "a", "address": "1.1.1.1"}, headers=_auth_header(owner_token))
+    ).json()
+    _register_shell_exec_spec()
+    token = await _login_with_permissions(client, db_session, "ohnerolle", [])
+    body = {"payload": {"command": "uptime"}, "reason": "Diagnose"}
+
+    for path in (
+        f"/api/v1/hosts/{host['id']}/actions/shell.exec",
+        f"/api/v1/hosts/{host['id']}/actions/does.not.exist",
+        "/api/v1/hosts/gibt-es-nicht/actions/shell.exec",
+    ):
+        r = await client.post(path, json=body, headers=_auth_header(token))
+        assert r.status_code == 403, path
+        assert r.json()["detail"] == "Berechtigung 'hosts.read' fehlt."
+
+
+@pytest.mark.asyncio
+async def test_trigger_host_action_with_only_hosts_read_still_checks_the_action(client, db_session):
+    owner_token = await _bootstrap_owner(client)
+    host = (
+        await client.post("/api/v1/hosts", json={"name": "a", "address": "1.1.1.1"}, headers=_auth_header(owner_token))
+    ).json()
+    _register_shell_exec_spec()
+    token = await _login_with_permissions(client, db_session, "nurlesen", ["hosts.read"])
+    body = {"payload": {"command": "uptime"}, "reason": "Diagnose"}
+
+    r = await client.post(f"/api/v1/hosts/{host['id']}/actions/shell.exec", json=body, headers=_auth_header(token))
+    assert r.status_code == 403
+    assert r.json()["detail"] == "Berechtigung 'hosts.execute' fehlt."
+
+    r = await client.post("/api/v1/hosts/gibt-es-nicht/actions/shell.exec", json=body, headers=_auth_header(token))
+    assert r.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_trigger_host_action_by_operator_is_unchanged(client, db_session):
+    from nodvard_deck.core import security
+    from nodvard_deck.models import User
+    from nodvard_deck.services import auth as auth_service
+
+    owner_token = await _bootstrap_owner(client)
+    host = (
+        await client.post("/api/v1/hosts", json={"name": "a", "address": "1.1.1.1"}, headers=_auth_header(owner_token))
+    ).json()
+    _register_shell_exec_spec()
+    roles = await auth_service.ensure_builtin_roles(db_session)
+    user = User(username="bediener", password_hash=security.hash_password("whatever123"), is_active=True)
+    user.roles.append(roles["operator"])
+    db_session.add(user)
+    await db_session.flush()
+    token = (await client.post("/api/v1/auth/login", json={"username": "bediener", "password": "whatever123"})).json()[
+        "access_token"
+    ]
+
+    r = await client.post(
+        f"/api/v1/hosts/{host['id']}/actions/shell.exec",
+        json={"payload": {"command": "uptime"}, "reason": "Diagnose"},
+        headers=_auth_header(token),
+    )
+    assert r.status_code == 202
+    assert r.json()["status"] == "proposed"

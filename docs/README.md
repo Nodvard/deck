@@ -14,6 +14,7 @@
 | [en/dock/README.md](en/dock/README.md) · [Deutsch](dock/README.md) | Nodvard Dock: Docker edition, quick start, stacks from Git, image updates, templates, FAQ and troubleshooting |
 | [en/FIRST-SETUP.md](en/FIRST-SETUP.md) · [Deutsch](11-ERST-EINRICHTUNG.md) | First setup step by step: quick start, setup assistant, first server, extensions, push notifications, backups, common stumbling blocks; appendix with users, two-factor, automation, updates, troubleshooting and rescue page |
 | [en/INSTALLATION.md](en/INSTALLATION.md) · [Deutsch](13-INSTALLATION.md) | Installation per platform: terminal, Portainer, Dockge, Synology, UGREEN, QNAP, Unraid, TrueNAS, OpenMediaVault, ZimaOS, Raspberry Pi, Proxmox, Docker Desktop |
+| [en/PELICAN.md](en/PELICAN.md) · [Deutsch](19-PELICAN.md) | Installation as a Pelican Panel egg with one allocated port |
 | [en/ROOT-RIGHTS.md](en/ROOT-RIGHTS.md) · [Deutsch](14-ROOT-RECHTE.md) | Root rights without a password, the docker group and the modules' helper scripts |
 | [en/18-SSH-HARDENING.md](en/18-SSH-HARDENING.md) · [Deutsch](18-SSH-HAERTUNG.md) | SSH hardening with Shield, key access, approval and automatic rollback |
 | [en/SYNOLOGY-DSM.md](en/SYNOLOGY-DSM.md) · [Deutsch](15-SYNOLOGY-DSM.md) | The Synology DSM module: account, several devices, notifications, Hyper Backup |
@@ -22,7 +23,7 @@
 | [en/PROXMOX-TOKEN.md](en/PROXMOX-TOKEN.md) · [Deutsch](10-PROXMOX-TOKEN.md) | Creating a Proxmox API token with limited rights |
 | [en/REVERSE-PROXY.md](en/REVERSE-PROXY.md) · [Deutsch](12-REVERSE-PROXY.md) | Running Nodvard Deck behind Nginx Proxy Manager, Traefik or Caddy: trusted proxy, HTTPS, real client addresses |
 | [en/TAILSCALE.md](en/TAILSCALE.md) · [Deutsch](13-TAILSCALE.md) | Connecting servers through Tailscale: installation, Docker connectivity, SSH access and troubleshooting |
-| [en/release-notes/0.14.4.md](en/release-notes/0.14.4.md) · [Deutsch](release-notes/0.14.4.md) | Release notes 0.14.4; also [0.14.3](en/release-notes/0.14.3.md), [0.14.2](en/release-notes/0.14.2.md), [0.14.1](en/release-notes/0.14.1.md), [0.14.0](en/release-notes/0.14.0.md), [0.13.0](en/release-notes/0.13.0.md), [0.12.1](en/release-notes/0.12.1.md) and [0.12.0](en/release-notes/0.12.0.md) |
+| [en/release-notes/0.15.0.md](en/release-notes/0.15.0.md) · [Deutsch](release-notes/0.15.0.md) | Release notes 0.15.0. Earlier releases include [0.14.4](en/release-notes/0.14.4.md), [0.14.3](en/release-notes/0.14.3.md), [0.14.2](en/release-notes/0.14.2.md), [0.14.1](en/release-notes/0.14.1.md), [0.14.0](en/release-notes/0.14.0.md), [0.13.0](en/release-notes/0.13.0.md), [0.12.1](en/release-notes/0.12.1.md) and [0.12.0](en/release-notes/0.12.0.md) |
 | [FEHLERSUCHE.md](FEHLERSUCHE.md) | Fehlersuche: Die 19 häufigsten Probleme bei Erst-Einrichtung und Betrieb |
 | [en/TROUBLESHOOTING.md](en/TROUBLESHOOTING.md) | Troubleshooting: 19 frequent problems during setup and operation |
 | [../deploy/README.md](../deploy/README.md) | Building the image, deployment, backup and restore, demo mode |

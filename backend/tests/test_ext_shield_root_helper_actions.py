@@ -88,13 +88,13 @@ def _calls(base: Path) -> list[str]:
     return log.read_text().splitlines() if log.exists() else []
 
 
-def _run_old(command: str, *, env_path: str = "/usr/bin:/bin") -> tuple[int, str]:
-    done = subprocess.run([SH, "-c", command], capture_output=True, text=True, timeout=60, check=False, env={"PATH": env_path, "LC_ALL": "C"})
+def _run_old(command: str, *, env_path: str = "/usr/bin:/bin", lc_all: str = "C") -> tuple[int, str]:
+    done = subprocess.run([SH, "-c", command], capture_output=True, text=True, timeout=60, check=False, env={"PATH": env_path, "LC_ALL": lc_all})
     return done.returncode, _av().helper_text(done.stdout)
 
 
-def _run_new(helper: Path, *args: str) -> tuple[int, str]:
-    done = subprocess.run([SH, str(helper), *args], capture_output=True, text=True, timeout=60, check=False, env={"LC_ALL": "C"})
+def _run_new(helper: Path, *args: str, lc_all: str = "C") -> tuple[int, str]:
+    done = subprocess.run([SH, str(helper), *args], capture_output=True, text=True, timeout=60, check=False, env={"LC_ALL": lc_all})
     return done.returncode, _av().helper_text(done.stdout)
 
 
@@ -160,6 +160,70 @@ def test_quarantine_behaves_like_the_old_command(tmp_path, monkeypatch, kind):
         assert old == (0, "@@mode=0750\n") and state["q/f1_evil.sh"].startswith("file 0 1 ")
         assert state["q"] == state["q/.herkunft"] == state["q/.pruefen"] == "dir 700"
         assert state["q/.herkunft/f1_evil.sh"] == "file 600 1 b'0750\\nBASE/work/evil.sh\\n'"
+
+
+@pytest.mark.parametrize(("error", "marker", "message"), [
+    ("mv: No space left on device", "quarantine_no_space", "kein Platz mehr"),
+    ("mv: Disk quota exceeded", "quarantine_no_space", "Speicherlimit ist erreicht"),
+    ("mv: Read-only file system", "quarantine_move_failed", "ließ sich nicht"),
+])
+def test_failed_move_keeps_the_finding_and_reports_the_reason(tmp_path, error, marker, message):
+    av = _av()
+    victim = Path(_scene(tmp_path, "normal"))
+    path = _scanner(tmp_path)
+    tools = Path(path.split(":", 1)[0])
+    (tools / "mv").write_text(f"#!/bin/sh\nprintf '%s\\n' '{error}' >&2\nexit 1\n")
+    (tools / "mv").chmod(0o755)
+
+    code, output = _run_new(_helper(tmp_path, path=path), "quarantine", str(victim), "f1_evil.sh")
+
+    assert code == 1 and output == av.HELPER_MESSAGES[marker] + "\n"
+    assert message in output and "nicht mehr vorhanden" not in output
+    assert victim.read_text() == "x5o!p%@ap[4\\pzx54(p^)7cc)7}$eicar"
+    assert list((tmp_path / "q" / ".pruefen").iterdir()) == []
+
+
+@pytest.mark.parametrize("route", ["direct", "helper"])
+@pytest.mark.parametrize(("error", "marker"), [
+    ("No space left on device", "quarantine_no_space"),
+    ("Disk quota exceeded", "quarantine_no_space"),
+    ("Read-only file system", "quarantine_move_failed"),
+])
+def test_failed_move_reports_the_reason_in_a_german_session(tmp_path, monkeypatch, route, error, marker):
+    av = _av()
+    victim = Path(_scene(tmp_path, "normal"))
+    path = _scanner(tmp_path)
+    tools = Path(path.split(":", 1)[0])
+    (tools / "mv").write_text(
+        f'#!/bin/sh\nif [ "$LC_ALL" = C ]; then echo "mv: {error}" >&2; '
+        'else echo "mv: Fehler beim Verschieben" >&2; fi\nexit 1\n'
+    )
+    (tools / "mv").chmod(0o755)
+    monkeypatch.setattr(av, "QUARANTINE_DIR", str(tmp_path / "q"))
+
+    if route == "direct":
+        result = _run_old(av.quarantine_command(str(victim), "f1_evil.sh"), env_path=path, lc_all="de_DE.UTF-8")
+    else:
+        result = _run_new(_helper(tmp_path, path=path), "quarantine", str(victim), "f1_evil.sh", lc_all="de_DE.UTF-8")
+
+    assert result == (1, av.HELPER_MESSAGES[marker] + "\n")
+    assert victim.read_text() == "x5o!p%@ap[4\\pzx54(p^)7cc)7}$eicar"
+    assert list((tmp_path / "q" / ".pruefen").iterdir()) == []
+    assert not (tmp_path / "q" / "f1_evil.sh").exists()
+    assert not (tmp_path / "q" / ".herkunft" / "f1_evil.sh").exists()
+
+
+def test_failed_move_of_a_disappeared_source_still_reports_gone(tmp_path):
+    av = _av()
+    victim = Path(_scene(tmp_path, "normal"))
+    path = _scanner(tmp_path)
+    tools = Path(path.split(":", 1)[0])
+    (tools / "mv").write_text('#!/bin/sh\nrm -f "$3"\necho "mv: No space left on device" >&2\nexit 1\n')
+    (tools / "mv").chmod(0o755)
+
+    code, output = _run_new(_helper(tmp_path, path=path), "quarantine", str(victim), "f1_evil.sh")
+
+    assert (code, output) == (3, av.HELPER_MESSAGES["gone"] + "\n")
 
 
 def _quarantined(base: Path, monkeypatch, *, mode: str = "640", origin: bool = True) -> str:
@@ -317,7 +381,7 @@ def test_ban_behaves_like_the_old_command(tmp_path, ip, unban):
         ("lynis", {"dnf": 'echo "dnf $*"\n'}),
         ("lynis", {"apk": 'echo "apk $*"\n'}),
         ("lynis", {}),
-        ("signatures", {"systemctl": 'echo "systemctl $*"\n', "freshclam": "echo freshclam; exit 3\n"}),
+        ("signatures", {"systemctl": '[ "$1" = cat ] && exit 1\necho "systemctl $*"\n', "freshclam": "echo freshclam; exit 3\n"}),
         ("unattended", {}),
     ],
     ids=[
@@ -332,6 +396,242 @@ def test_install_behaves_like_the_old_command(tmp_path, package, tools):
     old = _run_old(av.INSTALL_COMMANDS[package], env_path=str(bin_dir))
     new = _run_new(_helper(tmp_path, path=str(bin_dir)), "install", package)
     assert new == old
+
+
+_FRESHCLAM_SYSTEMCTL = '''case "$1" in
+    cat) [ "{unit_present}" = yes ];;
+    is-active)
+        read -r active enabled < "{state}/clamav-freshclam"
+        [ "$active" = active ]
+        ;;
+    is-enabled)
+        read -r active enabled < "{state}/clamav-freshclam"
+        [ "$enabled" = enabled ]
+        ;;
+    disable)
+        shift
+        [ "$1" = --now ] || exit 2
+        shift
+        for unit do printf 'inactive disabled\n' > "{state}/$unit"; done
+        ;;
+    reset-failed)
+        shift
+        for unit do
+            [ "$unit" = clamav-freshclam.service ] && unit=clamav-freshclam
+            read -r active enabled < "{state}/$unit" || continue
+            [ "$active" != failed ] || printf 'inactive %s\n' "$enabled" > "{state}/$unit"
+        done
+        exit 0
+        ;;
+    stop)
+        shift
+        for unit do
+            [ "$unit" = clamav-freshclam ] && unit=clamav-freshclam
+            read -r active enabled < "{state}/$unit" 2>/dev/null || continue
+            printf 'inactive %s\n' "$enabled" > "{state}/$unit"
+        done
+        ;;
+    enable)
+        shift
+        start=no
+        if [ "$1" = --now ]; then start=yes; shift; fi
+        for unit do
+            if [ "$start" = no ]; then
+                read -r active enabled < "{state}/$unit"
+                printf '%s enabled\n' "$active" > "{state}/$unit"
+                continue
+            fi
+            if [ "$unit" = clamav-freshclam ]; then
+                read -r once_active once_enabled < "{state}/clamav-freshclam-once.service" 2>/dev/null || true
+                if [ "$once_active" = active ]; then
+                    printf 'failed enabled\n' > "{state}/clamav-freshclam"
+                    exit 23
+                fi
+                if [ "{start_code}" != 0 ]; then
+                    printf 'failed enabled\n' > "{state}/clamav-freshclam"
+                    exit {start_code}
+                fi
+                printf '{started_state} enabled\n' > "{state}/clamav-freshclam"
+            else
+                printf 'active enabled\n' > "{state}/$unit"
+            fi
+        done
+        ;;
+    *) exit 2;;
+esac
+'''
+
+
+@pytest.mark.parametrize("route", ["direct", "helper"])
+@pytest.mark.parametrize(("package", "unit_present", "command_code"), [
+    ("clamav", "yes", 0),
+    ("signatures", "yes", 0),
+    ("signatures", "yes", 3),
+    ("clamav", "no", 0),
+    ("signatures", "no", 0),
+    ("clamav", "yes", 17),
+])
+def test_install_disables_freshclam_once(tmp_path, route, package, unit_present, command_code):
+    av = _av()
+    state = tmp_path / "units"
+    state.mkdir()
+    units = ["clamav-freshclam-once.timer", "clamav-freshclam-once.service"]
+    for unit in [*(units if unit_present == "yes" else []), "clamav-freshclam"]:
+        (state / unit).write_text("active enabled\n")
+    bin_dir = _stubs(tmp_path, {
+        "apt-get": f'[ "$1" = update ] && exit 0\nexit {command_code}\n',
+        "freshclam": f'exit {command_code}\n',
+        "systemctl": _FRESHCLAM_SYSTEMCTL.format(state=state, unit_present=unit_present, start_code=0, started_state="active"),
+    })
+
+    if route == "direct":
+        code, _ = _run_old(av.INSTALL_COMMANDS[package], env_path=str(bin_dir))
+    else:
+        code, _ = _run_new(_helper(tmp_path, path=str(bin_dir)), "install", package)
+
+    assert code == command_code
+    cleaned = unit_present == "yes" and (package == "signatures" or command_code == 0)
+    for unit in units:
+        if unit_present == "yes":
+            assert (state / unit).read_text() == ("inactive disabled\n" if cleaned else "active enabled\n")
+        else:
+            assert not (state / unit).exists()
+    assert (state / "clamav-freshclam").read_text() == "active enabled\n"
+
+
+@pytest.mark.parametrize("route", ["direct", "helper"])
+@pytest.mark.parametrize("unit_present", ["yes", "no"])
+@pytest.mark.parametrize("service_state", ["inactive disabled", "active disabled"])
+@pytest.mark.parametrize("command_code", [0, 3])
+def test_signatures_enables_disabled_freshclam(tmp_path, route, unit_present, service_state, command_code):
+    av = _av()
+    state = tmp_path / "units"
+    state.mkdir()
+    units = ["clamav-freshclam-once.timer", "clamav-freshclam-once.service"]
+    if unit_present == "yes":
+        for unit in units:
+            (state / unit).write_text("active enabled\n")
+    (state / "clamav-freshclam").write_text(service_state + "\n")
+    bin_dir = _stubs(tmp_path, {
+        "freshclam": f'''if [ "{unit_present}" = yes ]; then
+    read -r active enabled < "{state}/clamav-freshclam-once.service"
+    [ "$active" != active ] || exit 23
+fi
+exit {command_code}
+''',
+        "systemctl": _FRESHCLAM_SYSTEMCTL.format(
+            state=state, unit_present=unit_present, start_code=0, started_state="active",
+        ),
+    })
+
+    if route == "direct":
+        code, out = _run_old(av.INSTALL_COMMANDS["signatures"], env_path=str(bin_dir))
+    else:
+        code, out = _run_new(_helper(tmp_path, path=str(bin_dir)), "install", "signatures")
+
+    assert code == command_code
+    assert "Automatische Signaturupdates konnten nicht aktiviert werden" not in out
+    assert (state / "clamav-freshclam").read_text() == "active enabled\n"
+    for unit in units:
+        if unit_present == "yes":
+            assert (state / unit).read_text() == "inactive disabled\n"
+        else:
+            assert not (state / unit).exists()
+
+
+@pytest.mark.parametrize("route", ["direct", "helper"])
+@pytest.mark.parametrize("command_code", [0, 3])
+@pytest.mark.parametrize(("start_code", "started_state"), [(1, "failed"), (0, "inactive")])
+def test_signatures_keeps_timer_on_freshclam_start_failure(tmp_path, route, command_code, start_code, started_state):
+    av = _av()
+    state = tmp_path / "units"
+    state.mkdir()
+    units = ["clamav-freshclam-once.timer", "clamav-freshclam-once.service"]
+    for unit in [*units, "clamav-freshclam"]:
+        (state / unit).write_text("active enabled\n")
+    bin_dir = _stubs(tmp_path, {
+        "freshclam": f"exit {command_code}\n",
+        "systemctl": _FRESHCLAM_SYSTEMCTL.format(
+            state=state, unit_present="yes", start_code=start_code, started_state=started_state,
+        ),
+    })
+
+    if route == "direct":
+        code, out = _run_old(av.INSTALL_COMMANDS["signatures"], env_path=str(bin_dir))
+    else:
+        code, out = _run_new(_helper(tmp_path, path=str(bin_dir)), "install", "signatures")
+
+    assert code == (command_code or 1)
+    assert "Automatische Signaturupdates konnten nicht aktiviert werden" in out
+    assert (state / "clamav-freshclam").read_text() == f"{started_state} enabled\n"
+    assert (state / "clamav-freshclam-once.timer").read_text() == "active enabled\n"
+    assert (state / "clamav-freshclam-once.service").read_text() == "inactive disabled\n"
+
+
+@pytest.mark.parametrize("route", ["direct", "helper"])
+@pytest.mark.parametrize("service_state", ["active disabled"])
+def test_clamav_install_keeps_timer_without_continuous_updates(tmp_path, route, service_state):
+    av = _av()
+    state = tmp_path / "units"
+    state.mkdir()
+    units = ["clamav-freshclam-once.timer", "clamav-freshclam-once.service"]
+    for unit in units:
+        (state / unit).write_text("active enabled\n")
+    (state / "clamav-freshclam").write_text(service_state + "\n")
+    bin_dir = _stubs(tmp_path, {
+        "apt-get": "exit 0\n",
+        "systemctl": _FRESHCLAM_SYSTEMCTL.format(
+            state=state, unit_present="yes", start_code=0, started_state="active",
+        ),
+    })
+
+    if route == "direct":
+        code, _ = _run_old(av.INSTALL_COMMANDS["clamav"], env_path=str(bin_dir))
+    else:
+        code, _ = _run_new(_helper(tmp_path, path=str(bin_dir)), "install", "clamav")
+
+    assert code == 0
+    assert (state / "clamav-freshclam").read_text() == service_state + "\n"
+    for unit in units:
+        assert (state / unit).read_text() == "active enabled\n"
+
+
+@pytest.mark.parametrize("route", ["direct", "helper"])
+@pytest.mark.parametrize("package", ["clamav", "signatures"])
+@pytest.mark.parametrize("once_failed", [False, True], ids=["einmalig-aktiv", "beide-fehlgeschlagen"])
+def test_clamav_install_repairs_existing_freshclam_conflict(tmp_path, route, package, once_failed):
+    av = _av()
+    state = tmp_path / "units"
+    state.mkdir()
+    (state / "clamav-freshclam").write_text("failed enabled\n")
+    once_state = "failed enabled\n" if once_failed else "active enabled\n"
+    (state / "clamav-freshclam-once.timer").write_text(once_state)
+    (state / "clamav-freshclam-once.service").write_text(once_state)
+    freshclam = f'''read -r active enabled < "{state}/clamav-freshclam-once.service"
+[ "$active" != active ]
+'''
+    bin_dir = _stubs(tmp_path, {
+        "apt-get": "exit 0\n",
+        "freshclam": freshclam,
+        "systemctl": _FRESHCLAM_SYSTEMCTL.format(
+            state=state, unit_present="yes", start_code=0, started_state="active",
+        ),
+    })
+
+    def run():
+        if route == "direct":
+            return _run_old(av.INSTALL_COMMANDS[package], env_path=str(bin_dir))
+        return _run_new(_helper(tmp_path, path=str(bin_dir)), "install", package)
+
+    assert run()[0] == 0
+    expected = {
+        "clamav-freshclam": "active enabled\n",
+        "clamav-freshclam-once.timer": "inactive disabled\n",
+        "clamav-freshclam-once.service": "inactive disabled\n",
+    }
+    assert {unit: (state / unit).read_text() for unit in expected} == expected
+    assert run()[0] == 0
+    assert {unit: (state / unit).read_text() for unit in expected} == expected
 
 
 @pytest.mark.parametrize("manager", ["apt-get", "dnf", "apk"])

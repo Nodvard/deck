@@ -11,8 +11,7 @@ import { renderInShell } from "../../../_shared/frontend/src/testShell";
 vi.mock("../../../../frontend/src/lib/catalog", () => ({
   usePages: () => ({ data: [{ ext_id: "backups", path: "/backups", component: "BackupsPage" }], isLoading: false }),
 }));
-// ExtensionPage lädt das Bundle per import(url); hier wird es durch die echte Seite aus den Quellen ersetzt.
-vi.mock("/api/v1/extensions/backups/frontend/index.js?v=dev", async () => ({ BackupsPage: (await import("./BackupsPage")).BackupsPage }));
+const bundle = async () => ({ BackupsPage: (await import("./BackupsPage")).BackupsPage });
 
 const JOB = { connection: "pve2", node: "pve2", storage: "backup-pve1", schedule: "0 2 * * *", enabled: true, last_status: "ok", last_run_at: 1700000000 };
 const JOBS = [
@@ -60,7 +59,7 @@ afterEach(async () => {
 
 describe("Backups in der echten Kern-Shell", () => {
   it("Link, Filter entfernen, derselbe Link erneut: der Filter ist wieder da", async () => {
-    renderInShell(LINKS);
+    renderInShell(LINKS, bundle);
     await unfiltered();
 
     click("Backups docker");
@@ -77,7 +76,7 @@ describe("Backups in der echten Kern-Shell", () => {
   });
 
   it("Zurück und Vor folgen", async () => {
-    renderInShell(LINKS);
+    renderInShell(LINKS, bundle);
     await unfiltered();
     click("Backups docker");
     await filtered();

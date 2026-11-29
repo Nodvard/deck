@@ -40,6 +40,9 @@ ROUTES = [
     ("delete", "findings/f1/delete", None),
     ("realtime", "realtime/{host}", {"enable": False}),
     ("install", "hosts/{host}/install", {"package": "signatures"}),
+    ("guest_upgrade", "guests/{host}/upgrade", {"mode": "all"}),
+    ("guest_rollback", "guests/runs/r1/rollback", None),
+    ("guest_discard", "guests/runs/r1/discard", None),
 ]
 
 
@@ -47,7 +50,7 @@ ROUTES = [
 async def shield(monkeypatch, test_settings, db_session, tmp_path):
     monkeypatch.syspath_prepend(str(EXT / "src"))
     monkeypatch.setattr(config, "_settings", test_settings)
-    from nodvard_deck_ext_shield import defender_api
+    from nodvard_deck_ext_shield import defender_api, guest_runs
     from nodvard_deck_ext_shield.defender import Defender
     from nodvard_deck_ext_shield.guard import Guard
     from nodvard_deck_ext_shield.patching import UpdateCenter
@@ -81,11 +84,14 @@ async def shield(monkeypatch, test_settings, db_session, tmp_path):
     monkeypatch.setattr(ssh, "run", run)
     defender = Defender(ctx)
     updates = UpdateCenter(ctx, defender)
-    for spec in defender_api.ACTION_SPECS:
+    commands = defender_api.ActionCommands(defender)
+    for spec in (*defender_api.ACTION_SPECS, *guest_runs.ACTION_SPECS):
         ctx.actions.register(spec)
     runtime.capabilities.provide("shield", ActionExecutor, defender_api.DefenderExecutor(ctx, defender, updates))
     _, manage = defender_api.build_routers(ctx, defender, updates, Guard(ctx, defender))
+    _, guests = guest_runs.build_routers(ctx, guest_runs.GuestRuns(ctx, updates, commands), updates, commands)
     ctx.api.include_router(manage, permission="soc.manage")
+    ctx.api.include_router(guests, permission="soc.manage")
     app = FastAPI()
     app.include_router(loaded.router, prefix=manifest.api_prefix)
     app.state.defender = defender
@@ -316,6 +322,7 @@ async def test_scan_without_hosts_execute_leaves_findings_open(shield, infected_
     from nodvard_deck_ext_shield.defender import NO_EXECUTE_NOTE
 
     app, host_id, calls = shield
+    await _register_shield({"auto_quarantine": True})
     token = await _token(db_session, test_settings, ["soc.manage"])
     response = await _start_scan(app, token, host_id, infected_scan)
     assert response.status_code == 200, response.text
@@ -327,8 +334,23 @@ async def test_scan_without_hosts_execute_leaves_findings_open(shield, infected_
     assert not any("shell.php" in command for command in calls)
 
 
+@pytest.mark.parametrize("saved", [{"auto_quarantine": False}, {}])
+async def test_scan_without_hosts_execute_names_no_missing_right_while_quarantine_is_off(shield, infected_scan, db_session, test_settings, saved):
+    app, host_id, calls = shield
+    await _register_shield(saved)
+    token = await _token(db_session, test_settings, ["soc.manage"])
+    response = await _start_scan(app, token, host_id, infected_scan)
+    assert response.status_code == 200, response.text
+    assert response.json()["auto_quarantine"] is False
+    assert "hint" not in response.json()
+    [finding] = await _scan_findings()
+    assert (finding.status, finding.note) == ("detected", None)
+    assert not any("shell.php" in command for command in calls)
+
+
 async def test_scan_with_hosts_execute_quarantines(shield, infected_scan, db_session, test_settings):
     app, host_id, calls = shield
+    await _register_shield({"auto_quarantine": True})
     token = await _token(db_session, test_settings, ["soc.manage", "hosts.execute"])
     response = await _start_scan(app, token, host_id, infected_scan)
     assert response.status_code == 200, response.text
@@ -340,6 +362,7 @@ async def test_scan_with_hosts_execute_quarantines(shield, infected_scan, db_ses
 
 async def test_scheduled_scan_still_quarantines(shield, infected_scan):
     app, _, calls = shield
+    await _register_shield({"auto_quarantine": True})
     await _shield_tables()
     defender = app.state.defender
     await defender.start_scans(await defender.target_hosts(), "quick", paths=None, trigger="schedule", wait=True)

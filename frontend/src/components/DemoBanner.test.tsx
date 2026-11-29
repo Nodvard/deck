@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
+import postcss from "postcss";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { removeQuestion, type DemoStatus } from "../lib/demo";
@@ -46,6 +47,7 @@ function renderBanner() {
 }
 
 beforeEach(() => {
+  window.sessionStorage.clear();
   status = { ...ACTIVE };
   deleteFails = false;
   confirmDialog.mockClear();
@@ -53,9 +55,73 @@ beforeEach(() => {
   login(["*"]);
   installFetch();
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 describe("DemoBanner", () => {
+  it.each(["getItem", "setItem"] as const)("bleibt bei gesperrtem %s aufgeklappt und bedienbar", async (method) => {
+    vi.spyOn(Storage.prototype, method).mockImplementation(() => { throw new DOMException("Gesperrt", "SecurityError"); });
+    renderBanner();
+    const details = await screen.findByRole("button", { name: "Beispieldaten Details" });
+    expect(details).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByTestId("demo-modules-hint")).toHaveTextContent("hängt von den eingeschalteten Modulen ab");
+    fireEvent.click(screen.getByRole("button", { name: "Beispieldaten löschen" }));
+    await waitFor(() => expect(screen.queryByTestId("demo-banner")).toBeNull());
+    expect(calls).toContain("DELETE /demo");
+  });
+
+  it("zeigt im flachen Querformat nach Details auch Erklärung, Modul-Link und Löschknopf", async () => {
+    window.sessionStorage.setItem("nodvard-deck.demo-banner-seen", "1");
+    const style = document.createElement("style");
+    // JSDOM wertet Media Queries nicht aus: die produktive Regel für 844 × 390 direkt anwenden.
+    const fsModule = "node:fs";
+    const { readFileSync } = await import(/* @vite-ignore */ fsModule);
+    const styles = readFileSync("src/styles/index.css", "utf8");
+    postcss.parse(styles).walkAtRules("media", (rule) => {
+      if (rule.params === "(orientation: landscape) and (max-height: 480px)") {
+        style.textContent = rule.nodes?.map((node) => node.toString()).join("\n") ?? "";
+      }
+    });
+    expect(style.textContent).not.toBe("");
+    document.head.append(style);
+    try {
+      renderBanner();
+      const details = await screen.findByRole("button", { name: "Beispieldaten Details" });
+      const explanation = screen.getByText("Du siehst Beispieldaten.");
+      const modules = screen.getByRole("link", { name: "Module ansehen", hidden: true });
+      const remove = screen.getByText("Beispieldaten löschen", { selector: "button" });
+      expect(details).toBeVisible();
+      expect(explanation).not.toBeVisible();
+      expect(modules).not.toBeVisible();
+      expect(remove).not.toBeVisible();
+      fireEvent.click(details);
+      expect(details).toHaveAttribute("aria-expanded", "true");
+      expect(explanation).toBeVisible();
+      expect(modules).toBeVisible();
+      expect(remove).toBeVisible();
+      fireEvent.click(details);
+      expect(explanation).not.toBeVisible();
+      expect(modules).not.toBeVisible();
+      expect(remove).not.toBeVisible();
+    } finally {
+      style.remove();
+    }
+  });
+
+  it("klappt den Hinweis nach dem ersten Anzeigen am Handy auf eine Zeile ein und öffnet Details wieder", async () => {
+    const first = renderBanner();
+    await screen.findByTestId("demo-banner");
+    first.unmount();
+    renderBanner();
+    const details = await screen.findByRole("button", { name: "Beispieldaten Details" });
+    expect(details).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByTestId("demo-modules-hint")).toHaveClass("max-[480px]:hidden");
+    fireEvent.click(details);
+    expect(details).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: "Beispieldaten löschen" })).toBeInTheDocument();
+  });
   it("sagt, dass es von den eingeschalteten Modulen abhängt, wie viel zu sehen ist, und führt zu den Modulen", async () => {
     renderBanner();
     const hint = await screen.findByTestId("demo-modules-hint");

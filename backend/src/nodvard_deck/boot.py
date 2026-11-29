@@ -15,7 +15,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from . import migrate
-from .config import Settings, get_settings
+from .config import Settings, get_settings, legacy_env_blocking, legacy_env_refusal
 from .core import bootstate, updates
 from .core.backup import premigrate, restore, snapshot
 from .core.backup.errors import BackupError, DamagedBackup, UnusableBackup
@@ -542,6 +542,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         _say("Hinweis: Der Datenordner ließ sich nicht sperren (Dateisystem ohne Sperren?). Bitte nie zwei Container mit demselben Datenordner starten.")
 
     try:
+        # Vor allem anderen, was Orte festhält: Ohne die alten Namen zeigten Datenbank und Moduldaten auf die Vorgabe.
+        blocked = legacy_env_blocking()
+        if blocked:
+            failure = BootFailure("old_env_names", legacy_env_refusal(blocked))
+            _say(f"FEHLER ({failure.kind}): {failure.reason}")
+            _record_failure(settings, failure)
+            return EXIT_FAILED
+        # Vor einer Wiederherstellung, die den gewählten Ort leeren könnte.
+        try:
+            settings.remember_ext_data_dir()
+        except OSError as exc:
+            _say(f"Hinweis: Der Ort der Moduldaten ließ sich nicht festhalten ({type(exc).__name__}).")
         try:
             _boot(settings)
         except BootFailure as exc:

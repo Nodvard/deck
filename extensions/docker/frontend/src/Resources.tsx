@@ -4,12 +4,12 @@ import { useEffect, useState, type ReactNode } from "react";
 
 import { describeActionOutcome } from "../../../_shared/frontend/src/actions";
 import { deck } from "../../../_shared/frontend/src/deck";
-import { formatBytes } from "../../../_shared/frontend/src/format";
 import { useUnmountSignal } from "../../../_shared/frontend/src/lifecycle";
 import { LoadError, errorMessage, fetchJson } from "../../../_shared/frontend/src/loadError";
 import { Badge, Button } from "../../../_shared/frontend/src/ui";
 
 import { CARD_ITEM, CARD_LIST } from "./cardList";
+import { formatDockerBytes } from "./format";
 import { hostAction } from "./hostAction";
 import { ImagePull } from "./ImagePull";
 import { NetworkCreate, NetworkLinks, linkable, type HostContainer } from "./NetworkTools";
@@ -77,7 +77,7 @@ const TEXT: Record<ResourceKind, KindText> = {
   },
 };
 
-const size = (bytes: number | null) => (bytes == null ? "Größe unbekannt" : formatBytes(bytes));
+const size = (bytes: number | null) => (bytes == null ? "Größe unbekannt" : formatDockerBytes(bytes));
 const PRUNE_KEY = "aufräumen:images";
 const PRUNE_LABEL = "Ungenutzte Images aufräumen";
 
@@ -151,7 +151,6 @@ export function ResourceList({ hostId, kind }: { hostId: string; kind: ResourceK
   const [containers, setContainers] = useState<HostContainer[]>([]);
   const [links, setLinks] = useState<string | null>(null);
   const [totalSize, setTotalSize] = useState<number | null>(null);
-  const [unknownSizes, setUnknownSizes] = useState(0);
   const text = TEXT[kind];
 
   function setMessage(key: string, message: string | null) {
@@ -196,7 +195,6 @@ export function ResourceList({ hostId, kind }: { hostId: string; kind: ResourceK
           setRows(toRows(kind, body));
           setContainers((body.containers ?? []) as HostContainer[]);
           setTotalSize(typeof body.total_size_bytes === "number" ? body.total_size_bytes : null);
-          setUnknownSizes(typeof body.unknown_size_count === "number" ? body.unknown_size_count : 0);
         }
       })
       .catch((err: unknown) => { if (!controller.signal.aborted) setError(errorMessage(err)); });
@@ -261,7 +259,10 @@ export function ResourceList({ hostId, kind }: { hostId: string; kind: ResourceK
           <p className="mb-2 text-xs opacity-60">{text.hint}</p>
           {kind === "images" && (
             <div className="mb-3 flex flex-wrap items-center gap-3">
-              <p className="text-sm">{totalSize === null ? "Gesamtgröße unbekannt" : `Gesamtgröße: ${formatBytes(totalSize)}${unknownSizes ? " (teilweise unbekannt)" : ""}`}</p>
+              <div>
+                <p className="text-sm">{totalSize === null ? "Plattenbelegung der Images unbekannt" : `Plattenbelegung der Images: ${formatDockerBytes(totalSize)}`}</p>
+                <p className="text-xs opacity-60">Geteilte Schichten werden nur einmal gezählt. Die Größe eines einzelnen Images enthält sie jeweils.</p>
+              </div>
               {canRemove && <Button small variant="danger" disabled={busy !== null || waiting.keys.has(PRUNE_KEY)} onClick={() => void pruneImages()}>
                 {PRUNE_LABEL}
               </Button>}

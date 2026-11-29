@@ -13,13 +13,14 @@ class Summary(BaseModel):
     down: int
     pending: int
     maintenance: int
+    paused: int = 0
 
 
 class Monitor(BaseModel):
     name: str
     type: str | None
     url: str | None = Field(description="Adresse oder Rechner:Port, ohne Zugangsdaten und ohne Suchteil.")
-    status: str = Field(description="up | down | pending | maintenance | unknown")
+    status: str = Field(description="up | down | pending | maintenance | paused | unknown")
     response_ms: int | None
     uptime_24h: float | None = Field(description="Verfügbarkeit der letzten 24 Stunden in Prozent; nur mit Status-Seite.")
     cert_days_left: int | None

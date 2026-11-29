@@ -52,6 +52,7 @@ interface ExtInfo {
   description: string | null;
   icon: string | null;
   state: string;
+  unavailable?: boolean;
   version: string;
   needs_setup?: boolean;
   setup_reasons?: string[];
@@ -298,7 +299,7 @@ export function ExtensionConfigPage(): JSX.Element {
           <div>
             <h2 className="flex items-center gap-2 text-xl font-semibold tracking-tight">
               {name}
-              {info && <ExtensionStateBadge state={info.state} />}
+              {info && <ExtensionStateBadge state={info.state} unavailable={info.unavailable} />}
             </h2>
             {info?.description && <p className="mt-1 max-w-2xl text-sm text-white/55">{info.description}</p>}
             {extId && EXTENSION_GUIDE[extId] && (

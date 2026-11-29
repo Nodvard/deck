@@ -28,8 +28,8 @@ STATUS_ERRORS = {
                "und anschließend erneut prüfen. Sperrdateien nicht löschen."),
     "permission": ("Für die Paketprüfung fehlen Root-Rechte. Unter „Server & Zugänge“ den Server mit "
                    "„Root-Rechte ohne Passwort“ neu einrichten und anschließend erneut prüfen."),
-    "timeout": ("Zeitüberschreitung bei der Paketprüfung. Die Verbindung zum Server und dessen Auslastung prüfen "
-                "und anschließend erneut prüfen."),
+    "timeout": ("Zeitüberschreitung bei der Update-Suche. Der Server hat innerhalb des Zeitlimits nicht geantwortet. "
+                "Bitte anschließend erneut prüfen."),
     "detection": ("Die Paketprüfung hat kein vollständiges, lesbares Ergebnis geliefert. Die Verbindung zum Server "
                   "prüfen und anschließend erneut prüfen."),
 }

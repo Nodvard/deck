@@ -40,7 +40,8 @@ ROLLBACK_NAME = "rollback.json"
 CODE_NAME = "rescue_code.txt"
 COPY_NAME_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z_[0-9A-Za-z.+-]{1,32}_[0-9A-Za-z.+-]{1,32}\.db$")
 FAILURE_KINDS = (
-    "migration_failed", "revert_failed", "no_space", "no_copy", "newer_data", "copy_unusable", "db_unreadable", "rollback_failed", "unexpected",
+    "migration_failed", "revert_failed", "no_space", "no_copy", "newer_data", "copy_unusable", "db_unreadable", "rollback_failed", "old_env_names",
+    "unexpected",
 )
 
 # Der Port der Anwendung; der Entrypoint übernimmt `--port` und `--host` aus dem Startbefehl.
@@ -494,6 +495,22 @@ def _kind_text(kind: str, failure: dict[str, Any], rollback: dict[str, Any] | No
             "Es wurde nichts verändert. Vermutlich ist die Datenbankdatei beschädigt.",
             ["Spiele eine eigene Sicherung ein (im Container <code>python -m nodvard_deck.admin restore-backup</code>) und starte den Container danach neu.", _RETRY_STEP],
         )
+    if kind == "old_env_names":
+        return (
+            "Alte Einstellungsnamen gefunden",
+            (
+                "Diese Version liest die alten Namen mit <code>LATTICE_</code> nicht mehr. Ohne sie würde Nodvard Deck mit einer leeren "
+                "Datenbank, ohne Schlüssel des Tresors oder mit abgemeldeten Konten starten. Deshalb bleibt es stehen. An deinen Daten wurde nichts verändert."
+            ),
+            [
+                (
+                    "Benenne in der Compose-Datei oder der <code>.env</code> jede genannte Zeile um: aus <code>LATTICE_</code> wird "
+                    "<code>NODVARD_DECK_</code>, der Rest des Namens und der Wert bleiben gleich."
+                ),
+                "Erstelle den Container danach neu (ein einfacher Neustart reicht nicht), damit er die neuen Namen bekommt.",
+                back_to_previous,
+            ],
+        )
     if kind == "rollback_failed":
         return (
             "Das Einspielen einer Sicherung ist nicht sauber zu Ende gegangen",
@@ -610,7 +627,7 @@ def _info_page(title: str, text: str) -> str:
 
 
 _HSTS_HEADER = "Strict-Transport-Security"
-_HSTS_VARIABLES = ("NODVARD_DECK_HSTS", "LATTICE_HSTS")
+_HSTS_VARIABLES = ("NODVARD_DECK_HSTS",)
 _TRUE_VALUES = frozenset({"1", "on", "t", "true", "y", "yes"})
 
 
@@ -627,7 +644,7 @@ _ENV_QUOTED = {"'": re.compile(r"'((?:\\.|[^'\\])*)'", re.DOTALL), '"': re.compi
 _ENV_REST = re.compile(r"[^\n]*")
 _ENV_COMMENT = re.compile(r"[^\S\n]*#[^\n]*")
 _ENV_LINE_END = re.compile(r"[^\S\n]*(?:\n|\Z)")
-_ENV_INLINE_COMMENT = re.compile(r"\s+#.*")
+_ENV_INLINE_COMMENT = re.compile(r"\s#.*")
 
 
 def _env_file_values(text: str) -> dict[str, str | None]:
@@ -688,7 +705,7 @@ def _env_file_text(path: Path) -> str | None:
 
 
 def hsts_enabled(environ: Mapping[str, str] | None = None, env_file: Path | None = None) -> bool:
-    """Der Schalter `NODVARD_DECK_HSTS` (alt `LATTICE_HSTS`), gelesen wie in den Einstellungen der Anwendung: erst die
+    """Der Schalter `NODVARD_DECK_HSTS`, gelesen wie in den Einstellungen der Anwendung: erst die
     Umgebung, dann die `.env` im Arbeitsordner. Ein Wert, den die Anwendung nicht als wahr liest, schaltet ab, eine
     unlesbare Datei ebenso: Damit startet sie nicht, und gemeint war eher „aus“."""
     values = {name.upper(): value for name, value in (os.environ if environ is None else environ).items()}
@@ -833,9 +850,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        hsts = hsts_enabled()
         for name, value in _SECURITY_HEADERS.items():
-            if hsts or name != _HSTS_HEADER:
+            if self.server.hsts_enabled or name != _HSTS_HEADER:
                 self.send_header(name, value)
         for name, value in (extra or {}).items():
             self.send_header(name, value)
@@ -1044,6 +1060,7 @@ class _Server(http.server.ThreadingHTTPServer):
         if ":" in address[0]:
             self.address_family = socket.AF_INET6
         self.rescue = rescue
+        self.hsts_enabled = hsts_enabled()
         self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
         self._local_slots = threading.BoundedSemaphore(RESERVED_LOCAL_CONNECTIONS)
         self._per_client: dict[str, int] = {}
@@ -1095,10 +1112,10 @@ def make_server(rescue: Rescue, host: str, port: int) -> _Server:
 
 
 def resolve_data_dir(arg: str | None) -> Path:
-    """`--data-dir`, sonst `NODVARD_DECK_DATA_DIR`, sonst alt `LATTICE_DATA_DIR`, sonst `./data` (wie die Anwendung)."""
+    """`--data-dir`, sonst `NODVARD_DECK_DATA_DIR`, sonst `./data` (wie die Anwendung)."""
     if arg:
         return Path(arg)
-    return Path(os.environ.get("NODVARD_DECK_DATA_DIR") or os.environ.get("LATTICE_DATA_DIR") or "./data")
+    return Path(os.environ.get("NODVARD_DECK_DATA_DIR") or "./data")
 
 
 def print_banner(code: str, port: int) -> None:

@@ -4,9 +4,11 @@ import type { GaugeView as GaugeViewSpec } from "../types";
 
 /** Ring wie auf der Startseite (Cockpit): Wert in der Mitte, Farbe ab 75/90 % warnend. */
 export function GaugeView({ view, data }: { view: GaugeViewSpec; data: unknown }) {
-  const value = Number(resolvePath(data, view.value_field) ?? 0);
+  const rawValue = resolvePath(data, view.value_field);
+  const value = Number(rawValue);
+  const available = rawValue !== null && rawValue !== undefined && Number.isFinite(value);
   const max = view.max_field ? Number(resolvePath(data, view.max_field) ?? view.max_value) : view.max_value;
-  const ratio = max > 0 ? Math.min(1, Math.max(0, value / max)) : 0;
+  const ratio = available && max > 0 ? Math.min(1, Math.max(0, value / max)) : 0;
   const circumference = 2 * Math.PI * 40;
   const color = ratio >= 0.9 ? "rgb(var(--red-400))" : ratio >= 0.75 ? "rgb(var(--amber-400))" : "var(--color-accent)";
   const shown = Number.isInteger(value) ? String(value) : value.toFixed(1);
@@ -31,8 +33,14 @@ export function GaugeView({ view, data }: { view: GaugeViewSpec; data: unknown }
         </svg>
         <p className="absolute inset-0 grid place-items-center text-xl font-semibold tabular-nums">
           <span>
-            {shown}
-            <span className="text-xs text-white/50"> / {max}</span>
+            {available ? (
+              <>
+                {shown}
+                <span className="text-xs text-white/50"> / {max}</span>
+              </>
+            ) : (
+              <span className="text-sm">Nicht verfügbar</span>
+            )}
           </span>
         </p>
       </div>

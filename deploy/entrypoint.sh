@@ -71,107 +71,29 @@ fi
 
 cd /app
 
-if [ -d /app/data ] && [ ! -w /app/data ]; then
-  service="$(python -c '
-from nodvard_deck.edition import DECK, EDITIONS
-from nodvard_deck.image_info import read
-print(EDITIONS.get(read("image-info.json").get("edition"), DECK).service)
+data="${NODVARD_DECK_DATA_DIR:-/app/data}"
+
+if [ -d "$data" ] && [ ! -w "$data" ]; then
+  echo "FEHLER: $data ist für Benutzer $(id -u):$(id -g) nicht beschreibbar." >&2
+  if [ "${data%/}" = "/app/data" ]; then
+    service="$(python -c '
+from nodvard_deck.config import Settings
+from nodvard_deck.edition import of
+print(of(Settings()).service)
 ' 2>/dev/null)" || service=nodvard-deck
-  [ -n "$service" ] || service=nodvard-deck
-  echo "FEHLER: /app/data ist für Benutzer $(id -u):$(id -g) nicht beschreibbar." >&2
-  echo "Im Ordner mit compose.yml ausführen:" >&2
-  echo "docker compose stop $service" >&2
-  echo "docker compose run --rm --no-deps --user 0:0 --cap-add CHOWN --cap-add DAC_OVERRIDE --entrypoint /usr/local/bin/migrate-data $service" >&2
-  echo "docker compose up -d $service" >&2
+    [ -n "$service" ] || service=nodvard-deck
+    echo "Im Ordner mit compose.yml ausführen:" >&2
+    echo "docker compose stop $service" >&2
+    echo "docker compose run --rm --no-deps --user 0:0 --cap-add CHOWN --cap-add DAC_OVERRIDE --entrypoint /usr/local/bin/migrate-data $service" >&2
+    echo "docker compose up -d $service" >&2
+  else
+    echo "Stoppe den Container und korrigiere die Rechte am eingebundenen Datenordner auf dem Host bzw. im Volume." >&2
+    echo "Der Ordner muss dem Benutzer $(id -u):$(id -g) gehören und für ihn beschreibbar sein." >&2
+    echo "Prüfe die Rechte auch für die Dateien im Datenordner und starte den Container erneut." >&2
+  fi
   exit 1
 fi
 
-# --- Rechte im Datenordner (jetzt als `lattice`, nicht mehr als root) -------------------------------------------------
-#
-# Ältere Installationen haben Datenbank und Dokumente mit offenen Rechten (0644/0755) angelegt. Hier werden sie einmal
-# je Start geschlossen: nur der Besitzer behält Rechte. Das geschieht bewusst NACH dem Wechsel zu `lattice`: ein
-# Programm, das als `lattice` läuft, kann nur Dateien ändern, die ihm gehören, und einem Link, den jemand zwischen
-# Suche und Änderung unterschiebt, kann kein root-Prozess mehr zum Ziel gemacht werden. `find` folgt keinen Links
-# (`! -type l`) und bleibt mit -xdev auf dem Dateisystem des Ordners. Klappt etwas nicht (z. B. NAS ohne Rechte-Unterstützung),
-# gibt es nur eine Warnung.
-if [ -d /app/data ] && [ ! -L /app/data ]; then
-  chmod 700 /app/data || echo "Warnung: Die Rechte am Ordner /app/data liessen sich nicht auf 0700 setzen." >&2
-  find /app/data -xdev ! -type l -perm /077 -exec chmod go-rwx {} + || {
-    echo "Warnung: Nicht alle Dateien in /app/data liessen sich auf nur-Besitzer-Rechte setzen (NAS ohne Rechte-Unterstuetzung?)." >&2
-  }
-fi
-
-# --- Start: erst `nodvard_deck.boot`, scheitert das, die Notseite -- nie eine Neustart-Schleife --------------------------
-#
-# `python -m nodvard_deck.boot` spielt zuerst eine vorgemerkte Wiederherstellung ein (Einstellungen -> System ->
-# Wiederherstellen, der Assistent oder `python -m nodvard_deck.admin restore-backup`), legt dann vor jeder Migration
-# eine Kopie der Datenbank an und führt die Migration aus ("alembic upgrade heads": Kern UND jede Erweiterung mit
-# eigenem `migrations/versions`-Ordner, siehe nodvard_deck/migrate.py). Beides läuft schon als Benutzer `lattice` (siehe oben).
-#
-# Früher brach `set -e` hier den Start ab; mit einer Neustart-Regel (`restart: unless-stopped`) startete Docker den
-# Container dann endlos neu -- und jedes Mal lief die gescheiterte Migration wieder an. Jetzt:
-#   * boot gelingt (0)           -> die Anwendung startet (`exec "$@"`).
-#   * boot meldet 75             -> der Datenordner gehört einem anderen Prozess (die laufende Anwendung, z. B. bei einem
-#                                   `compose run` neben dem laufenden Container). Es wurde nichts verändert: einfach
-#                                   mit 75 beenden, KEINE Notseite.
-#   * boot scheitert (sonst)     -> `python -m nodvard_deck.rescue`: die Notseite (nur Standardbibliothek) antwortet auf dem
-#                                   Port der Anwendung, `/api/v1/health` mit 503. Sie ersetzt die Anwendung, bis jemand
-#                                   mit dem Notfallcode "neu versuchen" wählt (Ende mit 75: der Container endet und
-#                                   startet per Restart-Regel neu).
-#   * Notseite fällt aus        -> der Container wartet (`exec sleep`), er beendet sich NICHT: eine Schleife aus
-#                                   Absturz und Neustart wäre schlimmer als ein stehender Container, den man am
-#                                   Protokoll erkennt.
-# Die Notseite läuft als Kind (nicht per `exec`), damit dieses Skript bei Nichtstarten noch auf `sleep` ausweichen kann;
-# SIGTERM (`docker stop`) gibt es an sie weiter.
-boot_rc=0
-python -m nodvard_deck.boot || boot_rc=$?
-if [ "$boot_rc" -ne 0 ]; then
-  if [ "$boot_rc" -eq 75 ]; then
-    echo "Der Datenordner wird gerade von einem anderen Prozess benutzt (laeuft Nodvard Deck schon mit diesem Datenordner?). Es wurde nichts veraendert." >&2
-    exit 75
-  fi
-  echo "FEHLER: Der Start ist gescheitert (Code $boot_rc). Statt der Anwendung laeuft jetzt die Notseite; der Notfallcode steht weiter unten im Protokoll." >&2
-
-  # Port und Adresse der Anwendung aus dem Startbefehl (`uvicorn ... --host H --port P`, sonst wie uvicorn `UVICORN_HOST`);
-  # nur Zahlen bzw. Adresszeichen -- nie wird etwas aus den Argumenten ausgeführt. Fehlt die Adresse oder ist sie nicht
-  # erkennbar (Hostname), lauscht die Notseite nur lokal (127.0.0.1, wie uvicorn ohne --host): lieber zu eng als ins
-  # ganze Netz, wenn die Anwendung absichtlich nur lokal lief. Das Image startet mit `--host 0.0.0.0`.
-  rescue_host="${UVICORN_HOST:-127.0.0.1}"
-  rescue_port=8080
-  prev=""
-  for arg in "$@"; do
-    case "$prev" in
-      --port) rescue_port="$arg" ;;
-      --host) rescue_host="$arg" ;;
-    esac
-    case "$arg" in
-      --port=*) rescue_port="${arg#--port=}" ;;
-      --host=*) rescue_host="${arg#--host=}" ;;
-    esac
-    prev="$arg"
-  done
-  case "$rescue_port" in ''|*[!0-9]*) rescue_port=8080 ;; esac
-  case "$rescue_host" in ''|*[!0-9A-Fa-f:.]*) rescue_host=127.0.0.1 ;; esac
-
-  NODVARD_DECK_BOOT_EXIT="$boot_rc"
-  export NODVARD_DECK_BOOT_EXIT
-  python -m nodvard_deck.rescue --host "$rescue_host" --port "$rescue_port" &
-  rescue_pid=$!
-  trap 'kill -TERM "$rescue_pid" 2>/dev/null || true' TERM INT HUP
-  rescue_rc=0
-  while :; do
-    # `wait` kehrt auch bei einem Signal zurück: dann nachsehen, ob die Notseite wirklich beendet ist.
-    wait "$rescue_pid" && rescue_rc=0 || rescue_rc=$?
-    kill -0 "$rescue_pid" 2>/dev/null || break
-  done
-  trap - TERM INT HUP
-  case "$rescue_rc" in
-    75) exit 75 ;;                    # "neu versuchen": Container endet, die Restart-Regel startet ihn neu
-    0|129|130|143) exit 0 ;;          # ordentlich beendet (docker stop)
-  esac
-  echo "Notseite nicht startbar (Code $rescue_rc) -- der Container bleibt stehen statt in eine Neustart-Schleife zu laufen." >&2
-  echo "Die Ursache steht im Protokoll weiter oben. Zum Neu-Versuch den Container von Hand neu starten." >&2
-  exec sleep 2147483647
-fi
-
-exec "$@"
+# Ab hier läuft alles als `lattice`: Rechte im Datenordner, boot, Notseite und Anwendung übernimmt das gemeinsame
+# Startskript (`deploy/start.sh`), das auch die Installation ohne Docker nutzt.
+exec /usr/local/bin/nodvard-deck-start "$data" "$@"

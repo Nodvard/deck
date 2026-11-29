@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 import httpx
-from nodvard_sdk.errors import CertificateMismatch, NodvardError
+from nodvard_sdk.errors import CertificateMismatch, NodvardError, TargetAddressBlocked
 
 DEFAULT_TIMEOUT_S = 10.0  # je Lese- und Verbindungsschritt (httpx)
 # Gesamtfrist: ein Server, der Byte für Byte tropft, hielte sonst ewig.
@@ -235,6 +235,9 @@ def _classify(exc: BaseException, url: str, service: str) -> QbtError:
     if certificate_changed(exc):
         return QbtError(certificate_changed_text(service))
     if isinstance(exc, NodvardError):
+        if isinstance(exc, TargetAddressBlocked):
+            # Gesperrte Zieladresse: Der Satz des Kerns nennt den Rat und höchstens den Rechnernamen.
+            return QbtError(f"{service}: {_short(str(exc))}")
         # z. B. PermissionDenied von ctx.http (Ziel oder TLS-Ausnahme nicht erlaubt): fester Text des Kerns.
         return QbtError(f"{service}: Verbindung vom Dashboard nicht erlaubt ({_short(str(exc))}).")
     if isinstance(exc, (httpx.TimeoutException, TimeoutError)):

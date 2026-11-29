@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from nodvard_deck.ext import discovery
 
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
@@ -37,6 +38,31 @@ def test_scan_directory_finds_valid_manifest(tmp_path):
     assert found[0].id == "sample-ext"
     assert found[0].source == "bundled"
     assert found[0].manifest.permissions == ["audit.write"]
+
+
+def test_scan_directory_reports_unknown_manifest_permission(tmp_path):
+    _write_manifest(
+        tmp_path / "sample-ext" / "x",
+        """
+        [extension]
+        id = "sample-ext"
+        name = "Sample"
+        version = "1.0.0"
+        api_version = "0.1"
+        entrypoint = "sample_ext:Extension"
+        permissions = ["audit.wirte"]
+        description = "vertraulicher Zusatzwert"
+        """,
+    )
+
+    found = discovery.scan_directory(tmp_path)
+
+    assert len(found) == 1
+    assert found[0].ok is False
+    assert found[0].error == (
+        "Erweiterung 'sample-ext': Manifestfeld 'permissions' enthält die unbekannte Fähigkeit 'audit.wirte'."
+    )
+    assert "vertraulicher Zusatzwert" not in found[0].error
 
 
 def test_scan_directory_isolates_broken_manifest_from_others(tmp_path):
@@ -72,6 +98,36 @@ def test_scan_directory_ignores_subdirs_without_manifest(tmp_path):
 
 def test_scan_directory_missing_root_returns_empty(tmp_path):
     assert discovery.scan_directory(tmp_path / "does-not-exist") == []
+
+
+def test_broken_manifest_keeps_identity_only_for_error_reporting(tmp_path):
+    _write_manifest(
+        tmp_path / "package-folder" / "x",
+        '[extension]\nid = "renamed-ext"\nlegacy_ids = ["old-ext"]\n',
+    )
+
+    (found,) = discovery.scan_directory(tmp_path)
+
+    assert found.id == "package-folder"
+    assert not found.ok and found.manifest is None and found.error
+    assert found.error_ids == ("renamed-ext", "old-ext")
+    resolved = discovery.resolve_legacy([found])
+    assert resolved.owner == {} and resolved.refused_old == {}
+
+
+@pytest.mark.parametrize("content", [
+    "id = [kaputt\n",
+    '[extension]\nid = "../invalid"\nlegacy_ids = ["core", "bad/id", 42]\n',
+    '[extension]\nid = []\nlegacy_ids = "old-ext"\n',
+    'extension = "invalid"\n',
+])
+def test_broken_manifest_does_not_use_unreadable_or_invalid_identity(tmp_path, content):
+    _write_manifest(tmp_path / "broken" / "x", content)
+
+    (found,) = discovery.scan_directory(tmp_path)
+
+    assert not found.ok and found.manifest is None and found.error
+    assert found.error_ids == ()
 
 
 def test_scan_entry_points_finds_manifest_via_distribution(tmp_path, monkeypatch):

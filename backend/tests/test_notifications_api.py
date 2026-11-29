@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 import pytest
 
 from nodvard_deck.services import notifications as notifications_service
@@ -47,6 +49,21 @@ async def test_list_accepts_offset_within_sqlite_range(client, db_session, offse
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("params", [
+    {"before_ts": "2026-09-24T12:00:00Z"},
+    {"before_id": "note"},
+    {"before_ts": "2026-09-24T12:00:00Z", "before_id": "note", "offset": 1},
+    {"before_ts": "invalid", "before_id": "note"},
+    {"before_ts": "2026-09-24T12:00:00Z", "before_id": ""},
+    {"before_ts": "2026-09-24T12:00:00Z", "before_id": "x" * 37},
+])
+async def test_list_rejects_invalid_cursor(client, params):
+    token = await _bootstrap_owner(client)
+    response = await client.get("/api/v1/notifications", params=params, headers=_auth_header(token))
+    assert response.status_code == 422, response.text
+
+
+@pytest.mark.asyncio
 async def test_list_get_and_mark_read(client, db_session):
     token = await _bootstrap_owner(client)
     a = await notifications_service.send(db_session, title="A", body="x")
@@ -72,6 +89,175 @@ async def test_list_get_and_mark_read(client, db_session):
 
     still_unread = await client.get("/api/v1/notifications", params={"unread": True}, headers=_auth_header(token))
     assert {n["id"] for n in still_unread.json()} == {b.id}
+
+
+@pytest.mark.asyncio
+async def test_large_unread_list_matches_counter_and_reports_pages(client, db_session):
+    from nodvard_deck.models import Notification
+
+    token = await _bootstrap_owner(client)
+    now = datetime.now(UTC)
+    active = [
+        Notification(ts=now - timedelta(days=2, seconds=i), title=f"Offen {i}", body="", read_at=None)
+        for i in range(7)
+    ]
+    done = [
+        Notification(ts=now - timedelta(seconds=i), title=f"Erledigt {i}", body="", read_at=now)
+        for i in range(1001)
+    ]
+    db_session.add_all(active + done)
+    await db_session.commit()
+
+    headers = _auth_header(token)
+    count = (await client.get("/api/v1/notifications/unread-count", headers=headers)).json()["unread"]
+    reached: list[dict] = []
+    offset = 0
+    while True:
+        page = await client.get(
+            "/api/v1/notifications", params={"unread": True, "limit": 3, "offset": offset}, headers=headers
+        )
+        assert page.headers["x-total-count"] == str(count)
+        reached.extend(page.json())
+        if page.headers["x-has-more"] == "false":
+            break
+        offset += len(page.json())
+
+    assert count == len(active) == len(reached)
+    assert {row["id"] for row in reached} == {row.id for row in active}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["read", "delete", "delete_cursor"])
+@pytest.mark.parametrize("same_ts", [False, True])
+async def test_cursor_reaches_remaining_notification_after_another_user_changes_list(
+    client, db_session, change, same_ts,
+):
+    from httpx import ASGITransport, AsyncClient
+
+    from nodvard_deck.main import app
+    from nodvard_deck.models import Notification
+
+    token = await _bootstrap_owner(client)
+    now = datetime.now(UTC)
+    notes = [
+        Notification(
+            id=f"{201 - i:036d}", ts=now if same_ts else now - timedelta(seconds=i),
+            title=f"Meldung {i}", body="",
+        )
+        for i in range(201)
+    ]
+    db_session.add_all(notes)
+    await db_session.commit()
+    first = await client.get(
+        "/api/v1/notifications", params={"unread": True, "limit": 200}, headers=_auth_header(token),
+    )
+    assert first.status_code == 200, first.text
+    assert [row["id"] for row in first.json()] == [note.id for note in notes[:200]]
+    assert first.headers["x-has-more"] == "true"
+    boundary = first.json()[-1]
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as other:
+        operator = await _role_header(other, db_session, "operator")
+        if change == "read":
+            changed = await other.post("/api/v1/notifications/read", json={"ids": [notes[0].id]}, headers=operator)
+            assert changed.json() == {"marked": 1}
+        else:
+            target = boundary["id"] if change == "delete_cursor" else notes[0].id
+            assert (await other.delete(f"/api/v1/notifications/{target}", headers=operator)).status_code == 204
+
+    second = await client.get(
+        "/api/v1/notifications",
+        params={"unread": True, "limit": 200, "before_ts": boundary["ts"], "before_id": boundary["id"]},
+        headers=_auth_header(token),
+    )
+    assert second.status_code == 200, second.text
+    assert [row["id"] for row in second.json()] == [notes[-1].id]
+    assert second.headers["x-total-count"] == "200"
+    assert second.headers["x-has-more"] == "false"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["read", "delete"])
+@pytest.mark.parametrize("limit", [200, 1000])
+async def test_cursor_has_more_survives_change_between_list_and_count(client, file_db, monkeypatch, change, limit):
+    from httpx import ASGITransport, AsyncClient
+
+    from nodvard_deck.main import app
+    from nodvard_deck.models import Notification
+
+    token = await _bootstrap_owner(client)
+    now = datetime.now(UTC)
+    notes = [
+        Notification(id=f"{limit + 2 - i:036d}", ts=now, title=f"Meldung {i}", body="")
+        for i in range(limit + 2)
+    ]
+    async with file_db() as session:
+        session.add_all(notes)
+        await session.commit()
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as other:
+            operator = await _role_header(other, session, "operator")
+            real_list = notifications_service.list_notifications
+
+            async def list_then_change(*args, **kwargs):
+                rows = await real_list(*args, **kwargs)
+                if change == "read":
+                    changed = await other.post(
+                        "/api/v1/notifications/read", json={"ids": [notes[1].id]}, headers=operator,
+                    )
+                    assert changed.status_code == 200, changed.text
+                    assert changed.json() == {"marked": 1}
+                else:
+                    changed = await other.delete(f"/api/v1/notifications/{notes[1].id}", headers=operator)
+                    assert changed.status_code == 204, changed.text
+                return rows
+
+            with monkeypatch.context() as patch:
+                patch.setattr(notifications_service, "list_notifications", list_then_change)
+                page = await client.get(
+                    "/api/v1/notifications",
+                    params={"unread": True, "limit": limit, "before_ts": now.isoformat(), "before_id": notes[0].id},
+                    headers=_auth_header(token),
+                )
+
+    assert page.status_code == 200, page.text
+    assert [row["id"] for row in page.json()] == [note.id for note in notes[1:limit + 1]]
+    assert page.headers["x-total-count"] == str(limit + 2)
+    assert page.headers["x-has-more"] == "true"
+    boundary = page.json()[-1]
+    last = await client.get(
+        "/api/v1/notifications",
+        params={"unread": True, "limit": limit, "before_ts": boundary["ts"], "before_id": boundary["id"]},
+        headers=_auth_header(token),
+    )
+    assert last.status_code == 200, last.text
+    assert [row["id"] for row in last.json()] == [notes[-1].id]
+    assert last.headers["x-total-count"] == str(limit + 1)
+    assert last.headers["x-has-more"] == "false"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [1, 1000])
+@pytest.mark.parametrize("offset", [0, 1])
+@pytest.mark.parametrize("extra", [0, 1])
+async def test_list_has_more_at_page_boundary(client, db_session, limit, offset, extra):
+    from nodvard_deck.models import Notification
+
+    token = await _bootstrap_owner(client)
+    now = datetime.now(UTC)
+    notes = [
+        Notification(ts=now - timedelta(seconds=i), title=f"Meldung {i}", body="")
+        for i in range(offset + limit + extra)
+    ]
+    db_session.add_all(notes)
+    await db_session.commit()
+
+    page = await client.get(
+        "/api/v1/notifications", params={"limit": limit, "offset": offset}, headers=_auth_header(token),
+    )
+    assert page.status_code == 200, page.text
+    assert [row["id"] for row in page.json()] == [note.id for note in notes[offset:offset + limit]]
+    assert page.headers["x-total-count"] == str(len(notes))
+    assert page.headers["x-has-more"] == ("true" if extra else "false")
 
 
 @pytest.mark.asyncio

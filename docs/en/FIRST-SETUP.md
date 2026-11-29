@@ -50,7 +50,7 @@ Then open **`http://<address-of-the-machine>:8080`** in your browser, e.g. **htt
 machine **http://localhost:8080**). The setup wizard is waiting there ([section 2](#2-setup-wizard-setup)).
 It first asks for a setup code from the container's log; [2.1](#21-finding-the-setup-code) shows where to find it.
 
-- **First start:** The image (just under 400 MB) is downloaded, then the container creates the database. Up to five
+- **First start:** The image is downloaded, then the container creates the database. Up to five
   minutes is normal. To check on the same machine: `curl -s http://localhost:8080/api/v1/health` shows
   `"status":"ok"`.
 - **No Docker yet?** [Docker's own guide](https://docs.docker.com/engine/install/) shows how to install it on your
@@ -1911,7 +1911,7 @@ migrate them to `NODVARD_DECK_*` as described in the table.
 | systemd units `lattice-upgrade-…` | Nodvard Shield updates on your servers | Still the current name, including for new runs. Resuming and rolling back updates depend on them |
 | Folders `/var/lib/nexus-updates` and `/var/lib/nexus-quarantine` | Nodvard Shield updates and quarantine on your servers | Still the current paths. The paths are stored in saved findings, and running updates are resumed via the folder |
 | Database file `lattice.db` (in backups `db/lattice.db`) | data folder | Renaming it would need a migration; after a way back an older image would otherwise open an empty database |
-| `LATTICE_PORT` and the other `LATTICE_*` variables | Compose file, `.env` | Fallback if the new name `NODVARD_DECK_*` is not set, only for a transition period (until 1.0 at the latest). `deploy_pi.sh` automatically renames `LATTICE_*` in `deploy/.env` on the target machine to `NODVARD_DECK_*` and keeps a backup copy (not with DNS settings in `deploy/.env.deploy`, then the `.env` is rewritten). Anyone deploying manually renames the values in `.env` themselves. Deploying, backing up and restoring abort if a version prior to 0.6 is still on the target machine. Nodvard Deck points the owner to old names in the overview |
+| `LATTICE_PORT` and the other `LATTICE_*` variables | Compose file, `.env` | The application no longer reads them; for the data folder, database, keys and sign-in secret it does not start at all with an old name (rescue page naming the line). `LATTICE_PORT` and `LATTICE_DNS_*` are still substituted by the Compose files (until 1.0 at the latest). `deploy_pi.sh` automatically renames `LATTICE_*` in `deploy/.env` on the target machine to `NODVARD_DECK_*` and keeps a backup copy (not with DNS settings in `deploy/.env.deploy`, then the `.env` is rewritten). Anyone deploying manually renames the values in `.env` themselves. Deploying, backing up and restoring abort if a version prior to 0.6 is still on the target machine. Nodvard Deck points the owner to old names in the overview |
 
 The current code defines the names for update runs and quarantine in
 [`detached.py`](../../extensions/shield/src/nodvard_deck_ext_shield/detached.py),

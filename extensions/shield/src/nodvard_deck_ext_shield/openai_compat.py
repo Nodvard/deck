@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator
 from urllib.parse import quote, quote_plus, urlsplit, urlunsplit
 
 import httpx
+from nodvard_sdk.errors import TargetAddressBlocked
 from nodvard_sdk.types import ConnectorHealth
 
 if TYPE_CHECKING:
@@ -95,6 +96,8 @@ def _has_token(text: str, token: str) -> bool:
 
 
 def _network_error(exc: Exception) -> ProviderUnavailable:
+    if isinstance(exc, TargetAddressBlocked):
+        return ProviderUnavailable(str(exc), "unreachable")  # gesperrte Zieladresse: Satz des Kerns samt Rat
     if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
         return ProviderUnavailable("Der KI-Server antwortet nicht rechtzeitig. Prüfe den Server und versuche es erneut.", "timeout")
     return ProviderUnavailable("KI-Server nicht erreichbar. Prüfe Adresse, Port und Verbindung.", "unreachable")

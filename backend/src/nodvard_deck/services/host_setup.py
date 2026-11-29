@@ -507,7 +507,7 @@ _VISUDO_PRE_ERROR = (
 def build_setup_script(
     user: str, public_key: str, *, groups: Iterable[str] = (), sudo: bool = False,
     helpers: Sequence[RootHelperFile] = (), helper_dir: str = ROOT_HELPER_DIR, report_state: bool = False,
-    full_sudo: bool = True, drop_full_rule: bool = False,
+    full_sudo: bool = False, drop_full_rule: bool = False,
 ) -> tuple[str, str]:
     """`(skript, einzeiler)`: das Skript zum Lesen und dasselbe als Argument für `sh -c`. Gruppen und sudo gelten nur
     ohne root; `full_sudo=False` heißt nur die Regeln der Hilfsskripte, `drop_full_rule` nimmt dazu die volle

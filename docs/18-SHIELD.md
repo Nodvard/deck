@@ -28,12 +28,19 @@ Lücken sind in diesen CSAF-Meldungen nicht vollständig enthalten. Nicht mit de
 und nicht eindeutig zuordenbare Produktvarianten erscheinen als Prüfproblem.
 Drittanbieterpakete und nicht unterstützte Distributionsstände können außerhalb der Datenquellen liegen.
 
-Die **Externe Prüfung** baut von Deck aus kurze TCP-Verbindungen zu gängigen Ports und den bekannten Diensten
-des Servers auf. Der erste erfolgreiche Lauf bildet den Vergleichsstand. Später zusätzlich offene Ports
-erscheinen als Warnung. Ein fehlgeschlagener Lauf ersetzt diesen Vergleichsstand nicht.
+Die **Externe Prüfung** baut von Deck aus kurze TCP-Verbindungen zu gängigen und bekannten Dienstports des Servers auf
+(höchstens 128 Ports mit vier gleichzeitigen Verbindungen). Der erste erfolgreiche Lauf bildet den Vergleichsstand.
+Später zusätzlich offene Ports erscheinen als Warnung. Ein fehlgeschlagener Lauf ersetzt diesen Vergleichsstand nicht.
 Geprüft wird aus dem Heimnetz, also von dem Rechner aus, auf dem Deck läuft, nicht aus dem Internet. Ob ein Port
 aus dem Internet erreichbar ist, hängt zusätzlich von Router und Portfreigaben ab und wird nicht geprüft.
-UDP und alle 65.535 TCP-Ports werden nicht erfasst.
+UDP wird nicht erfasst. Unter **Erweitert → Alle TCP-Ports prüfen** kannst du alle 65.535 TCP-Ports prüfen lassen,
+bekannte Dienstports zuerst, höchstens 90 Sekunden mit bis zu 128 gleichzeitigen Verbindungen. Diese Option ist
+standardmäßig aus: Sie erzeugt viele Verbindungen und kann Firewall- oder Einbruchschutzmeldungen auslösen.
+Wechselnde Dienstports können wiederholt als neu erreichbar erscheinen.
+Bei erreichter Zeitgrenze bleiben gefundene Ports sichtbar und die Zahl der geprüften Ports wird genannt.
+Antwortet der Server auf mindestens einem Port, wird das Teilergebnis mit Warnhinweis gespeichert und nur anhand
+der tatsächlich geprüften Ports verglichen. Ungeprüfte Ports behalten ihren bisherigen Vergleichsstand.
+Antwortet der Server gar nicht oder schlagen andere Teilprüfungen fehl, bleibt der bisherige Vergleichsstand erhalten.
 
 Für bekannte HTTPS-Dienste prüft Shield Ablauf, Aussteller, passenden Hostnamen, Vertrauen und schwache
 TLS-Protokolle. Zertifikate mit weniger als 14 Tagen Restlaufzeit, selbstsignierte Zertifikate und Abweichungen
@@ -51,6 +58,19 @@ Zeitzone der Installation. Zeit und automatische Ausführung lassen sich in den 
 Es gelten dieselben ausgewählten Linux-Server mit SSH-Zugang wie im Virenschutz.
 Beide Prüfungen lesen nur. Sie ändern keine Pakete, Firewall-Regeln oder Zertifikate auf den Servern.
 Zum Anzeigen genügt `soc.read`, zum Starten und Umschalten je Server wird `soc.manage` benötigt.
+
+## Automatische Quarantäne
+
+Die automatische Quarantäne ist ab Werk aus. Findet ein Scan oder der Echtzeit-Wächter Schadsoftware, bleibt der
+Fund offen und du bekommst eine Meldung. Unter **Quarantäne** verschiebst du ihn per Knopf, gibst ihn frei oder
+löschst ihn. Wer möchte, dass Funde sofort weggesperrt werden, schaltet in den Shield-Einstellungen **Funde
+automatisch in die Quarantäne verschieben** ein. Das ist umkehrbar, kann aber auch eine Datei treffen, die ein
+Programm noch braucht.
+
+Hat Shield schon gearbeitet (Scans, Funde, Audits, Einbruchschutz oder Vorfälle), ändert sich nichts: Deck
+speichert beim ersten Start der neuen Version den bisherigen Wert „an“ ausdrücklich. Gespeicherte Einstellungen
+allein zählen nicht, und wo Shield noch nie geprüft hat, gilt der neue Standard „aus“. Ein gespeicherter Wert wird
+nie überschrieben.
 
 ## Nodvard KI: Anbieter einrichten
 

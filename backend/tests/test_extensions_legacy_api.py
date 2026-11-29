@@ -548,16 +548,11 @@ async def _hub_login(http_base: str) -> str:
 
 
 @pytest.mark.asyncio
-async def test_websockets_work_under_the_old_address_and_old_channels(running_app, db_session, test_settings):
-    """Erweiterungen bieten WebSockets auf zwei Wegen an, beide gelten nach einer Umbenennung weiter:
-
-    1. Eigene WebSocket-Route (`ctx.api.include_router(..., public=True)`, selbst abgesichert): laeuft wie jede
-       Route ueber `mount_router`, steht also unter der heutigen und der alten Kennung. Die Absicherung der
-       Erweiterung (hier: ein Wert aus ihren Einstellungen) wirkt unter beiden gleich; die Einstellungen kommen
-       aus der Zeile der alten Kennung.
-    2. `ctx.ws.broadcast()` an den Kern-Hub (`/api/v1/ws`, Anmeldung mit Zugangs-Token): die Nachricht geht auf
-       `ext.<heutige>.<kanal>` und auf `ext.<alte>.<kanal>` -- eine Seite, die ihren Kanal noch unter der alten
-       Kennung abonniert hat, bekommt sie weiter."""
+async def test_websocket_route_works_under_the_old_address_but_broadcast_uses_only_the_new_channel(
+    running_app, db_session, test_settings
+):
+    """Die eigene WebSocket-Route steht unter beiden Kennungen; `ctx.ws.broadcast()` sendet nur auf
+    `ext.<heutige>.<kanal>`, ein Abo unter der alten Kennung bekommt nichts."""
     import websockets
 
     http_base, ws_base = running_app
@@ -583,14 +578,12 @@ async def test_websockets_work_under_the_old_address_and_old_channels(running_ap
         await ctx.ws.broadcast("tick", {"n": 1})
 
         received = []
-        for _ in range(2):  # kurze Frist: fehlt eine Nachricht, soll der Test schnell rot werden
+        for _ in range(2):  # kurze Frist: eine zweite Nachricht auf dem alten Kanal soll auffallen
             try:
                 received.append(json.loads(await asyncio.wait_for(hub.recv(), timeout=3)))
             except TimeoutError:
                 break
-    assert sorted((m["channel"], m["payload"]) for m in received) == [
-        ("ext.old-ext.tick", {"n": 1}), ("ext.renamed-ext.tick", {"n": 1}),
-    ]
+    assert [(m["channel"], m["payload"]) for m in received] == [("ext.renamed-ext.tick", {"n": 1})]
 
 
 @pytest.mark.asyncio

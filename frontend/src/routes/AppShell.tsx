@@ -271,7 +271,7 @@ export function AppShell() {
       </aside>
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex h-14 flex-none items-center gap-2 border-b border-white/[0.06] px-3 sm:gap-3 sm:px-6">
+        <header className="app-header flex h-14 flex-none items-center gap-2 border-b border-white/[0.06] px-3 sm:gap-3 sm:px-6">
           <button
             type="button"
             onClick={() => setMenuOpen(true)}
@@ -285,10 +285,11 @@ export function AppShell() {
           <button
             type="button"
             onClick={() => setPaletteOpen(true)}
-            className="flex min-w-0 flex-1 items-center gap-2.5 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-1.5 text-sm text-white/50 hover:border-white/20 hover:text-white/80 sm:max-w-md"
+            className="flex min-w-0 flex-none items-center gap-2.5 rounded-lg border border-white/10 bg-white/[0.03] p-2 text-sm text-white/50 hover:border-white/20 hover:text-white/80 min-[481px]:flex-1 min-[481px]:px-3 min-[481px]:py-1.5 sm:max-w-md"
+            aria-label="Suchen oder springen"
           >
             <Search size={15} className="flex-none" />
-            <span className="flex-1 truncate text-left">Suchen oder springen …</span>
+            <span className="hidden flex-1 truncate text-left min-[481px]:block">Suchen oder springen …</span>
             <kbd className="hidden rounded border border-white/15 px-1.5 text-[10px] sm:inline">{isMac ? "⌘" : "Strg"} K</kbd>
           </button>
           <div className="ml-auto flex flex-none items-center gap-2 sm:gap-4">

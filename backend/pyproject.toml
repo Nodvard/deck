@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nodvard-deck"
-version = "0.14.4"
+version = "0.15.0"
 description = "Nodvard Deck — generischer Kern einer modularen Self-Hosting-Plattform."
 requires-python = ">=3.12"
 license = "PolyForm-Noncommercial-1.0.0"
@@ -31,10 +31,15 @@ dependencies = [
     "defusedxml>=0.7.1",
     "apscheduler>=3.10,<4",  # 4.x ist eine andere API
     "structlog>=24.1",
-    "httpx>=0.27",
+    # ctx.http prüft die Zieladresse über ein eigenes Netz-Backend im Pool von httpx (ext/context.py, `_direct_transport`).
+    # Die Stelle ist intern: nur getestete Fassungen, sonst schaltet ein Update den Schutz ab statt ihn zu melden.
+    "httpx>=0.28,<0.29",
+    "httpcore>=1.0,<2",
     # >=15: `connect(proxy=None)` (ext/context.py, ctx.http.websocket). Aeltere Versionen kennen das Keyword nicht
     # und reichen es an loop.create_connection() weiter (TypeError); seit 15 nutzt connect() sonst Proxys aus der Umgebung.
-    "websockets>=15",
+    # >=17: Die Prüfung der Zieladresse hängt an `connect.open_tcp_connection()`, das erst ab 17 so heißt; fehlt es in
+    # einer späteren Fassung, bricht ctx.http.websocket mit einem klaren Fehler ab.
+    "websockets>=17",
     "python-multipart>=0.0.9",
     "pyjwt>=2.9",
     # Git-Abrufe nutzen FetchPackResult.object_format (ab 0.25).
@@ -75,4 +80,5 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 markers = [
     "needs_root: braucht root (meist mit CAP_CHOWN fuer Dateien eines anderen Besitzers); sonst uebersprungen. Die CI fuehrt sie in einem eigenen Lauf als root aus.",
+    "loopback_guard: prüft die Sperre von 127.0.0.0/8 und ::1 in ctx.http; ohne die Markierung erlaubt conftest.py nachgebaute Server auf 127.0.0.1.",
 ]

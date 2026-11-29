@@ -4,7 +4,7 @@ name        = "Gameserver"
 version     = "0.1.0"
 api_version = "0.1.0"
 author      = "Nodvard"
-description = "Gameserver starten und stoppen und den aktuellen Beitritts-Code anzeigen (bisher nur Valheim als Windows-Dienst, per PowerShell). Server werden über eine Markierung (Tag) erkannt."
+description = "Gameserver starten und stoppen und den aktuellen Beitritts-Code anzeigen (bisher nur Valheim als Windows-Dienst, per PowerShell), dazu eigene Bots auf einem Linux-Server mit Docker hosten. Server werden über eine Markierung (Tag) erkannt."
 icon        = "gamepad-2"
 category    = "servers"
 sort_order  = 60
@@ -17,6 +17,8 @@ permissions = [
   "hosts.execute",
   "schedule.register",
   "notify.send",
+  "audit.write",
+  "secrets.read:bot-secret:*",
 ]
 
 [settings]

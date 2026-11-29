@@ -3,6 +3,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import postcss from "postcss";
+import tailwindcss from "tailwindcss";
 
 import { previewState, respond } from "../preview/fixtures";
 import { useAuthStore } from "../state/auth";
@@ -155,6 +157,7 @@ describe("Cockpit", () => {
     await waitFor(() => expect(screen.getByTestId("cockpit-status").textContent).toContain("Alles läuft rund."));
     expect(screen.getByTestId("stat-Server").textContent).toContain("3/3");
     expect(screen.getByTestId("stat-Server-extra").textContent).toBe("+ 4 VMs · 2 LXC");
+    expect(screen.getByTestId("stat-Server").lastElementChild).toHaveTextContent(/^3 online · 1 aus$/);
     expect(screen.getByTestId("attention").textContent).toContain("Nichts offen");
     expect(screen.getByTestId("attention").textContent).not.toContain("bastion");
 
@@ -178,7 +181,20 @@ describe("Cockpit", () => {
     const status = screen.getByTestId("cockpit-status").textContent ?? "";
     expect(status).toContain("3 von 3 Servern online (dazu 4 VMs · 2 LXC), 1 unbekannt");
     expect(status).not.toContain("noch nicht geprüft");
-    expect(screen.getByTestId("stat-Server").textContent).toContain("online · 1 unbekannt");
+    expect(screen.getByTestId("stat-Server").textContent).toContain("3 online · 1 unbekannt");
+  });
+
+  it("nennt Gastprobleme neben den Zuständen der physischen Server ohne doppelte Zählung", async () => {
+    const hosts = (respond("/api/v1/hosts", "GET") as { id: string }[]).map((host) => {
+      if (host.id === "h-pi" || host.id === "g-bastion") return { ...host, status: "down", power_state: "running" };
+      if (host.id === "g-valheim") return { ...host, status: "unknown", power_state: "running" };
+      if (host.id === "g-ki") return { ...host, status: "down", power_state: "running", gone_since: "2026-10-16T08:00:00Z" };
+      return host;
+    });
+    vi.stubGlobal("fetch", mockFetch({ "/hosts": hosts }));
+    renderCockpit();
+    await waitFor(() => expect(screen.getByTestId("stat-Server")).toHaveTextContent("2/3"));
+    expect(screen.getByTestId("stat-Server").lastElementChild).toHaveTextContent(/^2 online · 2 nicht erreichbar · 1 unbekannt$/);
   });
 
   it("in Proxmox gelöschter Gast: zählt nicht mit, grau mit „nicht mehr vorhanden · entfernen“", async () => {
@@ -325,22 +341,22 @@ describe("Cockpit", () => {
 
   it("alte Umgebungsvariablen: Hinweis mit altem und neuem Namen, ohne „Nichts offen“", async () => {
     const legacy = [
-      { old: "LATTICE_DATA_DIR", new: "NODVARD_DECK_DATA_DIR" },
-      { old: "LATTICE_JWT_SECRET", new: "NODVARD_DECK_JWT_SECRET" },
+      { old: "LATTICE_TIMEZONE", new: "NODVARD_DECK_TIMEZONE" },
+      { old: "LATTICE_LOG_JSON", new: "NODVARD_DECK_LOG_JSON" },
     ];
     const overview = { ...(respond("/api/v1/overview", "GET") as object), pending_actions: 0, attention: [], legacy_env: legacy };
     vi.stubGlobal("fetch", mockFetch({ "/overview": overview }));
     renderCockpit();
     const row = await screen.findByTestId("legacy-env-hint");
     expect(row.textContent).toContain(
-      "2 Einstellungen stehen noch unter ihrem alten Namen. Eine der nächsten Versionen, spätestens 1.0, liest sie nicht mehr.",
+      "2 Einstellungen stehen noch unter ihrem alten Namen. Nodvard Deck liest sie nicht mehr, es gilt die Vorgabe.",
     );
-    expect(row.textContent).toContain("startet Nodvard Deck ohne diese Einstellung, im schlimmsten Fall leer");
-    expect(row.textContent).toContain("LATTICE_DATA_DIR → NODVARD_DECK_DATA_DIR");
+    expect(row.textContent).toContain("und erstelle ihn neu");
+    expect(row.textContent).toContain("LATTICE_TIMEZONE → NODVARD_DECK_TIMEZONE");
     expect(within(row).getByRole("link", { name: "Anleitung" })).toHaveAttribute(
       "href", "https://github.com/nodvard/deck/blob/main/deploy/README.md#umgebungsvariablen-alte-namen-umbenennen",
     );
-    expect(row.textContent).toContain("LATTICE_JWT_SECRET → NODVARD_DECK_JWT_SECRET");
+    expect(row.textContent).toContain("LATTICE_LOG_JSON → NODVARD_DECK_LOG_JSON");
     expect(screen.queryByText("Nichts offen.")).toBeNull();
     await waitFor(() => expect(screen.getByTestId("cockpit-status").textContent).toContain("Alles läuft rund"));
   });
@@ -353,7 +369,7 @@ describe("Cockpit", () => {
     vi.stubGlobal("fetch", mockFetch({ "/overview": overview }));
     renderCockpit();
     expect((await screen.findByTestId("legacy-env-hint")).textContent).toContain(
-      "Eine Einstellung steht noch unter ihrem alten Namen. Eine der nächsten Versionen, spätestens 1.0, liest ihn nicht mehr.",
+      "Eine Einstellung steht noch unter ihrem alten Namen. Nodvard Deck liest ihn nicht mehr, es gilt die Vorgabe.",
     );
   });
 
@@ -367,6 +383,28 @@ describe("Cockpit", () => {
     const row = await screen.findByTestId("legacy-env-hint");
     expect(row.textContent).toContain("LATTICE_LOG_JSON löschen, NODVARD_DECK_LOG_JSON ist schon gesetzt");
     expect(row.textContent).not.toContain("→");
+    expect(row.textContent).toContain(
+      "Neben einem neuen Einstellungsnamen steht noch der alte. Es gilt der neue, den alten kannst du löschen. Lösche sie dort",
+    );
+    expect(row.textContent).not.toContain("es gilt die Vorgabe");
+  });
+
+  it("gemischte Liste: gezählt werden nur die Namen ohne neuen daneben", async () => {
+    const overview = {
+      ...(respond("/api/v1/overview", "GET") as object), pending_actions: 0, attention: [],
+      legacy_env: [
+        { old: "LATTICE_ENV", new: "NODVARD_DECK_ENV" },
+        { old: "LATTICE_LOG_JSON", new: "NODVARD_DECK_LOG_JSON", new_set: true },
+        { old: "LATTICE_TIMEZONE", new: "NODVARD_DECK_TIMEZONE", new_set: true },
+      ],
+    };
+    vi.stubGlobal("fetch", mockFetch({ "/overview": overview }));
+    renderCockpit();
+    const row = await screen.findByTestId("legacy-env-hint");
+    expect(row.textContent).toContain(
+      "Eine Einstellung steht noch unter ihrem alten Namen. Nodvard Deck liest ihn nicht mehr, es gilt die Vorgabe. "
+      + "Wo der neue Name schon gesetzt ist, gilt er, den alten kannst du löschen. Ändere die Namen dort",
+    );
   });
 
   it("Proxy-Hinweis mit mehreren Adressen in einem Satz", async () => {
@@ -510,7 +548,8 @@ describe("Cockpit", () => {
     expect(screen.queryByTestId("cockpit-no-hosts")).toBeNull();
     expect(screen.getByTestId("machine-demo-sicherung").textContent).toContain("192.0.2.13");
     await waitFor(() => expect(screen.getByTestId("cockpit-status").textContent).toContain("Dinge brauchen deine Aufmerksamkeit"));
-    expect(screen.getByTestId("stat-Server").textContent).toContain("3/5");
+    expect(screen.getByTestId("stat-Server")).toHaveTextContent("3/5");
+    expect(screen.getByTestId("stat-Server")).toHaveTextContent("3 online · 1 nicht erreichbar · 1 noch nicht geprüft");
   });
 
   it("Leerzustand ohne Recht auf Beispieldaten (nur hosts.write): Knopf „Server hinzufügen“, aber kein Beispiel-Knopf", async () => {
@@ -715,5 +754,45 @@ it("390 px: Neue Server ohne Messwerte zeigen lange Adressen vollständig", asyn
   expect(await within(row).findByText("Noch keine Messwerte")).toBeInTheDocument();
   expect(row.querySelector('[data-label="CPU"]')).toHaveTextContent("–");
   expect(row.querySelector('[data-label="RAM"]')).toHaveTextContent("–");
+  expect(row.querySelector('[data-label="Messwerte"]')).toHaveTextContent("CPU, RAM und Platte: –");
   await mobileLayout(row.closest('section[aria-label="Server"]')!, 'td[data-label="Adresse"] > span:first-child');
 }, 30000);
+
+it.each([390, 480, 481, 639, 640, 1024, 1536])("%i px: fehlende Messwerte verschieben keine Tabellenspalten", async (width) => {
+  vi.stubGlobal("fetch", mockFetch());
+  renderCockpit();
+  const row = await screen.findByTestId("machine-g-valheim");
+  const table = row.closest("table")!;
+  const fsModule = "node:fs";
+  const { readFileSync } = await import(/* @vite-ignore */ fsModule);
+  const styles = readFileSync("src/styles/index.css", "utf8");
+  const result = await postcss([tailwindcss({ content: [{ raw: table.outerHTML }], theme: {}, plugins: [] })])
+    .process(styles, { from: undefined });
+  const css = result.root.clone();
+  // JSDOM wertet Media Queries nicht aus; die echten CSS-Regeln für diese Breite bleiben erhalten.
+  css.walkAtRules("media", rule => {
+    const range = rule.params.match(/^\((min|max)-width: (\d+)px\)$/);
+    if (range && (range[1] === "min" ? width >= Number(range[2]) : width <= Number(range[2]))) {
+      rule.replaceWith(...rule.nodes!);
+    } else {
+      rule.remove();
+    }
+  });
+  css.walkDecls(declaration => { if (declaration.prop !== "display") declaration.remove(); });
+  const sheet = document.createElement("style");
+  sheet.textContent = css.toString();
+  document.head.append(sheet);
+  try {
+    const visible = [...row.querySelectorAll("td")].filter(cell => getComputedStyle(cell).display !== "none");
+    const labels = visible.map((cell, index) => cell.dataset.label ?? (index === 0 ? "Name" : "Aktionen"));
+    const expected = width <= 480 ? ["Messwerte"] : ["CPU", "RAM", "Platte"];
+    if (width < 640 || width >= 1536) expected.push("Läuft seit");
+    expect(labels).toEqual(["Name", ...(width < 640 || width >= 768 ? ["Adresse"] : []), ...expected, "Aktionen"]);
+    if (width >= 640) {
+      const headers = [...table.querySelectorAll("thead th")].filter(cell => getComputedStyle(cell).display !== "none");
+      expect(labels).toEqual(headers.map(cell => cell.textContent));
+    }
+  } finally {
+    sheet.remove();
+  }
+});

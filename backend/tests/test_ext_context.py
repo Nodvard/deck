@@ -528,9 +528,7 @@ class _Socket:
 
 
 @pytest.mark.asyncio
-async def test_broadcast_of_a_renamed_extension_also_goes_to_the_channels_of_its_old_ids(tmp_path):
-    """`ctx.ws.broadcast()` sendet auf `ext.<heutige>.<kanal>` und auf den Kanaelen der alten Kennungen (nur
-    die, die ihr laut Scan gehoeren); ohne `legacy_ids` bleibt es bei einem Kanal."""
+async def test_broadcast_of_a_renamed_extension_goes_only_to_its_current_channel(tmp_path):
     from types import SimpleNamespace
 
     from nodvard_deck.core.ws_hub import get_ws_hub, reset_ws_hub
@@ -551,7 +549,7 @@ async def test_broadcast_of_a_renamed_extension_also_goes_to_the_channels_of_its
             hub.subscribe(conn, channel)
 
         await renamed.ws.broadcast("x", {"n": 1})
-        assert sorted(m["channel"] for m in socket.sent) == ["ext.old-ext.x", "ext.older-ext.x", "ext.renamed-ext.x"]
+        assert [m["channel"] for m in socket.sent] == ["ext.renamed-ext.x"]
         assert all(m["payload"] == {"n": 1} for m in socket.sent)
 
         socket.sent.clear()

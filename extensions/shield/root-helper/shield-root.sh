@@ -8,7 +8,7 @@ IFS='
 '
 umask 022
 
-HELPER_VERSION=26
+HELPER_VERSION=31
 QDIR=/var/lib/nexus-quarantine
 JOBDIR=/var/lib/nexus-updates
 SELF=/usr/local/lib/nodvard-deck/shield-root
@@ -289,7 +289,17 @@ quarantine() {
 	[ "$F" -eq 0 ] || { echo "@@msg=quarantine_unchecked"; exit 7; }
 	I=$(stat -c %d:%i "$here" 2>/dev/null) || { echo "@@msg=gone"; exit 3; }
 	trap 'trap "" TERM INT HUP; put_back "$check" "" >/dev/null 2>&1 || true; exit 143' TERM INT HUP
-	mv -T -n "$here" "$check" 2>/dev/null || { trap - TERM INT HUP; echo "@@msg=gone"; exit 3; }
+	E=$(LC_ALL=C mv -T -n "$here" "$check" 2>&1) || {
+		R=$?
+		trap - TERM INT HUP
+		A=$(stat -c %d:%i "$here" 2>/dev/null) || { echo "@@msg=gone"; exit 3; }
+		[ "$A" = "$I" ] || { echo "@@msg=quarantine_check_busy"; exit 5; }
+		case $E in
+			*"No space left on device"* | *"Disk quota exceeded"*) echo "@@msg=quarantine_no_space" ;;
+			*) echo "@@msg=quarantine_move_failed" ;;
+		esac
+		exit "$R"
+	}
 	if [ "$(stat -c %d:%i "$here" 2>/dev/null)" = "$I" ]; then
 		trap - TERM INT HUP
 		echo "@@msg=quarantine_check_busy"
@@ -540,6 +550,22 @@ pkg_install() {
 	else echo 'Kein bekannter Paketmanager'; exit 2; fi
 }
 
+freshclam_once_cleanup() {
+	if systemctl cat clamav-freshclam-once.timer >/dev/null 2>&1 &&
+		systemctl is-enabled --quiet clamav-freshclam >/dev/null 2>&1; then
+		if ! systemctl is-active --quiet clamav-freshclam >/dev/null 2>&1; then
+			systemctl stop clamav-freshclam-once.timer clamav-freshclam-once.service >/dev/null 2>&1 || true
+			if ! systemctl enable --now clamav-freshclam >/dev/null 2>&1 ||
+				! systemctl is-active --quiet clamav-freshclam >/dev/null 2>&1; then
+				systemctl enable --now clamav-freshclam-once.timer >/dev/null 2>&1 || true
+				return 1
+			fi
+		fi
+		systemctl disable --now clamav-freshclam-once.timer clamav-freshclam-once.service >/dev/null 2>&1 || return 1
+		systemctl reset-failed clamav-freshclam clamav-freshclam-once.service >/dev/null 2>&1 || return 1
+	fi
+}
+
 install_package() {
 	[ "$#" -eq 1 ] || die "install erwartet ein Paket"
 	case $1 in
@@ -549,7 +575,8 @@ install_package() {
 	set +e
 	case $1 in
 		clamav)
-			pkg_install 'clamav clamav-freshclam' 'clamav clamav-update' 'clamav clamav-libunrar'
+			pkg_install 'clamav clamav-freshclam' 'clamav clamav-update' 'clamav clamav-libunrar' || return $?
+			if command -v apt-get >/dev/null; then freshclam_once_cleanup; fi
 			;;
 		lynis)
 			pkg_install lynis lynis lynis
@@ -572,10 +599,21 @@ install_package() {
 				echo ok
 			;;
 		signatures)
+			systemctl enable clamav-freshclam 2>/dev/null
+			freshclam_once_cleanup
+			C=$?
 			systemctl stop clamav-freshclam 2>/dev/null
 			freshclam --quiet
 			R=$?
-			systemctl enable --now clamav-freshclam 2>/dev/null
+			if [ "$C" -eq 0 ] &&
+				systemctl enable --now clamav-freshclam 2>/dev/null &&
+				systemctl is-active --quiet clamav-freshclam >/dev/null 2>&1; then
+				:
+			else
+				systemctl enable --now clamav-freshclam-once.timer >/dev/null 2>&1 || true
+				echo '@@msg=freshclam_not_started'
+				[ "$R" -ne 0 ] || R=1
+			fi
 			exit $R
 			;;
 	esac
@@ -1313,14 +1351,14 @@ ssh_reload() {
 }
 
 ssh_effective() {
-	sshd -T -ddd > "$ssh_state/effective" 2> "$ssh_state/trace" || return 1
-	grep -q '^debug[123]:' "$ssh_state/trace" || return 1
+	ssh_output=$(sshd -T -ddd 2>&1) || return 1
+	printf '%s\n' "$ssh_output" | grep -q '^debug[123]:' || return 1
 	# Match braucht die Daten jeder Verbindung.
-	if grep -qi "^debug3: checking syntax for 'Match[[:space:]]" "$ssh_state/trace"; then return 1; fi
-	grep -qx 'passwordauthentication no' "$ssh_state/effective" &&
-	grep -qx 'kbdinteractiveauthentication no' "$ssh_state/effective" &&
-	grep -qx 'maxauthtries 3' "$ssh_state/effective" &&
-	grep -qxE "permitrootlogin $ssh_root" "$ssh_state/effective"
+	if printf '%s\n' "$ssh_output" | grep -qi "^debug3: checking syntax for 'Match[[:space:]]"; then return 1; fi
+	printf '%s\n' "$ssh_output" | grep -qx 'passwordauthentication no' &&
+	printf '%s\n' "$ssh_output" | grep -qx 'kbdinteractiveauthentication no' &&
+	printf '%s\n' "$ssh_output" | grep -qx 'maxauthtries 3' &&
+	printf '%s\n' "$ssh_output" | grep -qxE "permitrootlogin $ssh_root"
 }
 
 # Stehen Keys fuer root in authorized_keys, bleibt root mit Key erlaubt (sonst ausgesperrt).
@@ -1416,10 +1454,17 @@ ssh_hardening() {
 	ssh_mark=$ETCDIR/ssh/nodvard-haertung.pending
 	ssh_unit_dir=$ETCDIR/systemd/system
 	[ ! -L "$ETCDIR/ssh" ] && [ ! -L "$ssh_dir" ] && [ ! -L "$ssh_conf" ] && [ ! -L "$ssh_state" ] || die "unsafe path"
-	mkdir -p "$ssh_state"
-	chmod 700 "$ssh_state"
-	exec 9> "$ssh_state/lock"
-	flock -w 10 9 || die "busy"
+	if [ "$ssh_op" = status ]; then
+		if [ -f "$ssh_state/lock" ]; then
+			exec 9< "$ssh_state/lock"
+			flock -s -w 10 9 || die "busy"
+		fi
+	else
+		mkdir -p "$ssh_state"
+		chmod 700 "$ssh_state"
+		exec 9> "$ssh_state/lock"
+		flock -w 10 9 || die "busy"
+	fi
 	if [ "$ssh_op" = boot-revert ]; then
 		# Nur wenn /run leer ist (Neustart), nie mitten im Bestaetigungsfenster.
 		if [ -f "$ssh_mark" ] && [ ! -f "$ssh_state/pending" ]; then
@@ -1443,8 +1488,7 @@ ssh_hardening() {
 			case $1 in ssh-ed25519 | ssh-rsa | ecdsa-sha2-nistp256 | ecdsa-sha2-nistp384 | ecdsa-sha2-nistp521) ;; *) die "invalid key type" ;; esac
 			case $2 in '' | *[!A-Za-z0-9+/=]*) die "invalid public key" ;; esac
 			[ "${#2}" -le 16384 ] || die "public key too long"
-			printf '%s %s\n' "$1" "$2" > "$ssh_state/key"
-			ssh-keygen -l -f "$ssh_state/key" >/dev/null || die "invalid public key"
+			printf '%s %s\n' "$1" "$2" | ssh-keygen -l -f /dev/stdin >/dev/null || die "invalid public key"
 			ssh_home=$(getent passwd "$ssh_user" | cut -d: -f6)
 			case $ssh_home in /*) ;; *) die "missing home" ;; esac
 			runuser -u "$ssh_user" -- sh -s -- "$ssh_home" "$ssh_op" "$1" "$2" "$ssh_user" <<'SHIELD_AUTHORIZED_KEYS' || die "authorized_keys failed"

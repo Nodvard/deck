@@ -246,6 +246,47 @@ async def _open_ws_session(http_base: str, token: str, host_id: str) -> str:
         return created.json()["ws_url"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", ["user", "global"])
+async def test_ticket_limit_preserves_another_users_terminal(
+    running_app, db_session, test_settings, local_ssh_server, monkeypatch, limit,
+):
+    import json
+
+    import websockets
+
+    from nodvard_deck.core import terminal_sessions
+
+    registry = terminal_sessions.TerminalSessionRegistry()
+    monkeypatch.setattr(terminal_sessions, "_registry", registry)
+    if limit == "global":
+        monkeypatch.setattr(terminal_sessions, "MAX_PENDING_TICKETS", 3)
+    http_base, ws_base = running_app
+    host = await _enable_terminal_with_ssh_host(db_session, test_settings, local_ssh_server)
+    owner_token = await _bootstrap_owner(http_base)
+    await _create_operator(http_base, owner_token)
+    operator = await _login_as(http_base, "bedienung", client_type="cli")
+    await db_session.commit()
+    ws_url = await _open_ws_session(http_base, owner_token, host.id)
+    pending = 10 if limit == "user" else 2
+    for _ in range(pending):
+        await _open_ws_session(http_base, operator["access_token"], host.id)
+
+    async with AsyncClient(base_url=http_base) as ac:
+        blocked = await ac.post(
+            "/api/v1/terminal/sessions", json={"host_id": host.id},
+            headers=_bearer(operator["access_token"]),
+        )
+    assert blocked.status_code == 429, blocked.text
+    assert "erneut versuchen" in blocked.json()["detail"]
+    assert len(registry._tickets) == pending + 1
+    async with websockets.connect(f"{ws_base}{ws_url}") as ws:
+        assert await ws.recv() == b"shell-ready\n"
+        await ws.send(b"exit\n")
+        assert json.loads(await ws.recv())["type"] == "exit"
+    await _open_ws_session(http_base, owner_token, host.id)
+
+
 async def _expect_end(ws, *, within: float = 8.0) -> tuple[int, str]:
     """Liest bis zum Ende; gibt (Close-Code, letzte Fehlermeldung) zurueck."""
     import asyncio

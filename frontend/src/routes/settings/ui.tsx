@@ -107,7 +107,8 @@ export function Badge({ children, tone = "neutral" }: { children: ReactNode; ton
 }
 
 /** Erweiterungszustand anzeigen; „failed“ wird als kompatibler Alias für „error“ behandelt. */
-export function ExtensionStateBadge({ state }: { state: string }) {
+export function ExtensionStateBadge({ state, unavailable = false }: { state: string; unavailable?: boolean }) {
+  if (unavailable) return <Badge>Nicht mehr vorhanden</Badge>;
   switch (state) {
     case "enabled":
       return <Badge tone="good">Aktiv</Badge>;

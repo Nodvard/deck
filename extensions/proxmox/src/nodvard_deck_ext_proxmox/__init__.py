@@ -38,6 +38,7 @@ from .certificate import build_certificate_router, connection_pin, normalize_fin
 from .config import TOKEN_LABEL, build_connector, build_connectors, leftover_secret_text, stored_secret_text
 from .connector import ProxmoxApiError
 from .guest_config import collect_guest_details
+from .guest_ops import ProxmoxGuestOps
 from .node_health import collect_disks, collect_node_health, temperature_setting
 from .password_connect import build_router as build_password_connect_router
 from .places import ProxmoxFilePlaces
@@ -170,6 +171,7 @@ class Extension(NodvardExtension):
         ctx.capabilities.provide(ProxmoxActionExecutor(ctx))
         ctx.capabilities.provide(ProxmoxConsoleTarget(ctx))
         ctx.capabilities.provide(ProxmoxFilePlaces(ctx))
+        ctx.capabilities.provide(ProxmoxGuestOps(ctx))
 
         ctx.settings.declare(
             {
@@ -343,6 +345,11 @@ class Extension(NodvardExtension):
         @data_router.get("/widgets/overview")
         async def overview_widget_data() -> dict:
             hosts = await ctx.hosts.list(tag="proxmox")
+            demo_hosts = [
+                h for h in await ctx.hosts.list()
+                if (h.metadata or {}).get("demo_fixture") in ("node", "guest")
+            ]
+            hosts = [*hosts, *(h for h in demo_hosts if h.id not in {item.id for item in hosts})]
             return {
                 "data": [
                     {
@@ -351,7 +358,9 @@ class Extension(NodvardExtension):
                         "kind": h.kind or "",
                         "kind_label": _KIND_LABEL.get(h.kind or "", h.kind or ""),
                         # Verbindungsname aus host_metadata, damit gleiche Knoten mehrerer Instanzen unterscheidbar sind.
-                        "connection": (h.metadata or {}).get("connection", ""),
+                        "connection": (h.metadata or {}).get(
+                            "connection", "Demo" if (h.metadata or {}).get("demo_fixture") else ""
+                        ),
                     }
                     for h in hosts
                 ],
@@ -478,18 +487,24 @@ class Extension(NodvardExtension):
                 raise bad_gateway(exc, ctx.logger) from exc
             return {"lines": [str(r.get("t", "")) for r in sorted(rows, key=lambda r: r.get("n", 0))]}
 
+        self._updates_snapshot: dict[tuple[str, str], dict[str, Any]] = {}
+        self._updates_lock = asyncio.Lock()
+
         @data_router.get("/updates")
         async def updates_overview() -> dict:
             """Wartende Paket-Updates je Knoten mit Paketliste (updates.py)."""
-            return await collect_updates(ctx, details=True)
+            async with self._updates_lock:
+                return await collect_updates(ctx, details=True, previous=self._updates_snapshot)
 
         @data_router.get("/widgets/updates")
         async def updates_widget_data() -> dict:
             """Eine nicht erreichbare Verbindung erscheint als eigene rote Zeile, damit sie nicht still fehlt."""
-            overview = await collect_updates(ctx, details=False)
+            async with self._updates_lock:
+                overview = await collect_updates(ctx, details=False, previous=self._updates_snapshot)
             rows = [
                 {"connection": e["connection"], "node": e["connection"], "summary": e["error"], "badge": "nicht erreichbar", "tone": "danger"}
                 for e in overview["errors"]
+                if not any(node["connection"] == e["connection"] for node in overview["nodes"])
             ]
             return {"data": rows + overview["nodes"], "meta": {"errors": overview["errors"]}}
 
@@ -612,8 +627,7 @@ class Extension(NodvardExtension):
                 title="Proxmox-Updates",
                 icon="package",
                 size=GridSize(w=2, h=2),
-                # Proxmox prüft selbst nur einmal täglich, öfter nachzufragen bringt nichts.
-                refresh=Refresh(interval_s=900),
+                refresh=Refresh(interval_s=60),
                 data_endpoint="widgets/updates",
                 view=ListView(
                     item=ListItem(
@@ -671,6 +685,11 @@ class Extension(NodvardExtension):
 
     async def on_stop(self, ctx: ExtensionContext) -> None:
         return None
+
+    async def on_settings_changed(self, ctx: ExtensionContext, values: dict[str, Any]) -> None:
+        """Verwirft den gemerkten Update-Stand, wenn Verbindungen geändert oder Namen neu vergeben werden."""
+        async with self._updates_lock:
+            self._updates_snapshot.clear()
 
     async def health(self, ctx: ExtensionContext) -> HealthReport:
         """Gesund nur, wenn alle Verbindungen erreichbar sind: `details` und `message` nennen jede einzeln, damit der

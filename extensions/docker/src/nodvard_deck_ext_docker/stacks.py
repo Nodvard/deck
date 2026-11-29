@@ -12,7 +12,7 @@ import secrets
 import shlex
 import stat as statmod
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, status
@@ -139,7 +139,7 @@ def cmd_hashes(stacks: list[Stack], marker: str) -> str:
     return shlex.join(["sh", "-c", "\n".join(parts)])
 
 
-def parse_members(text: str) -> list[Stack]:
+def parse_members(text: str, *, targets: dict[str, Stack] | None = None) -> list[Stack]:
     """Die Zeilen von `cmd_list()` -> Stacks, ohne Einmal-Container (`docker compose run`)."""
     grouped: dict[str, list[dict[str, str]]] = {}
     for line in text.splitlines():
@@ -153,20 +153,23 @@ def parse_members(text: str) -> list[Stack]:
         if not PROJECT_RE.match(fields["project"]) or fields.get("oneoff", "").lower() == "true":
             continue
         grouped.setdefault(fields["project"], []).append(fields)
-    return [_stack(project, rows) for project, rows in sorted(grouped.items())]
+    return [_stack(project, rows, (targets or {}).get(project)) for project, rows in sorted(grouped.items())]
 
 
-def _stack(project: str, rows: list[dict[str, str]]) -> Stack:
+def _stack(project: str, rows: list[dict[str, str]], target: Stack | None = None) -> Stack:
     members = sorted(
         (Member(id=r["id"], name=r["name"], state=r.get("state", "").lower(), status=r.get("status", ""),
                 service=r.get("service", ""), hash=r.get("hash", ""), image=r.get("image", "")) for r in rows),
         key=lambda m: m.name,
     )
-    # Alle Container eines Projekts tragen dieselben Angaben; der erste mit Ordner zählt.
-    first = next((r for r in rows if r.get("working_dir")), rows[0])
+    portainer = next((r for r in rows if PORTAINER_DIR_RE.match(r.get("working_dir", ""))
+                      or any(PORTAINER_DIR_RE.match(f) for f in r.get("config_files", "").split(","))), None)
+    first = portainer or next((r for r in rows if r.get("working_dir")), rows[0])
     working_dir, raw_files, raw_env = first.get("working_dir", ""), first.get("config_files", ""), first.get("env_files", "")
     version = first.get("version", "")
-    if PORTAINER_DIR_RE.match(working_dir) or any(PORTAINER_DIR_RE.match(f) for f in raw_files.split(",")):
+    if portainer is not None:
+        if target is not None and _partial_move(project, rows, target):
+            return replace(target, members=members, version=version)
         return Stack(project, members, working_dir, None, (), "portainer", version, tuple(f for f in raw_files.split(",") if f))
     if not working_dir:
         known_files = tuple(path for raw in (raw_files, raw_env) for path in raw.split(",") if _valid_path(path))
@@ -176,6 +179,21 @@ def _stack(project: str, rows: list[dict[str, str]]) -> Stack:
     if files is None or env_files is None or not 1 <= len(files) <= MAX_FILES or len(env_files) > MAX_FILES:
         return Stack(project, members, working_dir, None, (), "unknown", version)
     return Stack(project, members, working_dir, files, env_files, "compose", version)
+
+
+def _partial_move(project: str, rows: list[dict[str, str]], target: Stack) -> bool:
+    """Nur Container aus dem gespeicherten Ziel und einem gemeinsamen Portainer-Ordner erlauben die Wiederaufnahme."""
+    parts = [_stack(project, [row]) for row in rows]
+    moved = [s for s in parts if s.source == "compose"]
+    origins = {(s.working_dir, s.portainer_files) for s in parts if s.source == "portainer"}
+    if not moved or len(origins) != 1 or any(s.source not in ("compose", "portainer") for s in parts):
+        return False
+    folder, files = next(iter(origins))
+    if (re.fullmatch(r"/data/compose/[0-9]{1,9}", folder) is None or len(files) != 1
+            or files[0].rsplit("/", 1)[0] != folder):
+        return False
+    expected = (target.working_dir, target.files, target.env_files)
+    return all((s.working_dir, s.files, s.env_files) == expected for s in moved)
 
 
 @dataclass
@@ -327,8 +345,8 @@ class DockerStacks:
         result = await self._exec(host, cmd_list(project), LIST_TIMEOUT_S)
         if result.exit_code != 0:
             raise StackProblem(_first_line(result.stderr) or f"docker ps endete mit {result.exit_code}.")
-        stacks = parse_members(result.stdout)
         adopted = self._adopted.for_host(host.id) if self._adopted is not None else {}
+        stacks = parse_members(result.stdout, targets={p: entry.stack(p) for p, entry in adopted.items() if entry is not None})
         for stack in stacks:
             entry = adopted.get(stack.project)
             if entry is not None and entry.note(stack) is None:
@@ -336,6 +354,10 @@ class DockerStacks:
         return stacks
 
     async def overview(self, host: Any) -> dict[str, Any]:
+        from .demo import is_demo_host, stack_overview
+
+        if is_demo_host(host):
+            return stack_overview()
         stacks = await self.stacks(host)
         adopted = self._adopted.for_host(host.id) if self._adopted is not None else {}
         running = {s.project for s in stacks}
@@ -382,6 +404,10 @@ class DockerStacks:
         return changes
 
     async def usage(self, host: Any) -> dict[str, dict[str, Any]]:
+        from .demo import is_demo_host, stack_usage
+
+        if is_demo_host(host):
+            return stack_usage()
         stacks = await self.stacks(host)
         result = await self._exec(host, commands.stats(), STATS_TIMEOUT_S)
         if result.exit_code != 0:

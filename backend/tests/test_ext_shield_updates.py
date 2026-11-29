@@ -818,6 +818,38 @@ async def test_server_without_a_known_package_manager_is_unsupported_not_failed(
 
 
 @pytest.mark.asyncio
+async def test_update_search_limits_the_whole_transport_and_keeps_servers_independent(monkeypatch):
+    from nodvard_sdk import Host
+    from nodvard_deck_ext_shield import patching
+    from nodvard_deck_ext_shield.defender import Defender
+    from nodvard_deck_ext_shield.patching import UpdateCenter
+
+    engine, sm = await _engine()
+    ctx = _Ctx(sm)
+    slow = Host(id="h2", name="slow", display_name="Langsam", address="10.0.0.3", tags=[])
+    cancelled = asyncio.Event()
+
+    async def transport(host, command, timeout_s=60):
+        if host.id == "h1":
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        await asyncio.sleep(0.01)
+        return SimpleNamespace(exit_code=0, stdout=APT_STATUS, stderr="", duration_ms=10)
+
+    monkeypatch.setattr(patching, "CHECK_TIMEOUT", 0.03)
+    ctx.exec = ReadingExec(ext_id="shield", run=transport)
+    first, second = await asyncio.wait_for(UpdateCenter(ctx, Defender(ctx)).check([ctx._host, slow]), timeout=0.5)
+
+    assert first["error_kind"] == "timeout"
+    assert first["checked_at"] is None and "Update-Suche" in first["error"]
+    assert second["count"] == 3 and second["error"] is None
+    assert cancelled.is_set()
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_a_server_that_turns_out_to_have_no_known_package_manager_replaces_its_old_state():
     """Der alte Stand (apt) bleibt nur bei einem Fehlschlag stehen. "Kein Paketmanager" ist keiner:
     sonst zeigte die Karte ewig die Pakete eines Servers, auf dem es keinen Paketmanager mehr gibt."""
@@ -1432,6 +1464,8 @@ async def test_schedule_zone_prefers_the_core_setting_and_skips_unknown_names(mo
     for name in ("NODVARD_DECK_TIMEZONE", "LATTICE_TIMEZONE", "TZ"):
         monkeypatch.delenv(name, raising=False)
     assert await schedule_zone(ctx) == ZoneInfo("Europe/Berlin")
+    monkeypatch.setenv("LATTICE_TIMEZONE", "Asia/Seoul")
+    assert await schedule_zone(ctx) == ZoneInfo("Europe/Berlin"), "der alte Name wird nicht mehr gelesen"
     ctx.core_settings["system.timezone"] = "Asia/Tokyo"
     assert await schedule_zone(ctx) == ZoneInfo("Asia/Tokyo")
     # Nichts oder Unbrauchbares gespeichert: Umgebung, zuletzt die Vorgabe des Kerns

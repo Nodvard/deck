@@ -22,6 +22,13 @@
       "title": "Außenprüfung erlauben",
       "description": "Deck prüft aus dem Heimnetz, nicht aus dem Internet, eine begrenzte Auswahl von TCP-Ports und bekannte HTTPS-Dienste. Zusätzlich je Server abschaltbar. Ausgeschaltet werden auch bei manuellen Prüfungen keine Verbindungen für die Außenprüfung aufgebaut."
     },
+    "external_scan_all_ports": {
+      "type": "boolean",
+      "default": false,
+      "title": "Alle TCP-Ports prüfen",
+      "description": "Prüft statt der gängigen Ports alle 65.535 TCP-Ports. Das erzeugt viele Verbindungen und kann Meldungen deiner Firewall oder deines Einbruchschutzes auslösen. Wechselnde Dienstports können wiederholt als neu erreichbar erscheinen. Bei erreichter Zeitgrenze werden nur tatsächlich geprüfte Ports verglichen.",
+      "x-advanced": true
+    },
     "weekly_report_enabled": {
       "type": "boolean",
       "default": true,
@@ -37,9 +44,9 @@
     },
     "auto_quarantine": {
       "type": "boolean",
-      "default": true,
-      "title": "Funde automatisch in Quarantäne verschieben",
-      "description": "Gefundene Schadsoftware wird sofort unschädlich gemacht (umkehrbar). Aus: Funde warten auf deine Entscheidung."
+      "default": false,
+      "title": "Funde automatisch in die Quarantäne verschieben",
+      "description": "Ab Werk aus: Ein Fund bleibt offen, du bekommst eine Meldung und verschiebst ihn unter „Quarantäne“ per Knopf. An: Gefundene Schadsoftware wird sofort weggesperrt (umkehrbar), auch Dateien, die ein Programm noch braucht."
     },
     "realtime_enabled": {
       "type": "boolean",
@@ -340,7 +347,7 @@
         "type": "string"
       },
       "title": "Ausgenommene Ordner",
-      "description": "Werden nie gescannt, auch nicht vom Echtzeit-Wächter, z. B. große Medienarchive. Volle Pfade wie /srv/medien; ein Ordner gilt samt Inhalt, Platzhalter wie * gibt es nicht.",
+      "description": "Die Liste gilt für künftige Scans, z. B. für große Medienarchive. Volle Pfade wie /srv/medien; ein Ordner gilt samt Inhalt, Platzhalter wie * gibt es nicht. Bereits offene Funde bleiben beim Speichern offen; sie schließt du am Fund mit „Ordner ausnehmen“. Neue Ausnahmen übernimmt der Echtzeit-Wächter erst, nachdem du ihn aus- und wieder eingeschaltet hast.",
       "x-advanced": true
     },
     "max_filesize_mb": {

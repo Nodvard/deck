@@ -294,6 +294,57 @@ async def test_guests_come_in_one_call_and_show_up_in_latest(history_env, client
 
 
 @pytest.mark.asyncio
+async def test_latest_combines_a_normal_server_with_200_guests(client, db_session, monkeypatch, tmp_path):
+    from contextlib import asynccontextmanager
+
+    from nodvard_deck.core import metrics_history
+    from nodvard_deck.ext.runtime import get_extension_runtime
+    from nodvard_sdk.capabilities import MetricsProvider
+
+    token = await _owner_token(client)
+    headers = {"Authorization": f"Bearer {token}"}
+    names = ["server-a", *(f"vm-{i}" for i in range(200))]
+    ids = []
+    for i, name in enumerate(names):
+        response = await client.post(
+            "/api/v1/hosts",
+            json={"name": name, "address": f"10.2.{i // 250}.{i % 250 + 1}"},
+            headers=headers,
+        )
+        ids.append(response.json()["id"])
+    await db_session.commit()
+
+    normal = _SshLike()
+    guests = _Bundled()
+    runtime = get_extension_runtime()
+    runtime.capabilities.provide("system", MetricsProvider, normal)
+    runtime.capabilities.provide("virtualization", MetricsProvider, guests)
+
+    async def resolve(host, provider_ext_id):
+        return guests if host.name.startswith("vm-") else normal
+
+    async def same_session_scope():
+        yield db_session
+
+    monkeypatch.setattr(metrics_history, "resolve_metrics_provider", resolve)
+    monkeypatch.setattr("nodvard_deck.db.session.session_scope", asynccontextmanager(same_session_scope))
+    collector = MetricsCollector(
+        MetricsStore(tmp_path / "metrics.db"), interval_s=30, raw_retention_s=3600, rollup_retention_s=86400,
+    )
+    monkeypatch.setattr(metrics_history, "_collector", collector)
+
+    assert await collector.collect_once() == 1
+    response = await client.get("/api/v1/hosts/metrics/latest", headers=headers)
+    assert response.status_code == 200, response.text
+    found = response.json()["hosts"]
+    assert set(found) == set(ids)
+    assert found[ids[0]]["cpu"] == 42.0
+    assert all(found[host_id]["cpu"] == 7.0 for host_id in ids[1:])
+    assert guests.many == [sorted(ids[1:])]
+    reset_metrics_collector()
+
+
+@pytest.mark.asyncio
 async def test_failed_or_hanging_round_keeps_the_value_and_removed_hosts_drop_out(history_env, client, db_session):
     provider = _Bundled()
     collector, headers, ids = await history_env(provider, ["vm-a", "vm-b"])

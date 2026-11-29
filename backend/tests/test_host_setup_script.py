@@ -65,8 +65,8 @@ NO_PROCESSES = "/nodvard-test-ohne-prozesse/[0-9]*/comm"
 """Statt /proc: Auf dem Testrechner darf ein laufender Dropbear das Ergebnis nicht ändern."""
 
 
-def _script(user="lattice", key=KEY, *, processes: str = NO_PROCESSES, **kw) -> str:
-    return build_setup_script(user, key, **kw)[0].replace(host_setup._PROC_COMMS, processes)
+def _script(user="lattice", key=KEY, *, processes: str = NO_PROCESSES, full_sudo: bool = True, **kw) -> str:
+    return build_setup_script(user, key, full_sudo=full_sudo, **kw)[0].replace(host_setup._PROC_COMMS, processes)
 
 
 # ---------------------------------------------------------------------------
@@ -78,7 +78,7 @@ def test_script_has_no_single_quote_in_any_variant():
     for user in ("lattice", "root", "svc_1-a"):
         for groups in ((), ("docker",), ("docker", "video")):
             for sudo in (False, True):
-                script, one_liner = build_setup_script(user, KEY, groups=groups, sudo=sudo)
+                script, one_liner = build_setup_script(user, KEY, groups=groups, sudo=sudo, full_sudo=sudo)
                 assert "'" not in script, (user, groups, sudo)
                 # Im Einzeiler kommen Hochkommas nur als aeusserer Rahmen um das Skript vor.
                 assert one_liner.count("'") == 2, (user, groups, sudo)
@@ -164,7 +164,7 @@ def test_sudo_rule_is_checked_with_visudo_before_install_and_rolled_back():
 
 
 def test_one_liner_runs_as_root_directly_and_otherwise_via_sudo():
-    script, one_liner = build_setup_script("lattice", KEY, groups=("docker",), sudo=True)
+    script, one_liner = build_setup_script("lattice", KEY, groups=("docker",), sudo=True, full_sudo=True)
     assert one_liner.startswith('S=; [ "$(id -u)" = 0 ] || S=sudo; $S sh -c ')
     # Der Rest ist EIN Argument fuer `sh -c`: das Skript, Anweisungen mit "; " verbunden.
     words = shlex.split(one_liner.split("$S sh -c ", 1)[1])
@@ -174,7 +174,7 @@ def test_one_liner_runs_as_root_directly_and_otherwise_via_sudo():
 
 
 def test_script_and_one_liner_are_in_the_same_order_and_single_line_statements():
-    script, _ = build_setup_script("lattice", KEY, groups=("docker",), sudo=True)
+    script, _ = build_setup_script("lattice", KEY, groups=("docker",), sudo=True, full_sudo=True)
     lines = script.split("\n")
     assert all(line.strip() for line in lines), "keine leeren Zeilen"
     assert lines[0] == "set -e" and lines[-1].startswith('echo "Fertig.')
@@ -324,7 +324,7 @@ def test_key_comment_is_made_safe_from_the_host_name():
 @needs_sh
 @pytest.mark.parametrize("user,groups,sudo", [("lattice", (), False), ("lattice", ("docker", "video"), True), ("root", (), False)])
 def test_script_and_one_liner_are_valid_shell_syntax(user, groups, sudo):
-    script, one_liner = build_setup_script(user, KEY, groups=groups, sudo=sudo)
+    script, one_liner = build_setup_script(user, KEY, groups=groups, sudo=sudo, full_sudo=sudo)
     for args in (["sh", "-n", "-c", script], ["sh", "-n", "-c", "; ".join(script.split("\n"))], ["sh", "-n", "-c", one_liner]):
         done = subprocess.run(args, capture_output=True, text=True, timeout=20)
         assert done.returncode == 0, done.stderr
@@ -1440,11 +1440,11 @@ def test_the_setup_uses_the_same_limit_as_every_other_command():
 
 
 def test_the_length_limit_of_the_one_liner_counts_bytes(monkeypatch):
-    _, one_liner = build_setup_script("lattice", KEY, sudo=True)
+    _, one_liner = build_setup_script("lattice", KEY, sudo=True, full_sudo=True)
     assert len(one_liner.encode()) > len(one_liner), "der Befehl enthält Umlaute"
     monkeypatch.setattr(host_setup, "MAX_ONE_LINER", len(one_liner))
     with pytest.raises(SetupError, match="zu lang"):
-        build_setup_script("lattice", KEY, sudo=True)
+        build_setup_script("lattice", KEY, sudo=True, full_sudo=True)
 
 
 def _sudo_stub(bin_dir: Path, log: Path, *, needs_password: bool) -> Path:
@@ -1698,7 +1698,9 @@ def test_the_real_setup_with_all_helpers_reaches_sudo_unchanged(tmp_path, shell)
     seen = tmp_path / "sudo-sah"
     _stub(bin_dir / "sudo", f'IFS= read -r pw; mkdir "{seen}"; printf %s "$pw" > "{seen}/pw"; '
           f'printf "%s\\n" "$1" "$2" "$3" "$4" "$5" > "{seen}/args"; printf %s "$6" > "{seen}/script"\n')
-    script, _ = build_setup_script("deck", KEY, sudo=True, helpers=list(_helpers().values()), report_state=True)
+    script, _ = build_setup_script(
+        "deck", KEY, sudo=True, helpers=list(_helpers().values()), report_state=True, full_sudo=True,
+    )
     assert len(script.encode()) > 30_000  # die Skripte kommen komprimiert mit, weit über den Zeilenpuffern der Terminals
     done = _remote_long(tmp_path, shell, bin_dir, script)
     assert done.returncode == 0, done.stderr
@@ -1808,8 +1810,8 @@ def test_setup_messages_keep_only_the_scripts_own_lines():
 
 def test_state_report_is_only_in_the_script_deck_runs_itself():
     for user, sudo in (("lattice", True), ("root", False)):
-        plain, _ = build_setup_script(user, KEY, sudo=sudo)
-        reported, one_liner = build_setup_script(user, KEY, sudo=sudo, report_state=True)
+        plain, _ = build_setup_script(user, KEY, sudo=sudo, full_sudo=sudo)
+        reported, one_liner = build_setup_script(user, KEY, sudo=sudo, report_state=True, full_sudo=sudo)
         assert "ST before" not in plain and host_setup.STATE_MARK not in plain
         assert "'" not in reported and one_liner.count("'") == 2
         lines = reported.split("\n")
@@ -1821,7 +1823,7 @@ def test_state_report_is_only_in_the_script_deck_runs_itself():
 @needs_sh
 @pytest.mark.parametrize("user,sudo", [("lattice", True), ("root", False)])
 def test_state_report_script_is_valid_shell_syntax(user, sudo):
-    script, one_liner = build_setup_script(user, KEY, sudo=sudo, report_state=True)
+    script, one_liner = build_setup_script(user, KEY, sudo=sudo, report_state=True, full_sudo=sudo)
     for args in (["sh", "-n", "-c", script], ["sh", "-n", "-c", one_liner]):
         done = subprocess.run(args, capture_output=True, text=True, timeout=20, check=False)
         assert done.returncode == 0, done.stderr

@@ -8,7 +8,7 @@ from pathlib import Path
 from alembic import command
 from alembic.config import Config
 
-from .config import get_settings
+from .config import get_settings, legacy_env_blocking, legacy_env_refusal
 
 
 class DuplicateRevisions(RuntimeError):
@@ -86,6 +86,8 @@ def known_revisions(repo_root: Path | None = None) -> tuple[set[str], set[str]]:
 def upgrade_heads() -> list[Path]:
     """Führt die Migration aus und gibt die verwendeten `version_locations` zurück."""
     settings = get_settings()
+    if blocked := legacy_env_blocking():
+        raise RuntimeError(legacy_env_refusal(blocked))
     settings.ensure_data_dir()
 
     cfg, locations = alembic_config(settings.database_url)

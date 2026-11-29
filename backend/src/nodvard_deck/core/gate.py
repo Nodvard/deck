@@ -72,6 +72,10 @@ def describe_error(exc: BaseException) -> str:
 
 
 def _audit_error_for(exc: BaseException) -> str:
+    from .ssh import SshUnreachable
+
+    if isinstance(exc, SshUnreachable):
+        return "Die Verbindung zum Server ist fehlgeschlagen."
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
         return "Zeitüberschreitung – der Befehl hat zu lange gebraucht."
     # Bewusst ohne den Text der Ausnahme: Ein Executor kann Inhalte vom Server hineinschreiben.
@@ -135,10 +139,23 @@ _cleanups: set[asyncio.Task[None]] = set()
 @dataclass
 class _Execution:
     host_id: str | None
+    action_type: str
+    risk: Risk
     active: bool = True
 
 
 _execution: ContextVar[_Execution | None] = ContextVar("nodvard_action_execution", default=None)
+
+
+def guest_ops_problem(host_id: str, *, rollback: bool = False) -> str | None:
+    execution = _execution.get()
+    if execution is None or not execution.active or not host_id or execution.host_id != host_id:
+        return "Für diesen Gast fehlt eine aktive Aktionsfreigabe. Die Aktion über ctx.actions.propose() vorschlagen."
+    if rollback and execution.risk != Risk.HIGH:
+        return "Zurücksetzen auf einen Snapshot ist nur während einer Aktion der Risikostufe HIGH erlaubt."
+    if _RISK_ORDER[execution.risk] < _RISK_ORDER[Risk.MEDIUM]:
+        return "Gast-Eingriffe sind erst während einer Aktion ab Risikostufe MEDIUM erlaubt."
+    return None
 
 
 @dataclass
@@ -305,7 +322,7 @@ async def shutdown_running(timeout: float = 5.0) -> None:
 
 async def _execute(executor: ActionExecutor, request: ActionRequest, people: list[tuple[str, str]]) -> ActionResult:
     with known_actors.known_while(people):
-        execution = _Execution(host_id=request.host_ref)
+        execution = _Execution(host_id=request.host_ref, action_type=request.action_type, risk=request.risk)
         token = _execution.set(execution)
         access_token = _ssh_access.set(None)
         try:

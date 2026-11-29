@@ -71,4 +71,4 @@ the Docker host: they are outside the Dock backup. Volume archives from stack up
 
 For bug reports, include the version, affected step and a shortened log without tokens, passwords or keys:
 [Dock issues](https://github.com/nodvard/dock/issues). Report vulnerabilities through the
-[security policy](../../../deploy/nodvard-dock/SECURITY.md).
+[security policy](../../../SECURITY.md).

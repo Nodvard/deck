@@ -5,6 +5,11 @@ from __future__ import annotations
 import re
 from typing import Any
 
+VIRT_CMD = (
+    "echo @@virt; if command -v systemd-detect-virt >/dev/null 2>&1; then "
+    "systemd-detect-virt --container 2>/dev/null; else cat /run/systemd/container 2>/dev/null; fi\n"
+)
+
 # Ohne root und ohne Änderung am Server: `apt list --upgradable` liest nur die vorhandenen Paketlisten (Stand der letzten
 # Aktualisierung durch den Server selbst). Einzige Ausnahme ist eine kurzlebige Datei von `mktemp` für `df`. Die
 # Abschnitte mit `@@name` sorgen dafür, dass ein fehlender Befehl (kein systemd, kein apt) nur seinen eigenen Abschnitt
@@ -30,6 +35,12 @@ DF_CMD = (
     "echo @@netmounts; awk '$3==\"nfs\"||$3==\"nfs4\"||$3==\"cifs\"||$3==\"smb3\"||$3==\"fuse.sshfs\" {print $3, $2, $1}' /proc/mounts 2>/dev/null"
 )
 
+FAILED_UNITS_CMD = (
+    "systemctl list-units --state=failed --no-legend --plain 2>/dev/null | awk '{print $1}' | "
+    "while IFS= read -r unit; do if [ \"$unit\" != clamav-freshclam-once.service ] || "
+    "! systemctl is-active --quiet clamav-freshclam; then echo \"$unit\"; fi; done"
+)
+
 # `LC_ALL=C`: apt übersetzt die Marke „upgradable“ sonst in die Sprache des Servers, und `grep` fände nichts.
 _SCRIPT_TEMPLATE = r"""echo @@os; (. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME")
 echo @@kernel; uname -r
@@ -41,7 +52,7 @@ echo @@cpus; nproc 2>/dev/null
 echo @@cpu; head -1 /proc/stat; sleep 1; head -1 /proc/stat
 echo @@mem; grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo
 echo @@disks; {DF_CMD}
-echo @@failed; systemctl list-units --state=failed --no-legend --plain 2>/dev/null | awk '{print $1}'
+echo @@failed; {FAILED_UNITS_CMD}
 echo @@services; systemctl list-units --type=service --state=running --no-legend --plain 2>/dev/null | awk '{print $1}'
 echo @@updates; if command -v apt >/dev/null 2>&1; then LC_ALL=C apt list --upgradable 2>/dev/null | grep upgradable | cut -d' ' -f1; else echo @unsupported; fi
 echo @@reboot; if [ -f /var/run/reboot-required ]; then echo yes; else echo no; fi
@@ -49,10 +60,11 @@ echo @@kernels; ls -1 /boot/vmlinuz-* 2>/dev/null | sed 's#.*/vmlinuz-##'
 echo @@temp; cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null
 echo @@end
 """
-SCRIPT = _SCRIPT_TEMPLATE.replace("{DF_CMD}", DF_CMD)
+SCRIPT = VIRT_CMD + _SCRIPT_TEMPLATE.replace("{DF_CMD}", DF_CMD).replace("{FAILED_UNITS_CMD}", FAILED_UNITS_CMD)
 
 
 _KB = 1024
+_RAM_WARN_PERCENT = 75
 
 
 def _sections(text: str) -> dict[str, list[str]]:
@@ -71,6 +83,10 @@ def _sections(text: str) -> dict[str, list[str]]:
 def _first(sections: dict[str, list[str]], key: str) -> str | None:
     values = sections.get(key) or []
     return values[0].strip() if values else None
+
+
+def is_lxc(sections: dict[str, list[str]], host: Any = None) -> bool:
+    return getattr(host, "kind", None) == "lxc" or _first(sections, "virt") in ("lxc", "lxc-libvirt")
 
 
 def _float(value: str | None) -> float | None:
@@ -136,6 +152,10 @@ def _ascii_digits(text: str) -> bool:
     return text.isascii() and text.isdigit()
 
 
+def is_pve_config_fs(fstype: str, mount: str) -> bool:
+    return mount == "/etc/pve" and fstype in {"fuse", "fuse.pmxcfs", "pmxcfs"}
+
+
 def parse_disks(lines: list[str]) -> list[dict[str, Any]]:
     """Zeilen von `df -P -T` (ohne Kopfzeile) -> Dateisysteme mit Belegung und Ton."""
     disks = []
@@ -143,6 +163,8 @@ def parse_disks(lines: list[str]) -> list[dict[str, Any]]:
         parts = line.split()
         # `df -P -T`: Gerät, Typ, Größe, belegt, frei, Prozent, Einhängepunkt (in 1K-Blöcken)
         if len(parts) < 7 or not all(_ascii_digits(parts[i]) for i in (2, 3, 4)):
+            continue
+        if is_pve_config_fs(parts[1], " ".join(parts[6:])):
             continue
         size, used, avail = (int(parts[i]) * _KB for i in (2, 3, 4))
         percent = round(100.0 * used / (used + avail), 1) if used + avail else 0.0
@@ -176,8 +198,9 @@ def df_state(sections: dict[str, list[str]]) -> dict[str, Any]:
     return {"df_status": status, "df_failed": status not in (None, "ok")}
 
 
-def parse_system_info(text: str) -> dict[str, Any]:
+def parse_system_info(text: str, *, host: Any = None) -> dict[str, Any]:
     s = _sections(text)
+    lxc = is_lxc(s, host)
     mem = {}
     for line in s.get("mem", []):
         key, _, rest = line.partition(":")
@@ -211,9 +234,9 @@ def parse_system_info(text: str) -> dict[str, Any]:
         "arch": _first(s, "arch"),
         "hostname": _first(s, "hostname"),
         "uptime_s": int(uptime) if uptime is not None else None,
-        "load": [v for v in load if v is not None],
+        "load": [] if lxc else [v for v in load if v is not None],
         "cpus": int(cpus) if cpus and cpus.isdigit() else None,
-        "cpu_percent": _cpu_percent(s.get("cpu", [])),
+        "cpu_percent": None if lxc else _cpu_percent(s.get("cpu", [])),
         "mem_total": mem.get("MemTotal"),
         "mem_available": mem.get("MemAvailable"),
         "swap_total": mem.get("SwapTotal"),
@@ -226,7 +249,7 @@ def parse_system_info(text: str) -> dict[str, Any]:
         "updates": updates,
         "reboot_required": _first(s, "reboot") == "yes" or newest_kernel is not None,
         "newest_kernel": newest_kernel,
-        "temperature_c": temp,
+        "temperature_c": None if lxc else temp,
     }
 
 
@@ -257,8 +280,21 @@ def summary_findings(info: dict[str, Any]) -> list[dict[str, str]]:
         findings.append({"tone": "warn", "text": text})
     if info.get("failed_units"):
         findings.append({"tone": "danger", "text": f"{len(info['failed_units'])} Dienst(e) fehlgeschlagen: {', '.join(info['failed_units'][:5])}"})
-    if info.get("swap_total") and info.get("swap_used") is not None and info["swap_used"] / info["swap_total"] >= 0.5:
-        findings.append({"tone": "warn", "text": f"Swap zu {100 * info['swap_used'] / info['swap_total']:.0f} % belegt – RAM knapp"})
+    mem_total = info.get("mem_total")
+    mem_available = info.get("mem_available")
+    ram_percent = (
+        100 * (mem_total - mem_available) / mem_total
+        if isinstance(mem_total, int | float) and isinstance(mem_available, int | float) and mem_total > 0
+        else None
+    )
+    if (
+        info.get("swap_total")
+        and info.get("swap_used") is not None
+        and info["swap_used"] / info["swap_total"] >= 0.5
+        and ram_percent is not None
+        and ram_percent >= _RAM_WARN_PERCENT
+    ):
+        findings.append({"tone": "warn", "text": f"Swap zu {100 * info['swap_used'] / info['swap_total']:.0f} % belegt, RAM knapp"})
     if info.get("newest_kernel"):
         findings.append({"tone": "warn", "text": f"Neustart nötig: neuer Kernel {info['newest_kernel']} installiert"})
     elif info.get("reboot_required"):

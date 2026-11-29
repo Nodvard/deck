@@ -78,7 +78,7 @@ function VersionCard({ release, running, open }: { release: ChangelogVersion; ru
               </span>
             )}
           </h3>
-          {release.title && <p className="mt-0.5 text-xs text-white/50">{release.title}</p>}
+          <p className="mt-0.5 text-xs text-white/50">{release.title ?? "Änderungen dieser Version"}</p>
         </div>
         <span className="hidden flex-none text-xs text-white/35 sm:inline">{release.entries.length} Änderungen</span>
       </summary>

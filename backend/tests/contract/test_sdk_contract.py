@@ -33,6 +33,12 @@ def test_settings_update_ist_im_vertrag():
         }
 
 
+@pytest.mark.parametrize("name", ["nodvard_sdk.GuestReadError", "nodvard_sdk.types.GuestReadError"])
+def test_guest_read_error_ist_im_vertrag(name):
+    for snapshot in (_saved(), cl.build_sdk_snapshot()):
+        assert snapshot["names"][name] == {"art": "klasse", "params": {"error": True}}
+
+
 @pytest.mark.parametrize("name", ["nodvard_sdk.ActionSpec", "nodvard_sdk.actions.ActionSpec"])
 def test_fingerprint_ausnahmen_sind_optional_im_vertrag(name):
     for snapshot in (_saved(), cl.build_sdk_snapshot()):
@@ -61,4 +67,16 @@ def test_ssh_runtime_contract_has_a_scoped_exception(method):
     assert "Laufzeitverhalten" in change.describe()
     assert not cl.is_excepted(
         cl.Break(change.pfad, "SDK", "sdk_parameter_entfernt", method), exceptions,
+    )
+
+
+def test_ws_broadcast_runtime_contract_has_a_scoped_exception():
+    change = cl.Break("nodvard_sdk.context.WsHandle", "SDK", "sdk_verhalten_geaendert", "broadcast")
+    exceptions = cl.load_exceptions()
+    assert cl.is_excepted(change, exceptions), change.describe()
+    assert not cl.is_excepted(
+        cl.Break(change.pfad, "SDK", "sdk_parameter_entfernt", "broadcast(): channel"), exceptions,
+    )
+    assert not cl.is_excepted(
+        cl.Break(change.pfad, "SDK", change.art, "other"), exceptions,
     )

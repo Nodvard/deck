@@ -474,6 +474,64 @@ def test_root_status_does_not_report_root_keys(server, tmp_path):
     assert "@@root_keys=yes" not in run("status", user="root").stdout
 
 
+@pytest.mark.parametrize("condition", ["unmanaged", "hardened", "match-block", "silent", "sshd-fails", "invalid-key"])
+def test_root_status_leaves_no_files(server, tmp_path, condition):
+    run, conf, _, log = server
+    if condition != "unmanaged":
+        conf.parent.mkdir(parents=True)
+        conf.write_text("PasswordAuthentication no\nPermitRootLogin prohibit-password\n"
+                        "KbdInteractiveAuthentication no\nMaxAuthTries 3\n")
+    if condition in ("match-block", "silent"):
+        (tmp_path / condition).touch()
+    if condition == "invalid-key":
+        stubs(tmp_path, {"ssh-keygen": "exit 1\n"})
+    if condition == "sshd-fails":
+        stubs(tmp_path, {"sshd": (tmp_path / "bin/sshd").read_text() + "exit 1\n"})
+    original = conf.read_bytes() if conf.exists() else None
+    for _ in range(2):
+        result = run("status", "ssh-ed25519", "AAAA", user="root")
+        assert (result.returncode == 0) is (condition != "invalid-key"), result.stderr
+        if condition != "invalid-key":
+            assert "@@authorized=no" in result.stdout
+            assert ("@@hardened=yes" in result.stdout) is (condition == "hardened")
+        assert list((tmp_path / "run").iterdir()) == []
+        assert (conf.read_bytes() if conf.exists() else None) == original
+    if log.exists():
+        assert log.read_text().splitlines() == ["sshd -T -ddd"] * 2
+
+
+def test_root_status_checks_a_real_key_without_a_file(server, tmp_path):
+    keygen = shutil.which("ssh-keygen")
+    if not keygen:
+        pytest.skip("braucht ssh-keygen")
+    run, _, _, _ = server
+    key = tmp_path / "deck-key"
+    subprocess.run([keygen, "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True,
+                   capture_output=True, text=True, timeout=10)
+    stubs(tmp_path, {"ssh-keygen": f'''[ "$*" = '-l -f /dev/stdin' ] || exit 1
+exec {shlex.quote(keygen)} "$@"
+'''})
+    result = run("status", *key.with_suffix(".pub").read_text().split()[:2], user="root")
+    assert result.returncode == 0, result.stderr
+    assert "@@authorized=no" in result.stdout and "@@hardened=no" in result.stdout
+    assert list((tmp_path / "run").iterdir()) == []
+
+
+def test_root_status_preserves_existing_state(server, tmp_path):
+    run, _, _, _ = server
+    state = tmp_path / "run/nodvard-shield-ssh"
+    state.mkdir(mode=0o755)
+    (state / "lock").write_text("bleibt\n")
+    (state / "pending").write_text(TOKEN + "\n")
+    before = {p.name: p.read_bytes() for p in state.iterdir()}
+    mode = state.stat().st_mode
+    result = run("status", "ssh-ed25519", "AAAA", user="root")
+    assert result.returncode == 0, result.stderr
+    assert "@@hardened=no" in result.stdout
+    assert {p.name: p.read_bytes() for p in state.iterdir()} == before
+    assert state.stat().st_mode == mode
+
+
 def _systemd_run(tmp_path, log, rc=0):
     stubs(tmp_path, {"systemd-run": f'echo "systemd-run $*" >> \'{log}\'\nexit {rc}\n'})
 

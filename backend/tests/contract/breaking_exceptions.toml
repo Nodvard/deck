@@ -97,3 +97,10 @@ pfad = "nodvard_sdk.errors.LatticeError"
 methode = "SDK"
 art = "sdk_name_entfernt"
 begruendung = "Alter Klassenname von `NodvardError`, fällt mit dem Paket `lattice_sdk` weg (siehe dort)."
+
+[[ausnahmen]]
+pfad = "nodvard_sdk.context.WsHandle"
+methode = "SDK"
+art = "sdk_verhalten_geaendert"
+ziel = "broadcast"
+begruendung = "Live-Nachrichten gehen nach einer Erweiterungsumbenennung nur noch an ext.<heutige Kennung>.<Kanal>. Die zusätzliche Zustellung unter alten Kennungen entfällt beim beschlossenen Abbau alter Namen vor 1.0; eine parallele Zustellung würde genau diesen Übergang weiter erhalten. Bereits offene Seiten müssen neu geladen werden, eigene umbenannte Erweiterungen müssen ihre Kacheln auf die heutige Kennung im Live-Kanal umstellen. Gespeicherte Kennungen und Daten bleiben erhalten."

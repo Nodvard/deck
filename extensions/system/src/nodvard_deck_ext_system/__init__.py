@@ -36,6 +36,7 @@ from .actions import (
     needs_dashboard_check,
 )
 from .live import LIVE_SCRIPT, metrics_from_live, parse_live
+from .demo import is_demo_host, live_info as demo_live_info, system_info as demo_system_info
 from .sysinfo import SCRIPT, apply_thresholds, parse_system_info, summary_findings
 from .warnung import (
     DEFAULT_DISK_PERCENT,
@@ -189,7 +190,7 @@ class SshMetricsProvider:
             if "@@end" not in result.stdout:
                 detail = result.stderr.strip() or f"Exit-Code {result.exit_code}"
                 raise RuntimeError(f"Messung unvollständig: {detail}")
-            live = parse_live(result.stdout)
+            live = parse_live(result.stdout, host=host)
             self._cache[host.id] = (time.monotonic(), live)
             return live
 
@@ -274,6 +275,11 @@ class Extension(NodvardExtension):
         widget_cache = WidgetCache(_WIDGET_CACHE_S)
 
         async def _query(host: Any) -> dict[str, Any]:
+            if is_demo_host(host):
+                info = demo_system_info()
+                apply_thresholds(info, *_thresholds(await ctx.settings.get(), host.id))
+                info["findings"] = summary_findings(info)
+                return widget_row(host, info, None)
             if switched_off(host):
                 return off_row(host)
             try:
@@ -285,7 +291,7 @@ class Extension(NodvardExtension):
                 return widget_row(host, None, f"nicht erreichbar: {error_text(exc)}")
             if "@@os" not in result.stdout:
                 return widget_row(host, None, "Abfrage fehlgeschlagen")
-            info = parse_system_info(result.stdout)
+            info = parse_system_info(result.stdout, host=host)
             apply_thresholds(info, *_thresholds(await ctx.settings.get(), host.id))
             info["findings"] = summary_findings(info)
             return widget_row(host, info, None)
@@ -295,7 +301,7 @@ class Extension(NodvardExtension):
             """Alle Linux-Server mit SSH-Zugang, schlimmster zuerst; fünf Minuten zwischengespeichert."""
             # Je Server ein SSH-Aufruf mit 1 s CPU-Messung, das soll nicht bei jedem Refresh laufen.
             now = time.monotonic()
-            hosts = [h for h in await ctx.hosts.list() if h.os_family == "linux" and h.has_credential]
+            hosts = [h for h in await ctx.hosts.list() if h.os_family == "linux" and (h.has_credential or is_demo_host(h))]
             key = hosts_key(hosts)
             cached = widget_cache.get(key, now)
             if cached is not None:
@@ -320,12 +326,14 @@ class Extension(NodvardExtension):
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unbekannter Host.")
             if host.os_family != "linux":
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Live-Werte gibt es nur für Linux-Server.")
-            if not host.has_credential:
+            if not host.has_credential and not is_demo_host(host):
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail=f"Für „{host.display_name or host.name}“ ist kein SSH-Zugang eingerichtet. "
                     "Hinterlege ihn unter Einstellungen → Server & Zugänge.",
                 )
+            if is_demo_host(host):
+                return {**demo_live_info(), "host": {"id": host.id, "name": host.display_name or host.name}}
             try:
                 live = await metrics.live(host)
             except Exception as exc:  # noqa: BLE001 - dem Nutzer zeigen, nicht als 500 verstecken
@@ -343,20 +351,23 @@ class Extension(NodvardExtension):
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unbekannter Host.")
             if host.os_family != "linux":
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Die Seite „Server-Zustand“ gibt es nur für Linux-Server.")
-            if not host.has_credential:
+            if not host.has_credential and not is_demo_host(host):
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail=f"Für „{host.display_name or host.name}“ ist kein SSH-Zugang eingerichtet. "
                     "Hinterlege ihn unter Einstellungen → Server & Zugänge.",
                 )
-            try:
-                result = await ctx.exec.run(host, SCRIPT, timeout_s=30)
-            except Exception as exc:  # noqa: BLE001 - dem Nutzer zeigen, nicht als 500 verstecken
-                raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Nicht erreichbar: {error_text(exc)}") from exc
-            if "@@os" not in result.stdout:
-                detail = error_message(RuntimeError(result.stderr), "Abfrage fehlgeschlagen.")
-                raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=detail)
-            info = parse_system_info(result.stdout)
+            if is_demo_host(host):
+                info = demo_system_info()
+            else:
+                try:
+                    result = await ctx.exec.run(host, SCRIPT, timeout_s=30)
+                except Exception as exc:  # noqa: BLE001 - dem Nutzer zeigen, nicht als 500 verstecken
+                    raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Nicht erreichbar: {error_text(exc)}") from exc
+                if "@@os" not in result.stdout:
+                    detail = error_message(RuntimeError(result.stderr), "Abfrage fehlgeschlagen.")
+                    raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=detail)
+                info = parse_system_info(result.stdout, host=host)
             settings = await ctx.settings.get()
             apply_thresholds(info, *_thresholds(settings, host.id))
             info["temp_warn_own_c"] = own_temp_limit(settings, host.id)

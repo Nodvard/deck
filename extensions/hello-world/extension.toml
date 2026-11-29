@@ -12,6 +12,7 @@ entrypoint  = "nodvard_deck_ext_hello_world:Extension"
 frontend    = "frontend/dist/index.js"
 
 permissions = [
+  "hosts.read",
   "schedule.register",
   "audit.write",
   "secrets.read:hello-*",

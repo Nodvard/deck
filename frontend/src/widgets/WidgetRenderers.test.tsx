@@ -73,6 +73,25 @@ describe("Widget-Renderer-Konformität", () => {
   }
 });
 
+describe("GaugeView: fehlende und echte Messwerte", () => {
+  const view = { kind: "gauge", value_field: "value", max_field: null, max_value: 100, label: null };
+
+  it.each([
+    [{ value: 4 }, "4 / 100"],
+    [{ value: 0 }, "0 / 100"],
+  ])("zeigt den Messwert %#", (data, expected) => {
+    const { container } = render(<GaugeView view={view as never} data={data} />);
+    expect(container.textContent).toContain(expected);
+    expect(container.textContent).not.toContain("Nicht verfügbar");
+  });
+
+  it.each([{ value: null }, {}])("zeigt einen fehlenden Messwert nicht als Null", (data) => {
+    const { container } = render(<GaugeView view={view as never} data={data} />);
+    expect(container.textContent).toContain("Nicht verfügbar");
+    expect(container.textContent).not.toContain("0 / 100");
+  });
+});
+
 /**
  * Live-Test: Dashboard-Kacheln schnitten Namen ab -- `truncate`
  * auf Titeln plus eine an der VIEWPORT-Breite (`sm:grid-cols-3`) statt an der
@@ -97,6 +116,14 @@ describe("Dashboard-Kacheln schneiden keine Namen ab", () => {
     expect(grid.className).toContain("auto-fill");
     // Die Mindestbreite darf bei schmalen Karten nicht über den Container hinausragen.
     expect(grid.className).toContain("minmax(min(7.5rem,100%)");
+  });
+
+  it("StatusGridView: in der einspaltigen Handyansicht füllt jede Kachel die Breite", () => {
+    const view = { kind: "status_grid", tile_title: "{{ name }}", tile_tone: "good" };
+    const { container } = render(<StatusGridView view={view as never} data={[{ name: "Server" }]} singleColumn />);
+
+    expect(container.firstElementChild).toHaveClass("grid-cols-1");
+    expect(container.firstElementChild?.className).not.toContain("auto-fill");
   });
 
   it("ListView: volle Titel, Badge/Knöpfe dürfen in eine eigene Zeile umbrechen", () => {

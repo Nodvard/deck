@@ -237,7 +237,7 @@ The full sudo rule, in contrast, allows everything.
 | Script | Subcommand | What it does as root | Limits |
 |---|---|---|---|
 | all | `version` | prints the version | no arguments |
-| `system-root` | `service-restart` | restarts a systemd service and reports its state | only `.service`, `.socket`, `.timer`; never SSH, D-Bus, `systemd-*`, `networking`, `NetworkManager`, `dhcpcd`, `wpa_supplicant` or Nodvard Deck; other network services such as `firewalld` or `wg-quick@…` are allowed. Docker and containerd on the dashboard's own machine are blocked by the dashboard only; the script cannot tell which machine that is |
+| `system-root` | `service-restart` | restarts a systemd service and reports its state | only `.service`, `.socket`, `.timer`; never SSH, D-Bus, `systemd-*`, `networking`, `NetworkManager`, `dhcpcd`, `wpa_supplicant`, `lxcfs`, `pve-cluster`, `pveproxy`, `pvedaemon` or Nodvard Deck; other network services such as `firewalld` or `wg-quick@…` are allowed. Docker and containerd on the dashboard's own machine are blocked by the dashboard only; the script cannot tell which machine that is |
 | `docker-root` | `ps`, `stats` | lists containers and their load | no arguments |
 | `docker-root` | `inspect`, `id`, `id-state`, `state`, `ports` | reads container details in fixed formats | only valid names or IDs, at most 200 |
 | `docker-root` | `logs` | reads a container's log | at most 5000 lines at the start, then following on request; time span only in minutes or hours |

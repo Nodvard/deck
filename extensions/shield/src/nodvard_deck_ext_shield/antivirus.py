@@ -458,7 +458,7 @@ def exclude_folder(folder: object) -> str | None:
 
 # Ordner, die sich nie per Klick ausnehmen lassen: sie selbst und die erste Ebene darunter.
 _PROTECTED_FOLDERS = frozenset({
-    "/tmp", "/var/tmp", "/dev/shm", "/run", "/etc", "/root", "/home", "/boot", "/bin", "/sbin", "/usr",
+    "/tmp", "/var/tmp", "/dev/shm", "/run", "/etc", "/root", "/home", "/boot", "/bin", "/sbin", "/usr",  # nosec B108 - Sperrliste
     "/usr/bin", "/usr/sbin", "/usr/local/bin", "/var/www", "/srv",
     "/var", "/var/lib", "/var/log", "/var/spool", "/var/mail", "/opt", "/mnt", "/media", "/snap",
     "/usr/local/sbin", "/proc", "/sys",
@@ -1119,6 +1119,19 @@ RPM_OSTREE_INSTALL = "rpm-ostree install clamav clamav-update lynis fail2ban"
 RPM_OSTREE_MESSAGE = f"{RPM_OSTREE_HINT}. Auf dem Server ausführen: {RPM_OSTREE_INSTALL}. Danach neu starten."
 RPM_OSTREE_GUARD = f"if {RPM_OSTREE_CHECK}; then echo {shlex.quote(RPM_OSTREE_MESSAGE)}; exit 2; fi; "
 
+FRESHCLAM_NOT_STARTED = "Automatische Signaturupdates konnten nicht aktiviert werden. Bitte den Dienst clamav-freshclam auf dem Server prüfen."
+FRESHCLAM_ONCE_CLEANUP = (
+    "if systemctl cat clamav-freshclam-once.timer >/dev/null 2>&1 && "
+    "systemctl is-enabled --quiet clamav-freshclam >/dev/null 2>&1; then "
+    "if ! systemctl is-active --quiet clamav-freshclam >/dev/null 2>&1; then "
+    "systemctl stop clamav-freshclam-once.timer clamav-freshclam-once.service >/dev/null 2>&1 || true; "
+    "if ! systemctl enable --now clamav-freshclam >/dev/null 2>&1 || "
+    "! systemctl is-active --quiet clamav-freshclam >/dev/null 2>&1; then "
+    "systemctl enable --now clamav-freshclam-once.timer >/dev/null 2>&1 || true; false; fi; fi && "
+    "systemctl disable --now clamav-freshclam-once.timer clamav-freshclam-once.service >/dev/null 2>&1 && "
+    "systemctl reset-failed clamav-freshclam clamav-freshclam-once.service >/dev/null 2>&1; fi"
+)
+
 
 STATUS_COMMAND = (
     # Die Abfrage läuft ohne root. Debian und Raspberry Pi OS legen Lynis nach /usr/sbin, das ein normaler Benutzer
@@ -1270,6 +1283,9 @@ QUARANTINE_CHECK_BUSY = ("Im Prüfordner der Quarantäne liegt noch eine Datei m
 QUARANTINE_KEPT = ("Die Datei kam nicht in die Quarantäne und ließ sich auch nicht an ihren Ort zurücklegen (dort liegt "
                    "inzwischen etwas anderes, oder sie wurde während des Verschiebens ausgetauscht). Sie liegt nur für "
                    "root zugänglich hier:")
+QUARANTINE_NO_SPACE = ("Auf dem Speicher der Quarantäne ist kein Platz mehr oder das Speicherlimit ist erreicht. "
+                       "Die Datei blieb an ihrem Ort. Bitte Speicherplatz freigeben und erneut versuchen.")
+QUARANTINE_MOVE_FAILED = "Die Datei ließ sich nicht in den Prüfordner der Quarantäne verschieben und blieb an ihrem Ort."
 
 _RESTORE_SH = _helper_functions(("die", "check_qname", "mode4", "split_path", "qdir_safe", "put_back", "restore"))
 
@@ -1376,8 +1392,11 @@ HELPER_MESSAGES = {
     "quarantine_dir_unsafe": QUARANTINE_DIR_UNSAFE,
     "quarantine_check_busy": QUARANTINE_CHECK_BUSY,
     "quarantine_kept": QUARANTINE_KEPT,
+    "quarantine_no_space": QUARANTINE_NO_SPACE,
+    "quarantine_move_failed": QUARANTINE_MOVE_FAILED,
     "only_apt": "Nur für Debian/Ubuntu (apt)",
     "rpm_ostree": RPM_OSTREE_MESSAGE,
+    "freshclam_not_started": FRESHCLAM_NOT_STARTED,
     "realtime_no_package": REALTIME_NO_PACKAGE,
     "realtime_no_systemd": REALTIME_NO_SYSTEMD,
     "realtime_not_started": REALTIME_NOT_STARTED,
@@ -1495,7 +1514,8 @@ def parse_lynis(output: str) -> LynisResult:
 INSTALL_COMMANDS = {
     "clamav": RPM_OSTREE_GUARD + (
         "if command -v apt-get >/dev/null; then DEBIAN_FRONTEND=noninteractive apt-get update -q && "
-        "DEBIAN_FRONTEND=noninteractive apt-get install -y -q clamav clamav-freshclam; "
+        "DEBIAN_FRONTEND=noninteractive apt-get install -y -q clamav clamav-freshclam && "
+        f"{FRESHCLAM_ONCE_CLEANUP}; "
         "elif command -v dnf >/dev/null; then dnf install -y clamav clamav-update; "
         "elif command -v apk >/dev/null; then apk add clamav clamav-libunrar; "
         "else echo 'Kein bekannter Paketmanager'; exit 2; fi"
@@ -1527,7 +1547,15 @@ INSTALL_COMMANDS = {
     # Danach bleibt das automatische Signatur-Update eingeschaltet (`enable --now`): Ein nur gestarteter Dienst ist nach
     # dem nächsten Neustart wieder aus.
     "signatures": (
+        "systemctl enable clamav-freshclam 2>/dev/null; "
+        f"{FRESHCLAM_ONCE_CLEANUP}; C=$?; "
         "systemctl stop clamav-freshclam 2>/dev/null; freshclam --quiet; R=$?; "
-        "systemctl enable --now clamav-freshclam 2>/dev/null; exit $R"
+        "if [ \"$C\" -eq 0 ] && "
+        "systemctl enable --now clamav-freshclam 2>/dev/null && "
+        "systemctl is-active --quiet clamav-freshclam >/dev/null 2>&1; then "
+        ":; "
+        "else "
+        "systemctl enable --now clamav-freshclam-once.timer >/dev/null 2>&1 || true; "
+        f"echo {shlex.quote(FRESHCLAM_NOT_STARTED)}; [ \"$R\" -ne 0 ] || R=1; fi; exit $R"
     ),
 }

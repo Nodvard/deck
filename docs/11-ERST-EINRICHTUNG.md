@@ -49,7 +49,7 @@ Rechner **http://localhost:8080**). Dort wartet der Einrichtungsassistent ([Absc
 Er fragt als Erstes nach einem Einrichtungscode aus dem Protokoll des Containers; wo der steht, zeigt
 [2.1](#21-den-einrichtungscode-finden).
 
-- **Erster Start:** Das Image (knapp 400 MB) wird geladen, danach legt der Container die Datenbank an. Bis zu fünf
+- **Erster Start:** Das Image wird geladen, danach legt der Container die Datenbank an. Bis zu fünf
   Minuten ist das normal. Kontrolle auf demselben Rechner: `curl -s http://localhost:8080/api/v1/health` zeigt
   `"status":"ok"`.
 - **Noch kein Docker?** Wie du es installierst, zeigt die [Anleitung von Docker](https://docs.docker.com/engine/install/)
@@ -114,7 +114,7 @@ Du kannst die Verbindung auf zwei Wegen schützen:
 
 ## 2. Einrichtungsassistent (/setup)
 
-Solange es noch keinen Benutzer gibt, leitet die Anmeldeseite automatisch auf `/setup` um. Der Assistent hat sechs
+Solange es noch keinen Benutzer gibt, leitet die Anmeldeseite automatisch auf `/setup` um. Der Assistent hat sieben
 Schritte; nur der erste ist Pflicht, alles andere lässt sich überspringen und später in den Einstellungen nachholen.
 
 **Du hast schon eine Sicherung?** Im ersten Schritt gibt es **„Sicherung einspielen“**: Datei hochladen,
@@ -1931,7 +1931,7 @@ weil bestehende Einrichtungen und der Weg zurück auf eine ältere Version daran
 | systemd-Einheiten `lattice-upgrade-…` | Updates von Nodvard Shield auf deinen Servern | Weiterhin der aktuelle Name, auch für neue Läufe. Fortsetzen und Zurückrollen von Updates hängen daran |
 | Ordner `/var/lib/nexus-updates` und `/var/lib/nexus-quarantine` | Updates und Quarantäne von Nodvard Shield auf deinen Servern | Weiterhin die aktuellen Pfade. Die Pfade stehen in gespeicherten Funden, und laufende Updates werden über den Ordner fortgesetzt |
 | Datenbankdatei `lattice.db` (in Sicherungen `db/lattice.db`) | Datenordner | Umbenennen bräuchte eine Migration; nach einem Rückweg öffnete ein älteres Image sonst eine leere Datenbank |
-| `LATTICE_PORT` und die anderen `LATTICE_*`-Variablen | Compose-Datei, `.env` | Rückfall, wenn der neue Name `NODVARD_DECK_*` nicht gesetzt ist, nur noch übergangsweise (spätestens bis 1.0). `deploy_pi.sh` benennt `LATTICE_*` in `deploy/.env` auf dem Zielrechner automatisch in `NODVARD_DECK_*` um und behält eine Sicherungskopie (nicht bei DNS-Einstellungen in `deploy/.env.deploy`, dann wird die `.env` neu geschrieben). Wer von Hand ausliefert, benennt die Werte in `.env` selbst um. Ausliefern, Sichern und Einspielen brechen ab, wenn auf dem Zielrechner noch eine Version vor 0.6 liegt. Nodvard Deck weist den Inhaber in der Übersicht auf alte Namen hin |
+| `LATTICE_PORT` und die anderen `LATTICE_*`-Variablen | Compose-Datei, `.env` | Die Anwendung liest sie nicht mehr; bei Datenordner, Datenbank, Schlüsseln und Anmeldegeheimnis startet sie mit einem alten Namen gar nicht (Notseite mit dem Namen der Zeile). `LATTICE_PORT` und `LATTICE_DNS_*` setzen die Compose-Dateien noch ein (spätestens bis 1.0). `deploy_pi.sh` benennt `LATTICE_*` in `deploy/.env` auf dem Zielrechner automatisch in `NODVARD_DECK_*` um und behält eine Sicherungskopie (nicht bei DNS-Einstellungen in `deploy/.env.deploy`, dann wird die `.env` neu geschrieben). Wer von Hand ausliefert, benennt die Werte in `.env` selbst um. Ausliefern, Sichern und Einspielen brechen ab, wenn auf dem Zielrechner noch eine Version vor 0.6 liegt. Nodvard Deck weist den Inhaber in der Übersicht auf alte Namen hin |
 
 Die Namen für Update-Läufe und Quarantäne sind im aktuellen Code in
 [`detached.py`](../extensions/shield/src/nodvard_deck_ext_shield/detached.py),

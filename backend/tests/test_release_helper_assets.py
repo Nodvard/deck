@@ -86,6 +86,16 @@ def test_files_for_a_version_without_release_notes(tmp_path):
     assert assets.notes(VERSION, part, tmp_path) == (f"Nodvard Deck {VERSION}", part)
 
 
+@pytest.mark.parametrize("target", [
+    "deploy/README.md#schlüssel-für-update-anforderungen",
+    "docs/13-INSTALLATION.md#proxmox-installation-des-skripts-aktualisieren",
+], ids=["update-helfer", "proxmox"])
+def test_release_draft_0150_links_to_guides_in_the_tag(target):
+    version = "0.15.0"
+    _, body = assets.notes(version, assets.section(version, IMAGE, DIGEST))
+    assert f"](https://github.com/nodvard/deck/blob/v{version}/{target})" in body
+
+
 def test_provenance_extends_the_helper_section_and_names_each_digest():
     images = (("deck", "ghcr.io/nodvard/deck", "sha256:" + "12" * 32),
               ("dock", "ghcr.io/nodvard/dock", "sha256:" + "34" * 32))

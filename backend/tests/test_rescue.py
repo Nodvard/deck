@@ -136,6 +136,20 @@ def env(tmp_path):
     e.stop()
 
 
+@pytest.fixture
+def start_rescue(tmp_path_factory):
+    servers = []
+
+    def start():
+        e = Env(tmp_path_factory.mktemp("notseite"))
+        servers.append(e)
+        return e
+
+    yield start
+    for e in servers:
+        e.stop()
+
+
 # ---------------------------------------------------------------------------
 # Health und Seite
 # ---------------------------------------------------------------------------
@@ -187,19 +201,19 @@ def _hsts(headers) -> list[str]:
 @pytest.mark.parametrize(("method", "path", "status"), RESCUE_RESPONSES)
 @pytest.mark.parametrize("proto", [None, "http", "https"])
 @pytest.mark.parametrize("switch", [None, "true"])
-def test_rescue_responses_always_include_hsts(env, hsts_env, method, path, status, proto, switch):
+def test_rescue_responses_always_include_hsts(start_rescue, hsts_env, method, path, status, proto, switch):
     if switch is not None:
         hsts_env.setenv("NODVARD_DECK_HSTS", switch)
-    actual, headers = _rescue_headers(env, method, path, proto)
+    actual, headers = _rescue_headers(start_rescue(), method, path, proto)
     assert actual == status
     assert _hsts(headers) == ["max-age=31536000"]
 
 
 @pytest.mark.parametrize(("method", "path", "status"), RESCUE_RESPONSES)
 @pytest.mark.parametrize("proto", [None, "http", "https"])
-def test_rescue_responses_omit_hsts_when_switched_off(env, hsts_env, method, path, status, proto):
+def test_rescue_responses_omit_hsts_when_switched_off(start_rescue, hsts_env, method, path, status, proto):
     hsts_env.setenv("NODVARD_DECK_HSTS", "false")
-    actual, headers = _rescue_headers(env, method, path, proto)
+    actual, headers = _rescue_headers(start_rescue(), method, path, proto)
     assert actual == status
     assert _hsts(headers) == []
 
@@ -210,10 +224,10 @@ def _without_volatile(headers) -> list[tuple[str, str]]:
 
 
 @pytest.mark.parametrize(("method", "path", "status"), RESCUE_RESPONSES)
-def test_the_hsts_switch_changes_no_other_rescue_header(env, hsts_env, method, path, status):
-    _, on = _rescue_headers(env, method, path, "https")
+def test_the_hsts_switch_changes_no_other_rescue_header(start_rescue, hsts_env, method, path, status):
+    _, on = _rescue_headers(start_rescue(), method, path, "https")
     hsts_env.setenv("NODVARD_DECK_HSTS", "false")
-    _, off = _rescue_headers(env, method, path, "https")
+    _, off = _rescue_headers(start_rescue(), method, path, "https")
     assert _without_volatile(on) == _without_volatile([*off, ("strict-transport-security", "max-age=31536000")])
     assert len(off) == len(on) - 1
 
@@ -228,13 +242,13 @@ HSTS_UNREADABLE = ("", " ", " false", "false ", " true", "nein", "ja", "2", "dis
     *[({"NODVARD_DECK_HSTS": value}, True) for value in HSTS_ON],
     *[({"NODVARD_DECK_HSTS": value}, False) for value in HSTS_OFF],
     *[({"NODVARD_DECK_HSTS": value}, False) for value in HSTS_UNREADABLE],
-    ({"LATTICE_HSTS": "false"}, False),
+    ({"LATTICE_HSTS": "false"}, True),
     ({"LATTICE_HSTS": "true"}, True),
     ({"NODVARD_DECK_HSTS": "true", "LATTICE_HSTS": "false"}, True),
     ({"NODVARD_DECK_HSTS": "false", "LATTICE_HSTS": "true"}, False),
     ({"NODVARD_DECK_HSTS": "", "LATTICE_HSTS": "true"}, False),
     ({"nodvard_deck_hsts": "false"}, False),
-    ({"LATTICE_HSTS".title(): "false"}, False),
+    ({"LATTICE_HSTS".title(): "false"}, True),
     ({"NODVARD_DECK_HSTS_X": "false", "X_NODVARD_DECK_HSTS": "false", "HSTS": "false"}, True),
 ])
 def test_hsts_enabled_reads_the_switch(environ, expected):
@@ -270,32 +284,77 @@ def _app_setting(monkeypatch, environ, *, env_file=None) -> bool | None:
     {"NODVARD_DECK_HSTS": "true", "LATTICE_HSTS": "false"},
     {"NODVARD_DECK_HSTS": "false", "LATTICE_HSTS": "true"},
     {"nodvard_deck_hsts": "false"},
+    {"LATTICE_HSTS": "nein"},
 ])
-def test_rescue_and_app_read_the_hsts_switch_alike(env, hsts_env, environ):
+def test_rescue_and_app_read_the_hsts_switch_alike(start_rescue, hsts_env, environ):
     from nodvard_deck.api.security_headers import secure_headers
 
     setting = _app_setting(hsts_env, environ)
     assert setting is not None
     assert rescue.hsts_enabled() is setting
     app = [value.decode() for name, value in secure_headers([], https=True, hsts=setting) if name == b"strict-transport-security"]
-    _, headers = _rescue_headers(env, "GET", "/", "https")
+    _, headers = _rescue_headers(start_rescue(), "GET", "/", "https")
     assert _hsts(headers) == app
     assert app == (["max-age=31536000"] if setting else [])
 
 
 @pytest.mark.parametrize("environ", [
     *[{"NODVARD_DECK_HSTS": value} for value in HSTS_UNREADABLE],
-    {"LATTICE_HSTS": "nein"},
     {"NODVARD_DECK_HSTS": "", "LATTICE_HSTS": "true"},
 ])
-def test_rescue_sends_no_hsts_for_a_switch_the_app_cannot_read(env, hsts_env, environ):
+def test_rescue_sends_no_hsts_for_a_switch_the_app_cannot_read(start_rescue, hsts_env, environ):
     assert _app_setting(hsts_env, environ) is None
-    _, headers = _rescue_headers(env, "GET", "/", "https")
+    _, headers = _rescue_headers(start_rescue(), "GET", "/", "https")
     assert _hsts(headers) == []
 
 
 def _write_env_file(content: bytes | str) -> None:
     Path(".env").write_bytes(content.encode() if isinstance(content, str) else content)
+
+
+@pytest.mark.parametrize(("content", "expected"), [
+    (None, True),
+    ("NODVARD_DECK_HSTS=true\n", True),
+    ("NODVARD_DECK_HSTS=false\n", False),
+    (b"\xff\n", False),
+])
+def test_rescue_reads_the_env_file_once_at_startup(hsts_env, tmp_path, content, expected):
+    if content is not None:
+        _write_env_file(content)
+    reads = []
+    read = rescue._env_file_text
+
+    def read_once(path):
+        reads.append(path)
+        return read(path)
+
+    hsts_env.setattr(rescue, "_env_file_text", read_once)
+    e = Env(tmp_path)
+    try:
+        assert reads == [Path(".env")]
+        _write_env_file(f"NODVARD_DECK_HSTS={'false' if expected else 'true'}\n")
+        hsts_env.setenv("NODVARD_DECK_HSTS", "false" if expected else "true")
+        for method, path, status in RESCUE_RESPONSES:
+            actual, headers = _rescue_headers(e, method, path, "https")
+            assert actual == status
+            assert _hsts(headers) == (["max-age=31536000"] if expected else [])
+        assert reads == [Path(".env")]
+    finally:
+        e.stop()
+
+
+@pytest.mark.parametrize("ending", ["", "# aus"])
+def test_env_file_with_long_whitespace_finishes_quickly(ending):
+    code = (
+        "from nodvard_deck.rescue import _env_file_values\n"
+        f"text = 'OTHER=x' + ' ' * 200_000 + {ending!r} + '\\nNODVARD_DECK_HSTS=false\\n'\n"
+        "assert _env_file_values(text) == {'other': 'x', 'nodvard_deck_hsts': 'false'}\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-S", "-c", code], capture_output=True, text=True, timeout=5, check=False,
+        env={"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(REPO / "backend" / "src")},
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def _app_reads(monkeypatch, environ=None) -> bool | None:
@@ -304,19 +363,19 @@ def _app_reads(monkeypatch, environ=None) -> bool | None:
 
 
 @pytest.mark.parametrize(("method", "path", "status"), RESCUE_RESPONSES)
-def test_rescue_omits_hsts_when_only_the_env_file_switches_it_off(env, hsts_env, method, path, status):
+def test_rescue_omits_hsts_when_only_the_env_file_switches_it_off(start_rescue, hsts_env, method, path, status):
     _write_env_file("NODVARD_DECK_HSTS=false\n")
     assert _app_reads(hsts_env) is False
-    actual, headers = _rescue_headers(env, method, path, "https")
+    actual, headers = _rescue_headers(start_rescue(), method, path, "https")
     assert actual == status
     assert _hsts(headers) == []
 
 
-def test_rescue_keeps_hsts_without_an_env_file(env, hsts_env):
+def test_rescue_keeps_hsts_without_an_env_file(start_rescue, hsts_env):
     assert not Path(".env").exists()
     assert _app_reads(hsts_env) is True
     assert rescue.hsts_enabled() is True
-    _, headers = _rescue_headers(env, "GET", "/", "https")
+    _, headers = _rescue_headers(start_rescue(), "GET", "/", "https")
     assert _hsts(headers) == ["max-age=31536000"]
 
 
@@ -437,11 +496,11 @@ ENV_FILE_LINES = [
 
 
 @pytest.mark.parametrize("content", ENV_FILE_LINES)
-def test_rescue_and_app_read_the_env_file_alike(env, hsts_env, content):
+def test_rescue_and_app_read_the_env_file_alike(start_rescue, hsts_env, content):
     _write_env_file(content)
     setting = _app_reads(hsts_env)
     assert rescue.hsts_enabled() is bool(setting)
-    _, headers = _rescue_headers(env, "GET", "/", "https")
+    _, headers = _rescue_headers(start_rescue(), "GET", "/", "https")
     assert _hsts(headers) == (["max-age=31536000"] if setting else [])
 
 
@@ -450,7 +509,7 @@ def test_rescue_and_app_read_the_env_file_alike(env, hsts_env, content):
     ("export NODVARD_DECK_HSTS=false\n", False),
     ('NODVARD_DECK_HSTS="false"\n', False),
     ("NODVARD_DECK_HSTS = 'false' # aus\n", False),
-    ("LATTICE_HSTS=false\n", False),
+    ("LATTICE_HSTS=false\n", True),
     ("NODVARD_DECK_HSTS=nein\n", False),
     ("NODVARD_DECK_HSTS=\n", False),
     (b"\xff\nNODVARD_DECK_HSTS=true\n", False),
@@ -481,19 +540,19 @@ ENV_AND_FILE = [
 
 
 @pytest.mark.parametrize(("environ", "content"), ENV_AND_FILE)
-def test_the_environment_beats_the_env_file_like_in_the_app(env, hsts_env, environ, content):
+def test_the_environment_beats_the_env_file_like_in_the_app(start_rescue, hsts_env, environ, content):
     _write_env_file(content)
     setting = _app_reads(hsts_env, environ)
     assert rescue.hsts_enabled() is bool(setting)
-    _, headers = _rescue_headers(env, "GET", "/", "https")
+    _, headers = _rescue_headers(start_rescue(), "GET", "/", "https")
     assert _hsts(headers) == (["max-age=31536000"] if setting else [])
 
 
 @pytest.mark.parametrize(("environ", "content", "expected"), [
     ({"NODVARD_DECK_HSTS": "true"}, "NODVARD_DECK_HSTS=false\n", True),
     ({"NODVARD_DECK_HSTS": "false"}, "NODVARD_DECK_HSTS=true\n", False),
-    ({"LATTICE_HSTS": "true"}, "NODVARD_DECK_HSTS=false\n", True),
-    ({"LATTICE_HSTS": "false"}, "NODVARD_DECK_HSTS=true\n", False),
+    ({"LATTICE_HSTS": "true"}, "NODVARD_DECK_HSTS=false\n", False),
+    ({"LATTICE_HSTS": "false"}, "NODVARD_DECK_HSTS=true\n", True),
 ])
 def test_the_environment_beats_the_env_file(hsts_env, environ, content, expected):
     _write_env_file(content)
@@ -901,6 +960,18 @@ def test_no_space_page_names_the_numbers(tmp_path):
     try:
         page = e.request("GET", "/", cookie=e.unlock())[2].decode()
         assert "500 MB" in page and "100 MB" in page and "NODVARD_DECK_SKIP_PRE_MIGRATE_BACKUP" in page
+    finally:
+        e.stop()
+
+
+def test_old_env_names_page_says_how_to_rename(tmp_path):
+    reason = "Bitte in der Compose-Datei oder der .env umbenennen: LATTICE_DATA_DIR in NODVARD_DECK_DATA_DIR. Danach neu starten."
+    e = Env(tmp_path, {**FAILURE, "kind": "old_env_names", "rollback": None, "reason": reason})
+    try:
+        page = e.request("GET", "/", cookie=e.unlock())[2].decode()
+        assert "Alte Einstellungsnamen gefunden" in page and "An deinen Daten wurde nichts verändert" in page
+        assert "LATTICE_DATA_DIR in NODVARD_DECK_DATA_DIR" in page
+        assert "Stand vor dem Update wiederherstellen" not in page
     finally:
         e.stop()
 
@@ -1322,7 +1393,7 @@ def test_default_data_dir_and_port_come_from_the_environment(monkeypatch, tmp_pa
     monkeypatch.setenv("LATTICE_DATA_DIR", str(tmp_path / "alt"))
     assert rescue.resolve_data_dir(None) == tmp_path / "neu", "der neue Name gewinnt"
     monkeypatch.delenv("NODVARD_DECK_DATA_DIR")
-    assert rescue.resolve_data_dir(None) == tmp_path / "alt", "der alte Name gilt als Rueckfall"
+    assert rescue.resolve_data_dir(None) == Path("./data"), "der alte Name wird wie in der Anwendung nicht gelesen"
     monkeypatch.delenv("LATTICE_DATA_DIR")
     assert rescue.resolve_data_dir(None) == Path("./data")
     assert rescue.resolve_data_dir("/x/y") == Path("/x/y")

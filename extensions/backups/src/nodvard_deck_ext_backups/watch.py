@@ -627,7 +627,7 @@ async def run_backup_watch(
     # Der Zustand liegt in einer Datei, damit ein Neustart keine Meldungsflut auslöst. "Läuft" und "unbekannt" ändern
     # nichts: ein laufender Wiederholungsversuch ist noch kein "wieder in Ordnung".
     path = Path(str(ctx.data_dir)) / "watch-state.json"
-    rows = await provider.list_jobs()
+    rows = [row for row in await provider.list_jobs() if not row.get("read_only")]
     alerted = _load_state(ctx, path, rows, await _configured_connections(ctx))
     # Eine nicht erreichbare Verbindung liefert nur eine Platzhalterzeile --
     # ihre Jobs sind nicht weg, nur gerade nicht lesbar.

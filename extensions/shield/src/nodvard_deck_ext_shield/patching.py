@@ -14,6 +14,7 @@ import socket
 import time
 from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta, tzinfo
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
@@ -38,7 +39,7 @@ if TYPE_CHECKING:
 
     from .defender import Defender
 
-CHECK_TIMEOUT = 4 * 60
+CHECK_TIMEOUT = 2 * 60
 # Längste Wartezeit auf einen entkoppelten Lauf; der Lauf selbst wird nie beendet und kann auf dem Server weiterlaufen.
 UPGRADE_TIMEOUT = 45 * 60
 LAUNCH_TIMEOUT_S = 90  # Start: Ordner anlegen, Lauf abkoppeln, bis 5 s auf die pid warten
@@ -67,6 +68,8 @@ DEFAULT_ZONE = "Europe/Berlin"  # wie im Kern, wenn weder eine Einstellung noch 
 # Nach „Neu starten“ (shutdown -r +1) wird der Stand nach 4 Minuten, bei Bedarf noch zweimal, selbst neu geprüft.
 RECHECK_AFTER_REBOOT_S = 4 * 60
 RECHECK_TRIES = 3
+# Nach dem Zurücksetzen braucht der Gast einen Moment, bis SSH wieder antwortet.
+RECHECK_AFTER_ROLLBACK_S = 60
 # So lange gilt ein ausgelöster Neustart als „unterwegs“, solange die Laufzeit des Servers noch nicht zurückgesetzt ist.
 REBOOT_PENDING_MAX_S = 30 * 60
 
@@ -157,7 +160,7 @@ async def schedule_zone(ctx: ExtensionContext) -> tzinfo:
     if isinstance(stored, dict):
         stored = stored.get("value")  # der Kern speichert jede Einstellung als {"value": ...}
     env = os.environ
-    for name in (stored, env.get("NODVARD_DECK_TIMEZONE"), env.get("LATTICE_TIMEZONE"), env.get("TZ"), DEFAULT_ZONE):
+    for name in (stored, env.get("NODVARD_DECK_TIMEZONE"), env.get("TZ"), DEFAULT_ZONE):
         zone = _zone(name)
         if zone is not None:
             return zone
@@ -210,6 +213,13 @@ async def save_baseline(ctx: ExtensionContext, host_id: str, kind: str, data: di
         else:
             row.data = data
             row.updated_at = _now()
+
+
+async def drop_baseline(ctx: ExtensionContext, host_id: str, kind: str) -> None:
+    async with ctx.db.session() as session:
+        row = await session.get(BaselineRecord, f"{host_id}:{kind}")
+        if row is not None:
+            await session.delete(row)
 
 
 async def load_baselines(ctx: ExtensionContext, kind: str) -> dict[str, dict[str, Any]]:
@@ -287,6 +297,10 @@ class UpdateCenter:
         self._busy: dict[str, str] = {}  # host_id -> mode, solange ein Einspiel-Lauf läuft
         self._rechecks: set[asyncio.Task[None]] = set()  # Nachprüfungen nach einem Neustart
         self._late: set[asyncio.Task[None]] = set()  # Nachfragen nach Ablauf der Wartezeit
+        # Läufe, deren Zeile nach der Wartezeit vorläufig auf Fehler steht, solange noch nachgefragt wird.
+        self._provisional: set[str] = set()
+        # Einspiel-Läufe für einen anderen Ablauf (`execute_run`); sie laufen weiter, wenn dessen Aufrufer abbricht.
+        self._running: set[asyncio.Task[tuple[up.UpgradeResult, str, int | None]]] = set()
         self._catch_up: asyncio.Task[None] | None = None
         # Läuft gerade die Tagesprüfung? Sie nimmt sich alle Server vor, auch die, die noch auf ihre
         # Reihe warten (`MAX_PARALLEL`) und deshalb nicht in `_checking` stehen.
@@ -307,12 +321,24 @@ class UpdateCenter:
             return result.rowcount or 0
 
     async def resume_interrupted(self) -> int:
-        """Beim Start (Hintergrund-Aufgabe): Läufe, die beim letzten Beenden noch liefen, weiter abfragen und abschließen."""
+        """Beim Start (Hintergrund-Aufgabe): Läufe, die beim letzten Beenden noch liefen oder nach der Wartezeit noch
+        nachgefragt wurden, weiter abfragen und abschließen."""
+        from .defender import _now
+
         async with self._ctx.db.session() as session:
             rows = [
                 (r.id, r.host_id, r.host_name, r.mode, r.trigger, r.started_at, r.remote_id, r.summary)
                 for r in (await session.execute(
                     select(UpdateRunRecord).where(UpdateRunRecord.status == "running", UpdateRunRecord.remote_id.is_not(None))
+                )).scalars()
+            ]
+            late = [
+                (r.id, r.host_id, r.mode, r.trigger, r.late_until)
+                for r in (await session.execute(
+                    select(UpdateRunRecord).where(
+                        UpdateRunRecord.status == "error", UpdateRunRecord.remote_id.is_not(None),
+                        UpdateRunRecord.late_until > _now(),
+                    )
                 )).scalars()
             ]
         # Sofort belegen, nur das Abfragen wartet kurz: sonst könnte in der Zwischenzeit ein zweiter Lauf starten.
@@ -323,9 +349,37 @@ class UpdateCenter:
             if owned:
                 self._busy[row[1]] = row[3]
             claimed.append((row, owned))
+        late_claimed = []
+        for late_row in late:
+            owned = late_row[1] not in self._busy
+            if owned:
+                self._busy[late_row[1]] = late_row[2]
+                self._provisional.add(late_row[0])
+            late_claimed.append((late_row, owned))
         await asyncio.sleep(RESUME_DELAY_S)
-        await asyncio.gather(*(self._resume(*row, owned=owned) for row, owned in claimed))
-        return len(rows)
+        await asyncio.gather(
+            *(self._resume(*row, owned=owned) for row, owned in claimed),
+            *(self._resume_late(*late_row, owned=owned) for late_row, owned in late_claimed),
+        )
+        return len(rows) + len(late)
+
+    async def _resume_late(self, run_id: str, host_id: str, mode: str, trigger: str, late_until: datetime, *,
+                           owned: bool) -> None:
+        """Nach einem Neustart weiter nachfragen, solange die Frist an der Zeile noch läuft."""
+        from .defender import _now
+
+        try:
+            host = await self._ctx.hosts.get(host_id) if owned else None
+        except Exception:  # noqa: BLE001 - dann bleibt es beim Fehler an der Zeile
+            logging.getLogger(LOGGER).exception("shield_update_late_resume_failed run_id=%s", run_id)
+            host = None
+        if host is None:
+            if owned:
+                self._busy.pop(host_id, None)
+                self._provisional.discard(run_id)
+            await self._end_late(run_id)
+            return
+        await self._follow_late(host, run_id, mode, trigger, follow_s=(late_until - _now()).total_seconds())
 
     async def _resume(self, run_id: str, host_id: str, host_name: str, mode: str, trigger: str, started_at: Any, remote_id: str,
                       summary: str | None = None, *, owned: bool = True) -> None:
@@ -376,29 +430,37 @@ class UpdateCenter:
 
     async def _settle(self, host: Host, run_id: str, mode: str, trigger: str, result: up.UpgradeResult, output: str) -> None:
         """Lauf abschließen (`_finish`); wartete das Dashboard nur nicht mehr, bleibt der Server belegt (`_follow_late`)."""
-        late = result.timed_out
-        try:
+        if not result.timed_out:
             await self._finish(host, run_id, mode, trigger, result, output)
-            if late:
-                task = asyncio.ensure_future(self._follow_late(host, run_id, mode, trigger))
-                self._late.add(task)  # Referenz halten, sonst räumt der GC den Task weg
-                task.add_done_callback(self._late.discard)
-                late = False
+            return
+        self._provisional.add(run_id)
+        following = False
+        try:
+            try:
+                await self._finish(host, run_id, mode, trigger, result, output)
+            except Exception:  # das Update läuft auf dem Server weiter, also wird trotzdem nachgefragt
+                logging.getLogger(LOGGER).exception("shield_update_settle_failed run_id=%s", run_id)
+            task = asyncio.ensure_future(self._follow_late(host, run_id, mode, trigger))
+            self._late.add(task)  # Referenz halten, sonst räumt der GC den Task weg
+            task.add_done_callback(self._late.discard)
+            following = True
         finally:
-            if late:  # Abschluss fehlgeschlagen: den Server nicht dauerhaft belegt lassen
+            if not following:  # abgebrochen: den Server nicht dauerhaft belegt lassen
                 self._busy.pop(host.id, None)
+                self._provisional.discard(run_id)
 
-    async def _follow_late(self, host: Host, run_id: str, mode: str, trigger: str) -> None:
+    async def _follow_late(self, host: Host, run_id: str, mode: str, trigger: str, *, follow_s: float | None = None) -> None:
         """Nach der Wartezeit gedrosselt nachfragen; wird der Lauf noch fertig, wird der Eintrag berichtigt und gemeldet."""
         held = True
         try:
             result, output, _rc = await self._wait_detached(
-                host, run_id, deadline=time.monotonic() + LATE_FOLLOW_S, interval_s=LATE_POLL_INTERVAL_S,
-                unknown_grace_s=float("inf"), unknown_summary="",
+                host, run_id, deadline=time.monotonic() + (LATE_FOLLOW_S if follow_s is None else follow_s),
+                interval_s=LATE_POLL_INTERVAL_S, unknown_grace_s=float("inf"), unknown_summary="",
             )
             self._busy.pop(host.id, None)
             held = False
             if result.timed_out:
+                await self._end_late(run_id)
                 return  # weiter nichts zu berichten: der Eintrag nennt schon das Protokoll
             await self._finish(host, run_id, mode, trigger, result, output)
             name = host.display_name or host.name
@@ -410,9 +472,19 @@ class UpdateCenter:
             ))
         except Exception:
             logging.getLogger(LOGGER).exception("shield_update_follow_failed run_id=%s", run_id)
+            await self._end_late(run_id)
         finally:
+            self._provisional.discard(run_id)
             if held:
                 self._busy.pop(host.id, None)
+
+    async def _end_late(self, run_id: str) -> None:
+        """Der Fehler an der Zeile gilt ab jetzt; ein Abbruch beim Beenden lässt die Frist für den nächsten Start stehen."""
+        try:
+            async with self._ctx.db.session() as session:
+                await session.execute(update(UpdateRunRecord).where(UpdateRunRecord.id == run_id).values(late_until=None))
+        except Exception:  # noqa: BLE001 - dann läuft die Frist von selbst ab
+            logging.getLogger(LOGGER).exception("shield_update_late_end_failed run_id=%s", run_id)
 
     # --- Prüfen ----------------------------------------------------------------
 
@@ -422,8 +494,9 @@ class UpdateCenter:
         self._checking.add(host.id)
         try:
             try:
-                with self._ctx.exec.read_access(host):
-                    res = await self._ctx.exec.run(host, up.status_command(refresh=refresh), timeout_s=CHECK_TIMEOUT)
+                async with asyncio.timeout(CHECK_TIMEOUT):
+                    with self._ctx.exec.read_access(host):
+                        res = await self._ctx.exec.run(host, up.status_command(refresh=refresh), timeout_s=CHECK_TIMEOUT)
                 status = up.parse_status((res.stdout or "") + "\n" + (res.stderr or ""), exit_code=res.exit_code)
             except Exception as exc:  # noqa: BLE001 - Fehler landet sichtbar am Server
                 kind = ("timeout" if isinstance(exc, TimeoutError) else "permission" if isinstance(exc, PermissionError)
@@ -531,12 +604,23 @@ class UpdateCenter:
         return len(todo)
 
     def _recheck_after_reboot(self, host: Host) -> None:
+        self._recheck_later(host, RECHECK_AFTER_REBOOT_S, refresh=False)
+
+    async def forget_status(self, host: Host, *, recheck: bool) -> None:
+        """Den gespeicherten Paketstand verwerfen, etwa nach dem Zurücksetzen auf einen Snapshot, und neu prüfen."""
+        await drop_baseline(self._ctx, host.id, "updates")
+        await self._ctx.ws.broadcast("defender", {"updates": 1})
+        if recheck:
+            # Die Paketlisten im Gast stehen mit auf dem alten Stand, deshalb neu laden.
+            self._recheck_later(host, RECHECK_AFTER_ROLLBACK_S, refresh=True)
+
+    def _recheck_later(self, host: Host, delay_s: float, *, refresh: bool) -> None:
         async def run() -> None:
             for _ in range(RECHECK_TRIES):
-                await asyncio.sleep(RECHECK_AFTER_REBOOT_S)
+                await asyncio.sleep(delay_s)
                 if host.id in self._checking or host.id in self._busy:
                     continue
-                st = await self.check_host(host, refresh=False)
+                st = await self.check_host(host, refresh=refresh)
                 await self._ctx.ws.broadcast("defender", {"updates": 1})
                 if not st.get("error") and not st.get("reboot_pending_since"):
                     return  # wieder da und neu gestartet
@@ -659,20 +743,68 @@ class UpdateCenter:
         result, output, exit_code = await self._execute(host, mode, command=command, trigger=trigger, plan=plan)
         return result.ok, result.summary, output, exit_code
 
-    async def _execute(self, host: Host, mode: str, *, command: str, trigger: str,
-                       plan: list[str] | None = None) -> tuple[up.UpgradeResult, str, int | None]:
+    def busy(self, host_id: str) -> bool:
+        return host_id in self._busy
+
+    def provisional(self, run_id: str) -> bool:
+        """Steht die Zeile dieses Laufs nur vorläufig auf Fehler, weil nach der Wartezeit noch nachgefragt wird?"""
+        return run_id in self._provisional
+
+    def hold(self, host_id: str, label: str) -> bool:
+        """Belegt den Server für einen Ablauf, der nicht nur aus einem Einspiel-Lauf besteht; False, wenn er belegt ist."""
+        if host_id in self._busy:
+            return False
+        self._busy[host_id] = label
+        return True
+
+    def release(self, host_id: str, label: str) -> None:
+        if self._busy.get(host_id) == label:
+            del self._busy[host_id]
+
+    async def execute_run(self, run_id: str, host: Host, mode: str, *, command: str, held: str,
+                          plan: list[str] | None = None) -> tuple[up.UpgradeResult, str, int | None]:
+        """Wie `execute` von Hand, aber unter einer vorgegebenen Lauf-Kennung, mit dem ganzen Ergebnis und auf einem
+        Server, den der Aufrufer mit `hold(..., held)` belegt hat. Bricht der Aufrufer ab, fragt der Lauf samt
+        Belegung weiter nach und schließt seine Zeile selbst ab."""
+        task = asyncio.ensure_future(
+            self._execute(host, mode, command=command, trigger="manual", plan=plan, run_id=run_id, held=held)
+        )
+        self._running.add(task)
+        task.add_done_callback(self._ran)
+        return await asyncio.shield(task)
+
+    def _ran(self, task: asyncio.Task[tuple[up.UpgradeResult, str, int | None]]) -> None:
+        self._running.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            logging.getLogger(LOGGER).error("shield_update_run_failed", exc_info=task.exception())
+
+    async def may_run_dashboard(self, host: Host) -> bool | None:
+        """Wie `_is_dashboard_host`; zusätzlich ein sicheres Nein, wenn der Server keine Spur einer Container-Umgebung zeigt."""
+        known = await self._is_dashboard_host(host)
+        if known is not None:
+            return known
+        try:
+            with self._ctx.exec.read_access(host):
+                probe = container_runtime_probe(instance_file=deck_instance_file(self._ctx))
+                res = await self._ctx.exec.run(host, probe, timeout_s=PROBE_TIMEOUT_S)
+        except Exception:  # noqa: BLE001 - nicht erreichbar heißt: unbekannt
+            return None
+        return False if no_container_runtime(res.stdout or "") else None
+
+    async def _execute(self, host: Host, mode: str, *, command: str, trigger: str, plan: list[str] | None = None,
+                       run_id: str | None = None, held: str | None = None) -> tuple[up.UpgradeResult, str, int | None]:
         """Wie `execute`, mit dem ganzen Ergebnis statt der Zusammenfassung.
 
         Updates laufen entkoppelt (`_run_detached`), nur der kurze Neustart (`shutdown -r +1`) läuft direkt im SSH-Kanal."""
         from .defender import _describe, _new_id, _now
 
-        if host.id in self._busy:
+        if self._busy.get(host.id, held) != held:
             return up.UpgradeResult(ok=False, summary=BUSY_MESSAGE), "", None
         # Sofort belegen, noch vor dem ersten await: zwei gleichzeitige Aufrufe (Aktion und
         # Zeitplan) dürfen nicht beide durch die Prüfung kommen.
         self._busy[host.id] = mode
         name = host.display_name or host.name
-        run_id = _new_id("upd")
+        run_id = run_id or _new_id("upd")
         detached = mode != "reboot"
         output, exit_code = "", None
         late = False
@@ -812,6 +944,7 @@ class UpdateCenter:
                 row.summary = result.summary
                 row.output_tail = output[-6000:] if output else None
                 row.finished_at = _now()
+                row.late_until = _now() + timedelta(seconds=LATE_FOLLOW_S) if result.timed_out else None
 
     async def _finish(self, host: Host, run_id: str, mode: str, trigger: str, result: up.UpgradeResult, output: str) -> None:
         """Lauf abschließen: speichern, Audit, Neustart-Merker bzw. neu prüfen, melden."""
@@ -978,7 +1111,8 @@ class UpdateCenter:
 
     async def _is_dashboard_host(self, host: Host) -> bool | None:
         """Läuft das Dashboard auf `host`? `True` oder `False`, `None` wenn nicht feststellbar (keine Docker-Rechte, kein
-        Docker, nicht erreichbar). „Unbekannt“ ist kein Nein: Aufrufer behandeln es vorsichtig wie ein Ja."""
+        Docker, nicht erreichbar, eine fremde Deck-Installation). „Unbekannt“ ist kein Nein: Aufrufer behandeln es
+        vorsichtig wie ein Ja."""
         if any(tag in DASHBOARD_HOST_TAGS for tag in (host.tags or [])):
             return True
         own = socket.gethostname().strip()
@@ -986,7 +1120,9 @@ class UpdateCenter:
             return None
         try:
             with self._ctx.exec.read_access(host):
-                res = await self._ctx.exec.run(host, own_container_probe(own), timeout_s=PROBE_TIMEOUT_S)
+                path = deck_instance_file(self._ctx)
+                probe = own_container_probe(own, own_instance_id(path), path)
+                res = await self._ctx.exec.run(host, probe, timeout_s=PROBE_TIMEOUT_S)
         except Exception:  # noqa: BLE001 - nicht erreichbar heißt: unbekannt, nicht "nein"
             return None
         out = res.stdout or ""
@@ -999,22 +1135,130 @@ class UpdateCenter:
 
 DEFAULT_UPDATE_CRONS = {"check": "0 6 * * *", "auto": "30 3 * * *"}
 
-# Server mit dem Dashboard, erkannt wie in `actions.is_dashboard_host`: Markierung am Server oder ein Container mit
-# unserem Hostnamen (das Dashboard läuft im Docker-Container, dessen Hostname die kurze Container-ID ist).
+# Server mit dem Dashboard, erkannt wie in `actions.is_dashboard_host`: Markierung am Server, die Kennung einer
+# Installation ohne Docker oder ein Container mit unserem Hostnamen (im Image ist der Hostname die kurze Container-ID).
 DASHBOARD_HOST_TAGS = ("dashboard", "lattice", "nodvard-deck")
 PROBE_TIMEOUT_S = 20
 _HOSTNAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
+# Vorgabe von `Settings.instance_file`; gelesen wird der Pfad aus `ctx.instance_file`.
+INSTANCE_FILE = "/etc/nodvard-deck/instance"
+DECK_SERVICE = "nodvard-deck.service"
+_INSTANCE_RE = re.compile(r"[A-Za-z0-9_-]{16,128}")
+# Zustände von `systemctl is-active`, in denen der Dienst läuft oder gerade startet bzw. endet.
+_SERVICE_RUNNING = "active|activating|deactivating|reloading|refreshing"
 
-def own_container_probe(container_id: str) -> str:
-    """`@@own`: auf dem Server läuft ein Container mit unserer Kennung; `@@other`: Docker antwortet, den Container gibt es
-    dort nicht; `@@unknown`: keine Rechte, kein Docker, Docker antwortet nicht. Nur `@@other` heißt „ein anderer Server“."""
+
+def deck_instance_file(ctx: ExtensionContext) -> str:
+    """Pfad der Kennungsdatei aus den Einstellungen des Kerns; ein Kontext ohne den Wert (Tests) nimmt die Vorgabe."""
+    return str(getattr(ctx, "instance_file", None) or INSTANCE_FILE)
+
+
+def own_instance_id(instance_file: str) -> str | None:
+    """Kennung dieser Installation aus der Kennungsdatei, `None` ohne Datei (Image) oder bei unbrauchbarem Inhalt."""
+    try:
+        with open(instance_file, encoding="ascii") as fh:
+            line = fh.readline(256).strip()
+    except (OSError, UnicodeError):
+        return None
+    return line if _INSTANCE_RE.fullmatch(line) else None
+
+
+def hidden_by_parents(path: str) -> str:
+    """Shell-Text, der `d=1` setzt, wenn ein Ordner über `path` nicht durchsucht werden kann: Ob es die Datei gibt,
+    bleibt dann offen, und offen ist nie ein Nein."""
+    parents = [str(p) for p in reversed(PurePosixPath(path).parents) if str(p).startswith("/")]
+    if not parents:
+        return ""
+    quoted = " ".join(shlex.quote(p) for p in parents)
+    return (f'for a in {quoted}; do if [ -L "$a" ] && [ ! -e "$a" ]; then d=1; '
+            'elif [ -d "$a" ] && [ ! -x "$a" ]; then d=1; fi; done; ')
+
+
+def deck_traces(instance_file: str, instance_id: str | None = None, root: str = "") -> str:
+    """Shell-Text, der `d=1` setzt, wenn Kennungsdatei oder laufender Dienst eine Deck-Installation zeigen oder sich die
+    Datei nicht prüfen lässt, und `m=1`, wenn die Kennung zu `instance_id` passt; `root` ist nur für Tests da."""
+    path = shlex.quote(root + instance_file)
+    same = f'i=; {{ read -r i <{path}; }} 2>/dev/null; [ "$i" = {shlex.quote(instance_id)} ] && m=1; ' if instance_id else ""
+    return (
+        f"d=0; m=0; if [ -e {path} ] || [ -L {path} ]; then d=1; fi; {hidden_by_parents(root + instance_file)}{same}"
+        f'case "$(systemctl is-active {DECK_SERVICE} 2>/dev/null)" in {_SERVICE_RUNNING}) d=1;; esac; '
+    )
+
+
+def own_container_probe(container_id: str, instance_id: str | None = None, instance_file: str = INSTANCE_FILE) -> str:
+    """`@@own`: die Kennung dieser Installation oder ein Container mit unserer Kennung; `@@deck`: Spuren einer
+    Deck-Installation, aber nicht sicher dieser; `@@other`: Docker antwortet, den Container gibt es dort nicht und keine
+    Spur von Deck; `@@unknown`: keine Rechte, kein Docker, Docker antwortet nicht. Nur `@@other` heißt „ein anderer Server“."""
     # Bewusst ohne `sudo`-Rückweg: Die Abfrage läuft mit den Rechten des Dashboard-Kontos und nimmt sich keine fremden
     # dazu. Wer den Server sicher als Dashboard-Server erkennen lassen will, gibt ihm den Tag „dashboard“.
     quoted = shlex.quote(container_id)
     inspect = f"docker inspect --format '{{{{.Id}}}}' {quoted}"
     missing = "*'No such object'*|*'No such container'*|*'No such image, container'*"
-    return f'o=$({inspect} 2>&1) && echo @@own || case "$o" in {missing}) echo @@other;; *) echo @@unknown;; esac'
+    docker = f'o=$({inspect} 2>&1) && echo @@own || case "$o" in {missing}) echo @@other;; *) echo @@unknown;; esac'
+    return (
+        deck_traces(instance_file, instance_id)
+        + f'if [ "$m" = 1 ]; then echo @@own; elif [ "$d" = 1 ]; then {inspect} >/dev/null 2>&1 && echo @@own || echo @@deck; '
+        f"else {docker}; fi"
+    )
+
+
+RUNTIME_NAMES = ("docker", "dockerd", "podman", "nerdctl", "containerd", "k3s")
+RUNTIME_BIN_DIRS = ("/usr/bin", "/usr/local/bin", "/usr/sbin", "/usr/local/sbin", "/bin", "/sbin", "/snap/bin", "/opt/bin")
+RUNTIME_HOME_DIRS = ("bin", ".local/bin")
+RUNTIME_PATHS = (
+    "/var/run/docker.sock", "/run/docker.sock", "/run/docker", "/var/run/podman", "/run/podman", "/run/libpod",
+    "/run/containers", "/run/containerd", "/run/runc", "/run/crun", "/run/k3s", "/var/lib/docker", "/var/lib/containerd",
+    "/var/lib/containers", "/var/lib/rancher", "/snap/docker", "/var/snap/docker",
+)
+RUNTIME_GLOBS = (
+    "/run/user/*/docker.sock", "/run/user/*/podman", "/run/user/*/containerd",
+    "/home/*/.local/share/docker", "/home/*/.local/share/containers", "/root/.local/share/docker", "/root/.local/share/containers",
+)
+# Namen aus /proc/<pid>/comm, dort auf 15 Zeichen gekürzt.
+RUNTIME_PROCESSES = "dockerd|docker-proxy|containerd*|podman*|conmon|k3s*|nerdctl|crio|runc*|crun|rootlesskit*"
+
+
+def container_runtime_probe(root: str = "", instance_file: str = INSTANCE_FILE) -> str:
+    """Sucht Spuren einer Container-Umgebung oder einer Deck-Installation: Programme im Suchpfad und an festen Orten,
+    Sockets, Datenordner, laufende Prozesse, Kennungsdatei und Dienst von Deck. `@@none` nur, wenn alles fehlt und die
+    Prozessliste lesbar war; `root` ist nur für Tests da."""
+    def at(path: str) -> str:
+        return shlex.quote(root + path)
+
+    def pattern(path: str) -> str:
+        return shlex.quote(root) + path if root else path
+
+    names = " ".join(RUNTIME_NAMES)
+    bin_dirs = " ".join(at(d) for d in RUNTIME_BIN_DIRS)
+    homes = f'"${{HOME:-{at("/root")}}}" {at("/root")} {pattern("/home/*")}'
+    paths = " ".join([at(p) for p in RUNTIME_PATHS] + [pattern(p) for p in RUNTIME_GLOBS])
+    return (
+        't=0; u=0; hit() { echo "@@trace=$1"; t=1; }; '
+        + deck_traces(instance_file, root=root)
+        + 'if [ "$d" = 1 ]; then hit deck; fi; '
+        f"for n in {names}; do "
+        'command -v "$n" >/dev/null 2>&1 && hit path; '
+        f'for d in {bin_dirs}; do if [ -e "$d/$n" ] || [ -L "$d/$n" ]; then hit file; fi; done; '
+        f"for h in {homes}; do for s in {' '.join(RUNTIME_HOME_DIRS)}; do "
+        'if [ -e "$h/$s/$n" ] || [ -L "$h/$s/$n" ]; then hit home; fi; done; done; '
+        "done; "
+        f'for p in {paths}; do if [ -e "$p" ] || [ -L "$p" ]; then hit place; fi; done; '
+        f"for c in {pattern('/proc/[0-9]*')}; do "
+        'if { read -r name <"$c/comm"; } 2>/dev/null; then '
+        f'case "$name" in {RUNTIME_PROCESSES}) hit process;; esac; '
+        'elif [ -d "$c" ]; then u=1; fi; done; '
+        # Ohne lesbaren Prozess 1 (hidepid) zeigt /proc nur die eigenen Prozesse.
+        f'{{ read -r name <{at("/proc/1/comm")}; }} 2>/dev/null || u=1; '
+        'if [ "$u" = 1 ]; then echo @@unclear; elif [ "$t" = 0 ]; then echo @@none; fi; echo @@end'
+    )
+
+
+def no_container_runtime(output: str) -> bool:
+    """Wahr nur bei vollständiger Antwort ohne jede Spur; alles andere heißt „unklar“."""
+    lines = [line.strip() for line in output.splitlines()]
+    return "@@none" in lines and lines[-1:] == ["@@end"] and not any(
+        line.startswith("@@trace") or line == "@@unclear" for line in lines)
 
 
 def _stamp(ts: float, zone: tzinfo) -> str:

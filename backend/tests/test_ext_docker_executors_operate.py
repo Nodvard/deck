@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import re
 import sys
+from unittest.mock import AsyncMock
 
 import pytest
 from docker_stack_fakes import EXT_DIR, docker_on  # noqa: F401 - Fixture
+from sqlalchemy import select
+
+from nodvard_deck.models import AuditEntry
 
 FOLDER = "/opt/stacks/shop"
 ADOPT = {"working_dir": FOLDER, "config_files": [f"{FOLDER}/compose.yaml"]}
@@ -40,6 +45,15 @@ async def _approve(client, docker_on, action_id):
     return (await client.post(f"/api/v1/actions/{action_id}/approve", headers=docker_on.owner)).json()
 
 
+async def _audit_result(db_session, action_id):
+    row = (
+        await db_session.execute(
+            select(AuditEntry).where(AuditEntry.action == "action.executed", AuditEntry.target_id == action_id)
+        )
+    ).scalars().one()
+    return row.detail["result"]
+
+
 FULL_ONLY = [
     ("docker.stack_stop", {"project": "shop"}),
     ("docker.stack_restart", {"project": "shop"}),
@@ -50,6 +64,7 @@ FULL_ONLY = [
     ("docker.network_remove", {"network": "b" * 64}),
     ("docker.network_create", {"name": "intern"}),
     ("docker.image_pull", {"image": "nginx:1.27"}),
+    ("docker.container_restart_policy", {"container": "shop-web-1", "policy": "always"}),
     ("docker.network_connect", {"network": "b" * 64, "container": "shop-web-1"}),
     ("docker.network_disconnect", {"network": "b" * 64, "container": "shop-web-1"}),
 ]
@@ -86,6 +101,7 @@ EVERY_ACTION = {
     "docker.network_remove": {"network": "b" * 64},
     "docker.network_create": {"name": "intern", "internal": True},
     "docker.image_pull": {"image": "nginx:1.27"},
+    "docker.container_restart_policy": {"container": "shop-web-1", "policy": "always"},
     "docker.network_connect": {"network": "b" * 64, "container": "shop-web-1"},
     "docker.network_disconnect": {"network": "b" * 64, "container": "shop-web-1"},
     "docker.registry_login": {"registry": "ghcr", "address": "ghcr.io", "username": "nico"},
@@ -188,6 +204,57 @@ async def test_starting_and_stopping_still_go_through_the_helper(client, db_sess
     await _approve(client, docker_on, action_id)
     calls = docker_on.exec.calls
     assert calls and all(call.startswith("sudo -n ") and call.endswith(" shop-web-1") for call in calls), calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "api_reason", "audit_reason"),
+    [
+        (
+            "connection",
+            "Server antwortet nicht. Ist er eingeschaltet und im Netz?",
+            "Die Verbindung zum Server ist fehlgeschlagen.",
+        ),
+        (
+            "timeout",
+            "Zeitüberschreitung. Der Befehl hat zu lange gebraucht.",
+            "Zeitüberschreitung – der Befehl hat zu lange gebraucht.",
+        ),
+        (
+            "unknown",
+            "Die Anfrage ist fehlgeschlagen.",
+            "Die Ausführung ist mit einem Fehler beendet worden (RuntimeError). Einzelheiten stehen in der Aktion.",
+        ),
+    ],
+)
+async def test_docker_action_keeps_failure_class_in_api_and_audit(
+    client, db_session, docker_on, monkeypatch, error, api_reason, audit_reason
+):
+    from nodvard_deck.core.ssh import SshTimeout
+
+    exception = {
+        "connection": SshTimeout("Server antwortet nicht. Ist er eingeschaltet und im Netz?"),
+        "timeout": TimeoutError(),
+        "unknown": RuntimeError("vertrauliche Einzelheit"),
+    }[error]
+
+    fail = AsyncMock(side_effect=exception)
+    monkeypatch.setattr(docker_on.handle, "run", fail)
+    action_id = await _propose(client, docker_on, "container.start", {"container": "shop-web-1"})
+    done = await _approve(client, docker_on, action_id)
+
+    fail.assert_awaited_once()
+    assert done["status"] == "failed"
+    if error == "connection":
+        assert done["result"]["error"] == api_reason
+    else:
+        assert re.fullmatch(rf"{re.escape(api_reason)} Fehlerkennung: [0-9a-f]{{32}}\.", done["result"]["error"])
+    assert "vertrauliche Einzelheit" not in done["result"]["error"]
+    assert await _audit_result(db_session, action_id) == {
+        "success": False,
+        "gate_error": audit_reason,
+        "error_length": len(done["result"]["error"]),
+    }
 
 
 @pytest.mark.asyncio

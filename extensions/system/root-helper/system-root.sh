@@ -22,7 +22,7 @@ IFS='
 '
 umask 022
 
-HELPER_VERSION=2
+HELPER_VERSION=3
 
 die() {
     printf '%s\n' "system-root: $1" >&2
@@ -44,7 +44,7 @@ service_restart() {
     name=$(printf '%s' "${base%%@*}" | tr 'A-Z' 'a-z')
     case $name in
         ssh | sshd | ssh-* | sshd-* | dbus | dbus-broker | dbus-* | systemd-* | networking | networkmanager | dhcpcd | \
-        wpa_supplicant | nodvard | nodvard-deck* | lattice*)
+        wpa_supplicant | lxcfs | pve-cluster | pveproxy | pvedaemon | nodvard | nodvard-deck* | lattice*)
             printf '%s\n' "system-root: dieser Dienst wird nicht neu gestartet" >&2
             exit 77
             ;;

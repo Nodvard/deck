@@ -305,6 +305,20 @@ class Defender:
     async def _settings(self) -> dict[str, Any]:
         return await self._ctx.settings.get()
 
+    async def settle_auto_quarantine(self) -> bool | None:
+        """Speichert den Schalter einmalig: an, wo Shield schon gearbeitet hat (bisheriger Standard), sonst aus."""
+        if "auto_quarantine" in await self._settings():
+            return None
+        # Nur eigene Daten zählen: Einstellungen lassen sich auch speichern, bevor Shield je eingeschaltet war.
+        used = False
+        async with self._ctx.db.session() as session:
+            for model in (ScanRecord, FindingRecord, AuditRecord, BaselineRecord, SecurityEventRecord, IncidentRecord):
+                if (await session.execute(select(model.id).limit(1))).first() is not None:
+                    used = True
+                    break
+        await self._ctx.settings.update("auto_quarantine", lambda current: used if current is None else current)
+        return used
+
     async def target_hosts(self) -> list[Host]:
         """Alle verwalteten Linux-Server mit Zugangsdaten; optional nur mit Markierung."""
         settings = await self._settings()
@@ -613,7 +627,7 @@ class Defender:
             scan.infected = parsed.infected
             scan.error = parsed.error or ("; ".join(parsed.errors[:3]) if parsed.errors else None)
             hint = _unreliable_hint(parsed)
-            held_note = None if may_quarantine or not settings.get("auto_quarantine", True) else NO_EXECUTE_NOTE
+            held_note = None if may_quarantine or not settings.get("auto_quarantine", False) else NO_EXECUTE_NOTE
             if parsed.unreliable and parsed.status == "infected":
                 scan.error = hint
             scan.output_tail = output[-4000:] if output else None
@@ -668,7 +682,7 @@ class Defender:
             # Nie automatisch, wenn die Pfade nicht verlässlich sind: Ein Dateiname mit Zeilenumbruch kann einen Fund für
             # einen fremden Pfad vortäuschen (`/etc/passwd: ... FOUND`), und die Quarantäne läuft als root. Dann
             # entscheidet der Mensch (die Funde tragen eine Notiz).
-            if may_quarantine and settings.get("auto_quarantine", True) and not parsed.unreliable:
+            if may_quarantine and settings.get("auto_quarantine", False) and not parsed.unreliable:
                 for fid in finding_ids:
                     ok, _msg = await self.quarantine(fid, actor=None)
                     quarantined += int(ok)
@@ -1518,7 +1532,7 @@ class Defender:
             },
             "attention": protection.attention_items(rows, frozenset(held_reboots)),
             "config": {
-                "auto_quarantine": settings.get("auto_quarantine", True),
+                "auto_quarantine": settings.get("auto_quarantine", False),
                 "realtime_enabled": settings.get("realtime_enabled", True),
                 "watch_interval_min": watch_interval_min(settings),
                 "quick_scan_cron": settings.get("quick_scan_cron") or DEFAULT_CRONS["quick"],

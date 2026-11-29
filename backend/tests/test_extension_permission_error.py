@@ -25,6 +25,22 @@ def test_extension_permission_denied_is_readable():
     )
 
 
+def test_a_blocked_target_address_reads_as_advice_not_as_a_missing_permission():
+    from nodvard_deck.ext.context import OutboundLocalDenied
+
+    app = create_app()
+
+    async def _local() -> None:
+        raise OutboundLocalDenied("jellyfin", "127.0.0.1", "localhost")
+
+    app.add_api_route("/api/v1/test-local", _local)
+    app.router.routes.insert(app.state.ext_mount_index, app.router.routes.pop())
+    response = TestClient(app, raise_server_exceptions=False).get("/api/v1/test-local")
+    assert response.status_code == 500
+    assert response.json()["detail"].startswith("Trag die Adresse des Rechners im Heimnetz ein")
+    assert "fehlt eine Berechtigung" not in response.text
+
+
 def test_a_secret_of_someone_else_is_a_conflict_not_a_missing_permission():
     """Liegt unter dem Label einer Erweiterung ein fremdes Geheimnis (etwa von Hand angelegt), ist das kein
     Programmfehler: 409 mit dem Grund und dem Weg, es aufzuloesen -- statt 500 "fehlt eine Berechtigung"."""

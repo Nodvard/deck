@@ -1101,10 +1101,16 @@ def image_system_packages(dockerfile: Path = DOCKERFILE) -> tuple[str, dict[str,
     stages = re.findall(r"^FROM\s+(?:--platform=\S+\s+)?(\S+)", text, re.MULTILINE)
     final = text[text.rindex("\nFROM "):]
     found: dict[str, set[str]] = {}
+    module = ""
     # Ein Zweig `*,<modul>,*)` installiert nur, wenn das Image mit diesem Modul gebaut wird.
-    for match in re.finditer(r"(?:\*,([\w-]+),\*\)\s*apt-get update\s*&&\s*)?apt-get install([^&;|]*)", final):
-        words = match.group(2).replace("\\", " ").split()
-        found.setdefault(match.group(1) or "", set()).update(word for word in words if not word.startswith("-"))
+    for match in re.finditer(r"\*,([\w-]+),\*\)|;;|\besac\b|apt-get install([^&;|]*)", final):
+        if match.group(1) is not None:
+            module = match.group(1)
+        elif match.group(2) is not None:
+            words = match.group(2).replace("\\", " ").split()
+            found.setdefault(module, set()).update(word for word in words if not word.startswith("-"))
+        else:
+            module = ""
     return stages[-1], {module: sorted(names) for module, names in sorted(found.items())}
 
 

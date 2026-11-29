@@ -312,6 +312,71 @@ describe("Nodvard Shield Virenschutz", () => {
     expect(confirmDialog).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    { answers: [false], sent: false },
+    { answers: [true, false], sent: false },
+    { answers: [true, true], sent: true },
+  ])("nimmt den Elternordner eines einzelnen Funds nur nach beiden Rückfragen aus: $answers", async ({ answers, sent }) => {
+    for (const answer of answers) confirmDialog.mockResolvedValueOnce(answer);
+    const calls: Call[] = [];
+    const findings = [
+      { ...FINDINGS[0], id: "single", path: "/usr/share/einzel/virus.zip", status: "detected" },
+      { ...FINDINGS[0], id: "protected", path: "/usr/bin/virus", status: "detected" },
+    ];
+    const base = mockFetch(calls);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/defender/findings") && (init?.method ?? "GET") === "GET") return new Response(JSON.stringify(findings), { status: 200 });
+      if (url.endsWith("/findings/exclude-folder")) {
+        calls.push({ url, method: init?.method ?? "GET", body: JSON.parse(init?.body as string) });
+        return new Response(JSON.stringify({ ok: true, closed: 1 }), { status: 200 });
+      }
+      return base(input, init);
+    }));
+    render(<SocPage />);
+    await screen.findByTestId("host-h-pi");
+    fireEvent.click(screen.getByRole("tab", { name: /Quarantäne/ }));
+    const list = within(await screen.findByTestId("findings"));
+    const button = within(list.getByTestId("finding-text-single").closest("li")!).getByRole("button", { name: "Ordner ausnehmen" });
+    expect(within(list.getByTestId("finding-text-protected").closest("li")!).queryByRole("button", { name: "Ordner ausnehmen" })).toBeNull();
+    await act(async () => { fireEvent.click(button); });
+    expect(confirmDialog).toHaveBeenCalledTimes(answers.length);
+    expect(confirmDialog).toHaveBeenNthCalledWith(1, expect.stringContaining("1 offenen Fund"), { danger: true, confirmLabel: "Ordner ausnehmen" });
+    expect(confirmDialog).toHaveBeenNthCalledWith(1, expect.stringContaining("auf ALLEN Servern"), expect.anything());
+    if (answers.length === 2) {
+      expect(confirmDialog).toHaveBeenNthCalledWith(2, expect.stringContaining("Rechte des Ordners nur auf Raspberry Pi"), { danger: true, confirmLabel: "Ja, für alle Server" });
+    }
+    const requests = calls.filter((c) => c.url.endsWith("/findings/exclude-folder"));
+    expect(requests).toHaveLength(sent ? 1 : 0);
+    if (sent) expect(requests[0]).toEqual({
+      url: expect.any(String), method: "POST", body: { host_id: "h-pi", folder: "/usr/share/einzel", all_servers: true },
+    });
+  });
+
+  it("bietet bei 200 Funden in 150 Ordnern jede zulässige Ordneraktion an", async () => {
+    const findings = Array.from({ length: 200 }, (_, i) => ({
+      ...FINDINGS[0], id: `bulk-${i}`, path: `/usr/share/archive-${i % 150}/files/${i}.zip`,
+    }));
+    const base = mockFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input.toString().includes("/defender/findings") && (init?.method ?? "GET") === "GET") {
+        return new Response(JSON.stringify(findings), { status: 200 });
+      }
+      return base(input, init);
+    }));
+    confirmDialog.mockResolvedValue(false);
+    render(<SocPage />);
+    await screen.findByTestId("host-h-pi");
+    fireEvent.click(screen.getByRole("tab", { name: /Quarantäne/ }));
+    const list = within(await screen.findByTestId("findings"));
+    expect(list.getAllByRole("button", { name: "Ordner ausnehmen" })).toHaveLength(200);
+    expect(screen.queryByTestId("crowded-folder")).toBeNull();
+    const row = list.getByTestId("finding-text-bulk-149").closest("li")!;
+    await act(async () => { fireEvent.click(within(row).getByRole("button", { name: "Ordner ausnehmen" })); });
+    expect(confirmDialog).toHaveBeenCalledWith(expect.stringContaining("„/usr/share/archive-149/files“"), expect.anything());
+    expect(confirmDialog).toHaveBeenCalledWith(expect.stringContaining("mindestens 1 offenen Fund"), expect.anything());
+  });
+
   it("ein durch das Ausnehmen geschlossener Fund bietet an, den ganzen Ordner wieder zu beachten", async () => {
     const calls: Call[] = [];
     const closed = {
@@ -418,6 +483,7 @@ describe("Nodvard Shield Virenschutz", () => {
     fireEvent.click(screen.getByRole("tab", { name: /Quarantäne/ }));
     await screen.findByTestId("findings");
     expect(screen.queryByTestId("crowded-folder")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Ordner ausnehmen" })).toBeNull();
   });
 
   it("Systemordner und ihre Unterordner werden nicht zum Ausnehmen angeboten", async () => {

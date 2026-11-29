@@ -11,8 +11,7 @@ import { renderInShell } from "../../../_shared/frontend/src/testShell";
 vi.mock("../../../../frontend/src/lib/catalog", () => ({
   usePages: () => ({ data: [{ ext_id: "system", path: "/system", component: "SystemPage" }], isLoading: false }),
 }));
-// ExtensionPage lädt das Bundle per import(url); hier wird es durch die echte Seite aus den Quellen ersetzt.
-vi.mock("/api/v1/extensions/system/frontend/index.js?v=dev", async () => ({ SystemPage: (await import("./SystemPage")).SystemPage }));
+const bundle = async () => ({ SystemPage: (await import("./SystemPage")).SystemPage });
 
 function mockFetch() {
   return vi.fn(async (input: RequestInfo | URL) => {
@@ -51,7 +50,7 @@ afterEach(async () => {
 
 describe("Server-Zustand in der echten Kern-Shell", () => {
   it("Link, anderen Server wählen, derselbe Link erneut: wieder der Server aus dem Link", async () => {
-    renderInShell(LINKS);
+    renderInShell(LINKS, bundle);
     await screen.findByTestId("host-picker");
 
     click("System Raspberry Pi");
@@ -69,7 +68,7 @@ describe("Server-Zustand in der echten Kern-Shell", () => {
   });
 
   it("Zurück und Vor folgen", async () => {
-    renderInShell(LINKS);
+    renderInShell(LINKS, bundle);
     await screen.findByTestId("host-picker");
     click("System Raspberry Pi");
     await shows("Server-Zustand: Raspberry Pi");
@@ -88,7 +87,7 @@ describe("Server-Zustand in der echten Kern-Shell", () => {
     const fetchMock = mockFetch();
     vi.stubGlobal("fetch", fetchMock);
     const liveCalls = () => fetchMock.mock.calls.filter(([input]) => String(input).endsWith("/hosts/h-pi/live")).length;
-    renderInShell(LINKS);
+    renderInShell(LINKS, bundle);
     await screen.findByTestId("host-picker");
     click("System Raspberry Pi");
     await shows("Server-Zustand: Raspberry Pi");

@@ -43,8 +43,8 @@ def _widget(channel: str, permissions: list[str], widget_id: str = "w") -> Widge
     )
 
 
-def _handle(widgets: list[WidgetSpec], legacy: list[str] | None = None) -> WsHandle:
-    return WsHandle("shield", lambda: legacy or [], lambda: widgets)
+def _handle(widgets: list[WidgetSpec]) -> WsHandle:
+    return WsHandle("shield", lambda: widgets)
 
 
 @pytest.mark.asyncio
@@ -60,15 +60,15 @@ async def test_module_channel_needs_the_widget_permission(hub):
 
 
 @pytest.mark.asyncio
-async def test_module_channel_under_an_old_id_uses_the_same_rule(hub):
-    handle = _handle([_widget("ext.shield.defender", ["soc.read"])], legacy=["alt-modul"])
-    without = _listen(hub, "ext.alt-modul.defender", ["hosts.read"])
-    with_read = _listen(hub, "ext.alt-modul.defender", ["soc.read"])
+async def test_module_channel_under_an_old_id_gets_nothing(hub):
+    handle = _handle([_widget("ext.shield.defender", ["soc.read"])])
+    old = _listen(hub, "ext.alt-modul.defender", ["*"])
+    current = _listen(hub, "ext.shield.defender", ["soc.read"])
 
     await handle.broadcast("defender", {"scan": "s1"})
 
-    assert without.sent == []
-    assert len(with_read.sent) == 1
+    assert old.sent == []
+    assert len(current.sent) == 1
 
 
 @pytest.mark.asyncio

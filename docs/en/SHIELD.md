@@ -26,11 +26,18 @@ published CSAF security advisories. Those advisories do not fully cover unfixed 
 OVAL rules that cannot be evaluated from package inventory and ambiguous product variants are reported as
 check problems. Third party packages and unsupported distribution releases may fall outside the data sources.
 
-**External checks** ("Externe Prüfung") make short TCP connections from Deck to common ports and known
-services on the server. The first successful run establishes a baseline. Later runs warn about newly open
-ports. A failed run does not replace the last successful baseline. Checks run from the home network, from the
+**External checks** ("Externe Prüfung") make short TCP connections from Deck to common and known service ports
+on the server (at most 128 ports with four concurrent connections). The first successful run establishes a baseline. Later runs warn
+about newly open ports. A failed run does not replace the last successful baseline. Checks run from the home network, from the
 machine running Deck, not from the internet. Whether a port is reachable from the internet also depends on the
-router and its port forwarding and is not checked. This does not scan UDP or all 65,535 TCP ports.
+router and its port forwarding and is not checked. UDP is not scanned. Under **Advanced → Scan all TCP ports**,
+you can scan all 65,535 TCP ports, checking known service ports first, for at most 90 seconds with up to 128
+concurrent connections. This option is off by default: it creates many connections and may trigger firewall or
+intrusion prevention alerts. Changing service ports may repeatedly appear as newly reachable.
+If the time limit is reached, ports already found remain visible and the number of checked ports is reported.
+If the server responds on at least one port, the partial result is saved with a warning and comparisons only
+use ports that were actually checked. Unchecked ports retain their previous baseline.
+If the server does not respond at all or other subchecks fail, the previous baseline is retained.
 
 Known HTTPS services are checked for certificate expiry, issuer, hostname match, trust and weak TLS protocols.
 Warnings explain certificates expiring in less than 14 days, self-signed certificates and hostname mismatches.
@@ -47,6 +54,17 @@ The shared **CVE matching and external checks** schedule defaults to 06:30 every
 timezone. Change the time or disable scheduled runs in Shield settings. Checks use the same selected Linux
 servers with SSH credentials as antivirus checks. They do not change packages, firewall rules or certificates.
 Viewing requires `soc.read`; starting checks and changing the per-server switch requires `soc.manage`.
+
+## Automatic quarantine
+
+Automatic quarantine is off by default. When a scan or the real-time watcher finds malware, the finding stays open
+and you get a notification. Under **Quarantine** you move it with a button, release it or delete it. If you want
+findings locked away immediately, turn on **Move findings to quarantine automatically** in the Shield settings.
+This can be undone, but it can also hit a file a program still needs.
+
+If Shield has already done work (scans, findings, audits, intrusion protection or incidents), nothing changes: Deck
+explicitly stores the previous value "on" on the first start of the new version. Saved settings alone do not count,
+and where Shield has never checked anything, the new default "off" applies. A saved value is never overwritten.
 
 ## Nodvard AI: configure a provider
 

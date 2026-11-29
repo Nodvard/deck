@@ -122,6 +122,27 @@ def test_flat_metrics_skip_virtual_nics():
     assert values["swap_used_bytes"] == (2097148 - 609720) * 1024.0
 
 
+@pytest.mark.parametrize("virt", ["lxc", "lxc-libvirt"])
+def test_lxc_live_omits_node_measurements_and_metrics(virt):
+    text = PI_LIVE + f"\n@@fans\npwmfan|fan1|1800\n@@virt\n{virt}\n"
+    live = parse_live(text)
+    assert live["temperatures"] == []
+    assert live["fans"] == []
+    assert live["disks"] == []
+    assert live["throttled"] is None
+    assert live["cpu"]["total"] is None
+    assert live["cpu"]["load"] == []
+    assert live["cpu"]["cores"] == 2
+    assert all(c["percent"] is None and c["freq_mhz"] is None for c in live["cpu"]["per_core"])
+    assert live["processes"][0]["cpu_percent"] == 50.0
+    values = metrics_from_live(live)
+    assert not ({"temp_c", "cpu_percent", "cpu_iowait_percent", "load_1", "load_5", "load_15",
+                 "disk_read_bps", "disk_write_bps", "disk_busy_percent"} & values.keys())
+    assert values["net_in_bps"] == 1_000_000.0
+    assert values["root_total_bytes"] == 245000000 * 1024.0
+    assert values["mem_total_bytes"] == 3885880 * 1024.0
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="braucht eine echte POSIX-Shell (Git-Bash-sh scheitert an Windows-Pfaden)")
 def test_script_runs_on_a_real_linux_shell():
     """Das Skript selbst (nicht nur der Parser): laeuft ohne root und liefert alle

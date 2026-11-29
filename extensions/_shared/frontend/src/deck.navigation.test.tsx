@@ -24,7 +24,7 @@ function KitPage() {
 vi.mock("../../../../frontend/src/lib/catalog", () => ({
   usePages: () => ({ data: [{ ext_id: "demo", path: "/page", component: "KitPage" }], isLoading: false }),
 }));
-vi.mock("/api/v1/extensions/demo/frontend/index.js?v=dev", () => ({ KitPage }));
+const bundle = async () => ({ KitPage });
 
 const LINKS = { "Gleiche Adresse": "/ext/demo/page", "Reiter Guard": "/ext/demo/page?tab=guard" };
 const click = (name: string) => fireEvent.click(screen.getByRole("link", { name }));
@@ -43,7 +43,7 @@ afterEach(() => {
 describe("Navigation in der Erweiterungsseite: genau eine Reaktion", () => {
   it("jeder Link zählt einmal", async () => {
     installDeckGlobal(shell);
-    renderInShell(LINKS);
+    renderInShell(LINKS, bundle);
     await screen.findByTestId("visits");
     expect(renderedVisits).toBe(0);
 
@@ -60,7 +60,7 @@ describe("Navigation in der Erweiterungsseite: genau eine Reaktion", () => {
 
   it("die Seite folgt der Query (Reiter) und baut sich dabei einmal neu auf", async () => {
     installDeckGlobal(shell);
-    renderInShell(LINKS);
+    renderInShell(LINKS, bundle);
     await screen.findByTestId("tab");
     click("Reiter Guard");
     await waitFor(() => expect(screen.getByTestId("tab")).toHaveTextContent("guard"));

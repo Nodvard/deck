@@ -117,7 +117,7 @@ async def test_snapshot_uses_saved_data_and_finding_window(reports, ctx):
     await _seed(ctx)
     result = await reports.WeeklyReports(ctx).generate(now=NOW)
     row = result["hosts"][0]
-    assert row["updates"] == {"open": 9, "security": 3, "checked_at": NOW.timestamp() - 3600, "error": None}
+    assert row["updates"] == {"open": 9, "security": 3, "checked_at": NOW.timestamp() - 3600, "error": None, "reboot_required": None}
     assert row["scan"] == {"status": "infected", "infected": 1, "files_scanned": 50,
                            "started_at": NOW.timestamp() - 10800, "finished_at": NOW.timestamp() - 7200}
     assert row["fail2ban"] == {"status": "running", "banned": 4, "checked_at": NOW.timestamp() - 7200, "error": None}
@@ -141,6 +141,135 @@ async def test_unknown_metrics_remain_unknown(reports, ctx):
     assert result["host_count"] == 1
 
 
+@pytest.mark.parametrize("required", [True, False, None])
+async def test_report_keeps_saved_reboot_state(reports, ctx, required):
+    from nodvard_deck_ext_shield.models import BaselineRecord
+
+    data = {"count": 0, "checked_at": NOW.timestamp() - 60}
+    if required is not None:
+        data["reboot_required"] = required
+    async with ctx.db.session() as db:
+        db.add(BaselineRecord(id="pi:updates", host_id="pi", kind="updates", updated_at=NOW, data=data))
+    result = await reports.WeeklyReports(ctx).generate(now=NOW)
+    assert result["hosts"][0]["updates"]["reboot_required"] is required
+    assert reports.WeeklyReportOut.model_validate(result).hosts[0].updates.reboot_required is required
+    ctx.exec.run.assert_not_awaited()
+
+
+async def test_unsupported_package_manager_keeps_reboot_state_unknown(reports, ctx):
+    from nodvard_deck_ext_shield.models import BaselineRecord
+    from nodvard_deck_ext_shield.updates import parse_status
+
+    status = parse_status("@@pm\nnone\n@@reboot\nno\n@@end\n")
+    assert status.unsupported is True
+    data = {**status.as_dict(), "checked_at": NOW.timestamp(), "attempted_at": NOW.timestamp()}
+    async with ctx.db.session() as db:
+        db.add(BaselineRecord(id="pi:updates", host_id="pi", kind="updates", updated_at=NOW, data=data))
+    result = await reports.WeeklyReports(ctx).generate(now=NOW)
+    updates = result["hosts"][0]["updates"]
+    assert updates["reboot_required"] is None
+    assert updates["error"] == status.error
+    assert reports.WeeklyReportOut.model_validate(result).hosts[0].updates.reboot_required is None
+    ctx.exec.run.assert_not_awaited()
+
+
+@pytest.mark.parametrize("state", ["findings", "clean", "unreadable", "unknown", "failed", "incomplete", "missing"])
+async def test_report_keeps_saved_ssh_result(reports, ctx, state):
+    from nodvard_deck_ext_shield.guard import GUARD_INCOMPLETE, Guard
+    from nodvard_deck_ext_shield.intrusion import GuardSnapshot, check_sshd
+    from nodvard_deck_ext_shield.models import BaselineRecord
+
+    cfg, findings = check_sshd(["passwordauthentication yes", "permitrootlogin yes"])
+    snap = GuardSnapshot(sshd=cfg, ssh_findings=findings)
+    if state == "clean":
+        snap.sshd, snap.ssh_findings = check_sshd(["passwordauthentication no", "permitrootlogin no"])
+    elif state == "unreadable":
+        snap = GuardSnapshot(sshd_error="sshd: Permission denied")
+    elif state == "unknown":
+        snap = GuardSnapshot()
+    data = Guard(ctx, None)._view(snap, {}, {}, {})
+    if state == "failed":
+        data = {"error": "Nicht erreichbar"}
+    elif state == "incomplete":
+        data = {"error": GUARD_INCOMPLETE}
+    data["checked_at"] = NOW.timestamp() - 120
+    if state != "missing":
+        async with ctx.db.session() as db:
+            db.add(BaselineRecord(id="pi:guard", host_id="pi", kind="guard", updated_at=NOW, data=data))
+    result = await reports.WeeklyReports(ctx).generate(now=NOW)
+    ssh = result["hosts"][0]["ssh"]
+    if state == "missing":
+        assert ssh is None
+    else:
+        assert ssh == {"findings": data.get("ssh_findings"), "error": data.get("error") or data.get("ssh_error"),
+                       "checked_at": data["checked_at"]}
+        assert reports.WeeklyReportOut.model_validate(result).hosts[0].ssh.model_dump() == ssh
+    ctx.exec.run.assert_not_awaited()
+
+
+async def test_report_keeps_events_in_period_and_freezes_their_status(reports, ctx):
+    from nodvard_deck_ext_shield.models import SecurityEventRecord
+
+    async with ctx.db.session() as db:
+        for ident, host, created, acknowledged in [
+            ("old", "pi", NOW - timedelta(days=8), False),
+            ("start", "pi", NOW - timedelta(days=7), True),
+            ("new", "pi", NOW - timedelta(days=1), False),
+            ("end", "pi", NOW, False),
+            ("other", "other", NOW - timedelta(days=1), False),
+        ]:
+            db.add(SecurityEventRecord(id=ident, host_id=host, host_name=host, kind="file_changed", severity="warning",
+                                       title=f"Datei geändert: {ident}", detail={"path": "/etc/hosts"},
+                                       acknowledged=acknowledged, created_at=created))
+    service = reports.WeeklyReports(ctx)
+    result = await service.generate(now=NOW)
+    events = result["hosts"][0]["events"]
+    assert [e["id"] for e in events] == ["start", "new"]
+    assert events[0] == {"id": "start", "kind": "file_changed", "severity": "warning", "title": "Datei geändert: start",
+                         "acknowledged": True, "created_at": (NOW - timedelta(days=7)).timestamp()}
+    assert reports.WeeklyReportOut.model_validate(result).hosts[0].events[0].model_dump() == events[0]
+
+    async def get_report(ident):
+        return await service.get(ident, now=NOW)
+
+    app = FastAPI()
+    app.include_router(reports.build_router(SimpleNamespace(list=service.list, get=get_report)))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/reports/{result['id']}")
+    assert response.status_code == 200
+    assert response.json()["hosts"][0]["events"] == events
+    async with ctx.db.session() as db:
+        (await db.get(SecurityEventRecord, "new")).acknowledged = True
+    assert await service.get(result["id"], now=NOW) == result
+    assert await service.generate(now=NOW + timedelta(days=1)) == result
+    ctx.hosts.list.return_value = []
+    assert (await service.get(result["id"], now=NOW))["hosts"] == []
+    ctx.exec.run.assert_not_awaited()
+
+
+async def test_old_report_does_not_invent_ssh_events_or_reboot_state(reports, ctx):
+    result = await reports.WeeklyReports(ctx).generate(now=NOW)
+    row = result["hosts"][0]
+    row.pop("ssh", None)
+    row.pop("events", None)
+    row["updates"] = {"open": 0, "security": 0, "checked_at": NOW.timestamp(), "error": None}
+    host = reports.WeeklyReportOut.model_validate(result).hosts[0]
+    assert host.ssh is None and host.events is None and host.updates.reboot_required is None
+
+
+def test_merged_report_keeps_latest_ssh_and_all_events(reports):
+    base = {"host_id": "pi", "host_name": "Pi", "updates": None, "scan": None, "fail2ban": None, "lynis": None,
+            "findings": {"new": [], "resolved": []}, "certificates": None}
+    old = {**base, "ssh": {"checked_at": 1}, "events": [{"id": "old"}, {"id": "same", "acknowledged": False}]}
+    new = {**base, "ssh": {"checked_at": 2}, "events": [{"id": "new"}, {"id": "same", "acknowledged": True}]}
+    for target, source in [(new, old), (old, new)]:
+        merged = reports._merge_host_rows(target, source)
+        assert merged["ssh"] == new["ssh"]
+        assert {e["id"] for e in merged["events"]} == {"old", "new", "same"}
+    assert reports._merge_host_rows(base, new)["events"] == new["events"]
+    assert reports._merge_host_rows(new, base)["ssh"] == new["ssh"]
+
+
 async def test_unreadable_metrics_do_not_become_zero(reports, ctx):
     from nodvard_deck_ext_shield.models import BaselineRecord
 
@@ -157,16 +286,18 @@ async def test_unreadable_metrics_do_not_become_zero(reports, ctx):
     assert result["summary"]["unknown_update_hosts"] == 1
 
 
-async def test_failed_update_check_keeps_last_good_stand_and_error(reports, ctx):
+@pytest.mark.parametrize("required", [True, False, None])
+async def test_failed_update_check_keeps_last_good_stand_and_error(reports, ctx, required):
     from nodvard_deck_ext_shield.models import BaselineRecord
 
     async with ctx.db.session() as db:
         db.add(BaselineRecord(id="pi:updates", host_id="pi", kind="updates", updated_at=NOW,
                               data={"count": 9, "security_count": 3, "checked_at": NOW.timestamp() - 86400,
-                                    "error": "Nicht erreichbar", "attempted_at": NOW.timestamp()}))
+                                    "error": "Nicht erreichbar", "attempted_at": NOW.timestamp(),
+                                    "reboot_required": required}))
     result = await reports.WeeklyReports(ctx).generate(now=NOW)
     assert result["hosts"][0]["updates"] == {"open": 9, "security": 3, "checked_at": NOW.timestamp() - 86400,
-                                             "error": "Nicht erreichbar"}
+                                             "error": "Nicht erreichbar", "reboot_required": required}
     assert result["summary"]["unknown_update_hosts"] == 0
 
 

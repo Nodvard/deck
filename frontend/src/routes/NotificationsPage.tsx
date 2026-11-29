@@ -3,13 +3,13 @@
  * Shield), die sonst nur in der Datenbank stünden. Neue Meldungen kommen live über den WS-Kanal `notifications`
  * (services/notifications.py publiziert dort).
  */
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 
 import { LoadError } from "../components/LoadError";
-import { ApiError, api } from "../lib/api";
+import { ApiError, api, apiErrorFromResponse, apiFetchResponse } from "../lib/api";
 import { internalPath } from "../lib/apps";
 import { useExtensionLabel } from "../lib/extensionNames";
 import { useWsSubscription } from "../lib/ws";
@@ -43,8 +43,7 @@ export const UNREAD_QUERY_KEY = ["notifications", "unread-count"];
 const LIST_LIMIT = 200;
 
 /**
- * Die Rückfrage vor „Alle gelesenen löschen“. Kennt die Seite nicht alle gelesenen (die
- * Liste ist am Limit), sagt sie das.
+ * Die Rückfrage vor „Alle gelesenen löschen“ weist auf nicht geladene Meldungen hin.
  */
 export function deleteReadQuestion(readShown: number, listIsComplete: boolean): string {
   const tail = "Das lässt sich nicht rückgängig machen.";
@@ -140,12 +139,40 @@ export function NotificationsPage() {
   const canWrite = useAuthStore((s) => s.hasPermission)("notifications.write");
   const [onlyUnread, setOnlyUnread] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const { data, error, isLoading, refetch } = useQuery({
+  const unreadTotal = useUnreadNotifications(true);
+  const { data, error, isLoading, refetch, hasNextPage, fetchNextPage, isFetching, isFetchNextPageError, isPlaceholderData } = useInfiniteQuery({
     queryKey: ["notifications", "list", onlyUnread],
-    queryFn: () => api.get<NotificationOut[]>(`/notifications?limit=${LIST_LIMIT}${onlyUnread ? "&unread=true" : ""}`),
+    initialPageParam: null as { ts: string; id: string } | null,
+    queryFn: async ({ pageParam, signal }) => {
+      const response = await apiFetchResponse(
+        `/notifications?limit=${LIST_LIMIT}${pageParam ? `&before_ts=${encodeURIComponent(pageParam.ts)}&before_id=${encodeURIComponent(pageParam.id)}` : ""}${onlyUnread ? "&unread=true" : ""}`, { signal },
+      );
+      if (!response.ok) throw await apiErrorFromResponse(response);
+      const rows = await response.json() as NotificationOut[];
+      const totalHeader = response.headers.get("X-Total-Count");
+      const total = totalHeader !== null && /^\d+$/.test(totalHeader) ? Number(totalHeader) : null;
+      const hasMore = response.headers.get("X-Has-More");
+      return { rows, total, hasMore: hasMore === null ? rows.length === LIST_LIMIT : hasMore === "true" };
+    },
+    getNextPageParam: (page) => {
+      const last = page.rows.at(-1);
+      return page.hasMore && last ? { ts: last.ts, id: last.id } : undefined;
+    },
     // Beim Umschalten des Filters die alte Liste stehen lassen, bis die neue da ist.
     placeholderData: (previous) => previous,
   });
+  const notifications = [...new Map(data?.pages.flatMap((page) => page.rows).map((n) => [n.id, n])).values()];
+  const total = data?.pages.at(-1)?.total;
+  const listIsComplete = data !== undefined && !data.pages.at(-1)?.hasMore;
+
+  async function loadMore() {
+    if (isFetching || isPlaceholderData) return;
+    // Vor dem nächsten Cursor auch fremde Änderungen auf den geladenen Seiten abgleichen.
+    const refreshed = await refetch({ cancelRefetch: false });
+    if (!refreshed.isError && refreshed.data?.pages.at(-1)?.hasMore) {
+      await fetchNextPage({ cancelRefetch: false });
+    }
+  }
 
   // Alles unter ["notifications"] neu laden: die Liste und den Zähler der ungelesenen (Glocke, Menü).
   const refresh = () => void queryClient.invalidateQueries({ queryKey: ["notifications"] });
@@ -167,10 +194,10 @@ export function NotificationsPage() {
       if (!(err instanceof ApiError && err.status === 404)) throw err;
     }));
 
-  const unread = (data ?? []).filter((n) => !n.read_at).length;
-  const readShown = (data ?? []).length - unread;
+  const unread = notifications.filter((n) => !n.read_at).length;
+  const readShown = notifications.length - unread;
   const deleteRead = async () => {
-    const ok = await confirmDialog(deleteReadQuestion(readShown, (data ?? []).length < LIST_LIMIT), {
+    const ok = await confirmDialog(deleteReadQuestion(readShown, listIsComplete && !onlyUnread), {
       title: "Gelesene Meldungen löschen?", danger: true, confirmLabel: "Löschen",
     });
     if (ok) await run(() => api.post("/notifications/delete-read"));
@@ -197,18 +224,38 @@ export function NotificationsPage() {
       </div>
       {actionError && <p role="alert" className="mb-3 text-sm text-red-400">{actionError}</p>}
       {isLoading && <p className="text-sm opacity-60">Lade …</p>}
-      {error && <LoadError what="Die Liste der Meldungen" error={error} onRetry={() => void refetch()} />}
+      {error && <LoadError what="Die Liste der Meldungen" error={error} onRetry={() => void (isFetchNextPageError ? loadMore() : refetch())} />}
       {/* Nach einem Ladefehler ist eine leere (oder vom anderen Filter stehengebliebene) Liste keine Auskunft. */}
-      {!error && data && data.length === 0 && (
+      {!error && data && notifications.length === 0 && !(onlyUnread && unreadTotal > 0) && (
         <p className="text-sm opacity-60">
           {onlyUnread ? "Keine ungelesenen Meldungen." : "Noch keine Meldungen – hier landen z. B. Lageberichte und Warnungen der Module."}
         </p>
       )}
+      {!error && data && notifications.length === 0 && onlyUnread && unreadTotal > 0 && (
+        <p role="status" className="text-sm text-amber-300">
+          {unreadTotal} ungelesene Meldungen sind gemeldet, konnten aber nicht geladen werden. Bitte versuch es noch einmal.
+        </p>
+      )}
+      {data && notifications.length > 0 && (
+        <p role="status" className="mb-3 text-sm opacity-60">
+          {total != null ? `${notifications.length} von ${total} Meldungen geladen.` : `${notifications.length} Meldungen geladen.`}
+          {hasNextPage ? " Weitere Meldungen sind vorhanden." : ""}
+        </p>
+      )}
       <ul className="flex flex-col gap-2">
-        {(data ?? []).map((n) => (
+        {notifications.map((n) => (
           <NotificationItem key={n.id} n={n} canWrite={canWrite} onRead={(id) => void markRead(id)} onDelete={(id) => void deleteOne(id)} />
         ))}
       </ul>
+      {hasNextPage && (
+        <button
+          type="button" disabled={isFetching || isPlaceholderData}
+          onClick={() => void loadMore()}
+          className="mt-3 rounded bg-white/10 px-3 py-2 text-sm hover:bg-white/20 disabled:opacity-50"
+        >
+          Weitere Meldungen laden
+        </button>
+      )}
     </div>
   );
 }

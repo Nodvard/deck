@@ -514,6 +514,38 @@ async def test_missing_part_of_the_path_is_still_created(local_ssh_server, db_se
     assert (root / "upload" / "neu.txt").read_bytes() == b"neu"
 
 
+@pytest.mark.asyncio
+async def test_mkdir_rejects_a_target_in_a_foreign_folder(
+    local_ssh_server, db_session, tmp_path, test_settings, monkeypatch
+):
+    source = await _source(db_session, test_settings, local_ssh_server, tmp_path)
+    root = local_ssh_server[4]
+    (root / "upload").mkdir()
+    _owners(monkeypatch, root, {root / "upload": FOREIGN})
+
+    with pytest.raises(Exception, match="während der Änderung"):
+        await source.mkdir(PurePosixPath("/upload/neu"))
+
+    assert not (root / "upload" / "neu").exists()
+
+
+@pytest.mark.asyncio
+async def test_rename_rejects_a_target_in_a_foreign_folder(
+    local_ssh_server, db_session, tmp_path, test_settings, monkeypatch
+):
+    source = await _source(db_session, test_settings, local_ssh_server, tmp_path)
+    root = local_ssh_server[4]
+    (root / "quelle.txt").write_bytes(b"inhalt")
+    (root / "upload").mkdir()
+    _owners(monkeypatch, root, {root / "upload": FOREIGN})
+
+    with pytest.raises(Exception, match="während der Änderung"):
+        await source.rename(PurePosixPath("/quelle.txt"), PurePosixPath("/upload/ziel.txt"))
+
+    assert (root / "quelle.txt").read_bytes() == b"inhalt"
+    assert not (root / "upload" / "ziel.txt").exists()
+
+
 def _swap_folder_after_check(monkeypatch, folder: Path, target: str) -> None:
     """Tauscht `folder` gleich nach der Prüfung gegen eine Verknüpfung auf `target`, wie ein fremdes Konto im Wettlauf."""
     import nodvard_deck_ext_terminal as terminal

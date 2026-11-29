@@ -101,7 +101,7 @@ describe("Nodvard Shield: Signaturen und Härtung", () => {
     stubFetch([]);
     render(<SocPage />);
     const row = await screen.findByTestId("host-h-pi");
-    expect(row).toHaveClass("flex-col", "sm:table-row");
+    expect(row).toHaveClass("flex-col", "min-[900px]:table-row");
     const labels = within(row).getAllByRole("cell").map((c) => c.getAttribute("data-label"));
     expect(labels).toEqual([null, "Virenschutz", "Letzter Scan", "Härtung", null]);
     expect(within(row).getByRole("button", { name: "Audit" })).toBeInTheDocument();

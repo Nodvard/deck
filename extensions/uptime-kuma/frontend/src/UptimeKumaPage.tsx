@@ -13,7 +13,7 @@ const SETTINGS_PATH = "/settings/extensions/uptime-kuma";
 const CERT_WARN_DAYS = 14;
 const SEARCH_FROM = 8;
 
-export type MonitorStatus = "up" | "down" | "pending" | "maintenance" | "unknown";
+export type MonitorStatus = "up" | "down" | "pending" | "maintenance" | "paused" | "unknown";
 export type ConnectionState = "ok" | "not_configured" | "auth_failed" | "unreachable" | "error";
 
 export interface Summary {
@@ -22,6 +22,7 @@ export interface Summary {
   down: number;
   pending: number;
   maintenance: number;
+  paused?: number;
 }
 
 export interface Monitor {
@@ -62,6 +63,7 @@ const STATUS: Record<MonitorStatus, { label: string; tone: Tone }> = {
   down: { label: "ausgefallen", tone: "bad" },
   pending: { label: "ausstehend", tone: "warn" },
   maintenance: { label: "Wartung", tone: "info" },
+  paused: { label: "pausiert", tone: "neutral" },
   unknown: { label: "unbekannt", tone: "neutral" },
 };
 
@@ -214,11 +216,12 @@ function ConnectionCard({ connection, onRetry }: { connection: Connection; onRet
           </div>
         )}
         {s && (
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
             <Stat label="Laufen" value={s.up} tone={s.total > 0 && s.up === s.total ? "good" : undefined} />
             <Stat label="Ausgefallen" value={s.down} tone={s.down > 0 ? "bad" : undefined} />
             <Stat label="Ausstehend" value={s.pending} tone={s.pending > 0 ? "warn" : undefined} />
             <Stat label="In Wartung" value={s.maintenance} />
+            <Stat label="Pausiert" value={s.paused ?? 0} />
           </div>
         )}
         {connection.monitors.length > 0 && <MonitorList monitors={connection.monitors} />}

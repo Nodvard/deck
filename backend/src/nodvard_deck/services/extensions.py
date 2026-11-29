@@ -171,6 +171,9 @@ async def auto_enable_for(
     return enabled
 
 
+BROKEN_MANIFEST = "Die Beschreibungsdatei (extension.toml) dieser Erweiterung ist ungültig und wird nicht gelesen."
+
+
 def _stored_manifest(manifest: ExtensionManifest) -> dict:
     # Leere `legacy_ids`- und `adopts`-Listen, ein fehlendes `root_helper` und die Vorgaben von `calls_any_version` und
     # `sudo_fallback` bleiben weg, damit die Zeilen der übrigen Module unverändert bleiben.
@@ -495,7 +498,7 @@ async def discover_and_sync(session: AsyncSession, settings: Settings) -> dict[s
     Kennung gilt weiter."""
     found = _without_twins(discover_all(settings.extensions_dir))
     resolution = resolve_legacy(found, await _takeovers_awaiting_consent(session, found))
-    refused_all = [*resolution.refused, *(d for d in found if d.refused)]
+    refused_all = [*resolution.refused, *(d for d in found if not d.ok and d not in resolution.refused)]
     for refused in refused_all:
         log.warning("Erweiterung '%s' wird nicht geladen: %s", refused.id, refused.error)
     by_id: dict[str, DiscoveredExtension] = {}
@@ -537,8 +540,21 @@ async def discover_and_sync(session: AsyncSession, settings: Settings) -> dict[s
     runtime.discovered = by_id
     runtime.legacy_owner = resolution.owner
     runtime.store_ids = store_ids
-    runtime.refused = {d.id: d.error or "" for d in refused_all}
+    runtime.refused = {d.id: (d.error or "") if d.refused or d in resolution.refused else BROKEN_MANIFEST for d in refused_all}
     runtime.refused_old = resolution.refused_old
+    # Lesbare Kennungen aus defekten Manifesten ordnen nur Fehler zu, nie Daten oder Rechte.
+    for d in found:
+        if d.ok:
+            continue
+        for name in d.error_ids:
+            if name not in by_id and name not in runtime.legacy_owner:
+                runtime.refused.setdefault(name, BROKEN_MANIFEST)
+    if runtime.refused:
+        # Bei unlesbarem TOML kennt der gespeicherte Stand die neue Kennung eventuell noch.
+        for record in (await session.execute(select(ExtensionRecord))).scalars():
+            stored_id = _stored_id(record)
+            if record.id != stored_id and (reason := runtime.refused.get(stored_id)):
+                runtime.refused_old.setdefault(record.id, reason)
     originals = {d.id: d for d in found if d.ok}
     runtime.awaiting_consent = {pair: originals[pair[0]] for pair in resolution.awaiting_consent}
     runtime.takeovers_allowed = {}
@@ -643,11 +659,14 @@ async def _enable_extension(
             # Ausdrücklich eingeschaltet, aber nicht da: nichts schreiben, auch `state` bleibt.
             if refused:
                 raise ExtensionLoadError(f"Extension '{ext_id}' wird nicht geladen: {refused}")
+            if record.source == "bundled":
+                raise ExtensionLoadError(
+                    f"Extension '{ext_id}' wurde nicht gefunden: Sie ist in dieser Installation nicht vorhanden."
+                )
             raise ExtensionLoadError(
                 f"Extension '{ext_id}' wurde nicht gefunden (Ordner oder Paket fehlt, oder das Manifest ist ungültig)."
             )
-        # Beim Start fehlt sie nur: `state` bleibt, damit ein Rückweg aufs alte Image die Entscheidung "eingeschaltet"
-        # nicht löscht; die API meldet solange "error" (siehe `ExtensionOut.from_model`).
+        # Beim Start bleibt `state` stehen, damit ein Rückweg die Entscheidung "eingeschaltet" wiederfindet.
         if refused and any(old == ext_id != new for new, old in runtime.awaiting_consent):
             record.last_error = refused  # nach der Erlaubnis lädt die neue, nicht diese
         elif refused:
@@ -656,6 +675,14 @@ async def _enable_extension(
                 f"Die Erweiterung wird nicht geladen: {refused} "
                 "Sie bleibt eingeschaltet und wird beim nächsten Start wieder geladen, sobald das behoben ist."
             )
+        elif record.source == "bundled":
+            log.info(
+                "Mitgelieferte Erweiterung '%s' ist in diesem Image nicht mehr vorhanden; ihre Daten bleiben erhalten.",
+                ext_id,
+            )
+            record.last_error = None
+            record.last_error_at = None
+            return
         else:
             log.warning(
                 "Erweiterung '%s' ist eingeschaltet, wurde beim Start aber nicht gefunden: sie bleibt "

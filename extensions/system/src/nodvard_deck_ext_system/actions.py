@@ -46,11 +46,17 @@ MAX_HOST_ID_LEN = 64
 DENY_SSH = (frozenset({"ssh", "sshd"}), ("sshd-", "ssh-"))
 DENY_SYSTEM = (frozenset({"dbus", "dbus-broker"}), ("systemd-", "dbus-"))
 DENY_NETWORK = (frozenset({"networking", "networkmanager", "dhcpcd", "wpa_supplicant"}), ())
+DENY_VIRTUALIZATION = (frozenset({"lxcfs", "pve-cluster", "pveproxy", "pvedaemon"}), ())
 # Dashboard-Dienste mit aktuellem oder älterem Namen bleiben gesperrt, weil ihr Neustart die Oberfläche abschaltet.
 # "nodvard" ist nur als ganzer Name gesperrt, damit andere Nodvard-Dienste neu startbar bleiben.
 DENY_DASHBOARD = (frozenset({"nodvard"}), ("lattice", "nodvard-deck"))
 # Server-Markierungen (Tags), die einen Server als Dashboard-Rechner kennzeichnen.
 DASHBOARD_HOST_TAGS = ("dashboard", "lattice", "nodvard-deck")
+# Vorgabe der Kennungsdatei einer Installation ohne Docker (gelesen aus `ctx.instance_file`) und ihr Dienst.
+INSTANCE_FILE = "/etc/nodvard-deck/instance"
+DECK_SERVICE = "nodvard-deck.service"
+_INSTANCE_RE = re.compile(r"[A-Za-z0-9_-]{16,128}")
+_SERVICE_RUNNING = "active|activating|deactivating|reloading|refreshing"
 # Ein Neustart von Docker oder containerd nimmt alle Container mit, auf dem Dashboard-Server also auch das Dashboard.
 DENY_ON_DASHBOARD_HOST = (frozenset({"docker", "containerd"}), ("docker-", "containerd-"))
 
@@ -63,6 +69,7 @@ def _matches(name: str, rule: tuple[frozenset[str], tuple[str, ...]]) -> bool:
 REFUSAL_SSH = "Der SSH-Dienst wird hier nicht neu gestartet – darüber erreicht das Dashboard den Server. Geht dabei etwas schief, ist er ausgesperrt."
 REFUSAL_SYSTEM = "Systemdienste (systemd-…, dbus) werden hier nicht neu gestartet – das kann den ganzen Server lahmlegen."
 REFUSAL_NETWORK = "Netzwerkdienste werden hier nicht neu gestartet – die Verbindung zum Server könnte abreißen."
+REFUSAL_VIRTUALIZATION = "Dieser Dienst gehört zur Virtualisierung oder Verwaltung des Servers und wird hier nicht neu gestartet."
 REFUSAL_DASHBOARD = "Das Dashboard startet sich nicht selbst neu – dabei würde diese Seite mitten in der Aktion wegbrechen."
 REFUSAL_DASHBOARD_HOST = "Auf diesem Server läuft das Dashboard selbst. Ein Neustart von Docker würde auch das Dashboard beenden."
 REFUSAL_UNKNOWN_HOST = (
@@ -96,7 +103,10 @@ def validate_unit(value: Any) -> str:
 def deny_reason(unit: str, *, dashboard_host: bool | None) -> str | None:
     """Grund, warum `unit` nicht neu gestartet wird, sonst `None`; bei `dashboard_host=None` bleibt Docker gesperrt."""
     name = _base_name(unit)
-    for rule, text in ((DENY_SSH, REFUSAL_SSH), (DENY_SYSTEM, REFUSAL_SYSTEM), (DENY_NETWORK, REFUSAL_NETWORK), (DENY_DASHBOARD, REFUSAL_DASHBOARD)):
+    for rule, text in (
+        (DENY_SSH, REFUSAL_SSH), (DENY_SYSTEM, REFUSAL_SYSTEM), (DENY_NETWORK, REFUSAL_NETWORK),
+        (DENY_VIRTUALIZATION, REFUSAL_VIRTUALIZATION), (DENY_DASHBOARD, REFUSAL_DASHBOARD),
+    ):
         if _matches(name, rule):
             return text
     if _matches(name, DENY_ON_DASHBOARD_HOST):
@@ -204,17 +214,53 @@ def restart_command(unit: str) -> str:
     return f"systemctl restart -- {quoted}; echo \"@@rc=$?\"; systemctl is-active -- {quoted}"
 
 
-def own_container_probe(container_id: str) -> str:
-    """Läuft auf dem Server ein Container mit der Kennung des Dashboards? Antwort: `@@own`, `@@other` oder `@@unknown`."""
-    # Das Dashboard läuft als Docker-Container, dessen Hostname die kurze Container-ID ist. `@@other` gilt nur, wenn
-    # Docker antwortet und den Container nicht kennt; ohne Rechte, ohne erreichbaren Dienst oder ohne docker-Programm
-    # heißt es `@@unknown`, denn ein abgestürzter dockerd lässt die Container unter containerd weiterlaufen. Bewusst
-    # ohne `sudo`-Rückweg: Die Abfrage läuft mit den Rechten des Dashboard-Kontos und nimmt sich keine fremden dazu.
-    # Wer den Server sicher als Dashboard-Server erkennen lassen will, gibt ihm den Tag „dashboard“.
+def deck_instance_file(ctx: ExtensionContext) -> str:
+    """Pfad der Kennungsdatei aus den Einstellungen des Kerns; ein Kontext ohne den Wert (Tests) nimmt die Vorgabe."""
+    return str(getattr(ctx, "instance_file", None) or INSTANCE_FILE)
+
+
+def own_instance_id(instance_file: str) -> str | None:
+    """Kennung dieser Installation aus der Kennungsdatei, `None` ohne Datei (Image) oder bei unbrauchbarem Inhalt."""
+    try:
+        with open(instance_file, encoding="ascii") as fh:
+            line = fh.readline(256).strip()
+    except (OSError, UnicodeError):
+        return None
+    return line if _INSTANCE_RE.fullmatch(line) else None
+
+
+def hidden_by_parents(path: str) -> str:
+    """Shell-Text, der `d=1` setzt, wenn ein Ordner über `path` nicht durchsucht werden kann: Ob es die Datei gibt,
+    bleibt dann offen, und offen ist nie ein Nein."""
+    parents = [str(p) for p in reversed(pathlib.PurePosixPath(path).parents) if str(p).startswith("/")]
+    if not parents:
+        return ""
+    quoted = " ".join(shlex.quote(p) for p in parents)
+    return (f'for a in {quoted}; do if [ -L "$a" ] && [ ! -e "$a" ]; then d=1; '
+            'elif [ -d "$a" ] && [ ! -x "$a" ]; then d=1; fi; done; ')
+
+
+def own_container_probe(container_id: str, instance_id: str | None = None, instance_file: str = INSTANCE_FILE) -> str:
+    """Läuft das Dashboard auf dem Server? Antwort: `@@own`, `@@deck` (eine Deck-Installation, nicht sicher diese),
+    `@@other` oder `@@unknown`."""
+    # Im Image ist der Hostname des Dashboards die kurze Container-ID. `@@other` gilt nur, wenn Docker antwortet, den
+    # Container nicht kennt und weder Kennungsdatei, ein Ordner, der sie verdecken kann, noch laufender Dienst von Deck
+    # da sind; ohne Rechte, ohne erreichbaren Dienst oder ohne docker-Programm heißt es `@@unknown`, denn ein
+    # abgestürzter dockerd lässt die Container unter containerd weiterlaufen. Bewusst ohne `sudo`-Rückweg: Die Abfrage
+    # läuft mit den Rechten des Dashboard-Kontos und nimmt sich keine fremden dazu. Sicher erkannt wird ein Server mit
+    # dem Tag „dashboard“.
     quoted = shlex.quote(container_id)
     inspect = f"docker inspect --format '{{{{.Id}}}}' {quoted}"
     missing = "*'No such object'*|*'No such container'*|*'No such image, container'*"
-    return f'o=$({inspect} 2>&1) && echo @@own || case "$o" in {missing}) echo @@other;; *) echo @@unknown;; esac'
+    docker = f'o=$({inspect} 2>&1) && echo @@own || case "$o" in {missing}) echo @@other;; *) echo @@unknown;; esac'
+    path = shlex.quote(instance_file)
+    same = f'i=; {{ read -r i <{path}; }} 2>/dev/null; [ "$i" = {shlex.quote(instance_id)} ] && m=1; ' if instance_id else ""
+    return (
+        f"d=0; m=0; if [ -e {path} ] || [ -L {path} ]; then d=1; fi; {hidden_by_parents(instance_file)}{same}"
+        f'case "$(systemctl is-active {DECK_SERVICE} 2>/dev/null)" in {_SERVICE_RUNNING}) d=1;; esac; '
+        f'if [ "$m" = 1 ]; then echo @@own; elif [ "$d" = 1 ]; then {inspect} >/dev/null 2>&1 && echo @@own || echo @@deck; '
+        f"else {docker}; fi"
+    )
 
 
 async def is_dashboard_host(ctx: ExtensionContext, host: Host) -> bool | None:
@@ -227,7 +273,8 @@ async def is_dashboard_host(ctx: ExtensionContext, host: Host) -> bool | None:
     if not own or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", own):
         return None
     try:
-        result = await ctx.exec.run(host, own_container_probe(own), timeout_s=20)
+        path = deck_instance_file(ctx)
+        result = await ctx.exec.run(host, own_container_probe(own, own_instance_id(path), path), timeout_s=20)
     except Exception:  # noqa: BLE001 - nicht erreichbar heißt: unbekannt, nicht "nein"
         return None
     if "@@own" in result.stdout:

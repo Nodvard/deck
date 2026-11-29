@@ -41,7 +41,7 @@ For exceptions, contact the developer at **kontakt@nodvard.com** or on [Discord]
 - **One view of your homelab:** status, logs and actions for supported services in one place; additional services need a suitable extension.
 - **With or without Proxmox:** connect Linux servers via SSH; Deck does not install Docker or your applications for you.
 - **Access rights matter:** an SSH account is required, and some features need root rights or the practically equivalent `docker` group.
-- **You control changes:** actions can be approved and logged; enabled automation and the antivirus quarantine, enabled by default, can act without another click.
+- **You control changes:** actions can be approved and logged; enabled automation and a switched-on antivirus quarantine can act without another click.
 - **Security tools have limits:** scans, audits and warnings help you check; they cannot guarantee a secure server or detect every attack.
 - **Backups need a second location:** Deck can encrypt backups of its data; a backup in the same volume does not protect against that disk failing.
 - **Beta for personal operation:** Deck runs around the clock in a homelab, with no guaranteed availability or 24/7 support; data formats may change and some modules only read.
@@ -215,8 +215,8 @@ They are shell commands, not a Compose file; Portainer then reports "top-level o
 <summary><b>Raspberry Pi</b></summary>
 
 - A Raspberry Pi 4 or 5 with 4 GB RAM and a **64-bit system** (`uname -m` shows `aarch64`); the image is
-  available for `linux/arm64`. When idle, Nodvard Deck needs about 100 MB of memory; the image is just
-  under 400 MB. Docker with Docker Compose has to be installed.
+  available for `linux/arm64`. When idle, Nodvard Deck needs about 100 MB of
+  memory. Docker with Docker Compose has to be installed.
 - An SD card can die: do not keep backups only on the Pi
   ([section 6 of the guide](docs/en/FIRST-SETUP.md#6-back-up-the-dashboard-itself)); a USB SSD lasts
   longer than an SD card.
@@ -320,8 +320,9 @@ in `deploy/`. Build, deployment and backup/restore details: [deploy/README.md](d
 - **No Docker socket for the dashboard:** only the optional update helper gets it, in its own Compose file.
 - **Changes need your OK:** whatever changes something on your servers is started by you (risky steps ask first) or
   approved under "Actions" („Aktionen“), and it is logged. Without a click only what you explicitly allow runs: the
-  "Act autonomously" mode („Selbstständig handeln“), a standing approval or automatic updates. Of these, only the
-  antivirus quarantine is on out of the box: it moves findings right away (reversible, can be switched off).
+  "Act autonomously" mode („Selbstständig handeln“), a standing approval, automatic updates or the antivirus's
+  automatic quarantine. None of these is on out of the box; where Shield has already checked something, the
+  quarantine stays on after the update (reversible, can be switched off).
 
 ### Access required by each module
 

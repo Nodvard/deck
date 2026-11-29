@@ -35,7 +35,7 @@ from .api.errors import ErrorMiddleware, install_coded_error_handler, install_va
 from .api.edition import dock_route_allowed
 from .api.proxy_headers import ProxyHeadersMiddleware
 from .api.security_headers import SecurityHeadersMiddleware
-from .config import get_settings
+from .config import ENV_PREFIX, EXT_PLACE_MARKER, Settings, get_settings, legacy_env_blocking, legacy_env_refusal
 from .edition import of
 from .core import bootstate, trusted_proxies
 from .core.demo_seed import DemoBlockedError, seed_demo_data
@@ -50,6 +50,7 @@ from .core.scheduler import get_scheduler_service, register_core_jobs
 from .core.security import HashingBusy
 from .core.ssh import SshError
 from .db.session import get_engine, session_scope
+from .ext.context import OutboundLocalDenied
 from .services import update_helper
 from .services.auth import ensure_builtin_roles, prepare_setup_code, restore_code_limits
 from .services.extensions import discover_and_sync, load_enabled_from_registry
@@ -278,9 +279,33 @@ async def _restore_code_limits() -> None:
         _boot_logger.info("code_limits_restored entries=%d", restored)
 
 
+def _remember_ext_data_dir(settings: Settings) -> None:
+    try:
+        settings.remember_ext_data_dir()
+    except OSError as exc:
+        _boot_logger.warning("Der Ort der Moduldaten ließ sich nicht im Datenordner festhalten (%s).", type(exc).__name__)
+
+
+def _log_legacy_ext_data_dir(settings: Settings) -> None:
+    new = settings.ext_data_dir_moved_to()
+    if new is None:
+        return
+    old = settings.ext_data_dir.resolve()
+    marker = (settings.data_dir / EXT_PLACE_MARKER).resolve()
+    _boot_logger.warning(
+        "Die Daten der Module liegen noch am alten Ort %s und werden dort weiter benutzt. Ihr neuer Ort ist %s. "
+        "Zum Umziehen Deck anhalten, den Inhalt von %s nach %s verschieben, die Datei %s löschen und Deck neu starten. "
+        "Oder den alten Ort mit %sEXT_DATA_DIR=%s fest eintragen.",
+        old, new.resolve(), old, new.resolve(), marker, ENV_PREFIX, old,
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
+    blocked = legacy_env_blocking()
+    if blocked:
+        raise RuntimeError(legacy_env_refusal(blocked))
     settings.ensure_data_dir()
     lock = await _take_boot_lock(settings)
     app.state.boot_lock = lock
@@ -295,6 +320,8 @@ async def lifespan(app: FastAPI):
 async def _lifespan_body(app: FastAPI):
     settings = get_settings()
     install_access_log_filters()  # falls das Logging nach dem Import neu eingerichtet wurde
+    _remember_ext_data_dir(settings)
+    _log_legacy_ext_data_dir(settings)
     app.state.started_at = time.monotonic()
 
     # Wem `X-Forwarded-For`/`-Proto` geglaubt wird (api/proxy_headers.py), steht vor der ersten Anfrage fest.
@@ -429,6 +456,9 @@ def create_app() -> FastAPI:
     # „HTTP 500“ ankommen: Es bleibt ein Serverfehler (nicht die Schuld des Nutzers), aber mit lesbarem Grund.
     @app.exception_handler(ExtensionPermissionDenied)
     async def _extension_permission_denied(_request: Request, exc: ExtensionPermissionDenied) -> JSONResponse:
+        if isinstance(exc, OutboundLocalDenied):
+            # Eine gesperrte Zieladresse kommt aus der Eingabe des Nutzers; das Protokoll hat sie schon (gedrosselt).
+            return JSONResponse(status_code=500, content={"detail": str(exc)})
         logging.getLogger("nodvard_deck.ext").warning("Extension-Berechtigung fehlt: %s", exc)
         return JSONResponse(status_code=500, content={"detail": f"Einer Erweiterung fehlt eine Berechtigung: {exc}"})
 

@@ -225,7 +225,7 @@ folder during migration. On NAS shares without `chown` support, grant `1000:1000
   may write anyway. If the folder belongs to root, that is the whole machine, and then only the check right before
   each file protects you. So keep stacks in folders of a normal user, not under root.
 
-Please do **not** report security issues publicly; see [SECURITY.md](SECURITY.md).
+Please do **not** report security issues publicly; see [SECURITY.md](../../SECURITY.md).
 
 ## Updating Dock
 

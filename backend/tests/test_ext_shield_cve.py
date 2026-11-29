@@ -248,6 +248,94 @@ def test_ubuntu_bulk_json_release_source_version_and_fixed_boundary(cve):
     assert cve.match_ubuntu_osv(inventory(cve, "ubuntu", "24.04", "noble", "1.0-2ubuntu1"), body) == []
 
 
+def test_ubuntu_archive_is_indexed_once_for_multiple_servers(cve, monkeypatch):
+    body = archive(osv())
+    opened = 0
+    original = cve.tarfile.open
+
+    def counted_open(*args, **kwargs):
+        nonlocal opened
+        opened += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(cve.tarfile, "open", counted_open)
+    cve.match_ubuntu_osv(inventory(cve, "ubuntu", "24.04", "noble", "1.0-1ubuntu1"), body)
+    cve.match_ubuntu_osv(inventory(cve, "ubuntu", "24.04", "noble", "1.0-2ubuntu1"), body)
+    assert opened == 1
+
+
+def test_ubuntu_index_keeps_only_the_current_release(cve):
+    body = archive(*(osv(ecosystem) for ecosystem in (
+        "Ubuntu:18.04:LTS", "Ubuntu:20.04:LTS", "Ubuntu:22.04:LTS",
+        "Ubuntu:24.04", "Ubuntu:24.04:LTS", "Ubuntu:24.04:Pro",
+    )))
+    rows = cve.match_ubuntu_osv(inventory(cve, "ubuntu", "24.04", "noble"), body)
+    assert len(rows) == 2
+    assert [entry[2]["package"]["ecosystem"] for entry in cve._UBUNTU_INDEX[1]] == [
+        "Ubuntu:24.04", "Ubuntu:24.04:LTS",
+    ]
+
+
+def test_ubuntu_release_switch_replaces_the_index(cve):
+    older = osv("Ubuntu:22.04:LTS")
+    older["id"] = "UBUNTU-CVE-2026-1002"
+    body = archive(osv(), older)
+    for release, codename, identifier in (
+        ("24.04", "noble", "CVE-2026-1001"), ("22.04", "jammy", "CVE-2026-1002"),
+        ("24.04", "noble", "CVE-2026-1001"),
+    ):
+        rows = cve.match_ubuntu_osv(inventory(cve, "ubuntu", release, codename), body)
+        assert [row["cve"] for row in rows] == [identifier]
+        assert [entry[0] for entry in cve._UBUNTU_INDEX[1]] == [identifier]
+
+
+@pytest.mark.parametrize("change", ["release", "archive"])
+def test_ubuntu_discards_old_index_before_rebuilding(cve, monkeypatch, change):
+    body = archive(osv(), osv("Ubuntu:22.04:LTS"))
+    replacement = archive(osv()) if change == "archive" else body
+    cve.match_ubuntu_osv(inventory(cve, "ubuntu", "24.04", "noble"), body)
+    original = cve.tarfile.open
+    opened = 0
+
+    def checked_open(*args, **kwargs):
+        nonlocal opened
+        opened += 1
+        assert cve._UBUNTU_INDEX is None
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(cve.tarfile, "open", checked_open)
+    inv = inventory(cve, "ubuntu", "22.04" if change == "release" else "24.04", "noble")
+    assert len(cve.match_ubuntu_osv(inv, replacement)) == 1
+    assert opened == 1
+
+
+def test_ubuntu_failed_rebuild_leaves_no_cached_index(cve):
+    body = archive(osv())
+    inv = inventory(cve, "ubuntu", "24.04", "noble")
+    expected = cve.match_ubuntu_osv(inv, body)
+    with pytest.raises(cve.SourceError):
+        cve.match_ubuntu_osv(inv, b"not an archive")
+    assert cve._UBUNTU_INDEX is None
+    assert cve.match_ubuntu_osv(inv, body) == expected
+
+
+async def test_ubuntu_concurrent_servers_share_the_release_index(cve, monkeypatch):
+    body = archive(osv(), osv("Ubuntu:22.04:LTS"))
+    original = cve.tarfile.open
+    opened = 0
+
+    def counted_open(*args, **kwargs):
+        nonlocal opened
+        opened += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(cve.tarfile, "open", counted_open)
+    inv = inventory(cve, "ubuntu", "24.04", "noble")
+    results = await asyncio.gather(*(asyncio.to_thread(cve.match_ubuntu_osv, inv, body) for _ in range(8)))
+    assert all([row["cve"] for row in rows] == ["CVE-2026-1001"] for rows in results)
+    assert opened == 1
+
+
 def test_ubuntu_unfixed_and_reintroduced_ranges(cve):
     affected = {"ranges": [{"type": "ECOSYSTEM", "events": [
         {"introduced": "0"}, {"fixed": "1.0-2"}, {"introduced": "1.0-4"},

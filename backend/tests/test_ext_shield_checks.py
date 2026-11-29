@@ -95,6 +95,14 @@ async def test_overview_reads_saved_results_without_probes(checks, ctx, probes):
     ctx.exec.run.assert_not_awaited()
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_full_port_scan_is_opt_in(checks, ctx, probes, enabled):
+    if enabled:
+        ctx.values["external_scan_all_ports"] = True
+    await checks.ServerChecks(ctx, ctx.defender).run_host(ctx.host)
+    assert probes[1].await_args.kwargs == {"scan_all_ports": enabled}
+
+
 async def test_failed_probe_keeps_last_successful_port_baseline(checks, ctx, probes):
     service = checks.ServerChecks(ctx, ctx.defender)
     first = await service.run_host(ctx.host)
@@ -104,6 +112,43 @@ async def test_failed_probe_keeps_last_successful_port_baseline(checks, ctx, pro
     probes[1].return_value = {**first["external"], "open_ports": [22, 443, 8080], "new_ports": [8080]}
     await service.run_host(ctx.host)
     assert probes[1].await_args.args[2] == first["external"]
+
+
+@pytest.mark.parametrize("checked_ports", [
+    [22, 443], [[22, 22], [443, 443]], "all",
+    pytest.param(list(range(1, 65536)), id="legacy-full-list"),
+])
+async def test_partial_runs_preserve_unchecked_history(checks, ctx, monkeypatch, checked_ports):
+    monkeypatch.setattr(checks.cve, "check_host", AsyncMock(return_value=None))
+    ctx.values["external_scan_all_ports"] = True
+    ctx.capabilities = SimpleNamespace(query=AsyncMock(return_value=[]))
+    await checks.save_baseline(ctx, ctx.host.id, "external", {
+        "status": "ok", "address": "pi", "open_ports": [443], "checked_ports": checked_ports,
+    })
+    states = dict.fromkeys(range(1, 65536), "unchecked") | {22: "closed", 65000: "closed"}
+    scan = AsyncMock(return_value=states)
+    monkeypatch.setattr(checks.external, "_scan_ports", scan)
+    service = checks.ServerChecks(ctx, ctx.defender)
+    partial = await service.run_host(ctx.host)
+    assert partial["external"]["status"] == "warning"
+    saved = await checks.load_baseline(ctx, ctx.host.id, "external")
+    assert saved["open_ports"] == [443]
+    assert len(json.dumps(saved["checked_ports"])) < 100
+    scan.return_value = states | {443: "open", 65000: "open"}
+    restarted = checks.ServerChecks(ctx, ctx.defender)
+    result = await restarted.run_host(ctx.host)
+    assert result["external"]["new_ports"] == [65000]
+
+
+async def test_full_scan_storage_stays_compact_in_both_baselines(checks, ctx, monkeypatch):
+    monkeypatch.setattr(checks.cve, "check_host", AsyncMock(return_value=None))
+    monkeypatch.setattr(checks.external, "_scan_ports", AsyncMock(return_value=dict.fromkeys(range(1, 65536), "closed")))
+    ctx.capabilities = SimpleNamespace(query=AsyncMock(return_value=[]))
+    ctx.values["external_scan_all_ports"] = True
+    await checks.ServerChecks(ctx, ctx.defender).run_host(ctx.host)
+    for kind in ("external", "checks"):
+        stored = await checks.load_baseline(ctx, ctx.host.id, kind)
+        assert len(json.dumps(stored)) < 1000
 
 
 async def test_disabling_external_checks_survives_restart_and_keeps_history(checks, ctx, probes):
@@ -298,6 +343,9 @@ def test_check_settings_and_documented_contract(checks):
     properties = json.loads((EXT / "settings.schema.json").read_text(encoding="utf-8"))["properties"]
     assert properties["checks_enabled"]["default"] is True
     assert properties["external_checks_enabled"]["default"] is True
+    assert properties["external_scan_all_ports"]["default"] is False
+    assert properties["external_scan_all_ports"]["x-advanced"] is True
+    assert "Firewall" in properties["external_scan_all_ports"]["description"]
     assert properties["checks_cron"]["default"] == checks.DEFAULT_CRON
     assert properties["checks_cron"]["x-widget"] == "schedule"
     manifest = tomllib.loads((EXT / "extension.toml").read_text(encoding="utf-8"))["extension"]

@@ -18,7 +18,7 @@ function productText(text) {
 }
 
 // src/ContainersPage.tsx
-import { Fragment as Fragment11, useCallback as useCallback3, useEffect as useEffect17, useState as useState21 } from "react";
+import { Fragment as Fragment11, useCallback as useCallback3, useEffect as useEffect18, useState as useState23 } from "react";
 
 // ../../_shared/frontend/src/api.ts
 var SERVER_UNAVAILABLE_TEXT = "Server gerade nicht erreichbar, bitte gleich noch einmal versuchen.";
@@ -222,11 +222,11 @@ async function runAction(path, init = {}, options = {}) {
 }
 
 // ../../_shared/frontend/src/cardTable.ts
-var CARD_HEAD = "hidden sm:table-header-group";
-var CARD_BODY = "block sm:table-row-group sm:divide-y sm:divide-white/5";
-var CARD_ROW = "relative mb-3 flex flex-col rounded-lg border border-white/10 p-3 sm:static sm:mb-0 sm:table-row sm:rounded-none sm:border-0 sm:p-0";
-var CARD_CELL_PLAIN = "block empty:hidden sm:table-cell sm:empty:table-cell";
-var CARD_CELL = `${CARD_CELL_PLAIN} before:mb-0.5 before:block before:text-xs before:opacity-60 before:content-[attr(data-label)] sm:before:hidden`;
+var CARD_HEAD = "hidden min-[900px]:table-header-group";
+var CARD_BODY = "block min-[900px]:table-row-group min-[900px]:divide-y min-[900px]:divide-white/5";
+var CARD_ROW = "relative mb-3 flex flex-col rounded-lg border border-white/10 p-3 min-[900px]:static min-[900px]:mb-0 min-[900px]:table-row min-[900px]:rounded-none min-[900px]:border-0 min-[900px]:p-0";
+var CARD_CELL_PLAIN = "block empty:hidden min-[900px]:table-cell min-[900px]:empty:table-cell";
+var CARD_CELL = `${CARD_CELL_PLAIN} before:mb-0.5 before:block before:text-xs before:opacity-60 before:content-[attr(data-label)] min-[900px]:before:hidden`;
 
 // ../../_shared/frontend/src/format.ts
 function formatBytes(n, options = {}) {
@@ -595,6 +595,34 @@ function BulkProposeButton({
   ] });
 }
 
+// src/Events.tsx
+import { useEffect as useEffect6, useState as useState8 } from "react";
+
+// src/cardList.ts
+var CARD_LIST = "text-sm sm:divide-y sm:divide-white/5";
+var CARD_ITEM = "mb-3 rounded-lg border border-white/10 p-3 sm:mb-0 sm:rounded-none sm:border-0 sm:p-0 sm:py-2";
+
+// src/Resources.tsx
+import { useEffect as useEffect5, useState as useState7 } from "react";
+
+// src/format.ts
+function formatDockerBytes(bytes) {
+  if (bytes == null) return "?";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1e3 && unit < units.length - 1) {
+    value /= 1e3;
+    unit += 1;
+  }
+  value = Number(value.toPrecision(4));
+  if (value >= 1e3 && unit < units.length - 1) {
+    value /= 1e3;
+    unit += 1;
+  }
+  return `${value} ${units[unit]}`;
+}
+
 // src/hostAction.ts
 var FAILED = /* @__PURE__ */ new Set(["failed", "denied", "expired", "dismissed"]);
 async function hostAction(hostId, actionType, reason, signal, payload = {}) {
@@ -621,9 +649,752 @@ async function runHostAction(hostId, actionType, reason, signal, payload = {}) {
   return (await hostAction(hostId, actionType, reason, signal, payload)).text;
 }
 
+// src/ImagePull.tsx
+import { useState as useState4 } from "react";
+import { jsx as jsx5, jsxs as jsxs4 } from "react/jsx-runtime";
+var NAME = "[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*";
+var LABEL = "[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?";
+var DOMAIN = `${LABEL}(?:\\.${LABEL})*(?::[0-9]{1,5})?`;
+var IMAGE_RE = new RegExp(`^(?:${DOMAIN}/)?${NAME}(?:/${NAME})*(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@sha256:[a-f0-9]{64})?$`);
+var MAX_LENGTH = 255;
+function validImage(image) {
+  return image.length <= MAX_LENGTH && IMAGE_RE.test(image);
+}
+function withoutTag(image) {
+  if (image.includes("@")) return false;
+  return !(image.split("/").pop() ?? "").includes(":");
+}
+function ImagePull({ hostId, onDone }) {
+  const unmountSignal = useUnmountSignal();
+  const [open, setOpen] = useState4(false);
+  const [image, setImage] = useState4("");
+  const [busy, setBusy] = useState4(false);
+  const [error, setError] = useState4(null);
+  const valid = validImage(image);
+  async function pull() {
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await hostAction(hostId, "docker.image_pull", "Image \xFCber die Docker-Seite holen.", unmountSignal(), { image });
+      if (result.failed) {
+        setError(result.text);
+        return;
+      }
+      setOpen(false);
+      setImage("");
+      onDone(`Image holen: ${result.text}`, result.waiting ? result.actionId : void 0);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+  if (!open) return /* @__PURE__ */ jsx5("div", { className: "mb-2", children: /* @__PURE__ */ jsx5(Button, { small: true, onClick: () => setOpen(true), children: "Image holen" }) });
+  return /* @__PURE__ */ jsxs4("div", { className: "mb-3 flex max-w-xl flex-col gap-2 bg-black/20 p-2 text-xs panel", "data-testid": "image-pull", children: [
+    /* @__PURE__ */ jsxs4("label", { className: "flex flex-col gap-1", children: [
+      /* @__PURE__ */ jsx5("span", { children: "Name des Images mit Tag" }),
+      /* @__PURE__ */ jsx5(
+        "input",
+        {
+          "aria-label": "Name des Images",
+          value: image,
+          maxLength: MAX_LENGTH,
+          onChange: (e) => setImage(e.target.value.trim()),
+          placeholder: "zum Beispiel nginx:1.27 oder ghcr.io/besitzer/app:1.0",
+          className: "rounded border border-white/10 bg-black/25 px-2 py-1 outline-none focus:border-[var(--color-accent)]"
+        }
+      )
+    ] }),
+    image && !valid && /* @__PURE__ */ jsx5("p", { className: "text-amber-300", children: "So hei\xDFt kein Image. Erlaubt sind Kleinbuchstaben, Ziffern, \u201E.\u201C, \u201E_\u201C, \u201E-\u201C und \u201E/\u201C, davor auf Wunsch die Registry und dahinter \u201E:\u201C mit dem Tag, etwa ghcr.io/besitzer/app:1.0." }),
+    valid && withoutTag(image) && /* @__PURE__ */ jsx5("p", { className: "text-amber-300", children: "Ohne Tag holt Docker \u201Elatest\u201C, also den Stand, der gerade bei der Registry liegt. F\xFCr Stacks besser eine feste Version wie nginx:1.27." }),
+    /* @__PURE__ */ jsx5("p", { className: "opacity-70", children: "Private Images holt Docker mit der Anmeldung unter \u201ERegistries\u201C. Das Holen kann ein paar Minuten dauern und braucht Platz auf dem Server; die Seite darf dabei offen bleiben oder verlassen werden. Laufende Container \xE4ndern sich nicht." }),
+    error && /* @__PURE__ */ jsx5("p", { role: "alert", className: "text-red-400", children: error }),
+    /* @__PURE__ */ jsxs4("div", { className: "flex flex-wrap gap-1.5", children: [
+      /* @__PURE__ */ jsx5(Button, { small: true, variant: "primary", disabled: busy || !valid, onClick: () => void pull(), children: busy ? "\u2026" : "Holen" }),
+      /* @__PURE__ */ jsx5(Button, { small: true, disabled: busy, onClick: () => setOpen(false), children: "Abbrechen" })
+    ] })
+  ] });
+}
+
+// src/NetworkTools.tsx
+import { useState as useState5 } from "react";
+import { jsx as jsx6, jsxs as jsxs5 } from "react/jsx-runtime";
+var NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
+var RESERVED = /* @__PURE__ */ new Set(["bridge", "host", "none", "default"]);
+var FIXED_NETWORKS = /* @__PURE__ */ new Set(["host", "none", "ingress", "docker_gwbridge"]);
+var LINKABLE_DRIVERS = /* @__PURE__ */ new Set(["bridge", "macvlan", "ipvlan"]);
+function linkable(name, driver) {
+  return !FIXED_NETWORKS.has(name) && LINKABLE_DRIVERS.has(driver ?? "");
+}
+function NetworkCreate({ hostId, onDone }) {
+  const unmountSignal = useUnmountSignal();
+  const [open, setOpen] = useState5(false);
+  const [name, setName] = useState5("");
+  const [internal, setInternal] = useState5(false);
+  const [busy, setBusy] = useState5(false);
+  const [error, setError] = useState5(null);
+  const valid = NAME_RE.test(name) && !RESERVED.has(name);
+  async function create() {
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await hostAction(hostId, "docker.network_create", "Netz \xFCber die Docker-Seite anlegen.", unmountSignal(), { name, internal });
+      if (result.failed) {
+        setError(result.text);
+        return;
+      }
+      setOpen(false);
+      setName("");
+      setInternal(false);
+      onDone(`Netz anlegen: ${result.text}`, result.waiting ? result.actionId : void 0);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+  if (!open) return /* @__PURE__ */ jsx6("div", { className: "mb-2", children: /* @__PURE__ */ jsx6(Button, { small: true, onClick: () => setOpen(true), children: "Netz anlegen" }) });
+  return /* @__PURE__ */ jsxs5("div", { className: "mb-3 flex max-w-xl flex-col gap-2 bg-black/20 p-2 text-xs panel", "data-testid": "network-create", children: [
+    /* @__PURE__ */ jsxs5("label", { className: "flex flex-col gap-1", children: [
+      /* @__PURE__ */ jsx6("span", { children: "Name des Netzes" }),
+      /* @__PURE__ */ jsx6(
+        "input",
+        {
+          "aria-label": "Name des Netzes",
+          value: name,
+          maxLength: 63,
+          onChange: (e) => setName(e.target.value.trim()),
+          placeholder: "zum Beispiel intern",
+          className: "rounded border border-white/10 bg-black/25 px-2 py-1 outline-none focus:border-[var(--color-accent)]"
+        }
+      )
+    ] }),
+    name && !valid && /* @__PURE__ */ jsx6("p", { className: "text-amber-300", children: "Nur Buchstaben, Ziffern, \u201E_\u201C, \u201E.\u201C und \u201E-\u201C, am Anfang ein Buchstabe oder eine Ziffer, nicht bridge, host, none oder default." }),
+    /* @__PURE__ */ jsxs5("label", { className: "flex items-start gap-2", children: [
+      /* @__PURE__ */ jsx6("input", { type: "checkbox", checked: internal, onChange: (e) => setInternal(e.target.checked), className: "mt-0.5" }),
+      /* @__PURE__ */ jsx6("span", { children: "Nur intern: Container erreichen sich in diesem Netz gegenseitig, \xFCber dieses Netz aber weder das Internet noch das Heimnetz." })
+    ] }),
+    error && /* @__PURE__ */ jsx6("p", { role: "alert", className: "text-red-400", children: error }),
+    /* @__PURE__ */ jsxs5("div", { className: "flex flex-wrap gap-1.5", children: [
+      /* @__PURE__ */ jsx6(Button, { small: true, variant: "primary", disabled: busy || !valid, onClick: () => void create(), children: busy ? "\u2026" : "Anlegen" }),
+      /* @__PURE__ */ jsx6(Button, { small: true, disabled: busy, onClick: () => setOpen(false), children: "Abbrechen" })
+    ] })
+  ] });
+}
+function stackNote(container, connect) {
+  if (!container?.compose_project) return "";
+  return connect ? ` Er geh\xF6rt zum Stack \u201E${container.compose_project}\u201C: Erstellt Compose ihn neu, etwa nach einer \xC4nderung oder einem Update, ist die Verbindung wieder weg. Dauerhaft geh\xF6rt das Netz in die Compose-Datei.` : ` Er geh\xF6rt zum Stack \u201E${container.compose_project}\u201C: Erstellt Compose ihn neu, h\xE4ngt er wieder an den Netzen aus der Compose-Datei.`;
+}
+var CONTAINER_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/;
+function NetworkLinks({ hostId, network, title, usedBy, containers, networksOf, pending, actionSignal, onDone }) {
+  const [pick, setPick] = useState5("");
+  const [busy, setBusy] = useState5(null);
+  const known = new Map(containers.map((c) => [c.name, c]));
+  const free = containers.filter((c) => !usedBy.includes(c.name) && !c.self);
+  async function link(container, connect) {
+    const question = connect ? `\u201E${container}\u201C mit dem Netz \u201E${title}\u201C verbinden? Der Container kann danach die anderen Container in diesem Netz erreichen und sie ihn.` : `\u201E${container}\u201C vom Netz \u201E${title}\u201C trennen? Dienste, die ihn \xFCber dieses Netz erreichen, finden ihn danach nicht mehr.`;
+    const last = !connect && networksOf(container) === 1 ? " Es ist sein einziges Netz: Danach hat er kein Netz mehr, keine ver\xF6ffentlichten Ports und keinen Zugang ins Internet." : "";
+    const ok = await deck().confirmDialog(question + last + stackNote(known.get(container), connect), {
+      title: connect ? "Mit Netz verbinden" : "Vom Netz trennen",
+      danger: !connect,
+      confirmLabel: connect ? "Verbinden" : "Trennen"
+    });
+    if (!ok) return;
+    setBusy(container);
+    const key = `${container}:${connect ? "connect" : "disconnect"}`;
+    try {
+      const action = connect ? "docker.network_connect" : "docker.network_disconnect";
+      const reason = connect ? "Container \xFCber die Docker-Seite mit einem Netz verbinden." : "Container \xFCber die Docker-Seite von einem Netz trennen.";
+      const result = await hostAction(hostId, action, reason, actionSignal(), { network, container });
+      onDone(`${connect ? "Verbinden" : "Trennen"}: ${result.text}`, { waiting: result.waiting, failed: result.failed, key, actionId: result.actionId });
+      if (!result.failed) setPick("");
+    } catch (err) {
+      onDone(`Fehler: ${errorMessage(err)}`, { waiting: false, failed: true, key });
+    } finally {
+      setBusy(null);
+    }
+  }
+  return /* @__PURE__ */ jsxs5("div", { className: "mt-1 flex w-full flex-col gap-1.5 bg-black/20 p-2 text-xs panel", "data-testid": `network-links-${title}`, children: [
+    usedBy.length === 0 && /* @__PURE__ */ jsx6("p", { className: "opacity-70", children: "An diesem Netz h\xE4ngt noch kein Container." }),
+    usedBy.map((name) => {
+      const entry = known.get(name);
+      return /* @__PURE__ */ jsxs5("p", { className: "flex flex-wrap items-center gap-2", children: [
+        /* @__PURE__ */ jsxs5("span", { className: "min-w-0 flex-1 break-words", children: [
+          name,
+          entry?.compose_project ? ` (Stack ${entry.compose_project})` : "",
+          entry?.self ? productText(" \u2013 Nodvard Deck selbst, bleibt verbunden") : ""
+        ] }),
+        pending.has(`${name}:disconnect`) ? /* @__PURE__ */ jsx6("span", { className: "opacity-70", children: "wartet auf Freigabe" }) : !entry?.self && CONTAINER_RE.test(name) && /* @__PURE__ */ jsx6(Button, { small: true, disabled: busy !== null, onClick: () => void link(name, false), ariaLabel: `Trennen: ${name}`, children: busy === name ? "\u2026" : "Trennen" })
+      ] }, name);
+    }),
+    containers.length === 0 ? /* @__PURE__ */ jsx6("p", { className: "opacity-70", children: "Auf diesem Server gibt es keine Container." }) : free.length > 0 ? /* @__PURE__ */ jsxs5("div", { className: "flex flex-wrap items-center gap-2", children: [
+      /* @__PURE__ */ jsxs5(
+        "select",
+        {
+          "aria-label": `Container f\xFCr ${title}`,
+          value: pick,
+          onChange: (e) => setPick(e.target.value),
+          disabled: busy !== null,
+          className: "min-w-0 flex-1 rounded border border-white/10 bg-black/25 px-2 py-1 outline-none focus:border-[var(--color-accent)]",
+          children: [
+            /* @__PURE__ */ jsx6("option", { value: "", disabled: true, children: "Container w\xE4hlen \u2026" }),
+            free.map((c) => /* @__PURE__ */ jsxs5("option", { value: c.name, children: [
+              c.name,
+              c.compose_project ? ` (Stack ${c.compose_project})` : ""
+            ] }, c.name))
+          ]
+        }
+      ),
+      pick && pending.has(`${pick}:connect`) ? /* @__PURE__ */ jsx6("span", { className: "opacity-70", children: "wartet auf Freigabe" }) : /* @__PURE__ */ jsx6(Button, { small: true, disabled: busy !== null || !pick, onClick: () => void link(pick, true), children: busy === pick && pick ? "\u2026" : "Verbinden" })
+    ] }) : /* @__PURE__ */ jsx6("p", { className: "opacity-70", children: "Alle \xFCbrigen Container dieses Servers h\xE4ngen schon an diesem Netz." })
+  ] });
+}
+
+// src/operate.tsx
+import { jsx as jsx7, jsxs as jsxs6 } from "react/jsx-runtime";
+var OPERATE_CAN = "Nodvard Deck darf dort Container ansehen, ihre Logs lesen und sie starten, stoppen und neu starten, aber nicht mehr.";
+function operateUpgrade(fullTag) {
+  return `gib dem Server unter Einstellungen, Server & Zug\xE4nge die Markierung \u201E${fullTag}\u201C: Dann gilt er als voller Docker-Server, und die Einrichtung nimmt den Zugang in die Gruppe docker auf, die praktisch Root-Rechte gibt.`;
+}
+var OPERATE_NO_IMAGE_CHECK = "Auf Servern im Modus \u201ENur bedienen\u201C pr\xFCft Nodvard Deck nicht auf neue Images.";
+function OperateBadge({ hostId }) {
+  const fullTag = useSettingText("docker", "docker_host_tag", "docker");
+  return /* @__PURE__ */ jsx7(
+    "span",
+    {
+      className: "rounded bg-white/10 px-1.5 py-0.5 text-[11px] opacity-80",
+      "data-testid": `operate-${hostId}`,
+      title: `${productText(OPERATE_CAN)} F\xFCr alles andere ${operateUpgrade(fullTag)}`,
+      children: "Nur bedienen"
+    }
+  );
+}
+function OperateNote({ hostId, name }) {
+  const fullTag = useSettingText("docker", "docker_host_tag", "docker");
+  return /* @__PURE__ */ jsxs6("p", { className: "text-sm opacity-80", "data-testid": `operate-${hostId}`, children: [
+    "Auf ",
+    name,
+    " ist Docker im Modus \u201ENur bedienen\u201C eingerichtet: ",
+    productText(OPERATE_CAN),
+    " Stacks, Images, Volumes, Netze und Registries gibt es dort nicht. Daf\xFCr ",
+    operateUpgrade(fullTag)
+  ] });
+}
+
+// src/pendingActions.ts
+import { useEffect as useEffect4, useRef as useRef2, useState as useState6 } from "react";
+var OPEN = /* @__PURE__ */ new Set(["proposed", "approved", "executing"]);
+function usePendingActions(onSettled) {
+  const [pending, setPending] = useState6(/* @__PURE__ */ new Map());
+  const settled = useRef2(onSettled);
+  settled.current = onSettled;
+  useEffect4(() => {
+    const watched = [...pending].filter((entry) => Boolean(entry[1]));
+    if (watched.length === 0) return;
+    const controller = new AbortController();
+    let asking = false;
+    const timer = setInterval(() => {
+      if (asking || document.hidden) return;
+      asking = true;
+      void (async () => {
+        const done = /* @__PURE__ */ new Map();
+        for (const [key, id] of watched) {
+          try {
+            const res = await authedFetch(`/actions/${encodeURIComponent(id)}`, { signal: controller.signal });
+            const body = res.ok ? await res.json() : null;
+            if (res.status === 404 || body && !OPEN.has(body.status ?? "")) done.set(key, body);
+          } catch {
+          }
+        }
+        asking = false;
+        if (done.size === 0 || controller.signal.aborted) return;
+        setPending((map2) => {
+          const next = new Map(map2);
+          for (const key of done.keys()) next.delete(key);
+          return next;
+        });
+        settled.current(done);
+      })();
+    }, ACTION_POLL_INTERVAL_MS);
+    return () => {
+      controller.abort();
+      clearInterval(timer);
+    };
+  }, [pending]);
+  return {
+    keys: new Set(pending.keys()),
+    add: (key, actionId) => setPending((map2) => new Map(map2).set(key, actionId))
+  };
+}
+
+// src/Resources.tsx
+import { Fragment as Fragment3, jsx as jsx8, jsxs as jsxs7 } from "react/jsx-runtime";
+var RESOURCE_TABS = [
+  { kind: "images", label: "Images" },
+  { kind: "volumes", label: "Volumes" },
+  { kind: "networks", label: "Netze" }
+];
+var TEXT = {
+  images: {
+    what: "Die Liste der Images",
+    noun: "Images",
+    action: "docker.image_remove",
+    label: "Image l\xF6schen",
+    empty: "Auf diesem Server liegen keine Images.",
+    hint: "Gel\xF6scht werden kann nur ein Image, das kein Container nutzt, auch kein gestoppter.",
+    confirm: (title) => `Image \u201E${title}\u201C l\xF6schen? Braucht es sp\xE4ter ein Container, l\xE4dt Docker es neu herunter; ein selbst gebautes muss neu gebaut werden.`
+  },
+  volumes: {
+    what: "Die Liste der Volumes",
+    noun: "Volumes",
+    action: "docker.volume_remove",
+    label: "Volume l\xF6schen",
+    empty: "Auf diesem Server gibt es keine Volumes.",
+    hint: "Volumes enthalten die Daten deiner Container. Gel\xF6scht werden kann nur, was kein Container mehr nutzt.",
+    confirm: (title) => `Volume \u201E${title}\u201C l\xF6schen? Die Daten darin sind dann weg, das l\xE4sst sich nicht r\xFCckg\xE4ngig machen.`
+  },
+  networks: {
+    what: "Die Liste der Netze",
+    noun: "Netze",
+    action: "docker.network_remove",
+    label: "Netz l\xF6schen",
+    empty: "Auf diesem Server gibt es keine Netze.",
+    hint: "Die eingebauten Netze von Docker bleiben immer. Ein Netz, an dem noch ein Container h\xE4ngt, auch ein gestoppter, bleibt ebenfalls. Anlegen, Verbinden und Trennen gehen \xFCber die Freigabe.",
+    confirm: (title) => `Netz \u201E${title}\u201C l\xF6schen? Ein Compose-Projekt legt es beim n\xE4chsten Start wieder an.`
+  }
+};
+var size = (bytes) => bytes == null ? "Gr\xF6\xDFe unbekannt" : formatDockerBytes(bytes);
+var PRUNE_KEY = "aufr\xE4umen:images";
+var PRUNE_LABEL = "Ungenutzte Images aufr\xE4umen";
+function day(text) {
+  const [y, m, d] = text.slice(0, 10).split("-").map(Number);
+  return y && m && d ? `${d}.${m}.${y}` : text.slice(0, 10);
+}
+function imageRow(i) {
+  return {
+    key: i.id,
+    title: i.names.length ? i.names.join(", ") : `ohne Namen (${i.short_id})`,
+    muted: i.dangling,
+    facts: [size(i.size_bytes), ...i.created_at ? [`erstellt am ${day(i.created_at)}`] : []],
+    builtin: false,
+    usedBy: i.used_by,
+    inUse: i.in_use,
+    removable: i.removable,
+    payload: { image: i.id },
+    kept: !i.in_use && !i.removable ? keptImage(i) : void 0
+  };
+}
+function keptImage(i) {
+  if (i.rollback) {
+    return productText("Bleibt als R\xFCckweg f\xFCr Nodvard Deck: Ohne dieses Image gibt es nach einem misslungenen Update kein Zur\xFCck.");
+  }
+  if (i.names.length > 1) {
+    return `Hat mehrere Namen; Docker l\xF6scht es erst, wenn nur noch einer \xFCbrig ist. Einen Namen entfernst du im Terminal mit: docker rmi ${i.names[0]}`;
+  }
+  return `Docker nennt eine ungewohnte Kennung, deshalb gibt es hier keinen L\xF6schen-Knopf. L\xF6schen kannst du es im Terminal mit: docker rmi ${i.short_id}`;
+}
+function volumeRow(v) {
+  return {
+    key: v.name,
+    title: v.anonymous ? `anonym (${v.name.slice(0, 12)})` : v.name,
+    muted: v.anonymous,
+    facts: [size(v.size_bytes), ...v.compose_project ? [`Stack ${v.compose_project}`] : [], ...v.driver && v.driver !== "local" ? [v.driver] : []],
+    builtin: false,
+    usedBy: v.used_by,
+    inUse: v.in_use,
+    removable: v.removable,
+    payload: { volume: v.name }
+  };
+}
+function networkRow(n) {
+  const driver = n.driver === "null" ? "ohne Netz" : n.driver ?? "Treiber unbekannt";
+  return {
+    key: n.id,
+    title: n.name,
+    muted: n.builtin,
+    facts: [...driver !== n.name ? [driver] : [], ...n.compose_project ? [`Stack ${n.compose_project}`] : [], ...n.internal ? ["nur intern"] : []],
+    builtin: n.builtin,
+    usedBy: n.used_by,
+    inUse: n.in_use || n.builtin,
+    removable: n.removable,
+    payload: { network: n.id },
+    linkable: linkable(n.name, n.driver)
+  };
+}
+function usage(row) {
+  if (row.usedBy.length) return `benutzt von ${row.usedBy.join(", ")}`;
+  if (row.inUse) return row.builtin ? "" : "von einem Container benutzt";
+  return /* @__PURE__ */ jsxs7(Fragment3, { children: [
+    /* @__PURE__ */ jsx8("span", { className: "text-amber-300", children: "von keinem Container benutzt" }),
+    row.kept && /* @__PURE__ */ jsx8("span", { className: "block opacity-70", children: row.kept })
+  ] });
+}
+function toRows(kind, body) {
+  if (kind === "images") return (body.images ?? []).map(imageRow);
+  if (kind === "volumes") return (body.volumes ?? []).map(volumeRow);
+  return (body.networks ?? []).map(networkRow);
+}
+function ResourceList({ hostId, kind }) {
+  const unmountSignal = useUnmountSignal();
+  const [rows, setRows] = useState7(null);
+  const [error, setError] = useState7(null);
+  const [busy, setBusy] = useState7(null);
+  const [messages, setMessages] = useState7(/* @__PURE__ */ new Map());
+  const [reload, setReload] = useState7(0);
+  const [containers, setContainers] = useState7([]);
+  const [links, setLinks] = useState7(null);
+  const [totalSize, setTotalSize] = useState7(null);
+  const text = TEXT[kind];
+  function setMessage(key, message) {
+    setMessages((previous) => {
+      const next = new Map(previous);
+      if (message === null) next.delete(key);
+      else next.set(key, message);
+      return next;
+    });
+  }
+  const waiting = usePendingActions((completed) => {
+    for (const [key, action] of completed) {
+      const label = key === PRUNE_KEY ? PRUNE_LABEL : key.startsWith("anlegen:") ? "Netz anlegen" : key.startsWith("holen:") ? "Image holen" : text.label;
+      const outcome = action ? action.status === "succeeded" && action.result?.output || describeActionOutcome(action).text : "Aktion nicht mehr verf\xFCgbar.";
+      setMessage(key, `${label}: ${outcome}`);
+    }
+    setReload((n) => n + 1);
+  });
+  const linkWaiting = usePendingActions((completed) => {
+    for (const [key, action] of completed) {
+      const label = key.endsWith(":connect") ? "Verbinden" : "Trennen";
+      const outcome = action ? action.status === "succeeded" && action.result?.output || describeActionOutcome(action).text : "Aktion nicht mehr verf\xFCgbar.";
+      setMessage(key, `${label}: ${outcome}`);
+    }
+    setReload((n) => n + 1);
+  });
+  useEffect5(() => {
+    const controller = new AbortController();
+    setError(null);
+    fetchJson(`/ext/docker/hosts/${encodeURIComponent(hostId)}/${kind}`, { signal: controller.signal }).then((body) => {
+      if (controller.signal.aborted) return;
+      if (kind === "networks" && typeof body.error === "string" && body.error) setError(body.error);
+      else {
+        setRows(toRows(kind, body));
+        setContainers(body.containers ?? []);
+        setTotalSize(typeof body.total_size_bytes === "number" ? body.total_size_bytes : null);
+      }
+    }).catch((err) => {
+      if (!controller.signal.aborted) setError(errorMessage(err));
+    });
+    return () => controller.abort();
+  }, [hostId, kind, reload]);
+  async function remove(row) {
+    const ok = await deck().confirmDialog(text.confirm(row.title), { title: text.label, danger: true, confirmLabel: "L\xF6schen" });
+    if (!ok) return;
+    setBusy(row.key);
+    setMessage(row.key, null);
+    try {
+      const result = await hostAction(hostId, text.action, `${text.label} \xFCber die Docker-Seite.`, unmountSignal(), row.payload);
+      setMessage(row.key, `${text.label}: ${result.text}`);
+      if (result.waiting) waiting.add(row.key, result.actionId);
+      setReload((n) => n + 1);
+    } catch (err) {
+      setMessage(row.key, `Fehler: ${errorMessage(err)}`);
+    } finally {
+      setBusy(null);
+    }
+  }
+  async function pruneImages() {
+    setBusy(PRUNE_KEY);
+    try {
+      const ok = await deck().confirmDialog(
+        "Images ohne Namen l\xF6schen, die kein Container nutzt, auch kein gestoppter? Benannte Images bleiben erhalten. Selbst gebaute Images ohne Namen musst du bei Bedarf neu bauen.",
+        { title: PRUNE_LABEL, danger: true, confirmLabel: "Aufr\xE4umen" }
+      );
+      if (!ok) return;
+      setMessage(PRUNE_KEY, null);
+      const result = await hostAction(hostId, "docker.prune_images", "Ungenutzte Images \xFCber die Docker-Seite aufr\xE4umen.", unmountSignal());
+      setMessage(PRUNE_KEY, `${PRUNE_LABEL}: ${result.text}`);
+      if (result.waiting) waiting.add(PRUNE_KEY, result.actionId);
+      else setReload((n) => n + 1);
+    } catch (err) {
+      setMessage(PRUNE_KEY, `Fehler: ${errorMessage(err)}`);
+    } finally {
+      setBusy(null);
+    }
+  }
+  function started(message, waitingFor) {
+    const key = `${kind === "images" ? "holen" : "anlegen"}:${waitingFor ?? message}`;
+    setMessage(key, message);
+    if (waitingFor) waiting.add(key, waitingFor);
+    setReload((n) => n + 1);
+  }
+  const canRemove = deck().hasPermission("hosts.execute");
+  const buttons = (row) => canRemove && (kind === "networks" && row.linkable || row.removable);
+  return /* @__PURE__ */ jsxs7("div", { "data-testid": `resources-${kind}`, children: [
+    messages.size > 0 && /* @__PURE__ */ jsx8("p", { className: "mb-2 text-sm opacity-90", role: "status", children: [...messages.values()].join(" ") }),
+    error ? /* @__PURE__ */ jsx8(LoadError, { what: text.what, error, onRetry: () => setReload((n) => n + 1) }) : !rows ? /* @__PURE__ */ jsxs7("p", { className: "text-sm opacity-60", children: [
+      "Lade die ",
+      text.noun,
+      " \u2026 Das dauert ein paar Sekunden."
+    ] }) : /* @__PURE__ */ jsxs7(Fragment3, { children: [
+      /* @__PURE__ */ jsx8("p", { className: "mb-2 text-xs opacity-60", children: text.hint }),
+      kind === "images" && /* @__PURE__ */ jsxs7("div", { className: "mb-3 flex flex-wrap items-center gap-3", children: [
+        /* @__PURE__ */ jsxs7("div", { children: [
+          /* @__PURE__ */ jsx8("p", { className: "text-sm", children: totalSize === null ? "Plattenbelegung der Images unbekannt" : `Plattenbelegung der Images: ${formatDockerBytes(totalSize)}` }),
+          /* @__PURE__ */ jsx8("p", { className: "text-xs opacity-60", children: "Geteilte Schichten werden nur einmal gez\xE4hlt. Die Gr\xF6\xDFe eines einzelnen Images enth\xE4lt sie jeweils." })
+        ] }),
+        canRemove && /* @__PURE__ */ jsx8(Button, { small: true, variant: "danger", disabled: busy !== null || waiting.keys.has(PRUNE_KEY), onClick: () => void pruneImages(), children: PRUNE_LABEL })
+      ] }),
+      kind === "images" && canRemove && /* @__PURE__ */ jsx8(ImagePull, { hostId, onDone: started }),
+      kind === "networks" && canRemove && /* @__PURE__ */ jsx8(NetworkCreate, { hostId, onDone: started }),
+      rows.length === 0 && /* @__PURE__ */ jsx8("p", { className: "text-sm opacity-70", children: text.empty }),
+      /* @__PURE__ */ jsx8("ul", { className: CARD_LIST, children: rows.map((row) => /* @__PURE__ */ jsxs7(
+        "li",
+        {
+          className: `${CARD_ITEM} flex flex-col gap-1 sm:flex-row sm:flex-wrap sm:items-center sm:gap-x-3 sm:gap-y-1`,
+          "data-testid": `resource-${row.key}`,
+          children: [
+            /* @__PURE__ */ jsxs7("div", { className: "min-w-0 flex-1", children: [
+              /* @__PURE__ */ jsxs7("p", { className: `break-words ${row.muted ? "opacity-70" : ""}`, children: [
+                row.title,
+                " ",
+                row.builtin && /* @__PURE__ */ jsx8(Badge, { children: "eingebaut" })
+              ] }),
+              /* @__PURE__ */ jsx8("p", { className: "text-xs opacity-60", children: row.facts.join(" \xB7 ") })
+            ] }),
+            /* @__PURE__ */ jsx8("p", { className: "text-xs opacity-80 max-sm:empty:hidden md:w-64", children: usage(row) }),
+            /* @__PURE__ */ jsxs7("div", { className: `${buttons(row) ? "flex" : "hidden"} flex-wrap items-center gap-1.5 sm:contents`, "data-testid": `resource-buttons-${row.key}`, children: [
+              kind === "networks" && canRemove && row.linkable && /* @__PURE__ */ jsx8(Button, { small: true, pressed: links === row.key, onClick: () => setLinks(links === row.key ? null : row.key), ariaLabel: `Container verbinden: ${row.title}`, children: "Container verbinden" }),
+              canRemove && /* @__PURE__ */ jsxs7("div", { className: "empty:hidden sm:w-20 sm:shrink-0 sm:text-right sm:empty:block", children: [
+                row.removable && waiting.keys.has(row.key) && /* @__PURE__ */ jsx8("span", { className: "text-xs opacity-70", children: "wartet auf Freigabe" }),
+                row.removable && !waiting.keys.has(row.key) && /* @__PURE__ */ jsx8(Button, { small: true, variant: "danger", disabled: busy !== null, onClick: () => void remove(row), ariaLabel: `${text.label}: ${row.title}`, children: busy === row.key ? "\u2026" : "L\xF6schen" })
+              ] })
+            ] }),
+            kind === "networks" && links === row.key && /* @__PURE__ */ jsx8(
+              NetworkLinks,
+              {
+                hostId,
+                network: row.payload.network,
+                title: row.title,
+                usedBy: row.usedBy,
+                containers,
+                actionSignal: unmountSignal,
+                networksOf: (name) => rows.filter((r) => r.usedBy.includes(name)).length,
+                pending: new Set([...linkWaiting.keys].filter((k) => k.startsWith(`${row.key}:`)).map((k) => k.slice(row.key.length + 1))),
+                onDone: (m, outcome) => {
+                  setMessage(`${row.key}:${outcome.key}`, m);
+                  if (outcome.waiting) linkWaiting.add(`${row.key}:${outcome.key}`, outcome.actionId);
+                  if (!outcome.failed) setLinks(null);
+                  setReload((n) => n + 1);
+                }
+              }
+            )
+          ]
+        },
+        row.key
+      )) })
+    ] })
+  ] });
+}
+function ResourcesSection({ kind, hostId, onHost, empty }) {
+  return /* @__PURE__ */ jsx8(HostSection, { hostId, onHost, empty, children: (id) => /* @__PURE__ */ jsx8(ResourceList, { hostId: id, kind }, `${id}:${kind}`) });
+}
+function HostSection({ hostId, onHost, empty, children }) {
+  const [hosts, setHosts] = useState7(null);
+  const [error, setError] = useState7(null);
+  const [reload, setReload] = useState7(0);
+  useEffect5(() => {
+    const controller = new AbortController();
+    setError(null);
+    fetchJson("/ext/docker/hosts", { signal: controller.signal }).then((body) => {
+      if (!controller.signal.aborted) setHosts(body.hosts ?? []);
+    }).catch((err) => {
+      if (!controller.signal.aborted) setError(errorMessage(err));
+    });
+    return () => controller.abort();
+  }, [reload]);
+  if (error) return /* @__PURE__ */ jsx8(LoadError, { what: "Die Liste der Docker-Server", error, onRetry: () => setReload((n) => n + 1) });
+  if (!hosts) return /* @__PURE__ */ jsx8("p", { className: "text-sm opacity-60", children: "Lade die Docker-Server \u2026" });
+  const current = hosts.find((h) => h.id === hostId) ?? hosts[0];
+  if (!current) return /* @__PURE__ */ jsx8(Fragment3, { children: empty });
+  return /* @__PURE__ */ jsxs7("section", { children: [
+    hosts.length > 1 && /* @__PURE__ */ jsxs7("label", { className: "mb-3 flex items-center gap-2 text-sm", children: [
+      "Server",
+      /* @__PURE__ */ jsx8(
+        "select",
+        {
+          value: current.id,
+          onChange: (e) => onHost(e.target.value),
+          className: "rounded-lg border border-white/10 bg-black/25 px-2 py-1 text-sm outline-none focus:border-[var(--color-accent)]",
+          children: hosts.map((h) => /* @__PURE__ */ jsxs7("option", { value: h.id, children: [
+            h.name,
+            h.mode === "operate" ? " (nur bedienen)" : ""
+          ] }, h.id))
+        }
+      )
+    ] }),
+    current.mode === "operate" ? /* @__PURE__ */ jsx8(OperateNote, { hostId: current.id, name: current.name }) : children(current.id)
+  ] });
+}
+
+// src/Events.tsx
+import { jsx as jsx9, jsxs as jsxs8 } from "react/jsx-runtime";
+var HOURS = [
+  { value: 1, label: "letzte Stunde" },
+  { value: 24, label: "letzte 24 Stunden" },
+  { value: 168, label: "letzte 7 Tage" }
+];
+var TYPES = [
+  { value: "", label: "alle Arten" },
+  { value: "container", label: "Container" },
+  { value: "image", label: "Images" },
+  { value: "network", label: "Netze" },
+  { value: "volume", label: "Volumes" }
+];
+var CONTAINER = {
+  create: "angelegt",
+  start: "gestartet",
+  stop: "gestoppt",
+  restart: "neu gestartet",
+  destroy: "gel\xF6scht",
+  pause: "angehalten",
+  unpause: "fortgesetzt",
+  rename: "umbenannt",
+  update: "Einstellungen ge\xE4ndert"
+};
+var OTHER = {
+  "image:pull": "Image geholt",
+  "image:delete": "Image gel\xF6scht",
+  "image:tag": "Image-Name vergeben",
+  "image:untag": "Image-Name entfernt",
+  "image:load": "Image geladen",
+  "image:import": "Image eingelesen",
+  "network:create": "Netz angelegt",
+  "network:destroy": "Netz gel\xF6scht",
+  "volume:create": "Volume angelegt",
+  "volume:destroy": "Volume gel\xF6scht"
+};
+var CLEAN_EXIT = /* @__PURE__ */ new Set([0, 143]);
+var SIGNAL = {
+  "15": "Beenden-Bitte (SIGTERM)",
+  SIGTERM: "Beenden-Bitte (SIGTERM)",
+  "9": "hartes Abbrechen (SIGKILL)",
+  SIGKILL: "hartes Abbrechen (SIGKILL)",
+  "2": "Unterbrechen (SIGINT)",
+  SIGINT: "Unterbrechen (SIGINT)",
+  "1": "Neu laden (SIGHUP)",
+  SIGHUP: "Neu laden (SIGHUP)"
+};
+var AUTOMATIC = /* @__PURE__ */ new Set(["connect", "disconnect"]);
+function describeEvent(e) {
+  if (e.type === "container") {
+    if (e.action === "die") {
+      if (e.exit_code == null) return { text: "beendet", problem: false };
+      if (e.exit_code === 143) return { text: "beendet (Exit 143, normal nach \u201Edocker stop\u201C)", problem: false };
+      if (CLEAN_EXIT.has(e.exit_code)) return { text: `beendet (Exit ${e.exit_code})`, problem: false };
+      const killed = e.exit_code === 137 ? ", hart abgebrochen: er lie\xDF sich beim Stoppen nicht beenden, oder der Speicher war voll" : "";
+      return { text: `mit Fehler beendet (Exit ${e.exit_code}${killed})`, problem: true };
+    }
+    if (e.action === "oom") return { text: "Speicher voll: Das System hat einen Prozess im Container beendet", problem: true };
+    if (e.action === "kill") return { text: `Signal geschickt: ${SIGNAL[e.signal ?? ""] ?? e.signal ?? "?"}`, problem: false };
+    if (e.action === "health_status") {
+      if (e.health === "unhealthy") return { text: "ungesund (Healthcheck schl\xE4gt fehl)", problem: true };
+      return { text: e.health === "healthy" ? "gesund" : `Healthcheck: ${e.health ?? "?"}`, problem: false };
+    }
+    return { text: CONTAINER[e.action] ?? e.action, problem: false };
+  }
+  if (e.type === "network" && AUTOMATIC.has(e.action)) {
+    const net = `\u201E${e.network ?? "?"}\u201C`;
+    return { text: e.action === "connect" ? `mit dem Netz ${net} verbunden` : `vom Netz ${net} getrennt`, problem: false };
+  }
+  return { text: OTHER[`${e.type}:${e.action}`] ?? e.action, problem: false };
+}
+function EventList({ hostId }) {
+  const [events, setEvents] = useState8(null);
+  const [oldest, setOldest] = useState8(null);
+  const [error, setError] = useState8(null);
+  const [hours, setHours] = useState8(24);
+  const [type, setType] = useState8("");
+  const [search, setSearch] = useState8("");
+  const [onlyProblems, setOnlyProblems] = useState8(false);
+  const [reload, setReload] = useState8(0);
+  useEffect6(() => {
+    const controller = new AbortController();
+    setEvents(null);
+    setError(null);
+    fetchJson(
+      `/ext/docker/hosts/${encodeURIComponent(hostId)}/events?hours=${hours}`,
+      { signal: controller.signal }
+    ).then((body) => {
+      if (controller.signal.aborted) return;
+      setEvents(body.events ?? []);
+      setOldest(body.oldest ?? null);
+    }).catch((err) => {
+      if (!controller.signal.aborted) setError(errorMessage(err));
+    });
+    return () => controller.abort();
+  }, [hostId, hours, reload]);
+  const needle = search.trim().toLowerCase();
+  const shown2 = (events ?? []).filter((e) => (type ? e.type === type : !(e.type === "network" && AUTOMATIC.has(e.action))) && (!needle || [e.name, e.image, e.stack, e.network].some((v) => v?.toLowerCase().includes(needle))) && (!onlyProblems || describeEvent(e).problem));
+  const field = "rounded-lg border border-white/10 bg-black/25 px-2 py-1 text-sm outline-none focus:border-[var(--color-accent)]";
+  const truncated = oldest != null && oldest > Date.now() / 1e3 - hours * 3600 + 300;
+  let content;
+  if (error) content = /* @__PURE__ */ jsx9(LoadError, { what: "Die Ereignisse", error, onRetry: () => setReload((n) => n + 1) });
+  else if (!events) content = /* @__PURE__ */ jsx9("p", { className: "text-sm opacity-60", children: "Lade die Ereignisse \u2026" });
+  else if (oldest == null) {
+    content = /* @__PURE__ */ jsx9("p", { className: "text-sm opacity-70", children: "Docker kennt f\xFCr diesen Zeitraum keine Ereignisse. Nach einem Neustart von Docker beginnt die Liste leer." });
+  } else if (shown2.length === 0) content = /* @__PURE__ */ jsx9("p", { className: "text-sm opacity-70", children: "Keines der Ereignisse, die Docker noch kennt, passt zu diesem Filter." });
+  else {
+    content = /* @__PURE__ */ jsx9("ul", { className: CARD_LIST, children: shown2.map((e, i) => {
+      const { text, problem } = describeEvent(e);
+      return /* @__PURE__ */ jsxs8("li", { className: `${CARD_ITEM} flex flex-col gap-0.5 sm:flex-row sm:items-baseline sm:gap-3`, "data-testid": `event-${i}`, children: [
+        /* @__PURE__ */ jsx9("span", { className: "shrink-0 text-xs opacity-60 sm:w-36", children: new Date(e.time * 1e3).toLocaleString("de-DE") }),
+        /* @__PURE__ */ jsxs8("span", { className: "min-w-0 flex-1 break-words", children: [
+          /* @__PURE__ */ jsx9("span", { className: "font-medium", children: e.name ?? "?" }),
+          " ",
+          /* @__PURE__ */ jsx9("span", { className: problem ? "text-amber-300" : "opacity-80", children: text })
+        ] }),
+        e.stack && /* @__PURE__ */ jsx9("span", { className: "shrink-0", children: /* @__PURE__ */ jsxs8(Badge, { children: [
+          "Stack ",
+          e.stack
+        ] }) })
+      ] }, `${e.time}-${i}`);
+    }) });
+  }
+  return /* @__PURE__ */ jsxs8("div", { "data-testid": "events", children: [
+    /* @__PURE__ */ jsx9("p", { className: "mb-2 text-xs opacity-60", children: "Was Docker auf diesem Server zuletzt getan hat. Docker merkt sich nur die letzten paar hundert Ereignisse, die Aufrufe von Healthchecks z\xE4hlen mit, und vergisst alle, wenn Docker selbst neu startet. Verbinden und Trennen von Netzen steht unter der Art \u201ENetze\u201C, weil das jeder Start und Stopp ausl\xF6st." }),
+    /* @__PURE__ */ jsxs8("div", { className: "mb-3 flex flex-wrap items-center gap-2", children: [
+      /* @__PURE__ */ jsx9("select", { "aria-label": "Zeitraum", value: hours, onChange: (e) => setHours(Number(e.target.value)), className: field, children: HOURS.map((h) => /* @__PURE__ */ jsx9("option", { value: h.value, children: h.label }, h.value)) }),
+      /* @__PURE__ */ jsx9("select", { "aria-label": "Art", value: type, onChange: (e) => setType(e.target.value), className: field, children: TYPES.map((t) => /* @__PURE__ */ jsx9("option", { value: t.value, children: t.label }, t.value)) }),
+      /* @__PURE__ */ jsx9(
+        "input",
+        {
+          "aria-label": "Suche",
+          value: search,
+          onChange: (e) => setSearch(e.target.value),
+          placeholder: "Name, Image oder Stack",
+          className: `${field} w-full min-w-0 sm:w-auto sm:max-w-xs sm:flex-1`
+        }
+      ),
+      /* @__PURE__ */ jsxs8("label", { className: "flex items-center gap-1.5 text-sm", children: [
+        /* @__PURE__ */ jsx9("input", { type: "checkbox", checked: onlyProblems, onChange: (e) => setOnlyProblems(e.target.checked) }),
+        "nur Probleme"
+      ] }),
+      /* @__PURE__ */ jsx9(Button, { small: true, onClick: () => setReload((n) => n + 1), children: "Neu laden" })
+    ] }),
+    truncated && /* @__PURE__ */ jsxs8("p", { className: "mb-2 text-xs text-amber-300", children: [
+      "Docker erinnert sich nur bis ",
+      new Date(oldest * 1e3).toLocaleString("de-DE"),
+      ". \xC4ltere Ereignisse hat es schon vergessen."
+    ] }),
+    content
+  ] });
+}
+function EventsSection({ hostId, onHost, empty }) {
+  return /* @__PURE__ */ jsx9(HostSection, { hostId, onHost, empty, children: (id) => /* @__PURE__ */ jsx9(EventList, { hostId: id }, id) });
+}
+
 // src/ImageUpdateApply.tsx
-import { useEffect as useEffect4, useState as useState4 } from "react";
-import { Fragment as Fragment3, jsx as jsx5, jsxs as jsxs4 } from "react/jsx-runtime";
+import { useEffect as useEffect7, useState as useState9 } from "react";
+import { Fragment as Fragment4, jsx as jsx10, jsxs as jsxs9 } from "react/jsx-runtime";
 var PHASE_TEXT = {
   start: "startet \u2026",
   pull: "l\xE4dt Image \u2026",
@@ -648,7 +1419,7 @@ function ImageUpdateAction({
 }) {
   const parts = [];
   if (applying) {
-    parts.push(/* @__PURE__ */ jsxs4("span", { className: "block text-amber-300", role: "status", children: [
+    parts.push(/* @__PURE__ */ jsxs9("span", { className: "block text-amber-300", role: "status", children: [
       "Update l\xE4uft \u2013 ",
       PHASE_TEXT[applying.phase] ?? PHASE_TEXT.start
     ] }, "run"));
@@ -656,20 +1427,20 @@ function ImageUpdateAction({
     if (applied) {
       const at = timeOf(applied.finished_at);
       parts.push(
-        applied.ok ? /* @__PURE__ */ jsxs4("span", { className: "block text-emerald-300", title: applied.summary, children: [
+        applied.ok ? /* @__PURE__ */ jsxs9("span", { className: "block text-emerald-300", title: applied.summary, children: [
           "\u2713 eingespielt ",
           at
-        ] }, "done") : /* @__PURE__ */ jsxs4("span", { className: "block text-red-300", title: applied.summary, children: [
+        ] }, "done") : /* @__PURE__ */ jsxs9("span", { className: "block text-red-300", title: applied.summary, children: [
           "Update fehlgeschlagen ",
           at
         ] }, "failed")
       );
     }
     if (offer && apply?.mode === "none") {
-      parts.push(/* @__PURE__ */ jsx5("span", { className: "mt-0.5 block max-w-[15rem] whitespace-normal break-words text-[11px] opacity-60", title: apply.why ?? void 0, children: apply.why }, "why"));
+      parts.push(/* @__PURE__ */ jsx10("span", { className: "mt-0.5 block max-w-[15rem] whitespace-normal break-words text-[11px] opacity-60", title: apply.why ?? void 0, children: apply.why }, "why"));
     } else if (offer) {
       parts.push(
-        /* @__PURE__ */ jsx5(
+        /* @__PURE__ */ jsx10(
           "button",
           {
             type: "button",
@@ -685,7 +1456,7 @@ function ImageUpdateAction({
     }
   }
   if (parts.length === 0) return null;
-  return /* @__PURE__ */ jsx5("div", { className: "mt-1", "data-testid": `image-action-${entryId}`, children: parts });
+  return /* @__PURE__ */ jsx10("div", { className: "mt-1", "data-testid": `image-action-${entryId}`, children: parts });
 }
 function UpdatePanel({
   hostId,
@@ -696,17 +1467,17 @@ function UpdatePanel({
   onClose
 }) {
   const unmountSignal = useUnmountSignal();
-  const [plan, setPlan] = useState4(null);
-  const [error, setError] = useState4(null);
-  const [run, setRun] = useState4({ state: "idle" });
-  const [reload, setReload] = useState4(0);
-  useEffect4(() => {
+  const [plan, setPlan] = useState9(null);
+  const [error, setError] = useState9(null);
+  const [run, setRun] = useState9({ state: "idle" });
+  const [reload, setReload] = useState9(0);
+  useEffect7(() => {
     if (run.state !== "posting") return;
     const interval = setInterval(onStarted, 2e3);
     return () => clearInterval(interval);
   }, [run.state, onStarted]);
   const base = `/ext/docker/containers/${hostId}/${encodeURIComponent(container)}/image-update`;
-  useEffect4(() => {
+  useEffect7(() => {
     let cancelled = false;
     setPlan(null);
     setError(null);
@@ -764,30 +1535,30 @@ function UpdatePanel({
       setRun({ state: "error", message: err instanceof Error ? err.message : String(err), conflict: false });
     }
   }
-  return /* @__PURE__ */ jsxs4("div", { className: "sticky left-0 max-w-[calc(100vw-3rem)] text-xs sm:max-w-none", "data-testid": `update-panel-${hostId}:${container}`, children: [
-    error && /* @__PURE__ */ jsxs4("p", { className: "text-red-400", children: [
+  return /* @__PURE__ */ jsxs9("div", { className: "sticky left-0 max-w-[calc(100vw-3rem)] text-xs sm:max-w-none", "data-testid": `update-panel-${hostId}:${container}`, children: [
+    error && /* @__PURE__ */ jsxs9("p", { className: "text-red-400", children: [
       "\xDCbersicht nicht abrufbar: ",
       error
     ] }),
-    !plan && !error && /* @__PURE__ */ jsx5("p", { className: "opacity-60", children: "Lade \xDCbersicht \u2026" }),
-    plan && !plan.ok && /* @__PURE__ */ jsxs4("div", { children: [
-      /* @__PURE__ */ jsx5("p", { className: "opacity-90", children: plan.reason }),
-      /* @__PURE__ */ jsx5("button", { type: "button", onClick: onClose, className: `mt-2 ${BUTTON2}`, children: "Schlie\xDFen" })
+    !plan && !error && /* @__PURE__ */ jsx10("p", { className: "opacity-60", children: "Lade \xDCbersicht \u2026" }),
+    plan && !plan.ok && /* @__PURE__ */ jsxs9("div", { children: [
+      /* @__PURE__ */ jsx10("p", { className: "opacity-90", children: plan.reason }),
+      /* @__PURE__ */ jsx10("button", { type: "button", onClick: onClose, className: `mt-2 ${BUTTON2}`, children: "Schlie\xDFen" })
     ] }),
-    plan?.ok && /* @__PURE__ */ jsxs4("div", { className: "flex flex-col gap-2", children: [
-      /* @__PURE__ */ jsxs4("p", { className: "text-sm font-medium", children: [
+    plan?.ok && /* @__PURE__ */ jsxs9("div", { className: "flex flex-col gap-2", children: [
+      /* @__PURE__ */ jsxs9("p", { className: "text-sm font-medium", children: [
         "Update f\xFCr \u201E",
         plan.container,
         "\u201C einspielen"
       ] }),
-      /* @__PURE__ */ jsxs4("dl", { className: "grid gap-x-6 gap-y-1 opacity-85 sm:grid-cols-2", children: [
-        /* @__PURE__ */ jsxs4("div", { children: [
-          /* @__PURE__ */ jsx5("dt", { className: "opacity-60", children: "Image" }),
-          /* @__PURE__ */ jsx5("dd", { className: "break-words", children: plan.image })
+      /* @__PURE__ */ jsxs9("dl", { className: "grid gap-x-6 gap-y-1 opacity-85 sm:grid-cols-2", children: [
+        /* @__PURE__ */ jsxs9("div", { children: [
+          /* @__PURE__ */ jsx10("dt", { className: "opacity-60", children: "Image" }),
+          /* @__PURE__ */ jsx10("dd", { className: "break-words", children: plan.image })
         ] }),
-        /* @__PURE__ */ jsxs4("div", { children: [
-          /* @__PURE__ */ jsx5("dt", { className: "opacity-60", children: "Version" }),
-          /* @__PURE__ */ jsxs4("dd", { children: [
+        /* @__PURE__ */ jsxs9("div", { children: [
+          /* @__PURE__ */ jsx10("dt", { className: "opacity-60", children: "Version" }),
+          /* @__PURE__ */ jsxs9("dd", { children: [
             "Image-ID ",
             plan.current_short,
             " \xB7 neue Version bei der Registry (Pr\xFCfsumme ",
@@ -796,38 +1567,38 @@ function UpdatePanel({
             plan.registry_at ? `, Stand ${new Date(plan.registry_at).toLocaleString("de-DE")}` : ""
           ] })
         ] }),
-        /* @__PURE__ */ jsxs4("div", { children: [
-          /* @__PURE__ */ jsx5("dt", { className: "opacity-60", children: "Compose" }),
-          /* @__PURE__ */ jsxs4("dd", { className: "break-words", children: [
+        /* @__PURE__ */ jsxs9("div", { children: [
+          /* @__PURE__ */ jsx10("dt", { className: "opacity-60", children: "Compose" }),
+          /* @__PURE__ */ jsxs9("dd", { className: "break-words", children: [
             plan.project,
             "/",
             plan.service
           ] })
         ] }),
-        plan.affected.length > 1 && /* @__PURE__ */ jsxs4("div", { children: [
-          /* @__PURE__ */ jsx5("dt", { className: "opacity-60", children: "Betrifft" }),
-          /* @__PURE__ */ jsx5("dd", { className: "break-words", children: plan.affected.join(", ") })
+        plan.affected.length > 1 && /* @__PURE__ */ jsxs9("div", { children: [
+          /* @__PURE__ */ jsx10("dt", { className: "opacity-60", children: "Betrifft" }),
+          /* @__PURE__ */ jsx10("dd", { className: "break-words", children: plan.affected.join(", ") })
         ] })
       ] }),
-      /* @__PURE__ */ jsxs4("div", { className: "rounded border border-amber-500/40 bg-amber-500/10 p-2 text-amber-200", children: [
-        /* @__PURE__ */ jsx5("p", { children: DOWNTIME_TEXT }),
-        plan.auto_rollback && /* @__PURE__ */ jsxs4("p", { className: "mt-1", children: [
+      /* @__PURE__ */ jsxs9("div", { className: "rounded border border-amber-500/40 bg-amber-500/10 p-2 text-amber-200", children: [
+        /* @__PURE__ */ jsx10("p", { children: DOWNTIME_TEXT }),
+        plan.auto_rollback && /* @__PURE__ */ jsxs9("p", { className: "mt-1", children: [
           "St\xFCrzt die neue Version beim Start ab oder l\xE4sst sich der Container nicht erstellen, geht ",
           productText("Nodvard Deck"),
           " in der Regel automatisch auf die alte zur\xFCck."
         ] }),
-        plan.warnings.length > 0 && /* @__PURE__ */ jsx5("ul", { className: "mt-1 list-disc space-y-0.5 pl-4", children: plan.warnings.map((w) => /* @__PURE__ */ jsx5("li", { className: w.startsWith("Datenbank") ? "font-medium text-red-300" : void 0, children: w }, w)) })
+        plan.warnings.length > 0 && /* @__PURE__ */ jsx10("ul", { className: "mt-1 list-disc space-y-0.5 pl-4", children: plan.warnings.map((w) => /* @__PURE__ */ jsx10("li", { className: w.startsWith("Datenbank") ? "font-medium text-red-300" : void 0, children: w }, w)) })
       ] }),
-      /* @__PURE__ */ jsxs4("details", { open: true, children: [
-        /* @__PURE__ */ jsx5("summary", { className: "cursor-pointer opacity-70", children: "Befehl auf dem Server" }),
-        /* @__PURE__ */ jsx5("pre", { className: "mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded bg-black/60 p-2 font-mono text-[11px]", children: plan.command })
+      /* @__PURE__ */ jsxs9("details", { open: true, children: [
+        /* @__PURE__ */ jsx10("summary", { className: "cursor-pointer opacity-70", children: "Befehl auf dem Server" }),
+        /* @__PURE__ */ jsx10("pre", { className: "mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded bg-black/60 p-2 font-mono text-[11px]", children: plan.command })
       ] }),
-      /* @__PURE__ */ jsxs4("details", { children: [
-        /* @__PURE__ */ jsx5("summary", { className: "cursor-pointer opacity-70", children: "Zur\xFCck zur alten Version" }),
-        /* @__PURE__ */ jsx5("pre", { className: "mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded bg-black/60 p-2 font-mono text-[11px]", children: plan.rollback })
+      /* @__PURE__ */ jsxs9("details", { children: [
+        /* @__PURE__ */ jsx10("summary", { className: "cursor-pointer opacity-70", children: "Zur\xFCck zur alten Version" }),
+        /* @__PURE__ */ jsx10("pre", { className: "mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded bg-black/60 p-2 font-mono text-[11px]", children: plan.rollback })
       ] }),
-      run.state === "idle" && /* @__PURE__ */ jsxs4("div", { className: "flex flex-col gap-2 sm:flex-row sm:items-center", children: [
-        deck().hasPermission(`actions.approve:${plan.risk}`) ? /* @__PURE__ */ jsx5(
+      run.state === "idle" && /* @__PURE__ */ jsxs9("div", { className: "flex flex-col gap-2 sm:flex-row sm:items-center", children: [
+        deck().hasPermission(`actions.approve:${plan.risk}`) ? /* @__PURE__ */ jsx10(
           "button",
           {
             type: "button",
@@ -835,36 +1606,36 @@ function UpdatePanel({
             className: `rounded px-3 py-1.5 text-xs font-medium ${plan.risk === "high" ? "bg-red-500/80 hover:bg-red-500" : "bg-[var(--color-accent)] hover:opacity-90"}`,
             children: "Jetzt einspielen"
           }
-        ) : /* @__PURE__ */ jsxs4(Fragment3, { children: [
-          /* @__PURE__ */ jsx5("button", { type: "button", onClick: () => void start(plan), className: BUTTON2, children: "Vorschlagen" }),
-          /* @__PURE__ */ jsx5("span", { className: "opacity-70", children: "Ein Admin muss unter \u201EAktionen\u201C freigeben." })
+        ) : /* @__PURE__ */ jsxs9(Fragment4, { children: [
+          /* @__PURE__ */ jsx10("button", { type: "button", onClick: () => void start(plan), className: BUTTON2, children: "Vorschlagen" }),
+          /* @__PURE__ */ jsx10("span", { className: "opacity-70", children: "Ein Admin muss unter \u201EAktionen\u201C freigeben." })
         ] }),
-        /* @__PURE__ */ jsx5("button", { type: "button", onClick: onClose, className: BUTTON2, children: "Abbrechen" })
+        /* @__PURE__ */ jsx10("button", { type: "button", onClick: onClose, className: BUTTON2, children: "Abbrechen" })
       ] }),
-      run.state === "posting" && /* @__PURE__ */ jsxs4("p", { className: "text-amber-300", role: "status", children: [
+      run.state === "posting" && /* @__PURE__ */ jsxs9("p", { className: "text-amber-300", role: "status", children: [
         "L\xE4uft \u2026 ",
         applying ? PHASE_TEXT[applying.phase] : "wird gestartet \u2026"
       ] }),
-      run.state === "proposed" && /* @__PURE__ */ jsx5("p", { role: "status", children: "Vorgeschlagen \u2013 Freigabe durch einen Admin n\xF6tig, siehe \u201EAktionen\u201C." }),
-      run.state === "done" && /* @__PURE__ */ jsxs4("div", { role: "status", children: [
-        /* @__PURE__ */ jsx5("p", { className: run.ok ? "text-emerald-300" : "text-red-300", children: run.text }),
-        run.output && (run.ok ? /* @__PURE__ */ jsxs4("details", { className: "mt-1", children: [
-          /* @__PURE__ */ jsx5("summary", { className: "cursor-pointer opacity-70", children: "Protokoll und R\xFCckweg" }),
-          /* @__PURE__ */ jsx5("pre", { className: "mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded bg-black/60 p-2 font-mono text-[11px]", children: run.output })
-        ] }) : /* @__PURE__ */ jsx5("pre", { className: "mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded bg-black/60 p-2 font-mono text-[11px]", children: run.output }))
+      run.state === "proposed" && /* @__PURE__ */ jsx10("p", { role: "status", children: "Vorgeschlagen \u2013 Freigabe durch einen Admin n\xF6tig, siehe \u201EAktionen\u201C." }),
+      run.state === "done" && /* @__PURE__ */ jsxs9("div", { role: "status", children: [
+        /* @__PURE__ */ jsx10("p", { className: run.ok ? "text-emerald-300" : "text-red-300", children: run.text }),
+        run.output && (run.ok ? /* @__PURE__ */ jsxs9("details", { className: "mt-1", children: [
+          /* @__PURE__ */ jsx10("summary", { className: "cursor-pointer opacity-70", children: "Protokoll und R\xFCckweg" }),
+          /* @__PURE__ */ jsx10("pre", { className: "mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded bg-black/60 p-2 font-mono text-[11px]", children: run.output })
+        ] }) : /* @__PURE__ */ jsx10("pre", { className: "mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded bg-black/60 p-2 font-mono text-[11px]", children: run.output }))
       ] }),
-      run.state === "error" && /* @__PURE__ */ jsxs4("div", { role: "alert", children: [
-        /* @__PURE__ */ jsx5("p", { className: "text-red-300", children: run.message }),
-        run.conflict && /* @__PURE__ */ jsx5("button", { type: "button", onClick: () => setReload((n) => n + 1), className: `mt-2 ${BUTTON2}`, children: "Neu laden" })
+      run.state === "error" && /* @__PURE__ */ jsxs9("div", { role: "alert", children: [
+        /* @__PURE__ */ jsx10("p", { className: "text-red-300", children: run.message }),
+        run.conflict && /* @__PURE__ */ jsx10("button", { type: "button", onClick: () => setReload((n) => n + 1), className: `mt-2 ${BUTTON2}`, children: "Neu laden" })
       ] }),
-      (run.state === "proposed" || run.state === "done" || run.state === "error") && /* @__PURE__ */ jsx5("div", { children: /* @__PURE__ */ jsx5("button", { type: "button", onClick: onClose, className: BUTTON2, children: "Schlie\xDFen" }) })
+      (run.state === "proposed" || run.state === "done" || run.state === "error") && /* @__PURE__ */ jsx10("div", { children: /* @__PURE__ */ jsx10("button", { type: "button", onClick: onClose, className: BUTTON2, children: "Schlie\xDFen" }) })
     ] })
   ] });
 }
 
 // src/Logs.tsx
-import { Fragment as Fragment4, useEffect as useEffect5, useMemo as useMemo2, useRef as useRef2, useState as useState5 } from "react";
-import { Fragment as Fragment5, jsx as jsx6, jsxs as jsxs5 } from "react/jsx-runtime";
+import { Fragment as Fragment5, useEffect as useEffect8, useMemo as useMemo2, useRef as useRef3, useState as useState10 } from "react";
+import { Fragment as Fragment6, jsx as jsx11, jsxs as jsxs10 } from "react/jsx-runtime";
 var MAX_LINES = 5e3;
 var LOG_RANGES = [
   { value: "100", label: "Letzte 100 Zeilen", tail: 100 },
@@ -885,7 +1656,7 @@ function searchPattern(text) {
 }
 function Marked({ line, split }) {
   const parts = line.split(split);
-  return /* @__PURE__ */ jsx6(Fragment5, { children: parts.map((part, i) => i % 2 === 1 ? /* @__PURE__ */ jsx6("mark", { className: "rounded-sm bg-amber-400/40 text-inherit", children: part }, i) : part) });
+  return /* @__PURE__ */ jsx11(Fragment6, { children: parts.map((part, i) => i % 2 === 1 ? /* @__PURE__ */ jsx11("mark", { className: "rounded-sm bg-amber-400/40 text-inherit", children: part }, i) : part) });
 }
 function logFileName(container, now = /* @__PURE__ */ new Date()) {
   const pad = (n) => String(n).padStart(2, "0");
@@ -904,17 +1675,17 @@ function download(name, lines) {
   setTimeout(() => URL.revokeObjectURL(url), 1e3);
 }
 function LogPanel({ entry, onClose }) {
-  const [lines, setLines] = useState5([]);
-  const [range, setRange] = useState5("200");
-  const [running, setRunning] = useState5(true);
-  const [follow, setFollow] = useState5(true);
-  const [search, setSearch] = useState5("");
-  const [error, setError] = useState5(null);
-  const [ended, setEnded] = useState5(false);
-  const [retrying, setRetrying] = useState5(false);
-  const boxRef = useRef2(null);
+  const [lines, setLines] = useState10([]);
+  const [range, setRange] = useState10("200");
+  const [running, setRunning] = useState10(true);
+  const [follow, setFollow] = useState10(true);
+  const [search, setSearch] = useState10("");
+  const [error, setError] = useState10(null);
+  const [ended, setEnded] = useState10(false);
+  const [retrying, setRetrying] = useState10(false);
+  const boxRef = useRef3(null);
   const chosen = LOG_RANGES.find((r) => r.value === range) ?? LOG_RANGES[1];
-  useEffect5(() => {
+  useEffect8(() => {
     if (!running || !entry.host_id || !entry.container) return;
     const controller = new AbortController();
     let retry;
@@ -986,21 +1757,21 @@ function LogPanel({ entry, onClose }) {
       clearTimeout(retry);
     };
   }, [entry.host_id, entry.container, chosen, running]);
-  useEffect5(() => {
+  useEffect8(() => {
     if (follow && boxRef.current) boxRef.current.scrollTop = boxRef.current.scrollHeight;
   }, [lines, follow]);
   const pattern = useMemo2(() => searchPattern(search), [search]);
   const split = useMemo2(() => pattern ? new RegExp(pattern.source, "gi") : null, [pattern]);
   const shown2 = useMemo2(() => pattern ? lines.filter((l) => pattern.test(l)) : lines, [lines, pattern]);
-  return /* @__PURE__ */ jsxs5("div", { className: "flex flex-col gap-2", "data-testid": "log-panel", children: [
-    /* @__PURE__ */ jsxs5("div", { className: "flex flex-wrap items-center gap-2 text-xs", children: [
-      /* @__PURE__ */ jsxs5("span", { className: "font-medium", children: [
+  return /* @__PURE__ */ jsxs10("div", { className: "flex flex-col gap-2", "data-testid": "log-panel", children: [
+    /* @__PURE__ */ jsxs10("div", { className: "flex flex-wrap items-center gap-2 text-xs", children: [
+      /* @__PURE__ */ jsxs10("span", { className: "font-medium", children: [
         "Logs: ",
         entry.name
       ] }),
-      /* @__PURE__ */ jsx6("span", { className: `rounded-full px-2 py-0.5 ${running && !ended && !error && !retrying ? "bg-emerald-500/20 text-emerald-300" : "bg-white/10 opacity-70"}`, children: !running ? "angehalten" : retrying ? "verbindet erneut" : error ? "Fehler" : ended ? "beendet" : "live" }),
-      /* @__PURE__ */ jsx6("select", { value: range, onChange: (e) => setRange(e.target.value), "aria-label": "Zeitraum", className: FIELD, children: LOG_RANGES.map((r) => /* @__PURE__ */ jsx6("option", { value: r.value, children: r.label }, r.value)) }),
-      /* @__PURE__ */ jsx6(
+      /* @__PURE__ */ jsx11("span", { className: `rounded-full px-2 py-0.5 ${running && !ended && !error && !retrying ? "bg-emerald-500/20 text-emerald-300" : "bg-white/10 opacity-70"}`, children: !running ? "angehalten" : retrying ? "verbindet erneut" : error ? "Fehler" : ended ? "beendet" : "live" }),
+      /* @__PURE__ */ jsx11("select", { value: range, onChange: (e) => setRange(e.target.value), "aria-label": "Zeitraum", className: FIELD, children: LOG_RANGES.map((r) => /* @__PURE__ */ jsx11("option", { value: r.value, children: r.label }, r.value)) }),
+      /* @__PURE__ */ jsx11(
         "input",
         {
           value: search,
@@ -1010,20 +1781,20 @@ function LogPanel({ entry, onClose }) {
           className: `w-40 ${FIELD} px-2`
         }
       ),
-      pattern && /* @__PURE__ */ jsxs5("span", { "data-testid": "log-hits", className: "opacity-70", children: [
+      pattern && /* @__PURE__ */ jsxs10("span", { "data-testid": "log-hits", className: "opacity-70", children: [
         shown2.length,
         " von ",
         lines.length,
         " Zeilen"
       ] }),
-      /* @__PURE__ */ jsxs5("label", { className: "flex items-center gap-1", children: [
-        /* @__PURE__ */ jsx6("input", { type: "checkbox", checked: follow, onChange: (e) => setFollow(e.target.checked) }),
+      /* @__PURE__ */ jsxs10("label", { className: "flex items-center gap-1", children: [
+        /* @__PURE__ */ jsx11("input", { type: "checkbox", checked: follow, onChange: (e) => setFollow(e.target.checked) }),
         "Mitlaufen"
       ] }),
-      /* @__PURE__ */ jsxs5("div", { className: "ml-auto flex flex-wrap gap-1.5", children: [
-        /* @__PURE__ */ jsx6("button", { type: "button", onClick: () => setRunning((r) => !r), className: SMALL_BUTTON, children: running ? "Anhalten" : "Fortsetzen" }),
-        /* @__PURE__ */ jsx6("button", { type: "button", onClick: () => setLines([]), className: SMALL_BUTTON, children: "Leeren" }),
-        /* @__PURE__ */ jsx6(
+      /* @__PURE__ */ jsxs10("div", { className: "ml-auto flex flex-wrap gap-1.5", children: [
+        /* @__PURE__ */ jsx11("button", { type: "button", onClick: () => setRunning((r) => !r), className: SMALL_BUTTON, children: running ? "Anhalten" : "Fortsetzen" }),
+        /* @__PURE__ */ jsx11("button", { type: "button", onClick: () => setLines([]), className: SMALL_BUTTON, children: "Leeren" }),
+        /* @__PURE__ */ jsx11(
           "button",
           {
             type: "button",
@@ -1034,626 +1805,34 @@ function LogPanel({ entry, onClose }) {
             children: pattern ? "Treffer herunterladen" : "Herunterladen"
           }
         ),
-        /* @__PURE__ */ jsx6("button", { type: "button", onClick: onClose, className: SMALL_BUTTON, children: "Schlie\xDFen" })
+        /* @__PURE__ */ jsx11("button", { type: "button", onClick: onClose, className: SMALL_BUTTON, children: "Schlie\xDFen" })
       ] })
     ] }),
-    error && /* @__PURE__ */ jsx6("p", { className: "text-xs text-red-400", children: error }),
-    lines.length >= MAX_LINES && /* @__PURE__ */ jsxs5("p", { className: "text-xs opacity-70", "data-testid": "log-cut", children: [
+    error && /* @__PURE__ */ jsx11("p", { className: "text-xs text-red-400", children: error }),
+    lines.length >= MAX_LINES && /* @__PURE__ */ jsxs10("p", { className: "text-xs opacity-70", "data-testid": "log-cut", children: [
       "Gezeigt werden nur die letzten ",
       MAX_LINES,
       " Zeilen. \xC4ltere stehen weiter im Log des Containers, hier aber nicht."
     ] }),
-    /* @__PURE__ */ jsx6(
+    /* @__PURE__ */ jsx11(
       "pre",
       {
         ref: boxRef,
         className: "h-72 overflow-auto whitespace-pre-wrap break-all rounded bg-black/60 p-2 font-mono text-[11px] leading-snug",
-        children: shown2.length === 0 ? pattern ? "Keine passenden Zeilen unter den geladenen." : chosen.since && ended ? "In diesem Zeitraum gibt es keine Ausgabe." : "Noch keine Ausgabe \u2026" : split ? shown2.map((line, i) => /* @__PURE__ */ jsxs5(Fragment4, { children: [
+        children: shown2.length === 0 ? pattern ? "Keine passenden Zeilen unter den geladenen." : chosen.since && ended ? "In diesem Zeitraum gibt es keine Ausgabe." : "Noch keine Ausgabe \u2026" : split ? shown2.map((line, i) => /* @__PURE__ */ jsxs10(Fragment5, { children: [
           i > 0 && "\n",
-          /* @__PURE__ */ jsx6(Marked, { line, split })
+          /* @__PURE__ */ jsx11(Marked, { line, split })
         ] }, i)) : shown2.join("\n")
       }
     )
   ] });
 }
 
-// src/operate.tsx
-import { jsx as jsx7, jsxs as jsxs6 } from "react/jsx-runtime";
-var OPERATE_CAN = "Nodvard Deck darf dort Container ansehen, ihre Logs lesen und sie starten, stoppen und neu starten, aber nicht mehr.";
-function operateUpgrade(fullTag) {
-  return `gib dem Server unter Einstellungen, Server & Zug\xE4nge die Markierung \u201E${fullTag}\u201C: Dann gilt er als voller Docker-Server, und die Einrichtung nimmt den Zugang in die Gruppe docker auf, die praktisch Root-Rechte gibt.`;
-}
-var OPERATE_NO_IMAGE_CHECK = "Auf Servern im Modus \u201ENur bedienen\u201C pr\xFCft Nodvard Deck nicht auf neue Images.";
-function OperateBadge({ hostId }) {
-  const fullTag = useSettingText("docker", "docker_host_tag", "docker");
-  return /* @__PURE__ */ jsx7(
-    "span",
-    {
-      className: "rounded bg-white/10 px-1.5 py-0.5 text-[11px] opacity-80",
-      "data-testid": `operate-${hostId}`,
-      title: `${productText(OPERATE_CAN)} F\xFCr alles andere ${operateUpgrade(fullTag)}`,
-      children: "Nur bedienen"
-    }
-  );
-}
-function OperateNote({ hostId, name }) {
-  const fullTag = useSettingText("docker", "docker_host_tag", "docker");
-  return /* @__PURE__ */ jsxs6("p", { className: "text-sm opacity-80", "data-testid": `operate-${hostId}`, children: [
-    "Auf ",
-    name,
-    " ist Docker im Modus \u201ENur bedienen\u201C eingerichtet: ",
-    productText(OPERATE_CAN),
-    " Stacks, Images, Volumes, Netze und Registries gibt es dort nicht. Daf\xFCr ",
-    operateUpgrade(fullTag)
-  ] });
-}
-
 // src/Registries.tsx
-import { useEffect as useEffect9, useState as useState12 } from "react";
-
-// src/Resources.tsx
-import { useEffect as useEffect7, useState as useState9 } from "react";
-
-// src/cardList.ts
-var CARD_LIST = "text-sm sm:divide-y sm:divide-white/5";
-var CARD_ITEM = "mb-3 rounded-lg border border-white/10 p-3 sm:mb-0 sm:rounded-none sm:border-0 sm:p-0 sm:py-2";
-
-// src/ImagePull.tsx
-import { useState as useState6 } from "react";
-import { jsx as jsx8, jsxs as jsxs7 } from "react/jsx-runtime";
-var NAME = "[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*";
-var LABEL = "[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?";
-var DOMAIN = `${LABEL}(?:\\.${LABEL})*(?::[0-9]{1,5})?`;
-var IMAGE_RE = new RegExp(`^(?:${DOMAIN}/)?${NAME}(?:/${NAME})*(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@sha256:[a-f0-9]{64})?$`);
-var MAX_LENGTH = 255;
-function validImage(image) {
-  return image.length <= MAX_LENGTH && IMAGE_RE.test(image);
-}
-function withoutTag(image) {
-  if (image.includes("@")) return false;
-  return !(image.split("/").pop() ?? "").includes(":");
-}
-function ImagePull({ hostId, onDone }) {
-  const unmountSignal = useUnmountSignal();
-  const [open, setOpen] = useState6(false);
-  const [image, setImage] = useState6("");
-  const [busy, setBusy] = useState6(false);
-  const [error, setError] = useState6(null);
-  const valid = validImage(image);
-  async function pull() {
-    setBusy(true);
-    setError(null);
-    try {
-      const result = await hostAction(hostId, "docker.image_pull", "Image \xFCber die Docker-Seite holen.", unmountSignal(), { image });
-      if (result.failed) {
-        setError(result.text);
-        return;
-      }
-      setOpen(false);
-      setImage("");
-      onDone(`Image holen: ${result.text}`, result.waiting ? result.actionId : void 0);
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-  if (!open) return /* @__PURE__ */ jsx8("div", { className: "mb-2", children: /* @__PURE__ */ jsx8(Button, { small: true, onClick: () => setOpen(true), children: "Image holen" }) });
-  return /* @__PURE__ */ jsxs7("div", { className: "mb-3 flex max-w-xl flex-col gap-2 bg-black/20 p-2 text-xs panel", "data-testid": "image-pull", children: [
-    /* @__PURE__ */ jsxs7("label", { className: "flex flex-col gap-1", children: [
-      /* @__PURE__ */ jsx8("span", { children: "Name des Images mit Tag" }),
-      /* @__PURE__ */ jsx8(
-        "input",
-        {
-          "aria-label": "Name des Images",
-          value: image,
-          maxLength: MAX_LENGTH,
-          onChange: (e) => setImage(e.target.value.trim()),
-          placeholder: "zum Beispiel nginx:1.27 oder ghcr.io/besitzer/app:1.0",
-          className: "rounded border border-white/10 bg-black/25 px-2 py-1 outline-none focus:border-[var(--color-accent)]"
-        }
-      )
-    ] }),
-    image && !valid && /* @__PURE__ */ jsx8("p", { className: "text-amber-300", children: "So hei\xDFt kein Image. Erlaubt sind Kleinbuchstaben, Ziffern, \u201E.\u201C, \u201E_\u201C, \u201E-\u201C und \u201E/\u201C, davor auf Wunsch die Registry und dahinter \u201E:\u201C mit dem Tag, etwa ghcr.io/besitzer/app:1.0." }),
-    valid && withoutTag(image) && /* @__PURE__ */ jsx8("p", { className: "text-amber-300", children: "Ohne Tag holt Docker \u201Elatest\u201C, also den Stand, der gerade bei der Registry liegt. F\xFCr Stacks besser eine feste Version wie nginx:1.27." }),
-    /* @__PURE__ */ jsx8("p", { className: "opacity-70", children: "Private Images holt Docker mit der Anmeldung unter \u201ERegistries\u201C. Das Holen kann ein paar Minuten dauern und braucht Platz auf dem Server; die Seite darf dabei offen bleiben oder verlassen werden. Laufende Container \xE4ndern sich nicht." }),
-    error && /* @__PURE__ */ jsx8("p", { role: "alert", className: "text-red-400", children: error }),
-    /* @__PURE__ */ jsxs7("div", { className: "flex flex-wrap gap-1.5", children: [
-      /* @__PURE__ */ jsx8(Button, { small: true, variant: "primary", disabled: busy || !valid, onClick: () => void pull(), children: busy ? "\u2026" : "Holen" }),
-      /* @__PURE__ */ jsx8(Button, { small: true, disabled: busy, onClick: () => setOpen(false), children: "Abbrechen" })
-    ] })
-  ] });
-}
-
-// src/NetworkTools.tsx
-import { useState as useState7 } from "react";
-import { jsx as jsx9, jsxs as jsxs8 } from "react/jsx-runtime";
-var NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
-var RESERVED = /* @__PURE__ */ new Set(["bridge", "host", "none", "default"]);
-var FIXED_NETWORKS = /* @__PURE__ */ new Set(["host", "none", "ingress", "docker_gwbridge"]);
-var LINKABLE_DRIVERS = /* @__PURE__ */ new Set(["bridge", "macvlan", "ipvlan"]);
-function linkable(name, driver) {
-  return !FIXED_NETWORKS.has(name) && LINKABLE_DRIVERS.has(driver ?? "");
-}
-function NetworkCreate({ hostId, onDone }) {
-  const unmountSignal = useUnmountSignal();
-  const [open, setOpen] = useState7(false);
-  const [name, setName] = useState7("");
-  const [internal, setInternal] = useState7(false);
-  const [busy, setBusy] = useState7(false);
-  const [error, setError] = useState7(null);
-  const valid = NAME_RE.test(name) && !RESERVED.has(name);
-  async function create() {
-    setBusy(true);
-    setError(null);
-    try {
-      const result = await hostAction(hostId, "docker.network_create", "Netz \xFCber die Docker-Seite anlegen.", unmountSignal(), { name, internal });
-      if (result.failed) {
-        setError(result.text);
-        return;
-      }
-      setOpen(false);
-      setName("");
-      setInternal(false);
-      onDone(`Netz anlegen: ${result.text}`, result.waiting ? result.actionId : void 0);
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-  if (!open) return /* @__PURE__ */ jsx9("div", { className: "mb-2", children: /* @__PURE__ */ jsx9(Button, { small: true, onClick: () => setOpen(true), children: "Netz anlegen" }) });
-  return /* @__PURE__ */ jsxs8("div", { className: "mb-3 flex max-w-xl flex-col gap-2 bg-black/20 p-2 text-xs panel", "data-testid": "network-create", children: [
-    /* @__PURE__ */ jsxs8("label", { className: "flex flex-col gap-1", children: [
-      /* @__PURE__ */ jsx9("span", { children: "Name des Netzes" }),
-      /* @__PURE__ */ jsx9(
-        "input",
-        {
-          "aria-label": "Name des Netzes",
-          value: name,
-          maxLength: 63,
-          onChange: (e) => setName(e.target.value.trim()),
-          placeholder: "zum Beispiel intern",
-          className: "rounded border border-white/10 bg-black/25 px-2 py-1 outline-none focus:border-[var(--color-accent)]"
-        }
-      )
-    ] }),
-    name && !valid && /* @__PURE__ */ jsx9("p", { className: "text-amber-300", children: "Nur Buchstaben, Ziffern, \u201E_\u201C, \u201E.\u201C und \u201E-\u201C, am Anfang ein Buchstabe oder eine Ziffer, nicht bridge, host, none oder default." }),
-    /* @__PURE__ */ jsxs8("label", { className: "flex items-start gap-2", children: [
-      /* @__PURE__ */ jsx9("input", { type: "checkbox", checked: internal, onChange: (e) => setInternal(e.target.checked), className: "mt-0.5" }),
-      /* @__PURE__ */ jsx9("span", { children: "Nur intern: Container erreichen sich in diesem Netz gegenseitig, \xFCber dieses Netz aber weder das Internet noch das Heimnetz." })
-    ] }),
-    error && /* @__PURE__ */ jsx9("p", { role: "alert", className: "text-red-400", children: error }),
-    /* @__PURE__ */ jsxs8("div", { className: "flex flex-wrap gap-1.5", children: [
-      /* @__PURE__ */ jsx9(Button, { small: true, variant: "primary", disabled: busy || !valid, onClick: () => void create(), children: busy ? "\u2026" : "Anlegen" }),
-      /* @__PURE__ */ jsx9(Button, { small: true, disabled: busy, onClick: () => setOpen(false), children: "Abbrechen" })
-    ] })
-  ] });
-}
-function stackNote(container, connect) {
-  if (!container?.compose_project) return "";
-  return connect ? ` Er geh\xF6rt zum Stack \u201E${container.compose_project}\u201C: Erstellt Compose ihn neu, etwa nach einer \xC4nderung oder einem Update, ist die Verbindung wieder weg. Dauerhaft geh\xF6rt das Netz in die Compose-Datei.` : ` Er geh\xF6rt zum Stack \u201E${container.compose_project}\u201C: Erstellt Compose ihn neu, h\xE4ngt er wieder an den Netzen aus der Compose-Datei.`;
-}
-var CONTAINER_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/;
-function NetworkLinks({ hostId, network, title, usedBy, containers, networksOf, pending, actionSignal, onDone }) {
-  const [pick, setPick] = useState7("");
-  const [busy, setBusy] = useState7(null);
-  const known = new Map(containers.map((c) => [c.name, c]));
-  const free = containers.filter((c) => !usedBy.includes(c.name) && !c.self);
-  async function link(container, connect) {
-    const question = connect ? `\u201E${container}\u201C mit dem Netz \u201E${title}\u201C verbinden? Der Container kann danach die anderen Container in diesem Netz erreichen und sie ihn.` : `\u201E${container}\u201C vom Netz \u201E${title}\u201C trennen? Dienste, die ihn \xFCber dieses Netz erreichen, finden ihn danach nicht mehr.`;
-    const last = !connect && networksOf(container) === 1 ? " Es ist sein einziges Netz: Danach hat er kein Netz mehr, keine ver\xF6ffentlichten Ports und keinen Zugang ins Internet." : "";
-    const ok = await deck().confirmDialog(question + last + stackNote(known.get(container), connect), {
-      title: connect ? "Mit Netz verbinden" : "Vom Netz trennen",
-      danger: !connect,
-      confirmLabel: connect ? "Verbinden" : "Trennen"
-    });
-    if (!ok) return;
-    setBusy(container);
-    const key = `${container}:${connect ? "connect" : "disconnect"}`;
-    try {
-      const action = connect ? "docker.network_connect" : "docker.network_disconnect";
-      const reason = connect ? "Container \xFCber die Docker-Seite mit einem Netz verbinden." : "Container \xFCber die Docker-Seite von einem Netz trennen.";
-      const result = await hostAction(hostId, action, reason, actionSignal(), { network, container });
-      onDone(`${connect ? "Verbinden" : "Trennen"}: ${result.text}`, { waiting: result.waiting, failed: result.failed, key, actionId: result.actionId });
-      if (!result.failed) setPick("");
-    } catch (err) {
-      onDone(`Fehler: ${errorMessage(err)}`, { waiting: false, failed: true, key });
-    } finally {
-      setBusy(null);
-    }
-  }
-  return /* @__PURE__ */ jsxs8("div", { className: "mt-1 flex w-full flex-col gap-1.5 bg-black/20 p-2 text-xs panel", "data-testid": `network-links-${title}`, children: [
-    usedBy.length === 0 && /* @__PURE__ */ jsx9("p", { className: "opacity-70", children: "An diesem Netz h\xE4ngt noch kein Container." }),
-    usedBy.map((name) => {
-      const entry = known.get(name);
-      return /* @__PURE__ */ jsxs8("p", { className: "flex flex-wrap items-center gap-2", children: [
-        /* @__PURE__ */ jsxs8("span", { className: "min-w-0 flex-1 break-words", children: [
-          name,
-          entry?.compose_project ? ` (Stack ${entry.compose_project})` : "",
-          entry?.self ? productText(" \u2013 Nodvard Deck selbst, bleibt verbunden") : ""
-        ] }),
-        pending.has(`${name}:disconnect`) ? /* @__PURE__ */ jsx9("span", { className: "opacity-70", children: "wartet auf Freigabe" }) : !entry?.self && CONTAINER_RE.test(name) && /* @__PURE__ */ jsx9(Button, { small: true, disabled: busy !== null, onClick: () => void link(name, false), ariaLabel: `Trennen: ${name}`, children: busy === name ? "\u2026" : "Trennen" })
-      ] }, name);
-    }),
-    containers.length === 0 ? /* @__PURE__ */ jsx9("p", { className: "opacity-70", children: "Auf diesem Server gibt es keine Container." }) : free.length > 0 ? /* @__PURE__ */ jsxs8("div", { className: "flex flex-wrap items-center gap-2", children: [
-      /* @__PURE__ */ jsxs8(
-        "select",
-        {
-          "aria-label": `Container f\xFCr ${title}`,
-          value: pick,
-          onChange: (e) => setPick(e.target.value),
-          disabled: busy !== null,
-          className: "min-w-0 flex-1 rounded border border-white/10 bg-black/25 px-2 py-1 outline-none focus:border-[var(--color-accent)]",
-          children: [
-            /* @__PURE__ */ jsx9("option", { value: "", disabled: true, children: "Container w\xE4hlen \u2026" }),
-            free.map((c) => /* @__PURE__ */ jsxs8("option", { value: c.name, children: [
-              c.name,
-              c.compose_project ? ` (Stack ${c.compose_project})` : ""
-            ] }, c.name))
-          ]
-        }
-      ),
-      pick && pending.has(`${pick}:connect`) ? /* @__PURE__ */ jsx9("span", { className: "opacity-70", children: "wartet auf Freigabe" }) : /* @__PURE__ */ jsx9(Button, { small: true, disabled: busy !== null || !pick, onClick: () => void link(pick, true), children: busy === pick && pick ? "\u2026" : "Verbinden" })
-    ] }) : /* @__PURE__ */ jsx9("p", { className: "opacity-70", children: "Alle \xFCbrigen Container dieses Servers h\xE4ngen schon an diesem Netz." })
-  ] });
-}
-
-// src/pendingActions.ts
-import { useEffect as useEffect6, useRef as useRef3, useState as useState8 } from "react";
-var OPEN = /* @__PURE__ */ new Set(["proposed", "approved", "executing"]);
-function usePendingActions(onSettled) {
-  const [pending, setPending] = useState8(/* @__PURE__ */ new Map());
-  const settled = useRef3(onSettled);
-  settled.current = onSettled;
-  useEffect6(() => {
-    const watched = [...pending].filter((entry) => Boolean(entry[1]));
-    if (watched.length === 0) return;
-    const controller = new AbortController();
-    let asking = false;
-    const timer = setInterval(() => {
-      if (asking || document.hidden) return;
-      asking = true;
-      void (async () => {
-        const done = /* @__PURE__ */ new Map();
-        for (const [key, id] of watched) {
-          try {
-            const res = await authedFetch(`/actions/${encodeURIComponent(id)}`, { signal: controller.signal });
-            const body = res.ok ? await res.json() : null;
-            if (res.status === 404 || body && !OPEN.has(body.status ?? "")) done.set(key, body);
-          } catch {
-          }
-        }
-        asking = false;
-        if (done.size === 0 || controller.signal.aborted) return;
-        setPending((map2) => {
-          const next = new Map(map2);
-          for (const key of done.keys()) next.delete(key);
-          return next;
-        });
-        settled.current(done);
-      })();
-    }, ACTION_POLL_INTERVAL_MS);
-    return () => {
-      controller.abort();
-      clearInterval(timer);
-    };
-  }, [pending]);
-  return {
-    keys: new Set(pending.keys()),
-    add: (key, actionId) => setPending((map2) => new Map(map2).set(key, actionId))
-  };
-}
-
-// src/Resources.tsx
-import { Fragment as Fragment6, jsx as jsx10, jsxs as jsxs9 } from "react/jsx-runtime";
-var RESOURCE_TABS = [
-  { kind: "images", label: "Images" },
-  { kind: "volumes", label: "Volumes" },
-  { kind: "networks", label: "Netze" }
-];
-var TEXT = {
-  images: {
-    what: "Die Liste der Images",
-    noun: "Images",
-    action: "docker.image_remove",
-    label: "Image l\xF6schen",
-    empty: "Auf diesem Server liegen keine Images.",
-    hint: "Gel\xF6scht werden kann nur ein Image, das kein Container nutzt, auch kein gestoppter.",
-    confirm: (title) => `Image \u201E${title}\u201C l\xF6schen? Braucht es sp\xE4ter ein Container, l\xE4dt Docker es neu herunter; ein selbst gebautes muss neu gebaut werden.`
-  },
-  volumes: {
-    what: "Die Liste der Volumes",
-    noun: "Volumes",
-    action: "docker.volume_remove",
-    label: "Volume l\xF6schen",
-    empty: "Auf diesem Server gibt es keine Volumes.",
-    hint: "Volumes enthalten die Daten deiner Container. Gel\xF6scht werden kann nur, was kein Container mehr nutzt.",
-    confirm: (title) => `Volume \u201E${title}\u201C l\xF6schen? Die Daten darin sind dann weg, das l\xE4sst sich nicht r\xFCckg\xE4ngig machen.`
-  },
-  networks: {
-    what: "Die Liste der Netze",
-    noun: "Netze",
-    action: "docker.network_remove",
-    label: "Netz l\xF6schen",
-    empty: "Auf diesem Server gibt es keine Netze.",
-    hint: "Die eingebauten Netze von Docker bleiben immer. Ein Netz, an dem noch ein Container h\xE4ngt, auch ein gestoppter, bleibt ebenfalls. Anlegen, Verbinden und Trennen gehen \xFCber die Freigabe.",
-    confirm: (title) => `Netz \u201E${title}\u201C l\xF6schen? Ein Compose-Projekt legt es beim n\xE4chsten Start wieder an.`
-  }
-};
-var size = (bytes) => bytes == null ? "Gr\xF6\xDFe unbekannt" : formatBytes(bytes);
-var PRUNE_KEY = "aufr\xE4umen:images";
-var PRUNE_LABEL = "Ungenutzte Images aufr\xE4umen";
-function day(text) {
-  const [y, m, d] = text.slice(0, 10).split("-").map(Number);
-  return y && m && d ? `${d}.${m}.${y}` : text.slice(0, 10);
-}
-function imageRow(i) {
-  return {
-    key: i.id,
-    title: i.names.length ? i.names.join(", ") : `ohne Namen (${i.short_id})`,
-    muted: i.dangling,
-    facts: [size(i.size_bytes), ...i.created_at ? [`erstellt am ${day(i.created_at)}`] : []],
-    builtin: false,
-    usedBy: i.used_by,
-    inUse: i.in_use,
-    removable: i.removable,
-    payload: { image: i.id },
-    kept: !i.in_use && !i.removable ? keptImage(i) : void 0
-  };
-}
-function keptImage(i) {
-  if (i.rollback) {
-    return productText("Bleibt als R\xFCckweg f\xFCr Nodvard Deck: Ohne dieses Image gibt es nach einem misslungenen Update kein Zur\xFCck.");
-  }
-  if (i.names.length > 1) {
-    return `Hat mehrere Namen; Docker l\xF6scht es erst, wenn nur noch einer \xFCbrig ist. Einen Namen entfernst du im Terminal mit: docker rmi ${i.names[0]}`;
-  }
-  return `Docker nennt eine ungewohnte Kennung, deshalb gibt es hier keinen L\xF6schen-Knopf. L\xF6schen kannst du es im Terminal mit: docker rmi ${i.short_id}`;
-}
-function volumeRow(v) {
-  return {
-    key: v.name,
-    title: v.anonymous ? `anonym (${v.name.slice(0, 12)})` : v.name,
-    muted: v.anonymous,
-    facts: [size(v.size_bytes), ...v.compose_project ? [`Stack ${v.compose_project}`] : [], ...v.driver && v.driver !== "local" ? [v.driver] : []],
-    builtin: false,
-    usedBy: v.used_by,
-    inUse: v.in_use,
-    removable: v.removable,
-    payload: { volume: v.name }
-  };
-}
-function networkRow(n) {
-  const driver = n.driver === "null" ? "ohne Netz" : n.driver ?? "Treiber unbekannt";
-  return {
-    key: n.id,
-    title: n.name,
-    muted: n.builtin,
-    facts: [...driver !== n.name ? [driver] : [], ...n.compose_project ? [`Stack ${n.compose_project}`] : [], ...n.internal ? ["nur intern"] : []],
-    builtin: n.builtin,
-    usedBy: n.used_by,
-    inUse: n.in_use || n.builtin,
-    removable: n.removable,
-    payload: { network: n.id },
-    linkable: linkable(n.name, n.driver)
-  };
-}
-function usage(row) {
-  if (row.usedBy.length) return `benutzt von ${row.usedBy.join(", ")}`;
-  if (row.inUse) return row.builtin ? "" : "von einem Container benutzt";
-  return /* @__PURE__ */ jsxs9(Fragment6, { children: [
-    /* @__PURE__ */ jsx10("span", { className: "text-amber-300", children: "von keinem Container benutzt" }),
-    row.kept && /* @__PURE__ */ jsx10("span", { className: "block opacity-70", children: row.kept })
-  ] });
-}
-function toRows(kind, body) {
-  if (kind === "images") return (body.images ?? []).map(imageRow);
-  if (kind === "volumes") return (body.volumes ?? []).map(volumeRow);
-  return (body.networks ?? []).map(networkRow);
-}
-function ResourceList({ hostId, kind }) {
-  const unmountSignal = useUnmountSignal();
-  const [rows, setRows] = useState9(null);
-  const [error, setError] = useState9(null);
-  const [busy, setBusy] = useState9(null);
-  const [messages, setMessages] = useState9(/* @__PURE__ */ new Map());
-  const [reload, setReload] = useState9(0);
-  const [containers, setContainers] = useState9([]);
-  const [links, setLinks] = useState9(null);
-  const [totalSize, setTotalSize] = useState9(null);
-  const [unknownSizes, setUnknownSizes] = useState9(0);
-  const text = TEXT[kind];
-  function setMessage(key, message) {
-    setMessages((previous) => {
-      const next = new Map(previous);
-      if (message === null) next.delete(key);
-      else next.set(key, message);
-      return next;
-    });
-  }
-  const waiting = usePendingActions((completed) => {
-    for (const [key, action] of completed) {
-      const label = key === PRUNE_KEY ? PRUNE_LABEL : key.startsWith("anlegen:") ? "Netz anlegen" : key.startsWith("holen:") ? "Image holen" : text.label;
-      const outcome = action ? action.status === "succeeded" && action.result?.output || describeActionOutcome(action).text : "Aktion nicht mehr verf\xFCgbar.";
-      setMessage(key, `${label}: ${outcome}`);
-    }
-    setReload((n) => n + 1);
-  });
-  const linkWaiting = usePendingActions((completed) => {
-    for (const [key, action] of completed) {
-      const label = key.endsWith(":connect") ? "Verbinden" : "Trennen";
-      const outcome = action ? action.status === "succeeded" && action.result?.output || describeActionOutcome(action).text : "Aktion nicht mehr verf\xFCgbar.";
-      setMessage(key, `${label}: ${outcome}`);
-    }
-    setReload((n) => n + 1);
-  });
-  useEffect7(() => {
-    const controller = new AbortController();
-    setError(null);
-    fetchJson(`/ext/docker/hosts/${encodeURIComponent(hostId)}/${kind}`, { signal: controller.signal }).then((body) => {
-      if (controller.signal.aborted) return;
-      if (kind === "networks" && typeof body.error === "string" && body.error) setError(body.error);
-      else {
-        setRows(toRows(kind, body));
-        setContainers(body.containers ?? []);
-        setTotalSize(typeof body.total_size_bytes === "number" ? body.total_size_bytes : null);
-        setUnknownSizes(typeof body.unknown_size_count === "number" ? body.unknown_size_count : 0);
-      }
-    }).catch((err) => {
-      if (!controller.signal.aborted) setError(errorMessage(err));
-    });
-    return () => controller.abort();
-  }, [hostId, kind, reload]);
-  async function remove(row) {
-    const ok = await deck().confirmDialog(text.confirm(row.title), { title: text.label, danger: true, confirmLabel: "L\xF6schen" });
-    if (!ok) return;
-    setBusy(row.key);
-    setMessage(row.key, null);
-    try {
-      const result = await hostAction(hostId, text.action, `${text.label} \xFCber die Docker-Seite.`, unmountSignal(), row.payload);
-      setMessage(row.key, `${text.label}: ${result.text}`);
-      if (result.waiting) waiting.add(row.key, result.actionId);
-      setReload((n) => n + 1);
-    } catch (err) {
-      setMessage(row.key, `Fehler: ${errorMessage(err)}`);
-    } finally {
-      setBusy(null);
-    }
-  }
-  async function pruneImages() {
-    setBusy(PRUNE_KEY);
-    try {
-      const ok = await deck().confirmDialog(
-        "Images ohne Namen l\xF6schen, die kein Container nutzt, auch kein gestoppter? Benannte Images bleiben erhalten. Selbst gebaute Images ohne Namen musst du bei Bedarf neu bauen.",
-        { title: PRUNE_LABEL, danger: true, confirmLabel: "Aufr\xE4umen" }
-      );
-      if (!ok) return;
-      setMessage(PRUNE_KEY, null);
-      const result = await hostAction(hostId, "docker.prune_images", "Ungenutzte Images \xFCber die Docker-Seite aufr\xE4umen.", unmountSignal());
-      setMessage(PRUNE_KEY, `${PRUNE_LABEL}: ${result.text}`);
-      if (result.waiting) waiting.add(PRUNE_KEY, result.actionId);
-      else setReload((n) => n + 1);
-    } catch (err) {
-      setMessage(PRUNE_KEY, `Fehler: ${errorMessage(err)}`);
-    } finally {
-      setBusy(null);
-    }
-  }
-  function started(message, waitingFor) {
-    const key = `${kind === "images" ? "holen" : "anlegen"}:${waitingFor ?? message}`;
-    setMessage(key, message);
-    if (waitingFor) waiting.add(key, waitingFor);
-    setReload((n) => n + 1);
-  }
-  const canRemove = deck().hasPermission("hosts.execute");
-  const buttons = (row) => canRemove && (kind === "networks" && row.linkable || row.removable);
-  return /* @__PURE__ */ jsxs9("div", { "data-testid": `resources-${kind}`, children: [
-    messages.size > 0 && /* @__PURE__ */ jsx10("p", { className: "mb-2 text-sm opacity-90", role: "status", children: [...messages.values()].join(" ") }),
-    error ? /* @__PURE__ */ jsx10(LoadError, { what: text.what, error, onRetry: () => setReload((n) => n + 1) }) : !rows ? /* @__PURE__ */ jsxs9("p", { className: "text-sm opacity-60", children: [
-      "Lade die ",
-      text.noun,
-      " \u2026 Das dauert ein paar Sekunden."
-    ] }) : /* @__PURE__ */ jsxs9(Fragment6, { children: [
-      /* @__PURE__ */ jsx10("p", { className: "mb-2 text-xs opacity-60", children: text.hint }),
-      kind === "images" && /* @__PURE__ */ jsxs9("div", { className: "mb-3 flex flex-wrap items-center gap-3", children: [
-        /* @__PURE__ */ jsx10("p", { className: "text-sm", children: totalSize === null ? "Gesamtgr\xF6\xDFe unbekannt" : `Gesamtgr\xF6\xDFe: ${formatBytes(totalSize)}${unknownSizes ? " (teilweise unbekannt)" : ""}` }),
-        canRemove && /* @__PURE__ */ jsx10(Button, { small: true, variant: "danger", disabled: busy !== null || waiting.keys.has(PRUNE_KEY), onClick: () => void pruneImages(), children: PRUNE_LABEL })
-      ] }),
-      kind === "images" && canRemove && /* @__PURE__ */ jsx10(ImagePull, { hostId, onDone: started }),
-      kind === "networks" && canRemove && /* @__PURE__ */ jsx10(NetworkCreate, { hostId, onDone: started }),
-      rows.length === 0 && /* @__PURE__ */ jsx10("p", { className: "text-sm opacity-70", children: text.empty }),
-      /* @__PURE__ */ jsx10("ul", { className: CARD_LIST, children: rows.map((row) => /* @__PURE__ */ jsxs9(
-        "li",
-        {
-          className: `${CARD_ITEM} flex flex-col gap-1 sm:flex-row sm:flex-wrap sm:items-center sm:gap-x-3 sm:gap-y-1`,
-          "data-testid": `resource-${row.key}`,
-          children: [
-            /* @__PURE__ */ jsxs9("div", { className: "min-w-0 flex-1", children: [
-              /* @__PURE__ */ jsxs9("p", { className: `break-words ${row.muted ? "opacity-70" : ""}`, children: [
-                row.title,
-                " ",
-                row.builtin && /* @__PURE__ */ jsx10(Badge, { children: "eingebaut" })
-              ] }),
-              /* @__PURE__ */ jsx10("p", { className: "text-xs opacity-60", children: row.facts.join(" \xB7 ") })
-            ] }),
-            /* @__PURE__ */ jsx10("p", { className: "text-xs opacity-80 max-sm:empty:hidden md:w-64", children: usage(row) }),
-            /* @__PURE__ */ jsxs9("div", { className: `${buttons(row) ? "flex" : "hidden"} flex-wrap items-center gap-1.5 sm:contents`, "data-testid": `resource-buttons-${row.key}`, children: [
-              kind === "networks" && canRemove && row.linkable && /* @__PURE__ */ jsx10(Button, { small: true, pressed: links === row.key, onClick: () => setLinks(links === row.key ? null : row.key), ariaLabel: `Container verbinden: ${row.title}`, children: "Container verbinden" }),
-              canRemove && /* @__PURE__ */ jsxs9("div", { className: "empty:hidden sm:w-20 sm:shrink-0 sm:text-right sm:empty:block", children: [
-                row.removable && waiting.keys.has(row.key) && /* @__PURE__ */ jsx10("span", { className: "text-xs opacity-70", children: "wartet auf Freigabe" }),
-                row.removable && !waiting.keys.has(row.key) && /* @__PURE__ */ jsx10(Button, { small: true, variant: "danger", disabled: busy !== null, onClick: () => void remove(row), ariaLabel: `${text.label}: ${row.title}`, children: busy === row.key ? "\u2026" : "L\xF6schen" })
-              ] })
-            ] }),
-            kind === "networks" && links === row.key && /* @__PURE__ */ jsx10(
-              NetworkLinks,
-              {
-                hostId,
-                network: row.payload.network,
-                title: row.title,
-                usedBy: row.usedBy,
-                containers,
-                actionSignal: unmountSignal,
-                networksOf: (name) => rows.filter((r) => r.usedBy.includes(name)).length,
-                pending: new Set([...linkWaiting.keys].filter((k) => k.startsWith(`${row.key}:`)).map((k) => k.slice(row.key.length + 1))),
-                onDone: (m, outcome) => {
-                  setMessage(`${row.key}:${outcome.key}`, m);
-                  if (outcome.waiting) linkWaiting.add(`${row.key}:${outcome.key}`, outcome.actionId);
-                  if (!outcome.failed) setLinks(null);
-                  setReload((n) => n + 1);
-                }
-              }
-            )
-          ]
-        },
-        row.key
-      )) })
-    ] })
-  ] });
-}
-function ResourcesSection({ kind, hostId, onHost, empty }) {
-  return /* @__PURE__ */ jsx10(HostSection, { hostId, onHost, empty, children: (id) => /* @__PURE__ */ jsx10(ResourceList, { hostId: id, kind }, `${id}:${kind}`) });
-}
-function HostSection({ hostId, onHost, empty, children }) {
-  const [hosts, setHosts] = useState9(null);
-  const [error, setError] = useState9(null);
-  const [reload, setReload] = useState9(0);
-  useEffect7(() => {
-    const controller = new AbortController();
-    setError(null);
-    fetchJson("/ext/docker/hosts", { signal: controller.signal }).then((body) => {
-      if (!controller.signal.aborted) setHosts(body.hosts ?? []);
-    }).catch((err) => {
-      if (!controller.signal.aborted) setError(errorMessage(err));
-    });
-    return () => controller.abort();
-  }, [reload]);
-  if (error) return /* @__PURE__ */ jsx10(LoadError, { what: "Die Liste der Docker-Server", error, onRetry: () => setReload((n) => n + 1) });
-  if (!hosts) return /* @__PURE__ */ jsx10("p", { className: "text-sm opacity-60", children: "Lade die Docker-Server \u2026" });
-  const current = hosts.find((h) => h.id === hostId) ?? hosts[0];
-  if (!current) return /* @__PURE__ */ jsx10(Fragment6, { children: empty });
-  return /* @__PURE__ */ jsxs9("section", { children: [
-    hosts.length > 1 && /* @__PURE__ */ jsxs9("label", { className: "mb-3 flex items-center gap-2 text-sm", children: [
-      "Server",
-      /* @__PURE__ */ jsx10(
-        "select",
-        {
-          value: current.id,
-          onChange: (e) => onHost(e.target.value),
-          className: "rounded-lg border border-white/10 bg-black/25 px-2 py-1 text-sm outline-none focus:border-[var(--color-accent)]",
-          children: hosts.map((h) => /* @__PURE__ */ jsxs9("option", { value: h.id, children: [
-            h.name,
-            h.mode === "operate" ? " (nur bedienen)" : ""
-          ] }, h.id))
-        }
-      )
-    ] }),
-    current.mode === "operate" ? /* @__PURE__ */ jsx10(OperateNote, { hostId: current.id, name: current.name }) : children(current.id)
-  ] });
-}
+import { useEffect as useEffect10, useState as useState13 } from "react";
 
 // src/StackEditor.tsx
-import { useEffect as useEffect8, useRef as useRef5, useState as useState11 } from "react";
+import { useEffect as useEffect9, useRef as useRef5, useState as useState12 } from "react";
 
 // src/DiffView.tsx
 import { useMemo as useMemo3 } from "react";
@@ -1733,29 +1912,29 @@ function hunks(lines, context = 2) {
 }
 
 // src/DiffView.tsx
-import { jsx as jsx11, jsxs as jsxs10 } from "react/jsx-runtime";
+import { jsx as jsx12, jsxs as jsxs11 } from "react/jsx-runtime";
 var TONE = { "+": "bg-emerald-500/15 text-emerald-200", "-": "bg-red-500/15 text-red-200", " ": "opacity-70" };
 function DiffView({ before, after, open }) {
   const diff = useMemo3(() => lineDiff(before, after), [before, after]);
   if (!diff.added && !diff.removed) return null;
-  return /* @__PURE__ */ jsxs10("details", { open, "data-testid": "stack-diff", children: [
-    /* @__PURE__ */ jsxs10("summary", { className: "cursor-pointer select-none opacity-80", children: [
+  return /* @__PURE__ */ jsxs11("details", { open, "data-testid": "stack-diff", children: [
+    /* @__PURE__ */ jsxs11("summary", { className: "cursor-pointer select-none opacity-80", children: [
       "Unterschied zur Datei auf dem Server: +",
       diff.added,
       " \u2212",
       diff.removed,
       " Zeilen"
     ] }),
-    diff.lines ? /* @__PURE__ */ jsx11("pre", { className: "mt-1 max-h-72 overflow-auto rounded bg-black/60 p-2 font-mono text-[11px] leading-snug", children: hunks(diff.lines).map((line, index) => line ? /* @__PURE__ */ jsxs10("div", { className: TONE[line.kind], children: [
+    diff.lines ? /* @__PURE__ */ jsx12("pre", { className: "mt-1 max-h-72 overflow-auto rounded bg-black/60 p-2 font-mono text-[11px] leading-snug", children: hunks(diff.lines).map((line, index) => line ? /* @__PURE__ */ jsxs11("div", { className: TONE[line.kind], children: [
       line.kind,
       " ",
       line.text
-    ] }, index) : /* @__PURE__ */ jsx11("div", { className: "opacity-40", children: "\u2026" }, index)) }) : /* @__PURE__ */ jsx11("p", { className: "opacity-70", children: "So viele \xC4nderungen lassen sich hier nicht Zeile f\xFCr Zeile zeigen." })
+    ] }, index) : /* @__PURE__ */ jsx12("div", { className: "opacity-40", children: "\u2026" }, index)) }) : /* @__PURE__ */ jsx12("p", { className: "opacity-70", children: "So viele \xC4nderungen lassen sich hier nicht Zeile f\xFCr Zeile zeigen." })
   ] });
 }
 
 // src/StackForm.tsx
-import { useMemo as useMemo4, useRef as useRef4, useState as useState10 } from "react";
+import { useMemo as useMemo4, useRef as useRef4, useState as useState11 } from "react";
 
 // ../../../frontend/node_modules/yaml/browser/dist/nodes/identity.js
 var ALIAS = /* @__PURE__ */ Symbol.for("yaml.alias");
@@ -8456,7 +8635,7 @@ ${indent}${" ".repeat(unit)}${key.text}: ${value.text}
 }
 
 // src/StackForm.tsx
-import { Fragment as Fragment7, jsx as jsx12, jsxs as jsxs11 } from "react/jsx-runtime";
+import { Fragment as Fragment7, jsx as jsx13, jsxs as jsxs12 } from "react/jsx-runtime";
 var RESTART = [
   ["", "Kein Eintrag (startet nicht von selbst neu)"],
   ["unless-stopped", "Neu starten, au\xDFer von Hand gestoppt"],
@@ -8470,8 +8649,8 @@ var LISTS = [
 ];
 var small = `${inputClass} !px-2 !py-1 !text-xs`;
 function EditField({ label, value, placeholder, disabled, onEdit, onStart, onEnd }) {
-  const [draft, setDraft] = useState10(null);
-  return /* @__PURE__ */ jsx12(
+  const [draft, setDraft] = useState11(null);
+  return /* @__PURE__ */ jsx13(
     "input",
     {
       "aria-label": label,
@@ -8496,13 +8675,13 @@ function EditField({ label, value, placeholder, disabled, onEdit, onStart, onEnd
   );
 }
 function Locked({ reason }) {
-  return /* @__PURE__ */ jsx12("p", { className: "text-amber-300/90", children: reason });
+  return /* @__PURE__ */ jsx13("p", { className: "text-amber-300/90", children: reason });
 }
 function StackForm({ text, onChange, disabled }) {
   const form = useMemo4(() => readForm(text), [text]);
-  const [problem, setProblem] = useState10(null);
-  const [adding, setAdding] = useState10({});
-  const [service, setService] = useState10({ name: "", image: "" });
+  const [problem, setProblem] = useState11(null);
+  const [adding, setAdding] = useState11({});
+  const [service, setService] = useState11({ name: "", image: "" });
   const base = useRef4(null);
   function run(op, fromBase = false) {
     const out = applyOp(fromBase && base.current != null ? base.current : text, op);
@@ -8519,7 +8698,7 @@ function StackForm({ text, onChange, disabled }) {
   }, onEnd: () => {
     base.current = null;
   }, disabled };
-  if (form.locked) return /* @__PURE__ */ jsx12(Locked, { reason: form.locked });
+  if (form.locked) return /* @__PURE__ */ jsx13(Locked, { reason: form.locked });
   function addTo(key, op) {
     if (run(op)) setAdding((all) => ({ ...all, [key]: "" }));
   }
@@ -8527,11 +8706,11 @@ function StackForm({ text, onChange, disabled }) {
     const data = svc[field];
     const key = `${svc.name}/${field}`;
     const draft = adding[key] ?? "";
-    return /* @__PURE__ */ jsxs11("div", { className: "flex flex-col gap-1", children: [
-      /* @__PURE__ */ jsx12("span", { className: "opacity-70", children: label }),
-      data.locked ? /* @__PURE__ */ jsx12(Locked, { reason: data.locked }) : /* @__PURE__ */ jsxs11(Fragment7, { children: [
-        data.items.map((item, index) => /* @__PURE__ */ jsxs11("div", { className: "flex items-center gap-1.5", children: [
-          item.editable ? /* @__PURE__ */ jsx12(
+    return /* @__PURE__ */ jsxs12("div", { className: "flex flex-col gap-1", children: [
+      /* @__PURE__ */ jsx13("span", { className: "opacity-70", children: label }),
+      data.locked ? /* @__PURE__ */ jsx13(Locked, { reason: data.locked }) : /* @__PURE__ */ jsxs12(Fragment7, { children: [
+        data.items.map((item, index) => /* @__PURE__ */ jsxs12("div", { className: "flex items-center gap-1.5", children: [
+          item.editable ? /* @__PURE__ */ jsx13(
             EditField,
             {
               label: `${label} ${index + 1} von ${svc.name}`,
@@ -8539,8 +8718,8 @@ function StackForm({ text, onChange, disabled }) {
               ...typing,
               onEdit: (value) => run({ op: "setItem", service: svc.name, field, index, value }, true)
             }
-          ) : /* @__PURE__ */ jsx12("span", { className: "flex-1 break-all font-mono opacity-80", title: "Ausf\xFChrlich geschrieben, bitte im Text \xE4ndern.", children: item.value }),
-          /* @__PURE__ */ jsx12(
+          ) : /* @__PURE__ */ jsx13("span", { className: "flex-1 break-all font-mono opacity-80", title: "Ausf\xFChrlich geschrieben, bitte im Text \xE4ndern.", children: item.value }),
+          /* @__PURE__ */ jsx13(
             Button,
             {
               small: true,
@@ -8551,8 +8730,8 @@ function StackForm({ text, onChange, disabled }) {
             }
           )
         ] }, index)),
-        /* @__PURE__ */ jsxs11("div", { className: "flex items-center gap-1.5", children: [
-          /* @__PURE__ */ jsx12(
+        /* @__PURE__ */ jsxs12("div", { className: "flex items-center gap-1.5", children: [
+          /* @__PURE__ */ jsx13(
             "input",
             {
               "aria-label": `${label} f\xFCr ${svc.name} hinzuf\xFCgen`,
@@ -8564,9 +8743,9 @@ function StackForm({ text, onChange, disabled }) {
               onChange: (event) => setAdding((all) => ({ ...all, [key]: event.target.value }))
             }
           ),
-          /* @__PURE__ */ jsx12(Button, { small: true, disabled: disabled || !draft.trim(), onClick: () => addTo(key, { op: "addItem", service: svc.name, field, value: draft.trim() }), children: "Hinzuf\xFCgen" })
+          /* @__PURE__ */ jsx13(Button, { small: true, disabled: disabled || !draft.trim(), onClick: () => addTo(key, { op: "addItem", service: svc.name, field, value: draft.trim() }), children: "Hinzuf\xFCgen" })
         ] }),
-        /* @__PURE__ */ jsx12("span", { className: "opacity-60", children: hint })
+        /* @__PURE__ */ jsx13("span", { className: "opacity-60", children: hint })
       ] })
     ] }, field);
   }
@@ -8575,12 +8754,12 @@ function StackForm({ text, onChange, disabled }) {
     const keyDraft = adding[`${svc.name}/env-key`] ?? "";
     const valueDraft = adding[`${svc.name}/env-value`] ?? "";
     const keyOk = ENV_KEY_RE.test(keyDraft);
-    return /* @__PURE__ */ jsxs11("div", { className: "flex flex-col gap-1", children: [
-      /* @__PURE__ */ jsx12("span", { className: "opacity-70", children: "Umgebungsvariablen" }),
-      env.locked ? /* @__PURE__ */ jsx12(Locked, { reason: env.locked }) : /* @__PURE__ */ jsxs11(Fragment7, { children: [
-        env.entries.map((entry, index) => /* @__PURE__ */ jsxs11("div", { className: "flex items-center gap-1.5", children: [
-          /* @__PURE__ */ jsx12("span", { className: "w-2/5 shrink-0 break-all font-mono", children: entry.key }),
-          entry.editable ? /* @__PURE__ */ jsx12(
+    return /* @__PURE__ */ jsxs12("div", { className: "flex flex-col gap-1", children: [
+      /* @__PURE__ */ jsx13("span", { className: "opacity-70", children: "Umgebungsvariablen" }),
+      env.locked ? /* @__PURE__ */ jsx13(Locked, { reason: env.locked }) : /* @__PURE__ */ jsxs12(Fragment7, { children: [
+        env.entries.map((entry, index) => /* @__PURE__ */ jsxs12("div", { className: "flex items-center gap-1.5", children: [
+          /* @__PURE__ */ jsx13("span", { className: "w-2/5 shrink-0 break-all font-mono", children: entry.key }),
+          entry.editable ? /* @__PURE__ */ jsx13(
             EditField,
             {
               label: `Wert von ${entry.key} in ${svc.name}`,
@@ -8588,8 +8767,8 @@ function StackForm({ text, onChange, disabled }) {
               ...typing,
               onEdit: (value) => run({ op: "setEnv", service: svc.name, key: entry.key, value }, true)
             }
-          ) : /* @__PURE__ */ jsx12("span", { className: "flex-1 break-all font-mono opacity-80", title: "Besonders geschrieben, bitte im Text \xE4ndern.", children: entry.value }),
-          /* @__PURE__ */ jsx12(
+          ) : /* @__PURE__ */ jsx13("span", { className: "flex-1 break-all font-mono opacity-80", title: "Besonders geschrieben, bitte im Text \xE4ndern.", children: entry.value }),
+          /* @__PURE__ */ jsx13(
             Button,
             {
               small: true,
@@ -8600,8 +8779,8 @@ function StackForm({ text, onChange, disabled }) {
             }
           )
         ] }, `${entry.key}-${index}`)),
-        /* @__PURE__ */ jsxs11("div", { className: "flex items-center gap-1.5", children: [
-          /* @__PURE__ */ jsx12(
+        /* @__PURE__ */ jsxs12("div", { className: "flex items-center gap-1.5", children: [
+          /* @__PURE__ */ jsx13(
             "input",
             {
               "aria-label": `Name der neuen Variable f\xFCr ${svc.name}`,
@@ -8613,7 +8792,7 @@ function StackForm({ text, onChange, disabled }) {
               onChange: (event) => setAdding((all) => ({ ...all, [`${svc.name}/env-key`]: event.target.value }))
             }
           ),
-          /* @__PURE__ */ jsx12(
+          /* @__PURE__ */ jsx13(
             "input",
             {
               "aria-label": `Wert der neuen Variable f\xFCr ${svc.name}`,
@@ -8625,7 +8804,7 @@ function StackForm({ text, onChange, disabled }) {
               onChange: (event) => setAdding((all) => ({ ...all, [`${svc.name}/env-value`]: event.target.value }))
             }
           ),
-          /* @__PURE__ */ jsx12(
+          /* @__PURE__ */ jsx13(
             Button,
             {
               small: true,
@@ -8637,26 +8816,26 @@ function StackForm({ text, onChange, disabled }) {
             }
           )
         ] }),
-        env.list && /* @__PURE__ */ jsx12("span", { className: "opacity-60", children: "Steht in der Datei als Liste \u201ENAME=Wert\u201C und bleibt so." })
+        env.list && /* @__PURE__ */ jsx13("span", { className: "opacity-60", children: "Steht in der Datei als Liste \u201ENAME=Wert\u201C und bleibt so." })
       ] })
     ] });
   }
   const nameTaken = form.services.some((s) => s.name === service.name);
-  return /* @__PURE__ */ jsxs11("div", { className: "flex flex-col gap-3", "data-testid": "stack-form", children: [
-    /* @__PURE__ */ jsx12("p", { className: "opacity-70", children: "Das Formular \xE4ndert nur die Stellen, die du hier bearbeitest. Kommentare und der Rest der Datei bleiben, wie sie sind; alles Weitere geht im Text." }),
-    form.notes.map((note) => /* @__PURE__ */ jsx12("p", { className: "opacity-70", children: note }, note)),
-    problem && /* @__PURE__ */ jsx12("p", { className: "text-red-400", role: "alert", children: problem }),
-    form.services.length === 0 && /* @__PURE__ */ jsx12("p", { className: "opacity-70", children: "Noch kein Dienst in der Datei." }),
-    form.services.map((svc) => /* @__PURE__ */ jsxs11("section", { className: "flex flex-col gap-2 rounded border border-white/10 p-2", "aria-label": `Dienst ${svc.name}`, children: [
-      /* @__PURE__ */ jsxs11("h4", { className: "font-semibold", children: [
+  return /* @__PURE__ */ jsxs12("div", { className: "flex flex-col gap-3", "data-testid": "stack-form", children: [
+    /* @__PURE__ */ jsx13("p", { className: "opacity-70", children: "Das Formular \xE4ndert nur die Stellen, die du hier bearbeitest. Kommentare und der Rest der Datei bleiben, wie sie sind; alles Weitere geht im Text." }),
+    form.notes.map((note) => /* @__PURE__ */ jsx13("p", { className: "opacity-70", children: note }, note)),
+    problem && /* @__PURE__ */ jsx13("p", { className: "text-red-400", role: "alert", children: problem }),
+    form.services.length === 0 && /* @__PURE__ */ jsx13("p", { className: "opacity-70", children: "Noch kein Dienst in der Datei." }),
+    form.services.map((svc) => /* @__PURE__ */ jsxs12("section", { className: "flex flex-col gap-2 rounded border border-white/10 p-2", "aria-label": `Dienst ${svc.name}`, children: [
+      /* @__PURE__ */ jsxs12("h4", { className: "font-semibold", children: [
         "Dienst \u201E",
         svc.name,
         "\u201C"
       ] }),
-      svc.locked ? /* @__PURE__ */ jsx12(Locked, { reason: svc.locked }) : /* @__PURE__ */ jsxs11(Fragment7, { children: [
-        /* @__PURE__ */ jsxs11("label", { className: "flex flex-col gap-1", children: [
-          /* @__PURE__ */ jsx12("span", { className: "opacity-70", children: "Image" }),
-          svc.imageLocked ? /* @__PURE__ */ jsx12(Locked, { reason: svc.imageLocked }) : /* @__PURE__ */ jsx12(
+      svc.locked ? /* @__PURE__ */ jsx13(Locked, { reason: svc.locked }) : /* @__PURE__ */ jsxs12(Fragment7, { children: [
+        /* @__PURE__ */ jsxs12("label", { className: "flex flex-col gap-1", children: [
+          /* @__PURE__ */ jsx13("span", { className: "opacity-70", children: "Image" }),
+          svc.imageLocked ? /* @__PURE__ */ jsx13(Locked, { reason: svc.imageLocked }) : /* @__PURE__ */ jsx13(
             EditField,
             {
               label: `Image von ${svc.name}`,
@@ -8667,9 +8846,9 @@ function StackForm({ text, onChange, disabled }) {
             }
           )
         ] }),
-        /* @__PURE__ */ jsxs11("label", { className: "flex flex-col gap-1", children: [
-          /* @__PURE__ */ jsx12("span", { className: "opacity-70", children: "Neustart" }),
-          svc.restartLocked ? /* @__PURE__ */ jsx12(Locked, { reason: svc.restartLocked }) : /* @__PURE__ */ jsxs11(
+        /* @__PURE__ */ jsxs12("label", { className: "flex flex-col gap-1", children: [
+          /* @__PURE__ */ jsx13("span", { className: "opacity-70", children: "Neustart" }),
+          svc.restartLocked ? /* @__PURE__ */ jsx13(Locked, { reason: svc.restartLocked }) : /* @__PURE__ */ jsxs12(
             "select",
             {
               "aria-label": `Neustart von ${svc.name}`,
@@ -8678,8 +8857,8 @@ function StackForm({ text, onChange, disabled }) {
               disabled,
               onChange: (event) => run(event.target.value ? { op: "set", service: svc.name, field: "restart", value: event.target.value } : { op: "unset", service: svc.name, field: "restart" }),
               children: [
-                svc.restart && !RESTART.some(([v]) => v === svc.restart) && /* @__PURE__ */ jsx12("option", { value: svc.restart, children: svc.restart }),
-                RESTART.map(([value, label]) => /* @__PURE__ */ jsx12("option", { value, children: label }, value))
+                svc.restart && !RESTART.some(([v]) => v === svc.restart) && /* @__PURE__ */ jsx13("option", { value: svc.restart, children: svc.restart }),
+                RESTART.map(([value, label]) => /* @__PURE__ */ jsx13("option", { value, children: label }, value))
               ]
             }
           )
@@ -8688,8 +8867,8 @@ function StackForm({ text, onChange, disabled }) {
         environment(svc)
       ] })
     ] }, svc.name)),
-    /* @__PURE__ */ jsxs11("div", { className: "flex flex-wrap items-center gap-1.5", children: [
-      /* @__PURE__ */ jsx12(
+    /* @__PURE__ */ jsxs12("div", { className: "flex flex-wrap items-center gap-1.5", children: [
+      /* @__PURE__ */ jsx13(
         "input",
         {
           "aria-label": "Name des neuen Dienstes",
@@ -8701,7 +8880,7 @@ function StackForm({ text, onChange, disabled }) {
           onChange: (event) => setService((s) => ({ ...s, name: event.target.value }))
         }
       ),
-      /* @__PURE__ */ jsx12(
+      /* @__PURE__ */ jsx13(
         "input",
         {
           "aria-label": "Image des neuen Dienstes",
@@ -8713,7 +8892,7 @@ function StackForm({ text, onChange, disabled }) {
           onChange: (event) => setService((s) => ({ ...s, image: event.target.value }))
         }
       ),
-      /* @__PURE__ */ jsx12(
+      /* @__PURE__ */ jsx13(
         Button,
         {
           small: true,
@@ -8724,13 +8903,13 @@ function StackForm({ text, onChange, disabled }) {
           children: "Dienst hinzuf\xFCgen"
         }
       ),
-      nameTaken && /* @__PURE__ */ jsx12("span", { className: "text-amber-300", children: "Den Namen gibt es schon." })
+      nameTaken && /* @__PURE__ */ jsx13("span", { className: "text-amber-300", children: "Den Namen gibt es schon." })
     ] })
   ] });
 }
 
 // src/StackEditor.tsx
-import { Fragment as Fragment8, jsx as jsx13, jsxs as jsxs12 } from "react/jsx-runtime";
+import { Fragment as Fragment8, jsx as jsx14, jsxs as jsxs13 } from "react/jsx-runtime";
 var JSON_HEADERS = { "Content-Type": "application/json" };
 var RISKY_NOTE = "Kommt so eine Einstellung neu dazu, braucht das Speichern eine Freigabe mit hohem Risiko.";
 var WAITING = "Zum Speichern vorgeschlagen. Es fehlt noch die Freigabe durch einen Admin, siehe \u201EAktionen\u201C.";
@@ -8755,50 +8934,50 @@ async function withResult(action, signal) {
 }
 function CheckResult({ checked, note }) {
   if (!checked) return null;
-  if (checked.error) return /* @__PURE__ */ jsxs12("p", { className: "text-red-400", role: "alert", children: [
+  if (checked.error) return /* @__PURE__ */ jsxs13("p", { className: "text-red-400", role: "alert", children: [
     "Compose lehnt die Datei ab: ",
     checked.error
   ] });
-  if (checked.unverified) return /* @__PURE__ */ jsxs12("p", { className: "text-amber-300", role: "alert", children: [
+  if (checked.unverified) return /* @__PURE__ */ jsxs13("p", { className: "text-amber-300", role: "alert", children: [
     "Nicht gepr\xFCft: ",
     checked.unverified
   ] });
-  return /* @__PURE__ */ jsxs12(Fragment8, { children: [
-    /* @__PURE__ */ jsxs12("p", { className: "text-emerald-300", role: "status", children: [
+  return /* @__PURE__ */ jsxs13(Fragment8, { children: [
+    /* @__PURE__ */ jsxs13("p", { className: "text-emerald-300", role: "status", children: [
       "Compose kann die Datei lesen",
       checked.services.length ? ` (Dienste: ${checked.services.join(", ")})` : "",
       "."
     ] }),
-    checked.warnings.length > 0 && /* @__PURE__ */ jsxs12("div", { className: "text-amber-300", "data-testid": "stack-editor-warnings", children: [
-      /* @__PURE__ */ jsx13("p", { children: "Riskante Einstellungen:" }),
-      /* @__PURE__ */ jsx13("ul", { className: "list-disc pl-5", children: checked.warnings.map((w) => /* @__PURE__ */ jsx13("li", { className: "break-words", children: w }, w)) }),
-      /* @__PURE__ */ jsx13("p", { children: note })
+    checked.warnings.length > 0 && /* @__PURE__ */ jsxs13("div", { className: "text-amber-300", "data-testid": "stack-editor-warnings", children: [
+      /* @__PURE__ */ jsx14("p", { children: "Riskante Einstellungen:" }),
+      /* @__PURE__ */ jsx14("ul", { className: "list-disc pl-5", children: checked.warnings.map((w) => /* @__PURE__ */ jsx14("li", { className: "break-words", children: w }, w)) }),
+      /* @__PURE__ */ jsx14("p", { children: note })
     ] })
   ] });
 }
 function StackEditor({ hostId, project, onClose, onDirty }) {
   const base = `/ext/docker/hosts/${encodeURIComponent(hostId)}/stacks/${encodeURIComponent(project)}`;
-  const [files, setFiles] = useState11(null);
-  const [error, setError] = useState11(null);
-  const [reload, setReload] = useState11(0);
-  const [index, setIndex] = useState11(0);
-  const [text, setText] = useState11("");
-  const [checked, setChecked] = useState11(null);
-  const [busy, setBusy] = useState11(false);
-  const [problem, setProblem] = useState11(null);
-  const [note, setNote] = useState11(null);
-  const [history, setHistory] = useState11(null);
-  const [historyError, setHistoryError] = useState11(null);
-  const [asForm, setAsForm] = useState11(false);
+  const [files, setFiles] = useState12(null);
+  const [error, setError] = useState12(null);
+  const [reload, setReload] = useState12(0);
+  const [index, setIndex] = useState12(0);
+  const [text, setText] = useState12("");
+  const [checked, setChecked] = useState12(null);
+  const [busy, setBusy] = useState12(false);
+  const [problem, setProblem] = useState12(null);
+  const [note, setNote] = useState12(null);
+  const [history, setHistory] = useState12(null);
+  const [historyError, setHistoryError] = useState12(null);
+  const [asForm, setAsForm] = useState12(false);
   const keep = useRef5(null);
   const checkRun = useRef5(0);
   const life = useRef5(null);
-  useEffect8(() => {
+  useEffect9(() => {
     const controller = new AbortController();
     life.current = controller;
     return () => controller.abort();
   }, []);
-  useEffect8(() => {
+  useEffect9(() => {
     const controller = new AbortController();
     setFiles(null);
     setError(null);
@@ -8819,18 +8998,18 @@ function StackEditor({ hostId, project, onClose, onDirty }) {
   }, [base, reload]);
   const file = files?.[index];
   const dirty = editable(file) && forServer(text, file.content) !== file.content;
-  useEffect8(() => {
+  useEffect9(() => {
     onDirty?.(dirty);
   }, [dirty, onDirty]);
-  if (error) return /* @__PURE__ */ jsx13(LoadError, { what: "Die Compose-Datei", error, onRetry: () => setReload((n) => n + 1), compact: true });
-  if (!files) return /* @__PURE__ */ jsx13("p", { className: "text-xs opacity-60", children: "Lade die Datei \u2026" });
+  if (error) return /* @__PURE__ */ jsx14(LoadError, { what: "Die Compose-Datei", error, onRetry: () => setReload((n) => n + 1), compact: true });
+  if (!files) return /* @__PURE__ */ jsx14("p", { className: "text-xs opacity-60", children: "Lade die Datei \u2026" });
   if (!editable(file)) {
-    return /* @__PURE__ */ jsxs12("div", { className: "flex flex-col gap-2 text-xs", children: [
-      /* @__PURE__ */ jsxs12("p", { className: "text-amber-300", children: [
+    return /* @__PURE__ */ jsxs13("div", { className: "flex flex-col gap-2 text-xs", children: [
+      /* @__PURE__ */ jsxs13("p", { className: "text-amber-300", children: [
         "Diese Datei l\xE4sst sich hier nicht bearbeiten: ",
         file?.edit_error ?? file?.error ?? "Docker nennt keine lesbare Datei."
       ] }),
-      /* @__PURE__ */ jsx13("div", { children: /* @__PURE__ */ jsx13(Button, { small: true, onClick: () => onClose(null), children: "Schlie\xDFen" }) })
+      /* @__PURE__ */ jsx14("div", { children: /* @__PURE__ */ jsx14(Button, { small: true, onClick: () => onClose(null), children: "Schlie\xDFen" }) })
     ] });
   }
   const current = file;
@@ -8940,9 +9119,9 @@ ${outcome.text}`.trim());
     setReload((n) => n + 1);
   }
   const switchable = files.map((f, i) => ({ f, i })).filter(({ f }) => editable(f));
-  return /* @__PURE__ */ jsxs12("div", { className: "flex flex-col gap-2 text-xs", "data-testid": `stack-editor-${project}`, children: [
-    /* @__PURE__ */ jsx13("p", { className: "opacity-70", children: "Auf den Server kommt die \xC4nderung erst mit \u201ESpeichern\u201C und der Freigabe. Vorher pr\xFCft Compose die Datei; die alte Fassung bleibt im Verlauf." }),
-    switchable.length > 1 && /* @__PURE__ */ jsx13("div", { className: "flex flex-wrap gap-1.5", children: switchable.map(({ f, i }) => /* @__PURE__ */ jsx13(
+  return /* @__PURE__ */ jsxs13("div", { className: "flex flex-col gap-2 text-xs", "data-testid": `stack-editor-${project}`, children: [
+    /* @__PURE__ */ jsx14("p", { className: "opacity-70", children: "Auf den Server kommt die \xC4nderung erst mit \u201ESpeichern\u201C und der Freigabe. Vorher pr\xFCft Compose die Datei; die alte Fassung bleibt im Verlauf." }),
+    switchable.length > 1 && /* @__PURE__ */ jsx14("div", { className: "flex flex-wrap gap-1.5", children: switchable.map(({ f, i }) => /* @__PURE__ */ jsx14(
       Button,
       {
         small: true,
@@ -8955,12 +9134,12 @@ ${outcome.text}`.trim());
       },
       f.path
     )) }),
-    /* @__PURE__ */ jsxs12("div", { className: "flex flex-wrap items-center gap-1.5", children: [
-      /* @__PURE__ */ jsx13("span", { className: "flex-1 break-all font-mono opacity-80", children: current.path }),
-      /* @__PURE__ */ jsx13(Button, { small: true, pressed: !asForm, onClick: () => setAsForm(false), children: "Text" }),
-      /* @__PURE__ */ jsx13(Button, { small: true, pressed: asForm, onClick: () => setAsForm(true), children: "Formular" })
+    /* @__PURE__ */ jsxs13("div", { className: "flex flex-wrap items-center gap-1.5", children: [
+      /* @__PURE__ */ jsx14("span", { className: "flex-1 break-all font-mono opacity-80", children: current.path }),
+      /* @__PURE__ */ jsx14(Button, { small: true, pressed: !asForm, onClick: () => setAsForm(false), children: "Text" }),
+      /* @__PURE__ */ jsx14(Button, { small: true, pressed: asForm, onClick: () => setAsForm(true), children: "Formular" })
     ] }),
-    asForm ? /* @__PURE__ */ jsx13(StackForm, { text, onChange: edit, disabled: busy }) : /* @__PURE__ */ jsx13(
+    asForm ? /* @__PURE__ */ jsx14(StackForm, { text, onChange: edit, disabled: busy }) : /* @__PURE__ */ jsx14(
       "textarea",
       {
         "aria-label": `Inhalt von ${name}`,
@@ -8972,27 +9151,27 @@ ${outcome.text}`.trim());
         onChange: (event) => edit(event.target.value)
       }
     ),
-    /* @__PURE__ */ jsx13(DiffView, { before: current.content.replace(/\r\n/g, "\n"), after: text, open: asForm }, `${current.path}-${asForm}`),
-    /* @__PURE__ */ jsx13(CheckResult, { checked, note: `${RISKY_NOTE} Was schon in der Datei auf dem Server steht, z\xE4hlt dabei nicht noch einmal.` }),
-    note && /* @__PURE__ */ jsx13("p", { className: "opacity-80", role: "status", children: note }),
-    problem && /* @__PURE__ */ jsxs12("div", { className: "flex flex-wrap items-center gap-2", children: [
-      /* @__PURE__ */ jsx13("p", { className: "break-words text-red-400", role: "alert", children: problem }),
-      /* @__PURE__ */ jsx13(Button, { small: true, onClick: reloadKeeping, children: "Stand vom Server holen, meine Fassung behalten" }),
-      /* @__PURE__ */ jsx13(Button, { small: true, onClick: () => void leave(() => setReload((n) => n + 1)), children: "Datei neu laden" })
+    /* @__PURE__ */ jsx14(DiffView, { before: current.content.replace(/\r\n/g, "\n"), after: text, open: asForm }, `${current.path}-${asForm}`),
+    /* @__PURE__ */ jsx14(CheckResult, { checked, note: `${RISKY_NOTE} Was schon in der Datei auf dem Server steht, z\xE4hlt dabei nicht noch einmal.` }),
+    note && /* @__PURE__ */ jsx14("p", { className: "opacity-80", role: "status", children: note }),
+    problem && /* @__PURE__ */ jsxs13("div", { className: "flex flex-wrap items-center gap-2", children: [
+      /* @__PURE__ */ jsx14("p", { className: "break-words text-red-400", role: "alert", children: problem }),
+      /* @__PURE__ */ jsx14(Button, { small: true, onClick: reloadKeeping, children: "Stand vom Server holen, meine Fassung behalten" }),
+      /* @__PURE__ */ jsx14(Button, { small: true, onClick: () => void leave(() => setReload((n) => n + 1)), children: "Datei neu laden" })
     ] }),
-    /* @__PURE__ */ jsxs12("div", { className: "flex flex-wrap gap-1.5", children: [
-      /* @__PURE__ */ jsx13(Button, { small: true, disabled: busy, onClick: () => void check(), children: "Pr\xFCfen" }),
-      /* @__PURE__ */ jsx13(Button, { small: true, variant: "primary", disabled: busy || !dirty, onClick: () => void save(false), children: "Speichern" }),
-      /* @__PURE__ */ jsx13(Button, { small: true, disabled: busy || !dirty, onClick: () => void save(true), children: "Speichern und anwenden" }),
-      /* @__PURE__ */ jsx13(Button, { small: true, pressed: history !== null, onClick: () => void toggleHistory(), children: "Verlauf" }),
-      /* @__PURE__ */ jsx13(Button, { small: true, onClick: () => void leave(() => onClose(null)), children: "Schlie\xDFen" })
+    /* @__PURE__ */ jsxs13("div", { className: "flex flex-wrap gap-1.5", children: [
+      /* @__PURE__ */ jsx14(Button, { small: true, disabled: busy, onClick: () => void check(), children: "Pr\xFCfen" }),
+      /* @__PURE__ */ jsx14(Button, { small: true, variant: "primary", disabled: busy || !dirty, onClick: () => void save(false), children: "Speichern" }),
+      /* @__PURE__ */ jsx14(Button, { small: true, disabled: busy || !dirty, onClick: () => void save(true), children: "Speichern und anwenden" }),
+      /* @__PURE__ */ jsx14(Button, { small: true, pressed: history !== null, onClick: () => void toggleHistory(), children: "Verlauf" }),
+      /* @__PURE__ */ jsx14(Button, { small: true, onClick: () => void leave(() => onClose(null)), children: "Schlie\xDFen" })
     ] }),
-    historyError && /* @__PURE__ */ jsx13(LoadError, { what: "Der Verlauf", error: historyError, onRetry: () => {
+    historyError && /* @__PURE__ */ jsx14(LoadError, { what: "Der Verlauf", error: historyError, onRetry: () => {
       setHistory(null);
       void toggleHistory();
     }, compact: true }),
-    history && /* @__PURE__ */ jsx13("div", { "data-testid": "stack-editor-history", children: history.length === 0 ? /* @__PURE__ */ jsx13("p", { className: "opacity-70", children: "Noch keine alte Fassung: Der Verlauf f\xFCllt sich mit jedem Speichern." }) : /* @__PURE__ */ jsx13("ul", { className: "divide-y divide-white/5", children: history.map((entry) => /* @__PURE__ */ jsxs12("li", { className: "flex flex-wrap items-center gap-2 py-1", children: [
-      /* @__PURE__ */ jsxs12("span", { className: "flex-1 break-all", children: [
+    history && /* @__PURE__ */ jsx14("div", { "data-testid": "stack-editor-history", children: history.length === 0 ? /* @__PURE__ */ jsx14("p", { className: "opacity-70", children: "Noch keine alte Fassung: Der Verlauf f\xFCllt sich mit jedem Speichern." }) : /* @__PURE__ */ jsx14("ul", { className: "divide-y divide-white/5", children: history.map((entry) => /* @__PURE__ */ jsxs13("li", { className: "flex flex-wrap items-center gap-2 py-1", children: [
+      /* @__PURE__ */ jsxs13("span", { className: "flex-1 break-all", children: [
         savedAt(entry.saved_at),
         " \xB7 ",
         baseName(entry.path),
@@ -9000,29 +9179,29 @@ ${outcome.text}`.trim());
         entry.size,
         " Bytes"
       ] }),
-      /* @__PURE__ */ jsx13(Button, { small: true, onClick: () => void loadOld(entry), children: "In den Editor laden" })
+      /* @__PURE__ */ jsx14(Button, { small: true, onClick: () => void loadOld(entry), children: "In den Editor laden" })
     ] }, entry.id)) }) })
   ] });
 }
 
 // src/Registries.tsx
-import { jsx as jsx14, jsxs as jsxs13 } from "react/jsx-runtime";
+import { jsx as jsx15, jsxs as jsxs14 } from "react/jsx-runtime";
 var WAITING2 = {
   login: "Zum Anmelden vorgeschlagen. Es fehlt noch die Freigabe durch einen Admin, siehe \u201EAktionen\u201C.",
   logout: "Zum Abmelden vorgeschlagen. Es fehlt noch die Freigabe durch einen Admin, siehe \u201EAktionen\u201C."
 };
 function status(r) {
-  if (r.logged_in === null) return /* @__PURE__ */ jsx14(Badge, { children: "unbekannt" });
-  return r.logged_in ? /* @__PURE__ */ jsx14(Badge, { tone: "good", children: "angemeldet" }) : /* @__PURE__ */ jsx14(Badge, { children: "nicht angemeldet" });
+  if (r.logged_in === null) return /* @__PURE__ */ jsx15(Badge, { children: "unbekannt" });
+  return r.logged_in ? /* @__PURE__ */ jsx15(Badge, { tone: "good", children: "angemeldet" }) : /* @__PURE__ */ jsx15(Badge, { children: "nicht angemeldet" });
 }
 function RegistryList({ hostId }) {
-  const [state, setState] = useState12(null);
-  const [error, setError] = useState12(null);
-  const [message, setMessage] = useState12(null);
-  const [busy, setBusy] = useState12(null);
-  const [reload, setReload] = useState12(0);
+  const [state, setState] = useState13(null);
+  const [error, setError] = useState13(null);
+  const [message, setMessage] = useState13(null);
+  const [busy, setBusy] = useState13(null);
+  const [reload, setReload] = useState13(0);
   const base = `/ext/docker/hosts/${encodeURIComponent(hostId)}/registries`;
-  useEffect9(() => {
+  useEffect10(() => {
     const controller = new AbortController();
     setError(null);
     fetchJson(base, { signal: controller.signal }).then((body) => {
@@ -9056,60 +9235,133 @@ function RegistryList({ hostId }) {
       setBusy(null);
     }
   }
-  if (error) return /* @__PURE__ */ jsx14(LoadError, { what: "Die Registries", error, onRetry: () => setReload((n) => n + 1) });
-  if (!state) return /* @__PURE__ */ jsx14("p", { className: "text-sm opacity-60", children: "Lese die Anmeldungen von Docker \u2026" });
-  const settings = /* @__PURE__ */ jsx14(SettingsLink, { to: "/settings/extensions/docker", permission: "extensions.manage", variant: "secondary", children: "Moduleinstellungen" });
-  const warnings = (state.warnings ?? []).map((w) => /* @__PURE__ */ jsx14("p", { className: "text-sm text-amber-300", role: "alert", children: w }, w));
+  if (error) return /* @__PURE__ */ jsx15(LoadError, { what: "Die Registries", error, onRetry: () => setReload((n) => n + 1) });
+  if (!state) return /* @__PURE__ */ jsx15("p", { className: "text-sm opacity-60", children: "Lese die Anmeldungen von Docker \u2026" });
+  const settings = /* @__PURE__ */ jsx15(SettingsLink, { to: "/settings/extensions/docker", permission: "extensions.manage", variant: "secondary", children: "Moduleinstellungen" });
+  const warnings = (state.warnings ?? []).map((w) => /* @__PURE__ */ jsx15("p", { className: "text-sm text-amber-300", role: "alert", children: w }, w));
   if (state.registries.length === 0) {
-    return /* @__PURE__ */ jsxs13("div", { className: "flex flex-col items-start gap-2 text-sm", "data-testid": "registries", children: [
+    return /* @__PURE__ */ jsxs14("div", { className: "flex flex-col items-start gap-2 text-sm", "data-testid": "registries", children: [
       warnings,
-      warnings.length === 0 && /* @__PURE__ */ jsx14("p", { className: "opacity-70", children: "Noch keine private Registry eingetragen. Brauchst du Images, die nur mit Anmeldung zu holen sind (etwa private Pakete auf ghcr.io), trag die Registry in den Einstellungen des Moduls unter \u201EErweitert\u201C ein, mit Passwort oder Token f\xFCr den Tresor." }),
+      warnings.length === 0 && /* @__PURE__ */ jsx15("p", { className: "opacity-70", children: "Noch keine private Registry eingetragen. Brauchst du Images, die nur mit Anmeldung zu holen sind (etwa private Pakete auf ghcr.io), trag die Registry in den Einstellungen des Moduls unter \u201EErweitert\u201C ein, mit Passwort oder Token f\xFCr den Tresor." }),
       settings
     ] });
   }
   const canChange = deck().hasPermission("hosts.execute");
-  return /* @__PURE__ */ jsxs13("div", { className: "flex flex-col gap-2", "data-testid": "registries", children: [
-    /* @__PURE__ */ jsxs13("p", { className: "text-xs opacity-60", children: [
+  return /* @__PURE__ */ jsxs14("div", { className: "flex flex-col gap-2", "data-testid": "registries", children: [
+    /* @__PURE__ */ jsxs14("p", { className: "text-xs opacity-60", children: [
       "Angemeldet wird je Server. Docker speichert die Anmeldung dort in ~/.docker/config.json des Zugangs von ",
       productText("Nodvard Deck"),
       state.creds_store ? ` \xFCber das Hilfsprogramm \u201E${state.creds_store}\u201C` : ", nur umkodiert, nicht verschl\xFCsselt",
       ", wie bei docker login von Hand."
     ] }),
     warnings,
-    state.error && /* @__PURE__ */ jsx14(LoadError, { what: "Die Anmeldungen", error: state.error, onRetry: () => setReload((n) => n + 1), compact: true }),
-    message && /* @__PURE__ */ jsx14("p", { className: `whitespace-pre-line break-words text-sm ${message.warn ? "text-red-400" : "opacity-90"}`, role: "status", children: message.text }),
-    /* @__PURE__ */ jsx14("ul", { className: CARD_LIST, children: state.registries.map((r) => /* @__PURE__ */ jsx14("li", { className: CARD_ITEM, "data-testid": `registry-${r.name}`, children: /* @__PURE__ */ jsxs13("div", { className: "flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3", children: [
-      /* @__PURE__ */ jsxs13("div", { className: "min-w-0 flex-1", children: [
-        /* @__PURE__ */ jsxs13("p", { className: "break-words", children: [
+    state.error && /* @__PURE__ */ jsx15(LoadError, { what: "Die Anmeldungen", error: state.error, onRetry: () => setReload((n) => n + 1), compact: true }),
+    message && /* @__PURE__ */ jsx15("p", { className: `whitespace-pre-line break-words text-sm ${message.warn ? "text-red-400" : "opacity-90"}`, role: "status", children: message.text }),
+    /* @__PURE__ */ jsx15("ul", { className: CARD_LIST, children: state.registries.map((r) => /* @__PURE__ */ jsx15("li", { className: CARD_ITEM, "data-testid": `registry-${r.name}`, children: /* @__PURE__ */ jsxs14("div", { className: "flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3", children: [
+      /* @__PURE__ */ jsxs14("div", { className: "min-w-0 flex-1", children: [
+        /* @__PURE__ */ jsxs14("p", { className: "break-words", children: [
           r.name,
           " ",
           status(r)
         ] }),
-        /* @__PURE__ */ jsxs13("p", { className: "break-all text-xs opacity-60", children: [
+        /* @__PURE__ */ jsxs14("p", { className: "break-all text-xs opacity-60", children: [
           r.address,
           " \xB7 als ",
           r.username
         ] }),
-        !r.secret_set && /* @__PURE__ */ jsx14("p", { className: "text-xs text-amber-300", children: "Kein Passwort im Tresor. Trag es in den Einstellungen des Moduls ein." })
+        !r.secret_set && /* @__PURE__ */ jsx15("p", { className: "text-xs text-amber-300", children: "Kein Passwort im Tresor. Trag es in den Einstellungen des Moduls ein." })
       ] }),
-      canChange && /* @__PURE__ */ jsxs13("div", { className: "flex flex-wrap gap-1.5 sm:shrink-0", children: [
-        r.logged_in !== true && /* @__PURE__ */ jsx14(Button, { small: true, variant: "primary", disabled: busy !== null || !r.secret_set, onClick: () => void run(r, "login"), ariaLabel: `Bei ${r.name} anmelden`, children: busy === r.name ? "\u2026" : "Anmelden" }),
-        r.logged_in !== false && /* @__PURE__ */ jsx14(Button, { small: true, variant: "secondary", disabled: busy !== null, onClick: () => void run(r, "logout"), ariaLabel: `Bei ${r.name} abmelden`, children: "Abmelden" })
+      canChange && /* @__PURE__ */ jsxs14("div", { className: "flex flex-wrap gap-1.5 sm:shrink-0", children: [
+        r.logged_in !== true && /* @__PURE__ */ jsx15(Button, { small: true, variant: "primary", disabled: busy !== null || !r.secret_set, onClick: () => void run(r, "login"), ariaLabel: `Bei ${r.name} anmelden`, children: busy === r.name ? "\u2026" : "Anmelden" }),
+        r.logged_in !== false && /* @__PURE__ */ jsx15(Button, { small: true, variant: "secondary", disabled: busy !== null, onClick: () => void run(r, "logout"), ariaLabel: `Bei ${r.name} abmelden`, children: "Abmelden" })
       ] })
     ] }) }, r.name)) }),
-    /* @__PURE__ */ jsx14("div", { children: settings })
+    /* @__PURE__ */ jsx15("div", { children: settings })
   ] });
 }
 function RegistriesSection({ hostId, onHost, empty }) {
-  return /* @__PURE__ */ jsx14(HostSection, { hostId, onHost, empty, children: (id) => /* @__PURE__ */ jsx14(RegistryList, { hostId: id }, id) });
+  return /* @__PURE__ */ jsx15(HostSection, { hostId, onHost, empty, children: (id) => /* @__PURE__ */ jsx15(RegistryList, { hostId: id }, id) });
+}
+
+// src/RestartPolicy.tsx
+import { useState as useState14 } from "react";
+import { jsx as jsx16, jsxs as jsxs15 } from "react/jsx-runtime";
+var RESTART_LABEL = {
+  no: "nie",
+  always: "immer",
+  "unless-stopped": "au\xDFer manuell gestoppt",
+  "on-failure": "bei Fehler"
+};
+var MEANING = {
+  no: "Docker startet ihn nie von selbst, auch nicht nach einem Neustart des Servers.",
+  always: "Docker startet ihn wieder, sobald er sich beendet, auch ohne Fehler, und nach jedem Neustart des Servers, auch wenn du ihn vorher gestoppt hattest.",
+  "unless-stopped": "Docker startet ihn wieder, sobald er sich beendet, und nach einem Neustart des Servers, au\xDFer du hast ihn selbst gestoppt. F\xFCr die meisten Dienste die richtige Wahl.",
+  "on-failure": "Docker startet ihn nur neu, wenn er mit einem Fehler endet."
+};
+function RestartPolicyPanel({ hostId, container, current, stack, onDone, onClose }) {
+  const unmountSignal = useUnmountSignal();
+  const [policy, setPolicy] = useState14(current in RESTART_LABEL ? current : "unless-stopped");
+  const [busy, setBusy] = useState14(false);
+  const [error, setError] = useState14(null);
+  const stackNote2 = stack ? ` Er geh\xF6rt zum Stack \u201E${stack}\u201C: Erstellt Compose ihn neu, etwa nach einer \xC4nderung an der Datei oder einem Update, gilt wieder die Regel aus der Compose-Datei (steht dort keine, gilt \u201Enie\u201C).` : "";
+  async function apply() {
+    const ok = await deck().confirmDialog(
+      `Neustart-Regel von \u201E${container}\u201C auf \u201E${RESTART_LABEL[policy]}\u201C setzen? ${MEANING[policy]}${stackNote2}`,
+      { title: "Neustart-Regel \xE4ndern", confirmLabel: "\xC4ndern" }
+    );
+    if (!ok) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await hostAction(
+        hostId,
+        "docker.container_restart_policy",
+        "Neustart-Regel \xFCber die Docker-Seite \xE4ndern.",
+        unmountSignal(),
+        { container, policy }
+      );
+      if (result.failed) setError(result.text);
+      else onDone(result.waiting ? `Neustart-Regel: ${result.text}` : result.text);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return /* @__PURE__ */ jsxs15("div", { className: "mt-2 flex flex-col gap-2 bg-black/20 p-2 panel", "data-testid": "restart-policy", children: [
+    /* @__PURE__ */ jsxs15("label", { className: "flex flex-col gap-1", children: [
+      /* @__PURE__ */ jsx16("span", { children: "Neue Neustart-Regel" }),
+      /* @__PURE__ */ jsx16(
+        "select",
+        {
+          "aria-label": "Neustart-Regel",
+          value: policy,
+          onChange: (e) => setPolicy(e.target.value),
+          disabled: busy,
+          className: "rounded border border-white/10 bg-black/25 px-2 py-1 outline-none focus:border-[var(--color-accent)] sm:max-w-xs",
+          children: Object.entries(RESTART_LABEL).map(([value, label]) => /* @__PURE__ */ jsx16("option", { value, children: label }, value))
+        }
+      )
+    ] }),
+    /* @__PURE__ */ jsx16("p", { className: "opacity-70", children: MEANING[policy] }),
+    stack && /* @__PURE__ */ jsxs15("p", { className: "text-amber-300", children: [
+      stackNote2.trim(),
+      " Dauerhaft geh\xF6rt die Regel dort hinein (restart:)."
+    ] }),
+    error && /* @__PURE__ */ jsx16("p", { role: "alert", className: "text-red-400", children: error }),
+    /* @__PURE__ */ jsxs15("div", { className: "flex flex-wrap gap-1.5", children: [
+      /* @__PURE__ */ jsx16(Button, { small: true, variant: "primary", disabled: busy || policy === current, onClick: () => void apply(), children: busy ? "\u2026" : "\xDCbernehmen" }),
+      /* @__PURE__ */ jsx16(Button, { small: true, disabled: busy, onClick: onClose, children: "Abbrechen" })
+    ] })
+  ] });
 }
 
 // src/Stacks.tsx
-import { useCallback as useCallback2, useEffect as useEffect15, useRef as useRef10, useState as useState19 } from "react";
+import { useCallback as useCallback2, useEffect as useEffect16, useRef as useRef10, useState as useState21 } from "react";
 
 // ../../_shared/frontend/src/menu.tsx
-import { useEffect as useEffect10, useRef as useRef6, useState as useState13 } from "react";
-import { jsx as jsx15, jsxs as jsxs14 } from "react/jsx-runtime";
+import { useEffect as useEffect11, useRef as useRef6, useState as useState15 } from "react";
+import { jsx as jsx17, jsxs as jsxs16 } from "react/jsx-runtime";
 function MoreMenu({
   items,
   label = "Mehr",
@@ -9119,14 +9371,14 @@ function MoreMenu({
   testId
 }) {
   const ref = useRef6(null);
-  const [open, setOpen] = useState13(false);
+  const [open, setOpen] = useState15(false);
   const close = (refocus) => {
     const details = ref.current;
     if (!details) return;
     if (refocus) details.querySelector("summary")?.focus();
     details.open = false;
   };
-  useEffect10(() => {
+  useEffect11(() => {
     if (!open) return;
     const outside = (e) => {
       if (ref.current && !ref.current.contains(e.target)) close(false);
@@ -9143,7 +9395,7 @@ function MoreMenu({
       document.removeEventListener("keydown", escape);
     };
   }, [open]);
-  return /* @__PURE__ */ jsxs14(
+  return /* @__PURE__ */ jsxs16(
     "details",
     {
       ref,
@@ -9154,16 +9406,16 @@ function MoreMenu({
         if (ref.current?.open && e.relatedTarget && !ref.current.contains(e.relatedTarget)) close(false);
       },
       children: [
-        /* @__PURE__ */ jsxs14("summary", { title, "aria-label": `${label}: ${title}`, className: `${buttonClass("secondary", small2)} cursor-pointer list-none [&::-webkit-details-marker]:hidden`, children: [
+        /* @__PURE__ */ jsxs16("summary", { title, "aria-label": `${label}: ${title}`, className: `${buttonClass("secondary", small2)} cursor-pointer list-none [&::-webkit-details-marker]:hidden`, children: [
           label,
           " ",
-          /* @__PURE__ */ jsx15(Icon, { name: "chevron-down", size: small2 ? 12 : 14 })
+          /* @__PURE__ */ jsx17(Icon, { name: "chevron-down", size: small2 ? 12 : 14 })
         ] }),
-        /* @__PURE__ */ jsx15(
+        /* @__PURE__ */ jsx17(
           "div",
           {
             className: `absolute ${align === "right" ? "right-0" : "left-0"} z-20 mt-1 flex w-56 max-w-[calc(100vw-2rem)] flex-col rounded-xl border border-white/10 bg-[var(--color-surface)] p-1 shadow-xl`,
-            children: items.map((item) => /* @__PURE__ */ jsx15(
+            children: items.map((item) => /* @__PURE__ */ jsx17(
               "button",
               {
                 type: "button",
@@ -9186,8 +9438,8 @@ function MoreMenu({
 }
 
 // src/Backups.tsx
-import { useEffect as useEffect11, useState as useState14 } from "react";
-import { jsx as jsx16, jsxs as jsxs15 } from "react/jsx-runtime";
+import { useEffect as useEffect12, useState as useState16 } from "react";
+import { jsx as jsx18, jsxs as jsxs17 } from "react/jsx-runtime";
 var WAITING3 = "Vorgeschlagen. Es fehlt noch die Freigabe durch einen Admin, siehe \u201EAktionen\u201C.";
 function named(names, one, many) {
   return `${names.join(", ")} ${names.length === 1 ? one : many}`;
@@ -9199,14 +9451,14 @@ function when(iso) {
   return new Date(iso).toLocaleString("de-DE", { day: "numeric", month: "numeric", year: "numeric", hour: "2-digit", minute: "2-digit" });
 }
 function BackupsPanel({ hostId, project, onDone }) {
-  const [list, setList] = useState14(null);
-  const [error, setError] = useState14(null);
-  const [failed, setFailed] = useState14(null);
-  const [chosen, setChosen] = useState14({});
-  const [busy, setBusy] = useState14(false);
-  const [reload, setReload] = useState14(0);
+  const [list, setList] = useState16(null);
+  const [error, setError] = useState16(null);
+  const [failed, setFailed] = useState16(null);
+  const [chosen, setChosen] = useState16({});
+  const [busy, setBusy] = useState16(false);
+  const [reload, setReload] = useState16(0);
   const base = `/ext/docker/hosts/${encodeURIComponent(hostId)}/stacks/${encodeURIComponent(project)}/backups`;
-  useEffect11(() => {
+  useEffect12(() => {
     const controller = new AbortController();
     setList(null);
     setError(null);
@@ -9262,36 +9514,36 @@ function BackupsPanel({ hostId, project, onDone }) {
     const question = `Sicherung vom ${when(backup.at)} l\xF6schen? Sie l\xE4sst sich danach nicht mehr zur\xFCckspielen.`;
     void send(`${encodeURIComponent(backup.stamp)}/delete`, {}, question, "L\xF6schen", true);
   }
-  if (error) return /* @__PURE__ */ jsx16(LoadError, { what: "Die Sicherungen", error, onRetry: () => setReload((n) => n + 1), compact: true });
-  if (!list) return /* @__PURE__ */ jsx16("p", { className: "text-xs opacity-60", children: "Lade die Sicherungen \u2026" });
-  if (list.error) return /* @__PURE__ */ jsx16(LoadError, { what: "Die Sicherungen", error: list.error, onRetry: () => setReload((n) => n + 1), compact: true });
+  if (error) return /* @__PURE__ */ jsx18(LoadError, { what: "Die Sicherungen", error, onRetry: () => setReload((n) => n + 1), compact: true });
+  if (!list) return /* @__PURE__ */ jsx18("p", { className: "text-xs opacity-60", children: "Lade die Sicherungen \u2026" });
+  if (list.error) return /* @__PURE__ */ jsx18(LoadError, { what: "Die Sicherungen", error: list.error, onRetry: () => setReload((n) => n + 1), compact: true });
   const canChange = deck().hasPermission("hosts.execute");
-  return /* @__PURE__ */ jsxs15("div", { className: "flex flex-col gap-2 text-xs", "data-testid": `backups-${project}`, children: [
-    /* @__PURE__ */ jsxs15("p", { className: "opacity-70", children: [
+  return /* @__PURE__ */ jsxs17("div", { className: "flex flex-col gap-2 text-xs", "data-testid": `backups-${project}`, children: [
+    /* @__PURE__ */ jsxs17("p", { className: "opacity-70", children: [
       "Sicherungen entstehen beim Update mit dem Haken \u201EVolumes vorher sichern\u201C und liegen in ",
-      /* @__PURE__ */ jsx16("span", { className: "break-all font-mono", children: list.folder ?? "\u2026" }),
+      /* @__PURE__ */ jsx18("span", { className: "break-all font-mono", children: list.folder ?? "\u2026" }),
       ". Zur\xFCckspielen ersetzt die Daten im Volume durch den Stand der Sicherung. ",
       productText("Deck"),
       " pr\xFCft vorher das Archiv und den freien Platz; ist etwas nicht in Ordnung, bleiben die Daten, wie sie sind."
     ] }),
-    list.note && /* @__PURE__ */ jsx16("p", { className: "text-amber-300", role: "status", children: list.note }),
-    list.busy && /* @__PURE__ */ jsxs15("div", { className: "flex flex-wrap items-center gap-2 text-amber-300", role: "status", children: [
-      /* @__PURE__ */ jsxs15("span", { children: [
+    list.note && /* @__PURE__ */ jsx18("p", { className: "text-amber-300", role: "status", children: list.note }),
+    list.busy && /* @__PURE__ */ jsxs17("div", { className: "flex flex-wrap items-center gap-2 text-amber-300", role: "status", children: [
+      /* @__PURE__ */ jsxs17("span", { children: [
         "Am Stack l\xE4uft gerade etwas (",
         list.busy,
         "). Zur\xFCckspielen und L\xF6schen gehen erst danach."
       ] }),
-      /* @__PURE__ */ jsx16(Button, { small: true, onClick: () => setReload((n) => n + 1), children: "Neu laden" })
+      /* @__PURE__ */ jsx18(Button, { small: true, onClick: () => setReload((n) => n + 1), children: "Neu laden" })
     ] }),
-    list.backups.length === 0 && /* @__PURE__ */ jsx16("p", { className: "opacity-70", children: "F\xFCr diesen Stack gibt es noch keine Sicherung." }),
-    /* @__PURE__ */ jsx16("ul", { className: "flex flex-col gap-2", children: list.backups.map((backup) => {
+    list.backups.length === 0 && /* @__PURE__ */ jsx18("p", { className: "opacity-70", children: "F\xFCr diesen Stack gibt es noch keine Sicherung." }),
+    /* @__PURE__ */ jsx18("ul", { className: "flex flex-col gap-2", children: list.backups.map((backup) => {
       const picked = chosen[backup.stamp] ?? [];
       const unfinished = backup.unfinished ?? [];
       const gaps = notContained(backup);
-      return /* @__PURE__ */ jsxs15("li", { className: "flex flex-col gap-1 rounded border border-white/10 p-2", "data-testid": `backup-${backup.stamp}`, children: [
-        /* @__PURE__ */ jsx16("p", { className: "font-medium", children: when(backup.at) }),
-        /* @__PURE__ */ jsx16("ul", { className: "flex flex-col gap-0.5", children: backup.volumes.map((v) => /* @__PURE__ */ jsxs15("li", { className: "flex flex-wrap items-center gap-2", children: [
-          v.restorable ? /* @__PURE__ */ jsx16(
+      return /* @__PURE__ */ jsxs17("li", { className: "flex flex-col gap-1 rounded border border-white/10 p-2", "data-testid": `backup-${backup.stamp}`, children: [
+        /* @__PURE__ */ jsx18("p", { className: "font-medium", children: when(backup.at) }),
+        /* @__PURE__ */ jsx18("ul", { className: "flex flex-col gap-0.5", children: backup.volumes.map((v) => /* @__PURE__ */ jsxs17("li", { className: "flex flex-wrap items-center gap-2", children: [
+          v.restorable ? /* @__PURE__ */ jsx18(
             "input",
             {
               type: "checkbox",
@@ -9303,38 +9555,38 @@ function BackupsPanel({ hostId, project, onDone }) {
                 [backup.stamp]: e.target.checked ? [...picked, v.name] : picked.filter((x) => x !== v.name)
               }))
             }
-          ) : /* @__PURE__ */ jsx16("span", { className: "w-[13px]" }),
-          /* @__PURE__ */ jsx16("span", { className: "font-mono", children: v.name }),
-          /* @__PURE__ */ jsx16("span", { className: "opacity-60", children: v.size_bytes != null ? formatBytes(v.size_bytes) : "Gr\xF6\xDFe unbekannt" }),
-          v.restorable ? /* @__PURE__ */ jsx16("span", { className: "opacity-60", children: v.services.map((s) => v.stopped_services?.includes(s) ? `${s} (gestoppt)` : s).join(", ") }) : /* @__PURE__ */ jsx16(Badge, { children: "nutzt der Stack nicht mehr" })
+          ) : /* @__PURE__ */ jsx18("span", { className: "w-[13px]" }),
+          /* @__PURE__ */ jsx18("span", { className: "font-mono", children: v.name }),
+          /* @__PURE__ */ jsx18("span", { className: "opacity-60", children: v.size_bytes != null ? formatBytes(v.size_bytes) : "Gr\xF6\xDFe unbekannt" }),
+          v.restorable ? /* @__PURE__ */ jsx18("span", { className: "opacity-60", children: v.services.map((s) => v.stopped_services?.includes(s) ? `${s} (gestoppt)` : s).join(", ") }) : /* @__PURE__ */ jsx18(Badge, { children: "nutzt der Stack nicht mehr" })
         ] }, v.name)) }),
-        backup.volumes.length === 0 && /* @__PURE__ */ jsx16("p", { className: "opacity-70", children: "Diese Sicherung enth\xE4lt keine Archive." }),
-        gaps.length > 0 && (list.busy ? /* @__PURE__ */ jsxs15("p", { className: "opacity-70", children: [
+        backup.volumes.length === 0 && /* @__PURE__ */ jsx18("p", { className: "opacity-70", children: "Diese Sicherung enth\xE4lt keine Archive." }),
+        gaps.length > 0 && (list.busy ? /* @__PURE__ */ jsxs17("p", { className: "opacity-70", children: [
           "Noch nicht fertig: ",
           gaps.join(", "),
           ". Vielleicht packt ",
           productText("Deck"),
           " gerade daran."
-        ] }) : /* @__PURE__ */ jsxs15("p", { className: "text-amber-300", children: [
+        ] }) : /* @__PURE__ */ jsxs17("p", { className: "text-amber-300", children: [
           "Nicht enthalten: ",
           gaps.join(", "),
           ". Die Sicherung ist unvollst\xE4ndig, etwa weil das Packen abbrach; spielst du nur einen Teil zur\xFCck, passen die Daten der Dienste vielleicht nicht zusammen.",
           unfinished.length > 0 && ` Von ${unfinished.join(", ")} liegt noch ein halbes Archiv im Ordner; \u201ESicherung l\xF6schen\u201C nimmt die Reste mit.`
         ] })),
-        backup.contents_error && /* @__PURE__ */ jsx16("p", { className: "text-amber-300", children: backup.contents_error }),
-        canChange && /* @__PURE__ */ jsxs15("div", { className: "flex flex-wrap gap-1.5", children: [
-          /* @__PURE__ */ jsx16(Button, { small: true, variant: "danger", disabled: busy || Boolean(list.busy) || picked.length === 0, onClick: () => restore(backup), children: busy ? "\u2026" : "Zur\xFCckspielen" }),
-          /* @__PURE__ */ jsx16(Button, { small: true, disabled: busy || Boolean(list.busy), onClick: () => drop(backup), children: "Sicherung l\xF6schen" })
+        backup.contents_error && /* @__PURE__ */ jsx18("p", { className: "text-amber-300", children: backup.contents_error }),
+        canChange && /* @__PURE__ */ jsxs17("div", { className: "flex flex-wrap gap-1.5", children: [
+          /* @__PURE__ */ jsx18(Button, { small: true, variant: "danger", disabled: busy || Boolean(list.busy) || picked.length === 0, onClick: () => restore(backup), children: busy ? "\u2026" : "Zur\xFCckspielen" }),
+          /* @__PURE__ */ jsx18(Button, { small: true, disabled: busy || Boolean(list.busy), onClick: () => drop(backup), children: "Sicherung l\xF6schen" })
         ] })
       ] }, backup.stamp);
     }) }),
-    failed && /* @__PURE__ */ jsx16("p", { className: "break-words text-red-400", role: "alert", children: failed })
+    failed && /* @__PURE__ */ jsx18("p", { className: "break-words text-red-400", role: "alert", children: failed })
   ] });
 }
 
 // src/GitSource.tsx
-import { useEffect as useEffect12, useRef as useRef7, useState as useState15 } from "react";
-import { jsx as jsx17, jsxs as jsxs16 } from "react/jsx-runtime";
+import { useEffect as useEffect13, useRef as useRef7, useState as useState17 } from "react";
+import { jsx as jsx19, jsxs as jsxs18 } from "react/jsx-runtime";
 var FIELD2 = "rounded border border-white/10 bg-black/25 px-2 py-1 outline-none focus:border-[var(--color-accent)]";
 var STATE = {
   new: { label: "neu", tone: "info" },
@@ -9360,10 +9612,10 @@ function when2(iso) {
 }
 function PreviewView({ preview, source }) {
   const { commit } = preview;
-  return /* @__PURE__ */ jsxs16("div", { className: "flex flex-col gap-2", "data-testid": "git-preview", children: [
-    /* @__PURE__ */ jsxs16("p", { className: "break-words", children: [
+  return /* @__PURE__ */ jsxs18("div", { className: "flex flex-col gap-2", "data-testid": "git-preview", children: [
+    /* @__PURE__ */ jsxs18("p", { className: "break-words", children: [
       "Stand ",
-      /* @__PURE__ */ jsx17("span", { className: "font-mono", children: commit.short }),
+      /* @__PURE__ */ jsx19("span", { className: "font-mono", children: commit.short }),
       " (",
       commit.ref_kind === "tag" ? "Tag" : "Branch",
       " ",
@@ -9375,26 +9627,26 @@ function PreviewView({ preview, source }) {
       when2(commit.date),
       commit.message ? `: ${commit.message}` : ""
     ] }),
-    preview.problems.length > 0 && /* @__PURE__ */ jsxs16("div", { role: "alert", children: [
-      /* @__PURE__ */ jsx17("p", { className: "text-red-400", children: "So lie\xDFe sich dieser Stand nicht einspielen:" }),
-      /* @__PURE__ */ jsx17("ul", { className: "list-disc pl-5 text-red-300", children: preview.problems.map((line, i) => /* @__PURE__ */ jsx17("li", { className: "break-words", children: line }, i)) })
+    preview.problems.length > 0 && /* @__PURE__ */ jsxs18("div", { role: "alert", children: [
+      /* @__PURE__ */ jsx19("p", { className: "text-red-400", children: "So lie\xDFe sich dieser Stand nicht einspielen:" }),
+      /* @__PURE__ */ jsx19("ul", { className: "list-disc pl-5 text-red-300", children: preview.problems.map((line, i) => /* @__PURE__ */ jsx19("li", { className: "break-words", children: line }, i)) })
     ] }),
-    preview.warnings.length > 0 && /* @__PURE__ */ jsxs16("div", { children: [
-      /* @__PURE__ */ jsx17("p", { className: "text-amber-300", children: "Darauf solltest du achten:" }),
-      /* @__PURE__ */ jsx17("ul", { className: "list-disc pl-5 text-amber-200", children: preview.warnings.map((line, i) => /* @__PURE__ */ jsx17("li", { className: "break-words", children: line }, i)) })
+    preview.warnings.length > 0 && /* @__PURE__ */ jsxs18("div", { children: [
+      /* @__PURE__ */ jsx19("p", { className: "text-amber-300", children: "Darauf solltest du achten:" }),
+      /* @__PURE__ */ jsx19("ul", { className: "list-disc pl-5 text-amber-200", children: preview.warnings.map((line, i) => /* @__PURE__ */ jsx19("li", { className: "break-words", children: line }, i)) })
     ] }),
-    preview.unchanged && /* @__PURE__ */ jsx17("p", { className: "text-emerald-300", children: "Auf dem Server steht schon genau dieser Stand." }),
-    preview.files.length > 0 && /* @__PURE__ */ jsx17("ul", { className: "flex flex-col gap-0.5", "aria-label": "Dateien aus dem Repository", children: preview.files.map((file) => /* @__PURE__ */ jsxs16("li", { className: "flex flex-wrap items-center gap-1.5 break-all", children: [
-      /* @__PURE__ */ jsx17(Badge, { tone: shownState(file).tone, children: shownState(file).label }),
-      /* @__PURE__ */ jsx17("span", { className: "font-mono", children: file.server_path })
+    preview.unchanged && /* @__PURE__ */ jsx19("p", { className: "text-emerald-300", children: "Auf dem Server steht schon genau dieser Stand." }),
+    preview.files.length > 0 && /* @__PURE__ */ jsx19("ul", { className: "flex flex-col gap-0.5", "aria-label": "Dateien aus dem Repository", children: preview.files.map((file) => /* @__PURE__ */ jsxs18("li", { className: "flex flex-wrap items-center gap-1.5 break-all", children: [
+      /* @__PURE__ */ jsx19(Badge, { tone: shownState(file).tone, children: shownState(file).label }),
+      /* @__PURE__ */ jsx19("span", { className: "font-mono", children: file.server_path })
     ] }, file.path)) }),
-    preview.compose && preview.compose.old !== null && !preview.compose.same && /* @__PURE__ */ jsx17(DiffView, { before: preview.compose.old.replace(/\r\n/g, "\n"), after: preview.compose.new, open: true })
+    preview.compose && preview.compose.old !== null && !preview.compose.same && /* @__PURE__ */ jsx19(DiffView, { before: preview.compose.old.replace(/\r\n/g, "\n"), after: preview.compose.new, open: true })
   ] });
 }
 function WatchLine({ watch }) {
   const checked = watch.checked_at ? when2(watch.checked_at) : "unbekannt";
   if (watch.problem) {
-    return /* @__PURE__ */ jsxs16("p", { className: "break-words text-amber-300", "data-testid": "git-watch", children: [
+    return /* @__PURE__ */ jsxs18("p", { className: "break-words text-amber-300", "data-testid": "git-watch", children: [
       "Die Pr\xFCfung am ",
       checked,
       " ist gescheitert: ",
@@ -9402,14 +9654,14 @@ function WatchLine({ watch }) {
     ] });
   }
   if (watch.new) {
-    return /* @__PURE__ */ jsxs16("p", { className: "flex flex-wrap items-center gap-1.5 break-words", "data-testid": "git-watch", children: [
-      /* @__PURE__ */ jsx17(Badge, { tone: "info", children: "Neuer Stand in Git" }),
-      /* @__PURE__ */ jsxs16("span", { children: [
+    return /* @__PURE__ */ jsxs18("p", { className: "flex flex-wrap items-center gap-1.5 break-words", "data-testid": "git-watch", children: [
+      /* @__PURE__ */ jsx19(Badge, { tone: "info", children: "Neuer Stand in Git" }),
+      /* @__PURE__ */ jsxs18("span", { children: [
         "Im Repository steht ",
-        /* @__PURE__ */ jsx17("span", { className: "font-mono", children: watch.short }),
+        /* @__PURE__ */ jsx19("span", { className: "font-mono", children: watch.short }),
         ", eingespielt ist",
         " ",
-        /* @__PURE__ */ jsx17("span", { className: "font-mono", children: watch.applied?.slice(0, 7) }),
+        /* @__PURE__ */ jsx19("span", { className: "font-mono", children: watch.applied?.slice(0, 7) }),
         " (gepr\xFCft am ",
         checked,
         "). Ob sich der Ordner dieses Stacks \xE4ndert, zeigt \u201EHolen und ansehen\u201C."
@@ -9417,15 +9669,15 @@ function WatchLine({ watch }) {
     ] });
   }
   if (!watch.applied) {
-    return /* @__PURE__ */ jsxs16("p", { className: "opacity-70", "data-testid": "git-watch", children: [
+    return /* @__PURE__ */ jsxs18("p", { className: "opacity-70", "data-testid": "git-watch", children: [
       "Im Repository steht ",
-      /* @__PURE__ */ jsx17("span", { className: "font-mono", children: watch.short }),
+      /* @__PURE__ */ jsx19("span", { className: "font-mono", children: watch.short }),
       " (gepr\xFCft am ",
       checked,
       "). Aus Git ist hier noch nichts eingespielt."
     ] });
   }
-  return /* @__PURE__ */ jsxs16("p", { className: "opacity-70", "data-testid": "git-watch", children: [
+  return /* @__PURE__ */ jsxs18("p", { className: "opacity-70", "data-testid": "git-watch", children: [
     "Kein neuer Stand in Git (gepr\xFCft am ",
     checked,
     ")."
@@ -9433,20 +9685,20 @@ function WatchLine({ watch }) {
 }
 function GitSourcePanel({ hostId, project, onDone }) {
   const canManage = deck().hasPermission("extensions.manage");
-  const [state, setState] = useState15(null);
-  const [error, setError] = useState15(null);
-  const [reload, setReload] = useState15(0);
-  const [draft, setDraft] = useState15({ url: "", ref: "main", path: "compose.yaml", access: "" });
-  const [preview, setPreview] = useState15(null);
-  const [failed, setFailed] = useState15(null);
-  const [busy, setBusy] = useState15(null);
-  const [stale, setStale] = useState15(null);
-  const [applied, setApplied] = useState15(null);
-  const [watch, setWatch] = useState15(null);
-  const [backup, setBackup] = useState15(NO_BACKUP);
+  const [state, setState] = useState17(null);
+  const [error, setError] = useState17(null);
+  const [reload, setReload] = useState17(0);
+  const [draft, setDraft] = useState17({ url: "", ref: "main", path: "compose.yaml", access: "" });
+  const [preview, setPreview] = useState17(null);
+  const [failed, setFailed] = useState17(null);
+  const [busy, setBusy] = useState17(null);
+  const [stale, setStale] = useState17(null);
+  const [applied, setApplied] = useState17(null);
+  const [watch, setWatch] = useState17(null);
+  const [backup, setBackup] = useState17(NO_BACKUP);
   const planRequest = useRef7(0);
   const url = `/ext/docker/hosts/${encodeURIComponent(hostId)}/stacks/${encodeURIComponent(project)}/git`;
-  useEffect12(() => {
+  useEffect13(() => {
     const controller = new AbortController();
     setState(null);
     setError(null);
@@ -9546,7 +9798,7 @@ ${outcome.text}`.trim(), true);
       setBusy(null);
     }
   }
-  useEffect12(() => {
+  useEffect13(() => {
     planRequest.current += 1;
     setBackup(NO_BACKUP);
   }, [preview]);
@@ -9597,23 +9849,23 @@ ${outcome.text}`.trim(), true);
     if (!ok) return;
     if (await send("remove", { method: "DELETE" })) onDone(`Das Repository von \u201E${project}\u201C ist vergessen.`);
   }
-  if (error) return /* @__PURE__ */ jsx17(LoadError, { what: "Die Angaben zum Repository", error, onRetry: () => setReload((n) => n + 1), compact: true });
-  if (!state) return /* @__PURE__ */ jsx17("p", { className: "text-xs opacity-60", children: "Lade die Angaben zum Repository \u2026" });
+  if (error) return /* @__PURE__ */ jsx19(LoadError, { what: "Die Angaben zum Repository", error, onRetry: () => setReload((n) => n + 1), compact: true });
+  if (!state) return /* @__PURE__ */ jsx19("p", { className: "text-xs opacity-60", children: "Lade die Angaben zum Repository \u2026" });
   const source = state.source;
   if (state.layout_problem) {
-    return /* @__PURE__ */ jsxs16("div", { className: "flex flex-col gap-2 text-xs", "data-testid": `git-${project}`, children: [
-      /* @__PURE__ */ jsx17("p", { className: "text-amber-300", children: state.layout_problem }),
-      source && /* @__PURE__ */ jsx17("div", { children: /* @__PURE__ */ jsx17(Button, { small: true, variant: "danger", disabled: busy !== null, onClick: () => void remove(), children: "Repository vergessen" }) }),
-      failed && /* @__PURE__ */ jsx17("p", { className: "break-words text-red-400", role: "alert", children: failed })
+    return /* @__PURE__ */ jsxs18("div", { className: "flex flex-col gap-2 text-xs", "data-testid": `git-${project}`, children: [
+      /* @__PURE__ */ jsx19("p", { className: "text-amber-300", children: state.layout_problem }),
+      source && /* @__PURE__ */ jsx19("div", { children: /* @__PURE__ */ jsx19(Button, { small: true, variant: "danger", disabled: busy !== null, onClick: () => void remove(), children: "Repository vergessen" }) }),
+      failed && /* @__PURE__ */ jsx19("p", { className: "break-words text-red-400", role: "alert", children: failed })
     ] });
   }
   const dirty = !source || source.url !== draft.url.trim() || source.ref !== (draft.ref.trim() || "main") || source.path !== draft.path.trim() || (source.access ?? "") !== draft.access;
-  return /* @__PURE__ */ jsxs16("div", { className: "flex flex-col gap-2 text-xs", "data-testid": `git-${project}`, children: [
-    /* @__PURE__ */ jsx17("p", { className: "opacity-70", children: productText(INTRO) }),
-    !canManage && /* @__PURE__ */ jsx17("p", { className: "text-amber-300", children: SOURCE_PERMISSION }),
-    /* @__PURE__ */ jsxs16("label", { className: "flex flex-col gap-1", children: [
-      /* @__PURE__ */ jsx17("span", { children: "Adresse des Repositorys" }),
-      /* @__PURE__ */ jsx17(
+  return /* @__PURE__ */ jsxs18("div", { className: "flex flex-col gap-2 text-xs", "data-testid": `git-${project}`, children: [
+    /* @__PURE__ */ jsx19("p", { className: "opacity-70", children: productText(INTRO) }),
+    !canManage && /* @__PURE__ */ jsx19("p", { className: "text-amber-300", children: SOURCE_PERMISSION }),
+    /* @__PURE__ */ jsxs18("label", { className: "flex flex-col gap-1", children: [
+      /* @__PURE__ */ jsx19("span", { children: "Adresse des Repositorys" }),
+      /* @__PURE__ */ jsx19(
         "input",
         {
           "aria-label": "Adresse des Repositorys",
@@ -9625,14 +9877,14 @@ ${outcome.text}`.trim(), true);
         }
       )
     ] }),
-    /* @__PURE__ */ jsxs16("div", { className: "flex flex-wrap gap-2", children: [
-      /* @__PURE__ */ jsxs16("label", { className: "flex min-w-[8rem] flex-1 flex-col gap-1", children: [
-        /* @__PURE__ */ jsx17("span", { children: "Branch oder Tag" }),
-        /* @__PURE__ */ jsx17("input", { "aria-label": "Branch oder Tag", disabled: !canManage, value: draft.ref, onChange: (e) => setDraft({ ...draft, ref: e.target.value }), className: `${FIELD2} font-mono` })
+    /* @__PURE__ */ jsxs18("div", { className: "flex flex-wrap gap-2", children: [
+      /* @__PURE__ */ jsxs18("label", { className: "flex min-w-[8rem] flex-1 flex-col gap-1", children: [
+        /* @__PURE__ */ jsx19("span", { children: "Branch oder Tag" }),
+        /* @__PURE__ */ jsx19("input", { "aria-label": "Branch oder Tag", disabled: !canManage, value: draft.ref, onChange: (e) => setDraft({ ...draft, ref: e.target.value }), className: `${FIELD2} font-mono` })
       ] }),
-      /* @__PURE__ */ jsxs16("label", { className: "flex min-w-[12rem] flex-[2] flex-col gap-1", children: [
-        /* @__PURE__ */ jsx17("span", { children: "Compose-Datei im Repository" }),
-        /* @__PURE__ */ jsx17(
+      /* @__PURE__ */ jsxs18("label", { className: "flex min-w-[12rem] flex-[2] flex-col gap-1", children: [
+        /* @__PURE__ */ jsx19("span", { children: "Compose-Datei im Repository" }),
+        /* @__PURE__ */ jsx19(
           "input",
           {
             "aria-label": "Compose-Datei im Repository",
@@ -9645,76 +9897,76 @@ ${outcome.text}`.trim(), true);
         )
       ] })
     ] }),
-    /* @__PURE__ */ jsxs16("label", { className: "flex flex-col gap-1", children: [
-      /* @__PURE__ */ jsx17("span", { children: "Zugang" }),
-      /* @__PURE__ */ jsxs16("select", { "aria-label": "Zugang", disabled: !canManage, value: draft.access, onChange: (e) => setDraft({ ...draft, access: e.target.value }), className: FIELD2, children: [
-        /* @__PURE__ */ jsx17("option", { value: "", children: "\xD6ffentlich, ohne Anmeldung" }),
-        state.accesses.map((a) => /* @__PURE__ */ jsxs16("option", { value: a.name, children: [
+    /* @__PURE__ */ jsxs18("label", { className: "flex flex-col gap-1", children: [
+      /* @__PURE__ */ jsx19("span", { children: "Zugang" }),
+      /* @__PURE__ */ jsxs18("select", { "aria-label": "Zugang", disabled: !canManage, value: draft.access, onChange: (e) => setDraft({ ...draft, access: e.target.value }), className: FIELD2, children: [
+        /* @__PURE__ */ jsx19("option", { value: "", children: "\xD6ffentlich, ohne Anmeldung" }),
+        state.accesses.map((a) => /* @__PURE__ */ jsxs18("option", { value: a.name, children: [
           a.name,
           " (",
           a.host,
           ")"
         ] }, a.name)),
-        draft.access && !state.accesses.some((a) => a.name === draft.access) && /* @__PURE__ */ jsxs16("option", { value: draft.access, children: [
+        draft.access && !state.accesses.some((a) => a.name === draft.access) && /* @__PURE__ */ jsxs18("option", { value: draft.access, children: [
           draft.access,
           " (nicht mehr in den Einstellungen)"
         ] })
       ] })
     ] }),
-    canManage && state.accesses.length === 0 && /* @__PURE__ */ jsx17("p", { className: "opacity-70", children: "F\xFCr ein privates Repository tr\xE4gst du zuerst einen Zugang mit Token ein: Einstellungen \u2192 Erweiterungen \u2192 Docker, unter \u201EErweitert\u201C bei \u201EGit-Zug\xE4nge\u201C." }),
-    /* @__PURE__ */ jsx17("p", { className: "opacity-70", children: "Abgeglichen wird der Ordner, in dem die Compose-Datei im Repository liegt, mit dem Ordner des Stacks; die Compose-Datei selbst mit der des Stacks." }),
-    /* @__PURE__ */ jsxs16("div", { className: "flex flex-wrap gap-1.5", children: [
-      /* @__PURE__ */ jsx17(Button, { small: true, variant: "primary", disabled: !canManage || busy !== null || !draft.url.trim() || !draft.path.trim() || !dirty, onClick: () => void save(), children: busy === "save" ? "\u2026" : source ? "Speichern und holen" : "Eintragen und holen" }),
-      source && !dirty && /* @__PURE__ */ jsx17(Button, { small: true, disabled: busy !== null, onClick: () => void fetchNow(), children: busy === "fetch" ? "Hole \u2026" : "Holen und ansehen" }),
-      source && !dirty && /* @__PURE__ */ jsx17(Button, { small: true, disabled: busy !== null, onClick: () => void checkNow(), children: busy === "check" ? "Pr\xFCfe \u2026" : "Auf neuen Stand pr\xFCfen" }),
-      source && /* @__PURE__ */ jsx17(Button, { small: true, variant: "danger", disabled: busy !== null, onClick: () => void remove(), children: "Repository vergessen" })
+    canManage && state.accesses.length === 0 && /* @__PURE__ */ jsx19("p", { className: "opacity-70", children: "F\xFCr ein privates Repository tr\xE4gst du zuerst einen Zugang mit Token ein: Einstellungen \u2192 Erweiterungen \u2192 Docker, unter \u201EErweitert\u201C bei \u201EGit-Zug\xE4nge\u201C." }),
+    /* @__PURE__ */ jsx19("p", { className: "opacity-70", children: "Abgeglichen wird der Ordner, in dem die Compose-Datei im Repository liegt, mit dem Ordner des Stacks; die Compose-Datei selbst mit der des Stacks." }),
+    /* @__PURE__ */ jsxs18("div", { className: "flex flex-wrap gap-1.5", children: [
+      /* @__PURE__ */ jsx19(Button, { small: true, variant: "primary", disabled: !canManage || busy !== null || !draft.url.trim() || !draft.path.trim() || !dirty, onClick: () => void save(), children: busy === "save" ? "\u2026" : source ? "Speichern und holen" : "Eintragen und holen" }),
+      source && !dirty && /* @__PURE__ */ jsx19(Button, { small: true, disabled: busy !== null, onClick: () => void fetchNow(), children: busy === "fetch" ? "Hole \u2026" : "Holen und ansehen" }),
+      source && !dirty && /* @__PURE__ */ jsx19(Button, { small: true, disabled: busy !== null, onClick: () => void checkNow(), children: busy === "check" ? "Pr\xFCfe \u2026" : "Auf neuen Stand pr\xFCfen" }),
+      source && /* @__PURE__ */ jsx19(Button, { small: true, variant: "danger", disabled: busy !== null, onClick: () => void remove(), children: "Repository vergessen" })
     ] }),
-    applied?.applied && /* @__PURE__ */ jsxs16("p", { className: "opacity-70", "data-testid": "git-applied", children: [
+    applied?.applied && /* @__PURE__ */ jsxs18("p", { className: "opacity-70", "data-testid": "git-applied", children: [
       "Zuletzt eingespielt: Stand ",
-      /* @__PURE__ */ jsx17("span", { className: "font-mono", children: applied.applied.commit.slice(0, 7) }),
+      /* @__PURE__ */ jsx19("span", { className: "font-mono", children: applied.applied.commit.slice(0, 7) }),
       ", ",
       when2(applied.applied.at),
       "."
     ] }),
-    source && !dirty && watch && /* @__PURE__ */ jsx17(WatchLine, { watch }),
-    applied?.previous && /* @__PURE__ */ jsx17("div", { children: /* @__PURE__ */ jsx17(Button, { small: true, disabled: busy !== null, onClick: () => void back(applied.previous), children: busy === "back" ? "\u2026" : "Zur\xFCck zum Stand davor" }) }),
-    stale && /* @__PURE__ */ jsxs16("div", { className: `space-y-1.5 rounded border p-2 ${stale.warn ? "border-amber-500/50" : "border-white/10"}`, role: "status", "data-testid": "git-stale", children: [
-      /* @__PURE__ */ jsx17("p", { className: "whitespace-pre-line break-words", children: stale.text }),
-      /* @__PURE__ */ jsxs16("div", { className: "flex flex-wrap gap-1.5", children: [
-        /* @__PURE__ */ jsx17(Button, { small: true, variant: "primary", disabled: busy !== null, onClick: () => void restartNow(stale.services), children: busy === "restart" ? "\u2026" : "Jetzt neu starten" }),
-        /* @__PURE__ */ jsx17(Button, { small: true, disabled: busy !== null, onClick: () => onDone(stale.text, stale.warn), children: "Sp\xE4ter" })
+    source && !dirty && watch && /* @__PURE__ */ jsx19(WatchLine, { watch }),
+    applied?.previous && /* @__PURE__ */ jsx19("div", { children: /* @__PURE__ */ jsx19(Button, { small: true, disabled: busy !== null, onClick: () => void back(applied.previous), children: busy === "back" ? "\u2026" : "Zur\xFCck zum Stand davor" }) }),
+    stale && /* @__PURE__ */ jsxs18("div", { className: `space-y-1.5 rounded border p-2 ${stale.warn ? "border-amber-500/50" : "border-white/10"}`, role: "status", "data-testid": "git-stale", children: [
+      /* @__PURE__ */ jsx19("p", { className: "whitespace-pre-line break-words", children: stale.text }),
+      /* @__PURE__ */ jsxs18("div", { className: "flex flex-wrap gap-1.5", children: [
+        /* @__PURE__ */ jsx19(Button, { small: true, variant: "primary", disabled: busy !== null, onClick: () => void restartNow(stale.services), children: busy === "restart" ? "\u2026" : "Jetzt neu starten" }),
+        /* @__PURE__ */ jsx19(Button, { small: true, disabled: busy !== null, onClick: () => onDone(stale.text, stale.warn), children: "Sp\xE4ter" })
       ] })
     ] }),
-    busy === "fetch" && /* @__PURE__ */ jsx17("p", { className: "opacity-70", role: "status", children: "Hole den Stand aus dem Repository und vergleiche ihn mit dem Server \u2026" }),
-    failed && /* @__PURE__ */ jsx17("p", { className: "break-words text-red-400", role: "alert", children: failed }),
-    preview && source && /* @__PURE__ */ jsx17(PreviewView, { preview, source }),
-    preview && source && preview.ok && !preview.unchanged && !dirty && !stale && /* @__PURE__ */ jsxs16("div", { className: "flex flex-col gap-1.5", children: [
-      /* @__PURE__ */ jsxs16("label", { className: "flex items-start gap-2", children: [
-        /* @__PURE__ */ jsx17("input", { type: "checkbox", checked: backup.on, disabled: busy !== null, onChange: (e) => void chooseBackup(e.target.checked) }),
-        /* @__PURE__ */ jsxs16("span", { className: "break-all", children: [
+    busy === "fetch" && /* @__PURE__ */ jsx19("p", { className: "opacity-70", role: "status", children: "Hole den Stand aus dem Repository und vergleiche ihn mit dem Server \u2026" }),
+    failed && /* @__PURE__ */ jsx19("p", { className: "break-words text-red-400", role: "alert", children: failed }),
+    preview && source && /* @__PURE__ */ jsx19(PreviewView, { preview, source }),
+    preview && source && preview.ok && !preview.unchanged && !dirty && !stale && /* @__PURE__ */ jsxs18("div", { className: "flex flex-col gap-1.5", children: [
+      /* @__PURE__ */ jsxs18("label", { className: "flex items-start gap-2", children: [
+        /* @__PURE__ */ jsx19("input", { type: "checkbox", checked: backup.on, disabled: busy !== null, onChange: (e) => void chooseBackup(e.target.checked) }),
+        /* @__PURE__ */ jsxs18("span", { className: "break-all", children: [
           "Volumes vorher sichern",
           backup.on && backup.plan ? ` (${Object.keys(backup.plan.volumes).join(", ")}: ${sizeOf(backup.plan)}${backup.plan.free_bytes != null ? `, frei ${formatBytes(backup.plan.free_bytes)}` : ""})` : ""
         ] })
       ] }),
-      backup.on && !backup.plan && /* @__PURE__ */ jsx17("p", { className: "opacity-70", role: "status", children: "Lese die Volumes und den freien Platz \u2026" }),
-      backup.problem && /* @__PURE__ */ jsx17("p", { className: "opacity-70", children: backup.problem }),
-      backup.on && backup.plan && /* @__PURE__ */ jsxs16("p", { className: "opacity-70", children: [
+      backup.on && !backup.plan && /* @__PURE__ */ jsx19("p", { className: "opacity-70", role: "status", children: "Lese die Volumes und den freien Platz \u2026" }),
+      backup.problem && /* @__PURE__ */ jsx19("p", { className: "opacity-70", children: backup.problem }),
+      backup.on && backup.plan && /* @__PURE__ */ jsxs18("p", { className: "opacity-70", children: [
         backup.plan.services.length > 0 && `${backup.plan.services.join(", ")} ${backup.plan.services.length === 1 ? "steht" : "stehen"} daf\xFCr still, bis Compose den Stack anwendet. `,
         "Die Archive kommen nach ",
         backup.plan.folder ?? "\u2026",
         "; zur\xFCckspielen lassen sie sich im Reiter Stacks unter \u201ESicherungen\u201C."
       ] }),
-      /* @__PURE__ */ jsx17("div", { children: /* @__PURE__ */ jsx17(Button, { small: true, variant: "primary", disabled: busy !== null || backup.on && !backup.plan, onClick: () => void apply(preview), children: busy === "apply" ? "Spiele ein \u2026" : "Einspielen" }) })
+      /* @__PURE__ */ jsx19("div", { children: /* @__PURE__ */ jsx19(Button, { small: true, variant: "primary", disabled: busy !== null || backup.on && !backup.plan, onClick: () => void apply(preview), children: busy === "apply" ? "Spiele ein \u2026" : "Einspielen" }) })
     ] })
   ] });
 }
 
 // src/NewStack.tsx
-import { useEffect as useEffect13, useMemo as useMemo5, useRef as useRef8, useState as useState17 } from "react";
+import { useEffect as useEffect14, useMemo as useMemo5, useRef as useRef8, useState as useState19 } from "react";
 
 // src/OwnTemplates.tsx
-import { useState as useState16 } from "react";
-import { jsx as jsx18, jsxs as jsxs17 } from "react/jsx-runtime";
+import { useState as useState18 } from "react";
+import { jsx as jsx20, jsxs as jsxs19 } from "react/jsx-runtime";
 var OWN_URL = "/ext/docker/own-templates";
 var NAME_RE2 = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 var SAVE_NOTE = "Gespeichert wird nur diese Compose-Datei, keine .env. Feste Passw\xF6rter, Tokens und Schl\xFCssel werden abgelehnt, soweit sie sich erkennen lassen. Eigene Vorlagen sehen alle, die Stacks anlegen d\xFCrfen.";
@@ -9738,10 +9990,10 @@ function stackNameOf(name) {
   return NAME_RE2.test(slug) ? slug : "";
 }
 function SaveTemplate({ compose, current, suggested, onSaved, onCancel }) {
-  const [name, setName] = useState16(current?.name ?? suggested ?? "");
-  const [summary, setSummary] = useState16(current?.summary ?? "");
-  const [busy, setBusy] = useState16(false);
-  const [problem, setProblem] = useState16(null);
+  const [name, setName] = useState18(current?.name ?? suggested ?? "");
+  const [summary, setSummary] = useState18(current?.summary ?? "");
+  const [busy, setBusy] = useState18(false);
+  const [problem, setProblem] = useState18(null);
   const ready = !busy && name.trim() !== "" && compose.trim() !== "";
   async function save(replace) {
     setBusy(true);
@@ -9754,11 +10006,11 @@ function SaveTemplate({ compose, current, suggested, onSaved, onCancel }) {
       setBusy(false);
     }
   }
-  return /* @__PURE__ */ jsxs17("div", { className: "flex flex-col gap-1.5 rounded border border-white/10 bg-white/[0.03] p-2 text-xs", "data-testid": "save-template", children: [
-    /* @__PURE__ */ jsx18("p", { className: "opacity-70", children: SAVE_NOTE }),
-    /* @__PURE__ */ jsxs17("label", { className: "flex flex-col gap-1", children: [
-      /* @__PURE__ */ jsx18("span", { children: "Name der Vorlage" }),
-      /* @__PURE__ */ jsx18(
+  return /* @__PURE__ */ jsxs19("div", { className: "flex flex-col gap-1.5 rounded border border-white/10 bg-white/[0.03] p-2 text-xs", "data-testid": "save-template", children: [
+    /* @__PURE__ */ jsx20("p", { className: "opacity-70", children: SAVE_NOTE }),
+    /* @__PURE__ */ jsxs19("label", { className: "flex flex-col gap-1", children: [
+      /* @__PURE__ */ jsx20("span", { children: "Name der Vorlage" }),
+      /* @__PURE__ */ jsx20(
         "input",
         {
           "aria-label": "Name der Vorlage",
@@ -9769,9 +10021,9 @@ function SaveTemplate({ compose, current, suggested, onSaved, onCancel }) {
         }
       )
     ] }),
-    /* @__PURE__ */ jsxs17("label", { className: "flex flex-col gap-1", children: [
-      /* @__PURE__ */ jsx18("span", { children: "Beschreibung (freiwillig)" }),
-      /* @__PURE__ */ jsx18(
+    /* @__PURE__ */ jsxs19("label", { className: "flex flex-col gap-1", children: [
+      /* @__PURE__ */ jsx20("span", { children: "Beschreibung (freiwillig)" }),
+      /* @__PURE__ */ jsx20(
         "input",
         {
           "aria-label": "Beschreibung der Vorlage",
@@ -9782,21 +10034,21 @@ function SaveTemplate({ compose, current, suggested, onSaved, onCancel }) {
         }
       )
     ] }),
-    problem && /* @__PURE__ */ jsx18("p", { className: "break-words text-red-400", role: "alert", children: problem }),
-    /* @__PURE__ */ jsxs17("div", { className: "flex flex-wrap gap-1.5", children: [
-      current && /* @__PURE__ */ jsxs17(Button, { small: true, disabled: !ready, onClick: () => void save(true), children: [
+    problem && /* @__PURE__ */ jsx20("p", { className: "break-words text-red-400", role: "alert", children: problem }),
+    /* @__PURE__ */ jsxs19("div", { className: "flex flex-wrap gap-1.5", children: [
+      current && /* @__PURE__ */ jsxs19(Button, { small: true, disabled: !ready, onClick: () => void save(true), children: [
         "Vorlage \u201E",
         current.name,
         "\u201C ersetzen"
       ] }),
-      /* @__PURE__ */ jsx18(Button, { small: true, disabled: !ready, onClick: () => void save(false), children: current ? "Als neue Vorlage speichern" : "Vorlage speichern" }),
-      /* @__PURE__ */ jsx18(Button, { small: true, disabled: busy, onClick: onCancel, children: "Abbrechen" })
+      /* @__PURE__ */ jsx20(Button, { small: true, disabled: !ready, onClick: () => void save(false), children: current ? "Als neue Vorlage speichern" : "Vorlage speichern" }),
+      /* @__PURE__ */ jsx20(Button, { small: true, disabled: busy, onClick: onCancel, children: "Abbrechen" })
     ] })
   ] });
 }
 
 // src/NewStack.tsx
-import { jsx as jsx19, jsxs as jsxs18 } from "react/jsx-runtime";
+import { jsx as jsx21, jsxs as jsxs20 } from "react/jsx-runtime";
 var EXAMPLE = `services:
   app:
     image: nginx:1.27
@@ -9810,35 +10062,35 @@ var RISKY_NOTE2 = "Das Anlegen braucht daf\xFCr eine Freigabe mit hohem Risiko."
 var WAITING5 = "Zum Anlegen vorgeschlagen. Es fehlt noch die Freigabe durch einen Admin, siehe \u201EAktionen\u201C.";
 function NewStack({ hostId, onClose }) {
   const base = `/ext/docker/hosts/${encodeURIComponent(hostId)}`;
-  const [place, setPlace] = useState17(null);
-  const [error, setError] = useState17(null);
-  const [reload, setReload] = useState17(0);
-  const [name, setName] = useState17("");
-  const [text, setText] = useState17(EXAMPLE);
-  const [values, setValues] = useState17({});
-  const [checked, setChecked] = useState17(null);
-  const [busy, setBusy] = useState17(false);
-  const [problem, setProblem] = useState17(null);
-  const [rootDraft, setRootDraft] = useState17(null);
-  const [asForm, setAsForm] = useState17(false);
-  const [templates, setTemplates] = useState17(null);
-  const [templateError, setTemplateError] = useState17(null);
-  const [templateReload, setTemplateReload] = useState17(0);
-  const [own, setOwn] = useState17(null);
-  const [ownError, setOwnError] = useState17(null);
-  const [ownProblem, setOwnProblem] = useState17(null);
-  const [ownReload, setOwnReload] = useState17(0);
-  const [picked, setPicked] = useState17(null);
-  const [saving, setSaving] = useState17(false);
-  const [notice, setNotice] = useState17(null);
+  const [place, setPlace] = useState19(null);
+  const [error, setError] = useState19(null);
+  const [reload, setReload] = useState19(0);
+  const [name, setName] = useState19("");
+  const [text, setText] = useState19(EXAMPLE);
+  const [values, setValues] = useState19({});
+  const [checked, setChecked] = useState19(null);
+  const [busy, setBusy] = useState19(false);
+  const [problem, setProblem] = useState19(null);
+  const [rootDraft, setRootDraft] = useState19(null);
+  const [asForm, setAsForm] = useState19(false);
+  const [templates, setTemplates] = useState19(null);
+  const [templateError, setTemplateError] = useState19(null);
+  const [templateReload, setTemplateReload] = useState19(0);
+  const [own, setOwn] = useState19(null);
+  const [ownError, setOwnError] = useState19(null);
+  const [ownProblem, setOwnProblem] = useState19(null);
+  const [ownReload, setOwnReload] = useState19(0);
+  const [picked, setPicked] = useState19(null);
+  const [saving, setSaving] = useState19(false);
+  const [notice, setNotice] = useState19(null);
   const checkRun = useRef8(0);
   const life = useRef8(null);
-  useEffect13(() => {
+  useEffect14(() => {
     const controller = new AbortController();
     life.current = controller;
     return () => controller.abort();
   }, []);
-  useEffect13(() => {
+  useEffect14(() => {
     const controller = new AbortController();
     setError(null);
     fetchJson(`${base}/new-stack`, { signal: controller.signal }).then((body) => {
@@ -9848,7 +10100,7 @@ function NewStack({ hostId, onClose }) {
     });
     return () => controller.abort();
   }, [base, reload]);
-  useEffect13(() => {
+  useEffect14(() => {
     const controller = new AbortController();
     setTemplateError(null);
     fetchJson("/ext/docker/stack-templates", { signal: controller.signal }).then((body) => {
@@ -9858,7 +10110,7 @@ function NewStack({ hostId, onClose }) {
     });
     return () => controller.abort();
   }, [templateReload]);
-  useEffect13(() => {
+  useEffect14(() => {
     const controller = new AbortController();
     setOwnError(null);
     fetchJson(OWN_URL, { signal: controller.signal }).then((body) => {
@@ -9871,8 +10123,8 @@ function NewStack({ hostId, onClose }) {
     return () => controller.abort();
   }, [ownReload]);
   const needed = useMemo5(() => neededValues(text), [text]);
-  if (error) return /* @__PURE__ */ jsx19(LoadError, { what: "Der Ordner f\xFCr neue Stacks", error, onRetry: () => setReload((n) => n + 1), compact: true });
-  if (!place) return /* @__PURE__ */ jsx19("p", { className: "text-xs opacity-60", children: "Lade \u2026" });
+  if (error) return /* @__PURE__ */ jsx21(LoadError, { what: "Der Ordner f\xFCr neue Stacks", error, onRetry: () => setReload((n) => n + 1), compact: true });
+  if (!place) return /* @__PURE__ */ jsx21("p", { className: "text-xs opacity-60", children: "Lade \u2026" });
   const nameOk = NAME_RE3.test(name);
   const variables = [...needed.required, ...needed.open];
   const env = Object.fromEntries(variables.filter((key) => Object.hasOwn(values, key)).map((key) => [key, values[key]]));
@@ -10027,21 +10279,21 @@ ${outcome.text}`.trim());
       setBusy(false);
     }
   }
-  return /* @__PURE__ */ jsxs18("div", { className: "flex flex-col gap-2 text-xs", "data-testid": "new-stack", children: [
-    /* @__PURE__ */ jsxs18("p", { className: "opacity-70", children: [
+  return /* @__PURE__ */ jsxs20("div", { className: "flex flex-col gap-2 text-xs", "data-testid": "new-stack", children: [
+    /* @__PURE__ */ jsxs20("p", { className: "opacity-70", children: [
       "Ein neuer Stack bekommt einen eigenen Ordner. ",
       productText("Nodvard Deck"),
       " legt ihn erst nach der Freigabe an, schreibt darin compose.yaml und \xFCberschreibt nie einen bestehenden Ordner."
     ] }),
-    rootDraft === null ? /* @__PURE__ */ jsxs18("p", { className: "flex flex-wrap items-center gap-2", children: [
-      /* @__PURE__ */ jsxs18("span", { className: "break-all", children: [
+    rootDraft === null ? /* @__PURE__ */ jsxs20("p", { className: "flex flex-wrap items-center gap-2", children: [
+      /* @__PURE__ */ jsxs20("span", { className: "break-all", children: [
         "Ordner f\xFCr neue Stacks: ",
-        /* @__PURE__ */ jsx19("span", { className: "font-mono", children: place.root }),
+        /* @__PURE__ */ jsx21("span", { className: "font-mono", children: place.root }),
         place.root_state === "missing" && " (gibt es noch nicht, wird mit angelegt)"
       ] }),
-      /* @__PURE__ */ jsx19(Button, { small: true, onClick: () => setRootDraft(place.root), children: "\xC4ndern" })
-    ] }) : /* @__PURE__ */ jsxs18("div", { className: "flex flex-wrap items-center gap-2", children: [
-      /* @__PURE__ */ jsx19(
+      /* @__PURE__ */ jsx21(Button, { small: true, onClick: () => setRootDraft(place.root), children: "\xC4ndern" })
+    ] }) : /* @__PURE__ */ jsxs20("div", { className: "flex flex-wrap items-center gap-2", children: [
+      /* @__PURE__ */ jsx21(
         "input",
         {
           "aria-label": "Ordner f\xFCr neue Stacks",
@@ -10050,23 +10302,23 @@ ${outcome.text}`.trim());
           className: "min-w-0 flex-1 rounded border border-white/10 bg-black/25 px-2 py-1 font-mono outline-none focus:border-[var(--color-accent)]"
         }
       ),
-      /* @__PURE__ */ jsx19(Button, { small: true, variant: "primary", disabled: busy, onClick: () => void saveRoot(rootDraft.trim()), children: "\xDCbernehmen" }),
-      place.root !== place.default && /* @__PURE__ */ jsxs18(Button, { small: true, disabled: busy, onClick: () => void saveRoot(null), children: [
+      /* @__PURE__ */ jsx21(Button, { small: true, variant: "primary", disabled: busy, onClick: () => void saveRoot(rootDraft.trim()), children: "\xDCbernehmen" }),
+      place.root !== place.default && /* @__PURE__ */ jsxs20(Button, { small: true, disabled: busy, onClick: () => void saveRoot(null), children: [
         "Vorgabe (",
         place.default,
         ")"
       ] }),
-      place.home && /* @__PURE__ */ jsx19(Button, { small: true, disabled: busy, onClick: () => setRootDraft(`${place.home}/stacks`), children: "Im Heimatordner" }),
-      /* @__PURE__ */ jsx19(Button, { small: true, onClick: () => setRootDraft(null), children: "Abbrechen" })
+      place.home && /* @__PURE__ */ jsx21(Button, { small: true, disabled: busy, onClick: () => setRootDraft(`${place.home}/stacks`), children: "Im Heimatordner" }),
+      /* @__PURE__ */ jsx21(Button, { small: true, onClick: () => setRootDraft(null), children: "Abbrechen" })
     ] }),
-    place.setting_problem && /* @__PURE__ */ jsx19("p", { className: "text-amber-300", role: "status", children: place.setting_problem }),
-    place.root_problem && /* @__PURE__ */ jsx19("p", { className: "text-amber-300", role: "status", children: place.root_problem }),
-    templateError && /* @__PURE__ */ jsx19(LoadError, { what: "Die Vorlagen", error: templateError, onRetry: () => setTemplateReload((n) => n + 1), compact: true }),
-    ownError && /* @__PURE__ */ jsx19(LoadError, { what: "Die eigenen Vorlagen", error: ownError, onRetry: () => setOwnReload((n) => n + 1), compact: true }),
-    ownProblem && /* @__PURE__ */ jsx19("p", { className: "text-amber-300", role: "status", children: ownProblem }),
-    templates?.length || own?.length ? /* @__PURE__ */ jsxs18("label", { className: "flex flex-col gap-1", children: [
-      /* @__PURE__ */ jsx19("span", { children: "Vorlage" }),
-      /* @__PURE__ */ jsxs18(
+    place.setting_problem && /* @__PURE__ */ jsx21("p", { className: "text-amber-300", role: "status", children: place.setting_problem }),
+    place.root_problem && /* @__PURE__ */ jsx21("p", { className: "text-amber-300", role: "status", children: place.root_problem }),
+    templateError && /* @__PURE__ */ jsx21(LoadError, { what: "Die Vorlagen", error: templateError, onRetry: () => setTemplateReload((n) => n + 1), compact: true }),
+    ownError && /* @__PURE__ */ jsx21(LoadError, { what: "Die eigenen Vorlagen", error: ownError, onRetry: () => setOwnReload((n) => n + 1), compact: true }),
+    ownProblem && /* @__PURE__ */ jsx21("p", { className: "text-amber-300", role: "status", children: ownProblem }),
+    templates?.length || own?.length ? /* @__PURE__ */ jsxs20("label", { className: "flex flex-col gap-1", children: [
+      /* @__PURE__ */ jsx21("span", { children: "Vorlage" }),
+      /* @__PURE__ */ jsxs20(
         "select",
         {
           "aria-label": "Vorlage",
@@ -10075,41 +10327,41 @@ ${outcome.text}`.trim());
           onChange: (e) => void pick(e.target.value),
           className: "rounded border border-white/10 bg-black/25 px-2 py-1 outline-none focus:border-[var(--color-accent)]",
           children: [
-            /* @__PURE__ */ jsx19("option", { value: "", disabled: true, children: "Ohne Vorlage" }),
-            own && own.length > 0 && /* @__PURE__ */ jsx19("optgroup", { label: "Eigene Vorlagen", children: own.map((t) => /* @__PURE__ */ jsx19("option", { value: `own:${t.id}`, children: t.name }, t.id)) }),
-            templates && templates.length > 0 && /* @__PURE__ */ jsx19("optgroup", { label: "Katalog", children: templates.map((t) => /* @__PURE__ */ jsx19("option", { value: t.id, children: t.name }, t.id)) })
+            /* @__PURE__ */ jsx21("option", { value: "", disabled: true, children: "Ohne Vorlage" }),
+            own && own.length > 0 && /* @__PURE__ */ jsx21("optgroup", { label: "Eigene Vorlagen", children: own.map((t) => /* @__PURE__ */ jsx21("option", { value: `own:${t.id}`, children: t.name }, t.id)) }),
+            templates && templates.length > 0 && /* @__PURE__ */ jsx21("optgroup", { label: "Katalog", children: templates.map((t) => /* @__PURE__ */ jsx21("option", { value: t.id, children: t.name }, t.id)) })
           ]
         }
       )
     ] }) : null,
-    picked?.catalog && /* @__PURE__ */ jsxs18("div", { className: "flex flex-col gap-1 rounded border border-white/10 bg-white/[0.03] p-2", "data-testid": "template-note", children: [
-      /* @__PURE__ */ jsx19("p", { children: picked.catalog.summary }),
-      /* @__PURE__ */ jsx19("p", { className: "opacity-70", children: picked.catalog.note }),
-      /* @__PURE__ */ jsxs18("p", { className: "opacity-70", children: [
+    picked?.catalog && /* @__PURE__ */ jsxs20("div", { className: "flex flex-col gap-1 rounded border border-white/10 bg-white/[0.03] p-2", "data-testid": "template-note", children: [
+      /* @__PURE__ */ jsx21("p", { children: picked.catalog.summary }),
+      /* @__PURE__ */ jsx21("p", { className: "opacity-70", children: picked.catalog.note }),
+      /* @__PURE__ */ jsxs20("p", { className: "opacity-70", children: [
         "Belegt auf dem Server ",
         picked.catalog.ports.length === 1 ? "den Port" : "die Ports",
         " ",
         picked.catalog.ports.join(", "),
         "."
       ] }),
-      text !== picked.compose && /* @__PURE__ */ jsx19("p", { className: "text-amber-300", children: "Du hast die Datei ge\xE4ndert; die Angaben oben gelten f\xFCr die Vorlage, wie sie war." })
+      text !== picked.compose && /* @__PURE__ */ jsx21("p", { className: "text-amber-300", children: "Du hast die Datei ge\xE4ndert; die Angaben oben gelten f\xFCr die Vorlage, wie sie war." })
     ] }),
-    picked?.own && /* @__PURE__ */ jsxs18("div", { className: "flex flex-col gap-1 rounded border border-white/10 bg-white/[0.03] p-2", "data-testid": "own-template-note", children: [
-      picked.own.summary && /* @__PURE__ */ jsx19("p", { children: picked.own.summary }),
-      /* @__PURE__ */ jsxs18("p", { className: "flex flex-wrap items-center gap-2 opacity-70", children: [
-        /* @__PURE__ */ jsxs18("span", { className: "flex-1", children: [
+    picked?.own && /* @__PURE__ */ jsxs20("div", { className: "flex flex-col gap-1 rounded border border-white/10 bg-white/[0.03] p-2", "data-testid": "own-template-note", children: [
+      picked.own.summary && /* @__PURE__ */ jsx21("p", { children: picked.own.summary }),
+      /* @__PURE__ */ jsxs20("p", { className: "flex flex-wrap items-center gap-2 opacity-70", children: [
+        /* @__PURE__ */ jsxs20("span", { className: "flex-1", children: [
           "Eigene Vorlage",
           picked.own.updated_at ? `, zuletzt gespeichert ${when(picked.own.updated_at)}` : "",
           "."
         ] }),
-        /* @__PURE__ */ jsx19(Button, { small: true, variant: "danger", disabled: busy, onClick: () => void removeOwn(picked.own), children: "Vorlage l\xF6schen" })
+        /* @__PURE__ */ jsx21(Button, { small: true, variant: "danger", disabled: busy, onClick: () => void removeOwn(picked.own), children: "Vorlage l\xF6schen" })
       ] }),
-      text !== picked.compose && /* @__PURE__ */ jsx19("p", { className: "text-amber-300", children: "Du hast die Datei ge\xE4ndert. Mit \u201EAls Vorlage speichern\u201C kannst du die Vorlage ersetzen." })
+      text !== picked.compose && /* @__PURE__ */ jsx21("p", { className: "text-amber-300", children: "Du hast die Datei ge\xE4ndert. Mit \u201EAls Vorlage speichern\u201C kannst du die Vorlage ersetzen." })
     ] }),
-    notice && /* @__PURE__ */ jsx19("p", { className: "opacity-90", role: "status", children: notice }),
-    /* @__PURE__ */ jsxs18("label", { className: "flex flex-col gap-1", children: [
-      /* @__PURE__ */ jsx19("span", { children: "Name" }),
-      /* @__PURE__ */ jsx19(
+    notice && /* @__PURE__ */ jsx21("p", { className: "opacity-90", role: "status", children: notice }),
+    /* @__PURE__ */ jsxs20("label", { className: "flex flex-col gap-1", children: [
+      /* @__PURE__ */ jsx21("span", { children: "Name" }),
+      /* @__PURE__ */ jsx21(
         "input",
         {
           "aria-label": "Name des Stacks",
@@ -10120,34 +10372,34 @@ ${outcome.text}`.trim());
         }
       )
     ] }),
-    name && !nameOk && /* @__PURE__ */ jsx19("p", { className: "text-amber-300", children: "Nur Kleinbuchstaben, Ziffern, \u201E-\u201C und \u201E_\u201C, am Anfang ein Buchstabe oder eine Ziffer." }),
-    nameOk && /* @__PURE__ */ jsxs18("p", { className: "break-all opacity-70", children: [
+    name && !nameOk && /* @__PURE__ */ jsx21("p", { className: "text-amber-300", children: "Nur Kleinbuchstaben, Ziffern, \u201E-\u201C und \u201E_\u201C, am Anfang ein Buchstabe oder eine Ziffer." }),
+    nameOk && /* @__PURE__ */ jsxs20("p", { className: "break-all opacity-70", children: [
       "Ordner: ",
-      /* @__PURE__ */ jsxs18("span", { className: "font-mono", children: [
+      /* @__PURE__ */ jsxs20("span", { className: "font-mono", children: [
         place.root,
         "/",
         name
       ] })
     ] }),
-    /* @__PURE__ */ jsxs18("div", { className: "flex flex-wrap gap-1.5", children: [
-      /* @__PURE__ */ jsx19(Button, { small: true, onClick: () => {
+    /* @__PURE__ */ jsxs20("div", { className: "flex flex-wrap gap-1.5", children: [
+      /* @__PURE__ */ jsx21(Button, { small: true, onClick: () => {
         setPicked(null);
         edit({ text: EXAMPLE, values: {} });
       }, children: "Beispiel einf\xFCgen" }),
-      /* @__PURE__ */ jsx19(Button, { small: true, pressed: saving, disabled: busy || text.trim() === "", onClick: () => {
+      /* @__PURE__ */ jsx21(Button, { small: true, pressed: saving, disabled: busy || text.trim() === "", onClick: () => {
         setSaving(!saving);
         setNotice(null);
       }, children: "Als Vorlage speichern" }),
-      /* @__PURE__ */ jsxs18("label", { className: "cursor-pointer rounded-lg border border-white/10 bg-white/[0.06] px-2 py-1 hover:bg-white/[0.12]", children: [
+      /* @__PURE__ */ jsxs20("label", { className: "cursor-pointer rounded-lg border border-white/10 bg-white/[0.06] px-2 py-1 hover:bg-white/[0.12]", children: [
         "Datei hochladen",
-        /* @__PURE__ */ jsx19("input", { type: "file", accept: ".yml,.yaml,text/yaml", className: "hidden", "aria-label": "Compose-Datei hochladen", onChange: upload })
+        /* @__PURE__ */ jsx21("input", { type: "file", accept: ".yml,.yaml,text/yaml", className: "hidden", "aria-label": "Compose-Datei hochladen", onChange: upload })
       ] }),
-      /* @__PURE__ */ jsx19("span", { className: "flex-1" }),
-      /* @__PURE__ */ jsx19(Button, { small: true, pressed: !asForm, onClick: () => setAsForm(false), children: "Text" }),
-      /* @__PURE__ */ jsx19(Button, { small: true, pressed: asForm, onClick: () => setAsForm(true), children: "Formular" })
+      /* @__PURE__ */ jsx21("span", { className: "flex-1" }),
+      /* @__PURE__ */ jsx21(Button, { small: true, pressed: !asForm, onClick: () => setAsForm(false), children: "Text" }),
+      /* @__PURE__ */ jsx21(Button, { small: true, pressed: asForm, onClick: () => setAsForm(true), children: "Formular" })
     ] }),
-    saving && /* @__PURE__ */ jsx19(SaveTemplate, { compose: text, current: picked?.own ?? null, suggested: name, onSaved: saved, onCancel: () => setSaving(false) }),
-    asForm ? /* @__PURE__ */ jsx19(StackForm, { text, onChange: (next) => edit({ text: next }), disabled: busy }) : /* @__PURE__ */ jsx19(
+    saving && /* @__PURE__ */ jsx21(SaveTemplate, { compose: text, current: picked?.own ?? null, suggested: name, onSaved: saved, onCancel: () => setSaving(false) }),
+    asForm ? /* @__PURE__ */ jsx21(StackForm, { text, onChange: (next) => edit({ text: next }), disabled: busy }) : /* @__PURE__ */ jsx21(
       "textarea",
       {
         "aria-label": "Compose-Datei des neuen Stacks",
@@ -10159,15 +10411,15 @@ ${outcome.text}`.trim());
         onChange: (e) => edit({ text: e.target.value })
       }
     ),
-    variables.length > 0 && /* @__PURE__ */ jsxs18("fieldset", { className: "flex flex-col gap-2 rounded border border-white/10 p-2", disabled: busy, children: [
-      /* @__PURE__ */ jsx19("legend", { className: "px-1", children: "Werte f\xFCr diesen Stack" }),
-      /* @__PURE__ */ jsx19("p", { className: "opacity-70", children: "Die Werte werden beim Anlegen in der .env dieses Stacks gespeichert. Vorlagen enthalten diese Werte nie. Felder ohne Pflichtmarkierung d\xFCrfen leer bleiben." }),
-      variables.map((key) => /* @__PURE__ */ jsxs18("label", { className: "flex flex-col gap-1", children: [
-        /* @__PURE__ */ jsxs18("span", { className: "font-mono", children: [
+    variables.length > 0 && /* @__PURE__ */ jsxs20("fieldset", { className: "flex flex-col gap-2 rounded border border-white/10 p-2", disabled: busy, children: [
+      /* @__PURE__ */ jsx21("legend", { className: "px-1", children: "Werte f\xFCr diesen Stack" }),
+      /* @__PURE__ */ jsx21("p", { className: "opacity-70", children: "Die Werte werden beim Anlegen in der .env dieses Stacks gespeichert. Vorlagen enthalten diese Werte nie. Felder ohne Pflichtmarkierung d\xFCrfen leer bleiben." }),
+      variables.map((key) => /* @__PURE__ */ jsxs20("label", { className: "flex flex-col gap-1", children: [
+        /* @__PURE__ */ jsxs20("span", { className: "font-mono", children: [
           key,
           needed.required.includes(key) && " (Pflicht)"
         ] }),
-        /* @__PURE__ */ jsx19(
+        /* @__PURE__ */ jsx21(
           "input",
           {
             "aria-label": `Wert f\xFCr ${key}`,
@@ -10181,27 +10433,27 @@ ${outcome.text}`.trim());
           }
         )
       ] }, key)),
-      !envOk && /* @__PURE__ */ jsx19("p", { className: "text-amber-300", children: "F\xFClle die Pflichtfelder aus, bevor du den Stack pr\xFCfst oder anlegst." })
+      !envOk && /* @__PURE__ */ jsx21("p", { className: "text-amber-300", children: "F\xFClle die Pflichtfelder aus, bevor du den Stack pr\xFCfst oder anlegst." })
     ] }),
-    checked?.conflict && /* @__PURE__ */ jsx19("p", { className: "text-red-400", role: "alert", children: checked.conflict }),
-    /* @__PURE__ */ jsx19(CheckResult, { checked, note: RISKY_NOTE2 }),
-    problem && /* @__PURE__ */ jsx19("p", { className: "break-words text-red-400", role: "alert", children: problem }),
-    /* @__PURE__ */ jsxs18("div", { className: "flex flex-wrap gap-1.5", children: [
-      /* @__PURE__ */ jsx19(Button, { small: true, disabled: busy || !nameOk || !envOk, onClick: () => void check(), children: "Pr\xFCfen" }),
-      /* @__PURE__ */ jsx19(Button, { small: true, variant: "primary", disabled: busy || !nameOk || !envOk, onClick: () => void create(false), children: "Anlegen" }),
-      /* @__PURE__ */ jsx19(Button, { small: true, disabled: busy || !nameOk || !envOk, onClick: () => void create(true), children: "Anlegen und starten" }),
-      /* @__PURE__ */ jsx19(Button, { small: true, onClick: () => void leave(), children: "Schlie\xDFen" })
+    checked?.conflict && /* @__PURE__ */ jsx21("p", { className: "text-red-400", role: "alert", children: checked.conflict }),
+    /* @__PURE__ */ jsx21(CheckResult, { checked, note: RISKY_NOTE2 }),
+    problem && /* @__PURE__ */ jsx21("p", { className: "break-words text-red-400", role: "alert", children: problem }),
+    /* @__PURE__ */ jsxs20("div", { className: "flex flex-wrap gap-1.5", children: [
+      /* @__PURE__ */ jsx21(Button, { small: true, disabled: busy || !nameOk || !envOk, onClick: () => void check(), children: "Pr\xFCfen" }),
+      /* @__PURE__ */ jsx21(Button, { small: true, variant: "primary", disabled: busy || !nameOk || !envOk, onClick: () => void create(false), children: "Anlegen" }),
+      /* @__PURE__ */ jsx21(Button, { small: true, disabled: busy || !nameOk || !envOk, onClick: () => void create(true), children: "Anlegen und starten" }),
+      /* @__PURE__ */ jsx21(Button, { small: true, onClick: () => void leave(), children: "Schlie\xDFen" })
     ] })
   ] });
 }
 
 // src/StackStopDialog.tsx
-import { useEffect as useEffect14, useRef as useRef9, useState as useState18 } from "react";
-import { jsx as jsx20, jsxs as jsxs19 } from "react/jsx-runtime";
+import { useEffect as useEffect15, useRef as useRef9, useState as useState20 } from "react";
+import { jsx as jsx22, jsxs as jsxs21 } from "react/jsx-runtime";
 function StackStopDialog({ stack, onClose, onStop }) {
   const ref = useRef9(null);
-  const [verb, setVerb] = useState18(stack.running > 0 ? "stop" : "down");
-  useEffect14(() => {
+  const [verb, setVerb] = useState20(stack.running > 0 ? "stop" : "down");
+  useEffect15(() => {
     const dialog = ref.current;
     const trigger = document.activeElement;
     dialog.showModal();
@@ -10210,7 +10462,7 @@ function StackStopDialog({ stack, onClose, onStop }) {
       trigger?.focus();
     };
   }, []);
-  return /* @__PURE__ */ jsx20(
+  return /* @__PURE__ */ jsx22(
     "dialog",
     {
       ref,
@@ -10220,28 +10472,28 @@ function StackStopDialog({ stack, onClose, onStop }) {
         e.preventDefault();
         onClose();
       },
-      children: /* @__PURE__ */ jsxs19("form", { className: "flex flex-col gap-3", onSubmit: (e) => {
+      children: /* @__PURE__ */ jsxs21("form", { className: "flex flex-col gap-3", onSubmit: (e) => {
         e.preventDefault();
         onStop(verb);
       }, children: [
-        /* @__PURE__ */ jsxs19("h3", { className: "break-words font-medium", children: [
+        /* @__PURE__ */ jsxs21("h3", { className: "break-words font-medium", children: [
           "Stack \u201E",
           stack.project,
           "\u201C stoppen"
         ] }),
-        /* @__PURE__ */ jsxs19("label", { className: "flex items-center gap-2", children: [
-          /* @__PURE__ */ jsx20("input", { type: "radio", name: "stack-stop", checked: verb === "stop", disabled: stack.running === 0, onChange: () => setVerb("stop") }),
+        /* @__PURE__ */ jsxs21("label", { className: "flex items-center gap-2", children: [
+          /* @__PURE__ */ jsx22("input", { type: "radio", name: "stack-stop", checked: verb === "stop", disabled: stack.running === 0, onChange: () => setVerb("stop") }),
           "Nur anhalten"
         ] }),
-        /* @__PURE__ */ jsx20("p", { className: "text-xs opacity-70", children: "Die Container bleiben bestehen. Die Dienste sind bis zum n\xE4chsten Anwenden nicht erreichbar." }),
-        /* @__PURE__ */ jsxs19("label", { className: "flex items-center gap-2", children: [
-          /* @__PURE__ */ jsx20("input", { type: "radio", name: "stack-stop", checked: verb === "down", onChange: () => setVerb("down") }),
+        /* @__PURE__ */ jsx22("p", { className: "text-xs opacity-70", children: "Die Container bleiben bestehen. Die Dienste sind bis zum n\xE4chsten Anwenden nicht erreichbar." }),
+        /* @__PURE__ */ jsxs21("label", { className: "flex items-center gap-2", children: [
+          /* @__PURE__ */ jsx22("input", { type: "radio", name: "stack-stop", checked: verb === "down", onChange: () => setVerb("down") }),
           "Container entfernen"
         ] }),
-        /* @__PURE__ */ jsx20("p", { className: "text-xs opacity-70", children: "Container und Netze werden entfernt. Was nur im Container lag und nicht in einem Volume oder Ordner, geht verloren. Die Volumes bleiben. Anwenden legt die Container neu an." }),
-        /* @__PURE__ */ jsxs19("div", { className: "flex justify-end gap-2", children: [
-          /* @__PURE__ */ jsx20(Button, { small: true, onClick: onClose, children: "Abbrechen" }),
-          /* @__PURE__ */ jsx20(Button, { small: true, variant: "danger", type: "submit", children: "Stoppen" })
+        /* @__PURE__ */ jsx22("p", { className: "text-xs opacity-70", children: "Container und Netze werden entfernt. Was nur im Container lag und nicht in einem Volume oder Ordner, geht verloren. Die Volumes bleiben. Anwenden legt die Container neu an." }),
+        /* @__PURE__ */ jsxs21("div", { className: "flex justify-end gap-2", children: [
+          /* @__PURE__ */ jsx22(Button, { small: true, onClick: onClose, children: "Abbrechen" }),
+          /* @__PURE__ */ jsx22(Button, { small: true, variant: "danger", type: "submit", children: "Stoppen" })
         ] })
       ] })
     }
@@ -10249,7 +10501,7 @@ function StackStopDialog({ stack, onClose, onStop }) {
 }
 
 // src/Stacks.tsx
-import { Fragment as Fragment9, jsx as jsx21, jsxs as jsxs20 } from "react/jsx-runtime";
+import { Fragment as Fragment9, jsx as jsx23, jsxs as jsxs22 } from "react/jsx-runtime";
 var STATE2 = {
   running: { label: "l\xE4uft", tone: "good" },
   partial: { label: "l\xE4uft teilweise", tone: "warn" },
@@ -10281,13 +10533,13 @@ function changesText(changes) {
   ].filter(Boolean).join(" \xB7 ");
 }
 function StackFile({ hostId, project }) {
-  const [files, setFiles] = useState19(null);
-  const [env, setEnv] = useState19([]);
-  const [error, setError] = useState19(null);
-  const [reload, setReload] = useState19(0);
-  const [saving, setSaving] = useState19(null);
-  const [saved, setSaved] = useState19(null);
-  useEffect15(() => {
+  const [files, setFiles] = useState21(null);
+  const [env, setEnv] = useState21([]);
+  const [error, setError] = useState21(null);
+  const [reload, setReload] = useState21(0);
+  const [saving, setSaving] = useState21(null);
+  const [saved, setSaved] = useState21(null);
+  useEffect16(() => {
     const controller = new AbortController();
     setFiles(null);
     setError(null);
@@ -10300,15 +10552,15 @@ function StackFile({ hostId, project }) {
     });
     return () => controller.abort();
   }, [hostId, project, reload]);
-  if (error) return /* @__PURE__ */ jsx21(LoadError, { what: "Die Compose-Datei", error, onRetry: () => setReload((n) => n + 1) });
-  if (!files) return /* @__PURE__ */ jsx21("p", { className: "text-xs opacity-60", children: "Lade die Datei \u2026" });
-  return /* @__PURE__ */ jsxs20("div", { className: "flex flex-col gap-3", "data-testid": `stack-file-${project}`, children: [
-    /* @__PURE__ */ jsx21("p", { className: "text-xs opacity-60", children: "Nur zum Ansehen. So steht die Datei gerade auf dem Server." }),
-    saved && /* @__PURE__ */ jsx21("p", { className: "text-xs opacity-90", role: "status", children: saved }),
-    files.map((file) => /* @__PURE__ */ jsxs20("div", { children: [
-      /* @__PURE__ */ jsxs20("p", { className: "mb-1 flex flex-wrap items-center gap-2", children: [
-        /* @__PURE__ */ jsx21("span", { className: "flex-1 break-all font-mono text-xs opacity-80", children: file.path }),
-        file.content != null && /* @__PURE__ */ jsx21(
+  if (error) return /* @__PURE__ */ jsx23(LoadError, { what: "Die Compose-Datei", error, onRetry: () => setReload((n) => n + 1) });
+  if (!files) return /* @__PURE__ */ jsx23("p", { className: "text-xs opacity-60", children: "Lade die Datei \u2026" });
+  return /* @__PURE__ */ jsxs22("div", { className: "flex flex-col gap-3", "data-testid": `stack-file-${project}`, children: [
+    /* @__PURE__ */ jsx23("p", { className: "text-xs opacity-60", children: "Nur zum Ansehen. So steht die Datei gerade auf dem Server." }),
+    saved && /* @__PURE__ */ jsx23("p", { className: "text-xs opacity-90", role: "status", children: saved }),
+    files.map((file) => /* @__PURE__ */ jsxs22("div", { children: [
+      /* @__PURE__ */ jsxs22("p", { className: "mb-1 flex flex-wrap items-center gap-2", children: [
+        /* @__PURE__ */ jsx23("span", { className: "flex-1 break-all font-mono text-xs opacity-80", children: file.path }),
+        file.content != null && /* @__PURE__ */ jsx23(
           Button,
           {
             small: true,
@@ -10322,7 +10574,7 @@ function StackFile({ hostId, project }) {
           }
         )
       ] }),
-      saving === file.path && file.content != null && /* @__PURE__ */ jsx21("div", { className: "mb-1", children: /* @__PURE__ */ jsx21(
+      saving === file.path && file.content != null && /* @__PURE__ */ jsx23("div", { className: "mb-1", children: /* @__PURE__ */ jsx23(
         SaveTemplate,
         {
           compose: file.content,
@@ -10334,17 +10586,17 @@ function StackFile({ hostId, project }) {
           }
         }
       ) }),
-      file.content != null ? /* @__PURE__ */ jsx21("pre", { className: "max-h-96 overflow-auto rounded bg-black/60 p-2 font-mono text-[11px] leading-snug", children: file.content }) : /* @__PURE__ */ jsx21("p", { className: "text-xs text-red-400", children: file.error })
+      file.content != null ? /* @__PURE__ */ jsx23("pre", { className: "max-h-96 overflow-auto rounded bg-black/60 p-2 font-mono text-[11px] leading-snug", children: file.content }) : /* @__PURE__ */ jsx23("p", { className: "text-xs text-red-400", children: file.error })
     ] }, file.path)),
-    env.map((file) => /* @__PURE__ */ jsxs20("div", { "data-testid": "stack-env", children: [
-      /* @__PURE__ */ jsx21("p", { className: "mb-1 break-all font-mono text-xs opacity-80", children: file.path }),
-      file.error ? /* @__PURE__ */ jsx21("p", { className: "text-xs text-red-400", children: file.error }) : /* @__PURE__ */ jsx21("p", { className: "break-words text-xs", children: file.names.length ? /* @__PURE__ */ jsxs20(Fragment9, { children: [
+    env.map((file) => /* @__PURE__ */ jsxs22("div", { "data-testid": "stack-env", children: [
+      /* @__PURE__ */ jsx23("p", { className: "mb-1 break-all font-mono text-xs opacity-80", children: file.path }),
+      file.error ? /* @__PURE__ */ jsx23("p", { className: "text-xs text-red-400", children: file.error }) : /* @__PURE__ */ jsx23("p", { className: "break-words text-xs", children: file.names.length ? /* @__PURE__ */ jsxs22(Fragment9, { children: [
         "Variablen: ",
-        /* @__PURE__ */ jsx21("span", { className: "font-mono", children: file.names.join(", ") })
+        /* @__PURE__ */ jsx23("span", { className: "font-mono", children: file.names.join(", ") })
       ] }) : "Keine Variablen." }),
-      file.note && /* @__PURE__ */ jsx21("p", { className: "text-xs text-amber-300", children: file.note })
+      file.note && /* @__PURE__ */ jsx23("p", { className: "text-xs text-amber-300", children: file.note })
     ] }, file.path)),
-    env.length > 0 && /* @__PURE__ */ jsxs20("p", { className: "text-xs opacity-60", children: [
+    env.length > 0 && /* @__PURE__ */ jsxs22("p", { className: "text-xs opacity-60", children: [
       "Die Werte aus .env zeigt ",
       productText("Nodvard Deck"),
       " nicht, weil darin oft Passw\xF6rter stehen."
@@ -10353,13 +10605,13 @@ function StackFile({ hostId, project }) {
 }
 var ADOPT_TEXT = "\xDCbernehmen hei\xDFt: Nodvard Deck merkt sich Ordner und Dateien dieses Stacks. Am Server \xE4ndert sich dabei nichts, kein Container wird neu erstellt. Vorerst bleibt ein \xFCbernommener Stack dadurch in der Liste, auch wenn gerade keiner seiner Container existiert, und seine Datei l\xE4sst sich weiter ansehen.";
 function AdoptPanel({ hostId, project, onDone }) {
-  const [check, setCheck] = useState19(null);
-  const [error, setError] = useState19(null);
-  const [failed, setFailed] = useState19(null);
-  const [busy, setBusy] = useState19(false);
-  const [reload, setReload] = useState19(0);
+  const [check, setCheck] = useState21(null);
+  const [error, setError] = useState21(null);
+  const [failed, setFailed] = useState21(null);
+  const [busy, setBusy] = useState21(false);
+  const [reload, setReload] = useState21(0);
   const url = `/ext/docker/hosts/${encodeURIComponent(hostId)}/stacks/${encodeURIComponent(project)}/adopt`;
-  useEffect15(() => {
+  useEffect16(() => {
     const controller = new AbortController();
     setCheck(null);
     setError(null);
@@ -10387,45 +10639,45 @@ function AdoptPanel({ hostId, project, onDone }) {
       setBusy(false);
     }
   }
-  if (error) return /* @__PURE__ */ jsx21(LoadError, { what: "Die Pr\xFCfung", error, onRetry: () => setReload((n) => n + 1), compact: true });
-  if (!check) return /* @__PURE__ */ jsx21("p", { className: "text-xs opacity-60", children: "Pr\xFCfe, ob sich der Stack \xFCbernehmen l\xE4sst \u2026" });
-  return /* @__PURE__ */ jsxs20("div", { className: "flex flex-col gap-2 text-xs", "data-testid": `adopt-${project}`, children: [
-    /* @__PURE__ */ jsx21("p", { className: "opacity-70", children: productText(ADOPT_TEXT) }),
-    check.ok ? /* @__PURE__ */ jsxs20(Fragment9, { children: [
-      /* @__PURE__ */ jsxs20("p", { className: "break-words", children: [
+  if (error) return /* @__PURE__ */ jsx23(LoadError, { what: "Die Pr\xFCfung", error, onRetry: () => setReload((n) => n + 1), compact: true });
+  if (!check) return /* @__PURE__ */ jsx23("p", { className: "text-xs opacity-60", children: "Pr\xFCfe, ob sich der Stack \xFCbernehmen l\xE4sst \u2026" });
+  return /* @__PURE__ */ jsxs22("div", { className: "flex flex-col gap-2 text-xs", "data-testid": `adopt-${project}`, children: [
+    /* @__PURE__ */ jsx23("p", { className: "opacity-70", children: productText(ADOPT_TEXT) }),
+    check.ok ? /* @__PURE__ */ jsxs22(Fragment9, { children: [
+      /* @__PURE__ */ jsxs22("p", { className: "break-words", children: [
         "Alles bereit. Gemerkt werden der Ordner ",
         check.working_dir,
         " und ",
         [...check.config_files, ...check.env_files].join(", "),
         "."
       ] }),
-      /* @__PURE__ */ jsx21("div", { children: /* @__PURE__ */ jsx21(Button, { small: true, variant: "primary", disabled: busy, onClick: () => void adopt(check), children: busy ? "\u2026" : "Jetzt \xFCbernehmen" }) }),
-      failed && /* @__PURE__ */ jsxs20("div", { className: "flex flex-wrap items-center gap-2", children: [
-        /* @__PURE__ */ jsxs20("p", { className: "text-red-400", role: "alert", children: [
+      /* @__PURE__ */ jsx23("div", { children: /* @__PURE__ */ jsx23(Button, { small: true, variant: "primary", disabled: busy, onClick: () => void adopt(check), children: busy ? "\u2026" : "Jetzt \xFCbernehmen" }) }),
+      failed && /* @__PURE__ */ jsxs22("div", { className: "flex flex-wrap items-center gap-2", children: [
+        /* @__PURE__ */ jsxs22("p", { className: "text-red-400", role: "alert", children: [
           "\xDCbernehmen hat nicht geklappt: ",
           failed
         ] }),
-        /* @__PURE__ */ jsx21(Button, { small: true, onClick: () => {
+        /* @__PURE__ */ jsx23(Button, { small: true, onClick: () => {
           setFailed(null);
           setReload((n) => n + 1);
         }, children: "Pr\xFCfung neu laden" })
       ] })
-    ] }) : /* @__PURE__ */ jsxs20(Fragment9, { children: [
-      /* @__PURE__ */ jsx21("p", { className: "text-amber-300", children: "So l\xE4sst sich der Stack nicht \xFCbernehmen:" }),
-      /* @__PURE__ */ jsx21("ul", { className: "list-disc pl-5", children: check.reasons.map((reason) => /* @__PURE__ */ jsx21("li", { className: "break-words", children: reason }, reason)) })
+    ] }) : /* @__PURE__ */ jsxs22(Fragment9, { children: [
+      /* @__PURE__ */ jsx23("p", { className: "text-amber-300", children: "So l\xE4sst sich der Stack nicht \xFCbernehmen:" }),
+      /* @__PURE__ */ jsx23("ul", { className: "list-disc pl-5", children: check.reasons.map((reason) => /* @__PURE__ */ jsx23("li", { className: "break-words", children: reason }, reason)) })
     ] })
   ] });
 }
 var DELETE_TEXT = "L\xF6schen f\xE4hrt den Stack herunter: Container und Netze sind danach weg, und mit ihnen alles, was nur im Container lag. Die Volumes bleiben. Nodvard Deck vergisst den Stack; sein Ordner mit der Compose-Datei bleibt, au\xDFer du hakst unten das L\xF6schen an.";
 function DeletePanel({ hostId, project, onDone }) {
-  const [check, setCheck] = useState19(null);
-  const [error, setError] = useState19(null);
-  const [failed, setFailed] = useState19(null);
-  const [withFolder, setWithFolder] = useState19(false);
-  const [busy, setBusy] = useState19(false);
-  const [reload, setReload] = useState19(0);
+  const [check, setCheck] = useState21(null);
+  const [error, setError] = useState21(null);
+  const [failed, setFailed] = useState21(null);
+  const [withFolder, setWithFolder] = useState21(false);
+  const [busy, setBusy] = useState21(false);
+  const [reload, setReload] = useState21(0);
   const url = `/ext/docker/hosts/${encodeURIComponent(hostId)}/stacks/${encodeURIComponent(project)}/delete`;
-  useEffect15(() => {
+  useEffect16(() => {
     const controller = new AbortController();
     setCheck(null);
     setError(null);
@@ -10460,33 +10712,33 @@ ${outcome.text}`, true);
       setBusy(false);
     }
   }
-  if (error) return /* @__PURE__ */ jsx21(LoadError, { what: "Die Pr\xFCfung", error, onRetry: () => setReload((n) => n + 1), compact: true });
-  if (!check) return /* @__PURE__ */ jsx21("p", { className: "text-xs opacity-60", children: "Pr\xFCfe, was sich l\xF6schen l\xE4sst \u2026" });
-  return /* @__PURE__ */ jsxs20("div", { className: "flex flex-col gap-2 text-xs", "data-testid": `delete-${project}`, children: [
-    /* @__PURE__ */ jsx21("p", { className: "opacity-70", children: productText(DELETE_TEXT) }),
-    /* @__PURE__ */ jsxs20("label", { className: "flex items-start gap-2", children: [
-      /* @__PURE__ */ jsx21("input", { type: "checkbox", checked: withFolder, disabled: busy || check.folder_refusal !== null, onChange: (e) => setWithFolder(e.target.checked) }),
-      /* @__PURE__ */ jsxs20("span", { className: "break-all", children: [
+  if (error) return /* @__PURE__ */ jsx23(LoadError, { what: "Die Pr\xFCfung", error, onRetry: () => setReload((n) => n + 1), compact: true });
+  if (!check) return /* @__PURE__ */ jsx23("p", { className: "text-xs opacity-60", children: "Pr\xFCfe, was sich l\xF6schen l\xE4sst \u2026" });
+  return /* @__PURE__ */ jsxs22("div", { className: "flex flex-col gap-2 text-xs", "data-testid": `delete-${project}`, children: [
+    /* @__PURE__ */ jsx23("p", { className: "opacity-70", children: productText(DELETE_TEXT) }),
+    /* @__PURE__ */ jsxs22("label", { className: "flex items-start gap-2", children: [
+      /* @__PURE__ */ jsx23("input", { type: "checkbox", checked: withFolder, disabled: busy || check.folder_refusal !== null, onChange: (e) => setWithFolder(e.target.checked) }),
+      /* @__PURE__ */ jsxs22("span", { className: "break-all", children: [
         "Auch den Ordner ",
         check.folder,
         " mit allen Dateien darin l\xF6schen"
       ] })
     ] }),
-    check.folder_refusal && /* @__PURE__ */ jsx21("p", { className: "opacity-70", children: check.folder_refusal }),
-    withFolder && /* @__PURE__ */ jsx21("p", { className: "text-red-400", children: "Darin liegen oft die Daten des Stacks, etwa in Unterordnern wie ./daten. Sie sind danach weg, ein Zur\xFCck gibt es nicht." }),
-    failed && /* @__PURE__ */ jsx21("p", { className: "break-words text-red-400", role: "alert", children: failed }),
-    /* @__PURE__ */ jsx21("div", { children: /* @__PURE__ */ jsx21(Button, { small: true, variant: "danger", disabled: busy, onClick: () => void remove(check.folder), children: busy ? "\u2026" : "Stack l\xF6schen" }) })
+    check.folder_refusal && /* @__PURE__ */ jsx23("p", { className: "opacity-70", children: check.folder_refusal }),
+    withFolder && /* @__PURE__ */ jsx23("p", { className: "text-red-400", children: "Darin liegen oft die Daten des Stacks, etwa in Unterordnern wie ./daten. Sie sind danach weg, ein Zur\xFCck gibt es nicht." }),
+    failed && /* @__PURE__ */ jsx23("p", { className: "break-words text-red-400", role: "alert", children: failed }),
+    /* @__PURE__ */ jsx23("div", { children: /* @__PURE__ */ jsx23(Button, { small: true, variant: "danger", disabled: busy, onClick: () => void remove(check.folder), children: busy ? "\u2026" : "Stack l\xF6schen" }) })
   ] });
 }
 var KEEP_IN_PORTAINER = "L\xF6sche den Stack danach nicht in Portainer und rolle ihn dort nicht neu aus: Er hat denselben Projektnamen, Portainer w\xFCrde die neuen Container entfernen oder mit seiner alten Datei ersetzen.";
 function PortainerPanel({ hostId, project, onDone }) {
-  const [plan, setPlan] = useState19(null);
-  const [error, setError] = useState19(null);
-  const [failed, setFailed] = useState19(null);
-  const [busy, setBusy] = useState19(false);
-  const [reload, setReload] = useState19(0);
+  const [plan, setPlan] = useState21(null);
+  const [error, setError] = useState21(null);
+  const [failed, setFailed] = useState21(null);
+  const [busy, setBusy] = useState21(false);
+  const [reload, setReload] = useState21(0);
   const url = `/ext/docker/hosts/${encodeURIComponent(hostId)}/stacks/${encodeURIComponent(project)}/from-portainer`;
-  useEffect15(() => {
+  useEffect16(() => {
     const controller = new AbortController();
     setPlan(null);
     setError(null);
@@ -10522,23 +10774,23 @@ ${outcome.text}`, true);
       setBusy(false);
     }
   }
-  if (error) return /* @__PURE__ */ jsx21(LoadError, { what: "Die Pr\xFCfung", error, onRetry: () => setReload((n) => n + 1), compact: true });
-  if (!plan) return /* @__PURE__ */ jsx21("p", { className: "text-xs opacity-60", children: "Pr\xFCfe, ob der Umzug geht \u2026" });
-  return /* @__PURE__ */ jsxs20("div", { className: "flex flex-col gap-2 text-xs", "data-testid": `portainer-${project}`, children: [
-    /* @__PURE__ */ jsxs20("p", { className: "opacity-70", children: [
+  if (error) return /* @__PURE__ */ jsx23(LoadError, { what: "Die Pr\xFCfung", error, onRetry: () => setReload((n) => n + 1), compact: true });
+  if (!plan) return /* @__PURE__ */ jsx23("p", { className: "text-xs opacity-60", children: "Pr\xFCfe, ob der Umzug geht \u2026" });
+  return /* @__PURE__ */ jsxs22("div", { className: "flex flex-col gap-2 text-xs", "data-testid": `portainer-${project}`, children: [
+    /* @__PURE__ */ jsxs22("p", { className: "opacity-70", children: [
       productText("Nodvard Deck"),
       " holt Datei und Variablen dieses Stacks aus Portainer in den Ordner ",
-      /* @__PURE__ */ jsx21("span", { className: "break-all font-mono", children: plan.folder }),
+      /* @__PURE__ */ jsx23("span", { className: "break-all font-mono", children: plan.folder }),
       " und rollt ihn dort unter demselben Namen neu aus. Die Container werden dabei einmal neu erstellt, die Volumes mit den Daten bleiben; was nur in den alten Containern lag und nicht in einem Volume oder Ordner, geht dabei verloren. Danach bearbeitest du ihn hier."
     ] }),
-    /* @__PURE__ */ jsxs20("p", { className: "text-amber-300", children: [
+    /* @__PURE__ */ jsxs22("p", { className: "text-amber-300", children: [
       KEEP_IN_PORTAINER,
       " Lass den Eintrag stehen oder schalte Portainer ganz ab, wenn alle Stacks umgezogen sind."
     ] }),
-    plan.stopped && /* @__PURE__ */ jsx21("p", { className: "text-amber-300", children: "Der Stack ist gerade gestoppt; der Umzug startet ihn. Dienste f\xFCr einmalige Aufgaben laufen dabei noch einmal." }),
-    plan.problem && /* @__PURE__ */ jsx21("p", { className: "break-words text-red-400", role: "alert", children: plan.problem }),
-    failed && /* @__PURE__ */ jsx21("p", { className: "break-words text-red-400", role: "alert", children: failed }),
-    /* @__PURE__ */ jsx21("div", { children: /* @__PURE__ */ jsx21(Button, { small: true, variant: "primary", disabled: busy || plan.problem !== null, onClick: () => void move(plan.folder), children: busy ? "\u2026" : "Umziehen" }) })
+    plan.stopped && /* @__PURE__ */ jsx23("p", { className: "text-amber-300", children: "Der Stack ist gerade gestoppt; der Umzug startet ihn. Dienste f\xFCr einmalige Aufgaben laufen dabei noch einmal." }),
+    plan.problem && /* @__PURE__ */ jsx23("p", { className: "break-words text-red-400", role: "alert", children: plan.problem }),
+    failed && /* @__PURE__ */ jsx23("p", { className: "break-words text-red-400", role: "alert", children: failed }),
+    /* @__PURE__ */ jsx23("div", { children: /* @__PURE__ */ jsx23(Button, { small: true, variant: "primary", disabled: busy || plan.problem !== null, onClick: () => void move(plan.folder), children: busy ? "\u2026" : "Umziehen" }) })
   ] });
 }
 var IMAGE_STATUS = {
@@ -10557,17 +10809,17 @@ function backupDate(plan) {
   return new Date(Math.max(...dates.map((d) => d.getTime()))).toLocaleDateString("de-DE");
 }
 function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
-  const [plan, setPlan] = useState19(null);
-  const [error, setError] = useState19(null);
-  const [failed, setFailed] = useState19(null);
-  const [chosen, setChosen] = useState19([]);
-  const [saveVolumes, setSaveVolumes] = useState19(false);
-  const [sending, setSending] = useState19(false);
+  const [plan, setPlan] = useState21(null);
+  const [error, setError] = useState21(null);
+  const [failed, setFailed] = useState21(null);
+  const [chosen, setChosen] = useState21([]);
+  const [saveVolumes, setSaveVolumes] = useState21(false);
+  const [sending, setSending] = useState21(false);
   const busy = sending || busyAction !== null;
   const pulling = busyAction === `${project}:pull`;
-  const [reload, setReload] = useState19(0);
+  const [reload, setReload] = useState21(0);
   const base = `/ext/docker/hosts/${encodeURIComponent(hostId)}/stacks/${encodeURIComponent(project)}`;
-  useEffect15(() => {
+  useEffect16(() => {
     const controller = new AbortController();
     setPlan(null);
     setError(null);
@@ -10606,17 +10858,17 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
       setSending(false);
     }
   }
-  const pull = /* @__PURE__ */ jsxs20("div", { className: "flex flex-col items-start gap-1 text-xs", children: [
-    /* @__PURE__ */ jsx21(Button, { small: true, disabled: busy, onClick: onPull, children: pulling ? "\u2026" : "Images holen" }),
-    /* @__PURE__ */ jsx21("p", { className: "opacity-70", children: "Images holen l\xE4dt nur die Images herunter. Die Container laufen weiter; neu erstellt werden sie erst beim n\xE4chsten Anwenden." })
+  const pull = /* @__PURE__ */ jsxs22("div", { className: "flex flex-col items-start gap-1 text-xs", children: [
+    /* @__PURE__ */ jsx23(Button, { small: true, disabled: busy, onClick: onPull, children: pulling ? "\u2026" : "Images holen" }),
+    /* @__PURE__ */ jsx23("p", { className: "opacity-70", children: "Images holen l\xE4dt nur die Images herunter. Die Container laufen weiter; neu erstellt werden sie erst beim n\xE4chsten Anwenden." })
   ] });
-  if (error) return /* @__PURE__ */ jsxs20("div", { className: "flex flex-col gap-2", children: [
+  if (error) return /* @__PURE__ */ jsxs22("div", { className: "flex flex-col gap-2", children: [
     pull,
-    /* @__PURE__ */ jsx21(LoadError, { what: "Die \xDCbersicht", error, onRetry: () => setReload((n) => n + 1), compact: true })
+    /* @__PURE__ */ jsx23(LoadError, { what: "Die \xDCbersicht", error, onRetry: () => setReload((n) => n + 1), compact: true })
   ] });
-  if (!plan) return /* @__PURE__ */ jsxs20("div", { className: "flex flex-col gap-2", children: [
+  if (!plan) return /* @__PURE__ */ jsxs22("div", { className: "flex flex-col gap-2", children: [
     pull,
-    /* @__PURE__ */ jsx21("p", { className: "text-xs opacity-60", children: "Lade die \xDCbersicht \u2026" })
+    /* @__PURE__ */ jsx23("p", { className: "text-xs opacity-60", children: "Lade die \xDCbersicht \u2026" })
   ] });
   const together = withSharers(plan, chosen);
   const sharers = together.filter((s) => !chosen.includes(s));
@@ -10633,11 +10885,11 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
   const size2 = sizes.every((v) => v != null) ? formatBytes(sizes.reduce((sum, v) => sum + (v ?? 0), 0)) : "Gr\xF6\xDFe unbekannt";
   const canSave = !!volumePlan && !volumePlan.error && volumes.length > 0;
   const withBackup = saveVolumes && canSave;
-  return /* @__PURE__ */ jsxs20("div", { className: "flex flex-col gap-2 text-xs", "data-testid": `update-${project}`, children: [
+  return /* @__PURE__ */ jsxs22("div", { className: "flex flex-col gap-2 text-xs", "data-testid": `update-${project}`, children: [
     pull,
-    /* @__PURE__ */ jsx21("p", { className: "opacity-70", children: "Das Update holt die neuen Images, beh\xE4lt die alten als Sicherung und erstellt nur die gew\xE4hlten Dienste neu. Startet einer danach nicht, geht es von selbst zur alten Version zur\xFCck, au\xDFer bei Datenbanken und anderen Datenspeichern." }),
-    /* @__PURE__ */ jsx21("ul", { className: "flex flex-col gap-1", children: plan.services.map((s) => /* @__PURE__ */ jsxs20("li", { className: "flex flex-wrap items-center gap-2", children: [
-      s.status === "update" && !s.stopped && !s.mixed ? /* @__PURE__ */ jsx21(
+    /* @__PURE__ */ jsx23("p", { className: "opacity-70", children: "Das Update holt die neuen Images, beh\xE4lt die alten als Sicherung und erstellt nur die gew\xE4hlten Dienste neu. Startet einer danach nicht, geht es von selbst zur alten Version zur\xFCck, au\xDFer bei Datenbanken und anderen Datenspeichern." }),
+    /* @__PURE__ */ jsx23("ul", { className: "flex flex-col gap-1", children: plan.services.map((s) => /* @__PURE__ */ jsxs22("li", { className: "flex flex-wrap items-center gap-2", children: [
+      s.status === "update" && !s.stopped && !s.mixed ? /* @__PURE__ */ jsx23(
         "input",
         {
           type: "checkbox",
@@ -10646,22 +10898,22 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
           disabled: busy,
           onChange: (e) => setChosen((all) => e.target.checked ? [...all, s.service] : all.filter((x) => x !== s.service))
         }
-      ) : /* @__PURE__ */ jsx21("span", { className: "w-[13px]" }),
-      /* @__PURE__ */ jsx21("span", { className: "font-mono", children: s.service }),
-      /* @__PURE__ */ jsx21("span", { className: "break-all opacity-60", children: s.image }),
-      /* @__PURE__ */ jsx21(Badge, { tone: s.status === "update" ? "warn" : "neutral", children: IMAGE_STATUS[s.status ?? ""] ?? "noch nicht gepr\xFCft" }),
-      s.data_store && /* @__PURE__ */ jsx21(Badge, { tone: "info", children: "Datenspeicher" }),
-      s.stopped && /* @__PURE__ */ jsx21(Badge, { tone: "neutral", children: "gestoppt" }),
-      s.mixed && /* @__PURE__ */ jsx21(Badge, { tone: "warn", children: "Container mit verschiedenen Images" }),
-      s.reason && /* @__PURE__ */ jsx21("span", { className: "opacity-60", children: s.reason })
+      ) : /* @__PURE__ */ jsx23("span", { className: "w-[13px]" }),
+      /* @__PURE__ */ jsx23("span", { className: "font-mono", children: s.service }),
+      /* @__PURE__ */ jsx23("span", { className: "break-all opacity-60", children: s.image }),
+      /* @__PURE__ */ jsx23(Badge, { tone: s.status === "update" ? "warn" : "neutral", children: IMAGE_STATUS[s.status ?? ""] ?? "noch nicht gepr\xFCft" }),
+      s.data_store && /* @__PURE__ */ jsx23(Badge, { tone: "info", children: "Datenspeicher" }),
+      s.stopped && /* @__PURE__ */ jsx23(Badge, { tone: "neutral", children: "gestoppt" }),
+      s.mixed && /* @__PURE__ */ jsx23(Badge, { tone: "warn", children: "Container mit verschiedenen Images" }),
+      s.reason && /* @__PURE__ */ jsx23("span", { className: "opacity-60", children: s.reason })
     ] }, s.service)) }),
-    plan.updates.length === 0 && /* @__PURE__ */ jsx21("p", { className: "opacity-70", children: "F\xFCr keinen Dienst meldet die Image-Pr\xFCfung gerade ein Update." }),
-    plan.services.some((s) => s.stopped && s.status === "update") && /* @__PURE__ */ jsxs20("p", { className: "opacity-70", children: [
+    plan.updates.length === 0 && /* @__PURE__ */ jsx23("p", { className: "opacity-70", children: "F\xFCr keinen Dienst meldet die Image-Pr\xFCfung gerade ein Update." }),
+    plan.services.some((s) => s.stopped && s.status === "update") && /* @__PURE__ */ jsxs22("p", { className: "opacity-70", children: [
       "Gestoppte Dienste aktualisiert ",
       productText("Deck"),
       " hier nicht, weil sie dabei starten w\xFCrden; sie bekommen das Update beim n\xE4chsten Anwenden."
     ] }),
-    sharers.length > 0 && /* @__PURE__ */ jsxs20("p", { className: "opacity-70", children: [
+    sharers.length > 0 && /* @__PURE__ */ jsxs22("p", { className: "opacity-70", children: [
       sharers.join(", "),
       " ",
       sharers.length === 1 ? "nutzt" : "nutzen",
@@ -10669,22 +10921,22 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
       sharers.length === 1 ? "kommt" : "kommen",
       " mit."
     ] }),
-    stored.length > 0 && /* @__PURE__ */ jsxs20("p", { className: "text-amber-300", children: [
+    stored.length > 0 && /* @__PURE__ */ jsxs22("p", { className: "text-amber-300", children: [
       "Dabei ist ein Datenspeicher (",
       stored.join(", "),
       "): Geht etwas schief, springt ",
       productText("Deck"),
       " nicht von selbst zur\xFCck, und die Freigabe braucht die hohe Stufe. Lege vorher eine Sicherung der Daten an."
     ] }),
-    (blockedUpdate.length > 0 || blockedBack.length > 0) && /* @__PURE__ */ jsxs20("p", { className: "text-amber-300", role: "alert", children: [
+    (blockedUpdate.length > 0 || blockedBack.length > 0) && /* @__PURE__ */ jsxs22("p", { className: "text-amber-300", role: "alert", children: [
       "In der Datei steht f\xFCr ",
       [.../* @__PURE__ */ new Set([...blockedUpdate, ...blockedBack])].join(", "),
       " etwas anderes, als gerade l\xE4uft. Ein Update oder der R\xFCckweg w\xFCrde das mit anwenden. Wende den Stack zuerst an oder nimm die \xC4nderung zur\xFCck."
     ] }),
-    plan.updates.length > 0 && volumes.length > 0 && /* @__PURE__ */ jsxs20("div", { className: "flex flex-col gap-1", children: [
-      /* @__PURE__ */ jsxs20("label", { className: "flex items-start gap-2", children: [
-        /* @__PURE__ */ jsx21("input", { type: "checkbox", checked: withBackup, disabled: busy || !canSave, onChange: (e) => setSaveVolumes(e.target.checked) }),
-        /* @__PURE__ */ jsxs20("span", { className: "break-all", children: [
+    plan.updates.length > 0 && volumes.length > 0 && /* @__PURE__ */ jsxs22("div", { className: "flex flex-col gap-1", children: [
+      /* @__PURE__ */ jsxs22("label", { className: "flex items-start gap-2", children: [
+        /* @__PURE__ */ jsx23("input", { type: "checkbox", checked: withBackup, disabled: busy || !canSave, onChange: (e) => setSaveVolumes(e.target.checked) }),
+        /* @__PURE__ */ jsxs22("span", { className: "break-all", children: [
           "Volumes vorher sichern (",
           volumes.join(", "),
           ": ",
@@ -10693,16 +10945,16 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
           ")"
         ] })
       ] }),
-      volumePlan?.error ? /* @__PURE__ */ jsx21("p", { className: "opacity-70", children: volumePlan.error }) : /* @__PURE__ */ jsxs20("p", { className: "opacity-70", children: [
+      volumePlan?.error ? /* @__PURE__ */ jsx23("p", { className: "opacity-70", children: volumePlan.error }) : /* @__PURE__ */ jsxs22("p", { className: "opacity-70", children: [
         "Die Dienste sind w\xE4hrend der Sicherung gestoppt. Die Archive kommen nach ",
         volumePlan?.folder ?? "\u2026",
         "; nur sie bringen auch Daten zur\xFCck, die die neue Version umbaut."
       ] })
     ] }),
-    checkError && /* @__PURE__ */ jsx21("p", { className: "text-amber-300", role: "alert", children: checkError }),
-    failed && /* @__PURE__ */ jsx21("p", { className: "break-words text-red-400", role: "alert", children: failed }),
-    /* @__PURE__ */ jsxs20("div", { className: "flex flex-wrap gap-1.5", children: [
-      plan.updates.length > 0 && /* @__PURE__ */ jsx21(
+    checkError && /* @__PURE__ */ jsx23("p", { className: "text-amber-300", role: "alert", children: checkError }),
+    failed && /* @__PURE__ */ jsx23("p", { className: "break-words text-red-400", role: "alert", children: failed }),
+    /* @__PURE__ */ jsxs22("div", { className: "flex flex-wrap gap-1.5", children: [
+      plan.updates.length > 0 && /* @__PURE__ */ jsx23(
         Button,
         {
           small: true,
@@ -10712,7 +10964,7 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
           children: busy ? "\u2026" : "Jetzt aktualisieren"
         }
       ),
-      plan.rollback.length > 0 && /* @__PURE__ */ jsxs20(
+      plan.rollback.length > 0 && /* @__PURE__ */ jsxs22(
         Button,
         {
           small: true,
@@ -10751,19 +11003,19 @@ function usageText(usage2, measured, running) {
   return `CPU ${cpu} \xB7 RAM ${usage2.mem_used != null ? formatBytes(usage2.mem_used) : "n.\xA0v."}`;
 }
 function StackList({ hostId }) {
-  const [stacks, setStacks] = useState19(null);
-  const [checkError, setCheckError] = useState19(null);
-  const [error, setError] = useState19(null);
-  const [usage2, setUsage] = useState19({});
-  const [measured, setMeasured] = useState19(false);
-  const [open, setOpen] = useState19(null);
-  const [message, setMessage] = useState19(null);
+  const [stacks, setStacks] = useState21(null);
+  const [checkError, setCheckError] = useState21(null);
+  const [error, setError] = useState21(null);
+  const [usage2, setUsage] = useState21({});
+  const [measured, setMeasured] = useState21(false);
+  const [open, setOpen] = useState21(null);
+  const [message, setMessage] = useState21(null);
   const note = (text, warn2 = false) => setMessage(text === null ? null : { text, warn: warn2 });
-  const [busy, setBusy] = useState19(null);
-  const [reload, setReload] = useState19(0);
-  const [creating, setCreating] = useState19(false);
-  const [stopping, setStopping] = useState19(null);
-  useEffect15(() => {
+  const [busy, setBusy] = useState21(null);
+  const [reload, setReload] = useState21(0);
+  const [creating, setCreating] = useState21(false);
+  const [stopping, setStopping] = useState21(null);
+  useEffect16(() => {
     const controller = new AbortController();
     const base = `/ext/docker/hosts/${encodeURIComponent(hostId)}/stacks`;
     setStacks(null);
@@ -10827,24 +11079,24 @@ function StackList({ hostId }) {
       note(`Fehler: ${errorMessage(err)}`, true);
     }
   }
-  if (error) return /* @__PURE__ */ jsx21(LoadError, { what: "Die Liste der Stacks", error, onRetry: () => setReload((n) => n + 1) });
-  if (!stacks) return /* @__PURE__ */ jsx21("p", { className: "text-sm opacity-60", children: "Lade die Stacks \u2026" });
-  return /* @__PURE__ */ jsxs20("div", { "data-testid": "stacks", children: [
-    /* @__PURE__ */ jsx21("p", { className: "mb-2 text-xs opacity-60", children: "Ein Stack ist ein Compose-Projekt: Container, die zusammen aus einer Compose-Datei gestartet wurden. Hier stehen alle, auch die von Hand oder mit anderen Werkzeugen angelegten. Ma\xDFgeblich ist immer die Datei auf dem Server." }),
-    message && /* @__PURE__ */ jsx21("p", { className: `mb-2 whitespace-pre-line text-sm ${message.warn ? "text-red-400" : "opacity-90"}`, role: message.warn ? "alert" : "status", children: message.text }),
-    creating ? /* @__PURE__ */ jsx21("div", { className: "mb-3 bg-black/20 p-2 panel", children: /* @__PURE__ */ jsx21(NewStack, { hostId, onClose: (text) => {
+  if (error) return /* @__PURE__ */ jsx23(LoadError, { what: "Die Liste der Stacks", error, onRetry: () => setReload((n) => n + 1) });
+  if (!stacks) return /* @__PURE__ */ jsx23("p", { className: "text-sm opacity-60", children: "Lade die Stacks \u2026" });
+  return /* @__PURE__ */ jsxs22("div", { "data-testid": "stacks", children: [
+    /* @__PURE__ */ jsx23("p", { className: "mb-2 text-xs opacity-60", children: "Ein Stack ist ein Compose-Projekt: Container, die zusammen aus einer Compose-Datei gestartet wurden. Hier stehen alle, auch die von Hand oder mit anderen Werkzeugen angelegten. Ma\xDFgeblich ist immer die Datei auf dem Server." }),
+    message && /* @__PURE__ */ jsx23("p", { className: `mb-2 whitespace-pre-line text-sm ${message.warn ? "text-red-400" : "opacity-90"}`, role: message.warn ? "alert" : "status", children: message.text }),
+    creating ? /* @__PURE__ */ jsx23("div", { className: "mb-3 bg-black/20 p-2 panel", children: /* @__PURE__ */ jsx23(NewStack, { hostId, onClose: (text) => {
       setCreating(false);
       if (text) {
         note(text);
         setReload((n) => n + 1);
       }
-    } }) }) : /* @__PURE__ */ jsx21("div", { className: "mb-2", children: /* @__PURE__ */ jsx21(Button, { small: true, onClick: () => setCreating(true), children: "Neuer Stack" }) }),
-    checkError && /* @__PURE__ */ jsxs20("p", { className: "mb-2 text-xs text-amber-300", children: [
+    } }) }) : /* @__PURE__ */ jsx23("div", { className: "mb-2", children: /* @__PURE__ */ jsx23(Button, { small: true, onClick: () => setCreating(true), children: "Neuer Stack" }) }),
+    checkError && /* @__PURE__ */ jsxs22("p", { className: "mb-2 text-xs text-amber-300", children: [
       "Ob Dateien seit dem letzten Start ge\xE4ndert wurden, lie\xDF sich nicht pr\xFCfen: ",
       checkError
     ] }),
-    stacks.length === 0 && /* @__PURE__ */ jsx21("p", { className: "text-sm opacity-70", children: "Auf diesem Server l\xE4uft kein Compose-Projekt." }),
-    /* @__PURE__ */ jsx21("ul", { className: CARD_LIST, children: stacks.map((stack) => {
+    stacks.length === 0 && /* @__PURE__ */ jsx23("p", { className: "text-sm opacity-70", children: "Auf diesem Server l\xE4uft kein Compose-Projekt." }),
+    /* @__PURE__ */ jsx23("ul", { className: CARD_LIST, children: stacks.map((stack) => {
       const state = STATE2[stack.state];
       const pending = stack.changes ? changesText(stack.changes) : "";
       const facts = [
@@ -10863,41 +11115,41 @@ function StackList({ hostId }) {
         more.push({ id: "backups", label: "Sicherungen", run: () => void toggle(stack.project, "backups") });
         more.push({ id: "delete", label: "L\xF6schen", danger: true, run: () => void toggle(stack.project, "delete") });
       }
-      return /* @__PURE__ */ jsxs20("li", { className: CARD_ITEM, "data-testid": `stack-${stack.project}`, children: [
-        /* @__PURE__ */ jsxs20("div", { className: "flex flex-wrap items-center gap-x-3 gap-y-1", children: [
-          /* @__PURE__ */ jsxs20("div", { className: "min-w-[16rem] flex-1 max-md:min-w-0 max-md:basis-full", children: [
-            /* @__PURE__ */ jsxs20("p", { className: "flex flex-wrap items-center gap-1.5 break-words", children: [
-              /* @__PURE__ */ jsx21("span", { className: "min-w-0 break-words font-medium", children: stack.project }),
-              /* @__PURE__ */ jsx21(Badge, { tone: state.tone, children: state.label }),
-              stack.problems > 0 && /* @__PURE__ */ jsx21(Badge, { tone: "bad", children: stack.problems === 1 ? "1 Container mit Problemen" : `${stack.problems} Container mit Problemen` }),
-              stack.is_self && /* @__PURE__ */ jsx21(Badge, { children: productText("Nodvard Deck") }),
-              stack.source === "portainer" && /* @__PURE__ */ jsx21(Badge, { tone: "info", children: "Portainer" }),
-              stack.adopted && /* @__PURE__ */ jsx21(Badge, { tone: "accent", children: "\xFCbernommen" }),
-              stack.changed && /* @__PURE__ */ jsx21(Badge, { tone: "warn", children: "Datei ge\xE4ndert, noch nicht angewendet" })
+      return /* @__PURE__ */ jsxs22("li", { className: CARD_ITEM, "data-testid": `stack-${stack.project}`, children: [
+        /* @__PURE__ */ jsxs22("div", { className: "flex flex-wrap items-center gap-x-3 gap-y-1", children: [
+          /* @__PURE__ */ jsxs22("div", { className: "min-w-[16rem] flex-1 max-md:min-w-0 max-md:basis-full", children: [
+            /* @__PURE__ */ jsxs22("p", { className: "flex flex-wrap items-center gap-1.5 break-words", children: [
+              /* @__PURE__ */ jsx23("span", { className: "min-w-0 break-words font-medium", children: stack.project }),
+              /* @__PURE__ */ jsx23(Badge, { tone: state.tone, children: state.label }),
+              stack.problems > 0 && /* @__PURE__ */ jsx23(Badge, { tone: "bad", children: stack.problems === 1 ? "1 Container mit Problemen" : `${stack.problems} Container mit Problemen` }),
+              stack.is_self && /* @__PURE__ */ jsx23(Badge, { children: productText("Nodvard Deck") }),
+              stack.source === "portainer" && /* @__PURE__ */ jsx23(Badge, { tone: "info", children: "Portainer" }),
+              stack.adopted && /* @__PURE__ */ jsx23(Badge, { tone: "accent", children: "\xFCbernommen" }),
+              stack.changed && /* @__PURE__ */ jsx23(Badge, { tone: "warn", children: "Datei ge\xE4ndert, noch nicht angewendet" })
             ] }),
-            /* @__PURE__ */ jsx21("p", { className: "break-words text-xs opacity-60", children: facts.join(" \xB7 ") }),
-            stack.containers.length > 0 && /* @__PURE__ */ jsxs20("p", { className: "break-words text-xs opacity-60", children: [
+            /* @__PURE__ */ jsx23("p", { className: "break-words text-xs opacity-60", children: facts.join(" \xB7 ") }),
+            stack.containers.length > 0 && /* @__PURE__ */ jsxs22("p", { className: "break-words text-xs opacity-60", children: [
               "Container: ",
               membersText(stack.containers)
             ] }),
-            stack.changed && /* @__PURE__ */ jsxs20("p", { className: "text-xs text-amber-300", children: [
+            stack.changed && /* @__PURE__ */ jsxs22("p", { className: "text-xs text-amber-300", children: [
               pending,
               ". \xDCbernommen wird das erst, wenn der Stack neu angewendet wird (docker compose up -d). Kommt das unerwartet, wurde der Stack vielleicht mit eigenen Umgebungsvariablen gestartet."
             ] }),
-            stack.check_error && /* @__PURE__ */ jsx21("p", { className: "text-xs opacity-70", children: stack.check_error }),
-            productText(SOURCE_NOTE[stack.source]) && /* @__PURE__ */ jsx21("p", { className: "text-xs opacity-70", children: productText(SOURCE_NOTE[stack.source]) }),
-            stack.adoption_note && /* @__PURE__ */ jsx21("p", { className: "text-xs text-amber-300", children: stack.adoption_note })
+            stack.check_error && /* @__PURE__ */ jsx23("p", { className: "text-xs opacity-70", children: stack.check_error }),
+            productText(SOURCE_NOTE[stack.source]) && /* @__PURE__ */ jsx23("p", { className: "text-xs opacity-70", children: productText(SOURCE_NOTE[stack.source]) }),
+            stack.adoption_note && /* @__PURE__ */ jsx23("p", { className: "text-xs text-amber-300", children: stack.adoption_note })
           ] }),
-          /* @__PURE__ */ jsxs20("div", { className: "flex min-w-0 max-w-full flex-wrap justify-end gap-1.5 max-md:w-full", children: [
-            stack.adopted && !stack.is_self && /* @__PURE__ */ jsx21(Button, { small: true, disabled: busy !== null, onClick: () => void act(stack, "up"), ariaLabel: `Anwenden: ${stack.project}`, children: busy === `${stack.project}:up` ? "\u2026" : "Anwenden" }),
-            stack.adopted && !stack.is_self && /* @__PURE__ */ jsx21(Button, { small: true, pressed: open?.project === stack.project && open.panel === "edit", onClick: () => void toggle(stack.project, "edit"), children: "Bearbeiten" }),
-            stack.source === "compose" && !stack.adopted && stack.total > 0 && /* @__PURE__ */ jsx21(Button, { small: true, pressed: open?.project === stack.project && open.panel === "adopt", onClick: () => void toggle(stack.project, "adopt"), children: stack.adoption_note ? "Neu \xFCbernehmen" : "\xDCbernehmen" }),
-            stack.source === "portainer" && stack.total > 0 && !stack.is_self && /* @__PURE__ */ jsx21(Button, { small: true, pressed: open?.project === stack.project && open.panel === "portainer", onClick: () => void toggle(stack.project, "portainer"), children: "Von Portainer \xFCbernehmen" }),
-            stack.adopted && !stack.is_self && /* @__PURE__ */ jsx21(Button, { small: true, pressed: open?.project === stack.project && open.panel === "update", onClick: () => void toggle(stack.project, "update"), children: "Update" }),
-            more.length > 0 && /* @__PURE__ */ jsx21(MoreMenu, { items: more, small: true, align: "right", title: `Weitere Aktionen f\xFCr ${stack.project}`, testId: `stack-more-${stack.project}` })
+          /* @__PURE__ */ jsxs22("div", { className: "flex min-w-0 max-w-full flex-wrap justify-end gap-1.5 max-md:w-full", children: [
+            stack.adopted && !stack.is_self && /* @__PURE__ */ jsx23(Button, { small: true, disabled: busy !== null, onClick: () => void act(stack, "up"), ariaLabel: `Anwenden: ${stack.project}`, children: busy === `${stack.project}:up` ? "\u2026" : "Anwenden" }),
+            stack.adopted && !stack.is_self && /* @__PURE__ */ jsx23(Button, { small: true, pressed: open?.project === stack.project && open.panel === "edit", onClick: () => void toggle(stack.project, "edit"), children: "Bearbeiten" }),
+            stack.source === "compose" && !stack.adopted && stack.total > 0 && /* @__PURE__ */ jsx23(Button, { small: true, pressed: open?.project === stack.project && open.panel === "adopt", onClick: () => void toggle(stack.project, "adopt"), children: stack.adoption_note ? "Neu \xFCbernehmen" : "\xDCbernehmen" }),
+            stack.source === "portainer" && stack.total > 0 && !stack.is_self && /* @__PURE__ */ jsx23(Button, { small: true, pressed: open?.project === stack.project && open.panel === "portainer", onClick: () => void toggle(stack.project, "portainer"), children: "Von Portainer \xFCbernehmen" }),
+            stack.adopted && !stack.is_self && /* @__PURE__ */ jsx23(Button, { small: true, pressed: open?.project === stack.project && open.panel === "update", onClick: () => void toggle(stack.project, "update"), children: "Update" }),
+            more.length > 0 && /* @__PURE__ */ jsx23(MoreMenu, { items: more, small: true, align: "right", title: `Weitere Aktionen f\xFCr ${stack.project}`, testId: `stack-more-${stack.project}` })
           ] })
         ] }),
-        open?.project === stack.project && /* @__PURE__ */ jsx21("div", { className: "mt-2 bg-black/20 p-2 panel", children: open.panel === "file" ? /* @__PURE__ */ jsx21(StackFile, { hostId, project: stack.project }) : open.panel === "edit" ? /* @__PURE__ */ jsx21(
+        open?.project === stack.project && /* @__PURE__ */ jsx23("div", { className: "mt-2 bg-black/20 p-2 panel", children: open.panel === "file" ? /* @__PURE__ */ jsx23(StackFile, { hostId, project: stack.project }) : open.panel === "edit" ? /* @__PURE__ */ jsx23(
           StackEditor,
           {
             hostId,
@@ -10912,7 +11164,7 @@ function StackList({ hostId }) {
               }
             }
           }
-        ) : open.panel === "update" ? /* @__PURE__ */ jsx21(
+        ) : open.panel === "update" ? /* @__PURE__ */ jsx23(
           UpdatePanel2,
           {
             hostId,
@@ -10925,30 +11177,30 @@ function StackList({ hostId }) {
               setReload((n) => n + 1);
             }
           }
-        ) : open.panel === "portainer" ? /* @__PURE__ */ jsx21(PortainerPanel, { hostId, project: stack.project, onDone: (text, warn2) => {
+        ) : open.panel === "portainer" ? /* @__PURE__ */ jsx23(PortainerPanel, { hostId, project: stack.project, onDone: (text, warn2) => {
           setOpen(null);
           note(text, warn2);
           setReload((n) => n + 1);
-        } }) : open.panel === "backups" ? /* @__PURE__ */ jsx21(BackupsPanel, { hostId, project: stack.project, onDone: (text, warn2) => {
+        } }) : open.panel === "backups" ? /* @__PURE__ */ jsx23(BackupsPanel, { hostId, project: stack.project, onDone: (text, warn2) => {
           setOpen(null);
           note(text, warn2);
           setReload((n) => n + 1);
-        } }) : open.panel === "git" ? /* @__PURE__ */ jsx21(GitSourcePanel, { hostId, project: stack.project, onDone: (text, warn2) => {
+        } }) : open.panel === "git" ? /* @__PURE__ */ jsx23(GitSourcePanel, { hostId, project: stack.project, onDone: (text, warn2) => {
           setOpen(null);
           note(text, warn2);
           setReload((n) => n + 1);
-        } }) : open.panel === "delete" ? /* @__PURE__ */ jsx21(DeletePanel, { hostId, project: stack.project, onDone: (text, warn2) => {
+        } }) : open.panel === "delete" ? /* @__PURE__ */ jsx23(DeletePanel, { hostId, project: stack.project, onDone: (text, warn2) => {
           setOpen(null);
           note(text, warn2);
           setReload((n) => n + 1);
-        } }) : /* @__PURE__ */ jsx21(AdoptPanel, { hostId, project: stack.project, onDone: (text) => {
+        } }) : /* @__PURE__ */ jsx23(AdoptPanel, { hostId, project: stack.project, onDone: (text) => {
           setOpen(null);
           note(text);
           setReload((n) => n + 1);
         } }) })
       ] }, stack.project);
     }) }),
-    stopping && /* @__PURE__ */ jsx21(
+    stopping && /* @__PURE__ */ jsx23(
       StackStopDialog,
       {
         stack: stopping,
@@ -10962,20 +11214,20 @@ function StackList({ hostId }) {
   ] });
 }
 function StacksSection({ hostId, onHost, empty }) {
-  return /* @__PURE__ */ jsx21(HostSection, { hostId, onHost, empty, children: (id) => /* @__PURE__ */ jsx21(StackList, { hostId: id }, id) });
+  return /* @__PURE__ */ jsx23(HostSection, { hostId, onHost, empty, children: (id) => /* @__PURE__ */ jsx23(StackList, { hostId: id }, id) });
 }
 
 // src/ToStack.tsx
-import { useEffect as useEffect16, useState as useState20 } from "react";
-import { Fragment as Fragment10, jsx as jsx22, jsxs as jsxs21 } from "react/jsx-runtime";
+import { useEffect as useEffect17, useState as useState22 } from "react";
+import { Fragment as Fragment10, jsx as jsx24, jsxs as jsxs23 } from "react/jsx-runtime";
 function ToStackPanel({ hostId, container, onDone }) {
-  const [plan, setPlan] = useState20(null);
-  const [error, setError] = useState20(null);
-  const [failed, setFailed] = useState20(null);
-  const [busy, setBusy] = useState20(false);
-  const [reload, setReload] = useState20(0);
+  const [plan, setPlan] = useState22(null);
+  const [error, setError] = useState22(null);
+  const [failed, setFailed] = useState22(null);
+  const [busy, setBusy] = useState22(false);
+  const [reload, setReload] = useState22(0);
   const url = `/ext/docker/hosts/${encodeURIComponent(hostId)}/containers/${encodeURIComponent(container)}/to-stack`;
-  useEffect16(() => {
+  useEffect17(() => {
     const controller = new AbortController();
     setPlan(null);
     setError(null);
@@ -11010,35 +11262,35 @@ function ToStackPanel({ hostId, container, onDone }) {
       setBusy(false);
     }
   }
-  if (error) return /* @__PURE__ */ jsx22(LoadError, { what: "Die Vorschau", error, onRetry: () => setReload((n) => n + 1), compact: true });
-  if (!plan) return /* @__PURE__ */ jsx22("p", { className: "text-xs opacity-60", children: "Lese den Container \u2026" });
+  if (error) return /* @__PURE__ */ jsx24(LoadError, { what: "Die Vorschau", error, onRetry: () => setReload((n) => n + 1), compact: true });
+  if (!plan) return /* @__PURE__ */ jsx24("p", { className: "text-xs opacity-60", children: "Lese den Container \u2026" });
   const blocked = plan.refused.length > 0 || !plan.folder;
-  return /* @__PURE__ */ jsxs21("div", { className: "mt-2 flex flex-col gap-2 text-xs", "data-testid": `to-stack-${container}`, children: [
-    /* @__PURE__ */ jsxs21("p", { className: "opacity-70", children: [
+  return /* @__PURE__ */ jsxs23("div", { className: "mt-2 flex flex-col gap-2 text-xs", "data-testid": `to-stack-${container}`, children: [
+    /* @__PURE__ */ jsxs23("p", { className: "opacity-70", children: [
       productText("Deck"),
       " schreibt f\xFCr diesen Container eine Compose-Datei",
-      plan.folder ? /* @__PURE__ */ jsxs21(Fragment10, { children: [
+      plan.folder ? /* @__PURE__ */ jsxs23(Fragment10, { children: [
         " nach ",
-        /* @__PURE__ */ jsx22("span", { className: "break-all font-mono", children: plan.folder })
+        /* @__PURE__ */ jsx24("span", { className: "break-all font-mono", children: plan.folder })
       ] }) : null,
       ", stoppt ihn und startet ihn daraus neu. Volumes und Ordner bleiben dieselben; danach l\xE4sst er sich wie jeder Stack bearbeiten und aktualisieren. Den alten Container l\xF6scht ",
       productText("Deck"),
       ", sobald der neue l\xE4uft; was nur in ihm lag und nicht in einem Volume oder Ordner, geht dabei verloren."
     ] }),
-    plan.compose && /* @__PURE__ */ jsx22("pre", { className: "max-h-64 overflow-auto rounded bg-black/60 p-2 font-mono text-[11px] leading-snug", "aria-label": "Compose-Datei des neuen Stacks", children: plan.compose }),
-    plan.env_names.length > 0 && /* @__PURE__ */ jsxs21("p", { className: "opacity-70", children: [
+    plan.compose && /* @__PURE__ */ jsx24("pre", { className: "max-h-64 overflow-auto rounded bg-black/60 p-2 font-mono text-[11px] leading-snug", "aria-label": "Compose-Datei des neuen Stacks", children: plan.compose }),
+    plan.env_names.length > 0 && /* @__PURE__ */ jsxs23("p", { className: "opacity-70", children: [
       "Die Umgebungsvariablen (",
       plan.env_names.join(", "),
       ") kommen in die Datei container.env daneben, nur f\xFCr den Zugang lesbar. Startbefehl, Labels und Healthcheck stehen dagegen so in der Compose-Datei oben; auch sie ist auf dem Server nur f\xFCr den Zugang lesbar."
     ] }),
-    plan.warnings.length > 0 && /* @__PURE__ */ jsxs21("p", { className: "text-amber-300", children: [
+    plan.warnings.length > 0 && /* @__PURE__ */ jsxs23("p", { className: "text-amber-300", children: [
       "Riskant: ",
       plan.warnings.join(" "),
       " Die Freigabe braucht die hohe Stufe."
     ] }),
-    plan.refused.length > 0 && /* @__PURE__ */ jsx22("ul", { className: "list-disc pl-4 text-red-400", role: "alert", children: plan.refused.map((why) => /* @__PURE__ */ jsx22("li", { className: "break-words", children: why }, why)) }),
-    failed && /* @__PURE__ */ jsx22("p", { className: "break-words text-red-400", role: "alert", children: failed }),
-    /* @__PURE__ */ jsx22("div", { children: /* @__PURE__ */ jsx22(Button, { small: true, variant: "primary", disabled: busy || blocked, onClick: () => void convert(plan.folder), children: busy ? "\u2026" : "Umwandeln" }) })
+    plan.refused.length > 0 && /* @__PURE__ */ jsx24("ul", { className: "list-disc pl-4 text-red-400", role: "alert", children: plan.refused.map((why) => /* @__PURE__ */ jsx24("li", { className: "break-words", children: why }, why)) }),
+    failed && /* @__PURE__ */ jsx24("p", { className: "break-words text-red-400", role: "alert", children: failed }),
+    /* @__PURE__ */ jsx24("div", { children: /* @__PURE__ */ jsx24(Button, { small: true, variant: "primary", disabled: busy || blocked, onClick: () => void convert(plan.folder), children: busy ? "\u2026" : "Umwandeln" }) })
   ] });
 }
 
@@ -11058,10 +11310,10 @@ function sortieren(zeilen, wert, richtung) {
 }
 
 // src/ContainersPage.tsx
-import { jsx as jsx23, jsxs as jsxs22 } from "react/jsx-runtime";
+import { jsx as jsx25, jsxs as jsxs24 } from "react/jsx-runtime";
 function Sortierkopf({ spalte, label, sortierung, onSort, className = "" }) {
   const richtung = sortierung?.spalte === spalte ? sortierung.richtung : void 0;
-  return /* @__PURE__ */ jsx23("th", { scope: "col", className: `py-1 whitespace-nowrap ${className}`, "aria-sort": richtung, children: /* @__PURE__ */ jsxs22(
+  return /* @__PURE__ */ jsx25("th", { scope: "col", className: `px-2 py-1 whitespace-nowrap first:pl-0 ${className}`, "aria-sort": richtung, children: /* @__PURE__ */ jsxs24(
     "button",
     {
       type: "button",
@@ -11069,7 +11321,7 @@ function Sortierkopf({ spalte, label, sortierung, onSort, className = "" }) {
       onClick: () => onSort(spalte),
       children: [
         label,
-        richtung && /* @__PURE__ */ jsxs22("span", { "aria-hidden": "true", children: [
+        richtung && /* @__PURE__ */ jsxs24("span", { "aria-hidden": "true", children: [
           " ",
           richtung === "ascending" ? "\u2191" : "\u2193"
         ] })
@@ -11085,9 +11337,9 @@ var TONE_CLASS = {
   danger: "bg-red-500/15 text-red-300 border-red-500/40",
   neutral: "bg-white/10 opacity-70"
 };
-var CARD_ROW2 = "max-md:flex max-md:flex-wrap max-md:items-center max-md:gap-x-3 max-md:gap-y-2 max-md:rounded-lg max-md:border max-md:border-white/10 max-md:bg-white/[0.03] max-md:p-3";
-var CARD_LABEL = "max-md:before:mr-1 max-md:before:opacity-60 max-md:before:content-[attr(data-label)]";
-var TOUCH = "max-md:px-3 max-md:py-2";
+var CARD_ROW2 = "max-[899px]:flex max-[899px]:flex-wrap max-[899px]:items-center max-[899px]:gap-x-3 max-[899px]:gap-y-2 max-[899px]:rounded-lg max-[899px]:border max-[899px]:border-white/10 max-[899px]:bg-white/[0.03] max-[899px]:p-3";
+var CARD_LABEL = "max-[899px]:before:mr-1 max-[899px]:before:opacity-60 max-[899px]:before:content-[attr(data-label)]";
+var TOUCH = "max-[899px]:px-3 max-[899px]:py-2";
 var STATE_LABEL = {
   running: "l\xE4uft",
   exited: "gestoppt",
@@ -11138,7 +11390,7 @@ function environmentText(env) {
   return { text: limits, title: "So viel CPU und RAM sieht Docker auf diesem Server." };
 }
 function FilterSelect({ label, all, value, options, onChange, testId }) {
-  return /* @__PURE__ */ jsxs22(
+  return /* @__PURE__ */ jsxs24(
     "select",
     {
       "aria-label": label,
@@ -11147,8 +11399,8 @@ function FilterSelect({ label, all, value, options, onChange, testId }) {
       "data-testid": testId,
       className: "max-w-[12rem] px-2 py-1 text-sm rounded-lg border border-white/10 bg-black/25 outline-none focus:border-[var(--color-accent)]",
       children: [
-        /* @__PURE__ */ jsx23("option", { value: "", children: all }),
-        options.map(([v, text]) => /* @__PURE__ */ jsx23("option", { value: v, children: text }, v))
+        /* @__PURE__ */ jsx25("option", { value: "", children: all }),
+        options.map(([v, text]) => /* @__PURE__ */ jsx25("option", { value: v, children: text }, v))
       ]
     }
   );
@@ -11247,29 +11499,29 @@ function summarizeImages(images, checking, operateServers = 0) {
 function StaleNote({ result }) {
   if (!result.stale) return null;
   const at = result.registry_at ? ` Letzte Antwort der Registry: ${new Date(result.registry_at).toLocaleString("de-DE")}.` : "";
-  return /* @__PURE__ */ jsx23("span", { className: "mt-0.5 block text-[11px] opacity-60", title: `${result.reason ?? ""}${at}`, children: "alter Stand" });
+  return /* @__PURE__ */ jsx25("span", { className: "mt-0.5 block text-[11px] opacity-60", title: `${result.reason ?? ""}${at}`, children: "alter Stand" });
 }
 function NeutralBadge({ label, reason }) {
-  return /* @__PURE__ */ jsxs22("span", { title: reason ?? void 0, children: [
-    /* @__PURE__ */ jsx23("span", { className: `rounded border px-1.5 py-0.5 text-xs ${TONE_CLASS.neutral}`, children: label }),
-    reason && /* @__PURE__ */ jsx23("span", { className: "mt-0.5 block max-w-[15rem] whitespace-normal break-words text-[11px] opacity-60", children: reason })
+  return /* @__PURE__ */ jsxs24("span", { title: reason ?? void 0, children: [
+    /* @__PURE__ */ jsx25("span", { className: `rounded border px-1.5 py-0.5 text-xs ${TONE_CLASS.neutral}`, children: label }),
+    reason && /* @__PURE__ */ jsx25("span", { className: "mt-0.5 block max-w-[15rem] whitespace-normal break-words text-[11px] opacity-60", children: reason })
   ] });
 }
 function ImageUpdateBadge({ result, checking = false, running = true, operateOnly = false }) {
-  if (operateOnly) return /* @__PURE__ */ jsx23("span", { className: "text-xs opacity-40", title: productText(OPERATE_NO_IMAGE_CHECK), children: "\u2013" });
+  if (operateOnly) return /* @__PURE__ */ jsx25("span", { className: "text-xs opacity-40", title: productText(OPERATE_NO_IMAGE_CHECK), children: "\u2013" });
   if (!result) {
-    return checking ? /* @__PURE__ */ jsx23("span", { className: "text-xs opacity-60", children: "pr\xFCft \u2026" }) : /* @__PURE__ */ jsx23("span", { className: "text-xs opacity-40", title: running ? "Noch nicht gepr\xFCft." : "Gestoppte Container werden nicht gepr\xFCft.", children: "\u2013" });
+    return checking ? /* @__PURE__ */ jsx25("span", { className: "text-xs opacity-60", children: "pr\xFCft \u2026" }) : /* @__PURE__ */ jsx25("span", { className: "text-xs opacity-40", title: running ? "Noch nicht gepr\xFCft." : "Gestoppte Container werden nicht gepr\xFCft.", children: "\u2013" });
   }
   if (result.status === "current") {
-    return /* @__PURE__ */ jsxs22("span", { children: [
-      /* @__PURE__ */ jsx23("span", { className: `rounded border px-1.5 py-0.5 text-xs ${TONE_CLASS.good}`, title: result.image, children: "aktuell" }),
-      /* @__PURE__ */ jsx23(StaleNote, { result })
+    return /* @__PURE__ */ jsxs24("span", { children: [
+      /* @__PURE__ */ jsx25("span", { className: `rounded border px-1.5 py-0.5 text-xs ${TONE_CLASS.good}`, title: result.image, children: "aktuell" }),
+      /* @__PURE__ */ jsx25(StaleNote, { result })
     ] });
   }
   if (result.status === "update") {
     const short = result.remote_digest?.replace("sha256:", "").slice(0, 12);
-    return /* @__PURE__ */ jsxs22("span", { children: [
-      /* @__PURE__ */ jsx23(
+    return /* @__PURE__ */ jsxs24("span", { children: [
+      /* @__PURE__ */ jsx25(
         "span",
         {
           className: `rounded border px-1.5 py-0.5 text-xs ${TONE_CLASS.warn}`,
@@ -11277,10 +11529,10 @@ function ImageUpdateBadge({ result, checking = false, running = true, operateOnl
           children: "Update verf\xFCgbar"
         }
       ),
-      /* @__PURE__ */ jsx23(StaleNote, { result })
+      /* @__PURE__ */ jsx25(StaleNote, { result })
     ] });
   }
-  return /* @__PURE__ */ jsx23(NeutralBadge, { label: result.status === "local" ? "selbst gebaut" : "nicht pr\xFCfbar", reason: result.reason });
+  return /* @__PURE__ */ jsx25(NeutralBadge, { label: result.status === "local" ? "selbst gebaut" : "nicht pr\xFCfbar", reason: result.reason });
 }
 function afterCheckText(action) {
   const check = action.result?.detail?.check;
@@ -11302,17 +11554,30 @@ function consoleHref(hostId, container) {
 var REMOVABLE_STATES = /* @__PURE__ */ new Set(["exited", "created", "dead"]);
 var PRUNE_ACTIONS = [
   { type: "docker.prune_images", label: "Verwaiste Images entfernen", confirm: "Images ohne Namen entfernen, die kein Container nutzt?" },
-  { type: "docker.prune_unused_images", label: "Ungenutzte Images entfernen", confirm: "Alle Images ohne Container entfernen \u2013 auch benannte? Werden sie wieder gebraucht, l\xE4dt Docker sie neu herunter." },
-  { type: "docker.prune_build_cache", label: "Build-Cache leeren", confirm: "Build-Cache leeren? Der n\xE4chste docker build auf diesem Server dauert dann deutlich l\xE4nger." }
+  { type: "docker.prune_unused_images", label: "Ungenutzte Images entfernen", confirm: "Alle Images ohne Container entfernen, auch benannte? Werden sie wieder gebraucht, l\xE4dt Docker sie neu herunter; selbst gebaute musst du neu bauen." },
+  { type: "docker.prune_build_cache", label: "Build-Cache leeren", confirm: "Verwaisten Build-Cache entfernen? Ein sp\xE4terer docker build auf diesem Server kann dadurch l\xE4nger dauern." }
 ];
+function prunePreview(type, images, disk) {
+  if (type === "docker.prune_build_cache") {
+    return "Entfernt nur verwaisten Build-Cache. Einzelne Cache-Eintr\xE4ge und Platz f\xFCr diese Auswahl unbekannt. Images, Container und Volumes bleiben erhalten.";
+  }
+  const listed = images.filter((image) => type === "docker.prune_unused_images" || image.dangling);
+  const unused = [...new Set(listed.filter((image) => image.in_use === false).map((image) => image.id))];
+  const unknown = new Set(listed.filter((image) => image.in_use === null).map((image) => image.id)).size;
+  const count = `${unused.length} ${unused.length === 1 ? "Image" : "Images"}`;
+  const shown2 = unused.slice(0, 5);
+  const names = shown2.join(", ") + (unused.length > shown2.length ? ` \u2026 und ${unused.length - shown2.length} weitere` : "");
+  const bytes = type === "docker.prune_unused_images" ? disk.find((row) => row.type === "Images")?.reclaimable : null;
+  return `Nach letzter Liste: ${count} nachweislich ungenutzt${unused.length ? ` (${names})` : ""}. ` + (unknown ? `Nutzung unbekannt: ${unknown}; k\xF6nnen ebenfalls entfernt werden. ` : "") + (bytes == null ? "Platz f\xFCr diese Auswahl unbekannt." : `Docker sch\xE4tzt f\xFCr alle ungenutzten Images: ${formatDockerBytes(bytes)} (unabh\xE4ngig von dieser Liste).`) + " Docker pr\xFCft die Nutzung bei der Ausf\xFChrung erneut; auch gestoppte Container z\xE4hlen." + (type === "docker.prune_unused_images" ? " Selbst gebaute Images musst du bei Bedarf neu bauen." : "");
+}
 function StoragePanel({ hostId }) {
   const unmountSignal = useUnmountSignal();
-  const [data, setData] = useState21(null);
-  const [error, setError] = useState21(null);
-  const [busy, setBusy] = useState21(null);
-  const [message, setMessage] = useState21(null);
-  const [reload, setReload] = useState21(0);
-  useEffect17(() => {
+  const [data, setData] = useState23(null);
+  const [error, setError] = useState23(null);
+  const [busy, setBusy] = useState23(null);
+  const [message, setMessage] = useState23(null);
+  const [reload, setReload] = useState23(0);
+  useEffect18(() => {
     let cancelled = false;
     setError(null);
     authedFetch(`/ext/docker/hosts/${hostId}/docker`).then(async (res) => {
@@ -11328,7 +11593,10 @@ function StoragePanel({ hostId }) {
     };
   }, [hostId, reload]);
   async function prune(action) {
-    const ok = await deck().confirmDialog(action.confirm, { confirmLabel: action.label });
+    const preview = data ? prunePreview(action.type, data.images, data.disk) : "";
+    const ok = await deck().confirmDialog(`${action.confirm}
+
+${preview}`, { confirmLabel: action.label });
     if (!ok) return;
     setBusy(action.type);
     setMessage(null);
@@ -11341,69 +11609,62 @@ function StoragePanel({ hostId }) {
       setBusy(null);
     }
   }
-  if (error) return /* @__PURE__ */ jsxs22("p", { className: "text-xs text-red-400", children: [
+  if (error) return /* @__PURE__ */ jsxs24("p", { className: "text-xs text-red-400", children: [
     "Docker-Speicher nicht abrufbar: ",
     error
   ] });
-  if (!data) return /* @__PURE__ */ jsx23("p", { className: "text-xs opacity-60", children: "Lade Docker-Speicher \u2026 (docker system df braucht ein paar Sekunden)" });
+  if (!data) return /* @__PURE__ */ jsx25("p", { className: "text-xs opacity-60", children: "Lade Docker-Speicher \u2026 (docker system df braucht ein paar Sekunden)" });
   const canRun = deck().hasPermission("hosts.execute");
-  return /* @__PURE__ */ jsxs22("div", { className: "text-xs", "data-testid": `storage-${hostId}`, children: [
-    /* @__PURE__ */ jsx23("div", { className: "mb-2 flex flex-wrap gap-2", children: data.disk.map((d) => /* @__PURE__ */ jsxs22("div", { className: "px-2.5 py-1.5 panel", children: [
-      /* @__PURE__ */ jsxs22("span", { className: "block opacity-60", children: [
+  return /* @__PURE__ */ jsxs24("div", { className: "text-xs", "data-testid": `storage-${hostId}`, children: [
+    /* @__PURE__ */ jsx25("div", { className: "mb-2 flex flex-wrap gap-2", children: data.disk.map((d) => /* @__PURE__ */ jsxs24("div", { className: "px-2.5 py-1.5 panel", children: [
+      /* @__PURE__ */ jsxs24("span", { className: "block opacity-60", children: [
         d.label,
         d.total != null ? ` (${d.active ?? "?"}/${d.total} aktiv)` : ""
       ] }),
-      /* @__PURE__ */ jsx23("span", { className: "text-sm font-medium", children: d.size != null ? formatBytes(d.size) : "?" }),
-      d.reclaimable ? /* @__PURE__ */ jsxs22("span", { className: "ml-1.5 text-amber-300", children: [
-        formatBytes(d.reclaimable),
-        " frei machbar"
-      ] }) : null
+      /* @__PURE__ */ jsx25("span", { className: "text-sm font-medium", children: d.size != null ? formatDockerBytes(d.size) : "?" })
     ] }, d.type)) }),
-    canRun && /* @__PURE__ */ jsx23("div", { className: "mb-2 flex flex-wrap gap-1.5", children: PRUNE_ACTIONS.map((a) => /* @__PURE__ */ jsx23(
-      "button",
-      {
-        type: "button",
-        disabled: busy !== null,
-        onClick: () => void prune(a),
-        className: "px-2 py-1 disabled:opacity-40 border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition",
-        children: busy === a.type ? "\u2026" : a.label
-      },
-      a.type
-    )) }),
-    message && /* @__PURE__ */ jsx23("p", { className: "mb-2 opacity-90", role: "status", children: message }),
+    canRun && /* @__PURE__ */ jsx25("div", { className: "mb-2 grid gap-2 sm:grid-cols-3", children: PRUNE_ACTIONS.map((a) => /* @__PURE__ */ jsxs24("div", { role: "group", "aria-label": `Vorschau: ${a.label}`, className: "min-w-0 p-2 panel", children: [
+      /* @__PURE__ */ jsx25("p", { className: "mb-1 break-words opacity-70", children: prunePreview(a.type, data.images, data.disk) }),
+      /* @__PURE__ */ jsx25(
+        "button",
+        {
+          type: "button",
+          disabled: busy !== null,
+          onClick: () => void prune(a),
+          className: "px-2 py-1 disabled:opacity-40 border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition",
+          children: busy === a.type ? "\u2026" : a.label
+        }
+      )
+    ] }, a.type)) }),
+    message && /* @__PURE__ */ jsx25("p", { className: "mb-2 opacity-90", role: "status", children: message }),
     data.images.length > 0 && // Ohne CARD_TABLE: dessen text-sm würde die Tabelle am Desktop größer machen als den Rest der Tafel.
-    /* @__PURE__ */ jsxs22("table", { className: "block w-full sm:table", "data-testid": `storage-images-${hostId}`, children: [
-      /* @__PURE__ */ jsx23("thead", { className: CARD_HEAD, children: /* @__PURE__ */ jsxs22("tr", { className: "border-b border-white/10 text-left opacity-60", children: [
-        /* @__PURE__ */ jsx23("th", { className: "py-1", children: "Image" }),
-        /* @__PURE__ */ jsx23("th", { className: "py-1", children: "Gr\xF6\xDFe" }),
-        /* @__PURE__ */ jsx23("th", { className: "py-1", children: "Erstellt" }),
-        /* @__PURE__ */ jsx23("th", { className: "py-1", children: "Genutzt" })
+    /* @__PURE__ */ jsxs24("table", { className: "block w-full min-[900px]:table", "data-testid": `storage-images-${hostId}`, children: [
+      /* @__PURE__ */ jsx25("thead", { className: CARD_HEAD, children: /* @__PURE__ */ jsxs24("tr", { className: "border-b border-white/10 text-left opacity-60", children: [
+        /* @__PURE__ */ jsx25("th", { className: "py-1", children: "Image" }),
+        /* @__PURE__ */ jsx25("th", { className: "py-1", children: "Gr\xF6\xDFe" }),
+        /* @__PURE__ */ jsx25("th", { className: "py-1", children: "Erstellt" }),
+        /* @__PURE__ */ jsx25("th", { className: "py-1", children: "Genutzt" })
       ] }) }),
-      /* @__PURE__ */ jsx23("tbody", { className: CARD_BODY, children: data.images.map((img) => /* @__PURE__ */ jsxs22("tr", { className: `${CARD_ROW} max-sm:flex-row max-sm:flex-wrap max-sm:gap-x-5`, children: [
-        /* @__PURE__ */ jsx23("td", { className: `${CARD_CELL_PLAIN} break-words pb-1 max-sm:w-full sm:py-1`, children: img.name ?? /* @__PURE__ */ jsxs22("span", { className: "opacity-60", children: [
+      /* @__PURE__ */ jsx25("tbody", { className: CARD_BODY, children: data.images.map((img) => /* @__PURE__ */ jsxs24("tr", { className: `${CARD_ROW} max-[899px]:flex-row max-[899px]:flex-wrap max-[899px]:gap-x-5`, children: [
+        /* @__PURE__ */ jsx25("td", { className: `${CARD_CELL_PLAIN} break-words pb-1 max-[899px]:w-full min-[900px]:py-1`, children: img.name ?? /* @__PURE__ */ jsxs24("span", { className: "opacity-60", children: [
           "ohne Namen (",
           img.id,
           ")"
         ] }) }),
-        /* @__PURE__ */ jsx23("td", { "data-label": "Gr\xF6\xDFe", className: `${CARD_CELL} whitespace-nowrap py-0.5 sm:py-1`, children: img.size != null ? formatBytes(img.size) : "?" }),
-        /* @__PURE__ */ jsx23("td", { "data-label": "Erstellt", className: `${CARD_CELL} py-0.5 opacity-70 sm:py-1`, children: img.created ?? "" }),
-        /* @__PURE__ */ jsx23("td", { "data-label": "Genutzt", className: `${CARD_CELL} py-0.5 sm:py-1 ${img.in_use === false ? "text-amber-300" : "opacity-70"}`, children: img.in_use == null ? "?" : img.in_use ? "ja" : "nein" })
-      ] }, img.id)) })
+        /* @__PURE__ */ jsx25("td", { "data-label": "Gr\xF6\xDFe", className: `${CARD_CELL} whitespace-nowrap py-0.5 min-[900px]:py-1`, children: img.size != null ? formatDockerBytes(img.size) : "?" }),
+        /* @__PURE__ */ jsx25("td", { "data-label": "Erstellt", className: `${CARD_CELL} py-0.5 opacity-70 min-[900px]:py-1`, children: img.created ?? "" }),
+        /* @__PURE__ */ jsx25("td", { "data-label": "Genutzt", className: `${CARD_CELL} py-0.5 min-[900px]:py-1 ${img.in_use === false ? "text-amber-300" : "opacity-70"}`, children: img.in_use == null ? "?" : img.in_use ? "ja" : "nein" })
+      ] }, `${img.id}:${img.name ?? ""}`)) })
     ] })
   ] });
 }
-var RESTART_LABEL = {
-  no: "nie",
-  always: "immer",
-  "unless-stopped": "au\xDFer manuell gestoppt",
-  "on-failure": "bei Fehler"
-};
 var HEALTH_LABEL = { healthy: "gesund", unhealthy: "ungesund", starting: "startet" };
 function DetailsPanel({ entry, onChanged }) {
-  const [data, setData] = useState21(null);
-  const [error, setError] = useState21(null);
-  const [toStack, setToStack] = useState21(false);
-  useEffect17(() => {
+  const [data, setData] = useState23(null);
+  const [error, setError] = useState23(null);
+  const [toStack, setToStack] = useState23(false);
+  const [policyOpen, setPolicyOpen] = useState23(false);
+  useEffect18(() => {
     let cancelled = false;
     authedFetch(`/ext/docker/containers/${entry.host_id}/${encodeURIComponent(entry.container)}/inspect`).then(async (res) => {
       if (!res.ok) throw new Error(await errorText(res));
@@ -11417,64 +11678,89 @@ function DetailsPanel({ entry, onChanged }) {
       cancelled = true;
     };
   }, [entry.host_id, entry.container]);
-  if (error) return /* @__PURE__ */ jsxs22("p", { className: "text-xs text-red-400", children: [
+  if (error) return /* @__PURE__ */ jsxs24("p", { className: "text-xs text-red-400", children: [
     "Details nicht abrufbar: ",
     error
   ] });
-  if (!data) return /* @__PURE__ */ jsx23("p", { className: "text-xs opacity-60", children: "Lade Details \u2026" });
+  if (!data) return /* @__PURE__ */ jsx25("p", { className: "text-xs opacity-60", children: "Lade Details \u2026" });
   const d = data;
   const since = d.running ? d.started_at : d.finished_at;
-  return /* @__PURE__ */ jsxs22("div", { className: "text-xs", "data-testid": `inspect-${entry.id}`, children: [
-    /* @__PURE__ */ jsxs22("dl", { className: "grid grid-cols-2 gap-x-6 gap-y-1 opacity-85 sm:grid-cols-4", children: [
-      /* @__PURE__ */ jsxs22("div", { children: [
-        /* @__PURE__ */ jsx23("dt", { className: "opacity-60", children: "Image" }),
-        /* @__PURE__ */ jsxs22("dd", { className: "break-words", children: [
+  const canChange = Boolean(!entry.operate_only && !entry.is_self && entry.host_id && entry.container && onChanged && deck().hasPermission("hosts.execute"));
+  return /* @__PURE__ */ jsxs24("div", { className: "text-xs", "data-testid": `inspect-${entry.id}`, children: [
+    /* @__PURE__ */ jsxs24("dl", { className: "grid grid-cols-2 gap-x-6 gap-y-1 opacity-85 sm:grid-cols-4", children: [
+      /* @__PURE__ */ jsxs24("div", { children: [
+        /* @__PURE__ */ jsx25("dt", { className: "opacity-60", children: "Image" }),
+        /* @__PURE__ */ jsxs24("dd", { className: "break-words", children: [
           d.image ?? "?",
           d.image_id ? ` (${d.image_id})` : ""
         ] })
       ] }),
-      /* @__PURE__ */ jsxs22("div", { children: [
-        /* @__PURE__ */ jsx23("dt", { className: "opacity-60", children: d.running ? "L\xE4uft seit" : "Beendet" }),
-        /* @__PURE__ */ jsxs22("dd", { children: [
+      /* @__PURE__ */ jsxs24("div", { children: [
+        /* @__PURE__ */ jsx25("dt", { className: "opacity-60", children: d.running ? "L\xE4uft seit" : "Beendet" }),
+        /* @__PURE__ */ jsxs24("dd", { children: [
           since ? new Date(since).toLocaleString("de-DE") : "\u2013",
           !d.running && d.exit_code != null ? ` \xB7 Exit ${d.exit_code}` : "",
           d.oom_killed ? " \xB7 Speicher voll (OOM)" : ""
         ] })
       ] }),
-      /* @__PURE__ */ jsxs22("div", { children: [
-        /* @__PURE__ */ jsx23("dt", { className: "opacity-60", children: "Neustart-Regel" }),
-        /* @__PURE__ */ jsxs22("dd", { children: [
+      /* @__PURE__ */ jsxs24("div", { children: [
+        /* @__PURE__ */ jsx25("dt", { className: "opacity-60", children: "Neustart-Regel" }),
+        /* @__PURE__ */ jsxs24("dd", { children: [
           RESTART_LABEL[d.restart_policy] ?? d.restart_policy,
-          d.restart_count ? ` \xB7 ${d.restart_count}\xD7 neu gestartet` : ""
+          d.restart_count ? ` \xB7 ${d.restart_count}\xD7 neu gestartet` : "",
+          canChange && /* @__PURE__ */ jsx25(
+            "button",
+            {
+              type: "button",
+              onClick: () => setPolicyOpen((open) => !open),
+              "aria-expanded": policyOpen,
+              className: "ml-1.5 underline opacity-70 hover:opacity-100",
+              children: "\xE4ndern"
+            }
+          )
         ] })
       ] }),
-      /* @__PURE__ */ jsxs22("div", { children: [
-        /* @__PURE__ */ jsx23("dt", { className: "opacity-60", children: "Zustand" }),
-        /* @__PURE__ */ jsxs22("dd", { children: [
-          d.health ? HEALTH_LABEL[d.health] ?? d.health : "kein Healthcheck",
+      /* @__PURE__ */ jsxs24("div", { children: [
+        /* @__PURE__ */ jsx25("dt", { className: "opacity-60", children: "Zustand" }),
+        /* @__PURE__ */ jsxs24("dd", { children: [
+          !d.running ? "gestoppt" : d.health ? HEALTH_LABEL[d.health] ?? d.health : "kein Healthcheck",
           d.privileged ? " \xB7 privilegiert" : ""
         ] })
       ] }),
-      d.compose && /* @__PURE__ */ jsxs22("div", { children: [
-        /* @__PURE__ */ jsx23("dt", { className: "opacity-60", children: "Compose" }),
-        /* @__PURE__ */ jsxs22("dd", { className: "break-words", children: [
+      d.compose && /* @__PURE__ */ jsxs24("div", { children: [
+        /* @__PURE__ */ jsx25("dt", { className: "opacity-60", children: "Compose" }),
+        /* @__PURE__ */ jsxs24("dd", { className: "break-words", children: [
           d.compose.project,
           d.compose.service ? ` / ${d.compose.service}` : "",
           d.compose.working_dir ? ` \xB7 ${d.compose.working_dir}` : ""
         ] })
       ] }),
-      d.memory_limit ? /* @__PURE__ */ jsxs22("div", { children: [
-        /* @__PURE__ */ jsx23("dt", { className: "opacity-60", children: "RAM-Limit" }),
-        /* @__PURE__ */ jsx23("dd", { children: formatBytes(d.memory_limit) })
+      d.memory_limit ? /* @__PURE__ */ jsxs24("div", { children: [
+        /* @__PURE__ */ jsx25("dt", { className: "opacity-60", children: "RAM-Limit" }),
+        /* @__PURE__ */ jsx25("dd", { children: formatBytes(d.memory_limit) })
       ] }) : null
     ] }),
-    /* @__PURE__ */ jsx23("p", { className: "mt-2 mb-0.5 font-medium opacity-60", children: "Ports" }),
-    /* @__PURE__ */ jsx23("p", { className: "opacity-85", children: d.ports.length === 0 ? d.network_mode === "host" ? "Host-Netz (alle Ports direkt)" : "keine" : d.ports.map((p) => `${p.published.length ? p.published.join(", ") : "intern"} \u2192 ${p.container}`).join(" \xB7 ") }),
-    /* @__PURE__ */ jsx23("p", { className: "mt-2 mb-0.5 font-medium opacity-60", children: "Speicher" }),
-    /* @__PURE__ */ jsxs22("ul", { className: "space-y-0.5 opacity-85", children: [
-      d.mounts.length === 0 && /* @__PURE__ */ jsx23("li", { children: "keine Mounts" }),
-      d.mounts.map((m) => /* @__PURE__ */ jsxs22("li", { className: "break-words", children: [
-        /* @__PURE__ */ jsx23("span", { className: "opacity-60", children: m.type === "volume" ? "Volume" : m.type === "bind" ? "Ordner" : m.type }),
+    canChange && policyOpen && /* @__PURE__ */ jsx25(
+      RestartPolicyPanel,
+      {
+        hostId: entry.host_id,
+        container: entry.container,
+        current: d.restart_policy,
+        stack: d.compose?.project ?? null,
+        onDone: (text) => {
+          setPolicyOpen(false);
+          onChanged(text);
+        },
+        onClose: () => setPolicyOpen(false)
+      }
+    ),
+    /* @__PURE__ */ jsx25("p", { className: "mt-2 mb-0.5 font-medium opacity-60", children: d.running ? "Ports" : "Konfigurierte Ports (Container gestoppt)" }),
+    /* @__PURE__ */ jsx25("p", { className: "opacity-85", children: d.ports_unknown ? "Ports unbekannt, das Hilfsskript auf diesem Server ist \xE4lter. F\xFChre den Einrichtungsbefehl auf dem Server erneut aus." : d.ports.length === 0 ? d.network_mode === "host" ? "Host-Netz (alle Ports direkt)" : "keine" : d.ports.map((p) => `${p.published.length ? p.published.join(", ") : "intern"} \u2192 ${p.container}`).join(" \xB7 ") }),
+    /* @__PURE__ */ jsx25("p", { className: "mt-2 mb-0.5 font-medium opacity-60", children: "Speicher" }),
+    /* @__PURE__ */ jsxs24("ul", { className: "space-y-0.5 opacity-85", children: [
+      d.mounts.length === 0 && /* @__PURE__ */ jsx25("li", { children: "keine Mounts" }),
+      d.mounts.map((m) => /* @__PURE__ */ jsxs24("li", { className: "break-words", children: [
+        /* @__PURE__ */ jsx25("span", { className: "opacity-60", children: m.type === "volume" ? "Volume" : m.type === "bind" ? "Ordner" : m.type }),
         " ",
         m.source,
         " \u2192 ",
@@ -11482,17 +11768,17 @@ function DetailsPanel({ entry, onChanged }) {
         m.read_only ? " (nur lesen)" : ""
       ] }, `${m.destination}`))
     ] }),
-    /* @__PURE__ */ jsx23("p", { className: "mt-2 mb-0.5 font-medium opacity-60", children: "Netze" }),
-    /* @__PURE__ */ jsx23("p", { className: "opacity-85", children: d.networks.map((n) => `${n.name}${n.ip ? ` (${n.ip})` : ""}`).join(" \xB7 ") || "keine" }),
-    /* @__PURE__ */ jsxs22("p", { className: "mt-2 mb-0.5 font-medium opacity-60", children: [
+    /* @__PURE__ */ jsx25("p", { className: "mt-2 mb-0.5 font-medium opacity-60", children: "Netze" }),
+    /* @__PURE__ */ jsx25("p", { className: "opacity-85", children: d.networks.map((n) => `${n.name}${n.ip ? ` (${n.ip})` : ""}`).join(" \xB7 ") || "keine" }),
+    /* @__PURE__ */ jsxs24("p", { className: "mt-2 mb-0.5 font-medium opacity-60", children: [
       "Umgebungsvariablen (",
       d.env_keys.length,
       ")"
     ] }),
-    /* @__PURE__ */ jsx23("p", { className: "break-words opacity-70", title: "Werte werden bewusst nicht angezeigt \u2013 dort stehen oft Passw\xF6rter.", children: d.env_keys.join(", ") || "keine" }),
-    !d.compose && !entry.operate_only && entry.host_id && entry.container && onChanged && deck().hasPermission("hosts.execute") && /* @__PURE__ */ jsxs22("div", { className: "mt-2", children: [
-      /* @__PURE__ */ jsx23(Button, { small: true, pressed: toStack, onClick: () => setToStack((open) => !open), children: "In Stack umwandeln" }),
-      toStack && /* @__PURE__ */ jsx23(ToStackPanel, { hostId: entry.host_id, container: entry.container, onDone: (text, warn2) => {
+    /* @__PURE__ */ jsx25("p", { className: "break-words opacity-70", title: "Werte werden bewusst nicht angezeigt \u2013 dort stehen oft Passw\xF6rter.", children: d.env_keys.join(", ") || "keine" }),
+    !d.compose && !entry.operate_only && entry.host_id && entry.container && onChanged && deck().hasPermission("hosts.execute") && /* @__PURE__ */ jsxs24("div", { className: "mt-2", children: [
+      /* @__PURE__ */ jsx25(Button, { small: true, pressed: toStack, onClick: () => setToStack((open) => !open), children: "In Stack umwandeln" }),
+      toStack && /* @__PURE__ */ jsx25(ToStackPanel, { hostId: entry.host_id, container: entry.container, onDone: (text, warn2) => {
         setToStack(false);
         onChanged(text, warn2);
       } })
@@ -11501,9 +11787,9 @@ function DetailsPanel({ entry, onChanged }) {
 }
 function UrlPanel({ entry, onSaved, onClose }) {
   const current = entry.url_custom ? entry.url ?? "" : "";
-  const [value, setValue] = useState21(current);
-  const [busy, setBusy] = useState21(false);
-  const [error, setError] = useState21(null);
+  const [value, setValue] = useState23(current);
+  const [busy, setBusy] = useState23(false);
+  const [error, setError] = useState23(null);
   const save = async (url) => {
     setBusy(true);
     setError(null);
@@ -11522,13 +11808,13 @@ function UrlPanel({ entry, onSaved, onClose }) {
       setBusy(false);
     }
   };
-  return /* @__PURE__ */ jsxs22("form", { className: "space-y-2 text-xs", onSubmit: (e) => {
+  return /* @__PURE__ */ jsxs24("form", { className: "space-y-2 text-xs", onSubmit: (e) => {
     e.preventDefault();
     if (value.trim() !== current) void save(value.trim() || null);
   }, children: [
-    /* @__PURE__ */ jsxs22("label", { className: "block", children: [
-      /* @__PURE__ */ jsx23("span", { className: "mb-1 block opacity-70", children: "Adresse, die \u201E\xD6ffnen\u201C und die Kachel aufrufen" }),
-      /* @__PURE__ */ jsx23(
+    /* @__PURE__ */ jsxs24("label", { className: "block", children: [
+      /* @__PURE__ */ jsx25("span", { className: "mb-1 block opacity-70", children: "Adresse, die \u201E\xD6ffnen\u201C und die Kachel aufrufen" }),
+      /* @__PURE__ */ jsx25(
         "input",
         {
           type: "url",
@@ -11539,41 +11825,46 @@ function UrlPanel({ entry, onSaved, onClose }) {
         }
       )
     ] }),
-    /* @__PURE__ */ jsx23("p", { className: "opacity-60", children: entry.url_detected ? `Erkannt: ${entry.url_detected}` : productText("Nodvard Deck hat f\xFCr diesen Container keine Weboberfl\xE4che erkannt.") }),
-    error && /* @__PURE__ */ jsx23("p", { role: "alert", className: "text-red-400", children: error }),
-    /* @__PURE__ */ jsxs22("div", { className: "flex flex-wrap gap-1.5", children: [
-      /* @__PURE__ */ jsx23("button", { type: "submit", disabled: busy || value.trim() === current, className: `rounded bg-emerald-500/20 px-2 py-1 text-emerald-300 hover:bg-emerald-500/30 disabled:opacity-40 ${TOUCH}`, children: busy ? "\u2026" : "Speichern" }),
-      entry.url_custom && /* @__PURE__ */ jsx23("button", { type: "button", disabled: busy, onClick: () => void save(null), className: `rounded bg-white/10 px-2 py-1 hover:bg-white/20 disabled:opacity-40 ${TOUCH}`, children: "Erkannte nehmen" }),
-      /* @__PURE__ */ jsx23("button", { type: "button", onClick: onClose, className: `rounded px-2 py-1 opacity-70 hover:opacity-100 ${TOUCH}`, children: "Abbrechen" })
+    /* @__PURE__ */ jsx25("p", { className: "opacity-60", children: entry.url_detected ? `Erkannt: ${entry.url_detected}` : productText("Nodvard Deck hat f\xFCr diesen Container keine Weboberfl\xE4che erkannt.") }),
+    error && /* @__PURE__ */ jsx25("p", { role: "alert", className: "text-red-400", children: error }),
+    /* @__PURE__ */ jsxs24("div", { className: "flex flex-wrap gap-1.5", children: [
+      /* @__PURE__ */ jsx25("button", { type: "submit", disabled: busy || value.trim() === current, className: `rounded bg-emerald-500/20 px-2 py-1 text-emerald-300 hover:bg-emerald-500/30 disabled:opacity-40 ${TOUCH}`, children: busy ? "\u2026" : "Speichern" }),
+      entry.url_custom && /* @__PURE__ */ jsx25("button", { type: "button", disabled: busy, onClick: () => void save(null), className: `rounded bg-white/10 px-2 py-1 hover:bg-white/20 disabled:opacity-40 ${TOUCH}`, children: "Erkannte nehmen" }),
+      /* @__PURE__ */ jsx25("button", { type: "button", onClick: onClose, className: `rounded px-2 py-1 opacity-70 hover:opacity-100 ${TOUCH}`, children: "Abbrechen" })
     ] })
   ] });
 }
 function OpenLink({ url }) {
   const href = safeHref(url);
   if (!href) return null;
-  return /* @__PURE__ */ jsx23("a", { href, target: "_blank", rel: "noreferrer", className: "px-1 py-1 text-xs opacity-70 hover:opacity-100 hover:underline max-md:px-2 max-md:py-2", children: "\xD6ffnen" });
+  return /* @__PURE__ */ jsx25("a", { href, target: "_blank", rel: "noreferrer", className: "px-1 py-1 text-xs opacity-70 hover:opacity-100 hover:underline max-[899px]:px-2 max-[899px]:py-2", children: "\xD6ffnen" });
 }
 function NoContainers() {
   const tag = useSettingText("docker", "docker_host_tag", "docker");
-  return /* @__PURE__ */ jsx23(
+  return /* @__PURE__ */ jsx25(
     EmptyState,
     {
       icon: "package",
       title: "Noch kein Server mit Docker",
       text: `Lege unter Server & Zug\xE4nge einen Server an und gib ihm die Markierung \u201E${tag}\u201C. L\xE4uft dort Docker, erscheinen seine Container hier von selbst. Die Markierung l\xE4sst sich in den Einstellungen des Moduls \xE4ndern.`,
-      action: /* @__PURE__ */ jsxs22("div", { className: "flex flex-wrap justify-center gap-2", children: [
-        /* @__PURE__ */ jsx23(SettingsLink, { to: "/settings/hosts", permission: "hosts.write", children: "Server & Zug\xE4nge \xF6ffnen" }),
-        /* @__PURE__ */ jsx23(SettingsLink, { to: "/settings/extensions/docker", permission: "extensions.manage", variant: "secondary", children: "Moduleinstellungen" })
+      action: /* @__PURE__ */ jsxs24("div", { className: "flex flex-wrap justify-center gap-2", children: [
+        /* @__PURE__ */ jsx25(SettingsLink, { to: "/settings/hosts", permission: "hosts.write", children: "Server & Zug\xE4nge \xF6ffnen" }),
+        /* @__PURE__ */ jsx25(SettingsLink, { to: "/settings/extensions/docker", permission: "extensions.manage", variant: "secondary", children: "Moduleinstellungen" })
       ] })
     }
   );
 }
-var TABS = [{ kind: "stacks", label: "Stacks" }, ...RESOURCE_TABS, { kind: "registries", label: "Registries" }];
+var TABS = [
+  { kind: "stacks", label: "Stacks" },
+  ...RESOURCE_TABS,
+  { kind: "registries", label: "Registries" },
+  { kind: "events", label: "Ereignisse" }
+];
 function ContainersPage() {
   const [urlParams, updateUrl] = useUrlParams();
   const resourcesAllowed = deck().hasPermission("hosts.execute");
   const tab = resourcesAllowed && TABS.find((t) => t.kind === urlParams.get("tab"))?.kind || null;
-  const tabs = resourcesAllowed && /* @__PURE__ */ jsx23("nav", { className: "mb-4 flex flex-wrap gap-1.5", "aria-label": "Bereiche der Docker-Seite", children: [{ kind: null, label: "Container" }, ...TABS].map((t) => /* @__PURE__ */ jsx23(
+  const tabs = resourcesAllowed && /* @__PURE__ */ jsx25("nav", { className: "mb-4 flex flex-wrap gap-1.5", "aria-label": "Bereiche der Docker-Seite", children: [{ kind: null, label: "Container" }, ...TABS].map((t) => /* @__PURE__ */ jsx25(
     Button,
     {
       small: true,
@@ -11584,38 +11875,38 @@ function ContainersPage() {
     },
     t.label
   )) });
-  if (!tab) return /* @__PURE__ */ jsx23(ContainerList, { tabs });
-  return /* @__PURE__ */ jsxs22("div", { className: "mx-auto w-full max-w-7xl p-4 sm:p-6", children: [
-    /* @__PURE__ */ jsx23("h2", { className: "mb-4 font-semibold text-xl tracking-tight", children: "Docker" }),
+  if (!tab) return /* @__PURE__ */ jsx25(ContainerList, { tabs });
+  return /* @__PURE__ */ jsxs24("div", { className: "mx-auto w-full max-w-7xl p-4 sm:p-6", children: [
+    /* @__PURE__ */ jsx25("h2", { className: "mb-4 font-semibold text-xl tracking-tight", children: "Docker" }),
     tabs,
-    tab === "stacks" ? /* @__PURE__ */ jsx23(StacksSection, { hostId: urlParams.get("host") || null, onHost: (id) => updateUrl({ host: id }), empty: /* @__PURE__ */ jsx23(NoContainers, {}) }) : tab === "registries" ? /* @__PURE__ */ jsx23(RegistriesSection, { hostId: urlParams.get("host") || null, onHost: (id) => updateUrl({ host: id }), empty: /* @__PURE__ */ jsx23(NoContainers, {}) }) : /* @__PURE__ */ jsx23(ResourcesSection, { kind: tab, hostId: urlParams.get("host") || null, onHost: (id) => updateUrl({ host: id }), empty: /* @__PURE__ */ jsx23(NoContainers, {}) })
+    tab === "stacks" ? /* @__PURE__ */ jsx25(StacksSection, { hostId: urlParams.get("host") || null, onHost: (id) => updateUrl({ host: id }), empty: /* @__PURE__ */ jsx25(NoContainers, {}) }) : tab === "registries" ? /* @__PURE__ */ jsx25(RegistriesSection, { hostId: urlParams.get("host") || null, onHost: (id) => updateUrl({ host: id }), empty: /* @__PURE__ */ jsx25(NoContainers, {}) }) : tab === "events" ? /* @__PURE__ */ jsx25(EventsSection, { hostId: urlParams.get("host") || null, onHost: (id) => updateUrl({ host: id }), empty: /* @__PURE__ */ jsx25(NoContainers, {}) }) : /* @__PURE__ */ jsx25(ResourcesSection, { kind: tab, hostId: urlParams.get("host") || null, onHost: (id) => updateUrl({ host: id }), empty: /* @__PURE__ */ jsx25(NoContainers, {}) })
   ] });
 }
 function ContainerList({ tabs }) {
   const unmountSignal = useUnmountSignal();
-  const [services, setServices] = useState21(null);
-  const [error, setError] = useState21(null);
-  const [message, setMessage] = useState21(null);
-  const [pending, setPending] = useState21(null);
+  const [services, setServices] = useState23(null);
+  const [error, setError] = useState23(null);
+  const [message, setMessage] = useState23(null);
+  const [pending, setPending] = useState23(null);
   const [urlParams, updateUrl] = useUrlParams();
   const logsFor = urlParams.get("logs") || null;
   const setLogsFor = (id) => updateUrl({ logs: id });
   const hostFilter = urlParams.get("host") || null;
   const stackFilter = urlParams.get("stack") || null;
   const stateFilter = urlParams.get("state") || null;
-  const [detailsFor, setDetailsFor] = useState21(null);
-  const [urlFor, setUrlFor] = useState21(null);
-  const [updateFor, setUpdateFor] = useState21(null);
-  const [storageFor, setStorageFor] = useState21(null);
-  const [query, setQuery] = useState21("");
-  const [sortierung, setSortierung] = useState21(null);
-  const [startedAt, setStartedAt] = useState21({});
-  const [stats, setStats] = useState21({});
-  const [environments, setEnvironments] = useState21({});
-  const [restarts, setRestarts] = useState21({});
-  const [statsLoaded, setStatsLoaded] = useState21(false);
-  const [images, setImages] = useState21(null);
-  const [imageMessage, setImageMessage] = useState21(null);
+  const [detailsFor, setDetailsFor] = useState23(null);
+  const [urlFor, setUrlFor] = useState23(null);
+  const [updateFor, setUpdateFor] = useState23(null);
+  const [storageFor, setStorageFor] = useState23(null);
+  const [query, setQuery] = useState23("");
+  const [sortierung, setSortierung] = useState23(null);
+  const [startedAt, setStartedAt] = useState23({});
+  const [stats, setStats] = useState23({});
+  const [environments, setEnvironments] = useState23({});
+  const [restarts, setRestarts] = useState23({});
+  const [statsLoaded, setStatsLoaded] = useState23(false);
+  const [images, setImages] = useState23(null);
+  const [imageMessage, setImageMessage] = useState23(null);
   const loadImages = useCallback3(async (signal) => {
     try {
       const res = await authedFetch("/ext/docker/image-updates", { signal });
@@ -11633,7 +11924,7 @@ function ContainerList({ tabs }) {
       setError(null);
     }).catch((err) => setError(errorMessage(err)));
   }, [loadImages, unmountSignal]);
-  useEffect17(() => {
+  useEffect18(() => {
     load();
     const interval = setInterval(load, 3e4);
     return () => clearInterval(interval);
@@ -11641,7 +11932,7 @@ function ContainerList({ tabs }) {
   const visibleImages = scopeImages(images, hostFilter);
   const imagesChecking = Object.values(visibleImages?.hosts ?? {}).some((h) => h.checking);
   const imagesBusy = imagesChecking || Object.keys(visibleImages?.applying ?? {}).length > 0;
-  useEffect17(() => {
+  useEffect18(() => {
     if (!imagesBusy) return;
     const controller = new AbortController();
     const interval = setInterval(() => void loadImages(controller.signal), IMAGE_POLL_MS);
@@ -11650,7 +11941,7 @@ function ContainerList({ tabs }) {
       controller.abort();
     };
   }, [imagesBusy, loadImages]);
-  useEffect17(() => {
+  useEffect18(() => {
     let cancelled = false;
     const loadStats = () => authedFetch("/ext/docker/stats").then((res) => res.ok ? res.json() : { data: {}, hosts: void 0, restarts: void 0, started_at: void 0 }).then((body) => {
       if (cancelled) return;
@@ -11748,13 +12039,13 @@ function ContainerList({ tabs }) {
       setPending(null);
     }
   }
-  if (!services && !error) return /* @__PURE__ */ jsxs22("div", { className: "p-4 sm:p-6", children: [
+  if (!services && !error) return /* @__PURE__ */ jsxs24("div", { className: "p-4 sm:p-6", children: [
     tabs,
-    /* @__PURE__ */ jsx23("p", { className: "text-sm opacity-60", children: "Lade \u2026" })
+    /* @__PURE__ */ jsx25("p", { className: "text-sm opacity-60", children: "Lade \u2026" })
   ] });
-  if (error && !services) return /* @__PURE__ */ jsxs22("div", { className: "p-4 sm:p-6", children: [
+  if (error && !services) return /* @__PURE__ */ jsxs24("div", { className: "p-4 sm:p-6", children: [
     tabs,
-    /* @__PURE__ */ jsx23(LoadError, { what: "Die Liste der Container", error, onRetry: load })
+    /* @__PURE__ */ jsx25(LoadError, { what: "Die Liste der Container", error, onRetry: load })
   ] });
   const scoped = (services ?? []).filter((s) => !hostFilter || hostIdOf(s) === hostFilter);
   const dockerReachable = Object.entries(environments).some(([id, env]) => (!hostFilter || id === hostFilter) && env.docker_version);
@@ -11802,10 +12093,10 @@ function ContainerList({ tabs }) {
         return null;
     }
   };
-  return /* @__PURE__ */ jsxs22("div", { className: "mx-auto w-full max-w-7xl p-4 sm:p-6", children: [
-    /* @__PURE__ */ jsxs22("div", { className: "mb-4 flex flex-wrap items-center gap-3", children: [
-      /* @__PURE__ */ jsx23("h2", { className: "font-semibold text-xl tracking-tight", children: "Docker" }),
-      /* @__PURE__ */ jsx23(
+  return /* @__PURE__ */ jsxs24("div", { className: "mx-auto w-full max-w-7xl p-4 sm:p-6", children: [
+    /* @__PURE__ */ jsxs24("div", { className: "mb-4 flex flex-wrap items-center gap-3", children: [
+      /* @__PURE__ */ jsx25("h2", { className: "font-semibold text-xl tracking-tight", children: "Docker" }),
+      /* @__PURE__ */ jsx25(
         "input",
         {
           value: query,
@@ -11815,8 +12106,8 @@ function ContainerList({ tabs }) {
           className: "w-56 px-2 py-1 text-sm rounded-lg border border-white/10 bg-black/25 outline-none focus:border-[var(--color-accent)]"
         }
       ),
-      /* @__PURE__ */ jsx23("button", { type: "button", onClick: load, className: "px-2 py-1 text-xs border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition", children: "Aktualisieren" }),
-      deck().hasPermission("hosts.execute") && (services ?? []).length > 0 && !onlyOperate && /* @__PURE__ */ jsx23(
+      /* @__PURE__ */ jsx25("button", { type: "button", onClick: load, className: "px-2 py-1 text-xs border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition", children: "Aktualisieren" }),
+      deck().hasPermission("hosts.execute") && (services ?? []).length > 0 && !onlyOperate && /* @__PURE__ */ jsx25(
         "button",
         {
           type: "button",
@@ -11829,8 +12120,8 @@ function ContainerList({ tabs }) {
       )
     ] }),
     tabs,
-    (services ?? []).length > 0 && /* @__PURE__ */ jsxs22("div", { className: "mb-4 flex flex-wrap items-center gap-2", "data-testid": "filters", children: [
-      (hostOptions.size > 1 || hostFilter) && /* @__PURE__ */ jsx23(
+    (services ?? []).length > 0 && /* @__PURE__ */ jsxs24("div", { className: "mb-4 flex flex-wrap items-center gap-2", "data-testid": "filters", children: [
+      (hostOptions.size > 1 || hostFilter) && /* @__PURE__ */ jsx25(
         FilterSelect,
         {
           label: "Server",
@@ -11841,8 +12132,8 @@ function ContainerList({ tabs }) {
           onChange: (v) => updateUrl({ host: v, stack: null })
         }
       ),
-      (stacks.size > 0 || stackFilter) && /* @__PURE__ */ jsx23(FilterSelect, { label: "Stack", all: "Alle Stacks", value: stackFilter, options: stackOptions, onChange: (v) => updateUrl({ stack: v }) }),
-      /* @__PURE__ */ jsx23(
+      (stacks.size > 0 || stackFilter) && /* @__PURE__ */ jsx25(FilterSelect, { label: "Stack", all: "Alle Stacks", value: stackFilter, options: stackOptions, onChange: (v) => updateUrl({ stack: v }) }),
+      /* @__PURE__ */ jsx25(
         FilterSelect,
         {
           label: "Zustand",
@@ -11852,7 +12143,7 @@ function ContainerList({ tabs }) {
           onChange: (v) => updateUrl({ state: v })
         }
       ),
-      filtered && /* @__PURE__ */ jsx23(
+      filtered && /* @__PURE__ */ jsx25(
         "button",
         {
           type: "button",
@@ -11862,12 +12153,12 @@ function ContainerList({ tabs }) {
         }
       )
     ] }),
-    error && /* @__PURE__ */ jsx23(LoadError, { what: "Der aktuelle Stand", error, onRetry: load, hint: "Die Tabelle zeigt den letzten bekannten Stand." }),
-    message && /* @__PURE__ */ jsx23("p", { className: "mb-3 text-sm opacity-80", children: message }),
-    (imageSummary || imageMessage) && /* @__PURE__ */ jsxs22("p", { className: "mb-3 flex flex-wrap items-center gap-x-3 text-xs opacity-80", "aria-live": "polite", "data-testid": "image-summary", children: [
-      imageSummary && /* @__PURE__ */ jsx23("span", { children: imageSummary }),
-      imageMessage && /* @__PURE__ */ jsx23("span", { className: "text-red-400", children: imageMessage }),
-      !imagesChecking && imageSummary && deck().hasPermission("hosts.execute") && /* @__PURE__ */ jsx23(
+    error && /* @__PURE__ */ jsx25(LoadError, { what: "Der aktuelle Stand", error, onRetry: load, hint: "Die Tabelle zeigt den letzten bekannten Stand." }),
+    message && /* @__PURE__ */ jsx25("p", { className: "mb-3 text-sm opacity-80", children: message }),
+    (imageSummary || imageMessage) && /* @__PURE__ */ jsxs24("p", { className: "mb-3 flex flex-wrap items-center gap-x-3 text-xs opacity-80", "aria-live": "polite", "data-testid": "image-summary", children: [
+      imageSummary && /* @__PURE__ */ jsx25("span", { children: imageSummary }),
+      imageMessage && /* @__PURE__ */ jsx25("span", { className: "text-red-400", children: imageMessage }),
+      !imagesChecking && imageSummary && deck().hasPermission("hosts.execute") && /* @__PURE__ */ jsx25(
         "button",
         {
           type: "button",
@@ -11878,26 +12169,26 @@ function ContainerList({ tabs }) {
         }
       )
     ] }),
-    (services ?? []).length === 0 && /* @__PURE__ */ jsx23(NoContainers, {}),
-    statsLoaded && !dockerReachable && scoped.length > 0 && scoped.every((s) => s.state === "error") && /* @__PURE__ */ jsx23(
+    (services ?? []).length === 0 && /* @__PURE__ */ jsx25(NoContainers, {}),
+    statsLoaded && !dockerReachable && scoped.length > 0 && scoped.every((s) => s.state === "error") && /* @__PURE__ */ jsx25(
       EmptyState,
       {
         icon: "package",
         title: "Docker-Verbindung fehlgeschlagen",
         text: "Pr\xFCfe unter Server & Zug\xE4nge die Verbindung und ob der Docker-Dienst l\xE4uft. Versuche es anschlie\xDFend erneut.",
-        action: /* @__PURE__ */ jsxs22("div", { className: "flex flex-wrap justify-center gap-2", children: [
-          /* @__PURE__ */ jsx23(Button, { onClick: load, children: "Erneut versuchen" }),
-          /* @__PURE__ */ jsx23(SettingsLink, { to: "/settings/hosts", permission: "hosts.write", children: "Server & Zug\xE4nge \xF6ffnen" })
+        action: /* @__PURE__ */ jsxs24("div", { className: "flex flex-wrap justify-center gap-2", children: [
+          /* @__PURE__ */ jsx25(Button, { onClick: load, children: "Erneut versuchen" }),
+          /* @__PURE__ */ jsx25(SettingsLink, { to: "/settings/hosts", permission: "hosts.write", children: "Server & Zug\xE4nge \xF6ffnen" })
         ] })
       }
     ),
-    (services ?? []).length > 0 && byHost.size === 0 && /* @__PURE__ */ jsx23("p", { className: "mb-3 text-sm opacity-70", "data-testid": "no-match", children: needle ? "Kein Container passt zu deiner Suche." : "F\xFCr diesen Filter gibt es keine Container." }),
-    [...byHost.entries()].map(([host, entries]) => /* @__PURE__ */ jsxs22("section", { className: "mb-6 overflow-x-auto", children: [
-      /* @__PURE__ */ jsxs22("div", { className: "mb-2 flex flex-wrap items-center gap-3", children: [
-        /* @__PURE__ */ jsx23("h3", { className: "text-sm font-medium opacity-60", children: host }),
-        entries[0]?.host_id && environments[entries[0].host_id] && /* @__PURE__ */ jsx23("span", { className: "text-xs opacity-60", title: environmentText(environments[entries[0].host_id]).title, "data-testid": `environment-${entries[0].host_id}`, children: environmentText(environments[entries[0].host_id]).text }),
-        entries[0]?.operate_only && entries[0].host_id && /* @__PURE__ */ jsx23(OperateBadge, { hostId: entries[0].host_id }),
-        entries[0]?.host_id && entries[0].state !== "error" && !entries[0].operate_only && deck().hasPermission("hosts.execute") && /* @__PURE__ */ jsx23(
+    (services ?? []).length > 0 && byHost.size === 0 && /* @__PURE__ */ jsx25("p", { className: "mb-3 text-sm opacity-70", "data-testid": "no-match", children: needle ? "Kein Container passt zu deiner Suche." : "F\xFCr diesen Filter gibt es keine Container." }),
+    [...byHost.entries()].map(([host, entries]) => /* @__PURE__ */ jsxs24("section", { className: "mb-6 min-w-0", children: [
+      /* @__PURE__ */ jsxs24("div", { className: "mb-2 flex flex-wrap items-center gap-3", children: [
+        /* @__PURE__ */ jsx25("h3", { className: "text-sm font-medium opacity-60", children: host }),
+        entries[0]?.host_id && environments[entries[0].host_id] && /* @__PURE__ */ jsx25("span", { className: "text-xs opacity-60", title: environmentText(environments[entries[0].host_id]).title, "data-testid": `environment-${entries[0].host_id}`, children: environmentText(environments[entries[0].host_id]).text }),
+        entries[0]?.operate_only && entries[0].host_id && /* @__PURE__ */ jsx25(OperateBadge, { hostId: entries[0].host_id }),
+        entries[0]?.host_id && entries[0].state !== "error" && !entries[0].operate_only && deck().hasPermission("hosts.execute") && /* @__PURE__ */ jsx25(
           "button",
           {
             type: "button",
@@ -11907,7 +12198,7 @@ function ContainerList({ tabs }) {
             children: "Docker-Speicher"
           }
         ),
-        entries[0]?.host_id && !entries[0].operate_only && deck().hasPermission("hosts.execute") && /* @__PURE__ */ jsx23(
+        entries[0]?.host_id && !entries[0].operate_only && deck().hasPermission("hosts.execute") && /* @__PURE__ */ jsx25(
           BulkProposeButton,
           {
             hostId: entries[0].host_id,
@@ -11917,34 +12208,43 @@ function ContainerList({ tabs }) {
           }
         )
       ] }),
-      entries[0]?.host_id && images?.hosts[entries[0].host_id]?.error && /* @__PURE__ */ jsxs22("p", { className: "mb-2 text-xs text-red-400", "data-testid": `image-error-${entries[0].host_id}`, children: [
+      entries[0]?.host_id && images?.hosts[entries[0].host_id]?.error && /* @__PURE__ */ jsxs24("p", { className: "mb-2 text-xs text-red-400", "data-testid": `image-error-${entries[0].host_id}`, children: [
         "Image-Pr\xFCfung: ",
         images.hosts[entries[0].host_id].error
       ] }),
-      storageFor && storageFor === entries[0]?.host_id && /* @__PURE__ */ jsx23("div", { className: "mb-3 bg-black/20 p-2 panel", children: /* @__PURE__ */ jsx23(StoragePanel, { hostId: storageFor }) }),
-      /* @__PURE__ */ jsxs22("table", { role: "table", className: "w-full text-sm max-md:block", children: [
-        /* @__PURE__ */ jsx23("thead", { className: "max-md:hidden", children: /* @__PURE__ */ jsxs22("tr", { className: "border-b border-white/10 text-left text-xs opacity-60", children: [
-          /* @__PURE__ */ jsx23(Sortierkopf, { spalte: "name", label: "Container", sortierung, onSort, className: "w-1/4" }),
-          /* @__PURE__ */ jsx23(Sortierkopf, { spalte: "state", label: "Zustand", sortierung, onSort }),
-          /* @__PURE__ */ jsx23(Sortierkopf, { spalte: "uptime", label: "Status/Laufzeit", sortierung, onSort }),
-          /* @__PURE__ */ jsx23("th", { className: "py-1 whitespace-nowrap", children: "Image-Update" }),
-          /* @__PURE__ */ jsx23(Sortierkopf, { spalte: "cpu", label: "CPU", sortierung, onSort }),
-          /* @__PURE__ */ jsx23(Sortierkopf, { spalte: "ram", label: "RAM", sortierung, onSort }),
-          /* @__PURE__ */ jsx23("th", { className: "py-1", children: "Aktionen" })
+      storageFor && storageFor === entries[0]?.host_id && /* @__PURE__ */ jsx25("div", { className: "mb-3 bg-black/20 p-2 panel", children: /* @__PURE__ */ jsx25(StoragePanel, { hostId: storageFor }) }),
+      /* @__PURE__ */ jsx25("div", { className: "max-w-full overflow-x-auto overscroll-x-contain", "data-testid": `container-table-scroll-${entries[0]?.host_id ?? host}`, children: /* @__PURE__ */ jsxs24("table", { role: "table", className: "w-full text-sm md:min-w-[68rem] md:table-fixed max-[899px]:!min-w-0 max-[899px]:block", children: [
+        /* @__PURE__ */ jsxs24("colgroup", { className: "max-[899px]:hidden", children: [
+          /* @__PURE__ */ jsx25("col", { className: "w-[14rem]" }),
+          /* @__PURE__ */ jsx25("col", { className: "w-[7rem]" }),
+          /* @__PURE__ */ jsx25("col", { className: "w-[12rem]" }),
+          /* @__PURE__ */ jsx25("col", { className: "w-[9rem]" }),
+          /* @__PURE__ */ jsx25("col", { className: "w-[4.5rem]" }),
+          /* @__PURE__ */ jsx25("col", { className: "w-[5.5rem]" }),
+          /* @__PURE__ */ jsx25("col", { className: "w-[16rem]" })
+        ] }),
+        /* @__PURE__ */ jsx25("thead", { className: "max-[899px]:hidden", children: /* @__PURE__ */ jsxs24("tr", { className: "border-b border-white/10 text-left text-xs opacity-60", children: [
+          /* @__PURE__ */ jsx25(Sortierkopf, { spalte: "name", label: "Container", sortierung, onSort }),
+          /* @__PURE__ */ jsx25(Sortierkopf, { spalte: "state", label: "Zustand", sortierung, onSort }),
+          /* @__PURE__ */ jsx25(Sortierkopf, { spalte: "uptime", label: "Status/Laufzeit", sortierung, onSort }),
+          /* @__PURE__ */ jsx25("th", { className: "px-2 py-1 whitespace-nowrap", children: "Image-Update" }),
+          /* @__PURE__ */ jsx25(Sortierkopf, { spalte: "cpu", label: "CPU", sortierung, onSort }),
+          /* @__PURE__ */ jsx25(Sortierkopf, { spalte: "ram", label: "RAM", sortierung, onSort }),
+          /* @__PURE__ */ jsx25("th", { className: "py-1 pl-2 whitespace-nowrap", children: "Aktionen" })
         ] }) }),
-        /* @__PURE__ */ jsx23("tbody", { role: "rowgroup", className: "divide-y divide-white/5 max-md:block max-md:space-y-2 max-md:divide-y-0", children: (sortierung ? sortieren(entries, sortierwert, sortierung.richtung) : entries).map((s) => {
+        /* @__PURE__ */ jsx25("tbody", { role: "rowgroup", className: "divide-y divide-white/5 max-[899px]:block max-[899px]:space-y-2 max-[899px]:divide-y-0", children: (sortierung ? sortieren(entries, sortierwert, sortierung.richtung) : entries).map((s) => {
           const manageable = Boolean(s.host_id && s.container) && s.state !== "error";
           const isRunning = s.state === "running" || s.state === "restarting";
           const logsOpen = logsFor === s.id;
           const busy = (verb) => pending === `${s.id}:${verb}`;
           const imageShown = Boolean(images?.data[s.id]) || Boolean(s.host_id && images?.hosts[s.host_id]?.checking);
-          return /* @__PURE__ */ jsxs22(Fragment11, { children: [
-            /* @__PURE__ */ jsxs22("tr", { role: "row", className: CARD_ROW2, "data-testid": `row-${s.id}`, children: [
-              /* @__PURE__ */ jsxs22("td", { role: "cell", className: "py-1.5 break-words max-md:w-full max-md:py-0 max-md:text-base", children: [
+          return /* @__PURE__ */ jsxs24(Fragment11, { children: [
+            /* @__PURE__ */ jsxs24("tr", { role: "row", className: CARD_ROW2, "data-testid": `row-${s.id}`, children: [
+              /* @__PURE__ */ jsxs24("td", { role: "cell", className: "py-1.5 pr-2 break-words max-[899px]:w-full max-[899px]:py-0 max-[899px]:text-base", children: [
                 s.name,
-                s.is_self && /* @__PURE__ */ jsx23("span", { className: "ml-1.5 rounded bg-white/10 px-1 text-[10px] opacity-70", children: productText("Nodvard Deck") }),
-                s.compose_project && s.operate_only && /* @__PURE__ */ jsx23("span", { className: "ml-1.5 rounded bg-sky-500/15 px-1 text-[10px] text-sky-300", title: "Docker-Compose-Projekt", children: s.compose_project }),
-                s.compose_project && !s.operate_only && /* @__PURE__ */ jsx23(
+                s.is_self && /* @__PURE__ */ jsx25("span", { className: "ml-1.5 rounded bg-white/10 px-1 text-[10px] opacity-70", children: productText("Nodvard Deck") }),
+                s.compose_project && s.operate_only && /* @__PURE__ */ jsx25("span", { className: "ml-1.5 rounded bg-sky-500/15 px-1 text-[10px] text-sky-300", title: "Docker-Compose-Projekt", children: s.compose_project }),
+                s.compose_project && !s.operate_only && /* @__PURE__ */ jsx25(
                   "button",
                   {
                     type: "button",
@@ -11955,12 +12255,12 @@ function ContainerList({ tabs }) {
                     children: s.compose_project
                   }
                 ),
-                s.image && /* @__PURE__ */ jsx23("span", { className: "block text-xs opacity-50", children: s.image })
+                s.image && /* @__PURE__ */ jsx25("span", { className: "block text-xs opacity-50", children: s.image })
               ] }),
-              /* @__PURE__ */ jsx23("td", { role: "cell", className: "py-1.5 max-md:py-0", children: /* @__PURE__ */ jsx23("span", { className: `rounded border px-1.5 py-0.5 text-xs ${TONE_CLASS[s.tone] ?? TONE_CLASS.neutral}`, children: STATE_LABEL[s.state] ?? s.state }) }),
-              /* @__PURE__ */ jsxs22("td", { role: "cell", className: "py-1.5 break-words opacity-70 max-md:min-w-0 max-md:flex-1 max-md:py-0 max-md:text-xs", title: s.status !== statusText(s.status) ? s.status : void 0, children: [
+              /* @__PURE__ */ jsx25("td", { role: "cell", className: "px-2 py-1.5 max-[899px]:px-0 max-[899px]:py-0", children: /* @__PURE__ */ jsx25("span", { className: `rounded border px-1.5 py-0.5 text-xs ${TONE_CLASS[s.tone] ?? TONE_CLASS.neutral}`, children: STATE_LABEL[s.state] ?? s.state }) }),
+              /* @__PURE__ */ jsxs24("td", { role: "cell", className: "px-2 py-1.5 break-words opacity-70 max-[899px]:min-w-0 max-[899px]:flex-1 max-[899px]:px-0 max-[899px]:py-0 max-[899px]:text-xs", title: s.status !== statusText(s.status) ? s.status : void 0, children: [
                 statusText(s.status),
-                restarts[s.id] > 0 && /* @__PURE__ */ jsxs22(
+                restarts[s.id] > 0 && /* @__PURE__ */ jsxs24(
                   "span",
                   {
                     className: `ml-1 whitespace-nowrap ${restartsAreAProblem(restarts[s.id], s.status) ? "text-amber-300" : ""}`,
@@ -11974,8 +12274,8 @@ function ContainerList({ tabs }) {
                   }
                 )
               ] }),
-              /* @__PURE__ */ jsxs22("td", { role: "cell", className: `py-1.5 text-xs max-md:w-full max-md:py-0 ${imageShown ? "" : "max-md:hidden"}`, children: [
-                /* @__PURE__ */ jsx23("div", { "data-testid": `image-${s.id}`, children: manageable && /* @__PURE__ */ jsx23(
+              /* @__PURE__ */ jsxs24("td", { role: "cell", className: `px-2 py-1.5 text-xs max-[899px]:w-full max-[899px]:px-0 max-[899px]:py-0 ${imageShown ? "" : "max-[899px]:hidden"}`, children: [
+                /* @__PURE__ */ jsx25("div", { "data-testid": `image-${s.id}`, children: manageable && /* @__PURE__ */ jsx25(
                   ImageUpdateBadge,
                   {
                     result: images?.data[s.id],
@@ -11984,7 +12284,7 @@ function ContainerList({ tabs }) {
                     operateOnly: s.operate_only
                   }
                 ) }),
-                manageable && /* @__PURE__ */ jsx23(
+                manageable && /* @__PURE__ */ jsx25(
                   ImageUpdateAction,
                   {
                     entryId: s.id,
@@ -11997,10 +12297,10 @@ function ContainerList({ tabs }) {
                   }
                 )
               ] }),
-              /* @__PURE__ */ jsx23("td", { role: "cell", "data-label": "CPU", className: `py-1.5 whitespace-nowrap text-xs opacity-80 max-md:py-0 ${CARD_LABEL}`, "data-testid": `cpu-${s.id}`, children: !statsLoaded ? /* @__PURE__ */ jsx23("span", { title: MEASURING_HINT, children: "\u2026" }) : stats[s.id]?.cpu_percent != null ? `${stats[s.id].cpu_percent.toFixed(1)} %` : "\u2013" }),
-              /* @__PURE__ */ jsx23("td", { role: "cell", "data-label": "RAM", className: `py-1.5 whitespace-nowrap text-xs opacity-80 max-md:py-0 ${CARD_LABEL}`, "data-testid": `mem-${s.id}`, children: !statsLoaded ? /* @__PURE__ */ jsx23("span", { title: MEASURING_HINT, children: "\u2026" }) : stats[s.id] ? stats[s.id].mem_used != null ? formatBytes(stats[s.id].mem_used) : /* @__PURE__ */ jsx23("span", { title: MEM_UNKNOWN_HINT, children: "n. v." }) : "\u2013" }),
-              /* @__PURE__ */ jsx23("td", { role: "cell", className: "py-1.5 max-md:w-full max-md:py-0", children: /* @__PURE__ */ jsxs22("div", { className: "flex flex-wrap gap-1.5", children: [
-                manageable && !isRunning && /* @__PURE__ */ jsx23(
+              /* @__PURE__ */ jsx25("td", { role: "cell", "data-label": "CPU", className: `px-2 py-1.5 whitespace-nowrap text-xs opacity-80 max-[899px]:px-0 max-[899px]:py-0 ${CARD_LABEL}`, "data-testid": `cpu-${s.id}`, children: !statsLoaded ? /* @__PURE__ */ jsx25("span", { title: MEASURING_HINT, children: "\u2026" }) : stats[s.id]?.cpu_percent != null ? `${stats[s.id].cpu_percent.toFixed(1)} %` : "\u2013" }),
+              /* @__PURE__ */ jsx25("td", { role: "cell", "data-label": "RAM", className: `px-2 py-1.5 whitespace-nowrap text-xs opacity-80 max-[899px]:px-0 max-[899px]:py-0 ${CARD_LABEL}`, "data-testid": `mem-${s.id}`, children: !statsLoaded ? /* @__PURE__ */ jsx25("span", { title: MEASURING_HINT, children: "\u2026" }) : stats[s.id] ? stats[s.id].mem_used != null ? formatBytes(stats[s.id].mem_used) : /* @__PURE__ */ jsx25("span", { title: MEM_UNKNOWN_HINT, children: "n. v." }) : "\u2013" }),
+              /* @__PURE__ */ jsx25("td", { role: "cell", className: "py-1.5 pl-2 max-[899px]:w-full max-[899px]:py-0 max-[899px]:pl-0", children: /* @__PURE__ */ jsxs24("div", { className: "flex flex-wrap gap-1.5", children: [
+                manageable && !isRunning && /* @__PURE__ */ jsx25(
                   "button",
                   {
                     type: "button",
@@ -12010,7 +12310,7 @@ function ContainerList({ tabs }) {
                     children: busy("start") ? "\u2026" : "Starten"
                   }
                 ),
-                manageable && REMOVABLE_STATES.has(s.state) && !s.is_self && !s.operate_only && /* @__PURE__ */ jsx23(
+                manageable && REMOVABLE_STATES.has(s.state) && !s.is_self && !s.operate_only && /* @__PURE__ */ jsx25(
                   "button",
                   {
                     type: "button",
@@ -12020,7 +12320,7 @@ function ContainerList({ tabs }) {
                     children: busy("remove") ? "\u2026" : "L\xF6schen"
                   }
                 ),
-                manageable && isRunning && /* @__PURE__ */ jsx23(
+                manageable && isRunning && /* @__PURE__ */ jsx25(
                   "button",
                   {
                     type: "button",
@@ -12030,7 +12330,7 @@ function ContainerList({ tabs }) {
                     children: busy("restart") ? "\u2026" : "Neustart"
                   }
                 ),
-                manageable && isRunning && /* @__PURE__ */ jsx23(
+                manageable && isRunning && /* @__PURE__ */ jsx25(
                   "button",
                   {
                     type: "button",
@@ -12041,7 +12341,7 @@ function ContainerList({ tabs }) {
                     children: busy("stop") ? "\u2026" : "Stoppen"
                   }
                 ),
-                manageable && /* @__PURE__ */ jsx23(
+                manageable && /* @__PURE__ */ jsx25(
                   "button",
                   {
                     type: "button",
@@ -12052,7 +12352,7 @@ function ContainerList({ tabs }) {
                   }
                 ),
                 manageable && isRunning && !s.is_self && !s.operate_only && s.host_id && s.container && deck().hasPermission("hosts.execute") && // Shell im Container über das Terminal des Kerns (scope/ref, siehe shell.py).
-                /* @__PURE__ */ jsx23(
+                /* @__PURE__ */ jsx25(
                   "a",
                   {
                     href: consoleHref(s.host_id, s.container),
@@ -12060,7 +12360,7 @@ function ContainerList({ tabs }) {
                     children: "Konsole"
                   }
                 ),
-                manageable && /* @__PURE__ */ jsx23(
+                manageable && /* @__PURE__ */ jsx25(
                   "button",
                   {
                     type: "button",
@@ -12070,27 +12370,27 @@ function ContainerList({ tabs }) {
                     children: "Logs"
                   }
                 ),
-                /* @__PURE__ */ jsx23(OpenLink, { url: s.url }),
-                manageable && s.host_id && s.container && deck().hasPermission("apps.write") && /* @__PURE__ */ jsx23(
+                /* @__PURE__ */ jsx25(OpenLink, { url: s.url }),
+                manageable && s.host_id && s.container && deck().hasPermission("apps.write") && /* @__PURE__ */ jsx25(
                   "button",
                   {
                     type: "button",
                     onClick: () => setUrlFor(urlFor === s.id ? null : s.id),
                     "aria-expanded": urlFor === s.id,
                     title: s.url_custom ? "Eigene Adresse \u2013 hier \xE4ndern oder die erkannte wieder nehmen." : "Adresse f\xFCr \u201E\xD6ffnen\u201C selbst festlegen.",
-                    className: `px-1 py-1 text-xs opacity-70 hover:opacity-100 hover:underline max-md:px-2 max-md:py-2`,
+                    className: `px-1 py-1 text-xs opacity-70 hover:opacity-100 hover:underline max-[899px]:px-2 max-[899px]:py-2`,
                     children: s.url_custom ? "Adresse (eigene)" : "Adresse"
                   }
                 )
               ] }) })
             ] }),
-            urlFor === s.id && s.host_id && s.container && /* @__PURE__ */ jsx23("tr", { role: "row", className: "max-md:block", children: /* @__PURE__ */ jsx23("td", { role: "cell", colSpan: 7, className: "bg-black/20 p-2 max-md:block", children: /* @__PURE__ */ jsx23(UrlPanel, { entry: s, onSaved: load, onClose: () => setUrlFor(null) }) }) }),
-            detailsFor === s.id && /* @__PURE__ */ jsx23("tr", { role: "row", className: "max-md:block", children: /* @__PURE__ */ jsx23("td", { role: "cell", colSpan: 7, className: "bg-black/20 p-2 max-md:block", children: /* @__PURE__ */ jsx23(DetailsPanel, { entry: s, onChanged: (text) => {
+            urlFor === s.id && s.host_id && s.container && /* @__PURE__ */ jsx25("tr", { role: "row", className: "max-[899px]:block", children: /* @__PURE__ */ jsx25("td", { role: "cell", colSpan: 7, className: "bg-black/20 p-2 max-[899px]:block", children: /* @__PURE__ */ jsx25(UrlPanel, { entry: s, onSaved: load, onClose: () => setUrlFor(null) }) }) }),
+            detailsFor === s.id && /* @__PURE__ */ jsx25("tr", { role: "row", className: "max-[899px]:block", children: /* @__PURE__ */ jsx25("td", { role: "cell", colSpan: 7, className: "bg-black/20 p-2 max-[899px]:block", children: /* @__PURE__ */ jsx25(DetailsPanel, { entry: s, onChanged: (text) => {
               setDetailsFor(null);
               setMessage(text);
               load();
             } }) }) }),
-            updateFor === s.id && s.host_id && s.container && /* @__PURE__ */ jsx23("tr", { role: "row", className: "max-md:block", children: /* @__PURE__ */ jsx23("td", { role: "cell", colSpan: 7, className: "bg-black/20 p-2 max-md:block", children: /* @__PURE__ */ jsx23(
+            updateFor === s.id && s.host_id && s.container && /* @__PURE__ */ jsx25("tr", { role: "row", className: "max-[899px]:block", children: /* @__PURE__ */ jsx25("td", { role: "cell", colSpan: 7, className: "bg-black/20 p-2 max-[899px]:block", children: /* @__PURE__ */ jsx25(
               UpdatePanel,
               {
                 hostId: s.host_id,
@@ -12101,10 +12401,10 @@ function ContainerList({ tabs }) {
                 onClose: () => setUpdateFor(null)
               }
             ) }) }),
-            logsOpen && /* @__PURE__ */ jsx23("tr", { role: "row", className: "max-md:block", children: /* @__PURE__ */ jsx23("td", { role: "cell", colSpan: 7, className: "bg-black/20 p-2 max-md:block", children: /* @__PURE__ */ jsx23(LogPanel, { entry: s, onClose: () => setLogsFor(null) }) }) })
+            logsOpen && /* @__PURE__ */ jsx25("tr", { role: "row", className: "max-[899px]:block", children: /* @__PURE__ */ jsx25("td", { role: "cell", colSpan: 7, className: "bg-black/20 p-2 max-[899px]:block", children: /* @__PURE__ */ jsx25(LogPanel, { entry: s, onClose: () => setLogsFor(null) }) }) })
           ] }, s.id);
         }) })
-      ] })
+      ] }) })
     ] }, host))
   ] });
 }

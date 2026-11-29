@@ -740,6 +740,8 @@ class DockerPortainerMoveExecutor:
                 if problem is None:
                     # Rollt Portainer den Stack inzwischen neu aus, gehört die gelesene Datei nicht mehr zu den Containern.
                     problem = await self._still_matching(host, stack, images)
+                if problem is None and (reason := await self._adopt(host, target)) is not None:
+                    problem = f"Nodvard Deck konnte das Umzugsziel nicht speichern ({reason}). Der Umzug wurde nicht gestartet."
             except BaseException:
                 await self._clean_up_after_abort(host, target, created, look=False, compose_may_run=False)
                 raise
@@ -776,7 +778,7 @@ class DockerPortainerMoveExecutor:
     async def _settle(
         self, host: Any, target: Stack, created: list[tuple[str, str]], started: float, before: int, cut: str | None, problem: str | None,
     ) -> ActionResult:
-        """Übernimmt den Stack, wenn Container aus dem neuen Ordner laufen; sonst räumt es den Ordner wieder weg."""
+        """Prüft den Umzug ins gespeicherte Ziel; sonst räumt es den Ordner wieder weg, soweit das sicher ist."""
         from . import after_check as ac  # spät: after_check braucht capabilities
 
         folder = target.working_dir
@@ -784,25 +786,24 @@ class DockerPortainerMoveExecutor:
         rows = await self._move.working_dirs(host, target.project)
         moved = rows is not None and any(d == folder for d, _ in rows)
         if cut is not None:
-            if moved:
-                await self._adopt(host, target)
             return ActionResult(success=False, duration_ms=duration_ms, error=(
                 f"{cut}; Compose kann auf dem Server noch weiterlaufen, und ein Teil der Container ist dann schon neu. Sieh in ein paar "
-                f"Minuten im Reiter Stacks nach: Läuft der Stack aus {folder}, ist er übernommen oder lässt sich dort übernehmen; sonst "
-                f"lösche den Ordner {folder} im Dateimanager und versuch es noch einmal. {KEEP_IN_PORTAINER}"
+                f"Minuten im Reiter Stacks nach: Läuft der Stack aus {folder}, ist er übernommen. Behebe den Grund, fahre ihn dort "
+                "herunter und wende ihn wieder an (die Volumes bleiben). Läuft er noch vollständig bei Portainer, hebe die Übernahme "
+                f"im Reiter Stacks auf, lösche den Ordner {folder} im Dateimanager und versuch es noch einmal. {KEEP_IN_PORTAINER}"
             ))
         if rows is None:
             # Ohne Blick auf die Container bleibt der Ordner: Laufen sie schon daraus, bräuchten sie ihn.
             failed = f"Neu ausrollen ist gescheitert: {_sentence(problem)} " if problem else ""
             return ActionResult(success=False, duration_ms=duration_ms, error=(
                 f"{failed}Ob die Container jetzt aus {folder} laufen, ließ sich danach nicht lesen. Sieh im Reiter Stacks nach: Läuft "
-                f"der Stack aus {folder}, übernimm ihn dort; sonst lösche den Ordner {folder} im Dateimanager und versuch es noch "
-                f"einmal. {KEEP_IN_PORTAINER}"
+                f"der Stack aus {folder}, ist er übernommen. Behebe den Grund, fahre ihn dort herunter und wende ihn wieder an "
+                "(die Volumes bleiben). Läuft er noch vollständig bei Portainer, hebe die Übernahme im Reiter Stacks auf, lösche den "
+                f"Ordner {folder} im Dateimanager und versuch es noch einmal. {KEEP_IN_PORTAINER}"
             ))
         if problem is not None or not moved:
             reason = f"Neu ausrollen ist gescheitert: {_sentence(problem)}" if problem else "Die Container laufen nicht aus dem neuen Ordner."
             if moved:
-                adopted = await self._adopt(host, target)
                 # `up` ohne Änderung an der Datei lässt Container aus dem alten Ordner stehen; erst Herunterfahren holt alle um.
                 if rest := sum(1 for d, _ in rows if d.startswith(PORTAINER_DIR)):
                     where = f"Ein Teil der Container kommt schon aus {folder}, {rest} noch aus dem Ordner bei Portainer"
@@ -810,8 +811,7 @@ class DockerPortainerMoveExecutor:
                            f"dann kommt alles aus {folder}.")
                 else:
                     where, fix = f"Die Container kommen schon aus {folder}", "Behebe den Grund und wende ihn im Reiter Stacks noch einmal an."
-                then = f"der Stack ist übernommen. {fix}" if adopted is None else (
-                    f"übernehmen ließ er sich nicht ({adopted}). Übernimm ihn im Reiter Stacks. {fix}")
+                then = f"der Stack ist übernommen. {fix}"
                 return ActionResult(success=False, duration_ms=duration_ms, error=f"{reason} {where}; {then} {KEEP_IN_PORTAINER}")
             left = await self._clean_up_now(host, target, created)
             running = sum(1 for d, state in rows if d.startswith(PORTAINER_DIR) and state == "running")
@@ -825,18 +825,12 @@ class DockerPortainerMoveExecutor:
             return ActionResult(success=False, duration_ms=duration_ms, error=(
                 f"{reason}{_leftover(left) if left else ' Den neuen Ordner hat Nodvard Deck wieder entfernt.'} {now}"
             ))
-        adopted = await self._adopt(host, target)
         after = await self._move.running(host, target.project)
         # `up` ohne `--profile` startet keine Dienste mit Profil; deren Container bleiben im Ordner bei Portainer.
         rest = sum(1 for d, _ in rows if d.startswith(PORTAINER_DIR))
         behind = (f" {rest} {'Container kommt' if rest == 1 else 'Container kommen'} noch aus dem Ordner bei Portainer, etwa für "
                   "Dienste mit einem Profil (profiles), die Nodvard Deck beim Ausrollen nicht startet. Brauchst du sie, starte sie im "
                   f"Terminal in {folder} mit docker compose --profile <Profil> up -d; sonst lösche sie im Reiter Container.") if rest else ""
-        if adopted is not None:
-            return ActionResult(success=False, duration_ms=duration_ms, error=(
-                f"Der Stack läuft jetzt aus {folder}, Nodvard Deck konnte sich ihn aber nicht merken ({adopted}). Übernimm ihn im "
-                f"Reiter Stacks.{behind} {KEEP_IN_PORTAINER}"
-            ))
         moved_text = f"Stack „{target.project}“ liegt jetzt in {folder} und ist übernommen."
         if isinstance(after, str):
             return ActionResult(success=False, exit_code=0, output=moved_text, duration_ms=duration_ms, error=(
@@ -891,13 +885,10 @@ class DockerPortainerMoveExecutor:
     async def _clean_up(
         self, host: Any, target: Stack, created: list[tuple[str, str]], *, look: bool, compose_may_run: bool,
     ) -> list[tuple[str, str]]:
-        """Entfernt, was der Umzug angelegt hat, und gibt zurück, was stehen blieb; laufen laut `look` schon Container aus dem neuen
-        Ordner, merkt sich Deck stattdessen den Stack, und solange Compose noch laufen kann, bleibt alles stehen."""
+        """Entfernt Ordner und gespeichertes Ziel nur, wenn keine Container daraus laufen und Compose nicht mehr laufen kann."""
         if look:
             rows = await self._move.working_dirs(host, target.project)
             if rows is not None and any(d == target.working_dir for d, _ in rows):
-                if (adopted := await self._adopt(host, target)) is not None:
-                    log.warning("docker_portainer_move_not_adopted project=%s folder=%s reason=%s", target.project, target.working_dir, adopted)
                 return []
             if rows is None:
                 return list(created)
@@ -905,7 +896,9 @@ class DockerPortainerMoveExecutor:
             return list(created)
         try:
             async with self._ctx.exec.sftp(host) as sftp:
-                return await _undo(sftp, created)
+                left = await _undo(sftp, created)
+            await self._adopted.remove(host.id, target.project)
+            return left
         except Exception as exc:  # noqa: BLE001 - was stehen bleibt, nennt die Meldung oder das Log
             if not _connection_error(exc):
                 log.warning("docker_portainer_move_clean_up_failed project=%s folder=%s", target.project, target.working_dir, exc_info=True)

@@ -42,7 +42,11 @@ def test_dockerfile_runtime_rules():
     assert users == ["0:0"]
     entrypoint = (ROOT / "deploy/entrypoint.sh").read_text(encoding="utf-8")
     switch = 'exec setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs "$0" "$@"'
-    assert entrypoint.index(switch) < entrypoint.index("\npython -m nodvard_deck.boot")
+    start = (ROOT / "deploy/start.sh").read_text(encoding="utf-8")
+    data = 'data="${NODVARD_DECK_DATA_DIR:-/app/data}"'
+    handover = '\nexec /usr/local/bin/nodvard-deck-start "$data" "$@"'
+    assert entrypoint.index(switch) < entrypoint.index(data) < entrypoint.index(handover)
+    assert "\npython -m nodvard_deck.boot" in start and "COPY --chmod=755 deploy/start.sh /usr/local/bin/nodvard-deck-start" in runtime
     assert 'uid="$(id -u lattice 2>/dev/null || echo 1000)"' in entrypoint
     assert 'gid="$(id -g lattice 2>/dev/null || echo 1000)"' in entrypoint
     assert "--uid 1000 --gid lattice" in runtime and "--gid 1000 lattice" in runtime

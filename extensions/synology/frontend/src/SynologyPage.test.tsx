@@ -968,5 +968,5 @@ it("390 px: Pools, Volumes, Platten und Sicherungen sind Karten", async () => {
     ["volumes", ["Status", "Belegung"]],
     ["disks", ["Modell", "Status", "Temperatur", "SMART"]],
     ["backups", ["Ergebnis", "Letzter Lauf", "Nächster Lauf"]],
-  ] as const) await cardTable(screen.getByTestId(id), [...labels]);
+  ] as const) await cardTable(screen.getByTestId(id), [...labels], "min-[900px]");
 }, 30000);

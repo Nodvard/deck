@@ -81,6 +81,30 @@ def test_parse_fail2ban_ports_and_files():
     assert snap.files["/usr/bin/sudo"].binary and snap.files["/usr/bin/sudo"].verify == "pkg-ok"
 
 
+@pytest.mark.parametrize("address", ["0.0.0.0%lo", "[::%lo]", "[::1%lo]"])
+def test_ports_bound_to_loopback_device_are_local(address):
+    line = PORTS.splitlines()[0].replace("0.0.0.0:22", f"{address}:22")
+    port, = ix.parse_ports([line])
+    assert not port.public
+    assert port.address == address
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_public_binding_wins_over_loopback_device(reverse):
+    line = PORTS.splitlines()[0]
+    lines = [line, line.replace("0.0.0.0:22", "0.0.0.0%lo:22")]
+    port, = ix.parse_ports(lines[::-1] if reverse else lines)
+    assert port.public
+    assert port.address == "0.0.0.0"
+
+
+@pytest.mark.parametrize("address", ["0.0.0.0%eth0", "[::%eth0]", "0.0.0.0%lo0", "0.0.0.0%lo:1"])
+def test_other_device_bindings_stay_public(address):
+    line = PORTS.splitlines()[0].replace("0.0.0.0:22", f"{address}:22")
+    port, = ix.parse_ports([line])
+    assert port.public
+
+
 def test_diff_files_rates_changes():
     accepted = {
         "/etc/passwd": {"sha256": SHA_A, "mode": "644", "owner": "root"},

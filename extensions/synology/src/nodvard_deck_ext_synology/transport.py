@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 import httpx
-from nodvard_sdk.errors import CertificateMismatch, NodvardError
+from nodvard_sdk.errors import CertificateMismatch, NodvardError, TargetAddressBlocked
 
 SERVICE = "Synology DSM"
 
@@ -282,6 +282,9 @@ def _classify(exc: BaseException, url: str) -> DsmError:
     if certificate_changed(exc):
         return DsmError(certificate_changed_text())
     if isinstance(exc, NodvardError):
+        if isinstance(exc, TargetAddressBlocked):
+            # Gesperrte Zieladresse: Der Satz des Kerns nennt den Rat und höchstens den Rechnernamen.
+            return DsmError(f"{SERVICE}: {_short(str(exc))}")
         # z. B. PermissionDenied von ctx.http (Ziel oder TLS-Ausnahme nicht erlaubt): fester Text des Kerns.
         return DsmError(f"{SERVICE}: Verbindung vom Dashboard nicht erlaubt ({_short(str(exc))}).")
     if isinstance(exc, (httpx.TimeoutException, TimeoutError)):

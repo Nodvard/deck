@@ -14,7 +14,7 @@ editions    = ["dock"]                 # fest eingebaut in Nodvard Dock
 entrypoint  = "nodvard_deck_ext_docker:Extension"
 frontend    = "frontend/dist/index.js"
 # Hilfsskript für Server im Modus „Nur bedienen“ (inline, Regeln in nodvard_sdk.RootHelperSpec).
-root_helper = { file = "root-helper/docker-root.sh", version = 2, calls_any_version = true, sudo_fallback = false }
+root_helper = { file = "root-helper/docker-root.sh", version = 3, calls_any_version = true, sudo_fallback = false }
 
 permissions = [
   "hosts.read",

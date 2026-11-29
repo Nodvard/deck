@@ -26,6 +26,12 @@ Adressen mit 404, damit eine Installation nicht jedem Besucher alle Endpunkte sa
 | Korrelation | `X-Request-Id` rein, in Antwort und Audit-Log wieder raus |
 | Teilantworten | `?fields=` wird **nicht** unterstützt — Mobilfunk-Sparsamkeit läuft über schmale, zweckgebundene Endpunkte |
 
+`GET /notifications` liefert aus Kompatibilitätsgründen weiterhin eine Liste und unterstützt `limit` und `offset`.
+Zum stabilen Nachladen können Clients stattdessen `before_ts` und `before_id` aus der letzten geladenen Meldung
+gemeinsam angeben (ohne `offset`). Die Sortierung ist nach Zeitstempel und ID absteigend; der Cursor funktioniert
+auch dann weiter, wenn die letzte Meldung inzwischen gelöscht wurde. `X-Total-Count` zählt alle sichtbaren Treffer
+des Lesestatus-Filters, `X-Has-More` zeigt weitere Treffer hinter der aktuellen Seite an.
+
 Lehnt die Eingabeprüfung eine Anfrage ab (`422`), nennt die Antwort je Feld nur `type`, `loc` und `msg`, nie die
 Eingabe selbst. `msg` ist auch bei den häufigen Standardprüfungen ein deutscher Satz (Pflichtangabe fehlt, zu kurz
 oder zu lang, Zahl zu klein oder zu groß, falscher Typ bei Zahlen, Text oder ja/nein, Wert nicht erlaubt, kein
@@ -546,9 +552,9 @@ Der Kern-Job `secret-expiry-reminder` („Erinnerung an ablaufende Zugänge“, 
 meldet sich zu jedem Eintrag mit `expires_at` höchstens dreimal: 14 Tage vorher (`info`), 3 Tage vorher (`warning`)
 und nach dem Ablauf (`warning`, steht damit auch auf der Startseite). Gezählt werden Kalendertage in der eingestellten
 Zone. Verpasste Stufen holt der Job nicht nach: Wer das Datum erst 2 Tage vorher einträgt, bekommt nur die
-3-Tage-Meldung. Ändert sich `expires_at`, beginnt die Zählung neu. Die Meldung nennt Bezeichnung und Datum, nie den
-Wert, und sagt, wem der Zugang gehört (Modul oder Server). `payload.path` zeigt auf `/settings/extensions/{id}` bzw.
-`/settings/hosts/{id}`, `tags` sind `key` und ab 3 Tagen vorher zusätzlich `warning`. Was schon verschickt ist, steht
+3-Tage-Meldung. Ändert sich `expires_at`, beginnt die Zählung neu. Die Meldung nennt nur Bezeichnung und Datum, weder
+Beschreibung noch Wert noch wem der Zugang gehört, weil Meldungen auch Konten ohne `secrets.read` lesen.
+`payload.path` zeigt auf die Tresor-Seite `/settings/vault`, `tags` sind `key` und ab 3 Tagen vorher zusätzlich `warning`. Was schon verschickt ist, steht
 in `secrets.metadata.expiry_notice` (siehe docs/03-DATA-MODEL.md). Eine Pause über „Automatik“ hält wie bei den
 anderen festen Kern-Jobs nur bis zum nächsten Start.
 
@@ -755,7 +761,9 @@ Protokoll):
   `skipped` | `confirm`, in dieser Reihenfolge (nach einem Fehler in den ersten drei hört die Prüfung auf): `reachable`
   (TCP + SSH-Banner), `host_key`, `login`, `root` (`sudo -n true`; nur `warn`, weil „ohne root“ erlaubt ist), je Meldung einer
   Erweiterung mit `check_command` `req:<ext_id>:<id>` (Ausgang 0 → `ok`, 127 → `skipped`, sonst `warn` mit dem
-  `fail_hint`, `{user}` ersetzt), `os`. Windows-Server: `root`, `os` und `req:*` werden übersprungen. `host_key`:
+  `fail_hint`, `{user}` ersetzt), `os`. Für jedes Hilfsskript nennt ein Punkt `helper:<ext_id>` außerdem, ob seine eigene
+  sudo-Regel den Inhalt mit einer Prüfsumme bindet oder ohne Prüfsummenbindung gilt. Windows-Server: `root`, `os` und
+  `req:*` werden übersprungen. `host_key`:
   `{status: known|new|changed, key_type, fingerprint, expected}`.
   **Ohne bestätigten Server-Schlüssel gehen keine Anmeldedaten an den Server:** ist der Schlüssel neu, meldet die
   Prüfung `host_key` als `confirm` (mit Fingerabdruck) und hört auf – schon der Schlüsseltausch bricht ab, bevor
@@ -923,7 +931,7 @@ zusätzlich `totp_code`, den aktuellen sechsstelligen Code aus der App (Wiederhe
 
 | Methode, Pfad | Recht | Zweck |
 |---|---|---|
-| `GET /system/info` | `system.read` | `version`, `build` (genaue Version des Release-Images bzw. `NODVARD_DECK_BUILD`, sonst `null`), `image` (Herkunft ohne Tag, aus der Datei `/app/image-info.json` im Image bzw. `NODVARD_DECK_IMAGE`; `null` bei einem selbst gebauten Image), `timezone`, `data_dir`, `data_free_bytes`, `database` (`sqlite`/`postgresql`), `updater_available` (ein Update-Helfer ist eingerichtet und antwortet; dieselbe Quelle wie `present` in `GET /system/updates/helper`), `pre_update_copies[]` (die neuesten, höchstens drei **Kopien der Datenbank von vor einer Migration**, neueste zuerst: `name`, `created_at`, `from_version`, `to_version`, `size`; ohne Pfade; leer, solange es noch keine gibt) |
+| `GET /system/info` | `system.read` | `version`, `build` (genaue Version des Release-Images bzw. `NODVARD_DECK_BUILD`, sonst `null`), `image` (Herkunft ohne Tag, aus der Datei `/app/image-info.json` im Image bzw. `NODVARD_DECK_IMAGE`; `null` bei einem selbst gebauten Image), `install_kind` (`image` für Docker, `native` für eine Installation ohne Docker; aus `kind` in der Datei zur Herkunft bzw. `NODVARD_DECK_INSTALL_KIND`, ohne Angabe `image`), `timezone`, `data_dir`, `data_free_bytes`, `database` (`sqlite`/`postgresql`), `updater_available` (ein Update-Helfer ist eingerichtet und antwortet; dieselbe Quelle wie `present` in `GET /system/updates/helper`), `pre_update_copies[]` (die neuesten, höchstens drei **Kopien der Datenbank von vor einer Migration**, neueste zuerst: `name`, `created_at`, `from_version`, `to_version`, `size`; ohne Pfade; leer, solange es noch keine gibt) |
 | `GET /system/updates` | `system.read` | Stand von „Nach Updates suchen“, **ohne** Anfrage ins Netz (aus `<Datenordner>/update_check.json`): `current` (laufende Version: beim offiziellen Image dessen genaue Version aus `/app/image-info.json`, auch eine Vorabversion wie `0.6.0-rc1`; sonst `version`), `latest` (neueste Version im Kanal laut letzter gelungener Prüfung; `null`, wenn noch nie geprüft oder geprüft, aber keine passende Version gefunden; dann ist `checked_at` gesetzt), `latest_digest` (sha256 des Manifests, wenn bekannt), `available` (`latest` neuer als `current`, Semver), `auto_security` (Einstellung `system.update_check.auto_security`), `kinds` (Arten der Änderungen aller Versionen nach `current` bis `latest`, Teilmenge von `sicherheit`, `behoben`, `verbessert`, `neu`, `dokumentation` in dieser Reihenfolge; für ältere Deck-Versionen wird `dokumentation` bei der Veröffentlichung als `verbessert` in die Image-Annotation geschrieben; leer ohne Update), `kinds_complete` (`false`, wenn für mindestens eine dieser Versionen die Arten unbekannt sind: ältere Images ohne Annotation, Abruf gescheitert, mehr als 10 Versionen, oder seit der Suche läuft eine andere Version; `kinds` sagt dann nicht, dass nichts Wichtiges dabei ist), `channel` (`stable`/`beta`), `enabled` (tägliche Prüfung an), `checked_at` (letzte gelungene Prüfung), `attempted_at` (letzter Versuch), `source` (`cache`; `offline`, wenn der letzte Versuch scheiterte), `error` (dann „Konnte nicht prüfen (offline?).“; `latest`, `checked_at`, `attempted_at` und `error` gelten nur für den eingestellten Kanal), `official_image` (das Image stammt laut `image` genau aus `ghcr.io/nodvard/deck`), `image`, `official_image_name`, `helper` (wie `updater_available` in `GET /system/info`), `release_notes_url` (`https://github.com/nodvard/deck/blob/v<latest>/CHANGELOG.md`), `approved` (zu `latest` und `latest_digest` liegt eine Freigabe in gültiger Form am Release, nur dann gibt es das Update per Knopf; die Signatur prüft der Update-Helfer), `approved_key` (Kennung des Schlüssels, den sie nennt) |
 | `POST /system/updates/check` | `system.read` | Jetzt nachsehen; Antwort wie `GET`, mit `source: live`. Scheitert die Abfrage (offline, `401`/`429`/`5xx` der Registry, kaputtes JSON, Zeitlimit), kommt **kein** Fehlercode, sondern der letzte Stand mit `source: offline` und `error`. Höchstens **einmal pro Minute** für alle zusammen, sonst `429` „Gerade erst nachgesehen …“ mit `Retry-After` |
 | `GET /system/updates/helper` | `system.read` | Zustand des Update-Helfers, ohne Anfrage ins Netz (siehe „Update-Helfer“ unten): `present` (eingerichtet und antwortet, Herzschlag höchstens 90 s alt), `reason` (warum nicht: `missing` nicht eingerichtet, `stale` antwortet nicht, `unsafe` Kanal nicht sicher, `proto` andere Protokollversion, `invalid` unlesbarer Status; sonst `null`), `ready` (könnte jetzt ein Update einspielen), `ready_reason` (fester Bezeichner des Helfers: warum er nicht bereit ist, oder ein Hinweis wie `channel_cluttered`; `finishing`: der letzte Vorgang ist entschieden, der Helfer räumt nur noch auf, `ready` ist dann `false` und `busy` `null`), `state` (`idle`/`busy`/`unsafe`/`error`), `helper_version`, `heartbeat_at`, `target` (`current_version`, `floating_tag` = `latest` oder `X.Y`, `null` bei fester Version; `pinned`: die Version steht fest in der Compose-Datei, `X.Y.Z` oder Digest), `busy` (`id`, `action` `update`/`rollback`, `step`, `since`), `previous` (Rückweg: `version`, `until`; nur solange er gilt; dazu `data_revert`: `true` = die laufende Version hat beim Start die Datenbank umgebaut, beim Rückweg geht alles seit `data_since` verloren und `accept_data_loss` ist Pflicht, `false` = die Daten bleiben, `null` = unklar, der Rückweg wird dann mit `data_unclear` abgelehnt – dieselbe Entscheidung wie bei `POST /system/updates/rollback`; `data_since`: Unix-Zeit des Umbaus, nur bei `data_revert: true`), `last_result` (`id`, `action`, `from`, `to`, `outcome`, `code`, `finished_at`), `pending` (eigene Anforderung ohne Ergebnis, höchstens 30 Minuten alt: `id`, `action`, `to`, `at`), `request_options` (was der Helfer in einer Anforderung zusätzlich annimmt; `["digest"]`: ein Update geht nur mit `latest_digest` aus `GET /system/updates`, ohne ihn zeigt die Oberfläche keinen Knopf, sondern bittet, erneut nach Updates zu suchen), `request_versions` (Versionen der Anforderung, die der Helfer versteht; mit `2` prüft er die Freigabe samt Signatur, sonst zeigt die Oberfläche den Hinweis, den Helfer zu erneuern). Zeiten als Unix-Zeit in Sekunden, Gründe und Codes nur feste Bezeichner, nie Freitext. Ist `present` `false`, ist `ready` `false`, `request_options` und `request_versions` leer und alle übrigen Felder außer `reason` sind `null`; nur `last_result` (bei `stale`) und `pending` können trotzdem gesetzt sein. Hält nebenbei neue Ergebnisse des Helfers im Protokoll fest |
@@ -1003,7 +1011,7 @@ zusätzlich `totp_code`, den aktuellen sechsstelligen Code aus der App (Wiederhe
   `/app/image-info.json` (Build-Argumente `IMAGE`, `VERSION` und `EDITION` in `release.yml`/`deploy/Dockerfile`,
   `nodvard_deck.image_info`; keine Umgebungsvariable, die beim Neuanlegen eines Containers mitwandern könnte; `NODVARD_DECK_EDITION`
   geht der Datei vor, ohne Angabe gilt Nodvard Deck). Daran erkennt die Oberfläche ein selbst gebautes Image. Vorrang für `image` und `build`
-  in `GET /system/info`: nicht leere Variable `NODVARD_DECK_IMAGE`/`NODVARD_DECK_BUILD` (alt `LATTICE_*`), dann die Datei, sonst `null`.
+  in `GET /system/info`: nicht leere Variable `NODVARD_DECK_IMAGE`/`NODVARD_DECK_BUILD`, dann die Datei, sonst `null`.
   `current` der Update-Suche (und `from_version`/`to_version` der Kopien vor Updates) nimmt beim offiziellen Image dagegen zuerst die
   Version aus der Datei, dann `build` (jeweils nur, wenn es eine Version ist), sonst `version`: eine veraltete Variable verfälscht den
   Vergleich nicht.
@@ -1109,7 +1117,7 @@ wird beim Start, **vor** der Migration. Der Zwischenstand liegt unter `<Datenord
   (die legt Nodvard Deck nie an), `integrity_check`, und `alembic_version` darf nur Revisionen enthalten, die dieses Image
   kennt (sonst `422` „aus einer neueren Version“ bzw. „Erweiterung … fehlt“). Die Angaben des Manifests zu den Köpfen müssen
   mit der Datenbank übereinstimmen. Ältere bekannte Stände sind in Ordnung (die Migration folgt beim Start).
-- **Einspielen beim Start** (`python -m nodvard_deck.boot`, von `entrypoint.sh` statt `nodvard_deck.migrate`): Zwischenstand erneut prüfen (sha256
+- **Einspielen beim Start** (`python -m nodvard_deck.boot`, von `start.sh` statt `nodvard_deck.migrate`): Zwischenstand erneut prüfen (sha256
   aller Dateien, Datenbank gegen die Revisionen **dieses** Images), den aktuellen Stand nach `restore/replaced-<Zeit>/` **verschieben**
   (`rename`, auch `-wal`/`-shm`/`-journal`), den neuen an seinen Platz, bei `sign_out_all` alle Refresh-Tokens löschen,
   `setup_code.txt` löschen, wenn es Konten gibt. Ein Journal (`restore/journal.json`) macht jeden Fehler **und** jeden Absturz mitten
@@ -1135,7 +1143,7 @@ Zustand in `<Datenordner>/.boot/`, Kopien in `<Datenordner>/backups/vor-update/`
 - **Kopie vor jeder Migration** (nur SQLite): Datenbank online kopieren (`sqlite3.backup`, danach `integrity_check`) nach
   `backups/vor-update/<Zeit>_<von>_<nach>.db` (+ `.json`), vorher mindestens das **1,2-fache** der Datenbank samt WAL frei, es bleiben **drei**.
   **Ohne Kopie keine Migration** (`no_space`, `no_copy`). Notausgang `NODVARD_DECK_SKIP_PRE_MIGRATE_BACKUP=1`
-  (der alte Name `LATTICE_SKIP_PRE_MIGRATE_BACKUP` gilt bis zum Ausbau für 1.0, siehe [Inventur](ALTE-NAMEN.md)).
+  (der alte Name `LATTICE_SKIP_PRE_MIGRATE_BACKUP` wirkt nicht mehr).
   Scheitert die Migration, geht die Datenbank auf die Kopie zurück (die Kopie wird dabei umbenannt, nicht kopiert); `state.json` hält
   `last_migration` vorher als `running` fest, ein Absturz mitten drin wird beim nächsten Start genauso behandelt. Den halben Stand verwirft der Rückweg im
   selben Start; nach einem Absturz legt er ihn nach `restore/replaced-…` (außer die Datenbank liegt auf einem anderen Laufwerk und im Datenordner fehlt der Platz).
@@ -1147,7 +1155,7 @@ Zustand in `<Datenordner>/.boot/`, Kopien in `<Datenordner>/backups/vor-update/`
   Migration von Ständen ausging, die dieses Image kennt, und genau den jetzigen Stand erzeugt hat, (2) die Kopie existiert, heil ist und diese Stände
   hat und (3) die neue Version nie erfolgreich gestartet ist (`started_ok=false`). Oder eine ausdrückliche Vormerkung (`.boot/rollback.json`, 24 Stunden gültig,
   von der Notseite oder von `POST /system/updates/rollback`) liegt vor: dann auch nach einem guten Start; die neueren Daten bleiben unter `restore/replaced-…` (30 Tage). Sonst: Notseite.
-- **Fehler führen zur Notseite**, nie zu einer Neustart-Schleife: `boot` gibt 1 zurück, `deploy/entrypoint.sh` startet `python -m nodvard_deck.rescue`; fällt die aus, wartet
+- **Fehler führen zur Notseite**, nie zu einer Neustart-Schleife: `boot` gibt 1 zurück, `deploy/start.sh` (vom Image über `entrypoint.sh` aufgerufen) startet `python -m nodvard_deck.rescue`; fällt die aus, wartet
   der Container (`exec sleep`). Das gilt auch für einen unlesbaren Journal-Eintrag oder einen gescheiterten Rückweg einer Wiederherstellung (`rollback_failed`).
 
 **Die Notseite** (`backend/src/nodvard_deck/rescue.py`, **nur Standardbibliothek**, ein Test prüft das über den Syntaxbaum und startet sie ohne installierte Pakete) antwortet
@@ -1480,10 +1488,12 @@ Die Detailantwort ergänzt `hosts` und `certificates_note`. Jeder Server trägt 
 
 | Feld | Inhalt |
 |---|---|
-| `updates` | `null` ohne Stand, sonst `open`, `security` (Zahl oder `null`), `checked_at`, `error` (Text oder `null`) |
+| `updates` | `null` ohne Stand, sonst `open`, `security` (Zahl oder `null`), `checked_at`, `error` (Text oder `null`), `reboot_required` (`true`: Neustart nötig, `false`: kein Neustart nötig, `null`: unbekannt, etwa bei nicht unterstütztem Paketmanager oder in älteren Berichten) |
 | `scan` | `null` ohne Scan, sonst `status`, `infected`, `files_scanned`, `started_at`, `finished_at`; Dateizahl und Ende können `null` sein |
 | `fail2ban` | `null` ohne Stand, sonst `status`, `banned` (Zahl oder `null`), `checked_at`, `error` (Text oder `null`); zuletzt gespeicherte aktuelle Sperren, keine Wochensumme |
 | `lynis` | `null` ohne erfolgreichen Wert, sonst `hardening_index` und `created_at` des letzten erfolgreichen Audits |
+| `ssh` | `null` ohne gespeicherten Stand oder wenn im alten Bericht nicht erfasst, sonst `findings`, `checked_at`, `error` (Text oder `null`); `findings` ist `null` bei unbekanntem SSH-Zustand, `[]` ohne Auffälligkeiten oder eine Liste mit `key`, `value`, `severity`, `text`, `advice` |
+| `events` | `null`, wenn im alten Bericht nicht erfasst, sonst eine Liste der Sicherheitsereignisse im Berichtszeitraum mit `id`, `kind`, `severity`, `title`, `acknowledged`, `created_at`; `[]` ohne Ereignisse, `acknowledged` hält den Bestätigungsstand bei Berichtserstellung fest |
 | `findings` | `new` und `resolved`, jeweils Listen mit `id`, `path`, `signature`, `status` |
 | `certificates` | immer `null` (veraltet) |
 | `expiring_certificates`, `certificates_checked_at` | `null` ohne Außenprüfung, sonst die Zertifikate der letzten Außenprüfung, die in 30 Tagen ablaufen oder abgelaufen sind (`hostname`, `port`, `expires_at`, `days_remaining` ab Berichtszeit) und der Zeitpunkt dieser Prüfung (`certificates_checked_at`); `certificates_note` nennt die Quelle |
@@ -2072,7 +2082,8 @@ darf, sonst leer. Eingetragen wird nie etwas von selbst.
 Ebenfalls additiv: `legacy_env` (`[{old, new, new_set}]`) – alte Umgebungsvariablen (`LATTICE_<NAME>`), mit denen
 Nodvard Deck gestartet wurde, und ihr neuer Name (`NODVARD_DECK_<NAME>`), nach dem alten Namen sortiert. `new_set`: Der
 neue Name ist ebenfalls gesetzt und gewinnt, der alte kann einfach weg. Nur die Namen, nie die Werte. Die alten Namen
-gelten in dieser Version noch, ab 1.0 nicht mehr. Nur für den Inhaber gefüllt, sonst leer.
+werden nicht mehr gelesen; einer mit Datenbezug ohne neuen Namen lässt Deck gar nicht erst starten (Notseite, Grund
+`old_env_names`), taucht hier also nie auf. Nur für den Inhaber gefüllt, sonst leer.
 
 ### Beispieldaten
 
@@ -2133,6 +2144,11 @@ optionale Attribut `host_id` ([02 §3](02-EXTENSION-API.md#3-capabilities--der-k
 Text zählt, alles andere ergibt `null`. Der Dateimanager fragt damit `GET /hosts` ab (nur, wenn mindestens eine Quelle
 einen Server hat) und zeigt bei diesen Quellen Status und Betriebssystem des Servers. Ohne Leserecht auf Server (`hosts.read`)
 fehlen nur diese Angaben, die Quellen bleiben.
+
+Dazu kommt `host_paths` (nur additiv): `true`, wenn die Pfade der Quelle die des Servers selbst sind. Das gilt für jede
+Quelle mit `host_id`, außer sie setzt das optionale Attribut `host_paths = False` (etwa die Bot-Ordner des Moduls
+Gameserver, deren Pfade wie `/eins/code` nur dort gelten). Nur in Quellen mit `host_paths` öffnet der Dateimanager
+wichtige Orte und Links von der Server-Seite (`?host=`), und nur sie zählen bei `/files/places` als Dateiquelle des Servers.
 
 Meinen Quelle und Ziel dieselbe Datei, antwortet `/files/transfer` mit `409` („Quelle und Ziel sind dieselbe
 Datei.“) und startet keinen Lauf. In derselben Quelle zählt der gleiche Pfad, bei einer Quelle mit
@@ -2271,7 +2287,7 @@ Wer was bekommt:
   Präfixe, etwa `system.*` oder Ereignisse von Modulen, gehen nicht über WebSocket; Handler im Prozess bekommen sie
   weiter.
 - `ext.{ext_id}.*` geht an Konten, die alle Rechte mindestens einer Kachel dieses Moduls haben, deren
-  `refresh.ws_channel` der Kanal ist (heutige oder alte Kennung). Ohne solche Kachel nur an Konten mit `*`.
+  `refresh.ws_channel` der Kanal ist. Ohne solche Kachel nur an Konten mit `*`.
 - `notifications`: Kontomeldungen (`notification_type` beginnt mit `account.`) gehen nur an das Konto aus `account_id`
   und an Leser, die andere Konten sehen dürfen (`users.read` oder ein `actions.approve`-Recht), wie in der Liste.
 
@@ -2486,7 +2502,9 @@ eigener Kopf in der Antwort), sondern dieselben Routen unter einer zweiten Adres
 - Neue optionale Felder: `ExtensionOut.legacy_ids`, `PageOut.legacy_ext_ids`, `WidgetOut.legacy_ext_ids` (jeweils `[]`
   ohne Umbenennung), `ActionOut.action_label` (Name der angemeldeten Aktionsart, sonst `null`) und `ActionOut.ext_name`
   (Name der installierten Erweiterung, auch bei alter Kennung, sonst `null`).
-- `GET /extensions` listet jede Erweiterung einmal unter ihrer neuen Kennung; verwaiste Zwillinge fehlen.
+- `GET /extensions` listet jede Erweiterung einmal unter ihrer neuen Kennung; verwaiste Zwillinge fehlen, ebenso der
+  ausgeschaltete Rest eines mitgelieferten Moduls, das das Image nicht mehr enthält (nicht, wenn es abgelehnt wurde oder
+  eine Übernahme wartet).
   `GET /jobs?ext_id=` filtert nach der Speicher-Kennung (bei Nodvard Shield auf bestehenden Installationen
   `nexus-soc`), `GET /capabilities` nennt nur die neue Kennung.
 
@@ -2509,7 +2527,7 @@ weiter beantwortet (solange `npm` an ist): `GET /api/v1/ext/network/npm`, `GET /
 „Netzwerk“ selbst ist nur noch ein Wegweiser ohne eigene Adressen.
 
 **Nodvard Shield** nutzt seit 0.7 die Kennung `shield`. Die alten Kompatibilitätsadressen sind veraltet:
-`/api/v1/ext/nexus-soc/**` (alle Routen der Erweiterung, heute 34 Pfade, jeder auch unter `/api/v1/ext/shield/…`)
+`/api/v1/ext/nexus-soc/**` (alle Routen der Erweiterung, heute 50 Pfade, jeder auch unter `/api/v1/ext/shield/…`)
 und `/api/v1/extensions/nexus-soc/**`.
 Beide antworten wie die neuen. Neue Einträge im Protokoll heißen `shield.*`, ältere `nexus_soc.*` bleiben stehen; ein
 Filter `GET /audit?action=shield.…` findet die älteren nicht. Die Aktionsarten bleiben `nexus_soc.*`
@@ -2542,8 +2560,8 @@ Die folgenden Routen bleiben für externe Clients und als SDK-Beispiele erhalten
 stehen auch an den Handlern beziehungsweise den Alias-Angaben der Erweiterungen.
 
 Die Alias-Zeilen umfassen sämtliche Methode-Pfad-Paare unter dem jeweiligen Präfix.
-Der aktuelle Schnappschuss `backend/tests/contract/api_v1.json` enthält dort 61 Docker-, 51 Shield- und
-9 Netzwerk-Routen. Zusammen mit den elf Einzelrouten sind das 132 Vertragsrouten. Der Suchbericht
+Der aktuelle Schnappschuss `backend/tests/contract/api_v1.json` enthält dort 62 Docker-, 56 Shield- und
+9 Netzwerk-Routen. Zusammen mit den elf Einzelrouten sind das 138 Vertragsrouten. Der Suchbericht
 vom 2. November 2026 zählte noch 112. Externe Nutzung lässt sich aus den lokalen Aufrufern nicht ableiten.
 
 **Entfernt:** keine. Die bereits veralteten Adressen bleiben in 1.x erhalten und können frühestens

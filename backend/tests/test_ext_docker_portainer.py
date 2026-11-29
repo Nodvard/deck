@@ -511,14 +511,128 @@ async def test_a_half_done_roll_out_is_adopted_and_says_so(env):
 
 
 @pytest.mark.asyncio
-async def test_a_half_done_roll_out_says_how_to_finish(env):
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("fault", [None, "state-lost", "state-exit", "store"])
+async def test_a_half_done_roll_out_can_finish_from_the_saved_folder(env, monkeypatch, reverse, fault):
+    from nodvard_sdk.actions import ActionRequest
+    from nodvard_sdk.types import Actor
+
     e = env()
+    e.stored["docker-compose.yml"] = COMPOSE.replace("volumes:\n  daten:\n", "  db:\n    image: redis:7\nvolumes:\n  daten:\n")
+    e.fake.config = result(json.dumps({"services": {"app": {"image": IMAGE}, "db": {"image": "redis:7"}}}))
+    old_db = _portainer_row(id="b" * 64, name="kuma-db-1", service="db", ref="redis:7")
+    e.fake.rows.append(old_db)
     plan = await e.move.plan(e.host, "kuma")
     e.fake.verb = result(stderr="Error response from daemon: port is already allocated\n", code=1)
-    e.move.working_dirs = lambda *_a: _async([(FOLDER, "running"), ("/data/compose/7", "running")])
+    original = e.fake.run_argv
+
+    async def partial_move(host, argv, **kwargs):
+        if e.m.move.WORKING_DIRS_FORMAT in argv and fault in ("state-lost", "state-exit"):
+            if fault == "state-lost":
+                raise OSError("Kanal zu")
+            return result(stderr="Docker ist nicht erreichbar", code=1)
+        answer = await original(host, argv, **kwargs)
+        if "--force-recreate" in argv:
+            e.fake.rows.append(old_db)
+            if reverse:
+                e.fake.rows.reverse()
+            if fault == "store":
+                def full_disk(data):
+                    raise OSError("Platte voll")
+
+                monkeypatch.setattr(e.store, "_write", full_disk)
+        elif argv[-1:] == ["down"]:
+            e.fake.rows = []
+        elif argv[-2:] == ["up", "-d"]:
+            e.fake.rows = [
+                _portainer_row(working_dir=FOLDER, config_files=f"{FOLDER}/compose.yaml"),
+                {**old_db, "working_dir": FOLDER, "config_files": f"{FOLDER}/compose.yaml"},
+            ]
+        return answer
+
+    e.fake.run_argv = partial_move
     done = await e.executor.execute(_request(plan))
-    assert (f"Ein Teil der Container kommt schon aus {FOLDER}, 1 noch aus dem Ordner bei Portainer; der Stack ist übernommen. Behebe den "
-            "Grund, fahre ihn dann im Reiter Stacks herunter und wende ihn wieder an (die Volumes bleiben)") in done.error
+    assert not done.success
+    if fault in ("state-lost", "state-exit"):
+        assert "ließ sich danach nicht lesen" in done.error
+    else:
+        assert (f"Ein Teil der Container kommt schon aus {FOLDER}, 1 noch aus dem Ordner bei Portainer; der Stack ist übernommen. Behebe den "
+                "Grund, fahre ihn dann im Reiter Stacks herunter und wende ihn wieder an (die Volumes bleiben)") in done.error
+    saved = e.m.adopt.AdoptedStacks(e.store._path.parent).for_host("h1")["kuma"]
+    assert (saved.working_dir, saved.config_files) == (FOLDER, (f"{FOLDER}/compose.yaml",))
+    overview = await e.move.stacks.overview(e.host)
+    stack, = overview["stacks"]
+    assert stack["adopted"] is True and stack["adoption_note"] is None
+    assert (stack["source"], stack["working_dir"], stack["config_files"], stack["total"]) == (
+        "compose", FOLDER, [f"{FOLDER}/compose.yaml"], 2,
+    )
+    e.fake.verb = result()
+    e.fake.services = result("app\ndb\n")
+    for action in ("docker.stack_down", "docker.stack_up"):
+        resumed = await e.actions.execute(ActionRequest(
+            action_type=action, host_ref="h1", proposed_by=Actor(type="user", id="u1"), reason="Test", payload={"project": "kuma"},
+        ))
+        assert resumed.success, resumed.error
+        command = next(c for c in reversed(e.fake.argv_calls) if c[-1:] == ["down"] or c[-2:] == ["up", "-d"])
+        assert command[command.index("--project-directory") + 1] == FOLDER
+        assert command[command.index("-f") + 1] == f"{FOLDER}/compose.yaml"
+        assert "--volumes" not in command and "-v" not in command
+    stack, = (await e.move.stacks.overview(e.host))["stacks"]
+    assert stack["adopted"] is True and stack["running"] == stack["total"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exc", [OSError("Platte voll"), PermissionError()])
+async def test_move_requires_saved_target_before_roll_out(env, monkeypatch, exc):
+    e = env()
+    plan = await e.move.plan(e.host, "kuma")
+
+    def failed_write(path, content):
+        raise exc
+
+    with monkeypatch.context() as patch:
+        patch.setattr(e.m.adopt, "_write_atomic", failed_write)
+        done = await e.executor.execute(_request(plan))
+    assert not done.success and "nicht speichern" in done.error
+    assert not _rolled(e.fake.argv_calls)
+    assert FOLDER not in e.sftp.dirs and not any(p.startswith(FOLDER + "/") for p in e.sftp.files)
+    assert "kuma" not in e.store.for_host("h1")
+    assert e.fake.rows == [_portainer_row()]
+    again = await e.move.plan(e.host, "kuma")
+    assert again["problem"] is None
+    assert (await e.executor.execute(_request(again))).success
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [
+    "no-adoption", "only-portainer", "changed-file", "changed-env", "foreign-folder", "unknown", "other-portainer", "mixed-paths",
+])
+async def test_a_mixed_stack_with_unexpected_labels_cannot_resume(env, change):
+    e = env()
+    if change != "no-adoption":
+        await e.store.add("h1", e.m.new_stack.new_stack("kuma", ROOT))
+    target = _portainer_row(working_dir=FOLDER, config_files=f"{FOLDER}/compose.yaml")
+    origin = _portainer_row(id="b" * 64, name="kuma-db-1", service="db")
+    rows = [target, origin]
+    if change == "only-portainer":
+        rows = [origin]
+    elif change == "changed-file":
+        target["config_files"] = f"{FOLDER}/other.yaml"
+    elif change == "changed-env":
+        target["env_files"] = f"{FOLDER}/other.env"
+    elif change == "foreign-folder":
+        target.update(working_dir="/srv/kuma", config_files="/srv/kuma/compose.yaml")
+    elif change == "unknown":
+        rows.append(_portainer_row(name="kuma-unknown-1", working_dir="", config_files=""))
+    elif change == "other-portainer":
+        rows.append(_portainer_row(name="kuma-other-1", working_dir="/data/compose/8", config_files="/data/compose/8/docker-compose.yml"))
+    elif change == "mixed-paths":
+        origin["working_dir"] = FOLDER
+    e.fake.rows = rows
+    stack, = (await e.move.stacks.overview(e.host))["stacks"]
+    assert stack["source"] == "portainer" and stack["adopted"] is False
+    assert isinstance(await e.actions.target("h1", "kuma"), str)
+    assert not e.fake.argv_calls and not any("config --hash" in c for c in e.fake.calls)
 
 
 @pytest.mark.asyncio
@@ -552,7 +666,8 @@ async def test_a_roll_out_that_runs_out_of_time_keeps_the_folder(env):
     done = await e.executor.execute(_request(plan))
     assert done.error.startswith("Neu ausrollen hat nach 45 Minuten nicht geendet; Compose kann auf dem Server noch weiterlaufen")
     assert f"lösche den Ordner {FOLDER} im Dateimanager" in done.error
-    assert FOLDER in e.sftp.dirs and "kuma" not in e.store.for_host("h1")
+    assert "hebe die Übernahme" in done.error
+    assert FOLDER in e.sftp.dirs and "kuma" in e.store.for_host("h1")
 
 
 @pytest.mark.asyncio
@@ -618,7 +733,7 @@ async def test_a_lost_connection_during_the_roll_out_keeps_the_folder(env, moved
     assert done.error.startswith("Beim Ausrollen brach die Verbindung ab (die Verbindung zum Server ist abgebrochen); Compose kann "
                                  "auf dem Server noch weiterlaufen")
     assert e.m.move.KEEP_IN_PORTAINER in done.error and "45 Minuten" not in done.error
-    assert f"{FOLDER}/compose.yaml" in e.sftp.files and ("kuma" in e.store.for_host("h1")) is moved
+    assert f"{FOLDER}/compose.yaml" in e.sftp.files and "kuma" in e.store.for_host("h1")
 
 
 @pytest.mark.asyncio
@@ -640,7 +755,7 @@ async def test_an_unreadable_state_after_the_roll_out_keeps_the_folder(env, brok
     done = await e.executor.execute(_request(plan))
     assert done.success is False and done.error.startswith(f"Ob die Container jetzt aus {FOLDER} laufen, ließ sich danach nicht lesen.")
     assert e.m.move.KEEP_IN_PORTAINER in done.error and "laufen nicht mehr" not in done.error
-    assert f"{FOLDER}/compose.yaml" in e.sftp.files and "kuma" not in e.store.for_host("h1")
+    assert f"{FOLDER}/compose.yaml" in e.sftp.files and "kuma" in e.store.for_host("h1")
 
 
 @pytest.mark.asyncio
@@ -776,6 +891,69 @@ async def test_a_crash_after_the_move_is_reported(env):
 
 
 # --- Durch den echten Kern -------------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_release_during_roll_out_preserves_partial_move_recovery(client, docker_on, monkeypatch):
+    from nodvard_deck.ext.runtime import get_extension_runtime
+    from nodvard_sdk.capabilities import ActionExecutor
+
+    e = _setup(monkeypatch, docker_on.data_dir)
+    e.stored["docker-compose.yml"] = COMPOSE.replace("volumes:\n  daten:\n", "  db:\n    image: redis:7\nvolumes:\n  daten:\n")
+    e.fake.config = result(json.dumps({"services": {"app": {"image": IMAGE}, "db": {"image": "redis:7"}}}))
+    old_db = _portainer_row(id="b" * 64, name="kuma-db-1", service="db", ref="redis:7")
+    e.fake.rows.append(old_db)
+    loaded = get_extension_runtime().loaded["docker"]
+    executor = next(impl for impl in get_extension_runtime().capabilities.query(ActionExecutor)
+                    if "docker.stack_from_portainer" in impl.action_types)
+    monkeypatch.setattr(loaded.ctx.exec, "run", e.fake.run)
+    monkeypatch.setattr(loaded.ctx.exec, "sftp", e.fake.sftp)
+    rolling, resume = asyncio.Event(), asyncio.Event()
+    original = e.fake.run_argv
+
+    async def partial_move(host, argv, **kwargs):
+        if "--force-recreate" in argv:
+            rolling.set()
+            await resume.wait()
+        answer = await original(host, argv, **kwargs)
+        if "--force-recreate" in argv:
+            e.fake.rows.append(old_db)
+        elif argv[-1:] == ["down"]:
+            e.fake.rows = []
+        elif argv[-2:] == ["up", "-d"]:
+            e.fake.rows = [
+                _portainer_row(working_dir=FOLDER, config_files=f"{FOLDER}/compose.yaml"),
+                {**old_db, "working_dir": FOLDER, "config_files": f"{FOLDER}/compose.yaml"},
+            ]
+        return answer
+
+    monkeypatch.setattr(loaded.ctx.exec, "run_argv", partial_move)
+    host = await loaded.ctx.hosts.get(docker_on.host)
+    plan = await executor._move.plan(host, "kuma")
+    req = _request(plan).model_copy(update={"host_ref": host.id})
+    e.fake.verb = result(stderr="Error response from daemon: port is already allocated\n", code=1)
+    task = asyncio.create_task(executor.execute(req))
+    url = f"/api/v1/ext/docker/hosts/{host.id}/stacks/kuma/adopt"
+    try:
+        await asyncio.wait_for(rolling.wait(), 5)
+        refused = await client.delete(url, headers=docker_on.owner)
+        assert refused.status_code == 409, refused.text
+        assert "Umzug von Portainer" in refused.json()["detail"]
+        assert "kuma" in executor._adopted.for_host(host.id)
+    finally:
+        resume.set()
+        done = await asyncio.wait_for(task, 5)
+    assert not done.success and "Ein Teil der Container" in done.error and "der Stack ist übernommen" in done.error
+    stack, = (await executor._move.stacks.overview(host))["stacks"]
+    assert stack["adopted"] is True and stack["source"] == "compose" and stack["working_dir"] == FOLDER
+    e.fake.verb, e.fake.services = result(), result("app\ndb\n")
+    for action in ("docker.stack_down", "docker.stack_up"):
+        recovered = await executor._actions.execute(req.model_copy(update={"action_type": action}))
+        assert recovered.success, recovered.error
+    stack, = (await executor._move.stacks.overview(host))["stacks"]
+    assert stack["adopted"] is True and stack["running"] == stack["total"] == 2
+    released = await client.delete(url, headers=docker_on.owner)
+    assert released.status_code == 200 and released.json() == {"project": "kuma", "adopted": False}
 
 
 @pytest.mark.asyncio
@@ -1008,7 +1186,7 @@ async def test_an_error_in_the_second_look_removes_the_folder_and_rolls_nothing_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("state", ["running", "exited"])
-@pytest.mark.parametrize("then", ["geprueft", "nicht-lesbar", "nicht-gemerkt"])
+@pytest.mark.parametrize("then", ["geprueft", "nicht-lesbar", "speicher-voll"])
 async def test_containers_left_in_portainers_folder_are_no_success(env, monkeypatch, state, then):
     compose = COMPOSE.replace("\nvolumes:\n  daten:\n", "\n  extra:\n    image: busybox:1.37\n    profiles: [debug]\nvolumes:\n  daten:\n")
     e = env(files={"docker-compose.yml": compose, "stack.env": ENV})
@@ -1022,19 +1200,16 @@ async def test_containers_left_in_portainers_folder_are_no_success(env, monkeypa
             e.fake.rows.append(extra)
             if then == "nicht-lesbar":
                 monkeypatch.setattr(e.move, "running", lambda host, project: _async("Die Container ließen sich nicht lesen."))
+            elif then == "speicher-voll":
+                _add_fails(monkeypatch, e, OSError("Platte voll"))
         return answer
 
     e.fake.run_argv = run_argv
     plan = await e.move.plan(e.host, "kuma")
-    if then == "nicht-gemerkt":
-        async def refuse(host_id, stack):
-            raise OSError("Platte voll")
-
-        monkeypatch.setattr(e.store, "add", refuse)
     done = await e.executor.execute(_request(plan))
     assert done.success is False and " 1 Container kommt noch aus dem Ordner bei Portainer, etwa für Dienste mit einem Profil" in done.error
     assert f"starte sie im Terminal in {FOLDER} mit docker compose --profile <Profil> up -d" in done.error
-    assert ("kuma" in e.store.for_host("h1")) is (then != "nicht-gemerkt")
+    assert "kuma" in e.store.for_host("h1")
 
 
 @pytest.mark.asyncio
@@ -1110,7 +1285,7 @@ async def test_a_cancel_during_the_roll_out_keeps_the_folder_and_logs_it(env, ca
         await task
     for _ in range(20):
         await asyncio.sleep(0)
-    assert f"{FOLDER}/compose.yaml" in e.sftp.files and "kuma" not in e.store.for_host("h1")
+    assert f"{FOLDER}/compose.yaml" in e.sftp.files and "kuma" in e.store.for_host("h1")
     assert f"docker_portainer_move_left_after_abort project=kuma folder={FOLDER} compose_may_run=True" in caplog.text
 
 
@@ -1683,34 +1858,40 @@ async def test_an_unexpected_error_while_rolling_out_keeps_the_folder_and_logs_i
     _raises(e, lambda argv: "--force-recreate" in argv, RuntimeError("kaputt"))
     with pytest.raises(RuntimeError, match="kaputt"):
         await e.executor.execute(_request(plan))
-    assert f"{FOLDER}/compose.yaml" in e.sftp.files and "kuma" not in e.store.for_host("h1")
+    assert f"{FOLDER}/compose.yaml" in e.sftp.files and "kuma" in e.store.for_host("h1")
     assert f"docker_portainer_move_left_after_abort project=kuma folder={FOLDER} compose_may_run=True" in caplog.text
     assert e.actions.locks.held("h1", "kuma") is None
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("exc", "reason"), [(OSError("Platte voll"), "Platte voll"), (PermissionError(), "PermissionError")])
-async def test_a_move_that_cannot_be_remembered_says_so(env, monkeypatch, exc, reason):
+async def test_an_unsaved_target_names_the_reason(env, monkeypatch, exc, reason):
     e = env()
     plan = await e.move.plan(e.host, "kuma")
     _add_fails(monkeypatch, e, exc)
     done = await e.executor.execute(_request(plan))
     assert done.success is False and done.error == (
-        f"Der Stack läuft jetzt aus {FOLDER}, Nodvard Deck konnte sich ihn aber nicht merken ({reason}). Übernimm ihn im Reiter Stacks. "
-        f"{e.m.move.KEEP_IN_PORTAINER}")
-    assert f"{FOLDER}/compose.yaml" in e.sftp.files and "kuma" not in e.store.for_host("h1")
+        f"Nodvard Deck konnte das Umzugsziel nicht speichern ({reason}). Der Umzug wurde nicht gestartet. Am Stack hat sich nichts geändert.")
+    assert FOLDER not in e.sftp.dirs and "kuma" not in e.store.for_host("h1")
+    assert not _rolled(e.fake.argv_calls)
 
 
 @pytest.mark.asyncio
-async def test_a_half_done_roll_out_that_cannot_be_remembered_says_so(env, monkeypatch):
+async def test_a_saved_move_does_not_write_again_after_roll_out(env, monkeypatch):
     e = env()
     plan = await e.move.plan(e.host, "kuma")
-    e.fake.verb = result(stderr="Error response from daemon: port is already allocated\n", code=1)
-    _add_fails(monkeypatch, e, OSError("Platte voll"))
+    inner = e.fake.run_argv
+
+    async def run_argv(host, argv, **kwargs):
+        if "--force-recreate" in argv:
+            assert "kuma" in e.m.adopt.AdoptedStacks(e.store._path.parent).for_host("h1")
+            _add_fails(monkeypatch, e, OSError("Platte voll"))
+        return await inner(host, argv, **kwargs)
+
+    e.fake.run_argv = run_argv
     done = await e.executor.execute(_request(plan))
-    assert (f"Die Container kommen schon aus {FOLDER}; übernehmen ließ er sich nicht (Platte voll). Übernimm ihn im Reiter Stacks. "
-            "Behebe den Grund und wende ihn im Reiter Stacks noch einmal an.") in done.error
-    assert f"{FOLDER}/compose.yaml" in e.sftp.files and "kuma" not in e.store.for_host("h1")
+    assert done.success, done.error
+    assert f"{FOLDER}/compose.yaml" in e.sftp.files and "kuma" in e.store.for_host("h1")
 
 
 @pytest.mark.asyncio
@@ -1735,19 +1916,18 @@ async def test_a_stack_that_cannot_be_read_after_the_move_is_still_adopted(env, 
 
 
 @pytest.mark.asyncio
-async def test_a_cancel_after_the_containers_moved_logs_a_stack_it_could_not_remember(env, monkeypatch, caplog):
+async def test_a_cancel_after_the_containers_moved_keeps_the_saved_target(env, monkeypatch, caplog):
     e = env()
     plan = await e.move.plan(e.host, "kuma")
     e.fake.up["hang"] = True
-    _add_fails(monkeypatch, e, OSError("Platte voll"))
     task = asyncio.create_task(e.executor.execute(_request(plan)))
     await _until(lambda: _rolled(e.fake.argv_calls))
+    _add_fails(monkeypatch, e, OSError("Platte voll"))
     e.fake.rows = [_portainer_row(working_dir=FOLDER, config_files=f"{FOLDER}/compose.yaml")]
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, 5)
-    assert f"docker_portainer_move_not_adopted project=kuma folder={FOLDER} reason=Platte voll" in caplog.text
-    assert f"{FOLDER}/compose.yaml" in e.sftp.files and "kuma" not in e.store.for_host("h1")
+    assert f"{FOLDER}/compose.yaml" in e.sftp.files and "kuma" in e.store.for_host("h1")
     assert "left_after_abort" not in caplog.text, "die Container laufen aus dem Ordner, er gilt nicht als Rest"
 
 

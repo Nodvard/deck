@@ -298,3 +298,11 @@ async def test_core_job_cannot_be_run_around_the_check_throttle(client, registry
     assert "Updates" in r.json()["detail"] and "Jetzt suchen" in r.json()["detail"]
     assert registry["calls"] == before, "es wurde nichts bei der Registry angefragt"
     assert (await client.delete(f"/api/v1/jobs/{job.id}", headers=owner)).status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_system_info_names_the_kind_of_installation(client, test_settings):
+    owner = await _owner(client)
+    assert (await client.get("/api/v1/system/info", headers=owner)).json()["install_kind"] == "image"
+    test_settings.install_kind = "native"
+    assert (await client.get("/api/v1/system/info", headers=owner)).json()["install_kind"] == "native"

@@ -262,7 +262,7 @@ def test_a_failed_helper_rule_stops_before_the_removal(tmp_path):
 
 def test_only_together_with_the_helper_rules():
     with pytest.raises(SetupError):
-        build_setup_script(USER, KEY, sudo=True, helpers=[DOCKER], drop_full_rule=True)
+        build_setup_script(USER, KEY, sudo=True, helpers=[DOCKER], full_sudo=True, drop_full_rule=True)
     with pytest.raises(SetupError):
         build_setup_script(USER, KEY, sudo=False, helpers=[DOCKER], full_sudo=False, drop_full_rule=True)
     with pytest.raises(SetupError):

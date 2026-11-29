@@ -139,8 +139,10 @@ def is_operate_host(host: Any, settings: dict[str, Any]) -> bool:
 
 
 def is_docker_host(host: Any, settings: dict[str, Any]) -> bool:
+    from .demo import is_demo_host
+
     host_tags = getattr(host, "tags", None) or []
-    return any(tag in host_tags for tag in tags(settings))
+    return is_demo_host(host) or any(tag in host_tags for tag in tags(settings))
 
 
 async def still_full(ctx: Any, host: Any) -> str | None:
@@ -159,6 +161,10 @@ async def still_docker(ctx: Any, host: Any) -> str | None:
 def not_full_host(host: Any, settings: dict[str, Any], missing: str = "Kein Docker-Host.") -> str | None:
     """Warum `host` für Stacks, Registries und Image-Updates nicht taugt: der Satz zum Modus „Nur bedienen“, sonst `missing`.
     `None`, wenn er ein voller Docker-Server ist."""
+    from .demo import is_demo_host
+
+    if is_demo_host(host):
+        return None
     full = tags(settings)[0]
     if full in (getattr(host, "tags", None) or []):
         return None
@@ -170,7 +176,12 @@ async def docker_hosts(ctx: Any) -> list[tuple[Any, bool]]:
     full_tag, operate_tag = tags(await ctx.settings.get())
     full = list(await ctx.hosts.list(tag=full_tag))
     known = {host.id for host in full}
-    return [(host, False) for host in full] + [(host, True) for host in await ctx.hosts.list(tag=operate_tag) if host.id not in known]
+    result = [(host, False) for host in full] + [(host, True) for host in await ctx.hosts.list(tag=operate_tag) if host.id not in known]
+    from .demo import is_demo_host
+
+    known.update(host.id for host, _ in result)
+    result.extend((host, False) for host in await ctx.hosts.list(tag="demo") if host.id not in known and is_demo_host(host))
+    return result
 
 
 class OperateExec:

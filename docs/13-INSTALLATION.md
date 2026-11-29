@@ -31,7 +31,9 @@ GitHub-Container-Registry (`ghcr.io/nodvard/deck`, für x86-Rechner und Raspberr
 
 ## Gut zu wissen, egal welcher Weg
 
-- **Erster Start:** Das Image (knapp 400 MB) wird geladen, danach legt der Container die Datenbank an.
+- **Erster Start:** Das Image wird geladen, danach legt der Container die Datenbank an. Die Größe hängt von der
+  Architektur und der Version ab. Der komprimierte Download ist kleiner als der entpackte Wert bei `docker images`;
+  dort können gemeinsam genutzte Schichten die angezeigte Größe zusätzlich beeinflussen.
   Oberflächen wie Portainer oder der Container-Bereich eines NAS zeigen ihn in dieser Zeit als „starting“
   oder noch nicht als „healthy“. Bis zu fünf Minuten ist das normal. Steht danach „unhealthy“, findest du
   den Grund im Protokoll.
@@ -483,8 +485,8 @@ sudo chmod 700 /DATA/AppData/nodvard-deck
 ### Raspberry Pi
 
 - Ein Raspberry Pi 4 oder 5 mit 4 GB RAM und einem **64-Bit-System** (`uname -m` zeigt `aarch64`); das
-  Image gibt es für `linux/arm64`. Im Leerlauf braucht Nodvard Deck rund 100 MB Arbeitsspeicher, das Image
-  ist knapp 400 MB groß. Docker mit Docker Compose muss installiert sein.
+  Image gibt es für `linux/arm64`. Im Leerlauf braucht Nodvard Deck rund 100 MB Arbeitsspeicher.
+  Docker mit Docker Compose muss installiert sein.
 - Eine SD-Karte kann sterben: Sicherungen nicht nur auf dem Pi lassen ([Erst-Einrichtung, Abschnitt 6](11-ERST-EINRICHTUNG.md#6-das-dashboard-selbst-sichern));
   eine USB-SSD hält länger als eine SD-Karte.
 - Läuft auf dem Pi Portainer, gelten die beiden Portainer-Wege oben genauso.
@@ -508,6 +510,47 @@ Image erst geladen wird.
   bleiben erhalten.
 
 ### Proxmox (VM oder LXC-Container)
+
+#### Proxmox: Installation mit einem Befehl
+
+Das Installationsskript legt auf dem Proxmox-Knoten einen unprivilegierten Debian-13-Container an und installiert
+darin die aktuelle veröffentlichte Version von Nodvard Deck. Lade es zuerst herunter und sieh es vor dem Ausführen an:
+
+```bash
+curl -fsSL -o install-deck-lxc.sh https://raw.githubusercontent.com/nodvard/deck/main/deploy/install-proxmox-lxc.sh
+less install-deck-lxc.sh
+bash install-deck-lxc.sh
+```
+
+Mit `DECK_DRY_RUN=1 bash install-deck-lxc.sh` siehst du nur die geplanten Befehle. Für einen Lauf ohne Rückfragen
+setzt du `DECK_CTID`, `DECK_HOSTNAME`, `DECK_TEMPLATE_STORAGE`, `DECK_STORAGE`, `DECK_CORES`, `DECK_MEMORY` und
+`DECK_DISK` sowie `DECK_BRIDGE`. Prüfe das Skript vor dem Einsatz auf einem wichtigen Knoten selbst.
+
+Die Installation liegt im Container unter `/opt/nodvard-deck`. Das Skript richtet kein Root-Passwort für
+die Container-Konsole ein. Öffne stattdessen als root die **Shell des Proxmox-Knotens** (Knoten auswählen
+→ **Shell**) und gib `pct enter <CT-ID>` ein. Ersetze `<CT-ID>` durch die gewählte Container-ID;
+das Skript zeigt am Ende den vollständigen Befehl an. Im Container findest du den Einrichtungscode mit
+`cd /opt/nodvard-deck && docker compose logs nodvard-deck`.
+
+#### Proxmox: Installation des Skripts aktualisieren
+
+Das Skript trägt eine genaue Version in `compose.yml` ein. Deshalb musst du vor einem Update den
+Image-Tag ändern; `docker compose pull` allein bleibt bei der installierten Version. Sichere vorher
+deine Daten über die eingebaute Sicherung. Öffne als root die **Shell des Proxmox-Knotens** und wechsle
+mit `pct enter <CT-ID>` in den Container. Führe dort diese Befehle aus.
+Ersetze `1.0.3` im Beispiel durch die gewünschte veröffentlichte Version (ohne vorangestelltes `v`):
+
+```bash
+cd /opt/nodvard-deck
+VERSION=1.0.3
+sed -i -E "s|^([[:space:]]*image: )ghcr[.]io/nodvard/deck:[^[:space:]]+|\1ghcr.io/nodvard/deck:${VERSION}|" compose.yml
+docker compose pull && docker compose up -d
+```
+
+Die übrigen Einstellungen und der Datenspeicher bleiben erhalten. Die laufende Version siehst du danach
+unter **Einstellungen → Über Nodvard Deck**.
+
+#### Proxmox: manuelle Installation
 
 Docker läuft nicht direkt auf dem Proxmox-Host, sondern in einer VM oder in einem LXC-Container. Darin
 installierst du Docker ([Anleitung von Docker für Debian](https://docs.docker.com/engine/install/debian/)) und
@@ -558,6 +601,8 @@ zu tun. Den Einrichtungscode ([Erst-Einrichtung, 2.1](11-ERST-EINRICHTUNG.md#21-
 
 **Alle Befehle der [Erst-Einrichtung](11-ERST-EINRICHTUNG.md)** (Einrichtungscode, Protokoll, Notfall-Befehle,
 Wiederherstellen) laufen im Ordner mit der `compose.yml`, hier also nach `cd ~/nodvard-deck`.
+Beim Proxmox-Installationsskript öffnest du als root die Shell des Proxmox-Knotens und wechselst mit
+`pct enter <CT-ID>` in den Container, danach mit `cd /opt/nodvard-deck` in den Installationsordner.
 Die Beispiele schreiben `sudo docker …`; ist dein Benutzer in der Gruppe `docker` (oder nutzt du
 Docker Desktop), lässt du `sudo` weg. **Mit Portainer oder einer NAS-Oberfläche** gibt es diesen Ordner
 nicht: Protokoll und Neustart findest du beim Container in der Oberfläche, Befehle wie die Notfall-Befehle

@@ -36,7 +36,8 @@ from pydantic import BaseModel, ConfigDict
 
 from .defender import Defender
 from .checks import ServerChecks, build_routers as build_check_routers, register_job as register_check_job
-from .defender_api import ACTION_SPECS, DefenderExecutor, build_routers, register_jobs
+from .defender_api import ACTION_SPECS, ActionCommands, DefenderExecutor, build_routers, register_jobs
+from .guest_runs import ACTION_SPECS as GUEST_ACTION_SPECS, GuestRunExecutor, GuestRuns, build_routers as build_guest_routers
 from .guard import Guard
 from .ssh_hardening import SPEC as SSH_SPEC, SshHardening
 from .hostscope import host_scope
@@ -156,6 +157,7 @@ class Extension(NodvardExtension):
         self._ctx: ExtensionContext | None = None
         self._defender: Defender | None = None
         self._updates: UpdateCenter | None = None
+        self._guest_runs: GuestRuns | None = None
         self._guard: Guard | None = None
         self._reports: WeeklyReports | None = None
         self._checks: ServerChecks | None = None
@@ -207,7 +209,9 @@ class Extension(NodvardExtension):
         self._reports = WeeklyReports(ctx)
         self._checks = ServerChecks(ctx, self._defender)
         ctx.capabilities.provide(DefenderExecutor(ctx, self._defender, self._updates))
-        for spec in ACTION_SPECS:
+        self._guest_runs = GuestRuns(ctx, self._updates, ActionCommands(self._defender))
+        ctx.capabilities.provide(GuestRunExecutor(ctx, self._guest_runs))
+        for spec in (*ACTION_SPECS, *GUEST_ACTION_SPECS):
             ctx.actions.register(spec)
         await register_jobs(ctx, self._defender, self._updates, self._guard)
         await register_check_job(ctx, self._checks)
@@ -219,6 +223,9 @@ class Extension(NodvardExtension):
         defender_read, defender_manage = build_routers(ctx, self._defender, self._updates, self._guard)
         ctx.api.include_router(defender_read, permission="soc.read", ssh_read=True)
         ctx.api.include_router(defender_manage, permission="soc.manage")
+        guests_read, guests_manage = build_guest_routers(ctx, self._guest_runs, self._updates, ActionCommands(self._defender))
+        ctx.api.include_router(guests_read, permission="soc.read")
+        ctx.api.include_router(guests_manage, permission="soc.manage")
         ssh_hardening = SshHardening(ctx)
         ctx.capabilities.provide(ssh_hardening)
         ctx.actions.register(SSH_SPEC)
@@ -539,6 +546,11 @@ class Extension(NodvardExtension):
         ))
 
     async def on_start(self, ctx: ExtensionContext) -> None:
+        # Vor allem anderen: Scans und Wächter dieses Starts lesen den Schalter schon.
+        try:
+            await self._defender.settle_auto_quarantine()
+        except Exception:
+            logging.getLogger(LOGGER).exception("shield_auto_quarantine_settle_failed")
         # Nicht in setup(): das liest die Einstellungen (I/O).
         self._register_docker_requirement(ctx, (await ctx.settings.get()).get("docker_host_tag") or "docker")
         # Läufe vom letzten Dashboard-Start sind mit dem Prozess gestorben: nicht ewig auf "läuft" stehen lassen
@@ -550,6 +562,10 @@ class Extension(NodvardExtension):
             logging.getLogger(LOGGER).exception("shield_abort_interrupted_failed")
         # Entkoppelt weiterlaufende Updates weiter abfragen und abschließen, einmalig statt als Dauerschleife.
         ctx.spawn(self._updates.resume_interrupted(), name=f"{EXT_ID}-update-resume")
+        try:
+            await self._guest_runs.resume_interrupted()
+        except Exception:
+            logging.getLogger(LOGGER).exception("shield_guest_resume_failed")
         # Ebenso Härtungs-Audits: zuerst (vor der ersten Anfrage) als laufend eintragen, dann weiter abfragen.
         try:
             await self._defender.load_running_audits()

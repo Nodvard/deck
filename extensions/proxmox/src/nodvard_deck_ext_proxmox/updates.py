@@ -1,11 +1,11 @@
-"""Paket-Updates je Knoten: was wartet, ob ein neuer Kernel dabei ist, ob ein Neustart aussteht, wann Proxmox zuletzt
-nach Updates gesehen hat. Rein lesend: `GET .../apt/update` liest nur die Liste, die Proxmox' nächtlicher Check
-(`aptupdate`-Task, `pve-daily-update.timer`) aktualisiert; installiert wird hier nichts."""
+"""Liest wartende Pakete und Kernel-Stand je Knoten und kennzeichnet bei Fehlern den letzten bekannten Stand."""
 
 from __future__ import annotations
 
+import json
 import re
 import time
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from .config import build_connectors
@@ -23,6 +23,9 @@ KERNEL_IMAGE_RE = re.compile(r"^(?:proxmox|pve)-kernel-(\d+\.\d+\.\d+-\d+)-pve(?
 # Proxmox startet den nächtlichen Check (`pve-daily-update.timer`) mit zufälliger Verzögerung von mehreren Stunden; zwei
 # gesunde Läufe liegen bis zu rund 29 Stunden auseinander. Erst deutlich darüber gilt der Check als ausgeblieben.
 CHECK_STALE_AFTER_S = 36 * 3600
+# Höchstens 32 MiB JSON-Nutzdaten im Snapshot-Speicher; Live-Antworten bleiben vollständig.
+MAX_SNAPSHOT_NODES = 128
+MAX_SNAPSHOT_BYTES = 256 * 1024
 
 
 def check_age(last_check: Any, now: float | None = None) -> tuple[int | None, bool]:
@@ -65,16 +68,34 @@ def summarize(count: int, kernel_update: bool, reboot_pending: bool, newest_kern
     return " · ".join(parts), badge, "warn"
 
 
-async def _node_updates(connector: Any, conn_name: str, node_name: str, *, details: bool) -> dict[str, Any]:
+def _unavailable(
+    conn_name: str, node_name: str, error: str, previous: dict[str, Any] | None,
+) -> dict[str, Any]:
+    if previous is not None:
+        stamp = datetime.fromtimestamp(previous["observed_at"], UTC).strftime("%d.%m.%Y %H:%M:%S UTC")
+        return {
+            **previous, "error": error, "stale": True, "badge": f"{previous['count']} (alt)", "tone": "warn",
+            "summary": f"Stand von {stamp}: {previous['summary']} · Nicht abrufbar: {error}",
+        }
+    return {
+        "connection": conn_name, "node": node_name, "error": error, "count": None,
+        "summary": f"Nicht abrufbar: {error}", "badge": "?", "tone": "neutral", "packages": [],
+        "observed_at": None, "stale": True,
+    }
+
+
+async def _node_updates(
+    connector: Any, conn_name: str, node_name: str, *, details: bool, previous: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     result: dict[str, Any] = {"connection": conn_name, "node": node_name, "error": None}
     try:
         packages = await connector.apt_updates(node_name)
+        observed_at = time.time()
         status = await connector.node_status(node_name)
         versions = await connector.apt_versions(node_name)
         last = await connector.node_tasks(node_name, limit=1, typefilter="aptupdate")
     except ProxmoxApiError as exc:
-        summary = f"Nicht abrufbar: {exc}"
-        return {**result, "error": str(exc), "count": None, "summary": summary, "badge": "?", "tone": "neutral", "packages": []}
+        return _unavailable(conn_name, node_name, str(exc), previous)
 
     running = str((status.get("current-kernel") or {}).get("release") or "") or None
     newest = newest_installed_kernel(versions)
@@ -95,6 +116,8 @@ async def _node_updates(connector: Any, conn_name: str, node_name: str, *, detai
         "reboot_pending": reboot_pending,
         "kernel_update": kernel_update,
         "count": len(packages),
+        "observed_at": observed_at,
+        "stale": False,
         "last_check": last_start,
         "last_check_ok": (last[0].get("status") == "OK") if last and last[0].get("endtime") else None,
         "last_check_status": last_status,
@@ -122,26 +145,57 @@ async def _node_updates(connector: Any, conn_name: str, node_name: str, *, detai
     return result
 
 
-async def collect_updates(ctx: "ExtensionContext", *, details: bool) -> dict[str, Any]:
+def _remember(previous: dict[tuple[str, str], dict[str, Any]], current: dict[str, Any]) -> None:
+    key = (current["connection"], current["node"])
+    previous.pop(key, None)
+    if len(json.dumps(current, ensure_ascii=False).encode("utf-8")) > MAX_SNAPSHOT_BYTES:
+        return
+    previous[key] = current
+    while len(previous) > MAX_SNAPSHOT_NODES:
+        del previous[next(iter(previous))]
+
+
+async def collect_updates(
+    ctx: "ExtensionContext", *, details: bool, previous: dict[tuple[str, str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """`details=False` (Widget): nur Zusammenfassung je Knoten, ohne Paketliste."""
     nodes: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
-    for conn_name, connector in (await build_connectors(ctx)).items():
+    previous = previous if previous is not None else {}
+    connectors = await build_connectors(ctx)
+    for key in list(previous):
+        if key[0] not in connectors:
+            del previous[key]
+    for conn_name, connector in connectors.items():
         try:
             listed = await connector.list_nodes()
         except ProxmoxApiError as exc:
             errors.append({"connection": conn_name, "error": str(exc)})
+            nodes.extend(
+                _unavailable(conn_name, node_name, str(exc), old)
+                for (connection, node_name), old in previous.items() if connection == conn_name
+            )
             continue
+        node_names = {node.get("node") for node in listed if node.get("node")}
+        for key in list(previous):
+            if key[0] == conn_name and key[1] not in node_names:
+                del previous[key]
         for node in listed:
             node_name = node.get("node")
             if not node_name:
                 continue
+            old = previous.get((conn_name, node_name))
             if node.get("status") not in (None, "online"):
-                nodes.append({
+                nodes.append(_unavailable(conn_name, node_name, "Knoten offline", old) if old else {
                     "connection": conn_name, "node": node_name, "error": "Knoten offline", "count": None,
                     "summary": "Knoten offline", "badge": "offline", "tone": "danger", "packages": [],
                 })
                 continue
-            nodes.append(await _node_updates(connector, conn_name, node_name, details=details))
+            current = await _node_updates(connector, conn_name, node_name, details=True, previous=old)
+            if not current["error"]:
+                _remember(previous, current)
+            nodes.append(current)
     nodes.sort(key=lambda n: (n["connection"], n["node"]))
+    if not details:
+        nodes = [{k: v for k, v in node.items() if k != "packages" or node.get("count") is None} for node in nodes]
     return {"nodes": nodes, "errors": errors}

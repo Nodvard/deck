@@ -1,0 +1,151 @@
+# Bestandsaufnahme der Listen-APIs
+
+Diese Datei ist die Bestandsliste. `backend/tests/test_grossmengen_guard.py` gleicht die erkannten Funktionskennungen mit den Fundstellen ab und prüft die Angaben zu Docker-Ereignissen gesondert. Andere Angaben zu Grenzen, Sortierung und Filtern sind nicht maschinell geprüft; allgemeine Angaben wie „Quelle oder stabiler Dienststand“, „keine“ und „keine Begrenzung“ sind ungeprüfte Platzhalter, sofern die Zeile keinen konkreten Codebezug oder Verhaltenstest nennt. Objektantworten werden konservativ erfasst, damit darin verpackte Listen nicht vom Funktionsnamen abhängen. Zusammengesetzte Widget-Antworten ohne eigenständige Listenroute werden bei ihren Zählern aufgeführt.
+
+| Quelle | Route | Sortierung | Mengengrenze | Begrenzung | Zähler und Anzeige |
+|---|---|---|---|---|---|
+| `backend/src/nodvard_deck/api/v1/actions.py::list_actions` | `` | Quelle oder stabiler Dienststand | siehe Quelle | vor Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/apps.py::list_apps` | `` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/audit.py::list_audit` | `` | Quelle oder stabiler Dienststand | siehe Quelle | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/catalog.py::list_pages` | `/pages` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/catalog.py::list_widgets` | `/widgets` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/console.py::list_console_hosts` | `/console/hosts` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/dashboard.py::list_layouts` | `/layouts` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/extensions.py::list_extensions` | `` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/files.py::list_dir` | `/files/{source_id}/list` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/files.py::list_places` | `/files/places` | Quelle oder stabiler Dienststand | siehe Quelle | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/files.py::list_sources` | `/files/sources` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/files.py::search` | `/files/search` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/host_access.py::list_host_requirements` | `/hosts/{host_id}/requirements` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/hosts.py::list_credentials` | `/hosts/{host_id}/credentials` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/hosts.py::list_groups` | `/host-groups` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/hosts.py::list_host_actions` | `/hosts/{host_id}/actions` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/hosts.py::list_host_tools` | `/hosts/{host_id}/tools` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/hosts.py::list_hosts` | `/hosts` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/hosts.py::list_known_host_keys` | `/hosts/{host_id}/known-hosts` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/jobs.py::list_job_runs` | `/jobs/{job_id}/runs` | Quelle oder stabiler Dienststand | siehe Quelle | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/jobs.py::list_jobs` | `/jobs` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/notifications.py::list_notifications` | `/notifications` | `ts`, dann `id` absteigend | API: Standard 100, höchstens 1000; Seite: 200 je Anfrage, weitere per Cursor aus `before_ts` und `before_id`; Offset bleibt unterstützt | Lesestatus, Sichtbarkeit und Cursor vor Begrenzung; Gesamtzähler ohne Cursor | Menüabzeichen, Glocke und Cockpit zählen ungelesene Meldungen; Seite zeigt `X-Total-Count`, nutzt `X-Has-More` und lädt weitere Seiten nach |
+| `backend/src/nodvard_deck/api/v1/secrets.py::list_secrets` | `` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/settings.py::list_notification_types` | `/notification-types` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/settings.py::list_settings` | `` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/system.py::list_backups` | `/backups` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/terminal.py::list_terminal_hosts` | `/terminal/hosts` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/users.py::list_roles` | `/roles` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `backend/src/nodvard_deck/api/v1/users.py::list_users` | `/users` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `extensions/backups/src/nodvard_deck_ext_backups/__init__.py::job_history` | `/jobs/{job_ref}/history` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `extensions/backups/src/nodvard_deck_ext_backups/__init__.py::list_connections` | `/connections` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `extensions/backups/src/nodvard_deck_ext_backups/__init__.py::list_jobs` | `/jobs` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `extensions/docker/src/nodvard_deck_ext_docker/__init__.py::list_images` | `/hosts/{host_id}/images` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `extensions/docker/src/nodvard_deck_ext_docker/__init__.py::list_networks` | `/hosts/{host_id}/networks` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `extensions/docker/src/nodvard_deck_ext_docker/__init__.py::list_volumes` | `/hosts/{host_id}/volumes` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `extensions/docker/src/nodvard_deck_ext_docker/events.py::list_events` | `/hosts/{host_id}/events` | `timeNano` (sonst `time`) absteigend | höchstens 1000 (`MAX_EVENTS`), kein Nachladen | Typ- und Aktionsfilter vor Kürzung; `oldest` aus allen gültigen Rohereignissen | kein Gesamtzähler; Verhaltenstests in `test_ext_docker_events.py` |
+| `extensions/docker/src/nodvard_deck_ext_docker/stack_restore.py::list_backups` | `/hosts/{host_id}/stacks/{project}/backups` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `extensions/docker/src/nodvard_deck_ext_docker/stacks.py::list_stacks` | `/hosts/{host_id}/stacks` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `extensions/documents/src/nodvard_deck_ext_documents/__init__.py::list_documents` | `/documents` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `extensions/documents/src/nodvard_deck_ext_documents/__init__.py::list_tags` | `/tags` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `extensions/gameserver/src/nodvard_deck_ext_gameserver/__init__.py::list_profiles` | `/profiles` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `extensions/gameserver/src/nodvard_deck_ext_gameserver/__init__.py::list_servers` | `/servers` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `extensions/gameserver/src/nodvard_deck_ext_gameserver/bots/__init__.py::list_bots` | `/bots` | Quelle oder stabiler Dienststand | siehe Quelle | keine Begrenzung | kein eigener Zähler |
+| `extensions/hello-world/src/nodvard_deck_ext_hello_world/__init__.py::examples` | `/examples` | feste Beispieldaten: `server-1`, dann `server-2` | genau zwei Einträge, kein Nachladen | keine Filter oder Kürzung | kein eigener Zähler; Verhaltenstest für Antwort und Zugriffsrechte: `test_extensions_api.py::test_sdk_example_loads_and_serves_fixed_data_with_required_permission` |
+| `extensions/inventory/src/nodvard_deck_ext_inventory/__init__.py::list_categories` | `/categories` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `extensions/inventory/src/nodvard_deck_ext_inventory/__init__.py::list_items` | `/items` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `extensions/inventory/src/nodvard_deck_ext_inventory/__init__.py::list_locations` | `/locations` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `extensions/inventory/src/nodvard_deck_ext_inventory/__init__.py::list_projects` | `/projects` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `extensions/inventory/src/nodvard_deck_ext_inventory/__init__.py::list_racks` | `/racks` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `extensions/proxmox/src/nodvard_deck_ext_proxmox/__init__.py::guest_snapshots` | `/guests/{host_id}/snapshots` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `extensions/proxmox/src/nodvard_deck_ext_proxmox/__init__.py::list_connections` | `/connections` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `extensions/proxmox/src/nodvard_deck_ext_proxmox/__init__.py::task_history` | `/tasks` | `starttime` absteigend, über alle Knoten zusammengeführt | Standard 50, höchstens 200; Query akzeptiert bis 1000 | Konsolenfilter vor globaler Sortierung und Kürzung; je Knoten vorab `limit` bzw. `3 * limit` abgefragt | `tasks` und `errors`, kein Gesamtzähler; Verhaltenstest mit 1200 Aufgaben in `test_ext_proxmox.py` |
+| `extensions/proxmox/src/nodvard_deck_ext_proxmox/password_connect.py::old_tokens` | `/connections/{name}/old-tokens` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `extensions/scripts/src/nodvard_deck_ext_scripts/__init__.py::list_scripts` | `/scripts` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `extensions/scripts/src/nodvard_deck_ext_scripts/__init__.py::script_history` | `/scripts/{script_id}/history` | Quelle oder stabiler Dienststand | siehe Quelle | keine Begrenzung | kein eigener Zähler |
+| `extensions/scripts/src/nodvard_deck_ext_scripts/__init__.py::script_runs` | `/scripts/{script_id}/runs` | Quelle oder stabiler Dienststand | siehe Quelle | keine Begrenzung | kein eigener Zähler |
+| `extensions/shield/src/nodvard_deck_ext_shield/__init__.py::list_incidents` | `/incidents` | Quelle oder stabiler Dienststand | siehe Quelle | keine Begrenzung | kein eigener Zähler |
+| `extensions/shield/src/nodvard_deck_ext_shield/defender_api.py::audits` | `/audits` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `extensions/shield/src/nodvard_deck_ext_shield/defender_api.py::events` | `/events` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `extensions/shield/src/nodvard_deck_ext_shield/defender_api.py::findings` | `/findings` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | Shield-Fundzähler; Behebung folgt in `s-shield-quarantaene-zaehler-liste` |
+| `extensions/shield/src/nodvard_deck_ext_shield/defender_api.py::scans` | `/scans` | Quelle oder stabiler Dienststand | siehe Quelle | keine Begrenzung | kein eigener Zähler |
+| `extensions/shield/src/nodvard_deck_ext_shield/reports.py::list_reports` | `/reports` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+| `extensions/synology/src/nodvard_deck_ext_synology/__init__.py::devices` | `/devices` | Quelle oder stabiler Dienststand | keine | keine Begrenzung | kein eigener Zähler |
+
+## Weitere Objektantworten im Wächter
+
+Diese Fundstellen können Listen in einem Objekt zurückgeben. Sie sind zur Erkennung vollständig erfasst, auch wenn einzelne Antworten nur Status oder Details enthalten. Die Aufnahme belegt keine Prüfung ihrer Mengengrenzen; dafür sind eigene Verhaltenstests nötig. Widget-Antworten bleiben bei ihren Zählern.
+
+| Quelle | Route relativ zum Router |
+|---|---|
+| `backend/src/nodvard_deck/api/v1/auth.py::bootstrap_status` | `/bootstrap` |
+| `backend/src/nodvard_deck/api/v1/jobs.py::get_run_output` | `/runs/{run_id}/output` |
+| `backend/src/nodvard_deck/api/v1/notifications.py::get_unread_count` | `/unread-count` |
+| `backend/src/nodvard_deck/api/v1/public.py::health` | `/health` |
+| `backend/src/nodvard_deck/api/v1/system.py::system_info` | `/info` |
+| `backend/src/nodvard_deck/api/v1/telemetry.py::get_telemetry` | `(Router-Wurzel)` |
+| `extensions/backups/src/nodvard_deck_ext_backups/__init__.py::job_failure` | `/jobs/{job_ref}/failure` |
+| `extensions/backups/src/nodvard_deck_ext_backups/__init__.py::unprotected_guests` | `/unprotected` |
+| `extensions/backups/src/nodvard_deck_ext_backups/__init__.py::backup_inventory_overview` | `/inventory` |
+| `extensions/backups/src/nodvard_deck_ext_backups/__init__.py::job_config` | `/jobs/{job_ref}/config` |
+| `extensions/backups/src/nodvard_deck_ext_backups/certificate.py::show_certificate` | `/connections/{name}/certificate` |
+| `extensions/backups/src/nodvard_deck_ext_backups/restore.py::restore_backups` | `/restore/backups` |
+| `extensions/backups/src/nodvard_deck_ext_backups/restore.py::restore_choices` | `/restore/options` |
+| `extensions/docker/src/nodvard_deck_ext_docker/__init__.py::container_stats` | `/stats` |
+| `extensions/docker/src/nodvard_deck_ext_docker/__init__.py::docker_hosts` | `/hosts` |
+| `extensions/docker/src/nodvard_deck_ext_docker/__init__.py::image_updates` | `/image-updates` |
+| `extensions/docker/src/nodvard_deck_ext_docker/__init__.py::image_update_plan` | `/containers/{host_id}/{container}/image-update/plan` |
+| `extensions/docker/src/nodvard_deck_ext_docker/__init__.py::container_inspect` | `/containers/{host_id}/{container}/inspect` |
+| `extensions/docker/src/nodvard_deck_ext_docker/__init__.py::docker_storage` | `/hosts/{host_id}/docker` |
+| `extensions/docker/src/nodvard_deck_ext_docker/adopt.py::adopt_check` | `/hosts/{host_id}/stacks/{project}/adopt` |
+| `extensions/docker/src/nodvard_deck_ext_docker/container_to_stack.py::convert_plan` | `/hosts/{host_id}/containers/{container}/to-stack` |
+| `extensions/docker/src/nodvard_deck_ext_docker/editor.py::save_proposal` | `/hosts/{host_id}/stacks/{project}/save-proposals/{action_id}` |
+| `extensions/docker/src/nodvard_deck_ext_docker/editor.py::history` | `/hosts/{host_id}/stacks/{project}/history` |
+| `extensions/docker/src/nodvard_deck_ext_docker/editor.py::history_entry` | `/hosts/{host_id}/stacks/{project}/history/{entry_id}` |
+| `extensions/docker/src/nodvard_deck_ext_docker/git_apply.py::applied` | `/hosts/{host_id}/stacks/{project}/git/applied` |
+| `extensions/docker/src/nodvard_deck_ext_docker/git_apply.py::volume_plan` | `/hosts/{host_id}/stacks/{project}/git/volume-plan` |
+| `extensions/docker/src/nodvard_deck_ext_docker/git_source.py::get_source` | `/hosts/{host_id}/stacks/{project}/git` |
+| `extensions/docker/src/nodvard_deck_ext_docker/git_watch.py::get_watch` | `/hosts/{host_id}/stacks/{project}/git/watch` |
+| `extensions/docker/src/nodvard_deck_ext_docker/new_stack.py::new_place` | `/hosts/{host_id}/new-stack` |
+| `extensions/docker/src/nodvard_deck_ext_docker/own_templates.py::own_templates` | `/own-templates` |
+| `extensions/docker/src/nodvard_deck_ext_docker/own_templates.py::own_template` | `/own-templates/{template_id}` |
+| `extensions/docker/src/nodvard_deck_ext_docker/portainer_move.py::move_plan` | `/hosts/{host_id}/stacks/{project}/from-portainer` |
+| `extensions/docker/src/nodvard_deck_ext_docker/registries.py::registry_state` | `/hosts/{host_id}/registries` |
+| `extensions/docker/src/nodvard_deck_ext_docker/stack_delete.py::delete_check` | `/hosts/{host_id}/stacks/{project}/delete` |
+| `extensions/docker/src/nodvard_deck_ext_docker/stack_update.py::update_plan` | `/hosts/{host_id}/stacks/{project}/update` |
+| `extensions/docker/src/nodvard_deck_ext_docker/stacks.py::stack_usage` | `/hosts/{host_id}/stacks/usage` |
+| `extensions/docker/src/nodvard_deck_ext_docker/stacks.py::stack_file` | `/hosts/{host_id}/stacks/{project}/file` |
+| `extensions/docker/src/nodvard_deck_ext_docker/templates.py::stack_templates` | `/stack-templates` |
+| `extensions/gameserver/src/nodvard_deck_ext_gameserver/__init__.py::server_details` | `/servers/{host_id}` |
+| `extensions/gameserver/src/nodvard_deck_ext_gameserver/__init__.py::server_details_full` | `/servers/{host_id}/details` |
+| `extensions/gameserver/src/nodvard_deck_ext_gameserver/bots/__init__.py::deletion_details` | `/bots/{bot_id}/deletion` |
+| `extensions/hello-world/src/nodvard_deck_ext_hello_world/__init__.py::protected_widget_data` | `/protected-widget` |
+| `extensions/npm/src/nodvard_deck_ext_npm/__init__.py::npm_overview` | `/summary` |
+| `extensions/npm/src/nodvard_deck_ext_npm/__init__.py::npm_address_check` | `/address-check` |
+| `extensions/pihole/src/nodvard_deck_ext_pihole/__init__.py::summary` | `/summary` |
+| `extensions/proxmox/src/nodvard_deck_ext_proxmox/__init__.py::guest_details` | `/guests/{host_id}/details` |
+| `extensions/proxmox/src/nodvard_deck_ext_proxmox/__init__.py::node_health` | `/nodes/{host_id}/health` |
+| `extensions/proxmox/src/nodvard_deck_ext_proxmox/__init__.py::task_log` | `/tasks/{connection}/{node}/log` |
+| `extensions/proxmox/src/nodvard_deck_ext_proxmox/__init__.py::updates_overview` | `/updates` |
+| `extensions/proxmox/src/nodvard_deck_ext_proxmox/__init__.py::storage_overview` | `/storage` |
+| `extensions/proxmox/src/nodvard_deck_ext_proxmox/certificate.py::show_certificate` | `/connections/{name}/certificate` |
+| `extensions/shield/src/nodvard_deck_ext_shield/__init__.py::search_history` | `/history` |
+| `extensions/shield/src/nodvard_deck_ext_shield/__init__.py::get_ai_models` | `/ai/models` |
+| `extensions/shield/src/nodvard_deck_ext_shield/checks.py::overview` | `/checks` |
+| `extensions/shield/src/nodvard_deck_ext_shield/defender_api.py::overview` | `/overview` |
+| `extensions/shield/src/nodvard_deck_ext_shield/defender_api.py::realtime_readiness` | `/realtime/readiness` |
+| `extensions/shield/src/nodvard_deck_ext_shield/defender_api.py::updates_overview` | `/updates` |
+| `extensions/shield/src/nodvard_deck_ext_shield/defender_api.py::guests_overview` | `/guests` |
+| `extensions/shield/src/nodvard_deck_ext_shield/defender_api.py::guard_overview` | `/guard` |
+| `extensions/shield/src/nodvard_deck_ext_shield/defender_api.py::fail2ban_settings` | `/hosts/{host_id}/fail2ban` |
+| `extensions/shield/src/nodvard_deck_ext_shield/guest_runs.py::guest_runs` | `/runs` |
+| `extensions/shield/src/nodvard_deck_ext_shield/reports.py::get_report` | `/reports/{report_id}` |
+| `extensions/shield/src/nodvard_deck_ext_shield/watch_templates.py::watch_templates` | `/defender/watch-templates` |
+| `extensions/system/src/nodvard_deck_ext_system/__init__.py::host_live` | `/hosts/{host_id}/live` |
+| `extensions/system/src/nodvard_deck_ext_system/__init__.py::host_info` | `/hosts/{host_id}/info` |
+| `extensions/system/src/nodvard_deck_ext_system/__init__.py::get_temp_limit` | `/hosts/{host_id}/temp-limit` |
+| `extensions/vaultwarden/src/nodvard_deck_ext_vaultwarden/__init__.py::summary` | `/summary` |
+
+## Gezielte Frontend-Fundstellen
+
+Die Suche nach `.limit(`, `[:n]`, `LIMIT`, `page_size`, `max_` und `slice(0,` ergab fachliche Kürzungen unter anderem bei Inventarimporten, Shield-Widgets, Synology-Problemen und Uptime-Kuma-Ausfällen. Sie sind keine eigenständigen Listen-APIs oder haben keinen Zähler. Der Wächter für Meldungen deckt die belegte Zähler-Liste mit 1008 Datensätzen ab. Shield bleibt ausdrücklich dem genannten Folgeauftrag vorbehalten.
+
+## Noch ungeprüft
+
+Listen externer Dienste lassen sich nicht mit der Test-Datenbank auf 1000 Einträge bringen. Für Proxmox prüft ein Verhaltenstest die Aufgabenroute gegen den lokalen API-Mock mit 1200 Aufgaben. Für Docker, Backups, Gameserver, Synology und die Shield-Fundliste gibt es hier keinen Datenbank-Lasttest. Listen ohne Zähler erhalten keinen Gleichheitstest.

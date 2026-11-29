@@ -242,6 +242,21 @@ describe("Übersicht für Einsteiger", () => {
     expect(screen.getByText("Automatische Quarantäne aus").className).toContain("amber");
   });
 
+  it("Quarantäne aus: Satz, was mit einem Fund passiert; bei an kein Satz", async () => {
+    stubFetch({ overview: { ...overviewOf([host("h1", "pi")]), config: { ...CONFIG, auto_quarantine: false } } });
+    const off = render(<SocPage />);
+    await screen.findByTestId("host-h1");
+    expect(screen.getByTestId("quarantine-off-hint")).toHaveTextContent(/Ein Fund bleibt offen, du bekommst eine Meldung und verschiebst ihn unter „Quarantäne“ per Knopf/);
+    // Auch eine selbst gewählte Einstellung: kein „Standard“ im Satz.
+    expect(screen.getByTestId("quarantine-off-hint")).not.toHaveTextContent(/Standard/);
+    off.unmount();
+
+    stubFetch({ overview: overviewOf([host("h1", "pi")]) });
+    render(<SocPage />);
+    await screen.findByTestId("host-h1");
+    expect(screen.queryByTestId("quarantine-off-hint")).toBeNull();
+  });
+
   it("nächster Schritt: ClamAV auf dem Server ohne Virenscanner installieren (mit Knopf)", async () => {
     const calls: Call[] = [];
     stubFetch({ overview: overviewOf([bare("h1", "test-pi")]) }, calls);

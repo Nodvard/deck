@@ -51,7 +51,9 @@ def _calm_row(connection: Connection) -> dict[str, Any]:
         notes.append(f"{s.pending} ausstehend")
     if s.maintenance:
         notes.append(f"{s.maintenance} in Wartung")
-    unknown = s.total - s.up - s.pending - s.maintenance - s.down
+    if s.paused:
+        notes.append(f"{s.paused} pausiert")
+    unknown = s.total - s.up - s.pending - s.maintenance - s.paused - s.down
     if unknown:
         notes.append(f"{unknown} unbekannt")
     return _row(

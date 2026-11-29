@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from nodvard_sdk.errors import NodvardError
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -521,7 +522,12 @@ async def _record_failure(exc: Exception, *, trigger: str, user_id: str | None) 
 
 
 async def _job_handler(lock_token: str | None = None, user_id: str | None = None, **_: Any) -> dict[str, Any]:
-    return await run_backup(trigger="manual" if lock_token else "schedule", user_id=user_id, lock_token=lock_token)
+    try:
+        return await run_backup(trigger="manual" if lock_token else "schedule", user_id=user_id, lock_token=lock_token)
+    except BackupError as exc:
+        # Der Job-Lauf zeigt nur Klartext von `NodvardError`. Was `run_backup` hier wirft, ist für Viewer geschrieben:
+        # feste Sätze, Name und Größe der Sicherung, Pfade im Datenordner, beim Zielordner nur der kurze Grund.
+        raise NodvardError(str(exc)) from None
 
 
 async def sync_job() -> None:
@@ -543,7 +549,7 @@ async def sync_job() -> None:
 
 async def start_manual_run(*, user_id: str) -> None:
     """Startet "Jetzt sichern": sperrt sofort (409, wenn schon eine läuft) und läuft als Job im Hintergrund
-    (Ergebnis im Job-Protokoll und unter `last_run`)."""
+    (Status im Job-Protokoll, Ergebnis unter `last_run`)."""
     from ..core.scheduler import get_scheduler_service
 
     async with session_scope() as session:
@@ -591,7 +597,7 @@ async def prepare_download(
         raise ValueError("Unbekannte Art der Verschlüsselung.")
     database_file(settings)  # NotSqlite früh melden
 
-    # Kein Job: Ein Job schreibt seine Parameter ins Laufprotokoll, und dort dürfte ein Einmal-Passwort nie landen.
+    # Kein Job: Das Einmal-Passwort soll nur in diesem Task leben und nicht als Parameter durch den Scheduler gehen.
     # Darum ein Hintergrund-Task mit Einmal-Ticket (`core/backup/tickets.py`).
     token = await _try_acquire("download")
     registry = get_ticket_registry()

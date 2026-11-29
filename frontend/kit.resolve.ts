@@ -13,6 +13,7 @@ export const kitDedupe = [
   "react",
   "react-dom",
   "react-router-dom",
+  "@tanstack/react-query",
   "@testing-library/react",
   "@testing-library/jest-dom",
   "yaml",

@@ -42,6 +42,12 @@ class ApiHandle(Protocol):
         """FastAPI-Dependency für ein persönliches Recht; ohne Anmeldung 401, ohne Recht 403."""
         ...
 
+    def access_watch(self, permission: str) -> Any:
+        """FastAPI-Dependency für Antworten, die lange offen bleiben (Live-Log): prüft das Recht wie
+        `require_permission` und liefert ein Objekt, dessen `await ended_reason()` `None` ergibt, solange Konto, Recht
+        und Anmeldung noch gelten, sonst den Grund als Satz."""
+        ...
+
     # Ohne `permission` verlangt der Kern nur eine gültige Anmeldung (401 ohne Token), keine bestimmte Berechtigung.
     # Routen, die Daten zeigen oder etwas ändern, setzen deshalb `permission=` oder prüfen selbst.
     #
@@ -400,8 +406,8 @@ class AuditHandle(Protocol):
 
 class WsHandle(Protocol):
     async def broadcast(self, channel: str, payload: dict[str, Any]) -> None:
-        """Kanal wird automatisch zu ext.<ext_id>.<channel> erweitert. Nach einer Umbenennung (`legacy_ids`)
-        geht dieselbe Nachricht zusätzlich an die Kanäle der alten Kennungen."""
+        """Kanal wird automatisch zu ext.<ext_id>.<channel> erweitert, auch nach einer Umbenennung nur mit der
+        heutigen Kennung."""
         ...
 
 
@@ -430,7 +436,10 @@ class DbHandle(Protocol):
 class HttpHandle(Protocol):
     """Ausgehende HTTP-Aufrufe mit `net.outbound`; mit nur `net.outbound:<cidr>` gehen nur IP-Adressen aus diesen
     Bereichen, ein DNS-Name braucht das freie Recht, und `insecure_tls=True` (je Aufruf) braucht zusätzlich
-    `net.outbound.insecure_tls`, sonst `PermissionDenied`."""
+    `net.outbound.insecure_tls`, sonst `PermissionDenied`.
+
+    Loopback, link-lokale und unspezifizierte Adressen sind auch mit dem freien Recht gesperrt, geprüft an der
+    aufgelösten Adresse; erlaubt nur mit einem Eintrag `net.outbound:<cidr>` ganz in so einem Netz."""
 
     async def get(
         self, url: str, *, insecure_tls: bool = False, pinned_sha256: str | None = None, **kwargs: Any
@@ -490,6 +499,9 @@ class ExtensionContext(Protocol):
     data_dir: PurePosixPath
     """Beschreibbares Verzeichnis unter /data/ext/<ext_id>/ — z. B. für das Git-Repo
     des Script-Repositories."""
+    instance_file: PurePosixPath
+    """Kennungsdatei einer Installation ohne Docker (`NODVARD_DECK_INSTANCE_FILE`), immer absolut. Derselbe Pfad gilt
+    auf fremden Servern, wenn ein Modul dort nach einer Deck-Installation sucht."""
 
     api: ApiHandle
     ui: UiHandle

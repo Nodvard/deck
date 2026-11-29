@@ -8,6 +8,7 @@ import json
 import shlex
 import sys
 import time
+import types
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -27,15 +28,39 @@ PASSWORD = "test-password-123"
 EXTENSIONS = Path(__file__).resolve().parents[2] / "extensions"
 
 
+EXT_IDS = ("system", "terminal", "docker", "shield", "inventory", "npm", "gameserver")
+
+
+def _drop_extension_modules():
+    prefixes = tuple(f"nodvard_deck_ext_{ext_id}" for ext_id in EXT_IDS)
+    for name in list(sys.modules):
+        if name.startswith(prefixes):
+            del sys.modules[name]
+
+
 @pytest.fixture
 def extension_imports(monkeypatch):
-    ext_ids = ("system", "terminal", "docker", "shield", "inventory", "npm", "gameserver")
-    for ext_id in ext_ids:
+    # Reste aus früheren Tests (Paket aus einem gelöschten Ordner) dürfen den Import nicht abfangen.
+    _drop_extension_modules()
+    for ext_id in EXT_IDS:
         monkeypatch.syspath_prepend(str(EXTENSIONS / ext_id / "src"))
     yield
-    for name in list(sys.modules):
-        if name.startswith(tuple(f"nodvard_deck_ext_{ext_id}" for ext_id in ext_ids)):
-            del sys.modules[name]
+    _drop_extension_modules()
+
+
+@pytest.fixture
+def stale_extension_modules(monkeypatch, tmp_path):
+    gone = tmp_path / "gelöscht"
+    for ext_id in EXT_IDS:
+        stale = types.ModuleType(f"nodvard_deck_ext_{ext_id}")
+        stale.__path__ = [str(gone)]
+        monkeypatch.setitem(sys.modules, stale.__name__, stale)
+
+
+def test_extension_imports_ignore_stale_modules(stale_extension_modules, extension_imports):
+    from nodvard_deck_ext_docker import new_stack
+
+    assert Path(new_stack.__file__).is_relative_to(EXTENSIONS / "docker" / "src")
 
 
 async def _login(client, db_session, name, *, permissions=None):
@@ -283,9 +308,19 @@ async def test_scheduled_warnings_use_real_ssh(ssh_api, fake_probe):
     async with session_scope() as session:
         job = await jobs_service.get_job_by_key(session, ext_id="system", ext_job_key="warnung")
     lines = []
-    status, _, error = await get_scheduler_service()._await_handler(job.id, "warn-test", handler, {}, "schedule", lines)
+    results = []
+
+    async def capturing(**params):
+        results.append(await handler(**params))
+        return results[-1]
+
+    status, _, error = await get_scheduler_service()._await_handler(
+        job.id, "warn-test", capturing, {}, "schedule", lines
+    )
     assert (status, error) == ("succeeded", None)
-    assert "'checked': 1, 'unreachable': 0, 'notified': 1" in lines[-1]
+    assert [(r["checked"], r["unreachable"], r["notified"]) for r in results] == [(1, 0, 1)]
+    assert lines[-1].endswith("Ergebnis: dict")
+    assert "checked" not in lines[-1]
 
 
 @pytest.fixture

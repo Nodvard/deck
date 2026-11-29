@@ -1,0 +1,252 @@
+"""Shield: automatische Quarantäne ab Werk aus, bestehende Installationen behalten ihr Verhalten."""
+
+from __future__ import annotations
+
+import sys
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from nodvard_sdk import Host
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+EXT_DIR = Path(__file__).resolve().parents[2] / "extensions" / "shield"
+NOW = datetime.now(UTC)
+
+
+@pytest.fixture
+def mods(monkeypatch):
+    monkeypatch.syspath_prepend(str(EXT_DIR / "src"))
+    from nodvard_deck_ext_shield import antivirus, defender, models
+
+    yield SimpleNamespace(av=antivirus, defender=defender, models=models)
+    for name in list(sys.modules):
+        if name.startswith("nodvard_deck_ext_shield"):
+            del sys.modules[name]
+
+
+@pytest.fixture
+async def shield(mods):
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(mods.models.Base.metadata.create_all)
+    maker = async_sessionmaker(engine, expire_on_commit=False)
+    stored: dict = {}
+    host = Host(id="h1", name="pi", display_name="pi", address="192.0.2.10")
+    notes: list = []
+
+    @asynccontextmanager
+    async def session():
+        async with maker() as s:
+            yield s
+            await s.commit()
+
+    async def get():
+        return dict(stored)
+
+    async def update(key, transform):
+        stored[key] = transform(stored.get(key))
+
+    async def noop(*_a, **_k):
+        return None
+
+    async def send(note):
+        notes.append(note)
+
+    async def host_get(host_id):
+        return host if host_id == host.id else None
+
+    async def host_list(tag=None):
+        return [host]
+
+    ctx = SimpleNamespace(
+        db=SimpleNamespace(session=session), settings=SimpleNamespace(get=get, update=update),
+        hosts=SimpleNamespace(get=host_get, list=host_list), audit=SimpleNamespace(log=noop),
+        notify=SimpleNamespace(send=send), ws=SimpleNamespace(broadcast=noop),
+    )
+    defender = mods.defender.Defender(ctx)
+    moved: list[str] = []
+
+    async def quarantine(finding_id, *, actor):
+        moved.append(finding_id)
+        return True, "verschoben"
+
+    defender.quarantine = quarantine
+    try:
+        yield SimpleNamespace(defender=defender, stored=stored, maker=maker, host=host, moved=moved, notes=notes, mods=mods)
+    finally:
+        await engine.dispose()
+
+
+def _rows(models) -> dict:
+    return {
+        "scan": models.ScanRecord(id="s0", host_id="h1", host_name="pi", kind="quick", paths=["/tmp"], trigger="schedule",
+                                  status="clean", infected=0, started_at=NOW),
+        "finding": models.FindingRecord(id="f0", host_id="h1", host_name="pi", path="/tmp/x", signature="X",
+                                        status="ignored", detected_at=NOW),
+        "audit": models.AuditRecord(id="a0", host_id="h1", host_name="pi", status="ok", created_at=NOW),
+        "baseline": models.BaselineRecord(id="h1:ports", host_id="h1", kind="ports", data={}, updated_at=NOW),
+        "event": models.SecurityEventRecord(id="e0", host_id="h1", host_name="pi", kind="logins", severity="info", title="t",
+                                          created_at=NOW),
+        "incident": models.IncidentRecord(id="i0", host_id="h1", host_name="pi", target="web", message="t", status="open",
+                                          created_at=NOW),
+    }
+
+
+async def _add(shield, row) -> None:
+    async with shield.maker() as s:
+        s.add(row)
+        await s.commit()
+
+
+async def test_fresh_installation_stores_off(shield):
+    assert await shield.defender.settle_auto_quarantine() is False
+    assert shield.stored == {"auto_quarantine": False}
+
+
+@pytest.mark.parametrize("kind", ["scan", "finding", "audit", "baseline", "event", "incident"])
+async def test_installation_with_shield_data_keeps_quarantine_on(shield, kind):
+    await _add(shield, _rows(shield.mods.models)[kind])
+    assert await shield.defender.settle_auto_quarantine() is True
+    assert shield.stored == {"auto_quarantine": True}
+
+
+async def test_settings_saved_before_the_first_start_do_not_count(shield):
+    shield.stored["quick_scan_cron"] = "30 3 * * *"
+    assert await shield.defender.settle_auto_quarantine() is False
+    assert shield.stored == {"quick_scan_cron": "30 3 * * *", "auto_quarantine": False}
+
+
+@pytest.mark.parametrize("value", [True, False])
+async def test_a_saved_value_is_never_changed(shield, value):
+    shield.stored["auto_quarantine"] = value
+    await _add(shield, _rows(shield.mods.models)["scan"])
+    assert await shield.defender.settle_auto_quarantine() is None
+    assert shield.stored == {"auto_quarantine": value}
+
+
+async def test_settling_twice_keeps_the_first_decision(shield):
+    assert await shield.defender.settle_auto_quarantine() is False
+    await _add(shield, _rows(shield.mods.models)["scan"])
+    assert await shield.defender.settle_auto_quarantine() is None
+    assert shield.stored == {"auto_quarantine": False}
+
+
+async def _record(shield, kind: str, settings: dict) -> None:
+    await _add(shield, shield.mods.models.ScanRecord(
+        id="s1", host_id="h1", host_name="pi", kind=kind, paths=["/tmp"], trigger="schedule", status="running",
+        infected=0, started_at=NOW,
+    ))
+    result = shield.mods.av.ScanResult(status="infected", infected=1, files_scanned=1, findings=[("/tmp/eicar", "Test.Eicar")])
+    await shield.defender._record_scan(shield.host, "s1", kind, result, "", 10, settings)
+
+
+@pytest.mark.parametrize("kind", ["quick", "deep", "watch"])
+async def test_scheduled_scan_and_watcher_without_saved_value_leave_findings_open(shield, kind):
+    await _record(shield, kind, {})
+    assert shield.moved == []
+    findings = await shield.defender.list_findings()
+    assert [(f["status"], f["note"]) for f in findings] == [("detected", None)]
+    assert "Noch nicht in Quarantäne" in shield.notes[0].body
+
+
+@pytest.mark.parametrize("kind", ["quick", "watch"])
+async def test_switched_on_quarantine_still_moves_findings(shield, kind):
+    await _record(shield, kind, {"auto_quarantine": True})
+    assert len(shield.moved) == 1
+
+
+async def test_held_note_only_when_quarantine_is_switched_on(shield):
+    await _add(shield, shield.mods.models.ScanRecord(
+        id="s1", host_id="h1", host_name="pi", kind="quick", paths=["/tmp"], trigger="manual", status="running",
+        infected=0, started_at=NOW,
+    ))
+    result = shield.mods.av.ScanResult(status="infected", infected=1, files_scanned=1, findings=[("/tmp/eicar", "Test.Eicar")])
+    await shield.defender._record_scan(shield.host, "s1", "quick", result, "", 10, {}, may_quarantine=False)
+    findings = await shield.defender.list_findings()
+    assert [f["note"] for f in findings] == [None]
+
+
+def test_schema_default_is_off():
+    import json
+
+    schema = json.loads((EXT_DIR / "settings.schema.json").read_text(encoding="utf-8"))
+    spec = schema["properties"]["auto_quarantine"]
+    assert spec["default"] is False
+    assert spec["description"].startswith("Ab Werk aus")
+
+
+@pytest.fixture
+async def shield_tables(db_session):
+    import importlib.util
+
+    name = "_shield_models_for_auto_quarantine_tests"
+    spec = importlib.util.spec_from_file_location(name, EXT_DIR / "src" / "nodvard_deck_ext_shield" / "models.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+        conn = await db_session.connection()
+        await conn.run_sync(module.Base.metadata.create_all)
+        yield module
+    finally:
+        sys.modules.pop(name, None)
+
+
+async def _enable_shield(client, db_session, test_settings, before: dict | None = None) -> dict:
+    from nodvard_deck.ext.runtime import get_extension_runtime
+    from nodvard_deck.models import ExtensionRecord
+    from nodvard_deck.services import extensions as extensions_service
+
+    test_settings.extensions_dir = EXT_DIR.parent
+    await extensions_service.discover_and_sync(db_session, test_settings)
+    await client.post("/api/v1/auth/bootstrap", json={"username": "owner1", "password": "correct-horse-battery", "setup_code": "TEST-CODE-2345"})
+    login = await client.post("/api/v1/auth/login", json={"username": "owner1", "password": "correct-horse-battery"})
+    owner = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    if before:
+        saved = await client.put("/api/v1/extensions/shield/settings", json={"values": before}, headers=owner)
+        assert saved.status_code == 200, saved.text
+    enabled = await client.post("/api/v1/extensions/shield/enable", headers=owner)
+    assert enabled.status_code == 200, enabled.text
+    db_session.expire_all()
+    record = await db_session.get(ExtensionRecord, get_extension_runtime().store_id("shield"))
+    return dict(record.settings or {})
+
+
+@pytest.mark.asyncio
+async def test_real_app_fresh_installation_starts_with_quarantine_off(client, db_session, test_settings, shield_tables):
+    assert (await _enable_shield(client, db_session, test_settings))["auto_quarantine"] is False
+
+
+@pytest.mark.asyncio
+async def test_real_app_setting_saved_before_enabling_keeps_quarantine_off(client, db_session, test_settings, shield_tables):
+    settings = await _enable_shield(client, db_session, test_settings, before={"quick_scan_cron": "30 3 * * *"})
+    assert settings["quick_scan_cron"] == "30 3 * * *"
+    assert settings["auto_quarantine"] is False
+
+
+@pytest.mark.asyncio
+async def test_real_app_installation_with_scans_keeps_quarantine_on(client, db_session, test_settings, shield_tables):
+    db_session.add(shield_tables.ScanRecord(
+        id="s0", host_id="h1", host_name="pi", kind="quick", paths=["/tmp"], trigger="schedule", status="clean",
+        infected=0, started_at=NOW,
+    ))
+    await db_session.commit()
+    assert (await _enable_shield(client, db_session, test_settings))["auto_quarantine"] is True
+
+
+async def test_a_value_saved_meanwhile_is_kept(shield):
+    shield.stored["auto_quarantine"] = True
+
+    async def read_before_the_save():
+        return {}
+
+    shield.defender._settings = read_before_the_save
+    await shield.defender.settle_auto_quarantine()
+    assert shield.stored == {"auto_quarantine": True}
+
+
+async def test_overview_shows_quarantine_off_without_saved_value(shield):
+    assert (await shield.defender.overview())["config"]["auto_quarantine"] is False

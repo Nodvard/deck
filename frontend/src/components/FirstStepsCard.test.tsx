@@ -171,6 +171,17 @@ describe("buildFirstSteps", () => {
     expect(modules.text).toContain("Proxmox VE braucht noch");
     expect(steps.find((s) => s.id === "push")?.done).toBe(false);
   });
+
+  it.each([false, true])("Module: ein vorhandenes Modul mit needs_setup=%s bestimmt den Fortschritt", (needsSetup) => {
+    const steps = buildFirstSteps({
+      ...base,
+      extensions: [ext("hello-world", { unavailable: true }), ext("proxmox", { needs_setup: needsSetup })],
+    });
+    const modules = steps.find((s) => s.id === "modules")!;
+    expect(modules.title).toBe("Module einrichten");
+    expect(modules.done).toBe(!needsSetup);
+    expect(modules.to).toBe(needsSetup ? "/settings/extensions/proxmox" : "/settings/extensions");
+  });
 });
 
 describe("FirstStepsCard", () => {
@@ -190,6 +201,16 @@ describe("FirstStepsCard", () => {
     expect(screen.queryByTestId("first-step-backup")).toBeNull();
   });
 
+  it("fehlende eingeschaltete Module erledigen den Modul-Schritt nicht", async () => {
+    world.extensions.push(ext("hello-world", { unavailable: true }), ext("network", { unavailable: true }));
+    renderCard();
+    await screen.findByRole("heading", { name: "Erste Schritte" });
+    expect(step("modules")).toHaveAttribute("data-done", "false");
+    expect(within(step("modules")).getByText("Module einschalten", { exact: false })).toBeInTheDocument();
+    expect(within(step("modules")).getByRole("link", { name: "Module ansehen" })).toHaveAttribute("href", "/settings/extensions");
+    expect(screen.getByText("0 von 6 erledigt")).toBeInTheDocument();
+  });
+
   it("Häkchen entstehen aus den Daten: Server, Zugang, Verbindung, Module, Push, Widget", async () => {
     world.hosts = [host("pi", { credential: ssh, status: "up", login_ok_at: "2026-10-01T09:00:00Z" })];
     world.extensions = [ext("terminal"), ext("ntfy", { needs_setup: true })];
@@ -203,6 +224,15 @@ describe("FirstStepsCard", () => {
     }
     expect(step("push")).toHaveAttribute("data-done", "false");
     expect(within(step("push")).getByRole("link", { name: "Jetzt einrichten" })).toHaveAttribute("href", "/settings/extensions/ntfy");
+  });
+
+  it("ein fehlendes eingeschaltetes Push-Modul lässt den Schritt und den Handlungslink offen", async () => {
+    world.extensions = [ext("terminal"), ext("ntfy", { unavailable: true })];
+    renderCard();
+    await screen.findByRole("heading", { name: "Erste Schritte" });
+    expect(step("push")).toHaveAttribute("data-done", "false");
+    expect(within(step("push")).getByRole("link", { name: "Module ansehen" })).toHaveAttribute("href", "/settings/extensions");
+    expect(screen.getByText("1 von 6 erledigt")).toBeInTheDocument();
   });
 
   it("ein ausgeblendetes Widget zählt nicht als Widget auf dem Dashboard", async () => {

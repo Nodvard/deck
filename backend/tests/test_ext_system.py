@@ -76,10 +76,32 @@ def test_parses_the_real_pi_output():
         {"package": "openssl", "security": True},
     ]
     assert (info["reboot_required"], info["temperature_c"]) == (False, 44.3)
-    # Swap zu 71 % belegt und ein Sicherheits-Update -- genau das soll auffallen.
-    assert [f["text"] for f in summary_findings(info)] == [
-        "Swap zu 71 % belegt – RAM knapp", "1 Sicherheits-Update(s) ausstehend",
+    assert [f["text"] for f in summary_findings(info)] == ["1 Sicherheits-Update(s) ausstehend"]
+
+
+def test_swap_warning_requires_high_swap_and_scarce_available_ram():
+    info = parse_system_info(PI)
+    info["updates"] = []
+    assert info["swap_used"] / info["swap_total"] > 0.5
+    assert summary_findings(info) == []
+
+    info["mem_available"] = info["mem_total"] * 0.2
+    assert summary_findings(info) == [
+        {"tone": "warn", "text": "Swap zu 71 % belegt, RAM knapp"},
     ]
+
+    info["mem_available"] = None
+    assert summary_findings(info) == []
+
+
+@pytest.mark.parametrize("virt", ["lxc", "lxc-libvirt"])
+def test_lxc_info_omits_node_measurements(virt):
+    info = parse_system_info(PI + f"@@virt\n{virt}\n")
+    assert info["temperature_c"] is None
+    assert info["cpu_percent"] is None
+    assert info["load"] == []
+    assert info["mem_total"] == 3885880 * 1024
+    assert info["disks"][0]["mount"] == "/"
 
 
 def test_running_services_are_listed_sorted_and_only_services():
@@ -93,6 +115,25 @@ def test_script_lists_running_services():
     from nodvard_deck_ext_system.sysinfo import SCRIPT
 
     assert "@@services" in SCRIPT and "--state=running" in SCRIPT
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="braucht eine echte POSIX-Shell")
+@pytest.mark.parametrize(("active", "expected"), [(True, ["nginx.service"]), (False, ["clamav-freshclam-once.service", "nginx.service"])])
+def test_failed_services_ignore_freshclam_once_only_while_daemon_runs(tmp_path, active, expected):
+    from nodvard_deck_ext_system.sysinfo import FAILED_UNITS_CMD
+
+    systemctl = tmp_path / "systemctl"
+    systemctl.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = list-units ]; then printf 'clamav-freshclam-once.service loaded failed failed\\nnginx.service loaded failed failed\\n'; exit 0; fi\n"
+        f"[ \"$*\" = 'is-active --quiet clamav-freshclam' ] && exit {0 if active else 3}\n"
+        "exit 1\n"
+    )
+    systemctl.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:/usr/bin:/bin"}
+    out = subprocess.run(["/bin/sh", "-c", FAILED_UNITS_CMD], env=env, capture_output=True, text=True, check=True)
+
+    assert out.stdout.splitlines() == expected
 
 
 # Antwortet wie apt auf einem deutsch eingestellten Debian 13: die Marke ist übersetzt, nur mit LC_ALL=C englisch.
@@ -276,12 +317,13 @@ def test_widget_row_worst_first_and_unreachable_is_danger():
 
     host = SimpleNamespace(id="h1", name="heimserver", display_name="Heimserver")
     info = parse_system_info(PI)
+    info["mem_available"] = info["mem_total"] * 0.2
     info["findings"] = summary_findings(info)
     assert widget_row(host, info, None) == {
-        "name": "Heimserver", "host_id": "h1", "kind": "Server", "summary": "Swap zu 71 % belegt – RAM knapp",
+        "name": "Heimserver", "host_id": "h1", "kind": "Server", "summary": "Swap zu 71 % belegt, RAM knapp",
         "badge": "2 Befunde", "tone": "warn",
         "reachable": True,
-        "cpu_percent": 3.0, "mem_percent": 44,  # fuer die Server-Kacheln der System-Seite
+        "cpu_percent": 3.0, "mem_percent": 80,  # für die Server-Kacheln der System-Seite
     }
     ok = {**info, "findings": []}
     assert widget_row(host, ok, None)["summary"] == "Debian GNU/Linux 13 (trixie) – alles in Ordnung"

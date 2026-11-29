@@ -43,6 +43,7 @@ FAILURE_KINDS = (
     "copy_unusable",      # die Kopie für den Rückweg fehlt oder ist kaputt
     "db_unreadable",      # die Datenbank ist nicht lesbar
     "rollback_failed",    # der Rückweg einer Wiederherstellung ist gescheitert / unlesbares Journal
+    "old_env_names",      # alte Einstellungsnamen mit Datenbezug ohne neuen Namen, es wurde nichts verändert
     "unexpected",         # sonst etwas Unerwartetes
 )
 MIGRATION_STATES = ("running", "ok", "failed", "reverted")

@@ -73,7 +73,7 @@ async def test_enable_hello_world_registers_page_widget_and_mounts_router(db_ses
     record = await db_session.get(ExtensionRecord, "hello-world")
     assert record.state == "enabled", record.last_error
     assert record.granted_permissions == [
-        "schedule.register", "audit.write", "secrets.read:hello-*", "notify.send",
+        "hosts.read", "schedule.register", "audit.write", "secrets.read:hello-*", "notify.send",
     ]
 
     runtime = get_extension_runtime()
@@ -574,10 +574,7 @@ async def _stored(db_session, ext_id: str) -> tuple[str, str | None]:
 
 @pytest.mark.asyncio
 async def test_extension_missing_at_boot_stays_enabled_and_loads_again_when_back(tmp_path, db_session, test_settings):
-    """Rueckweg aufs alte Image oder noch nicht kopierter Ordner: fehlt eine eingeschaltete
-    Erweiterung beim Start, bleibt sie eingeschaltet (nur `last_error` sagt, warum sie nicht
-    laeuft). Kommt sie zurueck, laedt der naechste Start sie wieder -- ohne dass jemand sie von
-    Hand erneut einschaltet."""
+    """Fehlende mitgelieferte Module behalten ihre Aktivierung ohne Fehler bis zur Rückkehr."""
     ext_dir = _write_simple_extension(tmp_path)
     settings = test_settings.model_copy(update={"extensions_dir": tmp_path / "extensions"})
     app = FastAPI()
@@ -597,18 +594,18 @@ async def test_extension_missing_at_boot_stays_enabled_and_loads_again_when_back
 
     state, last_error = await _stored(db_session, "gone-ext")
     assert state == "enabled"
-    assert last_error is not None and "nicht gefunden" in last_error
+    assert last_error is None
     record = await db_session.get(ExtensionRecord, "gone-ext")
-    assert record.last_error_at is not None
+    assert record.last_error_at is None
     assert "gone-ext" not in get_extension_runtime().loaded
 
-    # Ein weiterer Start ohne den Ordner aendert daran nichts.
+    # Ein weiterer Start ohne den Ordner ändert daran nichts.
     reset_extension_runtime()
     await extensions_service.discover_and_sync(db_session, settings)
     await extensions_service.load_enabled_from_registry(app, db_session, settings)
-    assert (await _stored(db_session, "gone-ext"))[0] == "enabled"
+    assert await _stored(db_session, "gone-ext") == ("enabled", None)
 
-    # Ordner ist zurueck: der naechste Start laedt sie wieder und raeumt die Fehlermeldung weg.
+    # Ordner ist zurück: der nächste Start lädt sie wieder.
     shutil.move(str(away), str(ext_dir))
     reset_extension_runtime()
     await extensions_service.discover_and_sync(db_session, settings)
@@ -622,8 +619,9 @@ async def test_extension_missing_at_boot_stays_enabled_and_loads_again_when_back
 
 
 @pytest.mark.asyncio
-async def test_boot_with_missing_extension_does_not_stop_the_others(db_session, test_settings):
-    """Die fehlende Erweiterung bricht den Start der anderen nicht ab (Fehler-Isolation)."""
+@pytest.mark.parametrize("source", ["bundled", "pip"])
+async def test_boot_with_missing_extension_does_not_stop_the_others(db_session, test_settings, source):
+    """Eine fehlende Erweiterung bricht den Start der anderen nicht ab."""
     settings = _real_settings(test_settings)
     app = FastAPI()
     app.state.ext_mount_index = len(app.router.routes)
@@ -631,7 +629,7 @@ async def test_boot_with_missing_extension_does_not_stop_the_others(db_session, 
     await extensions_service.discover_and_sync(db_session, settings)
     db_session.add(
         ExtensionRecord(
-            id="gone-ext", version="0.1.0", api_version="0.1", state="enabled", source="bundled", manifest={}
+            id="gone-ext", version="0.1.0", api_version="0.1", state="enabled", source=source, manifest={}
         )
     )
     (await db_session.get(ExtensionRecord, "hello-world")).state = "enabled"
@@ -642,7 +640,14 @@ async def test_boot_with_missing_extension_does_not_stop_the_others(db_session, 
     assert (await _stored(db_session, "hello-world")) == ("enabled", None)
     assert "hello-world" in get_extension_runtime().loaded
     state, last_error = await _stored(db_session, "gone-ext")
-    assert state == "enabled" and last_error
+    assert state == "enabled"
+    record = await db_session.get(ExtensionRecord, "gone-ext")
+    if source == "pip":
+        assert last_error is not None and "nicht gefunden" in last_error
+        assert record.last_error_at is not None
+    else:
+        assert last_error is None
+        assert record.last_error_at is None
 
     await extensions_service.disable_extension(app, db_session, "hello-world")
 

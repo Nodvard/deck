@@ -12,6 +12,7 @@ from nodvard_sdk import ActionResult, Actor, DryRunReport, Risk
 from nodvard_sdk.actions import ActionRequest
 from nodvard_sdk.errors import NodvardError
 
+from . import demo
 from .connector import ProxmoxBackupApiError, ProxmoxBackupConnector
 from .failure_text import explain, relevant_lines
 from .job_edit import (
@@ -257,7 +258,7 @@ class ProxmoxBackupProvider:
                             "retention": retention_label(job.get("prune-backups")),
                         }
                     )
-        return rows
+        return rows + await demo.jobs(self._ctx)
 
     async def unprotected(self) -> dict[str, Any]:
         """Gäste ohne Backup-Job, je Verbindung; eine nicht erreichbare Verbindung wird gemeldet, nicht verschwiegen."""
@@ -341,6 +342,8 @@ class ProxmoxBackupProvider:
     async def resolve_job(self, job_ref: str) -> tuple[str, str, str, ProxmoxBackupConnector]:
         """Wie `resolve_job_ref`, dazu die Verbindung. Eine alte Kennung gilt nur mit genau zwei Trennern `--`,
         unabhängig davon, welche Verbindungen gerade eingerichtet sind."""
+        if await demo.find_job(self._ctx, job_ref) is not None:
+            raise NodvardError("Beispieldaten können nur angesehen werden.")
         if "--" not in job_ref:
             try:
                 connection, job_id, vmid = _parse_job_ref(job_ref)
@@ -378,6 +381,8 @@ class ProxmoxBackupProvider:
         return await self._guest_tasks(connection, connector, tasks, vmid, group_job=group)
 
     async def job_history(self, job_ref: str) -> list[dict[str, Any]]:
+        if (job := await demo.find_job(self._ctx, job_ref)) is not None:
+            return demo.history(job)
         connection, job_id, vmid = await self.resolve_job_ref(job_ref)
         connector = await self._connector_for(connection)
         return [
@@ -397,6 +402,8 @@ class ProxmoxBackupProvider:
         """Grund für den neuesten fehlgeschlagenen Lauf des Jobs für den Gast (oder den Lauf `upid`), in Klartext.
 
         `None` ohne solchen Lauf; ist das Protokoll nicht lesbar (Recht `Sys.Audit` fehlt), zählt nur der Status."""
+        if (job := await demo.find_job(self._ctx, job_ref)) is not None:
+            return demo.failure(job, upid)
         connection, job_id, vmid = await self.resolve_job_ref(job_ref)
         connector = await self._connector_for(connection)
         task = next(

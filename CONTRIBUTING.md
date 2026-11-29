@@ -26,6 +26,14 @@ the [LICENSE](LICENSE). The sections below help with that.
 
 ## Development setup
 
+Development requires the source tree from [nodvard/deck](https://github.com/nodvard/deck), which also
+contains the Dock edition. If you do not have a clone yet, clone it and enter its folder first:
+
+```bash
+git clone https://github.com/nodvard/deck.git
+cd deck
+```
+
 See the *Development* section of the [README](README.en.md). In short:
 
 ```bash

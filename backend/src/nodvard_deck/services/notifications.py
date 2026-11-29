@@ -6,13 +6,14 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from nodvard_sdk import Notification as SdkNotification
 from nodvard_sdk import Severity
 from nodvard_sdk.capabilities import NotificationChannel
 from nodvard_sdk.errors import NotificationNotDelivered, NotificationSkipped
-from sqlalchemy import ColumnElement, Text, delete, insert, literal, or_, select
+from sqlalchemy import ColumnElement, Text, and_, delete, func, insert, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core import maintenance
@@ -220,6 +221,11 @@ def _neutral_body(payload: dict) -> str:
     return payload.get("neutral_body") or NEUTRAL_ACTOR_BODY
 
 
+def _before_cursor(before: tuple[datetime, str]) -> ColumnElement[bool]:
+    ts, notification_id = before
+    return or_(Notification.ts < ts, and_(Notification.ts == ts, Notification.id < notification_id))
+
+
 async def list_notifications(
     session: AsyncSession,
     *,
@@ -227,17 +233,37 @@ async def list_notifications(
     limit: int = 100,
     offset: int = 0,
     viewer_id: str | None = None,
+    before: tuple[datetime, str] | None = None,
+    include_next: bool = False,
 ) -> list[Notification]:
-    """Mit `viewer_id` fehlen Kontomeldungen zu anderen Konten als diesem."""
-    stmt = select(Notification).order_by(Notification.ts.desc())
+    """Mit `viewer_id` fehlen fremde Kontomeldungen; `include_next` lädt eine zusätzliche Zeile zur Seitenerkennung."""
+    stmt = select(Notification).order_by(Notification.ts.desc(), Notification.id.desc())
     if viewer_id is not None:
         stmt = stmt.where(own_accounts_only(viewer_id))
     if unread is True:
         stmt = stmt.where(Notification.read_at.is_(None))
     elif unread is False:
         stmt = stmt.where(Notification.read_at.isnot(None))
-    stmt = stmt.limit(min(limit, 1000)).offset(max(offset, 0))
+    if before is not None:
+        stmt = stmt.where(_before_cursor(before))
+    stmt = stmt.limit(min(limit, 1000) + int(include_next)).offset(max(offset, 0))
     return list((await session.execute(stmt)).scalars().all())
+
+
+async def notification_count(
+    session: AsyncSession, *, unread: bool | None = None, viewer_id: str | None = None,
+    before: tuple[datetime, str] | None = None,
+) -> int:
+    stmt = select(func.count()).select_from(Notification)
+    if viewer_id is not None:
+        stmt = stmt.where(own_accounts_only(viewer_id))
+    if unread is True:
+        stmt = stmt.where(Notification.read_at.is_(None))
+    elif unread is False:
+        stmt = stmt.where(Notification.read_at.isnot(None))
+    if before is not None:
+        stmt = stmt.where(_before_cursor(before))
+    return int((await session.execute(stmt)).scalar_one())
 
 
 async def get_notification(
@@ -250,12 +276,7 @@ async def get_notification(
 
 
 async def unread_count(session: AsyncSession, *, viewer_id: str | None = None) -> int:
-    from sqlalchemy import func
-
-    stmt = select(func.count()).select_from(Notification).where(Notification.read_at.is_(None))
-    if viewer_id is not None:
-        stmt = stmt.where(own_accounts_only(viewer_id))
-    return int((await session.execute(stmt)).scalar_one())
+    return await notification_count(session, unread=True, viewer_id=viewer_id)
 
 
 async def mark_all_read(session: AsyncSession) -> int:

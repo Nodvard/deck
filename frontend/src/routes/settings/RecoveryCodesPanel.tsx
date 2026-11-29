@@ -6,7 +6,8 @@
 import { Copy, Download } from "lucide-react";
 import { useState } from "react";
 
-import { Button, Notice, NoticeLine } from "./ui";
+import { saveFile } from "../../lib/download";
+import { Button, Notice, NoticeLine, errorText } from "./ui";
 
 export function RecoveryCodesPanel({ codes, username, onDone }: { codes: string[]; username: string; onDone: () => void }) {
   const [notice, setNotice] = useState<Notice>(null);
@@ -23,12 +24,8 @@ export function RecoveryCodesPanel({ codes, username, onDone }: { codes: string[
 
   function download() {
     const header = `Wiederherstellungs-Codes für ${username}\nJeder Code funktioniert genau einmal anstelle des Authenticator-Codes.\n\n`;
-    const url = URL.createObjectURL(new Blob([header + text + "\n"], { type: "text/plain;charset=utf-8" }));
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = "wiederherstellungs-codes.txt";
-    link.click();
-    URL.revokeObjectURL(url);
+    saveFile(new Blob([header + text + "\n"], { type: "text/plain;charset=utf-8" }), "wiederherstellungs-codes.txt")
+      .catch((err) => setNotice({ kind: "error", text: `Speichern hat nicht geklappt: ${errorText(err)}` }));
   }
 
   return (

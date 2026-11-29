@@ -72,7 +72,7 @@ export function SettingsLayout(): JSX.Element {
       <nav aria-label="Einstellungen" className="lg:w-60 lg:flex-none">
         <h1 className="mb-3 px-2 text-xs font-semibold text-white/40">Einstellungen</h1>
         <div className="relative">
-          <ul ref={styleRef(fadeStyle(edges), bar)} className="flex gap-1 overflow-x-auto lg:flex-col">
+          <ul ref={styleRef(fadeStyle(edges), bar)} className="flex gap-1 overflow-x-auto pb-1 lg:flex-col lg:pb-0">
             {sections.map(({ path, label, description, icon: Icon }) => (
               <li key={path}>
                 <NavLink

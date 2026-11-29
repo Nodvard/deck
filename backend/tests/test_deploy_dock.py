@@ -204,16 +204,17 @@ def test_relative_links_of_the_readme_have_a_target(readme):
             assert (FOLDER / link).resolve().exists(), link
 
 
-def test_issue_templates_and_security_policy_for_the_dock_repository():
-    templates = sorted((FOLDER / "issue-templates").glob("*.yml"))
+def test_shared_issue_templates_and_security_policy():
+    folder = ROOT / ".github" / "ISSUE_TEMPLATE"
+    templates = sorted(folder.glob("*.yml"))
     assert [t.name for t in templates] == ["bug_report.yml", "config.yml", "feature_request.yml"]
     for template in templates:
         data = _load(template)
         ids = [field["id"] for field in data.get("body", []) if "id" in field]
         assert len(ids) == len(set(ids)), template.name
-    assert _load(FOLDER / "issue-templates" / "config.yml")["blank_issues_enabled"] is False
-    policy = (FOLDER / "SECURITY.md").read_text(encoding="utf-8")
-    assert "https://github.com/nodvard/dock/security/advisories/new" in policy and "kontakt@nodvard.com" in policy
+    assert _load(folder / "config.yml")["blank_issues_enabled"] is False
+    policy = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
+    assert "https://github.com/nodvard/deck/security/advisories/new" in policy and "kontakt@nodvard.com" in policy
 
 
 def test_ci_job_starts_the_image_of_this_file():

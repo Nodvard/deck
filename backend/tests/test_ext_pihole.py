@@ -99,7 +99,10 @@ class FakePihole:
                 if domain in self.domains[kind]:
                     return httpx.Response(201, json=_fixture("domains_duplicate.json"))
                 self.domains[kind].add(domain)
-                return httpx.Response(201, json=_fixture("domains_added.json"))
+                answer = _fixture("domains_added.json")
+                answer["domains"][0].update(domain=domain, unicode=domain, type=kind)
+                answer["processed"]["success"][0]["item"] = domain
+                return httpx.Response(201, json=answer)
         return httpx.Response(404)
 
 
@@ -337,6 +340,7 @@ async def test_domains_are_allowed_or_denied_through_the_gate(client, db_session
     allow = (await client.post("/api/v1/ext/pihole/domains", json={"list": "allow", "domain": "cdn.example.org"}, headers=headers)).json()
     approved = await _approve(client, headers, allow["action_id"])
     assert approved["action_type"] == "pihole.domain_allow"
+    assert approved["status"] == "succeeded", approved
     assert approved["result"]["output"] == "„cdn.example.org“ ist jetzt in Pi-hole erlaubt."
     assert fake.changes == ["deny werbung.example.com", "deny werbung.example.com", "allow cdn.example.org"]
 

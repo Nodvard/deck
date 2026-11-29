@@ -106,9 +106,11 @@ def test_dock_readme_links_work_before_and_after_export(name, headings):
         if not target.startswith(("https://", "http://", "#", "mailto:")):
             assert (FOLDER / target.split("#", 1)[0]).is_file(), target
     exported = text.replace("](../../LICENSE)", "](LICENSE)")
+    exported = exported.replace("](../../SECURITY.md)", "](SECURITY.md)")
     exported = exported.replace("](../../", "](https://github.com/nodvard/deck/blob/main/")
     exported = exported.replace(deck_raw, dock_raw)
     assert "](LICENSE)" in exported and dock_raw in exported
+    assert "[SECURITY.md](SECURITY.md)" in exported
     assert "../../" not in exported and deck_raw not in exported
     local_files = {"README.md", "README.en.md", "compose.yml", "SECURITY.md", "LICENSE"}
     for target in re.findall(r"\]\(([^)]+)\)", exported):

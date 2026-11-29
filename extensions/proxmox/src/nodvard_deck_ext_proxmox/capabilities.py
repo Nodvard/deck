@@ -75,7 +75,7 @@ _VM_ACTION_SPECS = [
 
 # Proxmox' Regel für Snapshot-Namen (pve-configid, höchstens 40 Zeichen). Der Name landet im URL-Pfad, alles andere
 # (z. B. "../") wird vorher abgewiesen.
-SNAPNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{1,39}$")
+SNAPNAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{1,39}")
 _VM_ACTION_TYPES = frozenset(spec.action_type for spec in _VM_ACTION_SPECS)
 
 # Pakete einspielen kann die REST-API nicht (nur per Shell): hier nur Paketlisten aktualisieren und neu starten.
@@ -652,7 +652,11 @@ class ProxmoxActionExecutor:
             return await self._config_set(connection, kind, node, vmid, req.payload.get("changes"))
         if action in ("snapshot_rollback", "snapshot_delete"):
             snapname = str(req.payload.get("snapname") or "")
-            if not SNAPNAME_RE.match(snapname):
+            if not SNAPNAME_RE.fullmatch(snapname):
+                return ActionResult(success=False, error=f"Ungültiger Snapshot-Name: {snapname!r}")
+        if action == "snapshot":
+            snapname = str(req.payload.get("snapname") or f"nodvard-{datetime.now(UTC):%Y%m%d-%H%M%S}")
+            if not SNAPNAME_RE.fullmatch(snapname):
                 return ActionResult(success=False, error=f"Ungültiger Snapshot-Name: {snapname!r}")
         try:
             connector = await _connector_for(self._ctx, connection)
@@ -665,8 +669,7 @@ class ProxmoxActionExecutor:
             action_fn = connector.lxc_action if kind == "lxc" else connector.qemu_action
             snapshot_fn = connector.lxc_snapshot if kind == "lxc" else connector.qemu_snapshot
             if action == "snapshot":
-                snapname = req.payload.get("snapname") or f"nodvard-{datetime.now(UTC):%Y%m%d-%H%M%S}"
-                task_id = await snapshot_fn(node, vmid, str(snapname))
+                task_id = await snapshot_fn(node, vmid, snapname)
                 label = f"Snapshot '{snapname}'"
             else:
                 params = {"timeout": int(_SHUTDOWN_WAIT_S)} if action == "shutdown" else None

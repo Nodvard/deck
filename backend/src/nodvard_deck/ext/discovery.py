@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import importlib.metadata
 import re
+import tomllib
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from nodvard_sdk import ExtensionManifest, load_manifest
+from nodvard_sdk import RESERVED_EXTENSION_IDS, ExtensionManifest, load_manifest
+from nodvard_sdk.manifest import ID_RE
 
 from .old_names import OLD_ENTRY_POINT_GROUP, OLD_GROUP_ERROR
 
@@ -30,10 +32,27 @@ class DiscoveredExtension:
     error: str | None = None
     refused: bool = False
     """Gefunden, aber nie geladen; `error` ist der Grund für die Zeile der Erweiterung."""
+    error_ids: tuple[str, ...] = ()
+    """Lesbare Kennungen eines ungültigen Manifests, nur zur Fehlerzuordnung."""
 
     @property
     def ok(self) -> bool:
         return self.manifest is not None and self.error is None
+
+
+def _manifest_error_ids(path: Path) -> tuple[str, ...]:
+    try:
+        ext = tomllib.loads(path.read_text(encoding="utf-8")).get("extension")
+    except Exception:  # noqa: BLE001 - auch das Lesen der Kennungen darf den Scan nicht abbrechen
+        return ()
+    if not isinstance(ext, dict):
+        return ()
+    legacy = ext.get("legacy_ids")
+    names = [ext.get("id"), *(legacy if isinstance(legacy, list) else [])]
+    return tuple(dict.fromkeys(
+        name for name in names
+        if isinstance(name, str) and ID_RE.fullmatch(name) and name not in RESERVED_EXTENSION_IDS
+    ))
 
 
 def scan_directory(extensions_dir: Path) -> list[DiscoveredExtension]:
@@ -54,7 +73,8 @@ def scan_directory(extensions_dir: Path) -> list[DiscoveredExtension]:
         except Exception as exc:  # noqa: BLE001 - ein kaputtes Manifest darf die anderen nicht stoppen
             found.append(
                 DiscoveredExtension(
-                    id=child.name, source="bundled", source_path=child, manifest=None, error=str(exc)
+                    id=child.name, source="bundled", source_path=child, manifest=None, error=str(exc),
+                    error_ids=_manifest_error_ids(manifest_path),
                 )
             )
             continue

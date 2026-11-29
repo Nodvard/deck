@@ -15,7 +15,7 @@ const esbuildBin = path.join(
 execFileSync(
   esbuildBin,
   [
-    path.join(here, "src", "GameServerPage.tsx"),
+    path.join(here, "src", "index.tsx"),
     "--bundle",
     "--format=esm",
     "--external:react",

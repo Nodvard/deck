@@ -10,6 +10,49 @@ shown inside Nodvard Deck under *Settings → About Nodvard Deck*. This file is 
 
 ## [Unreleased]
 
+## [0.15.0] – 2026-11-28
+
+Gameserver can host bots, Docker shows recent events, and Shield can take snapshots before Proxmox guest updates.
+Deck can also be installed in an unprivileged Proxmox container.
+
+### Added
+
+- Gameserver hosts bots from templates with CPU, memory and autostart controls, file management, live logs and a shell.
+- Docker adds a read-only events tab with filters and lets you change container restart policies with approval. For stack containers, the policy in the Compose file takes effect again when Compose recreates the container. Apply may reuse an unchanged container.
+- Shield lists Proxmox guests. Choose “Mit Snapshot aktualisieren” (Update with snapshot) to take a snapshot before updating a guest with its own SSH access.
+- A guided Proxmox installer sets up Deck in an unprivileged LXC container. Pelican has a guide and a template for one assigned port.
+- The demo includes examples for Docker, Proxmox, server status, services and backups.
+
+### Improved
+
+- A shared overview links to Deck, package and container updates and flags incomplete results. Deck lists the prerequisites for using the update helper.
+- Shield's weekly report adds reboot requirements, SSH activity and security events. An optional check covers all TCP ports from the home network.
+- Server cards, widgets and extension tables fit narrow screens. Older notifications can be loaded directly from the list.
+- Deck and Dock use the same save mechanism for downloads such as log exports and recovery codes.
+
+### Security
+
+- Server actions require permission to view servers. Proxmox guest actions require approval for the specific guest, and snapshot rollback requires High risk approval.
+- Updates to individual Docker containers require High risk approval only for data stores identified by image or service name, such as Redis, PostgreSQL or MariaDB.
+- Bot secrets are masked in logs. File access is checked at the destination and changes are logged.
+- Extension access to local addresses now requires explicit permission. Login warns about HTTP, and terminal tickets have limits per account.
+- New Shield installations leave findings open by default. The Deck image includes Kerberos library fixes.
+
+### Fixed
+
+- Docker shows configured ports on stopped containers with the current helper and counts shared image layers once. Portainer stack detection and migration are more reliable.
+- Proxmox keeps the last successful package count with a timestamp when a refresh fails. Shield follows up on long guest updates after a restart.
+- ClamAV setup repairs conflicting signature update services. Shield handles partial port checks and low disk space in quarantine.
+- Nextcloud handles spaces and accented characters in usernames. A missing bundled extension can be disabled and keeps its settings.
+
+### Upgrade notes
+
+- Rename old `LATTICE_` settings to `NODVARD_DECK_`. Obsolete data, key or session settings without an effective replacement can block startup.
+- Docker uses `NODVARD_DECK_DATA_DIR` for the startup data directory. SQLite and key files default to paths under `/app/data`, with separate settings in `NODVARD_DECK_DATABASE_URL`, `NODVARD_DECK_MASTER_KEY_PATH`, `NODVARD_DECK_VAULT_KEYRING_PATH` and `NODVARD_DECK_JWT_SECRET_PATH`. Keep the existing mount points and paths for the data directory, database and keys when updating.
+- Re-run server setup where you need updated Docker or Shield helpers. If you use a restricted sudo rule and need service restarts, set up the server again with root access without a password.
+- Reload open pages for renamed modules. Review local addresses in module settings, and set up the update helper key if the prerequisites show it is missing.
+- See the full upgrade steps in the [German notes](docs/release-notes/0.15.0.md#hinweise-zum-update) or [English notes](docs/en/release-notes/0.15.0.md#upgrade-notes).
+
 ## [0.14.4] – 2026-11-22
 
 Bugfix release with one change.

@@ -43,12 +43,14 @@ from .capabilities import (
 )
 from .applier import IMAGE_UPDATE_SPEC, ImageApplier, ImageUpdateExecutor
 from .docker_details import parse_images, parse_system_df, summarize_inspect
+from .events import event_routes
 from .image_apply import NotUpdatable
 from .image_pull import DockerImagePullExecutor, image_pull_specs
 from .image_updates import ImageUpdateService, register_job
 from .places import DockerFilePlaces
 from .network_actions import DockerNetworkExecutor, network_action_specs
 from .resources import DockerResourceExecutor, DockerResources, ResourceProblem, resource_action_specs
+from .restart_policy import DockerRestartPolicyExecutor, restart_policy_specs
 from .shell import ContainerShell
 from .adopt import AdoptedStacks, adopt_routes
 from .editor import DockerStackSaveExecutor, StackEditor, editor_routes, save_action_spec
@@ -107,7 +109,7 @@ def _apply_docker_tag(ctx: ExtensionContext, settings: dict[str, Any]) -> None:
     _register_operate_requirement(ctx, operate_tag, tag)
     _register_operate_limits(ctx, operate_tag, tag)
     specs = container_action_specs(tag, operate_tag) + resource_action_specs(tag) + image_pull_specs(tag) + network_action_specs(tag)
-    for spec in specs + stack_action_specs(tag):
+    for spec in specs + restart_policy_specs(tag) + stack_action_specs(tag):
         ctx.actions.register(spec)
 
 
@@ -199,6 +201,7 @@ class Extension(NodvardExtension):
         ctx.capabilities.provide(DockerResourceExecutor(ctx, self._resources))
         ctx.capabilities.provide(DockerImagePullExecutor(ctx, self._resources))
         ctx.capabilities.provide(DockerNetworkExecutor(ctx, self._resources))
+        ctx.capabilities.provide(DockerRestartPolicyExecutor(ctx))
         # Nicht in `container_action_specs` (die hängen am Docker-Tag): den Befehl baut immer die Extension, die Aktion
         # kommt nur über die Route unten, nie über die Server-Seite.
         ctx.actions.register(IMAGE_UPDATE_SPEC)
@@ -217,7 +220,7 @@ class Extension(NodvardExtension):
             ctx.actions.register(spec)
         # Mit dem Standard-Tag; on_start meldet sie mit dem eingestellten Tag neu an.
         specs = container_action_specs("docker", OPERATE_DEFAULT_TAG) + resource_action_specs() + image_pull_specs() + network_action_specs()
-        for spec in specs + stack_action_specs():
+        for spec in specs + restart_policy_specs() + stack_action_specs():
             ctx.actions.register(spec)
 
         ctx.settings.declare(
@@ -270,8 +273,16 @@ class Extension(NodvardExtension):
         async def image_updates() -> dict:
             """Letzter Stand der Image-Prüfung je Host und Container (nur Speicher, kein Zugriff auf die Hosts; die Prüfung
             löst der POST darunter aus). Dazu `applying`/`applied`: laufende und zuletzt beendete Updates."""
-            await self._images.docker_hosts()  # nur die Host-Liste aus der Datenbank; räumt entfernte Hosts aus dem Stand
-            return self._snapshot()
+            hosts = await self._images.docker_hosts()  # nur die Host-Liste aus der Datenbank; räumt entfernte Hosts aus dem Stand
+            snapshot = self._snapshot()
+            from .demo import image_updates as demo_updates, is_demo_host
+
+            for host in hosts:
+                if is_demo_host(host):
+                    demo = demo_updates(host)
+                    snapshot["data"].update(demo["data"])
+                    snapshot["hosts"].update(demo["hosts"])
+            return snapshot
 
         # Ein Router ohne `permission` wäre öffentlich (ohne Login erreichbar, siehe ApiHandle): Lesen braucht
         # `hosts.read`, alles Auslösende `hosts.execute`.
@@ -468,12 +479,12 @@ class Extension(NodvardExtension):
         )
         async def list_images(host_id: str) -> dict:
             """Images des Servers mit Größe, Namen und den Containern, die sie nutzen."""
-            images = (await _resources(host_id)).images
-            sizes = [i["size_bytes"] for i in images if i["size_bytes"] is not None]
+            snapshot = await _resources(host_id)
+            images = snapshot.images
             return {
                 "host_id": host_id, "images": images,
-                "total_size_bytes": sum(sizes) if sizes or not images else None,
-                "unknown_size_count": len(images) - len(sizes),
+                "total_size_bytes": snapshot.image_size_bytes,
+                "unknown_size_count": sum(i["size_bytes"] is None for i in images),
             }
 
         @resources_router.get(
@@ -497,6 +508,7 @@ class Extension(NodvardExtension):
 
         # Lesend, aber jeder Abruf öffnet SSH und lässt Docker den Speicher zählen, deshalb wie `/hosts/{id}/docker`.
         ctx.api.include_router(resources_router, permission="hosts.execute")
+        ctx.api.include_router(event_routes(ctx, _full_docker_host), permission="hosts.execute")
         # Die Dateien liest SFTP mit den Zugangsdaten des Servers, wie im Dateimanager des Kerns.
         stacks = DockerStacks(ctx, adopted)
         stack_executor = DockerStackExecutor(ctx, stacks, adopted, self._locks)
@@ -506,7 +518,7 @@ class Extension(NodvardExtension):
         editor = StackEditor(ctx, stack_executor, Path(str(ctx.data_dir)))
         ctx.capabilities.provide(DockerStackSaveExecutor(ctx, editor, stack_executor))
         ctx.api.include_router(stack_routes(stacks, _full_docker_host), permission="hosts.execute")
-        ctx.api.include_router(adopt_routes(ctx, stacks, adopted, _full_docker_host), permission="hosts.execute", ssh_preflight=True)
+        ctx.api.include_router(adopt_routes(ctx, stacks, adopted, _full_docker_host, self._locks), permission="hosts.execute", ssh_preflight=True)
         ctx.api.include_router(editor_routes(editor, _full_docker_host, ctx.api.current_actor), permission="hosts.execute", ssh_preflight=True)
         # Ordner für neue Stacks und eigene Kachel-Adressen schreiben beide das ganze Einstellungsdokument.
         settings_lock = asyncio.Lock()

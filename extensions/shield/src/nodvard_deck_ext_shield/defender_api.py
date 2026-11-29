@@ -38,6 +38,7 @@ from .defender import (
     watch_interval_min,
 )
 from .guard import Guard, GuardUnavailable, guard_interval_min
+from .guests import Guests
 from .ids import (
     ACTION_BAN,
     ACTION_DELETE,
@@ -329,16 +330,10 @@ class DefenderExecutor:
         if req.action_type in (ACTION_UPGRADE, ACTION_REBOOT):
             if self._updates is None:
                 return ActionResult(success=False, error="Die Update-Zentrale ist nicht aktiv.")
-            # Nur apt bekommt Paketnamen: Nur dort kann ein gezielter Lauf etwas anderes tun, als die Seite zeigt.
-            if req.action_type == ACTION_UPGRADE and req.payload["mode"] == "security" and req.payload["manager"] == "apt":
-                try:
-                    blocked = await self._updates.blocked_packages(host)
-                except ValueError as exc:
-                    return ActionResult(success=False, error=_unchecked_message(exc))
-                hits = sorted(set(blocked) & set(req.payload["packages"]))
-                if hits:
-                    named = ", ".join(f"{name} ({blocked[name]})" for name in hits)
-                    return ActionResult(success=False, error=SECURITY_BLOCKED_MESSAGE.format(packages=named))
+            if req.action_type == ACTION_UPGRADE:
+                blocked = await blocked_reason(self._updates, host, req.payload)
+                if blocked is not None:
+                    return ActionResult(success=False, error=blocked)
             mode = "reboot" if req.action_type == ACTION_REBOOT else str(req.payload["mode"])
             # `build` hat die Angaben schon geprüft. Der Plan ist derselbe Lauf für das Hilfsskript (`upgrade_args`).
             plan = None if req.action_type == ACTION_REBOOT else up.upgrade_args(
@@ -560,6 +555,22 @@ def _unchecked_message(exc: Exception) -> str:
     return (f"Der Update-Stand ließ sich vor dem Einspielen nicht prüfen: {reason} Nichts wurde eingespielt. "
             "Bitte später erneut versuchen.")
 
+
+async def blocked_reason(updates: UpdateCenter, host: Any, payload: dict[str, Any]) -> str | None:
+    """Ein Satz, wenn ein gezielter Sicherheitslauf nicht mehr zu dem passt, was die Seite gezeigt hat."""
+    # Nur apt bekommt Paketnamen: Nur dort kann ein gezielter Lauf etwas anderes tun, als die Seite zeigt.
+    if payload["mode"] != "security" or payload["manager"] != "apt":
+        return None
+    try:
+        blocked = await updates.blocked_packages(host)
+    except ValueError as exc:
+        return _unchecked_message(exc)
+    hits = sorted(set(blocked) & set(payload["packages"]))
+    if not hits:
+        return None
+    return SECURITY_BLOCKED_MESSAGE.format(packages=", ".join(f"{name} ({blocked[name]})" for name in hits))
+
+
 NOT_PROPOSED_MESSAGE = "Der Vorschlag konnte nicht angelegt werden (Einzelheiten im Protokoll)."
 """Was der Sammel-Vorschlag bei einer unerwarteten Ausnahme meldet. Der Ausnahmetext bleibt im Protokoll,
 bei einem Datenbankfehler stünden SQL und Parameter darin."""
@@ -773,6 +784,10 @@ def build_routers(
         assert updates is not None
         return await updates.overview()
 
+    @read.get("/guests")
+    async def guests_overview() -> dict:
+        return await Guests(ctx).overview(await load_baselines(ctx, "updates"))
+
     @read.get("/guard")
     async def guard_overview() -> dict:
         assert guard is not None
@@ -857,6 +872,9 @@ def build_routers(
         )
         if allowed:
             return {"scans": ids}
+        # Nur wenn der Schalter an ist, liegt es am fehlenden Recht; sonst bleiben Funde ohnehin offen.
+        if not (await ctx.settings.get()).get("auto_quarantine", False):
+            return {"scans": ids, "auto_quarantine": False}
         return {"scans": ids, "auto_quarantine": False, "hint": SCAN_WITHOUT_QUARANTINE}
 
     @manage.post(

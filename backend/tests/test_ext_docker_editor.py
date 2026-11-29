@@ -1446,6 +1446,22 @@ def _warn(config, **kw):
     return editor.risky_settings({"name": "shop", **config}, roots=(FOLDER,), **kw)
 
 
+@pytest.mark.parametrize("name", ["daten", "fremd_v", "shopdaten"])
+def test_a_custom_volume_name_does_not_claim_foreign_ownership(name):
+    assert _warn({"volumes": {"db": {"name": name}}}) == [
+        f"Das Volume „db“ nutzt den festen Namen „{name}“, den auch andere Stacks verwenden können.",
+    ]
+
+
+def test_a_custom_volume_name_keeps_the_other_volume_warnings():
+    assert _warn({"volumes": {"db": {"name": "daten", "driver": "irgendwas",
+                                      "driver_opts": {"type": "none", "o": "bind", "device": "/etc"}}}}) == [
+        "Das Volume „db“ nutzt den festen Namen „daten“, den auch andere Stacks verwenden können.",
+        "Das Volume „db“ nutzt den Treiber „irgendwas“, der auf dem Server eigene Programme ausführt.",
+        "Das Volume „db“ bindet /etc vom Server ein.",
+    ]
+
+
 def test_a_calm_file_has_no_warnings():
     config = {
         "services": {"web": {

@@ -32,6 +32,7 @@ from nodvard_sdk import (
 from nodvard_sdk.errors import error_message
 from pydantic import BaseModel, ConfigDict
 
+from .bots import BotStore, setup_bots
 from .joincode import DEFAULT_JOIN_CODE_PATTERN, extract_join_code
 from .profiles import PROFILES, config_for, get_profile
 from .watch import LIVE_HOST_STATUSES, run_gameserver_watch
@@ -196,6 +197,9 @@ class Extension(NodvardExtension):
                 "type": "object",
                 "properties": {
                     "host_tag": {"type": "string"},
+                    "bots": {"type": "object", "additionalProperties": {"type": "object"}},
+                    "bot_host_tag": {"type": "string"},
+                    "bot_hosts": {"type": "object", "additionalProperties": {"type": "object"}},
                     "servers": {"type": "object", "additionalProperties": {"type": "object"}},
                     "log_command": {"type": "string"},
                     "join_code_pattern": {"type": "string"},
@@ -207,6 +211,8 @@ class Extension(NodvardExtension):
         )
 
         router = APIRouter()
+        bot_store = BotStore(ctx)
+        self._bot_store = bot_store
 
         async def _hosts() -> list[Any]:
             settings = await ctx.settings.get()
@@ -306,11 +312,13 @@ class Extension(NodvardExtension):
                     raise HTTPException(status_code=422, detail=f"Ungültiges Zeichen in '{key}'.")
                 if value:
                     values[key] = value
-            settings = await ctx.settings.get()
-            servers = dict(settings.get("servers") or {})
-            servers[host_id] = {"profile": payload.profile, **values}
-            settings["servers"] = servers
-            await ctx.settings.set(settings)
+
+            def save(settings: dict[str, Any]) -> None:
+                servers = dict(settings.get("servers") or {})
+                servers[host_id] = {"profile": payload.profile, **values}
+                settings["servers"] = servers
+
+            await bot_store.update_settings(save)
             statuses.invalidate(host_id)
             return {"profile": payload.profile, "values": values}
 
@@ -418,10 +426,15 @@ class Extension(NodvardExtension):
             tags=["gameserver"],
         ))
 
+        await setup_bots(ctx, bot_store)
+
         await ctx.scheduler.register_job(_WatchJobSpec(ctx, statuses))
 
     async def on_start(self, ctx: ExtensionContext) -> None:
         return None
+
+    async def on_secret_changed(self, ctx: ExtensionContext, label: str) -> None:
+        await self._bot_store.secret_changed(label)
 
     async def health(self, ctx: ExtensionContext) -> HealthReport:
         return HealthReport(healthy=True)

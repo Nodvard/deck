@@ -111,6 +111,7 @@ def test_runtime_data_and_secrets_are_excluded_in_every_folder(path):
         "frontend/src/main.tsx",
         "deploy/constraints.txt",
         "deploy/entrypoint.sh",
+        "deploy/start.sh",
         "THIRD_PARTY_LICENSES",
         "LICENSE",
     ],
@@ -124,7 +125,7 @@ def test_every_tracked_file_the_dockerfile_copies_stays_in_the_build_context():
         pytest.skip("kein Git-Checkout")
     out = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, check=True).stdout.decode("utf-8")
     copied = ("backend/", "sdk/python/", "extensions/", "frontend/")
-    exact = {"THIRD_PARTY_LICENSES", "LICENSE", "deploy/constraints.txt", "deploy/entrypoint.sh"}
+    exact = {"THIRD_PARTY_LICENSES", "LICENSE", "deploy/constraints.txt", "deploy/entrypoint.sh", "deploy/start.sh"}
     # frontend/dist (gebaut, nicht eingecheckt) und node_modules baut die erste Stufe selbst.
     lost = [
         p for p in out.split("\0")

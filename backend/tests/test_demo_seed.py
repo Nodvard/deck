@@ -15,6 +15,7 @@ from nodvard_deck.core.demo_seed import demo_status as demo_status_of
 from nodvard_deck.models import AuditEntry, CustomApp, Host, Notification
 from nodvard_deck.services import custom_apps as custom_apps_service
 from nodvard_deck.services import hosts as hosts_service
+from nodvard_deck.services import settings as settings_service
 from sqlalchemy import select
 
 
@@ -64,6 +65,89 @@ async def test_seeding_twice_does_not_duplicate(db_session):
 
     assert len((await db_session.execute(select(Host))).scalars().all()) == 5
     assert len((await db_session.execute(select(Notification))).scalars().all()) == status.notifications
+
+
+@pytest.mark.asyncio
+async def test_existing_demo_gets_fixture_metadata_without_new_rows(db_session):
+    hosts = []
+    for name, address in (("demo-heimserver", "192.0.2.12"), ("demo-webserver", "192.0.2.11")):
+        host = await hosts_service.create_host(db_session, name=name, address=address)
+        host.host_metadata = {"own_note": "behalten"}
+        hosts.append(host)
+    await settings_service.set_global(db_session, demo_seed.DEMO_SETTING_KEY, {
+        "host_ids": [host.id for host in hosts], "notification_ids": [], "app_ids": [], "layout": None,
+    })
+    await db_session.commit()
+
+    status, created = await seed_demo_data(db_session)
+    await db_session.commit()
+    assert created is False and status.hosts == 2
+    node, guest = hosts
+    await db_session.refresh(node)
+    await db_session.refresh(guest)
+    assert node.kind == "hypervisor" and guest.kind == "vm"
+    assert node.host_metadata == {
+        "own_note": "behalten", "demo_fixture": "node", "demo_time": int(node.created_at.timestamp()),
+    }
+    assert guest.host_metadata == {
+        "own_note": "behalten", "demo_fixture": "guest", "demo_parent": "demo-heimserver",
+        "demo_time": int(guest.created_at.timestamp()),
+    }
+    before = [dict(host.host_metadata) for host in hosts]
+    await seed_demo_data(db_session)
+    assert [host.host_metadata for host in hosts] == before
+    assert {host.id for host in (await db_session.execute(select(Host))).scalars()} == {host.id for host in hosts}
+    assert (await db_session.execute(select(AuditEntry))).scalars().all() == []
+    assert (await db_session.execute(select(Notification))).scalars().all() == []
+    assert (await db_session.execute(select(CustomApp))).scalars().all() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["address", "provider", "name", "kind", "unregistered", "fixture"])
+async def test_existing_demo_upgrade_preserves_changed_or_unregistered_hosts(db_session, change):
+    host = await hosts_service.create_host(db_session, name="demo-heimserver", address="192.0.2.12")
+    host.host_metadata = {"own_note": "behalten"}
+    if change == "address":
+        host.address = "10.0.0.50"
+    elif change == "provider":
+        host.provider_ext_id = "example"
+    elif change == "name":
+        host.name = "mein-server"
+    elif change == "kind":
+        host.kind = "nas"
+    elif change == "fixture":
+        host.host_metadata = {"demo_fixture": "node", "demo_time": 123}
+    note = Notification(severity="info", title="Beispiel", body="Beispiel")
+    db_session.add(note)
+    await db_session.flush()
+    await settings_service.set_global(db_session, demo_seed.DEMO_SETTING_KEY, {
+        "host_ids": [] if change == "unregistered" else [host.id], "notification_ids": [note.id],
+    })
+    before = (host.kind, dict(host.host_metadata))
+    await seed_demo_data(db_session)
+    await db_session.flush()
+    await db_session.refresh(host)
+    assert (host.kind, host.host_metadata) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["demo-heimserver", "demo-webserver"])
+@pytest.mark.parametrize("through_update", [False, True])
+async def test_adopted_demo_hosts_lose_only_fixture_metadata(db_session, name, through_update):
+    await seed_demo_data(db_session)
+    host = (await db_session.execute(select(Host).where(Host.name == name))).scalar_one()
+    host.host_metadata = {**host.host_metadata, "own_note": "behalten"}
+    await db_session.flush()
+    if through_update:
+        await hosts_service.update_host(db_session, host.id, address="10.0.0.50")
+        assert host.host_metadata == {"own_note": "behalten"}
+    else:
+        host.address = "10.0.0.50"
+        await db_session.flush()
+    removal = await remove_demo_data(db_session)
+    await db_session.refresh(host)
+    assert removal.kept_hosts == 1
+    assert host.host_metadata == {"own_note": "behalten"}
 
 
 @pytest.mark.asyncio

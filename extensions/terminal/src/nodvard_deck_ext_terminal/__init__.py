@@ -120,8 +120,8 @@ class _ShellActionExecutor:
         return DryRunReport(would_change=True, summary=f"Würde ausführen: {command}")
 
 
-# Dieselbe Liste wie in der nextcloud-Erweiterung. SFTP liefert nie einen `mime`-Wert (`_attrs_to_entry` setzt ihn immer auf
-# `None`), diese Allowlist ist deshalb der einzige Weg, text- von binärartigen Dateien zu unterscheiden.
+# SFTP liefert keinen MIME-Typ: Die Inhaltssuche liest Dateien ohne Endung und mit diesen Text-Endungen,
+# überspringt aber Inhalte mit NUL-Bytes.
 _TEXT_EXTENSIONS = {
     ".txt", ".md", ".markdown", ".rst", ".csv", ".tsv", ".log",
     ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".env",
@@ -131,10 +131,12 @@ _TEXT_EXTENSIONS = {
 
 _MAX_CONTENT_BYTES_PER_FILE = 64 * 1024
 _MAX_CONTENT_READS = 50
+_CONTENT_TIMEOUT_S = 5.0
 
 
 def _looks_like_text(name: str) -> bool:
-    return PurePosixPath(name).suffix.lower() in _TEXT_EXTENSIONS
+    suffix = PurePosixPath(name).suffix.lower()
+    return not suffix or suffix in _TEXT_EXTENSIONS
 
 
 def _mtime(attrs: Any) -> datetime | None:
@@ -185,14 +187,34 @@ _LOGIN_UNKNOWN = (
 )
 
 
+_LOGIN_UNKNOWN_WINDOWS = " Mit welchem Konto Deck auf dem Server angemeldet ist, ließ sich nicht feststellen."
+
+
 class _UntrustedLink(Exception):
     readable = True
 
-    def __init__(self, login_known: bool = True) -> None:
+    def __init__(self, login_known: bool = True, windows: bool = False) -> None:
+        if windows:
+            super().__init__(
+                "Im Zielpfad liegt eine Verknüpfung, deren Besitzer sich auf diesem Windows-Server nicht als vertraut "
+                "einstufen lässt. Zum Schutz des Ziels wird ihr nicht gefolgt. Es wurde nichts geändert. Wähle den echten Ort "
+                "oder entferne die Verknüpfung." + ("" if login_known else _LOGIN_UNKNOWN_WINDOWS)
+            )
+            return
         super().__init__(
             "Im Zielpfad liegt eine Verknüpfung, die weder root noch dem Konto gehört, mit dem Deck auf dem Server "
-            "angemeldet ist. Zum Schutz des Ziels wird ihr nicht gefolgt. Lade die Datei direkt an den echten Ort hoch "
+            "angemeldet ist. Zum Schutz des Ziels wird ihr nicht gefolgt. Es wurde nichts geändert. Wähle den echten Ort "
             "oder entferne die Verknüpfung." + ("" if login_known else _LOGIN_UNKNOWN)
+        )
+
+
+class _LinkLoop(Exception):
+    readable = True
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Eine Verknüpfung im Zielpfad führt im Kreis oder über zu viele Stufen. Es wurde nichts geändert. "
+            "Wähle den echten Ort oder entferne die Verknüpfung."
         )
 
 
@@ -202,7 +224,7 @@ class _UncheckableLink(Exception):
     def __init__(self) -> None:
         super().__init__(
             "Der Server zeigt das Ziel einer Verknüpfung im Zielpfad nicht Schritt für Schritt an, so lässt sie sich nicht "
-            "prüfen. Zum Schutz des Ziels wird ihr nicht gefolgt. Lade die Datei direkt an den echten Ort hoch."
+            "prüfen. Zum Schutz des Ziels wird ihr nicht gefolgt. Es wurde nichts geändert. Wähle den echten Ort."
         )
 
 
@@ -217,16 +239,16 @@ class _SwappableFolder(Exception):
     def __init__(self, login_known: bool = True, windows: bool = False, drive_path: bool = False) -> None:
         if windows:
             super().__init__(
-                "Ein Ordner im Zielpfad meldet auf diesem Windows-Server Rechte, die sich nicht als sicher einstufen lassen. "
-                "Deshalb wird dorthin nicht hochgeladen. Lade die Datei in einen anderen Ordner hoch, etwa in den "
-                "Benutzerordner des angemeldeten Kontos."
+                "Ein Ordner im Zielpfad gehört einem anderen Konto oder lässt sich auf diesem Windows-Server nicht als sicher einstufen (Rechte fehlen oder sind zu weit offen). "
+                "Deshalb wird dort nichts geändert. Wähle einen anderen Ordner, "
+                "z. B. den Benutzerordner des angemeldeten Kontos."
+                + ("" if login_known else _LOGIN_UNKNOWN_WINDOWS)
             )
             return
         super().__init__(
             "Ein Ordner im Zielpfad gehört einem anderen Konto als root oder dem Konto, mit dem Deck angemeldet ist, oder "
-            "ein anderes Konto darf ihn ändern. Er ließe sich während des Hochladens austauschen, deshalb wird dorthin "
-            "nicht hochgeladen. Verbinde den Server mit dem Konto, dem der Ordner gehört, oder lade die Datei in einen "
-            "Ordner von root und verschiebe sie dort."
+            "ein anderes Konto darf ihn ändern. Er ließe sich während der Änderung austauschen, deshalb ändert Deck das "
+            "Ziel nicht. Verbinde den Server mit dem Konto, dem der Ordner gehört, oder wähle einen Ordner von root."
             + ("" if login_known else _LOGIN_UNKNOWN)
             + (_WINDOWS_HINT if drive_path else "")
         )
@@ -236,7 +258,7 @@ class _NotAFolder(Exception):
     readable = True
 
     def __init__(self) -> None:
-        super().__init__("Ein Teil des Zielpfads ist kein Ordner, der Pfad lässt sich nicht auflösen. Es wurde nichts geschrieben.")
+        super().__init__("Ein Teil des Zielpfads ist kein Ordner, der Pfad lässt sich nicht auflösen. Es wurde nichts geändert.")
 
 
 _MAX_LINK_HOPS = 40
@@ -269,7 +291,7 @@ class _UnreadablePath(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__(
             f"Ein Teil des Zielpfads ließ sich auf dem Server nicht prüfen ({_server_reason(reason)}). Zum Schutz des Ziels wurde nichts "
-            "geschrieben. Prüfe die Rechte der Ordner im Zielpfad oder lade die Datei an einen anderen Ort hoch."
+            "geändert. Prüfe die Rechte der Ordner im Zielpfad oder wähle einen anderen Ort."
         )
 
 
@@ -290,7 +312,7 @@ async def _login_uid(sftp: Any) -> int | None:
     # SFTP nennt die eigene UID nicht, und der Startordner kann root gehören. Eine neue Datei gehört immer dem angemeldeten
     # Konto; gelesen wird am offenen Griff, damit ein Tausch des Namens nichts ändert. Befehle sind bei Dateiaufrufen
     # nicht freigegeben, `id -u` scheidet also aus.
-    places = ["/tmp"]
+    places = ["/tmp"]  # nosec B108 - Probe mit Zufallsnamen, nur neu angelegt (xb)
     with contextlib.suppress(Exception):
         places.append(str(await sftp.realpath(".")))
     for place in places:
@@ -339,9 +361,12 @@ def _check_folder(
 _DRIVE = re.compile(r"[A-Za-z]:")
 
 
-async def _write_target(sftp: Any, path: PurePosixPath, windows: bool = False) -> tuple[str, Any | None]:
+async def _write_target(
+    sftp: Any, path: PurePosixPath, windows: bool = False, follow_last: bool = True
+) -> tuple[str, Any | None]:
     """Der vollständig aufgelöste Pfad, auf den geschrieben wird, Teil für Teil von `/` aus geprüft, mit den bei der
-    Prüfung gelesenen Attributen des Ziels (`None`, wenn es fehlt)."""
+    Prüfung gelesenen Attributen des Ziels (`None`, wenn es fehlt). Mit `follow_last=False` bleibt ein Link als letzter
+    Teil stehen, wie bei mkdir und mv: Nur der Elternordner wird aufgelöst."""
     # Der Zugang ist oft root, und SFTP kennt kein Öffnen relativ zu einem geprüften Ordner: Jeder Schreibzugriff löst den
     # Pfad neu auf. Darum muss jeder Ordner, durch den der Gang führt, vor dem Lesen seiner Einträge feststehen, also root
     # oder dem angemeldeten Konto gehören und für niemanden sonst austauschbar sein.
@@ -384,9 +409,13 @@ async def _write_target(sftp: Any, path: PurePosixPath, windows: bool = False) -
             folders[candidate] = attrs
             resolved = candidate
             continue
+        if not pending and not follow_last:
+            return candidate, attrs
         hops += 1
-        if hops > _MAX_LINK_HOPS or attrs.uid not in trusted:
-            raise _UntrustedLink(login_known)
+        if hops > _MAX_LINK_HOPS:
+            raise _LinkLoop()
+        if attrs.uid not in trusted:
+            raise _UntrustedLink(login_known, windows)
         try:
             link = str(await sftp.readlink(candidate))
         except Exception as exc:  # `realpath` spränge über weitere Links der Kette, ohne dass sie geprüft würden
@@ -616,6 +645,15 @@ class _SshFileSource:
                         return
                     yield chunk
 
+    @staticmethod
+    async def _target(
+        host: Any, sftp: Any, path: PurePosixPath, *, follow_last: bool = True
+    ) -> tuple[str, Any | None]:
+        options: dict[str, bool] = {} if follow_last else {"follow_last": False}
+        if host.os_family == "windows":
+            options["windows"] = True
+        return await _write_target(sftp, path, **options)
+
     async def open_write(self, path: PurePosixPath, stream, *, size: int | None = None) -> FileEntry:  # noqa: ANN001
         """Schreibt in eine temporäre Datei im Zielordner und ersetzt das Ziel erst, wenn alles fehlerfrei angekommen ist."""
         # Direkt ins Ziel zu schreiben schnitte es auf 0 Byte ab, bevor die Quelle gelesen ist: Zeigt sie auf dieselbe Datei
@@ -624,9 +662,7 @@ class _SshFileSource:
         async with self._ctx.exec.sftp(host) as sftp:
             # Nur die Attribute aus der Prüfung zählen: Fehlte das Ziel, kann ein anderes Konto es inzwischen angelegt haben,
             # und dann geht es nur über eine exklusiv angelegte Temp-Datei und Umbenennen.
-            target, old = await (
-                _write_target(sftp, path, windows=True) if host.os_family == "windows" else _write_target(sftp, path)
-            )
+            target, old = await self._target(host, sftp, path)
             if old is not None and old.permissions is not None and not statmod.S_ISREG(old.permissions):
                 # Pipe, Gerät (etwa /dev/null) oder Ordner: Ersetzen machte daraus eine normale Datei, also hineinschreiben
                 # (ein Ordner scheitert dabei sofort).
@@ -704,8 +740,9 @@ class _SshFileSource:
     async def mkdir(self, path: PurePosixPath) -> FileEntry:
         host = await self._host()
         async with self._ctx.exec.sftp(host) as sftp:
-            await sftp.mkdir(str(path))
-            attrs = await sftp.stat(str(path))
+            target, _old = await self._target(host, sftp, path, follow_last=False)
+            await sftp.mkdir(target)
+            attrs = await sftp.stat(target)
             return _attrs_to_entry(path, attrs)
 
     async def remove(self, path: PurePosixPath, *, recursive: bool = False) -> None:
@@ -720,7 +757,8 @@ class _SshFileSource:
     async def rename(self, src: PurePosixPath, dst: PurePosixPath) -> FileEntry:
         host = await self._host()
         async with self._ctx.exec.sftp(host) as sftp:
-            await sftp.rename(str(src), str(dst))
+            target, _old = await self._target(host, sftp, dst, follow_last=False)
+            await sftp.rename(str(src), target)
             return await _entry_after_rename(sftp, dst)
 
     async def _list_children_or_empty(self, sftp: Any, path: PurePosixPath) -> list[FileEntry]:
@@ -735,14 +773,20 @@ class _SshFileSource:
         read = 0
         buf = bytearray()
         try:
-            async with sftp.open(path, "rb") as f:
-                while read < _MAX_CONTENT_BYTES_PER_FILE:
-                    chunk = await f.read(65536)
-                    if not chunk:
-                        break
-                    buf.extend(chunk)
-                    read += len(chunk)
+            async with asyncio.timeout(_CONTENT_TIMEOUT_S):
+                attrs = await sftp.stat(path)
+                if attrs.permissions is None or not statmod.S_ISREG(attrs.permissions):
+                    return False
+                async with sftp.open(path, "rb") as f:
+                    while read < _MAX_CONTENT_BYTES_PER_FILE:
+                        chunk = await f.read(65536)
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                        read += len(chunk)
         except Exception:  # noqa: BLE001 - eine einzelne nicht lesbare Datei darf die Suche nicht abbrechen
+            return False
+        if b"\x00" in buf:
             return False
         return needle in buf.decode("utf-8", errors="ignore").lower()
 

@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 CACHE_TTL_S = 20.0
 
 # Ausgefallenes zuerst, Ruhiges zuletzt.
-_SEVERITY = {"down": 0, "pending": 1, "unknown": 2, "maintenance": 3, "up": 4}
+_SEVERITY = {"down": 0, "pending": 1, "unknown": 2, "paused": 3, "maintenance": 4, "up": 5}
 
 
 def _clean(problem: KumaError, key: str) -> str:
@@ -39,7 +39,8 @@ def summarize(monitors: list[Monitor]) -> Summary:
     for monitor in monitors:
         counts[monitor.status if monitor.status in counts else "unknown"] += 1
     return Summary(
-        total=len(monitors), up=counts["up"], down=counts["down"], pending=counts["pending"], maintenance=counts["maintenance"]
+        total=len(monitors), up=counts["up"], down=counts["down"], pending=counts["pending"],
+        maintenance=counts["maintenance"], paused=counts["paused"],
     )
 
 
@@ -211,5 +212,6 @@ class UptimeKumaService:
                     down=total.down + connection.summary.down,
                     pending=total.pending + connection.summary.pending,
                     maintenance=total.maintenance + connection.summary.maintenance,
+                    paused=total.paused + connection.summary.paused,
                 )
         return Overview(connections=connections, summary=total)

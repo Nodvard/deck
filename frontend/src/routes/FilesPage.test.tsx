@@ -4,9 +4,10 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { GlobalDialogs } from "../components/GlobalDialogs";
+import { HANDOVER_BUSY_TEXT } from "../lib/download";
 import { useAuthStore } from "../state/auth";
 import { useDialogsStore } from "../state/dialogs";
-import { FilesPage } from "./FilesPage";
+import { FilesPage, uploadNotice } from "./FilesPage";
 
 /** Die Seite liest und schreibt die Adresse (`?source=`, `?host=`, `?path=`); im Betrieb steckt sie immer in einem Router. */
 function render(ui: ReactElement, initialEntry = "/files") {
@@ -444,6 +445,42 @@ describe("FilesPage Upload-Fortschritt", () => {
     await waitFor(() => expect(screen.queryByRole("progressbar")).not.toBeInTheDocument());
     await screen.findByText("'notiz.txt' hochgeladen.");
   });
+
+  it("zeigt nach dem Hochladen den Hinweis der Quelle", async () => {
+    vi.stubGlobal("fetch", mockFetch());
+    let capturedXhr: FakeXhr | null = null;
+    class FakeXhr {
+      upload = { onprogress: null };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      status = 200;
+      responseText = JSON.stringify({ name: "main.py", path: "/main.py", is_dir: false, metadata: { notice: "Erst nach einem Neustart aktiv." } });
+      open() {}
+      setRequestHeader() {}
+      send() {
+        capturedXhr = this;
+      }
+    }
+    vi.stubGlobal("XMLHttpRequest", FakeXhr as unknown as typeof XMLHttpRequest);
+
+    render(<FilesPage />);
+    await screen.findByRole("button", { name: "Hochladen" });
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [new File(["x"], "main.py")] } });
+    await waitFor(() => expect(capturedXhr).not.toBeNull());
+    act(() => capturedXhr!.onload?.());
+    await screen.findByText("'main.py' hochgeladen. Erst nach einem Neustart aktiv.");
+  });
+});
+
+describe("uploadNotice", () => {
+  it("nimmt nur einen kurzen Text aus metadata.notice", () => {
+    expect(uploadNotice(JSON.stringify({ metadata: { notice: "  Hinweis  " } }))).toBe("Hinweis");
+    expect(uploadNotice(JSON.stringify({ metadata: { notice: "x".repeat(500) } }))).toHaveLength(200);
+    for (const body of ["", "kein json", "null", "{}", JSON.stringify({ metadata: { notice: 5 } }), JSON.stringify({ metadata: { notice: " " } })]) {
+      expect(uploadNotice(body)).toBeNull();
+    }
+  });
 });
 
 describe("FilesPage Zielordner-Dialog", () => {
@@ -803,6 +840,50 @@ describe("FilesPage bei abgelaufener Anmeldung", () => {
       expect(await screen.findByText("Fehler: Die Quelle antwortet nicht.")).toBeInTheDocument();
       expect(refreshCalls).toBe(0);
       expect(downloadAuth).toEqual(["Bearer tok"]);
+    });
+
+    describe("in Nodvard Link", () => {
+      let messages: string[];
+      let reply: (message: string) => string;
+
+      beforeEach(() => {
+        messages = [];
+        reply = (message) => (message === "ende" ? "fertig" : "weiter");
+        const channel = {
+          onmessage: null as ((event: { data: unknown }) => void) | null,
+          postMessage(message: string) {
+            messages.push(message);
+            queueMicrotask(() => channel.onmessage?.({ data: reply(message) }));
+          },
+        };
+        (globalThis as Record<string, unknown>).nodvardLink = channel;
+      });
+
+      afterEach(() => {
+        delete (globalThis as Record<string, unknown>).nodvardLink;
+      });
+
+      it("übergibt die Datei an die App statt einen Browser-Download zu starten", async () => {
+        stubBackend({ refresh: refreshOk, download: () => new Response("inhalt", { status: 200 }) });
+        render(<FilesPage />);
+
+        await clickDownload();
+
+        await waitFor(() => expect(messages).toEqual(["beginn\n6\nnotes.txt", `stueck\n${btoa("inhalt")}`, "ende"]));
+        expect(clickedDownloads).toEqual([]);
+        expect(screen.queryByText(/Fehler/)).toBeNull();
+      });
+
+      it("die App ist beschäftigt: Meldung auf der Seite", async () => {
+        reply = () => "fehler\nbelegt";
+        stubBackend({ refresh: refreshOk, download: () => new Response("inhalt", { status: 200 }) });
+        render(<FilesPage />);
+
+        await clickDownload();
+
+        expect(await screen.findByText(`Fehler: ${HANDOVER_BUSY_TEXT}`)).toBeInTheDocument();
+        expect(clickedDownloads).toEqual([]);
+      });
     });
   });
 

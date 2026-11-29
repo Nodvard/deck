@@ -57,7 +57,7 @@ services:
       # prüfen"); "false" = still merken (nicht empfohlen). Ohne diese Zeile gilt die gespeicherte
       # Einstellung, und ohne gespeicherten Wert wird bestätigt. Nach "Schlüssel vergessen" ist die
       # Bestätigung immer nötig. Bereits gemerkte Schlüssel sind nie betroffen.
-      # Der alte Name LATTICE_SSH_CONFIRM_NEW_HOST_KEYS gilt nur noch übergangsweise (spätestens bis 1.0).
+      # Der alte Name LATTICE_SSH_CONFIRM_NEW_HOST_KEYS wirkt nicht mehr.
       # NODVARD_DECK_SSH_CONFIRM_NEW_HOST_KEYS: "true"
     # DNS nur für DIESEN Container (Docker Compose `dns:`), nicht am Host geändert.
     # Hintergrund: ohne dieses Feld erbt der Container den Host-Resolver. Zeigt der auf

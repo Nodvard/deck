@@ -75,11 +75,11 @@ def test_stages_count_calendar_days_in_the_dashboard_zone():
 
 def test_message_names_the_day_and_the_date_in_the_zone():
     secret = Secret(label="proxmox-token", description="Token für Proxmox", expires_at=_day(1, hour=0))
-    title, body = secret_expiry.message(secret, secret_expiry.DUE, NOW, BERLIN, "Gehört zum Modul „Proxmox“.")
+    title, body = secret_expiry.message(secret, secret_expiry.DUE, NOW, BERLIN)
     assert title == "Zugang läuft bald ab: proxmox-token"
     assert body == (
-        "„proxmox-token“ (Token für Proxmox) läuft morgen ab (am 13.10.2026). "
-        "Bitte vorher einen neuen Zugang erzeugen und im Dashboard ersetzen. Gehört zum Modul „Proxmox“."
+        "„proxmox-token“ läuft morgen ab (am 13.10.2026). "
+        "Bitte vorher einen neuen Zugang erzeugen und im Dashboard ersetzen."
     )
 
     secret.expires_at = _day(14)
@@ -169,61 +169,184 @@ async def test_other_metadata_of_the_secret_stays(db_session):
     assert secret.secret_metadata["expiry_notice"]["stage"] == "due"
 
 
-@pytest.mark.asyncio
-async def test_the_link_and_the_text_name_the_module_or_the_servers(db_session, monkeypatch):
+async def _bound_secrets(db_session, monkeypatch):
     from types import SimpleNamespace
 
     runtime = get_extension_runtime()
-    monkeypatch.setitem(runtime.discovered, "proxmox", SimpleNamespace(manifest=SimpleNamespace(name="Proxmox")))
-    await _secret(db_session, "modul-token", expires_at=_day(1), owner="proxmox")
+    monkeypatch.setitem(runtime.discovered, "proxmox", SimpleNamespace(manifest=SimpleNamespace(name="Proxmox Modul")))
+    await _secret(db_session, "modul-token", expires_at=_day(1), owner="proxmox", description="Beschreibung-eins")
     await _secret(db_session, "altes-modul-token", expires_at=_day(1, hour=12), owner="gibt-es-nicht")
-    one = await _secret(db_session, "server-schluessel", expires_at=_day(1, hour=13))
-    shared = await _secret(db_session, "geteilter-schluessel", expires_at=_day(1, hour=14))
+    one = await _secret(db_session, "server-schluessel", expires_at=_day(1, hour=13), description="Beschreibung-zwei")
+    shared = await _secret(db_session, "geteilter-schluessel", expires_at=_day(-1, hour=14))
     await _secret(db_session, "frei", expires_at=_day(1, hour=15))
     hosts = [
-        Host(name="zeta", display_name="", address="203.0.113.10"),
-        Host(name="b-intern", display_name="Alpha", address="203.0.113.11"),
+        Host(name="zeta-intern", display_name="", address="203.0.113.10"),
+        Host(name="b-intern", display_name="Alpha-Anzeige", address="203.0.113.11"),
     ]
     db_session.add_all(hosts)
     await db_session.flush()
-    zeta, alpha = hosts[0].id, hosts[1].id
     db_session.add_all([
-        HostCredential(host_id=zeta, kind="ssh_key", username="admin", secret_id=one.id),
-        HostCredential(host_id=zeta, kind="ssh_key", username="admin", secret_id=shared.id),
-        HostCredential(host_id=alpha, kind="ssh_key", username="admin", secret_id=shared.id),
+        HostCredential(host_id=hosts[0].id, kind="ssh_key", username="admin", secret_id=one.id),
+        HostCredential(host_id=hosts[0].id, kind="ssh_key", username="admin", secret_id=shared.id),
+        HostCredential(host_id=hosts[1].id, kind="ssh_key", username="admin", secret_id=shared.id),
     ])
     await db_session.commit()
+    return [str(h.id) for h in hosts]
+
+
+@pytest.mark.asyncio
+async def test_the_notice_names_only_the_entry_and_the_date(db_session, monkeypatch):
+    await _bound_secrets(db_session, monkeypatch)
 
     await secret_expiry.run_check(now=NOW)
 
     notes = {n.title.split(": ", 1)[1]: n for n in await _notes(db_session)}
-    assert {label: n.payload.get("path") for label, n in notes.items()} == {
-        "modul-token": "/settings/extensions/proxmox",
-        "altes-modul-token": None,  # das Modul gibt es nicht (mehr): kein toter Link
-        "server-schluessel": f"/settings/hosts/{zeta}",
-        "geteilter-schluessel": f"/settings/hosts/{alpha}",  # der erste nach Namen
-        "frei": None,
-    }
-    assert notes["modul-token"].body.endswith("Gehört zum Modul „Proxmox“.")
-    assert notes["altes-modul-token"].body.endswith("Gehört zum Modul „gibt-es-nicht“.")
-    assert notes["server-schluessel"].body.endswith("Zugang für den Server „zeta“.")
-    assert notes["geteilter-schluessel"].body.endswith("Zugang für die Server „Alpha“ und „zeta“.")
-    assert notes["frei"].body.endswith("im Dashboard ersetzen.")
+    assert set(notes) == {"modul-token", "altes-modul-token", "server-schluessel", "geteilter-schluessel", "frei"}
+    for label, note in notes.items():
+        if label == "geteilter-schluessel":
+            assert note.body == f"„{label}“ ist seit dem 11.10.2026 abgelaufen. Bitte einen neuen Zugang erzeugen und im Dashboard ersetzen."
+        else:
+            assert note.body == (
+                f"„{label}“ läuft morgen ab (am 13.10.2026). "
+                "Bitte vorher einen neuen Zugang erzeugen und im Dashboard ersetzen."
+            )
 
 
 @pytest.mark.asyncio
-async def test_many_servers_are_cut_short(db_session):
-    shared = await _secret(db_session, "viele", expires_at=_day(1))
-    hosts = [Host(name=f"server-{i}", address=f"203.0.113.{20 + i}") for i in range(5)]
-    db_session.add_all(hosts)
-    await db_session.flush()
-    db_session.add_all(HostCredential(host_id=h.id, kind="ssh_key", username="admin", secret_id=shared.id) for h in hosts)
-    await db_session.commit()
+async def test_the_notice_leaves_out_the_description(db_session, monkeypatch):
+    await _bound_secrets(db_session, monkeypatch)
 
     await secret_expiry.run_check(now=NOW)
 
-    (note,) = await _notes(db_session)
-    assert note.body.endswith("Zugang für die Server „server-0“, „server-1“, „server-2“ und 2 weitere.")
+    for note in await _notes(db_session):
+        assert "Beschreibung" not in f"{note.title} {note.body} {note.payload}"
+
+
+@pytest.mark.asyncio
+async def test_the_notice_does_not_say_what_the_entry_belongs_to(db_session, monkeypatch):
+    host_ids = await _bound_secrets(db_session, monkeypatch)
+
+    await secret_expiry.run_check(now=NOW)
+
+    notes = await _notes(db_session)
+    assert len(notes) == 5
+    for note in notes:
+        shown = f"{note.title} {note.body} {note.payload}"
+        for hidden in ("Proxmox Modul", "proxmox\"", "gibt-es-nicht", "zeta-intern", "Alpha-Anzeige", "Gehört", "Server", *host_ids):
+            assert hidden not in shown, (note.title, hidden)
+
+
+@pytest.mark.asyncio
+async def test_the_notice_links_to_the_vault_page(db_session, monkeypatch):
+    await _bound_secrets(db_session, monkeypatch)
+
+    await secret_expiry.run_check(now=NOW)
+
+    assert {n.payload.get("path") for n in await _notes(db_session)} == {"/settings/vault"}
+
+
+@pytest.fixture
+async def viewer_headers(client):
+    password = "correct-horse-battery"
+
+    async def login(username: str, secret: str) -> dict:
+        r = await client.post("/api/v1/auth/login", json={"username": username, "password": secret})
+        assert r.status_code == 200, r.text
+        return {"Authorization": f"Bearer {r.json()['access_token']}"}
+
+    await client.post(
+        "/api/v1/auth/bootstrap", json={"username": "owner1", "password": password, "setup_code": "TEST-CODE-2345"}
+    )
+    owner = await login("owner1", password)
+    roles = {r["name"]: r["id"] for r in (await client.get("/api/v1/roles", headers=owner)).json()}
+    created = await client.post(
+        "/api/v1/users",
+        json={"username": "leser", "password": password, "role_ids": [roles["viewer"]], "current_password": password},
+        headers=owner,
+    )
+    assert created.status_code in (200, 201), created.text
+    return await login("leser", password)
+
+
+@pytest.mark.asyncio
+async def test_a_viewer_reads_only_name_and_date(client, db_session, monkeypatch, viewer_headers):
+    await _bound_secrets(db_session, monkeypatch)
+    await secret_expiry.run_check(now=NOW)
+
+    response = await client.get("/api/v1/notifications", headers=viewer_headers)
+
+    assert response.status_code == 200, response.text
+    text = response.text
+    assert "modul-token" in text and "13.10.2026" in text
+    for hidden in ("Beschreibung", "Proxmox Modul", "zeta-intern", "Alpha-Anzeige", "Gehört", "/settings/hosts", "/settings/extensions"):
+        assert hidden not in text, hidden
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["secret.soon", "secret.due", "secret.expired"])
+@pytest.mark.parametrize("read", [False, True])
+@pytest.mark.parametrize("typed", [False, True])
+async def test_a_viewer_cannot_read_details_in_old_notices(client, db_session, viewer_headers, kind, read, typed):
+    assert (await client.get("/api/v1/secrets", headers=viewer_headers)).status_code == 403
+    notes = []
+    for path in (None, "/settings/extensions/proxmox", "/settings/hosts/old-host-id"):
+        payload = {"tags": ["key"] if kind == "secret.soon" else ["warning", "key"]}
+        if typed:
+            payload["notification_type"] = kind
+        if path is not None:
+            payload["path"] = path
+        note = Notification(
+            title="Zugang abgelaufen: alter-zugang" if kind == "secret.expired" else "Zugang läuft bald ab: alter-zugang",
+            body=(
+                "„alter-zugang“ (Interne Beschreibung) läuft morgen ab (am 13.10.2026). "
+                "Bitte vorher einen neuen Zugang erzeugen und im Dashboard ersetzen. "
+                "Gehört zum Modul „Proxmox Modul“. Zugang für den Server „interner-server“."
+            ),
+            payload=payload, read_at=NOW if read else None,
+        )
+        db_session.add(note)
+        notes.append(note)
+    await db_session.commit()
+
+    response = await client.get("/api/v1/notifications", headers=viewer_headers, params={"unread": not read})
+    assert response.status_code == 200, response.text
+    listed = {n["id"]: n for n in response.json()}
+    assert set(listed) == {n.id for n in notes}
+    for note in notes:
+        detail = await client.get(f"/api/v1/notifications/{note.id}", headers=viewer_headers)
+        assert detail.status_code == 200, detail.text
+        assert detail.json() == listed[note.id]
+        shown = detail.json()
+        assert shown["title"] == note.title
+        assert (shown["read_at"] is not None) == read
+        assert shown["payload"] == {**note.payload, "path": "/settings/vault"}
+        assert "Tresor" in shown["body"]
+        for hidden in ("Interne Beschreibung", "Proxmox Modul", "interner-server", "/settings/hosts", "/settings/extensions"):
+            assert hidden not in detail.text, hidden
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changes", [
+    {"source_ext_id": "proxmox"},
+    {"title": "Andere Meldung"},
+    {"payload": {"notification_type": "secret.other", "tags": ["key"]}},
+    {"payload": {}},
+])
+async def test_unrelated_notices_keep_their_body_and_payload(client, db_session, viewer_headers, changes):
+    values = {
+        "title": "Zugang läuft bald ab: anderer-zugang",
+        "body": "Unveränderter Meldungstext",
+        "payload": {"tags": ["key"], "path": "/settings/extensions/proxmox"},
+    }
+    note = Notification(**{**values, **changes})
+    db_session.add(note)
+    await db_session.commit()
+
+    response = await client.get(f"/api/v1/notifications/{note.id}", headers=viewer_headers)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["body"] == note.body
+    assert response.json()["payload"] == note.payload
 
 
 @pytest.mark.asyncio

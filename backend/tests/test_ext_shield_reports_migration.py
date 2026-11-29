@@ -38,7 +38,8 @@ def test_weekly_reports_continue_the_shield_head():
     labels = script.get_revision(PREVIOUS).branch_labels
     assert revision.branch_labels == labels
     heads = [script.get_revision(head) for head in script.get_heads()]
-    assert [head.revision for head in heads if labels & head.branch_labels] == [REVISION]
+    [head] = [head.revision for head in heads if labels & head.branch_labels]
+    assert REVISION in {rev.revision for rev in script.iterate_revisions(head, PREVIOUS)}
 
 
 def test_upgrade_and_downgrade_preserve_existing_shield_data(tmp_path, monkeypatch):

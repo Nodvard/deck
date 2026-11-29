@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from docker_stack_fakes import EXT_DIR
+from docker_stack_fakes import EXT_DIR, docker_on as docker_on
 from exec_gate_helpers import ReadingExec
 from nodvard_sdk.types import Risk
 
@@ -77,7 +77,8 @@ def info(lbls=None, **over):
     return data
 
 
-L = lambda suffix: "com.docker.compose." + suffix
+def L(suffix):
+    return "com.docker.compose." + suffix
 
 
 def target(**over):
@@ -603,7 +604,8 @@ def test_reason_text_carries_the_essentials_for_the_actions_page():
     for part in ("nextcloud-app", "docker", "nextcloud:30-apache", "„nextcloud“/„app“", "Kurz nicht erreichbar"):
         assert part in text
     assert "Backup" not in text
-    assert "Datenbank – vorher Backup!" in ia.reason_text("docker", "db", "postgres:16", "p", "db", Risk.HIGH)
+    for image, service in [("postgres:16", "db"), ("redis:7", "web")]:
+        assert "Datenspeicher: vorher Backup!" in ia.reason_text("docker", "app", image, "p", service, Risk.HIGH)
 
 
 def test_plan_id_changes_with_every_input():
@@ -1189,7 +1191,7 @@ async def test_warnings_for_replicas_stopped_members_drift_and_databases(tmp_pat
     service, applier, ctx = await checked(tmp_path, db)
     plan = await applier.plan(ctx.host, "nextcloud-app")
     assert plan.risk is Risk.HIGH and any("Backup" in w for w in plan.warnings) and plan.as_response()["risk"] == "high"
-    assert "Datenbank – vorher Backup!" in plan.reason_text()
+    assert "Datenspeicher: vorher Backup!" in plan.reason_text()
 
 
 @pytest.mark.asyncio
@@ -1930,17 +1932,97 @@ async def test_only_a_human_with_a_big_enough_risk_level_may_start_an_update(tmp
 
 
 @pytest.mark.asyncio
-async def test_a_container_that_became_a_database_needs_the_higher_risk_again(tmp_path, fast):
+@pytest.mark.parametrize("image", ["postgres:16", "redis:7"])
+async def test_a_container_that_became_a_data_store_needs_the_higher_risk_again(tmp_path, fast, image):
     docker, service, applier, ctx, plan = await flow(tmp_path)
     assert plan.risk is Risk.MEDIUM
-    docker.infos["nextcloud-app"]["image"] = "postgres:16"
-    docker.images[IMG_ID] = ["postgres@" + dg("a")]
-    docker.remote["postgres:16"] = dg("b")
-    docker.config_stdout = json.dumps({"services": {"app": {"image": "postgres:16"}}})
+    docker.infos["nextcloud-app"]["image"] = image
+    docker.images[IMG_ID] = [image.split(":")[0] + "@" + dg("a")]
+    docker.remote[image] = dg("b")
+    docker.config_stdout = json.dumps({"services": {"app": {"image": image}}})
     await service.check_host(ctx.host)
-    result = await applier.apply(request_for(plan, image="postgres:16", command=_ia().display_command(target(image="postgres:16"))))
+    result = await _ap().ImageUpdateExecutor(applier).execute(
+        request_for(plan, image=image, command=_ia().display_command(target(image=image)))
+    )
     assert result.success is False and result.error == _ap().RISK_TOO_LOW_MESSAGE
     no_launch(docker)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("image", "service", "risk"),
+    [("postgres:16", "web", "high"), ("redis:7", "web", "high"), ("redis:7", "cache", "high"),
+     ("nginx:1.27", "redis", "high"), ("nginx:1.27", "web", "medium")],
+)
+async def test_image_update_risk_through_the_api(client, docker_on, db_session, monkeypatch, fast, image, service, risk):
+    from sqlalchemy import select
+
+    from nodvard_deck.ext.runtime import get_extension_runtime
+    from nodvard_deck.models import AuditEntry
+
+    loaded = get_extension_runtime().loaded["docker"]
+    docker = FlowDocker()
+    docker.infos["nextcloud-app"]["image"] = image
+    docker.infos["nextcloud-app"]["labels"][L("service")] = service
+    repo = image.split(":")[0]
+    docker.images = {IMG_ID: [repo + "@" + dg("a")], NEW_ID: [repo + "@" + dg("b")]}
+    docker.remote = {image: dg("b")}
+    docker.config_stdout = json.dumps({"services": {service: {"image": image}}})
+
+    async def run(host, command, **kwargs):
+        return await docker.run(command)
+
+    monkeypatch.setattr(loaded.ctx.exec, "run", run)
+    host = await loaded.ctx.hosts.get(docker_on.host)
+    await loaded.instance._images.check_host(host)
+    url = f"/api/v1/ext/docker/containers/{host.id}/nextcloud-app/image-update"
+    shown = await client.get(f"{url}/plan", headers=docker_on.owner)
+    assert shown.status_code == 200, shown.text
+    plan = shown.json()
+    assert plan["ok"] is True and plan["risk"] == risk
+    assert plan["auto_rollback"] is (risk == "medium")
+    body = {"plan_id": plan["plan_id"]}
+    assert (await client.get(f"{url}/plan", headers=docker_on.viewer)).status_code == 403
+    assert (await client.post(url, json=body, headers=docker_on.viewer)).status_code == 403
+    proposed = await client.post(url, json=body, headers=docker_on.owner)
+    assert proposed.status_code == 202, proposed.text
+    assert (proposed.json()["status"], proposed.json()["risk"]) == ("proposed", risk)
+    action_url = f"/api/v1/actions/{proposed.json()['action_id']}"
+    action = (await client.get(action_url, headers=docker_on.owner)).json()
+    assert (action["action_type"], action["risk"], action["status"]) == ("container.image_update", risk, "proposed")
+    assert action["payload"]["image"] == image and action["payload"]["service"] == service
+    if risk == "high":
+        assert "Datenspeicher: vorher Backup!" in action["reason"]
+    no_launch(docker)
+    assert docker.infos["nextcloud-app"]["image_id"] == IMG_ID
+    approved = await client.post(f"{action_url}/approve", headers=docker_on.owner)
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["status"] == "succeeded", approved.json()
+    assert approved.json()["risk"] == risk
+    assert len(docker.launched) == 1 and docker.rollback_launched == []
+    assert docker.infos["nextcloud-app"]["image_id"] == NEW_ID
+    audit = (await db_session.scalars(select(AuditEntry).where(
+        AuditEntry.action == "action.executed", AuditEntry.target_id == action["id"],
+    ))).one()
+    assert audit.outcome == "success" and audit.detail["action_type"] == "container.image_update"
+    assert audit.reason == action["reason"] and audit.correlation_id == action["correlation_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("image", ["postgres:16", "redis:7"])
+async def test_data_store_crash_keeps_the_new_image(tmp_path, fast, image):
+    docker = FlowDocker()
+    docker.infos["nextcloud-app"]["image"] = image
+    docker.images[IMG_ID] = [image.split(":")[0] + "@" + dg("a")]
+    docker.remote[image] = dg("b")
+    docker.config_stdout = json.dumps({"services": {"app": {"image": image}}})
+    docker.verify_overrides = [{"status": "exited", "exit_code": 1}]
+    docker, _service, applier, _ctx, plan = await flow(tmp_path, docker)
+    assert plan.risk is Risk.HIGH and plan.auto_rollback is False
+    result = await _ap().ImageUpdateExecutor(applier).execute(request_for(plan))
+    assert result.success is False and docker.rollback_launched == []
+    assert docker.infos["nextcloud-app"]["image_id"] == NEW_ID
+    assert "Zurück (auf dem Host)" in result.output
 
 
 # =============================================================================================
@@ -2634,7 +2716,7 @@ def test_data_stores_never_get_an_automatic_rollback():
         assert ia.is_data_store(image, service), image
     for image, service in [("nginx:1.27", "web"), ("ghcr.io/home-assistant/home-assistant", "ha"), ("grafana/grafana", "x")]:
         assert not ia.is_data_store(image, service), image
-    assert ia.risk_for("redis:7", "cache") is Risk.MEDIUM, "die Risikostufe des Updates bleibt, wie sie war"
+    assert ia.risk_for("redis:7", "cache") is Risk.HIGH
 
 
 @pytest.mark.asyncio

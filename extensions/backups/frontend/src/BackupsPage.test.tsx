@@ -63,6 +63,44 @@ beforeEach(() => {
 });
 
 describe("BackupsPage Zusammenfassung", () => {
+  it.each([true, false])("ignoriert Beispielspeicher beim Job-Anlegen mit echtem Job: %s", async (withRealJob) => {
+    const demoJobs = ["demo-taeglich", "demo-woechentlich"].map((jobId) => ({
+      ...JOBS[0], job_ref: `Demo--${jobId}--101`, connection: "Demo", vmid: "101",
+      storage: "demo-speicher", read_only: true,
+    }));
+    vi.stubGlobal("fetch", mockFetch({
+      jobs: [...demoJobs, ...(withRealJob ? JOBS : [])],
+      unprotected: {
+        guests: [{ connection: "pve2", vmid: "110", name: "game-win", host_id: "h2", kind: "VM" }],
+        errors: [],
+      },
+    }));
+    render(<BackupsPage />);
+
+    await screen.findAllByRole("button", { name: "Verlauf" });
+    fireEvent.click(await screen.findByRole("button", { name: "Job anlegen" }));
+    const form = await screen.findByTestId("new-job-pve2-110");
+    expect(within(form).getByLabelText("Speicher")).toHaveValue(withRealJob ? "backup-pve1" : "");
+    if (!withRealJob) expect(within(form).getByRole("button", { name: "Anlegen" })).toBeDisabled();
+  });
+
+  it.each(["ok", "failed"])("deaktiviert Änderungen an Beispieldaten mit Status %s", async (status) => {
+    const fetchMock = mockFetch({ jobs: [{ ...JOBS[0], last_status: status, read_only: true }] });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<BackupsPage />);
+
+    expect(await screen.findByRole("button", { name: "Verlauf" })).toBeEnabled();
+    const run = screen.getByRole("button", { name: status === "failed" ? "Erneut versuchen" : "Jetzt sichern" });
+    const edit = screen.getByRole("button", { name: "Job bearbeiten" });
+    expect(run).toBeDisabled();
+    expect(edit).toBeDisabled();
+    expect(run).toHaveAttribute("title", "Beispieldaten können nur angesehen werden.");
+    fireEvent.click(run);
+    fireEvent.click(edit);
+    expect(confirmDialog).not.toHaveBeenCalled();
+    expect(fetchMock.mock.calls.some(([url]) => /\/(retry|config|edit)$/.test(String(url)))).toBe(false);
+  });
+
   it("zeigt einen Sammeljob mit unklarem Gastergebnis ohne Erfolgsmeldung", async () => {
     vi.stubGlobal("fetch", mockFetch({
       jobs: [{ ...JOBS[0], last_status: "job_error" }],
@@ -789,8 +827,8 @@ it("390 px: Verbindungen und Sicherungsjobs sind Karten", async () => {
   await screen.findByRole("button", { name: "Erneut versuchen" });
   const details = screen.getByText("Verbindungen verwalten").closest("details")!;
   details.open = true;
-  await cardTable(details.querySelector("table")!, ["Adresse", "Zertifikat", "Token", "Aktiv"]);
+  await cardTable(details.querySelector("table")!, ["Adresse", "Zertifikat", "Token", "Aktiv"], "min-[900px]");
   const jobTable = screen.getByRole("button", { name: "Erneut versuchen" }).closest("table")!;
   expect(within(jobTable).getByRole("button", { name: "Job bearbeiten" }).parentElement).toHaveClass("flex-wrap");
-  await cardTable(jobTable, ["Storage", "Zeitplan", "Letzter Status", "Letzter Lauf", "Vorhanden"]);
+  await cardTable(jobTable, ["Storage", "Zeitplan", "Letzter Status", "Letzter Lauf", "Vorhanden"], "min-[900px]");
 }, 30000);

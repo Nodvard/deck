@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import time
 
 import pyotp
@@ -14,6 +15,33 @@ from sqlalchemy import select
 from totp_helpers import setup_confirm_code
 
 PASSWORD = "correct-horse-battery"
+
+
+def test_mfa_token_key_is_stable_and_process_secret_keyed(monkeypatch):
+    token = "mfa-zwischentoken"
+
+    monkeypatch.setattr(login_limit, "_MFA_KEY", b"first-process-key")
+    first_key = login_limit._mfa_key(token)
+    assert first_key == login_limit._mfa_key(token)
+
+    monkeypatch.setattr(login_limit, "_MFA_KEY", b"second-process-key")
+    assert login_limit._mfa_key(token) != first_key
+    assert login_limit._mfa_key(token) == login_limit._mfa_key(token)
+    assert login_limit._mfa_key(token) != hashlib.sha256(token.encode()).hexdigest()
+
+
+@pytest.mark.parametrize("token", ["mfa-token", "ä\ud800"])
+def test_mfa_key_is_stable_and_distinct(token):
+    key = login_limit._mfa_key(token)
+    assert login_limit._mfa_key(token) == key
+    assert login_limit._mfa_key(token + "x") != key
+
+
+def test_mfa_key_uses_the_process_secret(monkeypatch):
+    monkeypatch.setattr(login_limit, "_MFA_KEY", b"a" * 32, raising=False)
+    key = login_limit._mfa_key("mfa-token")
+    monkeypatch.setattr(login_limit, "_MFA_KEY", b"b" * 32)
+    assert login_limit._mfa_key("mfa-token") != key
 
 
 async def _bootstrap(client, username="nico"):
@@ -679,7 +707,7 @@ async def test_password_limit_blocks_rotating_networks(client, db_session, clock
 
 @pytest.mark.asyncio
 async def test_password_limit_keeps_failures_after_success(client, clock, monkeypatch):
-    monkeypatch.setattr(login_limit, "_NAME_KEY", b"password-limit-test")
+    monkeypatch.setattr(login_limit, "_PROCESS_KEY", b"password-limit-test")
     await _bootstrap(client)
     for i in range(30):
         assert (await _login_from(f"2001:db8:43:{i + 1:x}::1", password="falsch")).status_code == 401

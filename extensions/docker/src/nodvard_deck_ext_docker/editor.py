@@ -252,7 +252,7 @@ def _volume_findings(name: str, entry: dict[str, Any], project: Any, roots: tupl
     found: list[str] = []
     served = entry.get("name")
     if isinstance(project, str) and isinstance(served, str) and not served.startswith(f"{project}_"):
-        found.append(f"{label} heißt auf dem Server „{served}“ und gehört damit nicht zu diesem Stack.")
+        found.append(f"{label} nutzt den festen Namen „{served}“, den auch andere Stacks verwenden können.")
     if entry.get("driver") not in (None, "local"):
         found.append(f"{label} nutzt den Treiber „{entry['driver']}“, der auf dem Server eigene Programme ausführt.")
     opts = entry.get("driver_opts") if isinstance(entry.get("driver_opts"), dict) else {}

@@ -36,6 +36,7 @@ class _FakeWindowsSftp:
             "/home/x": _attrs(0o40755),
         }
         self.folders.update(folders or {})
+        self.no_probe = False
         self.folders.update({name: _attrs(0o120777) for name in self.links})
 
     async def realpath(self, path):
@@ -47,7 +48,7 @@ class _FakeWindowsSftp:
         raise _NoSuchFile()
 
     async def open(self, path, mode="r"):
-        if path.startswith("/tmp"):
+        if path.startswith("/tmp") or self.no_probe:
             raise _NoSuchFile()
         return _Probe()
 
@@ -195,3 +196,60 @@ async def test_only_exact_windows_family_relaxes_the_check(terminal, monkeypatch
     with contextlib.suppress(_Stop):
         await source.open_write(PurePosixPath("/C:/x.txt"), None)
     assert seen == [relaxed]
+
+
+async def test_windows_message_names_unknown_account(terminal):
+    sftp = _FakeWindowsSftp({"/C:/valheim": _attrs(0o40700, uid=1000)})
+    sftp.no_probe = True
+    with pytest.raises(terminal._SwappableFolder, match="nicht feststellen") as err:
+        await terminal._write_target(sftp, PurePosixPath("/C:/valheim/x.txt"), windows=True)
+    assert "root" not in str(err.value)
+
+
+async def test_windows_foreign_link_message_has_no_root(terminal):
+    sftp = _FakeWindowsSftp(links={"/C:/valheim/fremd": "/C:/Users"})
+    sftp.folders["/C:/valheim/fremd"] = _attrs(0o120777, uid=1000)
+    with pytest.raises(terminal._UntrustedLink) as err:
+        await terminal._write_target(sftp, PurePosixPath("/C:/valheim/fremd/x.txt"), windows=True)
+    assert "root" not in str(err.value)
+
+
+@pytest.mark.parametrize("windows", [True, False])
+async def test_link_loop_is_reported_as_loop(terminal, windows):
+    sftp = _FakeWindowsSftp({"/": _attrs(0o40755)}, links={"/home/loop": "/home/loop"})
+    path = "/home/loop/x.txt" if not windows else "/C:/valheim/loop/x.txt"
+    if windows:
+        sftp.links["/C:/valheim/loop"] = "/C:/valheim/loop"
+        sftp.folders["/C:/valheim/loop"] = _attrs(0o120777)
+    with pytest.raises(terminal._LinkLoop, match="im Kreis"):
+        await terminal._write_target(sftp, PurePosixPath(path), windows=windows)
+
+
+@pytest.mark.parametrize("os_family", ["windows", "linux"])
+@pytest.mark.parametrize("action", ["mkdir", "rename"])
+async def test_mkdir_and_rename_use_the_server_family(terminal, monkeypatch, os_family, action):
+    seen = []
+
+    async def fake_target(sftp, path, windows=False, follow_last=True):
+        seen.append(windows)
+        raise _Stop
+
+    class _Sftp:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *exc):
+            return False
+
+    async def get(host_id):
+        return SimpleNamespace(os_family=os_family)
+
+    ctx = SimpleNamespace(exec=SimpleNamespace(sftp=lambda host: _Sftp()), hosts=SimpleNamespace(get=get))
+    monkeypatch.setattr(terminal, "_write_target", fake_target)
+    source = terminal._SshFileSource(ctx, "h1")
+    with contextlib.suppress(_Stop):
+        if action == "mkdir":
+            await source.mkdir(PurePosixPath("/C:/neu"))
+        else:
+            await source.rename(PurePosixPath("/C:/a"), PurePosixPath("/C:/b"))
+    assert seen == [os_family == "windows"]

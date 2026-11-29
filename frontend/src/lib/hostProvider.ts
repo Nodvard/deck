@@ -25,7 +25,7 @@ export function hostProvider(host: Pick<HostOut, "provider_ext_id">, extensions:
   const id = host.provider_ext_id;
   if (!id || !extensions) return undefined;
   const ext = findExtension(extensions, id);
-  const problem: ProviderProblem | null = !ext ? "missing" : ext.state === "enabled" ? null : ext.state === "disabled" ? "disabled" : "broken";
+  const problem: ProviderProblem | null = !ext || ext.unavailable ? "missing" : ext.state === "enabled" ? null : ext.state === "disabled" ? "disabled" : "broken";
   return { name: ext?.name ?? id, problem };
 }
 

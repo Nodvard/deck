@@ -418,6 +418,10 @@ class ImageUpdateService:
 
     async def docker_hosts(self) -> list[Any]:
         hosts = list(await self._ctx.hosts.list(tag=await self._tag()))
+        from .demo import is_demo_host
+
+        known = {host.id for host in hosts}
+        hosts.extend(host for host in await self._ctx.hosts.list(tag="demo") if host.id not in known and is_demo_host(host))
         self._prune({h.id for h in hosts})
         return hosts
 

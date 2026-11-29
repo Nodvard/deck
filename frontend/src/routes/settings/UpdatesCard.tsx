@@ -1,9 +1,10 @@
 /** Update-Suche mit Anleitungen je Umgebung und Einspielen über den verfügbaren Update-Helfer. */
-import { ArrowUpCircle, CheckCircle2, ExternalLink, Info, RefreshCw, ShieldAlert, WifiOff } from "lucide-react";
+import { AlertTriangle, ArrowUpCircle, CheckCircle2, ExternalLink, Info, RefreshCw, ShieldAlert, WifiOff } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { api } from "../../lib/api";
 import { formatWhen } from "../../lib/backups";
+import { repoFile } from "../../lib/docs";
 import { helperSignsRequests, requestUpdate, tagFitsVersion, useUpdateHelper, type HelperView } from "../../lib/updater";
 import { useAuthStore } from "../../state/auth";
 import { DECK_EDITION, useEdition } from "../../state/edition";
@@ -11,6 +12,7 @@ import type { PreUpdateCopy } from "./UpdateCopiesCard";
 import { ConfirmForm, FollowPanel, HelperStatusLine, LastResultLine, formatUnix, useHelperView } from "./UpdateHelper";
 import { Button, Card, NoticeLine, Toggle, errorText, inputClass, type Notice } from "./ui";
 import { HELPER_CODE_TEXTS } from "./updaterTexts";
+import { UpdateOverview } from "./UpdateOverview";
 
 export interface UpdateStatus {
   current: string;
@@ -348,17 +350,65 @@ function blockedAfterRollback(view: HelperView, target: string): number | null {
   return until > Date.now() / 1000 ? until : null;
 }
 
+type PrerequisiteState = "ok" | "missing" | "unknown";
+
+const HELPER_SETUP_URL = repoFile("deploy/README.md", "update-helfer");
+const SIGNING_SETUP_URL = repoFile("deploy/README.md", "schlüssel-für-update-anforderungen");
+
+function PrerequisiteRow({ state, label, action, href }: { state: PrerequisiteState; label: string; action?: string; href?: string }) {
+  const Icon = state === "ok" ? CheckCircle2 : AlertTriangle;
+  const result = state === "ok" ? "vorhanden" : state === "missing" ? "fehlt" : "nicht geprüft";
+  return (
+    <li className="flex min-w-0 items-start gap-2" data-state={state}>
+      <Icon size={15} className={`mt-0.5 flex-none ${state === "ok" ? "text-emerald-300" : "text-amber-300"}`} />
+      <span className="min-w-0">
+        <span className="font-medium text-white/80">{label}: {result}</span>
+        {action && href && (
+          <span className="block text-white/55">
+            {action}{" "}
+            <a className="underline underline-offset-2" href={href} target="_blank" rel="noopener noreferrer">
+              Anleitung öffnen<ExternalLink size={11} className="ml-1 inline align-baseline" />
+            </a>
+          </span>
+        )}
+      </span>
+    </li>
+  );
+}
+
+function UpdatePrerequisites({ view, loadError }: { view: HelperView | null; loadError: string | null }) {
+  const helper: PrerequisiteState = !view || loadError ? "unknown" : view.present ? "ok" : "missing";
+  const protocol: PrerequisiteState = !view || loadError || !Array.isArray(view.request_versions)
+    ? "unknown"
+    : view.request_versions.includes(3) ? "ok" : "missing";
+  const procedure: PrerequisiteState = !view || loadError ? "unknown" : view.ready ? "ok" : "missing";
+  return (
+    <section className="rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2" aria-labelledby="update-prerequisites-title" data-testid="update-prerequisites">
+      <p id="update-prerequisites-title" className="text-sm font-medium text-white/85">
+        Voraussetzungen für Selbst-Updates
+      </p>
+      <ul className="mt-2 space-y-2 text-xs">
+        <PrerequisiteRow state={helper} label="Helfer erreichbar" action={helper === "ok" ? undefined : "Richte den Update-Helfer ein und starte ihn."} href={HELPER_SETUP_URL} />
+        <PrerequisiteRow state={protocol} label="Signierte Anforderungen unterstützt" action={protocol === "ok" ? undefined : "Hol die aktuelle Version des Update-Helfers."} href={HELPER_SETUP_URL} />
+        <PrerequisiteRow state="unknown" label="Signier-Einrichtung" action="Ob die Installationsschlüssel vorhanden sind und zusammenpassen, meldet der Helfer nicht. Prüfe die Schlüsseleinrichtung." href={SIGNING_SETUP_URL} />
+        <PrerequisiteRow state={procedure} label="Update-Verfahren bereit" action={procedure === "ok" ? undefined : "Prüf die Einrichtung und den gemeldeten Helferstatus."} href={HELPER_SETUP_URL} />
+      </ul>
+    </section>
+  );
+}
+
 /** Der Teil der Karte zum Update-Helfer: Zustand, Knopf mit Bestätigung, Fortschritt, letztes Ergebnis. */
 function HelperSection({ status, sqlite, database }: { status: UpdateStatus; sqlite: boolean; database?: string }) {
   const isOwner = useAuthStore((s) => Boolean(s.user?.is_owner));
   const { view, follow } = useHelperView();
+  const loadError = useUpdateHelper((s) => s.loadError);
   const startFollow = useUpdateHelper((s) => s.startFollow);
   const [confirming, setConfirming] = useState(false);
   // Folgt die Karte einem Vorgang (auch einem aus einem anderen Tab), ist die Bestätigung erledigt.
   useEffect(() => {
     if (follow) setConfirming(false);
   }, [follow]);
-  if (!view) return null;
+  if (!view) return <div className="mt-4"><UpdatePrerequisites view={null} loadError={loadError} /></div>;
   if (follow && follow.action === "update") {
     return (
       <div className="mt-4" data-testid="helper-section">
@@ -372,6 +422,7 @@ function HelperSection({ status, sqlite, database }: { status: UpdateStatus; sql
   const target = status.latest ?? "";
   return (
     <div className="mt-4 space-y-2" data-testid="helper-section">
+      <UpdatePrerequisites view={view} loadError={loadError} />
       <HelperStatusLine view={view} />
       {block.ok && !confirming && (
         <Button variant="primary" onClick={() => setConfirming(true)}>
@@ -521,6 +572,8 @@ export function UpdatesCard(): JSX.Element {
         <dt className="text-white/55">Zuletzt geprüft</dt>
         <dd>{formatWhen(status.checked_at)}</dd>
       </dl>
+
+      <UpdateOverview deck={status} />
 
       {status.available && status.latest && (
         <>

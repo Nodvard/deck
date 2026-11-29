@@ -1,9 +1,11 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+/// <reference types="vitest/jsdom" />
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useAuthStore } from "../state/auth";
 import { useBrandingStore } from "../state/branding";
+import { useConnectionWarningStore } from "../state/connectionWarning";
 import { DECK_EDITION, useEditionStore } from "../state/edition";
 import { LoginPage } from "./LoginPage";
 
@@ -383,6 +385,111 @@ describe("LoginPage", () => {
       expect(document.body.textContent).not.toMatch(/nodvard-deck|Nodvard Deck/);
     } finally {
       useEditionStore.setState({ edition: DECK_EDITION });
+    }
+  });
+});
+
+describe("LoginPage: unverschlüsselter Zugriff", () => {
+  const originalUrl = window.location.href;
+
+  beforeEach(() => jsdom.reconfigure({ url: "http://deck.example/login" }));
+  afterEach(() => jsdom.reconfigure({ url: originalUrl }));
+
+  const bootstrap = (insecure: boolean) => async () =>
+    new Response(JSON.stringify({ needed: false, insecure_connection: insecure }), { status: 200 });
+
+  it.each([
+    ["Netzfehler", async () => { throw new TypeError("Failed to fetch"); }],
+    ["HTML-Fehlerantwort", async () => new Response("<h1>Bad Gateway</h1>", { status: 502 })],
+    ["JSON-Fehlerantwort", async () => new Response(JSON.stringify({ insecure_connection: false }), { status: 503 })],
+    ["fehlende Bewertung", async () => new Response(JSON.stringify({ needed: false }))],
+    ["ungültige Bewertung", async () => new Response(JSON.stringify({ needed: false, insecure_connection: "false" }))],
+  ] as const)("behält den HTTP-Hinweis bei %s bis zum Absenden des zweiten Faktors", async (_name, bootstrapResponse) => {
+    await act(async () => {
+      renderLogin(async (input) => {
+        if (String(input) === "/api/v1/auth/bootstrap") return bootstrapResponse();
+        if (String(input) === "/api/v1/auth/login") return new Response(JSON.stringify({ mfa_token: "challenge" }), { status: 202 });
+        if (String(input) === "/api/v1/auth/mfa") return new Response(JSON.stringify({ detail: "Ungültiger Code." }), { status: 401 });
+        throw new Error(`Unerwarteter Aufruf: ${String(input)}`);
+      });
+    });
+    expect(screen.getByTestId("login-insecure-notice")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Benutzername"), { target: { value: "demo" } });
+    fireEvent.change(screen.getByLabelText("Passwort"), { target: { value: "test-password" } });
+    fireEvent.click(screen.getByRole("button", { name: "Anmelden" }));
+
+    const code = await screen.findByLabelText("Sechsstelliger Code");
+    expect(fetch).toHaveBeenCalledWith("/api/v1/auth/login", expect.objectContaining({
+      method: "POST", body: JSON.stringify({ username: "demo", password: "test-password", client_type: "web" }),
+    }));
+    expect(screen.getByTestId("login-insecure-notice")).toBeInTheDocument();
+    fireEvent.change(code, { target: { value: "123456" } });
+    fireEvent.click(screen.getByRole("button", { name: "Bestätigen" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Ungültiger Code.");
+    expect(fetch).toHaveBeenCalledWith("/api/v1/auth/mfa", expect.objectContaining({
+      method: "POST", body: JSON.stringify({ mfa_token: "challenge", code: "123456" }),
+    }));
+    expect(screen.getByTestId("login-insecure-notice")).toBeInTheDocument();
+  });
+
+  it.each([false, true])("warnt auf HTTP schon vor der verzögerten Bewertung (%s) und beim Anmelden", async (insecure) => {
+    let resolveBootstrap!: (response: Response) => void;
+    const response = new Promise<Response>((resolve) => { resolveBootstrap = resolve; });
+    renderLogin(async (input) => {
+      if (String(input) === "/api/v1/auth/bootstrap") return response;
+      if (String(input) === "/api/v1/auth/login") return new Response(JSON.stringify({ mfa_token: "challenge" }), { status: 202 });
+      throw new Error(`Unerwarteter Aufruf: ${String(input)}`);
+    });
+    expect(screen.getByTestId("login-insecure-notice")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Benutzername"), { target: { value: "demo" } });
+    fireEvent.change(screen.getByLabelText("Passwort"), { target: { value: "test-password" } });
+    fireEvent.click(screen.getByRole("button", { name: "Anmelden" }));
+    await screen.findByLabelText("Sechsstelliger Code");
+    expect(screen.getByTestId("login-insecure-notice")).toBeInTheDocument();
+
+    await act(async () => {
+      resolveBootstrap(new Response(JSON.stringify({ needed: false, insecure_connection: insecure })));
+    });
+    expect(screen.queryByTestId("login-insecure-notice") !== null).toBe(insecure);
+    expect(screen.getByRole("button", { name: "Bestätigen" })).toBeEnabled();
+  });
+
+  it("zeigt auf HTTPS bei einem Abfragefehler keinen HTTP-Hinweis", async () => {
+    jsdom.reconfigure({ url: "https://deck.example/login" });
+    await act(async () => {
+      renderLogin(async () => { throw new TypeError("Failed to fetch"); });
+    });
+    expect(screen.queryByTestId("login-insecure-notice")).toBeNull();
+    expect(screen.getByRole("button", { name: "Anmelden" })).toBeEnabled();
+  });
+
+  it("zeigt den Hinweis bei unverschlüsseltem Zugriff und lässt ihn stehen", async () => {
+    await act(async () => { renderLogin(bootstrap(true)); });
+    const notice = screen.getByTestId("login-insecure-notice");
+    expect(notice).toHaveTextContent("unverschlüsselt an (HTTP)");
+    expect(notice).toHaveTextContent("kein HTTPS-Proxy oder VPN davor liegt");
+    expect(notice).not.toHaveTextContent("lesbar durchs Netz");
+    expect(within(notice).getByRole("link", { name: /Verbindung absichern/ })).toBeInTheDocument();
+    expect(within(notice).queryByRole("button")).toBeNull();
+    expect(screen.getByRole("button", { name: "Anmelden" })).toBeEnabled();
+  });
+
+  it("zeigt keinen Hinweis bei geschütztem Zugriff", async () => {
+    await act(async () => { renderLogin(bootstrap(false)); });
+    expect(screen.getByRole("button", { name: "Anmelden" })).toBeEnabled();
+    expect(screen.queryByTestId("login-insecure-notice")).toBeNull();
+  });
+
+  it("zeigt den Hinweis auch im Schritt mit dem Zwei-Faktor-Code und ignoriert das Ausblenden aus den Einstellungen", async () => {
+    useConnectionWarningStore.getState().dismiss();
+    try {
+      expect(useConnectionWarningStore.getState().dismissed).toBe(true);
+      useAuthStore.setState({ mfaToken: "token" } as never);
+      await act(async () => { renderLogin(bootstrap(true)); });
+      expect(screen.getByTestId("login-insecure-notice")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Bestätigen" })).toBeInTheDocument();
+    } finally {
+      useConnectionWarningStore.getState().reset();
     }
   });
 });

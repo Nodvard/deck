@@ -253,7 +253,10 @@ def test_the_real_entrypoint_script_ends_in_the_rescue_page_and_a_lock_blocks_a_
     (bin_dir / "id").chmod(0o755)
     script = tmp_path / "entrypoint.sh"
     text = (REPO_ROOT / "deploy" / "entrypoint.sh").read_text(encoding="utf-8")
-    script.write_text(text.replace("/app/data", str(data)).replace("cd /app", f"cd {repo}"), encoding="utf-8")
+    start = tmp_path / "start.sh"
+    start.write_text((REPO_ROOT / "deploy" / "start.sh").read_text(encoding="utf-8"), encoding="utf-8")
+    script.write_text(text.replace("/app/data", str(data)).replace("cd /app", f"cd {repo}")
+                      .replace("exec /usr/local/bin/nodvard-deck-start", f"exec sh {start}"), encoding="utf-8")
     env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
     port = free_port()
     proc = subprocess.Popen(["sh", str(script), "uvicorn", "nodvard_deck.main:app", "--host", "127.0.0.1", "--port", str(port)],
@@ -273,6 +276,48 @@ def test_the_real_entrypoint_script_ends_in_the_rescue_page_and_a_lock_blocks_a_
         if proc.poll() is None:
             proc.kill()
     assert not bootstate.is_locked(data)
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="braucht eine POSIX-Shell")
+@pytest.mark.parametrize("data_dir_in_dotenv", [True, False], ids=["in-env-datei", "nur-beim-start"])
+def test_the_start_script_hands_its_data_folder_to_the_rescue_page(tmp_path, data_dir_in_dotenv):
+    env = instance_env(tmp_path)
+    data = tmp_path / "data"
+    real_database(env)
+    repo = make_repo(tmp_path, {"zz_bad.py": BROKEN})
+    # Wie eine Installation ohne Docker: die Pfade stehen in der `.env` im Arbeitsordner, nicht in der Umgebung.
+    paths = {k: v for k, v in env.items() if k.startswith("NODVARD_DECK_") and k != "NODVARD_DECK_ENV"}
+    if not data_dir_in_dotenv:
+        del paths["NODVARD_DECK_DATA_DIR"]
+    (repo / ".env").write_text("".join(f"{k}={v}\n" for k, v in paths.items()), encoding="utf-8")
+    for key in paths:
+        env.pop(key)
+    env.pop("NODVARD_DECK_DATA_DIR", None)
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "python").symlink_to(sys.executable)
+    (bin_dir / "id").write_text("#!/bin/sh\n[ \"$*\" = \"-u\" ] && echo 1000 || exit 2\n")
+    (bin_dir / "id").chmod(0o755)
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
+    port = free_port()
+    proc = subprocess.Popen(
+        ["sh", str(REPO_ROOT / "deploy" / "start.sh"), str(data), "uvicorn", "nodvard_deck.main:app", "--host", "127.0.0.1", "--port", str(port)],
+        env=env, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        status, _ = wait_for(port, proc, timeout=120)
+        assert status == 503
+        assert bootstate.read_state(data)["failure"]["kind"] == "migration_failed"
+        assert not (repo / "data").exists(), "weder boot noch Notseite nehmen ./data"
+        cookie = unlock(port, data)
+        status, page = get(port, "/", {"Cookie": cookie})
+        assert status == 503 and b"Das Update der Datenbank ist gescheitert" in page
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(20) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
 
 
 # ---------------------------------------------------------------------------

@@ -460,7 +460,7 @@ export function DashboardPage() {
   }
 
   const groupChoices = orderedGroups(shownGroups).map(({ key, title }) => ({ key, title }));
-  function renderCard({ item, size, min }: Sized, grid: boolean) {
+  function renderCard({ item, size, min }: Sized, grid: boolean, singleColumn = false) {
     const key = itemKey(item);
     const widget = widgetByKey.get(key)!;
     return (
@@ -469,6 +469,7 @@ export function DashboardPage() {
         onRows={(rows) => reportRows(key, rows)}
         fixedRows={fixedRowsOf(item.config)}
         draggable={editing && grid}
+        singleColumn={singleColumn}
         edit={editing ? (
           <WidgetEditBar
             title={widget.title}
@@ -635,12 +636,15 @@ export function DashboardPage() {
                   />
                 )}
                 {!group.collapsed && width < STACK_BELOW && (
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2" data-testid="widget-stack">
+                  <div className={`grid gap-3 ${width < 640 ? "grid-cols-1" : "grid-cols-2"}`} data-testid="widget-stack">
                     {[...entries]
                       .sort((a, b) => a.item.y - b.item.y || a.item.x - b.item.x)
                       .map((entry) => (
-                        <div key={itemKey(entry.item)} ref={styleRef({ height: rowsToPx(entry.size.h) })}>
-                          {renderCard(entry, false)}
+                        <div
+                          key={itemKey(entry.item)}
+                          ref={width < 640 && fixedRowsOf(entry.item.config) === null ? undefined : styleRef({ height: rowsToPx(entry.size.h) })}
+                        >
+                          {renderCard(entry, false, width < 640)}
                         </div>
                       ))}
                   </div>

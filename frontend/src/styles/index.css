@@ -2,6 +2,20 @@
 @tailwind components;
 @tailwind utilities;
 
+td.machine-empty-metrics { display: none; }
+
+@media (max-width: 480px) {
+  td.machine-empty-metrics { display: block; }
+  .machine-empty-metric { display: none; }
+}
+
+@media (orientation: landscape) and (max-height: 480px) {
+  .app-header { height: 2.75rem; }
+  .demo-banner { padding-top: 0.25rem; padding-bottom: 0.25rem; }
+  .demo-banner[data-expanded="false"] > :not(.demo-banner-summary) { display: none; }
+  .demo-banner-summary { display: flex; }
+}
+
 /* Themes: „simple“ (Schlicht dunkel) ist der Standard, `data-theme` am <html> wählt ein anderes. */
 :root {
   color-scheme: dark;

@@ -332,6 +332,26 @@ async def test_list_jobs_shows_the_real_original_finding_structured_not_as_prose
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("unreachable", [False, True])
+async def test_demo_jobs_keep_configured_backup_results(client, db_session, test_settings, mock_backup_api, unreachable):
+    from nodvard_deck.core.demo_seed import seed_demo_data
+
+    await seed_demo_data(db_session)
+    base_url, state = mock_backup_api
+    token = await _setup_backups(client, db_session, test_settings, base_url)
+    if unreachable:
+        state["forced"] = {"status": 503, "body": "unavailable", "media_type": "text/plain"}
+    response = await client.get("/api/v1/ext/backups/jobs", headers=_auth_header(token))
+    assert response.status_code == 200, response.text
+    real = [row for row in response.json() if row["connection"] == "primary"]
+    if unreachable:
+        assert len(real) == 1
+        assert real[0]["last_status"] == "unreachable"
+    else:
+        assert {row["vmid"]: row["last_status"] for row in real} == {"100": "failed", "102": "ok"}
+
+
+@pytest.mark.asyncio
 async def test_job_history_returns_all_matching_tasks_newest_first(client, db_session, test_settings, mock_backup_api):
     base_url, state = mock_backup_api
     token = await _setup_backups(client, db_session, test_settings, base_url)

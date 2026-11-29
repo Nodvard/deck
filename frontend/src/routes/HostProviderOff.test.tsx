@@ -17,11 +17,11 @@ vi.mock("../state/dialogs", () => ({ confirmDialog: vi.fn(async () => true), pro
  * Server, die ein Modul eingelesen hat (hier Proxmox), und das Modul ist aus: Das Cockpit kennzeichnet sie, der
  * Löschen-Dialog verspricht kein „taucht wieder auf“. Läuft das Modul, bleibt alles wie es war.
  */
-type Ext = { id: string; state: string; name?: string };
+type Ext = { id: string; state: string; name?: string; unavailable?: boolean };
 
-function extensionsWith(proxmoxState: string | null): unknown[] {
+function extensionsWith(proxmoxState: string | null, unavailable = false): unknown[] {
   const list = (respond("/api/v1/extensions", "GET") as Ext[]).filter((e) => e.id !== "proxmox");
-  return proxmoxState === null ? list : [...list, { ...(respond("/api/v1/extensions", "GET") as Ext[]).find((e) => e.id === "proxmox")!, state: proxmoxState }];
+  return proxmoxState === null ? list : [...list, { ...(respond("/api/v1/extensions", "GET") as Ext[]).find((e) => e.id === "proxmox")!, state: proxmoxState, unavailable }];
 }
 
 function mockFetch(overrides: Record<string, unknown> = {}) {
@@ -76,6 +76,12 @@ describe("hostProvider", () => {
     expect(hostProvider(host("proxmox"), undefined)).toBeUndefined();
   });
 
+  it.each(["enabled", "disabled", "error"])("fehlender Anbieter mit state=%s bleibt als fehlend erkennbar", (state) => {
+    const extensions = [{ id: "proxmox", name: "Proxmox VE", state, unavailable: true, legacy_ids: ["alt"] }];
+    expect(hostProvider(host("proxmox"), extensions)).toEqual({ name: "Proxmox VE", problem: "missing" });
+    expect(hostProvider(host("alt"), extensions)).toEqual({ name: "Proxmox VE", problem: "missing" });
+  });
+
   it("Texte: Kennzeichen, Tooltip und Löschen-Satz nennen das Modul", () => {
     const off = { name: "Proxmox VE", problem: "disabled" as const };
     expect(providerBadgeText(off)).toBe("Modul aus");
@@ -87,6 +93,15 @@ describe("hostProvider", () => {
 });
 
 describe("Cockpit: Server eines ausgeschalteten Moduls", () => {
+  it("kennzeichnet einen fehlenden eingeschalteten Anbieter als „Modul fehlt“", async () => {
+    vi.stubGlobal("fetch", mockFetch({ "/extensions": extensionsWith("enabled", true) }));
+    renderCockpit();
+    const node = await screen.findByTestId("node-n-pve2-provider-off");
+    expect(node).toHaveTextContent("Modul fehlt");
+    expect(node.getAttribute("title")).toContain("nicht mehr aktualisiert");
+    expect(await screen.findByTestId("machine-g-valheim-provider-off")).toHaveTextContent("Modul fehlt");
+  });
+
   it("kennzeichnet Knoten, Karten und Zeilen mit „Modul aus“ und erklärt es im Tooltip", async () => {
     vi.stubGlobal("fetch", mockFetch({ "/extensions": extensionsWith("disabled") }));
     renderCockpit();
@@ -175,5 +190,11 @@ describe("Server löschen: Satz zum Wiederauftauchen", () => {
   it("DeleteHostButton: Modul an -> alter Satz", async () => {
     const text = await openDialog(extensionsWith("enabled"));
     expect(text).toContain("taucht beim nächsten Abgleich wieder auf");
+  });
+
+  it("DeleteHostButton: fehlender eingeschalteter Anbieter -> kein weiterer Abgleich", async () => {
+    const text = await openDialog(extensionsWith("enabled", true));
+    expect(text).toContain("ist nicht mehr da; der Server kommt nicht wieder.");
+    expect(text).not.toContain("taucht beim nächsten Abgleich wieder auf");
   });
 });

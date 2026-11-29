@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCES = [ROOT / "backend" / "src", ROOT / "sdk" / "python" / "nodvard_sdk", ROOT / "deploy" / "updater"]
 SOURCES += sorted((ROOT / "extensions").glob("*/src"))
 SCRIPTS_SRC = ROOT / "extensions" / "scripts" / "src"
+COMPOSE_LOADER_FILE = "extensions/docker/src/nodvard_deck_ext_docker/git_fetch.py"
 
 
 @pytest.fixture
@@ -33,8 +34,15 @@ def _nosec_lines() -> list[tuple[str, int, str]]:
         for path in base.rglob("*.py"):
             for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
                 if re.search(r"#\s*nosec\b", line):
-                    found.append((str(path.relative_to(ROOT)), number, line))
+                    found.append((path.relative_to(ROOT).as_posix(), number, line))
     return found
+
+
+def _allowed_codes(path: str, line: str) -> set[str]:
+    allowed = {"B104", "B108"}
+    if path == COMPOSE_LOADER_FILE and "Loader=_ComposeLoader" in line:
+        allowed |= {"B506"}  # genau diese Stelle, siehe test_compose_loader_is_a_safe_loader
+    return allowed
 
 
 def test_every_nosec_names_the_check_and_only_the_known_false_alarms():
@@ -44,10 +52,14 @@ def test_every_nosec_names_the_check_and_only_the_known_false_alarms():
     for path, number, line in found:
         codes = re.findall(r"#\s*nosec\s+(B\d{3}(?:\s*,\s*B\d{3})*)", line)
         assert codes, f"{path}:{number}: nosec ohne Kennung"
-        allowed = {"B104", "B108"}
-        if path.endswith("git_fetch.py") and "Loader=_ComposeLoader" in line:
-            allowed = allowed | {"B506"}  # genau diese Stelle, siehe test_compose_loader_is_a_safe_loader
-        assert set(re.findall(r"B\d{3}", codes[0])) <= allowed, f"{path}:{number}: {line.strip()}"
+        assert set(re.findall(r"B\d{3}", codes[0])) <= _allowed_codes(path, line), f"{path}:{number}: {line.strip()}"
+
+
+def test_b506_exception_applies_only_to_the_full_path_of_the_compose_loader():
+    line = "return yaml.load(text.decode(), Loader=_ComposeLoader)  # nosec B506 - SafeLoader"
+    assert "B506" in _allowed_codes(COMPOSE_LOADER_FILE, line)
+    assert "B506" not in _allowed_codes("extensions/other/src/pkg/git_fetch.py", line)
+    assert "B506" not in _allowed_codes(COMPOSE_LOADER_FILE, "return yaml.load(text)  # nosec B506")
 
 
 @pytest.mark.parametrize(
@@ -63,6 +75,19 @@ def test_docker_comparison_values_have_documented_bandit_exceptions(filename, ma
     lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip().startswith(marker)]
     assert len(lines) == 1
     assert re.search(rf"#\s*nosec\s+{code}\s+-\s+\S", lines[0]), f"{path}: begründete Ausnahme fehlt"
+
+
+@pytest.mark.parametrize(
+    "path, marker",
+    [
+        ("extensions/shield/src/nodvard_deck_ext_shield/antivirus.py", '"/tmp", "/var/tmp", "/dev/shm", "/run",'),
+        ("extensions/terminal/src/nodvard_deck_ext_terminal/__init__.py", 'places = ["/tmp"]'),
+    ],
+)
+def test_tmp_paths_have_documented_bandit_exceptions(path, marker):
+    lines = [line for line in (ROOT / path).read_text(encoding="utf-8").splitlines() if line.strip().startswith(marker)]
+    assert len(lines) == 1
+    assert re.search(r"#\s*nosec\s+B108\s+-\s+\S", lines[0]), f"{path}: begründete Ausnahme fehlt"
 
 
 def test_compose_loader_is_a_safe_loader(monkeypatch):

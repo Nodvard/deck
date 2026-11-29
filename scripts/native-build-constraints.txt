@@ -1,0 +1,2 @@
+# Bauwerkzeug für die eigenen Wheels im Paket ohne Docker (scripts/build_native_package.py), fest wie die Abhängigkeiten.
+setuptools==80.9.0

@@ -937,6 +937,7 @@ async def list_host_tools(host_id: str, session: SessionDep, user: CurrentUser) 
 
 @router.post(
     "/hosts/{host_id}/actions/{action_type}",
+    dependencies=[Depends(require_permission("hosts.read"))],
     responses={**error_responses(401, 403, 404, 422, 507), 202: {"model": ActionOut, "description": "Aktion angenommen."}},
 )
 async def trigger_host_action(

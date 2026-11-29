@@ -33,10 +33,11 @@ import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket
 from fastapi.responses import JSONResponse
 from raw_http_helpers import BROKEN_ANSWERS, REDIRECT_ANSWERS, raw_http_server
-from nodvard_sdk.capabilities import NotificationChannel
+from nodvard_sdk.capabilities import GuestOps, NotificationChannel
 from sqlalchemy import select
 from window_helpers import window
 
+from nodvard_deck.ext.context import CapabilitiesHandle
 from nodvard_deck.ext.runtime import get_extension_runtime
 from nodvard_deck.models import ExtensionRecord, Host
 from nodvard_deck.services import extensions as extensions_service
@@ -296,6 +297,8 @@ def _build_mock_proxmox_app() -> tuple[FastAPI, dict]:
 
     @app.get("/api2/json/nodes/{node}/apt/update")
     async def apt_update_list(node: str, _: None = Depends(_check_auth)) -> dict:
+        if state.get("apt_updates_error"):
+            raise HTTPException(status_code=503, detail="Package list unavailable")
         return {"data": state["apt_updates"]}
 
     @app.get("/api2/json/nodes/{node}/apt/versions")
@@ -564,6 +567,19 @@ async def _run_discovery() -> dict:
     handler = get_extension_runtime().scheduler.get("proxmox", "discovery")
     assert handler is not None
     return await handler()
+
+
+@pytest.mark.asyncio
+async def test_proxmox_registers_guest_ops(client, db_session, test_settings, mock_proxmox):
+    base_url, _ = mock_proxmox
+    await _setup_proxmox(client, db_session, test_settings, base_url)
+    runtime = get_extension_runtime()
+    providers = runtime.capabilities.query_named(GuestOps)
+    assert len(providers) == 1
+    assert providers[0][0] == "proxmox"
+    assert isinstance(providers[0][1], GuestOps)
+    [wrapped] = await CapabilitiesHandle(runtime, "updates", ["proxmox"]).query(GuestOps)
+    assert isinstance(wrapped, GuestOps) and wrapped is not providers[0][1]
 
 
 def test_new_node_identifiers_are_lowercase_and_not_doubled():
@@ -1499,6 +1515,30 @@ async def test_node_load_widget_returns_empty_value_instead_of_500_when_proxmox_
     r = await client.get("/api/v1/ext/proxmox/widgets/node-load", headers=_auth_header(token))
     assert r.status_code == 200, r.text
     assert r.json()["data"]["value"] is None
+
+
+@pytest.mark.asyncio
+async def test_node_load_widget_converts_proxmox_cpu_share_to_percent(
+    client, db_session, test_settings, mock_proxmox
+):
+    from nodvard_deck.models import Host as HostModel, HostTag
+
+    base_url, state = mock_proxmox
+    state["nodes"]["pve1"]["cpu"] = 0.04
+    token = await _setup_proxmox(client, db_session, test_settings, base_url)
+    node_host = HostModel(
+        name="pve-pve1", display_name="Proxmox-Knoten pve1", address="127.0.0.1",
+        kind="hypervisor", provider_ext_id="proxmox", provider_ref="primary/node/pve1",
+    )
+    db_session.add(node_host)
+    await db_session.flush()
+    db_session.add(HostTag(host_id=node_host.id, tag="node"))
+    await db_session.flush()
+
+    response = await client.get("/api/v1/ext/proxmox/widgets/node-load", headers=_auth_header(token))
+
+    assert response.status_code == 200, response.text
+    assert response.json()["data"] == {"value": 4.0, "node_count": 1}
 
 
 @pytest.mark.asyncio
@@ -2470,6 +2510,29 @@ async def test_task_history_shows_what_happened_who_did_it_and_whether_it_worked
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [1, 50, 200, 1000])
+@pytest.mark.parametrize("include_console", [False, True])
+async def test_task_history_large_volume_limit_and_filter(
+    client, db_session, test_settings, mock_proxmox, limit, include_console,
+):
+    base_url, state = mock_proxmox
+    token = await _setup_proxmox(client, db_session, test_settings, base_url)
+    state["task_list"] = [
+        {"upid": f"task-{i}", "type": "vncproxy" if i % 3 else "qmstart", "starttime": 2000 - i}
+        for i in range(1200)
+    ]
+    response = await client.get(
+        "/api/v1/ext/proxmox/tasks", params={"limit": limit, "include_console": include_console},
+        headers=_auth_header(token),
+    )
+    assert response.status_code == 200, response.text
+    tasks = response.json()["tasks"]
+    expected = state["task_list"] if include_console else state["task_list"][::3]
+    assert [task["upid"] for task in tasks] == [task["upid"] for task in expected[:min(limit, 200)]]
+    assert response.json()["errors"] == []
+
+
+@pytest.mark.asyncio
 async def test_task_log_lines_in_order_and_upid_must_belong_to_the_node(client, db_session, test_settings, mock_proxmox):
     base_url, _state = mock_proxmox
     token = await _setup_proxmox(client, db_session, test_settings, base_url)
@@ -2516,6 +2579,221 @@ async def test_updates_show_waiting_packages_and_that_a_new_kernel_needs_a_reboo
     (row,) = widget.json()["data"]
     assert row["badge"] == "3 Updates"
     assert "packages" not in row, "das Widget braucht die Paketliste nicht"
+
+
+@pytest.mark.asyncio
+async def test_updates_widget_reads_package_list_after_packages_were_installed(
+    client, db_session, test_settings, mock_proxmox
+):
+    base_url, state = mock_proxmox
+    token = await _setup_proxmox(client, db_session, test_settings, base_url)
+    headers = _auth_header(token)
+    state["apt_updates"] = [
+        {
+            "Package": f"pve-package-{number}",
+            "OldVersion": f"0.14.{number}-9",
+            "Version": f"0.14.{number}-10",
+            "Origin": "Proxmox",
+        }
+        for number in range(1, 32)
+    ]
+
+    before = await client.get("/api/v1/ext/proxmox/widgets/updates", headers=headers)
+    assert before.status_code == 200, before.text
+    assert before.json()["data"][0]["count"] == 31
+
+    state["apt_updates"] = []
+    after = await client.get("/api/v1/ext/proxmox/widgets/updates", headers=headers)
+    assert after.status_code == 200, after.text
+    assert (after.json()["data"][0]["count"], after.json()["data"][0]["badge"]) == (0, "aktuell")
+
+
+@pytest.mark.asyncio
+async def test_updates_use_package_list_even_when_core_versions_disagree(
+    client, db_session, test_settings, mock_proxmox
+):
+    base_url, state = mock_proxmox
+    token = await _setup_proxmox(client, db_session, test_settings, base_url)
+    state["apt_versions"].append({
+        "Package": "pve-firewall", "OldVersion": "6.0.6", "Version": "6.0.6", "CurrentState": "Installed",
+    })
+    response = await client.get("/api/v1/ext/proxmox/updates", headers=_auth_header(token))
+    assert response.status_code == 200, response.text
+    assert response.json()["nodes"][0]["count"] == len(state["apt_updates"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["apt_updates_error", "api_down", "offline"])
+async def test_updates_keep_timestamped_last_count_on_api_error(
+    client, db_session, test_settings, mock_proxmox, failure
+):
+    base_url, state = mock_proxmox
+    token = await _setup_proxmox(client, db_session, test_settings, base_url)
+    headers = _auth_header(token)
+    state["apt_updates"] = [{"Package": f"package-{number}", "Version": "2"} for number in range(31)]
+    before = (await client.get("/api/v1/ext/proxmox/updates", headers=headers)).json()["nodes"][0]
+    if failure == "offline":
+        state["nodes"]["pve1"]["status"] = "offline"
+    else:
+        state[failure] = True
+    response = await client.get("/api/v1/ext/proxmox/widgets/updates", headers=headers)
+    assert response.status_code == 200, response.text
+    after = response.json()["data"][0]
+    assert len(response.json()["data"]) == 1
+    assert after["count"] == before["count"] == 31
+    assert after["observed_at"] == before["observed_at"]
+    assert after["stale"] is True and after["error"]
+    assert "Stand von" in after["summary"] and after["tone"] == "warn"
+    assert "packages" not in after
+    state[failure] = False
+    state["nodes"]["pve1"]["status"] = "online"
+    state["apt_updates"] = []
+    recovered = (await client.get("/api/v1/ext/proxmox/updates", headers=headers)).json()["nodes"][0]
+    assert recovered["count"] == 0 and recovered["error"] is None and recovered["stale"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["recreate", "move", "settings"])
+async def test_updates_forget_previous_server_after_connection_change(
+    client, db_session, test_settings, mock_proxmox, change,
+):
+    base_url, _state = mock_proxmox
+    headers = _auth_header(await _setup_proxmox(client, db_session, test_settings, base_url))
+    before = await client.get("/api/v1/ext/proxmox/updates", headers=headers)
+    assert before.status_code == 200, before.text
+    assert before.json()["nodes"][0]["count"] == 3
+
+    removed_token = await client.request(
+        "DELETE", "/api/v1/extensions/proxmox/secrets",
+        params={"label": "proxmox-token:primary"},
+        json={"current_password": "correct-horse-battery"}, headers=headers,
+    )
+    assert removed_token.status_code == 204, removed_token.text
+
+    async with raw_http_server(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n") as new_url:
+        connection = {"name": "primary", "base_url": new_url, "token_id": _TOKEN_ID}
+        if change == "recreate":
+            removed = await client.delete("/api/v1/ext/proxmox/connections/primary", headers=headers)
+            assert removed.status_code == 204, removed.text
+            changed = await client.post("/api/v1/ext/proxmox/connections", json=connection, headers=headers)
+            assert changed.status_code == 201, changed.text
+        elif change == "move":
+            changed = await client.put(
+                "/api/v1/ext/proxmox/connections/primary", json={"base_url": new_url}, headers=headers,
+            )
+            assert changed.status_code == 200, changed.text
+        else:
+            changed = await client.put(
+                "/api/v1/extensions/proxmox/settings", json={"values": {"connections": [connection]}}, headers=headers,
+            )
+            assert changed.status_code == 200, changed.text
+        created_token = await client.post(
+            "/api/v1/ext/proxmox/connections/primary/token", json={"value": _TOKEN_SECRET}, headers=headers,
+        )
+        assert created_token.status_code == 204, created_token.text
+
+        fallback = await client.get("/api/v1/ext/proxmox/updates", headers=headers)
+        assert fallback.status_code == 200, fallback.text
+        assert fallback.json()["errors"][0]["connection"] == "primary"
+        assert "HTTP 503" in fallback.json()["errors"][0]["error"]
+        assert fallback.json()["nodes"] == []
+        widget = await client.get("/api/v1/ext/proxmox/widgets/updates", headers=headers)
+        assert widget.status_code == 200, widget.text
+        assert [row["badge"] for row in widget.json()["data"]] == ["nicht erreichbar"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remaining", [[], ["pve2"]])
+async def test_updates_forget_removed_nodes(client, db_session, test_settings, mock_proxmox, remaining):
+    base_url, state = mock_proxmox
+    token = await _setup_proxmox(client, db_session, test_settings, base_url)
+    headers = _auth_header(token)
+    before = await client.get("/api/v1/ext/proxmox/updates", headers=headers)
+    assert before.json()["nodes"][0]["count"] == 3
+    state["nodes"] = {name: {"node": name, "status": "online"} for name in remaining}
+    refreshed = await client.get("/api/v1/ext/proxmox/updates", headers=headers)
+    assert [node["node"] for node in refreshed.json()["nodes"]] == remaining
+    state["api_down"] = True
+    fallback = await client.get("/api/v1/ext/proxmox/updates", headers=headers)
+    assert fallback.status_code == 200
+    assert [node["node"] for node in fallback.json()["nodes"]] == remaining
+
+
+@pytest.mark.asyncio
+async def test_updates_bound_snapshot_nodes(client, db_session, test_settings, mock_proxmox, monkeypatch):
+    base_url, state = mock_proxmox
+    token = await _setup_proxmox(client, db_session, test_settings, base_url)
+    from nodvard_deck_ext_proxmox import updates
+
+    monkeypatch.setattr(updates, "MAX_SNAPSHOT_NODES", 2, raising=False)
+    headers = _auth_header(token)
+    state["nodes"] = {name: {"node": name, "status": "online"} for name in ("pve1", "pve2", "pve3")}
+    live = await client.get("/api/v1/ext/proxmox/updates", headers=headers)
+    assert len(live.json()["nodes"]) == 3
+    state["api_down"] = True
+    fallback = await client.get("/api/v1/ext/proxmox/updates", headers=headers)
+    assert len(fallback.json()["nodes"]) == 2
+    assert all(node["stale"] and node["count"] == 3 for node in fallback.json()["nodes"])
+
+
+@pytest.mark.asyncio
+async def test_updates_do_not_cache_oversized_packages(client, db_session, test_settings, mock_proxmox, monkeypatch):
+    base_url, state = mock_proxmox
+    token = await _setup_proxmox(client, db_session, test_settings, base_url)
+    from nodvard_deck_ext_proxmox import updates
+
+    monkeypatch.setattr(updates, "MAX_SNAPSHOT_BYTES", 4096, raising=False)
+    headers = _auth_header(token)
+    before = await client.get("/api/v1/ext/proxmox/updates", headers=headers)
+    assert before.json()["nodes"][0]["count"] == 3
+    state["apt_updates"] = [{"Package": "large", "Title": "ä" * 4096, "Version": "2"}]
+    live = await client.get("/api/v1/ext/proxmox/updates", headers=headers)
+    assert live.json()["nodes"][0]["packages"][0]["title"] == "ä" * 4096
+    state["apt_updates_error"] = True
+    fallback = await client.get("/api/v1/ext/proxmox/updates", headers=headers)
+    assert fallback.json()["nodes"][0]["count"] is None
+    assert fallback.json()["nodes"][0]["packages"] == []
+
+
+@pytest.mark.asyncio
+async def test_updates_serialize_overlapping_widget_and_page_reads(
+    client, db_session, test_settings, mock_proxmox, monkeypatch,
+):
+    base_url, state = mock_proxmox
+    token = await _setup_proxmox(client, db_session, test_settings, base_url)
+    from nodvard_deck_ext_proxmox.connector import ProxmoxConnector
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = ProxmoxConnector.node_status
+
+    async def delayed_status(connector, node):
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+        return await original(connector, node)
+
+    monkeypatch.setattr(ProxmoxConnector, "node_status", delayed_status)
+    headers = _auth_header(token)
+    older = asyncio.create_task(client.get("/api/v1/ext/proxmox/updates", headers=headers))
+    newer = None
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        state["apt_updates"] = []
+        newer = asyncio.create_task(client.get("/api/v1/ext/proxmox/widgets/updates", headers=headers))
+        try:
+            await asyncio.wait_for(asyncio.shield(newer), timeout=1)
+        except TimeoutError:
+            pass
+    finally:
+        release.set()
+        older_result = await older
+        if newer is not None:
+            newer_result = await newer
+    assert older_result.status_code == newer_result.status_code == 200
+    assert newer_result.json()["data"][0]["count"] == 0
+    state["api_down"] = True
+    fallback = await client.get("/api/v1/ext/proxmox/updates", headers=headers)
+    assert fallback.json()["nodes"][0]["count"] == 0
 
 
 @pytest.mark.asyncio

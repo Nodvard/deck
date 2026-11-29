@@ -3,8 +3,7 @@
 Zwei Abweichungen vom generierten Standard:
 
 1. `sqlalchemy.url` kommt aus `nodvard_deck.config.Settings` (also derselben
-   `NODVARD_DECK_DATABASE_URL`-Umgebungsvariable wie die Anwendung; der alte Name
-   `LATTICE_DATABASE_URL` gilt als Rueckfall weiter), nicht aus einem
+   `NODVARD_DECK_DATABASE_URL`-Umgebungsvariable wie die Anwendung), nicht aus einem
    zweiten, separat gepflegten Wert in `alembic.ini`.
 2. Die Engine ist async (aiosqlite/asyncpg per D-02) - Migrationen laufen ueber
    `run_sync`, dem von SQLAlchemy dokumentierten Muster fuer Alembic + Async-Engines.
@@ -16,7 +15,7 @@ import asyncio
 from logging.config import fileConfig
 
 from alembic import context
-from nodvard_deck.config import get_settings
+from nodvard_deck.config import get_settings, legacy_env_blocking, legacy_env_refusal
 from nodvard_deck.models import Base
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
@@ -30,6 +29,8 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 _settings = get_settings()
+if _blocked := legacy_env_blocking():
+    raise RuntimeError(legacy_env_refusal(_blocked))
 _settings.ensure_data_dir()  # sqlite muss das Zielverzeichnis vorfinden
 config.set_main_option("sqlalchemy.url", _settings.database_url)
 

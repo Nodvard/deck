@@ -495,12 +495,20 @@ describe("Images aufräumen", () => {
   const output = "2 Images entfernt. Freigegeben: 6.79MB.";
   const empty = { ...IMAGES, images: [], total_size_bytes: 0, unknown_size_count: 0 };
 
+  it("erklärt die Plattenbelegung mit einmal gezählten Schichten", async () => {
+    vi.stubGlobal("fetch", resourceFetch([]));
+    render(<ResourceList hostId="h1" kind="images" />);
+    expect(await screen.findByText("Plattenbelegung der Images: 423.6 MB")).toBeInTheDocument();
+    expect(screen.getByText("Geteilte Schichten werden nur einmal gezählt. Die Größe eines einzelnen Images enthält sie jeweils.")).toBeInTheDocument();
+  });
+
   it.each([
-    [IMAGES, "Gesamtgröße: 404 MB (teilweise unbekannt)"],
-    [{ ...IMAGES, unknown_size_count: 0 }, "Gesamtgröße: 404 MB"],
-    [{ ...IMAGES, total_size_bytes: null, unknown_size_count: 4 }, "Gesamtgröße unbekannt"],
-    [empty, "Gesamtgröße: 0 B"],
-  ])("zeigt die Gesamtgröße und kennzeichnet fehlende Größen", async (body, expected) => {
+    [IMAGES, "Plattenbelegung der Images: 423.6 MB"],
+    [{ ...IMAGES, unknown_size_count: 0 }, "Plattenbelegung der Images: 423.6 MB"],
+    [{ ...IMAGES, total_size_bytes: null, unknown_size_count: 0 }, "Plattenbelegung der Images unbekannt"],
+    [{ ...IMAGES, total_size_bytes: null, unknown_size_count: 4 }, "Plattenbelegung der Images unbekannt"],
+    [empty, "Plattenbelegung der Images: 0 B"],
+  ])("zeigt die Plattenbelegung unabhängig von fehlenden Einzelgrößen", async (body, expected) => {
     vi.stubGlobal("fetch", resourceFetch([], { "/images": () => Response.json(body) }));
     render(<ResourceList hostId="h1" kind="images" />);
     expect(await screen.findByText(expected)).toBeInTheDocument();
@@ -529,7 +537,7 @@ describe("Images aufräumen", () => {
       body: { payload: {}, reason: "Ungenutzte Images über die Docker-Seite aufräumen." },
     });
     expect(calls.filter((c) => c.url.endsWith("/actions/a1/approve"))).toHaveLength(1);
-    expect(await screen.findByText("Gesamtgröße: 0 B")).toBeInTheDocument();
+    expect(await screen.findByText("Plattenbelegung der Images: 0 B")).toBeInTheDocument();
     expect(calls.filter((c) => c.url.endsWith("/images"))).toHaveLength(2);
   });
 
@@ -545,11 +553,11 @@ describe("Images aufräumen", () => {
     expect(button).toBeEnabled();
   });
 
-  it("zeigt die Gesamtgröße ohne Ausführungsrecht und keinen Aufräumen-Knopf", async () => {
+  it("zeigt die Plattenbelegung ohne Ausführungsrecht und keinen Aufräumen-Knopf", async () => {
     setDeck((p) => p !== "hosts.execute");
     vi.stubGlobal("fetch", resourceFetch([]));
     render(<ResourceList hostId="h1" kind="images" />);
-    await screen.findByText("Gesamtgröße: 404 MB (teilweise unbekannt)");
+    await screen.findByText("Plattenbelegung der Images: 423.6 MB");
     expect(screen.queryByRole("button", { name: label })).toBeNull();
   });
 

@@ -135,3 +135,37 @@ def test_stopped_container_shows_exit_and_oom():
         "Config": {}, "HostConfig": {}, "NetworkSettings": {},
     })
     assert (out["finished_at"], out["exit_code"], out["oom_killed"], out["compose"]) == ("2026-09-24T08:00:00Z", 137, True, None)
+
+
+@pytest.mark.parametrize("ports", [None, {}, {"80/tcp": None}])
+def test_stopped_details_use_configured_port_bindings(ports):
+    out = _mod().summarize_inspect({
+        "State": {"Running": False},
+        "HostConfig": {"PortBindings": {"80/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8080"}]}},
+        "NetworkSettings": {"Ports": ports},
+    })
+    assert out["ports"] == [{"container": "80/tcp", "published": ["127.0.0.1:8080"]}]
+
+
+def test_operate_details_include_configured_ports():
+    assert '"PortBindings":{{json .PortBindings}}' in _mod().DETAILS_FORMAT
+
+
+def test_digest_image_without_tag_shows_repository():
+    images = _mod().parse_images('{"ID":"abcdef123456","Repository":"app","Tag":"<none>"}')
+    assert images[0]["name"] == "app"
+
+
+@pytest.mark.parametrize("running,host_config,unknown", [
+    (False, {}, True),
+    (False, {"PortBindings": None}, False),
+    (False, {"PortBindings": {}}, False),
+    (True, {}, False),
+    (False, {"NetworkMode": "host"}, False),
+])
+def test_details_distinguish_unknown_ports_from_empty_ports(running, host_config, unknown):
+    out = _mod().summarize_inspect({
+        "State": {"Running": running}, "HostConfig": host_config, "NetworkSettings": {"Ports": {}},
+    })
+    assert out["ports"] == []
+    assert out["ports_unknown"] is unknown

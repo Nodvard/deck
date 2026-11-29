@@ -137,7 +137,7 @@ def untrusted_proxy_hints() -> list[UntrustedProxyOut]:
 
 
 class LegacyEnvOut(BaseModel):
-    """Eine alte Umgebungsvariable, die noch gilt, und der Name, unter dem sie künftig stehen muss."""
+    """Eine alte Umgebungsvariable, die nicht mehr gelesen wird, und der Name, unter dem sie stehen muss."""
 
     old: str
     new: str
@@ -173,8 +173,8 @@ class OverviewOut(BaseModel):
     """Proxys, die nicht eingetragen sind: Hinter ihnen sieht Nodvard Deck die echten Adressen nicht. Nur für den
     Inhaber, der die Liste als Einziger ändern darf, sonst leer."""
     legacy_env: list[LegacyEnvOut] = []
-    """Alte Umgebungsvariablen, mit denen Nodvard Deck gestartet wurde. Sie gelten in dieser Version noch, in der
-    nächsten nicht mehr. Nur für den Inhaber, sonst leer."""
+    """Alte Umgebungsvariablen, mit denen Nodvard Deck gestartet wurde. Sie werden nicht mehr gelesen. Nur für den
+    Inhaber, sonst leer."""
     errors: list[str]
     generated_at: float
 

@@ -67,6 +67,8 @@ class FileSourceOut(BaseModel):
     caps: FileSourceCaps
     # Server hinter der Quelle (SSH-Quellen), damit die Seite Status und Betriebssystem zeigen kann; sonst None.
     host_id: str | None = None
+    # Pfade der Quelle sind die des Servers; nur dann führen wichtige Orte und Server-Links in diese Quelle.
+    host_paths: bool = False
 
 
 class FilePlaceOut(BaseModel):
@@ -317,7 +319,9 @@ async def _primed_stream(stream: Any, first: Any, remaining: int | None = None) 
 async def list_sources(user: CurrentUser) -> list[FileSourceOut]:
     sources = [s for s in await _all_sources() if _may_use(user, s)]
     return [
-        FileSourceOut(source_id=s.source_id, label=s.label, icon=s.icon, caps=s.caps, host_id=_source_host_id(s))
+        FileSourceOut(
+            source_id=s.source_id, label=s.label, icon=s.icon, caps=s.caps, host_id=_source_host_id(s), host_paths=_host_paths(s)
+        )
         for s in sources
     ]
 
@@ -338,7 +342,7 @@ async def list_places(host_id: str, user: CurrentUser, session: SessionDep) -> l
     await release_connection(session)
     # Ohne Dateiquelle des Servers führten die Abkürzungen ins Leere und verrieten Ordner, die der Nutzer nicht sehen
     # darf.
-    if not any(_source_host_id(s) == host.id and _may_use(user, s) for s in await _all_sources()):
+    if not any(_source_host_id(s) == host.id and _host_paths(s) and _may_use(user, s) for s in await _all_sources()):
         return []
     providers = get_extension_runtime().capabilities.query_named(FilePlaceProvider)
     batches = await asyncio.gather(*(_places_of(provider, host.id, ext_id=ext_id) for ext_id, provider in providers))
@@ -388,6 +392,11 @@ def _source_host_id(source: object) -> str | None:
     """Optionales Attribut `host_id` einer Quelle (SDK, `FileSource`); nur ein nicht leerer String zählt."""
     value = getattr(source, "host_id", None)
     return value if isinstance(value, str) and value else None
+
+
+def _host_paths(source: object) -> bool:
+    """Ob die Pfade der Quelle die des Servers sind; ohne Angabe gilt das für jede Quelle mit `host_id`."""
+    return _source_host_id(source) is not None and getattr(source, "host_paths", True) is not False
 
 
 # API-Vertrag: FileSource.info() für externe Clients.

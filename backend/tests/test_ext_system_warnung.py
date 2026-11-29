@@ -83,6 +83,12 @@ def test_parse_thermal_in_millidegrees_and_vcgencmd_only_as_fallback():
     assert fallback["temps"] == [{"sensor": "vcgencmd", "label": "Raspberry Pi", "celsius": 81.2}]
 
 
+@pytest.mark.parametrize("thermal", ["thermal_zone0|cpu-thermal|78400\n", ""])
+def test_lxc_warn_parser_omits_node_sensors(thermal):
+    text = f"@@virt\nlxc\n@@thermal\n{thermal}@@vcgencmd\ntemp=78.4'C\n@@end\n"
+    assert parse_warn_output(text)["temps"] == []
+
+
 def test_parse_thermal_ignores_garbage_and_implausible_values():
     text = (
         "@@thermal\nthermal_zone0|acpitz|45000\nthermal_zone1|x86_pkg_temp|\nthermal_zone2|foo|abc\n"
@@ -246,6 +252,24 @@ async def test_temperature_warning_on_the_pi(tmp_path, clock):
     assert ctx.titles() == ["Raspberry Pi ist heiß: 78 °C"]
     assert ctx.sent[0].severity is Severity.WARNING
     assert ctx.sent[0].payload["path"] == "/ext/system/system?host=h-pi"
+
+
+@pytest.mark.parametrize("source", ["kind", "lxc", "lxc-libvirt"])
+async def test_node_temperature_is_not_reported_for_lxc(tmp_path, clock, source):
+    node = _host("node", "Knoten")
+    container = _host("ct", "Container")
+    if source == "kind":
+        container.kind = "lxc"
+        marker = ""
+    else:
+        marker = f"@@virt\n{source}\n"
+    ctx = FakeCtx(tmp_path, [node, container], {"node": PI, "ct": KI_HOST + PI + marker})
+    await _twice(ctx, clock)
+    assert [(n.payload["notification_type"], n.payload["host_id"]) for n in ctx.sent] == [
+        ("system.disk", "ct"), ("system.temperature", "node"),
+    ]
+    state = json.loads((tmp_path / warnung.STATE_FILE).read_text(encoding="utf-8"))
+    assert not any(key.startswith("ct|temp|") for key in state)
 
 
 @pytest.mark.asyncio
@@ -910,10 +934,10 @@ def test_parse_skips_malformed_df_and_thermal_lines():
 async def test_host_with_garbage_does_not_stop_the_others(tmp_path, clock, monkeypatch):
     real = warnung.parse_warn_output
 
-    def parse(text):
+    def parse(text, **kwargs):
         if "boom" in text:
             raise ValueError("kaputt")
-        return real(text)
+        return real(text, **kwargs)
 
     monkeypatch.setattr(warnung, "parse_warn_output", parse)
     ctx = FakeCtx(tmp_path, [_host("a", "alpha"), _host("b", "beta")], {"a": "boom\n@@end\n", "b": _disk_output(91)})

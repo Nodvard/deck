@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
@@ -46,10 +46,28 @@ class NotificationOut(BaseModel):
 
     @classmethod
     def from_model(cls, n: Notification, viewer_id: str | None = None) -> "NotificationOut":
+        body = notifications_service.body_for(n, viewer_id)
+        payload = n.payload
+        # Tresor-Erinnerungen ohne Typ sind am Titel und den Schlüssel-Tags erkennbar.
+        legacy_secret_notice = (
+            "notification_type" not in payload
+            and n.title.startswith(("Zugang läuft bald ab: ", "Zugang abgelaufen: "))
+            and payload.get("tags") in (["key"], ["warning", "key"])
+        )
+        if (
+            n.source_ext_id is None
+            and (
+                payload.get("notification_type") in ("secret.soon", "secret.due", "secret.expired")
+                or legacy_secret_notice
+            )
+            and payload.get("path") != "/settings/vault"
+        ):
+            body = "Bitte den Ablauf dieses Zugangs im Tresor prüfen und den Zugang bei Bedarf ersetzen."
+            payload = {**payload, "path": "/settings/vault"}
         return cls(
-            id=n.id, ts=n.ts, severity=n.severity, title=n.title, body=notifications_service.body_for(n, viewer_id),
+            id=n.id, ts=n.ts, severity=n.severity, title=n.title, body=body,
             source_ext_id=n.source_ext_id, correlation_id=n.correlation_id,
-            read_at=n.read_at, payload=n.payload,
+            read_at=n.read_at, payload=payload,
         )
 
 
@@ -88,15 +106,28 @@ class MarkReadIn(RequestModel):
 async def list_notifications(
     session: SessionDep,
     user: CurrentUser,
+    response: Response,
     unread: bool | None = None,
     limit: int = Query(100, ge=1, le=1000),
     offset: int = Query(0, ge=0, le=9223372036854775807),
+    before_ts: datetime | None = Query(None, description="Zeitstempel der letzten Meldung; zusammen mit before_id."),
+    before_id: str | None = Query(
+        None, min_length=1, max_length=36, description="ID der letzten Meldung; zusammen mit before_ts, ohne offset.",
+    ),
 ) -> list[NotificationOut]:
+    if (before_ts is None) != (before_id is None) or (before_ts is not None and offset != 0):
+        raise HTTPException(status_code=422, detail="before_ts und before_id gemeinsam und ohne offset angeben.")
+    before = None
+    if before_ts is not None and before_id is not None:
+        before = (before_ts.replace(tzinfo=UTC) if before_ts.tzinfo is None else before_ts.astimezone(UTC), before_id)
     viewer_id = _viewer_id(user)
+    total = await notifications_service.notification_count(session, unread=unread, viewer_id=viewer_id)
     rows = await notifications_service.list_notifications(
-        session, unread=unread, limit=limit, offset=offset, viewer_id=viewer_id
+        session, unread=unread, limit=limit, offset=offset, viewer_id=viewer_id, before=before, include_next=True,
     )
-    return [NotificationOut.from_model(n, viewer_id) for n in rows]
+    response.headers["X-Total-Count"] = str(total)
+    response.headers["X-Has-More"] = "true" if len(rows) > limit else "false"
+    return [NotificationOut.from_model(n, viewer_id) for n in rows[:limit]]
 
 
 # Muss vor `/{notification_id}` stehen, sonst fängt jene Route "unread-count" als ID ab.

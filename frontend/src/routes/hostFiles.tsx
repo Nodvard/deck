@@ -25,6 +25,8 @@ interface FileSourceInfo {
   source_id: string;
   /** Server hinter der Quelle; fehlt bei Quellen ohne Server und bei älteren Versionen. */
   host_id?: string | null;
+  /** Pfade der Quelle sind die des Servers (SSH); eine Quelle nur für Bot-Ordner zählt hier nicht. */
+  host_paths?: boolean;
 }
 
 interface FilePlace {
@@ -43,7 +45,7 @@ export function useHostFiles(hostId: string) {
     staleTime: 10_000,
     retry: false,
   });
-  const hasSource = (sources.data ?? []).some((s) => s.host_id === hostId);
+  const hasSource = (sources.data ?? []).some((s) => s.host_id === hostId && s.host_paths !== false);
   const places = useQuery({
     queryKey: ["files", "places", hostId],
     queryFn: () => api.get<FilePlace[]>(`/files/places?host_id=${encodeURIComponent(hostId)}`),

@@ -141,7 +141,7 @@ export interface OverviewOut {
   helper_hints?: HelperHint[];
   /** Proxys aus dem Heimnetz, die nicht als vertrauenswürdig eingetragen sind (letzte 7 Tage). */
   untrusted_proxies?: UntrustedProxy[];
-  /** Alte Umgebungsvariablen, die nur noch übergangsweise gelten (spätestens bis 1.0). Nur für den Inhaber. */
+  /** Alte Umgebungsvariablen, die nicht mehr gelesen werden. Nur für den Inhaber. */
   legacy_env?: LegacyEnv[];
   errors: string[];
   generated_at: number;
@@ -162,13 +162,20 @@ export interface LegacyEnv {
 /** Abschnitt der Anleitung zum Umbenennen; `docs.test.ts` prüft, dass es die Überschrift gibt. */
 export const LEGACY_ENV_GUIDE = repoFile("deploy/README.md", "umgebungsvariablen-alte-namen-umbenennen");
 
-export function legacyEnvText(count: number): string {
-  const soon = "Eine der nächsten Versionen, spätestens 1.0,";
-  const what = count === 1
-    ? `Eine Einstellung steht noch unter ihrem alten Namen. ${soon} liest ihn nicht mehr.`
-    : `${count} Einstellungen stehen noch unter ihrem alten Namen. ${soon} liest sie nicht mehr.`;
-  return `${what} Fehlt dann etwas Wichtiges wie der Datenordner, startet Nodvard Deck ohne diese Einstellung, im schlimmsten Fall leer. `
-    + "Ändere die Namen dort, wo du den Container eingerichtet hast (Compose-Datei, .env oder Portainer), und erstelle ihn neu:";
+export function legacyEnvText(entries: LegacyEnv[]): string {
+  const open = entries.filter((e) => !e.new_set).length;
+  const where = "dort, wo du den Container eingerichtet hast (Compose-Datei, .env oder Portainer), und erstelle ihn neu:";
+  if (open === 0) {
+    const what = entries.length === 1
+      ? "Neben einem neuen Einstellungsnamen steht noch der alte. Es gilt der neue, den alten kannst du löschen."
+      : `Neben ${entries.length} neuen Einstellungsnamen stehen noch die alten. Es gelten die neuen, die alten kannst du löschen.`;
+    return `${what} Lösche sie ${where}`;
+  }
+  const what = open === 1
+    ? "Eine Einstellung steht noch unter ihrem alten Namen. Nodvard Deck liest ihn nicht mehr, es gilt die Vorgabe."
+    : `${open} Einstellungen stehen noch unter ihrem alten Namen. Nodvard Deck liest sie nicht mehr, es gilt die Vorgabe.`;
+  const rest = open < entries.length ? " Wo der neue Name schon gesetzt ist, gilt er, den alten kannst du löschen." : "";
+  return `${what}${rest} Ändere die Namen ${where}`;
 }
 
 export function legacyEnvLine(entry: LegacyEnv): string {

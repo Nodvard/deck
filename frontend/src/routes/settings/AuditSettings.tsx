@@ -7,6 +7,7 @@ import { ChevronDown, ChevronRight, Download, Search } from "lucide-react";
 import { Fragment, useEffect, useMemo, useState } from "react";
 
 import { api, apiErrorFromResponse, apiFetchResponse } from "../../lib/api";
+import { saveFile } from "../../lib/download";
 import { useExtensionLabel } from "../../lib/extensionNames";
 import { useAuthStore } from "../../state/auth";
 import { Badge, Button, NoticeLine, PageHeader, Toggle, errorText, inputClass, type Notice } from "./ui";
@@ -134,6 +135,7 @@ const ACTION_LABELS: Record<string, string> = {
   "extension.takeover_allowed": "Erweiterung darf Daten einer entfernten übernehmen",
   "proxmox.connect_with_password": "Proxmox mit Passwort verbinden",
   "backups.connection_received": "Proxmox-Backups: Zugang übernommen",
+  "proxmox.guest_ops": "Proxmox: Gast für eine andere Erweiterung geändert",
   "proxmox.certificate_confirmed": "Proxmox: Fingerabdruck des Zertifikats bestätigt",
   "backups.certificate_confirmed": "Proxmox-Backups: Fingerabdruck des Zertifikats bestätigt",
   "host.created": "Server angelegt",
@@ -168,6 +170,9 @@ const ACTION_LABELS: Record<string, string> = {
   "shield.updates_cleanup": "Aufräumen nach Updates ausgeführt",
   "shield.updates_reboot": "Server neu gestartet",
   "shield.updates_proposed_all": "Updates für alle Server vorgeschlagen",
+  "shield.guest_update": "Proxmox-Gast mit Snapshot aktualisiert",
+  "shield.guest_rollback": "Proxmox-Gast auf den Snapshot vor dem Update zurückgesetzt",
+  "shield.guest_discard": "Snapshot vor einem fehlgeschlagenen Gast-Update verworfen",
   "shield.incident": "Vorfall erfasst und von Nodvard KI bewertet",
   "shield.incident_status": "Status eines Vorfalls geändert",
   "shield.proposal_rejected": "Vorschlag von Nodvard KI abgelehnt",
@@ -180,6 +185,16 @@ const ACTION_LABELS: Record<string, string> = {
   "docker.stack_git_source": "Docker: Git-Quelle für einen Stack eingetragen",
   "docker.stack_git_source_removed": "Docker: Git-Quelle eines Stacks entfernt",
   "docker.stack_git_fetch": "Docker: Stand eines Stacks aus Git geholt",
+  "gameserver.bot_create": "Bot angelegt",
+  "gameserver.bot_start": "Bot gestartet",
+  "gameserver.bot_stop": "Bot gestoppt",
+  "gameserver.bot_restart": "Bot neu gestartet",
+  "gameserver.bot_apply": "Bot-Einstellungen angewendet",
+  "gameserver.bot_delete": "Bot gelöscht",
+  "gameserver.bot_file_create": "Bot: Datei oder Ordner angelegt",
+  "gameserver.bot_file_change": "Bot: Datei geändert",
+  "gameserver.bot_file_rename": "Bot: Datei oder Ordner umbenannt",
+  "gameserver.bot_file_delete": "Bot: Datei oder Ordner gelöscht",
   "app.created": "App angelegt",
   "app.updated": "App geändert",
   "app.deleted": "App gelöscht",
@@ -316,12 +331,7 @@ export function AuditSettings(): JSX.Element {
       // Wie `api.get`: bei 401 einmal still erneuern und wiederholen, Fehlertext aus der Antwort.
       const res = await apiFetchResponse(`/audit/export?${params}`);
       if (!res.ok) throw await apiErrorFromResponse(res);
-      const url = URL.createObjectURL(await res.blob());
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `protokoll-${new Date().toISOString().slice(0, 10)}.ndjson`;
-      a.click();
-      URL.revokeObjectURL(url);
+      await saveFile(await res.blob(), `protokoll-${new Date().toISOString().slice(0, 10)}.ndjson`);
     } catch (err) {
       setNotice({ kind: "error", text: `Export fehlgeschlagen: ${errorText(err)}` });
     }

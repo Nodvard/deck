@@ -26,6 +26,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 ENTRYPOINT = ROOT / "deploy" / "entrypoint.sh"
+START = ROOT / "deploy" / "start.sh"
+START_IN_IMAGE = "/usr/local/bin/nodvard-deck-start"
 DOCKERFILE = ROOT / "deploy" / "Dockerfile"
 
 needs_sh = pytest.mark.skipif(
@@ -75,6 +77,7 @@ PYTHON_STUB = """#!/bin/sh
 case "$2" in
   nodvard_deck.rescue)
     echo "rescue uid=$STUB_UID boot_exit=${NODVARD_DECK_BOOT_EXIT:-} $*" >> "$STUB_LOG.steps"
+    echo "rescue ${NODVARD_DECK_DATA_DIR:-}" >> "$STUB_LOG.datadir"
     if [ -n "${STUB_RESCUE_WAIT:-}" ]; then
       trap 'echo "rescue-sigterm" >> "$STUB_LOG.steps"; exit 0' TERM
       echo ready >> "$STUB_LOG.ready"
@@ -84,6 +87,7 @@ case "$2" in
     ;;
 esac
 echo "boot uid=$STUB_UID $*" >> "$STUB_LOG.steps"
+echo "boot ${NODVARD_DECK_DATA_DIR:-}" >> "$STUB_LOG.datadir"
 [ -n "${STUB_BOOT_FAILS:-}" ] && { echo "boot: Migration fehlgeschlagen" >&2; exit 3; }
 [ -n "${STUB_BOOT_RC:-}" ] && exit "$STUB_BOOT_RC"
 exit 0
@@ -100,6 +104,7 @@ exec /bin/sleep "$@"
 # Die Anwendung: schreibt auf, unter welchem Benutzer sie laeuft.
 APP_STUB = """#!/bin/sh
 echo "app uid=$STUB_UID $*" >> "$STUB_LOG.steps"
+echo "app ${NODVARD_DECK_DATA_DIR:-}" >> "$STUB_LOG.datadir"
 """
 
 
@@ -132,9 +137,12 @@ class Setup:
         _executable(self.bin / "sleep", SLEEP_STUB)
         self.log = tmp_path / "log"
         text = ENTRYPOINT.read_text(encoding="utf-8")
-        assert "/app/data" in text and "cd /app" in text
+        assert "/app/data" in text and "cd /app" in text and START_IN_IMAGE in text
+        self.start = tmp_path / "start.sh"
+        _executable(self.start, START.read_text(encoding="utf-8"))
         self.script = tmp_path / "entrypoint.sh"
-        _executable(self.script, text.replace("/app/data", str(self.data)).replace("cd /app", f"cd {self.app}"))
+        _executable(self.script, text.replace("/app/data", str(self.data)).replace("cd /app", f"cd {self.app}")
+                    .replace(START_IN_IMAGE, str(self.start)))
 
     def run(self, uid: int | str, **env: str) -> subprocess.CompletedProcess:
         full = {
@@ -158,12 +166,75 @@ def setup(tmp_path: Path) -> Setup:
     return Setup(tmp_path)
 
 
-def test_entrypoint_is_valid_shell_syntax():
+@pytest.mark.parametrize("script", [ENTRYPOINT, START], ids=["entrypoint", "start"])
+def test_entrypoint_is_valid_shell_syntax(script):
     if shutil.which("sh") is None:
         pytest.skip("keine Shell")
-    assert subprocess.run(["sh", "-n", str(ENTRYPOINT)], capture_output=True, check=False).returncode == 0
+    assert subprocess.run(["sh", "-n", str(script)], capture_output=True, check=False).returncode == 0
     if shutil.which("bash"):
-        assert subprocess.run(["bash", "-n", str(ENTRYPOINT)], capture_output=True, check=False).returncode == 0
+        assert subprocess.run(["bash", "-n", str(script)], capture_output=True, check=False).returncode == 0
+
+
+def _start_directly(setup: Setup, *args: str, uid: str = "1000", **env: str) -> subprocess.CompletedProcess:
+    full = {"PATH": f"{setup.bin}{os.pathsep}{os.environ['PATH']}", "STUB_LOG": str(setup.log), "STUB_UID": uid, **env}
+    return subprocess.run(["sh", str(setup.start), *args], env=full, capture_output=True, text=True, timeout=60,
+                          check=False, cwd=setup.tmp)
+
+
+@needs_sh
+def test_start_script_works_with_another_data_folder(setup, tmp_path):
+    data = tmp_path / "var-lib-deck"
+    data.mkdir(mode=0o755)
+    (data / "lattice.db").write_text("db", encoding="utf-8")
+    (data / "lattice.db").chmod(0o644)
+    setup.data.chmod(0o755)
+    result = _start_directly(setup, str(data), "app", "--port", "8080")
+    assert result.returncode == 0, result.stderr
+    assert setup.lines("steps") == ["boot uid=1000 -m nodvard_deck.boot", "app uid=1000 --port 8080"]
+    assert _mode(data) == 0o700 and _mode(data / "lattice.db") == 0o600
+    assert _mode(setup.data) == 0o755, "nur der übergebene Ordner"
+
+
+@needs_sh
+def test_start_script_hands_its_data_folder_to_boot_rescue_and_app(setup, tmp_path):
+    data = tmp_path / "var-lib-deck"
+    data.mkdir()
+    assert _start_directly(setup, str(data), "app").returncode == 0
+    result = _start_directly(setup, str(data), "app", "--port", "8080", STUB_BOOT_FAILS="1", LATTICE_DATA_DIR=str(setup.data))
+    assert result.returncode == 75, result.stderr
+    assert setup.lines("steps")[-1].endswith(f"--port 8080 --data-dir {data}")
+    assert setup.lines("datadir") == [f"boot {data}", f"app {data}", f"boot {data}", f"rescue {data}"]
+
+
+@needs_sh
+@pytest.mark.parametrize("suffix", ["", "/"])
+def test_start_script_accepts_the_same_data_folder_from_the_environment(setup, suffix):
+    result = _start_directly(setup, str(setup.data), "app", NODVARD_DECK_DATA_DIR=f"{setup.data}{suffix}")
+    assert result.returncode == 0, result.stderr
+    assert setup.lines("datadir") == [f"boot {setup.data}", f"app {setup.data}"]
+
+
+@needs_sh
+def test_start_script_refuses_a_different_data_folder_from_the_environment(setup, tmp_path):
+    result = _start_directly(setup, str(setup.data), "app", NODVARD_DECK_DATA_DIR=str(tmp_path / "anders"))
+    assert result.returncode == 2 and "passt nicht" in result.stderr
+    assert setup.lines("steps") == []
+
+
+@needs_sh
+def test_start_script_never_runs_as_root(setup):
+    result = _start_directly(setup, str(setup.data), "app", uid="0")
+    assert result.returncode == 1 and "root" in result.stderr
+    assert setup.lines("steps") == []
+
+
+@needs_sh
+@pytest.mark.parametrize("args", [(), ("{data}",), ("data", "app"), ("./data", "app"), ("", "app")],
+                         ids=["nichts", "kein-befehl", "relativ", "punkt", "leer"])
+def test_start_script_refuses_a_missing_command_or_a_relative_data_folder(setup, args):
+    result = _start_directly(setup, *(arg.format(data=setup.data) for arg in args))
+    assert result.returncode == 2, result.stderr
+    assert setup.lines("steps") == []
 
 
 @needs_sh
@@ -205,6 +276,33 @@ def test_as_non_root_nothing_changes(setup):
     assert result.returncode == 0, result.stderr
     assert setup.lines("chown") == [] and setup.lines("setpriv") == []
     assert setup.lines("steps") == ["boot uid=1000 -m nodvard_deck.boot", "app uid=1000 --port 8080"]
+
+
+@needs_sh
+@pytest.mark.parametrize("uid", [0, 1000], ids=["root", "dienstbenutzer"])
+def test_entrypoint_hands_the_configured_data_folder_to_boot_and_app(setup, tmp_path, uid):
+    data = tmp_path / "eigene-daten"
+    data.mkdir()
+    result = setup.run(uid=uid, NODVARD_DECK_DATA_DIR=str(data))
+    assert result.returncode == 0, result.stderr
+    image_uid = os.getuid() + 1 if uid == 0 else 1000
+    assert setup.lines("steps") == [
+        f"boot uid={image_uid} -m nodvard_deck.boot",
+        f"app uid={image_uid} --port 8080",
+    ]
+    assert setup.lines("datadir") == [f"boot {data}", f"app {data}"]
+    assert all(str(data) not in call for call in setup.lines("chown"))
+
+
+@needs_sh
+def test_entrypoint_hands_the_configured_data_folder_to_the_rescue_page(setup, tmp_path):
+    data = tmp_path / "eigene-daten"
+    data.mkdir()
+    result = setup.run(uid=0, NODVARD_DECK_DATA_DIR=str(data), STUB_BOOT_FAILS="1")
+    assert result.returncode == 75, result.stderr
+    assert setup.lines("datadir") == [f"boot {data}", f"rescue {data}"]
+    assert setup.lines("steps")[1].endswith(f"--data-dir {data}")
+    assert all(str(data) not in call for call in setup.lines("chown"))
 
 
 @needs_sh
@@ -287,7 +385,7 @@ def test_a_failing_boot_step_starts_the_rescue_page_and_the_app_never_runs(setup
         steps = setup.lines("steps")
         assert len(steps) == 2 and steps[0].startswith("boot uid=") and steps[1].startswith("rescue uid="), steps
         assert "app uid" not in "".join(steps)
-        assert steps[1].endswith("-m nodvard_deck.rescue --host 127.0.0.1 --port 8080"), "ohne --host lauscht uvicorn nur lokal, die Notseite auch"
+        assert steps[1].endswith(f"-m nodvard_deck.rescue --host 127.0.0.1 --port 8080 --data-dir {setup.data}"), "ohne --host lauscht uvicorn nur lokal, die Notseite auch"
         assert "boot_exit=3" in steps[1], "die Notseite weiss, mit welchem Code boot geendet ist"
         assert "Migration fehlgeschlagen" in result.stderr and "Notseite" in result.stderr
 
@@ -320,7 +418,7 @@ def test_the_rescue_page_takes_host_and_port_from_the_start_command(setup):
         full = {"PATH": f"{setup.bin}{os.pathsep}{os.environ['PATH']}", "STUB_LOG": str(setup.log), "STUB_UID": "1000", "STUB_BOOT_FAILS": "1"}
         result = subprocess.run(["sh", str(setup.script), "app", *args], env=full, capture_output=True, text=True, timeout=60, check=False, cwd=setup.tmp)
         assert result.returncode == 75, (args, result.stderr)
-        assert setup.lines("steps")[1].endswith(f"-m nodvard_deck.rescue {expected}"), (args, setup.lines("steps"))
+        assert setup.lines("steps")[1].endswith(f"-m nodvard_deck.rescue {expected} --data-dir {setup.data}"), (args, setup.lines("steps"))
         assert not (setup.tmp / "pwned").exists() and not (setup.app / "pwned").exists(), "nichts aus den Argumenten wird ausgefuehrt"
 
 
@@ -336,7 +434,22 @@ def test_the_rescue_page_follows_uvicorn_host_from_the_environment(setup):
         full = {"PATH": f"{setup.bin}{os.pathsep}{os.environ['PATH']}", "STUB_LOG": str(setup.log), "STUB_UID": "1000", "STUB_BOOT_FAILS": "1", **extra}
         result = subprocess.run(["sh", str(setup.script), "app", *args], env=full, capture_output=True, text=True, timeout=60, check=False, cwd=setup.tmp)
         assert result.returncode == 75, (args, result.stderr)
-        assert setup.lines("steps")[1].endswith(f"-m nodvard_deck.rescue {expected}"), (args, extra, setup.lines("steps"))
+        assert setup.lines("steps")[1].endswith(f"-m nodvard_deck.rescue {expected} --data-dir {setup.data}"), (args, extra, setup.lines("steps"))
+        assert not (setup.tmp / "pwned").exists()
+
+
+@needs_sh
+def test_the_rescue_page_follows_uvicorn_port_from_the_environment(setup):
+    for args, extra, expected in (
+        (("uvicorn", "nodvard_deck.main:app"), {"UVICORN_PORT": "8090"}, "--host 127.0.0.1 --port 8090"),
+        (("uvicorn", "--port", "9000"), {"UVICORN_PORT": "8090"}, "--host 127.0.0.1 --port 9000"),
+        (("uvicorn",), {"UVICORN_HOST": "0.0.0.0", "UVICORN_PORT": "80;touch pwned"}, "--host 0.0.0.0 --port 8080"),
+    ):
+        setup.log.with_name("log.steps").unlink(missing_ok=True)
+        full = {"PATH": f"{setup.bin}{os.pathsep}{os.environ['PATH']}", "STUB_LOG": str(setup.log), "STUB_UID": "1000", "STUB_BOOT_FAILS": "1", **extra}
+        result = subprocess.run(["sh", str(setup.script), "app", *args], env=full, capture_output=True, text=True, timeout=60, check=False, cwd=setup.tmp)
+        assert result.returncode == 75, (args, result.stderr)
+        assert setup.lines("steps")[1].endswith(f"-m nodvard_deck.rescue {expected} --data-dir {setup.data}"), (args, extra, setup.lines("steps"))
         assert not (setup.tmp / "pwned").exists()
 
 
@@ -425,9 +538,17 @@ def test_script_text_keeps_the_safety_properties():
     # Rechte im Datenordner setzt erst der Prozess NACH dem Wechsel zu lattice (kein root-chmod, dem ein untergeschobener Link zum Ziel wird).
     before_switch = text.split("exec setpriv", 1)[0]
     assert not any("chmod" in line and not line.lstrip().startswith("#") for line in before_switch.splitlines())
-    assert any(line.lstrip().startswith("chmod 700 /app/data") for line in text.splitlines())
     assert "\numask 077\n" in text and text.index("\numask 077\n") < text.index('if [ "$(id -u)" = "0" ]')
-    assert text.rindex("setpriv") < text.rindex("python -m nodvard_deck.boot") < text.rindex("python -m nodvard_deck.rescue") < text.rindex('exec "$@"')
+    # Nach dem Wechsel geht es mit dem konfigurierten Datenordner ins gemeinsame Startskript.
+    handover = f'\nexec {START_IN_IMAGE} "$data" "$@"\n'
+    assert text.endswith(handover) and text.rindex("setpriv") < text.index(handover)
+    assert 'data="${NODVARD_DECK_DATA_DIR:-/app/data}"' in text
+    start = START.read_text(encoding="utf-8")
+    text = text + start
+    assert "-xdev" in start and "chmod -R" not in start
+    assert any(line.lstrip().startswith('chmod 700 "$data"') for line in start.splitlines())
+    assert "\numask 077\n" in start and start.index("\numask 077\n") < start.index("chmod 700")
+    assert start.index("python -m nodvard_deck.boot") < start.index("python -m nodvard_deck.rescue") < start.rindex('exec "$@"')
     # Der Einstiegspunkt ist `nodvard_deck.boot`, nicht mehr `nodvard_deck.migrate` (die Migration ruft boot selbst auf).
     commands = [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
     assert any(line.strip().startswith("python -m nodvard_deck.boot") for line in commands) and not any("nodvard_deck.migrate" in line for line in commands)
@@ -476,6 +597,7 @@ def test_dockerfile_starts_as_root_and_hands_over_to_the_image_user():
     assert code.index("USER 0:0") < code.index("HEALTHCHECK")
     assert "setpriv" in code, "Bauzeit-Pruefung: fehlt setpriv im Basis-Image, schlaegt schon der Build fehl"
     assert 'ENTRYPOINT ["/entrypoint.sh"]' in code
+    assert f"COPY --chmod=755 deploy/start.sh {START_IN_IMAGE}" in code
 
 
 @needs_sh
@@ -505,7 +627,8 @@ def test_update_with_a_root_owned_data_folder(hardened, edition, service):
             ["setpriv", f"--reuid={uid}", f"--regid={gid}", "--clear-groups", "--no-new-privs",
              "sh", str(setup.script), "app"],
             env={**os.environ, "PATH": f"{setup.bin}{os.pathsep}{os.environ['PATH']}",
-                 "PYTHONPATH": str(ROOT / "backend/src"), "PYTHONDONTWRITEBYTECODE": "1"},
+                 "PYTHONPATH": str(ROOT / "backend/src"), "PYTHONDONTWRITEBYTECODE": "1",
+                 "NODVARD_DECK_IMAGE_INFO_PATH": str(setup.app / "image-info.json")},
             capture_output=True, text=True, timeout=60, check=False,
         )
         if hardened:
@@ -524,6 +647,82 @@ def test_update_with_a_root_owned_data_folder(hardened, edition, service):
             assert (setup.data.stat().st_uid, setup.data.stat().st_gid) == (1000, 1000)
             assert _mode(setup.data) == 0o700
             assert (setup.outside / "wichtig.txt").stat().st_uid == 0
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+@needs_sh
+@pytest.mark.needs_root
+@pytest.mark.skipif(getattr(os, "getuid", lambda: -1)() != 0 or shutil.which("setpriv") is None,
+                    reason="braucht root und echtes setpriv")
+@pytest.mark.parametrize("uid", [0, 1000], ids=["image", "compose-uid-1000"])
+def test_unwritable_custom_data_folder_has_its_own_repair_hint(uid):
+    base = Path(tempfile.mkdtemp(prefix="entrypoint-custom-"))
+    base.chmod(0o755)
+    try:
+        setup = Setup(base)
+        data = base / "eigene daten"
+        data.mkdir(mode=0o755)
+        (data / "lattice.db").write_text("db", encoding="utf-8")
+        marker = base / "started"
+        marker.touch()
+        marker.chmod(0o666)
+        for name in ("id", "chown", "setpriv"):
+            (setup.bin / name).unlink()
+        _executable(setup.bin / "python", '#!/bin/sh\n[ "$1" = "-c" ] && exit 0\n'
+                    f'echo boot >> "{marker}"\n')
+        _executable(setup.bin / "app", f'#!/bin/sh\necho app >> "{marker}"\n')
+        result = subprocess.run(
+            ["setpriv", f"--reuid={uid}", f"--regid={uid}", "--clear-groups", "--no-new-privs",
+             "sh", str(setup.script), "app"],
+            env={**os.environ, "PATH": f"{setup.bin}{os.pathsep}{os.environ['PATH']}",
+                 "NODVARD_DECK_DATA_DIR": str(data)},
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        assert result.returncode == 1, result.stderr
+        assert f"{data} ist für Benutzer 1000:1000 nicht beschreibbar" in result.stderr
+        assert "Stoppe den Container" in result.stderr
+        assert "auf dem Host bzw. im Volume" in result.stderr
+        assert "1000:1000 gehören und für ihn beschreibbar sein" in result.stderr
+        assert "starte den Container erneut" in result.stderr
+        assert "migrate-data" not in result.stderr
+        assert marker.read_text(encoding="utf-8") == ""
+        assert (data / "lattice.db").read_text(encoding="utf-8") == "db"
+        assert (data.stat().st_uid, data.stat().st_gid, _mode(data)) == (0, 0, 0o755)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+@needs_sh
+@pytest.mark.needs_root
+@pytest.mark.skipif(getattr(os, "getuid", lambda: -1)() != 0 or shutil.which("setpriv") is None,
+                    reason="braucht root und echtes setpriv")
+def test_service_name_in_the_hint_follows_the_info_path_from_the_dotenv_file():
+    base = Path(tempfile.mkdtemp(prefix="entrypoint-env-"))
+    base.chmod(0o755)
+    try:
+        setup = Setup(base)
+        info = base / "woanders" / "install-info.json"
+        info.parent.mkdir()
+        info.write_text(json.dumps({"edition": "dock"}), encoding="utf-8")
+        info.parent.chmod(0o755)
+        info.chmod(0o644)
+        (setup.app / ".env").write_text(f"NODVARD_DECK_IMAGE_INFO_PATH={info}\n", encoding="utf-8")
+        (setup.app / ".env").chmod(0o644)
+        setup.data.chmod(0o755)
+        lookup = f'#!/bin/sh\nif [ "$1" = "-c" ]; then exec "{sys.executable}" "$@"; fi\nexit 0\n'
+        _executable(setup.bin / "python", lookup)
+        for name in ("id", "chown", "setpriv"):
+            (setup.bin / name).unlink()
+        result = subprocess.run(
+            ["setpriv", "--reuid=1000", "--regid=1000", "--clear-groups", "--no-new-privs", "sh", str(setup.script), "app"],
+            env={**{k: v for k, v in os.environ.items() if not k.startswith(("NODVARD_DECK_", "LATTICE_"))},
+                 "PATH": f"{setup.bin}{os.pathsep}{os.environ['PATH']}",
+                 "PYTHONPATH": str(ROOT / "backend/src"), "PYTHONDONTWRITEBYTECODE": "1"},
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        assert result.returncode == 1, result.stderr
+        assert "docker compose stop nodvard-dock" in result.stderr
     finally:
         shutil.rmtree(base, ignore_errors=True)
 

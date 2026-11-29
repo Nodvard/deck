@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { navigateTo } from "../../../_shared/frontend/src/testShell";
+import { containerTableLayout } from "../../../../frontend/src/test/mobileLayout";
 
 import { PHASE_TEXT, type AppliedState, type ApplyingState } from "./ImageUpdateApply";
 import { afterCheckText, ImageUpdateBadge, ContainersPage, statusText, summarizeImages, type ImageResult } from "./ContainersPage";
@@ -202,20 +203,62 @@ describe("ContainersPage", () => {
     render(<ContainersPage />);
     await screen.findByText("nginx");
     const row = screen.getByTestId("row-h1:nginx");
-    // Ab 768 px Breite bleibt es die Tabelle; darunter liegen die Zellen untereinander in einer Karte.
-    expect(row.className).toContain("max-md:flex");
-    expect(row.className).toContain("max-md:flex-wrap");
+    // Ab 900 px Breite bleibt es die Tabelle; darunter liegen die Zellen untereinander in einer Karte.
+    expect(row.className).toContain("max-[899px]:flex");
+    expect(row.className).toContain("max-[899px]:flex-wrap");
     const table = row.closest("table")!;
-    expect(table.className).toContain("max-md:block");
-    expect(table.querySelector("thead")!.className).toContain("max-md:hidden");
+    expect(table.className).toContain("max-[899px]:block");
+    expect(table.querySelector("thead")!.className).toContain("max-[899px]:hidden");
     expect(screen.getByTestId("cpu-h1:nginx")).toHaveAttribute("data-label", "CPU");
     expect(screen.getByTestId("mem-h1:nginx")).toHaveAttribute("data-label", "RAM");
     // Die Knöpfe sind Teil derselben Karte (kein seitliches Wischen nötig) und am Handy größer.
     const details = within(row).getByRole("button", { name: "Details" });
-    expect(details.className).toContain("max-md:py-2");
+    expect(details.className).toContain("max-[899px]:py-2");
     expect(within(row).getByRole("button", { name: "Logs" })).toBeInTheDocument();
     expect(within(row).getByRole("button", { name: "Neustart" })).toBeInTheDocument();
   });
+
+  async function renderLongContainer() {
+    const longName = "container-mit-einem-sehr-langen-namen-ohne-trennende-leerzeichen";
+    const longImage = "registry.example.invalid/ein-sehr-langer-pfad/zum-container-image:version-mit-langem-namen";
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes("/widgets/matrix")) {
+        return Response.json({ data: [{ ...SERVICES[0], id: "h1:long", name: longName, image: longImage }] });
+      }
+      return new Response("{}", { status: 404 });
+    }));
+    const view = render(<ContainersPage />);
+
+    const row = await screen.findByTestId("row-h1:long");
+    return { ...view, row, longImage };
+  }
+
+  it("setzt Spaltenbreiten, Textumbruch und den Scrollbereich der Containertabelle", async () => {
+    const { row, longImage } = await renderLongContainer();
+    const table = row.closest("table")!;
+    const scroll = screen.getByTestId("container-table-scroll-h1");
+    expect(scroll.className).toContain("overflow-x-auto");
+    expect(scroll.parentElement?.className).not.toContain("overflow-x-auto");
+    expect(table.className).toContain("md:min-w-[68rem]");
+    expect(table.className).toContain("md:table-fixed");
+    expect([...table.querySelectorAll("col")].map((col) => col.className)).toEqual([
+      "w-[14rem]", "w-[7rem]", "w-[12rem]", "w-[9rem]", "w-[4.5rem]", "w-[5.5rem]", "w-[16rem]",
+    ]);
+    expect(screen.getByText(longImage).closest("td")?.className).toContain("break-words");
+    expect(within(row).getByRole("button", { name: "Neustart" })).toBeVisible();
+    expect(within(row).getByRole("button", { name: "Stoppen" })).toBeVisible();
+    expect(within(row).getByRole("button", { name: "Details" })).toBeVisible();
+    expect(within(row).getByRole("button", { name: "Logs" })).toBeVisible();
+    expect(screen.getAllByRole("columnheader").map((header) => header.textContent)).toEqual([
+      "Container", "Zustand", "Status/Laufzeit", "Image-Update", "CPU", "RAM", "Aktionen",
+    ]);
+  });
+
+  const browserEnabled = (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env.DECK_MOBILE_BROWSER;
+  it.skipIf(!browserEnabled).each([390, 768, 899, 900, 1024, 1440])("Tabellenlayout bei %i px: Texte überlappen nicht und Aktionen sind erreichbar", async (width) => {
+    const { container } = await renderLongContainer();
+    await containerTableLayout(container, width);
+  }, 30000);
 
   it("Docker-Status auf Deutsch, mit dem Original als Tooltip", async () => {
     const services = [
@@ -524,13 +567,13 @@ describe("ContainersPage -- Container-Verwaltung", () => {
     await waitFor(() => expect(calls.filter((c) => c.method === "GET" && c.url.includes("/containers/h1/nginx/logs?")).length).toBe(2));
   });
 
-  function dockerFetch(calls: { url: string; method: string }[]) {
+  function dockerFetch(calls: { url: string; method: string; body?: unknown }[]) {
     return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
       const method = init?.method ?? "GET";
-      calls.push({ url, method });
+      calls.push({ url, method, body: init?.body ? JSON.parse(init.body as string) : undefined });
       if (url.includes("/ext/docker/widgets/matrix")) return new Response(JSON.stringify({ data: SERVICES, meta: {} }), { status: 200 });
-      if (url.includes("/containers/h1/nginx/inspect")) {
+      if (url.includes("/containers/h1/nginx/inspect") || url.includes("/containers/h1/nodvard-deck-1/inspect")) {
         return new Response(JSON.stringify({
           image: "nginx:1.27", image_id: "cccccccccccc", created: null, started_at: "2026-09-24T07:00:00Z", finished_at: null,
           running: true, exit_code: null, oom_killed: false, health: "healthy", restart_policy: "unless-stopped", restart_count: 2,
@@ -549,6 +592,12 @@ describe("ContainersPage -- Container-Verwaltung", () => {
       }
       if (url.includes("/hosts/h1/actions/docker.prune_build_cache") && method === "POST") {
         return new Response(JSON.stringify({ id: "p1", status: "proposed", risk: "medium" }), { status: 202 });
+      }
+      if (url.includes("/hosts/h1/actions/docker.container_restart_policy") && method === "POST") {
+        return new Response(JSON.stringify({ id: "r1", status: "proposed", risk: "medium" }), { status: 202 });
+      }
+      if (url.endsWith("/actions/r1/approve")) {
+        return new Response(JSON.stringify({ id: "r1", status: "succeeded", result: { output: "Die Neustart-Regel von „nginx“ ist jetzt „immer“." } }), { status: 200 });
       }
       if (url.endsWith("/actions/p1/approve")) {
         return new Response(JSON.stringify({ id: "p1", status: "succeeded", result: { output: "Freigegeben: 9.113GB" } }), { status: 200 });
@@ -572,6 +621,86 @@ describe("ContainersPage -- Container-Verwaltung", () => {
     expect(within(panel).queryByRole("button", { name: "In Stack umwandeln" })).toBeNull();
   });
 
+  it("Neustart-Regel: ändern mit Rückfrage und Stack-Hinweis über die Freigabe", async () => {
+    const calls: { url: string; method: string; body?: unknown }[] = [];
+    vi.stubGlobal("fetch", dockerFetch(calls));
+    const confirmDialog = vi.fn().mockResolvedValue(true);
+    window.__nodvardDeck.confirmDialog = confirmDialog;
+    render(<ContainersPage />);
+    const row = (await screen.findByText("nginx")).closest("tr")!;
+    fireEvent.click(within(row).getByRole("button", { name: "Details" }));
+    const panel = within(await screen.findByTestId("inspect-h1:nginx"));
+    fireEvent.click(panel.getByRole("button", { name: "ändern" }));
+    const form = within(panel.getByTestId("restart-policy"));
+    expect(form.getByRole("button", { name: "Übernehmen" })).toBeDisabled();
+    expect(form.getByText(/Er gehört zum Stack „web“/)).toBeInTheDocument();
+    fireEvent.change(form.getByRole("combobox", { name: "Neustart-Regel" }), { target: { value: "always" } });
+    expect(form.getByText(/auch ohne Fehler, und nach jedem Neustart des Servers/)).toBeInTheDocument();
+    fireEvent.click(form.getByRole("button", { name: "Übernehmen" }));
+    await screen.findByText("Die Neustart-Regel von „nginx“ ist jetzt „immer“.");
+    expect(screen.queryByTestId("inspect-h1:nginx")).toBeNull();
+    expect(confirmDialog.mock.calls[0][0]).toMatch(/^Neustart-Regel von „nginx“ auf „immer“ setzen\? .*Er gehört zum Stack „web“/);
+    const post = calls.find((c) => c.method === "POST" && c.url.includes("docker.container_restart_policy"));
+    expect(post?.body).toEqual({ payload: { container: "nginx", policy: "always" }, reason: "Neustart-Regel über die Docker-Seite ändern." });
+  });
+
+  it("Neustart-Regel: ein Fehlschlag bleibt im Formular stehen", async () => {
+    const calls: { url: string; method: string; body?: unknown }[] = [];
+    const base = dockerFetch(calls);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => (String(input).endsWith("/actions/r1/approve")
+      ? new Response(JSON.stringify({ id: "r1", status: "failed", result: { error: "Den Container gibt es nicht (mehr)." } }), { status: 200 })
+      : base(input, init))));
+    window.__nodvardDeck.confirmDialog = vi.fn().mockResolvedValue(true);
+    render(<ContainersPage />);
+    const row = (await screen.findByText("nginx")).closest("tr")!;
+    fireEvent.click(within(row).getByRole("button", { name: "Details" }));
+    const panel = within(await screen.findByTestId("inspect-h1:nginx"));
+    fireEvent.click(panel.getByRole("button", { name: "ändern" }));
+    fireEvent.change(panel.getByRole("combobox", { name: "Neustart-Regel" }), { target: { value: "always" } });
+    fireEvent.click(panel.getByRole("button", { name: "Übernehmen" }));
+    expect((await panel.findByRole("alert")).textContent).toBe("Fehlgeschlagen: Den Container gibt es nicht (mehr).");
+    expect(panel.getByRole("combobox", { name: "Neustart-Regel" })).toHaveValue("always");
+  });
+
+  it.each([
+    ["ohne Server-Rechte", false, (p: string) => p !== "hosts.execute"],
+    ["im Modus „Nur bedienen“", true, () => true],
+  ])("Neustart-Regel: kein Knopf %s", async (_case, operateOnly, permissions) => {
+    const base = dockerFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => (String(input).includes("/ext/docker/widgets/matrix")
+      ? new Response(JSON.stringify({ data: SERVICES.map((s) => ({ ...s, operate_only: operateOnly })), meta: {} }), { status: 200 })
+      : base(input, init))));
+    window.__nodvardDeck.hasPermission = vi.fn(permissions);
+    render(<ContainersPage />);
+    const row = (await screen.findByText("nginx")).closest("tr")!;
+    fireEvent.click(within(row).getByRole("button", { name: "Details" }));
+    const panel = within(await screen.findByTestId("inspect-h1:nginx"));
+    expect(panel.getByText(/außer manuell gestoppt/)).toBeInTheDocument();
+    expect(panel.queryByRole("button", { name: "ändern" })).toBeNull();
+  });
+
+  it("Neustart-Regel: nichts senden nach „Abbrechen“, kein Knopf bei Nodvard Deck selbst", async () => {
+    const calls: { url: string; method: string; body?: unknown }[] = [];
+    vi.stubGlobal("fetch", dockerFetch(calls));
+    window.__nodvardDeck.confirmDialog = vi.fn().mockResolvedValue(false);
+    render(<ContainersPage />);
+    const row = (await screen.findByText("nginx")).closest("tr")!;
+    fireEvent.click(within(row).getByRole("button", { name: "Details" }));
+    const panel = within(await screen.findByTestId("inspect-h1:nginx"));
+    fireEvent.click(panel.getByRole("button", { name: "ändern" }));
+    fireEvent.change(panel.getByRole("combobox", { name: "Neustart-Regel" }), { target: { value: "no" } });
+    fireEvent.click(panel.getByRole("button", { name: "Übernehmen" }));
+    await waitFor(() => expect(window.__nodvardDeck.confirmDialog).toHaveBeenCalled());
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+    expect(panel.getByTestId("restart-policy")).toBeInTheDocument();
+
+    const self = (await screen.findByText("nodvard-deck-1")).closest("tr")!;
+    fireEvent.click(within(self).getByRole("button", { name: "Details" }));
+    const own = within(await screen.findByTestId("inspect-h1:nodvard-deck-1"));
+    expect(own.getByText(/außer manuell gestoppt/)).toBeInTheDocument();
+    expect(own.queryByRole("button", { name: "ändern" })).toBeNull();
+  });
+
   it("Docker-Speicher: Belegung, frei machbar, Aufräumen über das Gate mit Rückfrage", async () => {
     const calls: { url: string; method: string }[] = [];
     vi.stubGlobal("fetch", dockerFetch(calls));
@@ -582,15 +711,16 @@ describe("ContainersPage -- Container-Verwaltung", () => {
     fireEvent.click(screen.getByRole("button", { name: "Docker-Speicher" }));
     const storage = await screen.findByTestId("storage-h1");
     expect(storage.textContent).toContain("Build-Cache (0/388 aktiv)");
-    expect(storage.textContent).toContain("8.5 GB frei machbar");
+    expect(storage.textContent).toContain("10.15 GB");
+    expect(within(storage).getByRole("group", { name: "Vorschau: Build-Cache leeren" }).textContent).toContain("Platz für diese Auswahl unbekannt");
     expect(storage.textContent).toContain("ohne Namen (bbb222)");
     const cells = within(within(storage).getByTestId("storage-images-h1")).getAllByRole("cell");
     expect(cells.map((c) => c.getAttribute("data-label"))).toEqual([null, "Größe", "Erstellt", "Genutzt"]);
-    expect(cells[0].closest("tr")).toHaveClass("rounded-lg", "sm:table-row");
+    expect(cells[0].closest("tr")).toHaveClass("rounded-lg", "min-[900px]:table-row");
 
     fireEvent.click(within(storage).getByRole("button", { name: "Build-Cache leeren" }));
     await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Build-Cache leeren: Freigegeben: 9.113GB"));
-    expect(confirmDialog.mock.calls[0][0]).toContain("dauert dann deutlich länger");
+    expect(confirmDialog.mock.calls[0][0]).toContain("kann dadurch länger dauern");
     expect(calls.filter((c) => c.url.includes("/hosts/h1/docker")).length).toBe(2);
   });
 

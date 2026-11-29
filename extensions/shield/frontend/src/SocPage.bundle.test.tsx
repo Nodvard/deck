@@ -164,7 +164,7 @@ it("zeigt im Bundle Paketnamen und Versionen als Karten", async () => {
   const host = within(await screen.findByTestId("updates-h1"));
   fireEvent.click(host.getByRole("button", { name: "1 Paket anzeigen" }));
   const table = host.getByRole("table");
-  await cardTable(table, ["installiert", "neu"]);
+  await cardTable(table, ["installiert", "neu"], "min-[900px]");
   const row = within(within(table).getByText("openssl").closest("tr")!);
   expect(row.getByText("3.0.13")).toHaveAttribute("data-label", "installiert");
   expect(row.getByText("3.0.14")).toHaveAttribute("data-label", "neu");

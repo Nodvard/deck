@@ -333,6 +333,7 @@ var STATUS = {
   down: { label: "ausgefallen", tone: "bad" },
   pending: { label: "ausstehend", tone: "warn" },
   maintenance: { label: "Wartung", tone: "info" },
+  paused: { label: "pausiert", tone: "neutral" },
   unknown: { label: "unbekannt", tone: "neutral" }
 };
 var PROBLEM = {
@@ -459,11 +460,12 @@ function ConnectionCard({ connection, onRetry }) {
           ] }),
           s && connection.monitors.length > 0 && /* @__PURE__ */ jsx4("p", { className: "text-xs text-white/45", children: "Angezeigt wird, was trotzdem zu lesen war." })
         ] }),
-        s && /* @__PURE__ */ jsxs3("div", { className: "grid grid-cols-2 gap-3 lg:grid-cols-4", children: [
+        s && /* @__PURE__ */ jsxs3("div", { className: "grid grid-cols-2 gap-3 lg:grid-cols-5", children: [
           /* @__PURE__ */ jsx4(Stat, { label: "Laufen", value: s.up, tone: s.total > 0 && s.up === s.total ? "good" : void 0 }),
           /* @__PURE__ */ jsx4(Stat, { label: "Ausgefallen", value: s.down, tone: s.down > 0 ? "bad" : void 0 }),
           /* @__PURE__ */ jsx4(Stat, { label: "Ausstehend", value: s.pending, tone: s.pending > 0 ? "warn" : void 0 }),
-          /* @__PURE__ */ jsx4(Stat, { label: "In Wartung", value: s.maintenance })
+          /* @__PURE__ */ jsx4(Stat, { label: "In Wartung", value: s.maintenance }),
+          /* @__PURE__ */ jsx4(Stat, { label: "Pausiert", value: s.paused ?? 0 })
         ] }),
         connection.monitors.length > 0 && /* @__PURE__ */ jsx4(MonitorList, { monitors: connection.monitors }),
         connection.state === "ok" && s && s.total === 0 && /* @__PURE__ */ jsx4("p", { className: "text-sm text-white/50", children: "In Uptime Kuma ist noch kein Monitor angelegt." }),

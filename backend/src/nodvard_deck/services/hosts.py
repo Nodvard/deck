@@ -221,6 +221,7 @@ async def list_hosts(
 
 
 async def update_host(session: AsyncSession, host_id: str, **fields: object) -> Host | None:
+    from ..core.demo_seed import clear_adopted_demo_metadata
     from ..db import refresh_relationships
 
     host = await session.get(Host, host_id)
@@ -232,6 +233,7 @@ async def update_host(session: AsyncSession, host_id: str, **fields: object) -> 
         if value is not None and hasattr(host, key):
             setattr(host, key, value)
     address_changed = host.address != old_address
+    clear_adopted_demo_metadata(host)
     if tags is not None:
         await refresh_relationships(session, host, "tags")
         wanted = set(tags)  # type: ignore[arg-type]

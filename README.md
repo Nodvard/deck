@@ -39,7 +39,7 @@ Für Ausnahmen erreichst du den Entwickler unter **kontakt@nodvard.com** oder im
 - **Ein gemeinsamer Blick aufs Homelab:** Zustand, Protokolle und Aktionen unterstützter Dienste an einem Ort; zusätzliche Dienste brauchen eine passende Erweiterung.
 - **Mit oder ohne Proxmox:** Linux-Server lassen sich per SSH anbinden; Deck installiert weder Docker noch deine Anwendungen für dich.
 - **Rechte bleiben echte Rechte:** Ein SSH-Zugang ist nötig, manche Funktionen brauchen Root-Rechte oder die praktisch gleich mächtige Gruppe `docker`.
-- **Du steuerst Änderungen:** Aktionen lassen sich freigeben und protokollieren; aktivierte Automatik und die standardmäßig eingeschaltete Virenquarantäne können ohne weiteren Klick handeln.
+- **Du steuerst Änderungen:** Aktionen lassen sich freigeben und protokollieren; aktivierte Automatik und eine eingeschaltete Virenquarantäne können ohne weiteren Klick handeln.
 - **Sicherheitshilfen mit Grenzen:** Scans, Audits und Warnungen helfen beim Prüfen; sie garantieren weder einen sicheren Server noch die Erkennung jedes Angriffs.
 - **Sicherungen brauchen einen zweiten Ort:** Deck kann seine Daten verschlüsselt sichern; eine Sicherung im selben Volume schützt nicht vor dem Ausfall dieses Datenträgers.
 - **Beta im privaten Betrieb:** Deck wird in einem Homelab rund um die Uhr genutzt, bietet aber keine garantierte Verfügbarkeit und keinen 24/7-Support; Datenformate können sich ändern und manche Module lesen nur.
@@ -214,8 +214,8 @@ mapping“.
 <summary><b>Raspberry Pi</b></summary>
 
 - Ein Raspberry Pi 4 oder 5 mit 4 GB RAM und einem **64-Bit-System** (`uname -m` zeigt `aarch64`); das
-  Image gibt es für `linux/arm64`. Im Leerlauf braucht Nodvard Deck rund 100 MB Arbeitsspeicher, das Image
-  ist knapp 400 MB groß. Docker mit Docker Compose muss installiert sein.
+  Image gibt es für `linux/arm64`. Im Leerlauf braucht Nodvard Deck rund 100 MB
+  Arbeitsspeicher. Docker mit Docker Compose muss installiert sein.
 - Eine SD-Karte kann sterben: Sicherungen nicht nur auf dem Pi lassen
   ([docs/11, Abschnitt 6](docs/11-ERST-EINRICHTUNG.md#6-das-dashboard-selbst-sichern)); eine USB-SSD
   hält länger als eine SD-Karte.
@@ -321,8 +321,9 @@ Bauen, Deployen, Sichern und Wiederherstellen: [deploy/README.md](deploy/README.
 - **Kein Docker-Socket im Dashboard:** Den bekommt nur der optionale Update-Helfer in seiner eigenen Compose-Datei.
 - **Änderungen mit deinem Okay:** Was auf deinen Servern etwas verändert, löst du selbst aus (Riskantes mit Rückfrage)
   oder gibst es unter „Aktionen“ frei, und es steht im Protokoll. Ohne Klick läuft nur, was du ausdrücklich erlaubst:
-  den Modus „Selbstständig handeln“, eine Dauerfreigabe oder automatische Updates. Ab Werk eingeschaltet ist davon nur
-  die Quarantäne des Virenschutzes: Er verschiebt Funde sofort (umkehrbar, abschaltbar).
+  den Modus „Selbstständig handeln“, eine Dauerfreigabe, automatische Updates oder die automatische Quarantäne des
+  Virenschutzes. Ab Werk ist davon nichts eingeschaltet; wo Shield schon geprüft hat, bleibt die Quarantäne nach dem
+  Update an (umkehrbar, abschaltbar).
 
 ### Welche Zugänge die Module brauchen
 

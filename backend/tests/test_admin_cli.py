@@ -188,8 +188,8 @@ def test_module_entry_point_runs_against_configured_database(world, tmp_path):
     settings, _ = world
     env = {
         **os.environ,
-        "LATTICE_DATA_DIR": str(settings.data_dir),
-        "LATTICE_DATABASE_URL": settings.database_url,
+        "NODVARD_DECK_DATA_DIR": str(settings.data_dir),
+        "NODVARD_DECK_DATABASE_URL": settings.database_url,
     }
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         # Als root wechselt der Befehl zum Besitzer des Datenordners (nie root): dann muss der jemandem gehoeren.

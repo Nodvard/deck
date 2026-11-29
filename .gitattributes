@@ -1,6 +1,9 @@
 # Zeilenenden: Shell-Skripte und Dockerfile immer mit LF, auch in einem Windows-Klon.
 deploy/*.sh text eol=lf
+deploy/pelican/*.sh text eol=lf
 deploy/Dockerfile text eol=lf
+deploy/native/*.sh text eol=lf
+deploy/native/*.service text eol=lf
 .githooks/pre-commit text eol=lf
 scripts/*.sh text eol=lf
 extensions/*/root-helper/*.sh text eol=lf

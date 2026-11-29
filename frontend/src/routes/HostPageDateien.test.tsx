@@ -102,6 +102,15 @@ describe("Server-Seite: Dateien", () => {
     expect(screen.queryByTestId("host-files-hint")).toBeNull();
   });
 
+  it("eine Quelle nur für Bot-Ordner zählt nicht als Dateiquelle des Servers", async () => {
+    const bots = { ...SOURCE("g-docker"), source_id: "gs-bots:g-docker", host_paths: false };
+    mockFetch({ "/files/sources": { body: [bots] }, "/extensions": { body: EXTENSIONS("enabled") } });
+    renderHost("g-docker");
+    expect(await screen.findByTestId("host-files-hint")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Dateien" })).toBeNull();
+    expect(calls.some((c) => c.startsWith("/files/places"))).toBe(false);
+  });
+
   it("die Quellen werden einmal abgefragt, egal wie oft die Seite sie braucht", async () => {
     mockFetch();
     renderHost("g-docker");

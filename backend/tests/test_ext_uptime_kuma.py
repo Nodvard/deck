@@ -11,7 +11,9 @@ import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -100,6 +102,17 @@ def test_parser_reads_a_realistic_metrics_answer():
     intern = found["Intern"]
     assert intern.cert_days_left is None and intern.cert_valid is False
     assert intern.url == "https://intern.example.com:8443/status", "ohne Benutzer, Passwort und Suchteil"
+
+
+def test_paused_monitor_has_its_own_status():
+    samples, _ = metrics.parse_prometheus(_metric_lines([("Pausiert", -1)]))
+    monitor = metrics.collect_monitors(samples)[0]
+    service = importlib.import_module("nodvard_deck_ext_uptime_kuma.service")
+    monitors = service.merge([monitor, metrics.MonitorData(name="Wartung", status=3)], None)
+    assert [(m.name, m.status) for m in monitors] == [("Pausiert", "paused"), ("Wartung", "maintenance")]
+    assert service.summarize(monitors).model_dump() == {
+        "total": 2, "up": 0, "down": 0, "pending": 0, "maintenance": 1, "paused": 1,
+    }
 
 
 def test_parser_merges_by_monitor_id_and_keeps_same_named_monitors_apart():
@@ -544,7 +557,7 @@ async def test_extension_is_discovered_disabled_beta_and_registers_page_and_widg
 async def test_nothing_configured_is_reported_cleanly(client, db_session, test_settings):
     headers, fake = await _enable(client, db_session, test_settings)
     body = await _overview(client, headers)
-    assert body == {"connections": [], "summary": {"total": 0, "up": 0, "down": 0, "pending": 0, "maintenance": 0}}
+    assert body == {"connections": [], "summary": {"total": 0, "up": 0, "down": 0, "pending": 0, "maintenance": 0, "paused": 0}}
 
     widget = await _widget(client, headers)
     assert widget["data"] == [{
@@ -621,7 +634,7 @@ async def test_full_overview_merges_metrics_and_status_page_without_leaking_the_
     assert (connection["name"], connection["url"], connection["state"], connection["message"], connection["status_page"]) == (
         "kuma", BASE, "ok", None, True,
     )
-    assert connection["summary"] == body["summary"] == {"total": 6, "up": 3, "down": 1, "pending": 1, "maintenance": 1}
+    assert connection["summary"] == body["summary"] == {"total": 6, "up": 3, "down": 1, "pending": 1, "maintenance": 1, "paused": 0}
 
     # Ausgefallenes zuerst, dann nach Name.
     assert [(m["name"], m["status"]) for m in connection["monitors"]] == [
@@ -683,7 +696,7 @@ async def test_status_page_only_takes_the_state_from_the_last_heartbeat(client, 
         ("Router", "down", None, 94.12, None), ("NAS", "pending", None, 50.0, None),
         ("Nextcloud", "up", 118, 100.0, None), ("Wiki", "up", 44, 99.93, None),
     ]
-    assert connection["summary"] == {"total": 4, "up": 2, "down": 1, "pending": 1, "maintenance": 0}
+    assert connection["summary"] == {"total": 4, "up": 2, "down": 1, "pending": 1, "maintenance": 0, "paused": 0}
     assert len(connection["outages"]) == 2
     assert "/metrics" not in fake.paths(), "ohne Schlüssel keine Anfrage an /metrics"
     assert all("Authorization" not in r.headers for r in fake.requests)
@@ -717,8 +730,59 @@ async def test_widget_when_everything_runs_and_for_unusual_states(client, db_ses
     fake.metrics_text = "# TYPE process_cpu_user_seconds_total counter\nprocess_cpu_user_seconds_total 1\n"
     get_extension_runtime().loaded[EXT].instance._service.clear()
     body = await _overview(client, headers)
-    assert _only({"connections": body["connections"][:1]})["summary"] == {"total": 0, "up": 0, "down": 0, "pending": 0, "maintenance": 0}
+    assert _only({"connections": body["connections"][:1]})["summary"] == {"total": 0, "up": 0, "down": 0, "pending": 0, "maintenance": 0, "paused": 0}
     assert (await _widget(client, headers))["data"][0]["title"] == "Keine Monitore"
+
+
+@pytest.mark.asyncio
+async def test_service_counts_paused_monitors_across_connections():
+    service = importlib.import_module("nodvard_deck_ext_uptime_kuma.service")
+    widgets = importlib.import_module("nodvard_deck_ext_uptime_kuma.widgets")
+    text = _metric_lines([("Pause", -1), ("Wartung", 3), ("Web", 1)])
+    ctx = SimpleNamespace(
+        settings=SimpleNamespace(get=AsyncMock(return_value={"connections": [
+            _connection(slug=""), _connection("zwei", slug=""),
+        ]})),
+        secrets=SimpleNamespace(exists=AsyncMock(return_value=True)),
+        http=_Http(lambda request: httpx.Response(200, text=text)),
+    )
+    subject = service.UptimeKumaService(ctx)
+    subject._read_key = AsyncMock(return_value=KEY)
+
+    overview = await subject.overview()
+
+    assert overview.summary.model_dump() == {
+        "total": 6, "up": 2, "down": 0, "pending": 0, "maintenance": 2, "paused": 2,
+    }
+    for connection in overview.connections:
+        assert connection.state == "ok"
+        assert connection.summary.paused == connection.summary.maintenance == 1
+        assert [(m.name, m.status) for m in connection.monitors] == [
+            ("Pause", "paused"), ("Wartung", "maintenance"), ("Web", "up"),
+        ]
+    assert widgets.status_rows(overview) == [
+        {"title": "1 von 3 Monitoren laufen", "subtitle": f"{name}: 1 in Wartung, 1 pausiert", "label": "1/3", "tone": "neutral"}
+        for name in ("kuma", "zwei")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_paused_monitors_are_counted_separately_in_overview_and_widget(client, db_session, test_settings):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection(slug=""), _connection("zwei", slug=""))
+    fake.metrics_text = _metric_lines([("Pause", -1), ("Wartung", 3), ("Web", 1)])
+
+    body = await _overview(client, headers)
+    assert body["summary"] == {"total": 6, "up": 2, "down": 0, "pending": 0, "maintenance": 2, "paused": 2}
+    for connection in body["connections"]:
+        assert connection["summary"]["paused"] == connection["summary"]["maintenance"] == 1
+        assert [(m["name"], m["status"]) for m in connection["monitors"]] == [
+            ("Pause", "paused"), ("Wartung", "maintenance"), ("Web", "up"),
+        ]
+    assert (await _widget(client, headers))["data"] == [
+        {"title": "1 von 3 Monitoren laufen", "subtitle": f"{name}: 1 in Wartung, 1 pausiert", "label": "1/3", "tone": "neutral"}
+        for name in ("kuma", "zwei")
+    ]
 
 
 @pytest.mark.asyncio
@@ -1057,7 +1121,7 @@ async def test_two_connections_are_independent(client, db_session, test_settings
     )
     body = await _overview(client, headers)
     assert [(c["name"], c["state"]) for c in body["connections"]] == [("eins", "ok"), ("zwei", "error")]
-    assert body["summary"] == {"total": 1, "up": 1, "down": 0, "pending": 0, "maintenance": 0}
+    assert body["summary"] == {"total": 1, "up": 1, "down": 0, "pending": 0, "maintenance": 0, "paused": 0}
     rows = (await _widget(client, headers))["data"]
     assert [r["title"] for r in rows] == ["Der Monitor läuft", "zwei: Fehler"]
     loaded = get_extension_runtime().loaded[EXT]
@@ -1162,5 +1226,15 @@ def test_openapi_describes_the_overview_with_typed_fields():
     assert set(schema["$defs"]["Connection"]["properties"]) == {
         "name", "url", "state", "message", "monitors", "summary", "outages", "status_page",
     }
-    assert set(schema["$defs"]["Summary"]["properties"]) == {"total", "up", "down", "pending", "maintenance"}
+    assert set(schema["$defs"]["Summary"]["properties"]) == {"total", "up", "down", "pending", "maintenance", "paused"}
     assert set(schema["$defs"]["Outage"]["properties"]) == {"monitor", "time", "message"}
+
+
+def test_overview_schema_matches_api_snapshot():
+    from contract import contract_lib
+    from nodvard_deck_ext_uptime_kuma.models import Overview
+
+    schema = Overview.model_json_schema()
+    actual = contract_lib.schema_node(schema, schema, track_required=False)
+    snapshot = json.loads(contract_lib.API_SNAPSHOT.read_text(encoding="utf-8"))
+    assert snapshot["endpoints"][f"GET {API}/overview"]["responses"]["200"] == actual

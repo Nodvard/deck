@@ -78,6 +78,36 @@ def test_portainer_old_and_odd_stacks_get_no_files():
     assert "kaputt" not in stacks
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("state", ["running", "exited"])
+@pytest.mark.parametrize("working_dir", ["/data/compose/7", "/opt/stacks/shop"])
+def test_a_portainer_member_takes_precedence_over_a_host_path(reverse, state, working_dir):
+    st = _st()
+    files = "/data/compose/7/docker-compose.yml"
+    rows = [row(), row(name="shop-db-1", service="db", working_dir=working_dir, config_files=files, state=state, version="2.29.2")]
+    stack = st.parse_members(ps(*(reversed(rows) if reverse else rows)))[0]
+    assert (stack.source, stack.working_dir, stack.files, stack.env_files) == ("portainer", working_dir, None, ())
+    assert (stack.portainer_files, stack.version) == ((files,), "2.29.2")
+    assert [m.name for m in stack.members] == ["shop-db-1", "shop-web-1"]
+    with pytest.raises(ValueError, match="Stack ohne gültige Angaben"):
+        st.compose_argv(stack, "up", "-d")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["running", "exited"])
+async def test_a_mixed_portainer_stack_is_not_checked_or_read_from_the_host(client, docker_on, state):
+    docker_on.exec.rows = [row(), row(name="shop-db-1", service="db", working_dir="/data/compose/7",
+                                    config_files="/data/compose/7/docker-compose.yml", state=state)]
+    url = f"/api/v1/ext/docker/hosts/{docker_on.host}/stacks"
+    response = await client.get(url, headers=docker_on.owner)
+    assert response.status_code == 200
+    stack, = response.json()["stacks"]
+    assert (stack["source"], stack["config_files"], stack["changed"], stack["check_error"]) == ("portainer", [], None, None)
+    refused = await client.get(f"{url}/shop/file", headers=docker_on.owner)
+    assert refused.status_code == 409 and "Portainer" in refused.json()["detail"]
+    assert not any("config --hash" in command for command in docker_on.exec.calls)
+
+
 @pytest.mark.parametrize("working_dir", [None, ""])
 @pytest.mark.parametrize(("config_files", "env_files", "known_files"), [
     ("/opt/stacks/shop/other.yaml", "", ("/opt/stacks/shop/other.yaml",)),

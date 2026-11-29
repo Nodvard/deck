@@ -266,8 +266,7 @@ class ProxmoxConnector:
     # -- Paket-Updates (rein lesend) -----------------------------------------------------
 
     async def apt_updates(self, node: str) -> list[dict[str, Any]]:
-        """Wartende Pakete laut Proxmox' letzter Prüfung. Liest nur: `POST` auf denselben Pfad würde die Paketlisten neu
-        laden, das tut Nodvard Deck hier nicht. Der Timeout ist großzügig, weil Proxmox hier sporadisch länger braucht."""
+        """Liest wartende Pakete; ein POST auf denselben Pfad würde den Paketindex neu laden."""
         return await self._request("GET", f"/nodes/{node}/apt/update", timeout=30.0) or []
 
     async def apt_versions(self, node: str) -> list[dict[str, Any]]:

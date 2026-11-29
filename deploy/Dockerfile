@@ -56,17 +56,16 @@ RUN for build_script in extensions/*/frontend/build.mjs; do \
 # ---------------------------------------------------------------------------
 # Stufe 2: Laufzeit-Image
 # ---------------------------------------------------------------------------
-FROM python:3.12-slim AS runtime
+FROM python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b AS runtime
 
 # Kein root-Prozess für den Anwendungscode. Feste UID/GID (nicht `useradd` ohne -u/-g)
 # für reproduzierbare Ownership -- relevant für den Volume-Trick unten.
 RUN groupadd --gid 1000 lattice && useradd --uid 1000 --gid lattice --no-create-home --shell /usr/sbin/nologin lattice
 
 WORKDIR /app
-# Bewusst NUR die neuen Namen (die alten LATTICE_* lesen Code und Compose weiter als
-# Rückfall). Alte Namen zusätzlich im Image würden den Rückweg aufs alte Image nicht
-# absichern -- das bringt seine eigenen ENV-Werte mit -- und bei jedem Start die Warnung
-# "alte Namen" auslösen.
+# Bewusst NUR die neuen Namen. Alte Namen zusätzlich im Image würden den Rückweg aufs
+# alte Image nicht absichern -- das bringt seine eigenen ENV-Werte mit -- und bei jedem
+# Start die Warnung "alte Namen" auslösen.
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     HOME=/app \
@@ -96,6 +95,8 @@ RUN echo "${APT_REFRESH}" >/dev/null \
 RUN case ",${NODVARD_DECK_EXTENSIONS:-documents}," in \
       *,documents,*) apt-get update && apt-get install --no-install-recommends -y \
           tesseract-ocr tesseract-ocr-deu \
+        && apt-get install --only-upgrade --no-install-recommends -y \
+          libgssapi-krb5-2 libk5crypto3 libkrb5-3 libkrb5support0 \
         && rm -rf /var/lib/apt/lists/* ;; \
     esac
 
@@ -165,6 +166,7 @@ RUN chmod 755 /entrypoint.sh
 # Der Entrypoint gibt vor Migration und Anwendung die Rechte ab.
 RUN setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs true
 COPY --chmod=755 deploy/migrate-data.sh /usr/local/bin/migrate-data
+COPY --chmod=755 deploy/start.sh /usr/local/bin/nodvard-deck-start
 
 # Herkunft des Images: `.github/workflows/release.yml` setzt `VERSION` (z. B. 0.6.0 oder 0.6.0-rc1) und
 # `IMAGE` (ghcr.io/nodvard/deck, ohne Tag). Daran erkennt "Nach Updates suchen", ob das offizielle Image

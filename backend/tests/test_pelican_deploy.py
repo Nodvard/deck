@@ -1,0 +1,370 @@
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).parents[2]
+PELICAN = ROOT / "deploy" / "pelican"
+ENTRYPOINT = PELICAN / "entrypoint.sh"
+
+
+def test_entrypoint_has_lf_bytes():
+    assert ENTRYPOINT.read_bytes().startswith(b"#!/bin/sh\n")
+    assert b"\r" not in ENTRYPOINT.read_bytes()
+
+
+def test_entrypoint_keeps_lf_with_windows_checkout():
+    path = ENTRYPOINT.relative_to(ROOT).as_posix()
+    result = subprocess.run(
+        ["git", "-c", "core.autocrlf=true", "cat-file", "--filters", f"--path={path}", f":{path}"],
+        cwd=ROOT, capture_output=True, timeout=10, check=True,
+    )
+    assert result.stdout.startswith(b"#!/bin/sh\n")
+    assert b"\r" not in result.stdout
+
+
+def _image_start_helper() -> Path:
+    for line in (PELICAN / "Dockerfile").read_text(encoding="utf-8").splitlines():
+        if line.startswith("COPY "):
+            arguments = shlex.split(line)
+            if arguments[-1] == "/usr/local/bin/nodvard-deck-start":
+                assert "--chmod=755" in arguments
+                return ROOT / arguments[-2]
+    raise FileNotFoundError("Das Pelican-Abbild liefert nodvard-deck-start nicht mit.")
+
+
+def test_image_supplies_start_helper():
+    helper = _image_start_helper()
+    assert helper == ROOT / "deploy" / "start.sh"
+    assert helper.is_file()
+
+
+def test_image_pins_extension_data_directory(tmp_path):
+    environment, _ = _image_environment(tmp_path)
+    assert environment["NODVARD_DECK_EXT_DATA_DIR"] == str(tmp_path / "data" / "ext")
+
+
+def _image_environment(home: Path) -> tuple[dict[str, str], Path]:
+    dockerfile = (PELICAN / "Dockerfile").read_text(encoding="utf-8")
+    flat = re.sub(r"\\\n\s*", " ", dockerfile)
+
+    def local_path(value: str) -> str:
+        return value.replace("/home/container", str(home)).replace("/app", str(ROOT))
+
+    environment = {}
+    for line in flat.splitlines():
+        if line.startswith("ENV "):
+            for assignment in shlex.split(line[4:]):
+                name, value = assignment.split("=", 1)
+                environment[name] = local_path(value)
+    workdir = re.findall(r"^WORKDIR (.+)$", flat, re.MULTILINE)[-1]
+    return environment, Path(local_path(workdir))
+
+
+def _egg_environment() -> dict[str, str]:
+    egg = json.loads((PELICAN / "egg-nodvard-deck.json").read_text(encoding="utf-8"))
+    return {item["env_variable"]: item["default_value"] for item in egg["variables"]}
+
+
+def _expand_startup(monkeypatch, data: Path) -> list[str]:
+    source = ENTRYPOINT.read_text(encoding="utf-8").split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    captured = []
+    monkeypatch.setattr("sys.argv", ["-", str(data)])
+    monkeypatch.setattr(os, "execvp", lambda executable, arguments: captured.extend(arguments))
+    exec(compile(source, str(ENTRYPOINT), "exec"), {})  # noqa: S102 – echter Code aus dem Entrypoint
+    return captured
+
+
+def test_image_workdir_finds_the_real_migrations(tmp_path, monkeypatch):
+    from nodvard_deck.migrate import known_revisions
+
+    home = tmp_path / "home" / "container"
+    home.mkdir(parents=True)
+    _, workdir = _image_environment(home)
+    monkeypatch.chdir(workdir)
+    revisions, heads = known_revisions()
+    assert heads and heads <= revisions
+
+
+@pytest.mark.parametrize(("cookie", "expected"), [("", None), ("0", False), ("1", True)])
+def test_egg_environment_loads_real_settings(tmp_path, monkeypatch, cookie, expected):
+    from nodvard_deck.config import Settings
+
+    for name in list(os.environ):
+        if name.startswith(("NODVARD_DECK_", "LATTICE_")):
+            monkeypatch.delenv(name)
+    home = tmp_path / "home" / "container"
+    home.mkdir(parents=True)
+    environment, workdir = _image_environment(home)
+    environment.update(_egg_environment())
+    environment.update(SERVER_PORT="30001", NODVARD_DECK_COOKIE_SECURE=cookie)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.chdir(workdir)
+    arguments = _expand_startup(monkeypatch, home / "data")
+    assert arguments[0] == "nodvard-deck-start"
+    assert arguments[arguments.index("--port") + 1] == "30001"
+    settings = Settings(_env_file=None)
+    assert settings.cookie_secure is expected
+    assert settings.data_dir == home / "data"
+    assert settings.ext_data_dir == home / "data" / "ext"
+    from sqlalchemy.engine import make_url
+
+    assert Path(make_url(settings.database_url).database).resolve() == home / "data" / "lattice.db"
+    for field, filename in (
+        ("master_key_path", "master.key"),
+        ("vault_keyring_path", "vault_keyring.json"),
+        ("jwt_secret_path", "jwt_secret.key"),
+    ):
+        assert getattr(settings, field).resolve() == home / "data" / filename
+
+
+def test_helper_skips_without_root_before_changing_permissions(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/setpriv")
+    monkeypatch.setattr(Path, "chmod", lambda *args: pytest.fail("chmod ohne root"))
+    with pytest.raises(pytest.skip.Exception):
+        _run(tmp_path, startup="server {{SERVER_PORT}}")
+
+
+def _prepare_run(tmp_path: Path, *, startup: str, port: str = "30001", data_writable: bool = True,
+                 extra_env: dict[str, str] | None = None, real_start: bool = False):
+    if getattr(os, "geteuid", lambda: -1)() != 0:
+        pytest.skip("braucht root")
+    if shutil.which("setpriv") is None:
+        pytest.skip("setpriv fehlt")
+    data = tmp_path / "data"
+    data.mkdir()
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    output = tmp_path / "args"
+    starter = fake_bin / "nodvard-deck-start"
+    if real_start:
+        shutil.copyfile(_image_start_helper(), starter)
+    else:
+        starter.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >"$OUTPUT"\n', encoding="utf-8")
+    starter.chmod(0o755)
+    entrypoint = fake_bin / "pelican-entrypoint"
+    # Das feste Image-Verzeichnis wird im Test auf den Checkout abgebildet.
+    entrypoint.write_text(
+        ENTRYPOINT.read_text(encoding="utf-8").replace("cd /app\n", f"cd {shlex.quote(str(ROOT))}\n"),
+        encoding="utf-8",
+    )
+    entrypoint.chmod(0o755)
+    uid = 65534
+    for parent in tmp_path.parents:
+        if parent == Path("/tmp"):
+            break
+        parent.chmod(parent.stat().st_mode | 0o011)
+    os.chown(tmp_path, uid, uid)
+    os.chown(data, uid, uid)
+    os.chown(fake_bin, uid, uid)
+    os.chown(starter, uid, uid)
+    if not data_writable:
+        data.chmod(0o500)
+    env = {
+        "PATH": f"{fake_bin}:{Path(sys.executable).parent}:/usr/local/bin:/usr/bin:/bin",
+        "OUTPUT": str(output),
+        "SERVER_PORT": port,
+        "STARTUP": startup,
+        "NODVARD_DECK_DATA_DIR": str(data),
+    }
+    if real_start:
+        env.update(PYTHONPATH=os.pathsep.join([str(ROOT / "backend" / "src"), str(ROOT / "sdk" / "python")]),
+                   PYTHONDONTWRITEBYTECODE="1")
+    env.update(extra_env or {})
+    command = ["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", str(entrypoint)]
+    return command, env, output
+
+
+def _run(tmp_path: Path, *, cwd: Path | None = None, **kwargs):
+    command, env, output = _prepare_run(tmp_path, **kwargs)
+    result = subprocess.run(
+        command,
+        text=True, capture_output=True, env=env, cwd=cwd, timeout=60, check=False,
+    )
+    return result, output
+
+
+@pytest.mark.needs_root
+def test_entrypoint_expands_placeholder_without_shell_execution(tmp_path):
+    marker = tmp_path / "executed"
+    payload = f"$(touch {shlex.quote(str(marker))})"
+    startup = f'server --port {{{{SERVER_PORT}}}} "{payload}"'
+    result, output = _run(tmp_path, startup=startup)
+    assert result.returncode == 0, result.stderr
+    assert output.read_text(encoding="utf-8").splitlines() == [
+        str(tmp_path / "data"), "server", "--port", "30001", payload,
+    ]
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("template", ["$(touch {marker})", "`touch {marker}`"])
+def test_startup_parser_preserves_shell_payload(tmp_path, monkeypatch, template):
+    marker = tmp_path / "executed"
+    payload = template.format(marker=shlex.quote(marker.as_posix()))
+    monkeypatch.setenv("SERVER_PORT", "30001")
+    monkeypatch.setenv("STARTUP", f'server --port {{{{SERVER_PORT}}}} "{payload}"')
+    assert _expand_startup(monkeypatch, tmp_path / "data") == [
+        "nodvard-deck-start", str(tmp_path / "data"), "server", "--port", "30001", payload,
+    ]
+    assert not marker.exists()
+
+
+def test_startup_parser_rejects_missing_variable(tmp_path, monkeypatch):
+    monkeypatch.delenv("VALUE", raising=False)
+    monkeypatch.setenv("STARTUP", "server ${VALUE}")
+    with pytest.raises(SystemExit, match="fehlende Variable VALUE"):
+        _expand_startup(monkeypatch, tmp_path / "data")
+
+
+@pytest.mark.needs_root
+def test_entrypoint_keeps_variable_value_in_one_argument(tmp_path):
+    marker = tmp_path / "executed"
+    startup = "server --port {{SERVER_PORT}} ${VALUE}"
+    result, output = _run(tmp_path, startup=startup, extra_env={"VALUE": f"value; touch {marker}"})
+    assert result.returncode == 0, result.stderr
+    assert output.read_text(encoding="utf-8").splitlines() == [
+        str(tmp_path / "data"), "server", "--port", "30001", f"value; touch {marker}",
+    ]
+    assert not marker.exists()
+
+
+@pytest.mark.needs_root
+@pytest.mark.parametrize("port", ["", "abc", "0", "65536", "30000;id"])
+def test_entrypoint_rejects_invalid_server_port(tmp_path, port):
+    result, _ = _run(tmp_path, startup="server {{SERVER_PORT}}", port=port)
+    assert result.returncode == 2
+    assert "SERVER_PORT muss eine Zahl zwischen 1 und 65535 sein" in result.stderr
+
+
+@pytest.mark.needs_root
+def test_entrypoint_rejects_unwritable_data_directory(tmp_path):
+    result, _ = _run(tmp_path, startup="server {{SERVER_PORT}}", data_writable=False)
+    assert result.returncode == 1
+    assert "Datenordner" in result.stderr and "nicht beschreibbar" in result.stderr
+
+
+@pytest.mark.needs_root
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: -1)() != 0, reason="braucht root")
+def test_entrypoint_rejects_root():
+    result = subprocess.run([str(ENTRYPOINT)], text=True, capture_output=True,
+                            env={"PATH": "/usr/bin:/bin"}, timeout=30, check=False)
+    assert result.returncode == 1
+    assert "nicht als root" in result.stderr
+
+
+@pytest.mark.needs_root
+@pytest.mark.parametrize("runtime_workdir", ["image", "home"])
+def test_egg_starts_with_real_boot_and_persistent_database(tmp_path, runtime_workdir):
+    """Prüft den Bootlauf aus dem Checkout; ersetzt keinen Start des gebauten Abbilds."""
+    environment, workdir = _image_environment(tmp_path)
+    environment.update(_egg_environment())
+    environment.pop("STARTUP")
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "from nodvard_deck.config import get_settings\n"
+        "settings = get_settings()\n"
+        "Path(os.environ['OUTPUT']).write_text(json.dumps({\n"
+        "    'cookie_secure': settings.cookie_secure,\n"
+        "    'database_url': settings.database_url,\n"
+        "    'cwd': str(Path.cwd()),\n"
+        "}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    probe.chmod(0o644)
+    home = tmp_path / "home" / "container"
+    home.mkdir(parents=True)
+    home.parent.chmod(0o755)
+    home.chmod(0o755)
+    result, output = _run(
+        tmp_path, startup=f"{shlex.quote(sys.executable)} {shlex.quote(str(probe))}",
+        extra_env=environment, real_start=True, cwd=home if runtime_workdir == "home" else workdir,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(output.read_text(encoding="utf-8")) == {
+        "cookie_secure": None,
+        "database_url": environment["NODVARD_DECK_DATABASE_URL"],
+        "cwd": str(workdir),
+    }
+    with sqlite3.connect(f"file:{tmp_path / 'data' / 'lattice.db'}?mode=ro", uri=True) as database:
+        tables = {row[0] for row in database.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert {"users", "roles", "alembic_version"} <= tables
+        from nodvard_deck.migrate import known_revisions
+
+        _, heads = known_revisions(repo_root=ROOT)
+        assert {row[0] for row in database.execute("SELECT version_num FROM alembic_version")} == heads
+
+
+@pytest.mark.needs_root
+def test_egg_start_path_shuts_down_on_sigint(tmp_path):
+    egg = json.loads((PELICAN / "egg-nodvard-deck.json").read_text(encoding="utf-8"))
+    assert egg["config"]["stop"] == "^C"
+    environment, _ = _image_environment(tmp_path)
+    environment.update(_egg_environment())
+    environment.pop("STARTUP")
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = str(reservation.getsockname()[1])
+    command, env, _ = _prepare_run(
+        tmp_path, startup=egg["startup"].replace("0.0.0.0", "127.0.0.1"), port=port,
+        extra_env=environment, real_start=True,
+    )
+    log_path = tmp_path / "server.log"
+    with log_path.open("w", encoding="utf-8") as log:
+        process = subprocess.Popen(command, env=env, stdout=log, stderr=log, start_new_session=True)
+        try:
+            deadline = time.monotonic() + 60
+            while "Uvicorn running on" not in log_path.read_text(encoding="utf-8"):
+                assert process.poll() is None, "Der Startweg endete vor uvicorn."
+                assert time.monotonic() < deadline, "uvicorn wurde nicht rechtzeitig bereit."
+                time.sleep(0.05)
+            started = log_path.read_text(encoding="utf-8")
+            assert f"Started server process [{process.pid}]" in started
+            process.send_signal(signal.SIGINT)
+            # uvicorn kann das Signal nach dem vollständigen Shutdown erneut auslösen.
+            assert process.wait(timeout=20) in (0, -signal.SIGINT)
+            stopped = log_path.read_text(encoding="utf-8")
+            assert "Application shutdown complete." in stopped
+            assert f"Finished server process [{process.pid}]" in stopped
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=10)
+
+
+def test_egg_has_one_dynamic_port_and_expected_format():
+    egg = json.loads((PELICAN / "egg-nodvard-deck.json").read_text(encoding="utf-8"))
+    assert egg["meta"]["version"] == "PTDL_v2"
+    assert egg["config"]["stop"].startswith("^")
+    assert egg["config"]["stop"] == "^C"
+    assert egg["config"]["startup"] == '{"done": "Application startup complete."}'
+    assert egg["startup"].count("{{SERVER_PORT}}") == 1
+    assert "0.0.0.0" in egg["startup"]
+    assert "8080" not in json.dumps(egg)
+    assert {item["env_variable"] for item in egg["variables"]} == {
+        "NODVARD_DECK_TIMEZONE", "NODVARD_DECK_TRUSTED_PROXIES", "NODVARD_DECK_COOKIE_SECURE",
+    }
+
+
+def test_pelican_image_is_non_root_and_uses_persistent_home():
+    dockerfile = (PELICAN / "Dockerfile").read_text(encoding="utf-8")
+    assert "ARG BASIS=ghcr.io/nodvard/deck:0.14.3" in dockerfile
+    assert "WORKDIR /app" in dockerfile
+    assert "NODVARD_DECK_DATA_DIR=/home/container/data" in dockerfile
+    assert "chmod 1777 /home/container /home/container/data" in dockerfile
+    assert "USER container:container" in dockerfile
+    assert "HEALTHCHECK NONE" in dockerfile
+    assert "ENTRYPOINT [\"/pelican-entrypoint.sh\"]" in dockerfile

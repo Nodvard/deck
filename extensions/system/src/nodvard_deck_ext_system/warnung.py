@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from nodvard_sdk import Notification, Severity
 
-from .sysinfo import DF_CMD, _sections, parse_disks
+from .sysinfo import DF_CMD, VIRT_CMD, _sections, is_lxc, parse_disks
 
 if TYPE_CHECKING:
     from nodvard_sdk import ExtensionContext
@@ -37,7 +37,7 @@ TEMP_LIMIT_MIN, TEMP_LIMIT_MAX = 40, 110  # wie `warn_temp_c` im Schema
 _PARALLEL_HOSTS = 6  # Server, die gleichzeitig abgefragt werden
 
 # `DF_CMD` fragt keine Netzlaufwerke ab und hat eine Zeitgrenze, ein hängendes Laufwerk blockiert die Prüfung also nicht.
-WARN_SCRIPT = r"""echo @@disks
+WARN_SCRIPT = VIRT_CMD + r"""echo @@disks
 {DF_CMD}
 echo @@thermal
 for z in /sys/class/thermal/thermal_zone*; do [ -r "$z/temp" ] || continue; echo "$(basename "$z")|$(cat "$z/type" 2>/dev/null)|$(cat "$z/temp" 2>/dev/null)"; done
@@ -62,7 +62,7 @@ def _plausible(celsius: float) -> bool:
     return -50.0 <= celsius <= 150.0
 
 
-def parse_warn_output(text: str) -> dict[str, Any]:
+def parse_warn_output(text: str, *, host: Any = None) -> dict[str, Any]:
     """Ausgabe von `WARN_SCRIPT` als {"complete", "disks", "temps"}; fehlende oder unsinnige Werte fallen weg."""
     s = _sections(text)
     # Je Gerät zählt nur der kürzeste Einhängepunkt, sonst zeigen btrfs-Unterdatenträger und Bind-Mounts dieselbe Platte
@@ -91,7 +91,7 @@ def parse_warn_output(text: str) -> dict[str, Any]:
             if match and _plausible(float(match.group(1))):
                 temps.append({"sensor": "vcgencmd", "label": "Raspberry Pi", "celsius": round(float(match.group(1)), 1)})
                 break
-    result: dict[str, Any] = {"complete": "end" in s, "disks": disks, "temps": temps}
+    result: dict[str, Any] = {"complete": "end" in s, "disks": disks, "temps": [] if is_lxc(s, host) else temps}
     if s.get("dfstatus"):
         result["df_status"] = s["dfstatus"][0].strip()
     return result
@@ -335,7 +335,7 @@ async def _read_host(ctx: "ExtensionContext", host: Any, sem: asyncio.Semaphore)
         ctx.logger.info("system-Warnungen: %s lieferte keine vollständige Antwort, übersprungen", host.name)
         return None
     try:
-        return parse_warn_output(result.stdout)
+        return parse_warn_output(result.stdout, host=host)
     except Exception as exc:  # noqa: BLE001 - verformte Ausgabe eines Servers darf die anderen nicht aufhalten
         ctx.logger.warning("system-Warnungen: Ausgabe von %s nicht lesbar, übersprungen (%s)", host.name, type(exc).__name__)
         return None

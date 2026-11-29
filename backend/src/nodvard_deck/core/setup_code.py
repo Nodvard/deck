@@ -14,7 +14,7 @@ ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 GROUPS = 3
 GROUP_LEN = 4
-# `NODVARD_DECK_SETUP_CODE` (alt: `LATTICE_SETUP_CODE`) setzt den Code vorab (dann gibt es keine Datei); kürzere als
+# `NODVARD_DECK_SETUP_CODE` setzt den Code vorab (dann gibt es keine Datei); kürzere als
 # 12 Zeichen werden ignoriert, weil ein erratbarer Code den Zweck verfehlt. So lang ist auch der erzeugte.
 MIN_PRESET_LEN = 12
 # Beispielwerte aus Anleitung und Oberfläche, auch frühere: Wer sie abschreibt, hätte einen öffentlich bekannten Code.

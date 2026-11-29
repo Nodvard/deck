@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import traceback
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -25,6 +24,14 @@ logger = logging.getLogger("nodvard_deck.scheduler")
 Handler = Callable[..., Awaitable[Any]]
 
 _SHUTDOWN_ERROR = "Beim Herunterfahren von Nodvard Deck abgebrochen."
+
+
+def _param_names(params: dict[str, Any]) -> str:
+    return ", ".join(sorted(str(name) for name in params)) or "keine"
+
+
+def _unexpected_error(exc: BaseException) -> str:
+    return f"Unerwarteter Fehler ({type(exc).__name__}). Einzelheiten stehen im Container-Protokoll."
 
 
 # Bewusst ohne den SQLAlchemy-Jobstore von APScheduler: Er speichert Jobs per Pickle, ein `JobSpec.handler` ist aber eine
@@ -144,7 +151,7 @@ class SchedulerService:
             run_id = run.id
 
         hub = get_ws_hub()
-        lines = [f"[{utcnow().isoformat()}] gestartet (trigger={trigger_kind}, params={params!r})"]
+        lines = [f"[{utcnow().isoformat()}] gestartet (trigger={trigger_kind}, Parameter: {_param_names(params)})"]
         if not self._stopping:
             await hub.publish(f"jobs.{job_id}", {"run_id": run_id, "status": "running"}, required_permission="jobs.read")
             await hub.publish(f"runs.{run_id}", {"status": "running"}, required_permission="jobs.read")
@@ -202,7 +209,7 @@ class SchedulerService:
         status, exit_code, error = "succeeded", 0, None
         try:
             result = await task
-            lines.append(f"[{utcnow().isoformat()}] Ergebnis: {result!r}")
+            lines.append(f"[{utcnow().isoformat()}] Ergebnis: {type(result).__name__}")
         except asyncio.CancelledError:
             if self._stopping:
                 status, exit_code, error = "interrupted", None, _SHUTDOWN_ERROR
@@ -217,8 +224,9 @@ class SchedulerService:
             lines.append(f"[{utcnow().isoformat()}] Fehler: {error}")
             logger.warning("job_run_failed job_id=%s run_id=%s error=%s", job_id, run_id, error)
         except Exception as exc:  # noqa: BLE001 - ein Fehler des Handlers landet immer im Lauf-Protokoll
-            status, exit_code, error = "failed", 1, str(exc)
-            lines.append(f"[{utcnow().isoformat()}] Fehler: {error}\n{traceback.format_exc()}")
+            # Rohe Fehlertexte können Zugangsdaten oder Pfade enthalten und sind mit `jobs.read` lesbar.
+            status, exit_code, error = "failed", 1, _unexpected_error(exc)
+            lines.append(f"[{utcnow().isoformat()}] Fehler: {error}")
             logger.exception("job_run_failed job_id=%s run_id=%s", job_id, run_id)
         finally:
             self._running_tasks.pop(run_id, None)

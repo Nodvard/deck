@@ -102,6 +102,16 @@ def allows_helper(sudo_lines: Sequence[str], path: str, sha256: str | None = Non
     )
 
 
+def binds_helper_checksum(sudo_lines: Sequence[str], path: str, sha256: str) -> bool:
+    """Ob eine passende Regel den Inhalt von `path` an seine Prüfsumme bindet."""
+    wanted = f"sha256:{sha256.lower()}"
+    return any(
+        command == path and wanted in {digest.lower() for digest in digests}
+        for line in sudo_lines
+        for digests, command in _digested(_root_commands(line) or [])
+    )
+
+
 def has_full_rule(sudo_lines: Sequence[str]) -> bool:
     """Ob `sudo -n -l` die volle Regel ohne Passwort zeigt. Dieselbe Prüfung nutzen „Verbindung prüfen“ und der Job,
     damit der Hinweis nicht zwischen beiden hin und her springt."""

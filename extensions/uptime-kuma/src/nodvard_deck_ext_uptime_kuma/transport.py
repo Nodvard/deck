@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 import httpx
-from nodvard_sdk.errors import NodvardError
+from nodvard_sdk.errors import NodvardError, TargetAddressBlocked
 
 log = logging.getLogger(__name__)
 
@@ -176,8 +176,12 @@ async def get(
             "Sie wird nicht gelesen. Prüfe, ob die Adresse wirklich zu Uptime Kuma führt."
         )
     except NodvardError as exc:
-        # z. B. PermissionDenied von ctx.http (Ziel oder TLS-Ausnahme nicht erlaubt).
-        problem = KumaError(f"{service}: Verbindung vom Dashboard nicht erlaubt ({_short(str(exc))}).")
+        if isinstance(exc, TargetAddressBlocked):
+            # Gesperrte Zieladresse: Der Satz des Kerns nennt den Rat und höchstens den Rechnernamen.
+            problem = KumaError(f"{service}: {_short(str(exc))}")
+        else:
+            # z. B. PermissionDenied von ctx.http (Ziel oder TLS-Ausnahme nicht erlaubt).
+            problem = KumaError(f"{service}: Verbindung vom Dashboard nicht erlaubt ({_short(str(exc))}).")
     except TimeoutError:
         # Die Gesamtfrist (`asyncio.timeout`); die von httpx kommt unten als `httpx.TimeoutException`.
         problem = Unreachable(f"{service} antwortet nicht (Zeitüberschreitung).")

@@ -12,6 +12,7 @@ import { describeSchedule } from "../../../_shared/frontend/src/SchedulePicker";
 import { API, ago, call, count, HostFilter, proposeAndApprove, track, useForHost, usePageActions, useReloadWhenSettled, when } from "./api";
 import { deck } from "../../../_shared/frontend/src/deck";
 import { RunNotice, RunNotices, type PageNotice } from "./RunNotice";
+import { GuestUpdates } from "./GuestUpdates";
 import { ServerSetupLink } from "./ServerSetupLink";
 
 interface Pkg {
@@ -758,14 +759,14 @@ export function UpdatesTab({ canManage }: { canManage: boolean }) {
           {runs.map((r) => {
             const rs = RUN_STATUS[r.status] ?? { label: r.status, tone: "neutral" as Tone };
             return (
-              <li key={r.id} className="px-5 py-2.5 text-sm">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Badge tone={rs.tone}>{rs.label}</Badge>
-                  <span className="font-medium">{r.host_name}</span>
-                  <span className="text-white/60">{r.mode_label}</span>
-                  {r.trigger === "schedule" && <Badge>automatisch</Badge>}
-                  <span className="text-xs text-white/40">{when(r.started_at)}</span>
-                  <span className="min-w-0 flex-1 break-words text-xs text-white/55">{r.summary}</span>
+              <li key={r.id} className="px-5 py-2.5 text-sm" data-testid={`update-run-${r.id}`}>
+                <div className="flex flex-col gap-2 min-[900px]:flex-row min-[900px]:flex-wrap min-[900px]:items-center">
+                  <div><span className="mb-0.5 block text-xs text-white/40 min-[900px]:hidden">Status</span><Badge tone={rs.tone}>{rs.label}</Badge></div>
+                  <div><span className="mb-0.5 block text-xs text-white/40 min-[900px]:hidden">Server</span><span className="font-medium">{r.host_name}</span></div>
+                  <div><span className="mb-0.5 block text-xs text-white/40 min-[900px]:hidden">Aktion</span><span className="text-white/60">{r.mode_label}</span></div>
+                  {r.trigger === "schedule" && <div><span className="mb-0.5 block text-xs text-white/40 min-[900px]:hidden">Auslöser</span><Badge>automatisch</Badge></div>}
+                  <div><span className="mb-0.5 block text-xs text-white/40 min-[900px]:hidden">Zeit</span><span className="text-xs text-white/40">{when(r.started_at)}</span></div>
+                  <div className="min-w-0 min-[900px]:flex-1"><span className="mb-0.5 block text-xs text-white/40 min-[900px]:hidden">Ergebnis</span><span className="whitespace-normal break-words text-xs text-white/55">{r.summary}</span></div>
                   {r.output_tail && (
                     <button type="button" onClick={() => setOpenRun(openRun === r.id ? null : r.id)} className="text-xs text-white/50 hover:text-white">
                       {openRun === r.id ? "Ausgabe ausblenden" : "Ausgabe"}
@@ -780,6 +781,8 @@ export function UpdatesTab({ canManage }: { canManage: boolean }) {
           })}
         </ul>
       </Card>
+
+      {!onlyHost && <GuestUpdates />}
     </>
   );
 }

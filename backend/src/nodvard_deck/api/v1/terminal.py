@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field, model_validator
 from ...config import Settings, get_settings
 from ...core import gate
 from ...core.error_text import describe_connection_error, is_expected_connection_error
-from ...core.terminal_sessions import get_terminal_session_registry
+from ...core.terminal_sessions import TerminalSessionLimitError, get_terminal_session_registry
 from ...db.session import session_scope
 from ...ext.runtime import get_extension_runtime
 from ...models import Host
@@ -61,7 +61,7 @@ class TerminalSessionOut(BaseModel):
 @router.post(
     "/terminal/sessions",
     dependencies=[Depends(require_permission("hosts.execute"))],
-    responses=error_responses(401, 403, 404, 507),
+    responses=error_responses(401, 403, 404, 429, 507),
 )
 async def create_terminal_session(
     payload: TerminalSessionCreate, session: SessionDep, user: CurrentUser, login_id: CurrentSessionId, settings: SettingsDep
@@ -76,10 +76,17 @@ async def create_terminal_session(
 
     # Die Autorisierung läuft hier über die Bearer-Prüfung. Das Ticket ist einmalig und an den Nutzer gebunden,
     # der WebSocket braucht deshalb keinen zweiten Auth-Schritt und keine Tokens in der URL.
-    ticket = get_terminal_session_registry().create(
-        host_id=payload.host_id, user_id=user.id, cols=payload.cols, rows=payload.rows,
-        stamp=session_guard.credential_stamp(user), login_id=login_id, scope=payload.scope, ref=payload.ref,
-    )
+    try:
+        ticket = get_terminal_session_registry().create(
+            host_id=payload.host_id, user_id=user.id, cols=payload.cols, rows=payload.rows,
+            stamp=session_guard.credential_stamp(user), login_id=login_id, scope=payload.scope, ref=payload.ref,
+            ttl_s=settings.terminal_session_ttl_s,
+        )
+    except TerminalSessionLimitError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Zu viele Terminal-Zugänge angefordert. Bitte kurz warten und erneut versuchen.",
+        ) from exc
     return TerminalSessionOut(
         session_id=ticket.session_id, ws_url=f"/api/v1/ws/terminal/{ticket.session_id}"
     )

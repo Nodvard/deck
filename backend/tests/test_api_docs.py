@@ -46,7 +46,7 @@ def test_ohne_angabe_gilt_prod(monkeypatch: pytest.MonkeyPatch):
     assert settings.api_docs_public is False
 
 
-def test_umgebungsvariable_und_alter_name(monkeypatch: pytest.MonkeyPatch):
+def test_umgebungsvariable_ohne_alten_namen(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("NODVARD_DECK_ENV", "prod")
     monkeypatch.delenv("NODVARD_DECK_API_DOCS", raising=False)
     monkeypatch.delenv("LATTICE_API_DOCS", raising=False)
@@ -55,7 +55,7 @@ def test_umgebungsvariable_und_alter_name(monkeypatch: pytest.MonkeyPatch):
     assert Settings().api_docs_public is True
     monkeypatch.delenv("NODVARD_DECK_API_DOCS")
     monkeypatch.setenv("LATTICE_API_DOCS", "true")
-    assert Settings().api_docs_public is True
+    assert Settings().api_docs_public is False
 
 
 # --------------------------------------------------------------------------- oeffentliche Routen

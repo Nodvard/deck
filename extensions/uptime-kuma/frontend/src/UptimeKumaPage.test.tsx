@@ -13,6 +13,7 @@ const summaryOf = (monitors: Monitor[]): Summary => ({
   down: monitors.filter((m) => m.status === "down").length,
   pending: monitors.filter((m) => m.status === "pending").length,
   maintenance: monitors.filter((m) => m.status === "maintenance").length,
+  paused: monitors.filter((m) => m.status === "paused").length,
 });
 
 const MONITORS: Monitor[] = [
@@ -102,6 +103,19 @@ describe("Uptime-Kuma-Seite", () => {
     expect(await screen.findByText("alles in Ordnung")).toBeInTheDocument();
     expect(screen.getByText("In den letzten Messungen gab es keinen Ausfall.")).toBeInTheDocument();
     for (const row of screen.getAllByTestId("monitor")) expect(row.className).not.toContain("bg-");
+  });
+
+  it("zeigt pausierte Monitore getrennt von Wartungen", async () => {
+    const monitors = [monitor({ name: "Nachtlauf", status: "paused" }), monitor({ name: "Umbau", status: "maintenance" })];
+    answer = () => ok(overviewOf(connection({ monitors, summary: summaryOf(monitors), outages: [] })));
+
+    render(<UptimeKumaPage />);
+
+    expect(await screen.findByText("pausiert")).toBeInTheDocument();
+    expect(screen.getByText("Wartung")).toBeInTheDocument();
+    expect(screen.getByText("Pausiert").closest("div")).toHaveTextContent("1");
+    expect(screen.getByText("In Wartung").closest("div")).toHaveTextContent("1");
+    expect(screen.queryByText("alles in Ordnung")).not.toBeInTheDocument();
   });
 
   it.each([

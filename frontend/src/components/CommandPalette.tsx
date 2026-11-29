@@ -46,7 +46,7 @@ const SETTINGS_KEYWORDS: Record<string, string> = {
   extensions: "settings module extensions plugins",
   audit: "settings audit log verlauf",
   system: "settings sicherung datensicherung wiederherstellen zeitzone aufbewahrung",
-  about: "settings version changelog änderungsprotokoll neuigkeiten release über nodvard deck lattice",
+  about: "settings version changelog änderungsprotokoll neuigkeiten release über nodvard deck",
 };
 
 /** Alle Suchbegriffe müssen vorkommen (Reihenfolge egal) -- "prox kno" findet "Proxmox-Knoten". */

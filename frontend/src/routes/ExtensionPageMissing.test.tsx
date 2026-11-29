@@ -12,7 +12,7 @@ vi.mock("../lib/catalog", async (importOriginal) => ({
   usePages: () => ({ data: [], isLoading: false }),
 }));
 
-let extension: { id: string; name: string; state: string; last_error?: string } | null;
+let extension: { id: string; name: string; state: string; unavailable?: boolean; last_error?: string } | null;
 let enableCalls: string[];
 /** Antwort auf `POST /extensions/<id>/enable`: das Backend setzt den Zustand dabei selbst. */
 let enableResult: "enabled" | "error" | "forbidden";
@@ -106,6 +106,29 @@ describe("ExtensionPage: Seite gibt es nicht", () => {
     extension = { id: "proxmox", name: "Proxmox VE", state: "error" };
     renderAt("/ext/proxmox/nodes");
     expect((await screen.findByTestId("module-broken")).textContent).toContain("Das Modul „Proxmox VE“ läuft gerade nicht");
+  });
+
+  it("fehlendes Modul: erklärt den alten Link und verlinkt die Erweiterungseinstellungen", async () => {
+    extension = { id: "hello-world", name: "Hello World", state: "enabled", unavailable: true };
+    renderAt("/ext/hello-world/hello");
+    const note = await screen.findByTestId("module-unavailable");
+    expect(note.textContent).toContain("Das Modul „Hello World“ ist in dieser Version nicht enthalten");
+    expect(screen.getByRole("link", { name: "Einstellungen → Erweiterungen" })).toHaveAttribute("href", "/settings/extensions");
+    expect(screen.queryByText(/Seite nicht gefunden oder keine Berechtigung/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Einschalten" })).toBeNull();
+    expect(enableCalls).toEqual([]);
+  });
+
+  it("fehlendes Modul ohne Verwaltungsrecht: verweist auf einen Administrator", async () => {
+    login(["hosts.read"]);
+    extension = { id: "hello-world", name: "Hello World", state: "enabled", unavailable: true };
+    renderAt("/ext/hello-world/hello");
+    const note = await screen.findByTestId("module-unavailable");
+    expect(note.textContent).toContain("Das Modul „Hello World“ ist in dieser Version nicht enthalten");
+    expect(note.textContent).toContain("Ein Administrator kann dir weiterhelfen.");
+    expect(screen.queryByRole("link", { name: "Einstellungen → Erweiterungen" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Einschalten" })).toBeNull();
+    expect(enableCalls).toEqual([]);
   });
 
   it("unbekannte Adresse oder fehlendes Recht: der bisherige Satz, dazu ein Weg zurück", async () => {

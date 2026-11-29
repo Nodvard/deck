@@ -15,6 +15,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 from defusedxml import ElementTree as SafeET
+from nodvard_sdk.errors import TargetAddressBlocked
 
 if TYPE_CHECKING:
     from nodvard_sdk import ExtensionContext
@@ -79,6 +80,8 @@ def _quotes_the_answer(exc: BaseException) -> bool:
 def _transport_problem(method: str, path: str, url: str, exc: BaseException) -> str:
     """Satz zu einem Fehler beim Senden oder Empfangen. Bei `InvalidURL`, `ValueError` und `ProtocolError` steht der
     Text der Ausnahme nie darin, er zitiert bei einer kaputten Weiterleitung die fremde Antwort."""
+    if isinstance(exc, TargetAddressBlocked):
+        return str(exc)  # gesperrte Zieladresse: Satz des Kerns samt Rat
     if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
         # httpx-Zeitüberschreitungen haben keinen Text: ohne diesen Zweig stünde nur "PROPFIND / -> ".
         return "Nextcloud antwortet nicht (Zeitüberschreitung)."
@@ -209,9 +212,8 @@ def _parse_propfind(body: bytes, *, skip_href: str | None, strip_prefix: str) ->
         if href_el is None or href_el.text is None:
             continue
         href = href_el.text.rstrip("/")
-        # Der href kommt URL-kodiert (Leerzeichen als %20, Umlaute als %C3%A4), skip_href unkodiert: Nur für den
-        # Vergleich dekodieren, sonst erscheint ein Ordner wie "My scripts (Homelab)" in sich selbst.
-        if skip_href is not None and _unquote_path_segment(href) == skip_href.rstrip("/"):
+        decoded_href = _unquote_path_segment(href)
+        if skip_href is not None and decoded_href == skip_href.rstrip("/"):
             continue
 
         propstat = response.find(f"{_DAV}propstat")
@@ -237,10 +239,10 @@ def _parse_propfind(body: bytes, *, skip_href: str | None, strip_prefix: str) ->
         mime = mime_el.text if mime_el is not None else None
 
         name = href.rsplit("/", 1)[-1]
-        logical_path = href[len(strip_prefix):] if href.startswith(strip_prefix) else href
+        logical_path = decoded_href[len(strip_prefix):] if decoded_href.startswith(strip_prefix) else decoded_href
         entries.append(
             WebDavEntry(
-                name=_unquote_path_segment(name), path=_unquote_path_segment(logical_path) or "/",
+                name=_unquote_path_segment(name), path=logical_path or "/",
                 is_dir=is_dir, size=None if is_dir else size, modified_at=modified_at,
                 mime=None if is_dir else mime,
             )

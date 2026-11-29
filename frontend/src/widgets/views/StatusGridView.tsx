@@ -10,7 +10,9 @@ const TONE_DOT: Record<Tone, string> = {
   accent: "online",
 };
 
-export function StatusGridView({ view, data, limit = null }: { view: StatusGridViewSpec; data: unknown; limit?: number | null }) {
+export function StatusGridView({ view, data, limit = null, singleColumn = false }: {
+  view: StatusGridViewSpec; data: unknown; limit?: number | null; singleColumn?: boolean;
+}) {
   const all = Array.isArray(data) ? data : [];
   // `limit`: so viele Kacheln passen in die Karte, den Rest zählt die Karte als „+ x weitere“ (WidgetCard).
   const tiles = limit !== null ? all.slice(0, limit) : all;
@@ -22,7 +24,7 @@ export function StatusGridView({ view, data, limit = null }: { view: StatusGridV
   // Bildschirmen drei Spalten in ~130px), mind. 7.5rem pro Kachel; lange Namen brechen um. `min(7.5rem,100%)`: In der
   // schmalsten Karte wäre der Track sonst breiter als sie (waagerechter Scrollbalken).
   return (
-    <div className="grid grid-cols-[repeat(auto-fill,minmax(min(7.5rem,100%),1fr))] gap-2">
+    <div className={`grid gap-2 ${singleColumn ? "grid-cols-1" : "grid-cols-[repeat(auto-fill,minmax(min(7.5rem,100%),1fr))]"}`}>
       {tiles.map((tile, idx) => {
         const tone = renderTone(view.tile_tone, tile);
         const link = view.tile_link ? dataLink(renderTemplate(view.tile_link, tile)) : undefined;

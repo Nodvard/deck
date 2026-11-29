@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from docker_stack_fakes import EXT_DIR, HASHES, FakeExec, FakeSettings, docker_on, result, row  # noqa: F401 - Fixtures
+from docker_stack_fakes import EXT_DIR, HASHES, FakeExec, FakeSettings, docker_on as docker_on, result, row
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -854,22 +854,49 @@ async def test_a_backup_of_a_shared_volume_is_refused_before_approval(client, do
 
 
 @pytest.mark.asyncio
-async def test_update_through_the_gate(client, docker_on, monkeypatch):
+@pytest.mark.parametrize(
+    ("image", "service", "risk"),
+    [("busybox:1.37", "web", "medium"), ("postgres:16", "web", "high"),
+     ("redis:7", "web", "high"), ("redis:7", "worker", "high")],
+)
+async def test_update_through_the_gate(client, docker_on, db_session, monkeypatch, image, service, risk):
+    from sqlalchemy import select
+
+    from nodvard_deck.models import AuditEntry
+
     docker = await _adopted(client, docker_on, monkeypatch)
+    docker.containers[service][1] = image
+    if service == "web" and image == "redis:7":
+        docker.containers["worker"][1] = "busybox:1.37"
+    docker.images[image] = OLD
+    docker.remote[image] = NEW
+    _statuses(monkeypatch, {docker.containers[service][0]: "update"})
     plan = await client.get(_url(docker_on), headers=docker_on.owner)
-    assert plan.status_code == 200 and plan.json()["updates"] == ["web"]
-    stale = await client.post(_url(docker_on), json={"services": ["worker"]}, headers=docker_on.owner)
+    assert plan.status_code == 200 and plan.json()["updates"] == [service]
+    assert plan.json()["risk"] == risk and plan.json()["data_store"] is (risk == "high")
+    body = {"services": [service]}
+    assert (await client.get(_url(docker_on), headers=docker_on.viewer)).status_code == 403
+    assert (await client.post(_url(docker_on), json=body, headers=docker_on.viewer)).status_code == 403
+    stale = await client.post(_url(docker_on), json={"services": ["fehlt"]}, headers=docker_on.owner)
     assert stale.status_code == 409 and "bitte neu laden" in stale.json()["detail"]
-    proposed = await client.post(_url(docker_on), json={"services": ["web"]}, headers=docker_on.owner)
+    proposed = await client.post(_url(docker_on), json=body, headers=docker_on.owner)
     assert proposed.status_code == 202, proposed.text
-    assert (proposed.json()["status"], proposed.json()["risk"]) == ("proposed", "medium")
+    assert (proposed.json()["status"], proposed.json()["risk"]) == ("proposed", risk)
     assert docker.changing() == [], "vor der Freigabe läuft nichts"
     action = await client.get(f"/api/v1/actions/{proposed.json()['action_id']}", headers=docker_on.owner)
-    assert "Stack „shop“ aktualisieren: web. Die alten Images bleiben als Sicherung." in action.text
+    assert action.json()["risk"] == risk
+    assert f"Stack „shop“ aktualisieren: {service}. Die alten Images bleiben als Sicherung." in action.text
     approved = await client.post(f"/api/v1/actions/{proposed.json()['action_id']}/approve", headers=docker_on.owner)
     assert approved.json()["status"] == "succeeded", approved.json()
+    assert approved.json()["risk"] == risk
     assert any("pull" in c for c in docker.calls)
-    rollback = await client.post(_url(docker_on, "rollback"), json={"services": ["web"]}, headers=docker_on.owner)
+    assert docker.containers[service][2] == NEW
+    audit = (await db_session.scalars(select(AuditEntry).where(
+        AuditEntry.action == "action.executed", AuditEntry.target_id == proposed.json()["action_id"],
+    ))).one()
+    assert audit.outcome == "success" and audit.detail["action_type"] == "docker.stack_update"
+    assert audit.reason == action.json()["reason"]
+    rollback = await client.post(_url(docker_on, "rollback"), json=body, headers=docker_on.owner)
     assert rollback.status_code == 202 and rollback.json()["risk"] == "high"
 
 

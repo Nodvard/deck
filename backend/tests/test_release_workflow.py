@@ -142,6 +142,21 @@ def test_the_upgrade_step_uses_apt_refresh():
     assert "${APT_REFRESH}" in code or "$APT_REFRESH" in code
 
 
+def test_runtime_pins_current_base_and_upgrades_kerberos_after_ocr_install():
+    text = (ROOT / "deploy" / "Dockerfile").read_text(encoding="utf-8")
+    runtime = text[text.index("AS runtime"):]
+    assert text.count("python:3.12-slim@sha256:") == 1
+    assert runtime.index("tesseract-ocr tesseract-ocr-deu") < runtime.index("apt-get install --only-upgrade")
+    start = runtime.index("apt-get install --only-upgrade")
+    upgrade = runtime[start:runtime.index("rm -rf /var/lib/apt/lists", start)]
+    assert set(upgrade.split()) >= {
+        "libgssapi-krb5-2",
+        "libk5crypto3",
+        "libkrb5-3",
+        "libkrb5support0",
+    }
+
+
 def test_dockerfile_writes_the_build_args_into_a_file_not_the_environment():
     """Herkunft und Version stehen in einer Datei im Image (`nodvard_deck.image_info`), nicht in einer ENV: Die
     ENV eines Images wandert in die Einstellungen jedes Containers und kaeme beim Neuanlegen mit neuem Image mit."""
@@ -1074,6 +1089,7 @@ def test_dock_image_is_the_dashboard_dockerfile_with_only_the_docker_module():
         "IMAGE": "${{ env.DOCK_IMAGE_NAME }}",
         "EDITION": "dock",
         "NODVARD_DECK_EXTENSIONS": "docker",
+        "APT_REFRESH": "${{ github.run_id }}",
     }
     ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
     assert "--build-arg NODVARD_DECK_EXTENSIONS=docker --build-arg EDITION=dock -t ghcr.io/nodvard/dock:latest" in ci

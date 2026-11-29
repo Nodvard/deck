@@ -462,10 +462,7 @@ async def test_file_source_search_is_case_insensitive_and_matches_substrings(
 async def test_file_source_search_finds_a_word_that_exists_only_in_file_content(
     local_ssh_server, db_session, tmp_path, settings_bound
 ):
-    """Dasselbe Muster wie
-    nextclouds Pendant: search() las bisher NUR Dateinamen. "quetzalcoatl" steht
-    ausschliesslich im Inhalt von journal.log -- ein Treffer beweist, dass jetzt
-    tatsaechlich Inhalte ueber dieselbe offene SFTP-Sitzung gelesen werden."""
+    """Die Suche findet Text im Dateiinhalt über dieselbe offene SFTP-Sitzung."""
     host, sftp_root = await _make_host_with_credential(db_session, settings_bound, local_ssh_server)
     _runtime, _ctx, extension = await _setup_terminal_extension(
         tmp_path, settings_bound, ["hosts.read", "hosts.execute"]
@@ -474,12 +471,47 @@ async def test_file_source_search_finds_a_word_that_exists_only_in_file_content(
 
     (sftp_root / "photos").mkdir()
     (sftp_root / "photos" / "journal.log").write_bytes("Sah heute eine quetzalcoatl-Statue.".encode())
-    # Dasselbe Wort auch im Inhalt einer BINAEREN Datei (Endung nicht in der
-    # Text-Allowlist) -- darf NICHT gefunden werden.
+    # Das Wort in einer binären Datei darf nicht gefunden werden.
     (sftp_root / "photos" / "receipt.pdf").write_bytes(b"pdfbytes quetzalcoatl")
 
     hits = [entry async for entry in source.search("quetzalcoatl", root=PurePosixPath("."))]
     assert [h.path for h in hits] == ["photos/journal.log"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["README", ".bashrc", ".env"])
+async def test_file_source_search_reads_an_extensionless_text_file(
+    local_ssh_server, db_session, tmp_path, settings_bound, name
+):
+    host, sftp_root = await _make_host_with_credential(db_session, settings_bound, local_ssh_server)
+    _runtime, _ctx, extension = await _setup_terminal_extension(
+        tmp_path, settings_bound, ["hosts.read", "hosts.execute"]
+    )
+    source = _authorized_source(extension.file_source_for(host.id))
+    (sftp_root / name).write_text("Hier steht Schnabeltier.", encoding="utf-8")
+
+    hits = [entry async for entry in source.search("schnabeltier", root=PurePosixPath("."))]
+
+    assert [entry.path for entry in hits] == [name]
+
+
+@pytest.mark.asyncio
+async def test_file_source_search_skips_extensionless_binary_content(
+    local_ssh_server, db_session, tmp_path, settings_bound
+):
+    host, sftp_root = await _make_host_with_credential(db_session, settings_bound, local_ssh_server)
+    _runtime, _ctx, extension = await _setup_terminal_extension(
+        tmp_path, settings_bound, ["hosts.read", "hosts.execute"]
+    )
+    source = _authorized_source(extension.file_source_for(host.id))
+    (sftp_root / "README").write_bytes(b"quetzalcoatl steht hier")
+    (sftp_root / "programm").write_bytes(b"\x00quetzalcoatl")
+
+    hits = [entry async for entry in source.search("quetzalcoatl", root=PurePosixPath("."))]
+
+    assert [entry.name for entry in hits] == ["README"]
+    named = [entry async for entry in source.search("programm", root=PurePosixPath("."))]
+    assert [entry.name for entry in named] == ["programm"]
 
 
 @pytest.mark.asyncio

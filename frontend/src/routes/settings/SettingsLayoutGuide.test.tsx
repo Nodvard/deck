@@ -46,4 +46,9 @@ describe("Einstellungen: Eintrag „Anleitung“", () => {
     expect(nav.getByRole("link", { name: /Mein Konto/ })).toHaveAttribute("href", "/settings/account");
     expect(nav.getByRole("link", { name: /Anleitung/ }).getAttribute("href")).not.toContain("/settings/");
   });
+
+  it("lässt die Bereichsleiste auf schmalen Bildschirmen waagerecht scrollen", () => {
+    const list = renderNav().getByRole("list");
+    expect(list).toHaveClass("overflow-x-auto", "pb-1", "lg:flex-col");
+  });
 });

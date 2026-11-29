@@ -140,6 +140,40 @@ class UpdateRunRecord(Base):
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
     # Name des entkoppelten Laufs auf dem Server (`detached.py`); gesetzt heißt: nach einem Neustart wieder aufnehmen.
     remote_id: Mapped[str | None] = mapped_column(String(64))
+    # Bis dahin fragt die Update-Zentrale nach ihrer Wartezeit noch nach; der Fehler an der Zeile ist so lange vorläufig.
+    late_until: Mapped[datetime | None] = mapped_column(UTCDateTime)
+
+
+class GuestRunRecord(Base):
+    """Ein Update-Lauf eines Proxmox-Gasts mit Snapshot vorher."""
+
+    __tablename__ = "ext_shield_guest_runs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    batch_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    host_id: Mapped[str] = mapped_column(String(64), index=True)
+    host_name: Mapped[str] = mapped_column(String(255))
+    connection: Mapped[str] = mapped_column(String(255))
+    node: Mapped[str] = mapped_column(String(255))
+    # lxc | qemu
+    kind: Mapped[str] = mapped_column(String(8))
+    vmid: Mapped[str] = mapped_column(String(16))
+    # ssh | pct | agent
+    way: Mapped[str] = mapped_column(String(8))
+    was_running: Mapped[bool] = mapped_column(Boolean(), default=True)
+    # Gesetzt, solange Deck den Snapshot dieses Laufs bei Proxmox erwartet.
+    snapshot: Mapped[str | None] = mapped_column(String(40))
+    # queued | snapshotting | starting | updating | checking | stopping | ok | error | rolled_back
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    upgraded: Mapped[int] = mapped_column(Integer(), default=0)
+    summary: Mapped[str | None] = mapped_column(Text())
+    output_tail: Mapped[str | None] = mapped_column(Text())
+    # Zeile des Einspiel-Laufs in `ext_nexus_soc_update_runs`, wenn Deck den Gast direkt aktualisiert.
+    update_run_id: Mapped[str | None] = mapped_column(String(64))
+    proposed_by: Mapped[str | None] = mapped_column(String(128))
+    approved_by: Mapped[str | None] = mapped_column(String(128))
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime, index=True)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
 
 
 class BaselineRecord(Base):

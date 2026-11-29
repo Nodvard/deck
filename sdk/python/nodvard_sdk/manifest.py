@@ -12,6 +12,9 @@ from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import ValidationError
+
+from .errors import NodvardError
 
 ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,63}$")
 
@@ -340,4 +343,28 @@ def load_manifest(path: Path) -> ExtensionManifest:
         if schema_path.exists():
             ext["settings_schema"] = json.loads(schema_path.read_text(encoding="utf-8"))
 
-    return ExtensionManifest.model_validate(ext)
+    try:
+        return ExtensionManifest.model_validate(ext)
+    except ValidationError:
+        ext_id = ext.get("id")
+        permissions = ext.get("permissions")
+        if (
+            isinstance(ext_id, str)
+            and ID_RE.fullmatch(ext_id)
+            and ext_id not in RESERVED_EXTENSION_IDS
+            and isinstance(permissions, list)
+        ):
+            unknown = next(
+                (
+                    permission
+                    for permission in permissions
+                    if isinstance(permission, str) and permission.split(":", 1)[0] not in KNOWN_PERMISSIONS
+                ),
+                None,
+            )
+            if unknown is not None:
+                raise NodvardError(
+                    f"Erweiterung '{ext_id}': Manifestfeld 'permissions' enthält die unbekannte Fähigkeit "
+                    f"'{unknown}'."
+                ) from None
+        raise

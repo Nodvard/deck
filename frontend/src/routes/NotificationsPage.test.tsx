@@ -20,14 +20,28 @@ let failDelete: { status: number; detail: string } | null;
 
 let rows: { id: string; ts: string; severity: string; title: string; body: string; source_ext_id: string | null; correlation_id: null; read_at: string | null; payload?: Record<string, unknown> }[];
 
+const pageTimestamp = (i: number) => new Date(Date.UTC(2026, 8, 24, 12) - i * 1000).toISOString();
+
 function mockFetch(calls: { url: string; method: string; body?: unknown }[]) {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input.toString();
     const method = init?.method ?? "GET";
     calls.push({ url, method, body: init?.body ? JSON.parse(init.body as string) : undefined });
     if (url.includes("/api/v1/notifications?") && method === "GET") {
-      const unreadOnly = url.includes("unread=true");
-      return new Response(JSON.stringify(rows.filter((r) => !unreadOnly || !r.read_at)));
+      const params = new URL(url, "http://localhost").searchParams;
+      const filtered = rows.filter((r) => params.get("unread") !== "true" || !r.read_at)
+        .sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts) || b.id.localeCompare(a.id));
+      const beforeTs = params.get("before_ts");
+      const beforeId = params.get("before_id");
+      const remaining = beforeTs && beforeId ? filtered.filter((r) =>
+        Date.parse(r.ts) < Date.parse(beforeTs) || (Date.parse(r.ts) === Date.parse(beforeTs) && r.id < beforeId),
+      ) : filtered;
+      const offset = Number(params.get("offset") ?? 0);
+      const page = remaining.slice(offset, offset + Number(params.get("limit") ?? 100));
+      return Response.json(page, { headers: {
+        "X-Total-Count": String(filtered.length),
+        "X-Has-More": String(offset + page.length < remaining.length),
+      } });
     }
     if (url.endsWith("/api/v1/notifications/read") && method === "POST") {
       const ids = (JSON.parse(init!.body as string) as { ids: string[] }).ids;
@@ -100,6 +114,180 @@ beforeEach(() => {
 });
 
 describe("NotificationsPage", () => {
+  it.each([false, true])("aktualisiert die Gesamtzahl nach fremdem Löschen der ungeladenen Meldung (Nur ungelesene: %s)", async (onlyUnread) => {
+    rows = Array.from({ length: 201 }, (_, i) => ({
+      ...rows[0], id: `u${i}`, ts: pageTimestamp(i),
+      title: `Meldung ${i}`, body: "", source_ext_id: null,
+    }));
+    const calls: { url: string; method: string; body?: unknown }[] = [];
+    vi.stubGlobal("fetch", mockFetch(calls));
+    renderPage();
+    if (onlyUnread) fireEvent.click(screen.getByRole("checkbox", { name: "Nur ungelesene" }));
+    await screen.findByText("200 von 201 Meldungen geladen. Weitere Meldungen sind vorhanden.");
+    expect(screen.queryByTestId("notification-u200")).toBeNull();
+    rows = rows.filter((r) => r.id !== "u200");
+
+    fireEvent.click(screen.getByRole("button", { name: "Weitere Meldungen laden" }));
+
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Weitere Meldungen laden" })).toBeNull());
+    expect(screen.getByRole("status")).toHaveTextContent(/^200 von 200 Meldungen geladen\.$/);
+    expect(screen.getAllByTestId(/^notification-/)).toHaveLength(200);
+    const listCalls = calls.filter(({ url }) => url.includes("/notifications?"));
+    expect(listCalls.filter(({ url }) => url.includes("before_id="))).toHaveLength(0);
+    expect(new URL(listCalls.at(-1)!.url, "http://localhost").searchParams.has("before_id")).toBe(false);
+  });
+
+  it.each([
+    { change: "read", onlyUnread: true }, { change: "delete", onlyUnread: true },
+    { change: "read", onlyUnread: false }, { change: "delete", onlyUnread: false },
+  ])("gleicht fremdes $change auf der ersten Seite ab (Nur ungelesene: $onlyUnread)", async ({ change, onlyUnread }) => {
+    rows = Array.from({ length: 201 }, (_, i) => ({
+      ...rows[0], id: `u${i}`, ts: pageTimestamp(i),
+      title: `Meldung ${i}`, body: "", source_ext_id: null,
+    }));
+    const calls: { url: string; method: string; body?: unknown }[] = [];
+    vi.stubGlobal("fetch", mockFetch(calls));
+    renderPage();
+    if (onlyUnread) fireEvent.click(screen.getByRole("checkbox", { name: "Nur ungelesene" }));
+    await screen.findByText("200 von 201 Meldungen geladen. Weitere Meldungen sind vorhanden.");
+    if (change === "read") rows[0] = { ...rows[0], read_at: "2026-09-24T13:00:00Z" };
+    else rows = rows.slice(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Weitere Meldungen laden" }));
+    expect(await screen.findByTestId("notification-u200")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Weitere Meldungen laden" })).toBeNull();
+    const removed = onlyUnread || change === "delete";
+    if (removed) expect(screen.queryByTestId("notification-u0")).toBeNull();
+    else expect(screen.getByTestId("notification-u0")).not.toHaveAttribute("data-unread");
+    const count = removed ? 200 : 201;
+    expect(screen.getAllByTestId(/^notification-/)).toHaveLength(count);
+    expect(screen.getByRole("status").textContent).toBe(`${count} von ${count} Meldungen geladen.`);
+  });
+
+  it("gleicht vor der dritten Seite Änderungen auf beiden geladenen Seiten ab", async () => {
+    rows = Array.from({ length: 601 }, (_, i) => ({
+      ...rows[0], id: `u${i}`, ts: pageTimestamp(i), title: `Meldung ${i}`, body: "", source_ext_id: null,
+    }));
+    vi.stubGlobal("fetch", mockFetch([]));
+    renderPage();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Nur ungelesene" }));
+    await screen.findByText("200 von 601 Meldungen geladen. Weitere Meldungen sind vorhanden.");
+    fireEvent.click(screen.getByRole("button", { name: "Weitere Meldungen laden" }));
+    await screen.findByTestId("notification-u399");
+    rows = rows.filter((r) => r.id !== "u0").map((r) => r.id === "u250" ? { ...r, read_at: "2026-09-24T13:00:00Z" } : r);
+
+    fireEvent.click(screen.getByRole("button", { name: "Weitere Meldungen laden" }));
+
+    await screen.findByTestId("notification-u600");
+    expect(screen.queryByTestId("notification-u0")).toBeNull();
+    expect(screen.queryByTestId("notification-u250")).toBeNull();
+    expect(screen.getAllByTestId(/^notification-/)).toHaveLength(599);
+    expect(screen.getByRole("status")).toHaveTextContent(/^599 von 599 Meldungen geladen\.$/);
+    expect(screen.queryByRole("button", { name: "Weitere Meldungen laden" })).toBeNull();
+  }, 15_000);
+
+  it("zeigt bei 201 ungelesenen Meldungen die Gesamtzahl und lädt die letzte nach", async () => {
+    const unread = Array.from({ length: 201 }, (_, i) => ({ ...rows[0], id: `u${i}`, ts: pageTimestamp(i), title: `Ungelesene ${i}` }));
+    rows = [...Array.from({ length: 230 }, (_, i) => ({ ...rows[2], id: `r${i}` })), ...unread];
+    const calls: { url: string; method: string; body?: unknown }[] = [];
+    vi.stubGlobal("fetch", mockFetch(calls));
+    renderPage();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Nur ungelesene" }));
+    expect(await screen.findByText("200 von 201 Meldungen geladen. Weitere Meldungen sind vorhanden.")).toBeInTheDocument();
+    expect(screen.getAllByTestId(/^notification-/)).toHaveLength(200);
+    expect(screen.queryByTestId("notification-u200")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Weitere Meldungen laden" }));
+    expect(await screen.findByTestId("notification-u200")).toBeInTheDocument();
+    expect(screen.getAllByTestId(/^notification-/)).toHaveLength(201);
+    expect(screen.getByText("201 von 201 Meldungen geladen.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Weitere Meldungen laden" })).toBeNull();
+    expect(calls.some(({ url }) => {
+      const params = new URL(url, "http://localhost").searchParams;
+      return params.get("unread") === "true" && params.get("before_id") === "u199"
+        && params.get("before_ts") === pageTimestamp(199) && !params.has("offset");
+    })).toBe(true);
+  });
+
+  it("lädt drei Seiten und aktualisiert nach dem Löschen auch die nachgeladenen Meldungen", async () => {
+    rows = Array.from({ length: 401 }, (_, i) => ({ ...rows[0], id: `u${i}`, ts: pageTimestamp(i), title: `Meldung ${i}`, body: "", source_ext_id: null }));
+    vi.stubGlobal("fetch", mockFetch([]));
+    renderPage();
+    await screen.findByTestId("notification-u199");
+    fireEvent.click(screen.getByRole("button", { name: "Weitere Meldungen laden" }));
+    await screen.findByTestId("notification-u399");
+    fireEvent.click(screen.getByRole("button", { name: "Weitere Meldungen laden" }));
+    const last = await screen.findByTestId("notification-u400");
+    expect(screen.getAllByTestId(/^notification-/)).toHaveLength(401);
+    fireEvent.click(within(last).getByRole("button", { name: /löschen/ }));
+    await waitFor(() => expect(screen.queryByTestId("notification-u400")).toBeNull());
+    expect(screen.getAllByTestId(/^notification-/)).toHaveLength(400);
+    expect(screen.getByText("400 von 400 Meldungen geladen.")).toBeInTheDocument();
+  }, 15_000);
+
+  it("behält bei einem Nachladefehler die erste Seite und wiederholt den fehlgeschlagenen Cursor", async () => {
+    rows = Array.from({ length: 201 }, (_, i) => ({ ...rows[0], id: `u${i}`, ts: pageTimestamp(i) }));
+    const calls: { url: string; method: string; body?: unknown }[] = [];
+    const fetch = mockFetch(calls);
+    let fail = true;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (fail && String(input).includes("before_id=u199")) return Response.json({ detail: "Datenbank gesperrt" }, { status: 500 });
+      return fetch(input, init);
+    }));
+    renderPage();
+    await screen.findByTestId("notification-u199");
+    fireEvent.click(screen.getByRole("button", { name: "Weitere Meldungen laden" }));
+    const error = await screen.findByTestId("load-error");
+    expect(screen.getAllByTestId(/^notification-/)).toHaveLength(200);
+    fail = false;
+    fireEvent.click(within(error).getByRole("button", { name: "Erneut versuchen" }));
+    expect(await screen.findByTestId("notification-u200")).toBeInTheDocument();
+    expect(screen.getAllByTestId(/^notification-/)).toHaveLength(201);
+    expect(screen.queryByTestId("load-error")).toBeNull();
+  });
+
+  it("lädt bei fehlgeschlagenem Abgleich keine weitere Seite und lässt den Abgleich wiederholen", async () => {
+    rows = Array.from({ length: 201 }, (_, i) => ({ ...rows[0], id: `u${i}`, ts: pageTimestamp(i), body: "", source_ext_id: null }));
+    const calls: { url: string; method: string; body?: unknown }[] = [];
+    const fetch = mockFetch(calls);
+    let fail = false;
+    let cursorCalls = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("before_id=")) cursorCalls++;
+      if (fail && String(input).includes("/notifications?")) return Response.json({ detail: "Datenbank gesperrt" }, { status: 500 });
+      return fetch(input, init);
+    }));
+    renderPage();
+    await screen.findByTestId("notification-u199");
+    fail = true;
+
+    fireEvent.click(screen.getByRole("button", { name: "Weitere Meldungen laden" }));
+
+    const error = await screen.findByTestId("load-error");
+    expect(screen.getAllByTestId(/^notification-/)).toHaveLength(200);
+    expect(cursorCalls).toBe(0);
+    fail = false;
+    rows = rows.slice(1);
+    fireEvent.click(within(error).getByRole("button", { name: "Erneut versuchen" }));
+    await screen.findByTestId("notification-u200");
+    expect(screen.queryByTestId("notification-u0")).toBeNull();
+    expect(screen.queryByTestId("load-error")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent(/^200 von 200 Meldungen geladen\.$/);
+  });
+
+  it("zeigt bei positivem Zähler und leerer Liste keinen Leerzustand", async () => {
+    const fetch = mockFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/notifications?") && url.includes("unread=true")) return Response.json([]);
+      if (url.endsWith("/notifications/unread-count")) return Response.json({ unread: 4 });
+      return fetch(input, init);
+    }));
+    renderPage();
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Nur ungelesene" }));
+    expect(await screen.findByText(/4 ungelesene Meldungen sind gemeldet/)).toHaveAttribute("role", "status");
+    expect(screen.queryByText("Keine ungelesenen Meldungen.")).toBeNull();
+  });
+
   it("zeigt ohne Schreibrecht keine Knöpfe zum Als-gelesen-Markieren", async () => {
     useAuthStore.setState({
       accessToken: "tok", status: "authenticated", mfaToken: null,
@@ -310,9 +498,9 @@ describe("NotificationsPage", () => {
     expect(confirmDialog.mock.calls[0][0]).toBe("3 gelesene Meldungen löschen? Das lässt sich nicht rückgängig machen.");
   });
 
-  it("sagt bei einer vollen Liste (200 Meldungen), dass es noch mehr gelesene geben kann", async () => {
-    rows = Array.from({ length: 200 }, (_, i) => ({
-      id: `m${i}`, ts: "2026-09-24T10:00:00Z", severity: "info", title: `Meldung ${i}`, body: "", source_ext_id: null,
+  it("sagt bei weiteren Seiten, dass es noch mehr gelesene Meldungen gibt", async () => {
+    rows = Array.from({ length: 201 }, (_, i) => ({
+      id: `m${i}`, ts: pageTimestamp(i), severity: "info", title: `Meldung ${i}`, body: "", source_ext_id: null,
       correlation_id: null, read_at: "2026-09-24T11:00:00Z",
     }));
     vi.stubGlobal("fetch", mockFetch([]));
@@ -323,6 +511,17 @@ describe("NotificationsPage", () => {
 
     await waitFor(() => expect(confirmDialog).toHaveBeenCalledTimes(1));
     expect(confirmDialog.mock.calls[0][0]).toBe(deleteReadQuestion(200, false));
+  });
+
+  it("kennt dank der Header auch bei genau 200 Meldungen die vollständige Liste", async () => {
+    rows = Array.from({ length: 200 }, (_, i) => ({ ...rows[2], id: `r${i}`, ts: pageTimestamp(i), title: `Gelesene ${i}` }));
+    vi.stubGlobal("fetch", mockFetch([]));
+    renderPage();
+    await screen.findByTestId("notification-r199");
+    expect(screen.queryByRole("button", { name: "Weitere Meldungen laden" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Alle gelesenen löschen" }));
+    await waitFor(() => expect(confirmDialog).toHaveBeenCalledTimes(1));
+    expect(confirmDialog.mock.calls[0][0]).toBe(deleteReadQuestion(200, true));
   });
 
   it("löscht nichts, wenn die Rückfrage abgelehnt wird", async () => {

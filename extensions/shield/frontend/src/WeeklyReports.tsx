@@ -17,10 +17,12 @@ interface ReportSummary {
 }
 
 interface ReportFinding { id: string; path: string; signature: string; status: string }
+interface ReportSshFinding { key: string; value: string; severity: string; text: string; advice: string }
+interface ReportEvent { id: string; kind: string; severity: string; title: string; acknowledged: boolean; created_at: number }
 interface ReportHost {
   host_id: string;
   host_name: string;
-  updates: { open: number; security: number | null; checked_at: number; error: string | null } | null;
+  updates: { open: number; security: number | null; checked_at: number; error: string | null; reboot_required?: boolean | null } | null;
   scan: { status: string; infected: number; files_scanned: number | null; started_at: number; finished_at: number | null } | null;
   fail2ban: { status: string; banned: number | null; checked_at: number; error: string | null } | null;
   lynis: { hardening_index: number; created_at: number } | null;
@@ -28,6 +30,8 @@ interface ReportHost {
   certificates: null;
   certificates_checked_at?: number | null;
   expiring_certificates?: { hostname: string; port: number; expires_at: number; days_remaining: number }[] | null;
+  ssh?: { findings: ReportSshFinding[] | null; checked_at: number; error: string | null } | null;
+  events?: ReportEvent[] | null;
 }
 interface Report extends ReportSummary { hosts: ReportHost[]; certificates_note: string }
 
@@ -36,6 +40,7 @@ const date = (ts: number) => new Date(ts * 1000).toLocaleDateString("de-DE");
 const SCANS: Record<string, string> = { clean: "Sauber", infected: "Bedrohung gefunden", error: "Fehlgeschlagen", running: "Läuft" };
 const FINDINGS: Record<string, string> = { detected: "Offen", quarantined: "In Quarantäne", restored: "Wiederhergestellt", deleted: "Gelöscht", ignored: "Ignoriert" };
 const FAIL2BAN: Record<string, string> = { running: "Läuft", stopped: "Gestoppt", none: "Nicht installiert", noaccess: "Nicht lesbar" };
+const SEVERITIES: Record<string, string> = { info: "Hinweis", warning: "Warnung", critical: "Kritisch" };
 
 function Findings({ title, rows }: { title: string; rows: ReportFinding[] }) {
   return (
@@ -58,6 +63,7 @@ function HostReport({ host: h }: { host: ReportHost }) {
           <div>
             <dt>Updates</dt>
             <dd>{h.updates ? `${h.updates.open} offen, ${h.updates.security === null ? "Sicherheitsupdates unbekannt" : `davon ${h.updates.security} Sicherheitsupdate${h.updates.security === 1 ? "" : "s"}`}` : "Keine gespeicherten Update-Daten"}</dd>
+            <dd>{h.updates?.reboot_required == null ? "Neustartbedarf unbekannt" : h.updates.reboot_required ? "Neustart nötig" : "Kein Neustart nötig"}</dd>
             {h.updates && <dd className="text-xs text-white/50">Stand: {when(h.updates.checked_at)}</dd>}
             {h.updates?.error && <dd className="text-xs text-amber-300">{h.updates.error}</dd>}
           </div>
@@ -78,6 +84,19 @@ function HostReport({ host: h }: { host: ReportHost }) {
             {h.lynis && <dd className="text-xs text-white/50">Stand: {when(h.lynis.created_at)}</dd>}
           </div>
           <div>
+            <dt>SSH-Prüfung</dt>
+            <dd>{!h.ssh ? "Keine gespeicherten SSH-Prüfdaten" : h.ssh.findings === null ? "SSH-Zustand unbekannt" : h.ssh.findings.length === 0 ? "Keine SSH-Auffälligkeiten im gespeicherten Stand" : `${h.ssh.findings.length} SSH-Auffälligkeiten`}</dd>
+            {h.ssh && <dd className="text-xs text-white/50">Stand: {when(h.ssh.checked_at)}</dd>}
+            {h.ssh?.error && <dd className="text-xs text-amber-300">{h.ssh.error}</dd>}
+            {h.ssh?.findings?.map((f) => (
+              <dd key={f.key} className="text-xs">
+                <p>{f.text}</p>
+                <p className="text-white/50">{SEVERITIES[f.severity] ?? f.severity} · {f.key}: {f.value}</p>
+                <p className="text-white/50">{f.advice}</p>
+              </dd>
+            ))}
+          </div>
+          <div>
             <dt>Bald ablaufende Zertifikate</dt>
             {(h.expiring_certificates ?? null) === null && <dd>Keine gespeicherten Zertifikatsdaten</dd>}
             {h.expiring_certificates?.length === 0 && <dd>Keine in den nächsten 30 Tagen</dd>}
@@ -93,6 +112,16 @@ function HostReport({ host: h }: { host: ReportHost }) {
         <div className="mt-5 grid gap-4 border-t border-white/[0.06] pt-4 sm:grid-cols-2">
           <Findings title="Neue Funde" rows={h.findings.new} />
           <Findings title="Erledigte Funde" rows={h.findings.resolved} />
+        </div>
+        <div className="mt-5 border-t border-white/[0.06] pt-4">
+          <h4 className="text-sm font-medium">Sicherheitsereignisse{h.events && ` (${h.events.length})`}</h4>
+          {h.events == null ? <p className="mt-1 text-xs text-white/50">Ereignisse wurden in diesem Bericht nicht erfasst.</p> : h.events.length === 0 ? (
+            <p className="mt-1 text-xs text-white/50">Keine gespeicherten Ereignisse in diesem Zeitraum</p>
+          ) : (
+            <ul className="mt-2 space-y-2 text-xs">
+              {h.events.map((e) => <li key={e.id}><p className="break-words">{e.title}</p><p className="text-white/50">{SEVERITIES[e.severity] ?? e.severity} · {e.acknowledged ? "Bestätigt" : "Offen"} · {when(e.created_at)}</p></li>)}
+            </ul>
+          )}
         </div>
       </Card>
     </div>

@@ -89,7 +89,7 @@ async def test_trigger_now_records_failure_without_crashing(service, db_session)
     run = await jobs_service.get_run(db_session, run_id)
     assert run.status == "failed"
     assert run.exit_code == 1
-    assert "kaputt" in run.error
+    assert "RuntimeError" in run.error and "kaputt" not in run.error
 
 
 @pytest.mark.asyncio
@@ -162,6 +162,47 @@ async def test_publishes_ws_events_for_job_and_run_channels(service, db_session)
     assert "succeeded" in statuses
 
     ws_hub_module._hub = None
+
+
+@pytest.mark.asyncio
+async def test_unexpected_error_text_stays_out_of_the_run_channel(service, db_session, caplog):
+    hub = WsHub()
+    sent: list[dict] = []
+
+    class _Sock:
+        async def send_json(self, data):
+            sent.append(data)
+
+    conn = hub.connect(_Sock(), user_id="u1", permissions=["jobs.read"])
+    import nodvard_deck.core.ws_hub as ws_hub_module
+
+    ws_hub_module._hub = hub
+    original = jobs_service.create_run
+
+    async def _subscribe_early(*args, **kwargs):
+        run = await original(*args, **kwargs)
+        hub.subscribe(conn, f"runs.{run.id}")
+        return run
+
+    job = await _make_job(db_session)
+
+    async def handler(**kwargs):
+        raise RuntimeError("dummy-wert-aus-dem-lauf")
+
+    logging.getLogger("nodvard_deck").disabled = False
+    logging.getLogger("nodvard_deck.core.scheduler").disabled = False
+    try:
+        jobs_service.create_run = _subscribe_early
+        with caplog.at_level(logging.ERROR, logger="nodvard_deck.core.scheduler"):
+            await service.trigger_now(job, handler)
+    finally:
+        jobs_service.create_run = original
+        ws_hub_module._hub = None
+
+    errors = [m["payload"].get("error") for m in sent if m["payload"].get("status") == "failed"]
+    assert errors and "RuntimeError" in errors[0] and "dummy-wert-aus-dem-lauf" not in errors[0]
+    assert any("dummy-wert-aus-dem-lauf" in r.getMessage() or (r.exc_info and "dummy-wert-aus-dem-lauf" in str(r.exc_info[1]))
+               for r in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -569,7 +610,7 @@ async def test_a_slow_start_without_shutdown_runs_as_before(service, db_session,
 
     run = await jobs_service.get_run(db_session, run_id)
     assert (run.status, run.exit_code, run.error) == ("succeeded", 0, None)
-    assert "Ergebnis: 'fertig'" in Path(run.output_ref).read_text(encoding="utf-8")
+    assert "Ergebnis: str" in Path(run.output_ref).read_text(encoding="utf-8")
     assert statuses == ["running", "succeeded"]
 
 

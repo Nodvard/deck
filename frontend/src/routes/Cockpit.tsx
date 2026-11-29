@@ -310,9 +310,10 @@ function MachineRow({ host, canTerminal, hint, provider }: { host: HostOut; canT
         <span className="block break-all tabular-nums">{host.address}</span>
         <span className="block whitespace-nowrap text-[11px] text-white/40">{kindLabel(host)}</span>
       </td>
-      <td role="cell" data-label="CPU" className={`${CARD_CELL} ${CELL}`}>{empty}</td>
-      <td role="cell" data-label="RAM" className={`${CARD_CELL} ${CELL}`}>{empty}</td>
-      <td role="cell" data-label="Platte" className={`${CARD_CELL} ${CELL}`}>{empty}</td>
+      <td role="cell" data-label="Messwerte" className={`${CARD_CELL} ${CELL} machine-empty-metrics hidden`}>CPU, RAM und Platte: –</td>
+      <td role="cell" data-label="CPU" className={`${CARD_CELL} ${CELL} machine-empty-metric`}>{empty}</td>
+      <td role="cell" data-label="RAM" className={`${CARD_CELL} ${CELL} machine-empty-metric`}>{empty}</td>
+      <td role="cell" data-label="Platte" className={`${CARD_CELL} ${CELL} machine-empty-metric`}>{empty}</td>
       <td role="cell" data-label="Läuft seit" className={`${CARD_CELL} ${CELL} sm:hidden 2xl:table-cell`}>{empty}</td>
       <HostActions host={host} canTerminal={canTerminal} console={hasConsole(host) && health === "online"} />
     </tr>
@@ -389,6 +390,7 @@ export function Cockpit() {
   const physical = present.filter((h) => hostCategory(h) === "server");
   const counted = physical.length > 0 ? physical : present;
   const countedOnline = counted.filter((h) => healthOf(h) === "online").length;
+  const stoppedCount = present.filter((h) => healthOf(h) === "stopped").length;
   const guestText = physical.length > 0 ? guestSummary(present) : "";
   const serversOnline = `${countedOnline} von ${counted.length} Servern online${guestText ? ` (dazu ${guestText})` : ""}`;
   const problemHosts = allHosts.filter((h) => healthOf(h) === "problem");
@@ -400,6 +402,12 @@ export function Cockpit() {
     uncheckedCount > 0 ? `${uncheckedCount} noch nicht geprüft` : "",
     unknownHosts.length > uncheckedCount ? `${unknownHosts.length - uncheckedCount} unbekannt` : "",
   ].filter(Boolean).join(", ");
+  const serverStateText = [
+    `${countedOnline} online`,
+    problemHosts.length ? `${problemHosts.length} nicht erreichbar` : "",
+    stoppedCount ? `${stoppedCount} aus` : "",
+    unknownText,
+  ].filter(Boolean).join(" · ");
   const backups = overview?.backups ?? null;
   const backupsUnreachable = backups?.unreachable_names ?? [];
   // Platzhalter nicht erreichbarer Server (`unreachable`) sind keine Dienste: sie zählen weder als „läuft“ noch als „läuft nicht“.
@@ -521,10 +529,8 @@ export function Cockpit() {
             extra={loading || hostsFailed ? undefined : guestText || undefined}
             sub={
               hostsFailed ? unavailable
-                : problemHosts.length ? `${problemHosts.length} nicht erreichbar`
                 : noHosts ? "noch keiner angelegt"
-                : unknownHosts.length ? `online · ${unknownText}`
-                : "online"
+                : serverStateText
             }
             tone={hostsFailed ? "warn" : problemHosts.length ? "danger" : noHosts || unknownHosts.length ? "neutral" : "good"}
           />
@@ -700,7 +706,7 @@ export function Cockpit() {
                   <div className="flex items-start gap-2 px-4 py-3 text-sm" data-testid="legacy-env-hint">
                     <AlertTriangle size={15} className="mt-0.5 flex-none text-amber-300" aria-hidden />
                     <span className="min-w-0 flex-1">
-                      <span className="block break-words">{legacyEnvText(legacyEnv.length)}</span>
+                      <span className="block break-words">{legacyEnvText(legacyEnv)}</span>
                       {legacyEnv.map((v) => (
                         <span key={v.old} className="block break-all font-mono text-xs text-white/60">{legacyEnvLine(v)}</span>
                       ))}

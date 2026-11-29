@@ -24,11 +24,15 @@ COMMON_PORTS = (
 )
 MAX_PORTS = 128
 MAX_CERTIFICATES = 12
-MAX_PARALLEL = 4
+MAX_PARALLEL = 128
 CONNECT_TIMEOUT_S = 1.5
+SCAN_TIMEOUT_S = 90.0
 TLS_TIMEOUT_S = 3.0
 CATALOG_TIMEOUT_S = 20.0
-HOST_TIMEOUT_S = 120.0
+HOST_TIMEOUT_S = (
+    CATALOG_TIMEOUT_S + CONNECT_TIMEOUT_S + SCAN_TIMEOUT_S
+    + math.ceil(MAX_CERTIFICATES / 2) * 4 * (TLS_TIMEOUT_S + 0.25) + 10
+)
 EXPIRY_WARNING_DAYS = 14
 
 
@@ -94,8 +98,10 @@ async def _services(ctx: Any, host: Any) -> tuple[list[dict], list[str], bool]:
     return rows, list(dict.fromkeys(notices)), complete
 
 
-def _targets(host: Any, services: list[dict]) -> tuple[list[int], list[tuple[str, int]], list[str]]:
-    ports = set(COMMON_PORTS)
+def _targets(
+    host: Any, services: list[dict], *, scan_all_ports: bool = False,
+) -> tuple[list[int], list[tuple[str, int]], list[str]]:
+    ports: set[int] = set()
     certificates: set[tuple[str, int]] = set()
     notices: list[str] = []
     credential_port = _port(getattr(host, "credential_port", None))
@@ -121,12 +127,16 @@ def _targets(host: Any, services: list[dict]) -> tuple[list[int], list[tuple[str
                 ports.add(port)
             if https:
                 certificates.add((hostname, port))
-    if len(ports) > MAX_PORTS:
-        notices.append(f"Die Portprüfung wurde auf {MAX_PORTS} Ports begrenzt.")
     if len(certificates) > MAX_CERTIFICATES:
         notices.append(f"Die Zertifikatsprüfung wurde auf {MAX_CERTIFICATES} Dienste begrenzt.")
-    selected_ports = sorted(COMMON_PORTS) + sorted(ports - set(COMMON_PORTS))
-    return sorted(selected_ports[:MAX_PORTS]), sorted(certificates)[:MAX_CERTIFICATES], notices
+    if scan_all_ports:
+        selected_ports = sorted(ports) + [port for port in range(1, 65536) if port not in ports]
+    else:
+        ports.update(COMMON_PORTS)
+        if len(ports) > MAX_PORTS:
+            notices.append(f"Die Portprüfung wurde auf {MAX_PORTS} Ports begrenzt.")
+        selected_ports = (sorted(COMMON_PORTS) + sorted(ports - set(COMMON_PORTS)))[:MAX_PORTS]
+    return selected_ports, sorted(certificates)[:MAX_CERTIFICATES], notices
 
 
 async def _close(writer: asyncio.StreamWriter) -> None:
@@ -148,7 +158,7 @@ async def _connect(address: str, port: int) -> str:
     return "open"
 
 
-async def _scan_ports(address: str, ports: list[int]) -> dict[int, str]:
+async def _scan_ports(address: str, ports: list[int], *, max_parallel: int | None = None) -> dict[int, str]:
     # Einmal auflösen, damit ein DNS-Ausfall nicht für jeden Port erneut wartet.
     answers = await asyncio.wait_for(
         asyncio.get_running_loop().getaddrinfo(address, None, type=socket.SOCK_STREAM), CONNECT_TIMEOUT_S,
@@ -156,15 +166,73 @@ async def _scan_ports(address: str, ports: list[int]) -> dict[int, str]:
     addresses = list(dict.fromkeys(answer[4][0] for answer in answers))[:2]
     if not addresses:
         raise OSError("Die Serveradresse konnte nicht aufgelöst werden.")
-    semaphore = asyncio.Semaphore(MAX_PARALLEL)
+    results = dict.fromkeys(ports, "unchecked")
+    pending = iter(ports)
 
-    async def probe(port: int) -> tuple[int, str]:
-        async with semaphore:
-            states = [await _connect(target, port) for target in addresses]
-            state = next((state for state in ("open", "unknown", "filtered") if state in states), "closed")
-            return port, state
+    async def worker() -> None:
+        for port in pending:
+            states = []
+            for target in addresses:
+                state = await _connect(target, port)
+                states.append(state)
+                if state == "open":
+                    break
+            results[port] = next((state for state in ("open", "unknown", "filtered") if state in states), "closed")
 
-    return dict(await asyncio.gather(*(probe(port) for port in ports)))
+    try:
+        async with asyncio.timeout(SCAN_TIMEOUT_S):
+            async with asyncio.TaskGroup() as tasks:
+                for _ in range(min(max_parallel or MAX_PARALLEL, len(ports))):
+                    tasks.create_task(worker())
+    except TimeoutError:
+        pass
+    return results
+
+
+def _pack_checked(ports: set[int]) -> str | list[int] | list[list[int]]:
+    if len(ports) == 65535:
+        return "all"
+    if len(ports) <= MAX_PORTS:
+        return sorted(ports)
+    ranges: list[list[int]] = []
+    for port in sorted(ports):
+        if ranges and port == ranges[-1][1] + 1:
+            ranges[-1][1] = port
+        else:
+            ranges.append([port, port])
+    return ranges
+
+
+def _checked_ports(value: Any, fallback: list[int]) -> set[int]:
+    if value == "all":
+        return set(range(1, 65536))
+    if not isinstance(value, list):
+        return set(fallback)
+    ports: set[int] = set()
+    for item in value:
+        if isinstance(item, list) and len(item) == 2:
+            start, end = map(_port, item)
+            if start is not None and end is not None and start <= end:
+                ports.update(range(start, end + 1))
+        elif (port := _port(item)) is not None:
+            ports.add(port)
+    return ports
+
+
+def merge_baseline(result: dict, previous: dict | None) -> dict:
+    if (
+        not previous or previous.get("status") not in {"ok", "warning"}
+        or previous.get("address", result.get("address")) != result.get("address")
+        or "checked_ports" not in result
+    ):
+        return result
+    checked = _checked_ports(result["checked_ports"], [])
+    known = _checked_ports(previous.get("checked_ports"), list(COMMON_PORTS))
+    return {
+        **result,
+        "checked_ports": _pack_checked(known | checked),
+        "open_ports": sorted((set(previous.get("open_ports", [])) - checked) | set(result["open_ports"])),
+    }
 
 
 async def _handshake(hostname: str, port: int, context: ssl.SSLContext) -> tuple[bytes, str | None]:
@@ -235,6 +303,7 @@ async def _weak_protocols(hostname: str, port: int) -> tuple[list[str], bool]:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", DeprecationWarning)
                 context.minimum_version = context.maximum_version = version
+                context.options &= ~(ssl.OP_NO_TLSv1 | ssl.OP_NO_TLSv1_1)
             context.set_ciphers("ALL:@SECLEVEL=0")
             await _handshake(hostname, port, context)
             accepted.append(label)
@@ -296,7 +365,9 @@ async def _certificate(hostname: str, port: int, checked_at: float) -> dict:
     return result
 
 
-async def check_host(ctx: Any, host_id: str, previous: dict | None = None) -> dict:
+async def check_host(
+    ctx: Any, host_id: str, previous: dict | None = None, *, scan_all_ports: bool = False,
+) -> dict:
     result: dict[str, Any] = {
         "status": "unavailable", "checked_at": time.time(), "open_ports": [], "new_ports": [],
         "certificates": [], "warnings": [], "error": None, "checked_ports": [], "address": None,
@@ -308,12 +379,22 @@ async def check_host(ctx: Any, host_id: str, previous: dict | None = None) -> di
                 result["error"] = "Der Server hat keine erreichbare Adresse oder wurde entfernt."
                 return result
             services, notices, catalog_complete = await _services(ctx, host)
-            ports, targets, limits = _targets(host, services)
+            ports, targets, limits = _targets(host, services, scan_all_ports=scan_all_ports)
             result["address"] = _address(host.address)
-            result["checked_ports"] = ports
             result["warnings"].extend(notices + limits)
-            states = await _scan_ports(_address(host.address), ports)
+            states = await _scan_ports(_address(host.address), ports, max_parallel=MAX_PARALLEL if scan_all_ports else 4)
+            checked = {port for port, state in states.items() if state != "unchecked"}
+            result["checked_ports"] = _pack_checked(checked)
             result["open_ports"] = sorted(port for port, state in states.items() if state == "open")
+            unchecked = sum(state == "unchecked" for state in states.values())
+            if unchecked:
+                result["warnings"].append(
+                    f"Die Portprüfung hat die Zeitgrenze erreicht. {len(checked)} von {len(ports)} "
+                    "Ports wurden geprüft. Eine Firewall kann Anfragen verwerfen; auch ein langsames Netz kann "
+                    "die Prüfung verzögern. Prüfe die Firewall-Regeln oder nutze die Prüfung gängiger Ports. "
+                    "Weitere erreichbare Ports können fehlen. Bei erreichbarem Server wird das Teilergebnis "
+                    "für spätere Vergleiche gespeichert."
+                )
             unknown = sum(state == "unknown" for state in states.values())
             filtered = sum(state == "filtered" for state in states.values())
             if unknown:
@@ -328,7 +409,7 @@ async def check_host(ctx: Any, host_id: str, previous: dict | None = None) -> di
                 and previous.get("address", result["address"]) == result["address"]
             ):
                 known = set(previous.get("open_ports", []))
-                compared = set(previous.get("checked_ports", ports))
+                compared = _checked_ports(previous.get("checked_ports"), ports) & checked
                 result["new_ports"] = sorted((set(result["open_ports"]) - known) & compared)
             if result["new_ports"]:
                 result["warnings"].append("Neu erreichbar seit der letzten Prüfung: " + ", ".join(map(str, result["new_ports"])) + ".")
@@ -340,12 +421,14 @@ async def check_host(ctx: Any, host_id: str, previous: dict | None = None) -> di
 
             result["certificates"] = await asyncio.gather(*(certificate(target) for target in targets))
             reachable = any(state in {"open", "closed"} for state in states.values())
-            incomplete = unknown or (filtered and not reachable) or limits or not catalog_complete or any(
+            incomplete = not checked or unknown or (filtered and not reachable) or limits or not catalog_complete or any(
                 cert["status"] == "unavailable" for cert in result["certificates"]
             )
             if incomplete:
                 result["status"] = "unavailable"
-                result["error"] = "Die Außenprüfung war unvollständig. Der letzte vollständige Vergleichsstand bleibt erhalten."
+                result["error"] = "Die Außenprüfung war unvollständig. Prüfe die Serveradresse, Firewall und bekannten Dienste."
+                if previous and previous.get("status") in {"ok", "warning"}:
+                    result["error"] += " Der bisherige Vergleichsstand bleibt erhalten."
             elif result["warnings"] or any(cert["status"] == "warning" for cert in result["certificates"]):
                 result["status"] = "warning"
             else:

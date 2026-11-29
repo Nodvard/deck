@@ -70,4 +70,4 @@ Volume-Archive aus Stack-Updates oder Git-Einspielen findest du unter **Stacks �
 
 Für Fehlermeldungen Version, betroffenen Schritt und gekürztes Protokoll ohne Tokens, Passwörter oder Schlüssel angeben:
 [Dock-Issues](https://github.com/nodvard/dock/issues). Sicherheitslücken über die
-[Sicherheitsrichtlinie](../../deploy/nodvard-dock/SECURITY.md) melden.
+[Sicherheitsrichtlinie](../../SECURITY.md) melden.

@@ -21,6 +21,7 @@ from .models import (
     BaselineRecord,
     FindingRecord,
     ScanRecord,
+    SecurityEventRecord,
     WeeklyReportRecord,
 )
 from .patching import schedule_zone
@@ -49,6 +50,30 @@ class ReportUpdates(BaseModel):
     security: int | None
     checked_at: float
     error: str | None
+    reboot_required: bool | None = None
+
+
+class ReportSshFinding(BaseModel):
+    key: str
+    value: str
+    severity: str
+    text: str
+    advice: str
+
+
+class ReportSsh(BaseModel):
+    findings: list[ReportSshFinding] | None
+    checked_at: float
+    error: str | None
+
+
+class ReportEvent(BaseModel):
+    id: str
+    kind: str
+    severity: str
+    title: str
+    acknowledged: bool
+    created_at: float
 
 
 class ReportScan(BaseModel):
@@ -101,6 +126,8 @@ class ReportHost(BaseModel):
     certificates: None
     expiring_certificates: list[ReportCertificate] | None = None
     certificates_checked_at: float | None = None
+    ssh: ReportSsh | None = None
+    events: list[ReportEvent] | None = None
 
 
 class WeeklyReportMeta(BaseModel):
@@ -129,7 +156,17 @@ def _updates(row: BaselineRecord | None) -> dict | None:
     if not isinstance(data.get("count"), int) or (data.get("error") and not data.get("checked_at")):
         return None
     return {"open": data["count"], "security": data.get("security_count"),
-            "checked_at": data.get("checked_at") or _ts(row.updated_at), "error": data.get("error")}
+            "checked_at": data.get("checked_at") or _ts(row.updated_at), "error": data.get("error"),
+            "reboot_required": None if data.get("unsupported") else data.get("reboot_required")}
+
+
+def _ssh(row: BaselineRecord | None) -> dict | None:
+    if row is None:
+        return None
+    data = row.data
+    return {"findings": data.get("ssh_findings") if not data.get("error") else None,
+            "checked_at": data.get("checked_at") or _ts(row.updated_at),
+            "error": data.get("error") or data.get("ssh_error")}
 
 
 def _certificates(row: BaselineRecord | None, now: datetime) -> dict | None:
@@ -187,6 +224,9 @@ def _merge_host_rows(target: dict, source: dict) -> dict:
     row["scan"] = _latest(target["scan"], source["scan"], "finished_at", "started_at")
     row["fail2ban"] = _latest(target["fail2ban"], source["fail2ban"], "checked_at")
     row["lynis"] = _latest(target["lynis"], source["lynis"], "created_at")
+    row["ssh"] = _latest(target.get("ssh"), source.get("ssh"), "checked_at")
+    if target.get("events") is not None or source.get("events") is not None:
+        row["events"] = list({event["id"]: event for event in (source.get("events") or []) + (target.get("events") or [])}.values())
     row["findings"] = {
         kind: list({finding["id"]: finding for finding in source["findings"][kind] + target["findings"][kind]}.values())
         for kind in ("new", "resolved")
@@ -269,6 +309,9 @@ class WeeklyReports:
                                       .order_by(AuditRecord.created_at.desc()))).all()
             findings = (await db.scalars(select(FindingRecord).where(FindingRecord.host_id.in_(ids))
                                         .order_by(FindingRecord.detected_at, FindingRecord.id))).all()
+            events = (await db.scalars(select(SecurityEventRecord).where(
+                SecurityEventRecord.host_id.in_(ids), SecurityEventRecord.created_at >= start, SecurityEventRecord.created_at < now,
+            ).order_by(SecurityEventRecord.created_at, SecurityEventRecord.id))).all()
         rows = []
         for host in hosts:
             certs = _certificates(baselines.get((host.id, "external")), now)
@@ -279,6 +322,9 @@ class WeeklyReports:
                 "host_id": host.id, "host_name": host.display_name or host.name,
                 "updates": _updates(baselines.get((host.id, "updates"))),
                 "fail2ban": _fail2ban(baselines.get((host.id, "guard"))),
+                "ssh": _ssh(baselines.get((host.id, "guard"))),
+                "events": [{"id": e.id, "kind": e.kind, "severity": e.severity, "title": e.title,
+                            "acknowledged": e.acknowledged, "created_at": _ts(e.created_at)} for e in events if e.host_id == host.id],
                 "scan": {"status": scan.status, "infected": scan.infected, "files_scanned": scan.files_scanned,
                          "started_at": _ts(scan.started_at), "finished_at": _ts(scan.finished_at)} if scan else None,
                 "lynis": {"hardening_index": audit.hardening_index, "created_at": _ts(audit.created_at)} if audit else None,

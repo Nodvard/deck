@@ -30,6 +30,7 @@ from .capabilities import (
     FilePlaceProvider,
     FileSource,
     FileSourceProvider,
+    GuestOps,
     HostProvider,
     MetricsProvider,
     NotificationChannel,
@@ -52,6 +53,7 @@ from .errors import (
     PermissionDenied,
     SecretNotOwned,
     SecretUnavailable,
+    TargetAddressBlocked,
 )
 from .extension import NodvardExtension
 from .http import max_body_bytes, sha256_fingerprint
@@ -76,6 +78,10 @@ from .types import (
     FileEntry,
     FilePlace,
     FileSourceCaps,
+    GuestInfo,
+    GuestReadError,
+    GuestResult,
+    GuestSnapshot,
     HealthReport,
     Host,
     HostStatus,
@@ -86,6 +92,7 @@ from .types import (
     Risk,
     Severity,
     SourceInfo,
+    StorageFree,
 )
 from .version import API_VERSION, is_compatible
 from .widgets import (
@@ -164,6 +171,7 @@ __all__ = [
     "SearchProvider",
     "CommandRunner",
     "ConnectionReceiver",
+    "GuestOps",
     # Typen
     "Actor",
     "ActorType",
@@ -185,6 +193,11 @@ __all__ = [
     "HealthReport",
     "ConnectorHealth",
     "ExecResult",
+    "GuestInfo",
+    "GuestReadError",
+    "GuestResult",
+    "GuestSnapshot",
+    "StorageFree",
     "PeerCertificate",
     # Widgets / Seiten
     "WidgetSpec",
@@ -216,6 +229,7 @@ __all__ = [
     "ActionBlocked",
     "SecretUnavailable",
     "SecretNotOwned",
+    "TargetAddressBlocked",
     "HostUnreachable",
     "NotificationNotDelivered",
     "NotificationSkipped",

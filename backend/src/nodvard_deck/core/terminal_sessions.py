@@ -29,6 +29,15 @@ class TerminalSessionTicket:
     """Welches (`ScopedTerminalTarget`, z. B. der Name), nur mit `scope`."""
 
 
+MAX_PENDING_TICKETS = 1000
+MAX_PENDING_TICKETS_PER_USER = 10
+DEFAULT_TTL_S = 30.0
+
+
+class TerminalSessionLimitError(RuntimeError):
+    """Die Höchstzahl offener Terminal-Tickets ist erreicht."""
+
+
 class TerminalSessionRegistry:
     def __init__(self) -> None:
         self._tickets: dict[str, TerminalSessionTicket] = {}
@@ -36,7 +45,12 @@ class TerminalSessionRegistry:
     def create(
         self, *, host_id: str, user_id: str, cols: int, rows: int, stamp: str = "",
         login_id: str | None = None, scope: str | None = None, ref: str | None = None,
+        ttl_s: float = DEFAULT_TTL_S,
     ) -> TerminalSessionTicket:
+        self._prune(ttl_s)
+        pending_for_user = sum(t.user_id == user_id for t in self._tickets.values())
+        if len(self._tickets) >= MAX_PENDING_TICKETS or pending_for_user >= MAX_PENDING_TICKETS_PER_USER:
+            raise TerminalSessionLimitError
         session_id = uuid.uuid4().hex
         ticket = TerminalSessionTicket(
             session_id=session_id, host_id=host_id, user_id=user_id,
@@ -45,6 +59,12 @@ class TerminalSessionRegistry:
         )
         self._tickets[session_id] = ticket
         return ticket
+
+    def _prune(self, ttl_s: float) -> None:
+        """Entfernt ausschließlich abgelaufene Tickets."""
+        now = time.monotonic()
+        for sid in [sid for sid, t in self._tickets.items() if now - t.created_at > ttl_s]:
+            del self._tickets[sid]
 
     def consume(self, session_id: str, *, ttl_s: float) -> TerminalSessionTicket | None:
         """Entfernt das Ticket unabhängig vom Ergebnis: Ein Ticket ist immer Einmalgebrauch, auch wenn es abgelaufen war."""

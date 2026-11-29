@@ -20,6 +20,8 @@ import pytest
 
 EXT_DIR = Path(__file__).resolve().parents[2] / "extensions" / "system"
 SCRIPT = EXT_DIR / "root-helper" / "system-root.sh"
+MANIFEST = tomllib.loads((EXT_DIR / "extension.toml").read_text(encoding="utf-8"))
+HELPER_VERSION = MANIFEST["extension"]["root_helper"]["version"]
 FIXED_PATH = "PATH=/usr/sbin:/usr/bin:/sbin:/bin"
 
 SH = shutil.which("sh") or "sh"
@@ -55,11 +57,7 @@ def _world(
     tmp_path: Path, *, helper_version: int | None, full_rule: bool, uid: str = "1000", restart_rc: int = 0,
     installed: bool = True, extra: str = "",
 ):
-    """Attrappen im PATH. Das Hilfsskript ist eine Kopie des echten, dessen fester PATH auf die Attrappen zeigt; es liegt
-    unter `sa.HELPER` (für den Test in `tmp_path` umgebogen), wenn `installed`. Als mitgeliefert gilt diese Kopie mit
-    Version 2 (`sa.HELPER_SHA256`). `helper_version`: so meldet es sich, jede andere Zahl ist ein anderer Inhalt (`None`:
-    Version 2, aber sudo erlaubt es nicht). `extra`: Zeile hinter dem Kopf, auch ein anderer Inhalt. `full_rule`:
-    `sudo -n true` und `sudo -n sh -c` klappen."""
+    """Mitgeliefertes Hilfsskript mit Attrappen für sudo und systemctl im PATH."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log = tmp_path / "calls.log"
@@ -70,7 +68,7 @@ def _world(
     text = SCRIPT.read_text(encoding="ascii").replace(FIXED_PATH, f"PATH={bin_dir}:/usr/bin:/bin")
     _actions().HELPER_SHA256 = hashlib.sha256(text.encode("ascii")).hexdigest()
     if helper_version is not None:
-        text = text.replace("HELPER_VERSION=2", f"HELPER_VERSION={helper_version}")
+        text = text.replace(f"HELPER_VERSION={HELPER_VERSION}", f"HELPER_VERSION={helper_version}")
     if extra:
         text = text.replace("\n", f"\n{extra}\n", 1)
     helper.write_text(text)
@@ -134,7 +132,7 @@ def test_the_module_compares_against_the_file_the_setup_brings():
 @pytest.mark.parametrize("full_rule", [True, False], ids=["neben-voller-regel", "nur-enge-regel"])
 def test_with_a_fitting_helper_only_the_helper_runs_as_root(tmp_path, full_rule):
     sa = _actions()
-    bin_dir, log = _world(tmp_path, helper_version=2, full_rule=full_rule)
+    bin_dir, log = _world(tmp_path, helper_version=HELPER_VERSION, full_rule=full_rule)
     done = _run(sa.restart_as_root("nginx.service"), bin_dir)
     assert sa.parse_restart_output(done.stdout) == (0, "active"), done.stderr
     assert log.read_text().splitlines() == [
@@ -148,7 +146,7 @@ def test_with_a_fitting_helper_only_the_helper_runs_as_root(tmp_path, full_rule)
 @needs_sh
 def test_a_failed_restart_is_reported_like_before(tmp_path):
     sa = _actions()
-    bin_dir, _ = _world(tmp_path, helper_version=2, full_rule=False, restart_rc=5)
+    bin_dir, _ = _world(tmp_path, helper_version=HELPER_VERSION, full_rule=False, restart_rc=5)
     done = _run(sa.restart_as_root("nginx.service"), bin_dir)
     assert sa.parse_restart_output(done.stdout)[0] == 5
 
@@ -165,8 +163,11 @@ def test_a_fitting_helper_that_sudo_does_not_allow_leads_to_the_old_way(tmp_path
 
 
 @needs_sh
-@pytest.mark.parametrize(("helper_version", "extra"), [(1, ""), (3, ""), (2, 'touch "$0.lief"')],
-                         ids=["altes-skript", "neueres-skript", "veraendert"])
+@pytest.mark.parametrize(
+    ("helper_version", "extra"),
+    [(HELPER_VERSION - 1, ""), (HELPER_VERSION + 1, ""), (HELPER_VERSION, 'touch "$0.lief"')],
+    ids=["altes-skript", "neueres-skript", "veraendert"],
+)
 def test_a_helper_that_is_not_the_shipped_one_never_runs(tmp_path, helper_version, extra):
     """Nicht einmal `version`: Ein verändertes Skript könnte mit jeder Zeile alles tun, auch beim Fragen nach der Version."""
     sa = _actions()
@@ -183,7 +184,7 @@ def test_a_helper_that_is_not_the_shipped_one_never_runs(tmp_path, helper_versio
 def test_without_the_file_sudo_is_not_asked_for_it(tmp_path):
     """Kein zusätzlicher sudo-Aufruf, wenn das Skript gar nicht da ist: Jeder landet im Protokoll."""
     sa = _actions()
-    bin_dir, log = _world(tmp_path, helper_version=2, full_rule=True, installed=False)
+    bin_dir, log = _world(tmp_path, helper_version=HELPER_VERSION, full_rule=True, installed=False)
     done = _run(sa.restart_as_root("nginx.service"), bin_dir)
     assert sa.parse_restart_output(done.stdout) == (0, "active")
     calls = log.read_text().splitlines()
@@ -192,9 +193,9 @@ def test_without_the_file_sudo_is_not_asked_for_it(tmp_path):
 
 @needs_sh
 @pytest.mark.parametrize(("helper_version", "installed", "lines"), [
-    (1, True, ["@@noroot", "@@noroot-helper"]),
+    (HELPER_VERSION - 1, True, ["@@noroot", "@@noroot-helper"]),
     (None, True, ["@@noroot"]),
-    (2, False, ["@@noroot", "@@noroot-helper"]),
+    (HELPER_VERSION, False, ["@@noroot", "@@noroot-helper"]),
 ], ids=["altes-skript", "passendes-ohne-sudo", "nicht-ausfuehrbar"])
 def test_without_any_way_nothing_runs(tmp_path, helper_version, installed, lines):
     """Nur ein Skript, das nicht wie mitgeliefert da liegt (anderer Inhalt, nicht ausführbar), bringt den Hinweis „neu
@@ -212,7 +213,7 @@ def test_an_unreadable_helper_gets_its_own_marker(tmp_path):
     """Die Prüfsumme eines unlesbaren Skripts lässt sich nicht bilden: weder „veraltet“ noch „verändert“, sondern eine
     eigene Kennung, und das Skript läuft nicht."""
     sa = _actions()
-    bin_dir, log = _world(tmp_path, helper_version=2, full_rule=False)
+    bin_dir, log = _world(tmp_path, helper_version=HELPER_VERSION, full_rule=False)
     Path(sa.HELPER).chmod(0o311)
     done = _run(sa.restart_as_root("nginx.service"), bin_dir)
     assert done.stdout.split() == ["@@noroot", "@@noroot-helper-unreadable"] and done.returncode == 126
@@ -222,7 +223,7 @@ def test_an_unreadable_helper_gets_its_own_marker(tmp_path):
 @needs_sh
 def test_as_root_the_helper_is_not_needed(tmp_path):
     sa = _actions()
-    bin_dir, log = _world(tmp_path, helper_version=2, full_rule=False, uid="0")
+    bin_dir, log = _world(tmp_path, helper_version=HELPER_VERSION, full_rule=False, uid="0")
     done = _run(sa.restart_as_root("nginx.service"), bin_dir)
     assert sa.parse_restart_output(done.stdout) == (0, "active")
     assert not any(c.startswith("sudo") for c in log.read_text().splitlines())
@@ -252,7 +253,7 @@ def test_the_helper_refuses_exactly_what_the_dashboard_refuses(tmp_path, unit):
         expected = 64
     else:
         expected = 77 if sa.deny_reason(unit, dashboard_host=False) else 0
-    _, log = _world(tmp_path, helper_version=2, full_rule=False)
+    _, log = _world(tmp_path, helper_version=HELPER_VERSION, full_rule=False)
     done = subprocess.run(
         [SH, _actions().HELPER, "service-restart", unit], capture_output=True, text=True, timeout=30,
         check=False, env={"PATH": "/nicht-da"},
@@ -267,6 +268,6 @@ def test_the_helper_refuses_exactly_what_the_dashboard_refuses(tmp_path, unit):
 @needs_sh
 @pytest.mark.parametrize("args", [[], ["a.service", "b.service"]])
 def test_service_restart_takes_exactly_one_name(tmp_path, args):
-    _, log = _world(tmp_path, helper_version=2, full_rule=False)
+    _, log = _world(tmp_path, helper_version=HELPER_VERSION, full_rule=False)
     done = subprocess.run([SH, _actions().HELPER, "service-restart", *args], capture_output=True, text=True, timeout=30, check=False)
     assert done.returncode == 64 and log.read_text() == ""

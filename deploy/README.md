@@ -37,9 +37,13 @@ Ist `/app/data` nicht beschreibbar, bricht der Entrypoint mit einer Fehlermeldun
 Ohne `user:` läuft der Check als root, ebenso `docker compose exec`; für Verwaltungsbefehle dann
 `docker compose exec --user 1000:1000` verwenden. Der Healthcheck startet Python mit `-I`.
 
-**Dateirechte:** Was `entrypoint.sh` startet (Migration, Anwendung, Notseite), legt neue Dateien und Ordner nur für
+**Datenordner:** `start.sh` bekommt den Datenordner beim Aufruf (im Image immer `/app/data`) und gibt ihn als
+`NODVARD_DECK_DATA_DIR` an Migration, Notseite und Anwendung weiter; das schlägt einen Wert aus der `.env`. Steht in
+der Umgebung schon ein anderer Datenordner, startet nichts und das Protokoll nennt beide.
+
+**Dateirechte:** Was `entrypoint.sh` und das Startskript `start.sh` starten (Migration, Anwendung, Notseite), legt neue Dateien und Ordner nur für
 den Besitzer an (`umask 077`); `python -m nodvard_deck.admin` und `python -m nodvard_deck.boot` tun das auch ohne den
-Entrypoint (`docker compose exec`). Bei jedem Start setzt `entrypoint.sh`, nie als root, `/app/data` auf 0700 und
+Entrypoint (`docker compose exec`). Bei jedem Start setzt `start.sh`, nie als root, `/app/data` auf 0700 und
 nimmt Gruppe und anderen alle Rechte an den Dateien und Ordnern darin (Links bleiben unberührt); so werden auch
 ältere Installationen mit offenen Rechten (0644/0755) nachgezogen. Ein eingebundener Hostordner ist danach nur für
 UID 1000 und root lesbar: Backup-Werkzeuge oder Dateimanager, die als anderer Benutzer laufen, brauchen `sudo`.
@@ -295,26 +299,25 @@ Logo, Dokumente und Bilder haben eigene Grenzen), `NODVARD_DECK_FILES_MAX_UPLOAD
 Dateimanager (Standard 10 GiB, `0` = keine Grenze; meldet das Ziel zu wenig freien Platz, lehnt der Dateimanager den
 Upload vorab mit `507` ab).
 
-- **Die alten Namen gelten noch, aber nicht mehr lange: Eine der nächsten Versionen, spätestens 1.0, liest sie nicht
-  mehr.** Eine vorhandene
-  `.env`, eine eigene Compose-Datei oder ein `docker run -e LATTICE_…` laufen unverändert. Beim
-  Start steht einmalig eine Warnung im Log, welche alten Namen noch benutzt werden, und der
-  Inhaber sieht auf der Startseite einen Hinweis mit altem und neuem Namen (nur die Namen, nie die
-  Werte). Umbenennen heißt: in der Compose-Datei oder `.env` `LATTICE_` durch `NODVARD_DECK_`
-  ersetzen und den Container neu erstellen (`docker compose up -d`).
-- **Danach gelten nur noch die neuen Namen.** Steht eine wichtige Einstellung wie Datenordner, Datenbank oder
-  Schlüssel dann nur unter dem alten Namen, startet Nodvard Deck ohne sie, im schlimmsten Fall leer. Deshalb vorher
-  umbenennen.
+- **Die alten Namen werden nicht mehr gelesen.** Beim Start steht einmalig eine Warnung im Log, welche alten Namen
+  noch gesetzt sind, und der Inhaber sieht auf der Startseite einen Hinweis mit altem und neuem Namen (nur die Namen,
+  nie die Werte); bis zum Umbenennen gilt dort die Vorgabe, oder der Wert des neuen Namens, wenn er schon gesetzt ist. Umbenennen heißt: in der Compose-Datei oder `.env`
+  `LATTICE_` durch `NODVARD_DECK_` ersetzen und den Container neu erstellen (`docker compose up -d`).
+- **Bei Datenordner, Datenbank, Schlüsseln und Anmeldegeheimnis startet Deck mit einem alten Namen nicht.** Betroffen
+  sind `LATTICE_DATA_DIR`, `LATTICE_DATABASE_URL`, `LATTICE_EXT_DATA_DIR`, `LATTICE_MASTER_KEY_PATH`,
+  `LATTICE_VAULT_KEYRING_PATH`, `LATTICE_JWT_SECRET` und `LATTICE_JWT_SECRET_PATH`, wenn der neue Name fehlt oder einen
+  anderen Wert hat (das Image setzt zum Beispiel `NODVARD_DECK_DATA_DIR=/app/data` selbst). Ohne sie
+  stünde eine leere Datenbank da, der Tresor bliebe zu oder alle wären abgemeldet. Stattdessen kommt die Notseite mit
+  dem Satz, welche Zeile umzubenennen ist; an deinen Daten wird nichts verändert. Dasselbe sagen `python -m nodvard_deck.admin` und
+  `python -m nodvard_deck.migrate`.
 - **Nicht jeden alten Namen kann Deck selbst sehen.** `LATTICE_PORT` und `LATTICE_DNS_1`/`_2` liest nur Compose beim
   Einsetzen in die Compose-Datei, der Container bekommt sie nie. Sie fallen genauso weg, ohne Hinweis auf der
   Startseite: Steht einer davon in deiner `.env` oder deiner Umgebung, benenne ihn ebenfalls um, sonst läuft Deck
   ab 1.0 wieder auf Port 8080 bzw. mit dem Resolver des Rechners.
-- **Der neue Name gewinnt.** Reihenfolge, vorne gewinnt: Umgebung (neu), Umgebung (alt),
-  `.env` (neu), `.env` (alt). Die Umgebung schlägt also immer die `.env`.
+- **Reihenfolge**, vorne gewinnt: Umgebung, dann `.env`.
 - **Achtung bei eigenen Überschreibungen des Images:** Das Image legt jetzt
-  `NODVARD_DECK_ENV`, `NODVARD_DECK_LOG_JSON` und `NODVARD_DECK_DATA_DIR` fest. Wer das mit
-  `docker run -e LATTICE_DATA_DIR=…` (alter Name) überschreiben will, wird vom neuen
-  Namen im Image überstimmt – dann bitte auf den neuen Namen umstellen.
+  `NODVARD_DECK_ENV`, `NODVARD_DECK_LOG_JSON` und `NODVARD_DECK_DATA_DIR` fest. Überschreiben geht nur mit dem neuen
+  Namen.
 - **Zurück aufs alte Image** (`nodvard-deck:previous`) geht ohne Änderung: Das alte Image bringt
   seine eigenen alten Werte mit und ignoriert die neuen Namen.
 
@@ -337,7 +340,7 @@ unten bleiben und funktionieren wie bisher.
 **Wiederherstellen** geht ebenfalls in der Oberfläche (Einstellungen → System → Wiederherstellen) und im
 Einrichtungsassistenten einer frischen Installation („Sicherung einspielen“, mit dem Einrichtungscode).
 Die Datei wird hochgeladen, geprüft und erst nach einer Bestätigung **beim nächsten Start** eingespielt:
-`entrypoint.sh` ruft dafür `python -m nodvard_deck.boot` auf (es spielt eine vorgemerkte Sicherung ein und
+`start.sh` (vom Entrypoint aufgerufen) ruft dafür `python -m nodvard_deck.boot` auf (es spielt eine vorgemerkte Sicherung ein und
 migriert danach wie bisher). Der Dienst beendet sich zum Neustart mit dem Rückgabewert 75 – dafür braucht der
 Container eine Neustart-Regel (`restart: unless-stopped`, in den mitgelieferten Compose-Dateien gesetzt; ein
 `docker run` ohne `--restart` bleibt danach aus). Der alte Stand liegt danach unter `/app/data/restore/replaced-…`.
@@ -466,13 +469,13 @@ keine Umgebungsvariable im Image: Die käme beim Neuanlegen eines Containers mit
 Update-Helfer) in den neuen Container mit und zeigte dort die alte Version. Eine gesetzte Variable `NODVARD_DECK_IMAGE` bzw.
 `NODVARD_DECK_BUILD` geht der Datei vor (leer zählt als nicht gesetzt) – normalerweise braucht es sie nicht.
 
-Beim Start läuft vor der Anwendung `python -m nodvard_deck.boot` (`entrypoint.sh`). Es macht, in dieser Reihenfolge:
+Beim Start läuft vor der Anwendung `python -m nodvard_deck.boot` (`start.sh`, vom Entrypoint aufgerufen). Es macht, in dieser Reihenfolge:
 vorgemerkte Wiederherstellung einspielen, **Kopie der Datenbank anlegen, wenn eine Migration ansteht**, migrieren.
 
 - **Kopie vor jeder Migration** (SQLite): `/app/data/backups/vor-update/<Zeit>_<von>_<nach>.db` (+ `.json`), die **letzten drei**
   bleiben. Vorher muss mindestens das **1,2-fache der Datenbank** frei sein, sonst gibt es **keine Migration** (und die Notseite sagt, wie viel fehlt).
   **Ohne Kopie wird nie migriert.** Notausgang (nicht empfohlen): `NODVARD_DECK_SKIP_PRE_MIGRATE_BACKUP=1`
-  (alter Name `LATTICE_SKIP_PRE_MIGRATE_BACKUP`). Nicht Teil der Kopie: Dateien außerhalb der Datenbank (Erweiterungsdaten, Schlüssel); Migrationen fassen
+  (der alte Name `LATTICE_SKIP_PRE_MIGRATE_BACKUP` wirkt nicht mehr). Nicht Teil der Kopie: Dateien außerhalb der Datenbank (Erweiterungsdaten, Schlüssel); Migrationen fassen
   sie nicht an. Bei einer anderen Datenbank als SQLite gibt es keine Kopie (bitte vorher selbst sichern).
   Die Oberfläche zeigt die letzten Kopien unter Einstellungen → System → „Kopien vor Updates“ (`GET /api/v1/system/info`).
 - **Scheitert die Migration**, geht die Datenbank auf die Kopie zurück (die Daten sind danach wie vor dem Update), und statt der Anwendung läuft die **Notseite**.
@@ -602,7 +605,11 @@ haben die Datei noch nicht: Meldet `curl` unten 404, nimm die aus dem Repository
 - Der Dienst heißt `nodvard-deck`. Umbenannt? Dann beim Helfer `NODVARD_DECK_UPDATER_SERVICE` auf den neuen Namen setzen
   (Zeile in der Compose-Datei einkommentieren).
 
-**Einrichten – Kommandozeile (Linux, Docker Desktop)**
+**Einrichten – Kommandozeile (Linux und Docker Desktop mit Bash)**
+
+Die folgenden Befehle laufen in Bash. Unter Windows brauchst du Git Bash oder WSL mit Zugriff auf Docker Desktop;
+führe sie dort aus, nicht direkt in PowerShell.
+
 1. In den Ordner mit deiner `compose.yml` wechseln und sie sichern: `cp compose.yml compose.yml.alt`. Eigene Änderungen
    merken: Port, Sicherungsordner, DNS und vor allem einen Ordner statt des Datenspeichers (z. B. `./daten:/app/data`).
    Fehlt der in der neuen Datei, startet Nodvard Deck mit leeren Daten (deine Daten bleiben im Ordner liegen).
@@ -614,8 +621,25 @@ haben die Datei noch nicht: Meldet `curl` unten 404, nimm die aus dem Repository
    docker compose up -d
    ```
 
-3. Unter Einstellungen → System → „Updates“ steht nach kurzer Zeit „Update-Helfer: bereit“. Bei „nicht bereit“ nennt die
-   Karte den Grund und was hilft.
+3. Den Installationsschlüssel einrichten. Das Skript erzeugt ihn im laufenden Deck und hinterlegt nur den öffentlichen
+   Teil im Helfer. Es verwendet den Anwendungsbenutzer und behält vorhandene Schlüssel. Startet der Container als root,
+   nimmt es wie der Entrypoint den Benutzer `lattice` (im normalen Image `1000:1000`). Ein eigener Nicht-root-Benutzer
+   bleibt erhalten. Unter Git Bash schützt es die Containerpfade vor der Umwandlung in Windows-Pfade; das gilt auch für
+   seine ausgegebenen Reparaturbefehle. Lade das Skript aus derselben Version wie das laufende Deck: Ersetze `X.Y.Z`
+   durch die Version unter Einstellungen → Über Nodvard Deck.
+
+   ```bash
+   curl -fsSL -o setup-updater.sh https://raw.githubusercontent.com/nodvard/deck/vX.Y.Z/deploy/setup-updater.sh
+   bash setup-updater.sh
+   ```
+
+   Heißt dein Deck-Dienst anders, seinen Namen anhängen: `bash setup-updater.sh mein-deck`.
+   Liefert der Download HTTP 404, enthält dieses Release noch kein Skript. Nutze dann die Handbefehle im Abschnitt
+   „Schlüssel für Update-Anforderungen“ unten.
+4. Erst nach erfolgreicher Schlüsseleinrichtung unter Einstellungen → System → „Updates“ den Zustand prüfen.
+   „Update-Helfer: bereit“ erscheint, wenn auch die übrigen Voraussetzungen erfüllt sind. Bei „nicht bereit“ nennt die
+   Karte den Grund und was hilft. Die Meldung des Skripts „Installationsschlüssel hinterlegt“ bestätigt nur die
+   Schlüsseleinrichtung.
 
 Rootless Docker: neben die `compose.yml` eine Datei `.env` mit `NODVARD_DECK_DOCKER_SOCKET=/run/user/1000/docker.sock`
 legen (`echo $XDG_RUNTIME_DIR/docker.sock` zeigt deinen Pfad).
@@ -624,6 +648,18 @@ legen (`echo $XDG_RUNTIME_DIR/docker.sock` zeigt deinen Pfad).
 vom neuesten Release ersetzen, eigene Änderungen übernehmen (vor allem einen Ordner statt des Datenspeichers) und neu starten (Portainer:
 „Update the stack“). Der Helfer muss im **selben** Stack bzw. Projekt stehen, nicht als eigener. Anderer Socket: in
 Portainer unter „Environment variables“ `NODVARD_DECK_DOCKER_SOCKET` setzen.
+Danach auf dem Docker-Rechner per SSH das Skript wie in Schritt 3 laden. Ist der Compose-Projektordner mit seiner
+Compose-Datei zugänglich, dort `bash setup-updater.sh` ausführen. Ohne diesen Ordner, etwa bei einem Portainer-Stack,
+die Namen der beiden laufenden Container aus der Container-Liste einsetzen:
+
+```bash
+bash setup-updater.sh --deck-container DECK-CONTAINER --updater-container HELFER-CONTAINER
+```
+
+Dieser Aufruf verwendet `docker exec` und braucht keine Compose-Datei. Beide Container müssen trotzdem zum selben
+Stack bzw. Projekt gehören. Bei Synology bei Bedarf `sudo bash setup-updater.sh` mit denselben Argumenten verwenden.
+Allein das Starten über die Oberfläche richtet den Schlüssel noch nicht ein.
+Erst nach der Schlüsseleinrichtung den Zustand wie in Schritt 4 prüfen.
 
 **Selbsttest:** Ob das Image vollständig und lauffähig ist, prüft es ohne Docker-Zugang, Kanal und Zustand:
 
@@ -664,8 +700,12 @@ Release mit dem Helfer also bei `deck-updater` nachsehen.
 ### Schlüssel für Update-Anforderungen
 
 Vor dem ersten Update mit diesem Helfer den Schlüssel der Installation hinterlegen. Beim Wechsel von einem älteren
-Stand zuerst Deck und Helfer von Hand aktualisieren. Die folgenden Befehle laufen in Bash auf dem Docker-Rechner, im Ordner der
-Compose-Datei:
+Stand zuerst Deck und Helfer von Hand aktualisieren. `bash setup-updater.sh` aus Schritt 3 übernimmt Erzeugung und Ablage
+ohne lokale Schlüsseldatei. Lässt sich der private Schlüssel nicht erzeugen oder lesen, bricht das Skript ab. Einen
+abweichenden oder unsicheren öffentlichen Schlüssel im Helfer überschreibt es nicht. Dann die vorhandenen Schlüssel und
+Rechte prüfen oder den unten beschriebenen Schlüsselwechsel durchführen.
+
+Für die Einrichtung von Hand laufen die folgenden Befehle in Bash auf dem Docker-Rechner, im Ordner der Compose-Datei:
 
 ```bash
 docker compose exec -T --user 1000:1000 nodvard-deck python -m nodvard_deck.core.updater_signing > deck-update.pub
@@ -704,9 +744,23 @@ Die privaten Schlüssel für Release-Freigaben verwaltet der Projektinhaber getr
 auf diesen Rechner. [Freigaben und Schlüsselwechsel](../docs/VEROEFFENTLICHEN.md#offline-schlüssel-und-schlüsselwechsel)
 beschreibt den Ablauf für Veröffentlichungen und den Austausch der fest eingebauten Schlüssel.
 
+## Paket ohne Docker (Aufbau)
+
+Das Paket `nodvard-deck-<version>-linux-<arch>.tar.gz` für die Installation ohne Docker baut
+`scripts/build_native_package.py`. Oben im Paket liegen genau `LICENSE`, `LICENSE-ZUSATZ.md`, `THIRD_PARTY_LICENSES`,
+`backend`, `deploy`, `extensions`, `frontend` (nur `dist`) und `wheels`. Installation und `nodvard-deck-update`
+lehnen alles andere ab, ebenso ein Paket, dem etwas aus `REQUIRED_IN_PACKAGE` fehlt (beide Listen in
+`deploy/native/install.py`).
+
+Ein Update prüft das neue Paket mit dem Updater der **laufenden** Version. Ein neuer Eintrag oben im Paket oder in
+der Pflichtliste geht deshalb nur in zwei Schritten: erst eine Version ausliefern, deren Updater den Eintrag kennt,
+und erst in einer späteren Version das Paket ändern. Sonst lehnen alle bestehenden Installationen das Update ab.
+`test_package_lists_of_the_updater_stay_fixed` in `backend/tests/test_native_package.py` wird bei jeder Änderung an
+den Listen rot und erinnert daran.
+
 ## Demo-Modus
 
-`NODVARD_DECK_DEMO_MODE=1` (alt: `LATTICE_DEMO_MODE=1`) legt beim Start dieselben Beispieldaten an wie der
+`NODVARD_DECK_DEMO_MODE=1` legt beim Start dieselben Beispieldaten an wie der
 Knopf „Mit Beispieldaten ansehen“ im Cockpit (D-10): fünf Beispiel-Server aus dem Dokumentationsbereich
 `192.0.2.0/24` (ohne Zugang, es wird nie etwas im Netz angefragt) und vier Meldungen. Das passiert nur,
 solange es noch keinen echten Server gibt, und nur einmal. In der Seitenleiste steht „Demo-Modus“, oben
@@ -718,6 +772,7 @@ brauchen es nicht – den Knopf gibt es auf jeder frischen Installation. Siehe
 
 Nodvard Deck läuft auf einem Raspberry Pi 4 oder 5 mit 4 GB RAM (64-Bit-System, `linux/arm64`)
 und auf jedem x86-64-Rechner mit Docker. Im Leerlauf braucht der Container rund 100 MB
-Arbeitsspeicher und kaum CPU; das Image ist knapp 400 MB groß. Auf einem Pi bleibt damit genug
+Arbeitsspeicher und kaum CPU. Die Image-Größe hängt von Version und Architektur ab; der komprimierte
+Download und die entpackte Anzeige von `docker images` sind nicht direkt vergleichbar. Auf einem Pi bleibt damit genug
 Luft für weitere Dienste. Nur das Bauen des Images ist für einen Pi zu schwer, dafür siehe
 „Deploy auf einen eigenen Pi per SSH“.

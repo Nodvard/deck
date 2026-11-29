@@ -1,16 +1,18 @@
-"""Konfiguration aus Umgebung und `.env`: Die Variablen heißen `NODVARD_DECK_<FELD>`, die alten `LATTICE_<FELD>` gelten als
-Rückfall weiter (siehe `Settings.settings_customise_sources`)."""
+"""Konfiguration aus Umgebung und `.env`: Die Variablen heißen `NODVARD_DECK_<FELD>`; die alten `LATTICE_<FELD>` werden nur
+noch erkannt und gemeldet, nicht mehr gelesen."""
 
 from __future__ import annotations
 
+import contextlib
 import functools
+import json
 import logging
 import os
 import zoneinfo
 from pathlib import Path
 from typing import Any
 
-from pydantic import field_validator, model_validator
+from pydantic import PrivateAttr, field_validator, model_validator
 from pydantic_settings import (
     BaseSettings,
     DotEnvSettingsSource,
@@ -27,24 +29,51 @@ ENV_PREFIX = "NODVARD_DECK_"
 """Präfix der Umgebungsvariablen (technischer Name des Dashboards: nodvard_deck)."""
 
 LEGACY_ENV_PREFIX = "LATTICE_"
-"""Alter Name, gilt nur noch übergangsweise (spätestens bis 1.0) als Rückfall, mit Hinweis im Protokoll und für den
-Inhaber in der Übersicht. Ein neuer Name gewinnt immer."""
+"""Alter Name, wird nicht mehr gelesen. Steht er noch da, gibt es einen Hinweis im Protokoll und für den Inhaber in der
+Übersicht; bei Feldern aus `LEGACY_ENV_BLOCKING` startet Deck nicht."""
+
+LEGACY_SESSION_PROTECTION = frozenset({"trusted_proxies", "cookie_secure"})
+
+LEGACY_ENV_BLOCKING = frozenset({
+    "data_dir", "database_url", "ext_data_dir", "master_key_path", "vault_keyring_path", "jwt_secret", "jwt_secret_path",
+}) | LEGACY_SESSION_PROTECTION
+"""Felder, bei denen ein übergangener alter Name Daten oder den Sitzungsschutz verändert. Steht nur der wirksame alte
+Name da, startet Deck nicht."""
 
 _warned_legacy: set[str] = set()
 """Alte Namen, über die schon gewarnt wurde (einmal je Prozess und Name)."""
 
 _shadowed_legacy: set[str] = set()
-"""Alte Namen, deren neuer Name ebenfalls gesetzt ist; sie wirken schon jetzt nicht mehr."""
+"""Alte Namen, die durch einen wirksamen neuen Namen übersteuert werden; sie können einfach weg."""
 
 
 def legacy_env_names() -> list[str]:
-    """Die alten Namen (`LATTICE_<FELD>`), die dieser Prozess gelesen hat, sortiert; nur Namen, nie Werte."""
+    """Die alten Namen (`LATTICE_<FELD>`), die dieser Prozess gesehen hat, sortiert; nur Namen, nie Werte."""
     return sorted(_warned_legacy)
 
 
 def legacy_env_shadowed() -> set[str]:
     """Die alten Namen aus `legacy_env_names()`, neben denen schon der neue Name steht."""
     return _shadowed_legacy & _warned_legacy
+
+
+def legacy_env_blocking() -> list[str]:
+    """Noch wirksame alte Namen mit Datenbezug, sortiert; ist die Liste nicht leer, startet Deck nicht."""
+    return [
+        name for name in legacy_env_names()
+        if name not in _shadowed_legacy and name.removeprefix(LEGACY_ENV_PREFIX).lower() in LEGACY_ENV_BLOCKING
+    ]
+
+
+def legacy_env_refusal(names: list[str]) -> str:
+    """Deutscher Satz für Protokoll und Notseite: welche Zeilen umzubenennen sind (nur Namen, nie Werte)."""
+    pairs = ", ".join(f"{name} in {ENV_PREFIX}{name.removeprefix(LEGACY_ENV_PREFIX)}" for name in names)
+    return (
+        "Nodvard Deck startet nicht, weil noch alte Einstellungsnamen gesetzt sind, die diese Version nicht mehr liest. "
+        "Ohne sie könnten Daten, Schlüssel, Anmeldungen oder der Sitzungsschutz unbemerkt verändert werden. "
+        f"Bitte in der Compose-Datei oder der .env umbenennen: {pairs}. Steht der neue Name schon da, gilt nur sein "
+        "Wert: Trage dort den richtigen ein und lösche den alten. Danach neu starten."
+    )
 
 
 LOCAL_TIMEZONE = "Europe/Berlin"
@@ -68,29 +97,25 @@ def _clean_zone(raw: str | None) -> str | None:
 
 
 class _LegacyNameCollector:
-    """Sammelt die Namen (nie Werte) alter Variablen aus beiden Rückfall-Quellen und merkt sich, welche davon in der
-    Prozess-Umgebung stehen."""
+    """Sammelt die Namen (nie Werte) alter Variablen aus Umgebung und `.env`."""
 
     def __init__(self) -> None:
         self.names: list[str] = []
-        self.from_environment: set[str] = set()
 
-    def add(self, names: list[str], *, environment: bool = False) -> None:
+    def add(self, names: list[str]) -> None:
         self.names.extend(n for n in names if n not in self.names)
-        if environment:
-            self.from_environment.update(names)
 
 
 class _LegacyEnvSource(EnvSettingsSource):
-    """Liest `LATTICE_*` aus der Prozess-Umgebung und merkt sich, welche Namen vorkamen."""
+    """Merkt sich, welche `LATTICE_*` in der Prozess-Umgebung stehen, und liefert keine Werte."""
 
     def __init__(self, settings_cls: type[BaseSettings], collector: _LegacyNameCollector) -> None:
         super().__init__(settings_cls, env_prefix=LEGACY_ENV_PREFIX)
         self._collector = collector
 
     def __call__(self) -> dict[str, Any]:
-        self._collector.add(_present_names(self), environment=True)
-        return super().__call__()
+        self._collector.add(_present_names(self))
+        return {}
 
 
 class _LegacyDotEnvSource(DotEnvSettingsSource):
@@ -113,7 +138,7 @@ class _LegacyDotEnvSource(DotEnvSettingsSource):
 
     def __call__(self) -> dict[str, Any]:
         self._collector.add(_present_names(self))
-        return super().__call__()
+        return {}
 
 
 def _present_names(source: EnvSettingsSource) -> list[str]:
@@ -126,9 +151,18 @@ def _present_names(source: EnvSettingsSource) -> list[str]:
 
 
 _EMPTY_MEANS_UNSET = ("build", "image", "ssh_confirm_new_host_keys", "trusted_proxies")
-"""Felder, bei denen eine leere Variable als nicht gesetzt gilt: Dann greift der nächste Name (z. B. `LATTICE_BUILD` hinter
-einem leeren `NODVARD_DECK_BUILD`) und danach die Datei im Image (`image_info`). Bei `ssh_confirm_new_host_keys` und
-`trusted_proxies` heißt das: keine Übersteuerung, es gilt die gespeicherte Einstellung."""
+"""Felder, bei denen eine leere Variable als nicht gesetzt gilt: Dann greift die nächste Quelle und danach die Datei im
+Image (`image_info`). Bei `ssh_confirm_new_host_keys` und `trusted_proxies` heißt das: keine Übersteuerung, es gilt die
+gespeicherte Einstellung."""
+
+
+_NATIVE_PATH_DEFAULTS = {
+    "database_url": "sqlite+aiosqlite:////var/lib/nodvard-deck/lattice.db",
+    "master_key_path": "/var/lib/nodvard-deck/master.key",
+    "vault_keyring_path": "/var/lib/nodvard-deck/vault_keyring.json",
+    "jwt_secret_path": "/var/lib/nodvard-deck/jwt_secret.key",
+}
+"""Automatische Datenbank- und Schlüsselpfade aus `deploy/native/nodvard-deck.service`."""
 
 
 class _SkipEmpty(PydanticBaseSettingsSource):
@@ -158,15 +192,57 @@ class _SkipEmpty(PydanticBaseSettingsSource):
         return data
 
 
-def _set_under_new_name(name: str, sources: tuple[EnvSettingsSource, ...]) -> bool:
-    field = name.removeprefix(LEGACY_ENV_PREFIX).lower()
-    key = f"{ENV_PREFIX}{field}".lower()
+def _first_value(key: str, sources: tuple[EnvSettingsSource, ...], *, skip_empty: bool) -> str | None:
     for source in sources:
         value = source.env_vars.get(key)
-        # Wie `_SkipEmpty`: Bei diesen Feldern lässt ein leerer neuer Name den alten weiter wirken.
-        if isinstance(value, str) and (field not in _EMPTY_MEANS_UNSET or value.strip()):
-            return True
-    return False
+        if isinstance(value, str) and (not skip_empty or value.strip()):
+            return value
+    return None
+
+
+def _set_under_new_name(
+    name: str, sources: tuple[EnvSettingsSource, ...], old_sources: tuple[EnvSettingsSource, ...] = (),
+) -> bool:
+    field = name.removeprefix(LEGACY_ENV_PREFIX).lower()
+    # Nur `_SkipEmpty` lässt leere Werte zugunsten einer nachrangigen Quelle weg.
+    new = _first_value(
+        f"{ENV_PREFIX}{field}".lower(), sources,
+        skip_empty=field in _EMPTY_MEANS_UNSET,
+    )
+    if new is None:
+        return False
+    if field not in LEGACY_ENV_BLOCKING:
+        return True
+    if not new.strip():
+        return False
+    # Startskript und systemd setzen Pfade automatisch; das belegt keinen bewussten Ortswechsel.
+    if (field == "data_dir" or new.strip() == _NATIVE_PATH_DEFAULTS.get(field)) and _first_value(
+        f"{ENV_PREFIX}{field}".lower(), sources[:1], skip_empty=False,
+    ) is not None:
+        old = _first_value(name.lower(), old_sources, skip_empty=False)
+        if old is not None and old.strip() not in ("", new.strip()):
+            return False
+    for index, old_source in enumerate(old_sources):
+        old = _first_value(name.lower(), (old_source,), skip_empty=False)
+        if old is not None and old.strip() != new.strip() and _first_value(
+            f"{ENV_PREFIX}{field}".lower(), sources[:index + 1], skip_empty=True
+        ) is None:
+            return False
+    return True
+
+
+def _session_protection_is_overridden(
+    name: str, new_sources: tuple[EnvSettingsSource, ...], old_sources: tuple[EnvSettingsSource, ...],
+) -> bool:
+    field = name.removeprefix(LEGACY_ENV_PREFIX).lower()
+    new_key = f"{ENV_PREFIX}{field}".lower()
+    old_key = name.lower()
+    for new_source, old_source in zip(new_sources, old_sources, strict=True):
+        new = _first_value(new_key, (new_source,), skip_empty=True)
+        old = _first_value(old_key, (old_source,), skip_empty=True)
+        if new is not None or old is not None:
+            return new is not None
+    return field in _EMPTY_MEANS_UNSET
 
 
 class _LegacyNameReporter(PydanticBaseSettingsSource):
@@ -174,20 +250,24 @@ class _LegacyNameReporter(PydanticBaseSettingsSource):
     Variablennamen, Werte (z. B. `JWT_SECRET`) dürfen nie im Log landen."""
 
     def __init__(
-        self, settings_cls: type[BaseSettings], collector: _LegacyNameCollector, new: tuple[EnvSettingsSource, ...],
+        self,
+        settings_cls: type[BaseSettings],
+        collector: _LegacyNameCollector,
+        new: tuple[EnvSettingsSource, ...],
+        old: tuple[EnvSettingsSource, ...],
     ) -> None:
         super().__init__(settings_cls)
         self._collector = collector
         self._new = new
+        self._old = old
 
     def get_field_value(self, field: Any, field_name: str) -> tuple[Any, str, bool]:  # pragma: no cover
         return None, field_name, False
 
     def _shadowed(self, name: str) -> bool:
-        # Einen alten Namen aus der Prozess-Umgebung schlägt nur ein neuer aus der Umgebung, nicht einer aus der `.env`.
-        environment, dotenv = self._new
-        sources = (environment,) if name in self._collector.from_environment else (environment, dotenv)
-        return _set_under_new_name(name, sources)
+        if name.removeprefix(LEGACY_ENV_PREFIX).lower() in LEGACY_SESSION_PROTECTION:
+            return _session_protection_is_overridden(name, self._new, self._old)
+        return _set_under_new_name(name, self._new, self._old)
 
     def __call__(self) -> dict[str, Any]:
         new = [n for n in self._collector.names if n not in _warned_legacy]
@@ -195,8 +275,7 @@ class _LegacyNameReporter(PydanticBaseSettingsSource):
             _warned_legacy.update(new)
             _shadowed_legacy.update(name for name in new if self._shadowed(name))
             _log.warning(
-                "Alte Umgebungsvariablen gefunden (gelten nur noch übergangsweise, spätestens bis 1.0, bitte auf "
-                "%s<NAME> umbenennen): %s",
+                "Alte Umgebungsvariablen gefunden (werden nicht mehr gelesen, bitte auf %s<NAME> umbenennen): %s",
                 ENV_PREFIX,
                 ", ".join(sorted(new)),
             )
@@ -217,19 +296,20 @@ class Settings(BaseSettings):
         dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
-        """Reihenfolge (vorne gewinnt): init, Umgebung neu, Umgebung alt, `.env` neu, `.env` alt, Secrets. Die alten Namen
-        hängen sich je Quelle dahinter, damit die Prozess-Umgebung immer vor der `.env` gewinnt und in jeder Quelle der neue
-        Name vor dem alten."""
+        """Reihenfolge (vorne gewinnt): init, Umgebung, `.env`, Secrets. Die Quellen für die alten Namen liefern keine Werte,
+        sie sammeln nur die Namen für Hinweis und Sperre."""
         assert isinstance(dotenv_settings, DotEnvSettingsSource)
         collector = _LegacyNameCollector()
+        old_env = _LegacyEnvSource(settings_cls, collector)
+        old_dotenv = _LegacyDotEnvSource(settings_cls, collector, dotenv_settings)
         return (
             init_settings,
             _SkipEmpty(env_settings),
-            _SkipEmpty(_LegacyEnvSource(settings_cls, collector)),
+            old_env,
             _SkipEmpty(dotenv_settings),
-            _SkipEmpty(_LegacyDotEnvSource(settings_cls, collector, dotenv_settings)),
+            old_dotenv,
             file_secret_settings,
-            _LegacyNameReporter(settings_cls, collector, (env_settings, dotenv_settings)),
+            _LegacyNameReporter(settings_cls, collector, (env_settings, dotenv_settings), (old_env, old_dotenv)),
         )
 
     env: str = "prod"
@@ -331,9 +411,18 @@ class Settings(BaseSettings):
     gilt die Angabe aus der Datei im Image (`image_info`, Build-Argument `EDITION`), sonst `None` = Nodvard Deck."""
 
     image_info_path: Path = image_info.PATH
-    """Datei mit Herkunft und Version des Images (`image_info`). Nur für Tests ändern."""
+    """NODVARD_DECK_IMAGE_INFO_PATH: Datei mit Herkunft und Version (`image_info`), nur als absoluter Pfad. Im Image
+    `/app/image-info.json`, bei einer Installation ohne Docker deren `install-info.json`."""
 
-    @field_validator("build", "image", "edition", mode="before")
+    install_kind: str | None = None
+    """NODVARD_DECK_INSTALL_KIND: `image` (Docker) oder `native` (systemd ohne Docker). Ohne (nicht leere) Variable gilt
+    `kind` aus der Datei (`image_info`), sonst `image`. Danach richten sich Befehle in Texten der Oberfläche."""
+
+    instance_file: Path = Path("/etc/nodvard-deck/instance")
+    """Kennungsdatei einer Installation ohne Docker, nur als absoluter Pfad. Gibt es sie auf einem Server, gilt er als
+    Deck-Rechner, und passt ihre Kennung zu dieser Datei, als genau dieser. Module bekommen den Pfad über den Kontext."""
+
+    @field_validator("build", "image", "edition", "install_kind", mode="before")
     @classmethod
     def _strip_or_none(cls, value: Any) -> Any:
         """Leerraum am Rand weg, leer = nicht gesetzt (nie `""`)."""
@@ -341,10 +430,36 @@ class Settings(BaseSettings):
             return value.strip() or None
         return value
 
+    @field_validator("instance_file", mode="before")
+    @classmethod
+    def _absolute_instance_file(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            value = value.strip() or cls.model_fields["instance_file"].default
+        if not str(value).replace("\\", "/").startswith("/"):
+            raise ValueError("NODVARD_DECK_INSTANCE_FILE muss ein absoluter Pfad sein, zum Beispiel /etc/nodvard-deck/instance")
+        return value
+
+    @field_validator("install_kind")
+    @classmethod
+    def _known_install_kind(cls, value: str | None) -> str | None:
+        if value is not None and value not in image_info.KINDS:
+            raise ValueError(f"NODVARD_DECK_INSTALL_KIND kennt nur {' oder '.join(image_info.KINDS)}")
+        return value
+
+    @field_validator("image_info_path", mode="before")
+    @classmethod
+    def _absolute_image_info_path(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            value = value.strip() or cls.model_fields["image_info_path"].default
+        if not (Path(value).is_absolute() or str(value).replace("\\", "/").startswith("/")):
+            raise ValueError("NODVARD_DECK_IMAGE_INFO_PATH muss ein absoluter Pfad sein, zum Beispiel /app/image-info.json")
+        return value
+
     @model_validator(mode="after")
     def _image_info_fallback(self) -> Settings:
-        """`image`, `build` und `edition` ohne Variable aus der Datei im Image (fehlt sie oder ist sie kaputt: `None`)."""
-        if self.image is None or self.build is None or self.edition is None:
+        """`image`, `build`, `edition` und `install_kind` ohne Variable aus der Datei (fehlt sie oder ist sie kaputt: `None`
+        bzw. `image`)."""
+        if self.image is None or self.build is None or self.edition is None or self.install_kind is None:
             info = image_info.read(self.image_info_path)
             if self.image is None:
                 self.image = info.get("image")
@@ -352,6 +467,8 @@ class Settings(BaseSettings):
                 self.build = info.get("version")
             if self.edition is None:
                 self.edition = info.get("edition")
+            if self.install_kind is None:
+                self.install_kind = info.get("kind", image_info.IMAGE)
         return self
 
     extensions_dir: Path = Path("./extensions")
@@ -388,7 +505,45 @@ class Settings(BaseSettings):
 
     ext_data_dir: Path = Path("./data/ext")
     """Wurzel für `ExtensionContext.data_dir`: je Extension ein Unterverzeichnis `<ext_data_dir>/<ext_id>/`
-    (docs/02-EXTENSION-API.md §2)."""
+    (docs/02-EXTENSION-API.md §2). Ohne eigenen Wert gilt der Ort aus der Markierung `<data_dir>/ext-ort`; fehlt sie,
+    bleibt ein vorhandener Bestand unter `./data/ext` dort, sonst gilt `<data_dir>/ext`."""
+
+    _ext_data_moved_to: Path | None = PrivateAttr(default=None)
+    _ext_data_choice: str | None = PrivateAttr(default=None)
+
+    def model_post_init(self, context: Any, /) -> None:
+        # Sonst läge der Ordner relativ zum Arbeitsordner, bei einer Installation ohne Docker also neben dem Programm.
+        # Liegen die Moduldaten nur noch am alten Ort, bleiben sie dort, bis jemand sie umzieht.
+        if "ext_data_dir" in self.model_fields_set:
+            return
+        new = self.data_dir / "ext"
+        if _uses_legacy_ext_dir(new, self.data_dir):
+            self.ext_data_dir = _LEGACY_EXT_DATA_DIR
+            self._ext_data_moved_to = new
+        else:
+            self.ext_data_dir = new
+        self._ext_data_choice = _EXT_PLACE_LEGACY if self._ext_data_moved_to else _EXT_PLACE_DATA_DIR
+
+    def remember_ext_data_dir(self) -> None:
+        """Hält den gewählten Ort der Moduldaten im Datenordner fest, solange dort noch keine gültige Markierung liegt."""
+        if self._ext_data_choice is None or _read_ext_place(self.data_dir) is not None:
+            return
+        marker = self.data_dir / EXT_PLACE_MARKER
+        tmp = marker.with_name(f".{EXT_PLACE_MARKER}.tmp")
+        try:
+            with open(tmp, "w", encoding="ascii") as fh:
+                fh.write(self._ext_data_choice + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, marker)
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+
+    def ext_data_dir_moved_to(self) -> Path | None:
+        """Der neue Ort der Moduldaten, wenn sie noch am alten liegen, sonst `None`."""
+        return self._ext_data_moved_to
 
     metrics_interval_s: int = 30
     """Takt des Verlaufs-Sammlers (core/metrics_history.py) für Hosts ohne eigene Historie beim Anbieter (z. B. den Pi per
@@ -462,8 +617,8 @@ _settings: Settings | None = None
 
 
 def default_timezone(settings: Settings | None = None) -> str:
-    """Vorgabe der Zeitzone, solange `system.timezone` nicht gesetzt ist: `NODVARD_DECK_TIMEZONE` (alt `LATTICE_TIMEZONE`),
-    sonst `TZ`, sonst `LOCAL_TIMEZONE`. Ein ungültiger Name wird mit Warnung übersprungen, nie zum Absturz."""
+    """Vorgabe der Zeitzone, solange `system.timezone` nicht gesetzt ist: `NODVARD_DECK_TIMEZONE`, sonst `TZ`, sonst
+    `LOCAL_TIMEZONE`. Ein ungültiger Name wird mit Warnung übersprungen, nie zum Absturz."""
     settings = settings or get_settings()
     for source, raw in (("NODVARD_DECK_TIMEZONE", settings.timezone), ("TZ", os.environ.get("TZ"))):
         if not raw:
@@ -481,3 +636,65 @@ def get_settings() -> Settings:
     if _settings is None:
         _settings = Settings()
     return _settings
+
+
+_LEGACY_EXT_DATA_DIR = Path("./data/ext")
+
+
+EXT_PLACE_MARKER = "ext-ort"
+_EXT_PLACE_LEGACY = "alt"
+_EXT_PLACE_DATA_DIR = "neu"
+
+
+def _read_ext_place(data_dir: Path) -> str | None:
+    try:
+        with open(data_dir / EXT_PLACE_MARKER, "rb") as fh:
+            raw = fh.read(16)
+    except OSError:
+        return None
+    value = raw.decode("ascii", "replace").strip()
+    return value if value in (_EXT_PLACE_LEGACY, _EXT_PLACE_DATA_DIR) else None
+
+
+def _uses_legacy_ext_dir(new: Path, data_dir: Path) -> bool:
+    if os.path.abspath(new) == os.path.abspath(_LEGACY_EXT_DATA_DIR):
+        return False
+    # Einmal gewählt bleibt der Ort, auch wenn eine Wiederherstellung ihn später leert.
+    place = _read_ext_place(data_dir)
+    if place is not None:
+        return place == _EXT_PLACE_LEGACY
+    # Eine unterbrochene Wiederherstellung hat den alten Ort womöglich schon geleert; ihr Rückweg braucht denselben Ort.
+    journal_target = _restore_journal_ext_target(data_dir)
+    if journal_target is not None:
+        if journal_target == os.path.abspath(_LEGACY_EXT_DATA_DIR):
+            return True
+        if journal_target == os.path.abspath(new):
+            return False
+    return _has_entries(_LEGACY_EXT_DATA_DIR)
+
+
+_RESTORE_JOURNAL = Path("restore") / "journal.json"
+_RESTORE_JOURNAL_MAX_BYTES = 1024**2
+
+
+def _restore_journal_ext_target(data_dir: Path) -> str | None:
+    """Der Ort der Moduldaten im Journal einer offenen Wiederherstellung (`core/backup/restore.py`), sonst `None`."""
+    try:
+        with open(data_dir / _RESTORE_JOURNAL, "rb") as fh:
+            raw = fh.read(_RESTORE_JOURNAL_MAX_BYTES + 1)
+        journal = json.loads(raw) if len(raw) <= _RESTORE_JOURNAL_MAX_BYTES else None
+    except (OSError, ValueError):
+        return None
+    plan = journal.get("plan") if isinstance(journal, dict) else None
+    for item in plan if isinstance(plan, list) else []:
+        if isinstance(item, dict) and item.get("name") == "ext" and isinstance(item.get("target"), str):
+            return item["target"]
+    return None
+
+
+def _has_entries(path: Path) -> bool:
+    try:
+        with os.scandir(path) as entries:
+            return next(entries, None) is not None
+    except OSError:
+        return False

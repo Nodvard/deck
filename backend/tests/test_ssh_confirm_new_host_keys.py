@@ -75,7 +75,7 @@ def _clean_state():
     host_check.reset_state()
 
 
-def test_setting_is_not_set_by_default_and_reads_both_env_names(monkeypatch):
+def test_setting_is_not_set_by_default_and_reads_only_the_new_name(monkeypatch):
     assert Settings().ssh_confirm_new_host_keys is None, "nicht gesetzt: die gespeicherte Einstellung gilt"
     monkeypatch.setenv("NODVARD_DECK_SSH_CONFIRM_NEW_HOST_KEYS", "")
     assert Settings().ssh_confirm_new_host_keys is None, "leer zählt als nicht gesetzt"
@@ -85,7 +85,7 @@ def test_setting_is_not_set_by_default_and_reads_both_env_names(monkeypatch):
     assert Settings().ssh_confirm_new_host_keys is True
     monkeypatch.delenv("NODVARD_DECK_SSH_CONFIRM_NEW_HOST_KEYS")
     monkeypatch.setenv("LATTICE_SSH_CONFIRM_NEW_HOST_KEYS", "1")
-    assert Settings().ssh_confirm_new_host_keys is True, "der alte Name gilt weiter"
+    assert Settings().ssh_confirm_new_host_keys is None, "der alte Name wird nicht mehr gelesen"
 
 
 @pytest.mark.asyncio

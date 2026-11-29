@@ -181,14 +181,17 @@ class ServerChecks:
             if settings.get("external_checks_enabled", True) and config.get("external_enabled", True):
                 previous = await load_baseline(self._ctx, host.id, "external")
                 try:
-                    data["external"] = await external.check_host(self._ctx, host.id, previous)
+                    data["external"] = await external.check_host(
+                        self._ctx, host.id, previous,
+                        scan_all_ports=settings.get("external_scan_all_ports", False),
+                    )
                 except Exception:
                     logging.getLogger(LOGGER).exception("shield_external_check_failed host=%s", host.id)
                     data["external"] = {"status": "error", "checked_at": time.time(), "open_ports": [],
                                         "new_ports": [], "certificates": [], "warnings": [],
                                         "error": "Die Außenprüfung ist fehlgeschlagen."}
                 if data["external"]["status"] in ("ok", "warning"):
-                    await save_baseline(self._ctx, host.id, "external", data["external"])
+                    await save_baseline(self._ctx, host.id, "external", external.merge_baseline(data["external"], previous))
             else:
                 saved = await load_baseline(self._ctx, host.id, "checks") or {}
                 data["external"] = saved.get("external")

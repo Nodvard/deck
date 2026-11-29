@@ -749,16 +749,16 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     vi.stubGlobal("fetch", richFetch([]));
     render(<ProxmoxNodePage />);
     const guest = await screen.findByText("docker");
-    await cardTable(guest.closest("table")!, []);
+    await cardTable(guest.closest("table")!, [], "min-[900px]");
     fireEvent.click(screen.getByRole("tab", { name: /Speicher/ }));
-    await cardTable((await screen.findByTestId("pool-local")).closest("table")!, ["Inhalt", "Belegung"]);
+    await cardTable((await screen.findByTestId("pool-local")).closest("table")!, ["Inhalt", "Belegung"], "min-[900px]");
     fireEvent.click(screen.getByRole("tab", { name: /Updates/ }));
     const packages = await screen.findByText(/Pakete anzeigen/);
     packages.closest("details")!.open = true;
-    await cardTable(packages.closest("details")!.querySelector("table")!, ["Version", "Beschreibung"]);
+    await cardTable(packages.closest("details")!.querySelector("table")!, ["Version", "Beschreibung"], "min-[900px]");
     fireEvent.click(screen.getByRole("tab", { name: /Aufgaben/ }));
     const task = await screen.findByTestId("task-UPID:pve2:4");
-    await cardTable(task.closest("table")!, ["Zeit", "Aufgabe", "Benutzer", "Status", "Dauer"]);
+    await cardTable(task.closest("table")!, ["Zeit", "Aufgabe", "Benutzer", "Status", "Dauer"], "min-[900px]");
   }, 30000);
 
   it("zeigt Knoten (kind=hypervisor) -- vorher fehlten sie komplett", async () => {
@@ -1330,5 +1330,5 @@ it("390 px: Verbindungsaktionen umbrechen in der Karte", async () => {
   fireEvent.click(await screen.findByRole("tab", { name: /Verbindungen/ }));
   const button = await screen.findByRole("button", { name: "Alte Tokens" });
   expect(button.parentElement).toHaveClass("flex-wrap");
-  await cardTable(button.closest("table")!, ["Adresse", "Zertifikat", "Token", "Aktiv"]);
+  await cardTable(button.closest("table")!, ["Adresse", "Zertifikat", "Token", "Aktiv"], "min-[900px]");
 }, 30000);

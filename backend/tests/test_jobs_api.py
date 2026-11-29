@@ -450,3 +450,66 @@ async def test_cancelling_a_run_is_audited(client, db_session):
 
     done = [e for e in await _cancel_entries(client, owner) if e["outcome"] == "success"]
     assert [(e["actor_id"], e["target_id"]) for e in done] == [(operator.id, run_id)]
+
+
+DUMMY_SECRET = "dummy-wert-aus-dem-lauf"
+
+
+async def _run_with(client, db_session, handler, *, params=None, key="leak-job"):
+    token = await _bootstrap_owner(client)
+    job = await jobs_service.upsert_job(
+        db_session, ext_id="test-ext", ext_job_key=key, name="Testjob", kind="ext",
+        schedule="*/5 * * * *", params=params or {}, enabled=True,
+    )
+    get_extension_runtime().scheduler.register("test-ext", key, handler)
+    run = (await client.post(f"/api/v1/jobs/{job.id}/run", headers=_auth_header(token))).json()
+    got = (await client.get(f"/api/v1/runs/{run['id']}", headers=_auth_header(token))).json()
+    output = (await client.get(f"/api/v1/runs/{run['id']}/output", headers=_auth_header(token))).json()["output"]
+    return got, output
+
+
+@pytest.mark.asyncio
+async def test_unexpected_error_text_stays_out_of_the_run(client, db_session):
+    async def handler(**kwargs):
+        raise RuntimeError(f"Verbindung mit {DUMMY_SECRET} abgelehnt")
+
+    got, output = await _run_with(client, db_session, handler)
+    assert got["status"] == "failed"
+    assert "RuntimeError" in got["error"] and "RuntimeError" in output
+    for text in (got["error"], output):
+        assert DUMMY_SECRET not in text
+        assert "Traceback" not in text
+
+
+@pytest.mark.asyncio
+async def test_parameter_values_stay_out_of_the_run_log(client, db_session):
+    async def handler(**kwargs):
+        return None
+
+    got, output = await _run_with(client, db_session, handler, params={"api_token": DUMMY_SECRET, "host": "srv"})
+    assert got["status"] == "succeeded"
+    assert DUMMY_SECRET not in output and "'srv'" not in output
+    assert "api_token" in output and "host" in output
+
+
+@pytest.mark.asyncio
+async def test_handler_message_stays_readable(client, db_session):
+    from nodvard_sdk.errors import NodvardError
+
+    async def handler(**kwargs):
+        raise NodvardError("Das Skript lief auf keinem Server.")
+
+    got, output = await _run_with(client, db_session, handler)
+    assert got["error"] == "Das Skript lief auf keinem Server."
+    assert "Das Skript lief auf keinem Server." in output
+
+
+@pytest.mark.asyncio
+async def test_result_is_logged_only_by_type(client, db_session):
+    async def handler(**kwargs):
+        return {"token": DUMMY_SECRET}
+
+    got, output = await _run_with(client, db_session, handler)
+    assert got["status"] == "succeeded"
+    assert DUMMY_SECRET not in output and "token" not in output
+    assert "Ergebnis: dict" in output

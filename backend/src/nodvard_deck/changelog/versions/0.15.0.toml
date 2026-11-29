@@ -1,0 +1,618 @@
+version = "0.15.0"
+date = "2026-11-28"
+title = "Bots, Docker-Ereignisse und viele Korrekturen"
+
+[[entries]]
+kind = "behoben"
+text = "Veraltete Proxy- und Cookie-Vorgaben führen vor dem Start zu einem Umstellungshinweis, statt beim Update den Sitzungsschutz still zu verändern. Leere alte Proxy-Vorgaben bleiben ein Hinweis und verhindern den Start nicht."
+
+[[entries]]
+kind = "behoben"
+text = "Bereits durch neue Einstellungsnamen übersteuerte Altwerte verhindern den Start nach einem Update nicht mehr. Bei einem abweichenden alten Datenordner oder automatisch vorgegebenen Datenbank- und Schlüsselpfaden bleibt der Start gesperrt, auch wenn das Image, Startskript oder der Dienst ohne Docker den neuen Namen vorgibt."
+
+[[entries]]
+kind = "behoben"
+text = "Gleiche Daten- und Schlüsselwerte unter alten und neuen Einstellungsnamen erlauben den Start auch dann, wenn der alte Name aus der Prozessumgebung und der neue aus der .env stammt. Leere vorrangige neue Werte lassen die Startsperre nicht mehr durch einen unwirksamen .env-Ersatz umgehen."
+
+[[entries]]
+kind = "behoben"
+text = "Auch leere alte Daten- und Schlüsseleinstellungen aus der Prozessumgebung verhindern den Start, wenn neue Namen in der .env auf andere Werte zeigen. So wechselt Deck beim Update nicht unbemerkt den Datenort."
+
+[[entries]]
+kind = "sicherheit"
+text = "Deck schützt die nur im Arbeitsspeicher gehaltenen Schlüssel für Anmeldebremsen mit einem bei jedem Start zufällig erzeugten Geheimnis."
+
+[[entries]]
+kind = "verbessert"
+text = "Downloads wie Protokollexporte und Wiederherstellungscodes nutzen jetzt denselben Speicherweg. Im Browser speicherst du sie wie gewohnt."
+bereich = "kern"
+prs = [845]
+
+[[entries]]
+kind = "verbessert"
+text = "Der gemeinsame Speicherweg für Downloads bereitet die Testversion der Handy-App vor."
+bereich = "deck"
+prs = [845]
+
+[[entries]]
+kind = "sicherheit"
+text = "Beim Anwenden werden Bot-Geheimnisse ohne Rückgabe an Deck auf den Server geschrieben."
+bereich = "gameserver"
+
+[[entries]]
+kind = "behoben"
+text = "Speicherversuche für unbekannte Bots belegen keine zusätzlichen Sperren mehr."
+bereich = "gameserver"
+
+[[entries]]
+kind = "behoben"
+text = "Die Gameserver-Erweiterung lässt sich mit der Bots-Seite wieder aktivieren."
+bereich = "gameserver"
+
+[[entries]]
+kind = "behoben"
+text = "Bot-Geheimnisse bleiben erhalten, wenn beim Löschen die Dateien nicht entfernt werden können."
+bereich = "gameserver"
+
+[[entries]]
+kind = "neu"
+text = "Bots lassen sich starten, stoppen, neu starten, reparieren und löschen. Speicher, CPU und Autostart werden mit Anwenden übernommen."
+bereich = "gameserver"
+
+[[entries]]
+kind = "neu"
+text = "Die Bots-Seite zeigt Zustand und Auslastung, findet vorhandene Bots und meldet fehlende Container oder wiederholte Abstürze."
+bereich = "gameserver"
+
+[[entries]]
+kind = "sicherheit"
+text = "Beim fehlgeschlagenen Anlegen eines Bots bleiben Container und Netze anderer Installationen erhalten, auch bei gleichem Bot-Namen."
+bereich = "gameserver"
+
+[[entries]]
+kind = "sicherheit"
+text = "Aktionen auf einem Server lassen sich nur noch mit dem Recht anstoßen, Server anzusehen. Konten ohne dieses Recht erfahren dabei nicht mehr, welche Server und Aktionen es gibt."
+
+[[entries]]
+kind = "verbessert"
+text = "Module senden Live-Nachrichten nur noch unter ihrem heutigen Namen, nicht mehr zusätzlich unter einem früheren. Eine Seite, die seit einer Umbenennung offen ist, bekommt ihre Live-Daten erst nach dem Neuladen wieder. Wer ein eigenes umbenanntes Modul hat: Seine Kacheln müssen den neuen Namen im Live-Kanal tragen."
+
+[[entries]]
+kind = "verbessert"
+text = "Die alten Namen der Einstellungen aus der Zeit vor Nodvard Deck werden nicht mehr gelesen."
+
+[[entries]]
+kind = "verbessert"
+text = "Die Startseite zeigt dem Inhaber, welche alten Einstellungsnamen er noch umbenennen sollte."
+bereich = "deck"
+
+[[entries]]
+kind = "sicherheit"
+text = "Alte Namen für Datenpfade, Schlüssel, Anmeldegeheimnis oder Sitzungsschutz können den Start ohne wirksamen Ersatz sperren. Ein ausdrücklich gesetzter neuer Wert kann einen abweichenden alten Wert ersetzen. Bei abweichenden alten Werten zählen automatisch gesetzte Pfade des Startskripts oder Dienstes als fehlender Ersatz. Das Startprotokoll und die Notseite nennen die umzubenennenden Einstellungen. Deck bricht vor Änderungen an Datenbank und Schlüsseln ab."
+
+[[entries]]
+kind = "neu"
+text = "Die Dateien deiner Bots erscheinen im Dateimanager: je Bot-Server eine Quelle mit dem Code- und dem Daten-Ordner jedes Bots. Im Code-Ordner kannst du Dateien hochladen, ersetzen, umbenennen und löschen und Ordner anlegen, der Daten-Ordner lässt sich ansehen und herunterladen. Der Knopf „Dateien“ in der Bot-Karte führt direkt hin."
+bereich = "gameserver"
+
+[[entries]]
+kind = "sicherheit"
+text = "Im Dateimanager der Bots bleiben die Datei mit den Geheimnissen, die Angaben von Deck zum Bot und Verknüpfungen gesperrt. Jeder Pfad wird direkt vor dem Zugriff auf dem Server geprüft, und jede Änderung an den Dateien eines Bots steht im Protokoll."
+bereich = "gameserver"
+
+[[entries]]
+kind = "neu"
+text = "Neue Seite „Bots“ im Modul Gameserver: Du kannst eigene Bots, zum Beispiel für Discord, aus einer Vorlage auf einem Linux-Server mit Docker anlegen. Den Server markierst du dafür mit „bots“."
+bereich = "gameserver"
+
+[[entries]]
+kind = "neu"
+text = "Jeder Bot hat eine Konsole: Der Live-Log läuft mit, lässt sich anhalten und durchsuchen, und bekannte Geheimnisse erscheinen darin als ***."
+bereich = "gameserver"
+
+[[entries]]
+kind = "neu"
+text = "Aus der Konsole öffnest du eine Shell im Container des Bots. Sie läuft als der Benutzer des Bots."
+bereich = "gameserver"
+
+[[entries]]
+kind = "sicherheit"
+text = "Der Live-Log eines Bots endet von selbst, sobald dir das Recht entzogen wird, du dich abmeldest, der Bot gelöscht wird oder sich eines seiner Geheimnisse im Tresor ändert. Im letzten Fall bleibt er zu, bis du „Anwenden“ wählst."
+bereich = "gameserver"
+
+[[entries]]
+kind = "neu"
+text = "Docker: Neuer Reiter „Ereignisse“. Er zeigt, was Docker auf einem Server zuletzt getan hat, etwa gestartet, mit Fehler beendet, wegen vollem Speicher abgebrochen, ungesund, Image geholt oder Netz verbunden. Filter nach Zeitraum, Art, Name und „nur Probleme“, nur zum Lesen."
+
+[[entries]]
+kind = "neu"
+text = "Docker: In den Details eines Containers lässt sich die Neustart-Regel ändern (nie, immer, außer manuell gestoppt, bei Fehler). Das läuft über die Freigabe. Bei Stack-Containern gilt wieder die Regel aus der Compose-Datei, sobald Compose den Container neu erstellt. Bei „Anwenden“ kann Compose einen unveränderten Container weiterverwenden."
+
+[[entries]]
+kind = "neu"
+text = "Bei „Mit Snapshot aktualisieren“ legt Nodvard Shield vor dem Update eines Proxmox-Gasts mit eigenem SSH-Zugang einen Snapshot an. Für „Zurücksetzen“ und „Snapshot verwerfen“ brauchst du jeweils eine eigene Freigabe. Shield zeigt „Snapshot verwerfen“ nur, wenn der jüngste relevante Lauf fehlgeschlagen ist und einen gespeicherten Snapshot-Eintrag hat."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Dauert ein Update länger, als Deck wartet, fragt Deck auch nach einem eigenen Neustart weiter nach und trägt das Ergebnis nach, statt den Lauf als fehlgeschlagen stehen zu lassen."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Proxmox-Gäste, die Deck noch nie erfolgreich auf Updates geprüft hat, stehen in der Update-Zentrale jetzt als „noch nicht geprüft“ da und nicht mehr als „aktuell“."
+bereich = "shield"
+
+[[entries]]
+kind = "sicherheit"
+text = "Proxmox: Snapshot-Namen werden schon beim Anlegen streng geprüft, nicht erst beim Zurückrollen und Löschen."
+bereich = "proxmox"
+
+[[entries]]
+kind = "neu"
+text = "Nodvard Shield zeigt im Reiter Updates die Proxmox-Gäste: ob sie laufen, wie Deck sie erreichen würde und welche ohne Zugang sind. Hier wird noch nichts geändert."
+bereich = "shield"
+
+[[entries]]
+kind = "sicherheit"
+text = "Das Protokoll eines Job-Laufs zeigt bei einem unerwarteten Fehler nur noch die Art des Fehlers und keine Einzelheiten mehr, von den Einstellungen des Laufs nur noch die Namen. Wer einem Fehler nachgehen will, findet die Einzelheiten im Container-Protokoll."
+bereich = "deck"
+
+[[entries]]
+kind = "sicherheit"
+text = "Die Anmeldeseite warnt jetzt, wenn die Verbindung unverschlüsselt ist und Passwort und Code mitgelesen werden könnten; bei HTTP bleibt der Hinweis auch bei einer verzögerten oder fehlgeschlagenen Verbindungsprüfung sichtbar."
+
+[[entries]]
+kind = "sicherheit"
+text = "Deck erkennt einen Rechner, auf dem es ohne Docker läuft, und setzt ihn deshalb nie auf einen Snapshot zurück und startet dort Docker nicht neu."
+bereich = "deck"
+
+[[entries]]
+kind = "verbessert"
+text = "Deck unterscheidet Docker-Installationen von Installationen ohne Docker, etwa direkt in einem Proxmox-Container."
+bereich = "deck"
+
+[[entries]]
+kind = "verbessert"
+text = "Die Daten der Module liegen im Datenordner, auch wenn dieser an einem anderen Ort eingestellt ist. Liegen sie bei dir noch am alten Ort, benutzt Deck sie dort weiter und schreibt beim Start ins Protokoll, wie du sie umziehst."
+
+[[entries]]
+kind = "sicherheit"
+text = "Module mit freiem Netzzugang erreichen die internen Adressen des Rechners (localhost, link-lokal) nicht mehr, auch nicht über einen Namen oder eine ungewöhnliche Schreibweise. Braucht ein Modul so eine Adresse, muss es sie in seinen Rechten eigens nennen; die Rechte eines Moduls stehen bei ihm in der Liste der Erweiterungen. Hast du bei einem Modul localhost oder 127.0.0.1 eingetragen, nimm stattdessen die Adresse deines Rechners im Heimnetz."
+bereich = "deck"
+
+[[entries]]
+kind = "sicherheit"
+text = "Nodvard Shield erreicht einen KI-Dienst auf demselben Rechner (Ollama oder OpenAI-kompatibel unter 127.0.0.1) weiterhin, weil es diese Adresse jetzt ausdrücklich in seinen Rechten nennt. Das gilt nach dem Update ohne eigene Rückfrage."
+bereich = "shield"
+
+[[entries]]
+kind = "sicherheit"
+text = "Shield verschiebt Funde bei neuen Installationen nicht mehr automatisch in die Quarantäne: Ein Fund bleibt offen, du bekommst eine Meldung und entscheidest selbst. Hat Shield bei dir schon geprüft oder etwas gefunden, ändert sich nichts."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Erweiterungen, die diese Version nicht mehr mitbringt (zum Beispiel Netzwerk), tauchen ausgeschaltet nicht mehr in der Liste auf; ist so eine noch eingeschaltet, steht ein verständlicher Satz dabei und sie lässt sich ausschalten."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Angeforderte, aber nie benutzte Terminal-Zugänge füllen den Speicher des Dashboards nicht mehr unbegrenzt."
+
+[[entries]]
+kind = "sicherheit"
+text = "Viele unbenutzte Terminal-Zugänge eines Nutzers verdrängen keine noch gültigen Zugänge anderer Nutzer mehr; weitere Anfragen werden bei erreichter Grenze abgelehnt."
+
+[[entries]]
+kind = "sicherheit"
+text = "Die Erinnerung an ablaufende Tresor-Einträge nennt nur noch Name und Ablaufdatum. Ältere Meldungen zeigen einen allgemeinen Hinweis zum Tresor, auch wenn sie noch keine Meldungsart tragen. Beschreibung und wozu der Eintrag gehört stehen weiter auf der Tresor-Seite, zu der auch ältere Meldungen jetzt führen."
+
+[[entries]]
+kind = "sicherheit"
+text = "Der Dateimanager prüft beim Anlegen eines Ordners und beim Verschieben, ob ein anderes Konto einen Ordner im Zielpfad austauschen könnte. Bei Konten ohne root kann das abgelehnt werden, wenn sich das Anmeldekonto auf dem Server nicht feststellen lässt."
+bereich = "terminal"
+
+[[entries]]
+kind = "neu"
+text = "Die Demo zeigt Beispieldaten für Proxmox, Server-Zustand, Dienste und Backups, auch im Backup-Widget und in der Übersicht; Beispiel-Backups haben einen lesbaren Verlauf mit Fehlerursache und können nur angesehen werden. Bereits angelegte Demos erhalten die neuen Inhalte beim erneuten Anlegen oder beim Start im Demo-Modus ebenfalls."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Auf echte Adressen umgestellte Beispiel-Server liefern keine ausgedachten Messwerte mehr."
+
+[[entries]]
+kind = "behoben"
+text = "Echte Backup-Jobs und Verbindungsfehler bleiben neben Beispieldaten sichtbar, auch wenn der Beispiel-Webserver gelöscht wurde."
+bereich = "backups"
+
+[[entries]]
+kind = "behoben"
+text = "Beim Anlegen echter Backup-Jobs werden Beispielspeicher nicht mehr vorgeschlagen."
+bereich = "backups"
+
+[[entries]]
+kind = "behoben"
+text = "Discord-Bots erhalten ihr Token aus dem Tresor; auch bei älteren Bot-Metadaten ohne Geheimnisnamen lassen sich nach einer Übernahme fehlende Geheimnisse erneut setzen und anwenden. Neue Bots speichern die benötigten Geheimnisnamen direkt in ihren Metadaten."
+bereich = "gameserver"
+
+[[entries]]
+kind = "behoben"
+text = "Bots lassen sich auch mit manuell angelegten Tokens vollständig löschen. Diese Tresor-Einträge bleiben erhalten; eigene Bot-Geheimnisse werden weiterhin gelöscht."
+bereich = "gameserver"
+
+[[entries]]
+kind = "verbessert"
+text = "Das Dock-Repository enthält jetzt die Hinweise zum Mitmachen, Verhalten und Melden von Sicherheitsproblemen sowie Vorlagen für neue Anliegen."
+
+[[entries]]
+kind = "behoben"
+text = "Die Dock-Anleitungen verlinken wieder auf die Sicherheitsrichtlinie. Die Entwicklungsanleitung erklärt den benötigten Deck-Quellbaum und führt zur passenden Anleitung."
+
+[[entries]]
+kind = "behoben"
+text = "Die neuen Versionshinweise für Dock enthalten nur Änderungen an dort verfügbaren Funktionen."
+bereich = "kern"
+
+[[entries]]
+kind = "behoben"
+text = "Das Audit unterscheidet Verbindungsfehler und Zeitlimits bei Docker-Aktionen."
+
+[[entries]]
+kind = "behoben"
+text = "Die Docker-Containertabelle zeigt Überschriften und Aktionen mit klaren Abständen."
+
+[[entries]]
+kind = "sicherheit"
+text = "Updates einzelner Docker-Container erfordern die Freigabestufe „Hoch“ nur bei Datenspeichern, die am Image- oder Dienstnamen erkannt werden, etwa Redis, PostgreSQL oder MariaDB."
+bereich = "docker"
+
+[[entries]]
+kind = "verbessert"
+text = "Die Docker-Demo zeigt Container und einen Stack mit Beispieldaten."
+
+[[entries]]
+kind = "behoben"
+text = "Der Beispiel-Webserver und seine Container erscheinen mit der zusätzlichen Markierung „docker-bedienen“ nur einmal und behalten den Modus „Nur bedienen“."
+
+[[entries]]
+kind = "behoben"
+text = "In Docker legt `NODVARD_DECK_DATA_DIR` den Datenordner beim Start fest. Die SQLite-Datenbank und die Schlüsseldateien liegen standardmäßig unter `/app/data`. Ihre Pfade lassen sich separat über `NODVARD_DECK_DATABASE_URL`, `NODVARD_DECK_MASTER_KEY_PATH`, `NODVARD_DECK_VAULT_KEYRING_PATH` und `NODVARD_DECK_JWT_SECRET_PATH` einstellen. Behalte beim Update die bisherigen Pfade und Einhängepunkte für Datenordner, Datenbank und Schlüssel bei. Meldet das Startskript einen abweichenden Pfad, gleiche `NODVARD_DECK_DATA_DIR` mit dem Pfad beim Start ab."
+
+[[entries]]
+kind = "behoben"
+text = "Bei fehlenden Schreibrechten auf einen eigenen Datenordner erklärt die Startmeldung die passende Rechtekorrektur."
+
+[[entries]]
+kind = "behoben"
+text = "Docker: Der Reiter Images zeigt die Plattenbelegung laut Docker und zählt geteilte Schichten nur einmal. Eine Erklärung unterscheidet die Belegung von den Größen einzelner Images."
+
+[[entries]]
+kind = "behoben"
+text = "Docker erkennt Portainer-Stacks auch dann, wenn ein anderer Container desselben Projekts einen Pfad auf dem Server trägt."
+
+[[entries]]
+kind = "behoben"
+text = "Die Compose-Prüfung weist bei eigenen Volume-Namen auf mögliche gemeinsame Nutzung hin, ohne eine fremde Stack-Zugehörigkeit zu behaupten."
+
+[[entries]]
+kind = "behoben"
+text = "Portainer-Umzüge speichern ihr Ziel vor dem Ausrollen und verhindern währenddessen das Aufheben der Übernahme; ein Teilumzug lässt sich auch nach einer fehlgeschlagenen Zustandsabfrage über Herunterfahren und Anwenden fortsetzen."
+
+[[entries]]
+kind = "behoben"
+text = "Docker zeigt Plattengrößen in denselben dezimalen Einheiten wie die Docker-Speicherübersicht; Arbeitsspeicher bleibt in binären Einheiten."
+
+[[entries]]
+kind = "behoben"
+text = "Die Details gestoppter Docker-Container zeigen konfigurierte Ports und keinen alten Gesundheitszustand mehr. Ein älteres Hilfsskript wird korrekt als veraltet erkannt und bleibt nutzbar; für die Portanzeige führe den Einrichtungsbefehl auf dem Server erneut aus."
+
+[[entries]]
+kind = "behoben"
+text = "Die Docker-Speichertafel zeigt Image-Namen korrekt und je Aufräumknopf eine kurze Vorschau; bekannte Kandidaten, unbekannte Nutzung und Dockers gesamte Platzschätzung werden klar unterschieden."
+
+[[entries]]
+kind = "behoben"
+text = "Pi-hole meldet vorhandene Domains wieder verständlich und bestätigt Einträge nur nach einer gültigen Antwort."
+bereich = "pihole"
+
+[[entries]]
+kind = "behoben"
+text = "Uptime Kuma zeigt pausierte Monitore getrennt von Wartungen, und das Inventar erkennt Arbeitsspeicher mit üblicher Reserve zuverlässiger."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Die Dateisuche durchsucht per SSH auch Dateien ohne Endung, überspringt Sonderdateien und Inhalte mit NUL-Bytes und begrenzt langsame Lesezugriffe zeitlich."
+bereich = "terminal"
+
+[[entries]]
+kind = "dokumentation"
+text = "Die englischen Versionshinweise für 0.14.0 sind vollständig, die englische Kurzfassung im Changelog und der Verweis in der Doku-Übersicht sind nachgetragen."
+bereich = "deck"
+
+[[entries]]
+kind = "dokumentation"
+text = "Die Shield-Anleitung und die Versionshinweise sagen jetzt gleich in der Überschrift, dass die externe Prüfung aus dem Heimnetz und nicht aus dem Internet läuft. Die Fehlersuche nennt keine Handy-App mehr."
+bereich = "shield"
+
+[[entries]]
+kind = "verbessert"
+text = "Eine gemeinsame Übersicht führt zu Deck-, Paket- und Container-Updates und weist auf ungeprüfte Server, nicht unterstützte Paketmanager sowie nicht prüfbare oder veraltete Container-Ergebnisse hin."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Lange Meldungslisten zeigen ihre Gesamtzahl und weitere Seiten an. Ältere Meldungen lassen sich direkt nachladen, auch im Filter für ungelesene Meldungen und wenn andere Nutzer während des Ladens Meldungen lesen oder löschen."
+
+[[entries]]
+kind = "behoben"
+text = "Beim Nachladen werden bereits geladene Meldungen und ihre Gesamtzahl aktualisiert. Meldungen, die andere Nutzer inzwischen gelöscht oder als gelesen markiert haben, bleiben dadurch nicht veraltet in der Liste stehen."
+
+[[entries]]
+kind = "sicherheit"
+text = "Gast-Eingriffe über GuestOps brauchen eine aktive Aktionsfreigabe für genau diesen Gast. Zurücksetzen auf Snapshots ist nur unter HIGH erlaubt. Das Protokoll nennt das aufrufende Modul und kürzt Fehlertexte. Nicht lesbare Aufgaben- und Snapshot-Listen werden als Fehler gemeldet."
+bereich = "proxmox"
+
+[[entries]]
+kind = "sicherheit"
+text = "Starten, Herunterfahren sowie Anlegen und Löschen von Gast-Snapshots über andere Module brauchen eine freigegebene Aktion ab Stufe Mittel. Niedrige Aktionen erlauben keine Gast-Eingriffe mehr. Zurücksetzen bleibt ausschließlich unter Hoch erlaubt, auch Kritisch reicht dafür nicht."
+bereich = "proxmox"
+
+[[entries]]
+kind = "behoben"
+text = "Auf Handys nutzen Server-Karten die ganze Breite, und Widgets mit automatischer Höhe lassen unter ihrem Inhalt keine feste Leerfläche mehr stehen; selbst gewählte Höhen bleiben wirksam."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Die Anleitung nennt für die Erst-Einrichtung jetzt richtig sieben Schritte."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Versionen ohne eigenen Titel erhalten unter „Was ist neu“ eine verständliche Überschrift."
+
+[[entries]]
+kind = "behoben"
+text = "Die Installation erklärt Image-Größen ohne einen unzutreffenden festen Wert und unterscheidet Download und lokale Anzeige. Auch die deutschen und englischen Startanleitungen verzichten auf die falsche Größenangabe."
+
+[[entries]]
+kind = "sicherheit"
+text = "Das Deck-Image erhält die Sicherheitskorrekturen für die Kerberos-Bibliotheken."
+bereich = "deck"
+
+[[entries]]
+kind = "sicherheit"
+text = "Das Dock-Image erhält bei jeder Veröffentlichung die aktuellen Sicherheitsupdates für seine Systempakete."
+
+[[entries]]
+kind = "verbessert"
+text = "Die Lizenzübersicht berücksichtigt auch die aktualisierten Bibliotheken der Dokumenten-Erweiterung."
+bereich = "documents"
+
+[[entries]]
+kind = "behoben"
+text = "LXC-Container zeigen Messwerte des Knotens nicht mehr als eigene Werte an und lösen keine zusätzlichen Temperaturwarnungen für dessen Sensoren aus."
+bereich = "system"
+
+[[entries]]
+kind = "verbessert"
+text = "Erweiterungen erhalten bei unbekannten Manifest-Fähigkeiten eine gezielte Fehlermeldung."
+
+[[entries]]
+kind = "dokumentation"
+text = "Ein geprüftes minimales SDK-Beispiel erleichtert eigene Erweiterungen."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Beim Update bleiben vorhandene Moduldaten auch bei einem abweichenden Datenordner am bisherigen Ort erreichbar."
+
+[[entries]]
+kind = "behoben"
+text = "Die Nextcloud-Kachel bietet gleiche oder ältere Versionen nicht mehr als Update an."
+bereich = "nextcloud"
+
+[[entries]]
+kind = "behoben"
+text = "Der Nextcloud-Dateimanager öffnet Dateien und Ordner auch bei Benutzernamen mit Leerzeichen oder Umlauten richtig."
+bereich = "nextcloud"
+
+[[entries]]
+kind = "behoben"
+text = "Node.js-Botvorlagen starten auch nach Änderungen der Abhängigkeiten ohne mitgelieferte Lockdatei wieder korrekt."
+bereich = "gameserver"
+
+[[entries]]
+kind = "behoben"
+text = "Die Notseite liest ihre HSTS-Einstellung nur beim Start und bleibt auch bei langen Leerzeichenfolgen in der .env zügig erreichbar."
+
+[[entries]]
+kind = "behoben"
+text = "Die Prüfung der SSH-Härtung hinterlässt als root keine Hilfsdateien mehr auf dem Server. Die neue Hilfsskript-Version wird auch auf bereits eingerichteten Servern als Aktualisierung erkannt."
+bereich = "shield"
+
+[[entries]]
+kind = "dokumentation"
+text = "Eine neue Anleitung und Vorlage erklären den Betrieb von Deck auf einem Pelican Panel mit genau einem zugewiesenen Port."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Das Pelican-Abbild bringt sein Startskript mit, findet die Migrationen auch bei anderem Startordner und legt Datenbank, Schlüssel und Moduldaten im dauerhaften Datenordner ab. Die leere Cookie-Vorgabe des Eggs lässt die automatische Erkennung zu."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Das Pelican-Abbild lässt sich auch aus einem unter Windows ausgecheckten Quellcode bauen und starten; Stoppen und Neustarten im Panel beenden Deck sauber."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Die Proxmox-Auslastungskachel zeigt fehlende Messwerte nicht mehr als 0 % an."
+bereich = "proxmox"
+
+[[entries]]
+kind = "behoben"
+text = "Die Dienste lxcfs, pve-cluster, pveproxy und pvedaemon lassen sich im Server-Zustand nicht mehr neu starten. Richte Server mit der engen sudo-Regel einmal mit „Root-Rechte ohne Passwort“ neu ein, damit Dienst-Neustarts mit dem aktuellen Hilfsskript weiter funktionieren."
+bereich = "system"
+
+[[entries]]
+kind = "behoben"
+text = "Das Proxmox-Konfigurationsdateisystem zählt im Server-Zustand nicht mehr als Platte und löst keine Plattenwarnung mehr aus."
+bereich = "system"
+
+[[entries]]
+kind = "neu"
+text = "Nodvard Deck lässt sich mit einem geführten Befehl in einem unprivilegierten Proxmox-Container installieren und startet nach einem Neustart des Proxmox-Knotens automatisch. Danke für die Idee aus Discord."
+bereich = "deck"
+
+[[entries]]
+kind = "dokumentation"
+text = "Die Installationsanleitung erklärt den neuen Proxmox-Weg, seinen Trockenlauf und die Aktualisierung auf eine neue Version; für Einrichtungscode und Updates zeigt das Skript den Zugang über die Shell des Proxmox-Knotens an."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Proxmox liest die Zahl wartender Updates aus der Paketliste und lädt sie eine Minute nach Abschluss des letzten Abrufs sowie beim Zurückkehren zur Knotenseite neu. Auch langsame Antworten werden angezeigt; weitere Abrufe warten auf den laufenden. Bei Abruffehlern bleibt der letzte bekannte Stand mit Zeitpunkt als veraltet gekennzeichnet."
+bereich = "proxmox"
+
+[[entries]]
+kind = "behoben"
+text = "Entfernte Proxmox-Knoten verschwinden auch aus dem gemerkten Update-Stand; dessen Speicher ist begrenzt. Nach Einstellungsänderungen wird der Stand verworfen, damit neu angelegte oder geänderte Verbindungen keine Update-Zahlen eines anderen Servers übernehmen. Gleichzeitige Abrufe überschreiben keinen neueren Stand mehr. Der Neustart-Hinweis bleibt auch bei teilweise veralteten Daten sichtbar."
+bereich = "proxmox"
+
+[[entries]]
+kind = "behoben"
+text = "Auf schmalen Bildschirmen brauchen Beispieldaten-Hinweis, Suche und Einstellungen weniger Platz. Die Details der Beispieldaten lassen sich auch im Querformat öffnen. Bei gesperrtem Browserspeicher bleibt die Oberfläche bedienbar."
+
+[[entries]]
+kind = "behoben"
+text = "Fehlende Server-Messwerte brauchen auf schmalen Bildschirmen weniger Platz. Die Server-Kennzahl nennt auch unbekannte, nicht erreichbare und ausgeschaltete Gäste und unterscheidet weiterhin noch nicht geprüfte Server von unbekannten Zuständen. Ohne Messwerte bleiben die Tabellenspalten auf breiten Bildschirmen richtig zugeordnet."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Tabellen in Erweiterungen bleiben auf schmalen Bildschirmen lesbar, auch bei langen Fehlertexten ohne Leerzeichen."
+
+[[entries]]
+kind = "behoben"
+text = "Der Shield-Verlauf bleibt auf schmalen Bildschirmen lesbar, auch bei langen Fehlertexten ohne Leerzeichen."
+bereich = "shield"
+
+[[entries]]
+kind = "sicherheit"
+text = "Der Server-Status zeigt bei Hilfsskripten jetzt, ob sudo ihren Inhalt mit einer Prüfsumme bindet."
+bereich = "kern"
+
+[[entries]]
+kind = "verbessert"
+text = "Shield kann unter Erweitert alle 65.535 TCP-Ports prüfen; wegen der zusätzlichen Verbindungen und möglicher Firewall- oder Einbruchschutzmeldungen ist die Option standardmäßig aus."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Bei erreichter Zeitgrenze bleiben geprüfte Ports eines erreichbaren Servers als Teilergebnis vergleichbar; ungeprüfte Ports behalten ihren bisherigen Vergleichsstand. Für Zertifikatsprüfungen bleibt ausreichend Zeit."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield schaltet auf Debian den zusätzlichen einmaligen Freshclam-Dienst auch über das Hilfsskript bei Installation und Signaturaktualisierung erst ab, wenn der dauerhafte Dienst eingeschaltet ist und läuft. Danke an GitHub-Nutzer Papxx für die Meldung."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Scheitert der Start des dauerhaften Freshclam-Dienstes nach einer Signaturaktualisierung, meldet Shield einen Fehler und erhält den bisherigen Aktualisierungstimer. Der Dienstfehler bleibt im Server-Zustand sichtbar."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Die Serverprüfung erkennt das bisherige Shield-Hilfsskript als veraltet und bietet die aktualisierte Fassung an."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield repariert bei der ClamAV-Einrichtung auch einen bereits entstandenen Konflikt zwischen dauerhaften und einmaligen Signaturupdates. Die bestätigte Signatur-Aktualisierung schaltet automatische Updates auch dann wieder ein, wenn sie zuvor deaktiviert waren."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Die Update-Ansicht bleibt bei einem nicht lesbaren Proxmox-Knotenstatus nutzbar und zeigt beim betroffenen Gast einen Hinweis."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Der Einbruchschutz erkennt an das Loopback-Gerät gebundene Ports als lokal."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Die Außenprüfung prüft TLS 1.0 und TLS 1.1 auch bei lokalen Protokollsperren und meldet eindeutig abgelehnte Protokolle nicht mehr als unvollständig geprüft."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield bietet „Ordner ausnehmen“ an jedem offenen Fund außerhalb geschützter Ordner an. Nach zwei Rückfragen wird der Elternordner auf allen Servern von künftigen Scans ausgenommen; offene Funde darin und in Unterordnern werden nur auf dem gewählten Server geschlossen."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield meldet fehlenden Speicherplatz beim Verschieben in die Quarantäne auch bei direkter root-Anmeldung und anderer Serversprache korrekt."
+bereich = "shield"
+
+[[entries]]
+kind = "verbessert"
+text = "Nodvard Shield liest die Ubuntu-Sicherheitsdaten für mehrere Server mit derselben Ubuntu-Version nur einmal ein und behält nur die zuletzt geprüfte Version im Arbeitsspeicher."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Die Paket-Update-Suche endet bei ausbleibender Serverantwort mit einem Zeitlimit."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Der Shield-Wochenbericht enthält jetzt den gespeicherten Neustartbedarf, SSH-Auffälligkeiten und Sicherheitsereignisse aus dem Berichtszeitraum. Fehlende Daten in älteren Berichten bleiben als unbekannt erkennbar."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Bei Servern ohne unterstützten Paketmanager zeigt der Shield-Wochenbericht den Neustartbedarf als unbekannt an."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Die Serverübersicht meldet stark belegten Swap nur noch zusammen mit knappem verfügbarem RAM. Ausgelagerte Daten bei reichlich verfügbarem RAM lösen keinen falschen Hinweis mehr aus."
+bereich = "system"
+
+[[entries]]
+kind = "behoben"
+text = "Nach einem Update erscheinen nicht mehr mitgelieferte Erweiterungen ohne Fehlermeldung, ihre Einstellungen bleiben erhalten. Sie lassen sich auch in bereits geöffneten Tabs weiterhin ausschalten, damit sie bei einer späteren Rückkehr ausgeschaltet bleiben. Alte Seitenlinks erklären das fehlende Modul und führen Verwalter zu den Erweiterungseinstellungen."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Fehlende Module zählen in „Erste Schritte“ nicht mehr als eingerichtet, auch beim Push-Schritt. Hinweise an eingelesenen Servern und im Löschen-Dialog erkennen fehlende Anbieter ebenfalls."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Ein defektes Manifest wird auch bei umbenannten Modulen mit alter Speicherkennung als Ladefehler angezeigt, statt das Modul als nicht mehr vorhanden zu melden. Das gilt bereits beim ersten Update auf den neuen Namen, wenn die Kennungen im defekten Manifest noch lesbar sind."
+bereich = "deck"
+
+[[entries]]
+kind = "dokumentation"
+text = "Die Anleitung zum Update-Helfer enthält jetzt ein Skript, das den nötigen Schlüssel für Updates unter Linux und Git Bash automatisch mit passenden Benutzerrechten einrichtet, auch für Portainer ohne Compose-Datei."
+bereich = "deck"
+
+[[entries]]
+kind = "verbessert"
+text = "Die Selbst-Update-Ansicht erklärt Voraussetzungen und nächste Schritte, ohne ungeprüfte Installationsschlüssel als eingerichtet anzuzeigen."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Schlägt das Nachladen des Helferstatus fehl, zeigt die Voraussetzungenliste Erreichbarkeit und Update-Bereitschaft als nicht geprüft an."
+bereich = "deck"

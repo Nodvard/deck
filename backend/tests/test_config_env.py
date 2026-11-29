@@ -1,8 +1,6 @@
-"""Umgebungsvariablen: neues Praefix `NODVARD_DECK_`, alte `LATTICE_*`-Namen als Rueckfall.
+"""Umgebungsvariablen: Präfix `NODVARD_DECK_`; alte `LATTICE_*`-Namen werden nur erkannt, nie gelesen.
 
-Reihenfolge der Quellen (config.py `settings_customise_sources`):
-init > Umgebung neu > Umgebung alt > .env neu > .env alt > Secrets.
-Die Warnung ueber alte Namen nennt nur Namen, nie Werte (z. B. `JWT_SECRET`).
+Reihenfolge der Quellen: init > Umgebung > .env > Secrets. Die Warnung über alte Namen nennt nur Namen, nie Werte.
 """
 
 from __future__ import annotations
@@ -47,7 +45,13 @@ _RAW = {
 }
 
 
+# Felder mit fester Werteliste.
+_RAW_BY_FIELD = {"install_kind": ("image", "native")}
+
+
 def _raws(field: str) -> tuple[str, str]:
+    if field in _RAW_BY_FIELD:
+        return _RAW_BY_FIELD[field]
     base = _base_type(Settings.model_fields[field].annotation)
     assert base in _RAW, f"Feld {field}: Testwerte fuer {base} ergaenzen"
     return _RAW[base]
@@ -82,10 +86,12 @@ def test_every_field_is_covered():
 
 
 @pytest.mark.parametrize("field", FIELDS)
-def test_only_old_name_is_used_as_fallback(field: str, monkeypatch: pytest.MonkeyPatch):
+def test_only_old_name_is_not_read(field: str, monkeypatch: pytest.MonkeyPatch):
     old, _ = _raws(field)
+    default = getattr(Settings(), field)
     monkeypatch.setenv(OLD + field.upper(), old)
-    assert getattr(Settings(), field) == _expected(field, old)
+    assert getattr(Settings(), field) == default
+    assert config.legacy_env_names() == [OLD + field.upper()]
 
 
 @pytest.mark.parametrize("field", FIELDS)
@@ -104,10 +110,12 @@ def test_new_name_wins_over_old_name(field: str, monkeypatch: pytest.MonkeyPatch
 
 
 @pytest.mark.parametrize("field", FIELDS)
-def test_old_name_in_dotenv_file(field: str, tmp_path: Path):
+def test_old_name_in_dotenv_file_is_not_read(field: str, tmp_path: Path):
     old, _ = _raws(field)
+    default = getattr(Settings(), field)
     env_file = _dotenv(tmp_path, {OLD + field.upper(): old})
-    assert getattr(Settings(_env_file=env_file), field) == _expected(field, old)
+    assert getattr(Settings(_env_file=env_file), field) == default
+    assert config.legacy_env_names() == [OLD + field.upper()]
 
 
 @pytest.mark.parametrize("field", FIELDS)
@@ -126,12 +134,11 @@ def test_new_env_beats_old_dotenv(field: str, monkeypatch: pytest.MonkeyPatch, t
 
 
 @pytest.mark.parametrize("field", FIELDS)
-def test_old_env_beats_new_dotenv(field: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    """Reihenfolge laut Plan: beide Umgebungsquellen vor beiden `.env`-Quellen."""
+def test_new_dotenv_beats_old_env(field: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     old, new = _raws(field)
     monkeypatch.setenv(OLD + field.upper(), old)
     env_file = _dotenv(tmp_path, {NEW + field.upper(): new})
-    assert getattr(Settings(_env_file=env_file), field) == _expected(field, old)
+    assert getattr(Settings(_env_file=env_file), field) == _expected(field, new)
 
 
 @pytest.mark.parametrize("field", FIELDS)
@@ -150,10 +157,12 @@ def test_init_argument_beats_everything(field: str, monkeypatch: pytest.MonkeyPa
 
 
 def test_lowercase_variable_names_still_work(monkeypatch: pytest.MonkeyPatch):
-    # Wie bisher: die Namen sind nicht gross-/kleinschreibungsabhaengig (nur unter Windows
-    # relevant, dort ist os.environ ohnehin unabhaengig davon).
-    monkeypatch.setenv("lattice_env", "alt")
-    assert Settings().env == "alt"
+    # Die Namen sind nicht gross-/kleinschreibungsabhaengig (unter Windows ist os.environ ohnehin unabhaengig davon).
+    monkeypatch.setenv("nodvard_deck_log_json", "true")
+    monkeypatch.setenv("lattice_env", "dev")
+    settings = Settings()
+    assert settings.log_json is True and settings.env == "prod"
+    assert config.legacy_env_names() == ["LATTICE_ENV"]
 
 
 def test_defaults_without_any_variable():
@@ -227,15 +236,14 @@ def test_an_old_name_next_to_its_new_one_is_marked(monkeypatch: pytest.MonkeyPat
     assert config.legacy_env_shadowed() == {"LATTICE_ENV", "LATTICE_LOG_JSON"}
 
 
-def test_a_new_name_only_in_the_env_file_does_not_hide_an_old_one_from_the_environment(
+def test_a_new_name_in_the_env_file_also_hides_an_old_one_from_the_environment(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ):
     monkeypatch.setenv("LATTICE_LOG_JSON", "true")
     settings = Settings(_env_file=_dotenv(tmp_path, {"NODVARD_DECK_LOG_JSON": "false", "LATTICE_ENV": "dev"}))
-    # Der alte Name aus der Umgebung wirkt; wer ihn löscht, ändert also den Wert.
-    assert settings.log_json is True
+    assert settings.log_json is False
     assert config.legacy_env_names() == ["LATTICE_ENV", "LATTICE_LOG_JSON"]
-    assert config.legacy_env_shadowed() == set()
+    assert config.legacy_env_shadowed() == {"LATTICE_LOG_JSON"}
 
 
 def test_a_new_name_in_the_environment_hides_an_old_one_from_the_env_file(
@@ -252,7 +260,7 @@ def test_an_empty_new_name_does_not_hide_the_old_one_where_empty_means_unset(mon
     monkeypatch.setenv("LATTICE_BUILD", "0.11.1")
     monkeypatch.setenv("LATTICE_ENV", "prod")
     settings = Settings()
-    assert settings.build == "0.11.1"
+    assert settings.build != "0.11.1"
     assert config.legacy_env_shadowed() == set()
     assert config.legacy_env_names() == ["LATTICE_BUILD", "LATTICE_ENV"]
 

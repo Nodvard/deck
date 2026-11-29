@@ -1,0 +1,62 @@
+{
+    "_comment": "DO NOT EDIT: FILE GENERATED AUTOMATICALLY BY PELICAN PANEL",
+    "meta": {
+        "version": "PTDL_v2",
+        "update_url": null
+    },
+    "exported_at": "2026-11-26T00:00:00+00:00",
+    "name": "Nodvard Deck",
+    "author": "support@nodvard.de",
+    "description": "Nodvard Deck für Pelican. Das Abbild läuft ohne root und speichert seine Daten unter /home/container.",
+    "features": null,
+    "docker_images": {
+        "Nodvard Deck 0.14.3 für Pelican": "ghcr.io/nodvard/deck-pelican:0.14.3"
+    },
+    "file_denylist": [],
+    "startup": "uvicorn nodvard_deck.main:app --host 0.0.0.0 --port {{SERVER_PORT}} --ws-max-size 1048576 --no-proxy-headers",
+    "config": {
+        "files": "{}",
+        "startup": "{\"done\": \"Application startup complete.\"}",
+        "logs": "{}",
+        "stop": "^C"
+    },
+    "scripts": {
+        "installation": {
+            "script": "#!/bin/sh\nexit 0",
+            "container": "alpine:3.22",
+            "entrypoint": "ash"
+        }
+    },
+    "variables": [
+        {
+            "name": "Zeitzone",
+            "description": "Zeitzone für Zeitpläne und Wartungsfenster.",
+            "env_variable": "NODVARD_DECK_TIMEZONE",
+            "default_value": "Europe/Berlin",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:64",
+            "field_type": "text"
+        },
+        {
+            "name": "Vertrauenswürdige Proxys",
+            "description": "Kommagetrennte IP-Adressen oder Netze der vorgeschalteten HTTPS-Proxys. Leer lassen, wenn kein Proxy verwendet wird.",
+            "env_variable": "NODVARD_DECK_TRUSTED_PROXIES",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:1024",
+            "field_type": "text"
+        },
+        {
+            "name": "Sichere Cookies",
+            "description": "Auf 1 setzen, wenn Deck ausschließlich über HTTPS erreichbar ist. Leer bedeutet automatische Erkennung.",
+            "env_variable": "NODVARD_DECK_COOKIE_SECURE",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|in:0,1",
+            "field_type": "text"
+        }
+    ]
+}

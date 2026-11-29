@@ -137,11 +137,13 @@ Inhalt
 
 Systempakete im Image
 ------------------------------------------------------------------------------
-Das Image baut auf python:3.12-slim auf (Debian mit Python), dazu kommen die
-Debian-Pakete tesseract-ocr, tesseract-ocr-deu (nur in Images mit dem Modul
-documents). Diese Programme des Betriebssystems sind nicht Teil von Nodvard
-Deck und stehen unter ihren eigenen Lizenzen; den Text zu jedem Paket enthält
-das Image unter /usr/share/doc/<paket>/copyright.
+Das Image baut auf python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5c
+f7b77cf3033e805bb0f5296f51b4b auf (Debian mit Python), dazu kommen die
+Debian-Pakete libgssapi-krb5-2, libk5crypto3, libkrb5-3, libkrb5support0,
+tesseract-ocr, tesseract-ocr-deu (nur in Images mit dem Modul documents).
+Diese Programme des Betriebssystems sind nicht Teil von Nodvard Deck und
+stehen unter ihren eigenen Lizenzen; den Text zu jedem Paket enthält das Image
+unter /usr/share/doc/<paket>/copyright.
 
 Hinweis zu MPL-2.0-Komponenten
 ------------------------------------------------------------------------------

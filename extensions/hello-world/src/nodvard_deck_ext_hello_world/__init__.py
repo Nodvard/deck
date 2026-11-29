@@ -73,6 +73,15 @@ class Extension(NodvardExtension):
             diese Route zusätzlich `hosts.read`."""
             return {"ok": True}
 
+        @protected_router.get("/examples")
+        async def examples() -> dict:
+            return {
+                "examples": [
+                    {"id": "server-1", "name": "Beispielserver", "status": "online"},
+                    {"id": "server-2", "name": "Testsystem", "status": "offline"},
+                ]
+            }
+
         ctx.api.include_router(protected_router, permission="hosts.read")
 
         # Die beiden schreibenden Demo-Routen lösen echte Wirkungen aus (Push-Meldung, Tresor-Eintrag, Fehler im Protokoll),

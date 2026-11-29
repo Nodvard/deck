@@ -227,7 +227,7 @@ Dateisystem. Währenddessen darf kein anderer Container den Datenordner verwende
   dann schützt nur die Prüfung direkt vor jeder Datei. Darum Stacks in Ordnern eines normalen Benutzers anlegen, nicht
   unter root.
 
-Sicherheitslücken bitte **nicht** öffentlich melden, sondern wie in der [SECURITY.md](SECURITY.md) beschrieben.
+Sicherheitslücken bitte **nicht** öffentlich melden, sondern wie in der [SECURITY.md](../../SECURITY.md) beschrieben.
 
 ## Dock aktualisieren
 

@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..core.timezone import get_timezone
 from ..db import utcnow
 from ..db.session import session_scope
-from ..models import Host, HostCredential, Secret
+from ..models import Secret
 
 logger = logging.getLogger("nodvard_deck.secret_expiry")
 
@@ -86,10 +86,10 @@ def _date(expires_at: datetime, zone: ZoneInfo) -> str:
     return _utc(expires_at).astimezone(zone).strftime("%d.%m.%Y")
 
 
-def message(secret: Secret, stage: Stage, now: datetime, zone: ZoneInfo, owner: str | None = None) -> tuple[str, str]:
-    """(Titel, Text) der Meldung; `owner` ist der Satz aus `_owner`."""
+def message(secret: Secret, stage: Stage, now: datetime, zone: ZoneInfo) -> tuple[str, str]:
+    """(Titel, Text) der Meldung, nur mit Name und Ablaufdatum: Meldungen lesen auch Konten ohne Tresor-Recht."""
     assert secret.expires_at is not None
-    name = f"„{secret.label}“" + (f" ({secret.description})" if secret.description else "")
+    name = f"„{secret.label}“"
     left = days_left(secret.expires_at, now, zone)
     if stage is EXPIRED:
         title = f"Zugang abgelaufen: {secret.label}"
@@ -101,38 +101,10 @@ def message(secret: Secret, stage: Stage, now: datetime, zone: ZoneInfo, owner: 
             f"{name} läuft {_when(left)} ab (am {_date(secret.expires_at, zone)}). "
             "Bitte vorher einen neuen Zugang erzeugen und im Dashboard ersetzen."
         )
-    return title, f"{text} {owner}" if owner else text
+    return title, text
 
 
-MAX_HOST_NAMES = 3
-
-
-async def _owner(session: AsyncSession, secret: Secret) -> tuple[str | None, str | None]:
-    """(Satz, Link): wem der Zugang gehört und wo man ihn ersetzt, sonst (None, None) für einen freien Eintrag."""
-    if secret.owner_ext_id:
-        from ..ext.runtime import get_extension_runtime
-
-        runtime = get_extension_runtime()
-        ext_id = runtime.canonical(secret.owner_ext_id)
-        loaded = runtime.loaded.get(ext_id)
-        found = loaded if loaded is not None else runtime.discovered.get(ext_id)
-        manifest = getattr(found, "manifest", None)
-        name = getattr(manifest, "name", None) or ext_id
-        return f"Gehört zum Modul „{name}“.", f"/settings/extensions/{ext_id}" if found is not None else None
-    rows = (await session.execute(
-        select(Host.id, Host.name, Host.display_name)
-        .join(HostCredential, HostCredential.host_id == Host.id)
-        .where(HostCredential.secret_id == secret.id)
-    )).all()
-    if not rows:
-        return None, None
-    hosts = sorted({(display_name or name, host_id) for host_id, name, display_name in rows}, key=lambda h: (h[0].lower(), h[1]))
-    names = [f"„{n}“" for n, _ in hosts[:MAX_HOST_NAMES]]
-    if len(hosts) > MAX_HOST_NAMES:
-        names.append(f"{len(hosts) - MAX_HOST_NAMES} weitere")
-    listed = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " und " + names[-1]
-    sentence = f"Zugang für den Server {listed}." if len(hosts) == 1 else f"Zugang für die Server {listed}."
-    return sentence, f"/settings/hosts/{hosts[0][1]}"
+VAULT_PATH = "/settings/vault"
 
 
 async def remind_one(session: AsyncSession, secret_id: str, *, now: datetime, zone: ZoneInfo) -> str | None:
@@ -145,11 +117,8 @@ async def remind_one(session: AsyncSession, secret_id: str, *, now: datetime, zo
     stage = stage_for(secret.expires_at, now, zone)
     if stage is None or already_sent(secret.secret_metadata, secret.expires_at, stage):
         return None
-    owner, path = await _owner(session, secret)
-    title, body = message(secret, stage, now, zone, owner)
-    payload: dict[str, Any] = {"tags": ["warning", "key"] if stage.rank >= DUE.rank else ["key"]}
-    if path:
-        payload["path"] = path
+    title, body = message(secret, stage, now, zone)
+    payload: dict[str, Any] = {"tags": ["warning", "key"] if stage.rank >= DUE.rank else ["key"], "path": VAULT_PATH}
     # Merker vor der Meldung: `deliver` speichert beides zusammen, so kommt nie eine doppelte.
     # Neues dict zuweisen, Änderungen im JSON-Feld bemerkt SQLAlchemy sonst nicht.
     metadata = dict(secret.secret_metadata) if isinstance(secret.secret_metadata, dict) else {}

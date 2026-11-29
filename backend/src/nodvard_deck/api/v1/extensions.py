@@ -59,13 +59,36 @@ def _has_settings(ext_id: str) -> bool:
     return any(not p.get("x-hidden") for p in (schema.get("properties") or {}).values())
 
 
+def _unavailable(runtime, record: ExtensionRecord) -> bool:  # noqa: ANN001
+    """Eine eingeschaltete mitgelieferte Erweiterung, die dieses Image nicht mehr enthält."""
+    name = runtime.canonical(record.id)
+    found = runtime.discovered.get(name)
+    return (
+        record.source == "bundled"
+        and record.state == "enabled"
+        and (found is None or not found.ok)
+        and name not in runtime.refused
+        and record.id not in runtime.refused_old
+        and not extensions_service.takeover_requests(record)
+    )
+
+
 def _effective_state(record: ExtensionRecord) -> str:
-    """Der gemeldete Zustand. Ein erfolgreiches Laden löscht `last_error`; steht bei einer eingeschalteten Erweiterung
-    trotzdem einer, wurde sie beim Start nicht gefunden (`enable_extension(..., at_boot=True)`) und gilt als `error`.
-    Bewusst kein neuer Zustandswert: bestehende Clients bleiben unberührt."""
+    """Der gemeldete Zustand berücksichtigt Ladefehler."""
     if record.state == "enabled" and record.last_error:
         return "error"
     return record.state
+
+
+def _left_over(runtime, record: ExtensionRecord) -> bool:  # noqa: ANN001
+    """Ausgeschalteter Rest eines Moduls, das dieses Image nicht mehr mitbringt: nichts, was man einschalten könnte."""
+    name = runtime.canonical(record.id)
+    found = runtime.discovered.get(name)
+    if record.source != "bundled" or record.state == "enabled" or (found is not None and found.ok):
+        return False
+    # Ein abgelehntes Modul oder eine Zeile, an der eine Übernahme hängt, ist kein Rest.
+    return not (name in runtime.refused or record.id in runtime.refused_old
+                or extensions_service.takeover_requests(record))
 
 
 class TakeoverRequestOut(BaseModel):
@@ -89,8 +112,9 @@ class ExtensionOut(BaseModel):
     version: str
     api_version: str
     state: str
-    """`enabled`, `disabled`, `error` oder `incompatible`. Fehlt eine eingeschaltete Erweiterung gerade (Ordner oder
-    Paket nicht da), bleibt sie in der Registry auf `enabled` und meldet hier `error` samt `last_error`."""
+    """`enabled`, `disabled`, `error` oder `incompatible`."""
+    unavailable: bool = False
+    """Eine eingeschaltete mitgelieferte Erweiterung fehlt im Image; Daten und Zustand bleiben erhalten."""
     source: str
     name: str | None
     description: str | None
@@ -135,6 +159,7 @@ class ExtensionOut(BaseModel):
             version=record.version,
             api_version=record.api_version,
             state=_effective_state(record),
+            unavailable=_unavailable(runtime, record),
             source=record.source,
             name=manifest.get("name"),
             description=manifest.get("description"),
@@ -174,7 +199,7 @@ async def _with_setup(
             ]
         last = tests.get(record.id)
         item.last_test = last if (last is None or can_manage) else {"ok": last.get("ok"), "at": last.get("at")}
-        if item.state == "enabled":
+        if item.state == "enabled" and not item.unavailable:
             reasons = extension_setup.setup_reasons(
                 schema_for(item.id), dict(record.settings or {}), labels, last, with_test_message=can_manage
             )
@@ -201,11 +226,13 @@ async def _audit_toggle(session, user: User, action: str, ext_id: str, record: E
 @router.get("", responses=error_responses(401, 403, 404, 507))
 async def list_extensions(session: SessionDep, user: CurrentUser, settings: SettingsDep) -> list[ExtensionOut]:
     """Alle Erweiterungen der Registry, je einmal unter ihrer heutigen Kennung. Ein verwaister Zwilling
-    (Zeile einer alten Kennung, die die umbenannte Erweiterung nicht nutzt) fehlt."""
+    (Zeile einer alten Kennung, die die umbenannte Erweiterung nicht nutzt) fehlt, ebenso der ausgeschaltete Rest eines
+    mitgelieferten Moduls, das dieses Image nicht mehr enthält (nicht, wenn es abgelehnt wurde oder eine Übernahme wartet)."""
     runtime = get_extension_runtime()
     result = await session.execute(select(ExtensionRecord).order_by(ExtensionRecord.id))
     records = [r for r in result.scalars().all() if not runtime.is_stale_twin(r.id)
-               and (of(settings).choose_modules or runtime.canonical(r.id) in runtime.discovered)]
+               and (of(settings).choose_modules or runtime.canonical(r.id) in runtime.discovered)
+               and not _left_over(runtime, r)]
     items = await _with_setup(session, records, user)
     return sorted(items, key=lambda item: item.id)
 

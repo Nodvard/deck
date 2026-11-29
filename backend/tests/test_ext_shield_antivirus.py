@@ -552,10 +552,31 @@ def test_status_command_never_touches_the_lynis_report(tmp_path):
     assert (st.lynis_installed, st.lynis_version) == (False, None), out.stdout
 
 
-def test_signature_update_switches_the_auto_update_on():
-    cmd = av.INSTALL_COMMANDS["signatures"]
-    assert "systemctl enable --now clamav-freshclam" in cmd
+@pytest.mark.parametrize("package", ["clamav", "signatures"])
+def test_freshclam_setup_uses_only_the_continuous_service(package):
+    cmd = av.INSTALL_COMMANDS[package]
+    if package == "signatures":
+        assert "systemctl enable --now clamav-freshclam" in cmd
+    assert cmd.count("systemctl disable --now clamav-freshclam-once.timer clamav-freshclam-once.service") == 1
     assert match_deny_patterns(cmd) is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="braucht eine echte POSIX-Shell")
+def test_freshclam_once_cleanup_is_harmless_without_the_unit(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "calls"
+    systemctl = bin_dir / "systemctl"
+    systemctl.write_text(f'#!/bin/sh\necho "$*" >> "{calls}"\n[ "$1" != cat ]\n')
+    systemctl.chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}:/usr/bin:/bin"}
+
+    out = subprocess.run(
+        ["/bin/sh", "-c", av.FRESHCLAM_ONCE_CLEANUP], env=env, capture_output=True, text=True, check=False,
+    )
+
+    assert out.returncode == 0
+    assert calls.read_text().splitlines() == ["cat clamav-freshclam-once.timer"]
 
 
 def test_commands_pass_the_deny_list_and_quote_paths():
@@ -1904,6 +1925,27 @@ async def _open_finding(ctx_outputs):
                             status="detected", detected_at=datetime.now(UTC)))
         await s.commit()
     return engine, ctx, Defender(ctx)
+
+
+@pytest.mark.asyncio
+async def test_quarantine_without_space_keeps_the_finding_open_and_explains_the_problem():
+    from nodvard_deck_ext_shield import antivirus as av
+
+    engine, ctx, defender = await _open_finding({})
+
+    async def no_space(host, command, timeout_s=60):
+        ctx.commands.append(command)
+        return SimpleNamespace(exit_code=1, stdout="@@msg=quarantine_no_space\n", stderr="", duration_ms=5)
+
+    ctx.exec.run = no_space
+
+    ok, message = await defender.quarantine("f1", actor=None)
+
+    assert not ok and message == av.QUARANTINE_NO_SPACE
+    [finding] = await defender.list_findings()
+    assert finding["status"] == "detected" and finding["quarantine_path"] is None
+    assert finding["note"] == f"Quarantäne fehlgeschlagen: {av.QUARANTINE_NO_SPACE}"
+    await engine.dispose()
 
 
 def _slow_mover(ctx, states):

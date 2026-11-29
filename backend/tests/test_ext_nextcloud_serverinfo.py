@@ -105,6 +105,37 @@ def test_current_version_is_read_with_the_units_of_the_app():
     }
 
 
+@pytest.mark.parametrize(
+    ("installed", "target", "expected_available", "expected_tone"),
+    [
+        ("34.0.5.1", "34.0.4.1", False, "good"),
+        ("34.0.5.1", "34.0.5.1", False, "good"),
+        ("34.0.5.1", "34.0.6.1", True, "warn"),
+        ("34.0.9.1", "34.0.10.1", True, "warn"),
+        (None, "34.0.6.1", None, "neutral"),
+        ("34.0.5.1", None, None, "neutral"),
+        ("34.0.5.1", "unbekannt", None, "neutral"),
+    ],
+)
+def test_core_update_requires_a_newer_numeric_version(installed, target, expected_available, expected_tone):
+    def versions(data: dict[str, Any]) -> None:
+        system = _system(data)
+        if installed is None:
+            system.pop("version")
+        else:
+            system["version"] = installed
+        if target is None:
+            system["update"].pop("available_version")
+        else:
+            system["update"]["available_version"] = target
+        system["update"]["available"] = True
+
+    info = _info(versions)
+
+    assert info.updates.core_available is expected_available
+    assert widgets.status_rows(info)[0]["tone"] == expected_tone
+
+
 def test_old_version_without_update_and_cpu_count_gives_unknown_values():
     parsed = serverinfo.parse_info(_data("serverinfo_old.json"))
     assert parsed["version"] == "26.0.13.1"
@@ -513,7 +544,9 @@ def test_tile_update_row():
         "title": "Nextcloud 31.0.7.1", "subtitle": "Keine neue Version gemeldet", "label": "aktuell", "tone": "good",
     }
     assert with_update(available=False, lastupdatedat=0)[0]["tone"] == "neutral", "ohne Suche ist 'aktuell' nicht belegt"
-    assert with_update(available=True, lastupdatedat=1)[0]["subtitle"] == "Update verfügbar"
+    assert with_update(available=True, lastupdatedat=1)[0] == {
+        "title": "Nextcloud 31.0.7.1", "subtitle": "Ob ein Update bereitsteht, meldet diese Nextcloud nicht", "label": "–", "tone": "neutral",
+    }
     assert with_update(available=True, available_version="32.0.0.1", lastupdatedat=1)[0]["tone"] == "warn"
 
 

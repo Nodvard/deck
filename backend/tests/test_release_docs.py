@@ -106,3 +106,96 @@ def test_release_notes_do_not_announce_a_check_from_outside():
         for line in _read(path).splitlines():
             if re.search(r"Außenprüfung|Prüfung von außen|Externe Prüfung|external check", line, flags=re.IGNORECASE):
                 assert re.search(r"Heimnetz|home network", line), f"{path.name}: {line[:80]}"
+
+
+@pytest.mark.parametrize(("path", "marker", "startup", "mounts"), [
+    ("docs/release-notes/0.15.0.md", "Eigener Docker-Datenordner", "Datenordner beim Start", "Pfade und Einhängepunkte"),
+    ("docs/en/release-notes/0.15.0.md", "Custom Docker data directory", "startup data directory", "existing mount points"),
+    ("docs/release-notes/dock-0.15.0.md", "Dock verwendet", "Datenordner beim Start", "Pfade und Einhängepunkte"),
+    ("CHANGELOG.md", "Docker uses", "startup data directory", "existing mount points"),
+    (None, "`NODVARD_DECK_DATA_DIR`", "Datenordner beim Start", "Pfade und Einhängepunkte"),
+], ids=["deck-de", "deck-en", "dock", "changelog", "in-app"])
+def test_release_0150_explains_separate_docker_data_paths(path, marker, startup, mounts):
+    if path is None:
+        release = changelog.read_release(changelog.CHANGELOG_DIR / "versions" / "0.15.0.toml")
+        points = [entry.text for entry in release.entries]
+    else:
+        text = _read(REPO_ROOT / path)
+        if path == "CHANGELOG.md":
+            text = text.split("## [0.15.0]", 1)[1].split("## [", 1)[0]
+        points = _points(text)
+    point, = (line for line in points if marker in line)
+    for setting in ("DATA_DIR", "DATABASE_URL", "MASTER_KEY_PATH", "VAULT_KEYRING_PATH", "JWT_SECRET_PATH"):
+        assert f"`NODVARD_DECK_{setting}`" in point
+    assert startup in point
+    assert "`/app/data`" in point
+    assert mounts in point
+
+
+def test_release_0150_limits_legacy_env_refusal_to_missing_effective_replacements():
+    release = changelog.read_release(changelog.CHANGELOG_DIR / "versions" / "0.15.0.toml")
+    entry, = (entry for entry in release.entries if "Notseite" in entry.text and "Anmeldegeheimnis" in entry.text)
+    assert "ohne wirksamen Ersatz" in entry.text
+    assert "automatisch gesetzte Pfade" in entry.text
+
+
+@pytest.mark.parametrize(("path", "topic"), [
+    ("docs/release-notes/0.15.0.md", "**Proxmox-Gäste in Shield.**"),
+    ("docs/en/release-notes/0.15.0.md", "**Proxmox guests in Shield.**"),
+    ("CHANGELOG.md", "Shield lists Proxmox guests"),
+    (None, "Proxmox-Gasts mit eigenem SSH-Zugang"),
+], ids=["deck-de", "deck-en", "changelog", "in-app"])
+def test_release_0150_names_the_snapshot_update_action(path, topic):
+    if path is None:
+        release = changelog.read_release(changelog.CHANGELOG_DIR / "versions" / "0.15.0.toml")
+        points = [entry.text for entry in release.entries]
+    else:
+        points = _points(_read(REPO_ROOT / path))
+    point, = (line for line in points if topic in line)
+    assert "Mit Snapshot aktualisieren" in point
+
+
+@pytest.mark.parametrize(("language", "topic", "condition"), [
+    ("", "Proxmox-Gäste in Shield", "der jüngste relevante Lauf fehlgeschlagen ist und einen gespeicherten Snapshot-Eintrag hat"),
+    ("en", "Proxmox guests in Shield", "the latest relevant run failed and has a saved snapshot entry"),
+], ids=["deutsch", "englisch"])
+def test_release_0150_explains_when_shield_offers_snapshot_discard(language, topic, condition):
+    text = _read(DOCS / language / "release-notes" / "0.15.0.md")
+    point, = (line for line in _points(text) if line.startswith(f"- **{topic}.**"))
+    assert condition in point
+
+
+def test_dock_release_0150_only_shows_its_features():
+    deck, dock = (
+        next(release for release in changelog.load_changelog(edition=edition).versions if release.version == "0.15.0")
+        for edition in ("deck", "dock")
+    )
+    deck_text = "\n".join(entry.text for entry in deck.entries)
+    dock_text = "\n".join(entry.text for entry in dock.entries)
+    dock_notes = _read(DOCS / "release-notes" / "dock-0.15.0.md")
+    for marker in (
+        "Ollama", "Beispieldaten für Proxmox", "echter Backup-Jobs", "Proxmox-Auslastungskachel",
+        "Shield-Verlauf", "Freshclam", "Shield-Wochenbericht", "Node.js-Botvorlagen", "Nextcloud-Kachel",
+        "Pelican-Abbild", "Voraussetzungenliste", "Server-Kennzahl", "Module mit freiem Netzzugang",
+    ):
+        assert marker in deck_text
+        assert marker not in dock_text
+        assert marker not in dock_notes
+    for marker in ("Neustart-Regel", "Portainer", "NODVARD_DECK_DATA_DIR", "Tabellen"):
+        assert marker in dock_text
+        assert marker in dock_notes
+    for text in (deck_text, dock_text):
+        assert "Die alten Namen der Einstellungen aus der Zeit vor Nodvard Deck werden nicht mehr gelesen." in text
+    for text in (deck_text, dock_text, dock_notes):
+        assert "Protokollexporte und Wiederherstellungscodes" in text
+    assert "Testversion der Handy-App" in deck_text
+    assert "Testversion der Handy-App" not in dock_text
+    assert "Testversion der Handy-App" not in dock_notes
+    assert "Die Startseite zeigt" in deck_text
+    assert "Die Startseite zeigt" not in dock_text
+
+
+@pytest.mark.parametrize("language", ["", "en"])
+def test_full_sudo_removal_guide_accepts_both_checksum_details(language):
+    text = _read(DOCS / language / "release-notes" / "0.12.0.md")
+    assert "Eigene sudo-Regel … vorhanden" in text

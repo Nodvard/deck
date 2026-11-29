@@ -9,6 +9,7 @@ import io
 import json
 import re
 import tarfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +28,8 @@ UBUNTU_OSV_URL = "https://security-metadata.canonical.com/osv/osv-all.tar.xz"
 RHEL_URL = "https://security.access.redhat.com/data/oval/v2"
 FEDORA_URL = "https://bodhi.fedoraproject.org/updates/"
 _LOCKS: dict[str, asyncio.Lock] = {}
+_UBUNTU_INDEX_LOCK = threading.Lock()
+_UBUNTU_INDEX: tuple[tuple[str, str], tuple[tuple[str, Any, dict[str, Any]], ...]] | None = None
 _CVE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,}")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9+._:~-]*")
 _VERSION = re.compile(r"[0-9][A-Za-z0-9+.:~^_-]*")
@@ -332,50 +335,64 @@ def match_debian(inventory: Inventory, data: Any, unrated: dict[str, int] | None
     return findings
 
 
+def _ubuntu_index(body: bytes, release: str) -> tuple[tuple[str, Any, dict[str, Any]], ...]:
+    global _UBUNTU_INDEX
+
+    key = hashlib.sha256(body).hexdigest(), release
+    with _UBUNTU_INDEX_LOCK:
+        if _UBUNTU_INDEX is not None and _UBUNTU_INDEX[0] == key:
+            return _UBUNTU_INDEX[1]
+        # Den bisherigen Index vor dem Aufbau des nächsten freigeben.
+        _UBUNTU_INDEX = None
+        ecosystems = {f"Ubuntu:{release}", f"Ubuntu:{release}:LTS"}
+        records = []
+        total = 0
+        try:
+            with tarfile.open(fileobj=io.BytesIO(body), mode="r|xz") as archive:
+                for member in archive:
+                    total += member.size
+                    if total > 4 * 1024 * 1024 * 1024 or member.size > 16 * 1024 * 1024:
+                        raise SourceError("Das Ubuntu-CVE-Archiv überschreitet die unterstützte Größe.")
+                    if not member.isfile() or not member.name.endswith(".json"):
+                        continue
+                    stream = archive.extractfile(member)
+                    if stream is None:
+                        raise SourceError("Das Ubuntu-CVE-Archiv ist unvollständig.")
+                    record = json.load(stream)
+                    if not isinstance(record, dict):
+                        raise SourceError("Das Ubuntu-CVE-Archiv hat ein unbekanntes Format.")
+                    identifier = record.get("id", "")
+                    if not identifier.startswith("UBUNTU-CVE-") or record.get("withdrawn"):
+                        continue
+                    cve = identifier.removeprefix("UBUNTU-")
+                    if not _CVE.fullmatch(cve):
+                        continue
+                    level = next((item.get("score") for item in record.get("severity", [])
+                                  if item.get("type") == "Ubuntu"), None)
+                    records.extend((cve, level, affected) for affected in record.get("affected", [])
+                                   if affected.get("package", {}).get("ecosystem", "") in ecosystems)
+        except (tarfile.TarError, EOFError, ValueError) as exc:
+            if isinstance(exc, SourceError):
+                raise
+            raise SourceError("Das Ubuntu-CVE-Archiv ist beschädigt oder unvollständig.") from exc
+        _UBUNTU_INDEX = key, tuple(records)
+        return _UBUNTU_INDEX[1]
+
+
 def match_ubuntu_osv(inventory: Inventory, body: bytes) -> list[dict[str, Any]]:
-    """Canonical stellt den CVE-Tracker als vollständiges Archiv mit OSV-JSON bereit."""
+    """Gleicht Pakete mit dem für die Ubuntu-Version eingelesenen OSV-Archiv ab."""
     packages: dict[str, list[Package]] = {}
     for package in inventory.packages:
         packages.setdefault(package.source, []).append(package)
     findings = []
     covered = False
-    total = 0
-    try:
-        with tarfile.open(fileobj=io.BytesIO(body), mode="r|xz") as archive:
-            for member in archive:
-                total += member.size
-                if total > 4 * 1024 * 1024 * 1024 or member.size > 16 * 1024 * 1024:
-                    raise SourceError("Das Ubuntu-CVE-Archiv überschreitet die unterstützte Größe.")
-                if not member.isfile() or not member.name.endswith(".json"):
-                    continue
-                stream = archive.extractfile(member)
-                if stream is None:
-                    raise SourceError("Das Ubuntu-CVE-Archiv ist unvollständig.")
-                record = json.load(stream)
-                if not isinstance(record, dict):
-                    raise SourceError("Das Ubuntu-CVE-Archiv hat ein unbekanntes Format.")
-                identifier = record.get("id", "")
-                if not identifier.startswith("UBUNTU-CVE-") or record.get("withdrawn"):
-                    continue
-                cve = identifier.removeprefix("UBUNTU-")
-                if not _CVE.fullmatch(cve):
-                    continue
-                level = next((item.get("score") for item in record.get("severity", [])
-                              if item.get("type") == "Ubuntu"), None)
-                for affected in record.get("affected", []):
-                    package_info = affected.get("package", {})
-                    ecosystem = package_info.get("ecosystem", "")
-                    if ecosystem not in {f"Ubuntu:{inventory.release}", f"Ubuntu:{inventory.release}:LTS"}:
-                        continue
-                    covered = True
-                    for package in packages.get(package_info.get("name"), []):
-                        affected_version, fixed = _osv_affected(package.source_version, affected)
-                        if affected_version:
-                            findings.append(finding(package, cve, level, fixed))
-    except (tarfile.TarError, EOFError, ValueError) as exc:
-        if isinstance(exc, SourceError):
-            raise
-        raise SourceError("Das Ubuntu-CVE-Archiv ist beschädigt oder unvollständig.") from exc
+    for cve, level, affected in _ubuntu_index(body, inventory.release):
+        package_info = affected.get("package", {})
+        covered = True
+        for package in packages.get(package_info.get("name"), []):
+            affected_version, fixed = _osv_affected(package.source_version, affected)
+            if affected_version:
+                findings.append(finding(package, cve, level, fixed))
     if not covered:
         raise Unsupported("Für diese Ubuntu-Version enthält das CVE-Archiv keine Daten.")
     return findings

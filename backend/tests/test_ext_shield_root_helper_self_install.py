@@ -125,6 +125,7 @@ async def test_root_without_helper_reads_ssh_state_and_puts_nothing_on_the_serve
     assert box.calls == [shield.ssh.command("status", "root"),
                          shield.av.helper_inline_command(("ssh-hardening", "status", "root"))]
     assert not box.dir.exists() and "install" not in box.log_text()
+    assert list((box.tmp / "bundled/run").iterdir()) == []
 
 
 async def test_root_with_stale_helper_reads_ssh_state_and_keeps_the_file(box, shield):

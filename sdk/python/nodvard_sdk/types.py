@@ -119,6 +119,48 @@ class DiscoveredHost(BaseModel):
     kennt. Ein gestoppter Gast ist ausgeschaltet, nicht gestört: Die Oberfläche zeigt ihn grau und meldet nichts."""
 
 
+class GuestInfo(BaseModel):
+    """Zustand eines Gasts (VM oder Container) beim Hypervisor, wie `GuestOps.guest_info` ihn meldet."""
+
+    kind: str
+    """`qemu` oder `lxc`."""
+    vmid: str
+    node: str
+    power: str
+    """`running`, `stopped`, `paused` oder `unknown`."""
+    locked: str | None = None
+    """Womit der Hypervisor den Gast gerade sperrt (etwa `backup`, `snapshot`), sonst `None`."""
+    agent: bool = False
+    """Ob der Gast einen Gast-Agenten eingerichtet hat (nur VMs)."""
+
+
+class GuestReadError(BaseModel):
+    error: str
+
+
+class GuestSnapshot(BaseModel):
+    name: str
+    time: int | None = None
+    """Zeitpunkt als Unix-Zeit, wenn bekannt."""
+
+
+class StorageFree(BaseModel):
+    """Freier Platz auf dem Speicher mit den Platten eines Gasts; bei mehreren Speichern der knappste."""
+
+    storage: str
+    free_bytes: int
+    total_bytes: int
+    free_percent: float
+
+
+class GuestResult(BaseModel):
+    success: bool
+    output: str = ""
+    error: str | None = None
+    # Nur bei `rollback_and_restore`: Der Snapshot ist zurückgespielt, auch wenn der Zustand danach fehlschlug.
+    rolled_back: bool = False
+
+
 class FileEntry(BaseModel):
     name: str
     path: str

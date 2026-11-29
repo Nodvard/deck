@@ -76,6 +76,14 @@ describe("Über Nodvard Deck", () => {
     expect(screen.getByText("Läuft gerade")).toBeInTheDocument(); // genau eine Karte, die laufende
   });
 
+  it("zeigt auch bei einer Version ohne eigenen Titel einen Titel", async () => {
+    serve({ ...DATA, current: "0.4.0" });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Alle Versionen" }));
+    const release = screen.getByRole("heading", { name: /Version 0\.4\.0/ }).closest("details")!;
+    expect(within(release).getByText("Änderungen dieser Version")).toBeInTheDocument();
+  });
+
   it("gruppiert die Einträge nach Art mit deutschen Namen, in fester Reihenfolge", async () => {
     serve(DATA);
     renderPage();

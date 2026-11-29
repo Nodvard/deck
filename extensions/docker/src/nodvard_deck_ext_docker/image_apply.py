@@ -564,7 +564,7 @@ def is_data_store(image: str, service: str) -> bool:
 
 
 def risk_for(image: str, service: str) -> Risk:
-    return Risk.HIGH if is_database_image(image, service) else Risk.MEDIUM
+    return Risk.HIGH if is_data_store(image, service) else Risk.MEDIUM
 
 
 def _utc_text(iso: str | None) -> str:
@@ -614,7 +614,7 @@ def reason_text(
         f"Image-Update: „{container}“ auf {host_name} – {image} neu laden und Container neu erstellen "
         f"(Compose „{project}“/„{service}“). Kurz nicht erreichbar."
     )
-    return text + (" Datenbank – vorher Backup!" if risk is Risk.HIGH else "") + (AUTO_ROLLBACK_REASON if auto_rollback else "")
+    return text + (" Datenspeicher: vorher Backup!" if risk is Risk.HIGH else "") + (AUTO_ROLLBACK_REASON if auto_rollback else "")
 
 
 def plan_id(command: str, old_image_id: str, remote_digest: str | None) -> str:

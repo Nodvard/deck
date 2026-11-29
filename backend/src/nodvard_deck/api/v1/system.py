@@ -151,6 +151,7 @@ async def system_info(session: SessionDep, settings: SettingsDep) -> dict:
         # Aus `Settings` (Variable, sonst Datei im Image); leer wird zu `null`.
         "build": (settings.build or "").strip() or None,
         "image": (settings.image or "").strip() or None,
+        "install_kind": settings.install_kind,
         "timezone": await timezone_service.get_timezone(session),
         "data_dir": str(settings.data_dir),
         "data_free_bytes": free,

@@ -20,6 +20,7 @@ REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 PINNED = {
     ("docker", 1): "6106247478608e47ce207d1e4788994e6d22cbaa06ffd6b87b0b910487db3798",
     ("docker", 2): "5f63ab05bc8dc3f55a3527363ab07cad9ff4863fcc0c3092e6e1e788db8cee36",
+    ("docker", 3): "ef0679f8778cb9e8d9e0b2c90ea43e55fd0b4f79d73ab136a910d8a547fe1209",
     ("shield", 1): "56f2bbd11188f6321d2ecca26d84db614bcf7c0814326f262d687b90264652ef",
     ("shield", 2): "06cbf646edf4ee9bc9e265b226b56d4d71822c2ee67d9a9d5d61c7f234c58d14",
     ("shield", 3): "40ba30ad425c6b28600a2838a844a122305911c9533f7df98784c4ae59ce004b",
@@ -46,14 +47,20 @@ PINNED = {
     ("shield", 24): "553bf85e5c17a7d69ce7b95e057ba81480cdb1792392d2920987a3972e60f864",
     ("shield", 25): "4810fc947715c3e5eb86fc2b058085d997b16d59a963a2148be1f0a41c1f854f",
     ("shield", 26): "936ebf9cd119e7299070dcba2d0a352a710743a9969a5f8db37be65129f7d3f1",
+    ("shield", 27): "b6bd3f37a16e2fa03d0868af413c9d05867d32221ba8b7a62dfd73d2aa5c47d4",
+    ("shield", 28): "fd61282af406c814381eddd24be8a123d79a3f51d07c83640c93f082a4b7ddb1",
+    ("shield", 29): "586db6fc85a8779539fa607a27e5f8d34c129ea9ebd6b1bb87bed25818f9da91",
+    ("shield", 30): "ce893253a84404cc496dd9fb0d93f1d8cdab9f114815ef0d36a824982bfd55d5",
+    ("shield", 31): "97b957bc450f0c9fec6db3f4a4f6618e39994fa35242e1c56a0b4486d6a13724",
     ("system", 1): "dbae0a1432917b084dbe06cf43a155bfc0d7de38dfa06342267e545e09004368",
     ("system", 2): "116c19ce9b50057456f4cd1b35091564f6d7ce327aea086f9c965e3c2330c994",
+    ("system", 3): "36ab4f91a5986b375570e7150b47be513c04ee588e70668a7a8bbf17523d051c",
 }
 """Prüfsumme je (Modul, Version). Ein Server mit Version n hat genau diesen Text; ein geänderter Text mit derselben Zahl
 würde dort nie als veraltet erkannt. Also: Text geändert → `HELPER_VERSION` im Skript und `version` in `extension.toml`
 um eins erhöhen und hier eine neue Zeile eintragen (alte Zeilen bleiben stehen)."""
 
-CALLS_ANY_VERSION_CHECKED = {"docker": 2}
+CALLS_ANY_VERSION_CHECKED = {"docker": 3}
 """Module mit `calls_any_version` und die Version, bis zu der geprüft ist, dass jede ältere Fassung alle ihre Aufrufe
 beantwortet. Neue Version mit neuem Unterbefehl: Merkmal überdenken, dann hier eintragen."""
 
@@ -95,6 +102,36 @@ def test_every_helper_is_pinned_to_its_version():
         assert helper.sha256 == pinned, (
             f"{ext_id}: Text geändert, aber Version {helper.version} gleich geblieben. HELPER_VERSION im Skript und "
             "root_helper.version in extension.toml erhöhen, dann die neue Prüfsumme in PINNED eintragen."
+        )
+
+
+@pytest.mark.parametrize("installed", ["version-2", "current"])
+def test_docker_helper_upgrade_keeps_root_access(installed):
+    from nodvard_deck.services import host_check
+
+    helper = _helpers()["docker"]
+    older = installed == "version-2"
+    version = 2 if older else helper.version
+    sha = PINNED[("docker", 2)] if older else helper.sha256
+    output = (
+        f"@@nd-path {helper.install_path}\n@@nd-version {version}\n@@nd-sha {sha}\n"
+        f"@@nd-owner ok\n@@nd-sudo\n(root) NOPASSWD: {helper.install_path}\n"
+    )
+    seen = host_check.parse_helper_check(output, [helper])
+    sudo_lines = host_check.split_sudo_lines(output)
+    state = host_check._State()
+    state.sudo_full = False
+    state.helper_rules = True
+
+    host_check._step_helpers(state, "deck", [helper], host_check._HelperAnswer(seen, sudo_lines))
+
+    assert host_check._helper_ready(helper, seen[helper.install_path])
+    assert state.items[0].status == ("warn" if older else "ok")
+    assert state.helper_stale == ({"docker": helper.version} if older else {})
+    assert state.helper_still_used == (["docker"] if older else [])
+    if older:
+        assert f"Veraltet: Version 2 auf dem Server, dieses Dashboard bringt Version {helper.version} mit." in (
+            state.items[0].detail
         )
 
 

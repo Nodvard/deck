@@ -13,6 +13,7 @@ import { Icon } from "../components/Icon";
 import { FilePreview, previewKind, type PreviewKind } from "../components/FilePreview";
 import { FolderPickerDialog, type FolderChoice } from "../components/FolderPickerDialog";
 import { api, ApiError, apiErrorFromBody, apiErrorFromResponse, apiFetchResponse, refreshAfterUnauthorized } from "../lib/api";
+import { saveFile } from "../lib/download";
 import { useWsSubscription } from "../lib/ws";
 import { useAuthStore } from "../state/auth";
 import { confirmDialog, promptDialog } from "../state/dialogs";
@@ -24,6 +25,8 @@ interface FileSourceOut {
   caps: { write: boolean; rename: boolean; remove: boolean; mkdir: boolean; search: boolean; range_read: boolean };
   /** Server hinter der Quelle (SSH-Quellen); fehlt bei Nextcloud & Co. und bei älteren Versionen. */
   host_id?: string | null;
+  /** Pfade der Quelle sind die des Servers; nur dann gehören wichtige Orte und Server-Links hierher. */
+  host_paths?: boolean;
 }
 
 /** Ein wichtiger Ort eines Servers (`GET /files/places`). */
@@ -111,7 +114,7 @@ function sendUpload(
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100));
     };
-    xhr.onload = () => resolve({ status: xhr.status, text: xhr.status >= 200 && xhr.status < 300 ? "" : xhr.responseText });
+    xhr.onload = () => resolve({ status: xhr.status, text: xhr.responseText });
     xhr.onerror = () => reject(new Error("Netzwerkfehler beim Hochladen."));
     xhr.send(file);
   });
@@ -123,13 +126,24 @@ function sendUpload(
  * wiederholt -- der Fortschritt beginnt dann bei 0. Bei anderen Fehlern gibt es keinen
  * zweiten Versuch.
  */
-async function uploadWithProgress(sourceId: string, dirPath: string, file: File, onProgress: (percent: number) => void): Promise<void> {
+async function uploadWithProgress(sourceId: string, dirPath: string, file: File, onProgress: (percent: number) => void): Promise<string | null> {
   let res = await sendUpload(sourceId, dirPath, file, onProgress);
   if (res.status === 401 && (await refreshAfterUnauthorized())) {
     onProgress(0);
     res = await sendUpload(sourceId, dirPath, file, onProgress);
   }
   if (res.status < 200 || res.status >= 300) throw apiErrorFromBody(res.status, res.text);
+  return uploadNotice(res.text);
+}
+
+/** Hinweis der Quelle zur gespeicherten Datei (`metadata.notice` des Eintrags), etwa dass ein Neustart nötig ist. */
+export function uploadNotice(body: string): string | null {
+  try {
+    const notice: unknown = (JSON.parse(body) as { metadata?: { notice?: unknown } } | null)?.metadata?.notice;
+    return typeof notice === "string" && notice.trim() ? notice.trim().slice(0, 200) : null;
+  } catch {
+    return null;
+  }
 }
 
 export function FilesPage(): JSX.Element {
@@ -164,7 +178,7 @@ export function FilesPage(): JSX.Element {
   const [placesByHost, setPlacesByHost] = useState<Record<string, FilePlaceOut[]>>({});
 
   const activeSource = sources?.find((s) => s.source_id === sourceId) ?? null;
-  const placeHostId = activeSource?.host_id ?? null;
+  const placeHostId = activeSource?.host_paths !== false ? activeSource?.host_id ?? null : null;
   const places = placeHostId ? placesByHost[placeHostId] ?? [] : [];
 
   const loadSources = useCallback(() => {
@@ -194,7 +208,7 @@ export function FilesPage(): JSX.Element {
     if (!sources || addressKey === writtenAddress.current) return;
     const want = readLocation(new URLSearchParams(addressKey));
     const asksForSource = want.source !== null || want.host !== null;
-    const target = want.source !== null ? sources.find((s) => s.source_id === want.source) : want.host !== null ? sources.find((s) => s.host_id === want.host) : undefined;
+    const target = want.source !== null ? sources.find((s) => s.source_id === want.source) : want.host !== null ? sources.find((s) => s.host_id === want.host && s.host_paths !== false) : undefined;
     let problem: string | null = null;
     if (asksForSource && !target) {
       problem =
@@ -323,13 +337,7 @@ export function FilesPage(): JSX.Element {
       // Wie `api.get`: bei 401 einmal still erneuern und wiederholen, Fehlertext aus der Antwort.
       const res = await apiFetchResponse(`/files/${encodeURIComponent(sourceId)}/download?path=${encodeURIComponent(entry.path)}`);
       if (!res.ok) throw await apiErrorFromResponse(res);
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = entry.name;
-      a.click();
-      URL.revokeObjectURL(url);
+      await saveFile(await res.blob(), entry.name);
     } catch (err) {
       setMessage(`Fehler: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -343,8 +351,8 @@ export function FilesPage(): JSX.Element {
     setMessage(null);
     setUploadProgress({ name: file.name, percent: 0 });
     try {
-      await uploadWithProgress(sourceId, path, file, (percent) => setUploadProgress({ name: file.name, percent }));
-      setMessage(`'${file.name}' hochgeladen.`);
+      const notice = await uploadWithProgress(sourceId, path, file, (percent) => setUploadProgress({ name: file.name, percent }));
+      setMessage(notice ? `'${file.name}' hochgeladen. ${notice}` : `'${file.name}' hochgeladen.`);
       loadDir(sourceId, path);
     } catch (err) {
       setMessage(`Fehler: ${err instanceof Error ? err.message : String(err)}`);

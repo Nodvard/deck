@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 import httpx
-from nodvard_sdk.errors import NodvardError
+from nodvard_sdk.errors import NodvardError, PermissionDenied, TargetAddressBlocked
 
 from .connector import _status_problem, _transport_problem, redirect_text
 
@@ -139,8 +139,13 @@ async def fetch(
         )
     except ServerInfoError:
         raise
+    except PermissionDenied as exc:
+        if isinstance(exc, TargetAddressBlocked):
+            # Gesperrte Zieladresse: Der Satz des Kerns nennt den Rat und höchstens den Rechnernamen.
+            problem = ServerInfoError(str(exc))
+        else:
+            problem = ServerInfoError("Die Verbindung zur Nextcloud ist für diese Erweiterung nicht erlaubt.")
     except NodvardError:
-        # z. B. PermissionDenied von ctx.http (Ziel oder TLS-Ausnahme nicht erlaubt).
         problem = ServerInfoError("Die Verbindung zur Nextcloud ist für diese Erweiterung nicht erlaubt.")
     except (TimeoutError, httpx.TimeoutException):
         # Die Gesamtfrist (`asyncio.timeout`) oder ein Limit von httpx.
@@ -242,6 +247,24 @@ def _version(value: Any) -> str | None:
     return text if _VERSION.fullmatch(text) else None
 
 
+def _numeric_version(value: str | None) -> tuple[int, ...] | None:
+    if value is None:
+        return None
+    parts = value.split(".")
+    if not parts or any(not part.isascii() or not part.isdigit() for part in parts):
+        return None
+    return tuple(int(part) for part in parts)
+
+
+def _newer_version(installed: str | None, target: str | None) -> bool | None:
+    current = _numeric_version(installed)
+    available = _numeric_version(target)
+    if current is None or available is None:
+        return None
+    length = max(len(current), len(available))
+    return available + (0,) * (length - len(available)) > current + (0,) * (length - len(current))
+
+
 def _time(value: Any) -> datetime | None:
     seconds = _count(value)
     if not seconds:  # 0 heißt: noch nie
@@ -276,10 +299,15 @@ def parse_info(data: dict[str, Any]) -> dict[str, Any]:
     storage = _dig(data, "nextcloud", "storage")
     active = data.get("activeUsers")
 
+    version = _version(_dig(system, "version"))
     update = _dig(system, "update")
     available = _dig(update, "available")
     core_available = available if isinstance(available, bool) else None
-    core_version = _version(_dig(update, "available_version")) if core_available else None
+    core_version = _version(_dig(update, "available_version")) if core_available is True else None
+    if core_available is True:
+        core_available = _newer_version(version, core_version)
+        if core_available is not True:
+            core_version = None
 
     apps = _dig(system, "apps")
     app_updates = _count(_dig(apps, "num_updates_available"))
@@ -297,7 +325,7 @@ def parse_info(data: dict[str, Any]) -> dict[str, Any]:
         mem_available = None
 
     return {
-        "version": _version(_dig(system, "version")),
+        "version": version,
         "updates": {
             "core_available": core_available,
             "core_version": core_version,

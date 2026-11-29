@@ -45,6 +45,54 @@ beforeEach(() => {
 });
 
 describe("Wochenberichte", () => {
+  it("zeigt Neustartbedarf, SSH-Funde und Sicherheitsereignisse", async () => {
+    const fallback = fetchReports();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => input.toString().endsWith("/reports/w1") ? json({ ...REPORT, hosts: [{
+      ...REPORT.hosts[0], updates: { ...REPORT.hosts[0].updates, reboot_required: true },
+      ssh: { checked_at: FIRST, error: null, findings: [{ key: "permitrootlogin", value: "yes", severity: "critical", text: "root darf sich mit Passwort anmelden", advice: "PermitRootLogin prohibit-password" }] },
+      events: [{ id: "e1", kind: "file_changed", severity: "warning", title: "Datei geändert: /etc/hosts", acknowledged: true, created_at: FIRST - 60 },
+        { id: "e2", kind: "bruteforce", severity: "critical", title: "30 fehlgeschlagene SSH-Anmeldungen", acknowledged: false, created_at: FIRST - 120 }],
+    }] }) : fallback(input, init)));
+    render(<WeeklyReports />);
+    const host = within(await screen.findByTestId("report-host-pi"));
+    expect(host.getByText("Neustart nötig")).toBeInTheDocument();
+    expect(host.getByText("root darf sich mit Passwort anmelden")).toBeInTheDocument();
+    expect(host.getByText("PermitRootLogin prohibit-password")).toBeInTheDocument();
+    expect(host.getByText("Datei geändert: /etc/hosts")).toBeInTheDocument();
+    expect(host.getByText("30 fehlgeschlagene SSH-Anmeldungen")).toBeInTheDocument();
+    expect(host.getByText(/Warnung · Bestätigt/)).toBeInTheDocument();
+    expect(host.getByText(/Kritisch · Offen/)).toBeInTheDocument();
+  });
+
+  it("unterscheidet alte Berichte von gespeicherten unauffälligen Ergebnissen", async () => {
+    const fallback = fetchReports();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => input.toString().endsWith("/reports/w1") ? json({ ...REPORT, hosts: [REPORT.hosts[0], {
+      ...REPORT.hosts[1], updates: { open: 0, security: 0, checked_at: FIRST, error: null, reboot_required: false },
+      ssh: { checked_at: FIRST, findings: [], error: null }, events: [],
+    }] }) : fallback(input, init)));
+    render(<WeeklyReports />);
+    const old = within(await screen.findByTestId("report-host-pi"));
+    expect(old.getByText("Neustartbedarf unbekannt")).toBeInTheDocument();
+    expect(old.getByText("Keine gespeicherten SSH-Prüfdaten")).toBeInTheDocument();
+    expect(old.getByText("Ereignisse wurden in diesem Bericht nicht erfasst.")).toBeInTheDocument();
+    const checked = within(screen.getByTestId("report-host-empty"));
+    expect(checked.getByText("Kein Neustart nötig")).toBeInTheDocument();
+    expect(checked.getByText("Keine SSH-Auffälligkeiten im gespeicherten Stand")).toBeInTheDocument();
+    expect(checked.getByText("Keine gespeicherten Ereignisse in diesem Zeitraum")).toBeInTheDocument();
+  });
+
+  it.each(["Nicht erreichbar", "sshd: Permission denied", null])("zeigt eine nicht lesbare SSH-Prüfung mit Grund: %s", async (error) => {
+    const fallback = fetchReports();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => input.toString().endsWith("/reports/w1") ? json({ ...REPORT, hosts: [{
+      ...REPORT.hosts[0], ssh: { checked_at: FIRST, findings: null, error },
+    }] }) : fallback(input, init)));
+    render(<WeeklyReports />);
+    const host = within(await screen.findByTestId("report-host-pi"));
+    expect(host.getByText("SSH-Zustand unbekannt")).toBeInTheDocument();
+    if (error) expect(host.getByText(error)).toBeInTheDocument();
+    expect(host.queryByText("Keine SSH-Auffälligkeiten im gespeicherten Stand")).toBeNull();
+  });
+
   it("zeigt bald ablaufende Zertifikate und den leeren Fall", async () => {
     const certs = [{ hostname: "bald.example", port: 443, expires_at: FIRST + 9 * 86400, days_remaining: 9 }, { hostname: "alt.example", port: 8443, expires_at: FIRST - 86400, days_remaining: -1 }];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {

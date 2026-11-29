@@ -495,6 +495,11 @@ class DockerServiceCatalog:
 
         services: list[dict[str, Any]] = []
         for host, operate in await docker_hosts(self._ctx):
+            from .demo import containers, is_demo_host
+
+            if is_demo_host(host):
+                services.extend(containers(host, operate_only=operate))
+                continue
             try:
                 with self._ctx.exec.read_access(host):
                     result = await self._ctx.exec.run(host, commands.ps_all(), timeout_s=10)
@@ -589,6 +594,15 @@ class DockerServiceCatalog:
         restarts: dict[str, int] = {}
         environments: dict[str, dict[str, Any]] = {}
         for host, _ in await docker_hosts(self._ctx):
+            from .demo import is_demo_host, stats as demo_stats
+
+            if is_demo_host(host):
+                demo = demo_stats(host)
+                stats.update(demo["data"])
+                restarts.update(demo["restarts"])
+                environments.update(demo["hosts"])
+                started_at.update(demo["started_at"])
+                continue
             try:
                 with self._ctx.exec.read_access(host):
                     result = await self._ctx.exec.run(host, commands.stats(), timeout_s=20)

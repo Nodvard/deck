@@ -13,6 +13,16 @@ template for extensions and for integration tests. It is not included in the sta
 For a custom build, select it explicitly in `NODVARD_DECK_EXTENSIONS`,
 see [module selection when building](../../deploy/README.md#bauen).
 
+From the repository, verify the manifest and loading through the real extension path without any other services:
+
+```bash
+PYTHONPATH=sdk/python python -c "from pathlib import Path; from nodvard_sdk import load_manifest; print(load_manifest(Path('extensions/hello-world/extension.toml')).entrypoint)"
+cd backend && pytest -q tests/test_extensions_api.py -k sdk_example
+```
+
+The test enables the extension through the loader and reads fixed example data from
+`GET /api/v1/ext/hello-world/examples`. Access without a login or without `hosts.read` remains denied.
+
 ---
 
 ## 1. Anatomy of an extension
@@ -75,6 +85,9 @@ permissions = [
 [settings]                  # JSON Schema; the core renders the settings page from it
 schema = "settings.schema.json"
 ```
+
+If a name in `permissions` is unknown, the module is not loaded. The error identifies the module ID, the
+`permissions` manifest field, and the unknown name, but does not include other manifest values.
 
 **Package name (`entrypoint`):** The Python packages of the bundled extensions are called
 `nodvard_deck_ext_<id>` (hyphens in the ID become `_`, so `home-assistant` becomes `nodvard_deck_ext_home_assistant`) and live
@@ -185,8 +198,9 @@ notifications, audit entries, loggers and live channels.
 - **Migrations:** shipped revisions, their branch name and their file names stay unchanged; only the folder moves.
 - **Actions:** `ctx.actions.list()`, `result()` and `proposer_labels()` also see proposals under an old ID. Action
   types do not change; execution goes by type.
-- **Live messages:** `ctx.ws.broadcast` also sends on `ext.<old>.<channel>`, so open pages with an old state keep
-  receiving messages.
+- **Live messages:** `ctx.ws.broadcast` sends only on `ext.<new>.<channel>`. Widgets must name the new identifier in
+  `Refresh(ws_channel=...)`, otherwise they get no live messages any more. Open pages with an old state get them again
+  after a reload.
 - **`requires`:** if another extension still names the old ID, it keeps seeing the capabilities of the renamed one.
 - **Data folder:** the first non-empty folder under `data/ext/`, in the order storage ID, new ID, old IDs. An empty
   folder, for example one an earlier start created, does not hide a filled one. If all are empty, the first existing one
@@ -433,7 +447,7 @@ permission-checked and writes to the audit log where needed.
 
 | Handle | Purpose | Permission |
 |---|---|---|
-| `ctx.api` | `include_router(r, permission=…, public=…)` → `/api/v1/ext/<id>/…`, without further arguments only with a login (see "Routes and login" below). If a route does not catch `HostUnreachable` or an SSH error itself, the core answers `502` with the reason in `detail` (not `500`, no traceback in the container log) | —; `public=True`: `api.public` |
+| `ctx.api` | `include_router(r, permission=…, public=…)` → `/api/v1/ext/<id>/…`, without further arguments only with a login (see "Routes and login" below). If a route does not catch `HostUnreachable` or an SSH error itself, the core answers `502` with the reason in `detail` (not `500`, no traceback in the container log). For responses that stay open for a long time (such as a live log), `Depends(ctx.api.access_watch("<permission>"))` yields an object whose `await ended_reason()` returns `None` while account, permission and login still hold, otherwise the reason as a sentence; the route asks it regularly and then ends the response | —; `public=True`: `api.public` |
 | `ctx.ui` | `register_page()`, `register_widget()`, `unregister_widget()`, `register_nav()` | — |
 | `ctx.connectors` | `register_type(ConnectorType)` | — |
 | `ctx.capabilities` | `provide(protocol_instance)` | per protocol |
@@ -448,8 +462,8 @@ permission-checked and writes to the audit log where needed.
 | `ctx.events` | `publish(Event)`, `subscribe(pattern, handler)`; a handler knows no person, not even whoever triggered the event (section 3, "Who proposes") | — |
 | `ctx.notify` | `send(Notification, raise_on_failure=False)` → `NotifyResult` (`notification_id`, `suppressed`, `delivered`) – with `raise_on_failure=True` it raises `NotificationNotDelivered` if there were channels and none delivered (for "try again"); `would_suppress(host_id=…, host_ids=…)` only asks whether a maintenance window would currently silence a notification (see below) | `notify.send` |
 | `ctx.audit` | `log(entry)`. Extensions write under their own name, for example `<id>.<event>`. Actions whose name starts with `mfa.`, `auth.`, `login.`, `system.` or `user.` (case and surrounding spaces do not matter) are written only by the core, because it reads them back and decides on them: the call then raises `ValueError` and writes nothing. With `actor=` a person is the actor of the entry only if the core knows them right now: the user of the running request (the core remembers them when it checks the access token, for example via `Depends(ctx.api.current_actor)`) or, while the core runs an action, whoever proposed and approved it (section 3, "Who proposes"). Otherwise the core writes the entry under the extension and keeps the named actor only in `detail.on_behalf_of` (older cores took anyone) | `audit.write` |
-| `ctx.http` | preconfigured `httpx.AsyncClient` with target checking, plus `websocket(url, …)`. The target check only covers the start address: `websocket()` never follows redirects (3xx) during the handshake (`async with` then raises a `ConnectionError` with a German message, no second connection is made); `get()`, `post()`, `request()` and `stream()` never follow them either: a response with status 3xx comes back unchanged, and the extension queries the new address itself. `follow_redirects=True` (or any other true value) raises `ValueError` before a request goes out, also with `insecure_tls=True`; `follow_redirects=False` is still allowed. Reason: the check of allowed addresses (`net.outbound`) only knows the address of the call and would never see the target of a redirect. `ctx.http` never uses a proxy from the environment (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, for `websocket()` also `WS_PROXY`, `WSS_PROXY`, `SOCKS_PROXY`), every connection goes directly to the checked address; `SSL_CERT_FILE` and `SSL_CERT_DIR` still apply. `peer_certificate(url)` only reads the certificate of an `https://`/`wss://` target (SHA-256 fingerprint, `trusted`: valid according to the certificate authorities) without sending a request. `pinned_sha256=` on `get()`, `post()`, `request()`, `stream()` and `websocket()` accepts exactly the certificate with this fingerprint and otherwise aborts in the TLS handshake with `CertificateMismatch` before a single byte of the request is sent (for self-signed certificates when something secret goes out; like `insecure_tls` it needs `net.outbound.insecure_tls`); such calls never keep cookies set by the server. With only `net.outbound:<cidr>`, only IP addresses from those ranges work; a DNS name needs the free permission `net.outbound` (older cores let it through unchecked) | `net.outbound:<cidr>` |
-| `ctx.ws` | `broadcast(channel, payload)` on `ext.<id>.*` (after a rename also on `ext.<old>.*`); received only by accounts allowed to see a widget with this `refresh.ws_channel`, without a widget only by `*` | — |
+| `ctx.http` | preconfigured `httpx.AsyncClient` with target checking, plus `websocket(url, …)`. The target check only covers the start address: `websocket()` never follows redirects (3xx) during the handshake (`async with` then raises a `ConnectionError` with a German message, no second connection is made); `get()`, `post()`, `request()` and `stream()` never follow them either: a response with status 3xx comes back unchanged, and the extension queries the new address itself. `follow_redirects=True` (or any other true value) raises `ValueError` before a request goes out, also with `insecure_tls=True`; `follow_redirects=False` is still allowed. Reason: the check of allowed addresses (`net.outbound`) only knows the address of the call and would never see the target of a redirect. `ctx.http` never uses a proxy from the environment (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, for `websocket()` also `WS_PROXY`, `WSS_PROXY`, `SOCKS_PROXY`), every connection goes directly to the checked address; `SSL_CERT_FILE` and `SSL_CERT_DIR` still apply. `peer_certificate(url)` only reads the certificate of an `https://`/`wss://` target (SHA-256 fingerprint, `trusted`: valid according to the certificate authorities) without sending a request. `pinned_sha256=` on `get()`, `post()`, `request()`, `stream()` and `websocket()` accepts exactly the certificate with this fingerprint and otherwise aborts in the TLS handshake with `CertificateMismatch` before a single byte of the request is sent (for self-signed certificates when something secret goes out; like `insecure_tls` it needs `net.outbound.insecure_tls`); such calls never keep cookies set by the server. With only `net.outbound:<cidr>`, only IP addresses from those ranges work; a DNS name needs the free permission `net.outbound` (older cores let it through unchecked). The resolved address is checked when the connection is opened, and the connection goes to exactly that address: addresses of the machine itself (127.0.0.0/8, `::1`), link-local addresses (169.254.0.0/16, `fe80::/10`) and 0.0.0.0 or `::` are blocked even with the free `net.outbound`, also as IPv4 in IPv6 (`::ffff:127.0.0.1`, `::127.0.0.1`, NAT64 `64:ff9b::7f00:1`, 6to4 `2002:7f00:1::`), as a number (`2130706433`) or through a name such as `localhost`. They are reachable only with an entry of their own whose range lies entirely inside such a network, for example `net.outbound:127.0.0.1` or `net.outbound:::1/128` (a wide range such as `net.outbound:0.0.0.0/0` does not count); otherwise the call raises `TargetAddressBlocked` (from `nodvard_sdk`, a kind of `PermissionDenied`; a module may show its text unchanged) with a sentence for users (address or name and advice depending on the kind: enter the address in the home network, for a name other than `localhost` also check a DNS filter or hosts entry, give the device a fixed address, enter the real address instead of 0.0.0.0 or `::`, or, for a name that points there, check the block list of the DNS filter); the entry the manifest needs goes to the log (`nodvard_deck.ext`, at most every ten minutes per extension, name and address). If a name resolves to several allowed addresses, `ctx.http` tries them in order, each with a share of the time limit, so that a silent address does not use up the time of the others (one after the other, not in parallel: if the first one hangs, for example IPv6 without a route, the next one gets its turn after about half of the time limit) | `net.outbound:<cidr>` |
+| `ctx.ws` | `broadcast(channel, payload)` on `ext.<id>.*` (after a rename only under the new identifier); received only by accounts allowed to see a widget with this `refresh.ws_channel`, without a widget only by `*` | — |
 | `ctx.spawn` | supervised background task with restart policy; it knows no person, even if it was started during a request (section 3, "Who proposes") | — |
 | `ctx.logger` | structured logger, pre-tagged with the extension ID | — |
 | `ctx.data_dir` | the extension's own writable folder (in the image `/app/data/ext/<id>/`; after a rename the folder of the storage ID, see section 1). Files belong here: the code in the image belongs to root and is read-only, including the extension's own package folder. New files are readable only by the user `lattice` | — |
@@ -641,6 +655,14 @@ ctx.capabilities.provide(ProxmoxHostProvider(ctx))
 | `BackupProvider` | backups (Proxmox jobs, restic …) | the backup center |
 | `SearchProvider` | any | the global search |
 | `ConnectionReceiver` | backups (kind `proxmox`) | nothing – only between extensions: when connecting with a password, proxmox also creates an access for backups |
+| `GuestOps` | proxmox | nothing on its own, only between extensions: limited access to guests (state, own `nodvard-upd-*` snapshots, start and orderly shutdown); the provider checks host, snapshot name and action itself and logs every change; the caller must obtain the user's approval |
+
+**`GuestOps`: approval for guest changes.** `ctx.capabilities.query(GuestOps)` returns a wrapper.
+Reads remain available without approval. `power` (start and orderly shutdown), `snapshot_and_wait`
+and `delete_snapshot` require an active, approved action execution for that exact guest at risk level
+`MEDIUM`, `HIGH` or `CRITICAL`. `LOW` permits no changes, including with automatic execution up to
+low risk. `rollback_and_restore` remains restricted to `HIGH`; `CRITICAL` does not allow it.
+Rejected calls never reach the provider.
 
 **`ConnectionReceiver` – an access for another extension.** Extensions do not import each other, and secrets never go
 over the event bus. When an extension creates an access on a server for another one (e.g. "Proxmox VE" creating the one
@@ -695,6 +717,9 @@ Adding a new source means: registering one object. No core code changes.
 an abort would lose the old content, and if source and target are the same file, writing would truncate the source
 itself (the SFTP source of the terminal extension therefore writes, where possible, to a temp file in the target folder and renames it
 afterwards).
+
+If the entry returned by `open_write` carries a text under `notice` in `metadata`, the file manager shows it after the
+upload behind the success message (200 characters at most, plain text), for example "takes effect after a restart".
 
 Optional, deliberately **not** a required member of the protocol: `async file_identity(path) -> dict | None`. With
 it the core detects before a transfer whether source and target are the same file (link, `..` detour, second entry

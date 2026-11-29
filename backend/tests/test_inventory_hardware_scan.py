@@ -221,6 +221,7 @@ def test_memory_like_bought():
     gib = 1024**3
     assert memory_label(int(62.66 * gib), virtual=False) == "64 GB"
     assert memory_label(int(15.5 * gib), virtual=False) == "16 GB"
+    assert memory_label(int(14 * gib), virtual=False) == "16 GB"
     assert memory_label(470_000 * 1024, virtual=False) == "512 MB"
     assert memory_label(int(5.78 * gib), virtual=True) == "6 GB"
 

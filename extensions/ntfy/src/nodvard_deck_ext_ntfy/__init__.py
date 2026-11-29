@@ -22,7 +22,7 @@ from nodvard_sdk import (
     Notification,
     Severity,
 )
-from nodvard_sdk.errors import NotificationSkipped
+from nodvard_sdk.errors import NotificationSkipped, PermissionDenied, TargetAddressBlocked
 from pydantic import BaseModel, ConfigDict
 
 from .channels import NAME_PATTERN as CHANNEL_NAME
@@ -421,6 +421,11 @@ class _NtfyChannel:
             # httpx baut die Weiterleitung auch dann, wenn es ihr nicht folgt, und scheitert dort an einem kaputten
             # `Location`-Header.
             return await self._ctx.http.request(method, url, **kwargs)
+        except PermissionDenied as exc:
+            if not isinstance(exc, TargetAddressBlocked):
+                raise
+            # Gesperrte Zieladresse: Der Satz des Kerns nennt den Rat und höchstens den Rechnernamen.
+            problem = str(exc)
         except (httpx.ProtocolError, httpx.InvalidURL, ValueError) as exc:
             problem = unusable_exchange_text(exc, url)
         except (httpx.HTTPError, OSError) as exc:

@@ -110,7 +110,9 @@ esac
 
 
 def _script(helper_dir: Path, *helpers: RootHelperFile, user: str = USER, sudo: bool = True) -> str:
-    return build_setup_script(user, KEY, sudo=sudo, helpers=helpers, helper_dir=str(helper_dir))[0]
+    return build_setup_script(
+        user, KEY, sudo=sudo, helpers=helpers, helper_dir=str(helper_dir), full_sudo=sudo,
+    )[0]
 
 
 @needs_sh
@@ -379,7 +381,7 @@ def test_helpers_require_sudo_except_for_root():
 
 
 def test_with_helpers_the_script_keeps_its_shape():
-    script, one_liner = build_setup_script(USER, KEY, sudo=True, helpers=[SHIELD, SYSTEM])
+    script, one_liner = build_setup_script(USER, KEY, sudo=True, helpers=[SHIELD, SYSTEM], full_sudo=True)
     assert "'" not in script and "\n\n" not in script
     assert one_liner.count("'") == 2 and "\n" not in one_liner
     assert script.index("NOPASSWD: ALL") < script.index("HS shield-root") < script.index("HS system-root")

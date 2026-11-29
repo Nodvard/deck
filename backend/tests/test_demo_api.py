@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from nodvard_deck.ext.runtime import get_extension_runtime
 from nodvard_deck.models import (
@@ -67,6 +69,14 @@ async def _audit_actions(db_session) -> list[str]:
     return [r.action for r in rows if r.action.startswith("system.demo.")]
 
 
+@pytest.fixture
+async def docker_discovered(client, db_session, test_settings):
+    from nodvard_deck.services import extensions as extensions_service
+
+    test_settings.extensions_dir = Path(__file__).resolve().parents[2] / "extensions"
+    await extensions_service.discover_and_sync(db_session, test_settings)
+
+
 @pytest.mark.asyncio
 async def test_requires_login(client):
     assert (await client.get("/api/v1/demo")).status_code == 401
@@ -124,6 +134,51 @@ async def test_seed_does_not_deliver_to_channels(client, monkeypatch):
     monkeypatch.setattr(notifications_service, "deliver", boom)
     token = await _bootstrap_owner(client)
     assert (await client.post("/api/v1/demo/seed", headers=_auth(token))).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_docker_demo_endpoints_are_stable_and_use_no_transport(client, monkeypatch, docker_discovered):
+    token = await _bootstrap_owner(client)
+    headers = _auth(token)
+    assert (await client.post("/api/v1/extensions/docker/enable", headers=headers)).status_code == 200
+
+    first = await client.post("/api/v1/demo/seed", headers=headers)
+    second = await client.post("/api/v1/demo/seed", headers=headers)
+    assert first.json()["created"] is True
+    assert second.json()["created"] is False
+
+    hosts = (await client.get("/api/v1/hosts", headers=headers)).json()
+    host = next(row for row in hosts if row["name"] == "demo-webserver")
+    runtime = get_extension_runtime().loaded["docker"]
+
+    async def external_call(*args, **kwargs):
+        raise AssertionError("Für Docker-Beispieldaten darf kein externer Transport laufen")
+
+    monkeypatch.setattr(runtime.ctx.exec, "run", external_call)
+    containers = (await client.get("/api/v1/ext/docker/widgets/matrix", headers=headers)).json()["data"]
+    metrics = (await client.get("/api/v1/ext/docker/stats", headers=headers)).json()["data"]
+    updates = (await client.get("/api/v1/ext/docker/image-updates", headers=headers)).json()["data"]
+    stacks = (await client.get(f"/api/v1/ext/docker/hosts/{host['id']}/stacks", headers=headers)).json()["stacks"]
+    usage = (await client.get(f"/api/v1/ext/docker/hosts/{host['id']}/stacks/usage", headers=headers)).json()["usage"]
+
+    assert [(row["name"], row["state"]) for row in containers] == [
+        ("beispiel-web", "running"), ("beispiel-datenbank", "running"), ("beispiel-archiv", "exited"),
+    ]
+    assert next(row for row in containers if row["update_available"])["image"] == "nginx:1.27-alpine"
+    assert updates[f"{host['id']}:beispiel-web"]["status"] == "update"
+    assert metrics[f"{host['id']}:beispiel-web"] == {
+        "cpu_percent": 1.8, "mem_used": 96 * 1024**2, "mem_limit": 2 * 1024**3,
+    }
+    assert stacks[0]["project"] == "beispiel-stack" and stacks[0]["total"] == 3
+    assert usage["beispiel-stack"] == {"cpu_percent": 2.5, "mem_used": 480 * 1024**2}
+
+
+@pytest.mark.asyncio
+async def test_normal_mode_has_no_docker_demo_data(client, docker_discovered):
+    token = await _bootstrap_owner(client)
+    headers = _auth(token)
+    assert (await client.post("/api/v1/extensions/docker/enable", headers=headers)).status_code == 200
+    assert (await client.get("/api/v1/ext/docker/widgets/matrix", headers=headers)).json()["data"] == []
 
 
 @pytest.mark.asyncio

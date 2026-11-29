@@ -14,7 +14,9 @@ import ipaddress
 import logging
 import re
 import shlex
+import socket
 import ssl
+import time
 import unicodedata
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
@@ -25,6 +27,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import asyncssh
+import httpcore
 import httpx
 from asyncssh.misc import async_context_manager
 from fastapi import Request
@@ -36,6 +39,10 @@ from nodvard_sdk import (
     ExecResult,
     ExtensionManifest,
     GateDecision,
+    GuestInfo,
+    GuestReadError,
+    GuestResult,
+    GuestSnapshot,
     Host as SdkHost,
     HostStatus,
     HostRequirementSpec,
@@ -46,11 +53,12 @@ from nodvard_sdk import (
     PageSpec,
     Risk,
     Severity,
+    StorageFree,
     WidgetSpec,
 )
 from nodvard_sdk.actions import ActionRequest, ActionSpec
 from nodvard_sdk.context import SecretHandleRef
-from nodvard_sdk.errors import CertificateMismatch, HostUnreachable, PermissionDenied
+from nodvard_sdk.errors import CertificateMismatch, HostUnreachable, PermissionDenied, TargetAddressBlocked
 from nodvard_sdk.http import sha256_fingerprint
 from nodvard_sdk.types import PeerCertificate
 from sqlalchemy import select
@@ -70,6 +78,9 @@ from .tables import GUARD_OPTION, TableGuard, validate_table_prefix
 logger = logging.getLogger("nodvard_deck.ext")
 
 _SFTP_CLOSE_TIMEOUT_S = 2.0
+_guest_ops_caller: contextvars.ContextVar[tuple[str, str] | None] = contextvars.ContextVar(
+    "nodvard_guest_ops_caller", default=None,
+)
 
 PUBLIC_ROUTES_PERMISSION = "api.public"
 """Manifest-Berechtigung für `ctx.api.include_router(..., public=True)`."""
@@ -86,6 +97,17 @@ class _PermissionChecker:
     def require(self, permission: str) -> None:
         if not self.allows(permission):
             raise PermissionDenied(self.ext_id, permission)
+
+
+class _AccessWatch:
+    def __init__(self, watch: Any, permission: str) -> None:
+        self._watch = watch
+        self._permission = permission
+
+    async def ended_reason(self) -> str | None:
+        """`None`, solange der Zugriff gilt, sonst der Grund als Satz."""
+        async with session_scope() as session:
+            return await self._watch.ended_reason(session, permission=self._permission)
 
 
 class ApiHandle:
@@ -137,6 +159,24 @@ class ApiHandle:
         from ..api.deps import require_permission
 
         return require_permission(permission)
+
+    def access_watch(self, permission: str) -> Any:
+        """FastAPI-Dependency für lange Antworten: liefert eine Prüfung, ob Konto, Recht und Anmeldung noch gelten."""
+        from fastapi import Depends
+
+        from ..api.deps import get_current_session_id, require_permission
+        from ..services import session_guard
+
+        async def _watch(
+            user: Any = Depends(require_permission(permission)),  # noqa: B008
+            login_id: str | None = Depends(get_current_session_id),
+        ) -> _AccessWatch:
+            watch = session_guard.SessionWatch(
+                user_id=user.id, stamp=session_guard.credential_stamp(user), login_id=login_id,
+            )
+            return _AccessWatch(watch, permission)
+
+        return _watch
 
     def include_router(
         self,
@@ -305,7 +345,7 @@ class CapabilitiesHandle:
     async def query(self, protocol: type) -> list[Any]:
         """Capabilities aus `requires`, ohne Ausführungszugriff des Kerns."""
         from nodvard_sdk.capabilities import (
-            ActionExecutor, CommandRunner, ConsoleTarget, ScopedTerminalTarget, ServiceCatalog, TerminalTarget,
+            ActionExecutor, CommandRunner, ConsoleTarget, GuestOps, ScopedTerminalTarget, ServiceCatalog, TerminalTarget,
         )
 
         core_only = (ActionExecutor, CommandRunner, TerminalTarget, ScopedTerminalTarget, ConsoleTarget)
@@ -313,6 +353,12 @@ class CapabilitiesHandle:
             return []
         allowed = self._allowed | {self._runtime.canonical(ext_id) for ext_id in self._allowed}
 
+        if protocol is GuestOps:
+            return [
+                _DelegatedGuestOps(impl, self._ext_id, provider_id)
+                for provider_id, impl in self._runtime.capabilities.query_named(protocol)
+                if provider_id in allowed
+            ]
         if protocol is ServiceCatalog:
             return [
                 _DelegatedServiceCatalog(impl, self._ext_id, provider_id)
@@ -344,6 +390,49 @@ class _DelegatedServiceCatalog:
 
         with gate.delegated_ssh_read(self._consumer_ext_id, self._provider_ext_id):
             return await self._implementation.list_services()
+
+
+class _DelegatedGuestOps:
+    def __init__(self, implementation: Any, consumer_ext_id: str, provider_ext_id: str) -> None:
+        self._implementation = implementation
+        self._consumer_ext_id = consumer_ext_id
+        self._provider_ext_id = provider_ext_id
+
+    async def guest_info(self, host: SdkHost) -> GuestInfo | None:
+        return await self._implementation.guest_info(host)
+
+    async def snapshots(self, host: SdkHost) -> list[GuestSnapshot] | GuestReadError:
+        return await self._implementation.snapshots(host)
+
+    async def storage_free(self, host: SdkHost) -> StorageFree | None:
+        return await self._implementation.storage_free(host)
+
+    async def busy(self, host: SdkHost) -> str | GuestReadError | None:
+        return await self._implementation.busy(host)
+
+    async def snapshot_and_wait(self, host: SdkHost, name: str, timeout_s: float) -> GuestResult:
+        return await self._change("snapshot_and_wait", host, name, timeout_s)
+
+    async def delete_snapshot(self, host: SdkHost, name: str) -> GuestResult:
+        return await self._change("delete_snapshot", host, name)
+
+    async def power(self, host: SdkHost, action: str, timeout_s: float) -> GuestResult:
+        return await self._change("power", host, action, timeout_s)
+
+    async def rollback_and_restore(self, host: SdkHost, name: str, restore_power: str) -> GuestResult:
+        return await self._change("rollback_and_restore", host, name, restore_power)
+
+    async def _change(self, method: str, host: SdkHost, *args: Any) -> GuestResult:
+        from ..core import gate
+
+        problem = gate.guest_ops_problem(host.id, rollback=method == "rollback_and_restore")
+        if problem is not None:
+            return GuestResult(success=False, error=problem)
+        token = _guest_ops_caller.set((self._consumer_ext_id, self._provider_ext_id))
+        try:
+            return await getattr(self._implementation, method)(host, *args)
+        finally:
+            _guest_ops_caller.reset(token)
 
 
 class HostsHandle:
@@ -1327,6 +1416,9 @@ class AuditHandle:
                 "Einträge unter eigenem Namen, etwa '<kennung>.<ereignis>'."
             )
         actor_type, actor_id = "extension", self._ext_id
+        caller = _guest_ops_caller.get()
+        if caller is not None and caller[1] == self._ext_id:
+            detail = {**(detail or {}), "caller_ext_id": caller[0]}
         if actor is not None and getattr(actor, "type", None) is not None:
             claimed = (str(getattr(actor.type, "value", actor.type)), str(actor.id))
             if known_actors.is_known(*claimed):
@@ -1350,38 +1442,28 @@ class AuditHandle:
 
 
 class WsHandle:
-    def __init__(
-        self,
-        ext_id: str,
-        legacy_ids: Callable[[], Sequence[str]] | None = None,
-        widgets: Callable[[], Sequence[WidgetSpec]] | None = None,
-    ) -> None:
+    def __init__(self, ext_id: str, widgets: Callable[[], Sequence[WidgetSpec]] | None = None) -> None:
         self._ext_id = ext_id
-        # Alte Kennungen (`legacy_ids`), bei jedem Senden nach dem letzten Scan gefragt
-        # (`ExtensionRuntime.legacy_ids_of`).
-        self._legacy_ids = legacy_ids
         self._widgets = widgets
 
     async def broadcast(self, channel: str, payload: dict[str, Any]) -> None:
-        """Sendet auf `ext.<Kennung>.<Kanal>` und nach einer Umbenennung auch auf den Kanälen der alten Kennungen.
+        """Sendet auf `ext.<Kennung>.<Kanal>`, auch nach einer Umbenennung nur unter der heutigen Kennung.
 
         Empfänger sind Konten, die eine Kachel dieses Moduls mit dem Kanal sehen dürfen; ohne Kachel nur `*`."""
         from ..core.rbac import has_all
         from ..core.ws_hub import get_ws_hub
 
-        channels = [f"ext.{ext_id}.{channel}" for ext_id in (self._ext_id, *(self._legacy_ids() if self._legacy_ids else ()))]
+        name = f"ext.{self._ext_id}.{channel}"
         needed = [
             list(spec.permissions)
             for spec in (self._widgets() if self._widgets else ())
-            if spec.refresh.ws_channel in channels
+            if spec.refresh.ws_channel == name
         ]
 
         def audience(_user_id: str, permissions: list[str]) -> bool:
             return "*" in permissions or any(has_all(permissions, required) for required in needed)
 
-        hub = get_ws_hub()
-        for name in channels:
-            await hub.publish(name, payload, audience=audience)
+        await get_ws_hub().publish(name, payload, audience=audience)
 
 
 class ConnectorsHandle:
@@ -1563,7 +1645,35 @@ def _websocket_connect_class() -> type:
     from websockets.asyncio.client import connect
     from websockets.exceptions import InvalidStatus
 
+    # Die Zielprüfung hängt an `open_tcp_connection()` (ab websockets 17); ohne sie liefe sie nie.
+    if not callable(getattr(connect, "open_tcp_connection", None)):
+        raise RuntimeError(
+            "Diese websockets-Version erlaubt keine Prüfung der Zieladresse beim Verbinden; ctx.http.websocket bleibt aus."
+        )
+
     class _ConnectWithoutRedirects(connect):
+        def __init__(self, *args: Any, address_check: Callable[[str, int], Awaitable[list[str]]], **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._address_check = address_check
+
+        async def open_tcp_connection(self) -> Any:
+            # Verbunden wird nur mit geprüften Adressen, der Reihe nach; der Name im TLS-Handshake bleibt der aus der URL.
+            loop = asyncio.get_running_loop()
+            deadline = None if self.open_timeout is None else loop.time() + self.open_timeout
+            addresses = await self._address_check(self.ws_uri.host, self.ws_uri.port)
+            for index, address in enumerate(addresses):
+                self.create_connection_kwargs["host"] = address
+                budget = _attempt_budget(deadline, len(addresses) - index)
+                try:
+                    return await asyncio.wait_for(super().open_tcp_connection(), budget)
+                except ssl.SSLError:
+                    # Ein Zertifikatsfehler (auch `CertificateMismatch`) ist die Antwort, keine Frage der Adresse.
+                    raise
+                except (OSError, TimeoutError):
+                    if index == len(addresses) - 1:
+                        raise
+            raise AssertionError("unerreichbar")
+
         def process_redirect(self, exc: Exception) -> Exception | str:
             if isinstance(exc, InvalidStatus) and 300 <= exc.response.status_code < 400:
                 return WebSocketRedirectRefused(exc.response.status_code)
@@ -1572,11 +1682,75 @@ def _websocket_connect_class() -> type:
     return _ConnectWithoutRedirects
 
 
-def _direct_transport(*, verify: bool | ssl.SSLContext = True) -> httpx.AsyncHTTPTransport:
+def _attempt_budget(deadline: float | None, left: int) -> float | None:
+    """Zeit für einen Verbindungsversuch: ein Teil des Rests, damit eine stumme Adresse die übrigen nicht aufbraucht."""
+    if deadline is None:
+        return None
+    remaining = deadline - asyncio.get_running_loop().time()
+    if left <= 1:
+        return remaining
+    return min(remaining, max(1.0, remaining / left))
+
+
+class _CheckedBackend(httpcore.AsyncNetworkBackend):
+    """Netz-Backend von httpcore, das nur mit geprüften Adressen verbindet, der Reihe nach wie beim Auflösen."""
+
+    def __init__(self, inner: httpcore.AsyncNetworkBackend, address_check: Callable[[str, int], Awaitable[list[str]]]) -> None:
+        self._inner = inner
+        self._address_check = address_check
+
+    async def connect_tcp(
+        self, host: str, port: int, timeout: float | None = None, local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+        try:
+            addresses = await asyncio.wait_for(self._address_check(host, port), timeout)
+        except TimeoutError as exc:
+            raise httpcore.ConnectTimeout("Der Name ließ sich nicht rechtzeitig auflösen.") from exc
+        except OSError as exc:
+            raise httpcore.ConnectError(str(exc) or type(exc).__name__) from exc
+        for index, address in enumerate(addresses):
+            budget = _attempt_budget(deadline, len(addresses) - index)
+            if budget is not None and budget <= 0:
+                raise httpcore.ConnectTimeout("Zeitlimit beim Verbinden erreicht.")
+            try:
+                return await asyncio.wait_for(
+                    self._inner.connect_tcp(
+                        address, port, timeout=budget, local_address=local_address, socket_options=socket_options
+                    ),
+                    budget,
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout, TimeoutError) as exc:
+                if index == len(addresses) - 1:
+                    if isinstance(exc, TimeoutError):
+                        raise httpcore.ConnectTimeout("Zeitlimit beim Verbinden erreicht.") from exc
+                    raise
+        raise AssertionError("unerreichbar")
+
+    async def connect_unix_socket(self, path: str, timeout: float | None = None, socket_options: Any = None) -> Any:
+        raise httpcore.ConnectError("ctx.http verbindet nur über TCP.")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+def _direct_transport(
+    address_check: Callable[[str, int], Awaitable[list[str]]], *, verify: bool | ssl.SSLContext = True
+) -> httpx.AsyncHTTPTransport:
     # httpx liest Proxys nur, wenn der Client den Transport selbst anlegt. `trust_env=False` am Client wäre falsch: Es
     # schaltet auch `SSL_CERT_FILE`/`SSL_CERT_DIR` ab, und ein Betreiber mit eigener Zertifizierungsstelle verlöre sie.
     # Sonst gilt, was `httpx.AsyncClient()` selbst angelegt hätte; Weiterleitungen folgt der Client weiter nicht.
-    return httpx.AsyncHTTPTransport(verify=verify)
+    transport = httpx.AsyncHTTPTransport(verify=verify)
+    # httpx reicht kein eigenes Netz-Backend durch; der Pool nimmt es, und die Tests gegen echte Server bewachen das.
+    pool = getattr(transport, "_pool", None)
+    if pool is None or not hasattr(pool, "_network_backend"):
+        raise RuntimeError(
+            "Diese httpx-Version erlaubt keine Prüfung der Zieladresse beim Verbinden; ctx.http bleibt deshalb aus."
+        )
+    pool._network_backend = _CheckedBackend(pool._network_backend, address_check)
+    return transport
 
 
 def _format_sha256(digest: bytes) -> str:
@@ -1672,13 +1846,31 @@ def _describe_certificate(der: bytes, *, trusted: bool) -> PeerCertificate:
     )
 
 
-async def _read_peer_certificate(host: str, port: int, context: ssl.SSLContext, timeout_s: float) -> bytes:
+async def _read_peer_certificate(
+    host: str, addresses: Sequence[str], port: int, context: ssl.SSLContext, timeout_s: float
+) -> bytes:
     # Nur der TLS-Handshake: Verbindung auf, Zertifikat lesen, Verbindung zu. Es geht keine Anfrage hinaus.
 
+    async def _open() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        deadline = asyncio.get_running_loop().time() + timeout_s
+        for index, address in enumerate(addresses):
+            budget = _attempt_budget(deadline, len(addresses) - index)
+            try:
+                return await asyncio.wait_for(
+                    asyncio.open_connection(
+                        address, port, ssl=context, server_hostname=host, ssl_handshake_timeout=timeout_s
+                    ),
+                    budget,
+                )
+            except ssl.SSLError:
+                raise
+            except (OSError, TimeoutError):
+                if index == len(addresses) - 1:
+                    raise
+        raise OSError("Keine Adresse zum Verbinden.")
+
     async def _handshake() -> bytes:
-        _reader, writer = await asyncio.open_connection(
-            host, port, ssl=context, server_hostname=host, ssl_handshake_timeout=timeout_s
-        )
+        _reader, writer = await _open()
         try:
             ssl_object = writer.get_extra_info("ssl_object")
             der = ssl_object.getpeercert(binary_form=True) if ssl_object is not None else None
@@ -1736,6 +1928,109 @@ class OutboundNameDenied(PermissionDenied):
         return (self.__class__, (self.ext_id, self.ranges, self.host), dict(self.__dict__))
 
 
+_LOCAL_NETWORKS = tuple(
+    ipaddress.ip_network(n) for n in ("127.0.0.0/8", "0.0.0.0/8", "169.254.0.0/16", "::1/128", "::/128", "fe80::/10")
+)
+"""Deck selbst, link-lokal und unspezifiziert: nur mit einem Eintrag `net.outbound:<cidr>` innerhalb dieser Netze."""
+
+_IpAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+
+
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+_IPV4_COMPATIBLE = ipaddress.ip_network("::/96")
+
+
+def _plain(ip: _IpAddress) -> _IpAddress:
+    """IPv4 in IPv6 (mapped, kompatibel, NAT64, 6to4) als die eingebettete IPv4-Adresse; `::` und `::1` bleiben IPv6."""
+    if not isinstance(ip, ipaddress.IPv6Address):
+        return ip
+    if ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    if ip.sixtofour is not None:
+        return ip.sixtofour
+    if ip in _NAT64 or (ip in _IPV4_COMPATIBLE and int(ip) > 1):
+        return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    return ip
+
+
+def _kind(address: str) -> str:
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return "eine Adresse, die nur Deck selbst oder der eigene Netzabschnitt erreicht"
+    if ip.is_loopback:
+        return "eine Adresse von Deck selbst"
+    if ip.is_link_local:
+        return "eine Adresse, die nur im eigenen Netzabschnitt erreichbar ist"
+    return "eine Platzhalter-Adresse ohne Ziel im Heimnetz"
+
+
+_LOCAL_DENIED_LOG_EVERY_S = 600.0
+_local_denied_logged: OrderedDict[tuple[str, str, str], float] = OrderedDict()
+
+
+def _log_local_denied(ext_id: str, address: str, host: str) -> None:
+    # Kacheln fragen alle paar Sekunden: je Erweiterung, Name und Adresse eine Zeile je zehn Minuten.
+    key = (ext_id, address, host)
+    now = time.monotonic()
+    last = _local_denied_logged.get(key)
+    if last is not None and now - last < _LOCAL_DENIED_LOG_EVERY_S:
+        return
+    _local_denied_logged[key] = now
+    _local_denied_logged.move_to_end(key)
+    while len(_local_denied_logged) > 256:
+        _local_denied_logged.popitem(last=False)
+    logger.warning(
+        "Erweiterung '%s': Verbindung zu %s (%s) gesperrt. Meist steht in den Einstellungen des Moduls localhost "
+        "oder eine ähnliche Adresse; braucht das Modul die Adresse wirklich, gehört net.outbound:%s ins Manifest.",
+        ext_id, address, host if host.isprintable() else "?", address,
+    )
+
+
+_HOME_ADVICE = "Trag die Adresse des Rechners im Heimnetz ein, nicht localhost oder 127.0.0.1"
+
+
+def _advice(address: str, host: str | None) -> str:
+    """Rat für den Anwender je nach Art der Adresse; `host` nur, wenn der Aufruf einen Namen nannte."""
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return _HOME_ADVICE
+    if ip.is_link_local:
+        return "Gib dem Gerät eine feste Adresse im Heimnetz und trag diese ein"
+    if ip.is_unspecified:
+        if host is not None:
+            # So beantworten DNS-Filter gesperrte Namen.
+            return "Vermutlich sperrt ein DNS-Filter (etwa Pi-hole) diesen Namen, prüfe dort die Sperrliste"
+        return "Trag statt der Platzhalter-Adresse die echte Adresse des Rechners ein"
+    if host is not None and not _is_localhost_name(host):
+        return f"{_HOME_ADVICE} oder prüfe, ob ein DNS-Filter oder ein hosts-Eintrag den Namen umlenkt"
+    return _HOME_ADVICE
+
+
+def _is_localhost_name(host: str) -> bool:
+    name = host.lower().rstrip(".")
+    return name in {"localhost", "localhost4", "localhost6", "ip6-localhost", "ip6-loopback"} or name.endswith(
+        ".localhost"
+    )
+
+
+class OutboundLocalDenied(TargetAddressBlocked):
+    """`TargetAddressBlocked` mit dem Satz für Anwender, gebaut aus Adresse und gegebenenfalls Name."""
+
+    def __init__(self, ext_id: str, address: str, host: str | None = None) -> None:
+        self.host = host
+        # Der Satz landet über die Module beim Anwender; den nötigen Eintrag fürs Manifest schreibt das Protokoll.
+        # Der Rat steht vorn: Die Module kürzen den Satz (oft auf 160 Zeichen).
+        named = bool(host) and host != address and host.isprintable() and len(host) <= 253
+        target = f"'{host}' zeigt auf {address}, also auf" if named else f"{address} ist"
+        text = f"{_advice(address, host if named else None)}: {target} {_kind(address)}."
+        super().__init__(ext_id, address, text)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (self.__class__, (self.ext_id, self.address, self.host), dict(self.__dict__))
+
+
 class HttpHandle:
     """Ausgehende HTTP-Aufrufe einer Extension, geprüft gegen ihre `net.outbound`-Berechtigungen."""
 
@@ -1748,7 +2043,7 @@ class HttpHandle:
         ]
         # Eigener Transport ohne Proxy aus der Umgebung: Die Zielprüfung sieht nur die URL, und ein Proxy bekäme
         # `Authorization` und das Ziel, ohne dass die Erweiterung dafür freigegeben wurde.
-        self._client = httpx.AsyncClient(transport=_direct_transport())
+        self._client = httpx.AsyncClient(transport=_direct_transport(self._checked_addresses))
         self._insecure_client: httpx.AsyncClient | None = None
         self._pinned_clients: OrderedDict[bytes, httpx.AsyncClient] = OrderedDict()
         self._closing: set[asyncio.Future[Any]] = set()
@@ -1779,6 +2074,39 @@ class HttpHandle:
                 return
         raise PermissionDenied(self._perm.ext_id, f"net.outbound:{host}")
 
+    def _local_allowed(self, ip: _IpAddress) -> bool:
+        ip = _plain(ip)
+        local = next((net for net in _LOCAL_NETWORKS if net.version == ip.version and ip in net), None)
+        if local is None:
+            return True
+        for cidr in self._cidrs:
+            if cidr is None:
+                continue
+            net = ipaddress.ip_network(cidr, strict=False)
+            if net.version == ip.version and ip in net and net.subnet_of(local):  # type: ignore[arg-type]
+                return True
+        return False
+
+    async def _checked_addresses(self, host: str, port: int) -> list[str]:
+        """Löst `host` auf und gibt die erlaubten Adressen in der Reihenfolge des Auflösens zurück; verbunden wird
+        nur mit ihnen."""
+        infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        allowed: list[str] = []
+        refused = None
+        for _family, _type, _proto, _name, sockaddr in infos:
+            address = str(sockaddr[0])
+            ip = ipaddress.ip_address(address)
+            if self._local_allowed(ip):
+                if address not in allowed:
+                    allowed.append(address)
+            elif refused is None:
+                refused = str(_plain(ip)).split("%", 1)[0]
+        if allowed:
+            return allowed
+        refused = refused or host
+        _log_local_denied(self._perm.ext_id, refused, host)
+        raise OutboundLocalDenied(self._perm.ext_id, refused, host)
+
     def _client_for(self, *, insecure_tls: bool, pinned_sha256: str | None = None, url: str = "") -> httpx.AsyncClient:
         if pinned_sha256 is not None:
             return self._pinned_client(url, pinned_sha256, insecure_tls=insecure_tls)
@@ -1789,7 +2117,7 @@ class HttpHandle:
         # bestätigungspflichtig: `net.outbound` allein erlaubt nicht, die Zertifikatsprüfung abzuschalten.
         self._perm.require("net.outbound.insecure_tls")
         if self._insecure_client is None:
-            self._insecure_client = httpx.AsyncClient(transport=_direct_transport(verify=False))
+            self._insecure_client = httpx.AsyncClient(transport=_direct_transport(self._checked_addresses, verify=False))
         return self._insecure_client
 
     @staticmethod
@@ -1816,7 +2144,7 @@ class HttpHandle:
             self._pinned_clients.move_to_end(expected)
             return client
         client = httpx.AsyncClient(
-            transport=_direct_transport(verify=_pinned_ssl_context(expected)),
+            transport=_direct_transport(self._checked_addresses, verify=_pinned_ssl_context(expected)),
             cookies=http.cookiejar.CookieJar(policy=_NoCookies()),
         )
         self._pinned_clients[expected] = client
@@ -1870,11 +2198,12 @@ class HttpHandle:
         if not host:
             raise ValueError("Die Adresse nennt keinen Rechner.")
         port = parts.port or 443
+        addresses = await asyncio.wait_for(self._checked_addresses(host, port), timeout_s)
         try:
-            der = await _read_peer_certificate(host, port, httpx.create_ssl_context(), timeout_s)
+            der = await _read_peer_certificate(host, addresses, port, httpx.create_ssl_context(), timeout_s)
             trusted = True
         except ssl.SSLCertVerificationError:
-            der = await _read_peer_certificate(host, port, _unverified_ssl_context(), timeout_s)
+            der = await _read_peer_certificate(host, addresses, port, _unverified_ssl_context(), timeout_s)
             trusted = False
         return _describe_certificate(der, trusted=trusted)
 
@@ -1931,6 +2260,7 @@ class HttpHandle:
             max_size=WEBSOCKET_MAX_MESSAGE_BYTES,
             compression=None,
             proxy=None,
+            address_check=self._checked_addresses,
         )
 
     async def aclose(self) -> None:
@@ -1985,6 +2315,7 @@ class Context:
     ext_id: str
     version: str
     data_dir: PurePosixPath
+    instance_file: PurePosixPath
     api: ApiHandle
     ui: UiHandle
     connectors: ConnectorsHandle
@@ -2058,6 +2389,7 @@ def build_context(
         ext_id=manifest.id,
         version=manifest.version,
         data_dir=PurePosixPath(str(ext_data_dir)),
+        instance_file=PurePosixPath(settings.instance_file.as_posix()),
         api=ApiHandle(loaded, perm),
         ui=UiHandle(runtime, manifest.id),
         connectors=ConnectorsHandle(manifest.id, own_ids=[store, *manifest.legacy_ids]),
@@ -2071,11 +2403,7 @@ def build_context(
         events=EventsHandle(perm, manifest.id, own_ids=[store, *manifest.legacy_ids]),
         notify=NotifyHandle(perm, manifest.id),
         audit=AuditHandle(perm, manifest.id),
-        ws=WsHandle(
-            manifest.id,
-            lambda: runtime.legacy_ids_of(manifest.id),
-            lambda: [spec for ext_id, spec in runtime.ui.all_widgets() if ext_id == manifest.id],
-        ),
+        ws=WsHandle(manifest.id, lambda: [spec for ext_id, spec in runtime.ui.all_widgets() if ext_id == manifest.id]),
         db=DbHandle(manifest.id, manifest.table_prefixes),
         http=HttpHandle(perm, granted_permissions),
         logger=logging.getLogger(f"nodvard_deck.ext.{manifest.id}"),

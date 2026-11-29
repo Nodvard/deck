@@ -264,6 +264,8 @@ interface NodeUpdates {
   last_check_age_s?: number | null;
   /** Der nächtliche Prüflauf von Proxmox ist deutlich überfällig (mehr als 36 Stunden). */
   last_check_stale?: boolean;
+  observed_at?: number | null;
+  stale?: boolean;
   packages: { package: string; title: string | null; old_version: string | null; version: string; new_package: boolean }[];
 }
 
@@ -1461,17 +1463,53 @@ export function ProxmoxNodePage(): JSX.Element {
   const [connectionsVersion, setConnectionsVersion] = useState(0);
   const [connectedAt, setConnectedAt] = useState(0);
 
+  const updatesLoader = useRef<(() => void) | null>(null);
   const loadUpdates = useCallback(() => {
-    setUpdatesLoadError(null);
-    fetchJson<{ nodes: NodeUpdates[]; errors?: FetchError[] }>("/ext/proxmox/updates")
-      .then((body) => {
-        setUpdates(body.nodes ?? []);
-        setUpdatesErrors(body.errors ?? []);
-      })
-      .catch((err: unknown) => setUpdatesLoadError(errorMessage(err)));
+    updatesLoader.current?.();
   }, []);
   useEffect(() => {
-    loadUpdates();
+    let active = true;
+    let running = false;
+    let queued = false;
+    let timer: number | undefined;
+    const load = (): void => {
+      if (!active) return;
+      if (running) {
+        queued = true;
+        return;
+      }
+      window.clearTimeout(timer);
+      running = true;
+      setUpdatesLoadError(null);
+      void fetchJson<{ nodes: NodeUpdates[]; errors?: FetchError[] }>("/ext/proxmox/updates")
+        .then((body) => {
+          if (!active) return;
+          setUpdates(body.nodes ?? []);
+          setUpdatesErrors(body.errors ?? []);
+        })
+        .catch((err: unknown) => {
+          if (active) setUpdatesLoadError(errorMessage(err));
+        })
+        .finally(() => {
+          if (!active) return;
+          running = false;
+          if (queued) {
+            queued = false;
+            load();
+          } else {
+            timer = window.setTimeout(load, 60_000);
+          }
+        });
+    };
+    updatesLoader.current = load;
+    load();
+    window.addEventListener("focus", loadUpdates);
+    return () => {
+      active = false;
+      updatesLoader.current = null;
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", loadUpdates);
+    };
   }, [loadUpdates]);
   const [showConsoleTasks, setShowConsoleTasks] = useState(false);
 
@@ -2099,6 +2137,12 @@ function Summary({ nodes, guests, connections, updates, pools, updatesIncomplete
     else updatesTile = { value: "aktuell", hint: "alles auf dem neuesten Stand", tone: "good" };
     if (count > 0 && reboot) updatesTile.hint += " · Neustart nötig";
     if ((count > 0 || reboot) && incomplete) updatesTile.hint += " · nicht alles abrufbar";
+    const oldStamps = updates.filter((u) => u.stale && u.observed_at != null).map((u) => u.observed_at!);
+    if (oldStamps.length) {
+      if (count === 0 && !reboot) updatesTile = { value: "0", tone: "warn", hint: "nicht alles abrufbar" };
+      updatesTile.tone = "warn";
+      updatesTile.hint += ` · Stand von ${new Date(Math.min(...oldStamps) * 1000).toLocaleString("de-DE")}`;
+    }
   }
 
   let storageTile: { value: string; hint: string; tone: "good" | "warn" | "bad" | "neutral" };

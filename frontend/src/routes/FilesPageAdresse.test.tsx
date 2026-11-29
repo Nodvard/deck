@@ -251,6 +251,19 @@ describe("FilesPage: Wichtige Orte", () => {
     expect(screen.queryByTestId("files-places")).toBeNull();
   });
 
+  it("eine Quelle mit eigenen Pfaden (Bots) fragt keine Orte ab, ?host= öffnet die Quelle des Servers", async () => {
+    const bots = { source_id: "gs-bots:h-pve2", label: "Bots auf pve2", icon: "bot", caps: CAPS, host_id: "h-pve2", host_paths: false };
+    sources = [bots, ...SOURCES];
+    renderAt("/files?source=gs-bots%3Ah-pve2");
+    await waitFor(() => expect(lastList()).toEqual({ source: "gs-bots:h-pve2", path: "/" }));
+    expect(placesCalls).toEqual([]);
+    expect(screen.queryByTestId("files-places")).toBeNull();
+
+    fireEvent.click(screen.getByRole("link", { name: "Link zu pve2" }));
+    await waitFor(() => expect(lastList()).toEqual({ source: "ssh-sftp:pve2", path: "/etc" }));
+    await waitFor(() => expect(placesCalls).toEqual(["h-pve2"]));
+  });
+
   it("beim Wechsel der Quelle gehören die Orte zum jeweiligen Server und werden je Server nur einmal geholt", async () => {
     placesAnswer = () => new Response(JSON.stringify(PLACES), { status: 200 });
     renderAt("/files?host=h-pve2");

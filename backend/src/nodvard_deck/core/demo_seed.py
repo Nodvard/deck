@@ -145,6 +145,44 @@ def _is_still_demo(host: Host) -> bool:
         return False
 
 
+def clear_adopted_demo_metadata(host: Host) -> None:
+    if not (host.host_metadata or {}).get("demo_fixture") or _is_still_demo(host):
+        return
+    host.host_metadata = {
+        key: value for key, value in host.host_metadata.items()
+        if key not in ("demo_fixture", "demo_parent", "demo_time")
+    }
+
+
+def _set_demo_fixture(host: Host, timestamp: int) -> None:
+    if host.name == "demo-heimserver":
+        host.kind = "hypervisor"
+        fixture = {"demo_fixture": "node", "demo_time": timestamp}
+    elif host.name == "demo-webserver":
+        host.kind = "vm"
+        fixture = {"demo_fixture": "guest", "demo_parent": "demo-heimserver", "demo_time": timestamp}
+    else:
+        return
+    host.host_metadata = {**(host.host_metadata or {}), **fixture}
+
+
+async def _upgrade_demo_hosts(session: AsyncSession) -> None:
+    host_ids = _ids(await _record(session), "host_ids")
+    if not host_ids:
+        return
+    specs = {spec["name"]: spec for spec in _DEMO_HOSTS}
+    hosts = (await session.execute(select(Host).where(Host.id.in_(host_ids)))).scalars().unique()
+    for host in hosts:
+        spec = specs.get(host.name)
+        if (
+            spec is None or not _is_still_demo(host) or host.address.strip() != spec["address"]
+            or host.kind is not None or host.credentials or "demo_fixture" in (host.host_metadata or {})
+        ):
+            continue
+        _set_demo_fixture(host, int(host.created_at.timestamp()))
+    await session.flush()
+
+
 async def still_demo_host_ids(session: AsyncSession) -> set[str]:
     """IDs der Server, die noch erkennbar Beispiele sind, damit Hintergrundaufträge sich nie mit ihnen verbinden."""
     host_ids = _ids(await _record(session), "host_ids")
@@ -224,6 +262,7 @@ async def seed_demo_data(
 
     current = await demo_status(session)
     if current.active:
+        await _upgrade_demo_hosts(session)
         return current, False
 
     if (await session.execute(select(Host.id).limit(1))).first() is not None:
@@ -244,6 +283,7 @@ async def seed_demo_data(
             tags=list(spec["tags"]),
         )
         host.status = spec["status"]
+        _set_demo_fixture(host, int(now.timestamp()))
         if spec["status"] == "up":
             host.last_seen_at = now
         host_ids[spec["name"]] = host.id
@@ -352,6 +392,7 @@ async def remove_demo_data(
         if host is None:
             continue
         if not _is_still_demo(host):
+            clear_adopted_demo_metadata(host)
             result.kept_hosts += 1
             continue
         if await hosts_service.delete_host(session, host_id):

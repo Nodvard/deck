@@ -152,7 +152,8 @@ describe("DashboardPage Rasterbreite", () => {
       renderDashboard();
       const card = await screen.findByText("Jobs");
       expect(card.closest(".react-grid-item")).toBeNull();
-      expect(screen.getByTestId("widget-stack")).toHaveClass("sm:grid-cols-2");
+      expect(screen.getByTestId("widget-stack")).toHaveClass("grid-cols-2");
+      expect(getComputedStyle(screen.getByTestId("widget-backups-summary").parentElement!).height).toBe("192px");
     } finally {
       if (original) Object.defineProperty(HTMLElement.prototype, "clientWidth", original);
     }
@@ -174,8 +175,69 @@ describe("DashboardPage Rasterbreite", () => {
       const card = await screen.findByText("Jobs");
       expect(card.closest(".react-grid-item")).toBeNull();
       expect(screen.getByTestId("widget-stack")).toBeInTheDocument();
+      expect(screen.getByTestId("widget-stack")).toHaveClass("grid-cols-1");
+      expect(getComputedStyle(screen.getByTestId("widget-backups-summary").parentElement!).height).toBe("auto");
       const puts = fetchMock.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === "PUT");
       expect(puts).toHaveLength(0);
+    } finally {
+      if (original) Object.defineProperty(HTMLElement.prototype, "clientWidth", original);
+    }
+  });
+
+  it.each([
+    ["s", "192px"],
+    ["m", "294px"],
+    ["l", "498px"],
+  ])("wendet die gespeicherte Höhe %s auch am Handy an", async (size, height) => {
+    const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 390 });
+    try {
+      layoutItems = [{ widget_id: "summary", ext_id: "backups", x: 0, y: 0, w: 2, h: 2, config: { size } }];
+      vi.stubGlobal("fetch", mockFetch([WIDGET_A]));
+      renderDashboard();
+      await screen.findByText("Jobs");
+      expect(screen.getByTestId("widget-stack")).toHaveClass("grid-cols-1");
+      expect(getComputedStyle(screen.getByTestId("widget-backups-summary").parentElement!).height).toBe(height);
+      expect(puts).toHaveLength(0);
+    } finally {
+      if (original) Object.defineProperty(HTMLElement.prototype, "clientWidth", original);
+    }
+  });
+
+  it("ändert am Handy die Höhe sichtbar, speichert sie und erlaubt wieder Automatisch", async () => {
+    const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 390 });
+    try {
+      vi.stubGlobal("fetch", mockFetch());
+      const first = renderDashboard();
+      await screen.findByText("Jobs");
+      const height = () => getComputedStyle(screen.getByTestId("widget-backups-summary").parentElement!).height;
+      expect(height()).toBe("auto");
+      fireEvent.click(screen.getByRole("button", { name: "Bearbeiten" }));
+      const select = within(screen.getByTestId("widget-backups-summary")).getByLabelText("Höhe");
+      fireEvent.change(select, { target: { value: "s" } });
+      expect(height()).toBe("192px");
+      fireEvent.change(select, { target: { value: "l" } });
+      expect(height()).toBe("498px");
+      expect(puts).toHaveLength(0);
+      fireEvent.click(screen.getByRole("button", { name: "Fertig" }));
+      await screen.findByRole("button", { name: "Bearbeiten" });
+      expect(puts).toHaveLength(1);
+      expect(puts[0]).toContainEqual(expect.objectContaining({ widget_id: "summary", config: { size: "l" } }));
+      expect(height()).toBe("498px");
+
+      first.unmount();
+      renderDashboard();
+      await screen.findByText("Jobs");
+      expect(height()).toBe("498px");
+      fireEvent.click(screen.getByRole("button", { name: "Bearbeiten" }));
+      fireEvent.change(within(screen.getByTestId("widget-backups-summary")).getByLabelText("Höhe"), { target: { value: "auto" } });
+      expect(height()).toBe("auto");
+      fireEvent.click(screen.getByRole("button", { name: "Fertig" }));
+      await screen.findByRole("button", { name: "Bearbeiten" });
+      expect(puts).toHaveLength(2);
+      expect(puts[1]).toContainEqual(expect.objectContaining({ widget_id: "summary", config: {} }));
+      expect(height()).toBe("auto");
     } finally {
       if (original) Object.defineProperty(HTMLElement.prototype, "clientWidth", original);
     }

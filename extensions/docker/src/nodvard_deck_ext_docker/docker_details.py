@@ -43,7 +43,8 @@ DETAILS_FORMAT = (
     '"OOMKilled":{{json .OOMKilled}},'
     '"Health":{{if .Health}}{"Status":{{json .Health.Status}}}{{else}}null{{end}}}{{end}},'
     '"HostConfig":{{with .HostConfig}}{"RestartPolicy":{"Name":{{json .RestartPolicy.Name}}},'
-    '"Privileged":{{json .Privileged}},"NetworkMode":{{json .NetworkMode}},"Memory":{{json .Memory}}}{{end}},'
+    '"Privileged":{{json .Privileged}},"NetworkMode":{{json .NetworkMode}},"Memory":{{json .Memory}},'
+    '"PortBindings":{{json .PortBindings}}}{{end}},'
     '"NetworkSettings":{{with .NetworkSettings}}{"Ports":{{json .Ports}},'
     '"Networks":{ {{- $f := 1}}{{range $n, $v := .Networks}}{{if not $f}},{{end}}{{$f = 0}}'
     '{{json $n}}:{"IPAddress":{{json $v.IPAddress}}}{{end -}} }}{{end}},'
@@ -85,7 +86,12 @@ def summarize_inspect(raw: dict[str, Any]) -> dict[str, Any]:
         "privileged": bool(host_config.get("Privileged")),
         "network_mode": host_config.get("NetworkMode"),
         "memory_limit": host_config.get("Memory") or None,
-        "ports": _ports(network.get("Ports")),
+        "ports": _ports(network.get("Ports") if state.get("Running") else {
+            **(network.get("Ports") or {}), **(host_config.get("PortBindings") or {}),
+        }),
+        "ports_unknown": (
+            not state.get("Running") and host_config.get("NetworkMode") != "host" and "PortBindings" not in host_config
+        ),
         "mounts": [
             {
                 "type": m.get("Type"),
@@ -156,7 +162,7 @@ def parse_images(text: str, dangling: str = "") -> list[dict[str, Any]]:
         containers = str(row.get("Containers") or "")
         images.append({
             "id": image_id,
-            "name": f"{repo}:{tag}" if repo != "<none>" else None,
+            "name": (f"{repo}:{tag}" if tag != "<none>" else repo) if repo != "<none>" else None,
             "dangling": repo == "<none>" and tag == "<none>",
             "size": parse_size(str(row.get("Size") or "")),
             "created": row.get("CreatedSince"),

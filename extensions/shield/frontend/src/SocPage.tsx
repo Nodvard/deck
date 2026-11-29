@@ -908,6 +908,11 @@ function OverviewTab({
         <Badge>Härtungs-Audit: {describeSchedule(c.audit_cron, "aus")}</Badge>
         <a href={`/settings/extensions/${EXT_ID}`} className="text-white/50 underline-offset-2 hover:text-white hover:underline">Einstellungen ändern</a>
       </div>
+      {!c.auto_quarantine && (
+        <p className="-mt-3 mb-5 text-xs text-white/55" data-testid="quarantine-off-hint">
+          Automatische Quarantäne ist aus: Ein Fund bleibt offen, du bekommst eine Meldung und verschiebst ihn unter „Quarantäne“ per Knopf. Einschalten kannst du sie in den Einstellungen.
+        </p>
+      )}
 
       <Glossary />
 
@@ -1308,6 +1313,7 @@ function QuarantineTab({ canManage, onChanged }: { canManage: boolean; onChanged
   const mayExclude = canManage && deck().hasPermission("hosts.execute") && deck().hasPermission("extensions.manage");
   const crowded = mayExclude ? crowdedFolders(hostItems, items.length) : [];
   const reopenShown = new Set<string>();
+  const findingFolder = (f: Finding) => f.path.slice(0, f.path.lastIndexOf("/"));
   // Der Sammel-Knopf steht nur beim ersten sichtbaren Fund je Ordner und Server.
   const reopenFolderOffer = (f: Finding): boolean => {
     const folder = f.status === "ignored" ? excludedFolder(f) : null;
@@ -1364,6 +1370,15 @@ function QuarantineTab({ canManage, onChanged }: { canManage: boolean; onChanged
                 </div>
                 {canManage && (
                   <div className="flex gap-1">
+                    {f.status === "detected" && mayExclude && isExcludableFolder(findingFolder(f)) && (
+                      <Button small disabled={busy.has(`exclude:${f.host_id}:${findingFolder(f)}`)} onClick={() => void excludeFolder({
+                        host_id: f.host_id,
+                        host_name: f.host_name,
+                        folder: findingFolder(f),
+                        n: hostItems.filter((item) => item.status === "detected" && item.host_id === f.host_id && item.path.startsWith(`${findingFolder(f)}/`)).length,
+                        atLeast: items.length >= FINDINGS_LIST_LIMIT,
+                      })}>Ordner ausnehmen</Button>
+                    )}
                     {f.status === "detected" && <Button small variant="primary" disabled={!!running} onClick={() => void act(f, "quarantine")}>{label("quarantine", "In Quarantäne")}</Button>}
                     {f.status === "detected" && <Button small variant="ghost" disabled={!!running} onClick={() => void act(f, "ignore")}>{label("ignore", "Ignorieren")}</Button>}
                     {f.status === "quarantined" && <Button small disabled={!!running} onClick={() => void act(f, "restore")}>{label("restore", "Wiederherstellen")}</Button>}

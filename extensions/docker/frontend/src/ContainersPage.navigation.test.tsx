@@ -11,10 +11,9 @@ import { renderInShell } from "../../../_shared/frontend/src/testShell";
 vi.mock("../../../../frontend/src/lib/catalog", () => ({
   usePages: () => ({ data: [{ ext_id: "docker", path: "/matrix", component: "ContainersPage" }], isLoading: false }),
 }));
-// ExtensionPage lädt das Bundle per import(url); hier wird es durch die echte Seite aus den Quellen ersetzt.
-vi.mock("/api/v1/extensions/docker/frontend/index.js?v=dev", async () => ({
+const bundle = async () => ({
   ContainersPage: (await import("./ContainersPage")).ContainersPage,
-}));
+});
 
 const SERVICES = [
   { id: "h1:nginx", name: "nginx", host: "docker", host_id: "h1", container: "nginx", is_self: false, state: "running", status: "Up 2 hours", tone: "good", url: null },
@@ -60,7 +59,7 @@ afterEach(async () => {
 
 describe("Docker-Seite in der echten Kern-Shell", () => {
   it("Link, Filter entfernen, derselbe Link erneut: der Filter ist wieder da", async () => {
-    renderInShell(LINKS);
+    renderInShell(LINKS, bundle);
     await unfiltered();
 
     click("Container docker");
@@ -77,7 +76,7 @@ describe("Docker-Seite in der echten Kern-Shell", () => {
   });
 
   it("Zurück und Vor folgen", async () => {
-    renderInShell(LINKS);
+    renderInShell(LINKS, bundle);
     await unfiltered();
     click("Container docker");
     await filtered();

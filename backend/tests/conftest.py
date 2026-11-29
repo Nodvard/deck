@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -95,6 +96,33 @@ def window_clock(monkeypatch):
 
     monkeypatch.setattr(maintenance, "utcnow", lambda: WINDOW_NOW)
     return WINDOW_NOW
+
+
+@pytest.fixture(autouse=True)
+def _loopback_for_test_servers(request):
+    """Nachgebaute Server lauschen auf 127.0.0.1: `ctx.http` darf sie erreichen, außer ein Test prüft mit
+    `@pytest.mark.loopback_guard` genau diese Sperre. Link-lokal bleibt immer gesperrt. Ohne `monkeypatch` aus demselben
+    Grund wie bei `_isolate_timezone`."""
+    from nodvard_deck.ext import context
+
+    saved = context._LOCAL_NETWORKS
+    if request.node.get_closest_marker("loopback_guard") is None:
+        context._LOCAL_NETWORKS = tuple(net for net in saved if not net.is_loopback)
+    yield
+    context._LOCAL_NETWORKS = saved
+
+
+@pytest.fixture(autouse=True)
+def _reset_legacy_env_names():
+    """Die gesehenen alten Variablennamen liegen im Prozess; ein Test mit `LATTICE_DATA_DIR` sperrte sonst den Start der
+    Anwendung in späteren Tests."""
+    from nodvard_deck import config
+
+    config._warned_legacy.clear()
+    config._shadowed_legacy.clear()
+    yield
+    config._warned_legacy.clear()
+    config._shadowed_legacy.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -214,7 +242,7 @@ def test_settings(tmp_path: Path):
         master_key_path=tmp_path / "master.key",
         vault_keyring_path=tmp_path / "vault_keyring.json",
         jwt_secret_path=tmp_path / "jwt_secret.key",
-        # Einrichtungscode vorgegeben (LATTICE_SETUP_CODE-Weg): Tests, die das erste Konto
+        # Einrichtungscode vorgegeben (NODVARD_DECK_SETUP_CODE-Weg): Tests, die das erste Konto
         # ueber POST /auth/bootstrap anlegen, schicken genau diesen Wert mit.
         setup_code="TEST-CODE-2345",
         access_token_ttl_seconds=900,
@@ -845,27 +873,29 @@ async def running_app(db_session: AsyncSession, test_settings):  # noqa: ANN001
 
     get_scheduler_service().configure(test_settings.data_dir / "runs")
 
+    # Der Port bleibt von Anfang an belegt: freigeben und neu binden ließe einem anderen Prozess Zeit dazwischen.
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))
+    sock.listen(128)
     port = sock.getsockname()[1]
-    sock.close()
 
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", lifespan="off")
     server = uvicorn.Server(config)
-    serve_task = asyncio.ensure_future(server.serve())
-    for _ in range(200):
-        if server.started:
-            break
-        await asyncio.sleep(0.01)
-
+    serve_task = asyncio.ensure_future(server.serve(sockets=[sock]))
+    deadline = time.monotonic() + 30.0
     try:
+        while not server.started:
+            if serve_task.done() or time.monotonic() > deadline:
+                raise RuntimeError("Der Test-Server ist nicht gestartet.")
+            await asyncio.sleep(0.01)
         yield f"http://127.0.0.1:{port}", f"ws://127.0.0.1:{port}"
     finally:
         server.should_exit = True
         try:
             await asyncio.wait_for(serve_task, timeout=10.0)
-        except asyncio.TimeoutError:
+        except Exception:  # noqa: BLE001 - Zeitüberschreitung oder Startfehler; der Task wird abgeholt und beendet
             serve_task.cancel()
+        sock.close()
         app.dependency_overrides.clear()
         app.router.routes[:] = original_routes
         reset_extension_runtime()

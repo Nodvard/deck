@@ -1077,10 +1077,15 @@ def test_a_license_from_the_file_is_checked_against_version_and_text():
 
 def test_the_system_packages_of_the_image_come_from_the_dockerfile():
     base, extra = tpl.image_system_packages()
-    assert base.startswith("python:") and extra == {"documents": ["tesseract-ocr", "tesseract-ocr-deu"]}
+    assert base.startswith("python:") and extra == {
+        "documents": [
+            "libgssapi-krb5-2", "libk5crypto3", "libkrb5-3", "libkrb5support0", "tesseract-ocr", "tesseract-ocr-deu",
+        ],
+    }
     text = " ".join(LICENSES_FILE.read_text(encoding="utf-8").split())
     assert "tesseract-ocr-deu (nur in Images mit dem Modul documents)" in text
     assert "Systempakete im Image" in text and "/usr/share/doc/<paket>/copyright" in text
+    assert "\n".join(tpl._system_lines()) + "\n" in LICENSES_FILE.read_text(encoding="utf-8")
 
 
 def test_a_system_package_without_a_module_branch_is_in_every_image(tmp_path):
@@ -1092,3 +1097,27 @@ def test_a_system_package_without_a_module_branch_is_in_every_image(tmp_path):
         encoding="utf-8",
     )
     assert tpl.image_system_packages(dockerfile) == ("python:3.12-slim", {"": ["tini"]})
+
+
+def test_system_package_upgrades_keep_the_module_until_the_branch_ends(tmp_path):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(
+        "FROM node:22 AS web\nRUN apt-get install -y git\n"
+        "FROM python:3.12-slim\n"
+        'RUN case ",${NODVARD_DECK_EXTENSIONS:-documents}," in \\\n'
+        "    *,documents,*) apt-get update && apt-get install -y tesseract-ocr \\\n"
+        "      && apt-get install --only-upgrade --no-install-recommends -y \\\n"
+        "        libkrb5-3 libkrb5support0 ;; \\\n"
+        "    *,docker,*) apt-get install -y tini ;; \\\n"
+        "    esac\n"
+        "RUN apt-get install -y ca-certificates\n",
+        encoding="utf-8",
+    )
+    assert tpl.image_system_packages(dockerfile) == (
+        "python:3.12-slim",
+        {
+            "": ["ca-certificates"],
+            "docker": ["tini"],
+            "documents": ["libkrb5-3", "libkrb5support0", "tesseract-ocr"],
+        },
+    )

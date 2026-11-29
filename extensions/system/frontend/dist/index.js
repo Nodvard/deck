@@ -1,10 +1,10 @@
 // ../../_shared/frontend/src/cardTable.ts
-var CARD_TABLE = "block w-full text-sm sm:table";
-var CARD_HEAD = "hidden sm:table-header-group";
-var CARD_BODY = "block sm:table-row-group sm:divide-y sm:divide-white/5";
-var CARD_ROW = "relative mb-3 flex flex-col rounded-lg border border-white/10 p-3 sm:static sm:mb-0 sm:table-row sm:rounded-none sm:border-0 sm:p-0";
-var CARD_CELL_PLAIN = "block empty:hidden sm:table-cell sm:empty:table-cell";
-var CARD_CELL = `${CARD_CELL_PLAIN} before:mb-0.5 before:block before:text-xs before:opacity-60 before:content-[attr(data-label)] sm:before:hidden`;
+var CARD_TABLE = "block w-full text-sm min-[900px]:table";
+var CARD_HEAD = "hidden min-[900px]:table-header-group";
+var CARD_BODY = "block min-[900px]:table-row-group min-[900px]:divide-y min-[900px]:divide-white/5";
+var CARD_ROW = "relative mb-3 flex flex-col rounded-lg border border-white/10 p-3 min-[900px]:static min-[900px]:mb-0 min-[900px]:table-row min-[900px]:rounded-none min-[900px]:border-0 min-[900px]:p-0";
+var CARD_CELL_PLAIN = "block empty:hidden min-[900px]:table-cell min-[900px]:empty:table-cell";
+var CARD_CELL = `${CARD_CELL_PLAIN} before:mb-0.5 before:block before:text-xs before:opacity-60 before:content-[attr(data-label)] min-[900px]:before:hidden`;
 
 // ../../_shared/frontend/src/csp.ts
 function cspNonce() {

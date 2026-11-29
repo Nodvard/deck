@@ -1,4 +1,4 @@
-import { cardTable } from "../../../../frontend/src/test/mobileLayout";
+import { cardTable, withTailwindStyles } from "../../../../frontend/src/test/mobileLayout";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
@@ -52,6 +52,7 @@ function mockFetch(calls: Call[]) {
     const method = init?.method ?? "GET";
     calls.push({ url, method, body: init?.body ? JSON.parse(init.body as string) : null });
     const json = (data: unknown) => new Response(JSON.stringify(data), { status: 200 });
+    if (url.endsWith("/defender/guests")) return json({ available: false, guests: [], summary: { guests: 0, reachable: 0, no_access: 0, selected: 0 } });
     if (url.endsWith("/defender/updates")) return json(DATA);
     if (url.endsWith("/defender/updates/check")) return json({ hosts: 2 });
     if (url.endsWith("/hosts/h-pi/upgrade")) return json({ action_id: "a1", status: "proposed" });
@@ -698,6 +699,38 @@ describe("Update-Zentrale", () => {
     expect(runs.getByText("4 upgraded, 0 newly installed")).toBeInTheDocument();
   });
 
+  it("zeigt den Verlauf unter 900 px gestapelt", async () => {
+    vi.stubGlobal("fetch", mockFetch([]));
+    render(<UpdatesTab canManage />);
+    const run = await screen.findByTestId("update-run-r1");
+    expect(run.firstElementChild).toHaveClass("flex-col", "min-[900px]:flex-row");
+    expect(within(run).getByText("Status")).toHaveClass("min-[900px]:hidden");
+    expect(within(run).getByText("Server")).toBeInTheDocument();
+    expect(within(run).getByText("Aktion")).toBeInTheDocument();
+    expect(within(run).getByText("Zeit")).toBeInTheDocument();
+    expect(within(run).getByText("Ergebnis")).toBeInTheDocument();
+  });
+
+  it("erlaubt bei langen Fehlertexten im Verlauf einen Notumbruch", async () => {
+    const summary = `Error: ${"x".repeat(280)}`;
+    const data = { ...DATA, runs: [{ ...DATA.runs[0], status: "error", summary }] };
+    const fallback = mockFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      return input.toString().endsWith("/defender/updates")
+        ? new Response(JSON.stringify(data), { status: 200 }) : fallback(input, init);
+    }));
+    render(<UpdatesTab canManage />);
+    const run = await screen.findByTestId("update-run-r1");
+    const result = within(run).getByText(summary);
+    expect(result.textContent).toBe(summary);
+    await withTailwindStyles(run, () => {
+      const style = getComputedStyle(result);
+      expect(style.whiteSpace).toBe("normal");
+      expect(style.overflowWrap).toBe("break-word");
+      expect(style.wordBreak).not.toBe("break-all");
+    });
+  });
+
   it("ohne Verwaltungsrecht keine Knöpfe", async () => {
     vi.stubGlobal("fetch", mockFetch([]));
     render(<UpdatesTab canManage={false} />);
@@ -1335,5 +1368,5 @@ it("390 px: Paketnamen und Versionen stehen in Karten", async () => {
   render(<UpdatesTab canManage />);
   const row = within(await screen.findByTestId("updates-h-pi"));
   fireEvent.click(row.getByText("3 Pakete anzeigen"));
-  await cardTable(row.getByRole("table"), ["installiert", "neu"]);
+  await cardTable(row.getByRole("table"), ["installiert", "neu"], "min-[900px]");
 }, 30000);

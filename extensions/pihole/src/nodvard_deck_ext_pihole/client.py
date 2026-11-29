@@ -242,7 +242,10 @@ class PiholeClient:
                 await self._login()
             return self._sid
 
-    async def _request(self, method: str, path: str, *, json: Any = None, timeout_s: float | None = None) -> Any:
+    async def _request(
+        self, method: str, path: str, *, json: Any = None, timeout_s: float | None = None,
+        accept_error_body: bool = False,
+    ) -> Any:
         """Die Antwort einer angemeldeten Anfrage (läuft die Sitzung ab, einmal neu angemeldet); Fehler als `PiholeError`."""
         sid = await self._session()
         response = await self._send(method, path, sid=sid, json=json, timeout_s=timeout_s)
@@ -261,7 +264,7 @@ class PiholeClient:
                     self._authed, self._sid = False, None
                 raise PiholeAuthError("Pi-hole lehnt die Anmeldung ab – bitte Passwort in den Einstellungen prüfen.")
         raise_if_redirect(response, SERVICE, PiholeError)
-        if response.status_code >= 400:
+        if response.status_code >= 400 and not accept_error_body:
             detail = error_message(response)
             raise PiholeError(f"Pi-hole meldet einen Fehler (HTTP {response.status_code}{': ' + detail if detail else ''}).")
         return response
@@ -303,10 +306,25 @@ class PiholeClient:
         """Trägt `domain` genau so (nicht als Muster) in die Liste `allow` oder `deny` ein; zurück: Pi-holes Fehler."""
         if list_type not in DOMAIN_LISTS:
             raise ValueError(list_type)
-        body = await self._api(
-            "POST", f"/api/domains/{list_type}/exact", json={"domain": domain, "comment": comment, "enabled": True},
+        response = await self._request(
+            "POST", f"/api/domains/{list_type}/exact",
+            json={"domain": domain, "comment": comment, "enabled": True}, accept_error_body=True,
         )
-        return domain_errors(body)
+        body = json_body(response)
+        errors = domain_errors(body)
+        if response.status_code >= 400 and not errors:
+            detail = error_message(response)
+            raise PiholeError(
+                f"Pi-hole meldet einen Fehler (HTTP {response.status_code}{': ' + detail if detail else ''})."
+            )
+        if not errors:
+            processed = body.get("processed") if isinstance(body, dict) else None
+            success = processed.get("success") if isinstance(processed, dict) else None
+            if not isinstance(success, list) or not any(
+                isinstance(item, dict) and item.get("item") == domain for item in success
+            ):
+                raise PiholeError("Pi-hole hat keine gültige Antwort geschickt.")
+        return errors
 
     async def logout(self) -> None:
         """Meldet ab und vergisst eine abgelehnte Anmeldung; ein nicht erreichbares Pi-hole hält dabei nichts auf."""

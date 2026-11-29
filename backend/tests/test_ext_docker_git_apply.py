@@ -435,7 +435,7 @@ def test_the_preview_matches_what_compose_reports_after_writing():
 
     assert view('version: "3.8"\nservices:\n  web:\n    image: x\n') == []
     own = view("services:\n  web:\n    image: x\nvolumes:\n  d:\n    name: fremd\n")
-    assert own == ["Das Volume „d“ heißt auf dem Server „fremd“ und gehört damit nicht zu diesem Stack."]
+    assert own == ["Das Volume „d“ nutzt den festen Namen „fremd“, den auch andere Stacks verwenden können."]
     home = view("services:\n  web:\n    image: x\n    volumes: ['~/h:/h']\n")
     assert len(home) == 1 and "Pfad mit Variable" in home[0] and "~/h" in home[0]
 

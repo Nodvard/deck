@@ -188,6 +188,49 @@ async def test_list_children_skips_the_url_encoded_self_entry(folder, encoded):
     assert [(e.name, e.path, e.is_dir) for e in entries] == [("notiz.txt", f"{folder}/notiz.txt", False)]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("username", ["ali ce", "jörg", "alice%20x"])
+@pytest.mark.parametrize(
+    ("folder", "encoded"),
+    [("/", ""), ("/Rechnungen/März", "Rechnungen/M%C3%A4rz")],
+)
+async def test_list_children_with_encoded_username_returns_reusable_paths(username, folder, encoded):
+    from urllib.parse import quote
+
+    prefix = f"/remote.php/dav/files/{quote(username, safe='')}"
+    href = f"{prefix}/{encoded}".rstrip("/")
+    ctx = _FakeCtx(_folder_response(f"{href}/", f"{href}/notiz%2520.txt"))
+    connector = NextcloudConnector(ctx=ctx, base_url="https://cloud.example.com", username=username, password="x")
+
+    entries = await connector.list_children(folder)
+
+    path = f"{folder.rstrip('/')}/notiz%20.txt"
+    assert [(e.name, e.path, e.is_dir) for e in entries] == [("notiz%20.txt", path, False)]
+    ctx.http.body = _MULTISTATUS.format(href=f"{href}/notiz%2520.txt").encode()
+    entry = await connector.stat_one(entries[0].path)
+    assert entry.path == path
+    assert ctx.http.urls == [
+        f"https://cloud.example.com{prefix}/{encoded}",
+        f"https://cloud.example.com{href}/notiz%2520.txt",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("username", ["ali ce", "jörg", "alice%20x"])
+async def test_stat_one_with_encoded_username_returns_a_relative_path(username):
+    from urllib.parse import quote
+
+    href = f"/remote.php/dav/files/{quote(username, safe='')}/docs/notiz%2520.txt"
+    ctx = _FakeCtx(_MULTISTATUS.format(href=href).encode())
+    connector = NextcloudConnector(ctx=ctx, base_url="https://cloud.example.com", username=username, password="x")
+
+    entry = await connector.stat_one("/docs/notiz%20.txt")
+
+    assert entry.name == "notiz%20.txt"
+    assert entry.path == "/docs/notiz%20.txt"
+    assert ctx.http.urls == [f"https://cloud.example.com{href}"]
+
+
 _MULTISTATUS = (
     '<d:multistatus xmlns:d="DAV:"><d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype/>'
     "</d:prop></d:propstat></d:response></d:multistatus>"

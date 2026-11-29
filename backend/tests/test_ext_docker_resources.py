@@ -18,6 +18,7 @@ from docker_stack_fakes import FakeSettings
 EXT_DIR = Path(__file__).resolve().parents[2] / "extensions" / "docker"
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "docker"
 DF = json.loads((FIXTURES / "system_df_v.json").read_text(encoding="utf-8"))
+SUMMARY = (FIXTURES / "system_df.jsonl").read_text(encoding="utf-8")
 NETWORKS = (FIXTURES / "network_ls.jsonl").read_text(encoding="utf-8")
 BUSYBOX = "sha256:bdf57e528e45e4433820e045b29b4597825a1c9e38353532d90a01445013f82e"
 OWN_BUILD = "sha256:b56a8d6d307f51a80b3fe3a17a4f0aa360625238d2f57a0bff0c0c381fcd672e"
@@ -52,7 +53,10 @@ class _Exec:
         from nodvard_deck_ext_docker import commands
 
         self.calls: list[str] = []
-        self.answers = {commands.system_df_verbose(): _result(json.dumps(DF)), commands.networks(): _result(NETWORKS)}
+        self.answers = {
+            commands.system_df_verbose(): _result(json.dumps(DF)), commands.system_df(): _result(SUMMARY),
+            commands.networks(): _result(NETWORKS),
+        }
         self.answers.update(answers or {})
 
     async def run(self, host, command, timeout_s=60):
@@ -238,10 +242,11 @@ async def test_the_three_lists_share_one_reading_for_a_while():
     resources = _res().DockerResources(ctx, clock=lambda: now[0])
     first = await resources.snapshot(HOST)
     await resources.snapshot(HOST)
-    assert len(ctx.exec.calls) == 2  # df und network ls, einmal
+    assert len(ctx.exec.calls) == 3
+    assert first.image_size_bytes == 3_866_000_000
     now[0] += _res().CACHE_TTL_S + 1
     await resources.snapshot(HOST)
-    assert len(ctx.exec.calls) == 4
+    assert len(ctx.exec.calls) == 6
     assert {n["name"] for n in first.networks} >= {"testnetz", "ungenutzt"} and first.network_error is None
 
 
@@ -253,7 +258,7 @@ async def test_names_are_looked_up_only_for_images_without_repository():
         commands.system_df_verbose(): _result(json.dumps(_df_with_unnamed())), commands.image_names(): _result(_image_list()),
     })
     snapshot = await _res().DockerResources(ctx).snapshot(HOST)
-    assert ctx.exec.calls[-1] == commands.image_names() and len(ctx.exec.calls) == 3
+    assert ctx.exec.calls[-1] == commands.image_names() and len(ctx.exec.calls) == 4
     assert [i["id"] for i in snapshot.images if i["dangling"]] == [ORPHAN]
 
     ctx = _ctx()
@@ -412,7 +417,7 @@ async def test_after_a_removal_the_lists_are_read_again():
     await executor.execute(_request("docker.volume_remove", {"volume": "leer"}))
     calls = len(ctx.exec.calls)
     await resources.snapshot(HOST)
-    assert len(ctx.exec.calls) == calls + 2
+    assert len(ctx.exec.calls) == calls + 3
 
 
 @pytest.mark.asyncio
@@ -482,6 +487,32 @@ async def docker_on(client, db_session, test_settings, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_shared_layers_do_not_count_twice_in_the_image_total(client, docker_on):
+    from nodvard_deck_ext_docker import commands
+
+    docker_on.exec.answers[commands.system_df()] = _result('{"Type":"Images","Size":"6.79MB"}')
+    response = await client.get(f"/api/v1/ext/docker/hosts/{docker_on.host}/images", headers=docker_on.headers)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total_size_bytes"] == 6_790_000
+    assert sum(i["size_bytes"] for i in body["images"]) == 13_560_000
+
+
+@pytest.mark.asyncio
+async def test_image_total_comes_from_docker_disk_usage(client, docker_on):
+    from nodvard_deck_ext_docker import commands
+
+    docker_on.exec.answers[commands.system_df()] = _result(SUMMARY)
+    response = await client.get(f"/api/v1/ext/docker/hosts/{docker_on.host}/images", headers=docker_on.headers)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total_size_bytes"] == 3_866_000_000
+    assert body["total_size_bytes"] != sum(i["size_bytes"] for i in body["images"])
+    await client.get(f"/api/v1/ext/docker/hosts/{docker_on.host}/images", headers=docker_on.headers)
+    assert docker_on.exec.calls.count(commands.system_df()) == 1
+
+
+@pytest.mark.asyncio
 async def test_the_lists_through_the_core(client, docker_on):
     base = f"/api/v1/ext/docker/hosts/{docker_on.host}"
     images = await client.get(f"{base}/images", headers=docker_on.headers)
@@ -489,23 +520,23 @@ async def test_the_lists_through_the_core(client, docker_on):
     networks = await client.get(f"{base}/networks", headers=docker_on.headers)
     assert images.status_code == volumes.status_code == networks.status_code == 200
     assert {i["id"] for i in images.json()["images"]} == {BUSYBOX, OWN_BUILD}
-    assert images.json()["total_size_bytes"] == 13_560_000
+    assert images.json()["total_size_bytes"] == 3_866_000_000
     assert images.json()["unknown_size_count"] == 0
     assert {v["name"] for v in volumes.json()["volumes"]} == {"daten", "leer", "demo_appdaten", ANONYMOUS}
     assert networks.json()["error"] is None and len(networks.json()["networks"]) == 6
-    assert len(docker_on.exec.calls) == 2, "ein Abruf für alle drei Listen"
+    assert len(docker_on.exec.calls) == 3, "ein Abruf für alle drei Listen"
     assert (await client.get(f"/api/v1/ext/docker/hosts/{docker_on.other}/images", headers=docker_on.headers)).status_code == 404
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sizes, total, unknown", [
-    (["6.79MB", "6.77MB"], 13_560_000, 0),
-    (["N/A", "6.77MB"], 6_770_000, 1),
-    (["N/A", "N/A"], None, 2),
+    (["6.79MB", "6.77MB"], 3_866_000_000, 0),
+    (["N/A", "6.77MB"], 3_866_000_000, 1),
+    (["N/A", "N/A"], 3_866_000_000, 2),
     (["0B", "0B"], 0, 0),
     ([], 0, 0),
 ])
-async def test_image_totals_count_each_id_once(client, docker_on, sizes, total, unknown):
+async def test_image_disk_usage_does_not_sum_sizes_or_tags(client, docker_on, sizes, total, unknown):
     from nodvard_deck_ext_docker import commands
 
     df = copy.deepcopy(DF)
@@ -513,12 +544,35 @@ async def test_image_totals_count_each_id_once(client, docker_on, sizes, total, 
     if df["Images"]:
         df["Images"].append({**df["Images"][0], "Tag": "latest"})
     docker_on.exec.answers[commands.system_df_verbose()] = _result(json.dumps(df))
+    if total == 0:
+        docker_on.exec.answers[commands.system_df()] = _result('{"Type":"Images","Size":"0B"}')
     response = await client.get(f"/api/v1/ext/docker/hosts/{docker_on.host}/images", headers=docker_on.headers)
     assert response.status_code == 200
     body = response.json()
     assert len(body["images"]) == len(sizes)
     assert body["total_size_bytes"] == total
     assert body["unknown_size_count"] == unknown
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [
+    OSError("Verbindung getrennt"),
+    _result(stderr="Cannot connect to the Docker daemon", code=1),
+    _result(""),
+    _result("kein json"),
+    _result('{"Type":"Images","Size":"N/A"}'),
+    _result('{"Type":"Containers","Size":"131MB"}'),
+])
+async def test_unavailable_disk_usage_keeps_images_without_a_false_total(client, docker_on, answer):
+    from nodvard_deck_ext_docker import commands
+
+    docker_on.exec.answers[commands.system_df()] = answer
+    response = await client.get(f"/api/v1/ext/docker/hosts/{docker_on.host}/images", headers=docker_on.headers)
+    assert response.status_code == 200
+    body = response.json()
+    assert {i["id"] for i in body["images"]} == {BUSYBOX, OWN_BUILD}
+    assert body["total_size_bytes"] is None
+    assert body["unknown_size_count"] == 0
 
 
 @pytest.mark.asyncio

@@ -151,7 +151,7 @@ def memory_label(total_bytes: int, virtual: bool) -> str:
         return f"{size} MB" if size < 1024 else "1 GB"
     if not virtual:
         usual = next((s for s in (1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048) if gib <= s), None)
-        if usual and gib >= usual * 0.9:
+        if usual and gib >= usual * 0.85:
             return f"{usual} GB"
     return f"{math.ceil(gib - 0.02)} GB"
 

@@ -45,6 +45,8 @@ JOB_KEYS = sorted([
 SETTINGS_OF_0_6 = {
     "ollama_url": "http://192.168.2.42:11434", "docker_host_tag": "box", "quick_scan_cron": "30 3 * * *",
 }
+# Nach dem ersten Start einer neuen Version: Der bisherige Standard der automatischen Quarantäne steht gespeichert.
+SETTINGS_AFTER_UPDATE = {**SETTINGS_OF_0_6, "auto_quarantine": True}
 SECRET_LABEL = "nexus-soc-ollama-key"
 OLD_ID = "nexus-soc"
 OLD_PACKAGE = "nodvard_deck_ext_" + OLD_ID.replace("-", "_")
@@ -99,11 +101,13 @@ def _old_image_folder(tmp_path: Path) -> Path:
     manifest.write_text(text, encoding="utf-8")
     ids = target / "src" / OLD_PACKAGE / "ids.py"
     ids.write_text(ids.read_text(encoding="utf-8").replace('EXT_ID = "shield"', 'EXT_ID = "nexus-soc"'), encoding="utf-8")
-    # Die nachgebaute alte Erweiterung braucht für die neue Tabelle ihre eigene Vorsilbe.
+    # Die nachgebaute alte Erweiterung braucht für die neuen Tabellen ihre eigene Vorsilbe.
     models = target / "src" / OLD_PACKAGE / "models.py"
-    models.write_text(models.read_text(encoding="utf-8").replace(
-        '__tablename__ = "ext_shield_weekly_reports"', '__tablename__ = "ext_nexus_soc_weekly_reports"',
-    ), encoding="utf-8")
+    text = models.read_text(encoding="utf-8")
+    for table in ("weekly_reports", "guest_runs"):
+        assert f'__tablename__ = "ext_shield_{table}"' in text
+        text = text.replace(f'__tablename__ = "ext_shield_{table}"', f'__tablename__ = "ext_nexus_soc_{table}"')
+    models.write_text(text, encoding="utf-8")
     return root
 
 
@@ -257,8 +261,8 @@ async def test_an_installation_of_0_6_keeps_its_settings_jobs_findings_and_propo
     runtime = get_extension_runtime()
     loaded = runtime.loaded["shield"]
     assert loaded.store_id == "nexus-soc" and runtime.legacy_owner["nexus-soc"] == "shield"
-    await _assert_same_state(db_session, state, expected_settings=SETTINGS_OF_0_6)
-    assert await loaded.ctx.settings.get() == SETTINGS_OF_0_6
+    await _assert_same_state(db_session, state, expected_settings=SETTINGS_AFTER_UPDATE)
+    assert await loaded.ctx.settings.get() == SETTINGS_AFTER_UPDATE
     # Der Zeitplan hat die Einstellung uebernommen (Zeile des Jobs bleibt, nur der Plan wird nachgezogen).
     quick = await db_session.get(Job, state["jobs"]["defender-quick"])
     assert quick.schedule == "30 3 * * *"
@@ -277,7 +281,7 @@ async def test_an_installation_of_0_6_keeps_its_settings_jobs_findings_and_propo
     info = (await client.get("/api/v1/extensions/nexus-soc", headers=headers)).json()
     assert (info["id"], info["legacy_ids"], info["state"]) == ("shield", ["nexus-soc"], "enabled")
     values = (await client.get("/api/v1/extensions/nexus-soc/settings", headers=headers)).json()["values"]
-    assert values == SETTINGS_OF_0_6
+    assert values == SETTINGS_AFTER_UPDATE
     assert values == (await client.get("/api/v1/extensions/shield/settings", headers=headers)).json()["values"]
 
     # Der offene Vorschlag der alten Version: Ausfuehrer gefunden, Name statt Kennungen, freigeben und ausfuehren.
@@ -301,7 +305,7 @@ async def test_an_installation_of_0_6_keeps_its_settings_jobs_findings_and_propo
     await _stop_process(db_session)
     await _boot(db_session, test_settings, REPO_EXTENSIONS_DIR)
     assert get_extension_runtime().loaded["shield"].store_id == "nexus-soc"
-    await _assert_same_state(db_session, state, expected_settings=SETTINGS_OF_0_6)
+    await _assert_same_state(db_session, state, expected_settings=SETTINGS_AFTER_UPDATE)
     await _stop_process(db_session)
 
 
@@ -318,7 +322,7 @@ async def test_rollback_to_0_6_and_the_update_again_use_the_same_row_and_leave_n
     old_image = _old_image_folder(tmp_path)
 
     await _boot(db_session, test_settings, REPO_EXTENSIONS_DIR)
-    await _assert_same_state(db_session, state, expected_settings=SETTINGS_OF_0_6)
+    await _assert_same_state(db_session, state, expected_settings=SETTINGS_AFTER_UPDATE)
     await _stop_process(db_session)
 
     # Rueckweg: 0.6 laedt dieselbe Zeile, nichts steht auf `error`, alles Alte laeuft (auch der Vorschlag).
@@ -326,12 +330,12 @@ async def test_rollback_to_0_6_and_the_update_again_use_the_same_row_and_leave_n
     runtime = get_extension_runtime()
     assert list(runtime.loaded) == ["nexus-soc"] and runtime.loaded["nexus-soc"].store_id == "nexus-soc"
     assert not runtime.refused and not runtime.legacy_owner
-    await _assert_same_state(db_session, state, expected_settings=SETTINGS_OF_0_6)
+    await _assert_same_state(db_session, state, expected_settings=SETTINGS_AFTER_UPDATE)
     assert await find_executor("nexus_soc.upgrade") is not None
     found = await client.get("/api/v1/ext/nexus-soc/defender/findings", headers=headers)
     assert found.status_code == 200 and [f["id"] for f in found.json()] == ["f1"]
     assert (await client.get("/api/v1/ext/shield/defender/findings", headers=headers)).status_code == 404
-    during = {**SETTINGS_OF_0_6, "docker_host_tag": "waehrend-des-rueckwegs"}
+    during = {**SETTINGS_AFTER_UPDATE, "docker_host_tag": "waehrend-des-rueckwegs"}
     await runtime.loaded["nexus-soc"].ctx.settings.set(during)
     await _stop_process(db_session)
 

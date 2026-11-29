@@ -105,12 +105,11 @@ context implementation for an RPC proxy without changing any extension.
 
 **Environment variables (step 1).** Every setting from `config.py` is a variable named
 `NODVARD_DECK_<FIELD>` (e.g. `NODVARD_DECK_ENV`, `NODVARD_DECK_DATABASE_URL`). The former
-names `LATTICE_<FIELD>` still apply as a fallback, but only for a transition: one of the next versions, by 1.0 at the
-latest, will no longer read them. Order, first wins: arguments in
-code, environment (new), environment (old), `.env` (new), `.env` (old), secret files. The process
-environment therefore always beats `.env`, and the new name beats the old one. On startup,
-a one-time warning in the log lists which old names are still in use (names only,
-never the values).
+names `LATTICE_<FIELD>` are no longer read, only recognized. Order, first wins: arguments in code, environment, `.env`,
+secret files. On startup, a one-time warning in the log lists which old names are still set (names only, never the
+values). If an old name tied to data (`config.LEGACY_ENV_BLOCKING`: data folder, database, module data, keys, sign-in
+secret) is set without the new one, `boot`, the application, `admin` and `migrate` do not start: `boot` records the
+reason `old_env_names` for the rescue page before it creates or migrates anything.
 
 Step 5 before step 6 is important: the manifest must be readable **without** running the
 extension code. Only this way can a disabled or incompatible extension appear in
@@ -287,7 +286,7 @@ of the Docker module, no list is needed: the check for old names only forbids th
 | New | Old | How the old one lives on |
 |---|---|---|
 | Extension packages `nodvard_deck_ext_<id>` | `lattice_ext_<id>` | No alias for the built-in ones (the `entrypoint` comes fresh from `extension.toml`); third-party packages with the old name keep loading |
-| Environment variables `NODVARD_DECK_*` | `LATTICE_*` | Fallback if the new one isn't set; only for a transition (by 1.0 at the latest), with a notice for the owner in the overview |
+| Environment variables `NODVARD_DECK_*` | `LATTICE_*` | No longer read, only recognized: notice for the owner in the overview, Deck does not start if one is tied to data (rescue page). Compose files and deploy scripts still substitute `LATTICE_PORT`/`LATTICE_DNS_*` |
 | Image, Compose service, containers `nodvard-deck`, `deploy-nodvard-deck-1` | `lattice`, `deploy-lattice-1` | Migrated on first deploy ([deploy/README](../../deploy/README.md)) |
 
 **Removed with 0.12 (before the promise for 1.0):**
@@ -331,7 +330,7 @@ stored data is neither copied nor renamed, and a way back to the old image finds
 | Pages `/ext/shield/soc`, `/settings/extensions/shield` | `/ext/nexus-soc/soc`, `/settings/extensions/nexus-soc` | The UI redirects (query and anchor are kept). Saved links in notifications, push, and bookmarks keep working this way |
 | Dashboard tiles under `shield` | Entries under `nexus-soc` | Keep position, size, and visibility; the old entry stays in the layout for a way back |
 | New log entries `shield.*` (e.g. `shield.incident`), actor `shield` | `nexus_soc.*`, `nexus-soc` | Old entries remain, the UI shows the name for both. The filter `GET /audit?action=shield.incident` does not find the older `nexus_soc.incident` |
-| Logger `nodvard_deck.ext.shield`, live channels `ext.shield.*`, links in new notifications (`/ext/shield/soc`) | `…nexus-soc…` | Live messages additionally go to the old channels, so that open tabs with an old version receive them |
+| Logger `nodvard_deck.ext.shield`, live channels `ext.shield.*`, links in new notifications (`/ext/shield/soc`) | `…nexus-soc…` | New notifications and loggers use only `shield`. Live messages go only to `ext.shield.*`; an open tab with an old version receives them only after a reload |
 
 **Deliberately kept** (stored or on the servers; a way back depends on it, as with `lattice.db`):
 

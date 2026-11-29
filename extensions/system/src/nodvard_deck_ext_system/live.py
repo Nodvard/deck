@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from .sysinfo import DF_CMD, df_state, parse_network_mounts
+from .sysinfo import DF_CMD, VIRT_CMD, df_state, is_lxc, is_pve_config_fs, parse_network_mounts
 
 # Raten (CPU, Platten- und Netz-Durchsatz, Prozess-CPU) brauchen zwei Messpunkte: Das Skript liest die Zähler, schläft 1
 # s und liest sie erneut. Die echte Zeitspanne kommt aus `/proc/uptime`, nicht aus der Annahme „genau 1 s“.
@@ -17,7 +17,8 @@ echo @@proc{n}; cat /proc/[0-9]*/stat 2>/dev/null
 """
 
 LIVE_SCRIPT = (
-    _SNAPSHOT.format(n=0)
+    VIRT_CMD
+    + _SNAPSHOT.format(n=0)
     + "sleep 1\n"
     + _SNAPSHOT.format(n=1)
     + r"""echo @@sys; getconf PAGESIZE; getconf CLK_TCK
@@ -184,8 +185,9 @@ def _throttled(lines: list[str]) -> dict[str, Any] | None:
     return None
 
 
-def parse_live(text: str) -> dict[str, Any]:
+def parse_live(text: str, *, host: Any = None) -> dict[str, Any]:
     s = _sections(text)
+    lxc = is_lxc(s, host)
     t0, t1 = _float((s.get("t0") or [None])[0]), _float((s.get("t1") or [None])[0])
     dt = (t1 - t0) if t0 is not None and t1 is not None and t1 > t0 else 1.0
     sysconf = s.get("sys", [])
@@ -205,7 +207,8 @@ def parse_live(text: str) -> dict[str, Any]:
         usage = _cpu_usage(c0[name], c1[name])
         core_id = name[3:]
         cores.append({"id": int(core_id) if core_id.isdigit() else core_id,
-                      "percent": usage["percent"] if usage else None, "freq_mhz": freqs.get(core_id)})
+                      "percent": usage["percent"] if usage and not lxc else None,
+                      "freq_mhz": None if lxc else freqs.get(core_id)})
     model_line = (s.get("model") or [""])[0]
     load = [v for v in (_float(x) for x in ((s.get("load") or [""])[0].split()[:3])) if v is not None]
 
@@ -268,6 +271,8 @@ def parse_live(text: str) -> dict[str, Any]:
         parts = line.split()
         if len(parts) < 7 or not parts[2].isdigit():
             continue
+        if is_pve_config_fs(parts[1], " ".join(parts[6:])):
+            continue
         size, used, avail = (int(parts[i]) * _KB for i in (2, 3, 4))
         filesystems.append({"device": parts[0], "fstype": parts[1], "mount": " ".join(parts[6:]),
                             "size": size, "used": used, "available": avail,
@@ -303,21 +308,21 @@ def parse_live(text: str) -> dict[str, Any]:
         "cpu": {
             "model": model_line.split(":", 1)[1].strip() if ":" in model_line else None,
             "cores": len(cores),
-            "total": total,
+            "total": None if lxc else total,
             "per_core": cores,
-            "load": load,
+            "load": [] if lxc else load,
         },
         "memory": memory,
-        "temperatures": _temperatures(s.get("temps", [])),
-        "fans": fans,
-        "disks": disks,
+        "temperatures": [] if lxc else _temperatures(s.get("temps", [])),
+        "fans": [] if lxc else fans,
+        "disks": [] if lxc else disks,
         "network": network,
         "filesystems": filesystems,
         "network_mounts": parse_network_mounts(s.get("netmounts", [])),
         **df_state(s),
         "processes": processes[:25],
         "process_count": len(p1),
-        "throttled": _throttled(s.get("throttled", [])),
+        "throttled": None if lxc else _throttled(s.get("throttled", [])),
     }
 
 

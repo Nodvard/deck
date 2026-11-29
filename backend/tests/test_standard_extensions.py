@@ -79,14 +79,20 @@ async def test_missing_standard_module_can_still_be_disabled(
     await extensions_service.load_enabled_from_registry(app, db_session, test_settings)
     await db_session.commit()
     assert record.state == "enabled"
-    assert record.last_error
+    assert record.last_error is None
+    assert record.last_error_at is None
     assert ext_id not in get_extension_runtime().loaded
 
-    rows = (await client.get("/api/v1/extensions", headers=headers)).json()
-    assert next(row for row in rows if row["id"] == ext_id)["state"] == "error"
+    listed = await client.get("/api/v1/extensions", headers=headers)
+    assert listed.status_code == 200, listed.text
+    missing = next(row for row in listed.json() if row["id"] == ext_id)
+    assert missing["state"] == "enabled"
+    assert missing["unavailable"] is True
+    assert missing["last_error"] is None
     disabled = await client.post(f"/api/v1/extensions/{ext_id}/disable", headers=headers)
     assert disabled.status_code == 200, disabled.text
     assert disabled.json()["state"] == "disabled"
+    assert disabled.json()["unavailable"] is False
     assert record.state == "disabled" and record.last_error is None
     assert record.settings == {"kept": "value"}
 

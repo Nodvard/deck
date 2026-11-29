@@ -11,8 +11,7 @@ import { renderInShell } from "../../../_shared/frontend/src/testShell";
 vi.mock("../../../../frontend/src/lib/catalog", () => ({
   usePages: () => ({ data: [{ ext_id: "gameserver", path: "/gameservers", component: "GameServerPage" }], isLoading: false }),
 }));
-// ExtensionPage lädt das Bundle per import(url); hier wird es durch die echte Seite aus den Quellen ersetzt.
-vi.mock("/api/v1/extensions/gameserver/frontend/index.js?v=dev", async () => ({ GameServerPage: (await import("./GameServerPage")).GameServerPage }));
+const bundle = async () => ({ GameServerPage: (await import("./GameServerPage")).GameServerPage });
 
 const SERVER = { status: "up", service_label: "läuft", tone: "good", running: true, players_online: 0, version: "1.0", error: null,
   can_start: false, can_stop: true, join_code: null, join_code_display: null, details: {}, config: { profile: "", values: {} } };
@@ -57,7 +56,7 @@ afterEach(async () => {
 
 describe("Gameserver in der echten Kern-Shell", () => {
   it("Link stellt den Server nach vorn und scrollt hin; derselbe Link erneut scrollt wieder", async () => {
-    renderInShell(LINKS);
+    renderInShell(LINKS, bundle);
     await waitFor(() => expect(order()).toEqual(["server-h1", "server-h2"]));
     expect(scrolled).toEqual([]);
 
@@ -75,7 +74,7 @@ describe("Gameserver in der echten Kern-Shell", () => {
   });
 
   it("Zurück und Vor folgen", async () => {
-    renderInShell(LINKS);
+    renderInShell(LINKS, bundle);
     await waitFor(() => expect(order()).toEqual(["server-h1", "server-h2"]));
     click("Gameserver minecraft");
     await waitFor(() => expect(order()).toEqual(["server-h2", "server-h1"]));

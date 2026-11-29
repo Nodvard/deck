@@ -39,7 +39,7 @@ interface Fit {
  * mit „+ x weitere“.
  */
 export function WidgetCard({
-  widget, onRows, draggable = false, fixedRows = null, edit,
+  widget, onRows, draggable = false, fixedRows = null, edit, singleColumn = false,
 }: {
   widget: WidgetOut;
   onRows?: (rows: number) => void;
@@ -49,6 +49,8 @@ export function WidgetCard({
   fixedRows?: number | null;
   /** Steuerung im Bearbeiten-Modus: Der Kopf führt nicht weg, der Inhalt nimmt weder Klicks noch Tastatur an. */
   edit?: ReactNode;
+  /** Gestapelte Handyansicht: Kacheln innerhalb des Widgets nutzen ebenfalls die ganze Breite. */
+  singleColumn?: boolean;
 }) {
   const queryClient = useQueryClient();
   const query = widgetDataQuery(widget);
@@ -257,7 +259,7 @@ export function WidgetCard({
       case "chart":
         return <ChartView view={spec.view} data={data} />;
       case "status_grid":
-        return <StatusGridView view={spec.view} data={data} limit={limit} />;
+        return <StatusGridView view={spec.view} data={data} limit={limit} singleColumn={singleColumn} />;
       case "gauge":
         return <GaugeView view={spec.view} data={data} />;
       case "markdown":

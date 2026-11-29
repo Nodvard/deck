@@ -780,7 +780,466 @@ function GameServerPage() {
     ))
   ] });
 }
+
+// src/BotsPage.tsx
+import { useCallback as useCallback3, useEffect as useEffect6, useState as useState6 } from "react";
+
+// src/BotCard.tsx
+import { useState as useState5 } from "react";
+
+// src/BotConsole.tsx
+import { useEffect as useEffect5, useRef as useRef3, useState as useState4 } from "react";
+import { jsx as jsx5, jsxs as jsxs4 } from "react/jsx-runtime";
+var MAX_LINES = 2e3;
+function shellHref(hostId, bot) {
+  return `/terminal?${new URLSearchParams({ host: hostId, scope: "bot", ref: bot }).toString()}`;
+}
+function BotConsole({ hostId, bot, running }) {
+  const [entries, setEntries] = useState4([]);
+  const [held, setHeld] = useState4(null);
+  const [search, setSearch] = useState4("");
+  const [ended, setEnded] = useState4(null);
+  const [error, setError] = useState4(null);
+  const [attempt, setAttempt] = useState4(0);
+  const box = useRef3(null);
+  useEffect5(() => {
+    const controller = new AbortController();
+    setEntries([]);
+    setHeld(null);
+    setEnded(null);
+    setError(null);
+    const add = (added) => setEntries((prev) => {
+      const next = prev.concat(added);
+      return next.length > MAX_LINES ? next.slice(next.length - MAX_LINES) : next;
+    });
+    const read = async () => {
+      try {
+        const res = await authedFetch(
+          `/ext/gameserver/bots/hosts/${encodeURIComponent(hostId)}/${encodeURIComponent(bot)}/logs`,
+          { signal: controller.signal }
+        );
+        if (controller.signal.aborted) return;
+        if (!res.ok || !res.body) throw new Error(await errorText(res));
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let rest = "";
+        let reason = null;
+        for (; ; ) {
+          const { value, done } = await reader.read();
+          if (controller.signal.aborted) return;
+          if (done) break;
+          rest += decoder.decode(value, { stream: true });
+          const parts = rest.split("\n");
+          rest = parts.pop() ?? "";
+          const added = [];
+          for (const part of parts) {
+            if (!part) continue;
+            const event = JSON.parse(part);
+            if (typeof event.line === "string") added.push({ text: event.line });
+            else if (typeof event.note === "string") added.push({ text: event.note, note: true });
+            else if (typeof event.end === "string") reason = event.end;
+          }
+          if (added.length > 0) add(added);
+        }
+        setEnded(reason ?? "Die Verbindung zum Live-Log ist abgebrochen.");
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    };
+    void read();
+    return () => controller.abort();
+  }, [hostId, bot, attempt]);
+  const shown = held ?? entries;
+  const needle = search.trim().toLowerCase();
+  const visible = needle ? shown.filter((e) => e.text.toLowerCase().includes(needle)) : shown;
+  useEffect5(() => {
+    if (!held && box.current) box.current.scrollTop = box.current.scrollHeight;
+  }, [entries, held]);
+  return /* @__PURE__ */ jsxs4("div", { className: "space-y-2 rounded-lg border border-white/10 p-3", "data-testid": `bot-console-${bot}`, children: [
+    /* @__PURE__ */ jsxs4("div", { className: "flex flex-wrap items-center gap-2", children: [
+      /* @__PURE__ */ jsx5(
+        "input",
+        {
+          type: "search",
+          className: "input w-48",
+          placeholder: "Im Log suchen",
+          "aria-label": "Im Log suchen",
+          value: search,
+          onChange: (e) => setSearch(e.target.value)
+        }
+      ),
+      /* @__PURE__ */ jsx5("button", { type: "button", className: "btn-secondary", onClick: () => setHeld(held ? null : entries), children: held ? "Weiter" : "Pause" }),
+      (ended || error) && /* @__PURE__ */ jsx5("button", { type: "button", className: "btn-secondary", onClick: () => setAttempt((n) => n + 1), children: "Neu verbinden" }),
+      running && /* @__PURE__ */ jsx5("a", { className: "btn-secondary", href: shellHref(hostId, bot), children: "Shell \xF6ffnen" })
+    ] }),
+    held && /* @__PURE__ */ jsx5("p", { className: "text-sm text-white/55", children: "Angehalten. Neue Zeilen erscheinen nach \u201EWeiter\u201C." }),
+    error && /* @__PURE__ */ jsx5("p", { role: "alert", className: "text-sm text-amber-300", children: error }),
+    /* @__PURE__ */ jsx5("pre", { ref: box, "aria-label": `Live-Log von ${bot}`, className: "max-h-80 overflow-auto whitespace-pre-wrap break-all rounded bg-black/40 p-2 text-xs", children: visible.length === 0 && !error ? /* @__PURE__ */ jsx5("span", { className: "text-white/55", children: needle ? "Keine Zeile passt zur Suche." : ended ? "Der Log ist leer." : "Warte auf Ausgaben \u2026" }) : visible.map((entry, index) => /* @__PURE__ */ jsx5("span", { className: entry.note ? "block text-amber-300" : "block", children: entry.text }, index)) }),
+    ended && /* @__PURE__ */ jsx5("p", { role: "status", className: "text-sm text-white/55", children: ended }),
+    /* @__PURE__ */ jsx5("p", { className: "text-sm text-white/55", children: "Geheimnisse des Bots erscheinen hier als ***, wenn sie w\xF6rtlich oder in einer g\xE4ngigen Kodierung im Log stehen; anders verpackte Werte erkennt Deck nicht. In der Logdatei von Docker auf dem Server stehen sie weiter im Klartext, wenn dein Bot sie ausgibt. Die Shell l\xE4uft als der Benutzer des Bots; das ist bequem, aber keine Sicherheitsgrenze." })
+  ] });
+}
+
+// src/BotCard.tsx
+import { Fragment as Fragment2, jsx as jsx6, jsxs as jsxs5 } from "react/jsx-runtime";
+function filesHref(hostId, bot) {
+  return `/files?${new URLSearchParams({ source: `gs-bots:${hostId}`, path: `/${bot}/code` }).toString()}`;
+}
+var LABELS = { running: "L\xE4uft", stopped: "Gestoppt", missing: "Container fehlt", unknown: "Status unbekannt" };
+function BotCard({ bot, label, onChange }) {
+  const [memory, setMemory] = useState5(bot.desired.memory_mb ?? 512);
+  const [cpus, setCpus] = useState5(bot.desired.cpus ?? 1);
+  const [autostart, setAutostart] = useState5(bot.desired.autostart ?? true);
+  const [deletion, setDeletion] = useState5(null);
+  const [removeData, setRemoveData] = useState5(false);
+  const [busy, setBusy] = useState5(false);
+  const [message, setMessage] = useState5(null);
+  const [consoleOpen, setConsoleOpen] = useState5(false);
+  const signal = useUnmountSignal();
+  const canExecute = deck().hasPermission("hosts.execute");
+  const canUseVault = deck().hasPermission("secrets.read") && deck().hasPermission("secrets.write");
+  const base = `/ext/gameserver/bots/${encodeURIComponent(bot.name)}`;
+  const status = bot.status;
+  const missing = status?.state === "missing";
+  async function act(action) {
+    if (action === "stop" && !await deck().confirmDialog(`Bot \u201E${bot.name}\u201C stoppen?`, { danger: true, confirmLabel: "Stoppen" })) return;
+    setBusy(true);
+    setMessage(null);
+    try {
+      const { action: result } = await runAction(`${base}/${action}`, {
+        method: "POST",
+        ...action === "delete" ? {
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ remove_data: removeData })
+        } : {}
+      }, { signal: signal() });
+      setMessage(describeActionOutcome(result).text);
+      setDeletion(null);
+      onChange();
+    } catch (err) {
+      setMessage(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function save() {
+    setBusy(true);
+    try {
+      const res = await authedFetch(`${base}/config`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ memory_mb: memory, cpus, autostart })
+      });
+      if (!res.ok) throw new Error(await errorText(res));
+      setMessage("Einstellungen gespeichert, wirkt nach Anwenden.");
+      onChange();
+    } catch (err) {
+      setMessage(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function prepareDelete() {
+    setBusy(true);
+    try {
+      const details = await fetchJson(`${base}/deletion`);
+      setRemoveData(false);
+      setDeletion(details.secret_names);
+    } catch (err) {
+      setMessage(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return /* @__PURE__ */ jsxs5("div", { className: "panel mb-3 space-y-3 p-4", "data-testid": `bot-${bot.name}`, children: [
+    /* @__PURE__ */ jsxs5("div", { className: "flex flex-wrap items-center justify-between gap-2", children: [
+      /* @__PURE__ */ jsx6("p", { className: "font-medium", children: bot.name }),
+      /* @__PURE__ */ jsx6("span", { className: status?.state === "running" ? "text-sm text-emerald-300" : "text-sm text-white/55", children: LABELS[status?.state ?? "unknown"] ?? "Status unbekannt" })
+    ] }),
+    /* @__PURE__ */ jsxs5("p", { className: "text-sm text-white/55", children: [
+      label,
+      " auf ",
+      bot.host_name ?? "einem nicht mehr markierten Server",
+      bot.desired.memory_mb ? ` \xB7 ${bot.desired.memory_mb} MB` : ""
+    ] }),
+    status?.error && /* @__PURE__ */ jsx6("p", { role: "alert", className: "text-sm text-amber-300", children: status.error }),
+    status?.restart_count != null && /* @__PURE__ */ jsxs5("p", { className: "text-sm text-white/55", children: [
+      "Neustarts: ",
+      status.restart_count,
+      status.cpu ? ` \xB7 CPU: ${status.cpu}` : "",
+      status.memory ? ` \xB7 RAM: ${status.memory}` : "",
+      status.data_bytes != null ? ` \xB7 Daten: ${(status.data_bytes / 1024 / 1024).toFixed(1)} MB` : ""
+    ] }),
+    status?.started_at && status.state === "running" && /* @__PURE__ */ jsxs5("p", { className: "text-sm text-white/55", children: [
+      "L\xE4uft seit ",
+      new Date(status.started_at).toLocaleString("de-DE"),
+      "."
+    ] }),
+    status?.metrics_error && /* @__PURE__ */ jsx6("p", { className: "text-sm text-white/55", children: status.metrics_error }),
+    bot.pending && !bot.secrets_unconfirmed && !bot.secrets_changed && /* @__PURE__ */ jsx6("p", { className: "text-sm text-amber-300", children: "Einstellungen ge\xE4ndert, wirkt nach Anwenden." }),
+    bot.secrets_unconfirmed && /* @__PURE__ */ jsx6("p", { className: "text-sm text-amber-300", children: "Deck wei\xDF nicht, ob der Bot die Geheimnisse aus dem Tresor kennt. W\xE4hle \u201EAnwenden\u201C, dann gibt es auch wieder einen Live-Log." }),
+    bot.secrets_changed && !bot.secrets_unconfirmed && /* @__PURE__ */ jsx6("p", { className: "text-sm text-amber-300", children: "Die Geheimnisse im Tresor wurden ge\xE4ndert, der Bot kennt noch die alten. W\xE4hle \u201EAnwenden\u201C, dann gibt es auch wieder einen Live-Log." }),
+    bot.drifted && /* @__PURE__ */ jsx6("p", { className: "text-sm text-amber-300", children: "Weicht vom Stand in Deck ab. W\xE4hle \u201EReparieren\u201C." }),
+    bot.secrets_missing && /* @__PURE__ */ jsx6("p", { className: "text-sm text-amber-300", children: "Die Geheimnisse wurden nicht wiederhergestellt und m\xFCssen erneut gesetzt werden." }),
+    bot.template.startsWith("discord-") && /* @__PURE__ */ jsxs5("p", { className: "text-sm text-white/55", children: [
+      "Lege im Tresor den Eintrag ",
+      /* @__PURE__ */ jsxs5("code", { children: [
+        "bot-secret:",
+        bot.name,
+        ":DISCORD_TOKEN"
+      ] }),
+      " an und w\xE4hle danach \u201EAnwenden\u201C.",
+      canUseVault && /* @__PURE__ */ jsxs5(Fragment2, { children: [
+        " ",
+        /* @__PURE__ */ jsx6("a", { className: "link", href: "/settings/vault", children: "Zum Tresor" })
+      ] })
+    ] }),
+    canExecute && /* @__PURE__ */ jsxs5(Fragment2, { children: [
+      /* @__PURE__ */ jsxs5("div", { className: "flex flex-wrap gap-2", children: [
+        !missing && /* @__PURE__ */ jsxs5(Fragment2, { children: [
+          /* @__PURE__ */ jsx6("button", { type: "button", className: "btn-secondary", disabled: busy, onClick: () => void act("start"), children: "Starten" }),
+          /* @__PURE__ */ jsx6("button", { type: "button", className: "btn-secondary", disabled: busy, onClick: () => void act("stop"), children: "Stoppen" }),
+          /* @__PURE__ */ jsx6("button", { type: "button", className: "btn-secondary", disabled: busy, onClick: () => void act("restart"), children: "Neustarten" })
+        ] }),
+        (missing || bot.pending || bot.drifted || bot.secrets_unconfirmed || bot.secrets_changed) && /* @__PURE__ */ jsx6("button", { type: "button", className: "btn-primary", disabled: busy, onClick: () => void act("apply"), children: missing || bot.drifted ? "Reparieren" : "Anwenden" }),
+        /* @__PURE__ */ jsx6("button", { type: "button", className: "btn-secondary", disabled: busy, onClick: () => void prepareDelete(), children: "L\xF6schen" }),
+        !missing && bot.host_name && /* @__PURE__ */ jsx6("button", { type: "button", className: "btn-secondary", "aria-expanded": consoleOpen, onClick: () => setConsoleOpen(!consoleOpen), children: "Konsole" }),
+        bot.host_name && /* @__PURE__ */ jsx6("a", { className: "btn-secondary", href: filesHref(bot.host_id, bot.name), children: "Dateien" })
+      ] }),
+      consoleOpen && !missing && bot.host_name && /* @__PURE__ */ jsx6(BotConsole, { hostId: bot.host_id, bot: bot.name, running: status?.state === "running" }),
+      /* @__PURE__ */ jsxs5("div", { className: "flex flex-wrap items-end gap-3", children: [
+        /* @__PURE__ */ jsxs5("label", { className: "text-sm", children: [
+          "Speicher (MB)",
+          /* @__PURE__ */ jsx6("input", { type: "number", min: 128, max: 4096, className: "input ml-2 w-24", value: memory, onChange: (e) => setMemory(Number(e.target.value)) })
+        ] }),
+        /* @__PURE__ */ jsxs5("label", { className: "text-sm", children: [
+          "CPU-Grenze",
+          /* @__PURE__ */ jsx6("input", { type: "number", min: 0.25, max: 4, step: 0.25, className: "input ml-2 w-20", value: cpus, onChange: (e) => setCpus(Number(e.target.value)) })
+        ] }),
+        /* @__PURE__ */ jsxs5("label", { className: "text-sm", children: [
+          /* @__PURE__ */ jsx6("input", { type: "checkbox", className: "mr-2", checked: autostart, onChange: (e) => setAutostart(e.target.checked) }),
+          "Mit dem Server starten"
+        ] }),
+        /* @__PURE__ */ jsx6("button", { type: "button", className: "btn-secondary", disabled: busy || memory < 128 || memory > 4096 || cpus < 0.25 || cpus > 4, onClick: () => void save(), children: "Einstellungen speichern" })
+      ] }),
+      deletion && /* @__PURE__ */ jsxs5("div", { role: "dialog", "aria-label": `Bot \u201E${bot.name}\u201C l\xF6schen`, className: "space-y-3 rounded-lg border border-red-400/30 p-3", children: [
+        /* @__PURE__ */ jsxs5("p", { className: "text-sm", children: [
+          "Bot \u201E",
+          bot.name,
+          "\u201C, sein Container und sein Netz werden gel\xF6scht. Geheimnisse: ",
+          deletion.join(", ") || "keine",
+          "."
+        ] }),
+        /* @__PURE__ */ jsx6("p", { className: "text-sm text-white/55", children: "Eigene Bot-Geheimnisse werden gel\xF6scht. Manuell angelegte Tresor-Eintr\xE4ge bleiben erhalten." }),
+        /* @__PURE__ */ jsxs5("label", { className: "block text-sm", children: [
+          /* @__PURE__ */ jsx6("input", { type: "checkbox", className: "mr-2", checked: removeData, onChange: (e) => setRemoveData(e.target.checked) }),
+          "Code und Daten ebenfalls l\xF6schen"
+        ] }),
+        /* @__PURE__ */ jsx6("p", { className: "text-sm text-white/55", children: "Ohne Auswahl bleiben Code und Daten auf dem Server erhalten." }),
+        /* @__PURE__ */ jsx6("button", { type: "button", className: "btn-secondary mr-2", disabled: busy, onClick: () => void act("delete"), children: "Bot endg\xFCltig l\xF6schen" }),
+        /* @__PURE__ */ jsx6("button", { type: "button", className: "btn-secondary", disabled: busy, onClick: () => setDeletion(null), children: "Abbrechen" })
+      ] })
+    ] }),
+    message && /* @__PURE__ */ jsx6("p", { role: "status", className: "text-sm", children: message })
+  ] });
+}
+
+// src/BotsPage.tsx
+import { jsx as jsx7, jsxs as jsxs6 } from "react/jsx-runtime";
+var NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
+function NewBot({ data, onDone }) {
+  const unmountSignal = useUnmountSignal();
+  const [template, setTemplate] = useState6(data.templates[0]?.id ?? "");
+  const [name, setName] = useState6("");
+  const [hostId, setHostId] = useState6(data.hosts[0]?.host_id ?? "");
+  const [check, setCheck] = useState6({ state: "idle" });
+  const [busy, setBusy] = useState6(false);
+  const [error, setError] = useState6(null);
+  async function checkHost(id) {
+    setHostId(id);
+    setCheck({ state: "busy" });
+    try {
+      const res = await authedFetch(`/ext/gameserver/bots/hosts/${id}/check`, { method: "POST" });
+      if (!res.ok) throw new Error(await errorText(res));
+      const body = await res.json();
+      setCheck(body.ok ? { state: "ok", version: body.docker_version ?? "" } : { state: "bad", reason: body.reason ?? "Der Server taugt nicht f\xFCr Bots." });
+    } catch (err) {
+      setCheck({ state: "bad", reason: errorMessage(err) });
+    }
+  }
+  useEffect6(() => {
+    if (hostId) void checkHost(hostId);
+  }, []);
+  const nameOk = NAME_RE.test(name) && !data.bots.some((b) => b.name === name);
+  async function create() {
+    setBusy(true);
+    setError(null);
+    try {
+      const { action, approved } = await runAction(
+        "/ext/gameserver/bots",
+        { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, template, host_id: hostId }) },
+        { signal: unmountSignal() }
+      );
+      if (!approved && action.status === "proposed") onDone(`Bot \u201E${name}\u201C vorgeschlagen. Ein Admin muss ihn unter \u201EAktionen\u201C freigeben.`);
+      else if (action.status === "succeeded") onDone(`Bot \u201E${name}\u201C ist angelegt und l\xE4uft.`);
+      else setError(action.result?.error || `Das Anlegen ist nicht gelungen (${action.status ?? "unbekannt"}).`);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return /* @__PURE__ */ jsxs6("div", { className: "panel mb-6 space-y-4 p-4", "data-testid": "new-bot", children: [
+    /* @__PURE__ */ jsx7("h3", { className: "text-lg font-medium", children: "Neuer Bot" }),
+    /* @__PURE__ */ jsx7("div", { className: "grid gap-2 sm:grid-cols-2", children: data.templates.map((t) => /* @__PURE__ */ jsxs6(
+      "button",
+      {
+        type: "button",
+        "aria-pressed": template === t.id,
+        onClick: () => setTemplate(t.id),
+        className: `rounded-xl border px-3 py-2 text-left text-sm ${template === t.id ? "border-[var(--color-accent)] bg-white/10" : "border-white/10"}`,
+        children: [
+          /* @__PURE__ */ jsx7("span", { className: "font-medium", children: t.label }),
+          /* @__PURE__ */ jsx7("span", { className: "block text-white/55", children: t.description })
+        ]
+      },
+      t.id
+    )) }),
+    /* @__PURE__ */ jsxs6("label", { className: "block text-sm", children: [
+      "Name",
+      /* @__PURE__ */ jsx7(
+        "input",
+        {
+          className: "input mt-1 w-full",
+          value: name,
+          onChange: (e) => setName(e.target.value.toLowerCase()),
+          placeholder: "mein-bot",
+          "aria-invalid": name !== "" && !nameOk
+        }
+      ),
+      name !== "" && !nameOk && /* @__PURE__ */ jsx7("span", { className: "text-amber-300", children: "Kleinbuchstaben, Ziffern und -, h\xF6chstens 31 Zeichen, und es darf noch keinen Bot mit diesem Namen geben." })
+    ] }),
+    /* @__PURE__ */ jsxs6("label", { className: "block text-sm", children: [
+      "Server",
+      /* @__PURE__ */ jsx7("select", { className: "input mt-1 w-full", value: hostId, onChange: (e) => void checkHost(e.target.value), children: data.hosts.map((h) => /* @__PURE__ */ jsx7("option", { value: h.host_id, children: h.name }, h.host_id)) })
+    ] }),
+    check.state === "busy" && /* @__PURE__ */ jsx7("p", { className: "text-sm text-white/55", children: "Pr\xFCfe den Server \u2026" }),
+    check.state === "ok" && /* @__PURE__ */ jsxs6("p", { className: "text-sm text-emerald-300", children: [
+      "Docker ",
+      check.version,
+      " ist erreichbar."
+    ] }),
+    check.state === "bad" && /* @__PURE__ */ jsx7("p", { role: "alert", className: "text-sm text-amber-300", children: check.reason }),
+    /* @__PURE__ */ jsx7("p", { className: "text-sm text-white/55", children: "Dieser Bot kann Ger\xE4te in deinem Heimnetz erreichen. Die H\xE4rtung sch\xFCtzt gegen Fehler, nicht gegen b\xF6sartigen eigenen Code. Der Docker-Zugang gibt Nodvard Deck praktisch Root-Rechte auf diesem Server." }),
+    error && /* @__PURE__ */ jsx7("p", { role: "alert", className: "text-sm text-red-300", children: error }),
+    /* @__PURE__ */ jsxs6("div", { className: "flex gap-2", children: [
+      /* @__PURE__ */ jsx7("button", { type: "button", className: "btn-primary", disabled: busy || !nameOk || check.state !== "ok", onClick: () => void create(), children: busy ? "Lege an \u2026" : "Anlegen" }),
+      /* @__PURE__ */ jsx7("button", { type: "button", className: "btn-secondary", disabled: busy, onClick: () => onDone(""), children: "Abbrechen" })
+    ] })
+  ] });
+}
+function BotsPage() {
+  const [data, setData] = useState6(null);
+  const [error, setError] = useState6(null);
+  const [creating, setCreating] = useState6(false);
+  const [message, setMessage] = useState6(null);
+  const [found, setFound] = useState6(null);
+  const canExecute = deck().hasPermission("hosts.execute");
+  const load = useCallback3(async () => {
+    try {
+      setData(await fetchJson("/ext/gameserver/bots"));
+      setError(null);
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }, []);
+  useEffect6(() => {
+    void load();
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void load();
+    }, 2e4);
+    return () => window.clearInterval(timer);
+  }, [load]);
+  async function search(hostId) {
+    setFound(null);
+    try {
+      const res = await authedFetch(`/ext/gameserver/bots/hosts/${hostId}/search`, { method: "POST" });
+      if (!res.ok) throw new Error(await errorText(res));
+      setFound({ hostId, bots: (await res.json()).found });
+    } catch (err) {
+      setMessage(errorMessage(err));
+    }
+  }
+  async function importBot(name) {
+    if (!found || !await deck().confirmDialog(`Bot \u201E${name}\u201C in Deck eintragen? Geheimnisse m\xFCssen erneut gesetzt werden.`)) return;
+    try {
+      const res = await authedFetch(`/ext/gameserver/bots/hosts/${found.hostId}/import`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ names: [name] })
+      });
+      if (!res.ok) throw new Error(await errorText(res));
+      setFound(null);
+      await load();
+      setMessage(`Bot \u201E${name}\u201C eingetragen. Setze seine Geheimnisse erneut.`);
+    } catch (err) {
+      setMessage(errorMessage(err));
+    }
+  }
+  if (!data && !error) return /* @__PURE__ */ jsx7("div", { className: "p-6 text-sm opacity-60", children: "Lade \u2026" });
+  return /* @__PURE__ */ jsxs6("div", { className: "p-4 sm:p-6", children: [
+    /* @__PURE__ */ jsxs6("div", { className: "mb-6 flex flex-wrap items-start justify-between gap-3", children: [
+      /* @__PURE__ */ jsxs6("div", { children: [
+        /* @__PURE__ */ jsx7("h2", { className: "text-2xl font-semibold tracking-tight", children: "Bots" }),
+        /* @__PURE__ */ jsx7("p", { className: "text-sm text-white/55", children: "Eigene Bots, etwa f\xFCr Discord, auf einem deiner Linux-Server mit Docker." })
+      ] }),
+      data && canExecute && data.hosts.length > 0 && !creating && /* @__PURE__ */ jsx7("button", { type: "button", className: "btn-primary", onClick: () => {
+        setCreating(true);
+        setMessage(null);
+      }, children: "Neuer Bot" })
+    ] }),
+    error && /* @__PURE__ */ jsx7(LoadError, { what: "Die Liste der Bots", error, onRetry: () => void load() }),
+    message && /* @__PURE__ */ jsx7("p", { className: "panel mb-4 px-4 py-2 text-sm", children: message }),
+    canExecute && data && data.hosts.length > 0 && /* @__PURE__ */ jsx7("div", { className: "mb-4 flex flex-wrap gap-2", children: data.hosts.map((h) => /* @__PURE__ */ jsxs6("button", { type: "button", className: "btn-secondary", onClick: () => void search(h.host_id), children: [
+      "Bots auf ",
+      h.name,
+      " suchen"
+    ] }, h.host_id)) }),
+    found && /* @__PURE__ */ jsxs6("div", { className: "panel mb-4 space-y-2 p-4", children: [
+      found.bots.length === 0 && /* @__PURE__ */ jsx7("p", { children: "Keine weiteren Bot-Ordner gefunden." }),
+      found.bots.map((bot) => /* @__PURE__ */ jsxs6("div", { className: "flex flex-wrap items-center gap-2", children: [
+        /* @__PURE__ */ jsxs6("span", { children: [
+          bot.name,
+          bot.complete ? "" : ": unvollst\xE4ndig. Pr\xFCfe den Ordner auf dem Server."
+        ] }),
+        bot.complete && /* @__PURE__ */ jsxs6("button", { type: "button", className: "btn-secondary", onClick: () => void importBot(bot.name), children: [
+          "Bot ",
+          bot.name,
+          " eintragen"
+        ] })
+      ] }, bot.name))
+    ] }),
+    data && creating && /* @__PURE__ */ jsx7(NewBot, { data, onDone: (text) => {
+      setCreating(false);
+      if (text) setMessage(text);
+      void load();
+    } }),
+    data && data.hosts.length === 0 && /* @__PURE__ */ jsx7(
+      EmptyState,
+      {
+        icon: "tag",
+        title: "Noch kein Server f\xFCr Bots",
+        text: `Gib einem Linux-Server mit Docker die Markierung \u201E${data.tag}\u201C, dann kannst du hier Bots anlegen.`,
+        action: /* @__PURE__ */ jsx7(SettingsLink, { to: "/settings/hosts", permission: "hosts.write", children: "Server & Zug\xE4nge \xF6ffnen" })
+      }
+    ),
+    data && data.hosts.length > 0 && data.bots.length === 0 && !creating && /* @__PURE__ */ jsx7(EmptyState, { icon: "code", title: "Noch kein Bot angelegt", text: "Mit \u201ENeuer Bot\u201C startest du aus einer Vorlage." }),
+    data?.bots.map((bot) => /* @__PURE__ */ jsx7(BotCard, { bot, label: data.templates.find((t) => t.id === bot.template)?.label ?? bot.template, onChange: () => void load() }, bot.name))
+  ] });
+}
 export {
+  BotsPage,
   GameServerPage,
   ago
 };

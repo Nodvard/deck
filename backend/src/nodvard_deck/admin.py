@@ -17,7 +17,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .config import Settings, get_settings
+from .config import Settings, get_settings, legacy_env_blocking, legacy_env_refusal
 from .core import bootstate, security
 from .core.backup import restore as restore_core
 from .core.backup.errors import BackupError, WrongSecret
@@ -352,7 +352,10 @@ def drop_root_to_data_owner(settings: Settings) -> None:
 def main(argv: Sequence[str] | None = None, settings: Settings | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        settings = settings or get_settings()
+        if settings is None:
+            settings = get_settings()
+            if blocked := legacy_env_blocking():
+                raise CliError(legacy_env_refusal(blocked))
         drop_root_to_data_owner(settings)
         if args.command == "restore-backup":
             lines = restore_backup(settings, args.file, assume_yes=args.yes)

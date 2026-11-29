@@ -272,17 +272,21 @@ async def test_the_exec_wrapper_names_the_configured_mark():
             pass
 
 
+def _host(*tags):
+    return SimpleNamespace(name="docker-host", address="192.0.2.1", tags=list(tags))
+
+
 def test_which_servers_may_do_more_than_operate():
     m = _m()
     settings = {}
-    assert m.operate.not_full_host(SimpleNamespace(tags=["docker"]), settings) is None
-    assert m.operate.not_full_host(SimpleNamespace(tags=["docker", "docker-bedienen"]), settings) is None
-    assert m.operate.not_full_host(SimpleNamespace(tags=["nas"]), settings) == "Kein Docker-Host."
-    assert m.operate.not_full_host(SimpleNamespace(tags=[]), settings, "Markierung fehlt.") == "Markierung fehlt."
-    assert m.operate.not_full_host(SimpleNamespace(tags=["docker-bedienen"]), settings, "Markierung fehlt.") == m.operate.REFUSED
+    assert m.operate.not_full_host(_host("docker"), settings) is None
+    assert m.operate.not_full_host(_host("docker", "docker-bedienen"), settings) is None
+    assert m.operate.not_full_host(_host("nas"), settings) == "Kein Docker-Host."
+    assert m.operate.not_full_host(_host(), settings, "Markierung fehlt.") == "Markierung fehlt."
+    assert m.operate.not_full_host(_host("docker-bedienen"), settings, "Markierung fehlt.") == m.operate.REFUSED
     custom = {"docker_host_tag": "voll", "docker_operate_tag": "lesen"}
-    assert m.operate.not_full_host(SimpleNamespace(tags=["lesen"]), custom) == m.operate.refused_text("voll")
-    assert m.operate.not_full_host(SimpleNamespace(tags=["voll"]), custom) is None
+    assert m.operate.not_full_host(_host("lesen"), custom) == m.operate.refused_text("voll")
+    assert m.operate.not_full_host(_host("voll"), custom) is None
 
 
 @pytest.mark.asyncio
@@ -316,14 +320,56 @@ async def test_errors_of_docker_itself_stay_as_they_are():
 def test_which_hosts_are_in_which_mode():
     m = _m()
     settings = {}
-    assert m.operate.is_operate_host(SimpleNamespace(tags=["docker-bedienen"]), settings) is True
-    assert m.operate.is_operate_host(SimpleNamespace(tags=["docker", "docker-bedienen"]), settings) is False
-    assert m.operate.is_operate_host(SimpleNamespace(tags=["docker"]), settings) is False
-    assert m.operate.is_docker_host(SimpleNamespace(tags=["docker-bedienen"]), settings) is True
-    assert m.operate.is_docker_host(SimpleNamespace(tags=["nas"]), settings) is False
+    assert m.operate.is_operate_host(_host("docker-bedienen"), settings) is True
+    assert m.operate.is_operate_host(_host("docker", "docker-bedienen"), settings) is False
+    assert m.operate.is_operate_host(_host("docker"), settings) is False
+    assert m.operate.is_docker_host(_host("docker-bedienen"), settings) is True
+    assert m.operate.is_docker_host(_host("nas"), settings) is False
     custom = {"docker_host_tag": "voll", "docker_operate_tag": "lesen"}
-    assert m.operate.is_operate_host(SimpleNamespace(tags=["lesen"]), custom) is True
-    assert m.operate.is_docker_host(SimpleNamespace(tags=["docker"]), custom) is False
+    assert m.operate.is_operate_host(_host("lesen"), custom) is True
+    assert m.operate.is_docker_host(_host("docker"), custom) is False
+
+
+@pytest.mark.parametrize("fields", [
+    {"id": "h1"},
+    {"id": "h1", "tags": ["docker"]},
+    {"name": "demo-webserver"},
+    {"name": "demo-webserver", "address": "192.0.2.11"},
+    {"name": "demo-webserver", "address": "192.0.2.11", "tags": None},
+])
+def test_hosts_without_demo_fields_are_not_demo_hosts(fields):
+    from nodvard_deck_ext_docker.demo import is_demo_host
+
+    assert is_demo_host(SimpleNamespace(**fields)) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("full_tag,operate_tag", [("docker", "docker-bedienen"), ("voll", "lesen")])
+@pytest.mark.parametrize("mode", ["demo", "full", "operate", "both"])
+@pytest.mark.parametrize("surface", ["hosts", "containers"])
+async def test_demo_host_with_docker_tags_appears_once(full_tag, operate_tag, mode, surface):
+    from nodvard_deck_ext_docker.capabilities import DockerServiceCatalog
+
+    extra_tags = {"demo": [], "full": [full_tag], "operate": [operate_tag], "both": [full_tag, operate_tag]}
+    host = SimpleNamespace(id="demo-web", name="demo-webserver", display_name=None, address="192.0.2.11",
+                           tags=["demo", "web", *extra_tags[mode]])
+
+    async def settings():
+        return {"docker_host_tag": full_tag, "docker_operate_tag": operate_tag}
+
+    async def hosts(*, tag):
+        return [host] if tag in host.tags else []
+
+    ctx = SimpleNamespace(settings=SimpleNamespace(get=settings), hosts=SimpleNamespace(list=hosts))
+    if surface == "hosts":
+        listed = await _m().operate.docker_hosts(ctx)
+        assert [(item.id, operate) for item, operate in listed] == [(host.id, mode == "operate")]
+    else:
+        rows = await DockerServiceCatalog(ctx).list_services()
+        assert [row["id"] for row in rows] == [
+            f"{host.id}:beispiel-web", f"{host.id}:beispiel-datenbank", f"{host.id}:beispiel-archiv",
+        ]
+        assert [row["operate_only"] for row in rows] == [mode == "operate"] * 3
 
 
 # --- Durch den echten Kern -------------------------------------------------------------------------------------------

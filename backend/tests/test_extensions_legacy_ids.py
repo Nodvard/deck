@@ -321,8 +321,7 @@ async def test_disabling_a_renamed_extension_removes_its_jobs(tmp_path, db_sessi
 
 @pytest.mark.asyncio
 async def test_renamed_extension_missing_at_boot_keeps_the_old_row_enabled(tmp_path, db_session, test_settings):
-    """Fehlt die umbenannte Erweiterung beim Start, bleibt die alte Zeile eingeschaltet (nur `last_error`
-    sagt, warum); kommt der Ordner zurueck, laedt der naechste Start sie wieder."""
+    """Fehlende umbenannte Module behalten die aktivierte alte Zeile ohne Fehler bis zur Rückkehr."""
     ext_dir = _write_ext(tmp_path / "extensions", "renamed-ext", legacy_ids=["old-ext"])
     settings = _settings(test_settings, tmp_path)
     await _old_installation(db_session)
@@ -332,7 +331,7 @@ async def test_renamed_extension_missing_at_boot_keeps_the_old_row_enabled(tmp_p
 
     await _boot(app, db_session, settings)
     row = await _stored(db_session, "old-ext")
-    assert row["state"] == "enabled" and row["last_error"] and "nicht gefunden" in row["last_error"]
+    assert (row["state"], row["last_error"]) == ("enabled", None)
     assert get_extension_runtime().loaded == {}
 
     shutil.move(str(away), str(ext_dir))
@@ -341,6 +340,124 @@ async def test_renamed_extension_missing_at_boot_keeps_the_old_row_enabled(tmp_p
     assert (row["state"], row["last_error"]) == ("enabled", None)
     assert get_extension_runtime().loaded["renamed-ext"].store_id == "old-ext"
     await extensions_service.disable_extension(app, db_session, "renamed-ext")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["enabled", "disabled"])
+async def test_renamed_extension_with_broken_manifest_keeps_its_reason(tmp_path, db_session, test_settings, state):
+    from nodvard_deck.api.v1.extensions import ExtensionOut, _left_over
+
+    ext_dir = _write_ext(tmp_path / "extensions", "renamed-ext", legacy_ids=["old-ext"])
+    settings = _settings(test_settings, tmp_path)
+    await _old_installation(db_session, state=state)
+    await extensions_service.discover_and_sync(db_session, settings)
+    await db_session.commit()
+    assert (await _stored(db_session, "old-ext"))["manifest"]["id"] == "renamed-ext"
+    (ext_dir / "extension.toml").write_text("id = [kaputt\n", encoding="utf-8")
+
+    app = _app()
+    await _boot(app, db_session, settings)
+
+    runtime = get_extension_runtime()
+    record = await db_session.get(ExtensionRecord, "old-ext")
+    assert record.state == state
+    assert not runtime.loaded
+    assert not _left_over(runtime, record)
+    item = ExtensionOut.from_model(record)
+    assert item.unavailable is False
+    if state == "enabled":
+        assert extensions_service.BROKEN_MANIFEST in record.last_error
+        assert record.last_error_at is not None
+        assert item.state == "error"
+    with pytest.raises(extensions_service.ExtensionLoadError, match="Beschreibungsdatei"):
+        await extensions_service.enable_extension(app, db_session, settings, "old-ext")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["enabled", "disabled"])
+@pytest.mark.parametrize("folder", ["renamed-ext", "package-folder"])
+async def test_first_rename_with_broken_manifest_keeps_its_reason(
+    tmp_path, db_session, test_settings, state, folder,
+):
+    from nodvard_deck.api.v1.extensions import ExtensionOut, _left_over
+
+    ext_dir = _write_ext(tmp_path / "extensions", "renamed-ext", legacy_ids=["old-ext"])
+    if folder != ext_dir.name:
+        ext_dir = ext_dir.rename(ext_dir.with_name(folder))
+    manifest_path = ext_dir / "extension.toml"
+    original = manifest_path.read_text(encoding="utf-8")
+    manifest_path.write_text(
+        "\n".join(line for line in original.splitlines() if not line.startswith("entrypoint =")) + "\n",
+        encoding="utf-8",
+    )
+    settings = _settings(test_settings, tmp_path)
+    job_id = await _old_installation(db_session, state=state)
+    before = await _stored(db_session, "old-ext")
+
+    app = _app()
+    await _boot(app, db_session, settings)
+
+    runtime = get_extension_runtime()
+    record = await db_session.get(ExtensionRecord, "old-ext")
+    item = ExtensionOut.from_model(record)
+    assert not _left_over(runtime, record)
+    assert item.unavailable is False
+    assert item.state == ("error" if state == "enabled" else "disabled")
+    if state == "enabled":
+        assert extensions_service.BROKEN_MANIFEST in item.last_error
+        assert record.last_error_at is not None
+    assert runtime.loaded == {}
+    assert runtime.legacy_owner == {} and runtime.store_ids == {}
+    row = await _stored(db_session, "old-ext")
+    assert row["state"] == state
+    assert row["settings"] == before["settings"] and row["manifest"] == before["manifest"]
+    assert await _row_ids(db_session) == ["old-ext"]
+    assert await _jobs(db_session) == [(job_id, "old-ext", "tick")]
+    with pytest.raises(extensions_service.ExtensionLoadError, match="Beschreibungsdatei"):
+        await extensions_service.enable_extension(app, db_session, settings, "old-ext")
+
+    manifest_path.write_text(original, encoding="utf-8")
+    await _boot(app, db_session, settings)
+    row = await _stored(db_session, "old-ext")
+    assert (row["state"], row["last_error"]) == (state, None)
+    assert row["settings"] == before["settings"]
+    assert row["manifest"]["id"] == "renamed-ext"
+    assert await _row_ids(db_session) == ["old-ext"]
+    assert set(get_extension_runtime().loaded) == ({"renamed-ext"} if state == "enabled" else set())
+    if state == "enabled":
+        await extensions_service.disable_extension(app, db_session, "renamed-ext")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("healthy_id", ["old-ext", "healthy-ext"])
+async def test_broken_rename_does_not_mark_a_present_extension_as_refused(
+    tmp_path, db_session, test_settings, healthy_id,
+):
+    from nodvard_deck.api.v1.extensions import ExtensionOut
+
+    root = tmp_path / "extensions"
+    _write_ext(root, healthy_id, legacy_ids=["old-ext"] if healthy_id != "old-ext" else None)
+    broken = root / "renamed-ext"
+    broken.mkdir()
+    (broken / "extension.toml").write_text(
+        '[extension]\nid = "renamed-ext"\nlegacy_ids = ["old-ext"]\n', encoding="utf-8",
+    )
+    settings = _settings(test_settings, tmp_path)
+    job_id = await _old_installation(db_session)
+    app = _app()
+
+    await _boot(app, db_session, settings)
+
+    runtime = get_extension_runtime()
+    assert set(runtime.loaded) == {healthy_id}
+    assert "old-ext" not in runtime.refused and "old-ext" not in runtime.refused_old
+    record = await db_session.get(ExtensionRecord, "old-ext")
+    item = ExtensionOut.from_model(record)
+    assert item.state == "enabled" and item.unavailable is False and item.last_error is None
+    assert record.settings == {"wert": 1}
+    assert await _row_ids(db_session) == ["old-ext"]
+    assert await _jobs(db_session) == [(job_id, "old-ext", "tick")]
+    await extensions_service.disable_extension(app, db_session, healthy_id)
 
 
 # -- Neuinstallation und verwaiste Zwillinge -----------------------------------------------------------

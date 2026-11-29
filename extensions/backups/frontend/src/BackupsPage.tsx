@@ -38,6 +38,7 @@ function jobIdOf(job: { job_id?: string; job_ref: string }): string {
 
 interface JobOut {
   job_ref: string;
+  read_only?: boolean;
   job_id?: string;
   connection: string;
   vmid: string;
@@ -867,8 +868,8 @@ export function BackupsPage(): JSX.Element {
       )}
       <UnprotectedSection
         inventory={inventory}
-        // Vorschlag: der Speicher, den die bestehenden Jobs am häufigsten nutzen.
-        defaultStorage={Object.entries((jobs ?? []).reduce<Record<string, number>>((acc, j) => (j.storage ? { ...acc, [j.storage]: (acc[j.storage] ?? 0) + 1 } : acc), {})).sort((a, b) => b[1] - a[1])[0]?.[0] ?? ""}
+        // Beispieldaten dürfen keine Einstellungen für echte Jobs vorgeben.
+        defaultStorage={Object.entries((jobs ?? []).filter((j) => !j.read_only).reduce<Record<string, number>>((acc, j) => (j.storage ? { ...acc, [j.storage]: (acc[j.storage] ?? 0) + 1 } : acc), {})).sort((a, b) => b[1] - a[1])[0]?.[0] ?? ""}
         onChanged={load}
       />
       {error && <p className="text-sm text-red-400">Fehler: {error}</p>}
@@ -940,7 +941,8 @@ export function BackupsPage(): JSX.Element {
                           Fehlschlag, während eines Laufs gibt es keinen. */}
                       {job.last_status !== "running" && (
                         <button
-                          type="button" disabled={busy === job.job_ref} onClick={() => void retry(job)}
+                          type="button" disabled={job.read_only || busy === job.job_ref} onClick={() => void retry(job)}
+                          title={job.read_only ? "Beispieldaten können nur angesehen werden." : undefined}
                           className={job.last_status === "failed"
                             ? "rounded bg-red-500/20 px-2 py-1 text-xs hover:bg-red-500/30 disabled:opacity-40"
                             : "px-2 py-1 text-xs border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition disabled:opacity-40"}
@@ -949,12 +951,13 @@ export function BackupsPage(): JSX.Element {
                         </button>
                       )}
                       {deck().hasPermission("settings.write") && (
-                        <button type="button" onClick={() => setEditing(editing === job.job_ref ? null : job.job_ref)}
-                          className="px-2 py-1 text-xs border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition">
+                        <button type="button" disabled={job.read_only} onClick={() => setEditing(editing === job.job_ref ? null : job.job_ref)}
+                          title={job.read_only ? "Beispieldaten können nur angesehen werden." : undefined}
+                          className="px-2 py-1 text-xs border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition disabled:opacity-40">
                           Job bearbeiten
                         </button>
                       )}
-                      {inventory && canRestore(inventory.get(`${job.connection}/${job.vmid}`)) && (
+                      {!job.read_only && inventory && canRestore(inventory.get(`${job.connection}/${job.vmid}`)) && (
                         <button type="button" onClick={() => setRestoring(restoring === job.job_ref ? null : job.job_ref)}
                           className="px-2 py-1 text-xs border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition">
                           {restoring === job.job_ref ? "Wiederherstellen schließen" : "Als Kopie wiederherstellen"}

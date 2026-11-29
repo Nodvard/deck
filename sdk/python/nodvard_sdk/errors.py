@@ -75,6 +75,20 @@ class SecretNotOwned(PermissionDenied):
         )
 
 
+class TargetAddressBlocked(PermissionDenied):
+    """`ctx.http` verbindet nicht mit einer Adresse von Deck selbst oder einer link-lokalen, die das Modul nicht eigens
+    nennt. Der Text ist ein Satz für Anwender samt Rat und nennt höchstens den Rechnernamen; Module dürfen ihn zeigen."""
+
+    def __init__(self, ext_id: str, address: str, message: str) -> None:
+        NodvardError.__init__(self, message)
+        self.ext_id = ext_id
+        self.permission = f"net.outbound:{address}"
+        self.address = address
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (self.__class__, (self.ext_id, self.address, str(self)), dict(self.__dict__))
+
+
 class ActionBlocked(NodvardError):
     """Das Gate hat die Aktion abgelehnt."""
 

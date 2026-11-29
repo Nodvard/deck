@@ -32,6 +32,8 @@ interface ExtensionRow {
   id: string;
   version: string;
   state: string;
+  /** Eingeschaltetes mitgeliefertes Modul fehlt im Image; fehlt bei älteren Servern. */
+  unavailable?: boolean;
   source: string;
   name: string | null;
   description: string | null;
@@ -183,7 +185,7 @@ export function ExtensionsSettings(): JSX.Element {
                           <span className="text-xs text-white/35" data-testid={`ext-version-${ext.id}`}>
                             {ext.bundled && ext.display_version ? `Teil von Nodvard Deck ${ext.display_version}` : `v${ext.display_version || ext.version}`}
                           </span>
-                          <ExtensionStateBadge state={ext.state} />
+                          <ExtensionStateBadge state={ext.state} unavailable={ext.unavailable} />
                           {ext.needs_setup && <Badge tone="warn">Einrichtung nötig</Badge>}
                         </div>
                         {ext.description && <p className="mt-0.5 text-sm text-white/55">{ext.description}</p>}
@@ -236,19 +238,20 @@ export function ExtensionsSettings(): JSX.Element {
                           <Settings2 size={14} /> {ext.needs_setup ? "Jetzt einrichten" : "Konfigurieren"}
                         </Link>
                       )}
-                      {ext.state === "error" ? (
-                        // Nach einem Absturz beim Start bleibt die Erweiterung halb geladen (Seiten, Routen, Zeitpläne
-                        // aktiv): Ein Schalter auf „aus“ wäre falsch, deshalb zwei Knöpfe.
+                      {ext.state === "error" || ext.unavailable ? (
+                        // Auch fehlende oder beim Start abgestürzte Module bleiben intern eingeschaltet.
                         <>
-                          <button
-                            type="button"
-                            disabled={busyId !== null}
-                            onClick={() => void toggle(ext, true)}
-                            aria-label={`${ext.name ?? ext.id} neu starten`}
-                            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.06] px-3 py-1.5 text-sm font-medium hover:bg-white/[0.12] disabled:opacity-50"
-                          >
-                            Neu starten
-                          </button>
+                          {ext.state === "error" && !ext.unavailable && (
+                            <button
+                              type="button"
+                              disabled={busyId !== null}
+                              onClick={() => void toggle(ext, true)}
+                              aria-label={`${ext.name ?? ext.id} neu starten`}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.06] px-3 py-1.5 text-sm font-medium hover:bg-white/[0.12] disabled:opacity-50"
+                            >
+                              Neu starten
+                            </button>
+                          )}
                           <button
                             type="button"
                             disabled={busyId !== null}

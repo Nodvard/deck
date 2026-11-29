@@ -16,6 +16,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 from nodvard_sdk import Notification, Severity
+from nodvard_sdk.errors import PermissionDenied
 
 # Keine Apprise-Bibliothek: Sie umginge Zielprüfung, Weiterleitungsverbot und Proxy-Regel von `ctx.http` und brächte neue
 # Abhängigkeiten. Die Adressen folgen trotzdem Apprise, damit Anleitungen passen; der Rest geht über eine eigene Apprise-API.
@@ -392,8 +393,8 @@ def transport_text(kind: str, exc: BaseException) -> str:
     if isinstance(exc, httpx.ProtocolError):
         return f"{label} hat die Verbindung abgebrochen oder eine fehlerhafte Antwort geschickt. Prüfe die Adresse des Kanals."
     name = type(exc).__name__
-    if name == "PermissionDenied":
-        return str(exc)  # eigener Satz des Kerns (welche Berechtigung fehlt), nichts aus der Anfrage
+    if isinstance(exc, PermissionDenied):
+        return str(exc)  # eigener Satz des Kerns (fehlende Berechtigung, gesperrte Adresse), nichts aus der Anfrage
     if isinstance(exc, (httpx.ConnectError, OSError)) or "SSL" in name:
         return f"{label} ist nicht erreichbar. Prüfe die Adresse des Kanals und das Netz."
     return f"Die Nachricht an {label} ließ sich nicht senden."

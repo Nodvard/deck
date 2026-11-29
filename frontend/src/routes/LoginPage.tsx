@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { Navigate, useLocation } from "react-router-dom";
 
 import { GuideLink } from "../components/GuideLink";
+import { LoginInsecureNotice } from "../components/LoginInsecureNotice";
 import { copyrightLine, localImageUrl } from "../lib/branding";
 import { useAuthStore } from "../state/auth";
 import { useBrandingStore } from "../state/branding";
@@ -44,6 +45,7 @@ export function LoginPage() {
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [needsBootstrap, setNeedsBootstrap] = useState(false);
+  const [insecureConnection, setInsecureConnection] = useState(() => window.location.protocol === "http:");
   const [showForgot, setShowForgot] = useState(false);
   const [missingFields, setMissingFields] = useState({ username: false, password: false });
   const usernameRef = useRef<HTMLInputElement>(null);
@@ -51,8 +53,12 @@ export function LoginPage() {
 
   useEffect(() => {
     fetch("/api/v1/auth/bootstrap")
-      .then((res) => res.json() as Promise<{ needed: boolean }>)
-      .then((body) => setNeedsBootstrap(body.needed))
+      .then(async (res) => {
+        if (!res.ok) return;
+        const body = await res.json() as { needed: boolean; insecure_connection?: boolean };
+        setNeedsBootstrap(body.needed);
+        if (typeof body.insecure_connection === "boolean") setInsecureConnection(body.insecure_connection);
+      })
       .catch(() => {});
   }, []);
 
@@ -161,6 +167,7 @@ export function LoginPage() {
             <p className="text-lg font-semibold tracking-tight">{productName}</p>
           </div>
 
+          <LoginInsecureNotice insecure={insecureConnection} />
           <div className="panel p-7">
             {mfaToken ? (
               <form onSubmit={(e) => void handleMfaSubmit(e)} className="flex flex-col gap-4" noValidate>

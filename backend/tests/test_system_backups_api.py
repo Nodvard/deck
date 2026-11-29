@@ -572,6 +572,45 @@ async def test_job_run_shows_viewers_only_the_short_reason(client, env, monkeypa
     assert "sudo chown 4242:1000" in (await _overview(client, owner))["last_run"]["error"]
 
 
+async def _backup_job_runs(client, env, headers) -> tuple[list[dict], str]:
+    from nodvard_deck.services import jobs as jobs_service
+
+    async with env["sessionmaker"]() as session:
+        job = await jobs_service.get_job_by_key(session, ext_id=None, ext_job_key="system-backup")
+    runs = (await client.get(f"/api/v1/jobs/{job.id}/runs", headers=headers)).json()
+    output = (await client.get(f"/api/v1/runs/{runs[0]['id']}/output", headers=headers)).json()["output"]
+    return runs, output
+
+
+@pytest.mark.asyncio
+async def test_job_run_shows_the_space_message(client, env, monkeypatch):
+    owner = await _owner(client)
+    await _set_key(client, owner)
+    monkeypatch.setattr(store, "free_bytes", lambda path: 0)
+    await _run(client, owner)
+
+    runs, output = await _backup_job_runs(client, env, owner)
+    assert runs[0]["status"] == "failed"
+    assert runs[0]["error"].startswith("Zu wenig freier Speicher im Datenordner (0 MB frei")
+    assert runs[0]["error"] in output
+
+
+@pytest.mark.asyncio
+async def test_job_run_hides_an_unexpected_error_of_the_backup(client, env, monkeypatch):
+    owner = await _owner(client)
+    await _set_key(client, owner)
+
+    def broken(target, keep):
+        raise RuntimeError("token=geheim-123 in /srv/privat")
+
+    monkeypatch.setattr(store, "rotate", broken)
+    await _run(client, owner)
+
+    runs, output = await _backup_job_runs(client, env, owner)
+    assert runs[0]["error"] == "Unerwarteter Fehler (RuntimeError). Einzelheiten stehen im Container-Protokoll."
+    assert "geheim-123" not in output and "/srv/privat" not in output
+
+
 # ---------------------------------------------------------------------------
 # Download und Tickets
 # ---------------------------------------------------------------------------

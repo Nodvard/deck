@@ -1,10 +1,10 @@
 // ../../_shared/frontend/src/cardTable.ts
-var CARD_TABLE = "block w-full text-sm sm:table";
-var CARD_HEAD = "hidden sm:table-header-group";
-var CARD_BODY = "block sm:table-row-group sm:divide-y sm:divide-white/5";
-var CARD_ROW = "relative mb-3 flex flex-col rounded-lg border border-white/10 p-3 sm:static sm:mb-0 sm:table-row sm:rounded-none sm:border-0 sm:p-0";
-var CARD_CELL_PLAIN = "block empty:hidden sm:table-cell sm:empty:table-cell";
-var CARD_CELL = `${CARD_CELL_PLAIN} before:mb-0.5 before:block before:text-xs before:opacity-60 before:content-[attr(data-label)] sm:before:hidden`;
+var CARD_TABLE = "block w-full text-sm min-[900px]:table";
+var CARD_HEAD = "hidden min-[900px]:table-header-group";
+var CARD_BODY = "block min-[900px]:table-row-group min-[900px]:divide-y min-[900px]:divide-white/5";
+var CARD_ROW = "relative mb-3 flex flex-col rounded-lg border border-white/10 p-3 min-[900px]:static min-[900px]:mb-0 min-[900px]:table-row min-[900px]:rounded-none min-[900px]:border-0 min-[900px]:p-0";
+var CARD_CELL_PLAIN = "block empty:hidden min-[900px]:table-cell min-[900px]:empty:table-cell";
+var CARD_CELL = `${CARD_CELL_PLAIN} before:mb-0.5 before:block before:text-xs before:opacity-60 before:content-[attr(data-label)] min-[900px]:before:hidden`;
 
 // ../../_shared/frontend/src/csp.ts
 function cspNonce() {
@@ -2304,15 +2304,50 @@ function ProxmoxNodePage() {
   const [connectOpen, setConnectOpen] = useState8(false);
   const [connectionsVersion, setConnectionsVersion] = useState8(0);
   const [connectedAt, setConnectedAt] = useState8(0);
+  const updatesLoader = useRef3(null);
   const loadUpdates = useCallback3(() => {
-    setUpdatesLoadError(null);
-    fetchJson("/ext/proxmox/updates").then((body) => {
-      setUpdates(body.nodes ?? []);
-      setUpdatesErrors(body.errors ?? []);
-    }).catch((err) => setUpdatesLoadError(errorMessage(err)));
+    updatesLoader.current?.();
   }, []);
   useEffect8(() => {
-    loadUpdates();
+    let active = true;
+    let running = false;
+    let queued = false;
+    let timer;
+    const load2 = () => {
+      if (!active) return;
+      if (running) {
+        queued = true;
+        return;
+      }
+      window.clearTimeout(timer);
+      running = true;
+      setUpdatesLoadError(null);
+      void fetchJson("/ext/proxmox/updates").then((body) => {
+        if (!active) return;
+        setUpdates(body.nodes ?? []);
+        setUpdatesErrors(body.errors ?? []);
+      }).catch((err) => {
+        if (active) setUpdatesLoadError(errorMessage(err));
+      }).finally(() => {
+        if (!active) return;
+        running = false;
+        if (queued) {
+          queued = false;
+          load2();
+        } else {
+          timer = window.setTimeout(load2, 6e4);
+        }
+      });
+    };
+    updatesLoader.current = load2;
+    load2();
+    window.addEventListener("focus", loadUpdates);
+    return () => {
+      active = false;
+      updatesLoader.current = null;
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", loadUpdates);
+    };
   }, [loadUpdates]);
   const [showConsoleTasks, setShowConsoleTasks] = useState8(false);
   const loadTasks = useCallback3(() => {
@@ -2793,6 +2828,12 @@ function Summary({ nodes, guests, connections, updates, pools, updatesIncomplete
     else updatesTile = { value: "aktuell", hint: "alles auf dem neuesten Stand", tone: "good" };
     if (count > 0 && reboot) updatesTile.hint += " \xB7 Neustart n\xF6tig";
     if ((count > 0 || reboot) && incomplete) updatesTile.hint += " \xB7 nicht alles abrufbar";
+    const oldStamps = updates.filter((u) => u.stale && u.observed_at != null).map((u) => u.observed_at);
+    if (oldStamps.length) {
+      if (count === 0 && !reboot) updatesTile = { value: "0", tone: "warn", hint: "nicht alles abrufbar" };
+      updatesTile.tone = "warn";
+      updatesTile.hint += ` \xB7 Stand von ${new Date(Math.min(...oldStamps) * 1e3).toLocaleString("de-DE")}`;
+    }
   }
   let storageTile;
   if (pools === "error") storageTile = { value: "?", hint: "gerade nicht abrufbar", tone: "warn" };

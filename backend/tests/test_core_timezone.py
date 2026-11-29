@@ -43,9 +43,9 @@ def test_default_prefers_deck_variable_over_tz(monkeypatch):
     assert default_timezone(Settings()) == TOKYO
 
 
-def test_default_accepts_the_old_prefix_as_fallback(monkeypatch):
+def test_default_ignores_the_old_prefix(monkeypatch):
     monkeypatch.setenv("LATTICE_TIMEZONE", TOKYO)
-    assert default_timezone(Settings()) == TOKYO
+    assert default_timezone(Settings()) == LOCAL_TIMEZONE
 
 
 def test_default_ignores_an_invalid_value_and_falls_through(monkeypatch):

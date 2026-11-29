@@ -87,6 +87,69 @@ def test_release_accepts_shipped_fragments(tree):
     assert changelog.parse_release(tomllib.loads(plan.release_text)).entries == entries
 
 
+_SHIPPED_FRAGMENT_AREAS = {
+    "anmeldeschluessel-prozessgeheimnis": (None,),
+    "app-link-datei-uebergabe": (None,),
+    "bot-sicherheitspruefungen": ("gameserver", "gameserver"),
+    "bots-aktivierung-loeschen": ("gameserver", "gameserver"),
+    "bots-betrieb": ("gameserver", "gameserver", "gameserver"),
+    "cloud-alte-namen-stufe2": (None, None),
+    "cloud-bot-dateien": ("gameserver", "gameserver"),
+    "cloud-bot-hosting-1": ("gameserver",),
+    "cloud-bot-konsole": ("gameserver", "gameserver", "gameserver"),
+    "cloud-docker-events": (None,),
+    "cloud-docker-restart-policy": (None,),
+    "cloud-gaeste-snapshot-update": ("shield", "shield"),
+    "cloud-gaeste-ungeprueft": ("shield",),
+    "cloud-guest-ops": ("proxmox",),
+    "cloud-guests-lesend": ("shield",),
+    "cloud-job-protokoll": (None,),
+    "cloud-lxc-erkennung": ("deck",),
+    "cloud-lxc-herkunft": (None,),
+    "cloud-lxc-installer": (None,),
+    "cloud-quarantaene-ab-werk-aus": ("shield",),
+    "cloud-rest-erweiterung": (None,),
+    "docker-images-plattenbelegung": (None,),
+    "dock-notes-modulzuordnung": ("kern",),
+    "fix-doku-0-14-nachzug": ("deck", "shield"),
+    "grossmengen-waechter": (None, None),
+    "guest-ops-freigabe": ("proxmox",),
+    "guest-ops-mindeststufe": ("proxmox",),
+    "lxc-knotenwerte": ("system",),
+    "notseite-und-ssh-status": (None, "shield"),
+    "serverstatus-pruefsummenbindung": ("kern",),
+    "shield-freshclam-einmalig": ("shield", "shield", "shield"),
+    "shield-loopback-tls-pruefung": ("shield", "shield"),
+    "shield-ordner-direkt-ausnehmen": ("shield",),
+    "update-helfer-schluessel-einrichten": ("deck",),
+}
+
+
+@pytest.mark.parametrize("name, areas", _SHIPPED_FRAGMENT_AREAS.items())
+def test_shipped_fragment_editions(tree, name, areas):
+    source = changelog.CHANGELOG_DIR / "unreleased" / f"{name}.toml"
+    if not source.is_file():
+        pytest.skip("Bruchstück ist nicht mehr unveröffentlicht.")
+    shutil.copy(source, tree.unreleased_dir / source.name)
+    entries = changelog.read_fragment(source)
+    assert len(entries) == len(areas)
+    expected = tuple(
+        entry for entry, area in zip(entries, areas)
+        if area in (None, "kern", "docker", "stacks-git", "image-updates")
+    )
+    assert release.main(["0.5.0"], root=tree.root) == 0
+    notes = (tree.release_notes_dir / "dock-0.5.0.md").read_text(encoding="utf-8")
+    for entry in entries:
+        assert (entry.text in notes) == (entry in expected), source.name
+    assert changelog.load_changelog(tree.changelog_dir).versions[0].entries == entries
+    dock = changelog.load_changelog(tree.changelog_dir, edition="dock")
+    assert tuple(entry for version in dock.versions if version.version == "0.5.0" for entry in version.entries) == expected
+    shutil.copy(source, tree.unreleased_dir / source.name)
+    assert changelog.load_changelog(tree.changelog_dir).unreleased == entries
+    assert changelog.load_changelog(tree.changelog_dir, edition="dock").unreleased == expected
+    assert tuple(entry.bereich for entry in entries) == areas
+
+
 def test_release_writes_version_file_bumps_everything_and_removes_fragments(tree, capsys):
     _with_fragments(tree)
     before = _snapshot(tree)
@@ -354,7 +417,7 @@ def test_after_a_patch_from_the_release_branch_main_does_not_release_it_twice(tr
 
 
 def test_release_generates_dock_notes_and_preserves_areas(tree, capsys):
-    areas = (None, "kern", "docker", "stacks-git", "image-updates", "proxmox", "documents")
+    areas = (None, "kern", "docker", "stacks-git", "image-updates", "proxmox", "documents", "shield", "files")
     body = "".join(
         f'[[entries]]\nkind = "verbessert"\ntext = "Änderung {index}."\nprs = [{index + 1}]\n'
         + (f'bereich = "{area}"\n' if area else "")

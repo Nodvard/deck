@@ -44,6 +44,29 @@
       "description": "SSH-Befehl zum Stoppen, mit Platzhalter {service_name}. Pro Server besser direkt auf der Gameserver-Seite einstellen.",
       "title": "Stoppbefehl",
       "x-advanced": true
+    },
+    "bots": {
+      "type": "object",
+      "description": "Die Bots dieser Installation (Schluessel: Bot-Name). Pflege ueber die Seite Bots.",
+      "additionalProperties": {
+        "type": "object"
+      },
+      "title": "Bots",
+      "x-hidden": true
+    },
+    "bot_host_tag": {
+      "type": "string",
+      "description": "Linux-Server mit dieser Markierung (Tag) und Docker erscheinen auf der Seite Bots. Standard: „bots“.",
+      "title": "Bot-Server-Markierung"
+    },
+    "bot_hosts": {
+      "type": "object",
+      "description": "Je Bot-Server der Ordner, in dem die Bots liegen (Schluessel: Host-ID). Wird beim ersten Bot eingetragen.",
+      "additionalProperties": {
+        "type": "object"
+      },
+      "title": "Ordner für Bots je Server",
+      "x-hidden": true
     }
   }
 }

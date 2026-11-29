@@ -791,6 +791,7 @@ class _HelperSeen:
     sha256: str | None = None
     owner_ok: bool = False
     tight_rule: bool = False
+    checksum_bound: bool = False
 
 
 def parse_helper_check(out: str, helpers: Sequence[RootHelperFile]) -> dict[str, _HelperSeen]:
@@ -822,6 +823,8 @@ def parse_helper_check(out: str, helpers: Sequence[RootHelperFile]) -> dict[str,
             current.owner_ok = value == "ok"
     for path, item in seen.items():
         item.tight_rule = helper_hints.allows_helper(sudo_lines or [], path, item.sha256)
+        if item.sha256 is not None:
+            item.checksum_bound = helper_hints.binds_helper_checksum(sudo_lines or [], path, item.sha256)
     return seen
 
 
@@ -927,7 +930,7 @@ def _add_helper_item(state: _State, helper: RootHelperFile, seen: _HelperSeen | 
         _add_foreign_helper_item(state, helper, seen)
         return
     rule = (
-        " Eigene sudo-Regel vorhanden." if seen.tight_rule
+        f" Eigene sudo-Regel {'mit' if seen.checksum_bound else 'ohne'} Prüfsummenbindung vorhanden." if seen.tight_rule
         else " Noch ohne eigene sudo-Regel, die volle Regel deckt es ab." if state.sudo_full
         else " sudo erlaubt es noch nicht." if state.sudo_full is False
         else ""

@@ -1,5 +1,5 @@
-"""Herkunft des laufenden Images (Image ohne Tag, Version und Ausgabe) aus einer Datei, die beim Bauen angelegt wird.
-Nur Standardbibliothek, weil das Modul auch beim Bauen des Images läuft."""
+"""Herkunft der laufenden Installation (Image ohne Tag, Version, Ausgabe und Art) aus einer Datei, die beim Bauen bzw.
+Installieren angelegt wird. Nur Standardbibliothek, weil das Modul auch beim Bauen des Images läuft."""
 
 from __future__ import annotations
 
@@ -16,9 +16,16 @@ from .edition import EDITIONS
 # "Recreate", klonende Update-Helfer), nähme sonst die alte Version mit.
 PATH = Path("/app/image-info.json")
 """Ort der Datei im Image (`{"image": ..., "version": ..., "edition": ...}`, `deploy/Dockerfile`). Ein selbst gebautes Image ohne die
-Build-Argumente hat keine. Überschreibbar mit `NODVARD_DECK_IMAGE_INFO_PATH`, nur für Tests."""
+Build-Argumente hat keine. Eine Installation ohne Docker setzt `NODVARD_DECK_IMAGE_INFO_PATH` auf ihre `install-info.json`."""
 
-FIELDS = ("image", "version", "edition")
+IMAGE = "image"
+NATIVE = "native"
+KINDS = (IMAGE, NATIVE)
+"""Art der Installation im Feld `kind`: Docker-Image oder direkt unter systemd. Fehlt das Feld, ist es ein Image."""
+
+FIELDS = ("image", "version", "edition", "kind")
+BUILD_FIELDS = ("image", "version", "edition")
+"""Was `main` beim Bauen des Images aus den Build-Argumenten übernimmt. Ein Image schreibt nie `kind`."""
 MAX_BYTES = 4096
 MAX_VALUE_LENGTH = 200
 
@@ -49,12 +56,19 @@ def read(path: Path | str = PATH) -> dict[str, str]:
         return {}
     if not isinstance(data, dict):
         return {}
-    return {key: value for key in FIELDS if (value := clean(data.get(key))) is not None}
+    info = {key: value for key in FIELDS if (value := clean(data.get(key))) is not None}
+    if info.get("kind") not in (None, *KINDS):
+        del info["kind"]
+    return info
 
 
-def write(path: Path | str, *, image: str | None, version: str | None, edition: str | None = None) -> bool:
+def write(
+    path: Path | str, *, image: str | None, version: str | None, edition: str | None = None, kind: str | None = None,
+) -> bool:
     """Schreibt die Datei mit den nicht leeren Angaben. Ohne Angaben keine Datei (`False`)."""
-    given = (("image", image), ("version", version), ("edition", edition))
+    if kind is not None and kind not in KINDS:
+        raise ValueError(f"unbekannte Art der Installation: {kind!r}")
+    given = (("image", image), ("version", version), ("edition", edition), ("kind", kind))
     info = {key: value for key, raw in given if (value := clean(raw)) is not None}
     if not info:
         return False
@@ -68,7 +82,7 @@ def main(argv: list[str] | None = None) -> int:
     unbrauchbare Angabe bricht den Build ab."""
     args = sys.argv[1:] if argv is None else argv
     path = Path(args[0]) if args else PATH
-    given = {key: os.environ.get(key.upper(), "") for key in FIELDS}
+    given = {key: os.environ.get(key.upper(), "") for key in BUILD_FIELDS}
     bad = [key.upper() for key, value in given.items() if value.strip() and clean(value) is None]
     if bad:
         print(f"image-info: unbrauchbare Angabe in {', '.join(bad)} (zu lang oder mit Steuerzeichen).", file=sys.stderr)

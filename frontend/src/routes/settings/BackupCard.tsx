@@ -19,6 +19,7 @@ import {
   type KeyResult,
 } from "../../lib/backups";
 import { copyText } from "../../lib/clipboard";
+import { saveFile } from "../../lib/download";
 import { useAuthStore } from "../../state/auth";
 import { SecondFactorField, isTotpMissing, isTotpRejected, useTwoFactorEnabled } from "./SecondFactorField";
 import { Badge, Button, Card, Field, NoticeLine, Toggle, errorText, inputClass, type Notice } from "./ui";
@@ -267,9 +268,9 @@ function RecoveryKeyPanel({ result, onDone }: { result: KeyResult; onDone: () =>
   }
 
   function save() {
-    const url = URL.createObjectURL(new Blob([recoveryKeyFile(result, useEditionStore.getState().edition.product_name)], { type: "text/plain;charset=utf-8" }));
-    browserDownload.start(url, `nodvard-deck-wiederherstellungsschluessel-${result.key_id.slice(0, 8)}.txt`);
-    URL.revokeObjectURL(url);
+    const file = new Blob([recoveryKeyFile(result, useEditionStore.getState().edition.product_name)], { type: "text/plain;charset=utf-8" });
+    saveFile(file, `nodvard-deck-wiederherstellungsschluessel-${result.key_id.slice(0, 8)}.txt`)
+      .catch((err) => setNotice({ kind: "error", text: `Speichern hat nicht geklappt: ${errorText(err)}` }));
   }
 
   return (

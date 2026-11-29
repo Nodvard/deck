@@ -1,8 +1,8 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { browserNavigation, restartTiming } from "../../lib/restore";
-import { resetUpdateHelper, updaterTiming, type HelperResult, type HelperView } from "../../lib/updater";
+import { resetUpdateHelper, updaterTiming, useUpdateHelper, type HelperResult, type HelperView } from "../../lib/updater";
 import { useAuthStore } from "../../state/auth";
 import { DECK_EDITION, useEditionStore } from "../../state/edition";
 import { SystemSettings } from "./SystemSettings";
@@ -620,6 +620,93 @@ async function flush(ms = 0) {
 }
 
 describe("Karte Updates: Update-Helfer", () => {
+  it.each([{ versions: [3] }, { versions: [1, 2, 3] }])("leitet aus Protokollversionen $versions keinen Schlüsselnachweis ab", async ({ versions }) => {
+    mockApi({
+      "GET /system/updates": () => json(BASE),
+      "GET /system/updates/helper": () => json(helperView({ request_versions: versions })),
+    });
+    render(<UpdatesCard />);
+    await screen.findByTestId("helper-state");
+    const checklist = await screen.findByTestId("update-prerequisites");
+    expect(checklist).toHaveTextContent("Signier-Einrichtung: nicht geprüft");
+    expect(checklist).not.toHaveTextContent("Selbst-Updates: Bereit");
+    expect(checklist).toHaveTextContent("Signierte Anforderungen unterstützt: vorhanden");
+    expect(checklist).toHaveTextContent("Ob die Installationsschlüssel vorhanden sind und zusammenpassen, meldet der Helfer nicht. Prüfe die Schlüsseleinrichtung.");
+    expect(within(checklist).getAllByText(/vorhanden$/)).toHaveLength(3);
+  });
+
+  it("nennt bei fehlendem Helfer den nächsten Schritt mit Doku-Link", async () => {
+    mockApi({ "GET /system/updates": () => json(BASE), "GET /system/updates/helper": () => json(ABSENT("missing")) });
+    render(<UpdatesCard />);
+    await screen.findByTestId("helper-state");
+    const checklist = await screen.findByTestId("update-prerequisites");
+    expect(checklist).not.toHaveTextContent("Selbst-Updates: Bereit");
+    expect(checklist).toHaveTextContent("Helfer erreichbar: fehlt");
+    expect(within(checklist).getByText("Richte den Update-Helfer ein und starte ihn.")).toBeInTheDocument();
+    expect(within(checklist).getAllByRole("link", { name: /Anleitung öffnen/ })[0]).toHaveAttribute("href", expect.stringContaining("deploy/README.md#update-helfer"));
+  });
+
+  it("trennt fehlende Protokollunterstützung von der ungeprüften Schlüsseleinrichtung", async () => {
+    mockApi({
+      "GET /system/updates": () => json(BASE),
+      "GET /system/updates/helper": () => json(helperView({ request_versions: [1, 2] })),
+    });
+    render(<UpdatesCard />);
+    await screen.findByTestId("helper-state");
+    const checklist = await screen.findByTestId("update-prerequisites");
+    expect(checklist).toHaveTextContent("Signierte Anforderungen unterstützt: fehlt");
+    expect(checklist).toHaveTextContent("Hol die aktuelle Version des Update-Helfers.");
+    expect(checklist).toHaveTextContent("Signier-Einrichtung: nicht geprüft");
+    const signing = within(checklist).getByText("Signier-Einrichtung: nicht geprüft").closest("li")!;
+    expect(within(signing).getByRole("link", { name: /Anleitung öffnen/ })).toHaveAttribute("href", expect.stringContaining("#schlüssel-für-update-anforderungen"));
+    expect(checklist).not.toHaveTextContent("Selbst-Updates: Bereit");
+  });
+
+  it("zeigt bei einem Statusfehler keine unbelegte Bereitschaft", async () => {
+    mockApi({ "GET /system/updates": () => json(BASE), "GET /system/updates/helper": () => json({}, 500) });
+    render(<UpdatesCard />);
+    await vi.waitFor(() => expect(useUpdateHelper.getState().loadError).not.toBeNull());
+    const checklist = await screen.findByTestId("update-prerequisites");
+    expect(checklist).not.toHaveTextContent("Selbst-Updates: Bereit");
+    expect(within(checklist).getAllByText(/nicht geprüft$/)).toHaveLength(4);
+  });
+
+  it("markiert nach fehlgeschlagenem Nachladen den alten Helferstatus als ungeprüft", async () => {
+    setOwner();
+    let helper = () => json(helperView({ request_versions: [3] }));
+    const calls = mockApi({
+      "GET /system/updates": () => json(BASE),
+      "GET /system/updates/helper": () => helper(),
+      "POST /system/updates/apply": () => json({ detail: "Der Update-Helfer ist nicht erreichbar.", code: "helper_missing" }, 409),
+    });
+    render(<UpdatesCard />);
+    fireEvent.click(await screen.findByRole("button", { name: "Jetzt aktualisieren auf 0.6.0" }));
+    const checklist = screen.getByTestId("update-prerequisites");
+    expect(within(checklist).getAllByText(/vorhanden$/)).toHaveLength(3);
+    fireEvent.change(screen.getByLabelText("Anmeldepasswort zur Bestätigung"), { target: { value: "geheim" } });
+    helper = () => json({}, 500);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Jetzt aktualisieren" }));
+    });
+
+    await waitFor(() => expect(useUpdateHelper.getState().loadError).not.toBeNull());
+    expect(calls.filter((c) => c.method === "GET" && c.path === "/system/updates/helper")).toHaveLength(2);
+    expect(checklist).toHaveTextContent("Helfer erreichbar: nicht geprüft");
+    expect(checklist).toHaveTextContent("Update-Verfahren bereit: nicht geprüft");
+    expect(within(checklist).getAllByText(/nicht geprüft$/)).toHaveLength(4);
+    expect(within(checklist).queryByText(/vorhanden$/)).not.toBeInTheDocument();
+  });
+
+  it("kennzeichnet einen vom Backend nicht belegten Signiernachweis als nicht geprüft", async () => {
+    mockApi({ "GET /system/updates": () => json(BASE), "GET /system/updates/helper": () => json(helperView()) });
+    render(<UpdatesCard />);
+    await screen.findByTestId("helper-state");
+    const checklist = await screen.findByTestId("update-prerequisites");
+    expect(checklist).toHaveTextContent("Signier-Einrichtung: nicht geprüft");
+    expect(checklist).toHaveTextContent("Signierte Anforderungen unterstützt: nicht geprüft");
+    expect(checklist).not.toHaveTextContent("Selbst-Updates: Bereit");
+  });
+
   it("nicht eingerichtet: kurzer Hinweis mit Link zur Anleitung, kein Knopf", async () => {
     setOwner();
     mockApi({ "GET /system/updates": () => json(BASE), "GET /system/updates/helper": () => json(ABSENT("missing")) });

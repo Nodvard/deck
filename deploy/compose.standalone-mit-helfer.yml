@@ -10,7 +10,13 @@
 #      Hattest du in der alten Datei etwas geändert (Port, Sicherungsordner, DNS), trag es in die neue ein. Vor allem
 #      einen Ordner statt des Datenspeichers (z. B. ./daten:/app/data): Fehlt er, startet Nodvard Deck mit leeren Daten.
 #   2. In diesem Ordner:  docker compose up -d
-#   3. Browser öffnen: http://<Adresse-des-Rechners>:8080  (Einrichtungscode: docker compose logs nodvard-deck)
+#   3. Installationsschlüssel einrichten:
+#      In Bash (Windows: Git Bash oder WSL); X.Y.Z durch die laufende Deck-Version ersetzen:
+#        curl -fsSL -o setup-updater.sh https://raw.githubusercontent.com/nodvard/deck/vX.Y.Z/deploy/setup-updater.sh
+#        bash setup-updater.sh
+#      Bei HTTP 404 die Handbefehle in deploy/README.md, "Schlüssel für Update-Anforderungen", verwenden.
+#   4. Browser öffnen: http://<Adresse-des-Rechners>:8080  (Einrichtungscode: docker compose logs nodvard-deck)
+#      Unter Einstellungen -> System -> Updates den Zustand des Helfers prüfen.
 # Portainer/Synology: die ganze Datei als EINEN Stack bzw. EIN Projekt anlegen, der Helfer muss im selben Projekt stehen.
 #
 # ACHTUNG: Der Helfer bekommt Zugriff auf Docker, das ist so viel wie root auf diesem Rechner. Er hat kein Netz,

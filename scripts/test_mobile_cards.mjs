@@ -9,7 +9,7 @@ const suites = [
     "src/components/FolderPickerDialog.test.tsx", "src/components/DialogWidths.test.js", "src/widgets/views/TableView.test.tsx",
   ]],
   ["vitest.extensions.config.ts", [
-    "backups/BackupsPage", "docker/Registries", "documents/DocumentsPage", "inventory/InventoryPage",
+    "backups/BackupsPage", "docker/Registries", "docker/ContainersPage", "documents/DocumentsPage", "inventory/InventoryPage",
     "proxmox/ProxmoxNodePage", "shield/UpdatesTab", "synology/SynologyPage", "system/SystemPage",
   ].map(entry => {
     const [module, name] = entry.split("/");
@@ -17,7 +17,7 @@ const suites = [
   })],
 ];
 for (const [config, files] of suites) {
-  const result = spawnSync(process.execPath, ["node_modules/vitest/vitest.mjs", "run", "--configLoader", "runner", "--config", config, "--maxWorkers", "1", "-t", "390 px", ...files], {
+  const result = spawnSync(process.execPath, ["node_modules/vitest/vitest.mjs", "run", "--configLoader", "runner", "--config", config, "--maxWorkers", "1", "-t", "390 px|Tabellenlayout bei", ...files], {
     cwd, stdio: "inherit", env: { ...process.env, DECK_MOBILE_BROWSER: "1" },
   });
   if (result.status !== 0) process.exit(result.status ?? 1);

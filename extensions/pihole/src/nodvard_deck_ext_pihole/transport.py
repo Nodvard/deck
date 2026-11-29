@@ -9,7 +9,7 @@ import ssl
 from typing import Any, Protocol
 
 import httpx
-from nodvard_sdk.errors import NodvardError
+from nodvard_sdk.errors import NodvardError, TargetAddressBlocked
 
 DEFAULT_TIMEOUT_S = 10.0
 
@@ -155,6 +155,9 @@ async def send(
         # `ctx.http` prüft das Ziel (`net.outbound`) und erlaubt die TLS-Ausnahme nur mit `net.outbound.insecure_tls`.
         return await http.request(method, url, insecure_tls=insecure_tls, timeout=timeout_s, **kwargs)
     except NodvardError as exc:
+        if isinstance(exc, TargetAddressBlocked):
+            # Gesperrte Zieladresse: Der Satz des Kerns nennt den Rat und höchstens den Rechnernamen.
+            raise error_cls(f"{service}: {_short(str(exc))}") from exc
         # z. B. PermissionDenied von ctx.http (Ziel oder TLS-Ausnahme nicht erlaubt).
         raise error_cls(f"{service}: Verbindung vom Dashboard nicht erlaubt ({_short(str(exc))}).") from exc
     except (httpx.ProtocolError, httpx.InvalidURL, ValueError) as exc:

@@ -80,6 +80,31 @@ def test_manifest_rejects_unknown_permission():
         )
 
 
+def test_load_manifest_names_unknown_permission_without_other_values(tmp_path):
+    path = tmp_path / "extension.toml"
+    path.write_text(
+        """
+        [extension]
+        id = "sample-ext"
+        name = "Sample"
+        version = "1.0.0"
+        api_version = "0.1"
+        entrypoint = "sample_ext:Extension"
+        permissions = ["hosts.reed"]
+        description = "vertraulicher Zusatzwert"
+        """,
+        encoding="utf-8",
+    )
+
+    with pytest.raises(sdk.NodvardError) as error:
+        sdk.load_manifest(path)
+
+    assert str(error.value) == (
+        "Erweiterung 'sample-ext': Manifestfeld 'permissions' enthält die unbekannte Fähigkeit 'hosts.reed'."
+    )
+    assert "vertraulicher Zusatzwert" not in str(error.value)
+
+
 def test_manifest_derives_table_and_api_prefix():
     m = sdk.ExtensionManifest(
         id="shield",

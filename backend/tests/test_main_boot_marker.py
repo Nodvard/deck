@@ -133,3 +133,26 @@ async def test_a_lock_held_by_someone_else_is_reported_but_does_not_stop_the_app
         assert any("Sperre" in r.getMessage() or "lock" in r.getMessage().lower() for r in caplog.records)
     finally:
         other.release()
+
+
+@pytest.mark.asyncio
+async def test_the_start_checks_the_old_place_of_the_module_data_once(started_app, monkeypatch):
+    from nodvard_deck import main
+
+    make, _ = started_app
+    seen = []
+    monkeypatch.setattr(main, "_log_legacy_ext_data_dir", seen.append)
+    async with make():
+        assert seen == [config.get_settings()]
+
+
+@pytest.mark.asyncio
+async def test_the_start_remembers_the_place_of_the_module_data(started_app, monkeypatch):
+    from nodvard_deck import main
+
+    make, _ = started_app
+    order = []
+    monkeypatch.setattr(main, "_remember_ext_data_dir", lambda s: order.append(("merken", s)))
+    monkeypatch.setattr(main, "_log_legacy_ext_data_dir", lambda s: order.append(("hinweis", s)))
+    async with make():
+        assert order == [("merken", config.get_settings()), ("hinweis", config.get_settings())]

@@ -52,6 +52,15 @@ def test_the_command_has_the_helper_rule_but_no_full_rule():
         assert done.returncode == 0, done.stderr
 
 
+def test_helpers_only_is_the_default():
+    script, one_liner = build_setup_script(USER, KEY, sudo=True, helpers=[DOCKER])
+    assert "docker-root" in script
+    assert "NOPASSWD: ALL" not in script
+    assert (script, one_liner) == build_setup_script(USER, KEY, sudo=True, helpers=[DOCKER], full_sudo=False)
+    with pytest.raises(SetupError, match="Ohne Hilfsskripte"):
+        build_setup_script(USER, KEY, sudo=True)
+
+
 def test_without_helpers_there_is_no_narrow_rule():
     with pytest.raises(SetupError):
         build_setup_script(USER, KEY, sudo=True, full_sudo=False)
@@ -445,7 +454,9 @@ def test_the_check_comes_before_any_change():
         assert check < script.index(change), change
     assert "useradd" not in script[:check]
     # Mit voller Regel gibt es die Vorprüfung nicht, dort reicht ein Hinweis.
-    assert host_setup.HELPERS_BLOCKED not in build_setup_script(USER, KEY, sudo=True, helpers=[DOCKER])[0]
+    assert host_setup.HELPERS_BLOCKED not in build_setup_script(
+        USER, KEY, sudo=True, helpers=[DOCKER], full_sudo=True,
+    )[0]
 
 
 @needs_sh

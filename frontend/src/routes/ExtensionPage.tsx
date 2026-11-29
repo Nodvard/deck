@@ -6,14 +6,14 @@ import { BetaPageNotice, isBeta } from "../components/BetaBadge";
 import { api } from "../lib/api";
 import { refreshExtensionQueries, usePages } from "../lib/catalog";
 import { dispatchDeckEvent, findDeck } from "../lib/deckGlobal";
+import { loadExtensionBundle } from "../lib/extensionBundle";
 import { extensionErrorText } from "../lib/extensionError";
 import { useExtensionLabel } from "../lib/extensionNames";
 import type { ExtensionInfo } from "../lib/firstSteps";
 import { useAuthStore } from "../state/auth";
 import { Button, errorText } from "./settings/ui";
 
-/** Die Seite gibt es nicht. Steckt dahinter ein ausgeschaltetes Modul (alter Link, Lesezeichen), sagt die Seite das und
- * schaltet es auf Knopfdruck ein (wer das darf), statt „nicht gefunden oder keine Berechtigung“ zu raten. */
+/** Erklärt fehlende Modulseiten und bietet bei ausgeschalteten Modulen das Einschalten an. */
 function PageMissing({ extId }: { extId: string | undefined }) {
   const queryClient = useQueryClient();
   const canManage = useAuthStore((s) => s.hasPermission("extensions.manage"));
@@ -47,6 +47,17 @@ function PageMissing({ extId }: { extId: string | undefined }) {
     }
   }
 
+  if (ext?.unavailable) {
+    return (
+      <div className="p-6" data-testid="module-unavailable">
+        <p className="text-sm">Das Modul „{name}“ ist in dieser Version nicht enthalten, darum ist diese Seite nicht verfügbar.</p>
+        <p className="mt-1 text-sm opacity-70">
+          Seine Einstellungen bleiben erhalten.{" "}
+          {canManage ? <Link to="/settings/extensions" className="underline underline-offset-2">Einstellungen → Erweiterungen</Link> : "Ein Administrator kann dir weiterhelfen."}
+        </p>
+      </div>
+    );
+  }
   if (switchedOn && ext?.state === "enabled") {
     return <p className="p-6 text-sm" data-testid="module-switched-on" role="status">Das Modul „{name}“ ist eingeschaltet. Die Seite wird geladen …</p>;
   }
@@ -98,9 +109,8 @@ function ModuleLoadError({ extId, message }: { extId: string; message: string })
 }
 
 /**
- * ESM-Loader (docs/02-EXTENSION-API.md): lädt `/api/v1/extensions/<ext_id>/frontend/index.js` per `import()` und
- * rendert den in `PageSpec.component` benannten Export. `@vite-ignore`, weil das Ziel erst zur Laufzeit feststeht und
- * das Bundle der Extension gehört, nicht dem Kern-Build.
+ * ESM-Loader (docs/02-EXTENSION-API.md): lädt `/api/v1/extensions/<ext_id>/frontend/index.js` per `import()` (siehe
+ * `lib/extensionBundle`) und rendert den in `PageSpec.component` benannten Export.
  */
 export function ExtensionPage() {
   const { extId } = useParams();
@@ -124,8 +134,8 @@ export function ExtensionPage() {
 
     const build = typeof __BUILD_ID__ !== "undefined" ? __BUILD_ID__ : "dev";
     const url = `/api/v1/extensions/${page.ext_id}/frontend/index.js?v=${build}`;
-    import(/* @vite-ignore */ url)
-      .then((mod: Record<string, unknown>) => {
+    loadExtensionBundle(url)
+      .then((mod) => {
         if (cancelled) return;
         const exported = mod[page.component];
         if (typeof exported !== "function") {

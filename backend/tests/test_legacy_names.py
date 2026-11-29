@@ -231,9 +231,6 @@ def test_a_new_file_with_an_old_import_is_a_finding(tmp_path):
         'reverting = data_dir / "lattice.db.reverting"',
         "- lattice_data:/app/data",
         "name: deploy_lattice_data",
-        # Umgebungsvariablen (Rueckfall)
-        'LEGACY_ENV_PREFIX = "LATTICE_"',
-        "export LATTICE_DNS_1=1.1.1.1",
         # Namen auf fremden Rechnern und im Container
         "RUN groupadd --gid 1000 lattice && useradd --uid 1000 --gid lattice lattice",
         "chown -R lattice:lattice /app",
@@ -273,10 +270,35 @@ def test_names_that_stay_are_allowed(line):
         'const url = "/lattice-shim/react.js";',
         'localStorage.getItem("lattice.changelogSeen")',
         'DEFAULT_ENTRY_POINT_GROUPS = ("nodvard_deck.extensions", "lattice.extensions")',
+        'TARGET="${1:-$SOURCE/../lattice-public}"',
+        'WORK="$(mktemp -d "$(dirname "$TARGET")/.lattice-export.XXXXXX")"',
     ],
 )
 def test_a_new_use_of_the_old_name_is_found(line):
     assert kinds(line) == ["name"], line
+
+
+@pytest.mark.parametrize(("line", "rel"), [
+    ('LEGACY_ENV_PREFIX = "LATTICE_"', "backend/src/nodvard_deck/config.py"),
+    ("aus <code>LATTICE_</code> wird", "backend/src/nodvard_deck/rescue.py"),
+    ("export LATTICE_DNS_1=1.1.1.1", "scripts/deploy_pi.sh"),
+    ('- "${NODVARD_DECK_PORT:-${LATTICE_PORT:-8080}}:8080"', "deploy/compose.standalone.yml"),
+    ('monkeypatch.setenv("LATTICE_DATA_DIR", "/x")', "backend/tests/test_x.py"),
+])
+def test_old_variable_names_stay_where_they_are_only_recognised(line, rel):
+    assert kinds(line, rel=rel) == [], line
+
+
+@pytest.mark.parametrize("rel", [
+    "backend/src/nodvard_deck/main.py",
+    "backend/src/nodvard_deck/core/setup_code.py",
+    "extensions/shield/src/nodvard_deck_ext_shield/patching.py",
+    "sdk/python/nodvard_sdk/context.py",
+    "deploy/updater/nodvard_deck_updater/flow.py",
+])
+def test_shipped_code_does_not_read_old_variable_names(rel):
+    assert kinds('zone = os.environ.get("LATTICE_TIMEZONE")', rel=rel) == ["name"]
+    assert kinds('os.environ.get("lattice_env")', rel=rel) == ["name"]
 
 
 def test_the_old_sudo_rule_name_is_only_allowed_where_the_setup_command_replaces_it():

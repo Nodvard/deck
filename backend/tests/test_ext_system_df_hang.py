@@ -54,6 +54,19 @@ def _scripts(system_ext):
 
 
 @pytest.mark.parametrize("name", ["SCRIPT", "LIVE_SCRIPT", "WARN_SCRIPT"])
+def test_scripts_detect_lxc(system_ext, tmp_path, name):
+    env = _fake_df(tmp_path, "exit 0\n")
+    detector = tmp_path / "bin" / "systemd-detect-virt"
+    detector.write_text("#!/bin/sh\n[ \"$1\" = --container ] || exit 1\necho lxc\n", encoding="utf-8")
+    detector.chmod(detector.stat().st_mode | stat.S_IEXEC)
+    out = subprocess.run(
+        ["bash", "-c", _scripts(system_ext)[name]], env=env, capture_output=True, text=True, timeout=25,
+    ).stdout
+    assert "@@virt\nlxc\n" in out
+    assert "@@end" in out
+
+
+@pytest.mark.parametrize("name", ["SCRIPT", "LIVE_SCRIPT", "WARN_SCRIPT"])
 @pytest.mark.parametrize("hang", ["sleep 60\n", "(sleep 60 &) ; sleep 60\n"], ids=["hängt", "Kindprozess"])
 def test_hanging_df_only_empties_the_disk_section(system_ext, tmp_path, name, hang):
     env = _fake_df(tmp_path, hang)

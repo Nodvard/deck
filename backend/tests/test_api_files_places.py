@@ -13,7 +13,7 @@ import time
 import types
 
 import pytest
-from nodvard_sdk import FilePlace
+from nodvard_sdk import FilePlace, FileSourceCaps
 from nodvard_sdk.capabilities import FilePlaceProvider, FileSourceProvider
 
 from nodvard_deck.api.v1 import files as files_api
@@ -133,6 +133,38 @@ async def test_places_of_several_providers_are_collected_in_order_and_deduplicat
         {"label": "Sicherungen", "path": "/srv/backup/dump", "icon": "folder", "hint": None},
     ]
     assert first.asked == second.asked == [host_id]
+
+
+@pytest.mark.asyncio
+async def test_a_source_with_own_paths_does_not_open_the_places_of_its_server(client, db_session):
+    headers = await _owner(client)
+    host_id = await _host(db_session)
+    bots = _ssh_source(host_id)
+    bots.source_id, bots.host_paths, bots.caps = f"gs-bots:{host_id}", False, FileSourceCaps()
+    _provide("gameserver", FileSourceProvider, _Sources(bots))
+    places = _Places([_place("Protokolle", "/var/log")])
+    _provide("system", FilePlaceProvider, places)
+
+    res = await _get(client, headers, host_id)
+    listed = (await client.get("/api/v1/files/sources", headers=headers)).json()
+
+    assert res.status_code == 200 and res.json() == [] and places.asked == []
+    assert [(s["host_id"], s["host_paths"]) for s in listed] == [(host_id, False)]
+
+
+@pytest.mark.asyncio
+async def test_sources_name_whether_their_paths_are_those_of_the_server(client, db_session):
+    headers = await _owner(client)
+    host_id = await _host(db_session)
+    ssh = _ssh_source(host_id)
+    plain = types.SimpleNamespace(source_id="nextcloud", label="Nextcloud", icon="cloud", required_permission="files.read")
+    ssh.caps = plain.caps = FileSourceCaps()
+    _provide("terminal", FileSourceProvider, _Sources(ssh))
+    _provide("nextcloud", FileSourceProvider, _Sources(plain))
+
+    listed = (await client.get("/api/v1/files/sources", headers=headers)).json()
+
+    assert sorted((s["source_id"], s["host_paths"]) for s in listed) == [("nextcloud", False), (f"ssh-sftp:{host_id}", True)]
 
 
 @pytest.mark.asyncio

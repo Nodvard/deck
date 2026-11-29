@@ -94,6 +94,13 @@ describe("AppShell: Token vorab erneuern", () => {
     expect(document.querySelector(".h-screen")).toHaveClass("supports-[height:100dvh]:h-dvh");
   });
 
+  it("zeigt die Suche bis 480 Pixel nur als beschriftetes Symbol", async () => {
+    renderShell("visible");
+    const search = await screen.findByRole("button", { name: "Suchen oder springen" });
+    expect(search).toHaveClass("flex-none");
+    expect(search.querySelector("span")).toHaveClass("hidden", "min-[481px]:block");
+  });
+
   it("Hintergrund-Tab erneuert nicht (das Refresh-Token wird ohne Gnadenfrist rotiert)", async () => {
     const refreshes = renderShell("hidden");
     await screen.findByText("Nico");

@@ -11,13 +11,16 @@ icon        = "shield-alert"
 category    = "security"
 sort_order  = 10
 entrypoint  = "nodvard_deck_ext_shield:Extension"
-requires    = ["docker"]
+requires    = ["docker", "proxmox"]
 frontend    = "frontend/dist/index.js"
 # Hilfsskript für root-Befehle (inline, nicht als eigener Abschnitt; Regeln in nodvard_sdk.RootHelperSpec).
-root_helper = { file = "root-helper/shield-root.sh", version = 26 }
+root_helper = { file = "root-helper/shield-root.sh", version = 31 }
 
 permissions = [
   "net.outbound",
+  # Nodvard KI darf einen Ollama- oder OpenAI-kompatiblen Dienst auf demselben Rechner erreichen (127.0.0.1, ::1).
+  "net.outbound:127.0.0.1",
+  "net.outbound:::1",
   "hosts.read",
   "hosts.execute",
   "notify.send",

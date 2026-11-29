@@ -27,6 +27,7 @@ MAX_MFA_FAILURES = 5
 sich mit immer neuen Token weiter raten."""
 MFA_ENTRY_TTL_SECONDS = 60 * 60
 """So lange wird der Zähler je `mfa_token` aufgehoben, länger als jedes Token lebt."""
+_MFA_KEY = secrets.token_bytes(32)
 
 MAX_MFA_FAILURES_PER_ACCOUNT = 10
 """Falsche 2FA-Codes je Konto im Fenster, egal von welcher IP, danach 429; sonst ließe sich der Code mit vielen
@@ -57,8 +58,8 @@ Bremse für einen Namen zurücksetzen würde."""
 NAME_NETWORKS = 8192
 """So viele (Platz, Netz) merkt sich die Bremse; das am längsten ruhige fällt zuerst heraus und beginnt dann von vorn
 wie jedes neue Netz."""
-_NAME_KEY = secrets.token_bytes(16)
-"""Je Prozess neu, damit niemand gezielt Namen für denselben Platz wählen kann."""
+_PROCESS_KEY = secrets.token_bytes(32)
+"""Je Prozess neu, damit Schlüssel für Namen außerhalb nicht nachrechenbar sind."""
 LOCAL_NETWORKS = tuple(
     ipaddress.ip_network(net)
     for net in (
@@ -257,7 +258,7 @@ def _retry_after_window(dq: deque[float], limit: int, window: float, now: float)
 
 
 def _name_slot(username: str) -> int:
-    digest = hashlib.blake2b(username.encode("utf-8", errors="surrogatepass"), key=_NAME_KEY, digest_size=8).digest()
+    digest = hashlib.blake2b(username.encode("utf-8", errors="surrogatepass"), key=_PROCESS_KEY, digest_size=8).digest()
     return int.from_bytes(digest, "big") % NAME_SLOTS
 
 
@@ -323,7 +324,9 @@ def _sweep(now: float) -> None:
 
 
 def _mfa_key(mfa_token: str) -> str:
-    return hashlib.sha256(mfa_token.encode("utf-8", errors="surrogatepass")).hexdigest()
+    return hashlib.blake2b(
+        mfa_token.encode("utf-8", errors="surrogatepass"), key=_MFA_KEY, digest_size=32,
+    ).hexdigest()
 
 
 def begin(

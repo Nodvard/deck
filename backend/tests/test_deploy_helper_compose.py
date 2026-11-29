@@ -321,7 +321,7 @@ def test_helper_base_image_is_pinned_by_digest():
 
 def test_helper_uses_the_python_of_the_dashboard_image_and_its_site_packages():
     dashboard_from = next(rest for kw, rest in _instructions(DASHBOARD_DOCKERFILE) if kw == "FROM" and "AS runtime" in rest)
-    tag = dashboard_from.split()[0]
+    tag = dashboard_from.split()[0].split("@", 1)[0]
     assert _dockerfile("FROM")[0].split("@")[0] == tag
     version = re.fullmatch(r"python:(\d+\.\d+)-slim", tag)[1]
     for rest in _dockerfile("COPY"):
@@ -368,7 +368,7 @@ def test_helper_license_matches_the_dashboard_image():
 def test_the_dashboard_image_never_knows_the_channel_or_the_helper():
     """Bringt das Dashboard-Image /app/updater mit, gehoerte die Wurzel des Kanals nach dem ersten Einhaengen uid 1000
     (Copy-up), und der Helfer verweigerte den Kanal."""
-    for path in (DASHBOARD_DOCKERFILE, DEPLOY / "entrypoint.sh"):
+    for path in (DASHBOARD_DOCKERFILE, DEPLOY / "entrypoint.sh", DEPLOY / "start.sh"):
         assert "/app/updater" not in path.read_text(encoding="utf-8"), path.name
     # Nur die letzte Stufe wird zum Image. Die Bau-Stufe des Frontends darf die Test-Vektoren des Helfers lesen
     # (tsc prueft updaterTexts.test.ts mit), sie holt sich die letzte Stufe aber nie.

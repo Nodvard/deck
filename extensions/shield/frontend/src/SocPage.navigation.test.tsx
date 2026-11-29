@@ -7,13 +7,13 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { Link, RouterProvider, createBrowserRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { setExtensionBundleLoader } from "../../../../frontend/src/lib/extensionBundle";
 import { ExtensionPage } from "../../../../frontend/src/routes/ExtensionPage";
 
 vi.mock("../../../../frontend/src/lib/catalog", () => ({
   usePages: () => ({ data: [{ ext_id: "shield", path: "/soc", component: "SocPage" }], isLoading: false }),
 }));
-// ExtensionPage lädt das Bundle per import(url); hier wird es durch die echte Seite aus den Quellen ersetzt.
-vi.mock("/api/v1/extensions/shield/frontend/index.js?v=dev", async () => ({ SocPage: (await import("./SocPage")).SocPage }));
+const bundle = async () => ({ SocPage: (await import("./SocPage")).SocPage });
 
 const HOST = { clamav_installed: false, lynis_installed: false, last_scan: null, last_audit: null, scanning: false, auditing: false, host_status: "up", reachable: true };
 const OVERVIEW = {
@@ -48,6 +48,7 @@ function Menu() {
 }
 
 function renderApp() {
+  setExtensionBundleLoader(bundle);
   const router = createBrowserRouter([{ path: "/ext/:extId/*", element: <><Menu /><ExtensionPage /></> }]);
   render(<RouterProvider router={router} />);
 }

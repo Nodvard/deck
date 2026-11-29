@@ -160,11 +160,14 @@ KEPT_NAMES: tuple[Kept, ...] = (
        paths=r"^backend/tests/"),
     # --- Umgebungsvariablen -----------------------------------------------------------------------------------------
     _k("Umgebungsvariablen", r"LATTICE_\w+|\bLATTICE_",
-       "`LATTICE_*` sind die alten Namen der Einstellungen (Rueckfall: `config.py`, deploy_pi.sh, Compose). Neue Namen: "
-       "`NODVARD_DECK_*`; die alten gelten nur noch übergangsweise (spätestens bis 1.0), mit Hinweis im Protokoll "
-       "und auf der Startseite."),
+       "`LATTICE_*` sind die alten Namen der Einstellungen. Die Anwendung liest sie nicht mehr, sie erkennt sie nur "
+       "(`config.py`: Hinweis, bei Datenbezug startet sie nicht; `rescue.py`: Text der Notseite). Im übrigen ausgelieferten "
+       "Code sind sie verboten; in Tests, Compose-Dateien und Deploy-Skripten (Umbenennung der `.env`) bleiben sie.",
+       paths=r"^(?!backend/src/|extensions/[^/]+/src/|sdk/python/nodvard_sdk/|deploy/updater/nodvard_deck_updater/)"
+             r"|^backend/src/nodvard_deck/(?:config|rescue)\.py$"),
     _k("Umgebungsvariablen (klein geschrieben)", r"\blattice_env\b",
-       "Test: Windows liest Umgebungsvariablen ohne Gross-/Kleinschreibung (`lattice_env` muss wie `LATTICE_ENV` wirken)."),
+       "Test: Windows liest Umgebungsvariablen ohne Gross-/Kleinschreibung (`lattice_env` wird wie `LATTICE_ENV` erkannt).",
+       paths=r"^backend/tests/"),
     # --- Namen auf anderen Rechnern und im Container ----------------------------------------------------------------
     _k("Container-Benutzer und alter Schluesselkommentar und Proxmox-Namen", r"lattice:lattice\b|lattice@|!lattice\b|lattice-\{",
        "Der Linux-Benutzer `lattice` (UID 1000) im Container bleibt. Auf den verwalteten Servern heissen aeltere Zugaenge weiter "
@@ -187,7 +190,7 @@ KEPT_NAMES: tuple[Kept, ...] = (
     _k("Systemd-Einheit des alten Dienstes", r"lattice(?:-backend)?\.service\b",
        "Die alte Dienst-Einheit `lattice.service` bleibt in der Sperrliste der system-Extension (das Dashboard darf sich nicht "
        "selbst anhalten, auch nicht unter dem alten Namen)."),
-    _k("Namen auf verwalteten Servern", r"lattice-(?:rollback|image-updates|upgrade-|backup\w*|sudo|pi-load\w*|pi-loadtest\w*|tools|test-|ext-bundle-check-)\w*|lattice_ed25519\w*|\.lattice-export|lattice-public|lattice-name|lattice-hub|lattice-previous|lattice-eintr\w*|\ba-lattice\b|\bmylattice\b|x-lattice-file-entry",
+    _k("Namen auf verwalteten Servern", r"lattice-(?:rollback|image-updates|upgrade-|backup\w*|sudo|pi-load\w*|pi-loadtest\w*|tools|test-|ext-bundle-check-)\w*|lattice_ed25519\w*|lattice-name|lattice-hub|lattice-previous|lattice-eintr\w*|\ba-lattice\b|\bmylattice\b|x-lattice-file-entry",
        "Namen auf fremden Hosts (Rollback-Tags, Zustandsordner der Image-Updates, systemd-Einheiten `lattice-upgrade-*`) und "
        "Skript-Ordner/-Dateien; Fortsetzung und Rollback haengen daran."),
     _k("Deploy-Namen", r"(?:deploy-)?lattice-(?:1|deploy-test)\b|lattice-deploy-test\b|lattice\.tar\b|\blattice:(?:latest|previous|pi-[\w-]+|dev|1(?:\.2)?|\*)",

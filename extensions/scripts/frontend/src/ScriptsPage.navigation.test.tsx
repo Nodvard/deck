@@ -11,8 +11,7 @@ import { renderInShell } from "../../../_shared/frontend/src/testShell";
 vi.mock("../../../../frontend/src/lib/catalog", () => ({
   usePages: () => ({ data: [{ ext_id: "scripts", path: "/scripts", component: "ScriptsPage" }], isLoading: false }),
 }));
-// ExtensionPage lädt das Bundle per import(url); hier wird es durch die echte Seite aus den Quellen ersetzt.
-vi.mock("/api/v1/extensions/scripts/frontend/index.js?v=dev", async () => ({ ScriptsPage: (await import("./ScriptsPage")).ScriptsPage }));
+const bundle = async () => ({ ScriptsPage: (await import("./ScriptsPage")).ScriptsPage });
 
 const SCRIPT = { description: "", content: "uptime\n", params_schema: {}, schedule: null, enabled: true };
 const SCRIPTS = [
@@ -62,7 +61,7 @@ afterEach(async () => {
 
 describe("Skripte in der echten Kern-Shell", () => {
   it("Link, Filter entfernen, derselbe Link erneut: der Filter ist wieder da", async () => {
-    renderInShell(LINKS);
+    renderInShell(LINKS, bundle);
     await unfiltered();
 
     click("Skripte Raspberry Pi");
@@ -79,7 +78,7 @@ describe("Skripte in der echten Kern-Shell", () => {
   });
 
   it("Zurück und Vor folgen", async () => {
-    renderInShell(LINKS);
+    renderInShell(LINKS, bundle);
     await unfiltered();
     click("Skripte Raspberry Pi");
     await filtered();

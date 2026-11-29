@@ -250,6 +250,9 @@
     "405": [
      "application/json"
     ],
+    "409": [
+     "application/json"
+    ],
     "413": [
      "application/json"
     ],
@@ -912,6 +915,9 @@
      "application/json"
     ],
     "405": [
+     "application/json"
+    ],
+    "409": [
      "application/json"
     ],
     "413": [
@@ -3933,6 +3939,52 @@
     }
    }
   },
+  "GET /api/v1/ext/docker/hosts/{host_id}/events": {
+   "params": {
+    "path:host_id": {
+     "required": true,
+     "type": "string"
+    },
+    "query:hours": {
+     "type": "integer"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "502": [
+     "application/json"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
   "GET /api/v1/ext/docker/hosts/{host_id}/images": {
    "params": {
     "path:host_id": {
@@ -5545,6 +5597,133 @@
     }
    }
   },
+  "GET /api/v1/ext/gameserver/bots": {
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
+  "GET /api/v1/ext/gameserver/bots/hosts/{host_id}/{bot_id}/logs": {
+   "params": {
+    "path:bot_id": {
+     "required": true,
+     "type": "string"
+    },
+    "path:host_id": {
+     "required": true,
+     "type": "string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/x-ndjson"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "409": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "502": [
+     "application/json"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "string"
+    }
+   }
+  },
+  "GET /api/v1/ext/gameserver/bots/{bot_id}/deletion": {
+   "params": {
+    "path:bot_id": {
+     "required": true,
+     "type": "string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
   "GET /api/v1/ext/gameserver/profiles": {
    "response_content_types": {
     "200": [
@@ -5703,6 +5882,37 @@
    }
   },
   "GET /api/v1/ext/gameserver/widgets/servers": {
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
+  "GET /api/v1/ext/hello-world/examples": {
    "response_content_types": {
     "200": [
      "application/json"
@@ -7443,6 +7653,68 @@
     }
    }
   },
+  "GET /api/v1/ext/nexus-soc/defender/guests": {
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
+  "GET /api/v1/ext/nexus-soc/defender/guests/runs": {
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
   "GET /api/v1/ext/nexus-soc/defender/hosts/{host_id}/fail2ban": {
    "params": {
     "path:host_id": {
@@ -8030,6 +8302,32 @@
          "certificates_checked_at": {
           "type": "null|number"
          },
+         "events": {
+          "items": {
+           "fields": {
+            "acknowledged": {
+             "type": "boolean"
+            },
+            "created_at": {
+             "type": "number"
+            },
+            "id": {
+             "type": "string"
+            },
+            "kind": {
+             "type": "string"
+            },
+            "severity": {
+             "type": "string"
+            },
+            "title": {
+             "type": "string"
+            }
+           },
+           "type": "object"
+          },
+          "type": "array|null"
+         },
          "expiring_certificates": {
           "items": {
            "fields": {
@@ -8149,6 +8447,20 @@
           },
           "type": "null|object"
          },
+         "ssh": {
+          "fields": {
+           "checked_at": {
+            "type": "number"
+           },
+           "error": {
+            "type": "null|string"
+           },
+           "findings": {
+            "type": "array|null"
+           }
+          },
+          "type": "null|object"
+         },
          "updates": {
           "fields": {
            "checked_at": {
@@ -8159,6 +8471,9 @@
            },
            "open": {
             "type": "integer"
+           },
+           "reboot_required": {
+            "type": "boolean|null"
            },
            "security": {
             "type": "integer|null"
@@ -10236,6 +10551,52 @@
     }
    }
   },
+  "GET /api/v1/ext/service-matrix/hosts/{host_id}/events": {
+   "params": {
+    "path:host_id": {
+     "required": true,
+     "type": "string"
+    },
+    "query:hours": {
+     "type": "integer"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "502": [
+     "application/json"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
   "GET /api/v1/ext/service-matrix/hosts/{host_id}/images": {
    "params": {
     "path:host_id": {
@@ -11764,6 +12125,68 @@
     }
    }
   },
+  "GET /api/v1/ext/shield/defender/guests": {
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
+  "GET /api/v1/ext/shield/defender/guests/runs": {
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
   "GET /api/v1/ext/shield/defender/hosts/{host_id}/fail2ban": {
    "params": {
     "path:host_id": {
@@ -12351,6 +12774,32 @@
          "certificates_checked_at": {
           "type": "null|number"
          },
+         "events": {
+          "items": {
+           "fields": {
+            "acknowledged": {
+             "type": "boolean"
+            },
+            "created_at": {
+             "type": "number"
+            },
+            "id": {
+             "type": "string"
+            },
+            "kind": {
+             "type": "string"
+            },
+            "severity": {
+             "type": "string"
+            },
+            "title": {
+             "type": "string"
+            }
+           },
+           "type": "object"
+          },
+          "type": "array|null"
+         },
          "expiring_certificates": {
           "items": {
            "fields": {
@@ -12470,6 +12919,20 @@
           },
           "type": "null|object"
          },
+         "ssh": {
+          "fields": {
+           "checked_at": {
+            "type": "number"
+           },
+           "error": {
+            "type": "null|string"
+           },
+           "findings": {
+            "type": "array|null"
+           }
+          },
+          "type": "null|object"
+         },
          "updates": {
           "fields": {
            "checked_at": {
@@ -12480,6 +12943,9 @@
            },
            "open": {
             "type": "integer"
+           },
+           "reboot_required": {
+            "type": "boolean|null"
            },
            "security": {
             "type": "integer|null"
@@ -13828,6 +14294,9 @@
            "maintenance": {
             "type": "integer"
            },
+           "paused": {
+            "type": "integer"
+           },
            "pending": {
             "type": "integer"
            },
@@ -13854,6 +14323,9 @@
          "type": "integer"
         },
         "maintenance": {
+         "type": "integer"
+        },
+        "paused": {
          "type": "integer"
         },
         "pending": {
@@ -14093,6 +14565,9 @@
         },
         "type": "array"
        },
+       "unavailable": {
+        "type": "boolean"
+       },
        "version": {
         "type": "string"
        }
@@ -14240,6 +14715,9 @@
         "type": "object"
        },
        "type": "array"
+      },
+      "unavailable": {
+       "type": "boolean"
       },
       "version": {
        "type": "string"
@@ -14594,6 +15072,9 @@
        },
        "host_id": {
         "type": "null|string"
+       },
+       "host_paths": {
+        "type": "boolean"
        },
        "icon": {
         "type": "string"
@@ -16396,6 +16877,12 @@
   },
   "GET /api/v1/notifications": {
    "params": {
+    "query:before_id": {
+     "type": "null|string"
+    },
+    "query:before_ts": {
+     "type": "null|string"
+    },
     "query:limit": {
      "type": "integer"
     },
@@ -23739,6 +24226,336 @@
     }
    }
   },
+  "POST /api/v1/ext/gameserver/bots": {
+   "body": {
+    "content_type": "application/json",
+    "required": true,
+    "schema": {
+     "additional_properties": false,
+     "fields": {
+      "autostart": {
+       "type": "boolean"
+      },
+      "cpus": {
+       "type": "number"
+      },
+      "host_id": {
+       "required": true,
+       "type": "string"
+      },
+      "memory_mb": {
+       "type": "integer"
+      },
+      "name": {
+       "required": true,
+       "type": "string"
+      },
+      "template": {
+       "required": true,
+       "type": "string"
+      }
+     },
+     "type": "object"
+    }
+   },
+   "response_content_types": {
+    "202": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "409": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "202": {
+     "type": "object"
+    }
+   }
+  },
+  "POST /api/v1/ext/gameserver/bots/hosts/{host_id}/check": {
+   "params": {
+    "path:host_id": {
+     "required": true,
+     "type": "string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
+  "POST /api/v1/ext/gameserver/bots/hosts/{host_id}/import": {
+   "body": {
+    "content_type": "application/json",
+    "required": true,
+    "schema": {
+     "additional_properties": false,
+     "fields": {
+      "names": {
+       "items": {
+        "type": "string"
+       },
+       "required": true,
+       "type": "array"
+      }
+     },
+     "type": "object"
+    }
+   },
+   "params": {
+    "path:host_id": {
+     "required": true,
+     "type": "string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "409": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
+  "POST /api/v1/ext/gameserver/bots/hosts/{host_id}/search": {
+   "params": {
+    "path:host_id": {
+     "required": true,
+     "type": "string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
+  "POST /api/v1/ext/gameserver/bots/{bot_id}/delete": {
+   "body": {
+    "content_type": "application/json",
+    "required": true,
+    "schema": {
+     "additional_properties": false,
+     "fields": {
+      "remove_data": {
+       "required": true,
+       "type": "boolean"
+      }
+     },
+     "type": "object"
+    }
+   },
+   "params": {
+    "path:bot_id": {
+     "required": true,
+     "type": "string"
+    }
+   },
+   "response_content_types": {
+    "202": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "202": {
+     "type": "object"
+    }
+   }
+  },
+  "POST /api/v1/ext/gameserver/bots/{bot_id}/{action}": {
+   "params": {
+    "path:action": {
+     "enum": [
+      "apply",
+      "restart",
+      "start",
+      "stop"
+     ],
+     "required": true,
+     "type": "string"
+    },
+    "path:bot_id": {
+     "required": true,
+     "type": "string"
+    }
+   },
+   "response_content_types": {
+    "202": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "202": {
+     "type": "object"
+    }
+   }
+  },
   "POST /api/v1/ext/gameserver/servers/{host_id}/backup": {
    "params": {
     "path:host_id": {
@@ -25659,6 +26476,161 @@
      "application/json"
     ],
     "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
+  "POST /api/v1/ext/nexus-soc/defender/guests/runs/{run_id}/discard": {
+   "params": {
+    "path:run_id": {
+     "required": true,
+     "type": "string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "409": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
+  "POST /api/v1/ext/nexus-soc/defender/guests/runs/{run_id}/rollback": {
+   "params": {
+    "path:run_id": {
+     "required": true,
+     "type": "string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "409": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
+  "POST /api/v1/ext/nexus-soc/defender/guests/{host_id}/upgrade": {
+   "body": {
+    "content_type": "application/json",
+    "required": true,
+    "schema": {
+     "additional_properties": false,
+     "fields": {
+      "mode": {
+       "enum": [
+        "all",
+        "security"
+       ],
+       "type": "string"
+      }
+     },
+     "type": "object"
+    }
+   },
+   "params": {
+    "path:host_id": {
+     "required": true,
+     "type": "string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "409": [
      "application/json"
     ],
     "413": [
@@ -29799,6 +30771,161 @@
     }
    }
   },
+  "POST /api/v1/ext/shield/defender/guests/runs/{run_id}/discard": {
+   "params": {
+    "path:run_id": {
+     "required": true,
+     "type": "string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "409": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
+  "POST /api/v1/ext/shield/defender/guests/runs/{run_id}/rollback": {
+   "params": {
+    "path:run_id": {
+     "required": true,
+     "type": "string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "409": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
+  "POST /api/v1/ext/shield/defender/guests/{host_id}/upgrade": {
+   "body": {
+    "content_type": "application/json",
+    "required": true,
+    "schema": {
+     "additional_properties": false,
+     "fields": {
+      "mode": {
+       "enum": [
+        "all",
+        "security"
+       ],
+       "type": "string"
+      }
+     },
+     "type": "object"
+    }
+   },
+   "params": {
+    "path:host_id": {
+     "required": true,
+     "type": "string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "409": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
   "POST /api/v1/ext/shield/defender/hosts/{host_id}/ban": {
    "body": {
     "content_type": "application/json",
@@ -30874,6 +32001,9 @@
        },
        "type": "array"
       },
+      "unavailable": {
+       "type": "boolean"
+      },
       "version": {
        "type": "string"
       }
@@ -31019,6 +32149,9 @@
         "type": "object"
        },
        "type": "array"
+      },
+      "unavailable": {
+       "type": "boolean"
       },
       "version": {
        "type": "string"
@@ -34475,6 +35608,9 @@
     "422": [
      "application/json"
     ],
+    "429": [
+     "application/json"
+    ],
     "500": [
      "application/json",
      "text/plain"
@@ -35576,6 +36712,71 @@
     ],
     "503": [
      "application/json"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
+  "PUT /api/v1/ext/gameserver/bots/{bot_id}/config": {
+   "body": {
+    "content_type": "application/json",
+    "required": true,
+    "schema": {
+     "additional_properties": false,
+     "fields": {
+      "autostart": {
+       "required": true,
+       "type": "boolean"
+      },
+      "cpus": {
+       "required": true,
+       "type": "number"
+      },
+      "memory_mb": {
+       "required": true,
+       "type": "integer"
+      }
+     },
+     "type": "object"
+    }
+   },
+   "params": {
+    "path:bot_id": {
+     "required": true,
+     "type": "string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
     ],
     "507": [
      "application/json"

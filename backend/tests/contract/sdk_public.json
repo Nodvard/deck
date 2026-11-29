@@ -468,6 +468,75 @@
     "w": false
    }
   },
+  "nodvard_sdk.GuestInfo": {
+   "art": "klasse",
+   "params": {
+    "agent": false,
+    "kind": true,
+    "locked": false,
+    "node": true,
+    "power": true,
+    "vmid": true
+   }
+  },
+  "nodvard_sdk.GuestOps": {
+   "art": "klasse",
+   "methoden": {
+    "busy": {
+     "host": true
+    },
+    "delete_snapshot": {
+     "host": true,
+     "name": true
+    },
+    "guest_info": {
+     "host": true
+    },
+    "power": {
+     "action": true,
+     "host": true,
+     "timeout_s": true
+    },
+    "rollback_and_restore": {
+     "host": true,
+     "name": true,
+     "restore_power": true
+    },
+    "snapshot_and_wait": {
+     "host": true,
+     "name": true,
+     "timeout_s": true
+    },
+    "snapshots": {
+     "host": true
+    },
+    "storage_free": {
+     "host": true
+    }
+   }
+  },
+  "nodvard_sdk.GuestReadError": {
+   "art": "klasse",
+   "params": {
+    "error": true
+   }
+  },
+  "nodvard_sdk.GuestResult": {
+   "art": "klasse",
+   "params": {
+    "error": false,
+    "output": false,
+    "rolled_back": false,
+    "success": true
+   }
+  },
+  "nodvard_sdk.GuestSnapshot": {
+   "art": "klasse",
+   "params": {
+    "name": true,
+    "time": false
+   }
+  },
   "nodvard_sdk.HealthReport": {
    "art": "klasse",
    "params": {
@@ -844,6 +913,15 @@
     "tile_tone": false
    }
   },
+  "nodvard_sdk.StorageFree": {
+   "art": "klasse",
+   "params": {
+    "free_bytes": true,
+    "free_percent": true,
+    "storage": true,
+    "total_bytes": true
+   }
+  },
   "nodvard_sdk.TableView": {
    "art": "klasse",
    "params": {
@@ -851,6 +929,14 @@
     "empty_text": false,
     "kind": false,
     "row_actions": false
+   }
+  },
+  "nodvard_sdk.TargetAddressBlocked": {
+   "art": "klasse",
+   "params": {
+    "address": true,
+    "ext_id": true,
+    "message": true
    }
   },
   "nodvard_sdk.TerminalSession": {
@@ -1159,6 +1245,42 @@
     "file_sources": {}
    }
   },
+  "nodvard_sdk.capabilities.GuestOps": {
+   "art": "klasse",
+   "methoden": {
+    "busy": {
+     "host": true
+    },
+    "delete_snapshot": {
+     "host": true,
+     "name": true
+    },
+    "guest_info": {
+     "host": true
+    },
+    "power": {
+     "action": true,
+     "host": true,
+     "timeout_s": true
+    },
+    "rollback_and_restore": {
+     "host": true,
+     "name": true,
+     "restore_power": true
+    },
+    "snapshot_and_wait": {
+     "host": true,
+     "name": true,
+     "timeout_s": true
+    },
+    "snapshots": {
+     "host": true
+    },
+    "storage_free": {
+     "host": true
+    }
+   }
+  },
   "nodvard_sdk.capabilities.HostProvider": {
    "art": "klasse",
    "methoden": {
@@ -1281,6 +1403,9 @@
   "nodvard_sdk.context.ApiHandle": {
    "art": "klasse",
    "methoden": {
+    "access_watch": {
+     "permission": true
+    },
     "include_router": {
      "permission": false,
      "prefix": false,
@@ -1690,6 +1815,14 @@
   "nodvard_sdk.errors.SecretUnavailable": {
    "art": "klasse"
   },
+  "nodvard_sdk.errors.TargetAddressBlocked": {
+   "art": "klasse",
+   "params": {
+    "address": true,
+    "ext_id": true,
+    "message": true
+   }
+  },
   "nodvard_sdk.errors.error_message": {
    "art": "funktion",
    "params": {
@@ -1970,6 +2103,39 @@
     "write": false
    }
   },
+  "nodvard_sdk.types.GuestInfo": {
+   "art": "klasse",
+   "params": {
+    "agent": false,
+    "kind": true,
+    "locked": false,
+    "node": true,
+    "power": true,
+    "vmid": true
+   }
+  },
+  "nodvard_sdk.types.GuestReadError": {
+   "art": "klasse",
+   "params": {
+    "error": true
+   }
+  },
+  "nodvard_sdk.types.GuestResult": {
+   "art": "klasse",
+   "params": {
+    "error": false,
+    "output": false,
+    "rolled_back": false,
+    "success": true
+   }
+  },
+  "nodvard_sdk.types.GuestSnapshot": {
+   "art": "klasse",
+   "params": {
+    "name": true,
+    "time": false
+   }
+  },
   "nodvard_sdk.types.HealthReport": {
    "art": "klasse",
    "params": {
@@ -2053,6 +2219,15 @@
     "message": false,
     "total_bytes": false,
     "used_bytes": false
+   }
+  },
+  "nodvard_sdk.types.StorageFree": {
+   "art": "klasse",
+   "params": {
+    "free_bytes": true,
+    "free_percent": true,
+    "storage": true,
+    "total_bytes": true
    }
   },
   "nodvard_sdk.types.T": {

@@ -10,7 +10,7 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 import httpx
-from nodvard_sdk.errors import NodvardError
+from nodvard_sdk.errors import NodvardError, PermissionDenied, TargetAddressBlocked
 
 SERVICE = "Vaultwarden"
 TIMEOUT_S = 10.0
@@ -63,6 +63,12 @@ class VaultwardenClient:
                 "GET", self._url + path, insecure_tls=self._insecure_tls, timeout=TIMEOUT_S,
                 headers={"Accept": "application/json"},
             )
+        except PermissionDenied as exc:
+            if isinstance(exc, TargetAddressBlocked):
+                # Gesperrte Zieladresse: Der Satz des Kerns nennt den Rat und höchstens den Rechnernamen.
+                problem = f"{SERVICE}: {exc}"
+            else:
+                problem = f"{SERVICE}: Verbindung vom Dashboard nicht erlaubt."
         except NodvardError:
             problem = f"{SERVICE}: Verbindung vom Dashboard nicht erlaubt."
         except httpx.TimeoutException:

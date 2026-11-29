@@ -17,6 +17,7 @@ export interface ExtensionInfo {
    * sie weiter; fehlt bei einem älteren Backend und ohne Umbenennung. */
   legacy_ids?: string[];
   state: string;
+  unavailable?: boolean;
   has_settings?: boolean;
   needs_setup?: boolean;
   setup_reasons?: string[];
@@ -119,7 +120,7 @@ export function buildFirstSteps({ can, hosts, extensions, placedWidgets, catalog
   }
 
   if (can("extensions.manage") && extensions && extensions.length > 0) {
-    const enabled = extensions.filter((e) => e.state === "enabled");
+    const enabled = extensions.filter((e) => e.state === "enabled" && !e.unavailable);
     const needing = enabled.filter((e) => e.needs_setup && e.id !== PUSH_EXTENSION_ID);
     const first = needing[0];
     steps.push({
@@ -135,9 +136,9 @@ export function buildFirstSteps({ can, hosts, extensions, placedWidgets, catalog
     const push = extensions.find((e) => e.id === PUSH_EXTENSION_ID);
     if (push) {
       steps.push({
-        id: "push", title: "Push-Nachrichten aufs Handy", done: push.state === "enabled" && !push.needs_setup,
-        to: push.state === "enabled" && push.has_settings ? `/settings/extensions/${push.id}` : "/settings/extensions",
-        action: push.state === "enabled" ? "Jetzt einrichten" : "Einschalten",
+        id: "push", title: "Push-Nachrichten aufs Handy", done: push.state === "enabled" && !push.unavailable && !push.needs_setup,
+        to: push.state === "enabled" && !push.unavailable && push.has_settings ? `/settings/extensions/${push.id}` : "/settings/extensions",
+        action: push.unavailable ? "Module ansehen" : push.state === "enabled" ? "Jetzt einrichten" : "Einschalten",
         text: "So meldet sich Nodvard Deck bei dir, wenn etwas nicht stimmt, auch wenn du die Seite nicht offen hast.",
       });
     }

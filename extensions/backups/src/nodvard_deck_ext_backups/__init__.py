@@ -662,7 +662,7 @@ class Extension(NodvardExtension):
                 row["tone"] = _LAST_STATUS_TONE.get(row.get("last_status"), "neutral")
                 # Beide Knöpfe starten dasselbe Backup, heißen aber je nach Lage anders: „Erneut versuchen“ gibt
                 # es nur nach einem Fehlschlag. Ohne `job_ref` und während eines Laufs gibt es keinen.
-                has_job = bool(row.get("job_ref"))
+                has_job = bool(row.get("job_ref")) and not row.get("read_only")
                 row["can_retry"] = has_job and row.get("last_status") == "failed"
                 row["can_backup_now"] = has_job and row.get("last_status") in ("ok", "unknown")
             return {"data": rows, "meta": {}}

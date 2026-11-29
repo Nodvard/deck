@@ -86,6 +86,20 @@ describe("Cockpit ohne Proxmox", () => {
     expect(screen.getByTestId("attention").textContent).not.toMatch(/Proxmox|Backup/);
   });
 
+  it("Server-Kennzahl unterscheidet nie geprüfte Server von unbekannten Zuständen", async () => {
+    const hosts = respond("/api/v1/hosts", "GET") as { id: string }[];
+    vi.stubGlobal("fetch", mockFetch({
+      "/hosts": hosts.map((host) => {
+        if (host.id === "m-deb") return { ...host, last_seen_at: "2026-09-01T10:00:00Z" };
+        if (host.id === "m-nas") return { ...host, provider_ext_id: "provider" };
+        return host;
+      }),
+    }));
+    renderCockpit();
+    await waitFor(() => expect(screen.getByTestId("cockpit-status")).toHaveTextContent("Keine Störung bekannt"));
+    expect(screen.getByTestId("stat-Server").lastElementChild).toHaveTextContent(/^1 online · 1 noch nicht geprüft, 2 unbekannt$/);
+  });
+
   it("ein Server ist wirklich nicht erreichbar: das ist ein Problem, kein „noch nicht geprüft“", async () => {
     const hosts = respond("/api/v1/hosts", "GET") as { id: string; status: string }[];
     vi.stubGlobal("fetch", mockFetch({ "/hosts": hosts.map((h) => (h.id === "m-nas" ? { ...h, status: "down" } : h)) }));

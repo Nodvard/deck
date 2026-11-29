@@ -878,15 +878,16 @@ describe("Einstellungen", () => {
     expect(calls.some((c) => c.path === "/extensions/shield/disable")).toBe(true);
   });
 
-  it("Erweiterungen: defekte, inkompatible und entfernte Module heißen nicht „Aus“", async () => {
-    const row = (id: string, state: string, last_error: string | null = null) => ({
-      id, version: "1.0.0", state, source: "bundled", name: id, description: null, icon: null, granted_permissions: [], last_error,
+  it("Erweiterungen: defekte, inkompatible und nicht mehr vorhandene Module heißen nicht „Aus“", async () => {
+    const row = (id: string, state: string, last_error: string | null = null, unavailable = false) => ({
+      id, version: "1.0.0", state, source: "bundled", name: id, description: null, icon: null, granted_permissions: [], last_error, unavailable,
     });
     mockApi({
       "GET /extensions": () => [
         row("kaputt", "error", "on_start() fehlgeschlagen: boom"),
         row("alt", "incompatible", "api_version '0.1' inkompatibel"),
         row("weg", "uninstalling"),
+        row("nicht-mehr-da", "enabled", null, true),
         row("aus", "disabled"),
         row("an", "enabled"),
       ],
@@ -898,8 +899,37 @@ describe("Einstellungen", () => {
     expect((await badge("alt")).getByText("Nicht kompatibel")).toBeInTheDocument();
     expect((await badge("weg")).getByText("Wird entfernt")).toBeInTheDocument();
     expect((await badge("weg")).getByRole("switch")).toBeDisabled();
+    expect((await badge("nicht-mehr-da")).getByText("Nicht mehr vorhanden")).toBeInTheDocument();
+    expect((await badge("nicht-mehr-da")).getByRole("button", { name: "nicht-mehr-da ausschalten" })).toBeEnabled();
+    expect((await badge("nicht-mehr-da")).queryByRole("switch")).toBeNull();
+    expect((await badge("nicht-mehr-da")).queryByText("Fehler")).toBeNull();
     expect((await badge("aus")).getByText("Aus")).toBeInTheDocument();
     expect((await badge("an")).getByText("Aktiv")).toBeInTheDocument();
+  });
+
+  it("Erweiterungen: nicht mehr vorhandene Module lassen sich nach Bestätigung ausschalten", async () => {
+    let visible = true;
+    const calls = mockApi({
+      "GET /extensions": () => visible ? [{
+        id: "fehlt", version: "1.0.0", state: "enabled", unavailable: true, source: "bundled", name: "Fehlendes Modul",
+        description: null, icon: null, granted_permissions: [], last_error: null,
+      }] : [],
+      "GET /hosts": () => [],
+      "POST /extensions/fehlt/disable": () => { visible = false; return { id: "fehlt", state: "disabled" }; },
+    });
+    render(<><ExtensionsSettings /><GlobalDialogs /></>, { wrapper: QueryWrapper });
+    const row = within(await screen.findByTestId("ext-fehlt"));
+    expect(row.queryByRole("switch")).toBeNull();
+    expect(row.queryByRole("button", { name: /neu starten/i })).toBeNull();
+    fireEvent.click(row.getByRole("button", { name: "Fehlendes Modul ausschalten" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(calls.filter((c) => c.method === "POST")).toEqual([]);
+    fireEvent.click(dialog.getByRole("button", { name: "Ausschalten" }));
+    await screen.findByText("„Fehlendes Modul“ ausgeschaltet.");
+    expect(calls.filter((c) => c.method === "POST")).toEqual([
+      { method: "POST", path: "/extensions/fehlt/disable", body: undefined },
+    ]);
+    await waitFor(() => expect(screen.queryByTestId("ext-fehlt")).toBeNull());
   });
 
   it("Erweiterungen: eine Erweiterung im Fehlerstatus lässt sich ausschalten (eigener Knopf ruft disable auf)", async () => {
@@ -940,7 +970,7 @@ describe("Einstellungen", () => {
     expect(await within(screen.getByTestId("ext-shield")).findByRole("switch", { name: "Nodvard Shield ausschalten" })).toBeInTheDocument();
   });
 
-  it("Erweiterungen: der Knopf „Ausschalten“ erscheint nur im Fehlerstatus", async () => {
+  it("Erweiterungen: aktive und ausgeschaltete Module haben Schalter, defekte einen Ausschaltknopf", async () => {
     const row = (id: string, state: string) => ({
       id, version: "1.0.0", state, source: "bundled", name: id, description: null, icon: null, granted_permissions: [], last_error: null,
     });
@@ -1282,6 +1312,16 @@ describe("Erweiterung konfigurieren", () => {
     renderConfig();
     expect(await screen.findByText("Fehler")).toBeInTheDocument();
     expect(screen.queryByText("Aus")).toBeNull();
+  });
+
+  it("zeigt ein fehlendes eingeschaltetes Modul auch beim Konfigurieren neutral an", async () => {
+    mockApi({
+      "GET /extensions/proxmox": () => ({ id: "proxmox", name: "Proxmox VE", description: null, icon: "server", state: "enabled", unavailable: true, version: "0.1.0" }),
+      "GET /extensions/proxmox/settings": () => ({ schema: null, values: {}, secrets: [] }),
+    });
+    renderConfig();
+    expect(await screen.findByText("Nicht mehr vorhanden")).toBeInTheDocument();
+    expect(screen.queryByText("Aktiv")).toBeNull();
   });
 });
 

@@ -15,8 +15,8 @@ _ESCAPES = {"n": "\n", "\\": "\\", '"': '"'}
 # Je Monitor vier Reihen mit denselben Labels, z. B. `monitor_status{monitor_name="Router",monitor_type="ping"} 1`.
 WANTED = frozenset({"monitor_status", "monitor_response_time", "monitor_cert_days_remaining", "monitor_cert_is_valid"})
 
-# monitor_status: 1 oben, 0 ausgefallen, 2 ausstehend, 3 Wartung.
-STATUS_NAMES = {1: "up", 0: "down", 2: "pending", 3: "maintenance"}
+# monitor_status: 1 oben, 0 ausgefallen, 2 ausstehend, 3 Wartung, -1 pausiert.
+STATUS_NAMES = {1: "up", 0: "down", 2: "pending", 3: "maintenance", -1: "paused"}
 
 
 @dataclass
