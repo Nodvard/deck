@@ -41,7 +41,7 @@ cleanup() {
 trap cleanup EXIT
 
 [[ $EUID -eq 0 ]] || fail "Dieses Skript muss als root auf dem Proxmox-Knoten laufen."
-for command in pct pvesm pveam pvesh curl awk grep; do command -v "$command" >/dev/null || fail "$command fehlt. Läuft das Skript auf einem Proxmox-Knoten?"; done
+for command in pct pvesm pveam pvesh curl awk grep dpkg; do command -v "$command" >/dev/null || fail "$command fehlt. Läuft das Skript auf einem Proxmox-Knoten?"; done
 [[ -r /etc/pve/.version ]] || fail "Kein Proxmox-VE-Knoten erkannt."
 [[ "$DRY_RUN" == 0 || "$DRY_RUN" == 1 ]] || fail "DECK_DRY_RUN muss 0 oder 1 sein."
 curl -fsS --max-time 10 https://github.com/ >/dev/null || fail "Der Proxmox-Knoten hat keinen Zugriff auf das Internet."
@@ -69,8 +69,9 @@ storage_exists "$DECK_STORAGE" rootdir || fail "Der Containerspeicher '$DECK_STO
 pct status "$DECK_CTID" >/dev/null 2>&1 && fail "Die CT-ID $DECK_CTID ist bereits belegt."
 
 run pveam update
-template="$(pveam available --section system | awk '$2 ~ /^debian-13-standard_/ {print $2}' | sort -V | tail -1)"
-[[ -n "$template" ]] || fail "Keine Debian-13-Standardvorlage gefunden."
+arch="$(dpkg --print-architecture)"
+template="$(pveam available --section system | awk -v arch="$arch" '$2 ~ /^debian-13-standard_/ && $2 ~ ("_" arch "[.]tar[.]") {print $2}' | sort -V | tail -1)"
+[[ -n "$template" ]] || fail "Keine Debian-13-Standardvorlage für $arch gefunden."
 volume="$DECK_TEMPLATE_STORAGE:vztmpl/$template"
 if ! pveam list "$DECK_TEMPLATE_STORAGE" | awk 'NR > 1 {print $1}' | grep -Fqx -- "$volume"; then run pveam download "$DECK_TEMPLATE_STORAGE" "$template"; fi
 
@@ -87,7 +88,7 @@ release_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "$REPO/releases/lat
 version="${release_url##*/tag/v}"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Die aktuelle veröffentlichte Version konnte nicht bestimmt werden."
 compose_url="$RAW/v$version/deploy/compose.standalone.yml"
-install_cmd="set -euo pipefail; export DEBIAN_FRONTEND=noninteractive; apt-get update; apt-get install -y ca-certificates curl docker.io docker-compose; install -d -m 0755 /opt/nodvard-deck; curl -fsSL -o /opt/nodvard-deck/compose.yml '$compose_url'; grep -Fqx '    image: ghcr.io/nodvard/deck:latest' /opt/nodvard-deck/compose.yml; sed -i 's|ghcr.io/nodvard/deck:latest|ghcr.io/nodvard/deck:$version|' /opt/nodvard-deck/compose.yml; cd /opt/nodvard-deck; docker compose up -d"
+install_cmd="set -euo pipefail; export DEBIAN_FRONTEND=noninteractive TMPDIR=/tmp LC_ALL=C.UTF-8 LANG=C.UTF-8; apt-get update; apt-get install -y ca-certificates curl docker.io docker-compose; install -d -m 0755 /opt/nodvard-deck; curl -fsSL -o /opt/nodvard-deck/compose.yml '$compose_url'; grep -Fqx '    image: ghcr.io/nodvard/deck:latest' /opt/nodvard-deck/compose.yml; sed -i 's|ghcr.io/nodvard/deck:latest|ghcr.io/nodvard/deck:$version|' /opt/nodvard-deck/compose.yml; cd /opt/nodvard-deck; docker compose up -d"
 run pct exec "$DECK_CTID" -- bash -c "$install_cmd"
 
 if [[ "$DRY_RUN" == 1 ]]; then

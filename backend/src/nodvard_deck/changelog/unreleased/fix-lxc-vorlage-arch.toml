@@ -1,0 +1,4 @@
+[[entries]]
+kind = "behoben"
+text = "Der Proxmox-Installationsbefehl wählt die Debian-Vorlage passend zu deinem Rechner und läuft auch in Proxmox-Shells mit eigenem Temp-Ordner durch."
+prs = [1017]

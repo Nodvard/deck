@@ -78,9 +78,10 @@ exit 0
 ''',
         "pvesm": "#!/bin/sh\nprintf 'Name Type Status Total Used Available %%\\nlocal dir active 1 1 1 1\\n'\n",
         "pveam": """#!/bin/sh
-case "$1" in available) printf 'system debian-13-standard_13.0-1_amd64.tar.zst\\n';; list) :;; esac
+case "$1" in available) printf 'system debian-13-standard_13.0-1_amd64.tar.zst\\nsystem debian-13-standard_13.0-1_arm64.tar.zst\\n';; list) :;; esac
 """,
         "pvesh": "#!/bin/sh\nprintf '101\\n'\n",
+        "dpkg": "#!/bin/sh\n[ \"$1\" = --print-architecture ] && printf 'amd64\\n'\n",
         "curl": """#!/bin/sh
 case "$*" in *url_effective*) printf 'https://github.com/nodvard/deck/releases/tag/v1.0.2';; esac
 """,
@@ -121,6 +122,8 @@ def test_dry_run_builds_unprivileged_debian_lxc_command(tmp_path: Path):
     assert result.returncode == 0, result.stderr
     assert "pct create 101 local:vztmpl/debian-13-standard_13.0-1_amd64.tar.zst" in result.stdout
     assert "pveam update" in result.stdout
+    # Proxmox-Shells setzen teils TMPDIR=/tmp/user/0, das es im Container nicht gibt.
+    assert "TMPDIR=/tmp" in result.stdout
     assert "--unprivileged 1" in result.stdout
     create_command = next(line for line in result.stdout.splitlines() if "pct create " in line)
     assert "--onboot 1" in create_command
