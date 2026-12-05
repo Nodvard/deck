@@ -159,11 +159,18 @@ KEPT_NAMES: tuple[Kept, ...] = (
        "konkreter alter Paketname (`lattice_ext_proxmox`) ist ein harter Fund (Regel 1).",
        paths=r"^backend/tests/"),
     # --- Umgebungsvariablen -----------------------------------------------------------------------------------------
+    _k("Port-Rückfall in den Standalone-Compose-Dateien", r"\$\{LATTICE_PORT:-8080\}",
+       "Einzige Ausnahme für `LATTICE_*` in Compose-Dateien: Ohne den Rückfall liefe Deck mit altem `LATTICE_PORT` "
+       "nach dem Update still auf 8080 und wäre unter dem gewohnten Port nicht mehr zu finden. Der Port hat keinen "
+       "Datenbezug. Fällt weg, sobald der Abbruch mit klarem Satz auf den Compose-Versionen von Pi und NAS geprüft ist.",
+       paths=r"^deploy/compose\.standalone(?:-mit-helfer)?\.yml$"),
     _k("Umgebungsvariablen", r"LATTICE_\w+|\bLATTICE_",
        "`LATTICE_*` sind die alten Namen der Einstellungen. Die Anwendung liest sie nicht mehr, sie erkennt sie nur "
        "(`config.py`: Hinweis, bei Datenbezug startet sie nicht; `rescue.py`: Text der Notseite). Im übrigen ausgelieferten "
-       "Code sind sie verboten; in Tests, Compose-Dateien und Deploy-Skripten (Umbenennung der `.env`) bleiben sie.",
-       paths=r"^(?!backend/src/|extensions/[^/]+/src/|sdk/python/nodvard_sdk/|deploy/updater/nodvard_deck_updater/)"
+       "Code und in den Compose-Dateien (außer dem Port-Rückfall oben) sind sie verboten; in Tests und Skripten "
+       "(Erkennung, Umbenennung der `.env`) bleiben sie.",
+       paths=r"^(?!backend/src/|extensions/[^/]+/src/|sdk/python/nodvard_sdk/|deploy/updater/nodvard_deck_updater/"
+             r"|deploy/(?:.+/)?[^/]+\.ya?ml$)"
              r"|^backend/src/nodvard_deck/(?:config|rescue)\.py$"),
     _k("Umgebungsvariablen (klein geschrieben)", r"\blattice_env\b",
        "Test: Windows liest Umgebungsvariablen ohne Gross-/Kleinschreibung (`lattice_env` wird wie `LATTICE_ENV` erkannt).",
@@ -276,7 +283,9 @@ KEPT_SHIELD: tuple[Kept, ...] = (
         "Die Tabellen `ext_nexus_soc_*` (8) und ihre Indizes `ix_ext_nexus_soc_*` behalten ihren Namen: Umbenennen braeuchte eine "
         "Migration, und dann ginge der Rueckweg aufs alte Image nur ueber die Notseite oder eine Kopie mit Datenverlust "
         "(wie bei `lattice.db`).",
-        [_SHIELD_SRC, _SHIELD_OWN_TESTS, *_f("backend/tests/test_migrate.py", "backend/tests/test_shield_legacy_ids.py")]),
+        [_SHIELD_SRC, _SHIELD_OWN_TESTS, *_f("backend/src/nodvard_deck/db/host_merge_v1.py",
+            "backend/tests/test_migrate.py", "backend/tests/test_migrate_interrupted.py",
+            "backend/tests/test_shield_legacy_ids.py")]),
     _ks("Shield: Aktionsarten",
         r"nexus_soc\\?\.(?:restore|delete|install|upgrade|reboot|ban|fail2ban_config|\*)|ACTION_PREFIX\s*==?\s*\"nexus_soc\"",
         "Die Aktionsarten `nexus_soc.{restore,delete,install,upgrade,reboot,ban,fail2ban_config}` stehen in gespeicherten Vorschlaegen und Freigaben, "
@@ -336,7 +345,8 @@ KEPT_SHIELD: tuple[Kept, ...] = (
         [LEGACY_TEST_WHERE,
          *_f("backend/tests/test_ext_discovery.py", "frontend/src/components/NotificationBell.test.tsx",
             "frontend/src/routes/NotificationsPage.test.tsx", "frontend/src/routes/Cockpit.test.tsx",
-            "frontend/src/lib/extensionNames.test.ts", "extensions/shield/frontend/src/ContainerWatch.test.tsx")]),
+            "frontend/src/lib/extensionNames.test.ts", "extensions/shield/frontend/src/ContainerWatch.test.tsx",
+            "backend/tests/test_ext_shield_deleted_hosts.py")]),
     _ks("Shield: Herkunftsangabe reference/nexus",
         r"reference/nexus\b",
         "Der Ordner `reference/nexus/` enthaelt das alte Skript, aus dem das Dashboard hervorging (Herkunft, mit echten Infrastrukturdaten); "

@@ -10,6 +10,10 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 NPM_SECRET = "network-npm-password"
+NPMPLUS_HTTPS_HINT = (
+    "Die Anmeldung bei NPMplus mit Sitzungscookie braucht HTTPS. "
+    "Trage in den Einstellungen die Verwaltungsadresse mit https:// ein."
+)
 
 SETTINGS_HINT = "Einstellungen → Erweiterungen → Nginx Proxy Manager"
 
@@ -29,6 +33,7 @@ class NpmConfig:
     identity: str
     insecure_tls: bool
     notify_expiring: bool
+    login_type: str = "npm"
 
 
 UI_PATHS = (
@@ -105,6 +110,9 @@ def npm_config(settings: dict[str, Any]) -> NpmConfig:
             "Nginx Proxy Manager ist noch nicht eingerichtet. Adresse, E-Mail-Adresse und Passwort unter "
             f"{SETTINGS_HINT} eintragen."
         )
+    login_type = settings.get("login_type", "npm")
+    if login_type == "npmplus" and urlsplit(url).scheme != "https":
+        raise InvalidSetting(NPMPLUS_HTTPS_HINT)
     if not identity:
         raise NotConfigured(f"Für den Nginx Proxy Manager fehlt noch die E-Mail-Adresse zum Anmelden ({SETTINGS_HINT}).")
     return NpmConfig(
@@ -112,4 +120,5 @@ def npm_config(settings: dict[str, Any]) -> NpmConfig:
         identity=identity,
         insecure_tls=bool(settings.get("tls_insecure_skip_verify", False)),
         notify_expiring=settings.get("notify_expiring", True) is not False,
+        login_type=login_type,
     )

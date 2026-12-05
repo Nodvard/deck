@@ -75,6 +75,9 @@ def test_status_detects_rpm_ostree_without_root(av, tmp_path, detection):
 def test_install_stops_on_ostree_and_keeps_fedora_dnf(av, tmp_path, package, detection, route):
     calls = tmp_path / "calls"
     tools = {name: f'echo "{name} $*" >> "{calls}"\n' for name in ("dnf", "systemctl", "fail2ban-client")}
+    tools["clamscan"] = '[ "$1" = --version ] || exit 1\necho "ClamAV 1.4.3"\n'
+    tools["lynis"] = '[ "$1" = --version ] || exit 1\necho 3.1.4\n'
+    tools["grep"] = 'exec /bin/grep "$@"\n'
     tools["mkdir"] = 'exec /bin/mkdir "$@"\n'
     if detection == "command":
         tools["rpm-ostree"] = f'echo unexpected >> "{calls}"; exit 99\n'

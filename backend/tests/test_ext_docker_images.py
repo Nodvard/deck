@@ -322,6 +322,18 @@ def test_unknown_registry_error_keeps_the_first_line_only():
     assert iu.classify_registry_error("", 3).message == "Abfrage fehlgeschlagen: Exit-Code 3"
 
 
+@pytest.mark.parametrize("media_type", ["manifest", "index"])
+@pytest.mark.parametrize("error", ["unsupported manifest media type and no default available", "unsupported media type"])
+def test_unsupported_oci_manifest_explains_how_to_update_docker(media_type, error):
+    problem = _iu().classify_registry_error(f"{error}: application/vnd.oci.image.{media_type}.v1+json")
+    assert problem.kind == "docker_old"
+    assert "Docker-CLI auf dem Server" in problem.message
+    assert "zu alt" in problem.message
+    assert "aktualisieren" in problem.message
+    assert "Buildx" in problem.message
+    assert "erneut prüfen" in problem.message
+
+
 # --- Der Dienst gegen ein Fake-Docker --------------------------------------------------
 
 
@@ -858,6 +870,37 @@ async def test_without_buildx_the_manifest_fallback_reads_the_hosts_platform(tmp
     # buildx nur EINMAL versucht, die Plattform nur einmal gefragt.
     assert sum(" imagetools " in c for c in docker.calls) == 1
     assert sum(c.startswith("docker version") for c in docker.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_old_docker_without_buildx_explains_oci_errors_per_container(tmp_path):
+    iu = _iu()
+    docker = FakeDocker()
+    docker.buildx = False
+    for name, media_type, image_id in (("nginx", "manifest", dg("1")), ("redis", "index", dg("2"))):
+        ref = f"{name}:latest"
+        docker.add(name, ref, image_id=image_id, repo_digests=[name + "@" + dg("a")])
+        docker.manifests[ref] = (
+            "err", f"unsupported manifest media type and no default available: application/vnd.oci.image.{media_type}.v1+json",
+        )
+    docker.add("z-fine", "alpine:latest", image_id=dg("4"), repo_digests=["alpine@" + dg("b")])
+    docker.manifests["alpine:latest"] = manifest_list_output()
+    service, ctx = make(tmp_path, docker)
+
+    await service.check_host(ctx.host_objects[0])
+
+    for name in ("nginx", "redis"):
+        result = result_of(service, "h1", name)
+        assert result["status"] == iu.UNKNOWN
+        assert result["remote_digest"] is None
+        assert result["stale"] is False
+        assert "zu alt" in result["reason"]
+        assert "Docker-CLI" in result["reason"] and "Buildx" in result["reason"]
+        assert "erneut prüfen" in result["reason"]
+    assert result_of(service, "h1", "z-fine")["status"] == iu.CURRENT
+    assert service.snapshot()["hosts"]["h1"]["error"] is None
+    assert sum(" imagetools " in c for c in docker.calls) == 1
+    assert sum(c.startswith("docker manifest") for c in docker.calls) == 3
 
 
 @pytest.mark.asyncio

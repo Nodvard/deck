@@ -72,6 +72,34 @@ async function renderBundle() {
   render(<SocPage />);
 }
 
+it("lädt im Bundle weitere Funde für den ausgewählten Server", async () => {
+  window.history.replaceState(null, "", "/ext/shield/soc?host=h1&tab=quarantine");
+  const fallback = fetch;
+  const calls: URLSearchParams[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(input.toString(), window.location.origin);
+    if (url.pathname.endsWith("/defender/findings/page")) {
+      calls.push(url.searchParams);
+      const position = url.searchParams.has("cursor") ? 1 : 0;
+      const items = [{
+        id: `fund-${position}`, host_id: "h1", host_name: "Server", path: `/tmp/${position}`, signature: "Test.Signature",
+        status: "detected", detected_at: 1, status_changed_at: null, note: null,
+      }];
+      return new Response(JSON.stringify({ items, total: 2, next_cursor: position === 0 ? "nach-fund-0" : null }), { status: 200 });
+    }
+    return fallback(input, init);
+  }));
+  await renderBundle();
+  expect(await screen.findByText("1 von 2 angezeigt")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Weitere Funde laden" }));
+  expect(await screen.findByTestId("finding-text-fund-1")).toBeInTheDocument();
+  expect(screen.getByTestId("finding-text-fund-0")).toBeInTheDocument();
+  expect(calls.map((query) => query.get("cursor"))).toEqual([null, "nach-fund-0"]);
+  expect(calls.every((query) => query.get("host") === "h1")).toBe(true);
+  expect(calls.every((query) => query.get("limit") === "1000")).toBe(true);
+  expect(screen.queryByRole("button", { name: "Weitere Funde laden" })).toBeNull();
+});
+
 it("zeigt im Bundle die manuelle Installation auf rpm-ostree ohne Installationsknöpfe", async () => {
   await renderBundle();
   const host = within(await screen.findByTestId("host-h1"));

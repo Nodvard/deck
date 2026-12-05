@@ -109,6 +109,8 @@ class ConnectionTarget:
     allow_tofu: bool = True
     """`False`: ein unbekannter Server-Schlüssel wird nicht still gemerkt, die Verbindung scheitert mit
     `HostKeyUnknown`."""
+    pinned_fingerprints: tuple[tuple[str, str], ...] | None = None
+    """Fest geprüfte Server-Schlüssel für einen an die SSH-Kennung gebundenen Aufruf."""
 
 
 class _PinningClient(asyncssh.SSHClient):
@@ -226,6 +228,8 @@ async def load_known_fingerprints(session: AsyncSession, host_id: str) -> dict[s
 async def _load_host_key_policy(
     session: AsyncSession, target: ConnectionTarget, *, tofu: bool,
 ) -> tuple[dict[str, str], bool]:
+    if target.pinned_fingerprints is not None:
+        return dict(target.pinned_fingerprints), False
     allow_tofu = tofu and target.allow_tofu
     known = await _known_fingerprints(session, target.host_id)
     if allow_tofu and not known and await host_key_confirm_pending(session, target.host_id):
@@ -433,14 +437,17 @@ async def _store_retry(session: AsyncSession | None, host_id: str, state: ssh_re
     await ssh_retry.save(host_id, state)
 
 
+type _PoolKey = tuple[str, str] | tuple[str, str, str, int, str, tuple[tuple[str, str], ...]]
+
+
 class SshPool:
     """Ein Verbindungspool je (Host, Zugangsdaten); tote Verbindungen werden bei der nächsten Anfrage ersetzt."""
 
     def __init__(self) -> None:
-        self._connections: dict[tuple[str, str], asyncssh.SSHClientConnection] = {}
+        self._connections: dict[_PoolKey, asyncssh.SSHClientConnection] = {}
         # Eine Sperre je (Host, Zugangsdaten): ein nicht erreichbarer Host hält seine bis zum Connect-Timeout,
         # das darf Verbindungen zu anderen Hosts nicht aufhalten.
-        self._locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._locks: dict[_PoolKey, asyncio.Lock] = {}
         self._auth_locks: dict[str, asyncio.Lock] = {}
         # Steigt bei jedem drop_host(): ein Aufbau mit den alten Daten (alte Adresse, gelöschter Zugang) darf nicht
         # mehr im Pool landen.
@@ -455,7 +462,10 @@ class SshPool:
         credential_id: str,
         connect_timeout_s: float = 10.0,
     ) -> asyncssh.SSHClientConnection:
-        key = (target.host_id, credential_id)
+        key: _PoolKey = (target.host_id, credential_id)
+        if target.pinned_fingerprints is not None:
+            # Nur Verbindungen wiederverwenden, die mit genau diesem Ziel und diesen Pins aufgebaut wurden.
+            key = (*key, target.address, target.port, target.username, target.pinned_fingerprints)
         conn = self._connections.get(key)
         if conn is not None and not conn.is_closed():
             return conn  # Schnellweg: lebende Verbindung, keine Sperre nötig
@@ -615,9 +625,29 @@ def stdin_command(command: str) -> tuple[str, bytes]:
     return text, f"{end}{command}{end}".encode()
 
 
+class DisconnectedRun(tuple[int, str, str]):
+    """Teilausgabe eines Befehls, dessen SSH-Verbindung vor der Rückmeldung geschlossen wurde."""
+
+    __slots__ = ()
+
+
+def _decode_command_output(output: bytes | str | None, *, terminal_controls: bool) -> str:
+    if not isinstance(output, bytes):
+        return output or ""
+    if not terminal_controls:
+        return output.decode("utf-8", "replace")
+    try:
+        return output.decode("utf-8")
+    except UnicodeDecodeError:
+        # DCS, CSI, OSC und ST können als einzelne C1-Bytes ankommen. Gültiges UTF-8 hat Vorrang.
+        text = output.decode("utf-8", "surrogateescape")
+        text = text.translate({0xDC90: 0x90, 0xDC9B: 0x9B, 0xDC9C: 0x9C, 0xDC9D: 0x9D})
+        return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
 async def run(
     conn: asyncssh.SSHClientConnection, command: str, *, timeout_s: float = 60.0, stdin: bytes | None = None,
-    posix_shell: bool = True,
+    posix_shell: bool = True, terminal_controls: bool = False,
 ) -> tuple[int, str, str]:
     """Führt ein lesendes Kommando ohne Nebenwirkung aus und liefert `(exit_code, stdout, stderr)`, nach `stdin` folgt
     EOF; über `INLINE_COMMAND_MAX` Byte geht es bei `posix_shell` über die Standardeingabe, mit eigener Eingabe gibt es
@@ -636,14 +666,24 @@ async def run(
     redirect: dict[str, Any] = {}
     if stdin is not None:
         redirect = {"input": stdin} if stdin else {"stdin": asyncssh.DEVNULL}
-    result = await asyncio.wait_for(
-        conn.run(command, check=False, encoding=None, **redirect), timeout=timeout_s
-    )
-    return (
+    try:
+        result = await asyncio.wait_for(
+            conn.run(command, check=False, encoding=None, env={"TERM": "dumb"}, **redirect), timeout=timeout_s
+        )
+    except asyncssh.ChannelOpenError as exc:
+        # AsyncSSH meldet auch einen Verbindungsabbruch beim Kanalaufbau als ChannelOpenError.
+        if conn.is_closed():
+            raise asyncssh.ConnectionLost(exc.reason, exc.lang) from exc
+        raise
+    output = (
         result.exit_status if result.exit_status is not None else -1,
-        (result.stdout or b"").decode("utf-8", "replace") if isinstance(result.stdout, bytes) else (result.stdout or ""),
-        (result.stderr or b"").decode("utf-8", "replace") if isinstance(result.stderr, bytes) else (result.stderr or ""),
+        _decode_command_output(result.stdout, terminal_controls=terminal_controls),
+        _decode_command_output(result.stderr, terminal_controls=terminal_controls),
     )
+    # AsyncSSH meldet ein Exit-Signal als Status -1 und einen Kanal ohne Status als None.
+    if result.exit_status is None and conn.is_closed():
+        return DisconnectedRun(output)
+    return output
 
 
 @asynccontextmanager

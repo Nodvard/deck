@@ -52,6 +52,13 @@ PINNED = {
     ("shield", 29): "586db6fc85a8779539fa607a27e5f8d34c129ea9ebd6b1bb87bed25818f9da91",
     ("shield", 30): "ce893253a84404cc496dd9fb0d93f1d8cdab9f114815ef0d36a824982bfd55d5",
     ("shield", 31): "97b957bc450f0c9fec6db3f4a4f6618e39994fa35242e1c56a0b4486d6a13724",
+    ("shield", 32): "18ad2caa97ba4209e114409730e77e27e0863a5561d00388e5b3143223d00617",
+    ("shield", 34): "386853c83d39575d604ab94fef0f5287af5cd82f14610e0d928a4262a22e5397",
+    ("shield", 35): "84912122584917a3bdc2879db7149e6617229594ed18e00cfffc6d6bc555cf48",
+    ("shield", 36): "c59c629a0fbbb447beedf58c0c58e74b6f48335479e94cb48296cd00b7d32272",
+    ("shield", 37): "2c4ce78e30587d2284461eca518875636e812b1bf4bcb3ecfe2a6528a694463c",
+    ("shield", 38): "22006f963a63cb8dbbc20c99aacb795e28408d32c8f725ddbd82931c00da8b5e",
+    ("shield", 39): "f78fb995db612a2b11a97dbc75d8e22a49b3bd676d4ff6f104b2ef0ffbec8b6f",
     ("system", 1): "dbae0a1432917b084dbe06cf43a155bfc0d7de38dfa06342267e545e09004368",
     ("system", 2): "116c19ce9b50057456f4cd1b35091564f6d7ce327aea086f9c965e3c2330c994",
     ("system", 3): "36ab4f91a5986b375570e7150b47be513c04ee588e70668a7a8bbf17523d051c",
@@ -105,6 +112,31 @@ def test_every_helper_is_pinned_to_its_version():
         )
 
 
+@pytest.mark.parametrize(("version", "sha"), [
+    (32, "18ad2caa97ba4209e114409730e77e27e0863a5561d00388e5b3143223d00617"),
+    (34, "386853c83d39575d604ab94fef0f5287af5cd82f14610e0d928a4262a22e5397"),
+    (35, "84912122584917a3bdc2879db7149e6617229594ed18e00cfffc6d6bc555cf48"),
+    (36, "c59c629a0fbbb447beedf58c0c58e74b6f48335479e94cb48296cd00b7d32272"),
+    (38, "22006f963a63cb8dbbc20c99aacb795e28408d32c8f725ddbd82931c00da8b5e"),
+])
+def test_shield_keeps_released_helper_checksums(version, sha):
+    assert PINNED[("shield", version)] == sha
+
+
+def test_shield_helper_has_no_intermediate_versions():
+    assert _helpers()["shield"].version == 39
+    assert {version for ext_id, version in PINNED if ext_id == "shield" and version > 32} == {34, 35, 36, 37, 38, 39}
+
+
+def test_shield_helper_has_room_for_more_commands():
+    script = REPO_EXTENSIONS_DIR / "shield" / "root-helper" / "shield-root.sh"
+    assert script.stat().st_size <= MAX_HELPER_BYTES - 1000
+
+
+def test_shield_helper_replaces_version_35():
+    assert _helpers()["shield"].version > 35
+
+
 @pytest.mark.parametrize("installed", ["version-2", "current"])
 def test_docker_helper_upgrade_keeps_root_access(installed):
     from nodvard_deck.services import host_check
@@ -133,6 +165,33 @@ def test_docker_helper_upgrade_keeps_root_access(installed):
         assert f"Veraltet: Version 2 auf dem Server, dieses Dashboard bringt Version {helper.version} mit." in (
             state.items[0].detail
         )
+
+
+@pytest.mark.parametrize(("version", "sha"), [
+    (32, "18ad2caa97ba4209e114409730e77e27e0863a5561d00388e5b3143223d00617"),
+    (34, PINNED[("shield", 34)]),
+    (35, PINNED[("shield", 35)]),
+    (36, PINNED[("shield", 36)]),
+])
+def test_shield_helper_upgrade_replaces_older_versions(version, sha):
+    from nodvard_deck.services import host_check
+
+    helper = _helpers()["shield"]
+    assert helper.version > version
+    output = (
+        f"@@nd-path {helper.install_path}\n@@nd-version {version}\n@@nd-sha {sha}\n"
+        f"@@nd-owner ok\n@@nd-sudo\n(root) NOPASSWD: {helper.install_path}\n"
+    )
+    seen = host_check.parse_helper_check(output, [helper])
+    sudo_lines = host_check.split_sudo_lines(output)
+    state = host_check._State()
+    state.sudo_full = False
+    state.helper_rules = True
+
+    host_check._step_helpers(state, "deck", [helper], host_check._HelperAnswer(seen, sudo_lines))
+
+    assert state.items[0].status == "warn"
+    assert state.helper_stale == {"shield": helper.version}
 
 
 def test_shield_ssh_settings_helper_replaces_version_21():

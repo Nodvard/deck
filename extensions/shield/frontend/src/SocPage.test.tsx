@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
 import { dispatchDeckEvent } from "../../../../frontend/src/lib/deckGlobal";
+import { respond } from "../../../../frontend/src/preview/fixtures";
 
 import { SocPage } from "./SocPage";
 
@@ -64,6 +65,108 @@ beforeEach(() => {
 });
 
 describe("Nodvard Shield Virenschutz", () => {
+  it("lädt Funde für den gewählten Server vor der Begrenzung", async () => {
+    window.history.replaceState(null, "", "/ext/shield/soc?host=h-pi&tab=quarantine");
+    const calls: string[] = [];
+    const fallback = mockFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input.toString(), window.location.origin);
+      if (url.pathname.endsWith("/defender/findings/page")) {
+        calls.push(url.search);
+        const items = url.searchParams.get("host") === "h-pi" ? [FINDINGS[0]] : [];
+        return new Response(JSON.stringify({ items, total: items.length, next_cursor: null }), { status: 200 });
+      }
+      return fallback(input, init);
+    }));
+    render(<SocPage />);
+    expect(await screen.findByTestId("finding-text-f1")).toHaveTextContent("/tmp/eicar.com");
+    expect(calls.some((query) => new URLSearchParams(query).get("host") === "h-pi")).toBe(true);
+  });
+
+  it("nennt die Gesamtzahl und lädt weitere Funde ohne Duplikate", async () => {
+    window.history.replaceState(null, "", "/ext/shield/soc?tab=quarantine");
+    const calls: URLSearchParams[] = [];
+    const fallback = mockFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input.toString(), window.location.origin);
+      if (url.pathname.endsWith("/defender/findings/page")) {
+        calls.push(url.searchParams);
+        const more = url.searchParams.get("cursor") === "nach-f1";
+        const items = more ? FINDINGS : [FINDINGS[0]];
+        const data = { items, total: 2, next_cursor: more ? null : "nach-f1" };
+        return new Response(JSON.stringify(data), { status: 200 });
+      }
+      return fallback(input, init);
+    }));
+    render(<SocPage />);
+    expect(await screen.findByText("1 von 2 angezeigt")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Weitere Funde laden" }));
+    expect(await screen.findByTestId("finding-text-f2")).toBeInTheDocument();
+    expect(screen.getAllByTestId("finding-text-f1")).toHaveLength(1);
+    expect(screen.getAllByTestId("finding-text-f2")).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: "Weitere Funde laden" })).toBeNull();
+    expect(calls[0].get("limit")).toBe("1000");
+    expect(calls[0].has("cursor")).toBe(false);
+    expect(calls[1].get("limit")).toBe("1000");
+    expect(calls[1].get("cursor")).toBe("nach-f1");
+    expect(calls.every((query) => query.get("active_only") === "true")).toBe(true);
+  });
+
+  it("behält geladene Funde und wiederholt nur die fehlgeschlagene Folgeseite", async () => {
+    window.history.replaceState(null, "", "/ext/shield/soc?tab=quarantine");
+    const calls: (string | null)[] = [];
+    const fallback = mockFetch([]);
+    const third = { ...FINDINGS[0], id: "f3" };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input.toString(), window.location.origin);
+      if (!url.pathname.endsWith("/defender/findings/page")) return fallback(input, init);
+      const cursor = url.searchParams.get("cursor");
+      calls.push(cursor);
+      if (cursor === "nach-f2" && calls.length === 3) return new Response("{}", { status: 503 });
+      const data = cursor === null
+        ? { items: [FINDINGS[0]], total: 3, next_cursor: "nach-f1" }
+        : cursor === "nach-f1"
+          ? { items: [FINDINGS[1]], total: 2, next_cursor: "nach-f2" }
+          : { items: [third], total: 2, next_cursor: null };
+      return new Response(JSON.stringify(data), { status: 200 });
+    }));
+    render(<SocPage />);
+    const more = () => screen.getByRole("button", { name: "Weitere Funde laden" });
+    await screen.findByTestId("finding-text-f1");
+    fireEvent.click(more());
+    await screen.findByTestId("finding-text-f2");
+    fireEvent.click(more());
+    const retry = await screen.findByRole("button", { name: "Erneut versuchen" });
+    expect(screen.getByTestId("finding-text-f1")).toBeInTheDocument();
+    expect(screen.getByTestId("finding-text-f2")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Ignorieren" })).toBeEnabled();
+    fireEvent.click(retry);
+    expect(await screen.findByTestId("finding-text-f3")).toBeInTheDocument();
+    expect(calls).toEqual([null, "nach-f1", "nach-f2", "nach-f2"]);
+  });
+
+  it("kann bei leerer aktiver Liste zu erledigten Funden wechseln", async () => {
+    window.history.replaceState(null, "", "/ext/shield/soc?host=h-pi&tab=quarantine");
+    const calls: URLSearchParams[] = [];
+    const fallback = mockFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input.toString(), window.location.origin);
+      if (url.pathname.endsWith("/defender/findings/page")) {
+        calls.push(url.searchParams);
+        const items = url.searchParams.get("active_only") === "false" ? [{ ...FINDINGS[0], status: "deleted" }] : [];
+        return new Response(JSON.stringify({ items, total: items.length, next_cursor: null }), { status: 200 });
+      }
+      return fallback(input, init);
+    }));
+    render(<SocPage />);
+    await screen.findByText("Keine Funde");
+    fireEvent.change(screen.getByRole("combobox", { name: "Filter" }), { target: { value: "all" } });
+    expect(await screen.findByTestId("finding-text-f1")).toHaveTextContent("gelöscht");
+    expect(calls[1].has("cursor")).toBe(false);
+    expect(calls[1].get("host")).toBe("h-pi");
+    expect(calls[1].get("active_only")).toBe("false");
+  });
+
   it.each([false, true])("rpm-ostree zeigt die manuelle Installation, ClamAV vorhanden: %s", async (clamavInstalled) => {
     const fallback = mockFetch([]);
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -243,7 +346,7 @@ describe("Nodvard Shield Virenschutz", () => {
 
   it("warnt bei abgeschaltetem Signatur-Update und schaltet es beim Aktualisieren wieder ein", async () => {
     const calls: Call[] = [];
-    const off = { ...OVERVIEW, hosts: [{ ...OVERVIEW.hosts[0], freshclam_active: false }, OVERVIEW.hosts[1]] };
+    const off = { ...OVERVIEW, hosts: [{ ...OVERVIEW.hosts[0], freshclam_active: false, init_system: "systemd" }, OVERVIEW.hosts[1]] };
     const base = mockFetch(calls);
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
@@ -261,6 +364,77 @@ describe("Nodvard Shield Virenschutz", () => {
     await waitFor(() => expect(calls.some((c) => c.url.endsWith("/actions/a3/approve"))).toBe(true));
     expect(confirmDialog).toHaveBeenCalledWith(expect.stringContaining("automatische Signatur-Update wird dabei eingeschaltet"), expect.anything());
     expect(calls.find((c) => c.url.endsWith("/hosts/h-pi/install"))?.body).toEqual({ package: "signatures" });
+  });
+
+  it.each(["none", "openrc"])("zeigt bei %s die manuelle Signaturaktualisierung", async (initSystem) => {
+    const noInit = {
+      ...OVERVIEW,
+      hosts: [{ ...OVERVIEW.hosts[0], freshclam_active: null, init_system: initSystem }, OVERVIEW.hosts[1]],
+      attention: [{
+        kind: "signatures", tone: "warn", host_id: "h-pi", host_name: "Raspberry Pi",
+        title: "Raspberry Pi: Virensignaturen sind 5 Tage alt",
+        hint: "Signaturen aktualisieren und das automatische Update einschalten.",
+        action_label: "Signaturen aktualisieren",
+      }],
+    };
+    const base = mockFetch([]);
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/defender/overview")) return Promise.resolve(new Response(JSON.stringify(noInit), { status: 200 }));
+      return base(input, init);
+    }));
+    render(<SocPage />);
+    const pi = within(await screen.findByTestId("host-h-pi"));
+    expect(pi.getByText(/ClamAV/)).toBeInTheDocument();
+    if (initSystem === "none") expect(pi.getByText(/kein unterstützter Systemdienst/)).toBeInTheDocument();
+    else expect(pi.getByText(/Status der Auto-Updates unbekannt/)).toBeInTheDocument();
+    expect(pi.queryByRole("button", { name: "Signaturen" })).not.toBeInTheDocument();
+    expect(pi.getByText("sudo freshclam")).toBeInTheDocument();
+    const attention = within(screen.getByTestId("shield-attention"));
+    expect(attention.queryByRole("button", { name: "Signaturen aktualisieren" })).not.toBeInTheDocument();
+    expect(attention.getByText("sudo freshclam")).toBeInTheDocument();
+  });
+
+  it("zeigt in der Vorschau die Signaturaktion für den Proxmox-Knoten", async () => {
+    const base = mockFetch([]);
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (input.toString().includes("/defender/overview")) {
+        const data = respond("/api/v1/ext/shield/defender/overview", "GET");
+        return Promise.resolve(new Response(JSON.stringify(data), { status: 200 }));
+      }
+      return base(input, init);
+    }));
+    render(<SocPage />);
+    const attention = within(await screen.findByTestId("shield-attention"));
+    expect(attention.getByText(/Proxmox-Knoten pve2: Virensignaturen/)).toBeInTheDocument();
+    expect(attention.getByRole("button", { name: "Signaturen aktualisieren" })).toBeInTheDocument();
+  });
+
+  it("zeigt bei fehlendem Init-Typ einen unbekannten Systemdienst", async () => {
+    const base = mockFetch([]);
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (input.toString().includes("/defender/overview")) {
+        return Promise.resolve(new Response(JSON.stringify({
+          ...OVERVIEW,
+          hosts: [{ ...OVERVIEW.hosts[0], freshclam_active: null }],
+          attention: [{
+            kind: "signatures", tone: "warn", host_id: "h-pi", host_name: "Raspberry Pi",
+            title: "Raspberry Pi: Virensignaturen sind 5 Tage alt",
+            hint: "Signaturen aktualisieren und das automatische Update einschalten.",
+            action_label: "Signaturen aktualisieren",
+          }],
+        }), { status: 200 }));
+      }
+      return base(input, init);
+    }));
+    render(<SocPage />);
+    const pi = within(await screen.findByTestId("host-h-pi"));
+    expect(pi.getByText(/Systemdienst für Signaturupdates unbekannt/)).toBeInTheDocument();
+    expect(pi.queryByText("sudo freshclam")).not.toBeInTheDocument();
+    const attention = within(screen.getByTestId("shield-attention"));
+    expect(attention.getByText(/Systemdienst für Signaturupdates unbekannt/)).toBeInTheDocument();
+    expect(attention.queryByRole("button", { name: "Signaturen aktualisieren" })).not.toBeInTheDocument();
+    expect(attention.queryByText("sudo freshclam")).not.toBeInTheDocument();
   });
 
   it("Quarantäne: offene Funde verschieben, in Quarantäne liegende wiederherstellen", async () => {
@@ -307,7 +481,8 @@ describe("Nodvard Shield Virenschutz", () => {
     fireEvent.click(screen.getByRole("button", { name: "Ordner ausnehmen und Funde schließen" }));
     await waitFor(() => expect(calls.some((c) => c.url.endsWith("/findings/exclude-folder"))).toBe(true));
     expect(confirmDialog).toHaveBeenCalledWith(expect.stringContaining("auf ALLEN Servern"), expect.objectContaining({ danger: true }));
-    expect(confirmDialog).toHaveBeenCalledWith(expect.stringContaining("„Alle Funde dieses Ordners wieder beachten“"), expect.anything());
+    expect(confirmDialog).toHaveBeenCalledWith(expect.stringContaining("Offene Funde in diesem Ordner werden auf allen Servern geschlossen."), expect.anything());
+    expect(confirmDialog).toHaveBeenCalledWith(expect.stringContaining("Entfernst du den Ausschluss"), expect.anything());
     expect(calls.find((c) => c.url.endsWith("/findings/exclude-folder"))?.body).toEqual({ host_id: "h-pi", folder: "/usr/share/sploits/bin", all_servers: true });
     expect(confirmDialog).toHaveBeenCalledTimes(2);
   });
@@ -377,12 +552,12 @@ describe("Nodvard Shield Virenschutz", () => {
     expect(confirmDialog).toHaveBeenCalledWith(expect.stringContaining("mindestens 1 offenen Fund"), expect.anything());
   });
 
-  it("ein durch das Ausnehmen geschlossener Fund bietet an, den ganzen Ordner wieder zu beachten", async () => {
+  it.each(["", "Der Pfad ist nicht gesichert.\n"])("ein ausgenommener Fund mit vorheriger Notiz %j lässt sich wieder beachten", async (previous) => {
     const calls: Call[] = [];
     const closed = {
       id: "g1", host_id: "h-pi", host_name: "Raspberry Pi", path: "/usr/share/sploits/bin/1.zip", signature: "Html.Exploit",
       status: "ignored", quarantine_path: null, detected_at: 1758800000, status_changed_at: 1758800100,
-      note: "Der Ordner /usr/share/sploits/bin ist auf allen Servern von den Scans ausgenommen.",
+      note: previous + "Der Ordner /usr/share/sploits/bin ist auf allen Servern von den Scans ausgenommen.",
     };
     const base = mockFetch(calls);
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

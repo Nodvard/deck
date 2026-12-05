@@ -139,3 +139,28 @@ def test_setup_code_is_optional_and_passed_from_dotenv(tmp_path, filename, servi
     assert services[service]["environment"]["NODVARD_DECK_SETUP_CODE"] == (code or "")
     if "updater" in services:
         assert "NODVARD_DECK_SETUP_CODE" not in services["updater"].get("environment", {})
+
+
+def _config_with_env(tmp_path, filename, variables):
+    if subprocess.run(["docker", "compose", "version"], capture_output=True, check=False).returncode != 0:
+        pytest.skip("docker compose fehlt")
+    shutil.copy(ROOT / "deploy" / filename, tmp_path / "compose.yml")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "NODVARD_", "LATTICE_"))}
+    env.update(variables)
+    result = subprocess.run(
+        ["docker", "compose", "config", "--format", "json"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)["services"]["nodvard-deck"]
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker wird gebraucht")
+@pytest.mark.parametrize("filename", ["compose.standalone.yml", "compose.standalone-mit-helfer.yml"])
+@pytest.mark.parametrize(("variables", "port"), [
+    ({"LATTICE_PORT": "9000"}, "9000"),
+    ({"NODVARD_DECK_PORT": "9100", "LATTICE_PORT": "9000"}, "9100"),
+], ids=["alt", "neu-gewinnt"])
+def test_standalone_port_keeps_the_old_name_as_fallback(tmp_path, filename, variables, port):
+    service = _config_with_env(tmp_path, filename, variables)
+    assert service["ports"][0]["published"] == port

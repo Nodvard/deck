@@ -246,7 +246,8 @@ def test_parse_poll_and_launch():
     assert (run.state, run.progress) == ("running", "Unpacking openssl ...")
     done = dt.parse_poll("@@rc=0\n@@summary\n2 upgraded, 0 newly installed, 0 to remove\n@@tail\nSetting up x\n@@upgrade-done\n")
     assert (done.state, done.rc) == ("done", 0) and done.output.startswith("2 upgraded") and "@@upgrade-done" in done.output
-    assert dt.parse_poll("@@rc=\n@@summary\n@@tail\n").rc is None
+    for incomplete in ("@@rc=", "@@rc=-", "@@rc=10", "@@rc=\n@@summary\n@@tail\n"):
+        assert dt.parse_poll(incomplete).state == "noreply"
     lost = dt.parse_poll("@@lost\n@@summary\nThe following packages are only half configured\n@@tail\nSetting up docker-ce\n")
     assert lost.state == "lost" and "half configured" in lost.output
     assert dt.parse_poll("@@unknown\n@@tail\n").state == "unknown"

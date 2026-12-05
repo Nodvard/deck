@@ -119,7 +119,17 @@ def test_the_command_tries_the_helper_first(monkeypatch):
 
 def test_the_module_compares_against_the_file_the_setup_brings():
     manifest = tomllib.loads((EXT_DIR / "extension.toml").read_text(encoding="utf-8"))["extension"]
+    version = re.search(r"(?m)^HELPER_VERSION=(\d+)$", SCRIPT.read_text(encoding="utf-8"))
+    assert version is not None
+    assert manifest["root_helper"]["version"] == int(version[1])
     assert _av().HELPER_BUNDLED == (manifest["root_helper"]["version"], hashlib.sha256(SCRIPT.read_bytes()).hexdigest())
+
+
+def test_helper_matches_uses_version_39_for_signature_setup():
+    av = _av()
+    assert av.HELPER_BUNDLED[0] == 39
+    assert av.HELPER_BUNDLED[1] in av.helper_matches()
+    assert "22006f963a63cb8dbbc20c99aacb795e28408d32c8f725ddbd82931c00da8b5e" not in av.helper_matches()
 
 
 def test_without_the_shipped_file_only_the_old_way_is_left(monkeypatch):
@@ -135,6 +145,13 @@ def test_without_the_shipped_file_only_the_old_way_is_left(monkeypatch):
 def test_the_needed_version_is_one_the_module_brings():
     manifest = tomllib.loads((EXT_DIR / "extension.toml").read_text(encoding="utf-8"))["extension"]
     assert _av().HELPER_READ_VERSION <= manifest["root_helper"]["version"]
+
+
+def test_guard_uses_the_bundled_helper():
+    from nodvard_deck_ext_shield import guard
+
+    assert guard.GUARD_HELPER_VERSION <= _av().HELPER_BUNDLED[0]
+    assert f"-ge {guard.GUARD_HELPER_VERSION} ]" in guard.guard_as_root(None)
 
 
 def test_the_commands_pass_the_deny_patterns():
@@ -375,7 +392,9 @@ def _guard_world(tmp_path: Path) -> tuple[Path, list[str]]:
 esac
 ''')
     _stub(bin_dir / "sshd", 'printf "port 22\\npermitrootlogin no\\nusepam yes\\npasswordauthentication no\\n"\n')
-    _stub(bin_dir / "ss", 'printf "tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\\"sshd\\",pid=1,fd=3))\\nNetid x\\n"\n')
+    _stub(bin_dir / "ss", 'printf "tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\\nNetid x\\n"\n')
+    _stub(bin_dir / "docker", "exit 0\n")
+    _stub(bin_dir / "cat", 'if [ "$1" = /proc/sys/net/ipv4/ip_local_port_range ]; then echo "32768 60999"; else exec /usr/bin/cat "$@"; fi\n')
     files_dir = tmp_path / "etc"
     (files_dir / "conf.d").mkdir(parents=True)
     for name in ("passwd", "conf.d/a.conf", "conf.d/b.conf"):
@@ -393,9 +412,255 @@ def test_guard_gives_the_same_output_as_the_old_command(tmp_path):
     new = _helper(helper, bin_dir, *ix.guard_args(patterns), cwd=tmp_path)
     assert new.returncode == 0, new.stderr
     assert new.stdout == old.stdout
+    assert not ix.parse_guard(new.stdout).containers_unavailable
     # Nicht nur leere Abschnitte: Die Attrappen und Dateien kommen wirklich an.
-    for expected in ("Failed password for root", "running", "@@jail sshd", "permitrootlogin no", "0.0.0.0:22", "conf.d/b.conf"):
+    for expected in ("Failed password for root", "running", "@@jail sshd", "permitrootlogin no", "0.0.0.0:22"):
         assert expected in new.stdout, expected
+    assert str(tmp_path / "etc/conf.d/b.conf") in ix.parse_guard(new.stdout).files
+
+
+@needs_sh
+@pytest.mark.parametrize("collector", ["command", "helper"])
+def test_guard_round_trips_watched_file_with_line_break(tmp_path, collector):
+    ix = _ix()
+    bin_dir, patterns = _guard_world(tmp_path)
+    watched = tmp_path / "etc/conf.d/two\nwords.conf"
+    watched.write_text("example")
+    done = _guard_with_proc(tmp_path, bin_dir, patterns, collector)
+    assert done.returncode == 0, done.stderr
+    assert ix.guard_complete(done.stdout)
+    entry = ix.parse_guard(done.stdout).files[str(watched)]
+    assert entry.sha256 == hashlib.sha256(b"example").hexdigest()
+
+
+def _guard_with_proc(tmp_path, bin_dir, patterns, collector):
+    ix = _ix()
+    def fake_proc(text):
+        return text.replace("/proc/$p", f"{tmp_path}/proc/$p").replace("/proc/net/$table", f"{tmp_path}/net/$table")
+
+    if collector == "command":
+        return _sh(fake_proc(ix.guard_command(patterns)), bin_dir)
+    helper = _helper_copy(tmp_path, bin_dir)
+    helper.write_text(fake_proc(helper.read_text()))
+    return _helper(helper, bin_dir, *ix.guard_args(patterns))
+
+
+@needs_sh
+@pytest.mark.parametrize("collector", ["command", "helper"])
+def test_guard_reports_a_failed_port_scan(tmp_path, collector):
+    ix = _ix()
+    bin_dir, patterns = _guard_world(tmp_path)
+    _stub(bin_dir / "ss", "exit 1\n")
+    done = _guard_with_proc(tmp_path, bin_dir, patterns, collector)
+    assert done.returncode == 0, done.stderr
+    assert ix.guard_complete(done.stdout)
+    snap = ix.parse_guard(done.stdout)
+    assert snap.ports_unavailable and snap.failed_total == 1
+
+
+@needs_sh
+@pytest.mark.parametrize("collector", ["command", "helper"])
+@pytest.mark.parametrize("same_socket", [False, True])
+@pytest.mark.parametrize("port_probe", ["no_header", "extended", "plain"])
+def test_guard_checks_the_socket_inode_before_assigning_a_pid(tmp_path, collector, same_socket, port_probe):
+    ix = _ix()
+    bin_dir, patterns = _guard_world(tmp_path)
+    container_id = "a" * 64
+    owner = tmp_path / "proc/201"
+    owner.mkdir(parents=True)
+    (owner / "cgroup").write_text("0::/user.slice\n")
+    socket = 'tcp LISTEN 0 128 0.0.0.0:45001 0.0.0.0:* users:(("python3",pid=201,fd=3))'
+    net = tmp_path / "net"
+    net.mkdir()
+    (net / "tcp").write_text(
+        "  sl  local_address rem_address   st  tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        "   0: 00000000:AFC9 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 1001\n"
+    )
+    _stub(bin_dir / "ss", f'''case "$*" in
+  '-H -tulnpe') [ '{port_probe}' = no_header ] || exit 1; echo '{socket} ino:1001 sk:1';;
+  '-tulnpe') [ '{port_probe}' = extended ] || exit 1; printf '%s\\n' 'Netid State Recv-Q Send-Q Local Peer Process' '{socket} ino:1001 sk:1';;
+  '-tulnp') printf '%s\\n' 'Netid State Recv-Q Send-Q Local Peer Process' '{socket}';;
+  *) exit 1;;
+esac
+''')
+    _stub(bin_dir / "docker", f'''case "$1" in
+  ps) echo {container_id};;
+  inspect)
+    printf '0::/docker/{container_id}\\n' > '{owner / "cgroup"}'
+    echo '{container_id}|/homeassistant|ghcr.io/home-assistant/home-assistant:stable|host|201';;
+esac
+''')
+    inode = 1001 if same_socket else 1002
+    _stub(bin_dir / "readlink", f'if [ "$1" = fd/3 ]; then echo "socket:[{inode}]"; else exec /usr/bin/readlink "$@"; fi\n')
+    done = _guard_with_proc(tmp_path, bin_dir, patterns, collector)
+    assert done.returncode == 0, done.stderr
+    [port] = ix.parse_guard(done.stdout).ports
+    assert port.port == 45001 and port.process == "python3"
+    assert port.container_id == (container_id if same_socket else None)
+    assert bool(port.socket_ids - {None}) == same_socket
+
+
+@needs_sh
+@pytest.mark.parametrize("collector", ["command", "helper"])
+def test_guard_reads_descriptors_only_from_the_socket_owner_list(tmp_path, collector):
+    ix = _ix()
+    bin_dir, patterns = _guard_world(tmp_path)
+    owner = tmp_path / "proc/201"
+    owner.mkdir(parents=True)
+    (owner / "cgroup").write_text("0::/user.slice\n")
+    _stub(bin_dir / "ss", '''printf '%s\\n' \
+      'tcp LISTEN 0 128 0.0.0.0:45001 0.0.0.0:* users:(("worker(2)",pid=201,fd=3)) ino:1001 sk:1 note:(pid=201,fd=4)' \
+      'tcp LISTEN 0 128 0.0.0.0:45002 0.0.0.0:* ino:1002 sk:2'
+''')
+    _stub(bin_dir / "readlink", '''case "$1" in
+  fd/3) echo 'socket:[1001]';;
+  fd/4) echo 'socket:[1002]';;
+  *) exec /usr/bin/readlink "$@";;
+esac
+''')
+    done = _guard_with_proc(tmp_path, bin_dir, patterns, collector)
+    assert done.returncode == 0, done.stderr
+    assert [row for row in done.stdout.splitlines() if row.startswith("fd|")] == ["fd|201|3|1001"]
+    assert [port.port for port in ix.parse_guard(done.stdout).ports] == [45001, 45002]
+
+
+@needs_sh
+@pytest.mark.parametrize("collector", ["command", "helper"])
+@pytest.mark.parametrize(
+    "second_scan", ["new_listener", "late_restart", "missing_cgroup", "missing_fd", "empty", "same_listener", "failed"],
+)
+def test_guard_rechecks_sockets_after_their_owner_exits(tmp_path, collector, second_scan):
+    ix = _ix()
+    bin_dir, patterns = _guard_world(tmp_path)
+    container_id = "a" * 64
+    old = 'tcp LISTEN 0 128 0.0.0.0:45001 0.0.0.0:* users:(("python3",pid=201,fd=3)) ino:1001 sk:1'
+    new = 'tcp LISTEN 0 128 0.0.0.0:45002 0.0.0.0:* users:(("python3",pid=202,fd=3)) ino:1002 sk:2'
+    old_cgroup = tmp_path / "proc/201/cgroup"
+    vanished = tmp_path / "owner-vanished"
+    _stub(bin_dir / "readlink", f'''if [ "$1" = fd/3 ]; then
+  if [ "$PWD" = '{old_cgroup.parent}' ] && [ -f '{vanished}' ]; then exit 1; fi
+  echo "socket:[1002]"
+else
+  exec /usr/bin/readlink "$@"
+fi
+''')
+    for pid in (201, 202):
+        cgroup = tmp_path / f"proc/{pid}/cgroup"
+        cgroup.parent.mkdir(parents=True)
+        cgroup.write_text(f"0::/docker/{container_id}\n")
+    if second_scan == "missing_fd":
+        (old_cgroup.parent / "fd").mkdir()
+    retry = {
+        "new_listener": f"echo '{new}'", "late_restart": f"echo '{new}'",
+        "missing_cgroup": f"echo '{new}'", "missing_fd": f"echo '{new}'", "empty": "exit 0",
+        "same_listener": f"echo '{old}'", "failed": "exit 1",
+    }[second_scan]
+    calls = tmp_path / "ss.calls"
+    _stub(bin_dir / "ss", f'''echo "$1" >>'{calls}'
+if [ ! -f '{vanished}' ]; then
+  echo '{old}'
+else
+  {retry}
+fi
+''')
+    _stub(bin_dir / "docker", f'''case "$1" in
+  ps) echo {container_id};;
+  inspect)
+    pid=202
+    if [ ! -f '{vanished}' ]; then
+      touch '{vanished}'
+      case '{second_scan}' in
+        missing_fd) ;;
+        missing_cgroup) rm '{old_cgroup}';;
+        *) rm '{old_cgroup}'; rmdir '{old_cgroup.parent}';;
+      esac
+      if [ '{second_scan}' = late_restart ]; then pid=201; fi
+    fi
+    echo "{container_id}|/homeassistant|ghcr.io/home-assistant/home-assistant:stable|host|$pid";;
+esac
+''')
+    done = _guard_with_proc(tmp_path, bin_dir, patterns, collector)
+    assert done.returncode == 0, done.stderr
+    assert ix.guard_complete(done.stdout)
+    assert old_cgroup.exists() == (second_scan == "missing_fd")
+    expected_calls = ["-H", "-H", "-tulnpe", "-tulnp"] if second_scan == "failed" else ["-H", "-H"]
+    assert calls.read_text().splitlines() == expected_calls
+    snap = ix.parse_guard(done.stdout)
+    if second_scan in {"new_listener", "late_restart", "missing_cgroup", "missing_fd"}:
+        [port] = snap.ports
+        assert (port.port, port.container_id) == (45002, container_id)
+    else:
+        assert snap.ports == []
+        assert snap.ports_unavailable == (second_scan != "empty")
+
+
+@needs_sh
+@pytest.mark.parametrize("collector", ["command", "helper"])
+@pytest.mark.parametrize("second_owner", ["container", "foreign", "multiline"])
+def test_guard_collects_every_owner_of_a_shared_listener(tmp_path, collector, second_owner):
+    ix = _ix()
+    bin_dir, patterns = _guard_world(tmp_path)
+    container_id = "a" * 64
+    fmt = "{{.Id}}|{{.Name}}|{{.Config.Image}}|{{.HostConfig.NetworkMode}}|{{.State.Pid}}"
+    _stub(bin_dir / "docker", f'''case "$1" in
+  ps) echo {container_id};;
+  inspect)
+    [ "$5" = '{fmt}' ] || exit 1
+    echo '{container_id}|/homeassistant|ghcr.io/home-assistant/home-assistant:stable|host|100';;
+esac
+''')
+    proc_dir = tmp_path / "proc"
+    listener_group = f"/docker/{container_id}"
+    second_group = f"{listener_group}/workers" if second_owner == "container" else f"/user.slice/ha-{container_id}.service"
+    if second_owner == "multiline":
+        second_group += f"\n0::{listener_group}"
+    for pid, group in ((100, listener_group), (201, listener_group), (202, second_group)):
+        (proc_dir / str(pid)).mkdir(parents=True)
+        (proc_dir / str(pid) / "cgroup").write_text(f"0::{group}\n")
+    keys = []
+    for port, pids in ((45001, (201, 202)), (45002, (202, 201))):
+        owners = ",".join(f'("python3",pid={pid},fd=3)' for pid in pids)
+        socket = f"tcp LISTEN 0 128 0.0.0.0:{port} 0.0.0.0:* users:({owners}) uid:1000 ino:1001 sk:1"
+        _stub(bin_dir / "ss", f"printf '%s\\n' '{socket}'\n")
+        _stub(bin_dir / "readlink", 'if [ "$1" = fd/3 ]; then echo "socket:[1001]"; else exec /usr/bin/readlink "$@"; fi\n')
+        done = _guard_with_proc(tmp_path, bin_dir, patterns, collector)
+        assert done.returncode == 0, done.stderr
+        keys.append([p.key for p in ix.parse_guard(done.stdout).ports])
+    assert keys == ([["tcp/dyn/home-assistant/homeassistant"]] * 2 if second_owner == "container"
+                    else [["tcp/45001/python3"], ["tcp/45002/python3"]])
+
+
+@needs_sh
+@pytest.mark.parametrize("collector", ["command", "helper"])
+@pytest.mark.parametrize("stalled", ["ps", "inspect"])
+def test_guard_completes_when_docker_stalls(tmp_path, collector, stalled):
+    ix = _ix()
+    bin_dir, patterns = _guard_world(tmp_path)
+    real_timeout = shutil.which("timeout", path="/usr/bin:/bin")
+    if real_timeout is None:
+        pytest.skip("braucht timeout")
+    _stub(bin_dir / "timeout", f'shift 3\nexec {real_timeout} -k 1 0.5 "$@"\n')
+    container_id = "a" * 64
+    calls = tmp_path / "docker.calls"
+    _stub(bin_dir / "docker", f'''echo "$1" >>'{calls}'
+case "$1" in
+  ps) echo {container_id};;
+  inspect) echo '{container_id}|/homeassistant|ghcr.io/home-assistant/home-assistant:stable|host|100';;
+esac
+if [ "$1" = {stalled} ]; then exec sleep 2; fi
+''')
+    helper = _helper_copy(tmp_path, bin_dir)
+    done = (_sh(ix.guard_command(patterns), bin_dir) if collector == "command"
+            else _helper(helper, bin_dir, *ix.guard_args(patterns)))
+    assert done.returncode == 0, done.stderr
+    assert ix.guard_complete(done.stdout)
+    assert calls.read_text().splitlines() == (["ps"] if stalled == "ps" else ["ps", "inspect"])
+    snap = ix.parse_guard(done.stdout)
+    assert ix._sections(done.stdout)["containers"] == ["!unavailable"]
+    assert snap.containers_unavailable
+    assert snap.failed_total == 1
+    assert [p.port for p in snap.ports] == [22]
+    assert str(tmp_path / "etc/passwd") in snap.files
 
 
 @needs_sh
@@ -620,6 +885,47 @@ def test_refresh_keeps_late_source_errors_and_readable_packages(tmp_path, manage
                                  f"@@list\n{package}\nrc list 0\n@@end\n")
         assert status.error is None and status.refresh_error
         assert [p.name for p in status.packages] == ["openssl"]
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="braucht eine POSIX-Shell")
+@pytest.mark.parametrize("source", ["fallback", "helper"])
+@pytest.mark.parametrize("prefix", [
+    pytest.param(r"\033]3008;type=command\007", id="osc-bel"),
+    pytest.param(r"\0302\0235" "3008;type=command" r"\0302\0234", id="utf8-c1-osc"),
+    pytest.param(r"\0235" "0;title" r"\0304\0234" "-end" r"\0234", id="raw-c1-osc"),
+    pytest.param(r"\033[33m", id="csi"),
+    pytest.param(r"\0302\0233" "33m", id="utf8-c1-csi"),
+    pytest.param(r"\0233" "33m", id="raw-c1-csi"),
+    pytest.param(r"\033P1;2|Terminaldaten\033\0134", id="dcs"),
+    pytest.param(r"\0302\0220" "1;2|Terminaldaten" r"\0302\0234", id="utf8-c1-dcs"),
+    pytest.param(r"\0220" "1;2|Terminaldaten" r"\0234", id="raw-c1-dcs"),
+])
+def test_successful_apt_refresh_keeps_formatted_source_warning(tmp_path, source, prefix):
+    from nodvard_deck_ext_shield import updates as up
+
+    message = "Failed to fetch https://mirror.example/InRelease 503 Service Unavailable (ěm Ĝ ĝ)"
+    message_octal = "".join(f"\\0{byte:03o}" for byte in message.encode("utf-8"))
+    apt_get = tmp_path / "apt-get"
+    body = f"printf '%b\\n' '{prefix}Hit:1 https://mirror.example/' 'W: {prefix}{message_octal}' >&2\n"
+    apt_get.write_bytes(f"#!/bin/sh\n{body}".encode("ascii"))
+    apt_get.chmod(0o755)
+    warning = f"W: {message}"
+    path = 'PATH="$PWD:/usr/sbin:/usr/bin:/sbin:/bin"'
+    setup = f'{path}; export PATH; [ "$(command -v apt-get)" = "$PWD/apt-get" ] || exit 1\n'
+    args = [SH, "-s"]
+    command = up.REFRESH_COMMAND
+    if source == "helper":
+        args += ["--", "refresh-packages"]
+        command = SCRIPT.read_text(encoding="ascii").replace(FIXED_PATH, path, 1)
+    result = subprocess.run(args, input=(setup + command + "\n").encode("ascii"), cwd=tmp_path, capture_output=True,
+                            timeout=15, check=True)
+    output = result.stdout.decode("utf-8", errors="replace")
+    status = up.parse_status(f"@@pm\napt\n@@refresh\n{output}rc refresh {result.returncode}\n"
+                             "@@list\nopenssl/stable 3.0.14 amd64\nrc list 0\n@@end\n")
+    assert status.error is None
+    assert [p.name for p in status.packages] == ["openssl"]
+    assert status.refresh_error == f"Nicht alle Paketquellen erreichbar: {warning}"
+    assert output == f"{warning}\n"
 
 
 @needs_sh

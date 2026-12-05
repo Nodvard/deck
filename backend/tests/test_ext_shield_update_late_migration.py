@@ -16,6 +16,10 @@ from nodvard_deck.migrate import alembic_config
 ROOT = Path(__file__).resolve().parents[2]
 PREVIOUS = "d0e1f2a3b4c5"
 REVISION = "e1f2a3b4c5d6"
+ACTION_REVISION = "f2a3b4c5d6e7"
+WATCH_WINDOW_REVISION = "a3b4c5d6e7f8"
+SCAN_START_REVISION = "b4c5d6e7f8a9"
+REOPENED_FINDINGS_REVISION = "24a91c739e62"
 TABLE = "ext_nexus_soc_update_runs"
 
 
@@ -30,15 +34,19 @@ def _keep_logging_setup():
         lg.handlers[:] = handlers
 
 
-def test_late_follow_is_the_only_shield_head():
+def test_reopened_findings_follow_the_watch_window_on_the_shield_branch():
     cfg, _ = alembic_config(repo_root=ROOT)
     script = ScriptDirectory.from_config(cfg)
     revision = script.get_revision(REVISION)
     assert revision.down_revision == PREVIOUS
     labels = script.get_revision(PREVIOUS).branch_labels
     assert revision.branch_labels == labels
+    assert script.get_revision(ACTION_REVISION).down_revision == REVISION
+    assert script.get_revision(WATCH_WINDOW_REVISION).down_revision == ACTION_REVISION
+    assert script.get_revision(REOPENED_FINDINGS_REVISION).down_revision == WATCH_WINDOW_REVISION
+    assert script.get_revision(SCAN_START_REVISION).down_revision == REOPENED_FINDINGS_REVISION
     heads = [script.get_revision(head) for head in script.get_heads()]
-    assert [head.revision for head in heads if labels & head.branch_labels] == [REVISION]
+    assert [head.revision for head in heads if labels & head.branch_labels] == [SCAN_START_REVISION]
 
 
 def test_column_matches_the_model_and_keeps_runs(tmp_path, monkeypatch):
@@ -66,7 +74,35 @@ def test_column_matches_the_model_and_keeps_runs(tmp_path, monkeypatch):
         command.upgrade(cfg, REVISION)
         with sqlite3.connect(db_path) as db:
             columns = {row[1]: bool(row[3]) for row in db.execute(f"PRAGMA table_info({TABLE})")}
-            assert columns == {column.name: not column.nullable for column in UpdateRunRecord.__table__.columns}
+            expected = {
+                column.name: not column.nullable
+                for column in UpdateRunRecord.__table__.columns if column.name not in {"action_id", "action_result"}
+            }
+            assert columns == expected
+            assert db.execute(f"SELECT * FROM {TABLE}").fetchall() == [(*before[0], None)]
+
+        command.upgrade(cfg, WATCH_WINDOW_REVISION)
+        with sqlite3.connect(db_path) as db:
+            assert {"action_id", "action_result"} <= {row[1] for row in db.execute(f"PRAGMA table_info({TABLE})")}
+            assert "watch_window_min" in {row[1] for row in db.execute("PRAGMA table_info(ext_nexus_soc_scans)")}
+            assert db.execute(f"SELECT * FROM {TABLE}").fetchall() == [(*before[0], None, None, None)]
+            findings_table = "ext_nexus_soc_findings"
+            db.execute(
+                f"INSERT INTO {findings_table} (id, host_id, host_name, path, signature, status, detected_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("f_alt", "h1", "eins", "/srv/datei", "X", "detected", "2026-11-02 08:00:00"),
+            )
+            findings_before = db.execute(f"SELECT * FROM {findings_table}").fetchall()
+
+        command.upgrade(cfg, REOPENED_FINDINGS_REVISION)
+        with sqlite3.connect(db_path) as db:
+            assert db.execute(f"SELECT * FROM {findings_table}").fetchall() == [(*findings_before[0], 0)]
+
+        command.downgrade(cfg, REVISION)
+        with sqlite3.connect(db_path) as db:
+            assert db.execute(f"SELECT * FROM {findings_table}").fetchall() == findings_before
+            assert "watch_window_min" not in {row[1] for row in db.execute("PRAGMA table_info(ext_nexus_soc_scans)")}
+            assert {row[1]: bool(row[3]) for row in db.execute(f"PRAGMA table_info({TABLE})")} == expected
             assert db.execute(f"SELECT * FROM {TABLE}").fetchall() == [(*before[0], None)]
 
         command.downgrade(cfg, PREVIOUS)

@@ -65,6 +65,46 @@ async def test_direct_ssh_calls_require_gate_approval_before_connecting(handle, 
     handle._connection.assert_not_awaited()
 
 
+@pytest.mark.parametrize("identity", [None, "server-key-h1"])
+@pytest.mark.parametrize("terminal_controls", [False, True])
+async def test_run_keeps_target_binding_and_terminal_controls(handle, identity, terminal_controls):
+    with gate.authorized_ssh(HOST.id, operations=frozenset({"command"}), ext_id="test-ext"):
+        result = await handle.run(
+            HOST, "uname -r", timeout_s=15, log_command="Status",
+            expected_ssh_identity=identity, terminal_controls=terminal_controls,
+        )
+
+    binding = {} if identity is None else {"expected_ssh_identity": identity}
+    handle._connection.assert_awaited_once_with(HOST, **binding)
+    ssh.run.assert_awaited_once_with(
+        handle._connection.return_value, "uname -r", timeout_s=15, stdin=None,
+        posix_shell=True, terminal_controls=terminal_controls,
+    )
+    assert (result.exit_code, result.stdout, result.stderr) == (0, "fertig", "")
+
+
+@pytest.mark.parametrize("identity", [None, "server-key-h1"])
+@pytest.mark.parametrize("stop", [False, True])
+async def test_run_checks_state_after_connecting(handle, identity, stop):
+    async def check():
+        binding = {} if identity is None else {"expected_ssh_identity": identity}
+        handle._connection.assert_awaited_once_with(HOST, **binding)
+        ssh.run.assert_not_awaited()
+        if stop:
+            raise RuntimeError("Ordner ausgenommen")
+
+    before_send = AsyncMock(side_effect=check)
+    with gate.authorized_ssh(HOST.id, operations=frozenset({"command"}), ext_id="test-ext"):
+        if stop:
+            with pytest.raises(RuntimeError, match="Ordner ausgenommen"):
+                await handle.run(HOST, "uname -r", expected_ssh_identity=identity, before_send=before_send)
+            ssh.run.assert_not_awaited()
+        else:
+            await handle.run(HOST, "uname -r", expected_ssh_identity=identity, before_send=before_send)
+            ssh.run.assert_awaited_once()
+    before_send.assert_awaited_once_with()
+
+
 @pytest.mark.parametrize("operation", OPERATIONS)
 async def test_manifest_permission_is_still_required(handle, operation):
     handle._perm = _PermissionChecker("test-ext", [])

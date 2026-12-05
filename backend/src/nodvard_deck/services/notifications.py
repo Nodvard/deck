@@ -211,6 +211,15 @@ def is_foreign_account_notice(payload: dict, viewer_id: str) -> bool:
 def body_for(row: Notification, viewer_id: str | None) -> str:
     """Text der Meldung; mit `viewer_id` ohne den Namen eines anderen Kontos, das sie ausgelöst hat."""
     payload = row.payload or {}
+    # Gespeicherte Meldungen zu Skriptfehlern können geschützte Laufdetails enthalten.
+    if row.source_ext_id == "scripts" and (
+        payload.get("notification_type") == "scripts.failed"
+        or (row.correlation_id or "").startswith("scripts-failed:")
+    ):
+        return (
+            "Ein geplanter Skriptlauf ist fehlgeschlagen. Den Grund siehst du in den Laufdetails, "
+            "wenn du Serverbefehle ausführen darfst."
+        )
     actor = payload.get("actor_id")
     if viewer_id is None or actor is None or actor == viewer_id:
         return row.body
@@ -279,25 +288,31 @@ async def unread_count(session: AsyncSession, *, viewer_id: str | None = None) -
     return await notification_count(session, unread=True, viewer_id=viewer_id)
 
 
-async def mark_all_read(session: AsyncSession) -> int:
+async def mark_all_read(session: AsyncSession, *, viewer_id: str | None = None) -> int:
     """Für "Alle als gelesen": ein UPDATE statt einer ID-Liste, die der Client erst vollständig laden müsste."""
     from sqlalchemy import update
 
     from ..db import utcnow
 
-    result = await session.execute(
-        update(Notification).where(Notification.read_at.is_(None)).values(read_at=utcnow())
-    )
+    stmt = update(Notification).where(Notification.read_at.is_(None))
+    if viewer_id is not None:
+        stmt = stmt.where(own_accounts_only(viewer_id))
+    result = await session.execute(stmt.values(read_at=utcnow()))
     await session.flush()
     return int(result.rowcount or 0)
 
 
-async def mark_read(session: AsyncSession, notification_ids: list[str]) -> int:
+async def mark_read(
+    session: AsyncSession, notification_ids: list[str], *, viewer_id: str | None = None
+) -> int:
     from ..db import utcnow
 
     count = 0
     for notification_id in notification_ids:
-        row = await session.get(Notification, notification_id)
+        stmt = select(Notification).where(Notification.id == notification_id)
+        if viewer_id is not None:
+            stmt = stmt.where(own_accounts_only(viewer_id))
+        row = (await session.execute(stmt)).scalar_one_or_none()
         if row is not None and row.read_at is None:
             row.read_at = utcnow()
             count += 1
@@ -325,9 +340,14 @@ async def delete_notification(session: AsyncSession, notification_id: str) -> st
     return None if detail is None else detail["title"]
 
 
-async def delete_for_log(session: AsyncSession, notification_id: str) -> dict[str, Any] | None:
+async def delete_for_log(
+    session: AsyncSession, notification_id: str, *, viewer_id: str | None = None
+) -> dict[str, Any] | None:
     """Löscht eine Meldung und gibt das Detail fürs Protokoll zurück, bei Kontomeldungen mit Art und Konto."""
-    row = await session.get(Notification, notification_id)
+    stmt = select(Notification).where(Notification.id == notification_id)
+    if viewer_id is not None:
+        stmt = stmt.where(own_accounts_only(viewer_id))
+    row = (await session.execute(stmt)).scalar_one_or_none()
     if row is None:
         return None
     payload = row.payload or {}
@@ -349,17 +369,20 @@ class DeleteProgress:
 
 async def delete_read(
     session: AsyncSession, *, chunk_size: int = 5000, pause: float = 0.05, progress: DeleteProgress | None = None,
+    viewer_id: str | None = None,
 ) -> int:
     """Löscht alle gelesenen Meldungen und gibt die Anzahl zurück, in Häppchen mit Commit dazwischen.
     In einer Transaktion hielte ein großer Bestand (100 000 Meldungen, rund 10 s) die Schreibsperre so lange, dass andere
     Schreiber nach 5 s scheitern. Wirft ein Häppchen, nennt `progress.deleted`, was schon weg ist."""
     total = 0
     while True:
+        stmt = select(Notification.id).where(Notification.read_at.isnot(None))
+        if viewer_id is not None:
+            stmt = stmt.where(own_accounts_only(viewer_id))
         ids = list(
             (
                 await session.execute(
-                    select(Notification.id).where(Notification.read_at.isnot(None))
-                    .order_by(Notification.id).limit(chunk_size)
+                    stmt.order_by(Notification.id).limit(chunk_size)
                 )
             ).scalars().all()
         )

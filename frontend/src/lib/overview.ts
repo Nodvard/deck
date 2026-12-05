@@ -39,6 +39,7 @@ export interface HostOut {
   /** Wann sich Nodvard Deck zuletzt wirklich mit dem Standard-Zugang angemeldet hat; `null`: noch nie belegt. */
   login_ok_at?: string | null;
   provider_ext_id: string | null;
+  provider_ref?: string | null;
   /** `server`, `vm` oder `lxc` (Gruppen und Plaketten, `hostKind.tsx`); fehlt bei älteren Servern. */
   category?: string;
   /** Bei einem Gast: auf welchem Host er läuft (Name beim Anbieter). */
@@ -84,6 +85,8 @@ export interface LatestMetricsOut {
 
 export interface ServiceOut {
   id: string;
+  /** Stabile Kennung innerhalb der Kataloge. Fehlt bei älteren Servern. */
+  catalog_key?: string | null;
   name: string;
   host: string | null;
   host_id: string | null;

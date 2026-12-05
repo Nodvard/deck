@@ -142,8 +142,8 @@ async def get_unread_count(session: SessionDep, user: CurrentUser) -> dict[str, 
     dependencies=[Depends(require_permission("notifications.write"))],
     responses=error_responses(401, 403, 507),
 )
-async def mark_all_read(session: SessionDep) -> dict[str, int]:
-    return {"marked": await notifications_service.mark_all_read(session)}
+async def mark_all_read(session: SessionDep, user: CurrentUser) -> dict[str, int]:
+    return {"marked": await notifications_service.mark_all_read(session, viewer_id=_viewer_id(user))}
 
 
 @router.post(
@@ -156,7 +156,7 @@ async def delete_read_notifications(session: SessionDep, user: CurrentUser) -> d
     dazwischen; scheitert eines, steht der Stand bis dahin als `failure` mit `interrupted` im Protokoll."""
     progress = notifications_service.DeleteProgress()
     try:
-        deleted = await notifications_service.delete_read(session, progress=progress)
+        deleted = await notifications_service.delete_read(session, progress=progress, viewer_id=_viewer_id(user))
     except (Exception, asyncio.CancelledError):
         if progress.deleted:
             await _audit_interrupted_delete(session, user.id, progress.deleted)
@@ -180,8 +180,8 @@ async def get_notification(notification_id: str, session: SessionDep, user: Curr
     dependencies=[Depends(require_permission("notifications.write"))],
     responses=error_responses(401, 403, 507),
 )
-async def mark_read(payload: MarkReadIn, session: SessionDep) -> dict[str, int]:
-    count = await notifications_service.mark_read(session, payload.ids)
+async def mark_read(payload: MarkReadIn, session: SessionDep, user: CurrentUser) -> dict[str, int]:
+    count = await notifications_service.mark_read(session, payload.ids, viewer_id=_viewer_id(user))
     return {"marked": count}
 
 
@@ -192,7 +192,7 @@ async def mark_read(payload: MarkReadIn, session: SessionDep) -> dict[str, int]:
     responses=error_responses(401, 403, 404, 507),
 )
 async def delete_notification(notification_id: str, session: SessionDep, user: CurrentUser) -> Response:
-    detail = await notifications_service.delete_for_log(session, notification_id)
+    detail = await notifications_service.delete_for_log(session, notification_id, viewer_id=_viewer_id(user))
     if detail is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unbekannte Benachrichtigung.")
     await _audit_deleted(session, user, target_id=notification_id, detail=detail)

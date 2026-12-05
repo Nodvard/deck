@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import pytest
@@ -96,3 +97,27 @@ def test_keine_emojis_ausserhalb_der_ausnahmeliste(emoji_hits):
 def test_ausnahmeliste_ohne_veraltete_eintraege(emoji_hits):
     stale = sorted(path for path in ALLOWED if path not in emoji_hits)
     assert not stale, "Kein Emoji mehr in diesen Dateien, Einträge aus ALLOWED löschen:\n" + "\n".join(stale)
+
+
+def test_keine_eingecheckten_pr_beschreibungen():
+    if shutil.which("git") is None or not (REPO / ".git").exists():
+        pytest.skip("kein Git-Checkout")
+    listed = subprocess.run(
+        ["git", "ls-files", "-z"], cwd=REPO, capture_output=True, check=True
+    ).stdout.decode("utf-8")
+    problems = [
+        path for path in listed.split("\0")
+        if "/" not in path
+        and any(fnmatchcase(path, pattern) for pattern in (".pr-description*.txt", "pr-description*.txt"))
+    ]
+    assert not problems, f"Eingecheckte PR-Beschreibungen: {problems}"
+
+
+@pytest.mark.parametrize("name", [".pr-description.txt", ".pr-description-940.txt", "pr-description.txt", "pr-description-940.txt"])
+def test_pr_beschreibungen_werden_ignoriert(name):
+    if shutil.which("git") is None or not (REPO / ".git").exists():
+        pytest.skip("kein Git-Checkout")
+    result = subprocess.run(
+        ["git", "check-ignore", "--no-index", name], cwd=REPO, capture_output=True, check=False
+    )
+    assert result.returncode == 0, f"{name} wird nicht ignoriert"

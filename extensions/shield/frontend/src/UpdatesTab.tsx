@@ -60,7 +60,7 @@ interface UpdateState {
   checked_at: number | null;
   /** Letzter Versuch, auch fehlgeschlagen (fehlt bei älteren Ständen). */
   attempted_at?: number | null;
-  /** Neustart ausgelöst; die nächste erfolgreiche Prüfung ersetzt den Stand und entfernt das Feld. */
+  /** Neustart steht noch aus. */
   reboot_pending_since?: number;
   /** Offene Updates, die den Docker-Dienst neu starten (fehlt, wenn keine dabei sind). */
   docker_packages?: { all: string[]; security: string[] };
@@ -90,6 +90,8 @@ interface HostUpdates {
   status: UpdateState | null;
   checking: boolean;
   busy: string | null;
+  /** Neustart steht noch aus, auch wenn noch kein Paketstand vorliegt. */
+  reboot_pending_since?: number | null;
   /** Der letzte Prüfversuch liegt vor dem zuletzt fälligen Zeitpunkt des Zeitplans – die geplante Prüfung ist für diesen Server ausgeblieben. */
   check_overdue?: boolean;
   /** „Alle einspielen“ nimmt hier vermutlich dist-upgrade (Proxmox, Einstellung an): Zurückgehaltene kommen dann mit. */
@@ -635,7 +637,7 @@ export function UpdatesTab({ canManage }: { canManage: boolean }) {
           const running = pending[h.host_id] ?? (h.busy as Mode | null);
           // Nach „Neu starten“ gilt der alte Stand nicht mehr – nicht erneut „Neustart nötig“
           // samt Knopf anzeigen, bis eine Prüfung den neuen Stand geholt hat.
-          const rebootSince = st?.reboot_pending_since;
+          const rebootSince = h.reboot_pending_since ?? st?.reboot_pending_since;
           const needsReboot = readable && st.reboot_required && !rebootSince;
           const isOpen = open === h.host_id;
           const notes = updateNotes(st, h.full_upgrade);

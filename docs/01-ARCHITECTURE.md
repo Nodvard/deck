@@ -292,7 +292,7 @@ setzen eine eigene Migration mit geprüftem Rückweg voraus; die zugesagte API-K
 | Neu | Alt | Wie der alte weiterlebt |
 |---|---|---|
 | Erweiterungs-Pakete `nodvard_deck_ext_<id>` | `lattice_ext_<id>` | Kein Alias für die eingebauten (der `entrypoint` kommt frisch aus `extension.toml`); fremde Pakete mit altem Namen laden weiter |
-| Umgebungsvariablen `NODVARD_DECK_*` | `LATTICE_*` | Werden nicht mehr gelesen, nur erkannt: Hinweis für den Inhaber in der Übersicht, bei Datenbezug startet Deck nicht (Notseite). Compose-Dateien und Deploy-Skripte setzen `LATTICE_PORT`/`LATTICE_DNS_*` noch ein |
+| Umgebungsvariablen `NODVARD_DECK_*` | `LATTICE_*` | Werden nicht mehr gelesen, nur erkannt: Hinweis für den Inhaber in der Übersicht, bei Datenbezug startet Deck nicht (Notseite). Auch Compose-Dateien und Deploy-Skripte setzen sie nicht mehr ein, außer `LATTICE_PORT` als Rückfall in den Standalone-Compose-Dateien; `pi_switch.sh` benennt sie in `deploy/.env` um, `deploy_pi.sh` und `export_public.sh` brechen bei einem alten Namen ohne neuen ab |
 
 **Entfernt mit 0.12 (vor dem Versprechen für 1.0):**
 

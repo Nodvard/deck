@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 import subprocess
 import sys
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,13 +44,22 @@ async def ctx():
 
     try:
         yield SimpleNamespace(
-            db=SimpleNamespace(session=session), exec=SimpleNamespace(run=AsyncMock()),
+            db=SimpleNamespace(session=session),
+            exec=SimpleNamespace(run=AsyncMock(), read_access=lambda host: nullcontext()),
             settings=SimpleNamespace(core=AsyncMock(return_value=None), get=AsyncMock(return_value={})),
             audit=SimpleNamespace(log=AsyncMock()), notify=SimpleNamespace(send=AsyncMock()),
             ws=SimpleNamespace(broadcast=AsyncMock()),
         )
     finally:
         await engine.dispose()
+
+
+@pytest.mark.parametrize("manager", ["apt", "dnf", "apk"])
+def test_missing_list_exit_code_is_a_detection_error(manager):
+    from nodvard_deck_ext_shield import updates
+
+    status = updates.parse_status(f"@@pm\n{manager}\n@@list\n@@end\n")
+    assert status.error and status.error_kind == "detection" and not status.unsupported
 
 
 @pytest.mark.parametrize("output", [
@@ -78,16 +88,47 @@ def test_successful_empty_update_lists(manager, code):
     ("@@pm\napt\n@@list\nrc list 100\n@@end\n", 0),
     ("@@pm\napt\n@@list\n", 0),
     ("@@pm\napt\n@@list\nrc list 0\n@@end\n", 1),
+    pytest.param("@@pm\napt\n@@list\nListing... Done\n@@end\n", 0, id="missing-list-exit-code"),
+    pytest.param(
+        "@@pm\napt\n@@list\nListing... Done\n"
+        "openssl/stable-security 3.0.14 amd64 [upgradable from: 3.0.13]\n"
+        "\x1b]0;Paketprüfung\n@@list\n\x07\nrc list 0\n@@end\n",
+        0,
+        id="duplicate-list-in-osc",
+    ),
 ])
 async def test_failed_update_check_keeps_successful_baseline(ctx, output, code):
     from nodvard_deck_ext_shield.patching import UpdateCenter, load_baseline, save_baseline
 
-    old = {"manager": "apt", "count": 2, "packages": [{"name": "openssl"}, {"name": "curl"}], "checked_at": 1.0}
+    old = {"manager": "apt", "count": 2, "security_count": 1, "checked_at": 1.0,
+           "packages": [{"name": "openssl", "security": True}, {"name": "curl", "security": False}]}
     await save_baseline(ctx, "h1", "updates", old)
     ctx.exec.run.return_value = SimpleNamespace(stdout=output, stderr="", exit_code=code)
-    data = await UpdateCenter(ctx, None).check_host(SimpleNamespace(id="h1"), refresh=False)
+    host = SimpleNamespace(id="h1", name="testserver", display_name=None)
+    data = await UpdateCenter(ctx, None).check_host(host, refresh=False)
+    ctx.exec.run.assert_awaited_once()
+    assert data["error_kind"] == "detection"
+    assert data["error"].startswith("Server testserver, Schritt ")
     assert data["error"] and data["attempted_at"] > old["checked_at"]
     assert {key: data[key] for key in old} == old
+    assert await load_baseline(ctx, "h1", "updates") == data
+
+
+@pytest.mark.asyncio
+async def test_update_check_accepts_preamble_before_package_manager(ctx):
+    from nodvard_deck_ext_shield.patching import UpdateCenter, load_baseline, save_baseline
+
+    await save_baseline(ctx, "h1", "updates", {"manager": "apt", "count": 0, "packages": [], "checked_at": 1.0})
+    output = (
+        "\x1b]0;Paketprüfung\n@@list\n\x07\n"
+        "@@pm\napt\n@@list\nopenssl/stable-security 3.0.14 amd64 [upgradable from: 3.0.13]\nrc list 0\n@@end\n"
+    )
+    ctx.exec.run.return_value = SimpleNamespace(stdout=output, stderr="", exit_code=0)
+
+    data = await UpdateCenter(ctx, None).check_host(SimpleNamespace(id="h1"), refresh=False)
+
+    assert data["error"] is None and data["checked_at"] > 1.0
+    assert [package["name"] for package in data["packages"]] == ["openssl"]
     assert await load_baseline(ctx, "h1", "updates") == data
 
 
@@ -96,6 +137,8 @@ async def test_failed_update_check_keeps_successful_baseline(ctx, output, code):
 def test_update_command_reports_package_manager_exit(tmp_path, manager, code, error):
     from nodvard_deck_ext_shield import updates
 
+    for name in ("awk", "sed", "cut", "uname", "ls", "cat"):
+        (tmp_path / name).symlink_to(shutil.which(name))
     programs = {"apt-get": "exit 0", "apt": f"exit {code}"} if manager == "apt" else {manager: f"exit {code}"}
     for name, body in programs.items():
         program = tmp_path / name

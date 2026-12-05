@@ -47,7 +47,7 @@ class _Ctx:
         self.hosts = SimpleNamespace(get=self._get)
         self.exec = ReadingExec(ext_id="shield", run=self._run)
         self.db = SimpleNamespace(session=self._session)
-        self.actions = SimpleNamespace(propose=self._propose)
+        self.actions = SimpleNamespace(propose=self._propose, execution_id=lambda: None, list=self._keine)
         self.settings = SimpleNamespace(get=self._settings)
         self.settings_value: dict = {}
         self.ws = SimpleNamespace(broadcast=self._noop)
@@ -57,7 +57,11 @@ class _Ctx:
     async def _get(self, host_id):
         return self._host if host_id == "h1" else None
 
-    async def _run(self, host, command, timeout_s=60):
+    async def _run(self, host, command, timeout_s=60, *, terminal_controls=False, before_send=None):
+        if before_send is not None:
+            await before_send()
+        if command == av.STATUS_COMMAND:
+            assert terminal_controls
         if command == ix.DECK_ADDRESS_COMMAND:
             if self.deck_address is None:
                 raise ConnectionError("Server antwortet nicht")
@@ -79,6 +83,9 @@ class _Ctx:
     async def _settings(self):
         return self.settings_value
 
+    async def _keine(self, **kw):
+        return []
+
     async def _noop(self, *a, **k):
         return None
 
@@ -91,7 +98,10 @@ class _Updates:
         self.manager = "apt"
         self.runs: list[tuple[str, str]] = []
         self.plans: list[list[str] | None] = []
+        self.execution_ids: list[str | None] = []
+        self.deferred: list[bool] = []
         self.blocked: dict[str, str] | Exception = {}
+        self.proposing_upgrades: set[str] = set()
 
     async def plan(self, host, mode):
         return self.manager, list(self.security) if mode == "security" else []
@@ -101,10 +111,14 @@ class _Updates:
             raise self.blocked
         return dict(self.blocked)
 
-    async def execute(self, host, mode, *, command, trigger, plan=None):
+    async def execute_action(self, host, mode, *, command, plan, action_id, defer_reboot=False):
+        from nodvard_sdk import ActionResult
+
         self.runs.append((mode, command))
         self.plans.append(plan)
-        return True, "fertig", "", 0
+        self.execution_ids.append(action_id)
+        self.deferred.append(defer_reboot)
+        return ActionResult(success=True, output="fertig", exit_code=0)
 
 
 @pytest.fixture
@@ -355,10 +369,107 @@ async def test_install_click_uses_the_package_key(soc, package):
     assert (await soc.executor.execute(req)).success
     assert soc.ctx.commands == [
         av.RPM_OSTREE_GUARD
-        + av.via_helper(["install", package], av.INSTALL_COMMANDS[package], version=av.HELPER_ACTION_VERSION)
+        + av.via_helper(["install", package], av.INSTALL_COMMANDS[package], version=av.HELPER_INSTALL_VERIFY_VERSION)
     ]
     sig = await _click(soc, "/defender/hosts/h1/install", {"package": "signatures"})
     assert sig.risk == Risk.LOW and sig.payload["command"] == av.INSTALL_COMMANDS["signatures"]
+
+
+@pytest.mark.asyncio
+async def test_install_with_an_outdated_root_helper_explains_setup(soc):
+    req = await _click(soc, "/defender/hosts/h1/install", {"package": "lynis"})
+    soc.ctx.next_result = SimpleNamespace(exit_code=126, stdout="@@noroot\n@@noroot-helper 31\n", stderr="", duration_ms=5)
+    result = await soc.executor.execute(req)
+    assert not result.success and result.exit_code == 126 and result.duration_ms == 5
+    assert "Version 31" in result.error and "neu einrichten" in result.error
+    assert "@@" not in result.error and result.output is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("package", "message"), [
+    ("lynis", "Die Installation ist fehlgeschlagen."),
+    ("signatures", "Die Aktualisierung der Virensignaturen ist fehlgeschlagen."),
+])
+async def test_install_error_uses_a_fixed_fallback(soc, package, message):
+    req = await _click(soc, "/defender/hosts/h1/install", {"package": package})
+    soc.ctx.next_result = SimpleNamespace(
+        exit_code=1, stdout="Paketstatus: " + "x" * 10_000 + "\n", stderr="Paket fehlt\n", duration_ms=5,
+    )
+    result = await soc.executor.execute(req)
+    assert not result.success and result.output is None
+    assert result.error == message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("controls", ["", "\x1b]3008;type=command\x07"])
+@pytest.mark.parametrize(("init_output", "exit_code", "expected"), [
+    ("", 255, None),
+    ("@@init\n", 255, None),
+    ("@@init\nunerwartet\n", 255, None),
+    ("@@init\nnone\n@@end\n", 0, "none"),
+    ("@@init\nopenrc\n@@end\n", 0, "openrc"),
+    ("@@init\nsystemd\n@@end\n", 0, "systemd"),
+])
+async def test_host_status_reports_only_recognized_init_systems(soc, controls, init_output, exit_code, expected):
+    host = await soc.ctx.hosts.get("h1")
+    soc.ctx.next_result = SimpleNamespace(
+        exit_code=exit_code, stdout=f"{controls}@@clam\nClamAV 1.4.3\n{controls}{init_output}", stderr="", duration_ms=5,
+    )
+    status = await soc.defender.host_status(host)
+    assert status["reachable"] and status["clamav_installed"]
+    assert status.get("init_system") == expected
+
+
+@pytest.mark.parametrize("outcome", ["systemd", "none", "target_changed", "unreachable"])
+async def test_host_status_keeps_init_system_and_ssh_binding(soc, monkeypatch, outcome):
+    from unittest.mock import AsyncMock
+
+    from nodvard_sdk.errors import ActionBlocked
+    from nodvard_deck_ext_shield.defender import ExcludeRefused, STATUS_TIMEOUT
+
+    host = await soc.ctx.hosts.get("h1")
+    probe = AsyncMock(return_value=SimpleNamespace(
+        stdout=f"@@clam\nClamAV 1.4.3\n@@init\n{outcome}\n@@end\n",
+    ))
+    if outcome == "target_changed":
+        probe.side_effect = ActionBlocked("ssh_target_changed", "Das SSH-Ziel hat sich geändert.")
+    elif outcome == "unreachable":
+        probe.side_effect = OSError("Server nicht erreichbar")
+    monkeypatch.setattr(soc.ctx.exec, "run", probe)
+    soc.defender._status_cache[host.id] = (9e18, {"init_system": "openrc"})
+
+    if outcome == "target_changed":
+        with pytest.raises(ExcludeRefused, match="SSH-Ziel"):
+            await soc.defender.host_status(host, expected_ssh_identity="server-key-h1")
+    else:
+        status = await soc.defender.host_status(host, expected_ssh_identity="server-key-h1")
+        assert status["reachable"] is (outcome != "unreachable")
+        if outcome != "unreachable":
+            assert status["clamav_installed"] and status["init_system"] == outcome
+    probe.assert_awaited_once_with(
+        host, av.STATUS_COMMAND, timeout_s=STATUS_TIMEOUT, expected_ssh_identity="server-key-h1", terminal_controls=True,
+    )
+    assert host.id not in soc.defender._status_cache
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_code", [0, 1])
+async def test_install_result_only_returns_fixed_messages(soc, exit_code):
+    req = await _click(soc, "/defender/hosts/h1/install", {"package": "lynis"})
+    mirror_password = "fixture-only-password"
+    soc.ctx.next_result = SimpleNamespace(
+        exit_code=exit_code,
+        stdout='Debug: password="erster Teil und zweiter Teil"\nLynis wurde nicht aufrufbar installiert.\n',
+        stderr=f"Paketquelle https://fixture-user:{mirror_password}@mirror.example/debian nicht erreichbar\n",
+        duration_ms=5,
+    )
+    result = await soc.executor.execute(req)
+    assert result.success is (exit_code == 0)
+    assert result.exit_code == exit_code and result.duration_ms == 5
+    assert "zweiter Teil" not in (result.output or "")
+    assert "zweiter Teil" not in (result.error or "")
+    assert result.output == (None if exit_code else "Lynis wurde installiert.")
+    assert result.error == ("Lynis wurde nicht aufrufbar installiert." if exit_code else None)
 
 
 @pytest.mark.asyncio
@@ -394,6 +505,44 @@ async def test_upgrade_and_reboot_clicks_build_the_same_command(soc):
     soc.updates.security = []
     r = await soc.client.post("/defender/hosts/h1/upgrade", json={"mode": "security"})
     assert r.status_code == 409 and r.json()["detail"] == "Keine Sicherheitsupdates offen."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["all", "security", "reboot"])
+@pytest.mark.parametrize("defer_reboot", [None, False])
+async def test_old_update_proposals_keep_the_execute_action_signature(soc, monkeypatch, mode, defer_reboot):
+    req = await _click(soc, "/defender/hosts/h1/upgrade", {"mode": mode})
+    if defer_reboot is not None:
+        req.payload["defer_reboot"] = defer_reboot
+    soc.ctx.actions.execution_id = lambda: "a1"
+    execute_action = soc.updates.execute_action
+
+    async def execute(host, mode, *, command, plan, action_id):
+        return await execute_action(host, mode, command=command, plan=plan, action_id=action_id)
+
+    monkeypatch.setattr(soc.updates, "execute_action", execute)
+
+    result = await soc.executor.execute(req)
+
+    assert result.success and result.exit_code == 0 and result.output == "fertig"
+    assert soc.updates.runs == [(mode, req.payload["command"])]
+    assert soc.updates.execution_ids == ["a1"]
+    assert soc.updates.deferred == [False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["all", "reboot"])
+@pytest.mark.parametrize("defer_reboot", [False, True])
+async def test_update_executor_keeps_execution_id_and_reboot_approval(soc, mode, defer_reboot):
+    req = await _click(soc, "/defender/hosts/h1/upgrade", {"mode": mode})
+    req.payload["defer_reboot"] = defer_reboot
+    soc.ctx.actions.execution_id = lambda: "a1"
+
+    result = await soc.executor.execute(req)
+
+    assert result.success and result.exit_code == 0 and result.output == "fertig"
+    assert soc.updates.execution_ids == ["a1"]
+    assert soc.updates.deferred == [defer_reboot and mode != "reboot"]
 
 
 async def test_a_security_proposal_is_not_run_once_one_of_its_packages_is_held_back(soc):

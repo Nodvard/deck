@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 from exec_gate_helpers import execute_approved
 from nodvard_deck.core import ssh
+from nodvard_sdk import ExecResult
 from nodvard_sdk import Host as SdkHost
 
 WRAPPED_RE = re.compile(rb"(@@nodvard-ende-[0-9a-f]{32})(.*)\1", re.DOTALL)
@@ -41,12 +42,14 @@ def login_shell(name: str, tmp_path: Path, path: str | None = None) -> tuple[lis
 
 
 class _Conn:
-    def __init__(self) -> None:
+    def __init__(self, stdout: bytes = b"", stderr: bytes = b"") -> None:
         self.calls: list[tuple[str, dict]] = []
+        self.stdout = stdout
+        self.stderr = stderr
 
     async def run(self, command, **kwargs):
         self.calls.append((command, kwargs))
-        return SimpleNamespace(exit_status=0, stdout=b"", stderr=b"")
+        return SimpleNamespace(exit_status=0, stdout=self.stdout, stderr=self.stderr)
 
 
 async def _sent(command: str, **kwargs) -> tuple[str, dict]:
@@ -54,6 +57,65 @@ async def _sent(command: str, **kwargs) -> tuple[str, dict]:
     await ssh.run(conn, command, **kwargs)
     [(sent, options)] = conn.calls
     return sent, options
+
+
+@pytest.mark.asyncio
+async def test_run_preserves_utf8_paths_without_normalizing_invalid_bytes():
+    conn = _Conn(stdout=b"/tmp/datei\x9d.log", stderr="/tmp/datei\x9d.log".encode())
+
+    _, stdout, stderr = await ssh.run(conn, "true")
+
+    assert stdout == "/tmp/datei\ufffd.log"
+    assert stderr == "/tmp/datei\x9d.log"
+
+
+@pytest.mark.asyncio
+async def test_run_preserves_c1_osc_bytes_for_protocol_parsers():
+    conn = _Conn(
+        stdout=b"\x9d3008;type=command\x9c@@rc=0\n",
+        stderr=b"\x9d0;titel\x1b\\" + "Üĝ ".encode() + b"\xe2\x82\n",
+    )
+    code, stdout, stderr = await ssh.run(conn, "true", terminal_controls=True)
+    result = ExecResult(exit_code=code, stdout=stdout, stderr=stderr, duration_ms=1)
+    assert result.stdout_text == "@@rc=0\n"
+    assert result.stderr_text == "Üĝ \ufffd\n"
+    assert stdout == "\x9d3008;type=command\x9c@@rc=0\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_controls", [False, True])
+@pytest.mark.parametrize("closed", [False, True])
+async def test_exec_handle_preserves_partial_output_and_connection_state(
+    monkeypatch, db_session, terminal_controls, closed,
+):
+    from nodvard_deck.ext import context
+
+    seen = {}
+
+    async def run(command, **kwargs):
+        seen.update(kwargs)
+        return SimpleNamespace(exit_status=None, stdout=b"\x9d0;titel\x9cAusgabe\n", stderr="Grüße\n".encode())
+
+    conn = SimpleNamespace(run=run, is_closed=lambda: closed)
+
+    async def connection(_self, _host):
+        return conn
+
+    monkeypatch.setattr(context.ExecHandle, "_connection", connection)
+    handle = context.ExecHandle(context._PermissionChecker("test-ext", ["hosts.execute"]), settings=None)
+    host = SdkHost(id="h1", name="h1", display_name="h1", address="192.0.2.1")
+    result = await execute_approved(
+        db_session, lambda: handle.run(host, "true", terminal_controls=terminal_controls), host_id=host.id,
+    )
+
+    assert seen == {"check": False, "encoding": None, "env": {"TERM": "dumb"}}
+    assert result.exit_code == -1 and result.connection_lost is closed
+    assert result.stderr == "Grüße\n"
+    if terminal_controls:
+        assert result.stdout == "\x9d0;titel\x9cAusgabe\n"
+        assert result.stdout_text == "Ausgabe\n"
+    else:
+        assert result.stdout == "\ufffd0;titel\ufffdAusgabe\n"
 
 
 # ---------------------------------------------------------------------------
@@ -71,7 +133,7 @@ async def _sent(command: str, **kwargs) -> tuple[str, dict]:
 async def test_the_limit_counts_utf8_bytes_of_the_original_command(command, inline):
     sent, options = await _sent(command)
     if inline:
-        assert (sent, options) == (command, {"check": False, "encoding": None})
+        assert (sent, options) == (command, {"check": False, "encoding": None, "env": {"TERM": "dumb"}})
     else:
         wrapped = WRAPPED_RE.fullmatch(options["input"])
         assert sent != command and wrapped is not None and wrapped.group(2) == command.encode()

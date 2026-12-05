@@ -11,9 +11,11 @@ import shutil
 import subprocess
 import sys
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+import asyncssh
 import pytest
 from exec_gate_helpers import ReadingExec
 from shield_helper_kit import EXT_DIR, SH, helper_copy, stubs
@@ -220,6 +222,33 @@ def test_the_confirmation_is_the_same_in_module_and_helper(tmp_path):
 
 
 @needs_sh
+def test_original_path_check_only_reports_absence(tmp_path):
+    side = _side(tmp_path / "seite")
+    (side.base / "vorhanden").touch()
+    assert _run(side, None, ["original-path-state", str(side.base / "vorhanden")]) == (0, "")
+    assert _run(side, None, ["original-path-state", str(side.base / "fehlt hier")]) == (0, "@@path=absent\n")
+    assert _run(side, None, ["original-path-state", str(side.base / "vorhanden" / "datei")]) == (1, "")
+
+
+@needs_sh
+def test_original_path_check_sets_locale_only_for_stat(tmp_path):
+    side = _side(tmp_path / "seite")
+    stubs(side.base, {"stat": """
+if [ "$LC_ALL" = C ]; then
+    echo "stat: cannot statx '$2': No such file or directory" >&2
+else
+    echo "stat: '$2': Datei oder Verzeichnis nicht gefunden" >&2
+fi
+exit 1
+"""})
+    text = side.helper.read_text(encoding="ascii")
+    text = text.replace('original-path-state) original_path_state "$@" ;;',
+                        'original-path-state) LC_ALL=POSIX; original_path_state "$@"; printf "%s\\n" "$LC_ALL" ;;')
+    side.helper.write_text(text, encoding="ascii")
+    assert _run(side, None, ["original-path-state", str(side.base / "fehlt")]) == (0, "@@path=absent\nPOSIX\n")
+
+
+@needs_sh
 @pytest.mark.parametrize("args", [
     ["realtime-log"],
     ["realtime-log", "01"],
@@ -232,6 +261,9 @@ def test_the_confirmation_is_the_same_in_module_and_helper(tmp_path):
     ["realtime-confirm", "/tmp/a\nb"],
     ["realtime-confirm", "/tmp/../etc/shadow"],
     ["realtime-confirm", *[f"/tmp/{i}" for i in range(51)]],
+    ["original-path-state"],
+    ["original-path-state", "tmp/a"],
+    ["original-path-state", "/tmp/../x"],
 ])
 def test_the_helper_refuses_bad_arguments(tmp_path, args):
     side = _side(tmp_path / "seite")
@@ -273,7 +305,9 @@ class _Ctx:
     async def _get(self, host_id):
         return self.host if host_id == "h1" else None
 
-    async def _run(self, host, command, timeout_s=60):
+    async def _run(self, host, command, timeout_s=60, *, before_send=None):
+        if before_send is not None:
+            await before_send()
         self.commands.append(command)
         for key, out in self.answers.items():
             if key in command:
@@ -363,6 +397,209 @@ async def test_a_confirmed_finding_is_quarantined_and_reported_like_the_watch_do
 
 
 @pytest.mark.asyncio
+async def test_a_deep_scan_does_not_delay_reading_realtime_findings(shield):
+    await _realtime(shield)
+    ctx = shield.ctx
+    ctx.settings_value["auto_quarantine"] = False
+    ctx.answers = {
+        "realtime-log": _log(0, [f"/tmp/eicar.com: {EICAR} FOUND"]),
+        "realtime-confirm": f"/tmp/eicar.com: {EICAR} FOUND\n@@rc=1\n",
+    }
+    shield.defender._running[(ctx.host.id, "deep")] = "deep-scan"
+
+    await shield.defender.start_scans([ctx.host], "watch", paths=None, trigger="schedule", wait=True)
+
+    assert await _position(shield) == 1
+    findings = await shield.defender.list_findings()
+    assert [(f["path"], f["signature"]) for f in findings] == [("/tmp/eicar.com", EICAR)]
+    assert _minute_runs(ctx) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("original", ["absent", "present", "inaccessible", "protected"])
+async def test_a_deep_scan_checks_the_original_path_after_concurrent_quarantine(shield, monkeypatch, original):
+    from nodvard_sdk import ExecResult
+
+    mark = "@@scan-rc-0123456789abcdef="
+    monkeypatch.setattr(_av(), "new_rc_mark", lambda: mark)
+    await _realtime(shield)
+    ctx = shield.ctx
+    folder = "/root" if original == "protected" else "/tmp"
+    ctx.settings_value["watch_paths"] = [folder]
+    path = f"{folder}/eicar.com"
+    found = f"{path}: {EICAR} FOUND"
+    ctx.answers = {
+        "realtime-log": _log(0, [found]),
+        "realtime-confirm": f"{found}\n@@rc=1\n",
+        "confirm_finding": "@@mode=644\n",
+    }
+    scan_started, scan_returns = asyncio.Event(), asyncio.Event()
+    stat_calls = []
+
+    async def run(host, command, timeout_s=60, **kwargs):
+        if "clamscan -r" in command:
+            scan_started.set()
+            await scan_returns.wait()
+            return SimpleNamespace(exit_code=1, stdout=f"{found}\nScanned files: 1\nInfected files: 1\n{mark}1\n", stderr="")
+        if "original-path-state" in command:
+            assert f"original-path-state {path}" in command
+            if original == "protected":
+                return ExecResult(exit_code=0, stdout="@@path=absent\n", stderr="", duration_ms=5)
+            return ExecResult(exit_code=1, stdout="", stderr="", duration_ms=5)
+        return await ctx._run(host, command, timeout_s=timeout_s, **kwargs)
+
+    async def stat(host, argv, *, timeout_s):
+        stat_calls.append((host.id, argv))
+        if original == "present":
+            return ExecResult(exit_code=0, stdout="", stderr="", duration_ms=5)
+        reason = "No such file or directory" if original == "absent" else "Permission denied"
+        return ExecResult(exit_code=1, stdout="", stderr=f"stat: cannot statx '{path}': {reason}\n", duration_ms=5)
+
+    monkeypatch.setattr(ctx.exec, "run", run)
+    monkeypatch.setattr(ctx.exec, "run_argv", stat)
+    pending = asyncio.create_task(shield.defender.start_scans(
+        [ctx.host], "deep", paths=[folder], trigger="manual", wait=True, auto_quarantine=False,
+    ))
+    try:
+        await asyncio.wait_for(scan_started.wait(), timeout=5)
+        await shield.defender.start_scans([ctx.host], "watch", paths=None, trigger="schedule", wait=True)
+        (quarantined,) = await shield.defender.list_findings()
+        assert quarantined["status"] == "quarantined"
+        assert len(ctx.notes) == 1
+    finally:
+        scan_returns.set()
+        (deep_id,) = await pending
+
+    findings = await shield.defender.list_findings()
+    if original in ("absent", "protected"):
+        assert [(f["id"], f["status"], f["scan_id"]) for f in findings] == [(quarantined["id"], "quarantined", deep_id)]
+        assert len(ctx.notes) == 1
+    else:
+        assert {f["status"]: f["id"] for f in findings}["quarantined"] == quarantined["id"]
+        (detected,) = [f for f in findings if f["status"] == "detected"]
+        assert detected["scan_id"] == deep_id
+        assert len(ctx.notes) == 2
+    assert stat_calls == [(ctx.host.id, ["env", "LC_ALL=C", "stat", "--", path])]
+
+
+@pytest.mark.asyncio
+async def test_failed_restore_preserves_the_quarantine_timestamp(shield, monkeypatch):
+    from nodvard_deck_ext_shield import defender as df
+
+    now = datetime(2026, 11, 26, tzinfo=UTC)
+    monkeypatch.setattr(df, "_now", lambda: now)
+    await _realtime(shield)
+    found = f"/tmp/eicar.com: {EICAR} FOUND"
+    shield.ctx.answers = {
+        "realtime-log": _log(0, [found]),
+        "realtime-confirm": f"{found}\n@@rc=1\n",
+        "confirm_finding": "@@mode=644\n",
+    }
+    await _watch(shield)
+    (before,) = await shield.defender.list_findings()
+    assert before["status"] == "quarantined" and before["status_changed_at"] == now.timestamp()
+
+    now += timedelta(minutes=10)
+    await shield.defender.apply_action_result(before["id"], "restore", False, "Zielpfad belegt.")
+
+    (after,) = await shield.defender.list_findings()
+    assert after["status"] == "quarantined" and "Zielpfad belegt." in after["note"]
+    assert after["status_changed_at"] == before["status_changed_at"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("elapsed", "warn_while_running"), [(30, False), (480, False), (480, True)])
+async def test_the_minute_watch_reports_coverage_lost_to_a_deep_scan(shield, monkeypatch, elapsed, warn_while_running):
+    from nodvard_deck_ext_shield import defender as df
+
+    now = datetime(2026, 11, 26, 12, tzinfo=UTC)
+    monkeypatch.setattr(df, "_now", lambda: now)
+    mark = "@@scan-rc-0123456789abcdef="
+    monkeypatch.setattr(df.av, "new_rc_mark", lambda: mark)
+    ctx = shield.ctx
+    ctx.answers = {"--file-list": f"Scanned files: 0\n{mark}0\n"}
+    deep = (ctx.host.id, "deep")
+
+    async def watch():
+        await shield.defender.start_scans([ctx.host], "watch", paths=None, trigger="schedule", wait=True)
+        return await shield.defender.list_scans()
+
+    shield.defender._running[deep] = "deep-scan"
+    assert await watch() == []
+    now += timedelta(minutes=elapsed)
+    if warn_while_running:
+        assert [row["error"] for row in await watch()] == [df.WATCH_BLOCKED_MESSAGE]
+        assert [row["error"] for row in await watch()] == [df.WATCH_BLOCKED_MESSAGE]
+    assert ctx.commands == []
+    del shield.defender._running[deep]
+
+    rows = await watch()
+
+    assert [row["error"] for row in rows] == ([df.WATCH_BLOCKED_MESSAGE] if elapsed == 480 else [])
+    assert _minute_runs(ctx) == 1
+    minutes = min(elapsed + df.watch_interval_min(ctx.settings_value) + 2, df.WATCH_MAX_WINDOW_MIN)
+    assert f"-mmin -{minutes} " in ctx.commands[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connection_setup_fails", [False, True])
+async def test_a_failed_ssh_start_does_not_end_the_minute_watch_pause(shield, monkeypatch, connection_setup_fails):
+    from nodvard_deck.core.ssh import SshUnreachable
+    from nodvard_deck_ext_shield import defender as df
+
+    now = datetime(2026, 11, 26, tzinfo=UTC)
+    monkeypatch.setattr(df, "_now", lambda: now)
+    mark = "@@scan-rc-0123456789abcdef="
+    monkeypatch.setattr(df.av, "new_rc_mark", lambda: mark)
+    ctx = shield.ctx
+    ctx.answers = {"--file-list": f"Scanned files: 0\n{mark}0\n"}
+    launch_errors = iter([df.SCAN_NOT_STARTED, df.SCAN_CONNECTION_NOT_STARTED])
+    failures = 0
+    failing = False
+
+    async def run(host, command, timeout_s=60, **kwargs):
+        nonlocal failures
+        if failing:
+            failures += 1
+            if connection_setup_fails and failures == 2:
+                raise SshUnreachable("Verbindung abgelehnt.")
+            rejected = asyncssh.ChannelOpenError(asyncssh.OPEN_CONNECT_FAILED, "Test")
+            if next(launch_errors) == df.SCAN_CONNECTION_NOT_STARTED:
+                raise asyncssh.ConnectionLost("Test") from rejected
+            raise rejected
+        return await ctx._run(host, command, timeout_s=timeout_s, **kwargs)
+
+    monkeypatch.setattr(ctx.exec, "run", run)
+
+    async def watch():
+        await shield.defender.start_scans([ctx.host], "watch", paths=None, trigger="schedule", wait=True)
+
+    await watch()
+    deep = (ctx.host.id, "deep")
+    shield.defender._running[deep] = "deep-scan"
+    now += timedelta(minutes=10)
+    await watch()
+    del shield.defender._running[deep]
+    now += timedelta(hours=5, minutes=40)
+    failing = True
+    await watch()
+    now += timedelta(minutes=5)
+    await watch()
+    failing = False
+    now += timedelta(minutes=15)
+    await watch()
+
+    assert f"-mmin -{df.WATCH_MAX_WINDOW_MIN} " in ctx.commands[-1]
+    rows = await shield.defender.list_scans()
+    assert len(rows) == 3
+    assert rows[0]["error"] == df.WATCH_BLOCKED_MESSAGE
+    error = "Verbindung abgelehnt." if connection_setup_fails else df.SCAN_CONNECTION_NOT_STARTED
+    assert rows[1]["error"] == error
+    assert rows[2]["error"] == df.SCAN_NOT_STARTED
+    assert ctx.host.id not in shield.defender._watch_busy_since
+
+
+@pytest.mark.asyncio
 async def test_the_next_run_starts_where_the_last_one_stopped(shield):
     await _realtime(shield, line=40)
     shield.ctx.answers = {"realtime-log": _log(40, ["ScanOnAccess: läuft"])}
@@ -400,6 +637,57 @@ async def test_findings_outside_the_watched_folders_are_kept_but_never_moved(shi
     assert [(f["path"], f["status"]) for f in findings] == [("/srv/upload/a.exe", "detected")]
     assert not any("confirm_finding" in c for c in shield.ctx.commands)
     assert findings[0]["note"] == REALTIME_OUTSIDE and shield.ctx.notes[0].body.endswith(REALTIME_OUTSIDE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("excluded", ["/tmp/cache", "/tmp//cache/./", "/", "//./"])
+async def test_a_new_exclusion_does_not_discard_findings_from_the_running_watch(shield, excluded):
+    from nodvard_deck_ext_shield.defender import REALTIME_OUTSIDE
+
+    await _realtime(shield, line=7)
+    shield.ctx.settings_value["exclude_paths"] = [excluded]
+    path = "/tmp/cache/fund.txt"
+    shield.ctx.answers = {
+        "realtime-log": _log(7, [f"{path}: {EICAR} FOUND"]),
+        "realtime-confirm": f"{path}: {EICAR} FOUND\n@@rc=1\n",
+    }
+
+    scan = await _watch(shield)
+
+    assert (scan["status"], scan["infected"]) == ("infected", 1)
+    assert any("realtime-confirm" in command for command in shield.ctx.commands)
+    findings = await shield.defender.list_findings()
+    assert [(f["path"], f["status"], f["note"]) for f in findings] == [(path, "detected", REALTIME_OUTSIDE)]
+    assert shield.ctx.notes and shield.ctx.notes[0].body.endswith(REALTIME_OUTSIDE)
+    assert not any("confirm_finding" in command for command in shield.ctx.commands)
+    assert await _position(shield) == 8
+
+
+@pytest.mark.asyncio
+async def test_new_exclusion_only_blocks_quarantine_for_the_excluded_finding(shield):
+    from nodvard_deck_ext_shield.defender import REALTIME_OUTSIDE
+
+    await _realtime(shield)
+    ctx = shield.ctx
+    ctx.settings_value["exclude_paths"] = ["/tmp/cache"]
+    paths = ["/tmp/cache/fund.txt", "/tmp/fund.txt"]
+    lines = [f"{path}: {EICAR} FOUND" for path in paths]
+    ctx.answers = {
+        "realtime-log": _log(0, lines),
+        "realtime-confirm": "\n".join([*lines, "@@rc=1", ""]),
+        "confirm_finding": "@@mode=644\n",
+    }
+
+    scan = await _watch(shield)
+
+    assert (scan["status"], scan["infected"]) == ("infected", 2)
+    findings = {finding["path"]: finding for finding in await shield.defender.list_findings()}
+    assert (findings[paths[0]]["status"], findings[paths[0]]["note"]) == ("detected", REALTIME_OUTSIDE)
+    assert (findings[paths[1]]["status"], findings[paths[1]]["note"]) == ("quarantined", None)
+    commands = [command for command in ctx.commands if "confirm_finding" in command]
+    assert len(commands) == 1 and paths[1] in commands[0] and paths[0] not in commands[0]
+    assert "1 in Quarantäne" in ctx.notes[0].body
+    assert await _position(shield) == 2
 
 
 @pytest.mark.asyncio
@@ -457,6 +745,29 @@ async def test_otherwise_the_minute_watch_runs_as_before(shield, enabled, answer
     assert _minute_runs(shield.ctx) == 1
     assert sum("realtime-log" in c for c in shield.ctx.commands) == (1 if enabled else 0)
     assert await _position(shield) == 7
+
+
+@pytest.mark.asyncio
+async def test_stale_realtime_tool_exclusions_fall_back_to_the_minute_watch(shield, monkeypatch):
+    from nodvard_deck_ext_shield.defender import PENTEST_EXCLUDES_KIND
+    from nodvard_deck_ext_shield.patching import save_baseline
+
+    folder = "/usr/share/exploitdb"
+    old_identity = "old-server-key"
+    async def ssh_identity(_host_id):
+        return "new-server-key"
+
+    monkeypatch.setattr(shield.ctx.hosts, "ssh_identity", ssh_identity, raising=False)
+    await save_baseline(shield.ctx, "h1", PENTEST_EXCLUDES_KIND, {"folders": [folder], "checked": {folder: [old_identity]}})
+    await save_baseline(shield.ctx, "h1", _rt().STATE_KIND,
+                        {"enabled": True, "ssh_identity": old_identity, "exclude": [folder]})
+    shield.ctx.settings_value["watch_paths"] = ["/usr/share"]
+    shield.ctx.answers = {"realtime-log": _log(0, [])}
+
+    await _watch(shield)
+
+    assert _minute_runs(shield.ctx) == 1
+    assert all("realtime-log" not in command and folder not in command for command in shield.ctx.commands)
 
 
 @pytest.mark.asyncio

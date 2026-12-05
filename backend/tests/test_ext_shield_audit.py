@@ -31,6 +31,7 @@ T0 = datetime(2026, 10, 3, 1, 0, tzinfo=UTC).timestamp()
 LAUNCHED = "@@launch\n@@method=systemd\n@@pid=4242\n"
 RUNNING = "@@running\n@@tail\n"
 FINISHED = "@@rc=0\n@@tail\n@@prio=nice -n 19 ionice -c3\n@@lynis-rc=0\n@@report\n" + REPORT
+OSC = "\x1b]3008;start=1;type=command\x1b\\"
 
 
 class _Clock:
@@ -52,7 +53,11 @@ class _Server:
         self.needs_s = needs_s
         self.step_s = step_s
         self.started: float | None = None
+        self.launch_reply = LAUNCHED
+        self.finished_reply = FINISHED
+        self.finished_stderr = ""
         self.stop_reply = "@@stopped\n"
+        self.stop_stderr = ""
         self.stopped = False
         self.gate: asyncio.Event | None = None  # gesetzt: Abfragen melden "laeuft", bis das Ereignis kommt
 
@@ -60,7 +65,7 @@ class _Server:
         if "@@launch" in command:
             if self.started is None:
                 self.started = self.clock.t
-            return LAUNCHED
+            return self.launch_reply
         if "pkill" in command:
             self.stopped = "@@stopped" in self.stop_reply
             return self.stop_reply
@@ -73,7 +78,7 @@ class _Server:
                 return "@@unknown\n@@tail\n"
             if self.stopped:
                 return "@@lost\n@@tail\n"
-            return FINISHED if self.clock.t - self.started >= self.needs_s else RUNNING
+            return self.finished_reply if self.clock.t - self.started >= self.needs_s else RUNNING
         if "lynis audit" in command:
             if self.needs_s > timeout_s:
                 self.clock.t += timeout_s
@@ -127,10 +132,13 @@ class _Ctx:
         self.hosts = SimpleNamespace(list=_list, get=_get)
         return extra
 
-    async def _run(self, host, command, timeout_s=60):
+    async def _run(self, host, command, timeout_s=60, *, terminal_controls=False):
         self.commands.append(command)
         out = await self.server.run(command, timeout_s)
-        return SimpleNamespace(exit_code=0, stdout=out, stderr="", duration_ms=5)
+        stderr = self.server.stop_stderr if "pkill" in command else ""
+        if "@@running" in command and out == self.server.finished_reply:
+            stderr = self.server.finished_stderr
+        return SimpleNamespace(exit_code=0, stdout=out, stderr=stderr, duration_ms=5)
 
     @asynccontextmanager
     async def _session(self):
@@ -199,12 +207,21 @@ async def _until(check, timeout: float = 5.0) -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_audit_that_takes_over_an_hour_is_taken_over_when_lynis_is_done(clock):
-    """Lynis braucht auf dem Docker-Host 68 Minuten. Frueher gab das Dashboard nach 30 Minuten auf
-    ("Zeitueberschreitung") und las den Bericht nie. Jetzt kommt das Ergebnis an."""
+@pytest.mark.parametrize("launch_reply,finished_reply,finished_stderr", [
+    pytest.param(LAUNCHED, FINISHED, "", id="plain"),
+    pytest.param(LAUNCHED.replace("@@", f"{OSC}@@"), FINISHED, "", id="osc-launch"),
+    pytest.param(LAUNCHED, f"{OSC}{FINISHED.replace('@@tail', f'{OSC}@@tail')}", "", id="osc-poll"),
+    pytest.param(LAUNCHED, FINISHED, "warning[]=TEST-1|Andere Ausgabe|-|-|\n", id="separate-streams"),
+])
+async def test_an_audit_that_takes_over_an_hour_is_taken_over_when_lynis_is_done(
+    clock, launch_reply, finished_reply, finished_stderr,
+):
     from nodvard_deck_ext_shield.defender import Defender
 
     engine, ctx = await _setup(clock, needs_s=68 * 60)
+    ctx.server.launch_reply = launch_reply
+    ctx.server.finished_reply = finished_reply
+    ctx.server.finished_stderr = finished_stderr
     await Defender(ctx).run_audits([ctx._host])
     [audit] = await _audits(ctx)
     assert (audit.status, audit.hardening_index, audit.error) == ("ok", 68, None)
@@ -216,7 +233,8 @@ async def test_an_audit_that_takes_over_an_hour_is_taken_over_when_lynis_is_done
 
 
 @pytest.mark.asyncio
-async def test_at_the_limit_the_dashboard_ends_lynis_on_the_server(clock):
+@pytest.mark.parametrize("stop_prefix", ["", OSC], ids=["plain", "osc-stop"])
+async def test_at_the_limit_the_dashboard_ends_lynis_on_the_server(clock, stop_prefix):
     """Endet ein Lauf auch nach der Obergrenze nicht (auf dem Server fehlt `timeout`), beendet das Dashboard Lynis dort
     und sagt das verstaendlich."""
     from nodvard_deck_ext_shield.defender import (
@@ -226,6 +244,7 @@ async def test_at_the_limit_the_dashboard_ends_lynis_on_the_server(clock):
     )
 
     engine, ctx = await _setup(clock, needs_s=10 * 3600, step_s=3600)
+    ctx.server.stop_reply = f"{stop_prefix}@@stopped\n"
     await Defender(ctx).run_audits([ctx._host])
     [audit] = await _audits(ctx)
     stops = [c for c in ctx.commands if "pkill" in c]
@@ -238,6 +257,7 @@ async def test_at_the_limit_the_dashboard_ends_lynis_on_the_server(clock):
 
     # Lynis ist genau beim Beenden fertig geworden: dann gilt sein Ergebnis.
     ctx.server.started, ctx.server.stopped, ctx.server.stop_reply = None, False, "@@notrunning\n"
+    ctx.server.stop_stderr = "@@stopped\n"
     ctx.server.needs_s = 4.5 * 3600
     await Defender(ctx).run_audits([ctx._host])
     assert sorted((a.status, a.hardening_index) for a in await _audits(ctx)) == [("error", None), ("ok", 68)]
@@ -355,7 +375,7 @@ async def test_a_dashboard_restart_keeps_the_running_audit_and_takes_over_its_re
 
 @pytest.mark.asyncio
 async def test_after_a_restart_an_audit_unknown_to_the_server_counts_as_aborted(clock):
-    from nodvard_deck_ext_shield.defender import ABORTED_BY_RESTART, Defender
+    from nodvard_deck_ext_shield.defender import Defender
     from nodvard_deck_ext_shield.patching import save_baseline
 
     engine, ctx = await _setup(clock, needs_s=60)
@@ -367,7 +387,7 @@ async def test_after_a_restart_an_audit_unknown_to_the_server_counts_as_aborted(
     assert await defender.load_running_audits() == 2
     assert await defender.resume_audits() == 1
     [audit] = await _audits(ctx)
-    assert (audit.id, audit.status, audit.error) == (RID, "error", ABORTED_BY_RESTART)
+    assert (audit.id, audit.status, audit.error) == (RID, "error", "Abgebrochen. Grund: Nodvard Deck wurde neu gestartet.")
     assert await _states(ctx) == [] and defender._audits == {}
     await engine.dispose()
 

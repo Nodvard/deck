@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 import shlex
 
+from nodvard_sdk import strip_terminal_control_sequences
+
 from . import antivirus as av
 from . import detached as dt
 
@@ -175,6 +177,7 @@ def stop_as_root(run_id: str) -> str:
 
 def parse_result(output: str) -> av.LynisResult:
     """Auswertung des Protokolls eines fertigen Laufs (`lynis_command`)."""
+    output = strip_terminal_control_sequences(output)
     lines = [ln.strip() for ln in output.splitlines()]
     if "@@nolynis" in lines:
         return av.LynisResult(status="error", error=NOT_INSTALLED_MESSAGE)

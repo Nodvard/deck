@@ -261,7 +261,10 @@ class NotificationChannel(Protocol):
 
 @runtime_checkable
 class ServiceCatalog(Protocol):
-    """Speist den App-Launcher: Dienste werden entdeckt, nicht von Hand eingetragen."""
+    """Speist den App-Launcher mit erkannten Diensten, optional mit stabiler `catalog_id` (str) je Katalog.
+
+    Die `catalog_id` ist innerhalb der Erweiterung eindeutig. Ohne sie dient die Klasse als Kennung.
+    """
 
     async def list_services(self) -> list[dict[str, Any]]:
         """Je Dienst eine Zeile (`id`, `name`, `host`, `state`, `tone`, `url`, ...). Ein Server, dessen Dienste nicht

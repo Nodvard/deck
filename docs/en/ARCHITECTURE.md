@@ -286,7 +286,7 @@ of the Docker module, no list is needed: the check for old names only forbids th
 | New | Old | How the old one lives on |
 |---|---|---|
 | Extension packages `nodvard_deck_ext_<id>` | `lattice_ext_<id>` | No alias for the built-in ones (the `entrypoint` comes fresh from `extension.toml`); third-party packages with the old name keep loading |
-| Environment variables `NODVARD_DECK_*` | `LATTICE_*` | No longer read, only recognized: notice for the owner in the overview, Deck does not start if one is tied to data (rescue page). Compose files and deploy scripts still substitute `LATTICE_PORT`/`LATTICE_DNS_*` |
+| Environment variables `NODVARD_DECK_*` | `LATTICE_*` | No longer read, only recognized: notice for the owner in the overview, Deck does not start if one is tied to data (rescue page). Compose files and deploy scripts no longer substitute them either, except `LATTICE_PORT` as a fallback in the standalone Compose files; `pi_switch.sh` renames them in `deploy/.env`, `deploy_pi.sh` and `export_public.sh` stop if an old name is set without the new one |
 | Image, Compose service, containers `nodvard-deck`, `deploy-nodvard-deck-1` | `lattice`, `deploy-lattice-1` | Migrated on first deploy ([deploy/README](../../deploy/README.md)) |
 
 **Removed with 0.12 (before the promise for 1.0):**

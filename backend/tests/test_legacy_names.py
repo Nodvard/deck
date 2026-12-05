@@ -282,7 +282,7 @@ def test_a_new_use_of_the_old_name_is_found(line):
     ('LEGACY_ENV_PREFIX = "LATTICE_"', "backend/src/nodvard_deck/config.py"),
     ("aus <code>LATTICE_</code> wird", "backend/src/nodvard_deck/rescue.py"),
     ("export LATTICE_DNS_1=1.1.1.1", "scripts/deploy_pi.sh"),
-    ('- "${NODVARD_DECK_PORT:-${LATTICE_PORT:-8080}}:8080"', "deploy/compose.standalone.yml"),
+    ("SOURCE=\"${LATTICE_EXPORT_SOURCE:-}\"", "scripts/export_public.sh"),
     ('monkeypatch.setenv("LATTICE_DATA_DIR", "/x")', "backend/tests/test_x.py"),
 ])
 def test_old_variable_names_stay_where_they_are_only_recognised(line, rel):
@@ -299,6 +299,27 @@ def test_old_variable_names_stay_where_they_are_only_recognised(line, rel):
 def test_shipped_code_does_not_read_old_variable_names(rel):
     assert kinds('zone = os.environ.get("LATTICE_TIMEZONE")', rel=rel) == ["name"]
     assert kinds('os.environ.get("lattice_env")', rel=rel) == ["name"]
+
+
+@pytest.mark.parametrize("rel", [
+    "deploy/compose.standalone.yml",
+    "deploy/compose.standalone-mit-helfer.yml",
+    "deploy/docker-compose.yml",
+    "deploy/nodvard-dock/compose.yml",
+])
+def test_compose_files_do_not_mention_old_variable_names(rel):
+    assert kinds("# Der alte Name LATTICE_DNS_1 gilt nicht mehr.", rel=rel) == ["name"]
+    assert kinds("      - ${NODVARD_DECK_DNS_1:-${LATTICE_DNS_1:-}}", rel=rel) == ["name"]
+    assert kinds('- "${NODVARD_DECK_PORT:-${LATTICE_PORT}}:8080"', rel=rel) == ["name"]
+
+
+@pytest.mark.parametrize("rel", ["deploy/compose.standalone.yml", "deploy/compose.standalone-mit-helfer.yml"])
+def test_the_port_fallback_is_allowed_only_in_the_standalone_files(rel):
+    line = '- "${NODVARD_DECK_PORT:-${LATTICE_PORT:-8080}}:8080"'
+    assert kinds(line, rel=rel) == []
+    assert kinds(line, rel="deploy/docker-compose.yml") == ["name"]
+    assert kinds(line, rel="deploy/nodvard-dock/compose.yml") == ["name"]
+    assert kinds(line, rel="backend/src/nodvard_deck/x.py") == ["name"]
 
 
 def test_the_old_sudo_rule_name_is_only_allowed_where_the_setup_command_replaces_it():

@@ -336,6 +336,19 @@ async def test_ssh_haertung_ist_im_vertrag(current):
                 assert not query.get("required")
 
 
+async def test_pentest_ausnahmen_sind_im_vertrag(current):
+    manifest = tomllib.loads((REPO_EXTENSIONS_DIR / "shield" / "extension.toml").read_text(encoding="utf-8"))
+    extension = manifest["extension"]
+    for ext_id in (extension["id"], *extension["legacy_ids"]):
+        key = f"POST /api/v1/ext/{ext_id}/defender/findings/pentest-folders"
+        endpoint = current["endpoints"][key]
+        assert _saved()["endpoints"][key] == endpoint
+        fields = endpoint["body"]["schema"]["fields"]
+        assert set(fields) == {"host_id", "os_id", "enabled"}
+        assert all(field["required"] for field in fields.values())
+        assert fields["enabled"]["type"] == "boolean"
+
+
 @pytest.mark.parametrize("endpoint", [
     "GET /api/v1/ext/shield/defender/checks",
     "POST /api/v1/ext/shield/defender/checks/{host_id}/run",

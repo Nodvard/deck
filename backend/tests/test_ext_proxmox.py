@@ -755,6 +755,33 @@ async def test_discovery_reports_the_node_and_whether_a_guest_is_switched_off(cl
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind,state_key,vmid", [("vm", "vms", "100"), ("lxc", "containers", "201")])
+@pytest.mark.parametrize("template", [1, "1", 0, "0"])
+async def test_discovery_keeps_guest_template_and_lock_and_clears_them(
+    client, db_session, test_settings, mock_proxmox, kind, state_key, vmid, template
+):
+    base_url, state = mock_proxmox
+    state[state_key][vmid].update(template=template, lock="backup")
+    token = await _setup_proxmox(client, db_session, test_settings, base_url)
+    await _run_discovery()
+    rows = (await client.get("/api/v1/hosts", headers=_auth_header(token))).json()
+    guest = next(h for h in rows if h["kind"] == kind)
+    before = guest["metadata"]
+    assert before["template"] is (str(template) == "1")
+    assert before["lock"] == "backup"
+
+    del state[state_key][vmid]["template"]
+    del state[state_key][vmid]["lock"]
+    await _run_discovery()
+    guest = (await client.get(f"/api/v1/hosts/{guest['id']}", headers=_auth_header(token))).json()
+    after = guest["metadata"]
+    assert after["template"] is False
+    assert after["lock"] is None
+    assert after["observation"]["source"] == before["observation"]["source"]
+    assert after["observation"]["order"] > before["observation"]["order"]
+
+
+@pytest.mark.asyncio
 async def test_proxmox_discovers_and_dispatches_actions_across_two_simultaneous_connections(
     client, db_session, test_settings, mock_proxmox
 ):
@@ -2949,7 +2976,7 @@ async def test_container_details_rootfs_bind_mount_and_configured_ip(client, db_
     assert r.status_code == 200, r.text
     d = r.json()
     assert (d["kind"], d["cores"], d["memory_mb"], d["swap_mb"], d["sockets"]) == ("lxc", 2, 4096, 1024, None)
-    assert (d["unprivileged"], d["features"], d["os"]) == (True, ["nesting", "keyctl"], "debian")
+    assert (d["unprivileged"], d["features"], d["os"]) == (True, ["nesting", "keyctl"], "Debian")
     assert "agent_enabled" not in d
     disks = {x["slot"]: x for x in d["disks"]}
     assert (disks["rootfs"]["storage"], disks["rootfs"]["size"]) == ("local-lvm", "25G")
@@ -2985,9 +3012,9 @@ async def test_node_health_shows_cpu_memory_and_disks_with_smart_for_nvme_and_sa
     assert "SERIAL" not in r.text, "Seriennummern braucht die Anzeige nicht"
     nvme, sata = h["disks"]
     assert (nvme["model"], nvme["life_left_percent"], nvme["temperature_c"], nvme["power_on_hours"]) == ("Example NVMe 1TB", 97, 34, 12345)
-    assert (nvme["summary"], nvme["badge"], nvme["tone"]) == ("NVMe · 1.0 TB · 97 % Restlebensdauer · 34 °C", "gesund", "good")
+    assert (nvme["summary"], nvme["badge"], nvme["tone"]) == ("NVMe · 953,9 GB · 97 % Restlebensdauer · 34 °C", "gesund", "good")
     assert (sata["life_left_percent"], sata["temperature_c"], sata["power_on_hours"]) == (None, 32, 706)
-    assert sata["summary"] == "SSD · 128 GB · 32 °C"
+    assert sata["summary"] == "SSD · 119,2 GB · 32 °C"
 
     vm = (await db_session.execute(select(Host).where(Host.name == "proxmox-primary-vm-100"))).scalar_one()
     assert (await client.get(f"/api/v1/ext/proxmox/nodes/{vm.id}/health", headers=_auth_header(token))).status_code == 404

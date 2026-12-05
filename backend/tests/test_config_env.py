@@ -299,13 +299,10 @@ def _compose() -> dict:
     return yaml.safe_load((REPO / "deploy" / "docker-compose.yml").read_text(encoding="utf-8"))
 
 
-def test_compose_file_uses_new_names_with_nested_fallback_for_dns():
+def test_compose_file_uses_only_the_new_names_for_dns():
     service = _compose()["services"]["nodvard-deck"]
     # Keine Vorgabe: ohne Wert fällt der Eintrag weg, und der Container fragt den Resolver des Hosts.
-    assert service["dns"] == [
-        "${NODVARD_DECK_DNS_1:-${LATTICE_DNS_1:-}}",
-        "${NODVARD_DECK_DNS_2:-${LATTICE_DNS_2:-}}",
-    ]
+    assert service["dns"] == ["${NODVARD_DECK_DNS_1:-}", "${NODVARD_DECK_DNS_2:-}"]
     env = service["environment"]
     assert set(env) == {
         "NODVARD_DECK_ENV",
@@ -388,13 +385,13 @@ def test_compose_config_without_any_dns_variable_has_no_dns(compose_config):
     assert service["environment"]["NODVARD_DECK_ENV"] == "prod"
 
 
-def test_compose_config_with_only_old_dns_variable(compose_config):
-    service = compose_config(LATTICE_DNS_1="192.0.2.10", LATTICE_DNS_2="192.0.2.11")
-    assert service["dns"] == ["192.0.2.10", "192.0.2.11"]
+def test_compose_config_ignores_the_old_dns_variables(compose_config):
+    assert "dns" not in compose_config(LATTICE_DNS_1="192.0.2.10", LATTICE_DNS_2="192.0.2.11")
 
 
-def test_compose_config_with_only_dns_1_old_has_no_second_resolver(compose_config):
-    assert compose_config(LATTICE_DNS_1="192.0.2.10")["dns"] == ["192.0.2.10"]
+def test_compose_config_with_old_dns_2_and_new_dns_1_has_one_resolver(compose_config):
+    service = compose_config(NODVARD_DECK_DNS_1="198.51.100.10", LATTICE_DNS_2="192.0.2.11")
+    assert service["dns"] == ["198.51.100.10"]
 
 
 def test_compose_config_with_empty_values_has_no_dns(compose_config):

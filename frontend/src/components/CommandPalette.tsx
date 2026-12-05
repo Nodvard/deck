@@ -7,7 +7,7 @@ import { useNavigate } from "react-router-dom";
 import { safeHref } from "../lib/apps";
 import { useCoreFeatures, usePages } from "../lib/catalog";
 import { guideUrl } from "../lib/docs";
-import { hasConsole, useHosts, useOverview, useTerminalHosts } from "../lib/overview";
+import { hasConsole, type ServiceOut, useHosts, useOverview, useTerminalHosts } from "../lib/overview";
 import { useVisibleSections } from "../routes/settings/SettingsLayout";
 import { editionPathAvailable } from "../lib/editionRoutes";
 import { useEdition } from "../state/edition";
@@ -16,6 +16,11 @@ import { Icon } from "./Icon";
 
 export interface PaletteItem {
   id: string;
+  app?: {
+    services: readonly ServiceOut[];
+    serviceKey?: string;
+    identity?: string;
+  };
   group: "Seiten" | "Server" | "Apps";
   title: string;
   subtitle?: string;
@@ -71,7 +76,7 @@ function usePaletteItems(open: boolean): PaletteItem[] {
   const canReadHosts = useAuthStore((s) => s.hasPermission("hosts.read"));
   const canExecute = useAuthStore((s) => s.hasPermission("hosts.execute"));
   const { data: hosts } = useHosts(open && canReadHosts);
-  const { data: overview } = useOverview(open && canReadHosts && edition.choose_modules);
+  const services = useOverview(open && canReadHosts && edition.choose_modules).data?.services;
   const canUseTerminal = canExecute && features.terminal;
   const { data: terminalHosts } = useTerminalHosts(open && canUseTerminal && edition.choose_modules);
 
@@ -128,37 +133,87 @@ function usePaletteItems(open: boolean): PaletteItem[] {
         });
       }
     }
-    for (const service of overview?.services ?? []) {
+    if (!services) return items;
+    const serviceCounts = new Map<string, number>();
+    const identityCounts = new Map<string, number>();
+    const apps = services.flatMap((service) => {
+      const serviceKey = service.catalog_key ? `catalog:${service.catalog_key}` : JSON.stringify([service.host_id, service.id]);
+      // Auch Dienste ohne Link können dieselbe Kennung belegen.
+      serviceCounts.set(serviceKey, (serviceCounts.get(serviceKey) ?? 0) + 1);
       const url = safeHref(service.url);
-      if (!url) continue;
+      if (!url) return [];
+      const identity = JSON.stringify([serviceKey, service.name, url]);
+      identityCounts.set(identity, (identityCounts.get(identity) ?? 0) + 1);
+      return [{ service, url, serviceKey, identity }];
+    });
+    const appOccurrences = new Map<string, number>();
+    for (const { service, url, serviceKey, identity } of apps) {
+      const uniqueServiceKey = serviceCounts.get(serviceKey) === 1 ? serviceKey : undefined;
+      const uniqueIdentity = identityCounts.get(identity) === 1 ? identity : undefined;
+      const appKey = uniqueServiceKey ?? identity;
+      const occurrence = (appOccurrences.get(appKey) ?? 0) + 1;
+      appOccurrences.set(appKey, occurrence);
       items.push({
-        id: `app:${service.id}`, group: "Apps", title: service.name, subtitle: service.host ?? undefined,
+        id: `app:${appKey}:${occurrence}`, app: { services, serviceKey: uniqueServiceKey, identity: uniqueIdentity },
+        group: "Apps", title: service.name, subtitle: service.host ?? undefined,
         keywords: `${service.image ?? ""} app oeffnen`, icon: <ExternalLink size={16} strokeWidth={1.8} />,
         run: () => window.open(url, "_blank", "noopener,noreferrer"),
       });
     }
     return items;
-  }, [pages, hosts, overview, terminalHosts, features.terminal, features.files, canUseTerminal, navigate, hasPermission, user, edition, sections]);
+  }, [pages, hosts, services, terminalHosts, features.terminal, features.files, canUseTerminal, navigate, hasPermission, user, edition, sections]);
 }
 
 export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const [query, setQuery] = useState("");
-  const [active, setActive] = useState(0);
+  const [active, setActive] = useState<Pick<PaletteItem, "id" | "app" | "subtitle"> | null>();
   const items = usePaletteItems(open);
   const listRef = useRef<HTMLDivElement>(null);
 
   const results = useMemo(() => {
-    const filtered = query.trim() ? items.filter((i) => matches(i, query)) : items.filter((i) => i.group === "Seiten");
-    return filtered.slice(0, 40);
+    const search = query.trim().toLowerCase();
+    const limit = 40;
+    if (!search) return items.filter((item) => item.group === "Seiten").slice(0, limit);
+
+    const exact: PaletteItem[] = [];
+    const partial: PaletteItem[] = [];
+    for (const item of items) {
+      if (item.title.trim().toLowerCase() === search) exact.push(item);
+      else if (matches(item, search)) partial.push(item);
+    }
+    const visibleExact = exact.slice(0, limit);
+    const visiblePartial = partial.slice(0, limit - visibleExact.length);
+    return [visibleExact, visiblePartial].flatMap((visible) => {
+      const groups = new Set(visible.map((item) => item.group));
+      return [...groups].flatMap((group) => visible.filter((item) => item.group === group));
+    });
   }, [items, query]);
 
-  useEffect(() => setActive(0), [query, open]);
+  const previousApp = active?.app;
+  let activeIndex = results.findIndex((item) => {
+    // Die laufende Nummer unterscheidet App-Treffer nur im selben Datenstand.
+    if (!previousApp || previousApp.services === item.app?.services) return item.id === active?.id;
+    if (!item.app) return false;
+    return (previousApp.serviceKey !== undefined && previousApp.serviceKey === item.app.serviceKey)
+      || (previousApp.identity !== undefined && previousApp.identity === item.app.identity
+        && active?.subtitle === item.subtitle);
+  });
+  if (activeIndex === -1 && active !== null && !previousApp) activeIndex = 0;
+  const activeItem = results[activeIndex];
+  const selectedId = activeItem?.id;
+
   useEffect(() => {
-    if (!open) setQuery("");
-  }, [open]);
+    if (!open) {
+      setQuery("");
+      setActive(undefined);
+    } else if (active?.id !== selectedId || active?.app?.services !== activeItem?.app?.services) {
+      // Nach einer mehrdeutigen Zuordnung muss der Nutzer neu auswählen.
+      setActive(activeItem ?? (active?.app ? null : undefined));
+    }
+  }, [open, active, activeItem, selectedId]);
   useEffect(() => {
-    listRef.current?.querySelector(`[data-index="${active}"]`)?.scrollIntoView({ block: "nearest" });
-  }, [active]);
+    listRef.current?.querySelector(`[data-index="${activeIndex}"]`)?.scrollIntoView?.({ block: "nearest" });
+  }, [activeIndex, selectedId]);
 
   function choose(item: PaletteItem | undefined) {
     if (!item) return;
@@ -167,15 +222,18 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
   }
 
   function onKeyDown(event: React.KeyboardEvent) {
-    if (event.key === "ArrowDown") {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      setActive((a) => Math.min(a + 1, results.length - 1));
-    } else if (event.key === "ArrowUp") {
+      const focused = event.target instanceof HTMLButtonElement && listRef.current?.contains(event.target)
+        ? event.target : undefined;
+      const index = focused ? Number(focused.dataset.index) : activeIndex;
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      const next = Math.max(0, Math.min(index + step, results.length - 1));
+      setActive(results[next]);
+      if (focused) listRef.current?.querySelector<HTMLButtonElement>(`[data-index="${next}"]`)?.focus();
+    } else if (event.key === "Enter" && !(event.target instanceof HTMLButtonElement)) {
       event.preventDefault();
-      setActive((a) => Math.max(a - 1, 0));
-    } else if (event.key === "Enter") {
-      event.preventDefault();
-      choose(results[active]);
+      choose(activeItem);
     }
   }
 
@@ -195,7 +253,10 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
             <input
               autoFocus
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setActive(undefined);
+              }}
               placeholder="Seite, Server oder App suchen …"
               aria-label="Suchen"
               className="w-full bg-transparent text-sm outline-none placeholder:opacity-50"
@@ -213,16 +274,17 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
                   <button
                     type="button"
                     role="option"
-                    aria-selected={index === active}
+                    aria-selected={index === activeIndex}
                     data-index={index}
-                    onMouseEnter={() => setActive(index)}
+                    onFocus={() => setActive(item)}
+                    onMouseEnter={() => setActive(item)}
                     onClick={() => choose(item)}
-                    className={`flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-sm ${index === active ? "nav-active" : "hover:bg-white/5"}`}
+                    className={`flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-sm ${index === activeIndex ? "nav-active" : "hover:bg-white/5"}`}
                   >
                     <span className="opacity-80">{item.icon}</span>
                     <span className="min-w-0 flex-1 break-words">{item.title}</span>
                     {item.subtitle && <span className="break-words text-xs opacity-50">{item.subtitle}</span>}
-                    {index === active && <ArrowRight size={14} className="opacity-60" />}
+                    {index === activeIndex && <ArrowRight size={14} className="opacity-60" />}
                   </button>
                 </div>
               );

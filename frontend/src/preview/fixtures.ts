@@ -1387,10 +1387,10 @@ export function respond(path: string, method: string, body?: unknown): unknown {
   }
   if (p.startsWith("/ext/shield/defender/overview")) return {
     hosts: [
-      { host_id: "h-pi", host_name: "Heimserver", host_status: "up", reachable: true, clamav_installed: true, clamav_version: "1.0.7", signature_version: "27410", signature_date: "Thu Sep 25 07:12 2026", signature_ts: Date.UTC(2026, 8, 25, 7, 12) / 1000, signature_age_days: 1, signature_stale: false, freshclam_active: true, lynis_installed: true, quarantine_files: 1,
+      { host_id: "h-pi", host_name: "Heimserver", host_status: "up", reachable: true, clamav_installed: true, clamav_version: "1.0.7", signature_version: "27410", signature_date: "Thu Sep 25 07:12 2026", signature_ts: Date.UTC(2026, 8, 25, 7, 12) / 1000, signature_age_days: 1, signature_stale: false, freshclam_active: true, init_system: "systemd", lynis_installed: true, quarantine_files: 1,
         last_scan: { id: "s1", host_id: "h-pi", host_name: "Heimserver", kind: "quick", kind_label: "Schnellscan", paths: ["/tmp"], trigger: "schedule", status: "clean", files_scanned: 14210, infected: 0, error: null, output_tail: null, started_at: Date.now() / 1000 - 5400, finished_at: null },
         last_audit: { status: "ok", hardening_index: 71, warnings: 1, created_at: Date.now() / 1000 - 80000, error: null }, scanning: false, auditing: false },
-      { host_id: "h-pve2", host_name: "Proxmox-Knoten pve2", host_status: "up", reachable: true, clamav_installed: true, clamav_version: "1.0.7", signature_version: "27410", signature_date: "Thu Aug 20 06:40 2026", signature_ts: Date.UTC(2026, 7, 20, 6, 40) / 1000, signature_age_days: 43, signature_stale: true, freshclam_active: false, lynis_installed: true, quarantine_files: 1,
+      { host_id: "h-pve2", host_name: "Proxmox-Knoten pve2", host_status: "up", reachable: true, clamav_installed: true, clamav_version: "1.0.7", signature_version: "27410", signature_date: "Thu Aug 20 06:40 2026", signature_ts: Date.UTC(2026, 7, 20, 6, 40) / 1000, signature_age_days: 43, signature_stale: true, freshclam_active: false, init_system: "systemd", lynis_installed: true, quarantine_files: 1,
         last_scan: { id: "s2", host_id: "h-pve2", host_name: "pve2", kind: "quick", kind_label: "Schnellscan", paths: ["/tmp"], trigger: "schedule", status: "infected", files_scanned: 50311, infected: 1, error: null, output_tail: null, started_at: Date.now() / 1000 - 5000, finished_at: null },
         last_audit: { status: "ok", hardening_index: 62, warnings: 3, created_at: Date.now() / 1000 - 80000, error: null }, scanning: true, auditing: false,
         open_findings: 1, last_scan_outcome: "open" },
@@ -1410,13 +1410,21 @@ export function respond(path: string, method: string, body?: unknown): unknown {
       quarantine_path: status === "quarantined" ? `/var/lib/nexus-quarantine/${id}_${path.split("/").pop()}` : null,
       note, detected_at: t - daysAgo * 86400, status_changed_at: status === "detected" ? null : t - daysAgo * 86400 + 600,
     });
-    return [
+    const findings = [
       finding("f-5", "h-pve2", "/tmp/eicar.com", "Eicar-Test-Signature", "detected", 80 / 1440), // im Schnellscan sc-5 gefunden
       finding("f-4", "h-pi", "/home/pi/Downloads/setup.exe", "Win.Trojan.Agent-1234", "quarantined", 3),
       finding("f-3", "h-pve2", "/var/tmp/.x/run.sh", "Unix.Trojan.Mirai-9876", "quarantined", 10),
       finding("f-2", "h-pi", "/home/pi/test/eicar.txt", "Eicar-Test-Signature", "deleted", 40),
       finding("f-1", "h-pi", "/opt/tools/nc.exe", "PUA.Win.Tool.Netcat", "ignored", 60, "Absichtlich da (Werkzeug)"),
     ];
+    const [route, query] = p.split("?", 2);
+    const params = new URLSearchParams(query);
+    const host = params.get("host");
+    const status = params.get("status_filter");
+    const activeOnly = route.endsWith("/page") && params.get("active_only") === "true";
+    const items = findings.filter((f) => (!host || f.host_id === host) && (!status || f.status === status)
+      && (!activeOnly || f.status === "detected" || f.status === "quarantined"));
+    return route.endsWith("/page") ? { items, total: items.length, next_cursor: null } : items;
   }
   if (p.startsWith("/ext/shield/defender/scans") && method === "GET") {
     const t = Date.now() / 1000;

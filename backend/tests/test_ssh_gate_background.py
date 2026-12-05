@@ -1,8 +1,7 @@
-"""SSH-Freigaben über Anfrageende, Hintergrundprüfung und Wiederaufnahme hinweg."""
+"""Shield-Prüfungen und Scans im Hintergrund."""
 
 import asyncio
 import json
-import shlex
 import socket
 import time
 from datetime import UTC, datetime
@@ -10,26 +9,18 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-import test_ssh_api_access as api_fixtures
+import ssh_gate_helpers as gate_helpers
 from nodvard_deck.core import gate, ssh
 from nodvard_deck.db.session import session_scope
 from nodvard_deck.ext.runtime import get_extension_runtime
 from nodvard_deck.models import Action
-from nodvard_sdk.capabilities import FilePlaceProvider
 from nodvard_sdk.errors import ActionBlocked
 from sqlalchemy import select
-from test_ssh_api_access import _login
+from ssh_gate_helpers import _login, _until
 
-docker_api = api_fixtures.docker_api
-extension_imports = api_fixtures.extension_imports
-shield_api = api_fixtures.shield_api
-ssh_api = api_fixtures.ssh_api
-
-
-async def _until(predicate):
-    async with asyncio.timeout(10):
-        while not predicate():
-            await asyncio.sleep(0.01)
+extension_imports = gate_helpers.extension_imports
+shield_api = gate_helpers.shield_api
+ssh_api = gate_helpers.ssh_api
 
 
 @pytest.mark.parametrize("kind", ["quick", "deep", "custom"])
@@ -197,7 +188,11 @@ async def test_cve_check_uses_real_ssh(shield_api, db_session, fake_probe, monke
         await ctx.exec.run(host, cve.inventory_command())
 
 
-async def test_manual_realtime_preflight_reaches_gate(shield_api, db_session, fake_probe):
+@pytest.mark.parametrize("confirm", [False, True])
+async def test_manual_realtime_preflight_reaches_gate(
+    shield_api, db_session, test_settings, fake_probe, ssh_server_stats, monkeypatch, confirm,
+):
+    from nodvard_deck.services import settings as settings_service
     from nodvard_deck_ext_shield import realtime as rt
 
     fake_probe[rt.READINESS_COMMAND] = (0, (
@@ -205,13 +200,35 @@ async def test_manual_realtime_preflight_reaches_gate(shield_api, db_session, fa
         "@@clamd\n/usr/sbin/clamd\n@@clamonacc\n/usr/sbin/clamonacc\n@@clamd_state\ninactive\n"
         "@@clamonacc_state\ninactive\n@@root\nhelper\n@@apt\nyes\n@@end\n"
     ), "")
+    test_settings.ssh_confirm_new_host_keys = None
+    await settings_service.set_global(db_session, "ssh.confirm_new_host_keys", confirm)
+    await db_session.commit()
+    ctx = get_extension_runtime().loaded["shield"].ctx
+    host = await ctx.hosts.get(shield_api.host.id)
+    assert await ctx.hosts.ssh_identity(host.id) is None
+    run = AsyncMock(wraps=ssh.run)
+    monkeypatch.setattr(ssh, "run", run)
+    connection = AsyncMock(wraps=ctx.exec._connection)
+    monkeypatch.setattr(ctx.exec, "_connection", connection)
     headers = await _login(shield_api.client, db_session, "realtime-manager", permissions=("soc.manage", "hosts.execute"))
     response = await shield_api.client.post(
         f"/api/v1/ext/shield/defender/realtime/{shield_api.host.id}", headers=headers, json={"enable": True},
     )
+    identity = await ctx.hosts.ssh_identity(host.id)
+    actions = (await db_session.execute(select(Action))).scalars().all()
+    if confirm:
+        assert response.status_code == 409 and "Server-Schlüssel" in response.json()["detail"]
+        assert identity is None and not actions
+        assert ssh_server_stats["begin_auth"] == 0
+        run.assert_not_awaited()
+        return
+
     assert response.status_code == 200, response.text
-    action = (await db_session.execute(select(Action))).scalars().one()
-    assert action.status == "proposed"
+    assert identity is not None and ssh_server_stats["password_tries"] > 0
+    [action] = actions
+    assert action.status == "proposed" and action.payload["ssh_identity"] == identity
+    assert connection.await_args.kwargs["expected_ssh_identity"] == identity
+    assert [call.args[1] for call in run.await_args_list] == [rt.READINESS_COMMAND, rt.READINESS_COMMAND]
 
 
 @pytest.mark.parametrize(("seen", "unban", "refusal"), [
@@ -263,8 +280,8 @@ async def test_ban_preflight_uses_scoped_deck_address(shield_api, db_session, fa
         await ctx.exec.run(host, ix.DECK_ADDRESS_COMMAND)
 
 
-@pytest.mark.parametrize("late", [False, True])
-async def test_manual_quarantine_moves_finding(shield_api, db_session, monkeypatch, fake_probe, late):
+@pytest.mark.parametrize("interruption", ["direct", "timeout", "connection", "signal"])
+async def test_manual_quarantine_moves_finding(shield_api, db_session, monkeypatch, fake_probe, interruption):
     from nodvard_deck_ext_shield import antivirus as av
     from nodvard_deck_ext_shield import defender as df
     from nodvard_deck_ext_shield.models import FindingRecord
@@ -282,8 +299,13 @@ async def test_manual_quarantine_moves_finding(shield_api, db_session, monkeypat
     original = ssh.run
 
     async def run(conn, command, **kwargs):
-        if command == "quarantine-test" and late:
-            raise TimeoutError
+        if command == "quarantine-test":
+            if interruption == "timeout":
+                raise TimeoutError
+            if interruption == "connection":
+                return ssh.DisconnectedRun((-1, "@@mode=644\n", ""))
+            if interruption == "signal":
+                return (-1, "", "Abgebrochen")
         return await original(conn, command, **kwargs)
 
     monkeypatch.setattr(ssh, "run", run)
@@ -291,129 +313,14 @@ async def test_manual_quarantine_moves_finding(shield_api, db_session, monkeypat
     response = await shield_api.client.post(
         "/api/v1/ext/shield/defender/findings/finding1/quarantine", headers=headers,
     )
-    assert response.status_code == (409 if late else 200), response.text
+    assert response.status_code == (200 if interruption == "direct" else 409), response.text
+    if interruption == "connection":
+        assert df.CONNECTION_REASON in response.json()["detail"]
     defender = get_extension_runtime().loaded["shield"].instance._defender
     await _until(lambda: not defender._quarantine_follow)
     async with session_scope() as session:
-        assert (await session.get(FindingRecord, "finding1")).status == "quarantined"
-
-
-async def test_image_check_keeps_access_after_http_response(docker_api, monkeypatch, fake_probe):
-    from nodvard_deck_ext_docker import image_updates as iu
-    from nodvard_deck_ext_docker.operate import OperateExec
-
-    extension = get_extension_runtime().loaded["docker"].instance
-    assert isinstance(extension._images._ctx.exec, OperateExec)
-
-    ids = ["a" * 64]
-    fake_probe[iu.CMD_LIST_IDS] = (0, ids[0] + "\n", "")
-    fake_probe[iu.cmd_inspect_containers(ids)] = (0, "", "")
-    response_done = asyncio.Event()
-    commands = []
-    original = ssh.run
-
-    async def delayed(conn, command, **kwargs):
-        result = await original(conn, command, **kwargs)
-        commands.append(command)
-        if command == iu.CMD_LIST_IDS:
-            await response_done.wait()
-        return result
-
-    monkeypatch.setattr(ssh, "run", delayed)
-    response = await docker_api.client.post(
-        "/api/v1/ext/docker/image-updates/check", params={"host_id": docker_api.host.id}, headers=docker_api.headers,
-    )
-    response_done.set()
-    assert response.status_code == 202, response.text
-    images = get_extension_runtime().loaded["docker"].instance._images
-    await _until(lambda: not images._tasks)
-    assert images.snapshot()["hosts"][docker_api.host.id]["error"] is None
-    assert commands == [iu.CMD_LIST_IDS, iu.cmd_inspect_containers(ids)]
-
-
-@pytest.mark.parametrize("home", ["/", "/home/nodvard/"])
-async def test_existing_volume_backup_can_be_listed(docker_api, fake_probe, monkeypatch, home):
-    from docker_stack_fakes import ps, row
-    from nodvard_deck_ext_docker import stack_update, stacks
-    from nodvard_deck_ext_docker.stack_actions import DockerStackExecutor
-    from nodvard_deck_ext_docker.stack_backup import VolumeBackup
-    from nodvard_sdk.capabilities import ActionExecutor
-
-    base = f"{home.rstrip('/')}/nodvard-sicherungen/shop"
-    folder = docker_api.root / base.lstrip("/") / "20261101-120000"
-    folder.mkdir(parents=True)
-    (folder / "shop_data.tar.gz").write_bytes(b"archive")
-    fake_probe[stacks.cmd_list("shop")] = (0, ps(row()), "")
-    fake_probe[shlex.join(stack_update.cmd_container_images(["shop-web-1"]))] = (0, json.dumps({
-        "name": "/shop-web-1", "service": "web", "ref": "busybox:1.37", "image_id": "sha256:" + "a" * 64,
-        "running": True, "mounts": [{"Type": "volume", "Name": "shop_data"}],
-    }) + "\n", "")
-    executor = next(
-        impl for impl in get_extension_runtime().capabilities.query(ActionExecutor)
-        if isinstance(impl, DockerStackExecutor)
-    )
-    await executor._adopted.add(docker_api.host.id, stacks.parse_members(ps(row()))[0])
-    monkeypatch.setattr(VolumeBackup, "home", AsyncMock(return_value=(home, "1000:1000")))
-    response = await docker_api.client.get(
-        f"/api/v1/ext/docker/hosts/{docker_api.host.id}/stacks/shop/backups", headers=docker_api.headers,
-    )
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["error"] is None
-    assert body["folder"] == f"{base}/"
-    assert body["backups"][0]["folder"] == f"{base}/20261101-120000"
-    assert body["backups"][0]["stamp"] == "20261101-120000"
-    assert body["backups"][0]["volumes"][0]["name"] == "shop_data"
-
-
-@pytest.mark.parametrize("unit", ["docker.service", "containerd.service"])
-@pytest.mark.parametrize("answer", ["@@other", "@@own", "@@unknown"])
-async def test_service_restart_preflight_preserves_host_protection(ssh_api, fake_probe, db_session, unit, answer):
-    from nodvard_deck_ext_system.actions import own_container_probe
-
-    fake_probe[own_container_probe(socket.gethostname().strip())] = (0, answer + "\n", "")
-    response = await ssh_api.client.post(
-        f"/api/v1/ext/system/hosts/{ssh_api.host.id}/services/restart", headers=ssh_api.headers, json={"unit": unit},
-    )
-    assert response.status_code == (200 if answer == "@@other" else 409), response.text
-    actions = (await db_session.execute(select(Action))).scalars().all()
-    assert len(actions) == (1 if answer == "@@other" else 0)
-    if actions:
-        assert actions[0].status == "proposed"
-
-
-@pytest.mark.parametrize("cached", [False, True])
-async def test_file_places_refreshes_docker_projects(docker_api, fake_probe, monkeypatch, cached):
-    from nodvard_deck_ext_docker import commands
-
-    provider = get_extension_runtime().capabilities.provided_by(FilePlaceProvider, "docker")
-    ctx = get_extension_runtime().loaded["docker"].ctx
-    host = await ctx.hosts.get(docker_api.host.id)
-    system_ctx = get_extension_runtime().loaded["system"].ctx
-    original = provider.places_for_host
-
-    async def scoped(host_id):
-        with pytest.raises(ActionBlocked):
-            await ctx.exec.run(host.model_copy(update={"id": "other-host"}), commands.ps_all())
-        with pytest.raises(ActionBlocked):
-            await system_ctx.exec.run(host, commands.ps_all())
-        with pytest.raises(ActionBlocked):
-            async with ctx.exec.sftp(host):
-                pass
-        return await original(host_id)
-
-    monkeypatch.setattr(provider, "places_for_host", scoped)
-    if cached:
-        provider._catalog._compose_dirs[docker_api.host.id] = (0.0, {"old": "/opt/old"})
-    fake_probe[commands.ps_all()] = (0, "aabbccddeeff|web|running|Up 1 hour|nginx|shop||/opt/stacks/shop\n", "")
-    response = await docker_api.client.get(
-        "/api/v1/files/places", params={"host_id": docker_api.host.id}, headers=docker_api.headers,
-    )
-    assert response.status_code == 200, response.text
-    assert any(place["path"] == "/opt/stacks/shop" for place in response.json())
-    assert all(place["path"] != "/opt/old" for place in response.json())
-    with pytest.raises(ActionBlocked):
-        await ctx.exec.run(host, commands.ps_all())
+        finding = await session.get(FindingRecord, "finding1")
+        assert finding.status == ("detected" if interruption == "signal" else "quarantined")
 
 
 async def test_watcher_batch_reads_crash_facts_and_logs(shield_api, fake_probe, monkeypatch):
@@ -441,80 +348,6 @@ async def test_watcher_batch_reads_crash_facts_and_logs(shield_api, fake_probe, 
     assert "OOMKilled=true" in prompt and "ExitCode=137" in prompt
     assert "worker allocation failed" in prompt
     assert not gate._ssh_access.get()
-
-
-@pytest.mark.parametrize("outcome", ["pull_failed", "healthy", "crashed"])
-async def test_docker_start_resumes_saved_update(docker_api, fake_probe, monkeypatch, outcome):
-    from nodvard_deck_ext_docker import applier as ap
-    from nodvard_deck_ext_docker import detached as dt
-    from nodvard_deck_ext_docker import image_apply as ia
-    from nodvard_deck_ext_docker.operate import OperateExec
-
-    loaded = get_extension_runtime().loaded["docker"]
-    extension = loaded.instance
-    assert isinstance(extension._applier._ctx.exec, OperateExec)
-    host_id = docker_api.host.id
-    run_id = "imgupd_0123456789abcdef"
-    target = ia.classify({
-        "id": "a" * 64, "name": "/shop-web-1", "image": "nginx:1.27", "image_id": "sha256:" + "b" * 64,
-        "state": "running", "labels": {
-            "com.docker.compose.project": "shop", "com.docker.compose.service": "web",
-            "com.docker.compose.project.working_dir": "/opt/stacks/shop",
-            "com.docker.compose.project.config_files": "/opt/stacks/shop/compose.yaml",
-            "com.docker.compose.config-hash": "c" * 64, "com.docker.compose.version": "2.29.1",
-        },
-    }, own=False)
-    extension._applier._store_run({
-        "run_id": run_id, "host_id": host_id, "container": target.container,
-        "started_at": datetime.now(UTC).isoformat(), "target": ap._target_to_json(target),
-    })
-    monkeypatch.setattr(ap, "RESUME_DELAY_S", 0)
-    monkeypatch.setattr(ap, "RUN_DEADLINE_S", 0.1)
-    monkeypatch.setattr(ap, "POLL_INTERVAL_S", 0.01)
-    monkeypatch.setattr(ap, "ROLLBACK_DEADLINE_S", 0.1)
-    monkeypatch.setattr(extension._images, "recheck_container", AsyncMock())
-    fake_probe[dt.poll_command(run_id)] = (
-        0, f"@@rc={ia.RC_PULL if outcome == 'pull_failed' else 0}\n@@tail\nmanifest unknown\n", "",
-    )
-    back_id = ap.rollback_run_id(run_id)
-    fake_probe[dt.poll_command(back_id)] = (0, "@@unknown\n@@tail\n", "")
-    new_image = "sha256:" + "d" * 64
-    verify_command = ia.cmd_verify(target, ia.rollback_ref(target.container))
-
-    def state(image_id, *, crashed=False):
-        member = {
-            "name": target.container, "image_id": image_id, "status": "exited" if crashed else "running",
-            "exit_code": 1 if crashed else 0, "health": "healthy", "restarts": 0,
-        }
-        return json.dumps(member) + f"\n@@image={image_id}\n@@rollback={target.image_id}\n"
-
-    fake_probe[verify_command] = (0, state(new_image, crashed=outcome == "crashed"), "")
-    launch = dt.launch_command(back_id, ia.rollback_script(target, ia.rollback_ref(target.container)), target.project)
-    fake_probe[launch] = (0, "@@launch\n@@method=systemd\n@@pid=42\n", "")
-    original = ssh.run
-    commands = []
-
-    async def run(conn, command, **kwargs):
-        commands.append(command)
-        if command == launch:
-            fake_probe[dt.poll_command(back_id)] = (0, "@@rc=0\n@@tail\n", "")
-            fake_probe[verify_command] = (0, state(target.image_id), "")
-        return await original(conn, command, **kwargs)
-
-    monkeypatch.setattr(ssh, "run", run)
-    await extension.on_start(loaded.ctx)
-    await asyncio.wait_for(loaded.tasks[-1].task, timeout=10)
-    key = f"{host_id}:{target.container}"
-    result = extension._applier.snapshot()["applied"][key]
-    assert result["ok"] is (outcome == "healthy")
-    if outcome == "pull_failed":
-        assert result["summary"] == ia.failure_headline(target, ia.describe_pull_failure("manifest unknown", public=True)).splitlines()[0]
-    elif outcome == "crashed":
-        assert launch in commands
-        assert "Automatisch zurück" in result["summary"]
-    else:
-        assert verify_command in commands
-    assert extension._applier._read_runs() == {}
 
 
 @pytest.mark.parametrize("resumed", [False, True, "queued", "limit"])
@@ -564,29 +397,3 @@ async def test_shield_audit_finishes_with_own_access(shield_api, db_session, mon
         assert (record.status, record.hardening_index, record.error) == ("ok", 68, None)
 
 
-async def test_shield_start_resumes_package_update(shield_api, db_session, monkeypatch, fake_probe):
-    from nodvard_deck_ext_shield import patching as patch
-    from nodvard_deck_ext_shield import updates as up
-    from nodvard_deck_ext_shield.models import UpdateRunRecord
-
-    loaded = get_extension_runtime().loaded["shield"]
-    run_id = "upd_0123456789abcdef"
-    db_session.add(UpdateRunRecord(
-        id=run_id, host_id=shield_api.host.id, host_name="Server", mode="all", trigger="manual",
-        status="running", started_at=datetime.now(UTC), remote_id=run_id,
-    ))
-    await db_session.commit()
-    monkeypatch.setattr(patch, "RESUME_DELAY_S", 0)
-    monkeypatch.setattr(patch, "UPGRADE_TIMEOUT", 0)
-    monkeypatch.setattr(patch, "RESUME_MIN_WAIT_S", 0)
-    fake_probe[patch.poll_as_root(run_id)] = (0, f"@@rc=0\n@@tail\n{up.UPGRADE_DONE}\n", "")
-    fake_probe[up.status_command(refresh=False)] = (0, "@@pm\napt\n@@list\nrc list 0\n@@end\n", "")
-    await shield_api.shield_on_start(loaded.instance, loaded.ctx)
-    async with asyncio.timeout(10):
-        status = "running"
-        while status == "running":
-            async with session_scope() as session:
-                record = await session.get(UpdateRunRecord, run_id)
-                status, summary = record.status, record.summary
-            await asyncio.sleep(0.01)
-    assert status == "ok", summary

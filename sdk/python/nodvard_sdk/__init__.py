@@ -40,7 +40,17 @@ from .capabilities import (
     TerminalSession,
     TerminalTarget,
 )
-from .context import ConnectorType, ExtensionContext, JobSpec, SecretHandleRef, current_job_trigger
+from .context import (
+    ConnectorType,
+    ExtensionContext,
+    JobSpec,
+    JobSpecWithManualPermission,
+    JobSpecWithManualPermissions,
+    SecretHandleRef,
+    current_job_actor,
+    current_job_is_shutting_down,
+    current_job_trigger,
+)
 from .errors import (
     ActionBlocked,
     CertificateMismatch,
@@ -93,6 +103,7 @@ from .types import (
     Severity,
     SourceInfo,
     StorageFree,
+    strip_terminal_control_sequences,
 )
 from .version import API_VERSION, is_compatible
 from .widgets import (
@@ -139,7 +150,11 @@ __all__ = [
     "sha256_fingerprint",
     "ConnectorType",
     "JobSpec",
+    "JobSpecWithManualPermission",
+    "JobSpecWithManualPermissions",
     "SecretHandleRef",
+    "current_job_actor",
+    "current_job_is_shutting_down",
     "current_job_trigger",
     # Aktionen / Gate
     "ActionRequest",
@@ -198,6 +213,7 @@ __all__ = [
     "GuestResult",
     "GuestSnapshot",
     "StorageFree",
+    "strip_terminal_control_sequences",
     "PeerCertificate",
     # Widgets / Seiten
     "WidgetSpec",

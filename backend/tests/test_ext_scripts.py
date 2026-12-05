@@ -1005,6 +1005,8 @@ async def test_scheduled_run_that_could_not_start_is_a_failed_run_but_run_now_st
     from nodvard_sdk import Actor
     from nodvard_sdk.errors import NodvardError
 
+    from nodvard_deck.models import Notification as NotificationRow
+
     _runtime, ctx, ext = await _setup_scripts_extension(tmp_path, settings_bound)
     from nodvard_deck_ext_scripts import _ScriptJobSpec, run_script
     from nodvard_deck_ext_scripts.repo import ScriptMeta
@@ -1026,6 +1028,13 @@ async def test_scheduled_run_that_could_not_start_is_a_failed_run_but_run_now_st
     assert status == "failed"
     assert error == "Nicht ausgeführt auf pve1: Parameter 'ziel' fehlt (kein Default in params_schema)."
 
+    notice = (
+        await db_session.execute(select(NotificationRow).where(NotificationRow.correlation_id == "scripts-failed:sicherung"))
+    ).scalar_one()
+    assert notice.payload["notification_type"] == "scripts.failed"
+    assert "Parameter 'ziel'" not in notice.body
+    assert "Laufdetails" in notice.body
+
     with pytest.raises(NodvardError, match="Nicht ausgeführt auf pve1"):
         await spec.handler()
 
@@ -1034,6 +1043,23 @@ async def test_scheduled_run_that_could_not_start_is_a_failed_run_but_run_now_st
         {"host_id": host.id, "host_name": "pve1", "error": "Parameter 'ziel' fehlt (kein Default in params_schema)."}
     ]
     assert (await db_session.execute(select(Action))).scalars().all() == []
+
+
+def test_stored_script_failure_hides_its_original_reason():
+    from datetime import UTC, datetime
+
+    from nodvard_deck.api.v1.notifications import NotificationOut
+    from nodvard_deck.models import Notification as NotificationRow
+
+    notice = NotificationRow(
+        id="meldung", ts=datetime.now(UTC), severity="warning", source_ext_id="scripts",
+        title="Skript fehlgeschlagen", body="Der geplante Lauf ist fehlgeschlagen. Parameter 'ziel' fehlt.",
+        payload={"notification_type": "scripts.failed", "path": "/ext/scripts/scripts"},
+    )
+
+    out = NotificationOut.from_model(notice, viewer_id="betrachter")
+    assert "Parameter 'ziel'" not in out.body
+    assert "Laufdetails" in out.body
 
 
 @pytest.mark.asyncio

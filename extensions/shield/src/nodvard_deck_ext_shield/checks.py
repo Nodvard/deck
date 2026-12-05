@@ -261,4 +261,4 @@ async def register_job(ctx: ExtensionContext, service: ServerChecks) -> None:
     settings = await ctx.settings.get()
     await _register_job(ctx, _JobSpec("server-checks", "Shield: CVE-Abgleich und Außenprüfung",
                                     settings.get("checks_cron") or DEFAULT_CRON, settings.get("checks_enabled", True),
-                                    service.run, fallback=DEFAULT_CRON))
+                                    service.run, fallback=DEFAULT_CRON, manual_permission="soc.manage"))

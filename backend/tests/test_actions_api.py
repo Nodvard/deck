@@ -187,6 +187,37 @@ async def test_double_approve_second_call_returns_409(client, db_session):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_status", "expires_in_hours", "expected_status"),
+    [
+        ("proposed", -1, "expired"),
+        ("proposed", 1, "proposed"),
+        ("proposed", None, "proposed"),
+        ("succeeded", -1, "succeeded"),
+    ],
+)
+async def test_get_action_reports_expired_proposal_without_writing(
+    client, db_session, stored_status, expires_in_hours, expected_status,
+):
+    from datetime import timedelta
+
+    from nodvard_deck.db import utcnow
+
+    token = await _bootstrap_owner(client)
+    action = await _make_action(db_session, status_=stored_status)
+    if expires_in_hours is not None:
+        action.expires_at = utcnow() + timedelta(hours=expires_in_hours)
+    await db_session.commit()
+
+    response = await client.get(f"/api/v1/actions/{action.id}", headers=_auth_header(token))
+
+    assert response.status_code == 200
+    assert response.json()["status"] == expected_status
+    await db_session.refresh(action)
+    assert action.status == stored_status
+
+
+@pytest.mark.asyncio
 async def test_approve_expired_proposal_returns_409_and_keeps_it_expired(client, db_session):
     """Mit Commit und Rollback wie in session_scope(): Der Vorschlag bleibt abgelaufen, und der Ablauf steht genau
     einmal im Protokoll."""

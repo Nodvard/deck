@@ -296,6 +296,7 @@
   "nodvard_sdk.ExecResult": {
    "art": "klasse",
    "params": {
+    "connection_lost": false,
     "duration_ms": true,
     "exit_code": true,
     "stderr": true,
@@ -629,6 +630,12 @@
    "art": "klasse"
   },
   "nodvard_sdk.JobSpec": {
+   "art": "klasse"
+  },
+  "nodvard_sdk.JobSpecWithManualPermission": {
+   "art": "klasse"
+  },
+  "nodvard_sdk.JobSpecWithManualPermissions": {
    "art": "klasse"
   },
   "nodvard_sdk.KNOWN_PERMISSIONS": {
@@ -1376,9 +1383,17 @@
      "granted_by_user_id": true,
      "risk": true
     },
+    "execution_id": {},
+    "finish_interrupted": {
+     "action_id": true,
+     "result": true
+    },
     "list": {
+     "action_type": false,
      "correlation_id": false,
-     "limit": false
+     "host_id": false,
+     "limit": false,
+     "open_only": false
     },
     "may_decide": {
      "action_id": true,
@@ -1503,14 +1518,18 @@
      "timeout_s": false
     },
     "run": {
+     "before_send": false,
      "command": true,
+     "expected_ssh_identity": false,
      "host": true,
      "log_command": false,
+     "terminal_controls": false,
      "timeout_s": false,
      "user": false
     },
     "run_argv": {
      "argv": true,
+     "expected_ssh_identity": false,
      "host": true,
      "log_command": false,
      "stdin": false,
@@ -1573,6 +1592,9 @@
      "provider_refs": true,
      "status": true
     },
+    "ssh_identity": {
+     "host_id": true
+    },
     "upsert_discovered": {
      "hosts": true
     }
@@ -1599,7 +1621,8 @@
      "insecure_tls": false,
      "method": true,
      "pinned_sha256": false,
-     "url": true
+     "url": true,
+     "use_cookie_jar": false
     },
     "websocket": {
      "headers": false,
@@ -1612,6 +1635,12 @@
    }
   },
   "nodvard_sdk.context.JobSpec": {
+   "art": "klasse"
+  },
+  "nodvard_sdk.context.JobSpecWithManualPermission": {
+   "art": "klasse"
+  },
+  "nodvard_sdk.context.JobSpecWithManualPermissions": {
    "art": "klasse"
   },
   "nodvard_sdk.context.NotifyHandle": {
@@ -1749,7 +1778,23 @@
     }
    }
   },
+  "nodvard_sdk.context.current_job_actor": {
+   "art": "funktion",
+   "params": {}
+  },
+  "nodvard_sdk.context.current_job_is_shutting_down": {
+   "art": "funktion",
+   "params": {}
+  },
   "nodvard_sdk.context.current_job_trigger": {
+   "art": "funktion",
+   "params": {}
+  },
+  "nodvard_sdk.current_job_actor": {
+   "art": "funktion",
+   "params": {}
+  },
+  "nodvard_sdk.current_job_is_shutting_down": {
    "art": "funktion",
    "params": {}
   },
@@ -1988,6 +2033,12 @@
     "value": true
    }
   },
+  "nodvard_sdk.strip_terminal_control_sequences": {
+   "art": "funktion",
+   "params": {
+    "text": true
+   }
+  },
   "nodvard_sdk.types.Actor": {
    "art": "klasse",
    "methoden": {
@@ -2060,6 +2111,7 @@
   "nodvard_sdk.types.ExecResult": {
    "art": "klasse",
    "params": {
+    "connection_lost": false,
     "duration_ms": true,
     "exit_code": true,
     "stderr": true,
@@ -2232,6 +2284,12 @@
   },
   "nodvard_sdk.types.T": {
    "art": "konstante"
+  },
+  "nodvard_sdk.types.strip_terminal_control_sequences": {
+   "art": "funktion",
+   "params": {
+    "text": true
+   }
   },
   "nodvard_sdk.version.API_VERSION": {
    "art": "konstante"

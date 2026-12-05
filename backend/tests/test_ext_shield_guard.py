@@ -2,26 +2,74 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
+from base64 import b64encode
 from contextlib import asynccontextmanager
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from exec_gate_helpers import ReadingExec
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "shield" / "src"))
-
-from nodvard_deck.core.deny_patterns import match_deny_patterns  # noqa: E402
-from nodvard_deck_ext_shield import intrusion as ix  # noqa: E402
+from nodvard_deck.core.deny_patterns import match_deny_patterns
 
 SHA_A = "a" * 64
 SHA_B = "b" * 64
 
 
-def _output(*, ssh: str = "", f2b: str = "none", ports: str = "", files: str = "", bins: str = "") -> str:
-    return f"@@uid\n0\n@@ssh\n{ssh}\n@@f2b\n{f2b}\n@@ports\n{ports}\n@@files\n{files}\n@@bins\n{bins}\n@@end\n"
+@pytest.fixture(autouse=True)
+def _shield_imports(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "extensions" / "shield" / "src"))
+
+    def shield_modules():
+        return [name for name in sys.modules if name == "nodvard_deck_ext_shield"
+                or name.startswith("nodvard_deck_ext_shield.")]
+
+    previous = {name: sys.modules.pop(name) for name in shield_modules()}
+    try:
+        yield
+    finally:
+        for name in shield_modules():
+            del sys.modules[name]
+        sys.modules.update(previous)
+
+
+@pytest.fixture
+def ix(_shield_imports):
+    from nodvard_deck_ext_shield import intrusion
+
+    return intrusion
+
+
+@pytest.fixture
+def shield_guard(_shield_imports):
+    from nodvard_deck_ext_shield.defender import Defender
+    from nodvard_deck_ext_shield.guard import Guard
+
+    return Guard, Defender
+
+
+def _output(*, ssh: str = "", f2b: str = "none", ports: str = "", containers: str = "", cgroups: str = "",
+            files: str = "", bins: str = "") -> str:
+    proof = ["!socket-fds"]
+    for row in cgroups.splitlines():
+        pid, path = row.split("|", 1)
+        proof.append(f"{pid}|{b64encode(path.encode()).decode()}")
+    if cgroups:
+        rows = []
+        for line in ports.splitlines():
+            owners = re.findall(r"pid=(\d+),fd=(\d+)", line)
+            if owners:
+                inode = line.split()[4].rsplit(":", 1)[1]
+                line += f" ino:{inode} sk:1"
+                proof.extend(f"fd|{pid}|{fd}|{inode}" for pid, fd in owners)
+            rows.append(line)
+        ports = "\n".join(rows)
+    evidence = "\n".join(proof)
+    return (f"@@uid\n0\n@@ssh\n{ssh}\n@@f2b\n{f2b}\n@@ports\n{ports}\n@@containers\n{containers}"
+            f"\n@@cgroups64\n{evidence}\n@@files\n{files}\n@@bins\n{bins}\n@@end\n")
 
 
 SSH_LINES = "\n".join([
@@ -54,7 +102,7 @@ PORTS = "\n".join([
 ])
 
 
-def test_parse_ssh_counts_each_attempt_once_and_keeps_logins():
+def test_parse_ssh_counts_each_attempt_once_and_keeps_logins(ix):
     failures, logins = ix.parse_ssh(SSH_LINES.splitlines())
     assert failures["203.0.113.9"].count == 2 and failures["203.0.113.9"].users == {"admin", "root"}
     assert failures["198.51.100.7"].count == 2
@@ -65,7 +113,7 @@ def test_parse_ssh_counts_each_attempt_once_and_keeps_logins():
     assert logins[1].ts is None  # auth.log-Format ohne Unix-Zeit
 
 
-def test_parse_fail2ban_ports_and_files():
+def test_parse_fail2ban_ports_and_files(ix):
     snap = ix.parse_guard(_output(
         ssh=SSH_LINES, f2b=F2B, ports=PORTS,
         files=f"{SHA_A} 644 root 1758800000 1238 - /etc/passwd",
@@ -81,8 +129,32 @@ def test_parse_fail2ban_ports_and_files():
     assert snap.files["/usr/bin/sudo"].binary and snap.files["/usr/bin/sudo"].verify == "pkg-ok"
 
 
+@pytest.mark.parametrize(("proto", "address", "table", "encoded", "endian"), [
+    ("tcp", "127.0.0.1", "tcp", "0100007F", "1"),
+    ("tcp", "0.0.0.0%eth0", "tcp", "00000000", "1"),
+    ("udp", "*", "udp6", "00000000000000000000000000000000", "1"),
+    ("udp", "[::1]", "udp6", "00000000000000000000000000000001", "256"),
+    ("udp", "[::%eth0]", "udp6", "00000000000000000000000000000000", "1"),
+    ("tcp", "[2001:db8::1]", "tcp6", "B80D0120000000000000000001000000", "1"),
+])
+@pytest.mark.parametrize("proof", ["matching", "other-inode", "ambiguous", "unavailable"])
+def test_plain_port_scan_needs_independent_inode_evidence(ix, proto, address, table, encoded, endian, proof):
+    group = f"0::/docker/{SHA_A}"
+    instance = f"{SHA_A}|/ha|homeassistant/home-assistant:stable|host|100"
+    listener = _ss(proto, 45001, "python3", address).replace("pid=11", "pid=200")
+    scan = _output(ports=listener, containers=instance, cgroups=f"100|{group}\n200|{group}")
+    scan = scan.replace(" ino:45001 sk:1", "")
+    state = "0A" if proto == "tcp" else "07"
+    row = f"proc|{table}|{encoded}:AFC9|{state}|"
+    proc = {"matching": [f"{row}45001"], "other-inode": [f"{row}45002"],
+            "ambiguous": [f"{row}45001", f"{row}45002"], "unavailable": []}[proof]
+    scan = scan.replace("@@ports\n", f"@@ports\n!proc-net:{endian}\n" + "".join(f"{line}\n" for line in proc))
+    [port] = ix.parse_guard(scan).ports
+    assert port.container_id == (SHA_A if proof == "matching" else None)
+
+
 @pytest.mark.parametrize("address", ["0.0.0.0%lo", "[::%lo]", "[::1%lo]"])
-def test_ports_bound_to_loopback_device_are_local(address):
+def test_ports_bound_to_loopback_device_are_local(ix, address):
     line = PORTS.splitlines()[0].replace("0.0.0.0:22", f"{address}:22")
     port, = ix.parse_ports([line])
     assert not port.public
@@ -90,7 +162,7 @@ def test_ports_bound_to_loopback_device_are_local(address):
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_public_binding_wins_over_loopback_device(reverse):
+def test_public_binding_wins_over_loopback_device(ix, reverse):
     line = PORTS.splitlines()[0]
     lines = [line, line.replace("0.0.0.0:22", "0.0.0.0%lo:22")]
     port, = ix.parse_ports(lines[::-1] if reverse else lines)
@@ -99,13 +171,13 @@ def test_public_binding_wins_over_loopback_device(reverse):
 
 
 @pytest.mark.parametrize("address", ["0.0.0.0%eth0", "[::%eth0]", "0.0.0.0%lo0", "0.0.0.0%lo:1"])
-def test_other_device_bindings_stay_public(address):
+def test_other_device_bindings_stay_public(ix, address):
     line = PORTS.splitlines()[0].replace("0.0.0.0:22", f"{address}:22")
     port, = ix.parse_ports([line])
     assert port.public
 
 
-def test_diff_files_rates_changes():
+def test_diff_files_rates_changes(ix):
     accepted = {
         "/etc/passwd": {"sha256": SHA_A, "mode": "644", "owner": "root"},
         "/usr/bin/sudo": {"sha256": SHA_A, "mode": "4755", "owner": "root"},
@@ -128,7 +200,123 @@ def test_diff_files_rates_changes():
     assert changes["/etc/cron.d/old"].change == "removed"
 
 
-def test_commands_are_safe():
+def test_guard_keeps_watching_a_file_with_non_utf8_name(ix):
+    raw_path = b"/etc/cron.d/job-\xff"
+    legacy_path = raw_path.decode("utf-8", errors="replace")
+    old = ix.parse_guard(_output(files=f"{SHA_A} 644 root 1 10 - {legacy_path}"))
+    accepted = {path: ix.file_entry_dict(entry) for path, entry in old.files.items()}
+    path64 = b64encode(raw_path).decode("ascii")
+    same = ix.parse_guard(_output(files=f"{SHA_A} 644 root 1 10 - b64:{path64}"))
+    changed = ix.parse_guard(_output(files=f"{SHA_B} 644 root 2 10 - b64:{path64}"))
+    ix.migrate_file_keys(accepted, same.files)
+    assert ix.diff_files(accepted, same.files) == []
+    assert [(change.path, change.change) for change in ix.diff_files(accepted, changed.files)] == [(f"b64:{path64}", "changed")]
+    assert ix.parse_files([f"{SHA_A} 644 root 1 10 - b64:{b64encode(b'b64:invalid').decode()}"], binary=False) == {}
+
+
+def test_legacy_replacement_character_does_not_replace_an_exact_filename(ix):
+    exact = "/etc/cron.d/job-�"
+    line = f"{SHA_A} 644 root 1 10 - {exact}"
+    accepted = {path: ix.file_entry_dict(entry) for path, entry in ix.parse_files([line], binary=False).items()}
+    raw = b"/etc/cron.d/job-\xff"
+    encoded = b64encode(raw).decode()
+    current = ix.parse_files([line, f"{SHA_B} 644 root 1 10 - b64:{encoded}"], binary=False)
+    ix.migrate_file_keys(accepted, current)
+    [change] = ix.diff_files(accepted, current)
+    assert (change.path, change.change) == (f"b64:{encoded}", "added")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", [(0, 1, 2), (2, 1, 0)])
+async def test_guard_compares_and_accepts_each_raw_filename(shield_guard, order):
+    Guard, Defender = shield_guard
+    names = [b"/etc/cron.d/job-\xff", b"/etc/cron.d/job-\xfe", "/etc/cron.d/job-�".encode()]
+
+    def scan(hashes):
+        return _output(files="\n".join(
+            f"{hashes[i]} 644 root 1 10 - b64:{b64encode(names[i]).decode()}" for i in order
+        ))
+
+    first = scan([SHA_A] * 3)
+    changed = scan([SHA_B, SHA_B, SHA_A])
+    remaining = scan([SHA_B, "c" * 64, SHA_A])
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [first, changed, changed, remaining])
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [event] = await guard.list_events()
+        changes = event["detail"]["changes"]
+        assert len(changes) == 2 and {c["change"] for c in changes} == {"changed"}
+        assert len({c["path"] for c in changes}) == 2
+        assert await guard.acknowledge(event["id"])
+        assert (await guard.overview())["hosts"][0]["view"]["files_pending"] == []
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [event] = await guard.list_events()
+        [change] = event["detail"]["changes"]
+        assert change["path"] in {c["path"] for c in changes}
+        assert change["change"] == "changed"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bulk", [False, True])
+@pytest.mark.parametrize("exact_present", [False, True])
+async def test_ambiguous_legacy_file_event_stays_open(shield_guard, exact_present, bulk):
+    from datetime import timedelta
+
+    from nodvard_deck_ext_shield.guard import GuardUnavailable
+    from nodvard_deck_ext_shield.models import SecurityEventRecord
+
+    Guard, Defender = shield_guard
+    path = "/etc/cron.d/job-\ufffd"
+    other = "/etc/cron.d/other"
+    before = _output(files=f"{SHA_A} 644 root 1 10 - {path}\n{SHA_A} 644 root 1 10 - {other}")
+    changed = [f"{SHA_B} 644 root 2 10 - {name}" for name in (path, other)]
+    raw = b64encode(b"/etc/cron.d/job-\xff").decode()
+    current = _output(files="\n".join([
+        *(changed if exact_present else changed[1:]),
+        f"{SHA_A} 644 root 3 10 - b64:{raw}",
+    ]))
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [before, _output(files="\n".join(changed)), current, current])
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [event] = await guard.list_events()
+        async with ctx.db.session() as session:
+            row = await session.get(SecurityEventRecord, event["id"])
+            row.detail = {"changes": [
+                {key: value for key, value in change.items() if key != "file_key"}
+                for change in row.detail["changes"]
+            ]}
+        stored = await load_files(ctx)
+        if bulk:
+            assert await guard.acknowledge_all(event_ids={event["id"]}) == (0, 1)
+        else:
+            with pytest.raises(GuardUnavailable, match="eindeutig"):
+                await guard.acknowledge(event["id"])
+        assert [e["id"] for e in await guard.list_events()] == [event["id"]]
+        assert await load_files(ctx) == stored
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        new = next(e for e in await guard.list_events() if e["id"] != event["id"])
+        if bulk:
+            async with ctx.db.session() as session:
+                old_row = await session.get(SecurityEventRecord, event["id"])
+                new_row = await session.get(SecurityEventRecord, new["id"])
+                old_row.created_at = new_row.created_at + timedelta(seconds=1)
+            assert await guard.acknowledge_all(event_ids={event["id"], new["id"]}) == (1, 1)
+        else:
+            assert await guard.acknowledge(new["id"])
+        assert (await load_files(ctx))["accepted"][f"b64:{raw}"]["sha256"] == SHA_A
+    finally:
+        await engine.dispose()
+
+
+def test_commands_are_safe(ix):
     cmd = ix.guard_command(["/etc/passwd", "/home/*/.ssh/authorized_keys", "/tmp/x; rm -rf /", "/etc/../../x"])
     assert "rm -rf" not in cmd and "/etc/../../x" not in cmd and "/home/*/.ssh/authorized_keys" in cmd
     assert match_deny_patterns(cmd) is None
@@ -151,7 +339,7 @@ INJECTED_SSH = [
 ]
 
 
-def test_injected_scope_id_never_shows_up_as_an_address():
+def test_injected_scope_id_never_shows_up_as_an_address(ix):
     failures, logins = ix.parse_ssh(INJECTED_SSH)
     assert not [ip for ip in failures if "%" in ip or "$" in ip]
     assert not [lg.ip for lg in logins if "%" in lg.ip]
@@ -159,7 +347,7 @@ def test_injected_scope_id_never_shows_up_as_an_address():
     assert jails["sshd"]["banned"] == ["198.51.100.7"]
 
 
-def test_attacker_chosen_username_cannot_fake_addresses_or_logins():
+def test_attacker_chosen_username_cannot_fake_addresses_or_logins(ix):
     """Der Benutzername steht mitten in der Zeile: er darf weder eine fremde Adresse
     zum Angreifer machen (der Admin sperrt sich sonst selbst aus) noch eine Anmeldung
     vortaeuschen (die Adresse gaelte danach als bekannt, ein echter Einbruch von dort
@@ -180,19 +368,19 @@ def test_attacker_chosen_username_cannot_fake_addresses_or_logins():
 
 
 @pytest.mark.parametrize("bad", ["fe80::1%$(id)", "fe80::1%eth0", "fe80::1%a;id", "fe80::1%`id`", "", " 1.2.3.4"])
-def test_ban_command_rejects_scope_ids_and_junk(bad):
+def test_ban_command_rejects_scope_ids_and_junk(ix, bad):
     with pytest.raises(ValueError):
         ix.ban_command(bad)
 
 
 @pytest.mark.parametrize("jail", ["sshd; id", "-x", "", "sshd$(id)", "a" * 65])
-def test_ban_command_rejects_bad_jail_names(jail):
+def test_ban_command_rejects_bad_jail_names(ix, jail):
     with pytest.raises(ValueError):
         ix.ban_command("203.0.113.9", jail)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="braucht eine echte POSIX-Shell")
-def test_ban_command_never_executes_anything_in_a_real_shell(tmp_path):
+def test_ban_command_never_executes_anything_in_a_real_shell(ix, tmp_path):
     from nodvard_deck_ext_shield.antivirus import as_root
 
     bindir = tmp_path / "bin"
@@ -257,13 +445,21 @@ def test_ban_route_refuses_injected_addresses_before_proposing():
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="braucht eine echte POSIX-Shell (Git-Bash-sh scheitert an Windows-Pfaden)")
-def test_guard_command_runs_in_a_real_shell(tmp_path):
+def test_guard_command_runs_in_a_real_shell(ix, tmp_path):
     f = tmp_path / "watched.conf"
     f.write_text("x=1\n")
-    out = subprocess.run(["sh", "-c", ix.guard_command([str(f)])], capture_output=True, text=True, timeout=60)
+    env = _guard_test_env(tmp_path)
+    calls = tmp_path / "docker.calls"
+    env["DOCKER_CALLS"] = str(calls)
+    docker = tmp_path / "bin" / "docker"
+    docker.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$DOCKER_CALLS\"\n")
+    out = subprocess.run(["sh", "-c", ix.guard_command([str(f)])], env=env,
+                         capture_output=True, text=True, timeout=60)
     assert out.returncode == 0, out.stderr
     snap = ix.parse_guard(out.stdout)
     assert str(f) in snap.files and snap.files[str(f)].size == 4
+    assert not snap.containers_unavailable
+    assert calls.read_text().splitlines() == ["ps -q"]
 
 
 # Ohne root scheitert `fail2ban-client ping` am Socket-Recht (rc 255) --
@@ -272,9 +468,19 @@ F2B_NO_ACCESS = "ERROR Permission denied to socket: /var/run/fail2ban/fail2ban.s
 F2B_NOT_RUNNING = "ERROR Failed to access socket path: /var/run/fail2ban/fail2ban.sock. Is fail2ban running?"
 
 
-def _f2b_stub(tmp_path: Path, *, ping_output: str, ping_rc: int) -> dict[str, str]:
+def _guard_test_env(tmp_path: Path) -> dict[str, str]:
     bindir = tmp_path / "bin"
     bindir.mkdir()
+    for name in ("docker", "ss", "sshd", "fail2ban-client", "journalctl"):
+        stub = bindir / name
+        stub.write_text("#!/bin/sh\n" + ("echo leer\n" if name == "journalctl" else "exit 0\n"))
+        stub.chmod(0o755)
+    return {"PATH": f"{bindir}:/usr/bin:/bin"}
+
+
+def _f2b_stub(tmp_path: Path, *, ping_output: str, ping_rc: int) -> dict[str, str]:
+    env = _guard_test_env(tmp_path)
+    bindir = tmp_path / "bin"
     stub = bindir / "fail2ban-client"
     stub.write_text(
         "#!/bin/sh\n"
@@ -286,7 +492,7 @@ def _f2b_stub(tmp_path: Path, *, ping_output: str, ping_rc: int) -> dict[str, st
         "printf 'Status for the jail: %s\\n`- Actions\\n   |- Currently banned:\\t1\\n   `- Banned IP list:\\t203.0.113.9\\n' \"$2\"\n"
     )
     stub.chmod(0o755)
-    return {"PATH": f"{bindir}:/usr/bin:/bin"}
+    return env
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="braucht eine echte POSIX-Shell")
@@ -295,7 +501,7 @@ def _f2b_stub(tmp_path: Path, *, ping_output: str, ping_rc: int) -> dict[str, st
     (F2B_NOT_RUNNING, 255, "stopped"),
     ("", 0, "running"),
 ])
-def test_guard_command_tells_missing_rights_from_a_stopped_fail2ban(tmp_path, ping_output, ping_rc, expected):
+def test_guard_command_tells_missing_rights_from_a_stopped_fail2ban(ix, tmp_path, ping_output, ping_rc, expected):
     env = _f2b_stub(tmp_path, ping_output=ping_output, ping_rc=ping_rc)
     out = subprocess.run(["sh", "-c", ix.guard_command([])], cwd=tmp_path, env=env, capture_output=True, text=True,
                          timeout=60, check=False)
@@ -309,7 +515,7 @@ def test_guard_command_tells_missing_rights_from_a_stopped_fail2ban(tmp_path, pi
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="braucht eine echte POSIX-Shell")
-def test_guard_command_ignores_section_markers_smuggled_in_via_a_process_name(tmp_path):
+def test_guard_command_ignores_section_markers_smuggled_in_via_a_process_name(ix, tmp_path):
     """Gleiche Fehlerart wie bei der Scan-Marke im Dateinamen: Der Prozessname in `ss -p` kommt vom
     Programm selbst und darf Zeilenumbrueche enthalten ("a\\n@@ssh\\nb"). Ohne Filter fiele daraus eine Zeile
     `@@ssh` in die Ausgabe, die Auswertung finge den Abschnitt neu an, und alle SSH-Fehlversuche
@@ -323,7 +529,7 @@ def test_guard_command_ignores_section_markers_smuggled_in_via_a_process_name(tm
         "@@ssh\n"
         "@@f2b\n"
         'b",pid=9,fd=3))\n'
-        'tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))\n'
+        'tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\n'
         "EOF\n"
     )
     (bindir / "journalctl").write_text(
@@ -342,7 +548,7 @@ def test_guard_command_ignores_section_markers_smuggled_in_via_a_process_name(tm
     assert {p.port for p in snap.ports} == {4444, 22}  # der Port des Angreifers bleibt sichtbar
 
 
-def test_parse_guard_keeps_the_unreadable_fail2ban_state():
+def test_parse_guard_keeps_the_unreadable_fail2ban_state(ix):
     assert ix.parse_guard(_output(f2b="noaccess")).fail2ban == "noaccess"
     assert ix.parse_guard(_output(f2b="stopped")).fail2ban == "stopped"
     assert ix.parse_guard(_output(f2b="kaputt")).fail2ban == "none"
@@ -759,7 +965,7 @@ def test_acknowledge_routes_say_what_stays_open():
 
     hosts_asked: list[str | None] = []
 
-    async def acknowledge_all(actor=None, host_id=None):
+    async def acknowledge_all(actor=None, host_id=None, *, event_ids=None):
         hosts_asked.append(host_id)
         return 3, 1
 
@@ -883,7 +1089,7 @@ def test_security_widget_combines_updates_and_guard():
     assert rows[2] == {"title": "Neuer offener Port: 4444/tcp (nc)", "subtitle": "pve2", "label": "Neuer offener Port", "tone": "warn"}
 
 
-def test_sshd_config_findings():
+def test_sshd_config_findings(ix):
     cfg, findings = ix.check_sshd([
         "port 22", "permitrootlogin yes", "passwordauthentication yes", "permitemptypasswords no",
         "pubkeyauthentication yes", "maxauthtries 10", "x11forwarding yes",
@@ -905,8 +1111,8 @@ def test_sshd_config_findings():
 # --- Zufaellige Ports (NFS-Server) -----------------------------------------
 
 
-def _ss(proto: str, port: int, proc: str | None, addr: str = "0.0.0.0") -> str:
-    users = f' users:(("{proc}",pid=1{port % 100},fd=4))' if proc else ""
+def _ss(proto: str, port: int, proc: str | None, addr: str = "0.0.0.0", *, fd: int = 4) -> str:
+    users = f' users:(("{proc}",pid=1{port % 100},fd={fd}))' if proc else ""
     state = "LISTEN" if proto == "tcp" else "UNCONN"
     return f"{proto}   {state} 0      64           {addr}:{port}        0.0.0.0:*{users}"
 
@@ -931,7 +1137,7 @@ BOOT_2 = _nfs_server_ports(
 )
 
 
-def test_random_ports_of_nfs_and_kernel_share_one_key_each():
+def test_random_ports_of_nfs_and_kernel_share_one_key_each(ix):
     ports = ix.parse_ports(BOOT_1.splitlines())
     keys = {p.key for p in ports}
     assert keys == {
@@ -946,7 +1152,7 @@ def test_random_ports_of_nfs_and_kernel_share_one_key_each():
     assert {p.key for p in ix.parse_ports(BOOT_2.splitlines())} == keys
 
 
-def test_rpc_port_in_reserved_range_changes_per_start_but_fixed_ports_stay_visible():
+def test_rpc_port_in_reserved_range_changes_per_start_but_fixed_ports_stay_visible(ix):
     # rpc.statd waehlt seinen UDP-Port zuerst im Bereich 600-1023: jeder Start eine andere Nummer
     assert {p.key for p in ix.parse_ports([_ss("udp", 723, "rpc.statd")])} == {"udp/dyn/rpc.statd"}
     assert {p.key for p in ix.parse_ports([_ss("udp", 801, "rpc.statd")])} == {"udp/dyn/rpc.statd"}
@@ -962,7 +1168,7 @@ def test_rpc_port_in_reserved_range_changes_per_start_but_fixed_ports_stay_visib
 
 @pytest.mark.parametrize("proc", ["tailscaled", "rpcbind", "avahi-daemon", "dhclient", "dhcpcd", "chronyd", "Tailscaled",
                                   "pihole-FTL", "dnsmasq", "unbound", "named"])
-def test_builtin_programs_with_changing_udp_ports_collapse(proc):
+def test_builtin_programs_with_changing_udp_ports_collapse(ix, proc):
     first = ix.parse_ports([_ss("udp", 41641, proc), _ss("udp", 50123, proc, "[::]")])
     second = ix.parse_ports([_ss("udp", 36001, proc)])
     assert [p.dynamic for p in first] == [True] and [p.key for p in first] == [p.key for p in second]
@@ -972,7 +1178,7 @@ def test_builtin_programs_with_changing_udp_ports_collapse(proc):
 @pytest.mark.parametrize("proc", ["chronyd", "dhclient", "dhcpcd", "avahi-daemon", "rpcbind", "tailscaled", "pihole-FTL",
                                   "dnsmasq", "unbound", "named"])
 @pytest.mark.parametrize("port", [4444, 40000])
-def test_fake_builtin_name_on_tcp_port_is_reported(proc, port):
+def test_fake_builtin_name_on_tcp_port_is_reported(ix, proc, port):
     # Den Programmnamen kann jeder setzen (`exec -a chronyd`): ein TCP-Dienst unter diesem Namen
     # bleibt einzeln sichtbar und meldet als neuer Port.
     ports = ix.parse_ports([_ss("tcp", port, proc)])
@@ -986,7 +1192,7 @@ PIHOLE_FIXED = [_ss("tcp", 53, "pihole-FTL"), _ss("udp", 53, "pihole-FTL"), _ss(
                 _ss("tcp", 4711, "pihole-FTL", "127.0.0.1")]
 
 
-def test_pihole_query_ports_collapse_but_its_fixed_ports_stay_visible():
+def test_pihole_query_ports_collapse_but_its_fixed_ports_stay_visible(ix):
     first = ix.parse_ports([*PIHOLE_FIXED, _ss("udp", 48593, "pihole-FTL"), _ss("udp", 58697, "pihole-FTL")])
     second = ix.parse_ports([*PIHOLE_FIXED, _ss("udp", 33017, "pihole-FTL")])
     fixed = {"tcp/53/pihole-FTL", "udp/53/pihole-FTL", "udp/67/pihole-FTL", "tcp/4711/pihole-FTL"}
@@ -1014,7 +1220,7 @@ async def test_pihole_reports_no_new_port_after_its_next_queries():
 GAME_RANGE = {"name": "srcds_linux", "protocol": "udp", "from": 27015, "to": 27030}
 
 
-def test_port_ranges_are_checked_strictly():
+def test_port_ranges_are_checked_strictly(ix):
     assert ix.port_ranges([GAME_RANGE]) == [ix.PortRange("srcds_linux", "udp", 27015, 27030)]
     assert ix.port_ranges([{**GAME_RANGE, "protocol": "both", "from": 27030, "to": 27015}]) == [
         ix.PortRange("srcds_linux", "udp", 27015, 27030), ix.PortRange("srcds_linux", "tcp", 27015, 27030)]
@@ -1027,7 +1233,7 @@ def test_port_ranges_are_checked_strictly():
     assert ix.port_ranges([{**GAME_RANGE, "from": 100, "to": 200, "allow_low": "true"}]) == []
 
 
-def test_a_wide_port_range_needs_its_own_tick_and_never_reaches_below_1024():
+def test_a_wide_port_range_needs_its_own_tick_and_never_reaches_below_1024(ix):
     everything = {**GAME_RANGE, "from": 1, "to": 65535}
     assert ix.port_ranges([everything]) == [ix.PortRange("srcds_linux", "udp", 1024, 2023)]
     assert ix.port_ranges([{**everything, "allow_low": True}]) == [ix.PortRange("srcds_linux", "udp", 1, 1000)]
@@ -1040,7 +1246,7 @@ def test_a_wide_port_range_needs_its_own_tick_and_never_reaches_below_1024():
     assert ix.port_ranges([{**GAME_RANGE, "from": 1, "to": 1023, "wide": True, "allow_low": True}]) == []
 
 
-def test_only_the_first_50_port_ranges_count():
+def test_only_the_first_50_port_ranges_count(ix):
     entries = [{**GAME_RANGE, "name": f"dienst{i}"} for i in range(60)]
     assert [r.process for r in ix.port_ranges(entries)] == [f"dienst{i}" for i in range(ix.PORT_RANGES_MAX)]
     assert ix.PORT_RANGES_MAX == 50
@@ -1048,7 +1254,7 @@ def test_only_the_first_50_port_ranges_count():
     assert ix.port_ranges(["kaputt"] * 50 + [GAME_RANGE]) == []
 
 
-def test_ssh_stays_visible_next_to_a_wide_range():
+def test_ssh_stays_visible_next_to_a_wide_range(ix):
     ranges = ix.port_ranges([{"name": "sshd", "protocol": "tcp", "from": 1, "to": 65535, "wide": True, "allow_low": True}])
     (port,) = ix.parse_ports([_ss("tcp", 22, "sshd")], ranges=ranges)
     assert port.span is None and port.key == "tcp/22/sshd"
@@ -1068,12 +1274,12 @@ def test_ssh_stays_visible_next_to_a_wide_range():
     {"name": "srcds_linux", "from": 27015},
     "srcds_linux 27015-27030",
 ])
-def test_a_broken_port_range_does_not_count(entry):
+def test_a_broken_port_range_does_not_count(ix, entry):
     assert ix.port_ranges([entry]) == []
     assert ix.port_ranges(entry) == []
 
 
-def test_ports_in_an_own_range_count_as_one_entry():
+def test_ports_in_an_own_range_count_as_one_entry(ix):
     ranges = ix.port_ranges([GAME_RANGE])
     lines = [_ss("udp", 27015, "srcds_linux"), _ss("udp", 27016, "SRCDS_linux", "[::]"), _ss("udp", 27031, "srcds_linux"),
              _ss("tcp", 27015, "srcds_linux"), _ss("udp", 27020, "nc"), _ss("udp", 27021, None)]
@@ -1089,7 +1295,7 @@ def test_ports_in_an_own_range_count_as_one_entry():
     assert [p.key for p in ix.parse_ports([_ss("udp", 27015, None)], ranges=ranges, is_root=False)] == ["udp/27015/?"]
 
 
-def test_ports_confirmed_one_by_one_cover_the_new_range():
+def test_ports_confirmed_one_by_one_cover_the_new_range(ix):
     port = ix.parse_ports([_ss("udp", 27020, "srcds_linux")], ranges=ix.port_ranges([GAME_RANGE]))[0]
     assert ix.port_is_known(port, {"udp/27016/srcds_linux"})
     assert not ix.port_is_known(port, {"udp/27031/srcds_linux"})
@@ -1119,7 +1325,7 @@ async def test_a_game_server_in_its_range_reports_only_once_and_ports_outside_st
     await engine.dispose()
 
 
-def test_tailscaled_tcp_counts_as_changing_only_on_its_tailscale_address():
+def test_tailscaled_tcp_counts_as_changing_only_on_its_tailscale_address(ix):
     def dyn(addr):
         return ix.parse_ports([_ss("tcp", 45678, "tailscaled", addr)])[0].dynamic
 
@@ -1129,7 +1335,7 @@ def test_tailscaled_tcp_counts_as_changing_only_on_its_tailscale_address():
     assert ix.parse_ports([_ss("tcp", 45678, "rpc.statd")])[0].dynamic
 
 
-def test_setting_adds_to_builtin_list_instead_of_replacing_it():
+def test_setting_adds_to_builtin_list_instead_of_replacing_it(ix):
     # Ein frueher gespeicherter Wert (nur die alten drei) darf tailscaled nicht wieder ausschliessen
     old_saved = ["rpc.mountd", "rpc.statd", "avahi-daemon"]
     assert ix.parse_ports([_ss("udp", 41641, "tailscaled")], dynamic_processes=old_saved)[0].dynamic
@@ -1138,7 +1344,7 @@ def test_setting_adds_to_builtin_list_instead_of_replacing_it():
     assert ix.parse_ports([_ss("tcp", 50000, "mein-dienst")], dynamic_processes=["Mein-Dienst"])[0].dynamic
 
 
-def test_without_root_random_udp_ports_collapse_but_tcp_stays_visible():
+def test_without_root_random_udp_ports_collapse_but_tcp_stays_visible(ix):
     unprivileged = "@@uid\n1000\n"
     lines = [_ss("tcp", 22, None), _ss("udp", 41641, None), _ss("udp", 52000, None), _ss("udp", 5353, None),
              _ss("tcp", 45000, None), _ss("tcp", 8081, None)]
@@ -1147,6 +1353,7 @@ def test_without_root_random_udp_ports_collapse_but_tcp_stays_visible():
     assert keys == ["tcp/22/?", "tcp/45000/?", "tcp/8081/?", "udp/5353/?", "udp/dyn/?"]
     collective = next(p for p in snap.ports if p.dynamic)
     assert collective.count == 2 and collective.label == "wechselnde Ports/udp (Programm nicht lesbar)"
+    assert not ix.port_is_known(collective, {"udp/dyn/home-assistant/homeassistant"})
     # Alte Staende mit einzelnen "udp/<Port>/?" decken den Sammeleintrag ab
     assert ix.port_is_known(collective, {"udp/41641/?"})
 
@@ -1211,6 +1418,966 @@ async def test_random_udp_ports_of_tailscale_and_rpc_raise_no_alarm_but_new_web_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("proto", ["tcp", "udp"])
+async def test_old_python_baseline_does_not_accept_new_containers(shield_guard, proto):
+    Guard, Defender = shield_guard
+
+    containers = "\n".join(
+        f"{letter * 64}|/ha-{letter}|ghcr.io/home-assistant/home-assistant:stable|host|{100 + ord(letter)}"
+        for letter in "abc"
+    )
+
+    def query(*entries):
+        return _output(
+            ports="\n".join(_ss(proto, port, "python3").replace(f"pid=1{port % 100}", f"pid={pid}")
+                            for port, pid, _ in entries),
+            containers=containers,
+            cgroups="\n".join([
+                *(f"{100 + ord(letter)}|0::/docker/{letter * 64}" for letter in "abc"),
+                *(f"{pid}|0::/docker/{letter * 64}" for _, pid, letter in entries),
+            ]),
+        )
+
+    engine, sm = await _engine()
+    ctx = _Ctx(sm, [
+        _output(ports=_ss(proto, 45001, "python3")),
+        query((45001, 201, "a"), (45002, 202, "b")),
+        query((45003, 203, "a"), (45004, 204, "b")),
+        query((45003, 203, "a"), (45004, 204, "b"), (45005, 205, "c")),
+    ])
+    guard = Guard(ctx, Defender(ctx))
+    try:
+        assert (await guard.inspect(ctx._host))["events"] == 0
+        assert (await guard.inspect(ctx._host))["events"] == 1
+        [event] = await guard.list_events()
+        assert 'Container „ha-a“' in event["title"]
+        assert 'Container „ha-b“' in event["title"]
+        assert {p["container"] for p in event["detail"]["ports"]} == {"ha-a", "ha-b"}
+        overview = await guard.overview()
+        assert {p["container"] for p in overview["hosts"][0]["view"]["ports"]} == {"ha-a", "ha-b"}
+        assert {p["key"] for p in event["detail"]["ports"]} == {
+            f"{proto}/dyn/home-assistant/ha-a", f"{proto}/dyn/home-assistant/ha-b",
+        }
+        assert await guard.acknowledge(event["id"])
+        assert (await guard.inspect(ctx._host))["events"] == 0
+        assert (await guard.inspect(ctx._host))["events"] == 1
+        [event] = await guard.list_events()
+        assert 'Container „ha-c“' in event["title"]
+        assert [p["container"] for p in event["detail"]["ports"]] == ["ha-c"]
+        assert [p["key"] for p in event["detail"]["ports"]] == [f"{proto}/dyn/home-assistant/ha-c"]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_local_home_assistant_hint_does_not_suppress_warning(shield_guard):
+    Guard, Defender = shield_guard
+    container_id = "a" * 64
+    container = f"{container_id}|/homeassistant|ghcr.io/home-assistant/home-assistant:stable|host|100"
+    groups = f"100|0::/docker/{container_id}\n121|0::/docker/{container_id}"
+    local_socket = _ss("tcp", 45021, "python3", "127.0.0.1")
+    public_socket = _ss("tcp", 45121, "python3", fd=5)
+    local = _output(ports=local_socket, containers=container, cgroups=groups)
+    exposed = _output(ports=f"{local_socket}\n{public_socket}", containers=container, cgroups=groups)
+    descriptors = [tuple(row.split("|")[1:3]) for row in exposed.splitlines() if row.startswith("fd|")]
+    assert len(set(descriptors)) == len(descriptors) == 2
+
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [_output(), local, local, exposed])
+        guard = Guard(ctx, Defender(ctx))
+        assert (await guard.inspect(ctx._host))["events"] == 0
+        assert (await guard.inspect(ctx._host))["events"] == 1
+        [hint] = await guard.list_events()
+        assert hint["severity"] == "info"
+        assert hint["detail"]["ports"][0]["key"] == "tcp/dyn/home-assistant/homeassistant"
+        assert (await guard.inspect(ctx._host))["events"] == 0
+        assert ctx.notes == []
+
+        guard = Guard(ctx, Defender(ctx))
+        assert (await guard.inspect(ctx._host))["events"] == 1
+        events = await guard.list_events()
+        assert len(events) == 2
+        [warning] = [event for event in events if event["severity"] == "warning"]
+        [port] = warning["detail"]["ports"]
+        assert port["public"] and port["port"] == 45121
+        assert port["key"] == hint["detail"]["ports"][0]["key"]
+        assert (await guard.inspect(ctx._host))["events"] == 0
+        assert [note.severity.value for note in ctx.notes] == ["warning"]
+        assert await guard.acknowledge(warning["id"])
+        assert await guard.list_events() == []
+        assert (await guard.inspect(ctx._host))["events"] == 0
+    finally:
+        await engine.dispose()
+
+
+def _ha_scan(*listeners, docker_status=None):
+    instances = {cid: (name, 100 + i) for i, (cid, name, _, _) in enumerate(listeners)}
+    return _output(
+        ports="\n".join(
+            f'tcp LISTEN 0 128 {address}:{port} 0.0.0.0:* users:(("python3",pid={200 + i},fd=3))'
+            for i, (_, _, address, port) in enumerate(listeners)
+        ),
+        containers=docker_status if docker_status is not None else "\n".join(
+            f"{cid}|/{name}|ghcr.io/home-assistant/home-assistant:stable|host|{pid}"
+            for cid, (name, pid) in instances.items()
+        ),
+        cgroups="\n".join(
+            [f"{200 + i}|0::/docker/{cid}" for i, (cid, _, _, _) in enumerate(listeners)]
+            + ([f"{pid}|0::/docker/{cid}" for cid, (_, pid) in instances.items()] if docker_status is None else [])
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_old_local_port_approval_does_not_hide_public_binding_during_docker_failure(shield_guard):
+    Guard, Defender = shield_guard
+    local = (SHA_A, "homeassistant", "127.0.0.1", 45002)
+
+    def scan(docker_status=None):
+        return _ha_scan(local, (SHA_A, "homeassistant", "127.0.0.1", 45001), docker_status=docker_status)
+
+    legacy, grouped, stalled = scan("!empty"), scan(), scan("!unavailable")
+    exposed = stalled.replace("127.0.0.1:45002", "0.0.0.0:45002")
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [legacy, grouped, stalled, exposed, grouped])
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [hint] = await guard.list_events()
+        assert hint["severity"] == "info"
+        [group] = hint["detail"]["ports"]
+        assert group["container_id"] == SHA_A and group["count"] == 2
+        assert await guard.acknowledge(hint["id"])
+        assert await guard.inspect(ctx._host) == {"events": 0}
+
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        [warning] = await guard.list_events()
+        assert warning["severity"] == "warning"
+        [port] = warning["detail"]["ports"]
+        assert port["public"] and port["port"] == 45002
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_open_local_port_hint_does_not_hide_warning_during_docker_failure(shield_guard):
+    Guard, Defender = shield_guard
+    local = (SHA_A, "homeassistant", "127.0.0.1", 45002)
+    stalled = _ha_scan(local, docker_status="!unavailable")
+    grouped = _ha_scan(local)
+    exposed = stalled.replace("127.0.0.1:45002", "0.0.0.0:45002")
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [_ha_scan(docker_status="!unavailable"), stalled, grouped, exposed, exposed])
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [hint] = await guard.list_events()
+        assert hint["severity"] == "info"
+        [single] = hint["detail"]["ports"]
+        assert single["container"] is None and not single["public"]
+
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        events = await guard.list_events()
+        assert len(events) == 2 and all(event["severity"] == "info" for event in events)
+        [group] = [port for event in events for port in event["detail"]["ports"] if port.get("container_id") == SHA_A]
+        assert not group["public"]
+        assert ctx.notes == []
+
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        [warning] = [event for event in await guard.list_events() if event["severity"] == "warning"]
+        [port] = warning["detail"]["ports"]
+        assert port["key"] == single["key"] and port["public"]
+        assert [note.severity.value for note in ctx.notes] == ["warning"]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_first_scan_during_docker_failure_does_not_hide_public_binding(shield_guard):
+    Guard, Defender = shield_guard
+    local = _ha_scan((SHA_A, "homeassistant", "127.0.0.1", 45002), docker_status="!unavailable")
+    exposed = local.replace("127.0.0.1:45002", "0.0.0.0:45002")
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [local, local, exposed, exposed])
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        [port] = (await guard.overview())["hosts"][0]["view"]["ports"]
+        assert not port["public"] and not port["new"]
+        assert ctx.notes == []
+
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [warning] = await guard.list_events()
+        [exposed_port] = warning["detail"]["ports"]
+        assert warning["severity"] == "warning"
+        assert exposed_port["key"] == port["key"] and exposed_port["public"]
+        [current] = (await guard.overview())["hosts"][0]["view"]["ports"]
+        assert current["new"] and current["public"]
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert [note.severity.value for note in ctx.notes] == ["warning"]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_local_port_baseline_covers_new_range_only_on_loopback(shield_guard):
+    Guard, Defender = shield_guard
+    local = _ss("udp", 27016, "srcds_linux", "127.0.0.1")
+    stalled = _output(ports=local, containers="!unavailable")
+    exposed = stalled.replace("127.0.0.1:27016", "0.0.0.0:27016")
+    engine, sm = await _engine()
+    try:
+        settings = {"guard_port_ranges": []}
+        ctx = _Ctx(sm, [stalled, stalled, exposed], settings=settings)
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        settings["guard_port_ranges"] = [GAME_RANGE]
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        [port] = (await guard.overview())["hosts"][0]["view"]["ports"]
+        assert port["span"] == [27015, 27030] and not port["new"]
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [warning] = await guard.list_events()
+        assert warning["severity"] == "warning"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_confirmed_local_port_covers_new_dynamic_group_only_on_loopback(shield_guard):
+    Guard, Defender = shield_guard
+    local = _output(ports=_ss("tcp", 45021, "app", "127.0.0.1"), containers="!empty")
+    exposed = local.replace("127.0.0.1:45021", "0.0.0.0:45021")
+    engine, sm = await _engine()
+    try:
+        settings = {"guard_dynamic_processes": []}
+        ctx = _Ctx(sm, [_output(), local, local, exposed], settings=settings)
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [hint] = await guard.list_events()
+        assert await guard.acknowledge(hint["id"])
+        settings["guard_dynamic_processes"] = ["app"]
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        [current] = (await guard.overview())["hosts"][0]["view"]["ports"]
+        assert current["dynamic"] and not current["new"]
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [warning] = await guard.list_events()
+        assert warning["severity"] == "warning"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_legacy_local_port_approval_is_scoped_during_persistent_docker_failure(shield_guard):
+    from nodvard_deck_ext_shield.patching import save_baseline
+
+    Guard, Defender = shield_guard
+    local = _ha_scan((SHA_A, "ha", "127.0.0.1", 45001), docker_status="!unavailable")
+    exposed = local.replace("127.0.0.1:45001", "0.0.0.0:45001")
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [local, exposed, exposed])
+        await save_baseline(ctx, "h1", "ports", {"known": ["tcp/45001/python3"], "alerted": []})
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [warning] = await guard.list_events()
+        assert warning["severity"] == "warning"
+        assert await guard.acknowledge(warning["id"])
+        assert await guard.inspect(ctx._host) == {"events": 0}
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sockets", [1, 2])
+@pytest.mark.parametrize("socket_replaced", [False, True])
+async def test_inode_less_container_approval_requires_docker_verification(shield_guard, sockets, socket_replaced):
+    from nodvard_deck_ext_shield.patching import load_baseline, save_baseline
+
+    Guard, Defender = shield_guard
+    key = f"container/udp/{SHA_A}"
+    group = f"0::/docker/{SHA_A}"
+    instance = f"{SHA_A}|/ha|homeassistant/home-assistant:stable|host|100"
+    legacy = ("udp", "0.0.0.0", 45001, [("python3", 200, [(('0', ''), f"/docker/{SHA_A}")])])
+    socket_id = sha256(repr(legacy).encode()).hexdigest()
+    listeners = ['udp UNCONN 0 0 0.0.0.0:45001 0.0.0.0:* users:(("python3",pid=200,fd=3))']
+    if sockets == 2:
+        listeners.append(listeners[0].replace("fd=3", "fd=4"))
+    verified = _output(ports="\n".join(listeners), containers=instance, cgroups=f"100|{group}\n200|{group}")
+    verified = verified.replace("fd=3)) ino:45001", "fd=3)) ino:18001").replace("fd|200|3|45001", "fd|200|3|18001")
+    stalled = verified.replace(instance, "!unavailable")
+    replacement = stalled.replace("ino:18001", "ino:18002").replace("fd|200|3|18001", "fd|200|3|18002")
+    engine, sm = await _engine()
+    try:
+        first = replacement if socket_replaced else stalled
+        ctx = _Ctx(sm, [first, first, verified, stalled])
+        await save_baseline(ctx, "h1", "ports", {"known": [key], "container_sockets": {key: [socket_id]}, "alerted": []})
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        view = (await guard.overview())["hosts"][0]["view"]
+        assert view["ports"][0]["new"]
+        assert (await load_baseline(ctx, "h1", "ports"))["known"] == [key]
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        view = (await guard.overview())["hosts"][0]["view"]
+        assert not view["ports"][0]["new"]
+        [warning] = await guard.list_events()
+        assert warning["severity"] == "warning"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_bulk_acknowledgment_leaves_unselected_port_events_open(shield_guard):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from nodvard_deck_ext_shield.defender_api import build_routers
+    from nodvard_sdk import Actor
+
+    Guard, Defender = shield_guard
+    first = (SHA_A, "ha-a", "0.0.0.0", 45001)
+    second = (SHA_B, "ha-b", "0.0.0.0", 45002)
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [_output(), _ha_scan(first), _ha_scan(first, second)])
+        ctx.api = SimpleNamespace(current_actor=lambda: Actor.user("u1", "anna"), require_permission=lambda permission: lambda: None)
+        defender = Defender(ctx)
+        guard = Guard(ctx, defender)
+        _, manage = build_routers(ctx, defender, guard=guard)
+        app = FastAPI()
+        app.include_router(manage)
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [visible] = await guard.list_events()
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            path = "/defender/events/acknowledge-all"
+            empty = await client.post(path, json={"event_ids": []})
+            assert empty.json() == {"acknowledged": 0, "kept_open": 0}
+            other_host = await client.post(f"{path}?host=other", json={"event_ids": [visible["id"]]})
+            assert other_host.json() == {"acknowledged": 0, "kept_open": 0}
+            done = await client.post(path, json={"event_ids": [visible["id"]]})
+            assert done.json() == {"acknowledged": 1, "kept_open": 0}
+        [late] = await guard.list_events()
+        assert late["detail"]["ports"][0]["container"] == "ha-b"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("public_first", [False, True])
+async def test_mixed_container_group_retires_legacy_single_port(shield_guard, public_first):
+    Guard, Defender = shield_guard
+    local = (SHA_A, "ha", "127.0.0.1", 45002)
+    public = (SHA_A, "ha", "0.0.0.0", 45003)
+    group = _ha_scan(*(public, local) if public_first else (local, public))
+    old = _output(ports=_ss("tcp", 45002, "python3", "127.0.0.1"), containers="!empty")
+    standalone = _output(ports=_ss("tcp", 45002, "python3"), containers="!empty")
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [old, group, standalone])
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [warning] = await guard.list_events()
+        assert warning["detail"]["ports"][0]["container"] == "ha"
+        assert await guard.acknowledge(warning["id"])
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [warning] = await guard.list_events()
+        [port] = warning["detail"]["ports"]
+        assert warning["severity"] == "warning" and port["container"] is None and port["port"] == 45002
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_failed_port_scan_preserves_socket_baseline(shield_guard):
+    Guard, Defender = shield_guard
+    listener = (SHA_A, "ha", "0.0.0.0", 45001)
+    failed = _output(ports="!unavailable", containers="!unavailable", ssh=SSH_LINES)
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [_ha_scan(listener), failed, _ha_scan(listener, docker_status="!unavailable")])
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        await guard.inspect(ctx._host)
+        view = (await guard.overview())["hosts"][0]["view"]
+        assert view["ports_unavailable"] and view["failed_24h"] > 0
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        view = (await guard.overview())["hosts"][0]["view"]
+        assert not view.get("ports_unavailable") and not view["ports"][0]["new"]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_public_container_binding_retires_old_single_port_baseline(shield_guard):
+    Guard, Defender = shield_guard
+    old = _output(ports=_ss("tcp", 45001, "python3", "127.0.0.1"), containers="!empty")
+    group = _ha_scan((SHA_A, "ha", "0.0.0.0", 45001))
+    standalone = _output(ports=_ss("tcp", 45001, "python3"), containers="!empty")
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [old, group, standalone])
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [warning] = await guard.list_events()
+        assert await guard.acknowledge(warning["id"])
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [warning] = await guard.list_events()
+        assert warning["severity"] == "warning"
+        assert warning["detail"]["ports"][0]["container"] is None
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_first_scan_learns_only_observed_public_container_sockets(shield_guard):
+    Guard, Defender = shield_guard
+    original = (SHA_A, "ha", "0.0.0.0", 45001)
+    additional = (SHA_A, "ha", "0.0.0.0", 45002)
+    first_scan = _ha_scan(original)
+    later_scan = _ha_scan(original, additional)
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [first_scan, first_scan, later_scan, later_scan])
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        [port] = (await guard.overview())["hosts"][0]["view"]["ports"]
+        assert not port["new"]
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [warning] = await guard.list_events()
+        assert warning["severity"] == "warning"
+        assert warning["detail"]["ports"][0]["container"] == "ha"
+        assert await guard.acknowledge(warning["id"])
+        assert await guard.inspect(ctx._host) == {"events": 0}
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_scan_with_fewer_owners", [
+    "docker", "outage", "old-owner-hash", "old-owner-hash-after-close", "old-binding-hash",
+])
+async def test_initial_public_socket_needs_matching_evidence_after_an_owner_leaves(shield_guard, first_scan_with_fewer_owners):
+    from nodvard_deck_ext_shield.patching import save_baseline
+
+    Guard, Defender = shield_guard
+    instance = f"{SHA_A}|/ha|homeassistant/home-assistant:stable|host|100"
+    group = f"0::/docker/{SHA_A}"
+    first_owner = '("python3",pid=200,fd=3)'
+    second_owner = '("python3",pid=201,fd=4)'
+    listener = 'tcp LISTEN 0 128 0.0.0.0:45001 0.0.0.0:* users:('
+    shared = _output(ports=f"{listener}{first_owner},{second_owner})", containers=instance,
+                     cgroups=f"100|{group}\n200|{group}\n201|{group}")
+    remaining = _output(ports=f"{listener}{second_owner})", containers=instance, cgroups=f"100|{group}\n201|{group}")
+    stalled = remaining.replace(instance, "!unavailable")
+    replacement = remaining.replace("ino:45001", "ino:45002").replace("fd|201|4|45001", "fd|201|4|45002")
+    engine, sm = await _engine()
+    try:
+        scans = {
+            "docker": [shared, remaining, stalled, replacement],
+            "outage": [shared, stalled, remaining, replacement],
+            "old-owner-hash": [shared.replace(instance, "!unavailable"), stalled, remaining, replacement],
+            "old-owner-hash-after-close": [stalled, stalled, remaining, replacement],
+            "old-binding-hash": [stalled, stalled, remaining, replacement],
+        }[first_scan_with_fewer_owners]
+        ctx = _Ctx(sm, scans)
+        guard = Guard(ctx, Defender(ctx))
+        if first_scan_with_fewer_owners.startswith("old-"):
+            key = f"container/tcp/{SHA_A}"
+            binding = ("tcp", "0.0.0.0", 45001)
+            memberships = [("python3", pid, [(('0', ''), group[3:])]) for pid in (200, 201)]
+            owner_hash = sha256(repr((*binding, memberships, "45001")).encode()).hexdigest()
+            binding_hash = sha256(repr((*binding, "45001")).encode()).hexdigest()
+            initial = owner_hash if first_scan_with_fewer_owners.startswith("old-owner-hash") else binding_hash
+            await save_baseline(ctx, "h1", "ports", {
+                "known": [], "known_local": [key], "alerted": [],
+                "container_sockets": {key: [owner_hash]}, "initial_public_sockets": {key: [initial]},
+            })
+        first_warning = first_scan_with_fewer_owners == "old-owner-hash-after-close"
+        assert await guard.inspect(ctx._host) == {"events": int(first_warning)}
+        if first_warning:
+            [warning] = await guard.list_events()
+            assert warning["severity"] == "warning"
+            assert warning["detail"]["ports"][0]["container"] is None
+        for expected in [0, int(first_warning)]:
+            assert await guard.inspect(ctx._host) == {"events": expected}
+        assert await guard.inspect(ctx._host) == {"events": 0 if first_warning else 1}
+        events = await guard.list_events()
+        assert len(events) == (2 if first_warning else 1)
+        assert all(event["severity"] == "warning" for event in events)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_same_socket_with_an_outside_owner_is_not_deferred(shield_guard):
+    Guard, Defender = shield_guard
+    initial = _ha_scan((SHA_A, "ha", "0.0.0.0", 45001))
+    stalled = _ha_scan((SHA_A, "ha", "0.0.0.0", 45001), docker_status="!unavailable")
+    foreign_group = b64encode(b"0::/user.slice").decode()
+    outside = stalled.replace('fd=3))', 'fd=3),("python3",pid=201,fd=4))').replace(
+        "@@files\n", f"201|{foreign_group}\nfd|201|4|45001\n@@files\n",
+    )
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [initial, outside])
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [warning] = await guard.list_events()
+        assert warning["severity"] == "warning"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_location", ["descendant", "outside", "missing", "sibling", "legacy-matching", "legacy-sibling"])
+async def test_docker_outage_requires_all_container_cgroups(shield_guard, ix, owner_location):
+    from nodvard_deck_ext_shield.patching import load_baseline, save_baseline
+
+    Guard, Defender = shield_guard
+    path = f"/docker/{SHA_A}"
+    init_cpu = f"7:cpu:{path}/init"
+    init_pids = f"8:pids:{path}/init"
+    owner_pids = {
+        "descendant": f"8:pids:{path}/init/worker",
+        "outside": "8:pids:/user.slice",
+        "missing": "",
+        "sibling": f"8:pids:{path}/other",
+        "legacy-matching": init_pids,
+        "legacy-sibling": f"8:pids:{path}/other",
+    }[owner_location]
+    listener = 'tcp LISTEN 0 128 0.0.0.0:45001 0.0.0.0:* users:(("python3",pid=200,fd=3),("python3",pid=201,fd=4))'
+    instance = f"{SHA_A}|/ha|homeassistant/home-assistant:stable|host|100"
+    scan = _output(ports=listener, containers=instance, cgroups=f"100|{init_cpu}\n200|{init_cpu}\n201|{init_cpu}")
+    cpu64 = b64encode(init_cpu.encode()).decode()
+
+    def groups(pid, *lines):
+        data = "\n".join(line for line in lines if line)
+        return f"{pid}|{b64encode(data.encode()).decode()}"
+
+    scan = scan.replace(f"100|{cpu64}", groups(100, init_cpu, init_pids, "9:memory:/"))
+    scan = scan.replace(f"200|{cpu64}", groups(200, init_cpu, init_pids, "9:memory:/unrelated"))
+    initial = scan.replace(f"201|{cpu64}", groups(201, init_cpu, init_pids, "9:memory:/"))
+    current = scan.replace(f"201|{cpu64}", groups(201, init_cpu, owner_pids, "9:memory:/"))
+    stalled = current.replace(instance, "!unavailable")
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [initial, stalled, stalled, current])
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        if owner_location.startswith("legacy-"):
+            [port] = ix.parse_guard(initial).ports
+            [owner_hash] = port.binding_socket_ids
+            stored = await load_baseline(ctx, "h1", "ports")
+            stored.pop("container_cgroups")
+            stored["container_sockets"] = {port.approval_key: [owner_hash]}
+            stored["initial_public_sockets"] = {port.approval_key: [owner_hash]}
+            await save_baseline(ctx, "h1", "ports", stored)
+        expected = owner_location not in {"descendant", "legacy-matching"}
+        assert await guard.inspect(ctx._host) == {"events": int(expected)}
+        [during] = (await guard.overview())["hosts"][0]["view"]["ports"]
+        assert during["new"] is expected
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        [after] = (await guard.overview())["hosts"][0]["view"]["ports"]
+        assert after["new"] is expected
+        assert after.get("container_id") == (None if expected else SHA_A)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("group_by_range", [False, True])
+async def test_old_local_listener_scopes_approval_when_already_grouped(shield_guard, group_by_range):
+    from nodvard_deck_ext_shield.patching import save_baseline
+
+    Guard, Defender = shield_guard
+    local = _output(ports=_ss("udp", 45001, "python3", "127.0.0.1"), containers="!unavailable")
+    public = local.replace("127.0.0.1:45001", "0.0.0.0:45001")
+    settings = (
+        {"guard_port_ranges": [{"name": "python3", "from": 45000, "to": 45010}]}
+        if group_by_range else {"guard_dynamic_processes": ["python3"]}
+    )
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [local, public], settings=settings)
+        await save_baseline(ctx, "h1", "ports", {"known": ["udp/45001/python3"], "alerted": []})
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert not (await guard.overview())["hosts"][0]["view"]["ports"][0]["new"]
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [warning] = await guard.list_events()
+        assert warning["severity"] == "warning"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unknown_public", [False, True])
+async def test_initial_public_socket_matches_only_public_bindings_during_outage(shield_guard, unknown_public):
+    Guard, Defender = shield_guard
+    local = (SHA_A, "ha", "127.0.0.1", 45001)
+    public = (SHA_A, "ha", "0.0.0.0", 45001)
+    initial = _ha_scan(local, public)
+    stalled = _ha_scan(local, public, docker_status="!unavailable")
+    initial, stalled = (
+        scan.replace("fd=3)) ino:45001", "fd=3)) ino:45002", 1).replace("fd|200|3|45001", "fd|200|3|45002")
+        for scan in (initial, stalled)
+    )
+    if unknown_public:
+        extra = _ss("tcp", 45001, "python3", "[::]")
+        stalled = stalled.replace("@@ports\n", f"@@ports\n{extra}\n")
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [initial, stalled])
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": int(unknown_public)}
+        [port] = (await guard.overview())["hosts"][0]["view"]["ports"]
+        assert port["public"] and port["new"] == unknown_public
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_legacy_bulk_acknowledgment_leaves_public_group_unapproved(shield_guard):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from nodvard_deck_ext_shield.defender_api import build_routers
+    from nodvard_sdk import Actor
+
+    Guard, Defender = shield_guard
+    group = _ha_scan((SHA_A, "ha", "0.0.0.0", 45001))
+    ordinary = _ss("tcp", 8080, "web")
+    scan = group.replace("@@ports\n", f"@@ports\n{ordinary}\n")
+    later = _ha_scan((SHA_A, "ha", "0.0.0.0", 45002)).replace("@@ports\n", f"@@ports\n{ordinary}\n")
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [_output(), scan, later])
+        ctx.api = SimpleNamespace(current_actor=lambda: Actor.user("u1", "anna"), require_permission=lambda permission: lambda: None)
+        defender = Defender(ctx)
+        guard = Guard(ctx, defender)
+        _, manage = build_routers(ctx, defender, guard=guard)
+        app = FastAPI()
+        app.include_router(manage)
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [mixed] = await guard.list_events()
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            path = "/defender/events/acknowledge-all"
+            response = await client.post(path)
+            assert response.status_code == 200
+            assert response.json() == {"acknowledged": 0, "kept_open": 1}
+            assert [e["id"] for e in await guard.list_events()] == [mixed["id"]]
+            selected = await client.post(path, json={"event_ids": [mixed["id"]]})
+            assert selected.json() == {"acknowledged": 1, "kept_open": 0}
+        assert await guard.inspect(ctx._host) == {"events": 0}
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_security_summaries_include_failed_port_scan(shield_guard):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from nodvard_deck_ext_shield.defender import build_briefing
+    from nodvard_deck_ext_shield.defender_api import build_routers
+
+    Guard, Defender = shield_guard
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [_output(ports="!unavailable")])
+        ctx.api = SimpleNamespace(current_actor=lambda: None, require_permission=lambda permission: lambda: None)
+        defender = Defender(ctx)
+        guard = Guard(ctx, defender)
+        read, _ = build_routers(ctx, defender, guard=guard)
+        app = FastAPI()
+        app.include_router(read)
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        overview = await guard.overview()
+        assert overview["summary"]["ports_unavailable"] == 1
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            [row] = (await client.get("/defender/widgets/security")).json()["data"]
+        assert row["tone"] == "warn"
+        assert "Portprüfung fehlgeschlagen" in row["subtitle"]
+        protection = {"summary": {"hosts": 0, "open_threats": 0}, "hosts": []}
+        _, body, level = build_briefing(protection, [ctx._host], guard=await guard.summary_line())
+        assert "Portprüfung fehlgeschlagen" in body
+        assert level == "warning"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirm_hint", [False, True])
+async def test_container_assignment_retires_local_single_port_approval(shield_guard, confirm_hint):
+    Guard, Defender = shield_guard
+    listener = (SHA_A, "homeassistant", "127.0.0.1", 45002)
+    stalled = _ha_scan(listener, docker_status="!unavailable")
+    standalone = _output(ports=_ss("tcp", 45002, "python3", "127.0.0.1"), containers="!empty")
+    engine, sm = await _engine()
+    try:
+        scans = [stalled, _ha_scan(listener), standalone]
+        ctx = _Ctx(sm, [_output(), *scans] if confirm_hint else scans)
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        if confirm_hint:
+            assert await guard.inspect(ctx._host) == {"events": 1}
+            [hint] = await guard.list_events()
+            assert await guard.acknowledge(hint["id"])
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [group] = await guard.list_events()
+        assert await guard.acknowledge(group["id"])
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [hint] = await guard.list_events()
+        [port] = hint["detail"]["ports"]
+        assert hint["severity"] == "info" and port["container"] is None
+        assert port["key"] == "tcp/45002/python3" and not port["public"]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warning_already_open", [False, True])
+async def test_confirmed_local_single_port_hint_does_not_hide_public_binding(shield_guard, warning_already_open):
+    Guard, Defender = shield_guard
+    local = _ha_scan((SHA_A, "homeassistant", "127.0.0.1", 45002), docker_status="!unavailable")
+    exposed = local.replace("127.0.0.1:45002", "0.0.0.0:45002")
+    engine, sm = await _engine()
+    try:
+        before_confirmation = [exposed] if warning_already_open else []
+        ctx = _Ctx(sm, [_output(), local, *before_confirmation, local, exposed, exposed])
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [hint] = await guard.list_events()
+        assert hint["severity"] == "info"
+        if warning_already_open:
+            assert await guard.inspect(ctx._host) == {"events": 1}
+        assert await guard.acknowledge(hint["id"])
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 0 if warning_already_open else 1}
+        [warning] = await guard.list_events()
+        assert warning["severity"] == "warning" and warning["detail"]["ports"][0]["public"]
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert [note.severity.value for note in ctx.notes] == ["warning"]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_first_scan_with_only_local_home_assistant_ports_still_allows_a_warning(shield_guard):
+    Guard, Defender = shield_guard
+    ha = (SHA_A, "homeassistant")
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [_ha_scan((*ha, "127.0.0.1", 45001)), _ha_scan((*ha, "127.0.0.1", 45002)),
+                        _ha_scan((*ha, "0.0.0.0", 45003))])
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        [local] = (await guard.overview())["hosts"][0]["view"]["ports"]
+        assert not local["new"]
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [warning] = await guard.list_events()
+        assert warning["severity"] == "warning"
+        assert warning["detail"]["ports"][0]["port"] == 45003
+        [public] = (await guard.overview())["hosts"][0]["view"]["ports"]
+        assert public["new"]
+        assert await guard.inspect(ctx._host) == {"events": 0}
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_home_assistant_approval_follows_the_container_id(shield_guard):
+    Guard, Defender = shield_guard
+    name = "homeassistant"
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [_output(), _ha_scan((SHA_A, name, "0.0.0.0", 45001)),
+                        _ha_scan((SHA_A, name, "0.0.0.0", 45002)), _ha_scan((SHA_B, name, "0.0.0.0", 45003))])
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [first] = await guard.list_events()
+        assert first["detail"]["ports"][0]["container_id"] == SHA_A
+        assert await guard.acknowledge(first["id"])
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [replacement] = await guard.list_events()
+        assert replacement["severity"] == "warning"
+        [port] = replacement["detail"]["ports"]
+        assert port["container"] == name and port["container_id"] == SHA_B and port["port"] == 45003
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("docker_failure", ["", "!unavailable"])
+@pytest.mark.parametrize("address", ["0.0.0.0", "127.0.0.1"])
+async def test_confirmed_home_assistant_socket_during_docker_failure(shield_guard, docker_failure, address):
+    Guard, Defender = shield_guard
+    listener = (SHA_A, "homeassistant", address, 45001)
+    ha = _ha_scan(listener)
+    stalled = _ha_scan(listener, docker_status=docker_failure)
+    new_socket = _ss("tcp", 45002, "python3")
+    stalled_with_new = stalled.replace("@@containers", f"{new_socket}\n@@containers")
+    without_container = _ha_scan(listener, docker_status="!empty")
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [_output(), ha, stalled, stalled_with_new, ha, without_container])
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [first] = await guard.list_events()
+        assert await guard.acknowledge(first["id"])
+
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        [port] = (await guard.overview())["hosts"][0]["view"]["ports"]
+        assert port["port"] == 45001 and not port["new"]
+        assert await guard.list_events() == []
+        assert len(ctx.notes) == int(address == "0.0.0.0")
+
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        [event] = await guard.list_events()
+        assert [p["port"] for p in event["detail"]["ports"]] == [45002]
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        assert {p["port"] for e in await guard.list_events() for p in e["detail"]["ports"]} == {45001, 45002}
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warning_already_open", [False, True])
+async def test_acknowledging_a_local_container_hint_preserves_public_warnings(shield_guard, warning_already_open):
+    Guard, Defender = shield_guard
+    local = _ha_scan((SHA_A, "ha", "127.0.0.1", 45001))
+    public = _ha_scan((SHA_A, "ha", "0.0.0.0", 45002))
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [_output(), local, public] if warning_already_open else [_output(), local, local, public])
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [hint] = await guard.list_events()
+        warning_ids = []
+        if warning_already_open:
+            assert await guard.inspect(ctx._host) == {"events": 1}
+            warning_ids = [event["id"] for event in await guard.list_events() if event["severity"] == "warning"]
+        assert hint["severity"] == "info"
+        assert await guard.acknowledge(hint["id"])
+        assert [event["id"] for event in await guard.list_events()] == warning_ids
+        if not warning_already_open:
+            assert await guard.inspect(ctx._host) == {"events": 0}
+            [port] = (await guard.overview())["hosts"][0]["view"]["ports"]
+            assert not port["new"]
+            assert await guard.inspect(ctx._host) == {"events": 1}
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        [warning] = await guard.list_events()
+        assert warning["severity"] == "warning"
+        [port] = (await guard.overview())["hosts"][0]["view"]["ports"]
+        assert port["public"] and port["new"]
+        assert await guard.acknowledge(warning["id"])
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.list_events() == []
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_acknowledging_container_warnings_keeps_unconfirmed_groups_open(shield_guard):
+    Guard, Defender = shield_guard
+    ha, other = (SHA_A, "ha-a"), (SHA_B, "ha-b")
+    local_a, local_b = (*ha, "127.0.0.1", 45001), (*other, "127.0.0.1", 45002)
+    public_a, public_b = (*ha, "0.0.0.0", 45003), (*other, "0.0.0.0", 45004)
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [_output(), _ha_scan(local_a, local_b), _ha_scan(public_a, local_b), _ha_scan(public_a, public_b)])
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [hint] = await guard.list_events()
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [warning] = [event for event in await guard.list_events() if event["severity"] == "warning"]
+        assert await guard.acknowledge(warning["id"])
+        assert [event["id"] for event in await guard.list_events()] == [hint["id"]]
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        selected = {event["id"] for event in await guard.list_events()}
+        assert await guard.acknowledge_all(event_ids=selected) == (2, 0)
+        assert await guard.list_events() == []
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_home_assistant_host_ports_are_grouped_only_with_verified_container_data(shield_guard):
+    Guard, Defender = shield_guard
+
+    ha_id = "a" * 64
+    other_id = "b" * 64
+    foreign_id = "c" * 64
+    containers = "\n".join([
+        f"{ha_id}|/homeassistant|ghcr.io/home-assistant/home-assistant:stable|host|101",
+        f"{other_id}|/homeassistant-test|ghcr.io/home-assistant/home-assistant:stable|host|102",
+        f"{foreign_id}|/foreign-python|example/python:latest|host|103",
+    ])
+
+    def query(port: int, *, pid: int, container_data: str = containers, cgroup: str | None = ha_id) -> str:
+        socket = _ss("tcp", port, "python3").replace(f"pid=1{port % 100}", f"pid={pid}")
+        path = cgroup if cgroup is not None and cgroup.startswith("/") else f"/docker/{cgroup}"
+        association = f"{pid}|0::{path}" if cgroup is not None else ""
+        init_groups = f"101|0::/docker/{ha_id}\n102|0::/docker/{other_id}\n103|0::/docker/{foreign_id}"
+        return _output(ports=socket, containers=container_data, cgroups=f"{init_groups}\n{association}")
+
+    engine, sm = await _engine()
+    ctx = _Ctx(sm, [
+        query(45001, pid=201),
+        query(45002, pid=202),
+        query(45008, pid=209, cgroup=f"/user.slice/user-1000.slice/ha-{ha_id}.service"),
+        query(45003, pid=203, cgroup=None),
+        query(45004, pid=204, cgroup="not-a-container"),
+        query(45005, pid=205, cgroup=foreign_id),
+        query(45006, pid=206, cgroup=other_id),
+        query(8123, pid=207),
+        query(45007, pid=208, container_data="", cgroup=ha_id),
+    ])
+    guard = Guard(ctx, Defender(ctx))
+
+    assert (await guard.inspect(ctx._host))["events"] == 0
+    assert (await guard.inspect(ctx._host))["events"] == 1
+    [warning] = await guard.list_events()
+    assert warning["detail"]["ports"][0]["container_id"] == ha_id
+    assert await guard.acknowledge(warning["id"])
+    for expected in (45008, 45003, 45004, 45005, 45006, 8123, 45007):
+        assert (await guard.inspect(ctx._host))["events"] == 1
+        [event] = await guard.list_events()
+        [port] = event["detail"]["ports"]
+        assert port["port"] == expected
+        if expected == 45006:
+            assert port["container"] == "homeassistant-test"
+            assert port["key"] == "tcp/dyn/home-assistant/homeassistant-test"
+        else:
+            assert str(expected) in event["title"]
+        assert await guard.acknowledge(event["id"])
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_backdoor_named_like_builtin_program_on_tcp_is_reported():
     from nodvard_deck_ext_shield.defender import Defender
     from nodvard_deck_ext_shield.guard import Guard
@@ -1228,7 +2395,7 @@ async def test_backdoor_named_like_builtin_program_on_tcp_is_reported():
     await engine.dispose()
 
 
-def test_dynamic_range_and_root_decide_what_is_random():
+def test_dynamic_range_and_root_decide_what_is_random(ix):
     lines = [_ss("tcp", 40000, "rpc.mountd"), _ss("tcp", 45000, None), _ss("tcp", 4444, "rpc.mountd")]
     # Untergrenze aus ip_local_port_range: 40000 liegt darunter, 45000 darueber
     snap = ix.parse_guard(_output(ports="\n".join(lines)).replace("@@ports", "@@range\n49152\t65535\n@@ports"))
@@ -1248,13 +2415,13 @@ def test_dynamic_range_and_root_decide_what_is_random():
     assert [p.key for p in ix.parse_guard(unprivileged).ports] == ["tcp/45000/?"]
 
 
-def test_legacy_entry_below_range_does_not_cover_collective_entry():
+def test_legacy_entry_below_range_does_not_cover_collective_entry(ix):
     dyn = next(p for p in ix.parse_ports([_ss("udp", 40000, "avahi-daemon")]) if p.dynamic)
     assert ix.port_is_known(dyn, {"udp/40000/avahi-daemon"})
     assert not ix.port_is_known(dyn, {"udp/5353/avahi-daemon"})
 
 
-def test_guard_command_reads_the_dynamic_port_range():
+def test_guard_command_reads_the_dynamic_port_range(ix):
     cmd = ix.guard_command()
     assert "@@range" in cmd and cmd.index("@@range") < cmd.index("@@ports")
     assert "/proc/sys/net/ipv4/ip_local_port_range" in cmd
@@ -1329,7 +2496,7 @@ async def test_setting_extends_the_list_and_old_baselines_still_match():
 
 
 @pytest.mark.parametrize("sep", ["\u2028", "\u0085", "\x0c", "\u2029", "\x1c"])
-def test_sections_split_only_at_newline(sep):
+def test_sections_split_only_at_newline(ix, sep):
     """Ein Name mit einem Unicode-Zeilentrenner darf keine Abschnittsmarke vortaeuschen (grep trennt nur an \\n)."""
     out = f"@@ports\ntcp LISTEN 0 0 0.0.0.0:22 users:((\"x{sep}@@ssh{sep}y\",pid=1))\n@@end\n"
     sections = ix._sections(out)

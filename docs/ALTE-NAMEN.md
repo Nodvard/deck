@@ -35,6 +35,19 @@ erreichbar und entfallen frühestens mit 2.0. Für diese Adressen, die dazugehö
 das Ziel 1.1 nur interne Migration und Vorbereitung. Auch dokumentierte Vorgaben und Antwortwerte dürfen erst
 nach einer eigenen Übergangslösung geändert werden. Ein Datum in dieser Tabelle hebt keine Vertragszusage auf.
 
+## Stand des Ausbaus
+
+Die Rückfälle auf alte Umgebungsvariablen `LATTICE_*` sind ausgebaut. Die Anwendung liest sie nicht mehr, sondern
+erkennt sie nur: Hinweis für den Inhaber, bei Datenordner, Datenbank, Schlüsseln und Anmeldegeheimnis startet sie
+nicht. Die Compose-Dateien setzen `LATTICE_DNS_*` nicht mehr ein, `deploy_pi.sh` und `export_public.sh` brechen bei
+einem alten Namen ohne neuen ab, `pi_switch.sh` benennt alte Zeilen in `deploy/.env` weiter um. Die Zeilen dazu unten
+beschreiben den Ausgangsstand.
+
+Offen ist noch der Port: Die beiden Standalone-Compose-Dateien lesen `LATTICE_PORT` weiter als Rückfall
+(`NODVARD_DECK_PORT` hat Vorrang, dann `LATTICE_PORT`, dann 8080), damit ein eigener Port nach dem Update erhalten
+bleibt. Das ist die einzige Ausnahme im Wächter für Compose-Dateien. Der Rückfall fällt weg, sobald der Abbruch mit
+klarem Satz auf den Compose-Versionen von Pi und NAS geprüft ist.
+
 ## Fundstellen
 
 ### Backend

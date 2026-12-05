@@ -10,6 +10,7 @@ demo-phased-newdep/unknown 1.1 all [upgradable from: 1.0]
 demo-phased-two/unknown 1.1 all [upgradable from: 1.0]
 demo-phased/unknown 1.1 all [upgradable from: 1.0]
 demo-transition/unknown 1.1 all [upgradable from: 1.0]
+rc list 0
 @@phasing
 rc inst 0
 inst demo-foreign:i386

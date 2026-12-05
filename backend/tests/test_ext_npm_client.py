@@ -52,6 +52,9 @@ def _ext_npm_on_path(monkeypatch):
 
 
 NPM = "http://npm.test:81"
+NPMPLUS = "https://npm.test:81"
+
+MALFORMED_COOKIE = "unbekannt=test; $Ungueltig=test"
 
 EVIL_LOCATION = "https://angreifer.example/login?x=geheim"
 
@@ -77,7 +80,7 @@ class FakeHttp:
 
         self._client = httpx.AsyncClient(transport=httpx.MockTransport(_record))
 
-    async def request(self, method: str, url: str, *, insecure_tls: bool = False, **kwargs):
+    async def request(self, method: str, url: str, *, insecure_tls: bool = False, use_cookie_jar: bool = True, **kwargs):
         self.insecure.append(insecure_tls)
         return await self._client.request(method, url, **kwargs)
 
@@ -210,6 +213,29 @@ class FakeNpm:
         return httpx.Response(404, json={"error": {"code": 404, "message": "Not Found"}})
 
 
+class FakeNpmPlus:
+    def __init__(self, *, expires: str = "2026-09-30T12:00:00.000Z") -> None:
+        self.expires = expires
+        self.cookie = "s:jwt-cookie.signatur"
+        self.logins = 0
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tokens" and request.method == "POST":
+            self.logins += 1
+            return httpx.Response(
+                200,
+                json={"requiresTotp": False, "expires": self.expires},
+                headers={"Set-Cookie": f"__Host-Http-token={self.cookie}; Path=/; HttpOnly; Secure; SameSite=Strict"},
+            )
+        if request.headers.get("Cookie") != f"__Host-Http-token={self.cookie}":
+            return httpx.Response(401, json={"error": {"message": "Unauthorized"}})
+        if request.url.path == "/api/nginx/certificates":
+            return httpx.Response(200, json=CERTS)
+        if request.url.path == "/api/nginx/proxy-hosts":
+            return httpx.Response(200, json=HOSTS)
+        return httpx.Response(404, json={"error": {"message": "Not Found"}})
+
+
 class Clock:
     def __init__(self, now: float) -> None:
         self.now = now
@@ -218,10 +244,10 @@ class Clock:
         return self.now
 
 
-def _npm(fake, password: Password | None = None, clock: Clock | None = None) -> tuple[NpmClient, FakeHttp, Password]:
+def _npm(fake, password: Password | None = None, clock: Clock | None = None, *, base_url: str = NPM) -> tuple[NpmClient, FakeHttp, Password]:
     http = FakeHttp(fake)
     password = password or Password("npm-geheim")
-    client = NpmClient(http, base_url=NPM, identity="admin@example.com", password=password, clock=clock or Clock(NOW.timestamp()))
+    client = NpmClient(http, base_url=base_url, identity="admin@example.com", password=password, clock=clock or Clock(NOW.timestamp()))
     return client, http, password
 
 
@@ -292,6 +318,235 @@ async def test_npm_renews_the_token_before_it_expires_and_after_a_401():
 
 
 @pytest.mark.asyncio
+async def test_npm_uses_bearer_token_despite_a_malformed_cookie_header(monkeypatch):
+    from nodvard_deck.ext import context
+
+    fake = FakeNpm()
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        response = fake(request)
+        if request.url.path == "/api/tokens":
+            response.headers = httpx.Headers([
+                *response.headers.multi_items(),
+                ("Set-Cookie", MALFORMED_COOKIE),
+                ("Set-Cookie", "other=test; Path=/"),
+            ])
+        return response
+
+    monkeypatch.setattr(context, "_direct_transport", lambda *_args, **_kwargs: httpx.MockTransport(handler))
+    permissions = ["net.outbound"]
+    http = context.HttpHandle(context._PermissionChecker("npm", permissions), permissions)
+    client = NpmClient(
+        http, base_url=NPM, identity="admin@example.com", password=Password("npm-geheim"),
+        clock=Clock(NOW.timestamp()),
+    )
+    try:
+        assert len(await client.certificates(now=NOW)) == len(CERTS)
+    finally:
+        await http.aclose()
+    assert requests[1].headers["Authorization"] == "Bearer jwt-1"
+    assert "Cookie" not in requests[1].headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("malformed_cookie", [False, True])
+async def test_npmplus_uses_its_session_cookie_for_api_calls(malformed_cookie, monkeypatch):
+    from nodvard_deck.ext import context
+
+    fake = FakeNpmPlus()
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        response = fake(request)
+        if malformed_cookie and request.url.path == "/api/tokens":
+            response.headers = httpx.Headers([
+                ("Set-Cookie", MALFORMED_COOKIE),
+                *response.headers.multi_items(),
+            ])
+        return response
+
+    monkeypatch.setattr(context, "_direct_transport", lambda *_args, **_kwargs: httpx.MockTransport(handler))
+    permissions = ["net.outbound"]
+    http = context.HttpHandle(context._PermissionChecker("npm", permissions), permissions)
+    client = NpmClient(
+        http, base_url=NPMPLUS, identity="admin@example.com", password=Password("npm-geheim"),
+        clock=Clock(NOW.timestamp()),
+    )
+    try:
+        assert len(await client.certificates(now=NOW)) == len(CERTS)
+        await http.request("GET", f"{NPMPLUS}/api/nginx/certificates", use_cookie_jar=False)
+    finally:
+        await http.aclose()
+    assert requests[1].headers["Cookie"] == "__Host-Http-token=s:jwt-cookie.signatur"
+    assert "Authorization" not in requests[1].headers
+    assert "Cookie" not in requests[2].headers
+    assert fake.logins == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_char", ["\n", ";", " ", "\x7f"])
+async def test_npmplus_keeps_a_valid_session_despite_an_invalid_cookie_value(invalid_char):
+    fake = FakeNpmPlus()
+    bad_cookie = f'__Host-Http-token="invalid\\{ord(invalid_char):03o}value"; Path=/; Secure'
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        response = fake(request)
+        if request.url.path == "/api/tokens":
+            response.headers = httpx.Headers([
+                *response.headers.multi_items(),
+                ("Set-Cookie", bad_cookie),
+            ])
+        return response
+
+    client, http, _ = _npm(handler, base_url=NPMPLUS)
+    assert len(await client.certificates(now=NOW)) == len(CERTS)
+    await client.proxy_hosts()
+    assert fake.logins == 1
+    assert [request.headers["Cookie"] for request in http.requests[1:]] == [
+        f"__Host-Http-token={fake.cookie}", f"__Host-Http-token={fake.cookie}",
+    ]
+
+
+@pytest.mark.parametrize("url", [NPM, "npm.test:81"])
+def test_npmplus_configuration_requires_https(url):
+    with pytest.raises(NotConfigured, match="https://"):
+        npm_config({"url": url, "identity": "admin@example.com", "login_type": "npmplus"})
+    assert npm_config({"url": NPMPLUS, "identity": "admin@example.com", "login_type": "npmplus"}).url == NPMPLUS
+
+
+@pytest.mark.parametrize("deleted", ["", "test; Max-Age=0", "test; Expires=Tue, 29 Sep 2026 11:59:00 GMT"])
+def test_npmplus_ignores_a_deleted_session_cookie(deleted):
+    client, _, _ = _npm(FakeNpmPlus(), base_url=NPMPLUS)
+    response = httpx.Response(200, headers=[
+        ("Set-Cookie", "__Host-Http-token=test; Path=/; Secure"),
+        ("Set-Cookie", f"__Host-Http-token={deleted}; Path=/; Secure"),
+    ])
+    assert client._response_cookies(response) == {}
+
+
+@pytest.mark.asyncio
+async def test_npmplus_ignores_cookie_deletion_for_another_path(monkeypatch):
+    from nodvard_deck.ext import context
+
+    fake = FakeNpmPlus()
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        response = fake(request)
+        if request.url.path == "/api/tokens":
+            response.headers = httpx.Headers([
+                *response.headers.multi_items(),
+                ("Set-Cookie", "__Host-Http-token=; Path=/other; Max-Age=0; Secure; HttpOnly"),
+            ])
+        return response
+
+    monkeypatch.setattr(context, "_direct_transport", lambda *_args, **_kwargs: httpx.MockTransport(handler))
+    permissions = ["net.outbound"]
+    http = context.HttpHandle(context._PermissionChecker("npm", permissions), permissions)
+    client = NpmClient(
+        http, base_url=NPMPLUS, identity="admin@example.com", password=Password("npm-geheim"),
+        clock=Clock(NOW.timestamp()),
+    )
+    try:
+        assert len(await client.certificates(now=NOW)) == len(CERTS)
+        await http.request("GET", f"{NPMPLUS}/api/nginx/certificates", use_cookie_jar=False)
+    finally:
+        await http.aclose()
+    assert requests[1].headers["Cookie"] == f"__Host-Http-token={fake.cookie}"
+    assert "Cookie" not in requests[2].headers
+
+
+@pytest.mark.asyncio
+async def test_npmplus_reuses_a_short_session_until_its_renewal_window():
+    fake = FakeNpmPlus(expires="")
+    clock = Clock(NOW.timestamp())
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        response = fake(request)
+        if request.url.path == "/api/tokens":
+            response.headers["Set-Cookie"] += "; Max-Age=60"
+        return response
+
+    client, _, _ = _npm(handler, clock=clock, base_url=NPMPLUS)
+    await client.certificates(now=NOW)
+    await client.proxy_hosts()
+    assert fake.logins == 1
+
+    clock.now += 61
+    await client.certificates(now=NOW)
+    assert fake.logins == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expiry", [
+    "Expires=Tue, 29 Sep 2026 12:10:00 GMT",
+    "Max-Age=600; Expires=Tue, 29 Sep 2026 11:59:00 GMT",
+])
+async def test_npmplus_cookie_expiry_triggers_a_new_login(expiry):
+    fake = FakeNpmPlus(expires="")
+    clock = Clock(NOW.timestamp())
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        response = fake(request)
+        if request.url.path == "/api/tokens":
+            response.headers["Set-Cookie"] = (
+                f"__Host-Http-token=s:jwt-cookie.signatur; Path=/; HttpOnly; Secure; SameSite=Strict; {expiry}"
+            )
+        return response
+
+    client, _, _ = _npm(handler, clock=clock, base_url=NPMPLUS)
+    await client.certificates(now=NOW)
+    clock.now += 7 * 60
+    await client.certificates(now=NOW)
+    assert fake.logins == 1
+
+    clock.now += 2 * 60
+    await client.certificates(now=NOW)
+    assert fake.logins == 2
+
+
+@pytest.mark.asyncio
+async def test_npmplus_cookie_is_not_sent_to_a_redirect_target(monkeypatch):
+    from nodvard_deck.ext import context
+
+    fake = FakeNpmPlus()
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/seed":
+            return httpx.Response(200, headers={"Set-Cookie": "other=test; Path=/; Secure"})
+        if request.url.path == "/api/tokens":
+            assert "Cookie" not in request.headers
+            return fake(request)
+        if request.url.path == "/api/nginx/certificates":
+            assert request.headers.get("Cookie") == f"__Host-Http-token={fake.cookie}"
+            return httpx.Response(302, headers={"Location": EVIL_LOCATION})
+        pytest.fail("Unerwartete HTTP-Anfrage")
+
+    monkeypatch.setattr(context, "_direct_transport", lambda *_args, **_kwargs: httpx.MockTransport(handler))
+    permissions = ["net.outbound"]
+    http = context.HttpHandle(context._PermissionChecker("npm", permissions), permissions)
+    client = NpmClient(
+        http, base_url=NPMPLUS, identity="admin@example.com",
+        password=Password("npm-geheim"), clock=Clock(NOW.timestamp()),
+    )
+    try:
+        await http.request("GET", f"{NPMPLUS}/seed")
+        with pytest.raises(NpmError, match="leitet auf eine andere Adresse um"):
+            await client.certificates()
+    finally:
+        await http.aclose()
+    assert [(request.url.host, request.url.path) for request in requests] == [
+        ("npm.test", "/seed"), ("npm.test", "/api/tokens"), ("npm.test", "/api/nginx/certificates"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_npm_wrong_credentials_and_two_factor_are_explained():
     client, http, _ = _npm(FakeNpm(), Password("falsch"))
     with pytest.raises(NpmAuthError, match="Anmeldung abgelehnt") as exc:
@@ -305,6 +560,109 @@ async def test_npm_wrong_credentials_and_two_factor_are_explained():
     fake.require_2fa = True
     client, _, _ = _npm(fake)
     with pytest.raises(NpmAuthError, match="Zwei-Faktor"):
+        await client.certificates()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "headers"),
+    [
+        pytest.param({"requiresTotp": True}, {}, id="json"),
+        pytest.param({}, {"Set-Cookie": "__Host-Http-challenge_token=test; Path=/; Secure"}, id="cookie"),
+    ],
+)
+async def test_npmplus_reports_two_factor_from_either_signal(body, headers):
+    client, http, _ = _npm(lambda request: httpx.Response(200, json=body, headers=headers), base_url=NPMPLUS)
+    with pytest.raises(NpmAuthError, match="Zwei-Faktor"):
+        await client.certificates()
+    assert http.paths() == ["POST /api/tokens"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("challenge", ["", "test; Max-Age=0", "test; Expires=Tue, 29 Sep 2026 11:59:00 GMT"])
+async def test_npmplus_ignores_an_inactive_challenge_cookie(challenge):
+    fake = FakeNpmPlus()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        response = fake(request)
+        if request.url.path == "/api/tokens":
+            response.headers = httpx.Headers([
+                *response.headers.multi_items(),
+                ("Set-Cookie", f"__Host-Http-challenge_token={challenge}; Path=/; Secure"),
+            ])
+        return response
+
+    client, http, _ = _npm(handler, base_url=NPMPLUS)
+    assert len(await client.certificates(now=NOW)) == len(CERTS)
+    assert http.paths() == ["POST /api/tokens", "GET /api/nginx/certificates"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("headers", [{}, {"Retry-After": "not-a-date"}])
+async def test_npm_login_rate_limit_is_explained_and_cached(headers):
+    clock = Clock(NOW.timestamp())
+    client, http, _ = _npm(lambda _: httpx.Response(429, headers=headers), clock=clock)
+    with pytest.raises(NpmAuthError, match="zu viele Anmeldeversuche.*in 30 Sekunden"):
+        await client.certificates()
+    clock.now += 29
+    with pytest.raises(NpmAuthError, match="zu viele Anmeldeversuche.*in 1 Sekunde erneut"):
+        await client.proxy_hosts()
+    assert http.paths() == ["POST /api/tokens"]
+    clock.now += 1
+    with pytest.raises(NpmAuthError, match="zu viele Anmeldeversuche"):
+        await client.certificates()
+    assert http.paths() == ["POST /api/tokens"] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_after", ["180", "Tue, 29 Sep 2026 12:03:00 GMT"])
+async def test_npm_login_waits_until_retry_after(retry_after):
+    clock = Clock(NOW.timestamp())
+    client, http, _ = _npm(lambda _: httpx.Response(429, headers={"Retry-After": retry_after}), clock=clock)
+    with pytest.raises(NpmAuthError):
+        await client.certificates()
+    clock.now += 179
+    with pytest.raises(NpmAuthError):
+        await client.proxy_hosts()
+    assert http.paths() == ["POST /api/tokens"]
+    clock.now += 1
+    with pytest.raises(NpmAuthError):
+        await client.certificates()
+    assert http.paths() == ["POST /api/tokens"] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_after", ["86400", "Wed, 30 Sep 2026 12:00:00 GMT"])
+async def test_npm_login_caps_retry_after_and_reports_the_remaining_delay(retry_after):
+    fake = FakeNpm()
+    clock = Clock(NOW.timestamp())
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if clock.now == NOW.timestamp():
+            return httpx.Response(429, headers={"Retry-After": retry_after})
+        return fake(request)
+
+    client, http, _ = _npm(handler, clock=clock)
+    with pytest.raises(NpmAuthError) as exc:
+        await client.certificates()
+    assert exc.value.retry_after_s == 900
+    assert "in 900 Sekunden" in str(exc.value)
+
+    clock.now += 899.5
+    with pytest.raises(NpmAuthError, match="in 1 Sekunde erneut"):
+        await client.certificates()
+    assert http.paths() == ["POST /api/tokens"]
+
+    clock.now += 0.5
+    assert len(await client.certificates(now=NOW)) == len(CERTS)
+    assert http.paths() == ["POST /api/tokens", "POST /api/tokens", "GET /api/nginx/certificates"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("headers", [{}, {"Set-Cookie": MALFORMED_COOKIE}])
+async def test_npm_login_without_session_data_gives_next_steps(headers):
+    client, _, _ = _npm(lambda request: httpx.Response(200, json={"expires": "2026-09-30T12:00:00Z"}, headers=headers))
+    with pytest.raises(NpmError, match="weder.*Sitzungscookie.*Prüfe Adresse und Version"):
         await client.certificates()
 
 
@@ -378,7 +736,7 @@ class RealHttp:
     def __init__(self) -> None:
         self._client = httpx.AsyncClient(trust_env=False)
 
-    async def request(self, method: str, url: str, *, insecure_tls: bool = False, **kwargs):
+    async def request(self, method: str, url: str, *, insecure_tls: bool = False, use_cookie_jar: bool = True, **kwargs):
         return await self._client.request(method, url, **kwargs)
 
 

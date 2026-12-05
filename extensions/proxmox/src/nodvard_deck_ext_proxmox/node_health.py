@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from .connector import ProxmoxApiError
+from .storage import format_bytes
 
 _NVME_TEMP_RE = re.compile(r"^Temperature:\s+(\d+)\s+Celsius", re.MULTILINE)
 _NVME_HOURS_RE = re.compile(r"^Power On Hours:\s+([\d,.]+)", re.MULTILINE)
@@ -138,15 +139,7 @@ async def collect_zfs(connector: Any, node: str) -> list[dict[str, Any]]:
 
 
 def _format_size(size: Any) -> str:
-    try:
-        value = float(size)
-    except (TypeError, ValueError):
-        return "?"
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if value < 1000 or unit == "TB":
-            return f"{value:.0f} {unit}" if value >= 10 else f"{value:.1f} {unit}"
-        value /= 1000
-    return "?"
+    return format_bytes(size)
 
 
 async def collect_disks(

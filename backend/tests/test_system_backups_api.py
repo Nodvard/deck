@@ -540,7 +540,7 @@ async def test_protocol_and_notification_only_get_the_short_reason(client, env, 
 
 
 @pytest.mark.asyncio
-async def test_job_run_shows_viewers_only_the_short_reason(client, env, monkeypatch, caplog):
+async def test_job_run_shows_the_short_reason_only_with_server_permission(client, env, monkeypatch, caplog):
     from nodvard_deck.core.ws_hub import get_ws_hub
     from nodvard_deck.services import jobs as jobs_service
 
@@ -561,8 +561,13 @@ async def test_job_run_shows_viewers_only_the_short_reason(client, env, monkeypa
 
     short = f"In {nas} darf Nodvard Deck nicht schreiben. {backups_service.SEE_BACKUP_CARD}"
     runs = (await client.get(f"/api/v1/jobs/{job.id}/runs", headers=viewer)).json()
-    assert [(r["status"], r["error"]) for r in runs] == [("failed", short)]
-    output = (await client.get(f"/api/v1/runs/{runs[0]['id']}/output", headers=viewer)).json()["output"]
+    assert [(r["status"], r["error"], r["output_hidden"]) for r in runs] == [("failed", None, True)]
+    output_url = f"/api/v1/runs/{runs[0]['id']}/output"
+    assert (await client.get(output_url, headers=viewer)).json()["output"] == ""
+
+    runs = (await client.get(f"/api/v1/jobs/{job.id}/runs", headers=owner)).json()
+    assert [(r["status"], r["error"], r["output_hidden"]) for r in runs] == [("failed", short, False)]
+    output = (await client.get(output_url, headers=owner)).json()["output"]
     assert short in output
     published = [p for channel, p in events if channel == f"runs.{runs[0]['id']}" and p.get("error")]
     assert [p["error"] for p in published] == [short]

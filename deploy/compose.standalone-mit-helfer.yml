@@ -52,7 +52,7 @@ services:
       # Leer: zufälliger Code in den Container-Logs. Nach der Einrichtung wird die Variable ignoriert.
       NODVARD_DECK_SETUP_CODE: "${NODVARD_DECK_SETUP_CODE:-}"
     ports:
-      # Der alte Name LATTICE_PORT gilt nur noch übergangsweise (spätestens bis 1.0).
+      # Rückfall auf den alten Namen des Ports, damit ein eigener Port nach dem Update erhalten bleibt.
       - "${NODVARD_DECK_PORT:-${LATTICE_PORT:-8080}}:8080"
     volumes:
       # Alle Daten (Datenbank, Schlüssel, Dokumente). Ein benannter Datenspeicher braucht keine

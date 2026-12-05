@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import re
+import time
+from itertools import count
 from typing import Any
+from uuid import uuid4
 
 from .connector import ProxmoxApiError
 
@@ -15,11 +18,16 @@ UNUSED_RE = re.compile(r"^unused\d+$")
 NET_RE = re.compile(r"^net\d+$")
 PASSTHROUGH_RE = re.compile(r"^(hostpci|usb)\d+$")
 MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
+_observation_source = uuid4().hex
+_observation_order = count(1)
 
 OS_LABEL = {
     "l26": "Linux", "l24": "Linux (2.4)", "win11": "Windows 11", "win10": "Windows 10",
     "win8": "Windows 8", "win7": "Windows 7", "w2k8": "Windows Server 2008", "wxp": "Windows XP",
     "other": "Andere", "solaris": "Solaris",
+    "debian": "Debian", "ubuntu": "Ubuntu", "alpine": "Alpine Linux", "archlinux": "Arch Linux",
+    "centos": "CentOS", "fedora": "Fedora", "opensuse": "openSUSE", "gentoo": "Gentoo",
+    "nixos": "NixOS", "devuan": "Devuan", "unmanaged": "Nicht verwaltet",
 }
 
 
@@ -95,6 +103,15 @@ def agent_enabled(value: Any) -> bool:
     return head == "1" or opts.get("enabled") == "1"
 
 
+def _lock_text(value: Any) -> str | None:
+    return value[:128] if isinstance(value, str) and value else None
+
+
+def guest_observation() -> dict[str, str | int]:
+    """Ordnet Gastabfragen innerhalb desselben Deck-Prozesses."""
+    return {"source": _observation_source, "order": next(_observation_order)}
+
+
 def summarize_config(kind: str, config: dict[str, Any]) -> dict[str, Any]:
     disk_re = QEMU_DISK_RE if kind == "qemu" else LXC_DISK_RE
     disks = [parse_disk(k, v) for k, v in config.items() if disk_re.match(k)]
@@ -113,6 +130,8 @@ def summarize_config(kind: str, config: dict[str, Any]) -> dict[str, Any]:
         "balloon_mb": _int(config.get("balloon")) if kind == "qemu" else None,
         "swap_mb": _int(config.get("swap")) if kind == "lxc" else None,
         "os": OS_LABEL.get(str(config.get("ostype")), config.get("ostype")),
+        "template": str(config.get("template")) == "1",
+        "lock": _lock_text(config.get("lock")),
         "onboot": str(config.get("onboot")) == "1",
         "startup_order": _int(startup.get("order")),
         "disks": sorted(disks, key=slot_order) + sorted(unused, key=slot_order),
@@ -150,8 +169,16 @@ def _attach_ips(networks: list[dict[str, Any]], interfaces: list[tuple[str | Non
 
 async def collect_guest_details(connector: Any, kind: str, node: str, vmid: str) -> dict[str, Any]:
     config = await connector.guest_config(node, kind, vmid)
+    config_observation = guest_observation()
     details = summarize_config(kind, config)
     status = await (connector.qemu_status(node, vmid) if kind == "qemu" else connector.lxc_status(node, vmid))
+    details["observed_at"] = time.time()
+    status_lock = _lock_text(status.get("lock"))
+    details["template_observation"] = config_observation
+    details["lock_observation"] = config_observation
+    if status_lock is not None:
+        details["lock"] = status_lock
+        details["lock_observation"] = guest_observation()
     running = status.get("status") == "running"
     details["running"] = running
     details["other_ips"] = []

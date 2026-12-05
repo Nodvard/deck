@@ -8,18 +8,23 @@ import { CARD_BODY, CARD_CELL, CARD_CELL_PLAIN, CARD_HEAD, CARD_ROW, CARD_TABLE 
 import { actionReason, describeActionOutcome, OUTCOME_TEXT_CLASS, OUTPUT_HIDDEN_HINT, type ActionOutcome } from "../lib/actionOutcome";
 import {
   ACTION_POLL_INTERVAL_MS,
+  ACTION_POLL_MAX_MS,
   ActionWaitTimeout,
+  approveAction,
   GAVE_UP_WAITING_TEXT,
   isAbortError,
   isActionRunning,
+  isOverdue,
+  loadActions,
   RUNNING_IN_BACKGROUND_TEXT,
   waitForAction,
 } from "../lib/actions";
 import { actionLabel, actionTitle, rawActionTitle } from "../lib/actionNames";
-import { api, ApiError } from "../lib/api";
+import { api, ApiError, apiFetch } from "../lib/api";
 import { visibleCommand } from "../lib/visibleCommand";
+import { useWsSubscription } from "../lib/ws";
 import { confirmDialog, promptDialog } from "../state/dialogs";
-import { useAuthStore } from "../state/auth";
+import { currentSessionGuard, useAuthStore } from "../state/auth";
 
 interface ActionOut {
   id: string;
@@ -47,7 +52,7 @@ interface ActionOut {
   // Ergebnis der Ausführung und Gate-Entscheidung (api/v1/actions.py ActionOut) --
   // ohne diese Felder könnte die Seite keinen Fehlergrund zeigen.
   gate_decision: { rule?: string | null; detail?: string | null; user_reason?: string | null };
-  result: { success?: boolean; error?: string | null };
+  result: { success?: boolean; error?: string | null; exit_code?: number | null };
   /** Ausgabe und Fehlertext fehlen, weil dem Nutzer die Server-Rechte fehlen. */
   output_hidden?: boolean;
   finished_at: string | null;
@@ -100,6 +105,7 @@ function commandOf(a: ActionOut): string | null {
 const COMMAND_HIDDEN_HINT = "Befehl nur für Nutzer mit Server-Rechten sichtbar";
 
 const EXPIRY_TICK_MS = 30_000;
+const CORRECTION_POLL_MAX_MS = 10_000;
 
 /** `?action=<id>` aus dem Link einer Meldung (etwa der Container-Wache): diese Aktion hervorheben. Nur eine Kennung,
  * kein Geheimnis; angemeldet sein muss man trotzdem. Alles andere als eine schlichte Kennung wird ignoriert. */
@@ -126,13 +132,6 @@ export function expiryText(expiresAt: string | null | undefined, nowMs: number):
   return { text: `läuft ab in ${Math.floor(hours / 24)} Tagen`, soon: false };
 }
 
-/** Offen, aber schon abgelaufen: Bestätigen lehnt der Kern ab, Ablehnen wird nicht mehr angeboten, Verwerfen reicht. */
-export function isOverdue(a: { status: string; expires_at?: string | null }, nowMs: number): boolean {
-  if (a.status !== "proposed" || !a.expires_at) return false;
-  const at = Date.parse(a.expires_at);
-  return !Number.isNaN(at) && at <= nowMs;
-}
-
 /** „Vorgeschlagen von“: der Name, den das Backend aufgelöst hat; sonst der rohe Wert. */
 function proposedByText(a: ActionOut): string {
   return a.proposed_by_label || `${a.proposed_by_type}/${a.proposed_by_id}`;
@@ -156,20 +155,41 @@ function errorMessage(err: unknown): ActionOutcome {
   return { tone: "error", text: `Fehler: ${err instanceof ApiError ? err.message : String(err)}` };
 }
 
+function isUncertainRequestError(err: unknown): boolean {
+  return !(err instanceof ApiError) || err.status >= 500;
+}
+
+type FeedbackAction = ActionOut & { waitTimedOut?: boolean };
+
+type Feedback = ActionOutcome | {
+  actions: FeedbackAction[];
+  describe: (actions: FeedbackAction[]) => ActionOutcome;
+};
+
+function feedbackOutcome(feedback: Feedback, corrected?: ReadonlyMap<string, FeedbackAction>): ActionOutcome {
+  if (!("actions" in feedback)) return feedback;
+  return feedback.describe(feedback.actions.map((action) => corrected?.get(action.id) ?? action));
+}
+
+function feedbackKey(feedback: Feedback): string {
+  return ("actions" in feedback && feedback.actions.map((action) => action.id).join(",")) || feedbackOutcome(feedback).text;
+}
+
 /** Sammel-Freigabe: Ergebnis je Aktion, gesammelt für die Zusammenfassung. */
 interface BulkTally {
   /** Läuft noch im Hintergrund (202 bzw. schon von woanders bestätigt) -- wird nachgefragt. */
   running: ActionOut[];
   /** Schon fertig gemeldet und erfolgreich. */
   done: number;
-  failed: string[];
+  failed: (ActionOut | string)[];
+  unconfirmed: { action: ActionOut; reason: string }[];
   blocked: string[];
   /** Nicht mehr offen (abgelaufen, schon entschieden) oder unbekannt. */
   stale: number;
 }
 
 function emptyTally(): BulkTally {
-  return { running: [], done: 0, failed: [], blocked: [], stale: 0 };
+  return { running: [], done: 0, failed: [], unconfirmed: [], blocked: [], stale: 0 };
 }
 
 function withReasons(count: number, word: string, reasons: string[]): string {
@@ -178,11 +198,15 @@ function withReasons(count: number, word: string, reasons: string[]): string {
 }
 
 /** „3 gestartet, 1 gesperrt: Grund“ -- Fehlgeschlagene und Gesperrte mit Grund. */
-function summarizeTally(t: BulkTally): string {
+function summarizeTally(t: BulkTally, recoveredStarts: number): string {
   const parts: string[] = [];
-  const started = t.running.length + t.done;
+  const started = t.running.length + t.done + recoveredStarts;
   if (started > 0) parts.push(`${started} gestartet`);
-  if (t.failed.length > 0) parts.push(withReasons(t.failed.length, "fehlgeschlagen", t.failed));
+  if (t.failed.length > 0) {
+    parts.push(withReasons(t.failed.length, "fehlgeschlagen", t.failed.map((item) =>
+      typeof item === "string" ? item : actionReason(item) ?? describeActionOutcome(item).text,
+    )));
+  }
   if (t.blocked.length > 0) parts.push(withReasons(t.blocked.length, "gesperrt", t.blocked));
   if (t.stale > 0) parts.push(`${t.stale} nicht mehr offen`);
   return parts.join(", ");
@@ -198,6 +222,45 @@ function summarizeFinished(finished: ActionOut[]): { text: string; failed: boole
     parts.push(withReasons(failed.length, "fehlgeschlagen", failed.map((a) => actionReason(a) ?? describeActionOutcome(a).text)));
   }
   return { text: parts.join(", "), failed: failed.length > 0 };
+}
+
+function batchFeedback(tally: BulkTally, outcomes?: ActionOut[]): Feedback {
+  return {
+    actions: [...tally.failed.filter((item) => typeof item !== "string"), ...tally.unconfirmed.map(({ action }) => action), ...(outcomes ?? [])],
+    describe(actions) {
+      const byId = new Map(actions.map((action) => [action.id, action]));
+      const failed = tally.failed
+        .map((item) => typeof item === "string" ? item : byId.get(item.id) ?? item)
+        .filter((item) => typeof item === "string" || item.status !== "succeeded");
+      const done = tally.done + tally.failed.length - failed.length;
+      let stale = tally.stale;
+      const unconfirmed: string[] = [];
+      const recovered: FeedbackAction[] = [];
+      for (const { action, reason } of tally.unconfirmed) {
+        const latest = byId.get(action.id) ?? action;
+        if (latest.status === "proposed") unconfirmed.push(reason);
+        else if (["expired", "denied", "dismissed"].includes(latest.status)) stale += 1;
+        else recovered.push(latest);
+      }
+      const recoveredRunning = recovered.filter((action) => isActionRunning(action.status));
+      const head = summarizeTally({ ...tally, done, failed, stale }, recovered.length);
+      const latest = outcomes?.map((action) => byId.get(action.id) ?? action) ?? [];
+      const finished = latest.filter((action) => !isActionRunning(action.status));
+      const gaveUp = latest.length - finished.length + recoveredRunning.filter((action) => action.waitTimedOut).length;
+      const result = summarizeFinished([...finished, ...recovered.filter((action) => !isActionRunning(action.status))]);
+      const tail = [result.text, gaveUp > 0 ? `${gaveUp} laufen noch, ${GAVE_UP_WAITING_TEXT}` : ""].filter(Boolean).join(", ");
+      const pending = (!outcomes && tally.running.length > 0) || recoveredRunning.some((action) => !action.waitTimedOut);
+      const problem = failed.length + tally.blocked.length + stale + unconfirmed.length > 0;
+      const text = [
+        head,
+        tail && `Ergebnis: ${tail}`,
+        unconfirmed.length > 0 && withReasons(unconfirmed.length, "Freigaben unbestätigt", unconfirmed),
+        pending && RUNNING_IN_BACKGROUND_TEXT,
+      ].filter(Boolean).join(". ");
+      const tone = pending ? "pending" : problem || result.failed || gaveUp > 0 ? "error" : "success";
+      return { tone, text };
+    },
+  };
 }
 
 /** So viele späte Fehlschläge älterer Freigaben stehen höchstens da. */
@@ -230,11 +293,14 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
   // Mehrere Freigaben können gleichzeitig laufen (die Antwort dauert bis zu 20 s) --
   // jede Zeile ist nur solange gesperrt, wie ihre eigene Anfrage läuft.
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(new Set());
-  const [message, setMessage] = useState<ActionOutcome | null>(null);
+  const [message, setMessage] = useState<Feedback | null>(null);
   // Fehlschläge älterer Freigaben, die erst nach dem Start einer neueren ankamen: sie
   // dürfen die neuere Meldung nicht ersetzen, aber auch nicht verschwinden -- im
   // Standardfilter ist die fehlgeschlagene Zeile nach dem Neuladen schon weg.
-  const [lateErrors, setLateErrors] = useState<ActionOutcome[]>([]);
+  const [lateErrors, setLateErrors] = useState<Feedback[]>([]);
+  const [corrected, setCorrected] = useState<ReadonlyMap<string, FeedbackAction>>(() => new Map());
+  const recoveredExecutions = useRef(new Map<string, { action: FeedbackAction; deadline: number }>());
+  const [feedbackRevision, setFeedbackRevision] = useState(0);
   // Sammel-Freigabe. `bulkRunning` (Ref) sperrt einen zweiten Klick sofort,
   // noch bevor React `bulkBusy` neu gezeichnet hat.
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -254,6 +320,7 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
   const [focusMissing, setFocusMissing] = useState(false);
   const [focusError, setFocusError] = useState<string | null>(null);
   const focusScrolled = useRef(false);
+  const activeLoad = useRef<AbortController | null>(null);
   useEffect(() => {
     setFocused(null);
     setFocusMissing(false);
@@ -262,21 +329,29 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
   }, [focusId]);
 
   const load = useCallback(() => {
+    activeLoad.current?.abort();
+    const controller = new AbortController();
+    activeLoad.current = controller;
+    const { signal } = controller;
     setError(null);
     const query = statusFilter ? `?status_=${encodeURIComponent(statusFilter)}` : "";
-    api
-      .get<ActionOut[]>(`/actions${query}`)
-      .then(setActions)
-      .catch((err: unknown) => setError(err instanceof ApiError ? err.message : String(err)));
-    if (focusId) {
-      api
-        .get<ActionOut>(`/actions/${encodeURIComponent(focusId)}`)
+    const listRequest = loadActions<ActionOut[]>(`/actions${query}`, signal)
+      .then((list) => {
+        if (!signal.aborted) setActions(list);
+      })
+      .catch((err: unknown) => {
+        if (!signal.aborted) setError(err instanceof Error ? err.message : String(err));
+      });
+    const detailRequest = focusId
+      ? loadActions<ActionOut>(`/actions/${encodeURIComponent(focusId)}`, signal)
         .then((a) => {
+          if (signal.aborted) return;
           setFocused(a);
           setFocusMissing(false);
           setFocusError(null);
         })
         .catch((err: unknown) => {
+          if (signal.aborted) return;
           // Nur "gibt es nicht" oder "darfst du nicht sehen" heisst: die Aktion ist weg. Ein Netz- oder Serverfehler
           // lässt die zuletzt geladene Zeile stehen und sagt, was los ist.
           if (err instanceof ApiError && (err.status === 404 || err.status === 403)) {
@@ -286,12 +361,92 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
           } else {
             setFocusError(err instanceof Error ? err.message : String(err));
           }
-        });
-    }
+        })
+      : undefined;
+    void Promise.all([listRequest, detailRequest]).finally(() => {
+      if (activeLoad.current === controller) activeLoad.current = null;
+    });
   }, [statusFilter, focusId]);
+
+  const loadCurrent = useRef(load);
+  loadCurrent.current = load;
+  const reload = useCallback(() => {
+    loadCurrent.current();
+  }, []);
+
+  function refresh() {
+    reload();
+    setFeedbackRevision((revision) => revision + 1);
+  }
+
+  const feedbackActions = [message, ...lateErrors].flatMap((feedback) => feedback && "actions" in feedback ? feedback.actions : []);
+  useWsSubscription("events", (payload) => {
+    const event = payload as { name?: string; data?: { action_id?: string } } | null;
+    if (event?.name === "action.corrected"
+      || (event?.name === "action.executed" && feedbackActions.some((action) => action.id === event.data?.action_id))) {
+      refresh();
+    }
+  }, refresh);
+
+  const unconfirmedQuery = [...new Set(feedbackActions.filter((action) => action.status === "proposed").map((action) => action.id))].sort().join(",");
+  const feedbackQuery = [...new Set(feedbackActions
+    .filter((action) => isActionRunning(action.status) || (action.status === "failed" && action.result?.exit_code == null))
+    .map((action) => action.id))].sort().join(",");
+  useEffect(() => {
+    const unconfirmed = new Set(unconfirmedQuery ? unconfirmedQuery.split(",") : []);
+    const followUp = feedbackRevision > 0 && feedbackQuery ? feedbackQuery.split(",") : [];
+    if (!unconfirmed.size && !followUp.length) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const executions = recoveredExecutions.current;
+    function save(action: FeedbackAction) {
+      if (signal.aborted) return;
+      setCorrected((previous) => new Map(previous).set(action.id, action));
+      reload();
+    }
+    function getStatus(id: string) {
+      return waitForAction<ActionOut>(id, { signal, phase: "status", maxMs: CORRECTION_POLL_MAX_MS });
+    }
+    async function recoverApproval(id: string) {
+      const previous = executions.get(id);
+      let execution = previous;
+      if (!execution) {
+        const action = await waitForAction<ActionOut>(id, { signal, phase: "approval" });
+        if (signal.aborted || action?.id !== id) return;
+        save(action);
+        if (!isActionRunning(action.status)) return;
+        execution = { action, deadline: Date.now() + ACTION_POLL_MAX_MS };
+        executions.set(id, execution);
+      }
+      // Bei erneutem Abo gilt die Frist der schon erkannten Ausführung auch ohne neue Statusantwort.
+      const remaining = execution.deadline - Date.now();
+      const timedOut = { ...execution.action, waitTimedOut: true };
+      if (remaining <= 0) save(timedOut);
+      try {
+        const result = remaining <= 0
+          ? await getStatus(id)
+          : await waitForAction<ActionOut>(id, { signal, maxMs: remaining, startImmediately: previous !== undefined });
+        if (signal.aborted || result?.id !== id || result.status === "proposed" || isActionRunning(result.status)) return;
+        executions.delete(id);
+        save(result);
+      } catch (err) {
+        if (!(err instanceof ActionWaitTimeout)) throw err;
+        if (remaining > 0) save(timedOut);
+      }
+    }
+    // Abgeschlossene Aktionen stehen oft nicht mehr im gewählten Filter.
+    for (const id of new Set([...unconfirmed, ...followUp])) {
+      const status = unconfirmed.has(id) ? recoverApproval(id) : getStatus(id).then((action) => {
+        if (action?.id === id && (action.status === "succeeded" || action.status === "failed")) save(action);
+      });
+      void status.catch(() => { /* Bis zum nächsten Abgleich bleibt die bisherige Rückmeldung sichtbar. */ });
+    }
+    return () => controller.abort();
+  }, [feedbackQuery, feedbackRevision, reload, unconfirmedQuery]);
 
   useEffect(() => {
     load();
+    return () => activeLoad.current?.abort();
   }, [load]);
 
   useEffect(() => {
@@ -309,7 +464,9 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
   const hasRunning = (rows ?? []).some((a) => isActionRunning(a.status));
   useEffect(() => {
     if (!hasRunning) return;
-    const timer = setInterval(load, ACTION_POLL_INTERVAL_MS);
+    const timer = setInterval(() => {
+      if (!activeLoad.current) load();
+    }, ACTION_POLL_INTERVAL_MS);
     return () => clearInterval(timer);
   }, [hasRunning, load]);
 
@@ -374,6 +531,8 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
     messageSeq.current += 1;
     setMessage(null);
     setLateErrors([]);
+    setCorrected(new Map());
+    recoveredExecutions.current = new Map();
     return messageSeq.current;
   }
 
@@ -381,14 +540,15 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
    * Antwort einer älteren Freigabe kommt oft erst nach der einer neueren an. Ein
    * Fehlschlag einer älteren Runde wird trotzdem gezeigt (zusätzlich, mit dem Namen der
    * Aktion); nur Erfolge und Zwischenstände einer älteren Runde fallen still weg. */
-  function showMessage(seq: number, next: ActionOutcome, action?: ActionOut) {
+  function showMessage(seq: number, next: Feedback, action?: ActionOut) {
     if (seq === messageSeq.current) {
       setMessage(next);
       return;
     }
-    if (next.tone !== "error") return;
-    const text = action && !next.text.startsWith(`${actionLabel(action)}: `) ? `${actionLabel(action)}: ${next.text}` : next.text;
-    setLateErrors((prev) => (prev.some((e) => e.text === text) ? prev : [...prev, { tone: "error" as const, text }].slice(-MAX_LATE_ERRORS)));
+    if (feedbackOutcome(next).tone !== "error") return;
+    const late = action && !("actions" in next) ? { ...next, text: `${actionLabel(action)}: ${next.text}` } : next;
+    const key = feedbackKey(late);
+    setLateErrors((prev) => (prev.some((item) => feedbackKey(item) === key) ? prev : [...prev, late].slice(-MAX_LATE_ERRORS)));
   }
 
   /** Die Befehle der Aktionen, damit die Rückfrage zeigt, was wirklich läuft. */
@@ -417,9 +577,19 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
     return hostText ? `${typeText}; Server: ${hostText}` : typeText;
   }
 
-  function report(seq: number, action: ActionOut, res: ActionOut) {
-    const outcome = describeActionOutcome(res);
-    showMessage(seq, { tone: outcome.tone, text: `${actionLabel(action)}: ${outcome.text}` }, action);
+  function report(seq: number, action: ActionOut, res: ActionOut, unconfirmed?: ActionOutcome) {
+    showMessage(seq, {
+      actions: [res],
+      describe([result]) {
+        if (unconfirmed && result.status === "proposed") {
+          return { ...unconfirmed, text: `${actionLabel(action)}: ${unconfirmed.text}` };
+        }
+        const outcome: ActionOutcome = isActionRunning(result.status)
+          ? { tone: "pending", text: unconfirmed && !result.waitTimedOut ? RUNNING_IN_BACKGROUND_TEXT : GAVE_UP_WAITING_TEXT }
+          : describeActionOutcome(result);
+        return { ...outcome, text: `${actionLabel(action)}: ${outcome.text}` };
+      },
+    });
   }
 
   /** Die Aktion läuft noch im Hintergrund -- nachfragen, bis sie fertig
@@ -430,20 +600,19 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
       report(seq, action, res);
     } catch (err) {
       if (isAbortError(err)) return;
-      if (err instanceof ActionWaitTimeout) showMessage(seq, { tone: "pending", text: `${actionLabel(action)}: ${GAVE_UP_WAITING_TEXT}` });
+      if (err instanceof ActionWaitTimeout) report(seq, action, { ...action, status: "executing" });
       else showMessage(seq, errorMessage(err), action);
     }
-    load();
+    reload();
   }
 
   async function approve(action: ActionOut) {
+    const isCurrentSession = currentSessionGuard();
     markBusy(action.id, true);
     const seq = clearMessage();
     try {
-      // approve liefert das Ergebnis mit -- "Bestätigt" allein hiesse auch bei einem
-      // Fehlschlag, dass alles geklappt hat. Ist die Aktion nach ~20 s nicht fertig,
-      // kommt 202 mit 'executing'.
-      const res = await api.post<ActionOut>(`/actions/${action.id}/approve`);
+      const res = await approveAction<ActionOut>(action.id, isCurrentSession);
+      if (!isCurrentSession()) return;
       if (isActionRunning(res.status)) {
         showMessage(seq, { tone: "pending", text: `${actionLabel(action)}: ${RUNNING_IN_BACKGROUND_TEXT}` });
         void follow(seq, action);
@@ -451,50 +620,57 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
         report(seq, action, res);
       }
     } catch (err) {
+      if (!isCurrentSession()) return;
       if (err instanceof ApiError && err.status === 409 && /jetzt: '(approved|executing)'/.test(err.message)) {
         // Schon anderswo bestätigt (zweiter Klick, anderer Tab) und läuft noch --
         // kein Fehler, sondern dasselbe wie ein 202: nachfragen bis zum Ergebnis.
         showMessage(seq, { tone: "pending", text: `${actionLabel(action)}: Wurde schon bestätigt. ${RUNNING_IN_BACKGROUND_TEXT}` });
         void follow(seq, action);
+      } else if (isUncertainRequestError(err)) {
+        report(seq, action, action, errorMessage(err));
       } else {
         showMessage(seq, errorMessage(err), action);
       }
     } finally {
       // Auch nach einem Fehler neu laden: bei 409 (inzwischen abgelaufen/entschieden)
       // blieb sonst die veraltete Zeile mit aktiven Knöpfen stehen.
-      load();
+      if (isCurrentSession()) reload();
       markBusy(action.id, false);
     }
   }
 
   async function reject(action: ActionOut) {
+    const isCurrentSession = currentSessionGuard();
     const reason = await promptDialog(`Ablehnen von "${actionLabel(action)}", Begründung:`);
-    if (!reason) return;
+    if (!reason || !isCurrentSession()) return;
     markBusy(action.id, true);
     const seq = clearMessage();
     try {
-      await api.post(`/actions/${action.id}/reject`, { reason });
-      showMessage(seq, { tone: "neutral", text: `Abgelehnt: ${actionLabel(action)}.` }, action);
+      await apiFetch(`/actions/${encodeURIComponent(action.id)}/reject`, {
+        method: "POST", body: JSON.stringify({ reason }), isCurrentSession,
+      });
+      if (isCurrentSession()) showMessage(seq, { tone: "neutral", text: `Abgelehnt: ${actionLabel(action)}.` }, action);
     } catch (err) {
-      showMessage(seq, errorMessage(err), action);
+      if (isCurrentSession()) showMessage(seq, errorMessage(err), action);
     } finally {
-      load();
+      if (isCurrentSession()) reload();
       markBusy(action.id, false);
     }
   }
 
   async function dismiss(action: ActionOut) {
+    const isCurrentSession = currentSessionGuard();
     const ok = await confirmDialog(`"${actionLabel(action)}" verwerfen, ohne sie auszuführen?`);
-    if (!ok) return;
+    if (!ok || !isCurrentSession()) return;
     markBusy(action.id, true);
     const seq = clearMessage();
     try {
-      await api.post(`/actions/${action.id}/dismiss`);
-      showMessage(seq, { tone: "neutral", text: `Verworfen: ${actionLabel(action)}.` });
+      await apiFetch(`/actions/${encodeURIComponent(action.id)}/dismiss`, { method: "POST", isCurrentSession });
+      if (isCurrentSession()) showMessage(seq, { tone: "neutral", text: `Verworfen: ${actionLabel(action)}.` });
     } catch (err) {
-      showMessage(seq, errorMessage(err));
+      if (isCurrentSession()) showMessage(seq, errorMessage(err));
     } finally {
-      load();
+      if (isCurrentSession()) reload();
       markBusy(action.id, false);
     }
   }
@@ -504,6 +680,7 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
    * sonst hängt der Sammelklick bis zu 20 s pro Aktion. */
   async function approveSelected() {
     if (bulkRunning.current || approvable.length === 0) return;
+    const isCurrentSession = currentSessionGuard();
     const batch = approvable;
     bulkRunning.current = true;
     setBulkBusy(true);
@@ -512,65 +689,57 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
         `${batch.length} ausgewählte ${batch.length === 1 ? "Aktion" : "Aktionen"} bestätigen und jetzt ausführen? (${describeBatch(batch)})${describeCommands(batch)}`,
         { confirmLabel: "Freigeben" },
       );
-      if (!ok) return;
+      if (!ok || !isCurrentSession()) return;
       clearMessage();
       const tally = emptyTally();
       for (const action of batch) {
+        if (!isCurrentSession()) return;
         try {
-          const res = await api.post<ActionOut>(`/actions/${encodeURIComponent(action.id)}/approve?wait=0`);
+          const res = await approveAction<ActionOut>(action.id, isCurrentSession, true);
           if (isActionRunning(res.status)) tally.running.push(res);
           else if (res.status === "succeeded") tally.done += 1;
           else if (res.status === "denied") tally.blocked.push(actionReason(res) ?? "von einer Sicherheitsregel gesperrt");
-          else tally.failed.push(actionReason(res) ?? describeActionOutcome(res).text);
+          else tally.failed.push(res);
         } catch (err) {
           if (err instanceof ApiError && err.status === 409 && /jetzt: '(approved|executing)'/.test(err.message)) {
-            tally.running.push(action); // schon anderswo bestätigt -- wie ein 202
+            tally.running.push({ ...action, status: "executing" });
           } else if (err instanceof ApiError && err.status === 409) {
             tally.stale += 1;
           } else if (err instanceof ApiError && err.status === 403) {
             tally.blocked.push(`${actionTitle(action)}: ${err.message}`);
+          } else if (isUncertainRequestError(err)) {
+            tally.unconfirmed.push({ action, reason: err instanceof Error ? err.message : String(err) });
           } else {
             tally.failed.push(err instanceof ApiError ? err.message : String(err));
           }
         }
       }
-      const head = summarizeTally(tally);
-      const problem = tally.failed.length + tally.blocked.length + tally.stale > 0;
-      if (tally.running.length > 0) {
-        setMessage({ tone: "pending", text: `${head}. ${RUNNING_IN_BACKGROUND_TEXT}` });
-        void followBatch(tally.running, head);
-      } else {
-        setMessage({ tone: problem ? "error" : "success", text: head });
-      }
+      if (!isCurrentSession()) return;
+      setMessage(batchFeedback(tally));
+      if (tally.running.length > 0) void followBatch(tally);
       setSelected(new Set());
     } finally {
-      load();
+      if (isCurrentSession()) reload();
       bulkRunning.current = false;
       setBulkBusy(false);
     }
   }
 
   /** Wie `follow()`, nur für mehrere: erst wenn alle fertig sind, steht das Ergebnis da. */
-  async function followBatch(running: ActionOut[], head: string) {
+  async function followBatch(tally: BulkTally) {
     const signal = pollAbort.current?.signal;
     const seq = messageSeq.current;
-    const settled = await Promise.allSettled(running.map((a) => waitForAction<ActionOut>(a.id, { signal })));
+    const settled = await Promise.allSettled(tally.running.map((a) => waitForAction<ActionOut>(a.id, { signal })));
     if (signal?.aborted) return;
-    load();
-    const finished: ActionOut[] = [];
-    let gaveUp = 0;
-    for (const r of settled) {
-      if (r.status === "fulfilled") finished.push(r.value);
-      else gaveUp += 1;
-    }
-    const { text, failed } = summarizeFinished(finished);
-    const tail = [text, gaveUp > 0 ? `${gaveUp} laufen noch, ${GAVE_UP_WAITING_TEXT}` : ""].filter(Boolean).join(", ");
+    reload();
+    const outcomes = settled.map((result, index) => result.status === "fulfilled" ? result.value : tally.running[index]!);
     // Eine neuere Meldung gibt es schon: ein Erfolg fällt still weg, ein Fehlschlag kommt dazu.
-    showMessage(seq, { tone: failed || gaveUp > 0 ? "error" : "success", text: `${head}. Ergebnis: ${tail}` });
+    showMessage(seq, batchFeedback(tally, outcomes));
   }
 
   async function dismissSelected() {
     if (bulkRunning.current || selectedActions.length === 0) return;
+    const isCurrentSession = currentSessionGuard();
     const batch = selectedActions;
     bulkRunning.current = true;
     setBulkBusy(true);
@@ -578,20 +747,22 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
       const ok = await confirmDialog(
         `${batch.length} ausgewählte ${batch.length === 1 ? "Aktion" : "Aktionen"} verwerfen, ohne sie auszuführen? (${describeBatch(batch)})`,
       );
-      if (!ok) return;
+      if (!ok || !isCurrentSession()) return;
       clearMessage();
       let dismissed = 0;
       let stale = 0;
       const failed: string[] = [];
       for (const action of batch) {
+        if (!isCurrentSession()) return;
         try {
-          await api.post(`/actions/${encodeURIComponent(action.id)}/dismiss`);
+          await apiFetch(`/actions/${encodeURIComponent(action.id)}/dismiss`, { method: "POST", isCurrentSession });
           dismissed += 1;
         } catch (err) {
           if (err instanceof ApiError && err.status === 409) stale += 1;
           else failed.push(err instanceof ApiError ? err.message : String(err));
         }
       }
+      if (!isCurrentSession()) return;
       const parts: string[] = [];
       if (dismissed > 0) parts.push(`${dismissed} verworfen`);
       if (failed.length > 0) parts.push(withReasons(failed.length, "fehlgeschlagen", failed));
@@ -599,12 +770,13 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
       setMessage({ tone: failed.length + stale > 0 ? "error" : "neutral", text: parts.join(", ") });
       setSelected(new Set());
     } finally {
-      load();
+      if (isCurrentSession()) reload();
       bulkRunning.current = false;
       setBulkBusy(false);
     }
   }
 
+  const messages = message ? [message, ...lateErrors] : lateErrors;
   return (
     <div className="p-4 sm:p-6">
       <h2 className="mb-1 text-lg font-semibold">Aktionen</h2>
@@ -669,10 +841,10 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
       )}
 
       {error && <LoadError what="Die Liste der Aktionen" error={error} onRetry={load} />}
-      {message && <p className={`mb-2 text-sm ${OUTCOME_TEXT_CLASS[message.tone]}`}>{message.text}</p>}
-      {lateErrors.map((late) => (
-        <p key={late.text} className={`mb-2 text-sm ${OUTCOME_TEXT_CLASS.error}`}>{late.text}</p>
-      ))}
+      {messages.map((feedback) => {
+        const outcome = feedbackOutcome(feedback, corrected);
+        return <p key={feedbackKey(feedback)} className={`mb-2 text-sm ${OUTCOME_TEXT_CLASS[outcome.tone]}`}>{outcome.text}</p>;
+      })}
       {!actions && !error && <p className="text-sm opacity-60">Lade …</p>}
       {focusMissing && (
         <p className="mb-2 text-sm text-amber-300" role="status">Die Aktion aus dem Link gibt es nicht (mehr) oder du darfst sie nicht sehen.</p>

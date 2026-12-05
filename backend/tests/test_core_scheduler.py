@@ -165,6 +165,29 @@ async def test_publishes_ws_events_for_job_and_run_channels(service, db_session)
 
 
 @pytest.mark.asyncio
+async def test_run_error_over_websocket_requires_execute_permission(service, db_session):
+    calls = []
+
+    class _Hub:
+        async def publish(self, *args, **kwargs):
+            calls.append((args, kwargs))
+
+    import nodvard_deck.core.ws_hub as ws_hub_module
+
+    ws_hub_module._hub = _Hub()
+    job = await _make_job(db_session)
+
+    async def handler(**kwargs):
+        raise RuntimeError("Antwort vom Server")
+
+    run_id = await service.trigger_now(job, handler)
+    _, options = next(call for call in calls if call[0][0] == f"runs.{run_id}" and call[0][1]["status"] == "failed")
+    assert options["reduced_payload"] == {"status": "failed", "error": None, "output_hidden": True}
+    assert options["full_permission"] == "hosts.execute"
+    ws_hub_module._hub = None
+
+
+@pytest.mark.asyncio
 async def test_unexpected_error_text_stays_out_of_the_run_channel(service, db_session, caplog):
     hub = WsHub()
     sent: list[dict] = []
@@ -173,7 +196,7 @@ async def test_unexpected_error_text_stays_out_of_the_run_channel(service, db_se
         async def send_json(self, data):
             sent.append(data)
 
-    conn = hub.connect(_Sock(), user_id="u1", permissions=["jobs.read"])
+    conn = hub.connect(_Sock(), user_id="u1", permissions=["jobs.read", "hosts.execute"])
     import nodvard_deck.core.ws_hub as ws_hub_module
 
     ws_hub_module._hub = hub
@@ -445,6 +468,42 @@ async def test_shutdown_ends_a_running_job_as_interrupted(service, db_session, c
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("trigger", ["manual", "schedule"])
+async def test_shutdown_keeps_the_job_actor_and_trigger(service, db_session, trigger):
+    from nodvard_sdk import Actor, current_job_actor, current_job_is_shutting_down, current_job_trigger
+
+    job = await _make_job(db_session)
+    actor = Actor.user("u-1") if trigger == "manual" else None
+    started = asyncio.Event()
+    seen = []
+
+    async def handler(**kwargs):
+        seen.append((current_job_actor(), current_job_trigger(), current_job_is_shutting_down()))
+        started.set()
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            seen.append((current_job_actor(), current_job_trigger(), current_job_is_shutting_down()))
+
+    if trigger == "manual":
+        run_task = asyncio.create_task(service.trigger_now(job, handler, actor=actor))
+    else:
+        run_task = asyncio.create_task(service._run_job(
+            job_id=job.id, ext_id=job.ext_id, handler=handler, params={}, trigger_kind=trigger,
+        ))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    await asyncio.wait_for(service.shutdown(), timeout=2)
+    await asyncio.wait_for(run_task, timeout=2)
+
+    assert seen == [(actor, trigger, False), (actor, trigger, True)]
+    assert current_job_actor() is None
+    assert current_job_trigger() is None
+    assert current_job_is_shutting_down() is False
+    run = await _the_run(db_session, job.id)
+    assert (run.status, run.error) == ("interrupted", SHUTDOWN_TEXT)
+
+
+@pytest.mark.asyncio
 async def test_shutdown_keeps_the_next_run_time_of_the_job(service, db_session):
     job = await _make_job(db_session, schedule="* * * * *")
     job_id = job.id
@@ -616,25 +675,34 @@ async def test_a_slow_start_without_shutdown_runs_as_before(service, db_session,
 
 @pytest.mark.asyncio
 async def test_scheduled_run_forgets_the_planning_request_manual_run_keeps_it(service, db_session):
-    from nodvard_sdk import current_job_trigger
+    from nodvard_sdk import Actor, current_job_actor, current_job_trigger
+    from nodvard_sdk.context import _JOB_ACTOR
 
     from nodvard_deck.core import known_actors
 
     job = await _make_job(db_session)
     seen: dict[str, bool] = {}
+    actors: dict[str, Actor | None] = {}
     scheduled = asyncio.Event()
 
     async def handler(**kwargs):
         seen[current_job_trigger()] = known_actors.is_known("user", "u-1")
+        actors[current_job_trigger()] = current_job_actor()
         if current_job_trigger() == "schedule":
             scheduled.set()
 
     async def request() -> None:
         known_actors.add_user("u-1")
-        await service.trigger_now(job, handler)
-        _fire(service, job, handler)
-        await asyncio.wait_for(scheduled.wait(), timeout=2)
+        actor = Actor.user("u-1")
+        token = _JOB_ACTOR.set(actor)
+        try:
+            await service.trigger_now(job, handler, actor=actor)
+            _fire(service, job, handler)
+            await asyncio.wait_for(scheduled.wait(), timeout=2)
+        finally:
+            _JOB_ACTOR.reset(token)
 
     await asyncio.create_task(request())
     await asyncio.wait_for(asyncio.gather(*service._runs), timeout=2)
     assert seen == {"manual": True, "schedule": False}
+    assert actors == {"manual": Actor.user("u-1"), "schedule": None}

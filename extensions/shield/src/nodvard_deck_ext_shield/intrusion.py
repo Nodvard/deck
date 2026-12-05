@@ -7,8 +7,11 @@ from __future__ import annotations
 import ipaddress
 import re
 import shlex
+from base64 import b64decode, b64encode
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from hashlib import sha256
 from typing import Any
 
 DEFAULT_WATCH_FILES = [
@@ -58,8 +61,40 @@ PORT_RANGE_PROCESS_RE = re.compile(r"[A-Za-z0-9._:@+-]{1,15}")
 PORT_RANGE_LOW_MIN = 1024
 PORT_RANGE_MAX_SPAN = 1000
 PORT_RANGES_MAX = 50
+MAX_GUARD_OUTPUT_CHARS = 4 * 1024 * 1024
+MAX_PORT_DATA_CHARS = 1024 * 1024
 
 _SAFE_GLOB_RE = re.compile(r"^/[A-Za-z0-9_./*@+-]+$")
+
+# Dieselbe Besitzerliste wertet auch shield-root bei der Erfassung aus.
+_GUARD_OWNER_FDS = r"""awk '
+    ($1 == "tcp" || $1 == "udp") && NF >= 7 {
+        rest = $0
+        for (i = 0; i < 6; i++) sub(/^[[:space:]]*[^[:space:]]+/, "", rest)
+        if (!sub(/^[[:space:]]+users:\(/, "", rest)) next
+        pairs = ""
+        while (match(rest, /^\("[^"\r]*",pid=[0-9]+,fd=[0-9]+\)/)) {
+            owner = substr(rest, 1, RLENGTH)
+            rest = substr(rest, RLENGTH + 1)
+            sub(/^[^"]*"[^"]*",pid=/, "", owner)
+            sub(/,fd=/, " ", owner)
+            sub(/\)$/, "", owner)
+            split(owner, fields, " ")
+            if (length(fields[1]) > 10 || length(fields[2]) > 10) break
+            pairs = pairs owner "\n"
+            if (rest ~ /^\)([[:space:]]|$)/) {
+                printf "%s", pairs
+                break
+            }
+            if (!sub(/^,/, "", rest)) break
+        }
+    }'"""
+_GUARD_PROC_PORTS = (
+    r"""awk -v table="$table" 'FNR > 1 && $10 ~ /^[1-9][0-9]*$/ &&
+    ((table ~ /^tcp/ && $4 == "0A") || (table ~ /^udp/ && $4 == "07")) {
+        print "proc|" table "|" $2 "|" $4 "|" $10
+    }' "/proc/net/$table" 2>/dev/null"""
+)
 
 
 def guard_files(watch_files: list[str] | None = None) -> list[str]:
@@ -99,16 +134,49 @@ def guard_command(watch_files: list[str] | None = None) -> str:
         # Der Prozessname in `users:(("name",...` kommt vom Programm selbst und kann Zeilenumbrüche enthalten
         # ("a\n@@ssh\nb"). Nur Zeilen, die mit tcp/udp beginnen, kommen durch: sonst könnte ein Prozess hier eine
         # Abschnittsmarke vortäuschen und die SSH-/Fail2ban-Daten überschreiben.
-        "echo @@ports; (ss -H -tulnp 2>/dev/null || ss -tulnp 2>/dev/null | tail -n +2) | grep -E '^(tcp|udp)[[:space:]]'; "
+        "guard_ports() { "
+        "if sockets=$(ss -H -tulnpe 2>/dev/null) || sockets=$(ss -tulnpe 2>/dev/null); then :; "
+        "elif sockets=$(ss -tulnp 2>/dev/null); then "
+        "printf '!proc-net:%s\\n' \"$(printf '\\001\\000' | od -An -tu2 | tr -d '[:space:]')\"; "
+        "for table in tcp tcp6 udp udp6; do " + _GUARD_PROC_PORTS + "; done; "
+        "else return 1; fi; "
+        "printf '%s\\n' \"$sockets\" | grep -E '^(tcp|udp)[[:space:]]' || :; }; S=$(guard_ports) || S=!unavailable; "
+        # Die Docker-Daten sind optional. Auch bei einem hängenden Daemon muss die Abfrage die Endmarke liefern.
+        "guard_containers() { C=!empty; if command -v docker >/dev/null 2>&1; then "
+        "if ! ids=$(timeout -k 1 5 docker ps -q 2>/dev/null); then C=!unavailable; elif [ -n \"$ids\" ]; then "
+        "C=$(timeout -k 1 5 docker inspect --type container --format '{{.Id}}|{{.Name}}|{{.Config.Image}}|{{.HostConfig.NetworkMode}}|{{.State.Pid}}' $ids 2>/dev/null) || C=!unavailable; fi; fi; "
+        "printf '%s\\n' \"$C\"; }; C=$(guard_containers); "
+        "guard_cgroups() { { printf '%s\\n' \"$1\" | " + _GUARD_OWNER_FDS + "; "
+        "printf '%s\\n' \"$C\" | cut -d'|' -f5 | grep -E '^[1-9][0-9]*$'; } | sort -u | "
+        "awk '{fds[$1]=fds[$1] \" \" $2} END {for (p in fds) print p fds[p]}' | sort -n | "
+        "while read -r p fds; do ( "
+        "if ! cd \"/proc/$p\" 2>/dev/null || ! data=$(base64 -w 0 cgroup 2>/dev/null); then "
+        "[ -z \"$fds\" ] || printf '%s|!\\n' \"$p\"; exit 0; fi; printf '%s|%s\\n' \"$p\" \"$data\"; "
+        "for fd in $fds; do if ! link=$(readlink \"fd/$fd\" 2>/dev/null); then "
+        "if [ -x fd ] || [ ! -e cgroup ]; then printf '%s|!\\n' \"$p\"; fi; continue; fi; "
+        "case $link in socket:\\[*\\]) ino=${link#socket:\\[}; ino=${ino%\\]} ;; *) printf '%s|!\\n' \"$p\"; continue ;; esac; "
+        "case $ino in '' | *[!0-9]*) continue ;; esac; printf 'fd|%s|%s|%s\\n' \"$p\" \"$fd\" \"$ino\"; "
+        "done ); done; }; "
+        # Verschwindet ein Prozess während der Abfrage, kann seine Socket-Zeile bereits veraltet sein.
+        "G=$(guard_cgroups \"$S\"); "
+        "if printf '%s\\n' \"$G\" | grep -q '^[0-9][0-9]*|!$'; then "
+        "if S=$(guard_ports); then [ \"$C\" = '!unavailable' ] || C=$(guard_containers); G=$(guard_cgroups \"$S\"); "
+        "if printf '%s\\n' \"$G\" | grep -q '^[0-9][0-9]*|!$'; then S=!unavailable; fi; "
+        "else S=!unavailable; fi; fi; "
+        "echo @@ports; printf '%s\\n' \"$S\"; "
+        "echo @@containers; printf '%s\\n' \"$C\"; "
+        "echo @@cgroups64; echo '!socket-fds'; printf '%s\\n' \"$G\"; "
+        "guard_file() { printf '%s %s %s b64:%s\\n' \"$(sha256sum 2>/dev/null < \"$1\" | cut -d' ' -f1)\" "
+        "\"$(stat -c '%a %U %Y %s' \"$1\" 2>/dev/null)\" \"$2\" \"$(printf '%s' \"$1\" | base64 -w 0)\"; }; "
         "echo @@files; for f in " + file_list + "; do [ -f \"$f\" ] || continue; "
-        "echo \"$(sha256sum \"$f\" 2>/dev/null | cut -d' ' -f1) $(stat -c '%a %U %Y %s' \"$f\" 2>/dev/null) - $f\"; done; "
+        "guard_file \"$f\" -; done; "
         "echo @@bins; for f in " + bin_list + "; do [ -f \"$f\" ] || continue; v=-; "
         "if command -v dpkg >/dev/null 2>&1; then r=$(readlink -f \"$f\"); "
         "p=$(dpkg -S \"$r\" 2>/dev/null | head -n 1 | cut -d: -f1); [ -z \"$p\" ] && p=$(dpkg -S \"$f\" 2>/dev/null | head -n 1 | cut -d: -f1); "
         "if [ -n \"$p\" ]; then m=$(md5sum \"$f\" | cut -d' ' -f1); "
         "if grep -qE \"^$m  (${r#/}|${f#/})$\" /var/lib/dpkg/info/$p.md5sums /var/lib/dpkg/info/$p:*.md5sums 2>/dev/null; "
         "then v=pkg-ok; else v=pkg-mismatch; fi; fi; fi; "
-        "echo \"$(sha256sum \"$f\" 2>/dev/null | cut -d' ' -f1) $(stat -c '%a %U %Y %s' \"$f\" 2>/dev/null) $v $f\"; done; "
+        "guard_file \"$f\" \"$v\"; done; "
         "echo @@end"
     )
 
@@ -132,6 +200,24 @@ class Attacker:
     last_ts: float | None = None
 
 
+CgroupMemberships = dict[tuple[str, str], str]
+CgroupPaths = dict[int, CgroupMemberships]
+
+
+@dataclass(frozen=True)
+class HomeAssistantContainer:
+    id: str
+    name: str
+    cgroup_roots: tuple[tuple[str, str, str], ...] = field(default=(), compare=False)
+
+
+def port_approval_key(key: str, container_id: str | None) -> str:
+    if container_id is None:
+        return key
+    proto = key.split("/", 1)[0]
+    return f"container/{proto}/{container_id}"
+
+
 @dataclass
 class Port:
     proto: str
@@ -147,17 +233,40 @@ class Port:
     unreadable: bool = False
     # Eigener Bereich (von, bis) aus der Einstellung, in den der Port fällt.
     span: tuple[int, int] | None = None
+    container: str | None = None
+    container_id: str | None = None
+    socket_ids: set[str | None] = field(default_factory=set)
+    binding_socket_ids: dict[str, str] = field(default_factory=dict)
+    public_socket_ids: dict[str, str] = field(default_factory=dict)
+    socket_containers: dict[str, set[str]] = field(default_factory=dict)
+    unverified_public: bool = False
+    listener_keys: set[str] = field(default_factory=set)
+    public_listener_keys: set[str] = field(default_factory=set)
+    container_cgroups: tuple[tuple[str, str, str], ...] = ()
+    socket_cgroups: dict[str, list[CgroupMemberships]] = field(default_factory=dict)
+
+    @property
+    def listener_key(self) -> str:
+        return f"{self.proto}/{self.port}/{self.process or '?'}"
 
     @property
     def key(self) -> str:
+        if self.container is not None:
+            return f"{self.proto}/dyn/home-assistant/{self.container}"
         if self.span is not None:
             return f"{self.proto}/{self.span[0]}-{self.span[1]}/{self.process}"
         if self.dynamic:
             return f"{self.proto}/dyn/{self.process or ('?' if self.unreadable else '-')}"
-        return f"{self.proto}/{self.port}/{self.process or '?'}"
+        return self.listener_key
+
+    @property
+    def approval_key(self) -> str:
+        return port_approval_key(self.key, self.container_id)
 
     @property
     def label(self) -> str:
+        if self.container is not None:
+            return f"Container „{self.container}“: wechselnde Ports/{self.proto} ({self.process or 'ohne Programm'})"
         if self.span is not None:
             low, high = self.span
             ports = f"Port {low}" if low == high else f"Ports {low}–{high}"
@@ -247,6 +356,8 @@ class GuardSnapshot:
     ssh_findings: list[SshFinding] = field(default_factory=list)
     dynamic_min: int = DEFAULT_DYNAMIC_PORT_MIN
     sshd_error: str | None = None
+    containers_unavailable: bool = False
+    ports_unavailable: bool = False
 
     @property
     def banned(self) -> set[str]:
@@ -257,7 +368,13 @@ class GuardSnapshot:
         return sum(a.count for a in self.failures.values())
 
 
+class GuardOutputError(ValueError):
+    pass
+
+
 def _sections(output: str) -> dict[str, list[str]]:
+    if len(output) > MAX_GUARD_OUTPUT_CHARS:
+        raise GuardOutputError("Die Antwort des Servers ist zu groß.")
     sections: dict[str, list[str]] = {}
     current: str | None = None
     # Nur am Zeilenvorschub trennen wie grep in den Befehlen: `splitlines()` trennt auch an U+2028, U+0085,
@@ -268,6 +385,8 @@ def _sections(output: str) -> dict[str, list[str]]:
         stripped = line.strip()
         if re.fullmatch(r"@@[a-z0-9]+", stripped):
             current = stripped[2:]
+            if current in sections:
+                raise GuardOutputError("Die Antwort des Servers enthält doppelte Abschnitte.")
             sections[current] = []
         elif current is not None and stripped:
             sections[current].append(line)
@@ -357,13 +476,183 @@ def parse_jails(lines: list[str]) -> tuple[str, dict[str, dict[str, Any]]]:
 
 
 # "tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=812,fd=3))"
-_PORT_RE = re.compile(r"^(?P<proto>tcp|udp)\s+\S+\s+\d+\s+\d+\s+(?P<local>\S+)\s+\S+(?:\s+users:\(\(\"(?P<proc>[^\"]+)\")?")
+_PORT_RE = re.compile(r"^(?P<proto>tcp|udp)\s+\S+\s+\d+\s+\d+\s+(?P<local>\S+)\s+\S+(?P<users>.*)$")
+_PORT_OWNER_RE = re.compile(r'\("(?P<proc>[^"\r\n]*)",pid=(?P<pid>[0-9]{1,10}),fd=(?P<fd>[0-9]{1,10})\)')
+_PORT_INODE_RE = re.compile(r"(?:uid:[0-9]{1,10}\s+)?ino:([0-9]{1,20})(?:\s|$)")
+_SOCKET_FD_RE = re.compile(r"fd\|([0-9]{1,10})\|([0-9]{1,10})\|([0-9]{1,20})")
+_PROC_PORT_RE = re.compile(r"proc\|(tcp6?|udp6?)\|([0-9A-F]{8}|[0-9A-F]{32}):([0-9A-F]{4})\|(0A|07)\|([1-9][0-9]{0,19})")
+_CONTAINER_RE = re.compile(r"^(?P<id>[0-9a-f]{64})\|/(?P<name>[A-Za-z0-9][A-Za-z0-9_.-]{0,127})\|(?P<image>[^|]+)\|host\|(?P<pid>[1-9][0-9]{0,9})$")
+
+
+def _port_owners(value: str) -> tuple[list[tuple[str, int, str]] | None, str | None]:
+    """Liest Socket-Besitzer und die dazugehörige Inode-Nummer."""
+    value = value.strip()
+    inode = _PORT_INODE_RE.match(value)
+    if not value or inode:
+        return [], inode[1] if inode else None
+    if not value.startswith("users:("):
+        return None, None
+    out: list[tuple[str, int, str]] = []
+    pos = len("users:(")
+    while True:
+        match = _PORT_OWNER_RE.match(value, pos)
+        if match is None:
+            return None, None
+        out.append((match["proc"], int(match["pid"]), match["fd"]))
+        pos = match.end()
+        if value[pos:pos + 1] == ")":
+            extra = value[pos + 1:]
+            if not extra:
+                return out, None
+            inode = _PORT_INODE_RE.match(extra.lstrip())
+            return (out, inode[1]) if extra[0].isspace() and inode else (None, None)
+        if value[pos:pos + 1] != ",":
+            return None, None
+        pos += 1
+
+
+def _proc_port_inodes(lines: list[str]) -> dict[tuple[str, str, int], set[str]]:
+    if not lines or lines[0] not in ("!proc-net:1", "!proc-net:256"):
+        return {}
+    little_endian = lines[0] == "!proc-net:1"
+    inodes: dict[tuple[str, str, int], set[str]] = {}
+    for line in lines[1:]:
+        match = _PROC_PORT_RE.fullmatch(line)
+        if not match:
+            continue
+        table, address, port, state, inode = match.groups()
+        proto = table[:3]
+        if (len(address) != (32 if table.endswith("6") else 8)
+                or state != ("0A" if proto == "tcp" else "07")):
+            continue
+        raw = bytes.fromhex(address)
+        if little_endian:
+            raw = b"".join(raw[i:i + 4][::-1] for i in range(0, len(raw), 4))
+        ip = ipaddress.ip_address(raw)
+        number = int(port, 16)
+        inodes.setdefault((proto, str(ip), number), set()).add(inode)
+        if ip.is_unspecified:
+            inodes.setdefault((proto, "*", number), set()).add(inode)
+    return inodes
+
+
+def _plain_port_inode(inodes: dict[tuple[str, str, int], set[str]], proto: str, address: str, port: int) -> str | None:
+    # /proc/net führt die IP ohne Schnittstelle. Socket und Besitzer müssen dieselbe Inode belegen.
+    address = address.split("%", 1)[0].strip("[]")
+    if address != "*":
+        try:
+            address = str(ipaddress.ip_address(address))
+        except ValueError:
+            return None
+    matches = inodes.get((proto, address, port))
+    return next(iter(matches)) if matches and len(matches) == 1 else None
+
+
+_DOCKER_CGROUP_RE = re.compile(r"/(?:docker-([0-9a-f]{64})\.scope|([0-9a-f]{64}))(?=/|$)")
+
+
+def _shared_docker_cgroups(memberships: list[CgroupMemberships]) -> set[str]:
+    roots = [
+        {(hierarchy, path[:match.end()], match[1] or match[2])
+         for hierarchy, path in paths.items() for match in _DOCKER_CGROUP_RE.finditer(path)}
+        for paths in memberships
+    ]
+    return {cid for _, _, cid in set.intersection(*roots)}
+
+
+def _cgroup_paths(cgroups: list[str], *, encoded: bool = False) -> CgroupPaths:
+    records: dict[int, list[str]] = {}
+    for line in cgroups:
+        pid, separator, value = line.partition("|")
+        if separator and len(pid) <= 10 and pid.isascii() and pid.isdecimal():
+            records.setdefault(int(pid), []).append(value)
+    groups: CgroupPaths = {}
+    for pid, lines in records.items():
+        if encoded:
+            if len(lines) != 1:
+                continue
+            try:
+                data = b64decode(lines[0], validate=True).decode("utf-8", errors="surrogateescape")
+            except ValueError:
+                continue
+            lines = data.removesuffix("\n").split("\n")
+        memberships = _cgroup_memberships(lines)
+        if memberships:
+            groups[pid] = memberships
+    return groups
+
+
+def _cgroup_memberships(lines: list[str]) -> CgroupMemberships:
+    memberships: CgroupMemberships = {}
+    hierarchies: set[str] = set()
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            return {}
+        hierarchy, controllers, path = parts
+        # Ein Zeilenumbruch im Pfad kann eine zweite Mitgliedschaft vortäuschen.
+        if (not re.fullmatch(r"0|[1-9][0-9]*", hierarchy) or hierarchy in hierarchies
+                or not path.startswith("/") or len(path) > 4096):
+            return {}
+        hierarchies.add(hierarchy)
+        memberships[hierarchy, controllers] = path
+    return memberships
+
+
+def matches_cgroup_roots(memberships: CgroupMemberships, roots: Iterable[tuple[str, str, str]]) -> bool:
+    for hierarchy, controllers, root in roots:
+        path = memberships.get((hierarchy, controllers), "")
+        if path != root and not path.startswith(root + "/"):
+            return False
+    return True
+
+
+def _home_assistant_pids(containers: list[str], groups: CgroupPaths) -> dict[int, HomeAssistantContainer]:
+    found: dict[str, HomeAssistantContainer] = {}
+    seen: set[str] = set()
+    for line in containers:
+        match = _CONTAINER_RE.fullmatch(line.strip())
+        if not match:
+            continue
+        image = match.group("image").split("@", 1)[0].split(":", 1)[0].lower()
+        if image in {"ghcr.io/home-assistant/home-assistant", "homeassistant/home-assistant"}:
+            container_id = match.group("id")
+            if container_id in seen:
+                found.pop(container_id, None)
+                continue
+            seen.add(container_id)
+            # Gemeinsame Hierarchien wie `/` belegen keine Containerzugehörigkeit.
+            memberships = groups.get(int(match.group("pid")), {})
+            roots = tuple(
+                (hierarchy, controllers, path) for (hierarchy, controllers), path in memberships.items()
+                if {container_id, f"docker-{container_id}.scope"} & set(path.split("/"))
+            )
+            if roots:
+                found[container_id] = HomeAssistantContainer(container_id, match.group("name"), roots)
+    by_root: dict[tuple[str, str, str], list[HomeAssistantContainer]] = {}
+    for container in found.values():
+        # Eine erforderliche Hierarchie reicht als Index, die übrigen werden beim Treffer geprüft.
+        by_root.setdefault(container.cgroup_roots[0], []).append(container)
+    if not by_root:
+        return {}
+    out: dict[int, HomeAssistantContainer] = {}
+    for pid, memberships in groups.items():
+        matches = []
+        for (hierarchy, controllers), path in memberships.items():
+            while path:
+                for container in by_root.get((hierarchy, controllers, path), ()):
+                    if matches_cgroup_roots(memberships, container.cgroup_roots):
+                        matches.append(container)
+                path = path.rpartition("/")[0]
+        if len(matches) == 1:
+            out[pid] = matches[0]
+    return out
 
 
 def parse_port_range(lines: list[str]) -> int:
     """Untergrenze des dynamischen Portbereichs aus `ip_local_port_range` ("32768 60999")."""
     for line in lines:
-        m = re.match(r"^\s*(\d+)\s+(\d+)\s*$", line)
+        m = re.match(r"^\s*([0-9]{1,5})\s+([0-9]{1,5})\s*$", line)
         # Untergrenze mindestens 10000, sonst rutschen feste Kernel-Ports (z. B. 2049) in den Sammeleintrag
         if m and 10000 <= int(m.group(1)) <= int(m.group(2)) <= 65535:
             return int(m.group(1))
@@ -424,7 +713,9 @@ def _builtin_allows(name: str, proto: str, address: str) -> bool:
 
 
 def parse_ports(lines: list[str], *, dynamic_processes: list[str] | None = None, dynamic_min: int = DEFAULT_DYNAMIC_PORT_MIN,
-                is_root: bool = True, ranges: list[PortRange] | None = None) -> list[Port]:
+                is_root: bool = True, ranges: list[PortRange] | None = None,
+                home_assistant_pids: dict[int, HomeAssistantContainer] | None = None,
+                cgroups: CgroupPaths | None = None, socket_fds: set[tuple[int, str, str]] | None = None) -> list[Port]:
     """Wertet `ss -tulnp` aus. Zufällige Ports (>= `dynamic_min`) wechselnder Programme und Kernel-Sockets bekommen
     einen Schlüssel ohne Port, sonst meldet jeder Neustart 15 "neue" Ports; RPC-Dienste zählen auch im Bereich
     600-1023 so. Ports in einem eigenen Bereich (`ranges`) zählen je Bereich als ein Eintrag."""
@@ -434,20 +725,30 @@ def parse_ports(lines: list[str], *, dynamic_processes: list[str] | None = None,
     extra = {n.strip().lower() for n in (dynamic_processes or []) if isinstance(n, str) and n.strip()} - builtin
     ports: dict[str, Port] = {}
     seen: dict[str, set[int]] = {}
+    proc_inodes = _proc_port_inodes(lines)
     for line in lines:
         m = _PORT_RE.match(line.strip())
         if not m:
             continue
         local = m.group("local")
         addr, _, port = local.rpartition(":")
-        if not port.isdigit():
+        if len(port) > 5 or not port.isascii() or not port.isdecimal():
             continue
-        proc = m.group("proc")
         num = int(port)
         proto = m.group("proto")
+        owners, inode = _port_owners(m.group("users"))
+        if owners and inode is None and proc_inodes:
+            inode = _plain_port_inode(proc_inodes, proto, addr, num)
+        verified = bool(owners) and socket_fds is not None and inode is not None and all(
+            (pid, fd, inode) in socket_fds for _, pid, fd in owners
+        )
+        proc = owners[0][0] if owners else None
         unreadable = False
         span = None
-        if proc:
+        if owners is None:
+            # Ungültige Besitzer sind keine Kernel-Sockets und dürfen keine Sammelfreigabe übernehmen.
+            dynamic = False
+        elif proc:
             # Der Name allein ist fälschbar, darum zählen eingebaute Programme nur auf ihren echten Protokollen.
             lower = proc.lower()
             span = next(((r.low, r.high) for r in ranges or () if r.process == lower and r.proto == proto
@@ -464,12 +765,54 @@ def parse_ports(lines: list[str], *, dynamic_processes: list[str] | None = None,
             dynamic = num >= dynamic_min
         else:
             dynamic = unreadable = proto == "udp" and num >= dynamic_min
-        p = Port(proto=proto, address=addr, port=num, process=proc, dynamic=dynamic, unreadable=unreadable, span=span)
+        container = None
+        if owners and verified and home_assistant_pids and num >= dynamic_min:
+            containers = {home_assistant_pids.get(pid) for _, pid, _ in owners}
+            if len(containers) == 1:
+                [container] = containers
+                dynamic = dynamic or container is not None
+            else:
+                # Teilen sich verschiedene Besitzer den Socket, bleibt der Port einzeln sichtbar.
+                dynamic = unreadable = False
+                span = None
+        p = Port(proto=proto, address=addr, port=num, process=proc, dynamic=dynamic, unreadable=unreadable, span=span,
+                 container=container.name if container else None, container_id=container.id if container else None,
+                 container_cgroups=container.cgroup_roots if container else ())
         # IPv4 und IPv6 desselben Dienstes nur einmal zeigen, die öffentliche Adresse gewinnt.
-        existing = ports.get(p.key)
-        seen.setdefault(p.key, set()).add(num)
+        key = p.approval_key
+        existing = ports.get(key)
+        seen.setdefault(key, set()).add(num)
         if existing is None or (p.public and not existing.public):
-            ports[p.key] = p
+            if existing is not None:
+                p.listener_keys = existing.listener_keys
+                p.public_listener_keys = existing.public_listener_keys
+                p.socket_ids = existing.socket_ids
+                p.binding_socket_ids = existing.binding_socket_ids
+                p.public_socket_ids = existing.public_socket_ids
+                p.socket_containers = existing.socket_containers
+                p.socket_cgroups = existing.socket_cgroups
+                p.unverified_public = existing.unverified_public
+            ports[key] = p
+        group = ports[key]
+        group.listener_keys.add(p.listener_key)
+        if p.public:
+            group.public_listener_keys.add(p.listener_key)
+        if cgroups is not None:
+            socket_id = None
+            if num >= dynamic_min and owners and verified and all(pid in cgroups for _, pid, _ in owners):
+                memberships = sorted((name, pid, sorted(cgroups[pid].items())) for name, pid, _ in owners)
+                binding = (proto, addr, num)
+                socket_id = sha256(repr((*binding, memberships, inode)).encode()).hexdigest()
+                binding_id = sha256(repr((*binding, inode)).encode()).hexdigest()
+                group.binding_socket_ids[socket_id] = binding_id
+                owner_groups = [cgroups[pid] for _, pid, _ in owners]
+                group.socket_containers[socket_id] = _shared_docker_cgroups(owner_groups)
+                group.socket_cgroups[socket_id] = owner_groups
+                if p.public:
+                    group.public_socket_ids[socket_id] = binding_id
+            elif p.public:
+                group.unverified_public = True
+            group.socket_ids.add(socket_id)
     for key, p in ports.items():
         if p.dynamic:
             p.count = len(seen[key])
@@ -479,21 +822,26 @@ def parse_ports(lines: list[str], *, dynamic_processes: list[str] | None = None,
 _LEGACY_PORT_KEY_RE = re.compile(r"^(?P<proto>tcp|udp)/(?P<port>\d+)/(?P<proc>.+)$")
 
 
-def port_is_known(port: Port, known: set[str], *, dynamic_min: int = DEFAULT_DYNAMIC_PORT_MIN) -> bool:
+def port_is_known(port: Port, known: set[str], *, dynamic_min: int = DEFAULT_DYNAMIC_PORT_MIN,
+                  known_local: set[str] | None = None) -> bool:
     """Ist der Port im bestätigten Stand? Ältere Stände kennen Ports mit Nummer je Programm ("udp/58094/rpc.mountd");
     sie decken den Sammeleintrag ab, damit nicht überall auf einmal "neue" Ports gemeldet werden."""
-    if port.key in known:
+    key = port.approval_key
+    if key in known or (not port.public and known_local is not None and key in known_local):
         return True
+    if port.container is not None:
+        return False
+    known_for_binding = known if port.public or known_local is None else known | known_local
     if port.span is not None:
         low, high = port.span
         return any(
             m.group("proto") == port.proto and m.group("proc") == port.process and low <= int(m.group("port")) <= high
-            for m in map(_LEGACY_PORT_KEY_RE.match, known) if m
+            for m in map(_LEGACY_PORT_KEY_RE.match, known_for_binding) if m
         )
     if not port.dynamic:
         return False
     legacy_proc = port.process or "?"
-    for k in known:
+    for k in known_for_binding:
         m = _LEGACY_PORT_KEY_RE.match(k)
         if not m or m.group("proto") != port.proto or m.group("proc") != legacy_proc:
             continue
@@ -512,11 +860,54 @@ def parse_files(lines: list[str], *, binary: bool) -> dict[str, FileEntry]:
             continue
         sha, mode, owner, mtime, size, verify, path = parts
         try:
+            if path.startswith("b64:"):
+                raw = b64decode(path[4:], validate=True)
+                if not raw.startswith(b"/"):
+                    continue
+                try:
+                    path = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    path = "b64:" + b64encode(raw).decode("ascii")
+            elif not path.startswith("/"):
+                continue
             out[path] = FileEntry(path=path, sha256=sha, mode=mode, owner=owner, mtime=float(mtime), size=int(size),
                                   verify=verify, binary=binary)
         except ValueError:
             continue
     return out
+
+
+def _raw_file_path(key: str) -> bytes | None:
+    if not key.startswith("b64:"):
+        return None
+    try:
+        raw = b64decode(key[4:], validate=True)
+    except ValueError:
+        return None
+    return raw if raw.startswith(b"/") else None
+
+
+def file_path(key: str) -> str:
+    raw = _raw_file_path(key)
+    if raw is None:
+        return key
+    # Der Vorsatz unterscheidet den Anzeigenamen von einem gültigen absoluten Pfad.
+    return "[Rohbytes] " + raw.replace(b"\\", b"\\\\").decode("utf-8", errors="backslashreplace")
+
+
+def legacy_file_keys(keys: Iterable[str]) -> dict[str, list[str]]:
+    aliases: dict[str, list[str]] = {}
+    for key in keys:
+        if (raw := _raw_file_path(key)) is not None:
+            path = raw.decode("utf-8", errors="replace")
+            aliases.setdefault(path, []).append(key)
+    return aliases
+
+
+def migrate_file_keys(accepted: dict[str, Any], current: dict[str, FileEntry]) -> None:
+    for path, keys in legacy_file_keys(current).items():
+        if len(keys) == 1 and path in accepted and path not in current:
+            accepted[keys[0]] = accepted.pop(path)
 
 
 def parse_guard(output: str, dynamic_processes: list[str] | None = None, ranges: list[PortRange] | None = None) -> GuardSnapshot:
@@ -529,13 +920,32 @@ def parse_guard(output: str, dynamic_processes: list[str] | None = None, ranges:
     files.update(parse_files(s.get("bins", []), binary=True))
     sshd, ssh_findings = check_sshd(s.get("sshd", []))
     sshd_error = " ".join(line[1:].strip() for line in s.get("sshderror", []) if line.startswith("!"))[:300]
+    containers = s.get("containers", [])
+    ports = s.get("ports", [])
+    cgroups64 = s.get("cgroups64", [])
+    port_data_size = sum(len(line) + 1 for section in (ports, containers, cgroups64) for line in section)
+    ports_unavailable = "!unavailable" in ports or port_data_size > MAX_PORT_DATA_CHARS
+    open_ports = []
+    if not ports_unavailable:
+        groups = {}
+        socket_fds = set()
+        if "!socket-fds" in cgroups64:
+            groups = _cgroup_paths(cgroups64, encoded=True)
+            socket_fds = {(int(m[1]), m[2], m[3]) for line in cgroups64 if (m := _SOCKET_FD_RE.fullmatch(line))}
+        open_ports = parse_ports(
+            ports, dynamic_processes=dynamic_processes, dynamic_min=dynamic_min, is_root=uid == "0", ranges=ranges,
+            home_assistant_pids=_home_assistant_pids(containers, groups), cgroups=groups, socket_fds=socket_fds,
+        )
+    # Ältere Hilfsskripte liefern beim Ausfall und bei leerer Docker-Liste denselben leeren Abschnitt.
+    containers_unavailable = not containers or "!unavailable" in containers
     return GuardSnapshot(
         sshd=sshd, ssh_findings=ssh_findings,
         sshd_error=(sshd_error or None) if not sshd else None,
         is_root=uid == "0", failures=failures, logins=logins, fail2ban=state if state in F2B_STATES else "none",
-        jails=jails, ports=parse_ports(s.get("ports", []), dynamic_processes=dynamic_processes, dynamic_min=dynamic_min,
-                                       is_root=uid == "0", ranges=ranges),
+        jails=jails, ports=open_ports,
         files=files, ssh_log_found=bool(s.get("ssh")), dynamic_min=dynamic_min,
+        containers_unavailable=containers_unavailable,
+        ports_unavailable=ports_unavailable,
     )
 
 
@@ -556,7 +966,10 @@ _CRITICAL_FILES = ("/etc/ld.so.preload", "authorized_keys", "/etc/sudoers", "/et
 
 def guard_complete(output: str) -> bool:
     """Ob die Abfrage bis zum Ende kam; fehlt der Datei-Abschnitt, hieße jede Datei fälschlich „gelöscht“."""
-    sections = _sections(output)
+    try:
+        sections = _sections(output)
+    except GuardOutputError:
+        return False
     return "files" in sections and "end" in sections
 
 
@@ -567,7 +980,7 @@ def diff_files(accepted: dict[str, dict[str, Any]], current: dict[str, FileEntry
         if old is None:
             sev = "critical" if path == "/etc/ld.so.preload" else "warning"
             note = "neu angelegt"
-            if "authorized_keys" in path:
+            if "authorized_keys" in file_path(path):
                 note = "neue SSH-Schlüsseldatei – wer darf sich hier anmelden?"
             changes.append(Change(path=path, change="added", severity=sev, note=note))
             continue
@@ -593,8 +1006,9 @@ def diff_files(accepted: dict[str, dict[str, Any]], current: dict[str, FileEntry
         changes.append(Change(path=path, change="changed", severity=sev, note=", ".join(what) + " geändert"))
     for path in accepted:
         if path not in current:
-            changes.append(Change(path=path, change="removed", severity="warning" if any(k in path for k in _CRITICAL_FILES) else "info",
-                                  note="gelöscht"))
+            display = file_path(path)
+            severity = "warning" if any(k in display for k in _CRITICAL_FILES) else "info"
+            changes.append(Change(path=path, change="removed", severity=severity, note="gelöscht"))
     return changes
 
 

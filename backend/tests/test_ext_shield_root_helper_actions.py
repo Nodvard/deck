@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -341,6 +342,8 @@ def test_delete_behaves_like_the_old_command(tmp_path, monkeypatch):
 def _stubs(base: Path, scripts: dict[str, str]) -> Path:
     bin_dir = base / "bin"
     bin_dir.mkdir(parents=True)
+    if scripts.keys() & {"clamscan", "lynis"}:
+        (bin_dir / "grep").symlink_to(shutil.which("grep"))
     for name, body in scripts.items():
         (bin_dir / name).write_text("#!/bin/sh\n" + body)
         (bin_dir / name).chmod(0o755)
@@ -374,12 +377,12 @@ def test_ban_behaves_like_the_old_command(tmp_path, ip, unban):
 @pytest.mark.parametrize(
     ("package", "tools"),
     [
-        ("clamav", {"apt-get": 'echo "apt-get $* $DEBIAN_FRONTEND"\n'}),
-        ("clamav", {"dnf": 'echo "dnf $*"\n'}),
-        ("clamav", {"apk": 'echo "apk $*"\n'}),
-        ("lynis", {"apt-get": 'echo "apt-get $* $DEBIAN_FRONTEND"\n'}),
-        ("lynis", {"dnf": 'echo "dnf $*"\n'}),
-        ("lynis", {"apk": 'echo "apk $*"\n'}),
+        ("clamav", {"apt-get": 'echo "apt-get $* $DEBIAN_FRONTEND"\n', "clamscan": "echo 'ClamAV 1.4.3'\n"}),
+        ("clamav", {"dnf": 'echo "dnf $*"\n', "clamscan": "echo 'ClamAV 1.4.3'\n"}),
+        ("clamav", {"apk": 'echo "apk $*"\n', "clamscan": "echo 'ClamAV 1.4.3'\n"}),
+        ("lynis", {"apt-get": 'echo "apt-get $* $DEBIAN_FRONTEND"\n', "lynis": "echo 3.1.4\n"}),
+        ("lynis", {"dnf": 'echo "dnf $*"\n', "lynis": "echo 3.1.4\n"}),
+        ("lynis", {"apk": 'echo "apk $*"\n', "lynis": "echo 3.1.4\n"}),
         ("lynis", {}),
         ("signatures", {"systemctl": '[ "$1" = cat ] && exit 1\necho "systemctl $*"\n', "freshclam": "echo freshclam; exit 3\n"}),
         ("unattended", {}),
@@ -398,14 +401,203 @@ def test_install_behaves_like_the_old_command(tmp_path, package, tools):
     assert new == old
 
 
+@pytest.mark.parametrize("route", ["direct", "helper"])
+@pytest.mark.parametrize(("package", "manager", "program"), [
+    ("clamav", "apk", "clamscan"),
+    ("lynis", "apt-get", "lynis"),
+])
+def test_install_requires_a_working_program(tmp_path, route, package, manager, program):
+    av = _av()
+    tools = {manager: "exit 0\n", program: "echo kaputt; exit 1\n"}
+    bin_dir = _stubs(tmp_path, tools)
+    result = (_run_old(av.INSTALL_COMMANDS[package], env_path=str(bin_dir)) if route == "direct"
+              else _run_new(_helper(tmp_path, path=str(bin_dir)), "install", package))
+    assert result[0] == 1
+    assert "nicht aufrufbar installiert" in result[1]
+
+
+@pytest.mark.parametrize("route", ["direct", "helper"])
+@pytest.mark.parametrize(("package", "program", "version", "installed"), [
+    ("clamav", "clamscan", "", False),
+    ("clamav", "clamscan", "nur eine Warnung", False),
+    ("clamav", "clamscan", "ClamAV .", False),
+    ("clamav", "clamscan", "  ClamAV 1.4.3  ", True),
+    ("clamav", "clamscan", "ClamAV 1.4.3/27410/Wed Sep 24 08:23:12 2026", True),
+    ("lynis", "lynis", "", False),
+    ("lynis", "lynis", "  none  ", False),
+    ("lynis", "lynis", "nur eine Warnung", False),
+    ("lynis", "lynis", "  3.1.4  ", True),
+])
+def test_install_and_status_agree_on_version_output(tmp_path, route, package, program, version, installed):
+    av = _av()
+    bin_dir = _stubs(tmp_path, {"apk": "exit 0\n", program: f"printf '%s\\n' {shlex.quote(version)}\n"})
+    code, output = (_run_old(av.INSTALL_COMMANDS[package], env_path=str(bin_dir)) if route == "direct"
+                    else _run_new(_helper(tmp_path, path=str(bin_dir)), "install", package))
+    _, status_output = _run_old(av.STATUS_COMMAND, env_path=str(bin_dir))
+    status = av.parse_status(status_output)
+    assert (code, getattr(status, f"{package}_installed")) == (0 if installed else 1, installed)
+    expected_text = version.strip() if installed else "nicht aufrufbar installiert"
+    assert expected_text in output
+
+
+@pytest.mark.parametrize("route", ["direct", "helper"])
+def test_package_manager_failure_is_not_hidden(tmp_path, route):
+    av = _av()
+    bin_dir = _stubs(tmp_path, {"apk": "echo Paketfehler; exit 1\n", "clamscan": "echo darf-nicht-laufen; exit 0\n"})
+    result = (_run_old(av.INSTALL_COMMANDS["clamav"], env_path=str(bin_dir)) if route == "direct"
+              else _run_new(_helper(tmp_path, path=str(bin_dir)), "install", "clamav"))
+    assert result == (1, "Paketfehler\n")
+
+
+@pytest.mark.parametrize("route", ["direct", "helper"])
+def test_signatures_without_systemd_fail_clearly(tmp_path, route):
+    av = _av()
+    bin_dir = _stubs(tmp_path, {"freshclam": "exit 0\n"})
+    result = (_run_old(av.INSTALL_COMMANDS["signatures"], env_path=str(bin_dir)) if route == "direct"
+              else _run_new(_helper(tmp_path, path=str(bin_dir)), "install", "signatures"))
+    assert result[0] == 2
+    assert "systemd ist nicht aktiv" in result[1] and "OpenRC wird noch nicht unterstützt" in result[1]
+
+
+@pytest.mark.parametrize("route", ["direct", "helper"])
+def test_signatures_on_degraded_systemd_run_freshclam(tmp_path, route):
+    av = _av()
+    bin_dir = _stubs(tmp_path, {
+        "systemctl": '''case "$1" in
+    is-system-running) echo degraded; exit 1;;
+    cat) exit 1;;
+    show|stop|is-active) exit 0;;
+    enable) echo "systemctl $*";;
+    *) exit 99;;
+esac
+''',
+        "freshclam": "echo freshclam\n",
+    })
+    result = (_run_old(av.INSTALL_COMMANDS["signatures"], env_path=str(bin_dir)) if route == "direct"
+              else _run_new(_helper(tmp_path, path=str(bin_dir)), "install", "signatures"))
+    assert result == (0, "systemctl enable clamav-freshclam\nfreshclam\nsystemctl enable --now clamav-freshclam\n")
+
+
+@pytest.mark.parametrize(("program", "version", "field"), [
+    ("clamscan", "ClamAV 1.4.3", "clamav"), ("lynis", "3.1.4", "lynis"),
+])
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_status_uses_only_successful_version_output(tmp_path, program, version, field, exit_code):
+    av = _av()
+    bin_dir = _stubs(tmp_path, {program: f"echo '{version}'; exit {exit_code}\n"})
+    code, output = _run_old(av.STATUS_COMMAND, env_path=str(bin_dir))
+    status = av.parse_status(output)
+    assert code == 0
+    assert getattr(status, f"{field}_installed") is (exit_code == 0)
+    assert getattr(status, f"{field}_version") == (version.removeprefix("ClamAV ") if exit_code == 0 else None)
+
+
+@pytest.mark.parametrize(("service_code", "active"), [(0, True), (3, False), (1, None), (127, None)])
+def test_status_uses_openrc_even_with_systemctl_on_path(tmp_path, service_code, active):
+    av = _av()
+    bin_dir = _stubs(tmp_path, {
+        "systemctl": "exit 1\n",
+        "rc-service": f'[ "$*" = "freshclam status" ] || exit 99\nexit {service_code}\n',
+    })
+    (tmp_path / "openrc").mkdir()
+    command = av.STATUS_COMMAND.replace("/run/openrc", shlex.quote(str(tmp_path / "openrc")))
+    command = command.replace("/run/systemd/system", shlex.quote(str(tmp_path / "no-systemd")))
+    code, output = _run_old(command, env_path=str(bin_dir))
+    status = av.parse_status(output)
+    assert code == 0 and status.init_system == "openrc"
+    assert status.freshclam_active is active
+
+
+@pytest.mark.parametrize("python_exit", [0, 1], ids=["empty", "failed"])
+def test_hand_script_aborts_before_docker_if_command_generation_fails(tmp_path, python_exit):
+    bin_dir = _stubs(tmp_path, {
+        "python": f'[ "$2" = lynis ] && exit {python_exit}\necho "echo status"\n',
+        "docker": "echo 'Docker wurde aufgerufen'\n",
+    })
+    script = EXT_DIR.parents[1] / "tests" / "hand" / "shield-installation-nachstellen.sh"
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin"}
+    result = subprocess.run([SH, str(script)], env=env, capture_output=True, text=True, check=False, timeout=5)
+    assert result.returncode != 0
+    assert "lynis" in result.stderr
+    assert "Docker wurde aufgerufen" not in result.stdout
+
+
+@pytest.mark.parametrize((
+    "clamav", "lynis", "signatures", "before_clamav", "after_clamav", "after_lynis", "diagnosis", "missing_version", "expected",
+), [
+    (0, 0, 2, "none", "ClamAV 1.4.3", "3.1.4", "expected", None, 0),
+    (0, 0, 2, "none", "ClamAV 1.4.3", "3.1.4", "expected", "ClamAV", 1),
+    (0, 0, 2, "none", "ClamAV 1.4.3", "3.1.4", "expected", "Lynis", 1),
+    (0, 0, 2, "none", "ClamAV 1.4.3", "3.1.4", "", None, 1),
+    (0, 0, 2, "none", "ClamAV 1.4.3", "3.1.4", "anderer Fehler", None, 1),
+    (1, 0, 2, "none", "ClamAV 1.4.3", "3.1.4", "expected", None, 1),
+    (0, 1, 2, "none", "ClamAV 1.4.3", "3.1.4", "expected", None, 1),
+    (0, 0, 0, "none", "ClamAV 1.4.3", "3.1.4", "expected", None, 1),
+    (0, 0, 2, "ClamAV 1.4.3", "ClamAV 1.4.3", "3.1.4", "expected", None, 1),
+    (0, 0, 2, "none", "none", "3.1.4", "expected", None, 1),
+    (0, 0, 2, "none", "ClamAV 1.4.3", "none", "expected", None, 1),
+])
+def test_hand_script_checks_step_codes_and_status(
+    tmp_path, clamav, lynis, signatures, before_clamav, after_clamav, after_lynis, diagnosis, missing_version, expected,
+):
+    signature_diagnosis = _av().FRESHCLAM_NO_INIT if diagnosis == "expected" else diagnosis
+    clamav_proof = "" if missing_version == "ClamAV" else "ClamAV 1.4.3"
+    lynis_proof = "" if missing_version == "Lynis" else "3.1.4"
+    state = shlex.quote(str(tmp_path))
+    bin_dir = _stubs(tmp_path, {
+        "python": f'exec {shlex.quote(sys.executable)} "$@"\n',
+        "docker": f'''case "$1:$5" in
+    exec:*"echo @@clam;"*)
+        if [ -f {state}/"$2-installiert" ]; then
+            clamav={shlex.quote(after_clamav)}
+            lynis={shlex.quote(after_lynis)}
+        else
+            clamav={shlex.quote(before_clamav)}
+            lynis=none
+        fi
+        printf '@@clam\\n%s\\n@@init\\nnone\\n@@fresh\\n@@lynis\\n%s\\n@@end\\n' "$clamav" "$lynis"
+        ;;
+    exec:*"clamscan --version"*) printf '%s' {shlex.quote(clamav_proof)}; exit {clamav};;
+    exec:*"lynis --version"*) printf '%s' {shlex.quote(lynis_proof)}; exit {lynis};;
+    exec:*"freshclam --quiet"*) touch {state}/"$2-installiert"; printf '%s' {shlex.quote(signature_diagnosis)} >&2; exit {signatures};;
+    run:*) echo Container-Start;;
+    rm:*) echo Container-Entfernung >&2;;
+    *) exit 99;;
+esac
+''',
+    })
+    script = EXT_DIR.parents[1] / "tests" / "hand" / "shield-installation-nachstellen.sh"
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin"}
+    result = subprocess.run([SH, str(script)], env=env, capture_output=True, text=True, check=False, timeout=5)
+    assert result.stdout.count("Container-Start") == 3
+    assert result.stdout.count("@@end") == 6
+    assert result.stderr.count("Container-Entfernung") == 3
+    assert result.returncode == expected
+    if missing_version:
+        assert result.stderr.count(f"Versionsnachweis für {missing_version} fehlt.") == 3
+    if diagnosis != "expected":
+        assert result.stderr.count("Begründung für den Abbruch ohne systemd fehlt") == 3
+
+
 _FRESHCLAM_SYSTEMCTL = '''case "$1" in
+    show) exit 0;;
     cat) [ "{unit_present}" = yes ];;
     is-active)
-        read -r active enabled < "{state}/clamav-freshclam"
-        [ "$active" = active ]
+        shift
+        quiet=no
+        if [ "$1" = --quiet ]; then quiet=yes; shift; fi
+        rc=3
+        for unit do
+            active=inactive
+            read -r active enabled < "{state}/$unit" 2>/dev/null || true
+            [ "$quiet" = yes ] || printf '%s\\n' "$active"
+            [ "$active" != active ] || rc=0
+        done
+        exit "$rc"
         ;;
     is-enabled)
         read -r active enabled < "{state}/clamav-freshclam"
+        [ "$2" = --quiet ] || printf '%s\\n' "$enabled"
         [ "$enabled" = enabled ]
         ;;
     disable)
@@ -480,6 +672,7 @@ def test_install_disables_freshclam_once(tmp_path, route, package, unit_present,
         (state / unit).write_text("active enabled\n")
     bin_dir = _stubs(tmp_path, {
         "apt-get": f'[ "$1" = update ] && exit 0\nexit {command_code}\n',
+        "clamscan": "echo 'ClamAV 1.4.3'\n",
         "freshclam": f'exit {command_code}\n',
         "systemctl": _FRESHCLAM_SYSTEMCTL.format(state=state, unit_present=unit_present, start_code=0, started_state="active"),
     })
@@ -561,11 +754,139 @@ def test_signatures_keeps_timer_on_freshclam_start_failure(tmp_path, route, comm
     else:
         code, out = _run_new(_helper(tmp_path, path=str(bin_dir)), "install", "signatures")
 
-    assert code == (command_code or 1)
-    assert "Automatische Signaturupdates konnten nicht aktiviert werden" in out
+    assert code == command_code
+    assert ("Automatische Signaturupdates konnten nicht aktiviert werden" in out) is (command_code != 0)
     assert (state / "clamav-freshclam").read_text() == f"{started_state} enabled\n"
     assert (state / "clamav-freshclam-once.timer").read_text() == "active enabled\n"
     assert (state / "clamav-freshclam-once.service").read_text() == "inactive disabled\n"
+
+
+@pytest.mark.parametrize("route", ["direct", "helper"])
+@pytest.mark.parametrize("package", ["cleanup", "clamav", "signatures"])
+@pytest.mark.parametrize(("failed_command", "error"), [
+    ("reset-failed", ("Failed to reset failed state of unit clamav-freshclam-once.service: "
+                      "Unit clamav-freshclam-once.service not loaded.")),
+    ("disable", "Failed to disable unit: Unit file clamav-freshclam-once.service does not exist."),
+])
+def test_freshclam_cleanup_accepts_units_with_nothing_to_stop(tmp_path, route, package, failed_command, error):
+    av = _av()
+    state = tmp_path / "units"
+    state.mkdir()
+    (state / "clamav-freshclam").write_text("active enabled\n")
+    (state / "clamav-freshclam-once.timer").write_text("inactive disabled\n")
+    (state / "clamav-freshclam-once.service").write_text("inactive static\n")
+    systemctl = _FRESHCLAM_SYSTEMCTL.format(state=state, unit_present="yes", start_code=0, started_state="active")
+    systemctl = f'if [ "$1" = {failed_command} ]; then echo {shlex.quote(error)} >&2; exit 1; fi\n' + systemctl
+    bin_dir = _stubs(tmp_path, {
+        "apt-get": "exit 0\n", "clamscan": "echo 'ClamAV 1.4.3'\n", "freshclam": "exit 0\n",
+        "systemctl": systemctl,
+    })
+    assert _run_old(f"systemctl {failed_command} clamav-freshclam-once.service 2>&1", env_path=str(bin_dir)) == (1, error + "\n")
+    if package == "cleanup":
+        command = (av.FRESHCLAM_ONCE_CLEANUP if route == "direct" else
+                   av._helper_functions(("freshclam_once_cleanup",)) + "freshclam_once_cleanup")
+        code, output = _run_old(command, env_path=str(bin_dir))
+    elif route == "direct":
+        code, output = _run_old(av.INSTALL_COMMANDS[package], env_path=str(bin_dir))
+    else:
+        code, output = _run_new(_helper(tmp_path, path=str(bin_dir)), "install", package)
+    assert code == 0, output
+    assert av.FRESHCLAM_NOT_STARTED not in output
+    assert (state / "clamav-freshclam").read_text() == "active enabled\n"
+    assert (state / "clamav-freshclam-once.timer").read_text() == "inactive disabled\n"
+
+
+@pytest.mark.parametrize("route", ["direct", "helper"])
+@pytest.mark.parametrize("cleanup_code", [0, 1])
+def test_freshclam_cleanup_rejects_a_timer_that_remains_active(tmp_path, route, cleanup_code):
+    av = _av()
+    bin_dir = _stubs(tmp_path, {"systemctl": '''case "$1" in
+    cat|is-enabled|is-active) exit 0;;
+    disable|reset-failed) exit 1;;
+    *) exit 99;;
+esac
+'''.replace("disable|reset-failed) exit 1", f"disable|reset-failed) exit {cleanup_code}")})
+    command = (av.FRESHCLAM_ONCE_CLEANUP if route == "direct" else
+               av._helper_functions(("freshclam_once_cleanup",)) + "freshclam_once_cleanup")
+    assert _run_old(command, env_path=str(bin_dir))[0] == 1
+
+
+@pytest.mark.parametrize("route", ["direct", "helper"])
+def test_signatures_restart_the_service_even_after_cleanup_failure(tmp_path, route):
+    av = _av()
+    state = tmp_path / "units"
+    state.mkdir()
+    (state / "clamav-freshclam").write_text("active enabled\n")
+    bin_dir = _stubs(tmp_path, {
+        "freshclam": "exit 0\n",
+        "systemctl": _FRESHCLAM_SYSTEMCTL.format(state=state, unit_present="no", start_code=0, started_state="active"),
+    })
+    if route == "direct":
+        command = av.INSTALL_COMMANDS["signatures"].replace(av.FRESHCLAM_ONCE_CLEANUP, "false")
+        code, output = _run_old(command, env_path=str(bin_dir))
+    else:
+        helper = _helper(tmp_path, path=str(bin_dir))
+        text = helper.read_text()
+        text = text.replace(av._helper_functions(("freshclam_once_cleanup",)), "freshclam_once_cleanup() { return 1; }\n")
+        helper.write_text(text)
+        code, output = _run_new(helper, "install", "signatures")
+    assert code == 0, output
+    assert (state / "clamav-freshclam").read_text() == "active enabled\n"
+    assert not (state / "clamav-freshclam-once.timer").exists()
+
+
+@pytest.mark.parametrize("route", ["direct", "helper"])
+@pytest.mark.parametrize("timer", ["clamav-freshclam-once.timer", "clamav-freshclam.timer", "clamav-update.timer", "freshclam.timer"])
+@pytest.mark.parametrize("timer_active", [False, True])
+def test_signatures_require_an_active_timer_when_the_service_cannot_start(tmp_path, route, timer, timer_active):
+    av = _av()
+    state = tmp_path / "units"
+    state.mkdir()
+    (state / "clamav-freshclam").write_text("inactive enabled\n")
+    (state / timer).write_text("active enabled\n" if timer_active else "inactive enabled\n")
+    systemctl = _FRESHCLAM_SYSTEMCTL.format(state=state, unit_present="no", start_code=1, started_state="failed")
+    systemctl = 'if [ "$*" = "enable --now clamav-freshclam-once.timer" ]; then exit 1; fi\n' + systemctl
+    bin_dir = _stubs(tmp_path, {"freshclam": "exit 0\n", "systemctl": systemctl})
+    result = (_run_old(av.INSTALL_COMMANDS["signatures"], env_path=str(bin_dir)) if route == "direct" else
+              _run_new(_helper(tmp_path, path=str(bin_dir)), "install", "signatures"))
+    assert result == ((0, "") if timer_active else (1, av.FRESHCLAM_NOT_STARTED + "\n"))
+
+
+@pytest.mark.parametrize(("service", "timer", "timer_state", "init", "expected"), [
+    ("active", "clamav-freshclam-once.timer", "inactive", "systemd", True),
+    ("inactive", "clamav-freshclam-once.timer", "active", "systemd", True),
+    ("inactive", "clamav-freshclam.timer", "active", "systemd", True),
+    ("inactive", "clamav-update.timer", "active", "systemd", True),
+    ("inactive", "freshclam.timer", "active", "systemd", True),
+    ("inactive", "clamav-freshclam-once.timer", "inactive", "systemd", False),
+    ("inactive", "apt-daily.timer", "active", "systemd", False),
+    ("inactive", "clamav-freshclam-once.timer", "active", "none", None),
+])
+def test_status_checks_the_activity_of_listed_signature_timers(tmp_path, service, timer, timer_state, init, expected):
+    av = _av()
+    state = tmp_path / "units"
+    state.mkdir()
+    (state / "clamav-freshclam").write_text(f"{service} enabled\n")
+    (state / timer).write_text(f"{timer_state} enabled\n")
+    timers = ("Sat 2026-12-05 16:27:33 CET 23h left Fri 2026-12-04 16:27:33 CET 1min 2s ago "
+              f"{timer} {timer.removesuffix('.timer')}.service\n")
+    systemctl = f'if [ "$1" = list-timers ]; then printf %s {shlex.quote(timers)}; exit 0; fi\n'
+    systemctl += _FRESHCLAM_SYSTEMCTL.format(state=state, unit_present="yes", start_code=0, started_state="active")
+    bin_dir = _stubs(tmp_path, {
+        "systemctl": systemctl,
+        "clamscan": "echo 'ClamAV 1.0.7/27410/Fri Dec  4 16:27:30 2026'\n",
+    })
+    if init == "systemd":
+        (tmp_path / "systemd").mkdir()
+    command = av.STATUS_COMMAND.replace("/run/systemd/system", shlex.quote(str(tmp_path / "systemd")))
+    command = command.replace("/run/openrc", shlex.quote(str(tmp_path / "no-openrc")))
+    code, output = _run_old(command, env_path=str(bin_dir))
+    status = av.parse_status(output)
+    assert code == 0 and status.init_system == init
+    assert status.signature_version == "27410"
+    assert status.freshclam_active is expected
+    assert _run_old("systemctl is-enabled clamav-freshclam", env_path=str(bin_dir)) == (0, "enabled\n")
+    assert _run_old("systemctl list-timers --all --no-legend --no-pager", env_path=str(bin_dir)) == (0, timers)
 
 
 @pytest.mark.parametrize("route", ["direct", "helper"])
@@ -580,6 +901,7 @@ def test_clamav_install_keeps_timer_without_continuous_updates(tmp_path, route, 
     (state / "clamav-freshclam").write_text(service_state + "\n")
     bin_dir = _stubs(tmp_path, {
         "apt-get": "exit 0\n",
+        "clamscan": "echo 'ClamAV 1.4.3'\n",
         "systemctl": _FRESHCLAM_SYSTEMCTL.format(
             state=state, unit_present="yes", start_code=0, started_state="active",
         ),
@@ -612,6 +934,7 @@ def test_clamav_install_repairs_existing_freshclam_conflict(tmp_path, route, pac
 '''
     bin_dir = _stubs(tmp_path, {
         "apt-get": "exit 0\n",
+        "clamscan": "echo 'ClamAV 1.4.3'\n",
         "freshclam": freshclam,
         "systemctl": _FRESHCLAM_SYSTEMCTL.format(
             state=state, unit_present="yes", start_code=0, started_state="active",

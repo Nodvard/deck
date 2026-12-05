@@ -7,12 +7,14 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from nodvard_sdk import ActionStatus
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...core import gate as gate_service
 from ...core.action_output import OUTPUT_PERMISSION, hide_result, visible_payload
+from ...db import utcnow
 from ...ext.runtime import ExtensionRuntime, get_extension_runtime
 from ...models import Action, User
 from ...services.actor_labels import ActorLabels, load_actor_labels, raw_actor
@@ -176,10 +178,14 @@ async def list_actions(
 
 @router.get("/{action_id}", responses=error_responses(401, 403, 404, 507))
 async def get_action(action_id: str, session: SessionDep, user: CurrentUser) -> ActionOut:
+    """Zeigt abgelaufene Vorschläge sofort als solche, auch vor dem Ablaufjob."""
     action = await session.get(Action, action_id)
     if action is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unbekannte Aktion.")
-    return await action_out(session, action, user)
+    result = await action_out(session, action, user)
+    if gate_service.proposal_expired(action, utcnow()):
+        result.status = ActionStatus.EXPIRED.value
+    return result
 
 
 RUNNING_STATUSES = frozenset({"approved", "executing"})

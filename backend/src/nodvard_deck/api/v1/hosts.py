@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
+import math
 import re
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
@@ -106,6 +107,20 @@ class ManualEntryOut(BaseModel):
     address: str
 
 
+class GuestObservationOut(BaseModel):
+    source: str
+    order: int
+
+
+class HostMetadataOut(BaseModel):
+    """Öffentlicher Gastzustand ohne interne Metadaten des Anbieters."""
+
+    template: bool = False
+    lock: str | None = None
+    observed_at: float | None = None
+    observation: GuestObservationOut | None = None
+
+
 class HostOut(BaseModel):
     id: str
     name: str
@@ -126,6 +141,7 @@ class HostOut(BaseModel):
     nicht, dass die Anmeldung klappt (dafür `login_ok_at`)."""
     provider_ext_id: str | None
     provider_ref: str | None
+    metadata: HostMetadataOut = Field(default_factory=HostMetadataOut)
     manual_entry: ManualEntryOut | None = None
     created_at: datetime
     updated_at: datetime
@@ -151,7 +167,14 @@ class HostOut(BaseModel):
     def from_model(cls, host: Host) -> "HostOut":
         default = next((c for c in host.credentials if c.is_default), None)
         placement = host.host_metadata or {}
+        observed_at = placement.get("guest_state_observed_at")
         return cls(
+            metadata=HostMetadataOut(
+                template=placement.get("template") is True,
+                lock=_text_or_none(placement.get("lock")),
+                observed_at=observed_at if isinstance(observed_at, float) and math.isfinite(observed_at) else None,
+                observation=_guest_observation_or_none(placement.get("guest_state_observation")),
+            ),
             category=host_category(host.kind),
             parent_label=_text_or_none(placement.get("parent_label")),
             power_state=_text_or_none(placement.get("power_state")),
@@ -179,6 +202,15 @@ def host_category(kind: str | None) -> str:
 
 def _text_or_none(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
+
+
+def _guest_observation_or_none(value: object) -> GuestObservationOut | None:
+    if isinstance(value, dict):
+        source = _text_or_none(value.get("source"))
+        order = value.get("order")
+        if source is not None and type(order) is int and 0 < order < 2**53:
+            return GuestObservationOut(source=source, order=order)
+    return None
 
 
 def _time_or_none(value: object) -> datetime | None:

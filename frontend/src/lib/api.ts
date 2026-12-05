@@ -95,18 +95,29 @@ export async function refreshAfterUnauthorized(): Promise<boolean> {
   }
 }
 
+interface ApiRequestInit extends RequestInit {
+  isCurrentSession?: () => boolean;
+}
+
 /**
  * Die rohe Antwort (auch bei einem Fehlerstatus) mit derselben Erneuerung bei 401 wie `apiFetch`. `skipAuthRetry` und
  * der Pfad `/auth/refresh` verhindern eine Endlosschleife. Den Fehler bei Status >= 400 baut `apiErrorFromResponse`.
  */
 export async function apiFetchResponse(
   path: string,
-  init: RequestInit = {},
+  { isCurrentSession, ...init }: ApiRequestInit = {},
   skipAuthRetry = false,
 ): Promise<Response> {
+  const checkRequest = () => {
+    init.signal?.throwIfAborted();
+    if (isCurrentSession && !isCurrentSession()) throw new DOMException("Anmeldung gewechselt", "AbortError");
+  };
+  checkRequest();
   let res = await doFetch(path, init);
   if (res.status === 401 && !skipAuthRetry && path !== "/auth/refresh") {
+    checkRequest();
     if (await refreshAfterUnauthorized()) {
+      checkRequest();
       res = await doFetch(path, init);
     }
   }
@@ -116,7 +127,7 @@ export async function apiFetchResponse(
 /** `skipAuthRetry` verhindert eine Endlosschleife, wenn der stille Refresh selbst 401 liefert (abgelaufenes Cookie). */
 export async function apiFetch<T>(
   path: string,
-  init: RequestInit = {},
+  init: ApiRequestInit = {},
   skipAuthRetry = false,
 ): Promise<T> {
   const res = await apiFetchResponse(path, init, skipAuthRetry);

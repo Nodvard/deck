@@ -1067,6 +1067,9 @@
     "query:label": {
      "required": true,
      "type": "string"
+    },
+    "query:target_revision": {
+     "type": "null|string"
     }
    },
    "response_content_types": {
@@ -7582,6 +7585,9 @@
   },
   "GET /api/v1/ext/nexus-soc/defender/findings": {
    "params": {
+    "query:host": {
+     "type": "null|string"
+    },
     "query:status_filter": {
      "type": "null|string"
     }
@@ -7619,6 +7625,74 @@
       "type": "object"
      },
      "type": "array"
+    }
+   }
+  },
+  "GET /api/v1/ext/nexus-soc/defender/findings/page": {
+   "params": {
+    "query:active_only": {
+     "type": "boolean"
+    },
+    "query:cursor": {
+     "type": "null|string"
+    },
+    "query:host": {
+     "type": "null|string"
+    },
+    "query:limit": {
+     "type": "integer"
+    },
+    "query:status_filter": {
+     "type": "null|string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "400": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "fields": {
+      "items": {
+       "items": {
+        "type": "object"
+       },
+       "type": "array"
+      },
+      "next_cursor": {
+       "type": "null|string"
+      },
+      "total": {
+       "type": "integer"
+      }
+     },
+     "type": "object"
     }
    }
   },
@@ -12054,6 +12128,9 @@
   },
   "GET /api/v1/ext/shield/defender/findings": {
    "params": {
+    "query:host": {
+     "type": "null|string"
+    },
     "query:status_filter": {
      "type": "null|string"
     }
@@ -12091,6 +12168,74 @@
       "type": "object"
      },
      "type": "array"
+    }
+   }
+  },
+  "GET /api/v1/ext/shield/defender/findings/page": {
+   "params": {
+    "query:active_only": {
+     "type": "boolean"
+    },
+    "query:cursor": {
+     "type": "null|string"
+    },
+    "query:host": {
+     "type": "null|string"
+    },
+    "query:limit": {
+     "type": "integer"
+    },
+    "query:status_filter": {
+     "type": "null|string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "400": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "fields": {
+      "items": {
+       "items": {
+        "type": "object"
+       },
+       "type": "array"
+      },
+      "next_cursor": {
+       "type": "null|string"
+      },
+      "total": {
+       "type": "integer"
+      }
+     },
+     "type": "object"
     }
    }
   },
@@ -14838,6 +14983,9 @@
          "optional": {
           "type": "boolean"
          },
+         "target_revision": {
+          "type": "null|string"
+         },
          "title": {
           "type": "string"
          }
@@ -15531,6 +15679,31 @@
         },
         "type": "null|object"
        },
+       "metadata": {
+        "fields": {
+         "lock": {
+          "type": "null|string"
+         },
+         "observation": {
+          "fields": {
+           "order": {
+            "type": "integer"
+           },
+           "source": {
+            "type": "string"
+           }
+          },
+          "type": "null|object"
+         },
+         "observed_at": {
+          "type": "null|number"
+         },
+         "template": {
+          "type": "boolean"
+         }
+        },
+        "type": "object"
+       },
        "name": {
         "type": "string"
        },
@@ -15728,6 +15901,31 @@
         }
        },
        "type": "null|object"
+      },
+      "metadata": {
+       "fields": {
+        "lock": {
+         "type": "null|string"
+        },
+        "observation": {
+         "fields": {
+          "order": {
+           "type": "integer"
+          },
+          "source": {
+           "type": "string"
+          }
+         },
+         "type": "null|object"
+        },
+        "observed_at": {
+         "type": "null|number"
+        },
+        "template": {
+         "type": "boolean"
+        }
+       },
+       "type": "object"
       },
       "name": {
        "type": "string"
@@ -16739,6 +16937,9 @@
        "job_id": {
         "type": "null|string"
        },
+       "output_hidden": {
+        "type": "boolean"
+       },
        "started_at": {
         "type": "string"
        },
@@ -17270,6 +17471,9 @@
       "services": {
        "items": {
         "fields": {
+         "catalog_key": {
+          "type": "null|string"
+         },
          "host": {
           "type": "null|string"
          },
@@ -17533,6 +17737,9 @@
       },
       "job_id": {
        "type": "null|string"
+      },
+      "output_hidden": {
+       "type": "boolean"
       },
       "started_at": {
        "type": "string"
@@ -20050,6 +20257,31 @@
        },
        "type": "null|object"
       },
+      "metadata": {
+       "fields": {
+        "lock": {
+         "type": "null|string"
+        },
+        "observation": {
+         "fields": {
+          "order": {
+           "type": "integer"
+          },
+          "source": {
+           "type": "string"
+          }
+         },
+         "type": "null|object"
+        },
+        "observed_at": {
+         "type": "null|number"
+        },
+        "template": {
+         "type": "boolean"
+        }
+       },
+       "type": "object"
+      },
       "name": {
        "type": "string"
       },
@@ -21650,6 +21882,9 @@
     "schema": {
      "additional_properties": false,
      "fields": {
+      "previous_session_id": {
+       "type": "null|string"
+      },
       "refresh_token": {
        "type": "null|string"
       }
@@ -26062,6 +26297,22 @@
    }
   },
   "POST /api/v1/ext/nexus-soc/defender/events/acknowledge-all": {
+   "body": {
+    "content_type": "application/json",
+    "required": false,
+    "schema": {
+     "additional_properties": false,
+     "fields": {
+      "event_ids": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      }
+     },
+     "type": "null|object"
+    }
+   },
    "params": {
     "query:host": {
      "type": "null|string"
@@ -26161,6 +26412,65 @@
        "type": "string"
       },
       "host_id": {
+       "required": true,
+       "type": "string"
+      }
+     },
+     "type": "object"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "409": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
+  "POST /api/v1/ext/nexus-soc/defender/findings/pentest-folders": {
+   "body": {
+    "content_type": "application/json",
+    "required": true,
+    "schema": {
+     "additional_properties": false,
+     "fields": {
+      "enabled": {
+       "required": true,
+       "type": "boolean"
+      },
+      "host_id": {
+       "required": true,
+       "type": "string"
+      },
+      "os_id": {
        "required": true,
        "type": "string"
       }
@@ -27012,6 +27322,73 @@
      "additional_properties": false,
      "fields": {
       "enable": {
+       "required": true,
+       "type": "boolean"
+      }
+     },
+     "type": "object"
+    }
+   },
+   "params": {
+    "path:host_id": {
+     "required": true,
+     "type": "string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "400": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "409": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
+  "POST /api/v1/ext/nexus-soc/defender/realtime/{host_id}/reset-binding": {
+   "body": {
+    "content_type": "application/json",
+    "required": true,
+    "schema": {
+     "additional_properties": false,
+     "fields": {
+      "changed_at": {
+       "required": true,
+       "type": "null|string"
+      },
+      "confirm_stopped": {
        "required": true,
        "type": "boolean"
       }
@@ -30335,6 +30712,22 @@
    }
   },
   "POST /api/v1/ext/shield/defender/events/acknowledge-all": {
+   "body": {
+    "content_type": "application/json",
+    "required": false,
+    "schema": {
+     "additional_properties": false,
+     "fields": {
+      "event_ids": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      }
+     },
+     "type": "null|object"
+    }
+   },
    "params": {
     "query:host": {
      "type": "null|string"
@@ -30434,6 +30827,65 @@
        "type": "string"
       },
       "host_id": {
+       "required": true,
+       "type": "string"
+      }
+     },
+     "type": "object"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "409": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
+  "POST /api/v1/ext/shield/defender/findings/pentest-folders": {
+   "body": {
+    "content_type": "application/json",
+    "required": true,
+    "schema": {
+     "additional_properties": false,
+     "fields": {
+      "enabled": {
+       "required": true,
+       "type": "boolean"
+      },
+      "host_id": {
+       "required": true,
+       "type": "string"
+      },
+      "os_id": {
        "required": true,
        "type": "string"
       }
@@ -31285,6 +31737,73 @@
      "additional_properties": false,
      "fields": {
       "enable": {
+       "required": true,
+       "type": "boolean"
+      }
+     },
+     "type": "object"
+    }
+   },
+   "params": {
+    "path:host_id": {
+     "required": true,
+     "type": "string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "400": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "409": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
+  "POST /api/v1/ext/shield/defender/realtime/{host_id}/reset-binding": {
+   "body": {
+    "content_type": "application/json",
+    "required": true,
+    "schema": {
+     "additional_properties": false,
+     "fields": {
+      "changed_at": {
+       "required": true,
+       "type": "null|string"
+      },
+      "confirm_stopped": {
        "required": true,
        "type": "boolean"
       }
@@ -32992,6 +33511,31 @@
        },
        "type": "null|object"
       },
+      "metadata": {
+       "fields": {
+        "lock": {
+         "type": "null|string"
+        },
+        "observation": {
+         "fields": {
+          "order": {
+           "type": "integer"
+          },
+          "source": {
+           "type": "string"
+          }
+         },
+         "type": "null|object"
+        },
+        "observed_at": {
+         "type": "null|number"
+        },
+        "template": {
+         "type": "boolean"
+        }
+       },
+       "type": "object"
+      },
       "name": {
        "type": "string"
       },
@@ -34149,6 +34693,9 @@
       },
       "job_id": {
        "type": "null|string"
+      },
+      "output_hidden": {
+       "type": "boolean"
       },
       "started_at": {
        "type": "string"
@@ -37860,6 +38407,9 @@
        "required": true,
        "type": "string"
       },
+      "target_revision": {
+       "type": "null|string"
+      },
       "totp_code": {
        "type": "string"
       },
@@ -38014,6 +38564,9 @@
          "optional": {
           "type": "boolean"
          },
+         "target_revision": {
+          "type": "null|string"
+         },
          "title": {
           "type": "string"
          }
@@ -38132,6 +38685,9 @@
          },
          "optional": {
           "type": "boolean"
+         },
+         "target_revision": {
+          "type": "null|string"
          },
          "title": {
           "type": "string"

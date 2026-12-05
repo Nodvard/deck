@@ -320,6 +320,7 @@ async def test_setup_registers_permissions_and_replaces_schedule(checks, monkeyp
     ctx.notify.send = AsyncMock()
     extension = shield.Extension()
     await extension.setup(ctx)
+    monkeypatch.setattr(extension._defender, "sync_excluded_findings", AsyncMock())
     jobs = {call.args[0].id: call.args[0] for call in ctx.scheduler.register_job.call_args_list}
     assert jobs["server-checks"].enabled is True
     assert jobs["server-checks"].schedule == "30 6 * * *"
@@ -331,6 +332,7 @@ async def test_setup_registers_permissions_and_replaces_schedule(checks, monkeyp
     ctx.settings.get.return_value = {"checks_cron": "0 4 * * *", "checks_enabled": False}
     ctx.scheduler.register_job.reset_mock()
     await extension.on_settings_changed(ctx, {})
+    extension._defender.sync_excluded_findings.assert_awaited_once_with()
     jobs = {call.args[0].id: call.args[0] for call in ctx.scheduler.register_job.call_args_list}
     assert jobs["server-checks"].enabled is False
     ctx.settings.get.return_value = {"checks_cron": "broken"}

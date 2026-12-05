@@ -19,7 +19,6 @@ from datetime import UTC, datetime, timedelta
 import pyotp
 from sqlalchemy import (
     Integer,
-    Select,
     bindparam,
     delete,
     func,
@@ -32,6 +31,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 from sqlalchemy.orm.attributes import set_committed_value
+from sqlalchemy.sql.selectable import CTE
 
 from .. import edition
 from ..config import Settings
@@ -262,7 +262,8 @@ async def _record_failure(
         ),
         login_limit.SCOPE_PASSWORD: (
             f"{login_limit.MAX_PASSWORD_FAILURES_PER_NAME} Fehlversuche für diesen Benutzernamen "
-            f"in {minutes} Minuten über alle Adressen aus fremden Netzen"
+            f"in {minutes} Minuten über alle Adressen aus fremden Netzen, oder "
+            f"{login_limit.MAX_PASSWORD_FAILURES_KNOWN_NETS} davon aus bekannten Netzen"
         ),
         login_limit.SCOPE_SETUP: (
             f"{login_limit.MAX_SETUP_FAILURES} falsche Einrichtungscodes "
@@ -956,7 +957,7 @@ async def verify_mfa(
         ip=payload.get("ip"),
         user_agent=payload.get("user_agent"),
     )
-    login_limit.succeeded(attempt)
+    login_limit.succeeded(attempt, password_bucket=login_limit.ip_bucket(payload.get("ip")))
     if via_recovery:
         await report_recovery_use(session, user, ip=payload.get("ip"), user_agent=payload.get("user_agent"))
     return tokens
@@ -984,9 +985,12 @@ async def _report_password_guessing(user_id: str) -> None:
                     f"Für „{user.username}“ gab es in 24 Stunden {login_limit.NAME_FREE_FAILURES} falsche Anmeldungen "
                     "aus fremden Netzen. Jeder weitere Versuch aus einem dieser Netze wartet jetzt länger, bis zu "
                     f"{login_limit.NAME_MAX_WAIT_SECONDS // 60} Minuten. Nach "
+                    f"{login_limit.MAX_PASSWORD_FAILURES_KNOWN_NETS} Fehlversuchen aus bekannten Netzen in "
+                    f"{login_limit.WINDOW_SECONDS // 60} Minuten werden diese Netze vorübergehend gesperrt. "
+                    "Für Netze ohne kürzliche oder wiederholte Fehlversuche bleiben Plätze frei. Nach "
                     f"{login_limit.MAX_PASSWORD_FAILURES_PER_NAME} falschen Passwörtern in "
-                    f"{login_limit.WINDOW_SECONDS // 60} Minuten werden Anmeldeversuche aus fremden Netzen "
-                    "vorübergehend gesperrt, auch mit dem richtigen Passwort. Aus deinem Heimnetz oder über VPN "
+                    f"{login_limit.WINDOW_SECONDS // 60} Minuten greift die Sperre für alle fremden Netze, "
+                    "auch mit dem richtigen Passwort. Aus deinem Heimnetz oder über VPN "
                     f"kommst du weiter hinein. {advice}"
                 ),
                 severity="warning",
@@ -1300,8 +1304,8 @@ class ChainEnd:
     """Die Kette hat mehr Erneuerungen als erlaubt; `id` ist dann nicht ihr Ende."""
 
 
-def _chain_end_query() -> Select:
-    """Die rekursive Abfrage für `session_chain_end`; Kennungen und Grenze kommen als Parameter."""
+def _session_chain() -> CTE:
+    """Die Erneuerungen ab einer Kennung, höchstens bis einen Schritt hinter der Grenze."""
     user_id = bindparam("user_id")
     chain = (
         select(
@@ -1316,7 +1320,7 @@ def _chain_end_query() -> Select:
     )
     step = aliased(RefreshToken)
     # Ein Schritt über die Grenze hinaus zeigt, ob die Kette dort weitergeht.
-    chain = chain.union_all(
+    return chain.union_all(
         select(step.id, step.revoked_at, step.replaced_by_id, step.expires_at, chain.c.hops + 1)
         .select_from(chain)
         .join(step, step.id == chain.c.replaced_by_id)
@@ -1326,12 +1330,23 @@ def _chain_end_query() -> Select:
             chain.c.hops <= bindparam("max_hops", type_=Integer),
         )
     )
-    end = select(chain.c.id, chain.c.revoked_at, chain.c.expires_at, chain.c.hops)
-    return end.order_by(chain.c.hops.desc()).limit(1)
 
 
+_CHAIN = _session_chain()
 # Einmal gebaut: Die Prüfung offener Anmeldungen fragt bei jeder angemeldeten Anfrage danach.
-_CHAIN_END = _chain_end_query()
+_CHAIN_END = (
+    select(_CHAIN.c.id, _CHAIN.c.revoked_at, _CHAIN.c.expires_at, _CHAIN.c.hops)
+    .order_by(_CHAIN.c.hops.desc()).limit(1)
+)
+_CHAIN_MEMBER = select(_CHAIN.c.id).where(
+    _CHAIN.c.id == bindparam("issued_id"), _CHAIN.c.hops <= bindparam("max_hops", type_=Integer),
+).limit(1)
+
+
+async def session_chain_contains(session: AsyncSession, user_id: str, previous_id: str, issued_id: str | None) -> bool:
+    """Die ausgegebene Anmeldung kann inzwischen bereits einen weiteren Nachfolger haben."""
+    params = {"user_id": user_id, "token_id": previous_id, "issued_id": issued_id, "max_hops": SESSION_CHAIN_MAX_HOPS}
+    return (await session.execute(_CHAIN_MEMBER, params)).scalar_one_or_none() is not None
 
 
 async def session_chain_end(

@@ -406,4 +406,5 @@ def build_router(service: WeeklyReports) -> APIRouter:
 async def register_job(ctx: ExtensionContext, service: WeeklyReports) -> None:
     settings = await ctx.settings.get()
     await _register_job(ctx, _JobSpec("weekly-report", "Shield: Wochenbericht", settings.get("weekly_report_cron") or DEFAULT_CRON,
-                                    settings.get("weekly_report_enabled", True), service.run, fallback=DEFAULT_CRON))
+                                    settings.get("weekly_report_enabled", True), service.run, fallback=DEFAULT_CRON,
+                                    manual_permission="soc.manage"))

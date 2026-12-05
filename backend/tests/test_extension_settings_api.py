@@ -58,7 +58,10 @@ async def test_settings_roundtrip_keeps_internal_keys(client, db_session, demo_e
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["values"] == {"internal": [1], "connections": values["connections"], "interval_s": 30}
-    assert body["secrets"] == [{"label": "demo-token:pve2", "title": "API-Token", "description": None, "item": "pve2", "is_set": False, "optional": False}]
+    assert body["secrets"] == [{
+        "label": "demo-token:pve2", "title": "API-Token", "description": None, "item": "pve2",
+        "is_set": False, "optional": False, "target_revision": None,
+    }]
 
 
 @pytest.mark.asyncio
@@ -289,6 +292,7 @@ BOUND_SCHEMA = {
     "required": ["server_url"],
     "properties": {
         "server_url": {"type": "string", "default": "https://standard.example", "pattern": "^https?://\\S+$"},
+        "tls_insecure_skip_verify": {"type": "boolean", "default": False},
         "topic": {"type": "string"},
         "pihole": {"type": "object", "properties": {"url": {"type": "string"}}},
         "connections": {
@@ -323,6 +327,87 @@ async def _set_secrets(client, headers, *labels):
 async def _secret_state(client, headers) -> dict[str, bool]:
     body = (await client.get("/api/v1/extensions/bound/settings", headers=headers)).json()
     return {s["label"]: s["is_set"] for s in body["secrets"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [
+    pytest.param({"server_url": "https://new.example"}, id="address"),
+    pytest.param({"tls_insecure_skip_verify": True}, id="tls"),
+])
+async def test_secret_save_requires_the_target_seen_in_settings(client, db_session, bound_extension, change):
+    db_session.add(ExtensionRecord(id="bound", version="1.0.0", api_version="1", source="bundled", state="disabled"))
+    await db_session.commit()
+    headers = await _owner(client)
+    base = "/api/v1/extensions/bound"
+
+    def revision(response):
+        assert response.status_code == 200
+        return next(slot.get("target_revision") for slot in response.json()["secrets"] if slot["label"] == "bound-token")
+
+    old = revision(await client.get(f"{base}/settings", headers=headers))
+    changed = await client.put(
+        f"{base}/settings", headers=headers, json={"values": change},
+    )
+    new = revision(changed)
+    payload = {"label": "bound-token", "value": "fixture-value"}
+    if old is not None:
+        payload["target_revision"] = old
+    refused = await client.put(f"{base}/secrets", headers=headers, json=payload)
+    assert refused.status_code == 409
+    assert "neu laden" in refused.json()["detail"]
+    assert not (await _secret_state(client, headers))["bound-token"]
+    assert old is not None and new is not None and new != old
+
+    saved = await client.put(f"{base}/secrets", headers=headers, json={**payload, "target_revision": new})
+    assert saved.status_code == 204
+    assert (await _secret_state(client, headers))["bound-token"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("change", "stale"), [
+    pytest.param({"tls_insecure_skip_verify": False}, True, id="tls"),
+    pytest.param({"server_url": "https://new.example"}, True, id="address"),
+    pytest.param({"topic": "neu"}, False, id="unchanged-target"),
+])
+async def test_secret_delete_uses_the_target_seen_in_settings(client, db_session, bound_extension, change, stale):
+    db_session.add(ExtensionRecord(
+        id="bound", version="1", api_version="1", state="disabled", settings={"tls_insecure_skip_verify": True},
+    ))
+    await db_session.commit()
+    headers = await _owner(client)
+    base = "/api/v1/extensions/bound"
+    confirm = {"current_password": "correct-horse-battery"}
+    label = "bound-token"
+    await _set_secrets(client, headers, label)
+
+    def revision(response):
+        assert response.status_code == 200
+        return next(slot["target_revision"] for slot in response.json()["secrets"] if slot["label"] == label)
+
+    old = revision(await client.get(f"{base}/settings", headers=headers))
+    changed = await client.put(f"{base}/settings", headers=headers, json={"values": change, **confirm})
+    new = revision(changed)
+    assert old is not None and new is not None
+    assert (old != new) is stale
+    if "server_url" in change:
+        assert changed.json()["secrets_cleared"] == [label]
+        await _set_secrets(client, headers, label)
+    assert (await _secret_state(client, headers))[label]
+
+    async def remove(target_revision):
+        return await client.request(
+            "DELETE", f"{base}/secrets", params={"label": label, "target_revision": target_revision},
+            headers=headers, json=confirm,
+        )
+
+    removed = await remove(old)
+    assert removed.status_code == (409 if stale else 204), removed.text
+    assert (await _secret_state(client, headers))[label] is stale
+    if stale:
+        assert "neu laden" in removed.json()["detail"]
+        assert (await remove(new)).status_code == 204
+        assert not (await _secret_state(client, headers))[label]
+    assert (await remove(new)).status_code == 204
 
 
 @pytest.mark.asyncio

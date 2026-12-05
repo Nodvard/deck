@@ -23,13 +23,14 @@ def shield(monkeypatch):
             del sys.modules[name]
 
 
-async def test_setup_registers_read_routes_and_replaces_the_report_schedule(shield):
+async def test_setup_registers_read_routes_and_replaces_the_report_schedule(shield, monkeypatch):
     ctx = MagicMock()
     ctx.settings.get = AsyncMock(return_value={})
     ctx.scheduler.validate_schedule.side_effect = cron_trigger
     ctx.scheduler.register_job = AsyncMock()
     extension = shield.Extension()
     await extension.setup(ctx)
+    monkeypatch.setattr(extension._defender, "sync_excluded_findings", AsyncMock())
 
     jobs = {call.args[0].id: call.args[0] for call in ctx.scheduler.register_job.call_args_list}
     assert jobs["weekly-report"].enabled is True
@@ -44,6 +45,7 @@ async def test_setup_registers_read_routes_and_replaces_the_report_schedule(shie
     ctx.settings.get.return_value = {"weekly_report_cron": "15 9 * * 5", "weekly_report_enabled": False}
     ctx.scheduler.register_job.reset_mock()
     await extension.on_settings_changed(ctx, ctx.settings.get.return_value)
+    extension._defender.sync_excluded_findings.assert_awaited_once_with()
     jobs = {call.args[0].id: call.args[0] for call in ctx.scheduler.register_job.call_args_list}
     assert jobs["weekly-report"].enabled is False
 

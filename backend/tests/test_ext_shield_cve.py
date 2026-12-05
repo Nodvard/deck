@@ -7,6 +7,7 @@ import bz2
 import contextlib
 import io
 import json
+import lzma
 import os
 import shutil
 import subprocess
@@ -14,7 +15,7 @@ import sys
 import tarfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from defusedxml.common import DefusedXmlException
@@ -248,6 +249,503 @@ def test_ubuntu_bulk_json_release_source_version_and_fixed_boundary(cve):
     assert cve.match_ubuntu_osv(inventory(cve, "ubuntu", "24.04", "noble", "1.0-2ubuntu1"), body) == []
 
 
+def test_ubuntu_matches_explicit_source_versions_outside_ranges(cve):
+    record = osv(events=[{"introduced": "2.0-1"}, {"fixed": "2.0-2"}])
+    record["affected"][0]["versions"] = ["1.0-1"]
+    body = archive(record)
+    inv = cve.Inventory("ubuntu", "24.04", "noble", (
+        cve.Package("libexample", "1.0-1+b1", "example", "1.0-1", "amd64"),
+    ))
+    assert cve.match_ubuntu_osv(inv, body) == [{
+        "package": "libexample", "installed_version": "1.0-1+b1", "cve": "CVE-2026-1001",
+        "severity": "critical", "fixed_version": None,
+    }]
+    assert cve.match_ubuntu_osv(inventory(cve, "ubuntu", "24.04", "noble", "1.0-2"), body) == []
+
+
+@pytest.mark.parametrize("size", [16 * 1024 * 1024 - 1, 16 * 1024 * 1024 + 1])
+def test_ubuntu_members_around_old_limit(cve, size):
+    raw = json.dumps(osv()).encode()
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w:xz", preset=0) as stream:
+        member = tarfile.TarInfo("osv/cve/2026/example.json")
+        member.size = size
+        stream.addfile(member, io.BytesIO(raw + b" " * (size - len(raw))))
+    rows = cve.match_ubuntu_osv(inventory(cve, "ubuntu", "24.04", "noble"), out.getvalue())
+    assert [row["cve"] for row in rows] == ["CVE-2026-1001"]
+
+
+@pytest.mark.parametrize("damage", ["truncated", "checksum", "tar", "json"])
+async def test_ubuntu_damaged_archive_reports_reason_and_retry(cve, tmp_path, damage):
+    body = archive(osv())
+    if damage == "truncated":
+        body = body[:-12]
+    elif damage == "checksum":
+        damaged = bytearray(body)
+        damaged[-24] ^= 1
+        body = bytes(damaged)
+    elif damage == "tar":
+        raw = lzma.decompress(body)
+        end = 512 + ((len(json.dumps(osv()).encode()) + 511) // 512) * 512
+        body = lzma.compress(raw[:end])
+    else:
+        body = lzma.compress(lzma.decompress(body).replace(b'"affected"', b'!affected!', 1))
+    ctx = ubuntu_context(tmp_path, body)
+    result = await cve.check_host(ctx, "host-1")
+    assert result["status"] == "error"
+    assert "beschädigt oder unvollständig" in result["error"]
+    assert "erneut" in result["error"]
+    assert result["findings"] == []
+    assert cve._UBUNTU_INDEX is None
+    ctx.http.get.assert_not_awaited()
+    assert not list((tmp_path / "cve-cache").iterdir())
+
+
+@pytest.mark.parametrize("size", [65_700_000, 128 * 1024 * 1024 - 4, 128 * 1024 * 1024 + 4])
+async def test_ubuntu_streams_large_downloads_to_disk(cve, tmp_path, size, monkeypatch):
+    body = archive(osv())
+    ctx = ubuntu_context(tmp_path, body)
+
+    async def chunks(chunk_size):
+        assert chunk_size == 64 * 1024
+        yield body
+        left = size - len(body)
+        while left:
+            count = min(left, chunk_size)
+            yield b"\0" * count
+            left -= count
+
+    def no_read_bytes(*args):
+        pytest.fail("Das Archiv muss stückweise gelesen werden.")
+
+    ctx.http.response.aiter_bytes = chunks
+    monkeypatch.setattr(Path, "read_bytes", no_read_bytes)
+    result = await cve.check_host(ctx, "host-1")
+    assert result["status"] == "ok"
+    assert [row["cve"] for row in result["findings"]] == ["CVE-2026-1001"]
+    path = next((tmp_path / "cve-cache").iterdir())
+    assert path.stat().st_size == size
+    assert ctx.http.response.closed
+    ctx.http.get.assert_not_awaited()
+    ctx.http.stream.assert_called_once_with("GET", cve.UBUNTU_OSV_URL, timeout=60.0, follow_redirects=False)
+    assert (await cve.check_host(ctx, "host-1"))["status"] == "ok"
+    assert ctx.http.stream.call_count == 1
+
+
+@pytest.mark.parametrize("kind", [tarfile.REGTYPE, tarfile.XHDTYPE, tarfile.GNUTYPE_LONGNAME])
+def test_ubuntu_rejects_huge_members_before_reading(cve, kind):
+    member = tarfile.TarInfo("huge.json")
+    member.size = 32 * 1024 * 1024 * 1024
+    member.type = kind
+    body = lzma.compress(member.tobuf(format=tarfile.GNU_FORMAT) + b"\0" * 1024)
+    with pytest.raises(cve.SourceError, match="64 MiB.*Deck aktualisieren"):
+        cve.match_ubuntu_osv(inventory(cve, "ubuntu", "24.04", "noble"), body)
+    assert cve._UBUNTU_INDEX is None
+
+
+def test_ubuntu_counts_tar_padding_towards_expanded_limit(cve, monkeypatch):
+    body = archive(osv())
+    raw = lzma.decompress(body)
+    monkeypatch.setattr(cve, "MAX_UBUNTU_TAR", len(raw) - 1)
+    with pytest.raises(cve.SourceError, match="16 GiB.*Deck aktualisieren"):
+        cve.match_ubuntu_osv(inventory(cve, "ubuntu", "24.04", "noble"), body)
+    assert cve._UBUNTU_INDEX is None
+
+
+@pytest.mark.parametrize("size", [4 * 1024**3 - 1, 4 * 1024**3 + 1])
+def test_ubuntu_archives_around_old_expanded_limit(cve, tmp_path, size):
+    class Zeros:
+        def read(self, size):
+            return b"\0" * size
+
+    path = tmp_path / "large.tar.xz"
+    raw = json.dumps(osv()).encode()
+    left = size - len(raw)
+    index = 0
+    with lzma.open(path, "wb", preset=0) as compressed, tarfile.open(fileobj=compressed, mode="w|") as stream:
+        while left:
+            member = tarfile.TarInfo(f"padding/{index}.txt")
+            member.size = min(left, 16 * 1024 * 1024)
+            stream.addfile(member, Zeros())
+            left -= member.size
+            index += 1
+        member = tarfile.TarInfo("osv/cve/2026/example.json")
+        member.size = len(raw)
+        stream.addfile(member, io.BytesIO(raw))
+    rows = cve.match_ubuntu_osv(inventory(cve, "ubuntu", "24.04", "noble"), path.read_bytes())
+    assert [row["cve"] for row in rows] == ["CVE-2026-1001"]
+
+
+def test_ubuntu_bounds_the_release_index(cve, monkeypatch):
+    monkeypatch.setattr(cve, "MAX_UBUNTU_INDEX", 100)
+    with pytest.raises(cve.SourceError, match="Speichergrenze.*Deck aktualisieren"):
+        cve.match_ubuntu_osv(inventory(cve, "ubuntu", "24.04", "noble"), archive(osv()))
+    assert cve._UBUNTU_INDEX is None
+
+
+def test_ubuntu_counts_explicit_versions_towards_the_index_limit(cve, monkeypatch):
+    inv = inventory(cve, "ubuntu", "24.04", "noble")
+    record = osv()
+    monkeypatch.setattr(cve, "MAX_UBUNTU_INDEX", 2048)
+    assert cve.match_ubuntu_osv(inv, archive(record))
+    record["affected"][0]["versions"] = [f"1.0-{revision}" for revision in range(100)]
+    with pytest.raises(cve.SourceError, match="Speichergrenze"):
+        cve.match_ubuntu_osv(inv, archive(record))
+
+
+def test_ubuntu_limits_json_values_before_building_the_index(cve, monkeypatch):
+    record = osv()
+    monkeypatch.setattr(cve, "MAX_UBUNTU_JSON_VALUES", 40, raising=False)
+    inv = inventory(cve, "ubuntu", "24.04", "noble")
+    assert cve.match_ubuntu_osv(inv, archive(record))
+    record["references"] = [{"type": "WEB", "url": "https://example.org"} for _ in range(10)]
+    with pytest.raises(cve.SourceError, match="zu viele JSON-Werte"):
+        cve.match_ubuntu_osv(inv, archive(record))
+    assert cve._UBUNTU_INDEX is None
+
+
+def test_ubuntu_index_excludes_unused_package_and_range_fields(cve, monkeypatch):
+    record = osv()
+    affected = record["affected"][0]
+    affected["package"]["purl"] = "pkg:deb/ubuntu/example?" + "x" * 2048
+    affected["ranges"][0]["database_specific"] = {"note": "x" * 2048}
+    monkeypatch.setattr(cve, "MAX_UBUNTU_INDEX", 2048)
+    rows = cve.match_ubuntu_osv(inventory(cve, "ubuntu", "24.04", "noble"), archive(record))
+    assert [row["cve"] for row in rows] == ["CVE-2026-1001"]
+
+
+def test_ubuntu_reads_json_strings_and_literals_across_chunks(cve):
+    record = {"padding": "x" * (64 * 1024 - len('{"padding": "') - 1) + '"\n', **osv()}
+    prefix_size = len(json.dumps(record).removesuffix("}")) + len(', "number": ')
+    extra = 128 * 1024 - prefix_size - 2
+    record["padding"] += "x" * extra
+    record["number"] = 1.25e-10
+    rows = cve.match_ubuntu_osv(inventory(cve, "ubuntu", "24.04", "noble"), archive(record))
+    assert [row["cve"] for row in rows] == ["CVE-2026-1001"]
+
+
+def test_ubuntu_limits_json_text_in_a_member(cve, monkeypatch):
+    record = osv()
+    record["details"] = "Hinweis " * 128
+    monkeypatch.setattr(cve, "MAX_UBUNTU_JSON_CHARS", 512)
+    with pytest.raises(cve.SourceError, match="zu viel JSON-Text"):
+        cve.match_ubuntu_osv(inventory(cve, "ubuntu", "24.04", "noble"), archive(record))
+    assert cve._UBUNTU_INDEX is None
+
+
+def test_ubuntu_bounds_decompression_time(cve, monkeypatch):
+    monkeypatch.setattr(cve, "UBUNTU_PARSE_SECONDS", -1)
+    with pytest.raises(cve.SourceError, match="fünf Minuten.*Auslastung.*erneut"):
+        cve.match_ubuntu_osv(inventory(cve, "ubuntu", "24.04", "noble"), archive(osv()))
+    assert cve._UBUNTU_INDEX is None
+
+
+def test_ubuntu_bounds_the_xz_dictionary(cve, monkeypatch):
+    def oversized_dictionary(*args, **kwargs):
+        assert kwargs["memlimit"] == 128 * 1024 * 1024
+        raise lzma.LZMAError("Memory usage limit exceeded")
+
+    body = archive(osv())
+    monkeypatch.setattr(cve.lzma, "LZMADecompressor", oversized_dictionary)
+    with pytest.raises(cve.SourceError, match="Komprimierung.*Arbeitsspeicher.*Deck aktualisieren"):
+        cve.match_ubuntu_osv(inventory(cve, "ubuntu", "24.04", "noble"), body)
+
+
+async def test_ubuntu_download_limit_stops_unknown_length_response(cve, tmp_path, monkeypatch):
+    ctx = ubuntu_context(tmp_path, b"a" * 1024)
+    monkeypatch.setattr(cve, "MAX_UBUNTU_DOWNLOAD", 100)
+    with pytest.raises(cve.SourceError, match="Download.*256 MiB.*Deck aktualisieren"):
+        await cve.ubuntu_source(ctx)
+    assert ctx.http.response.closed
+    assert not list((tmp_path / "cve-cache").iterdir())
+
+
+@pytest.mark.parametrize("error", [ConnectionError("private detail"), TimeoutError()])
+async def test_ubuntu_interrupted_download_is_removed(cve, tmp_path, error):
+    ctx = ubuntu_context(tmp_path, archive(osv()))
+
+    async def interrupted(size):
+        yield b"partial"
+        raise error
+
+    ctx.http.response.aiter_bytes = interrupted
+    result = await cve.check_host(ctx, "host-1")
+    assert result["status"] == "error"
+    assert "Internetverbindung" in result["error"] and "erneut" in result["error"]
+    assert "private detail" not in result["error"]
+    assert ctx.http.response.closed
+    assert not list((tmp_path / "cve-cache").iterdir())
+
+
+@pytest.mark.parametrize("status", [200, 302, 503])
+async def test_ubuntu_empty_or_failed_response_has_a_next_step(cve, tmp_path, status):
+    ctx = ubuntu_context(tmp_path, b"")
+    ctx.http.response.status_code = status
+    result = await cve.check_host(ctx, "host-1")
+    assert result["status"] == "error"
+    assert ("leer" if status == 200 else f"HTTP {status}") in result["error"]
+    assert "erneut" in result["error"]
+    assert not list((tmp_path / "cve-cache").iterdir())
+
+
+async def test_ubuntu_storage_failure_has_a_next_step(cve, tmp_path, monkeypatch):
+    ctx = ubuntu_context(tmp_path, archive(osv()))
+
+    def denied(*args, **kwargs):
+        raise PermissionError
+
+    monkeypatch.setattr(Path, "mkdir", denied)
+    with pytest.raises(cve.SourceError, match="Speicherplatz und Schreibrechte"):
+        await cve.ubuntu_source(ctx)
+
+
+async def test_ubuntu_retry_downloads_after_corrupt_cache(cve, tmp_path):
+    ctx = ubuntu_context(tmp_path, b"broken")
+    await cve.ubuntu_source(ctx)
+    ctx = ubuntu_context(tmp_path, archive(osv()))
+    assert (await cve.check_host(ctx, "host-1"))["status"] == "error"
+    ctx.http.stream.assert_not_called()
+    assert (await cve.check_host(ctx, "host-1"))["status"] == "ok"
+    assert ctx.http.stream.call_count == 1
+
+
+@pytest.mark.parametrize("events", [
+    [{"introduced": "0"}, {"unknown": "1.0-2"}],
+    [{"introduced": "0"}, {"fixed": "1.0-2"}, {"introduced": "1.2:3.0"}],
+])
+async def test_ubuntu_retry_downloads_after_invalid_version_boundary(cve, tmp_path, events):
+    invalid = ubuntu_context(tmp_path, archive(osv(events=events)))
+    path = await cve.ubuntu_source(invalid)
+    ctx = ubuntu_context(tmp_path, archive(osv()))
+
+    result = await cve.check_host(ctx, "host-1")
+    assert result["status"] == "error"
+    assert "Versionsgrenze" in result["error"]
+    assert not path.exists()
+    ctx.http.stream.assert_not_called()
+
+    result = await cve.check_host(ctx, "host-1")
+    assert result["status"] == "ok"
+    assert [row["cve"] for row in result["findings"]] == ["CVE-2026-1001"]
+    ctx.http.stream.assert_called_once()
+
+
+async def test_ubuntu_invalid_boundary_only_blocks_hosts_with_the_source_package(cve, tmp_path):
+    unrelated = osv(events=[{"introduced": "0"}, {"unknown": "1.0-2"}])
+    unrelated["id"] = "UBUNTU-CVE-2026-1002"
+    unrelated["affected"][0]["package"]["name"] = "other"
+    ctx = ubuntu_context(tmp_path, archive(unrelated, osv()))
+
+    result = await cve.check_host(ctx, "host-1")
+    assert result["status"] == "ok"
+    assert [row["cve"] for row in result["findings"]] == ["CVE-2026-1001"]
+    path = next((tmp_path / "cve-cache").iterdir())
+    ctx.http.stream.assert_called_once()
+
+    second = ubuntu_context(tmp_path, archive(osv()))
+    second.exec.run.return_value.stdout = second.exec.run.return_value.stdout.replace("\texample\t", "\tother\t")
+    result = await cve.check_host(second, "host-2")
+    assert result["status"] == "error"
+    assert "Versionsgrenze" in result["error"]
+    assert not path.exists()
+    second.http.stream.assert_not_called()
+
+
+async def test_ubuntu_invalid_installed_version_keeps_the_shared_archive(cve, tmp_path):
+    ctx = ubuntu_context(tmp_path, archive(osv()))
+    ctx.exec.run.return_value.stdout = ctx.exec.run.return_value.stdout.replace("\texample\t1.0-1", "\texample\t1.0:2.0")
+
+    result = await cve.check_host(ctx, "host-1")
+    assert result["status"] == "error"
+    assert "Epoch-Feld" in result["error"]
+    ctx.http.stream.assert_called_once()
+
+    second = ubuntu_context(tmp_path, archive(osv()))
+    result = await cve.check_host(second, "host-2")
+    assert result["status"] == "ok"
+    assert [row["cve"] for row in result["findings"]] == ["CVE-2026-1001"]
+    second.http.stream.assert_not_called()
+
+
+@pytest.mark.parametrize("versions", [None, "1.0-1", ["1.0-1", 1], ["1.2:3.0"], ["1:abc"], ["1.0-"]])
+async def test_ubuntu_retry_downloads_after_invalid_explicit_versions(cve, tmp_path, versions):
+    record = osv(events=[{"introduced": "2.0-1"}])
+    record["affected"][0]["versions"] = versions
+    path = await cve.ubuntu_source(ubuntu_context(tmp_path, archive(record)))
+    ctx = ubuntu_context(tmp_path, archive(osv()))
+
+    result = await cve.check_host(ctx, "host-1")
+    assert result["status"] == "error"
+    assert "Versionsliste" in result["error"]
+    assert not path.exists()
+    ctx.http.stream.assert_not_called()
+
+    result = await cve.check_host(ctx, "host-1")
+    assert result["status"] == "ok"
+    assert [row["cve"] for row in result["findings"]] == ["CVE-2026-1001"]
+    ctx.http.stream.assert_called_once()
+
+
+async def test_ubuntu_retries_when_another_check_removes_the_archive(cve, tmp_path, monkeypatch):
+    unrelated = osv(events=[{"unknown": "1.0-2"}])
+    unrelated["affected"][0]["package"]["name"] = "other"
+    await cve.ubuntu_source(ubuntu_context(tmp_path, archive(unrelated, osv())))
+    waiting = ubuntu_context(tmp_path, archive(osv()))
+    invalidating = ubuntu_context(tmp_path, b"")
+    invalidating.exec.run.return_value.stdout = invalidating.exec.run.return_value.stdout.replace(
+        "\texample\t", "\tother\t",
+    )
+    source = cve.ubuntu_source
+    path_obtained = asyncio.Event()
+    cache_removed = asyncio.Event()
+
+    async def pause_first_cache_read(ctx):
+        path = await source(ctx)
+        if ctx is waiting and not path_obtained.is_set():
+            path_obtained.set()
+            await cache_removed.wait()
+        return path
+
+    async def invalidate():
+        await path_obtained.wait()
+        try:
+            return await cve.check_host(invalidating, "host-2")
+        finally:
+            cache_removed.set()
+
+    monkeypatch.setattr(cve, "ubuntu_source", pause_first_cache_read)
+    async with asyncio.timeout(5):
+        result, other = await asyncio.gather(cve.check_host(waiting, "host-1"), invalidate())
+    assert other["status"] == "error"
+    assert "Versionsgrenze" in other["error"]
+    assert result["status"] == "ok"
+    assert [row["cve"] for row in result["findings"]] == ["CVE-2026-1001"]
+    waiting.http.stream.assert_called_once()
+
+
+async def test_ubuntu_rejects_an_object_as_version_ranges(cve, tmp_path):
+    record = osv()
+    record["affected"][0]["ranges"] = {}
+    path = await cve.ubuntu_source(ubuntu_context(tmp_path, archive(record)))
+    ctx = ubuntu_context(tmp_path, archive(osv()))
+
+    result = await cve.check_host(ctx, "host-1")
+    assert result["status"] == "error"
+    assert "Versionsbereiche" in result["error"]
+    assert not path.exists()
+    ctx.http.stream.assert_not_called()
+
+
+async def test_ubuntu_retry_downloads_after_tar_damage_beyond_the_index_limit(cve, tmp_path, monkeypatch):
+    large = osv()
+    large["affected"][0]["versions"] = [f"1.0-{revision}" for revision in range(100)]
+    raw = lzma.decompress(archive(large))
+    end = 512 + ((len(json.dumps(large).encode()) + 511) // 512) * 512
+    damaged = lzma.compress(raw[:end])
+    path = await cve.ubuntu_source(ubuntu_context(tmp_path, damaged))
+    monkeypatch.setattr(cve, "MAX_UBUNTU_INDEX", 2048)
+    ctx = ubuntu_context(tmp_path, archive(osv()))
+
+    result = await cve.check_host(ctx, "host-1")
+    assert result["status"] == "error"
+    assert "beschädigt oder unvollständig" in result["error"]
+    assert not path.exists()
+    ctx.http.stream.assert_not_called()
+
+    result = await cve.check_host(ctx, "host-1")
+    assert result["status"] == "ok"
+    assert [row["cve"] for row in result["findings"]] == ["CVE-2026-1001"]
+    ctx.http.stream.assert_called_once()
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_ubuntu_index_limit_keeps_the_shared_archive(cve, tmp_path, monkeypatch, timeout):
+    large = osv()
+    large["affected"][0]["versions"] = [f"1.0-{revision}" for revision in range(100)]
+    supported_record = osv("Ubuntu:22.04:LTS")
+    supported_record["details"] = "x" * (2 * tarfile.RECORDSIZE)
+    body = archive(large, supported_record)
+    monkeypatch.setattr(cve, "MAX_UBUNTU_INDEX", 2048)
+    path = await cve.ubuntu_source(ubuntu_context(tmp_path, body))
+    ctx = ubuntu_context(tmp_path, b"")
+
+    with monkeypatch.context() as clock_patch:
+        if timeout:
+            # Der erste TAR-Leseblock reicht bis über den Eintrag mit dem zu großen Index.
+            clock = Mock(side_effect=[0, 0, cve.UBUNTU_PARSE_SECONDS + 1])
+            clock_patch.setattr(cve, "time", SimpleNamespace(time=cve.time.time, monotonic=clock))
+        result = await cve.check_host(ctx, "host-1")
+    assert result["status"] == "error"
+    assert ("länger als fünf Minuten" if timeout else "Speichergrenze") in result["error"]
+    assert path.exists()
+    ctx.http.stream.assert_not_called()
+
+    supported = ubuntu_context(tmp_path, b"")
+    supported.exec.run.return_value.stdout = supported.exec.run.return_value.stdout.replace(
+        "VERSION_ID=24.04\nVERSION_CODENAME=noble", "VERSION_ID=22.04\nVERSION_CODENAME=jammy",
+    )
+    result = await cve.check_host(supported, "host-2")
+    assert result["status"] == "ok"
+    assert [row["cve"] for row in result["findings"]] == ["CVE-2026-1001"]
+    supported.http.stream.assert_not_called()
+
+
+async def test_ubuntu_unsupported_release_keeps_the_shared_archive(cve, tmp_path):
+    body = archive(osv())
+    unsupported = ubuntu_context(tmp_path, body)
+    unsupported.exec.run.return_value.stdout = unsupported.exec.run.return_value.stdout.replace(
+        "VERSION_ID=24.04\nVERSION_CODENAME=noble", "VERSION_ID=22.04\nVERSION_CODENAME=jammy",
+    )
+    assert (await cve.check_host(unsupported, "host-1"))["status"] == "unsupported"
+    unsupported.http.stream.assert_called_once()
+
+    supported = ubuntu_context(tmp_path, body)
+    result = await cve.check_host(supported, "host-2")
+    assert result["status"] == "ok"
+    assert [row["cve"] for row in result["findings"]] == ["CVE-2026-1001"]
+    supported.http.stream.assert_not_called()
+
+
+async def test_ubuntu_failed_check_keeps_a_concurrently_refreshed_archive(cve, tmp_path, monkeypatch):
+    body = archive(osv())
+    path = await cve.ubuntu_source(ubuntu_context(tmp_path, b"\0" * len(body)))
+    old_stat = path.stat()
+    refresh = ubuntu_context(tmp_path, body)
+    original_to_thread = asyncio.to_thread
+
+    async def refresh_before_delivering_error(func, *args, **kwargs):
+        try:
+            return await original_to_thread(func, *args, **kwargs)
+        except cve.SourceError:
+            os.utime(path, (0, 0))
+            assert (await cve.check_host(refresh, "host-2"))["status"] == "ok"
+            os.utime(path, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+            raise
+
+    monkeypatch.setattr(asyncio, "to_thread", refresh_before_delivering_error)
+    stale = ubuntu_context(tmp_path, body)
+    result = await cve.check_host(stale, "host-1")
+    assert result["status"] == "error"
+    assert "beschädigt oder unvollständig" in result["error"]
+    stale.http.stream.assert_not_called()
+    refresh.http.stream.assert_called_once()
+
+    assert (await cve.check_host(refresh, "host-3"))["status"] == "ok"
+    refresh.http.stream.assert_called_once()
+
+
+async def test_ubuntu_cache_serializes_downloads_and_refreshes(cve, tmp_path):
+    ctx = ubuntu_context(tmp_path, archive(osv()))
+    paths = await asyncio.gather(cve.ubuntu_source(ctx), cve.ubuntu_source(ctx))
+    assert paths[0] == paths[1]
+    assert ctx.http.stream.call_count == 1
+    os.utime(paths[0], (0, 0))
+    ctx.http.stream.side_effect = ConnectionError("offline")
+    with pytest.raises(cve.SourceError, match="Internetverbindung.*erneut"):
+        await cve.ubuntu_source(ctx)
+    assert ctx.http.stream.call_count == 2
+
+
 def test_ubuntu_archive_is_indexed_once_for_multiple_servers(cve, monkeypatch):
     body = archive(osv())
     opened = 0
@@ -265,15 +763,14 @@ def test_ubuntu_archive_is_indexed_once_for_multiple_servers(cve, monkeypatch):
 
 
 def test_ubuntu_index_keeps_only_the_current_release(cve):
-    body = archive(*(osv(ecosystem) for ecosystem in (
+    ecosystems = (
         "Ubuntu:18.04:LTS", "Ubuntu:20.04:LTS", "Ubuntu:22.04:LTS",
         "Ubuntu:24.04", "Ubuntu:24.04:LTS", "Ubuntu:24.04:Pro",
-    )))
-    rows = cve.match_ubuntu_osv(inventory(cve, "ubuntu", "24.04", "noble"), body)
-    assert len(rows) == 2
-    assert [entry[2]["package"]["ecosystem"] for entry in cve._UBUNTU_INDEX[1]] == [
-        "Ubuntu:24.04", "Ubuntu:24.04:LTS",
-    ]
+    )
+    records = [dict(osv(ecosystem), id=f"UBUNTU-CVE-2026-{index}") for index, ecosystem in enumerate(ecosystems, 1001)]
+    rows = cve.match_ubuntu_osv(inventory(cve, "ubuntu", "24.04", "noble"), archive(*records))
+    assert [row["cve"] for row in rows] == ["CVE-2026-1004", "CVE-2026-1005"]
+    assert len(cve._UBUNTU_INDEX[1]) == 2
 
 
 def test_ubuntu_release_switch_replaces_the_index(cve):
@@ -286,7 +783,7 @@ def test_ubuntu_release_switch_replaces_the_index(cve):
     ):
         rows = cve.match_ubuntu_osv(inventory(cve, "ubuntu", release, codename), body)
         assert [row["cve"] for row in rows] == [identifier]
-        assert [entry[0] for entry in cve._UBUNTU_INDEX[1]] == [identifier]
+        assert [entry.cve for entry in cve._UBUNTU_INDEX[1]] == [identifier]
 
 
 @pytest.mark.parametrize("change", ["release", "archive"])
@@ -337,12 +834,10 @@ async def test_ubuntu_concurrent_servers_share_the_release_index(cve, monkeypatc
 
 
 def test_ubuntu_unfixed_and_reintroduced_ranges(cve):
-    affected = {"ranges": [{"type": "ECOSYSTEM", "events": [
-        {"introduced": "0"}, {"fixed": "1.0-2"}, {"introduced": "1.0-4"},
-    ]}]}
-    assert cve._osv_affected("1.0-1", affected) == (True, "1.0-2")
-    assert cve._osv_affected("1.0-3", affected) == (False, None)
-    assert cve._osv_affected("1.0-4", affected) == (True, None)
+    body = archive(osv(events=[{"introduced": "0"}, {"fixed": "1.0-2"}, {"introduced": "1.0-4"}]))
+    for version, fixes in (("1.0-1", ["1.0-2"]), ("1.0-3", []), ("1.0-4", [None])):
+        rows = cve.match_ubuntu_osv(inventory(cve, "ubuntu", "24.04", "noble", version), body)
+        assert [row["fixed_version"] for row in rows] == fixes
 
 
 def test_ubuntu_missing_release_and_corrupt_archive_are_not_clean(cve):
@@ -424,6 +919,31 @@ def context(tmp_path, payload=b"{}"):
                            hosts=SimpleNamespace(get=AsyncMock(return_value=SimpleNamespace(id="host-1"))),
                            exec=SimpleNamespace(read_access=lambda *args, **kwargs: contextlib.nullcontext(),
                                                 run=AsyncMock(return_value=SimpleNamespace(exit_code=0, stdout=APT, truncated=False))))
+
+
+def ubuntu_context(tmp_path, payload):
+    ctx = context(tmp_path)
+    ctx.exec.run.return_value.stdout = (
+        '@@os\nID=ubuntu\nVERSION_ID=24.04\nVERSION_CODENAME=noble\n@@packages\n'
+        'ii \tlibexample\t1.0-1\texample\t1.0-1\tamd64\n@@end\n'
+    )
+
+    async def chunks(size):
+        for offset in range(0, len(payload), size):
+            yield payload[offset:offset + size]
+
+    response = SimpleNamespace(status_code=200, headers={}, aiter_bytes=chunks, closed=False)
+
+    @contextlib.asynccontextmanager
+    async def stream(*args, **kwargs):
+        try:
+            yield response
+        finally:
+            response.closed = True
+
+    ctx.http.stream = Mock(side_effect=stream)
+    ctx.http.response = response
+    return ctx
 
 
 async def test_public_source_cache_is_shared_for_24_hours_and_serializes_downloads(cve, tmp_path):

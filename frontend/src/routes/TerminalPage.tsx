@@ -8,6 +8,7 @@ import { HostPicker, statusTone, tileFromHost, type HostTile } from "../../../ex
 import { ButtonLink, EmptyState } from "../components/EmptyState";
 import { api } from "../lib/api";
 import { loadOnce } from "../lib/chunkLoad";
+import { sortTerminalHosts } from "../lib/terminalHosts";
 import { useAuthStore } from "../state/auth";
 import { useEdition } from "../state/edition";
 
@@ -27,6 +28,8 @@ interface HostOut {
   /** Standard-Zugang, `null` ohne Zugang. */
   credential?: { kind: string } | null;
   os_family?: string;
+  provider_ext_id?: string | null;
+  provider_ref?: string | null;
 }
 
 interface TerminalSessionOut {
@@ -369,9 +372,7 @@ export function TerminalPage() {
   // Kacheln der gemeinsamen Server-Auswahl, als Starter: je Server "Terminal öffnen" und, wo es sie gibt, "Konsole".
   const tiles = useMemo<HostTile[] | null>(() => {
     if (!hosts) return null;
-    return hosts
-      .filter((h) => terminalIds.has(h.id) || consoleIds.has(h.id))
-      .sort((a, b) => (a.display_name || a.name).localeCompare(b.display_name || b.name))
+    return sortTerminalHosts(hosts.filter((h) => terminalIds.has(h.id) || consoleIds.has(h.id)))
       .map(tileFromHost);
   }, [hosts, terminalIds, consoleIds]);
   const hostById = useMemo(() => new Map((hosts ?? []).map((h) => [h.id, h])), [hosts]);
@@ -412,6 +413,7 @@ export function TerminalPage() {
             storageKey="terminal"
             searchFrom={2}
             gridClass="grid-cols-1"
+            groupByKind={false}
             actions={(h) => {
               // Nicht erreichbar, aus oder in Proxmox gelöscht: Knöpfe gedimmt, aber bedienbar (der Status kann veraltet sein).
               const tone = statusTone(h.status, h.power_state, h.gone_since).tone;

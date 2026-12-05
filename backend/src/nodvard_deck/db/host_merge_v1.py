@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import ipaddress
 import json
-from datetime import datetime
+from datetime import UTC, datetime
 
 import sqlalchemy as sa
+
+from ..core.ssh_identity import ssh_identity
 
 
 def normalize_address(value: str) -> str:
@@ -30,6 +32,24 @@ def _values(table, values):
         name: datetime.fromisoformat(value) if isinstance(table.c[name].type, sa.DateTime) and isinstance(value, str) else value
         for name, value in values.items()
     }
+
+
+def _realtime_order(row) -> tuple[datetime, bool]:
+    state = row["data"] or {}
+    try:
+        changed = datetime.fromisoformat(state.get("changed_at", ""))
+    except (TypeError, ValueError):
+        changed = row["updated_at"]
+    return changed if changed.tzinfo else changed.replace(tzinfo=UTC), bool(state.get("enabled"))
+
+
+def _confirmed_realtime_endpoint(state: dict) -> str | None:
+    identity = state.get("ssh_identity")
+    if not isinstance(identity, str):
+        return None
+    # Der erste Teil der gebundenen SSH-Kennung beschreibt den Server unabhängig vom Zugang.
+    endpoint, _, login = identity.partition(".")
+    return endpoint if login else None
 
 
 def merge_matches(connection, identities: dict[str, list[str]] | None = None) -> dict[str, str]:
@@ -74,19 +94,57 @@ def merge_matches(connection, identities: dict[str, list[str]] | None = None) ->
         )).first():
             continue
         known_hosts = schema.tables["known_hosts"]
-        keys = {host["id"]: set(), source["id"]: set()}
+        keys = {host["id"]: [], source["id"]: []}
         for row in connection.execute(sa.select(known_hosts).where(
             known_hosts.c.host_id.in_([host["id"], source["id"]]),
         )).mappings():
-            keys[row["host_id"]].add((row["key_type"], row["fingerprint"]))
+            keys[row["host_id"]].append((row["key_type"], row["fingerprint"]))
         # Ein Schlüssel der Quelle, den der von Hand angelegte Server nicht schon kennt, würde sonst ungeprüft übernommen.
-        if keys[source["id"]] - keys[host["id"]]:
+        if set(keys[source["id"]]) - set(keys[host["id"]]):
             continue
+        credentials = schema.tables["host_credentials"]
+        default_credentials = sa.select(credentials.c.username, credentials.c.port, credentials.c.id).where(
+            credentials.c.is_default.is_(True),
+        )
+        target_credential = connection.execute(default_credentials.where(
+            credentials.c.host_id == host["id"],
+        )).first()
+        same_realtime_route = False
+        same_confirmed_endpoint = False
+        baselines = schema.tables.get("ext_nexus_soc_baselines")
+        if baselines is not None:
+            source_state_id, target_state_id = f"{source['id']}:realtime", f"{host['id']}:realtime"
+            states = dict(connection.execute(sa.select(baselines.c.id, baselines.c.data).where(
+                baselines.c.id.in_([source_state_id, target_state_id]),
+            )).all())
+            realtime = states.get(source_state_id) or {}
+            if realtime:
+                target_realtime = states.get(target_state_id) or {}
+                endpoint = _confirmed_realtime_endpoint(realtime)
+                same_confirmed_endpoint = endpoint is not None and endpoint == _confirmed_realtime_endpoint(target_realtime)
+                source_credential = connection.execute(default_credentials.where(
+                    credentials.c.host_id == source["id"],
+                )).first()
+                different_port = (
+                    target_credential is not None and source_credential is not None
+                    and target_credential.port != source_credential.port
+                )
+                same_realtime_route = not different_port and (
+                    normalize_address(source["address"]) == normalize_address(host["address"])
+                )
+                if realtime.get("enabled"):
+                    credential = target_credential or source_credential
+                    identity = realtime.get("ssh_identity")
+                    keeps_realtime_target = source_credential is not None and target_credential is None
+                    if identity:
+                        keeps_realtime_target = credential is not None and identity == ssh_identity(
+                            host["address"], (credential.username, credential.port, credential.id), dict(keys[host["id"]]),
+                        )
+                    if not keeps_realtime_target or not same_realtime_route or (
+                        target_realtime and not same_confirmed_endpoint
+                    ):
+                        continue
         changes = []
-        has_default = connection.execute(sa.select(schema.tables["host_credentials"].c.id).where(
-            schema.tables["host_credentials"].c.host_id == host["id"],
-            schema.tables["host_credentials"].c.is_default.is_(True),
-        )).first() is not None
         for table in schema.sorted_tables:
             if table.name == "host_merges":
                 continue
@@ -103,18 +161,47 @@ def merge_matches(connection, identities: dict[str, list[str]] | None = None) ->
             for row in connection.execute(sa.select(table).where(condition)).mappings():
                 old_key = _key(table, row)
                 values = {column: host["id"]}
-                if table.name == "host_credentials" and has_default:
+                if table.name == "host_credentials" and target_credential is not None:
                     values["is_default"] = False
                 if "id" in old_key and "kind" in table.c and row["id"] == f"{source['id']}:{row['kind']}":
                     values["id"] = f"{host['id']}:{row['kind']}"
                 new_key = {name: values.get(name, value) for name, value in old_key.items()}
-                collision = new_key != old_key and connection.execute(sa.select(table).where(_where(table, new_key))).first()
+                collision = new_key != old_key and connection.execute(
+                    sa.select(table).where(_where(table, new_key))
+                ).mappings().first()
                 if table.name == "known_hosts":
                     collision = connection.execute(sa.select(table).where(
                         table.c.host_id == host["id"], table.c.key_type == row["key_type"],
                         table.c.fingerprint == row["fingerprint"],
                     )).first()
+                if table is baselines and row["kind"] == "realtime":
+                    if not same_realtime_route:
+                        changes.append({"table": table.name, "deleted": dict(row)})
+                        connection.execute(table.delete().where(_where(table, old_key)))
+                        continue
+                    if collision and (
+                        not collision["data"] or (same_confirmed_endpoint and _realtime_order(row) > _realtime_order(collision))
+                    ):
+                        values_to_keep = {name: row[name] for name in ("data", "updated_at")}
+                        changes.append({"table": table.name, "key": new_key,
+                                        "before": {name: collision[name] for name in values_to_keep}})
+                        connection.execute(table.update().where(_where(table, new_key)).values(**values_to_keep))
                 if collision:
+                    if table is baselines and row["kind"] == "pentest_tool_excludes":
+                        # Die übernommenen Funde bleiben durch beide Ausnahmelisten rückgängig zu machen.
+                        target_data = collision["data"] or {}
+                        source_data = row["data"] or {}
+                        target_folders = target_data.get("folders") or []
+                        folders = list(dict.fromkeys([*target_folders, *(source_data.get("folders") or [])]))
+                        checked = dict(target_data.get("checked") or {})
+                        for folder, identities in (source_data.get("checked") or {}).items():
+                            checked[folder] = list(dict.fromkeys([*checked.get(folder, []), *identities]))
+                        data = {**target_data, "folders": folders}
+                        if checked:
+                            data["checked"] = checked
+                        if data != target_data:
+                            changes.append({"table": table.name, "key": new_key, "before": {"data": collision["data"]}})
+                            connection.execute(table.update().where(_where(table, new_key)).values(data=data))
                     changes.append({"table": table.name, "deleted": dict(row)})
                     connection.execute(table.delete().where(_where(table, old_key)))
                 else:

@@ -23,6 +23,7 @@ from cryptography.x509.oid import NameOID
 from nodvard_sdk import CertificateMismatch, PeerCertificate, sha256_fingerprint
 from nodvard_sdk.errors import PermissionDenied
 
+from nodvard_deck.ext import context
 from nodvard_deck.ext.context import HttpHandle, _PermissionChecker
 
 PERMS = ["net.outbound", "net.outbound.insecure_tls"]
@@ -128,6 +129,32 @@ def self_signed(tmp_path: Path):
     cert = _cert("pve1.example", key)
     cert_path, key_path = _write(tmp_path, "server", cert, key)
     return cert, cert_path, key_path
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("insecure_tls", [False, True])
+async def test_request_can_opt_out_of_the_cookie_jar(monkeypatch, insecure_tls):
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Set-Cookie": "theme=dark; Path=/; Secure"})
+
+    monkeypatch.setattr(context, "_direct_transport", lambda *_args, **_kwargs: httpx.MockTransport(respond))
+    handle = HttpHandle(_PermissionChecker("ext-1", PERMS), PERMS)
+    url = "https://test.example/"
+    try:
+        await handle.request("GET", url, insecure_tls=insecure_tls)
+        first = await handle.request("GET", url, insecure_tls=insecure_tls, use_cookie_jar=False)
+        assert first.headers["Set-Cookie"].startswith("theme=dark")
+        second = await handle.request("GET", url, insecure_tls=insecure_tls, use_cookie_jar=False)
+        explicit = await handle.request(
+            "GET", url, insecure_tls=insecure_tls, use_cookie_jar=False, headers={"Cookie": "language=de"},
+        )
+        regular = await handle.request("GET", url, insecure_tls=insecure_tls)
+    finally:
+        await handle.aclose()
+    assert "Cookie" not in first.request.headers
+    assert "Cookie" not in second.request.headers
+    assert explicit.request.headers["Cookie"] == "language=de"
+    assert regular.request.headers["Cookie"] == "theme=dark"
 
 
 @pytest.mark.asyncio

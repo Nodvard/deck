@@ -26,6 +26,7 @@ interface SecretSlot {
   item: string | null;
   is_set: boolean;
   optional?: boolean;
+  target_revision?: string | null;
 }
 
 interface TestResultData {
@@ -357,8 +358,17 @@ export function ExtensionConfigPage(): JSX.Element {
             pendingClears={pendingClears}
             noTarget={noTarget}
             lastTest={info?.last_test ?? null}
-            onSecretChanged={(label, isSet) => {
-              setData({ ...data, secrets: data.secrets.map((s) => (s.label === label ? { ...s, is_set: isSet } : s)) });
+            onSecretChanged={(slot, isSet) => {
+              if (!stillOpen(extId)) return;
+              const matchesSlot = (candidate: SecretSlot) => candidate.label === slot.label
+                && (candidate.target_revision ?? null) === (slot.target_revision ?? null);
+              setData((current) => {
+                if (!current?.secrets.some(matchesSlot)) return current;
+                return {
+                  ...current,
+                  secrets: current.secrets.map((s) => (matchesSlot(s) ? { ...s, is_set: isSet } : s)),
+                };
+              });
               refreshInfo();
             }}
             onTested={refreshInfo}
@@ -397,7 +407,7 @@ function ConnectionCard({
   pendingClears: Map<string, ClearReason>;
   noTarget: Set<string>;
   lastTest: { ok: boolean; message: string } | null;
-  onSecretChanged: (label: string, isSet: boolean) => void;
+  onSecretChanged: (slot: SecretSlot, isSet: boolean) => void;
   onTested: () => void;
 }) {
   const canSendMessage = schema["x-test-message"] === true;
@@ -442,7 +452,7 @@ function ConnectionCard({
         <div className="divide-y divide-white/[0.06]">
           {visibleSlots.map((slot) => (
             <SecretRow
-              key={slot.label}
+              key={`${slot.label}:${slot.target_revision ?? ""}`}
               extId={extId}
               slot={slot}
               lockedHint={lockedHintFor(pendingClears.get(slot.label)) ?? (noTarget.has(slot.label) ? NO_TARGET_HINT : null)}
@@ -526,7 +536,7 @@ function slotTitle(slot: SecretSlot): string {
   return slot.title + (slot.item ? ` (${slot.item})` : "");
 }
 
-function SecretRow({ extId, slot, lockedHint, onChanged }: { extId: string; slot: SecretSlot; lockedHint: string | null; onChanged: (label: string, isSet: boolean) => void }) {
+function SecretRow({ extId, slot, lockedHint, onChanged }: { extId: string; slot: SecretSlot; lockedHint: string | null; onChanged: (slot: SecretSlot, isSet: boolean) => void }) {
   const [value, setValue] = useState("");
   const [editing, setEditing] = useState(!slot.is_set);
   const [busy, setBusy] = useState<"save" | "remove" | null>(null);
@@ -540,12 +550,14 @@ function SecretRow({ extId, slot, lockedHint, onChanged }: { extId: string; slot
     try {
       // Ein gespeicherter Wert wird nur mit Passwort und gegebenenfalls Code ersetzt (wie auf der Seite Tresor).
       const done = await withConfirmation((confirmation) =>
-        api.put(`/extensions/${extId}/secrets`, { label: slot.label, value, ...confirmation }),
+        api.put(`/extensions/${extId}/secrets`, {
+          label: slot.label, value, target_revision: slot.target_revision ?? undefined, ...confirmation,
+        }),
       );
       if (done === CANCELLED) return;
       setValue("");
       setEditing(false);
-      onChanged(slot.label, true);
+      onChanged(slot, true);
       setNotice({ kind: "ok", text: replacing ? "Ersetzt." : "Gespeichert." });
     } catch (err) {
       setNotice({ kind: "error", text: errorText(err) });
@@ -563,13 +575,15 @@ function SecretRow({ extId, slot, lockedHint, onChanged }: { extId: string; slot
     setBusy("remove");
     setNotice(null);
     try {
+      const query = new URLSearchParams({ label: slot.label });
+      if (slot.target_revision) query.set("target_revision", slot.target_revision);
       const done = await withConfirmation((confirmation) =>
-        api.delete(`/extensions/${extId}/secrets?label=${encodeURIComponent(slot.label)}`, confirmation),
+        api.delete(`/extensions/${extId}/secrets?${query}`, confirmation),
       );
       if (done === CANCELLED) return;
       setValue("");
       setEditing(true);
-      onChanged(slot.label, false);
+      onChanged(slot, false);
       setNotice({ kind: "ok", text: "Entfernt." });
     } catch (err) {
       setNotice({ kind: "error", text: errorText(err) });

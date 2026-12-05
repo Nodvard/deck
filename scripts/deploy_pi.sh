@@ -19,9 +19,8 @@
 #   DEPLOY_ROOT=lattice-deploy-test
 #   NODVARD_DECK_DNS_1=... NODVARD_DECK_DNS_2=...   # optional: Resolver für den Container,
 #                                         # wird als deploy/.env auf dem Ziel abgelegt.
-#                                         # Die alten Namen LATTICE_DNS_1/2 gelten nur noch
-#                                         # übergangsweise, spätestens bis 1.0; sind beide
-#                                         # gesetzt, gewinnt der neue.
+#                                         # Mit einem alten Namen LATTICE_DNS_1/2 ohne den
+#                                         # neuen bricht das Skript vor jeder Übertragung ab.
 #
 # Voraussetzung: Die komplette Test-Suite ist grün (siehe deploy/README.md). Das
 # Skript prüft das NICHT selbst, es dauert ~6 Minuten und gehört vor den Aufruf.
@@ -63,6 +62,14 @@ if [ -z "${PI_HOST:-}" ]; then
   echo "  (Vorlage: deploy/.env.deploy.example) oder: PI_HOST=benutzer@adresse scripts/deploy_pi.sh" >&2
   exit 1
 fi
+# Ohne diese Prüfung bekäme der Container still den Resolver des Rechners, interne Namen fänden sich nicht mehr.
+for _n in 1 2; do
+  _old="LATTICE_DNS_$_n" _new="NODVARD_DECK_DNS_$_n"
+  if [ -n "${!_old:-}" ] && [ -z "${!_new:-}" ]; then
+    echo "DEPLOY-FAIL: $_old gilt nicht mehr. Benenne die Zeile in deploy/.env.deploy (oder die Variable) in $_new um. Nichts veraendert." >&2
+    exit 1
+  fi
+done
 DEPLOY_ROOT="${DEPLOY_ROOT:-lattice-deploy-test}"   # relativ zum Home des Pi-Nutzers
 COMPOSE_DIR="$DEPLOY_ROOT/deploy"
 CONTAINER="${CONTAINER:-deploy-nodvard-deck-1}"
@@ -123,9 +130,9 @@ say "deploy/-Ordner (compose, entrypoint) auf den Pi bringen"
 git archive HEAD deploy | "${SSH[@]}" "mkdir -p ~/$DEPLOY_ROOT && tar -x -C ~/$DEPLOY_ROOT" \
   || fail "deploy/ konnte nicht uebertragen werden."
 
-# Neuer Name, sonst alter Name (Umgebung und deploy/.env.deploy sind oben schon gemischt).
-DNS_1="${NODVARD_DECK_DNS_1:-${LATTICE_DNS_1:-}}"
-DNS_2="${NODVARD_DECK_DNS_2:-${LATTICE_DNS_2:-}}"
+# Umgebung und deploy/.env.deploy sind oben schon gemischt.
+DNS_1="${NODVARD_DECK_DNS_1:-}"
+DNS_2="${NODVARD_DECK_DNS_2:-}"
 if [ -n "$DNS_1" ] || [ -n "$DNS_2" ]; then
   say "DNS-Einstellung fuer den Container auf dem Ziel ablegen (deploy/.env)"
   # Nur die neuen Namen: Auch der Rückweg auf das vorige Image startet mit dieser Compose-Datei, und die liest sie.

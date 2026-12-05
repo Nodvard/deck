@@ -31,6 +31,7 @@ from nodvard_deck.ext.runtime import get_extension_runtime, reset_extension_runt
 from nodvard_deck.models import Action, ExtensionRecord, Job, Secret
 from nodvard_deck.services import extensions as extensions_service
 from nodvard_deck.services import jobs as jobs_service
+from nodvard_sdk import ActionResult
 from nodvard_sdk.errors import PermissionDenied
 from sqlalchemy import select
 
@@ -291,15 +292,15 @@ async def test_an_installation_of_0_6_keeps_its_settings_jobs_findings_and_propo
     assert (shown["ext_name"], shown["action_label"]) == ("Nodvard Shield", "System-Updates einspielen")
     calls: list[tuple] = []
 
-    async def fake_execute(host, mode, *, command, trigger, plan=None):
-        calls.append((host.id, mode, command, trigger, plan))
-        return True, "Updates eingespielt", "fertig\n", 0
+    async def fake_execute_action(host, mode, *, command, plan, action_id):
+        calls.append((host.id, mode, command, plan, action_id))
+        return ActionResult(success=True, output="fertig\n", exit_code=0)
 
-    monkeypatch.setattr(loaded.instance._updates, "execute", fake_execute)
+    monkeypatch.setattr(loaded.instance._updates, "execute_action", fake_execute_action)
     approved = await client.post(f"/api/v1/actions/{state['proposal']}/approve", headers=headers)
     assert approved.status_code == 200, approved.text
     assert approved.json()["status"] == "succeeded"
-    assert calls == [(host_id, "all", _upgrade_command(), "manual", ["apt", "all", "plain"])]
+    assert calls == [(host_id, "all", _upgrade_command(), ["apt", "all", "plain"], state["proposal"])]
 
     # Ein zweiter Start ist derselbe Stand.
     await _stop_process(db_session)

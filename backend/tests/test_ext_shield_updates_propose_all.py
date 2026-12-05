@@ -67,7 +67,7 @@ class _Ctx:
         self.proposals: list[ActionRequest] = []
         self.wait_s: list[float | None] = []
         self.open_actions: list[SimpleNamespace] = []
-        self.list_limits: list[int] = []
+        self.action_lookups: list[tuple[str | None, str | None, bool, int]] = []
         self.audit_entries: list[dict] = []
         self.settings_value: dict = {}
         self.denied: dict[str, str] = {}  # host_ref -> Grund, das Gate lehnt ab
@@ -86,9 +86,17 @@ class _Ctx:
     async def _settings(self):
         return self.settings_value
 
-    async def _list(self, *, correlation_id=None, limit=20):
-        self.list_limits.append(limit)
-        return list(self.open_actions)
+    async def _list(self, *, host_id=None, action_type=None, open_only=False, limit=20):
+        self.action_lookups.append((host_id, action_type, open_only, limit))
+        rows = [row for row in self.open_actions if row.host_id == host_id and row.action_type == action_type]
+        if open_only:
+            now = datetime.now(UTC)
+            rows = [
+                row for row in rows
+                if row.status in ("proposed", "approved", "executing")
+                and (row.status != "proposed" or row.expires_at is None or row.expires_at.replace(tzinfo=UTC) >= now)
+            ]
+        return rows[:limit]
 
     async def _log(self, **entry):
         if self.audit_raises:
@@ -115,6 +123,7 @@ class _Updates:
 
     def __init__(self, rows: list[dict]) -> None:
         self.rows = rows
+        self.proposing_upgrades: set[str] = set()
         self.manager = "apt"
         self.plan_errors: dict[str, Exception] = {}
         self.planned: list[tuple[str, str]] = []
@@ -484,12 +493,12 @@ async def test_a_second_request_during_a_running_batch_is_refused_not_doubled(so
 
 
 @pytest.mark.asyncio
-async def test_open_proposals_are_looked_up_with_the_largest_window_the_sdk_allows(soc):
-    await _all(soc, "security")
-    assert soc.ctx.list_limits == [200]
-    soc.ctx.list_limits.clear()
+async def test_open_proposals_are_looked_up_by_host_and_type(soc):
+    await _all(soc, "security", host_ids=["h-pi"])
+    assert soc.ctx.action_lookups == [("h-pi", "nexus_soc.upgrade", True, 1)]
+    soc.ctx.action_lookups.clear()
     await _all(soc, "security", host_ids=[])
-    assert soc.ctx.list_limits == [], "ohne Server keine Abfrage"
+    assert soc.ctx.action_lookups == []
 
 
 # --- Echte App: echtes Gate, echte Rechte, alte Adresse -------------------------------------------------------

@@ -52,6 +52,10 @@ deploy/restore.log
 # Arbeitsnotizen zu Pull Requests gehoeren nicht ins Repo
 /PR-*.txt
 
+# Beschreibungstexte für Pull Requests
+.pr-description*.txt
+pr-description*.txt
+
 # Einmalige Umbau-Skripte gehoeren nicht ins Repo
 /.mobile-edit.cjs
 /.mobile-tests.cjs

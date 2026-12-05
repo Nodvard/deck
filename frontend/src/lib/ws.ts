@@ -29,7 +29,7 @@ class WsMultiplexClient {
   private authenticated = false;
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private handlers = new Map<string, Set<EventHandler>>();
+  private handlers = new Map<string, Map<EventHandler, (() => void) | undefined>>();
   private desiredChannels = new Set<string>();
   private connectRequested = false;
   private lastError: string | null = null;
@@ -66,20 +66,20 @@ class WsMultiplexClient {
     this.ensureConnected();
   }
 
-  subscribe(channel: string, handler: EventHandler): () => void {
-    let set = this.handlers.get(channel);
-    if (!set) {
-      set = new Set();
-      this.handlers.set(channel, set);
+  subscribe(channel: string, handler: EventHandler, onSubscribed?: () => void): () => void {
+    let handlers = this.handlers.get(channel);
+    if (!handlers) {
+      handlers = new Map();
+      this.handlers.set(channel, handlers);
     }
-    set.add(handler);
+    handlers.set(handler, onSubscribed);
     this.desiredChannels.add(channel);
     this.ensureConnected();
     if (this.authenticated) this.send({ type: "subscribe", channel });
 
     return () => {
-      set?.delete(handler);
-      if (set && set.size === 0) {
+      handlers.delete(handler);
+      if (handlers.size === 0) {
         this.handlers.delete(channel);
         this.desiredChannels.delete(channel);
         if (this.authenticated) this.send({ type: "unsubscribe", channel });
@@ -149,14 +149,19 @@ class WsMultiplexClient {
         this.send({ type: "pong" });
         break;
       case "event": {
-        const set = this.handlers.get(message.channel);
-        if (set) for (const handler of set) handler(message.payload);
+        const handlers = this.handlers.get(message.channel);
+        if (handlers) for (const handler of handlers.keys()) handler(message.payload);
         break;
       }
       case "error":
         this.lastError = typeof message.payload?.title === "string" ? message.payload.title : null;
         break;
-      case "subscribed":
+      case "subscribed": {
+        if (message.payload?.subscribed === false) break;
+        const handlers = this.handlers.get(message.channel);
+        if (handlers) for (const onSubscribed of handlers.values()) onSubscribed?.();
+        break;
+      }
       case "pong":
         break;
     }
@@ -182,14 +187,17 @@ class WsMultiplexClient {
 
 export const wsClient = new WsMultiplexClient();
 
-/** Abonniert `channel` für die Lebensdauer der Komponente; ruft `onEvent` bei jedem WsHub.publish() auf. */
-export function useWsSubscription(channel: string | null | undefined, onEvent: EventHandler): void {
+/** Abonniert einen Kanal und ruft `onSubscribed` auch nach erneutem Verbinden auf, sobald der Server das Abo bestätigt. */
+export function useWsSubscription(
+  channel: string | null | undefined, onEvent: EventHandler, onSubscribed?: () => void,
+): void {
   const handlerRef = useRef(onEvent);
+  const subscribedRef = useRef(onSubscribed);
   handlerRef.current = onEvent;
+  subscribedRef.current = onSubscribed;
 
   useEffect(() => {
     if (!channel) return;
-    const unsubscribe = wsClient.subscribe(channel, (payload) => handlerRef.current(payload));
-    return unsubscribe;
+    return wsClient.subscribe(channel, (payload) => handlerRef.current(payload), () => subscribedRef.current?.());
   }, [channel]);
 }

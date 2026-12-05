@@ -1,4 +1,11 @@
 import { expect } from "vitest";
+import type { Page } from "playwright";
+
+type CheckViewport = (page: Page, width: number) => Promise<void>;
+
+export const mobileBrowserEnabled = Boolean(
+  (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env.DECK_MOBILE_BROWSER,
+);
 
 export async function withTailwindStyles(element: Element, check: () => void) {
   const { default: postcss } = await import("postcss");
@@ -15,9 +22,7 @@ export async function withTailwindStyles(element: Element, check: () => void) {
   }
 }
 
-export async function mobileLayout(element: Element, textSelector?: string) {
-  const env = (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env;
-  if (!env?.DECK_MOBILE_BROWSER) return;
+export async function withMobilePage(element: Element, check: (page: Page) => Promise<void>) {
   const name = "playwright";
   const { chromium } = await import(/* @vite-ignore */ name);
   const { default: postcss } = await import("postcss");
@@ -28,27 +33,48 @@ export async function mobileLayout(element: Element, textSelector?: string) {
   try {
     const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
     await page.setContent(`<style>${css}</style><main style="padding:16px">${html}</main>`);
-    const mobile = await page.evaluate(() => {
-      const main = document.querySelector("main")!;
-      const tables = [...main.querySelectorAll("table")];
-      const rows = tables.flatMap(table => [...table.querySelectorAll("tbody > tr")]);
-      return {
-        overflow: document.documentElement.scrollWidth > 390,
-        tables: tables.map(table => getComputedStyle(table).display),
-        rows: rows.map(row => getComputedStyle(row).display),
-        labels: [...main.querySelectorAll("td[data-label]")].filter(cell => getComputedStyle(cell).display !== "none")
-          .map(cell => [cell.getAttribute("data-label"), getComputedStyle(cell, "::before").content.replace(/^"|"$/g, "")]),
-        dialogs: [...main.querySelectorAll('[role="dialog"]')].map(dialog => {
-          const box = dialog.getBoundingClientRect();
-          return box.left >= 15 && box.right <= 375;
-        }),
-      };
-    });
-    expect(mobile.overflow).toBe(false);
-    expect(mobile.tables.every((display: string) => display === "block")).toBe(true);
-    expect(mobile.rows.every((display: string) => display === "flex" || display === "block")).toBe(true);
-    expect(mobile.labels.every(([label, content]: string[]) => label === content)).toBe(true);
-    expect(mobile.dialogs.every(Boolean)).toBe(true);
+    await check(page);
+  } finally {
+    await browser.close();
+  }
+}
+
+export async function mobileLayout(element: Element, textSelector?: string, breakpoint = 640, checkViewport?: CheckViewport) {
+  if (!mobileBrowserEnabled) return;
+  await withMobilePage(element, async page => {
+    const checkLayout = async (width: number) => {
+      await page.setViewportSize({ width, height: 844 });
+      return page.evaluate(() => {
+        const main = document.querySelector("main")!;
+        const tables = [...main.querySelectorAll("table")];
+        const rows = tables.flatMap(table => [...table.querySelectorAll("tbody > tr")]);
+        return {
+          overflow: document.documentElement.scrollWidth > window.innerWidth,
+          tables: tables.map(table => getComputedStyle(table).display),
+          rows: rows.map(row => getComputedStyle(row).display),
+          labels: [...main.querySelectorAll("td[data-label]")].filter(cell => getComputedStyle(cell).display !== "none")
+            .map(cell => {
+              const before = getComputedStyle(cell, "::before");
+              return [cell.getAttribute("data-label"), before.content.replace(/^"|"$/g, ""), before.display];
+            }),
+          dialogs: [...main.querySelectorAll('[role="dialog"]')].map(dialog => {
+            const box = dialog.getBoundingClientRect();
+            return box.left >= 15 && box.right <= window.innerWidth - 15;
+          }),
+        };
+      });
+    };
+    for (const width of [390, 640, 767, 768, 899, 900, 1024]) {
+      const layout = await checkLayout(width);
+      const cards = width < breakpoint;
+      expect(layout.overflow).toBe(false);
+      expect(layout.tables.every((display: string) => display === (cards ? "block" : "table"))).toBe(true);
+      expect(layout.rows.every((display: string) => cards ? display === "flex" || display === "block" : display === "table-row")).toBe(true);
+      expect(layout.labels.every(([label, content, display]) => cards ? label === content && display !== "none" : display === "none")).toBe(true);
+      expect(layout.dialogs.every(Boolean)).toBe(true);
+      await checkViewport?.(page, width);
+    }
+    await page.setViewportSize({ width: 390, height: 844 });
     if (textSelector) {
       const textBounds = await page.locator(textSelector).evaluateAll((elements: Element[]) => elements.map(element => {
         const cell = element.closest("td")!;
@@ -63,14 +89,10 @@ export async function mobileLayout(element: Element, textSelector?: string) {
       expect(textBounds.length).toBeGreaterThan(0);
       expect(textBounds.filter((entry: { fits: boolean }) => !entry.fits)).toEqual([]);
     }
-    await page.setViewportSize({ width: 1024, height: 844 });
-    expect(await page.locator("table").evaluateAll((tables: Element[]) => tables.every(table => getComputedStyle(table).display === "table"))).toBe(true);
-  } finally {
-    await browser.close();
-  }
+  });
 }
 
-export async function cardTable(table: Element, labels: string[], breakpoint = "sm") {
+export async function cardTable(table: Element, labels: string[], breakpoint = "sm", checkViewport?: CheckViewport) {
   expect(table.classList).toContain(`${breakpoint}:table`);
   const rows = [...table.querySelectorAll("tbody > tr")].filter(row => row.querySelector("td"));
   expect(rows.length).toBeGreaterThan(0);
@@ -79,7 +101,7 @@ export async function cardTable(table: Element, labels: string[], breakpoint = "
     expect(row.classList).toContain(`${breakpoint}:table-row`);
   }
   for (const label of labels) expect(table.querySelector(`td[data-label="${label}"]`)).not.toBeNull();
-  await mobileLayout(table);
+  await mobileLayout(table, undefined, breakpoint === "min-[900px]" ? 900 : breakpoint === "md" ? 768 : 640, checkViewport);
 }
 
 export async function containerTableLayout(element: Element, width: number) {

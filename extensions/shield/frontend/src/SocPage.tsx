@@ -106,6 +106,10 @@ const RPM_OSTREE_INSTALL = "rpm-ostree install clamav clamav-update lynis fail2b
 interface HostRow {
   host_id: string;
   host_name: string;
+  realtime_notice?: string | null;
+  realtime_configured?: boolean;
+  realtime_requested?: boolean;
+  realtime_reset?: { changed_at: string | null } | null;
   host_status: string;
   reachable?: boolean;
   rpm_ostree?: boolean;
@@ -117,6 +121,7 @@ interface HostRow {
   /** Dasselbe Datum als Zeitstempel (Ortszeit des Servers, als UTC gelesen); `null`, wenn es unlesbar war. */
   signature_ts?: number | null;
   freshclam_active?: boolean | null;
+  init_system?: "systemd" | "openrc" | "none";
   /** Ganze Tage seit dem Bau der Signaturen; fehlt oder `null` = unbekannt. */
   signature_age_days?: number | null;
   signature_stale?: boolean | null;
@@ -125,9 +130,8 @@ interface HostRow {
   last_scan: ScanRow | null;
   /** Offene Funde des Servers (auch vom Wächter); dieselbe Quelle wie „Bedrohungen“ oben. Fehlt bei älteren Versionen. */
   open_findings?: number;
-  /** Was aus den Funden des letzten befallenen Scans wurde: "open", "quarantined", "accepted" (als harmlos markiert),
-   * "cleaned" (gelöscht) oder null. */
-  last_scan_outcome?: "open" | "quarantined" | "accepted" | "cleaned" | null;
+  /** Was aus den Funden des letzten befallenen Scans wurde. */
+  last_scan_outcome?: "open" | "quarantined" | "excluded" | "accepted" | "cleaned" | null;
   last_audit: AuditSummary | null;
   /** Letztes erfolgreiches Audit; bleibt sichtbar, wenn das neueste gescheitert ist. */
   last_ok_audit?: AuditSummary | null;
@@ -135,6 +139,9 @@ interface HostRow {
   auditing: boolean;
   /** Laufendes Audit (fehlt bei älteren Versionen). */
   audit_run?: AuditRun | null;
+  os_id?: string;
+  pentest_system?: boolean;
+  pentest_tools_excluded?: boolean;
 }
 
 interface Overview {
@@ -283,6 +290,7 @@ export function hostScanBadge(h: Pick<HostRow, "last_scan" | "open_findings" | "
   if (open > 0) return { label: count(open, "offene Bedrohung", "offene Bedrohungen"), tone: "bad" };
   if (!h.last_scan) return null;
   if (h.last_scan.status === "infected" && h.last_scan_outcome === "quarantined") return { label: "in Quarantäne", tone: "warn" };
+  if (h.last_scan.status === "infected" && h.last_scan_outcome === "excluded") return { label: "Funde per Ordnerausschluss ausgeblendet", tone: "neutral" };
   if (h.last_scan.status === "infected" && h.last_scan_outcome === "accepted") return { label: "als harmlos markiert", tone: "neutral" };
   if (h.last_scan.status === "infected" && h.last_scan_outcome === "cleaned") return { label: "bereinigt", tone: "good" };
   return SCAN_STATUS[h.last_scan.status] ?? { label: h.last_scan.status, tone: "neutral" };
@@ -645,7 +653,7 @@ export function SocPage(): JSX.Element {
       )}
       {tab === "overview" && !overview && !error && <p className="text-sm text-white/50">Lade …</p>}
       {tab === "scans" && <ScansTab hosts={overview?.hosts ?? []} canManage={canManage} onStarted={() => loadOverview()} />}
-      {tab === "quarantine" && <QuarantineTab canManage={canManage} onChanged={() => loadOverview()} />}
+      {tab === "quarantine" && <QuarantineTab canManage={canManage} hosts={overview?.hosts ?? []} onChanged={() => loadOverview()} />}
       {tab === "hardening" && <HardeningTab canManage={canManage} hosts={overview?.hosts ?? []} onAudit={(ids) => void (ids === "all" ? confirmAll("audit") : startAudit(ids))} />}
       {tab === "updates" && <UpdatesTab canManage={canManage} />}
       {tab === "guard" && <GuardTab canManage={canManage} />}
@@ -679,6 +687,12 @@ function SideLink({ title, text, tone, onClick }: { title: string; text: string;
 type InstallPackage = "clamav" | "lynis" | "signatures";
 
 const INSTALL_NAME: Record<InstallPackage, string> = { clamav: "ClamAV", lynis: "Lynis", signatures: "Signaturen" };
+const MANUAL_SIGNATURE_HINT = <>Virensignaturen bei Bedarf auf dem Server mit <code>sudo freshclam</code> aktualisieren.</>;
+
+function signatureUpdateHint(initSystem: "systemd" | "openrc" | "none" | undefined) {
+  if (initSystem === "systemd") return null;
+  return initSystem ? MANUAL_SIGNATURE_HINT : "Systemdienst für Signaturupdates unbekannt.";
+}
 
 const installKey = (hostId: string, pkg: InstallPackage) => `${hostId}:${pkg}`;
 
@@ -847,15 +861,16 @@ function OverviewTab({
             <ul className="divide-y divide-white/[0.06]">
               {attention.map((a) => {
                 const host = overview.hosts.find((h) => h.host_id === a.host_id);
+                const hint = a.kind === "signatures" ? signatureUpdateHint(host?.init_system) : null;
                 return (
                   <li key={`${a.kind}-${a.host_id}`} className="flex flex-wrap items-center gap-3 px-5 py-3 text-sm">
                     <span aria-hidden="true" className={`h-2 w-2 flex-none rounded-full ${a.tone === "warn" ? "bg-amber-300" : "bg-white/40"}`} />
                     {/* `flex-1` hätte Grundbreite 0: Der Knopf bliebe am Handy daneben und quetschte den Text. */}
                     <div className="min-w-0 flex-[1_1_14rem]" data-testid={`attention-text-${a.kind}-${a.host_id}`}>
                       <p className="break-words font-medium">{a.title}</p>
-                      <p className="text-xs text-white/50">{a.hint}</p>
+                      <p className="text-xs text-white/50">{hint ?? a.hint}</p>
                     </div>
-                    {canManage && host && a.kind === "signatures" && (
+                    {canManage && host?.init_system === "systemd" && a.kind === "signatures" && (
                       <Button small disabled={installRunning(host.host_id, "signatures")} onClick={() => onInstall(host, "signatures")}>
                         {installRunning(host.host_id, "signatures") ? installRunningLabel("signatures") : a.action_label}
                       </Button>
@@ -961,7 +976,16 @@ function OverviewTab({
                             {h.signature_stale === true && <span className="text-amber-300"> · {ageText(h.signature_age_days ?? 0)} alt</span>}
                             {h.signature_stale == null && <span className="text-amber-300"> · Alter unbekannt</span>}
                             {h.freshclam_active === false && <span className="text-amber-300"> · Auto-Update aus</span>}
+                            {h.freshclam_active == null && h.init_system === "openrc" && (
+                              <span className="text-amber-300"> · Status der Auto-Updates unbekannt</span>
+                            )}
+                            {h.freshclam_active == null && h.init_system === "none" && (
+                              <span className="text-amber-300"> · installiert, kein unterstützter Systemdienst</span>
+                            )}
                           </p>
+                          {h.init_system !== "systemd" && (
+                            <p className="mt-0.5 text-xs text-white/50">{signatureUpdateHint(h.init_system)}</p>
+                          )}
                         </>
                       ) : h.reachable === false ? <Badge>unbekannt</Badge> : <Badge tone="bad">nicht installiert</Badge>}
                     </td>
@@ -975,7 +999,7 @@ function OverviewTab({
                       {canManage && (
                         <div className="mt-2 flex flex-wrap gap-1 sm:mt-0 sm:justify-end">
                           {h.clamav_installed && <Button small onClick={() => onScan(h)} disabled={h.scanning}>Scannen</Button>}
-                          {h.clamav_installed && (
+                          {h.clamav_installed && h.init_system === "systemd" && (
                             <Button small variant="ghost" title="Die Liste bekannter Schadprogramme jetzt aktualisieren" disabled={installRunning(h.host_id, "signatures")} onClick={() => onInstall(h, "signatures")}>
                               {installRunning(h.host_id, "signatures") ? installRunningLabel("signatures") : "Signaturen"}
                             </Button>
@@ -1196,7 +1220,7 @@ const isExcludableFolder = (folder: string) =>
 const EXCLUDED_NOTE = /^Der Ordner (.+) ist auf allen Servern von den Scans ausgenommen\.$/;
 
 function excludedFolder(f: { note?: string | null }): string | null {
-  return f.note?.match(EXCLUDED_NOTE)?.[1] ?? null;
+  return f.note?.split("\n").pop()?.match(EXCLUDED_NOTE)?.[1] ?? null;
 }
 
 /** Ordner, in denen je Server viele Funde offen sind, der größte zuerst. */
@@ -1221,22 +1245,50 @@ function crowdedFolders(findings: Finding[], listed: number = findings.length): 
   return crowded.sort((a, b) => b.n - a.n);
 }
 
-function QuarantineTab({ canManage, onChanged }: { canManage: boolean; onChanged: () => void }) {
+function QuarantineTab({ canManage, hosts, onChanged }: { canManage: boolean; hosts: HostRow[]; onChanged: () => void }) {
+  const hostFilter = useContext(HostFilter);
   const page = usePageActions();
   const { keys: { busy }, signal: unmountSignal } = page;
   const [items, setItems] = useState<Finding[] | null>(null);
   const [filter, setFilter] = useState<"active" | "all">("active");
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<{ message: string; cursor: string | null } | null>(null);
+  const [total, setTotal] = useState<number | null>(null);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const request = useRef(0);
 
-  const load = useCallback(() => {
-    call<Finding[]>(`${API}/findings`)
-      .then((rows) => { setItems(rows); setLoadError(null); })
-      .catch((err: unknown) => setLoadError(errorText(err)));
-  }, []);
-  useEffect(() => { load(); }, [load]);
+  const loadPage = useCallback(async (cursor: string | null = null) => {
+    const current = ++request.current;
+    const params = new URLSearchParams({ limit: "1000", active_only: String(filter === "active") });
+    if (hostFilter) params.set("host", hostFilter);
+    if (cursor !== null) params.set("cursor", cursor);
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const result = await call<{ items: Finding[]; total: number; next_cursor: string | null } | Finding[]>(`${API}/findings/page?${params}`);
+      if (current !== request.current) return;
+      const rows = Array.isArray(result) ? result : result.items;
+      setItems((previous) => cursor !== null ? [...new Map([...(previous ?? []), ...rows].map((row) => [row.id, row])).values()] : rows);
+      setTotal(Array.isArray(result) ? null : result.total);
+      setNextCursor(Array.isArray(result) ? null : result.next_cursor);
+    } catch (err) {
+      if (current === request.current) setLoadError({ message: errorText(err), cursor });
+    } finally {
+      if (current === request.current) setLoading(false);
+    }
+  }, [hostFilter, filter]);
+  const load = useCallback(() => { void loadPage(); }, [loadPage]);
+  useEffect(() => {
+    setItems(null);
+    setTotal(null);
+    setNextCursor(null);
+    load();
+    return () => { request.current++; };
+  }, [load]);
   useReloadWhenSettled(busy, load);
 
   const hostItems = useForHost(items ?? []);
+  const hostRows = useForHost(hosts);
   const visible = useMemo(
     () => hostItems.filter((f) => filter === "all" || f.status === "detected" || f.status === "quarantined"),
     [hostItems, filter],
@@ -1268,8 +1320,8 @@ function QuarantineTab({ canManage, onChanged }: { canManage: boolean; onChanged
     const ok = await deck().confirmDialog(
       `Den Ordner „${g.folder}“ samt Unterordnern auf ALLEN Servern von den Scans ausnehmen und die ${folderCount(g, "offenen Fund", "offenen Funde")} auf ${g.host_name} darin schließen? `
       + "Der Ordner wird dann nirgends mehr geprüft, auch nicht vom Echtzeit-Wächter (der übernimmt es erst, wenn er neu eingeschaltet wird). "
-      + "Offene Funde in diesem Ordner auf anderen Servern bleiben offen. Zurück geht es unter Einstellungen, „Ausgenommene Ordner“; "
-      + "die geschlossenen Funde öffnest du bei „Ignoriert“ mit „Alle Funde dieses Ordners wieder beachten“ oder einzeln mit „Wieder beachten“.",
+      + "Offene Funde in diesem Ordner werden auf allen Servern geschlossen. Entfernst du den Ausschluss unter Einstellungen, „Ausgenommene Ordner“, "
+      + "erscheinen sie sofort wieder als offen, ohne neuen Scan.",
       { danger: true, confirmLabel: "Ordner ausnehmen" },
     );
     if (!ok) return;
@@ -1301,16 +1353,59 @@ function QuarantineTab({ canManage, onChanged }: { canManage: boolean; onChanged
     onChanged();
   }
 
-  const failed = loadError ? <LoadError what="Die Liste der Funde" error={loadError} onRetry={load} /> : null;
+  async function setPentestFolders(host: HostRow, enabled: boolean) {
+    const question = enabled
+      ? `Die fest hinterlegten Werkzeug-Ordner auf ${host.host_name} von Scans ausnehmen und alle offenen Funde darin schließen? Die Ausnahme gilt nur für diesen Server und lässt sich hier wieder rückgängig machen.`
+      : `Die Werkzeug-Ordner auf ${host.host_name} wieder prüfen und die dadurch geschlossenen Funde wieder öffnen?`;
+    const ok = await deck().confirmDialog(question, { danger: enabled, confirmLabel: enabled ? "Werkzeug-Ordner ausnehmen" : "Wieder prüfen" });
+    if (!ok) return;
+    await track(page, `pentest:${host.host_id}`, host.host_name, enabled ? "Die Werkzeug-Ordner werden ausgenommen …" : "Die Werkzeug-Ordner werden wieder geprüft …", async (): Promise<ActionResult> => {
+      const done = await call<{ changed: number }>(`${API}/findings/pentest-folders`, { method: "POST", body: JSON.stringify({ host_id: host.host_id, os_id: host.os_id ?? "", enabled }) });
+      return { kind: "ok", text: `${count(done.changed, "Fund", "Funde")} ${enabled ? "geschlossen" : "wieder geöffnet"}.` };
+    });
+    load();
+    onChanged();
+  }
+
+  async function switchRealtime(host: HostRow, enable: boolean) {
+    const label = enable ? "Echtzeit einschalten" : "Auf Intervall umstellen";
+    const question = enable
+      ? `Den Viren-Wächter auf ${host.host_name} in Echtzeit einschalten?`
+      : `Den Viren-Wächter auf ${host.host_name} von Echtzeit auf Intervall umstellen?`;
+    if (!await deck().confirmDialog(question, { confirmLabel: label })) return;
+    await track(page, `realtime:${host.host_id}`, host.host_name, "Der Viren-Wächter wird umgestellt …", () =>
+      proposeAndApprove(`${API}/realtime/${encodeURIComponent(host.host_id)}`, { enable }, "medium", unmountSignal()),
+    );
+    onChanged();
+  }
+
+  async function resetRealtimeBinding(host: HostRow, changedAt: string | null) {
+    const confirmed = await deck().confirmDialog(
+      `Bestätigst du, dass der bisherige Echtzeit-Wächter für ${host.host_name} auf dem ursprünglichen Server außer Betrieb ist? `
+      + "Deck löst nur die gespeicherte Bindung. Einen noch laufenden Wächter musst du auf dem Server ausschalten.",
+      { danger: true, confirmLabel: "Wächter-Bindung lösen" },
+    );
+    if (!confirmed) return;
+    await track(page, `realtime:${host.host_id}`, host.host_name, "Die Wächter-Bindung wird gelöst …", async (): Promise<ActionResult> => {
+      await call(`${API}/realtime/${encodeURIComponent(host.host_id)}/reset-binding`, {
+        method: "POST", body: JSON.stringify({ confirm_stopped: true, changed_at: changedAt }),
+      });
+      return { kind: "ok", text: "Die Wächter-Bindung wurde gelöst." };
+    });
+    onChanged();
+  }
+
+  const failed = loadError ? <LoadError
+    what={loadError.cursor === null ? "Die Liste der Funde" : "Die nächste Seite der Fundliste"}
+    error={loadError.message}
+    onRetry={() => void loadPage(loadError.cursor)}
+  /> : null;
   if (!items) return failed ?? <p className="text-sm text-white/50">Lade …</p>;
-  if (failed) {
-    // Eine ältere Liste bleibt sichtbar, aber mit dem Hinweis davor: sie kann veraltet sein.
+  if (failed && loadError?.cursor === null) {
     return <>{failed}{items.length > 0 && <p className="text-xs text-white/45">Zuletzt geladener Stand: {count(items.length, "Eintrag", "Einträge")}.</p>}</>;
   }
-  if (items.length === 0) {
-    return <EmptyState icon="package" title="Keine Funde" text="Bisher wurde keine Schadsoftware gefunden. Funde landen hier – bei aktivierter automatischer Quarantäne sind sie sofort unschädlich gemacht." />;
-  }
-  const mayExclude = canManage && deck().hasPermission("hosts.execute") && deck().hasPermission("extensions.manage");
+  const maySwitchRealtime = canManage && deck().hasPermission("hosts.execute");
+  const mayExclude = maySwitchRealtime && deck().hasPermission("extensions.manage");
   const crowded = mayExclude ? crowdedFolders(hostItems, items.length) : [];
   const reopenShown = new Set<string>();
   const findingFolder = (f: Finding) => f.path.slice(0, f.path.lastIndexOf("/"));
@@ -1323,8 +1418,43 @@ function QuarantineTab({ canManage, onChanged }: { canManage: boolean; onChanged
     reopenShown.add(key);
     return true;
   };
+  const filterSelect = (
+    <select aria-label="Filter" value={filter} onChange={(e) => setFilter(e.target.value as typeof filter)} className={`${inputClass} w-auto py-1 text-xs`}>
+      <option value="active">Offen &amp; in Quarantäne</option>
+      <option value="all">Alle, inkl. erledigt</option>
+    </select>
+  );
   return (
     <>
+      {hostRows.filter((h) => h.pentest_system || h.pentest_tools_excluded || h.realtime_configured).map((host) => {
+        const changing = busy.has(`pentest:${host.host_id}`) || busy.has(`realtime:${host.host_id}`);
+        const reset = host.realtime_reset;
+        const hasToolFolders = host.pentest_system || host.pentest_tools_excluded;
+        const title = host.pentest_system ? "Pentest-System erkannt"
+          : hasToolFolders ? "Werkzeug-Ausnahmen gespeichert" : "Viren-Wächter";
+        return (
+          <Card key={host.host_id} title={title} className="mb-4">
+            <p className="mb-1 text-sm font-medium">{host.host_name}</p>
+            {hasToolFolders && <p className="text-sm text-amber-200/90">{host.pentest_system
+              ? "Dieser Server ist ein Pentest-System. Die Funde unter /usr/share stammen meist aus mitgelieferten Werkzeugen."
+              : "Gespeicherte Werkzeug-Ausnahmen gelten nur für das geprüfte SSH-Ziel. Du kannst sie hier zurücknehmen."}</p>}
+            {host.realtime_notice && <p className="mt-2 text-sm text-amber-200/90" role="status">{host.realtime_notice}</p>}
+            {reset && <p className="mt-2 text-sm text-amber-200/90" role="status">Die gespeicherte Wächter-Bindung passt nicht zum bestätigten SSH-Ziel. Ein Admin kann sie nach der Außerbetriebnahme lösen.</p>}
+            {mayExclude && hasToolFolders && host.realtime_requested && !reset && <p className="mt-2 text-sm text-white/70">Stelle den Viren-Wächter auf Intervall, um die Werkzeug-Ausnahmen zu ändern.</p>}
+            <div className="mt-2 flex flex-wrap gap-2">
+              {mayExclude && hasToolFolders && !host.realtime_requested && <Button small disabled={changing} onClick={() => void setPentestFolders(host, !host.pentest_tools_excluded)}>
+                {host.pentest_tools_excluded ? "Werkzeug-Ordner wieder prüfen" : "Werkzeug-Ordner dieses Systems ausnehmen"}
+              </Button>}
+              {mayExclude && reset && <Button small disabled={changing} onClick={() => void resetRealtimeBinding(host, reset.changed_at)}>
+                Wächter-Bindung lösen
+              </Button>}
+              {maySwitchRealtime && !reset && host.realtime_requested !== undefined && <Button small disabled={changing} onClick={() => void switchRealtime(host, !host.realtime_requested)}>
+                {host.realtime_requested ? "Auf Intervall umstellen" : "Echtzeit einschalten"}
+              </Button>}
+            </div>
+          </Card>
+        );
+      })}
       {crowded.map((g) => (
         <Card key={`${g.host_id}${g.folder}`} title={`${folderCount(g, "Fund", "Funde")} in einem Ordner`} className="mb-4">
           <p className="text-sm text-amber-200/90" data-testid="crowded-folder">
@@ -1337,17 +1467,22 @@ function QuarantineTab({ canManage, onChanged }: { canManage: boolean; onChanged
           </div>
         </Card>
       ))}
-      <Card
+      {items.length === 0 ? (
+        <>
+          <div className="mb-3 flex justify-end">{filterSelect}</div>
+          <EmptyState icon="package" title="Keine Funde" text="Für diesen Filter sind keine Funde vorhanden." />
+        </>
+      ) : <Card
         title="Funde & Quarantäne"
         description="Dateien in Quarantäne sind unlesbar und nicht ausführbar (Rechte 000) im Tresor auf dem Server, auf dem sie gefunden wurden."
         padded={false}
-        actions={
-          <select aria-label="Filter" value={filter} onChange={(e) => setFilter(e.target.value as typeof filter)} className={`${inputClass} w-auto py-1 text-xs`}>
-            <option value="active">Offen &amp; in Quarantäne</option>
-            <option value="all">Alle, inkl. erledigt</option>
-          </select>
-        }
+        actions={filterSelect}
       >
+        {failed && <div className="px-5 pt-3">{failed}</div>}
+        {nextCursor !== null && <div className="flex items-center justify-between gap-3 px-5 py-3 text-sm" role="status">
+          <span>{items.length.toLocaleString("de-DE")}{total !== null && total > items.length ? ` von ${total.toLocaleString("de-DE")}` : ""} angezeigt</span>
+          {!failed && <Button small disabled={loading} onClick={() => void loadPage(nextCursor)}>{loading ? "Lade …" : "Weitere Funde laden"}</Button>}
+        </div>}
         <ul className="divide-y divide-white/[0.05]" data-testid="findings">
           {visible.length === 0 && <li className="px-5 py-6 text-sm text-white/50">Nichts offen.</li>}
           {visible.map((f) => {
@@ -1390,7 +1525,7 @@ function QuarantineTab({ canManage, onChanged }: { canManage: boolean; onChanged
             );
           })}
         </ul>
-      </Card>
+      </Card>}
     </>
   );
 }

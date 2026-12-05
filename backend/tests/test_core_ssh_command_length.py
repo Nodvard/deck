@@ -87,6 +87,7 @@ async def test_no_command_line_is_longer_than_the_limit(size, char):
     conn = _Conn()
     await ssh.run(conn, command)
     [(sent, options)] = conn.runs
+    assert options["env"] == {"TERM": "dumb"}
     assert len(sent.encode()) <= ssh.INLINE_COMMAND_MAX
     if size <= ssh.INLINE_COMMAND_MAX:
         assert sent == command and "input" not in options

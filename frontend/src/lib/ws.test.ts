@@ -122,6 +122,31 @@ describe("WS-Client -- abgelöste Verbindungen", () => {
     }
   });
 
+  it("meldet das bestätigte Abo auch nach erneutem Verbinden", () => {
+    vi.useFakeTimers();
+    const subscribed = vi.fn();
+    const unsubscribe = wsClient.subscribe("events", () => {}, subscribed);
+    try {
+      const first = FakeSocket.instances[0];
+      first.receive({ type: "auth_ok" });
+      first.receive({ type: "subscribed", channel: "events" });
+      expect(subscribed).toHaveBeenCalledTimes(1);
+
+      fireClose(first);
+      vi.advanceTimersByTime(500);
+      const second = FakeSocket.instances[1];
+      second.receive({ type: "auth_ok" });
+      second.receive({ type: "subscribed", channel: "events", payload: { subscribed: false } });
+      expect(subscribed).toHaveBeenCalledTimes(1);
+      second.receive({ type: "subscribed", channel: "events" });
+      expect(subscribed).toHaveBeenCalledTimes(2);
+    } finally {
+      unsubscribe();
+      wsClient.disconnect();
+      vi.useRealTimers();
+    }
+  });
+
   it("nach disconnect während eines geplanten Wiederverbindens klappt das nächste Wiederverbinden", () => {
     vi.useFakeTimers();
     try {

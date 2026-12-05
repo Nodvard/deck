@@ -2985,6 +2985,48 @@ async def test_event_handler_does_not_act_in_the_name_of_the_publisher(tmp_path,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("background", ["event", "factory", "coroutine"])
+async def test_extension_background_work_has_no_manual_job_context(tmp_path, db_session, background):
+    from nodvard_sdk import current_job_actor, current_job_trigger
+    from nodvard_sdk.types import Event
+
+    from nodvard_deck.core.scheduler import SchedulerService
+    from nodvard_deck.services import jobs
+
+    _, loaded, ctx = _build(tmp_path)
+    scheduler = SchedulerService()
+    scheduler.configure(tmp_path / "runs")
+    job = await jobs.upsert_job(
+        db_session, ext_id=None, ext_job_key="test-background", name="Test", kind="core",
+        schedule="*/5 * * * *", params={}, enabled=True,
+    )
+    await db_session.commit()
+    actor = Actor.user("u-1")
+    seen = []
+
+    async def observe(event=None):
+        seen.append((current_job_actor(), current_job_trigger()))
+
+    async def handler():
+        seen.append((current_job_actor(), current_job_trigger()))
+        if background == "event":
+            await ctx.events.publish(Event(name="test-ext.changed", payload={}))
+        else:
+            target = observe if background == "factory" else observe()
+            ctx.spawn(target, name="observe", restart=False)
+            await loaded.tasks[-1].task
+        seen.append((current_job_actor(), current_job_trigger()))
+
+    ctx.events.subscribe("test-ext.changed", observe)
+    try:
+        run_id = await scheduler.trigger_now(job, handler, actor=actor)
+    finally:
+        ctx.events.unsubscribe_all()
+    assert (await jobs.get_run(db_session, run_id)).status == "succeeded"
+    assert seen == [(actor, "manual"), (None, None), (actor, "manual")]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["mfa.failed", "system.update.requested"])
 async def test_audit_handle_refuses_core_actions_also_with_an_actor(tmp_path, db_session, action):
     """Auch mit `actor=` (der Mensch hinter dem Klick, aber auch ein von Hand gebautes `Actor`-Objekt, etwa als

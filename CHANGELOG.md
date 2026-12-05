@@ -10,6 +10,32 @@ shown inside Nodvard Deck under *Settings → About Nodvard Deck*. This file is 
 
 ## [Unreleased]
 
+## [0.15.1] – 2026-12-05
+
+A bugfix release without new features. Shield handles updates, scans and ports more reliably, and there are security
+fixes for permissions and the login throttle.
+
+### Security
+
+- Error texts and output of runs, and the raw output of virus scans, require the permission to run server commands.
+- All Shield jobs started from the job list require the Shield management permission; a deferred reboot stays subject to approval until a new check no longer reports a reboot need.
+- Approving a container port requires proof that the socket belongs to the container. Findings with unsafe file paths stay open even in excluded folders.
+- Guessing an account's password from a few networks no longer blocks other networks; limits apply per user name.
+- Custom roles can no longer change notifications of accounts they cannot see, and the actions page reloads its data after switching accounts.
+- Navigation uses a library version with current security fixes.
+
+### Fixed
+
+- Shield update runs are matched and resumed correctly after a Deck restart, and updates for other servers continue if one server answers too late.
+- Long deep scans stopped after 4 hours; the time limit can now be set from 1 to 168 hours. Scan aborts name the reason.
+- Shield finding lists load in pages of up to 1000 entries, and findings in excluded folders are closed and reopened correctly.
+- Shield groups changing high ports of a Home Assistant container and ties port approvals to the container ID.
+- ClamAV, Lynis and the Ubuntu CVE check are detected and processed more reliably, also with terminal control sequences.
+- Proxmox shows sizes, task warnings, unreachable nodes, templates and locks correctly.
+- NPMplus sign-in works with cookie-only sessions and requires HTTPS before Deck sends the password.
+- The command palette, SSH file search, terminal sorting and the actions page behave correctly in more edge cases.
+- If the Shield helper may only be used via sudo, run the server setup command again to update it to version 39.
+
 ## [0.15.0] – 2026-11-28
 
 Gameserver can host bots, Docker shows recent events, and Shield can take snapshots before Proxmox guest updates.

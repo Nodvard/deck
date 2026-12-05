@@ -82,6 +82,82 @@ beforeEach(() => {
 });
 
 describe("Einbruchschutz", () => {
+  it.each([true, false])("nennt Container und Freigabeumfang (im Netz erreichbar=%s)", async (isPublic) => {
+    const ports = ["ha-a", "ha-b"].map((container, i) => ({
+      key: `tcp/dyn/home-assistant/${container}`, container, proto: "tcp", address: isPublic ? "0.0.0.0" : "127.0.0.1",
+      port: 45001 + i, process: "python3", public: isPublic, new: i === 1, dynamic: true, count: 1,
+    }));
+    const base = OVERVIEW.hosts[0];
+    const overview: GuardOverview = { ...OVERVIEW, hosts: [{ ...base, view: { ...base.view!, ports } }] };
+    const event: SecurityEvent = {
+      ...EVENTS[0], severity: isPublic ? "warning" : "info",
+      title: "Neuer offener Port: wechselnde Ports/tcp (python3)", detail: { ports: [ports[1]] },
+    };
+    const calls: Call[] = [];
+    const fallback = mockFetch(calls);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input.toString();
+      if (url.endsWith("/defender/guard")) return new Response(JSON.stringify(overview), { status: 200 });
+      if (url.endsWith("/defender/events")) return new Response(JSON.stringify([event]), { status: 200 });
+      return fallback(input, init);
+    }));
+    confirmDialog.mockResolvedValue(false);
+    render(<GuardTab canManage />);
+    const host = within(await screen.findByTestId("guard-h-pve2"));
+    expect(host.getByText(/Container „ha-a“/)).toBeInTheDocument();
+    expect(host.getByText(/Container „ha-b“/)).toBeInTheDocument();
+    const ev = within(screen.getByTestId("event-ev1"));
+    fireEvent.click(ev.getByText("Details"));
+    expect(ev.getByText(/Container „ha-b“/)).toBeInTheDocument();
+    expect(ev.queryByText(/Container „ha-a“/)).toBeNull();
+    fireEvent.click(ev.getByRole("button", { name: "Ist in Ordnung" }));
+    await waitFor(() => expect(confirmDialog).toHaveBeenCalledTimes(1));
+    expect(confirmDialog.mock.calls[0][0]).toContain(
+      `Alle ${isPublic ? "" : "lokalen "}hohen TCP-Ports dieser Instanz von „ha-b“ gelten danach als bekannt, auch künftig geöffnete.`,
+    );
+    expect(confirmDialog.mock.calls[0][0]).not.toContain("ha-a");
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+  });
+
+  it.each([
+    [null, true], [null, false], ["h-pve2", true], ["h-pve2", false],
+  ] as const)("erklärt Containerfreigaben bei „Alle abhaken“ (Server=%s, bestätigt=%s)", async (hostId, approved) => {
+    const event: SecurityEvent = {
+      ...EVENTS[0],
+      detail: { ports: [{
+        key: "tcp/dyn/home-assistant/ha-a", container: "ha-a", proto: "tcp", address: "0.0.0.0",
+        port: 45001, process: "python3", public: true, new: true, dynamic: true, count: 1,
+      }] },
+    };
+    const calls: Call[] = [];
+    const fallback = mockFetch(calls);
+    const visible = [event];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input.toString();
+      if (url.startsWith("/api/v1/ext/shield/defender/events") && (init?.method ?? "GET") === "GET") {
+        calls.push({ url, method: "GET", body: null });
+        return new Response(JSON.stringify(visible), { status: 200 });
+      }
+      return fallback(input, init);
+    }));
+    let answer!: (approved: boolean) => void;
+    confirmDialog.mockReturnValue(new Promise<boolean>((resolve) => { answer = resolve; }));
+    render(<HostFilter.Provider value={hostId}><GuardTab canManage /></HostFilter.Provider>);
+    await screen.findByTestId("event-ev1");
+    fireEvent.click(screen.getByRole("button", { name: "Alle abhaken" }));
+    await waitFor(() => expect(confirmDialog).toHaveBeenCalledTimes(1));
+    expect(confirmDialog.mock.calls[0][0]).toContain("Die Freigabe gilt je Containerinstanz und Protokoll, auch für künftig geöffnete hohe Ports.");
+    expect(confirmDialog.mock.calls[0][0]).toContain("Lokale Hinweise geben lokale Ports frei. Warnungen zu im Netz erreichbaren Containerports geben alle hohen Ports der jeweiligen Gruppe frei.");
+    expect(calls.filter((c) => c.method === "POST")).toEqual([]);
+    visible.push({ ...event, id: "ev-late" });
+    fireEvent.click(screen.getByRole("checkbox", { name: /erledigte/i }));
+    await screen.findByTestId("event-ev-late");
+    await act(async () => { answer(approved); });
+    expect(calls.filter((c) => c.method === "POST").map((c) => [c.url.split("/defender")[1], c.body])).toEqual(
+      approved ? [[`/events/acknowledge-all${hostId ? `?host=${hostId}` : ""}`, { event_ids: ["ev1"] }]] : [],
+    );
+  });
+
   it("bindet die Einstellungskarte beim Server ein und lädt ihre Werte erst beim Öffnen", async () => {
     const calls: Call[] = [];
     vi.stubGlobal("fetch", mockFetch(calls));
@@ -90,6 +166,19 @@ describe("Einbruchschutz", () => {
     expect(host.getByRole("button", { name: "Fail2ban-Einstellungen" })).toBeInTheDocument();
     expect(within(screen.getByTestId("guard-h-pi")).queryByRole("button", { name: "Fail2ban-Einstellungen" })).toBeNull();
     expect(calls.filter((c) => c.url.endsWith("/fail2ban"))).toEqual([]);
+  });
+
+  it("zeigt eine fehlgeschlagene Portabfrage in der Serverkarte", async () => {
+    const base = OVERVIEW.hosts[0];
+    const overview = { ...OVERVIEW, hosts: [{ ...base, view: { ...base.view!, ports: [], ports_unavailable: true } }] };
+    const fallback = mockFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) =>
+      input.toString().endsWith("/defender/guard") ? new Response(JSON.stringify(overview), { status: 200 }) : fallback(input, init),
+    ));
+    render(<GuardTab canManage />);
+    const host = within(await screen.findByTestId("guard-h-pve2"));
+    expect(host.getByText("Offene Ports konnten nicht geprüft werden.")).toBeInTheDocument();
+    expect(host.queryByText("keine gefunden")).toBeNull();
   });
 
   it("zeigt SSH-Härtung und Fail2ban-Einstellungen gemeinsam beim Server", async () => {
@@ -325,7 +414,7 @@ describe("Einbruchschutz", () => {
     await screen.findByTestId("guard-h-pve2");
     fireEvent.click(screen.getByRole("button", { name: "Alle abhaken" }));
     await screen.findByText("Ereignisse: 2 abgehakt.");
-    expect(confirmDialog.mock.calls[0][0]).toMatch(/^Alle offenen Ereignisse von „pve2“ abhaken\?/);
+    expect(confirmDialog.mock.calls[0][0]).toMatch(/^Angezeigte offene Ereignisse von „pve2“ abhaken \(2\)\?/);
     expect(calls.filter((c) => c.method === "POST").map((c) => c.url.split("/defender")[1])).toEqual(["/events/acknowledge-all?host=h-pve2"]);
   });
 
@@ -355,7 +444,9 @@ describe("Einbruchschutz", () => {
     render(<GuardTab canManage />);
     await screen.findByTestId("guard-h-pve2");
     fireEvent.click(screen.getByRole("button", { name: "Alle abhaken" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent(/Ereignisse: 1 abgehakt, 1 bleibt offen, weil ein Server/);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Ereignisse: 1 abgehakt, 1 bleibt offen. Bestätige die offenen Ereignisse einzeln, um den Grund zu sehen.",
+    );
   });
 
   it("zeigt den Grund, wenn ein Server beim Bestätigen nicht antwortet", async () => {

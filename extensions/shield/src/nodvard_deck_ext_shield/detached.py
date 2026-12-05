@@ -9,6 +9,8 @@ import re
 import shlex
 from dataclasses import dataclass
 
+from nodvard_sdk import strip_terminal_control_sequences
+
 # Je Lauf liegen dort <run_id>.log (Ausgabe), .rc (Rückgabecode, erst am Ende) und .pid.
 JOB_DIR = "/var/lib/nexus-updates"
 KEEP_DAYS = 30
@@ -36,7 +38,7 @@ _LABEL_RE = re.compile(r"^[A-Za-z ]+$")
 _DIR_RE = re.compile(r"^/[A-Za-z0-9._/-]*$")
 _PID_RE = re.compile(r"^@@pid=(\d+)$", re.MULTILINE)
 _METHOD_RE = re.compile(r"^@@method=([a-z-]+)$", re.MULTILINE)
-_RC_RE = re.compile(r"^@@rc=(-?\d*)$")
+_RC_RE = re.compile(r"@@rc=(-?[0-9]+)")
 
 # apt hält Pakete zurück, deren Update andere ersetzen oder entfernen müsste. Der Abschnitt steht früh im Protokoll
 # und fehlt bei langen Läufen im Ende (`tail -c`); die Abfrage zieht ihn darum in eine Zeile `@@kept-back: a b c`.
@@ -145,7 +147,7 @@ def poll_command(run_id: str, *, base_dir: str = JOB_DIR) -> str:
         f"awk '{_KEPT_AWK}' \"$d/{rid}.log\" 2>/dev/null | head -n 2; "
         f"echo @@tail; tail -c 20000 \"$d/{rid}.log\" 2>/dev/null; "
         f"elif [ -n \"$p\" ]; then echo @@lost; echo @@summary; dpkg --audit 2>/dev/null | head -n 5; "
-        f"echo @@tail; tail -n 20 \"$d/{rid}.log\" 2>/dev/null; "
+        f"echo @@tail; tail -n 20 \"$d/{rid}.log\" 2>/dev/null || :; "
         f"else echo @@unknown; echo @@tail; fi"
     )
 
@@ -159,6 +161,11 @@ class Launch:
     @property
     def started(self) -> bool:
         return self.pid is not None
+
+
+def command_streams(stdout: str | None, stderr: str | None) -> tuple[str, str]:
+    """Bereinigt Protokoll und Fehlerausgabe getrennt."""
+    return strip_terminal_control_sequences(stdout or ""), strip_terminal_control_sequences(stderr or "")
 
 
 def parse_launch(output: str) -> Launch:
@@ -177,24 +184,26 @@ class Poll:
 
 
 def parse_poll(output: str) -> Poll:
+    status, newline, _ = output.lstrip().partition("\n")
+    if not newline:
+        return Poll(state="noreply")
+    status = status.strip()
     head, sep, tail = output.partition("\n@@tail\n")
     if not sep and head.rstrip().endswith("@@tail"):
         head, tail = head.rstrip()[: -len("@@tail")], ""
     lines = [ln.strip() for ln in head.splitlines() if ln.strip()]
-    first = lines[0] if lines else ""
     summary = "\n".join(lines[lines.index("@@summary") + 1:]) if "@@summary" in lines else ""
-    if first == "@@running":
+    if status == "@@running":
         last = tail.strip().splitlines()[-1].strip() if tail.strip() else None
         return Poll(state="running", progress=last[:200] if last else None)
-    m = _RC_RE.match(first)
+    m = _RC_RE.fullmatch(status)
     if m:
         text = f"{summary}\n{tail}" if summary else tail
-        return Poll(state="done", rc=int(m.group(1)) if m.group(1) not in ("", "-") else None, output=text)
-    if first == "@@lost":
+        return Poll(state="done", rc=int(m.group(1)), output=text)
+    if status == "@@lost":
         text = tail + (f"\n{summary}" if summary else "")
         return Poll(state="lost", output=text.strip())
-    if not first.startswith("@@"):
-        # Leere oder fremde Antwort (Kanal mitten im Aufruf verloren): sagt nichts über den Lauf aus,
-        # nur der Server selbst antwortet mit "@@unknown".
-        return Poll(state="noreply")
-    return Poll(state="unknown")
+    if status == "@@unknown":
+        return Poll(state="unknown")
+    # Unvollständige oder fremde Antworten sagen nichts über den Lauf aus.
+    return Poll(state="noreply")

@@ -7,6 +7,7 @@ import sys
 import tomllib
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -83,6 +84,11 @@ async def shield(monkeypatch, test_settings, db_session, tmp_path):
     monkeypatch.setattr(ctx.exec, "_connection", AsyncMock(return_value=object()))
     monkeypatch.setattr(ssh, "run", run)
     defender = Defender(ctx)
+
+    async def on_settings_changed(_ctx, _values):
+        await defender.sync_excluded_findings()
+
+    loaded.instance = SimpleNamespace(on_settings_changed=on_settings_changed)
     updates = UpdateCenter(ctx, defender)
     commands = defender_api.ActionCommands(defender)
     for spec in (*defender_api.ACTION_SPECS, *guest_runs.ACTION_SPECS):

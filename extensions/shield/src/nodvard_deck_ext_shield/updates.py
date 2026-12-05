@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
+from nodvard_sdk import strip_terminal_control_sequences
+
 from .antivirus import HELPER_READ_VERSION, via_helper
 from .detached import KEPT_BACK_MARK
 
@@ -15,11 +17,21 @@ _SECURITY_RE = re.compile(r"security", re.IGNORECASE)
 _PKG_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9+._:~-]*[A-Za-z0-9+._:~])?$")
 _PHASING_RC_RE = re.compile(r"rc (inst|all) (\d+)")
 _LIST_RC_RE = re.compile(r"rc list (\d+)")
+_STATUS_SECTION_RE = re.compile(r"@@([a-z]+)")
+_STATUS_DATA_PREFIX = "|"
+_PACKAGE_MANAGERS = {"apt", "dnf", "apk"}
+_REFRESH_RC_RE = re.compile(r"rc refresh (\d+)")
 _SOURCE_ERROR_RE = re.compile(
     r"^(?:[EW]: Failed to fetch |Err:\d+\s+https?://|Error: Failed to download metadata for repo |ERROR:\s+https?://)",
     re.IGNORECASE,
 )
 _URL_CREDENTIALS_RE = re.compile(r"(https?://)[^/\s]*@", re.IGNORECASE)
+# Statuszeilen enden mit LF. OSC-Titel können CR und DCS-Daten Unicode-Zeilentrenner enthalten.
+_STATUS_CONTROL_RE = re.compile(
+    r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c\x9d\r\n\v\f\x1c-\x1e\x85\u2029]*\r"
+    r"[^\x07\x1b\x9c\x9d\n\v\f\x1c-\x1e\x85\u2029]*(?:\x07|\x1b\\|\x9c)"
+    r"|(?:\x1bP|\x90)[^\x1b\x90\x9c\r\n]*(?:\x1b\\|\x9c)"
+)
 
 STATUS_ERRORS = {
     "dpkg": ("Die Paketverwaltung meldet einen dpkg-Fehler. Auf dem Server „sudo dpkg --configure -a“ ausführen, "
@@ -35,19 +47,32 @@ STATUS_ERRORS = {
 }
 
 
-def status_error_kind(output: str) -> str | None:
+def detection_step(output: str) -> str:
+    output = strip_terminal_control_sequences(_STATUS_CONTROL_RE.sub("", output))
+    sections, _, _ = _sections(output)
+    manager = (sections.get("pm") or [None])[0]
+    if manager not in {"apt", "dnf", "apk", "none"}:
+        return "Paketmanager erkennen"
+    list_lines = sections.get("list", [])
+    list_codes = _exit_codes(list_lines, _LIST_RC_RE)
+    list_lines = [line.removeprefix(_STATUS_DATA_PREFIX).strip() for line in list_lines]
+    if _package_list_failed(manager, list_lines, list_codes):
+        return "Paketliste lesen"
+    refresh_codes = _exit_codes(sections.get("refresh", []), _REFRESH_RC_RE)
+    if (refresh_codes and refresh_codes != ["0"]) or ("refresh" in sections and "list" not in sections and not refresh_codes):
+        return "Paketlisten neu laden"
+    if not list_codes:
+        return "Paketliste lesen"
+    if "end" not in sections:
+        return "Ergebnis abschließen"
+    return "Paketliste auswerten"
+
+
+def status_error_kind(output: str, *, stderr: str = "") -> str | None:
     """Bekannte Fehler der Paketverwaltung von leeren Ergebnissen unterscheiden."""
-    diagnostics = []
-    section = None
-    source = False
-    for line in output.splitlines():
-        if re.fullmatch(r"@@[a-z]+", line.strip()):
-            section = line.strip()[2:]
-        if section in {"refresh", "list", "phasing"} and (_SOURCE_ERROR_RE.match(line.strip()) or source and line[:1].isspace()):
-            source = True
-            continue
-        source = False
-        diagnostics.append(line)
+    diagnostics = output.split("\n")
+    if stderr:
+        diagnostics.extend(strip_terminal_control_sequences(stderr).splitlines())
     text = "\n".join(line for line in diagnostics
                      if not (_APT_RE.match(line) or _DNF_RE.match(line) or _APK_RE.match(line))
                      and not line.startswith(("inst ", "all ", "Conf ", "Remv "))).casefold()
@@ -66,35 +91,61 @@ def status_error_kind(output: str) -> str | None:
     return None
 
 
+# Gültige UTF-8-Zeichen als Ganzes lesen, da ihre Folgebytes wie einzelne C1-Steuerzeichen aussehen können.
+_APT_STRIP_CONTROLS_AWK = (
+    r'BEGIN { esc["\220"] = esc["\302\220"] = "\033P"; '
+    r'esc["\233"] = "\302\233"; esc["\234"] = esc["\302\234"] = "\033\\"; '
+    r'esc["\235"] = esc["\302\235"] = "\033]" } '
+    r'{ rest = $0; clean = ""; '
+    r'while (match(rest, /[\220\233-\235]|[\302-\337][\200-\277]|[\340-\357][\200-\277][\200-\277]|'
+    r'[\360-\364][\200-\277][\200-\277][\200-\277]/)) { '
+    r'seq = substr(rest, RSTART, RLENGTH); '
+    r'clean = clean substr(rest, 1, RSTART - 1) ((seq in esc) ? esc[seq] : seq); '
+    r'rest = substr(rest, RSTART + RLENGTH) } '
+    r'$0 = clean rest; '
+    r'gsub(/\033\][^\007\033]*(\007|\033\\)|\033P[^\033\r]*\033\\|'
+    r'(\033\[|\302\233)[0-?]*[ -\/]*[@-~]|\033[ -\/]*[0-~]/, "") }'
+)
+
+
+_SCRUB_URLS = "sed -E 's#(https?://)[^/[:space:]]*@#\\1#g'"
+
+
 REFRESH_COMMAND = (
     "refresh_rc=0; refresh_out=; if command -v apt-get >/dev/null 2>&1; then "
     "refresh_out=$(LC_ALL=C apt-get update -qq 2>&1) || refresh_rc=$?; "
-    "refresh_out=$(printf '%s\\n' \"$refresh_out\" | awk -v failed=\"$refresh_rc\" "
-    "'/^(E|Err|W):/ || (failed && !/^(Hit|Get|Ign):/)'); "
+    "refresh_out=$(printf '%s\\n' \"$refresh_out\" | LC_ALL=C awk -v failed=\"$refresh_rc\" "
+    f"'{_APT_STRIP_CONTROLS_AWK} /^(E|Err|W):/ || (failed && !/^(Hit|Get|Ign):/)') || exit 1; "
     "elif command -v dnf >/dev/null 2>&1; then refresh_out=$(LC_ALL=C dnf -q makecache 2>&1) || refresh_rc=$?; "
     "elif command -v apk >/dev/null 2>&1; then refresh_out=$(LC_ALL=C apk update -q 2>&1) || refresh_rc=$?; "
-    "fi; printf '%s\\n' \"$refresh_out\" | sed -E 's#(https?://)[^/[:space:]]*@#\\1#g' | tail -n 20 | cut -c 1-500; "
-    "(exit \"$refresh_rc\")"
+    f"fi; refresh_out=$(printf '%s\\n' \"$refresh_out\" | {_SCRUB_URLS}) || exit 1; "
+    "refresh_out=$(printf '%s\\n' \"$refresh_out\" | tail -n 20) || exit 1; "
+    "refresh_out=$(printf '%s\\n' \"$refresh_out\" | cut -c 1-500) || exit 1; "
+    "printf '%s\\n' \"$refresh_out\"; (exit \"$refresh_rc\")"
 )
 """Paketlisten neu laden (braucht root); das Hilfsskript macht dasselbe mit `refresh-packages`."""
 
 
-_SCRUB_OUTPUT = "sed -E 's#(https?://)[^/[:space:]]*@#\\1#g' | cut -c 1-500"
-"""Zugangsdaten aus URLs entfernen und Zeilen kürzen, bevor Fehlerausgaben das Gerät verlassen."""
+_APT_TRIAL_AWK = (
+    f"{_APT_STRIP_CONTROLS_AWK} "
+    '$1 == "Inst" { print kind " " $2; next } '
+    f'failed && n++ < 20 {{ print "{_STATUS_DATA_PREFIX}" $0 }}'
+)
+
 
 # Was „Alle einspielen“ einspielen würde, einmal wie eingestellt und einmal mit allen schrittweise verteilten Updates:
 # Was nur im zweiten Lauf dabei ist, hält apt wegen Phasing zurück. Fest "C", nur simuliert, braucht kein root.
 # Jeder Lauf meldet seinen Exit-Code, denn ein gescheiterter Lauf liefert keine Zeilen und sähe sonst aus wie 0.
 # Fehlerzeilen eines gescheiterten Laufs: höchstens 20, ohne Zugangsdaten, gekürzt wie bei REFRESH_COMMAND.
 PHASING_COMMAND = (
+    "phasing_trial() { phasing_kind=$1; shift; "
+    "phasing_out=$(LC_ALL=C apt-get -s \"$@\" upgrade --with-new-pkgs 2>&1); phasing_rc=$?; "
+    "phasing_out=$(printf '%s\\n' \"$phasing_out\" | LC_ALL=C awk -v failed=\"$phasing_rc\" -v kind=\"$phasing_kind\" "
+    f"'{_APT_TRIAL_AWK}') || return 1; "
+    f"phasing_out=$(printf '%s\\n' \"$phasing_out\" | {_SCRUB_URLS}) || return 1; "
+    "echo \"rc $phasing_kind $phasing_rc\"; printf '%s\\n' \"$phasing_out\" | cut -c 1-500; }; "
     "echo @@phasing; if command -v apt-get >/dev/null 2>&1; then "
-    "phasing_out=$(LC_ALL=C apt-get -s upgrade --with-new-pkgs 2>&1); phasing_rc=$?; echo \"rc inst $phasing_rc\"; "
-    "printf '%s\\n' \"$phasing_out\" | awk -v failed=\"$phasing_rc\" "
-    "'$1 == \"Inst\" { print \"inst \" $2; next } failed && n++ < 20 { print }' | " + _SCRUB_OUTPUT + "; "
-    "phasing_out=$(LC_ALL=C apt-get -s -o APT::Get::Always-Include-Phased-Updates=true upgrade --with-new-pkgs "
-    "2>&1); phasing_rc=$?; echo \"rc all $phasing_rc\"; printf '%s\\n' \"$phasing_out\" | "
-    "awk -v failed=\"$phasing_rc\" '$1 == \"Inst\" { print \"all \" $2; next } failed && n++ < 20 { print }' | "
-    + _SCRUB_OUTPUT + "; fi; "
+    "phasing_trial inst && phasing_trial all -o APT::Get::Always-Include-Phased-Updates=true || exit 1; fi; "
 )
 
 
@@ -103,26 +154,33 @@ def status_command(*, refresh: bool) -> str:
     refresh_part = ""
     if refresh:
         refresh_part = (
-            f"echo @@refresh; "
-            f"{via_helper(['refresh-packages'], REFRESH_COMMAND, version=HELPER_READ_VERSION, required=False)}; "
-            "echo \"rc refresh $?\"; "
+            "echo @@refresh; status_out=$( "
+            f"{via_helper(['refresh-packages'], REFRESH_COMMAND, version=HELPER_READ_VERSION, required=False)} ); "
+            "status_rc=$?; printf '%s\\n' \"$status_out\" | status_data || exit 1; echo \"rc refresh $status_rc\"; "
         )
+    # Ein Präfix pro Datenzeile hält Unterbefehle von Abschnittsmarken und Rückgabecodes getrennt.
     return (
-        "export LC_ALL=C; echo @@pm; if command -v apt-get >/dev/null 2>&1; then echo apt; "
+        "export LC_ALL=C; "
+        f"""status_data() {{ awk '{{ print "{_STATUS_DATA_PREFIX}" $0 }}'; }}; """
+        "status_list() { status_out=$(\"$@\" 2>&1); status_rc=$?; "
+        "printf '%s\\n' \"$status_out\" | status_data || exit 1; echo \"rc list $status_rc\"; }; "
+        "echo @@pm; if command -v apt-get >/dev/null 2>&1; then echo apt; "
         "elif command -v dnf >/dev/null 2>&1; then echo dnf; elif command -v apk >/dev/null 2>&1; then echo apk; else echo none; fi; "
         + refresh_part
-        + "echo @@list; if command -v apt-get >/dev/null 2>&1; then apt list --upgradable 2>&1; echo \"rc list $?\"; "
-        "elif command -v dnf >/dev/null 2>&1; then dnf -q check-update 2>&1; echo \"rc list $?\"; "
-        "elif command -v apk >/dev/null 2>&1; then apk version -l '<' 2>&1; echo \"rc list $?\"; fi; "
+        + "echo @@list; if command -v apt-get >/dev/null 2>&1; then status_list apt list --upgradable; "
+        "elif command -v dnf >/dev/null 2>&1; then status_list dnf -q check-update; "
+        "elif command -v apk >/dev/null 2>&1; then status_list apk version -l '<'; fi; "
         + PHASING_COMMAND
-        + "echo @@held; if command -v apt-mark >/dev/null 2>&1; then apt-mark showhold 2>/dev/null; fi; "
+        + "echo @@held; if command -v apt-mark >/dev/null 2>&1; then apt-mark showhold 2>/dev/null | status_data || exit 1; fi; "
         "echo @@pve; if command -v pveversion >/dev/null 2>&1; then echo yes; else echo no; fi; "
-        "echo @@security; if command -v dnf >/dev/null 2>&1; then dnf -q updateinfo list --security 2>/dev/null; fi; "
-        "echo @@reboot; if [ -f /var/run/reboot-required ]; then echo yes; cat /var/run/reboot-required.pkgs 2>/dev/null; "
+        "echo @@security; if command -v dnf >/dev/null 2>&1; then "
+        "dnf -q updateinfo list --security 2>/dev/null | status_data || exit 1; fi; "
+        "echo @@reboot; if [ -f /var/run/reboot-required ]; then echo yes; "
+        "cat /var/run/reboot-required.pkgs 2>/dev/null | status_data || exit 1; "
         "elif command -v needs-restarting >/dev/null 2>&1 && ! needs-restarting -r >/dev/null 2>&1; then echo yes; else echo no; fi; "
-        "echo @@kernel; uname -r; "
-        "echo @@kernels; ls -1 /boot/vmlinuz-* 2>/dev/null | sed 's#.*/vmlinuz-##'; "
-        "echo @@uptime; cut -d' ' -f1 /proc/uptime; "
+        "echo @@kernel; uname -r | status_data || exit 1; "
+        "echo @@kernels; ls -1 /boot/vmlinuz-* 2>/dev/null | sed 's#.*/vmlinuz-##' | status_data || exit 1; "
+        "echo @@uptime; cut -d' ' -f1 /proc/uptime | status_data || exit 1; "
         "echo @@unattended; if command -v apt-get >/dev/null 2>&1; then "
         "if dpkg -s unattended-upgrades >/dev/null 2>&1; then echo yes; else echo no; fi; else echo n/a; fi; "
         "echo @@end"
@@ -203,17 +261,79 @@ class UpdateStatus:
         }
 
 
-def _sections(output: str) -> dict[str, list[str]]:
-    sections: dict[str, list[str]] = {}
+def _list_ok(manager: str, lines: list[str]) -> bool:
+    codes = [m.group(1) for raw in lines if (m := _LIST_RC_RE.fullmatch(raw.strip()))]
+    if codes != ["0"] and (manager != "dnf" or codes != ["100"]):
+        return False
+    data = (raw.removeprefix(_STATUS_DATA_PREFIX).strip() for raw in lines)
+    return not any(line.startswith(("E:", "Error:", "ERROR:", "error:")) and not _SOURCE_ERROR_RE.match(line)
+                   for line in data)
+
+
+def _complete_status_block(block: dict[str, list[str]]) -> bool:
+    managers = [line.strip() for line in block["pm"] if line.strip()]
+    if len(managers) != 1:
+        return False
+    manager = managers[0]
+    listing = block.get("list", [])
+    if manager == "none":
+        return not any(line.strip() for line in listing)
+    return manager in _PACKAGE_MANAGERS and _list_ok(manager, listing)
+
+
+def _sections(output: str) -> tuple[dict[str, list[str]], list[str], bool]:
+    """Liest Status und Vorspann und meldet doppelte Listen oder vollständige Blöcke."""
+    first: dict[str, list[str]] = {}
+    block = first
+    preamble: list[str] = []
     current: str | None = None
-    for raw in output.splitlines():
-        line = raw.rstrip()
-        if re.fullmatch(r"@@[a-z]+", line.strip()):
-            current = line.strip()[2:]
-            sections[current] = []
-        elif current is not None and line.strip():
-            sections[current].append(line.strip())
-    return sections
+    for raw in output.split("\n"):
+        if match := _STATUS_SECTION_RE.fullmatch(raw.strip()):
+            section = match.group(1)
+            if current is None and section != "pm":
+                continue
+            if current == "end" and section != "pm":
+                continue
+            if section == "pm" and (current == "end" or block is not first):
+                block = {}
+            if section == "list" and section in block:
+                if block is first:
+                    return first, preamble, True
+                current = "end"
+                continue
+            current = section
+            block[current] = []
+            if current == "end" and block is not first and _complete_status_block(block):
+                return first, preamble, True
+        elif current is None:
+            preamble.append(raw)
+        elif current != "end":
+            block[current].append(raw)
+    return first, preamble, False
+
+
+def _status_diagnostics(sections: dict[str, list[str]], preamble: list[str]) -> str:
+    diagnostics = list(preamble)
+    for section, lines in sections.items():
+        source = False
+        for raw in lines:
+            line = raw.removeprefix(_STATUS_DATA_PREFIX)
+            source = section in {"refresh", "list", "phasing"} and (
+                bool(_SOURCE_ERROR_RE.match(line.strip())) or source and line[:1].isspace()
+            )
+            if not source:
+                diagnostics.append(line)
+    return "\n".join(diagnostics)
+
+
+def _exit_codes(lines: list[str], pattern: re.Pattern[str]) -> list[str]:
+    return [match[1] for line in lines if (match := pattern.fullmatch(line.strip()))]
+
+
+def _package_list_failed(manager: str | None, lines: list[str], codes: list[str]) -> bool:
+    if codes and codes != ["0"] and not (manager == "dnf" and codes == ["100"]):
+        return True
+    return any(line.startswith(("E:", "Error:", "ERROR:", "error:")) and not _SOURCE_ERROR_RE.match(line) for line in lines)
 
 
 # "openssl/stable-security 3.0.14-1~deb12u2 amd64 [upgradable from: 3.0.13-1~deb12u1]"
@@ -241,11 +361,11 @@ def _trial_runs(lines: list[str]) -> dict[str, set[str]] | None:
     codes: dict[str, str] = {}
     for line in lines:
         # Nur echte Leerzeichen: Ein Paketname mit anderem Leerraum könnte sonst eine eigene Zeile vortäuschen.
-        if m := _PHASING_RC_RE.fullmatch(line):
+        if m := _PHASING_RC_RE.fullmatch(line.strip()):
             codes[m.group(1)] = m.group(2)
     if codes.get("inst") != "0" or codes.get("all") != "0":
         return None
-    return _run_names(lines)
+    return _run_names([line.strip() for line in lines])
 
 
 def _held_names(lines: list[str]) -> set[str]:
@@ -259,29 +379,32 @@ def _apk_name(full: str) -> tuple[str, str | None]:
     return (m.group("name"), m.group("ver")) if m else (full, None)
 
 
-def parse_status(output: str, *, exit_code: int | None = 0) -> UpdateStatus:
-    s = _sections(output)
-    manager = (s.get("pm") or [None])[0]
-    error_kind = status_error_kind(output)
-    command_codes = [int(m.group(1)) for lines in (s.get("list", []), s.get("refresh", []), s.get("phasing", []))
-                     for line in lines if (m := re.fullmatch(r"rc (?:list|refresh|inst|all) (\d+)", line))]
-    if not error_kind and (exit_code in {124, 137} or any(code in {124, 137} for code in command_codes)):
+def parse_status(output: str, *, stderr: str = "", exit_code: int | None = 0) -> UpdateStatus:
+    output = strip_terminal_control_sequences(_STATUS_CONTROL_RE.sub("", output))
+    sections, preamble, duplicate = _sections(output)
+    manager = next((line.strip() for line in sections.get("pm", []) if line.strip()), None)
+    if duplicate:
+        return UpdateStatus(manager=manager if manager in _PACKAGE_MANAGERS else None,
+                            error=STATUS_ERRORS["detection"], error_kind="detection")
+    error_kind = status_error_kind(_status_diagnostics(sections, preamble), stderr=stderr)
+    command_codes = [m.group(1) for section in ("list", "refresh", "phasing") for line in sections.get(section, [])
+                     if (m := re.fullmatch(r"rc (?:list|refresh|inst|all) (\d+)", line.strip()))]
+    if not error_kind and (exit_code in {124, 137} or any(code in {"124", "137"} for code in command_codes)):
         error_kind = "timeout"
-    if error_kind and (manager not in {"apt", "dnf", "apk"} or "end" not in s or "list" not in s):
-        return UpdateStatus(manager=manager if manager in {"apt", "dnf", "apk"} else None,
+    if error_kind and (manager not in _PACKAGE_MANAGERS or "end" not in sections or "list" not in sections):
+        return UpdateStatus(manager=manager if manager in _PACKAGE_MANAGERS else None,
                             error=STATUS_ERRORS[error_kind], error_kind=error_kind)
-    if not error_kind and (exit_code != 0 or "end" not in s or manager not in {"apt", "dnf", "apk", "none"}):
-        return UpdateStatus(manager=manager if manager in {"apt", "dnf", "apk"} else None,
+    if not error_kind and (exit_code != 0 or "end" not in sections or manager not in _PACKAGE_MANAGERS | {"none"}):
+        return UpdateStatus(manager=manager if manager in _PACKAGE_MANAGERS else None,
                             error=STATUS_ERRORS["detection"], error_kind="detection")
     if manager == "none":
         return UpdateStatus(manager=None, error="Kein unterstützter Paketmanager (apt, dnf, apk) gefunden.", unsupported=True)
-    codes = [m.group(1) for line in s.get("list", []) if (m := _LIST_RC_RE.fullmatch(line))]
-    list_failed = any(line.startswith(("E:", "Error:", "ERROR:", "error:")) and not _SOURCE_ERROR_RE.match(line)
-                      for line in s.get("list", []))
-    if "list" not in s or (not error_kind and (list_failed or codes and codes != ["0"]
-                                             and not (manager == "dnf" and codes == ["100"]))):
+    if not error_kind and not _list_ok(manager, sections.get("list", [])):
         return UpdateStatus(manager=manager, error=STATUS_ERRORS["detection"], error_kind="detection")
-    refresh_codes = [m.group(1) for line in s.get("refresh", []) if (m := re.fullmatch(r"rc refresh (\d+)", line))]
+    refresh_codes = _exit_codes(sections.get("refresh", []), _REFRESH_RC_RE)
+    runs = _trial_runs(sections.get("phasing", [])) if manager == "apt" else None
+    s = {section: [line for raw in lines if (line := raw.removeprefix(_STATUS_DATA_PREFIX).strip())]
+         for section, lines in sections.items()}
 
     packages: list[Package] = []
     dnf_security: set[str] = set()
@@ -291,7 +414,6 @@ def parse_status(output: str, *, exit_code: int | None = 0) -> UpdateStatus:
         if len(parts) >= 3:
             dnf_security.add(re.sub(r"-\d.*$", "", parts[-1]))
 
-    runs = _trial_runs(s.get("phasing", [])) if manager == "apt" else None
     inst, every = (runs["inst"], runs["all"]) if runs is not None else (set(), set())
     held = _held_names(s.get("held", [])) if manager == "apt" else set()
     for line in s.get("list", []):
@@ -338,6 +460,8 @@ def parse_status(output: str, *, exit_code: int | None = 0) -> UpdateStatus:
     refresh_lines = s.get("refresh", [])
     bad = [ln for ln in refresh_lines if ln.startswith(("E:", "Err:", "Error", "ERROR", "error:"))
            or "Permission denied" in ln or _SOURCE_ERROR_RE.match(ln)]
+    if not error_kind and refresh_codes and refresh_codes != ["0"] and not bad:
+        error_kind = "detection"
     bad.extend(ln for ln in s.get("list", []) if _SOURCE_ERROR_RE.match(ln))
     if any("Permission denied" in ln or "are you root" in ln for ln in bad):
         refresh_error = ("Paketlisten konnten nicht neu geladen werden, weil root-Rechte fehlen. Unter „Server & Zugänge“ "
@@ -347,8 +471,6 @@ def parse_status(output: str, *, exit_code: int | None = 0) -> UpdateStatus:
                          "„pve-no-subscription“ nutzen und die Enterprise-Quelle abschalten. Die übrigen Quellen wurden geladen.")
     elif bad:
         refresh_error = f"Nicht alle Paketquellen erreichbar: {_URL_CREDENTIALS_RE.sub(r'\1', bad[0])[:200]}"
-    if not error_kind and refresh_codes and refresh_codes != ["0"] and not refresh_error:
-        error_kind = "detection"
 
     packages.sort(key=lambda p: (not p.security, p.name))
     if manager != "apt":
@@ -557,6 +679,7 @@ class UpgradeResult:
     timed_out: bool = False
     # Pakete, die apt zurückhält, weil das Update andere ersetzen oder entfernen müsste.
     kept_back: list[str] = field(default_factory=list)
+    aborted: bool = False  # Der Server hat den Abbruch ohne Rückgabecode bestätigt.
 
     @property
     def public(self) -> str:

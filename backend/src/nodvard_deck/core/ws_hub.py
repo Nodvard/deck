@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -14,6 +15,7 @@ logger = logging.getLogger("nodvard_deck.ws")
 
 # Ein Client, der nicht mehr liest, darf die Zustellung an die anderen nicht aufhalten.
 SEND_TIMEOUT_S = 5.0
+MAX_PENDING_MESSAGES = 64
 MAX_CONNECTIONS_PER_USER = 20
 """Mehr gleichzeitige Live-Verbindungen eines Kontos lehnt der Hub ab (jeder offene Tab braucht eine)."""
 
@@ -32,6 +34,11 @@ class _Connection:
     user_id: str
     permissions: list[str] = field(default_factory=list)
     channels: set[str] = field(default_factory=set)
+    pending: deque[tuple[str, Callable[[_Connection], dict[str, Any] | None], asyncio.Future[None]]] = field(
+        default_factory=deque,
+    )
+    sender: asyncio.Task[None] | None = None
+    overloaded: bool = False
 
 
 class WsHub:
@@ -57,7 +64,15 @@ class WsHub:
         return conn_id
 
     def disconnect(self, conn_id: int) -> None:
-        self._connections.pop(conn_id, None)
+        conn = self._connections.pop(conn_id, None)
+        if conn is None:
+            return
+        if conn.sender is not None and conn.sender is not asyncio.current_task():
+            conn.sender.cancel()
+        while conn.pending:
+            _, _, done = conn.pending.popleft()
+            if not done.done():
+                done.set_result(None)
 
     def set_permissions(self, conn_id: int, permissions: list[str]) -> None:
         """Ersetzt den Berechtigungs-Schnappschuss einer offenen Verbindung (die Rolle des Nutzers änderte sich)."""
@@ -85,18 +100,21 @@ class WsHub:
         *,
         required_permission: str | None = None,
         reduced_payload: dict[str, Any] | None = None,
-        full_permission: str | None = None,
+        full_permission: str | tuple[str, ...] | None = None,
         audience: Callable[[str, list[str]], bool] | None = None,
+        wait_for_delivery: bool = True,
     ) -> None:
         """Verteilt `payload` an alle Verbindungen, die den Kanal abonniert haben und `required_permission` erfüllen.
         Ohne die Berechtigung bleibt ein Client abonniert, bekommt aber diese Nachricht nicht (ohne `full_permission` die
-        gekürzte `reduced_payload`); `audience(user_id, permissions)` grenzt die Empfänger weiter ein. Ein toter Socket
-        stoppt weder andere Empfänger noch den Aufrufer."""
+        gekürzte `reduced_payload`; bei einem Tupel sind alle Rechte nötig). `audience(user_id, permissions)` grenzt
+        die Empfänger weiter ein. Ein toter Socket stoppt weder andere Empfänger noch den Aufrufer.
+        Mit `wait_for_delivery=False` genügt die Einreihung."""
         full = {"type": "event", "channel": channel, "payload": payload}
+        full_permissions = (full_permission,) if isinstance(full_permission, str) else full_permission
         reduced = (
             {"type": "event", "channel": channel, "payload": reduced_payload}
-            if reduced_payload is not None and full_permission is not None
-            else full
+            if reduced_payload is not None
+            else None
         )
 
         def message_for(conn: _Connection) -> dict[str, Any] | None:
@@ -106,17 +124,45 @@ class WsHub:
                 return None
             if audience is not None and not audience(conn.user_id, conn.permissions):
                 return None
-            if reduced is not full and not has_permission(conn.permissions, full_permission):  # type: ignore[arg-type]
+            if reduced is not None and full_permissions and not all(
+                has_permission(conn.permissions, permission) for permission in full_permissions
+            ):
                 return reduced
             return full
 
-        deliveries = [
-            self._deliver(conn_id, channel, message_for)
-            for conn_id, conn in list(self._connections.items())
-            if channel in conn.channels
-        ]
-        # Gleichzeitig, damit eine hängende Verbindung die anderen nicht aufhält.
-        await asyncio.gather(*deliveries)
+        loop = asyncio.get_running_loop()
+        deliveries = []
+        for conn_id, conn in self._connections.items():
+            if channel not in conn.channels or conn.overloaded:
+                continue
+            if len(conn.pending) >= MAX_PENDING_MESSAGES:
+                conn.overloaded = True
+                logger.warning("ws_hub_send_failed conn_id=%s channel=%s reason=queue_full", conn_id, channel)
+                continue
+            done = loop.create_future()
+            conn.pending.append((channel, message_for, done))
+            deliveries.append(done)
+            if conn.sender is None:
+                conn.sender = asyncio.create_task(self._drain(conn_id, conn))
+        if wait_for_delivery and deliveries:
+            await asyncio.gather(*deliveries)
+
+    async def _drain(self, conn_id: int, conn: _Connection) -> None:
+        try:
+            while conn.pending and not conn.overloaded:
+                channel, message_for, done = conn.pending.popleft()
+                if done.cancelled():
+                    continue
+                try:
+                    await self._deliver(conn_id, channel, message_for)
+                finally:
+                    if not done.done():
+                        done.set_result(None)
+            if conn.overloaded and conn_id in self._connections:
+                self.disconnect(conn_id)
+                await self._close_quietly(conn.socket)
+        finally:
+            conn.sender = None
 
     async def _deliver(
         self, conn_id: int, channel: str, message_for: Callable[[_Connection], dict[str, Any] | None]
@@ -125,10 +171,10 @@ class WsHub:
         conn = self._connections.get(conn_id)
         if conn is None:
             return
-        message = message_for(conn)
-        if message is None:
-            return
         try:
+            message = message_for(conn)
+            if message is None:
+                return
             async with asyncio.timeout(SEND_TIMEOUT_S):
                 await conn.socket.send_json(message)
         except TimeoutError:

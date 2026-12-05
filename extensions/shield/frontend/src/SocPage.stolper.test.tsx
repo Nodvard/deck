@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
 import { ContainerWatch } from "./ContainerWatch";
@@ -90,6 +90,191 @@ describe("Ladefehler sind keine Entwarnung", () => {
     render(<SocPage />);
     expect(await screen.findByTestId("load-error")).toHaveTextContent("Der Verlauf ließ sich gerade nicht laden");
     expect(screen.queryByText("Noch keine Scans.")).toBeNull();
+  });
+});
+
+describe("Pentest-Systeme", () => {
+  it("löst die Wächter-Bindung erst nach Bestätigung und bietet danach das Einschalten an", async () => {
+    openTab("quarantine");
+    const changedAt = "2026-10-16T07:00:00+00:00";
+    const resets: unknown[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input.toString();
+      const json = (body: unknown) => new Response(JSON.stringify(body));
+      if (init?.method === "POST") {
+        expect(url).toMatch(/\/defender\/realtime\/h2\/reset-binding$/);
+        resets.push(JSON.parse(init.body as string));
+        return json({ ok: true });
+      }
+      if (url.includes("/defender/overview")) return json({ ...OVERVIEW, hosts: [
+        OVERVIEW.hosts[0],
+        {
+          ...OVERVIEW.hosts[1], realtime_configured: true, realtime_requested: resets.length === 0,
+          realtime_reset: resets.length ? null : { changed_at: changedAt },
+        },
+      ] });
+      if (url.includes("/defender/findings")) return json([]);
+      return json({ hosts: [], runs: [], summary: {} });
+    }));
+    render(<SocPage />);
+
+    const reset = await screen.findByRole("button", { name: "Wächter-Bindung lösen" });
+    confirmDialog.mockResolvedValueOnce(false);
+    await act(async () => { fireEvent.click(reset); });
+    expect(resets).toEqual([]);
+    expect(confirmDialog.mock.calls[0][0]).toContain("außer Betrieb");
+
+    fireEvent.click(reset);
+    expect(await screen.findByRole("button", { name: "Echtzeit einschalten" })).toBeEnabled();
+    expect(resets).toEqual([{ confirm_stopped: true, changed_at: changedAt }]);
+  });
+
+  it("stellt den Wächter des Servers auf Intervall, bevor er Werkzeug-Ausnahmen ändern kann", async () => {
+    openTab("quarantine");
+    const requests: { url: string; body: unknown }[] = [];
+    let realtime = true;
+    let requested = true;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input.toString();
+      const json = (body: unknown) => new Response(JSON.stringify(body));
+      if (init?.method === "POST") {
+        requests.push({ url, body: init.body ? JSON.parse(init.body as string) : null });
+        if (url.endsWith("/defender/realtime/h2")) {
+          requested = JSON.parse(init.body as string).enable;
+          return json({ action_id: "switch", status: "proposed" });
+        }
+        if (url.endsWith("/actions/switch/approve")) {
+          realtime = requested;
+          return json({ status: "succeeded" });
+        }
+        if (url.endsWith("/defender/findings/pentest-folders")) return json({ changed: 0 });
+        throw new Error(`Unerwarteter Aufruf: ${url}`);
+      }
+      if (url.includes("/defender/overview")) return json({ ...OVERVIEW, hosts: [
+        OVERVIEW.hosts[0],
+        { ...OVERVIEW.hosts[1], os_id: "kali", pentest_system: true, realtime_requested: realtime },
+      ] });
+      if (url.includes("/defender/findings")) return json([]);
+      return json({ hosts: [], runs: [], summary: {} });
+    }));
+    render(<SocPage />);
+
+    const interval = await screen.findByRole("button", { name: "Auf Intervall umstellen" });
+    expect(interval.closest("section")).toHaveTextContent("docker");
+    const excludeLabel = "Werkzeug-Ordner dieses Systems ausnehmen";
+    expect(screen.queryByRole("button", { name: excludeLabel })).toBeNull();
+    confirmDialog.mockResolvedValueOnce(false);
+    await act(async () => { fireEvent.click(interval); });
+    expect(requests).toEqual([]);
+
+    fireEvent.click(interval);
+    fireEvent.click(await screen.findByRole("button", { name: excludeLabel }));
+    await waitFor(() => expect(requests).toEqual([
+      { url: expect.stringMatching(/\/defender\/realtime\/h2$/), body: { enable: false } },
+      { url: expect.stringMatching(/\/actions\/switch\/approve$/), body: null },
+      { url: expect.stringMatching(/\/defender\/findings\/pentest-folders$/), body: { host_id: "h2", os_id: "kali", enabled: true } },
+    ]));
+
+    const enable = screen.getByRole("button", { name: "Echtzeit einschalten" });
+    await waitFor(() => expect(enable).toBeEnabled());
+    fireEvent.click(enable);
+    expect(await screen.findByRole("button", { name: "Auf Intervall umstellen" })).toBeInTheDocument();
+    expect(requests.slice(3)).toEqual([
+      { url: expect.stringMatching(/\/defender\/realtime\/h2$/), body: { enable: true } },
+      { url: expect.stringMatching(/\/actions\/switch\/approve$/), body: null },
+    ]);
+  });
+
+  it.each([false, true])("filtert Pentest-Karten nach Server auch bei aktiver Ausnahme %s", async (excluded) => {
+    window.history.replaceState(null, "", "/ext/shield/soc?tab=quarantine&host=h1");
+    const requests: unknown[] = [];
+    const overview = { ...OVERVIEW, hosts: [
+      { ...OVERVIEW.hosts[0], os_id: "debian", pentest_system: false },
+      { ...OVERVIEW.hosts[1], os_id: "kali", pentest_system: !excluded, pentest_tools_excluded: excluded },
+    ] };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input.toString();
+      if (url.includes("/defender/findings/pentest-folders") && init?.method === "POST") {
+        requests.push(JSON.parse(init.body as string));
+        return new Response(JSON.stringify({ changed: 0 }), { status: 200 });
+      }
+      const data = url.includes("/defender/overview") ? overview
+        : url.includes("/defender/findings") ? [] : { hosts: [], runs: [], summary: {} };
+      return new Response(JSON.stringify(data), { status: 200 });
+    }));
+    render(<SocPage />);
+
+    await screen.findByText("Keine Funde");
+    expect(screen.getByTestId("host-filter")).toHaveTextContent("Ansicht für pi");
+    const label = excluded ? "Werkzeug-Ordner wieder prüfen" : "Werkzeug-Ordner dieses Systems ausnehmen";
+    expect(screen.queryByRole("button", { name: label })).toBeNull();
+    expect(screen.queryByText("Pentest-System erkannt")).toBeNull();
+    expect(screen.queryByText("Werkzeug-Ausnahmen gespeichert")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Alle Server anzeigen" }));
+    const button = await screen.findByRole("button", { name: label });
+    expect(button.closest("section")).toHaveTextContent("docker");
+    fireEvent.click(button);
+    await waitFor(() => expect(requests).toEqual([{ host_id: "h2", os_id: "kali", enabled: !excluded }]));
+    expect(confirmDialog).toHaveBeenCalledWith(expect.stringContaining("docker"), expect.anything());
+  });
+
+  it.each([false, true])("wartet vor dem Ausnehmen auf die Antwort %s", async (confirmed) => {
+    openTab("quarantine");
+    const calls: Call[] = [];
+    let answer!: (confirmed: boolean) => void;
+    confirmDialog.mockReturnValueOnce(new Promise<boolean>((resolve) => { answer = resolve; }));
+    const pentest = { ...OVERVIEW, hosts: [{ ...OVERVIEW.hosts[0], os_id: "kali", pentest_system: true, pentest_tools_excluded: false }] };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input.toString();
+      const method = init?.method ?? "GET";
+      calls.push({ url, method });
+      const data = url.includes("/defender/overview") ? pentest
+        : url.includes("/defender/findings/pentest-folders") ? { changed: 300 }
+          : url.includes("/defender/findings") ? [] : { hosts: [], runs: [], summary: {} };
+      return new Response(JSON.stringify(data), { status: 200 });
+    }));
+    render(<SocPage />);
+
+    expect(await screen.findByText("Dieser Server ist ein Pentest-System. Die Funde unter /usr/share stammen meist aus mitgelieferten Werkzeugen.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Werkzeug-Ordner dieses Systems ausnehmen" }));
+    await waitFor(() => expect(confirmDialog).toHaveBeenCalledWith(expect.stringContaining("nur für diesen Server"), expect.anything()));
+    const posts = () => calls.filter((call) => call.method === "POST" && call.url.includes("pentest-folders"));
+    expect(posts()).toHaveLength(0);
+
+    await act(async () => { answer(confirmed); });
+    expect(posts()).toHaveLength(confirmed ? 1 : 0);
+  });
+
+  it("zeigt den Knopf auf einem normalen Server nicht", async () => {
+    openTab("quarantine");
+    vi.stubGlobal("fetch", mockFetch([]));
+    render(<SocPage />);
+    await screen.findByText("Keine Funde");
+    expect(screen.queryByRole("button", { name: "Werkzeug-Ordner dieses Systems ausnehmen" })).toBeNull();
+  });
+
+  it.each(["debian", undefined])("lässt gespeicherte Ausnahmen auch ohne Funde bei System %s zurücknehmen", async (osId) => {
+    openTab("quarantine");
+    const requests: unknown[] = [];
+    const overview = { ...OVERVIEW, hosts: [{ ...OVERVIEW.hosts[0], os_id: osId, pentest_system: false, pentest_tools_excluded: true }] };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input.toString();
+      if (url.includes("/defender/findings/pentest-folders") && init?.method === "POST") {
+        requests.push(JSON.parse(init.body as string));
+        return new Response(JSON.stringify({ changed: 0 }), { status: 200 });
+      }
+      const data = url.includes("/defender/overview") ? overview
+        : url.includes("/defender/findings") ? [] : { hosts: [], runs: [], summary: {} };
+      return new Response(JSON.stringify(data), { status: 200 });
+    }));
+    render(<SocPage />);
+
+    expect(await screen.findByText("Werkzeug-Ausnahmen gespeichert")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Werkzeug-Ordner wieder prüfen" }));
+    await waitFor(() => expect(requests).toEqual([{ host_id: "h1", os_id: osId ?? "", enabled: false }]));
+    expect(confirmDialog).toHaveBeenCalledWith(expect.stringContaining("wieder prüfen"), expect.anything());
+    expect(screen.queryByText("Pentest-System erkannt")).toBeNull();
   });
 });
 

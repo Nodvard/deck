@@ -30,6 +30,15 @@ from nodvard_deck.db.session import reset_engine_cache, set_engine_for_testing
 
 
 @pytest.fixture(autouse=True)
+def _reset_event_bus():
+    from nodvard_deck.core.events import reset_event_bus
+
+    reset_event_bus()
+    yield
+    reset_event_bus()
+
+
+@pytest.fixture(autouse=True)
 def _reset_settings_singleton():
     """`config.get_settings()` cacht ein Modul-Singleton (siehe config.py) -- FastAPIs
     `app.dependency_overrides[get_settings]` (siehe `client`-Fixture) ueberschreibt
@@ -400,8 +409,8 @@ def ssh_server_stats():
     return SSH_SERVER_STATS
 
 
-FAKE_PROBE: dict[str, tuple[int, str, str]] = {}
-"""Feste Antworten des Test-SSH-Servers auf genau diese Befehle: `{befehl: (exit, stdout, stderr)}`.
+FAKE_PROBE: dict[str, tuple[int | None, str, str]] = {}
+"""Feste Antworten des Test-SSH-Servers: `{befehl: (exit, stdout, stderr)}`, mit `None` für einen fehlenden Exitstatus.
 Alles andere antwortet wie bisher `ran:<befehl>` mit Exit 0. Fuer die Pruefungen von "Verbindung pruefen"
 (`fake_probe`-Fixture leert das nach jedem Test)."""
 
@@ -677,7 +686,10 @@ async def _handle_ssh_process(process) -> None:  # noqa: ANN001 - asyncssh.SSHSe
         if err:
             process.stderr.write(err.encode())
         await process.stdout.drain()
-        process.exit(exit_code)
+        if exit_code is None:
+            process.close()
+        else:
+            process.exit(exit_code)
         return
     if process.command and process.command.startswith("docker "):
         await _fake_docker(process)

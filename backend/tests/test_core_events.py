@@ -4,10 +4,12 @@
 
 from __future__ import annotations
 
-import pytest
-from nodvard_sdk.types import Event
+import asyncio
 
+import pytest
 from nodvard_deck.core.events import EventBus
+from nodvard_deck.core.ws_hub import WsHub
+from nodvard_sdk.types import Event
 
 
 @pytest.mark.asyncio
@@ -39,6 +41,46 @@ async def test_wildcard_suffix_pattern_matches_prefix():
     await bus.publish(Event(name="host.down"))
 
     assert received == ["action.executed", "action.denied"]
+
+
+@pytest.mark.asyncio
+async def test_slow_websocket_does_not_delay_correction_and_preserves_order(monkeypatch):
+    bus = EventBus()
+    hub = WsHub()
+    blocked = asyncio.Event()
+    release = asyncio.Event()
+
+    class Socket:
+        def __init__(self, *, slow=False):
+            self.slow = slow
+            self.messages = asyncio.Queue()
+
+        async def send_json(self, message):
+            if self.slow and message["payload"]["name"] == "action.executed":
+                blocked.set()
+                await release.wait()
+            await self.messages.put(message["payload"]["name"])
+
+    async def correct(event):
+        await bus.publish(Event(name="action.corrected", payload={"action_id": event.payload["action_id"]}))
+
+    fast, slow = Socket(), Socket(slow=True)
+    for socket in (fast, slow):
+        hub.subscribe(hub.connect(socket, user_id="u1", permissions=["*"]), "events")
+    monkeypatch.setattr("nodvard_deck.core.ws_hub.get_ws_hub", lambda: hub)
+    bus.subscribe("action.executed", correct)
+    publish = asyncio.create_task(bus.publish(Event(name="action.executed", payload={"action_id": "a1"})))
+    try:
+        async with asyncio.timeout(1):
+            await blocked.wait()
+            await asyncio.shield(publish)
+            assert [await fast.messages.get() for _ in range(2)] == ["action.executed", "action.corrected"]
+            assert slow.messages.empty()
+            release.set()
+            assert [await slow.messages.get() for _ in range(2)] == ["action.executed", "action.corrected"]
+    finally:
+        release.set()
+        await publish
 
 
 @pytest.mark.asyncio

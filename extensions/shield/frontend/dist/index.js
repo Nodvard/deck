@@ -1229,12 +1229,14 @@ function noProcessText(p) {
 }
 function portName(p) {
   const count2 = p.count && p.count > 1 ? ` (${p.count})` : "";
+  if (p.container) return `Container \u201E${p.container}\u201C \xB7 wechselnde Ports/${p.proto}${count2}`;
   if (p.span) return `${p.span[0] === p.span[1] ? `Port ${p.span[0]}` : `Ports ${p.span[0]}\u2013${p.span[1]}`}/${p.proto}${count2}`;
   if (p.dynamic) return `wechselnde Ports/${p.proto}${count2}`;
   return `${p.port}/${p.proto}`;
 }
 var SPAN_NOTE = "Ports in eigenen Bereichen meldet der Einbruchschutz nicht einzeln. Den Programmnamen kann sich jedes Programm selbst geben, auch eine Schadsoftware.";
 function portTitle(p) {
+  if (p.container) return `Container \u201E${p.container}\u201C \xB7 alle ${p.public ? "" : "lokalen "}hohen ${p.proto.toUpperCase()}-Ports werden gemeinsam best\xE4tigt \xB7 ${p.process ?? "?"}`;
   if (p.span) return `Eigener Bereich aus den Einstellungen \xB7 ${p.process ?? "?"} \xB7 ${SPAN_NOTE}`;
   if (p.dynamic) return `Zuf\xE4llige Ports, \xE4ndern sich nach jedem Neustart \xB7 ${p.process ?? (p.unreadable ? "Programm nicht lesbar (kein root)" : "ohne Programm")}`;
   return `${p.address}:${p.port} \xB7 ${p.process ?? "?"}${p.public ? "" : " \xB7 nur lokal"}`;
@@ -1455,8 +1457,12 @@ function GuardTab({ canManage }) {
   const recheck = (hostId) => void call(`${API}/guard/check`, { method: "POST", body: JSON.stringify({ host_ids: [hostId] }) }).then(() => setChecking(true)).catch(() => void 0);
   const acknowledge = (ev) => run(ev.kind_label, async () => {
     if (ev.kind in ACK_TAKES_OVER) {
+      const ports = ev.kind === "new_port" ? ev.detail.ports ?? [] : [];
+      const scope = [...new Set(ports.filter((p) => p.container).map(
+        (p) => `Alle ${p.public ? "" : "lokalen "}hohen ${p.proto.toUpperCase()}-Ports dieser Instanz von \u201E${p.container}\u201C gelten danach als bekannt, auch k\xFCnftig ge\xF6ffnete.`
+      ))].join(" ");
       const ok = await deck().confirmDialog(
-        `\u201E${ev.title}\u201C auf \u201E${ev.host_name}\u201C als in Ordnung markieren? ${ACK_TAKES_OVER[ev.kind]} ${ACK_ONLY_IF[ev.kind]}`,
+        `\u201E${ev.title}\u201C auf \u201E${ev.host_name}\u201C als in Ordnung markieren? ${ACK_TAKES_OVER[ev.kind]} ${scope ? `${scope} ` : ""}${ACK_ONLY_IF[ev.kind]}`,
         { confirmLabel: "Ist in Ordnung" }
       );
       if (!ok) return null;
@@ -1465,17 +1471,21 @@ function GuardTab({ canManage }) {
     return { kind: "ok", text: ev.kind in ACK_TAKES_OVER ? "als in Ordnung markiert." : "zur Kenntnis genommen." };
   });
   const acknowledgeAll = (host) => run("Ereignisse", async () => {
+    const eventIds = shownEvents.filter((e) => !e.acknowledged).map((e) => e.id);
     const ok = await deck().confirmDialog(
-      `${host ? `Alle offenen Ereignisse von \u201E${host.name}\u201C abhaken?` : "Alle offenen Ereignisse abhaken?"} Neue Ports und ge\xE4nderte Dateien gelten danach als bekannt. Gesperrt oder ge\xE4ndert wird dadurch nichts.`,
+      `Angezeigte offene Ereignisse${host ? ` von \u201E${host.name}\u201C` : ""} abhaken (${eventIds.length})? Neue Ports und ge\xE4nderte Dateien gelten danach als bekannt. Die Freigabe gilt je Containerinstanz und Protokoll, auch f\xFCr k\xFCnftig ge\xF6ffnete hohe Ports. Lokale Hinweise geben lokale Ports frei. Warnungen zu im Netz erreichbaren Containerports geben alle hohen Ports der jeweiligen Gruppe frei.`,
       { confirmLabel: "Alle abhaken" }
     );
     if (!ok) return null;
     const scope = host ? `?host=${encodeURIComponent(host.id)}` : "";
-    const r = await call(`${API}/events/acknowledge-all${scope}`, { method: "POST" });
+    const r = await call(`${API}/events/acknowledge-all${scope}`, {
+      method: "POST",
+      body: JSON.stringify({ event_ids: eventIds })
+    });
     const kept = r.kept_open ?? 0;
     if (!kept) return { kind: "ok", text: `${r.acknowledged} abgehakt.` };
     throw new Error(
-      `${r.acknowledged} abgehakt, ${kept} ${kept === 1 ? "bleibt" : "bleiben"} offen, weil ein Server den Stand seiner Dateien gerade nicht geliefert hat. Bitte gleich noch einmal versuchen.`
+      `${r.acknowledged} abgehakt, ${kept} ${kept === 1 ? "bleibt" : "bleiben"} offen. Best\xE4tige die offenen Ereignisse einzeln, um den Grund zu sehen.`
     );
   });
   const jailsOf = (hostId) => data?.hosts.find((x) => x.host_id === hostId)?.view?.jails ?? {};
@@ -1742,9 +1752,8 @@ function GuardTab({ canManage }) {
               ] }),
               /* @__PURE__ */ jsxs7("section", { children: [
                 /* @__PURE__ */ jsxs7("p", { className: "mb-1.5 text-xs text-white/40", children: [
-                  "Offene Ports (",
-                  v.ports.length,
-                  ")"
+                  "Offene Ports",
+                  !v.ports_unavailable && ` (${v.ports.length})`
                 ] }),
                 /* @__PURE__ */ jsxs7("div", { className: "flex flex-wrap gap-1.5", children: [
                   v.ports.map((p) => /* @__PURE__ */ jsxs7(
@@ -1760,7 +1769,7 @@ function GuardTab({ canManage }) {
                     },
                     p.key
                   )),
-                  v.ports.length === 0 && /* @__PURE__ */ jsx8("span", { className: "text-xs text-white/45", children: "keine gefunden" })
+                  v.ports_unavailable ? /* @__PURE__ */ jsx8("span", { className: "text-xs text-amber-200", children: "Offene Ports konnten nicht gepr\xFCft werden." }) : v.ports.length === 0 && /* @__PURE__ */ jsx8("span", { className: "text-xs text-white/45", children: "keine gefunden" })
                 ] }),
                 v.ports.some((p) => p.span) && /* @__PURE__ */ jsx8("p", { className: "mt-1.5 text-xs text-white/45", children: SPAN_NOTE })
               ] }),
@@ -2712,7 +2721,7 @@ function UpdatesTab({ canManage }) {
       const readable = !!st && !st.error && !st.unsupported;
       const state = hostState(h);
       const running = pending[h.host_id] ?? h.busy;
-      const rebootSince = st?.reboot_pending_since;
+      const rebootSince = h.reboot_pending_since ?? st?.reboot_pending_since;
       const needsReboot = readable && st.reboot_required && !rebootSince;
       const isOpen = open === h.host_id;
       const notes = updateNotes(st, h.full_upgrade);
@@ -3305,6 +3314,7 @@ function hostScanBadge(h) {
   if (open > 0) return { label: count(open, "offene Bedrohung", "offene Bedrohungen"), tone: "bad" };
   if (!h.last_scan) return null;
   if (h.last_scan.status === "infected" && h.last_scan_outcome === "quarantined") return { label: "in Quarant\xE4ne", tone: "warn" };
+  if (h.last_scan.status === "infected" && h.last_scan_outcome === "excluded") return { label: "Funde per Ordnerausschluss ausgeblendet", tone: "neutral" };
   if (h.last_scan.status === "infected" && h.last_scan_outcome === "accepted") return { label: "als harmlos markiert", tone: "neutral" };
   if (h.last_scan.status === "infected" && h.last_scan_outcome === "cleaned") return { label: "bereinigt", tone: "good" };
   return SCAN_STATUS[h.last_scan.status] ?? { label: h.last_scan.status, tone: "neutral" };
@@ -3643,7 +3653,7 @@ function SocPage() {
           ),
           tab === "overview" && !overview && !error && /* @__PURE__ */ jsx16("p", { className: "text-sm text-white/50", children: "Lade \u2026" }),
           tab === "scans" && /* @__PURE__ */ jsx16(ScansTab, { hosts: overview?.hosts ?? [], canManage, onStarted: () => loadOverview() }),
-          tab === "quarantine" && /* @__PURE__ */ jsx16(QuarantineTab, { canManage, onChanged: () => loadOverview() }),
+          tab === "quarantine" && /* @__PURE__ */ jsx16(QuarantineTab, { canManage, hosts: overview?.hosts ?? [], onChanged: () => loadOverview() }),
           tab === "hardening" && /* @__PURE__ */ jsx16(HardeningTab, { canManage, hosts: overview?.hosts ?? [], onAudit: (ids) => void (ids === "all" ? confirmAll("audit") : startAudit(ids)) }),
           tab === "updates" && /* @__PURE__ */ jsx16(UpdatesTab, { canManage }),
           tab === "guard" && /* @__PURE__ */ jsx16(GuardTab, { canManage }),
@@ -3666,6 +3676,15 @@ function SideLink({ title, text, tone, onClick }) {
   ] });
 }
 var INSTALL_NAME = { clamav: "ClamAV", lynis: "Lynis", signatures: "Signaturen" };
+var MANUAL_SIGNATURE_HINT = /* @__PURE__ */ jsxs15(Fragment8, { children: [
+  "Virensignaturen bei Bedarf auf dem Server mit ",
+  /* @__PURE__ */ jsx16("code", { children: "sudo freshclam" }),
+  " aktualisieren."
+] });
+function signatureUpdateHint(initSystem) {
+  if (initSystem === "systemd") return null;
+  return initSystem ? MANUAL_SIGNATURE_HINT : "Systemdienst f\xFCr Signaturupdates unbekannt.";
+}
 var installKey = (hostId, pkg) => `${hostId}:${pkg}`;
 var installRunningLabel = (pkg) => pkg === "signatures" ? "Aktualisiere \u2026" : "Installiere \u2026";
 function installProgress(pkg, hostName) {
@@ -3811,13 +3830,14 @@ function OverviewTab({
     ] }),
     attention.length > 0 && /* @__PURE__ */ jsx16("div", { className: "mb-5", "data-testid": "shield-attention", children: /* @__PURE__ */ jsx16(Card, { title: "Braucht Aufmerksamkeit", padded: false, children: /* @__PURE__ */ jsx16("ul", { className: "divide-y divide-white/[0.06]", children: attention.map((a) => {
       const host = overview.hosts.find((h) => h.host_id === a.host_id);
+      const hint = a.kind === "signatures" ? signatureUpdateHint(host?.init_system) : null;
       return /* @__PURE__ */ jsxs15("li", { className: "flex flex-wrap items-center gap-3 px-5 py-3 text-sm", children: [
         /* @__PURE__ */ jsx16("span", { "aria-hidden": "true", className: `h-2 w-2 flex-none rounded-full ${a.tone === "warn" ? "bg-amber-300" : "bg-white/40"}` }),
         /* @__PURE__ */ jsxs15("div", { className: "min-w-0 flex-[1_1_14rem]", "data-testid": `attention-text-${a.kind}-${a.host_id}`, children: [
           /* @__PURE__ */ jsx16("p", { className: "break-words font-medium", children: a.title }),
-          /* @__PURE__ */ jsx16("p", { className: "text-xs text-white/50", children: a.hint })
+          /* @__PURE__ */ jsx16("p", { className: "text-xs text-white/50", children: hint ?? a.hint })
         ] }),
-        canManage && host && a.kind === "signatures" && /* @__PURE__ */ jsx16(Button, { small: true, disabled: installRunning(host.host_id, "signatures"), onClick: () => onInstall(host, "signatures"), children: installRunning(host.host_id, "signatures") ? installRunningLabel("signatures") : a.action_label })
+        canManage && host?.init_system === "systemd" && a.kind === "signatures" && /* @__PURE__ */ jsx16(Button, { small: true, disabled: installRunning(host.host_id, "signatures"), onClick: () => onInstall(host, "signatures"), children: installRunning(host.host_id, "signatures") ? installRunningLabel("signatures") : a.action_label })
       ] }, `${a.kind}-${a.host_id}`);
     }) }) }) }),
     (side.updates?.hosts || side.guard) && /* @__PURE__ */ jsxs15("div", { className: "mb-5 grid grid-cols-1 gap-3 md:grid-cols-2", "data-testid": "side-summary", children: [
@@ -3906,14 +3926,17 @@ function OverviewTab({
               " alt"
             ] }),
             h.signature_stale == null && /* @__PURE__ */ jsx16("span", { className: "text-amber-300", children: " \xB7 Alter unbekannt" }),
-            h.freshclam_active === false && /* @__PURE__ */ jsx16("span", { className: "text-amber-300", children: " \xB7 Auto-Update aus" })
-          ] })
+            h.freshclam_active === false && /* @__PURE__ */ jsx16("span", { className: "text-amber-300", children: " \xB7 Auto-Update aus" }),
+            h.freshclam_active == null && h.init_system === "openrc" && /* @__PURE__ */ jsx16("span", { className: "text-amber-300", children: " \xB7 Status der Auto-Updates unbekannt" }),
+            h.freshclam_active == null && h.init_system === "none" && /* @__PURE__ */ jsx16("span", { className: "text-amber-300", children: " \xB7 installiert, kein unterst\xFCtzter Systemdienst" })
+          ] }),
+          h.init_system !== "systemd" && /* @__PURE__ */ jsx16("p", { className: "mt-0.5 text-xs text-white/50", children: signatureUpdateHint(h.init_system) })
         ] }) : h.reachable === false ? /* @__PURE__ */ jsx16(Badge, { children: "unbekannt" }) : /* @__PURE__ */ jsx16(Badge, { tone: "bad", children: "nicht installiert" }) }),
         /* @__PURE__ */ jsx16("td", { role: "cell", "data-label": "Letzter Scan", className: `${CARD_CELL} py-1 sm:px-3 sm:py-3`, children: /* @__PURE__ */ jsx16(ScanCell, { host: h }) }),
         /* @__PURE__ */ jsx16("td", { role: "cell", "data-label": "H\xE4rtung", className: `${CARD_CELL} py-1 sm:px-3 sm:py-3`, children: h.auditing ? /* @__PURE__ */ jsx16(AuditRunning, { run: h.audit_run }) : /* @__PURE__ */ jsx16(HardeningCell, { host: h }) }),
         /* @__PURE__ */ jsx16("td", { role: "cell", className: `${CARD_CELL_PLAIN} sm:px-3 sm:py-3`, children: canManage && /* @__PURE__ */ jsxs15("div", { className: "mt-2 flex flex-wrap gap-1 sm:mt-0 sm:justify-end", children: [
           h.clamav_installed && /* @__PURE__ */ jsx16(Button, { small: true, onClick: () => onScan(h), disabled: h.scanning, children: "Scannen" }),
-          h.clamav_installed && /* @__PURE__ */ jsx16(Button, { small: true, variant: "ghost", title: "Die Liste bekannter Schadprogramme jetzt aktualisieren", disabled: installRunning(h.host_id, "signatures"), onClick: () => onInstall(h, "signatures"), children: installRunning(h.host_id, "signatures") ? installRunningLabel("signatures") : "Signaturen" }),
+          h.clamav_installed && h.init_system === "systemd" && /* @__PURE__ */ jsx16(Button, { small: true, variant: "ghost", title: "Die Liste bekannter Schadprogramme jetzt aktualisieren", disabled: installRunning(h.host_id, "signatures"), onClick: () => onInstall(h, "signatures"), children: installRunning(h.host_id, "signatures") ? installRunningLabel("signatures") : "Signaturen" }),
           !h.clamav_installed && !h.rpm_ostree && h.reachable !== false && /* @__PURE__ */ jsx16(Button, { small: true, variant: "primary", title: "ClamAV ist ein kostenloser Virenscanner. Er wird auf dem Server installiert.", disabled: installRunning(h.host_id, "clamav"), onClick: () => onInstall(h, "clamav"), children: installRunning(h.host_id, "clamav") ? installRunningLabel("clamav") : "ClamAV installieren" }),
           !h.lynis_installed && !h.rpm_ostree && h.reachable !== false && /* @__PURE__ */ jsx16(Button, { small: true, title: "Lynis pr\xFCft, wie sicher der Server eingestellt ist.", disabled: installRunning(h.host_id, "lynis"), onClick: () => onInstall(h, "lynis"), children: installRunning(h.host_id, "lynis") ? installRunningLabel("lynis") : "Lynis installieren" }),
           h.lynis_installed && /* @__PURE__ */ jsx16(
@@ -4122,7 +4145,7 @@ var isProtectedFolder = (folder) => [folder, folder.slice(0, folder.lastIndexOf(
 var isExcludableFolder = (folder) => !folder.includes("*") && !folder.endsWith("/") && !folder.includes("//") && !folder.split("/").some((p) => p === "." || p === "..") && !isProtectedFolder(folder);
 var EXCLUDED_NOTE = /^Der Ordner (.+) ist auf allen Servern von den Scans ausgenommen\.$/;
 function excludedFolder(f) {
-  return f.note?.match(EXCLUDED_NOTE)?.[1] ?? null;
+  return f.note?.split("\n").pop()?.match(EXCLUDED_NOTE)?.[1] ?? null;
 }
 function crowdedFolders(findings, listed = findings.length) {
   const atLeast = listed >= FINDINGS_LIST_LIMIT;
@@ -4144,23 +4167,52 @@ ${folder}`;
   }
   return crowded.sort((a, b) => b.n - a.n);
 }
-function QuarantineTab({ canManage, onChanged }) {
+function QuarantineTab({ canManage, hosts, onChanged }) {
+  const hostFilter = useContext4(HostFilter);
   const page = usePageActions();
   const { keys: { busy }, signal: unmountSignal } = page;
   const [items, setItems] = useState14(null);
   const [filter, setFilter] = useState14("active");
   const [loadError, setLoadError] = useState14(null);
+  const [total, setTotal] = useState14(null);
+  const [nextCursor, setNextCursor] = useState14(null);
+  const [loading, setLoading] = useState14(false);
+  const request = useRef5(0);
+  const loadPage = useCallback9(async (cursor = null) => {
+    const current = ++request.current;
+    const params = new URLSearchParams({ limit: "1000", active_only: String(filter === "active") });
+    if (hostFilter) params.set("host", hostFilter);
+    if (cursor !== null) params.set("cursor", cursor);
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const result = await call(`${API}/findings/page?${params}`);
+      if (current !== request.current) return;
+      const rows = Array.isArray(result) ? result : result.items;
+      setItems((previous) => cursor !== null ? [...new Map([...previous ?? [], ...rows].map((row) => [row.id, row])).values()] : rows);
+      setTotal(Array.isArray(result) ? null : result.total);
+      setNextCursor(Array.isArray(result) ? null : result.next_cursor);
+    } catch (err) {
+      if (current === request.current) setLoadError({ message: errorText(err), cursor });
+    } finally {
+      if (current === request.current) setLoading(false);
+    }
+  }, [hostFilter, filter]);
   const load = useCallback9(() => {
-    call(`${API}/findings`).then((rows) => {
-      setItems(rows);
-      setLoadError(null);
-    }).catch((err) => setLoadError(errorText(err)));
-  }, []);
+    void loadPage();
+  }, [loadPage]);
   useEffect12(() => {
+    setItems(null);
+    setTotal(null);
+    setNextCursor(null);
     load();
+    return () => {
+      request.current++;
+    };
   }, [load]);
   useReloadWhenSettled(busy, load);
   const hostItems = useForHost(items ?? []);
+  const hostRows = useForHost(hosts);
   const visible = useMemo2(
     () => hostItems.filter((f) => filter === "all" || f.status === "detected" || f.status === "quarantined"),
     [hostItems, filter]
@@ -4188,7 +4240,7 @@ function QuarantineTab({ canManage, onChanged }) {
   }
   async function excludeFolder(g) {
     const ok = await deck().confirmDialog(
-      `Den Ordner \u201E${g.folder}\u201C samt Unterordnern auf ALLEN Servern von den Scans ausnehmen und die ${folderCount(g, "offenen Fund", "offenen Funde")} auf ${g.host_name} darin schlie\xDFen? Der Ordner wird dann nirgends mehr gepr\xFCft, auch nicht vom Echtzeit-W\xE4chter (der \xFCbernimmt es erst, wenn er neu eingeschaltet wird). Offene Funde in diesem Ordner auf anderen Servern bleiben offen. Zur\xFCck geht es unter Einstellungen, \u201EAusgenommene Ordner\u201C; die geschlossenen Funde \xF6ffnest du bei \u201EIgnoriert\u201C mit \u201EAlle Funde dieses Ordners wieder beachten\u201C oder einzeln mit \u201EWieder beachten\u201C.`,
+      `Den Ordner \u201E${g.folder}\u201C samt Unterordnern auf ALLEN Servern von den Scans ausnehmen und die ${folderCount(g, "offenen Fund", "offenen Funde")} auf ${g.host_name} darin schlie\xDFen? Der Ordner wird dann nirgends mehr gepr\xFCft, auch nicht vom Echtzeit-W\xE4chter (der \xFCbernimmt es erst, wenn er neu eingeschaltet wird). Offene Funde in diesem Ordner werden auf allen Servern geschlossen. Entfernst du den Ausschluss unter Einstellungen, \u201EAusgenommene Ordner\u201C, erscheinen sie sofort wieder als offen, ohne neuen Scan.`,
       { danger: true, confirmLabel: "Ordner ausnehmen" }
     );
     if (!ok) return;
@@ -4217,9 +4269,55 @@ function QuarantineTab({ canManage, onChanged }) {
     load();
     onChanged();
   }
-  const failed = loadError ? /* @__PURE__ */ jsx16(LoadError2, { what: "Die Liste der Funde", error: loadError, onRetry: load }) : null;
+  async function setPentestFolders(host, enabled) {
+    const question = enabled ? `Die fest hinterlegten Werkzeug-Ordner auf ${host.host_name} von Scans ausnehmen und alle offenen Funde darin schlie\xDFen? Die Ausnahme gilt nur f\xFCr diesen Server und l\xE4sst sich hier wieder r\xFCckg\xE4ngig machen.` : `Die Werkzeug-Ordner auf ${host.host_name} wieder pr\xFCfen und die dadurch geschlossenen Funde wieder \xF6ffnen?`;
+    const ok = await deck().confirmDialog(question, { danger: enabled, confirmLabel: enabled ? "Werkzeug-Ordner ausnehmen" : "Wieder pr\xFCfen" });
+    if (!ok) return;
+    await track(page, `pentest:${host.host_id}`, host.host_name, enabled ? "Die Werkzeug-Ordner werden ausgenommen \u2026" : "Die Werkzeug-Ordner werden wieder gepr\xFCft \u2026", async () => {
+      const done = await call(`${API}/findings/pentest-folders`, { method: "POST", body: JSON.stringify({ host_id: host.host_id, os_id: host.os_id ?? "", enabled }) });
+      return { kind: "ok", text: `${count(done.changed, "Fund", "Funde")} ${enabled ? "geschlossen" : "wieder ge\xF6ffnet"}.` };
+    });
+    load();
+    onChanged();
+  }
+  async function switchRealtime(host, enable) {
+    const label = enable ? "Echtzeit einschalten" : "Auf Intervall umstellen";
+    const question = enable ? `Den Viren-W\xE4chter auf ${host.host_name} in Echtzeit einschalten?` : `Den Viren-W\xE4chter auf ${host.host_name} von Echtzeit auf Intervall umstellen?`;
+    if (!await deck().confirmDialog(question, { confirmLabel: label })) return;
+    await track(
+      page,
+      `realtime:${host.host_id}`,
+      host.host_name,
+      "Der Viren-W\xE4chter wird umgestellt \u2026",
+      () => proposeAndApprove(`${API}/realtime/${encodeURIComponent(host.host_id)}`, { enable }, "medium", unmountSignal())
+    );
+    onChanged();
+  }
+  async function resetRealtimeBinding(host, changedAt) {
+    const confirmed = await deck().confirmDialog(
+      `Best\xE4tigst du, dass der bisherige Echtzeit-W\xE4chter f\xFCr ${host.host_name} auf dem urspr\xFCnglichen Server au\xDFer Betrieb ist? Deck l\xF6st nur die gespeicherte Bindung. Einen noch laufenden W\xE4chter musst du auf dem Server ausschalten.`,
+      { danger: true, confirmLabel: "W\xE4chter-Bindung l\xF6sen" }
+    );
+    if (!confirmed) return;
+    await track(page, `realtime:${host.host_id}`, host.host_name, "Die W\xE4chter-Bindung wird gel\xF6st \u2026", async () => {
+      await call(`${API}/realtime/${encodeURIComponent(host.host_id)}/reset-binding`, {
+        method: "POST",
+        body: JSON.stringify({ confirm_stopped: true, changed_at: changedAt })
+      });
+      return { kind: "ok", text: "Die W\xE4chter-Bindung wurde gel\xF6st." };
+    });
+    onChanged();
+  }
+  const failed = loadError ? /* @__PURE__ */ jsx16(
+    LoadError2,
+    {
+      what: loadError.cursor === null ? "Die Liste der Funde" : "Die n\xE4chste Seite der Fundliste",
+      error: loadError.message,
+      onRetry: () => void loadPage(loadError.cursor)
+    }
+  ) : null;
   if (!items) return failed ?? /* @__PURE__ */ jsx16("p", { className: "text-sm text-white/50", children: "Lade \u2026" });
-  if (failed) {
+  if (failed && loadError?.cursor === null) {
     return /* @__PURE__ */ jsxs15(Fragment8, { children: [
       failed,
       items.length > 0 && /* @__PURE__ */ jsxs15("p", { className: "text-xs text-white/45", children: [
@@ -4229,10 +4327,8 @@ function QuarantineTab({ canManage, onChanged }) {
       ] })
     ] });
   }
-  if (items.length === 0) {
-    return /* @__PURE__ */ jsx16(EmptyState, { icon: "package", title: "Keine Funde", text: "Bisher wurde keine Schadsoftware gefunden. Funde landen hier \u2013 bei aktivierter automatischer Quarant\xE4ne sind sie sofort unsch\xE4dlich gemacht." });
-  }
-  const mayExclude = canManage && deck().hasPermission("hosts.execute") && deck().hasPermission("extensions.manage");
+  const maySwitchRealtime = canManage && deck().hasPermission("hosts.execute");
+  const mayExclude = maySwitchRealtime && deck().hasPermission("extensions.manage");
   const crowded = mayExclude ? crowdedFolders(hostItems, items.length) : [];
   const reopenShown = /* @__PURE__ */ new Set();
   const findingFolder = (f) => f.path.slice(0, f.path.lastIndexOf("/"));
@@ -4245,7 +4341,29 @@ ${folder}`;
     reopenShown.add(key);
     return true;
   };
+  const filterSelect = /* @__PURE__ */ jsxs15("select", { "aria-label": "Filter", value: filter, onChange: (e) => setFilter(e.target.value), className: `${inputClass} w-auto py-1 text-xs`, children: [
+    /* @__PURE__ */ jsx16("option", { value: "active", children: "Offen & in Quarant\xE4ne" }),
+    /* @__PURE__ */ jsx16("option", { value: "all", children: "Alle, inkl. erledigt" })
+  ] });
   return /* @__PURE__ */ jsxs15(Fragment8, { children: [
+    hostRows.filter((h) => h.pentest_system || h.pentest_tools_excluded || h.realtime_configured).map((host) => {
+      const changing = busy.has(`pentest:${host.host_id}`) || busy.has(`realtime:${host.host_id}`);
+      const reset = host.realtime_reset;
+      const hasToolFolders = host.pentest_system || host.pentest_tools_excluded;
+      const title = host.pentest_system ? "Pentest-System erkannt" : hasToolFolders ? "Werkzeug-Ausnahmen gespeichert" : "Viren-W\xE4chter";
+      return /* @__PURE__ */ jsxs15(Card, { title, className: "mb-4", children: [
+        /* @__PURE__ */ jsx16("p", { className: "mb-1 text-sm font-medium", children: host.host_name }),
+        hasToolFolders && /* @__PURE__ */ jsx16("p", { className: "text-sm text-amber-200/90", children: host.pentest_system ? "Dieser Server ist ein Pentest-System. Die Funde unter /usr/share stammen meist aus mitgelieferten Werkzeugen." : "Gespeicherte Werkzeug-Ausnahmen gelten nur f\xFCr das gepr\xFCfte SSH-Ziel. Du kannst sie hier zur\xFCcknehmen." }),
+        host.realtime_notice && /* @__PURE__ */ jsx16("p", { className: "mt-2 text-sm text-amber-200/90", role: "status", children: host.realtime_notice }),
+        reset && /* @__PURE__ */ jsx16("p", { className: "mt-2 text-sm text-amber-200/90", role: "status", children: "Die gespeicherte W\xE4chter-Bindung passt nicht zum best\xE4tigten SSH-Ziel. Ein Admin kann sie nach der Au\xDFerbetriebnahme l\xF6sen." }),
+        mayExclude && hasToolFolders && host.realtime_requested && !reset && /* @__PURE__ */ jsx16("p", { className: "mt-2 text-sm text-white/70", children: "Stelle den Viren-W\xE4chter auf Intervall, um die Werkzeug-Ausnahmen zu \xE4ndern." }),
+        /* @__PURE__ */ jsxs15("div", { className: "mt-2 flex flex-wrap gap-2", children: [
+          mayExclude && hasToolFolders && !host.realtime_requested && /* @__PURE__ */ jsx16(Button, { small: true, disabled: changing, onClick: () => void setPentestFolders(host, !host.pentest_tools_excluded), children: host.pentest_tools_excluded ? "Werkzeug-Ordner wieder pr\xFCfen" : "Werkzeug-Ordner dieses Systems ausnehmen" }),
+          mayExclude && reset && /* @__PURE__ */ jsx16(Button, { small: true, disabled: changing, onClick: () => void resetRealtimeBinding(host, reset.changed_at), children: "W\xE4chter-Bindung l\xF6sen" }),
+          maySwitchRealtime && !reset && host.realtime_requested !== void 0 && /* @__PURE__ */ jsx16(Button, { small: true, disabled: changing, onClick: () => void switchRealtime(host, !host.realtime_requested), children: host.realtime_requested ? "Auf Intervall umstellen" : "Echtzeit einschalten" })
+        ] })
+      ] }, host.host_id);
+    }),
     crowded.map((g) => /* @__PURE__ */ jsxs15(Card, { title: `${folderCount(g, "Fund", "Funde")} in einem Ordner`, className: "mb-4", children: [
       /* @__PURE__ */ jsxs15("p", { className: "text-sm text-amber-200/90", "data-testid": "crowded-folder", children: [
         "Auf ",
@@ -4259,58 +4377,69 @@ ${folder}`;
       ] }),
       /* @__PURE__ */ jsx16("div", { className: "mt-2", children: /* @__PURE__ */ jsx16(Button, { small: true, disabled: busy.has(`exclude:${g.host_id}:${g.folder}`), onClick: () => void excludeFolder(g), children: "Ordner ausnehmen und Funde schlie\xDFen" }) })
     ] }, `${g.host_id}${g.folder}`)),
-    /* @__PURE__ */ jsx16(
+    items.length === 0 ? /* @__PURE__ */ jsxs15(Fragment8, { children: [
+      /* @__PURE__ */ jsx16("div", { className: "mb-3 flex justify-end", children: filterSelect }),
+      /* @__PURE__ */ jsx16(EmptyState, { icon: "package", title: "Keine Funde", text: "F\xFCr diesen Filter sind keine Funde vorhanden." })
+    ] }) : /* @__PURE__ */ jsxs15(
       Card,
       {
         title: "Funde & Quarant\xE4ne",
         description: "Dateien in Quarant\xE4ne sind unlesbar und nicht ausf\xFChrbar (Rechte 000) im Tresor auf dem Server, auf dem sie gefunden wurden.",
         padded: false,
-        actions: /* @__PURE__ */ jsxs15("select", { "aria-label": "Filter", value: filter, onChange: (e) => setFilter(e.target.value), className: `${inputClass} w-auto py-1 text-xs`, children: [
-          /* @__PURE__ */ jsx16("option", { value: "active", children: "Offen & in Quarant\xE4ne" }),
-          /* @__PURE__ */ jsx16("option", { value: "all", children: "Alle, inkl. erledigt" })
-        ] }),
-        children: /* @__PURE__ */ jsxs15("ul", { className: "divide-y divide-white/[0.05]", "data-testid": "findings", children: [
-          visible.length === 0 && /* @__PURE__ */ jsx16("li", { className: "px-5 py-6 text-sm text-white/50", children: "Nichts offen." }),
-          visible.map((f) => {
-            const st = FINDING_STATUS[f.status] ?? { label: f.status, tone: "neutral" };
-            const running = FINDING_ACTIONS.find((a) => busy.has(findingKey(f.id, a)));
-            const label = (action, text) => running === action ? FINDING_RUNNING_LABEL[action] : text;
-            return /* @__PURE__ */ jsxs15("li", { className: "flex flex-wrap items-center gap-3 px-5 py-3 text-sm", children: [
-              /* @__PURE__ */ jsxs15("div", { className: "min-w-0 flex-[1_1_14rem]", "data-testid": `finding-text-${f.id}`, children: [
-                /* @__PURE__ */ jsxs15("p", { className: "flex flex-wrap items-center gap-2", children: [
-                  /* @__PURE__ */ jsx16(Badge, { tone: st.tone, children: st.label }),
-                  /* @__PURE__ */ jsx16("span", { className: "font-medium text-red-200", children: f.signature })
+        actions: filterSelect,
+        children: [
+          failed && /* @__PURE__ */ jsx16("div", { className: "px-5 pt-3", children: failed }),
+          nextCursor !== null && /* @__PURE__ */ jsxs15("div", { className: "flex items-center justify-between gap-3 px-5 py-3 text-sm", role: "status", children: [
+            /* @__PURE__ */ jsxs15("span", { children: [
+              items.length.toLocaleString("de-DE"),
+              total !== null && total > items.length ? ` von ${total.toLocaleString("de-DE")}` : "",
+              " angezeigt"
+            ] }),
+            !failed && /* @__PURE__ */ jsx16(Button, { small: true, disabled: loading, onClick: () => void loadPage(nextCursor), children: loading ? "Lade \u2026" : "Weitere Funde laden" })
+          ] }),
+          /* @__PURE__ */ jsxs15("ul", { className: "divide-y divide-white/[0.05]", "data-testid": "findings", children: [
+            visible.length === 0 && /* @__PURE__ */ jsx16("li", { className: "px-5 py-6 text-sm text-white/50", children: "Nichts offen." }),
+            visible.map((f) => {
+              const st = FINDING_STATUS[f.status] ?? { label: f.status, tone: "neutral" };
+              const running = FINDING_ACTIONS.find((a) => busy.has(findingKey(f.id, a)));
+              const label = (action, text) => running === action ? FINDING_RUNNING_LABEL[action] : text;
+              return /* @__PURE__ */ jsxs15("li", { className: "flex flex-wrap items-center gap-3 px-5 py-3 text-sm", children: [
+                /* @__PURE__ */ jsxs15("div", { className: "min-w-0 flex-[1_1_14rem]", "data-testid": `finding-text-${f.id}`, children: [
+                  /* @__PURE__ */ jsxs15("p", { className: "flex flex-wrap items-center gap-2", children: [
+                    /* @__PURE__ */ jsx16(Badge, { tone: st.tone, children: st.label }),
+                    /* @__PURE__ */ jsx16("span", { className: "font-medium text-red-200", children: f.signature })
+                  ] }),
+                  /* @__PURE__ */ jsxs15("p", { className: "mt-0.5 truncate font-mono text-xs text-white/70", children: [
+                    f.host_name,
+                    ": ",
+                    f.path
+                  ] }),
+                  /* @__PURE__ */ jsxs15("p", { className: "text-xs text-white/40", children: [
+                    "gefunden ",
+                    when(f.detected_at),
+                    f.status_changed_at ? ` \xB7 ge\xE4ndert ${when(f.status_changed_at)}` : ""
+                  ] }),
+                  f.note && /* @__PURE__ */ jsx16("p", { className: "break-words text-xs text-amber-300", children: f.note }),
+                  reopenFolderOffer(f) && /* @__PURE__ */ jsx16("p", { className: "mt-1", children: /* @__PURE__ */ jsx16(Button, { small: true, disabled: busy.has(`reopen-folder:${f.host_id}:${excludedFolder(f)}`), onClick: () => void reopenFolder(excludedFolder(f), f.host_id, f.host_name), children: "Alle Funde dieses Ordners wieder beachten" }) })
                 ] }),
-                /* @__PURE__ */ jsxs15("p", { className: "mt-0.5 truncate font-mono text-xs text-white/70", children: [
-                  f.host_name,
-                  ": ",
-                  f.path
-                ] }),
-                /* @__PURE__ */ jsxs15("p", { className: "text-xs text-white/40", children: [
-                  "gefunden ",
-                  when(f.detected_at),
-                  f.status_changed_at ? ` \xB7 ge\xE4ndert ${when(f.status_changed_at)}` : ""
-                ] }),
-                f.note && /* @__PURE__ */ jsx16("p", { className: "break-words text-xs text-amber-300", children: f.note }),
-                reopenFolderOffer(f) && /* @__PURE__ */ jsx16("p", { className: "mt-1", children: /* @__PURE__ */ jsx16(Button, { small: true, disabled: busy.has(`reopen-folder:${f.host_id}:${excludedFolder(f)}`), onClick: () => void reopenFolder(excludedFolder(f), f.host_id, f.host_name), children: "Alle Funde dieses Ordners wieder beachten" }) })
-              ] }),
-              canManage && /* @__PURE__ */ jsxs15("div", { className: "flex gap-1", children: [
-                f.status === "detected" && mayExclude && isExcludableFolder(findingFolder(f)) && /* @__PURE__ */ jsx16(Button, { small: true, disabled: busy.has(`exclude:${f.host_id}:${findingFolder(f)}`), onClick: () => void excludeFolder({
-                  host_id: f.host_id,
-                  host_name: f.host_name,
-                  folder: findingFolder(f),
-                  n: hostItems.filter((item) => item.status === "detected" && item.host_id === f.host_id && item.path.startsWith(`${findingFolder(f)}/`)).length,
-                  atLeast: items.length >= FINDINGS_LIST_LIMIT
-                }), children: "Ordner ausnehmen" }),
-                f.status === "detected" && /* @__PURE__ */ jsx16(Button, { small: true, variant: "primary", disabled: !!running, onClick: () => void act(f, "quarantine"), children: label("quarantine", "In Quarant\xE4ne") }),
-                f.status === "detected" && /* @__PURE__ */ jsx16(Button, { small: true, variant: "ghost", disabled: !!running, onClick: () => void act(f, "ignore"), children: label("ignore", "Ignorieren") }),
-                f.status === "quarantined" && /* @__PURE__ */ jsx16(Button, { small: true, disabled: !!running, onClick: () => void act(f, "restore"), children: label("restore", "Wiederherstellen") }),
-                f.status === "quarantined" && /* @__PURE__ */ jsx16(Button, { small: true, variant: "danger", disabled: !!running, onClick: () => void act(f, "delete"), children: label("delete", "Endg\xFCltig l\xF6schen") }),
-                (f.status === "ignored" || f.status === "restored") && /* @__PURE__ */ jsx16(Button, { small: true, variant: "ghost", disabled: !!running, onClick: () => void act(f, "reopen"), children: label("reopen", "Wieder beachten") })
-              ] })
-            ] }, f.id);
-          })
-        ] })
+                canManage && /* @__PURE__ */ jsxs15("div", { className: "flex gap-1", children: [
+                  f.status === "detected" && mayExclude && isExcludableFolder(findingFolder(f)) && /* @__PURE__ */ jsx16(Button, { small: true, disabled: busy.has(`exclude:${f.host_id}:${findingFolder(f)}`), onClick: () => void excludeFolder({
+                    host_id: f.host_id,
+                    host_name: f.host_name,
+                    folder: findingFolder(f),
+                    n: hostItems.filter((item) => item.status === "detected" && item.host_id === f.host_id && item.path.startsWith(`${findingFolder(f)}/`)).length,
+                    atLeast: items.length >= FINDINGS_LIST_LIMIT
+                  }), children: "Ordner ausnehmen" }),
+                  f.status === "detected" && /* @__PURE__ */ jsx16(Button, { small: true, variant: "primary", disabled: !!running, onClick: () => void act(f, "quarantine"), children: label("quarantine", "In Quarant\xE4ne") }),
+                  f.status === "detected" && /* @__PURE__ */ jsx16(Button, { small: true, variant: "ghost", disabled: !!running, onClick: () => void act(f, "ignore"), children: label("ignore", "Ignorieren") }),
+                  f.status === "quarantined" && /* @__PURE__ */ jsx16(Button, { small: true, disabled: !!running, onClick: () => void act(f, "restore"), children: label("restore", "Wiederherstellen") }),
+                  f.status === "quarantined" && /* @__PURE__ */ jsx16(Button, { small: true, variant: "danger", disabled: !!running, onClick: () => void act(f, "delete"), children: label("delete", "Endg\xFCltig l\xF6schen") }),
+                  (f.status === "ignored" || f.status === "restored") && /* @__PURE__ */ jsx16(Button, { small: true, variant: "ghost", disabled: !!running, onClick: () => void act(f, "reopen"), children: label("reopen", "Wieder beachten") })
+                ] })
+              ] }, f.id);
+            })
+          ] })
+        ]
       }
     )
   ] });

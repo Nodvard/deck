@@ -25,6 +25,34 @@ def test_sdk_exports_are_complete():
     assert missing == []
 
 
+@pytest.mark.parametrize("name", ["current_job_actor", "current_job_is_shutting_down", "current_job_trigger"])
+def test_job_context_functions_are_exported(name):
+    from nodvard_sdk import context
+
+    assert name in sdk.__all__
+    assert getattr(sdk, name) is getattr(context, name)
+
+
+def test_job_spec_keeps_manual_permission_optional():
+    class Job:
+        id = "example"
+        name = "Beispiel"
+        schedule = "*/5 * * * *"
+        params: dict[str, object] = {}
+        enabled = True
+
+        async def handler(self) -> None:
+            pass
+
+    assert isinstance(Job(), sdk.JobSpec)
+    assert not isinstance(Job(), sdk.JobSpecWithManualPermission)
+
+    class JobWithManualPermission(Job):
+        manual_permission: str | None = "hosts.execute"
+
+    assert isinstance(JobWithManualPermission(), sdk.JobSpecWithManualPermission)
+
+
 def test_action_request_requires_nonempty_reason():
     """Die Begruendungspflicht ist im Datentyp
     verankert, nicht nur in Anwendungslogik -- sie kann nicht versehentlich

@@ -73,7 +73,7 @@ function styleRef(values, ref) {
 }
 
 // src/ProxmoxNodePage.tsx
-import { Fragment as Fragment4, useCallback as useCallback3, useEffect as useEffect8, useRef as useRef3, useState as useState8 } from "react";
+import { Fragment as Fragment4, useCallback as useCallback3, useEffect as useEffect8, useLayoutEffect, useRef as useRef3, useState as useState8 } from "react";
 
 // ../../../frontend/src/lib/deckGlobal.ts
 var EVENT_PREFIX = "nodvard-deck:";
@@ -1283,6 +1283,55 @@ function ProxmoxConnect({
 // src/ProxmoxNodePage.tsx
 import { Fragment as Fragment5, jsx as jsx9, jsxs as jsxs9 } from "react/jsx-runtime";
 var RELOAD_AFTER_CONNECT_MS = 5e3;
+var GUEST_REFRESH_MS = 15e3;
+function currentDetailState(details, list, sameObservation) {
+  function isCurrent(observation) {
+    if (observation && list.observation && observation.source === list.observation.source) {
+      return observation.order >= list.observation.order;
+    }
+    if (!observation && !list.observation && details.observed_at != null && list.observed_at != null) {
+      return details.observed_at >= list.observed_at;
+    }
+    return sameObservation;
+  }
+  const template = isCurrent(details.template_observation) ? details.template : void 0;
+  const lock = isCurrent(details.lock_observation) ? details.lock : void 0;
+  return template === void 0 && lock === void 0 ? void 0 : { ...details, template, lock };
+}
+function guestState({ metadata, detailState }) {
+  if (!detailState) return metadata;
+  return {
+    template: detailState.template ?? metadata.template,
+    lock: detailState.lock === void 0 ? metadata.lock : detailState.lock
+  };
+}
+function isGuestActionBlocked(state, actionType) {
+  return Boolean(state.template || state.lock && !(state.lock === "suspended" && actionType === "vm.start"));
+}
+var LOCK_LABEL = /* @__PURE__ */ new Map([
+  ["backup", "Backup"],
+  ["clone", "Klonen"],
+  ["create", "Anlegen"],
+  ["import", "Import"],
+  ["migrate", "Migration"],
+  ["rollback", "Zur\xFCckrollen"],
+  ["snapshot", "Snapshot"],
+  ["snapshot-delete", "Snapshot l\xF6schen"],
+  ["suspending", "Anhalten"],
+  ["suspended", "Angehalten"],
+  ["mounted", "Eingeh\xE4ngt"],
+  ["fstrim", "TRIM"]
+]);
+function GuestBadges({ template, lock }) {
+  const lockLabel = typeof lock === "string" ? LOCK_LABEL.get(lock) ?? lock : null;
+  return /* @__PURE__ */ jsxs9(Fragment5, { children: [
+    template && /* @__PURE__ */ jsx9("span", { className: "ml-2 rounded bg-white/10 px-1.5 text-xs", children: "Vorlage" }),
+    lockLabel && /* @__PURE__ */ jsxs9("span", { className: "ml-2 text-xs text-amber-300", children: [
+      "Gesperrt: ",
+      lockLabel
+    ] })
+  ] });
+}
 var HOST_STATUS_LABEL = { up: "l\xE4uft", down: "gestoppt", unknown: "unbekannt", maintenance: "Wartung" };
 var KIND_LABEL = { vm: "VM", lxc: "LXC", hypervisor: "Knoten" };
 var VM_ACTIONS = [
@@ -1334,7 +1383,7 @@ function pendingKey(hostId, actionType, snapname) {
 function scrollToElement(id) {
   document.getElementById(id)?.scrollIntoView?.({ block: "center", behavior: "smooth" });
 }
-var formatBytes2 = (n) => formatBytes(n, { fixed: true });
+var formatBytes2 = (n) => formatBytes(n, { fixed: true }).replace(".", ",");
 function formatUptime(seconds) {
   if (seconds <= 0) return "\u2013";
   const days = Math.floor(seconds / 86400);
@@ -1521,8 +1570,9 @@ function TaskRow({ task }) {
       setError(err instanceof Error ? err.message : String(err));
     }
   }
-  const statusClass = task.running ? "text-amber-300" : task.ok ? "text-emerald-300" : "text-red-300";
-  const statusText = task.running ? "l\xE4uft" : task.ok ? "OK" : task.status ?? "Fehler";
+  const warnings = /^WARNINGS(?:: \d+)?$/.test(task.status ?? "");
+  const statusClass = task.running || warnings ? "text-amber-300" : task.ok ? "text-emerald-300" : task.status ? "text-red-300" : "opacity-60";
+  const statusText = task.running ? "l\xE4uft" : warnings ? task.status.replace("WARNINGS", "Warnungen") : task.ok ? "OK" : task.status || "unbekannt";
   return /* @__PURE__ */ jsxs9(Fragment5, { children: [
     /* @__PURE__ */ jsxs9("tr", { role: "row", className: `${CARD_ROW} cursor-pointer hover:bg-white/5`, onClick: () => void toggle(), "data-testid": `task-${task.upid}`, children: [
       /* @__PURE__ */ jsx9("td", { "data-label": "Zeit", role: "cell", className: `${CARD_CELL} min-w-0 [overflow-wrap:anywhere] py-1 sm:py-1 sm:whitespace-nowrap opacity-70`, children: task.starttime ? new Date(task.starttime * 1e3).toLocaleString("de-DE") : "" }),
@@ -1556,7 +1606,16 @@ function TasksTable({ tasks }) {
 }
 function formatMb(mb) {
   if (mb == null) return "?";
-  return mb >= 1024 ? `${(mb / 1024).toFixed(mb % 1024 === 0 ? 0 : 1)} GB` : `${mb} MB`;
+  return formatBytes2(mb * 1024 ** 2);
+}
+function formatDiskSize(size) {
+  if (size == null) return "?";
+  const match = /^([0-9]+(?:\.[0-9]+)?)([KMGT])?$/i.exec(size);
+  if (!match) return size;
+  const [, value, suffix] = match;
+  const unit = suffix ? "KMGT".indexOf(suffix.toUpperCase()) + 1 : 0;
+  const bytes = Number(value) * 1024 ** unit;
+  return Number.isFinite(bytes) && (bytes === 0 || bytes >= 1) ? formatBytes2(bytes) : size;
 }
 function diskLabel(d) {
   switch (d.kind) {
@@ -1569,7 +1628,7 @@ function diskLabel(d) {
     case "unused":
       return `Nicht zugeordnet: ${d.storage}:${d.volume}`;
     default:
-      return `${d.size ?? "?"} auf ${d.storage ?? "?"}${d.mountpoint ? ` \u2192 ${d.mountpoint}` : ""}`;
+      return `${formatDiskSize(d.size)} auf ${d.storage ?? "?"}${d.mountpoint ? ` \u2192 ${d.mountpoint}` : ""}`;
   }
 }
 function agentText(d) {
@@ -1613,19 +1672,23 @@ function editChanges(kind, before, after) {
   }
   return changes;
 }
-function GuestEditForm({ hostId, details, onDone }) {
+function GuestEditForm({ hostId, details, blocked, onDone }) {
   const unmountSignal = useUnmountSignal();
-  const initial = toEditValues(details);
+  const [initial] = useState8(() => toEditValues(details));
   const [values, setValues] = useState8(initial);
   const [busy, setBusy] = useState8(false);
+  const latestBlocked = useRef3(blocked);
+  useLayoutEffect(() => {
+    latestBlocked.current = blocked;
+  }, [blocked]);
   const changes = editChanges(details.kind, initial, values);
   const changed = Object.keys(changes);
   async function save(e) {
     e.preventDefault();
-    if (changed.length === 0) return;
+    if (blocked || changed.length === 0) return;
     const summary = changed.map((k) => `${EDIT_LABEL[k].replace(/ \(MB\)$/, "")}: ${k === "onboot" ? initial.onboot ? "an" : "aus" : initial[k] || "keine"} \u2192 ${k === "onboot" ? values.onboot ? "an" : "aus" : values[k] || "keine"}`).join(", ");
     const ok = await deck().confirmDialog(`Hardware \xE4ndern \u2013 ${summary}? Manches greift erst nach einem Neustart des Gasts.`, { confirmLabel: "\xC4ndern" });
-    if (!ok) return;
+    if (!ok || latestBlocked.current) return;
     setBusy(true);
     try {
       const { action, approved } = await runAction(`/hosts/${hostId}/actions/vm.config_set`, {
@@ -1669,51 +1732,82 @@ function GuestEditForm({ hostId, details, onDone }) {
           )
         ] }, key)
       ),
-      /* @__PURE__ */ jsx9("button", { type: "submit", disabled: busy || changed.length === 0, className: "rounded bg-white/15 px-3 py-1 hover:bg-white/25 disabled:opacity-40", children: busy ? "\u2026" : "Speichern" }),
+      /* @__PURE__ */ jsx9("button", { type: "submit", disabled: busy || blocked || changed.length === 0, className: "rounded bg-white/15 px-3 py-1 hover:bg-white/25 disabled:opacity-40", children: busy ? "\u2026" : "Speichern" }),
       /* @__PURE__ */ jsx9("button", { type: "button", onClick: () => onDone(null), className: "rounded px-2 py-1 opacity-70 hover:opacity-100", children: "Abbrechen" })
     ] }),
     details.kind === "qemu" && /* @__PURE__ */ jsx9("p", { className: "mt-1 opacity-50", children: "Ballon-Minimum 0 schaltet Ballooning ab. Kerne und RAM greifen bei laufender VM meist erst nach einem Neustart." })
   ] });
 }
-function GuestDetailsPanel({ hostId }) {
+function GuestDetailsPanel({ hostId, state, listState, refreshKey, onGuestState }) {
   const [details, setDetails] = useState8(null);
   const [error, setError] = useState8(null);
   const [editing, setEditing] = useState8(false);
   const [editMessage, setEditMessage] = useState8(null);
   const [reloadKey, setReloadKey] = useState8(0);
+  const refreshDetails = useRef3(null);
   useEffect8(() => {
     let cancelled = false;
-    authedFetch(`/ext/proxmox/guests/${hostId}/details`).then(async (res) => {
-      if (!res.ok) throw new Error(await errorText(res));
-      return res.json();
-    }).then((data) => {
-      if (!cancelled) setDetails(data);
-    }).catch((err) => {
-      if (!cancelled) setError(err instanceof Error ? err.message : String(err));
-    });
+    let loading = false;
+    let queued = null;
+    async function loadDetails(requestListState) {
+      if (loading) {
+        queued = requestListState;
+        return;
+      }
+      loading = true;
+      try {
+        const res = await authedFetch(`/ext/proxmox/guests/${hostId}/details`);
+        if (!res.ok) throw new Error(await errorText(res));
+        const data = await res.json();
+        if (!cancelled) {
+          setDetails(data);
+          setError(null);
+          const { template, lock, observed_at, template_observation, lock_observation } = data;
+          onGuestState({ hostId, listState: requestListState, details: { template, lock, observed_at, template_observation, lock_observation } });
+        }
+      } catch (err) {
+        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        loading = false;
+        if (!cancelled && queued) {
+          const nextListState = queued;
+          queued = null;
+          void loadDetails(nextListState);
+        }
+      }
+    }
+    refreshDetails.current = (requestListState) => void loadDetails(requestListState);
     return () => {
       cancelled = true;
+      refreshDetails.current = null;
     };
-  }, [hostId, reloadKey]);
-  if (error) return /* @__PURE__ */ jsxs9("p", { className: "mt-2 text-xs text-red-400", children: [
+  }, [hostId, reloadKey, onGuestState]);
+  useEffect8(() => {
+    refreshDetails.current?.(listState);
+  }, [hostId, reloadKey, refreshKey, listState]);
+  const loadError = error ? /* @__PURE__ */ jsxs9("p", { className: "mt-2 text-xs text-red-400", children: [
     "Details nicht verf\xFCgbar: ",
     error
-  ] });
+  ] }) : null;
+  if (loadError && (!details || !editing)) return loadError;
   if (!details) return /* @__PURE__ */ jsx9("p", { className: "mt-2 text-xs opacity-60", children: "Lade Details \u2026" });
   const d = details;
   const agent = d.kind === "qemu" ? agentText(d) : null;
   const cpu = d.kind === "qemu" ? `${d.cores * (d.sockets ?? 1)} vCPU${d.cpu_type ? ` (${d.cpu_type})` : ""}` : `${d.cores} Kerne`;
   const memory = d.kind === "qemu" ? `${formatMb(d.memory_mb)}${d.balloon_mb ? `, Ballooning ab ${formatMb(d.balloon_mb)}` : ""}` : `${formatMb(d.memory_mb)}${d.swap_mb ? ` + ${formatMb(d.swap_mb)} Swap` : ""}`;
   return /* @__PURE__ */ jsxs9("div", { className: "mt-2 text-xs", "data-testid": `details-${hostId}`, children: [
-    deck().hasPermission("hosts.execute") && !editing && /* @__PURE__ */ jsx9("button", { type: "button", onClick: () => {
+    loadError,
+    /* @__PURE__ */ jsx9(GuestBadges, { ...state }),
+    deck().hasPermission("hosts.execute") && !editing && /* @__PURE__ */ jsx9("button", { type: "button", disabled: !!state.lock, onClick: () => {
       setEditMessage(null);
       setEditing(true);
-    }, className: "mb-2 px-2 py-1 border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition", children: "Hardware \xE4ndern" }),
+    }, className: "mb-2 px-2 py-1 border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition disabled:opacity-40", children: "Hardware \xE4ndern" }),
     editing && /* @__PURE__ */ jsx9(
       GuestEditForm,
       {
         hostId,
         details: d,
+        blocked: !!state.lock,
         onDone: (message) => {
           setEditing(false);
           setEditMessage(message);
@@ -1925,9 +2019,9 @@ function NodeCard({
     ),
     /* @__PURE__ */ jsx9("span", { className: "font-medium", children: node.display_name }),
     " ",
-    /* @__PURE__ */ jsxs9("span", { className: "opacity-60", children: [
-      "(Knoten) \u2013 ",
-      HOST_STATUS_LABEL[node.status] ?? node.status
+    /* @__PURE__ */ jsxs9("span", { className: node.status === "down" ? "text-red-300" : "opacity-60", children: [
+      "(Knoten) \xB7 ",
+      node.status === "down" ? "nicht erreichbar" : HOST_STATUS_LABEL[node.status] ?? node.status
     ] }),
     updates && !updates.error && updates.tone !== "good" && /* @__PURE__ */ jsx9(
       "button",
@@ -2292,6 +2386,19 @@ function ProxmoxNodePage() {
   }, [visits, focusHost]);
   const taskFocus = focusTasks ? focusHost : null;
   const [snapshotRefresh, setSnapshotRefresh] = useState8(0);
+  const [guestRefresh, setGuestRefresh] = useState8(0);
+  const rememberGuestState = useCallback3(({ hostId, listState, details }) => {
+    setHosts((previous) => previous?.map((host) => {
+      if (host.id !== hostId) return host;
+      const detailState = currentDetailState(details, host.metadata, host.metadata === listState);
+      return detailState ? { ...host, detailState } : host;
+    }) ?? null);
+  }, []);
+  const latestHosts = useRef3(hosts);
+  useLayoutEffect(() => {
+    latestHosts.current = hosts;
+  }, [hosts]);
+  const latestHostRequest = useRef3(0);
   const [storage, setStorage] = useState8(null);
   const [tasks, setTasks] = useState8(null);
   const [updates, setUpdates] = useState8(null);
@@ -2368,11 +2475,41 @@ function ProxmoxNodePage() {
     loadStorage();
   }, [loadStorage]);
   const load = useCallback3(() => {
+    const request = ++latestHostRequest.current;
     setError(null);
-    fetchJson("/hosts?tag=proxmox").then(setHosts).catch((err) => setError(errorMessage(err)));
+    return fetchJson("/hosts?tag=proxmox").then((rows) => {
+      if (request !== latestHostRequest.current) return;
+      setHosts((previous) => {
+        const previousById = new Map(previous?.map((host) => [host.id, host]));
+        return rows.map((host) => {
+          const before = previousById.get(host.id);
+          const metadata = host.metadata ?? {};
+          const sameObservation = before !== void 0 && before.metadata.observed_at === metadata.observed_at && before.metadata.observation?.source === metadata.observation?.source && before.metadata.observation?.order === metadata.observation?.order && before.metadata.template === metadata.template && before.metadata.lock === metadata.lock;
+          const details = before?.detailState;
+          return {
+            ...host,
+            metadata: sameObservation ? before.metadata : metadata,
+            detailState: details && currentDetailState(details, metadata, sameObservation)
+          };
+        });
+      });
+      setGuestRefresh((n) => n + 1);
+    }).catch((err) => {
+      if (request === latestHostRequest.current) setError(errorMessage(err));
+    });
   }, []);
   useEffect8(() => {
-    load();
+    let cancelled = false;
+    let timer;
+    async function refresh() {
+      await load();
+      if (!cancelled) timer = window.setTimeout(() => void refresh(), GUEST_REFRESH_MS);
+    }
+    void refresh();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [load]);
   useEffect8(() => {
     if (!connectedAt) return void 0;
@@ -2414,6 +2551,8 @@ function ProxmoxNodePage() {
       const ok = await deck().confirmDialog(`"${hostLabel}" ${confirmText}`, { danger: dangerConfirm });
       if (!ok) return;
     }
+    const host = latestHosts.current?.find((candidate) => candidate.id === hostId);
+    if (!host || isGuestActionBlocked(guestState(host), actionType)) return;
     const snapname = typeof payload.snapname === "string" && payload.snapname ? payload.snapname : void 0;
     const key = pendingKey(hostId, actionType, snapname);
     setPending((prev) => new Set(prev).add(key));
@@ -2449,7 +2588,7 @@ function ProxmoxNodePage() {
     });
   }
   if (!hosts && !error) return /* @__PURE__ */ jsx9("div", { className: "p-6 text-sm opacity-60", children: "Lade \u2026" });
-  if (error) {
+  if (error && !hosts) {
     return /* @__PURE__ */ jsx9("div", { className: "mx-auto w-full max-w-7xl p-4 sm:p-6", children: /* @__PURE__ */ jsx9(LoadError, { what: "Die Liste der Proxmox-Server", error, onRetry: load }) });
   }
   const nodes = (hosts ?? []).filter((h) => h.kind === "hypervisor" || h.kind === "node");
@@ -2482,6 +2621,7 @@ function ProxmoxNodePage() {
   return /* @__PURE__ */ jsxs9("div", { className: "mx-auto w-full max-w-7xl p-4 sm:p-6", children: [
     /* @__PURE__ */ jsx9("h2", { className: "font-semibold text-xl tracking-tight", children: "Proxmox" }),
     /* @__PURE__ */ jsx9("p", { className: "mb-4 text-sm opacity-60", children: "Deine Proxmox-Server mit allen VMs und LXC: starten, herunterfahren, Snapshots, Speicher und Updates." }),
+    error && /* @__PURE__ */ jsx9(LoadError, { what: "Die Liste der Proxmox-Server", error, onRetry: load }),
     empty && /* @__PURE__ */ jsx9(ConnectionsPanel, { onConnectWithPassword: canConnect ? () => setConnectOpen(true) : void 0, version: connectionsVersion }),
     empty && connectOpen && /* @__PURE__ */ jsx9(
       ProxmoxConnect,
@@ -2549,13 +2689,15 @@ function ProxmoxNodePage() {
           /* @__PURE__ */ jsx9("thead", { role: "rowgroup", className: CARD_HEAD, children: /* @__PURE__ */ jsxs9("tr", { className: "border-b border-white/10 text-left text-xs opacity-60", children: [
             /* @__PURE__ */ jsx9("th", { className: "py-1 w-6" }),
             /* @__PURE__ */ jsx9("th", { className: "py-1 sm:w-1/2", children: "Name" }),
-            /* @__PURE__ */ jsx9("th", { className: "hidden py-1 whitespace-nowrap sm:table-cell sm:w-28", children: "Status" }),
+            /* @__PURE__ */ jsx9("th", { className: "hidden py-1 whitespace-nowrap md:table-cell md:w-28", children: "Status" }),
             /* @__PURE__ */ jsx9("th", { className: "py-1 text-right", children: "Aktionen" })
           ] }) }),
           /* @__PURE__ */ jsx9("tbody", { role: "rowgroup", className: CARD_BODY, children: guests.filter((g) => parseProviderRef(g.provider_ref).connection === connection).map((host) => {
             const { node } = parseProviderRef(host.provider_ref);
             const isExpanded = expanded === host.id;
-            const visible = VM_ACTIONS.filter((a) => !a.showWhen || a.showWhen(host.status));
+            const state = guestState(host);
+            const blocked = (actionType) => isGuestActionBlocked(state, actionType);
+            const visible = state.template ? [] : VM_ACTIONS.filter((a) => !a.showWhen || a.showWhen(host.status));
             const runAction2 = (action) => void trigger(host.id, host.display_name, action.type, action.confirm, {}, action.dangerConfirm);
             const isBusy = (type) => pending.has(`${host.id}:${type}`);
             return /* @__PURE__ */ jsxs9(Fragment4, { children: [
@@ -2572,16 +2714,17 @@ function ProxmoxNodePage() {
                 ) }),
                 /* @__PURE__ */ jsxs9("td", { role: "cell", className: `${CARD_CELL_PLAIN} min-w-0 [overflow-wrap:anywhere] py-1 sm:py-1.5 break-words`, children: [
                   /* @__PURE__ */ jsx9("span", { className: "font-medium", children: host.display_name }),
+                  /* @__PURE__ */ jsx9(GuestBadges, { ...state }),
                   /* @__PURE__ */ jsxs9("span", { className: "block text-xs opacity-60", children: [
                     KIND_LABEL[host.kind ?? ""] ?? host.kind,
                     " \xB7 ",
                     node
                   ] }),
-                  /* @__PURE__ */ jsx9("span", { className: `block text-xs sm:hidden ${STATUS_TONE[host.status] ?? ""}`, children: HOST_STATUS_LABEL[host.status] ?? host.status })
+                  /* @__PURE__ */ jsx9("span", { className: `block text-xs md:hidden ${STATUS_TONE[host.status] ?? ""}`, children: HOST_STATUS_LABEL[host.status] ?? host.status })
                 ] }),
-                /* @__PURE__ */ jsx9("td", { "data-label": "Status", role: "cell", className: `${CARD_CELL} min-w-0 [overflow-wrap:anywhere] hidden sm:py-1.5 sm:whitespace-nowrap sm:table-cell ${STATUS_TONE[host.status] ?? ""}`, children: HOST_STATUS_LABEL[host.status] ?? host.status }),
+                /* @__PURE__ */ jsx9("td", { "data-label": "Status", role: "cell", className: `${CARD_CELL} min-w-0 [overflow-wrap:anywhere] hidden md:py-1.5 md:whitespace-nowrap md:table-cell ${STATUS_TONE[host.status] ?? ""}`, children: HOST_STATUS_LABEL[host.status] ?? host.status }),
                 /* @__PURE__ */ jsx9("td", { role: "cell", className: `${CARD_CELL_PLAIN} min-w-0 [overflow-wrap:anywhere] py-1 sm:py-1.5`, children: /* @__PURE__ */ jsxs9("div", { className: "flex flex-wrap gap-1.5 sm:justify-end", children: [
-                  host.status === "up" ? /* @__PURE__ */ jsx9(
+                  host.status === "up" && !state.template ? /* @__PURE__ */ jsx9(
                     "a",
                     {
                       href: `/console/${host.id}`,
@@ -2602,7 +2745,7 @@ function ProxmoxNodePage() {
                     "button",
                     {
                       type: "button",
-                      disabled: isBusy(action.type),
+                      disabled: blocked(action.type) || isBusy(action.type),
                       onClick: () => runAction2(action),
                       className: "px-2.5 py-1 text-xs disabled:opacity-40 border rounded-lg transition border-white/10 bg-white/[0.06] hover:bg-white/[0.12]",
                       children: isBusy(action.type) ? "\u2026" : action.label
@@ -2620,7 +2763,7 @@ function ProxmoxNodePage() {
                       items: visible.filter((a) => !a.main).map((action) => ({
                         id: action.type,
                         label: isBusy(action.type) ? `${action.label} (l\xE4uft \u2026)` : action.label,
-                        disabled: isBusy(action.type),
+                        disabled: blocked(action.type) || isBusy(action.type),
                         danger: action.variant === "danger",
                         run: () => runAction2(action)
                       }))
@@ -2632,14 +2775,14 @@ function ProxmoxNodePage() {
                 /* @__PURE__ */ jsx9("td", { role: "cell", className: `${CARD_CELL_PLAIN} min-w-0 [overflow-wrap:anywhere]` }),
                 /* @__PURE__ */ jsxs9("td", { role: "cell", colSpan: 3, className: `${CARD_CELL_PLAIN} min-w-0 [overflow-wrap:anywhere] bg-black/20 sm:py-2`, children: [
                   /* @__PURE__ */ jsx9(MetricsPanel, { hostId: host.id }),
-                  /* @__PURE__ */ jsx9(GuestDetailsPanel, { hostId: host.id }),
+                  /* @__PURE__ */ jsx9(GuestDetailsPanel, { hostId: host.id, state, listState: host.metadata, refreshKey: guestRefresh, onGuestState: rememberGuestState }),
                   /* @__PURE__ */ jsx9("p", { className: "mt-2 mb-1 text-xs font-medium opacity-60", children: "Snapshots" }),
                   /* @__PURE__ */ jsx9(
                     SnapshotsPanel,
                     {
                       hostId: host.id,
                       refreshKey: snapshotRefresh,
-                      isPending: (actionType, snapname) => pending.has(pendingKey(host.id, actionType, snapname)),
+                      isPending: (actionType, snapname) => blocked(actionType) || pending.has(pendingKey(host.id, actionType, snapname)),
                       onAction: (actionType, snapname) => void trigger(
                         host.id,
                         host.display_name,

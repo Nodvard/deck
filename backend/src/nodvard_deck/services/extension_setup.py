@@ -3,11 +3,13 @@ Verbindungstest."""
 
 from __future__ import annotations
 
+import json
 from collections import Counter
+from hashlib import sha256
 from typing import Any
 
 from nodvard_sdk import sha256_fingerprint
-from nodvard_sdk.addresses import same_target
+from nodvard_sdk.addresses import same_target, target_form
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -197,20 +199,63 @@ def pinnable_lists(schema: dict[str, Any] | None) -> list[str]:
     return out
 
 
-def secret_target_missing(schema: dict[str, Any] | None, values: dict[str, Any], slot: dict[str, Any]) -> bool:
-    """Ob das Geheimnis `slot` an Felder gebunden ist, die alle noch leer sind; dann zuerst die Adresse speichern."""
+def _secret_targets(
+    schema: dict[str, Any] | None, values: dict[str, Any], slot: dict[str, Any], *, include_transport: bool = False,
+) -> dict[str, Any]:
     bound = _bound_paths(slot)
     if not bound:
-        return False
+        return {}
     per_item = slot.get("per_item")
+    items_schema = None
+    target_values = values
     if per_item:
         items_schema = (((schema or {}).get("properties") or {}).get(per_item) or {}).get("items")
-        item = next(
+        target_values = next(
             (i for i in values.get(per_item) or [] if isinstance(i, dict) and str(i.get("name") or "").strip() == slot.get("item")),
             {},
         )
-        return all(same_target(_target_at(item, p, schema, items_schema), "") for p in bound)
-    return all(same_target(_target_at(values, p, schema), "") for p in bound)
+    targets = {path: target_form(_target_at(target_values, path, schema, items_schema)) for path in bound}
+    if include_transport:
+        target_schema = items_schema if per_item else schema
+        props = (target_schema or {}).get("properties") or {}
+        transport = {}
+        if SKIP_VERIFY_FIELD in props or PIN_FIELD in props:
+            transport["tls"] = _tls_state(target_values, pin_known=PIN_FIELD in props)
+        if https_when := slot.get("x-secret-https-required-when"):
+            transport["https_mode"] = {path: _target_at(target_values, path, schema, items_schema) for path in https_when}
+        if transport:
+            return {"targets": targets, **transport}
+    return targets
+
+
+def secret_target_missing(schema: dict[str, Any] | None, values: dict[str, Any], slot: dict[str, Any]) -> bool:
+    """Ob das Geheimnis `slot` an Felder gebunden ist, die alle noch leer sind; dann zuerst die Adresse speichern."""
+    targets = _secret_targets(schema, values, slot)
+    return bool(targets) and all(target == "" for target in targets.values())
+
+
+def secret_target_revision(schema: dict[str, Any] | None, values: dict[str, Any], slot: dict[str, Any]) -> str | None:
+    """Prüfwert für Ziel, Zertifikatsprüfung und Anmeldeart eines gebundenen Geheimnisses."""
+    targets = _secret_targets(schema, values, slot, include_transport=True)
+    return sha256(json.dumps(targets, sort_keys=True).encode()).hexdigest() if targets else None
+
+
+def secrets_exposed_over_http(schema: dict[str, Any] | None, old: dict[str, Any], new: dict[str, Any]) -> list[str]:
+    """Labels der Geheimnisse, für die beim selben Ziel künftig eine Anmeldung über HTTP möglich wäre."""
+    out: list[str] = []
+    for slot in secret_slots_spec(schema, new):
+        https_when = slot.get("x-secret-https-required-when")
+        if not https_when:
+            continue
+        before = _secret_targets(schema, old, slot, include_transport=True)
+        after = _secret_targets(schema, new, slot, include_transport=True)
+        if (
+            before.get("https_mode") == https_when and after.get("https_mode") != https_when
+            and before["targets"] == after["targets"]
+            and any(isinstance(target, str) and target.startswith("http://") for target in after["targets"].values())
+        ):
+            out.extend(slot["labels"])
+    return list(dict.fromkeys(out))
 
 
 def secret_name_twice(values: dict[str, Any], slot: dict[str, Any]) -> bool:

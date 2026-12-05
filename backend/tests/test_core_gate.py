@@ -640,6 +640,86 @@ async def test_fail_interrupted_on_boot_marks_only_executing_actions_failed(db_s
 
 
 @pytest.mark.asyncio
+async def test_finish_interrupted_requires_the_unknown_result(db_session):
+    from nodvard_sdk import ActionResult
+
+    interrupted = await _add_action(db_session, status="executing")
+    other = await _add_action(db_session, status="failed")
+    other.result = {"success": False, "error": "Echter Fehler"}
+    await gate.fail_interrupted_on_boot(db_session)
+
+    assert await gate.finish_interrupted(db_session, interrupted.id, ActionResult(success=True, exit_code=0))
+    assert not await gate.finish_interrupted(db_session, other.id, ActionResult(success=True, exit_code=0))
+    await db_session.refresh(interrupted)
+    await db_session.refresh(other)
+    assert interrupted.status == "succeeded" and interrupted.result["exit_code"] == 0
+    assert other.status == "failed" and other.result["error"] == "Echter Fehler"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("previous_result", [
+    {"success": False, "error": gate.CANCELLED_ERROR},
+    {"success": False, "error": gate.INTERRUPTED_ERROR},
+    {"success": False, "error": "Wartezeit abgelaufen", "detail": {"outcome_pending": True}},
+    {"success": False, "error": gate.EXECUTE_TIMEOUT_ERROR},
+])
+async def test_finish_interrupted_keeps_the_first_verified_failure(tmp_path, monkeypatch, previous_result):
+    import asyncio
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from nodvard_deck.db.session import reset_engine_cache
+
+    engine = await _file_engine(tmp_path, "correction.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    ready = asyncio.Event()
+    committed = asyncio.Event()
+    transition = gate._atomic_transition
+    task = None
+
+    async def pause_success(session, action_id, **kwargs):
+        if kwargs["result"]["success"]:
+            ready.set()
+            await committed.wait()
+        return await transition(session, action_id, **kwargs)
+
+    async def correct(action_id, result):
+        async with sessions() as session:
+            moved = await gate.finish_interrupted(session, action_id, result)
+            await session.commit()
+            return moved
+
+    monkeypatch.setattr(gate, "_atomic_transition", pause_success)
+    try:
+        async with sessions() as session:
+            action = await _add_action(session, status="failed")
+            action.result = previous_result
+            await session.commit()
+            action_id = action.id
+
+        task = asyncio.create_task(correct(action_id, ActionResult(success=True, exit_code=0)))
+        await asyncio.wait_for(ready.wait(), 10)
+        failure = ActionResult(success=False, exit_code=100, error="Paket konnte nicht eingerichtet werden.")
+        assert await correct(action_id, failure)
+        committed.set()
+        assert not await asyncio.wait_for(task, 10)
+
+        async with sessions() as session:
+            stored = await session.get(Action, action_id)
+            assert stored.status == "failed" and stored.result == failure.model_dump(mode="json")
+            audits = (await session.execute(
+                select(AuditEntry).where(AuditEntry.action == "action.executed", AuditEntry.target_id == action_id)
+            )).scalars().all()
+            assert len(audits) == 1 and audits[0].outcome == "failure"
+    finally:
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await engine.dispose()
+        reset_engine_cache()
+
+
+@pytest.mark.asyncio
 async def test_lifespan_fails_actions_interrupted_by_a_restart(tmp_path, monkeypatch):
     """Der echte Start (main.py-Lifespan) muss die Aufraeumfunktion auch aufrufen."""
     from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -1018,6 +1098,7 @@ async def test_hanging_executor_ends_in_failed_after_the_emergency_timeout(tmp_p
         stored = await _stored(sessionmaker, decision.action_id)
         assert stored.status == "failed"
         assert stored.result["error"] == gate.EXECUTE_TIMEOUT_ERROR
+        assert stored.result["detail"]["outcome_pending"] is True
         assert (await _audit_result(sessionmaker, decision.action_id)) == {"success": False, "gate_error": gate.EXECUTE_TIMEOUT_ERROR}
         assert executor.started.is_set() and not executor.release.is_set()
     finally:

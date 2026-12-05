@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock
 import pytest
 from httpx import AsyncClient
 from nodvard_deck.core import security
+from nodvard_deck.db import utcnow
 from nodvard_deck.ext.runtime import get_extension_runtime
 from nodvard_deck.models import Action, Role, RolePermission, User
 from nodvard_deck.services import auth as auth_service
@@ -686,6 +687,36 @@ async def test_status_route_accepts_authorized_reader(shield_api, fake_probe, db
     host = next(row for row in response.json()["hosts"] if row["host_id"] == shield_api.host.id)
     assert host["reachable"] is True
     assert host["clamav_installed"] is True
+
+
+@pytest.mark.parametrize("may_read_output", [False, True])
+async def test_shield_scan_routes_require_execute_for_raw_output(shield_api, fake_probe, db_session, may_read_output):
+    av = sys.modules["nodvard_deck_ext_shield.antivirus"]
+    scan_model = sys.modules["nodvard_deck_ext_shield.models"].ScanRecord
+    fake_probe[av.STATUS_COMMAND] = (0, "@@clam\nClamAV 1.0.7\n@@fresh\nactive\n@@end\n", "")
+    scanned_at = utcnow()
+    db_session.add(scan_model(
+        id="saved-scan", host_id=shield_api.host.id, host_name=shield_api.host.name, kind="quick",
+        trigger="manual", status="error", error="Fehler beim Testscan", output_tail="Testausgabe von ClamAV",
+        started_at=scanned_at, finished_at=scanned_at,
+    ))
+    await db_session.commit()
+    permissions = ("soc.read", "hosts.execute") if may_read_output else ("soc.read",)
+    headers = await _login(shield_api.client, db_session, "scan-reader", permissions=permissions)
+
+    prefix = "/api/v1/ext/shield/defender"
+    scans = await shield_api.client.get(f"{prefix}/scans", headers=headers)
+    assert scans.status_code == 200, scans.text
+    overview = await shield_api.client.get(f"{prefix}/overview", headers=headers)
+    assert overview.status_code == 200, overview.text
+    host = next(row for row in overview.json()["hosts"] if row["host_id"] == shield_api.host.id)
+
+    for scan in (scans.json()[0], host["last_scan"]):
+        assert scan["id"] == "saved-scan"
+        assert scan["status"] == "error"
+        assert scan["error"] == ("Fehler beim Testscan" if may_read_output else None)
+        assert scan["output_tail"] == ("Testausgabe von ClamAV" if may_read_output else None)
+        assert scan["output_hidden"] is not may_read_output
 
 
 async def test_watch_templates_accepts_authorized_manager(shield_api, fake_probe, db_session):

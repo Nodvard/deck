@@ -22,6 +22,11 @@ from test_ext_scripts_standing import (  # noqa: F401 -- Fixture
     _user,
 )
 
+FAILURE_HINT = (
+    "Ein geplanter Skriptlauf ist fehlgeschlagen. Den Grund siehst du in den Laufdetails, "
+    "wenn du Serverbefehle ausführen darfst."
+)
+
 
 @pytest.fixture(autouse=True)
 def _scripts_on_path(_cleanup_sys_path):  # noqa: F811 -- haengt bewusst an der Aufraeum-Fixture
@@ -77,7 +82,7 @@ async def test_a_scheduled_run_that_fails_on_the_server_is_a_failure_and_notifie
     assert len(notes) == 1
     assert notes[0].title == "Skript „Sicherheitsaudit“ fehlgeschlagen"
     assert notes[0].severity == "warning"
-    assert failed in notes[0].body and "geheime Ausgabe" not in notes[0].body
+    assert notes[0].body == FAILURE_HINT
 
     ok = await _run(handler)
     assert isinstance(ok, dict) and {r["status"] for r in ok["results"]} == {"succeeded"}
@@ -91,7 +96,9 @@ async def test_a_scheduled_run_that_fails_on_the_server_is_a_failure_and_notifie
     assert denied == "Auf pve1 hat das Dashboard den Lauf abgelehnt (siehe „Aktionen“)."
     assert len(await _notes(db_session, "audit")) == 3
     assert await _run(handler) == denied
-    assert len(await _notes(db_session, "audit")) == 3
+    notes = await _notes(db_session, "audit")
+    assert len(notes) == 3
+    assert {note.body for note in notes} == {FAILURE_HINT}
 
 
 @pytest.mark.asyncio
@@ -110,13 +117,15 @@ async def test_a_run_started_by_hand_fails_the_same_way_but_does_not_notify(
     )
     handler = _ScriptJobSpec(ctx, ext._repo, "ohne-wert", schedule="0 3 * * *", enabled=True).handler
 
-    assert (await _run(handler, trigger="manual")).startswith("Nicht ausgeführt auf pve1: Parameter 'ziel' fehlt")
+    failed = "Nicht ausgeführt auf pve1: Parameter 'ziel' fehlt (kein Default in params_schema)."
+    assert await _run(handler, trigger="manual") == failed
     assert await _notes(db_session, "ohne-wert") == []
 
-    assert (await _run(handler)).startswith("Nicht ausgeführt auf pve1")
+    assert await _run(handler) == failed
     notes = await _notes(db_session, "ohne-wert")
-    assert len(notes) == 1 and "Parameter 'ziel' fehlt" in notes[0].body
-    assert (await _run(handler)).startswith("Nicht ausgeführt auf pve1")  # derselbe Fehler: keine zweite Meldung
+    assert len(notes) == 1
+    assert notes[0].body == FAILURE_HINT
+    assert await _run(handler) == failed
     assert len(await _notes(db_session, "ohne-wert")) == 1
 
 

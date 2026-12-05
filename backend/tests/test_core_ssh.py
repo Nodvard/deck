@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import shutil
 import sys
+from dataclasses import replace
 
 import asyncssh
 import pytest
@@ -126,6 +127,26 @@ async def test_pool_reuses_connection_for_same_host_and_credential(local_ssh_ser
 
         conn3 = await pool.get(db_session, target, credential_id="cred-2")
         assert conn3 is not conn1
+    finally:
+        await pool.close_all()
+
+
+@pytest.mark.asyncio
+async def test_pool_honors_fingerprints_bound_to_the_target(local_ssh_server, db_session):
+    host, port, username, password, _ = local_ssh_server
+    target = _target(host, port, username, password)
+    pool = ssh.SshPool()
+    try:
+        ordinary = await pool.get(db_session, target, credential_id="cred-1")
+        keys = await ssh.load_known_fingerprints(db_session, target.host_id)
+        pinned = replace(target, pinned_fingerprints=tuple(sorted(keys.items())))
+        guarded = await pool.get(db_session, pinned, credential_id="cred-1")
+        assert guarded is not ordinary
+        assert await pool.get(db_session, pinned, credential_id="cred-1") is guarded
+
+        changed = replace(target, pinned_fingerprints=(("ssh-ed25519", "anderer-server-schluessel"),))
+        with pytest.raises(ssh.HostKeyMismatch):
+            await pool.get(db_session, changed, credential_id="cred-1")
     finally:
         await pool.close_all()
 

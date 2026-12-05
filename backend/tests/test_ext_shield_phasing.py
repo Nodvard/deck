@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -34,6 +35,40 @@ def _parse(recording: str):
 
 
 PHASED = ["demo-foreign", "demo-phased", "demo-phased-newdep", "demo-phased-two"]
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\r"], ids=["unicode-separator", "carriage-return"])
+def test_apt_list_keeps_security_update_after_osc_title(separator):
+    status = _updates().parse_status(
+        f"@@pm\napt\n@@list\n\x1b]0;Titel{separator}Fortsetzung des Titels\x07"
+        "openssl/stable-security 3.0.14 amd64 [upgradable from: 3.0.13]\nrc list 0\n@@end\n"
+    )
+
+    assert status.error is None
+    assert status.security_count == 1
+    assert [package.name for package in status.packages if package.security] == ["openssl"]
+
+
+@pytest.mark.parametrize("shell", ["sh", "dash"])
+def test_apt_trial_keeps_installable_update_after_osc_title(shell, tmp_path):
+    if not shutil.which(shell) or not shutil.which("awk"):
+        pytest.skip(f"braucht {shell} und awk")
+    up = _updates()
+    bin_dir = _apt_stub(tmp_path, r"printf '\033]0;Titel\rFortsetzung\007Inst openssl [3.0.13] (3.0.14)\n'")
+    script = (
+        'export PATH="$PWD:/usr/bin:/bin"; [ "$(command -v apt-get)" = "$PWD/apt-get" ] || exit 1; '
+        + up.PHASING_COMMAND
+    )
+    out = subprocess.run([shell, "-s"], cwd=bin_dir, input=script.encode(),
+                         capture_output=True, timeout=10, check=True)
+    assert not out.stderr, out.stderr
+    status = up.parse_status(
+        "@@pm\napt\n@@list\nopenssl/stable-security 3.0.14 amd64 [upgradable from: 3.0.13]\nrc list 0\n"
+        f"{out.stdout.decode()}@@end\n"
+    )
+
+    assert status.phasing == "checked"
+    assert [package.name for package in status.packages if package.installable] == ["openssl"]
 
 
 @pytest.mark.parametrize("recording", ["ubuntu-22.04", "ubuntu-24.04", "ubuntu-26.04"])
@@ -85,7 +120,10 @@ def test_a_status_without_the_phasing_section_is_unavailable():
 
 
 def test_without_apt_there_is_no_phasing():
-    st = _updates().parse_status("@@pm\ndnf\n@@list\nkernel-core.x86_64   6.8.9-300.fc40   updates\n@@phasing\n@@end\n")
+    st = _updates().parse_status(
+        "@@pm\ndnf\n@@list\nkernel-core.x86_64   6.8.9-300.fc40   updates\nrc list 100\n@@phasing\n@@end\n"
+    )
+    assert st.error is None
     assert (st.phasing, st.phased_count) == ("none", 0)
 
 
@@ -94,18 +132,11 @@ def test_only_plain_spaces_make_an_exit_code_line():
     assert _updates()._trial_runs(lines) is None
 
 
-def _apt_stub(tmp_path: Path, plain_rc: int, all_rc: int) -> Path:
+def _apt_stub(tmp_path: Path, body: str) -> Path:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     stub = bin_dir / "apt-get"
-    stub.write_text(
-        "#!/bin/sh\n"
-        'case "$*" in *Always-Include-Phased-Updates*)\n'
-        f'  echo "Inst demo-normal [1.0] (1.1)"; echo "Inst demo-phased [1.0] (1.1)"; exit {all_rc};;\n'
-        "esac\n"
-        f'echo "Inst demo-normal [1.0] (1.1)"; exit {plain_rc}\n',
-        encoding="utf-8",
-    )
+    stub.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8", newline="\n")
     stub.chmod(0o755)
     return bin_dir
 
@@ -117,7 +148,13 @@ def _apt_stub(tmp_path: Path, plain_rc: int, all_rc: int) -> Path:
     (0, 100, None),
 ])
 def test_a_failed_trial_run_leaves_the_result_unknown_in_a_real_shell(tmp_path, plain_rc, all_rc, expected):
-    bin_dir = _apt_stub(tmp_path, plain_rc, all_rc)
+    bin_dir = _apt_stub(
+        tmp_path,
+        'case "$*" in *Always-Include-Phased-Updates*)\n'
+        f'  echo "Inst demo-normal [1.0] (1.1)"; echo "Inst demo-phased [1.0] (1.1)"; exit {all_rc};;\n'
+        "esac\n"
+        f'echo "Inst demo-normal [1.0] (1.1)"; exit {plain_rc}',
+    )
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
     out = subprocess.run(["/bin/sh", "-c", _updates().PHASING_COMMAND], capture_output=True, text=True, timeout=30,
                          check=True, env=env).stdout
@@ -247,15 +284,33 @@ def test_only_valid_package_names_count_as_phased():
     assert runs["all"] - runs["inst"] == {"demo-phased"}
 
 
-def test_the_phasing_check_only_simulates_in_english_without_root():
-    up = _updates()
-    cmd = up.PHASING_COMMAND
-    runs = re.findall(r"LC_ALL=C apt-get (.*?) 2>&1", cmd)
-    assert runs == ["-s upgrade --with-new-pkgs",
-                    "-s -o APT::Get::Always-Include-Phased-Updates=true upgrade --with-new-pkgs"]
-    assert cmd.count("apt-get") == len(runs) + 1  # dazu nur `command -v apt-get`
-    assert "upgrade --with-new-pkgs" in up.upgrade_command("apt", "all")  # wie „Alle einspielen“
+@pytest.mark.parametrize("shell", ["sh", "dash"])
+def test_the_phasing_check_only_simulates_in_english_without_root(shell, tmp_path):
+    cmd = _updates().PHASING_COMMAND
     assert "sudo" not in cmd and "shield-root" not in cmd
+    if not shutil.which(shell) or not shutil.which("awk"):
+        pytest.skip(f"braucht {shell} und awk")
+    bin_dir = _apt_stub(tmp_path, r"""{
+    printf 'locale=%s' "$LC_ALL"
+    printf ' <%s>' "$@"
+    printf '\n'
+} >&3""")
+    script = (
+        'export PATH="$PWD:/usr/bin:/bin" LC_ALL=POSIX; '
+        '[ "$(command -v apt-get)" = "$PWD/apt-get" ] || exit 1; exec 3>&1; ' + cmd
+    )
+    out = subprocess.run([shell, "-s"], cwd=bin_dir, input=script, text=True,
+                         capture_output=True, timeout=10, check=True)
+    assert not out.stderr, out.stderr
+    assert [line for line in out.stdout.splitlines() if line.startswith("locale=")] == [
+        "locale=C <-s> <upgrade> <--with-new-pkgs>",
+        "locale=C <-s> <-o> <APT::Get::Always-Include-Phased-Updates=true> <upgrade> <--with-new-pkgs>",
+    ]
+
+
+def test_the_status_checks_phasing_after_listing_packages():
+    up = _updates()
+    assert "upgrade --with-new-pkgs" in up.upgrade_command("apt", "all")  # wie „Alle einspielen“
     for refresh in (False, True):
         status = up.status_command(refresh=refresh)
-        assert status.index("echo @@list;") < status.index(cmd) < status.index("echo @@security;")
+        assert status.index("echo @@list;") < status.index(up.PHASING_COMMAND) < status.index("echo @@security;")

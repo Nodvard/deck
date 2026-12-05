@@ -181,6 +181,22 @@ describe("TerminalPage", () => {
     expect(screen.getByRole("link", { name: "Konsole" }).getAttribute("href")).toBe("/console/h-vm");
   });
 
+  it("zeigt VMs und LXC desselben Knotens gemeinsam nach Gastnummer sortiert", async () => {
+    const hosts = [
+      { id: "lxc-102", title: "LXC 102", kind: "lxc", ref: "zuhause/lxc/pve1/102" },
+      { id: "vm-101", title: "VM 101", kind: "vm", ref: "zuhause/qemu/pve1/101" },
+      { id: "lxc-100", title: "LXC 100", kind: "lxc", ref: "zuhause/lxc/pve1/100" },
+    ].map(({ id, title, kind, ref }) => ({
+      id, name: id, display_name: title, kind, category: kind, parent_label: "pve1",
+      provider_ext_id: "proxmox", provider_ref: ref,
+    }));
+    vi.stubGlobal("fetch", mockFetch([], { terminal: hosts.map((h) => h.id), console: [] }, hosts));
+    renderPage();
+
+    const tiles = await screen.findAllByRole("group");
+    expect(tiles.map((tile) => tile.getAttribute("aria-label"))).toEqual(["LXC 100", "VM 101", "LXC 102"]);
+  });
+
   it("erklärt Terminal und Konsole und dimmt die Knöpfe eines nicht erreichbaren Servers", async () => {
     const hosts = HOSTS.map((h) => ((h as { id: string }).id === "h-vm" ? { ...(h as object), status: "down" } : h));
     vi.stubGlobal("fetch", mockFetch([], undefined, hosts));
@@ -195,7 +211,7 @@ describe("TerminalPage", () => {
     expect(screen.getByRole("link", { name: "Konsole" })).toHaveClass("opacity-50");
   });
 
-  it("ein laut Proxmox ausgeschalteter Gast: gedimmt mit „Ausgeschaltet.“, Plakette und eigene Gruppe", async () => {
+  it("ein laut Proxmox ausgeschalteter Gast: gedimmt mit „Ausgeschaltet.“ und Plakette", async () => {
     const hosts = HOSTS.map((h) => ((h as { id: string }).id === "h-vm"
       ? { ...(h as object), status: "down", category: "vm", parent_label: "pve1", power_state: "stopped" } : h));
     vi.stubGlobal("fetch", mockFetch([], undefined, hosts));
@@ -204,8 +220,7 @@ describe("TerminalPage", () => {
     const [, vm] = screen.getAllByRole("button", { name: "Terminal öffnen" });
     expect(vm).toHaveClass("opacity-50");
     expect(vm).toHaveAttribute("title", "Ausgeschaltet. SSH mit dem Zugang von Nodvard Deck");
-    expect(screen.getByTestId("group-vm")).toHaveTextContent("Virtuelle Maschinen");
-    expect(screen.getByText("VM auf pve1")).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "win-game" })).toHaveTextContent("VM auf pve1");
   });
 
   it("ein in Proxmox gelöschter Gast: gedimmt mit „Nicht mehr vorhanden.“, graue Ampel", async () => {
@@ -327,14 +342,12 @@ describe("TerminalPage", () => {
     expect(aside.parentElement).toHaveClass("flex-col", "lg:flex-row");
   });
 
-  it("Handy: Liste mit Gruppen wird ohne offenen Tab nicht fest abgeschnitten, der Hinweis passt zu jeder Breite", async () => {
+  it("Handy: Liste wird ohne offenen Tab nicht fest abgeschnitten, der Hinweis passt zu jeder Breite", async () => {
     const hosts = HOSTS.map((h) => ((h as { id: string }).id === "h-vm" ? { ...(h as object), category: "vm", parent_label: "pve1" } : h));
     vi.stubGlobal("fetch", mockFetch([], undefined, hosts));
     renderPage();
     await screen.findByText("Raspberry Pi");
-    // Alle Gruppen und Kacheln sind im DOM, die Liste scrollt in sich statt mit fester Höhe zu kappen.
-    expect(screen.getByTestId("group-vm")).toHaveTextContent("Virtuelle Maschinen");
-    expect(screen.getByText("win-game")).toBeInTheDocument();
+    expect(screen.getAllByRole("group")).toHaveLength(2);
     const list = screen.getByTestId("terminal-hostlist");
     // jsdom wertet keine Media Queries aus, daher die Klassen.
     expect(list).toHaveClass("max-h-[60dvh]", "overflow-auto", "sm:max-h-48", "lg:max-h-none");

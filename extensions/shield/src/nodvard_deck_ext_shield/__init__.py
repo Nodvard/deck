@@ -205,6 +205,7 @@ class Extension(NodvardExtension):
         # Virenschutz: ClamAV, Quarantäne, Lynis.
         self._defender = Defender(ctx)
         self._updates = UpdateCenter(ctx, self._defender)
+        ctx.events.subscribe("action.executed", self._updates.restore_action_after_execution)
         self._guard = Guard(ctx, self._defender)
         self._reports = WeeklyReports(ctx)
         self._checks = ServerChecks(ctx, self._defender)
@@ -551,6 +552,10 @@ class Extension(NodvardExtension):
             await self._defender.settle_auto_quarantine()
         except Exception:
             logging.getLogger(LOGGER).exception("shield_auto_quarantine_settle_failed")
+        try:
+            await self._defender.sync_excluded_findings()
+        except Exception:
+            logging.getLogger(LOGGER).exception("shield_excluded_findings_sync_failed")
         # Nicht in setup(): das liest die Einstellungen (I/O).
         self._register_docker_requirement(ctx, (await ctx.settings.get()).get("docker_host_tag") or "docker")
         # Läufe vom letzten Dashboard-Start sind mit dem Prozess gestorben: nicht ewig auf "läuft" stehen lassen
@@ -593,8 +598,11 @@ class Extension(NodvardExtension):
         for task in list(self._retry_tasks):
             task.cancel()
         self._retry_tasks.clear()
+        if self._updates is not None:
+            await self._updates.stop_rechecks()
 
     async def on_settings_changed(self, ctx: ExtensionContext, new: dict[str, Any]) -> None:
+        await self._defender.sync_excluded_findings()
         # Geänderte Zeitpläne gelten sofort.
         self._register_docker_requirement(ctx, new.get("docker_host_tag") or "docker")
         await register_jobs(ctx, self._defender, self._updates, self._guard)

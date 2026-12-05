@@ -16,6 +16,7 @@ from nodvard_sdk.types import DiscoveredHost, Host as SdkHost, HostStatus, Risk
 
 from .config import ConnectionMissing, build_connectors
 from .connector import ProxmoxApiError, ProxmoxConnector
+from .guest_config import guest_observation
 from .guest_edit import ConfigEditError, build_update, describe, pending_keys
 from .transport import task_outcome
 
@@ -202,9 +203,9 @@ _DOWN_AFTER_S = 240.0
 # Verbindung -> Beginn des ersten Abgleichs ohne Antwort seit der letzten Antwort. Nur im Speicher: Nach einem Neustart
 # beginnt die Frist neu, ein schon nicht erreichbarer Knoten bleibt es trotzdem.
 _no_answer_since: dict[str, float] = {}
-# Verbindung -> Beginn des jüngsten Abgleichs mit Antwort oder Ablehnung. Abgleiche können parallel laufen (von Hand,
-# nach einer Aktion); ein älterer, der erst danach fertig wird, kennt nur einen überholten Stand.
 _answered_at: dict[str, float] = {}
+# Auch Abgleiche verschiedener Provider-Instanzen schreiben dieselben Hosts.
+_sync_lock = asyncio.Lock()
 
 
 def _now() -> float:
@@ -332,9 +333,15 @@ class ProxmoxHostProvider:
                 # LXC liefert dieselben Felder wie QEMU (vmid/name/status/cpu/maxmem). Ein offline Knoten im Cluster
                 # antwortet mit 595: dann nur seine Gäste auslassen.
                 try:
+                    qemu = await connector.list_qemu(node_name)
+                    qemu_observed_at = time.time()
+                    qemu_observation = guest_observation()
+                    lxc = await connector.list_lxc(node_name)
+                    observed_at = {"qemu": qemu_observed_at, "lxc": time.time()}
+                    observations = {"qemu": qemu_observation, "lxc": guest_observation()}
                     guests: list[tuple[str, dict[str, Any]]] = [
-                        *(("qemu", vm) for vm in await connector.list_qemu(node_name)),
-                        *(("lxc", ct) for ct in await connector.list_lxc(node_name)),
+                        *(("qemu", vm) for vm in qemu),
+                        *(("lxc", ct) for ct in lxc),
                     ]
                 except ProxmoxApiError as exc:
                     _log.warning("Proxmox-Discovery: Gäste von Knoten '%s' (%s) nicht lesbar: %s", node_name, conn_name, exc)
@@ -375,6 +382,9 @@ class ProxmoxHostProvider:
                             tags=["proxmox", short],
                             metadata={
                                 "connection": conn_name, "node": node_name, "vmid": vmid,
+                                "template": str(guest.get("template")) == "1", "lock": guest.get("lock") or None,
+                                "guest_state_observed_at": observed_at[kind],
+                                "guest_state_observation": observations[kind],
                                 "identity_addresses": [value for value in (identity_address, guest.get("name")) if value],
                                 "cpu": guest.get("cpu"), "maxmem": guest.get("maxmem"),
                                 "address_source": ("guest-agent" if kind == "qemu" else "container") if address else "placeholder",
@@ -384,9 +394,11 @@ class ProxmoxHostProvider:
         return discovered
 
     async def sync(self) -> int:
-        """Abgleich in einem Schritt: einlesen, übernehmen, in vollständig gelesenen Bereichen Fehlende als nicht mehr
-        vorhanden markieren und Hosts, die gerade nicht lesbar sind, als unbekannt oder nicht erreichbar führen; gibt
-        die Zahl der übernommenen Hosts zurück."""
+        """Liest und speichert den Zustand der Proxmox-Hosts und gibt die Anzahl übernommener Hosts zurück."""
+        async with _sync_lock:
+            return await self._sync()
+
+    async def _sync(self) -> int:
         started = _now()
         discovered = await self.discover_hosts()
         hosts = await self._ctx.hosts.upsert_discovered(discovered)
@@ -410,10 +422,10 @@ class ProxmoxHostProvider:
             if not self.unreachable.get(conn_name):
                 _answered_at[conn_name] = max(_answered_at.get(conn_name, started), started)
         for conn_name in list(_no_answer_since):
-            if conn_name not in self.connections or _no_answer_since[conn_name] < _answered_at.get(conn_name, -math.inf):
+            if not self.unreachable.get(conn_name):
                 del _no_answer_since[conn_name]
         for conn_name, no_answer in self.unreachable.items():
-            if started < _answered_at.get(conn_name, -math.inf):  # ein neuerer Abgleich hat schon eine Antwort
+            if started < _answered_at.get(conn_name, -math.inf):
                 unknown = [ref for ref in unknown if not ref.startswith(f"{conn_name}/")]
                 continue
             nodes = [

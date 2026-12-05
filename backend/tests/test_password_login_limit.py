@@ -42,8 +42,9 @@ def test_password_limit_counts_pending_attempts():
     assert err.value.retry_after == 300
     login_limit.release(attempts[-1])
     last = login_limit.begin("192.0.2.1", "demo", password_login=True)
+    for attempt in reversed(attempts[:-1]):
+        assert login_limit.failed(attempt) == []
     assert login_limit.failed(last) == ["password"]
-    assert login_limit.failed(attempts[0]) == []
 
 
 @pytest.mark.parametrize("complete", [login_limit.release, login_limit.succeeded])

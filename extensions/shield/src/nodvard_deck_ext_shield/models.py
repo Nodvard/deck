@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any
 
 from nodvard_deck.db.base import UTCDateTime
-from sqlalchemy import JSON, Boolean, Integer, String, Text
+from sqlalchemy import JSON, Boolean, Integer, String, Text, false
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -76,6 +76,8 @@ class ScanRecord(Base):
     # running | clean | infected | error
     status: Mapped[str] = mapped_column(String(16), index=True)
     files_scanned: Mapped[int | None] = mapped_column(Integer())
+    start_failed: Mapped[bool] = mapped_column(Boolean(), default=False, server_default="0")
+    watch_window_min: Mapped[int | None] = mapped_column(Integer())
     infected: Mapped[int] = mapped_column(Integer(), default=0)
     error: Mapped[str | None] = mapped_column(Text())
     output_tail: Mapped[str | None] = mapped_column(Text())
@@ -97,6 +99,7 @@ class FindingRecord(Base):
     quarantine_path: Mapped[str | None] = mapped_column(Text())
     original_mode: Mapped[str | None] = mapped_column(String(8))
     note: Mapped[str | None] = mapped_column(Text())
+    reopened_while_excluded: Mapped[bool] = mapped_column(Boolean(), server_default=false())
     detected_at: Mapped[datetime] = mapped_column(UTCDateTime, index=True)
     status_changed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
 
@@ -140,6 +143,10 @@ class UpdateRunRecord(Base):
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
     # Name des entkoppelten Laufs auf dem Server (`detached.py`); gesetzt heißt: nach einem Neustart wieder aufnehmen.
     remote_id: Mapped[str | None] = mapped_column(String(64))
+    # Freigegebene Aktion, deren entkoppelter Lauf hier fortgesetzt wird.
+    action_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    # Belegtes Ergebnis, bis die freigegebene Aktion nach einem Neustart abgeglichen ist.
+    action_result: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
     # Bis dahin fragt die Update-Zentrale nach ihrer Wartezeit noch nach; der Fehler an der Zeile ist so lange vorläufig.
     late_until: Mapped[datetime | None] = mapped_column(UTCDateTime)
 

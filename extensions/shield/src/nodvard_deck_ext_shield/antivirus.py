@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from nodvard_sdk import root_helper_path
+from nodvard_sdk import root_helper_path, strip_terminal_control_sequences
 
 # Die Quarantäne liegt auf dem betroffenen Server selbst.
 QUARANTINE_DIR = "/var/lib/nexus-quarantine"
@@ -102,8 +102,11 @@ HELPER_READ_VERSION = 2
 """Ab dieser Version kennt das Hilfsskript `guard`, `detect-templates` und `refresh-packages`."""
 HELPER_ACTION_VERSION = 3
 """Ab dieser Version kennt das Hilfsskript `quarantine`, `restore`, `delete`, `ban`/`unban` und `install`."""
+HELPER_INSTALL_VERIFY_VERSION = 34
+"""Ab dieser Version verlangt `install` eine gültige Versionsausgabe von ClamAV oder Lynis."""
 HELPER_UPDATE_VERSION = 4
 """Ab dieser Version kennt das Hilfsskript `reboot`, `upgrade-start` und `upgrade-poll`."""
+HELPER_UPDATE_POLL_V31_SHA256 = "97b957bc450f0c9fec6db3f4a4f6618e39994fa35242e1c56a0b4486d6a13724"
 HELPER_AUDIT_VERSION = 5
 """Ab dieser Version kennt das Hilfsskript `audit-start`, `audit-poll` und `audit-stop`."""
 HELPER_SCAN_VERSION = 6
@@ -119,20 +122,26 @@ HELPER_REALTIME_LOG_VERSION = 12
 """Ab dieser Version kennt das Hilfsskript `realtime-log` und `realtime-confirm`."""
 HELPER_QUARANTINE_STATE_VERSION = 14
 """Ab dieser Version kennt das Hilfsskript `quarantine-state`."""
+HELPER_ORIGINAL_PATH_VERSION = 38
+"""Ab dieser Version kennt das Hilfsskript `original-path-state`."""
 
 REALTIME_NO_PACKAGE = "Auf dem Server fehlt das Paket clamav-daemon."
 REALTIME_NO_SYSTEMD = "Ohne systemd lässt sich Echtzeit nicht einrichten."
 REALTIME_NOT_STARTED = "clamonacc startet nicht:"
 
 
-def helper_matches() -> str | None:
-    """Shell-Bedingung „das Hilfsskript liegt auf dem Server und ist Byte für Byte das mitgelieferte“ (sha256, gelesen
-    als der angemeldete Benutzer, ohne das Skript auszuführen). Erst danach ruft das Modul es auf, auch für `version`:
-    Ein verändertes oder veraltetes Skript läuft nie. `None`, wenn das mitgelieferte Skript fehlt."""
+def helper_matches(*, update_poll: bool = False) -> str | None:
+    """Prüft die Prüfsummen der für den Aufruf zulässigen Hilfsskripte."""
     if HELPER_BUNDLED is None:
         return None
     helper = shlex.quote(HELPER)
-    return f"[ -x {helper} ] && [ \"$(sha256sum < {helper} 2>/dev/null)\" = \"{HELPER_BUNDLED[1]}  -\" ]"
+    digest = f'"$(sha256sum < {helper} 2>/dev/null)"'
+    allowed = [f'"{HELPER_BUNDLED[1]}  -"']
+    if update_poll and HELPER_BUNDLED[0] in (35, 36, 37):
+        allowed.append(f'"{HELPER_UPDATE_POLL_V31_SHA256}  -"')
+    if len(allowed) == 1:
+        return f"[ -x {helper} ] && [ {digest} = {allowed[0]} ]"
+    return f"[ -x {helper} ] && {{ case {digest} in {'|'.join(allowed)}) true;; *) false;; esac; }}"
 
 
 def _no_root(required: bool, inner: str, matches: str) -> str:
@@ -158,11 +167,11 @@ def _no_root_exit(matches: str, *, missing: bool = False) -> str:
 def via_helper(
     args: Sequence[str], command: str | None, *, version: int, required: bool = True, helper_only: bool = False
 ) -> str:
-    """Wie `as_root(command, required=...)`, aber ohne root-Anmeldung zuerst über das Hilfsskript: Ist es genau das
-    mitgelieferte (`helper_matches`) und kann das mindestens `version`, läuft `sudo -n <skript> <args>`, das dasselbe
-    ausgibt wie `command`. Sonst geht es auf dem alten Weg weiter (`sudo -n sh -c`, dann je nach `required` NO_ROOT oder
-    als normaler Benutzer). Mit `helper_only` gibt es keinen alten Weg, siehe `_helper_only`."""
-    matches = helper_matches()
+    """Wie `as_root`, ohne Root-Anmeldung zuerst per `sudo -n` über das Hilfsskript mit passender Prüfsumme und
+    Mindestversion. `helper_only` setzt ein Hilfsskript mit bekannter Prüfsumme voraus."""
+    matches = helper_matches(
+        update_poll=not helper_only and bool(args) and args[0] == "upgrade-poll",
+    )
     if helper_only:
         if command is not None:
             raise ValueError("Mit helper_only gibt es keinen alten Befehl.")
@@ -191,8 +200,7 @@ HELPER_NOT_BUNDLED = ("In dieser Installation fehlt das mitgelieferte Hilfsskrip
 
 
 def _helper_only(args: Sequence[str], version: int, matches: str | None) -> str:
-    """Für Unterbefehle, die nur das Hilfsskript kann: als root läuft es direkt, sonst über `sudo -n`, und nur das
-    mitgelieferte. Passt es nicht oder fehlt es, kommt NO_ROOT mit dem Grund, nie `sudo -n sh -c`."""
+    """Führt ausschließlich ein bekanntes Hilfsskript aus, direkt als root oder über `sudo -n`."""
     if matches is None or HELPER_BUNDLED is None or HELPER_BUNDLED[0] < version:
         raise ValueError(HELPER_NOT_BUNDLED)
     helper = shlex.quote(HELPER)
@@ -378,8 +386,15 @@ class ScanResult:
     timed_out: bool = False
     # Eigener Hinweis für Lauf und Funde, wenn nichts automatisch verschoben wird (statt des allgemeinen zu `unreliable`).
     hint: str | None = None
-    # Die Endmarke fehlte, die Fund-Zeilen waren sonst unauffällig: Der Lauf wurde abgebrochen (Zeitlimit, Verbindung).
+    # Die fehlende Endmarke zeigt einen Abbruch an. Die Fund-Zeilen können zusätzlich mehrdeutig sein.
     aborted: bool = False
+    # Bestätigte Echtzeit-Funde, die außerhalb der Überwachung liegen oder ausgenommen sind.
+    outside_watch: set[str] = field(default_factory=set)
+    # Bekannter Grund des Abbruchs, ohne Vermutung über die Ursache der verlorenen Verbindung.
+    abort_reason: str | None = None
+    # ClamAV hat Pfade oder Fundzahlen ausgegeben, die sich nicht eindeutig zuordnen lassen.
+    ambiguous_output: bool = False
+    start_failed: bool = False
 
 
 def _q(value: str) -> str:
@@ -440,10 +455,8 @@ MAX_EXCLUDE_BYTES = 511
 Nachbarn."""
 
 
-def exclude_folder(folder: object) -> str | None:
-    """Ein Eintrag aus „Ausgenommene Ordner“ (`exclude_paths`) als vereinfachter absoluter Pfad, oder `None`.
-
-    Gilt für Scan und Wächter gleich: nur absolute Pfade ohne Zeilenumbruch, Wagenrücklauf und NUL."""
+def exclude_folder(folder: object, *, allow_root: bool = False) -> str | None:
+    """Vereinfacht eine Ordner-Ausnahme, auch `/` für die Quarantäneentscheidung."""
     if not isinstance(folder, str) or not folder.startswith("/") or any(ch in folder for ch in "\n\r\x00"):
         return None
     # `..` wird verworfen statt aufgelöst: `/home/../etc` nähme sonst `/etc` aus, mehr als gemeint.
@@ -452,8 +465,7 @@ def exclude_folder(folder: object) -> str | None:
     # Vereinfacht wird wie bei `find` (Schlussstrich, `//`, `/./`).
     folder = _strip_trailing_wildcards(folder) or "/"
     folder = "/" + posixpath.normpath(folder).lstrip("/")
-    # `/` selbst zählt nie, sonst liefe gar nichts.
-    return None if folder == "/" else folder
+    return None if folder == "/" and not allow_root else folder
 
 
 # Ordner, die sich nie per Klick ausnehmen lassen: sie selbst und die erste Ebene darunter.
@@ -810,13 +822,17 @@ def timeout_message(limit_s: int | None = None) -> str:
     return f"Zeitüberschreitung: Der Scan hat zu lange gebraucht und wurde{when} auf dem Server beendet."
 
 
-def aborted_message(limit_s: int | None = None) -> str:
+def aborted_message(limit_s: int | None = None, *, reason: str | None = None) -> str:
     """Hinweis zu Funden eines Scans, der vor der Endmarke abbrach; der Tipp nur beim Zeitlimit."""
     when = f" nach etwa {duration_text(limit_s)}" if limit_s else ""
     text = (
         f"Der Scan wurde{when} abgebrochen, bevor er fertig war. Der Rest ist ungeprüft. "
         "Es wurde nichts automatisch verschoben."
     )
+    if reason:
+        text += f" Grund: {reason}"
+    elif not limit_s:
+        text += " Der Grund ist unbekannt."
     if limit_s:
         text += " Tipp: große Ordner ausnehmen oder einzelne Ordner gezielt scannen."
     return text
@@ -826,7 +842,11 @@ BUSY_MESSAGE = (
     "Scan nicht gestartet: Auf dem Server lief noch ein anderer Scan und wurde nicht rechtzeitig fertig. "
     "Versuch es später noch einmal."
 )
+UNKNOWN_ABORT_MESSAGE = "Der Scan wurde abgebrochen, bevor er fertig war. Der Grund ist unbekannt."
 CONNECTION_LOST_MESSAGE = "Scan fehlgeschlagen: Die Verbindung zum Server ist abgebrochen, bevor der Scan fertig war."
+AMBIGUOUS_FINDINGS_HINT = (
+    "Die Meldung von ClamAV ist nicht eindeutig lesbar (zum Beispiel ein Zeilenumbruch im Dateinamen)."
+)
 
 
 def _has_label(lines: list[str], mark: str | None, word: str) -> bool:
@@ -908,6 +928,7 @@ def _split_resolved_roots(body: str, roots: list[str], mark: str | None) -> tupl
 
 def parse_scan_output(
     output: str, mark: str | None = None, roots: list[str] | None = None, limit_s: int | None = None,
+    abort_reason: str | None = None,
 ) -> ScanResult:
     """Wertet die Ausgabe von `build_scan_command` / `build_watch_command` aus.
 
@@ -937,6 +958,7 @@ def parse_scan_output(
     findings: list[tuple[str, str]] = []
     errors: list[str] = []
     found_lines = 0  # Zeilen, die auf " FOUND" enden (auch unlesbare und eingeschmuggelte)
+    unreadable_findings = 0
     stray = 0  # Zeilen mit Pfad am Anfang, die kein Fund sind
     files: int | None = None
     summary_infected: int | None = None
@@ -965,7 +987,12 @@ def parse_scan_output(
         # Zeilenumbruch) setzte sie sonst quadratisch zurück und blockierte das Dashboard sekundenlang.
         m = _FOUND_RE.match(line) if is_found_line else None
         if m:
-            findings.append((m.group("path"), m.group("sig")))
+            path = m.group("path")
+            # Das UTF-8-Ersatzzeichen macht den ursprünglichen Pfad uneindeutig.
+            if "\ufffd" in path:
+                unreadable_findings += 1
+            else:
+                findings.append((path, m.group("sig")))
         elif line.startswith("/"):
             # Mit `-i` schreibt ClamAV Pfade nur in Fund-Zeilen; der Anfang eines Fundes mit Zeilenumbruch im Namen
             # ("/tmp/q") beginnt immer mit dem Pfad des gescannten Ordners.
@@ -1029,7 +1056,7 @@ def parse_scan_output(
 
     # Code 1 heißt mindestens ein Fund, auch wenn keine Zeile lesbar war. "Nicht installiert" gilt nur als ganze Zeile
     # der Shell oder bei Code 127, nie als Teilstück eines Dateinamens.
-    infected_count = max(len(findings), summary_infected or 0, 1 if rc == 1 else 0)
+    infected_count = max(len(findings) + unreadable_findings, summary_infected or 0, 1 if rc == 1 else 0)
     if shell_not_found and not infected_count:
         return ScanResult(status="error", error=NOT_INSTALLED_MESSAGE)
     # Nur die Zusammenfassung von ClamAV selbst (ohne Sonderdateien) zeigt, dass der Lauf bis zum Ende kam; die Zahl der
@@ -1057,6 +1084,7 @@ def parse_scan_output(
         and not any(_absolute(path) in root_paths for path in gone_paths)
     )
 
+    server_timed_out = rc is None and _has_label(nonblank, mark, "timeout")
     if infected_count:
         # Mit Zeilenumbruch im Dateinamen zerfällt ein Fund in mehrere Zeilen, die letzte kann wie ein Fund für einen
         # anderen Pfad aussehen. `unreliable` sind Läufe mit Pfad am Zeilenanfang ohne Fund, Fund-Zeilen, die nicht zu
@@ -1067,15 +1095,25 @@ def parse_scan_output(
             or len(findings) < infected_count
             or odd_names > 0 or foreign
         )
-        paths_unsure = rc is None or lines_unsure
-        # Fehlt nur die Endmarke, ist der Lauf abgebrochen worden: eigener Hinweis statt "nicht eindeutig lesbar".
+        aborted = rc is None
+        paths_unsure = aborted or lines_unsure
         hint = None
-        if rc is None and not lines_unsure:
-            hint = aborted_message(limit_s if _has_label(nonblank, mark, "timeout") else None)
+        if aborted:
+            hint_reason = abort_reason
+            if server_timed_out:
+                abort_reason = timeout_message(limit_s)
+                hint_reason = "Zeitüberschreitung auf dem Server."
+            hint = aborted_message(
+                limit_s if server_timed_out else None,
+                reason=hint_reason,
+            )
+            if lines_unsure:
+                hint += f" {AMBIGUOUS_FINDINGS_HINT} Bitte auf dem Server nachsehen."
         return ScanResult(
             status="infected", files_scanned=files, findings=findings, errors=errors,
             infected=infected_count, unreliable=paths_unsure or skipped > 0, paths_unsure=paths_unsure,
-            skipped=skipped, hint=hint, aborted=hint is not None,
+            skipped=skipped, hint=hint, aborted=aborted, abort_reason=abort_reason if aborted else None,
+            ambiguous_output=lines_unsure,
         )
     if rc == 0:
         if incomplete:
@@ -1104,11 +1142,12 @@ def parse_scan_output(
         # Die Zeilen von `guard_command` zählen nur, wenn die Marke fehlt. Funde bleiben in jedem Fall Funde.
         if _has_label(nonblank, mark, "busy"):
             return ScanResult(status="error", errors=errors, error=BUSY_MESSAGE, busy=True)
-        if _has_label(nonblank, mark, "timeout"):
+        if server_timed_out:
             return ScanResult(status="error", files_scanned=files, errors=errors, error=timeout_message(limit_s),
                               timed_out=True)
-        # Die Marke fehlt: Meist ist die SSH-Verbindung mitten im Lauf abgerissen.
-        return ScanResult(status="error", files_scanned=files, errors=errors, error=CONNECTION_LOST_MESSAGE)
+        error = f"Der Scan wurde abgebrochen. Grund: {abort_reason}" if abort_reason else UNKNOWN_ABORT_MESSAGE
+        return ScanResult(status="error", files_scanned=files, errors=errors, error=error,
+                          aborted=True, abort_reason=abort_reason)
     detail = _failure_reason(nonblank, rc, unread=total_errors - gone_open, gone_lines=gone_lines, perror=perror)
     return ScanResult(status="error", files_scanned=files, errors=errors, error=f"Scan fehlgeschlagen: {detail}")
 
@@ -1120,6 +1159,10 @@ RPM_OSTREE_MESSAGE = f"{RPM_OSTREE_HINT}. Auf dem Server ausführen: {RPM_OSTREE
 RPM_OSTREE_GUARD = f"if {RPM_OSTREE_CHECK}; then echo {shlex.quote(RPM_OSTREE_MESSAGE)}; exit 2; fi; "
 
 FRESHCLAM_NOT_STARTED = "Automatische Signaturupdates konnten nicht aktiviert werden. Bitte den Dienst clamav-freshclam auf dem Server prüfen."
+ONLY_APT = "Nur für Debian/Ubuntu (apt)"
+FRESHCLAM_NO_INIT = ("Automatische Signaturupdates werden auf diesem System noch nicht unterstützt: "
+                     "systemd ist nicht aktiv, OpenRC wird noch nicht unterstützt. ClamAV bleibt installiert, "
+                     "Signaturen musst du von Hand aktualisieren.")
 FRESHCLAM_ONCE_CLEANUP = (
     "if systemctl cat clamav-freshclam-once.timer >/dev/null 2>&1 && "
     "systemctl is-enabled --quiet clamav-freshclam >/dev/null 2>&1; then "
@@ -1127,23 +1170,38 @@ FRESHCLAM_ONCE_CLEANUP = (
     "systemctl stop clamav-freshclam-once.timer clamav-freshclam-once.service >/dev/null 2>&1 || true; "
     "if ! systemctl enable --now clamav-freshclam >/dev/null 2>&1 || "
     "! systemctl is-active --quiet clamav-freshclam >/dev/null 2>&1; then "
-    "systemctl enable --now clamav-freshclam-once.timer >/dev/null 2>&1 || true; false; fi; fi && "
-    "systemctl disable --now clamav-freshclam-once.timer clamav-freshclam-once.service >/dev/null 2>&1 && "
-    "systemctl reset-failed clamav-freshclam clamav-freshclam-once.service >/dev/null 2>&1; fi"
+    "systemctl enable --now clamav-freshclam-once.timer >/dev/null 2>&1 || true; false; fi; fi && { "
+    "systemctl disable --now clamav-freshclam-once.timer clamav-freshclam-once.service >/dev/null 2>&1 || true; "
+    "systemctl reset-failed clamav-freshclam clamav-freshclam-once.service >/dev/null 2>&1 || true; "
+    "! systemctl is-active --quiet clamav-freshclam-once.timer clamav-freshclam-once.service >/dev/null 2>&1; }; fi"
 )
+
+
+_VERSION_TRIPLET = r"[0-9]+\.[0-9]+\.[0-9]+"
+_CLAMAV_VERSION_PATTERN = rf"ClamAV ({_VERSION_TRIPLET})([-+][0-9A-Za-z][0-9A-Za-z.+-]*)?(/([0-9]+)/(.+))?"
 
 
 STATUS_COMMAND = (
     # Die Abfrage läuft ohne root. Debian und Raspberry Pi OS legen Lynis nach /usr/sbin, das ein normaler Benutzer
     # nicht im Suchpfad hat: Ohne diese Zeile gälte Lynis nach der Installation weiter als "nicht installiert".
     "PATH=\"$PATH:/usr/local/sbin:/usr/sbin:/sbin\"; "
-    "echo @@clam; (clamscan --version 2>/dev/null || echo none); "
-    # Kein `|| echo unknown`: Bei einem gestoppten Dienst gibt systemctl "inactive" mit rc 3 aus, dahinter stünde sonst
-    # noch "unknown", und "aus" würde nie erkannt.
-    "echo @@fresh; (systemctl is-active clamav-freshclam 2>/dev/null; true); "
+    "echo @@clam; if version=$(clamscan --version 2>/dev/null); then printf '%s\\n' \"$version\"; else echo none; fi; "
+    "if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then init=systemd; "
+    "elif [ -d /run/openrc ] && command -v rc-service >/dev/null 2>&1; then init=openrc; else init=none; fi; "
+    "echo @@init; echo \"$init\"; echo @@fresh; "
+    "case \"$init\" in "
+    "systemd) systemctl is-active clamav-freshclam 2>/dev/null || true; "
+    "echo @@fresh_timers; systemctl list-timers --all --no-legend --no-pager "
+    "'clamav-freshclam*.timer' 'freshclam*.timer' 'clamav-update*.timer' 2>/dev/null | "
+    "while read -r line; do for unit in $line; do case \"$unit\" in "
+    "clamav-freshclam*.timer|freshclam*.timer|clamav-update*.timer) "
+    "systemctl is-active \"$unit\" 2>/dev/null || true;; esac; done; done;; "
+    # OpenRC meldet einen gestoppten Dienst mit Rückgabewert 3.
+    "openrc) rc=0; rc-service freshclam status >/dev/null 2>&1 || rc=$?; "
+    "case $rc in 0) echo active;; 3) echo inactive;; esac;; esac; "
     # `lynis --version` endet sofort; `lynis show version` legt erst den Bericht neu an (und räumt die PID-Datei eines
     # laufenden Audits weg).
-    "echo @@lynis; (lynis --version 2>/dev/null || echo none); "
+    "echo @@lynis; if version=$(lynis --version 2>/dev/null); then printf '%s\\n' \"$version\"; else echo none; fi; "
     f"echo @@quarantine; (ls -1 {QUARANTINE_DIR} 2>/dev/null | wc -l); "
     "echo @@os; (. /etc/os-release 2>/dev/null && echo \"$ID\"); "
     f"echo @@rpm_ostree; if {RPM_OSTREE_CHECK}; then echo yes; else echo no; fi; echo @@end"
@@ -1162,9 +1220,11 @@ class ProtectionStatus:
     quarantine_files: int = 0
     os_id: str | None = None
     rpm_ostree: bool = False
+    init_system: str | None = None
 
 
 def parse_status(output: str) -> ProtectionStatus:
+    output = strip_terminal_control_sequences(output)
     sections: dict[str, str] = {}
     current = None
     for line in output.splitlines():
@@ -1175,10 +1235,13 @@ def parse_status(output: str) -> ProtectionStatus:
             sections[current] += line.strip() + "\n"
     clam = sections.get("clam", "").strip()
     # "ClamAV 1.0.7/27410/Wed Sep 24 08:23:12 2026"
-    clam_match = re.match(r"ClamAV ([\d.]+)(?:/(\d+)/(.+))?", clam)
+    clam_match = re.fullmatch(_CLAMAV_VERSION_PATTERN, clam)
     lynis = sections.get("lynis", "").strip()
-    # Nur die erste Zeile zählt (active | inactive | failed | ...); leer = unbekannt (kein systemd).
+    lynis_match = re.fullmatch(_VERSION_TRIPLET, lynis)
+    init = sections.get("init", "").strip()
+    # Nur die erste Zeile zählt (active | inactive | failed | ...); leer = unbekannt.
     fresh = next((ln for ln in sections.get("fresh", "").splitlines() if ln), "")
+    timer_active = init == "systemd" and "active" in sections.get("fresh_timers", "").splitlines()
     try:
         qcount = int(sections.get("quarantine", "0").strip() or 0)
     except ValueError:
@@ -1186,14 +1249,15 @@ def parse_status(output: str) -> ProtectionStatus:
     return ProtectionStatus(
         clamav_installed=bool(clam_match),
         clamav_version=clam_match.group(1) if clam_match else None,
-        signature_version=clam_match.group(2) if clam_match else None,
-        signature_date=clam_match.group(3).strip() if clam_match and clam_match.group(3) else None,
-        freshclam_active=True if fresh == "active" else False if fresh in ("inactive", "failed") else None,
-        lynis_installed=bool(lynis) and lynis != "none",
-        lynis_version=lynis if lynis and lynis != "none" else None,
+        signature_version=clam_match[4] if clam_match else None,
+        signature_date=clam_match[5].strip() if clam_match and clam_match[5] else None,
+        freshclam_active=True if fresh == "active" or timer_active else False if fresh in ("inactive", "failed") else None,
+        lynis_installed=bool(lynis_match),
+        lynis_version=lynis if lynis_match else None,
         quarantine_files=qcount,
         os_id=sections.get("os", "").strip() or None,
         rpm_ostree=sections.get("rpm_ostree", "").strip() == "yes",
+        init_system=init if init in ("systemd", "openrc", "none") else None,
     )
 
 
@@ -1394,9 +1458,10 @@ HELPER_MESSAGES = {
     "quarantine_kept": QUARANTINE_KEPT,
     "quarantine_no_space": QUARANTINE_NO_SPACE,
     "quarantine_move_failed": QUARANTINE_MOVE_FAILED,
-    "only_apt": "Nur für Debian/Ubuntu (apt)",
+    "only_apt": ONLY_APT,
     "rpm_ostree": RPM_OSTREE_MESSAGE,
     "freshclam_not_started": FRESHCLAM_NOT_STARTED,
+    "freshclam_no_init": FRESHCLAM_NO_INIT,
     "realtime_no_package": REALTIME_NO_PACKAGE,
     "realtime_no_systemd": REALTIME_NO_SYSTEMD,
     "realtime_not_started": REALTIME_NOT_STARTED,
@@ -1490,6 +1555,7 @@ def _clean_lynis(entry: str) -> str:
 
 
 def parse_lynis(output: str) -> LynisResult:
+    output = strip_terminal_control_sequences(output)
     if NO_ROOT in output:
         return LynisResult(status="error", error=no_root_message(output))
     if "@@nolynis" in output:
@@ -1511,6 +1577,28 @@ def parse_lynis(output: str) -> LynisResult:
     return LynisResult(status="ok", hardening_index=index, warnings=warnings, suggestions=suggestions)
 
 
+NO_PACKAGE_MANAGER = "Kein bekannter Paketmanager"
+CLAMAV_NOT_INSTALLED = "ClamAV wurde nicht aufrufbar installiert."
+LYNIS_NOT_INSTALLED = "Lynis wurde nicht aufrufbar installiert."
+
+
+def _verify_version(program: str, pattern: str, failure: str) -> str:
+    return (
+        "PATH=\"$PATH:/usr/local/sbin:/usr/sbin:/sbin\"; "
+        f"if version=$({program} --version 2>/dev/null); then "
+        'version=${version#"${version%%[![:space:]]*}"}; '
+        'version=${version%"${version##*[![:space:]]}"}; '
+        f"if matched=$(printf '%s\\n' \"$version\" | LC_ALL=C grep -m 1 -xE {shlex.quote(pattern)}) "
+        "&& [ \"$version\" = \"$matched\" ]; then printf '%s\\n' \"$version\"; exit 0; fi; "
+        f"fi; echo {shlex.quote(failure)}; exit 1"
+    )
+
+
+# Dieselben Versionsmerkmale wie in parse_status und im Root-Helfer.
+_VERIFY_CLAMAV = _verify_version("clamscan", _CLAMAV_VERSION_PATTERN, CLAMAV_NOT_INSTALLED)
+_VERIFY_LYNIS = _verify_version("lynis", _VERSION_TRIPLET, LYNIS_NOT_INSTALLED)
+
+
 INSTALL_COMMANDS = {
     "clamav": RPM_OSTREE_GUARD + (
         "if command -v apt-get >/dev/null; then DEBIAN_FRONTEND=noninteractive apt-get update -q && "
@@ -1518,21 +1606,21 @@ INSTALL_COMMANDS = {
         f"{FRESHCLAM_ONCE_CLEANUP}; "
         "elif command -v dnf >/dev/null; then dnf install -y clamav clamav-update; "
         "elif command -v apk >/dev/null; then apk add clamav clamav-libunrar; "
-        "else echo 'Kein bekannter Paketmanager'; exit 2; fi"
+        f"else echo {shlex.quote(NO_PACKAGE_MANAGER)}; exit 2; fi || exit $?; {_VERIFY_CLAMAV}"
     ),
     "lynis": RPM_OSTREE_GUARD + (
         "if command -v apt-get >/dev/null; then DEBIAN_FRONTEND=noninteractive apt-get update -q && "
         "DEBIAN_FRONTEND=noninteractive apt-get install -y -q lynis; "
         "elif command -v dnf >/dev/null; then dnf install -y lynis; "
         "elif command -v apk >/dev/null; then apk add lynis; "
-        "else echo 'Kein bekannter Paketmanager'; exit 2; fi"
+        f"else echo {shlex.quote(NO_PACKAGE_MANAGER)}; exit 2; fi || exit $?; {_VERIFY_LYNIS}"
     ),
     "fail2ban": RPM_OSTREE_GUARD + (
         "if command -v apt-get >/dev/null; then DEBIAN_FRONTEND=noninteractive apt-get update -q && "
         "DEBIAN_FRONTEND=noninteractive apt-get install -y -q fail2ban; "
         "elif command -v dnf >/dev/null; then dnf install -y fail2ban; "
         "elif command -v apk >/dev/null; then apk add fail2ban; "
-        "else echo 'Kein bekannter Paketmanager'; exit 2; fi; "
+        f"else echo {shlex.quote(NO_PACKAGE_MANAGER)}; exit 2; fi; "
         # Debian 12 hat kein /var/log/auth.log mehr; ohne systemd-Backend startet der sshd-Jail nicht.
         "if [ ! -f /etc/fail2ban/jail.d/nodvard.local ]; then mkdir -p /etc/fail2ban/jail.d; "
         "printf '[sshd]\\nenabled = true\\nbackend = systemd\\n' > /etc/fail2ban/jail.d/nodvard.local; fi; "
@@ -1540,22 +1628,23 @@ INSTALL_COMMANDS = {
         "fail2ban-client reload || exit $?; fail2ban-client ping"
     ),
     "unattended": (
-        "command -v apt-get >/dev/null || { echo 'Nur für Debian/Ubuntu (apt)'; exit 2; }; "
+        f"command -v apt-get >/dev/null || {{ echo {shlex.quote(ONLY_APT)}; exit 2; }}; "
         "DEBIAN_FRONTEND=noninteractive apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q unattended-upgrades && "
         "printf 'APT::Periodic::Update-Package-Lists \"1\";\\nAPT::Periodic::Unattended-Upgrade \"1\";\\n' > /etc/apt/apt.conf.d/20auto-upgrades && echo ok"
     ),
     # Danach bleibt das automatische Signatur-Update eingeschaltet (`enable --now`): Ein nur gestarteter Dienst ist nach
     # dem nächsten Neustart wieder aus.
     "signatures": (
+        "if ! systemctl show --property=Version >/dev/null 2>&1; then "
+        f"echo {shlex.quote(FRESHCLAM_NO_INIT)}; exit 2; fi; "
         "systemctl enable clamav-freshclam 2>/dev/null; "
-        f"{FRESHCLAM_ONCE_CLEANUP}; C=$?; "
+        f"{FRESHCLAM_ONCE_CLEANUP}; "
         "systemctl stop clamav-freshclam 2>/dev/null; freshclam --quiet; R=$?; "
-        "if [ \"$C\" -eq 0 ] && "
-        "systemctl enable --now clamav-freshclam 2>/dev/null && "
-        "systemctl is-active --quiet clamav-freshclam >/dev/null 2>&1; then "
-        ":; "
-        "else "
+        "systemctl enable --now clamav-freshclam 2>/dev/null; "
+        "if ! systemctl is-active --quiet clamav-freshclam >/dev/null 2>&1; then "
         "systemctl enable --now clamav-freshclam-once.timer >/dev/null 2>&1 || true; "
-        f"echo {shlex.quote(FRESHCLAM_NOT_STARTED)}; [ \"$R\" -ne 0 ] || R=1; fi; exit $R"
+        "if [ \"$R\" -ne 0 ] || ! systemctl is-active --quiet clamav-freshclam-once.timer "
+        "clamav-freshclam.timer clamav-update.timer freshclam.timer >/dev/null 2>&1; then "
+        f"echo {shlex.quote(FRESHCLAM_NOT_STARTED)}; [ \"$R\" -ne 0 ] || R=1; fi; fi; exit $R"
     ),
 }

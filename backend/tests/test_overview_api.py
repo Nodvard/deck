@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-
 from nodvard_deck.api.v1 import overview as overview_api
 from nodvard_deck.ext.runtime import get_extension_runtime
 from nodvard_deck.models import Action
@@ -61,6 +60,55 @@ class _ServicesWithDeadHost:
 class _HangingServices:
     async def list_services(self):
         await asyncio.sleep(3600)
+
+
+class _SingleService:
+    def __init__(self, url: str, *, catalog_id: str) -> None:
+        self.url = url
+        self.catalog_id = catalog_id
+
+    async def list_services(self):
+        return [{"id": "grafana", "name": "Grafana", "host_id": "h1", "url": self.url}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("other_ext_id", "other_catalog_id"),
+    [("fake-services", "secondary"), ("fake-other-services", "primary")],
+    ids=["same-extension", "different-extensions"],
+)
+async def test_catalog_keys_distinguish_services_with_same_id_and_host(client, other_ext_id, other_catalog_id):
+    token = await _bootstrap_owner(client)
+    headers = _auth_header(token)
+    catalog = _SingleService("https://grafana-a.example.org", catalog_id="primary")
+    capabilities = get_extension_runtime().capabilities
+    capabilities.provide("fake-services", ServiceCatalog, catalog)
+    before = await client.get("/api/v1/overview", headers=headers)
+    assert before.status_code == 200
+    (original,) = before.json()["services"]
+
+    catalog.url = "https://grafana-new.example.org"
+    other = _SingleService("https://grafana-b.example.org", catalog_id=other_catalog_id)
+    capabilities.provide(other_ext_id, ServiceCatalog, other)
+    overview_api.reset_cache()
+    after = await client.get("/api/v1/overview", headers=headers)
+    assert after.status_code == 200
+    by_url = {row["url"]: row for row in after.json()["services"]}
+    assert set(by_url) == {catalog.url, other.url}
+    assert by_url[catalog.url]["catalog_key"] == original["catalog_key"]
+    assert by_url[other.url]["catalog_key"] != original["catalog_key"]
+    assert {(row["id"], row["host_id"]) for row in by_url.values()} == {("grafana", "h1")}
+
+    for ext_id in {"fake-services", other_ext_id}:
+        capabilities.clear_extension(ext_id)
+    capabilities.provide(other_ext_id, ServiceCatalog, _SingleService(other.url, catalog_id=other.catalog_id))
+    capabilities.provide("fake-services", ServiceCatalog, _SingleService(catalog.url, catalog_id=catalog.catalog_id))
+    overview_api.reset_cache()
+    reordered = await client.get("/api/v1/overview", headers=headers)
+    assert reordered.status_code == 200
+    assert {row["url"]: row["catalog_key"] for row in reordered.json()["services"]} == {
+        url: row["catalog_key"] for url, row in by_url.items()
+    }
 
 
 class _ServicesWithUnhealthy:
@@ -154,7 +202,7 @@ def _fresh_cache():
     overview_api.reset_cache()
     yield
     runtime = get_extension_runtime()
-    for ext_id in ("fake-services", "fake-hang", "fake-backups"):
+    for ext_id in ("fake-services", "fake-other-services", "fake-hang", "fake-backups"):
         runtime.capabilities.clear_extension(ext_id)
     overview_api.reset_cache()
 

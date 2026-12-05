@@ -101,10 +101,11 @@ async def create_run(
     host_id: str | None = None,
     actor: dict[str, Any] | None = None,
     correlation_id: str | None = None,
+    output_permissions: list[str] | None = None,
 ) -> JobRun:
     row = JobRun(
         job_id=job_id, ext_id=ext_id, trigger=trigger, status="running", host_id=host_id,
-        actor=actor or {}, correlation_id=correlation_id,
+        actor=actor or {}, correlation_id=correlation_id, output_permissions=output_permissions,
     )
     session.add(row)
     await session.flush()

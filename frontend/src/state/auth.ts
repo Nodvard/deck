@@ -135,6 +135,27 @@ let inFlightRefresh: Promise<boolean> | null = null;
  */
 let sessionGeneration = 0;
 
+function accessTokenSessionId(token: string | null): string | undefined {
+  const payload = token?.split(".")[1];
+  if (!payload) return undefined;
+  try {
+    const { sid } = JSON.parse(atob(payload.replace(/-/g, "+").replace(/_/g, "/")));
+    return typeof sid === "string" && sid.length > 0 && sid.length <= 36 ? sid : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Bindet eine Freigabe an die Anmeldung, auch wenn der Refresh das Access-Token erneuert. */
+export function currentSessionGuard(): () => boolean {
+  const generation = sessionGeneration;
+  const userId = useAuthStore.getState().user?.id;
+  return () => {
+    const { status, user } = useAuthStore.getState();
+    return generation === sessionGeneration && status === "authenticated" && userId !== undefined && user?.id === userId;
+  };
+}
+
 export const useAuthStore = create<AuthState>((set, get) => ({
   accessToken: null,
   user: null,
@@ -204,6 +225,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     if (inFlightRefresh) return inFlightRefresh;
 
     const generation = sessionGeneration;
+    const previousSessionId = accessTokenSessionId(get().accessToken);
     inFlightRefresh = (async () => {
       // Abbruch nach REFRESH_TIMEOUT_MS, gilt auch fürs Lesen der Antwort (unten).
       const controller = new AbortController();
@@ -214,7 +236,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
           res = await fetch("/api/v1/auth/refresh", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({}),
+            body: JSON.stringify({ previous_session_id: previousSessionId }),
             signal: controller.signal,
           });
         } catch {
@@ -224,20 +246,22 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         }
         if (generation !== sessionGeneration) return get().status === "authenticated";
         if (REFRESH_REJECTED_STATUS.has(res.status)) {
+          sessionGeneration += 1;
           set({ accessToken: null, user: null, status: "anonymous" });
           return false;
         }
         // Alles andere außer Erfolg (5xx, 429, 404 vom Proxy) sagt nichts über das Cookie: nicht abmelden, aber
         // den Grund des Servers weitergeben (siehe `ServerUnavailableError`).
         if (!res.ok) throw await refreshFailure(res);
-        let body: { access_token?: string; user?: CurrentUser };
+        let body: { access_token?: string; user?: CurrentUser; same_session?: boolean };
         try {
-          body = await parseJsonResponse<{ access_token?: string; user?: CurrentUser }>(res);
+          body = await parseJsonResponse<typeof body>(res);
         } catch {
           throw new ServerUnavailableError();
         }
         if (!body.access_token || !body.user) throw new ServerUnavailableError();
         if (generation !== sessionGeneration) return get().status === "authenticated";
+        if (body.same_session !== true || get().user?.id !== body.user.id) sessionGeneration += 1;
         set({ accessToken: body.access_token, user: body.user, status: "authenticated" });
         return true;
       } finally {

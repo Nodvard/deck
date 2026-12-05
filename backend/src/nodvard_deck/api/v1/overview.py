@@ -6,6 +6,7 @@ Dienste und Backups kommen über `ServiceCatalog` und `BackupProvider`, je Quell
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -29,8 +30,8 @@ from ...services import custom_apps as custom_apps_service
 from ...services import helper_hints as helper_hints_service
 from ...services import notifications as notifications_service
 from ...services.actor_labels import may_see_other_users
-from ..responses import error_responses
 from ..deps import CurrentUser, SessionDep, require_permission
+from ..responses import error_responses
 from .host_access import root_helpers_for, root_needs_helpers_only
 
 router = APIRouter(prefix="/overview", tags=["overview"])
@@ -47,6 +48,8 @@ _lock = asyncio.Lock()
 class ServiceOut(BaseModel):
     id: str
     name: str
+    catalog_key: str | None = None
+    """Kennung aus Katalog, Server- und Dienst-ID für die Auswahl beim Nachladen."""
     host: str | None = None
     host_id: str | None = None
     state: str | None = None
@@ -186,18 +189,23 @@ async def _collect_services(
     die Kennung jeder Erweiterung, deren Dienste sich nicht lesen ließen."""
     services: list[ServiceOut] = []
     for ext_id, provider in get_extension_runtime().capabilities.query_named(ServiceCatalog):
+        provider_type = type(provider)
         try:
+            catalog_id = getattr(provider, "catalog_id", None)
             rows = await asyncio.wait_for(provider.list_services(), timeout=SOURCE_TIMEOUT_S)
         except Exception as exc:  # noqa: BLE001 - eine Quelle darf die anderen nicht verdecken
             errors.append(f"Dienste: {str(exc) or type(exc).__name__}")
             if failed is not None and ext_id not in failed:
                 failed.append(ext_id)
             continue
+        catalog = catalog_id if isinstance(catalog_id, str) and catalog_id else (
+            provider_type.__module__, provider_type.__qualname__,
+        )
         for row in rows:
             if not row.get("name"):
                 continue  # Fehlerkacheln einer Erweiterung ("Host nicht erreichbar") sind keine Dienste
             url = row.get("url")
-            services.append(ServiceOut(
+            service = ServiceOut(
                 id=str(row.get("id") or row["name"]), name=str(row["name"]), host=row.get("host"),
                 host_id=row.get("host_id"), state=row.get("state"), tone=row.get("tone"),
                 # Gleiche Regel wie bei eigenen Apps: nur http(s), sonst keine Adresse (kein `javascript:`-Link).
@@ -205,9 +213,11 @@ async def _collect_services(
                     url if isinstance(url, str) else None, custom_apps_service.SERVICE_URL_MAX,
                 ),
                 image=row.get("image"), unreachable=row.get("unreachable") is True,
-            ))
+            )
+            service.catalog_key = json.dumps((ext_id, catalog, service.host_id, service.id))
+            services.append(service)
             if sources is not None:
-                sources[services[-1].id] = ext_id
+                sources[service.id] = ext_id
     services.sort(key=lambda s: (s.state != "running", (s.name or "").lower()))
     return services
 

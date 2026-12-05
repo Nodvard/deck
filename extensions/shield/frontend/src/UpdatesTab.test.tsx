@@ -683,6 +683,22 @@ describe("Update-Zentrale", () => {
     expect(row.getByRole("button", { name: "Raspberry Pi prüfen" })).toBeInTheDocument();
   });
 
+  it("zeigt einen ausgelösten Neustart auch ohne Paketstand", async () => {
+    const data: UpdatesOverview = {
+      ...DATA,
+      hosts: [{ ...DATA.hosts[0], status: null, reboot_pending_since: now - 30 }, DATA.hosts[1]],
+      summary: { ...DATA.summary, checked: 1, reboot: 0 },
+    };
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(data), { status: 200 })));
+    render(<UpdatesTab canManage />);
+
+    const row = within(await screen.findByTestId("updates-h-pi"));
+    expect(row.getByText("noch nicht geprüft")).toBeInTheDocument();
+    expect(row.getByText(/Neustart ausgelöst/)).toBeInTheDocument();
+    expect(row.getByRole("button", { name: "Raspberry Pi prüfen" })).toBeEnabled();
+    expect(within(screen.getByTestId("updates-h-docker")).getByText("aktuell")).toBeInTheDocument();
+  });
+
   it("prüft alle Server und zeigt den Verlauf mit Ausgabe", async () => {
     const calls: Call[] = [];
     vi.stubGlobal("fetch", mockFetch(calls));

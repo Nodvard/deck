@@ -10,7 +10,7 @@ from contextvars import ContextVar
 from pathlib import PurePosixPath
 from typing import Any, AsyncContextManager, ContextManager, Protocol, runtime_checkable
 
-from .actions import ActionRequest, ActionSpec, GateDecision
+from .actions import ActionRequest, ActionResult, ActionSpec, GateDecision
 from .types import (
     Actor,
     ConnectorHealth,
@@ -137,6 +137,10 @@ class CapabilitiesHandle(Protocol):
 class ActionsHandle(Protocol):
     def register(self, spec: ActionSpec) -> None: ...
 
+    def execution_id(self) -> str | None:
+        """Kennung der gerade ausgeführten Aktion, außerhalb eines Executors `None`."""
+        ...
+
     # Die Extension führt nie selbst aus. Eine sofort freigegebene Aktion (Modus `full`) läuft im Hintergrund:
     # HTTP-Routen übergeben `REQUEST_WAIT_S` und bekommen danach ggf. `executing`, Hintergrund-Jobs mit Bedarf am
     # Ergebnis `None`.
@@ -148,15 +152,22 @@ class ActionsHandle(Protocol):
 
     async def result(self, action_id: str) -> Any: ...
 
+    async def finish_interrupted(self, action_id: str, result: ActionResult) -> bool:
+        """Belegt das Ergebnis einer eigenen Aktion nach Abbruch oder mit `detail.outcome_pending = True`."""
+        ...
+
     async def check_standing_approval(self, granted_by_user_id: str, *, risk: Risk) -> str | None:
         """Gälte eine Dauerfreigabe (`StandingApproval`) von `granted_by_user_id` heute für Aktionen der Stufe `risk`?
         `None` = ja, sonst der Grund in einfachen Worten (Person gesperrt, kein Owner/Admin mehr ...). Dieselbe Prüfung
         wie im Gate, nur lesend; braucht die Berechtigung `actions.standing_approval`."""
         ...
 
-    async def list(self, *, correlation_id: str | None = None, limit: int = 20) -> list[Any]:
-        """Jüngste eigene Aktionen (Zeilen mit status/result/proposed_by_*/created_at), optional nur zu einer
-        correlation_id, z. B. die Läufe eines Skripts."""
+    async def list(
+        self, *, correlation_id: str | None = None, limit: int = 20, host_id: str | None = None,
+        action_type: str | None = None, open_only: bool = False,
+    ) -> list[Any]:
+        """Jüngste eigene Aktionen nach optionalen Filtern; `open_only` umfasst gültige Vorschläge,
+        freigegebene und laufende Aktionen."""
         ...
 
     async def may_decide(self, actor: Actor, action_id: str) -> bool:
@@ -183,6 +194,9 @@ class HostsHandle(Protocol):
         self, *, tag: str | None = None, group: str | None = None
     ) -> list[Host]: ...
     async def get(self, host_id: str) -> Host | None: ...
+    async def ssh_identity(self, host_id: str) -> str | None:
+        """Kennung des SSH-Ziels, sobald Deck dessen Server-Schlüssel kennt; braucht `hosts.read`."""
+        ...
     async def by_name(self, name: str) -> Host | None: ...
     async def upsert_discovered(self, hosts: list[DiscoveredHost]) -> list[Host]:
         """Gleicht entdeckte Hosts gegen die Kern-Tabelle ab (Schlüssel: ext + ref)."""
@@ -224,14 +238,16 @@ class ExecHandle(Protocol):
         ...
 
     # `log_command` ist nur relevant, wenn die Sperrliste greift.
+    # `terminal_controls=True` dekodiert einzelne C1-Steuerbytes für die Auswertung von Statusprotokollen.
+    # `before_send` prüft nach dem Verbindungsaufbau den aktuellen Zustand und kann per Ausnahme abbrechen.
     async def run(
         self, host: Host, command: str, *, timeout_s: int = 60, user: str | None = None,
-        log_command: str | None = None,
+        log_command: str | None = None, expected_ssh_identity: str | None = None, terminal_controls: bool = False,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> ExecResult:
-        """Nur für *lesende* Kommandos (Status, Logs, Inventar), Veränderndes geht über `ctx.actions.propose()`;
-        `log_command` maskiert die Audit-Zeile, und über 8000 Byte geht `command` (außer an Windows-Server) über die
-        Standardeingabe der POSIX-Login-Shell. Befehle laufen mit dem hinterlegten Zugang; ein `user` wird mit
-        `ValueError` abgelehnt, statt still als anderer Benutzer zu laufen."""
+        """Lesende Kommandos mit dem Standardzugang, Änderungen laufen über `ctx.actions.propose()`.
+        `log_command` maskiert die Audit-Zeile, POSIX-Kommandos über 8000 Byte gehen per stdin, `user` gibt `ValueError`.
+        `expected_ssh_identity` aus `ctx.hosts.ssh_identity()` stoppt abweichende SSH-Ziele mit `ActionBlocked`."""
         ...
 
     def stream(self, host: Host, command: str) -> AsyncContextManager[AsyncIterator[bytes]]:
@@ -242,7 +258,7 @@ class ExecHandle(Protocol):
 
     async def run_argv(
         self, host: Host, argv: Sequence[str], *, stdin: str | bytes | None = None, timeout_s: int = 60,
-        log_command: str | None = None,
+        log_command: str | None = None, expected_ssh_identity: str | None = None,
     ) -> ExecResult:
         """Wie `run()`, aber der Kern setzt die Kommandozeile mit POSIX-Quoting aus `argv` zusammen (Eingaben mit `--`
         abtrennen, ungültige Wörter geben vor jeder Verbindung `TypeError`/`ValueError`), und `stdin` geht samt EOF
@@ -322,6 +338,14 @@ class SettingsHandle(Protocol):
 
 _JOB_TRIGGER: ContextVar[str | None] = ContextVar("nodvard_job_trigger", default=None)
 """Setzt der Kern-Scheduler für die Dauer eines Job-Laufs (siehe `current_job_trigger`)."""
+_JOB_ACTOR: ContextVar[Actor | None] = ContextVar("nodvard_job_actor", default=None)
+_JOB_SHUTDOWN_CHECK: ContextVar[Callable[[], bool] | None] = ContextVar("nodvard_job_shutdown_check", default=None)
+
+
+def current_job_is_shutting_down() -> bool:
+    """Ob Nodvard Deck den Scheduler gerade herunterfährt, etwa zum Einordnen eines Job-Abbruchs."""
+    check = _JOB_SHUTDOWN_CHECK.get()
+    return check is not None and check()
 
 
 def current_job_trigger() -> str | None:
@@ -329,6 +353,11 @@ def current_job_trigger() -> str | None:
     außerhalb eines Job-Laufs. Damit kann ein `JobSpec.handler` z. B. eine Dauerfreigabe nur für echte
     Zeitplan-Läufe nutzen."""
     return _JOB_TRIGGER.get()
+
+
+def current_job_actor() -> Actor | None:
+    """Gibt den angemeldeten Nutzer eines manuellen Jobstarts über die Jobliste zurück, sonst `None`."""
+    return _JOB_ACTOR.get()
 
 
 @runtime_checkable
@@ -341,9 +370,23 @@ class JobSpec(Protocol):
     enabled: bool
 
 
+@runtime_checkable
+class JobSpecWithManualPermission(JobSpec, Protocol):
+    """Zusätzliches Nutzerrecht für `POST /jobs/{id}/run` (`None` ohne Zusatzrecht)."""
+
+    manual_permission: str | None
+
+
+@runtime_checkable
+class JobSpecWithManualPermissions(JobSpec, Protocol):
+    """Weitere nötige Nutzerrechte für den manuellen Start, zusätzlich zu `manual_permission`."""
+
+    manual_permissions: tuple[str, ...]
+
+
 class SchedulerHandle(Protocol):
     async def register_job(self, spec: JobSpec) -> None:
-        """Ein Scheduler für alles: keine Cron-Einträge auf Hosts, sondern Jobs im Kern."""
+        """Meldet einen Job im Kern an, optional mit Zusatzrechten für manuelle Starts."""
         ...
 
     def validate_schedule(self, schedule: str) -> None:
@@ -352,7 +395,9 @@ class SchedulerHandle(Protocol):
         speichert: erst prüfen, dann speichern, sonst scheitert `register_job()` beim nächsten Start."""
         ...
 
-    async def trigger(self, job_id: str, **params: Any) -> str: ...
+    async def trigger(self, job_id: str, **params: Any) -> str:
+        """Die Erweiterung prüft bei Nutzeraufrufen selbst die Rechte, auch die manuellen Zusatzrechte."""
+        ...
 
 
 class EventsHandle(Protocol):
@@ -448,8 +493,11 @@ class HttpHandle(Protocol):
         self, url: str, *, insecure_tls: bool = False, pinned_sha256: str | None = None, **kwargs: Any
     ) -> Any: ...
     async def request(
-        self, method: str, url: str, *, insecure_tls: bool = False, pinned_sha256: str | None = None, **kwargs: Any
-    ) -> Any: ...
+        self, method: str, url: str, *, insecure_tls: bool = False, pinned_sha256: str | None = None,
+        use_cookie_jar: bool = True, **kwargs: Any,
+    ) -> Any:
+        """`use_cookie_jar=False` überspringt den Cookie-Speicher, erlaubt aber explizit gesetzte Cookies."""
+        ...
 
     # Erst mit der üblichen Prüfung (Zertifizierungsstellen wie bei jedem `ctx.http`-Aufruf, Rechnername); scheitert
     # sie, noch einmal ohne Prüfung, nur um das Zertifikat zu lesen (`trusted=False`). Dieselbe Zielprüfung

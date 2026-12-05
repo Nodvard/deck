@@ -120,23 +120,20 @@ class _ShellActionExecutor:
         return DryRunReport(would_change=True, summary=f"Würde ausführen: {command}")
 
 
-# SFTP liefert keinen MIME-Typ: Die Inhaltssuche liest Dateien ohne Endung und mit diesen Text-Endungen,
-# überspringt aber Inhalte mit NUL-Bytes.
 _TEXT_EXTENSIONS = {
     ".txt", ".md", ".markdown", ".rst", ".csv", ".tsv", ".log",
     ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".env",
     ".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".c", ".h", ".cpp",
     ".sh", ".bash", ".ps1", ".sql", ".html", ".htm", ".css", ".xml", ".svg",
 }
-
+_BINARY_EXTENSIONS = {
+    ".7z", ".avi", ".bmp", ".bz2", ".class", ".dll", ".doc", ".docx", ".exe", ".gif", ".gz",
+    ".ico", ".jar", ".jpeg", ".jpg", ".mkv", ".mov", ".mp3", ".mp4", ".odt", ".ogg", ".pdf",
+    ".png", ".ppt", ".pptx", ".pyc", ".so", ".tar", ".webm", ".webp", ".xls", ".xlsx", ".xz", ".zip",
+}
 _MAX_CONTENT_BYTES_PER_FILE = 64 * 1024
 _MAX_CONTENT_READS = 50
 _CONTENT_TIMEOUT_S = 5.0
-
-
-def _looks_like_text(name: str) -> bool:
-    suffix = PurePosixPath(name).suffix.lower()
-    return not suffix or suffix in _TEXT_EXTENSIONS
 
 
 def _mtime(attrs: Any) -> datetime | None:
@@ -788,20 +785,21 @@ class _SshFileSource:
             return False
         if b"\x00" in buf:
             return False
-        return needle in buf.decode("utf-8", errors="ignore").lower()
+        return needle in buf.decode("utf-8", errors="replace").lower()
 
     async def search(self, query: str, *, root: PurePosixPath) -> AsyncIterator[FileEntry]:  # noqa: ANN201
         """Sucht `query` in Dateinamen und (bei Textdateien) Inhalten, per begrenzter Breitensuche ab `root`."""
         # SFTP kann nicht auf dem Server suchen, deshalb eine begrenzte Breitensuche (Grenzen wie bei Nextcloud) über eine
         # einzige Sitzung; `asyncio.gather()` schickt mehrere `listdir`/`stat` gleichzeitig, SFTP erlaubt Pipelining.
-        # `_looks_like_text` und `_MAX_CONTENT_READS` begrenzen das Lesen für die Suche im Inhalt.
+        # Dateien mit unbekannter Endung dürfen das Lesebudget für bekannte Textdateien nicht aufbrauchen.
         host = await self._host()
         needle = query.lower()
         async with self._ctx.exec.sftp(host) as sftp:
             frontier: list[PurePosixPath] = [root]
             visited_dirs = 0
             results = 0
-            content_reads_used = 0
+            remaining_reads = _MAX_CONTENT_READS
+            deferred: list[FileEntry] = []
             while frontier and results < self._MAX_RESULTS and visited_dirs < self._MAX_DIRS_VISITED:
                 take = min(self._MAX_CONCURRENCY, self._MAX_DIRS_VISITED - visited_dirs)
                 batch, frontier = frontier[:take], frontier[take:]
@@ -810,14 +808,13 @@ class _SshFileSource:
                 for entries in listings:
                     for entry in entries:
                         matched = needle in entry.name.lower()
-                        if (
-                            not matched
-                            and not entry.is_dir
-                            and content_reads_used < _MAX_CONTENT_READS
-                            and _looks_like_text(entry.name)
-                        ):
-                            content_reads_used += 1
-                            matched = await self._content_matches(sftp, entry.path, needle)
+                        if not matched and not entry.is_dir and remaining_reads:
+                            suffix = PurePosixPath(entry.name).suffix.lower()
+                            if not suffix or suffix in _TEXT_EXTENSIONS:
+                                remaining_reads -= 1
+                                matched = await self._content_matches(sftp, entry.path, needle)
+                            elif suffix not in _BINARY_EXTENSIONS and len(deferred) < remaining_reads:
+                                deferred.append(entry)
                         if matched:
                             yield entry
                             results += 1
@@ -825,6 +822,13 @@ class _SshFileSource:
                                 return
                         if entry.is_dir:
                             frontier.append(PurePosixPath(entry.path))
+
+            for entry in deferred[:remaining_reads]:
+                if await self._content_matches(sftp, entry.path, needle):
+                    yield entry
+                    results += 1
+                    if results >= self._MAX_RESULTS:
+                        return
 
     async def info(self):  # noqa: ANN201
         from nodvard_sdk import SourceInfo

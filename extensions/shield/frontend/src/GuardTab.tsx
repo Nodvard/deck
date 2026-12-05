@@ -17,7 +17,7 @@ interface Attacker { ip: string; count: number; users: string[]; last_ts: number
 interface LoginRow { user: string; ip: string; method: string; ts: number | null }
 interface PortRow {
   key: string; proto: string; address: string; port: number; process: string | null; public: boolean; new: boolean;
-  dynamic?: boolean; count?: number;
+  dynamic?: boolean; count?: number; container?: string | null;
   /** Ohne root zeigt der Server keinen Programmnamen (fehlt bei älteren Ständen). */
   unreadable?: boolean;
   /** Eigener Bereich aus den Einstellungen (von, bis), in den die Ports fallen. */
@@ -33,6 +33,7 @@ function noProcessText(p: PortRow): string {
 /** Programme mit wechselnden Ports (NFS-Server) und eigene Bereiche erscheinen als ein Eintrag statt mit jedem Port. */
 function portName(p: PortRow): string {
   const count = p.count && p.count > 1 ? ` (${p.count})` : "";
+  if (p.container) return `Container „${p.container}“ · wechselnde Ports/${p.proto}${count}`;
   if (p.span) return `${p.span[0] === p.span[1] ? `Port ${p.span[0]}` : `Ports ${p.span[0]}–${p.span[1]}`}/${p.proto}${count}`;
   if (p.dynamic) return `wechselnde Ports/${p.proto}${count}`;
   return `${p.port}/${p.proto}`;
@@ -41,6 +42,7 @@ function portName(p: PortRow): string {
 const SPAN_NOTE = "Ports in eigenen Bereichen meldet der Einbruchschutz nicht einzeln. Den Programmnamen kann sich jedes Programm selbst geben, auch eine Schadsoftware.";
 
 function portTitle(p: PortRow): string {
+  if (p.container) return `Container „${p.container}“ · alle ${p.public ? "" : "lokalen "}hohen ${p.proto.toUpperCase()}-Ports werden gemeinsam bestätigt · ${p.process ?? "?"}`;
   if (p.span) return `Eigener Bereich aus den Einstellungen · ${p.process ?? "?"} · ${SPAN_NOTE}`;
   if (p.dynamic) return `Zufällige Ports, ändern sich nach jedem Neustart · ${p.process ?? (p.unreadable ? "Programm nicht lesbar (kein root)" : "ohne Programm")}`;
   return `${p.address}:${p.port} · ${p.process ?? "?"}${p.public ? "" : " · nur lokal"}`;
@@ -59,6 +61,7 @@ interface GuardView {
   jails: Record<string, { banned: string[]; total_failed?: number; total_banned?: number }>;
   banned_count: number;
   ports: PortRow[];
+  ports_unavailable?: boolean;
   files_watched: number;
   files_pending: string[];
   checked_at: number;
@@ -332,8 +335,12 @@ export function GuardTab({ canManage }: { canManage: boolean }) {
   const acknowledge = (ev: SecurityEvent) =>
     run(ev.kind_label, async () => {
       if (ev.kind in ACK_TAKES_OVER) {
+        const ports = ev.kind === "new_port" ? (ev.detail as { ports?: PortRow[] }).ports ?? [] : [];
+        const scope = [...new Set(ports.filter((p) => p.container).map((p) =>
+          `Alle ${p.public ? "" : "lokalen "}hohen ${p.proto.toUpperCase()}-Ports dieser Instanz von „${p.container}“ gelten danach als bekannt, auch künftig geöffnete.`,
+        ))].join(" ");
         const ok = await deck().confirmDialog(
-          `„${ev.title}“ auf „${ev.host_name}“ als in Ordnung markieren? ${ACK_TAKES_OVER[ev.kind]} ${ACK_ONLY_IF[ev.kind]}`,
+          `„${ev.title}“ auf „${ev.host_name}“ als in Ordnung markieren? ${ACK_TAKES_OVER[ev.kind]} ${scope ? `${scope} ` : ""}${ACK_ONLY_IF[ev.kind]}`,
           { confirmLabel: "Ist in Ordnung" },
         );
         if (!ok) return null;
@@ -345,19 +352,22 @@ export function GuardTab({ canManage }: { canManage: boolean }) {
   // In der Ansicht eines Servers nur dessen Ereignisse: Die anderen hat hier niemand gesehen.
   const acknowledgeAll = (host: { id: string; name: string } | null) =>
     run("Ereignisse", async () => {
+      const eventIds = shownEvents.filter((e) => !e.acknowledged).map((e) => e.id);
       const ok = await deck().confirmDialog(
-        `${host ? `Alle offenen Ereignisse von „${host.name}“ abhaken?` : "Alle offenen Ereignisse abhaken?"} Neue Ports und geänderte Dateien gelten danach als bekannt. Gesperrt oder geändert wird dadurch nichts.`,
+        `Angezeigte offene Ereignisse${host ? ` von „${host.name}“` : ""} abhaken (${eventIds.length})? Neue Ports und geänderte Dateien gelten danach als bekannt. Die Freigabe gilt je Containerinstanz und Protokoll, auch für künftig geöffnete hohe Ports. Lokale Hinweise geben lokale Ports frei. Warnungen zu im Netz erreichbaren Containerports geben alle hohen Ports der jeweiligen Gruppe frei.`,
         { confirmLabel: "Alle abhaken" },
       );
       if (!ok) return null;
       const scope = host ? `?host=${encodeURIComponent(host.id)}` : "";
-      const r = await call<{ acknowledged: number; kept_open?: number }>(`${API}/events/acknowledge-all${scope}`, { method: "POST" });
+      const r = await call<{ acknowledged: number; kept_open?: number }>(`${API}/events/acknowledge-all${scope}`, {
+        method: "POST", body: JSON.stringify({ event_ids: eventIds }),
+      });
       const kept = r.kept_open ?? 0;
       if (!kept) return { kind: "ok", text: `${r.acknowledged} abgehakt.` };
       // Als Fehler anzeigen: Was offen bleibt, braucht noch einen Klick.
       throw new Error(
-        `${r.acknowledged} abgehakt, ${kept} ${kept === 1 ? "bleibt" : "bleiben"} offen, weil ein Server den Stand seiner Dateien `
-          + "gerade nicht geliefert hat. Bitte gleich noch einmal versuchen.",
+        `${r.acknowledged} abgehakt, ${kept} ${kept === 1 ? "bleibt" : "bleiben"} offen. `
+          + "Bestätige die offenen Ereignisse einzeln, um den Grund zu sehen.",
       );
     });
 
@@ -650,7 +660,7 @@ export function GuardTab({ canManage }: { canManage: boolean }) {
                     )}
 
                     <section>
-                      <p className="mb-1.5 text-xs text-white/40">Offene Ports ({v.ports.length})</p>
+                      <p className="mb-1.5 text-xs text-white/40">Offene Ports{!v.ports_unavailable && ` (${v.ports.length})`}</p>
                       <div className="flex flex-wrap gap-1.5">
                         {v.ports.map((p) => (
                           <span
@@ -661,7 +671,9 @@ export function GuardTab({ canManage }: { canManage: boolean }) {
                             {portName(p)}{p.process ? ` ${p.process}` : ""}{p.new ? " · neu" : ""}
                           </span>
                         ))}
-                        {v.ports.length === 0 && <span className="text-xs text-white/45">keine gefunden</span>}
+                        {v.ports_unavailable ? (
+                          <span className="text-xs text-amber-200">Offene Ports konnten nicht geprüft werden.</span>
+                        ) : v.ports.length === 0 && <span className="text-xs text-white/45">keine gefunden</span>}
                       </div>
                       {v.ports.some((p) => p.span) && <p className="mt-1.5 text-xs text-white/45">{SPAN_NOTE}</p>}
                     </section>

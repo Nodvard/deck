@@ -6,13 +6,17 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import datetime, timezone
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
+import httpx
 from nodvard_sdk import ServiceCatalog
+from nodvard_sdk.errors import SecretNotOwned, SecretUnavailable
 
 from .address_check import check_all, docker_hosts, problem_count
-from .client import NpmClient, NpmError
+from .client import LoginRateLimit, NpmClient, NpmError
 from .config import (
     NPM_SECRET,
     SETTINGS_HINT,
@@ -24,7 +28,7 @@ from .config import (
 )
 
 if TYPE_CHECKING:
-    from nodvard_sdk import ExtensionContext
+    from nodvard_sdk import ExtensionContext, SecretHandleRef
 
 # So lange darf das Lesen der Container dauern (das Modul Docker fragt jeden Docker-Server per SSH).
 CATALOG_TIMEOUT_S = 45.0
@@ -33,50 +37,69 @@ NO_CATALOG = (
     "Es ist ausgeschaltet oder gerade nicht geladen."
 )
 NO_DOCKER_HOSTS = "Kein Server ist als Docker-Server markiert, deshalb lässt sich kein Ziel einem Container zuordnen."
+_LOGIN_SETTINGS_CHANGED = "Die Einstellungen für Nginx Proxy Manager wurden geändert. Bitte erneut versuchen."
 
 
 class NpmService:
     def __init__(self, ctx: ExtensionContext) -> None:
         self._ctx = ctx
-        self._npm: tuple[NpmConfig, NpmClient] | None = None
+        self._npm: tuple[tuple[NpmConfig, str], NpmClient] | None = None
+        self._login_limits: dict[str, LoginRateLimit] = {}
         # Seite und Kacheln fragen gleichzeitig; ohne Sperre baute jeder Aufruf einen eigenen Client.
         self._npm_lock = asyncio.Lock()
 
-    def _secret(self, label: str):
-        async def _get() -> str | None:
-            if not await self._ctx.secrets.exists(label):
-                return None
-            handle = await self._ctx.secrets.get_handle(label)
+    async def _password(self, config: NpmConfig, handle: SecretHandleRef) -> str:
+        # Einstellungen und Tresor werden getrennt gelesen. Prüfe das Ziel vor und nach dem Lesen des Passworts.
+        if await self.npm_settings() != config:
+            raise NpmError(_LOGIN_SETTINGS_CHANGED)
+        try:
             async with self._ctx.vault_use(handle) as value:
-                return value
-
-        return _get
+                password = value
+        except (SecretUnavailable, SecretNotOwned):
+            raise NpmError(_LOGIN_SETTINGS_CHANGED) from None
+        if await self.npm_settings() != config:
+            raise NpmError(_LOGIN_SETTINGS_CHANGED)
+        return password
 
     async def _settings(self) -> dict[str, Any]:
         return await self._ctx.settings.get()
 
     # -- Clients ---------------------------------------------------------------
 
+    def _login_limit(self, url: str) -> LoginRateLimit:
+        try:
+            target = str(httpx.URL(url).copy_with(userinfo=b"")).rstrip("/")
+        except (httpx.InvalidURL, ValueError):
+            target = url
+        now = time.time()
+        self._login_limits = {
+            key: limit for key, limit in self._login_limits.items()
+            if key == target or limit.retry_at > now or limit.lock.locked()
+        }
+        return self._login_limits.setdefault(target, LoginRateLimit())
+
     async def npm_client(self, settings: dict[str, Any] | None = None) -> NpmClient:
         if settings is None:
             settings = await self._settings()
-        has_password = await self._ctx.secrets.exists(NPM_SECRET)
         async with self._npm_lock:
             try:
                 config = npm_config(settings)
             except NotConfigured:
                 self._drop_npm()
                 raise
-            if not has_password:
+            try:
+                handle = await self._ctx.secrets.get_handle(NPM_SECRET)
+            except (SecretUnavailable, SecretNotOwned):
                 self._drop_npm()
-                raise NotConfigured(f"Für den Nginx Proxy Manager fehlt noch das Passwort ({SETTINGS_HINT}).")
-            if self._npm is None or self._npm[0] != config:
+                raise NotConfigured(f"Für den Nginx Proxy Manager fehlt noch das Passwort ({SETTINGS_HINT}).") from None
+            key = (config, handle.id)
+            if self._npm is None or self._npm[0] != key:
                 self._drop_npm()
                 client = NpmClient(
-                    self._ctx.http, base_url=config.url, identity=config.identity, password=self._secret(NPM_SECRET),
-                    insecure_tls=config.insecure_tls,
+                    self._ctx.http, base_url=config.url, identity=config.identity, password=partial(self._password, config, handle),
+                    insecure_tls=config.insecure_tls, login_rate_limit=self._login_limit(config.url),
                 )
-                self._npm = (config, client)
+                self._npm = (key, client)
             return self._npm[1]
 
     async def npm_settings(self) -> NpmConfig | None:

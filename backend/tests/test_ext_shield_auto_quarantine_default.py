@@ -69,7 +69,8 @@ async def shield(mods):
     defender = mods.defender.Defender(ctx)
     moved: list[str] = []
 
-    async def quarantine(finding_id, *, actor):
+    async def quarantine(finding_id, *, actor, automatic):
+        assert automatic
         moved.append(finding_id)
         return True, "verschoben"
 
@@ -167,6 +168,26 @@ async def test_held_note_only_when_quarantine_is_switched_on(shield):
     await shield.defender._record_scan(shield.host, "s1", "quick", result, "", 10, {}, may_quarantine=False)
     findings = await shield.defender.list_findings()
     assert [f["note"] for f in findings] == [None]
+
+
+async def test_unreadable_finding_after_timeout_keeps_both_messages(shield):
+    await _add(shield, shield.mods.models.ScanRecord(
+        id="s1", host_id="h1", host_name="pi", kind="deep", paths=["/tmp"], trigger="manual", status="running",
+        infected=0, started_at=NOW,
+    ))
+    mark = "@@scan-rc-0123456789abcdef="
+    output = "/tmp/datei\ufffd.log: Test.Signature FOUND\n@@scan-timeout-0123456789abcdef\n"
+    result = shield.mods.av.parse_scan_output(output, mark, ["/tmp"], shield.mods.defender.SCAN_TIMEOUTS["deep"])
+    await shield.defender._record_scan(shield.host, "s1", "deep", result, output, 0, {"auto_quarantine": True})
+
+    scan, = await shield.defender.list_scans()
+    note, = shield.notes
+    assert (scan["status"], scan["infected"]) == ("infected", 1)
+    assert not await shield.defender.list_findings()
+    assert shield.moved == []
+    for message in (scan["error"], note.body):
+        assert "nach etwa 4 Stunden abgebrochen" in message
+        assert "nicht eindeutig lesbar" in message
 
 
 def test_schema_default_is_off():

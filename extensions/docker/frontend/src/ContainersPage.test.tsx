@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { cardTable } from "../../../../frontend/src/test/mobileLayout";
 import { navigateTo } from "../../../_shared/frontend/src/testShell";
 import { containerTableLayout } from "../../../../frontend/src/test/mobileLayout";
 
@@ -701,6 +702,35 @@ describe("ContainersPage -- Container-Verwaltung", () => {
     expect(own.queryByRole("button", { name: "ändern" })).toBeNull();
   });
 
+  it("Mobiles Layout: Docker-Speicher bleibt unter 900 px eine Karte", async () => {
+    vi.stubGlobal("fetch", dockerFetch([]));
+    render(<ContainersPage />);
+    await screen.findByText("nginx");
+    fireEvent.click(screen.getByRole("button", { name: "Docker-Speicher" }));
+    const table = await screen.findByTestId("storage-images-h1");
+    expect(table).toHaveClass("block", "min-[900px]:table");
+    const row = table.querySelector("tbody > tr")!;
+    expect(row).toHaveClass("max-[899px]:flex-row", "max-[899px]:flex-wrap", "max-[899px]:gap-x-5");
+    expect(row.firstElementChild).toHaveClass("max-[899px]:w-full");
+    await cardTable(table, ["Größe", "Erstellt", "Genutzt"], "min-[900px]", async (page, width) => {
+      if (width >= 900) return;
+      const rows = await page.evaluate(() => [...document.querySelectorAll<HTMLTableRowElement>("tbody > tr")].map(row => {
+        const style = getComputedStyle(row);
+        return {
+          direction: style.flexDirection,
+          wrap: style.flexWrap,
+          nameWidth: row.cells[0].getBoundingClientRect().width,
+          contentWidth: row.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight),
+        };
+      }));
+      for (const row of rows) {
+        expect(row.direction).toBe("row");
+        expect(row.wrap).toBe("wrap");
+        expect(Math.abs(row.nameWidth - row.contentWidth)).toBeLessThanOrEqual(1);
+      }
+    });
+  }, 30000);
+
   it("Docker-Speicher: Belegung, frei machbar, Aufräumen über das Gate mit Rückfrage", async () => {
     const calls: { url: string; method: string }[] = [];
     vi.stubGlobal("fetch", dockerFetch(calls));
@@ -1079,9 +1109,11 @@ describe("ContainersPage -- Image-Update einspielen", () => {
       }
       if (url.endsWith("/image-update/plan")) return json(server.plan ?? PLAN, server.planStatus ?? 200);
       if (url.endsWith("/image-update") && method === "POST") return json(server.post?.body ?? { action_id: "a1", status: "proposed", risk: "medium", detail: null }, server.post?.status ?? 202);
-      if (url.endsWith("/actions/a1/approve")) server.onApprove?.();
-      if (url.endsWith("/actions/a1/approve")) return json(server.approve ?? { id: "a1", status: "succeeded", result: { success: true, output: "„nginx“ aktualisiert: nginx:1.27\nImage-ID alt 111 → neu 999" } });
-      if (url.endsWith("/actions/a1")) return json(server.action ?? { id: "a1", status: "succeeded", result: { success: true, output: "„nginx“ aktualisiert: nginx:1.27" } });
+      if (url.endsWith("/actions/a1/approve")) {
+        server.onApprove?.();
+        return json(await server.approve ?? { id: "a1", status: "succeeded", result: { success: true, output: "„nginx“ aktualisiert: nginx:1.27\nImage-ID alt 111 → neu 999" } });
+      }
+      if (url.endsWith("/actions/a1")) return json(await server.action ?? { id: "a1", status: "succeeded", result: { success: true, output: "„nginx“ aktualisiert: nginx:1.27" } });
       throw new Error(`Unerwarteter Fetch in diesem Test: ${method} ${url}`);
     });
   }
@@ -1195,10 +1227,13 @@ describe("ContainersPage -- Image-Update einspielen", () => {
     expect(await screen.findByText(/Übersicht nicht abrufbar: .*timeout/)).toBeInTheDocument();
   });
 
-  it("mit Freigabe-Recht: senden mit der plan_id, selbst freigeben, Ergebnis zeigen, danach alles neu laden", async () => {
+  it("mit Freigabe-Recht: senden mit der plan_id, selbst freigeben, Ergebnis zeigen, danach Containerliste neu laden", async () => {
     const calls = await open({ data: { "h1:nginx": UPDATE } });
+    const matrixGets = () => calls.filter((c) => c.method === "GET" && c.url.endsWith("/widgets/matrix")).length;
     fireEvent.click(screen.getByRole("button", { name: "Einspielen" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Jetzt einspielen" }));
+    const confirm = await screen.findByRole("button", { name: "Jetzt einspielen" });
+    const before = matrixGets();
+    fireEvent.click(confirm);
 
     expect(await screen.findByText("Fertig: „nginx“ aktualisiert: nginx:1.27")).toBeInTheDocument();
     const post = calls.find((c) => c.method === "POST" && c.url.endsWith("/image-update"));
@@ -1206,10 +1241,7 @@ describe("ContainersPage -- Image-Update einspielen", () => {
     expect(post?.body).toEqual({ plan_id: "0123456789abcdef" });
     expect(calls.some((c) => c.url.endsWith("/actions/a1/approve") && c.method === "POST")).toBe(true);
     expect(screen.getByText(/Protokoll und Rückweg/)).toBeInTheDocument();
-    // Matrix und Image-Stand werden neu geladen (Container hat ein neues Image).
-    const before = calls.filter((c) => c.url.includes("/widgets/matrix")).length;
-    await waitFor(() => expect(calls.filter((c) => c.url.includes("/widgets/matrix")).length).toBeGreaterThan(before - 1));
-    expect(calls.filter((c) => c.url.endsWith("/ext/docker/image-updates")).length).toBeGreaterThan(1);
+    await waitFor(() => expect(matrixGets()).toBeGreaterThan(before));
   });
 
   it("nach dem Freigeben wird der Stand gleich neu geladen: 'Update läuft' steht da, der Knopf in der Zeile ist weg", async () => {
@@ -1233,27 +1265,57 @@ describe("ContainersPage -- Image-Update einspielen", () => {
   });
 
   it("schon nach dem Anlegen des Vorschlags (vor der Freigabe) wird der Stand neu geladen", async () => {
-    const calls = await open({ data: { "h1:nginx": UPDATE } });
-    const imageGets = () => calls.filter((c) => c.url.endsWith("/ext/docker/image-updates") && c.method === "GET").length;
+    let finishApproval!: () => void;
+    const approve = new Promise(resolve => {
+      finishApproval = () => resolve({ id: "a1", status: "succeeded" });
+    });
+    const calls = await open({ data: { "h1:nginx": UPDATE }, approve });
     fireEvent.click(screen.getByRole("button", { name: "Einspielen" }));
-    const before = imageGets();
-    fireEvent.click(await screen.findByRole("button", { name: "Jetzt einspielen" }));
-    await screen.findByText(/Fertig:/);
-    expect(imageGets()).toBeGreaterThan(before);
+    const confirm = await screen.findByRole("button", { name: "Jetzt einspielen" });
+    const before = calls.length;
+
+    vi.useFakeTimers();
+    try {
+      await act(async () => { fireEvent.click(confirm); });
+      expect(calls.slice(before).map(({ method, url }) => `${method} ${url}`)).toEqual([
+        "POST /api/v1/ext/docker/containers/h1/nginx/image-update",
+        "GET /api/v1/ext/docker/image-updates",
+        "POST /api/v1/actions/a1/approve",
+      ]);
+    } finally {
+      vi.useRealTimers();
+      await act(async () => { finishApproval(); });
+    }
   });
 
-  it("dauert die Aktion, wird nachgefragt (alle 3 Sekunden), bis sie fertig ist", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
+  it("fragt nach drei Sekunden nach und lädt nach Abschluss den Image-Stand neu", async () => {
+    let finishAction!: (result: unknown) => void;
+    const action = new Promise(resolve => { finishAction = resolve; });
+    const calls = await open({
+      data: { "h1:nginx": UPDATE }, approve: { id: "a1", status: "executing", result: {} }, action,
+    });
+    const actionGets = () => calls.filter((c) => c.url.endsWith("/actions/a1") && c.method === "GET");
+    const imageGets = () => calls.filter((c) => c.url.endsWith("/ext/docker/image-updates") && c.method === "GET").length;
+    fireEvent.click(screen.getByRole("button", { name: "Einspielen" }));
+    const confirm = await screen.findByRole("button", { name: "Jetzt einspielen" });
+
+    vi.useFakeTimers();
     try {
-      const server: Server = { data: { "h1:nginx": UPDATE }, approve: { id: "a1", status: "executing", result: {} } };
-      const calls = await open(server);
-      fireEvent.click(screen.getByRole("button", { name: "Einspielen" }));
-      fireEvent.click(await screen.findByRole("button", { name: "Jetzt einspielen" }));
-      expect(await screen.findByText(/Läuft …/)).toBeInTheDocument();
-      expect(calls.some((c) => c.url.endsWith("/actions/a1") && c.method === "GET")).toBe(false);
-      await act(async () => { vi.advanceTimersByTime(3100); });
-      expect(await screen.findByText(/Fertig: „nginx“ aktualisiert/)).toBeInTheDocument();
-      expect(calls.filter((c) => c.url.endsWith("/actions/a1") && c.method === "GET")).toHaveLength(1);
+      await act(async () => { fireEvent.click(confirm); });
+      expect(screen.getByText(/Läuft …/)).toBeInTheDocument();
+      expect(actionGets()).toHaveLength(0);
+      await act(() => vi.advanceTimersByTimeAsync(2999));
+      expect(actionGets()).toHaveLength(0);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(actionGets()).toHaveLength(1);
+      expect(screen.queryByText(/Fertig:/)).toBeNull();
+
+      const beforeFinish = imageGets();
+      await act(async () => {
+        finishAction({ id: "a1", status: "succeeded", result: { success: true, output: "„nginx“ aktualisiert: nginx:1.27" } });
+      });
+      expect(screen.getByText(/Fertig: „nginx“ aktualisiert/)).toBeInTheDocument();
+      expect(imageGets()).toBeGreaterThan(beforeFinish);
     } finally {
       vi.useRealTimers();
     }
@@ -1265,11 +1327,14 @@ describe("ContainersPage -- Image-Update einspielen", () => {
     fireEvent.click(screen.getByRole("button", { name: "Einspielen" }));
     expect(await screen.findByText("Ein Admin muss unter „Aktionen“ freigeben.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Jetzt einspielen" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Vorschlagen" }));
+    const before = calls.length;
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Vorschlagen" })); });
 
-    expect(await screen.findByText("Vorgeschlagen – Freigabe durch einen Admin nötig, siehe „Aktionen“.")).toBeInTheDocument();
-    expect(calls.some((c) => c.url.includes("/approve"))).toBe(false);
-    expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/image-update"))).toBe(true);
+    expect(screen.getByText("Vorgeschlagen – Freigabe durch einen Admin nötig, siehe „Aktionen“.")).toBeInTheDocument();
+    expect(calls.slice(before).map(({ method, url }) => `${method} ${url}`)).toEqual([
+      "POST /api/v1/ext/docker/containers/h1/nginx/image-update",
+      "GET /api/v1/ext/docker/image-updates",
+    ]);
   });
 
   it("bei hohem Risiko wird das Freigabe-Recht für 'hoch' geprüft", async () => {

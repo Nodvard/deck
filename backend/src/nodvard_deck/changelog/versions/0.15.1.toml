@@ -1,0 +1,361 @@
+version = "0.15.1"
+date = "2026-12-05"
+
+[[entries]]
+kind = "behoben"
+text = "Bei mehrdeutigen App-Treffern wartet die Befehlspalette nach dem Nachladen auf eine neue Auswahl."
+
+[[entries]]
+kind = "behoben"
+text = "Beim Umschalten mit `pi_switch.sh` gehen vorhandene Namensserver in `deploy/.env` auch bei Zeilen mit `export` oder Leerzeichen nicht mehr verloren. Mehrzeilige Werte bleiben erhalten. Ein einfacher Verweis auf eine Umgebungsvariable behält den gespeicherten Resolver als Rückfall. Auch DNS-Verweise zwischen einer alten Resolver-Zuweisung und einer späteren Überschreibung können bei der Migration erhalten bleiben. Das Skript prüft DNS, Einrichtungscode sowie die Auswahl der Compose-Dateien und -Profile mit und ohne die Startumgebung. Würde sich dabei etwas ändern, bleibt die `.env` erhalten und das Umschalten bricht mit einem Hinweis ab. Wenn du Compose direkt startest, verwende `NODVARD_DECK_DNS_1` bzw. `NODVARD_DECK_DNS_2`. Ein eigener Port unter dem alten Namen gilt vorerst weiter. `NODVARD_DECK_PORT` hat Vorrang."
+
+[[entries]]
+kind = "behoben"
+text = "Die SSH-Dateisuche durchsucht jetzt auch Textdateien mit unbekannter Endung und gibt Dateien ohne Endung oder mit bekannten Textendungen Vorrang."
+bereich = "terminal"
+
+[[entries]]
+kind = "behoben"
+text = "Die SSH-Dateisuche schließt falsche Treffer durch übersprungene Zeichen in beschädigtem Text aus."
+bereich = "terminal"
+
+[[entries]]
+kind = "behoben"
+text = "Image-Updates: Kann eine alte Docker-CLI auf dem Server OCI-Manifeste nicht lesen, nennt Deck den Grund und empfiehlt, die Docker-CLI zu aktualisieren oder ein aktuelles Docker-Buildx-Plugin zu installieren und die Prüfung zu wiederholen."
+
+[[entries]]
+kind = "behoben"
+text = "Der Proxmox-Installationsbefehl wählt die Debian-Vorlage passend zu deinem Rechner und läuft auch in Proxmox-Shells mit eigenem Temp-Ordner durch."
+prs = [1017]
+
+[[entries]]
+kind = "sicherheit"
+text = "Eigene Rollen mit Schreibrecht für Meldungen können Meldungen zu nicht sichtbaren Konten nicht mehr als gelesen markieren, zählen oder löschen."
+bereich = "kern"
+
+[[entries]]
+kind = "sicherheit"
+text = "Fehlertexte und Ausgaben von Läufen sind nur noch mit dem Recht zum Ausführen von Serverbefehlen sichtbar. Bei Dateiübertragungen sind für den Fehlertext zusätzlich die Rechte beider Dateiquellen nötig, auch in der Live-Ansicht."
+
+[[entries]]
+kind = "sicherheit"
+text = "Nach einem Rechteentzug oder dem Widerruf der Anmeldung blendet Deck den Fehlergrund auch bei einem bereits gestarteten Job aus. Auch ältere Meldungen zu fehlgeschlagenen Skripten verweisen für den Grund auf die geschützten Laufdetails."
+
+[[entries]]
+kind = "sicherheit"
+text = "Die Rohausgabe von Virenscans ist nur noch mit dem Recht zum Ausführen von Serverbefehlen sichtbar."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Die Anmeldung an NPMplus funktioniert auch dann, wenn die Sitzung nur als Cookie zurückgegeben wird. Die Anmeldeart NPMplus erfordert HTTPS, bevor Nodvard Deck das Passwort sendet. Würde ein Wechsel der Anmeldeart ein hinterlegtes Passwort über unverschlüsseltes HTTP senden, verlangt Nodvard Deck eine Bestätigung. Ändert sich die Verwaltungsadresse, die Zertifikatsprüfung oder die Anmeldeart, bittet Nodvard Deck beim Hinterlegen oder Entfernen des Passworts aus einem älteren Tab darum, die Seite neu zu laden. Sobald das Formular den neuen Stand anzeigt, verwirft es den Passwortentwurf. Das Formular behält bei einer verspäteten Passwortantwort die neueren Einstellungen."
+bereich = "npm"
+
+[[entries]]
+kind = "behoben"
+text = "Nodvard Deck erneuert kurz gültige NPMplus-Sitzungen nicht mehr vor jedem Abruf und verwirft sie nicht durch Löschcookies für andere Pfade. Die Anmeldung erklärt fehlende Sitzungsdaten und weist auf die nicht unterstützte Zwei-Faktor-Anmeldung hin. Nach zu vielen Anmeldeversuchen wartet Nodvard Deck höchstens 15 Minuten und zeigt die verbleibende Wartezeit auch bei „Verbindung testen“ an. Bei fehlgeschlagenen Anmeldungen, Abrufen und Aktionen zeigt Nodvard Deck eigene Fehlermeldungen."
+bereich = "npm"
+
+[[entries]]
+kind = "behoben"
+text = "Proxmox zeigt die Größen von Datenträgern, Gastlaufwerken und Speicher einheitlich in 1024er-Stufen mit deutschem Komma und ohne unnötige Nachkommastelle."
+
+[[entries]]
+kind = "behoben"
+text = "Proxmox-Aufgaben mit Warnungen erscheinen gelb. Nicht erreichbare Knoten werden rot angezeigt und nicht mehr als gestoppt bezeichnet."
+
+[[entries]]
+kind = "behoben"
+text = "Proxmox zeigt Gastvorlagen und Sperren in der Gästeliste und den Gastdetails an, auch bei ungewöhnlichen Sperrgründen. Beim Einklappen und beim Gastwechsel bleibt der zuletzt erkannte Zustand sichtbar, bis ein neuerer Abgleich ihn aktualisiert. Auch eine erneut erkannte Sperre mit demselben Grund blockiert die Aktionen wieder. Offene Hardwareformulare erkennen neue Sperren und behalten die Eingaben. Erkennt Deck während einer Rückfrage eine Sperre, hält es die Gast- oder Snapshot-Aktion beim Bestätigen zurück. Nach Ende der Sperre sind die Aktionen wieder verfügbar. Auch langsam geladene Gastdetails werden angezeigt und weiter aktualisiert. Deck behält den neueren Sperr- und Vorlagenstatus auch bei verspäteten Antworten, überlappenden Abgleichen und einer zurückgestellten Systemuhr. Angehaltene VMs lassen sich trotz ihrer Sperre wieder starten. LXC-Betriebssysteme erhalten lesbare Namen."
+
+[[entries]]
+kind = "behoben"
+text = "Veraltete Proxmox-Abgleiche überschreiben keinen neueren Erreichbarkeitsstatus und beginnen keine neue Ausfallfrist."
+
+[[entries]]
+kind = "sicherheit"
+text = "Die Navigation der Oberfläche verwendet eine Bibliotheksversion mit aktuellen Sicherheitskorrekturen."
+
+[[entries]]
+kind = "behoben"
+text = "Scan-Abbrüche nennen einen bestätigten SSH-Verbindungsabbruch, einen Deck-Neustart oder ein Zeitlimit. Das gilt auch für geplante Scans beim regulären Herunterfahren. Ohne eindeutigen Hinweis bleibt der Grund unbekannt. Lehnt der Server die SSH-Sitzung oder den Befehl ab oder bricht die Verbindung beim Öffnen der Sitzung ab, meldet Shield einen fehlgeschlagenen Scanstart. Der Abbruchgrund steht in der Scanliste, der Fundnotiz und der Push-Nachricht. Vorhandene Fundhinweise bleiben erhalten. Das gilt auch für den Abbruchhinweis bei mehrdeutigen Wiederfunden, während und nach einer erfolglosen Quarantäne-Nachschau und beim Wiederöffnen ignorierter Funde mit beendeter Nachschau. Die Nachschau startet auch bei einem SSH-Abbruch während des Verschiebens und ersetzt alte Quarantänefehler vollständig. Findet ein vollständig beendeter Scan dieselbe Datei mit eindeutigem Pfad wieder, aktualisiert Shield die Signatur am offenen Fund und entfernt den alten Abbruchhinweis."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Der Echtzeit-Wächter berücksichtigt nach einem Update weiterhin ältere Neustart-Abbrüche. Nach einem abgelehnten SSH-Start oder einem Verbindungsabbruch beim Öffnen der SSH-Sitzung holt er das ausgelassene Suchfenster auch dann nach, wenn zuvor noch kein Lauf ausgeführt wurde."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Updates und Härtungs-Audits erhalten nach einem Deck-Neustart einen passenden Abbruchhinweis."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "In der Proxmox-Gastliste bleibt der Status bis 767 Pixel Bildschirmbreite direkt unter dem Gastnamen."
+
+[[entries]]
+kind = "behoben"
+text = "Shield führt alte Update-Vorschläge weiterhin mit dem bisherigen Aufruf aus. Nur Update-Jobs mit aufgeschobenem Neustart erhalten die zusätzliche Option."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield schließt offene Funde in ausgenommenen Ordnern auf allen Servern und kennzeichnet sie in der Übersicht. Gespeicherte Ausnahmen greifen beim Start und bei laufenden Scans bis zum Start der automatischen Quarantäne. Wenn du eine Ausnahme aufhebst, öffnet Shield die Funde wieder, sofern für dieselbe Datei kein aktiver Fund vorliegt. Shield meldet spätere Treffer auch dann, wenn die Datei im Verlauf noch als ausgenommen steht. Mit „Wieder beachten“ geöffnete Funde bleiben beim Speichern anderer Einstellungen und nach einem Neustart offen."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield beendet das Laden und Speichern fortgesetzter Update-Läufe nach drei fehlgeschlagenen Versuchen. Eine dauerhaft gesperrte Datenbank blockiert die Fortsetzung nicht mehr endlos; offene Ergebnisse bleiben beim nächsten Start abrufbar."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Viele Funde auf einem Server verdrängen die Funde anderer Server nicht mehr aus der gefilterten Liste. Funde lassen sich auch dann lückenlos nachladen, wenn eine andere Sitzung bereits geladene Funde schließt. Schlägt das Nachladen fehl, bleiben die geladenen Funde bedienbar und der Abruf lässt sich wiederholen."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield lädt Fundlisten in Seiten mit höchstens 1000 Einträgen nach. Bestehende Listenaufrufe und die frühere Erweiterungsadresse bleiben kompatibel."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield prüft den installierten Helfer gegen die Prüfsumme des mitgelieferten Hilfsskripts 39. Hilfsskript 31 wird auch zum Abfragen laufender Updates nicht mehr angenommen. Wenn das Serverkonto nur sudo für den Shield-Helfer nutzen darf, führe den Server-Einrichtungsbefehl erneut aus, um den Helfer auf Version 39 zu aktualisieren."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield fasst wechselnde hohe Ports eines erkannten Home-Assistant-Containers pro Protokoll zusammen. Bei der ersten Prüfung merkt sich Shield die bereits im Netz erreichbaren Sockets. Nachweislich unveränderte Sockets bleiben auch bei einem Besitzerwechsel innerhalb des Containers und bei einem Docker-Ausfall bekannt. Weitere öffentliche Ports lösen eine Warnung aus, bis die Portgruppe ausdrücklich bestätigt wurde. Das Bestätigen eines lokalen Hinweises gibt lokale Ports frei. Frühere Hinweise werden erledigt, sobald alle darin genannten Ports freigegeben sind. Die Dialoge erklären den Umfang der Freigabe. Beim Sammelbestätigen zählen die im Dialog angezeigten Ereignisse. Sammelbestätigungen älterer Ansichten lassen Container-Portgruppen offen."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield bindet Portfreigaben an die Docker-Container-ID. Neue Instanzen und alte Freigaben nach Namen brauchen eine Bestätigung. Bei einem Docker-Ausfall laufen die Prüfungen weiter. Die Freigabe erfordert für jeden Socket-Besitzer alle gespeicherten Containergruppen. Bei älteren Zuordnungen ohne eindeutigen Beleg kann Shield erneut warnen, etwa nach einem Besitzerwechsel vor der ersten Prüfung nach dem Update. Alte Einzelport-Freigaben gelten nur lokal, wenn Shield den Port zuerst nur lokal vorfindet. Portbereiche und Gruppen für wechselnde Ports übernehmen diese Freigaben für lokale Bindungen. Wird der Port im Netz erreichbar, warnt Shield. Übernimmt ein eigenständiger Dienst einen Containerport, meldet Shield ihn. Verschwindet ein Socket-Besitzer während der Abfrage, prüft Shield die offenen Sockets erneut. Scheitert die Portprüfung, behält Shield den gespeicherten Stand und zeigt den Fehler in der Sicherheitskachel und im Morgen-Briefing an."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield meldet ClamAV und Lynis erst mit einer gültigen Versionsausgabe als installiert und zeigt den Systemdienst separat an. Reine Warnmeldungen und fehlerhafte Versionsnummern gelten als fehlgeschlagener Installationsnachweis. Unter OpenRC zeigt Shield an, ob der Dienst für automatische Signaturupdates läuft, auch wenn systemctl installiert ist. Fehlen Angaben zum Systemdienst oder schlägt die Dienstabfrage fehl, bleibt der jeweilige Status unbekannt. Installationsmeldungen zeigen feste Diagnosen und lassen Paketmanager-Ausgaben weg. Bei fehlenden Root-Rechten hilft ein Hinweis beim Neueinrichten des Serverzugangs."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Unvollständige oder unlesbare Ergebnisse der Paketprüfung ersetzen nicht mehr den letzten erfolgreichen Stand. Shield zeigt den Server und den betroffenen Prüfschritt an. Das gilt auch, wenn der gültige Rückgabewert der Paketliste fehlt."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "ClamAV-Signaturen lassen sich auch aktualisieren, wenn systemd läuft und ein anderer Dienst ausgefallen ist. Shield meldet ein fehlgeschlagenes Signaturupdate mit einer eigenen Fehlermeldung. Auf Servern mit OpenRC oder ohne unterstützten Systemdienst zeigt Shield, wie du die Signaturen von Hand aktualisierst. Die Vorschau zeigt die Signaturaktion für den Proxmox-Knoten."
+bereich = "shield"
+
+[[entries]]
+kind = "sicherheit"
+text = "Alle Shield-Jobs, einschließlich des Wochenberichts, brauchen beim Start über die Jobliste das Recht zur Shield-Verwaltung. Virenscans, der Echtzeit-Wächter und automatische Updates brauchen zusätzlich das Ausführungsrecht für Server. Von Hand gestartete Update-Jobs nutzen die Freigaberegeln der Update-Zentrale. Auch bei gleichzeitigen Jobstarts beachtet der Zeitplan die Neustartfreigabe. Ein zurückgestellter Neustart bleibt auch bei vorübergehendem Datenbankausfall freigabepflichtig, bis eine nach dem gespeicherten Update-Abschluss begonnene Prüfung keinen Neustartbedarf mehr meldet."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Ein von Hand gestarteter Shield-Update-Job wartet sofort freigegebene Installationen der Reihe nach ab und nimmt den Deck-Server zuletzt dran. Jobstarts, Einzel- und Sammelvorschläge lassen pro Server höchstens eine offene Update-Aktion zu und erkennen auch ältere Vorschläge. Jobliste und Update-Zentrale teilen sich das Wiederholungslimit für denselben Paketplan. Solange ein ausgelöster Neustart aussteht, startet Shield auf dem Server keine Paketinstallation."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Die Shield-Update-Zentrale zeigt ausstehende Neustarts auch für Server an, deren Paketstand noch nie geprüft wurde. Erst eine bestätigte Neustart-Anforderung und ein darauf folgender Boot heben die Sperre vor Ablauf auf. Scheitert bereits der SSH-Verbindungsaufbau, gibt Shield Updates wieder frei. Bei einem vorübergehenden Datenbankfehler speichert Shield die Antwort auf den Neustartbefehl erneut und holt die Prüfung nach einem bestätigten Neustart automatisch nach. Beim Start nimmt Shield nur offene Update-Läufe der vorigen Instanz wieder auf und erhält bereits gespeicherte Ergebnisse."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Die Shield-Migration für fehlgeschlagene Scanstarts folgt der Migration für wieder geöffnete Funde unter Ordnerausschlüssen."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Der Shield-Helfer erkennt fehlende Originaldateien unabhängig von der Serversprache. Version 38 ist mit ihrer Prüfsumme hinterlegt."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Die Shield-Dokumentation nennt für das Lesen der Paketliste wieder die Mindestversion 24 des Hilfsskripts. Die Quarantäne-Tests prüfen den Erhalt gleichzeitig gespeicherter Ausnahmen und Scan-Hinweise."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Gegen Fehlalarme durch mitgelieferte Pentest-Werkzeuge kann Shield deren vorgegebene Ordner einschließlich der Kali-ExploitDB-Dateien nach Rückfrage auf dem betroffenen Server ausnehmen. Shield prüft zuvor Eigentümer und Schreibrechte auch für enthaltene Dateien, prüft eingehängte Laufwerke und überspringt fehlende Ordner. In der Quarantäne-Ansicht lässt sich der Viren-Wächter für diesen Server auf Intervall und anschließend wieder auf Echtzeit stellen. Nach einem Wechsel des SSH-Ziels oder bei einem älteren Wächter ohne gespeichertes SSH-Ziel können Admins dort die Bindung lösen. Dazu bestätigen sie, dass der bisherige Wächter außer Betrieb ist. Deck protokolliert die Bestätigung. Danach lässt sich die Echtzeitprüfung neu einschalten."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield bindet die Ordnerprüfung und Scans mit Werkzeug-Ausnahmen an das geprüfte SSH-Ziel. Nach einem Wechsel von Adresse, Standardzugang oder Server-Schlüssel prüft Shield die Ordner wieder mit. Das gilt auch bei gleichem SSH-Benutzernamen und Port. Erlaubt Deck die automatische Übernahme von SSH-Server-Schlüsseln, sind Werkzeug-Ausnahmen und Echtzeitvorschläge schon beim ersten Kontakt möglich. Nach der Prüfung lädt Shield Serverstatus und Echtzeit-Eignung bei der nächsten Anzeige neu. Gespeicherte Ausnahmen lassen sich weiterhin zurücknehmen, auch über die alte Server-ID. Wird ein Server während der Ordnerprüfung zusammengeführt, bittet Shield um einen neuen Versuch. Ein laufender Scan berücksichtigt vor der automatischen Quarantäne die geprüften Werkzeug-Ausnahmen des Zielservers. Änderungen an diesen Ausnahmen warten auch nach einer Zusammenführung, bis der Scan samt automatischer Quarantäne beendet ist."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield meldet protokollierte Echtzeit-Funde und verschiebt bestätigte Funde aus überwachten Ordnern auf Wunsch in Quarantäne. Eine Ausnahme für / verhindert das Verschieben. Einschaltvorschläge gelten für den geprüften Server und Zugang. Ältere Vorschläge und Vorschläge nach einem Wechsel müssen neu erstellt werden. Ausschalten geht mit einem neuen Zugang, solange Adresse, Port und Server-Schlüssel gleich bleiben. Bei geänderten Zugängen prüft Shield mit aktiven Werkzeug-Ausnahmen im Intervall und bittet um erneute Einrichtung. Beim Zusammenführen zählt die neuere Umschaltung nur bei nachweislich gleichem SSH-Ziel. Deck wartet mit der Zusammenführung, wenn der geprüfte Standardzugang eines laufenden Wächters fehlt oder wechseln würde. Werkzeug-Ausnahmen lassen sich auch nach gescheiterter Quarantäne und Nachschau zurücknehmen. Erneut angelegte Dateien werden auch bei mehreren Signaturen und vorhandener Quarantäne wieder gemeldet und auf Wunsch verschoben."
+bereich = "shield"
+
+[[entries]]
+kind = "sicherheit"
+text = "Für eine Containerfreigabe verlangt Shield einen Nachweis, dass der beobachtete Socket zum Container gehört. Wenn die einfache Portabfrage keine Inode-Nummer liefert, verwendet Shield die Socket-Tabelle des Systems als Beleg, auch bei Adressen mit Netzwerkschnittstelle. Shield liest Besitzerangaben nur aus dem dafür vorgesehenen Feld. Hohe UDP-Ports mit unlesbaren Besitzerangaben können weiterhin zusammengefasst werden. Der Datei-Wächter unterscheidet Dateinamen anhand ihrer Originalbytes, auch wenn sie Zeilenumbrüche oder ungültiges UTF-8 enthalten. Ältere Datei-Ereignisse mit mehrdeutigem Namen bleiben beim Bestätigen offen. Shield begrenzt die Datenmenge bei der Auswertung einer Portprüfung."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Die Pfeiltasten verschieben den Fokus auch dann zum nächsten Treffer, wenn du zuvor mit Tab in die Trefferliste gewechselt bist. Enter öffnet den fokussierten Treffer auch nach dem Nachladen der Suchergebnisse."
+
+[[entries]]
+kind = "behoben"
+text = "Nach einer fehlgeschlagenen Quarantäne behält Shield gleichzeitig gespeicherte Ordner-Ausnahmen und Scan-Hinweise bei."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Manuell gestartete Virenscans nennen beim Abbruch durch einen belegten Deck-Neustart den Neustart als Grund. Der Hinweis, dass der Scan auf dem Server noch laufen kann, bleibt erhalten."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Antwortet ein Server bei der Deck-Erkennung zu spät, laufen automatische Updates für die übrigen Server weiter. Vor einer Snapshot-Rücksetzung wird weiter geprüft, ob Deck im Gast laufen könnte. Ein Zeitlimit während der Paketprüfung bleibt als Fehler sichtbar."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield richtet automatische Signaturupdates auch auf frischen Debian-Systemen ein, wenn der einmalige Updatedienst noch nie geladen wurde. Der laufende Freshclam-Dienst und aktive Signatur-Timer werden als automatische Updates erkannt."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield zeigt SSH-Verbindungsfehler wieder unverändert an und berücksichtigt fehlgeschlagene Scanstarts weiterhin beim Nachholen des Minuten-Wächters. Helferaufrufe prüfen auch bei laufenden Update-Abfragen die Prüfsumme des mitgelieferten Skripts."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Lange Tiefenscans brachen nach 4 Stunden ab. Das Zeitlimit lässt sich jetzt in den Shield-Einstellungen von 1 bis 168 Stunden einstellen, der Standard bleibt bei 4 Stunden. Deck weist darauf hin, wenn der Scan nach einer SSH-Zeitüberschreitung auf dem Server weiterlaufen kann."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield liest Funde des Echtzeit-Wächters auch während eines Tiefenscans ein. Wurde eine Datei während des Scans in Quarantäne verschoben und fehlt sie am ursprünglichen Ort, bleibt es bei einem Alarm. Mit dem aktualisierten Hilfsskript gilt das auch in geschützten Ordnern. Fehlgeschlagene Wiederherstellungen verdecken keine neuen Funde. Im Minuten-Takt warnt Shield auch nach gescheitertem SSH-Verbindungsaufbau, wenn die Scanpause das Nachholfenster überschreitet."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield zeigt Warnungen zu unsicheren Fundpfaden auch dann an, wenn am Fund bereits eine Quarantäne-Notiz steht."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Die CVE-Prüfung für Ubuntu verarbeitet auch größere Sicherheitsarchive und begrenzt den Speicherbedarf einzelner Einträge. Bei einem Abbruch nennt Shield den Grund und was du tun kannst."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Fehlen Daten für eine Ubuntu-Version oder überschreiten sie deren Speichergrenze, bleibt das Sicherheitsarchiv für andere Server verfügbar. Das gilt auch, wenn das Entpacken zu lange dauert."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Ist das Ubuntu-Sicherheitsarchiv beschädigt oder enthält es ungültige Versionsangaben zu einem installierten Paket, lädt Shield es bei der nächsten Prüfung neu. Bei ungültigen Versionsangaben zu anderen Paketen läuft die Prüfung weiter. Fehlt das Archiv beim Öffnen für eine parallele Prüfung, lädt Shield es für diese Prüfung erneut."
+bereich = "shield"
+
+[[entries]]
+kind = "sicherheit"
+text = "Shield lässt Funde mit unsicherem Dateipfad auch in ausgenommenen Ordnern offen, ebenso beim Start und nach geänderten Einstellungen."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield ordnet bestätigte Paket-Updates und Abbrüche auch nach einem Deck-Neustart der Freigabeaktion zu. Bei unklarer SSH-Antwort fragt Shield weiter nach. Ein verzögerter Start erhält eine Schonfrist. Bei zwei eindeutigen Meldungen übernimmt Shield den Abbruchgrund auch ohne Protokolldatei. Nach Fristablauf folgt bei weiterhin unbekanntem Ausgang ein letzter Abgleich beim nächsten Start. Bis laufende Abgleiche geklärt sind, warten weitere Updates. Eine blockierte Paketnachprüfung wird später nachgeholt und beim Deaktivieren von Shield abgebrochen. Automatische Neustarts brauchen einen frischen Paketstand und warten bei einem laufenden oder fehlgeschlagenen jüngeren Paketlauf. Shield merkt sich einen ausgelösten Neustart auch ohne gespeicherten Paketstand und vermeidet einen zweiten Neustartbefehl bei einer parallelen Prüfung."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Nach einer verlorenen oder unvollständigen Freigabeantwort gleicht die Aktionsseite den Status ab. Sie übernimmt nachträglich bestätigte Starts in die Sammelfreigabe und zeigt den Stundenhinweis rechtzeitig. Beim Freigabeabgleich erkennt die Aktionsseite abgelaufene Vorschläge sofort. Bei kurzen Verbindungsausfällen wiederholt die Seite den Abruf, auch nach Ergebniskorrekturen. Ein bereits laufender Detailabruf behält seine eigene Frist. Die Live-Verbindung meldet zuerst die Ausführung und dann ihre Korrektur. Deck speichert Ergebniskorrekturen unabhängig von der Geschwindigkeit der Live-Verbindung. Die Sammelfreigabe läuft bei regulären Token-Erneuerungen weiter und endet bei einer Neuanmeldung. Beim Nachladen bleibt der zuletzt gewählte Statusfilter aktiv und laufende Listenabrufe können abschließen."
+
+[[entries]]
+kind = "sicherheit"
+text = "Nach einem Kontowechsel lädt die Aktionsseite ihre Daten mit den aktuellen Rechten. Ablehnen und Verwerfen bleiben an die ursprüngliche Anmeldung gebunden, auch beim Sammelverwerfen und bei einer wiederholten Anfrage."
+
+[[entries]]
+kind = "behoben"
+text = "Shield setzt gespeicherte Update-Läufe auch dann fort, wenn sie erst nach dem Einrichten der Update-Zentrale vorliegen. Während eines erneuten Datenbankabgleichs gestartete Läufe bleiben bei ihren eigenen Aufgaben. Der direkte automatische Update-Lauf funktioniert wieder; manuelle Jobstarts nutzen weiterhin die Rechteprüfung und die Freigaberegeln der Update-Zentrale."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield ordnet bestätigte Paket-Updates und Abbrüche auch nach einem Deck-Neustart ihren Freigabeaktionen zu. Läuft die Paketnachprüfung ins Zeitlimit, übernimmt Shield das bekannte Ergebnis sofort in die Freigabeaktion. Ein bestätigter Abbruch wird auch ohne Protokolldatei erkannt. Bei abgeschnittenen SSH-Statuszeilen fragt Shield weiter nach. Fehlt die SSH-Startantwort und bleibt der Server unerreichbar, fragt Shield ebenfalls weiter nach. Bei wiederaufgenommenen Läufen und in der Nachfrist wartet Shield auf zwei aufeinanderfolgende Meldungen, dass der Lauf fehlt oder abgebrochen wurde, und übernimmt den Grund in die Freigabeaktion. Weitere Updates warten, bis alle Läufe auf dem Server geklärt sind."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Nach Fristablauf fragt Shield beim nächsten Start freigegebene Läufe mit unbekanntem Ergebnis ein letztes Mal ab und bestätigt einen fehlenden oder abgebrochenen Lauf mit einer zweiten Abfrage. Gleichzeitige Update-Vorschläge teilen sich bei Bedarf die Paketprüfung. Wartet die Automatik vor dem Einspielen zu lange auf eine Prüfung, meldet sie das und fährt mit dem nächsten Server fort. Nach erfolgreichem Einspielen wiederholt Shield eine blockierte Nachprüfung einmal. Ein automatischer Neustart braucht einen frischen Paketstand. Fehlt er, meldet Shield den ausgelassenen Neustart. Bei einer Datenbanksperre bleiben Ergebnisse erhalten, bis ein Aktionsergebnis vorliegt."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Nach einer verlorenen Freigabeantwort gleicht die Aktionsseite den Status auch nach einem Verbindungsausfall oder einer verspäteten Ausführung ab. Ist eine Antwort nach 30 Sekunden noch unvollständig, gleicht die Seite den Status ab. Bei einer Sammelfreigabe werden die übrigen Freigaben zuvor fortgesetzt, solange dieselbe Anmeldung gilt. Eine neue Anmeldung im selben Konto beendet die laufende Sammelfreigabe. Der Stundenhinweis erscheint rechtzeitig. Scheitert der Statusabgleich vorübergehend, fragt die Seite für kurze Zeit erneut nach. Das gilt auch, wenn die Freigabeantwort angekommen ist und das Ergebnis später korrigiert wird. Die Sammelfreigabe zählt nachträglich bestätigte Starts mit und meldet Vorschläge mit verstrichener Frist beim Statusabgleich als nicht mehr offen."
+
+[[entries]]
+kind = "behoben"
+text = "Shield prüft vor jedem automatischen Neustart den jüngsten Paketlauf erneut. Ein fehlgeschlagener oder laufender Paketlauf hält auch einen bereits aufgeschobenen Neustart an."
+bereich = "shield"
+
+[[entries]]
+kind = "sicherheit"
+text = "Fehler beim Speichern oder Zuordnen fortgesetzter Shield-Updates werden mit einer Fehlerkennung protokolliert. Vertrauliche Serverausgaben bleiben aus dem Container-Protokoll heraus."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Beim Wechsel des Statusfilters oder des Aktionslinks zeigt die Aktionsseite die Daten der zuletzt gewählten Ansicht."
+
+[[entries]]
+kind = "behoben"
+text = "Die Update-Suche meldet Zeitüberschreitungen bei der Erkennung des Deck-Servers als Fehler und verwendet feste Meldungen für Verbindungsfehler. Gespeicherte Fehler übersprungener Server lassen den Tagesauftrag nicht mehr fehlschlagen und sind im Bericht als gespeicherte Stände erkennbar."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Die Zeitgrenze der Update-Suche umfasst auch die zusätzliche Prüfung des Deck-Servers. Antwortet ein Server bei der Paket- oder Deck-Abfrage nicht, endet die Suche mit einem sichtbaren Zeitüberschreitungsgrund. Bleibt schon der SSH-Verbindungsaufbau hängen, kann die Suche weiterhin länger dauern. Fehlgeschlagene Prüfungen erscheinen auch im Auftragsstatus als Fehler."
+bereich = "shield"
+
+[[entries]]
+kind = "sicherheit"
+text = "Rät jemand das Passwort eines Kontos aus wenigen Netzen, bleiben Plätze für andere Netze frei. Passwortgrenzen und Reserve gelten je Benutzername. Aktuelle und wiederholte Fehlversuche zählen auch bei vielen einzelnen Fehlversuchen anderer Namen. Fällt der ältere von zwei Fehlversuchen aus dem Tagesfenster, kann der jüngere weiterzählen. Ist der Speicher für einzelne Fehlversuche voll, fällt der älteste zuerst heraus. Nach einem einzelnen Fehlversuch kann das eigene Netz die Reserve nach fünf Minuten wieder nutzen. Ein erfolgreicher Zwei-Faktor-Login setzt die Historie des Netzes der Passworteingabe zurück. Die Wartezeit berücksichtigt, wann die Reserve wieder nutzbar ist. Eine ausgelastete Passwortprüfung lässt die Netz-Historie unverändert. Laufende Prüfungen schützen gültige Netz-Historie für die Wartezeit. Nach 30 Fehlversuchen in fünf Minuten sind alle fremden Netze für diesen Namen vorübergehend gesperrt. Das Protokoll meldet beide Passwortgrenzen beim Erreichen."
+
+[[entries]]
+kind = "sicherheit"
+text = "Die Tageshistorie teilt freie Plätze über alle Benutzernamen. Gültige Einträge für wiederholt auffällige Netze bleiben auch bei vollem Speicher bis zum Ablauf wirksam. Die Namensbremse entfernt zuerst abgelaufene Einträge und erhält so die Wartezeit bei weiteren Fehlversuchen."
+
+[[entries]]
+kind = "behoben"
+text = "Nach einem Abbruch lassen sich die Datenbankänderungen für Shield unter SQLite fortsetzen, auch ohne Rücksetzen auf eine Vorabkopie."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Nach einem Abbruch lässt sich die Datenbankänderung für die Quellrechte von Laufausgaben unter SQLite fortsetzen, auch ohne Rücksetzen auf eine Vorabkopie."
+
+[[entries]]
+kind = "behoben"
+text = "Shield erkennt ClamAV, Updates und Lynis auch bei unsichtbaren Terminal-Steuersequenzen in der Server-Ausgabe, etwa in neueren Ubuntu- und Debian-Containern. Shield ordnet Sicherheitsupdates auch bei farbigen APT-Paketlisten und Probeläufen richtig ein und zeigt beim Neuladen Warnungen zu unerreichbaren Paketquellen an. Shield erkennt laufende und abgeschlossene Vorgänge auch bei OSC-Steuerzeichen, die SSH als einzelne Bytes liefert. Der Status von Updates und Audits stammt aus der regulären Ausgabe. Fertige Lynis-Berichte bleiben bei aufeinanderfolgenden Terminal-Steuersequenzen und bei Steuerzeichen in der separaten Fehlerausgabe erhalten. Shield meldet, wenn ein Audit am Zeitlimit beendet wurde. Bricht ein Virenscan am Zeitlimit ab und meldet ClamAV einen Fund mit unlesbarem Dateinamen, nennt Shield beide Hinweise im Scan, in der Benachrichtigung und bei den angezeigten Funden."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Nach einer unvollständigen Paketprüfung, bei einem doppelten Listenabschnitt oder bei mehreren vollständigen Prüfergebnissen zeigt Shield eine Fehlermeldung und behält den letzten bekannten Update-Stand. Das gilt auch, wenn Shield die Ausgabe bei der Paketprüfung auf dem Server nicht vollständig aufbereiten kann. Shield überspringt Statusmarkierungen in Paketmeldungen, Endmarken im SSH-Vorspann und unvollständige Blöcke nach dem Prüfergebnis. Neustarthinweise und Warnungen zu Paketquellen bleiben sichtbar. Shield erkennt installierbare Sicherheitsupdates auch bei Terminaltiteln mit Wagenrücklauf, DCS-Steuersequenzen in der Paketliste und beim Zurücksetzen des Zeichensatzes im Probelauf. Das gilt auch für DCS-Steuersequenzen mit Unicode-Zeilen- und Absatztrennern und für einzelne C1-Steuerbytes. Beim Neuladen bleiben Warnungen zu unerreichbaren Paketquellen auch bei eingebetteten Terminal-Steuersequenzen mit und ohne Root-Hilfsskript sichtbar."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Das Terminal sortiert Servernamen natürlich und zeigt VMs und LXC derselben Proxmox-Verbindung und desselben Knotens gemeinsam nach Gastnummer."
+bereich = "terminal"
+
+[[entries]]
+kind = "behoben"
+text = "In der Befehlspalette stehen Treffer mit genau passendem Namen in allen Kategorien vor den Teiltreffern. Leerzeichen am Anfang oder Ende des Namens werden dabei ignoriert. Ähnliche Servertreffer behalten ihre gewohnte Reihenfolge."
+
+[[entries]]
+kind = "behoben"
+text = "In der Befehlspalette bleibt der ausgewählte Treffer beim Nachladen markiert, solange er sichtbar und eindeutig zuzuordnen ist. Das gilt auch bei Server-Umbenennungen, Adressänderungen und später hinzukommenden doppelten App-Kennungen. Kann die Palette eine App nicht eindeutig zuordnen, wartet sie auf eine neue Auswahl."

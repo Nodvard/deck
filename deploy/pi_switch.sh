@@ -43,8 +43,8 @@ PROJECT="${PROJECT:-deploy}"
 VOLUME="${VOLUME:-deploy_lattice_data}"
 # So hieß der Container vor Version 0.6. Den Umstieg von dort liefert nur noch Version 0.11 aus.
 PRE_RENAME_CONTAINER="deploy-lattice-1"
-# Compose liest seine Variablen aus der .env neben der Compose-Datei; dort gelten die alten Namen LATTICE_* nur noch
-# in dieser Version.
+# Compose liest seine Variablen aus der .env neben der Compose-Datei. Die alten Namen LATTICE_* liest es nicht mehr,
+# deshalb benennt `switch` sie dort vorher um.
 DEPLOY_ENV_FILE="${DEPLOY_ENV_FILE:-.env}"
 
 say() { printf '%s\n' "$*"; }
@@ -54,6 +54,48 @@ die_unchanged() { printf 'FAIL: %s\n' "$*" >&2; exit 3; }
 # Projektname immer mitgeben: COMPOSE_PROJECT_NAME in der Umgebung oder in .env würde sonst
 # ein anderes Projekt (und damit ein anderes, leeres Volume) wählen.
 compose() { docker compose -p "$PROJECT" "$@"; }
+
+# Die Migration prüft die gespeicherten Werte und die Auswertung in der Startumgebung.
+dotenv_config() {
+  local scope="$1" env_file="$2"
+  shift 2
+  local -a docker_cmd=(docker)
+  if [ "$scope" = stored ]; then
+    docker_cmd=(env -i PATH="$PATH" HOME="${HOME:-}" DOCKER_CONFIG="${DOCKER_CONFIG:-}" docker)
+  fi
+  "${docker_cmd[@]}" compose -p "$PROJECT" --env-file "$env_file" -f - config "$@" 2>/dev/null
+}
+
+dotenv_values() {
+  local scope="$1" env_file="$2" names="$3" key fallback
+  {
+    cat <<'YAML'
+services:
+  dotenv:
+    image: scratch
+    labels:
+YAML
+    # Nach der Umbenennung liest die Compose-Datei nur die neuen Namen.
+    for key in DNS_1 DNS_2 SETUP_CODE; do
+      fallback=
+      if [ "$names" = legacy ]; then fallback='${LATTICE_'"$key"':-}'; fi
+      printf '      %s: "${NODVARD_DECK_%s:-%s}"\n' "$key" "$key" "$fallback"
+    done
+    # -f - übergeht die Dateiauswahl. Ihre ausgewerteten Werte trotzdem mitvergleichen.
+    for key in COMPOSE_FILE COMPOSE_PATH_SEPARATOR COMPOSE_PROFILES; do
+      printf '      %s: "${%s:-}"\n' "$key" "$key"
+    done
+  } | dotenv_config "$scope" "$env_file" --format json
+}
+
+same_dotenv_values() {
+  local before="$1" after="$2" scope old_values new_values
+  for scope in stored start; do
+    old_values="$(dotenv_values "$scope" "$before" legacy)" &&
+      new_values="$(dotenv_values "$scope" "$after" current)" &&
+      [ "$old_values" = "$new_values" ] || return 1
+  done
+}
 
 has_image() { docker image inspect "$1" >/dev/null 2>&1; }
 has_container() { docker container inspect "$1" >/dev/null 2>&1; }
@@ -123,37 +165,144 @@ refuse_pre_rename() {
   die_unchanged "Der alte Container $PRE_RENAME_CONTAINER liegt noch gestoppt auf dem Rechner. Entfernen mit 'docker rm $PRE_RENAME_CONTAINER', dann erneut ausliefern. Nichts veraendert."
 }
 
-# Alte Namen in der .env auf die neuen umbenennen, die Datei vorher als Kopie behalten. Hat der neue Name schon einen
-# Wert, fällt die alte Zeile weg; ein leerer neuer weicht dem alten Wert, wie bei `${NEU:-${ALT:-}}` in Compose.
+# Mehrzeilige Werte bleiben beim Übernehmen oder Entfernen einer Zuweisung zusammen.
+write_renamed_env() {
+  local path="$1" prefix="$2" legacy="$3" current="$4" filled="$5" keep_order="$6"
+  awk -v prefix="$prefix" -v legacy="$legacy" -v current="$current" -v filled="$filled" -v keep_order="$keep_order" -v q="'" '
+    BEGIN {
+      count = split(filled, profiles, "\n")
+      for (i = 1; i <= count; i++)
+        if (sub(/^dotenv-/, "", profiles[i])) nonempty[profiles[i]] = 1
+    }
+    function key(line) {
+      sub(prefix, "", line)
+      sub(/[[:blank:]]*[=:].*$/, "", line)
+      return line
+    }
+    function value(line) {
+      sub(/^[^=:]*[=:][[:blank:]]*/, "", line)
+      sub(/[[:blank:]]+#.*$/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      if (line ~ /^".*"$/) return substr(line, 2, length(line) - 2)
+      return line
+    }
+    function closes(line, start, i) {
+      for (i = start; i <= length(line); i++)
+        if (substr(line, i, 1) == quote && (i == 1 || substr(line, i - 1, 1) != "\\")) return 1
+      return 0
+    }
+    FNR == 1 {
+      quote = ""
+      if (NR != FNR) {
+        for (name in override) {
+          if (!(name in keep) && (name in fallback) && current_count[name] == 1 && old_count[name] == 1) {
+            # Der gespeicherte Altwert bleibt als Rückfall der bisherigen Überschreibung.
+            insert_default[name] = fallback[name]
+            keep[name] = 1
+          }
+        }
+      }
+    }
+    quote != "" {
+      if (closes($0, 1)) quote = ""
+      if (NR != FNR && !skip) print
+      next
+    }
+    $0 !~ /^[[:space:]]*#/ && match($0, /[=:][[:blank:]]*/) {
+      start = RSTART + RLENGTH
+      quote = substr($0, start, 1)
+      if ((quote != q && quote != "\"") || closes($0, start + 1)) quote = ""
+    }
+    NR == FNR {
+      if ($0 ~ current) {
+        name = key($0)
+        if (name in nonempty) keep[name] = 1
+        current_count[name]++
+        v = value($0)
+        if (quote == "" && v ~ /^(\$\{[A-Za-z_][A-Za-z0-9_]*(:?-)?\}|\$[A-Za-z_][A-Za-z0-9_]*)$/) {
+          gsub(/[^A-Za-z0-9_]/, "", v)
+          override[name] = v
+        }
+      }
+      if ($0 ~ legacy) {
+        name = "NODVARD_DECK_" substr(key($0), 9)
+        old_count[name]++
+        v = value($0)
+        if (substr(v, 1, 1) == q && substr(v, length(v), 1) == q) v = substr(v, 2, length(v) - 2)
+        if (quote == "" && v ~ /^[A-Za-z0-9._:\/-]+$/) fallback[name] = v
+      }
+      next
+    }
+    {
+      skip = 0
+      if ($0 ~ legacy) {
+        changed = 1
+        sub(/LATTICE_/, "NODVARD_DECK_")
+        name = key($0)
+        # Zwischen den Zuweisungen können Verweise noch den früheren Wert brauchen.
+        skip = (name in keep) && (!keep_order || (name in seen_current))
+      } else if ($0 ~ current && (key($0) in old_count)) {
+        name = key($0)
+        seen_current[name] = 1
+        skip = !(name in keep)
+        if (name in insert_default) {
+          sub(/\$\{[A-Za-z_][A-Za-z0-9_]*(:?-)?\}|\$[A-Za-z_][A-Za-z0-9_]*/,
+            "${" override[name] ":-" insert_default[name] "}")
+        }
+      }
+      if (!skip) print
+    }
+    END { if (!changed) exit 4 }
+  ' "$path" "$path"
+}
+
+# Alte Namen in der .env auf die neuen umbenennen, die Datei vorher als Kopie behalten.
 rename_old_env() {
   [ -f "$DEPLOY_ENV_FILE" ] || return 0
-  if grep -q '^LATTICE_[A-Za-z0-9_]*=' "$DEPLOY_ENV_FILE"; then
-    local copy="$DEPLOY_ENV_FILE.vor-umbenennung" next="$DEPLOY_ENV_FILE.neu"
-    cp -p "$DEPLOY_ENV_FILE" "$copy" || die_unchanged "Kopie von $DEPLOY_ENV_FILE ging nicht. Nichts veraendert."
-    # umask 077: Die Zwischendatei enthält dieselben Werte wie die .env und soll nicht kurz für alle lesbar sein.
-    if ! (umask 077 && awk -v q="'" '
-          function key(line) { sub(/=.*/, "", line); return line }
-          function filled(line,  v) {
-            v = substr(line, index(line, "=") + 1); sub(/^[ \t]+/, "", v); sub(/[ \t\r]+$/, "", v)
-            return v != "" && v != "\"\"" && v != q q
-          }
-          NR == FNR {
-            if ($0 ~ /^NODVARD_DECK_[A-Za-z0-9_]*=/ && filled($0)) set[key($0)] = 1
-            if ($0 ~ /^LATTICE_[A-Za-z0-9_]*=/) old["NODVARD_DECK_" substr(key($0), 9)] = 1
-            next
-          }
-          /^NODVARD_DECK_[A-Za-z0-9_]*=/ && !filled($0) && (key($0) in old) && !(key($0) in set) { next }
-          /^LATTICE_[A-Za-z0-9_]*=/ { line = "NODVARD_DECK_" substr($0, 9); if (!(key(line) in set)) print line; next }
-          { print }' "$copy" "$copy" > "$next") || ! cat "$next" > "$DEPLOY_ENV_FILE"; then
-      rm -f "$next"
-      die_unchanged "$DEPLOY_ENV_FILE liess sich nicht umbenennen (vorher: $copy). Nichts veraendert."
+  local prefix='^[[:blank:]]*(export[[:blank:]]+)?' assignment='[A-Za-z0-9_]*[[:blank:]]*[=:]'
+  local legacy="${prefix}LATTICE_$assignment" current="${prefix}NODVARD_DECK_$assignment"
+  grep -Eq "$legacy" "$DEPLOY_ENV_FILE" || return 0
+  local copy="$DEPLOY_ENV_FILE.vor-umbenennung" path next filled keep_order rc
+  path="$(readlink -f -- "$DEPLOY_ENV_FILE")" || die_unchanged "$DEPLOY_ENV_FILE ist nicht erreichbar."
+
+  # Compose wertet die .env aus. Die Profile liefern nur die Namen der gefüllten Variablen.
+  filled="$(
+    {
+      printf 'services:\n  dotenv:\n    image: scratch\n    profiles:\n      - dotenv\n'
+      awk -v legacy="$legacy" '$0 ~ legacy {
+        match($0, /LATTICE_[A-Za-z0-9_]*/)
+        name = "NODVARD_DECK_" substr($0, RSTART + 8, RLENGTH - 8)
+        if (!(name in seen)) {
+          seen[name] = 1
+          printf "      - \"dotenv${%s:+-%s}\"\n", name, name
+        }
+      }' "$path"
+    } | dotenv_config stored "$DEPLOY_ENV_FILE" --profiles
+  )" || die_unchanged "$DEPLOY_ENV_FILE liess sich nicht mit Compose auswerten. Nichts veraendert."
+
+  next="$(mktemp -- "$path.neu.XXXXXX")" || die_unchanged "Zwischendatei fuer $DEPLOY_ENV_FILE fehlt. Nichts veraendert."
+  for keep_order in 0 1; do
+    rc=0
+    write_renamed_env "$path" "$prefix" "$legacy" "$current" "$filled" "$keep_order" > "$next" || rc=$?
+    if [ "$rc" != 0 ] || same_dotenv_values "$DEPLOY_ENV_FILE" "$next"; then
+      break
     fi
-    rm -f "$next"
-    say "$DEPLOY_ENV_FILE: alte Namen LATTICE_* auf NODVARD_DECK_* umbenannt (vorher: $copy)."
+    if [ "$keep_order" = 1 ]; then
+      rm -f -- "$next"
+      die_unchanged "DNS-Werte, Einrichtungscode oder Compose-Auswahl in $DEPLOY_ENV_FILE liessen sich nicht unveraendert uebernehmen. Bitte Verweise pruefen und alte Namen manuell ersetzen. Nichts umgeschaltet."
+    fi
+  done
+  if [ "$rc" = 4 ]; then
+    rm -f -- "$next"
+    return 0
   fi
-  if grep -q '^[^#]*LATTICE_' "$DEPLOY_ENV_FILE"; then
-    say "WARNUNG: In $DEPLOY_ENV_FILE stehen noch Zeilen mit LATTICE_, die nicht automatisch umbenannt werden konnten. Bitte von Hand auf NODVARD_DECK_ umstellen, ab Version 1.0 gelten sie nicht mehr."
+  if [ "$rc" != 0 ] || ! compose --env-file "$next" config -q >/dev/null 2>&1 ||
+      ! cp --attributes-only --preserve=mode,ownership -- "$path" "$next" ||
+      ! cp -p -- "$DEPLOY_ENV_FILE" "$copy" || ! mv -fT -- "$next" "$path"; then
+    rm -f -- "$next"
+    die_unchanged "$DEPLOY_ENV_FILE liess sich nicht umbenennen oder mit Compose pruefen. Nichts umgeschaltet."
   fi
+  say "$DEPLOY_ENV_FILE: alte Namen LATTICE_* auf NODVARD_DECK_* umbenannt (vorher: $copy)."
 }
 
 cmd_switch() {

@@ -88,9 +88,11 @@ def test_upgrade_heads_migrates_core_and_inventory_branches_together(tmp_path: P
         assert "ext_nexus_soc_incidents" in tables
         # Virenschutz: zweite Shield-Revision auf demselben Branch.
         assert {"ext_nexus_soc_scans", "ext_nexus_soc_findings", "ext_nexus_soc_audits"} <= tables
+        scan_cols = {r[1] for r in db.execute("PRAGMA table_info(ext_nexus_soc_scans)").fetchall()}
+        assert {"watch_window_min", "start_failed"} <= scan_cols
         assert {"ext_nexus_soc_update_runs", "ext_nexus_soc_baselines", "ext_nexus_soc_events"} <= tables
         cols = {r[1] for r in db.execute("PRAGMA table_info(ext_nexus_soc_update_runs)").fetchall()}
-        assert "remote_id" in cols
+        assert {"remote_id", "action_id", "action_result"} <= cols
         # Vorfaelle des Sammelfensters ueberleben einen Neustart (b8c9d0e1f2a3).
         assert "ext_nexus_soc_incident_queue" in tables
         queue_cols = {r[1] for r in db.execute("PRAGMA table_info(ext_nexus_soc_incident_queue)").fetchall()}
@@ -101,7 +103,7 @@ def test_upgrade_heads_migrates_core_and_inventory_branches_together(tmp_path: P
         heads = {r[0] for r in db.execute("SELECT version_num FROM alembic_version").fetchall()}
         # Vier unabhängige Zweige teilen sich die Tabelle für Migrationsstände.
         assert len(heads) == 4
-        assert {"c7d8e9f0a1b2", "a7b8c9d0e1f4", "e1f2a3b4c5d6"} <= heads
+        assert {"c7d8e9f0a1b2", "a7b8c9d0e1f4", "b4c5d6e7f8a9"} <= heads
     finally:
         db.close()
 

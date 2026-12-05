@@ -26,11 +26,26 @@ def test_sdk_schnappschuss_ist_aktuell():
     assert cl.dump_json(current) == cl.dump_json(saved), "\n\n" + cl.stale_message("SDK", saved, current, "names")
 
 
+def test_ssh_zielbindung_und_terminalsteuerzeichen_sind_im_vertrag():
+    for snapshot in (_saved(), cl.build_sdk_snapshot()):
+        run = snapshot["names"]["nodvard_sdk.context.ExecHandle"]["methoden"]["run"]
+        assert run["expected_ssh_identity"] is False
+        assert run["terminal_controls"] is False
+        assert run["before_send"] is False
+
+
 def test_settings_update_ist_im_vertrag():
     for snapshot in (_saved(), cl.build_sdk_snapshot()):
         assert snapshot["names"]["nodvard_sdk.context.SettingsHandle"]["methoden"]["update"] == {
             "key": True, "transform": True,
         }
+
+
+def test_unterbrochene_aktionen_sind_im_vertrag():
+    for snapshot in (_saved(), cl.build_sdk_snapshot()):
+        methods = snapshot["names"]["nodvard_sdk.context.ActionsHandle"]["methoden"]
+        assert methods["execution_id"] == {}
+        assert methods["finish_interrupted"] == {"action_id": True, "result": True}
 
 
 @pytest.mark.parametrize("name", ["nodvard_sdk.GuestReadError", "nodvard_sdk.types.GuestReadError"])

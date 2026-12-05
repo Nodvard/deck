@@ -644,20 +644,25 @@ def test_taking_back_an_attempt_keeps_the_later_one_from_the_same_network(clock)
     second = login_limit.begin("203.0.113.50", "nico", brake_name=True)
 
     login_limit.release(first)
-    assert login_limit._name_nets[key] == (second.ts, 1)
+    assert login_limit._name_net(key, clock[0]) == (second.ts, 1)
     login_limit.release(second)
-    assert key not in login_limit._name_nets
+    assert login_limit._name_net(key, clock[0]) is None
 
 
 def test_many_names_and_networks_fill_fixed_tables(clock, monkeypatch):
     monkeypatch.setattr(login_limit, "_SWEEP_THRESHOLD", 10**9)
+    monkeypatch.setattr(login_limit, "MAX_TRACKED_PASSWORD_ATTEMPTS", 2 * login_limit.NAME_NETWORKS)
     for i in range(3 * login_limit.NAME_NETWORKS):
         try:
             login_limit.begin(f"2001:db8:{i // 65536:x}:{i % 65536:x}::1", f"name{i}", brake_name=True)
         except login_limit.Locked:
-            pass  # Namen auf einem schon vollen Platz
+            pass
+    assert len(login_limit._pending_by_name) <= login_limit.NAME_SLOTS
+    assert len(login_limit._name_attempts) == login_limit.MAX_TRACKED_PASSWORD_ATTEMPTS
+    for attempt in list(login_limit._name_attempts):
+        login_limit.failed(attempt)
     assert len(login_limit._by_name) <= login_limit.NAME_SLOTS
-    assert len(login_limit._name_nets) <= login_limit.NAME_NETWORKS
+    assert len(login_limit._name_nets) == login_limit.NAME_NETWORKS
 
 
 async def _login_from(ip: str, username="nico", password=PASSWORD):
@@ -739,6 +744,71 @@ async def test_password_limit_releases_mfa_and_busy_hashing(client, clock, monke
     assert (await _login_from("192.168.44.4")).status_code == 202
 
 
+async def _fill_known_password_share(clock):
+    for i in range(1, 6):
+        ip = f"2001:db8:47:{i:x}::1"
+        for tries in range(5):
+            clock[0] += login_limit.name_wait(tries)
+            assert (await _login_from(ip, password="falsch")).status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("failures", "status"), [(1, 200), (2, 429)])
+async def test_password_reserve_after_old_failures(client, clock, failures, status):
+    await _bootstrap(client)
+    ip = "198.51.100.55"
+    for _ in range(failures):
+        assert (await _login_from(ip, password="falsch")).status_code == 401
+    clock[0] += 3600
+    await _fill_known_password_share(clock)
+    assert (await _login_from("2001:db8:47:1::1")).status_code == 429
+    assert (await _login_from(ip)).status_code == status
+
+
+@pytest.mark.asyncio
+async def test_busy_hashing_keeps_password_networks_when_history_is_full(client, clock, monkeypatch):
+    from nodvard_deck.core import security
+
+    monkeypatch.setattr(login_limit, "NAME_NETWORKS", 6)
+    monkeypatch.setattr(login_limit, "_PASSWORD_HISTORY_SHARDS", 1)
+    await _bootstrap(client)
+    ip = "198.51.100.55"
+    for _ in range(2):
+        assert (await _login_from(ip, password="falsch")).status_code == 401
+    clock[0] += 3600
+    await _fill_known_password_share(clock)
+    assert len(login_limit._repeated_password_nets[0]) == login_limit.NAME_NETWORKS
+
+    async def busy(*_, **__):
+        raise security.HashingBusy
+
+    with monkeypatch.context() as m:
+        m.setattr(security, "verify_password_async", busy)
+        assert (await _login_from("198.51.100.56")).status_code == 503
+    assert (await _login_from(ip)).status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_busy_hashing_keeps_the_name_brake_at_capacity(client, clock, monkeypatch):
+    from nodvard_deck.core import security
+
+    monkeypatch.setattr(login_limit, "NAME_NETWORKS", 1)
+    monkeypatch.setattr(login_limit, "NAME_FREE_FAILURES", 1)
+    await _bootstrap(client)
+    ip = "198.51.100.55"
+    assert (await _login_from(ip, password="falsch")).status_code == 401
+
+    async def busy(*_, **__):
+        raise security.HashingBusy
+
+    with monkeypatch.context() as m:
+        m.setattr(security, "verify_password_async", busy)
+        assert (await _login_from("198.51.100.56")).status_code == 503
+    response = await _login_from(ip)
+    assert response.status_code == 429
+    assert response.headers["Retry-After"] == str(login_limit.NAME_FIRST_WAIT_SECONDS)
+
+
 @pytest.mark.asyncio
 async def test_password_limit_blocks_before_database_access(client, test_settings, clock):
     from nodvard_deck.services import auth as auth_service
@@ -776,7 +846,10 @@ async def test_guessing_from_many_networks_brakes_each_of_them(client, db_sessio
     notes = (await db_session.execute(select(Notification))).scalars().all()
     assert [n.title for n in notes] == ["Passwort wird durchprobiert"]
     assert "schalte Zwei-Faktor ein" in notes[0].body
+    assert "Nach 20 Fehlversuchen aus bekannten Netzen in 5 Minuten" in notes[0].body
+    assert "Für Netze ohne kürzliche oder wiederholte Fehlversuche bleiben Plätze frei" in notes[0].body
     assert "Nach 30 falschen Passwörtern in 5 Minuten" in notes[0].body
+    assert "alle fremden Netze" in notes[0].body
     assert "auch mit dem richtigen Passwort" in notes[0].body
 
     clock[0] += login_limit.NAME_FIRST_WAIT_SECONDS
@@ -822,17 +895,31 @@ async def test_local_networks_are_never_braked(client, db_session, clock):
 
 
 @pytest.mark.asyncio
-async def test_a_login_with_the_second_factor_clears_its_network(client, totp_clock):
+@pytest.mark.parametrize("changed_network", [False, True])
+async def test_a_login_with_the_second_factor_clears_its_network(client, totp_clock, clock, monkeypatch, changed_network):
     secret = await _enable_totp(client, totp_clock[0])
     ip = "203.0.113.30"
+    mfa_ip = "203.0.113.31" if changed_network else ip
     key = (login_limit._name_slot("nico"), login_limit.ip_bucket(ip))
     for _ in range(3):
         assert (await _login_from(ip, password="falsch")).status_code == 401
+    if changed_network:
+        for _ in range(2):
+            assert (await _login_from(mfa_ip, password="falsch")).status_code == 401
+    clock[0] += login_limit.WINDOW_SECONDS
 
     async with _other_ip_client(ip) as other:
         mfa_token = await _mfa_token(other)
-        assert login_limit._name_nets[key][1] == 3
+    assert login_limit._name_nets[key][1] == 3
+    async with _other_ip_client(mfa_ip) as other:
         assert (await _mfa(other, mfa_token, pyotp.TOTP(secret).at(totp_clock[0]))).status_code == 200
+
+    monkeypatch.setattr(login_limit, "MAX_PASSWORD_FAILURES_KNOWN_NETS", 1)
+    for _ in range(2):
+        assert (await _login_from("198.51.100.55", password="falsch")).status_code == 401
+    assert (await _login_from(ip)).status_code == 202
+    if changed_network:
+        assert (await _login_from(mfa_ip)).status_code == 429
     assert key not in login_limit._name_nets
 
 

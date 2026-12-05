@@ -153,7 +153,8 @@ describe("Ergebnis einer Aktion", () => {
       const url = typeof input === "string" ? input : input.toString();
       const method = init?.method ?? "GET";
       calls.push({ url, method });
-      const route = Object.keys(routes).find((suffix) => url.endsWith(suffix));
+      const route = Object.keys(routes).find((suffix) => url.endsWith(suffix))
+        ?? Object.keys(routes).find((suffix) => url.split("?")[0].endsWith(suffix));
       if (route) return routes[route]();
       if (url.includes("/defender/overview")) return json(NO_CLAM);
       return base(input, init);
@@ -265,7 +266,7 @@ describe("Ergebnis einer Aktion", () => {
     openTab("quarantine");
     const approve = deferred<Response>();
     const calls = stubRoutes({
-      "/defender/findings": () => json(FINDINGS),
+      "/defender/findings/page": () => json({ items: FINDINGS, total: FINDINGS.length, next_cursor: null }),
       "/findings/f2/restore": () => json({ action_id: "a11", status: "proposed" }),
       "/actions/a11/approve": () => approve.promise,
     });
@@ -292,7 +293,7 @@ describe("Ergebnis einer Aktion", () => {
     openTab("quarantine");
     const note = "Zurückgelegt nach /srv/x.sh.";
     stubRoutes({
-      "/defender/findings": () => json(FINDINGS),
+      "/defender/findings/page": () => json({ items: FINDINGS, total: FINDINGS.length, next_cursor: null }),
       "/findings/f2/restore": () => json({ action_id: "a13", status: "proposed" }),
       "/actions/a13/approve": () => json({ status: "succeeded", result: { output: note, detail: { note, restored_to: "/srv/x.sh" } } }),
     });
@@ -307,7 +308,7 @@ describe("Ergebnis einer Aktion", () => {
   it("bricht einen langen Ort im Hinweis am Fund um", async () => {
     openTab("quarantine");
     const note = `Zurückgelegt an den hinterlegten Ort /srv/${"a".repeat(300)}.sh (laut Fund: /home/x.sh).`;
-    stubRoutes({ "/defender/findings": () => json([{ ...FINDINGS[1], note }]) });
+    stubRoutes({ "/defender/findings/page": () => json({ items: [{ ...FINDINGS[1], note }], total: 1, next_cursor: null }) });
     render(<SocPage />);
     expect(await screen.findByText(note)).toHaveClass("break-words");
   });
@@ -316,7 +317,7 @@ describe("Ergebnis einer Aktion", () => {
     openTab("quarantine");
     let findings = FINDINGS;
     stubRoutes({
-      "/defender/findings": () => json(findings),
+      "/defender/findings/page": () => json({ items: findings, total: findings.length, next_cursor: null }),
       "/findings/f2/restore": () => json({ action_id: "a12", status: "proposed" }),
       "/actions/a12/approve": () => json({ id: "a12", status: "executing" }),
       "/actions/a12": () => {
@@ -341,7 +342,7 @@ describe("Ergebnis einer Aktion", () => {
     openTab("quarantine");
     const approve = deferred<Response>();
     stubRoutes({
-      "/defender/findings": () => json(FINDINGS),
+      "/defender/findings/page": () => json({ items: FINDINGS, total: FINDINGS.length, next_cursor: null }),
       "/findings/f2/restore": () => json({ action_id: "a13", status: "proposed" }),
       "/actions/a13/approve": () => approve.promise,
     });

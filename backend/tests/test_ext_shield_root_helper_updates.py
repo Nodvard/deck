@@ -7,7 +7,9 @@ Rückgabecode, Protokoll und rc-Datei des Laufs müssen gleich sein; nur die Pro
 
 from __future__ import annotations
 
+import hashlib
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -115,6 +117,25 @@ def test_an_update_run_behaves_like_the_old_command(tmp_path, manager, mode, pac
     assert new == old
     assert old["launch"] == (0, "@@launch\n@@method=setsid\n@@pid=N\n")
     assert "@@upgrade-done" in old["log"] and old["poll"][1].startswith(f"@@rc={old['rc'].strip()}\n@@summary\n")
+
+
+@needs_sh
+@pytest.mark.parametrize("use_helper", [False, True])
+def test_poll_reports_a_lost_run_without_a_log(tmp_path, use_helper):
+    _, dt, _, _ = _mods()
+    _, sdmark, path = _side(tmp_path, {"dpkg": "echo Paketinstallation unterbrochen\n"}, systemd=None)
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    (jobs / f"{RID}.pid").write_text("999999999\n")
+    if use_helper:
+        helper = _helper(tmp_path, path=path, sdmark=sdmark)
+        code, stdout = _sh([SH, str(helper), "upgrade-poll", RID], "/nicht-da")
+    else:
+        code, stdout = _sh([SH, "-c", dt.poll_command(RID, base_dir=str(jobs))], path)
+    assert code == 0
+    result = dt.parse_poll(stdout)
+    assert result.state == "lost"
+    assert result.output == "Paketinstallation unterbrochen"
 
 
 @needs_sh
@@ -291,6 +312,59 @@ def test_the_helper_only_gets_a_plan_that_matches_the_approved_command(monkeypat
     assert pa.reboot_as_root("reboot") == av.as_root("reboot")
     with pytest.raises(ValueError):
         pa.poll_as_root("upd_x; id")
+
+
+@pytest.mark.parametrize(("bundled_version", "accepts_poll"), [(35, True), (36, True), (37, True), (38, False), (39, False)])
+@pytest.mark.parametrize(("args", "helper_only", "accepts_legacy"), [
+    (["upgrade-poll", RID], False, True),
+    (["upgrade-start", RID, "apt", "all", "plain"], False, False),
+    (["install", "clamav"], True, False),
+    (["upgrade-poll", RID], True, False),
+])
+def test_version_31_is_accepted_only_for_update_polls(
+    monkeypatch, bundled_version, accepts_poll, args, helper_only, accepts_legacy,
+):
+    av, _, _, _ = _mods()
+    monkeypatch.setattr(av, "HELPER_BUNDLED", (bundled_version, av.HELPER_BUNDLED[1]))
+    command = av.via_helper(args, None if helper_only else "true", version=av.HELPER_UPDATE_VERSION,
+                            helper_only=helper_only)
+    assert (av.HELPER_UPDATE_POLL_V31_SHA256 in command) is (accepts_legacy and accepts_poll)
+    assert av.HELPER_BUNDLED[1] in command
+
+
+@needs_sh
+@pytest.mark.parametrize(("bundled_version", "accepts_poll"), [(35, True), (36, True), (37, True), (38, False), (39, False)])
+def test_version_31_helper_can_poll_but_cannot_start_an_update(tmp_path, monkeypatch, bundled_version, accepts_poll):
+    av, dt, pa, up = _mods()
+    monkeypatch.setattr(av, "HELPER_BUNDLED", (bundled_version, av.HELPER_BUNDLED[1]))
+    helper = tmp_path / "bin" / "shield-root"
+    bin_dir = _stubs(tmp_path, {
+        "id": "echo 1000\n",
+        "sudo": f'[ "$1" = -n ] && [ "$2" = {shlex.quote(str(helper))} ] || exit 1\nshift\nexec "$@"\n',
+        "shield-root": 'HELPER_VERSION=31\ncase "$1" in\nversion) echo "$HELPER_VERSION";;\n'
+                       f'upgrade-poll) [ "$2" = {RID} ] && printf "@@rc=0\\n@@tail\\n";;\n'
+                       'upgrade-start) echo gestartet;;\nesac\n',
+    })
+    path = f"{bin_dir}:/usr/bin:/bin"
+    monkeypatch.setattr(av, "HELPER", str(helper))
+    monkeypatch.setattr(av, "HELPER_UPDATE_POLL_V31_SHA256", hashlib.sha256(helper.read_bytes()).hexdigest(), raising=False)
+
+    poll = pa.poll_as_root(RID)
+    code, stdout = _sh([SH, "-c", poll], path)
+    if accepts_poll:
+        assert (code, dt.parse_poll(stdout).rc) == (0, 0)
+    else:
+        assert code == 126 and stdout.splitlines()[0] == av.NO_ROOT
+
+    command = up.upgrade_command("apt", "all", [])
+    launch = pa.launch_as_root(RID, command, up.upgrade_args("apt", "all", []))
+    code, stdout = _sh([SH, "-c", launch], path)
+    assert code == 126 and stdout.splitlines()[0] == av.NO_ROOT
+
+    with helper.open("ab") as script:
+        script.write(b"# Zusatz\n")
+    code, stdout = _sh([SH, "-c", poll], path)
+    assert code == 126 and stdout.splitlines()[0] == av.NO_ROOT
 
 
 def test_the_needed_version_is_one_the_module_brings():

@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 from nodvard_deck.models import Host
 from nodvard_sdk import Host as SdkHost
 from sqlalchemy import select
@@ -214,3 +216,136 @@ async def test_open_findings_stay_listed_behind_many_newer_resolved_ones(client,
     stamps = [f["detected_at"] for f in listed]
     assert stamps == sorted(stamps, reverse=True)
     assert len(await service.list_findings(status="detected")) == 75
+
+    from nodvard_deck_ext_shield.defender_api import build_routers
+
+    ctx.api = SimpleNamespace(current_actor=lambda: None, require_permission=lambda permission: lambda: None)
+    read, _ = build_routers(ctx, service)
+    app = FastAPI()
+    for ext_id in ("shield", "nexus-soc"):
+        app.include_router(read, prefix=f"/api/v1/ext/{ext_id}")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as api:
+        for ext_id in ("shield", "nexus-soc"):
+            url = f"/api/v1/ext/{ext_id}/defender/findings"
+            response = await api.get(url)
+            assert response.status_code == 200, response.text
+            assert response.json() == listed
+            for status in ("detected", "quarantined", "deleted"):
+                response = await api.get(url, params={"status_filter": status})
+                assert response.status_code == 200, response.text
+                assert response.json() == [row for row in listed if row["status"] == status]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["detected", "quarantined", "deleted"])
+async def test_findings_from_other_hosts_do_not_displace_selected_host(db_session, tmp_path, shield, status):
+    connection = await db_session.connection()
+    await connection.run_sync(shield.models.Base.metadata.create_all)
+    await db_session.commit()
+    manifest = tomllib.loads((EXT_DIR / "extension.toml").read_text(encoding="utf-8"))["extension"]
+    _, _, context = _build(tmp_path, ext_id=manifest["id"], legacy_ids=manifest["legacy_ids"])
+    ctx = SimpleNamespace(
+        db=context.db,
+        hosts=SimpleNamespace(list=AsyncMock(return_value=[
+            SdkHost(id=name, name=name, display_name=name, address=name) for name in ("server-a", "server-b")
+        ])),
+        settings=SimpleNamespace(get=AsyncMock(return_value={})),
+    )
+    service = shield.defender.Defender(ctx)
+    service.host_status = AsyncMock(return_value={"reachable": False, "clamav_installed": False})
+    now = datetime.now(UTC)
+    async with ctx.db.session() as db:
+        for host_id, amount, age in (("server-a", 5001, 0), ("server-b", 75, 1)):
+            db.add_all([
+                shield.models.FindingRecord(
+                    id=f"{host_id}-{i:05}", host_id=host_id, host_name=host_id, path=f"/srv/{i}",
+                    signature="Test.Signature", status=status, detected_at=now - timedelta(days=age),
+                ) for i in range(amount)
+            ])
+    if status == "detected":
+        overview = await service.overview()
+        assert next(h for h in overview["hosts"] if h["host_id"] == "server-b")["open_findings"] == 75
+    from nodvard_deck_ext_shield.defender_api import build_routers
+
+    ctx.api = SimpleNamespace(current_actor=lambda: None, require_permission=lambda permission: lambda: None)
+    read, _ = build_routers(ctx, service)
+    app = FastAPI()
+    app.include_router(read)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as api:
+        response = await api.get("/defender/findings", params={"host": "server-b"})
+        assert response.status_code == 200, response.text
+        listed = response.json()
+        assert len(listed) == 75
+        assert {f["host_id"] for f in listed} == {"server-b"}
+        page_url = "/defender/findings/page"
+        selected = (await api.get(page_url, params={"host": "server-b"})).json()
+        assert selected["total"] == 75
+        assert {f["id"] for f in selected["items"]} == {f["id"] for f in listed}
+        assert selected["next_cursor"] is None
+        first = (await api.get(page_url, params={"status_filter": status})).json()
+        assert first["next_cursor"]
+        continuation = {"cursor": first["next_cursor"], "status_filter": status}
+        second = (await api.get(page_url, params=continuation)).json()
+        assert first["total"] == second["total"] == 5076
+        assert len(first["items"]) == len(second["items"]) == 1000
+        pages = [first, second]
+        while pages[-1]["next_cursor"]:
+            assert len(pages) < 6
+            response = await api.get(page_url, params={"cursor": pages[-1]["next_cursor"], "status_filter": status})
+            assert response.status_code == 200, response.text
+            pages.append(response.json())
+        assert [len(page["items"]) for page in pages] == [1000, 1000, 1000, 1000, 1000, 76]
+        assert all(page["total"] == 5076 for page in pages)
+        assert pages[-1]["next_cursor"] is None
+        all_findings = [finding for page in pages for finding in page["items"]]
+        assert len({f["id"] for f in all_findings}) == 5076
+        order = [(f["detected_at"], f["id"]) for f in all_findings]
+        assert order == sorted(order, reverse=True)
+        assert sum(f["host_id"] == "server-b" for f in pages[-1]["items"]) == 75
+        active = (await api.get(page_url, params={"host": "server-b", "active_only": True})).json()
+        assert active["total"] == (0 if status == "deleted" else 75)
+        assert len(active["items"]) == active["total"]
+        empty = (await api.get(page_url, params={"host": "unknown"})).json()
+        assert empty == {"items": [], "total": 0, "next_cursor": None}
+        assert (await api.get(page_url, params={"cursor": "ungueltig"})).status_code == 400
+        assert (await api.get(page_url, params={"limit": 5001})).status_code == 422
+        if status == "detected":
+            async with ctx.db.session() as db:
+                removed = await db.get(shield.models.FindingRecord, first["items"][0]["id"])
+                removed.status = "ignored"
+                boundary = await db.get(shield.models.FindingRecord, first["items"][-1]["id"])
+                boundary.status = "ignored"
+            continued = (await api.get(page_url, params=continuation)).json()
+            assert continued["total"] == 5074
+            assert [f["id"] for f in continued["items"]] == [f["id"] for f in second["items"]]
+        ctx.hosts.list.return_value = [ctx.hosts.list.return_value[1]]
+        remaining = (await api.get(page_url)).json()
+        assert remaining["total"] == len(remaining["items"]) == 75
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ext_id", ["shield", "nexus-soc"])
+@pytest.mark.parametrize("limit", [None, 1, 1000, 0, -1, 1001, 5000])
+async def test_findings_page_limit_bounds(shield, ext_id, limit):
+    from nodvard_deck_ext_shield.defender_api import build_routers
+
+    ctx = SimpleNamespace(
+        api=SimpleNamespace(current_actor=lambda: None, require_permission=lambda permission: lambda: None),
+    )
+    page = {"items": [], "total": 0, "next_cursor": None}
+    service = SimpleNamespace(findings_page=AsyncMock(return_value=page))
+    read, _ = build_routers(ctx, service)
+    app = FastAPI()
+    app.include_router(read, prefix=f"/api/v1/ext/{ext_id}")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as api:
+        params = {} if limit is None else {"limit": limit}
+        response = await api.get(f"/api/v1/ext/{ext_id}/defender/findings/page", params=params)
+    if limit is not None and not 1 <= limit <= 1000:
+        assert response.status_code == 422, response.text
+        service.findings_page.assert_not_awaited()
+    else:
+        assert response.status_code == 200, response.text
+        assert response.json() == page
+        service.findings_page.assert_awaited_once_with(
+            host=None, status=None, active_only=False, before=None, limit=1000 if limit is None else limit,
+        )

@@ -1,11 +1,16 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { RouterProvider, createMemoryRouter } from "react-router-dom";
+import { MemoryRouter, Route, RouterProvider, Routes, createMemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { GlobalDialogs } from "../components/GlobalDialogs";
+import { ACTION_POLL_INTERVAL_MS, ACTION_REQUEST_TIMEOUT_MS, isOverdue } from "../lib/actions";
+import { useWsSubscription } from "../lib/ws";
 import { useAuthStore } from "../state/auth";
 import { useDialogsStore } from "../state/dialogs";
-import { ActionsPage, expiryText, focusedActionId, isOverdue, RISK_LABEL } from "./ActionsPage";
+import { ActionsPage, expiryText, focusedActionId, RISK_LABEL } from "./ActionsPage";
+import { RequireAuth } from "./RequireAuth";
+
+vi.mock("../lib/ws", () => ({ useWsSubscription: vi.fn() }));
 
 const HOSTS = [{ id: "h1", display_name: "Proxmox-Knoten pve2" }];
 
@@ -42,6 +47,7 @@ function mockFetch(onCall?: (path: string, method: string) => void, actions: Rec
 
 beforeEach(() => {
   useDialogsStore.setState({ confirmPending: null, promptPending: null });
+  vi.mocked(useWsSubscription).mockClear();
 });
 
 afterEach(() => {
@@ -76,6 +82,375 @@ function mockBackgroundFetch(pollStatuses: Record<string, unknown>[], counters: 
 }
 
 describe("ActionsPage", () => {
+  it.each([
+    ["Einzelfreigabe", "direkter Abfrage"],
+    ["Einzelfreigabe", "hängendem Antwortkörper"],
+    ["Einzelfreigabe", "Ereignis"],
+    ["Einzelfreigabe", "erneutem Abo"],
+    ["Einzelfreigabe", "laufender Aktion"],
+    ["Einzelfreigabe", "früher Statusabfrage"],
+    ["Einzelfreigabe", "zwischenzeitlichem Listenfehler"],
+    ["Einzelfreigabe", "Ausführungsereignis nach der Freigabefrist"],
+    ["Sammelfreigabe", "direkter Abfrage"],
+    ["Sammelfreigabe", "hängendem Antwortkörper"],
+    ["Sammelfreigabe", "Ereignis"],
+    ["Sammelfreigabe", "erneutem Abo"],
+    ["Sammelfreigabe", "vorübergehendem Ausfall"],
+    ["Sammelfreigabe", "früher Statusabfrage"],
+    ["Sammelfreigabe", "zwischenzeitlichem Listenfehler"],
+    ["Sammelfreigabe", "Ausführungsereignis nach der Freigabefrist"],
+  ])("gleicht eine verlorene Antwort zur %s bei %s ab", async (kind, trigger) => {
+    const running = trigger === "laufender Aktion";
+    const early = trigger === "früher Statusabfrage";
+    const executed = trigger === "Ausführungsereignis nach der Freigabefrist";
+    const listError = trigger === "zwischenzeitlichem Listenfehler";
+    const hanging = trigger === "hängendem Antwortkörper";
+    const retry = trigger === "vorübergehendem Ausfall" || listError;
+    if (running || retry || early || executed || hanging) vi.useFakeTimers({ shouldAdvanceTime: true });
+    loginAsAdmin();
+    const bulk = kind === "Sammelfreigabe";
+    const first = { ...PROPOSED_ACTION, risk: "medium" };
+    const rows = bulk ? [first, { ...first, id: "a2", reason: "Zweite Aktion" }] : [first];
+    const approved = new Set<string>();
+    const earlyReads = new Set<string>();
+    let online = trigger === "direkter Abfrage" || running || early || executed || hanging;
+    let finished = !running;
+    let unavailableGets = 0;
+    let hangingSignal: AbortSignal | null | undefined;
+    const fetchActions = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const { pathname } = new URL(String(input), window.location.origin);
+      if (pathname === "/api/v1/hosts") return Response.json(HOSTS);
+      if (pathname === "/api/v1/actions") {
+        if (listError && approved.size > 0 && !online) throw new TypeError("Liste nicht erreichbar");
+        return Response.json(rows.filter((row) => !approved.has(row.id)));
+      }
+      const row = rows.find((a) => pathname === `/api/v1/actions/${a.id}` || pathname === `/api/v1/actions/${a.id}/approve`);
+      if (!row) throw new Error(`Unerwarteter Fetch: ${input}`);
+      if (init?.method === "POST") {
+        if (!early && !executed) approved.add(row.id);
+        if (hanging) {
+          if (row.id !== first.id) return Response.json({ ...row, status: "executing" }, { status: 202 });
+          hangingSignal = init.signal;
+          return new Response(new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('{"status":'));
+            },
+          }));
+        }
+        throw new TypeError("Verbindung unterbrochen");
+      }
+      if (!online) {
+        unavailableGets += 1;
+        throw new TypeError("Verbindung unterbrochen");
+      }
+      if (!approved.has(row.id)) {
+        earlyReads.add(row.id);
+        return Response.json(row);
+      }
+      if (!finished) return Response.json({ ...row, status: "executing" });
+      return Response.json({ ...row, status: "succeeded", result: { success: true, exit_code: 0 } });
+    });
+    vi.stubGlobal("fetch", fetchActions);
+    render(<><ActionsPage /><GlobalDialogs /></>);
+
+    await screen.findByText("Testabschaltung");
+    if (bulk) {
+      fireEvent.click(screen.getByLabelText("Alle auswählen"));
+      fireEvent.click(screen.getByRole("button", { name: "Ausgewählte freigeben (2)" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Freigeben" }));
+    } else {
+      fireEvent.click(screen.getByRole("button", { name: "Bestätigen" }));
+    }
+
+    if (hanging) {
+      await waitFor(() => expect(approved.size).toBe(1));
+      await act(() => vi.advanceTimersByTimeAsync(ACTION_REQUEST_TIMEOUT_MS));
+    }
+    if (!early && !listError && !executed) await screen.findByText("Keine Aktionen in diesem Filter.");
+    if (hanging) {
+      await act(() => vi.advanceTimersByTimeAsync(ACTION_POLL_INTERVAL_MS));
+    } else if (executed) {
+      await waitFor(() => expect(earlyReads.size).toBe(rows.length));
+      await act(() => vi.advanceTimersByTimeAsync(33_000));
+      const callsBefore = fetchActions.mock.calls.length;
+      await act(() => vi.advanceTimersByTimeAsync(3000));
+      expect(fetchActions.mock.calls).toHaveLength(callsBefore);
+      for (const row of rows) approved.add(row.id);
+      const [, onEvent] = vi.mocked(useWsSubscription).mock.lastCall!;
+      act(() => onEvent({ name: "action.executed", data: { action_id: first.id } }));
+    } else if (early) {
+      await waitFor(() => expect(earlyReads.size).toBe(rows.length));
+      for (const row of rows) approved.add(row.id);
+      await act(() => vi.advanceTimersByTimeAsync(3000));
+    } else if (running) {
+      expect(await screen.findByText(/vm\.stop: Läuft im Hintergrund/)).toBeInTheDocument();
+      finished = true;
+      await act(() => vi.advanceTimersByTimeAsync(3000));
+    } else if (retry) {
+      if (listError) {
+        expect(await screen.findByTestId("load-error")).toHaveTextContent("Die Liste der Aktionen ließ sich gerade nicht laden");
+        expect(screen.getAllByRole("button", { name: "Bestätigen" })).toHaveLength(rows.length);
+      } else {
+        await screen.findByText(/2 Freigaben unbestätigt/);
+      }
+      await waitFor(() => expect(unavailableGets).toBe(rows.length));
+      online = true;
+      await act(() => vi.advanceTimersByTimeAsync(3000));
+    } else if (!online) {
+      await waitFor(() => expect(unavailableGets).toBe(rows.length));
+      online = true;
+      const [, onEvent, onSubscribed] = vi.mocked(useWsSubscription).mock.lastCall!;
+      act(() => {
+        if (trigger === "Ereignis") onEvent({ name: "action.corrected", data: { action_id: first.id } });
+        else onSubscribed?.();
+      });
+    }
+
+    expect(await screen.findByText(bulk ? "2 gestartet. Ergebnis: 2 ausgeführt" : "vm.stop: Ausgeführt")).toBeInTheDocument();
+    if (hanging) expect(hangingSignal?.aborted).toBe(true);
+    if (listError) {
+      expect(await screen.findByText("Keine Aktionen in diesem Filter.")).toBeInTheDocument();
+      expect(screen.queryByTestId("load-error")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Bestätigen" })).toBeNull();
+    }
+    expect(fetchActions.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(rows.length);
+  });
+
+  it.each([
+    ["Einzelfreigabe", "Ereignis"],
+    ["Einzelfreigabe", "erneutem Abo"],
+    ["Sammelfreigabe", "Ereignis"],
+    ["Sammelfreigabe", "erneutem Abo"],
+    ["verlorenen Einzelfreigabeantwort", "Ereignis"],
+    ["verlorenen Sammelfreigabeantwort", "erneutem Abo"],
+    ["verlorenen Einzelfreigabeantwort", "erneutem Abo vor Fristablauf"],
+    ["verlorenen Sammelfreigabeantwort", "erneutem Abo vor Fristablauf"],
+  ])("aktualisiert die %s nach der Wartefrist bei %s", async (kind, trigger) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    loginAsAdmin();
+    const bulk = kind.includes("Sammelfreigabe");
+    const lostReply = kind.startsWith("verlorenen");
+    const resubscribeEarly = trigger === "erneutem Abo vor Fristablauf";
+    const first = { ...PROPOSED_ACTION, risk: "medium" };
+    const proposed = bulk ? [first, { ...first, id: "a2" }] : [first];
+    const actions = new Map(proposed.map((action) => [action.id, action]));
+    let offline = false;
+    let failNextResult = false;
+    const fetchActions = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const { pathname, searchParams } = new URL(String(input), window.location.origin);
+      if (pathname === "/api/v1/hosts") return Response.json(HOSTS);
+      if (pathname === "/api/v1/actions") {
+        const filter = searchParams.get("status_");
+        return Response.json([...actions.values()].filter((action) => !filter || action.status === filter));
+      }
+      const id = pathname.split("/")[4]!;
+      const action = actions.get(id);
+      if (!action) throw new Error(`Unerwarteter Fetch: ${input}`);
+      if (pathname.endsWith("/approve") && init?.method === "POST") {
+        const running = { ...action, status: "executing" };
+        actions.set(id, running);
+        if (id === "a2") {
+          return Response.json({ detail: "Vorschlag ist nicht mehr im Zustand 'proposed' (jetzt: 'executing')." }, { status: 409 });
+        }
+        if (lostReply) throw new TypeError("Verbindung unterbrochen");
+        return Response.json(running, { status: 202 });
+      }
+      if (pathname === `/api/v1/actions/${id}`) {
+        if (id === "a1" && failNextResult) {
+          failNextResult = false;
+          return Response.json({}, { status: 503 });
+        }
+        return offline ? Response.json({}, { status: 503 }) : Response.json(action);
+      }
+      throw new Error(`Unerwarteter Fetch: ${input}`);
+    });
+    vi.stubGlobal("fetch", fetchActions);
+    render(<><ActionsPage /><GlobalDialogs /></>);
+
+    if (bulk) {
+      fireEvent.click(await screen.findByLabelText("Alle auswählen"));
+      fireEvent.click(screen.getByRole("button", { name: "Ausgewählte freigeben (2)" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Freigeben" }));
+    } else {
+      fireEvent.click(await screen.findByRole("button", { name: "Bestätigen" }));
+    }
+    await screen.findByText(lostReply && bulk ? /^2 gestartet\. Läuft im Hintergrund/ : /Läuft im Hintergrund/);
+    await screen.findByText("Keine Aktionen in diesem Filter.");
+    offline = true;
+    const subscription = vi.mocked(useWsSubscription).mock.calls.filter(([channel]) => channel === "events").at(-1)!;
+    vi.setSystemTime(Date.now() + 60 * 60 * 1000 - (resubscribeEarly ? 1000 : 0));
+    if (resubscribeEarly) act(() => subscription[2]?.());
+    await act(() => vi.advanceTimersByTimeAsync(3000));
+    const timeout = bulk ? /2 laufen noch, Läuft seit über einer Stunde/ : /Läuft seit über einer Stunde/;
+    expect(await screen.findByText(timeout)).toBeInTheDocument();
+    expect(screen.queryByText(/Läuft im Hintergrund/)).toBeNull();
+
+    offline = false;
+    failNextResult = true;
+    actions.set("a1", { ...first, status: "succeeded" });
+    if (bulk) actions.set("a2", { ...first, id: "a2", status: "succeeded" });
+    act(() => {
+      if (trigger.startsWith("erneutem Abo")) subscription[2]?.();
+      else subscription[1]({ name: "action.corrected", data: { action_id: "a1" } });
+    });
+
+    const outcome = bulk ? "2 gestartet. Ergebnis: 2 ausgeführt" : "vm.stop: Ausgeführt";
+    await waitFor(() => expect(failNextResult).toBe(false));
+    expect(screen.getByText(/Läuft seit über einer Stunde/)).toBeInTheDocument();
+    await act(() => vi.advanceTimersByTimeAsync(3000));
+    expect(await screen.findByText(outcome)).toBeInTheDocument();
+    expect(screen.queryByText(/Läuft seit über einer Stunde/)).toBeNull();
+    expect(screen.getByText("Keine Aktionen in diesem Filter.")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["409", false],
+    ["Verbindungsabbruch und Status expired", true],
+  ])("zählt einen abgelaufenen Vorschlag als nicht mehr offen bei %s", async (_scenario, lostReply) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    loginAsAdmin();
+    const expiresAt = Date.now() + 60_000;
+    const proposal = { ...PROPOSED_ACTION, risk: "medium", expires_at: new Date(expiresAt).toISOString() };
+    let expired = false;
+    let detailReads = 0;
+    const fallback = mockFetch();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/a1/approve?wait=0")) {
+        expired = true;
+        vi.setSystemTime(expiresAt + 1);
+        if (lostReply) throw new TypeError("Verbindung unterbrochen");
+        return Response.json({ detail: "Vorschlag ist nicht mehr offen." }, { status: 409 });
+      }
+      if (url.endsWith("/actions/a1")) {
+        detailReads += 1;
+        return Response.json({ ...proposal, status: "expired" });
+      }
+      if (url.includes("/api/v1/actions")) return Response.json(expired ? [] : [proposal]);
+      return fallback(input, init);
+    }));
+    render(<><ActionsPage /><GlobalDialogs /></>);
+
+    fireEvent.click(await screen.findByLabelText("Alle auswählen"));
+    fireEvent.click(screen.getByRole("button", { name: "Ausgewählte freigeben (1)" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Freigeben" }));
+    expect(await screen.findByText("1 nicht mehr offen")).toBeInTheDocument();
+    expect(screen.queryByText(/Freigaben unbestätigt/)).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(3000));
+    expect(detailReads).toBe(lostReply ? 1 : 0);
+  });
+
+  it("wartet bei vorgestellter Browseruhr und noch offenem Serverstatus auf die Freigabe", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    loginAsAdmin();
+    const expiresAt = Date.now() + 60_000;
+    const proposal = { ...PROPOSED_ACTION, risk: "medium", expires_at: new Date(expiresAt).toISOString() };
+    const fallback = mockFetch();
+    let detailReads = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/a1/approve?wait=0")) {
+        vi.setSystemTime(expiresAt + 1);
+        throw new TypeError("Verbindung unterbrochen");
+      }
+      if (url.endsWith("/actions/a1")) {
+        detailReads += 1;
+        return Response.json(detailReads === 1 ? proposal : { ...proposal, status: "succeeded", result: { success: true } });
+      }
+      if (url.includes("/api/v1/actions")) return Response.json([proposal]);
+      return fallback(input, init);
+    }));
+    render(<><ActionsPage /><GlobalDialogs /></>);
+
+    fireEvent.click(await screen.findByLabelText("Alle auswählen"));
+    fireEvent.click(screen.getByRole("button", { name: "Ausgewählte freigeben (1)" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Freigeben" }));
+    await waitFor(() => expect(detailReads).toBe(1));
+    await act(() => vi.advanceTimersByTimeAsync(ACTION_POLL_INTERVAL_MS));
+    expect(await screen.findByText("1 gestartet. Ergebnis: 1 ausgeführt")).toBeInTheDocument();
+    expect(screen.queryByText("1 nicht mehr offen")).toBeNull();
+  });
+
+  it.each([
+    ["Ereignis", "succeeded", "vm.stop: Ausgeführt"],
+    ["erneutem Abo", "succeeded", "vm.stop: Ausgeführt"],
+    ["Ereignis", "failed", "vm.stop: Fehlgeschlagen: Paketquelle nicht erreichbar"],
+    ["Sammel-Freigabe", "succeeded", "1 gestartet"],
+    ["langsamem Detailabruf", "succeeded", "vm.stop: Ausgeführt"],
+  ])("aktualisiert bei %s die Rückmeldung zur Freigabe (%s)", async (trigger, status, outcome) => {
+    if (trigger === "langsamem Detailabruf") vi.useFakeTimers({ shouldAdvanceTime: true });
+    loginAsAdmin();
+    const proposed = { ...PROPOSED_ACTION, risk: "medium" };
+    const failed = { ...proposed, status: "failed", result: { error: "Ausgang unbekannt" } };
+    let action: typeof PROPOSED_ACTION & { result?: { error: string } } = proposed;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const { pathname, searchParams } = new URL(String(input), window.location.origin);
+      if (pathname === "/api/v1/hosts") return Response.json(HOSTS);
+      if (pathname === "/api/v1/actions") {
+        const filter = searchParams.get("status_");
+        return Response.json(!filter || filter === action.status ? [action] : []);
+      }
+      if (pathname === "/api/v1/actions/a1/approve" && init?.method === "POST") {
+        action = failed;
+        return Response.json(action);
+      }
+      if (pathname === "/api/v1/actions/a1") {
+        if (trigger === "langsamem Detailabruf") await new Promise((resolve) => setTimeout(resolve, 12_000));
+        return Response.json(action);
+      }
+      throw new Error(`Unerwarteter Fetch: ${input}`);
+    }));
+    render(<><ActionsPage /><GlobalDialogs /></>);
+
+    if (trigger === "Sammel-Freigabe") {
+      fireEvent.click(await screen.findByLabelText("Alle auswählen"));
+      fireEvent.click(screen.getByRole("button", { name: "Ausgewählte freigeben (1)" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Freigeben" }));
+    } else {
+      fireEvent.click(await screen.findByRole("button", { name: "Bestätigen" }));
+    }
+    expect(await screen.findByText(/Ausgang unbekannt/)).toBeInTheDocument();
+    expect(await screen.findByText("Keine Aktionen in diesem Filter.")).toBeInTheDocument();
+    action = {
+      ...failed, status, result: status === "failed" ? { error: "Paketquelle nicht erreichbar" } : undefined,
+    };
+    const subscription = vi.mocked(useWsSubscription).mock.calls.filter(([channel]) => channel === "events").at(-1)!;
+    act(() => {
+      if (trigger === "erneutem Abo") subscription[2]?.();
+      else subscription[1]({ name: "action.corrected", data: { action_id: "a1" } });
+    });
+
+    if (trigger === "langsamem Detailabruf") await act(() => vi.advanceTimersByTimeAsync(12_000));
+    expect(await screen.findByText(outcome)).toBeInTheDocument();
+    expect(screen.queryByText(/Ausgang unbekannt/)).toBeNull();
+    expect(screen.getByText("Keine Aktionen in diesem Filter.")).toBeInTheDocument();
+  });
+
+  it.each(["Ereignis", "erneutem Abo"])("zeigt nach %s den korrigierten Status", async (trigger) => {
+    loginAsAdmin();
+    const actions = [{ ...PROPOSED_ACTION, status: "failed", result: { error: "Ausgang unbekannt" } }];
+    const fetchActions = mockFetch(undefined, actions);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const { searchParams } = new URL(String(input), window.location.origin);
+      const filter = searchParams.get("status_");
+      return filter ? Response.json(actions.filter((action) => action.status === filter)) : fetchActions(input, init);
+    }));
+    render(<ActionsPage />);
+    fireEvent.change(screen.getByRole("combobox", { name: /Status/ }), { target: { value: "" } });
+
+    await screen.findByText("Ausgang unbekannt");
+    actions[0] = { ...actions[0], status: "succeeded" };
+    const subscription = vi.mocked(useWsSubscription).mock.calls.filter(([channel]) => channel === "events").at(-1)!;
+    act(() => {
+      if (trigger === "Ereignis") subscription[1]({ name: "action.corrected", data: { action_id: "a1" } });
+      else subscription[2]?.();
+    });
+
+    const row = screen.getByText("Testabschaltung").closest("tr")!;
+    expect(await within(row).findByText("Erfolgreich")).toBeInTheDocument();
+    expect(within(row).queryByText("Ausgang unbekannt")).toBeNull();
+  });
+
   it("zeigt wartende Aktionen mit aufgelöstem Host-Namen", async () => {
     useAuthStore.setState({ accessToken: "tok", status: "authenticated", mfaToken: null, user: { id: "u1", username: "admin", display_name: null, email: null, is_owner: true, locale: "de", permissions: [] } });
     vi.stubGlobal("fetch", mockFetch());
@@ -446,6 +821,113 @@ describe("ActionsPage", () => {
     await waitFor(() => expect(calledUrls.some((u) => u.includes("status_=failed"))).toBe(true));
   });
 
+  it("behält nach einer verspäteten Korrekturantwort die Liste des gewählten Filters", async () => {
+    loginAsAdmin();
+    let respond!: (response: Response) => void;
+    const stale = new Promise<Response>((resolve) => { respond = resolve; });
+    const failed = { ...PROPOSED_ACTION, id: "a2", status: "failed", reason: "Fehlgeschlagene Aktion" };
+    let proposedLoads = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const { pathname, searchParams } = new URL(String(input), window.location.origin);
+      if (pathname === "/api/v1/hosts") return Response.json(HOSTS);
+      if (searchParams.get("status_") === "failed") return Response.json([failed]);
+      proposedLoads += 1;
+      return proposedLoads === 1 ? Response.json([PROPOSED_ACTION]) : stale;
+    }));
+    render(<ActionsPage />);
+
+    await screen.findByText("Testabschaltung");
+    const [, onEvent] = vi.mocked(useWsSubscription).mock.calls.filter(([channel]) => channel === "events").at(-1)!;
+    act(() => onEvent({ name: "action.corrected", data: { action_id: "a1" } }));
+    expect(proposedLoads).toBe(2);
+    fireEvent.change(screen.getByRole("combobox", { name: /Status/ }), { target: { value: "failed" } });
+    await screen.findByText("Fehlgeschlagene Aktion");
+
+    await act(async () => respond(Response.json([PROPOSED_ACTION])));
+    expect(screen.getByText("Fehlgeschlagene Aktion")).toBeInTheDocument();
+    expect(screen.queryByText("Testabschaltung")).toBeNull();
+  });
+
+  it("wartet beim automatischen Nachladen auf eine langsame Listenabfrage", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    loginAsAdmin();
+    let respond!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { respond = resolve; });
+    const running = { ...PROPOSED_ACTION, status: "executing" };
+    let loads = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith("/api/v1/hosts")) return Response.json(HOSTS);
+      loads += 1;
+      return loads === 1 ? Response.json([running]) : pending;
+    }));
+    render(<ActionsPage />);
+
+    await screen.findByText("Testabschaltung");
+    await act(() => vi.advanceTimersByTimeAsync(ACTION_POLL_INTERVAL_MS + 35_000));
+    expect(loads).toBe(2);
+
+    await act(async () => respond(Response.json([])));
+    expect(screen.getByText("Keine Aktionen in diesem Filter.")).toBeInTheDocument();
+  });
+
+  it.each(["Bestätigen", "Ablehnen"])("lädt nach %s den inzwischen gewählten Filter", async (button) => {
+    loginAsAdmin();
+    let respond!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { respond = resolve; });
+    const filter = button === "Bestätigen" ? "failed" : "denied";
+    const filtered = { ...PROPOSED_ACTION, id: "a2", status: filter, reason: "Aktion im neuen Filter" };
+    const fetchActions = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const { pathname, searchParams } = new URL(String(input), window.location.origin);
+      if (pathname === "/api/v1/hosts") return Response.json(HOSTS);
+      if (init?.method === "POST") return pending;
+      return Response.json(searchParams.get("status_") === filter ? [filtered] : [PROPOSED_ACTION]);
+    });
+    vi.stubGlobal("fetch", fetchActions);
+    render(<><ActionsPage /><GlobalDialogs /></>);
+    fireEvent.click(await screen.findByRole("button", { name: button }));
+    if (button === "Ablehnen") {
+      const dialog = within(await screen.findByRole("dialog"));
+      fireEvent.change(dialog.getByRole("textbox"), { target: { value: "Wartungsfenster vorbei" } });
+      fireEvent.click(dialog.getByRole("button", { name: "OK" }));
+    }
+    await waitFor(() => expect(fetchActions.mock.calls.some(([, init]) => init?.method === "POST")).toBe(true));
+    fireEvent.change(screen.getByRole("combobox", { name: /Status/ }), { target: { value: filter } });
+    await screen.findByText("Aktion im neuen Filter");
+    await act(async () => respond(Response.json({ ...PROPOSED_ACTION, status: "succeeded" })));
+    expect(screen.getByText("Aktion im neuen Filter")).toBeInTheDocument();
+    expect(screen.queryByText("Testabschaltung")).toBeNull();
+  });
+
+  it("zeigt nach einem Kontowechsel keine Befehle aus der vorherigen Anmeldung", async () => {
+    loginAsAdmin();
+    const command = "printf sichtbarer-admin-befehl";
+    const admin = useAuthStore.getState().user!;
+    const viewer = { ...admin, id: "u2", is_owner: false, permissions: ["hosts.read"] };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/v1/auth/refresh") return Response.json({ access_token: "viewer", user: viewer });
+      if (url === "/api/v1/hosts") return Response.json(HOSTS);
+      if (init?.method === "POST") return new Response(null, { status: 401 });
+      return Response.json([new Headers(init?.headers).get("Authorization") === "Bearer viewer"
+        ? { ...PROPOSED_ACTION, payload_hidden: true }
+        : { ...PROPOSED_ACTION, payload: { command } }]);
+    }));
+    render(
+      <MemoryRouter>
+        <Routes>
+          <Route element={<RequireAuth />}>
+            <Route path="/" element={<ActionsPage />} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText(command)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Bestätigen" }));
+    await waitFor(() => expect(useAuthStore.getState().user?.id).toBe(viewer.id));
+    expect(await screen.findByText("Testabschaltung")).toBeInTheDocument();
+    expect(screen.queryByText(command)).toBeNull();
+  });
+
   it("zeigt bei 202 „läuft im Hintergrund“ und fragt nach, bis das Ergebnis da ist", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     loginAsAdmin();
@@ -592,17 +1074,23 @@ describe("ActionsPage", () => {
     /** Freigabe von A hängt, bis der Test sie mit `releaseA` beantwortet; B scheitert sofort. */
     function mockTwoFetch(a: Record<string, unknown> = A, b: Record<string, unknown> = B) {
       const state = { releaseA: (_res: Response) => {} };
+      let actionA = a;
       const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = typeof input === "string" ? input : input.toString();
         const method = init?.method ?? "GET";
         if (url.includes("/api/v1/hosts")) return new Response(JSON.stringify(HOSTS), { status: 200 });
         if (url.endsWith("/api/v1/actions/a1/approve") && method === "POST") {
-          return new Promise<Response>((resolve) => { state.releaseA = resolve; });
+          return new Promise<Response>((resolve) => {
+            state.releaseA = (res) => {
+              if (res.ok) actionA = { ...a, status: "executing" };
+              resolve(res);
+            };
+          });
         }
         if (url.endsWith("/api/v1/actions/a2/approve") && method === "POST") {
           return new Response(JSON.stringify({ ...b, status: "failed", result: { success: false, error: "Container nicht gefunden" } }), { status: 200 });
         }
-        if (url.includes("/api/v1/actions/a1") && method === "GET") return new Response(JSON.stringify({ ...a, status: "executing" }), { status: 200 });
+        if (url.includes("/api/v1/actions/a1") && method === "GET") return Response.json(actionA);
         if (url.includes("/api/v1/actions") && method === "GET") return new Response(JSON.stringify([a, b]), { status: 200 });
         throw new Error(`Unerwarteter Fetch: ${method} ${url}`);
       });
@@ -772,6 +1260,126 @@ describe("ActionsPage", () => {
 
     const running = (id: string) => () =>
       new Response(JSON.stringify({ ...ROWS.find((r) => r.id === id), status: "executing" }), { status: 202 });
+
+    it("verwirft nach einem Kontowechsel keine weiteren ausgewählten Aktionen", async () => {
+      loginAsAdmin();
+      const user = useAuthStore.getState().user!;
+      const calls: string[] = [];
+      let respond!: (response: Response) => void;
+      const pending = new Promise<Response>((resolve) => { respond = resolve; });
+      vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input);
+        if (path === "/api/v1/auth/login") return Response.json({ access_token: "new-token", user: { ...user, id: "u2" } });
+        if (path === "/api/v1/hosts") return Response.json(HOSTS);
+        if (init?.method !== "POST") return Response.json(ROWS.slice(0, 2));
+        calls.push(path);
+        return calls.length === 1 ? pending : Response.json({ ...ROWS[1], status: "dismissed" });
+      }));
+      render(<><ActionsPage /><GlobalDialogs /></>);
+
+      await screen.findByText(ROWS[0]!.reason);
+      fireEvent.click(screen.getByLabelText("Alle auswählen"));
+      fireEvent.click(screen.getByRole("button", { name: "Ausgewählte verwerfen (2)" }));
+      fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Bestätigen" }));
+      await waitFor(() => expect(calls).toHaveLength(1));
+
+      await act(async () => { await useAuthStore.getState().login("anderes-konto", "passwort"); });
+      await act(async () => { respond(Response.json({ ...ROWS[0], status: "dismissed" })); });
+      expect(calls).toEqual(["/api/v1/actions/b1/dismiss"]);
+    });
+
+    it.each([
+      ["Ablehnen", "reject", false], ["Verwerfen", "dismiss", false],
+      ["Ablehnen", "reject", true], ["Verwerfen", "dismiss", true],
+    ])("prüft beim Wiederholen von %s nach 401 die Anmeldung (%s, gleich: %s)", async (label, decision, sameSession) => {
+      loginAsAdmin();
+      const user = useAuthStore.getState().user!;
+      const oldToken = `header.${btoa(JSON.stringify({ sid: "vorherige-anmeldung" }))}.signature`;
+      const accountId = sameSession ? user.id : "u2";
+      useAuthStore.setState({ accessToken: oldToken });
+      const tokens: (string | null)[] = [];
+      vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input);
+        if (path === "/api/v1/auth/refresh") {
+          return Response.json({ access_token: "new-token", user: { ...user, id: accountId }, same_session: sameSession });
+        }
+        if (path === "/api/v1/hosts") return Response.json(HOSTS);
+        if (init?.method !== "POST") return Response.json([PROPOSED_ACTION]);
+        expect(path).toBe(`/api/v1/actions/a1/${decision}`);
+        tokens.push(new Headers(init.headers).get("Authorization"));
+        return tokens.length === 1 ? new Response(null, { status: 401 }) : Response.json(PROPOSED_ACTION);
+      }));
+      render(<><ActionsPage /><GlobalDialogs /></>);
+
+      fireEvent.click(await screen.findByRole("button", { name: label }));
+      const dialog = within(await screen.findByRole("dialog"));
+      if (decision === "reject") fireEvent.change(dialog.getByRole("textbox"), { target: { value: "Grund" } });
+      await act(async () => { fireEvent.click(dialog.getByRole("button", { name: decision === "reject" ? "OK" : "Bestätigen" })); });
+
+      expect(useAuthStore.getState().user?.id).toBe(accountId);
+      expect(tokens).toEqual(sameSession ? [`Bearer ${oldToken}`, "Bearer new-token"] : [`Bearer ${oldToken}`]);
+    });
+
+    it.each(["Antwortfrist", "401", "Refresh mit anderem Konto", "Refresh nach erneuter Anmeldung", "Refresh derselben Anmeldung"])("bindet die Sammelfreigabe an die Anmeldung bei %s", async (trigger) => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      loginAsAdmin();
+      const approvals: { path: string; auth: string | null }[] = [];
+      let respond!: (response: Response) => void;
+      const pending = new Promise<Response>((resolve) => { respond = resolve; });
+      const user = useAuthStore.getState().user!;
+      const sameSession = trigger === "Refresh derselben Anmeldung";
+      const sameAccount = sameSession || trigger === "Refresh nach erneuter Anmeldung";
+      const oldToken = `header.${btoa(JSON.stringify({ sid: "vorherige-anmeldung" }))}.signature`;
+      useAuthStore.setState({ accessToken: oldToken });
+      const refreshBodies: unknown[] = [];
+      vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input);
+        if (path === "/api/v1/auth/logout") return new Response(null, { status: 204 });
+        if (path === "/api/v1/auth/refresh") refreshBodies.push(JSON.parse(String(init?.body)));
+        if (path === "/api/v1/auth/login" || path === "/api/v1/auth/refresh") {
+          return Response.json({
+            access_token: "new-token",
+            user: { ...user, id: sameAccount ? user.id : "u2" },
+            same_session: sameSession,
+          });
+        }
+        if (path === "/api/v1/hosts") return Response.json(HOSTS);
+        if (init?.method !== "POST") return Response.json(ROWS.slice(0, 2));
+        approvals.push({ path, auth: new Headers(init.headers).get("Authorization") });
+        if (approvals.length === 1) return pending;
+        const row = path.includes("/b1/") ? ROWS[0] : ROWS[1];
+        return Response.json({ ...row, status: "succeeded" });
+      }));
+      render(<><ActionsPage /><GlobalDialogs /></>);
+
+      await screen.findByText(ROWS[0]!.reason);
+      fireEvent.click(screen.getByLabelText("Alle auswählen"));
+      fireEvent.click(screen.getByRole("button", { name: "Ausgewählte freigeben (2)" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Freigeben" }));
+      await waitFor(() => expect(approvals).toHaveLength(1));
+
+      await act(async () => {
+        if (trigger === "Antwortfrist" || trigger === "401") {
+          await useAuthStore.getState().logout();
+          await useAuthStore.getState().login("anderes-konto", "passwort");
+        }
+        if (trigger !== "Antwortfrist") respond(new Response(null, { status: 401 }));
+      });
+      if (trigger === "Antwortfrist") {
+        await act(() => vi.advanceTimersByTimeAsync(ACTION_REQUEST_TIMEOUT_MS));
+      }
+      await waitFor(() => expect(screen.getAllByRole("button", { name: "Bestätigen" })[0]).toBeEnabled());
+      const firstPath = "/api/v1/actions/b1/approve?wait=0";
+      const firstRequest = { path: firstPath, auth: `Bearer ${oldToken}` };
+      expect(approvals).toEqual(sameSession ? [
+        firstRequest,
+        { path: firstPath, auth: "Bearer new-token" },
+        { path: "/api/v1/actions/b2/approve?wait=0", auth: "Bearer new-token" },
+      ] : [firstRequest]);
+      if (trigger.startsWith("Refresh")) {
+        expect(refreshBodies).toEqual([{ previous_session_id: "vorherige-anmeldung" }]);
+      }
+    });
 
     it("gibt ausgewählte Aktionen mit wait=0 frei und fasst gemischte Ergebnisse zusammen", async () => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
@@ -1355,6 +1963,29 @@ describe("Aus der Meldung direkt zur Freigabe (?action=)", () => {
       await router.navigate("/actions?action=a2");
     });
     expect(await screen.findByTestId("focused-action")).toHaveTextContent("Zweite Aktion");
+  });
+
+  it("behält die zuletzt verlinkte Aktion bei verspäteter Detailantwort", async () => {
+    loginAsAdmin();
+    let respond!: (response: Response) => void;
+    const stale = new Promise<Response>((resolve) => { respond = resolve; });
+    const other = { ...PROPOSED_ACTION, id: "a2", reason: "Zweite Aktion" };
+    const fetchActions = focusFetch([], other, []);
+    const fetchDetail = vi.fn(async (input: RequestInfo | URL) => {
+      return String(input).endsWith("/api/v1/actions/a1") ? stale : fetchActions(input);
+    });
+    vi.stubGlobal("fetch", fetchDetail);
+    const router = createMemoryRouter([{ path: "/actions", element: <ActionsPage /> }],
+      { initialEntries: ["/actions?action=a1"] });
+    render(<RouterProvider router={router} />);
+
+    expect(fetchDetail.mock.calls.some(([input]) => String(input).endsWith("/api/v1/actions/a1"))).toBe(true);
+    await act(async () => { await router.navigate("/actions?action=a2"); });
+    expect(await screen.findByTestId("focused-action")).toHaveTextContent("Zweite Aktion");
+
+    await act(async () => respond(Response.json(PROPOSED_ACTION)));
+    expect(screen.getByTestId("focused-action")).toHaveTextContent("Zweite Aktion");
+    expect(screen.queryByText("Testabschaltung")).toBeNull();
   });
 
   it("ein Netzfehler sagt etwas anderes als eine fehlende Aktion", async () => {

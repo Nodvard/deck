@@ -21,8 +21,9 @@ docker compose up -d
 # dann im Browser http://<Adresse-des-Rechners>:8080 öffnen
 ```
 
-Port ändern: Umgebungsvariable `NODVARD_DECK_PORT` (sonst 8080; der alte Name `LATTICE_PORT` gilt nur noch in
-dieser Version). Die Daten liegen im Volume `nodvard-deck-data`; mit `user: "1000:1000"` muss ein eingebundener
+Port ändern: Umgebungsvariable `NODVARD_DECK_PORT` (sonst 8080; der alte Name `LATTICE_PORT` gilt vorerst weiter, der
+neue hat Vorrang).
+Die Daten liegen im Volume `nodvard-deck-data`; mit `user: "1000:1000"` muss ein eingebundener
 Ordner (`./daten:/app/data`) vor dem Start UID/GID `1000:1000` gehören. Das Image entsteht bei jedem Tag `v*` durch
 `.github/workflows/release.yml` (Tags `:<version>`, `:<major>.<minor>`, `:latest`).
 
@@ -251,8 +252,8 @@ des Hosts, eine Vorgabe gibt es nicht (früher: Cloudflare 1.1.1.1/1.0.0.1). Wer
 öffentlichen Resolver will, trägt ihn genauso ein. Braucht er einen lokalen Resolver (z. B. einen
 Pi-hole, der interne Namen wie `cloud.home.example` auflöst), setzt man
 `NODVARD_DECK_DNS_1` (und optional `NODVARD_DECK_DNS_2`) in `deploy/.env.deploy`. Die
-alten Namen `LATTICE_DNS_1`/`LATTICE_DNS_2` gelten nur noch übergangsweise, spätestens bis 1.0 (sind beide gesetzt,
-gewinnt der neue). Das Skript legt die Werte beim Ausliefern unter dem neuen Namen als `deploy/.env` auf dem
+alten Namen `LATTICE_DNS_1`/`LATTICE_DNS_2` gelten nicht mehr: Steht einer davon ohne den neuen in der Datei oder der
+Umgebung, bricht das Skript vor jeder Übertragung ab und nennt die Zeile. Das Skript legt die Werte beim Ausliefern unter dem neuen Namen als `deploy/.env` auf dem
 Zielrechner ab, wo `docker compose` sie liest. Stehen in einer bestehenden `deploy/.env` noch Zeilen
 mit `LATTICE_`, benennt `pi_switch.sh switch` sie vor dem Umschalten auf `NODVARD_DECK_` um (steht
 der neue Name schon da, fällt die alte Zeile weg) und behält die Datei vorher als
@@ -311,9 +312,13 @@ Upload vorab mit `507` ab).
   dem Satz, welche Zeile umzubenennen ist; an deinen Daten wird nichts verändert. Dasselbe sagen `python -m nodvard_deck.admin` und
   `python -m nodvard_deck.migrate`.
 - **Nicht jeden alten Namen kann Deck selbst sehen.** `LATTICE_PORT` und `LATTICE_DNS_1`/`_2` liest nur Compose beim
-  Einsetzen in die Compose-Datei, der Container bekommt sie nie. Sie fallen genauso weg, ohne Hinweis auf der
-  Startseite: Steht einer davon in deiner `.env` oder deiner Umgebung, benenne ihn ebenfalls um, sonst läuft Deck
-  ab 1.0 wieder auf Port 8080 bzw. mit dem Resolver des Rechners.
+  Einsetzen in die Compose-Datei, der Container bekommt sie nie, und einen Hinweis auf der Startseite gibt es dafür
+  nicht. `LATTICE_DNS_1`/`_2` setzt `docker-compose.yml` nicht mehr ein: Steht einer davon in deiner `.env` oder
+  deiner Umgebung, benenne ihn um, sonst nutzt Deck den Resolver des Rechners. `LATTICE_PORT` lesen die
+  Standalone-Compose-Dateien vorerst weiter als Rückfall, damit dein Deck unter dem gewohnten Port bleibt; benenne
+  ihn trotzdem schon in `NODVARD_DECK_PORT` um, der Rückfall fällt später weg.
+  `pi_switch.sh switch` erledigt das für `deploy/.env` auf dem Zielrechner, `deploy_pi.sh` bricht bei alten Namen in
+  `deploy/.env.deploy` ab.
 - **Reihenfolge**, vorne gewinnt: Umgebung, dann `.env`.
 - **Achtung bei eigenen Überschreibungen des Images:** Das Image legt jetzt
   `NODVARD_DECK_ENV`, `NODVARD_DECK_LOG_JSON` und `NODVARD_DECK_DATA_DIR` fest. Überschreiben geht nur mit dem neuen

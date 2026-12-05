@@ -113,10 +113,10 @@ oder `podman run` ersetzt du entsprechend `-p 8080:8080` durch `-p 127.0.0.1:808
 
 Die Datei `compose.standalone.yml` liest den Port aus einer verschachtelten Variablen
 (`${NODVARD_DECK_PORT:-${LATTICE_PORT:-8080}}`, der innere Teil ist ein
-[alter Name](11-ERST-EINRICHTUNG.md#m-alte-namen-bei-älteren-installationen)). Nicht jede Oberfläche versteht diese
-Schreibweise. Verwende in eigenen Konfigurationsdateien stets den aktuellen Namen `NODVARD_DECK_PORT`.
-Das Auslieferungsskript `deploy_pi.sh` benennt alte `LATTICE_*`-Einträge in `deploy/.env` automatisch um;
-bei manueller Bereitstellung ersetzt du alte Namen selbst. Für die NAS-Wege gibt es diese Fassung ohne Variablen;
+[alter Name](11-ERST-EINRICHTUNG.md#m-alte-namen-bei-älteren-installationen), der vorerst als Rückfall gilt). Nicht
+jede Oberfläche versteht diese Schreibweise. Verwende in eigenen Konfigurationsdateien stets den aktuellen Namen
+`NODVARD_DECK_PORT`. Das Auslieferungsskript `deploy_pi.sh` benennt alte
+`LATTICE_*`-Einträge in `deploy/.env` automatisch um; bei manueller Bereitstellung ersetzt du alte Namen selbst. Für die NAS-Wege gibt es diese Fassung ohne Variablen;
 den Port änderst du direkt in der Zeile unter `ports:`:
 
 ```yaml

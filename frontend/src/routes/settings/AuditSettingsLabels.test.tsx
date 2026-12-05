@@ -54,6 +54,13 @@ describe("auditActionLabel", () => {
     expect(auditActionLabel("shield.guard_new_port")).toBe("Neuer offener Port bemerkt");
   });
 
+  it.each([
+    ["shield.pentest_folders_excluded", "Werkzeug-Ordner des Pentest-Systems von den Scans ausgenommen"],
+    ["shield.pentest_folders_restored", "Werkzeug-Ordner des Pentest-Systems wieder in die Scans aufgenommen"],
+  ])("beschriftet %s auf Deutsch", (action, label) => {
+    expect(auditActionLabel(action)).toBe(label);
+  });
+
   it("liefert für Unbekanntes nichts (die Tabelle zeigt dann den Namen)", () => {
     expect(auditActionLabel("gibt.es.nicht")).toBeUndefined();
   });

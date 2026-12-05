@@ -1,14 +1,20 @@
-"""Dünner Client für die API des Nginx Proxy Managers (`/api/...`), angemeldet mit einem Token (JWT)."""
+"""Dünner Client für die API von Nginx Proxy Manager und NPMplus."""
 
 from __future__ import annotations
 
 import asyncio
 import math
+import re
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from http.cookies import CookieError, SimpleCookie
 from typing import Any
+from urllib.parse import urlsplit
 
+from .config import NPMPLUS_HTTPS_HINT
 from .transport import (
     DEFAULT_TIMEOUT_S,
     HttpLike,
@@ -27,8 +33,12 @@ SERVICE = "Nginx Proxy Manager"
 WARN_DAYS = 14
 # Nach einer abgelehnten Anmeldung so lange nicht erneut versuchen, sonst wäre jede Kachel-Aktualisierung ein Fehlversuch.
 LOGIN_RETRY_AFTER_S = 30.0
-# Das Token so früh erneuern, dass es nicht mitten in einem Aufruf abläuft.
+_MAX_LOGIN_RETRY_AFTER_S = 15 * 60
+# Die Sitzung so früh erneuern, dass sie nicht mitten in einem Aufruf abläuft.
 TOKEN_MARGIN_S = 120.0
+SESSION_COOKIE = "__Host-Http-token"
+CHALLENGE_COOKIE = "__Host-Http-challenge_token"
+_COOKIE_VALUE = re.compile(r"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]+")  # cookie-octet nach RFC 6265
 
 
 class NpmError(ServiceError):
@@ -37,6 +47,27 @@ class NpmError(ServiceError):
 
 class NpmAuthError(NpmError):
     state = "auth_failed"
+
+    def __init__(self, message: str, *, retry_after_s: float = LOGIN_RETRY_AFTER_S) -> None:
+        super().__init__(message)
+        self.retry_after_s = retry_after_s
+
+
+class _LoginRateLimitError(NpmAuthError):
+    def __init__(self, retry_after_s: float) -> None:
+        seconds = math.ceil(retry_after_s)
+        unit = "Sekunde" if seconds == 1 else "Sekunden"
+        wait = f"in {seconds} {unit} " if seconds else ""
+        super().__init__(
+            f"Nginx Proxy Manager meldet zu viele Anmeldeversuche. Bitte {wait}erneut versuchen.",
+            retry_after_s=retry_after_s,
+        )
+
+
+@dataclass
+class LoginRateLimit:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    retry_at: float = 0.0
 
 
 STARTING_STATUS = (502, 503, 504)
@@ -64,6 +95,25 @@ def parse_datetime(value: Any) -> datetime | None:
     except ValueError:
         return None
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _http_date_timestamp(value: str) -> float | None:
+    try:
+        parsed = parsedate_to_datetime(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp()
+
+
+def _retry_after_delay(value: str, now: float) -> float:
+    value = value.strip()
+    if value.isascii() and value.isdecimal():
+        delay = float(value)
+        if math.isfinite(delay):
+            return delay
+    elif (deadline := _http_date_timestamp(value)) is not None:
+        return max(0.0, deadline - now)
+    return LOGIN_RETRY_AFTER_S
 
 
 CERT_STATUS_LABEL = {"ok": "gültig", "warn": "läuft bald ab", "expired": "abgelaufen", "unknown": "unbekannt"}
@@ -171,6 +221,7 @@ class NpmClient:
         insecure_tls: bool = False,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         clock: Callable[[], float] = time.time,
+        login_rate_limit: LoginRateLimit | None = None,
     ) -> None:
         self._http = http
         self._base = base_url.rstrip("/")
@@ -180,46 +231,60 @@ class NpmClient:
         self._timeout_s = timeout_s
         self._clock = clock
         self._lock = asyncio.Lock()
+        self._login_rate_limit = login_rate_limit if login_rate_limit is not None else LoginRateLimit()
         self._token: str | None = None
-        self._expires_at = 0.0
+        self._cookie: str | None = None
+        self._refresh_at = 0.0
         self._login_error: NpmError | None = None
-        self._login_failed_at: float | None = None
+        self._login_retry_at = 0.0
 
     @property
     def base_url(self) -> str:
         return self._base
 
-    async def _send(self, method: str, path: str, *, token: str | None = None, json: Any = None) -> Any:
+    async def _send(
+        self, method: str, path: str, *, token: str | None = None, cookie: str | None = None, json: Any = None
+    ) -> Any:
         headers = {"Accept": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
+        if cookie:
+            headers["Cookie"] = f"{SESSION_COOKIE}={cookie}"
         kwargs: dict[str, Any] = {"headers": headers}
         if json is not None:
             kwargs["json"] = json
         return await send(
             self._http, method, f"{self._base}{path}", service=SERVICE, error_cls=NpmError,
-            insecure_tls=self._insecure_tls, timeout_s=self._timeout_s, **kwargs,
+            insecure_tls=self._insecure_tls, timeout_s=self._timeout_s, use_cookie_jar=False, **kwargs,
         )
 
     async def _login(self) -> None:
         """Muss unter `self._lock` laufen."""
-        now = self._clock()
-        if self._login_error is not None and self._login_failed_at is not None and now - self._login_failed_at < LOGIN_RETRY_AFTER_S:
-            raise self._login_error
-        try:
-            await self._do_login()
-        except NpmAuthError as exc:
-            self._login_error, self._login_failed_at = exc, now
-            raise
-        self._login_error = self._login_failed_at = None
+        limit = self._login_rate_limit
+        async with limit.lock:
+            now = self._clock()
+            if now < limit.retry_at:
+                raise _LoginRateLimitError(limit.retry_at - now)
+            if self._login_error is not None and now < self._login_retry_at:
+                raise self._login_error
+            try:
+                await self._do_login()
+            except _LoginRateLimitError as exc:
+                limit.retry_at = self._clock() + exc.retry_after_s
+                raise
+            except NpmAuthError as exc:
+                self._login_error = exc
+                self._login_retry_at = self._clock() + exc.retry_after_s
+                raise
+            self._login_error = None
 
     async def _do_login(self) -> None:
         password = await self._password()
         if not password:
             raise NpmAuthError("Für den Nginx Proxy Manager fehlt noch das Passwort (Einstellungen → Erweiterungen → Nginx Proxy Manager).")
         response = await self._send("POST", "/api/tokens", json={"identity": self._identity, "secret": password})
-        body = json_body(response)
         raise_if_redirect(response, SERVICE, NpmError)
+        body = json_body(response) if response.status_code < 400 else None
         # POST /api/tokens {"identity", "secret"} liefert {"token", "expires"}.
         if response.status_code == 404 or (response.status_code < 400 and not isinstance(body, dict)):
             raise NpmError(
@@ -232,45 +297,91 @@ class NpmClient:
             raise NpmError(STARTING_TEXT)
         if response.status_code in (400, 401, 403):
             raise NpmAuthError("Nginx Proxy Manager hat die Anmeldung abgelehnt – bitte E-Mail-Adresse und Passwort prüfen.")
+        if response.status_code == 429:
+            delay = _retry_after_delay(response.headers.get("retry-after", ""), self._clock())
+            raise _LoginRateLimitError(min(delay, _MAX_LOGIN_RETRY_AFTER_S))
         if response.status_code >= 400:
-            detail = error_message(response)
-            raise NpmError(f"Anmeldung beim Nginx Proxy Manager fehlgeschlagen (HTTP {response.status_code}{': ' + detail if detail else ''}).")
-        # Mit Zwei-Faktor-Anmeldung kommt stattdessen {"requires_2fa", "challenge_token"}; das unterstützen wir nicht.
-        if body.get("requires_2fa"):
+            raise NpmError(f"Anmeldung beim Nginx Proxy Manager fehlgeschlagen (HTTP {response.status_code}).")
+        cookies = self._response_cookies(response)
+        # Beide Varianten geben bei Zwei-Faktor-Anmeldung noch keine verwendbare Sitzung aus.
+        if body.get("requires_2fa") or body.get("requiresTotp") is True or CHALLENGE_COOKIE in cookies:
             raise NpmAuthError(
                 "Für dieses Konto ist die Zwei-Faktor-Anmeldung aktiv. Das wird noch nicht unterstützt – bitte im "
                 "Nginx Proxy Manager ein eigenes Konto ohne Zwei-Faktor-Anmeldung für das Dashboard anlegen."
             )
         token = body.get("token")
-        if not isinstance(token, str) or not token:
-            raise NpmError("Nginx Proxy Manager hat kein Anmelde-Token geliefert.")
         expires = parse_datetime(body.get("expires"))
-        self._token = token
-        self._expires_at = expires.timestamp() if expires else self._clock() + 3600
+        expires_at = expires.timestamp() if expires else None
+        if isinstance(token, str) and token:
+            self._token = token
+            self._cookie = None
+        elif SESSION_COOKIE in cookies:
+            if urlsplit(self._base).scheme != "https":
+                raise NpmError(NPMPLUS_HTTPS_HINT)
+            self._token = None
+            self._cookie, cookie_expires_at = cookies[SESSION_COOKIE]
+            if cookie_expires_at is not None and (expires_at is None or cookie_expires_at < expires_at):
+                expires_at = cookie_expires_at
+        else:
+            raise NpmError(
+                "Nginx Proxy Manager hat weder ein Anmelde-Token noch ein Sitzungscookie geliefert. "
+                "Prüfe Adresse und Version der Gegenstelle und versuche es erneut."
+            )
+        now = self._clock()
+        expires_at = expires_at if expires_at is not None else now + 3600
+        margin = min(TOKEN_MARGIN_S, max(0.0, expires_at - now) / 5)
+        self._refresh_at = expires_at - margin
 
-    async def _current_token(self) -> str:
+    def _response_cookies(self, response: Any) -> dict[str, tuple[str, float | None]]:
+        cookies: dict[str, tuple[str, float | None]] = {}
+        now = self._clock()
+        for header in response.headers.get_list("set-cookie"):
+            parsed = SimpleCookie()
+            try:
+                parsed.load(header)
+            except CookieError:
+                continue
+            for name in (SESSION_COOKIE, CHALLENGE_COOKIE):
+                morsel = parsed.get(name)
+                # Die Sitzung gilt nur für den Host und den Wurzelpfad.
+                if morsel is None or morsel["path"] != "/" or morsel["domain"]:
+                    continue
+                value = morsel.value
+                if value and not _COOKIE_VALUE.fullmatch(value):
+                    continue
+                try:
+                    expires_at = now + int(morsel["max-age"])
+                except (ValueError, OverflowError):
+                    expires_at = _http_date_timestamp(morsel["expires"])
+                if not value or (expires_at is not None and expires_at <= now):
+                    cookies.pop(name, None)
+                    continue
+                cookies[name] = (value, expires_at)
+        return cookies
+
+    async def _current_auth(self) -> tuple[str | None, str | None]:
         async with self._lock:
-            if self._token is None or self._expires_at - TOKEN_MARGIN_S <= self._clock():
+            if (self._token is None and self._cookie is None) or self._refresh_at <= self._clock():
                 self._token = None
+                self._cookie = None
                 await self._login()
-            assert self._token is not None
-            return self._token
+            return self._token, self._cookie
 
     async def _api(self, method: str, path: str) -> Any:
-        token = await self._current_token()
-        response = await self._send(method, path, token=token)
+        token, cookie = await self._current_auth()
+        response = await self._send(method, path, token=token, cookie=cookie)
         if response.status_code == 401:
-            # Token abgelaufen oder widerrufen: genau einmal neu anmelden und wiederholen.
+            # Sitzung abgelaufen oder widerrufen: genau einmal neu anmelden und wiederholen.
             async with self._lock:
-                if self._token == token:
-                    self._token = None
-                if self._token is None:
+                if (self._token, self._cookie) == (token, cookie):
+                    self._token = self._cookie = None
+                if self._token is None and self._cookie is None:
                     await self._login()
-                token = self._token
-            response = await self._send(method, path, token=token)
+                token, cookie = self._token, self._cookie
+            response = await self._send(method, path, token=token, cookie=cookie)
             if response.status_code == 401:
                 async with self._lock:
-                    self._token = None
+                    self._token = self._cookie = None
                 raise NpmAuthError("Nginx Proxy Manager lehnt die Anmeldung ab – bitte Zugangsdaten prüfen.")
         raise_if_redirect(response, SERVICE, NpmError)
         return response
@@ -280,8 +391,7 @@ class NpmClient:
         if response.status_code in STARTING_STATUS:
             raise NpmError(STARTING_TEXT)
         if response.status_code >= 400:
-            detail = error_message(response)
-            raise NpmError(f"Nginx Proxy Manager meldet einen Fehler (HTTP {response.status_code}{': ' + detail if detail else ''}).")
+            raise NpmError(f"Nginx Proxy Manager meldet einen Fehler (HTTP {response.status_code}).")
         body = json_body(response)
         if body is None:
             raise NpmError("Nginx Proxy Manager hat keine gültige Antwort geschickt.")
@@ -311,11 +421,11 @@ class NpmClient:
         if response.status_code == 404:
             raise NpmError(f"Proxy-Host {host_id} gibt es im Nginx Proxy Manager nicht (mehr).")
         if response.status_code >= 400:
-            detail = error_message(response)
-            raise NpmError(f"Nginx Proxy Manager meldet einen Fehler (HTTP {response.status_code}{': ' + detail if detail else ''}).")
+            raise NpmError(f"Nginx Proxy Manager meldet einen Fehler (HTTP {response.status_code}).")
         return True
 
     def forget(self) -> None:
-        """NPM kennt kein Abmelden: das Token einfach verwerfen."""
+        """Die zwischengespeicherte Anmeldung verwerfen."""
         self._token = None
-        self._expires_at = 0.0
+        self._cookie = None
+        self._refresh_at = 0.0

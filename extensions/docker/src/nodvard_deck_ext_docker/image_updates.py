@@ -299,7 +299,7 @@ _NO_IMAGETOOLS_RE = re.compile(r"is not a docker command|unknown command|unknown
 
 @dataclass(frozen=True)
 class RegistryProblem:
-    kind: str  # rate_limit | credentials | auth | not_found | network | error
+    kind: str  # rate_limit | credentials | auth | not_found | network | docker_old | error
     message: str
 
 
@@ -324,6 +324,13 @@ def classify_registry_error(stderr: str, exit_code: int = 1) -> RegistryProblem:
         "tls handshake", "temporary failure in name resolution", "no route to host",
     )):
         return RegistryProblem("network", "Registry vom Host aus nicht erreichbar")
+    if re.search(r"unsupported (?:manifest )?media\s*type\b", low) and any(
+        f"application/vnd.oci.image.{kind}.v1+json" in low for kind in ("manifest", "index")
+    ):
+        return RegistryProblem("docker_old", (
+            "Die Docker-CLI auf dem Server ist für dieses OCI-Manifest zu alt. "
+            "Docker-CLI aktualisieren oder ein aktuelles Docker-Buildx-Plugin installieren und die Image-Updates erneut prüfen."
+        ))
     line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
     return RegistryProblem("error", f"Abfrage fehlgeschlagen: {line[:160] or f'Exit-Code {exit_code}'}")
 

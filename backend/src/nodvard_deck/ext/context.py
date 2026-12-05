@@ -21,7 +21,7 @@ import unicodedata
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
@@ -56,23 +56,24 @@ from nodvard_sdk import (
     StorageFree,
     WidgetSpec,
 )
-from nodvard_sdk.actions import ActionRequest, ActionSpec
+from nodvard_sdk.actions import ActionRequest, ActionResult, ActionSpec
 from nodvard_sdk.context import SecretHandleRef
 from nodvard_sdk.errors import CertificateMismatch, HostUnreachable, PermissionDenied, TargetAddressBlocked
 from nodvard_sdk.http import sha256_fingerprint
 from nodvard_sdk.types import PeerCertificate
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core import known_actors, rbac, ssh, vault
 from ..core.events import get_event_bus
+from ..core.ssh_identity import ssh_identity
 from ..db.base import refresh_relationships, utcnow
-from ..db.session import get_engine, session_scope
+from ..db.session import get_engine, release_connection, session_scope
 from ..models import Action, Host, HostMerge, HostTag, NotificationDelivery, Secret, Setting, User
 from ..services import audit as audit_service
 from ..services import extension_settings
 from ..services.hosts import host_to_sdk as _host_to_sdk
-from .runtime import ExtensionRuntime, LoadedExtension, SpawnTarget, SupervisedTask
+from .runtime import ExtensionRuntime, LoadedExtension, SpawnTarget, SupervisedTask, background_context
 from .tables import GUARD_OPTION, TableGuard, validate_table_prefix
 
 logger = logging.getLogger("nodvard_deck.ext")
@@ -459,6 +460,22 @@ class HostsHandle:
                     host = await session.get(Host, merged.host_id)
             return _host_to_sdk(host) if host else None
 
+    async def ssh_identity(self, host_id: str) -> str | None:
+        """Kennung des SSH-Ziels aus Adresse, Zugang und gemerkten Server-Schlüsseln."""
+        from ..services import hosts as hosts_service
+
+        self._perm.require("hosts.read")
+        async with session_scope() as session:
+            host = await session.get(Host, host_id)
+            if host is None:
+                return None
+            keys = await ssh.load_known_fingerprints(session, host_id)
+            if not keys:
+                return None
+            credential = await hosts_service.default_credential(session, host_id)
+            account = (credential.username, credential.port, credential.id) if credential else None
+            return ssh_identity(host.address, account, keys)
+
     async def by_name(self, name: str) -> SdkHost | None:
         self._perm.require("hosts.read")
         async with session_scope() as session:
@@ -661,8 +678,12 @@ class SshSession:
     async def run(self, command: str, *, timeout_s: int = 30) -> ExecResult:
         self._require_execution()
         await self._handle._reject_denied(command)
-        code, out, err = await ssh.run(self._conn, command, timeout_s=timeout_s)
-        return ExecResult(exit_code=code, stdout=out, stderr=err, duration_ms=0)
+        result = await ssh.run(self._conn, command, timeout_s=timeout_s)
+        code, out, err = result
+        return ExecResult(
+            exit_code=code, stdout=out, stderr=err, duration_ms=0,
+            connection_lost=isinstance(result, ssh.DisconnectedRun),
+        )
 
     async def verify_key(self) -> None:
         self._require_execution()
@@ -725,12 +746,24 @@ class ExecHandle:
             target = await hosts_service.resolve_connection_target(session, settings, db_host, credential)
             return target, credential.id, settings
 
-    async def _connection(self, host: SdkHost) -> asyncssh.SSHClientConnection:
+    async def _connection(
+        self, host: SdkHost, *, expected_ssh_identity: str | None = None,
+    ) -> asyncssh.SSHClientConnection:
+        from ..core import gate
         from ..services import hosts as hosts_service
 
         target, credential_id, settings = await self._resolve(host)
         try:
             async with session_scope() as session:
+                if expected_ssh_identity is not None:
+                    keys = await ssh.load_known_fingerprints(session, target.host_id)
+                    account = (target.username, target.port, credential_id)
+                    if ssh_identity(target.address, account, keys) != expected_ssh_identity:
+                        raise gate.blocked(
+                            "ssh_target_changed", "Das SSH-Ziel hat sich geändert. Bitte prüfe den Zugang und versuche es erneut.",
+                        )
+                    target = replace(target, pinned_fingerprints=tuple(sorted(keys.items())))
+                    await release_connection(session)
                 conn = await ssh.get_ssh_pool().get(
                     session, target, credential_id=credential_id, connect_timeout_s=settings.ssh_connect_timeout_s
                 )
@@ -784,7 +817,8 @@ class ExecHandle:
 
     async def run(
         self, host: SdkHost, command: str, *, timeout_s: int = 60, user: str | None = None,
-        log_command: str | None = None,
+        log_command: str | None = None, expected_ssh_identity: str | None = None, terminal_controls: bool = False,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> ExecResult:
         """Führt eine autorisierte Leseabfrage oder freigegebene Aktion aus; `log_command` maskiert die Audit-Zeile."""
         self._perm.require("hosts.execute")
@@ -795,11 +829,15 @@ class ExecHandle:
                 f"ctx.exec.run: Ein eigener Benutzer ('{user}') wird nicht unterstützt, Befehle laufen mit dem "
                 "hinterlegten Zugang des Servers."
             )
-        return await self._run(host, command, timeout_s=timeout_s, log_command=log_command, stdin=None)
+        return await self._run(
+            host, command, timeout_s=timeout_s, log_command=log_command, stdin=None,
+            expected_ssh_identity=expected_ssh_identity, terminal_controls=terminal_controls,
+            before_send=before_send,
+        )
 
     async def run_argv(
         self, host: SdkHost, argv: Sequence[str], *, stdin: str | bytes | None = None, timeout_s: int = 60,
-        log_command: str | None = None,
+        log_command: str | None = None, expected_ssh_identity: str | None = None,
     ) -> ExecResult:
         """Wie `run()`, aber der Kern setzt die Kommandozeile aus `argv` zusammen; `stdin` geht nie auf die
         Kommandozeile oder in die Audit-Zeile."""
@@ -811,10 +849,15 @@ class ExecHandle:
             data = stdin.encode("utf-8")
         else:
             raise TypeError(f"stdin muss str oder bytes sein, nicht {type(stdin).__name__}.")
-        return await self._run(host, command, timeout_s=timeout_s, log_command=log_command, stdin=data)
+        return await self._run(
+            host, command, timeout_s=timeout_s, log_command=log_command, stdin=data,
+            expected_ssh_identity=expected_ssh_identity,
+        )
 
     async def _run(
         self, host: SdkHost, command: str, *, timeout_s: int, log_command: str | None, stdin: bytes | None,
+        expected_ssh_identity: str | None = None, terminal_controls: bool = False,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> ExecResult:
         from ..core import gate
 
@@ -823,14 +866,22 @@ class ExecHandle:
 
         import time
 
-        conn = await self._connection(host)
-        started = time.monotonic()
-        exit_code, stdout, stderr = await ssh.run(
-            conn, command, timeout_s=timeout_s, stdin=stdin, posix_shell=host.os_family != "windows"
+        conn = (
+            await self._connection(host) if expected_ssh_identity is None
+            else await self._connection(host, expected_ssh_identity=expected_ssh_identity)
         )
+        if before_send is not None:
+            await before_send()
+        started = time.monotonic()
+        result = await ssh.run(
+            conn, command, timeout_s=timeout_s, stdin=stdin, posix_shell=host.os_family != "windows",
+            terminal_controls=terminal_controls,
+        )
+        exit_code, stdout, stderr = result
         return ExecResult(
             exit_code=exit_code, stdout=stdout, stderr=stderr,
             duration_ms=int((time.monotonic() - started) * 1000),
+            connection_lost=isinstance(result, ssh.DisconnectedRun),
         )
 
     async def _reject_denied(self, command: str, *, log_command: str | None = None) -> None:
@@ -1263,7 +1314,13 @@ class SchedulerHandle:
             )
             job_id = row.id
 
-        self._runtime.scheduler.register(self._store_id, spec.id, spec.handler)
+        self._runtime.scheduler.register(
+            self._store_id,
+            spec.id,
+            spec.handler,
+            manual_permission=getattr(spec, "manual_permission", None),
+            manual_permissions=tuple(getattr(spec, "manual_permissions", ())),
+        )
 
         async with session_scope() as session:
             job = await jobs_service.get_job(session, job_id)
@@ -1307,8 +1364,7 @@ class EventsHandle:
 
     def subscribe(self, pattern: str, handler: Callable[[Event], Awaitable[None]]) -> None:
         async def deliver(event: Event) -> None:
-            # Der Handler läuft nicht im Namen dessen, der das Ereignis ausgelöst oder die Aktion freigegeben hat.
-            with known_actors.known_while(()):
+            with background_context():
                 await handler(self._visible(event))
 
         get_event_bus().subscribe(pattern, deliver)
@@ -1512,6 +1568,11 @@ class ActionsHandle:
     def register(self, spec: ActionSpec) -> None:
         self._runtime.actions.register(self._ext_id, spec)
 
+    def execution_id(self) -> str | None:
+        from ..core import gate as gate_service
+
+        return gate_service.current_execution_id()
+
     async def propose(self, request: ActionRequest, *, wait_s: float | None = None) -> GateDecision:
         """`wait_s` begrenzt bei Vollautonomie das Warten auf das Ergebnis; `None` wartet bis zum Ende."""
         from ..core import gate as gate_service
@@ -1562,13 +1623,23 @@ class ActionsHandle:
             )
         return None if found is None else found[0]
 
-    async def list(self, *, correlation_id: str | None = None, limit: int = 20) -> list[Action]:
-        """Die jüngsten Aktionen dieser Extension, optional zu einer `correlation_id`; wie `result()` nie fremde."""
-        from sqlalchemy import select
-
+    async def list(
+        self, *, correlation_id: str | None = None, limit: int = 20, host_id: str | None = None,
+        action_type: str | None = None, open_only: bool = False,
+    ) -> list[Action]:
+        """Die jüngsten eigenen Aktionen, mit Filtern vor der Begrenzung."""
         stmt = select(Action).where(Action.ext_id.in_(self._own_ids))
         if correlation_id is not None:
             stmt = stmt.where(Action.correlation_id == correlation_id)
+        if host_id is not None:
+            stmt = stmt.where(Action.host_id == host_id)
+        if action_type is not None:
+            stmt = stmt.where(Action.action_type == action_type)
+        if open_only:
+            stmt = stmt.where(
+                Action.status.in_(("proposed", "approved", "executing")),
+                or_(Action.status != "proposed", Action.expires_at.is_(None), Action.expires_at >= utcnow()),
+            )
         stmt = stmt.order_by(Action.created_at.desc()).limit(max(1, min(limit, 200)))
         async with session_scope() as session:
             return list((await session.execute(stmt)).scalars().all())
@@ -1621,6 +1692,19 @@ class ActionsHandle:
             if row is None or row.ext_id not in self._own_ids:
                 return None
             return row
+
+    async def finish_interrupted(self, action_id: str, result: ActionResult) -> bool:
+        """Übernimmt ein belegtes Ergebnis nur für eine eigene Aktion mit unbekanntem Ausgang."""
+        from ..core import gate as gate_service
+
+        async with session_scope() as session:
+            row = await session.get(Action, action_id)
+            if row is None or row.ext_id not in self._own_ids:
+                return False
+            moved = await gate_service.finish_interrupted(session, action_id, result)
+        if moved:
+            await get_event_bus().publish(Event(name="action.corrected", payload={"action_id": action_id}))
+        return moved
 
 
 class WebSocketRedirectRefused(ConnectionError):
@@ -1890,9 +1974,7 @@ _MAX_PINNED_CLIENTS = 8
 
 
 class _NoCookies(http.cookiejar.DefaultCookiePolicy):
-    # Ein gepinnter Client ist für Aufrufe mit etwas Geheimem da (etwa eine einmalige Anmeldung). Merkte er ein
-    # `Set-Cookie` (z. B. eine Sitzung), ginge es mit jeder späteren Anfrage an denselben Fingerabdruck mit, auch von
-    # anderen Stellen der Erweiterung. Wer ein Cookie braucht, setzt den Kopf selbst je Anfrage.
+    # Cookies für eine einzelne Anfrage setzt der Aufrufer selbst.
 
     def set_ok(self, cookie: http.cookiejar.Cookie, request: Any) -> bool:
         return False
@@ -2045,6 +2127,7 @@ class HttpHandle:
         # `Authorization` und das Ziel, ohne dass die Erweiterung dafür freigegeben wurde.
         self._client = httpx.AsyncClient(transport=_direct_transport(self._checked_addresses))
         self._insecure_client: httpx.AsyncClient | None = None
+        self._cookie_free_clients: dict[bool, httpx.AsyncClient] = {}
         self._pinned_clients: OrderedDict[bytes, httpx.AsyncClient] = OrderedDict()
         self._closing: set[asyncio.Future[Any]] = set()
 
@@ -2107,15 +2190,25 @@ class HttpHandle:
         _log_local_denied(self._perm.ext_id, refused, host)
         raise OutboundLocalDenied(self._perm.ext_id, refused, host)
 
-    def _client_for(self, *, insecure_tls: bool, pinned_sha256: str | None = None, url: str = "") -> httpx.AsyncClient:
+    def _client_for(
+        self, *, insecure_tls: bool, pinned_sha256: str | None = None, url: str = "", use_cookie_jar: bool = True,
+    ) -> httpx.AsyncClient:
         if pinned_sha256 is not None:
             return self._pinned_client(url, pinned_sha256, insecure_tls=insecure_tls)
+        if insecure_tls:
+            self._perm.require("net.outbound.insecure_tls")
+        if not use_cookie_jar:
+            if insecure_tls not in self._cookie_free_clients:
+                self._cookie_free_clients[insecure_tls] = httpx.AsyncClient(
+                    transport=_direct_transport(self._checked_addresses, verify=not insecure_tls),
+                    cookies=http.cookiejar.CookieJar(policy=_NoCookies()),
+                )
+            return self._cookie_free_clients[insecure_tls]
         if not insecure_tls:
             return self._client
         # httpx erlaubt `verify=` nur bei der Konstruktion, daher ein zweiter, lazy angelegter Client (etwa für das
         # selbstsignierte Standardzertifikat von Proxmox). Die eigene Berechtigung macht das im Manifest sichtbar und
         # bestätigungspflichtig: `net.outbound` allein erlaubt nicht, die Zertifikatsprüfung abzuschalten.
-        self._perm.require("net.outbound.insecure_tls")
         if self._insecure_client is None:
             self._insecure_client = httpx.AsyncClient(transport=_direct_transport(self._checked_addresses, verify=False))
         return self._insecure_client
@@ -2180,11 +2273,14 @@ class HttpHandle:
         return await self._client_for(insecure_tls=insecure_tls, pinned_sha256=pinned_sha256, url=url).post(url, **kwargs)
 
     async def request(
-        self, method: str, url: str, *, insecure_tls: bool = False, pinned_sha256: str | None = None, **kwargs: Any
+        self, method: str, url: str, *, insecure_tls: bool = False, pinned_sha256: str | None = None,
+        use_cookie_jar: bool = True, **kwargs: Any,
     ) -> Any:
         self._require_target_allowed(url)
         self._refuse_redirects(kwargs)
-        client = self._client_for(insecure_tls=insecure_tls, pinned_sha256=pinned_sha256, url=url)
+        client = self._client_for(
+            insecure_tls=insecure_tls, pinned_sha256=pinned_sha256, url=url, use_cookie_jar=use_cookie_jar,
+        )
         return await client.request(method, url, **kwargs)
 
     async def peer_certificate(self, url: str, *, timeout_s: float = 10.0) -> PeerCertificate:
@@ -2267,6 +2363,9 @@ class HttpHandle:
         await self._client.aclose()
         if self._insecure_client is not None:
             await self._insecure_client.aclose()
+        for client in self._cookie_free_clients.values():
+            await client.aclose()
+        self._cookie_free_clients.clear()
         while self._pinned_clients:
             _key, client = self._pinned_clients.popitem(last=False)
             await client.aclose()

@@ -583,7 +583,7 @@ function matches(host, query) {
   const kind = hasKind(host) ? kindLabel(host) : "";
   return [host.name, host.address, osLabel(host.os), host.hint, kind].some((v) => (v ?? "").toLowerCase().includes(q));
 }
-function HostPicker({ hosts, value, onChange, storageKey, label = "Server w\xE4hlen", searchFrom = DEFAULT_SEARCH_FROM, actions, gridClass }) {
+function HostPicker({ hosts, value, onChange, storageKey, label = "Server w\xE4hlen", searchFrom = DEFAULT_SEARCH_FROM, actions, gridClass, groupByKind = true }) {
   const [query, setQuery] = useState2("");
   const [open, setOpen] = useState2(false);
   const preselected = useRef2(false);
@@ -596,7 +596,7 @@ function HostPicker({ hosts, value, onChange, storageKey, label = "Server w\xE4h
   }, [hosts, value, storageKey, onChange, actions]);
   const selected = useMemo(() => (hosts ?? []).find((h) => h.id === value) ?? null, [hosts, value]);
   const shown = useMemo(() => (hosts ?? []).filter((h) => matches(h, query)), [hosts, query]);
-  const groups = useMemo(() => groupHosts(shown), [shown]);
+  const groups = useMemo(() => groupByKind ? groupHosts(shown) : [], [shown, groupByKind]);
   function choose(id) {
     rememberHost(storageKey, id);
     setOpen(false);

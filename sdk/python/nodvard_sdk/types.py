@@ -6,12 +6,26 @@
 from __future__ import annotations
 
 import enum
+import re
 from datetime import datetime
 from typing import Any, Generic, TypeVar
 
 from pydantic import BaseModel, Field
 
 T = TypeVar("T")
+
+# U+2028 darf in OSC-Titeln stehen.
+_TERMINAL_CONTROL_RE = re.compile(
+    r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c\x9d\r\n\v\f\x1c-\x1e\x85\u2029]*(?:\x07|\x1b\\|\x9c)"
+    r"|(?:\x1bP|\x90)[^\x1b\x90\x9c\r\n\v\f\x1c-\x1e\x85\u2028\u2029]*(?:\x1b\\|\x9c)"  # DCS
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"  # CSI
+    r"|\x1b[ -/]*[0-~]"  # übrige ESC-Folgen
+)
+
+
+def strip_terminal_control_sequences(text: str) -> str:
+    """Entfernt Terminal-Steuersequenzen aus Protokolltext und erhält die Zeilengrenzen."""
+    return _TERMINAL_CONTROL_RE.sub("", text)
 
 
 class Risk(str, enum.Enum):
@@ -273,6 +287,18 @@ class ExecResult(BaseModel):
     stderr: str
     duration_ms: int
     truncated: bool = False
+    connection_lost: bool = False
+    """Die SSH-Verbindung endete vor der Rückmeldung, stdout und stderr können Teilausgaben enthalten."""
+
+    @property
+    def stdout_text(self) -> str:
+        """stdout ohne Terminal-Steuersequenzen für textbasierte Auswertungen."""
+        return strip_terminal_control_sequences(self.stdout)
+
+    @property
+    def stderr_text(self) -> str:
+        """stderr ohne Terminal-Steuersequenzen für textbasierte Auswertungen."""
+        return strip_terminal_control_sequences(self.stderr)
 
 
 class PeerCertificate(BaseModel):

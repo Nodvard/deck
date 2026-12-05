@@ -5,14 +5,19 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from nodvard_sdk import Actor
 from pydantic import BaseModel
 
+from ...core.action_output import OUTPUT_PERMISSION
 from ...core.scheduler import CORE_SCHEDULER_EXT_ID, get_scheduler_service
+from ...db.session import release_connection
 from ...ext.runtime import get_extension_runtime
 from ...models import Job, JobRun, User
 from ...services import audit as audit_service
 from ...services import jobs as jobs_service
+from ...services import session_guard
+from ...services.auth import user_has_permission
 from ...services.backups import JOB_KEY as BACKUP_JOB_KEY
 from ...services.reachability import JOB_KEY as REACHABILITY_JOB_KEY
 from ...services.update_check import JOB_KEY as UPDATE_CHECK_JOB_KEY
@@ -88,15 +93,28 @@ class RunOut(BaseModel):
     finished_at: datetime | None
     exit_code: int | None
     error: str | None
+    output_hidden: bool = False
     correlation_id: str | None
 
     @classmethod
-    def from_model(cls, r: JobRun) -> "RunOut":
+    def from_model(cls, r: JobRun, *, show_output: bool = True) -> "RunOut":
         return cls(
             id=r.id, job_id=r.job_id, ext_id=r.ext_id, trigger=r.trigger, status=r.status,
             host_id=r.host_id, started_at=r.started_at, finished_at=r.finished_at,
-            exit_code=r.exit_code, error=r.error, correlation_id=r.correlation_id,
+            exit_code=r.exit_code, error=r.error if show_output else None,
+            output_hidden=not show_output, correlation_id=r.correlation_id,
         )
+
+
+def _may_read_run_output(user: User, run: JobRun) -> bool:
+    if not user_has_permission(user, OUTPUT_PERMISSION):
+        return False
+    if run.output_permissions is not None:
+        return all(user_has_permission(user, permission) for permission in run.output_permissions)
+    # Ältere Dateiübertragungen sind manuelle Läufe ohne Job oder Erweiterung mit einem Nutzer als Auslöser.
+    if run.job_id is None and run.ext_id is None and run.trigger == "manual" and run.actor.get("type") == "user":
+        return user_has_permission(user, "*")
+    return True
 
 
 @router.get("/jobs", dependencies=[Depends(require_permission("jobs.read"))], responses=error_responses(401, 403, 507))
@@ -174,7 +192,7 @@ async def delete_job(job_id: str, session: SessionDep) -> None:
     dependencies=[Depends(require_permission("jobs.run"))],
     responses=error_responses(401, 403, 404, 409, 507),
 )
-async def run_job_now(job_id: str, session: SessionDep) -> RunOut:
+async def run_job_now(job_id: str, request: Request, session: SessionDep, user: CurrentUser) -> RunOut:
     job = await jobs_service.get_job(session, job_id)
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unbekannter Job.")
@@ -193,16 +211,37 @@ async def run_job_now(job_id: str, session: SessionDep) -> RunOut:
             status_code=status.HTTP_409_CONFLICT,
             detail="Der Job ist ausgeschaltet. Von Hand starten lässt er sich erst, wenn er wieder eingeschaltet ist.",
         )
-    handler = get_extension_runtime().scheduler.get(job.ext_id, job.ext_job_key or "")
+    registry = get_extension_runtime().scheduler
+    job_key = job.ext_job_key or ""
+    handler = registry.get(job.ext_id, job_key)
     if handler is None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Extension '{job.ext_id}' ist nicht (mehr) geladen -- kein Handler verfügbar.",
         )
-    run_id = await get_scheduler_service().trigger_now(job, handler)
+    for permission in registry.manual_permissions(job.ext_id, job_key):
+        if not user_has_permission(user, permission):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Berechtigung '{permission}' fehlt.",
+            )
+    user_id = user.id
+    login_id = request.state.login_id
+    # Bei älteren Tokens kann eine Neuanmeldung den Passwortwechsel sonst verdecken.
+    stamp = session_guard.credential_stamp(user) if login_id is None else None
+    await release_connection(session)
+    run_id = await get_scheduler_service().trigger_now(job, handler, actor=Actor.user(user.id, user.username))
     run = await jobs_service.get_run(session, run_id)
     assert run is not None
-    return RunOut.from_model(run)
+    current_user = await session.get(User, user_id, populate_existing=True)
+    show_output = (
+        current_user is not None
+        and current_user.is_active
+        and _may_read_run_output(current_user, run)
+        and (stamp is None or session_guard.credential_stamp(current_user) == stamp)
+        and await session_guard.login_is_live(session, user_id, login_id)
+    )
+    return RunOut.from_model(run, show_output=show_output)
 
 
 @router.get(
@@ -211,10 +250,11 @@ async def run_job_now(job_id: str, session: SessionDep) -> RunOut:
     responses=error_responses(401, 403, 507),
 )
 async def list_job_runs(
-    job_id: str, session: SessionDep, limit: int = Query(100, ge=1, le=1000)
+    job_id: str, session: SessionDep, user: CurrentUser, limit: int = Query(100, ge=1, le=1000)
 ) -> list[RunOut]:
     rows = await jobs_service.list_runs(session, job_id=job_id, limit=limit)
-    return [RunOut.from_model(r) for r in rows]
+    show_output = user_has_permission(user, OUTPUT_PERMISSION)
+    return [RunOut.from_model(r, show_output=show_output) for r in rows]
 
 
 # API-Vertrag: Laufdetails für Clients mit einer run_id.
@@ -223,24 +263,30 @@ async def list_job_runs(
     dependencies=[Depends(require_permission("jobs.read"))],
     responses=error_responses(401, 403, 404, 507),
 )
-async def get_run(run_id: str, session: SessionDep) -> RunOut:
+async def get_run(run_id: str, session: SessionDep, user: CurrentUser) -> RunOut:
     run = await jobs_service.get_run(session, run_id)
     if run is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unbekannter Lauf.")
-    return RunOut.from_model(run)
+    return RunOut.from_model(run, show_output=_may_read_run_output(user, run))
 
 
 # API-Vertrag: Protokollabruf für Clients mit einer run_id.
 @router.get(
     "/runs/{run_id}/output",
     dependencies=[Depends(require_permission("jobs.read"))],
-    responses=error_responses(401, 403, 404, 507),
+    responses={
+        200: {"headers": {"X-Output-Hidden": {"schema": {"type": "string", "enum": ["true", "false"]}}}},
+        **error_responses(401, 403, 404, 507),
+    },
 )
-async def get_run_output(run_id: str, session: SessionDep) -> dict[str, str]:
+async def get_run_output(run_id: str, session: SessionDep, user: CurrentUser, response: Response) -> dict[str, str]:
     run = await jobs_service.get_run(session, run_id)
     if run is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unbekannter Lauf.")
-    return {"output": jobs_service.read_run_output(get_scheduler_service().runs_dir, run.output_ref)}
+    show_output = _may_read_run_output(user, run)
+    response.headers["X-Output-Hidden"] = "false" if show_output else "true"
+    output = jobs_service.read_run_output(get_scheduler_service().runs_dir, run.output_ref) if show_output else ""
+    return {"output": output}
 
 
 # API-Vertrag: Laufabbruch für Clients mit einer run_id.

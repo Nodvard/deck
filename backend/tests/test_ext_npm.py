@@ -3,6 +3,7 @@ tägliche Zertifikats-Wächter. Nginx Proxy Manager ist ein Nachbau hinter `http
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import sys
@@ -112,14 +113,21 @@ async def _enable(client, db_session, test_settings) -> tuple[dict, FakeServers]
 
     fake = FakeServers()
     http = get_extension_runtime().loaded["npm"].ctx.http
-    mocked = httpx.AsyncClient(transport=httpx.MockTransport(fake.handler))
-    http._client = mocked
-    http._insecure_client = mocked
+    await _mock_npm_http(http, fake.handler)
     return headers, fake
 
 
-async def _configure(client, headers) -> None:
-    values = {"url": NPM_URL, "identity": "admin@home.example"}
+async def _mock_npm_http(http, handler) -> None:
+    for pooled in http._cookie_free_clients.values():
+        await pooled.aclose()
+    http._cookie_free_clients = {
+        insecure_tls: httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        for insecure_tls in (False, True)
+    }
+
+
+async def _configure(client, headers, **overrides) -> None:
+    values = {"url": NPM_URL, "identity": "admin@home.example", **overrides}
     saved = await client.put("/api/v1/extensions/npm/settings", json={"current_password": "correct-horse-battery", "values": values}, headers=headers)
     assert saved.status_code == 200, saved.text
     res = await client.put(
@@ -198,6 +206,18 @@ async def test_npm_with_address_but_without_password_says_what_is_missing(client
     npm = (await client.get("/api/v1/ext/npm/summary", headers=headers)).json()
     assert npm["state"] == "not_configured"
     assert "fehlt noch das Passwort" in npm["message"]
+    assert fake.requests == []
+
+
+@pytest.mark.asyncio
+async def test_npmplus_does_not_start_login_over_http(client, db_session, test_settings):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, login_type="npmplus")
+    response = await client.get("/api/v1/ext/npm/summary", headers=headers)
+    assert response.status_code == 200
+    status = response.json()
+    assert status["state"] == "not_configured" and status["invalid"]
+    assert "https://" in status["message"]
     assert fake.requests == []
 
 
@@ -311,8 +331,7 @@ async def test_redirects_are_clean_states_and_never_show_the_foreign_address(
         return httpx.Response(302, headers={"Location": location})
 
     loaded = get_extension_runtime().loaded["npm"]
-    http = loaded.ctx.http
-    http._client = http._insecure_client = httpx.AsyncClient(transport=httpx.MockTransport(redirect))
+    await _mock_npm_http(loaded.ctx.http, redirect)
 
     npm_res = await client.get("/api/v1/ext/npm/summary", headers=headers)
     assert npm_res.status_code == 200, npm_res.text
@@ -414,6 +433,36 @@ async def test_connection_test_checks_the_password_now_in_the_vault(client, db_s
     tested = (await client.post("/api/v1/extensions/npm/test", headers=headers)).json()
     assert tested["ok"] is True, tested
     assert sum(1 for r in fake.requests if r.url.path == "/api/tokens") == 3
+
+
+@pytest.mark.asyncio
+async def test_connection_test_keeps_the_login_rate_limit_for_its_target(client, db_session, test_settings):
+    headers, _ = await _enable(client, db_session, test_settings)
+    await _configure(client, headers)
+    login_targets = []
+
+    def rate_limited(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/tokens"
+        login_targets.append(request.url.host)
+        return httpx.Response(429, headers={"Retry-After": "180"})
+
+    await _mock_npm_http(get_extension_runtime().loaded["npm"].ctx.http, rate_limited)
+
+    async def check_connection() -> None:
+        tested = await client.post("/api/v1/extensions/npm/test", headers=headers)
+        assert tested.status_code == 200
+        result = tested.json()
+        assert result["ok"] is False and "zu viele Anmeldeversuche" in result["message"]
+
+    await check_connection()
+    await check_connection()
+    assert login_targets == ["npm.test"]
+
+    await _configure(client, headers, url="http://new-npm.test:81")
+    await check_connection()
+    await _configure(client, headers, url="http://NPM.test:81/nginx/proxy")
+    await check_connection()
+    assert login_targets == ["npm.test", "new-npm.test"]
 
 
 @pytest.mark.asyncio
@@ -581,8 +630,7 @@ async def test_update_moves_npm_out_of_network(client, db_session, test_settings
     assert runtime.scheduler.get("npm", "cert-watch") is not None
 
     fake = FakeServers()
-    http = runtime.loaded["npm"].ctx.http
-    http._client = http._insecure_client = httpx.AsyncClient(transport=httpx.MockTransport(fake.handler))
+    await _mock_npm_http(runtime.loaded["npm"].ctx.http, fake.handler)
     headers = await _login(client)
     body = (await client.get("/api/v1/ext/npm/summary", headers=headers)).json()
     assert body["state"] == "ok", body
@@ -639,6 +687,39 @@ async def _reader_texts(client, headers, viewer) -> str:
     loaded = get_extension_runtime().loaded["npm"]
     texts.append((await loaded.instance.health(loaded.ctx)).message or "")
     return "\n".join(texts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("login_error", "message"), [
+    ({"error": {"message": "upstream-only-diagnostic"}},
+     "Anmeldung beim Nginx Proxy Manager fehlgeschlagen (HTTP 500)."),
+    ({"error": "upstream-only-diagnostic"}, "Anmeldung beim Nginx Proxy Manager fehlgeschlagen (HTTP 500)."),
+    (None, "Nginx Proxy Manager meldet einen Fehler (HTTP 500)."),
+])
+async def test_npmplus_summary_shows_only_a_local_error_message(client, db_session, test_settings, login_error, message):
+    headers, _ = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, url="https://npm.test:81", login_type="npmplus")
+    viewer = await _viewer(client, headers)
+
+    def npmplus(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tokens":
+            if login_error is not None:
+                return httpx.Response(500, json=login_error)
+            return httpx.Response(200, json={}, headers={
+                "Set-Cookie": "__Host-Http-token=test-session; Path=/; Secure; HttpOnly",
+            })
+        assert request.url.path == "/api/nginx/certificates"
+        assert request.headers.get("Cookie") == "__Host-Http-token=test-session"
+        return httpx.Response(500, json={"error": {"message": "upstream-only-diagnostic"}})
+
+    loaded = get_extension_runtime().loaded["npm"]
+    await _mock_npm_http(loaded.ctx.http, npmplus)
+    response = await client.get("/api/v1/ext/npm/summary", headers=viewer)
+
+    assert response.status_code == 200
+    assert response.json()["state"] == "unreachable"
+    assert response.json()["message"] == message
+    assert "upstream-only-diagnostic" not in response.text
 
 
 @pytest.mark.asyncio
@@ -734,6 +815,74 @@ async def test_summary_uses_one_settings_snapshot_for_client_and_url(client, db_
     assert changed and (await original_get())["url"] == "http://new-npm.test:81"
     assert summary["url"] == NPM_URL
     assert DUMMY_PASSWORD not in json.dumps(summary) and DUMMY_USER not in json.dumps(summary)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pause_at", ["settings", "client"])
+async def test_paused_summary_skips_login_after_address_change(client, db_session, test_settings, monkeypatch, pause_at):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers)
+    loaded = get_extension_runtime().loaded["npm"]
+    service = loaded.instance._service
+    paused, resume = asyncio.Event(), asyncio.Event()
+
+    async def pause_once():
+        if not paused.is_set():
+            paused.set()
+            await resume.wait()
+
+    if pause_at == "settings":
+        original = loaded.ctx.settings.get
+
+        async def get_settings():
+            values = await original()
+            await pause_once()
+            return values
+
+        monkeypatch.setattr(loaded.ctx.settings, "get", get_settings)
+    else:
+        original_client = service.npm_client
+
+        async def get_client(settings=None):
+            npm = await original_client(settings)
+            await pause_once()
+            return npm
+
+        monkeypatch.setattr(service, "npm_client", get_client)
+
+    summary = asyncio.create_task(client.get("/api/v1/ext/npm/summary", headers=headers))
+    try:
+        await asyncio.wait_for(paused.wait(), timeout=5)
+        saved = await client.put(
+            "/api/v1/extensions/npm/settings", headers=headers,
+            json={"current_password": "correct-horse-battery", "values": {"url": "http://new-npm.test:81"}},
+        )
+        assert saved.status_code == 200
+        password = "anderes-testpasswort"
+        saved = await client.put(
+            "/api/v1/extensions/npm/secrets", headers=headers,
+            json={"label": "network-npm-password", "value": password},
+        )
+        assert saved.status_code == 204
+    finally:
+        resume.set()
+        result = await summary
+
+    assert fake.requests == []
+    assert result.status_code == 200 and result.json()["state"] != "ok"
+
+    def new_npm(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "new-npm.test"
+        if request.url.path == "/api/tokens":
+            if _body(request).get("secret") == password:
+                return httpx.Response(200, json={"token": "jwt-test"})
+            return httpx.Response(401)
+        assert request.headers.get("Authorization") == "Bearer jwt-test"
+        return httpx.Response(200, json=[])
+
+    await _mock_npm_http(loaded.ctx.http, new_npm)
+    result = await client.get("/api/v1/ext/npm/summary", headers=headers)
+    assert result.status_code == 200 and result.json()["state"] == "ok"
 
 
 @pytest.mark.asyncio

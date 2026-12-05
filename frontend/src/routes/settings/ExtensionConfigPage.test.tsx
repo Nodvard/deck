@@ -73,6 +73,46 @@ function renderConfig(extId = "demo") {
   );
 }
 
+it("behält die gespeicherten Einstellungen bei einer verspäteten Passwortantwort", async () => {
+  function snapshot(insecureTls: boolean, revision: string, passwordSet: boolean) {
+    const data = settings({ pw: passwordSet }, { server_url: "https://x", topic: "t", insecure_tls: insecureTls });
+    return {
+      ...data,
+      schema: {
+        ...SCHEMA,
+        properties: { ...SCHEMA.properties, insecure_tls: { type: "boolean", title: "Selbstsigniertes Zertifikat erlauben" } },
+      },
+      secrets: data.secrets.map((slot) => slot.label === "pw" ? { ...slot, target_revision: revision } : slot),
+    };
+  }
+  const pendingPassword = held();
+  const calls = mockApi({
+    "GET /extensions/demo": () => ext(),
+    "GET /extensions/demo/settings": () => snapshot(false, "vorher", false),
+    "PUT /extensions/demo/secrets": () => pendingPassword.promise,
+    "PUT /extensions/demo/settings": () => snapshot(true, "nachher", true),
+  });
+  renderConfig();
+
+  const row = await screen.findByTestId("secret-pw");
+  fireEvent.change(within(row).getByLabelText("Passwort"), { target: { value: "testpasswort" } });
+  fireEvent.click(within(row).getByRole("button", { name: "Speichern" }));
+  await waitFor(() => expect(calls.find((call) => call.url === "/extensions/demo/secrets")?.body)
+    .toMatchObject({ label: "pw", target_revision: "vorher" }));
+
+  const tls = screen.getByRole("switch", { name: "Selbstsigniertes Zertifikat erlauben" });
+  fireEvent.click(tls);
+  const save = screen.getAllByRole("button", { name: "Speichern" })[0];
+  fireEvent.click(save);
+  await screen.findByText("Einstellungen gespeichert.");
+  expect(save).toBeDisabled();
+
+  await releaseNow(pendingPassword, undefined);
+  expect(tls).toBeChecked();
+  expect(save).toBeDisabled();
+  expect(within(screen.getByTestId("secret-pw")).getByText("Hinterlegt")).toBeInTheDocument();
+});
+
 describe("Anleitung zur Erweiterung", () => {
   it.each([["proxmox", "42-proxmox-verbinden"], ["ntfy", "5-push-nachrichten-ntfy"]])("%s: Link zum passenden Abschnitt der Anleitung", async (id, anchor) => {
     mockApi({
@@ -267,6 +307,58 @@ describe("Zugangsdaten in der Verbindungskarte", () => {
     expect(within(pw).queryByLabelText("Passwort")).toBeNull();
   });
 
+  it("speichert Zugangsdaten mit dem Zielstand aus den geladenen Einstellungen", async () => {
+    const targetRevision = "a".repeat(64);
+    const displayed = settings({ pw: true });
+    const calls = mockApi({
+      "GET /extensions/demo": () => ext(),
+      "GET /extensions/demo/settings": () => ({
+        ...displayed, secrets: displayed.secrets.map((slot) => ({ ...slot, target_revision: targetRevision })),
+      }),
+      "PUT /extensions/demo/secrets": () => new Response(
+        JSON.stringify({ detail: "Das Ziel wurde geändert. Bitte die Seite neu laden." }), { status: 409 },
+      ),
+    });
+    renderConfig();
+    const pw = await screen.findByTestId("secret-pw");
+    fireEvent.click(within(pw).getByRole("button", { name: "Ersetzen" }));
+    fireEvent.change(within(pw).getByLabelText("Passwort"), { target: { value: "fixture-value" } });
+    fireEvent.click(within(pw).getByRole("button", { name: "Ersetzen" }));
+    await within(pw).findByText(/Bitte die Seite neu laden/);
+    expect(calls.find((call) => call.method === "PUT")?.body).toEqual({
+      label: "pw", value: "fixture-value", target_revision: targetRevision,
+    });
+  });
+
+  it.each([false, true])("Passwortentwurf nach dem Speichern (Ziel geändert: %s)", async (targetChanged) => {
+    const initial = settings();
+    const withRevision = (data: ReturnType<typeof settings>, revision: string) => ({
+      ...data, secrets: data.secrets.map((slot) => slot.label === "pw" ? { ...slot, target_revision: revision } : slot),
+    });
+    const oldRevision = "a".repeat(64);
+    const savedServer = targetChanged ? "https://new.example" : "https://x";
+    const calls = mockApi({
+      "GET /extensions/demo": () => ext(),
+      "GET /extensions/demo/settings": () => withRevision(initial, oldRevision),
+      "PUT /extensions/demo/settings": () => withRevision(
+        settings({}, { server_url: savedServer, topic: "neu" }), targetChanged ? "b".repeat(64) : oldRevision,
+      ),
+    });
+    renderConfig();
+    fireEvent.change(await screen.findByLabelText("Passwort"), { target: { value: "fixture-value" } });
+    fireEvent.change(screen.getByLabelText(/^Thema/), { target: { value: "neu" } });
+    fireEvent.click(screen.getAllByRole("button", { name: "Speichern" })[0]);
+    await screen.findByText("Einstellungen gespeichert.");
+
+    const row = within(screen.getByTestId("secret-pw"));
+    const saveSecret = row.getByRole("button", { name: "Speichern" });
+    expect(calls.filter((call) => call.method === "PUT").map((call) => call.body)).toEqual([{ values: { topic: "neu" } }]);
+    expect(screen.getByLabelText(/^Server/)).toHaveValue(savedServer);
+    expect(row.getByLabelText("Passwort")).toHaveValue(targetChanged ? "" : "fixture-value");
+    if (targetChanged) expect(saveSecret).toBeDisabled();
+    else expect(saveSecret).toBeEnabled();
+  });
+
   it("ein gespeichertes Geheimnis ersetzt der Kern erst mit dem Passwort aus dem Dialog", async () => {
     const confirmRequired = () => new Response(
       JSON.stringify({ detail: "Hier sind schon Zugangsdaten hinterlegt. Zum Ersetzen bitte das aktuelle Passwort eingeben.", code: "confirm_required", two_factor: true }),
@@ -315,10 +407,13 @@ describe("Zugangsdaten in der Verbindungskarte", () => {
     expect(within(pw).queryByText("Ersetzt.")).toBeNull();
   });
 
-  it("entfernt ein Geheimnis erst nach Rückfrage", async () => {
+  it.each([undefined, "a".repeat(64)])("entfernt ein Geheimnis erst nach Rückfrage (Zielstand: %s)", async (revision) => {
+    const displayed = settings({ pw: true });
     const calls = mockApi({
       "GET /extensions/demo": () => ext(),
-      "GET /extensions/demo/settings": () => settings({ pw: true }),
+      "GET /extensions/demo/settings": () => ({
+        ...displayed, secrets: displayed.secrets.map((slot) => slot.label === "pw" ? { ...slot, target_revision: revision } : slot),
+      }),
       "DELETE /extensions/demo/secrets": () => undefined,
     });
     renderConfig();
@@ -329,7 +424,8 @@ describe("Zugangsdaten in der Verbindungskarte", () => {
     expect(calls.some((c) => c.method === "DELETE")).toBe(false);
     fireEvent.click(within(dialog).getByRole("button", { name: "Entfernen" }));
     await within(pw).findByText("Entfernt.");
-    expect(calls.find((c) => c.method === "DELETE")?.url).toBe("/extensions/demo/secrets?label=pw");
+    const suffix = revision ? `&target_revision=${revision}` : "";
+    expect(calls.find((c) => c.method === "DELETE")?.url).toBe(`/extensions/demo/secrets?label=pw${suffix}`);
     expect(within(pw).getByText("Fehlt")).toBeInTheDocument();
     expect(within(pw).getByLabelText("Passwort")).toBeInTheDocument(); // gleich neu eintragbar
   });

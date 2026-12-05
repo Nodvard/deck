@@ -4,6 +4,7 @@ ausfuehren oder bestaetigen duerfen -- in der API (`/actions`) und im WebSocket-
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
@@ -145,9 +146,11 @@ def test_redact_action_event_keeps_everything_but_the_command():
 class _Socket:
     def __init__(self) -> None:
         self.sent: list[dict] = []
+        self.received = asyncio.Event()
 
     async def send_json(self, data: dict) -> None:
         self.sent.append(data)
+        self.received.set()
 
 
 @pytest.mark.asyncio
@@ -168,13 +171,16 @@ async def test_hub_sends_the_reduced_payload_without_full_permission():
 
 
 @pytest.mark.asyncio
-async def test_event_bus_gives_viewers_no_command_but_handlers_and_admins_get_it():
+@pytest.mark.parametrize("name", ["action.executed", "action.corrected"])
+async def test_event_bus_gives_viewers_no_command_but_handlers_and_admins_get_it(name):
     reset_ws_hub()
     from nodvard_deck.core.ws_hub import get_ws_hub
 
     hub = get_ws_hub()
-    viewer, operator = _Socket(), _Socket()
-    for sock, perms in ((viewer, ["hosts.read"]), (operator, ["hosts.read", "hosts.execute"])):
+    viewer, operator, admin = _Socket(), _Socket(), _Socket()
+    for sock, perms in (
+        (viewer, ["hosts.read"]), (operator, ["hosts.read", "hosts.execute"]), (admin, ["*"]),
+    ):
         hub.subscribe(hub.connect(sock, user_id="u", permissions=perms), "events")
 
     seen: list[dict] = []
@@ -185,16 +191,20 @@ async def test_event_bus_gives_viewers_no_command_but_handlers_and_admins_get_it
     bus = get_event_bus()
     bus.subscribe("action.*", handler)
     payload = {"action_id": "a1", "action_type": "shell.exec", "host_id": "h1", "payload": {"command": SECRET_COMMAND}, "outcome": "success"}
-    await bus.publish(Event(name="action.executed", payload=payload))
+    try:
+        await bus.publish(Event(name=name, payload=payload))
+        async with asyncio.timeout(1):
+            await asyncio.gather(*(sock.received.wait() for sock in (viewer, operator, admin)))
 
-    # Handler im Prozess (z. B. die Skripte-Erweiterung) bekommen den vollen Payload.
-    assert seen[0]["payload"]["command"] == SECRET_COMMAND
-    assert SECRET_COMMAND not in json.dumps(viewer.sent)
-    assert viewer.sent[0]["payload"]["data"]["payload_hidden"] is True
-    assert viewer.sent[0]["payload"]["data"]["action_id"] == "a1"
-    assert operator.sent[0]["payload"]["data"]["payload"]["command"] == SECRET_COMMAND
-    bus.unsubscribe("action.*", handler)
-    reset_ws_hub()
+        assert seen[0]["payload"]["command"] == SECRET_COMMAND
+        assert SECRET_COMMAND not in json.dumps(viewer.sent)
+        assert viewer.sent[0]["payload"]["data"]["payload_hidden"] is True
+        assert viewer.sent[0]["payload"]["data"]["action_id"] == "a1"
+        assert operator.sent[0]["payload"]["data"]["payload"]["command"] == SECRET_COMMAND
+        assert admin.sent[0]["payload"]["data"]["payload"]["command"] == SECRET_COMMAND
+    finally:
+        bus.unsubscribe("action.*", handler)
+        reset_ws_hub()
 
 
 def test_show_payload_must_be_given_explicitly():

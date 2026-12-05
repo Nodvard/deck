@@ -96,6 +96,7 @@ class JobRun(Base, IdMixin):
     """Zeigt auf /data/runs/<id>.log: Skriptausgaben sind unbegrenzt groß, Datenbankzeilen sollten es nicht sein."""
 
     error: Mapped[str | None] = mapped_column(Text)
+    output_permissions: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True))
     actor: Mapped[dict] = mapped_column(JSON, default=dict)
     correlation_id: Mapped[str | None] = mapped_column(String(36))
 

@@ -133,7 +133,7 @@ class _Ctx:
     async def _get(self, host_id):
         return self._host
 
-    async def _run(self, host, command, timeout_s=60):
+    async def _run(self, host, command, timeout_s=60, *, terminal_controls=False):
         return SimpleNamespace(exit_code=0, stdout=self._stdout, stderr="", duration_ms=5)
 
     @asynccontextmanager

@@ -85,6 +85,62 @@ describe("waitForAction", () => {
     await expect(done).resolves.toMatchObject({ status: "failed" });
   });
 
+  it("liefert beim Statusabgleich die erste erfolgreiche Antwort, auch wenn die Aktion noch läuft", async () => {
+    const urls = stubSteps([
+      { status: 503 },
+      { status: 200, body: { id: "a1", status: "executing" } },
+    ]);
+    const done = waitForAction("a1", { phase: "status", maxMs: 10_000 });
+    expect(urls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(3000);
+    await expect(done).resolves.toMatchObject({ status: "executing" });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(urls).toHaveLength(2);
+  });
+
+  it("beendet einen weiter fehlschlagenden Statusabgleich innerhalb seiner Frist", async () => {
+    const urls = stubSteps([{ status: 503 }]);
+    const caught = waitForAction("a1", { phase: "status", maxMs: 10_000 }).catch((err: unknown) => err);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await caught).toBeInstanceOf(ActionWaitTimeout);
+    const before = urls.length;
+    expect(before).toBeGreaterThan(1);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(urls).toHaveLength(before);
+  });
+
+  it("findet eine Freigabe auch nach mehr als 30 Sekunden ohne Serverantwort", async () => {
+    stubSteps([
+      ...Array.from({ length: 11 }, () => new TypeError("Verbindung unterbrochen")),
+      { status: 200, body: { id: "a1", status: "proposed" } },
+      { status: 200, body: { id: "a1", status: "executing" } },
+    ]);
+    const done = waitForAction("a1", { phase: "approval" });
+    await vi.advanceTimersByTimeAsync(36_000);
+    await expect(done).resolves.toMatchObject({ status: "executing" });
+  });
+
+  it("hört nach 30 Sekunden auf, wenn die Freigabe offen bleibt", async () => {
+    const urls = stubSteps([{ status: 200, body: { id: "a1", status: "proposed" } }]);
+    const caught = waitForAction("a1", { phase: "approval" }).catch((err: unknown) => err);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(await caught).toBeInstanceOf(ActionWaitTimeout);
+    const before = urls.length;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(urls).toHaveLength(before);
+  });
+
+  it("findet eine Freigabe nach einem Ausfall, der auf einen offenen Vorschlag folgt", async () => {
+    stubSteps([
+      { status: 200, body: { id: "a1", status: "proposed" } },
+      ...Array.from({ length: 11 }, () => new TypeError("Verbindung unterbrochen")),
+      { status: 200, body: { id: "a1", status: "succeeded" } },
+    ]);
+    const done = waitForAction("a1", { phase: "approval" }).catch((err: unknown) => err);
+    await vi.advanceTimersByTimeAsync(36_000);
+    expect(await done).toMatchObject({ status: "succeeded" });
+  });
+
   it("gibt bei 4xx sofort auf", async () => {
     stubSteps([{ status: 404, body: { detail: "Unbekannte Aktion." } }]);
     const done = waitForAction("a1");

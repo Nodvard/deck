@@ -643,6 +643,86 @@ async def test_transfer_marks_run_as_failed_when_the_target_write_raises(client,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("protected_source", ["src", "dst"])
+async def test_transfer_error_requires_execute_and_both_source_permissions(client, db_session, protected_source):
+    import asyncio
+    from types import SimpleNamespace
+
+    from nodvard_deck.core.security import hash_password
+    from nodvard_deck.core.ws_hub import get_ws_hub
+    from nodvard_deck.models import Role, RolePermission, User
+
+    fail_transfer = asyncio.Event()
+    reason = "Dateiübertragung in der Testquelle fehlgeschlagen."
+
+    class _TransferError(Exception):
+        readable = True
+
+    class _FailingTarget(_FakeFileSource):
+        async def open_write(self, path, stream, *, size=None):
+            await fail_transfer.wait()
+            raise _TransferError(reason)
+
+    src, dst = _FakeFileSource("src"), _FailingTarget("dst")
+    src.required_permission = "files.nextcloud" if protected_source == "src" else "files.read"
+    dst.required_permission = "files.nextcloud" if protected_source == "dst" else "files.read"
+    _register(src, dst)
+    token = await _bootstrap_owner(client)
+    permissions = {
+        "viewer": ["files.read", "jobs.read", "files.nextcloud"],
+        "executor": ["files.read", "jobs.read", "hosts.execute"],
+        "reader": ["files.read", "jobs.read", "hosts.execute", "files.nextcloud"],
+    }
+    accounts = {}
+    password = "test-files-role-password"
+    for name, rights in permissions.items():
+        db_session.add(User(
+            username=name, password_hash=hash_password(password),
+            roles=[Role(name=f"transfer-{name}", permissions=[RolePermission(permission=right) for right in rights])],
+        ))
+    await db_session.commit()
+    for name in permissions:
+        login = await client.post("/api/v1/auth/login", json={"username": name, "password": password})
+        assert login.status_code == 200
+        accounts[name] = _auth_header(login.json()["access_token"])
+
+    res = await client.post(
+        "/api/v1/files/transfer",
+        json={"from": {"source": "src", "path": "/notes.txt"}, "to": {"source": "dst", "path": "/copy.txt"}},
+        headers=_auth_header(token),
+    )
+    assert res.status_code == 200, res.text
+    run_id = res.json()["run_id"]
+    channel = f"runs.{run_id}"
+
+    hub = get_ws_hub()
+    messages = {name: asyncio.Queue() for name in permissions}
+    for name, rights in permissions.items():
+        connection = hub.connect(SimpleNamespace(send_json=messages[name].put), user_id=name, permissions=rights)
+        hub.subscribe(connection, channel)
+    fail_transfer.set()
+
+    for name, inbox in messages.items():
+        can_read = name == "reader"
+        error = reason if can_read else None
+        event = await asyncio.wait_for(inbox.get(), timeout=5)
+        expected_payload = {"status": "failed", "error": error}
+        if not can_read:
+            expected_payload["output_hidden"] = True
+        assert event == {"type": "event", "channel": channel, "payload": expected_payload}, name
+
+        detail = await client.get(f"/api/v1/runs/{run_id}", headers=accounts[name])
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["status"] == "failed"
+        assert detail.json()["error"] == error, name
+        assert detail.json()["output_hidden"] is not can_read, name
+
+        output = await client.get(f"/api/v1/runs/{run_id}/output", headers=accounts[name])
+        assert output.status_code == 200, output.text
+        assert output.headers["X-Output-Hidden"] == ("false" if can_read else "true"), name
+
+
+@pytest.mark.asyncio
 async def test_files_endpoints_require_authentication(client, db_session):
     _register(_FakeFileSource("fake"))
     unauthenticated = await client.get("/api/v1/files/sources")

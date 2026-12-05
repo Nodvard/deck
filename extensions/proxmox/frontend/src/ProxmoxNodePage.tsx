@@ -5,7 +5,7 @@ import { CARD_BODY, CARD_CELL, CARD_CELL_PLAIN, CARD_HEAD, CARD_ROW, CARD_TABLE 
  * bestätigt die Seite nur selbst, wenn der Nutzer `actions.approve:<risk>` hat (der Dialog davor ist die Freigabe).
  */
 import { styleRef } from "../../../_shared/frontend/src/csp";
-import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent, ReactNode } from "react";
 
 import { ACTION_STATUS_LABEL, type ActionState, isActionRunning, runAction, RUNNING_IN_BACKGROUND } from "../../../_shared/frontend/src/actions";
@@ -28,6 +28,7 @@ import { ProxmoxConnect } from "./ProxmoxConnect";
 
 /** Wie lange nach dem Verbinden die Seite noch einmal nachlädt (das Einlesen läuft dann im Hintergrund). */
 const RELOAD_AFTER_CONNECT_MS = 5000;
+const GUEST_REFRESH_MS = 15_000;
 
 interface ConnectionOut {
   name: string;
@@ -48,6 +49,82 @@ interface HostOut {
   status: string;
   kind: string | null;
   provider_ref: string | null;
+  metadata?: GuestListState;
+}
+
+interface GuestState {
+  template?: boolean;
+  lock?: string | null;
+  observed_at?: number | null;
+}
+
+interface GuestObservation {
+  source: string;
+  order: number;
+}
+
+interface GuestListState extends GuestState {
+  observation?: GuestObservation | null;
+}
+
+interface GuestDetailState extends GuestState {
+  template_observation?: GuestObservation;
+  lock_observation?: GuestObservation;
+}
+
+interface ListedHost extends HostOut {
+  metadata: GuestListState;
+  detailState?: GuestDetailState;
+}
+
+interface LiveGuestState {
+  hostId: string;
+  listState: GuestListState;
+  details: GuestDetailState;
+}
+
+function currentDetailState(details: GuestDetailState, list: GuestListState, sameObservation: boolean): GuestDetailState | undefined {
+  function isCurrent(observation?: GuestObservation): boolean {
+    if (observation && list.observation && observation.source === list.observation.source) {
+      return observation.order >= list.observation.order;
+    }
+    if (!observation && !list.observation && details.observed_at != null && list.observed_at != null) {
+      return details.observed_at >= list.observed_at;
+    }
+    return sameObservation;
+  }
+
+  const template = isCurrent(details.template_observation) ? details.template : undefined;
+  const lock = isCurrent(details.lock_observation) ? details.lock : undefined;
+  return template === undefined && lock === undefined ? undefined : { ...details, template, lock };
+}
+
+function guestState({ metadata, detailState }: ListedHost): GuestState {
+  if (!detailState) return metadata;
+  return {
+    template: detailState.template ?? metadata.template,
+    lock: detailState.lock === undefined ? metadata.lock : detailState.lock,
+  };
+}
+
+function isGuestActionBlocked(state: GuestState, actionType: string): boolean {
+  return Boolean(state.template || (state.lock && !(state.lock === "suspended" && actionType === "vm.start")));
+}
+
+const LOCK_LABEL = new Map([
+  ["backup", "Backup"], ["clone", "Klonen"], ["create", "Anlegen"], ["import", "Import"], ["migrate", "Migration"],
+  ["rollback", "Zurückrollen"], ["snapshot", "Snapshot"], ["snapshot-delete", "Snapshot löschen"],
+  ["suspending", "Anhalten"], ["suspended", "Angehalten"], ["mounted", "Eingehängt"], ["fstrim", "TRIM"],
+]);
+
+function GuestBadges({ template, lock }: GuestState): JSX.Element {
+  const lockLabel = typeof lock === "string" ? LOCK_LABEL.get(lock) ?? lock : null;
+  return (
+    <>
+      {template && <span className="ml-2 rounded bg-white/10 px-1.5 text-xs">Vorlage</span>}
+      {lockLabel && <span className="ml-2 text-xs text-amber-300">Gesperrt: {lockLabel}</span>}
+    </>
+  );
 }
 
 interface MetricsOut {
@@ -141,8 +218,8 @@ function scrollToElement(id: string): void {
   document.getElementById(id)?.scrollIntoView?.({ block: "center", behavior: "smooth" });
 }
 
-/** Proxmox-Größen: gebrochene Werte mit einer Nachkommastelle, ganze ohne („3.6 GB“, „2 GB“). */
-const formatBytes = (n: number): string => formatSize(n, { fixed: true });
+/** Proxmox-Größen: eine Nachkommastelle, ganze Werte ohne. */
+const formatBytes = (n: number): string => formatSize(n, { fixed: true }).replace(".", ",");
 
 function formatUptime(seconds: number): string {
   if (seconds <= 0) return "–";
@@ -499,8 +576,9 @@ function TaskRow({ task }: { task: TaskOut }): JSX.Element {
     }
   }
 
-  const statusClass = task.running ? "text-amber-300" : task.ok ? "text-emerald-300" : "text-red-300";
-  const statusText = task.running ? "läuft" : task.ok ? "OK" : task.status ?? "Fehler";
+  const warnings = /^WARNINGS(?:: \d+)?$/.test(task.status ?? "");
+  const statusClass = task.running || warnings ? "text-amber-300" : task.ok ? "text-emerald-300" : task.status ? "text-red-300" : "opacity-60";
+  const statusText = task.running ? "läuft" : warnings ? task.status!.replace("WARNINGS", "Warnungen") : task.ok ? "OK" : task.status || "unbekannt";
   return (
     <>
       <tr role="row" className={`${CARD_ROW} cursor-pointer hover:bg-white/5`} onClick={() => void toggle()} data-testid={`task-${task.upid}`}>
@@ -576,7 +654,7 @@ interface GuestNic {
   ips: string[];
 }
 
-interface GuestDetails {
+interface GuestDetails extends GuestDetailState {
   kind: "qemu" | "lxc";
   cores: number;
   sockets: number | null;
@@ -603,7 +681,17 @@ interface GuestDetails {
 
 function formatMb(mb: number | null): string {
   if (mb == null) return "?";
-  return mb >= 1024 ? `${(mb / 1024).toFixed(mb % 1024 === 0 ? 0 : 1)} GB` : `${mb} MB`;
+  return formatBytes(mb * 1024 ** 2);
+}
+
+function formatDiskSize(size: string | null): string {
+  if (size == null) return "?";
+  const match = /^([0-9]+(?:\.[0-9]+)?)([KMGT])?$/i.exec(size);
+  if (!match) return size;
+  const [, value, suffix] = match;
+  const unit = suffix ? "KMGT".indexOf(suffix.toUpperCase()) + 1 : 0;
+  const bytes = Number(value) * 1024 ** unit;
+  return Number.isFinite(bytes) && (bytes === 0 || bytes >= 1) ? formatBytes(bytes) : size;
 }
 
 function diskLabel(d: GuestDisk): string {
@@ -617,7 +705,7 @@ function diskLabel(d: GuestDisk): string {
     case "unused":
       return `Nicht zugeordnet: ${d.storage}:${d.volume}`;
     default:
-      return `${d.size ?? "?"} auf ${d.storage ?? "?"}${d.mountpoint ? ` → ${d.mountpoint}` : ""}`;
+      return `${formatDiskSize(d.size)} auf ${d.storage ?? "?"}${d.mountpoint ? ` → ${d.mountpoint}` : ""}`;
   }
 }
 
@@ -665,22 +753,31 @@ export function editChanges(kind: GuestDetails["kind"], before: EditValues, afte
  * Hardware ändern (Kerne, RAM, Autostart ...) über das Aktions-Gate (`vm.config_set`); Disks, Netzwerk und Durchreichungen
  * bleiben bewusst in Proxmox.
  */
-function GuestEditForm({ hostId, details, onDone }: { hostId: string; details: GuestDetails; onDone: (message: string | null) => void }): JSX.Element {
+function GuestEditForm({ hostId, details, blocked, onDone }: {
+  hostId: string;
+  details: GuestDetails;
+  blocked: boolean;
+  onDone: (message: string | null) => void;
+}): JSX.Element {
   const unmountSignal = useUnmountSignal();
-  const initial = toEditValues(details);
+  const [initial] = useState(() => toEditValues(details));
   const [values, setValues] = useState<EditValues>(initial);
   const [busy, setBusy] = useState(false);
+  const latestBlocked = useRef(blocked);
+  useLayoutEffect(() => {
+    latestBlocked.current = blocked;
+  }, [blocked]);
   const changes = editChanges(details.kind, initial, values);
   const changed = Object.keys(changes);
 
   async function save(e: FormEvent) {
     e.preventDefault();
-    if (changed.length === 0) return;
+    if (blocked || changed.length === 0) return;
     const summary = changed
       .map((k) => `${EDIT_LABEL[k as EditKey].replace(/ \(MB\)$/, "")}: ${k === "onboot" ? (initial.onboot ? "an" : "aus") : initial[k as Exclude<EditKey, "onboot">] || "keine"} → ${k === "onboot" ? (values.onboot ? "an" : "aus") : values[k as Exclude<EditKey, "onboot">] || "keine"}`)
       .join(", ");
     const ok = await deck().confirmDialog(`Hardware ändern – ${summary}? Manches greift erst nach einem Neustart des Gasts.`, { confirmLabel: "Ändern" });
-    if (!ok) return;
+    if (!ok || latestBlocked.current) return;
     setBusy(true);
     try {
       const { action, approved } = await runAction(`/hosts/${hostId}/actions/vm.config_set`, {
@@ -729,7 +826,7 @@ function GuestEditForm({ hostId, details, onDone }: { hostId: string; details: G
             </label>
           ),
         )}
-        <button type="submit" disabled={busy || changed.length === 0} className="rounded bg-white/15 px-3 py-1 hover:bg-white/25 disabled:opacity-40">
+        <button type="submit" disabled={busy || blocked || changed.length === 0} className="rounded bg-white/15 px-3 py-1 hover:bg-white/25 disabled:opacity-40">
           {busy ? "…" : "Speichern"}
         </button>
         <button type="button" onClick={() => onDone(null)} className="rounded px-2 py-1 opacity-70 hover:opacity-100">
@@ -743,32 +840,65 @@ function GuestEditForm({ hostId, details, onDone }: { hostId: string; details: G
 
 /** Hardware-Überblick eines Gasts, wie im Reiter „Hardware“ von Proxmox; ändern lässt sich nur, was `GuestEditForm`
  * anbietet. */
-function GuestDetailsPanel({ hostId }: { hostId: string }): JSX.Element {
+function GuestDetailsPanel({ hostId, state, listState, refreshKey, onGuestState }: {
+  hostId: string;
+  state: GuestState;
+  listState: GuestListState;
+  refreshKey: number;
+  onGuestState: (state: LiveGuestState) => void;
+}): JSX.Element {
   const [details, setDetails] = useState<GuestDetails | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [editMessage, setEditMessage] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+  const refreshDetails = useRef<((state: GuestListState) => void) | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    authedFetch(`/ext/proxmox/guests/${hostId}/details`)
-      .then(async (res) => {
+    let loading = false;
+    let queued: GuestListState | null = null;
+    async function loadDetails(requestListState: GuestListState) {
+      if (loading) {
+        queued = requestListState;
+        return;
+      }
+      loading = true;
+      try {
+        const res = await authedFetch(`/ext/proxmox/guests/${hostId}/details`);
         if (!res.ok) throw new Error(await errorText(res));
-        return res.json() as Promise<GuestDetails>;
-      })
-      .then((data) => {
-        if (!cancelled) setDetails(data);
-      })
-      .catch((err: unknown) => {
+        const data = await res.json() as GuestDetails;
+        if (!cancelled) {
+          setDetails(data);
+          setError(null);
+          const { template, lock, observed_at, template_observation, lock_observation } = data;
+          onGuestState({ hostId, listState: requestListState, details: { template, lock, observed_at, template_observation, lock_observation } });
+        }
+      } catch (err: unknown) {
         if (!cancelled) setError(err instanceof Error ? err.message : String(err));
-      });
+      } finally {
+        loading = false;
+        // Mehrere Aktualisierungstakte warten gemeinsam auf die laufende Antwort.
+        if (!cancelled && queued) {
+          const nextListState = queued;
+          queued = null;
+          void loadDetails(nextListState);
+        }
+      }
+    }
+    refreshDetails.current = (requestListState) => void loadDetails(requestListState);
     return () => {
       cancelled = true;
+      refreshDetails.current = null;
     };
-  }, [hostId, reloadKey]);
+  }, [hostId, reloadKey, onGuestState]);
 
-  if (error) return <p className="mt-2 text-xs text-red-400">Details nicht verfügbar: {error}</p>;
+  useEffect(() => {
+    refreshDetails.current?.(listState);
+  }, [hostId, reloadKey, refreshKey, listState]);
+
+  const loadError = error ? <p className="mt-2 text-xs text-red-400">Details nicht verfügbar: {error}</p> : null;
+  if (loadError && (!details || !editing)) return loadError;
   if (!details) return <p className="mt-2 text-xs opacity-60">Lade Details …</p>;
 
   const d = details;
@@ -780,8 +910,10 @@ function GuestDetailsPanel({ hostId }: { hostId: string }): JSX.Element {
       : `${formatMb(d.memory_mb)}${d.swap_mb ? ` + ${formatMb(d.swap_mb)} Swap` : ""}`;
   return (
     <div className="mt-2 text-xs" data-testid={`details-${hostId}`}>
+      {loadError}
+      <GuestBadges {...state} />
       {deck().hasPermission("hosts.execute") && !editing && (
-        <button type="button" onClick={() => { setEditMessage(null); setEditing(true); }} className="mb-2 px-2 py-1 border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition">
+        <button type="button" disabled={!!state.lock} onClick={() => { setEditMessage(null); setEditing(true); }} className="mb-2 px-2 py-1 border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition disabled:opacity-40">
           Hardware ändern
         </button>
       )}
@@ -789,6 +921,7 @@ function GuestDetailsPanel({ hostId }: { hostId: string }): JSX.Element {
         <GuestEditForm
           hostId={hostId}
           details={d}
+          blocked={!!state.lock}
           onDone={(message) => {
             setEditing(false);
             setEditMessage(message);
@@ -1050,7 +1183,7 @@ function NodeCard({
         {open ? "▾" : "▸"}
       </button>
       <span className="font-medium">{node.display_name}</span>{" "}
-      <span className="opacity-60">(Knoten) – {HOST_STATUS_LABEL[node.status] ?? node.status}</span>
+      <span className={node.status === "down" ? "text-red-300" : "opacity-60"}>(Knoten) · {node.status === "down" ? "nicht erreichbar" : HOST_STATUS_LABEL[node.status] ?? node.status}</span>
       {updates && !updates.error && updates.tone !== "good" && (
         <button
           type="button"
@@ -1430,7 +1563,7 @@ export function ProxmoxNodePage(): JSX.Element {
   // Ein Wechsel per Hand beendet den Sprung von einer anderen Seite: sonst markierte z. B. „VMs & LXC“
   // nach der Speicher-Meldung noch den Knoten und klappte ihn (mit SMART-Abfrage) auf.
   const setTab = useCallback((id: TabId) => updateUrl({ tab: id, host: null, tasks: null }), [updateUrl]);
-  const [hosts, setHosts] = useState<HostOut[] | null>(null);
+  const [hosts, setHosts] = useState<ListedHost[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   // Mehrere Aktionen laufen gleichzeitig (z. B. mehrere Gäste herunterfahren, bis zu ~190 s): jeder Knopf bleibt bis zum
   // Ende seiner Aktion gesperrt, jede hat ihre eigene Meldung. Eine Meldung entsteht erst, wenn ihre Aktion fertig ist;
@@ -1447,6 +1580,19 @@ export function ProxmoxNodePage(): JSX.Element {
   // Filter des Aufgabenverlaufs; entfernen nimmt nur `tasks` aus der Adresse.
   const taskFocus = focusTasks ? focusHost : null;
   const [snapshotRefresh, setSnapshotRefresh] = useState(0);
+  const [guestRefresh, setGuestRefresh] = useState(0);
+  const rememberGuestState = useCallback(({ hostId, listState, details }: LiveGuestState) => {
+    setHosts((previous) => previous?.map((host) => {
+      if (host.id !== hostId) return host;
+      const detailState = currentDetailState(details, host.metadata, host.metadata === listState);
+      return detailState ? { ...host, detailState } : host;
+    }) ?? null);
+  }, []);
+  const latestHosts = useRef(hosts);
+  useLayoutEffect(() => {
+    latestHosts.current = hosts;
+  }, [hosts]);
+  const latestHostRequest = useRef(0);
   const [storage, setStorage] = useState<StoragePool[] | null>(null);
   const [tasks, setTasks] = useState<TaskOut[] | null>(null);
   const [updates, setUpdates] = useState<NodeUpdates[] | null>(null);
@@ -1537,14 +1683,47 @@ export function ProxmoxNodePage(): JSX.Element {
   }, [loadStorage]);
 
   const load = useCallback(() => {
+    const request = ++latestHostRequest.current;
     setError(null);
-    fetchJson<HostOut[]>("/hosts?tag=proxmox")
-      .then(setHosts)
-      .catch((err: unknown) => setError(errorMessage(err)));
+    return fetchJson<HostOut[]>("/hosts?tag=proxmox")
+      .then((rows) => {
+        if (request !== latestHostRequest.current) return;
+        setHosts((previous) => {
+          const previousById = new Map(previous?.map((host) => [host.id, host] as const));
+          return rows.map((host) => {
+            const before = previousById.get(host.id);
+            const metadata = host.metadata ?? {};
+            const sameObservation = before !== undefined && before.metadata.observed_at === metadata.observed_at &&
+              before.metadata.observation?.source === metadata.observation?.source &&
+              before.metadata.observation?.order === metadata.observation?.order &&
+              before.metadata.template === metadata.template && before.metadata.lock === metadata.lock;
+            const details = before?.detailState;
+            return {
+              ...host,
+              metadata: sameObservation ? before.metadata : metadata,
+              detailState: details && currentDetailState(details, metadata, sameObservation),
+            };
+          });
+        });
+        setGuestRefresh((n) => n + 1);
+      })
+      .catch((err: unknown) => {
+        if (request === latestHostRequest.current) setError(errorMessage(err));
+      });
   }, []);
 
   useEffect(() => {
-    load();
+    let cancelled = false;
+    let timer: number | undefined;
+    async function refresh() {
+      await load();
+      if (!cancelled) timer = window.setTimeout(() => void refresh(), GUEST_REFRESH_MS);
+    }
+    void refresh();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [load]);
 
   // Nach „Mit Passwort verbinden“ liest Nodvard Deck im Hintergrund ein: nach ein paar Sekunden noch einmal nachsehen.
@@ -1601,6 +1780,8 @@ export function ProxmoxNodePage(): JSX.Element {
       const ok = await deck().confirmDialog(`"${hostLabel}" ${confirmText}`, { danger: dangerConfirm });
       if (!ok) return;
     }
+    const host = latestHosts.current?.find((candidate) => candidate.id === hostId);
+    if (!host || isGuestActionBlocked(guestState(host), actionType)) return;
     // Snapshot-Aktionen desselben Gasts laufen nebeneinander: der Snapshot gehört in den Schlüssel, sonst überschreiben sich
     // Meldung und Sperre gegenseitig.
     const snapname = typeof payload.snapname === "string" && payload.snapname ? payload.snapname : undefined;
@@ -1643,7 +1824,7 @@ export function ProxmoxNodePage(): JSX.Element {
   }
 
   if (!hosts && !error) return <div className="p-6 text-sm opacity-60">Lade …</div>;
-  if (error) {
+  if (error && !hosts) {
     return (
       <div className="mx-auto w-full max-w-7xl p-4 sm:p-6">
         <LoadError what="Die Liste der Proxmox-Server" error={error} onRetry={load} />
@@ -1688,6 +1869,7 @@ export function ProxmoxNodePage(): JSX.Element {
     <div className="mx-auto w-full max-w-7xl p-4 sm:p-6">
       <h2 className="font-semibold text-xl tracking-tight">Proxmox</h2>
       <p className="mb-4 text-sm opacity-60">Deine Proxmox-Server mit allen VMs und LXC: starten, herunterfahren, Snapshots, Speicher und Updates.</p>
+      {error && <LoadError what="Die Liste der Proxmox-Server" error={error} onRetry={load} />}
       {empty && (
         <ConnectionsPanel onConnectWithPassword={canConnect ? () => setConnectOpen(true) : undefined} version={connectionsVersion} />
       )}
@@ -1764,7 +1946,7 @@ export function ProxmoxNodePage(): JSX.Element {
                     <tr className="border-b border-white/10 text-left text-xs opacity-60">
                       <th className="py-1 w-6" />
                       <th className="py-1 sm:w-1/2">Name</th>
-                      <th className="hidden py-1 whitespace-nowrap sm:table-cell sm:w-28">Status</th>
+                      <th className="hidden py-1 whitespace-nowrap md:table-cell md:w-28">Status</th>
                       <th className="py-1 text-right">Aktionen</th>
                     </tr>
                   </thead>
@@ -1774,7 +1956,9 @@ export function ProxmoxNodePage(): JSX.Element {
                       .map((host) => {
                         const { node } = parseProviderRef(host.provider_ref);
                         const isExpanded = expanded === host.id;
-                        const visible = VM_ACTIONS.filter((a) => !a.showWhen || a.showWhen(host.status));
+                        const state = guestState(host);
+                        const blocked = (actionType: string) => isGuestActionBlocked(state, actionType);
+                        const visible = state.template ? [] : VM_ACTIONS.filter((a) => !a.showWhen || a.showWhen(host.status));
                         const runAction = (action: (typeof VM_ACTIONS)[number]) =>
                           void trigger(host.id, host.display_name, action.type, action.confirm, {}, action.dangerConfirm);
                         const isBusy = (type: string) => pending.has(`${host.id}:${type}`);
@@ -1793,19 +1977,20 @@ export function ProxmoxNodePage(): JSX.Element {
                               </td>
                               <td role="cell" className={`${CARD_CELL_PLAIN} min-w-0 [overflow-wrap:anywhere] py-1 sm:py-1.5 break-words`}>
                                 <span className="font-medium">{host.display_name}</span>
+                                <GuestBadges {...state} />
                                 <span className="block text-xs opacity-60">
                                   {KIND_LABEL[host.kind ?? ""] ?? host.kind} · {node}
                                 </span>
                                 {/* Am Handy fehlt die Spalte „Status“: dort steht er unter dem Namen. */}
-                                <span className={`block text-xs sm:hidden ${STATUS_TONE[host.status] ?? ""}`}>{HOST_STATUS_LABEL[host.status] ?? host.status}</span>
+                                <span className={`block text-xs md:hidden ${STATUS_TONE[host.status] ?? ""}`}>{HOST_STATUS_LABEL[host.status] ?? host.status}</span>
                               </td>
-                              <td data-label="Status" role="cell" className={`${CARD_CELL} min-w-0 [overflow-wrap:anywhere] hidden sm:py-1.5 sm:whitespace-nowrap sm:table-cell ${STATUS_TONE[host.status] ?? ""}`}>{HOST_STATUS_LABEL[host.status] ?? host.status}</td>
+                              <td data-label="Status" role="cell" className={`${CARD_CELL} min-w-0 [overflow-wrap:anywhere] hidden md:py-1.5 md:whitespace-nowrap md:table-cell ${STATUS_TONE[host.status] ?? ""}`}>{HOST_STATUS_LABEL[host.status] ?? host.status}</td>
                               <td role="cell" className={`${CARD_CELL_PLAIN} min-w-0 [overflow-wrap:anywhere] py-1 sm:py-1.5`}>
                                 <div className="flex flex-wrap gap-1.5 sm:justify-end">
                                   {/* Konsole: Bildschirm direkt in Nodvard Deck (Kern-Seite /console/:hostId) ohne
                                       Proxmox-Login, im neuen Tab. Eine gestoppte VM hat keinen Bildschirm, Proxmox
                                       würde den Aufruf ablehnen. */}
-                                  {host.status === "up" ? (
+                                  {host.status === "up" && !state.template ? (
                                     <a
                                       href={`/console/${host.id}`}
                                       target="_blank"
@@ -1827,7 +2012,7 @@ export function ProxmoxNodePage(): JSX.Element {
                                     <button
                                       key={action.type}
                                       type="button"
-                                      disabled={isBusy(action.type)}
+                                      disabled={blocked(action.type) || isBusy(action.type)}
                                       onClick={() => runAction(action)}
                                       className="px-2.5 py-1 text-xs disabled:opacity-40 border rounded-lg transition border-white/10 bg-white/[0.06] hover:bg-white/[0.12]"
                                     >
@@ -1844,7 +2029,7 @@ export function ProxmoxNodePage(): JSX.Element {
                                       items={visible.filter((a) => !a.main).map((action) => ({
                                         id: action.type,
                                         label: isBusy(action.type) ? `${action.label} (läuft …)` : action.label,
-                                        disabled: isBusy(action.type),
+                                        disabled: blocked(action.type) || isBusy(action.type),
                                         danger: action.variant === "danger",
                                         run: () => runAction(action),
                                       }))}
@@ -1858,12 +2043,12 @@ export function ProxmoxNodePage(): JSX.Element {
                                 <td role="cell" className={`${CARD_CELL_PLAIN} min-w-0 [overflow-wrap:anywhere]`} />
                                 <td role="cell" colSpan={3} className={`${CARD_CELL_PLAIN} min-w-0 [overflow-wrap:anywhere] bg-black/20 sm:py-2`}>
                                   <MetricsPanel hostId={host.id} />
-                                  <GuestDetailsPanel hostId={host.id} />
+                                  <GuestDetailsPanel hostId={host.id} state={state} listState={host.metadata} refreshKey={guestRefresh} onGuestState={rememberGuestState} />
                                   <p className="mt-2 mb-1 text-xs font-medium opacity-60">Snapshots</p>
                                   <SnapshotsPanel
                                     hostId={host.id}
                                     refreshKey={snapshotRefresh}
-                                    isPending={(actionType, snapname) => pending.has(pendingKey(host.id, actionType, snapname))}
+                                    isPending={(actionType, snapname) => blocked(actionType) || pending.has(pendingKey(host.id, actionType, snapname))}
                                     onAction={(actionType, snapname) =>
                                       void trigger(
                                         host.id,

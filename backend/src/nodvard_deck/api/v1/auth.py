@@ -72,6 +72,9 @@ class RefreshRequest(RequestModel):
     refresh_token: str | None = None
     """Nur für Android/CLI nötig, Web schickt den Cookie automatisch mit."""
 
+    previous_session_id: str | None = Field(default=None, min_length=1, max_length=36)
+    """Der sid-Claim des bisherigen Access-Tokens für den Vergleich der Sitzungskette."""
+
 
 class LogoutRequest(RequestModel):
     refresh_token: str | None = None
@@ -99,7 +102,7 @@ def _cookie_secure(request: Request, settings: Settings) -> bool:
     return request.url.scheme == "https"
 
 
-def _tokens_response(tokens: auth_service.IssuedTokens, *, secure: bool) -> Response:
+def _tokens_response(tokens: auth_service.IssuedTokens, *, secure: bool, same_session: bool | None = None) -> Response:
     """Die 200er-Antwort aus `IssuedTokens`; den Refresh-Token gibt es nie in Cookie und Body zugleich."""
     body: dict = {
         "access_token": tokens.access_token,
@@ -108,6 +111,8 @@ def _tokens_response(tokens: auth_service.IssuedTokens, *, secure: bool) -> Resp
     }
     if tokens.client_type != "web" and tokens.refresh_token is not None:
         body["refresh_token"] = tokens.refresh_token
+    if same_session is not None:
+        body["same_session"] = same_session
 
     response = Response(content=json.dumps(body), media_type="application/json", status_code=200)
 
@@ -384,7 +389,12 @@ async def refresh(
     except auth_service.InvalidCredentials as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
 
-    return _tokens_response(tokens, secure=_cookie_secure(request, settings))
+    same_session = None
+    if payload.previous_session_id is not None:
+        same_session = await auth_service.session_chain_contains(
+            session, tokens.user.id, payload.previous_session_id, tokens.session_id,
+        )
+    return _tokens_response(tokens, secure=_cookie_secure(request, settings), same_session=same_session)
 
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT, responses=error_responses(507))

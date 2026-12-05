@@ -23,9 +23,10 @@ const OVERVIEW = {
     host("geloescht", { last_scan: scan("geloescht", "infected"), open_findings: 0, last_scan_outcome: "cleaned" }),
     host("waechter", { last_scan: null, open_findings: 2, last_scan_outcome: null }),
     host("harmlos", { last_scan: scan("harmlos", "infected"), open_findings: 0, last_scan_outcome: "accepted" }),
+    host("ausgenommen", { last_scan: scan("ausgenommen", "infected"), open_findings: 0, last_scan_outcome: "excluded" }),
     host("beides", { last_scan: scan("beides", "infected"), open_findings: 1, last_scan_outcome: "open" }),
   ],
-  summary: { hosts: 5, protected: 5, open_threats: 3, quarantined: 1, neutralized_total: 2, findings_30d: 4, avg_hardening: null, score: 60 },
+  summary: { hosts: 6, protected: 6, open_threats: 3, quarantined: 1, neutralized_total: 2, findings_30d: 5, avg_hardening: null, score: 60 },
   config: { auto_quarantine: true, realtime_enabled: true, watch_interval_min: 10, quick_scan_cron: "0 2 * * *", deep_scan_cron: "30 3 * * 0", audit_cron: "0 1 * * *" },
 };
 
@@ -55,6 +56,7 @@ describe("Spalte „Letzter Scan“", () => {
     expect(within(await row("waechter")).getByText("2 offene Bedrohungen")).toBeInTheDocument();
     expect(within(await row("waechter")).getByText("Details unter „Quarantäne“")).toBeInTheDocument();
     expect(within(await row("harmlos")).getByText("als harmlos markiert")).toBeInTheDocument();
+    expect(within(await row("ausgenommen")).getByText("Funde per Ordnerausschluss ausgeblendet")).toBeInTheDocument();
     // Offener Fund und befallener Scan: die Zahl, und kein Hinweis, der Fund stamme aus genau diesem Scan.
     expect(within(await row("beides")).getByText("1 offene Bedrohung")).toBeInTheDocument();
     expect(within(await row("beides")).queryByText(/Schnellscan/)).toBeNull();

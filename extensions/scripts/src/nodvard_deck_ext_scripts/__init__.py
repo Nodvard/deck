@@ -401,8 +401,8 @@ class _ScriptJobSpec:
                 Notification(
                     title=f"Skript „{name}“ fehlgeschlagen",
                     body=(
-                        f"Der geplante Lauf von „{name}“ ist fehlgeschlagen. {problem} Diese Meldung kommt erst wieder, "
-                        "wenn sich der Fehler ändert oder das Skript zwischendurch durchgelaufen ist."
+                        "Ein geplanter Skriptlauf ist fehlgeschlagen. Den Grund siehst du in den Laufdetails, "
+                        "wenn du Serverbefehle ausführen darfst."
                     ),
                     severity=Severity.WARNING,
                     correlation_id=f"scripts-failed:{self._script_id}",

@@ -312,6 +312,57 @@ async def _role_header(client, db_session, role: str) -> dict:
     return _auth_header(login.json()["access_token"])
 
 
+async def _notifications_writer(client, db_session):
+    from nodvard_deck.core import security
+    from nodvard_deck.models import Role, RolePermission, User
+
+    role = Role(
+        name="meldungen-schreiben",
+        permissions=[
+            RolePermission(permission="notifications.read"),
+            RolePermission(permission="notifications.write"),
+        ],
+    )
+    user = User(username="writer", password_hash=security.hash_password("whatever123"), is_active=True, roles=[role])
+    db_session.add(user)
+    await db_session.commit()
+    login = await client.post("/api/v1/auth/login", json={"username": user.username, "password": "whatever123"})
+    assert login.status_code == 200, login.text
+    return _auth_header(login.json()["access_token"]), user
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,correlation_id,payload,hidden", [
+    ("scripts", "scripts-failed:sicherung", {"path": "/ext/scripts/scripts"}, True),
+    ("scripts", "scripts-failed:sicherung", {}, True),
+    ("scripts", None, {"notification_type": "scripts.failed"}, True),
+    ("scripts", "scripts-skip:sicherung", {}, False),
+    ("scripts", None, {}, False),
+    ("other", "scripts-failed:sicherung", {"notification_type": "scripts.failed"}, False),
+])
+async def test_script_failure_body_in_list_and_detail(client, db_session, source, correlation_id, payload, hidden):
+    from nodvard_deck.models import Notification
+
+    viewer = await _role_header(client, db_session, "viewer")
+    original = "Parameter 'ziel' fehlt."
+    note = Notification(
+        title="Meldung zum Skriptlauf", body=original, source_ext_id=source,
+        correlation_id=correlation_id, payload=payload,
+    )
+    db_session.add(note)
+    await db_session.commit()
+
+    listed = await client.get("/api/v1/notifications", headers=viewer)
+    detail = await client.get(f"/api/v1/notifications/{note.id}", headers=viewer)
+    assert listed.status_code == detail.status_code == 200
+    assert listed.json() == [detail.json()]
+    hint = (
+        "Ein geplanter Skriptlauf ist fehlgeschlagen. Den Grund siehst du in den Laufdetails, "
+        "wenn du Serverbefehle ausführen darfst."
+    )
+    assert detail.json()["body"] == (hint if hidden else original)
+
+
 @pytest.mark.asyncio
 async def test_viewer_can_read_but_not_mark_as_read(client, db_session):
     """Der Lesestatus gilt fuer alle: wer nur lesen darf, blendet keine Meldung fuer andere aus."""
@@ -339,6 +390,53 @@ async def test_operator_can_mark_as_read(client, db_session):
 
     assert (await client.post("/api/v1/notifications/read", json={"ids": [note.id]}, headers=operator)).json() == {"marked": 1}
     assert (await client.post("/api/v1/notifications/read-all", headers=operator)).json() == {"marked": 0}
+
+
+@pytest.mark.asyncio
+async def test_writer_cannot_change_or_count_foreign_account_notifications(client, db_session):
+    from nodvard_deck.db import utcnow
+
+    writer, user = await _notifications_writer(client, db_session)
+    own = await notifications_service.send(
+        db_session, title="Eigene Kontomeldung", body="x",
+        payload={"notification_type": "account.changed", "account_id": user.id},
+    )
+    foreign = await notifications_service.send(
+        db_session, title="Fremde Kontomeldung", body="y",
+        payload={"notification_type": "account.changed", "account_id": "fremdes-konto"},
+    )
+
+    marked = await client.post(
+        "/api/v1/notifications/read", json={"ids": [own.id, foreign.id]}, headers=writer
+    )
+    assert marked.json() == {"marked": 1}
+    await db_session.refresh(foreign)
+    assert foreign.read_at is None
+
+    another_own = await notifications_service.send(
+        db_session, title="Noch eine eigene Kontomeldung", body="z",
+        payload={"notification_type": "account.changed", "account_id": user.id},
+    )
+    another_foreign = await notifications_service.send(
+        db_session, title="Noch eine fremde Kontomeldung", body="w",
+        payload={"notification_type": "account.changed", "account_id": "fremdes-konto"},
+    )
+    marked_all = await client.post("/api/v1/notifications/read-all", headers=writer)
+    assert marked_all.json() == {"marked": 1}
+    await db_session.refresh(another_own)
+    await db_session.refresh(another_foreign)
+    assert another_own.read_at is not None
+    assert another_foreign.read_at is None
+
+    foreign.read_at = utcnow()
+    await db_session.commit()
+    deleted = await client.post("/api/v1/notifications/delete-read", headers=writer)
+    assert deleted.json() == {"deleted": 2}
+    assert await notifications_service.get_notification(db_session, foreign.id) is not None
+
+    direct = await client.delete(f"/api/v1/notifications/{foreign.id}", headers=writer)
+    assert direct.status_code == 404
+    assert await notifications_service.get_notification(db_session, foreign.id) is not None
 
 
 async def _deleted_entries(client, token: str) -> list[dict]:

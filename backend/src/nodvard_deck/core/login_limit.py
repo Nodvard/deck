@@ -9,9 +9,10 @@ import math
 import secrets
 import threading
 import time
-from collections import deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Iterable
 from dataclasses import dataclass
+from heapq import nsmallest
 
 WINDOW_SECONDS = 5 * 60
 MAX_FAILURES_PER_USER = 10
@@ -22,6 +23,11 @@ MAX_PASSWORD_FAILURES_PER_NAME = 30
 """Passwortversuche je Benutzername im Fenster aus fremden Netzen (`is_foreign`), alle Adressen zusammen, danach 429
 für fremde Netze. Aus den `LOCAL_NETWORKS` zählt und gilt sie nicht, sonst sperrte jeder mit ein paar Adressen den
 Besitzer auch im Heimnetz aus."""
+MAX_PASSWORD_FAILURES_KNOWN_NETS = 20
+"""So viele Plätze dürfen bekannte Netze belegen: mit einem Versuch im kurzen Fenster oder wiederholten
+Fehlversuchen in 24 Stunden. Der Rest bleibt als Reserve für andere Netze frei."""
+MAX_TRACKED_PASSWORD_ATTEMPTS = 120_000
+"""Speichergrenze für laufende und fehlgeschlagene Passwortversuche aus fremden Netzen im kurzen Fenster."""
 MAX_MFA_FAILURES = 5
 """Falsche 2FA-Codes je `mfa_token`, danach ist es verbraucht; sie zählen auch je IP und Benutzername, sonst ließe
 sich mit immer neuen Token weiter raten."""
@@ -49,15 +55,16 @@ NAME_MAX_WAIT_SECONDS = 5 * 60
 """Länger wird die Wartezeit nicht: Die Bremse sperrt kein Konto, sie macht nur das Raten langsam."""
 NAME_WINDOW_SECONDS = 24 * 60 * 60
 _NAME_KEEP = 2 * NAME_FREE_FAILURES
-"""Für die Schwelle reichen `NAME_FREE_FAILURES` Zeitpunkte je Platz; der Rest gleicht zurückgenommene Versuche aus."""
+"""So viele bestätigte Fehlversuche bleiben je Namensplatz gespeichert."""
 _NAME_MAX_TRIES = 16
 """Mehr Versuche je Netz muss niemand zählen, die Wartezeit ist dann längst am Maximum."""
 NAME_SLOTS = 4096
 """Die Namen teilen sich so viele Plätze: Der Speicher bleibt begrenzt, und es gibt nichts zu verdrängen, was die
 Bremse für einen Namen zurücksetzen würde."""
 NAME_NETWORKS = 8192
-"""So viele (Platz, Netz) merkt sich die Bremse; das am längsten ruhige fällt zuerst heraus und beginnt dann von vorn
-wie jedes neue Netz."""
+"""So viele (Platz, Netz) merkt sich die Bremse; offene Prüfungen schützen nur gültige Einträge vor Verdrängung."""
+_PASSWORD_HISTORY_SHARDS = 32
+_PASSWORD_OVERFLOW_SLOTS = 8192
 _PROCESS_KEY = secrets.token_bytes(32)
 """Je Prozess neu, damit Schlüssel für Namen außerhalb nicht nachrechenbar sind."""
 LOCAL_NETWORKS = tuple(
@@ -155,7 +162,18 @@ def ip_bucket(ip: str | None) -> str:
     return str(addr)
 
 
-@dataclass
+@dataclass(eq=False)
+class _PasswordReservation:
+    """Eindeutiger Passwortplatz, auch bei gleichem Startzeitpunkt."""
+
+    ts: float
+    known: bool
+    bucket: str
+    failed: bool = False
+    network_forgotten: bool = False
+
+
+@dataclass(eq=False)
 class Attempt:
     ip: str
     """Die echte Adresse (fürs Protokoll)."""
@@ -172,12 +190,14 @@ class Attempt:
     """Zählt für die Passwortgrenze über alle Adressen (nur aus fremden Netzen)."""
     setup: bool = False
     """Zählt für die Grenze falscher Einrichtungscodes über alle Adressen."""
-    name_net_before: tuple[float, int] | None = None
-    """Stand des Netzes in der Bremse vor diesem Versuch, damit `release` ihn zurücknehmen kann."""
+    password_reservation: _PasswordReservation | None = None
 
     def __post_init__(self) -> None:
         if not self.bucket:
             self.bucket = ip_bucket(self.ip)
+
+
+_PasswordNetKey = tuple[str, str]
 
 
 # Der Zustand gilt je Prozess (uvicorn läuft mit einem Worker) und ist nach einem Neustart weg, Ausnahme: die
@@ -185,16 +205,31 @@ class Attempt:
 _lock = threading.Lock()
 _by_user: dict[tuple[str, str], deque[float]] = {}
 _by_ip: dict[str, deque[float]] = {}
-_announced: set[tuple[str, ...]] = set()
+_announced: set[tuple[str | int, ...]] = set()
 """Schlüssel, deren laufende Sperre schon gemeldet wurde (ein Audit-Eintrag je Sperre)."""
 _mfa: dict[str, tuple[int, float]] = {}
 """Hash des `mfa_token` -> (falsche Codes, erster Versuch)."""
 _by_account: dict[str, deque[float]] = {}
 """Konto -> Zeitpunkte der 2FA-Versuche (länger als `WINDOW_SECONDS` aufgehoben)."""
 _by_name: dict[int, deque[float]] = {}
-"""Platz des Benutzernamens (`_name_slot`) -> Zeitpunkte der gebremsten Anmeldeversuche (höchstens `_NAME_KEEP`)."""
-_by_password_name: dict[int, deque[float]] = {}
-"""Platz des Benutzernamens -> Passwortversuche im kurzen Fenster, unabhängig von der Adresse."""
+"""Platz des Benutzernamens (`_name_slot`) -> Zeitpunkte der bestätigten Fehlversuche (höchstens `_NAME_KEEP`)."""
+_pending_by_name: dict[int, set[Attempt]] = {}
+_pending_name_nets: Counter[tuple[int, str]] = Counter()
+_name_attempts: OrderedDict[Attempt, int] = OrderedDict()
+"""Dieselben offenen Versuche in Startreihenfolge, damit die ältesten zuerst verfallen."""
+_by_password_name: dict[str, list[_PasswordReservation]] = {}
+"""Normalisierter Benutzername -> offene und fehlgeschlagene Passwortversuche im kurzen Fenster."""
+_password_attempts: OrderedDict[_PasswordReservation, str] = OrderedDict()
+"""Dieselben Passwortversuche in Startreihenfolge, damit die ältesten zuerst verfallen."""
+_password_announced: set[tuple[str, str]] = set()
+_password_nets: dict[_PasswordNetKey, tuple[float, ...]] = {}
+"""(Benutzername, Netz) -> ein bestätigter Fehlversuch; höchstens `NAME_NETWORKS` Einträge."""
+_repeated_password_nets: dict[int, dict[_PasswordNetKey, tuple[float, ...]]] = {}
+"""Zwei bestätigte Fehlversuche je (Benutzername, Netz), mit gemeinsamem Speicherlimit."""
+_oldest_repeated_password_failure = math.inf
+"""Untergrenze für den ersten Zeitstempel im Speicher, bis zur nächsten Bereinigung."""
+_password_overflow: dict[int, tuple[_PasswordNetKey | None, float]] = {}
+"""Bei voller Tageshistorie: Netzschlüssel und Ablaufzeit, bei Kollision nur die späteste Ablaufzeit."""
 _by_setup: dict[str, deque[float]] = {}
 """`_SETUP_KEY` -> Zeitpunkte der Einrichtungscode-Versuche, unabhängig von der Adresse."""
 _name_nets: dict[tuple[int, str], tuple[float, int]] = {}
@@ -209,6 +244,7 @@ Zeitfenster erneut."""
 
 def reset() -> None:
     """Vergisst alles (für Tests)."""
+    global _oldest_repeated_password_failure
     with _lock:
         _by_user.clear()
         _by_ip.clear()
@@ -216,7 +252,16 @@ def reset() -> None:
         _mfa.clear()
         _by_account.clear()
         _by_name.clear()
+        _pending_by_name.clear()
+        _pending_name_nets.clear()
+        _name_attempts.clear()
         _by_password_name.clear()
+        _password_attempts.clear()
+        _password_announced.clear()
+        _password_nets.clear()
+        _repeated_password_nets.clear()
+        _oldest_repeated_password_failure = math.inf
+        _password_overflow.clear()
         _by_setup.clear()
         _name_nets.clear()
         _mfa_used.clear()
@@ -257,9 +302,20 @@ def _retry_after_window(dq: deque[float], limit: int, window: float, now: float)
     return max(1, math.ceil(newest_limit + window - now))
 
 
+def _name_hash(username: str) -> bytes:
+    return hashlib.blake2b(username.encode("utf-8", errors="surrogatepass"), key=_PROCESS_KEY, digest_size=8).digest()
+
+
 def _name_slot(username: str) -> int:
-    digest = hashlib.blake2b(username.encode("utf-8", errors="surrogatepass"), key=_PROCESS_KEY, digest_size=8).digest()
-    return int.from_bytes(digest, "big") % NAME_SLOTS
+    return int.from_bytes(_name_hash(username), "big") % NAME_SLOTS
+
+
+def _password_history_shard(username: str) -> int:
+    return int.from_bytes(_name_hash(username)[:4], "big") % min(_PASSWORD_HISTORY_SHARDS, NAME_NETWORKS)
+
+
+def _password_overflow_slot(key: _PasswordNetKey) -> int:
+    return hash(key) % _PASSWORD_OVERFLOW_SLOTS
 
 
 def name_wait(tries: int) -> int:
@@ -271,28 +327,134 @@ def name_wait(tries: int) -> int:
 
 def _name_net(key: tuple[int, str], now: float) -> tuple[float, int] | None:
     net = _name_nets.get(key)
-    return net if net is not None and now - net[0] < NAME_WINDOW_SECONDS else None
+    if net is not None and now - net[0] >= NAME_WINDOW_SECONDS:
+        net = None
+    slot, bucket = key
+    pending = [attempt.ts for attempt in _pending_by_name.get(slot, ()) if attempt.bucket == bucket]
+    if not pending:
+        return net
+    last, count = net or (pending[0], 0)
+    return max(last, max(pending)), count + len(pending)
 
 
-def _name_retry(dq: deque[float], net: tuple[float, int] | None, now: float) -> int:
-    if len(dq) < NAME_FREE_FAILURES or net is None:
+def _name_retry(count: int, net: tuple[float, int] | None, now: float) -> int:
+    if count < NAME_FREE_FAILURES or net is None:
         return 0
     left = net[0] + name_wait(net[1]) - now
     return math.ceil(left) if left > 0 else 0
 
 
-def _take_back_network(attempt: Attempt, key: tuple[int, str]) -> None:
-    net = _name_nets.get(key)
-    if net is None:
+def _password_net_known_until(key: _PasswordNetKey, now: float) -> float | None:
+    until = now
+    username, bucket = key
+    for entry in reversed(_by_password_name.get(username, ())):
+        if entry.bucket == bucket and not entry.network_forgotten:
+            until = max(until, entry.ts + WINDOW_SECONDS)
+            break
+    failures = _repeated_password_nets.get(_password_history_shard(username), {}).get(key)
+    if failures is not None:
+        until = max(until, failures[0] + NAME_WINDOW_SECONDS)
+    overflow = _password_overflow.get(_password_overflow_slot(key))
+    if overflow is not None and (overflow[0] is None or overflow[0] == key):
+        until = max(until, overflow[1])
+    return until if until > now else None
+
+
+def _prune_password_attempts(now: float) -> None:
+    cutoff = now - WINDOW_SECONDS
+    while _password_attempts:
+        oldest = next(iter(_password_attempts))
+        if oldest.ts > cutoff:
+            break
+        _remove_password_attempt(oldest)
+
+
+def _remove_password_attempt(reservation: _PasswordReservation) -> None:
+    username = _password_attempts.pop(reservation, None)
+    if username is None:
         return
-    last: float | None = net[0]
-    if last == attempt.ts:
-        last = attempt.name_net_before[0] if attempt.name_net_before else None
-    # Kam danach schon ein Versuch aus diesem Netz, bleibt dessen Zeitpunkt; gezählt wird einer weniger.
-    if last is None or net[1] <= 1:
-        del _name_nets[key]
+    attempts = _by_password_name[username]
+    attempts.remove(reservation)
+    if not attempts:
+        del _by_password_name[username]
+        _password_announced.discard((username, "all"))
+        _password_announced.discard((username, "known"))
+
+
+def _reclaim_repeated_password_nets(cutoff: float) -> bool:
+    """Gibt abgelaufene Tagesplätze frei und behält noch gültige einzelne Fehlversuche."""
+    global _oldest_repeated_password_failure
+    if cutoff < _oldest_repeated_password_failure:
+        return False
+    _oldest_repeated_password_failure = math.inf
+    reclaimed = False
+    for repeated in _repeated_password_nets.values():
+        for key, (first, last) in list(repeated.items()):
+            if first <= cutoff:
+                del repeated[key]
+                reclaimed = True
+                if last > cutoff:
+                    _password_nets[key] = (last,)
+            else:
+                _oldest_repeated_password_failure = min(_oldest_repeated_password_failure, first)
+    return reclaimed
+
+
+def _remember_password_failure(attempt: Attempt, now: float) -> None:
+    global _oldest_repeated_password_failure
+    cutoff = now - NAME_WINDOW_SECONDS
+    if attempt.ts <= cutoff:
+        return
+    key = (attempt.username, attempt.bucket)
+    shard = _password_history_shard(attempt.username)
+    repeated = _repeated_password_nets.get(shard, {})
+    previous = repeated.pop(key, ()) or _password_nets.pop(key, ())
+    if not previous:
+        previous = tuple(
+            entry.ts for entry in _by_password_name.get(attempt.username, ())
+            if entry is not attempt.password_reservation and entry.bucket == attempt.bucket
+            and entry.failed and not entry.network_forgotten
+        )
+    failures = tuple(sorted(ts for ts in (*previous, attempt.ts) if ts > cutoff)[-2:])
+    if len(failures) == 2 and (
+        sum(map(len, _repeated_password_nets.values())) < NAME_NETWORKS or _reclaim_repeated_password_nets(cutoff)
+    ):
+        repeated[key] = failures
+        _repeated_password_nets[shard] = repeated
+        _oldest_repeated_password_failure = min(_oldest_repeated_password_failure, failures[0])
     else:
-        _name_nets[key] = (last, net[1] - 1)
+        if len(failures) == 2:
+            # Bei einer Kollision gilt der ganze Platz als bekannt, bis beide Einträge abgelaufen sind.
+            slot = _password_overflow_slot(key)
+            old_key, old_until = _password_overflow.get(slot, (key, now))
+            stored_key = key if old_until <= now or old_key == key else None
+            _password_overflow[slot] = (stored_key, max(old_until, failures[0] + NAME_WINDOW_SECONDS))
+        _password_nets[key] = failures[-1:]
+    excess = len(_password_nets) - NAME_NETWORKS
+    if excess > 0:
+        for oldest in nsmallest(excess, _password_nets, key=_password_nets.__getitem__):
+            del _password_nets[oldest]
+
+
+def _remove_name_attempt(attempt: Attempt) -> None:
+    slot = _name_attempts.pop(attempt, None)
+    if slot is not None:
+        pending = _pending_by_name[slot]
+        pending.remove(attempt)
+        if not pending:
+            del _pending_by_name[slot]
+        key = (slot, attempt.bucket)
+        _pending_name_nets[key] -= 1
+        if not _pending_name_nets[key]:
+            del _pending_name_nets[key]
+
+
+def _prune_name_attempts(now: float) -> None:
+    while _name_attempts:
+        oldest = next(iter(_name_attempts))
+        if oldest.ts > now - WINDOW_SECONDS:
+            break
+        _remove_name_attempt(oldest)
 
 
 def _sweep(now: float) -> None:
@@ -318,7 +480,6 @@ def _sweep(now: float) -> None:
         | {(SCOPE_IP, k) for k in _by_ip}
         | {(SCOPE_ACCOUNT, k) for k in _by_account}
         | {(SCOPE_NAME, k) for k in _by_name}
-        | {(SCOPE_PASSWORD, k) for k in _by_password_name}
         | {(SCOPE_SETUP, k) for k in _by_setup}
     )
 
@@ -350,7 +511,9 @@ def begin(
     user_key = (bucket, username)
     # Die Grenze über alle Adressen gilt wie die Bremse je Name nur für fremde Netze: Raten aus dem Internet darf das
     # Konto nicht für das Heimnetz oder VPN sperren. Dort bleiben die Grenzen je Adresse.
-    password_login = password_login and is_foreign(ip)
+    foreign = (brake_name or password_login) and is_foreign(ip)
+    brake_name = brake_name and foreign
+    password_login = password_login and foreign
     with _lock:
         now = _now()
         mfa_key = None
@@ -378,23 +541,42 @@ def begin(
                 _announced.discard((SCOPE_ACCOUNT, account))
         wait_name = 0
         wait_password = 0
-        slot = _name_slot(username) if brake_name or password_login else 0
-        if password_login:
-            password_dq = _pruned(_by_password_name, slot, now)
-            wait_password = _retry_after(password_dq, MAX_PASSWORD_FAILURES_PER_NAME, now)
+        slot = _name_slot(username) if brake_name else 0
+        password_key = (username, bucket) if password_login else None
+        known_until = None
+        if password_key is not None:
+            _prune_password_attempts(now)
+            attempts = _by_password_name.get(username, ())
+            wait_password = _retry_after(deque(entry.ts for entry in attempts), MAX_PASSWORD_FAILURES_PER_NAME, now)
+            wait_known = _retry_after(
+                deque(entry.ts for entry in attempts if entry.known), MAX_PASSWORD_FAILURES_KNOWN_NETS, now
+            )
+            known_until = _password_net_known_until(password_key, now)
             if not wait_password:
-                _announced.discard((SCOPE_PASSWORD, slot))
+                _password_announced.discard((username, "all"))
+            if not wait_known:
+                _password_announced.discard((username, "known"))
+            if known_until is not None:
+                wait_password = max(wait_password, min(wait_known, math.ceil(known_until - now)))
+            # Bei voller Tabelle würden verdrängte Versuche die Passwortgrenzen einzelner Namen zurücksetzen.
+            if len(_password_attempts) >= MAX_TRACKED_PASSWORD_ATTEMPTS:
+                oldest = next(iter(_password_attempts))
+                wait_password = max(wait_password, math.ceil(oldest.ts + WINDOW_SECONDS - now))
         wait_setup = 0
         if setup:
             setup_dq = _pruned(_by_setup, _SETUP_KEY, now, SETUP_WINDOW_SECONDS)
             wait_setup = _retry_after_window(setup_dq, MAX_SETUP_FAILURES, SETUP_WINDOW_SECONDS, now)
             if not wait_setup:
                 _announced.discard((SCOPE_SETUP, _SETUP_KEY))
-        net = None
         if brake_name:
+            _prune_name_attempts(now)
             name_dq = _pruned(_by_name, slot, now, NAME_WINDOW_SECONDS)
             net = _name_net((slot, bucket), now)
-            wait_name = _name_retry(name_dq, net, now)
+            name_count = len(name_dq) + len(_pending_by_name.get(slot, ()))
+            wait_name = _name_retry(name_count, net, now)
+            if len(_name_attempts) >= MAX_TRACKED_PASSWORD_ATTEMPTS:
+                oldest = next(iter(_name_attempts))
+                wait_name = max(wait_name, math.ceil(oldest.ts + WINDOW_SECONDS - now))
             if len(name_dq) < NAME_FREE_FAILURES:
                 _announced.discard((SCOPE_NAME, slot))
         if not wait_user:
@@ -410,25 +592,22 @@ def begin(
         _by_ip.setdefault(bucket, deque()).append(now)
         if address_bucket is not None and address_bucket != bucket:
             _by_ip.setdefault(address_bucket, deque()).append(now)
-        if password_login:
-            _by_password_name.setdefault(slot, deque(maxlen=MAX_PASSWORD_FAILURES_PER_NAME)).append(now)
+        password_reservation = None
+        if password_key is not None:
+            password_reservation = _PasswordReservation(ts=now, known=known_until is not None, bucket=bucket)
+            _by_password_name.setdefault(username, []).append(password_reservation)
+            _password_attempts[password_reservation] = username
         if account is not None:
             _by_account.setdefault(account, deque()).append(now)
         if setup:
             _by_setup.setdefault(_SETUP_KEY, deque()).append(now)
-        if brake_name:
-            _by_name.setdefault(slot, deque(maxlen=_NAME_KEEP)).append(now)
-            _name_nets.pop((slot, bucket), None)
-            _name_nets[(slot, bucket)] = (now, min(_NAME_MAX_TRIES, (net[1] if net else 0) + 1))
-            if len(_name_nets) > NAME_NETWORKS:
-                del _name_nets[next(iter(_name_nets))]
         if mfa_key is not None:
             _mfa.setdefault(mfa_key, (0, now))
         # `_by_name` ist durch `NAME_SLOTS` begrenzt und wird nur beim Zugriff aufgeräumt, sonst liefe das Aufräumen bei
         # vielen belegten Plätzen bei jedem Versuch, ohne etwas freizugeben.
         if len(_by_user) + len(_by_ip) + len(_mfa) + len(_by_account) + len(_mfa_used) > _SWEEP_THRESHOLD:
             _sweep(now)
-        return Attempt(
+        attempt = Attempt(
             ip=ip,
             username=username,
             ts=now,
@@ -439,8 +618,13 @@ def begin(
             braked=brake_name,
             password_login=password_login,
             setup=setup,
-            name_net_before=net,
+            password_reservation=password_reservation,
         )
+        if brake_name:
+            _pending_by_name.setdefault(slot, set()).add(attempt)
+            _pending_name_nets[slot, bucket] += 1
+            _name_attempts[attempt] = slot
+        return attempt
 
 
 def failed(attempt: Attempt) -> list[str]:
@@ -471,9 +655,24 @@ def failed(attempt: Attempt) -> list[str]:
                 _announced.add(marker)
                 started.append(SCOPE_ACCOUNT)
         if attempt.braked:
+            _prune_name_attempts(now)
+            _remove_name_attempt(attempt)
             slot = _name_slot(attempt.username)
             marker = (SCOPE_NAME, slot)
             dq = _pruned(_by_name, slot, now, NAME_WINDOW_SECONDS)
+            cutoff = now - NAME_WINDOW_SECONDS
+            if attempt.ts > cutoff:
+                _by_name[slot] = dq = deque(sorted((*dq, attempt.ts))[-_NAME_KEEP:], maxlen=_NAME_KEEP)
+                key = (slot, attempt.bucket)
+                last, count = _name_nets.pop(key, (attempt.ts, 0))
+                if last <= cutoff:
+                    last, count = attempt.ts, 0
+                _name_nets[key] = (max(last, attempt.ts), min(_NAME_MAX_TRIES, count + 1))
+                if len(_name_nets) > NAME_NETWORKS:
+                    evicted = next((net for net, (last, _) in _name_nets.items() if last <= cutoff), None)
+                    if evicted is None:
+                        evicted = next((net for net in _name_nets if net not in _pending_name_nets), key)
+                    del _name_nets[evicted]
             if len(dq) >= NAME_FREE_FAILURES and marker not in _announced:
                 _announced.add(marker)
                 started.append(SCOPE_NAME)
@@ -483,13 +682,21 @@ def failed(attempt: Attempt) -> list[str]:
             if len(dq) >= MAX_SETUP_FAILURES and marker not in _announced:
                 _announced.add(marker)
                 started.append(SCOPE_SETUP)
-        if attempt.password_login:
-            slot = _name_slot(attempt.username)
-            marker = (SCOPE_PASSWORD, slot)
-            dq = _pruned(_by_password_name, slot, now)
-            if _retry_after(dq, MAX_PASSWORD_FAILURES_PER_NAME, now) and marker not in _announced:
-                _announced.add(marker)
-                started.append(SCOPE_PASSWORD)
+        reservation = attempt.password_reservation
+        if reservation is not None:
+            _prune_password_attempts(now)
+            _remember_password_failure(attempt, now)
+            reservation.failed = True
+            confirmed = [entry for entry in _by_password_name.get(attempt.username, ()) if entry.failed]
+            for kind, count, limit in (
+                ("all", len(confirmed), MAX_PASSWORD_FAILURES_PER_NAME),
+                ("known", sum(entry.known for entry in confirmed), MAX_PASSWORD_FAILURES_KNOWN_NETS),
+            ):
+                password_marker = (attempt.username, kind)
+                if count >= limit and password_marker not in _password_announced:
+                    _password_announced.add(password_marker)
+                    if SCOPE_PASSWORD not in started:
+                        started.append(SCOPE_PASSWORD)
     return started
 
 
@@ -500,11 +707,11 @@ def mfa_exhausted(attempt: Attempt) -> bool:
         return _mfa.get(attempt.mfa_key, (0, 0.0))[0] >= MAX_MFA_FAILURES
 
 
-def _discard(dq: deque[float] | None, ts: float) -> None:
+def _discard[T](dq: deque[T] | None, entry: T) -> None:
     if dq is None:
         return
     try:
-        dq.remove(ts)
+        dq.remove(entry)
     except ValueError:
         pass
 
@@ -520,17 +727,16 @@ def release(attempt: Attempt) -> None:
             _discard(_by_account.get(attempt.account), attempt.ts)
         if attempt.setup:
             _discard(_by_setup.get(_SETUP_KEY), attempt.ts)
-        if attempt.password_login:
-            _discard(_by_password_name.get(_name_slot(attempt.username)), attempt.ts)
+        if attempt.password_reservation is not None:
+            _remove_password_attempt(attempt.password_reservation)
         if attempt.braked:
-            slot = _name_slot(attempt.username)
-            _discard(_by_name.get(slot), attempt.ts)
-            _take_back_network(attempt, (slot, attempt.bucket))
+            _remove_name_attempt(attempt)
 
 
-def succeeded(attempt: Attempt) -> None:
-    """Anmeldung komplett: Zähler für (IP, Benutzername), das Netz in der Bremse je Name und `mfa_token` fallen weg, von
-    den Zählern je IP, Konto und Name nur der Versuch."""
+def succeeded(attempt: Attempt, *, password_bucket: str | None = None) -> None:
+    """Schließt die Anmeldung ab und leert die Netz-Historie für das Netz des Passwortschritts."""
+    if password_bucket is None:
+        password_bucket = attempt.bucket
     with _lock:
         _by_user.pop((attempt.bucket, attempt.username), None)
         _announced.discard((SCOPE_USER, attempt.bucket, attempt.username))
@@ -542,12 +748,21 @@ def succeeded(attempt: Attempt) -> None:
         if attempt.setup:
             _discard(_by_setup.get(_SETUP_KEY), attempt.ts)
         slot = _name_slot(attempt.username)
-        if attempt.password_login:
-            _discard(_by_password_name.get(slot), attempt.ts)
+        if attempt.password_reservation is not None:
+            _remove_password_attempt(attempt.password_reservation)
         if attempt.braked:
-            _discard(_by_name.get(slot), attempt.ts)
-        # Auch nach dem Code-Schritt, der selbst nicht gebremst wird: Erst er schließt eine Anmeldung mit Zwei-Faktor ab.
-        _name_nets.pop((slot, attempt.bucket), None)
+            _remove_name_attempt(attempt)
+        _name_nets.pop((slot, password_bucket), None)
+        password_key = (attempt.username, password_bucket)
+        _password_nets.pop(password_key, None)
+        _repeated_password_nets.get(_password_history_shard(attempt.username), {}).pop(password_key, None)
+        overflow_slot = _password_overflow_slot(password_key)
+        overflow = _password_overflow.get(overflow_slot)
+        if overflow is not None and overflow[0] == password_key:
+            del _password_overflow[overflow_slot]
+        for entry in _by_password_name.get(attempt.username, ()):
+            if entry.bucket == password_bucket and entry.failed:
+                entry.network_forgotten = True
         if attempt.mfa_key is not None:
             _mfa.pop(attempt.mfa_key, None)
 

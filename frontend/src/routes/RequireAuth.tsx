@@ -21,6 +21,7 @@ function returnAddress(location: { pathname: string; search: string; hash: strin
  */
 export function RequireAuth() {
   const status = useAuthStore((s) => s.status);
+  const userId = useAuthStore((s) => s.user?.id);
   const refresh = useAuthStore((s) => s.refresh);
   const location = useLocation();
   const [unavailable, setUnavailable] = useState(false);
@@ -100,5 +101,5 @@ export function RequireAuth() {
   if (status !== "authenticated") {
     return <Navigate to="/login" state={{ from: returnAddress(location) }} replace />;
   }
-  return <Outlet />;
+  return <Outlet key={userId} />;
 }

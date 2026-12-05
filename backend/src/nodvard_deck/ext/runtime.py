@@ -7,13 +7,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
 from fastapi import APIRouter, Depends, FastAPI
 from nodvard_sdk import ExtensionManifest, HostRequirementSpec, HostToolSpec, PageSpec, WidgetSpec
 from nodvard_sdk.actions import ActionSpec
+from nodvard_sdk.context import _JOB_ACTOR, _JOB_TRIGGER
 from starlette.routing import BaseRoute
 
 from ..core import known_actors
@@ -147,19 +149,49 @@ class SchedulerRegistry:
 
     def __init__(self) -> None:
         self._handlers: dict[tuple[str, str], Callable[..., Coroutine[Any, Any, Any]]] = {}
+        self._manual_permissions: dict[tuple[str, str], tuple[str, ...]] = {}
 
-    def register(self, ext_id: str, job_key: str, handler: Callable[..., Coroutine[Any, Any, Any]]) -> None:
-        self._handlers[(ext_id, job_key)] = handler
+    def register(
+        self,
+        ext_id: str,
+        job_key: str,
+        handler: Callable[..., Coroutine[Any, Any, Any]],
+        *,
+        manual_permission: str | None = None,
+        manual_permissions: tuple[str, ...] = (),
+    ) -> None:
+        key = (ext_id, job_key)
+        self._handlers[key] = handler
+        self._manual_permissions[key] = (
+            (manual_permission, *manual_permissions) if manual_permission is not None else manual_permissions
+        )
 
     def clear_extension(self, ext_id: str) -> None:
         for key in [k for k in self._handlers if k[0] == ext_id]:
             del self._handlers[key]
+            self._manual_permissions.pop(key, None)
 
     def get(self, ext_id: str, job_key: str) -> Callable[..., Coroutine[Any, Any, Any]] | None:
         return self._handlers.get((ext_id, job_key))
 
+    def manual_permissions(self, ext_id: str, job_key: str) -> tuple[str, ...]:
+        return self._manual_permissions.get((ext_id, job_key), ())
+
 
 SpawnTarget = Coroutine[Any, Any, Any] | Callable[[], Coroutine[Any, Any, Any]]
+
+
+@contextmanager
+def background_context() -> Iterator[None]:
+    """Unabhängige Extension-Arbeit ohne Nutzer und Job des Aufrufers."""
+    actor = _JOB_ACTOR.set(None)
+    trigger = _JOB_TRIGGER.set(None)
+    try:
+        with known_actors.known_while(()):
+            yield
+    finally:
+        _JOB_TRIGGER.reset(trigger)
+        _JOB_ACTOR.reset(actor)
 
 
 @dataclass
@@ -186,11 +218,10 @@ class SupervisedTask:
         return self.target()  # type: ignore[operator]
 
     async def _run(self) -> None:
-        # Angelegt in einer Anfrage (etwa beim Einschalten), erbte der Task sonst deren Nutzer für immer.
-        known_actors.forget()
         while True:
             try:
-                await self._new_coro()
+                with background_context():
+                    await self._new_coro()
                 return
             except asyncio.CancelledError:
                 raise

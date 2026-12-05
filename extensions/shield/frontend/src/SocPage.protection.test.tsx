@@ -24,7 +24,7 @@ const ATTENTION = {
 
 const OVERVIEW = {
   hosts: [
-    host("h-pi", { signature_stale: true, signature_age_days: 37, last_audit: null }),
+    host("h-pi", { init_system: "systemd", signature_stale: true, signature_age_days: 37, last_audit: null }),
     host("h-ok", {
       signature_stale: false, signature_age_days: 1, freshclam_active: true,
       last_audit: { status: "error", hardening_index: null, warnings: 0, created_at: NOW - 3 * 3600, error: "Lynis: keine Rechte für /etc" },
@@ -169,7 +169,7 @@ describe("Nodvard Shield: Signaturen und Härtung", () => {
     const overview = {
       ...OVERVIEW,
       hosts: [
-        host("h-unreadable", { signature_date: "Wed Foo 24 08:23:12 2026", signature_stale: null, signature_age_days: null, freshclam_active: true }),
+        host("h-unreadable", { init_system: "systemd", signature_date: "Wed Foo 24 08:23:12 2026", signature_stale: null, signature_age_days: null, freshclam_active: true }),
         host("h-nodate", { signature_date: null, signature_stale: null, signature_age_days: null, freshclam_active: true }),
         host("h-fresh", { signature_stale: false, signature_age_days: 1, freshclam_active: true }),
       ],

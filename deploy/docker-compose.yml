@@ -57,7 +57,6 @@ services:
       # prüfen"); "false" = still merken (nicht empfohlen). Ohne diese Zeile gilt die gespeicherte
       # Einstellung, und ohne gespeicherten Wert wird bestätigt. Nach "Schlüssel vergessen" ist die
       # Bestätigung immer nötig. Bereits gemerkte Schlüssel sind nie betroffen.
-      # Der alte Name LATTICE_SSH_CONFIRM_NEW_HOST_KEYS wirkt nicht mehr.
       # NODVARD_DECK_SSH_CONFIRM_NEW_HOST_KEYS: "true"
     # DNS nur für DIESEN Container (Docker Compose `dns:`), nicht am Host geändert.
     # Hintergrund: ohne dieses Feld erbt der Container den Host-Resolver. Zeigt der auf
@@ -71,13 +70,11 @@ services:
     #   NODVARD_DECK_DNS_1=192.168.1.10   # lokaler Pi-hole/AdGuard
     #   NODVARD_DECK_DNS_2=1.1.1.1        # nur ein Beispiel: öffentlicher Resolver (Cloudflare)
     #
-    # Die alten Namen LATTICE_DNS_1/2 gelten nur noch übergangsweise, spätestens bis 1.0 (verschachtelt:
-    # neu, sonst alt). Ein leerer Eintrag fällt weg, ohne beide Werte hat der Container keine eigene
-    # DNS-Einstellung. `scripts/deploy_pi.sh` schreibt nur die neuen Namen auf den Zielrechner,
-    # `pi_switch.sh switch` benennt alte Zeilen in deploy/.env um (siehe deploy/README.md).
+    # Ein leerer Eintrag fällt weg, ohne beide Werte hat der Container keine eigene DNS-Einstellung.
+    # Alte Zeilen in deploy/.env benennt `pi_switch.sh switch` um (siehe deploy/README.md).
     dns:
-      - ${NODVARD_DECK_DNS_1:-${LATTICE_DNS_1:-}}
-      - ${NODVARD_DECK_DNS_2:-${LATTICE_DNS_2:-}}
+      - ${NODVARD_DECK_DNS_1:-}
+      - ${NODVARD_DECK_DNS_2:-}
     # Log-Rotation: begrenzt die Docker-Logdatei des Dashboards (3 x 10 MB), damit sie auf
     # dem Pi nicht ungebremst wächst (z. B. bei wiederholten Fehlern im Log).
     logging:

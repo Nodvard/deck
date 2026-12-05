@@ -1,5 +1,5 @@
-import { cardTable } from "../../../../frontend/src/test/mobileLayout";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cardTable, mobileBrowserEnabled, withMobilePage } from "../../../../frontend/src/test/mobileLayout";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
 import { navigateTo } from "../../../_shared/frontend/src/testShell";
@@ -18,13 +18,13 @@ const METRICS = { values: { cpu_percent: 12.5, mem_used_bytes: 512 * 1024 * 1024
  * Ergebnis (siehe ActionStatus-Enum); der Mock bildet das nach.
  */
 function mockFetch(
-  opts: { onAction?: (url: string) => void; onApprove?: (url: string) => void; connections?: unknown[]; approveBody?: unknown } = {},
+  opts: { onAction?: (url: string) => void; onApprove?: (url: string) => void; connections?: unknown[]; approveBody?: unknown; hosts?: unknown[] } = {},
 ) {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input.toString();
     const method = init?.method ?? "GET";
     if (url.includes("/hosts?tag=proxmox")) {
-      return new Response(JSON.stringify(HOSTS), { status: 200 });
+      return new Response(JSON.stringify(opts.hosts ?? HOSTS), { status: 200 });
     }
     if (url.includes("/hosts/") && url.includes("/metrics")) {
       return new Response(JSON.stringify(METRICS), { status: 200 });
@@ -93,6 +93,57 @@ describe("ProxmoxNodePage", () => {
 
     await waitFor(() => expect(calledUrl).toContain("vm.start"));
     expect(confirmDialog).not.toHaveBeenCalled();
+  });
+
+  it("startet eine angehaltene VM trotz suspended-Sperre über den Aktionsweg", async () => {
+    const onAction = vi.fn();
+    vi.stubGlobal("fetch", mockFetch({
+      hosts: [{ ...HOSTS[0], status: "down", metadata: { lock: "suspended", template: false } }],
+      onAction,
+    }));
+    render(<ProxmoxNodePage />);
+
+    const row = (await screen.findByText("docker")).closest("tr")!;
+    expect(within(row).getByText("Gesperrt: Angehalten")).toBeInTheDocument();
+    const start = within(row).getByRole("button", { name: "Starten" });
+    expect(start).toBeEnabled();
+    fireEvent.click(start);
+
+    await waitFor(() => expect(onAction).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("/hosts/h-vm/actions/vm.start")));
+    await screen.findByText("docker: Starten -> abgeschlossen.");
+    expect(confirmDialog).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["backup", "Backup"],
+    ["suspending", "Anhalten"],
+    ["unbekannte-sperre", "unbekannte-sperre"],
+    ["__proto__", "__proto__"],
+    ["constructor", "constructor"],
+  ])("zeigt die Sperre %s und blockiert Starten", async (lock, label) => {
+    const onAction = vi.fn();
+    vi.stubGlobal("fetch", mockFetch({
+      hosts: [{ ...HOSTS[0], status: "down", metadata: { lock } }],
+      onAction,
+    }));
+    render(<ProxmoxNodePage />);
+
+    const start = await screen.findByRole("button", { name: "Starten" });
+    expect(screen.getByText(`Gesperrt: ${label}`)).toBeInTheDocument();
+    expect(start).toBeDisabled();
+    fireEvent.click(start);
+    expect(onAction).not.toHaveBeenCalled();
+  });
+
+  it("bietet für eine Vorlage auch bei suspended keine Startaktion an", async () => {
+    vi.stubGlobal("fetch", mockFetch({
+      hosts: [{ ...HOSTS[0], status: "down", metadata: { lock: "suspended", template: true } }],
+    }));
+    render(<ProxmoxNodePage />);
+
+    const row = (await screen.findByText("docker")).closest("tr")!;
+    expect(within(row).getByText("Vorlage")).toBeInTheDocument();
+    expect(within(row).queryByRole("button", { name: "Starten" })).not.toBeInTheDocument();
   });
 
   it("fragt bei 'Hart ausschalten' erst nach, warnt vor Datenverlust und bricht ohne Aktion ab, wenn abgelehnt", async () => {
@@ -721,6 +772,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
           running: true, tags: [], passthrough: ["hostpci0: 0000:01:00"], other_ips: [],
           disks: [
             { slot: "scsi0", kind: "disk", storage: "local-lvm", volume: "vm-103-disk-0", size: "102G", mountpoint: null },
+            { slot: "scsi1", kind: "disk", storage: "local-lvm", volume: "vm-103-disk-1", size: "1536M", mountpoint: null },
             { slot: "ide2", kind: "cdrom", storage: "local", volume: "iso/debian-13.6.0-amd64-netinst.iso", size: "755M", mountpoint: null },
             { slot: "unused0", kind: "unused", storage: "local-lvm", volume: "vm-103-disk-9", size: null, mountpoint: null },
           ],
@@ -745,11 +797,750 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     });
   }
 
-  it("390 px: Gäste, Pools, Pakete und Aufgaben sind Karten", async () => {
+  it("formatiert Speicher und Gast-RAM mit Komma und ohne unnötige Nachkommastelle", async () => {
+    const base = richFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await base(input, init);
+      if (String(input).endsWith("/ext/proxmox/storage")) {
+        const body = await res.json();
+        body.pools[0].used = 46.5 * 1024 ** 3;
+        return new Response(JSON.stringify(body));
+      }
+      if (String(input).includes("/guests/h-vm/details")) {
+        return new Response(JSON.stringify({ ...await res.json(), memory_mb: 3584 }));
+      }
+      return res;
+    }));
+    render(<ProxmoxNodePage />);
+    fireEvent.click(await screen.findByRole("tab", { name: "Speicher" }));
+    expect(await screen.findByText(/46,5 GB/)).toHaveTextContent("46,5 GB / 100 GB");
+    fireEvent.click(screen.getByRole("tab", { name: "VMs & LXC" }));
+    fireEvent.click(screen.getByRole("button", { name: "Details anzeigen" }));
+    expect(await screen.findByTestId("details-h-vm")).toHaveTextContent("3,5 GB, Ballooning ab 2 GB");
+  });
+
+  it.each([
+    { template: true, lock: null, label: "Vorlage" },
+    { template: false, lock: "snapshot", label: "Gesperrt: Snapshot" },
+    { template: false, lock: "__proto__", label: "Gesperrt: __proto__" },
+  ])("erkennt $label auch aus frisch geladenen Gastdetails", async ({ template, lock, label }) => {
+    const base = richFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await base(input, init);
+      if (!String(input).includes("/guests/h-vm/details")) return res;
+      return new Response(JSON.stringify({ ...await res.json(), template, lock }));
+    }));
+    render(<ProxmoxNodePage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Details anzeigen" }));
+    const details = await screen.findByTestId("details-h-vm");
+    expect(within(details).getByText(label)).toBeInTheDocument();
+    const edit = within(details).getByRole("button", { name: "Hardware ändern" });
+    if (lock) expect(edit).toBeDisabled();
+    else expect(edit).toBeEnabled();
+  });
+
+  it.each(["WARNINGS", "WARNINGS: 2"])("zeigt %s als Warnung und behält echte Fehler rot", async (status) => {
+    const base = richFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await base(input, init);
+      if (!String(input).includes("/ext/proxmox/tasks?")) return res;
+      const body = await res.json();
+      body.tasks.push({ ...body.tasks[1], upid: "warn", status, ok: false });
+      return new Response(JSON.stringify(body));
+    }));
+    render(<ProxmoxNodePage />);
+    fireEvent.click(await screen.findByRole("tab", { name: /Aufgaben/ }));
+    const warning = await screen.findByTestId("task-warn");
+    expect(within(warning).getByText(/Warnung/)).toHaveClass("text-amber-300");
+    expect(within(warning).getByText(/Warnung/)).not.toHaveClass("text-red-300");
+    expect(screen.getByText("unexpected status")).toHaveClass("text-red-300");
+    expect(within(screen.getByTestId("task-UPID:pve2:3")).getByText("OK")).toHaveClass("text-emerald-300");
+    expect(within(screen.getByTestId("task-UPID:pve2:4")).getByText("läuft")).toHaveClass("text-amber-300");
+  });
+
+  it.each([null, ""])("behauptet bei fehlendem Aufgabenstatus %s keinen Fehler", async (status) => {
+    const base = richFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await base(input, init);
+      if (!String(input).includes("/ext/proxmox/tasks?")) return res;
+      const body = await res.json();
+      body.tasks.push({ ...body.tasks[1], upid: "unknown", status, ok: false });
+      return new Response(JSON.stringify(body));
+    }));
+    render(<ProxmoxNodePage />);
+    fireEvent.click(await screen.findByRole("tab", { name: /Aufgaben/ }));
+    const row = await screen.findByTestId("task-unknown");
+    expect(within(row).getByText("unbekannt")).not.toHaveClass("text-red-300");
+  });
+
+  it("zeigt einen ausgefallenen Knoten rot als nicht erreichbar und gestoppte Gäste weiter grau", async () => {
+    const base = richFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await base(input, init);
+      if (!String(input).includes("/hosts?tag=proxmox")) return res;
+      const hosts = await res.json();
+      hosts.forEach((h: { status: string }) => { h.status = "down"; });
+      return new Response(JSON.stringify(hosts));
+    }));
+    render(<ProxmoxNodePage />);
+    expect(await screen.findByText("(Knoten) · nicht erreichbar")).toHaveClass("text-red-300");
+    const guest = screen.getByText("docker").closest("tr")!;
+    expect(within(guest).getAllByText("gestoppt")).toHaveLength(2);
+    expect(within(guest).getByRole("cell", { name: "gestoppt" })).toHaveClass("opacity-60");
+  });
+
+  it.each(["vm", "lxc"])("erkennt %s-Vorlagen in der Liste und bietet keine Startaktion an", async (kind) => {
+    const base = richFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await base(input, init);
+      if (!String(input).includes("/hosts?tag=proxmox")) return res;
+      const hosts = await res.json();
+      hosts[1] = { ...hosts[1], kind, status: "down", metadata: { template: true } };
+      return new Response(JSON.stringify(hosts));
+    }));
+    render(<ProxmoxNodePage />);
+    const row = (await screen.findByText("docker")).closest("tr")!;
+    expect(within(row).getByText("Vorlage")).toBeInTheDocument();
+    expect(within(row).queryByRole("button", { name: "Starten" })).toBeNull();
+    expect(within(row).queryByRole("button", { name: "Snapshot anlegen" })).toBeNull();
+    fireEvent.click(within(row).getByRole("button", { name: "Details anzeigen" }));
+    expect(await screen.findByRole("button", { name: "Hardware ändern" })).toBeEnabled();
+    const snapshots = await screen.findByTestId("snapshots-h-vm");
+    expect(within(snapshots).getByRole("button", { name: "Zurückrollen" })).toBeDisabled();
+    expect(within(snapshots).getByRole("button", { name: "Löschen" })).toBeDisabled();
+  });
+
+  it.each(["vm", "lxc"])("zeigt die %s-Sperre und sperrt Aktionen", async (kind) => {
+    const base = richFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await base(input, init);
+      if (!String(input).includes("/hosts?tag=proxmox")) return res;
+      const hosts = await res.json();
+      hosts[1] = { ...hosts[1], kind, metadata: { lock: "backup" } };
+      return new Response(JSON.stringify(hosts));
+    }));
+    render(<ProxmoxNodePage />);
+    const row = (await screen.findByText("docker")).closest("tr")!;
+    expect(within(row).getByText("Gesperrt: Backup")).toBeInTheDocument();
+    expect(within(row).getByRole("button", { name: "Herunterfahren" })).toBeDisabled();
+    fireEvent.click(within(row).getByText("Mehr"));
+    expect(within(row).getByRole("button", { name: "Hart ausschalten" })).toBeDisabled();
+    fireEvent.click(within(row).getByRole("button", { name: "Details anzeigen" }));
+    expect(await screen.findByRole("button", { name: "Hardware ändern" })).toBeDisabled();
+    const snapshots = await screen.findByTestId("snapshots-h-vm");
+    expect(within(snapshots).getByRole("button", { name: "Zurückrollen" })).toBeDisabled();
+    expect(within(snapshots).getByRole("button", { name: "Löschen" })).toBeDisabled();
+  });
+
+  it.each([
+    { kind: "vm", status: "down", action: "Starten" },
+    { kind: "vm", status: "up", action: "Herunterfahren" },
+    { kind: "lxc", status: "down", action: "Starten" },
+    { kind: "lxc", status: "up", action: "Herunterfahren" },
+  ])("gibt $action für $kind nach Ende der Sperre auf der offenen Seite wieder frei", async ({ kind, status, action }) => {
+    const base = richFetch([]);
+    let lock: string | null = "backup";
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await base(input, init);
+      if (String(input).includes("/hosts?tag=proxmox")) {
+        const hosts = await res.json();
+        hosts[1] = { ...hosts[1], kind, status, metadata: { lock } };
+        return new Response(JSON.stringify(hosts));
+      }
+      if (String(input).includes("/guests/h-vm/details")) {
+        return new Response(JSON.stringify({ ...await res.json(), kind: kind === "vm" ? "qemu" : "lxc", lock }));
+      }
+      return res;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.useFakeTimers();
+    let unmount: (() => void) | undefined;
+    try {
+      await act(async () => { ({ unmount } = render(<ProxmoxNodePage />)); });
+      const row = screen.getByText("docker").closest("tr")!;
+      fireEvent.click(within(row).getByRole("button", { name: "Details anzeigen" }));
+      await act(async () => {});
+      expect(within(row).getByRole("button", { name: action })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Hardware ändern" })).toBeDisabled();
+      const snapshots = screen.getByTestId("snapshots-h-vm");
+      expect(within(snapshots).getByRole("button", { name: "Zurückrollen" })).toBeDisabled();
+      expect(within(snapshots).getByRole("button", { name: "Löschen" })).toBeDisabled();
+      expect(screen.getAllByText("Gesperrt: Backup")).toHaveLength(2);
+
+      fireEvent.click(screen.getByRole("tab", { name: "Speicher" }));
+      lock = null;
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      fireEvent.click(screen.getByRole("tab", { name: "VMs & LXC" }));
+
+      expect(within(row).getByRole("button", { name: action })).toBeEnabled();
+      expect(screen.getByRole("button", { name: "Hardware ändern" })).toBeEnabled();
+      expect(within(snapshots).getByRole("button", { name: "Zurückrollen" })).toBeEnabled();
+      expect(within(snapshots).getByRole("button", { name: "Löschen" })).toBeEnabled();
+      expect(screen.queryByText("Gesperrt: Backup")).not.toBeInTheDocument();
+
+      unmount?.();
+      const calls = fetchMock.mock.calls.length;
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      expect(fetchMock).toHaveBeenCalledTimes(calls);
+    } finally {
+      unmount?.();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([16_000, 46_000])("zeigt langsame Gastdetails nach %i ms und fasst weitere Aktualisierungen zusammen", async (delay) => {
+    const base = richFetch([]);
+    let lock: string | null = "backup";
+    let detailLoads = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await base(input, init);
+      if (!String(input).includes("/guests/h-vm/details")) return res;
+      const body = { ...await res.json(), lock };
+      detailLoads += 1;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      return new Response(JSON.stringify(body));
+    }));
+    vi.useFakeTimers();
+    let unmount: (() => void) | undefined;
+    async function advance(ms: number) {
+      for (let elapsed = 0; elapsed < ms; elapsed += 1000) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      }
+    }
+    try {
+      await act(async () => { ({ unmount } = render(<ProxmoxNodePage />)); });
+      fireEvent.click(screen.getByRole("button", { name: "Details anzeigen" }));
+      await act(async () => {});
+      expect(screen.getByText("Lade Details …")).toBeInTheDocument();
+      expect(detailLoads).toBe(1);
+
+      await advance(delay);
+      expect(screen.getByTestId("details-h-vm")).toHaveTextContent("Gesperrt: Backup");
+      expect(screen.getByRole("button", { name: "Hardware ändern" })).toBeDisabled();
+      expect(detailLoads).toBe(2);
+
+      lock = null;
+      await advance(2 * delay);
+      expect(screen.getByTestId("details-h-vm")).not.toHaveTextContent("Gesperrt: Backup");
+      expect(screen.getByRole("button", { name: "Hardware ändern" })).toBeEnabled();
+      expect(detailLoads).toBe(4);
+
+      unmount?.();
+      await advance(2 * delay);
+      expect(detailLoads).toBe(4);
+    } finally {
+      unmount?.();
+      vi.useRealTimers();
+    }
+  });
+
+  it("sperrt und entsperrt Gastaktionen anhand der Live-Details bei abweichender Liste", async () => {
+    const base = richFetch([]);
+    let listLock: string | null = null;
+    let detailLock: string | null = "backup";
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await base(input, init);
+      const url = String(input);
+      if (url.includes("/hosts?tag=proxmox")) {
+        const hosts = await res.json();
+        return new Response(JSON.stringify(hosts.map((host: { id: string }) => host.id === "h-vm"
+          ? { ...host, metadata: { lock: listLock } }
+          : host)));
+      }
+      if (url.includes("/guests/h-vm/details")) {
+        return new Response(JSON.stringify({ ...await res.json(), lock: detailLock }));
+      }
+      return res;
+    }));
+    vi.useFakeTimers();
+    let unmount: (() => void) | undefined;
+    try {
+      await act(async () => { ({ unmount } = render(<ProxmoxNodePage />)); });
+      const row = screen.getByText("docker").closest("tr")!;
+      fireEvent.click(within(row).getByRole("button", { name: "Details anzeigen" }));
+      await act(async () => {});
+      const shutdown = within(row).getByRole("button", { name: "Herunterfahren" });
+      const snapshots = within(screen.getByTestId("snapshots-h-vm"));
+      const rollback = snapshots.getByRole("button", { name: "Zurückrollen" });
+      const remove = snapshots.getByRole("button", { name: "Löschen" });
+      const edit = screen.getByRole("button", { name: "Hardware ändern" });
+      for (const button of [shutdown, rollback, remove, edit]) expect(button).toBeDisabled();
+      expect(within(row).getByText("Gesperrt: Backup")).toBeInTheDocument();
+
+      listLock = "backup";
+      detailLock = null;
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      for (const button of [shutdown, rollback, remove, edit]) expect(button).toBeEnabled();
+      expect(screen.queryByText("Gesperrt: Backup")).not.toBeInTheDocument();
+
+      fireEvent.click(within(row).getByRole("button", { name: "Details einklappen" }));
+      expect(shutdown).toBeEnabled();
+    } finally {
+      unmount?.();
+      vi.useRealTimers();
+    }
+  });
+
+  it("übernimmt aus verspäteten Details nur den neueren Teil des Gastzustands", async () => {
+    const base = richFetch([]);
+    let listed = { template: false, lock: null as string | null, observed_at: 10, observation: { source: "deck", order: 1 } };
+    let respond!: () => void;
+    let detailRequests = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const res = await base(input, init);
+      if (url.includes("/hosts?tag=proxmox")) {
+        const [node, vm] = await res.json();
+        return new Response(JSON.stringify([node, { ...vm, metadata: listed }]));
+      }
+      if (url.includes("/guests/h-vm/details")) {
+        if (++detailRequests > 1) return new Response("{}", { status: 503 });
+        await new Promise<void>((resolve) => { respond = resolve; });
+        return new Response(JSON.stringify({
+          ...await res.json(), template: true, lock: "backup", observed_at: 40,
+          template_observation: { source: "deck", order: 2 }, lock_observation: { source: "deck", order: 4 },
+        }));
+      }
+      return res;
+    }));
+    vi.useFakeTimers();
+    let unmount: (() => void) | undefined;
+    try {
+      await act(async () => { ({ unmount } = render(<ProxmoxNodePage />)); });
+      const row = within(screen.getByText("docker").closest("tr")!);
+      fireEvent.click(row.getByRole("button", { name: "Details anzeigen" }));
+      await act(async () => {});
+
+      listed = { ...listed, observed_at: 30, observation: { source: "deck", order: 3 } };
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      await act(async () => { respond(); });
+
+      expect(row.getByRole("button", { name: "Herunterfahren" })).toBeDisabled();
+      expect(row.getByText("Gesperrt: Backup")).toBeInTheDocument();
+    } finally {
+      unmount?.();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    { name: "verspätete Details", listLock: null, detailLock: "backup", listTime: 30, detailTime: 40, lateDetails: true },
+    { name: "zurückgestellte Uhr", listLock: "backup", detailLock: null, listTime: 60, detailTime: 110, lateDetails: false },
+  ])("bevorzugt den neuesten Sperrgrund ($name)", async ({
+    listLock, detailLock, listTime, detailTime, lateDetails,
+  }) => {
+    const calls: { url: string; method: string; body?: unknown }[] = [];
+    const base = richFetch(calls);
+    let detailRequests = 0;
+    let refreshed = false;
+    let respond!: () => void;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const res = await base(input, init);
+      if (url.includes("/hosts?tag=proxmox")) {
+        const [node, vm] = await res.json();
+        return new Response(JSON.stringify([node, { ...vm, metadata: {
+          lock: refreshed ? listLock : "backup", observed_at: refreshed ? listTime : 10,
+          observation: { source: "deck", order: refreshed ? 3 : 1 },
+        } }]));
+      }
+      if (url.includes("/guests/h-vm/details")) {
+        if (++detailRequests > 1) return new Response("{}", { status: 503 });
+        await new Promise<void>((resolve) => { respond = resolve; });
+        return new Response(JSON.stringify({ ...await res.json(), lock: detailLock, observed_at: detailTime,
+          lock_observation: { source: "deck", order: 2 },
+        }));
+      }
+      return res;
+    }));
+    vi.useFakeTimers();
+    let unmount: (() => void) | undefined;
+    try {
+      await act(async () => { ({ unmount } = render(<ProxmoxNodePage />)); });
+      const row = within(screen.getByText("docker").closest("tr")!);
+      const shutdown = row.getByRole("button", { name: "Herunterfahren" });
+      expect(shutdown).toBeDisabled();
+      fireEvent.click(row.getByRole("button", { name: "Details anzeigen" }));
+      await act(async () => {});
+
+      let confirm!: (ok: boolean) => void;
+      if (!lateDetails) {
+        await act(async () => { respond(); });
+        expect(shutdown).toBeEnabled();
+        fireEvent.click(row.getByRole("button", { name: "Details einklappen" }));
+        confirmDialog.mockImplementationOnce(() => new Promise<boolean>((resolve) => { confirm = resolve; }));
+        fireEvent.click(shutdown);
+      }
+      refreshed = true;
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      if (lateDetails) {
+        expect(shutdown).toBeEnabled();
+        await act(async () => { respond(); });
+        fireEvent.click(row.getByRole("button", { name: "Details einklappen" }));
+        expect(shutdown).toBeEnabled();
+      } else {
+        await act(async () => { confirm(true); });
+        expect(shutdown).toBeDisabled();
+        expect(calls.some(({ method }) => method === "POST")).toBe(false);
+      }
+    } finally {
+      unmount?.();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([false, true])("übernimmt eine erneut beobachtete Backup-Sperre bei geschlossenen Details (Gastwechsel: %s)", async (switchGuest) => {
+    const calls: { url: string; method: string; body?: unknown }[] = [];
+    const base = richFetch(calls);
+    let listObservedAt = 10;
+    let detailObservedAt = 30;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/guests/h-lxc/details")) return new Response("{}", { status: 503 });
+      const res = await base(input, init);
+      if (url.includes("/hosts?tag=proxmox")) {
+        const [node, vm] = await res.json();
+        return new Response(JSON.stringify([
+          node, { ...vm, metadata: { lock: "backup", observed_at: listObservedAt } }, { ...HOSTS[1], status: "up" },
+        ]));
+      }
+      if (url.includes("/guests/h-vm/details")) {
+        return new Response(JSON.stringify({ ...await res.json(), lock: null, observed_at: detailObservedAt }));
+      }
+      return res;
+    }));
+    let confirm!: (ok: boolean) => void;
+    confirmDialog.mockImplementationOnce(() => new Promise<boolean>((resolve) => { confirm = resolve; }));
+    vi.useFakeTimers();
+    let unmount: (() => void) | undefined;
+    try {
+      await act(async () => { ({ unmount } = render(<ProxmoxNodePage />)); });
+      const row = within(screen.getByText("docker").closest("tr")!);
+      const shutdown = row.getByRole("button", { name: "Herunterfahren" });
+      expect(shutdown).toBeDisabled();
+      fireEvent.click(row.getByRole("button", { name: "Details anzeigen" }));
+      await act(async () => {});
+      expect(shutdown).toBeEnabled();
+
+      const other = within(screen.getByText("docker-lxc").closest("tr")!);
+      fireEvent.click(switchGuest
+        ? other.getByRole("button", { name: "Details anzeigen" })
+        : row.getByRole("button", { name: "Details einklappen" }));
+      expect(screen.queryByTestId("details-h-vm")).not.toBeInTheDocument();
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(shutdown).toBeEnabled();
+      listObservedAt = 20;
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(shutdown).toBeEnabled();
+      fireEvent.click(shutdown);
+      expect(confirmDialog).toHaveBeenCalledTimes(1);
+
+      listObservedAt = 40;
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      await act(async () => { confirm(true); });
+      expect(shutdown).toBeDisabled();
+      expect(row.getByText("Gesperrt: Backup")).toBeInTheDocument();
+      expect(other.getByRole("button", { name: "Herunterfahren" })).toBeEnabled();
+      expect(calls.some(({ method }) => method === "POST")).toBe(false);
+      expect(calls.filter(({ url }) => url.includes("/guests/h-vm/details"))).toHaveLength(1);
+
+      fireEvent.click(row.getByRole("button", { name: "Details anzeigen" }));
+      await act(async () => {});
+      expect(screen.getByTestId("details-h-vm")).toHaveTextContent("Gesperrt: Backup");
+      expect(shutdown).toBeDisabled();
+
+      detailObservedAt = 50;
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(shutdown).toBeEnabled();
+    } finally {
+      unmount?.();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([false, true])("merkt die Sperre bei geschlossenen Details (Gastwechsel: %s)", async (switchGuest) => {
+    const calls: { url: string; method: string; body?: unknown }[] = [];
+    const base = richFetch(calls);
+    let listLock: string | undefined;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/guests/h-lxc/details")) return new Response("{}", { status: 503 });
+      const res = await base(input, init);
+      if (url.includes("/hosts?tag=proxmox")) {
+        const [node, vm] = await res.json();
+        return new Response(JSON.stringify([
+          node, { ...vm, metadata: listLock ? { lock: listLock } : undefined }, { ...HOSTS[1], status: "up" },
+        ]));
+      }
+      if (url.includes("/guests/h-vm/details")) {
+        return new Response(JSON.stringify({ ...await res.json(), lock: "backup" }));
+      }
+      return res;
+    }));
+    vi.useFakeTimers();
+    let unmount: (() => void) | undefined;
+    try {
+      await act(async () => { ({ unmount } = render(<ProxmoxNodePage />)); });
+      const row = within(screen.getByText("docker").closest("tr")!);
+      const other = within(screen.getByText("docker-lxc").closest("tr")!);
+      fireEvent.click(row.getByRole("button", { name: "Details anzeigen" }));
+      await act(async () => {});
+      const shutdown = row.getByRole("button", { name: "Herunterfahren" });
+      expect(shutdown).toBeDisabled();
+
+      fireEvent.click(switchGuest
+        ? other.getByRole("button", { name: "Details anzeigen" })
+        : row.getByRole("button", { name: "Details einklappen" }));
+      await act(async () => {});
+      expect(screen.queryByTestId("details-h-vm")).not.toBeInTheDocument();
+      expect(row.getByText("Gesperrt: Backup")).toBeInTheDocument();
+      expect(shutdown).toBeDisabled();
+      expect(other.getByRole("button", { name: "Herunterfahren" })).toBeEnabled();
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(shutdown).toBeDisabled();
+      fireEvent.click(shutdown);
+      expect(confirmDialog).not.toHaveBeenCalled();
+      expect(calls.some(({ method }) => method === "POST")).toBe(false);
+
+      listLock = "snapshot";
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(row.getByText("Gesperrt: Snapshot")).toBeInTheDocument();
+      listLock = undefined;
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(shutdown).toBeEnabled();
+    } finally {
+      unmount?.();
+      vi.useRealTimers();
+    }
+  });
+
+  it("verwirft eine verspätete Gästeabfrage nach dem Start eines Gasts", async () => {
+    const base = richFetch([]);
+    let hostLoads = 0;
+    let started = false;
+    let finishPoll!: () => void;
+    const poll = new Promise<void>((resolve) => { finishPoll = resolve; });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/actions/vm.start") && init?.method === "POST") {
+        return new Response(JSON.stringify({ id: "a1", status: "proposed", risk: "medium" }), { status: 202 });
+      }
+      const res = await base(input, init);
+      if (url.endsWith("/actions/a1/approve")) started = true;
+      if (!url.includes("/hosts?tag=proxmox")) return res;
+      const status = started ? "up" : "down";
+      if (++hostLoads === 2) await poll;
+      const hosts = await res.json();
+      return new Response(JSON.stringify(hosts.map((host: { id: string }) => host.id === "h-vm"
+        ? { ...host, status }
+        : host)));
+    }));
+    vi.useFakeTimers();
+    let unmount: (() => void) | undefined;
+    try {
+      await act(async () => { ({ unmount } = render(<ProxmoxNodePage />)); });
+      const row = within(screen.getByText("docker").closest("tr")!);
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(hostLoads).toBe(2);
+      fireEvent.click(row.getByRole("button", { name: "Starten" }));
+      await act(async () => {});
+      expect(hostLoads).toBe(3);
+      expect(row.getByRole("button", { name: "Herunterfahren" })).toBeEnabled();
+      await act(async () => { finishPoll(); });
+      expect(row.getByRole("button", { name: "Herunterfahren" })).toBeEnabled();
+      expect(row.queryByRole("button", { name: "Starten" })).not.toBeInTheDocument();
+    } finally {
+      finishPoll();
+      unmount?.();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["Liste", "Details"])("sperrt ein offenes Hardwareformular anhand der %s und erhält Eingaben", async (source) => {
+    const calls: { url: string; method: string; body?: unknown }[] = [];
+    const base = richFetch(calls);
+    let lock: string | null = null;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await base(input, init);
+      const url = String(input);
+      if (source === "Details" && url.includes("/guests/h-vm/details")) {
+        return new Response(JSON.stringify({ ...await res.json(), lock }));
+      }
+      if (source !== "Liste" || !url.includes("/hosts?tag=proxmox")) return res;
+      const hosts = await res.json();
+      return new Response(JSON.stringify(hosts.map((host: { id: string }) => host.id === "h-vm"
+        ? { ...host, metadata: { lock } }
+        : host)));
+    }));
+    let confirm!: (ok: boolean) => void;
+    confirmDialog.mockImplementationOnce(() => new Promise<boolean>((resolve) => { confirm = resolve; }));
+    vi.useFakeTimers();
+    let unmount: (() => void) | undefined;
+    try {
+      await act(async () => { ({ unmount } = render(<ProxmoxNodePage />)); });
+      fireEvent.click(screen.getByRole("button", { name: "Details anzeigen" }));
+      await act(async () => {});
+      fireEvent.click(screen.getByRole("button", { name: "Hardware ändern" }));
+      const form = screen.getByTestId("edit-h-vm");
+      const cores = within(form).getByLabelText("Kerne");
+      const save = within(form).getByRole("button", { name: "Speichern" });
+      fireEvent.change(cores, { target: { value: "6" } });
+      fireEvent.click(save);
+      expect(confirmDialog).toHaveBeenCalledTimes(1);
+
+      lock = "backup";
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(save).toBeDisabled();
+      await act(async () => { confirm(true); });
+      fireEvent.submit(form);
+      await act(async () => {});
+      expect(confirmDialog).toHaveBeenCalledTimes(1);
+      expect(calls.some((c) => c.url.includes("/actions/vm.config_set"))).toBe(false);
+      expect(cores).toHaveValue(6);
+
+      lock = null;
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(save).toBeEnabled();
+      expect(cores).toHaveValue(6);
+    } finally {
+      unmount?.();
+      vi.useRealTimers();
+    }
+  });
+
+  it("behält Hardware-Eingaben beim regelmäßigen Nachladen", async () => {
+    const calls: { url: string; method: string; body?: unknown }[] = [];
+    const base = richFetch(calls);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await base(input, init);
+      if (!String(input).includes("/guests/h-vm/details")) return res;
+      const loads = calls.filter((c) => c.url.includes("/guests/h-vm/details")).length;
+      return new Response(JSON.stringify({ ...await res.json(), memory_mb: loads === 1 ? 3072 : 4096 }));
+    }));
+    vi.useFakeTimers();
+    let unmount: (() => void) | undefined;
+    try {
+      await act(async () => { ({ unmount } = render(<ProxmoxNodePage />)); });
+      fireEvent.click(screen.getByRole("button", { name: "Details anzeigen" }));
+      await act(async () => {});
+      fireEvent.click(screen.getByRole("button", { name: "Hardware ändern" }));
+      fireEvent.change(screen.getByLabelText("Kerne"), { target: { value: "6" } });
+      const detailsCalls = () => calls.filter((c) => c.url.includes("/guests/h-vm/details")).length;
+      expect(detailsCalls()).toBe(1);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+
+      expect(calls.filter((c) => c.url.includes("/hosts?tag=proxmox"))).toHaveLength(3);
+      expect(detailsCalls()).toBe(3);
+      expect(screen.getByLabelText("Kerne")).toHaveValue(6);
+      fireEvent.click(screen.getByRole("button", { name: "Speichern" }));
+      await act(async () => {});
+      const post = calls.find((c) => c.method === "POST" && c.url.endsWith("/actions/vm.config_set"));
+      expect(post?.body).toHaveProperty("payload.changes", { cores: 6 });
+    } finally {
+      unmount?.();
+      vi.useRealTimers();
+    }
+  });
+
+  it("erholt sich nach einem fehlgeschlagenen Abgleich und behält die aufgeklappten Details", async () => {
+    const base = richFetch([]);
+    let failRefresh = false;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/hosts?tag=proxmox") && failRefresh) {
+        return new Response(JSON.stringify({ detail: "Vorübergehend nicht erreichbar" }), { status: 503 });
+      }
+      return base(input, init);
+    }));
+    vi.useFakeTimers();
+    let unmount: (() => void) | undefined;
+    try {
+      await act(async () => { ({ unmount } = render(<ProxmoxNodePage />)); });
+      fireEvent.click(screen.getByRole("button", { name: "Details anzeigen" }));
+      await act(async () => {});
+      const details = screen.getByTestId("details-h-vm");
+
+      failRefresh = true;
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(screen.getByTestId("load-error")).toHaveTextContent("Vorübergehend nicht erreichbar");
+      expect(screen.getByTestId("details-h-vm")).toBe(details);
+
+      failRefresh = false;
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(screen.queryByTestId("load-error")).not.toBeInTheDocument();
+      expect(screen.getByTestId("details-h-vm")).toBe(details);
+    } finally {
+      unmount?.();
+      vi.useRealTimers();
+    }
+  });
+
+  it("hält bei suspended alle Aktionen außer Starten gesperrt", async () => {
+    const base = richFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await base(input, init);
+      if (!String(input).includes("/hosts?tag=proxmox")) return res;
+      const hosts = await res.json();
+      hosts[1] = { ...hosts[1], status: "unknown", metadata: { lock: "suspended" } };
+      return new Response(JSON.stringify(hosts));
+    }));
+    render(<ProxmoxNodePage />);
+
+    const row = (await screen.findByText("docker")).closest("tr")!;
+    expect(within(row).getByRole("button", { name: "Starten" })).toBeEnabled();
+    expect(within(row).getByRole("button", { name: "Herunterfahren" })).toBeDisabled();
+    fireEvent.click(within(row).getByText("Mehr"));
+    for (const name of ["Neustarten", "Snapshot anlegen", "Hart ausschalten"]) {
+      expect(within(row).getByRole("button", { name })).toBeDisabled();
+    }
+    fireEvent.click(within(row).getByRole("button", { name: "Details anzeigen" }));
+    expect(await screen.findByRole("button", { name: "Hardware ändern" })).toBeDisabled();
+    const snapshots = await screen.findByTestId("snapshots-h-vm");
+    expect(within(snapshots).getByRole("button", { name: "Zurückrollen" })).toBeDisabled();
+    expect(within(snapshots).getByRole("button", { name: "Löschen" })).toBeDisabled();
+  });
+
+  it.skipIf(!mobileBrowserEnabled)("Mobiles Layout: Gaststatus wechselt bei 768 px", async () => {
     vi.stubGlobal("fetch", richFetch([]));
     render(<ProxmoxNodePage />);
     const guest = await screen.findByText("docker");
-    await cardTable(guest.closest("table")!, [], "min-[900px]");
+
+    await withMobilePage(guest.closest("table")!, async page => {
+      for (const width of [390, 640, 767, 768, 899, 900, 1024]) {
+        await page.setViewportSize({ width, height: 844 });
+        const status = await page.evaluate(() => {
+          const row = document.querySelector("tbody > tr")!;
+          const nameStatus = row.querySelector("td:nth-child(2) > span:last-child")!;
+          const statusCell = row.querySelector('td[data-label="Status"]')!;
+          return {
+            underName: getComputedStyle(nameStatus).display !== "none",
+            inStatusCell: getComputedStyle(statusCell).display !== "none",
+          };
+        });
+        expect(status, `Gaststatus bei ${width} px`).toEqual({
+          underName: width < 768,
+          inStatusCell: width >= 768,
+        });
+      }
+    });
+  }, 30000);
+
+  it("Mobiles Layout (bis 899 px): Gäste, Pools, Pakete und Aufgaben sind Karten", async () => {
+    vi.stubGlobal("fetch", richFetch([]));
+    render(<ProxmoxNodePage />);
+    const guest = await screen.findByText("docker");
+    const table = guest.closest("table")!;
+    const nameCell = guest.closest("td")!;
+    const statusCell = nameCell.closest("tr")!.querySelector('td[data-label="Status"]');
+    expect(within(nameCell).getByText("läuft")).toHaveClass("block", "md:hidden");
+    expect(statusCell).toHaveTextContent("läuft");
+    expect(statusCell).toHaveClass("hidden", "md:table-cell");
+    expect(within(table).getByText("Status")).toHaveClass("hidden", "md:table-cell");
+
+    await cardTable(table, [], "min-[900px]");
     fireEvent.click(screen.getByRole("tab", { name: /Speicher/ }));
     await cardTable((await screen.findByTestId("pool-local")).closest("table")!, ["Inhalt", "Belegung"], "min-[900px]");
     fireEvent.click(screen.getByRole("tab", { name: /Updates/ }));
@@ -820,6 +1611,38 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     expect(post?.url).toContain("/hosts/h-vm/actions/vm.snapshot_rollback");
     expect((post?.body as { payload: unknown }).payload).toEqual({ snapname: "vor-update" });
     expect(await screen.findByText("docker: Snapshot zurückrollen „vor-update“ -> abgeschlossen.")).toBeInTheDocument();
+  });
+
+  it("sendet nach einer im offenen Dialog erkannten Sperre keinen Snapshot-Rollback", async () => {
+    const calls: { url: string; method: string }[] = [];
+    const base = richFetch(calls);
+    let lock: string | null = null;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await base(input, init);
+      if (!String(input).includes("/guests/h-vm/details")) return res;
+      return new Response(JSON.stringify({ ...await res.json(), lock }));
+    }));
+    let confirm!: (ok: boolean) => void;
+    confirmDialog.mockImplementationOnce(() => new Promise<boolean>((resolve) => { confirm = resolve; }));
+    vi.useFakeTimers();
+    let unmount: (() => void) | undefined;
+    try {
+      await act(async () => { ({ unmount } = render(<ProxmoxNodePage />)); });
+      fireEvent.click(screen.getByRole("button", { name: "Details anzeigen" }));
+      await act(async () => {});
+      const rollback = within(screen.getByTestId("snapshots-h-vm")).getByRole("button", { name: "Zurückrollen" });
+      fireEvent.click(rollback);
+      expect(confirmDialog).toHaveBeenCalledWith(expect.stringContaining("vor-update"), expect.anything());
+
+      lock = "backup";
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(rollback).toBeDisabled();
+      await act(async () => { confirm(true); });
+      expect(calls.filter((c) => c.method === "POST")).toHaveLength(0);
+    } finally {
+      unmount?.();
+      vi.useRealTimers();
+    }
   });
 
   it("fehlgeschlagene Aktion zeigt den Grund und einen deutschen Namen statt vm.snapshot_rollback", async () => {
@@ -1206,7 +2029,8 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     expect(details.textContent).toContain("3 GB, Ballooning ab 2 GB");
     expect(details.textContent).toContain("ja (Reihenfolge 4)");
     expect(within(details).getByText("eingerichtet, antwortet nicht").className).toContain("amber");
-    expect(details.textContent).toContain("102G auf local-lvm");
+    expect(details.textContent).toContain("102 GB auf local-lvm");
+    expect(details.textContent).toContain("1,5 GB auf local-lvm");
     expect(details.textContent).toContain("CD/DVD: iso/debian-13.6.0-amd64-netinst.iso");
     expect(within(details).getByText(/Nicht zugeordnet: local-lvm:vm-103-disk-9/).closest("li")?.className).toContain("amber");
     expect(details.textContent).toContain("hostpci0: 0000:01:00");
@@ -1324,11 +2148,12 @@ describe("ProxmoxNodePage ohne Server", () => {
 });
 
 
-it("390 px: Verbindungsaktionen umbrechen in der Karte", async () => {
+it("Mobiles Layout (bis 899 px): Verbindungsaktionen umbrechen in der Karte", async () => {
   vi.stubGlobal("fetch", mockFetch({ connections: [{ name: "pve2", base_url: "https://" + "proxmox".repeat(24) + ".test:8006", enabled: true, has_token: true }] }));
   render(<ProxmoxNodePage />);
   fireEvent.click(await screen.findByRole("tab", { name: /Verbindungen/ }));
   const button = await screen.findByRole("button", { name: "Alte Tokens" });
   expect(button.parentElement).toHaveClass("flex-wrap");
+  expect(button.closest("table")).toHaveClass("min-[900px]:table");
   await cardTable(button.closest("table")!, ["Adresse", "Zertifikat", "Token", "Aktiv"], "min-[900px]");
 }, 30000);

@@ -195,6 +195,77 @@ async def test_settings_of_a_single_server_module_ask_before_turning_the_check_o
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("url", ["http://npm.example:81", "https://npm.example"])
+async def test_npm_login_type_changes_the_password_target(client, db_session, test_settings, url):
+    headers = await _owner_with(client, db_session, test_settings)
+    base = "/api/v1/extensions/npm"
+    label = "network-npm-password"
+    first_tab = await client.put(
+        f"{base}/settings", json={"values": {"url": url, "login_type": "npmplus"}}, headers=headers,
+    )
+    assert first_tab.status_code == 200, first_tab.text
+    old_revision = first_tab.json()["secrets"][0]["target_revision"]
+
+    second_tab = await client.put(f"{base}/settings", json={"values": {"login_type": "npm"}}, headers=headers)
+    assert second_tab.status_code == 200, second_tab.text
+    new_revision = second_tab.json()["secrets"][0]["target_revision"]
+    password = {"label": label, "value": "fixture-value"}
+    refused = await client.put(f"{base}/secrets", json={**password, "target_revision": old_revision}, headers=headers)
+    assert refused.status_code == 409, refused.text
+    assert "neu laden" in refused.json()["detail"]
+    assert not await _has_secret(db_session, label)
+    assert old_revision and new_revision and old_revision != new_revision
+
+    saved = await client.put(f"{base}/secrets", json={**password, "target_revision": new_revision}, headers=headers)
+    assert saved.status_code == 204, saved.text
+    default_mode = await client.put(f"{base}/settings", json={"values": {"login_type": None}}, headers=headers)
+    assert default_mode.status_code == 200, default_mode.text
+    assert default_mode.json()["secrets"][0]["target_revision"] == new_revision
+    refused = await client.request(
+        "DELETE", f"{base}/secrets", params={"label": label, "target_revision": old_revision},
+        json={"current_password": PASSWORD}, headers=headers,
+    )
+    assert refused.status_code == 409, refused.text
+    assert await _has_secret(db_session, label)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("url", "old_mode", "new_mode", "needs_confirmation"), [
+    pytest.param("http://npm.example:81", "npmplus", "npm", True, id="http"),
+    pytest.param("npm.example:81", "npmplus", None, True, id="http-defaults"),
+    pytest.param("https://npm.example", "npmplus", "npm", False, id="https"),
+    pytest.param("http://npm.example:81", "npm", "npmplus", False, id="https-required"),
+])
+async def test_npm_login_type_asks_before_using_a_stored_password_over_http(
+    client, db_session, test_settings, url, old_mode, new_mode, needs_confirmation,
+):
+    headers = await _owner_with(client, db_session, test_settings)
+    base = "/api/v1/extensions/npm"
+    label = "network-npm-password"
+    original = {"url": url, "login_type": old_mode}
+    settings = await client.put(f"{base}/settings", json={"values": original}, headers=headers)
+    assert settings.status_code == 200, settings.text
+    stored = await client.put(f"{base}/secrets", json={"label": label, "value": "fixture-value"}, headers=headers)
+    assert stored.status_code == 204, stored.text
+
+    change = {"values": {"login_type": new_mode}}
+    saved = await client.put(f"{base}/settings", json=change, headers=headers)
+    if needs_confirmation:
+        assert saved.status_code == 403, saved.text
+        assert saved.json()["code"] == "confirm_required"
+        assert "unverschlüsselt" in saved.json()["detail"]
+        unchanged = await client.get(f"{base}/settings", headers=headers)
+        assert unchanged.json()["values"] == original
+        assert unchanged.json()["secrets"][0]["is_set"] is True
+        saved = await client.put(f"{base}/settings", json={**change, "current_password": PASSWORD}, headers=headers)
+
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["values"].get("login_type") == new_mode
+    assert saved.json()["secrets_cleared"] == []
+    assert await _has_secret(db_session, label)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("ext_id", "prefix"), EXTS)
 @pytest.mark.parametrize(
     "change",

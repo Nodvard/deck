@@ -107,6 +107,73 @@ async def test_required_permission_filters_delivery_not_subscription():
 
 
 @pytest.mark.asyncio
+async def test_queued_message_uses_permissions_at_delivery():
+    hub = WsHub()
+    sending = asyncio.Event()
+    release = asyncio.Event()
+
+    class Socket(_FakeSocket):
+        async def send_json(self, data: dict) -> None:
+            if data["payload"] == {"first": True}:
+                sending.set()
+                await release.wait()
+            await super().send_json(data)
+
+    socket = Socket()
+    conn_id = hub.connect(socket, user_id="u1", permissions=["*"])
+    hub.subscribe(conn_id, "events")
+    try:
+        async with asyncio.timeout(1):
+            await hub.publish("events", {"first": True}, wait_for_delivery=False)
+            await sending.wait()
+            await hub.publish("events", {"detail": True}, required_permission="hosts.read", wait_for_delivery=False)
+            hub.set_permissions(conn_id, [])
+            release.set()
+            await hub.publish("events", {"last": True})
+        assert [message["payload"] for message in socket.sent] == [{"first": True}, {"last": True}]
+    finally:
+        release.set()
+        hub.disconnect(conn_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("permissions", [["jobs.read"], ["hosts.read"], ["jobs.read", "hosts.read"]])
+async def test_queued_message_needs_all_full_permissions_at_delivery(permissions):
+    hub = WsHub()
+    sending, release = asyncio.Event(), asyncio.Event()
+
+    class Socket(_FakeSocket):
+        async def send_json(self, data: dict) -> None:
+            if data["payload"] == {"first": True}:
+                sending.set()
+                await release.wait()
+            await super().send_json(data)
+
+    socket = Socket()
+    conn_id = hub.connect(socket, user_id="u1", permissions=["*"])
+    hub.subscribe(conn_id, "jobs.j1")
+    try:
+        async with asyncio.timeout(1):
+            await hub.publish("jobs.j1", {"first": True}, wait_for_delivery=False)
+            await sending.wait()
+            await hub.publish(
+                "jobs.j1",
+                {"output": "geheim"},
+                reduced_payload={},
+                full_permission=("jobs.read", "hosts.read"),
+                wait_for_delivery=False,
+            )
+            hub.set_permissions(conn_id, permissions)
+            release.set()
+            await hub.publish("jobs.j1", {"last": True})
+        expected = {"output": "geheim"} if len(permissions) == 2 else {}
+        assert [message["payload"] for message in socket.sent] == [{"first": True}, expected, {"last": True}]
+    finally:
+        release.set()
+        hub.disconnect(conn_id)
+
+
+@pytest.mark.asyncio
 async def test_required_permission_none_delivers_to_every_subscriber():
     hub = WsHub()
     sock = _FakeSocket()
@@ -150,6 +217,39 @@ class _HangingSocket:
 
     async def close(self) -> None:
         self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_full_send_queue_closes_the_connection(monkeypatch):
+    monkeypatch.setattr(ws_hub, "MAX_PENDING_MESSAGES", 1)
+    hub = WsHub()
+    sending, release, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    delivered = []
+
+    class Socket:
+        async def send_json(self, message):
+            sending.set()
+            await release.wait()
+            delivered.append(message["payload"]["n"])
+
+        async def close(self):
+            closed.set()
+
+    conn_id = hub.connect(Socket(), user_id="u1")
+    hub.subscribe(conn_id, "events")
+    try:
+        async with asyncio.timeout(1):
+            await hub.publish("events", {"n": 1}, wait_for_delivery=False)
+            await sending.wait()
+            await hub.publish("events", {"n": 2}, wait_for_delivery=False)
+            await hub.publish("events", {"n": 3}, wait_for_delivery=False)
+            release.set()
+            await closed.wait()
+        assert hub.subscriber_count("events") == 0
+        assert delivered == [1]
+    finally:
+        release.set()
+        hub.disconnect(conn_id)
 
 
 @pytest.mark.asyncio

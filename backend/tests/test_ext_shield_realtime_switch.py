@@ -6,18 +6,21 @@ systemctl müssen gleich sein."""
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 import subprocess
 import sys
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
-from exec_gate_helpers import ReadingExec
-from shield_helper_kit import EXT_DIR, SH, helper_copy, stubs
-
+from exec_gate_helpers import ReadingExec, execute_approved
 from nodvard_deck.core.deny_patterns import match_deny_patterns
+from nodvard_deck.core.ssh_identity import ssh_identity
+from shield_helper_kit import EXT_DIR, SH, helper_copy, stubs
 
 needs_sh = pytest.mark.skipif(sys.platform == "win32" or shutil.which("sh") is None, reason="braucht eine echte POSIX-Shell")
 
@@ -360,9 +363,11 @@ class _Ctx:
         self.commands: list[str] = []
         self.proposals: list = []
         self.settings_value: dict = {}
-        self.api = SimpleNamespace(current_actor=lambda: Actor.user("u1", "anna"), require_permission=lambda permission: lambda: None)
-        self.hosts = SimpleNamespace(get=self._get, list=self._list)
+        self.permissions = {"hosts.execute", "extensions.manage"}
+        self.api = SimpleNamespace(current_actor=lambda: Actor.user("u1", "anna"), require_permission=self._require_permission)
+        self.hosts = SimpleNamespace(get=self._get, list=self._list, ssh_identity=self._ssh_identity)
         self.exec = ReadingExec(ext_id="shield", run=self._run)
+        self.exec.run_argv = self._run_argv
         self.db = SimpleNamespace(session=self._session)
         self.actions = SimpleNamespace(propose=self._propose)
         self.settings = SimpleNamespace(get=self._settings)
@@ -370,17 +375,39 @@ class _Ctx:
         self.audit = SimpleNamespace(log=self._noop)
         self.notify = SimpleNamespace(send=self._noop)
 
+    def _require_permission(self, permission):
+        from fastapi import HTTPException
+
+        def check():
+            if permission not in self.permissions:
+                raise HTTPException(status_code=403)
+
+        return check
+
     async def _get(self, host_id):
         return self.host if host_id == "h1" else None
 
     async def _list(self, tag=None):
         return [self.host]
 
-    async def _run(self, host, command, timeout_s=60):
+    async def _ssh_identity(self, host_id):
+        return f"server-key-{host_id}"
+
+    async def _run(self, host, command, timeout_s=60, *, expected_ssh_identity=None, terminal_controls=False):
         self.commands.append(command)
         if command == _rt().READINESS_COMMAND:
             return SimpleNamespace(exit_code=0, stdout=self.readiness, stderr="", duration_ms=5)
         return self.answer
+
+    async def _run_argv(self, host, argv, **_kwargs):
+        if argv[2] == "stat":
+            output = "755 0 directory\n" * len(argv[6:])
+        elif argv[2] == "find":
+            output = ""
+        else:
+            assert argv[2:] == ["cat", "/proc/self/mountinfo"]
+            output = "28 1 8:2 / / rw - ext4 /dev/sda2 rw\n"
+        return SimpleNamespace(exit_code=0, stdout=output, stderr="")
 
     @asynccontextmanager
     async def _session(self):
@@ -422,8 +449,24 @@ async def soc():
     app.include_router(read)
     app.include_router(manage)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://soc") as client:
-        yield SimpleNamespace(ctx=ctx, client=client, executor=DefenderExecutor(ctx, defender, None))
+        yield SimpleNamespace(ctx=ctx, client=client, defender=defender, executor=DefenderExecutor(ctx, defender, None))
     await engine.dispose()
+
+
+@pytest.mark.parametrize("identity", [None, "server-key-h1"])
+async def test_host_status_keeps_target_binding_and_terminal_controls(soc, monkeypatch, identity):
+    from nodvard_deck_ext_shield.defender import STATUS_TIMEOUT
+
+    run = AsyncMock(return_value=SimpleNamespace(stdout="\x9d0;Status\x9c@@os\nkali\n@@end\n"))
+    monkeypatch.setattr(soc.ctx.exec, "run", run)
+
+    status = await soc.defender.host_status(soc.ctx.host, expected_ssh_identity=identity)
+
+    binding = {} if identity is None else {"expected_ssh_identity": identity}
+    run.assert_awaited_once_with(
+        soc.ctx.host, _av().STATUS_COMMAND, timeout_s=STATUS_TIMEOUT, terminal_controls=True, **binding,
+    )
+    assert status["reachable"] is True and status["os_id"] == "kali"
 
 
 async def _switch(soc, enable: bool):
@@ -448,7 +491,10 @@ async def test_the_click_proposes_the_command_from_the_settings(soc):
     from nodvard_deck_ext_shield.ids import ACTION_REALTIME
 
     assert req.action_type == ACTION_REALTIME and req.reason == "Viren-Wächter auf Raspberry Pi in Echtzeit"
-    fields = {"enable": True, "watch": ["/home", "/srv/upload/"], "exclude": ["/home/cache"], "max_mb": 80}
+    fields = {
+        "enable": True, "watch": ["/home", "/srv/upload/"], "exclude": ["/home/cache"], "max_mb": 80,
+        "ssh_identity": await soc.ctx.hosts.ssh_identity("h1"),
+    }
     command = rt.enable_command(["/home", "/srv/upload"], ["/home/cache"], max_filesize_mb=80)
     assert req.payload == {**fields, "command": command}
 
@@ -464,6 +510,317 @@ async def test_the_click_proposes_the_command_from_the_settings(soc):
     assert req.payload["command"] == rt.disable_command() and len(soc.ctx.commands) == before
 
 
+@pytest.mark.parametrize("os_id", ["kali", "parrot", "blackarch"])
+async def test_realtime_proposal_and_helper_include_only_this_servers_pentest_exclusions(soc, monkeypatch, os_id):
+    from nodvard_deck_ext_shield.defender import PENTEST_EXCLUDES_KIND, PENTEST_TOOL_FOLDERS
+    from nodvard_deck_ext_shield.patching import load_baseline, save_baseline
+
+    rt, av = _rt(), _av()
+    folders = list(PENTEST_TOOL_FOLDERS[os_id])
+    soc.ctx.settings_value = {"watch_paths": ["/usr/share"], "exclude_paths": ["/srv/medien"]}
+    identity = await soc.ctx.hosts.ssh_identity("h1")
+    await save_baseline(soc.ctx, "h1", PENTEST_EXCLUDES_KIND, {
+        "folders": folders, "checked": {folder: [identity] for folder in folders},
+    })
+    other = type(soc.ctx.host)(id="h2", name="other", display_name="Other", address="192.0.2.21")
+    hosts = {host.id: host for host in (soc.ctx.host, other)}
+    monkeypatch.setattr(soc.ctx.hosts, "get", AsyncMock(side_effect=hosts.get))
+    other_folder = "/other-host-only"
+    other_identity = await soc.ctx.hosts.ssh_identity(other.id)
+    await save_baseline(soc.ctx, other.id, PENTEST_EXCLUDES_KIND, {
+        "folders": [other_folder], "checked": {other_folder: [other_identity]},
+    })
+    response = await soc.client.post("/defender/realtime/h2", json={"enable": True})
+    assert response.status_code == 200, response.text
+    assert soc.ctx.proposals[-1].payload["exclude"] == ["/srv/medien", other_folder]
+    response, req = await _switch(soc, True)
+    assert response.status_code == 200, response.text
+    exclude = ["/srv/medien", *folders]
+    assert req.payload["exclude"] == exclude
+    command = rt.enable_command(["/usr/share"], exclude, max_filesize_mb=50)
+    assert req.payload["command"] == command
+    result = await soc.executor.execute(req)
+    assert result.success, result.error
+    assert (await load_baseline(soc.ctx, "h1", rt.STATE_KIND))["exclude"] == exclude
+    args = rt.helper_args(True, ["/usr/share"], exclude, max_filesize_mb=50)
+    assert soc.ctx.commands[-1] == av.via_helper(args, command, version=av.HELPER_REALTIME_VERSION)
+
+
+@pytest.mark.parametrize("change_at", [None, "readiness", "folders", "helper_args"])
+async def test_realtime_binds_checked_folders_to_the_ssh_target(
+    soc, db_session, test_settings, tmp_path, monkeypatch, change_at,
+):
+    from nodvard_deck.core import ssh
+    from nodvard_deck.models import Host, KnownHostKey
+    from nodvard_deck.services import hosts
+    from nodvard_deck_ext_shield.defender import PENTEST_EXCLUDES_KIND
+    from nodvard_deck_ext_shield.patching import load_baseline, save_baseline
+    from test_ext_context import _build
+
+    host = soc.ctx.host
+    db_session.add_all([
+        Host(id=host.id, name=host.name, address=host.address),
+        KnownHostKey(host_id=host.id, key_type="ssh-ed25519", fingerprint="test-server-key"),
+    ])
+    await db_session.flush()
+    old = await hosts.add_credential(
+        db_session, test_settings, host_id=host.id, kind="ssh_password", username="root", port=22, secret_value="test",
+    )
+    new = await hosts.add_credential(
+        db_session, test_settings, host_id=host.id, kind="ssh_password", username="reader", port=22, secret_value="test",
+        is_default=False,
+    )
+    await db_session.commit()
+    _, _, ctx = _build(tmp_path, permissions=["hosts.read", "hosts.execute"], settings=test_settings)
+    monkeypatch.setattr(soc.ctx.hosts, "ssh_identity", ctx.hosts.ssh_identity)
+    identity = await ctx.hosts.ssh_identity(host.id)
+    folder = "/usr/share/exploitdb"
+    await save_baseline(soc.ctx, host.id, PENTEST_EXCLUDES_KIND, {"folders": [folder], "checked": {folder: [identity]}})
+
+    connection = AsyncMock(return_value=object())
+    command = AsyncMock(side_effect=lambda _, text, **kwargs: (
+        0, soc.ctx.readiness if text == _rt().READINESS_COMMAND else "@@realtime-on\n", "",
+    ))
+    monkeypatch.setattr(ssh.get_ssh_pool(), "get", connection)
+    monkeypatch.setattr(ssh, "run", command)
+    monkeypatch.setattr(soc.ctx, "exec", ctx.exec)
+
+    if change_at == "readiness":
+        original_connection = ctx.exec._connection
+
+        async def change_default_before_connection(host, **kwargs):
+            old.is_default, new.is_default = False, True
+            await db_session.commit()
+            return await original_connection(host, **kwargs)
+
+        monkeypatch.setattr(ctx.exec, "_connection", change_default_before_connection)
+
+    response, req = await _switch(soc, True)
+    if change_at == "readiness":
+        assert response.status_code == 409 and "SSH-Ziel" in response.json()["detail"]
+        connection.assert_not_awaited()
+        command.assert_not_awaited()
+        assert soc.ctx.proposals == []
+        return
+    assert response.status_code == 200 and req.payload["exclude"] == [folder]
+    connection.reset_mock()
+    command.reset_mock()
+
+    def change_default_after(obj, method):
+        original = getattr(obj, method)
+
+        async def wrapped(*args, **kwargs):
+            result = await original(*args, **kwargs)
+            old.is_default, new.is_default = False, True
+            await db_session.commit()
+            return result
+
+        monkeypatch.setattr(obj, method, wrapped)
+
+    if change_at == "folders":
+        change_default_after(soc.executor._defender, "pentest_tool_folders")
+    elif change_at == "helper_args":
+        change_default_after(soc.executor._commands, "helper_args")
+
+    result = await execute_approved(db_session, lambda: soc.executor.execute(req), host_id=host.id)
+    state = await load_baseline(soc.ctx, host.id, _rt().STATE_KIND)
+    if change_at is None:
+        assert result.success, result.error
+        connection.assert_awaited_once()
+        target = connection.await_args.args[1]
+        assert target.username == "root"
+        assert target.pinned_fingerprints == (("ssh-ed25519", "test-server-key"),)
+        command.assert_awaited_once()
+        assert state["ssh_identity"] == identity and state["exclude"] == [folder]
+    else:
+        assert not result.success and "SSH-Ziel" in result.error
+        connection.assert_not_awaited()
+        command.assert_not_awaited()
+        assert state is None
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_realtime_refuses_a_proposal_after_pentest_exclusions_change(soc, monkeypatch, enabled):
+    from nodvard_deck_ext_shield.defender import PENTEST_EXCLUDES_KIND
+    from nodvard_deck_ext_shield.patching import load_baseline
+
+    defender = soc.executor._defender
+
+    async def status(_host, *, refresh=False, **_kwargs):
+        return {"os_id": "kali"}
+
+    monkeypatch.setattr(defender, "host_status", status)
+    if not enabled:
+        await defender.set_pentest_tool_excludes("h1", "kali", enabled=True)
+    response, req = await _switch(soc, True)
+    assert response.status_code == 200
+    await defender.set_pentest_tool_excludes("h1", "kali", enabled=enabled)
+    before = list(soc.ctx.commands)
+    result = await soc.executor.execute(req)
+    assert not result.success
+    assert "neu" in result.error
+    assert soc.ctx.commands == before
+    assert await load_baseline(soc.ctx, "h1", _rt().STATE_KIND) is None
+    assert bool((await load_baseline(soc.ctx, "h1", PENTEST_EXCLUDES_KIND)).get("folders")) is enabled
+    response, fresh = await _switch(soc, True)
+    assert response.status_code == 200
+    assert (await soc.executor.execute(fresh)).success
+
+
+@pytest.mark.parametrize("busy", [False, True])
+async def test_taking_back_pentest_exclusions_via_a_merged_host_id_uses_the_current_host(soc, monkeypatch, busy):
+    from nodvard_deck_ext_shield.defender import (
+        PENTEST_EXCLUDED_NOTE,
+        PENTEST_EXCLUDES_KIND,
+    )
+    from nodvard_deck_ext_shield.models import FindingRecord
+    from nodvard_deck_ext_shield.patching import load_baseline, save_baseline
+
+    folder = "/usr/share/exploitdb"
+    await save_baseline(soc.ctx, "h1", PENTEST_EXCLUDES_KIND, {"folders": [folder]})
+    async with soc.ctx.db.session() as session:
+        session.add(FindingRecord(
+            id="fund", host_id="h1", host_name="pi", path=f"{folder}/sample.txt", signature="Test.Signature",
+            status="ignored", detected_at=datetime.now(UTC), note=PENTEST_EXCLUDED_NOTE.format(folder=folder),
+        ))
+    monkeypatch.setattr(soc.ctx.hosts, "get", AsyncMock(return_value=soc.ctx.host))
+    if busy:
+        await save_baseline(soc.ctx, "h1", _rt().STATE_KIND, {"enabled": True})
+
+    response = await soc.client.post("/defender/findings/pentest-folders", json={
+        "host_id": "merged", "os_id": "kali", "enabled": False,
+    })
+
+    finding = await soc.executor._defender.finding("fund")
+    assert await load_baseline(soc.ctx, "merged", PENTEST_EXCLUDES_KIND) is None
+    if busy:
+        assert response.status_code == 409, response.text
+        assert await load_baseline(soc.ctx, "h1", PENTEST_EXCLUDES_KIND) == {"folders": [folder]}
+        assert finding["status"] == "ignored"
+    else:
+        assert response.status_code == 200, response.text
+        assert response.json() == {"ok": True, "folders": [folder], "changed": 1}
+        assert await load_baseline(soc.ctx, "h1", PENTEST_EXCLUDES_KIND) == {}
+        assert finding["status"] == "detected" and finding["note"] is None
+
+
+async def test_realtime_proposal_via_a_merged_host_id_includes_the_current_hosts_exclusions(soc, monkeypatch):
+    from nodvard_deck_ext_shield.defender import PENTEST_EXCLUDES_KIND
+    from nodvard_deck_ext_shield.patching import save_baseline
+
+    folders = ["/usr/share/exploitdb"]
+    identity = await soc.ctx.hosts.ssh_identity("h1")
+    await save_baseline(soc.ctx, "h1", PENTEST_EXCLUDES_KIND, {
+        "folders": folders, "checked": {folder: [identity] for folder in folders},
+    })
+    monkeypatch.setattr(soc.ctx.hosts, "get", AsyncMock(return_value=soc.ctx.host))
+
+    response = await soc.client.post("/defender/realtime/merged", json={"enable": True})
+
+    assert response.status_code == 200, response.text
+    req = soc.ctx.proposals[-1]
+    assert req.host_ref == "h1" and req.payload["exclude"] == folders
+    assert (await soc.executor.execute(req)).success
+
+
+@pytest.mark.parametrize("failure", [None, "error", "cancel"])
+async def test_pentest_changes_are_refused_while_realtime_is_switching(soc, monkeypatch, failure):
+    from nodvard_deck_ext_shield.defender import PENTEST_EXCLUDES_KIND
+    from nodvard_deck_ext_shield.patching import load_baseline
+
+    defender = soc.executor._defender
+
+    async def status(_host, *, refresh=False, **_kwargs):
+        return {"os_id": "kali"}
+
+    monkeypatch.setattr(defender, "host_status", status)
+    await defender.set_pentest_tool_excludes("h1", "kali", enabled=True)
+    _, req = await _switch(soc, True)
+    before = await load_baseline(soc.ctx, "h1", PENTEST_EXCLUDES_KIND)
+    started, finish = asyncio.Event(), asyncio.Event()
+    original = soc.ctx.exec.run
+
+    async def run(*args, **kwargs):
+        started.set()
+        await finish.wait()
+        if failure == "error":
+            raise OSError("Verbindung unterbrochen")
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(soc.ctx.exec, "run", run)
+    task = asyncio.create_task(soc.executor.execute(req))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        response = await soc.client.post("/defender/findings/pentest-folders", json={
+            "host_id": "h1", "os_id": "kali", "enabled": False,
+        })
+        assert response.status_code == 409, response.text
+        assert await load_baseline(soc.ctx, "h1", PENTEST_EXCLUDES_KIND) == before
+    finally:
+        finish.set()
+        if failure == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=2)
+        elif failure == "error":
+            with pytest.raises(OSError, match="unterbrochen"):
+                await asyncio.wait_for(task, timeout=2)
+        else:
+            assert (await asyncio.wait_for(task, timeout=2)).success
+    monkeypatch.setattr(soc.ctx.exec, "run", original)
+    if failure is None:
+        _, off = await _switch(soc, False)
+        soc.ctx.answer = SimpleNamespace(exit_code=0, stdout="@@realtime-off\n", stderr="", duration_ms=5)
+        assert (await soc.executor.execute(off)).success
+    await defender.set_pentest_tool_excludes("h1", "kali", enabled=False)
+    assert await load_baseline(soc.ctx, "h1", PENTEST_EXCLUDES_KIND) == {}
+
+
+async def test_realtime_cannot_start_during_a_pentest_change(soc, monkeypatch):
+    from nodvard_deck_ext_shield.defender import PENTEST_EXCLUDES_KIND
+    from nodvard_deck_ext_shield.patching import load_baseline
+
+    _, req = await _switch(soc, True)
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def status(_host, *, refresh=False, **_kwargs):
+        started.set()
+        await finish.wait()
+        return {"os_id": "kali"}
+
+    defender = soc.executor._defender
+    monkeypatch.setattr(defender, "host_status", status)
+    task = asyncio.create_task(defender.set_pentest_tool_excludes("h1", "kali", enabled=True))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        before = list(soc.ctx.commands)
+        result = await soc.executor.execute(req)
+        assert not result.success
+        assert soc.ctx.commands == before
+        assert await load_baseline(soc.ctx, "h1", _rt().STATE_KIND) is None
+    finally:
+        finish.set()
+        await asyncio.wait_for(task, timeout=2)
+    assert (await load_baseline(soc.ctx, "h1", PENTEST_EXCLUDES_KIND))["folders"]
+    _, fresh = await _switch(soc, True)
+    assert (await soc.executor.execute(fresh)).success
+
+
+async def test_pentest_route_explains_the_required_realtime_switch(soc):
+    from nodvard_deck_ext_shield.defender import PENTEST_EXCLUDES_KIND
+    from nodvard_deck_ext_shield.patching import load_baseline, save_baseline
+
+    await save_baseline(soc.ctx, "h1", _rt().STATE_KIND, {"enabled": True})
+    response = await soc.client.post("/defender/findings/pentest-folders", json={
+        "host_id": "h1", "os_id": "kali", "enabled": True,
+    })
+    assert response.status_code == 409, response.text
+    assert "Intervall" in response.json()["detail"]
+    assert "danach wieder ein" in response.json()["detail"]
+    assert await load_baseline(soc.ctx, "h1", PENTEST_EXCLUDES_KIND) is None
+    assert soc.ctx.proposals == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("readiness", "detail"), [
     (_readiness(virt="lxc"), "Läuft in einem Container (lxc): Echtzeit braucht fanotify, das geht dort nicht."),
@@ -476,6 +833,90 @@ async def test_an_unsuitable_server_gets_no_proposal(soc, readiness, detail):
     r, _ = await _switch(soc, True)
     assert (r.status_code, r.json()["detail"]) == (409, detail)
     assert soc.ctx.proposals == []
+
+
+@pytest.mark.parametrize("outcome", ["ready", "missing", "target_changed"])
+async def test_switch_preflight_discards_cached_readiness(soc, monkeypatch, outcome):
+    from nodvard_sdk.errors import ActionBlocked
+
+    path = "/defender/realtime/readiness"
+    soc.ctx.readiness = _readiness(clamd="none" if outcome == "ready" else "/usr/sbin/clamd")
+    assert (await soc.client.get(path)).json()["hosts"][0]["clamd_installed"] is (outcome != "ready")
+    soc.ctx.readiness = _readiness(clamd="/usr/sbin/clamd" if outcome == "ready" else "none")
+    run = soc.ctx.exec.run
+
+    async def probe(host, command, **kwargs):
+        if outcome == "target_changed" and kwargs.get("expected_ssh_identity"):
+            raise ActionBlocked("ssh_target_changed", "Das SSH-Ziel hat sich geändert.")
+        return await run(host, command, **kwargs)
+
+    monkeypatch.setattr(soc.ctx.exec, "run", probe)
+    response, _ = await _switch(soc, True)
+    assert response.status_code == (200 if outcome == "ready" else 409), response.text
+
+    before = len(soc.ctx.commands)
+    row = (await soc.client.get(path)).json()["hosts"][0]
+    assert row["clamd_installed"] is (outcome == "ready")
+    assert soc.ctx.commands[before:] == [_rt().READINESS_COMMAND]
+
+
+async def test_pentest_preflight_discards_status_after_a_target_change(soc, monkeypatch):
+    from nodvard_sdk.errors import ActionBlocked
+
+    os_id = "kali"
+
+    async def probe(host, command, *, expected_ssh_identity=None, **kwargs):
+        assert command == _av().STATUS_COMMAND
+        if expected_ssh_identity is not None:
+            raise ActionBlocked("ssh_target_changed", "Das SSH-Ziel hat sich geändert.")
+        return SimpleNamespace(stdout=f"@@os\n{os_id}\n@@end\n")
+
+    monkeypatch.setattr(soc.ctx.exec, "run", probe)
+    assert (await soc.client.get("/defender/overview")).json()["hosts"][0]["pentest_system"] is True
+    os_id = "debian"
+
+    response = await soc.client.post("/defender/findings/pentest-folders", json={
+        "host_id": "h1", "os_id": "kali", "enabled": True,
+    })
+
+    assert response.status_code == 409 and "SSH-Ziel" in response.json()["detail"]
+    assert (await soc.client.get("/defender/overview")).json()["hosts"][0]["pentest_system"] is False
+
+
+@pytest.mark.parametrize("automatic_keys", [False, True])
+async def test_first_pentest_preflight_honors_ssh_key_policy(soc, monkeypatch, automatic_keys):
+    from nodvard_deck_ext_shield.defender import PENTEST_EXCLUDES_KIND
+    from nodvard_deck_ext_shield.patching import load_baseline
+
+    identity = _ssh_identity_after_change(soc.ctx.host)
+    read_identity = AsyncMock(return_value=None)
+    monkeypatch.setattr(soc.ctx.hosts, "ssh_identity", read_identity)
+
+    async def probe(host, command, *, expected_ssh_identity=None, **kwargs):
+        assert command == _av().STATUS_COMMAND
+        if read_identity.return_value is None:
+            assert expected_ssh_identity is None
+            if not automatic_keys:
+                raise OSError("Server-Schlüssel noch nicht bestätigt")
+            read_identity.return_value = identity
+            return SimpleNamespace(stdout="@@os\ndebian\n@@end\n")
+        assert expected_ssh_identity in (None, identity)
+        return SimpleNamespace(stdout="@@os\nkali\n@@end\n")
+
+    monkeypatch.setattr(soc.ctx.exec, "run", probe)
+    response = await soc.client.post("/defender/findings/pentest-folders", json={
+        "host_id": "h1", "os_id": "kali", "enabled": True,
+    })
+
+    saved = await load_baseline(soc.ctx, "h1", PENTEST_EXCLUDES_KIND)
+    if automatic_keys:
+        assert response.status_code == 200, response.text
+        folders = response.json()["folders"]
+        assert folders and saved == {"folders": folders, "checked": {folder: [identity] for folder in folders}}
+    else:
+        assert response.status_code == 409 and saved is None
+        read_identity.return_value = identity
+        assert (await soc.client.get("/defender/overview")).json()["hosts"][0]["pentest_system"] is True
 
 
 @pytest.mark.asyncio
@@ -505,12 +946,260 @@ async def test_after_approval_it_runs_over_the_helper_and_remembers_the_state(so
     runs = len(soc.ctx.commands)
     assert await _realtime_on(soc) is True
     assert len(soc.ctx.commands) == runs + 1
+    overview = await soc.client.get("/defender/overview")
+    assert overview.json()["hosts"][0]["realtime_requested"] is True
 
     _, req = await _switch(soc, False)
     soc.ctx.answer = SimpleNamespace(exit_code=0, stdout="@@realtime-off\n", stderr="", duration_ms=5)
     assert (await soc.executor.execute(req)).success
     assert soc.ctx.commands[-1] == av.via_helper(["realtime-off"], rt.disable_command(), version=av.HELPER_REALTIME_VERSION)
     assert await _realtime_on(soc) is False
+    overview = await soc.client.get("/defender/overview")
+    assert overview.json()["hosts"][0]["realtime_requested"] is False
+
+
+def _ssh_identity_after_change(host, change=None):
+    return ssh_identity(
+        "192.0.2.21" if change == "address" else host.address,
+        ("root", 2222 if change == "port" else 22, "new-login" if change == "login" else "original-login"),
+        {} if change == "unknown" else {"ssh-ed25519": "another-key" if change == "key" else "original-key"},
+    )
+
+
+@pytest.mark.parametrize("change", ["login", "address", "port", "key", "unknown"])
+async def test_pending_enable_refuses_a_changed_ssh_target(soc, monkeypatch, change):
+    from nodvard_deck_ext_shield.patching import load_baseline
+
+    read_identity = AsyncMock(return_value=_ssh_identity_after_change(soc.ctx.host))
+    monkeypatch.setattr(soc.ctx.hosts, "ssh_identity", read_identity)
+    response, enable = await _switch(soc, True)
+    assert response.status_code == 200, response.text
+
+    read_identity.return_value = _ssh_identity_after_change(soc.ctx.host, change)
+    run = AsyncMock(return_value=soc.ctx.answer)
+    monkeypatch.setattr(soc.ctx.exec, "run", run)
+
+    result = await soc.executor.execute(enable)
+
+    assert not result.success and "SSH-Ziel" in result.error
+    run.assert_not_awaited()
+    assert await load_baseline(soc.ctx, soc.ctx.host.id, _rt().STATE_KIND) is None
+
+
+@pytest.mark.parametrize("automatic_keys", [False, True])
+async def test_first_realtime_preflight_honors_ssh_key_policy(soc, monkeypatch, automatic_keys):
+    identity = _ssh_identity_after_change(soc.ctx.host)
+    read_identity = AsyncMock(return_value=None)
+    monkeypatch.setattr(soc.ctx.hosts, "ssh_identity", read_identity)
+    run = soc.ctx.exec.run
+
+    async def probe(host, command, *, expected_ssh_identity=None, **kwargs):
+        assert command == _rt().READINESS_COMMAND
+        if expected_ssh_identity is None:
+            if not automatic_keys:
+                raise OSError("Server-Schlüssel noch nicht bestätigt")
+            read_identity.return_value = identity
+            return SimpleNamespace(stdout=_readiness(clamd="none"))
+        assert expected_ssh_identity == identity
+        return await run(host, command, expected_ssh_identity=expected_ssh_identity, **kwargs)
+
+    monkeypatch.setattr(soc.ctx.exec, "run", probe)
+    response, proposal = await _switch(soc, True)
+
+    if automatic_keys:
+        assert response.status_code == 200, response.text
+        assert proposal.payload["ssh_identity"] == identity
+        assert soc.ctx.commands == [_rt().READINESS_COMMAND]
+    else:
+        assert response.status_code == 409 and "Server-Schlüssel" in response.json()["detail"]
+        assert soc.ctx.proposals == []
+        assert soc.ctx.commands == []
+        monkeypatch.setattr(soc.ctx.exec, "run", run)
+        read_identity.return_value = identity
+        row = (await soc.client.get("/defender/realtime/readiness")).json()["hosts"][0]
+        assert row["reachable"] is True
+
+
+@pytest.mark.parametrize("change", ["login", "address", "port", "key", "none"])
+async def test_enabling_again_keeps_the_watcher_bound_to_its_original_server(soc, monkeypatch, change):
+    from nodvard_deck_ext_shield.patching import load_baseline
+
+    host_id = soc.ctx.host.id
+    kind = _rt().STATE_KIND
+    identity = _ssh_identity_after_change(soc.ctx.host)
+    read_identity = AsyncMock(return_value=identity)
+    monkeypatch.setattr(soc.ctx.hosts, "ssh_identity", read_identity)
+    _, first = await _switch(soc, True)
+    assert (await soc.executor.execute(first)).success
+    state = await load_baseline(soc.ctx, host_id, kind)
+    current_identity = _ssh_identity_after_change(soc.ctx.host, change)
+    read_identity.return_value = current_identity
+    response, second = await _switch(soc, True)
+    assert response.status_code == 200, response.text
+    run = AsyncMock(return_value=soc.ctx.answer)
+    monkeypatch.setattr(soc.ctx.exec, "run", run)
+
+    result = await soc.executor.execute(second)
+
+    if change in {"login", "none"}:
+        assert result.success, result.error
+        run.assert_awaited_once()
+        assert run.await_args.kwargs["expected_ssh_identity"] == current_identity
+        after = await load_baseline(soc.ctx, host_id, kind)
+        assert after["enabled"] is True and after["ssh_identity"] == current_identity
+    else:
+        assert not result.success and "SSH-Ziel" in result.error
+        run.assert_not_awaited()
+        assert await load_baseline(soc.ctx, host_id, kind) == state
+
+        read_identity.return_value = identity
+        _, disable = await _switch(soc, False)
+        run.return_value = SimpleNamespace(exit_code=0, stdout="@@realtime-off\n", stderr="", duration_ms=5)
+        assert (await soc.executor.execute(disable)).success
+        read_identity.return_value = current_identity
+        run.return_value = soc.ctx.answer
+        assert (await soc.executor.execute(second)).success
+        after = await load_baseline(soc.ctx, host_id, kind)
+        assert after["enabled"] is True and after["ssh_identity"] == current_identity
+
+
+@pytest.mark.parametrize("change", ["login", "address", "port", "key", "unknown", "none"])
+async def test_switching_off_keeps_the_watcher_bound_to_its_original_server(soc, monkeypatch, change):
+    from nodvard_deck_ext_shield.defender import PENTEST_EXCLUDES_KIND
+    from nodvard_deck_ext_shield.patching import load_baseline, save_baseline
+
+    host_id = soc.ctx.host.id
+    identity = _ssh_identity_after_change(soc.ctx.host)
+    read_identity = AsyncMock(return_value=identity)
+    monkeypatch.setattr(soc.ctx.hosts, "ssh_identity", read_identity)
+    folder = "/usr/share/exploitdb"
+    await save_baseline(soc.ctx, host_id, PENTEST_EXCLUDES_KIND, {
+        "folders": [folder], "checked": {folder: [identity]},
+    })
+    _, enable = await _switch(soc, True)
+    assert (await soc.executor.execute(enable)).success
+    kind = _rt().STATE_KIND
+    state = await load_baseline(soc.ctx, host_id, kind)
+    assert state["ssh_identity"] == identity and state["exclude"] == [folder]
+    current_identity = _ssh_identity_after_change(soc.ctx.host, change)
+    read_identity.return_value = current_identity
+    response, disable = await _switch(soc, False)
+    assert response.status_code == 200
+    run = AsyncMock(return_value=SimpleNamespace(exit_code=0, stdout="@@realtime-off\n", stderr="", duration_ms=5))
+    monkeypatch.setattr(soc.ctx.exec, "run", run)
+
+    result = await soc.executor.execute(disable)
+
+    after = await load_baseline(soc.ctx, host_id, kind)
+    if change in {"login", "none"}:
+        assert result.success, result.error
+        run.assert_awaited_once()
+        assert run.await_args.kwargs["expected_ssh_identity"] == current_identity
+        assert after["enabled"] is False and after["ssh_identity"] == current_identity
+    else:
+        assert not result.success and "SSH-Ziel" in result.error
+        run.assert_not_awaited()
+        assert after == state
+
+
+@pytest.mark.parametrize("enable", [False, True])
+async def test_an_active_legacy_watcher_cannot_be_overwritten_on_a_new_server(soc, monkeypatch, enable):
+    from nodvard_deck_ext_shield.patching import load_baseline, save_baseline
+
+    host_id, kind = soc.ctx.host.id, _rt().STATE_KIND
+    state = {"enabled": True, "changed_at": "2026-10-16T07:00:00+00:00"}
+    await save_baseline(soc.ctx, host_id, kind, state)
+    monkeypatch.setattr(soc.ctx.hosts, "ssh_identity", AsyncMock(return_value=_ssh_identity_after_change(soc.ctx.host, "address")))
+    response, proposal = await _switch(soc, enable)
+    assert response.status_code == 200
+    run = AsyncMock(return_value=SimpleNamespace(
+        exit_code=0, stdout=f"@@realtime-{'on' if enable else 'off'}\n", stderr="", duration_ms=5,
+    ))
+    monkeypatch.setattr(soc.ctx.exec, "run", run)
+
+    result = await soc.executor.execute(proposal)
+
+    assert not result.success and "SSH-Ziel" in result.error
+    run.assert_not_awaited()
+    assert await load_baseline(soc.ctx, host_id, kind) == state
+
+
+@pytest.mark.parametrize("change", ["key", "address", "port", "legacy"])
+async def test_admin_can_reset_the_binding_after_stopping_the_previous_watcher(soc, monkeypatch, change):
+    from nodvard_deck_ext_shield.patching import load_baseline, save_baseline
+
+    rt = _rt()
+    host_id = soc.ctx.host.id
+    changed_at = "2026-10-16T07:00:00+00:00"
+    state = {"enabled": True, "changed_at": changed_at}
+    if change != "legacy":
+        state["ssh_identity"] = _ssh_identity_after_change(soc.ctx.host)
+    await save_baseline(soc.ctx, host_id, rt.STATE_KIND, state)
+    await save_baseline(soc.ctx, host_id, rt.POSITION_KIND, {"line": 123})
+    await save_baseline(soc.ctx, host_id, rt.DOWN_KIND, {"changed_at": changed_at, "since": changed_at})
+    current_identity = _ssh_identity_after_change(soc.ctx.host, "address" if change == "legacy" else change)
+    monkeypatch.setattr(soc.ctx.hosts, "ssh_identity", AsyncMock(return_value=current_identity))
+    audit = AsyncMock()
+    monkeypatch.setattr(soc.ctx.audit, "log", audit)
+    path = f"/defender/realtime/{host_id}/reset-binding"
+    body = {"confirm_stopped": True, "changed_at": changed_at}
+
+    row = (await soc.client.get("/defender/overview")).json()["hosts"][0]
+    assert row["realtime_reset"] == {"changed_at": changed_at}
+    assert row["realtime_configured"] is True and row["realtime_requested"] is True
+    soc.ctx.commands.clear()
+    soc.ctx.permissions.remove("extensions.manage")
+    assert (await soc.client.post(path, json=body)).status_code == 403
+    soc.ctx.permissions.add("extensions.manage")
+    assert (await soc.client.post(path, json={**body, "confirm_stopped": False})).status_code == 400
+    assert (await soc.client.post(path, json={**body, "changed_at": None})).status_code == 409
+    with soc.defender.protection_change(host_id):
+        assert (await soc.client.post(path, json=body)).status_code == 409
+    assert await load_baseline(soc.ctx, host_id, rt.STATE_KIND) == state
+    audit.assert_not_awaited()
+    assert soc.ctx.commands == []
+
+    response = await soc.client.post(path, json=body)
+
+    assert response.status_code == 200, response.text
+    assert (await load_baseline(soc.ctx, host_id, rt.STATE_KIND))["enabled"] is False
+    assert await load_baseline(soc.ctx, host_id, rt.POSITION_KIND) is None
+    assert await load_baseline(soc.ctx, host_id, rt.DOWN_KIND) is None
+    assert soc.ctx.commands == []
+    audit.assert_awaited_once()
+    assert audit.await_args.kwargs["action"] == "shield.realtime_binding_reset"
+    assert audit.await_args.kwargs["target_id"] == host_id
+    assert audit.await_args.kwargs["actor"].id == "u1"
+    row = (await soc.client.get("/defender/overview")).json()["hosts"][0]
+    assert row["realtime_reset"] is None
+    assert row["realtime_configured"] is True and row["realtime_requested"] is False
+
+    response, proposal = await _switch(soc, True)
+    assert response.status_code == 200, response.text
+    assert (await soc.executor.execute(proposal)).success
+    new_state = await load_baseline(soc.ctx, host_id, rt.STATE_KIND)
+    assert new_state["enabled"] is True and new_state["ssh_identity"] == current_identity
+    assert (await soc.client.post(path, json=body)).status_code == 409
+    assert await load_baseline(soc.ctx, host_id, rt.STATE_KIND) == new_state
+
+
+@pytest.mark.parametrize("change", [None, "login", "unknown"])
+async def test_reset_requires_a_known_ssh_target_mismatch_for_a_bound_watcher(soc, monkeypatch, change):
+    from nodvard_deck_ext_shield.patching import load_baseline, save_baseline
+
+    host_id, kind = soc.ctx.host.id, _rt().STATE_KIND
+    changed_at = "2026-10-16T07:00:00+00:00"
+    state = {"enabled": True, "changed_at": changed_at, "ssh_identity": _ssh_identity_after_change(soc.ctx.host)}
+    await save_baseline(soc.ctx, host_id, kind, state)
+    monkeypatch.setattr(soc.ctx.hosts, "ssh_identity", AsyncMock(return_value=_ssh_identity_after_change(soc.ctx.host, change)))
+
+    response = await soc.client.post(f"/defender/realtime/{host_id}/reset-binding", json={
+        "confirm_stopped": True, "changed_at": changed_at,
+    })
+
+    assert response.status_code == 409
+    assert await load_baseline(soc.ctx, host_id, kind) == state
+    assert soc.ctx.commands == []
 
 
 @pytest.mark.asyncio
@@ -570,6 +1259,27 @@ async def test_the_readiness_shows_whether_realtime_really_runs(soc, onacc, down
 
 
 @pytest.mark.asyncio
+async def test_readiness_reports_stale_realtime_tool_exclusions_before_the_next_watch(soc):
+    from nodvard_deck_ext_shield.defender import PENTEST_EXCLUDES_KIND
+    from nodvard_deck_ext_shield.patching import save_baseline
+
+    soc.ctx.readiness = _readiness(onacc="active")
+    folder = "/usr/share/exploitdb"
+    await save_baseline(soc.ctx, "h1", PENTEST_EXCLUDES_KIND, {
+        "folders": [folder], "checked": {folder: ["old-server-key"]},
+    })
+    await save_baseline(soc.ctx, "h1", _rt().STATE_KIND, {
+        "enabled": True, "ssh_identity": "old-server-key", "exclude": [folder],
+    })
+
+    row = (await soc.client.get("/defender/realtime/readiness?refresh=true")).json()["hosts"][0]
+
+    assert row["clamonacc_active"] is True
+    assert row["realtime_requested"] is True and row["realtime_on"] is False
+    assert any("erneut" in note for note in row["notes"])
+
+
+@pytest.mark.asyncio
 async def test_a_fallback_from_an_earlier_switch_on_does_not_count(soc):
     """Der Rückfall gehört zu einem Einschalten (`changed_at`): Nach Aus und wieder Ein zählt ein alter nicht mehr."""
     from nodvard_deck_ext_shield.patching import save_baseline
@@ -591,6 +1301,8 @@ async def test_the_executor_rebuilds_the_command_and_refuses_changed_or_old_prop
     assert (await soc.executor.execute(changed)).error == STALE_MESSAGE
     old = req.model_copy(update={"payload": {"enable": True, "command": req.payload["command"]}})
     assert (await soc.executor.execute(old)).error == OLD_VERSION_MESSAGE
+    unbound = req.model_copy(update={"payload": {key: value for key, value in req.payload.items() if key != "ssh_identity"}})
+    assert (await soc.executor.execute(unbound)).error == OLD_VERSION_MESSAGE
     bad = req.model_copy(update={"payload": {**req.payload, "max_mb": "50"}})
     assert (await soc.executor.execute(bad)).error == "Ungültige Dateigröße."
     assert soc.ctx.commands == [_rt().READINESS_COMMAND]

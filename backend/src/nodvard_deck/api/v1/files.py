@@ -24,6 +24,7 @@ from starlette.background import BackgroundTask
 from ...branding import UNTRUSTED_FILE_HEADERS
 from ...config import get_settings
 from ...core import gate
+from ...core.action_output import OUTPUT_PERMISSION
 from ...core.error_text import describe_connection_error, is_expected_connection_error
 from ...core.ws_hub import get_ws_hub
 from ...db.session import release_connection
@@ -704,7 +705,7 @@ async def _audit_transfer_result(
 
 async def _run_transfer(
     run_id: str, source_from: FileSource, path_from: PurePosixPath, source_to: FileSource, path_to: PurePosixPath,
-    *, actor_id: str, audit_detail: dict[str, Any],
+    *, actor_id: str, audit_detail: dict[str, Any], output_permissions: tuple[str, ...],
 ) -> None:
     """Streamt `open_read(A) -> open_write(B)` serverseitig, ohne dass die Datei über den Client läuft (docs/04 §3),
     IMMER in einem eigenen `session_scope()`: der Request, der den Task gestartet hat, ist längst zurückgekehrt."""
@@ -739,7 +740,12 @@ async def _run_transfer(
             run = await jobs_service.get_run(session, run_id)
             if run is not None:
                 await jobs_service.finish_run(session, run, status="failed", error=reason)
-        await hub.publish(f"runs.{run_id}", {"status": "failed", "error": reason}, required_permission="files.read")
+        await hub.publish(
+            f"runs.{run_id}", {"status": "failed", "error": reason},
+            required_permission="files.read",
+            reduced_payload={"status": "failed", "error": None, "output_hidden": True},
+            full_permission=output_permissions,
+        )
         return
 
     await _audit_transfer_result(actor_id, (source_from, source_to), "success", {**audit_detail, "bytes": bytes_done})
@@ -763,9 +769,13 @@ async def transfer(payload: TransferIn, session: SessionDep, user: CurrentUser) 
     path_from, path_to = PurePosixPath(payload.from_.path), PurePosixPath(payload.to.path)
     if await _is_same_file(source_from, path_from, source_to, path_to):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Quelle und Ziel sind dieselbe Datei.")
+    output_permissions = tuple(dict.fromkeys((
+        OUTPUT_PERMISSION, "files.read", _required_permission(source_from), _required_permission(source_to),
+    )))
     run = await jobs_service.create_run(
         session, job_id=None, ext_id=None, trigger="manual",
         actor={"type": "user", "id": user.id, "label": user.username},
+        output_permissions=list(output_permissions),
     )
     transfer_detail = {
         "run_id": run.id,
@@ -780,6 +790,9 @@ async def transfer(payload: TransferIn, session: SessionDep, user: CurrentUser) 
     # sucht er den Lauf in einer eigenen Sitzung und schreibt dort ins Protokoll.
     await session.commit()
     asyncio.ensure_future(
-        _run_transfer(run.id, source_from, path_from, source_to, path_to, actor_id=user.id, audit_detail=transfer_detail)
+        _run_transfer(
+            run.id, source_from, path_from, source_to, path_to, actor_id=user.id, audit_detail=transfer_detail,
+            output_permissions=output_permissions,
+        )
     )
     return TransferOut(run_id=run.id)

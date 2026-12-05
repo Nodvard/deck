@@ -1025,7 +1025,7 @@ async def real(env, gr, monkeypatch):
     monkeypatch.setattr(gr, "FOLLOW_INTERVAL_S", 0.01)
     server = SimpleNamespace(poll=POLL_DONE, probes=["@@unknown", NONE], commands=[])
 
-    async def run(host, command, timeout_s=60):
+    async def run(host, command, timeout_s=60, *, terminal_controls=False):
         server.commands.append(command)
         if "docker inspect" in command:
             return SimpleNamespace(exit_code=0, stdout=server.probes[0], stderr="", duration_ms=1)
@@ -1168,7 +1168,9 @@ async def test_restart_after_the_late_deadline_takes_the_error_as_final(env, gr,
             datetime.now(UTC) - timedelta(minutes=1)
         )
     polled = len(server.commands)
-    assert await center.resume_interrupted() == 0
+    await center.resume_interrupted()
+    update = await _update_row(env, row.update_run_id)
+    assert update.status == "error" and update.late_until is None
     await env.runs.resume_interrupted()
     row = await _wait_for_status(env, "error")
     assert row.summary == gr.UPDATE_FAILED.format(snapshot=row.snapshot)
@@ -1291,7 +1293,7 @@ async def test_real_update_center_runs_the_guest_update(env, real):
 
 
 APT_TWO = ("@@pm\napt\n@@refresh\nrc refresh 0\n@@list\nopenssl/stable-security 3.0.14-1 amd64 [upgradable from: 3.0.13-1]\n"
-           "libssl3/stable-security 3.0.14-1 amd64 [upgradable from: 3.0.13-1]\n@@reboot\nno\n@@end\n")
+           "libssl3/stable-security 3.0.14-1 amd64 [upgradable from: 3.0.13-1]\nrc list 0\n@@reboot\nno\n@@end\n")
 
 
 async def test_rollback_drops_the_package_status_and_checks_again(env, gr, real, monkeypatch):
@@ -1305,9 +1307,9 @@ async def test_rollback_drops_the_package_status_and_checks_again(env, gr, real,
     reads = []
     earlier = env.ctx.exec.run
 
-    async def run(host, command, timeout_s=60):
+    async def run(host, command, timeout_s=60, *, terminal_controls=False):
         if "@@pm" not in command:
-            return await earlier(host, command, timeout_s)
+            return await earlier(host, command, timeout_s, terminal_controls=terminal_controls)
         reads.append(command)
         return SimpleNamespace(exit_code=0, stdout=APT_TWO, stderr="", duration_ms=1)
 
@@ -1448,6 +1450,34 @@ async def test_rollback_with_unclear_own_guest_is_refused_through_the_real_probe
     assert env.ops.did("rollback") == []
     server.probes = ["@@unknown", NONE]
     assert (await env.rollback(G1, _rollback_payload(run_id))).success
+
+
+@pytest.mark.parametrize("runtime", [TRACE, NONE, TimeoutError()], ids=["container", "kein-container", "zeitlimit"])
+async def test_rollback_checks_container_traces_after_a_dashboard_timeout(env, gr, real, monkeypatch, runtime):
+    from nodvard_deck_ext_shield import patching
+
+    center, _server = real
+    monkeypatch.setattr(patching.socket, "gethostname", lambda: "abc123def456")
+    run_id = await env.add_run(G1, status="error")
+    env.ops.present = [OLD]
+    run = AsyncMock(side_effect=[
+        TimeoutError(), runtime if isinstance(runtime, Exception) else SimpleNamespace(stdout=runtime),
+    ])
+    env.ctx.exec.run = run
+    monkeypatch.setattr(center, "_recheck_later", MagicMock())
+
+    result = await env.rollback(G1, _rollback_payload(run_id))
+
+    assert run.await_count == 2
+    assert "docker inspect" in run.await_args_list[0].args[1]
+    assert "@@trace" in run.await_args_list[1].args[1]
+    assert all(call.kwargs["timeout_s"] == patching.PROBE_TIMEOUT_S for call in run.await_args_list)
+    if runtime == NONE:
+        assert result.success and env.ops.did("rollback") == [("rollback", "g101", OLD, "running")]
+    else:
+        assert not result.success and result.error == gr.OWN_UNKNOWN
+        assert env.ops.did("rollback") == []
+    assert not center.busy(G1.id)
 
 
 # --- Spuren einer Container-Umgebung, mit einer echten Shell auf einem nachgebauten Dateibaum ------------

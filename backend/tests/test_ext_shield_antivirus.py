@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -37,11 +38,29 @@ Infected files: 2
 """
 
 
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_scan_result_keeps_outside_watch_and_ambiguous_output(ambiguous):
+    result = av.ScanResult(status="infected", outside_watch={"/usr/share/metasploit-framework"}, ambiguous_output=ambiguous)
+    other = av.ScanResult(status="clean")
+
+    assert result.outside_watch == {"/usr/share/metasploit-framework"}
+    assert result.ambiguous_output is ambiguous
+    assert other.outside_watch == set() and other.ambiguous_output is False
+
+
 def test_parse_infected_scan():
     r = av.parse_scan_output(CLAM_INFECTED, MARK)
     assert r.status == "infected"
     assert r.files_scanned == 3412
     assert r.findings == [("/tmp/eicar.com", "Win.Test.EICAR_HC-1"), ("/home/user/x.sh", "Unix.Trojan.Mirai-123")]
+
+
+def test_scan_reports_findings_with_undecodable_paths_without_using_the_path():
+    result = av.parse_scan_output(f"/tmp/datei\ufffd.log: Test.Signature FOUND\nInfected files: 1\n{MARK}1\n", MARK)
+
+    assert (result.status, result.infected) == ("infected", 1)
+    assert result.findings == []
+    assert result.unreliable and result.paths_unsure
 
 
 def test_parse_clean_missing_and_error():
@@ -288,7 +307,7 @@ def test_a_run_without_its_mark_is_never_clean():
     """Fehlt die Marke (Lauf abgebrochen, Ausgabe abgeschnitten), gilt der Lauf nicht als sauber, auch
     wenn eine Zusammenfassung dasteht. Frueher: Zusammenfassung da, Marke weg = sauber."""
     res = av.parse_scan_output("Scanned files: 3\nInfected files: 0\n", MARK)
-    assert (res.status, res.error) == ("error", av.CONNECTION_LOST_MESSAGE)
+    assert (res.status, res.error) == ("error", av.UNKNOWN_ABORT_MESSAGE)
     assert av.parse_scan_output("", MARK).status == "error"
     # Funde bleiben Funde, auch ohne Marke -- aber unsicher.
     res = av.parse_scan_output(f"/tmp/a: {EICAR} FOUND\nScanned files: 3\n", MARK)
@@ -459,6 +478,27 @@ def test_parse_status_and_lynis():
     assert (st.clamav_installed, st.clamav_version, st.signature_version, st.freshclam_active) == (True, "1.0.7", "27410", True)
     assert (st.lynis_installed, st.quarantine_files, st.os_id) == (True, 2, "debian")
     assert av.parse_status("@@clam\nnone\n@@lynis\nnone\n@@end").clamav_installed is False
+    assert "/etc/os-release" in av.STATUS_COMMAND
+    for os_id in ("kali", "parrot", "blackarch"):
+        assert av.parse_status(f"@@clam\nnone\n@@lynis\nnone\n@@os\n{os_id}\n@@end\n").os_id == os_id
+
+
+@pytest.mark.parametrize(("section", "output", "program"), [
+    ("clam", "ClamAV .", "clamav"),
+    ("lynis", "nur eine Warnung", "lynis"),
+])
+def test_status_rejects_invalid_versions(section, output, program):
+    status = av.parse_status(f"@@{section}\n{output}\n@@end\n")
+    assert getattr(status, f"{program}_installed") is False
+    assert getattr(status, f"{program}_version") is None
+
+
+def test_installed_programs_are_independent_of_the_init_system():
+    status = av.parse_status(
+        "@@clam\nClamAV 1.4.3\n@@init\nnone\n@@fresh\n@@lynis\n3.1.4\n@@end\n"
+    )
+    assert status.clamav_installed and status.lynis_installed
+    assert status.init_system == "none" and status.freshclam_active is None
 
     res = av.parse_lynis(
         "warning[]=SSH-7408|Consider hardening SSH configuration|-|-|\n"
@@ -469,6 +509,18 @@ def test_parse_status_and_lynis():
     assert av.parse_lynis("@@nolynis").error == "Lynis ist auf diesem Server nicht installiert."
 
 
+def test_status_and_lynis_ignore_terminal_control_sequences():
+    osc_start = "\x1b]3008;start=1;type=command;hostname=test\x1b\\"
+    osc_end = "\x1b]3008;end=1;exit=success\x07"
+    status = av.parse_status(
+        f"\x1b[0m@@clam\n{osc_start}ClamAV 1.5.4/28100/Thu Nov 28 2026{osc_end}\n"
+        f"{osc_start}@@lynis{osc_end}\n3.1.4\n@@end\n"
+    )
+    assert (status.clamav_installed, status.clamav_version, status.lynis_version) == (True, "1.5.4", "3.1.4")
+    lynis = av.parse_lynis(f"{osc_start}hardening_index=73{osc_end}\n")
+    assert lynis.hardening_index == 73
+
+
 @pytest.mark.parametrize(("fresh", "expected"), [
     ("active", True), ("inactive", False), ("failed", False), ("", None), ("activating", None),
     # Alte Ausgabe (`|| echo unknown` haengte bei rc 3 eine zweite Zeile an): trotzdem erkannt.
@@ -477,6 +529,25 @@ def test_parse_status_and_lynis():
 def test_parse_status_reads_the_freshclam_state(fresh, expected):
     st = av.parse_status(f"@@clam\nClamAV 1.0.7/27410/Wed Sep 24 08:23:12 2026\n@@fresh\n{fresh}\n@@lynis\nnone\n@@end\n")
     assert st.freshclam_active is expected
+
+
+@pytest.mark.parametrize(("init", "fresh", "timers", "expected"), [
+    ("systemd", "inactive", "active", True),
+    ("systemd", "failed", "inactive\nactive", True),
+    ("systemd", "", "active", True),
+    ("systemd", "active", "inactive", True),
+    ("systemd", "inactive", "inactive", False),
+    ("systemd", "inactive", "enabled", False),
+    ("systemd", "", "", None),
+    ("none", "", "active", None),
+])
+def test_status_counts_only_active_signature_timers(init, fresh, timers, expected):
+    status = av.parse_status(
+        "@@clam\nClamAV 1.0.7/27410/Fri Dec  4 16:27:30 2026\n"
+        f"@@init\n{init}\n@@fresh\n{fresh}\n@@fresh_timers\n{timers}\n@@end\n"
+    )
+    assert status.signature_version == "27410"
+    assert status.freshclam_active is expected
 
 
 def _status_stubs(tmp_path: Path, *, freshclam: str, rc: int) -> Path:
@@ -491,6 +562,12 @@ def _status_stubs(tmp_path: Path, *, freshclam: str, rc: int) -> Path:
     return bin_dir
 
 
+def _systemd_status_command(tmp_path: Path) -> str:
+    systemd = tmp_path / "systemd"
+    systemd.mkdir()
+    return av.STATUS_COMMAND.replace("/run/systemd/system", shlex.quote(str(systemd)))
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="braucht eine echte POSIX-Shell")
 @pytest.mark.parametrize(("state", "rc", "expected"), [("inactive", 3, False), ("failed", 3, False), ("active", 0, True)])
 def test_status_command_detects_disabled_signature_updates_in_a_real_shell(tmp_path, state, rc, expected):
@@ -498,7 +575,7 @@ def test_status_command_detects_disabled_signature_updates_in_a_real_shell(tmp_p
     Dienst (rc 3) 'inactive' UND 'unknown' aus -- Nodvard Deck warnte nie vor alten Signaturen."""
     bin_dir = _status_stubs(tmp_path, freshclam=state, rc=rc)
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
-    out = subprocess.run(["/bin/sh", "-c", av.STATUS_COMMAND], capture_output=True, text=True, env=env, timeout=60, check=False)
+    out = subprocess.run(["/bin/sh", "-c", _systemd_status_command(tmp_path)], capture_output=True, text=True, env=env, timeout=60, check=False)
     st = av.parse_status(out.stdout)
     assert st.clamav_installed and st.freshclam_active is expected, out.stdout
 
@@ -514,7 +591,7 @@ def test_status_command_finds_lynis_in_sbin_without_root(tmp_path):
     (sbin / "lynis").write_text("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 3.0.9; exit 0; fi\nexit 1\n")
     (sbin / "lynis").chmod(0o755)
     assert "/usr/sbin" in av.STATUS_COMMAND
-    command = av.STATUS_COMMAND.replace("/usr/sbin", str(sbin))
+    command = _systemd_status_command(tmp_path).replace("/usr/sbin", str(sbin))
     env = {**os.environ, "PATH": f"{bin_dir}:/usr/bin:/bin"}
     out = subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True, env=env, timeout=60, check=False)
     st = av.parse_status(out.stdout)
@@ -1844,7 +1921,9 @@ class _FakeCtx:
     async def _get(self, host_id):
         return self._host if host_id == "h1" else None
 
-    async def _run(self, host, command, timeout_s=60):
+    async def _run(self, host, command, timeout_s=60, *, terminal_controls=False, before_send=None):
+        if before_send is not None:
+            await before_send()
         self.commands.append(command)
         # Der Defender zieht je Lauf eine eigene Marke: die Attrappe antwortet mit der aus dem Befehl.
         used = re.search(r"@@scan-rc-[0-9a-f]{16}=", command)
@@ -1933,7 +2012,7 @@ async def test_quarantine_without_space_keeps_the_finding_open_and_explains_the_
 
     engine, ctx, defender = await _open_finding({})
 
-    async def no_space(host, command, timeout_s=60):
+    async def no_space(host, command, timeout_s=60, **_kwargs):
         ctx.commands.append(command)
         return SimpleNamespace(exit_code=1, stdout="@@msg=quarantine_no_space\n", stderr="", duration_ms=5)
 
@@ -1952,7 +2031,9 @@ def _slow_mover(ctx, states):
     """Das Verschieben läuft in die Zeitüberschreitung; `quarantine-state` antwortet der Reihe nach mit `states`."""
     run = ctx._run
 
-    async def slow(host, command, timeout_s=60):
+    async def slow(host, command, timeout_s=60, *, before_send=None):
+        if before_send is not None:
+            await before_send()
         if "confirm_finding" in command:
             ctx.commands.append(command)
             raise TimeoutError
@@ -2028,11 +2109,11 @@ async def test_a_server_that_stops_answering_leaves_the_outcome_unknown(monkeypa
     _slow_mover(ctx, ["absent"])
     answered = ctx.exec.run
 
-    async def then_silent(host, command, timeout_s=60):
+    async def then_silent(host, command, timeout_s=60, **kwargs):
         if "@@state=" in command and sum("@@state=" in c for c in ctx.commands) >= 1:
             ctx.commands.append(command)
             raise TimeoutError
-        return await answered(host, command, timeout_s)
+        return await answered(host, command, timeout_s, **kwargs)
 
     ctx.exec.run = then_silent
     await defender.quarantine("f1", actor=None)
@@ -2056,11 +2137,11 @@ async def test_without_root_the_follow_up_stops_at_once(monkeypatch):
     _slow_mover(ctx, ["absent"])
     answered = ctx.exec.run
 
-    async def no_root(host, command, timeout_s=60):
+    async def no_root(host, command, timeout_s=60, **kwargs):
         if "@@state=" in command:
             ctx.commands.append(command)
             return SimpleNamespace(exit_code=1, stdout=f"{av.NO_ROOT}\n", stderr="", duration_ms=5)
-        return await answered(host, command, timeout_s)
+        return await answered(host, command, timeout_s, **kwargs)
 
     ctx.exec.run = no_root
     await defender.quarantine("f1", actor=None)
@@ -2099,7 +2180,7 @@ async def test_only_a_command_that_went_out_is_followed_up(monkeypatch, case):
     monkeypatch.setattr(dmod, "QUARANTINE_FOLLOW_S", 0.05)
     engine, ctx, defender = await _open_finding({})
 
-    async def run(host, command, timeout_s=60):
+    async def run(host, command, timeout_s=60, **_kwargs):
         ctx.commands.append(command)
         if "@@state=" in command:
             return SimpleNamespace(exit_code=0, stdout="@@state=absent\n", stderr="", duration_ms=5)
@@ -2149,7 +2230,7 @@ async def test_a_finding_ignored_meanwhile_still_shows_that_it_is_in_quarantine(
     engine, ctx, defender = await _open_finding({})
     gate = asyncio.Event()
 
-    async def run(host, command, timeout_s=60):
+    async def run(host, command, timeout_s=60, **_kwargs):
         ctx.commands.append(command)
         if "@@state=" in command:
             await gate.wait()
@@ -2195,7 +2276,7 @@ async def test_two_clicks_at_the_same_moment_start_one_run():
 
     engine, ctx, defender = await _open_finding({})
 
-    async def run(host, command, timeout_s=60):
+    async def run(host, command, timeout_s=60, **_kwargs):
         ctx.commands.append(command)
         await asyncio.sleep(0.01)
         return SimpleNamespace(exit_code=0, stdout="@@mode=640\n", stderr="", duration_ms=5)
@@ -2237,7 +2318,7 @@ async def test_a_second_click_while_moving_does_not_start_a_second_run():
     engine, ctx, defender = await _open_finding({})
     release = asyncio.Event()
 
-    async def slow(host, command, timeout_s=60):
+    async def slow(host, command, timeout_s=60, **_kwargs):
         ctx.commands.append(command)
         await release.wait()
         return SimpleNamespace(exit_code=0, stdout="@@mode=640\n", stderr="", duration_ms=5)
@@ -2255,7 +2336,7 @@ async def test_a_second_click_while_moving_does_not_start_a_second_run():
 async def test_a_refused_quarantine_is_not_followed_up():
     engine, ctx, defender = await _open_finding({"confirm_finding": "Datei nicht mehr vorhanden\n"})
 
-    async def gone(host, command, timeout_s=60):
+    async def gone(host, command, timeout_s=60, **_kwargs):
         ctx.commands.append(command)
         return SimpleNamespace(exit_code=3, stdout="Datei nicht mehr vorhanden\n", stderr="", duration_ms=5)
 
@@ -2382,7 +2463,7 @@ def test_widget_row_labels_for_accepted_findings_and_stale_signatures():
     class _Def:
         async def overview(self):
             infected = {"status": "infected"}
-            return {"summary": {"score": 70, "protected": 3, "hosts": 3, "quarantined": 1, "open_threats": 0},
+            return {"summary": {"score": 70, "protected": 4, "hosts": 4, "quarantined": 1, "open_threats": 0},
                     "hosts": [
                         {"host_name": "harmlos", "clamav_installed": True, "last_scan": infected, "open_findings": 0,
                          "last_scan_outcome": "accepted"},
@@ -2392,12 +2473,15 @@ def test_widget_row_labels_for_accepted_findings_and_stale_signatures():
                         # ClamAV inzwischen entfernt: das sagt die Zeile, nicht "bereinigt".
                         {"host_name": "ohne", "clamav_installed": False, "last_scan": infected, "open_findings": 0,
                          "last_scan_outcome": "cleaned"},
+                        {"host_name": "ausgenommen", "clamav_installed": True, "last_scan": infected, "open_findings": 0,
+                         "last_scan_outcome": "excluded"},
                     ]}
 
     rows = _widget_rows(_Def())
     assert (rows[1]["label"], rows[1]["tone"]) == ("als harmlos markiert", "neutral")
     assert (rows[2]["label"], rows[2]["tone"]) == ("Signaturen veraltet", "warn")
     assert (rows[3]["label"], rows[3]["tone"]) == ("ohne Virenschutz", "warn")
+    assert (rows[4]["label"], rows[4]["tone"]) == ("Funde per Ordnerausschluss ausgeblendet", "neutral")
 
 
 @pytest.mark.asyncio
@@ -2736,8 +2820,10 @@ async def test_never_two_scans_at_once_on_the_same_host(caplog):
     defender = Defender(ctx)
     hosts = await defender.target_hosts()
 
-    async def start(kind):
-        return await defender.start_scans(hosts, kind, paths=["/srv"] if kind == "custom" else None, trigger="manual")
+    async def start(kind, *, wait=False):
+        return await defender.start_scans(
+            hosts, kind, paths=["/srv"] if kind == "custom" else None, trigger="manual", wait=wait,
+        )
 
     async def finish():
         ctx.gate.set()
@@ -2752,7 +2838,7 @@ async def test_never_two_scans_at_once_on_the_same_host(caplog):
     assert len(await start("quick")) == 1
     with caplog.at_level(logging.DEBUG, logger="nodvard_deck.ext.shield"):
         assert await start("quick") == [] and await start("deep") == [] and await start("custom") == []
-        assert await start("watch") == []
+        await asyncio.wait_for(start("watch", wait=True), timeout=5)
     assert "shield_watch_skipped_big_scan_running" in caplog.text
     assert [s["kind"] for s in await defender.list_scans(include_watch=True)] == ["quick"]  # kein Datensatz-Spam
     await finish()
@@ -2761,7 +2847,8 @@ async def test_never_two_scans_at_once_on_the_same_host(caplog):
     # startet kein weiterer Waechter, solange der grosse laeuft.
     assert len(await start("watch")) == 1
     assert len(await start("deep")) == 1
-    assert await start("watch") == [] and await start("quick") == []
+    await asyncio.wait_for(start("watch", wait=True), timeout=5)
+    assert await start("quick") == []
     await finish()
     assert len(await start("watch")) == 1  # alles fertig: Waechter laeuft wieder
     await finish()
@@ -3671,51 +3758,103 @@ async def test_a_finding_in_a_capped_run_with_an_unsafe_path_names_both_reasons(
 
 @pytest.mark.asyncio
 async def test_a_finding_after_an_abort_keeps_a_path_warning_and_the_capped_sentence():
-    from nodvard_deck_ext_shield.defender import ABORTED_NOTE
-
     out = f"/tmp/evil.sh: {EICAR} FOUND\nScanned files: 2000\nInfected files: 1\nSkipped files: 7\n"
     ctx = _FakeCtx(None, {"--file-list": out, "confirm_finding": "@@mode=755\n"})
     scans, findings = await _scan_once(ctx, "watch")
     assert not any("confirm_finding" in c for c in ctx.commands), ctx.commands
-    assert findings[0]["note"] == ABORTED_NOTE and "nachsehen" in findings[0]["note"]
+    assert "abgebrochen" in findings[0]["note"] and "Grund ist unbekannt" in findings[0]["note"]
+    assert "nachsehen" in findings[0]["note"]
     for text in (scans[0]["error"], ctx.notes[0].body):
         assert "abgebrochen" in text and "2000 von 2007" in text and "nichts automatisch verschoben" in text
 
 
 @pytest.mark.asyncio
-async def test_a_known_finding_without_a_note_gets_the_abort_note_after_an_abort():
-    import asyncio
+async def test_a_finding_with_exit_minus_one_keeps_the_abort_reason_unknown_in_all_three_places():
+    out = f"/tmp/evil.sh: {EICAR} FOUND\nScanned files: 5\nInfected files: 1\n"
+    ctx = _FakeCtx(None, {"--file-list": out})
+    run = ctx._run
 
-    from nodvard_deck_ext_shield.defender import ABORTED_NOTE, Defender
+    async def without_exit_status(host, command, timeout_s=60):
+        result = await run(host, command, timeout_s)
+        if "--file-list" in command:
+            result.exit_code = -1
+        return result
+
+    ctx.exec.run = without_exit_status
+    scans, findings = await _scan_once(ctx, "watch")
+    texts = (scans[0]["error"], findings[0]["note"], ctx.notes[0].body)
+    assert all("Grund ist unbekannt" in text for text in texts)
+    assert all("Verbindung" not in text for text in texts)
+
+
+@pytest.mark.asyncio
+async def test_a_running_scan_found_after_a_deck_restart_names_the_restart():
+    from datetime import UTC, datetime
+
+    from nodvard_deck_ext_shield.defender import RESTART_REASON, Defender
+    from nodvard_deck_ext_shield.models import Base, ScanRecord
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    ctx = _FakeCtx(async_sessionmaker(engine, expire_on_commit=False), {})
+    async with ctx.db.session() as session:
+        session.add(ScanRecord(
+            id="unterbrochen", host_id="h1", host_name="pi", kind="quick", paths=["/tmp"], trigger="manual",
+            status="running", infected=0, started_at=datetime.now(UTC),
+        ))
+    defender = Defender(ctx)
+    assert await defender.abort_interrupted_scans() == 1
+    [scan] = await defender.list_scans()
+    assert RESTART_REASON in scan["error"]
+    assert "Scan auf dem Server kann noch laufen" in scan["error"]
+    assert "Zeit" not in scan["error"] and "Verbindung" not in scan["error"]
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_known_finding_without_a_note_gets_the_abort_note_after_an_abort():
+    from nodvard_deck_ext_shield.defender import Defender
     from nodvard_deck_ext_shield.models import Base
 
     clean = f"/tmp/evil.sh: {EICAR} FOUND\nScanned files: 5\nInfected files: 1\n{MARK}1\n"
     cut = f"/tmp/evil.sh: {EICAR} FOUND\nScanned files: 5\nInfected files: 1\n"
     ctx = _FakeCtx(None, {"--file-list": clean, "confirm_finding": "@@mode=000\n"})
+    ctx.settings.get = mock.AsyncMock(return_value={"auto_quarantine": False})
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     ctx._sm = async_sessionmaker(engine, expire_on_commit=False)
     defender = Defender(ctx)
-    for out in (clean, cut):
-        ctx.outputs["--file-list"] = out
-        await defender.start_scans(await defender.target_hosts(), "watch", paths=None, trigger="manual")
-        for _ in range(100):
-            await asyncio.sleep(0.02)
-            if not defender.is_running("h1", "watch"):
-                break
-    notes = [f["note"] for f in await defender.list_findings() if f["path"] == "/tmp/evil.sh"]
-    await engine.dispose()
-    assert ABORTED_NOTE in notes
+    try:
+        first_id = None
+        for out in (clean, cut):
+            ctx.outputs["--file-list"] = out
+            [scan_id] = await defender.start_scans(
+                await defender.target_hosts(), "watch", paths=None, trigger="manual", wait=True,
+            )
+            [finding] = await defender.list_findings()
+            assert finding["path"] == "/tmp/evil.sh" and finding["status"] == "detected"
+            assert finding["scan_id"] == scan_id
+            if first_id is None:
+                first_id = finding["id"]
+                assert finding["note"] is None
+            else:
+                assert finding["id"] == first_id
+                assert "Grund ist unbekannt" in finding["note"]
+        assert not any("confirm_finding" in command for command in ctx.commands)
+    finally:
+        await engine.dispose()
 
 
 def test_the_realtime_hint_stays_the_note_while_an_abort_wins():
     from nodvard_deck_ext_shield import antivirus as av
-    from nodvard_deck_ext_shield.defender import ABORTED_NOTE, REALTIME_UNCHECKED, UNRELIABLE_NOTE, _unsure_note
+    from nodvard_deck_ext_shield.defender import REALTIME_UNCHECKED, UNRELIABLE_NOTE, _unsure_note
 
     assert _unsure_note(av.ScanResult("infected", hint=REALTIME_UNCHECKED)) == REALTIME_UNCHECKED
     assert _unsure_note(av.ScanResult("infected")) == UNRELIABLE_NOTE
-    assert _unsure_note(av.ScanResult("infected", hint="x", aborted=True)) == ABORTED_NOTE
+    note = _unsure_note(av.ScanResult("infected", hint="x", aborted=True))
+    assert "abgebrochen" in note and "Grund ist unbekannt" in note and "nicht gesichert" in note
 
 
 # --- Grund eines Fehlers und Code 2 ohne gepruefte Datei -----------------------------------------------------------
@@ -4300,7 +4439,10 @@ class _RaisingCtx(_FakeCtx):
 async def test_a_scan_that_times_out_in_the_dashboard_names_its_limit(kind, limit):
     ctx = _RaisingCtx(None, TimeoutError())
     scans, _ = await _scan_once(ctx, kind)
-    assert {s["error"] for s in scans} == {f"Zeitüberschreitung: Der Vorgang dauerte länger als {limit} und wurde abgebrochen."}
+    assert {s["error"] for s in scans} == {
+        f"Zeitüberschreitung: Deck hat nach {limit} aufgehört, auf den Scan zu warten. "
+        "Der Scan auf dem Server kann noch laufen."
+    }
 
 
 @pytest.mark.asyncio
@@ -4384,10 +4526,10 @@ async def test_a_run_stopped_by_the_server_limit_says_how_long_it_was_allowed_to
 
 
 @pytest.mark.asyncio
-async def test_a_run_whose_connection_broke_says_so():
+async def test_a_run_without_an_end_mark_and_without_a_known_reason_says_so():
     ctx = _HexCtx(None, {})
     rows = await _watch_runs_with(ctx, [("quick", {"clamscan -r": "/tmp/a.txt\n"})])
-    assert [r["error"] for r in rows] == [av.CONNECTION_LOST_MESSAGE]
+    assert [r["error"] for r in rows] == [av.UNKNOWN_ABORT_MESSAGE]
 
 
 async def _window_after(previous: list[tuple], *, interval: int = 10) -> int:
@@ -4531,11 +4673,11 @@ async def test_rows_without_a_scan_behind_them_do_not_count_for_the_window():
     nicht pruefen" ist kein Lauf. Beide verschieben den Anfang des Fensters nicht, die Dateien aus dieser Zeit prueft der
     naechste Lauf mit."""
     from nodvard_deck_ext_shield.defender import (
-        ABORTED_BY_RESTART,
+        SCAN_ABORTED_BY_RESTART,
         WATCH_BLOCKED_MESSAGE,
     )
 
-    assert await _window_after([("clean", 60), ("error", 10, ABORTED_BY_RESTART)]) == 62
+    assert await _window_after([("clean", 60), ("error", 10, SCAN_ABORTED_BY_RESTART)]) == 62
     assert await _window_after([("clean", 5 * 60), ("error", 10, WATCH_BLOCKED_MESSAGE)]) == 5 * 60 + 2
     assert await _window_after([("clean", 60), ("error", 10, "Scan fehlgeschlagen: kaputt")]) == 12  # ein echter Lauf
 

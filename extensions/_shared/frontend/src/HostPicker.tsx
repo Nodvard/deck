@@ -117,7 +117,7 @@ function matches(host: HostTile, query: string): boolean {
   return [host.name, host.address, osLabel(host.os), host.hint, kind].some((v) => (v ?? "").toLowerCase().includes(q));
 }
 
-export function HostPicker({ hosts, value, onChange, storageKey, label = "Server wählen", searchFrom = DEFAULT_SEARCH_FROM, actions, gridClass }: {
+export function HostPicker({ hosts, value, onChange, storageKey, label = "Server wählen", searchFrom = DEFAULT_SEARCH_FROM, actions, gridClass, groupByKind = true }: {
   /** `null`: wird noch geladen. */
   hosts: HostTile[] | null;
   value: string | null;
@@ -131,6 +131,8 @@ export function HostPicker({ hosts, value, onChange, storageKey, label = "Server
   actions?: (host: HostTile) => ReactNode;
   /** Spalten des Rasters, z. B. "grid-cols-1" in einer schmalen Seitenleiste. */
   gridClass?: string;
+  /** Bei `false` bleibt die Reihenfolge der übergebenen Server erhalten. */
+  groupByKind?: boolean;
 }): JSX.Element {
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
@@ -147,7 +149,7 @@ export function HostPicker({ hosts, value, onChange, storageKey, label = "Server
 
   const selected = useMemo(() => (hosts ?? []).find((h) => h.id === value) ?? null, [hosts, value]);
   const shown = useMemo(() => (hosts ?? []).filter((h) => matches(h, query)), [hosts, query]);
-  const groups = useMemo(() => groupHosts(shown), [shown]);
+  const groups = useMemo(() => groupByKind ? groupHosts(shown) : [], [shown, groupByKind]);
 
   function choose(id: string) {
     rememberHost(storageKey, id);
@@ -186,7 +188,6 @@ export function HostPicker({ hosts, value, onChange, storageKey, label = "Server
         </div>
       )}
       {shown.length === 0 && <p className="text-sm text-white/50">Kein Server passt zu „{query.trim()}“.</p>}
-      {/* Gruppen (physisch, VMs, LXC) erst ab zwei Arten; sonst eine Liste ohne Überschrift wie bisher. */}
       {(groups.length > 1 ? groups : [{ category: "server" as const, title: "", hosts: shown }]).map((group) => (
         <div key={group.category} className={groups.length > 1 ? "mb-3 last:mb-0" : undefined}>
           {groups.length > 1 && <GroupHeading group={group} className="mb-1.5" />}

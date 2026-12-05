@@ -107,20 +107,37 @@ POST /api/v1/auth/login          → {username, password}
                                    alle fremden Adressen, auch wechselnde IPv6-/64-Netze. Diese Sperre betrifft aus
                                    fremden Netzen auch richtige Passwörter und endet mit dem Ablauf der ältesten
                                    Fehlversuche; lokale Netze (Liste unten) zählen nicht mit und sperrt sie nicht.
+                                   Bekannte Netze belegen davon höchstens 20. Für einen Namen gilt ein Netz als
+                                   bekannt, wenn dort in den letzten 5 Minuten ein offener Versuch oder ein
+                                   Fehlversuch liegt oder in den letzten 24 Stunden mindestens zwei Fehlversuche
+                                   lagen. Die übrigen Plätze bleiben allen anderen Netzen vorbehalten. Alle
+                                   Benutzernamen teilen sich 8192 Plätze für wiederholt auffällige Netze. Sind alle
+                                   Plätze belegt, bleiben gültige Einträge erhalten. Weitere wiederholt auffällige
+                                   Netze werden in einer begrenzten Ersatztabelle vermerkt. Teilen sich dort mehrere
+                                   Einträge einen Platz, gelten Netze auf diesem Platz bis zum spätesten Ablauf als
+                                   bekannt.
+                                   Einzelne ältere Fehlversuche werden für bis zu 8192 Netze vorgemerkt.
+                                   Beide Passwortgrenzen und die Netz-Historie zählen je normalisiertem Benutzernamen.
+                                   Ein erfolgreicher Login setzt die eindeutig zugeordnete Historie des Netzes
+                                   der Passworteingabe zurück, auch wenn der zweite Faktor aus einem anderen Netz
+                                   kommt. Sind alle 120.000 Plätze für laufende und fehlgeschlagene Passwortversuche
+                                   im Speicher belegt, erhalten weitere Passwortversuche aus fremden Netzen
+                                   vorübergehend 429.
                                    Dazu die Bremse je Name: Ab 10 Fehlversuchen für einen Namen in 24 Stunden, von
                                    allen fremden Adressen zusammen, wartet jeder Versuch aus einem Netz (IPv4 je
                                    Adresse, IPv6 je /64) doppelt so lange wie der vorige aus demselben Netz (2 s,
                                    4 s, …, höchstens 5 Minuten); nach 24 Stunden ohne Versuch beginnt ein Netz von
                                    vorn, eine gelungene Anmeldung setzt es zurück (mit Zwei-Faktor, sobald auch der
-                                   Code stimmt). Aus einem Netz, aus dem niemand rät, geht der erste Versuch sofort,
+                                   Code stimmt). Für ein als neu eingestuftes Netz geht der erste Versuch sofort,
                                    solange die Passwortgrenze über alle Adressen noch nicht erreicht ist. Wer das
                                    Netz mit dem Angreifer teilt, wartet dort wie er. Lokale Netze (127.0.0.0/8, 10.0.0.0/8,
                                    172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10, ::1, fc00::/7,
                                    fe80::/10) und Anfragen ohne erkennbare Adresse (Unix-Socket) bremst sie nicht.
-                                   Unbekannte Namen werden genauso begrenzt; die Namen teilen sich 4096 Plätze.
-                                   Selten können dadurch verschiedene Namen dieselbe Grenze erreichen.
-                                   Die Passwortgrenze steht als `password` in `login.locked.scopes`, ihr Fenster
-                                   als `window_seconds`; eine richtige Anmeldung nimmt nur ihren eigenen Versuch zurück.
+                                   Unbekannte Namen werden genauso begrenzt. Für die zusätzliche Bremse teilen sich
+                                   alle Namen 4096 Plätze, sodass vereinzelt mehrere Namen dieselbe Wartezeit teilen.
+                                   Beide Passwortgrenzen werden beim Erreichen als `password` in `login.locked.scopes`
+                                   gemeldet. Das Fenster steht in `window_seconds`. Eine richtige Anmeldung nimmt nur
+                                   ihren eigenen Versuch aus den Zählern zurück.
                                    Beginnt die Bremse, steht `login.locked` im Protokoll (`scopes` enthält `name`), bei
                                    einem bestehenden Konto kommt danach, nach der Antwort, die Meldung „Passwort wird
                                    durchprobiert“. Alle Zähler liegen im Speicher und beginnen nach einem Neustart neu.
@@ -200,6 +217,9 @@ dabei, ein älterer Token aus einem anderen Tab bleibt also gültig. Ist die Anm
 abmelden“, abgelaufen), gibt es 401, auch wenn der Token selbst noch nicht abgelaufen ist; der Client holt sich wie
 gewohnt per `POST /auth/refresh` einen neuen oder meldet sich neu an. Ein Token ohne `sid` (von älteren Versionen)
 gilt, solange das Konto irgendeine gültige Anmeldung hat, einer mit `sid` eines anderen Kontos nie.
+Für die Fortsetzung einer laufenden Bedienaktion kann der Client den bisherigen `sid` als
+`previous_session_id` an `POST /auth/refresh` senden. Die Antwort enthält dann `same_session`.
+`true` bedeutet, dass der neue Access-Token zur selben Sitzungskette gehört.
 `POST /auth/logout` beendet die Anmeldung am Ende der Kette, auch mit einem schon erneuerten Refresh-Token, solange
 dessen Zeile noch steht: Das nächtliche Aufräumen löscht sie eine Refresh-Laufzeit nach dem Erneuern. Die Prüfung des
 Access-Tokens folgt höchstens 50 Erneuerungen (dahinter 401), Abmelden und das Abmelden der anderen Anmeldungen
@@ -466,7 +486,7 @@ POST   /extensions/{id}/enable       POST /extensions/{id}/disable
 PUT    /extensions/{id}/settings     PUT /extensions/{id}/permissions
 POST   /extensions/{id}/reload       DELETE /extensions/{id}
 GET    /extensions/{id}/frontend/index.js     → ESM-Bundle
-GET    /extensions/{id}/settings     → {schema, values, secrets: [{label, title, description, item, is_set, optional}], secrets_cleared}
+GET    /extensions/{id}/settings     → {schema, values, secrets: [{label, title, description, item, is_set, optional, target_revision}], secrets_cleared}
 PUT    /extensions/{id}/secrets      → Geheimnis eines `x-secrets`-Labels setzen/ersetzen (nie lesen); `409`, solange keines
                                        der Felder aus `x-secret-bound-to` einen gespeicherten Wert oder `default` hat,
                                        und `409`, solange der Name des Listeneintrags (`per_item`) mehrfach vorkommt.
@@ -484,7 +504,8 @@ GET    /connectors                   POST /connectors
 GET/PATCH/DELETE /connectors/{id}    POST /connectors/{id}/test
 
 GET    /jobs         POST /jobs      GET/PATCH/DELETE /jobs/{id}
-POST   /jobs/{id}/run                → sofort ausführen; ein ausgeschalteter Job (`enabled: false`) → `409`
+POST   /jobs/{id}/run                → sofort ausführen; ein ausgeschalteter Job (`enabled: false`) → `409`;
+                                       Jobs können zusätzliche Rechte verlangen (`403`, wenn eines davon fehlt)
 GET    /jobs/{id}/runs               GET /runs/{id}      GET /runs/{id}/output
 POST   /runs/{id}/cancel
 
@@ -494,6 +515,13 @@ GET    /notifications/unread-count   → {unread}
 DELETE /notifications/{id}           → 204, unbekannte Kennung 404
 POST   /notifications/delete-read    → {deleted}
 ```
+
+Fehlertexte und Ausgaben von Läufen liefert Deck nur mit `hosts.execute`. Bei Dateiübertragungen sind zusätzlich
+`files.read` und die beim Start geltenden Rechte beider Dateiquellen nötig. Bei älteren Übertragungen ohne gespeicherte
+Quellrechte sehen nur Admin und Owner den Fehlertext. Status, Exitcode und Zeiten bleiben sichtbar.
+Fehlt ein Recht, ist `error` in Laufantworten und bei Fehlschlägen im Live-Kanal `runs.{run_id}` auf `null` gesetzt
+und `output_hidden` ist `true`. Bei `GET /runs/{id}/output` bleibt `output` dann leer.
+Der Antwortheader `X-Output-Hidden` gibt bei diesem Endpunkt mit `true` oder `false` an, ob Rechte fehlen.
 
 **Meldungen** (`notifications.read` zum Lesen und Zählen): Der Lesestatus (`read_at`) gilt für alle Nutzer gemeinsam.
 Als gelesen markieren (`POST /notifications/read` mit `{ids}`, `POST /notifications/read-all`) verlangt deshalb
@@ -590,6 +618,13 @@ Protokoll):
   Oberfläche zeigt ihn grau als „aus“ und zählt ihn nicht als Störung. Gemeldet werden die drei Angaben über die
   gleichnamigen Felder von `DiscoveredHost` im SDK (`parent_ref`, `parent_label`, `power_state`); der Kern legt sie bei
   jedem Abgleich neu in den Metadaten des Hosts ab.
+- `HostOut.metadata` liefert ausschließlich den öffentlichen Gastzustand: `template` (Boolean, Standard `false`),
+  `lock` (Sperrgrund des Anbieters oder `null`), `observed_at` (Unix-Zeit in Sekunden oder `null`) und
+  `observation` (`null` oder ein Objekt mit `source` und `order`).
+  Bei Proxmox gibt `observed_at` an, wann der Abgleich die Gästeliste gelesen hat. Dieselbe Zeitangabe in den
+  Gastdetails bezieht sich auf die Statusabfrage. `order` zählt die Abfragen unabhängig von der Systemuhr und ist
+  bei gleicher `source` vergleichbar. Die Gastdetails liefern `template_observation` und `lock_observation` im
+  selben Format, jeweils für die Abfrage, aus der der Wert stammt. Interne Host-Metadaten werden nicht ausgeliefert.
 - `gone_since` in `HostOut`: seit wann der Anbieter den Server nicht mehr kennt (etwa ein in Proxmox gelöschter Gast),
   sonst `null`. Gesetzt über `ctx.hosts.mark_gone(provider_refs)` im SDK, das eine Erweiterung nur für Bereiche aufruft,
   die sie gerade vollständig gelesen hat (Proxmox: je Verbindung die Knotenliste, je Knoten die Gäste; eine nicht
@@ -972,8 +1007,9 @@ zusätzlich `totp_code`, den aktuellen sechsstelligen Code aus der App (Wiederhe
 - Protokoll: `system.backup.created`, `.failed`, `.config_changed`, `.key_set` (`key_id`), `.download_prepared`,
   `.downloaded`, `.verified`, `.deleted`. Eine fehlgeschlagene automatische Sicherung meldet sich zusätzlich als
   Benachrichtigung („Sicherung fehlgeschlagen“, `payload.path` = `/settings/system`). Darf Nodvard Deck in den Ordner nicht
-  schreiben, nennen Protokolleintrag, Benachrichtigung und Job-Lauf (`GET /jobs/{id}/runs`, `GET /runs/{id}/output`, Kanal
-  `runs.<id>`; auch für Viewer lesbar) nur den kurzen Grund; Benachrichtigung und Job-Lauf sagen dazu, dass die Hilfe
+  schreiben, enthalten Protokolleintrag, Benachrichtigung und Job-Lauf den kurzen Grund. Viewer sehen den Laufstatus.
+  Der Grund im Job-Lauf (`GET /jobs/{id}/runs`, `GET /runs/{id}/output`, Kanal `runs.<id>`) erfordert `hosts.execute`.
+  Benachrichtigung und Job-Lauf sagen dazu, dass die Hilfe
   unter Einstellungen → System bei „Sicherung“ steht. Der ganze Hinweis mit Benutzernummer und Befehl steht nur
   in `last_run.error` und `target.error` von `GET /system/backups` (`system.read`) und in den `422`-Antworten der
   Endpunkte unter `/system/backups`, die nur der Owner aufruft (Einstellungen speichern, Prüfen, Herunterladen, Löschen).
@@ -1223,7 +1259,9 @@ Grenzen: Inhalt höchstens 4 KiB (sonst `413`), Anfragezeile und Kopfzeilen zusa
   10 Tests pro Minute und Nutzer (mit `Retry-After`). Jeder Test steht im Protokoll
   (`extension.test`, ohne Text).
 - `DELETE /extensions/{id}/secrets?label=…` entfernt ein Geheimnis aus `x-secrets` (`422` für
-  fremde Labels); Protokoll `extension.secret_removed`.
+  fremde Labels). Die Oberfläche sendet bei gebundenen Zugangsdaten den optionalen Query-Parameter
+  `target_revision`. Bei einem geänderten Ziel antwortet der Server mit `409` und bittet darum, die Seite
+  neu zu laden. Protokoll `extension.secret_removed`.
 - `PUT /extensions/{id}/settings` `{values}` übernimmt nur Felder, die das Schema kennt und die
   nicht `x-hidden` sind (die pflegt die Erweiterung selbst). Nicht mitgeschickte Felder bleiben
   wie gespeichert, `null` entfernt einen Wert (dann gilt wieder der `default`); Pflichtfelder
@@ -1253,6 +1291,9 @@ Grenzen: Inhalt höchstens 4 KiB (sonst `413`), Anfragezeile und Kopfzeilen zusa
   solange keines der Felder gespeichert einen Wert oder `default` hat. Ebenso mit `409` („Der Name … kommt mehrfach
   vor. Erst einen der Einträge umbenennen …“), solange der Name des Listeneintrags mehrfach vorkommt; `PUT
   /extensions/{id}/settings` löscht das Geheimnis eines doppelten Namens ohnehin (nach Rückfrage).
+  Die Oberfläche übernimmt für gebundene Zugangsdaten `target_revision` aus dem angezeigten Einstellungsstand in den
+  Body. Der Prüfwert erfasst auch die wirksame Zertifikatsprüfung, wenn das Schema sie für die Verbindung vorsieht.
+  Stimmt der mitgeschickte Wert nicht mehr, antwortet der Server mit `409` und bittet darum, die Seite neu zu laden.
 - Das alte `POST /ext/proxmox|backups/connections/{name}/token` legt ein Token nur an
   (`409`, wenn schon eines existiert oder der Name mehrfach vorkommt). Zum Setzen **und Ersetzen** dient
   `PUT /extensions/{id}/secrets` mit `{label: "proxmox-token:<name>", value}`; die Oberfläche
@@ -1800,6 +1841,11 @@ den Aktionsweg des Servers: `POST /hosts/{docker_host_id}/actions/container.star
 
 ### Viren-Wächter in Echtzeit (Erweiterung `shield`)
 
+`GET /ext/shield/defender/scans` und `GET /ext/shield/defender/overview` liefern gespeicherte Scans mit `soc.read`.
+Die Felder `error` und `output_tail` enthalten möglicherweise Servertexte und sind deshalb nur mit `hosts.execute`
+gefüllt. Ohne dieses Recht sind beide
+Felder `null` und `output_hidden` ist `true`.
+
 ```
 GET  /ext/shield/defender/realtime/readiness?refresh=   → 200 {hosts[]}                       Recht: soc.read
 POST /ext/shield/defender/realtime/{host_id}            → 200 {action_id, status, risk}      Recht: soc.manage und hosts.execute
@@ -2046,6 +2092,9 @@ konnten – sie ist kein Dienst und zählt nicht als „läuft nicht“) und `se
 Der Platzhalter kommt auch, wenn der Server antwortet, Docker aber nicht (Dienst aus, keine Rechte).
 `services[].url` (und damit `url` der erkannten Apps) prüft der Server nach derselben Regel wie die Adresse einer eigenen
 App: nur `http://` oder `https://` mit Rechnername oder IP-Adresse, sonst `null` (kein `javascript:`, `data:` oder `//…`).
+`services[].catalog_key` kennzeichnet den Dienst anhand seines Katalogs, seiner Server-ID und seiner Dienst-ID.
+Die Kennung bleibt bei Adressänderungen und bei geänderter Registrierungsreihenfolge gleich. Mehrere Zeilen können
+dieselbe Kennung haben. Clients verwenden den Wert als Ganzes.
 
 Ebenfalls additiv: `helper_hints` – Server, die neu eingerichtet werden sollten, damit die Module mit engen Rechten
 laufen: `[{host_id, host_name, modules: [Anzeigename], checked_at, without_root, still_used, no_fallback}]`. Ein Eintrag kommt nur, wenn sudo auf einem
@@ -2291,12 +2340,15 @@ Wer was bekommt:
 - `notifications`: Kontomeldungen (`notification_type` beginnt mit `account.`) gehen nur an das Konto aus `account_id`
   und an Leser, die andere Konten sehen dürfen (`users.read` oder ein `actions.approve`-Recht), wie in der Liste.
 
-`action.*`-Ereignisse im Kanal `events` (Recht `hosts.read`, z. B. `action.executed`) enthalten den `payload` der
+`action.executed` im Kanal `events` (Recht `hosts.read`) enthält den `payload` der
 Aktion (im Umschlag unter `payload.data.payload`) vollständig nur für Verbindungen mit `hosts.execute`;
 `actions.approve:<risiko>` reicht hier anders als bei der REST-Ressource nicht. Alle anderen bekommen dieselbe
 Nachricht mit den Kennungen wie in §3 „Aktionen“ und `payload.data.payload_hidden` (`true`, wenn etwas weggelassen
 wurde). `action.executed` nennt außerdem in `payload.data.ext_id` das Modul, das die Aktion vorgeschlagen hat (ältere
 Kerne ohne das Feld).
+
+`action.corrected` im selben Kanal meldet nach dem Speichern ein nachgetragenes Ergebnis und liefert
+die Aktions-ID in `payload.data.action_id`. Das Ergebnis steht in `GET /actions/{action_id}`.
 
 Verhalten bei Verbindungsabbruch: der Client abonniert nach dem Reconnect neu und holt
 den verpassten Zustand per REST nach. Es gibt **keine** Nachrichten-Wiederholung über
@@ -2453,6 +2505,9 @@ Ebenso lehnt `POST /jobs/{id}/run` einen ausgeschalteten Job mit `409` ab (früh
 ausgeschaltete Update-Automatik von Nodvard Shield mit `jobs.run` starten); die Automatik selbst spielt ohne
 `auto_updates_enabled` ohnehin nichts ein. Skripte ohne eingeschalteten Zeitplan startet man weiter über
 `POST /ext/scripts/scripts/{id}/run`.
+Shield-Jobs verlangen beim Start von Hand `soc.manage`. Für Schnellscan, Tiefenscan, Echtzeit-Wächter und automatische
+Updates ist zusätzlich `hosts.execute` nötig. Manuell gestartete Update-Jobs wenden die Freigaberegeln der
+Update-Zentrale an.
 Ebenso richtet `sudo=true` bei `GET .../setup` und `POST .../setup-with-password` nur noch die Regeln der Hilfsskripte
 ein, wenn die reichen; die volle sudo-Regel gibt es dann nur mit `full_sudo=true` (siehe §3).
 Ebenso verlangen `POST /me/password`, `DELETE /me/totp` und `POST /me/recovery-codes` bei eingeschalteter
@@ -2560,8 +2615,8 @@ Die folgenden Routen bleiben für externe Clients und als SDK-Beispiele erhalten
 stehen auch an den Handlern beziehungsweise den Alias-Angaben der Erweiterungen.
 
 Die Alias-Zeilen umfassen sämtliche Methode-Pfad-Paare unter dem jeweiligen Präfix.
-Der aktuelle Schnappschuss `backend/tests/contract/api_v1.json` enthält dort 62 Docker-, 56 Shield- und
-9 Netzwerk-Routen. Zusammen mit den elf Einzelrouten sind das 138 Vertragsrouten. Der Suchbericht
+Der aktuelle Schnappschuss `backend/tests/contract/api_v1.json` enthält dort 62 Docker-, 59 Shield- und
+9 Netzwerk-Routen. Zusammen mit den elf Einzelrouten sind das 141 Vertragsrouten. Der Suchbericht
 vom 2. November 2026 zählte noch 112. Externe Nutzung lässt sich aus den lokalen Aufrufern nicht ableiten.
 
 **Entfernt:** keine. Die bereits veralteten Adressen bleiben in 1.x erhalten und können frühestens

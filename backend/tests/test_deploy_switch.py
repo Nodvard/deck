@@ -59,6 +59,11 @@ PRE_RENAME_PROBE = f"container inspect -f {{{{.State.Status}}}} {PRE_RENAME_C}"
 DOCKER_STUB = r'''#!__PYTHON__
 import json, os, signal, sys
 
+if "STUB_STATE" not in os.environ:
+    probe = os.path.join(os.path.dirname(__file__), "compose-probe.json")
+    with open(probe, encoding="utf-8") as fh:
+        os.environ.update(json.load(fh))
+
 STATE = os.environ["STUB_STATE"]
 with open(STATE + ".calls", "a", encoding="utf-8") as fh:
     fh.write(" ".join(sys.argv[1:]).replace("\n", "\\n") + "\n")
@@ -360,6 +365,9 @@ elif cmd == "compose":
         sys.stderr.write("docker-Attrappe: compose ohne -p deploy\n")
         sys.exit(97)
     rest = rest[2:]
+    if "config" in rest and env("STUB_REAL_COMPOSE"):
+        executable = env("STUB_REAL_COMPOSE")
+        os.execv(executable, [executable, "compose", "-p", "deploy", *rest])
     if rest and rest[0] in ("stop", "start", "restart"):
         c = st["containers"].get(NEW_C)
         if c is None:
@@ -375,6 +383,14 @@ elif cmd == "compose":
         sys.exit(0)
     elif rest and rest[0] == "config":
         sys.exit(1 if env("STUB_COMPOSE_CONFIG_FAIL") == "1" else 0)
+    elif rest[:1] == ["--env-file"] and rest[2:] == ["-f", "-", "config", "--profiles"]:
+        sys.stdin.read()
+        for name in env("STUB_COMPOSE_NONEMPTY", "").split():
+            out("dotenv-" + name)
+    elif rest[:1] == ["--env-file"] and rest[2:] == ["-f", "-", "config", "--format", "json"]:
+        sys.stdin.read()
+    elif rest[:1] == ["--env-file"] and rest[2:] == ["config", "-q"]:
+        sys.exit(1 if env("STUB_MIGRATED_CONFIG_FAIL") == "1" else 0)
     elif rest and rest[0] == "up":
         if env("STUB_HUP_PARENT") == "1":
             os.kill(os.getppid(), signal.SIGHUP)
@@ -537,6 +553,8 @@ class Machine:
 
     def __init__(self, tmp_path: Path) -> None:
         self.tmp = tmp_path
+        self.switch_script = SWITCH
+        self.env_file = tmp_path / "deploy.env"
         self.bin = tmp_path / "bin"
         self.bin.mkdir()
         _executable(self.bin / "docker", DOCKER_STUB.replace("__PYTHON__", sys.executable))
@@ -577,12 +595,14 @@ class Machine:
             "DEPLOY_ENV_FILE": str(self.env_file), **extra,
         }
 
-    @property
-    def env_file(self) -> Path:
-        return self.tmp / "deploy.env"
-
     def switch(self, *args: str, **env: str) -> subprocess.CompletedProcess:
-        return subprocess.run(["bash", str(SWITCH), *args], env=self.env(**env), capture_output=True, text=True, timeout=60, check=False)
+        variables = self.env(**env)
+        if self.env_file.exists():
+            probe_keys = ("STUB_STATE", "STUB_REAL_COMPOSE", "STUB_COMPOSE_NONEMPTY")
+            (self.bin / "compose-probe.json").write_text(
+                json.dumps({key: variables[key] for key in probe_keys if key in variables}), encoding="utf-8",
+            )
+        return subprocess.run(["bash", str(self.switch_script), *args], env=variables, capture_output=True, text=True, timeout=60, check=False)
 
     def compose_calls(self) -> list[str]:
         return [c for c in self.calls if c.startswith("compose")]
@@ -654,14 +674,14 @@ OLD_ENV = (
 def test_a_deploy_renames_old_names_in_the_env_file_and_keeps_a_copy(machine):
     _deployed(machine)
     machine.env_file.write_text(OLD_ENV, encoding="utf-8")
-    result = machine.switch("switch", "nodvard-deck:pi-abc")
+    result = machine.switch("switch", "nodvard-deck:pi-abc", STUB_COMPOSE_NONEMPTY="NODVARD_DECK_DNS_2")
     assert result.returncode == 0, result.stdout + result.stderr
     assert machine.env_file.read_text(encoding="utf-8") == (
         "NODVARD_DECK_DNS_1=192.0.2.10\nNODVARD_DECK_DNS_2=198.51.100.11\n"
         "# LATTICE_DNS_1=192.0.2.99\nCOMPOSE_PROFILES=\n"
     )
     assert Path(f"{machine.env_file}.vor-umbenennung").read_text(encoding="utf-8") == OLD_ENV
-    assert not Path(f"{machine.env_file}.neu").exists()
+    assert not list(machine.env_file.parent.glob(f"{machine.env_file.name}.neu.*"))
     assert "umbenannt" in result.stdout
 
 
@@ -695,45 +715,333 @@ def test_a_switch_that_stops_before_any_change_leaves_the_env_file_alone(machine
 
 
 @needs_bash
+def test_a_switch_checks_the_migrated_env_before_replacing_it(machine):
+    _deployed(machine)
+    machine.env_file.write_text(OLD_ENV, encoding="utf-8")
+    result = machine.switch("switch", "nodvard-deck:pi-abc", STUB_MIGRATED_CONFIG_FAIL="1")
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert machine.env_file.read_text(encoding="utf-8") == OLD_ENV
+    assert list(machine.env_file.parent.glob(f"{machine.env_file.name}.*")) == []
+    assert machine.images["nodvard-deck:latest"] == OLD
+    assert any(call.startswith("compose -p deploy --env-file ") and call.endswith(" config -q") for call in machine.calls)
+    assert not any(call.startswith("tag ") or call == UP for call in machine.calls)
+
+
+@needs_bash
 @pytest.mark.parametrize(
-    ("before", "after"),
+    ("before", "after", "nonempty"),
     [
-        ("NODVARD_DECK_DNS_1=\nLATTICE_DNS_1=192.0.2.10\n", "NODVARD_DECK_DNS_1=192.0.2.10\n"),
-        ('NODVARD_DECK_DNS_1=""\nLATTICE_DNS_1=192.0.2.10\n', "NODVARD_DECK_DNS_1=192.0.2.10\n"),
-        ("LATTICE_DNS_1=192.0.2.10\r\nNODVARD_DECK_DNS_1= \r\n", "NODVARD_DECK_DNS_1=192.0.2.10\r\n"),
-        ("LATTICE_DNS_1=192.0.2.10\nNODVARD_DECK_DNS_1=198.51.100.11\n", "NODVARD_DECK_DNS_1=198.51.100.11\n"),
+        ("NODVARD_DECK_DNS_1=\nLATTICE_DNS_1=192.0.2.10\n", "NODVARD_DECK_DNS_1=192.0.2.10\n", ""),
+        ('NODVARD_DECK_DNS_1=""\nLATTICE_DNS_1=192.0.2.10\n', "NODVARD_DECK_DNS_1=192.0.2.10\n", ""),
+        ("LATTICE_DNS_1=192.0.2.10\r\nNODVARD_DECK_DNS_1= \r\n", "NODVARD_DECK_DNS_1=192.0.2.10\r\n", ""),
+        (
+            "LATTICE_DNS_1=192.0.2.10\nNODVARD_DECK_DNS_1=198.51.100.11\n",
+            "NODVARD_DECK_DNS_1=198.51.100.11\n",
+            "NODVARD_DECK_DNS_1",
+        ),
     ],
     ids=["neuer-leer", "neuer-leer-in-anfuehrungszeichen", "neuer-leer-crlf", "neuer-mit-wert"],
 )
-def test_an_empty_new_name_gives_way_to_the_old_value(machine, before, after):
+def test_an_empty_new_name_gives_way_to_the_old_value(machine, before, after, nonempty):
     _deployed(machine)
     machine.env_file.write_bytes(before.encode())
-    result = machine.switch("switch", "nodvard-deck:pi-abc")
+    result = machine.switch("switch", "nodvard-deck:pi-abc", STUB_COMPOSE_NONEMPTY=nonempty)
     assert result.returncode == 0, result.stdout + result.stderr
     assert machine.env_file.read_bytes() == after.encode()
 
 
 @needs_bash
-def test_the_env_file_keeps_its_mode_and_an_odd_line_gets_a_warning(machine):
+def test_a_deploy_keeps_the_env_file_mode(machine):
     _deployed(machine)
-    machine.env_file.write_text("LATTICE_DNS_1=192.0.2.10\nLATTICE_DNS_2 = 192.0.2.11\n", encoding="utf-8")
+    machine.env_file.write_text(OLD_ENV, encoding="utf-8")
     machine.env_file.chmod(0o600)
     result = machine.switch("switch", "nodvard-deck:pi-abc")
     assert result.returncode == 0, result.stdout + result.stderr
-    assert machine.env_file.read_text(encoding="utf-8") == "NODVARD_DECK_DNS_1=192.0.2.10\nLATTICE_DNS_2 = 192.0.2.11\n"
     assert machine.env_file.stat().st_mode & 0o777 == 0o600
-    assert "WARNUNG" in result.stdout and "nicht automatisch umbenannt" in result.stdout
+
+
+@pytest.fixture
+def dotenv_compose(machine, monkeypatch):
+    docker = shutil.which("docker")
+    if not docker or subprocess.run([docker, "compose", "version"], capture_output=True, timeout=10).returncode != 0:
+        pytest.skip("docker compose fehlt")
+    for key in tuple(os.environ):
+        if key.startswith(("COMPOSE_", "NODVARD_DECK_", "LATTICE_")) or key == "TEST_DEPLOY_DNS_OVERRIDE":
+            monkeypatch.delenv(key)
+    shutil.copyfile(ROOT / "deploy" / "docker-compose.yml", machine.tmp / "compose.yml")
+    machine.switch_script = machine.tmp / SWITCH.name
+    machine.env_file = machine.tmp / ".env"
+    shutil.copyfile(SWITCH, machine.switch_script)
+
+    def resolved_service(**overrides):
+        return _resolved_compose_services(machine, docker, **overrides)["nodvard-deck"]
+
+    return docker, resolved_service
+
+
+def _resolved_compose_services(machine, docker, **overrides):
+    config = subprocess.run(
+        [docker, "compose", "-p", "deploy", "config", "--format", "json"],
+        cwd=machine.tmp, env={**os.environ, **overrides}, capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert config.returncode == 0, config.stderr
+    return json.loads(config.stdout)["services"]
+
+
+def _resolved_dns(service):
+    return [value for value in service.get("dns", []) if value]
 
 
 @needs_bash
-def test_only_odd_lines_make_no_copy_but_a_warning(machine):
+@pytest.mark.parametrize(
+    ("before", "after", "dns"),
+    [
+        ("export LATTICE_DNS_1=192.0.2.10\n", "export NODVARD_DECK_DNS_1=192.0.2.10\n", "192.0.2.10"),
+        ("  LATTICE_DNS_1 = 192.0.2.10\n", "  NODVARD_DECK_DNS_1 = 192.0.2.10\n", "192.0.2.10"),
+        ("LATTICE_DNS_1: 192.0.2.10\n", "NODVARD_DECK_DNS_1: 192.0.2.10\n", "192.0.2.10"),
+        (
+            "export NODVARD_DECK_DNS_1 = 198.51.100.11\nLATTICE_DNS_1=192.0.2.10\n",
+            "export NODVARD_DECK_DNS_1 = 198.51.100.11\n",
+            "198.51.100.11",
+        ),
+        (
+            'export LATTICE_DNS_1 = 192.0.2.10\n  NODVARD_DECK_DNS_1 = "" # leer\n',
+            "export NODVARD_DECK_DNS_1 = 192.0.2.10\n",
+            "192.0.2.10",
+        ),
+        (
+            "export LATTICE_DNS_1=192.0.2.10\nNODVARD_DECK_DNS_1=${TEST_DEPLOY_DNS_OVERRIDE:-}\n",
+            "NODVARD_DECK_DNS_1=${TEST_DEPLOY_DNS_OVERRIDE:-192.0.2.10}\n",
+            "192.0.2.10",
+        ),
+        (
+            "export LATTICE_DNS_1=192.0.2.10\nNODVARD_DECK_DNS_1=${TEST_DEPLOY_DNS_OVERRIDE:-198.51.100.11}\n",
+            "NODVARD_DECK_DNS_1=${TEST_DEPLOY_DNS_OVERRIDE:-198.51.100.11}\n",
+            "198.51.100.11",
+        ),
+        (
+            "STACK_NOTE='Hinweis\n  LATTICE_DNS_1 = alter Resolver'\nNODVARD_DECK_DNS_1=198.51.100.11\n",
+            "STACK_NOTE='Hinweis\n  LATTICE_DNS_1 = alter Resolver'\nNODVARD_DECK_DNS_1=198.51.100.11\n",
+            "198.51.100.11",
+        ),
+        (
+            "STACK_NOTE='Hinweis\n  NODVARD_DECK_DNS_1 = Beispiel'\nLATTICE_DNS_1=192.0.2.10\n",
+            "STACK_NOTE='Hinweis\n  NODVARD_DECK_DNS_1 = Beispiel'\nNODVARD_DECK_DNS_1=192.0.2.10\n",
+            "192.0.2.10",
+        ),
+    ],
+    ids=[
+        "export", "leerzeichen", "doppelpunkt", "neuer-mit-wert", "neuer-leer-mit-kommentar",
+        "interpolation-leer", "interpolation-mit-wert", "mehrzeilig", "mehrzeilig-mit-umbenennung",
+    ],
+)
+def test_a_deploy_keeps_dns_from_compose_dotenv_assignments(machine, dotenv_compose, before, after, dns):
+    docker, resolved_service = dotenv_compose
     _deployed(machine)
-    machine.env_file.write_text("export LATTICE_DNS_1=192.0.2.10\n", encoding="utf-8")
-    result = machine.switch("switch", "nodvard-deck:pi-abc")
+    other_dns = "NODVARD_DECK_DNS_2=203.0.113.10\n"
+    machine.env_file.write_bytes((before + other_dns).encode())
+    result = machine.switch("switch", "nodvard-deck:pi-abc", STUB_REAL_COMPOSE=docker)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert machine.env_file.read_text(encoding="utf-8") == "export LATTICE_DNS_1=192.0.2.10\n"
-    assert not Path(f"{machine.env_file}.vor-umbenennung").exists()
-    assert "umbenannt (vorher" not in result.stdout and "WARNUNG" in result.stdout
+    assert _resolved_dns(resolved_service()) == [dns, "203.0.113.10"]
+    assert machine.env_file.read_bytes() == (after + other_dns).encode()
+    backup = Path(f"{machine.env_file}.vor-umbenennung")
+    if before != after:
+        assert backup.read_bytes() == (before + other_dns).encode()
+    else:
+        assert not backup.exists()
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    ("original", "start_env", "dns"),
+    [
+        ("export LATTICE_DNS_1=192.0.2.10\nNODVARD_DECK_DNS_1=${LATTICE_DNS_1:-}\n", {}, "192.0.2.10"),
+        (
+            "LATTICE_DNS_1=192.0.2.10\n"
+            "NODVARD_DECK_DNS_1=${TEST_DEPLOY_DNS_OVERRIDE:-}${TEST_DEPLOY_DNS_OVERRIDE:+.10}\n",
+            {"TEST_DEPLOY_DNS_OVERRIDE": "198.51.100"},
+            "198.51.100.10",
+        ),
+        (
+            "LATTICE_RESOLVER=192.0.2.10\n"
+            "NODVARD_DECK_DNS_1=${NODVARD_DECK_RESOLVER:-${LATTICE_RESOLVER:-}}\n"
+            "NODVARD_DECK_RESOLVER=${TEST_DEPLOY_DNS_OVERRIDE:-}\n"
+            "LATTICE_DNS_2=203.0.113.10\n",
+            {"LATTICE_DNS_2": "203.0.113.20"},
+            "192.0.2.10",
+        ),
+    ],
+    ids=["gespeicherter-verweis", "zusammengesetzter-verweis-beim-start", "altname-nur-beim-start"],
+)
+def test_a_switch_refuses_a_migration_that_breaks_a_dns_reference(machine, dotenv_compose, original, start_env, dns):
+    docker, resolved_service = dotenv_compose
+    _deployed(machine)
+    machine.env_file.write_text(original, encoding="utf-8")
+    assert _resolved_dns(resolved_service(**start_env)) == [dns]
+
+    result = machine.switch("switch", "nodvard-deck:pi-abc", STUB_REAL_COMPOSE=docker, **start_env)
+
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert "DNS" in result.stderr
+    assert machine.env_file.read_text(encoding="utf-8") == original
+    assert not list(machine.env_file.parent.glob(f"{machine.env_file.name}.*"))
+    assert not any(call.startswith("tag ") or call == UP for call in machine.calls)
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    ("original", "override"),
+    [
+        ("LATTICE_DNS_1=192.0.2.10\nNODVARD_DECK_DNS_1=\n", "NODVARD_DECK_DNS_1"),
+        ("LATTICE_DNS_1=192.0.2.10\nNODVARD_DECK_DNS_1=${TEST_DEPLOY_DNS_OVERRIDE:-}\n", "TEST_DEPLOY_DNS_OVERRIDE"),
+        (
+            'export NODVARD_DECK_DNS_2 = "${TEST_DEPLOY_DNS_OVERRIDE:-}" # Resolver\n'
+            'export LATTICE_DNS_2: "192.0.2.10" # Rückfall\n',
+            "TEST_DEPLOY_DNS_OVERRIDE",
+        ),
+        ("LATTICE_DNS_2=192.0.2.10\nNODVARD_DECK_DNS_2=$TEST_DEPLOY_DNS_OVERRIDE\n", "TEST_DEPLOY_DNS_OVERRIDE"),
+    ],
+    ids=["direkt", "interpoliert", "interpoliert-export-dns2", "einfacher-verweis"],
+)
+def test_a_temporary_shell_value_keeps_the_dns_fallback_in_the_file(machine, dotenv_compose, original, override):
+    docker, resolved_service = dotenv_compose
+    _deployed(machine)
+    machine.env_file.write_text(original, encoding="utf-8")
+    start_env = {override: "198.51.100.10"}
+    assert _resolved_dns(resolved_service(**start_env)) == ["198.51.100.10"]
+
+    result = machine.switch("switch", "nodvard-deck:pi-abc", STUB_REAL_COMPOSE=docker, **start_env)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert UP in machine.calls
+    assert _resolved_dns(resolved_service(**start_env)) == ["198.51.100.10"]
+    assert _resolved_dns(resolved_service()) == ["192.0.2.10"]
+    if override == "TEST_DEPLOY_DNS_OVERRIDE":
+        assert _resolved_dns(resolved_service(**{override: ""})) == ["192.0.2.10"]
+    assert Path(f"{machine.env_file}.vor-umbenennung").read_text(encoding="utf-8") == original
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    ("assignment", "start_env", "stored_dns_2", "start_dns_2"),
+    [
+        ("${TEST_DEPLOY_DNS_OVERRIDE:-}", {}, "192.0.2.11", "192.0.2.11"),
+        ("${TEST_DEPLOY_DNS_OVERRIDE:-}", {"TEST_DEPLOY_DNS_OVERRIDE": "198.51.100"}, "192.0.2.11", "198.51.100.11"),
+        ("198.51.100", {}, "198.51.100.11", "198.51.100.11"),
+    ],
+    ids=["spaeterer-verweis-ohne-override", "spaeterer-verweis-mit-override", "spaeterer-fester-wert"],
+)
+def test_a_deploy_preserves_dns_references_between_resolver_assignments(
+    machine, dotenv_compose, assignment, start_env, stored_dns_2, start_dns_2,
+):
+    docker, resolved_service = dotenv_compose
+    _deployed(machine)
+    original = (
+        "LATTICE_RESOLVER=192.0.2\n"
+        "NODVARD_DECK_DNS_1=${NODVARD_DECK_RESOLVER:-${LATTICE_RESOLVER:-}}.10\n"
+        f"NODVARD_DECK_RESOLVER={assignment}\n"
+        "NODVARD_DECK_DNS_2=${NODVARD_DECK_RESOLVER:-${LATTICE_RESOLVER:-}}.11\n"
+    )
+    machine.env_file.write_text(original, encoding="utf-8")
+    assert _resolved_dns(resolved_service()) == ["192.0.2.10", stored_dns_2]
+    assert _resolved_dns(resolved_service(**start_env)) == ["192.0.2.10", start_dns_2]
+
+    result = machine.switch("switch", "nodvard-deck:pi-abc", STUB_REAL_COMPOSE=docker, **start_env)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert UP in machine.calls
+    assert _resolved_dns(resolved_service()) == ["192.0.2.10", stored_dns_2]
+    assert _resolved_dns(resolved_service(**start_env)) == ["192.0.2.10", start_dns_2]
+    migrated = machine.env_file.read_text(encoding="utf-8").splitlines()
+    assert not any(line.startswith("LATTICE_RESOLVER=") for line in migrated)
+    assert Path(f"{machine.env_file}.vor-umbenennung").read_text(encoding="utf-8") == original
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    ("selection", "start_env", "before_extra", "can_switch"),
+    [
+        ("COMPOSE_FILE=compose.yml${NODVARD_DECK_RESOLVER:+|local.yml}", {}, set(), False),
+        ("COMPOSE_FILE=compose.yml${LATTICE_RESOLVER:+|local.yml}", {}, {"extra"}, False),
+        ("COMPOSE_FILE=compose.yml${NODVARD_DECK_RESOLVER:+|tuning.yml}", {}, set(), False),
+        ("COMPOSE_FILE=compose.yml-local.yml\nCOMPOSE_PATH_SEPARATOR=${NODVARD_DECK_RESOLVER:+-}", {}, set(), False),
+        ("COMPOSE_FILE=compose.yml|profile.yml\nCOMPOSE_PROFILES=${NODVARD_DECK_RESOLVER:+extra}", {}, set(), False),
+        (
+            "COMPOSE_FILE=compose.yml${NODVARD_DECK_RESOLVER:+|local.yml}",
+            {"COMPOSE_FILE": "compose.yml"}, set(), False,
+        ),
+        (
+            "COMPOSE_FILE=compose.yml${TEST_DEPLOY_DNS_OVERRIDE:+${NODVARD_DECK_RESOLVER:+|local.yml}}",
+            {"TEST_DEPLOY_DNS_OVERRIDE": "1"}, set(), False,
+        ),
+        ("COMPOSE_FILE=compose.yml|profile.yml\nCOMPOSE_PROFILES=extra", {}, {"extra"}, True),
+    ],
+    ids=[
+        "datei-hinzu", "datei-entfernt", "gleiche-dienste", "trenner", "profil",
+        "nur-gespeichert", "nur-beim-start", "unveraendert",
+    ],
+)
+def test_a_deploy_preserves_compose_selection(machine, dotenv_compose, selection, start_env, before_extra, can_switch):
+    docker, _ = dotenv_compose
+    _deployed(machine)
+    shutil.copyfile(machine.tmp / "compose.yml", machine.tmp / "compose.yml-local.yml")
+    (machine.tmp / "local.yml").write_text("services:\n  extra:\n    image: scratch\n", encoding="utf-8")
+    (machine.tmp / "tuning.yml").write_text("services:\n  nodvard-deck:\n    init: true\n", encoding="utf-8")
+    (machine.tmp / "profile.yml").write_text(
+        "services:\n  extra:\n    image: scratch\n    profiles: [extra]\n", encoding="utf-8",
+    )
+    original = (
+        "LATTICE_RESOLVER=192.0.2\n"
+        "NODVARD_DECK_DNS_1=${NODVARD_DECK_RESOLVER:-${LATTICE_RESOLVER:-}}.10\n"
+        "COMPOSE_PATH_SEPARATOR=|\n"
+        f"{selection}\n"
+        "NODVARD_DECK_RESOLVER=198.51.100\n"
+    )
+    machine.env_file.write_text(original, encoding="utf-8")
+    services = _resolved_compose_services(machine, docker, **start_env)
+    assert services.keys() == {"nodvard-deck", *before_extra}
+    assert _resolved_dns(services["nodvard-deck"]) == ["192.0.2.10"]
+
+    result = machine.switch("switch", "nodvard-deck:pi-abc", STUB_REAL_COMPOSE=docker, **start_env)
+
+    if can_switch:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert UP in machine.calls
+        assert _resolved_compose_services(machine, docker, **start_env) == services
+        assert Path(f"{machine.env_file}.vor-umbenennung").read_text(encoding="utf-8") == original
+    else:
+        assert result.returncode == 3, result.stdout + result.stderr
+        assert "Compose-Auswahl" in result.stderr, result.stdout + result.stderr
+        assert machine.env_file.read_text(encoding="utf-8") == original
+        assert not list(machine.env_file.parent.glob(f"{machine.env_file.name}.*"))
+        assert not any(call.startswith("tag ") or call == UP for call in machine.calls)
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    ("legacy_key", "start_env"),
+    [
+        ("LATTICE_SETUP_CODE", {}),
+        ("LATTICE_SETUP_SOURCE", {}),
+        ("LATTICE_SETUP_SOURCE", {"NODVARD_DECK_SETUP_CODE": "ExampleStartCode"}),
+    ],
+    ids=["eigener-altname", "anderer-altname", "durch-startumgebung-verdeckt"],
+)
+def test_a_switch_refuses_a_migration_that_breaks_a_setup_code_reference(machine, dotenv_compose, legacy_key, start_env):
+    docker, resolved_service = dotenv_compose
+    _deployed(machine)
+    original = f"export {legacy_key}=ExampleSavedCode\nNODVARD_DECK_SETUP_CODE=${{{legacy_key}:-}}\n"
+    machine.env_file.write_text(original, encoding="utf-8")
+    assert resolved_service()["environment"]["NODVARD_DECK_SETUP_CODE"] == "ExampleSavedCode"
+
+    result = machine.switch("switch", "nodvard-deck:pi-abc", STUB_REAL_COMPOSE=docker, **start_env)
+
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert "Einrichtungscode" in result.stderr
+    assert "ExampleSavedCode" not in result.stdout + result.stderr
+    assert machine.env_file.read_text(encoding="utf-8") == original
+    assert not list(machine.env_file.parent.glob(f"{machine.env_file.name}.*"))
+    assert not any(call.startswith("tag ") or call == UP for call in machine.calls)
 
 
 @needs_bash

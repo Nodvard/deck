@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import shutil
 import tomllib
 from pathlib import Path
 
@@ -31,6 +32,30 @@ def _fragment(root: Path, name: str, body: str = ENTRY) -> Path:
     return path
 
 
+def _entries(edition="deck"):
+    loaded = changelog.load_changelog(edition=edition)
+    return [*loaded.unreleased, *(entry for release in loaded.versions for entry in release.entries)]
+
+
+@pytest.fixture(params=[False, True], ids=["unreleased", "released"])
+def changelog_state(request, tmp_path, monkeypatch):
+    for folder in ("versions", "unreleased"):
+        shutil.copytree(changelog.CHANGELOG_DIR / folder, tmp_path / folder)
+    if request.param:
+        released = tmp_path / "versions" / "0.15.1.toml"
+        # Nach dem echten Release liegt 0.15.1.toml schon da; Fragmente, die ein Patch-Release nicht mitnimmt, bleiben offen.
+        if not released.exists():
+            fragments = sorted((tmp_path / "unreleased").glob("*.toml"))
+            if fragments:
+                body = "\n".join(path.read_text(encoding="utf-8") for path in fragments)
+                _version_file(tmp_path, "0.15.1", body)
+                for path in fragments:
+                    path.unlink()
+            assert not list((tmp_path / "unreleased").glob("*.toml"))
+        assert released.exists()
+    monkeypatch.setattr(changelog, "CHANGELOG_DIR", tmp_path)
+
+
 # --- Die mitgelieferten Daten ---------------------------------------------------------
 
 
@@ -46,10 +71,47 @@ def test_shipped_files_are_all_valid():
     assert len(loaded.versions) == len(list((changelog.CHANGELOG_DIR / "versions").glob("*.toml")))
 
 
+def test_docker_oci_manifest_hint_is_documented(changelog_state):
+    entries = _entries()
+    assert any(
+        entry.kind == "behoben"
+        and all(word in entry.text for word in ("Image-Updates", "OCI", "Docker-CLI", "Buildx"))
+        for entry in entries
+    )
+
+
+def test_shield_original_path_locale_fix_is_documented(changelog_state):
+    entries = _entries()
+    assert any(
+        entry.kind == "behoben"
+        and all(word in entry.text for word in ("Shield-Helfer", "Originaldateien", "Serversprache", "Version 38"))
+        for entry in entries
+    )
+
+
 def test_unreleased_fragments_have_no_audit_numbers():
     for path in (changelog.CHANGELOG_DIR / "unreleased").glob("*.toml"):
         content = path.name + "\n" + path.read_text(encoding="utf-8")
         assert not re.search(r"\bbefund[-_ ]*\d+\b", content, re.IGNORECASE), path.name
+
+
+def test_unreleased_fragments_have_one_to_three_entries():
+    for path in (changelog.CHANGELOG_DIR / "unreleased").glob("*.toml"):
+        assert 1 <= len(changelog.read_fragment(path)) <= 3, path.name
+
+
+@pytest.mark.parametrize("kind,words", [
+    ("behoben", ("Shield ordnet bestätigte Paket-Updates", "Neustartbefehl")),
+    ("behoben", ("Ein bereits laufender Detailabruf", "Token-Erneuerungen", "Statusfilter")),
+    ("sicherheit", ("Nach einem Kontowechsel", "ursprüngliche Anmeldung", "Sammelverwerfen")),
+    ("sicherheit", ("fortgesetzter Shield-Updates", "Fehlerkennung", "Vertrauliche Serverausgaben")),
+    ("behoben", ("Nach Fristablauf fragt Shield", "zweiten Abfrage", "Datenbanksperre")),
+    ("behoben", ("Nach einer verlorenen Freigabeantwort", "30 Sekunden", "übrigen Freigaben")),
+    ("behoben", ("Paketnachprüfung ins Zeitlimit", "zwei aufeinanderfolgende Meldungen")),
+])
+def test_shield_update_notes_keep_recovery_and_approval_details(kind, words, changelog_state):
+    entries = _entries()
+    assert any(entry.kind == kind and all(word in entry.text for word in words) for entry in entries)
 
 
 def test_ubuntu_cve_cache_is_listed_as_an_improvement():
@@ -58,6 +120,18 @@ def test_ubuntu_cve_cache_is_listed_as_an_improvement():
     matches = [entry for entry in entries if "Ubuntu-Sicherheitsdaten" in entry.text and "einmal" in entry.text]
     assert len(matches) == 1
     assert matches[0].kind == "verbessert"
+
+
+def test_shield_scan_abort_notes_are_only_listed_in_deck():
+    prefixes = (
+        "Scan-Abbrüche nennen einen bestätigten",
+        "Der Echtzeit-Wächter berücksichtigt nach einem Update weiterhin ältere Neustart-Abbrüche",
+        "Updates und Härtungs-Audits erhalten nach einem Deck-Neustart",
+    )
+    for edition, expected_count in (("deck", 3), ("dock", 0)):
+        loaded = changelog.load_changelog(edition=edition)
+        entries = [*loaded.unreleased, *(entry for release in loaded.versions for entry in release.entries)]
+        assert sum(entry.text.startswith(prefixes) for entry in entries) == expected_count
 
 
 def _repeated_entries(root: Path) -> list[str]:
@@ -438,3 +512,100 @@ def test_cache_separates_editions(tmp_path, monkeypatch):
             assert len(changelog.get_changelog(edition).unreleased) == (0 if edition == "dock" else 1)
     finally:
         changelog.clear_cache()
+
+
+@pytest.mark.parametrize("prefix", [
+    "Beim Umschalten mit `pi_switch.sh` gehen vorhandene Namensserver",
+    "Die Anmeldung an NPMplus funktioniert auch dann",
+    "Nodvard Deck erneuert kurz gültige NPMplus-Sitzungen nicht mehr vor jedem Abruf",
+    "Unvollständige oder unlesbare Ergebnisse der Paketprüfung ersetzen nicht mehr",
+    "Gegen Fehlalarme durch mitgelieferte Pentest-Werkzeuge",
+])
+def test_fix_notes_describe_the_corrected_behavior(prefix, changelog_state):
+    entry, = [entry for entry in _entries() if entry.text.startswith(prefix)]
+    assert entry.kind == "behoben"
+
+
+def test_deep_scan_time_limit_is_listed_as_a_fix(changelog_state):
+    """Lange Tiefenscans brachen nach 4 Stunden ab; das einstellbare Zeitlimit behebt das und darf deshalb in einen Patch."""
+    entry, = [entry for entry in _entries() if entry.text.startswith("Lange Tiefenscans brachen nach 4 Stunden ab")]
+    assert entry.kind == "behoben"
+    assert entry.bereich == "shield"
+    assert "1 bis 168 Stunden" in entry.text
+
+
+def test_command_palette_app_selection_note_has_a_descriptive_name(changelog_state):
+    entry, = [entry for entry in _entries() if entry.text.startswith("Bei mehrdeutigen App-Treffern")]
+    names = [
+        path.name
+        for path in (changelog.CHANGELOG_DIR / "unreleased").glob("*.toml")
+        if entry in changelog.read_fragment(path)
+    ]
+    assert names == (["befehlspalette-app-auswahl.toml"] if entry in changelog.load_changelog().unreleased else [])
+
+
+def test_shield_notes_are_not_shown_in_dock(changelog_state):
+    entries = [
+        entry
+        for path in (changelog.CHANGELOG_DIR / "unreleased").glob("shield-*.toml")
+        for entry in changelog.read_fragment(path)
+    ]
+    loaded = changelog.load_changelog()
+    entries.extend(entry for release in loaded.versions if release.version == "0.15.1" for entry in release.entries)
+    shield = [entry for entry in entries if "Shield" in entry.text or "ClamAV" in entry.text]
+    assert shield
+    dock = _entries("dock")
+    for entry in shield:
+        assert entry.bereich == "shield", entry.text
+        assert entry not in dock, entry.text
+
+
+@pytest.mark.parametrize("prefix", [
+    "Die Pfeiltasten",
+    "Nach einer verlorenen oder unvollständigen Freigabeantwort",
+    "Nach einem Kontowechsel",
+    "Nach einer verlorenen Freigabeantwort",
+    "Beim Wechsel des Statusfilters",
+])
+def test_general_notes_remain_visible_in_dock(prefix, changelog_state):
+    entry, = [entry for entry in _entries() if entry.text.startswith(prefix)]
+    assert entry.bereich is None
+    assert entry in _entries("dock")
+
+
+def test_scan_output_permissions_are_scoped_separately_from_general_run_permissions(changelog_state):
+    entries = _entries()
+    scan, = [entry for entry in entries if "Rohausgabe von Virenscans" in entry.text]
+    assert scan.kind == "sicherheit"
+    assert scan.bereich == "shield"
+    dock = _entries("dock")
+    assert scan not in dock
+    general, = [entry for entry in entries if entry.text.startswith("Fehlertexte und Ausgaben von Läufen")]
+    assert general in dock
+    assert "Dateiübertragungen" in general.text
+
+
+def test_shield_helper_update_instruction_matches_the_bundled_helper(changelog_state):
+    entries = _entries()
+    helper = REPO_ROOT / "extensions" / "shield" / "root-helper" / "shield-root.sh"
+    version = re.search(r"^HELPER_VERSION=(\d+)$", helper.read_text(encoding="utf-8"), re.MULTILINE).group(1)
+    instruction, = [entry for entry in entries if "Server-Einrichtungsbefehl" in entry.text]
+    assert instruction.kind == "behoben"
+    assert instruction.bereich == "shield"
+    named = re.search(r"mitgelieferten Hilfsskripts (\d+)", instruction.text).group(1)
+    assert f"Version {named} zu aktualisieren" in instruction.text
+    # Solange der Eintrag offen ist, nennt er den mitgelieferten Helfer; veröffentlicht bleibt er bei seiner Version.
+    if instruction in changelog.load_changelog().unreleased:
+        assert named == version
+    else:
+        assert int(named) <= int(version)
+    assert "sudo" in instruction.text and "Prüfsumme" in instruction.text
+    old_helper, = [entry for entry in entries if re.search(r"(?:Hilfsskript|Root-Helfer) 31\b", entry.text)]
+    assert old_helper == instruction
+    assert "auch zum Abfragen laufender Updates nicht mehr angenommen" in instruction.text
+    assert not any("die Ausnahme für laufende Update-Abfragen bleibt erhalten" in entry.text for entry in entries)
+
+
+def test_shield_helper_calls_check_the_bundled_checksum_for_update_polls(changelog_state):
+    entry, = [entry for entry in _entries() if "auch bei laufenden Update-Abfragen die Prüfsumme" in entry.text]
+    assert "auch bei laufenden Update-Abfragen die Prüfsumme des mitgelieferten Skripts" in entry.text

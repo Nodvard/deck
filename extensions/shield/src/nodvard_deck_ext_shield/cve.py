@@ -4,16 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import bz2
+import codecs
 import hashlib
 import io
 import json
+import lzma
+import os
 import re
+import sys
 import tarfile
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, NamedTuple
 
 from defusedxml import ElementTree
 
@@ -22,6 +28,13 @@ from .antivirus import via_helper
 CACHE_TTL = 24 * 60 * 60
 MAX_SOURCE_BYTES = 128 * 1024 * 1024
 MAX_XML_BYTES = 256 * 1024 * 1024
+MAX_UBUNTU_DOWNLOAD = 256 * 1024 * 1024
+MAX_UBUNTU_TAR = 16 * 1024 * 1024 * 1024
+MAX_UBUNTU_MEMBER = 64 * 1024 * 1024
+MAX_UBUNTU_INDEX = 64 * 1024 * 1024
+MAX_UBUNTU_JSON_VALUES = 200_000
+MAX_UBUNTU_JSON_CHARS = 8 * 1024 * 1024
+UBUNTU_PARSE_SECONDS = 300
 HELPER_CVE_VERSION = 24
 DEBIAN_URL = "https://security-tracker.debian.org/tracker/data/json"
 UBUNTU_OSV_URL = "https://security-metadata.canonical.com/osv/osv-all.tar.xz"
@@ -29,10 +42,15 @@ RHEL_URL = "https://security.access.redhat.com/data/oval/v2"
 FEDORA_URL = "https://bodhi.fedoraproject.org/updates/"
 _LOCKS: dict[str, asyncio.Lock] = {}
 _UBUNTU_INDEX_LOCK = threading.Lock()
-_UBUNTU_INDEX: tuple[tuple[str, str], tuple[tuple[str, Any, dict[str, Any]], ...]] | None = None
+_UBUNTU_INDEX: tuple[tuple[str, str], tuple[_UbuntuEntry, ...]] | None = None
 _CVE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,}")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9+._:~-]*")
 _VERSION = re.compile(r"[0-9][A-Za-z0-9+.:~^_-]*")
+_DEB_UPSTREAM = re.compile(r"[0-9][A-Za-z0-9.+:~-]*")
+_DEB_REVISION = re.compile(r"[A-Za-z0-9+.~]+")
+_JSON_SPACE = re.compile(r"[ \t\r\n]*")
+_JSON_STRING_CONTENT = re.compile(r'[^"\\]*+(?:\\[\s\S][^"\\]*+)*+')
+_JSON_LITERAL = re.compile(r'[^ \t\r\n{}\[\],:"]*')
 _FOREIGN_VERSION = re.compile(r"[-+~.](?:pve|pmx)[0-9]")
 _SEVERITY = {"critical": 4, "high": 3, "medium": 2, "low": 1, "unknown": 0}
 
@@ -57,6 +75,20 @@ class SourceError(ValueError):
 
 class Unsupported(SourceError):
     """Für diese Distribution fehlt eine passende Datenquelle."""
+
+
+class _UbuntuArchiveError(SourceError):
+    def __init__(self, message: str, file_stat: os.stat_result) -> None:
+        super().__init__(message)
+        self.file_stat = file_stat
+
+
+class _UbuntuIndexLimitError(SourceError):
+    """Der Index für eine Ubuntu-Version überschreitet die Speichergrenze."""
+
+
+class _UbuntuParseTimeoutError(SourceError):
+    """Die Frist zum Entpacken des Ubuntu-CVE-Archivs ist abgelaufen."""
 
 
 @dataclass(frozen=True)
@@ -282,6 +314,69 @@ async def source_json(ctx: Any, url: str) -> Any:
         raise SourceError("Die öffentliche CVE-Datenquelle liefert ungültiges JSON.") from exc
 
 
+async def ubuntu_source(ctx: Any) -> Path:
+    directory = Path(str(ctx.data_dir)) / "cve-cache"
+    path = directory / hashlib.sha256(UBUNTU_OSV_URL.encode()).hexdigest()
+    async with _LOCKS.setdefault(str(path), asyncio.Lock()):
+        try:
+            stat = path.stat()
+            if 0 <= time.time() - stat.st_mtime < CACHE_TTL and 0 < stat.st_size <= MAX_UBUNTU_DOWNLOAD:
+                return path
+        except OSError:
+            pass
+        temp = path.with_suffix(".tmp")
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            async with asyncio.timeout(180):
+                async with ctx.http.stream("GET", UBUNTU_OSV_URL, timeout=60.0, follow_redirects=False) as response:
+                    if response.status_code != 200:
+                        raise SourceError(
+                            f"Die Ubuntu-CVE-Datenquelle antwortet mit HTTP {response.status_code}. "
+                            "Bitte später erneut prüfen."
+                        )
+                    total = 0
+                    with temp.open("wb") as stream:
+                        async for chunk in response.aiter_bytes(64 * 1024):
+                            total += len(chunk)
+                            if total > MAX_UBUNTU_DOWNLOAD:
+                                raise SourceError(
+                                    "Der Download des Ubuntu-CVE-Archivs überschreitet 256 MiB. "
+                                    "Bitte Deck aktualisieren und erneut prüfen."
+                                )
+                            await asyncio.to_thread(stream.write, chunk)
+                    if not total:
+                        raise SourceError("Das Ubuntu-CVE-Archiv ist leer. Bitte später erneut prüfen.")
+            temp.replace(path)
+        except SourceError:
+            raise
+        except TimeoutError as exc:
+            raise SourceError(
+                "Der Download des Ubuntu-CVE-Archivs hat zu lange gedauert. "
+                "Bitte die Internetverbindung prüfen und erneut prüfen."
+            ) from exc
+        except ConnectionError as exc:
+            raise SourceError(
+                "Der Download des Ubuntu-CVE-Archivs wurde unterbrochen. "
+                "Bitte die Internetverbindung prüfen und später erneut prüfen."
+            ) from exc
+        except OSError as exc:
+            raise SourceError(
+                "Das Ubuntu-CVE-Archiv konnte nicht zwischengespeichert werden. "
+                "Bitte freien Speicherplatz und Schreibrechte im Deck-Datenordner prüfen."
+            ) from exc
+        except Exception as exc:
+            raise SourceError(
+                "Der Download des Ubuntu-CVE-Archivs ist fehlgeschlagen oder wurde unterbrochen. "
+                "Bitte die Internetverbindung prüfen und später erneut prüfen."
+            ) from exc
+        finally:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return path
+
+
 def match_debian(inventory: Inventory, data: Any, unrated: dict[str, int] | None = None) -> list[dict[str, Any]]:
     """Meldet nur Einträge, deren Korrekturversion neuer ist als die installierte.
 
@@ -335,95 +430,401 @@ def match_debian(inventory: Inventory, data: Any, unrated: dict[str, int] | None
     return findings
 
 
-def _ubuntu_index(body: bytes, release: str) -> tuple[tuple[str, Any, dict[str, Any]], ...]:
+class _UbuntuReader:
+    def __init__(self, source: Any, deadline: float) -> None:
+        self.source = source
+        self.deadline = deadline
+        self.decoder = lzma.LZMADecompressor(memlimit=128 * 1024 * 1024)
+        self.total = 0
+
+    def check_deadline(self) -> None:
+        if time.monotonic() > self.deadline:
+            raise _UbuntuParseTimeoutError(
+                "Das Entpacken des Ubuntu-CVE-Archivs hat länger als fünf Minuten gedauert. "
+                "Bitte die Auslastung des Deck-Servers prüfen und erneut prüfen."
+            )
+
+    def read(self, size: int) -> bytes:
+        while True:
+            self.check_deadline()
+            if self.decoder.eof:
+                return b""
+            data = self.source.read(64 * 1024) if self.decoder.needs_input else b""
+            if not data and self.decoder.needs_input:
+                raise EOFError
+            result = self.decoder.decompress(data, max_length=min(size, 64 * 1024))
+            self.total += len(result)
+            if self.total > MAX_UBUNTU_TAR:
+                raise SourceError(
+                    "Das entpackte Ubuntu-CVE-Archiv überschreitet 16 GiB. "
+                    "Bitte Deck aktualisieren und erneut prüfen."
+                )
+            if result:
+                return result
+
+
+class _UbuntuTarInfo(tarfile.TarInfo):
+    def _proc_member(self, archive: Any) -> Any:
+        if self.size > MAX_UBUNTU_MEMBER:
+            raise SourceError(
+                "Eine Datei im Ubuntu-CVE-Archiv überschreitet 64 MiB. "
+                "Bitte Deck aktualisieren und erneut prüfen."
+            )
+        return super()._proc_member(archive)
+
+
+class _UbuntuJson:
+    def __init__(self, stream: BinaryIO, reader: _UbuntuReader) -> None:
+        self.stream = stream
+        self.reader = reader
+        self.decoder = codecs.getincrementaldecoder("utf-8-sig")()
+        self.buffer = ""
+        self.offset = 0
+        self.values_left = MAX_UBUNTU_JSON_VALUES
+        self.chars_left = MAX_UBUNTU_JSON_CHARS
+
+    def _fill(self) -> bool:
+        self.reader.check_deadline()
+        while True:
+            data = self.stream.read(64 * 1024)
+            chunk = self.decoder.decode(data, final=not data)
+            if chunk or not data:
+                break
+        self.buffer = self.buffer[self.offset:] + chunk
+        self.offset = 0
+        return bool(chunk)
+
+    def _peek(self) -> str:
+        while True:
+            self.offset = _JSON_SPACE.match(self.buffer, self.offset).end()
+            if self.offset < len(self.buffer):
+                return self.buffer[self.offset]
+            if not self._fill():
+                return ""
+
+    def _expect(self, char: str) -> None:
+        if self._peek() != char:
+            raise ValueError
+        self.offset += 1
+
+    def _count(self) -> None:
+        self.values_left -= 1
+        if self.values_left < 0:
+            raise SourceError(
+                "Eine Datei im Ubuntu-CVE-Archiv enthält zu viele JSON-Werte. "
+                "Bitte Deck aktualisieren und erneut prüfen."
+            )
+
+    def _scalar(self, quoted: bool) -> Any:
+        pattern = _JSON_STRING_CONTENT if quoted else _JSON_LITERAL
+        parts = ['"'] if quoted else []
+        if quoted:
+            self.offset += 1
+        while True:
+            end = pattern.match(self.buffer, self.offset).end()
+            if quoted:
+                finished = self.buffer[end:end + 1] == '"'
+                if finished:
+                    end += 1
+            else:
+                finished = end < len(self.buffer)
+            self.chars_left -= end - self.offset
+            if self.chars_left < 0:
+                raise SourceError(
+                    "Eine Datei im Ubuntu-CVE-Archiv enthält zu viel JSON-Text. "
+                    "Bitte Deck aktualisieren und erneut prüfen."
+                )
+            parts.append(self.buffer[self.offset:end])
+            self.offset = end
+            if finished or not self._fill():
+                return json.loads("".join(parts))
+
+    def _value(self, depth: int) -> Any:
+        self._count()
+        if depth > 64:
+            raise ValueError
+        char = self._peek()
+        if char == "{":
+            result = {}
+            self.offset += 1
+            if self._peek() != "}":
+                while True:
+                    self._count()
+                    if self._peek() != '"':
+                        raise ValueError
+                    key = self._scalar(quoted=True)
+                    self._expect(":")
+                    result[key] = self._value(depth + 1)
+                    if self._peek() == "}":
+                        break
+                    self._expect(",")
+            self.offset += 1
+            return result
+        if char == "[":
+            items = []
+            self.offset += 1
+            if self._peek() != "]":
+                while True:
+                    items.append(self._value(depth + 1))
+                    if self._peek() == "]":
+                        break
+                    self._expect(",")
+            self.offset += 1
+            return items
+        return self._scalar(quoted=char == '"')
+
+    def load(self) -> Any:
+        result = self._value(0)
+        if self._peek():
+            raise ValueError
+        return result
+
+
+def _read_ubuntu_json(stream: BinaryIO, size: int, reader: _UbuntuReader) -> Any:
+    # Jeder JSON-Wert benötigt mindestens ein Byte.
+    if size <= min(64 * 1024, MAX_UBUNTU_JSON_VALUES, MAX_UBUNTU_JSON_CHARS):
+        return json.loads(stream.read(size))
+    return _UbuntuJson(stream, reader).load()
+
+
+@contextmanager
+def _ubuntu_archive(body: bytes | Path) -> Iterator[tuple[BinaryIO, os.stat_result | None]]:
+    with (body.open("rb") if isinstance(body, Path) else io.BytesIO(body)) as source:
+        file_stat = os.fstat(source.fileno()) if isinstance(body, Path) else None
+        try:
+            yield source, file_stat
+        except (_UbuntuIndexLimitError, _UbuntuParseTimeoutError):
+            raise
+        except SourceError as exc:
+            if file_stat is None:
+                raise
+            raise _UbuntuArchiveError(str(exc), file_stat) from exc
+
+
+_UbuntuRanges = tuple[tuple[tuple[str, str], ...], ...]
+
+
+class _UbuntuEntry(NamedTuple):
+    cve: str
+    level: str
+    package: str
+    ranges: _UbuntuRanges
+    versions: tuple[str, ...]
+    error: str | None = None
+
+
+def _ubuntu_ranges(ranges: Any) -> _UbuntuRanges:
+    if not isinstance(ranges, list):
+        raise SourceError("Das Ubuntu-CVE-Archiv enthält ungültige Versionsbereiche.")
+    intervals = []
+    for interval in ranges:
+        if interval.get("type") != "ECOSYSTEM":
+            continue
+        events = []
+        for event in interval.get("events", []):
+            if (not isinstance(event, dict) or len(event) != 1
+                    or event.keys().isdisjoint({"introduced", "fixed", "last_affected", "limit"})):
+                raise SourceError("Das Ubuntu-CVE-Archiv enthält eine unbekannte Versionsgrenze.")
+            kind, version = next(iter(event.items()))
+            message = "Das Ubuntu-CVE-Archiv enthält eine ungültige Versionsgrenze."
+            if not isinstance(version, str) or not _VERSION.fullmatch(version):
+                raise SourceError(message)
+            try:
+                _, upstream = _epoch(version)
+            except ValueError as exc:
+                raise SourceError(message) from exc
+            if not upstream:
+                raise SourceError(message)
+            events.append((kind, version))
+        intervals.append(tuple(events))
+    return tuple(intervals)
+
+
+def _valid_ubuntu_version(version: Any) -> bool:
+    if not isinstance(version, str):
+        return False
+    try:
+        _, upstream = _epoch(version)
+    except ValueError:
+        return False
+    base, dash, revision = upstream.rpartition("-")
+    if not dash:
+        return bool(_DEB_UPSTREAM.fullmatch(upstream))
+    return bool(_DEB_UPSTREAM.fullmatch(base) and _DEB_REVISION.fullmatch(revision))
+
+
+def _ubuntu_entry(cve: str, level: str, package: str, affected: dict[str, Any]) -> _UbuntuEntry:
+    try:
+        ranges = _ubuntu_ranges(affected.get("ranges", []))
+        versions = affected.get("versions", [])
+        if not isinstance(versions, list) or not all(_valid_ubuntu_version(version) for version in versions):
+            raise SourceError("Das Ubuntu-CVE-Archiv enthält eine ungültige Versionsliste.")
+    except SourceError as exc:
+        return _UbuntuEntry(cve, level, package, (), (), str(exc))
+    except (AttributeError, TypeError):
+        return _UbuntuEntry(cve, level, package, (), (), "Das Ubuntu-CVE-Archiv enthält ungültige Versionsbereiche.")
+    return _UbuntuEntry(cve, level, package, ranges, tuple(versions))
+
+
+def _ubuntu_record_entries(record: Any, ecosystems: set[str]) -> Iterator[_UbuntuEntry]:
+    if not isinstance(record, dict):
+        raise TypeError
+    identifier = record.get("id", "")
+    if not identifier.startswith("UBUNTU-CVE-") or record.get("withdrawn"):
+        return
+    cve = identifier.removeprefix("UBUNTU-")
+    if not _CVE.fullmatch(cve):
+        return
+    score = next((item.get("score") for item in record.get("severity", []) if item.get("type") == "Ubuntu"), None)
+    level = severity(score) if isinstance(score, str) else "unknown"
+    for affected in record.get("affected", []):
+        package = affected.get("package", {})
+        if package.get("ecosystem") in ecosystems:
+            name = package.get("name")
+            if not isinstance(name, str):
+                raise TypeError
+            yield _ubuntu_entry(cve, level, name, affected)
+
+
+def _ubuntu_entry_size(value: Any) -> int:
+    size = sys.getsizeof(value)
+    if isinstance(value, tuple):
+        size += sum(_ubuntu_entry_size(item) for item in value)
+    return size
+
+
+def _ubuntu_index(
+    body: bytes | Path, release: str,
+) -> tuple[tuple[_UbuntuEntry, ...], os.stat_result | None]:
     global _UBUNTU_INDEX
 
-    key = hashlib.sha256(body).hexdigest(), release
-    with _UBUNTU_INDEX_LOCK:
+    with _UBUNTU_INDEX_LOCK, _ubuntu_archive(body) as (source, file_stat):
+        digest = hashlib.sha256()
+        size = 0
+        while chunk := source.read(1024 * 1024):
+            size += len(chunk)
+            if size > MAX_UBUNTU_DOWNLOAD:
+                raise SourceError(
+                    "Der Download des Ubuntu-CVE-Archivs überschreitet 256 MiB. "
+                    "Bitte Deck aktualisieren und erneut prüfen."
+                )
+            digest.update(chunk)
+        key = digest.hexdigest(), release
         if _UBUNTU_INDEX is not None and _UBUNTU_INDEX[0] == key:
-            return _UBUNTU_INDEX[1]
-        # Den bisherigen Index vor dem Aufbau des nächsten freigeben.
+            return _UBUNTU_INDEX[1], file_stat
         _UBUNTU_INDEX = None
+        source.seek(0)
         ecosystems = {f"Ubuntu:{release}", f"Ubuntu:{release}:LTS"}
         records = []
-        total = 0
+        index_size = sys.getsizeof(())
+        record_slot_size = sys.getsizeof((None,)) - index_size
         try:
-            with tarfile.open(fileobj=io.BytesIO(body), mode="r|xz") as archive:
+            reader = _UbuntuReader(source, time.monotonic() + UBUNTU_PARSE_SECONDS)
+            with tarfile.open(fileobj=reader, mode="r|", tarinfo=_UbuntuTarInfo) as archive:
                 for member in archive:
-                    total += member.size
-                    if total > 4 * 1024 * 1024 * 1024 or member.size > 16 * 1024 * 1024:
-                        raise SourceError("Das Ubuntu-CVE-Archiv überschreitet die unterstützte Größe.")
+                    archive.members.clear()
                     if not member.isfile() or not member.name.endswith(".json"):
                         continue
+                    if member.size > MAX_UBUNTU_MEMBER:
+                        raise SourceError(
+                            "Eine Datei im Ubuntu-CVE-Archiv überschreitet 64 MiB. "
+                            "Bitte Deck aktualisieren und erneut prüfen."
+                        )
                     stream = archive.extractfile(member)
                     if stream is None:
-                        raise SourceError("Das Ubuntu-CVE-Archiv ist unvollständig.")
-                    record = json.load(stream)
-                    if not isinstance(record, dict):
-                        raise SourceError("Das Ubuntu-CVE-Archiv hat ein unbekanntes Format.")
-                    identifier = record.get("id", "")
-                    if not identifier.startswith("UBUNTU-CVE-") or record.get("withdrawn"):
-                        continue
-                    cve = identifier.removeprefix("UBUNTU-")
-                    if not _CVE.fullmatch(cve):
-                        continue
-                    level = next((item.get("score") for item in record.get("severity", [])
-                                  if item.get("type") == "Ubuntu"), None)
-                    records.extend((cve, level, affected) for affected in record.get("affected", [])
-                                   if affected.get("package", {}).get("ecosystem", "") in ecosystems)
-        except (tarfile.TarError, EOFError, ValueError) as exc:
+                        raise EOFError
+                    for entry in _ubuntu_record_entries(_read_ubuntu_json(stream, member.size, reader), ecosystems):
+                        if index_size > MAX_UBUNTU_INDEX:
+                            break
+                        index_size += _ubuntu_entry_size(entry) + record_slot_size
+                        if index_size > MAX_UBUNTU_INDEX:
+                            records.clear()
+                            break
+                        records.append(entry)
+                if archive.fileobj.tell() != archive.offset + 512 or archive.fileobj.read(512) != b"\0" * 512:
+                    raise EOFError
+                while chunk := archive.fileobj.read(64 * 1024):
+                    if chunk.strip(b"\0"):
+                        raise ValueError
+                padding = len(reader.decoder.unused_data)
+                if reader.decoder.unused_data.strip(b"\0"):
+                    raise ValueError
+                while chunk := source.read(64 * 1024):
+                    if chunk.strip(b"\0"):
+                        raise ValueError
+                    reader.check_deadline()
+                    padding += len(chunk)
+                if padding % 4:
+                    raise ValueError
+        except lzma.LZMAError as exc:
+            if "Memory usage limit" in str(exc):
+                raise SourceError(
+                    "Die Komprimierung des Ubuntu-CVE-Archivs benötigt zu viel Arbeitsspeicher. "
+                    "Bitte Deck aktualisieren und erneut prüfen."
+                ) from exc
+            raise SourceError(
+                "Das Ubuntu-CVE-Archiv ist beschädigt oder unvollständig. Bitte später erneut prüfen."
+            ) from exc
+        except (tarfile.TarError, EOFError, OSError, ValueError, TypeError, AttributeError, RecursionError) as exc:
             if isinstance(exc, SourceError):
                 raise
-            raise SourceError("Das Ubuntu-CVE-Archiv ist beschädigt oder unvollständig.") from exc
+            raise SourceError(
+                "Das Ubuntu-CVE-Archiv ist beschädigt oder unvollständig. Bitte später erneut prüfen."
+            ) from exc
+        if index_size > MAX_UBUNTU_INDEX:
+            raise _UbuntuIndexLimitError(
+                "Die Ubuntu-CVE-Daten für diese Version überschreiten die Speichergrenze. "
+                "Bitte Deck aktualisieren und erneut prüfen."
+            )
         _UBUNTU_INDEX = key, tuple(records)
-        return _UBUNTU_INDEX[1]
+        return _UBUNTU_INDEX[1], file_stat
 
 
-def match_ubuntu_osv(inventory: Inventory, body: bytes) -> list[dict[str, Any]]:
+def match_ubuntu_osv(inventory: Inventory, body: bytes | Path) -> list[dict[str, Any]]:
     """Gleicht Pakete mit dem für die Ubuntu-Version eingelesenen OSV-Archiv ab."""
     packages: dict[str, list[Package]] = {}
     for package in inventory.packages:
         packages.setdefault(package.source, []).append(package)
     findings = []
-    covered = False
-    for cve, level, affected in _ubuntu_index(body, inventory.release):
-        package_info = affected.get("package", {})
-        covered = True
-        for package in packages.get(package_info.get("name"), []):
-            affected_version, fixed = _osv_affected(package.source_version, affected)
+    records, file_stat = _ubuntu_index(body, inventory.release)
+    for entry in records:
+        installed = packages.get(entry.package)
+        if not installed:
+            continue
+        if entry.error is not None:
+            if file_stat is None:
+                raise SourceError(entry.error)
+            raise _UbuntuArchiveError(entry.error, file_stat)
+        for package in installed:
+            affected_version, fixed = _osv_affected(package.source_version, entry.ranges, entry.versions)
             if affected_version:
-                findings.append(finding(package, cve, level, fixed))
-    if not covered:
+                findings.append(finding(package, entry.cve, entry.level, fixed))
+    if not records:
         raise Unsupported("Für diese Ubuntu-Version enthält das CVE-Archiv keine Daten.")
     return findings
 
 
-def _osv_affected(version: str, affected: dict[str, Any]) -> tuple[bool, str | None]:
-    for interval in affected.get("ranges", []):
-        if interval.get("type") != "ECOSYSTEM":
-            continue
+def _osv_affected(version: str, ranges: _UbuntuRanges, versions: tuple[str, ...]) -> tuple[bool, str | None]:
+    for events in ranges:
         inside = False
-        for event in interval.get("events", []):
-            if "introduced" in event:
-                lower = event["introduced"]
-                inside = lower == "0" or deb_compare(version, lower) >= 0
-            elif "fixed" in event:
-                if inside and deb_compare(version, event["fixed"]) < 0:
-                    return True, event["fixed"]
+        for kind, boundary in events:
+            if kind == "introduced":
+                inside = boundary == "0" or deb_compare(version, boundary) >= 0
+            elif kind == "fixed":
+                if inside and deb_compare(version, boundary) < 0:
+                    return True, boundary
                 inside = False
-            elif "last_affected" in event:
-                if inside and deb_compare(version, event["last_affected"]) <= 0:
+            elif kind == "last_affected":
+                if inside and deb_compare(version, boundary) <= 0:
                     return True, None
                 inside = False
-            elif "limit" in event:
-                if inside and deb_compare(version, event["limit"]) < 0:
+            elif kind == "limit":
+                if inside and deb_compare(version, boundary) < 0:
                     return True, None
                 inside = False
-            else:
-                raise SourceError("Das Ubuntu-CVE-Archiv enthält eine unbekannte Versionsgrenze.")
         if inside:
             return True, None
-    return version in affected.get("versions", []), None
+    return version in versions, None
 
 
 def _local_name(element: Any) -> str:
@@ -672,6 +1073,29 @@ async def rpm_findings(ctx: Any, inventory: Inventory) -> list[dict[str, Any]]:
     raise Unsupported("Für diese RHEL-Version ist keine aktuelle CVE-Datenquelle eingerichtet.")
 
 
+async def _ubuntu_findings(ctx: Any, inventory: Inventory) -> list[dict[str, Any]]:
+    for attempt in range(2):
+        path = await ubuntu_source(ctx)
+        try:
+            return await asyncio.to_thread(match_ubuntu_osv, inventory, path)
+        except FileNotFoundError as exc:
+            if attempt:
+                raise SourceError(
+                    "Das zwischengespeicherte Ubuntu-CVE-Archiv ist nicht mehr verfügbar. Bitte erneut prüfen."
+                ) from exc
+        except _UbuntuArchiveError as exc:
+            async with _LOCKS[str(path)]:
+                try:
+                    current = path.stat()
+                    if (os.path.samestat(current, exc.file_stat)
+                            and current.st_mtime_ns == exc.file_stat.st_mtime_ns
+                            and current.st_size == exc.file_stat.st_size):
+                        path.unlink()
+                except OSError:
+                    pass
+            raise
+
+
 async def check_host(ctx: Any, host_id: str) -> dict[str, Any]:
     """Liest den Server und lädt Distributionsdaten ausschließlich über das Deck."""
     result: dict[str, Any] = {"status": "error", "checked_at": time.time(), "findings": [],
@@ -690,8 +1114,7 @@ async def check_host(ctx: Any, host_id: str) -> dict[str, Any]:
             data = await source_json(ctx, DEBIAN_URL)
             rows = await asyncio.to_thread(match_debian, inventory, data, unrated)
         elif inventory.distro == "ubuntu":
-            body = await source_bytes(ctx, UBUNTU_OSV_URL)
-            rows = await asyncio.to_thread(match_ubuntu_osv, inventory, body)
+            rows = await _ubuntu_findings(ctx, inventory)
         else:
             rows = await rpm_findings(ctx, inventory)
         unique: dict[tuple[str, str, str], dict[str, Any]] = {}

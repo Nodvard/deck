@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import json
 import logging
 import re
 import time
@@ -28,7 +26,7 @@ from nodvard_sdk.actions import REQUEST_WAIT_S, ActionStatus
 from nodvard_sdk.capabilities import ActionExecutor
 from nodvard_sdk.errors import error_message
 from nodvard_sdk.types import Event
-from sqlalchemy import update
+from sqlalchemy import or_, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -138,6 +136,7 @@ _cleanups: set[asyncio.Task[None]] = set()
 
 @dataclass
 class _Execution:
+    action_id: str
     host_id: str | None
     action_type: str
     risk: Risk
@@ -145,6 +144,11 @@ class _Execution:
 
 
 _execution: ContextVar[_Execution | None] = ContextVar("nodvard_action_execution", default=None)
+
+
+def current_execution_id() -> str | None:
+    execution = _execution.get()
+    return execution.action_id if execution is not None and execution.active else None
 
 
 def guest_ops_problem(host_id: str, *, rollback: bool = False) -> str | None:
@@ -320,9 +324,13 @@ async def shutdown_running(timeout: float = 5.0) -> None:
     _running.clear()
 
 
-async def _execute(executor: ActionExecutor, request: ActionRequest, people: list[tuple[str, str]]) -> ActionResult:
+async def _execute(
+    executor: ActionExecutor, request: ActionRequest, people: list[tuple[str, str]], action_id: str,
+) -> ActionResult:
     with known_actors.known_while(people):
-        execution = _Execution(host_id=request.host_ref, action_type=request.action_type, risk=request.risk)
+        execution = _Execution(
+            action_id=action_id, host_id=request.host_ref, action_type=request.action_type, risk=request.risk,
+        )
         token = _execution.set(execution)
         access_token = _ssh_access.set(None)
         try:
@@ -370,7 +378,9 @@ async def _run_action(action_id: str) -> None:
             outcome = ActionStatus.FAILED, {"success": False, "error": error}, error
         else:
             deadline = asyncio.timeout(EXECUTE_TIMEOUT_S)
-            task = asyncio.create_task(_execute(executor, request, people), name=f"nodvard-deck-executor-{action_id}")
+            task = asyncio.create_task(
+                _execute(executor, request, people, action_id), name=f"nodvard-deck-executor-{action_id}",
+            )
             try:
                 async with deadline:
                     try:
@@ -388,7 +398,9 @@ async def _run_action(action_id: str) -> None:
                 reason = describe_error(exc)
                 logger.warning("gate_execute_raised action_id=%s action_type=%s reason=%s", action_id, request.action_type, reason)
                 if deadline.expired():
-                    outcome = ActionStatus.FAILED, {"success": False, "error": EXECUTE_TIMEOUT_ERROR}, EXECUTE_TIMEOUT_ERROR
+                    outcome = ActionStatus.FAILED, {
+                        "success": False, "error": EXECUTE_TIMEOUT_ERROR, "detail": {"outcome_pending": True},
+                    }, EXECUTE_TIMEOUT_ERROR
                 else:
                     outcome = ActionStatus.FAILED, {"success": False, "error": reason}, _audit_error_for(exc)
         await _record_outcome(action_id, outcome[0], outcome[1], gate_error=outcome[2])
@@ -407,9 +419,10 @@ async def _run_action(action_id: str) -> None:
     except Exception as exc:
         reason = describe_error(exc)
         logger.warning("gate_background_failed action_id=%s reason=%s", action_id, reason)
-        await _record_outcome_safely(
-            action_id, {"success": False, "error": reason}, gate_error=_audit_error_for(exc)
-        )
+        result: dict[str, Any] = {"success": False, "error": reason}
+        if outcome is not None:
+            result["detail"] = {"outcome_pending": True}
+        await _record_outcome_safely(action_id, result, gate_error=_audit_error_for(exc))
 
 
 async def _record_outcome_safely(
@@ -722,20 +735,29 @@ async def propose(
 
 
 async def _atomic_transition(
-    session: AsyncSession, action_id: str, *, from_status: str, to_status: str, **extra_values: Any
+    session: AsyncSession, action_id: str, *, from_status: str, to_status: str,
+    from_interrupted: bool = False, **extra_values: Any,
 ) -> tuple[Action | None, bool]:
     action = await session.get(Action, action_id)
     if action is None:
         return None, False
-    # Guardierter `UPDATE ... WHERE id=? AND status=?`: Der Status schützt bei Doppelklick oder Retry vor doppelter
-    # Ausführung.
-    result = await session.execute(
-        update(Action)
-        .where(Action.id == action_id, Action.status == from_status)
-        .values(status=to_status, **extra_values)
-    )
+    # Status und vorläufiges Ergebnis schützen vor konkurrierenden Abschlüssen.
+    statement = update(Action).where(Action.id == action_id, Action.status == from_status)
+    if from_interrupted:
+        statement = statement.where(
+            Action.result["exit_code"].as_integer().is_(None),
+            or_(
+                Action.result["error"].as_string().in_((CANCELLED_ERROR, INTERRUPTED_ERROR, EXECUTE_TIMEOUT_ERROR)),
+                Action.result["detail"]["outcome_pending"].as_boolean().is_(True),
+            ),
+        )
+    result = await session.execute(statement.values(status=to_status, **extra_values))
     await session.refresh(action)
     return action, result.rowcount == 1
+
+
+def proposal_expired(action: Action, now: datetime) -> bool:
+    return action.status == ActionStatus.PROPOSED.value and action.expires_at is not None and action.expires_at < now
 
 
 async def approve(
@@ -748,7 +770,7 @@ async def approve(
     if action is None:
         return None, False
 
-    if action.status == ActionStatus.PROPOSED.value and action.expires_at is not None and action.expires_at < now:
+    if proposal_expired(action, now):
         action, expired = await _atomic_transition(
             session, action_id, from_status=ActionStatus.PROPOSED.value, to_status=ActionStatus.EXPIRED.value
         )
@@ -841,6 +863,29 @@ async def fail_interrupted_on_boot(session: AsyncSession) -> int:
             correlation_id=row.correlation_id,
         )
     return failed
+
+
+async def finish_interrupted(session: AsyncSession, action_id: str, result: ActionResult) -> bool:
+    """Ersetzt den unbekannten Ausgang einer unterbrochenen oder vorläufig fehlgeschlagenen Aktion."""
+    from ..services import audit as audit_service
+
+    if result.detail.get("outcome_pending") is True:
+        return False
+    status = ActionStatus.SUCCEEDED if result.success else ActionStatus.FAILED
+    values = result.model_dump(mode="json")
+    action, moved = await _atomic_transition(
+        session, action_id, from_status=ActionStatus.FAILED.value, to_status=status.value,
+        from_interrupted=True, result=values, finished_at=utcnow(),
+    )
+    if not moved or action is None:
+        return False
+    await audit_service.log(
+        session, actor_type="system", actor_id="gate", action="action.executed",
+        outcome="success" if result.success else "failure", target_type="action", target_id=action.id,
+        reason=action.reason, detail={"action_type": action.action_type, "result": audit_result(values)},
+        correlation_id=action.correlation_id,
+    )
+    return True
 
 
 async def _audit_expired(session: AsyncSession, action: Action) -> None:

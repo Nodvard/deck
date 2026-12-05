@@ -110,10 +110,10 @@ container as described in the respective instructions.
 
 ## Short version for web interfaces
 
-`compose.standalone.yml` reads the port from a variable (`${NODVARD_DECK_PORT:-${LATTICE_PORT:-8080}}`,
-the inner part is an [old name](FIRST-SETUP.md#m-old-names-on-older-installations)). Not every interface
-understands this nested form. In your own configuration files, always use the current name
-`NODVARD_DECK_PORT`. The deployment script `deploy_pi.sh` automatically renames old `LATTICE_*` entries in
+`compose.standalone.yml` reads the port from a nested variable (`${NODVARD_DECK_PORT:-${LATTICE_PORT:-8080}}`,
+the inner part is an [old name](FIRST-SETUP.md#m-old-names-on-older-installations) that still works as a fallback
+for now). Not every interface understands this nested form. In your own configuration files, always use the
+current name `NODVARD_DECK_PORT`. The deployment script `deploy_pi.sh` automatically renames old `LATTICE_*` entries in
 `deploy/.env`; when deploying manually, replace old names yourself. For the NAS ways there is this
 version without variables; change the port directly in the line under `ports:`:
 

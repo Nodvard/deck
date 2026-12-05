@@ -125,6 +125,14 @@
       "description": "Prüft das ganze System und kann Stunden dauern – am besten nachts.",
       "x-widget": "schedule"
     },
+    "deep_scan_timeout_hours": {
+      "type": "integer",
+      "default": 4,
+      "minimum": 1,
+      "maximum": 168,
+      "title": "Zeitlimit für den Tiefenscan (Stunden)",
+      "description": "Nach dieser Zeit beendet Deck das Warten auf den Tiefenscan. Der Abbruch auf dem Server setzt ein funktionsfähiges GNU timeout voraus. Fehlt es oder funktioniert es nicht, kann der Scan dort weiterlaufen. Für große Datenbestände kannst du das Limit von 4 auf bis zu 168 Stunden erhöhen. Während des Tiefenscans pausiert der Wächter im Minuten-Takt."
+    },
     "deep_scan_paths": {
       "type": "array",
       "items": {
@@ -347,7 +355,7 @@
         "type": "string"
       },
       "title": "Ausgenommene Ordner",
-      "description": "Die Liste gilt für künftige Scans, z. B. für große Medienarchive. Volle Pfade wie /srv/medien; ein Ordner gilt samt Inhalt, Platzhalter wie * gibt es nicht. Bereits offene Funde bleiben beim Speichern offen; sie schließt du am Fund mit „Ordner ausnehmen“. Neue Ausnahmen übernimmt der Echtzeit-Wächter erst, nachdem du ihn aus- und wieder eingeschaltet hast.",
+      "description": "Gib volle Pfade wie /srv/medien ohne Platzhalter ein. Ein Ordner gilt samt Inhalt. Beim Speichern werden offene Funde in diesen Ordnern auf allen Servern geschlossen. Entfernst du eine Ausnahme, werden diese Funde wieder geöffnet, sofern sie unter keine andere Ausnahme fallen. Neue Ausnahmen übernimmt der Echtzeit-Wächter erst, nachdem du ihn aus- und wieder eingeschaltet hast.",
       "x-advanced": true
     },
     "max_filesize_mb": {

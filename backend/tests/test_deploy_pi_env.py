@@ -1,6 +1,4 @@
-"""scripts/deploy_pi.sh, echt per Bash mit Attrappen für `ssh`, `docker` und `curl`: DNS-Werte landen unter dem
-neuen Namen (`NODVARD_DECK_DNS_*`) in `deploy/.env`, auch wenn sie unter dem alten kommen, und der Bau bekommt seine
-Argumente."""
+"""scripts/deploy_pi.sh, echt per Bash mit Attrappen für `ssh`, `docker` und `curl`: DNS-Werte und Bau-Argumente."""
 
 from __future__ import annotations
 
@@ -109,11 +107,15 @@ def _pairs(text: str) -> dict[str, str]:
     return dict(line.split("=", 1) for line in text.splitlines() if line)
 
 
-def test_old_names_are_written_under_the_new_name(deploy):
-    result, written = deploy({"LATTICE_DNS_1": "192.0.2.10", "LATTICE_DNS_2": "192.0.2.11"})
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "DEPLOY-OK" in result.stdout
-    assert _pairs(written) == {"NODVARD_DECK_DNS_1": "192.0.2.10", "NODVARD_DECK_DNS_2": "192.0.2.11"}
+@pytest.mark.parametrize("name", ["LATTICE_DNS_1", "LATTICE_DNS_2"])
+def test_old_name_alone_stops_before_anything_is_sent(deploy, name):
+    result, written = deploy({name: "192.0.2.10"})
+    assert result.returncode == 1, result.stdout + result.stderr
+    new = name.replace("LATTICE_", "NODVARD_DECK_")
+    assert f"{name} gilt nicht mehr" in result.stderr and new in result.stderr
+    assert written is None
+    assert not (deploy.state / "ssh_commands").exists()
+    assert not (deploy.state / "docker_calls").exists()
 
 
 def test_new_names_are_written_as_they_are(deploy):
@@ -122,23 +124,31 @@ def test_new_names_are_written_as_they_are(deploy):
     assert _pairs(written) == {"NODVARD_DECK_DNS_1": "198.51.100.10", "NODVARD_DECK_DNS_2": "198.51.100.11"}
 
 
-def test_new_name_wins_when_both_are_set(deploy):
+def test_old_name_is_ignored_when_the_new_one_is_set(deploy):
     result, written = deploy({"LATTICE_DNS_1": "192.0.2.10", "NODVARD_DECK_DNS_1": "198.51.100.10"})
     assert result.returncode == 0, result.stdout + result.stderr
     # Nicht gesetzter zweiter Resolver: keine Vorgabe, leer.
     assert _pairs(written) == {"NODVARD_DECK_DNS_1": "198.51.100.10", "NODVARD_DECK_DNS_2": ""}
 
 
-def test_old_name_in_env_deploy_file(deploy):
+def test_old_name_in_env_deploy_file_stops(deploy):
     result, written = deploy({}, env_deploy="LATTICE_DNS_1=192.0.2.20\n")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "LATTICE_DNS_1 gilt nicht mehr" in result.stderr and "deploy/.env.deploy" in result.stderr
+    assert written is None
+    assert not (deploy.state / "ssh_commands").exists()
+
+
+def test_empty_old_name_does_not_stop(deploy):
+    result, written = deploy({"LATTICE_DNS_1": ""})
     assert result.returncode == 0, result.stdout + result.stderr
-    assert _pairs(written) == {"NODVARD_DECK_DNS_1": "192.0.2.20", "NODVARD_DECK_DNS_2": ""}
+    assert written is None
 
 
 def test_new_name_in_env_deploy_file_and_environment_wins(deploy):
     result, written = deploy(
         {"NODVARD_DECK_DNS_1": "198.51.100.30"},
-        env_deploy="NODVARD_DECK_DNS_1=198.51.100.99\nLATTICE_DNS_2=192.0.2.21\n",
+        env_deploy="NODVARD_DECK_DNS_1=198.51.100.99\nNODVARD_DECK_DNS_2=192.0.2.21\n",
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert _pairs(written) == {"NODVARD_DECK_DNS_1": "198.51.100.30", "NODVARD_DECK_DNS_2": "192.0.2.21"}

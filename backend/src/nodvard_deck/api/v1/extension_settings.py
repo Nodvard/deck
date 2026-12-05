@@ -6,7 +6,7 @@ from __future__ import annotations
 import math
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 from nodvard_sdk import sha256_fingerprint
 from pydantic import BaseModel, Field
@@ -50,6 +50,8 @@ class SecretSlot(BaseModel):
     is_set: bool
     optional: bool = False
     """`x-secrets[].optional`: die Erweiterung arbeitet auch ohne dieses Geheimnis."""
+    target_revision: str | None = None
+    """Prüfwert für das gespeicherte Ziel eines gebundenen Geheimnisses."""
 
 
 class ExtensionSettingsOut(BaseModel):
@@ -77,6 +79,7 @@ class FingerprintIn(SecretConfirm):
 class SecretIn(SecretConfirm):
     label: str
     value: str = Field(min_length=1, max_length=4096)
+    target_revision: str | None = Field(default=None, min_length=64, max_length=64)
 
 
 class TestIn(RequestModel):
@@ -231,17 +234,20 @@ async def _settings_out(
     session, ext_id: str, values: dict[str, Any], secrets_cleared: list[str] | None = None, *, settings=None  # noqa: ANN001
 ) -> ExtensionSettingsOut:
     schema = schema_for(ext_id)
-    schema = _display_schema(schema, settings)
     slots = []
     for spec in _secret_slots_spec(schema, values):
         stored = set((await session.execute(select(Secret.label).where(Secret.label.in_(spec["labels"])))).scalars())
         # Ersetzen und Entfernen nehmen dieses Label; es muss das sein, unter dem das Modul das Geheimnis liest.
         label = next((candidate for candidate in spec["labels"] if candidate in stored), spec["labels"][0])
+        shown = _display_schema(spec, settings)
         slots.append(SecretSlot(
-            label=label, title=spec.get("title") or spec["label"], description=spec.get("description"),
+            label=label, title=shown.get("title") or shown["label"], description=shown.get("description"),
             item=spec.get("item"), is_set=bool(stored), optional=bool(spec.get("optional")),
+            target_revision=extension_setup.secret_target_revision(schema, values, spec),
         ))
-    return ExtensionSettingsOut(schema=schema, values=values, secrets=slots, secrets_cleared=secrets_cleared or [])
+    return ExtensionSettingsOut(
+        schema=_display_schema(schema, settings), values=values, secrets=slots, secrets_cleared=secrets_cleared or [],
+    )
 
 
 @router.get(
@@ -300,19 +306,30 @@ async def put_extension_settings(
             row = (await session.execute(select(Secret).where(Secret.label == label))).scalar_one_or_none()
             if row is not None:
                 stored_rows.append(row)
-        exposed = []
-        for label in extension_setup.secrets_exposed_by_tls(schema, stored, merged):
-            if label not in to_clear and (
-                await session.execute(select(Secret.id).where(Secret.label == label))
-            ).first() is not None:
-                exposed.append(label)
-        if exposed and not stored_rows:
-            # Die Zugangsdaten gingen künftig auch an einen Server, dessen Zertifikat bisher abgelehnt wurde.
+        tls_labels = extension_setup.secrets_exposed_by_tls(schema, stored, merged)
+        http_labels = extension_setup.secrets_exposed_over_http(schema, stored, merged)
+        exposed_labels = set(tls_labels + http_labels).difference(to_clear)
+        stored_exposed = set()
+        if exposed_labels:
+            stored_exposed = set(
+                (await session.execute(select(Secret.label).where(Secret.label.in_(exposed_labels)))).scalars()
+            )
+        exposed = [label for label in tls_labels if label in stored_exposed]
+        exposed_http = [label for label in http_labels if label in stored_exposed]
+        if (exposed or exposed_http) and not stored_rows:
+            if exposed_http:
+                detail = (
+                    "Mit dieser Änderung sendet Nodvard Deck die hinterlegten Zugangsdaten bei der Anmeldung "
+                    "unverschlüsselt über HTTP. Bitte zur Bestätigung das aktuelle Passwort eingeben."
+                )
+            else:
+                detail = (
+                    "Mit dieser Änderung prüft Nodvard Deck das Zertifikat schwächer, und die hinterlegten Zugangsdaten "
+                    "gehen dann auch an einen Server, der bisher abgelehnt wurde. Bitte zur Bestätigung das aktuelle "
+                    "Passwort eingeben."
+                )
             refused = await confirm_stored_secret_change(
-                request, session, settings, user, payload.current_password, payload.totp_code, "tresor_ersetzen",
-                "Mit dieser Änderung prüft Nodvard Deck das Zertifikat schwächer, und die hinterlegten Zugangsdaten "
-                "gehen dann auch an einen Server, der bisher abgelehnt wurde. Bitte zur Bestätigung das aktuelle "
-                "Passwort eingeben.",
+                request, session, settings, user, payload.current_password, payload.totp_code, "tresor_ersetzen", detail,
             )
             if refused is not None:
                 return refused
@@ -347,6 +364,7 @@ async def put_extension_settings(
         detail={
             "changed": changed, **({"secrets_cleared": cleared} if cleared else {}),
             **({"tls_weakened": exposed} if exposed else {}),
+            **({"http_login_enabled": exposed_http} if exposed_http else {}),
         },
     )
     await extensions_service.notify_secret_changed(session, cleared)
@@ -425,6 +443,20 @@ async def pin_extension_fingerprint(
     return await _settings_out(session, ext_id, merged, settings=settings)
 
 
+def _checked_secret_slot(
+    schema: dict[str, Any] | None, values: dict[str, Any], label: str, target_revision: str | None,
+) -> dict[str, Any]:
+    slot = extension_setup.secret_slot_for(schema, values, label)
+    if slot is None:
+        raise HTTPException(status_code=422, detail="Dieses Geheimnis gehört nicht zu dieser Erweiterung.")
+    if target_revision is not None and target_revision != extension_setup.secret_target_revision(schema, values, slot):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Das Ziel für diese Zugangsdaten wurde geändert. Bitte die Seite neu laden.",
+        )
+    return slot
+
+
 @router.put(
     "/{ext_id}/secrets",
     status_code=status.HTTP_204_NO_CONTENT,
@@ -438,46 +470,46 @@ async def put_extension_secret(
     gegebenenfalls Code (403 `confirm_required`, sonst wie `PUT /secrets/{id}/value`)."""
     ext_id, record = await _record(session, ext_id, change=True)
     schema = schema_for(ext_id)
-    values = dict(record.settings or {})
-    slot = extension_setup.secret_slot_for(schema, values, payload.label)
-    if slot is None:
-        raise HTTPException(status_code=422, detail="Dieses Geheimnis gehört nicht zu dieser Erweiterung.")
-    if extension_setup.secret_name_twice(values, slot):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                f"Der Name „{slot['item']}“ kommt mehrfach vor. Erst einen der Einträge umbenennen und die "
-                "Einstellungen speichern, danach die Zugangsdaten hinterlegen."
-            ),
-        )
-    if extension_setup.secret_target_missing(schema, values, slot):
-        # Ohne gespeichertes Ziel gehört das Geheimnis zu keinem Server; es bekäme sonst die
-        # Adresse, die später als Erstes eingetragen wird (auch die eines fremden Servers).
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Erst die Adresse eintragen und die Einstellungen speichern, danach die Zugangsdaten hinterlegen.",
-        )
+    async with extension_settings.lock_for(record.id):
+        await session.refresh(record, ["settings"])
+        values = dict(record.settings or {})
+        slot = _checked_secret_slot(schema, values, payload.label, payload.target_revision)
+        if extension_setup.secret_name_twice(values, slot):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Der Name „{slot['item']}“ kommt mehrfach vor. Erst einen der Einträge umbenennen und die "
+                    "Einstellungen speichern, danach die Zugangsdaten hinterlegen."
+                ),
+            )
+        if extension_setup.secret_target_missing(schema, values, slot):
+            # Zugangsdaten erst speichern, wenn ihr Ziel feststeht.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Erst die Adresse eintragen und die Einstellungen speichern, danach die Zugangsdaten hinterlegen.",
+            )
 
-    keyring = vault.load_keyring(settings)
-    existing = (await session.execute(select(Secret).where(Secret.label == payload.label))).scalar_one_or_none()
-    if existing is not None:
-        refused = await confirm_stored_secret_change(
-            request, session, settings, user, payload.current_password, payload.totp_code, "tresor_ersetzen",
-            "Hier sind schon Zugangsdaten hinterlegt. Zum Ersetzen bitte das aktuelle Passwort eingeben.",
+        keyring = vault.load_keyring(settings)
+        existing = (await session.execute(select(Secret).where(Secret.label == payload.label))).scalar_one_or_none()
+        if existing is not None:
+            refused = await confirm_stored_secret_change(
+                request, session, settings, user, payload.current_password, payload.totp_code, "tresor_ersetzen",
+                "Hier sind schon Zugangsdaten hinterlegt. Zum Ersetzen bitte das aktuelle Passwort eingeben.",
+            )
+            if refused is not None:
+                return refused
+            await vault.replace_secret_value(session, keyring, existing.id, payload.value)
+        else:
+            await vault.create_secret(
+                session, keyring, label=payload.label, kind="generic", plaintext=payload.value,
+                owner_ext_id=ext_id, created_by_user_id=user.id,
+            )
+        await extension_setup.clear_last_test(session, ext_id)
+        await audit_service.log(
+            session, actor_type="user", actor_id=user.id, action="extension.secret_set", outcome="success",
+            target_type="extension", target_id=ext_id, detail={"label": payload.label, "replaced": existing is not None},
         )
-        if refused is not None:
-            return refused
-        await vault.replace_secret_value(session, keyring, existing.id, payload.value)
-    else:
-        await vault.create_secret(
-            session, keyring, label=payload.label, kind="generic", plaintext=payload.value,
-            owner_ext_id=ext_id, created_by_user_id=user.id,
-        )
-    await extension_setup.clear_last_test(session, ext_id)
-    await audit_service.log(
-        session, actor_type="user", actor_id=user.id, action="extension.secret_set", outcome="success",
-        target_type="extension", target_id=ext_id, detail={"label": payload.label, "replaced": existing is not None},
-    )
+        await session.commit()
     await extensions_service.notify_secret_changed(session, [payload.label])
     return None
 
@@ -496,28 +528,33 @@ async def delete_extension_secret(
     settings: SettingsDep,
     user: CurrentUser,
     payload: Annotated[SecretConfirm | None, Body()] = None,
+    target_revision: Annotated[str | None, Query(min_length=64, max_length=64)] = None,
 ) -> JSONResponse | None:
     """Entfernt ein Geheimnis der Erweiterung (nur Labels aus `x-secrets`), ein gespeichertes nur mit Passwort und
     gegebenenfalls Code im Body (403 `confirm_required`). Idempotent: ein nicht gesetztes Geheimnis ist kein Fehler."""
     ext_id, record = await _record(session, ext_id, change=True)
-    if extension_setup.secret_slot_for(schema_for(ext_id), dict(record.settings or {}), label) is None:
-        raise HTTPException(status_code=422, detail="Dieses Geheimnis gehört nicht zu dieser Erweiterung.")
-    existing = (await session.execute(select(Secret).where(Secret.label == label))).scalar_one_or_none()
-    if existing is not None:
-        confirm = payload or SecretConfirm()
-        refused = await confirm_stored_secret_change(
-            request, session, settings, user, confirm.current_password, confirm.totp_code, "tresor_loeschen",
-            "Zum Entfernen der hinterlegten Zugangsdaten bitte das aktuelle Passwort eingeben.",
+    schema = schema_for(ext_id)
+    async with extension_settings.lock_for(record.id):
+        await session.refresh(record, ["settings"])
+        values = dict(record.settings or {})
+        _checked_secret_slot(schema, values, label, target_revision)
+        existing = (await session.execute(select(Secret).where(Secret.label == label))).scalar_one_or_none()
+        if existing is not None:
+            confirm = payload or SecretConfirm()
+            refused = await confirm_stored_secret_change(
+                request, session, settings, user, confirm.current_password, confirm.totp_code, "tresor_loeschen",
+                "Zum Entfernen der hinterlegten Zugangsdaten bitte das aktuelle Passwort eingeben.",
+            )
+            if refused is not None:
+                return refused
+            await vault.delete_secret(session, existing.id)
+            await session.flush()
+        await extension_setup.clear_last_test(session, ext_id)
+        await audit_service.log(
+            session, actor_type="user", actor_id=user.id, action="extension.secret_removed", outcome="success",
+            target_type="extension", target_id=ext_id, detail={"label": label, "existed": existing is not None},
         )
-        if refused is not None:
-            return refused
-        await vault.delete_secret(session, existing.id)
-        await session.flush()
-    await extension_setup.clear_last_test(session, ext_id)
-    await audit_service.log(
-        session, actor_type="user", actor_id=user.id, action="extension.secret_removed", outcome="success",
-        target_type="extension", target_id=ext_id, detail={"label": label, "existed": existing is not None},
-    )
+        await session.commit()
     if existing is not None:
         await extensions_service.notify_secret_changed(session, [label])
     return None

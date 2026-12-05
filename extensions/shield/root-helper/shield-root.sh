@@ -8,7 +8,7 @@ IFS='
 '
 umask 022
 
-HELPER_VERSION=31
+HELPER_VERSION=39
 QDIR=/var/lib/nexus-quarantine
 JOBDIR=/var/lib/nexus-updates
 SELF=/usr/local/lib/nodvard-deck/shield-root
@@ -46,6 +46,91 @@ check_path() {
 	case $1 in
 		*[!A-Za-z0-9_./*@+-]* | *..*) die "ungueltiger Pfad" ;;
 	esac
+}
+
+guard_ports() {
+	if sockets=$(ss -H -tulnpe 2>/dev/null) || sockets=$(ss -tulnpe 2>/dev/null); then
+		:
+	elif sockets=$(ss -tulnp 2>/dev/null); then
+		printf '!proc-net:%s\n' "$(printf '\001\000' | od -An -tu2 | tr -d '[:space:]')"
+		for table in tcp tcp6 udp udp6; do
+			awk -v table="$table" 'FNR > 1 && $10 ~ /^[1-9][0-9]*$/ &&
+				((table ~ /^tcp/ && $4 == "0A") || (table ~ /^udp/ && $4 == "07")) {
+					print "proc|" table "|" $2 "|" $4 "|" $10
+				}' "/proc/net/$table" 2>/dev/null
+		done
+	else
+		return 1
+	fi
+	printf '%s\n' "$sockets" | grep -E '^(tcp|udp)[[:space:]]' || :
+}
+
+guard_containers() {
+	C=!empty
+	if command -v docker >/dev/null 2>&1; then
+		if ! ids=$(timeout -k 1 5 docker ps -q 2>/dev/null); then
+			C=!unavailable
+		elif [ -n "$ids" ]; then
+			C=$(timeout -k 1 5 docker inspect --type container --format '{{.Id}}|{{.Name}}|{{.Config.Image}}|{{.HostConfig.NetworkMode}}|{{.State.Pid}}' $ids 2>/dev/null) || C=!unavailable
+		fi
+	fi
+	printf '%s\n' "$C"
+}
+
+guard_owner_fds() {
+	awk '
+		($1 == "tcp" || $1 == "udp") && NF >= 7 {
+			rest = $0
+			for (i = 0; i < 6; i++) sub(/^[[:space:]]*[^[:space:]]+/, "", rest)
+			if (!sub(/^[[:space:]]+users:\(/, "", rest)) next
+			pairs = ""
+			while (match(rest, /^\("[^"\r]*",pid=[0-9]+,fd=[0-9]+\)/)) {
+				owner = substr(rest, 1, RLENGTH)
+				rest = substr(rest, RLENGTH + 1)
+				sub(/^[^"]*"[^"]*",pid=/, "", owner)
+				sub(/,fd=/, " ", owner)
+				sub(/\)$/, "", owner)
+				split(owner, fields, " ")
+				if (length(fields[1]) > 10 || length(fields[2]) > 10) break
+				pairs = pairs owner "\n"
+				if (rest ~ /^\)([[:space:]]|$)/) {
+					printf "%s", pairs
+					break
+				}
+				if (!sub(/^,/, "", rest)) break
+			}
+		}'
+}
+
+guard_cgroups() {
+	{
+		printf '%s\n' "$1" | guard_owner_fds
+		printf '%s\n' "$C" | cut -d'|' -f5 | grep -E '^[1-9][0-9]*$'
+	} | sort -u | awk '{fds[$1]=fds[$1] " " $2} END {for (p in fds) print p fds[p]}' | sort -n |
+	while read -r p fds; do
+		(
+			# Das Arbeitsverzeichnis bleibt an dieselbe Prozessinstanz gebunden.
+			if ! cd "/proc/$p" 2>/dev/null || ! data=$(base64 -w 0 cgroup 2>/dev/null); then
+				[ -z "$fds" ] || printf '%s|!\n' "$p"
+				exit 0
+			fi
+			printf '%s|%s\n' "$p" "$data"
+			for fd in $fds; do
+				if ! link=$(readlink "fd/$fd" 2>/dev/null); then
+					if [ -x fd ] || [ ! -e cgroup ]; then printf '%s|!\n' "$p"; fi
+					continue
+				fi
+				case $link in socket:\[*\]) ino=${link#socket:\[}; ino=${ino%\]} ;; *) printf '%s|!\n' "$p"; continue ;; esac
+				case $ino in '' | *[!0-9]*) continue ;; esac
+				printf 'fd|%s|%s|%s\n' "$p" "$fd" "$ino"
+			done
+		)
+	done
+}
+
+guard_file() {
+	printf '%s %s %s b64:%s\n' "$(sha256sum 2>/dev/null < "$1" | cut -d' ' -f1)" \
+		"$(stat -c '%a %U %Y %s' "$1" 2>/dev/null)" "$2" "$(printf '%s' "$1" | base64 -w 0)"
 }
 
 guard() {
@@ -102,12 +187,29 @@ guard() {
 	} 3>&1
 	echo @@range
 	cat /proc/sys/net/ipv4/ip_local_port_range 2>/dev/null
+	S=$(guard_ports) || S=!unavailable
+	C=$(guard_containers)
+	G=$(guard_cgroups "$S")
+	if printf '%s\n' "$G" | grep -q '^[0-9][0-9]*|!$'; then
+		if S=$(guard_ports); then
+			[ "$C" = "!unavailable" ] || C=$(guard_containers)
+			G=$(guard_cgroups "$S")
+			if printf '%s\n' "$G" | grep -q '^[0-9][0-9]*|!$'; then S=!unavailable; fi
+		else
+			S=!unavailable
+		fi
+	fi
 	echo @@ports
-	(ss -H -tulnp 2>/dev/null || ss -tulnp 2>/dev/null | tail -n +2) | grep -E '^(tcp|udp)[[:space:]]'
+	printf '%s\n' "$S"
+	echo @@containers
+	printf '%s\n' "$C"
+	echo @@cgroups64
+	echo '!socket-fds'
+	printf '%s\n' "$G"
 	echo @@files
 	for f in $files; do
 		[ -f "$f" ] || continue
-		echo "$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1) $(stat -c '%a %U %Y %s' "$f" 2>/dev/null) - $f"
+		guard_file "$f" -
 	done
 	echo @@bins
 	for f in $bins; do
@@ -126,7 +228,7 @@ guard() {
 				fi
 			fi
 		fi
-		echo "$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1) $(stat -c '%a %U %Y %s' "$f" 2>/dev/null) $v $f"
+		guard_file "$f" "$v"
 	done
 	echo @@end
 }
@@ -173,13 +275,34 @@ refresh_packages() {
 	refresh_out=
 	if command -v apt-get >/dev/null 2>&1; then
 		refresh_out=$(apt-get update -qq 2>&1) || refresh_rc=$?
-		refresh_out=$(printf '%s\n' "$refresh_out" | awk -v failed="$refresh_rc" '/^(E|Err|W):/ || (failed && !/^(Hit|Get|Ign):/)')
+		refresh_out=$(printf '%s\n' "$refresh_out" | awk -v failed="$refresh_rc" '
+			BEGIN {
+				esc["\220"] = esc["\302\220"] = "\033P"
+				esc["\233"] = "\302\233"
+				esc["\234"] = esc["\302\234"] = "\033\\"
+				esc["\235"] = esc["\302\235"] = "\033]"
+			}
+			{
+				rest = $0; clean = ""
+				while (match(rest, /[\220\233-\235]|[\302-\337][\200-\277]|[\340-\357][\200-\277][\200-\277]|[\360-\364][\200-\277][\200-\277][\200-\277]/)) {
+					seq = substr(rest, RSTART, RLENGTH)
+					clean = clean substr(rest, 1, RSTART - 1) ((seq in esc) ? esc[seq] : seq)
+					rest = substr(rest, RSTART + RLENGTH)
+				}
+				$0 = clean rest
+				gsub(/\033\][^\007\033]*(\007|\033\\)|\033P[^\033\r]*\033\\|(\033\[|\302\233)[0-?]*[ -\/]*[@-~]|\033[ -\/]*[0-~]/, "")
+			}
+			/^(E|Err|W):/ || (failed && !/^(Hit|Get|Ign):/)
+		') || return 1
 	elif command -v dnf >/dev/null 2>&1; then
 		refresh_out=$(dnf -q makecache 2>&1) || refresh_rc=$?
 	elif command -v apk >/dev/null 2>&1; then
 		refresh_out=$(apk update -q 2>&1) || refresh_rc=$?
 	fi
-	printf '%s\n' "$refresh_out" | sed -E 's#(https?://)[^/[:space:]]*@#\1#g' | tail -n 20 | cut -c 1-500
+	refresh_out=$(printf '%s\n' "$refresh_out" | sed -E 's#(https?://)[^/[:space:]]*@#\1#g') || return 1
+	refresh_out=$(printf '%s\n' "$refresh_out" | tail -n 20) || return 1
+	refresh_out=$(printf '%s\n' "$refresh_out" | cut -c 1-500) || return 1
+	printf '%s\n' "$refresh_out"
 	return "$refresh_rc"
 }
 
@@ -383,6 +506,20 @@ quarantine_state() {
 	fi
 }
 
+original_path_state() {
+	[ "$#" -eq 1 ] || die "original-path-state erwartet einen Pfad"
+	split_path "$1"
+	case $1 in */../* | */./*) die "ungueltiger Pfad" ;; esac
+	rc=0
+	message=$(LC_ALL=C stat -- "$1" 2>&1 >/dev/null) || rc=$?
+	[ "$rc" -ne 0 ] || return 0
+	[ "$rc" -eq 1 ] || return 1
+	case $message in
+		stat:*': No such file or directory') printf '%s\n' '@@path=absent' ;;
+		*) return 1 ;;
+	esac
+}
+
 delete() {
 	[ "$#" -eq 1 ] || die "delete erwartet einen Namen"
 	check_qname "$1"
@@ -561,9 +698,20 @@ freshclam_once_cleanup() {
 				return 1
 			fi
 		fi
-		systemctl disable --now clamav-freshclam-once.timer clamav-freshclam-once.service >/dev/null 2>&1 || return 1
-		systemctl reset-failed clamav-freshclam clamav-freshclam-once.service >/dev/null 2>&1 || return 1
+		systemctl disable --now clamav-freshclam-once.timer clamav-freshclam-once.service >/dev/null 2>&1 || true
+		systemctl reset-failed clamav-freshclam clamav-freshclam-once.service >/dev/null 2>&1 || true
+		! systemctl is-active --quiet clamav-freshclam-once.timer clamav-freshclam-once.service >/dev/null 2>&1
 	fi
+}
+
+installed_version() {
+	PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
+	version=$("$1" --version 2>/dev/null) || return 1
+	version=${version#"${version%%[![:space:]]*}"}
+	version=${version%"${version##*[![:space:]]}"}
+	matched=$(printf '%s\n' "$version" | grep -m 1 -xE "$2") || return 1
+	[ "$version" = "$matched" ] || return 1
+	printf '%s\n' "$version"
 }
 
 install_package() {
@@ -573,13 +721,20 @@ install_package() {
 		*) die "unbekanntes Paket" ;;
 	esac
 	set +e
+	version_triplet='[0-9]+\.[0-9]+\.[0-9]+'
 	case $1 in
 		clamav)
 			pkg_install 'clamav clamav-freshclam' 'clamav clamav-update' 'clamav clamav-libunrar' || return $?
-			if command -v apt-get >/dev/null; then freshclam_once_cleanup; fi
+			if command -v apt-get >/dev/null; then freshclam_once_cleanup || return $?; fi
+			installed_version clamscan "ClamAV $version_triplet([-+][0-9A-Za-z][0-9A-Za-z.+-]*)?(/[0-9]+/.+)?" || {
+				echo 'ClamAV wurde nicht aufrufbar installiert.'; return 1
+			}
 			;;
 		lynis)
-			pkg_install lynis lynis lynis
+			pkg_install lynis lynis lynis || return $?
+			installed_version lynis "$version_triplet" || {
+				echo 'Lynis wurde nicht aufrufbar installiert.'; return 1
+			}
 			;;
 		fail2ban)
 			pkg_install fail2ban fail2ban fail2ban
@@ -599,20 +754,22 @@ install_package() {
 				echo ok
 			;;
 		signatures)
+			if ! systemctl show --property=Version >/dev/null 2>&1; then
+				echo '@@msg=freshclam_no_init'
+				exit 2
+			fi
 			systemctl enable clamav-freshclam 2>/dev/null
 			freshclam_once_cleanup
-			C=$?
 			systemctl stop clamav-freshclam 2>/dev/null
 			freshclam --quiet
 			R=$?
-			if [ "$C" -eq 0 ] &&
-				systemctl enable --now clamav-freshclam 2>/dev/null &&
-				systemctl is-active --quiet clamav-freshclam >/dev/null 2>&1; then
-				:
-			else
+			systemctl enable --now clamav-freshclam 2>/dev/null
+			if ! systemctl is-active --quiet clamav-freshclam >/dev/null 2>&1; then
 				systemctl enable --now clamav-freshclam-once.timer >/dev/null 2>&1 || true
-				echo '@@msg=freshclam_not_started'
-				[ "$R" -ne 0 ] || R=1
+				if [ "$R" -ne 0 ] || ! systemctl is-active --quiet clamav-freshclam-once.timer clamav-freshclam.timer clamav-update.timer freshclam.timer >/dev/null 2>&1; then
+					echo '@@msg=freshclam_not_started'
+					[ "$R" -ne 0 ] || R=1
+				fi
 			fi
 			exit $R
 			;;
@@ -808,9 +965,12 @@ job_poll() {
 		if [ "$kind" = upgrade ]; then
 			echo @@summary
 			dpkg --audit 2>/dev/null | head -n 5
+			echo @@tail
+			tail -n 20 "$log" 2>/dev/null || :
+		else
+			echo @@tail
+			tail -n 20 "$log" 2>/dev/null
 		fi
-		echo @@tail
-		tail -n 20 "$log" 2>/dev/null
 	else
 		echo @@unknown
 		echo @@tail
@@ -1578,6 +1738,7 @@ case $command in
 	restore) restore "$@" ;;
 	delete) delete "$@" ;;
 	quarantine-state) quarantine_state "$@" ;;
+	original-path-state) original_path_state "$@" ;;
 	ban) fail2ban_set banip "$@" ;;
 	unban) fail2ban_set unbanip "$@" ;;
 	fail2ban-config-read) fail2ban_config_read "$@" ;;

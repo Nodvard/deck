@@ -1,7 +1,7 @@
 {
   "name": "nodvard-deck-frontend",
   "private": true,
-  "version": "0.15.0",
+  "version": "0.15.1",
   "license": "PolyForm-Noncommercial-1.0.0",
   "type": "module",
   "scripts": {
@@ -29,7 +29,7 @@
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-grid-layout": "^2.2.4",
-    "react-router-dom": "^7.18.4",
+    "react-router-dom": "^7.18.5",
     "yaml": "2.9.1",
     "zustand": "^5.0.15"
   },

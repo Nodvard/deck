@@ -28,6 +28,50 @@ async def test_unauthenticated_request_is_rejected(client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("metadata,expected", [
+    (None, {"template": False, "lock": None}),
+    ({}, {"template": False, "lock": None}),
+    ({"template": True, "lock": "backup"}, {"template": True, "lock": "backup"}),
+    ({"template": False, "lock": "suspended"}, {"template": False, "lock": "suspended"}),
+    ({"template": "0", "lock": 42}, {"template": False, "lock": None}),
+    ({"template": False, "lock": ""}, {"template": False, "lock": None}),
+    ({"guest_state_observed_at": "120.5"}, {"template": False, "lock": None}),
+    ({"guest_state_observation": {"source": "deck", "order": True}}, {"template": False, "lock": None}),
+    (
+        {
+            "template": True, "lock": "backup", "guest_state_observed_at": 120.5,
+            "guest_state_observation": {"source": "deck", "order": 3, "private_note": "internal-only"},
+        },
+        {"template": True, "lock": "backup", "observed_at": 120.5, "observation": {"source": "deck", "order": 3}},
+    ),
+])
+async def test_hosts_expose_only_public_guest_metadata(client, db_session, metadata, expected):
+    from nodvard_deck.services import hosts as hosts_service
+
+    expected = {"observed_at": None, "observation": None, **expected}
+    token = await _bootstrap_owner(client)
+    headers = _auth_header(token)
+    host = await hosts_service.create_host(db_session, name="guest", address="192.0.2.20")
+    host_id = host.id
+    host.host_metadata = metadata
+    await db_session.flush()
+
+    listed = await client.get("/api/v1/hosts", headers=headers)
+    detail = await client.get(f"/api/v1/hosts/{host_id}", headers=headers)
+    assert listed.status_code == detail.status_code == 200
+    assert listed.json()[0]["metadata"] == detail.json()["metadata"] == expected
+
+    host.host_metadata = {**(metadata or {}), "private_note": "internal-only", "connection": "hidden"}
+    await db_session.flush()
+    for path in ("/api/v1/hosts", f"/api/v1/hosts/{host_id}"):
+        response = await client.get(path, headers=headers)
+        assert response.status_code == 200
+        row = response.json()[0] if path == "/api/v1/hosts" else response.json()
+        assert row["metadata"] == expected
+        assert "internal-only" not in response.text and "hidden" not in response.text
+
+
+@pytest.mark.asyncio
 async def test_create_list_get_patch_delete_host(client):
     token = await _bootstrap_owner(client)
 

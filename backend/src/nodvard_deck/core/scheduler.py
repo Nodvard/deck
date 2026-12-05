@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from nodvard_sdk.context import _JOB_TRIGGER
+from nodvard_sdk import Actor
+from nodvard_sdk.context import _JOB_ACTOR, _JOB_SHUTDOWN_CHECK, _JOB_TRIGGER
 from nodvard_sdk.errors import NodvardError
 
 from ..db import utcnow
@@ -17,6 +18,7 @@ from ..db.session import session_scope
 from ..models import Job, JobRun
 from ..services import jobs as jobs_service
 from . import known_actors
+from .action_output import OUTPUT_PERMISSION
 from .cron import cron_trigger
 
 logger = logging.getLogger("nodvard_deck.scheduler")
@@ -51,6 +53,10 @@ class SchedulerService:
     @property
     def runs_dir(self) -> Path:
         return self._runs_dir
+
+    @property
+    def is_shutting_down(self) -> bool:
+        return self._stopping
 
     def configure(self, runs_dir: Path) -> None:
         self._runs_dir = runs_dir
@@ -118,12 +124,16 @@ class SchedulerService:
             self.unschedule(row.id)
 
     async def trigger_now(
-        self, job: Job, handler: Handler, *, params: dict[str, Any] | None = None
+        self, job: Job, handler: Handler, *, params: dict[str, Any] | None = None, actor: Actor | None = None
     ) -> str:
-        return await self._run_job(
-            job_id=job.id, ext_id=job.ext_id, handler=handler,
-            params=params if params is not None else job.params, trigger_kind="manual",
-        )
+        token = _JOB_ACTOR.set(actor)
+        try:
+            return await self._run_job(
+                job_id=job.id, ext_id=job.ext_id, handler=handler,
+                params=params if params is not None else job.params, trigger_kind="manual",
+            )
+        finally:
+            _JOB_ACTOR.reset(token)
 
     async def _run_job(
         self, *, job_id: str, ext_id: str | None, handler: Handler, params: dict[str, Any], trigger_kind: str
@@ -133,6 +143,7 @@ class SchedulerService:
         if trigger_kind == "schedule":
             # APScheduler reicht jedem Lauf den Kontext dessen weiter, der ihn zuletzt geweckt hat, etwa einer Anfrage.
             known_actors.forget()
+            _JOB_ACTOR.set(None)
         self._runs.add(current)
         try:
             return await self._execute_run(
@@ -186,7 +197,11 @@ class SchedulerService:
                 )
 
             await hub.publish(f"jobs.{job_id}", {"run_id": run_id, "status": status}, required_permission="jobs.read")
-            await hub.publish(f"runs.{run_id}", {"status": status, "error": error}, required_permission="jobs.read")
+            await hub.publish(
+                f"runs.{run_id}", {"status": status, "error": error, "output_hidden": False},
+                required_permission="jobs.read", reduced_payload={"status": status, "error": None, "output_hidden": True},
+                full_permission=OUTPUT_PERMISSION,
+            )
         except asyncio.CancelledError:
             if not self._stopping:
                 raise
@@ -201,9 +216,11 @@ class SchedulerService:
         # Der Task übernimmt den Kontext beim Anlegen: So weiß der Handler über `nodvard_sdk.current_job_trigger()`, ob er
         # nach Zeitplan oder von Hand läuft.
         token = _JOB_TRIGGER.set(trigger_kind)
+        shutdown_token = _JOB_SHUTDOWN_CHECK.set(lambda: self._stopping)
         try:
             task: asyncio.Task = asyncio.ensure_future(handler(**params))
         finally:
+            _JOB_SHUTDOWN_CHECK.reset(shutdown_token)
             _JOB_TRIGGER.reset(token)
         self._running_tasks[run_id] = task
         status, exit_code, error = "succeeded", 0, None

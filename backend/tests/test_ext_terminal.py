@@ -496,6 +496,59 @@ async def test_file_source_search_reads_an_extensionless_text_file(
 
 
 @pytest.mark.asyncio
+async def test_file_source_search_reads_text_with_unknown_extension(
+    local_ssh_server, db_session, tmp_path, settings_bound
+):
+    host, sftp_root = await _make_host_with_credential(db_session, settings_bound, local_ssh_server)
+    _runtime, _ctx, extension = await _setup_terminal_extension(
+        tmp_path, settings_bound, ["hosts.read", "hosts.execute"]
+    )
+    source = _authorized_source(extension.file_source_for(host.id))
+    (sftp_root / "notiz.eigenesformat").write_text("Hier steht ein Axolotl.", encoding="utf-8")
+
+    hits = [entry async for entry in source.search("axolotl", root=PurePosixPath("."))]
+
+    assert [entry.path for entry in hits] == ["notiz.eigenesformat"]
+
+
+@pytest.mark.asyncio
+async def test_file_source_search_prioritizes_known_text_within_read_limit(
+    local_ssh_server, db_session, tmp_path, settings_bound
+):
+    host, sftp_root = await _make_host_with_credential(db_session, settings_bound, local_ssh_server)
+    _runtime, _ctx, extension = await _setup_terminal_extension(
+        tmp_path, settings_bound, ["hosts.read", "hosts.execute"]
+    )
+    source = _authorized_source(extension.file_source_for(host.id))
+    for index in range(50):
+        (sftp_root / f"daten-{index}.bin").write_bytes(b"\x00axolotl")
+    docs = sftp_root / "docs"
+    docs.mkdir()
+    (docs / "notiz.txt").write_text("Hier steht ein Axolotl.", encoding="utf-8")
+
+    hits = [entry async for entry in source.search("axolotl", root=PurePosixPath("."))]
+
+    assert [entry.path for entry in hits] == ["docs/notiz.txt"]
+
+
+@pytest.mark.asyncio
+async def test_file_source_search_keeps_invalid_bytes_between_word_parts(
+    local_ssh_server, db_session, tmp_path, settings_bound
+):
+    host, sftp_root = await _make_host_with_credential(db_session, settings_bound, local_ssh_server)
+    _runtime, _ctx, extension = await _setup_terminal_extension(
+        tmp_path, settings_bound, ["hosts.read", "hosts.execute"]
+    )
+    source = _authorized_source(extension.file_source_for(host.id))
+    (sftp_root / "daten.bin").write_bytes(b"al\xffpha")
+    (sftp_root / "notiz.bin").write_bytes(b"\xffALPHA")
+
+    hits = [entry async for entry in source.search("alpha", root=PurePosixPath("."))]
+
+    assert [entry.path for entry in hits] == ["notiz.bin"]
+
+
+@pytest.mark.asyncio
 async def test_file_source_search_skips_extensionless_binary_content(
     local_ssh_server, db_session, tmp_path, settings_bound
 ):

@@ -21,7 +21,9 @@ from nodvard_sdk import (
     Notification,
     Risk,
     Severity,
+    current_job_actor,
 )
+from nodvard_sdk.errors import ActionBlocked, NodvardError
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import antivirus as av
@@ -36,6 +38,7 @@ from .defender import (
     _describe,
     max_filesize_mb,
     watch_interval_min,
+    watcher_matches_ssh_target,
 )
 from .guard import Guard, GuardUnavailable, guard_interval_min
 from .guests import Guests
@@ -63,17 +66,53 @@ from .patching import (
 if TYPE_CHECKING:
     from nodvard_sdk import ExtensionContext
 
+
+class _FindingsPage(BaseModel):
+    items: list[dict[str, Any]]
+    total: int
+    next_cursor: str | None
+
+
+_INSTALL_SUCCESS = {
+    "clamav": "ClamAV wurde installiert.",
+    "lynis": "Lynis wurde installiert.",
+    "fail2ban": "Fail2ban wurde eingerichtet.",
+    "unattended": "Automatische Systemupdates wurden eingerichtet.",
+    "signatures": "Die Virensignaturen wurden aktualisiert.",
+}
+_INSTALL_DIAGNOSTICS = {
+    "clamav": (av.RPM_OSTREE_MESSAGE, av.NO_PACKAGE_MANAGER, av.CLAMAV_NOT_INSTALLED),
+    "lynis": (av.RPM_OSTREE_MESSAGE, av.NO_PACKAGE_MANAGER, av.LYNIS_NOT_INSTALLED),
+    "fail2ban": (av.RPM_OSTREE_MESSAGE, av.NO_PACKAGE_MANAGER),
+    "unattended": (av.ONLY_APT,),
+    "signatures": (av.FRESHCLAM_NO_INIT, av.FRESHCLAM_NOT_STARTED),
+}
+
+
 _NEVER = "0 0 31 2 *"  # 31. Februar: der Job existiert, läuft aber nie
 
 
 class _JobSpec:
-    def __init__(self, job_id: str, name: str, schedule: str, enabled: bool, handler: Any, *, fallback: str | None = None) -> None:
+    def __init__(
+        self,
+        job_id: str,
+        name: str,
+        schedule: str,
+        enabled: bool,
+        handler: Any,
+        *,
+        fallback: str | None = None,
+        manual_permission: str,
+        manual_permissions: tuple[str, ...] = (),
+    ) -> None:
         self.id = job_id
         self.name = name
         self.schedule = schedule if enabled else _NEVER
         self.enabled = enabled
         self.params: dict[str, Any] = {}
         self._handler = handler
+        self.manual_permission = manual_permission
+        self.manual_permissions = manual_permissions
         # Standard-Zeitplan, falls der aus den Einstellungen kaputt ist (`_register_job`); None: fester Zeitplan.
         self.fallback = fallback
 
@@ -110,24 +149,43 @@ async def register_jobs(ctx: ExtensionContext, defender: Defender, updates: Upda
         return await updates.scheduled_check()
 
     async def updates_auto() -> dict:
-        return await updates.auto_update()
+        actor = current_job_actor() or Actor.extension(EXT_ID)
+        commands = ActionCommands(defender)
+
+        async def propose(host: Any, mode: str) -> GateDecision | None:
+            try:
+                result = await commands.propose_available_upgrade(ctx, updates, host, mode, actor, wait_s=None, from_job=True)
+            except HTTPException as exc:
+                raise NodvardError(str(exc.detail)) from exc
+            return None if isinstance(result, str) else result[0]
+
+        return await updates.auto_update(propose=propose)
 
     interval = watch_interval_min(s)
     guard_interval = guard_interval_min(s)
     jobs = [
-        _JobSpec("defender-quick", "Virenschutz: Schnellscan", s.get("quick_scan_cron") or DEFAULT_CRONS["quick"], s.get("quick_scan_enabled", True), quick, fallback=DEFAULT_CRONS["quick"]),
-        _JobSpec("defender-deep", "Virenschutz: Tiefenscan", s.get("deep_scan_cron") or DEFAULT_CRONS["deep"], s.get("deep_scan_enabled", True), deep, fallback=DEFAULT_CRONS["deep"]),
-        _JobSpec("defender-watch", "Virenschutz: Echtzeit-Wächter", f"*/{interval} * * * *", s.get("realtime_enabled", True), watch),
-        _JobSpec("defender-briefing", "Morgen-Briefing", s.get("briefing_cron") or DEFAULT_CRONS["briefing"], s.get("briefing_enabled", True), briefing, fallback=DEFAULT_CRONS["briefing"]),
-        _JobSpec("defender-audit", "Virenschutz: Härtungs-Audit (Lynis)", s.get("audit_cron") or DEFAULT_CRONS["audit"], s.get("audit_enabled", True), audit, fallback=DEFAULT_CRONS["audit"]),
+        _JobSpec("defender-quick", "Virenschutz: Schnellscan", s.get("quick_scan_cron") or DEFAULT_CRONS["quick"],
+                 s.get("quick_scan_enabled", True), quick, fallback=DEFAULT_CRONS["quick"],
+                 manual_permission="soc.manage", manual_permissions=("hosts.execute",)),
+        _JobSpec("defender-deep", "Virenschutz: Tiefenscan", s.get("deep_scan_cron") or DEFAULT_CRONS["deep"],
+                 s.get("deep_scan_enabled", True), deep, fallback=DEFAULT_CRONS["deep"],
+                 manual_permission="soc.manage", manual_permissions=("hosts.execute",)),
+        _JobSpec("defender-watch", "Virenschutz: Echtzeit-Wächter", f"*/{interval} * * * *", s.get("realtime_enabled", True),
+                 watch, manual_permission="soc.manage", manual_permissions=("hosts.execute",)),
+        _JobSpec("defender-briefing", "Morgen-Briefing", s.get("briefing_cron") or DEFAULT_CRONS["briefing"],
+                 s.get("briefing_enabled", True), briefing, fallback=DEFAULT_CRONS["briefing"],
+                 manual_permission="soc.manage"),
+        _JobSpec("defender-audit", "Virenschutz: Härtungs-Audit (Lynis)", s.get("audit_cron") or DEFAULT_CRONS["audit"], s.get("audit_enabled", True), audit, fallback=DEFAULT_CRONS["audit"], manual_permission="soc.manage"),
         _JobSpec("defender-updates-check", "Updates prüfen", s.get("updates_check_cron") or DEFAULT_UPDATE_CRONS["check"],
-                 s.get("updates_check_enabled", True), updates_check, fallback=DEFAULT_UPDATE_CRONS["check"]),
+                 s.get("updates_check_enabled", True), updates_check, fallback=DEFAULT_UPDATE_CRONS["check"],
+                 manual_permission="soc.manage"),
         _JobSpec("defender-updates-auto", "Automatische Updates", s.get("auto_updates_cron") or DEFAULT_UPDATE_CRONS["auto"],
-                 s.get("auto_updates_enabled", False), updates_auto, fallback=DEFAULT_UPDATE_CRONS["auto"]),
+                 s.get("auto_updates_enabled", False), updates_auto, fallback=DEFAULT_UPDATE_CRONS["auto"],
+                 manual_permission="soc.manage", manual_permissions=("hosts.execute",)),
     ]
     if guard is not None:
         jobs.append(_JobSpec("defender-guard", "Einbruchschutz & Datei-Wächter", f"*/{guard_interval} * * * *",
-                             s.get("guard_enabled", True), guard_run))
+                             s.get("guard_enabled", True), guard_run, manual_permission="soc.manage"))
     for job in jobs:
         await _register_job(ctx, job)
     # Der Zeitplaner holt einen verpassten Lauf nicht nach; die Update-Prüfung holt ausgebliebene Server selbst.
@@ -186,6 +244,57 @@ class ActionCommands:
 
     def __init__(self, defender: Defender) -> None:
         self._defender = defender
+
+    async def submit(
+        self, ctx: ExtensionContext, host: Any, action_type: str, fields: dict, reason: str, actor: Actor, risk: Risk,
+        *, error_status: int = status.HTTP_400_BAD_REQUEST, wait_s: float | None = REQUEST_WAIT_S,
+    ) -> GateDecision:
+        try:
+            command = await self.build(action_type, host, fields)
+        except ValueError as exc:
+            raise HTTPException(status_code=error_status, detail=str(exc)) from exc
+        return await ctx.actions.propose(ActionRequest(
+            action_type=action_type, host_ref=host.id, payload={**fields, "command": command}, risk=risk,
+            proposed_by=actor, reason=reason,
+        ), wait_s=wait_s)
+
+    async def propose_upgrade(
+        self, ctx: ExtensionContext, updates: UpdateCenter, host: Any, mode: str, actor: Actor,
+        *, wait_s: float | None, from_job: bool = False,
+    ) -> tuple[GateDecision, Risk]:
+        try:
+            manager, packages = await updates.plan(host, mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        fields: dict[str, Any] = {"mode": mode, "manager": manager, "packages": packages}
+        reason = f"{up.MODE_LABEL[mode]} auf {host.display_name or host.name}"
+        risk = Risk.MEDIUM
+        if from_job:
+            fields["defer_reboot"] = True
+        elif up.wants_dist_upgrade(await ctx.settings.get(), manager, mode):
+            # dist-upgrade darf Pakete entfernen und braucht deshalb eine Freigabe mit hohem Risiko.
+            fields["dist_upgrade"] = True
+            reason += " (dist-upgrade, falls der Server Proxmox ist)"
+            risk = Risk.HIGH
+        decision = await self.submit(ctx, host, ACTION_UPGRADE, fields, reason, actor, risk,
+                                     error_status=status.HTTP_409_CONFLICT, wait_s=wait_s)
+        return decision, risk
+
+    async def propose_available_upgrade(
+        self, ctx: ExtensionContext, updates: UpdateCenter, host: Any, mode: str, actor: Actor,
+        *, wait_s: float | None, from_job: bool = False,
+    ) -> tuple[GateDecision, Risk] | str:
+        """Verhindert doppelte offene Update-Vorschläge je Server."""
+        if host.id in updates.proposing_upgrades:
+            return "Für diesen Server wird schon eine Update-Aktion angelegt oder ausgeführt."
+        updates.proposing_upgrades.add(host.id)
+        try:
+            opened = await _open_upgrade(ctx, host.id)
+            if opened is not None:
+                return _already_open_reason(opened)
+            return await self.propose_upgrade(ctx, updates, host, mode, actor, wait_s=wait_s, from_job=from_job)
+        finally:
+            updates.proposing_upgrades.remove(host.id)
 
     async def build(self, action_type: str, host: Any, payload: dict[str, Any]) -> str:
         """ValueError mit lesbarem deutschem Grund, wenn die Angaben nicht passen."""
@@ -294,6 +403,15 @@ class DefenderExecutor:
         host = await self._ctx.hosts.get(req.host_ref) if req.host_ref else None
         if host is None:
             return ActionResult(success=False, error="Server nicht gefunden.")
+        if req.action_type == ACTION_REALTIME:
+            try:
+                with self._defender.protection_change(host.id):
+                    return await self._execute_on_host(req, host)
+            except ExcludeRefused as exc:
+                return ActionResult(success=False, error=str(exc))
+        return await self._execute_on_host(req, host)
+
+    async def _execute_on_host(self, req: ActionRequest, host: Any) -> ActionResult:
         # Der Befehl entsteht hier neu aus den Feldern; `payload.command` wird nur verglichen, denn Gate und
         # Freigebender haben genau ihn gesehen.
         try:
@@ -302,6 +420,30 @@ class DefenderExecutor:
             return ActionResult(success=False, error=str(exc))
         if req.payload.get("command") != command:
             return ActionResult(success=False, error=STALE_MESSAGE)
+        realtime_identity = None
+        if req.action_type == ACTION_REALTIME:
+            realtime_identity = await self._ctx.hosts.ssh_identity(host.id)
+            if req.payload["enable"]:
+                expected = req.payload.get("ssh_identity")
+                if not isinstance(expected, str) or not expected:
+                    return ActionResult(success=False, error=OLD_VERSION_MESSAGE)
+                if expected != realtime_identity:
+                    return ActionResult(
+                        success=False, error="Das geprüfte SSH-Ziel hat sich geändert. Bitte neu vorschlagen.",
+                    )
+                settings = await self._ctx.settings.get()
+                tool_folders = await self._defender.pentest_tool_folders(host.id, ssh_identity=expected)
+                exclude = [*(settings.get("exclude_paths") or []), *tool_folders]
+                if req.payload["exclude"] != exclude:
+                    return ActionResult(success=False, error="Die Werkzeug- oder Ordner-Ausnahmen haben sich geändert. Bitte neu vorschlagen.")
+            state = await load_baseline(self._ctx, host.id, rt.STATE_KIND) or {}
+            if state.get("enabled") and not watcher_matches_ssh_target(state, realtime_identity):
+                return ActionResult(
+                    success=False,
+                    error="Das SSH-Ziel des gespeicherten Echtzeit-Wächters lässt sich nicht bestätigen. "
+                          "Verbinde Deck wieder mit dem ursprünglichen SSH-Ziel oder lass nach der Außerbetriebnahme "
+                          "die Wächter-Bindung durch einen Admin lösen.",
+                )
         if req.action_type == ACTION_FAIL2BAN_CONFIG:
             use = av.HelperUse(root=getattr(host, "credential_username", None) == "root", install=True)
 
@@ -339,12 +481,18 @@ class DefenderExecutor:
             plan = None if req.action_type == ACTION_REBOOT else up.upgrade_args(
                 req.payload["manager"], mode, req.payload["packages"], dist_upgrade=req.payload.get("dist_upgrade", False),
             )
-            ok, summary, output, exit_code = await self._updates.execute(host, mode, command=command, trigger="manual", plan=plan)
-            return ActionResult(success=ok, exit_code=exit_code, output=output[-20000:] or summary, error=None if ok else summary)
+            options = {}
+            if req.action_type == ACTION_UPGRADE and req.payload.get("defer_reboot") is True:
+                options["defer_reboot"] = True
+            return await self._updates.execute_action(
+                host, mode, command=command, plan=plan, action_id=self._ctx.actions.execution_id(),
+                **options,
+            )
         timeout = {ACTION_INSTALL: 30 * 60, ACTION_REALTIME: 5 * 60}.get(req.action_type, 120)
         # `build` hat die Angaben schon geprüft; das Hilfsskript bekommt dieselben, sonst bleibt es beim alten Weg.
         args = await self._commands.helper_args(req.action_type, host, req.payload)
         version = {
+            ACTION_INSTALL: av.HELPER_INSTALL_VERIFY_VERSION,
             ACTION_REALTIME: av.HELPER_REALTIME_VERSION,
             ACTION_RESTORE: av.HELPER_QUARANTINE_VERSION,
             ACTION_DELETE: av.HELPER_QUARANTINE_VERSION,
@@ -355,23 +503,44 @@ class DefenderExecutor:
         if req.action_type == ACTION_BAN and not req.payload["unban"]:
             # Der Server prüft selbst vor sudo: Deck kann seit dem Vorschlag über eine andere Adresse verbunden sein.
             wrapped = ix.deck_address_guard(req.payload["ip"]) + wrapped
-        result = await self._ctx.exec.run(host, wrapped, timeout_s=timeout)
+        if realtime_identity is None:
+            result = await self._ctx.exec.run(host, wrapped, timeout_s=timeout)
+        else:
+            try:
+                result = await self._ctx.exec.run(host, wrapped, timeout_s=timeout, expected_ssh_identity=realtime_identity)
+            except ActionBlocked as exc:
+                if exc.rule != "ssh_target_changed":
+                    raise
+                return ActionResult(success=False, error=exc.detail)
         stdout = av.helper_text(result.stdout) if result.stdout is not None else None
         ok = result.exit_code == 0
         if req.action_type == ACTION_INSTALL:
             # Sonst bote die Seite mit dem gemerkten Stand (bis 10 Minuten) das gerade Installierte erneut an.
             self._defender.forget_status(host.id)
-            if not ok and av.RPM_OSTREE_MESSAGE in (stdout or ""):
-                return ActionResult(success=False, exit_code=result.exit_code, error=av.RPM_OSTREE_MESSAGE,
-                                    output=stdout, duration_ms=result.duration_ms)
         if req.action_type == ACTION_REALTIME:
             # Auch nach einem Fehlschlag: clamd kann schon laufen, die gemerkte Eignung stimmt dann nicht mehr.
             self._defender.forget_readiness(host.id)
         # Nur bei einem Fehlschlag: Seit `restore` den Ort ausgibt, kann der Marker auch in einem Dateinamen stehen.
         if not ok and av.NO_ROOT in (stdout or ""):
-            return ActionResult(success=False, exit_code=result.exit_code, error=av.no_root_message(stdout))
+            return ActionResult(
+                success=False, exit_code=result.exit_code, error=av.no_root_message(stdout),
+                duration_ms=result.duration_ms if req.action_type == ACTION_INSTALL else None,
+            )
+        if req.action_type == ACTION_INSTALL:
+            package = req.payload["package"]
+            if ok:
+                return ActionResult(success=True, exit_code=result.exit_code, output=_INSTALL_SUCCESS[package],
+                                    duration_ms=result.duration_ms)
+            # Die Aktionshistorie darf keine freien Ausgaben vom Server speichern.
+            lines = set((stdout or "").splitlines())
+            fallback = (
+                "Die Aktualisierung der Virensignaturen ist fehlgeschlagen."
+                if package == "signatures" else "Die Installation ist fehlgeschlagen."
+            )
+            error = next((msg for msg in _INSTALL_DIAGNOSTICS[package] if msg in lines), fallback)
+            return ActionResult(success=False, exit_code=result.exit_code, error=error, duration_ms=result.duration_ms)
         if req.action_type == ACTION_REALTIME:
-            return await self._finish_realtime(host.id, req.payload["enable"], result, stdout or "")
+            return await self._finish_realtime(host.id, req.payload, realtime_identity, result, stdout or "")
         if req.action_type == ACTION_BAN and req.payload["unban"] and ix.was_not_banned(
             result.exit_code, (stdout or "") + (result.stderr or ""),
         ):
@@ -392,13 +561,20 @@ class DefenderExecutor:
             success=ok, exit_code=result.exit_code, output=stdout, error=result.stderr or None, duration_ms=result.duration_ms,
         )
 
-    async def _finish_realtime(self, host_id: str, enable: bool, result: Any, stdout: str) -> ActionResult:
+    async def _finish_realtime(
+        self, host_id: str, payload: dict, identity: str | None, result: Any, stdout: str,
+    ) -> ActionResult:
         """Gemerkt wird der neue Stand nur, wenn der Server die Marke des Umstellens gemeldet hat. Startete clamonacc nicht,
         hat der Server schon wieder aufgeräumt (wie beim Ausschalten): dann gilt „aus“."""
+        enable = payload["enable"]
         ok = result.exit_code == 0 and rt.switched(stdout, enable)
         undone = enable and not ok and av.REALTIME_NOT_STARTED in stdout
         if ok or undone:
             state = {"enabled": enable and ok, "changed_at": datetime.now(UTC).isoformat()}
+            if identity is not None:
+                state["ssh_identity"] = identity
+            if enable and ok and payload["exclude"]:
+                state["exclude"] = rt.clean_paths(payload["exclude"])
             await save_baseline(self._ctx, host_id, rt.STATE_KIND, state)
         # Die Sätze des Befehls (etwa das fehlende Paket) stehen auf stdout, nicht auf stderr.
         error = None if ok else (result.stderr or stdout).strip()[-2000:] or "Das Umstellen ist fehlgeschlagen."
@@ -421,7 +597,8 @@ ACTION_SPECS = [
     ActionSpec(action_type=ACTION_INSTALL, label="Virenschutz-Werkzeuge installieren/aktualisieren", default_risk=Risk.MEDIUM,
                permissions=["hosts.execute"], host_bound=False, command_field="command"),
     ActionSpec(action_type=ACTION_UPGRADE, label="System-Updates einspielen", default_risk=Risk.MEDIUM,
-               permissions=["hosts.execute"], host_bound=False, command_field="command"),
+               permissions=["hosts.execute"], host_bound=False, command_field="command",
+               fingerprint_exclude_fields=["defer_reboot"]),
     ActionSpec(action_type=ACTION_REBOOT, label="Server neu starten", default_risk=Risk.HIGH,
                permissions=["hosts.execute"], host_bound=False, command_field="command"),
     ActionSpec(action_type=ACTION_BAN, label="IP-Adresse per Fail2ban sperren/entsperren", default_risk=Risk.LOW,
@@ -443,6 +620,12 @@ class _AuditIn(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     host_ids: list[str] | Literal["all"] = "all"
+
+
+class _AcknowledgeAllIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    event_ids: list[str] = Field(max_length=200)
 
 
 class _InstallIn(BaseModel):
@@ -481,10 +664,24 @@ class _ReopenFolderIn(BaseModel):
     folder: str = Field(max_length=1024)
 
 
+class _PentestFoldersIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    host_id: str = Field(max_length=64)
+    os_id: str = Field(max_length=32)
+    enabled: bool
+
+
 class _RealtimeIn(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     enable: bool
+
+
+class _RealtimeResetIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    confirm_stopped: bool
+    changed_at: str | None = Field(max_length=64)
 
 
 class _UpgradeIn(BaseModel):
@@ -507,12 +704,6 @@ PROPOSE_ALL_WAIT_S = 0.0
 """Der Sammel-Vorschlag wartet nicht auf sofort freigegebene Aktionen (`wait_s` des Gates), anders als der Einzelweg.
 Mit 20 s je Server dauerte die Anfrage bei zehn Servern drei Minuten und liefe in die Zeitgrenze eines Proxys;
 die Aktionen laufen im Hintergrund trotzdem an."""
-
-# Offen im Sinne des Sammel-Vorschlags: wartet auf Freigabe, ist freigegeben oder läuft.
-_OPEN_UPGRADE_STATUS = ("proposed", "approved", "executing")
-# So viele eigene Aktionen holt der Sammel-Vorschlag, um offene Vorschläge zu finden (Obergrenze von `ctx.actions.list`).
-_OPEN_LOOKUP_LIMIT = 200
-
 
 _INSTALL_LABEL = {
     "clamav": "ClamAV installieren", "lynis": "Lynis installieren", "signatures": "Virensignaturen aktualisieren (Auto-Update an)",
@@ -638,6 +829,12 @@ def _granted(check: Any) -> Any:
     return granted
 
 
+async def _open_upgrade(ctx: ExtensionContext, host_id: str) -> Any | None:
+    """Neueste offene Update-Aktion für den Server, auch unter früheren Erweiterungskennungen."""
+    rows = await ctx.actions.list(host_id=host_id, action_type=ACTION_UPGRADE, open_only=True, limit=1)
+    return rows[0] if rows else None
+
+
 def build_routers(
     ctx: ExtensionContext, defender: Defender, updates: UpdateCenter | None = None, guard: Guard | None = None,
 ) -> tuple[APIRouter, APIRouter]:
@@ -646,6 +843,7 @@ def build_routers(
     # Vorschläge laufen als root auf dem Server, bei voller Autonomie ohne Freigabe: dafür braucht es das Recht dazu.
     execute = [Depends(ctx.api.require_permission("hosts.execute"))]
     may_execute = _granted(ctx.api.require_permission("hosts.execute"))
+    current_actor = Depends(ctx.api.current_actor)
 
     async def _hosts(host_ids: list[str] | str) -> list:
         targets = await defender.target_hosts()
@@ -659,18 +857,6 @@ def build_routers(
 
     commands = ActionCommands(defender)
 
-    async def _submit(host: Any, action_type: str, fields: dict, reason: str, actor: Actor, risk: Risk,
-                      *, error_status: int = status.HTTP_400_BAD_REQUEST, wait_s: float | None = REQUEST_WAIT_S) -> GateDecision:
-        """Der Befehl entsteht hier aus `fields`, wie beim Ausführen; `command` dient nur Anzeige und Sperrliste."""
-        try:
-            command = await commands.build(action_type, host, fields)
-        except ValueError as exc:
-            raise HTTPException(status_code=error_status, detail=str(exc)) from exc
-        return await ctx.actions.propose(ActionRequest(
-            action_type=action_type, host_ref=host.id, payload={**fields, "command": command}, risk=risk,
-            proposed_by=actor, reason=reason,
-        ), wait_s=wait_s)
-
     def _proposal(decision: GateDecision, risk: Risk) -> dict:
         # `risk`: Die Seite prüft damit, ob der Nutzer selbst freigeben darf (`actions.approve:<risiko>`); sie soll
         # die Stufe nicht raten (dist-upgrade ist "hoch").
@@ -678,36 +864,12 @@ def build_routers(
 
     async def _propose(host: Any, action_type: str, fields: dict, reason: str, actor: Actor, risk: Risk,
                        *, error_status: int = status.HTTP_400_BAD_REQUEST) -> dict:
-        return _proposal(await _submit(host, action_type, fields, reason, actor, risk, error_status=error_status), risk)
-
-    async def _propose_upgrade(host: Any, mode: str, actor: Actor, *, wait_s: float | None) -> tuple[GateDecision, Risk]:
-        """Plan, Grund, Risiko und Vorschlag für Einspielen und Aufräumen; Einzelweg und Sammel-Vorschlag teilen sich das.
-
-        409 mit deutschem Grund, wenn der Plan nicht aufgeht (z. B. "Keine Sicherheitsupdates offen.")."""
-        assert updates is not None
-        name = host.display_name or host.name
-        try:
-            manager, packages = await updates.plan(host, mode)
-        except ValueError as exc:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-        fields: dict[str, Any] = {"mode": mode, "manager": manager, "packages": packages}
-        reason = f"{up.MODE_LABEL[mode]} auf {name}"
-        risk = Risk.MEDIUM
-        # Ob der Server Proxmox ist, entscheidet erst der Befehl auf dem Server, daher "falls".
-        # dist-upgrade darf Pakete entfernen: hohes Risiko wie ein Neustart, damit auch bei voller Autonomie (bis
-        # "mittel") niemand vorbeigeht, ohne den Befehl gesehen zu haben.
-        if up.wants_dist_upgrade(await ctx.settings.get(), manager, mode):
-            fields["dist_upgrade"] = True
-            reason += " (dist-upgrade, falls der Server Proxmox ist)"
-            risk = Risk.HIGH
-        # Meldungen wie "Keine Sicherheitsupdates offen." kommen aus dem Befehlsbau: 409.
-        decision = await _submit(host, ACTION_UPGRADE, fields, reason, actor, risk,
-                                 error_status=status.HTTP_409_CONFLICT, wait_s=wait_s)
-        return decision, risk
+        decision = await commands.submit(ctx, host, action_type, fields, reason, actor, risk, error_status=error_status)
+        return _proposal(decision, risk)
 
     @read.get("/overview")
-    async def overview(refresh: bool = False) -> dict:
-        return await defender.overview(refresh=refresh)
+    async def overview(refresh: bool = False, show_output: bool = Depends(may_execute)) -> dict:
+        return await defender.overview(refresh=refresh, show_output=show_output)
 
     @read.get("/realtime/readiness")
     async def realtime_readiness(refresh: bool = False) -> dict:
@@ -715,13 +877,19 @@ def build_routers(
         hosts = await defender.target_hosts()
         rows = await asyncio.gather(*(defender.realtime_readiness(h, refresh=refresh) for h in hosts))
         states, downs = await load_baselines(ctx, rt.STATE_KIND), await load_baselines(ctx, rt.DOWN_KIND)
-        return {"hosts": [
-            {
+        result = []
+        for h, row in zip(hosts, rows, strict=True):
+            state = states.get(h.id) or {}
+            mode = _realtime_state(state, downs.get(h.id) or {}, row)
+            notice = await defender.realtime_reconfigure_note(h.id, state)
+            if notice:
+                mode["realtime_on"] = False
+                row = {**row, "notes": [*(row.get("notes") or []), notice]}
+            result.append({
                 "host_id": h.id, "host_name": h.display_name or h.name, **row,
-                **_realtime_state(states.get(h.id) or {}, downs.get(h.id) or {}, row),
-            }
-            for h, row in zip(hosts, rows, strict=True)
-        ]}
+                **mode,
+            })
+        return {"hosts": result}
 
     @read.get("/widgets/protection")
     async def protection_widget() -> dict:
@@ -756,7 +924,7 @@ def build_routers(
             # auch bei sauberem Scan.
             open_findings = int(h.get("open_findings") or 0)
             outcome = h.get("last_scan_outcome")
-            done = status == "infected" and outcome in ("quarantined", "accepted", "cleaned")
+            done = status == "infected" and outcome in ("quarantined", "excluded", "accepted", "cleaned")
             if open_findings:
                 label, tone = _threats(open_findings), "danger"
             elif not h.get("clamav_installed"):
@@ -766,8 +934,11 @@ def build_routers(
             elif (status == "clean" or done) and h.get("signature_stale") is True:
                 label, tone = "Signaturen veraltet", "warn"
             elif done:
-                label, tone = {"quarantined": ("in Quarantäne", "warn"), "accepted": ("als harmlos markiert", "neutral")}.get(
-                    outcome, ("bereinigt", "good"))
+                label, tone = {
+                    "quarantined": ("in Quarantäne", "warn"),
+                    "excluded": ("Funde per Ordnerausschluss ausgeblendet", "neutral"),
+                    "accepted": ("als harmlos markiert", "neutral"),
+                }.get(outcome, ("bereinigt", "good"))
             elif status == "clean":
                 label, tone = "sauber", "good"
             elif status == "running" or h.get("scanning"):
@@ -825,11 +996,17 @@ def build_routers(
             go = await guard.overview()
             gs = go["summary"]
             if any(h["view"] for h in go["hosts"]):
+                port_errors = gs.get("ports_unavailable", 0)
+                label, tone = "ruhig", "good"
+                if gs["open_events"]:
+                    label, tone = f"{gs['open_events']} Ereignis(se)", "danger"
+                elif port_errors:
+                    label, tone = "Prüfung fehlgeschlagen", "warn"
                 rows.append({
-                    "title": "Einbruchschutz", "label": f"{gs['open_events']} Ereignis(se)" if gs["open_events"] else "ruhig",
-                    "tone": "danger" if gs["open_events"] else "good",
+                    "title": "Einbruchschutz", "label": label, "tone": tone,
                     "subtitle": f"{gs['failed_24h']} SSH-Fehlversuche (24 Std.) · {gs['banned']} gesperrt · Fail2ban {gs['fail2ban_running']}/{gs['hosts']}"
-                    + (f" ({gs['fail2ban_unreadable']} nicht lesbar)" if gs.get("fail2ban_unreadable") else ""),
+                    + (f" ({gs['fail2ban_unreadable']} nicht lesbar)" if gs.get("fail2ban_unreadable") else "")
+                    + (f" · Portprüfung fehlgeschlagen ({port_errors} Server)" if port_errors else ""),
                 })
                 tone_by = {"critical": "danger", "warning": "warn", "info": "accent"}
                 for ev in (await guard.list_events(limit=4)):
@@ -838,13 +1015,37 @@ def build_routers(
 
     @read.get("/scans")
     async def scans(
-        host: str | None = None, limit: int = Query(100, ge=1, le=1000), include_watch: bool = False
+        host: str | None = None, limit: int = Query(100, ge=1, le=1000), include_watch: bool = False,
+        show_output: bool = Depends(may_execute),
     ) -> list[dict]:
-        return await defender.list_scans(host=host, limit=max(1, min(limit, 500)), include_watch=include_watch)
+        return await defender.list_scans(
+            host=host, limit=max(1, min(limit, 500)), include_watch=include_watch, show_output=show_output,
+        )
 
     @read.get("/findings")
-    async def findings(status_filter: str | None = None) -> list[dict]:
-        return await defender.list_findings(status=status_filter)
+    async def findings(status_filter: str | None = None, host: str | None = None) -> list[dict]:
+        return await defender.list_findings(host=host, status=status_filter)
+
+    @read.get(
+        "/findings/page", response_model=_FindingsPage,
+        responses={400: {"description": HTTPStatus.BAD_REQUEST.phrase, "content": {"application/json": {}}}},
+    )
+    async def findings_page(
+        status_filter: str | None = None, host: str | None = None, active_only: bool = False,
+        cursor: str | None = Query(None, max_length=100),
+        limit: int = Query(1000, ge=1, le=1000),
+    ) -> dict[str, Any]:
+        before = None
+        if cursor is not None:
+            stamp, _, finding_id = cursor.partition("|")
+            try:
+                detected_at = datetime.fromisoformat(stamp)
+                if detected_at.tzinfo != UTC or not 1 <= len(finding_id) <= 64:
+                    raise ValueError
+            except ValueError as exc:
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, "Ungültiger Cursor für die Fundliste.") from exc
+            before = (detected_at, finding_id)
+        return await defender.findings_page(host=host, status=status_filter, active_only=active_only, before=before, limit=limit)
 
     @read.get("/audits")
     async def audits() -> list[dict]:
@@ -896,9 +1097,10 @@ def build_routers(
         return {"hosts": guard.start(await _hosts(payload.host_ids))}
 
     @manage.post("/events/acknowledge-all")
-    async def acknowledge_all(host: str | None = None, actor: Actor = Depends(ctx.api.current_actor)) -> dict:
+    async def acknowledge_all(payload: _AcknowledgeAllIn | None = None, host: str | None = None,
+                              actor: Actor = Depends(ctx.api.current_actor)) -> dict:
         assert guard is not None
-        done, kept = await guard.acknowledge_all(actor, host_id=host)
+        done, kept = await guard.acknowledge_all(actor, host_id=host, event_ids=set(payload.event_ids) if payload else None)
         return {"acknowledged": done, "kept_open": kept}
 
     @manage.post(
@@ -1020,28 +1222,13 @@ def build_routers(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unbekannter Server.")
         if payload.mode == "reboot":
             return await _propose(host, ACTION_REBOOT, {}, f"Neustart von {host.display_name or host.name}", actor, Risk.HIGH)
-        decision, risk = await _propose_upgrade(host, payload.mode, actor, wait_s=REQUEST_WAIT_S)
+        result = await commands.propose_available_upgrade(ctx, updates, host, payload.mode, actor, wait_s=REQUEST_WAIT_S)
+        if isinstance(result, str):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=result)
+        decision, risk = result
         return _proposal(decision, risk)
 
     propose_all_running = False
-
-    async def _open_upgrades() -> dict[str, Any]:
-        """Je Server die neueste offene Aktion `ACTION_UPGRADE` (wartet auf Freigabe, freigegeben oder läuft).
-
-        Quelle: die jüngsten eigenen Aktionen (`ctx.actions.list`, auch mit alter Kennung); Abgelaufene zählen nicht."""
-        now = datetime.now(UTC)
-        found: dict[str, Any] = {}
-        for row in await ctx.actions.list(limit=_OPEN_LOOKUP_LIMIT):  # neueste zuerst
-            if row.action_type != ACTION_UPGRADE or not row.host_id or row.status not in _OPEN_UPGRADE_STATUS:
-                continue
-            until = row.expires_at
-            if row.status == "proposed" and until is not None:
-                if until.tzinfo is None:
-                    until = until.replace(tzinfo=UTC)
-                if until < now:
-                    continue
-            found.setdefault(row.host_id, row)
-        return found
 
     @manage.post(
         "/updates/propose-all", dependencies=execute,
@@ -1065,7 +1252,6 @@ def build_routers(
                 chosen: list[str] = [hid for hid, r in rows.items() if _nothing_to_do(r, mode) is None]
             else:
                 chosen = list(dict.fromkeys(payload.host_ids))
-            open_rows = await _open_upgrades() if chosen else {}
             results: list[dict[str, Any]] = []
 
             for host_id in chosen:
@@ -1080,8 +1266,6 @@ def build_routers(
                 skip = _nothing_to_do(row, mode)
                 if skip is None and row.get("busy"):
                     skip = "Es läuft gerade ein Einspiel-Lauf."
-                if skip is None and host_id in open_rows:
-                    skip = _already_open_reason(open_rows[host_id])
                 if skip is not None:
                     out.update(result="skipped", reason=skip)
                     continue
@@ -1089,7 +1273,7 @@ def build_routers(
                     host = await ctx.hosts.get(host_id)
                     if host is None:
                         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Server nicht mehr bekannt.")
-                    decision, risk = await _propose_upgrade(host, mode, actor, wait_s=PROPOSE_ALL_WAIT_S)
+                    result = await commands.propose_available_upgrade(ctx, updates, host, mode, actor, wait_s=PROPOSE_ALL_WAIT_S)
                 except HTTPException as exc:
                     out.update(result="failed", reason=str(exc.detail))
                     continue
@@ -1097,6 +1281,10 @@ def build_routers(
                     logging.getLogger(LOGGER).exception("shield_propose_all_failed host=%s", host_id)
                     out.update(result="failed", reason=_client_reason(exc))
                     continue
+                if isinstance(result, str):
+                    out.update(result="skipped", reason=result)
+                    continue
+                decision, risk = result
                 if decision.status.value == "denied":
                     # Sperrliste oder Anti-Flapping des Gates: ein Eintrag steht trotzdem unter "Aktionen".
                     out.update(result="failed", reason=decision.detail or "Das Gate hat den Vorschlag abgelehnt.",
@@ -1212,6 +1400,23 @@ def build_routers(
         return {"ok": True, "folder": folder, "closed": closed}
 
     @manage.post(
+        "/findings/pentest-folders", dependencies=[*execute, Depends(ctx.api.require_permission("extensions.manage"))],
+        responses={409: {"description": HTTPStatus(409).phrase, "content": {"application/json": {}}}},
+    )
+    async def pentest_folders(payload: _PentestFoldersIn, actor: Actor = Depends(ctx.api.current_actor)) -> dict:
+        try:
+            folders, changed = await defender.set_pentest_tool_excludes(
+                payload.host_id, payload.os_id, enabled=payload.enabled,
+            )
+        except ExcludeRefused as err:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(err)) from err
+        await ctx.audit.log(
+            action=f"{EXT_ID}.pentest_folders_{'excluded' if payload.enabled else 'restored'}", outcome="success",
+            reason=f"{payload.host_id} ({changed} Funde)", actor=actor,
+        )
+        return {"ok": True, "folders": folders, "changed": changed}
+
+    @manage.post(
         "/findings/reopen-folder",
         responses={code: {"description": HTTPStatus(code).phrase, "content": {"application/json": {}}}
                    for code in (409,)},
@@ -1262,8 +1467,20 @@ def build_routers(
         if host is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unbekannter Server.")
         name = host.display_name or host.name
+        identity = None
         if payload.enable:
-            ready = await defender.realtime_readiness(host, refresh=True)
+            identity = await ctx.hosts.ssh_identity(host.id)
+            if identity is None:
+                # Der SSH-Erstkontakt kann den Server-Schlüssel übernehmen, wenn Deck das erlaubt.
+                await defender.realtime_readiness(host, refresh=True)
+                defender.forget_readiness(host.id)
+                identity = await ctx.hosts.ssh_identity(host.id)
+            if identity is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Prüfe zuerst den SSH-Zugang und bestätige den Server-Schlüssel.",
+                )
+            ready = await defender.realtime_readiness(host, refresh=True, expected_ssh_identity=identity)
             if not ready.get("possible"):
                 raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=" ".join(ready.get("reasons") or []))
             if not ready.get("clamd_installed"):
@@ -1272,14 +1489,42 @@ def build_routers(
                     detail=f"{av.REALTIME_NO_PACKAGE} Bitte zuerst installieren; Nodvard Deck installiert es nicht selbst.",
                 )
         settings = await ctx.settings.get()
-        fields = {
+        fields: dict[str, Any] = {
             "enable": payload.enable,
             "watch": settings.get("watch_paths") or av.WATCH_PATHS,
-            "exclude": settings.get("exclude_paths") or [],
+            "exclude": [
+                *(settings.get("exclude_paths") or []), *await defender.pentest_tool_folders(host.id, ssh_identity=identity),
+            ],
             "max_mb": max_filesize_mb(settings),
         }
+        if identity is not None:
+            fields["ssh_identity"] = identity
         reason = f"Viren-Wächter auf {name} in Echtzeit" if payload.enable else f"Viren-Wächter auf {name} zurück auf Intervall"
         return await _propose(host, ACTION_REALTIME, fields, reason, actor, Risk.MEDIUM)
+
+    @manage.post(
+        "/realtime/{host_id}/reset-binding", dependencies=[*execute, Depends(ctx.api.require_permission("extensions.manage"))],
+        responses={code: {"description": HTTPStatus(code).phrase, "content": {"application/json": {}}}
+                   for code in (400, 404, 409)},
+    )
+    async def realtime_reset_binding(
+        host_id: str, payload: _RealtimeResetIn, actor: Actor = current_actor,
+    ) -> dict:
+        """Löst nach bestätigter Außerbetriebnahme die in Deck gespeicherte Wächter-Bindung."""
+        if not payload.confirm_stopped:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Bestätige die Außerbetriebnahme des bisherigen Wächters.")
+        host = await ctx.hosts.get(host_id)
+        if host is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unbekannter Server.")
+        try:
+            await defender.reset_realtime_binding(host.id, payload.changed_at)
+        except ExcludeRefused as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        await ctx.audit.log(
+            action="shield.realtime_binding_reset", outcome="success", actor=actor, target_type="host", target_id=host.id,
+            reason="Außerbetriebnahme des bisherigen Echtzeit-Wächters bestätigt.",
+        )
+        return {"ok": True}
 
     @manage.post(
         "/hosts/{host_id}/install", dependencies=execute,

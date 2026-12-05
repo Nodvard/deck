@@ -87,6 +87,54 @@ async def test_rotation_in_another_tab_keeps_the_older_access_token(client):
 
 
 @pytest.mark.asyncio
+async def test_refresh_checks_continuity_of_the_previous_session(client, test_settings):
+    await _bootstrap(client)
+    older = await _login(client)
+    previous = {"previous_session_id": _sid(test_settings, older)}
+    unbound = await client.post("/api/v1/auth/refresh", json={})
+    assert unbound.status_code == 200
+    assert "same_session" not in unbound.json()
+    renewed = await client.post("/api/v1/auth/refresh", json=previous)
+    assert renewed.status_code == 200
+    assert renewed.json()["same_session"] is True
+
+    assert (await client.post("/api/v1/auth/logout", json={})).status_code == 204
+    assert await _me(client, older) == 401
+    await _login(client)
+    renewed = await client.post("/api/v1/auth/refresh", json=previous)
+    assert renewed.status_code == 200
+    assert renewed.json()["user"]["username"] == "nico"
+    assert renewed.json()["same_session"] is False
+
+
+@pytest.mark.asyncio
+async def test_refresh_keeps_the_session_when_another_tab_renews_the_issued_successor(client, test_settings, monkeypatch):
+    await _bootstrap(client)
+    first = await _app_login(client)
+    second = (await client.post("/api/v1/auth/refresh", json={"refresh_token": first["refresh_token"]})).json()
+    refresh = auth_service.refresh_access_token
+    renewals = []
+
+    async def renew_in_between(session, settings, **kwargs):
+        tokens = await refresh(session, settings, **kwargs)
+        assert tokens.session_id == _sid(test_settings, second["access_token"])
+        renewal = await refresh(session, settings, raw_refresh_token=second["refresh_token"])
+        renewals.append(renewal.session_id)
+        return tokens
+
+    monkeypatch.setattr(auth_service, "refresh_access_token", renew_in_between)
+    response = await client.post("/api/v1/auth/refresh", json={
+        "refresh_token": first["refresh_token"],
+        "previous_session_id": _sid(test_settings, first["access_token"]),
+    })
+    assert response.status_code == 200, response.text
+    issued_sid = _sid(test_settings, response.json()["access_token"])
+    assert renewals and issued_sid != renewals[0]
+    assert response.json()["same_session"] is True
+    assert await _me(client, response.json()["access_token"]) == 200
+
+
+@pytest.mark.asyncio
 async def test_logout_with_an_already_renewed_token_ends_the_whole_chain(client):
     await _bootstrap(client)
     first = (await client.post(

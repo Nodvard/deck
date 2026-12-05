@@ -115,7 +115,7 @@ describe("Ignorieren und der Weg zurück", () => {
     await screen.findByText(/\/tmp\/eicar\.com/);
     expect(screen.queryByText(/\/srv\/tool\.sh/)).toBeNull();
     fireEvent.change(screen.getByLabelText("Filter"), { target: { value: "all" } });
-    const row = screen.getByText(/\/srv\/tool\.sh/).closest("li") as HTMLElement;
+    const row = (await screen.findByText(/\/srv\/tool\.sh/)).closest("li") as HTMLElement;
     fireEvent.click(within(row).getByRole("button", { name: "Wieder beachten" }));
     await waitFor(() => expect(posts(calls, "/findings/f2/reopen")).toHaveLength(1));
     expect(confirmDialog.mock.calls[0][0]).toContain("Der nächste Scan meldet die Datei wieder und verschiebt sie");
