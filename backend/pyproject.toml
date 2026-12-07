@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nodvard-deck"
-version = "0.15.1"
+version = "0.15.2"
 description = "Nodvard Deck — generischer Kern einer modularen Self-Hosting-Plattform."
 requires-python = ">=3.12"
 license = "PolyForm-Noncommercial-1.0.0"
@@ -31,15 +31,10 @@ dependencies = [
     "defusedxml>=0.7.1",
     "apscheduler>=3.10,<4",  # 4.x ist eine andere API
     "structlog>=24.1",
-    # ctx.http prüft die Zieladresse über ein eigenes Netz-Backend im Pool von httpx (ext/context.py, `_direct_transport`).
-    # Die Stelle ist intern: nur getestete Fassungen, sonst schaltet ein Update den Schutz ab statt ihn zu melden.
-    "httpx>=0.28,<0.29",
-    "httpcore>=1.0,<2",
-    # >=15: `connect(proxy=None)` (ext/context.py, ctx.http.websocket). Aeltere Versionen kennen das Keyword nicht
-    # und reichen es an loop.create_connection() weiter (TypeError); seit 15 nutzt connect() sonst Proxys aus der Umgebung.
-    # >=17: Die Prüfung der Zieladresse hängt an `connect.open_tcp_connection()`, das erst ab 17 so heißt; fehlt es in
-    # einer späteren Fassung, bricht ctx.http.websocket mit einem klaren Fehler ab.
-    "websockets>=17",
+    # Die Zielprüfung in ext/context.py nutzt interne Schnittstellen dieser getesteten Fassungen.
+    "httpx==0.28.1",
+    "httpcore==1.0.9",
+    "websockets==17.1",
     "python-multipart>=0.0.9",
     "pyjwt>=2.9",
     # Git-Abrufe nutzen FetchPackResult.object_format (ab 0.25).

@@ -148,6 +148,7 @@ function InfoView({ info, canRestart, busyUnit, onRestart, onTempLimitChanged }:
   const memPct = memUsed != null && info.mem_total ? (100 * memUsed) / info.mem_total : null;
   const swapPct = info.swap_total ? (100 * (info.swap_used ?? 0)) / info.swap_total : null;
   const security = (info.updates ?? []).filter((u) => u.security).length;
+  const load = info.load.map((l) => l.toFixed(2)).join(" / ");
   // Knöpfe nur, wo der Server den Neustart auch zulässt -- sonst käme die Rückfrage und danach eine Absage.
   const restartable = new Set(info.restartable_units ?? []);
   return (
@@ -168,7 +169,11 @@ function InfoView({ info, canRestart, busyUnit, onRestart, onTempLimitChanged }:
 
       <div className="mb-6 grid grid-cols-2 gap-3 lg:grid-cols-5">
         <Stat label="Läuft seit" value={formatUptime(info.uptime_s)} />
-        <Stat label="CPU" value={info.cpu_percent != null ? `${info.cpu_percent.toFixed(0)} %` : "?"} sub={`${info.cpus ?? "?"} Kerne · Last ${info.load.map((l) => l.toFixed(2)).join(" / ")}`} />
+        <Stat
+          label="CPU"
+          value={info.cpu_percent != null ? `${info.cpu_percent.toFixed(0)} %` : "Messung nicht verfügbar"}
+          sub={`${info.cpus ?? "?"} Kerne${load ? ` · Last ${load}` : ""}`}
+        />
         <Stat label="RAM" value={memPct != null ? `${memPct.toFixed(0)} %` : "?"} sub={`${formatBytes(memUsed)} von ${formatBytes(info.mem_total)}`} />
         <Stat label="Swap" value={swapPct != null ? `${swapPct.toFixed(0)} %` : "keiner"} sub={info.swap_total ? `${formatBytes(info.swap_used)} von ${formatBytes(info.swap_total)}` : undefined} />
         <Stat label="Temperatur" value={info.temperature_c != null ? `${info.temperature_c.toFixed(0)} °C` : "–"} tone={info.temperature_tone} />

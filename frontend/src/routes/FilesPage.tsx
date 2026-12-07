@@ -162,7 +162,9 @@ export function FilesPage(): JSX.Element {
   useEffect(() => setPreview(null), [sourceId, path]);
   const closePreview = useCallback(() => setPreview(null), []);
   const [query, setQuery] = useState("");
+  const [searchError, setSearchError] = useState<string | null>(null);
   const [searchHits, setSearchHits] = useState<SearchHit[] | null>(null);
+  const searchRequest = useRef(0);
   const [transferRunId, setTransferRunId] = useState<string | null>(null);
   const [uploadProgress, setUploadProgress] = useState<{ name: string; percent: number } | null>(null);
   const [draggingPath, setDraggingPath] = useState<string | null>(null);
@@ -476,12 +478,18 @@ export function FilesPage(): JSX.Element {
   }
 
   async function runSearch() {
-    if (!query.trim()) return;
+    const request = ++searchRequest.current;
+    if (!query.trim()) {
+      setSearchError("Bitte einen Suchbegriff eingeben.");
+      setSearchHits(null);
+      return;
+    }
+    setSearchError(null);
     try {
       const hits = await api.get<SearchHit[]>(`/files/search?q=${encodeURIComponent(query)}`);
-      setSearchHits(hits);
+      if (request === searchRequest.current) setSearchHits(hits);
     } catch (err) {
-      setMessage(`Fehler: ${err instanceof ApiError ? err.message : String(err)}`);
+      if (request === searchRequest.current) setMessage(`Fehler: ${err instanceof ApiError ? err.message : String(err)}`);
     }
   }
 
@@ -590,8 +598,16 @@ export function FilesPage(): JSX.Element {
           <input
             className="rounded bg-white/10 px-2 py-1 text-sm"
             placeholder="Suche über alle Quellen …"
+            aria-label="Suchbegriff"
+            aria-describedby={searchError ? "files-search-error" : undefined}
+            aria-invalid={Boolean(searchError)}
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              searchRequest.current++;
+              setQuery(e.target.value);
+              setSearchError(null);
+              setSearchHits(null);
+            }}
             onKeyDown={(e) => e.key === "Enter" && void runSearch()}
           />
           <button type="button" onClick={() => void runSearch()} className="rounded bg-white/10 px-2 py-1 text-xs hover:bg-white/20">
@@ -625,6 +641,7 @@ export function FilesPage(): JSX.Element {
             </>
           )}
         </div>
+        {searchError && <p id="files-search-error" role="alert" className="mb-2 text-sm text-red-400">{searchError}</p>}
         {message && <p className="mb-2 text-sm opacity-80">{message}</p>}
         {uploadProgress && (
           <div className="mb-2">

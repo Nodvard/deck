@@ -38,6 +38,12 @@ class ApiHandle(Protocol):
     Audit-Log, gültig nur in dieser Anfrage und in daraus mit `asyncio.create_task` gestarteten Tasks (alle Ausnahmen in
     docs/02 §3, „Wer vorschlägt“)."""
 
+    secret_change_confirmation: Any
+    """FastAPI-Dependency `Depends(ctx.api.secret_change_confirmation)`: eine Funktion
+    `await confirm(password, code, detail)`, die vor dem Ersetzen oder Löschen hinterlegter Zugangsdaten Passwort und
+    gegebenenfalls Zwei-Faktor-Code des Angemeldeten prüft wie der Tresor. `None` heißt bestätigt, sonst kommt die
+    fertige Antwort zurück (ohne Passwort 403 `confirm_required` mit `detail`). Ältere Kerne haben sie nicht."""
+
     def require_permission(self, permission: str) -> Any:
         """FastAPI-Dependency für ein persönliches Recht; ohne Anmeldung 401, ohne Recht 403."""
         ...
@@ -136,6 +142,10 @@ class CapabilitiesHandle(Protocol):
 
 class ActionsHandle(Protocol):
     def register(self, spec: ActionSpec) -> None: ...
+
+    async def check_permissions(self, permissions: Sequence[str]) -> None:
+        """Prüft Rechte der Erweiterung und der aufrufenden Nutzer, sonst `PermissionDenied`."""
+        ...
 
     def execution_id(self) -> str | None:
         """Kennung der gerade ausgeführten Aktion, außerhalb eines Executors `None`."""

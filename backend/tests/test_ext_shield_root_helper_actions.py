@@ -1251,6 +1251,26 @@ def _scanner_doing(base: Path, during: str) -> str:
 
 
 @pytest.mark.parametrize("way", ["neu", "alt"])
+def test_swapped_directory_does_not_block_the_next_quarantine(tmp_path, monkeypatch, way):
+    work = tmp_path / "work"
+    work.mkdir()
+    victim = work / "evil.sh"
+    victim.write_text("eicar")
+    swapped = work / "ersatz"
+    swapped.mkdir()
+    (swapped / "notizen").write_text("behalten")
+    path = _scanner_doing(tmp_path, f'if [ -d "{swapped}" ]; then rm -f "{victim}"; mv "{swapped}" "{victim}"; fi')
+    code, out = _quarantine(way, tmp_path, monkeypatch, path, str(victim), "f1_x")
+    assert code == 4
+    assert not (tmp_path / "q" / ".pruefen" / "f1_x").exists()
+    kept = next((tmp_path / "q").glob(".abgewiesen.*/f1_x"))
+    assert (kept / "notizen").read_text() == "behalten"
+    assert str(kept) in out
+    victim.write_text("eicar")
+    assert _quarantine(way, tmp_path, monkeypatch, _scanner(tmp_path), str(victim), "f1_x")[0] == 0
+
+
+@pytest.mark.parametrize("way", ["neu", "alt"])
 def test_a_file_swapped_in_during_the_check_stays_where_it_is(tmp_path, monkeypatch, way):
     """Früher prüfte ClamAV die Datei nur an ihrem Ort, verschoben wurde danach: Wem der Ordner gehört, der konnte sie in
     der Zwischenzeit (ohne clamd gut eine Minute) gegen eine andere tauschen, und die wanderte als root in die
@@ -1491,6 +1511,37 @@ def test_a_leftover_in_the_check_folder_is_never_overwritten(tmp_path):
     assert _run_new(helper, "quarantine", str(victim), "f1_evil.sh") == (5, av.QUARANTINE_CHECK_BUSY + "\n")
     assert victim.read_text() == "x5o eicar" and (checks / "f1_evil.sh").read_text() == "von vorhin"
     assert not (tmp_path / "q" / "f1_evil.sh").exists()
+
+
+@pytest.mark.parametrize("use_helper", [True, False])
+@pytest.mark.skipif(shutil.which("flock") is None, reason="braucht flock für die sichere Ablage")
+def test_quarantine_retries_with_a_leftover_directory_in_the_check_folder(tmp_path, monkeypatch, use_helper):
+    victim = tmp_path / "work" / "test.txt"
+    victim.parent.mkdir()
+    victim.write_text("x5o eicar")
+    qdir = tmp_path / "q"
+    checks = qdir / ".pruefen"
+    name = "f1_test.txt"
+    leftover = checks / name
+    leftover.mkdir(parents=True)
+    for folder in (qdir, checks):
+        folder.chmod(0o700)
+    (leftover / "alt.txt").write_text("von vorhin")
+
+    path = _scanner(tmp_path)
+    if use_helper:
+        code, output = _run_new(_helper(tmp_path, path=path), "quarantine", str(victim), name)
+    else:
+        av = _av()
+        monkeypatch.setattr(av, "QUARANTINE_DIR", str(qdir))
+        code, output = _run_old(av.quarantine_command(str(victim), name), env_path=path)
+
+    assert code == 0, output
+    assert (qdir / name).is_file()
+    assert not victim.exists()
+    assert not leftover.exists()
+    [kept] = qdir.glob(".abgewiesen.*")
+    assert (kept / name / "alt.txt").read_text() == "von vorhin"
 
 
 def _unsafe_quarantine(base: Path, kind: str) -> Path:

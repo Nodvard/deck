@@ -26,6 +26,7 @@ from nodvard_sdk import (
     Actor,
     CertificateMismatch,
     ConnectionReceiver,
+    ConnectionReceiverWithSecretConfirmation,
     PeerCertificate,
     SecretNotOwned,
     same_target,
@@ -103,6 +104,7 @@ DEFAULT_PORT = 8006
 CALL_TIMEOUT_S = 20.0
 CERT_TIMEOUT_S = 10.0
 TFA_TTL_S = 180
+CONFIRM_TTL_S = 180
 MAX_TOKEN_TRIES = 50
 
 # Höchstens so viele Versuche je Ziel (Adresse und Port) in `ATTEMPT_WINDOW_S`, egal, wer es versucht.
@@ -128,6 +130,15 @@ MAX_PRIVILEGES = 200
 # ---------------------------------------------------------------------------
 # Fehler: feste Sätze, feste Codes
 # ---------------------------------------------------------------------------
+
+CONFIRM_TEXT = (
+    "Für diese Verbindung sind schon Zugangsdaten hinterlegt. Zum Ersetzen bitte das Passwort von Nodvard Deck "
+    "eingeben. An Proxmox wurde noch nichts gesendet."
+)
+CONFIRM_AFTER_LOGIN_TEXT = (
+    "Unter diesem Kurznamen sind schon Zugangsdaten hinterlegt. Zum Ersetzen bitte das Passwort von Nodvard Deck "
+    "eingeben. Die Anmeldung bei Proxmox ist abgeschlossen. In Proxmox wurde nichts angelegt."
+)
 
 _ERRORS: dict[str, tuple[int, str]] = {
     "invalid_address": (400, "Die Adresse ist ungültig. Beispiel: https://192.168.2.10:8006"),
@@ -188,6 +199,7 @@ _ERRORS: dict[str, tuple[int, str]] = {
     ),
     "tfa_wrong": (400, "Der Code stimmt nicht oder ist abgelaufen. Gib Passwort und einen neuen Code noch einmal ein."),
     "tfa_expired": (409, "Die Anmeldung ist abgelaufen. Gib das Passwort noch einmal ein."),
+    "confirmation_expired": (409, "Die Anmeldung bei Proxmox ist abgelaufen. Verbinde dich noch einmal."),
     "not_allowed": (
         403,
         ("Dieses Proxmox-Konto darf keine Benutzer, Rollen oder API-Token anlegen. Nimm root@pam oder ein Konto mit "
@@ -208,6 +220,12 @@ _ERRORS: dict[str, tuple[int, str]] = {
          "Einstellungen → Tresor, mit deinem Passwort und, wenn Zwei-Faktor an ist, dem Code aus der App (API: "
          "DELETE /api/v1/secrets/{id} mit current_password). In Nodvard Deck wurde nichts gespeichert."),
     ),
+    "secret_unconfirmed": (
+        409,
+        ("Für die Verbindung „{name}“ sind inzwischen Zugangsdaten hinterlegt. Bitte noch einmal verbinden und mit dem "
+         "Passwort von Nodvard Deck bestätigen. In Nodvard Deck wurde nichts gespeichert."),
+    ),
+    "confirm_required": (403, CONFIRM_TEXT),
     "connection_failed": (502, "Die Verbindung zu Proxmox ist fehlgeschlagen. Bitte versuche es noch einmal."),
 }
 CODES = frozenset(_ERRORS)
@@ -281,6 +299,44 @@ class PasswordConnectError(Exception):
             body["retry_after"] = self.retry_after
             headers["Retry-After"] = str(self.retry_after)
         return JSONResponse(body, status_code=self.status, headers=headers)
+
+
+class _Unconfirmed(PasswordConnectError):
+    """Die Bestätigung mit dem Passwort von Nodvard Deck fehlt oder stimmt nicht; die Antwort kommt vom Kern."""
+
+    def __init__(self, refusal: Any) -> None:
+        super().__init__("confirm_required")
+        self.refusal = refusal
+
+    def extended(self, **_kwargs: Any) -> PasswordConnectError:
+        return self
+
+    def response(self) -> Any:
+        return self.refusal
+
+
+class _Confirmation:
+    """Passwort und Code von Nodvard Deck aus der Anfrage, geprüft erst, wenn ein hinterlegtes Token ersetzt oder
+    gelöscht würde, und dann nur einmal."""
+
+    def __init__(self, check: Any, password: str = "", code: str = "", *, confirmed: bool = False) -> None:
+        self._check = check
+        self._password = password
+        self._code = code
+        self.done = confirmed
+
+    @property
+    def offered(self) -> bool:
+        return bool(self._password)
+
+    async def require(self, detail: str = CONFIRM_TEXT) -> None:
+        if self.done:
+            return
+        refusal = None if self._check is None else await self._check(self._password, self._code, detail)
+        self._password = self._code = ""
+        if self._check is None or refusal is not None:
+            raise _Unconfirmed(refusal if refusal is not None else PasswordConnectError("confirm_required").response())
+        self.done = True
 
 
 def _wait_text(seconds: int) -> str:
@@ -366,6 +422,7 @@ def reset_state() -> None:
     """Nur für Tests."""
     _busy.clear()
     _pending.clear()
+    _pending_confirmations.clear()
     for window in (_per_target, _per_user, _requests_per_user, _refusals_logged):
         window.reset()
 
@@ -485,11 +542,10 @@ def _certificate_out(cert: PeerCertificate) -> dict[str, Any]:
     }
 
 
-async def _backup_receivers(ctx: Any) -> list[Any]:
-    """Der Empfänger von "Proxmox-Backups" (leer, wenn die Erweiterung aus ist oder es sie nicht gibt). Erweiterungen
-    importieren einander nicht und das Geheimnis geht nicht über den Ereignis-Bus, darum `ConnectionReceiver`."""
+async def _backup_receivers(ctx: Any, protocol: type = ConnectionReceiverWithSecretConfirmation) -> list[Any]:
+    """Empfänger von Proxmox-Backups für das angefragte Protokoll."""
     try:
-        receivers = await ctx.capabilities.query(ConnectionReceiver)
+        receivers = await ctx.capabilities.query(protocol)
     except Exception as exc:  # noqa: BLE001 - ohne Empfänger einfach ohne Backup-Zugang
         ctx.logger.warning("Proxmox mit Passwort verbinden: Proxmox-Backups nicht abfragbar (%s)", type(exc).__name__)
         return []
@@ -622,15 +678,34 @@ class _Pending:
     """Die Zwei-Faktor-Aufforderung von Proxmox (ein halbes Ticket), nie in `repr`."""
     kinds: tuple[str, ...]
     expires: float
+    secret_change_confirmed: bool = False
 
 
 _pending: dict[str, _Pending] = {}
+
+
+@dataclass
+class _PendingConfirmation:
+    flow: str = field(repr=False)
+    api: _Proxmox = field(repr=False)
+    target: _Target
+    name: str
+    trusted: bool
+    access: str
+    backups: bool | None
+    expires: float
+    detail: dict[str, Any]
+
+
+_pending_confirmations: dict[str, _PendingConfirmation] = {}
 
 
 def _drop_expired() -> None:
     now = time.monotonic()
     for key in [k for k, p in _pending.items() if p.expires <= now]:
         del _pending[key]
+    for key in [k for k, p in _pending_confirmations.items() if p.expires <= now]:
+        del _pending_confirmations[key]
 
 
 # ---------------------------------------------------------------------------
@@ -720,7 +795,7 @@ async def _guarded(ctx: Any, actor: Actor, run: _Run, step: Any) -> dict[str, An
         if created and not problem.created:
             problem = problem.extended(created=created)
         ctx.logger.info("Proxmox mit Passwort verbinden: %s", problem.code)
-        if (run.sent or problem.code in _ALWAYS_AUDITED) and problem.audit:
+        if (run.sent or problem.code in _ALWAYS_AUDITED or isinstance(problem, _Unconfirmed)) and problem.audit:
             await _audit(ctx, actor, run, outcome="failure", code=problem.code)
         raise problem
     assert result is not None
@@ -733,20 +808,20 @@ async def _guarded(ctx: Any, actor: Actor, run: _Run, step: Any) -> dict[str, An
 
 async def start(
     ctx: Any, actor: Actor, *, base_url: str, username: str, password: SecretStr, name: str | None,
-    fingerprint: str | None, access: str, backups: bool | None = None,
+    fingerprint: str | None, access: str, backups: bool | None = None, confirmation: _Confirmation | None = None,
 ) -> dict[str, Any]:
     """Anmelden und alles anlegen, oder, wenn Proxmox einen zweiten Faktor verlangt, `tfa_required` mit einer
-    Vorgangsnummer zurück (`finish_tfa`)."""
+    Vorgangsnummer zurück (`finish_tfa`). Ein hinterlegtes Token ersetzt oder löscht nur ein Lauf mit `confirmation`."""
     run = _Run()
     return await _guarded(ctx, actor, run, _start(
         ctx, actor, run, base_url=base_url, username=username, password=password, name=name, fingerprint=fingerprint,
-        access=access, backups=backups,
+        access=access, backups=backups, confirmation=confirmation or _Confirmation(None),
     ))
 
 
 async def _start(
     ctx: Any, actor: Actor, run: _Run, *, base_url: str, username: str, password: SecretStr, name: str | None,
-    fingerprint: str | None, access: str, backups: bool | None,
+    fingerprint: str | None, access: str, backups: bool | None, confirmation: _Confirmation,
 ) -> dict[str, Any]:
     _throttle(actor.id)
     with _exclusive():
@@ -765,8 +840,12 @@ async def _start(
         settings = await ctx.settings.get()
         connections = list(settings.get("connections") or [])
         plan = _plan(connections, target, wanted_name)
+        # Vor dem Passwort für Proxmox; wer schon bestätigt mitschickt (nach einer Rückfrage), wird gleich geprüft.
+        if confirmation.offered or await _secret_at_stake(ctx, plan.name, target, backups):
+            await confirmation.require()
         if plan.name is not None:
-            await _clear_orphan_secret(ctx, plan.name, connections)  # vor dem Passwort: ein fremdes Geheimnis stoppt hier
+            # Vor dem Passwort: ein fremdes Geheimnis stoppt hier.
+            await _clear_orphan_secret(ctx, plan.name, connections, confirmed=confirmation.done)
         # Zuerst nur das Zertifikat lesen (nichts wird gesendet). Gilt es nach den Zertifizierungsstellen, reicht das; sonst
         # muss die Person genau diesen Fingerabdruck bestätigt haben.
         cert = await _read_certificate(ctx, target.base_url)
@@ -777,6 +856,7 @@ async def _start(
         run.detail["certificate"] = _CERT_PINNED if pin is not None else _CERT_TRUSTED
         run.detail["fingerprint"] = cert.sha256
         _claim_attempt(actor.id, target.key, cert.sha256)
+        _pending_confirmations.pop(actor.id, None)
         # Immer gepinnt, auch bei einem anerkannten Zertifikat (dann auf das eben streng geprüfte): Zeigt der Server
         # inzwischen ein anderes, scheitert der Handshake, bevor das Passwort hinausgeht. So bleibt der ganze Ablauf über
         # Clients ohne Cookie-Speicher an genau dieses Zertifikat gebunden.
@@ -802,6 +882,7 @@ async def _start(
                 user_id=actor.id, api=api, target=target, trusted=cert.trusted,
                 username=str(data.get("username") or user), plan=plan, access=access, backups=backups,
                 challenge=str(ticket), kinds=kinds, expires=time.monotonic() + TFA_TTL_S,
+                secret_change_confirmed=confirmation.done,
             )
             run.detail["tfa"] = True
             return {"status": "tfa_required", "tfa": {"flow": flow, "kinds": list(kinds), "expires_in_s": TFA_TTL_S}}
@@ -809,7 +890,10 @@ async def _start(
         if auth is None:
             raise PasswordConnectError("proxmox_error")
         api.auth = auth
-        return await _set_up(ctx, api, target, trusted=cert.trusted, plan=plan, access=access, backups=backups, run=run)
+        return await _finish_login(
+            ctx, actor, api, target, trusted=cert.trusted, plan=plan, access=access, backups=backups, run=run,
+            confirmation=confirmation,
+        )
 
 
 _CERT_PINNED = "Fingerabdruck bestätigt"
@@ -838,13 +922,15 @@ async def _fresh_certificate(ctx: Any, base_url: str) -> PeerCertificate | None:
         return None
 
 
-async def finish_tfa(ctx: Any, actor: Actor, *, flow: str, code: SecretStr, kind: str) -> dict[str, Any]:
+async def finish_tfa(ctx: Any, actor: Actor, *, flow: str, code: SecretStr, kind: str, check: Any = None) -> dict[str, Any]:
     """Zweiter Schritt: Code zur gemerkten Aufforderung schicken (nie noch einmal das Passwort)."""
     run = _Run()
-    return await _guarded(ctx, actor, run, _finish_tfa(ctx, actor, run, flow=flow, code=code, kind=kind))
+    return await _guarded(ctx, actor, run, _finish_tfa(ctx, actor, run, flow=flow, code=code, kind=kind, check=check))
 
 
-async def _finish_tfa(ctx: Any, actor: Actor, run: _Run, *, flow: str, code: SecretStr, kind: str) -> dict[str, Any]:
+async def _finish_tfa(
+    ctx: Any, actor: Actor, run: _Run, *, flow: str, code: SecretStr, kind: str, check: Any,
+) -> dict[str, Any]:
     _throttle(actor.id)
     with _exclusive():
         _drop_expired()
@@ -878,9 +964,58 @@ async def _finish_tfa(ctx: Any, actor: Actor, run: _Run, *, flow: str, code: Sec
         if auth is None:
             raise PasswordConnectError("proxmox_error")
         api.auth = auth
+        _pending_confirmations.pop(actor.id, None)
+        return await _finish_login(
+            ctx, actor, api, pending.target, trusted=pending.trusted, plan=pending.plan, access=pending.access,
+            backups=pending.backups, run=run, confirmation=_Confirmation(check, confirmed=pending.secret_change_confirmed),
+        )
+
+
+async def _finish_login(
+    ctx: Any, actor: Actor, api: _Proxmox, target: _Target, *, trusted: bool, plan: _Plan, access: str,
+    backups: bool | None, run: _Run, confirmation: _Confirmation,
+) -> dict[str, Any]:
+    name = plan.name or _derive_name(await _proxmox_name(api), list((await ctx.settings.get()).get("connections") or []))
+    if await _secret_at_stake(ctx, name, target, backups):
+        run.detail["connection"] = name
+        try:
+            await confirmation.require(CONFIRM_AFTER_LOGIN_TEXT)
+        except _Unconfirmed as exc:
+            body = json.loads(exc.refusal.body)
+            if body.get("code") == "confirm_required":
+                flow = token_bytes.token_urlsafe(24)
+                _pending_confirmations[actor.id] = _PendingConfirmation(
+                    flow=flow, api=api, target=target, name=name, trusted=trusted, access=access, backups=backups,
+                    expires=time.monotonic() + CONFIRM_TTL_S, detail=dict(run.detail),
+                )
+                asyncio.get_running_loop().call_later(CONFIRM_TTL_S, _drop_expired)
+                body["confirmation"] = {"flow": flow, "expires_in_s": CONFIRM_TTL_S}
+                exc.refusal = JSONResponse(body, status_code=exc.refusal.status_code)
+            raise
+    return await _set_up(
+        ctx, api, target, trusted=trusted, name=name, access=access, backups=backups, run=run, confirmation=confirmation,
+    )
+
+
+async def _resume_confirmation(
+    ctx: Any, actor: Actor, run: _Run, *, flow: str, confirmation: _Confirmation,
+) -> dict[str, Any]:
+    _throttle(actor.id)
+    with _exclusive():
+        _drop_expired()
+        pending = _pending_confirmations.get(actor.id)
+        if pending is None or pending.flow != flow:
+            raise PasswordConnectError("confirmation_expired")
+        run.detail.update(pending.detail)
+        await confirmation.require(CONFIRM_AFTER_LOGIN_TEXT)
+        _pending_confirmations.pop(actor.id, None)
+        if pending.expires <= time.monotonic():
+            raise PasswordConnectError("confirmation_expired")
+        connections = list((await ctx.settings.get()).get("connections") or [])
+        _plan(connections, pending.target, pending.name)
         return await _set_up(
-            ctx, api, pending.target, trusted=pending.trusted, plan=pending.plan, access=pending.access,
-            backups=pending.backups, run=run,
+            ctx, pending.api, pending.target, trusted=pending.trusted, name=pending.name, access=pending.access,
+            backups=pending.backups, run=run, confirmation=confirmation,
         )
 
 
@@ -1147,13 +1282,18 @@ async def _proxmox_name(api: _Proxmox) -> str:
     return "proxmox"
 
 
-async def _clear_orphan_secret(ctx: Any, name: str, connections: Sequence[Any]) -> None:
+async def _clear_orphan_secret(ctx: Any, name: str, connections: Sequence[Any], *, confirmed: bool) -> None:
     """Eine neue Verbindung startet ohne Geheimnis, wie beim Anlegen von Hand (`add_connection`): ein Geheimnis unter
-    ihrem Label gehört zu einer inzwischen entfernten Verbindung und geht weg. Ein fremdes (etwa von Hand im Tresor) bricht
-    den Ablauf ab, bevor etwas gespeichert ist (`secret_foreign`), beim angegebenen Kurznamen schon vor dem Passwort."""
+    ihrem Label gehört zu einer inzwischen entfernten Verbindung und geht weg, nur `confirmed`. Ein fremdes (etwa von
+    Hand im Tresor) bricht den Ablauf ab, bevor etwas gespeichert ist (`secret_foreign`), beim angegebenen Kurznamen
+    schon vor dem Passwort."""
     if any(isinstance(c, dict) and c.get("name") == name for c in connections):
         return
     label = f"{TOKEN_LABEL}:{name}"
+    if not confirmed:
+        if await ctx.secrets.exists(label):
+            raise PasswordConnectError("secret_unconfirmed", name=name)
+        return
     foreign = False
     try:
         await ctx.secrets.delete(label)
@@ -1161,6 +1301,23 @@ async def _clear_orphan_secret(ctx: Any, name: str, connections: Sequence[Any]) 
         foreign = True
     if foreign:
         raise PasswordConnectError("secret_foreign", name=label)
+
+
+async def _secret_at_stake(ctx: Any, name: str | None, target: _Target, backups: bool | None) -> bool:
+    """Ob der Lauf ein hinterlegtes Token ersetzen oder löschen würde, hier oder in Proxmox-Backups (`name` `None`:
+    noch nicht abgeleitet)."""
+    if name is not None and await ctx.secrets.exists(f"{TOKEN_LABEL}:{name}"):
+        return True
+    if backups is False:
+        return False
+    receivers = await _backup_receivers(ctx)
+    if not receivers:
+        return False
+    try:
+        return bool(await receivers[0].stored_secret_at_stake(name=name, base_url=target.base_url))
+    except Exception as exc:  # noqa: BLE001 - im Zweifel nachfragen
+        ctx.logger.warning("Proxmox-Backups: Pruefung der Zugangsdaten fehlgeschlagen (%s)", type(exc).__name__)
+        return True
 
 
 # --- Zugang für Proxmox-Backups ----------------------------------------------------------------------------------
@@ -1350,7 +1507,7 @@ async def tokens_in_use(ctx: Any) -> tuple[set[str], bool]:
         str(c.get("token_id")) for c in settings.get("connections") or [] if isinstance(c, dict) and c.get("token_id")
     }
     asked = False
-    for receiver in await _backup_receivers(ctx):
+    for receiver in await _backup_receivers(ctx, ConnectionReceiver):
         try:
             in_use |= {str(t) for t in await receiver.received_token_ids()}
             asked = True
@@ -1424,8 +1581,8 @@ def _start_discovery(ctx: Any) -> bool:
 
 
 async def _set_up(
-    ctx: Any, api: _Proxmox, target: _Target, *, trusted: bool, plan: _Plan, access: str, backups: bool | None,
-    run: _Run,
+    ctx: Any, api: _Proxmox, target: _Target, *, trusted: bool, name: str, access: str, backups: bool | None,
+    run: _Run, confirmation: _Confirmation,
 ) -> dict[str, Any]:
     """Legt Rolle, Benutzer, Token und Berechtigungen an (idempotent), liest einmal mit dem neuen Token und trägt erst dann
     Verbindung und Geheimnis ein. `backups`: `True` auch Proxmox-Backups verbinden (ist es aus, sagt die Antwort das),
@@ -1463,13 +1620,11 @@ async def _set_up(
     if privsep_off:
         run.detail["privsep_off"] = privsep_off
 
-    # Name der Verbindung (vor dem Anlegen des Tokens, damit es danach nichts mehr zu entscheiden gibt).
     settings = await ctx.settings.get()
     connections = list(settings.get("connections") or [])
-    name = plan.name or _derive_name(await _proxmox_name(api), connections)
     full_token_id = f"{PVE_USER}!{token_name}"
     run.detail.update({"connection": name, "token_id": full_token_id})
-    await _clear_orphan_secret(ctx, name, connections)
+    await _clear_orphan_secret(ctx, name, connections, confirmed=confirmation.done)
 
     # Proxmox-Backups: erst fragen, ob es den Zugang übernehmen kann, angelegt wird dafür erst danach.
     receiver: Any = None
@@ -1510,6 +1665,7 @@ async def _set_up(
         try:
             replaced = await _save(
                 ctx, name=name, base_url=target.base_url, token_id=full_token_id, token_value=token_value, pin=pin,
+                confirmed=confirmation.done,
             )
         except PasswordConnectError:
             raise
@@ -1535,6 +1691,7 @@ async def _set_up(
             received = await backup.receiver.receive_connection(
                 name=name, base_url=target.base_url, token_id=backup.token.token_id,
                 token_secret=SecretStr(backup.token_value), tls_insecure_skip_verify=False, pinned_sha256=pin,
+                secret_change_confirmed=confirmation.done,
             )
         except asyncio.CancelledError:
             raise
@@ -1644,11 +1801,15 @@ async def _set_up(
     }
 
 
-async def _save(ctx: Any, *, name: str, base_url: str, token_id: str, token_value: str, pin: str | None) -> str | None:
+async def _save(
+    ctx: Any, *, name: str, base_url: str, token_id: str, token_value: str, pin: str | None, confirmed: bool,
+) -> str | None:
     """Verbindung und Token-Geheimnis eintragen wie das Einstellungsformular (erst die Verbindung, dann das Geheimnis).
     Liefert die bisherige Token-ID, wenn eine vorhandene Verbindung einen neuen Zugang bekam. `pin`: der bestätigte
-    Fingerabdruck eines nicht anerkannten Zertifikats."""
+    Fingerabdruck eines nicht anerkannten Zertifikats. Ein hinterlegtes Geheimnis ersetzt oder löscht es nur `confirmed`."""
     label = f"{TOKEN_LABEL}:{name}"
+    if not confirmed and await ctx.secrets.exists(label):
+        raise PasswordConnectError("secret_unconfirmed", name=name)
     settings = await ctx.settings.get()
     before = [dict(c) for c in settings.get("connections") or [] if isinstance(c, dict)]
     connections = [dict(c) for c in before]
@@ -1672,8 +1833,8 @@ async def _save(ctx: Any, *, name: str, base_url: str, token_id: str, token_valu
         replaced = str(existing.get("token_id") or "") or None
         existing.pop(FINGERPRINT_FIELD, None)
         existing.update({"token_id": token_id, **tls, "enabled": True})
-    keep_secret = existing is not None and await ctx.secrets.exists(label)
-    if not keep_secret:
+    keep_secret = confirmed and existing is not None and await ctx.secrets.exists(label)
+    if confirmed and not keep_secret:
         # Ein Geheimnis unter diesem Namen gehört zu einer entfernten Verbindung (anderes Ziel): weg, bevor sich etwas
         # ändert. Ein fremdes (etwa von Hand im Tresor) wird nie angefasst und bricht hier ab.
         foreign = False
@@ -1704,6 +1865,8 @@ async def _save(ctx: Any, *, name: str, base_url: str, token_id: str, token_valu
             ctx.logger.warning("Proxmox mit Passwort verbinden: alter Stand nicht wiederhergestellt (%s)", type(exc).__name__)
         if isinstance(problem, SecretNotOwned):
             raise PasswordConnectError("secret_foreign", name=label)
+        if not confirmed and await ctx.secrets.exists(label):
+            raise PasswordConnectError("secret_unconfirmed", name=name)
         raise problem
     return replaced if replaced != token_id else None
 
@@ -1733,6 +1896,10 @@ class ConnectIn(BaseModel):
     backups: bool | None = None
     """Auch einen Zugang für Proxmox-Backups anlegen: `true` (ist die Erweiterung aus, sagt die Antwort das), `false`
     (nicht), ohne Angabe: wenn die Erweiterung an ist."""
+    current_password: SecretStr = Field(default=SecretStr(""), max_length=1024)
+    """Passwort von Nodvard Deck, nur nötig, wenn hinterlegte Zugangsdaten ersetzt oder gelöscht würden (sonst 403
+    `confirm_required`)."""
+    totp_code: str = Field(default="", max_length=64)
 
 
 class TfaIn(BaseModel):
@@ -1743,10 +1910,16 @@ class TfaIn(BaseModel):
     kind: Literal["totp", "recovery", "yubico"] = "totp"
 
 
+class ConfirmIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    flow: str = Field(max_length=64)
+    current_password: SecretStr = Field(default=SecretStr(""), max_length=1024)
+    totp_code: str = Field(default="", max_length=64)
+
+
 def build_router(ctx: ExtensionContext) -> APIRouter:
-    """`POST /connect/certificate`, `POST /connect`, `POST /connect/tfa` und `GET /connections/{name}/old-tokens`, mit
-    derselben Berechtigung wie die übrigen Verbindungs-Routen (`secrets.write`, Admin/Owner): sie schreiben dasselbe bzw.
-    zeigen Zugänge."""
+    """Einrichtungsrouten mit derselben Berechtigung wie die übrigen Verbindungsrouten (`secrets.write`)."""
     router = APIRouter()
 
     @router.post("/connect/certificate")
@@ -1757,19 +1930,44 @@ def build_router(ctx: ExtensionContext) -> APIRouter:
             return exc.response()
 
     @router.post("/connect")
-    async def connect_with_password(payload: ConnectIn, actor: Actor = Depends(ctx.api.current_actor)) -> Any:  # noqa: B008
+    async def connect_with_password(
+        payload: ConnectIn,
+        actor: Actor = Depends(ctx.api.current_actor),  # noqa: B008
+        check: Any = Depends(ctx.api.secret_change_confirmation),  # noqa: B008
+    ) -> Any:
+        confirmation = _Confirmation(check, payload.current_password.get_secret_value(), payload.totp_code)
         try:
             return await start(
                 ctx, actor, base_url=payload.base_url, username=payload.username, password=payload.password,
                 name=payload.name, fingerprint=payload.fingerprint, access=payload.access, backups=payload.backups,
+                confirmation=confirmation,
             )
         except PasswordConnectError as exc:
             return exc.response()
 
     @router.post("/connect/tfa")
-    async def connect_tfa(payload: TfaIn, actor: Actor = Depends(ctx.api.current_actor)) -> Any:  # noqa: B008
+    async def connect_tfa(
+        payload: TfaIn,
+        actor: Actor = Depends(ctx.api.current_actor),  # noqa: B008
+        check: Any = Depends(ctx.api.secret_change_confirmation),  # noqa: B008
+    ) -> Any:
         try:
-            return await finish_tfa(ctx, actor, flow=payload.flow, code=payload.code, kind=payload.kind)
+            return await finish_tfa(ctx, actor, flow=payload.flow, code=payload.code, kind=payload.kind, check=check)
+        except PasswordConnectError as exc:
+            return exc.response()
+
+    @router.post("/connect/confirm")
+    async def connect_confirm(
+        payload: ConfirmIn,
+        actor: Actor = Depends(ctx.api.current_actor),  # noqa: B008
+        check: Any = Depends(ctx.api.secret_change_confirmation),  # noqa: B008
+    ) -> Any:
+        confirmation = _Confirmation(check, payload.current_password.get_secret_value(), payload.totp_code)
+        run = _Run()
+        try:
+            return await _guarded(
+                ctx, actor, run, _resume_confirmation(ctx, actor, run, flow=payload.flow, confirmation=confirmation),
+            )
         except PasswordConnectError as exc:
             return exc.response()
 

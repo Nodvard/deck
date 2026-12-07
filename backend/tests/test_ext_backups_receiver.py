@@ -114,6 +114,7 @@ async def test_an_existing_connection_to_the_same_server_keeps_its_name_and_gets
     )
     first = await ctx.secrets.create(label="backups-token:alt", kind="generic", value="alter-wert")
     result = await receiver.receive_connection(
+        secret_change_confirmed=True,
         name="pve1", base_url="https://192.168.2.10:8006/", token_id="nodvard@pve!deck-backup",
         token_secret=SecretStr("neuer-wert"), tls_insecure_skip_verify=False,
     )
@@ -144,6 +145,7 @@ async def test_if_storing_fails_the_old_state_stays(client, db_session, test_set
     monkeypatch.setattr(ctx.secrets, "replace", broken)
     with pytest.raises(RuntimeError):
         await receiver.receive_connection(
+            secret_change_confirmed=True,
             name="pve1", base_url=URL, token_id="nodvard@pve!deck-backup-2", token_secret=SecretStr("neu"),
             tls_insecure_skip_verify=True,
         )
@@ -170,6 +172,7 @@ async def test_a_strict_connection_is_never_switched_to_allow_self_signed_certif
     receiver, ctx = await _receiver(client, db_session, test_settings, [strict])
     await ctx.secrets.create(label="backups-token:pve1", kind="generic", value="alt")
     result = await receiver.receive_connection(
+        secret_change_confirmed=True,
         name="pve1", base_url=URL, token_id="nodvard-backup@pve!deck", token_secret=SecretStr("neu"),
         tls_insecure_skip_verify=True,
     )
@@ -225,12 +228,14 @@ async def test_a_foreign_secret_is_never_touched_and_nothing_changes(client, db_
     # Neue Verbindung: faellt vor jeder Aenderung auf.
     with pytest.raises(SecretNotOwned):
         await receiver.receive_connection(
+            secret_change_confirmed=True,
             name="pve1", base_url=URL, token_id="nodvard-backup@pve!deck", token_secret=SecretStr("neu"),
             tls_insecure_skip_verify=True,
         )
     # Vorhandene Verbindung: faellt beim Ersetzen auf, die Einstellungen kommen zurueck.
     with pytest.raises(SecretNotOwned):
         await receiver.receive_connection(
+            secret_change_confirmed=True,
             name="pve2", base_url=old["base_url"], token_id="nodvard-backup@pve!deck", token_secret=SecretStr("neu"),
             tls_insecure_skip_verify=True,
         )
@@ -272,6 +277,7 @@ async def test_a_new_confirmed_fingerprint_replaces_the_old_one(client, db_sessi
     )
     await ctx.secrets.create(label="backups-token:pve1", kind="generic", value="alt")
     result = await receiver.receive_connection(
+        secret_change_confirmed=True,
         name="pve1", base_url=URL, token_id="nodvard-backup@pve!deck", token_secret=SecretStr("neu"),
         tls_insecure_skip_verify=False, pinned_sha256=PIN_A,
     )
@@ -294,6 +300,7 @@ async def test_a_remembered_fingerprint_is_never_weakened_without_a_new_one(clie
     )
     await ctx.secrets.create(label="backups-token:pve1", kind="generic", value="alt")
     result = await receiver.receive_connection(
+        secret_change_confirmed=True,
         name="pve1", base_url=URL, token_id="nodvard-backup@pve!deck", token_secret=SecretStr("neu"),
         tls_insecure_skip_verify=True,
     )
@@ -331,3 +338,78 @@ async def test_a_name_used_twice_gets_no_token(client, db_session, test_settings
     assert type(refused.value).__name__ == "ConnectionRefused"
     assert await _connections(db_session) == twice
     assert not await ctx.secrets.exists("backups-token:pve1")
+
+
+@pytest.mark.asyncio
+async def test_a_stored_token_is_only_replaced_with_the_confirmation(client, db_session, test_settings):
+    old = {"name": "alt", "base_url": URL, "token_id": "nodvard-backup@pve!alt"}
+    receiver, ctx = await _receiver(client, db_session, test_settings, [old])
+    await ctx.secrets.create(label="backups-token:alt", kind="generic", value="alter-wert")
+    assert await receiver.stored_secret_at_stake(name=None, base_url="https://192.168.2.10:8006/") is True
+    with pytest.raises(Exception, match="Passwort von Nodvard Deck"):
+        await receiver.receive_connection(
+            name="pve1", base_url=URL, token_id="nodvard-backup@pve!deck", token_secret=SecretStr("neu"),
+            tls_insecure_skip_verify=False,
+        )
+    assert await _connections(db_session) == [old]
+    assert await _secret(ctx, "backups-token:alt") == "alter-wert"
+    assert await _audit(db_session) == []
+
+
+@pytest.mark.asyncio
+async def test_receiving_without_confirmation_preserves_a_token_after_a_stale_read(
+    client, db_session, test_settings, monkeypatch,
+):
+    old = {"name": "pve1", "base_url": URL, "token_id": "nodvard-backup@pve!alt"}
+    receiver, ctx = await _receiver(client, db_session, test_settings, [old])
+    label = "backups-token:pve1"
+    await ctx.secrets.create(label=label, kind="generic", value="alter-wert")
+    exists = ctx.secrets.exists
+    stale_read = True
+
+    async def exists_after_stale_read(label):
+        nonlocal stale_read
+        if stale_read:
+            stale_read = False
+            return False
+        return await exists(label)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ctx.secrets, "exists", exists_after_stale_read)
+        with pytest.raises(Exception, match="Passwort von Nodvard Deck"):
+            await receiver.receive_connection(
+                name="pve1", base_url=URL, token_id="nodvard-backup@pve!deck", token_secret=SecretStr("neu"),
+                tls_insecure_skip_verify=False,
+            )
+    assert await _connections(db_session) == [old]
+    assert await _secret(ctx, label) == "alter-wert"
+    assert await _audit(db_session) == []
+
+
+@pytest.mark.asyncio
+async def test_an_old_token_under_the_name_is_only_removed_with_the_confirmation(client, db_session, test_settings):
+    receiver, ctx = await _receiver(client, db_session, test_settings, [])
+    await ctx.secrets.create(label="backups-token:pve1", kind="generic", value="alter-wert")
+    assert await receiver.stored_secret_at_stake(name="pve1", base_url=URL) is True
+    assert await receiver.stored_secret_at_stake(name=None, base_url=URL) is False
+    with pytest.raises(Exception, match="Passwort von Nodvard Deck"):
+        await receiver.receive_connection(
+            name="pve1", base_url=URL, token_id="nodvard-backup@pve!deck", token_secret=SecretStr("neu"),
+            tls_insecure_skip_verify=False,
+        )
+    assert await _connections(db_session) == []
+    assert await _secret(ctx, "backups-token:pve1") == "alter-wert"
+
+    await receiver.receive_connection(
+        name="pve1", base_url=URL, token_id="nodvard-backup@pve!deck", token_secret=SecretStr("neu"),
+        tls_insecure_skip_verify=False, secret_change_confirmed=True,
+    )
+    assert await _secret(ctx, "backups-token:pve1") == "neu"
+
+
+@pytest.mark.asyncio
+async def test_without_a_stored_token_nothing_is_at_stake(client, db_session, test_settings):
+    old = {"name": "alt", "base_url": URL, "token_id": "nodvard-backup@pve!alt"}
+    receiver, _ctx = await _receiver(client, db_session, test_settings, [old])
+    assert await receiver.stored_secret_at_stake(name=None, base_url=URL) is False
+    assert await receiver.stored_secret_at_stake(name="pve1", base_url="https://192.168.2.11:8006") is False

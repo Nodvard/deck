@@ -22,7 +22,12 @@ verfügbar ist. Sie erfassen veröffentlichte Sicherheitsupdates; noch nicht ver
 Meldungen ohne zuordenbare CVE sind damit nicht vollständig abgedeckt.
 Debian wird nach Distributionscodename abgeglichen, Ubuntu über die offiziellen JSON-Daten im OSV-Archiv.
 Ubuntu-Pro-/ESM-Daten werden nicht mit dem normalen Ubuntu-Paketbestand vermischt. Ein Stand, für den nur noch
-Pro-Daten vorliegen, wird als nicht unterstützt angezeigt. RHEL 8 und 9 verwenden OVAL einschließlich noch
+Pro-Daten vorliegen, wird als nicht unterstützt angezeigt. Bei Ubuntu verarbeitet Shield auch größere
+Sicherheitsarchive und begrenzt den Speicherbedarf einzelner Einträge. Fehlen Daten für eine Ubuntu-Version,
+überschreiten sie deren Speichergrenze oder dauert das Entpacken zu lange, bleibt das Archiv für andere Server
+verfügbar; bei einem Abbruch nennt Shield den Grund und was du tun kannst. Ist das Archiv beschädigt oder enthält es
+ungültige Versionsangaben zu einem installierten Paket, lädt Shield es bei der nächsten Prüfung neu.
+RHEL 8 und 9 verwenden OVAL einschließlich noch
 nicht behobener Lücken, RHEL ab Version 10 die veröffentlichten CSAF-Sicherheitsmeldungen. Noch nicht behobene
 Lücken sind in diesen CSAF-Meldungen nicht vollständig enthalten. Nicht mit der Paketliste prüfbare OVAL-Regeln
 und nicht eindeutig zuordenbare Produktvarianten erscheinen als Prüfproblem.
@@ -71,6 +76,77 @@ Hat Shield schon gearbeitet (Scans, Funde, Audits, Einbruchschutz oder Vorfälle
 speichert beim ersten Start der neuen Version den bisherigen Wert „an“ ausdrücklich. Gespeicherte Einstellungen
 allein zählen nicht, und wo Shield noch nie geprüft hat, gilt der neue Standard „aus“. Ein gespeicherter Wert wird
 nie überschrieben.
+
+## Virenscans, Fundliste und Ausnahmen
+
+Das Zeitlimit für Tiefenscans stellst du in den Shield-Einstellungen zwischen 1 und 168 Stunden ein; der Standard
+bleibt 4 Stunden. Nach einer SSH-Zeitüberschreitung weist Deck darauf hin, wenn der Scan auf dem Server weiterlaufen
+kann. Scan-Abbrüche nennen einen bestätigten SSH-Verbindungsabbruch, einen Deck-Neustart oder ein Zeitlimit und zeigen
+den Grund in der Scanliste, in der Fundnotiz und in der Push-Nachricht. Ohne eindeutigen Hinweis bleibt der Grund
+unbekannt. Lehnt der Server die SSH-Sitzung oder den Befehl ab oder bricht die Verbindung beim Öffnen ab, meldet Shield
+einen fehlgeschlagenen Scanstart. Die Rohausgabe von Virenscans ist nur mit dem Recht zum Ausführen von Serverbefehlen
+sichtbar.
+
+Shield lädt Fundlisten in Seiten mit höchstens 1000 Einträgen nach. Viele Funde auf einem Server verdrängen die Funde
+anderer Server nicht aus der gefilterten Liste. Das Nachladen bleibt auch dann lückenlos, wenn eine andere Sitzung
+bereits geladene Funde schließt. Schlägt das Nachladen fehl, bleiben die geladenen Funde bedienbar und du kannst den
+Abruf wiederholen.
+
+Funde des Echtzeit-Wächters liest Shield auch während eines Tiefenscans ein. In der Quarantäne-Ansicht stellst du den
+Viren-Wächter je Server auf Intervall und anschließend wieder auf Echtzeit um. Nach einem Wechsel des SSH-Ziels oder
+bei einem älteren Wächter ohne gespeichertes SSH-Ziel lösen Admins dort nach Bestätigung, dass der bisherige Wächter
+außer Betrieb ist, die Bindung und schalten die Echtzeitprüfung neu ein. Offene Funde in ausgenommenen Ordnern schließt
+Shield auf allen Servern und kennzeichnet sie in der Übersicht; hebst du die Ausnahme auf, öffnet Shield sie wieder,
+sofern kein aktiver Fund für dieselbe Datei vorliegt. Mit „Wieder beachten“ geöffnete Funde bleiben nach dem Speichern
+anderer Einstellungen und nach einem Neustart offen. Funde mit unsicherem Dateipfad bleiben auch in ausgenommenen
+Ordnern offen und zeigen ihre Warnung auch bei vorhandener Quarantäne-Notiz. Eine Ausnahme für `/` verhindert das
+Verschieben in die Quarantäne. Gegen Fehlalarme durch mitgelieferte Pentest-Werkzeuge kannst du deren vorgegebene
+Ordner einschließlich der Kali-ExploitDB-Dateien nach Rückfrage ausnehmen; Shield prüft zuvor Eigentümer, Schreibrechte
+und eingehängte Laufwerke für das jeweilige SSH-Ziel.
+
+ClamAV und Lynis meldet Shield erst mit gültiger Versionsausgabe als installiert und zeigt den Systemdienst getrennt
+an, unter OpenRC auch für automatische Signaturupdates. Schlägt ein Signaturupdate fehl, zeigt Shield eine eigene
+Fehlermeldung. Auf Servern mit OpenRC oder ohne unterstützten Systemdienst zeigt Shield, wie du die Signaturen von Hand
+aktualisierst.
+
+## Update-Suche, Update-Zentrale und Tagesbericht
+
+Die Update-Suche verwendet feste Meldungen für Verbindungsfehler. Ihre Zeitgrenze umfasst auch die zusätzliche Prüfung
+des Deck-Servers. Antwortet ein Server bei der Paket- oder Deck-Abfrage nicht, endet die Suche mit einem sichtbaren
+Zeitüberschreitungsgrund; hängt schon der SSH-Verbindungsaufbau, kann die Suche länger dauern. Fehlgeschlagene
+Prüfungen erscheinen auch im Auftragsstatus als Fehler. Gespeicherte Fehler übersprungener Server lassen den
+Tagesauftrag nicht fehlschlagen und sind im Tagesbericht als gespeicherte Stände erkennbar. Unvollständige oder
+unlesbare Ergebnisse der Paketprüfung ersetzen den letzten bekannten Update-Stand nicht; Shield nennt den Server und
+den betroffenen Prüfschritt.
+
+Pro Server lässt Shield höchstens eine offene Update-Aktion zu. Ein von Hand gestarteter Update-Job nutzt die
+Freigaberegeln der Update-Zentrale, wartet sofort freigegebene Installationen der Reihe nach ab und nimmt den
+Deck-Server zuletzt dran. Antwortet ein Server bei der Deck-Erkennung zu spät, laufen automatische Updates für die
+übrigen Server weiter. Solange ein ausgelöster Neustart aussteht, startet Shield auf diesem Server keine
+Paketinstallation. Die Update-Zentrale zeigt ausstehende Neustarts auch für Server an, deren Paketstand noch nie
+geprüft wurde. Ein zurückgestellter Neustart bleibt freigabepflichtig, bis eine nach dem Update-Abschluss begonnene
+Prüfung keinen Neustartbedarf mehr meldet. Vor jedem automatischen Neustart prüft Shield den jüngsten Paketlauf erneut;
+ein laufender oder fehlgeschlagener Paketlauf hält auch einen aufgeschobenen Neustart an.
+
+Alle Shield-Jobs, einschließlich des Wochenberichts, brauchen beim Start über die Jobliste das Recht zur
+Shield-Verwaltung. Virenscans, der Echtzeit-Wächter und automatische Updates brauchen zusätzlich das Ausführungsrecht
+für Server. Für Helferaufrufe prüft Shield das installierte Hilfsskript gegen die Prüfsumme der mitgelieferten
+Version 39; Version 31 wird auch zum Abfragen laufender Updates nicht mehr angenommen. Darf das Serverkonto nur `sudo`
+für den Shield-Helfer nutzen, führe den Server-Einrichtungsbefehl erneut aus, um den Helfer auf Version 39 zu
+aktualisieren.
+
+## Portprüfung und Container-Portfreigaben
+
+Wechselnde hohe Ports eines erkannten Home-Assistant-Containers fasst Shield pro Protokoll zusammen. Weitere
+öffentliche Ports lösen eine Warnung aus, bis du die Portgruppe ausdrücklich bestätigst; das Bestätigen eines lokalen
+Hinweises gibt lokale Ports frei. Portfreigaben bindet Shield an die Docker-Container-ID und verlangt einen Nachweis,
+dass der beobachtete Socket zum Container gehört. Neue Instanzen und alte Freigaben nach Namen brauchen eine neue
+Bestätigung.
+
+Alte Einzelport-Freigaben gelten nur lokal, wenn Shield den Port zuerst nur lokal vorfindet; wird der Port im Netz
+erreichbar, warnt Shield. Übernimmt ein eigenständiger Dienst einen Containerport, meldet Shield ihn. Scheitert die
+Portprüfung, behält Shield den gespeicherten Stand und zeigt den Fehler in der Sicherheitskachel und im
+Morgen-Briefing an.
 
 ## Nodvard KI: Anbieter einrichten
 

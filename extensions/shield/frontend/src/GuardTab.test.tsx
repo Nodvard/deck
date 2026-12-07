@@ -82,6 +82,48 @@ beforeEach(() => {
 });
 
 describe("Einbruchschutz", () => {
+  it("kennzeichnet eine unvollständige SSH-Zählung beim betroffenen Server", async () => {
+    const fallback = mockFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input.toString().endsWith("/defender/guard")) {
+        const [host, other] = OVERVIEW.hosts;
+        const view = { ...host.view, ssh_window_uncertain: true, failed_24h: 0, attackers: [], attacker_count: 0 };
+        const summary = { ...OVERVIEW.summary, failed_24h: 0, ssh_window_status: "partial" };
+        return new Response(JSON.stringify({ ...OVERVIEW, summary, hosts: [{ ...host, view }, other] }), { status: 200 });
+      }
+      return fallback(input, init);
+    }));
+    render(<GuardTab canManage />);
+    const host = within(await screen.findByTestId("guard-h-pve2"));
+    const partialNote = "Einige SSH-Einträge konnten nicht ausgewertet werden.";
+    expect(host.getByText(partialNote)).toBeInTheDocument();
+    expect(host.getByText("mindestens 0 Fehlversuche")).toHaveClass("text-amber-300");
+    expect(screen.getByText("mindestens 0")).toBeInTheDocument();
+    expect(within(screen.getByTestId("guard-h-pi")).queryByText(partialNote)).toBeNull();
+  });
+
+  it("zeigt bei einem ausgefallenen SSH-Zeitfenster eine unbekannte Anzahl", async () => {
+    const fallback = mockFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input.toString().endsWith("/defender/guard")) {
+        const [host] = OVERVIEW.hosts;
+        const view = {
+          ...host.view, ssh_log_found: false, failed_24h: 0, attackers: [], attacker_count: 0,
+          ssh_window_error: "Das SSH-Zeitfenster konnte nicht bestimmt werden.",
+        };
+        const summary = { ...OVERVIEW.summary, failed_24h: 0, attackers: 0, ssh_window_status: "unavailable" };
+        return new Response(JSON.stringify({ ...OVERVIEW, summary, hosts: [{ ...host, view }] }), { status: 200 });
+      }
+      return fallback(input, init);
+    }));
+    render(<GuardTab canManage />);
+    const host = within(await screen.findByTestId("guard-h-pve2"));
+    expect(host.getByText("Das SSH-Zeitfenster konnte nicht bestimmt werden.")).toBeInTheDocument();
+    expect(host.getByText("Anzahl der Fehlversuche unbekannt")).toBeInTheDocument();
+    expect(host.queryByText("0 Fehlversuche")).toBeNull();
+    expect(screen.getByText("unbekannt")).toBeInTheDocument();
+  });
+
   it.each([true, false])("nennt Container und Freigabeumfang (im Netz erreichbar=%s)", async (isPublic) => {
     const ports = ["ha-a", "ha-b"].map((container, i) => ({
       key: `tcp/dyn/home-assistant/${container}`, container, proto: "tcp", address: isPublic ? "0.0.0.0" : "127.0.0.1",
@@ -270,16 +312,21 @@ describe("Einbruchschutz", () => {
     const ok = within(await screen.findByTestId("sshd-h-ok"));
     expect(ok.getByText(/Sicher eingestellt/)).toBeInTheDocument();
     const noRoot = within(screen.getByTestId("sshd-h-noroot"));
-    expect(noRoot.getByText("SSH-Einstellungen nicht lesbar – dafür braucht Nodvard Deck root oder sudo ohne Passwort.")).toBeInTheDocument();
+    expect(noRoot.getByText("SSH-Einstellungen konnten nicht gelesen werden.")).toBeInTheDocument();
+    expect(noRoot.queryByText(/root oder sudo ohne Passwort/)).toBeNull();
     expect(noRoot.queryByText(/Sicher eingestellt/)).toBeNull();
     const noSshd = within(screen.getByTestId("sshd-h-nosshd"));
     expect(noSshd.getByText("SSH-Einstellungen konnten nicht gelesen werden.")).toBeInTheDocument();
     expect(noSshd.queryByText(/Sicher eingestellt/)).toBeNull();
   });
 
-  it.each([true, false])("zeigt den Grund für unlesbare SSH-Einstellungen mit root=%s", async (is_root) => {
+  it.each([
+    { is_root: false, reason: "/usr/sbin/sshd: not found", needsRoot: false },
+    { is_root: false, reason: "sshd: no hostkeys available -- exiting.", needsRoot: false },
+    { is_root: false, reason: "/etc/ssh/sshd_config: Permission denied", needsRoot: true },
+    { is_root: true, reason: "/etc/ssh/sshd_config: Permission denied", needsRoot: false },
+  ])("zeigt den Grund für unlesbare SSH-Einstellungen ($reason, root=$is_root)", async ({ is_root, reason, needsRoot }) => {
     const base = OVERVIEW.hosts[1];
-    const reason = "sshd: no hostkeys available -- exiting.";
     const overview: GuardOverview = {
       ...OVERVIEW,
       hosts: [{ ...base, view: { ...base.view!, is_root, ssh_findings: null, ssh_error: reason } }],
@@ -293,6 +340,9 @@ describe("Einbruchschutz", () => {
 
     const sshd = within(await screen.findByTestId("sshd-h-pi"));
     expect(sshd.getByText(`SSH-Einstellungen konnten nicht gelesen werden: ${reason}`)).toBeInTheDocument();
+    const hint = sshd.queryByText("Dafür braucht Nodvard Deck root oder sudo ohne Passwort.");
+    if (needsRoot) expect(hint).toBeInTheDocument();
+    else expect(hint).toBeNull();
     expect(sshd.queryByText(/Sicher eingestellt/)).toBeNull();
   });
 

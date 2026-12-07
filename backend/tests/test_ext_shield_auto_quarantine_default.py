@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from nodvard_sdk import Host
@@ -159,6 +160,60 @@ async def test_switched_on_quarantine_still_moves_findings(shield, kind):
     assert len(shield.moved) == 1
 
 
+@pytest.mark.parametrize("summary_count", [1, 2], ids=["eindeutig", "mehrdeutig"])
+async def test_automatic_quarantine_moves_only_the_confirmed_quick_scan_finding(shield, summary_count):
+    await _add(shield, shield.mods.models.ScanRecord(
+        id="s1", host_id="h1", host_name="pi", kind="quick", paths=["/tmp"], trigger="schedule",
+        status="running", infected=0, started_at=NOW,
+    ))
+    mark = "@@scan-rc-0123456789abcdef="
+    output = (
+        "/tmp/gone: Test.Eicar FOUND\n/tmp/confirmed: Test.Eicar FOUND\n"
+        "@@scan-clamd-fallback-0123456789abcdef\n"
+        "/tmp/confirmed: Test.Eicar FOUND\n"
+        "WARNING: Can't open file /tmp/gone: No such file or directory\n"
+        f"Scanned files: 1\nInfected files: {summary_count}\nTotal errors: 1\n{mark}1\n"
+    )
+    result = shield.mods.av.parse_scan_output(output, mark, ["/tmp"])
+    await shield.defender._record_scan(shield.host, "s1", "quick", result, output, 0, {"auto_quarantine": True})
+
+    findings = {f["path"]: f for f in await shield.defender.list_findings()}
+    assert findings["/tmp/gone"]["note"]
+    if summary_count == 1:
+        assert shield.moved == [findings["/tmp/confirmed"]["id"]]
+        assert findings["/tmp/confirmed"]["note"] is None
+        assert "1 in Quarantäne verschoben" in shield.notes[0].body
+    else:
+        assert shield.moved == [] and findings["/tmp/confirmed"]["note"]
+
+
+async def test_confirmed_section_reuses_a_finding_quarantined_during_the_scan(shield):
+    models = shield.mods.models
+    await _add(shield, models.ScanRecord(
+        id="s1", host_id="h1", host_name="pi", kind="quick", paths=["/tmp"], trigger="schedule",
+        status="running", infected=0, started_at=NOW,
+    ))
+    await _add(shield, models.FindingRecord(
+        id="f1", scan_id="w1", host_id="h1", host_name="pi", path="/tmp/confirmed", signature="Test.Eicar",
+        status="quarantined", detected_at=NOW, status_changed_at=NOW,
+    ))
+    shield.defender._original_path_missing = AsyncMock(return_value=True)
+    result = shield.mods.av.ScanResult(
+        status="infected", infected=2, findings=[("/tmp/confirmed", "Test.Eicar"), ("/tmp/unsure", "Test.Eicar")],
+        unreliable=True, paths_unsure=True, confirmed_paths={"/tmp/confirmed"},
+    )
+
+    await shield.defender._record_scan(shield.host, "s1", "quick", result, "", 0, {"auto_quarantine": True})
+
+    shield.defender._original_path_missing.assert_awaited_once_with(shield.host, "/tmp/confirmed")
+    findings = await shield.defender.list_findings()
+    assert len(findings) == 2 and shield.moved == []
+    confirmed, = [finding for finding in findings if finding["path"] == "/tmp/confirmed"]
+    assert confirmed["id"] == "f1" and confirmed["scan_id"] == "s1" and confirmed["status"] == "quarantined"
+    unsure, = [finding for finding in findings if finding["path"] == "/tmp/unsure"]
+    assert unsure["status"] == "detected" and unsure["note"]
+
+
 async def test_held_note_only_when_quarantine_is_switched_on(shield):
     await _add(shield, shield.mods.models.ScanRecord(
         id="s1", host_id="h1", host_name="pi", kind="quick", paths=["/tmp"], trigger="manual", status="running",
@@ -168,6 +223,30 @@ async def test_held_note_only_when_quarantine_is_switched_on(shield):
     await shield.defender._record_scan(shield.host, "s1", "quick", result, "", 10, {}, may_quarantine=False)
     findings = await shield.defender.list_findings()
     assert [f["note"] for f in findings] == [None]
+
+
+async def test_mixed_sections_only_warn_about_the_unconfirmed_findings(shield):
+    from unittest.mock import AsyncMock
+
+    av = shield.mods.av
+    await _add(shield, shield.mods.models.ScanRecord(
+        id="s1", host_id="h1", host_name="pi", kind="quick", paths=["/tmp", "/srv"], trigger="manual",
+        status="running", infected=0, started_at=NOW,
+    ))
+    partial = av.ScanResult(status="infected", infected=1, findings=[("/tmp/unsicher", "Test")],
+                            unreliable=True, paths_unsure=True, ambiguous_output=True)
+    complete = av.ScanResult(status="infected", infected=1, findings=[("/srv/bestaetigt", "Test")])
+    shield.defender._scan_on_host = AsyncMock(side_effect=[(partial, "", 0), (complete, "", 0)])
+    result, output, _ = await shield.defender._quick_scan(shield.host, "s1", ["/tmp", "/srv"], {})
+    await shield.defender._record_scan(shield.host, "s1", "quick", result, output, 0, {"auto_quarantine": True})
+
+    findings = {row["path"]: row for row in await shield.defender.list_findings()}
+    assert shield.moved == [findings["/srv/bestaetigt"]["id"]]
+    scan, = await shield.defender.list_scans()
+    for message in (scan["error"], shield.notes[0].body):
+        assert "Diese unsicheren Funde wurden nicht automatisch verschoben" in message
+        assert "Es wurde nichts automatisch verschoben" not in message
+    assert "1 in Quarantäne verschoben" in shield.notes[0].body
 
 
 async def test_unreadable_finding_after_timeout_keeps_both_messages(shield):

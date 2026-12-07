@@ -60,11 +60,39 @@ beforeEach(() => {
   confirmDialog = vi.fn<(message: string) => Promise<boolean>>().mockResolvedValue(true);
   window.__nodvardDeck = {
     React: undefined as never, ReactDOM: undefined as never, ReactJsxRuntime: undefined as never,
-    getAccessToken: () => "tok", confirmDialog, promptDialog: vi.fn(), hasPermission: vi.fn().mockReturnValue(true),
+    getAccessToken: () => "tok", confirmDialog, promptDialog: vi.fn(async (_message, value) => value ?? null), hasPermission: vi.fn().mockReturnValue(true),
   };
 });
 
 describe("Nodvard Shield Virenschutz", () => {
+  it("zeigt den aktuellen Schnellscan-Abschnitt ohne Aufklappen", async () => {
+    const base = mockFetch([]);
+    const progress = "Ordner 4 von 5: /home";
+    let started = false;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input.toString().includes("/defender/scans") && (init?.method ?? "GET") === "GET") {
+        return new Response(JSON.stringify(started ? [{
+          ...OVERVIEW.hosts[0].last_scan, status: "running", progress, files_scanned: 1200,
+        }] : []), { status: 200 });
+      }
+      return base(input, init);
+    }));
+    window.history.replaceState(null, "", "/ext/shield/soc?tab=scans");
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      render(<SocPage />);
+      await screen.findByText("Noch keine Scans.");
+      started = true;
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      const scans = within(screen.getByTestId("scan-list"));
+      expect(scans.getByRole("status")).toHaveTextContent(progress);
+      expect(scans.getByText("läuft")).toBeInTheDocument();
+      expect(scans.queryByText("sauber")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("lädt Funde für den gewählten Server vor der Begrenzung", async () => {
     window.history.replaceState(null, "", "/ext/shield/soc?host=h-pi&tab=quarantine");
     const calls: string[] = [];

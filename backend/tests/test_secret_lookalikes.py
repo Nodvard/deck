@@ -122,9 +122,97 @@ def test_the_script_reports_findings_and_fails(tmp_path):
 
 
 def test_findings_with_special_characters_print_on_a_windows_console(tmp_path, monkeypatch):
-    (tmp_path / "leak.md").write_text("Ablauf → redis" + "://:" + "geheim@cache\n", encoding="utf-8")
+    (tmp_path / "Ablauf →.md").write_text("redis" + "://:" + "geheim@cache\n", encoding="utf-8")
     console = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
     monkeypatch.setattr(sys, "stdout", console)
     assert guard.main([str(tmp_path)]) == 1
     console.flush()
-    assert b"leak.md:1: Adresse mit Passwort: Ablauf ? redis" in console.buffer.getvalue()
+    assert b"Ablauf ?.md:1: Adresse mit Passwort\n" in console.buffer.getvalue().replace(b"\r\n", b"\n")
+
+
+@pytest.mark.parametrize("name", [".env.example", "deploy/.env.deploy.example"])
+def test_export_checks_contents_of_allowed_env_templates(tmp_path, name):
+    target = tmp_path / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("gh" + "p_" + "A1b2C3d4" * 5, encoding="utf-8")
+
+    findings = guard.find_export_violations(tmp_path, r"(?!)", r"(?!)", r"(^|/)\.env(?:\.[^/]+)?$")
+
+    assert [(f.path, f.line, f.rule) for f in findings] == [(name, 1, "GitHub-Token")]
+
+
+def test_export_output_masks_secret_paths_and_omits_raw_lines(tmp_path, capsys):
+    fake_name = "gh" + "p_" + "A1b2C3d4" * 5
+    fake_value = "glp" + "at-" + "B2c3D4e5" * 4
+    secret_dir = tmp_path / "docs" / fake_name
+    secret_dir.mkdir(parents=True)
+    (secret_dir / "notizen.key").write_text("harmlos", encoding="utf-8")
+    (tmp_path / "notizen.bin").write_bytes(f"Grüße\nPrivater Text {fake_value}\n".encode("utf-16-le"))
+
+    assert guard.main(["--export", str(tmp_path), r"(?!)", r"(?!)", r"\.key$"]) == 1
+    output, errors = capsys.readouterr()
+    assert all(value not in output and value not in errors for value in (fake_name, fake_value, "Privater Text"))
+    assert "docs/[verdeckt]:0: Mögliche Geheimnisse" in output
+    assert "docs/[verdeckt]/notizen.key:0: Verbotene Dateien" in output
+    assert "notizen.bin:2: GitLab-Token" in output
+
+
+def test_export_output_masks_secrets_spanning_path_components(tmp_path, capsys):
+    identifier = "1234567890"
+    fake_value = "Beispielwert"
+    target = tmp_path / ("discord" + ".com") / "api" / "webhooks" / identifier / fake_value
+    target.parent.mkdir(parents=True)
+    target.write_text("harmlos", encoding="utf-8")
+
+    assert guard.main(["--export", str(tmp_path), r"(?!)", r"(?!)", r"(?!)"]) == 1
+    output = capsys.readouterr().out
+    assert identifier not in output and fake_value not in output
+    assert "[verdeckt]:0: Mögliche Geheimnisse" in output
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be"])
+def test_export_decodes_utf16_text_at_unaligned_offsets(encoding):
+    text = "Grüße aus dem Archiv"
+    data = b"\x01" + text.encode(encoding)
+
+    assert text in guard.export_texts(data)
+
+
+@pytest.mark.parametrize("encoding", ["utf-32-le", "utf-32-be"])
+@pytest.mark.parametrize("offset", [1, 2, 3])
+def test_export_finds_utf32_text_at_unaligned_offsets(tmp_path, encoding, offset):
+    target = tmp_path / "notizen.bin"
+    target.write_bytes(b"\xff" * offset + "\nSuchbegriff\n".encode(encoding) + b"\xff")
+
+    findings = guard.find_export_violations(tmp_path, r"\bSuchbegriff\b", r"(?!)", r"(?!)")
+
+    assert any((f.path, f.line, f.rule) == (target.name, 2, "Persönliche Daten") for f in findings)
+
+
+@pytest.mark.parametrize("operation", ["lstat", "read_bytes", "iterdir"])
+def test_export_rejects_unreadable_paths(tmp_path, monkeypatch, capsys, operation):
+    target = tmp_path / "notizen"
+    if operation == "iterdir":
+        target.mkdir()
+    else:
+        target.write_text("harmlos", encoding="utf-8")
+    original = getattr(Path, operation)
+
+    def denied(path, *args, **kwargs):
+        if path == target:
+            raise PermissionError(f"Zugriff verweigert: {target}")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, operation, denied)
+    assert guard.main(["--export", str(tmp_path), r"(?!)", r"(?!)", r"(?!)"]) == 1
+    output, errors = capsys.readouterr()
+    assert "notizen:0: Nicht lesbar" in output
+    assert str(target) not in output
+    assert errors == ""
+
+
+def test_export_keeps_the_license_exception_limited_to_tool_hints(tmp_path):
+    target = tmp_path / "THIRD_PARTY_LICENSES"
+    target.write_text("Werkzeughinweis\nPersönliche Daten\n" + "gh" + "p_" + "A1b2C3d4" * 5, encoding="utf-8")
+    findings = guard.find_export_violations(tmp_path, "Persönliche Daten", "Werkzeughinweis", r"(?!)")
+    assert {f.rule for f in findings} == {"Persönliche Daten", "GitHub-Token"}

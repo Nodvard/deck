@@ -34,7 +34,7 @@ REGISTRY = "ghcr.io"
 REPOSITORY = policy.REPOSITORY.removeprefix(f"{REGISTRY}/")
 GRANT_NAME = "freigabe.json"
 SIG_NAME = "freigabe.json.sig"
-VALID_S = 365 * 24 * 3600
+VALID_S = 90 * 24 * 3600
 TIMEOUT_S = 15
 MAX_BODY_BYTES = 1024 * 1024
 MIN_PASSWORD = 12
@@ -180,6 +180,8 @@ def sign(tag: str, key, *, digest: str, now: int, keys: tuple[trust.TrustedKey, 
         raise GrantError(f"Der Schlüssel {key_id} steht nicht in deploy/updater/nodvard_deck_updater/trust.py; der "
                          "Update-Helfer würde die Freigabe ablehnen.")
     grant = build_grant(version, digest, key_id, now)
+    if not grant["issued_at"] < grant["expires_at"] <= grant["issued_at"] + VALID_S:
+        raise GrantError("Neue Freigaben dürfen höchstens 90 Tage gelten. Nichts signiert.")
     data = policy.dumps(grant)
     sig = key.sign(data).hex()
     request = {"v": 2, "id": "6f1c2b0e-9a4d-4c1e-8f00-1b2c3d4e5f60", "action": "update", "version": version,
@@ -281,7 +283,7 @@ def main(argv: list[str] | None = None) -> int:
         key = load_private_key(args.key, _password(f"Passwort für {args.key.name}: "))
         data, sig = sign(args.tag, key, digest=digest, now=int(time.time()))
         files = write_files(args.out, data, sig)
-        print(f"Freigabe für {version}: {digest}, Schlüssel {json.loads(data)['key_id']}, 365 Tage gültig.")
+        print(f"Freigabe für {version}: {digest}, Schlüssel {json.loads(data)['key_id']}, 90 Tage gültig.")
         print(f"Geschrieben: {files[0]} und {files[1]}")
         if args.upload:
             upload(args.tag, files)

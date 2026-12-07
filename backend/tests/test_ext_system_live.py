@@ -133,7 +133,10 @@ def test_lxc_live_omits_node_measurements_and_metrics(virt):
     assert live["cpu"]["total"] is None
     assert live["cpu"]["load"] == []
     assert live["cpu"]["cores"] == 2
-    assert all(c["percent"] is None and c["freq_mhz"] is None for c in live["cpu"]["per_core"])
+    assert live["cpu"]["per_core"] == [
+        {"id": 0, "percent": None, "freq_mhz": None},
+        {"id": 1, "percent": None, "freq_mhz": None},
+    ]
     assert live["processes"][0]["cpu_percent"] == 50.0
     values = metrics_from_live(live)
     assert not ({"temp_c", "cpu_percent", "cpu_iowait_percent", "load_1", "load_5", "load_15",

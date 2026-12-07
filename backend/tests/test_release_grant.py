@@ -53,7 +53,7 @@ def test_a_signed_grant_passes_the_helper_and_the_dashboard(tool, key, tmp_path)
     grant = json.loads(data)
     assert data == tool.policy.dumps(grant), "genau die Bytes, die der Helfer nachrechnet"
     assert grant == {"fmt": 1, "repo": "ghcr.io/nodvard/deck", "version": "0.12.0", "digest": DIGEST,
-                     "key_id": _trusted(tool, key)[0].key_id, "issued_at": NOW, "expires_at": NOW + 365 * 86400}
+                     "key_id": _trusted(tool, key)[0].key_id, "issued_at": NOW, "expires_at": NOW + 90 * 86400}
     grant_path, sig_path = tool.write_files(tmp_path, data, sig)
     found = updates.parse_grant(grant_path.read_bytes(), sig_path.read_bytes(), version="0.12.0", digest=DIGEST)
     assert found == {"grant": grant, "sig": sig}
@@ -61,6 +61,42 @@ def test_a_signed_grant_passes_the_helper_and_the_dashboard(tool, key, tmp_path)
            "created_at": NOW + 3600, "digest": DIGEST, "grant": found["grant"], "sig": found["sig"]}
     request = tool.policy.parse_request(tool.policy.dumps(raw), now=NOW + 3600, keys=_trusted(tool, key))
     assert request.grant.digest == DIGEST
+
+
+@pytest.mark.parametrize("duration", [0, 90 * 86400 + 1, 365 * 86400])
+def test_new_grants_outside_the_time_limit_are_not_signed(tool, key, monkeypatch, duration):
+    grant = tool.build_grant("0.15.1", DIGEST, _trusted(tool, key)[0].key_id, NOW)
+    grant["expires_at"] = NOW + duration
+    monkeypatch.setattr(tool, "build_grant", lambda *args: grant)
+
+    class NoSign:
+        def public_key(self):
+            return key.public_key()
+
+        def sign(self, data):
+            pytest.fail("keine Signatur außerhalb der erlaubten Laufzeit")
+
+    with pytest.raises(tool.GrantError, match="höchstens 90 Tage"):
+        tool.sign("v0.15.1", NoSign(), digest=DIGEST, now=NOW, keys=_trusted(tool, key))
+
+
+@pytest.mark.parametrize("age", [100 * 86400, 365 * 86400 - 1, 365 * 86400])
+def test_old_year_long_grants_remain_valid_until_expiry(tool, key, age):
+    issued_at = NOW - age
+    grant = {"fmt": 1, "repo": "ghcr.io/nodvard/deck", "version": "0.15.1", "digest": DIGEST,
+             "key_id": _trusted(tool, key)[0].key_id, "issued_at": issued_at,
+             "expires_at": issued_at + 365 * 86400}
+    data = tool.policy.dumps(grant)
+    sig = key.sign(data).hex()
+    assert updates.parse_grant(data, sig.encode(), version="0.15.1", digest=DIGEST) == {"grant": grant, "sig": sig}
+    raw = {"v": 2, "id": "0f1c2b0e-9a4d-4c1e-8f00-1b2c3d4e5f60", "action": "update", "version": "0.15.1",
+           "created_at": NOW, "digest": DIGEST, "grant": grant, "sig": sig}
+    if age < 365 * 86400:
+        request = tool.policy.parse_request(tool.policy.dumps(raw), now=NOW, keys=_trusted(tool, key))
+        assert request.grant.expires_at == issued_at + 365 * 86400
+    else:
+        with pytest.raises(tool.policy.Refusal, match="grant_expired"):
+            tool.policy.parse_request(tool.policy.dumps(raw), now=NOW, keys=_trusted(tool, key))
 
 
 def test_a_key_that_is_not_in_trust_signs_nothing(tool, key):
@@ -224,7 +260,10 @@ def _sign_cli(tool, monkeypatch, tmp_path, *extra):
 def test_the_grant_is_signed_when_ghcr_matches_the_expected_digest(tool, monkeypatch, tmp_path, capsys):
     code, asked, prompts, out = _sign_cli(tool, monkeypatch, tmp_path, "--expect-digest", INDEX_DIGEST)
     assert code == 0, capsys.readouterr().err
-    assert json.loads((out / tool.GRANT_NAME).read_bytes())["digest"] == INDEX_DIGEST
+    grant = json.loads((out / tool.GRANT_NAME).read_bytes())
+    assert grant["digest"] == INDEX_DIGEST
+    assert grant["expires_at"] - grant["issued_at"] == 90 * 86400
+    assert "90 Tage gültig." in capsys.readouterr().out
     assert len(asked) == 2 and len(prompts) == 1
 
 

@@ -98,6 +98,20 @@
       "title": "Schnellscan-Zeitplan",
       "x-widget": "schedule"
     },
+    "quick_scan_timeout_min": {
+      "type": "integer",
+      "default": 60,
+      "minimum": 20,
+      "maximum": 240,
+      "title": "Zeitlimit für den Schnellscan",
+      "description": "Minuten je Schnellscan, bei einem Lauf in Abschnitten je Ordner. Bei großen Ordnern erhöhen oder die Ordner für den Schnellscan und die ausgenommenen Ordner anpassen."
+    },
+    "quick_scan_sections": {
+      "type": "boolean",
+      "default": false,
+      "title": "Schnellscan in Abschnitten",
+      "description": "Prüft die Schnellscan-Ordner nacheinander und zeigt den aktuellen Ordner mit Fortschritt an. Das Zeitlimit gilt je Ordner. Jeder Abschnitt kann für die vollständige Prüfung erneut die Virendatenbank laden."
+    },
     "quick_scan_paths": {
       "type": "array",
       "items": {

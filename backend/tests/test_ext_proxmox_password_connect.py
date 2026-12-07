@@ -16,7 +16,9 @@ import json
 import logging
 import socket
 import sys
+import time
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import quote
 
 import pytest
@@ -38,6 +40,7 @@ from nodvard_deck.services import extensions as extensions_service
 
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 PASSWORD = "Sehr-Geheim-Pw!7"
+OWNER_PASSWORD = "correct-horse-battery"
 TICKET = "PVE:root@pam:6512ABCD::FAKE-SIGNATUR+/="
 CSRF = "6512ABCD:FAKE-CSRF"
 TFA_CODE = "123456"
@@ -89,6 +92,7 @@ def _cert_files(tmp_path: Path, name: str, *, ca: tuple | None = None) -> tuple[
 def _build_fake_pve() -> tuple[FastAPI, dict]:
     state: dict = {
         "tfa": None,
+        "tfa_code": f"totp:{TFA_CODE}",
         "roles": {"Administrator": set(ALL_PRIVS.split(",")), "PVEAuditor": {"Sys.Audit", "VM.Audit"}},
         "users": {"root@pam": {"enable": 1}},
         "tokens": {},
@@ -170,7 +174,7 @@ def _build_fake_pve() -> tuple[FastAPI, dict]:
         if state["ticket_redirect"]:
             return JSONResponse({"data": None}, status_code=307, headers={"location": state["ticket_redirect"]})
         if "tfa-challenge" in form:
-            if form.get("tfa-challenge") != state.get("challenge") or form.get("password") != f"totp:{TFA_CODE}":
+            if form.get("tfa-challenge") != state.get("challenge") or form.get("password") != state["tfa_code"]:
                 return denied()
             return {"data": {"username": "root@pam", "ticket": TICKET, "CSRFPreventionToken": CSRF}}
         if form.get("username") != "root@pam" or form.get("password") != PASSWORD:
@@ -266,9 +270,9 @@ def _build_fake_pve() -> tuple[FastAPI, dict]:
     async def tokens(userid: str, request: Request):
         if not ticket_ok(request):
             return denied()
-        return {"data": [
+        return maybe_swap(f"/access/users/{userid}/token", {"data": [
             {"tokenid": t.split("!")[1], **token_info(t)} for t in state["tokens"] if t.startswith(userid + "!")
-        ]}
+        ]})
 
     @app.get("/api2/json/access/users/{userid}")
     async def read_user(userid: str, request: Request):
@@ -765,7 +769,7 @@ async def test_running_it_again_reuses_everything_and_never_deletes_the_old_toke
     assert "VM.Backup" in state["roles"]["NodvardDeck"] and "VM.PowerMgmt" in state["roles"]["NodvardDeck"]
     assert state["users"]["nodvard@pve"]["enable"] == 1
 
-    second = await _connect(client, token, f"127.0.0.1:{fake_pve['port']}/", fingerprint=fake_pve["fingerprint"])
+    second = await _connect(client, token, f"127.0.0.1:{fake_pve['port']}/", fingerprint=fake_pve["fingerprint"], current_password=OWNER_PASSWORD)
     assert second.status_code == 200, second.text
     body = second.json()
     assert body["connection"]["name"] == "pve1"
@@ -924,7 +928,7 @@ async def test_a_working_connection_keeps_its_secret_if_storing_the_new_one_fail
 
     monkeypatch.setattr(loaded.ctx.secrets, "create", broken)
     monkeypatch.setattr(loaded.ctx.secrets, "replace", broken, raising=False)  # aeltere Kerne kennen replace nicht
-    second = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"])
+    second = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], current_password=OWNER_PASSWORD)
     assert second.json()["code"] == "save_failed", second.text
     assert fake_pve["state"]["deleted_tokens"] == ["nodvard@pve!deck-2"]
     # Die Verbindung arbeitet weiter mit dem alten Token -- Einstellungen und Geheimnis wie vorher.
@@ -1182,13 +1186,26 @@ async def test_a_certificate_change_after_the_token_was_created_names_what_stays
 
 
 @pytest.mark.asyncio
-async def test_a_token_whose_handshake_failed_is_not_reported_as_maybe_created(client, db_session, test_settings, fake_pve):
+async def test_a_token_whose_handshake_failed_is_not_reported_as_maybe_created(
+    client, db_session, test_settings, fake_pve, monkeypatch,
+):
     """Scheitert schon der Handshake (anderes Zertifikat), ging die Anfrage nie hinaus: es gibt sicher keinen Token."""
     state = fake_pve["state"]
-    state["swap_after"] = "/cluster/status"
+    state["swap_after"] = "/access/users/nodvard@pve/token"
     token = await _owner_with_proxmox(client, db_session, test_settings)
+    http = get_extension_runtime().loaded["proxmox"].ctx.http
+    request = http.request
+    token_posts = []
+
+    async def record(method, url, **kwargs):
+        if method == "POST" and url.endswith("/access/users/nodvard@pve/token/deck"):
+            token_posts.append(url)
+        return await request(method, url, **kwargs)
+
+    monkeypatch.setattr(http, "request", record)
     r = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"])
     assert r.json()["code"] == "certificate_changed_after_login", r.text
+    assert len(token_posts) == 1
     assert "leftover_tokens" not in r.json()
     assert "Vielleicht" not in r.json()["detail"]
     assert state["tokens"] == {}
@@ -1252,7 +1269,7 @@ async def test_a_second_run_names_only_what_is_new(client, db_session, test_sett
     token = await _owner_with_proxmox(client, db_session, test_settings)
     first = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"])
     assert first.status_code == 200, first.text
-    second = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"])
+    second = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], current_password=OWNER_PASSWORD)
     assert second.json()["created"] == [
         "API-Token nodvard@pve!deck-2", "Berechtigung auf / für nodvard@pve!deck-2 (Rolle NodvardDeck)",
     ]
@@ -1477,12 +1494,12 @@ async def test_without_the_backups_module_or_when_switched_off_no_backup_access_
     assert quiet.status_code == 200, quiet.text
     assert quiet.json()["backups"] is None
     assert not any("Proxmox-Backups" in note for note in quiet.json()["notes"])
-    asked = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], backups=True)
+    asked = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], backups=True, current_password=OWNER_PASSWORD)
     assert any("Proxmox-Backups ist nicht eingeschaltet" in note for note in asked.json()["notes"])
     assert "nodvard-backup@pve" not in fake_pve["state"]["users"]
 
     await client.post("/api/v1/extensions/backups/enable", headers=_h(token))
-    off = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], backups=False)
+    off = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], backups=False, current_password=OWNER_PASSWORD)
     assert off.status_code == 200, off.text
     assert off.json()["backups"] is None
     assert "nodvard-backup@pve" not in fake_pve["state"]["users"]
@@ -1490,15 +1507,19 @@ async def test_without_the_backups_module_or_when_switched_off_no_backup_access_
 
 
 @pytest.mark.asyncio
-async def test_a_backups_name_of_another_server_creates_no_backup_access(client, db_session, test_settings, fake_pve):
+@pytest.mark.parametrize("name", [None, "pve1"])
+async def test_a_backups_name_of_another_server_creates_no_backup_access(client, db_session, test_settings, fake_pve, name):
     other = {"name": "pve1", "base_url": "https://192.168.2.99:8006", "token_id": "a@pve!b"}
     token = await _owner_with_proxmox(client, db_session, test_settings, backups=[other])
-    r = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"])
+    label = "backups-token:pve1"
+    await _own_secret("backups", label, "alter-wert")
+    r = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], name=name)
     assert r.status_code == 200, r.text
     assert r.json()["backups"] is None
     assert any("schon zu einem anderen Server" in note for note in r.json()["notes"])
     assert "NodvardDeckBackup" not in fake_pve["state"]["roles"]
     assert (await _backups_settings(db_session))["connections"] == [other]
+    assert await _stored_secret("backups", label) == "alter-wert"
 
 
 @pytest.mark.asyncio
@@ -1577,7 +1598,7 @@ async def test_connecting_again_gives_the_backups_connection_a_new_token(client,
     token = await _owner_with_proxmox(client, db_session, test_settings, backups=[])
     first = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"])
     assert first.status_code == 200, first.text
-    second = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"])
+    second = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], current_password=OWNER_PASSWORD)
     assert second.status_code == 200, second.text
     assert second.json()["backups"]["token_id"] == "nodvard-backup@pve!deck-2"
     assert second.json()["backups"]["replaced_token_id"] == BACKUP_TOKEN
@@ -1630,7 +1651,7 @@ async def _secret_labels(client, token: str) -> list[str]:
 async def test_a_foreign_secret_under_the_given_name_stops_before_the_password(client, db_session, test_settings, fake_pve):
     token = await _owner_with_proxmox(client, db_session, test_settings)
     await _foreign_secret(client, token, "proxmox-token:pve9")
-    r = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], name="pve9")
+    r = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], name="pve9", current_password=OWNER_PASSWORD)
     assert r.status_code == 409, r.text
     assert r.json()["code"] == "secret_foreign"
     assert "„proxmox-token:pve9“" in r.json()["detail"] and "DELETE /api/v1/secrets/{id}" in r.json()["detail"]
@@ -1643,7 +1664,7 @@ async def test_a_foreign_secret_under_the_given_name_stops_before_the_password(c
 async def test_a_foreign_secret_under_the_derived_name_stops_before_a_token_is_made(client, db_session, test_settings, fake_pve):
     token = await _owner_with_proxmox(client, db_session, test_settings)
     await _foreign_secret(client, token, "proxmox-token:pve1")
-    r = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"])
+    r = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], current_password=OWNER_PASSWORD)
     assert r.status_code == 409, r.text
     assert r.json()["code"] == "secret_foreign"
     assert fake_pve["state"]["tokens"] == {}
@@ -1656,7 +1677,7 @@ async def test_a_foreign_secret_of_an_existing_connection_leaves_everything_as_i
     old = {"name": "pve9", "base_url": fake_pve["base_url"], "token_id": "x@pve!alt", "tls_insecure_skip_verify": True}
     token = await _owner_with_proxmox(client, db_session, test_settings, [old])
     await _foreign_secret(client, token, "proxmox-token:pve9")
-    r = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"])
+    r = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], current_password=OWNER_PASSWORD)
     assert r.status_code == 409, r.text
     assert r.json()["code"] == "secret_foreign"
     assert (await _settings(db_session))["connections"] == [old]
@@ -1668,7 +1689,7 @@ async def test_a_foreign_secret_of_an_existing_connection_leaves_everything_as_i
 async def test_a_foreign_backups_secret_skips_only_the_backup_access(client, db_session, test_settings, fake_pve):
     token = await _owner_with_proxmox(client, db_session, test_settings, backups=[])
     await _foreign_secret(client, token, "backups-token:pve1")
-    r = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"])
+    r = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], current_password=OWNER_PASSWORD)
     assert r.status_code == 200, r.text
     assert r.json()["backups"] is None
     assert any("„backups-token:pve1“" in note for note in r.json()["notes"])
@@ -1868,3 +1889,323 @@ async def test_a_name_doubled_during_the_login_gets_no_token(client, db_session,
     assert r.status_code == 409 and r.json()["code"] == "name_twice", r.text
     assert fake_pve["state"]["deleted_tokens"] == ["nodvard@pve!deck"]
     assert not await loaded.ctx.secrets.exists("proxmox-token:pve1")
+
+
+# ---------------------------------------------------------------------------
+# Hinterlegte Zugangsdaten nur mit dem Passwort von Nodvard Deck ersetzen
+# ---------------------------------------------------------------------------
+
+
+def _password_connect_module():
+    return sys.modules["nodvard_deck_ext_proxmox.password_connect"]
+
+
+async def _own_secret(ext_id: str, label: str, value: str) -> None:
+    await get_extension_runtime().loaded[ext_id].ctx.secrets.create(label=label, kind="generic", value=value)
+
+
+async def _first_connection(client, db_session, test_settings, fake_pve, **owner) -> tuple[str, str]:
+    token = await _owner_with_proxmox(client, db_session, test_settings, **owner)
+    first = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"])
+    assert first.status_code == 200, first.text
+    return token, await _stored_secret("proxmox", "proxmox-token:pve1")
+
+
+@pytest.mark.asyncio
+async def test_replacing_a_stored_token_asks_for_the_deck_password_before_anything_goes_out(
+    client, db_session, test_settings, fake_pve,
+):
+    token, old_value = await _first_connection(client, db_session, test_settings, fake_pve)
+    sent = len(fake_pve["state"]["requests"])
+    r = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"])
+    assert r.status_code == 403, r.text
+    assert r.json()["code"] == "confirm_required"
+    assert r.json()["two_factor"] is False
+    assert "Passwort von Nodvard Deck" in r.json()["detail"]
+    assert len(fake_pve["state"]["requests"]) == sent
+    assert await _stored_secret("proxmox", "proxmox-token:pve1") == old_value
+    assert [c["token_id"] for c in (await _settings(db_session))["connections"]] == ["nodvard@pve!deck"]
+    last = (await _audit_rows(db_session))[-1]
+    assert (last.outcome, last.reason) == ("failure", "confirm_required")
+
+
+@pytest.mark.asyncio
+async def test_a_wrong_deck_password_is_refused_and_counted(client, db_session, test_settings, fake_pve):
+    token, old_value = await _first_connection(client, db_session, test_settings, fake_pve)
+    sent = len(fake_pve["state"]["requests"])
+    r = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], current_password="falsch-123")
+    assert r.status_code == 400, r.text
+    assert len(fake_pve["state"]["requests"]) == sent
+    assert await _stored_secret("proxmox", "proxmox-token:pve1") == old_value
+    failed = (await db_session.execute(
+        select(AuditEntry).where(AuditEntry.action == "auth.password_check_failed")
+    )).scalars().all()
+    assert [row.detail["aktion"] for row in failed] == ["tresor_ersetzen"]
+
+
+@pytest.mark.asyncio
+async def test_with_two_factor_the_code_from_the_app_is_needed_too(client, db_session, test_settings, fake_pve):
+    import pyotp
+    from totp_helpers import setup_confirm_code
+
+    from nodvard_deck.services import auth as auth_service
+
+    token, old_value = await _first_connection(client, db_session, test_settings, fake_pve)
+    setup = await client.post("/api/v1/me/totp/setup", json={"current_password": OWNER_PASSWORD}, headers=_h(token))
+    secret = setup.json()["secret"]
+    confirmed = await client.post(
+        "/api/v1/me/totp/confirm", json={"code": setup_confirm_code(secret, auth_service._totp_now())}, headers=_h(token),
+    )
+    assert confirmed.status_code == 200, confirmed.text
+
+    asked = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"])
+    assert asked.status_code == 403 and asked.json()["two_factor"] is True
+    missing = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], current_password=OWNER_PASSWORD)
+    assert missing.status_code == 403 and missing.json()["code"] == "totp_missing"
+    assert await _stored_secret("proxmox", "proxmox-token:pve1") == old_value
+
+    done = await _connect(
+        client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], current_password=OWNER_PASSWORD,
+        totp_code=pyotp.TOTP(secret).at(auth_service._totp_now()),
+    )
+    assert done.status_code == 200, done.text
+    assert done.json()["replaced_token_id"] == "nodvard@pve!deck"
+
+
+@pytest.mark.asyncio
+async def test_an_old_secret_under_the_given_name_stays_without_the_deck_password(client, db_session, test_settings, fake_pve):
+    token = await _owner_with_proxmox(client, db_session, test_settings)
+    await _own_secret("proxmox", "proxmox-token:pve9", "alter-wert")
+    r = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], name="pve9")
+    assert r.status_code == 403 and r.json()["code"] == "confirm_required", r.text
+    assert fake_pve["state"]["requests"] == []
+    assert await _stored_secret("proxmox", "proxmox-token:pve9") == "alter-wert"
+
+
+@pytest.mark.asyncio
+async def test_an_old_secret_under_the_derived_name_asks_before_a_token_is_made(client, db_session, test_settings, fake_pve):
+    token = await _owner_with_proxmox(client, db_session, test_settings)
+    await _own_secret("proxmox", "proxmox-token:pve1", "alter-wert")
+    r = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"])
+    assert r.status_code == 403 and r.json()["code"] == "confirm_required", r.text
+    assert fake_pve["state"]["tokens"] == {}
+    assert "NodvardDeck" not in fake_pve["state"]["roles"]
+    assert await _stored_secret("proxmox", "proxmox-token:pve1") == "alter-wert"
+
+    again = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], current_password=OWNER_PASSWORD)
+    assert again.status_code == 200, again.text
+    assert await _stored_secret("proxmox", "proxmox-token:pve1") == fake_pve["state"]["tokens"]["nodvard@pve!deck"]["value"]
+
+
+@pytest.mark.asyncio
+async def test_replacing_the_backups_token_asks_for_the_deck_password(client, db_session, test_settings, fake_pve):
+    old = {"name": "pve1", "base_url": fake_pve["base_url"], "token_id": "nodvard-backup@pve!alt"}
+    token = await _owner_with_proxmox(client, db_session, test_settings, backups=[old])
+    await _own_secret("backups", "backups-token:pve1", "alter-wert")
+    r = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"])
+    assert r.status_code == 403 and r.json()["code"] == "confirm_required", r.text
+    assert fake_pve["state"]["requests"] == []
+    assert await _stored_secret("backups", "backups-token:pve1") == "alter-wert"
+
+    quiet = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], backups=False)
+    assert quiet.status_code == 200, quiet.text
+    assert await _stored_secret("backups", "backups-token:pve1") == "alter-wert"
+
+    done = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], current_password=OWNER_PASSWORD)
+    assert done.status_code == 200, done.text
+    assert done.json()["backups"]["replaced_token_id"] == "nodvard-backup@pve!alt"
+
+
+@pytest.mark.asyncio
+async def test_storing_refuses_without_confirmation_even_if_the_early_check_missed_it(
+    client, db_session, test_settings, fake_pve, monkeypatch,
+):
+    token, old_value = await _first_connection(client, db_session, test_settings, fake_pve)
+
+    async def never(*_args, **_kwargs):
+        return False
+
+    monkeypatch.setattr(_password_connect_module(), "_secret_at_stake", never)
+    r = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"])
+    assert r.status_code == 409, r.text
+    assert r.json()["code"] == "secret_unconfirmed"
+    assert fake_pve["state"]["deleted_tokens"] == ["nodvard@pve!deck-2"]
+    assert await _stored_secret("proxmox", "proxmox-token:pve1") == old_value
+
+
+@pytest.mark.asyncio
+async def test_saving_without_confirmation_preserves_a_token_after_a_stale_read(
+    client, db_session, test_settings, fake_pve, monkeypatch,
+):
+    old = {"name": "pve1", "base_url": fake_pve["base_url"], "token_id": "nodvard@pve!alt"}
+    await _owner_with_proxmox(client, db_session, test_settings, [old])
+    label = "proxmox-token:pve1"
+    await _own_secret("proxmox", label, "alter-wert")
+    ctx = get_extension_runtime().loaded["proxmox"].ctx
+    exists = ctx.secrets.exists
+    stale_read = True
+
+    async def exists_after_stale_read(label):
+        nonlocal stale_read
+        if stale_read:
+            stale_read = False
+            return False
+        return await exists(label)
+
+    monkeypatch.setattr(ctx.secrets, "exists", exists_after_stale_read)
+    module = _password_connect_module()
+    with pytest.raises(module.PasswordConnectError) as refused:
+        await module._save(
+            ctx, name="pve1", base_url=old["base_url"], token_id="nodvard@pve!deck",
+            token_value="neuer-wert", pin=None, confirmed=False,
+        )
+    assert refused.value.code == "secret_unconfirmed"
+    assert (await ctx.settings.get())["connections"] == [old]
+    assert await _stored_secret("proxmox", label) == "alter-wert"
+
+
+@pytest.mark.asyncio
+async def test_an_old_secret_is_not_removed_without_confirmation_even_if_the_early_check_missed_it(
+    client, db_session, test_settings, fake_pve, monkeypatch,
+):
+    token = await _owner_with_proxmox(client, db_session, test_settings)
+    await _own_secret("proxmox", "proxmox-token:pve9", "alter-wert")
+
+    async def never(*_args, **_kwargs):
+        return False
+
+    monkeypatch.setattr(_password_connect_module(), "_secret_at_stake", never)
+    r = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], name="pve9")
+    assert r.status_code == 409 and r.json()["code"] == "secret_unconfirmed", r.text
+    assert fake_pve["state"]["requests"] == []
+    assert await _stored_secret("proxmox", "proxmox-token:pve9") == "alter-wert"
+
+
+@pytest.mark.asyncio
+async def test_a_late_backups_token_leaves_a_successful_ve_connection(
+    client, db_session, test_settings, fake_pve, monkeypatch,
+):
+    old = {"name": "pve1", "base_url": fake_pve["base_url"], "token_id": "nodvard-backup@pve!alt"}
+    token = await _owner_with_proxmox(client, db_session, test_settings, backups=[old])
+    http = get_extension_runtime().loaded["proxmox"].ctx.http
+    request = http.request
+
+    async def store_during_setup(method, url, **kwargs):
+        if method == "POST" and url.endswith("/access/users/nodvard@pve/token/deck"):
+            await _own_secret("backups", "backups-token:pve1", "alter-wert")
+        return await request(method, url, **kwargs)
+
+    monkeypatch.setattr(http, "request", store_during_setup)
+    r = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"])
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "connected"
+    assert (await _settings(db_session))["connections"][0]["token_id"] == r.json()["connection"]["token_id"]
+    assert r.json()["backups"] is None
+    assert any("Proxmox-Backups" in note for note in r.json()["notes"])
+    assert await _stored_secret("backups", "backups-token:pve1") == "alter-wert"
+    assert (await _backups_settings(db_session))["connections"] == [old]
+
+
+@pytest.mark.asyncio
+async def test_a_confirmed_run_with_a_second_factor_in_proxmox_keeps_its_confirmation(
+    client, db_session, test_settings, fake_pve,
+):
+    token, _old = await _first_connection(client, db_session, test_settings, fake_pve)
+    fake_pve["state"]["tfa"] = {"totp": True}
+    first = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], current_password=OWNER_PASSWORD)
+    assert first.json()["status"] == "tfa_required", first.text
+    done = await client.post(
+        "/api/v1/ext/proxmox/connect/tfa", json={"flow": first.json()["tfa"]["flow"], "code": TFA_CODE}, headers=_h(token),
+    )
+    assert done.status_code == 200, done.text
+    assert done.json()["replaced_token_id"] == "nodvard@pve!deck"
+    assert await _stored_secret("proxmox", "proxmox-token:pve1") == fake_pve["state"]["tokens"]["nodvard@pve!deck-2"]["value"]
+
+
+@pytest.mark.asyncio
+async def test_a_deck_password_sent_along_is_checked_right_away(client, db_session, test_settings, fake_pve):
+    token = await _owner_with_proxmox(client, db_session, test_settings)
+    r = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], current_password="falsch-123")
+    assert r.status_code == 400, r.text
+    assert fake_pve["state"]["requests"] == []
+
+
+@pytest.mark.asyncio
+async def test_after_a_second_factor_in_proxmox_an_old_secret_under_the_derived_name_still_needs_the_deck_password(
+    client, db_session, test_settings, fake_pve, monkeypatch,
+):
+    from nodvard_deck.api.v1 import auth as auth_api
+
+    confirm = auth_api.confirm_stored_secret_change
+    confirmation_paths = []
+
+    async def track_confirmation(request, *args, **kwargs):
+        confirmation_paths.append(request.url.path)
+        return await confirm(request, *args, **kwargs)
+
+    monkeypatch.setattr(auth_api, "confirm_stored_secret_change", track_confirmation)
+    fake_pve["state"]["tfa"] = {"yubico": True}
+    fake_pve["state"]["tfa_code"] = "yubico:einmal-code"
+    token = await _owner_with_proxmox(client, db_session, test_settings)
+    monkeypatch.setattr(_password_connect_module()._per_target, "limit", 2)
+    await _own_secret("proxmox", "proxmox-token:pve1", "alter-wert")
+    first = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"])
+    assert first.json()["status"] == "tfa_required", first.text
+    asked = await client.post(
+        "/api/v1/ext/proxmox/connect/tfa",
+        json={"flow": first.json()["tfa"]["flow"], "code": "einmal-code", "kind": "yubico"}, headers=_h(token),
+    )
+    assert asked.status_code == 403 and asked.json()["code"] == "confirm_required", asked.text
+    assert confirmation_paths == ["/api/v1/ext/proxmox/connect/tfa"]
+    assert "In Proxmox wurde nichts angelegt" in asked.json()["detail"]
+    assert fake_pve["state"]["tokens"] == {}
+    assert await _stored_secret("proxmox", "proxmox-token:pve1") == "alter-wert"
+
+    flow = asked.json()["confirmation"]
+    assert 0 < flow["expires_in_s"] <= 180
+    assert TICKET not in asked.text and CSRF not in asked.text
+    path = "/api/v1/ext/proxmox/connect/confirm"
+    payload = {"flow": flow["flow"], "current_password": OWNER_PASSWORD}
+    other = await _user_token(client, db_session, username="admin2", role="admin")
+    refused = await client.post(path, json=payload, headers=_h(other))
+    assert refused.status_code == 409 and refused.json()["code"] == "confirmation_expired", refused.text
+    wrong = await client.post(path, json={**payload, "current_password": "falsch-123"}, headers=_h(token))
+    assert wrong.status_code == 400, wrong.text
+    assert fake_pve["state"]["tokens"] == {}
+    assert await _stored_secret("proxmox", "proxmox-token:pve1") == "alter-wert"
+
+    done = await client.post(path, json=payload, headers=_h(token))
+    assert done.status_code == 200 and done.json()["status"] == "connected", done.text
+    replay = await client.post(path, json=payload, headers=_h(token))
+    assert replay.status_code == 409 and replay.json()["code"] == "confirmation_expired", replay.text
+    await _background_done(get_extension_runtime().loaded["proxmox"])
+    assert len(fake_pve["state"]["ticket_forms"]) == 2
+    assert _sent_password(fake_pve["state"]) == 1
+    assert await _stored_secret("proxmox", "proxmox-token:pve1") == fake_pve["state"]["tokens"]["nodvard@pve!deck"]["value"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expire", [False, True])
+async def test_late_confirmation_requires_the_original_certificate_and_a_live_flow(
+    client, db_session, test_settings, fake_pve, monkeypatch, expire,
+):
+    token = await _owner_with_proxmox(client, db_session, test_settings)
+    await _own_secret("proxmox", "proxmox-token:pve1", "alter-wert")
+    if not expire:
+        fake_pve["state"]["swap_after"] = "/cluster/status"
+    asked = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"])
+    assert asked.status_code == 403, asked.text
+    if expire:
+        module = _password_connect_module()
+        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + 181))
+    done = await client.post(
+        "/api/v1/ext/proxmox/connect/confirm",
+        json={"flow": asked.json()["confirmation"]["flow"], "current_password": OWNER_PASSWORD}, headers=_h(token),
+    )
+    assert done.status_code == 409, done.text
+    assert done.json()["code"] == ("confirmation_expired" if expire else "certificate_changed_after_login")
+    if not expire:
+        assert done.json()["certificate"]["sha256"] == fake_pve["swapped"][0]
+    assert len(fake_pve["state"]["ticket_forms"]) == 1
+    assert fake_pve["state"]["tokens"] == {}
+    assert await _stored_secret("proxmox", "proxmox-token:pve1") == "alter-wert"

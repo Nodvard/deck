@@ -25,6 +25,7 @@ from .capabilities import (
     BackupProvider,
     CommandRunner,
     ConnectionReceiver,
+    ConnectionReceiverWithSecretConfirmation,
     ConsoleSession,
     ConsoleTarget,
     FilePlaceProvider,
@@ -186,6 +187,7 @@ __all__ = [
     "SearchProvider",
     "CommandRunner",
     "ConnectionReceiver",
+    "ConnectionReceiverWithSecretConfirmation",
     "GuestOps",
     # Typen
     "Actor",

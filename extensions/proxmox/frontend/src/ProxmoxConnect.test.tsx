@@ -334,3 +334,134 @@ describe("ProxmoxConnect", () => {
     expect(screen.queryByLabelText("Passwort")).toBeNull();
   });
 });
+
+describe("ProxmoxConnect: hinterlegte Zugangsdaten ersetzen", () => {
+  const ASKED = {
+    detail: "Für diese Verbindung sind schon Zugangsdaten hinterlegt. Zum Ersetzen bitte das Passwort von Nodvard Deck eingeben.",
+    code: "confirm_required", two_factor: true,
+  };
+
+  async function connectOnce(): Promise<void> {
+    render(<ProxmoxConnect onConnected={vi.fn()} onClose={vi.fn()} />);
+    await toLoginStep();
+    typePassword("geheim");
+    fireEvent.click(screen.getByLabelText("Der Fingerabdruck stimmt mit dem in Proxmox überein."));
+    fireEvent.click(screen.getByRole("button", { name: "Verbinden" }));
+  }
+
+  it("fragt nach dem Passwort von Nodvard Deck und schickt den Aufruf damit noch einmal", async () => {
+    const ask = vi.fn().mockResolvedValue({ current_password: "deck-pw", totp_code: "654321" });
+    window.__nodvardDeck.confirmIdentity = ask;
+    const calls = mockFetch({
+      "/connect/certificate": [{ body: { base_url: "https://192.168.2.10:8006", certificate: SELF_SIGNED } }],
+      "/connect": [{ status: 403, body: ASKED }, { body: CONNECTED }],
+    });
+    await connectOnce();
+    await screen.findByTestId("proxmox-connect-done");
+    expect(ask).toHaveBeenCalledWith(ASKED.detail, true);
+    expect(calls[1].body).not.toHaveProperty("current_password");
+    expect(calls[2].body).toMatchObject({ password: "geheim", current_password: "deck-pw", totp_code: "654321" });
+  });
+
+  it("meldet den abgebrochenen Austausch auch nach der Proxmox-Anmeldung", async () => {
+    const ask = vi.fn().mockResolvedValue(null);
+    window.__nodvardDeck.confirmIdentity = ask;
+    const detail = "Das Passwort wurde an Proxmox gesendet. Zum Ersetzen bitte das Passwort von Nodvard Deck eingeben.";
+    const calls = mockFetch({
+      "/connect/certificate": [{ body: { base_url: "https://192.168.2.10:8006", certificate: SELF_SIGNED } }],
+      "/connect": [{ status: 403, body: { ...ASKED, detail, confirmation: { flow: "deck-vorgang", expires_in_s: 180 } } }],
+    });
+    await connectOnce();
+    expect(await screen.findByRole("alert")).toHaveTextContent(/^Abgebrochen\. Die hinterlegten Zugangsdaten wurden nicht ersetzt\.$/);
+    expect(ask).toHaveBeenCalledWith(detail, true);
+    expect(calls.map((c) => c.path)).toEqual(["/connect/certificate", "/connect"]);
+    expect(screen.getByLabelText("Passwort")).toHaveValue("");
+  });
+
+  it("verlangt es erst nach dem Code, fragt der nächste Versuch gleich vorab", async () => {
+    const ask = vi.fn().mockResolvedValue({ current_password: "deck-pw" });
+    window.__nodvardDeck.confirmIdentity = ask;
+    const tfa = { status: "tfa_required", tfa: { flow: "vorgang-1", kinds: ["totp"], expires_in_s: 180 } };
+    const calls = mockFetch({
+      "/connect/certificate": [{ body: { base_url: "https://192.168.2.10:8006", certificate: SELF_SIGNED } }],
+      "/connect": [{ body: tfa }, { body: { ...tfa, tfa: { ...tfa.tfa, flow: "vorgang-2" } } }],
+      "/connect/tfa": [{ status: 403, body: ASKED }, { body: CONNECTED }],
+    });
+    await connectOnce();
+    await screen.findByTestId("proxmox-connect-tfa");
+    fireEvent.change(screen.getByLabelText("Code aus der App"), { target: { value: "123456" } });
+    fireEvent.click(screen.getByRole("button", { name: "Bestätigen" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Passwort von Nodvard Deck");
+    await screen.findByLabelText("Passwort");
+    expect(ask).not.toHaveBeenCalled();
+
+    typePassword("geheim");
+    fireEvent.click(screen.getByRole("button", { name: "Verbinden" }));
+    await screen.findByTestId("proxmox-connect-tfa");
+    expect(ask).toHaveBeenCalledWith(ASKED.detail, true);
+    expect(calls[3].body).toMatchObject({ password: "geheim", current_password: "deck-pw" });
+  });
+
+  it("bestätigt den Austausch nach dem Proxmox-Code im selben Vorgang", async () => {
+    const ask = vi.fn().mockResolvedValue({ current_password: "deck-pw", totp_code: "654321" });
+    window.__nodvardDeck.confirmIdentity = ask;
+    const tfa = { status: "tfa_required", tfa: { flow: "proxmox-vorgang", kinds: ["yubico"], expires_in_s: 180 } };
+    const calls = mockFetch({
+      "/connect/certificate": [{ body: { base_url: "https://192.168.2.10:8006", certificate: SELF_SIGNED } }],
+      "/connect": [{ body: tfa }],
+      "/connect/tfa": [{ status: 403, body: { ...ASKED, confirmation: { flow: "deck-vorgang", expires_in_s: 180 } } }],
+      "/connect/confirm": [
+        { status: 400, body: { detail: "Das aktuelle Passwort ist falsch." } },
+        { body: CONNECTED },
+      ],
+    });
+    await connectOnce();
+    fireEvent.change(await screen.findByLabelText("YubiKey (Einmal-Code)"), { target: { value: "einmal-code" } });
+    fireEvent.click(screen.getByRole("button", { name: "Bestätigen" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Das aktuelle Passwort ist falsch.");
+    fireEvent.click(screen.getByRole("button", { name: "Identität bestätigen" }));
+    await screen.findByTestId("proxmox-connect-done");
+    expect(ask).toHaveBeenCalledTimes(2);
+    expect(ask).toHaveBeenCalledWith(ASKED.detail, true);
+    expect(calls.map((c) => c.path)).toEqual([
+      "/connect/certificate", "/connect", "/connect/tfa", "/connect/confirm", "/connect/confirm",
+    ]);
+    expect(calls[3].body).toEqual({ flow: "deck-vorgang", current_password: "deck-pw", totp_code: "654321" });
+  });
+
+  it.each(["Server", "Kurzname", "Backups"])("fragt nach einer Änderung von %s nicht für den alten Vorgang", async (field) => {
+    const ask = vi.fn().mockResolvedValue(null);
+    window.__nodvardDeck.confirmIdentity = ask;
+    const cert = { base_url: "https://192.168.2.10:8006", certificate: SELF_SIGNED, backups_available: true };
+    const calls = mockFetch({
+      "/connect/certificate": [{ body: cert }, { body: { ...cert, base_url: "https://192.168.2.11:8006" } }],
+      "/connect": [
+        { body: { status: "tfa_required", tfa: { flow: "vorgang", kinds: ["totp"], expires_in_s: 180 } } },
+        { body: CONNECTED },
+      ],
+      "/connect/tfa": [{ status: 403, body: ASKED }],
+    });
+    await connectOnce();
+    fireEvent.change(await screen.findByLabelText("Code aus der App"), { target: { value: "123456" } });
+    fireEvent.click(screen.getByRole("button", { name: "Bestätigen" }));
+    await screen.findByLabelText("Passwort");
+
+    if (field === "Server") {
+      fireEvent.click(screen.getByRole("button", { name: "ändern" }));
+      fireEvent.change(screen.getByLabelText("Adresse des Proxmox-Servers"), { target: { value: "192.168.2.11" } });
+      fireEvent.click(screen.getByRole("button", { name: "Weiter" }));
+      await screen.findByLabelText("Passwort");
+      fireEvent.click(screen.getByLabelText("Der Fingerabdruck stimmt mit dem in Proxmox überein."));
+    } else if (field === "Kurzname") {
+      fireEvent.change(screen.getByLabelText("Kurzname (freiwillig)"), { target: { value: "pve2" } });
+    } else {
+      fireEvent.click(screen.getByRole("checkbox", { name: /Auch Proxmox-Backups verbinden/ }));
+    }
+
+    typePassword("geheim");
+    fireEvent.click(screen.getByRole("button", { name: "Verbinden" }));
+    await screen.findByTestId("proxmox-connect-done");
+    expect(ask).not.toHaveBeenCalled();
+    expect(calls.at(-1)?.body).not.toHaveProperty("current_password");
+  });
+});

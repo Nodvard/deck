@@ -27,7 +27,7 @@ the requirement to specific accounts in DSM's security settings.
 
 **Certificate:** DSM often has a self-signed certificate. Then, in your own network, switch on „Selbstsigniertes
 Zertifikat erlauben“ (allow self-signed certificate), or better enter the certificate's fingerprint under "Advanced"
-(only with https://): Nodvard Deck then only talks to exactly that certificate.
+(„Erweitert“, only with https://): Nodvard Deck then only talks to exactly that certificate.
 
 ## Several devices
 

@@ -1,0 +1,114 @@
+version = "0.15.2"
+date = "2026-12-07"
+title = "Korrekturen für Shield, Server-Zustand und Backups"
+
+[[entries]]
+kind = "behoben"
+text = "Aktionsvorschläge prüfen die Rechte des aktuell angemeldeten Kontos, ohne frühere Aufrufer desselben Tasks einzubeziehen. Bei der Ausführung einer freigegebenen Aktion werden Beteiligte nicht erneut als Aufrufende geprüft; die Rechte der Erweiterung bleiben erforderlich."
+bereich = "kern"
+
+[[entries]]
+kind = "behoben"
+text = "Backup-Jobs lassen sich mit der Berechtigung zum Ändern der Einstellungen anlegen und bearbeiten."
+bereich = "backups"
+
+[[entries]]
+kind = "sicherheit"
+text = "Wer Proxmox VE mit Passwort verbindet und dabei hinterlegte Zugangsdaten ersetzt, auch die von Proxmox-Backups, bestätigt das mit dem eigenen Passwort und, wenn Zwei-Faktor an ist, dem Code aus der App. Ergibt sich die Rückfrage erst nach der Proxmox-Anmeldung, setzt Deck die Verbindung ohne erneute Proxmox-Anmeldung fort. Eine neue Verbindung ohne hinterlegte Zugangsdaten geht ohne diese Rückfrage. Bei einem Kurznamenskonflikt in Proxmox-Backups richtet Deck nur den Zugang für Proxmox VE ein."
+bereich = "proxmox"
+
+[[entries]]
+kind = "behoben"
+text = "Selbst installierte Erweiterungen, die Zugänge von anderen Erweiterungen übernehmen, werden beim Update weiterhin geladen."
+
+[[entries]]
+kind = "sicherheit"
+text = "Der öffentliche Export prüft Dateinamen und Dateiinhalte, auch versetzt gespeicherten UTF-16- und UTF-32-Text in Binärdateien. Er verdeckt erkannte Geheimnisse in Fundmeldungen, auch bei Lesefehlern."
+
+[[entries]]
+kind = "sicherheit"
+text = "Der öffentliche Export übernimmt die beiden Konfigurationsvorlagen und lehnt Verknüpfungen sowie lokale Schlüssel-, Konfigurations- und Datenbankdateien einschließlich SQLite-Rollback-Journalen ab."
+
+[[entries]]
+kind = "sicherheit"
+text = "Der öffentliche Schnappschuss übernimmt seine Zeilenende-Regeln aus dem exportierten Commit."
+
+[[entries]]
+kind = "sicherheit"
+text = "Installationen aus dem Quellcode verwenden für HTTP- und WebSocket-Verbindungen nur die geprüften Bibliotheksversionen."
+bereich = "kern"
+
+[[entries]]
+kind = "behoben"
+text = "Ein leeres Muster bei gesperrten Befehlen erklärt jetzt, welche Eingabe fehlt."
+bereich = "kern"
+
+[[entries]]
+kind = "behoben"
+text = "Die Dateisuche zeigt bei leerem Suchbegriff einen verständlichen Hinweis."
+bereich = "dateien"
+
+[[entries]]
+kind = "behoben"
+text = "Server-Zustand zeigt die CPU-Auslastung von LXC-Containern insgesamt und je Kern an, wenn beide Messpunkte aus derselben LXCFS-Einhängung stammen. Bei fehlenden oder widersprüchlichen Messungen erscheint ein Hinweis in der Live- und Zustandsansicht. Korrigiert Linux den I/O-Wartezähler nach unten, bleibt die CPU-Auslastung sichtbar."
+bereich = "system"
+
+[[entries]]
+kind = "behoben"
+text = "Das Menü wechselt jetzt wie die Erweiterungstabellen und die Container-Liste bei 900 Pixeln zur breiten Ansicht."
+bereich = "kern"
+
+[[entries]]
+kind = "behoben"
+text = "Für den Shield-Helfer 42 musst du den Einrichtungsbefehl für den Server erneut ausführen, wenn das Serverkonto nur sudo für den Shield-Helfer nutzen darf. Auch bei laufenden Update-Abfragen prüft Shield die Prüfsumme des mitgelieferten Helfers."
+bereich = "shield"
+
+[[entries]]
+kind = "sicherheit"
+text = "Bei manuell gestarteten Scan-Jobs prüft Shield, ob du Befehle auf Servern ausführen darfst, und zeigt Quarantäneaktionen nur mit diesem Recht an. Beim Scanstart weist Shield darauf hin, wenn Funde ohne automatische Quarantäne offen bleiben."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Bei „Ordner ausnehmen“ lässt sich der vorgeschlagene Pfad ändern und ein übergeordneter Ordner wählen. Leerzeichen am Ende des Ordnernamens bleiben erhalten. Die Bestätigung erklärt die Grenzen der Rechteprüfung."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Der Shield-Helfer 40 legt ausgetauschte und zurückgebliebene Ordner getrennt ab, damit sich die Quarantäne erneut versuchen lässt. Nach einer fehlgeschlagenen Quarantäne bleiben gleichzeitig gespeicherte Ordner-Ausnahmen und Scan-Hinweise erhalten."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield-Schnellscans haben mehr Zeit und können Ordner einzeln mit sichtbarem Fortschritt prüfen. Bei einem vom Server gemeldeten Zeitlimit bleiben die mitgelieferten Funde und Hinweise auf fehlende Ordner oder unvollständige Prüfungen im Verlauf sichtbar. Bleibt die SSH-Antwort aus, bleiben nur Ergebnisse und Hinweise aus vorherigen Scanabschnitten erhalten."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Der Echtzeit-Wächter meldet Funde auch während anderer Scans. Musste der Minuten-Wächter warten, prüft er danach auch Dateien aus der Wartezeit."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Bestätigte Funde, die der Wächter während eines Schnellscans in Quarantäne verschoben hat, erscheinen kein zweites Mal als offen."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Der Shield-Wochenbericht zeigt Sicherheitslücken ohne Korrektur oder Bewertung getrennt von den nach Schwere gezählten Funden. Bei ausgelassenen Ports oder IP-Adressen, einem Scanabbruch oder uneindeutigen Portantworten zeigt er bestätigte offene Ports und kennzeichnet die Gesamtzahl als unbekannt. Nach einem vollständigen TCP-Portscan bleibt die gemessene Gesamtzahl auch bei einem TLS-Fehler sichtbar. Bei älteren Messungen mit DNS-Ziel ohne belegte Abdeckung aller IP-Adressen bleibt die Gesamtzahl unbekannt. TLS- und Zertifikatswarnungen sowie Lesefehler erscheinen mit der Dienstadresse. Fehlgeschlagene, noch nie ausgeführte und in älteren Berichten nicht erfasste Prüfungen sind unterscheidbar."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Auch ältere Shield-Wochenberichte kennzeichnen die Sperrenzahl bei fehlendem oder gestopptem Fail2ban als unbekannt. Die Einbruchschutzprüfung berücksichtigt bis zu 20.000 SSH-Einträge aus den letzten 24 Stunden und kann dafür zwei Logdateien auswerten. Ist eine Datei leer oder kleiner, steht ihr freies Ausgabebudget der anderen Datei zur Verfügung. Große SSH-Protokolle werden separat gekappt, damit Datei-, Port- und Fail2ban-Prüfung weiter Ergebnisse liefern. Shield kennzeichnet gekappte Zählungen auch bei Leerzeilen am Dateiende und lässt bei einer fehlgeschlagenen Zeitumstellungsprüfung Einträge ohne Zeitzonenangabe aus. Es erkennt ISO-Zeitstempel mit Leerzeichen und zählt Einträge mit Sekundenbruchteilen auch in der letzten Sekunde des Zeitfensters."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Die SSH-Prüfung nennt den Fehlergrund, verwirft abgebrochene Prüfergebnisse und weist bei erkennbar fehlenden Berechtigungen auf root oder sudo hin. Die Übersicht zeigt die Anzahl der SSH-Fehlversuche als unbekannt, wenn keine verwertbare Zählung vorliegt, etwa bei einer fehlgeschlagenen Serverprüfung oder wenn nur das persönliche Benutzerjournal lesbar ist. Die Übersicht und das Morgen-Briefing kennzeichnen SSH-Teilzählungen als Mindestwerte. Der Hinweis zum Aktualisieren des Shield-Hilfsskripts erscheint auch dann wieder, wenn er für eine ältere Fassung ausgeblendet wurde."
+bereich = "shield"
+
+[[entries]]
+kind = "sicherheit"
+text = "Neue Freigaben für Deck-Updates gelten höchstens 90 Tage, bereits ausgestellte Freigaben mit bis zu 365 Tagen bleiben bis zu ihrem Ablauf gültig."
+bereich = "deck"

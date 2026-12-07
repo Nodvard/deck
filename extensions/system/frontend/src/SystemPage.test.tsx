@@ -95,6 +95,46 @@ beforeEach(() => {
 
 describe("SystemPage", () => {
   it.each([
+    { percent: null, display: "Messung nicht verfügbar" },
+    { percent: 0, display: "0 %" },
+  ])("zeigt im Zustandsreiter $display ohne leere Lastangabe", async ({ percent, display }) => {
+    window.history.replaceState({}, "", "/ext/system/system?host=h-pi");
+    vi.stubGlobal("fetch", mockFetch([], 200, { ...INFO, cpu_percent: percent, load: [] }));
+    render(<SystemPage />);
+    fireEvent.click(await screen.findByRole("tab", { name: "Zustand & Updates" }));
+    const tile = (await screen.findByText("CPU", { selector: "p" })).parentElement!;
+    expect(within(tile).getByText(display)).toBeInTheDocument();
+    expect(within(tile).getByText("4 Kerne")).toBeInTheDocument();
+    expect(within(tile).queryByText(/Last/)).toBeNull();
+  });
+
+  it("zeigt fehlende CPU-Messungen mit einem Hinweis", async () => {
+    const live = { ...LIVE, cpu: { ...LIVE.cpu, total: null, per_core: [{ id: 0, percent: null, freq_mhz: null }] } };
+    window.history.replaceState({}, "", "/ext/system/system?host=h-pi");
+    vi.stubGlobal("fetch", mockFetch([], 200, INFO, live));
+    render(<SystemPage />);
+    const cores = await screen.findByTestId("cores");
+    const tile = screen.getByText("CPU", { selector: "p" }).parentElement!;
+    expect(within(tile).getByText("Messung nicht verfügbar")).toBeInTheDocument();
+    expect(within(cores).getByText("Messung nicht verfügbar")).toBeInTheDocument();
+    expect(within(tile).queryByText("–")).toBeNull();
+    expect(within(cores).queryByText("–")).toBeNull();
+  });
+
+  it("zeigt CPU-Werte ohne Takt und Last im Container", async () => {
+    const live = { ...LIVE, cpu: { ...LIVE.cpu, load: [], per_core: [{ id: 0, percent: 0, freq_mhz: null }] } };
+    window.history.replaceState({}, "", "/ext/system/system?host=h-pi");
+    vi.stubGlobal("fetch", mockFetch([], 200, INFO, live));
+    render(<SystemPage />);
+    const cores = await screen.findByTestId("cores");
+    const tile = screen.getByText("CPU", { selector: "p" }).parentElement!;
+    expect(within(tile).getByText("38 %")).toBeInTheDocument();
+    expect(within(tile).getByText("Takt nicht verfügbar")).toBeInTheDocument();
+    expect(within(cores).getByText("0.0 %")).toBeInTheDocument();
+    expect(screen.getByTestId("cpu-breakdown")).toHaveTextContent("Last nicht verfügbar");
+  });
+
+  it.each([
     { frequencies: [1800.7, 600.2, null, 1200.9], expected: "Takt: Durchschnitt 1201 MHz, min 600, max 1801" },
     { frequencies: [1000.4, 1000.4, 1001.4, null], expected: "Takt: Durchschnitt 1001 MHz, min 1000, max 1001" },
     { frequencies: [1800.5, null], expected: "Takt: Durchschnitt 1801 MHz, min 1801, max 1801" },

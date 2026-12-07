@@ -52,6 +52,8 @@ interface GuardView {
   error?: string;
   is_root: boolean;
   ssh_log_found: boolean;
+  ssh_window_uncertain?: boolean;
+  ssh_window_error?: string | null;
   failed_24h: number;
   attackers: Attacker[];
   attacker_count: number;
@@ -67,7 +69,7 @@ interface GuardView {
   checked_at: number;
   ssh_port?: string | null;
   ssh_error?: string | null;
-  /** null = nicht lesbar (ohne root liefert `sshd -T` nichts) – nicht dasselbe wie „keine Befunde“. */
+  /** null bedeutet, dass die SSH-Einstellungen nicht gelesen werden konnten. */
   ssh_findings?: { key: string; value: string; severity: "info" | "warning" | "critical"; text: string; advice: string }[] | null;
 }
 
@@ -75,7 +77,7 @@ interface GuardHost { host_id: string; host_name: string; host_status: string; v
 
 export interface GuardOverview {
   hosts: GuardHost[];
-  summary: { failed_24h: number; attackers: number; banned: number; open_events: number; fail2ban_running: number; fail2ban_unreadable?: number; hosts: number; new_ports: number; files_pending: number };
+  summary: { failed_24h: number; ssh_window_status?: "complete" | "partial" | "unavailable"; attackers: number; banned: number; open_events: number; fail2ban_running: number; fail2ban_unreadable?: number; hosts: number; new_ports: number; files_pending: number };
   config: { enabled: boolean; interval_min: number; threshold: number; file_watch: boolean };
 }
 
@@ -423,6 +425,9 @@ export function GuardTab({ canManage }: { canManage: boolean }) {
   if (error) return <Notice text={`Fehler: ${error}`} />;
   if (!data || !events) return <p className="text-sm text-white/50">Lade …</p>;
   const sm = data.summary;
+  const sshUnavailable = sm.ssh_window_status === "unavailable";
+  const sshPartial = sm.ssh_window_status === "partial";
+  const sshFailures = sshUnavailable ? "unbekannt" : sshPartial ? `mindestens ${sm.failed_24h}` : sm.failed_24h;
 
   if (hosts.length === 0) {
     return <EmptyState icon="eye" title="Keine Server" text="Sobald Linux-Server mit SSH-Zugang angelegt sind, überwacht der Einbruchschutz ihre SSH-Anmeldungen, Ports und wichtigen Dateien." action={<ServerSetupLink className="text-sm" />} />;
@@ -439,8 +444,8 @@ export function GuardTab({ canManage }: { canManage: boolean }) {
       </p>
 
       <div className="mb-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <Stat label="Fehlgeschlagene SSH-Anmeldungen" value={sm.failed_24h} hint="letzte 24 Stunden" tone={sm.failed_24h > 100 ? "warn" : undefined} />
-        <Stat label="Angreifende Adressen" value={sm.attackers} />
+        <Stat label="Fehlgeschlagene SSH-Anmeldungen" value={sshFailures} hint="letzte 24 Stunden" tone={sshUnavailable || sshPartial || sm.failed_24h > 100 ? "warn" : undefined} />
+        <Stat label="Angreifende Adressen" value={sshUnavailable ? "–" : sm.attackers} hint={sshPartial ? "bestätigte Adressen" : undefined} />
         <Stat label="Von Fail2ban gesperrt" value={sm.banned} hint={`Fail2ban läuft auf ${sm.fail2ban_running}/${sm.hosts} Servern${sm.fail2ban_unreadable ? ` · bei ${sm.fail2ban_unreadable} nicht lesbar` : ""}`} tone={sm.fail2ban_running < sm.hosts ? "warn" : "good"} />
         <Stat label="Offene Ereignisse" value={sm.open_events} tone={sm.open_events ? "bad" : "good"} />
       </div>
@@ -523,7 +528,7 @@ export function GuardTab({ canManage }: { canManage: boolean }) {
                 {v?.error && <p className="text-sm text-amber-300">{v.error}</p>}
                 {v && !v.error && (
                   <div className="space-y-4 text-sm">
-                    {(!v.is_root || !v.ssh_log_found) && (
+                    {(!v.is_root || (!v.ssh_log_found && !v.ssh_window_error && !v.ssh_window_uncertain)) && (
                       <p className="rounded-lg bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
                         {!v.is_root ? "Ohne root-Rechte sind SSH-Protokoll, Fail2ban und Programmnamen der Ports nur eingeschränkt lesbar. Zufällige UDP-Ports ohne Programmnamen zählen dann zusammen als ein Eintrag – ein neues Programm darunter fällt nicht auf." : "Kein SSH-Protokoll gefunden (journald/auth.log)."}
                       </p>
@@ -531,9 +536,19 @@ export function GuardTab({ canManage }: { canManage: boolean }) {
 
                     <section>
                       <p className="mb-1.5 text-xs text-white/40">SSH – letzte 24 Stunden</p>
+                      {v.ssh_window_error && <p className="mb-2 text-xs text-amber-300">{v.ssh_window_error}</p>}
+                      {v.ssh_window_uncertain && (
+                        <p className="mb-2 text-xs text-amber-300">Einige SSH-Einträge konnten nicht ausgewertet werden.</p>
+                      )}
                       <p className="mb-2">
-                        <span className={v.failed_24h ? "text-amber-300" : "text-emerald-300"}>{v.failed_24h} Fehlversuch{v.failed_24h === 1 ? "" : "e"}</span>
-                        <span className="text-white/50"> von {v.attacker_count} Adresse{v.attacker_count === 1 ? "" : "n"}</span>
+                        {v.ssh_window_error ? (
+                          <span className="text-amber-300">Anzahl der Fehlversuche unbekannt</span>
+                        ) : (
+                          <>
+                            <span className={v.failed_24h || v.ssh_window_uncertain ? "text-amber-300" : "text-emerald-300"}>{v.ssh_window_uncertain ? "mindestens " : ""}{v.failed_24h} Fehlversuch{v.failed_24h === 1 ? "" : "e"}</span>
+                            <span className="text-white/50"> von {v.attacker_count} Adresse{v.attacker_count === 1 ? "" : "n"}</span>
+                          </>
+                        )}
                         {v.banned_count > 0 && <span className="text-white/50"> · {v.banned_count} gesperrt</span>}
                       </p>
                       {v.attackers.length > 0 && (
@@ -623,10 +638,11 @@ export function GuardTab({ canManage }: { canManage: boolean }) {
                         <p className="text-xs text-white/50">
                           {v.ssh_error
                             ? `SSH-Einstellungen konnten nicht gelesen werden: ${v.ssh_error}`
-                            : v.is_root
-                            ? "SSH-Einstellungen konnten nicht gelesen werden."
-                            : "SSH-Einstellungen nicht lesbar – dafür braucht Nodvard Deck root oder sudo ohne Passwort."}
+                            : "SSH-Einstellungen konnten nicht gelesen werden."}
                         </p>
+                        {!v.is_root && v.ssh_error && /\b(?:permission denied|operation not permitted|must be root|keine berechtigung|zugriff verweigert)\b/i.test(v.ssh_error) && (
+                          <p className="mt-1 text-xs text-white/50">Dafür braucht Nodvard Deck root oder sudo ohne Passwort.</p>
+                        )}
                       </section>
                     )}
                     {v.ssh_findings && (

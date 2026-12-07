@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+RELEASE_DOC = "docs/VEROEFFENTLICHEN.md"
 
 
 @pytest.mark.parametrize("name", ["scripts/release_grant.py", "deploy/README.md"])
@@ -58,3 +59,26 @@ def test_redirect_documentation_checks_the_hostname(tmp_path, monkeypatch, url, 
 def test_fragment_names_describe_the_change():
     fragments = REPO_ROOT / "backend/src/nodvard_deck/changelog/unreleased"
     assert not list(fragments.glob("befund-*.toml"))
+
+
+@pytest.mark.parametrize(("name", "current", "legacy"), [
+    pytest.param(
+        RELEASE_DOC,
+        "Neue Freigaben gelten höchstens 90 Tage.",
+        "Bereits ausgestellte Freigaben mit bis zu 365 Tagen bleiben bis zu ihrem Ablauf gültig.",
+        marks=pytest.mark.skipif(
+            not (REPO_ROOT / RELEASE_DOC).exists(),
+            reason="Die interne Veröffentlichungsanleitung fehlt im öffentlichen Export.",
+        ),
+    ),
+    ("docs/04-API.md", "Neue Freigaben gelten höchstens 90 Tage.",
+     "Bereits ausgestellte Freigaben mit bis zu 365 Tagen bleiben bis zu ihrem Ablauf gültig."),
+    ("docs/en/API.md", "New release approvals are valid for at most 90 days.",
+     "Previously issued approvals with a validity of up to 365 days remain valid until they expire."),
+])
+def test_release_grant_lifetime_and_compatibility_are_documented(name, current, legacy):
+    text = (REPO_ROOT / name).read_text(encoding="utf-8")
+    assert current in text
+    assert legacy in text
+    assert "365 Tage gültig" not in text
+    assert "die Freigabe gilt 365 Tage" not in text

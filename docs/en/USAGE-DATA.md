@@ -1,14 +1,16 @@
 # Optional usage data in Deck and Dock
 
-Only the installation owner can enable Settings → Usage data („Einstellungen → Nutzungsdaten“).
-All three switches default to off, including in the setup wizard. “Continue without sharing” and “Share”
-have equal sizes. Without consent there is no usage report or startup ping.
+> Deutsche Fassung: [../18-NUTZUNGSDATEN.md](../18-NUTZUNGSDATEN.md)
+
+Under Settings → Usage data („Einstellungen → Nutzungsdaten“), only the installation owner decides whether data is shared.
+All three switches default to off, including in the setup wizard. "Continue without sharing" („Weiter ohne Teilen“) and
+"Share" („Teilen“) have equal sizes there. Without consent there is no usage report or startup ping.
 
 The three stages can be selected independently. Each selected stage adds its own block; unselected blocks are absent.
 
 | Stage | Contents |
 |---|---|
-| 1: Basis | Program version, `deck` or `dock`, installation type `docker`, `pi` or `sonstiges`, `amd64` or `arm64` architecture, owner's language `de` or `en` |
+| 1: Basis | Program version, product `deck` or `dock`, installation type `docker`, `pi` or `sonstiges`, architecture `amd64` or `arm64`, owner's language `de` or `en` |
 | 2: Usage | IDs of enabled bundled modules, count class for enabled third-party modules, server and active-user count classes, whether any active user has two-factor authentication, whether automatic backups of Deck itself are enabled |
 | 3: Errors | Counts of `ssh.timeout` during SSH connection setup and `backup.ziel_nicht_beschreibbar` for missing write access during a Deck backup, capped at 0 to 99 per type |
 
@@ -22,9 +24,10 @@ Every report also contains `schema: 1` and a locally generated random UUIDv4, un
 The ID stays the same until deletion, allowing the receiver to link reports from one installation.
 The reports therefore are not completely unlinkable.
 
-“Das wird gesendet” shows the real JSON for your selection before saving. “Auswahl speichern” records consent;
-“Jetzt senden” becomes available afterwards. Scheduled reports use the same builder with current counts at sending time.
-See the [data format and API contract](../04-API.md#nutzungsdaten).
+"What will be sent" („Das wird gesendet“) shows the real JSON for your selection, even before saving. "Save selection"
+(„Auswahl speichern“) records consent; "Send now" („Jetzt senden“) becomes available afterwards. Automatic reports use
+the same structure with the current classes and counters at sending time.
+See the [data format and API contract](../04-API.md#nutzungsdaten) (German).
 
 The JSON contains no names, hostnames, IP addresses, credentials, paths, error messages, timestamps,
 time zones or uptime. The receiver technically sees the public IP address when accepting the connection.
@@ -41,24 +44,25 @@ An offline or rejecting receiver is tried again only at the next scheduled deadl
 connectivity probe and no immediate retry loop.
 
 The last 30 sending attempts and deletion requests are stored locally in the database with their date,
-result and JSON. An interrupted process may leave an entry marked as started; that does not prove delivery.
+result and JSON. An entry marked "Sending attempt started" („Sendeversuch begonnen“) without completion may remain after
+an interrupted process. That does not mean the receiver accepted the report.
 
-“Meine Daten löschen” disables all stages and creates a new ID and local deletion secret.
-Deck asks the configured receiver to delete the previous ID. If this fails,
-the old ID and secret remain locally so you can click the deletion button again. Pending requests are shown
-explicitly; there are no automatic deletion retries. Local history remains. A successful response confirms
-the receiver accepted the request; actual deletion is the receiver's responsibility.
+"Delete my data" („Meine Daten löschen“) disables all stages and creates a new ID and a new local deletion secret.
+Deck sends a deletion request for the previous ID to the configured receiver. If this fails,
+the old ID and secret remain locally so you can click "Delete my data" again. Pending deletion requests are shown
+explicitly; there are no automatic retries. Local history remains. A confirmed request means
+the receiver answered it successfully; actual deletion must be carried out by the receiver.
 
 ## Administrator configuration
 
 Sharing stays locked until the privacy notice is published and the operator sets
-`NODVARD_DECK_TELEMETRY_PRIVACY_READY=true` and a HTTPS base address in `NODVARD_DECK_TELEMETRY_URL`.
+`NODVARD_DECK_TELEMETRY_PRIVACY_READY=true` and an HTTPS base address in `NODVARD_DECK_TELEMETRY_URL`.
 The URL defaults to empty. `https://telemetrie.example.invalid` is only a placeholder.
 With Compose, pass the variables into the container's `environment`; putting them in Compose's `.env` alone
 does not pass them through automatically.
 
 `NODVARD_DECK_TELEMETRY_INSTALLATION` selects `docker`, `pi` or `sonstiges`, defaulting to `sonstiges`.
-Unknown installation values fall back to `sonstiges`. Unknown architectures prevent basis reports from sending.
+Unknown installation values fall back to `sonstiges`. Unknown architectures are not guessed: a basis report is not sent then.
 `NODVARD_TELEMETRIE=aus` or `NODVARD_DECK_TELEMETRIE=aus` blocks opt-in and all sending, including deletion requests.
 Existing consent does not override these locks.
 

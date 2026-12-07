@@ -561,10 +561,10 @@ App). Antworten:
   benutztem Code, `429` mit `Retry-After` nach zu vielen Fehlversuchen (dieselbe Drosselung wie beim Anmelden).
 - Eine Erstanlage (noch nichts gespeichert) braucht keine Bestätigung, `PATCH /secrets/{id}` (Beschreibung, Ablauf) auch
   nicht.
-- **Ausnahme:** „Mit Passwort verbinden“ in Proxmox VE und das Weiterreichen an Proxmox-Backups ersetzen das
-  API-Token der eigenen Verbindung ohne diese Rückfrage. Dafür braucht es das Passwort des Proxmox-Servers, Deck legt
-  dort ein neues Token an, und das alte bleibt in Proxmox gültig, bis man es dort löscht (siehe
-  [10-PROXMOX-TOKEN.md](10-PROXMOX-TOKEN.md)). Eine zweite Rückfrage mitten im Verbinden wäre nur Hürde ohne Schutz.
+- Auch „Mit Passwort verbinden“ in Proxmox VE und das Weiterreichen an Proxmox-Backups fragen so nach (geändert, früher
+  ohne Rückfrage), sobald sie ein hinterlegtes Token ersetzen oder ein liegen gebliebenes unter dem Kurznamen löschen
+  würden; eine neue Verbindung ohne hinterlegtes Token braucht weiter nur das Passwort des Proxmox-Servers. Das alte
+  Token bleibt in Proxmox gültig, bis man es dort löscht (siehe [10-PROXMOX-TOKEN.md](10-PROXMOX-TOKEN.md)).
 
 Gelöscht wird im Tresor nur, was nicht mehr fest gebunden ist (Besitzer-Modul, Server-Zugang, Zwei-Faktor): Sonst
 `409` mit `code: "secret_in_use"` und `used_by[]`. Dass ein Modul einen Eintrag einmal gelesen hat, sperrt nicht. Die
@@ -1069,8 +1069,10 @@ zusätzlich `totp_code`, den aktuellen sechsstelligen Code aus der App (Wiederhe
   Freigabe mit: Sie nennt Repository, Version und Digest, gilt nur in ihrem Zeitfenster und
   muss mit einem Schlüssel signiert sein, der fest im Helfer steht (Ed25519); das Tag muss trotzdem auf den Digest zeigen.
   Signiert sind genau die sieben Felder der Freigabe (`fmt`, `repo`, `version`, `digest`, `key_id`, `issued_at`,
-  `expires_at`) als sortiertes, kompaktes ASCII-JSON; die Signatur steht hexadezimal in `sig`, eine Freigabe gilt höchstens
-  366 Tage. Der Helfer rechnet beide Signaturen erst nach den Grenzen nach, höchstens für eine Anforderung je Runde (weitere: `busy`).
+  `expires_at`) als sortiertes, kompaktes ASCII-JSON; die Signatur steht hexadezimal in `sig`.
+  Neue Freigaben gelten höchstens 90 Tage. Bereits ausgestellte Freigaben mit bis zu 365 Tagen bleiben bis zu ihrem Ablauf gültig.
+  Die Prüfgrenze von Dashboard und Helfer bleibt dafür bei 366 Tagen.
+  Der Helfer rechnet beide Signaturen erst nach den Grenzen nach, höchstens für eine Anforderung je Runde (weitere: `busy`).
   In seinem Status nennt er `2` und `3` unter `request_versions` nur, wenn er mindestens einen Release-Schlüssel eingebaut hat; ohne
   Schlüssel bleibt es bei `v: 1`.
   Eine abgelehnte Freigabe ändert nichts (`unknown_key`, `grant_mismatch`, `grant_expired`, `bad_signature`). Ohne
@@ -1307,9 +1309,9 @@ Grenzen: Inhalt höchstens 4 KiB (sonst `413`), Anfragezeile und Kopfzeilen zusa
   die Oberfläche löscht es vorher über `DELETE /extensions/{id}/secrets` (mit Passwort). Das gilt auch für ein
   Geheimnis, das nicht von der Erweiterung stammt (etwa über `POST /secrets` angelegt). Bleibt nach `DELETE` ein Token
   unter dem Namen liegen, nennt das `409` von `POST` den Weg: die Verbindung im Einstellungsformular anlegen (dort fällt
-  es nach Rückfrage weg) oder einen anderen Namen wählen. Ausgenommen sind „Mit Passwort verbinden“ und die Übernahme
-  in Proxmox-Backups: Sie ersetzen bzw. räumen ein Token weiter selbst, verlangen dafür aber das Passwort des
-  Proxmox-Servers und legen das neue Token dort frisch an.
+  es nach Rückfrage weg) oder einen anderen Namen wählen. „Mit Passwort verbinden“ und die Übernahme in Proxmox-Backups
+  ersetzen bzw. räumen ein Token weiter selbst, legen das neue dort frisch an und verlangen dafür das Passwort des
+  Proxmox-Servers und, wenn ein Token hinterlegt ist, das Passwort von Deck (siehe `POST /ext/proxmox/connect`).
   Allgemein antwortet eine Erweiterungs-Route, die ein fremdes Geheimnis ersetzen oder löschen wollte
   (`SecretNotOwned`), mit `409` und einem Satz dazu, nicht mit `500`.
 - **Fingerabdruck des Zertifikats** (`proxmox` und `backups`, ergänzt): Die Verbindungs-Routen nehmen zusätzlich
@@ -1628,10 +1630,11 @@ Paketnamen und installierte Versionen werden an keinen Datenanbieter gesendet.
 POST /ext/proxmox/connect/certificate            → 200 {base_url, certificate, backups_available}
 POST /ext/proxmox/connect                        → 200 {status: "connected", …} oder {status: "tfa_required", tfa}
 POST /ext/proxmox/connect/tfa                    → 200 wie /connect
+POST /ext/proxmox/connect/confirm                → 200 {status: "connected", …}
 GET  /ext/proxmox/connections/{name}/old-tokens  → 200 {connection, users[], tokens[], privsep_off[], backups_checked}
 ```
 
-Alle vier brauchen `secrets.write` (eingebaut: Admin und Owner). Das Passwort geht in genau eine Anmeldung bei Proxmox,
+Alle Endpunkte brauchen `secrets.write` (eingebaut: Admin und Owner). Das Passwort geht in genau eine Anmeldung bei Proxmox,
 nur an das bestätigte Zertifikat, und wird nie gespeichert; Ablauf und Rechte: [10](10-PROXMOX-TOKEN.md#schneller-weg-mit-passwort-verbinden).
 Jeder Versuch, bei dem Passwort oder Code hinausging, steht im Protokoll (`proxmox.connect_with_password`, ohne
 Geheimnisse).
@@ -1646,8 +1649,21 @@ Geheimnisse).
 | | `fingerprint` | der verglichene SHA-256-Fingerabdruck; Pflicht, wenn `certificate.trusted` `false` ist |
 | | `access` | `full` (Vorgabe, „Ansehen und steuern“) oder `read` |
 | | `backups` | `true`: auch einen Zugang für Proxmox-Backups anlegen (ist das Modul aus, steht das in `notes`), `false`: nicht; ohne Angabe: wenn das Modul an ist |
+| | `current_password`, `totp_code` | Passwort von Deck und, wenn Zwei-Faktor an ist, der Code aus der App. Nötig, wenn der Lauf ein hinterlegtes Token in Proxmox VE oder Proxmox-Backups ersetzt oder löscht. Bekannter Bedarf führt vor dem Senden an Proxmox zu `403 {detail, code: "confirm_required", two_factor}`. Mitgeschickte Angaben werden gleich geprüft, falsche führen zu `400`. Drosselung und Protokollierung wie beim Tresor. |
 | `connect/tfa` | `flow` | aus `tfa.flow` der Antwort `tfa_required` (gilt 180 s, nur für den Nutzer, der begonnen hat) |
 | | `code`, `kind` | der Code; `kind` `totp` (Vorgabe), `recovery` oder `yubico` |
+| `connect/confirm` | `flow` | aus `confirmation.flow` der späten Rückfrage |
+| | `current_password`, `totp_code` | Passwort von Deck und gegebenenfalls der Code aus der App |
+
+Ergibt sich der Bestätigungsbedarf erst nach der Proxmox-Anmeldung, liefern `connect` oder `connect/tfa`
+die gleiche `403`-Antwort mit zusätzlichem `confirmation: {flow, expires_in_s}`. Der Vorgang gilt 180 Sekunden
+für denselben Deck-Nutzer, dieselbe Verbindung und dasselbe Zertifikat. `connect/confirm` setzt die Einrichtung
+mit der bestehenden Proxmox-Anmeldung fort. Bis zur Bestätigung legt Deck in Proxmox nichts an.
+
+Taucht in Proxmox VE erst nach den Bestätigungsprüfungen ein Token auf, das Deck ohne Bestätigung ersetzen oder
+löschen müsste, antwortet der Aufruf mit `409 secret_unconfirmed` und speichert keine neue VE-Verbindung. Tritt
+der Konflikt bei der Übernahme in Proxmox-Backups auf, bleibt die neue VE-Verbindung gespeichert. Die Antwort
+lautet `200` mit `status: "connected"`, `backups: null` und einem Hinweis in `notes`. Das bisherige Backup-Token bleibt erhalten.
 
 **Antworten.** `certificate`: `{sha256, trusted, subject, issuer, not_after, alt_names}`; `backups_available`: ob das
 Modul Proxmox-Backups an ist. `tfa_required`: `tfa` = `{flow, kinds, expires_in_s}`. `connected`: `connection`
@@ -1685,6 +1701,7 @@ deutscher Satz, nie Text von Proxmox.
 | `tfa_unsupported` | 409 | zweiter Faktor ohne eintippbaren Code (WebAuthn/U2F) |
 | `tfa_wrong` | 400 | Code falsch; neu mit Passwort beginnen |
 | `tfa_expired` | 409 | Vorgang abgelaufen oder fremd |
+| `confirmation_expired` | 409 | Vorgang für die späte Deck-Bestätigung abgelaufen, verbraucht oder fremd |
 | `not_allowed` | 403 | das Proxmox-Konto darf keine Benutzer, Rollen oder Tokens anlegen |
 | `redirect` | 502 | Proxmox leitet um; Nodvard Deck folgt nicht |
 | `unreachable`, `no_tls`, `connection_failed` | 502 | Server nicht erreichbar, kein https, Verbindung abgebrochen |
@@ -2523,8 +2540,9 @@ Ebenso brauchen alle Wege, die ein schon gespeichertes Geheimnis ersetzen oder l
 Zwei-Faktor `totp_code`: `PUT /secrets/{id}/value`, `DELETE /secrets/{id}`, `PUT`/`DELETE /extensions/{id}/secrets`,
 `PUT /extensions/{id}/settings` (wenn die Änderung Zugangsdaten löscht), `DELETE /hosts/{id}/credentials/{cid}`,
 `DELETE /hosts/{id}` (wenn der Server Zugänge hat), `PATCH /hosts/{id}` mit neuer Adresse (wenn SSH-Passwörter
-wegfallen) und `make-default` mit `delete_previous`. Ohne Passwort kommt `403` mit `code: "confirm_required"` (siehe
-„Tresor“ in §3); die Erstanlage bleibt ohne, ebenso „Mit Passwort verbinden“ in Proxmox (Ausnahme in §3).
+wegfallen), `make-default` mit `delete_previous` und `POST /ext/proxmox/connect` (wenn ein hinterlegtes Token ersetzt
+oder gelöscht würde). Ohne Passwort kommt `403` mit `code: "confirm_required"` (siehe „Tresor“ in §3); die Erstanlage
+bleibt ohne.
 Ebenso nimmt `PUT /branding` für `logo_url` und `favicon_url` keine fremde Adresse mehr an (`422`), weil die Seite
 Bilder nur noch vom eigenen Server laden soll; ein schon gespeicherter Wert darf unverändert bleiben, und für das Favicon
 gibt es dafür `POST /branding/favicon` (siehe §3).

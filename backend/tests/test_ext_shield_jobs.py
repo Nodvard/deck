@@ -5,10 +5,12 @@ from __future__ import annotations
 import logging
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from nodvard_deck.core.cron import cron_trigger
+from shield_test_helpers import FakeActions
 
 
 @pytest.fixture
@@ -70,6 +72,7 @@ class _Ctx:
         self.settings = _Settings(values)
         self.scheduler = _Scheduler()
         self.notify = _Notify()
+        self.actions = FakeActions()
 
 
 class _Updates:
@@ -106,6 +109,39 @@ async def test_a_disabled_job_with_a_broken_schedule_needs_no_fallback(defender_
     await defender_api.register_jobs(ctx, object(), _Updates())
     assert ctx.notify.sent == []
     assert {j.id for j in ctx.scheduler.jobs} >= {"defender-quick", "defender-deep"}
+
+
+@pytest.mark.parametrize(("job_id", "kind"), [
+    ("defender-quick", "quick"), ("defender-deep", "deep"), ("defender-watch", "watch"),
+])
+async def test_scan_job_checks_permissions(defender_api, job_id, kind):
+    ctx = _Ctx({})
+    hosts = [object()]
+    defender = SimpleNamespace(target_hosts=AsyncMock(return_value=hosts), start_scans=AsyncMock(return_value=["s1"]))
+    await defender_api.register_jobs(ctx, defender, _Updates())
+    job = next(job for job in ctx.scheduler.jobs if job.id == job_id)
+    assert await job.handler() == {"scans": ["s1"]}
+    ctx.actions.check_permissions.assert_awaited_once_with(["hosts.execute"])
+    defender.start_scans.assert_awaited_once_with(hosts, kind, paths=None, trigger="schedule", wait=True)
+
+
+@pytest.mark.parametrize("job_id", ["defender-quick", "defender-deep", "defender-watch"])
+async def test_scan_job_refuses_missing_permissions(defender_api, job_id):
+    from fastapi import HTTPException
+
+    ctx = _Ctx({})
+    ctx.actions.check_permissions.side_effect = HTTPException(status_code=403, detail="hosts.execute")
+    defender = SimpleNamespace(target_hosts=AsyncMock(), start_scans=AsyncMock())
+    await defender_api.register_jobs(ctx, defender, _Updates())
+    job = next(job for job in ctx.scheduler.jobs if job.id == job_id)
+
+    with pytest.raises(HTTPException) as raised:
+        await job.handler()
+
+    assert raised.value.status_code == 403
+    ctx.actions.check_permissions.assert_awaited_once_with(["hosts.execute"])
+    defender.target_hosts.assert_not_awaited()
+    defender.start_scans.assert_not_awaited()
 
 
 @pytest.mark.asyncio

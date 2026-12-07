@@ -35,6 +35,7 @@ interface ScanRow {
   infected: number;
   error: string | null;
   output_tail: string | null;
+  progress?: string | null;
   started_at: number;
   finished_at: number | null;
 }
@@ -517,8 +518,8 @@ export function SocPage(): JSX.Element {
 
   const startScan = (kind: "quick" | "deep", hostIds: string[] | "all" = "all") =>
     run(kind === "quick" ? "Schnellscan" : "Tiefenscan", async () => {
-      const r = await call<{ scans: string[] }>(`${API}/scans`, { method: "POST", body: JSON.stringify({ kind, host_ids: hostIds }) });
-      return r.scans.length ? { kind: "ok", text: `${r.scans.length} Server werden geprüft.` } : { kind: "warn", text: "Läuft bereits oder kein Server verfügbar." };
+      const r = await call<{ scans: string[]; auto_quarantine?: boolean; hint?: string }>(`${API}/scans`, { method: "POST", body: JSON.stringify({ kind, host_ids: hostIds }) });
+      return r.scans.length ? { kind: r.auto_quarantine === false ? "warn" : "ok", text: `${r.scans.length} Server werden geprüft.${r.auto_quarantine === false ? ` ${r.hint ?? "Funde werden nicht automatisch in die Quarantäne verschoben."}` : ""}` } : { kind: "warn", text: "Läuft bereits oder kein Server verfügbar." };
     });
 
   // Sofort sichtbar machen, was läuft: Hinweis oben und „Audit läuft seit …“ in der Zeile des Servers (ohne auf die
@@ -667,7 +668,7 @@ export function SocPage(): JSX.Element {
 
 interface SideSummary {
   updates: { hosts: number; checked: number; up_to_date: number; packages: number; security: number; reboot: number; errors?: number; unsupported?: number } | null;
-  guard: { failed_24h: number; banned: number; open_events: number; fail2ban_running: number; hosts: number } | null;
+  guard: { failed_24h: number; ssh_window_status?: "complete" | "partial" | "unavailable"; banned: number; open_events: number; fail2ban_running: number; hosts: number } | null;
 }
 
 function SideLink({ title, text, tone, onClick }: { title: string; text: string; tone: "good" | "warn" | "bad" | "neutral"; onClick: () => void }) {
@@ -905,10 +906,12 @@ function OverviewTab({
           {side.guard && (
             <SideLink
               title="Einbruchschutz"
-              tone={side.guard.open_events ? "bad" : side.guard.fail2ban_running < side.guard.hosts ? "warn" : "good"}
+              tone={side.guard.open_events ? "bad" : side.guard.fail2ban_running < side.guard.hosts || (side.guard.ssh_window_status ?? "complete") !== "complete" ? "warn" : "good"}
               text={side.guard.open_events
                 ? count(side.guard.open_events, "offenes Ereignis", "offene Ereignisse")
-                : `ruhig · ${side.guard.failed_24h} SSH-Fehlversuche in 24 Std., ${side.guard.banned} gesperrt`}
+                : side.guard.ssh_window_status === "unavailable"
+                  ? `Anzahl der SSH-Fehlversuche unbekannt · ${side.guard.banned} gesperrt`
+                  : `${side.guard.ssh_window_status === "partial" ? "mindestens" : "ruhig ·"} ${side.guard.failed_24h} SSH-Fehlversuche in 24 Std., ${side.guard.banned} gesperrt`}
               onClick={() => onOpen("guard")}
             />
           )}
@@ -1070,19 +1073,19 @@ function ScansTab({ hosts, canManage, onStarted }: { hosts: HostRow[]; canManage
       .catch((err: unknown) => setLoadError(errorText(err)));
   }, [showWatch, hostFilter]);
   useEffect(() => { load(); }, [load]);
+  const scanning = scans?.some((s) => s.status === "running") ?? false;
   useEffect(() => {
-    if (!scans?.some((s) => s.status === "running")) return;
-    const t = setInterval(load, 4000);
+    const t = setInterval(load, scanning ? 4000 : 15_000);
     return () => clearInterval(t);
-  }, [scans, load]);
+  }, [scanning, load]);
 
   async function start() {
     setMsg(null);
     if (kind === "deep" && target === "all" && !(await confirmOnAllServers("deep", hosts.length))) return;
     try {
       const body = { kind, host_ids: target === "all" ? "all" : [target], paths: kind === "custom" ? paths.split(/[\n,]/).map((p) => p.trim()).filter(Boolean) : null };
-      const r = await call<{ scans: string[] }>(`${API}/scans`, { method: "POST", body: JSON.stringify(body) });
-      setMsg(r.scans.length ? { kind: "ok", text: `${count(r.scans.length, "Scan", "Scans")} gestartet.` } : { kind: "warn", text: "Läuft bereits oder kein Server verfügbar." });
+      const r = await call<{ scans: string[]; auto_quarantine?: boolean; hint?: string }>(`${API}/scans`, { method: "POST", body: JSON.stringify(body) });
+      setMsg(r.scans.length ? { kind: r.auto_quarantine === false ? "warn" : "ok", text: `${count(r.scans.length, "Scan", "Scans")} gestartet.${r.auto_quarantine === false ? ` ${r.hint ?? "Funde werden nicht automatisch in die Quarantäne verschoben."}` : ""}` } : { kind: "warn", text: "Läuft bereits oder kein Server verfügbar." });
       load();
       onStarted();
     } catch (err) {
@@ -1152,6 +1155,7 @@ function ScansTab({ hosts, canManage, onStarted }: { hosts: HostRow[]; canManage
                     {s.files_scanned != null && <span className="text-xs text-white/40">{s.files_scanned.toLocaleString("de-DE")} Dateien</span>}
                     <span className="ml-auto text-xs text-white/40">{when(s.started_at)} · {s.trigger === "schedule" ? "Zeitplan" : "manuell"}</span>
                   </button>
+                  {s.status === "running" && s.progress && <p role="status" className="ml-6 mt-1 text-xs text-white/60">{s.progress}</p>}
                   {s.error && <p className="ml-6 mt-1 text-xs text-amber-300">{s.error}</p>}
                   {isOpen && (
                     <div className="ml-6 mt-2 space-y-2">
@@ -1214,7 +1218,7 @@ const isProtectedFolder = (folder: string) =>
 
 /** Nur Pfade in Normalform ohne Sternchen lassen sich ausnehmen, sonst gälte beim Scan ein anderer Ordner. */
 const isExcludableFolder = (folder: string) =>
-  !folder.includes("*") && !folder.endsWith("/") && !folder.includes("//") && !folder.split("/").some((p) => p === "." || p === "..")
+  folder.startsWith("/") && !folder.includes("*") && !folder.endsWith("/") && !folder.includes("//") && !folder.split("/").some((p) => p === "." || p === "..")
   && !isProtectedFolder(folder);
 
 const EXCLUDED_NOTE = /^Der Ordner (.+) ist auf allen Servern von den Scans ausgenommen\.$/;
@@ -1317,6 +1321,17 @@ function QuarantineTab({ canManage, hosts, onChanged }: { canManage: boolean; ho
   }
 
   async function excludeFolder(g: CrowdedFolder) {
+    const folder = await deck().promptDialog(
+      "Welchen Ordner samt Unterordnern ausnehmen? Du kannst auch einen übergeordneten Ordner wählen.",
+      g.folder,
+      { preserveWhitespace: true },
+    );
+    if (folder === null) return;
+    if (!isExcludableFolder(folder) || !(folder === g.folder || g.folder.startsWith(`${folder}/`))) {
+      page.report(`exclude:${g.host_id}:${g.folder}`, { kind: "error", text: "Wähle den vorgeschlagenen Ordner oder einen übergeordneten Ordner außerhalb der Systemordner." });
+      return;
+    }
+    g = { ...g, folder, n: hostItems.filter((f) => f.status === "detected" && f.host_id === g.host_id && f.path.startsWith(`${folder}/`)).length };
     const ok = await deck().confirmDialog(
       `Den Ordner „${g.folder}“ samt Unterordnern auf ALLEN Servern von den Scans ausnehmen und die ${folderCount(g, "offenen Fund", "offenen Funde")} auf ${g.host_name} darin schließen? `
       + "Der Ordner wird dann nirgends mehr geprüft, auch nicht vom Echtzeit-Wächter (der übernimmt es erst, wenn er neu eingeschaltet wird). "
@@ -1326,7 +1341,7 @@ function QuarantineTab({ canManage, hosts, onChanged }: { canManage: boolean; ho
     );
     if (!ok) return;
     const sure = await deck().confirmDialog(
-      `Letzte Frage: Die Ausnahme für „${g.folder}“ samt Unterordnern gilt auf allen Servern, nicht nur auf ${g.host_name}. Shield prüft die Rechte des Ordners nur auf ${g.host_name}. Auf den anderen Servern wird nicht geprüft, ob dort andere Konten in den Ordner schreiben dürfen. Wirklich für alle Server ausnehmen?`,
+      `Letzte Frage: Die Ausnahme für „${g.folder}“ samt Unterordnern gilt auf allen Servern, nicht nur auf ${g.host_name}. Shield prüft die Rechte des Ordners nur auf ${g.host_name}, einschließlich seiner Unterordner. Die Rechte der Dateien darin werden nicht geprüft. Auch in Ordner von root können fremde Dateien gelangen, etwa durch Container. Auf den anderen Servern wird nicht geprüft, ob dort andere Konten in den Ordner schreiben dürfen. Wirklich für alle Server ausnehmen?`,
       { danger: true, confirmLabel: "Ja, für alle Server" },
     );
     if (!sure) return;
@@ -1404,8 +1419,9 @@ function QuarantineTab({ canManage, hosts, onChanged }: { canManage: boolean; ho
   if (failed && loadError?.cursor === null) {
     return <>{failed}{items.length > 0 && <p className="text-xs text-white/45">Zuletzt geladener Stand: {count(items.length, "Eintrag", "Einträge")}.</p>}</>;
   }
-  const maySwitchRealtime = canManage && deck().hasPermission("hosts.execute");
-  const mayExclude = maySwitchRealtime && deck().hasPermission("extensions.manage");
+  const mayExecute = canManage && deck().hasPermission("hosts.execute");
+  const maySwitchRealtime = mayExecute;
+  const mayExclude = mayExecute && deck().hasPermission("extensions.manage");
   const crowded = mayExclude ? crowdedFolders(hostItems, items.length) : [];
   const reopenShown = new Set<string>();
   const findingFolder = (f: Finding) => f.path.slice(0, f.path.lastIndexOf("/"));
@@ -1514,10 +1530,10 @@ function QuarantineTab({ canManage, hosts, onChanged }: { canManage: boolean; ho
                         atLeast: items.length >= FINDINGS_LIST_LIMIT,
                       })}>Ordner ausnehmen</Button>
                     )}
-                    {f.status === "detected" && <Button small variant="primary" disabled={!!running} onClick={() => void act(f, "quarantine")}>{label("quarantine", "In Quarantäne")}</Button>}
+                    {f.status === "detected" && mayExecute && <Button small variant="primary" disabled={!!running} onClick={() => void act(f, "quarantine")}>{label("quarantine", "In Quarantäne")}</Button>}
                     {f.status === "detected" && <Button small variant="ghost" disabled={!!running} onClick={() => void act(f, "ignore")}>{label("ignore", "Ignorieren")}</Button>}
-                    {f.status === "quarantined" && <Button small disabled={!!running} onClick={() => void act(f, "restore")}>{label("restore", "Wiederherstellen")}</Button>}
-                    {f.status === "quarantined" && <Button small variant="danger" disabled={!!running} onClick={() => void act(f, "delete")}>{label("delete", "Endgültig löschen")}</Button>}
+                    {f.status === "quarantined" && mayExecute && <Button small disabled={!!running} onClick={() => void act(f, "restore")}>{label("restore", "Wiederherstellen")}</Button>}
+                    {f.status === "quarantined" && mayExecute && <Button small variant="danger" disabled={!!running} onClick={() => void act(f, "delete")}>{label("delete", "Endgültig löschen")}</Button>}
                     {(f.status === "ignored" || f.status === "restored") && <Button small variant="ghost" disabled={!!running} onClick={() => void act(f, "reopen")}>{label("reopen", "Wieder beachten")}</Button>}
                   </div>
                 )}

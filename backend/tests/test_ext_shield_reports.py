@@ -286,6 +286,372 @@ async def test_unreadable_metrics_do_not_become_zero(reports, ctx):
     assert result["summary"]["unknown_update_hosts"] == 1
 
 
+async def test_missing_fail2ban_does_not_report_zero_bans(reports, ctx):
+    from nodvard_deck_ext_shield.models import BaselineRecord
+
+    async with ctx.db.session() as db:
+        db.add(BaselineRecord(id="pi:guard", host_id="pi", kind="guard", updated_at=NOW,
+                              data={"fail2ban": "none", "banned_count": 0, "checked_at": NOW.timestamp()}))
+    assert (await reports.WeeklyReports(ctx).generate(now=NOW))["hosts"][0]["fail2ban"]["banned"] is None
+
+
+@pytest.mark.parametrize(("status", "expected"), [("none", None), ("stopped", None), ("running", 0)])
+async def test_report_api_reads_old_fail2ban_counts(reports, ctx, status, expected):
+    from functools import partial
+
+    from nodvard_deck_ext_shield.models import WeeklyReportRecord
+
+    service = reports.WeeklyReports(ctx)
+    saved = await service.generate(now=NOW)
+    old_result = {"status": status, "banned": 0, "checked_at": NOW.timestamp(), "error": None}
+    async with ctx.db.session() as db:
+        record = await db.get(WeeklyReportRecord, saved["id"])
+        record.data = {**record.data, "hosts": [{**saved["hosts"][0], "fail2ban": old_result}]}
+
+    service.get = partial(service.get, now=NOW)
+    app = FastAPI()
+    app.include_router(reports.build_router(service))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/reports/{saved['id']}")
+    assert response.status_code == 200
+    assert response.json()["hosts"][0]["fail2ban"] == {**old_result, "banned": expected}
+    async with ctx.db.session() as db:
+        assert (await db.get(WeeklyReportRecord, saved["id"])).data["hosts"][0]["fail2ban"] == old_result
+
+
+async def test_snapshot_contains_cve_and_external_check_results(reports, ctx):
+    from nodvard_deck_ext_shield.models import BaselineRecord
+
+    checks = {
+        "cve": {"status": "ok", "checked_at": NOW.timestamp(), "counts": {"high": 2, "critical": 1},
+                "findings": [{"cve": "CVE-2026-1000"}], "error": None},
+        "external": {"status": "warning", "checked_at": NOW.timestamp(), "open_ports": [22, 443],
+                     "new_ports": [443], "warnings": ["Zertifikat läuft bald ab."], "error": None},
+    }
+    async with ctx.db.session() as db:
+        db.add(BaselineRecord(id="pi:checks", host_id="pi", kind="checks", updated_at=NOW, data=checks))
+    row = (await reports.WeeklyReports(ctx).generate(now=NOW))["hosts"][0]
+    assert row["cve"] == {"status": "ok", "checked_at": NOW.timestamp(), "high": 2, "critical": 1,
+                          "findings": 1, "error": None, "unrated": None}
+    assert row["external"] == {"status": "warning", "checked_at": NOW.timestamp(), "open_ports": [22, 443],
+                               "new_ports": [443], "warnings": ["Zertifikat läuft bald ab."], "error": None,
+                               "ports_complete": False}
+
+
+@pytest.mark.parametrize("warnings", [[], ["Der Dienstkatalog konnte nicht vollständig gelesen werden."]])
+async def test_snapshot_keeps_nested_tls_warnings_with_service_addresses(reports, ctx, warnings):
+    from functools import partial
+
+    from nodvard_deck_ext_shield.models import BaselineRecord
+
+    warning = "Der Dienst erlaubt veraltete Verschlüsselung: TLS 1.0."
+    external = {
+        "status": "warning", "checked_at": NOW.timestamp(), "open_ports": [443, 8443],
+        "new_ports": [], "warnings": warnings, "error": None,
+        "certificates": [
+            {**_cert("dienst.example", 200), "status": "warning", "warnings": [warning]},
+            {**_cert("dienst.example", 200, 8443), "status": "warning", "warnings": [warning]},
+            {**_cert("sicher.example", 200), "warnings": []},
+        ],
+    }
+    async with ctx.db.session() as db:
+        db.add_all([
+            BaselineRecord(id="pi:checks", host_id="pi", kind="checks", updated_at=NOW, data={"external": external}),
+            BaselineRecord(id="pi:external", host_id="pi", kind="external", updated_at=NOW, data=external),
+        ])
+    service = reports.WeeklyReports(ctx)
+    result = await service.generate(now=NOW)
+    service.get = partial(service.get, now=NOW)
+    app = FastAPI()
+    app.include_router(reports.build_router(service))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/reports/{result['id']}")
+    assert response.status_code == 200
+    row = response.json()["hosts"][0]
+    assert row["external"]["warnings"] == warnings + [
+        f"dienst.example:443: {warning}", f"dienst.example:8443: {warning}",
+    ]
+    assert row["external"]["status"] == "warning"
+    assert row["expiring_certificates"] == []
+    async with ctx.db.session() as db:
+        assert (await db.get(BaselineRecord, "pi:checks")).data == {"external": external}
+        assert (await db.get(BaselineRecord, "pi:external")).data == external
+    ctx.exec.run.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("cve_status", "external_status", "ports", "new_ports"), [
+    ("error", "error", [], []),
+    ("unsupported", "unavailable", [], []),
+    ("unsupported", "unavailable", [22, 443], [443]),
+])
+async def test_report_keeps_confirmed_ports_from_incomplete_checks(reports, ctx, cve_status, external_status, ports, new_ports):
+    from functools import partial
+
+    from nodvard_deck_ext_shield.models import BaselineRecord
+
+    checks = {
+        "cve": {"status": cve_status, "checked_at": NOW.timestamp(), "findings": [],
+                "counts": {"high": 0, "critical": 0}, "error": "Abgebrochen"},
+        "external": {"status": external_status, "checked_at": NOW.timestamp(), "open_ports": ports,
+                     "new_ports": new_ports, "warnings": [], "error": "Nicht erreichbar"},
+    }
+    async with ctx.db.session() as db:
+        db.add(BaselineRecord(id="pi:checks", host_id="pi", kind="checks", updated_at=NOW, data=checks))
+    service = reports.WeeklyReports(ctx)
+    result = await service.generate(now=NOW)
+    row = result["hosts"][0]
+    assert row["cve"]["high"] is None
+    assert row["cve"]["critical"] is None
+    assert row["cve"]["findings"] is None
+    assert row["external"]["open_ports"] == (ports or None)
+    assert row["external"]["new_ports"] == (new_ports or None)
+    service.get = partial(service.get, now=NOW)
+    app = FastAPI()
+    app.include_router(reports.build_router(service))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/reports/{result['id']}")
+    assert response.status_code == 200
+    assert response.json()["hosts"][0] == row
+    async with ctx.db.session() as db:
+        assert (await db.get(BaselineRecord, "pi:checks")).data == checks
+
+
+@pytest.mark.parametrize("ports", [[], [45001]])
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_report_keeps_port_scan_completeness(reports, ctx, ports, legacy):
+    from functools import partial
+
+    from nodvard_deck_ext_shield.models import BaselineRecord, WeeklyReportRecord
+
+    check = {"status": "warning", "open_ports": ports, "new_ports": [], "error": None, "warnings": []}
+    if legacy:
+        check["warnings"] = ["Die Portprüfung hat die Zeitgrenze erreicht. 2 von 65535 Ports wurden geprüft."]
+    else:
+        check["ports_complete"] = False
+    async with ctx.db.session() as db:
+        db.add(BaselineRecord(id="pi:checks", host_id="pi", kind="checks", updated_at=NOW, data={"external": check}))
+    service = reports.WeeklyReports(ctx)
+    result = await service.generate(now=NOW)
+    assert result["hosts"][0]["external"]["ports_complete"] is False
+    if legacy:
+        async with ctx.db.session() as db:
+            record = await db.get(WeeklyReportRecord, result["id"])
+            host = result["hosts"][0]
+            external = {key: value for key, value in host["external"].items() if key != "ports_complete"}
+            record.data = {**record.data, "hosts": [{**host, "external": external}]}
+    service.get = partial(service.get, now=NOW)
+    app = FastAPI()
+    app.include_router(reports.build_router(service))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/reports/{result['id']}")
+    assert response.status_code == 200
+    row = response.json()["hosts"][0]["external"]
+    assert row["ports_complete"] is False
+    assert row["open_ports"] == ports
+
+
+@pytest.mark.parametrize("legacy_flag", [{}, {"ports_complete": True}], ids=["missing", "wrong"])
+@pytest.mark.parametrize("limited", [False, True], ids=["default", "port-limit"])
+async def test_report_corrects_legacy_partial_scan(reports, ctx, monkeypatch, legacy_flag, limited):
+    from functools import partial
+
+    from nodvard_deck_ext_shield import external
+    from nodvard_deck_ext_shield.models import BaselineRecord, WeeklyReportRecord
+
+    open_port = 60000
+    ctx.capabilities = SimpleNamespace(query=AsyncMock(return_value=[]))
+    if limited:
+        ctx.hosts.list.return_value[0].metadata["services"] = [{"published_ports": [*range(20000, 20200), open_port]}]
+
+    async def scan(_address, ports, **_kwargs):
+        return {port: "open" if port == open_port else "closed" for port in ports}, False
+
+    monkeypatch.setattr(external, "_scan_ports", scan)
+    check = await external.check_host(ctx, "pi")
+    assert open_port not in check["checked_ports"]
+    assert check["open_ports"] == []
+    check.pop("ports_complete")
+    check.update(legacy_flag)
+    async with ctx.db.session() as db:
+        db.add(BaselineRecord(id="pi:checks", host_id="pi", kind="checks", updated_at=NOW, data={"external": check}))
+    service = reports.WeeklyReports(ctx)
+    saved = await service.generate(now=NOW)
+    host = saved["hosts"][0]
+    assert host["external"]["ports_complete"] is False
+    assert host["external"]["open_ports"] == (None if limited else [])
+
+    async with ctx.db.session() as db:
+        record = await db.get(WeeklyReportRecord, saved["id"])
+        legacy_external = {**host["external"], "open_ports": [], "ports_complete": True}
+        record.data = {**record.data, "hosts": [{**host, "external": legacy_external}]}
+    service.get = partial(service.get, now=NOW)
+    app = FastAPI()
+    app.include_router(reports.build_router(service))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/reports/{saved['id']}")
+    assert response.status_code == 200
+    assert response.json()["hosts"][0]["external"]["ports_complete"] is False
+
+
+@pytest.mark.parametrize(("states", "default_state", "expected_complete", "expected_ports"), [
+    ({22: "unknown", 443: "open"}, "closed", False, [443]),
+    ({}, "filtered", False, None),
+    ({}, "closed", True, []),
+])
+async def test_report_uses_scan_result_when_certificate_check_fails(
+    reports, ctx, monkeypatch, states, default_state, expected_complete, expected_ports,
+):
+    from functools import partial
+
+    from nodvard_deck_ext_shield import external
+    from nodvard_deck_ext_shield.models import BaselineRecord
+
+    ctx.capabilities = SimpleNamespace(query=AsyncMock(return_value=[]))
+    host = ctx.hosts.list.return_value[0]
+    host.metadata["url"] = "https://pi"
+
+    async def scan(_address, ports, **_kwargs):
+        return {port: states.get(port, default_state) for port in ports}, False
+
+    monkeypatch.setattr(external, "_scan_ports", scan)
+    handshake = AsyncMock(side_effect=OSError("Dienst nicht erreichbar"))
+    monkeypatch.setattr(external, "_handshake", handshake)
+    monkeypatch.setattr(external, "_weak_protocols", AsyncMock(return_value=([], False)))
+    check = await external.check_host(ctx, "pi", scan_all_ports=True)
+    assert check["status"] == "unavailable"
+    handshake.assert_awaited_once()
+    cert_error = check["certificates"][0]["error"]
+    assert cert_error.startswith("Das Zertifikat konnte nicht gelesen werden.")
+    async with ctx.db.session() as db:
+        db.add(BaselineRecord(id="pi:checks", host_id="pi", kind="checks", updated_at=NOW, data={"external": check}))
+
+    service = reports.WeeklyReports(ctx)
+    saved = await service.generate(now=NOW)
+    service.get = partial(service.get, now=NOW)
+    app = FastAPI()
+    app.include_router(reports.build_router(service))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/reports/{saved['id']}")
+    assert response.status_code == 200
+    row = response.json()["hosts"][0]["external"]
+    assert f"pi:443: {cert_error}" in row["warnings"]
+    assert row["error"] == check["error"]
+    assert row["ports_complete"] is expected_complete
+    assert row["open_ports"] == expected_ports
+
+
+@pytest.mark.parametrize(("address", "checked_ports", "port_warning", "ports", "complete"), [
+    ("server.example", "all", None, [], False),
+    ("server.example", "all", None, [443], False),
+    (None, "all", None, [], False),
+    ("192.0.2.1", "all", None, [], True),
+    ("2001:db8::1", "all", None, [443], True),
+    ("192.0.2.1", [22, 443], None, [], False),
+    ("192.0.2.1", [], None, [], False),
+    ("192.0.2.1", "all", "1 Ports haben nicht eindeutig geantwortet; sie gelten nicht als geschlossen.", [], False),
+    ("192.0.2.1", "all", "1 Ports haben nicht innerhalb der Frist geantwortet. Eine Firewall kann sie filtern; "
+                         "sie waren für Deck nicht erreichbar und gelten nicht als sicher geschlossen.", [], False),
+])
+async def test_report_only_confirms_proven_legacy_port_coverage(reports, ctx, address, checked_ports, port_warning, ports, complete):
+    from functools import partial
+
+    from nodvard_deck_ext_shield.models import BaselineRecord
+
+    check = {"status": "unavailable", "address": address, "open_ports": ports, "new_ports": [], "checked_ports": checked_ports,
+             "warnings": [port_warning] if port_warning else [], "error": "Die Außenprüfung war unvollständig.",
+             "certificates": [{"hostname": "pi", "port": 443, "status": "unavailable", "warnings": []}]}
+    async with ctx.db.session() as db:
+        db.add(BaselineRecord(id="pi:checks", host_id="pi", kind="checks", updated_at=NOW, data={"external": check}))
+    service = reports.WeeklyReports(ctx)
+    saved = await service.generate(now=NOW)
+    service.get = partial(service.get, now=NOW)
+    app = FastAPI()
+    app.include_router(reports.build_router(service))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/reports/{saved['id']}")
+    assert response.status_code == 200
+    row = response.json()["hosts"][0]["external"]
+    assert row["ports_complete"] is complete
+    assert row["open_ports"] == (ports if complete else ports or None)
+
+
+async def test_saved_report_restores_empty_port_lists_for_complete_scan(reports, ctx):
+    from functools import partial
+
+    from nodvard_deck_ext_shield.models import BaselineRecord, WeeklyReportRecord
+
+    error = "Die Außenprüfung war unvollständig."
+    check = {"status": "unavailable", "open_ports": [], "new_ports": [], "ports_complete": True,
+             "checked_ports": "all", "warnings": [], "error": error}
+    async with ctx.db.session() as db:
+        db.add(BaselineRecord(id="pi:checks", host_id="pi", kind="checks", updated_at=NOW, data={"external": check}))
+    service = reports.WeeklyReports(ctx)
+    saved = await service.generate(now=NOW)
+    expected = {**check, "checked_at": NOW.timestamp()}
+    assert saved["hosts"][0]["external"] == expected
+    async with ctx.db.session() as db:
+        record = await db.get(WeeklyReportRecord, saved["id"])
+        host = saved["hosts"][0]
+        old_external = {**expected, "open_ports": None, "new_ports": None}
+        record.data = {**record.data, "hosts": [{**host, "external": old_external}]}
+
+    service.get = partial(service.get, now=NOW)
+    app = FastAPI()
+    app.include_router(reports.build_router(service))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/reports/{saved['id']}")
+    assert response.status_code == 200
+    assert response.json()["hosts"][0]["external"] == {k: v for k, v in expected.items() if k != "checked_ports"}
+
+
+async def test_report_api_keeps_unrated_cves_even_without_listed_findings(reports, ctx):
+    from functools import partial
+
+    from nodvard_deck_ext_shield.models import BaselineRecord
+
+    unrated = {"no_fix": 2, "unimportant": 1, "undetermined": 3, "foreign": 4}
+    check = {"status": "ok", "findings": [], "counts": {"high": 0, "critical": 0}, "unrated": unrated}
+    async with ctx.db.session() as db:
+        db.add(BaselineRecord(id="pi:checks", host_id="pi", kind="checks", updated_at=NOW, data={"cve": check}))
+    service = reports.WeeklyReports(ctx)
+    saved = await service.generate(now=NOW)
+    service.get = partial(service.get, now=NOW)
+    app = FastAPI()
+    app.include_router(reports.build_router(service))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/reports/{saved['id']}")
+    assert response.status_code == 200
+    assert response.json()["hosts"][0]["cve"] == {
+        "status": "ok", "checked_at": NOW.timestamp(), "high": 0, "critical": 0,
+        "findings": 0, "error": None, "unrated": unrated,
+    }
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_api_distinguishes_legacy_reports_from_unchecked_hosts(reports, ctx, legacy):
+    from functools import partial
+
+    from nodvard_deck_ext_shield.models import WeeklyReportRecord
+
+    service = reports.WeeklyReports(ctx)
+    result = await service.generate(now=NOW)
+    if legacy:
+        async with ctx.db.session() as db:
+            record = await db.get(WeeklyReportRecord, result["id"])
+            row = {k: v for k, v in record.data["hosts"][0].items()
+                   if k not in ("cve", "external", "checks_recorded")}
+            record.data = {**record.data, "hosts": [row]}
+    service.get = partial(service.get, now=NOW)
+    app = FastAPI()
+    app.include_router(reports.build_router(service))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/reports/{result['id']}")
+    assert response.status_code == 200
+    row = response.json()["hosts"][0]
+    assert row["checks_recorded"] is (not legacy)
+    assert row["cve"] is None and row["external"] is None
+
+
 @pytest.mark.parametrize("required", [True, False, None])
 async def test_failed_update_check_keeps_last_good_stand_and_error(reports, ctx, required):
     from nodvard_deck_ext_shield.models import BaselineRecord

@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from exec_gate_helpers import ReadingExec
+from shield_test_helpers import FakeActions
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "shield" / "src"))
 
@@ -3370,7 +3371,7 @@ async def test_manual_update_job_submits_an_action(update_job_modules, monkeypat
     engine, sm = await _engine()
     ctx = _Ctx(sm, {"auto_updates_enabled": True, "auto_updates_mode": mode, "proxmox_dist_upgrade": True})
     ctx.scheduler = SimpleNamespace(register_job=AsyncMock(), validate_schedule=Mock())
-    ctx.actions = SimpleNamespace(execution_id=lambda: None, list=AsyncMock(return_value=[]), propose=AsyncMock(return_value=GateDecision(
+    ctx.actions = FakeActions(execution_id=lambda: None, list=AsyncMock(return_value=[]), propose=AsyncMock(return_value=GateDecision(
         action_id="a1", outcome=GateOutcome.REQUIRE_CONFIRMATION, status=ActionStatus.PROPOSED,
     )))
     center = patching.UpdateCenter(ctx, defender.Defender(ctx))
@@ -3393,6 +3394,7 @@ async def test_manual_update_job_submits_an_action(update_job_modules, monkeypat
         result = await _run_job_handler(job.handler, "manual")
         assert write_attempts == 0
         assert result == {"hosts": 1, "failed": 0}
+        ctx.actions.check_permissions.assert_awaited_once_with(["hosts.execute"])
         request = ctx.actions.propose.await_args.args[0]
         assert request.action_type == defender_api.ACTION_UPGRADE
         assert request.host_ref == ctx._host.id and request.risk.value == "medium"

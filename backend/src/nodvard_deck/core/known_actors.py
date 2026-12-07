@@ -13,7 +13,7 @@ _KNOWN: ContextVar[frozenset[str]] = ContextVar("nodvard_known_users", default=f
 
 def add_user(user_id: str) -> None:
     """Merkt sich den Nutzer für den Rest der laufenden Anfrage; nur nach geprüftem Zugangs-Token aufrufen."""
-    _KNOWN.set(_KNOWN.get() | {user_id})
+    _KNOWN.set(frozenset({user_id}))
 
 
 def forget() -> None:
@@ -33,3 +33,7 @@ def known_while(actors: Iterable[tuple[str, str]]) -> Iterator[None]:
 
 def is_known(actor_type: str, actor_id: str) -> bool:
     return actor_type == "user" and actor_id in _KNOWN.get()
+
+
+def user_ids() -> frozenset[str]:
+    return _KNOWN.get()

@@ -16,6 +16,8 @@ const REPORT = {
       host_id: "pi", host_name: "Raspberry Pi", updates: { open: 3, security: 1, checked_at: FIRST - 60, error: null },
       scan: { status: "infected", infected: 1, files_scanned: 1200, started_at: FIRST - 120, finished_at: FIRST - 60 },
       fail2ban: { status: "running", banned: 2, checked_at: FIRST - 60, error: null }, lynis: { hardening_index: 78, created_at: FIRST - 300 },
+      cve: { status: "ok", checked_at: FIRST - 50, high: 2, critical: 1, findings: 3, error: null },
+      external: { status: "warning", checked_at: FIRST - 40, open_ports: [22, 443], new_ports: [443], warnings: ["Zertifikat läuft bald ab."], error: null, ports_complete: true },
       findings: { new: [{ id: "f1", path: "/tmp/test.txt", signature: "Test.Signatur", status: "detected" }], resolved: [{ id: "f2", path: "/tmp/alt.txt", signature: "Alt.Signatur", status: "deleted" }] },
       certificates: null,
     },
@@ -45,6 +47,154 @@ beforeEach(() => {
 });
 
 describe("Wochenberichte", () => {
+  it("zeigt CVEs ohne Korrektur oder Bewertung getrennt von der Fundliste", async () => {
+    const fallback = fetchReports();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input.toString().endsWith("/reports/w1")) return json({ ...REPORT, hosts: [{
+        ...REPORT.hosts[0], cve: {
+          ...REPORT.hosts[0].cve, findings: 0, critical: 0, high: 0,
+          unrated: { no_fix: 2, unimportant: 1, undetermined: 3, foreign: 4 },
+        },
+      }] });
+      return fallback(input, init);
+    }));
+    render(<WeeklyReports />);
+    const host = within(await screen.findByTestId("report-host-pi"));
+    expect(host.getByText("0 Funde in der Fundliste, davon 0 kritisch und 0 hoch")).toBeInTheDocument();
+    expect(host.queryByText("5 Funde, davon 0 kritisch und 0 hoch")).toBeNull();
+    expect(host.getByText(/2 Lücken ohne verfügbare Korrektur.*1 von Debian als unbedeutend.*3 Lücken noch nicht bewertet/)).toBeInTheDocument();
+    expect(host.getByText(/4 Lücken bei Paketen, die nicht aus Debian stammen/)).toBeInTheDocument();
+  });
+
+  it("zeigt bei einer unvollständigen Außenprüfung bestätigte offene Ports", async () => {
+    const fallback = fetchReports();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input.toString().endsWith("/reports/w1")) return json({ ...REPORT, hosts: [{
+        ...REPORT.hosts[0], external: { ...REPORT.hosts[0].external, status: "unavailable", ports_complete: false, error: "Die Außenprüfung war unvollständig." },
+      }] });
+      return fallback(input, init);
+    }));
+    render(<WeeklyReports />);
+    const host = within(await screen.findByTestId("report-host-pi"));
+    expect(host.getByText("Prüfung unvollständig")).toBeInTheDocument();
+    expect(host.getByText(/Bestätigte offene Ports: 22, 443/)).toBeInTheDocument();
+    expect(host.getByText("Die Außenprüfung war unvollständig.")).toBeInTheDocument();
+  });
+
+  it("zeigt einen vollständigen Portscan ohne offene Ports trotz TLS-Fehler", async () => {
+    const fallback = fetchReports();
+    const certificateError = "dienst.example:443: Das Zertifikat konnte nicht gelesen werden. Der Dienst ist nicht erreichbar oder unterstützt kein passendes TLS.";
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input.toString().endsWith("/reports/w1")) return json({ ...REPORT, hosts: [{
+        ...REPORT.hosts[0],
+        external: { status: "unavailable", checked_at: FIRST, open_ports: [], new_ports: [], warnings: [certificateError],
+          ports_complete: true, error: "Die Außenprüfung war unvollständig. Prüfe die Serveradresse, Firewall und bekannten Dienste." },
+      }] });
+      return fallback(input, init);
+    }));
+    render(<WeeklyReports />);
+    const host = within(await screen.findByTestId("report-host-pi"));
+    expect(host.getByText("0 offene Ports")).toBeInTheDocument();
+    expect(host.getByText("Prüfung unvollständig")).toBeInTheDocument();
+    expect(host.getByText(certificateError)).toBeInTheDocument();
+    expect(host.queryByText("Anzahl offener Ports unbekannt")).toBeNull();
+  });
+
+  it.each([{ warnings: [] }, { warnings: ["dienst.example:443: Der Dienst erlaubt veraltete Verschlüsselung: TLS 1.0."] }])(
+    "kennzeichnet die Außenprüfung mit Warnungen auch ohne ablaufende Zertifikate ($warnings)", async ({ warnings }) => {
+      const fallback = fetchReports();
+      vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (input.toString().endsWith("/reports/w1")) return json({ ...REPORT, hosts: [{
+          ...REPORT.hosts[0], external: { ...REPORT.hosts[0].external, warnings }, expiring_certificates: [],
+        }] });
+        return fallback(input, init);
+      }));
+      render(<WeeklyReports />);
+      const host = within(await screen.findByTestId("report-host-pi"));
+      expect(host.getByText("Prüfung mit Warnungen")).toBeInTheDocument();
+      expect(host.getByText("2 offene Ports, davon 1 neu")).toBeInTheDocument();
+      expect(host.getByText("Keine in den nächsten 30 Tagen")).toBeInTheDocument();
+      for (const warning of warnings) expect(host.getByText(warning)).toBeInTheDocument();
+    },
+  );
+
+  it.each([
+    ["error", "error", "Prüfung fehlgeschlagen", "Prüfung fehlgeschlagen"],
+    ["unsupported", "unavailable", "Nicht unterstützt", "Prüfung unvollständig"],
+  ])("zeigt bei CVE=%s und Außenprüfung=%s keine gemessenen Nullwerte", async (cveStatus, externalStatus, cveText, externalText) => {
+    const fallback = fetchReports();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input.toString().endsWith("/reports/w1")) return json({ ...REPORT, hosts: [{
+        ...REPORT.hosts[0],
+        cve: { status: cveStatus, checked_at: FIRST, high: 0, critical: 0, findings: 0, error: "Abgebrochen" },
+        external: { status: externalStatus, checked_at: FIRST, open_ports: [], new_ports: [], warnings: [], error: null },
+      }] });
+      return fallback(input, init);
+    }));
+    render(<WeeklyReports />);
+    const host = within(await screen.findByTestId("report-host-pi"));
+    const cve = within(host.getByText("CVE-Abgleich").parentElement!);
+    const external = within(host.getByText("Außenprüfung").parentElement!);
+    expect(cve.getByText(cveText)).toBeInTheDocument();
+    expect(external.getByText(externalText)).toBeInTheDocument();
+    expect(external.getByText("Anzahl offener Ports unbekannt")).toBeInTheDocument();
+    expect(cve.getByText("Abgebrochen")).toBeInTheDocument();
+    expect(cve.queryByText(/0 Funde in der Fundliste/)).toBeNull();
+    expect(external.queryByText("0 offene Ports")).toBeNull();
+  });
+
+  it.each([
+    { ports: [45001], complete: false },
+    { ports: [], complete: false },
+    { ports: [], complete: undefined },
+  ])("zeigt bei einem Port-Teilscan keine Gesamtzahl ($ports, $complete)", async ({ ports, complete }) => {
+    const fallback = fetchReports();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input.toString().endsWith("/reports/w1")) return json({ ...REPORT, hosts: [{
+        ...REPORT.hosts[0],
+        external: { status: "warning", checked_at: FIRST, open_ports: ports, new_ports: [], warnings: [], error: null, ports_complete: complete },
+      }] });
+      return fallback(input, init);
+    }));
+    render(<WeeklyReports />);
+    const host = within(await screen.findByTestId("report-host-pi"));
+    expect(host.getByText("Prüfung unvollständig")).toBeInTheDocument();
+    expect(host.getByText("Anzahl offener Ports unbekannt")).toBeInTheDocument();
+    if (ports.length) expect(host.getByText("Bestätigte offene Ports: 45001")).toBeInTheDocument();
+    expect(host.queryByText(/^\d+ offene Ports/)).toBeNull();
+  });
+
+  it("verarbeitet unbekannte Messwerte aus fehlgeschlagenen Prüfungen", async () => {
+    const fallback = fetchReports();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input.toString().endsWith("/reports/w1")) return json({ ...REPORT, hosts: [{
+        ...REPORT.hosts[0],
+        cve: { status: "error", checked_at: FIRST, high: null, critical: null, findings: null, error: null },
+        external: { status: "error", checked_at: FIRST, open_ports: null, new_ports: null, warnings: [], error: null },
+      }] });
+      return fallback(input, init);
+    }));
+    render(<WeeklyReports />);
+    const host = within(await screen.findByTestId("report-host-pi"));
+    expect(host.getAllByText("Prüfung fehlgeschlagen")).toHaveLength(2);
+  });
+
+  it.each([undefined, false])("unterscheidet ältere Berichte (Erfassung=%s) von nie geprüften Servern", async (checks_recorded) => {
+    const fallback = fetchReports();
+    const old = checks_recorded === undefined ? REPORT.hosts[1] : { ...REPORT.hosts[1], checks_recorded, cve: null, external: null };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input.toString().endsWith("/reports/w1")) return json({ ...REPORT, hosts: [
+        { ...REPORT.hosts[0], checks_recorded: true, cve: null, external: null }, old,
+      ] });
+      return fallback(input, init);
+    }));
+    render(<WeeklyReports />);
+    const unchecked = within(await screen.findByTestId("report-host-pi"));
+    expect(unchecked.getByText("Noch kein gespeicherter CVE-Abgleich")).toBeInTheDocument();
+    expect(unchecked.getByText("Noch keine gespeicherte Außenprüfung")).toBeInTheDocument();
+    expect(within(screen.getByTestId("report-host-empty")).getAllByText("In diesem älteren Bericht nicht erfasst")).toHaveLength(2);
+  });
+
   it("zeigt Neustartbedarf, SSH-Funde und Sicherheitsereignisse", async () => {
     const fallback = fetchReports();
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => input.toString().endsWith("/reports/w1") ? json({ ...REPORT, hosts: [{
@@ -114,6 +264,9 @@ describe("Wochenberichte", () => {
     expect(pi.getByText(/Bedrohung gefunden: 1 Fund/)).toBeInTheDocument();
     expect(pi.getByText("2 gesperrte Adressen")).toBeInTheDocument();
     expect(pi.getByText("78 / 100")).toBeInTheDocument();
+    expect(pi.getByText("3 Funde in der Fundliste, davon 1 kritisch und 2 hoch")).toBeInTheDocument();
+    expect(pi.getByText("2 offene Ports, davon 1 neu")).toBeInTheDocument();
+    expect(pi.getByText("Zertifikat läuft bald ab.")).toBeInTheDocument();
     expect(pi.getByText("/tmp/test.txt")).toBeInTheDocument();
     expect(pi.getByText("/tmp/alt.txt")).toBeInTheDocument();
     expect(pi.getByText("Keine gespeicherten Zertifikatsdaten")).toBeInTheDocument();
@@ -191,6 +344,17 @@ describe("Wochenberichte", () => {
     expect(host.getByText("Sicherheitsupdates nicht lesbar")).toBeInTheDocument();
     expect(host.getByText("0 gesperrte Adressen")).toBeInTheDocument();
     expect(host.getByText(/Sauber: 0 Funde/)).toBeInTheDocument();
+  });
+
+  it("zeigt ohne Fail2ban keine Null als gemessene Sperrenzahl", async () => {
+    const fallback = fetchReports();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => input.toString().endsWith("/reports/w1") ? json({ ...REPORT, hosts: [{
+      ...REPORT.hosts[0], fail2ban: { status: "none", banned: null, checked_at: FIRST, error: null },
+    }] }) : fallback(input, init)));
+    render(<WeeklyReports />);
+    const host = within(await screen.findByTestId("report-host-pi"));
+    expect(host.getByText("Anzahl der Sperren unbekannt")).toBeInTheDocument();
+    expect(host.queryByText("0 gesperrte Adressen")).toBeNull();
   });
 
   it("erklärt die leere Historie und verbirgt den Einstellungslink ohne Recht", async () => {

@@ -654,7 +654,8 @@ ctx.capabilities.provide(ProxmoxHostProvider(ctx))
 | `ServiceCatalog` | docker (Docker API) | the app launcher |
 | `BackupProvider` | backups (Proxmox jobs, restic …) | the backup center |
 | `SearchProvider` | any | the global search |
-| `ConnectionReceiver` | backups (kind `proxmox`) | nothing – only between extensions: when connecting with a password, proxmox also creates an access for backups |
+| `ConnectionReceiver` | backups (kind `proxmox`) | hands connections between extensions |
+| `ConnectionReceiverWithSecretConfirmation` | backups (kind `proxmox`) | automatic setup of Proxmox backups, with confirmation for changes to stored secrets |
 | `GuestOps` | proxmox | nothing on its own, only between extensions: limited access to guests (state, own `nodvard-upd-*` snapshots, start and orderly shutdown); the provider checks host, snapshot name and action itself and logs every change; the caller must obtain the user's approval |
 
 **`GuestOps`: approval for guest changes.** `ctx.capabilities.query(GuestOps)` returns a wrapper.
@@ -665,9 +666,9 @@ low risk. `rollback_and_restore` remains restricted to `HIGH`; `CRITICAL` does n
 Rejected calls never reach the provider.
 
 **`ConnectionReceiver` – an access for another extension.** Extensions do not import each other, and secrets never go
-over the event bus. When an extension creates an access on a server for another one (e.g. "Proxmox VE" creating the one
-for "Proxmox backups" while connecting with a password), it queries that extension's `ConnectionReceiver` through
-`ctx.capabilities.query()` – visible only for extensions listed in `requires`. `requires` does not make the other one
+over the event bus. When an extension creates an access on a server for another one, it queries that extension's
+`ConnectionReceiver` through `ctx.capabilities.query()` – visible only for extensions listed in `requires`.
+`requires` does not make the other one
 mandatory: if it is off, the list is empty and that part is skipped. Flow: `connection_conflict(name=, base_url=)`
 before creating anything (a German sentence or `None`), then `receive_connection(name=, base_url=, token_id=,
 token_secret=SecretStr, tls_insecure_skip_verify=, pinned_sha256=None)` – the receiver stores the connection like its
@@ -675,8 +676,16 @@ settings form and puts the secret into its own vault entry. `pinned_sha256` (opt
 fingerprint the person explicitly confirmed with the provider – the receiver remembers it (the connection then only
 talks to exactly this certificate, "do not verify" does not apply) and replaces an old one; without it a remembered one
 stays. Returns `{name, replaced_token_id}`, optionally with `tls_insecure_skip_verify`, `tls_fingerprint_sha256` and `enabled` (what applies afterwards: an existing connection is never silently weakened, a disabled one stays disabled). Only what could also be entered by hand is accepted; a foreign secret under the name stays untouched (`SecretNotOwned`, nothing changed). `received_token_ids()` lists the token
-IDs of all its connections (never a secret). The receiver does not check who calls it; the provider secures its own
-path (admin route, audit log).
+IDs of all its connections (never a secret).
+
+For automatic setup of "Proxmox backups", "Proxmox VE" queries the additional
+`ConnectionReceiverWithSecretConfirmation` protocol. Its `stored_secret_at_stake(name=, base_url=)` reports whether
+a stored secret would be affected. `receive_connection` replaces or deletes that secret only with
+`secret_change_confirmed=True`. For this the provider checks the password of the signed-in person via
+`Depends(ctx.api.secret_change_confirmation)`: the function `await confirm(password, code, detail)` checks the password
+and, if needed, the two-factor code like the vault (throttled, failed attempts logged) and returns `None` or the
+finished response (without a password `403 confirm_required`). The receiver does not check who calls it; the provider
+secures its own path (admin route, audit log).
 
 ### Example: `FileSource` — the interface the file manager is built on
 

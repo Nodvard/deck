@@ -352,6 +352,23 @@ class ConnectionReceiver(Protocol):
         ...
 
 
+@runtime_checkable
+class ConnectionReceiverWithSecretConfirmation(ConnectionReceiver, Protocol):
+    """Empfänger, der vor dem Ersetzen oder Löschen eines hinterlegten Geheimnisses eine Bestätigung verlangt."""
+
+    async def receive_connection(
+        self, *, name: str, base_url: str, token_id: str, token_secret: SecretStr, tls_insecure_skip_verify: bool,
+        pinned_sha256: str | None = None, secret_change_confirmed: bool = False,
+    ) -> dict[str, Any]:
+        """Verlangt für Änderungen am hinterlegten Geheimnis `secret_change_confirmed=True` nach Prüfung über
+        `ctx.api.secret_change_confirmation` durch den Anbieter und lehnt sonst ohne Änderung ab."""
+        ...
+
+    async def stored_secret_at_stake(self, *, name: str | None, base_url: str) -> bool:
+        """Ob ein hinterlegtes Geheimnis betroffen wäre (`name=None`: nur Verbindungen zu `base_url` prüfen)."""
+        ...
+
+
 # Der Anbieter prüft in jeder Methode selbst Host, Snapshot-Namen (Präfix `nodvard-upd-`) und Aktion, schaltet nie hart aus
 # und protokolliert jede Änderung. `ctx.capabilities.query(GuestOps)` bindet Änderungen an die aktive Freigabe für
 # diesen Gast ab MEDIUM, Zurücksetzen nur an HIGH. Der Anbieter muss in `requires` stehen.
@@ -401,6 +418,7 @@ ALL_CAPABILITIES: tuple[type, ...] = (
     SearchProvider,
     CommandRunner,
     ConnectionReceiver,
+    ConnectionReceiverWithSecretConfirmation,
     GuestOps,
 )
 """Der Kern iteriert hierüber, um zu erkennen, welche Capability eine Registrierung

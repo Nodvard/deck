@@ -121,6 +121,7 @@ _SHIPPED_FRAGMENT_AREAS = {
     "shield-freshclam-einmalig": ("shield", "shield", "shield"),
     "shield-loopback-tls-pruefung": ("shield", "shield"),
     "shield-ordner-direkt-ausnehmen": ("shield",),
+    "update-freigabe-90-tage": ("deck",),
     "update-helfer-schluessel-einrichten": ("deck",),
 }
 

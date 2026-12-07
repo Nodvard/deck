@@ -126,7 +126,7 @@ async def test_partial_runs_preserve_unchecked_history(checks, ctx, monkeypatch,
         "status": "ok", "address": "pi", "open_ports": [443], "checked_ports": checked_ports,
     })
     states = dict.fromkeys(range(1, 65536), "unchecked") | {22: "closed", 65000: "closed"}
-    scan = AsyncMock(return_value=states)
+    scan = AsyncMock(return_value=(states, False))
     monkeypatch.setattr(checks.external, "_scan_ports", scan)
     service = checks.ServerChecks(ctx, ctx.defender)
     partial = await service.run_host(ctx.host)
@@ -134,7 +134,7 @@ async def test_partial_runs_preserve_unchecked_history(checks, ctx, monkeypatch,
     saved = await checks.load_baseline(ctx, ctx.host.id, "external")
     assert saved["open_ports"] == [443]
     assert len(json.dumps(saved["checked_ports"])) < 100
-    scan.return_value = states | {443: "open", 65000: "open"}
+    scan.return_value = (states | {443: "open", 65000: "open"}, False)
     restarted = checks.ServerChecks(ctx, ctx.defender)
     result = await restarted.run_host(ctx.host)
     assert result["external"]["new_ports"] == [65000]
@@ -142,7 +142,8 @@ async def test_partial_runs_preserve_unchecked_history(checks, ctx, monkeypatch,
 
 async def test_full_scan_storage_stays_compact_in_both_baselines(checks, ctx, monkeypatch):
     monkeypatch.setattr(checks.cve, "check_host", AsyncMock(return_value=None))
-    monkeypatch.setattr(checks.external, "_scan_ports", AsyncMock(return_value=dict.fromkeys(range(1, 65536), "closed")))
+    states = dict.fromkeys(range(1, 65536), "closed")
+    monkeypatch.setattr(checks.external, "_scan_ports", AsyncMock(return_value=(states, False)))
     ctx.capabilities = SimpleNamespace(query=AsyncMock(return_value=[]))
     ctx.values["external_scan_all_ports"] = True
     await checks.ServerChecks(ctx, ctx.defender).run_host(ctx.host)

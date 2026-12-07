@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from shield_test_helpers import FakeActions
 from exec_gate_helpers import ReadingExec
 from nodvard_deck.core.deny_patterns import match_deny_patterns
 
@@ -427,7 +428,7 @@ def test_ban_route_refuses_injected_addresses_before_proposing():
         return SimpleNamespace(action_id="a1", status=SimpleNamespace(value="proposed"))
 
     ctx = SimpleNamespace(api=SimpleNamespace(current_actor=lambda: Actor.user("u1", "anna"), require_permission=lambda permission: lambda: None), hosts=SimpleNamespace(get=_get),
-                          actions=SimpleNamespace(propose=_propose))
+                          actions=FakeActions(propose=_propose))
     _, manage = build_routers(ctx, SimpleNamespace())
     app = FastAPI()
     app.include_router(manage)
@@ -1052,6 +1053,83 @@ async def test_unreadable_fail2ban_raises_no_false_alarm(f2b, bruteforce_severit
     await engine.dispose()
 
 
+@pytest.fixture
+def guard_services(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "extensions" / "shield" / "src"))
+    loaded = set(sys.modules)
+    from nodvard_deck_ext_shield.defender import Defender
+    from nodvard_deck_ext_shield.guard import Guard
+
+    yield Guard, Defender
+    for name in set(sys.modules) - loaded:
+        if name.startswith("nodvard_deck_ext_shield"):
+            del sys.modules[name]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("source", "status"), [
+    ("journal", "complete"), ("clock-change", "partial"), ("capped", "partial"),
+    ("clock", "unavailable"), ("unreadable", "unavailable"),
+])
+async def test_guard_keeps_ssh_count_status_in_overview_and_briefing(guard_services, source, status):
+    Guard, Defender = guard_services
+    failure = "host sshd[1]: Failed password for test from 192.0.2.1 port 22 ssh2"
+    if status == "unavailable":
+        output = (_output(ssh="!unavailable") if source == "unreadable"
+                  else _output().replace("@@ssh\n", "@@sshclock\n"))
+        expected = "Anzahl fehlgeschlagener SSH-Anmeldungen (24 h) unbekannt"
+    elif source == "clock-change":
+        output = _output(ssh=f"Oct 25 02:45:00 {failure}\nOct 25 03:10:00 {failure}").replace(
+            "@@ssh\n",
+            "@@sshclock\n2026-10-25T02:15:00+0100\n2026-10-26T02:15:00+0100\n"
+            "@@sshclockchange\n1792890000\n+0200\n@@ssh\n",
+        )
+        expected = "mindestens 1 fehlgeschlagene SSH-Anmeldungen"
+    else:
+        output = _output(ssh=f"1792894200 {failure}" + ("\n!partial" if source == "capped" else ""))
+        expected = ("mindestens " if source == "capped" else "") + "1 fehlgeschlagene SSH-Anmeldungen"
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [output])
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        overview = await guard.overview()
+        view = overview["hosts"][0]["view"]
+        assert bool(view.get("ssh_window_error")) is (status == "unavailable")
+        assert view["ssh_window_uncertain"] is (status == "partial")
+        assert overview["summary"]["ssh_window_status"] == status
+        assert overview["summary"]["failed_24h"] == (0 if status == "unavailable" else 1)
+        line, _ = await guard.summary_line()
+        assert line.startswith(f"Einbruchschutz: {expected}")
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other_responds", [False, True], ids=["unavailable", "partial"])
+async def test_guard_includes_failed_host_checks_in_the_ssh_count_status(guard_services, other_responds):
+    Guard, Defender = guard_services
+    engine, sm = await _engine()
+    try:
+        good = _output(ssh="1792894200 host sshd[1]: Failed password for root from 192.0.2.1 port 22 ssh2")
+        ctx = _Ctx(sm, ["@@uid\n0\n@@ssh\n", good])
+        guard = Guard(ctx, Defender(ctx))
+        other = ctx._host.model_copy(update={"id": "h2"})
+        if other_responds:
+            async def hosts(tag=None):
+                return [ctx._host, other]
+
+            ctx.hosts.list = hosts
+        assert "error" in await guard.inspect(ctx._host)
+        if other_responds:
+            assert await guard.inspect(other) == {"events": 0}
+        summary = (await guard.overview())["summary"]
+        assert summary["ssh_window_status"] == ("partial" if other_responds else "unavailable")
+        assert summary["failed_24h"] == int(other_responds)
+    finally:
+        await engine.dispose()
+
+
 def test_briefing_includes_guard_line():
     from nodvard_deck_ext_shield.defender import build_briefing
 
@@ -1060,7 +1138,12 @@ def test_briefing_includes_guard_line():
     assert "Einbruchschutz: 12" in body and "Zu tun: 1 neue offene Port(s) prüfen" in body and level == "warning"
 
 
-def test_security_widget_combines_updates_and_guard():
+@pytest.mark.parametrize(("status", "count"), [
+    (None, "57 SSH-Fehlversuche"),
+    ("partial", "mindestens 57 SSH-Fehlversuche"),
+    ("unavailable", "Anzahl der SSH-Fehlversuche unbekannt"),
+])
+def test_security_widget_combines_updates_and_guard(status, count):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from nodvard_deck_ext_shield.defender_api import build_routers
@@ -1072,7 +1155,8 @@ def test_security_widget_combines_updates_and_guard():
     class _Guard:
         async def overview(self):
             return {"hosts": [{"view": {"failed_24h": 57}}],
-                    "summary": {"open_events": 1, "failed_24h": 57, "banned": 1, "fail2ban_running": 1, "fail2ban_unreadable": 1, "hosts": 2}}
+                    "summary": {"open_events": 1, "failed_24h": 57, "banned": 1, "fail2ban_running": 1, "fail2ban_unreadable": 1,
+                                "hosts": 2, "ssh_window_status": status}}
 
         async def list_events(self, limit=4):
             return [{"title": "Neuer offener Port: 4444/tcp (nc)", "host_name": "pve2", "kind_label": "Neuer offener Port", "severity": "warning"}]
@@ -1084,7 +1168,7 @@ def test_security_widget_combines_updates_and_guard():
     rows = TestClient(app).get("/defender/widgets/security").json()["data"]
     assert rows[0] == {"title": "Updates", "label": "2 Sicherheit", "tone": "danger", "subtitle": "1/2 Server aktuell · Neustart nötig: 1"}
     assert rows[1]["title"] == "Einbruchschutz" and rows[1]["label"] == "1 Ereignis(se)"
-    assert "57 SSH-Fehlversuche" in rows[1]["subtitle"]
+    assert rows[1]["subtitle"].startswith(count)
     assert rows[1]["subtitle"].endswith("Fail2ban 1/2 (1 nicht lesbar)")  # ohne root nur unbekannt
     assert rows[2] == {"title": "Neuer offener Port: 4444/tcp (nc)", "subtitle": "pve2", "label": "Neuer offener Port", "tone": "warn"}
 

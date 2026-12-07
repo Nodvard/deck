@@ -4,7 +4,7 @@
 >
 > Deutsche Fassung: [../17-OHNE-OBERFLAECHE.md](../17-OHNE-OBERFLAECHE.md)
 
-Normally you use the "Servers & access" page
+Normally you use the "Servers & access" („Server & Zugänge“) page
 ([first setup, section 3](FIRST-SETUP.md#3-connect-your-first-server)). Only if the interface is not reachable (e.g. during the first setup
 over SSH on the machine running Nodvard Deck) can everything also be done through the Nodvard Deck API with this small
 helper script. There is no setup command and no connection check – you generate the key yourself, and you add the public part by hand to
@@ -139,9 +139,9 @@ logins, and with 5 you forget a remembered server key (after the server has been
 stored SSH password, change its address in the interface: the new address deletes the password, so Nodvard Deck asks
 for your own password there. In that case the script stops with "HTTP 403". Then store the SSH password again
 with 3.
-The script does not confirm fingerprints. After forgetting (5), Nodvard Deck only connects again once you have pressed "Check connection" in
+The script does not confirm fingerprints. After forgetting (5), Nodvard Deck only connects again once you have pressed "Check connection" („Verbindung prüfen“) in
 the interface and confirmed the new fingerprint. The same applies to new servers as long as "Only remember new server
-keys after my confirmation" is on (always, unless you have turned it off).
+keys after my confirmation" („Neue Server-Schlüssel erst nach meiner Bestätigung merken“) is on (always, unless you have turned it off).
 
 ## Add the key on the server
 

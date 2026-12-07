@@ -125,12 +125,15 @@ async def register_jobs(ctx: ExtensionContext, defender: Defender, updates: Upda
     s = await ctx.settings.get()
 
     async def quick() -> dict:
+        await ctx.actions.check_permissions(["hosts.execute"])
         return {"scans": await defender.start_scans(await defender.target_hosts(), "quick", paths=None, trigger="schedule", wait=True)}
 
     async def deep() -> dict:
+        await ctx.actions.check_permissions(["hosts.execute"])
         return {"scans": await defender.start_scans(await defender.target_hosts(), "deep", paths=None, trigger="schedule", wait=True)}
 
     async def watch() -> dict:
+        await ctx.actions.check_permissions(["hosts.execute"])
         return {"scans": await defender.start_scans(await defender.target_hosts(), "watch", paths=None, trigger="schedule", wait=True)}
 
     async def briefing() -> dict:
@@ -249,6 +252,8 @@ class ActionCommands:
         self, ctx: ExtensionContext, host: Any, action_type: str, fields: dict, reason: str, actor: Actor, risk: Risk,
         *, error_status: int = status.HTTP_400_BAD_REQUEST, wait_s: float | None = REQUEST_WAIT_S,
     ) -> GateDecision:
+        spec = next(spec for spec in ACTION_SPECS if spec.action_type == action_type)
+        await ctx.actions.check_permissions(spec.permissions)
         try:
             command = await self.build(action_type, host, fields)
         except ValueError as exc:
@@ -996,15 +1001,23 @@ def build_routers(
             go = await guard.overview()
             gs = go["summary"]
             if any(h["view"] for h in go["hosts"]):
+                window_status = gs.get("ssh_window_status")
+                if window_status == "unavailable":
+                    ssh = "Anzahl der SSH-Fehlversuche unbekannt"
+                else:
+                    minimum = "mindestens " if window_status == "partial" else ""
+                    ssh = f"{minimum}{gs['failed_24h']} SSH-Fehlversuche (24 Std.)"
                 port_errors = gs.get("ports_unavailable", 0)
                 label, tone = "ruhig", "good"
                 if gs["open_events"]:
                     label, tone = f"{gs['open_events']} Ereignis(se)", "danger"
                 elif port_errors:
                     label, tone = "Prüfung fehlgeschlagen", "warn"
+                elif window_status in {"partial", "unavailable"}:
+                    label, tone = "SSH-Zählung unvollständig", "warn"
                 rows.append({
                     "title": "Einbruchschutz", "label": label, "tone": tone,
-                    "subtitle": f"{gs['failed_24h']} SSH-Fehlversuche (24 Std.) · {gs['banned']} gesperrt · Fail2ban {gs['fail2ban_running']}/{gs['hosts']}"
+                    "subtitle": f"{ssh} · {gs['banned']} gesperrt · Fail2ban {gs['fail2ban_running']}/{gs['hosts']}"
                     + (f" ({gs['fail2ban_unreadable']} nicht lesbar)" if gs.get("fail2ban_unreadable") else "")
                     + (f" · Portprüfung fehlgeschlagen ({port_errors} Server)" if port_errors else ""),
                 })
@@ -1071,11 +1084,11 @@ def build_routers(
         ids = await defender.start_scans(
             await _hosts(payload.host_ids), payload.kind, paths=paths, trigger="manual", auto_quarantine=allowed,
         )
-        if allowed:
-            return {"scans": ids}
         # Nur wenn der Schalter an ist, liegt es am fehlenden Recht; sonst bleiben Funde ohnehin offen.
         if not (await ctx.settings.get()).get("auto_quarantine", False):
             return {"scans": ids, "auto_quarantine": False}
+        if allowed:
+            return {"scans": ids}
         return {"scans": ids, "auto_quarantine": False, "hint": SCAN_WITHOUT_QUARANTINE}
 
     @manage.post(

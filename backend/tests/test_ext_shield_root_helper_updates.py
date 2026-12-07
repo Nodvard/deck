@@ -275,6 +275,7 @@ def test_reboot_behaves_like_the_old_command(tmp_path, tools):
         ["upgrade-poll"], ["upgrade-poll", "upd_x"], ["upgrade-poll", RID, RID], ["reboot", "now"],
     ],
 )
+@needs_sh
 def test_strange_arguments_are_refused(tmp_path, args):
     helper = _helper(tmp_path, path="/nicht-da", sdmark=tmp_path / "sd")
     done = subprocess.run([SH, str(helper), *args], capture_output=True, text=True, timeout=30, check=False)
@@ -314,7 +315,7 @@ def test_the_helper_only_gets_a_plan_that_matches_the_approved_command(monkeypat
         pa.poll_as_root("upd_x; id")
 
 
-@pytest.mark.parametrize(("bundled_version", "accepts_poll"), [(35, True), (36, True), (37, True), (38, False), (39, False)])
+@pytest.mark.parametrize(("bundled_version", "accepts_poll"), [(35, True), (36, True), (37, True), (38, False), (39, False), (40, False), (41, False), (42, False)])
 @pytest.mark.parametrize(("args", "helper_only", "accepts_legacy"), [
     (["upgrade-poll", RID], False, True),
     (["upgrade-start", RID, "apt", "all", "plain"], False, False),
@@ -333,7 +334,7 @@ def test_version_31_is_accepted_only_for_update_polls(
 
 
 @needs_sh
-@pytest.mark.parametrize(("bundled_version", "accepts_poll"), [(35, True), (36, True), (37, True), (38, False), (39, False)])
+@pytest.mark.parametrize(("bundled_version", "accepts_poll"), [(35, True), (36, True), (37, True), (38, False), (39, False), (40, False), (41, False), (42, False)])
 def test_version_31_helper_can_poll_but_cannot_start_an_update(tmp_path, monkeypatch, bundled_version, accepts_poll):
     av, dt, pa, up = _mods()
     monkeypatch.setattr(av, "HELPER_BUNDLED", (bundled_version, av.HELPER_BUNDLED[1]))
@@ -347,7 +348,7 @@ def test_version_31_helper_can_poll_but_cannot_start_an_update(tmp_path, monkeyp
     })
     path = f"{bin_dir}:/usr/bin:/bin"
     monkeypatch.setattr(av, "HELPER", str(helper))
-    monkeypatch.setattr(av, "HELPER_UPDATE_POLL_V31_SHA256", hashlib.sha256(helper.read_bytes()).hexdigest(), raising=False)
+    monkeypatch.setattr(av, "HELPER_UPDATE_POLL_V31_SHA256", hashlib.sha256(helper.read_bytes()).hexdigest())
 
     poll = pa.poll_as_root(RID)
     code, stdout = _sh([SH, "-c", poll], path)

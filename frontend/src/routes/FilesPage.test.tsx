@@ -108,6 +108,80 @@ beforeEach(() => {
   wsHandlers.clear();
 });
 
+describe("FilesPage Suche", () => {
+  it("zeigt keine verspäteten Treffer nach einer leeren Suche", async () => {
+    let resolveSearch!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { resolveSearch = resolve; });
+    const fallback = mockFetch();
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      return String(input).includes("/files/search") ? pending : fallback(input, init);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<FilesPage />);
+    await screen.findByRole("button", { name: "docs" });
+    const input = screen.getByPlaceholderText("Suche über alle Quellen …");
+    fireEvent.change(input, { target: { value: "notes" } });
+    fireEvent.click(screen.getByRole("button", { name: "Suchen" }));
+    fireEvent.change(input, { target: { value: "" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await act(async () => {
+      resolveSearch(new Response(JSON.stringify([{ source_id: "nextcloud", entry: POWER_ROOT[0] }])));
+      await pending;
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("Bitte einen Suchbegriff eingeben.");
+    expect(screen.queryByText(/Suchergebnisse für/)).toBeNull();
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes("/files/search"))).toHaveLength(1);
+  });
+
+  it.each([
+    ["Klick", ""], ["Enter", ""], ["Klick", "   "], ["Enter", "   "],
+  ])("weist leere Suchbegriffe mit %s zurück: %j", async (action, value) => {
+    const fetchMock = mockFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    render(<FilesPage />);
+    await screen.findByRole("button", { name: "docs" });
+    const input = screen.getByPlaceholderText("Suche über alle Quellen …");
+    fireEvent.change(input, { target: { value } });
+    if (action === "Klick") fireEvent.click(screen.getByRole("button", { name: "Suchen" }));
+    else fireEvent.keyDown(input, { key: "Enter" });
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Bitte einen Suchbegriff eingeben.");
+    expect(input).toHaveAccessibleDescription("Bitte einen Suchbegriff eingeben.");
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes("/files/search"))).toHaveLength(0);
+    expect(screen.queryByText(/Suchergebnisse für/)).toBeNull();
+
+    fireEvent.change(input, { target: { value: "notes" } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(input).toHaveAttribute("aria-invalid", "false");
+  });
+
+  it.each(["", "   "])("zeigt frühere Treffer nicht für die leere Eingabe %j", async (value) => {
+    const fallback = mockFetch();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/files/search?q=notes")) {
+        return new Response(JSON.stringify([{ source_id: "nextcloud", entry: POWER_ROOT[0] }]));
+      }
+      return fallback(input, init);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<FilesPage />);
+    await screen.findByRole("button", { name: "docs" });
+    const input = screen.getByPlaceholderText("Suche über alle Quellen …");
+    fireEvent.change(input, { target: { value: "notes" } });
+    fireEvent.click(screen.getByRole("button", { name: "Suchen" }));
+    expect(await screen.findByText("/notes.txt")).toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByRole("alert")).toHaveTextContent("Bitte einen Suchbegriff eingeben.");
+    expect(screen.queryByText("/notes.txt")).toBeNull();
+    expect(screen.queryByText(/Suchergebnisse für/)).toBeNull();
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes("/files/search"))).toHaveLength(1);
+  });
+});
+
 describe("FilesPage Server-Quellen", () => {
   it("zeigt bei einer Server-Quelle Status und Betriebssystem, bei anderen Quellen nichts davon", async () => {
     const calls: string[] = [];

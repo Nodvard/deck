@@ -1530,6 +1530,9 @@ function GuardTab({ canManage }) {
   if (error) return /* @__PURE__ */ jsx8(Notice, { text: `Fehler: ${error}` });
   if (!data || !events) return /* @__PURE__ */ jsx8("p", { className: "text-sm text-white/50", children: "Lade \u2026" });
   const sm = data.summary;
+  const sshUnavailable = sm.ssh_window_status === "unavailable";
+  const sshPartial = sm.ssh_window_status === "partial";
+  const sshFailures = sshUnavailable ? "unbekannt" : sshPartial ? `mindestens ${sm.failed_24h}` : sm.failed_24h;
   if (hosts.length === 0) {
     return /* @__PURE__ */ jsx8(EmptyState, { icon: "eye", title: "Keine Server", text: "Sobald Linux-Server mit SSH-Zugang angelegt sind, \xFCberwacht der Einbruchschutz ihre SSH-Anmeldungen, Ports und wichtigen Dateien.", action: /* @__PURE__ */ jsx8(ServerSetupLink, { className: "text-sm" }) });
   }
@@ -1538,8 +1541,8 @@ function GuardTab({ canManage }) {
     notice && /* @__PURE__ */ jsx8(RunNotice, { notice, onClose: () => setNotice(null) }),
     /* @__PURE__ */ jsx8("p", { className: "mb-4 text-sm text-white/55", "data-testid": "guard-intro", children: "Der Einbruchschutz zeigt, wer sich von au\xDFen auf deinen Servern anzumelden versucht (per SSH, dem Fernzugang) und was sich auf ihnen ver\xE4ndert. Fail2ban ist ein kleines Programm, das Adressen sperrt, die zu oft ein falsches Passwort probieren." }),
     /* @__PURE__ */ jsxs7("div", { className: "mb-4 grid grid-cols-2 gap-3 lg:grid-cols-4", children: [
-      /* @__PURE__ */ jsx8(Stat, { label: "Fehlgeschlagene SSH-Anmeldungen", value: sm.failed_24h, hint: "letzte 24 Stunden", tone: sm.failed_24h > 100 ? "warn" : void 0 }),
-      /* @__PURE__ */ jsx8(Stat, { label: "Angreifende Adressen", value: sm.attackers }),
+      /* @__PURE__ */ jsx8(Stat, { label: "Fehlgeschlagene SSH-Anmeldungen", value: sshFailures, hint: "letzte 24 Stunden", tone: sshUnavailable || sshPartial || sm.failed_24h > 100 ? "warn" : void 0 }),
+      /* @__PURE__ */ jsx8(Stat, { label: "Angreifende Adressen", value: sshUnavailable ? "\u2013" : sm.attackers, hint: sshPartial ? "best\xE4tigte Adressen" : void 0 }),
       /* @__PURE__ */ jsx8(Stat, { label: "Von Fail2ban gesperrt", value: sm.banned, hint: `Fail2ban l\xE4uft auf ${sm.fail2ban_running}/${sm.hosts} Servern${sm.fail2ban_unreadable ? ` \xB7 bei ${sm.fail2ban_unreadable} nicht lesbar` : ""}`, tone: sm.fail2ban_running < sm.hosts ? "warn" : "good" }),
       /* @__PURE__ */ jsx8(Stat, { label: "Offene Ereignisse", value: sm.open_events, tone: sm.open_events ? "bad" : "good" })
     ] }),
@@ -1630,20 +1633,25 @@ function GuardTab({ canManage }) {
             !v && /* @__PURE__ */ jsx8("p", { className: "text-sm text-white/50", children: "Noch keine Daten \u2013 \u201EAlle jetzt pr\xFCfen\u201C startet den ersten Blick." }),
             v?.error && /* @__PURE__ */ jsx8("p", { className: "text-sm text-amber-300", children: v.error }),
             v && !v.error && /* @__PURE__ */ jsxs7("div", { className: "space-y-4 text-sm", children: [
-              (!v.is_root || !v.ssh_log_found) && /* @__PURE__ */ jsx8("p", { className: "rounded-lg bg-amber-500/10 px-3 py-2 text-xs text-amber-200", children: !v.is_root ? "Ohne root-Rechte sind SSH-Protokoll, Fail2ban und Programmnamen der Ports nur eingeschr\xE4nkt lesbar. Zuf\xE4llige UDP-Ports ohne Programmnamen z\xE4hlen dann zusammen als ein Eintrag \u2013 ein neues Programm darunter f\xE4llt nicht auf." : "Kein SSH-Protokoll gefunden (journald/auth.log)." }),
+              (!v.is_root || !v.ssh_log_found && !v.ssh_window_error && !v.ssh_window_uncertain) && /* @__PURE__ */ jsx8("p", { className: "rounded-lg bg-amber-500/10 px-3 py-2 text-xs text-amber-200", children: !v.is_root ? "Ohne root-Rechte sind SSH-Protokoll, Fail2ban und Programmnamen der Ports nur eingeschr\xE4nkt lesbar. Zuf\xE4llige UDP-Ports ohne Programmnamen z\xE4hlen dann zusammen als ein Eintrag \u2013 ein neues Programm darunter f\xE4llt nicht auf." : "Kein SSH-Protokoll gefunden (journald/auth.log)." }),
               /* @__PURE__ */ jsxs7("section", { children: [
                 /* @__PURE__ */ jsx8("p", { className: "mb-1.5 text-xs text-white/40", children: "SSH \u2013 letzte 24 Stunden" }),
+                v.ssh_window_error && /* @__PURE__ */ jsx8("p", { className: "mb-2 text-xs text-amber-300", children: v.ssh_window_error }),
+                v.ssh_window_uncertain && /* @__PURE__ */ jsx8("p", { className: "mb-2 text-xs text-amber-300", children: "Einige SSH-Eintr\xE4ge konnten nicht ausgewertet werden." }),
                 /* @__PURE__ */ jsxs7("p", { className: "mb-2", children: [
-                  /* @__PURE__ */ jsxs7("span", { className: v.failed_24h ? "text-amber-300" : "text-emerald-300", children: [
-                    v.failed_24h,
-                    " Fehlversuch",
-                    v.failed_24h === 1 ? "" : "e"
-                  ] }),
-                  /* @__PURE__ */ jsxs7("span", { className: "text-white/50", children: [
-                    " von ",
-                    v.attacker_count,
-                    " Adresse",
-                    v.attacker_count === 1 ? "" : "n"
+                  v.ssh_window_error ? /* @__PURE__ */ jsx8("span", { className: "text-amber-300", children: "Anzahl der Fehlversuche unbekannt" }) : /* @__PURE__ */ jsxs7(Fragment4, { children: [
+                    /* @__PURE__ */ jsxs7("span", { className: v.failed_24h || v.ssh_window_uncertain ? "text-amber-300" : "text-emerald-300", children: [
+                      v.ssh_window_uncertain ? "mindestens " : "",
+                      v.failed_24h,
+                      " Fehlversuch",
+                      v.failed_24h === 1 ? "" : "e"
+                    ] }),
+                    /* @__PURE__ */ jsxs7("span", { className: "text-white/50", children: [
+                      " von ",
+                      v.attacker_count,
+                      " Adresse",
+                      v.attacker_count === 1 ? "" : "n"
+                    ] })
                   ] }),
                   v.banned_count > 0 && /* @__PURE__ */ jsxs7("span", { className: "text-white/50", children: [
                     " \xB7 ",
@@ -1717,7 +1725,8 @@ function GuardTab({ canManage }) {
               } }),
               v.ssh_findings === null && /* @__PURE__ */ jsxs7("section", { "data-testid": `sshd-${h.host_id}`, children: [
                 /* @__PURE__ */ jsx8("p", { className: "mb-1.5 text-xs text-white/40", children: "SSH-Einstellungen" }),
-                /* @__PURE__ */ jsx8("p", { className: "text-xs text-white/50", children: v.ssh_error ? `SSH-Einstellungen konnten nicht gelesen werden: ${v.ssh_error}` : v.is_root ? "SSH-Einstellungen konnten nicht gelesen werden." : "SSH-Einstellungen nicht lesbar \u2013 daf\xFCr braucht Nodvard Deck root oder sudo ohne Passwort." })
+                /* @__PURE__ */ jsx8("p", { className: "text-xs text-white/50", children: v.ssh_error ? `SSH-Einstellungen konnten nicht gelesen werden: ${v.ssh_error}` : "SSH-Einstellungen konnten nicht gelesen werden." }),
+                !v.is_root && v.ssh_error && /\b(?:permission denied|operation not permitted|must be root|keine berechtigung|zugriff verweigert)\b/i.test(v.ssh_error) && /* @__PURE__ */ jsx8("p", { className: "mt-1 text-xs text-white/50", children: "Daf\xFCr braucht Nodvard Deck root oder sudo ohne Passwort." })
               ] }),
               v.ssh_findings && /* @__PURE__ */ jsxs7("section", { "data-testid": `sshd-${h.host_id}`, children: [
                 /* @__PURE__ */ jsxs7("p", { className: "mb-1.5 text-xs text-white/40", children: [
@@ -3007,6 +3016,11 @@ function Findings({ title, rows }) {
   ] });
 }
 function HostReport({ host: h }) {
+  const unrated = h.cve?.status === "ok" ? h.cve.unrated : null;
+  const listedFindings = h.cve?.findings ?? 0;
+  const externalSucceeded = h.external?.status === "ok" || h.external?.status === "warning";
+  const portScanComplete = h.external?.ports_complete === true;
+  const externalProblem = h.external && (!externalSucceeded || !portScanComplete) ? h.external.status === "unavailable" || externalSucceeded ? "Pr\xFCfung unvollst\xE4ndig" : "Pr\xFCfung fehlgeschlagen" : null;
   return /* @__PURE__ */ jsx15("div", { "data-testid": `report-host-${h.host_id}`, children: /* @__PURE__ */ jsxs14(Card, { title: h.host_name, children: [
     /* @__PURE__ */ jsxs14("dl", { className: "grid gap-4 text-sm sm:grid-cols-2 lg:grid-cols-3 [&_dt]:text-xs [&_dt]:text-white/50 [&_dd]:mt-1", children: [
       /* @__PURE__ */ jsxs14("div", { children: [
@@ -3045,6 +3059,47 @@ function HostReport({ host: h }) {
           "Stand: ",
           when(h.lynis.created_at)
         ] })
+      ] }),
+      /* @__PURE__ */ jsxs14("div", { children: [
+        /* @__PURE__ */ jsx15("dt", { children: "CVE-Abgleich" }),
+        /* @__PURE__ */ jsx15("dd", { children: h.cve ? h.cve.status === "ok" ? `${listedFindings} Fund${listedFindings === 1 ? "" : "e"} in der Fundliste, davon ${h.cve.critical} kritisch und ${h.cve.high} hoch` : h.cve.status === "unsupported" ? "Nicht unterst\xFCtzt" : "Pr\xFCfung fehlgeschlagen" : h.cve === void 0 || h.checks_recorded === false ? "In diesem \xE4lteren Bericht nicht erfasst" : "Noch kein gespeicherter CVE-Abgleich" }),
+        unrated && (unrated.no_fix > 0 || unrated.undetermined > 0) && /* @__PURE__ */ jsxs14("dd", { className: "text-xs text-white/50", children: [
+          unrated.no_fix > 0 && `${unrated.no_fix} L\xFCcken ohne verf\xFCgbare Korrektur${unrated.unimportant > 0 ? ` (davon ${unrated.unimportant} von Debian als unbedeutend eingestuft)` : ""}. `,
+          unrated.undetermined > 0 && `${unrated.undetermined} L\xFCcken noch nicht bewertet.`
+        ] }),
+        unrated && (unrated.foreign ?? 0) > 0 && /* @__PURE__ */ jsxs14("dd", { className: "text-xs text-white/50", children: [
+          unrated.foreign,
+          " L\xFCcken bei Paketen, die nicht aus Debian stammen (nicht bewertbar)."
+        ] }),
+        h.cve && /* @__PURE__ */ jsxs14("dd", { className: "text-xs text-white/50", children: [
+          "Stand: ",
+          when(h.cve.checked_at)
+        ] }),
+        h.cve?.error && /* @__PURE__ */ jsx15("dd", { className: "text-xs text-amber-300", children: h.cve.error })
+      ] }),
+      /* @__PURE__ */ jsxs14("div", { children: [
+        /* @__PURE__ */ jsx15("dt", { children: "Au\xDFenpr\xFCfung" }),
+        h.external ? /* @__PURE__ */ jsxs14(Fragment7, { children: [
+          externalProblem && /* @__PURE__ */ jsx15("dd", { children: externalProblem }),
+          portScanComplete ? /* @__PURE__ */ jsxs14("dd", { children: [
+            h.external.open_ports?.length ?? 0,
+            " offene Ports",
+            h.external.new_ports?.length ? `, davon ${h.external.new_ports.length} neu` : ""
+          ] }) : /* @__PURE__ */ jsxs14(Fragment7, { children: [
+            /* @__PURE__ */ jsx15("dd", { className: "text-xs text-white/50", children: "Anzahl offener Ports unbekannt" }),
+            !!h.external.open_ports?.length && /* @__PURE__ */ jsxs14("dd", { className: "text-xs text-white/50", children: [
+              "Best\xE4tigte offene Ports: ",
+              h.external.open_ports.join(", ")
+            ] })
+          ] })
+        ] }) : /* @__PURE__ */ jsx15("dd", { children: h.external === void 0 || h.checks_recorded === false ? "In diesem \xE4lteren Bericht nicht erfasst" : "Noch keine gespeicherte Au\xDFenpr\xFCfung" }),
+        h.external && /* @__PURE__ */ jsxs14("dd", { className: "text-xs text-white/50", children: [
+          "Stand: ",
+          when(h.external.checked_at)
+        ] }),
+        h.external?.status === "warning" && /* @__PURE__ */ jsx15("dd", { className: "text-xs text-amber-300", children: "Pr\xFCfung mit Warnungen" }),
+        h.external?.warnings.map((warning) => /* @__PURE__ */ jsx15("dd", { className: "text-xs text-amber-300", children: warning }, warning)),
+        h.external?.error && /* @__PURE__ */ jsx15("dd", { className: "text-xs text-amber-300", children: h.external.error })
       ] }),
       /* @__PURE__ */ jsxs14("div", { children: [
         /* @__PURE__ */ jsx15("dt", { children: "SSH-Pr\xFCfung" }),
@@ -3512,7 +3567,7 @@ function SocPage() {
   }
   const startScan = (kind, hostIds = "all") => run(kind === "quick" ? "Schnellscan" : "Tiefenscan", async () => {
     const r = await call(`${API}/scans`, { method: "POST", body: JSON.stringify({ kind, host_ids: hostIds }) });
-    return r.scans.length ? { kind: "ok", text: `${r.scans.length} Server werden gepr\xFCft.` } : { kind: "warn", text: "L\xE4uft bereits oder kein Server verf\xFCgbar." };
+    return r.scans.length ? { kind: r.auto_quarantine === false ? "warn" : "ok", text: `${r.scans.length} Server werden gepr\xFCft.${r.auto_quarantine === false ? ` ${r.hint ?? "Funde werden nicht automatisch in die Quarant\xE4ne verschoben."}` : ""}` } : { kind: "warn", text: "L\xE4uft bereits oder kein Server verf\xFCgbar." };
   });
   async function startAudit(hostIds = "all") {
     setNotice(null);
@@ -3854,8 +3909,8 @@ function OverviewTab({
         SideLink,
         {
           title: "Einbruchschutz",
-          tone: side.guard.open_events ? "bad" : side.guard.fail2ban_running < side.guard.hosts ? "warn" : "good",
-          text: side.guard.open_events ? count(side.guard.open_events, "offenes Ereignis", "offene Ereignisse") : `ruhig \xB7 ${side.guard.failed_24h} SSH-Fehlversuche in 24 Std., ${side.guard.banned} gesperrt`,
+          tone: side.guard.open_events ? "bad" : side.guard.fail2ban_running < side.guard.hosts || (side.guard.ssh_window_status ?? "complete") !== "complete" ? "warn" : "good",
+          text: side.guard.open_events ? count(side.guard.open_events, "offenes Ereignis", "offene Ereignisse") : side.guard.ssh_window_status === "unavailable" ? `Anzahl der SSH-Fehlversuche unbekannt \xB7 ${side.guard.banned} gesperrt` : `${side.guard.ssh_window_status === "partial" ? "mindestens" : "ruhig \xB7"} ${side.guard.failed_24h} SSH-Fehlversuche in 24 Std., ${side.guard.banned} gesperrt`,
           onClick: () => onOpen("guard")
         }
       )
@@ -3987,18 +4042,18 @@ function ScansTab({ hosts, canManage, onStarted }) {
   useEffect12(() => {
     load();
   }, [load]);
+  const scanning = scans?.some((s) => s.status === "running") ?? false;
   useEffect12(() => {
-    if (!scans?.some((s) => s.status === "running")) return;
-    const t = setInterval(load, 4e3);
+    const t = setInterval(load, scanning ? 4e3 : 15e3);
     return () => clearInterval(t);
-  }, [scans, load]);
+  }, [scanning, load]);
   async function start() {
     setMsg(null);
     if (kind === "deep" && target === "all" && !await confirmOnAllServers("deep", hosts.length)) return;
     try {
       const body = { kind, host_ids: target === "all" ? "all" : [target], paths: kind === "custom" ? paths.split(/[\n,]/).map((p) => p.trim()).filter(Boolean) : null };
       const r = await call(`${API}/scans`, { method: "POST", body: JSON.stringify(body) });
-      setMsg(r.scans.length ? { kind: "ok", text: `${count(r.scans.length, "Scan", "Scans")} gestartet.` } : { kind: "warn", text: "L\xE4uft bereits oder kein Server verf\xFCgbar." });
+      setMsg(r.scans.length ? { kind: r.auto_quarantine === false ? "warn" : "ok", text: `${count(r.scans.length, "Scan", "Scans")} gestartet.${r.auto_quarantine === false ? ` ${r.hint ?? "Funde werden nicht automatisch in die Quarant\xE4ne verschoben."}` : ""}` } : { kind: "warn", text: "L\xE4uft bereits oder kein Server verf\xFCgbar." });
       load();
       onStarted();
     } catch (err) {
@@ -4067,6 +4122,7 @@ function ScansTab({ hosts, canManage, onStarted }) {
                   s.trigger === "schedule" ? "Zeitplan" : "manuell"
                 ] })
               ] }),
+              s.status === "running" && s.progress && /* @__PURE__ */ jsx16("p", { role: "status", className: "ml-6 mt-1 text-xs text-white/60", children: s.progress }),
               s.error && /* @__PURE__ */ jsx16("p", { className: "ml-6 mt-1 text-xs text-amber-300", children: s.error }),
               isOpen && /* @__PURE__ */ jsxs15("div", { className: "ml-6 mt-2 space-y-2", children: [
                 /* @__PURE__ */ jsxs15("p", { className: "text-xs text-white/45", children: [
@@ -4142,7 +4198,7 @@ var PROTECTED_FOLDERS = /* @__PURE__ */ new Set([
 ]);
 var PROTECTED_LIB = /^(\/usr)?\/lib(32|64|x32)?$/;
 var isProtectedFolder = (folder) => [folder, folder.slice(0, folder.lastIndexOf("/")) || "/"].some((p) => PROTECTED_FOLDERS.has(p) || PROTECTED_LIB.test(p));
-var isExcludableFolder = (folder) => !folder.includes("*") && !folder.endsWith("/") && !folder.includes("//") && !folder.split("/").some((p) => p === "." || p === "..") && !isProtectedFolder(folder);
+var isExcludableFolder = (folder) => folder.startsWith("/") && !folder.includes("*") && !folder.endsWith("/") && !folder.includes("//") && !folder.split("/").some((p) => p === "." || p === "..") && !isProtectedFolder(folder);
 var EXCLUDED_NOTE = /^Der Ordner (.+) ist auf allen Servern von den Scans ausgenommen\.$/;
 function excludedFolder(f) {
   return f.note?.split("\n").pop()?.match(EXCLUDED_NOTE)?.[1] ?? null;
@@ -4239,13 +4295,24 @@ function QuarantineTab({ canManage, hosts, onChanged }) {
     onChanged();
   }
   async function excludeFolder(g) {
+    const folder = await deck().promptDialog(
+      "Welchen Ordner samt Unterordnern ausnehmen? Du kannst auch einen \xFCbergeordneten Ordner w\xE4hlen.",
+      g.folder,
+      { preserveWhitespace: true }
+    );
+    if (folder === null) return;
+    if (!isExcludableFolder(folder) || !(folder === g.folder || g.folder.startsWith(`${folder}/`))) {
+      page.report(`exclude:${g.host_id}:${g.folder}`, { kind: "error", text: "W\xE4hle den vorgeschlagenen Ordner oder einen \xFCbergeordneten Ordner au\xDFerhalb der Systemordner." });
+      return;
+    }
+    g = { ...g, folder, n: hostItems.filter((f) => f.status === "detected" && f.host_id === g.host_id && f.path.startsWith(`${folder}/`)).length };
     const ok = await deck().confirmDialog(
       `Den Ordner \u201E${g.folder}\u201C samt Unterordnern auf ALLEN Servern von den Scans ausnehmen und die ${folderCount(g, "offenen Fund", "offenen Funde")} auf ${g.host_name} darin schlie\xDFen? Der Ordner wird dann nirgends mehr gepr\xFCft, auch nicht vom Echtzeit-W\xE4chter (der \xFCbernimmt es erst, wenn er neu eingeschaltet wird). Offene Funde in diesem Ordner werden auf allen Servern geschlossen. Entfernst du den Ausschluss unter Einstellungen, \u201EAusgenommene Ordner\u201C, erscheinen sie sofort wieder als offen, ohne neuen Scan.`,
       { danger: true, confirmLabel: "Ordner ausnehmen" }
     );
     if (!ok) return;
     const sure = await deck().confirmDialog(
-      `Letzte Frage: Die Ausnahme f\xFCr \u201E${g.folder}\u201C samt Unterordnern gilt auf allen Servern, nicht nur auf ${g.host_name}. Shield pr\xFCft die Rechte des Ordners nur auf ${g.host_name}. Auf den anderen Servern wird nicht gepr\xFCft, ob dort andere Konten in den Ordner schreiben d\xFCrfen. Wirklich f\xFCr alle Server ausnehmen?`,
+      `Letzte Frage: Die Ausnahme f\xFCr \u201E${g.folder}\u201C samt Unterordnern gilt auf allen Servern, nicht nur auf ${g.host_name}. Shield pr\xFCft die Rechte des Ordners nur auf ${g.host_name}, einschlie\xDFlich seiner Unterordner. Die Rechte der Dateien darin werden nicht gepr\xFCft. Auch in Ordner von root k\xF6nnen fremde Dateien gelangen, etwa durch Container. Auf den anderen Servern wird nicht gepr\xFCft, ob dort andere Konten in den Ordner schreiben d\xFCrfen. Wirklich f\xFCr alle Server ausnehmen?`,
       { danger: true, confirmLabel: "Ja, f\xFCr alle Server" }
     );
     if (!sure) return;
@@ -4327,8 +4394,9 @@ function QuarantineTab({ canManage, hosts, onChanged }) {
       ] })
     ] });
   }
-  const maySwitchRealtime = canManage && deck().hasPermission("hosts.execute");
-  const mayExclude = maySwitchRealtime && deck().hasPermission("extensions.manage");
+  const mayExecute = canManage && deck().hasPermission("hosts.execute");
+  const maySwitchRealtime = mayExecute;
+  const mayExclude = mayExecute && deck().hasPermission("extensions.manage");
   const crowded = mayExclude ? crowdedFolders(hostItems, items.length) : [];
   const reopenShown = /* @__PURE__ */ new Set();
   const findingFolder = (f) => f.path.slice(0, f.path.lastIndexOf("/"));
@@ -4430,10 +4498,10 @@ ${folder}`;
                     n: hostItems.filter((item) => item.status === "detected" && item.host_id === f.host_id && item.path.startsWith(`${findingFolder(f)}/`)).length,
                     atLeast: items.length >= FINDINGS_LIST_LIMIT
                   }), children: "Ordner ausnehmen" }),
-                  f.status === "detected" && /* @__PURE__ */ jsx16(Button, { small: true, variant: "primary", disabled: !!running, onClick: () => void act(f, "quarantine"), children: label("quarantine", "In Quarant\xE4ne") }),
+                  f.status === "detected" && mayExecute && /* @__PURE__ */ jsx16(Button, { small: true, variant: "primary", disabled: !!running, onClick: () => void act(f, "quarantine"), children: label("quarantine", "In Quarant\xE4ne") }),
                   f.status === "detected" && /* @__PURE__ */ jsx16(Button, { small: true, variant: "ghost", disabled: !!running, onClick: () => void act(f, "ignore"), children: label("ignore", "Ignorieren") }),
-                  f.status === "quarantined" && /* @__PURE__ */ jsx16(Button, { small: true, disabled: !!running, onClick: () => void act(f, "restore"), children: label("restore", "Wiederherstellen") }),
-                  f.status === "quarantined" && /* @__PURE__ */ jsx16(Button, { small: true, variant: "danger", disabled: !!running, onClick: () => void act(f, "delete"), children: label("delete", "Endg\xFCltig l\xF6schen") }),
+                  f.status === "quarantined" && mayExecute && /* @__PURE__ */ jsx16(Button, { small: true, disabled: !!running, onClick: () => void act(f, "restore"), children: label("restore", "Wiederherstellen") }),
+                  f.status === "quarantined" && mayExecute && /* @__PURE__ */ jsx16(Button, { small: true, variant: "danger", disabled: !!running, onClick: () => void act(f, "delete"), children: label("delete", "Endg\xFCltig l\xF6schen") }),
                   (f.status === "ignored" || f.status === "restored") && /* @__PURE__ */ jsx16(Button, { small: true, variant: "ghost", disabled: !!running, onClick: () => void act(f, "reopen"), children: label("reopen", "Wieder beachten") })
                 ] })
               ] }, f.id);

@@ -50,7 +50,7 @@ from .core.scheduler import get_scheduler_service, register_core_jobs
 from .core.security import HashingBusy
 from .core.ssh import SshError
 from .db.session import get_engine, session_scope
-from .ext.context import OutboundLocalDenied
+from .ext.context import CallerPermissionDenied, OutboundLocalDenied
 from .services import update_helper
 from .services.auth import ensure_builtin_roles, prepare_setup_code, restore_code_limits
 from .services.extensions import discover_and_sync, load_enabled_from_registry
@@ -456,6 +456,8 @@ def create_app() -> FastAPI:
     # „HTTP 500“ ankommen: Es bleibt ein Serverfehler (nicht die Schuld des Nutzers), aber mit lesbarem Grund.
     @app.exception_handler(ExtensionPermissionDenied)
     async def _extension_permission_denied(_request: Request, exc: ExtensionPermissionDenied) -> JSONResponse:
+        if isinstance(exc, CallerPermissionDenied):
+            return JSONResponse(status_code=403, content={"detail": str(exc)})
         if isinstance(exc, OutboundLocalDenied):
             # Eine gesperrte Zieladresse kommt aus der Eingabe des Nutzers; das Protokoll hat sie schon (gedrosselt).
             return JSONResponse(status_code=500, content={"detail": str(exc)})

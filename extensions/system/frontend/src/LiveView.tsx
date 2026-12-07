@@ -233,7 +233,7 @@ export function LiveView({ hostId, fetchLive }: { hostId: string; fetchLive: (id
       )}
 
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
-        <Tile label="CPU" value={pct(cpu.total?.percent)} sub={`${cpu.cores} Kerne`} spark={<Spark values={history.cpu} max={100} />}>
+        <Tile label="CPU" value={cpu.total ? pct(cpu.total.percent) : "Messung nicht verfügbar"} sub={`${cpu.cores} Kerne`} spark={<Spark values={history.cpu} max={100} />}>
           <p className="mt-1 text-sm tabular-nums">{frequencySummary}</p>
         </Tile>
         <Tile label="Arbeitsspeicher" value={memory ? pct((100 * memory.used) / memory.total) : "–"} sub={memory ? `${formatBytes(memory.used)} von ${formatBytes(memory.total)}` : undefined} spark={<Spark values={history.mem} max={100} />} />
@@ -247,7 +247,7 @@ export function LiveView({ hostId, fetchLive }: { hostId: string; fetchLive: (id
           {cpu.total && (
             <p className="mb-3 text-xs opacity-80" data-testid="cpu-breakdown">
               Benutzer {pct(cpu.total.user)} · System {pct(cpu.total.system)} · Warten auf I/O {pct(cpu.total.iowait)}
-              {cpu.total.steal > 0 ? ` · Steal ${pct(cpu.total.steal)}` : ""} · Last {cpu.load.map((l) => l.toFixed(2)).join(" / ")} · läuft seit {formatUptime(data.uptime_s)}
+              {cpu.total.steal > 0 ? ` · Steal ${pct(cpu.total.steal)}` : ""} · Last {cpu.load.length ? cpu.load.map((l) => l.toFixed(2)).join(" / ") : "nicht verfügbar"} · läuft seit {formatUptime(data.uptime_s)}
             </p>
           )}
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4" data-testid="cores">
@@ -255,7 +255,7 @@ export function LiveView({ hostId, fetchLive }: { hostId: string; fetchLive: (id
               <div key={core.id} className="rounded-lg bg-white/[0.04] p-2">
                 <div className="flex items-baseline justify-between text-[11px]">
                   <span className="opacity-60">Kern {core.id}</span>
-                  <span className="font-semibold tabular-nums">{pct(core.percent)}</span>
+                  <span className="font-semibold tabular-nums">{core.percent != null ? pct(core.percent) : "Messung nicht verfügbar"}</span>
                 </div>
                 <Meter percent={core.percent ?? 0} />
                 {core.freq_mhz != null && <p className="mt-1 text-sm tabular-nums">{core.freq_mhz} MHz</p>}

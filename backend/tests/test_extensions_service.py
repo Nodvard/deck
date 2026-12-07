@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from nodvard_sdk import ConnectionReceiver
 from sqlalchemy import select
 
 from nodvard_deck.ext.runtime import get_extension_runtime, reset_extension_runtime
@@ -236,6 +237,66 @@ async def test_incompatible_api_version_is_rejected(tmp_path, db_session, test_s
 
     record = await db_session.get(ExtensionRecord, "future-ext")
     assert record.state == "incompatible"
+
+
+@pytest.mark.asyncio
+async def test_enable_extension_with_legacy_connection_receiver(tmp_path, db_session, test_settings, monkeypatch):
+    ext_dir = tmp_path / "extensions" / "legacy-receiver"
+    (ext_dir / "src").mkdir(parents=True)
+    (ext_dir / "extension.toml").write_text(
+        """
+        [extension]
+        id = "legacy-receiver"
+        name = "Legacy receiver"
+        version = "0.1.0"
+        api_version = "0.1"
+        entrypoint = "nodvard_deck_ext_legacy_receiver:Extension"
+        """,
+        encoding="utf-8",
+    )
+    (ext_dir / "src" / "nodvard_deck_ext_legacy_receiver.py").write_text(
+        """
+class Receiver:
+    connection_kind = "proxmox"
+
+    async def connection_conflict(self, *, name, base_url):
+        return None
+
+    async def receive_connection(
+        self, *, name, base_url, token_id, token_secret, tls_insecure_skip_verify, pinned_sha256=None,
+    ):
+        return {"name": name, "replaced_token_id": None}
+
+    async def received_token_ids(self):
+        return []
+
+
+class Extension:
+    async def setup(self, ctx):
+        ctx.capabilities.provide(Receiver())
+
+    async def on_start(self, ctx):
+        pass
+
+    async def on_stop(self, ctx):
+        pass
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(ext_dir / "src"))
+    settings = test_settings.model_copy(update={"extensions_dir": tmp_path / "extensions"})
+    app = FastAPI()
+    app.state.ext_mount_index = len(app.router.routes)
+
+    await extensions_service.discover_and_sync(db_session, settings)
+    await extensions_service.enable_extension(app, db_session, settings, "legacy-receiver")
+
+    record = await db_session.get(ExtensionRecord, "legacy-receiver")
+    assert record.state == "enabled", record.last_error
+    runtime = get_extension_runtime()
+    assert "legacy-receiver" in runtime.loaded
+    (receiver,) = runtime.capabilities.query(ConnectionReceiver)
+    assert receiver.connection_kind == "proxmox"
 
 
 @pytest.mark.asyncio

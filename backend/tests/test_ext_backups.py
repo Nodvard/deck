@@ -968,6 +968,37 @@ async def test_create_job_for_an_unprotected_guest_through_the_gate(client, db_s
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("path", "payload", "risk"), [
+    ("jobs/{job_ref}/edit", {"changes": {"schedule": "sun 03:00"}}, "medium"),
+    ("unprotected/primary/104/job", {"values": {
+        "schedule": "sun 02:00", "storage": "backup-pve1", "keep-last": 3,
+    }}, "low"),
+])
+async def test_job_configuration_uses_settings_write(client, db_session, test_settings, mock_backup_api, path, payload, risk):
+    from nodvard_deck.core import security
+    from nodvard_deck.models import Role, RolePermission, User
+
+    base_url, state = mock_backup_api
+    owner_token = await _setup_backups(client, db_session, test_settings, base_url)
+    jobs = (await client.get("/api/v1/ext/backups/jobs", headers=_auth_header(owner_token))).json()
+    job_ref = next(job["job_ref"] for job in jobs if job["vmid"] == "100")
+    db_session.add(User(username="backup-editor", password_hash=security.hash_password("editor-password"), roles=[
+        Role(name="backup-editors", permissions=[RolePermission(permission="settings.write")]),
+    ]))
+    await db_session.commit()
+    login = await client.post("/api/v1/auth/login", json={"username": "backup-editor", "password": "editor-password"})
+    assert login.status_code == 200, login.text
+
+    response = await client.post(
+        f"/api/v1/ext/backups/{path.format(job_ref=job_ref)}",
+        headers=_auth_header(login.json()["access_token"]), json=payload,
+    )
+    assert response.status_code == 200, response.text
+    assert (response.json()["status"], response.json()["risk"]) == ("proposed", risk)
+    assert "job_updates" not in state and "job_creates" not in state
+
+
+@pytest.mark.asyncio
 async def test_retry_unknown_job_ref_returns_404(client, db_session, test_settings, mock_backup_api):
     base_url, _state = mock_backup_api
     token = await _setup_backups(client, db_session, test_settings, base_url)

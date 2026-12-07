@@ -8,7 +8,7 @@ import tomllib
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import FastAPI
@@ -341,10 +341,11 @@ async def test_scan_without_hosts_execute_leaves_findings_open(shield, infected_
 
 
 @pytest.mark.parametrize("saved", [{"auto_quarantine": False}, {}])
-async def test_scan_without_hosts_execute_names_no_missing_right_while_quarantine_is_off(shield, infected_scan, db_session, test_settings, saved):
+@pytest.mark.parametrize("execution_permissions", [[], ["hosts.execute"]])
+async def test_scan_reports_quarantine_is_off(shield, infected_scan, db_session, test_settings, saved, execution_permissions):
     app, host_id, calls = shield
     await _register_shield(saved)
-    token = await _token(db_session, test_settings, ["soc.manage"])
+    token = await _token(db_session, test_settings, ["soc.manage", *execution_permissions])
     response = await _start_scan(app, token, host_id, infected_scan)
     assert response.status_code == 200, response.text
     assert response.json()["auto_quarantine"] is False
@@ -375,6 +376,28 @@ async def test_scheduled_scan_still_quarantines(shield, infected_scan):
     [finding] = await _scan_findings()
     assert finding.note is None
     assert any("shell.php" in command for command in calls)
+
+
+@pytest.mark.parametrize("job_id", ["defender-quick", "defender-deep", "defender-watch"])
+async def test_manual_scan_job_needs_hosts_execute(shield, infected_scan, db_session, test_settings, job_id):
+    from nodvard_deck.core import known_actors
+    from nodvard_deck_ext_shield import defender_api
+    from nodvard_sdk.errors import PermissionDenied
+
+    app, _, calls = shield
+    await _register_shield({"auto_quarantine": True})
+    await _shield_tables()
+    await _token(db_session, test_settings, ["jobs.run"])
+    user = await db_session.scalar(select(User).where(User.username == "schutz"))
+    ctx = app.state.defender._ctx
+    jobs = []
+    ctx.scheduler.register_job = AsyncMock(side_effect=lambda job: jobs.append(job))
+    updates = MagicMock()
+    await defender_api.register_jobs(ctx, app.state.defender, updates)
+    job = next(job for job in jobs if job.id == job_id)
+    with known_actors.known_while([("user", user.id)]), pytest.raises(PermissionDenied):
+        await job._handler()
+    assert calls == []
 
 
 async def test_excluding_a_folder_closes_its_findings_with_both_permissions(shield, db_session, test_settings):

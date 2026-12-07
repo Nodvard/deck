@@ -65,6 +65,51 @@ MAX_GUARD_OUTPUT_CHARS = 4 * 1024 * 1024
 MAX_PORT_DATA_CHARS = 1024 * 1024
 
 _SAFE_GLOB_RE = re.compile(r"^/[A-Za-z0-9_./*@+-]+$")
+_SSH_LOG_LIMIT = 20_000
+_SSH_LOG_BYTES = 2 * 1024 * 1024
+
+# Dieselbe Grenze nutzt shield-root. Ganze Zeilen behalten, damit keine gekürzte Meldung ausgewertet wird.
+_GUARD_SSH_TAIL = r"""guard_ssh_tail() {
+    LC_ALL=C awk -v max="$1" -v limit="$2" -v p="$ssh_patterns" '
+        $0 ~ p {
+            n = length($0) + 1
+            if (n > max) { cut = 1; next }
+            while (used + n > max) {
+                if (++lo in rows) { used -= length(rows[lo]) + 1; delete rows[lo] }
+                cut = 1
+            }
+            rows[NR] = $0
+            used += n
+        }
+        END {
+            if (NR > limit) { cut = 1; if (lo < 1) lo = 1 }
+            for (i = lo + 1; i <= NR; i++) if (i in rows) print rows[i]
+            if (cut) print "!partial"
+        }'; }; """
+
+# Der Punkt bewahrt leere Zeilen am Dateiende. Bei zwei großen Dateien bekommt jede mindestens die Hälfte des Budgets.
+_GUARD_SSH_FILES = r"""guard_ssh_files() {
+    auth_data=$(tail -n "$(($2 + 1))" /var/log/auth.log 2>/dev/null && printf .) || auth_data=
+    secure_data=$(tail -n "$(($2 + 1))" /var/log/secure 2>/dev/null && printf .) || secure_data=
+    if [ -z "$auth_data" ] && [ -z "$secure_data" ]; then return 0; fi
+
+    auth_rows=$(printf '%s' "${auth_data%.}" | guard_ssh_tail "$1" "$2"; printf .)
+    secure_limit=$(($1 - ${#auth_rows} + 1))
+    half=$(($1 / 2))
+    [ "$secure_limit" -ge "$half" ] || secure_limit=$half
+    secure_rows=$(printf '%s' "${secure_data%.}" | guard_ssh_tail "$secure_limit" "$2"; printf .)
+    auth_limit=$(($1 - ${#secure_rows} + 1))
+    if [ "$((${#auth_rows} - 1))" -gt "$auth_limit" ]; then
+        auth_rows=$(printf '%s' "${auth_data%.}" | guard_ssh_tail "$auth_limit" "$2"; printf .)
+    fi
+
+    if [ -n "$auth_data" ]; then
+        printf '==> /var/log/auth.log <==\n%s' "${auth_rows%.}"
+    fi
+    if [ -n "$secure_data" ]; then
+        printf '==> /var/log/secure <==\n%s' "${secure_rows%.}"
+    fi
+}; """
 
 # Dieselbe Besitzerliste wertet auch shield-root bei der Erfassung aus.
 _GUARD_OWNER_FDS = r"""awk '
@@ -114,10 +159,36 @@ def guard_command(watch_files: list[str] | None = None) -> str:
     file_list = " ".join(files)
     bin_list = " ".join(shlex.quote(b) for b in WATCH_BINARIES)
     return (
-        "echo @@uid; id -u; "
-        "echo @@ssh; L=$(journalctl -t sshd -t sshd-session -t sshd-auth --since '24 hours ago' --no-pager -q -o short-unix 2>/dev/null); "
-        "if [ -z \"$L\" ]; then L=$(tail -q -n 20000 /var/log/auth.log /var/log/secure 2>/dev/null); fi; "
-        "printf '%s\\n' \"$L\" | grep -E 'Failed password|Failed publickey|Invalid user|Accepted |authenticating user' | tail -n 8000; "
+        _GUARD_SSH_TAIL
+        + _GUARD_SSH_FILES
+        + "echo @@uid; id -u; "
+        "L=$(journalctl --system -t sshd -t sshd-session -t sshd-auth --since '24 hours ago' --no-pager -q -o short-unix 2>/dev/null); "
+        "journal_rc=$?; "
+        "ssh_patterns='Failed password|Failed publickey|Invalid user|Accepted |authenticating user'; "
+        "if [ \"$journal_rc\" -eq 0 ] && [ -n \"$L\" ]; then echo @@ssh; "
+        f"printf '%s\\n' \"$L\" | grep -E \"$ssh_patterns\" | tail -n {_SSH_LOG_LIMIT + 1} "
+        f"| guard_ssh_tail {_SSH_LOG_BYTES} {_SSH_LOG_LIMIT}; "
+        f"else ssh_logs=$(LC_ALL=C guard_ssh_files {_SSH_LOG_BYTES} {_SSH_LOG_LIMIT}); "
+        "if [ -n \"$ssh_logs\" ]; then echo @@sshclock; ssh_hi=$(date +%s) "
+        "&& ssh_lo=$((ssh_hi - 86400)) "
+        "&& ssh_start=$(date -d \"@$ssh_lo\" +%Y-%m-%dT%H:%M:%S%z) "
+        "&& ssh_end=$(date -d \"@$ssh_hi\" +%Y-%m-%dT%H:%M:%S%z) "
+        "&& { printf '%s\\n' \"$ssh_start\" \"$ssh_end\"; "
+        "ssh_before=${ssh_start#*T??:??:??}; ssh_after=${ssh_end#*T??:??:??}; "
+        "ssh_prior=; if [ \"$ssh_before\" = \"$ssh_after\" ]; then "
+        "ssh_lo=$((ssh_lo - 86400)); ssh_prior=$(date -d \"@$ssh_lo\" +%z) && [ -n \"$ssh_prior\" ] || ssh_prior=!partial; "
+        "ssh_before=$ssh_prior; fi; "
+        "if [ \"$ssh_before\" != \"$ssh_after\" ]; then echo @@sshclockchange; "
+        "while [ \"$ssh_before\" != '!partial' ] && [ \"$((ssh_hi - ssh_lo))\" -gt 1 ]; do "
+        "ssh_mid=$(((ssh_lo + ssh_hi) / 2)); ssh_offset=$(date -d \"@$ssh_mid\" +%z) && [ -n \"$ssh_offset\" ] || break; "
+        "if [ \"$ssh_offset\" = \"$ssh_before\" ]; then ssh_lo=$ssh_mid; else ssh_hi=$ssh_mid; fi; "
+        "done; if [ \"$((ssh_hi - ssh_lo))\" -eq 1 ]; then echo \"$ssh_hi\"; "
+        "[ -z \"$ssh_prior\" ] || echo \"$ssh_prior\"; else echo '!partial'; fi; fi; "
+        "echo @@ssh; printf '%s\\n' \"$ssh_logs\"; }; "
+        # Ein erfolgreiches journalctl ohne Eintrag belegt keinen Zugriff auf das Systemjournal.
+        "else echo @@ssh; if [ \"$journal_rc\" -ne 0 ] || "
+        "! system_entry=$(journalctl --system --no-pager -q -n 1 -o short-unix 2>/dev/null) || [ -z \"$system_entry\" ]; "
+        "then echo '!unavailable'; fi; fi; fi; "
         # Ohne root scheitert `ping` am Socket-Recht ("Permission denied ... you must be root"): Das heißt
         # "nicht lesbar", nicht "gestoppt".
         "echo @@f2b; if command -v fail2ban-client >/dev/null 2>&1; then "
@@ -127,9 +198,13 @@ def guard_command(watch_files: list[str] | None = None) -> str:
         "echo \"@@jail $j\"; fail2ban-client status \"$j\" 2>/dev/null; done; "
         "elif printf '%s' \"$o\" | grep -qiE 'permission denied|you must be root'; then echo noaccess; "
         "else echo stopped; fi; else echo none; fi; "
-        "echo @@sshd; { sshd_error=$({ (sshd -T || /usr/sbin/sshd -T) | grep -iE "
+        "echo @@sshd; sshd_bin=$(command -v sshd || printf %s /usr/sbin/sshd); "
+        "sshd_output=$(\"$sshd_bin\" -T 2>&1); sshd_rc=$?; if [ \"$sshd_rc\" -eq 0 ]; then "
+        "sshd_config=$(printf '%s\\n' \"$sshd_output\" | grep -iE "
         "'^(port|permitrootlogin|passwordauthentication|permitemptypasswords|pubkeyauthentication|maxauthtries|x11forwarding|kbdinteractiveauthentication) '; "
-        "} 2>&1 1>&3); echo @@sshderror; printf '%s\\n' \"$sshd_error\" | sed 's/^/!/'; } 3>&1; "
+        "); [ -z \"$sshd_config\" ] || printf '%s\\n' \"$sshd_config\"; echo @@sshderror; "
+        "[ -n \"$sshd_config\" ] || echo '!Die Ausgabe von sshd -T war leer.'; "
+        "else echo @@sshderror; printf '%s\\n' \"${sshd_output:-sshd -T ist fehlgeschlagen (Exit-Code $sshd_rc).}\" | sed 's/^/!/'; fi; "
         "echo @@range; cat /proc/sys/net/ipv4/ip_local_port_range 2>/dev/null; "
         # Der Prozessname in `users:(("name",...` kommt vom Programm selbst und kann Zeilenumbrüche enthalten
         # ("a\n@@ssh\nb"). Nur Zeilen, die mit tcp/udp beginnen, kommen durch: sonst könnte ein Prozess hier eine
@@ -356,6 +431,8 @@ class GuardSnapshot:
     ssh_findings: list[SshFinding] = field(default_factory=list)
     dynamic_min: int = DEFAULT_DYNAMIC_PORT_MIN
     sshd_error: str | None = None
+    ssh_window_uncertain: bool = False
+    ssh_window_error: str | None = None
     containers_unavailable: bool = False
     ports_unavailable: bool = False
 
@@ -394,6 +471,10 @@ def _sections(output: str) -> dict[str, list[str]]:
 
 
 _TS_UNIX_RE = re.compile(r"^(\d{9,11}(?:\.\d+)?)\s")
+_TS_ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\S+")
+_TS_SYSLOG_RE = re.compile(r"^([A-Z][a-z]{2}) +(\d{1,2}) (\d{2}):(\d{2}):(\d{2}) ")
+_AUTH_FILE_HEADER = re.compile(r"^==> .* <==$")
+_SYSLOG_MONTHS = {month: i for i, month in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(), 1)}
 # Die Meldung beginnt nach dem ersten "sshd[pid]: ", davor stehen nur Zeit und Servername. Dahinter kann der vom
 # Angreifer gewählte Benutzername alles enthalten, auch ein zweites "from <ip>" oder eine ganze "Accepted ..."-Meldung.
 # Darum Muster nur am Meldungsanfang, und bei "Invalid user" gilt das letzte "from <ip>" (das hängt sshd selbst an).
@@ -405,6 +486,127 @@ _ACCEPTED_RE = re.compile(r"Accepted (?P<method>\S+) for (?P<user>\S+) from (?P<
 
 
 _IP_CHARS_RE = re.compile(r"[0-9A-Fa-f:.]+")
+
+
+def _auth_timestamp(line: str, end: datetime) -> datetime | None:
+    try:
+        if unix := _TS_UNIX_RE.match(line):
+            return datetime.fromtimestamp(float(unix[1]), UTC)
+        if iso := _TS_ISO_RE.match(line):
+            return datetime.fromisoformat(iso[0])
+        if syslog := _TS_SYSLOG_RE.match(line):
+            month = _SYSLOG_MONTHS[syslog[1]]
+            day, hour, minute, second = map(int, syslog.groups()[1:])
+            year = end.year if (month, day) <= (end.month, end.day) else end.year - 1
+            return datetime(year, month, day, hour, minute, second)
+    except (KeyError, OSError, OverflowError, ValueError):
+        pass
+    return None
+
+
+def _auth_time_bounds(candidates: list[tuple[datetime, ...]]) -> list[tuple[datetime, ...]]:
+    """Frühester und spätester Zeitpunkt je Zeile bei chronologischer Reihenfolge in derselben Datei."""
+    earliest: list[datetime] = []
+    for times in candidates:
+        lower = next((ts for ts in times if not earliest or earliest[-1] <= ts), None)
+        if lower is None:
+            return candidates  # Die Reihenfolge widerspricht den Zeitstempeln.
+        earliest.append(lower)
+    latest: list[datetime] = []
+    for times in reversed(candidates):
+        latest.append(times[-1] if not latest or times[-1] <= latest[-1] else times[0])
+    return list(zip(earliest, reversed(latest), strict=True))
+
+
+def _recent_auth_file(
+    lines: list[str], start: datetime, end: datetime, local_windows: list[tuple[datetime, datetime]],
+    repeated: tuple[datetime, datetime] | None,
+) -> tuple[list[tuple[datetime, str]], bool]:
+    selected: dict[int, datetime] = {}
+    repeated_rows: list[int] = []
+    candidates: list[tuple[datetime, ...]] = []
+    uncertain = False
+    local_bounds = [(lower.replace(tzinfo=None), upper.replace(tzinfo=None), lower.tzinfo) for lower, upper in local_windows]
+    if repeated is not None:
+        after, before = repeated
+        repeat_start, repeat_end = after.replace(tzinfo=None), before.replace(tzinfo=None)
+        earliest_repeat = repeat_start.replace(tzinfo=before.tzinfo)
+        latest_repeat = repeat_end.replace(tzinfo=after.tzinfo)
+    for index, line in enumerate(lines):
+        ts = _auth_timestamp(line, end)
+        if ts is None:
+            uncertain = uncertain or _MSG_START_RE.match(line) is not None
+            continue
+        if ts.tzinfo is not None:
+            if repeated is not None and earliest_repeat <= ts < latest_repeat:
+                repeated_rows.append(index)
+                candidates.append((ts,))
+            elif start <= ts <= end:
+                selected[index] = ts
+        elif repeated is not None and repeat_start <= ts < repeat_end:
+            repeated_rows.append(index)
+            candidates.append((ts.replace(tzinfo=before.tzinfo), ts.replace(tzinfo=after.tzinfo)))
+        else:
+            for lower, upper, offset in local_bounds:
+                if lower <= ts <= upper:
+                    selected[index] = ts.replace(tzinfo=offset)
+                    break
+
+    for index, times in zip(repeated_rows, _auth_time_bounds(candidates), strict=True):
+        in_window = [start <= ts <= end for ts in times]
+        if all(in_window):
+            selected[index] = times[0]
+        elif any(in_window):
+            uncertain = True
+    return [(selected[index], line) for index, line in enumerate(lines) if index in selected], uncertain
+
+
+def _recent_auth_lines(lines: list[str], clock: list[str], clock_change: list[str]) -> tuple[list[str], bool] | None:
+    try:
+        start, end = map(datetime.fromisoformat, clock)
+    except ValueError:
+        return None
+    if start.tzinfo is None or end.tzinfo is None or start >= end:
+        return None
+    # Die Zeitmarke aus der Shell hat Sekundenauflösung.
+    end = end.replace(microsecond=999_999)
+    clock_uncertain = clock_change == ["!partial"]
+    # Ohne belastbare Zeitzoneninfo sind nur Zeitstempel mit Offset eindeutig.
+    local_windows = [] if clock_uncertain else [(start, end)]
+    repeated = None
+    try:
+        transition = datetime.fromtimestamp(int(clock_change[0]), UTC) if clock_change else None
+        before_tz = datetime.strptime(clock_change[1], "%z").tzinfo if len(clock_change) > 1 else start.tzinfo
+    except (OSError, OverflowError, ValueError):
+        transition = None
+    if transition is not None and transition <= end:
+        before, after = transition.astimezone(before_tz), transition.astimezone(end.tzinfo)
+        local_before, local_after = before.replace(tzinfo=None), after.replace(tzinfo=None)
+        if local_after < local_before:
+            repeated = (after, before)
+        if start < transition:
+            local_windows = [(start, before - datetime.resolution), (after, end)]
+    elif not clock_uncertain and start.utcoffset() > end.utcoffset():
+        # Ohne Umschaltzeitpunkt kommen bei einer Rückstellung beide Offsets infrage.
+        local_windows.append((start.astimezone(end.tzinfo), end.astimezone(start.tzinfo)))
+
+    files: list[list[str]] = [[]]
+    for line in lines:
+        if _AUTH_FILE_HEADER.fullmatch(line):
+            if files[-1]:
+                files.append([])
+        else:
+            files[-1].append(line)
+    recent = []
+    uncertain = clock_uncertain
+    for file_lines in files:
+        file_recent, file_uncertain = _recent_auth_file(file_lines, start, end, local_windows, repeated)
+        recent.extend(file_recent)
+        uncertain |= file_uncertain
+    if len(recent) > _SSH_LOG_LIMIT:
+        recent.sort(key=lambda entry: entry[0])
+        uncertain = True
+    return [line for _, line in recent[-_SSH_LOG_LIMIT:]], uncertain
 
 
 def _valid_ip(ip: str) -> bool:
@@ -914,7 +1116,23 @@ def parse_guard(output: str, dynamic_processes: list[str] | None = None, ranges:
     s = _sections(output)
     uid = (s.get("uid") or ["?"])[0].strip()
     dynamic_min = parse_port_range(s.get("range", []))
-    failures, logins = parse_ssh(s.get("ssh", []))
+    ssh_rows = s.get("ssh", [])
+    ssh_lines = [line for line in ssh_rows if line not in {"!partial", "!unavailable"}]
+    ssh_log_found = any(not _AUTH_FILE_HEADER.fullmatch(line) for line in ssh_lines)
+    ssh_window_uncertain = "!partial" in ssh_rows
+    ssh_window_error = None
+    if "!unavailable" in ssh_rows:
+        ssh_lines = []
+        ssh_window_error = "Die SSH-Protokolle konnten nicht gelesen werden."
+    elif "sshclock" in s:
+        recent = _recent_auth_lines(ssh_lines, s["sshclock"], s.get("sshclockchange", []))
+        if recent is None:
+            ssh_lines = []
+            ssh_window_error = "Das SSH-Zeitfenster konnte nicht bestimmt werden."
+        else:
+            ssh_lines, auth_uncertain = recent
+            ssh_window_uncertain |= auth_uncertain
+    failures, logins = parse_ssh(ssh_lines)
     state, jails = parse_jails(s.get("f2b", []))
     files = parse_files(s.get("files", []), binary=False)
     files.update(parse_files(s.get("bins", []), binary=True))
@@ -943,7 +1161,8 @@ def parse_guard(output: str, dynamic_processes: list[str] | None = None, ranges:
         sshd_error=(sshd_error or None) if not sshd else None,
         is_root=uid == "0", failures=failures, logins=logins, fail2ban=state if state in F2B_STATES else "none",
         jails=jails, ports=open_ports,
-        files=files, ssh_log_found=bool(s.get("ssh")), dynamic_min=dynamic_min,
+        files=files, ssh_log_found=ssh_log_found, dynamic_min=dynamic_min,
+        ssh_window_uncertain=ssh_window_uncertain, ssh_window_error=ssh_window_error,
         containers_unavailable=containers_unavailable,
         ports_unavailable=ports_unavailable,
     )

@@ -8,6 +8,11 @@ Jeder Weg sagt, wie du die Seite öffnest, einen anderen Port nimmst, den Einric
 Danach geht es in der Erst-Einrichtung mit dem
 [Einrichtungsassistenten](11-ERST-EINRICHTUNG.md#2-einrichtungsassistent-setup) weiter.
 
+Für Installationen aus dem Quellcode gilt auch in vorhandenen Python-Umgebungen:
+`pip install -c deploy/constraints.txt -e sdk/python -e backend`.
+Installationen ohne Constraints werden nicht unterstützt.
+Bei Sicherheitsprüfungen müssen die tatsächlich getesteten Bibliotheksversionen im Urteil stehen.
+
 Um Server über dein Tailnet zu verbinden, folge der [Tailscale-Anleitung](13-TAILSCALE.md).
 Sie führt durch die Installation auf Deck-Host und Server, die MagicDNS-Adresse und den SSH-Zugang.
 

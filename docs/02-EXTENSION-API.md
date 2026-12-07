@@ -658,7 +658,8 @@ ctx.capabilities.provide(ProxmoxHostProvider(ctx))
 | `ServiceCatalog` | docker (Docker-API) | den App-Launcher |
 | `BackupProvider` | backups (Proxmox-Jobs, restic …) | das Backup-Center |
 | `SearchProvider` | beliebig | die globale Suche |
-| `ConnectionReceiver` | backups (Art `proxmox`) | nichts – nur zwischen Erweiterungen: proxmox legt beim Verbinden mit Passwort gleich einen Zugang für backups an |
+| `ConnectionReceiver` | backups (Art `proxmox`) | Übergabe von Zugängen zwischen Erweiterungen |
+| `ConnectionReceiverWithSecretConfirmation` | backups (Art `proxmox`) | automatische Einrichtung von Proxmox-Backups mit Bestätigung für Änderungen an hinterlegten Geheimnissen |
 | `GuestOps` | proxmox | nichts – nur zwischen Erweiterungen: begrenzter Zugriff auf Gäste (Zustand, eigene `nodvard-upd-*`-Snapshots, Starten und geordnetes Herunterfahren); der Anbieter prüft Host, Snapshot-Name und Aktion selbst und protokolliert jede Änderung; die Freigabe des Nutzers holt der Aufrufer ein |
 
 **`GuestOps`: Freigabe für Gast-Eingriffe.** `ctx.capabilities.query(GuestOps)` liefert einen Wrapper.
@@ -669,9 +670,9 @@ Risikostufe `MEDIUM`, `HIGH` oder `CRITICAL`. `LOW` erlaubt keine Änderung, auc
 auch `CRITICAL` reicht dafür nicht. Bei Ablehnung wird der Anbieter nicht aufgerufen.
 
 **`ConnectionReceiver` – Zugang für eine andere Erweiterung.** Erweiterungen importieren einander nicht, und Geheimnisse
-gehen nie über den Ereignis-Bus. Legt eine Erweiterung beim Server einen Zugang für eine andere an (etwa „Proxmox VE“
-beim Verbinden mit Passwort den für „Proxmox-Backups“), fragt sie deren `ConnectionReceiver` über
-`ctx.capabilities.query()` ab – sichtbar nur für Erweiterungen, die sie in `requires` nennt. `requires` macht die andere
+gehen nie über den Ereignis-Bus. Legt eine Erweiterung beim Server einen Zugang für eine andere an, fragt sie deren
+`ConnectionReceiver` über `ctx.capabilities.query()` ab – sichtbar nur für Erweiterungen, die sie in `requires` nennt.
+`requires` macht die andere
 nicht zur Pflicht: Ist sie aus, ist die Liste leer, und der Teil fällt weg. Ablauf: `connection_conflict(name=,
 base_url=)` vor dem Anlegen (ein deutscher Satz oder `None`), dann `receive_connection(name=, base_url=, token_id=,
 token_secret=SecretStr, tls_insecure_skip_verify=, pinned_sha256=None)` – der Empfänger trägt die Verbindung ein wie sein
@@ -679,8 +680,16 @@ Einstellungsformular und legt das Geheimnis in seinen eigenen Tresor-Eintrag. `p
 Fingerabdruck des Zertifikats, den die Person beim Anbieter ausdrücklich bestätigt hat – der Empfänger merkt ihn sich
 (die Verbindung spricht dann nur mit genau diesem Zertifikat, „nicht prüfen“ gilt nicht) und ersetzt dabei einen alten;
 ohne ihn bleibt ein gemerkter stehen. Rückgabe `{name, replaced_token_id}`, wahlweise dazu `tls_insecure_skip_verify`, `tls_fingerprint_sha256` und `enabled` (was danach gilt: eine vorhandene Verbindung wird nie still abgeschwächt, eine ausgeschaltete bleibt aus). Angenommen wird nur, was auch von Hand eingetragen werden könnte; ein fremdes Geheimnis unter dem Namen bleibt unverändert (`SecretNotOwned`, nichts geändert).
-`received_token_ids()` nennt die Token-IDs aller seiner Verbindungen (nie ein Geheimnis). Der Empfänger prüft nicht, wer
-ihn aufruft; der Anbieter sichert seinen Weg selbst ab (Admin-Route, Protokoll). Gewählt statt eines Ereignisses (das
+`received_token_ids()` nennt die Token-IDs aller seiner Verbindungen (nie ein Geheimnis).
+
+Für die automatische Einrichtung von „Proxmox-Backups“ fragt „Proxmox VE“ das zusätzliche Protokoll
+`ConnectionReceiverWithSecretConfirmation` ab. Dessen `stored_secret_at_stake(name=, base_url=)` meldet vorab, ob
+ein hinterlegtes Geheimnis betroffen wäre. `receive_connection` ersetzt oder löscht es nur mit
+`secret_change_confirmed=True`. Der Anbieter prüft dafür das
+Passwort der angemeldeten Person über `Depends(ctx.api.secret_change_confirmation)`: Die Funktion
+`await confirm(password, code, detail)` prüft Passwort und gegebenenfalls Zwei-Faktor-Code wie der Tresor (gedrosselt,
+Fehlversuche im Protokoll) und liefert `None` oder die fertige Antwort (ohne Passwort `403 confirm_required`). Der
+Empfänger prüft nicht, wer ihn aufruft; der Anbieter sichert seinen Weg selbst ab (Admin-Route, Protokoll). Gewählt statt eines Ereignisses (das
 Geheimnis käme sonst auf den Bus) und statt eines Kern-Dienstes (der Kern kennt keine Erweiterung).
 
 ### Beispiel: `FileSource` — die Schnittstelle hinter dem Dateimanager

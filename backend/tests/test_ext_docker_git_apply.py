@@ -1055,6 +1055,7 @@ def test_reading_as_the_owner_names_the_real_reason():
         asyncio.run(ga.read_target(FakeSftp({f"{FOLDER}/a": b"zehn bytes"}), Short(), f"{FOLDER}/a", 100))
 
 
+@pytest.mark.needs_root
 @pytest.mark.skipif(sys.platform == "win32" or shutil.which("setpriv") is None or not hasattr(os, "geteuid") or os.geteuid() != 0,
                     reason="braucht eine POSIX-Shell, setpriv und root")
 def test_the_fixed_scripts_refuse_unreadable_files_and_folders_as_targets():

@@ -79,23 +79,302 @@ def _tree(tmp_path: Path) -> Path:
 
 
 def _scan_both(tmp_path: Path, paths: list[str], *, exclude: list[str], tools: dict[str, str] | None = None,
-               limit_s: int = 600, wait_s: int = 30, prepare=None) -> list[tuple[int, str]]:
+               limit_s: int = 600, wait_s: int = 30, prepare=None, use_clamd: bool = False,
+               memory: str | None = None, clamd_conf: str = "MaxFileSize 50M\nMaxScanSize 200M\n") -> list[tuple[int, str]]:
     av = _av()
     outs = []
     for name in ("alt", "neu"):
         base = tmp_path / name
         bin_dir = stubs(base, {"clamscan": CLAMSCAN, **(tools or {})})
         path = f"{bin_dir}:/usr/bin:/bin"
+        conf = base / "clamd.conf"
+        conf.write_text(clamd_conf)
         if prepare is not None:
             prepare(base)
         if name == "alt":
-            command = av.guard_command(av.build_scan_command(paths, max_filesize_mb=50, exclude=exclude, mark=MARK),
+            command = av.guard_command(av.build_scan_command(paths, max_filesize_mb=50, exclude=exclude, mark=MARK,
+                                                            use_clamd=use_clamd),
                                        mark=MARK, limit_s=limit_s, wait_s=wait_s, root_dir=str(base / "lock"))
+            if memory is not None:
+                mem = base / "meminfo"
+                mem.write_text(memory)
+                command = command.replace("/proc/meminfo", str(mem))
+            command = command.replace("/etc/clamav/clamd.conf", str(conf))
             outs.append(run_sh([SH, "-c", command], path))
         else:
-            args = av.scan_helper_args(paths, max_filesize_mb=50, exclude=exclude, mark=MARK, limit_s=limit_s, wait_s=wait_s)
-            outs.append(run_sh([SH, str(helper_copy(base, path=path, sdmark=base / "sd")), *args], "/nicht-da"))
+            args = av.scan_helper_args(paths, max_filesize_mb=50, exclude=exclude, mark=MARK, limit_s=limit_s, wait_s=wait_s,
+                                       use_clamd=use_clamd)
+            helper = helper_copy(base, path=path, sdmark=base / "sd")
+            helper.write_text(helper.read_text().replace("/etc/clamav/clamd.conf", str(conf)))
+            if memory is not None:
+                mem = base / "meminfo"
+                mem.write_text(memory)
+                helper.write_text(helper.read_text().replace("/proc/meminfo", str(mem)))
+            outs.append(run_sh([SH, str(helper), *args], "/nicht-da"))
     return outs
+
+
+CLAMD = '''[ "$1" != --ping ] || exit 0
+for a in "$@"; do
+    case $a in --file-list=*)
+        while IFS= read -r f; do
+            case $f in *evil*) printf '%s: Test.Signature FOUND\n' "$f"; found=1;; esac
+        done < "${a#--file-list=}"
+    ;; esac
+done
+exit "${found:-0}"
+'''
+ENOUGH_MEMORY = "MemTotal: 8388608 kB\nMemAvailable: 4194304 kB\n"
+LOW_MEMORY = "MemTotal: 524288 kB\nMemAvailable: 131072 kB\n"
+
+
+@needs_sh
+def test_quick_scan_starts_with_standalone_when_memory_is_available(tmp_path):
+    root = tmp_path / "ordinary"
+    root.touch()
+    daemon = '[ "$1" != --ping ] || exit 0; echo "Daemon wurde gestartet"; exit 0'
+    old, new = _scan_both(tmp_path, [str(root)], exclude=[], tools={"clamdscan": daemon},
+                          use_clamd=True, memory=ENOUGH_MEMORY)
+    assert old == new
+    assert "Daemon wurde gestartet" not in new[1]
+    assert new[1].endswith(f"Scanned files: 2\n{MARK}0\n")
+
+
+@needs_sh
+@pytest.mark.parametrize("memory", [ENOUGH_MEMORY, LOW_MEMORY], ids=["mit-speicher", "ohne-speicher"])
+def test_quick_scan_checks_reachable_roots_when_one_is_missing(tmp_path, memory):
+    root = tmp_path / "link"
+    root.symlink_to(tmp_path / "missing", target_is_directory=True)
+    infected = tmp_path / "evil.sh"
+    infected.touch()
+    paths = [str(root), str(infected)]
+    standalone = """for f in "$@"; do case $f in */link) exit 2;; */evil.sh) target=$f;; esac; done
+test -r "$target" || exit 2
+printf '%s: Test.Signature FOUND\n' "$target"
+echo 'Infected files: 1'
+exit 1
+"""
+    old, new = _scan_both(tmp_path, paths, exclude=[], tools={"clamdscan": CLAMD, "clamscan": standalone},
+                          use_clamd=True, memory=memory)
+    assert old == new
+    result = _av().parse_scan_output(new[1], MARK, paths)
+    assert result.findings == [(str(infected), "Test.Signature")]
+    assert result.status == "infected" and "Scanpfad" in result.error
+
+
+@needs_sh
+def test_quick_scan_uses_clamd_with_exclusions_and_more_than_2000_files(tmp_path):
+    tree = tmp_path / "baum"
+    tree.mkdir()
+    for i in range(2001):
+        (tree / f"file-{i}").write_text("x")
+    (tree / "evil.sh").write_text("x")
+    excluded = tree / "aus+nahme"
+    excluded.mkdir()
+    (excluded / "evil.sh").write_text("x")
+    daemon = CLAMD.replace('case $f in *evil*)', 'echo visited; case $f in *evil*)')
+    old, new = _scan_both(tmp_path, [str(tree)], exclude=[str(excluded)], tools={"clamdscan": daemon},
+                          use_clamd=True, memory=LOW_MEMORY)
+    assert old == new
+    assert new[1].splitlines().count("visited") == 2002
+    result = _av().parse_scan_output(new[1], MARK, [str(tree)])
+    assert result.status == "infected" and result.findings == [(str(tree / "evil.sh"), "Test.Signature")]
+    assert result.files_scanned is None and result.unreliable and result.skipped == 0
+    assert "opt:" not in new[1]
+
+
+@needs_sh
+@pytest.mark.parametrize("memory", [ENOUGH_MEMORY, LOW_MEMORY], ids=["mit-speicher", "ohne-speicher"])
+def test_quick_scan_root_stays_on_its_filesystem(tmp_path, memory):
+    log = tmp_path / "find-args"
+    tools = {"clamdscan": CLAMD, "find":
+             f'found=0; for a in "$@"; do [ "$a" != -xdev ] || found=1; done; echo "$found" >> "{log}"; exit 1'}
+    old, new = _scan_both(tmp_path, ["/"], exclude=[], tools=tools, use_clamd=True, memory=memory)
+    assert old == new
+    if memory == ENOUGH_MEMORY:
+        assert "opt:--cross-fs=no" in new[1] and not log.exists()
+    else:
+        assert log.read_text().splitlines() == ["1", "1"]
+
+
+@needs_sh
+def test_quick_scan_keeps_the_file_size_limit(tmp_path):
+    tree = tmp_path / "baum"
+    tree.mkdir()
+    for name, size in [("small", 1), ("limit", 50 * 1024 * 1024), ("large", 50 * 1024 * 1024 + 1)]:
+        with (tree / name).open("wb") as file:
+            file.truncate(size)
+    daemon = CLAMD.replace('case $f in *evil*)', 'printf "file:%s\\n" "$f"; case $f in *evil*)')
+    old, new = _scan_both(tmp_path, [str(tree)], exclude=[], tools={"clamdscan": daemon},
+                          use_clamd=True, memory=LOW_MEMORY)
+    assert old == new and "opt:" not in new[1]
+    assert {line for line in new[1].splitlines() if line.startswith("file:")} == {
+        f"file:{tree / 'small'}", f"file:{tree / 'limit'}",
+    }
+
+
+@needs_sh
+def test_quick_scan_reports_unchecked_names_that_cannot_go_in_a_file_list(tmp_path):
+    tree = tmp_path / "baum"
+    tree.mkdir()
+    (tree / "line\nbreak").write_text("x")
+    old, new = _scan_both(tmp_path, [str(tree)], exclude=[], tools={"clamdscan": CLAMD},
+                          use_clamd=True, memory=LOW_MEMORY)
+    assert old == new and "opt:" not in new[1]
+    result = _av().parse_scan_output(new[1], MARK, [str(tree)])
+    assert result.status == "error" and "unvollständig" in result.error
+
+
+@needs_sh
+def test_quick_scan_checks_regular_files_despite_nested_symlinks(tmp_path):
+    tree = tmp_path / "baum"
+    tree.mkdir()
+    infected = tree / "evil.sh"
+    infected.write_text("x")
+    (tree / "link").symlink_to(infected)
+    old, new = _scan_both(tmp_path, [str(tree)], exclude=[], tools={"clamdscan": CLAMD},
+                          use_clamd=True, memory=LOW_MEMORY)
+    assert old == new
+    result = _av().parse_scan_output(new[1], MARK, [str(tree)])
+    assert result.findings == [(str(infected), "Test.Signature")] and result.files_scanned is None
+
+
+@needs_sh
+def test_quick_scan_keeps_clamd_findings_after_server_timeout(tmp_path):
+    infected = tmp_path / "evil.sh"
+    infected.write_text("x")
+    daemon = CLAMD.replace('exit "${found:-0}"', "sleep 60")
+    for _, output in _scan_both(tmp_path, [str(infected)], exclude=[], tools={"clamdscan": daemon},
+                               use_clamd=True, memory=LOW_MEMORY, limit_s=25):
+        assert output.endswith(f"@@scan-timeout-{HEX}\n")
+        result = _av().parse_scan_output(output, MARK, [str(infected)])
+        assert result.findings == [(str(infected), "Test.Signature")]
+        assert result.status == "infected" and result.aborted and result.paths_unsure
+
+
+@needs_sh
+@pytest.mark.parametrize("memory", [ENOUGH_MEMORY, LOW_MEMORY], ids=["mit-speicher", "ohne-speicher"])
+def test_quick_scan_does_not_count_files_above_the_daemon_limit(tmp_path, memory):
+    tree = tmp_path / "baum"
+    tree.mkdir()
+    (tree / "ordinary").write_text("x")
+    with (tree / "evil-large").open("wb") as file:
+        file.truncate(26 * 1024 * 1024)
+    daemon = CLAMD.replace('case $f in *evil*)', 'test "$(wc -c < "$f")" -le 26214400 || continue; case $f in *evil*)')
+    standalone = """for a in "$@"; do last=$a; done
+test -r "$last/evil-large" || exit 2
+printf '%s/evil-large: Test.Signature FOUND\n' "$last"
+echo 'Scanned files: 2'
+exit 1
+"""
+    old, new = _scan_both(tmp_path, [str(tree)], exclude=[], tools={"clamdscan": daemon, "clamscan": standalone},
+                          use_clamd=True, memory=memory, clamd_conf="MaxFileSize 25M\nMaxScanSize 200M\n")
+    assert old == new
+    result = _av().parse_scan_output(new[1], MARK, [str(tree)])
+    if memory == ENOUGH_MEMORY:
+        assert result.status == "infected" and result.findings == [(str(tree / "evil-large"), "Test.Signature")]
+    else:
+        assert result.status == "error" and "unvollständig" in result.error and result.files_scanned is None
+
+
+@needs_sh
+@pytest.mark.parametrize("memory", [ENOUGH_MEMORY, LOW_MEMORY], ids=["mit-speicher", "ohne-speicher"])
+def test_quick_scan_does_not_trust_a_daemon_with_an_old_size_limit(tmp_path, memory):
+    tree = tmp_path / "baum"
+    tree.mkdir()
+    infected = tree / "evil-large"
+    with infected.open("wb") as file:
+        file.truncate(26 * 1024 * 1024)
+    daemon = CLAMD.replace('case $f in *evil*)', 'test "$(wc -c < "$f")" -le 26214400 || continue; case $f in *evil*)')
+    standalone = f"printf '%s: Test.Signature FOUND\\n' '{infected}'\necho 'Infected files: 1'\nexit 1"
+    old, new = _scan_both(tmp_path, [str(tree)], exclude=[], tools={"clamdscan": daemon, "clamscan": standalone},
+                          use_clamd=True, memory=memory)
+    assert old == new
+    result = _av().parse_scan_output(new[1], MARK, [str(tree)])
+    if memory == ENOUGH_MEMORY:
+        assert result.status == "infected" and result.findings == [(str(infected), "Test.Signature")]
+    else:
+        assert result.status == "error" and "unvollständig" in result.error and result.files_scanned is None
+
+
+@needs_sh
+def test_quick_scan_keeps_daemon_findings_after_a_daemon_error(tmp_path):
+    tree = tmp_path / "baum"
+    tree.mkdir()
+    first = tree / "first"
+    first.touch()
+    daemon = (
+        '[ "$1" != --ping ] || exit 0\n'
+        f"printf '%s: Test.Signature FOUND\\n' '{first}'\necho 'ERROR: connection lost'\nexit 1"
+    )
+    old, new = _scan_both(tmp_path, [str(tree)], exclude=[], tools={"clamdscan": daemon},
+                          use_clamd=True, memory=LOW_MEMORY)
+    assert old == new
+    result = _av().parse_scan_output(new[1], MARK, [str(tree)])
+    assert result.status == "infected" and result.section_incomplete and result.unreliable
+    assert result.findings == [(str(first), "Test.Signature")]
+
+
+@needs_sh
+def test_quick_scan_keeps_daemon_findings_after_a_file_listing_error(tmp_path):
+    infected = tmp_path / "evil.sh"
+    infected.touch()
+    find = f"printf '%s\\n' '{infected}'\nexit 1"
+    old, new = _scan_both(tmp_path, [str(infected)], exclude=[], tools={"clamdscan": CLAMD, "find": find},
+                          use_clamd=True, memory=LOW_MEMORY)
+    assert old == new
+    result = _av().parse_scan_output(new[1], MARK, [str(infected)])
+    assert result.status == "infected" and result.infected == 1 and result.section_incomplete
+    assert result.findings == [(str(infected), "Test.Signature")] and result.unreliable
+
+
+@needs_sh
+def test_quick_scan_reports_a_broken_symlink_as_scan_root(tmp_path):
+    root = tmp_path / "link"
+    root.symlink_to(tmp_path / "missing", target_is_directory=True)
+    old, new = _scan_both(tmp_path, [str(root)], exclude=[], tools={"clamdscan": CLAMD},
+                          use_clamd=True, memory=LOW_MEMORY)
+    assert old == new
+    result = _av().parse_scan_output(new[1], MARK, [str(root)])
+    assert result.status == "error" and "Scanpfad" in result.error
+
+
+@needs_sh
+@pytest.mark.parametrize("with_files", [False, True], ids=["leer", "mit-datei"])
+def test_quick_scan_does_not_infer_coverage_from_daemon_success(tmp_path, with_files):
+    tree = tmp_path / "baum"
+    tree.mkdir()
+    target = tree / "ordinary"
+    if with_files:
+        target.touch()
+    daemon = CLAMD.replace('case $f in *evil*)', 'printf "file:%s\\n" "$f"; case $f in *evil*)')
+    old, new = _scan_both(tmp_path, [str(tree)], exclude=[], tools={"clamdscan": daemon},
+                          use_clamd=True, memory=LOW_MEMORY)
+    assert old == new
+    av = _av()
+    result = av.parse_scan_output(new[1], MARK, [str(tree)])
+    if with_files:
+        assert f"file:{target}\n" in new[1]
+        assert result.status == "error" and result.section_incomplete and result.files_scanned is None
+        assert result.error == av.SCAN_CLAMD_INCOMPLETE_MESSAGE
+    else:
+        assert "file:" not in new[1]
+        assert result.status == "clean" and result.files_scanned == 0
+
+
+@needs_sh
+@pytest.mark.parametrize("memory", [
+    LOW_MEMORY, "MemTotal: 8388608 kB\nMemAvailable: 131072 kB\n", "MemTotal: 8388608 kB\nMemAvailable: 0 kB\n",
+])
+def test_quick_scan_refuses_to_load_a_database_without_memory(tmp_path, memory):
+    root = tmp_path / "ordinary"
+    root.touch()
+    old, new = _scan_both(tmp_path, [str(root)], exclude=[], tools={"clamdscan": "exit 1"},
+                          use_clamd=True, memory=memory)
+    assert old == new and f"@@scan-memory-{HEX}\n" in new[1]
+    assert "opt:" not in new[1] and MARK not in new[1]
+    result = _av().parse_scan_output(new[1], MARK, [str(root)])
+    assert result.status == "error" and "Arbeitsspeicher" in result.error
 
 
 EXCLUDES = ["/srv/a+b", "/data/x[1]/", "relativ", "/home/../etc", "/" + "y" * 600, "/tmp/**", "/a//b/./c"]
@@ -326,6 +605,7 @@ def test_the_script_uses_the_places_and_limits_of_the_module():
     av = _av()
     manifest = tomllib.loads((EXT_DIR / "extension.toml").read_text(encoding="utf-8"))["extension"]
     assert av.HELPER_SCAN_VERSION <= manifest["root_helper"]["version"]
+    assert av.HELPER_QUICK_SCAN_VERSION <= manifest["root_helper"]["version"]
     text = SCRIPT.read_text(encoding="ascii")
     assert f"LOCKDIR={av.LOCK_DIR_ROOT}\n" in text and f"N={av.LOCK_FILE}\n" in text
     assert f'T="timeout -k {av.KILL_AFTER_S} $limit"' in text and f"limit=$((limit_s - {av.TIMEOUT_MARGIN_S}))" in text

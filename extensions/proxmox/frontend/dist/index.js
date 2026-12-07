@@ -936,22 +936,37 @@ function PasswordInClearWarning({
 
 // src/ProxmoxConnect.tsx
 import { jsx as jsx8, jsxs as jsxs8 } from "react/jsx-runtime";
+var CANCELLED = {
+  detail: "Abgebrochen. Die hinterlegten Zugangsdaten wurden nicht ersetzt.",
+  code: "cancelled"
+};
 var TFA_LABELS = {
   totp: "Code aus der App",
   recovery: "Wiederherstellungsschl\xFCssel",
   yubico: "YubiKey (Einmal-Code)"
 };
 var CERTIFICATE_CODES = /* @__PURE__ */ new Set(["certificate_unconfirmed", "certificate_changed", "certificate_changed_after_login"]);
-var LOGIN_AGAIN_CODES = /* @__PURE__ */ new Set(["tfa_wrong", "tfa_expired", "secret_foreign"]);
-async function post(path, body) {
-  const res = await authedFetch(`/ext/proxmox${path}`, { method: "POST", body: JSON.stringify(body) });
+var LOGIN_AGAIN_CODES = /* @__PURE__ */ new Set(["tfa_wrong", "tfa_expired", "secret_foreign", "confirm_required"]);
+async function post(path, body, confirmEarly = false) {
+  const url = `/ext/proxmox${path}`;
+  const res = await authedFetch(url, { method: "POST", body: JSON.stringify(body) });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    const confirmation = data.confirmation;
     const failure = {
       detail: errorFromBody(data, res.status),
       code: typeof data.code === "string" ? data.code : "unknown",
-      certificate: data.certificate ?? void 0
+      status: res.status,
+      certificate: data.certificate ?? void 0,
+      twoFactor: data.two_factor === true,
+      confirmationFlow: typeof confirmation?.flow === "string" ? confirmation.flow : void 0
     };
+    const ask = confirmEarly ? deck().confirmIdentity : void 0;
+    if (res.status === 403 && failure.code === "confirm_required" && !failure.confirmationFlow && ask) {
+      const answer = await ask(failure.detail, failure.twoFactor === true);
+      if (!answer) throw CANCELLED;
+      return post(path, { ...body, ...answer });
+    }
     throw failure;
   }
   return data;
@@ -1042,6 +1057,9 @@ function ProxmoxConnect({
   const [busy, setBusy] = useState7(false);
   const [error, setError] = useState7(null);
   const [result, setResult] = useState7(null);
+  const [pendingConfirmation, setPendingConfirmation] = useState7(null);
+  const [confirmFirst, setConfirmFirst] = useState7(null);
+  const confirmScope = JSON.stringify([baseUrl, cert?.sha256, name.trim(), backupsAvailable && withBackups]);
   function showFailure(failure) {
     setError(failure.detail);
     if (failure.certificate && CERTIFICATE_CODES.has(failure.code)) {
@@ -1057,9 +1075,38 @@ function ProxmoxConnect({
       setStep("tfa");
       return;
     }
+    setPendingConfirmation(null);
     setResult(out);
     setStep("done");
     onConnected(out.connection.name);
+  }
+  async function submitConfirmation(pending) {
+    setBusy(true);
+    setError(null);
+    try {
+      const answer = await deck().confirmIdentity?.(pending.message, pending.twoFactor);
+      if (!answer) throw CANCELLED;
+      finish(await post("/connect/confirm", { flow: pending.flow, ...answer }));
+    } catch (err) {
+      const failure = asFailure(err);
+      const retryable = failure.status === 400 || failure.status === 429 || ["confirm_required", "totp_missing", "busy"].includes(failure.code);
+      if (!retryable) {
+        setPendingConfirmation(null);
+        setStep("login");
+      }
+      showFailure(failure);
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function confirmAfterLogin(failure) {
+    if (failure.code !== "confirm_required" || !failure.confirmationFlow || !deck().confirmIdentity) return false;
+    const pending = { flow: failure.confirmationFlow, message: failure.detail, twoFactor: failure.twoFactor === true };
+    setPendingConfirmation(pending);
+    setTfa(null);
+    setStep("confirm");
+    await submitConfirmation(pending);
+    return true;
   }
   async function checkCertificate(e) {
     e.preventDefault();
@@ -1083,12 +1130,19 @@ function ProxmoxConnect({
   }
   async function connect(e) {
     e.preventDefault();
-    if (!cert || !cert.trusted && !confirmed) return;
+    if (busy || !cert || !cert.trusted && !confirmed) return;
     const typed = password;
     setPassword("");
     setBusy(true);
     setError(null);
     try {
+      let confirmation;
+      const ask = deck().confirmIdentity;
+      if (confirmFirst?.scope === confirmScope && ask) {
+        const answer = await ask(confirmFirst.message, confirmFirst.twoFactor);
+        if (!answer) throw CANCELLED;
+        confirmation = answer;
+      }
       finish(await post("/connect", {
         base_url: baseUrl,
         username: username.trim(),
@@ -1096,17 +1150,20 @@ function ProxmoxConnect({
         name: name.trim() || null,
         fingerprint: cert.trusted ? null : cert.sha256,
         access,
-        backups: backupsAvailable && withBackups
-      }));
+        backups: backupsAvailable && withBackups,
+        ...confirmation
+      }, true));
+      setConfirmFirst(null);
     } catch (err) {
-      showFailure(asFailure(err));
+      const failure = asFailure(err);
+      if (!await confirmAfterLogin(failure)) showFailure(failure);
     } finally {
       setBusy(false);
     }
   }
   async function sendCode(e) {
     e.preventDefault();
-    if (!tfa) return;
+    if (busy || !tfa) return;
     const typed = code;
     setCode("");
     setBusy(true);
@@ -1115,7 +1172,11 @@ function ProxmoxConnect({
       finish(await post("/connect/tfa", { flow: tfa.flow, code: typed, kind: tfaKind }));
     } catch (err) {
       const failure = asFailure(err);
+      if (await confirmAfterLogin(failure)) return;
       showFailure(failure);
+      if (failure.code === "confirm_required" && !failure.confirmationFlow) {
+        setConfirmFirst({ scope: confirmScope, message: failure.detail, twoFactor: failure.twoFactor === true });
+      }
       if (LOGIN_AGAIN_CODES.has(failure.code)) {
         setTfa(null);
         setStep("login");
@@ -1154,7 +1215,7 @@ function ProxmoxConnect({
         "Server: ",
         /* @__PURE__ */ jsx8("span", { className: "font-mono", children: baseUrl }),
         " ",
-        /* @__PURE__ */ jsx8("button", { type: "button", className: "underline hover:text-white", onClick: () => {
+        /* @__PURE__ */ jsx8("button", { type: "button", disabled: busy, className: "underline hover:text-white", onClick: () => {
           setStep("address");
           setError(null);
         }, children: "\xE4ndern" })
@@ -1190,6 +1251,7 @@ function ProxmoxConnect({
           "input",
           {
             ...p,
+            disabled: busy,
             className: inputClass,
             value: name,
             onChange: (e) => setName(e.target.value),
@@ -1222,6 +1284,7 @@ function ProxmoxConnect({
             type: "checkbox",
             className: "mt-0.5 h-4 w-4 flex-none accent-[var(--color-accent)]",
             checked: withBackups,
+            disabled: busy,
             onChange: (e) => setWithBackups(e.target.checked)
           }
         ),
@@ -1251,6 +1314,10 @@ function ProxmoxConnect({
         }
       ) }) }),
       /* @__PURE__ */ jsx8(Button, { type: "submit", variant: "primary", disabled: busy || !code.trim(), children: busy ? "Pr\xFCfe \u2026" : "Best\xE4tigen" })
+    ] }),
+    step === "confirm" && pendingConfirmation && /* @__PURE__ */ jsxs8("div", { className: "space-y-3", children: [
+      /* @__PURE__ */ jsx8("p", { className: "text-sm", children: pendingConfirmation.message }),
+      /* @__PURE__ */ jsx8(Button, { variant: "primary", disabled: busy, onClick: () => void submitConfirmation(pendingConfirmation), children: busy ? "Pr\xFCfe \u2026" : "Identit\xE4t best\xE4tigen" })
     ] }),
     step === "done" && result && /* @__PURE__ */ jsxs8("div", { className: "space-y-2 text-sm", "data-testid": "proxmox-connect-done", children: [
       /* @__PURE__ */ jsxs8("p", { role: "status", className: "text-emerald-300", children: [

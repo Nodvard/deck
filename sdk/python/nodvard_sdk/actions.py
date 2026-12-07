@@ -60,6 +60,9 @@ class ActionSpec(BaseModel):
     fingerprint_exclude_fields: list[str] = Field(default_factory=list)
     """Payload-Felder, die bei der Wiederholungssperre nicht zählen, etwa einmalige Bestätigungstoken."""
 
+    caller_permissions: list[str] | None = None
+    """Rechte der Aufrufenden bei `ctx.actions.propose`, mit `None` wie in `permissions`."""
+
 
 # Die Extension prüft, ob die Freigabe noch zum Vorschlag passt (bei Skripten: Inhalt, Parameter, Ziel, Zeitplan,
 # Zielserver und Konto unverändert). Das Gate prüft danach selbst, ob `granted_by_user_id` noch aktiv ist und

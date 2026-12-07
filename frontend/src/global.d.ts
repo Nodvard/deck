@@ -18,6 +18,7 @@ declare global {
      * `httpStatus`/`message` (Status und Grund des Servers, z. B. 507 "Speicherplatz voll") gibt es nur, wenn er
      * wirklich geantwortet hat; ältere Kerne kennen sie nicht. */
     | { status: "unavailable"; httpStatus?: number; message?: string };
+  type NodvardDeckPromptOptions = { preserveWhitespace?: boolean };
   /** Das globale Objekt der Kern-Shell (main.tsx) am Fenster; Erweiterungscode holt es über `deck()` bzw. `findDeck()`
    * (lib/deckGlobal.ts). */
   interface NodvardDeckShell {
@@ -34,7 +35,7 @@ declare global {
      * (wirft nie). Optional: ältere Kerne kennen es nicht. */
     refreshAccessTokenResult?: () => Promise<NodvardDeckTokenRefreshResult>;
     confirmDialog: (message: string, options?: { title?: string; danger?: boolean; confirmLabel?: string; cancelLabel?: string }) => Promise<boolean>;
-    promptDialog: (message: string, defaultValue?: string) => Promise<string | null>;
+    promptDialog: (message: string, defaultValue?: string, options?: NodvardDeckPromptOptions) => Promise<string | null>;
     /** Fragt das eigene Passwort und, mit `twoFactor`, den Code aus der App ab (`null` bei Abbruch), etwa wenn der Kern
      * mit 403 `confirm_required` antwortet. Optional: ältere Kerne kennen es nicht. */
     confirmIdentity?: (message: string, twoFactor?: boolean) => Promise<{ current_password: string; totp_code?: string } | null>;

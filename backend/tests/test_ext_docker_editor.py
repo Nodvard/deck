@@ -969,13 +969,17 @@ async def test_real_sftp_a_broken_in_place_write_restores_the_file(tmp_path, rea
 
 
 @pytest.mark.asyncio
+@pytest.mark.needs_root
 @pytest.mark.skipif(sys.platform == "win32" or os.geteuid() != 0, reason="Besitzer übertragen geht nur als root")
 async def test_real_sftp_keeps_the_owner(tmp_path, real_sftp):
     env = _real(tmp_path, real_sftp)
     await env.store.add("h1", _stack())
     os.chown(real_sftp.file, 1234, 1234)
+    original_inode = real_sftp.file.stat().st_ino
     assert (await env.save.execute(_request(env))).success is True
     stat = real_sftp.file.stat()
+    assert real_sftp.file.read_bytes() == NEW
+    assert stat.st_ino != original_inode
     assert (stat.st_uid, stat.st_gid) == (1234, 1234)
 
 

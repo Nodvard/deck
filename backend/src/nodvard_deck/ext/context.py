@@ -155,6 +155,43 @@ class ApiHandle:
 
         return _current_actor
 
+    @property
+    def secret_change_confirmation(self) -> Any:
+        """Passwort und gegebenenfalls Code wie beim Tresor prüfen, bevor die Erweiterung hinterlegte Zugangsdaten
+        ersetzt oder löscht; die Funktion liefert `None` (bestätigt) oder die fertige Antwort."""
+        from fastapi import Depends, HTTPException
+        from fastapi.responses import JSONResponse
+
+        from ..api.deps import get_current_user
+        from ..api.errors import CodedHTTPException
+        from ..api.v1.auth import confirm_stored_secret_change
+        from ..config import get_settings
+        from ..db.session import get_session, release_connection
+
+        # Dieselbe Session wie in `get_current_user` (gleiche Dependency samt `scope`).
+        async def _confirmation(
+            request: Request,
+            session: Any = Depends(get_session, scope="function"),  # noqa: B008
+            settings: Any = Depends(get_settings),  # noqa: B008
+            user: Any = Depends(get_current_user),  # noqa: B008
+        ) -> Any:
+            async def confirm(password: str, code: str, detail: str) -> Any:
+                try:
+                    return await confirm_stored_secret_change(
+                        request, session, settings, user, password or "", code or "", "tresor_ersetzen", detail,
+                    )
+                except CodedHTTPException as exc:
+                    return exc.response()
+                except HTTPException as exc:
+                    return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
+                finally:
+                    # Danach spricht die Erweiterung meist mit einem Fremddienst.
+                    await release_connection(session)
+
+            return confirm
+
+        return _confirmation
+
     def require_permission(self, permission: str) -> Any:
         """FastAPI-Dependency für eine Berechtigung des angemeldeten Nutzers."""
         from ..api.deps import require_permission
@@ -1049,6 +1086,12 @@ async def _is_login_secret(session: Any, secret: Secret) -> bool:
     return owner_of.first() is not None
 
 
+class CallerPermissionDenied(PermissionDenied):
+    def __init__(self, ext_id: str, permission: str) -> None:
+        super().__init__(ext_id, permission)
+        self.args = (f"Dir fehlt die Berechtigung: {permission}",)
+
+
 class ProposerDenied(PermissionDenied):
     """`PermissionDenied` für `ctx.actions.propose` mit einem Vorschlagenden, den der Kern nicht zulässt."""
 
@@ -1573,6 +1616,27 @@ class ActionsHandle:
 
         return gate_service.current_execution_id()
 
+    async def check_permissions(self, permissions: Sequence[str]) -> None:
+        """Prüft die Rechte der Erweiterung und der Menschen im laufenden Aufruf."""
+        await self._check_permissions(permissions, permissions)
+
+    async def _check_permissions(self, extension_permissions: Sequence[str], caller_permissions: Sequence[str]) -> None:
+        from ..services.auth import user_has_permission
+
+        for permission in extension_permissions:
+            self._perm.require(permission)
+        if self.execution_id() is not None:
+            return
+        user_ids = known_actors.user_ids()
+        if not caller_permissions or not user_ids:
+            return
+        async with session_scope() as session:
+            for user_id in user_ids:
+                user = await session.get(User, user_id)
+                for permission in caller_permissions:
+                    if user is None or not user.is_active or not user_has_permission(user, permission):
+                        raise CallerPermissionDenied(self._ext_id, permission)
+
     async def propose(self, request: ActionRequest, *, wait_s: float | None = None) -> GateDecision:
         """`wait_s` begrenzt bei Vollautonomie das Warten auf das Ergebnis; `None` wartet bis zum Ende."""
         from ..core import gate as gate_service
@@ -1580,11 +1644,11 @@ class ActionsHandle:
         self._check_proposer(request.proposed_by)
         entry = self._runtime.actions.get(request.action_type)
         spec = entry[1] if entry is not None else None
-        if spec is not None:
-            for perm in spec.permissions:
-                self._perm.require(perm)
-        else:
-            self._perm.require("hosts.execute")
+        extension_permissions = spec.permissions if spec is not None else ["hosts.execute"]
+        caller_permissions = spec.caller_permissions if spec is not None else None
+        await self._check_permissions(
+            extension_permissions, extension_permissions if caller_permissions is None else caller_permissions,
+        )
         if request.standing_approval is not None:
             # Ohne Klick nur, wenn das Manifest es ausdrücklich anmeldet; die Freigabe selbst prüft danach das Gate.
             self._perm.require(gate_service.STANDING_APPROVAL_PERMISSION)

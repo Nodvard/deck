@@ -69,6 +69,7 @@
    "art": "klasse",
    "params": {
     "action_type": true,
+    "caller_permissions": false,
     "command_field": false,
     "confirm_text": false,
     "default_risk": false,
@@ -217,6 +218,24 @@
      "token_secret": true
     },
     "received_token_ids": {}
+   }
+  },
+  "nodvard_sdk.ConnectionReceiverWithSecretConfirmation": {
+   "art": "klasse",
+   "methoden": {
+    "receive_connection": {
+     "base_url": true,
+     "name": true,
+     "pinned_sha256": false,
+     "secret_change_confirmed": false,
+     "tls_insecure_skip_verify": true,
+     "token_id": true,
+     "token_secret": true
+    },
+    "stored_secret_at_stake": {
+     "base_url": true,
+     "name": true
+    }
    }
   },
   "nodvard_sdk.ConnectorHealth": {
@@ -1043,6 +1062,7 @@
    "art": "klasse",
    "params": {
     "action_type": true,
+    "caller_permissions": false,
     "command_field": false,
     "confirm_text": false,
     "default_risk": false,
@@ -1178,6 +1198,24 @@
      "token_secret": true
     },
     "received_token_ids": {}
+   }
+  },
+  "nodvard_sdk.capabilities.ConnectionReceiverWithSecretConfirmation": {
+   "art": "klasse",
+   "methoden": {
+    "receive_connection": {
+     "base_url": true,
+     "name": true,
+     "pinned_sha256": false,
+     "secret_change_confirmed": false,
+     "tls_insecure_skip_verify": true,
+     "token_id": true,
+     "token_secret": true
+    },
+    "stored_secret_at_stake": {
+     "base_url": true,
+     "name": true
+    }
    }
   },
   "nodvard_sdk.capabilities.ConsoleSession": {
@@ -1379,6 +1417,9 @@
   "nodvard_sdk.context.ActionsHandle": {
    "art": "klasse",
    "methoden": {
+    "check_permissions": {
+     "permissions": true
+    },
     "check_standing_approval": {
      "granted_by_user_id": true,
      "risk": true

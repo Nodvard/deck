@@ -244,16 +244,27 @@ async def test_a_hanging_provider_is_cut_off_after_the_time_limit(client, db_ses
 
 
 @pytest.mark.asyncio
-async def test_providers_are_asked_at_the_same_time(client, db_session):
+async def test_providers_are_asked_at_the_same_time(client, db_session, monkeypatch):
     headers, host_id = await _with_source(client, db_session)
-    for name in ("a", "b", "c"):
-        _provide(name, FilePlaceProvider, _Places([_place(name, f"/srv/{name}")], delay_s=0.3))
+    monkeypatch.setattr(files_api, "PLACES_TIMEOUT_S", None)
+    started = set()
+    finished = []
 
-    started = time.monotonic()
+    class Places(_Places):
+        async def places_for_host(self, host_id):
+            started.add(self._places[0].label)
+            await asyncio.sleep(0)
+            finished.append(set(started))
+            return await super().places_for_host(host_id)
+
+    for name in ("a", "b", "c"):
+        _provide(name, FilePlaceProvider, Places([_place(name, f"/srv/{name}")]))
+
     res = await _get(client, headers, host_id)
 
+    assert res.status_code == 200, res.text
     assert [p["path"] for p in res.json()] == ["/srv/a", "/srv/b", "/srv/c"]
-    assert time.monotonic() - started < 0.8  # nacheinander wären es 0,9 s
+    assert finished == [{"a", "b", "c"}] * 3
 
 
 @pytest.mark.asyncio

@@ -235,6 +235,21 @@ describe("AppShell: Version und Änderungsprotokoll", () => {
     await waitFor(() => expect(toggle).toHaveAttribute("aria-expanded", "false"));
   });
 
+  it("zeigt ab 900 px wie die Erweiterungstabellen die feste Seitenleiste", async () => {
+    renderShell();
+    const toggle = await screen.findByRole("button", { name: "Menü öffnen" });
+    const sidebar = document.getElementById("hauptmenue")!;
+    expect(sidebar).toHaveClass("-translate-x-full", "min-[900px]:static", "min-[900px]:translate-x-0");
+    expect(toggle).toHaveClass("min-[900px]:hidden");
+    expect(screen.getByRole("button", { name: "Menü schließen" })).toHaveClass("min-[900px]:hidden");
+
+    fireEvent.click(toggle);
+    expect(sidebar).toHaveClass("translate-x-0");
+    expect(screen.getByTestId("menu-backdrop")).toHaveClass("min-[900px]:hidden");
+    fireEvent.click(screen.getByTestId("menu-backdrop"));
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+  });
+
   it("schlägt die Abfrage fehl, fehlt nur die Versionsnummer -- der Rest der Seitenleiste bleibt", async () => {
     renderShell(500);
     await screen.findByText("Nico");

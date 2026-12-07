@@ -191,7 +191,7 @@ function DenyPatternsCard({ initial }: { initial: string[] }) {
 
   function add() {
     const value = draft.trim();
-    if (!value) return;
+    if (!value) return setNotice({ kind: "error", text: "Bitte ein Muster eingeben." });
     try {
       new RegExp(value);
     } catch {
@@ -208,7 +208,7 @@ function DenyPatternsCard({ initial }: { initial: string[] }) {
       title="Gesperrte Befehle"
       description="Befehle, die niemals automatisch ausgeführt werden – auch nicht mit Freigabe. Gefährliche Standardfälle (z. B. rm -rf /, Festplatte formatieren, SSH-Zugang kappen) sind immer gesperrt; hier ergänzt du eigene Muster (reguläre Ausdrücke)."
     >
-      <NoticeLine notice={notice} />
+      <div id="deny-pattern-notice"><NoticeLine notice={notice} /></div>
       {patterns.length === 0 ? (
         <p className="mb-3 text-sm text-white/45">Keine eigenen Muster – es gelten nur die eingebauten Sperren.</p>
       ) : (
@@ -226,9 +226,11 @@ function DenyPatternsCard({ initial }: { initial: string[] }) {
       <div className="flex gap-2">
         <input
           aria-label="Neues Muster"
+          aria-describedby={notice ? "deny-pattern-notice" : undefined}
+          aria-invalid={notice?.kind === "error"}
           value={draft}
           placeholder="z. B. docker\s+volume\s+rm"
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => { setDraft(e.target.value); setNotice(null); }}
           onKeyDown={(e) => { if (e.key === "Enter") add(); }}
           className={`${inputClass} font-mono`}
         />

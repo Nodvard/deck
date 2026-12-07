@@ -49,7 +49,7 @@ from .steps import MINUTE_STEPS, minute_step
 if TYPE_CHECKING:
     from nodvard_sdk import Actor, ExtensionContext, Host
 
-SCAN_TIMEOUTS = {"quick": 20 * 60, "deep": 4 * 60 * 60, "watch": 5 * 60, "custom": 60 * 60}
+SCAN_TIMEOUTS = {"quick": 60 * 60, "deep": 4 * 60 * 60, "watch": 5 * 60, "custom": 60 * 60}
 STATUS_TIMEOUT = 20
 # Härtungs-Audit (`audit_job.py`): Obergrenze je Lauf auf dem Server (`timeout` dort). Ist ein Lauf danach noch nicht zu
 # Ende (`timeout` fehlt oder half nicht), beendet ihn das Dashboard nach der Frist selbst (`audit_job.stop_command`).
@@ -119,10 +119,10 @@ _REALTIME_EXCLUDES_STALE = (
 )
 
 # Ein Lauf, dessen Fund-Zeilen nicht verlässlich lesbar waren (`ScanResult.unreliable`): Hinweis am Scan, Notiz an jedem
-# Fund und Text der Push-Meldung. Es wird nichts automatisch verschoben.
+# Fund und Text der Push-Meldung. Unsichere Funde werden nicht automatisch verschoben.
 UNRELIABLE_HINT = (
     f"{av.AMBIGUOUS_FINDINGS_HINT} "
-    "Es wurde nichts automatisch verschoben – bitte auf dem Server nachsehen."
+    "Diese unsicheren Funde wurden nicht automatisch verschoben – bitte auf dem Server nachsehen."
 )
 ABORTED_NOTE = "Der Scan wurde abgebrochen, bevor er fertig war."
 _ABORT_PATH_HINT = "Der Pfad ist deshalb nicht gesichert: Bitte vor dem Verschieben auf dem Server nachsehen."
@@ -239,6 +239,12 @@ def max_filesize_mb(settings: dict[str, Any]) -> int:
     return max(1, min(1000, int(settings.get("max_filesize_mb") or 50)))
 
 
+def scan_timeout(kind: str, settings: dict[str, Any]) -> int:
+    if kind == "quick":
+        return max(20, min(240, int(settings.get("quick_scan_timeout_min") or 60))) * 60
+    return deep_scan_timeout_s(settings) if kind == "deep" else SCAN_TIMEOUTS.get(kind, 3600)
+
+
 def watch_interval_min(settings: dict[str, Any]) -> int:
     return minute_step(int(settings.get("watch_interval_min") or 10), 2)
 
@@ -248,7 +254,7 @@ def deep_scan_timeout_s(settings: dict[str, Any]) -> int:
 
 
 def _unreliable_hint(parsed: av.ScanResult) -> str:
-    """Hinweistext zu einem Lauf ohne automatische Quarantäne: unleserliche Pfade, ungeprüfte Dateien oder beides."""
+    """Hinweistext zu ungeprüften Dateien oder unsicheren Funden."""
     if parsed.hint:
         return f"{parsed.hint} {av.skipped_message(parsed.skipped)}" if parsed.skipped else parsed.hint
     if not parsed.skipped:
@@ -256,6 +262,12 @@ def _unreliable_hint(parsed: av.ScanResult) -> str:
     if not parsed.paths_unsure:
         return av.skipped_message(parsed.skipped, moved=True)
     return f"{av.skipped_message(parsed.skipped)} {UNRELIABLE_HINT}"
+
+
+def _section_reason(part: av.ScanResult) -> str:
+    if part.error and part.hint and part.error in part.hint:
+        return part.hint
+    return " ".join(dict.fromkeys(filter(None, (part.error, part.hint)))) or "Der Abschnitt wurde nicht vollständig geprüft."
 
 
 def _unsure_note(parsed: av.ScanResult, previous_note: str | None = None) -> str:
@@ -353,6 +365,7 @@ def scan_out(r: ScanRecord, *, show_output: bool = True) -> dict[str, Any]:
         "paths": r.paths, "trigger": r.trigger, "status": r.status, "files_scanned": r.files_scanned,
         "infected": r.infected, "error": r.error if show_output else None,
         "output_tail": r.output_tail if show_output else None, "output_hidden": not show_output,
+        "progress": r.output_tail if show_output and r.kind == "quick" and r.status == "running" else None,
         "started_at": _ts(r.started_at), "finished_at": _ts(r.finished_at),
     }
 
@@ -419,6 +432,8 @@ class Defender:
         self._readiness_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         # Seit wann der Minuten-Wächter wegen eines anderen Scans aussetzt, solange noch keine Zeile vorliegt.
         self._watch_busy_since: dict[str, datetime] = {}
+        self._section_scans: set[str] = set()
+        self._watch_deferred_since: dict[str, datetime] = {}
         # Laufende (oder wartende) Audits je Server, derselbe Stand wie in der Baselines-Tabelle (`AUDIT_STATE_KIND`).
         self._audits: dict[str, dict[str, Any]] = {}
         # Höchstens so viele Audits starten gleichzeitig (Server auf derselben Hardware, z. B. VMs eines Proxmox).
@@ -488,7 +503,7 @@ class Defender:
 
     async def start_scans(
         self, hosts: list[Host], kind: str, *, paths: list[str] | None, trigger: str, wait: bool = False,
-        auto_quarantine: bool = True,
+        auto_quarantine: bool = True, watch_between_sections: bool = False,
     ) -> list[str]:
         """Legt je Server einen Scan an; `wait=True` wartet bis zum gespeicherten Ergebnis.
 
@@ -505,7 +520,12 @@ class Defender:
         watch_window = watch_interval_min(settings) + 2 if kind == "watch" else None
         async with self._ctx.db.session() as session:
             for host in hosts:
-                if host.id in self._protection_changing or self.is_running(host.id, kind) or (kind != "watch" and self._big_scan_running(host.id)):
+                if host.id in self._protection_changing or self.is_running(host.id, kind):
+                    continue
+                between_sections = kind == "watch" and watch_between_sections and host.id in self._section_scans
+                if kind != "watch" and self._big_scan_running(host.id):
+                    continue
+                if between_sections and not settings.get("realtime_enabled", True):
                     continue
                 scan_id = _new_id("scan")
                 session.add(ScanRecord(
@@ -517,21 +537,23 @@ class Defender:
                 ids.append(scan_id)
                 todo.append((host, scan_id))
         if todo:
+            run = self._run_many(todo, kind, list(paths), auto_quarantine, watch_between_sections)
             if wait:
-                await self._run_many(todo, kind, list(paths), auto_quarantine)
+                await run
             else:
-                asyncio.ensure_future(self._run_many(todo, kind, list(paths), auto_quarantine))
+                asyncio.ensure_future(run)
         return ids
 
     async def _run_many(
         self, todo: list[tuple[Host, str]], kind: str, paths: list[str], auto_quarantine: bool = True,
+        watch_between_sections: bool = False,
     ) -> None:
         sem = asyncio.Semaphore(MAX_PARALLEL)
 
         async def one(host: Host, scan_id: str) -> None:
             try:
                 async with sem:
-                    await self._run_scan(host, scan_id, kind, paths, auto_quarantine)
+                    await self._run_scan(host, scan_id, kind, paths, auto_quarantine, watch_between_sections)
             finally:
                 self._running.pop((host.id, kind), None)
 
@@ -583,7 +605,7 @@ class Defender:
                     history.add_columns(ScanRecord.watch_window_min).order_by(ScanRecord.started_at).limit(1)
                 )).one_or_none()
                 if first is None:
-                    last = self._watch_busy_since.get(host_id)
+                    last = self._watch_deferred_since.get(host_id) or self._watch_busy_since.get(host_id)
                     if last is None:
                         return base
                     lookback = base
@@ -610,18 +632,94 @@ class Defender:
 
     async def _run_scan(
         self, host: Host, scan_id: str, kind: str, paths: list[str], auto_quarantine: bool = True,
+        watch_between_sections: bool = False,
     ) -> None:
         settings = await self._settings()
         minutes = 0
         collected = await self._collect_realtime(host, settings) if kind == "watch" else None
         if collected is not None:
             parsed, output = collected
-        else:
+        elif kind == "quick" and settings.get("quick_scan_sections", False):
             folders, identity = await self._pentest_tool_scope(host.id)
             settings = {**settings, "exclude_paths": [*(settings.get("exclude_paths") or []), *folders]}
             binding = {"expected_ssh_identity": identity} if folders else {}
+            self._section_scans.add(host.id)
+            try:
+                parsed, output, minutes = await self._quick_scan(host, scan_id, paths, settings, **binding)
+            finally:
+                self._section_scans.discard(host.id)
+        else:
+            folders, identity = await self._pentest_tool_scope(host.id)
+            settings = {**settings, "exclude_paths": [*(settings.get("exclude_paths") or []), *folders]}
+            binding: dict[str, Any] = {"expected_ssh_identity": identity} if folders else {}
+            if watch_between_sections:
+                binding["watch_between_sections"] = True
             parsed, output, minutes = await self._scan_on_host(host, scan_id, kind, paths, settings, **binding)
         await self._record_scan(host, scan_id, kind, parsed, output, minutes, settings, may_quarantine=auto_quarantine)
+
+    async def _quick_progress(self, scan_id: str, text: str, files: int | None) -> None:
+        async with self._ctx.db.session() as session:
+            scan = await session.get(ScanRecord, scan_id)
+            if scan is not None and scan.status == "running":
+                scan.output_tail = text
+                scan.files_scanned = files
+        await self._ctx.ws.broadcast("defender", {"scan": scan_id})
+
+    async def _quick_scan(
+        self, host: Host, scan_id: str, paths: list[str], settings: dict[str, Any],
+        *, expected_ssh_identity: str | None = None,
+    ) -> tuple[av.ScanResult, str, int]:
+        result = av.ScanResult(status="clean", files_scanned=0)
+        outputs = []
+        notices = []
+        if not paths:
+            return av.ScanResult(status="error", error="Keine Ordner für den Schnellscan angegeben."), "", 0
+        for i, path in enumerate(paths, 1):
+            if host.id in self._watch_deferred_since:
+                await self.start_scans([host], "watch", paths=None, trigger="schedule", wait=True, watch_between_sections=True)
+            progress = f"Ordner {i} von {len(paths)}: {path}"
+            await self._quick_progress(scan_id, progress, result.files_scanned)
+            binding = {"expected_ssh_identity": expected_ssh_identity} if expected_ssh_identity else {}
+            part, output, _ = await self._scan_on_host(host, scan_id, "quick", [path], settings, **binding)
+            outputs.append(f"{progress}\n{output}")
+            result.findings = list(dict.fromkeys([*result.findings, *part.findings]))
+            result.infected += part.infected
+            result.files_scanned = (
+                result.files_scanned + part.files_scanned
+                if result.files_scanned is not None and part.files_scanned is not None else None
+            )
+            result.errors.extend(part.errors)
+            result.confirmed_paths.update(part.confirmed_paths)
+            if not part.unreliable:
+                result.confirmed_paths.update(path for path, _ in part.findings)
+            result.unreliable |= part.unreliable
+            result.paths_unsure |= part.paths_unsure
+            result.ambiguous_output |= part.ambiguous_output
+            result.skipped += part.skipped
+            if result.infected:
+                result.status = "infected"
+            if part.section_incomplete:
+                reason = _section_reason(part)
+                notices.append(f"{progress}. {reason}")
+                result.error = " ".join(notices)
+                result.status = "infected" if result.infected else "error"
+                result.section_incomplete = True
+            elif part.status == "error" or part.aborted or part.timed_out:
+                reason = _section_reason(part)
+                notices.append(f"{progress}. {reason}")
+                result.error = " ".join(notices)
+                if av.SCAN_TIMEOUT_HELP not in result.error:
+                    result.error += f" {av.SCAN_TIMEOUT_HELP}"
+                result.status = "infected" if result.infected else "error"
+                result.aborted = result.unreliable = result.paths_unsure = True
+                result.confirmed_paths.clear()
+                result.timed_out = part.timed_out
+                result.abort_reason = part.abort_reason
+                result.hint = f"{result.error} {av.aborted_message()}"
+                break
+        if result.section_incomplete and not result.aborted:
+            result.hint = result.error
+        return result, "\n".join(outputs)[-4000:], 0
 
     async def _collect_realtime(self, host: Host, settings: dict[str, Any]) -> tuple[av.ScanResult, str] | None:
         """Holt neue Funde aus dem Protokoll des Echtzeit-Wächters und prüft jeden noch einmal über clamd.
@@ -721,30 +819,34 @@ class Defender:
 
     async def _scan_on_host(
         self, host: Host, scan_id: str, kind: str, paths: list[str], settings: dict[str, Any],
-        *, expected_ssh_identity: str | None = None,
+        *, expected_ssh_identity: str | None = None, watch_between_sections: bool = False,
     ) -> tuple[av.ScanResult, str, int]:
         """Der Scan oder Minuten-Lauf des Wächters auf dem Server; zurück: Ergebnis, Ausgabe, Fenster in Minuten."""
         max_mb = max_filesize_mb(settings)
-        limit = deep_scan_timeout_s(settings) if kind == "deep" else SCAN_TIMEOUTS.get(kind, 3600)
+        limit = scan_timeout(kind, settings)
         # Zufallsmarke je Lauf, im Befehl und bei der Auswertung dieselbe; ein Dateiname kann sie nicht erraten.
         mark = av.new_rc_mark()
         minutes = 0
         exclude = settings.get("exclude_paths") or []
         if kind == "watch":
             minutes = await self._watch_minutes(host.id, scan_id, watch_interval_min(settings))
-            if self._big_scan_running(host.id):
+            between_sections = watch_between_sections and host.id in self._section_scans
+            if self._big_scan_running(host.id) and not between_sections:
+                if host.id in self._section_scans:
+                    self._watch_deferred_since.setdefault(host.id, _now())
                 _log.debug("shield_watch_skipped_big_scan_running host=%s", host.id)
                 return av.ScanResult(status="error", busy=True), "", minutes
-            # Einstellung "Wächter über clamdscan" (Standard aus): nur der Wächter, die anderen Scans bleiben bei clamscan.
+            # Die Einstellung gilt nur für den Wächter.
             use_clamd = bool(settings.get("watch_use_clamdscan", False))
             command = av.build_watch_command(paths, minutes=minutes, max_filesize_mb=max_mb, use_clamd=use_clamd,
                                              mark=mark, skip_folders=exclude)
             args = av.watch_helper_args(paths, minutes=minutes, max_filesize_mb=max_mb, use_clamd=use_clamd, mark=mark,
                                         skip_folders=exclude, limit_s=limit)
         else:
-            command = av.build_scan_command(paths, max_filesize_mb=max_mb, exclude=exclude, mark=mark)
+            command = av.build_scan_command(paths, max_filesize_mb=max_mb, exclude=exclude, mark=mark,
+                                            use_clamd=kind == "quick")
             args = av.scan_helper_args(paths, max_filesize_mb=max_mb, exclude=exclude, mark=mark, limit_s=limit,
-                                       wait_s=SCAN_LOCK_WAIT_S)
+                                       wait_s=SCAN_LOCK_WAIT_S, use_clamd=kind == "quick")
         # Nie zwei Läufe zugleich auf einem Server (auch nicht aus einem zweiten Dashboard oder einem Lauf, der einen
         # Neustart überdauert hat): Der Wächter setzt aus, ein Scan wartet. Dazu ein Zeitlimit auf dem Server selbst.
         command = av.guard_command(command, mark=mark, limit_s=limit, wait_s=None if kind == "watch" else SCAN_LOCK_WAIT_S)
@@ -752,7 +854,8 @@ class Defender:
         if args is None:
             command = av.as_root(command, required=False)
         else:
-            command = av.via_helper(args, command, version=av.HELPER_SCAN_VERSION, required=False)
+            version = av.HELPER_QUICK_SCAN_VERSION if kind == "quick" else av.HELPER_SCAN_VERSION
+            command = av.via_helper(args, command, version=version, required=False)
         try:
             binding = {"expected_ssh_identity": expected_ssh_identity} if expected_ssh_identity else {}
             with self._ctx.exec.read_access(host):
@@ -778,6 +881,8 @@ class Defender:
                 )
             else:
                 error = _describe(exc, timeout_s=limit)
+            if kind == "quick" and isinstance(exc, TimeoutError) and not getattr(exc, "readable", False):
+                error += f" {av.SCAN_TIMEOUT_HELP}"
             parsed = av.ScanResult(
                 status="error", error=error,
                 start_failed=error.startswith(SCAN_START_ERROR_PREFIX)
@@ -867,8 +972,11 @@ class Defender:
         watch_host_id = host.id
         host = await self._current_host(scan_id, host)
         quarantined_matches = {}
-        if kind in BIG_SCAN_KINDS and parsed.findings and not parsed.paths_unsure:
-            quarantined_matches = await self._quarantined_during_scan(host, scan_id, parsed.findings)
+        if kind in BIG_SCAN_KINDS:
+            candidates = [(path, sig) for path, sig in parsed.findings
+                          if not parsed.paths_unsure or path in parsed.confirmed_paths]
+            if candidates:
+                quarantined_matches = await self._quarantined_during_scan(host, scan_id, candidates)
         already_quarantined: set[tuple[str, str]] = set()
         quarantine_ids: list[str] = []
         known_findings: list[tuple[str, str]] = []  # von dir ignoriert oder wiederhergestellt: kein neuer Fund
@@ -907,8 +1015,10 @@ class Defender:
                     started_at=scan.started_at, finished_at=scan.finished_at, watch_window_min=minutes,
                 ))
             for path, sig in parsed.findings:
+                confirmed = path in parsed.confirmed_paths
+                can_move = not parsed.unreliable or confirmed
                 outside_watch = path in parsed.outside_watch
-                path_note = REALTIME_OUTSIDE if outside_watch else unsure_note
+                path_note = REALTIME_OUTSIDE if outside_watch else None if confirmed else unsure_note
                 note = path_note or held_note
                 folder = None if path_note else _matching_folder(path, folders)
                 if folder is not None:
@@ -920,14 +1030,14 @@ class Defender:
                 )).scalars().first()
                 if existing is not None:
                     existing.scan_id = scan_id
-                    if parsed.aborted:
+                    if parsed.aborted and not confirmed:
                         existing.note = _unsure_note(parsed, _without_scan_abort(existing.note))
-                    elif parsed.paths_unsure:
+                    elif parsed.paths_unsure and not confirmed:
                         existing.note = _with_unclear_refind_warning(existing.note, _unsure_note(parsed))
                     else:
                         existing.signature = sig[:255]
                         existing.note = _without_scan_abort(existing.note) or path_note or held_note
-                    if folder is None and not outside_watch:
+                    if folder is None and not outside_watch and can_move:
                         quarantine_ids.append(existing.id)
                     continue
                 # Erledigte Funde derselben Datei und Signatur werden dem jüngsten Scan zugeordnet.
@@ -976,11 +1086,12 @@ class Defender:
                     signature=sig[:255], status="ignored" if folder is not None else "detected", detected_at=_now(),
                     status_changed_at=_now() if folder is not None else None, note=note,
                 ))
-                if folder is None and not outside_watch:
+                if folder is None and not outside_watch and can_move:
                     quarantine_ids.append(fid)
 
         if kind == "watch" and minutes and not busy and not parsed.start_failed:
             self._watch_busy_since.pop(watch_host_id, None)
+            self._watch_deferred_since.pop(watch_host_id, None)
         if parsed.status == "infected":
             skipped = set(known_findings) | excluded_findings | already_quarantined
             fresh = [(p, s) for p, s in parsed.findings if (p, s) not in skipped]
@@ -995,12 +1106,14 @@ class Defender:
             # Nie automatisch, wenn die Pfade nicht verlässlich sind: Ein Dateiname mit Zeilenumbruch kann einen Fund für
             # einen fremden Pfad vortäuschen (`/etc/passwd: ... FOUND`), und die Quarantäne läuft als root. Dann
             # entscheidet der Mensch (die Funde tragen eine Notiz).
-            if may_quarantine and settings.get("auto_quarantine", False) and not parsed.unreliable:
+            if may_quarantine and settings.get("auto_quarantine", False):
                 for fid in quarantine_ids:
                     ok, _msg = await self.quarantine(fid, actor=None, automatic=True)
                     quarantined += int(ok)
             if parsed.unreliable:
                 body = f"ClamAV meldet {parsed.infected} Fund(e). {hint}"
+                if quarantined:
+                    body += f"\n{quarantined} in Quarantäne verschoben."
             else:
                 names = ", ".join(f"{p} ({s})" for p, s in fresh[:3])
                 body = (
@@ -1278,7 +1391,7 @@ class Defender:
                 marked = row.status == "ignored" and row.note and _is_folder_note(row.note)
                 if row.status != "detected" and not marked:
                     continue
-                folder = None if _path_unsure(row.note) else _matching_folder(row.path, folders)
+                folder = None if _path_unsure(row.note) or row.path in folders else _matching_folder(row.path, folders)
                 if folder is not None:
                     already_covered = row.reopened_while_excluded or _matching_folder(row.path, previous or ()) is not None
                     if not marked and already_covered and not _matching_folder(row.path, reapplied):
@@ -1402,9 +1515,8 @@ class Defender:
             rows = (await session.execute(
                 select(FindingRecord).where(FindingRecord.status == "detected")
             )).scalars().all()
-            inside = [r for r in rows if r.path == normal or r.path.startswith(prefix)]
-        # Nur der Ordner, in dem ein offener Fund direkt liegt: `/usr` oder `/srv` nähme sonst ganze Bäume aus.
-        if not any(r.host_id == host_id and r.path.rpartition("/")[0] == normal for r in inside):
+            inside = [r for r in rows if r.path.startswith(prefix)]
+        if not any(r.host_id == host_id for r in inside):
             raise ExcludeRefused("In diesem Ordner ist kein Fund offen.")
         await self._ctx.settings.update("exclude_paths", add)
         # Neue Ausschlüsse gleicht der Einstellungshook ab.
@@ -1616,7 +1728,7 @@ class Defender:
             )).scalars().all()
             reopened = 0
             for row in rows:
-                if not row.path.startswith(prefix) or not row.note:
+                if (row.path != normal and not row.path.startswith(prefix)) or not row.note:
                     continue
                 if row.note.rsplit("\n", 1)[-1] != FOLDER_EXCLUDED_NOTE.format(folder=normal):
                     continue
@@ -1991,7 +2103,7 @@ class Defender:
             }
             if st.init_system is not None:
                 data["init_system"] = st.init_system
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             if isinstance(exc, ActionBlocked) and exc.rule == "ssh_target_changed":
                 raise ExcludeRefused(_PENTEST_SSH_CHANGED) from exc
             data = {"reachable": False, "error": _describe(exc, timeout_s=STATUS_TIMEOUT), "clamav_installed": False,

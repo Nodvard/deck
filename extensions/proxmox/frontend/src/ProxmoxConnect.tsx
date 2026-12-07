@@ -7,6 +7,8 @@ import { useId, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 
 import { authedFetch, errorFromBody } from "../../../_shared/frontend/src/api";
+import type { IdentityConfirmation } from "../../../_shared/frontend/src/api";
+import { deck } from "../../../_shared/frontend/src/deck";
 import { PasswordInClearWarning } from "../../../_shared/frontend/src/passwordWarning";
 import { Button, inputClass } from "../../../_shared/frontend/src/ui";
 
@@ -50,8 +52,18 @@ interface TfaOut {
 interface Failure {
   detail: string;
   code: string;
+  status?: number;
   certificate?: PeerCertificate;
+  twoFactor?: boolean;
+  confirmationFlow?: string;
 }
+
+type ConfirmationPrompt = { message: string; twoFactor: boolean };
+type PendingConfirmation = ConfirmationPrompt & { flow: string };
+
+const CANCELLED: Failure = {
+  detail: "Abgebrochen. Die hinterlegten Zugangsdaten wurden nicht ersetzt.", code: "cancelled",
+};
 
 const TFA_LABELS: Record<string, string> = {
   totp: "Code aus der App",
@@ -60,18 +72,32 @@ const TFA_LABELS: Record<string, string> = {
 };
 
 const CERTIFICATE_CODES = new Set(["certificate_unconfirmed", "certificate_changed", "certificate_changed_after_login"]);
-// Nach dem Code zurück zur Anmeldung: Vorgang verbraucht – bei „secret_foreign“ mit anderem Kurznamen neu versuchen.
-const LOGIN_AGAIN_CODES = new Set(["tfa_wrong", "tfa_expired", "secret_foreign"]);
+// Nach dem Code zurück zur Anmeldung: Vorgang verbraucht – bei „secret_foreign“ mit anderem Kurznamen neu versuchen,
+// bei „confirm_required“ mit dem Passwort von Nodvard Deck.
+const LOGIN_AGAIN_CODES = new Set(["tfa_wrong", "tfa_expired", "secret_foreign", "confirm_required"]);
 
-async function post<T>(path: string, body: Record<string, unknown>): Promise<T> {
-  const res = await authedFetch(`/ext/proxmox${path}`, { method: "POST", body: JSON.stringify(body) });
+async function post<T>(
+  path: string, body: Record<string, unknown>, confirmEarly = false,
+): Promise<T> {
+  const url = `/ext/proxmox${path}`;
+  const res = await authedFetch(url, { method: "POST", body: JSON.stringify(body) });
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
+    const confirmation = data.confirmation as { flow?: unknown } | undefined;
     const failure: Failure = {
       detail: errorFromBody(data, res.status),
       code: typeof data.code === "string" ? data.code : "unknown",
+      status: res.status,
       certificate: (data.certificate as PeerCertificate | undefined) ?? undefined,
+      twoFactor: data.two_factor === true,
+      confirmationFlow: typeof confirmation?.flow === "string" ? confirmation.flow : undefined,
     };
+    const ask = confirmEarly ? deck().confirmIdentity : undefined;
+    if (res.status === 403 && failure.code === "confirm_required" && !failure.confirmationFlow && ask) {
+      const answer = await ask(failure.detail, failure.twoFactor === true);
+      if (!answer) throw CANCELLED;
+      return post<T>(path, { ...body, ...answer });
+    }
     throw failure;
   }
   return data as T;
@@ -152,7 +178,7 @@ export function ProxmoxConnect({
   /** Adresse dieser Seite (Vorgabe: `window.location`) -- entscheidet über den Hinweis „ohne HTTPS“. */
   pageLocation?: Pick<Location, "protocol" | "hostname">;
 }) {
-  const [step, setStep] = useState<"address" | "login" | "tfa" | "done">("address");
+  const [step, setStep] = useState<"address" | "login" | "tfa" | "confirm" | "done">("address");
   const [address, setAddress] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [cert, setCert] = useState<PeerCertificate | null>(null);
@@ -169,6 +195,10 @@ export function ProxmoxConnect({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ConnectedOut | null>(null);
+  const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
+  // Ältere Server liefern nach dem Code keine Vorgangsnummer für die Rückfrage.
+  const [confirmFirst, setConfirmFirst] = useState<(ConfirmationPrompt & { scope: string }) | null>(null);
+  const confirmScope = JSON.stringify([baseUrl, cert?.sha256, name.trim(), backupsAvailable && withBackups]);
 
   function showFailure(failure: Failure) {
     setError(failure.detail);
@@ -186,9 +216,41 @@ export function ProxmoxConnect({
       setStep("tfa");
       return;
     }
+    setPendingConfirmation(null);
     setResult(out);
     setStep("done");
     onConnected(out.connection.name);
+  }
+
+  async function submitConfirmation(pending: PendingConfirmation) {
+    setBusy(true);
+    setError(null);
+    try {
+      const answer = await deck().confirmIdentity?.(pending.message, pending.twoFactor);
+      if (!answer) throw CANCELLED;
+      finish(await post<ConnectedOut>("/connect/confirm", { flow: pending.flow, ...answer }));
+    } catch (err) {
+      const failure = asFailure(err);
+      const retryable = failure.status === 400 || failure.status === 429 ||
+        ["confirm_required", "totp_missing", "busy"].includes(failure.code);
+      if (!retryable) {
+        setPendingConfirmation(null);
+        setStep("login");
+      }
+      showFailure(failure);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function confirmAfterLogin(failure: Failure): Promise<boolean> {
+    if (failure.code !== "confirm_required" || !failure.confirmationFlow || !deck().confirmIdentity) return false;
+    const pending = { flow: failure.confirmationFlow, message: failure.detail, twoFactor: failure.twoFactor === true };
+    setPendingConfirmation(pending);
+    setTfa(null);
+    setStep("confirm");
+    await submitConfirmation(pending);
+    return true;
   }
 
   async function checkCertificate(e: FormEvent) {
@@ -214,19 +276,28 @@ export function ProxmoxConnect({
   async function connect(e: FormEvent) {
     e.preventDefault();
     // Derselbe Riegel wie am Knopf: ohne bestätigten Fingerabdruck (oder anerkanntes Zertifikat) geht nichts hinaus.
-    if (!cert || (!cert.trusted && !confirmed)) return;
+    if (busy || !cert || (!cert.trusted && !confirmed)) return;
     // Das Passwort sofort aus dem Zustand nehmen -- es lebt nur noch in dieser einen Anfrage.
     const typed = password;
     setPassword("");
     setBusy(true);
     setError(null);
     try {
+      let confirmation: IdentityConfirmation | undefined;
+      const ask = deck().confirmIdentity;
+      if (confirmFirst?.scope === confirmScope && ask) {
+        const answer = await ask(confirmFirst.message, confirmFirst.twoFactor);
+        if (!answer) throw CANCELLED;
+        confirmation = answer;
+      }
       finish(await post<ConnectedOut | TfaOut>("/connect", {
         base_url: baseUrl, username: username.trim(), password: typed, name: name.trim() || null,
-        fingerprint: cert.trusted ? null : cert.sha256, access, backups: backupsAvailable && withBackups,
-      }));
+        fingerprint: cert.trusted ? null : cert.sha256, access, backups: backupsAvailable && withBackups, ...confirmation,
+      }, true));
+      setConfirmFirst(null);
     } catch (err) {
-      showFailure(asFailure(err));
+      const failure = asFailure(err);
+      if (!(await confirmAfterLogin(failure))) showFailure(failure);
     } finally {
       setBusy(false);
     }
@@ -234,7 +305,7 @@ export function ProxmoxConnect({
 
   async function sendCode(e: FormEvent) {
     e.preventDefault();
-    if (!tfa) return;
+    if (busy || !tfa) return;
     const typed = code;
     setCode("");
     setBusy(true);
@@ -243,7 +314,11 @@ export function ProxmoxConnect({
       finish(await post<ConnectedOut | TfaOut>("/connect/tfa", { flow: tfa.flow, code: typed, kind: tfaKind }));
     } catch (err) {
       const failure = asFailure(err);
+      if (await confirmAfterLogin(failure)) return;
       showFailure(failure);
+      if (failure.code === "confirm_required" && !failure.confirmationFlow) {
+        setConfirmFirst({ scope: confirmScope, message: failure.detail, twoFactor: failure.twoFactor === true });
+      }
       if (LOGIN_AGAIN_CODES.has(failure.code)) {
         setTfa(null);
         setStep("login");
@@ -286,7 +361,7 @@ export function ProxmoxConnect({
         <form onSubmit={(e) => void connect(e)} className="space-y-4" noValidate>
           <p className="text-xs text-white/55">
             Server: <span className="font-mono">{baseUrl}</span>{" "}
-            <button type="button" className="underline hover:text-white" onClick={() => { setStep("address"); setError(null); }}>ändern</button>
+            <button type="button" disabled={busy} className="underline hover:text-white" onClick={() => { setStep("address"); setError(null); }}>ändern</button>
           </p>
           <CertificateBox cert={cert} confirmed={confirmed} onConfirm={setConfirmed} />
           <div className="grid gap-4 sm:grid-cols-2">
@@ -309,7 +384,7 @@ export function ProxmoxConnect({
             <LabeledField label="Kurzname (freiwillig)" hint="Leer lassen: Nodvard Deck nimmt den Namen aus Proxmox.">
               {(p) => (
                 <input
-                  {...p} className={inputClass} value={name} onChange={(e) => setName(e.target.value)} placeholder="z. B. pve1"
+                  {...p} disabled={busy} className={inputClass} value={name} onChange={(e) => setName(e.target.value)} placeholder="z. B. pve1"
                   autoCapitalize="none" autoCorrect="off" spellCheck={false} autoComplete="off"
                 />
               )}
@@ -330,7 +405,7 @@ export function ProxmoxConnect({
             <label className="flex cursor-pointer items-start gap-2.5 text-sm">
               <input
                 type="checkbox" className="mt-0.5 h-4 w-4 flex-none accent-[var(--color-accent)]"
-                checked={withBackups} onChange={(e) => setWithBackups(e.target.checked)}
+                checked={withBackups} disabled={busy} onChange={(e) => setWithBackups(e.target.checked)}
               />
               <span>
                 Auch Proxmox-Backups verbinden
@@ -375,6 +450,15 @@ export function ProxmoxConnect({
           </div>
           <Button type="submit" variant="primary" disabled={busy || !code.trim()}>{busy ? "Prüfe …" : "Bestätigen"}</Button>
         </form>
+      )}
+
+      {step === "confirm" && pendingConfirmation && (
+        <div className="space-y-3">
+          <p className="text-sm">{pendingConfirmation.message}</p>
+          <Button variant="primary" disabled={busy} onClick={() => void submitConfirmation(pendingConfirmation)}>
+            {busy ? "Prüfe …" : "Identität bestätigen"}
+          </Button>
+        </div>
       )}
 
       {step === "done" && result && (

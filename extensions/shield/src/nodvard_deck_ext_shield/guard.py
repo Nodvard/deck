@@ -495,6 +495,8 @@ class Guard:
         return {
             "is_root": snap.is_root,
             "ssh_log_found": snap.ssh_log_found,
+            "ssh_window_uncertain": snap.ssh_window_uncertain,
+            "ssh_window_error": snap.ssh_window_error,
             "failed_24h": snap.failed_total,
             "attackers": [{"ip": a.ip, "count": a.count, "users": sorted(a.users)[:8], "last_ts": a.last_ts, "banned": a.ip in banned}
                           for a in attackers[:15]],
@@ -552,12 +554,20 @@ class Guard:
                 "host_id": h.id, "host_name": h.display_name or h.name, "host_status": h.status.value,
                 "view": views.get(h.id), "checking": h.id in self._running, "open_events": int(open_by_host.get(h.id, 0)),
             })
-        checked = [r["view"] for r in rows if r["view"] and not r["view"].get("error")]
+        inspected = [r["view"] for r in rows if r["view"]]
+        checked = [v for v in inspected if not v.get("error")]
+        window_errors = sum(1 for v in inspected if v.get("error") or v.get("ssh_window_error"))
+        window_status = "complete"
+        if inspected and window_errors == len(inspected):
+            window_status = "unavailable"
+        elif window_errors or any(v.get("ssh_window_uncertain") for v in checked):
+            window_status = "partial"
         settings = await self._settings()
         return {
             "hosts": rows,
             "summary": {
                 "failed_24h": sum(v.get("failed_24h", 0) for v in checked),
+                "ssh_window_status": window_status,
                 "attackers": sum(v.get("attacker_count", 0) for v in checked),
                 "banned": sum(v.get("banned_count", 0) for v in checked),
                 "open_events": sum(r["open_events"] for r in rows),
@@ -743,8 +753,13 @@ class Guard:
             return None, []
         line = "Einbruchschutz"
         if checked:
-            line += (f": {sm['failed_24h']} fehlgeschlagene SSH-Anmeldungen (24 h) von {sm['attackers']} Adresse(n), "
-                     f"{sm['banned']} gesperrt, {sm['open_events']} offene Ereignis(se)")
+            window_status = sm.get("ssh_window_status")
+            if window_status == "unavailable":
+                ssh = "Anzahl fehlgeschlagener SSH-Anmeldungen (24 h) unbekannt"
+            else:
+                minimum = "mindestens " if window_status == "partial" else ""
+                ssh = f"{minimum}{sm['failed_24h']} fehlgeschlagene SSH-Anmeldungen (24 h) von {sm['attackers']} Adresse(n)"
+            line += f": {ssh}, {sm['banned']} gesperrt, {sm['open_events']} offene Ereignis(se)"
         todo = []
         if sm["ports_unavailable"]:
             line += f" · Portprüfung fehlgeschlagen ({sm['ports_unavailable']} Server)"

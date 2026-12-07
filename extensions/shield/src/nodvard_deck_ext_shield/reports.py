@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 from datetime import UTC, datetime, timedelta
+from ipaddress import ip_address
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, HTTPException
@@ -12,7 +13,9 @@ from nodvard_sdk import Notification, Severity
 from pydantic import BaseModel
 from sqlalchemy import delete, select, update
 
+from .checks import CveUnrated
 from .defender_api import _JobSpec, _register_job
+from .external import PORT_SCAN_LIMIT_WARNING, PORT_SCAN_TIMEOUT_WARNING, PORTS_FILTERED_WARNING, PORTS_UNKNOWN_WARNING
 from .history import _ts
 from .hostscope import host_scope
 from .ids import SOC_PATH
@@ -96,6 +99,26 @@ class ReportLynis(BaseModel):
     created_at: float
 
 
+class ReportCve(BaseModel):
+    status: str
+    checked_at: float
+    high: int | None
+    critical: int | None
+    findings: int | None
+    error: str | None
+    unrated: CveUnrated | None = None
+
+
+class ReportExternal(BaseModel):
+    status: str
+    checked_at: float
+    open_ports: list[int] | None
+    new_ports: list[int] | None
+    warnings: list[str]
+    error: str | None
+    ports_complete: bool | None = None
+
+
 class ReportFinding(BaseModel):
     id: str
     path: str
@@ -122,6 +145,9 @@ class ReportHost(BaseModel):
     scan: ReportScan | None
     fail2ban: ReportFail2ban | None
     lynis: ReportLynis | None
+    checks_recorded: bool = False
+    cve: ReportCve | None = None
+    external: ReportExternal | None = None
     findings: ReportFindings
     certificates: None
     expiring_certificates: list[ReportCertificate] | None = None
@@ -169,6 +195,24 @@ def _ssh(row: BaselineRecord | None) -> dict | None:
             "error": data.get("error") or data.get("ssh_error")}
 
 
+def _ports_complete(result: dict) -> bool:
+    if result.get("checked_ports") != "all":
+        return False
+    if "ports_complete" not in result:
+        # Bei älteren Messungen belegt nur eine gespeicherte IP-Adresse ein einzelnes Ziel.
+        try:
+            ip_address(str(result.get("address") or ""))
+        except ValueError:
+            return False
+    elif result["ports_complete"] is not True:
+        return False
+    return not any(
+        warning.startswith((PORT_SCAN_LIMIT_WARNING, PORT_SCAN_TIMEOUT_WARNING))
+        or warning.partition(" ")[2].startswith((PORTS_UNKNOWN_WARNING, PORTS_FILTERED_WARNING))
+        for warning in result.get("warnings", [])
+    )
+
+
 def _certificates(row: BaselineRecord | None, now: datetime) -> dict | None:
     """Zertifikate der letzten Außenprüfung, die bis `EXPIRY_DAYS` nach `now` ablaufen oder abgelaufen sind, mit Restlaufzeit
     ab `now`; `None` ohne Prüfung."""
@@ -190,7 +234,7 @@ def _fail2ban(row: BaselineRecord | None) -> dict | None:
     if row is None:
         return None
     data = row.data
-    known = data.get("fail2ban") in ("running", "stopped", "none") and not data.get("error")
+    known = data.get("fail2ban") == "running" and not data.get("error")
     return {"status": data.get("fail2ban") or "unknown", "banned": data.get("banned_count") if known else None,
             "checked_at": data.get("checked_at") or _ts(row.updated_at), "error": data.get("error")}
 
@@ -224,6 +268,9 @@ def _merge_host_rows(target: dict, source: dict) -> dict:
     row["scan"] = _latest(target["scan"], source["scan"], "finished_at", "started_at")
     row["fail2ban"] = _latest(target["fail2ban"], source["fail2ban"], "checked_at")
     row["lynis"] = _latest(target["lynis"], source["lynis"], "created_at")
+    row["checks_recorded"] = target.get("checks_recorded", False) or source.get("checks_recorded", False)
+    row["cve"] = _latest(target.get("cve"), source.get("cve"), "checked_at")
+    row["external"] = _latest(target.get("external"), source.get("external"), "checked_at")
     row["ssh"] = _latest(target.get("ssh"), source.get("ssh"), "checked_at")
     if target.get("events") is not None or source.get("events") is not None:
         row["events"] = list({event["id"]: event for event in (source.get("events") or []) + (target.get("events") or [])}.values())
@@ -240,6 +287,15 @@ def _merge_host_rows(target: dict, source: dict) -> dict:
 async def _for_hosts(report: dict, hosts: HostsHandle, ids: set[str]) -> dict:
     resolved = []
     for row in report["hosts"]:
+        row = {**row, "checks_recorded": row.get("checks_recorded", "cve" in row or "external" in row)}
+        if (external := row.get("external")):
+            ports_complete = _ports_complete(external)
+            row["external"] = {**external, "ports_complete": ports_complete}
+            if ports_complete:
+                row["external"]["open_ports"] = external.get("open_ports") or []
+                row["external"]["new_ports"] = external.get("new_ports") or []
+        if (fail2ban := row.get("fail2ban")) and fail2ban.get("status") in ("none", "stopped"):
+            row["fail2ban"] = {**fail2ban, "banned": None}
         if row["host_id"] in ids:
             resolved.append((row, True))
             continue
@@ -300,7 +356,7 @@ class WeeklyReports:
         ids = [h.id for h in hosts]
         async with self._ctx.db.session() as db:
             baselines = {(r.host_id, r.kind): r for r in (await db.scalars(
-                select(BaselineRecord).where(BaselineRecord.host_id.in_(ids), BaselineRecord.kind.in_(("updates", "guard", "external")))
+                select(BaselineRecord).where(BaselineRecord.host_id.in_(ids), BaselineRecord.kind.in_(("updates", "guard", "external", "checks")))
             )).all()}
             scans = (await db.scalars(select(ScanRecord).where(ScanRecord.host_id.in_(ids), ScanRecord.status != "running")
                                      .order_by(ScanRecord.started_at.desc()))).all()
@@ -315,6 +371,13 @@ class WeeklyReports:
         rows = []
         for host in hosts:
             certs = _certificates(baselines.get((host.id, "external")), now)
+            checks = baselines.get((host.id, "checks"))
+            check_data = checks.data if checks else {}
+            cve = check_data.get("cve") if isinstance(check_data.get("cve"), dict) else None
+            external = check_data.get("external") if isinstance(check_data.get("external"), dict) else None
+            cve_complete = cve is not None and cve.get("status") == "ok"
+            ports_complete = external is not None and _ports_complete(external)
+            keep_empty_ports = ports_complete or (external is not None and external.get("status") in ("ok", "warning"))
             scan = next((r for r in scans if r.host_id == host.id), None)
             audit = next((r for r in audits if r.host_id == host.id), None)
             found = [r for r in findings if r.host_id == host.id]
@@ -328,6 +391,23 @@ class WeeklyReports:
                 "scan": {"status": scan.status, "infected": scan.infected, "files_scanned": scan.files_scanned,
                          "started_at": _ts(scan.started_at), "finished_at": _ts(scan.finished_at)} if scan else None,
                 "lynis": {"hardening_index": audit.hardening_index, "created_at": _ts(audit.created_at)} if audit else None,
+                "checks_recorded": True,
+                "cve": ({"status": cve.get("status", "unknown"), "checked_at": cve.get("checked_at") or _ts(checks.updated_at),
+                         "high": cve.get("counts", {}).get("high", 0) if cve_complete else None,
+                         "critical": cve.get("counts", {}).get("critical", 0) if cve_complete else None,
+                         "findings": len(cve.get("findings", [])) if cve_complete else None,
+                         "error": cve.get("error"), "unrated": cve.get("unrated") if cve_complete else None} if cve else None),
+                "external": ({"status": external.get("status", "unknown"),
+                              "checked_at": external.get("checked_at") or _ts(checks.updated_at),
+                               "open_ports": external.get("open_ports") or ([] if keep_empty_ports else None),
+                               "new_ports": external.get("new_ports") or ([] if keep_empty_ports else None),
+                               "ports_complete": ports_complete,
+                               **({"checked_ports": "all"} if ports_complete else {}),
+                              "warnings": list(external.get("warnings", [])) + [
+                                  f"{cert['hostname']}:{cert['port']}: {warning}"
+                                   for cert in external.get("certificates", [])
+                                   for warning in (*cert.get("warnings", []), cert.get("error")) if warning
+                              ], "error": external.get("error")} if external else None),
                 "findings": {
                     "new": [_finding(r) for r in found if start <= r.detected_at < now],
                     "resolved": [_finding(r) for r in found if r.status in ("quarantined", "deleted", "ignored")

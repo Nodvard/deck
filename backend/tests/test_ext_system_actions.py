@@ -719,12 +719,15 @@ async def test_route_and_gate_refuse_bad_names_and_viewers_cannot_propose(client
 )
 async def test_forged_payloads_fail_in_the_executor(client, db_session, test_settings, monkeypatch, payload, error):
     """Der Payload liegt zwischen Vorschlag und Ausfuehrung in der DB -- der Executor prueft ihn selbst noch einmal."""
+    from nodvard_deck.models import User
+
     headers, host, commands = await _enable(client, db_session, test_settings, monkeypatch)
     ctx = get_extension_runtime().loaded["system"].ctx
     payload = {k: (host["id"] if v == "HOST" else v) for k, v in payload.items()}
-    with known_while([("user", "x")]):
+    user = await db_session.scalar(select(User).where(User.is_owner.is_(True)))
+    with known_while([("user", user.id)]):
         decision = await ctx.actions.propose(ActionRequest(
-            action_type="system.service_restart", payload=payload, risk=Risk.MEDIUM, proposed_by=Actor.user("x", "x"),
+            action_type="system.service_restart", payload=payload, risk=Risk.MEDIUM, proposed_by=Actor.user(user.id),
             reason="Test",
         ))
     approved = await client.post(f"/api/v1/actions/{decision.action_id}/approve", headers=headers)

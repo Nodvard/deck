@@ -5,12 +5,23 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from .sysinfo import DF_CMD, VIRT_CMD, df_state, is_lxc, is_pve_config_fs, parse_network_mounts
+from .sysinfo import (
+    CPU_SAMPLE_CMD,
+    DF_CMD,
+    VIRT_CMD,
+    cpu_counters,
+    cpu_deltas,
+    df_state,
+    has_lxcfs_cpu,
+    is_lxc,
+    is_pve_config_fs,
+    parse_network_mounts,
+)
 
 # Raten (CPU, Platten- und Netz-Durchsatz, Prozess-CPU) brauchen zwei Messpunkte: Das Skript liest die Zähler, schläft 1
 # s und liest sie erneut. Die echte Zeitspanne kommt aus `/proc/uptime`, nicht aus der Annahme „genau 1 s“.
 _SNAPSHOT = r"""echo @@t{n}; cut -d' ' -f1 /proc/uptime
-echo @@stat{n}; grep '^cpu' /proc/stat
+read_cpu stat{n} grep '^cpu'
 echo @@net{n}; tail -n +3 /proc/net/dev
 echo @@dsk{n}; cat /proc/diskstats
 echo @@proc{n}; cat /proc/[0-9]*/stat 2>/dev/null
@@ -18,6 +29,7 @@ echo @@proc{n}; cat /proc/[0-9]*/stat 2>/dev/null
 
 LIVE_SCRIPT = (
     VIRT_CMD
+    + CPU_SAMPLE_CMD
     + _SNAPSHOT.format(n=0)
     + "sleep 1\n"
     + _SNAPSHOT.format(n=1)
@@ -71,16 +83,16 @@ def _cpu_lines(lines: list[str]) -> dict[str, list[int]]:
     out: dict[str, list[int]] = {}
     for line in lines:
         parts = line.split()
-        if parts and parts[0].startswith("cpu"):
-            out[parts[0]] = [int(v) for v in parts[1:] if v.isdigit()]
+        if parts and re.fullmatch(r"cpu[0-9]{0,10}", parts[0]):
+            out[parts[0]] = cpu_counters(parts[1:])
     return out
 
 
 def _cpu_usage(a: list[int], b: list[int]) -> dict[str, float] | None:
     """Felder von `/proc/stat`: user nice system idle iowait irq softirq steal ..."""
-    if len(a) < 5 or len(b) < 5:
+    delta = cpu_deltas(a, b)
+    if len(delta) < 5:
         return None
-    delta = [y - x for x, y in zip(a, b)]
     total = sum(delta[:8])
     if total <= 0:
         return None
@@ -196,18 +208,19 @@ def parse_live(text: str, *, host: Any = None) -> dict[str, Any]:
 
     # CPU gesamt + je Kern
     c0, c1 = _cpu_lines(s.get("stat0", [])), _cpu_lines(s.get("stat1", []))
-    total = _cpu_usage(c0.get("cpu", []), c1.get("cpu", [])) if "cpu" in c0 and "cpu" in c1 else None
+    cpu_available = not lxc or has_lxcfs_cpu(s)
+    total = _cpu_usage(c0.get("cpu", []), c1.get("cpu", [])) if cpu_available else None
     freqs: dict[str, float] = {}
     for line in s.get("freq", []):
         parts = line.split()
         if len(parts) == 2 and parts[1].isdigit():
             freqs[parts[0]] = round(int(parts[1]) / 1000)
     cores = []
-    for name in sorted((k for k in c1 if k != "cpu" and k in c0), key=lambda k: int(k[3:]) if k[3:].isdigit() else 0):
-        usage = _cpu_usage(c0[name], c1[name])
+    for name in sorted((k for k in c1 if k != "cpu" and k in c0), key=lambda k: int(k[3:])):
+        usage = _cpu_usage(c0[name], c1[name]) if cpu_available else None
         core_id = name[3:]
-        cores.append({"id": int(core_id) if core_id.isdigit() else core_id,
-                      "percent": usage["percent"] if usage and not lxc else None,
+        cores.append({"id": int(core_id),
+                      "percent": usage["percent"] if usage else None,
                       "freq_mhz": None if lxc else freqs.get(core_id)})
     model_line = (s.get("model") or [""])[0]
     load = [v for v in (_float(x) for x in ((s.get("load") or [""])[0].split()[:3])) if v is not None]
@@ -308,7 +321,7 @@ def parse_live(text: str, *, host: Any = None) -> dict[str, Any]:
         "cpu": {
             "model": model_line.split(":", 1)[1].strip() if ":" in model_line else None,
             "cores": len(cores),
-            "total": None if lxc else total,
+            "total": total,
             "per_core": cores,
             "load": [] if lxc else load,
         },

@@ -21,7 +21,11 @@ Fedora uses public Bodhi security advisories because no official OVAL/CSAF feed 
 published security updates; unpublished fixes and advisories without identifiable CVEs are not fully covered.
 Debian matches use the distribution codename; Ubuntu uses the official JSON data in the OSV archive.
 Ubuntu Pro/ESM data is kept separate from regular Ubuntu packages. Releases for which only Pro data remains
-are reported as unsupported. RHEL 8 and 9 use OVAL including unfixed vulnerabilities; RHEL 10 and later use
+are reported as unsupported. For Ubuntu, Shield also processes larger security archives and limits the memory used by
+individual entries. If data for an Ubuntu release is missing, exceeds its memory limit or takes too long to unpack, the
+archive remains available for other servers; on an abort, Shield states the reason and what you can do. If the archive
+is damaged or contains invalid version data for an installed package, Shield downloads it again on the next check.
+RHEL 8 and 9 use OVAL including unfixed vulnerabilities; RHEL 10 and later use
 published CSAF security advisories. Those advisories do not fully cover unfixed vulnerabilities.
 OVAL rules that cannot be evaluated from package inventory and ambiguous product variants are reported as
 check problems. Third party packages and unsupported distribution releases may fall outside the data sources.
@@ -65,6 +69,68 @@ This can be undone, but it can also hit a file a program still needs.
 If Shield has already done work (scans, findings, audits, intrusion protection or incidents), nothing changes: Deck
 explicitly stores the previous value "on" on the first start of the new version. Saved settings alone do not count,
 and where Shield has never checked anything, the new default "off" applies. A saved value is never overwritten.
+
+## Virus scans, finding list and exclusions
+
+You can set the time limit for deep scans in Shield settings from 1 to 168 hours; the default remains 4 hours. After an
+SSH timeout, Deck warns you if the scan may still be running on the server. Scan aborts name a confirmed SSH
+disconnect, a Deck restart or a time limit, and show the reason in the scan list, the finding note and the push
+notification. Without a clear indication, the reason stays unknown. If the server rejects the SSH session or command,
+or drops the connection while opening the session, Shield reports a failed scan start. The raw output of virus scans is
+only visible with the permission to run server commands.
+
+Shield loads finding lists in pages of at most 1000 entries. Many findings on one server do not push findings from
+other servers out of the filtered list. Loading more entries stays gap-free even when another session closes already
+loaded findings. If loading more fails, the loaded findings remain usable and you can retry the request.
+
+Shield also reads findings from the real-time watcher during a deep scan. In the quarantine view, you can switch the
+virus watcher per server to interval mode and back to real-time. After changing the SSH target, or for an older watcher
+without a stored SSH target, admins can clear the binding there after confirming that the previous watcher is stopped,
+and then re-enable real-time scanning. Shield closes open findings in excluded folders across all servers and marks
+them in the overview; when you remove the exclusion, Shield reopens them unless an active finding already exists for
+the same file. Findings reopened with "Wieder beachten" stay open after saving other settings and after a restart.
+Findings with an unsafe file path stay open even in excluded folders and show their warning alongside any quarantine
+note. An exclusion for `/` prevents moving files to quarantine. To avoid false positives from bundled pentest tools,
+you can exclude their preset folders, including Kali ExploitDB files, after confirmation; Shield checks ownership,
+write permissions and mounted filesystems for the checked SSH target first.
+
+Shield reports ClamAV and Lynis as installed only with valid version output and shows the system service separately,
+including automatic signature updates under OpenRC. If a signature update fails, Shield shows its own error message. On
+servers with OpenRC or without a supported system service, Shield shows how to update signatures manually.
+
+## Update search, Update Center and daily report
+
+The update search uses fixed messages for connection errors. Its time limit also covers the extra check of the Deck
+server. If a server does not answer during the package or Deck check, the search ends with a visible timeout reason; if
+the SSH connection setup itself hangs, the search can still take longer. Failed checks also appear as errors in the job
+status. Saved errors of skipped servers do not fail the daily job and are marked as saved states in the daily report.
+Incomplete or unreadable package check results do not replace the last known update state; Shield names the server and
+the affected check step.
+
+Shield allows at most one open update action per server. A manually started update job follows the approval rules of
+the Update Center, waits for immediately approved installations one after another and handles the Deck server last. If a
+server answers too late during Deck detection, automatic updates continue for the remaining servers. While a triggered
+reboot is pending, Shield does not start a package installation on that server. The Update Center also shows pending
+reboots for servers whose package state has never been checked. A deferred reboot stays subject to approval until a
+check started after the stored update completion no longer reports a reboot need. Before every automatic reboot, Shield
+checks the latest package run again; a running or failed package run also pauses a deferred reboot.
+
+All Shield jobs, including the weekly report, require the Shield management permission when started from the job list.
+Virus scans, the real-time watcher and automatic updates additionally require the server execution permission. For
+helper calls, Shield verifies the installed helper script against the checksum of bundled version 39; version 31 is no
+longer accepted even when querying running updates. If the server account is only allowed to use `sudo` for the Shield
+helper, run the server setup command again to update the helper to version 39.
+
+## Port checks and container port approvals
+
+Shield groups changing high ports of a detected Home Assistant container per protocol. Additional public ports trigger
+a warning until you explicitly approve the port group; approving a local notice allows local ports. Shield ties port
+approvals to the Docker container ID and requires proof that the observed socket belongs to the container. New
+instances and old approvals by name require a new confirmation.
+
+Old single-port approvals apply locally only if Shield first observes the port locally; if the port becomes reachable on
+the network, Shield warns you. If a standalone service takes over a container port, Shield reports it. If the port check
+fails, Shield keeps the stored state and shows the error in the security tile and the morning briefing.
 
 ## Nodvard AI: configure a provider
 

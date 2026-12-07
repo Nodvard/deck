@@ -23,6 +23,7 @@ interface PendingConfirm {
 interface PendingPrompt {
   message: string;
   defaultValue: string;
+  options: NodvardDeckPromptOptions;
   resolve: (value: string | null) => void;
 }
 
@@ -43,7 +44,7 @@ interface DialogsState {
   promptPending: PendingPrompt | null;
   identityPending: PendingIdentity | null;
   requestConfirm: (message: string, options: ConfirmOptions) => Promise<boolean>;
-  requestPrompt: (message: string, defaultValue: string) => Promise<string | null>;
+  requestPrompt: (message: string, defaultValue: string, options?: NodvardDeckPromptOptions) => Promise<string | null>;
   requestIdentity: (message: string, twoFactor: boolean) => Promise<IdentityConfirmation | null>;
   settleConfirm: (value: boolean) => void;
   settlePrompt: (value: string | null) => void;
@@ -65,10 +66,10 @@ export const useDialogsStore = create<DialogsState>((set, get) => ({
       set({ confirmPending: { message, options, resolve } });
     }),
 
-  requestPrompt: (message, defaultValue) =>
+  requestPrompt: (message, defaultValue, options = {}) =>
     new Promise<string | null>((resolve) => {
       get().promptPending?.resolve(null);
-      set({ promptPending: { message, defaultValue, resolve } });
+      set({ promptPending: { message, defaultValue, options, resolve } });
     }),
 
   requestIdentity: (message, twoFactor) =>
@@ -114,11 +115,10 @@ export function confirmDialog(message: string, options: ConfirmOptions = {}): Pr
 }
 
 /**
- * Ersatz für `window.prompt(message, defaultValue)`. Gibt `null` bei Abbruch zurück, sonst den getrimmten Text; ein
- * leerer Text gilt als Abbruch (`null`), wie bei `window.prompt()`.
+ * Gibt den getrimmten Text zurück, mit `preserveWhitespace` den unveränderten Text und bei leerer Eingabe oder Abbruch `null`.
  */
-export function promptDialog(message: string, defaultValue = ""): Promise<string | null> {
-  return useDialogsStore.getState().requestPrompt(message, defaultValue);
+export function promptDialog(message: string, defaultValue = "", options?: NodvardDeckPromptOptions): Promise<string | null> {
+  return useDialogsStore.getState().requestPrompt(message, defaultValue, options);
 }
 
 /**

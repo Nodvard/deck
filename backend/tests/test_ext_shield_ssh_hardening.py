@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 import asyncssh
 import httpx
 import pytest
+from shield_test_helpers import FakeActions
 import test_ext_shield_root_helper_ssh as root_helper_ssh
 from fastapi import FastAPI
 from nodvard_sdk import ActionRequest, Actor, Host, Risk
@@ -78,7 +79,7 @@ def setup(monkeypatch, ssh_module):
 
     ctx = SimpleNamespace(exec=SimpleNamespace(ssh_session=connect), hosts=SimpleNamespace(get=AsyncMock(return_value=host)),
                           audit=SimpleNamespace(log=AsyncMock()), api=SimpleNamespace(current_actor=lambda: Actor.user("u1", "nico")),
-                          actions=SimpleNamespace(propose=AsyncMock(return_value=SimpleNamespace(action_id="a1", status=SimpleNamespace(value="proposed")))))
+                          actions=FakeActions(propose=AsyncMock(return_value=SimpleNamespace(action_id="a1", status=SimpleNamespace(value="proposed")))))
     return ssh_module.SshHardening(ctx), session, ctx
 
 
@@ -469,7 +470,7 @@ async def test_add_key_uses_existing_login_with_real_ssh(
         ctx = SimpleNamespace(
             exec=handle, hosts=SimpleNamespace(get=AsyncMock(return_value=sdk_host)),
             audit=SimpleNamespace(log=AsyncMock()), api=ApiHandle(loaded, _PermissionChecker("shield", ["hosts.read", "hosts.execute"])),
-            actions=SimpleNamespace(propose=AsyncMock()),
+            actions=FakeActions(propose=AsyncMock()),
         )
 
         async def propose(req):

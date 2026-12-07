@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from shield_test_helpers import FakeActions
 from exec_gate_helpers import ReadingExec, execute_approved
 from nodvard_deck.core.deny_patterns import match_deny_patterns
 from nodvard_deck.core.ssh_identity import ssh_identity
@@ -369,7 +370,7 @@ class _Ctx:
         self.exec = ReadingExec(ext_id="shield", run=self._run)
         self.exec.run_argv = self._run_argv
         self.db = SimpleNamespace(session=self._session)
-        self.actions = SimpleNamespace(propose=self._propose)
+        self.actions = FakeActions(propose=self._propose)
         self.settings = SimpleNamespace(get=self._settings)
         self.ws = SimpleNamespace(broadcast=self._noop)
         self.audit = SimpleNamespace(log=self._noop)

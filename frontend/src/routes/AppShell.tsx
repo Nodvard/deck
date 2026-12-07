@@ -116,7 +116,7 @@ export function AppShell() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   useCommandPaletteHotkey(setPaletteOpen);
 
-  // Handy/Tablet: die Seitenleiste ist ein ausklappbares Menü (unter 1024 px).
+  // Handy/Tablet: die Seitenleiste ist ein ausklappbares Menü (unter 900 px).
   // Bei jeder Navigation (auch Tippen auf den Eintrag der schon offenen Seite: gleiche
   // Adresse, aber neuer `location.key`) und mit Esc klappt es wieder zu.
   const [menuOpen, setMenuOpen] = useState(false);
@@ -179,23 +179,23 @@ export function AppShell() {
   return (
     <div className="flex h-screen supports-[height:100dvh]:h-dvh bg-[var(--color-background)] text-[var(--color-text)]">
       {menuOpen && (
-        <div className="fixed inset-0 z-30 bg-scrim/60 backdrop-blur-sm lg:hidden" onClick={() => setMenuOpen(false)} aria-hidden="true" data-testid="menu-backdrop" />
+        <div className="fixed inset-0 z-30 bg-scrim/60 backdrop-blur-sm min-[900px]:hidden" onClick={() => setMenuOpen(false)} aria-hidden="true" data-testid="menu-backdrop" />
       )}
       <aside
         id="hauptmenue"
-        className={`fixed inset-y-0 left-0 z-40 flex w-72 max-w-[85vw] flex-none flex-col border-r border-[var(--color-line)] bg-[var(--color-side)] shadow-2xl shadow-scrim/60 transition-transform duration-200 lg:static lg:z-auto lg:w-60 lg:translate-x-0 lg:shadow-none ${
+        className={`fixed inset-y-0 left-0 z-40 flex w-72 max-w-[85vw] flex-none flex-col border-r border-[var(--color-line)] bg-[var(--color-side)] shadow-2xl shadow-scrim/60 transition-transform duration-200 min-[900px]:static min-[900px]:z-auto min-[900px]:w-60 min-[900px]:translate-x-0 min-[900px]:shadow-none ${
           menuOpen ? "translate-x-0" : "-translate-x-full"
         }`}
       >
         <button
           type="button"
           onClick={() => setMenuOpen(false)}
-          className="absolute right-3 top-5 rounded-md p-1.5 text-white/60 hover:bg-white/10 hover:text-white lg:hidden"
+          className="absolute right-3 top-5 rounded-md p-1.5 text-white/60 hover:bg-white/10 hover:text-white min-[900px]:hidden"
           aria-label="Menü schließen"
         >
           <X size={18} />
         </button>
-        <Link to="/" className="flex items-center gap-3 pb-4 pl-4 pr-12 pt-5 lg:pr-4">
+        <Link to="/" className="flex items-center gap-3 pb-4 pl-4 pr-12 pt-5 min-[900px]:pr-4">
           {logoUrl ? (
             <img src={logoUrl} alt="" className="h-9 w-9 rounded-xl object-contain" />
           ) : (
@@ -275,7 +275,7 @@ export function AppShell() {
           <button
             type="button"
             onClick={() => setMenuOpen(true)}
-            className="rounded-lg p-2 text-white/70 hover:bg-white/5 hover:text-white lg:hidden"
+            className="rounded-lg p-2 text-white/70 hover:bg-white/5 hover:text-white min-[900px]:hidden"
             aria-label="Menü öffnen"
             aria-controls="hauptmenue"
             aria-expanded={menuOpen}

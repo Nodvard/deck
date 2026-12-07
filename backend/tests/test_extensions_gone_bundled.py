@@ -47,6 +47,39 @@ async def _start_without(db_session, test_settings, state: str):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("present", [True, False])
+async def test_network_clears_an_old_not_found_error(client, db_session, test_settings, present):
+    from nodvard_deck.db import utcnow
+    from nodvard_deck.ext.runtime import reset_extension_runtime
+    from nodvard_deck.main import app
+    from nodvard_deck.models import ExtensionRecord
+
+    headers = await _owner_header(client)
+    saved = {"hinweis_gelesen": True}
+    db_session.add(ExtensionRecord(
+        id="network", version="0.1.0", api_version="0.1.0", state="enabled", source="bundled",
+        manifest={"id": "network", "name": "Netzwerk"}, settings=saved,
+        last_error="Die Erweiterung wurde nicht gefunden.", last_error_at=utcnow(),
+    ))
+    await db_session.commit()
+    reset_extension_runtime()
+    test_settings.extensions_dir = EXTENSIONS_DIR if present else Path(test_settings.data_dir) / "leer"
+    await extensions_service.discover_and_sync(db_session, test_settings)
+    await extensions_service.load_enabled_from_registry(app, db_session, test_settings)
+    await db_session.commit()
+
+    response = await client.get("/api/v1/extensions", headers=headers)
+    assert response.status_code == 200
+    network = next(row for row in response.json() if row["id"] == "network")
+    assert (network["state"], network["last_error"], network["unavailable"]) == ("enabled", None, not present)
+    record = await db_session.get(ExtensionRecord, "network")
+    assert record.last_error_at is None
+    assert record.settings == saved
+    pages = (await client.get("/api/v1/pages", headers=headers)).json()
+    assert any(page["ext_id"] == "network" and page["component"] == "NetworkPage" for page in pages) is present
+
+
+@pytest.mark.asyncio
 async def test_switched_off_leftover_is_not_listed_and_comes_back_with_the_module(client, db_session, test_settings):
     from nodvard_deck.ext.runtime import reset_extension_runtime
 

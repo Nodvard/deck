@@ -259,6 +259,17 @@ def test_known_while_counts_only_people_and_ends_with_the_block():
     assert not known_actors.is_known("user", "u-1")
 
 
+def test_a_new_login_replaces_the_previous_user():
+    from nodvard_deck.core import known_actors
+
+    with known_actors.known_while(()):
+        known_actors.add_user("u-1")
+        known_actors.add_user("u-2")
+        assert known_actors.user_ids() == frozenset({"u-2"})
+        assert not known_actors.is_known("user", "u-1")
+        assert known_actors.is_known("user", "u-2")
+
+
 def test_known_while_replaces_who_was_known_before():
     from nodvard_deck.core import known_actors
 

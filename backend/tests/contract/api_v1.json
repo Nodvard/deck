@@ -8376,6 +8376,35 @@
          "certificates_checked_at": {
           "type": "null|number"
          },
+         "checks_recorded": {
+          "type": "boolean"
+         },
+         "cve": {
+          "fields": {
+           "checked_at": {
+            "type": "number"
+           },
+           "critical": {
+            "type": "integer|null"
+           },
+           "error": {
+            "type": "null|string"
+           },
+           "findings": {
+            "type": "integer|null"
+           },
+           "high": {
+            "type": "integer|null"
+           },
+           "status": {
+            "type": "string"
+           },
+           "unrated": {
+            "type": "null|object"
+           }
+          },
+          "type": "null|object"
+         },
          "events": {
           "items": {
            "fields": {
@@ -8421,6 +8450,35 @@
            "type": "object"
           },
           "type": "array|null"
+         },
+         "external": {
+          "fields": {
+           "checked_at": {
+            "type": "number"
+           },
+           "error": {
+            "type": "null|string"
+           },
+           "new_ports": {
+            "type": "array|null"
+           },
+           "open_ports": {
+            "type": "array|null"
+           },
+           "ports_complete": {
+            "type": "boolean|null"
+           },
+           "status": {
+            "type": "string"
+           },
+           "warnings": {
+            "items": {
+             "type": "string"
+            },
+            "type": "array"
+           }
+          },
+          "type": "null|object"
          },
          "fail2ban": {
           "fields": {
@@ -12919,6 +12977,35 @@
          "certificates_checked_at": {
           "type": "null|number"
          },
+         "checks_recorded": {
+          "type": "boolean"
+         },
+         "cve": {
+          "fields": {
+           "checked_at": {
+            "type": "number"
+           },
+           "critical": {
+            "type": "integer|null"
+           },
+           "error": {
+            "type": "null|string"
+           },
+           "findings": {
+            "type": "integer|null"
+           },
+           "high": {
+            "type": "integer|null"
+           },
+           "status": {
+            "type": "string"
+           },
+           "unrated": {
+            "type": "null|object"
+           }
+          },
+          "type": "null|object"
+         },
          "events": {
           "items": {
            "fields": {
@@ -12964,6 +13051,35 @@
            "type": "object"
           },
           "type": "array|null"
+         },
+         "external": {
+          "fields": {
+           "checked_at": {
+            "type": "number"
+           },
+           "error": {
+            "type": "null|string"
+           },
+           "new_ports": {
+            "type": "array|null"
+           },
+           "open_ports": {
+            "type": "array|null"
+           },
+           "ports_complete": {
+            "type": "boolean|null"
+           },
+           "status": {
+            "type": "string"
+           },
+           "warnings": {
+            "items": {
+             "type": "string"
+            },
+            "type": "array"
+           }
+          },
+          "type": "null|object"
          },
          "fail2ban": {
           "fields": {
@@ -28248,6 +28364,9 @@
        "required": true,
        "type": "string"
       },
+      "current_password": {
+       "type": "string"
+      },
       "fingerprint": {
        "type": "null|string"
       },
@@ -28256,6 +28375,9 @@
       },
       "password": {
        "required": true,
+       "type": "string"
+      },
+      "totp_code": {
        "type": "string"
       },
       "username": {
@@ -28307,6 +28429,60 @@
      "fields": {
       "base_url": {
        "required": true,
+       "type": "string"
+      }
+     },
+     "type": "object"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "any"
+    }
+   }
+  },
+  "POST /api/v1/ext/proxmox/connect/confirm": {
+   "body": {
+    "content_type": "application/json",
+    "required": true,
+    "schema": {
+     "additional_properties": false,
+     "fields": {
+      "current_password": {
+       "type": "string"
+      },
+      "flow": {
+       "required": true,
+       "type": "string"
+      },
+      "totp_code": {
        "type": "string"
       }
      },

@@ -38,9 +38,11 @@ a password (Nodvard Deck then runs the same command).
     away. The **hardening audit** runs in the background on the server with low priority and can take from a few
     minutes to over an hour, depending on the server (limit 3 hours). Right after the click the server shows
     "Audit running since …" („Audit läuft seit …“), a second click does not start a second audit, and the dashboard
-    may restart in the meantime. The most common Lynis findings get a German title in the result; a click shows what it
-    means and what you can do (much of it is deliberately not needed in a home network, and the text says so). At the top,
-    "Deine wichtigsten Baustellen" lists at most five findings with the biggest effect on the servers shown. The logs
+    may restart in the meantime. The most common Lynis findings get a German title in the result; a click shows "What
+    does this mean?" („Was heißt das?“) and "What can you do?" („Was kannst du tun?“) (much of it is deliberately not
+    needed in a home network, and the text says so). At the top, "Your top priorities" („Deine wichtigsten Baustellen“)
+    lists at most five findings with the biggest effect on the servers shown, together with the servers on which they
+    occur. The logs
     are kept on the server under `/var/lib/nodvard-shield-audit/`. Scans and the
     real-time guard never run at the same time on a server; for this lock Shield creates a small folder there:
     `/run/nodvard-shield` (as root) or `~/.nodvard-shield`. Quarantine currently lives under `/var/lib/nexus-quarantine/`.
@@ -132,8 +134,8 @@ That depends on which modules need root on this server.
   names the folder, the reason and the fix (such as `chmod g-w /usr/local/lib` or `mkdir -p /usr/local/lib`) and ends
   with an error; "Mit Passwort einrichten" (set up with password) shows the same
   lines. Older Debian lets the group staff write to `/usr/local` and `/usr/local/lib`; there, as root,
-  `chmod g-w /usr/local /usr/local/lib` helps. Fix the reason or, unless sudo is missing, choose "Volle
-  Rechte" and set up again. "Volle Rechte" does not help Docker in the "operate only" mode: it works only through its
+  `chmod g-w /usr/local /usr/local/lib` helps. Fix the reason or, unless sudo is missing, choose "Full rights" („Volle
+  Rechte“) and set up again. "Full rights" does not help Docker in the "operate only" mode: it works only through its
   helper script, and the command says so.
 - **Full rights:** If a module needs root and has no helper script, or if you tick "Volle Rechte" (full rights) under
   "Erweitert" (advanced), the full rule is added. You only need that tick box if you start your own commands with sudo
@@ -145,9 +147,9 @@ That depends on which modules need root on this server.
 
 The command only takes back a full rule that is already there if you explicitly ask for it: a server that has one
 keeps running as before, even if you run the command there again. To get rid of it, run the command once more first and
-press "Verbindung prüfen". Once every helper script has its own rule, "Root-Rechte" turns yellow with "sudo ohne
+press "Check connection" („Verbindung prüfen“). Once every helper script has its own rule, "Root rights" („Root-Rechte“) turns yellow with "sudo ohne
 Passwort für alles ist hier nicht nötig. Die Hilfsskripte reichen." (sudo without a password for everything is not
-needed here; the helper scripts are enough), and a subtle hint appears under "Braucht Aufmerksamkeit" on the overview
+needed here; the helper scripts are enough), and a subtle hint appears under "Needs attention" („Braucht Aufmerksamkeit“) on the overview
 (checked every 6 hours, hidden with ×). The hint leads to the setup command, where "Volle sudo-Regel entfernen" (remove
 the full sudo rule) is already ticked under "Erweitert". Run the command (paste it yourself or use "Mit Passwort
 einrichten") and check again: "Root-Rechte" then says "sudo erlaubt nur die Hilfsskripte der Module, keine volle Regel.
@@ -173,7 +175,7 @@ Afterwards your own commands with sudo through Nodvard Deck no longer work. If a
 helper scripts, the modules only get root there again once you set the server up once more; the overview tells you.
 
 If you want the full rule back, set the server up again with "Volle Rechte". If you need it for your own commands with
-sudo, tick "Volle sudo-Regel gewollt" (full sudo rule wanted) under "Bearbeiten", "Erweitert" for that server:
+sudo, tick "Volle sudo-Regel gewollt" (full sudo rule wanted) under "Edit" („Bearbeiten“), "Advanced" („Erweitert“) for that server:
 "Root-Rechte" then stays green and the hint does not appear. If no module needs root on the server at all, the command
 brings no helper scripts and therefore cannot remove the rule. If you then do not need sudo for your own commands through
 Nodvard Deck, delete it yourself (`sudo rm /etc/sudoers.d/nodvard-<user>`, on older servers `lattice-<user>`).
@@ -261,16 +263,18 @@ and size. The script never prints the content of those files.
 
 If a server that is already set up with the docker group or the full sudo rule
 gets the tag `docker-bedienen` instead of `docker`, it keeps both. The setup command takes back neither the group nor the
-rule, so the login is still practically root there. "Verbindung prüfen" shows this in the items "Nur bedienen: Zugang nicht
-in der Gruppe docker" and "Nur bedienen: keine volle sudo-Regel" (yellow). If the login is `root`, "operate only"
-restricts nothing; then "Nur bedienen: Zugang ist nicht root" is yellow, and the login needs a user of its own. If a server
+rule, so the login is still practically root there. "Check connection" („Verbindung prüfen“) shows this in the items
+"Operate only: login not in the docker group" („Nur bedienen: Zugang nicht in der Gruppe docker“) and "Operate only: no
+full sudo rule" („Nur bedienen: keine volle sudo-Regel“) (yellow). If the login is `root`, "operate only"
+restricts nothing; then "Operate only: login is not root" („Nur bedienen: Zugang ist nicht root“) is yellow, and the
+login needs a user of its own. If a server
 has both tags (`docker` and `docker-bedienen`), it is a full Docker server: the items "Nur bedienen: …" and the helper
 script `docker-root` do not apply there, Docker runs through the docker group.
 To switch:
 
 1. Run the setup command once more with "root rights without a password". It puts `docker-root` in place and no longer
    offers the docker group.
-2. "Verbindung prüfen": "Docker nur bedienen" must say that the helper script answers.
+2. "Check connection" („Verbindung prüfen“): "Docker operate only" („Docker nur bedienen“) must say that the helper script answers.
 3. Take the login out of the group: `sudo gpasswd -d <user> docker` (takes effect at the next login).
 4. If no other module needs full rights here, remove the full rule as described above.
 5. "Verbindung prüfen" once more: the check logs in afresh for this, so the "Nur bedienen: …" items turn green right

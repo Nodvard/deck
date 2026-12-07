@@ -23,6 +23,7 @@ COMMON_PORTS = (
     6379, 8000, 8006, 8080, 8443, 9000, 9090, 9200, 9443, 11211, 27017,
 )
 MAX_PORTS = 128
+MAX_SCAN_ADDRESSES = 2
 MAX_CERTIFICATES = 12
 MAX_PARALLEL = 128
 CONNECT_TIMEOUT_S = 1.5
@@ -34,6 +35,10 @@ HOST_TIMEOUT_S = (
     + math.ceil(MAX_CERTIFICATES / 2) * 4 * (TLS_TIMEOUT_S + 0.25) + 10
 )
 EXPIRY_WARNING_DAYS = 14
+PORT_SCAN_TIMEOUT_WARNING = "Die Portprüfung hat die Zeitgrenze erreicht."
+PORT_SCAN_LIMIT_WARNING = "Die Portprüfung wurde auf "
+PORTS_UNKNOWN_WARNING = "Ports haben nicht eindeutig geantwortet"
+PORTS_FILTERED_WARNING = "Ports haben nicht innerhalb der Frist geantwortet"
 
 
 def _port(value: Any) -> int | None:
@@ -100,7 +105,7 @@ async def _services(ctx: Any, host: Any) -> tuple[list[dict], list[str], bool]:
 
 def _targets(
     host: Any, services: list[dict], *, scan_all_ports: bool = False,
-) -> tuple[list[int], list[tuple[str, int]], list[str]]:
+) -> tuple[list[int], list[tuple[str, int]], list[str], bool]:
     ports: set[int] = set()
     certificates: set[tuple[str, int]] = set()
     notices: list[str] = []
@@ -129,14 +134,16 @@ def _targets(
                 certificates.add((hostname, port))
     if len(certificates) > MAX_CERTIFICATES:
         notices.append(f"Die Zertifikatsprüfung wurde auf {MAX_CERTIFICATES} Dienste begrenzt.")
+    ports_limited = False
     if scan_all_ports:
         selected_ports = sorted(ports) + [port for port in range(1, 65536) if port not in ports]
     else:
         ports.update(COMMON_PORTS)
-        if len(ports) > MAX_PORTS:
-            notices.append(f"Die Portprüfung wurde auf {MAX_PORTS} Ports begrenzt.")
+        ports_limited = len(ports) > MAX_PORTS
+        if ports_limited:
+            notices.append(f"{PORT_SCAN_LIMIT_WARNING}{MAX_PORTS} Ports begrenzt.")
         selected_ports = (sorted(COMMON_PORTS) + sorted(ports - set(COMMON_PORTS)))[:MAX_PORTS]
-    return selected_ports, sorted(certificates)[:MAX_CERTIFICATES], notices
+    return selected_ports, sorted(certificates)[:MAX_CERTIFICATES], notices, ports_limited
 
 
 async def _close(writer: asyncio.StreamWriter) -> None:
@@ -158,14 +165,18 @@ async def _connect(address: str, port: int) -> str:
     return "open"
 
 
-async def _scan_ports(address: str, ports: list[int], *, max_parallel: int | None = None) -> dict[int, str]:
+async def _scan_ports(
+    address: str, ports: list[int], *, max_parallel: int | None = None,
+) -> tuple[dict[int, str], bool]:
     # Einmal auflösen, damit ein DNS-Ausfall nicht für jeden Port erneut wartet.
     answers = await asyncio.wait_for(
         asyncio.get_running_loop().getaddrinfo(address, None, type=socket.SOCK_STREAM), CONNECT_TIMEOUT_S,
     )
-    addresses = list(dict.fromkeys(answer[4][0] for answer in answers))[:2]
-    if not addresses:
+    resolved_addresses = list(dict.fromkeys(answer[4][0] for answer in answers))
+    if not resolved_addresses:
         raise OSError("Die Serveradresse konnte nicht aufgelöst werden.")
+    addresses = resolved_addresses[:MAX_SCAN_ADDRESSES]
+    addresses_limited = len(resolved_addresses) > MAX_SCAN_ADDRESSES
     results = dict.fromkeys(ports, "unchecked")
     pending = iter(ports)
 
@@ -186,7 +197,7 @@ async def _scan_ports(address: str, ports: list[int], *, max_parallel: int | Non
                     tasks.create_task(worker())
     except TimeoutError:
         pass
-    return results
+    return results, addresses_limited
 
 
 def _pack_checked(ports: set[int]) -> str | list[int] | list[list[int]]:
@@ -370,7 +381,7 @@ async def check_host(
 ) -> dict:
     result: dict[str, Any] = {
         "status": "unavailable", "checked_at": time.time(), "open_ports": [], "new_ports": [],
-        "certificates": [], "warnings": [], "error": None, "checked_ports": [], "address": None,
+        "certificates": [], "warnings": [], "error": None, "checked_ports": [], "ports_complete": False, "address": None,
     }
     try:
         async with asyncio.timeout(HOST_TIMEOUT_S):
@@ -379,29 +390,39 @@ async def check_host(
                 result["error"] = "Der Server hat keine erreichbare Adresse oder wurde entfernt."
                 return result
             services, notices, catalog_complete = await _services(ctx, host)
-            ports, targets, limits = _targets(host, services, scan_all_ports=scan_all_ports)
+            ports, targets, limits, ports_limited = _targets(host, services, scan_all_ports=scan_all_ports)
             result["address"] = _address(host.address)
             result["warnings"].extend(notices + limits)
-            states = await _scan_ports(_address(host.address), ports, max_parallel=MAX_PARALLEL if scan_all_ports else 4)
+            states, addresses_limited = await _scan_ports(
+                result["address"], ports, max_parallel=MAX_PARALLEL if scan_all_ports else 4,
+            )
             checked = {port for port, state in states.items() if state != "unchecked"}
             result["checked_ports"] = _pack_checked(checked)
             result["open_ports"] = sorted(port for port, state in states.items() if state == "open")
             unchecked = sum(state == "unchecked" for state in states.values())
+            unknown = sum(state == "unknown" for state in states.values())
+            filtered = sum(state == "filtered" for state in states.values())
+            result["ports_complete"] = result["checked_ports"] == "all" and not (
+                ports_limited or addresses_limited or unchecked or unknown or filtered
+            )
+            if addresses_limited:
+                result["warnings"].append(
+                    f"{PORT_SCAN_LIMIT_WARNING}{MAX_SCAN_ADDRESSES} IP-Adressen begrenzt. "
+                    "Weitere erreichbare Ports können fehlen."
+                )
             if unchecked:
                 result["warnings"].append(
-                    f"Die Portprüfung hat die Zeitgrenze erreicht. {len(checked)} von {len(ports)} "
+                    f"{PORT_SCAN_TIMEOUT_WARNING} {len(checked)} von {len(ports)} "
                     "Ports wurden geprüft. Eine Firewall kann Anfragen verwerfen; auch ein langsames Netz kann "
                     "die Prüfung verzögern. Prüfe die Firewall-Regeln oder nutze die Prüfung gängiger Ports. "
                     "Weitere erreichbare Ports können fehlen. Bei erreichbarem Server wird das Teilergebnis "
                     "für spätere Vergleiche gespeichert."
                 )
-            unknown = sum(state == "unknown" for state in states.values())
-            filtered = sum(state == "filtered" for state in states.values())
             if unknown:
-                result["warnings"].append(f"{unknown} Ports haben nicht eindeutig geantwortet; sie gelten nicht als geschlossen.")
+                result["warnings"].append(f"{unknown} {PORTS_UNKNOWN_WARNING}; sie gelten nicht als geschlossen.")
             if filtered:
                 result["warnings"].append(
-                    f"{filtered} Ports haben nicht innerhalb der Frist geantwortet. Eine Firewall kann sie filtern; "
+                    f"{filtered} {PORTS_FILTERED_WARNING}. Eine Firewall kann sie filtern; "
                     "sie waren für Deck nicht erreichbar und gelten nicht als sicher geschlossen."
                 )
             if (

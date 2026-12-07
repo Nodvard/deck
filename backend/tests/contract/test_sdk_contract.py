@@ -48,6 +48,12 @@ def test_unterbrochene_aktionen_sind_im_vertrag():
         assert methods["finish_interrupted"] == {"action_id": True, "result": True}
 
 
+def test_rechtepruefung_ist_im_vertrag():
+    for snapshot in (_saved(), cl.build_sdk_snapshot()):
+        methods = snapshot["names"]["nodvard_sdk.context.ActionsHandle"]["methoden"]
+        assert methods["check_permissions"] == {"permissions": True}
+
+
 @pytest.mark.parametrize("name", ["nodvard_sdk.GuestReadError", "nodvard_sdk.types.GuestReadError"])
 def test_guest_read_error_ist_im_vertrag(name):
     for snapshot in (_saved(), cl.build_sdk_snapshot()):

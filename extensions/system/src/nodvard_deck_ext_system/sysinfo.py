@@ -10,6 +10,22 @@ VIRT_CMD = (
     "systemd-detect-virt --container 2>/dev/null; else cat /run/systemd/container 2>/dev/null; fi\n"
 )
 
+# Die Mount-ID der geöffneten Datei zählt auch bei überlagerten Einhängungen.
+CPU_SAMPLE_CMD = r"""read_cpu() (
+  echo @@cpu_source
+  awk '
+    NR == FNR { if ($1 == "mnt_id:") id = $2; next }
+    $1 == id && $5 == "/proc/stat" {
+      for (i = 7; i < NF; i++)
+        if ($i == "-") { print $(i + 1), $4, $1; break }
+    }
+  ' /proc/self/fdinfo/3 /proc/self/mountinfo
+  echo "@@$1"
+  shift
+  "$@" <&3
+) 2>/dev/null 3</proc/stat
+"""
+
 # Ohne root und ohne Änderung am Server: `apt list --upgradable` liest nur die vorhandenen Paketlisten (Stand der letzten
 # Aktualisierung durch den Server selbst). Einzige Ausnahme ist eine kurzlebige Datei von `mktemp` für `df`. Die
 # Abschnitte mit `@@name` sorgen dafür, dass ein fehlender Befehl (kein systemd, kein apt) nur seinen eigenen Abschnitt
@@ -49,7 +65,7 @@ echo @@hostname; hostname
 echo @@uptime; cut -d' ' -f1 /proc/uptime
 echo @@load; cut -d' ' -f1-3 /proc/loadavg
 echo @@cpus; nproc 2>/dev/null
-echo @@cpu; head -1 /proc/stat; sleep 1; head -1 /proc/stat
+read_cpu cpu head -n 1; sleep 1; read_cpu cpu head -n 1
 echo @@mem; grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo
 echo @@disks; {DF_CMD}
 echo @@failed; {FAILED_UNITS_CMD}
@@ -60,7 +76,10 @@ echo @@kernels; ls -1 /boot/vmlinuz-* 2>/dev/null | sed 's#.*/vmlinuz-##'
 echo @@temp; cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null
 echo @@end
 """
-SCRIPT = VIRT_CMD + _SCRIPT_TEMPLATE.replace("{DF_CMD}", DF_CMD).replace("{FAILED_UNITS_CMD}", FAILED_UNITS_CMD)
+SCRIPT = (
+    VIRT_CMD + CPU_SAMPLE_CMD
+    + _SCRIPT_TEMPLATE.replace("{DF_CMD}", DF_CMD).replace("{FAILED_UNITS_CMD}", FAILED_UNITS_CMD)
+)
 
 
 _KB = 1024
@@ -89,6 +108,15 @@ def is_lxc(sections: dict[str, list[str]], host: Any = None) -> bool:
     return getattr(host, "kind", None) == "lxc" or _first(sections, "virt") in ("lxc", "lxc-libvirt")
 
 
+def has_lxcfs_cpu(sections: dict[str, list[str]]) -> bool:
+    sources = sections.get("cpu_source", [])
+    return (
+        len(sources) == 2
+        and sources[0] == sources[1]
+        and re.fullmatch(r"fuse\.lxcfs /proc/stat [0-9]+", sources[0]) is not None
+    )
+
+
 def _float(value: str | None) -> float | None:
     try:
         return float(value) if value is not None else None
@@ -103,15 +131,14 @@ def _cpu_percent(lines: list[str]) -> float | None:
         parts = line.split()
         if not parts or parts[0] != "cpu":
             return None
-        values = [int(v) for v in parts[1:] if v.isdigit()]
-        if len(values) < 4:
-            return None
-        idle = values[3] + (values[4] if len(values) > 4 else 0)
-        samples.append((sum(values), idle))
+        samples.append(cpu_counters(parts[1:]))
     if len(samples) != 2:
         return None
-    total = samples[1][0] - samples[0][0]
-    idle = samples[1][1] - samples[0][1]
+    delta = cpu_deltas(*samples)
+    if len(delta) < 4:
+        return None
+    total = sum(delta)
+    idle = sum(delta[3:5])
     return round(100.0 * (total - idle) / total, 1) if total > 0 else None
 
 
@@ -150,6 +177,26 @@ def _disk_tone(percent: float) -> str:
 
 def _ascii_digits(text: str) -> bool:
     return text.isascii() and text.isdigit()
+
+
+def cpu_counters(fields: list[str]) -> list[int]:
+    """CPU-Zähler sind vorzeichenlose 64-Bit-Zahlen an festen Positionen."""
+    if not all(len(field) <= 20 and _ascii_digits(field) for field in fields):
+        return []
+    return [int(field) for field in fields]
+
+
+def cpu_deltas(before: list[int], after: list[int]) -> list[int]:
+    if len(before) != len(after):
+        return []
+    delta = [end - start for start, end in zip(before, after)]
+    if any(value < 0 for index, value in enumerate(delta) if index != 4):
+        return []
+    if len(delta) > 4 and delta[4] < 0:
+        # Linux kann iowait nach unten korrigieren. Die Korrektur zählt zur Leerlaufzeit.
+        delta[3] = max(0, delta[3] + delta[4])
+        delta[4] = 0
+    return delta
 
 
 def is_pve_config_fs(fstype: str, mount: str) -> bool:
@@ -201,6 +248,7 @@ def df_state(sections: dict[str, list[str]]) -> dict[str, Any]:
 def parse_system_info(text: str, *, host: Any = None) -> dict[str, Any]:
     s = _sections(text)
     lxc = is_lxc(s, host)
+    cpu = _cpu_percent(s.get("cpu", [])) if not lxc or has_lxcfs_cpu(s) else None
     mem = {}
     for line in s.get("mem", []):
         key, _, rest = line.partition(":")
@@ -236,7 +284,7 @@ def parse_system_info(text: str, *, host: Any = None) -> dict[str, Any]:
         "uptime_s": int(uptime) if uptime is not None else None,
         "load": [] if lxc else [v for v in load if v is not None],
         "cpus": int(cpus) if cpus and cpus.isdigit() else None,
-        "cpu_percent": None if lxc else _cpu_percent(s.get("cpu", [])),
+        "cpu_percent": cpu,
         "mem_total": mem.get("MemTotal"),
         "mem_available": mem.get("MemAvailable"),
         "swap_total": mem.get("SwapTotal"),

@@ -70,6 +70,19 @@ async def test_api_schnappschuss_ist_aktuell(current):
     assert cl.dump_json(current) == cl.dump_json(saved), "\n\n" + cl.stale_message("API", saved, current, "endpoints")
 
 
+async def test_wochenbericht_enthaelt_pruefergebnisse_auch_unter_alter_adresse(current):
+    manifest = tomllib.loads((REPO_EXTENSIONS_DIR / "shield" / "extension.toml").read_text(encoding="utf-8"))
+    extension = manifest["extension"]
+    endpoints = _saved()["endpoints"]
+    for ext_id in (extension["id"], *extension["legacy_ids"]):
+        endpoint = f"GET /api/v1/ext/{ext_id}/reports/{{report_id}}"
+        saved = endpoints[endpoint]
+        assert saved == current["endpoints"][endpoint]
+        fields = saved["responses"]["200"]["fields"]["hosts"]["items"]["fields"]
+        assert {"checks_recorded", "cve", "external"} <= fields.keys()
+        assert fields["cve"]["fields"]["unrated"]["type"] == "null|object"
+
+
 async def test_extension_routen_sind_im_schnappschuss(current, current_routes):
     """Der Vertrag enthält Kernrouten und Erweiterungsrouten mit ihren Präfixen."""
     assert any("/api/v1/ext/" in key for key in current["endpoints"])

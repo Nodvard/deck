@@ -10,6 +10,31 @@ shown inside Nodvard Deck under *Settings → About Nodvard Deck*. This file is 
 
 ## [Unreleased]
 
+## [0.15.2] – 2026-12-07
+
+A bugfix release without new features. Shield quick scans get more time on large servers, folder exclusions can be
+edited, and server health shows CPU usage of LXC containers.
+
+### Security
+
+- Replacing stored credentials when connecting Proxmox VE with a password requires your own password and, if enabled, the two-factor code.
+- Manually started Shield scan jobs check the permission to run server commands and show quarantine actions only with it.
+- New approvals for Deck updates are valid for at most 90 days; approvals already issued stay valid until they expire.
+- The public export checks file names and contents more thoroughly and rejects links and local key, configuration and database files.
+- Installations from source use only the tested HTTP and WebSocket library versions.
+
+### Fixed
+
+- Shield quick scans get more time and can check folders one by one with visible progress. If the server reports a scan timeout, Shield shows the returned findings and warnings about missing folders or incomplete checks in the scan history. If no SSH response arrives, only results and warnings from earlier scan sections are kept.
+- "Exclude folder" lets you change the suggested path or choose a parent folder.
+- The Shield real-time guard reports findings during other scans; findings already in quarantine no longer show up as open again.
+- The Shield weekly report and SSH check mark uncertain counts as unknown and name the reason for failures.
+- Server health shows CPU usage of LXC containers in total and per core.
+- Action proposals check the permissions of the signed-in account; backup jobs can be managed with the settings permission.
+- Empty patterns for blocked commands and empty file searches show a hint.
+- The menu switches to the wide layout at 900 pixels; self-installed extensions that take over credentials keep loading after updates.
+- If the Shield helper may only be used via sudo, run the server setup command again to update it to version 42.
+
 ## [0.15.1] – 2026-12-05
 
 A bugfix release without new features. Shield handles updates, scans and ports more reliably, and there are security

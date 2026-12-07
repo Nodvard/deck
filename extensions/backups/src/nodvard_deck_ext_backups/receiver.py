@@ -28,6 +28,12 @@ class ConnectionRefused(Exception):
     """Die Verbindung passt nicht zu den eingetragenen (fester deutscher Satz)."""
 
 
+UNCONFIRMED = (
+    "In Proxmox-Backups sind für diese Verbindung schon Zugangsdaten hinterlegt. Zum Ersetzen bitte mit dem Passwort "
+    "von Nodvard Deck bestätigen."
+)
+
+
 def _valid_base_url(base_url: str) -> bool:
     """`https://rechner[:port]`, ohne Zugangsdaten, Pfad, Anfrage, Fragment oder Leer-/Steuerzeichen."""
     # Strenger als eine von Hand eingetragene Adresse, weil sie von einer anderen Erweiterung kommt.
@@ -59,7 +65,7 @@ class ProxmoxConnectionReceiver:
         return [dict(c) for c in settings.get("connections") or [] if isinstance(c, dict)]
 
     @staticmethod
-    def _problem(connections: list[dict[str, Any]], name: str, base_url: str) -> str | None:
+    def _problem(connections: list[dict[str, Any]], name: str | None, base_url: str) -> str | None:
         if not _valid_base_url(base_url):
             return "Für Proxmox-Backups ist die Adresse ungültig (nur https:// mit Rechner, ohne Pfad)."
         match = next((c for c in connections if same_target(str(c.get("base_url") or ""), base_url)), None)
@@ -69,6 +75,8 @@ class ProxmoxConnectionReceiver:
             if sum(1 for c in connections if c.get("name") == taken) > 1:
                 return f"In Proxmox-Backups gibt es den Kurznamen „{taken}“ zweimal. Erst einen davon umbenennen."
             return None  # Diese Verbindung bekommt den neuen Token.
+        if name is None:
+            return None
         if not NAME_PATTERN.fullmatch(name):
             return "Für Proxmox-Backups ist der Kurzname ungültig."
         if any(c.get("name") == name for c in connections):
@@ -78,9 +86,17 @@ class ProxmoxConnectionReceiver:
     async def connection_conflict(self, *, name: str, base_url: str) -> str | None:
         return self._problem(await self._connections(), name, base_url)
 
+    async def stored_secret_at_stake(self, *, name: str | None, base_url: str) -> bool:
+        connections = await self._connections()
+        if self._problem(connections, name, base_url) is not None:
+            return False
+        match = next((c for c in connections if same_target(str(c.get("base_url") or ""), base_url)), None)
+        owner = str(match.get("name")) if match is not None else name
+        return bool(owner) and await self._ctx.secrets.exists(f"{TOKEN_LABEL}:{owner}")
+
     async def receive_connection(
         self, *, name: str, base_url: str, token_id: str, token_secret: SecretStr, tls_insecure_skip_verify: bool,
-        pinned_sha256: str | None = None,
+        pinned_sha256: str | None = None, secret_change_confirmed: bool = False,
     ) -> dict[str, Any]:
         settings = await self._ctx.settings.get()
         before = [dict(c) for c in settings.get("connections") or [] if isinstance(c, dict)]
@@ -129,8 +145,11 @@ class ProxmoxConnectionReceiver:
             enabled = existing.get("enabled") is not False
             existing.update({"token_id": token_id, "tls_insecure_skip_verify": insecure, "enabled": enabled})
         label = f"{TOKEN_LABEL}:{name}"
-        keep_secret = existing is not None and await self._ctx.secrets.exists(label)
-        if not keep_secret:
+        occupied = await self._ctx.secrets.exists(label)
+        if occupied and not secret_change_confirmed:
+            raise ConnectionRefused(UNCONFIRMED)
+        keep_secret = existing is not None and occupied
+        if secret_change_confirmed and not keep_secret:
             # Ein Geheimnis unter diesem Namen gehört dann zu einer entfernten Verbindung und muss weg, bevor sich
             # etwas ändert. Ein fremdes (`SecretNotOwned`) bricht hier ab, ohne Änderung.
             await self._ctx.secrets.delete(label)
@@ -153,6 +172,8 @@ class ProxmoxConnectionReceiver:
                 await self._ctx.settings.set({**settings, "connections": before})
             except Exception as exc:  # noqa: BLE001 - der ursprüngliche Fehler zählt
                 self._ctx.logger.warning("Backups: alter Stand nicht wiederhergestellt (%s)", type(exc).__name__)
+            if not secret_change_confirmed and await self._ctx.secrets.exists(label):
+                raise ConnectionRefused(UNCONFIRMED)
             raise failure
         saved = existing if existing is not None else connections[-1]
         result = {

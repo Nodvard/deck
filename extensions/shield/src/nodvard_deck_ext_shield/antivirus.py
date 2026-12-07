@@ -111,6 +111,7 @@ HELPER_AUDIT_VERSION = 5
 """Ab dieser Version kennt das Hilfsskript `audit-start`, `audit-poll` und `audit-stop`."""
 HELPER_SCAN_VERSION = 6
 """Ab dieser Version kennt das Hilfsskript `scan` und `watch`."""
+HELPER_QUICK_SCAN_VERSION = 42
 HELPER_QUARANTINE_VERSION = 8
 """Ab dieser Version verschiebt das Hilfsskript nur, was ClamAV selbst findet (zuerst am Ort, dann im Prüfordner), und
 legt nur an den Ort zurück, den es dabei hinterlegt hat (`restore <name>`), auch bei zwei gleichzeitigen Aufrufen mit
@@ -388,6 +389,10 @@ class ScanResult:
     hint: str | None = None
     # Die fehlende Endmarke zeigt einen Abbruch an. Die Fund-Zeilen können zusätzlich mehrdeutig sein.
     aborted: bool = False
+    # Der Abschnitt blieb teilweise ungeprüft, weitere Ordner können trotzdem geprüft werden.
+    section_incomplete: bool = False
+    # Auch bei einem insgesamt unsicheren Ergebnis können einzelne Funde eindeutig bestätigt sein.
+    confirmed_paths: set[str] = field(default_factory=set)
     # Bestätigte Echtzeit-Funde, die außerhalb der Überwachung liegen oder ausgenommen sind.
     outside_watch: set[str] = field(default_factory=set)
     # Bekannter Grund des Abbruchs, ohne Vermutung über die Ursache der verlorenen Verbindung.
@@ -502,20 +507,31 @@ def scan_exclude_regex(folder: object) -> str | None:
 
 def build_scan_command(
     paths: list[str], *, max_filesize_mb: int = 50, exclude: list[str] | None = None, mark: str | None = None,
+    use_clamd: bool = False,
 ) -> str:
     """`clamscan` rekursiv, nur Funde ausgeben (`-i`), mit Zusammenfassung am Ende für die Dateizahl.
 
     `mark`: Zufallsmarke des Laufs (`new_rc_mark()`), dieselbe geht an `parse_scan_output`; sonst wird eine gezogen."""
     mark = _checked_mark(mark)
     excluded = [*_ALWAYS_EXCLUDED, *(exclude or [])]
+    regexes = [regex for folder in excluded if (regex := scan_exclude_regex(folder))]
+    roots = _resolve_roots_command(paths, mark)
+    if use_clamd:
+        functions = _helper_functions(("scan_cleanup", "scan_tmp", "scan_find", "scan_files", "scan_quick", "watch_run"))
+        if functions is None:
+            raise ValueError("Die Scan-Funktionen des Hilfsskripts fehlen.")
+        args = " ".join(_q(p) for p in [*regexes, "--", *paths])
+        return (f"{roots}{functions}mark={_q(mark)}; mb={int(max_filesize_mb)}; "
+                f"hex={mark.removeprefix('@@scan-rc-').removesuffix('=')}; "
+                f"SCAN_CLAMD=1; TMPRUN=/run; scan_quick {args}")
+
     parts = ["clamscan", "-r", "-i", "--stdout", "--cross-fs=no" if paths == ["/"] else "",
              f"--max-filesize={max_filesize_mb}M", f"--max-scansize={max_filesize_mb * 4}M"]
-    regexes = (scan_exclude_regex(p) for p in excluded)
-    parts += [f"--exclude-dir={_q(regex)}" for regex in regexes if regex]
+    parts += [f"--exclude-dir={_q(regex)}" for regex in regexes]
     parts += [_q(p) for p in paths]
     cmd = " ".join(p for p in parts if p)
     # Der Rückgabecode wird angehängt, weil 1 hier "Fund" heißt und nicht Fehler.
-    return f"{_resolve_roots_command(paths, mark)}{cmd} 2>&1; echo \"{mark}$?\""
+    return f'{roots}{cmd} 2>&1; echo "{mark}$?"'
 
 
 # Pfade mit Zeilenumbruch/Wagenrücklauf oder ab 1023 Bytes dürfen nicht in die `--file-list` (ein Pfad je Zeile,
@@ -703,6 +719,7 @@ def _helper_scan_ok(paths: list[str], mark: str | None, numbers: tuple[int, ...]
 
 def scan_helper_args(
     paths: list[str], *, max_filesize_mb: int, exclude: list[str] | None, mark: str, limit_s: int, wait_s: int,
+    use_clamd: bool = False,
 ) -> list[str] | None:
     """Derselbe Lauf wie `guard_command(build_scan_command(...), ...)` mit denselben Angaben als Aufruf von
     `shield-root scan` (ab Version 6), oder `None`. Die Ausnahmen gehen fertig als Ausdrücke für `--exclude-dir` mit."""
@@ -710,7 +727,7 @@ def scan_helper_args(
     if not _helper_scan_ok(paths, mark, numbers):
         return None
     regexes = [r for r in (scan_exclude_regex(p) for p in [*_ALWAYS_EXCLUDED, *(exclude or [])]) if r]
-    return ["scan", mark, *map(str, numbers), *regexes, "--", *paths]
+    return ["scan-clamd" if use_clamd else "scan", mark, *map(str, numbers), *regexes, "--", *paths]
 
 
 def watch_helper_args(
@@ -819,7 +836,23 @@ def duration_text(seconds: float) -> str:
 def timeout_message(limit_s: int | None = None) -> str:
     """Text, wenn `timeout` auf dem Server den Lauf beendet hat; `limit_s` ist das Dashboard-Zeitlimit dieser Art."""
     when = f" nach etwa {duration_text(limit_s)}" if limit_s else ""
-    return f"Zeitüberschreitung: Der Scan hat zu lange gebraucht und wurde{when} auf dem Server beendet."
+    return f"Zeitüberschreitung: Der Scan hat zu lange gebraucht und wurde{when} auf dem Server beendet. {SCAN_TIMEOUT_HELP}"
+
+
+SCAN_TIMEOUT_HELP = (
+    "Der Rest ist ungeprüft. Trage große Ordner unter „Ausgenommene Ordner“ ein oder passe „Ordner für den Schnellscan“ "
+    "an. Du kannst auch „Zeitlimit für den Schnellscan“ erhöhen und den Schnellscan erneut starten."
+)
+SCAN_MEMORY_MESSAGE = (
+    "Schnellscan nicht gestartet: Für eine eigene ClamAV-Datenbank ist zu wenig Arbeitsspeicher verfügbar "
+    "(mindestens 2 GB insgesamt und etwa 1,2 GB frei nötig). Bitte Speicher freigeben oder den täglichen Schnellscan "
+    "in den Shield-Einstellungen deaktivieren. Ein erreichbarer clamd kann ohne zweite Datenbank scannen."
+)
+SCAN_CLAMD_INCOMPLETE_MESSAGE = (
+    "Schnellscan unvollständig: Shield konnte nicht bestätigen, welche Dateien der ClamAV-Dienst vollständig geprüft "
+    "hat. Für eine vollständige Prüfung mit eigener ClamAV-Datenbank ist zu wenig Arbeitsspeicher verfügbar."
+)
+SCAN_ROOT_UNAVAILABLE_MESSAGE = "Schnellscan unvollständig: Mindestens ein Scanpfad ist nicht erreichbar."
 
 
 def aborted_message(limit_s: int | None = None, *, reason: str | None = None) -> str:
@@ -834,7 +867,7 @@ def aborted_message(limit_s: int | None = None, *, reason: str | None = None) ->
     elif not limit_s:
         text += " Der Grund ist unbekannt."
     if limit_s:
-        text += " Tipp: große Ordner ausnehmen oder einzelne Ordner gezielt scannen."
+        text += f" {SCAN_TIMEOUT_HELP}"
     return text
 
 
@@ -933,6 +966,36 @@ def parse_scan_output(
     """Wertet die Ausgabe von `build_scan_command` / `build_watch_command` aus.
 
     Sie enthält Dateinamen vom Server, ClamAV schreibt sie unverändert hin: Ein Name darf die Auswertung nie steuern."""
+    check_roots = None
+    if roots is not None:
+        # Nur die Wurzeln selbst dürfen aufgelöst werden. Ein Link innerhalb einer Wurzel erweitert sie nicht.
+        resolved, output = _split_resolved_roots(output, roots, mark)
+        check_roots = [*roots, *resolved]
+    # Ältere Befehle konnten den ClamAV-Dienst und clamscan im selben Lauf aufrufen.
+    label = re.escape(_run_label(mark, "clamd-fallback")) if mark else r"@@scan-clamd-fallback-[0-9a-f]{16}"
+    boundary = re.search(rf"^{label}\r?\n", output, re.MULTILINE)
+    if boundary is None:
+        return _parse_scan_attempt(output, mark, check_roots, limit_s, abort_reason)
+    first = _parse_scan_attempt(output[:boundary.start()], mark, check_roots, limit_s, abort_reason)
+    result = _parse_scan_attempt(output[boundary.end():], mark, check_roots, limit_s, abort_reason)
+    confirmed_paths = {path for path, _ in result.findings}
+    unconfirmed = [(path, sig) for path, sig in first.findings if path not in confirmed_paths]
+    if unconfirmed or (first.infected and not first.findings):
+        if not result.unreliable:
+            result.confirmed_paths = confirmed_paths
+        result.aborted |= result.status == "error"
+        result.status = "infected"
+        result.findings.extend(unconfirmed)
+        result.infected = max(result.infected, first.infected, len(result.findings))
+        result.unreliable = result.paths_unsure = True
+        result.hint = result.hint or result.error or "Die Nachprüfung konnte nicht alle gemeldeten Funde bestätigen."
+    return result
+
+
+def _parse_scan_attempt(
+    output: str, mark: str | None, check_roots: list[str] | None, limit_s: int | None,
+    abort_reason: str | None = None,
+) -> ScanResult:
     # ClamAV 1.0.5 gibt Zeilenumbruch, Wagenrücklauf, Seitenvorschub und ESC im Namen roh aus. Es zählt der letzte
     # Treffer der Marke am Zeilenanfang (die echte steht ganz am Ende, ein Dateiname mit Marke davor versteckt nichts);
     # alles nach ihr fliegt raus. Fehlt die Marke, wurde der Lauf nicht ordentlich beendet: Fehler, nie "sauber".
@@ -944,16 +1007,6 @@ def parse_scan_output(
 
     if rc == 127:
         return ScanResult(status="error", error=NOT_INSTALLED_MESSAGE)
-
-    # `roots`: die gescannten Pfade (ohne Angabe keine Prüfung). Bei Symlinks melden ClamAV und `clamdscan` Funde mit
-    # dem aufgelösten Pfad (`_resolve_roots_command`); es gelten die eingetragene und die aufgelöste Wurzel.
-    check_roots: list[str] | None = None
-    # Aufgelöst wird nur die Wurzel selbst (ein Link darin nach `/etc` macht einen Fund in `/etc` nicht sicher). Grenze:
-    # Wer den Elternordner einer Wurzel beschreiben darf, kann sie auf einen anderen Ordner (nicht `/`) umlenken; das
-    # sind aber von ClamAV aufgelöste Pfade, keine Zeilen aus einem Dateinamen.
-    if roots is not None:
-        resolved, body = _split_resolved_roots(body, roots, mark)
-        check_roots = [*roots, *resolved]
 
     findings: list[tuple[str, str]] = []
     errors: list[str] = []
@@ -1073,6 +1126,9 @@ def parse_scan_output(
         or any(not _under_roots(path, check_roots) for path in access_errors)
     )
     # Nicht alle neuen Dateien geprüft (Obergrenze des Wächters): nie "sauber", nie automatisch verschieben.
+    daemon_incomplete = rc is None and _has_label(nonblank, mark, "clamd-incomplete")
+    root_error = SCAN_ROOT_UNAVAILABLE_MESSAGE if _has_label(nonblank, mark, "root-unavailable") else None
+    daemon_error = " ".join(filter(None, (root_error, SCAN_CLAMD_INCOMPLETE_MESSAGE))) if daemon_incomplete else None
     incomplete = skipped_message(skipped) if skipped else None
     # Code 2 ohne geprüfte Datei ist nur sauber, wenn ClamAV für jede Datei meldet, dass sie verschwunden oder keine
     # normale Datei mehr ist (beim Wächter Alltag), "Total errors" dazu passt und keine Wurzel betroffen ist. Sonst
@@ -1095,22 +1151,24 @@ def parse_scan_output(
             or len(findings) < infected_count
             or odd_names > 0 or foreign
         )
-        aborted = rc is None
-        paths_unsure = aborted or lines_unsure
-        hint = None
+        aborted = rc is None and not daemon_incomplete
+        paths_unsure = aborted or daemon_incomplete or lines_unsure
+        hint = daemon_error or root_error
         if aborted:
             hint_reason = abort_reason
             if server_timed_out:
                 abort_reason = timeout_message(limit_s)
                 hint_reason = "Zeitüberschreitung auf dem Server."
-            hint = aborted_message(
+            stopped = aborted_message(
                 limit_s if server_timed_out else None,
                 reason=hint_reason,
             )
-            if lines_unsure:
-                hint += f" {AMBIGUOUS_FINDINGS_HINT} Bitte auf dem Server nachsehen."
+            hint = " ".join(filter(None, (root_error, stopped)))
+        if hint and lines_unsure:
+            hint += f" {AMBIGUOUS_FINDINGS_HINT} Bitte auf dem Server nachsehen."
         return ScanResult(
             status="infected", files_scanned=files, findings=findings, errors=errors,
+            error=daemon_error or root_error, section_incomplete=daemon_incomplete or (bool(root_error) and rc is not None),
             infected=infected_count, unreliable=paths_unsure or skipped > 0, paths_unsure=paths_unsure,
             skipped=skipped, hint=hint, aborted=aborted, abort_reason=abort_reason if aborted else None,
             ambiguous_output=lines_unsure,
@@ -1119,7 +1177,8 @@ def parse_scan_output(
         if incomplete:
             return ScanResult(status="error", files_scanned=files, errors=errors, error=incomplete,
                               unreliable=True, skipped=skipped)
-        return ScanResult(status="clean", files_scanned=files, errors=errors)
+        return ScanResult(status="error" if root_error else "clean", files_scanned=files, errors=errors,
+                          error=root_error, section_incomplete=bool(root_error))
     if rc == 2 and (summary_files or nothing_left):
         # `files` zählt auch die Sonderdateien (Zahl von der Shell) und beweist bei Code 2 nichts: Eine kaputte
         # Datenbank plus eine Datei mit Zeilenumbruch im Namen sähe sonst nach einem Lauf über eine Datei aus. Darum
@@ -1137,19 +1196,28 @@ def parse_scan_output(
         if incomplete:
             return ScanResult(status="error", files_scanned=files, errors=errors, error=incomplete,
                               unreliable=True, skipped=skipped)
-        return ScanResult(status="clean", files_scanned=files, errors=errors)
+        return ScanResult(status="error" if root_error else "clean", files_scanned=files, errors=errors,
+                          error=root_error, section_incomplete=bool(root_error))
     if rc is None:
         # Die Zeilen von `guard_command` zählen nur, wenn die Marke fehlt. Funde bleiben in jedem Fall Funde.
+        if daemon_incomplete:
+            return ScanResult(status="error", files_scanned=files, errors=errors,
+                              error=daemon_error, unreliable=True, section_incomplete=True)
+        if _has_label(nonblank, mark, "memory"):
+            return ScanResult(status="error", error=" ".join(filter(None, (root_error, SCAN_MEMORY_MESSAGE))))
         if _has_label(nonblank, mark, "busy"):
             return ScanResult(status="error", errors=errors, error=BUSY_MESSAGE, busy=True)
         if server_timed_out:
-            return ScanResult(status="error", files_scanned=files, errors=errors, error=timeout_message(limit_s),
-                              timed_out=True)
+            error = " ".join(filter(None, (root_error, timeout_message(limit_s))))
+            return ScanResult(status="error", files_scanned=files, errors=errors, error=error, timed_out=True)
+        if root_error and len(set(nonblank)) == 1:
+            return ScanResult(status="error", error=root_error, section_incomplete=True)
         error = f"Der Scan wurde abgebrochen. Grund: {abort_reason}" if abort_reason else UNKNOWN_ABORT_MESSAGE
         return ScanResult(status="error", files_scanned=files, errors=errors, error=error,
                           aborted=True, abort_reason=abort_reason)
     detail = _failure_reason(nonblank, rc, unread=total_errors - gone_open, gone_lines=gone_lines, perror=perror)
-    return ScanResult(status="error", files_scanned=files, errors=errors, error=f"Scan fehlgeschlagen: {detail}")
+    detail = " ".join(filter(None, (root_error, f"Scan fehlgeschlagen: {detail}")))
+    return ScanResult(status="error", files_scanned=files, errors=errors, error=detail)
 
 
 RPM_OSTREE_CHECK = "command -v rpm-ostree >/dev/null 2>&1 || [ -f /run/ostree-booted ]"
@@ -1292,7 +1360,7 @@ QUARANTINE_HELPER_MISSING = ("In dieser Installation fehlt das mitgelieferte Hil
                              "Prüfung wird nichts verschoben. Bitte Nodvard Deck neu einspielen (docker compose pull, "
                              "dann docker compose up -d).")
 _QUARANTINE_FUNCTIONS = ("die", "check_qname", "confirm_finding", "mode4", "split_path", "qdir_safe", "put_back",
-                         "quarantine")
+                         "keep_rejected", "quarantine")
 _QNAME_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*")
 
 

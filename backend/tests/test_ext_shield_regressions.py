@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from shield_test_helpers import FakeActions
 import pytest_asyncio
 
 SRC = Path(__file__).resolve().parents[2] / "extensions" / "shield" / "src"
@@ -218,7 +219,7 @@ async def test_restart_in_shared_batch_keeps_other_containers_cooldown(ctx):
     action = SimpleNamespace(
         host_id=host.id, status="proposed", payload={"command": "docker restart App"}, finished_at=None,
     )
-    ctx.actions = SimpleNamespace(result=AsyncMock(return_value=action))
+    ctx.actions = FakeActions(result=AsyncMock(return_value=action))
     now = time.time()
     for target in ("App", "app"):
         extension._store.enqueue(Incident(

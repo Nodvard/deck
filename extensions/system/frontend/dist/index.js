@@ -1048,7 +1048,7 @@ function LiveView({ hostId, fetchLive }) {
       ") \u2013 meist ein zu schwaches Netzteil oder Hitze."
     ] }),
     /* @__PURE__ */ jsxs6("div", { className: "grid grid-cols-2 gap-3 lg:grid-cols-5", children: [
-      /* @__PURE__ */ jsx7(Tile, { label: "CPU", value: pct(cpu.total?.percent), sub: `${cpu.cores} Kerne`, spark: /* @__PURE__ */ jsx7(Spark, { values: history.cpu, max: 100 }), children: /* @__PURE__ */ jsx7("p", { className: "mt-1 text-sm tabular-nums", children: frequencySummary }) }),
+      /* @__PURE__ */ jsx7(Tile, { label: "CPU", value: cpu.total ? pct(cpu.total.percent) : "Messung nicht verf\xFCgbar", sub: `${cpu.cores} Kerne`, spark: /* @__PURE__ */ jsx7(Spark, { values: history.cpu, max: 100 }), children: /* @__PURE__ */ jsx7("p", { className: "mt-1 text-sm tabular-nums", children: frequencySummary }) }),
       /* @__PURE__ */ jsx7(Tile, { label: "Arbeitsspeicher", value: memory ? pct(100 * memory.used / memory.total) : "\u2013", sub: memory ? `${formatBytes(memory.used)} von ${formatBytes(memory.total)}` : void 0, spark: /* @__PURE__ */ jsx7(Spark, { values: history.mem, max: 100 }) }),
       /* @__PURE__ */ jsx7(Tile, { label: "Datentr\xE4ger aktiv", value: pct(diskBusy), sub: data.disks.map((d) => d.name).join(", ") || "keine", spark: /* @__PURE__ */ jsx7(Spark, { values: history.disk, max: 100 }) }),
       /* @__PURE__ */ jsx7(Tile, { label: "Netzwerk", value: rate(netIn + netOut), sub: `\u2193 ${rate(netIn)} \xB7 \u2191 ${rate(netOut)}`, spark: /* @__PURE__ */ jsx7(Spark, { values: history.netIn, color: BLUE }) }),
@@ -1065,7 +1065,7 @@ function LiveView({ hostId, fetchLive }) {
           pct(cpu.total.iowait),
           cpu.total.steal > 0 ? ` \xB7 Steal ${pct(cpu.total.steal)}` : "",
           " \xB7 Last ",
-          cpu.load.map((l) => l.toFixed(2)).join(" / "),
+          cpu.load.length ? cpu.load.map((l) => l.toFixed(2)).join(" / ") : "nicht verf\xFCgbar",
           " \xB7 l\xE4uft seit ",
           formatUptime(data.uptime_s)
         ] }),
@@ -1075,7 +1075,7 @@ function LiveView({ hostId, fetchLive }) {
               "Kern ",
               core.id
             ] }),
-            /* @__PURE__ */ jsx7("span", { className: "font-semibold tabular-nums", children: pct(core.percent) })
+            /* @__PURE__ */ jsx7("span", { className: "font-semibold tabular-nums", children: core.percent != null ? pct(core.percent) : "Messung nicht verf\xFCgbar" })
           ] }),
           /* @__PURE__ */ jsx7(Meter, { percent: core.percent ?? 0 }),
           core.freq_mhz != null && /* @__PURE__ */ jsxs6("p", { className: "mt-1 text-sm tabular-nums", children: [
@@ -1326,6 +1326,7 @@ function InfoView({ info, canRestart, busyUnit, onRestart, onTempLimitChanged })
   const memPct = memUsed != null && info.mem_total ? 100 * memUsed / info.mem_total : null;
   const swapPct = info.swap_total ? 100 * (info.swap_used ?? 0) / info.swap_total : null;
   const security = (info.updates ?? []).filter((u) => u.security).length;
+  const load = info.load.map((l) => l.toFixed(2)).join(" / ");
   const restartable = new Set(info.restartable_units ?? []);
   return /* @__PURE__ */ jsxs7("div", { "data-testid": "system-info", children: [
     /* @__PURE__ */ jsxs7("p", { className: "mb-4 text-sm opacity-70", children: [
@@ -1340,7 +1341,14 @@ function InfoView({ info, canRestart, busyUnit, onRestart, onTempLimitChanged })
     info.findings.length > 0 ? /* @__PURE__ */ jsx8("ul", { className: "panel mb-4 divide-y divide-white/5 text-sm", "data-testid": "findings", children: info.findings.map((f) => /* @__PURE__ */ jsx8("li", { className: `px-3 py-2 ${TONE_TEXT[f.tone] ?? ""}`, children: f.text }, f.text)) }) : /* @__PURE__ */ jsx8("p", { className: "panel mb-4 px-3 py-2 text-sm text-emerald-300", "data-testid": "findings", children: "Alles in Ordnung \u2013 nichts braucht Aufmerksamkeit." }),
     /* @__PURE__ */ jsxs7("div", { className: "mb-6 grid grid-cols-2 gap-3 lg:grid-cols-5", children: [
       /* @__PURE__ */ jsx8(Stat, { label: "L\xE4uft seit", value: formatUptime(info.uptime_s) }),
-      /* @__PURE__ */ jsx8(Stat, { label: "CPU", value: info.cpu_percent != null ? `${info.cpu_percent.toFixed(0)} %` : "?", sub: `${info.cpus ?? "?"} Kerne \xB7 Last ${info.load.map((l) => l.toFixed(2)).join(" / ")}` }),
+      /* @__PURE__ */ jsx8(
+        Stat,
+        {
+          label: "CPU",
+          value: info.cpu_percent != null ? `${info.cpu_percent.toFixed(0)} %` : "Messung nicht verf\xFCgbar",
+          sub: `${info.cpus ?? "?"} Kerne${load ? ` \xB7 Last ${load}` : ""}`
+        }
+      ),
       /* @__PURE__ */ jsx8(Stat, { label: "RAM", value: memPct != null ? `${memPct.toFixed(0)} %` : "?", sub: `${formatBytes(memUsed)} von ${formatBytes(info.mem_total)}` }),
       /* @__PURE__ */ jsx8(Stat, { label: "Swap", value: swapPct != null ? `${swapPct.toFixed(0)} %` : "keiner", sub: info.swap_total ? `${formatBytes(info.swap_used)} von ${formatBytes(info.swap_total)}` : void 0 }),
       /* @__PURE__ */ jsx8(Stat, { label: "Temperatur", value: info.temperature_c != null ? `${info.temperature_c.toFixed(0)} \xB0C` : "\u2013", tone: info.temperature_tone })

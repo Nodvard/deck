@@ -115,12 +115,44 @@ async def _status(defender) -> dict[str, str]:
     return {f["id"]: f["status"] for f in await defender.list_findings()}
 
 
+async def test_parent_folder_with_findings_only_in_a_child_can_be_excluded(shield):
+    defender, stored = shield
+    async with defender._ctx.db.session() as session:
+        from nodvard_deck_ext_shield.models import FindingRecord
+
+        (await session.get(FindingRecord, "a")).path = f"{BIN}/sub/40990.zip"
+    assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 3)
+    assert (await _status(defender))["a"] == "ignored"
+    assert stored["exclude_paths"] == ["/srv/medien", BIN]
+
+
 async def test_closes_findings_below_the_folder_and_adds_it_to_the_exclusions(shield):
     defender, stored = shield
     assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 3)
     assert await _status(defender) == {"a": "ignored", "b": "ignored", "c": "detected", "d": "ignored", "e": "detected", "f": "detected"}
     assert stored["exclude_paths"] == ["/srv/medien", BIN]
     assert stored["auto_quarantine"] is True
+
+
+@pytest.mark.parametrize("has_child_finding", [False, True])
+async def test_old_file_finding_at_the_folder_path_stays_open(shield, has_child_finding):
+    from nodvard_deck_ext_shield.models import FindingRecord
+
+    defender, stored = shield
+    async with defender._ctx.db.session() as session:
+        (await session.get(FindingRecord, "a")).path = BIN
+        if not has_child_finding:
+            (await session.get(FindingRecord, "b")).status = "ignored"
+
+    if has_child_finding:
+        assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 2)
+        assert (await _status(defender))["b"] == "ignored"
+        assert stored["exclude_paths"] == ["/srv/medien", BIN]
+    else:
+        with pytest.raises(ExcludeRefused, match="kein Fund offen"):
+            await defender.exclude_folder_for_findings("h1", BIN)
+        assert stored["exclude_paths"] == ["/srv/medien"]
+    assert (await _status(defender))["a"] == "detected"
 
 
 @pytest.fixture
@@ -1249,6 +1281,24 @@ async def test_reopen_folder_leaves_other_hosts_and_manually_ignored_findings_al
     status = await _status_all(defender)
     assert status["d"] == "ignored" and status["a"] == "detected"
     assert await defender.reopen_folder("h1", BIN) == 0
+
+
+async def test_reopen_folder_recovers_an_old_file_finding_at_the_folder_path(shield):
+    from nodvard_deck_ext_shield.defender import FOLDER_EXCLUDED_NOTE
+    from nodvard_deck_ext_shield.models import FindingRecord
+
+    defender, _ = shield
+    async with defender._ctx.db.session() as session:
+        finding = await session.get(FindingRecord, "a")
+        finding.path = BIN
+        finding.status = "ignored"
+        finding.note = FOLDER_EXCLUDED_NOTE.format(folder=BIN)
+
+    assert await defender.reopen_folder("h1", BIN) == 1
+    async with defender._ctx.db.session() as session:
+        finding = await session.get(FindingRecord, "a")
+        assert finding.status == "detected"
+        assert finding.note is None
 
 
 async def test_reopen_folder_skips_a_file_that_already_has_an_open_finding(shield):

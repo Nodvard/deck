@@ -20,6 +20,153 @@ from nodvard_deck.ext.runtime import ExtensionRuntime, LoadedExtension
 from nodvard_deck.models import Action, ExtensionRecord, Job, Notification as NotificationRow
 
 
+@pytest.mark.parametrize("actor", [Actor.user("limited"), Actor.ai("chat"), Actor.extension("test-ext")])
+@pytest.mark.parametrize("permissions", [["hosts.execute"], ["hosts.read", "hosts.execute"]])
+async def test_proposal_checks_every_permission_of_the_calling_user(tmp_path, db_session, actor, permissions):
+    from nodvard_deck.models import Role, RolePermission, User
+    from sqlalchemy import select
+
+    db_session.add(User(id="limited", username="limited", password_hash="unused", roles=[
+        Role(name="limited", permissions=[RolePermission(permission="hosts.read")]),
+    ]))
+    await db_session.commit()
+    _, _, ctx = _build(tmp_path, permissions=permissions)
+    ctx.actions.register(ActionSpec(action_type="test-ext.change", label="Ändern", permissions=permissions))
+    with known_while([("user", "limited")]), pytest.raises(PermissionDenied):
+        await ctx.actions.propose(ActionRequest(action_type="test-ext.change", proposed_by=actor, reason="Ändern"))
+    assert (await db_session.scalars(select(Action))).all() == []
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+@pytest.mark.parametrize("kind", ["user", "ai", "extension"])
+@pytest.mark.parametrize("caller_permissions", [None, ["settings.write"]])
+async def test_proposal_checks_the_latest_login(tmp_path, db_session, allowed, kind, caller_permissions):
+    from nodvard_deck.core import known_actors
+    from nodvard_deck.models import Role, RolePermission, User
+    from sqlalchemy import select
+
+    permission = "hosts.execute" if caller_permissions is None else "settings.write"
+    db_session.add_all([
+        User(id="allowed", username="allowed", password_hash="unused", roles=[
+            Role(name="allowed", permissions=[RolePermission(permission=permission)]),
+        ]),
+        User(id="limited", username="limited", password_hash="unused"),
+    ])
+    await db_session.commit()
+    _, _, ctx = _build(tmp_path, permissions=["hosts.execute"])
+    ctx.actions.register(ActionSpec(
+        action_type="test-ext.change", label="Ändern", permissions=["hosts.execute"],
+        caller_permissions=caller_permissions,
+    ))
+    current, previous = ("allowed", "limited") if allowed else ("limited", "allowed")
+    actor = {"user": Actor.user(current), "ai": Actor.ai("chat"), "extension": Actor.extension("test-ext")}[kind]
+    request = ActionRequest(action_type="test-ext.change", proposed_by=actor, reason="Ändern")
+    with known_while(()):
+        known_actors.add_user(previous)
+        known_actors.add_user(current)
+        if allowed:
+            assert (await ctx.actions.propose(request)).status.value == "proposed"
+        else:
+            with pytest.raises(PermissionDenied):
+                await ctx.actions.propose(request)
+    rows = (await db_session.scalars(select(Action))).all()
+    assert len(rows) == int(allowed)
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+async def test_permission_check_uses_the_latest_login(tmp_path, db_session, allowed):
+    from nodvard_deck.core import known_actors
+    from nodvard_deck.models import Role, RolePermission, User
+
+    db_session.add_all([
+        User(id="allowed", username="allowed", password_hash="unused", roles=[
+            Role(name="allowed", permissions=[RolePermission(permission="hosts.execute")]),
+        ]),
+        User(id="limited", username="limited", password_hash="unused"),
+    ])
+    await db_session.commit()
+    _, _, ctx = _build(tmp_path, permissions=["hosts.execute"])
+    current, previous = ("allowed", "limited") if allowed else ("limited", "allowed")
+    with known_while(()):
+        known_actors.add_user(previous)
+        known_actors.add_user(current)
+        if allowed:
+            await ctx.actions.check_permissions(["hosts.execute"])
+        else:
+            with pytest.raises(PermissionDenied):
+                await ctx.actions.check_permissions(["hosts.execute"])
+
+
+@pytest.mark.parametrize("propose", [False, True])
+@pytest.mark.parametrize("extension_allowed", [False, True])
+async def test_execution_checks_extension_permissions_and_keeps_caller_checks_outside(
+    tmp_path, db_session, propose, extension_allowed,
+):
+    from nodvard_deck.models import User
+
+    db_session.add(User(id="limited", username="limited", password_hash="unused"))
+    await db_session.commit()
+    _, _, ctx = _build(tmp_path, permissions=["hosts.execute"] if extension_allowed else [])
+
+    async def call():
+        if propose:
+            return await ctx.actions.propose(ActionRequest(
+                action_type="test-ext.change", proposed_by=Actor.extension("test-ext"), reason="Ändern",
+            ))
+        return await ctx.actions.check_permissions(["hosts.execute"])
+
+    with known_while([("user", "limited")]):
+        with pytest.raises(PermissionDenied):
+            await call()
+        if extension_allowed:
+            result = await execute_approved(db_session, call)
+            if propose:
+                assert result.status.value == "proposed"
+        else:
+            with pytest.raises(PermissionDenied) as denied:
+                await execute_approved(db_session, call)
+            assert type(denied.value) is PermissionDenied
+        with pytest.raises(PermissionDenied):
+            await call()
+
+
+async def test_proposal_without_user_permission_returns_forbidden(client, tmp_path, db_session):
+    import asyncio
+
+    from fastapi import APIRouter, Depends
+    from nodvard_deck.core import security
+    from nodvard_deck.main import app
+    from nodvard_deck.models import Role, RolePermission, User
+
+    await client.post("/api/v1/auth/bootstrap", json={
+        "username": "owner1", "password": "correct-horse-battery", "setup_code": "TEST-CODE-2345",
+    })
+    db_session.add(User(username="limited", password_hash=security.hash_password("limited-password"), roles=[
+        Role(name="reader", permissions=[RolePermission(permission="soc.read")]),
+    ]))
+    await db_session.commit()
+    login = await client.post("/api/v1/auth/login", json={"username": "limited", "password": "limited-password"})
+    _, _, ctx = _build(tmp_path, permissions=["hosts.execute"])
+    router = APIRouter()
+
+    @router.post("/proposal", dependencies=[Depends(ctx.api.require_permission("soc.read"))])
+    async def proposal() -> dict:
+        await ctx.actions.propose(ActionRequest(action_type="shell.exec", proposed_by=Actor.ai("chat"), reason="Test"))
+        return {}
+
+    before = list(app.router.routes)
+    app.include_router(router, prefix="/api/v1/test-proposals")
+    app.router.routes.insert(app.state.ext_mount_index, app.router.routes.pop())
+    try:
+        response = await asyncio.create_task(client.post(
+            "/api/v1/test-proposals/proposal", headers={"Authorization": f"Bearer {login.json()['access_token']}"},
+        ))
+    finally:
+        app.router.routes[:] = before
+    assert response.status_code == 403, response.text
+    assert response.json()["detail"] == "Dir fehlt die Berechtigung: hosts.execute"
+
+
 def _manifest(
     ext_id: str = "test-ext", permissions: list[str] | None = None, requires: list[str] | None = None,
     legacy_ids: list[str] | None = None,
@@ -409,14 +556,16 @@ async def test_actions_proposer_labels_name_the_proposer_of_own_rows_only(tmp_pa
     """`ctx.actions.proposer_labels()` macht aus user/<uuid> den Nutzernamen --
     aber nur fuer Zeilen der eigenen Extension (kein Umsetzer fuer fremde Nutzer-IDs)."""
     from nodvard_deck.core import security
-    from nodvard_deck.models import User
+    from nodvard_deck.models import Role, RolePermission, User
 
-    user = User(username="kollegin", password_hash=security.hash_password("whatever123"), is_active=True)
+    user = User(username="kollegin", password_hash=security.hash_password("whatever123"), is_active=True, roles=[
+        Role(name="execute", permissions=[RolePermission(permission="hosts.execute")]),
+    ])
     db_session.add(user)
     db_session.add(ExtensionRecord(
         id="test-ext", version="0.1.0", api_version="0.1", state="enabled", manifest={"name": "Test-Erweiterung"},
     ))
-    await db_session.flush()
+    await db_session.commit()
 
     _, _, ctx = _build(tmp_path, permissions=["hosts.execute"])
     _, _, other_ctx = _build(tmp_path, ext_id="other-ext", permissions=["hosts.execute"])
@@ -467,11 +616,13 @@ async def test_actions_of_a_renamed_extension_include_those_under_its_old_id(tmp
     Das gilt auch mit eigener Zeile (Neuinstallation, `store_id` = neue Kennung): Vorschlaege, die das alte
     Image nach einem Rueckweg unter der alten Kennung angelegt hat, findet sie ueber `legacy_ids`."""
     from nodvard_deck.core import security
-    from nodvard_deck.models import User
+    from nodvard_deck.models import Role, RolePermission, User
 
-    user = User(username="kollegin", password_hash=security.hash_password("whatever123"), is_active=True)
+    user = User(username="kollegin", password_hash=security.hash_password("whatever123"), is_active=True, roles=[
+        Role(name="execute", permissions=[RolePermission(permission="hosts.execute")]),
+    ])
     db_session.add(user)
-    await db_session.flush()
+    await db_session.commit()
     perms = ["hosts.execute"]
     _, _, before = _build(tmp_path, ext_id="old-ext", permissions=perms)
     _, _, foreign = _build(tmp_path, ext_id="other-ext", permissions=perms)
@@ -610,11 +761,13 @@ async def test_actions_proposer_labels_ignore_hand_made_rows(tmp_path, db_sessio
     eine selbstgebaute Action mit fremder Nutzer-ID (oder mit der ID einer fremden echten
     Zeile) verrät keinen Namen, auch nicht mit `ext_id` der eigenen Extension."""
     from nodvard_deck.core import security
-    from nodvard_deck.models import Action, User
+    from nodvard_deck.models import Action, Role, RolePermission, User
 
-    user = User(username="geheimer-admin", password_hash=security.hash_password("whatever123"), is_active=True)
+    user = User(username="geheimer-admin", password_hash=security.hash_password("whatever123"), is_active=True, roles=[
+        Role(name="execute", permissions=[RolePermission(permission="hosts.execute")]),
+    ])
     db_session.add(user)
-    await db_session.flush()
+    await db_session.commit()
 
     _, _, ctx = _build(tmp_path, permissions=[])
     _, _, other_ctx = _build(tmp_path, ext_id="other-ext", permissions=["hosts.execute"])
@@ -1880,26 +2033,6 @@ async def test_http_handle_websocket_connects_directly_although_proxies_are_set(
     assert proxy_hits == []
 
 
-def test_websockets_lower_bound_knows_the_proxy_keyword():
-    """`HttpHandle.websocket()` uebergibt `proxy=None`. Dieses Keyword gibt es erst ab websockets 15; in 13 und 14
-    wuerde es an `loop.create_connection()` weitergereicht und mit einem `TypeError` scheitern. Die Untergrenze
-    steht deshalb in `backend/pyproject.toml` (statt einer Pruefung zur Laufzeit), und die festgelegte Version in
-    `deploy/constraints.txt` liegt darueber."""
-    import re
-    from pathlib import Path
-
-    root = Path(__file__).resolve().parents[2]
-    pyproject = (root / "backend" / "pyproject.toml").read_text(encoding="utf-8")
-    bounds = re.findall(r'^\s*"(websockets[^"]*)",', pyproject, re.MULTILINE)
-    assert len(bounds) == 1, bounds
-    lower = re.fullmatch(r"websockets\s*>=\s*(\d+)(?:\.\d+)*", bounds[0].strip())
-    assert lower is not None and int(lower.group(1)) >= 15, bounds[0]
-
-    constraints = (root / "deploy" / "constraints.txt").read_text(encoding="utf-8")
-    pinned = re.search(r"^websockets==(\d+)\.", constraints, re.MULTILINE)
-    assert pinned is not None and int(pinned.group(1)) >= 15
-
-
 async def _redirecting_server(status: int, location: str | None, connections: list[int] | None = None):
     """Kleiner HTTP-Server, der jeden Handshake mit einer 3xx-Antwort beantwortet. `{port}` in
     `location` wird durch den eigenen Port ersetzt; `connections` zaehlt jede angenommene Verbindung."""
@@ -2916,6 +3049,12 @@ async def test_propose_only_for_known_people_and_the_extension_itself(tmp_path, 
     from sqlalchemy import select
 
     from nodvard_deck.core import known_actors
+    from nodvard_deck.models import Role, RolePermission, User
+
+    db_session.add(User(id="u-1", username="nico", password_hash="unused", roles=[
+        Role(name="execute", permissions=[RolePermission(permission="hosts.execute")]),
+    ]))
+    await db_session.commit()
 
     _, _, ctx = _build(tmp_path, permissions=["hosts.execute"], legacy_ids=["alt-ext"])
     for who in (Actor.user("opfer", "opfer"), Actor.extension("andere-ext"), Actor(type=ActorType.SYSTEM, id="kern")):

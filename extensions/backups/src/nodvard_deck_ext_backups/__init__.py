@@ -203,6 +203,7 @@ class Extension(NodvardExtension):
                 description="Legt einen Backup-Job für einen Gast ohne Backup an.",
                 default_risk=Risk.LOW,
                 permissions=["hosts.execute"],
+                caller_permissions=["settings.write"],
                 host_bound=False,
             )
         )
@@ -212,9 +213,8 @@ class Extension(NodvardExtension):
                 label="Backup-Job ändern",
                 description="Zeitplan, Aktiv, Speicher, Modus, Aufbewahrung eines Backup-Jobs.",
                 default_risk=Risk.MEDIUM,
-                # Der Nutzer braucht settings.write (Route); die Erweiterung schlägt nur vor und
-                # braucht die Aktionsrechte selbst, wie bei backup.run.
                 permissions=["hosts.execute"],
+                caller_permissions=["settings.write"],
                 host_bound=False,
             )
         )

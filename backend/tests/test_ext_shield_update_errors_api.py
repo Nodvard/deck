@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from shield_test_helpers import FakeActions
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -53,7 +54,7 @@ def test_failed_check_skips_bulk_proposals(shield_api, kind, count, message, mod
 
     ctx = SimpleNamespace(
         api=SimpleNamespace(current_actor=lambda: None, require_permission=lambda permission: lambda: None),
-        actions=SimpleNamespace(list=list_actions), audit=SimpleNamespace(log=audit_log),
+        actions=FakeActions(list=list_actions), audit=SimpleNamespace(log=audit_log),
         hosts=SimpleNamespace(get=get_host),
     )
     _, manage = shield_api.build_routers(ctx, object(), Updates(), None)

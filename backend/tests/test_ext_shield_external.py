@@ -64,13 +64,18 @@ def _certificate(hostname="app.example.test", days=30, with_key=False):
 @pytest.mark.asyncio
 async def test_first_success_is_baseline_and_next_run_reports_new_port(external, monkeypatch):
     ctx = _ctx()
-    scan = AsyncMock(return_value={22: "open", 443: "closed"})
+    opened = {22}
+
+    async def scan(_address, ports, **_kwargs):
+        return {port: "open" if port in opened else "closed" for port in ports}, False
+
     monkeypatch.setattr(external, "_scan_ports", scan)
     first = await external.check_host(ctx, "h1")
     assert first["status"] == "ok"
+    assert first["ports_complete"] is False
     assert first["open_ports"] == [22]
     assert first["new_ports"] == []
-    scan.return_value = {22: "open", 443: "open"}
+    opened.add(443)
     second = await external.check_host(ctx, "h1", first)
     assert second["status"] == "warning"
     assert second["new_ports"] == [443]
@@ -81,9 +86,10 @@ async def test_first_success_is_baseline_and_next_run_reports_new_port(external,
 @pytest.mark.asyncio
 async def test_unknown_ports_cannot_replace_successful_baseline(external, monkeypatch):
     previous = {"status": "ok", "open_ports": [22, 443]}
-    monkeypatch.setattr(external, "_scan_ports", AsyncMock(return_value={22: "open", 443: "unknown"}))
+    monkeypatch.setattr(external, "_scan_ports", AsyncMock(return_value=({22: "open", 443: "unknown"}, False)))
     result = await external.check_host(_ctx(), "h1", previous)
     assert result["status"] == "unavailable"
+    assert result["ports_complete"] is False
     assert result["error"]
     assert result["new_ports"] == []
     assert previous == {"status": "ok", "open_ports": [22, 443]}
@@ -91,29 +97,31 @@ async def test_unknown_ports_cannot_replace_successful_baseline(external, monkey
 
 @pytest.mark.asyncio
 async def test_filtered_ports_on_reachable_host_allow_reachability_comparison(external, monkeypatch):
-    scan = AsyncMock(return_value={22: "open", 443: "filtered", 80: "filtered"})
+    scan = AsyncMock(return_value=({22: "open", 443: "filtered", 80: "filtered"}, False))
     monkeypatch.setattr(external, "_scan_ports", scan)
     first = await external.check_host(_ctx(), "h1")
     assert first["status"] == "warning"
-    scan.return_value = {22: "open", 443: "open", 80: "filtered"}
+    assert first["ports_complete"] is False
+    scan.return_value = ({22: "open", 443: "open", 80: "filtered"}, False)
     second = await external.check_host(_ctx(), "h1", first)
     assert second["new_ports"] == [443]
-    scan.return_value = {22: "filtered", 443: "filtered", 80: "filtered"}
+    scan.return_value = ({22: "filtered", 443: "filtered", 80: "filtered"}, False)
     failed = await external.check_host(_ctx(), "h1", second)
     assert failed["status"] == "unavailable"
+    assert failed["ports_complete"] is False
     assert failed["error"]
 
 
 @pytest.mark.asyncio
 async def test_failed_previous_run_is_not_used_for_comparison(external, monkeypatch):
-    monkeypatch.setattr(external, "_scan_ports", AsyncMock(return_value={443: "open"}))
+    monkeypatch.setattr(external, "_scan_ports", AsyncMock(return_value=({443: "open"}, False)))
     result = await external.check_host(_ctx(), "h1", {"status": "unavailable", "open_ports": []})
     assert result["new_ports"] == []
 
 
 @pytest.mark.asyncio
 async def test_first_seen_service_port_and_changed_address_are_not_newly_open(external, monkeypatch):
-    monkeypatch.setattr(external, "_scan_ports", AsyncMock(return_value={12345: "open"}))
+    monkeypatch.setattr(external, "_scan_ports", AsyncMock(return_value=({12345: "open"}, False)))
     ctx = _ctx(services=[{"host_id": "h1", "published_ports": [12345]}])
     previous = {"status": "ok", "open_ports": [], "checked_ports": [22, 443], "address": "192.0.2.10"}
     result = await external.check_host(ctx, "h1", previous)
@@ -130,7 +138,7 @@ async def test_service_targets_keep_custom_hostname_and_ignore_other_hosts(exter
         {"host_id": "h2", "host_address": host.address, "published_ports": [45678], "url": "https://other.example.test"},
         {"host_address": host.address, "published_ports": [12346], "url": "https://192.0.2.10:12346"},
     ])
-    scan = AsyncMock(return_value={22: "open"})
+    scan = AsyncMock(return_value=({22: "open"}, False))
     certificate = AsyncMock(return_value={"status": "ok"})
     monkeypatch.setattr(external, "_scan_ports", scan)
     monkeypatch.setattr(external, "_certificate", certificate)
@@ -148,7 +156,7 @@ async def test_service_targets_keep_custom_hostname_and_ignore_other_hosts(exter
 async def test_catalog_failure_is_not_a_clean_empty_service_list(external, monkeypatch):
     ctx = _ctx()
     ctx.capabilities.query.side_effect = RuntimeError("offline")
-    monkeypatch.setattr(external, "_scan_ports", AsyncMock(return_value={22: "open"}))
+    monkeypatch.setattr(external, "_scan_ports", AsyncMock(return_value=({22: "open"}, False)))
     result = await external.check_host(ctx, "h1")
     assert result["status"] == "unavailable"
     assert any("Dienstkatalog" in warning for warning in result["warnings"])
@@ -157,7 +165,7 @@ async def test_catalog_failure_is_not_a_clean_empty_service_list(external, monke
 @pytest.mark.asyncio
 async def test_invalid_known_service_url_is_not_a_clean_result(external, monkeypatch):
     ctx = _ctx(services=[{"host_id": "h1", "url": "https://example.test:invalid/"}])
-    monkeypatch.setattr(external, "_scan_ports", AsyncMock(return_value={22: "open"}))
+    monkeypatch.setattr(external, "_scan_ports", AsyncMock(return_value=({22: "open"}, False)))
     result = await external.check_host(ctx, "h1")
     assert result["status"] == "unavailable"
     assert any("Dienstadresse" in warning for warning in result["warnings"])
@@ -175,9 +183,26 @@ async def test_missing_host_and_dns_failure_are_unavailable(external, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_default_scan_is_incomplete_when_a_known_open_port_is_omitted(external, monkeypatch):
+    open_port = 60000
+    known_ports = [*range(20000, 20200), open_port]
+    ctx = _ctx(services=[{"host_id": "h1", "published_ports": known_ports}])
+    connect = AsyncMock(side_effect=lambda _address, port: "open" if port == open_port else "closed")
+    monkeypatch.setattr(external, "_connect", connect)
+
+    result = await external.check_host(ctx, "h1")
+
+    assert len(connect.await_args_list) == external.MAX_PORTS
+    assert open_port not in [call.args[1] for call in connect.await_args_list]
+    assert result["open_ports"] == []
+    assert result["status"] == "unavailable"
+    assert result["ports_complete"] is False
+
+
+@pytest.mark.asyncio
 async def test_scan_includes_all_tcp_ports_without_service_limit(external, monkeypatch):
     ctx = _ctx(services=[{"host_id": "h1", "published_ports": list(range(20000, 20200))}])
-    scan = AsyncMock(return_value={22: "open"})
+    scan = AsyncMock(return_value=({22: "open"}, False))
     monkeypatch.setattr(external, "_scan_ports", scan)
     result = await external.check_host(ctx, "h1", scan_all_ports=True)
     assert set(scan.call_args.args[1]) == set(range(1, 65536))
@@ -365,6 +390,7 @@ async def test_external_finds_unknown_local_tcp_port(external, monkeypatch):
         await asyncio.wait_for(connected.wait(), 1)
     assert result["status"] == "ok"
     assert result["checked_ports"] == "all"
+    assert result["ports_complete"] is True
     ctx.exec.run.assert_not_called()
 
 
@@ -372,10 +398,11 @@ async def test_external_finds_unknown_local_tcp_port(external, monkeypatch):
 async def test_partial_scan_keeps_found_ports_for_comparison(external, monkeypatch):
     previous = {"status": "ok", "open_ports": [22], "checked_ports": [22, 45001]}
     states = dict.fromkeys(range(1, 65536), "unchecked") | {22: "closed", 45001: "open"}
-    monkeypatch.setattr(external, "_scan_ports", AsyncMock(return_value=states))
+    monkeypatch.setattr(external, "_scan_ports", AsyncMock(return_value=(states, False)))
     result = await external.check_host(_ctx(), "h1", previous, scan_all_ports=True)
     assert result["status"] == "warning"
     assert result["open_ports"] == [45001]
+    assert result["ports_complete"] is False
     assert result["checked_ports"] == [22, 45001]
     assert result["error"] is None
     assert result["new_ports"] == [45001]
@@ -401,7 +428,7 @@ async def test_scan_timeout_keeps_completed_ports_and_closes_workers(external, m
     monkeypatch.setattr(external, "SCAN_TIMEOUT_S", 0.01, raising=False)
     monkeypatch.setattr(external, "MAX_PARALLEL", 2)
     result = await asyncio.wait_for(external._scan_ports("127.0.0.1", [1, 2, 3]), 1)
-    assert result == {1: "open", 2: "unchecked", 3: "unchecked"}
+    assert result == ({1: "open", 2: "unchecked", 3: "unchecked"}, False)
     assert active == 0
 
 
@@ -420,13 +447,13 @@ async def test_scan_uses_bounded_worker_tasks(external, monkeypatch):
     monkeypatch.setattr(external, "MAX_PARALLEL", 2)
     ports = list(range(1, 1001))
     result = await external._scan_ports("127.0.0.1", ports)
-    assert result == dict.fromkeys(ports, "closed")
+    assert result == (dict.fromkeys(ports, "closed"), False)
     assert peak <= 2
 
 
 @pytest.mark.asyncio
 async def test_open_address_does_not_wait_for_second_address(external, monkeypatch):
-    answers = [(None, None, None, None, (address, 0)) for address in ("127.0.0.1", "::1")]
+    answers = [(None, None, None, None, (address, 0)) for address in ("127.0.0.1", "::1", "127.0.0.1")]
     monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", AsyncMock(return_value=answers))
 
     async def connect(address, port):
@@ -437,7 +464,30 @@ async def test_open_address_does_not_wait_for_second_address(external, monkeypat
     monkeypatch.setattr(external, "_connect", connect)
     monkeypatch.setattr(external, "SCAN_TIMEOUT_S", 0.01, raising=False)
     result = await asyncio.wait_for(external._scan_ports("localhost", [45001]), 1)
-    assert result == {45001: "open"}
+    assert result == ({45001: "open"}, False)
+
+
+@pytest.mark.asyncio
+async def test_full_port_scan_is_incomplete_when_dns_addresses_are_omitted(external, monkeypatch):
+    addresses = ("192.0.2.10", "192.0.2.11", "192.0.2.12")
+    answers = [(None, None, None, None, (address, 0)) for address in addresses]
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", AsyncMock(return_value=answers))
+    probed_addresses = set()
+
+    async def connect(address, port):
+        probed_addresses.add(address)
+        return "open" if (address, port) == (addresses[2], 45001) else "closed"
+
+    monkeypatch.setattr(external, "_connect", connect)
+    ctx = _ctx(_host(address="server.example.test"))
+    result = await external.check_host(ctx, "h1", scan_all_ports=True)
+
+    assert probed_addresses == set(addresses[:2])
+    assert result["checked_ports"] == "all"
+    assert result["open_ports"] == []
+    assert result["ports_complete"] is False
+    assert result["status"] == "warning"
+    assert any("IP-Adressen begrenzt" in warning for warning in result["warnings"])
 
 
 @pytest.mark.asyncio
@@ -485,7 +535,7 @@ async def test_scan_limits_concurrent_connections(external, monkeypatch):
 
     monkeypatch.setattr(external, "_connect", connect)
     ports = list(range(1, external.MAX_PARALLEL * 2 + 1))
-    result = await external._scan_ports("127.0.0.1", ports)
+    result, _ = await external._scan_ports("127.0.0.1", ports)
     assert len(result) == len(ports)
     assert peak == external.MAX_PARALLEL
 
@@ -539,7 +589,7 @@ async def test_host_budget_allows_slow_catalog_scan_and_certificates(external, m
 
     async def scan(*args, **kwargs):
         await asyncio.sleep(external.SCAN_TIMEOUT_S * scale)
-        return {22: "open"}
+        return {22: "open"}, False
 
     async def certificate(*args):
         await asyncio.sleep(4 * (external.TLS_TIMEOUT_S + 0.25) * scale)
@@ -557,11 +607,12 @@ async def test_host_budget_allows_slow_catalog_scan_and_certificates(external, m
 
 @pytest.mark.asyncio
 async def test_full_scan_baseline_is_compact_and_can_be_compared(external, monkeypatch):
-    scan = AsyncMock(return_value=dict.fromkeys(range(1, 65536), "closed"))
+    states = dict.fromkeys(range(1, 65536), "closed")
+    scan = AsyncMock(return_value=(states, False))
     monkeypatch.setattr(external, "_scan_ports", scan)
     first = await external.check_host(_ctx(), "h1", scan_all_ports=True)
     assert len(json.dumps(first["checked_ports"])) < 100
-    scan.return_value[65000] = "open"
+    states[65000] = "open"
     second = await external.check_host(_ctx(), "h1", first, scan_all_ports=True)
     assert second["new_ports"] == [65000]
 
@@ -593,7 +644,7 @@ async def test_default_scan_remains_limited_and_low_concurrency(external, monkey
 @pytest.mark.parametrize("previous", [None, {"status": "ok", "open_ports": [22], "checked_ports": [22]}])
 async def test_partial_warning_explains_cause_and_next_step(external, monkeypatch, previous):
     states = dict.fromkeys(range(1, 65536), "unchecked") | {22: "open"}
-    monkeypatch.setattr(external, "_scan_ports", AsyncMock(return_value=states))
+    monkeypatch.setattr(external, "_scan_ports", AsyncMock(return_value=(states, False)))
     result = await external.check_host(_ctx(), "h1", previous, scan_all_ports=True)
     message = " ".join(result["warnings"])
     assert "Firewall" in message
@@ -604,7 +655,7 @@ async def test_partial_warning_explains_cause_and_next_step(external, monkeypatc
 
 @pytest.mark.asyncio
 async def test_first_failed_scan_does_not_claim_existing_baseline(external, monkeypatch):
-    monkeypatch.setattr(external, "_scan_ports", AsyncMock(return_value={22: "unknown"}))
+    monkeypatch.setattr(external, "_scan_ports", AsyncMock(return_value=({22: "unknown"}, False)))
     result = await external.check_host(_ctx(), "h1")
     assert "bleibt erhalten" not in result["error"]
 

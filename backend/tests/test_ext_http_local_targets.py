@@ -508,8 +508,8 @@ def test_httpx_and_httpcore_are_limited_to_the_tested_versions():
 
     data = tomllib.loads((REPO / "backend" / "pyproject.toml").read_text(encoding="utf-8"))
     reqs = {r.name.lower(): r for r in map(Requirement, data["project"]["dependencies"])}
-    assert str(reqs["httpx"].specifier) in ("<0.29,>=0.28", ">=0.28,<0.29")
-    assert str(reqs["httpcore"].specifier) in ("<2,>=1.0", ">=1.0,<2")
+    assert str(reqs["httpx"].specifier) == "==0.28.1"
+    assert str(reqs["httpcore"].specifier) == "==1.0.9"
     assert version("httpx") in reqs["httpx"].specifier
     assert version("httpcore") in reqs["httpcore"].specifier
 

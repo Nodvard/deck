@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+from shield_test_helpers import FakeActions
 from exec_gate_helpers import ReadingExec
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "shield" / "src"))
@@ -2612,7 +2613,7 @@ async def test_a_forged_path_is_never_quarantined_automatically():
     assert [(f["path"], f["status"]) for f in findings] == [("/etc/passwd", "detected")]
     assert findings[0]["note"].startswith("Der Pfad ist nicht gesichert")
     assert len(ctx.notes) == 2 and ctx.notes[0].severity.value == "critical"
-    assert "nicht eindeutig lesbar" in ctx.notes[0].body and "nichts automatisch verschoben" in ctx.notes[0].body
+    assert "nicht eindeutig lesbar" in ctx.notes[0].body and "unsicheren Funde wurden nicht automatisch verschoben" in ctx.notes[0].body
     assert "nicht eindeutig lesbar" in scans[0]["error"]  # auch in der Scan-Liste sichtbar
     assert "/etc/passwd" not in ctx.notes[0].body  # der vorgetaeuschte Pfad kommt nicht in die Push-Meldung
     assert next(a for a in ctx.audits if a["action"] == "shield.malware_found")["detail"]["unreliable"] is True
@@ -2738,7 +2739,7 @@ async def test_only_the_watch_reads_the_clamdscan_setting(setting, clamd):
         await _wait_idle(defender, host.id, kind)
     watch_cmd, quick_cmd, deep_cmd = ctx.commands
     assert ("clamdscan" in watch_cmd) is clamd
-    assert "clamdscan" not in quick_cmd and "clamdscan" not in deep_cmd  # Schnell-/Tiefenscan unveraendert
+    assert "clamdscan" in quick_cmd and "clamdscan" not in deep_cmd
     assert "clamscan -r" in quick_cmd and "clamscan -r" in deep_cmd
     await engine.dispose()
 
@@ -2763,11 +2764,12 @@ async def test_scans_and_the_watch_ask_the_helper_first_with_the_same_settings()
     quick_cmd, watch_cmd = ctx.commands
     mark = MARK_RE.findall(quick_cmd)[0]
     limit = SCAN_TIMEOUTS["quick"]
-    old = av.guard_command(av.build_scan_command(av.QUICK_PATHS, max_filesize_mb=70, exclude=["/srv/a+b"], mark=mark),
+    old = av.guard_command(av.build_scan_command(av.QUICK_PATHS, max_filesize_mb=70, exclude=["/srv/a+b"], mark=mark,
+                                                use_clamd=True),
                            mark=mark, limit_s=limit, wait_s=SCAN_LOCK_WAIT_S)
     args = av.scan_helper_args(av.QUICK_PATHS, max_filesize_mb=70, exclude=["/srv/a+b"], mark=mark, limit_s=limit,
-                               wait_s=SCAN_LOCK_WAIT_S)
-    assert quick_cmd == av.via_helper(args, old, version=av.HELPER_SCAN_VERSION, required=False)
+                               wait_s=SCAN_LOCK_WAIT_S, use_clamd=True)
+    assert quick_cmd == av.via_helper(args, old, version=av.HELPER_QUICK_SCAN_VERSION, required=False)
     mark = MARK_RE.findall(watch_cmd)[0]
     assert f"sudo -n {av.HELPER} watch {mark} {SCAN_TIMEOUTS['watch']} " in watch_cmd
     assert f" 70 1 /srv/a+b -- {' '.join(av.WATCH_PATHS)}; " in watch_cmd
@@ -3008,7 +3010,7 @@ async def test_send_briefing_counts_crashes_of_the_last_day_and_links_the_approv
     async def waiting_count():
         return 1
 
-    ctx.actions = SimpleNamespace(waiting_count=waiting_count)
+    ctx.actions = FakeActions(waiting_count=waiting_count)
     result = await Defender(ctx).send_briefing()
     assert (
         "Container-Abstürze (24 h): nginx auf docker 2× (noch offen), cron auf docker 1× (noch offen), worker auf docker 12×"
@@ -3044,7 +3046,7 @@ async def test_send_briefing_arrives_even_if_the_crash_list_cannot_be_read():
     async def waiting_count():
         return 0
 
-    ctx.actions = SimpleNamespace(waiting_count=waiting_count)
+    ctx.actions = FakeActions(waiting_count=waiting_count)
     result = await Defender(ctx).send_briefing()
     assert result["title"].startswith("Lagebericht") and "Container-Abstürze" not in result["body"]
     await engine.dispose()
@@ -3063,7 +3065,7 @@ async def test_send_briefing_without_the_waiting_count_still_arrives():
     async def broken():
         raise RuntimeError("alter Kern")
 
-    ctx.actions = SimpleNamespace(waiting_count=broken)
+    ctx.actions = FakeActions(waiting_count=broken)
     result = await Defender(ctx).send_briefing()
     assert result["title"].startswith("Lagebericht") and "Freigaben" not in result["body"]
     await engine.dispose()
@@ -3667,6 +3669,57 @@ CAPPED = f"Scanned files: 2000\nSkipped files: 7\n{MARK}0\n"
 CLEAN_WATCH = f"Scanned files: 4\nInfected files: 0\n{MARK}0\n"
 
 
+@pytest.mark.asyncio
+async def test_quick_scan_runs_a_deferred_watch_between_sections(monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from nodvard_deck_ext_shield import defender as module
+    from nodvard_deck_ext_shield.defender import Defender
+    from nodvard_deck_ext_shield.models import Base
+
+    now = datetime.now(UTC)
+    monkeypatch.setattr(module, "_now", lambda: now)
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        ctx = _FakeCtx(
+            async_sessionmaker(engine, expire_on_commit=False), {"clamscan -r": CLEAN_WATCH, "--file-list": CLEAN_WATCH},
+        )
+        ctx.settings.get = mock.AsyncMock(return_value={"quick_scan_sections": True, "watch_interval_min": 10})
+        defender = Defender(ctx)
+        calls = []
+        watch_windows = []
+        scan_on_host = defender._scan_on_host
+
+        async def scan(host, scan_id, kind, paths, settings, **kwargs):
+            nonlocal now
+            if kind == "quick" and paths == ["/home"]:
+                await defender.start_scans([host], "watch", paths=None, trigger="schedule", wait=True)
+                now += timedelta(minutes=125)
+                await defender.start_scans([host], "watch", paths=None, trigger="schedule", wait=True)
+            if kind == "watch":
+                assert defender.is_running(host.id, "quick")
+            result = await scan_on_host(host, scan_id, kind, paths, settings, **kwargs)
+            if not result[0].busy:
+                calls.append((kind, paths))
+                if kind == "watch":
+                    watch_windows.append(result[2])
+            return result
+
+        defender._scan_on_host = scan
+        await defender.start_scans([ctx._host], "quick", paths=["/home", "/var/www", "/srv"], trigger="schedule", wait=True)
+        assert [(kind, paths[0]) for kind, paths in calls] == [
+            ("quick", "/home"), ("watch", "/tmp"), ("quick", "/var/www"), ("quick", "/srv"),
+        ]
+        assert watch_windows == [137]
+        assert {(row["kind"], row["status"]) for row in await defender.list_scans(include_watch=True)} == {
+            ("quick", "clean"), ("watch", "clean"),
+        }
+    finally:
+        await engine.dispose()
+
+
 async def _watch_runs(ctx, steps):
     """Fuehrt nacheinander Laeufe aus (je Schritt: (Server, Art, Ausgabe der Attrappe)) und gibt alle Scan-Zeilen zurueck,
     auch die sauberen des Waechters, aelteste zuerst."""
@@ -3752,7 +3805,7 @@ async def test_a_finding_in_a_capped_run_with_an_unsafe_path_names_both_reasons(
     assert not any("confirm_finding" in c for c in ctx.commands), ctx.commands
     assert [(f["path"], f["status"], f["note"]) for f in findings] == [("/tmp/evil.sh", "detected", UNRELIABLE_NOTE)]
     for text in (scans[0]["error"], ctx.notes[0].body):
-        assert "2000 von 2007" in text and "nicht eindeutig lesbar" in text and "nichts automatisch verschoben" in text
+        assert "2000 von 2007" in text and "nicht eindeutig lesbar" in text and "unsicheren Funde wurden nicht automatisch verschoben" in text
     assert scans[0]["status"] == "infected"
 
 
@@ -4204,7 +4257,10 @@ def test_the_server_stops_a_run_that_takes_too_long_and_says_so(tmp_path):
     assert out.stdout == "los\n@@scan-timeout-0123456789abcdef\n" and took < 10, (out, took)
     res = av.parse_scan_output(out.stdout, MARK, roots=["/tmp"], limit_s=300)
     assert (res.status, res.timed_out) == ("error", True)
-    assert res.error == "Zeitüberschreitung: Der Scan hat zu lange gebraucht und wurde nach etwa 5 Minuten auf dem Server beendet."
+    assert res.error == (
+        "Zeitüberschreitung: Der Scan hat zu lange gebraucht und wurde nach etwa 5 Minuten auf dem Server beendet. "
+        + av.SCAN_TIMEOUT_HELP
+    )
     out, _ = _guarded(tmp_path, wait_s=1)  # die Sperre ist wieder frei
     assert out.stdout == f"los\n{MARK}0\n", out
 
@@ -4435,14 +4491,15 @@ class _RaisingCtx(_FakeCtx):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("kind", "limit"), [("watch", "5 Minuten"), ("quick", "20 Minuten"), ("deep", "4 Stunden")])
+@pytest.mark.parametrize(("kind", "limit"), [("watch", "5 Minuten"), ("quick", "1 Stunde"), ("deep", "4 Stunden")])
 async def test_a_scan_that_times_out_in_the_dashboard_names_its_limit(kind, limit):
     ctx = _RaisingCtx(None, TimeoutError())
     scans, _ = await _scan_once(ctx, kind)
-    assert {s["error"] for s in scans} == {
-        f"Zeitüberschreitung: Deck hat nach {limit} aufgehört, auf den Scan zu warten. "
-        "Der Scan auf dem Server kann noch laufen."
-    }
+    message = (f"Zeitüberschreitung: Deck hat nach {limit} aufgehört, auf den Scan zu warten. "
+               "Der Scan auf dem Server kann noch laufen.")
+    if kind == "quick":
+        message += f" {av.SCAN_TIMEOUT_HELP}"
+    assert {s["error"] for s in scans} == {message}
 
 
 @pytest.mark.asyncio
@@ -4462,7 +4519,7 @@ async def test_every_scan_runs_under_the_lock_with_a_limit_on_the_server():
     await _scan_once(ctx, "quick")
     watch, quick = ctx.commands[0], ctx.commands[2]
     assert "flock -n 9" in watch and "timeout -k 15 255" in watch
-    assert "flock -w 360 9" in quick and "timeout -k 15 1155" in quick
+    assert "flock -w 360 9" in quick and "timeout -k 15 3555" in quick
     assert all(match_deny_patterns(c) is None for c in ctx.commands)
 
 
@@ -4520,8 +4577,10 @@ async def test_a_run_stopped_by_the_server_limit_says_how_long_it_was_allowed_to
     late = "@@scan-timeout-0123456789abcdef\n"
     rows = await _watch_runs_with(ctx, [("watch", {"--file-list": late}), ("quick", {"clamscan -r": late})])
     assert [r["error"] for r in rows] == [
-        "Zeitüberschreitung: Der Scan hat zu lange gebraucht und wurde nach etwa 5 Minuten auf dem Server beendet.",
-        "Zeitüberschreitung: Der Scan hat zu lange gebraucht und wurde nach etwa 20 Minuten auf dem Server beendet.",
+        "Zeitüberschreitung: Der Scan hat zu lange gebraucht und wurde nach etwa 5 Minuten auf dem Server beendet. "
+        + av.SCAN_TIMEOUT_HELP,
+        "Zeitüberschreitung: Der Scan hat zu lange gebraucht und wurde nach etwa 1 Stunde auf dem Server beendet. "
+        + av.SCAN_TIMEOUT_HELP,
     ]
 
 
@@ -4902,7 +4961,14 @@ def _scan_client():
             started.append(paths)
             return ["s1"]
 
-    _, manage = build_routers(SimpleNamespace(api=SimpleNamespace(current_actor=lambda: None, require_permission=lambda permission: lambda: None)), _Def())
+    async def settings():
+        return {"auto_quarantine": True}
+
+    ctx = SimpleNamespace(
+        api=SimpleNamespace(current_actor=lambda: None, require_permission=lambda permission: lambda: None),
+        settings=SimpleNamespace(get=settings),
+    )
+    _, manage = build_routers(ctx, _Def())
     app = FastAPI()
     app.include_router(manage)
     return TestClient(app), started

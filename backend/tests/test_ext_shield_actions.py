@@ -16,8 +16,9 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from shield_test_helpers import FakeActions
 from exec_gate_helpers import ReadingExec
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from nodvard_sdk import ActionRequest, Actor, GateDecision, GateOutcome, Host, Risk
 from nodvard_sdk.actions import ActionStatus
 
@@ -47,7 +48,7 @@ class _Ctx:
         self.hosts = SimpleNamespace(get=self._get)
         self.exec = ReadingExec(ext_id="shield", run=self._run)
         self.db = SimpleNamespace(session=self._session)
-        self.actions = SimpleNamespace(propose=self._propose, execution_id=lambda: None, list=self._keine)
+        self.actions = FakeActions(propose=self._propose, execution_id=lambda: None, list=self._keine)
         self.settings = SimpleNamespace(get=self._settings)
         self.settings_value: dict = {}
         self.ws = SimpleNamespace(broadcast=self._noop)
@@ -165,6 +166,27 @@ async def _click(soc, path: str, body: dict | None = None) -> ActionRequest:
     r = await soc.client.post(path, json=body or {})
     assert r.status_code == 200, r.text
     return soc.ctx.proposals[-1]
+
+
+@pytest.mark.parametrize(("path", "body"), [
+    ("/defender/hosts/h1/ban", {"ip": "203.0.113.9", "unban": True}),
+    ("/defender/hosts/h1/upgrade", {"mode": "all"}),
+    ("/defender/hosts/h1/upgrade", {"mode": "reboot"}),
+    ("/defender/hosts/h1/install", {"package": "signatures"}),
+    ("/defender/findings/f1/restore", {}),
+    ("/defender/findings/f1/delete", {}),
+    ("/defender/realtime/h1", {"enable": False}),
+])
+async def test_action_refuses_user_without_hosts_execute(soc, path, body):
+    soc.ctx.actions.check_permissions.side_effect = HTTPException(
+        status_code=403, detail="Dir fehlt die Berechtigung: hosts.execute",
+    )
+    response = await soc.client.post(path, json=body)
+    assert response.status_code == 403, response.text
+    assert "hosts.execute" in response.json()["detail"]
+    soc.ctx.actions.check_permissions.assert_awaited_once_with(["hosts.execute"])
+    assert soc.ctx.proposals == []
+    assert soc.ctx.commands == []
 
 
 # --- Normale Klicks: gleicher Befehl wie vorher, laeuft nach der Freigabe ------------

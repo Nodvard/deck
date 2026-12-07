@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from shield_test_helpers import FakeActions
 from fastapi import FastAPI
 from nodvard_sdk import (
     REQUEST_WAIT_S,
@@ -76,7 +77,7 @@ class _Ctx:
         self.hold: asyncio.Event | None = None  # solange nicht gesetzt, haengt `propose`
         self.api = SimpleNamespace(current_actor=lambda: Actor.user("u1", "nico"), require_permission=lambda permission: lambda: None)
         self.hosts = SimpleNamespace(get=self._get)
-        self.actions = SimpleNamespace(propose=self._propose, list=self._list)
+        self.actions = FakeActions(propose=self._propose, list=self._list)
         self.settings = SimpleNamespace(get=self._settings)
         self.audit = SimpleNamespace(log=self._log)
 

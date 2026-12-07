@@ -26,6 +26,12 @@ interface ReportHost {
   scan: { status: string; infected: number; files_scanned: number | null; started_at: number; finished_at: number | null } | null;
   fail2ban: { status: string; banned: number | null; checked_at: number; error: string | null } | null;
   lynis: { hardening_index: number; created_at: number } | null;
+  checks_recorded?: boolean;
+  cve?: {
+    status: string; checked_at: number; high: number | null; critical: number | null; findings: number | null; error: string | null;
+    unrated?: { no_fix: number; unimportant: number; undetermined: number; foreign?: number } | null;
+  } | null;
+  external?: { status: string; checked_at: number; open_ports: number[] | null; new_ports: number[] | null; warnings: string[]; error: string | null; ports_complete?: boolean | null } | null;
   findings: { new: ReportFinding[]; resolved: ReportFinding[] };
   certificates: null;
   certificates_checked_at?: number | null;
@@ -56,6 +62,13 @@ function Findings({ title, rows }: { title: string; rows: ReportFinding[] }) {
 }
 
 function HostReport({ host: h }: { host: ReportHost }) {
+  const unrated = h.cve?.status === "ok" ? h.cve.unrated : null;
+  const listedFindings = h.cve?.findings ?? 0;
+  const externalSucceeded = h.external?.status === "ok" || h.external?.status === "warning";
+  const portScanComplete = h.external?.ports_complete === true;
+  const externalProblem = h.external && (!externalSucceeded || !portScanComplete)
+    ? h.external.status === "unavailable" || externalSucceeded ? "Prüfung unvollständig" : "Prüfung fehlgeschlagen"
+    : null;
   return (
     <div data-testid={`report-host-${h.host_id}`}>
       <Card title={h.host_name}>
@@ -82,6 +95,38 @@ function HostReport({ host: h }: { host: ReportHost }) {
             <dt>Härtungswert (Lynis)</dt>
             <dd>{h.lynis ? `${h.lynis.hardening_index} / 100` : "Noch kein erfolgreicher Härtungstest"}</dd>
             {h.lynis && <dd className="text-xs text-white/50">Stand: {when(h.lynis.created_at)}</dd>}
+          </div>
+          <div>
+            <dt>CVE-Abgleich</dt>
+            <dd>{h.cve
+              ? h.cve.status === "ok" ? `${listedFindings} Fund${listedFindings === 1 ? "" : "e"} in der Fundliste, davon ${h.cve.critical} kritisch und ${h.cve.high} hoch`
+                : h.cve.status === "unsupported" ? "Nicht unterstützt" : "Prüfung fehlgeschlagen"
+              : h.cve === undefined || h.checks_recorded === false ? "In diesem älteren Bericht nicht erfasst" : "Noch kein gespeicherter CVE-Abgleich"}</dd>
+            {unrated && (unrated.no_fix > 0 || unrated.undetermined > 0) && <dd className="text-xs text-white/50">
+              {unrated.no_fix > 0 && `${unrated.no_fix} Lücken ohne verfügbare Korrektur${unrated.unimportant > 0 ? ` (davon ${unrated.unimportant} von Debian als unbedeutend eingestuft)` : ""}. `}
+              {unrated.undetermined > 0 && `${unrated.undetermined} Lücken noch nicht bewertet.`}
+            </dd>}
+            {unrated && (unrated.foreign ?? 0) > 0 && <dd className="text-xs text-white/50">
+              {unrated.foreign} Lücken bei Paketen, die nicht aus Debian stammen (nicht bewertbar).
+            </dd>}
+            {h.cve && <dd className="text-xs text-white/50">Stand: {when(h.cve.checked_at)}</dd>}
+            {h.cve?.error && <dd className="text-xs text-amber-300">{h.cve.error}</dd>}
+          </div>
+          <div>
+            <dt>Außenprüfung</dt>
+            {h.external ? <>
+              {externalProblem && <dd>{externalProblem}</dd>}
+              {portScanComplete
+                ? <dd>{h.external.open_ports?.length ?? 0} offene Ports{h.external.new_ports?.length ? `, davon ${h.external.new_ports.length} neu` : ""}</dd>
+                : <>
+                  <dd className="text-xs text-white/50">Anzahl offener Ports unbekannt</dd>
+                  {!!h.external.open_ports?.length && <dd className="text-xs text-white/50">Bestätigte offene Ports: {h.external.open_ports.join(", ")}</dd>}
+                </>}
+            </> : <dd>{h.external === undefined || h.checks_recorded === false ? "In diesem älteren Bericht nicht erfasst" : "Noch keine gespeicherte Außenprüfung"}</dd>}
+            {h.external && <dd className="text-xs text-white/50">Stand: {when(h.external.checked_at)}</dd>}
+            {h.external?.status === "warning" && <dd className="text-xs text-amber-300">Prüfung mit Warnungen</dd>}
+            {h.external?.warnings.map((warning) => <dd key={warning} className="text-xs text-amber-300">{warning}</dd>)}
+            {h.external?.error && <dd className="text-xs text-amber-300">{h.external.error}</dd>}
           </div>
           <div>
             <dt>SSH-Prüfung</dt>

@@ -55,7 +55,7 @@ export function GlobalDialogs() {
         message={promptPending?.message ?? ""}
         defaultValue={promptPending?.defaultValue ?? ""}
         onCancel={() => settlePrompt(null)}
-        onSubmit={(value) => settlePrompt(value.trim() || null)}
+        onSubmit={(value) => settlePrompt((promptPending?.options.preserveWhitespace ? value : value.trim()) || null)}
       />
 
       <IdentityDialogContent

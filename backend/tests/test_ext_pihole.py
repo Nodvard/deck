@@ -376,15 +376,17 @@ async def test_domain_route_refuses_odd_input(client, db_session, test_settings,
 ])
 async def test_executor_rejects_forged_payloads(client, db_session, test_settings, action_type, payload, error):
     from nodvard_deck.core.known_actors import known_while
+    from nodvard_deck.models import User
     from nodvard_sdk import Actor, Risk
     from nodvard_sdk.actions import ActionRequest
 
     headers, fake = await _enable(client, db_session, test_settings)
     await _configure(client, headers)
     ctx = get_extension_runtime().loaded["pihole"].ctx
-    with known_while([("user", "x")]):
+    user = await db_session.scalar(select(User).where(User.is_owner.is_(True)))
+    with known_while([("user", user.id)]):
         decision = await ctx.actions.propose(ActionRequest(
-            action_type=action_type, payload=payload, risk=Risk.LOW, proposed_by=Actor.user("x", "x"), reason="Test",
+            action_type=action_type, payload=payload, risk=Risk.LOW, proposed_by=Actor.user(user.id), reason="Test",
         ))
     approved = await _approve(client, headers, decision.action_id)
     assert approved["status"] == "failed", approved

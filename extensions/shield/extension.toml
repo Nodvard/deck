@@ -14,7 +14,7 @@ entrypoint  = "nodvard_deck_ext_shield:Extension"
 requires    = ["docker", "proxmox"]
 frontend    = "frontend/dist/index.js"
 # Hilfsskript für root-Befehle (inline, nicht als eigener Abschnitt; Regeln in nodvard_sdk.RootHelperSpec).
-root_helper = { file = "root-helper/shield-root.sh", version = 39 }
+root_helper = { file = "root-helper/shield-root.sh", version = 42 }
 
 permissions = [
   "net.outbound",

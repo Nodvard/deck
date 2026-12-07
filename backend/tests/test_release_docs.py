@@ -195,6 +195,52 @@ def test_dock_release_0150_only_shows_its_features():
     assert "Die Startseite zeigt" not in dock_text
 
 
+def test_dock_release_0152_excludes_replacing_proxmox_credentials():
+    deck, dock = (
+        next(release for release in changelog.load_changelog(edition=edition).versions if release.version == "0.15.2")
+        for edition in ("deck", "dock")
+    )
+    prefix = "Wer Proxmox VE mit Passwort verbindet"
+    entry, = (entry for entry in deck.entries if entry.text.startswith(prefix))
+    assert entry.bereich == "proxmox"
+    assert not any(entry.text.startswith(prefix) for entry in dock.entries)
+    assert prefix not in _read(DOCS / "release-notes" / "dock-0.15.2.md")
+
+
+def test_dock_release_0152_notes_use_a_dock_title():
+    release = changelog.read_release(changelog.CHANGELOG_DIR / "versions" / "0.15.2.toml")
+    paragraphs = _read(DOCS / "release-notes" / "dock-0.15.2.md").split("\n\n")
+    assert paragraphs[2] == "Korrekturen für Dock-Oberfläche und Sicherheit"
+    assert release.title not in paragraphs
+
+
+@pytest.mark.parametrize("path,topic,server,ssh", [
+    ("docs/release-notes/0.15.2.md", "**Shield-Schnellscans.**",
+     "vom Server gemeldeten Zeitlimit bleiben die mitgelieferten Funde",
+     "Bleibt die SSH-Antwort aus, bleiben nur Ergebnisse und Hinweise aus vorherigen Scanabschnitten erhalten"),
+    ("docs/en/release-notes/0.15.2.md", "**Shield quick scans.**",
+     "If the server reports a scan timeout, Shield shows the returned findings",
+     "If no SSH response arrives, only results and warnings from earlier scan sections are kept"),
+    ("CHANGELOG.md", "Shield quick scans get more time",
+     "If the server reports a scan timeout, Shield shows the returned findings",
+     "If no SSH response arrives, only results and warnings from earlier scan sections are kept"),
+    (None, "Shield-Schnellscans haben mehr Zeit",
+     "vom Server gemeldeten Zeitlimit bleiben die mitgelieferten Funde",
+     "Bleibt die SSH-Antwort aus, bleiben nur Ergebnisse und Hinweise aus vorherigen Scanabschnitten erhalten"),
+], ids=["deck-de", "deck-en", "changelog", "in-app"])
+def test_release_0152_describes_which_quick_scan_results_survive_a_timeout(path, topic, server, ssh):
+    if path is None:
+        release = changelog.read_release(changelog.CHANGELOG_DIR / "versions" / "0.15.2.toml")
+        points = [entry.text for entry in release.entries]
+    else:
+        text = _read(REPO_ROOT / path)
+        if path == "CHANGELOG.md":
+            text = text.split("## [0.15.2]", 1)[1].split("## [", 1)[0]
+        points = [line.removeprefix("- ") for line in _points(text)]
+    point, = (point for point in points if point.startswith(topic))
+    assert server in point and ssh in point
+
+
 @pytest.mark.parametrize("language", ["", "en"])
 def test_full_sudo_removal_guide_accepts_both_checksum_details(language):
     text = _read(DOCS / language / "release-notes" / "0.12.0.md")

@@ -125,11 +125,24 @@ def test_the_module_compares_against_the_file_the_setup_brings():
     assert _av().HELPER_BUNDLED == (manifest["root_helper"]["version"], hashlib.sha256(SCRIPT.read_bytes()).hexdigest())
 
 
-def test_helper_matches_uses_version_39_for_signature_setup():
+def test_helper_matches_uses_the_bundled_checksum_for_signature_setup():
     av = _av()
-    assert av.HELPER_BUNDLED[0] == 39
-    assert av.HELPER_BUNDLED[1] in av.helper_matches()
+    assert hashlib.sha256(SCRIPT.read_bytes()).hexdigest() in av.helper_matches()
     assert "22006f963a63cb8dbbc20c99aacb795e28408d32c8f725ddbd82931c00da8b5e" not in av.helper_matches()
+    assert "f78fb995db612a2b11a97dbc75d8e22a49b3bd676d4ff6f104b2ef0ffbec8b6f" not in av.helper_matches()
+    assert "22710f104436034180793c20a5146d5b18ce1348b97bf01375f9a062c8d16758" not in av.helper_matches()
+    assert "de2d78fd5bef7812109634e2a50c83cf8821fcbe34764aac59eb9f0321c733bc" not in av.helper_matches()
+
+
+@needs_sh
+@pytest.mark.parametrize("name", [
+    "guard", "guard_owner_fds", "guard_ssh_tail", "refresh_packages", "fail2ban_config_write",
+])
+def test_helper_functions_keep_nested_blocks(name):
+    text = _av()._helper_functions([name])
+    assert text is not None
+    done = subprocess.run([SH, "-n"], input=text, capture_output=True, text=True, timeout=30, check=False)
+    assert done.returncode == 0, done.stderr
 
 
 def test_without_the_shipped_file_only_the_old_way_is_left(monkeypatch):
@@ -701,8 +714,37 @@ def test_guard_keeps_sshd_stderr_separate(tmp_path):
         assert done.returncode == 0, done.stderr
         snap = ix.parse_guard(done.stdout)
         assert snap.sshd == {} and snap.ssh_findings == []
-        assert "sshd: no hostkeys available -- exiting." in snap.sshd_error
+        assert snap.sshd_error == "sshd: no hostkeys available -- exiting. Port 2222 @@uid 1000"
         assert snap.is_root
+        assert ix.guard_complete(done.stdout)
+
+
+@needs_sh
+@pytest.mark.parametrize("partial", [False, True])
+def test_guard_rejects_failed_sshd_output(tmp_path, partial):
+    ix = _ix()
+    bin_dir, patterns = _guard_world(tmp_path)
+    output = "printf 'port 2222\\n'; " if partial else ""
+    _stub(bin_dir / "sshd", output + "printf 'Invalid configuration\\n' >&2; exit 1\n")
+    helper = _helper_copy(tmp_path, bin_dir)
+    for done in (_sh(ix.guard_command(patterns), bin_dir), _helper(helper, bin_dir, *ix.guard_args(patterns))):
+        assert done.returncode == 0, done.stderr
+        snap = ix.parse_guard(done.stdout)
+        assert snap.sshd == {} and snap.ssh_findings == []
+        assert "Invalid configuration" in snap.sshd_error
+        assert ix.guard_complete(done.stdout)
+
+
+@needs_sh
+def test_guard_explains_empty_sshd_output(tmp_path):
+    ix = _ix()
+    bin_dir, patterns = _guard_world(tmp_path)
+    _stub(bin_dir / "sshd", "exit 0\n")
+    helper = _helper_copy(tmp_path, bin_dir)
+    for done in (_sh(ix.guard_command(patterns), bin_dir), _helper(helper, bin_dir, *ix.guard_args(patterns))):
+        snap = ix.parse_guard(done.stdout)
+        assert snap.sshd == {}
+        assert snap.sshd_error == "Die Ausgabe von sshd -T war leer."
         assert ix.guard_complete(done.stdout)
 
 
@@ -722,6 +764,307 @@ def test_sshd_error_reaches_the_view(config):
 def test_sshd_error_is_short():
     snap = _ix().parse_guard("@@sshderror\n!" + "x" * 500 + "\n@@end\n")
     assert snap.sshd_error == "x" * 300
+
+
+@needs_sh
+@pytest.mark.parametrize("extra", [0, 3])
+def test_guard_keeps_twenty_thousand_journal_lines(tmp_path, extra):
+    ix = _ix()
+    bin_dir, patterns = _guard_world(tmp_path)
+    _stub(bin_dir / "journalctl", rf"""awk -v extra={extra} 'BEGIN {{
+        for (i = 0; i < 20000 + extra; i++) {{
+            ip = i < extra ? "203.0.113.9" : "198.51.100.7"
+            printf "%d host sshd[%d]: Failed password for root from %s port 22 ssh2\n", 1700000000 + i, i, ip
+        }}
+    }}'
+    """)
+    helper = _helper_copy(tmp_path, bin_dir)
+    for done in (_sh(ix.guard_command(patterns), bin_dir), _helper(helper, bin_dir, *ix.guard_args(patterns))):
+        assert done.returncode == 0, done.stderr
+        snap = ix.parse_guard(done.stdout)
+        assert set(snap.failures) == {"198.51.100.7"}
+        assert snap.failed_total == 20_000
+        assert snap.failures["198.51.100.7"].last_ts == 1700019999 + extra
+        assert snap.ssh_window_uncertain is bool(extra)
+
+
+@needs_sh
+@pytest.mark.parametrize("source", ["journal", "files"])
+def test_guard_bounds_ssh_output_without_losing_other_checks(tmp_path, source):
+    ix = _ix()
+    bin_dir, patterns = _guard_world(tmp_path)
+    if source == "journal":
+        _stub(bin_dir / "journalctl", r"""awk 'BEGIN {
+            for (i = 0; i < 20000; i++)
+                printf "1792894200 host sshd[1]: Failed password for root from 192.0.2.1 port 22 %180s\n", ""
+        }'
+        """)
+    else:
+        _stub(bin_dir / "journalctl", "exit 1\n")
+        for name in ("auth.log", "secure"):
+            (tmp_path / name).write_text(
+                f"2026-10-25T02:25:00+0100 host sshd[1]: Failed password for root from 192.0.2.1 port 22 {'x' * 180}\n"
+                * 20_000
+            )
+        _guard_stub_date(bin_dir, "echo +0100")
+    for done in _guard_with_auth_logs(tmp_path, bin_dir, patterns):
+        assert done.returncode == 0, done.stderr
+        assert len(done.stdout) < ix.MAX_GUARD_OUTPUT_CHARS
+        assert ix.guard_complete(done.stdout)
+        snap = ix.parse_guard(done.stdout)
+        assert 0 < snap.failed_total < 20_000
+        assert snap.ssh_window_uncertain
+        assert snap.fail2ban == "running"
+        assert len(snap.ports) == 1
+        assert patterns[0] in snap.files
+
+
+def _guard_with_auth_logs(tmp_path, bin_dir, patterns):
+    ix = _ix()
+    command = ix.guard_command(patterns).replace("/var/log/", f"{tmp_path}/")
+    helper = _helper_copy(tmp_path, bin_dir)
+    helper.write_text(helper.read_text().replace("/var/log/", f"{tmp_path}/"))
+    return _sh(command, bin_dir), _helper(helper, bin_dir, *ix.guard_args(patterns))
+
+
+def _guard_stub_date(bin_dir, offset_probe="exit 1"):
+    _stub(bin_dir / "date", f"""case "$*" in
+        +%s) echo 1792977300 ;;
+        *1792890900*%S%z) echo 2026-10-25T02:15:00+0100 ;;
+        *1792977300*%S%z) echo 2026-10-26T02:15:00+0100 ;;
+        '-d @'*' +%z') {offset_probe} ;;
+        *) exit 1 ;;
+    esac
+    """)
+
+
+@needs_sh
+@pytest.mark.parametrize("probe", ["lookback", "midpoint"])
+def test_guard_excludes_ambiguous_entries_when_offset_search_fails(tmp_path, probe):
+    bin_dir, patterns = _guard_world(tmp_path)
+    _stub(bin_dir / "journalctl", "exit 1\n")
+    if probe == "lookback":
+        _guard_stub_date(bin_dir)
+    else:
+        _guard_stub_date(bin_dir, 'if [ "$2" = @1792804500 ]; then echo +0200; else exit 1; fi')
+    (tmp_path / "auth.log").write_text(
+        "Oct 25 02:45:00 host sshd[1]: Failed password for root from 192.0.2.1 port 22 ssh2\n"
+        "2026-10-25T02:45:00+0100 host sshd[1]: Failed password for root from 192.0.2.2 port 22 ssh2\n"
+    )
+    for done in _guard_with_auth_logs(tmp_path, bin_dir, patterns):
+        assert done.returncode == 0, done.stderr
+        snap = _ix().parse_guard(done.stdout)
+        assert set(snap.failures) == {"192.0.2.2"}
+        assert snap.ssh_window_uncertain and snap.ssh_window_error is None
+
+
+@needs_sh
+@pytest.mark.parametrize(("journal", "auth_readable"), [
+    ("missing", False), ("missing", True), ("system", False), ("user-only", False), ("user-only", True),
+])
+def test_guard_distinguishes_unreadable_logs_from_empty_logs(tmp_path, journal, auth_readable):
+    bin_dir, patterns = _guard_world(tmp_path)
+    _stub(bin_dir / "journalctl", {
+        "missing": "exit 1\n",
+        "system": """case " $* " in
+    *" -t "*) exit 0 ;;
+    *" --system "*) echo "1792977299 host systemd[1]: Started service" ;;
+    *) exit 1 ;;
+esac
+""",
+        "user-only": """case " $* " in
+    *" --system "*) exit 0 ;;
+    *" -t "*) exit 0 ;;
+    *) echo "1792977299 host systemd[1234]: Started user service" ;;
+esac
+""",
+    }[journal])
+    _guard_stub_date(bin_dir, "echo +0100")
+    if auth_readable:
+        (tmp_path / "auth.log").touch()
+    for done in _guard_with_auth_logs(tmp_path, bin_dir, patterns):
+        assert done.returncode == 0, done.stderr
+        snap = _ix().parse_guard(done.stdout)
+        assert bool(snap.ssh_window_error) == (journal != "system" and not auth_readable)
+        assert snap.failed_total == 0
+        assert snap.fail2ban == "running"
+
+
+@needs_sh
+@pytest.mark.parametrize(("auth_count", "secure_count"), [(20_000, None), (0, 20_000), (18_000, 2_000)])
+def test_guard_shares_the_ssh_output_budget_between_auth_files(tmp_path, auth_count, secure_count):
+    bin_dir, patterns = _guard_world(tmp_path)
+    _stub(bin_dir / "journalctl", "exit 1\n")
+    _guard_stub_date(bin_dir, "echo +0100")
+    for name, count, ip in (("auth.log", auth_count, "192.0.2.1"), ("secure", secure_count, "192.0.2.2")):
+        if count is not None:
+            (tmp_path / name).write_text(
+                f"2026-10-25T02:25:00+0100 host sshd[1]: Failed password for root from {ip} port 22 ssh2\n" * count
+            )
+    for done in _guard_with_auth_logs(tmp_path, bin_dir, patterns):
+        assert done.returncode == 0, done.stderr
+        snap = _ix().parse_guard(done.stdout)
+        assert snap.failed_total == 20_000
+        assert not snap.ssh_window_uncertain
+
+
+@needs_sh
+@pytest.mark.parametrize("extra", [0, 2])
+def test_guard_counts_trailing_blank_lines_towards_the_auth_file_limit(tmp_path, extra):
+    bin_dir, patterns = _guard_world(tmp_path)
+    _stub(bin_dir / "journalctl", "exit 1\n")
+    _guard_stub_date(bin_dir, "echo +0100")
+    (tmp_path / "auth.log").write_text(
+        "2026-10-25T02:25:00+0100 host sshd[1]: Failed password for root from 192.0.2.1 port 22 ssh2\n"
+        + "andere Meldung\n" * 19_997 + "\n" * (2 + extra)
+    )
+    for done in _guard_with_auth_logs(tmp_path, bin_dir, patterns):
+        assert done.returncode == 0, done.stderr
+        snap = _ix().parse_guard(done.stdout)
+        assert snap.failed_total == int(extra == 0)
+        assert snap.ssh_window_uncertain is bool(extra)
+
+
+@needs_sh
+@pytest.mark.parametrize(("secure_time", "auth_count", "total"), [
+    (None, 4, 4),
+    ("Dec 30 00:00:00", 4, 4),
+    ("Dec 31 01:00:01", 2, 20_000),
+], ids=["empty", "old", "recent"])
+def test_guard_counts_only_recent_entries_from_auth_files(tmp_path, secure_time, auth_count, total):
+    ix = _ix()
+    bin_dir, patterns = _guard_world(tmp_path)
+    _stub(bin_dir / "journalctl", "exit 0\n")
+    _stub(bin_dir / "date", """case "$*" in
+        +%s) echo 1798758000 ;;
+        *+%z) echo +0200 ;;
+        *1798671600*) echo 2026-12-31T01:00:00+0200 ;;
+        *1798758000*) echo 2027-01-01T01:00:00+0200 ;;
+    esac
+    """)
+    entries = [
+        ("Dec 31 00:59:59", "203.0.113.9"),
+        ("Dec 31 01:00:00", "198.51.100.7"),
+        ("Jan  1 00:59:59", "198.51.100.7"),
+        ("Jan  1 01:00:01", "203.0.113.9"),
+        ("2026-12-30T22:59:59+00:00", "203.0.113.9"),
+        ("2026-12-30T23:00:00.001+00:00", "198.51.100.7"),
+        ("2027-01-01T00:59:59+02:00", "198.51.100.7"),
+        ("ohne Zeitangabe", "203.0.113.9"),
+    ]
+    auth_log = tmp_path / "auth.log"
+    lines = [f"{ts} host sshd[1]: Failed password for root from {ip} port 22 ssh2" for ts, ip in entries]
+    extra_recent = 10_000 if total == 20_000 else 0
+    auth_log.write_text("\n".join(lines) + "\n" +
+                        "Dec 31 01:00:01 host sshd[2]: Failed password for root from 192.0.2.6 port 22 ssh2\n" * extra_recent)
+    secure = tmp_path / "secure"
+    secure.write_text((f"{secure_time} host sshd[2]: Failed password for root from 192.0.2.7 port 22 ssh2\n"
+                       * (20_000 - extra_recent))
+                      if secure_time else "")
+    command = ix.guard_command(patterns).replace("/var/log/", f"{tmp_path}/")
+    helper = _helper_copy(tmp_path, bin_dir)
+    helper.write_text(helper.read_text().replace("/var/log/", f"{tmp_path}/"))
+    for done in (_sh(command, bin_dir), _helper(helper, bin_dir, *ix.guard_args(patterns))):
+        assert done.returncode == 0, done.stderr
+        snap = ix.parse_guard(done.stdout)
+        assert "203.0.113.9" not in snap.failures
+        assert snap.failures["198.51.100.7"].count == auth_count
+        assert snap.failed_total == total
+
+
+@needs_sh
+def test_guard_reports_unusable_ssh_window_when_date_fails(tmp_path):
+    ix = _ix()
+    bin_dir, patterns = _guard_world(tmp_path)
+    _stub(bin_dir / "journalctl", "exit 1\n")
+    _stub(bin_dir / "date", "exit 1\n")
+    (tmp_path / "auth.log").touch()
+    for done in _guard_with_auth_logs(tmp_path, bin_dir, patterns):
+        assert done.returncode == 0, done.stderr
+        assert ix.guard_complete(done.stdout)
+        assert ix.parse_guard(done.stdout).ssh_window_error == "Das SSH-Zeitfenster konnte nicht bestimmt werden."
+
+
+@needs_sh
+@pytest.mark.parametrize(("end", "start", "window_start", "window_end", "change"), [
+    (1792890900, 1792804500, "2026-10-24T03:15:00+0200", "2026-10-25T02:15:00+0100", ["1792890000"]),
+    (1792977300, 1792890900, "2026-10-25T02:15:00+0100", "2026-10-26T02:15:00+0100", ["1792890000", "+0200"]),
+])
+def test_guard_reports_the_offset_change_in_auth_file_fallback(tmp_path, end, start, window_start, window_end, change):
+    ix = _ix()
+    bin_dir, patterns = _guard_world(tmp_path)
+    _stub(bin_dir / "journalctl", "exit 0\n")
+    _stub(bin_dir / "date", f"""case "$*" in
+        +%s) echo {end} ;;
+        *{start}*%S%z) echo {window_start} ;;
+        *{end}*%S%z) echo {window_end} ;;
+        '-d @'*' +%z') if [ "${{2#@}}" -lt 1792890000 ]; then echo +0200; else echo +0100; fi ;;
+        *) exit 1 ;;
+    esac
+    """)
+    (tmp_path / "auth.log").touch()
+    (tmp_path / "secure").touch()
+    command = ix.guard_command(patterns).replace("/var/log/", f"{tmp_path}/")
+    helper = _helper_copy(tmp_path, bin_dir)
+    helper.write_text(helper.read_text().replace("/var/log/", f"{tmp_path}/"))
+    for done in (_sh(command, bin_dir), _helper(helper, bin_dir, *ix.guard_args(patterns))):
+        assert done.returncode == 0, done.stderr
+        assert ix._sections(done.stdout).get("sshclockchange") == change
+
+
+@pytest.mark.parametrize(("timestamp", "failed_total", "uncertain"), [
+    ("2026-11-28 14:00:00+01:00", 1, False),
+    ("2026-11-28 14:00:00.250+01:00", 1, False),
+    ("2026-11-28 14:00:01+01:00", 0, False),
+    ("2026-11-27 13:59:59+01:00", 0, False),
+    ("2026-11-28 14:00:00+99:00", 0, True),
+    ("ohne Zeitangabe", 0, True),
+])
+def test_guard_counts_only_ssh_failures_within_the_logfile_window(timestamp, failed_total, uncertain):
+    output = (
+        "@@uid\n0\n@@sshclock\n2026-11-27T14:00:00+0100\n2026-11-28T14:00:00+0100\n"
+        "@@ssh\n==> /var/log/auth.log <==\n"
+        f"{timestamp} host sshd[1]: Failed password for root from 192.0.2.1 port 22 ssh2\n"
+        "@@end\n"
+    )
+    snap = _ix().parse_guard(output)
+    assert snap.is_root and snap.ssh_log_found
+    assert snap.failed_total == failed_total
+    assert snap.ssh_window_uncertain is uncertain
+
+
+def test_guard_keeps_recent_syslog_entries_after_clock_rollback():
+    output = (
+        "@@sshclock\n2026-10-24T03:15:00+0200\n2026-10-25T02:15:00+0100\n"
+        "@@sshclockchange\n1792890000\n@@ssh\n"
+        "Oct 25 02:45:00 host sshd[1]: Accepted publickey for admin from 192.0.2.1 port 12345 ssh2\n"
+        "2026-10-25T02:45:00+02:00 host sshd[2]: Accepted publickey for admin from 192.0.2.2 port 12345 ssh2\n"
+        "2026-10-25T02:59:59.500 host sshd[6]: Accepted publickey for admin from 192.0.2.6 port 12345 ssh2\n"
+        "2026-10-25T02:45:00+01:00 host sshd[3]: Accepted publickey for admin from 192.0.2.3 port 12345 ssh2\n"
+        "Oct 25 03:00:00 host sshd[4]: Accepted publickey for admin from 192.0.2.4 port 12345 ssh2\n"
+        "Oct 24 03:00:00 host sshd[5]: Accepted publickey for admin from 192.0.2.5 port 12345 ssh2\n"
+        "@@end\n"
+    )
+    assert [login.ip for login in _ix().parse_guard(output).logins] == ["192.0.2.1", "192.0.2.2", "192.0.2.6"]
+
+
+def test_guard_excludes_old_or_ambiguous_syslog_entries_at_the_window_start():
+    output = (
+        "@@sshclock\n2026-10-25T02:15:00+0100\n2026-10-26T02:15:00+0100\n"
+        "@@sshclockchange\n1792890000\n+0200\n@@ssh\n"
+        "==> /var/log/auth.log <==\n"
+        "Oct 25 02:45:00 host sshd[1]: Failed password for root from 192.0.2.1 port 22 ssh2\n"
+        "Oct 25 02:15:00 host sshd[2]: Failed password for root from 192.0.2.2 port 22 ssh2\n"
+        "Oct 25 02:45:00 host sshd[3]: Failed password for root from 192.0.2.3 port 22 ssh2\n"
+        "2026-10-25T02:55:00+01:00 host sshd[4]: Failed password for root from 192.0.2.4 port 22 ssh2\n"
+        "==> /var/log/secure <==\n"
+        "Oct 25 02:55:00 host sshd[5]: Failed password for root from 192.0.2.5 port 22 ssh2\n"
+        "Oct 25 03:10:00 host sshd[6]: Failed password for root from 192.0.2.6 port 22 ssh2\n"
+        "@@end\n"
+    )
+    snap = _ix().parse_guard(output)
+    assert set(snap.failures) == {"192.0.2.2", "192.0.2.3", "192.0.2.4", "192.0.2.6"}
+    assert snap.ssh_window_uncertain
 
 
 @needs_sh

@@ -266,6 +266,50 @@ async def test_approve_expired_proposal_returns_409_and_keeps_it_expired(client,
 
 
 @pytest.mark.asyncio
+async def test_execution_needs_approval_but_not_the_approvers_execute_permission(client, db_session, test_settings):
+    from nodvard_deck.core import security
+    from nodvard_deck.ext.context import ActionsHandle, _PermissionChecker
+    from nodvard_deck.models import Role, RolePermission, User
+
+    await _bootstrap_owner(client)
+    db_session.add(User(username="approver", password_hash=security.hash_password("whatever123"), roles=[
+        Role(name="approve-only", permissions=[
+            RolePermission(permission="hosts.read"), RolePermission(permission="actions.approve:medium"),
+        ]),
+    ]))
+    await _create_user_with_role(db_session, username="reader", password="whatever123", role="viewer")
+    await db_session.commit()
+    approver = await _login(client, "approver", "whatever123")
+    reader = await _login(client, "reader", "whatever123")
+    runtime = get_extension_runtime()
+    actions = ActionsHandle(_PermissionChecker("terminal", ["hosts.execute"]), "terminal", runtime, test_settings)
+
+    class Executor(_FakeExecutor):
+        def __init__(self):
+            self.calls = []
+
+        async def execute(self, req):
+            self.calls.append(req)
+            await actions.check_permissions(["hosts.execute"])
+            return await super().execute(req)
+
+    executor = Executor()
+    runtime.capabilities.provide("terminal", ActionExecutor, executor)
+    action = await _make_action(db_session, risk="medium")
+    await db_session.commit()
+    url = f"/api/v1/actions/{action.id}/approve"
+    denied = await client.post(url, headers=_auth_header(reader))
+    assert denied.status_code == 403, denied.text
+    assert "actions.approve:medium" in denied.json()["detail"]
+    await db_session.refresh(action)
+    assert action.status == "proposed" and executor.calls == []
+    approved = await client.post(url, headers=_auth_header(approver))
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["status"] == "succeeded", approved.json()
+    assert len(executor.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_reject_requires_reason_and_denies(client, db_session):
     token = await _bootstrap_owner(client)
     action = await _make_action(db_session, risk="medium")

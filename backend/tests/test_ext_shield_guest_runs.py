@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from shield_test_helpers import FakeActions
 from fastapi import FastAPI
 from nodvard_deck.core import gate
 from nodvard_deck.core.cron import cron_trigger
@@ -185,7 +186,7 @@ class Env:
             audit=SimpleNamespace(log=self._log),
             ws=SimpleNamespace(broadcast=AsyncMock()),
             settings=SimpleNamespace(get=self._settings),
-            actions=SimpleNamespace(propose=self._propose),
+            actions=FakeActions(propose=self._propose),
             api=SimpleNamespace(current_actor=lambda: Actor.user("u1", "nico"), require_permission=lambda _p: lambda: None),
         )
         self.runs = gr_module.GuestRuns(self.ctx, self.updates, self.commands)

@@ -71,6 +71,15 @@ def test_shipped_files_are_all_valid():
     assert len(loaded.versions) == len(list((changelog.CHANGELOG_DIR / "versions").glob("*.toml")))
 
 
+@pytest.mark.parametrize(("edition", "listed"), [("deck", True), ("dock", False)])
+def test_update_grant_lifetime_is_listed_as_a_security_change(changelog_state, edition, listed):
+    assert any(
+        entry.kind == "sicherheit"
+        and all(word in entry.text for word in ("Deck-Updates", "90 Tage", "365 Tagen", "Ablauf gültig"))
+        for entry in _entries(edition)
+    ) is listed
+
+
 def test_docker_oci_manifest_hint_is_documented(changelog_state):
     entries = _entries()
     assert any(
@@ -87,6 +96,52 @@ def test_shield_original_path_locale_fix_is_documented(changelog_state):
         and all(word in entry.text for word in ("Shield-Helfer", "Originaldateien", "Serversprache", "Version 38"))
         for entry in entries
     )
+
+
+def test_shield_quarantine_helper_version_is_documented():
+    manifest = tomllib.loads((REPO_ROOT / "extensions/shield/extension.toml").read_text(encoding="utf-8"))
+    version = manifest["extension"]["root_helper"]["version"]
+    assert any(
+        entry.kind == "behoben" and entry.bereich == "shield" and f"Shield-Helfer {version}" in entry.text
+        for entry in _entries()
+    )
+
+
+def test_shield_helper_setup_note_covers_sudo_only_accounts():
+    entry, = (entry for entry in _entries() if entry.text.startswith("Für den Shield-Helfer 42"))
+    assert entry.kind == "behoben" and entry.bereich == "shield"
+    assert all(word in entry.text for word in ("Einrichtungsbefehl", "erneut", "nur sudo für den Shield-Helfer"))
+    assert "laufenden Update-Abfragen" in entry.text and "Prüfsumme des mitgelieferten Helfers" in entry.text
+
+
+def test_folder_exclusion_notes_are_patch_fixes_only_for_shield():
+    prefixes = (
+        "Bei manuell gestarteten Scan-Jobs prüft Shield",
+        "Bei „Ordner ausnehmen“",
+        "Der Shield-Helfer 40 legt ausgetauschte und zurückgebliebene Ordner getrennt ab",
+    )
+    notes = _entries()
+    entries = []
+    for prefix in prefixes:
+        entry, = (entry for entry in notes if entry.text.startswith(prefix))
+        entries.append(entry)
+    assert all(entry.kind in {"behoben", "sicherheit"} and entry.bereich == "shield" for entry in entries)
+    assert any(entry.kind == "behoben" and "Pfad" in entry.text and "ändern" in entry.text for entry in entries)
+    assert not any("Backup-Jobs" in entry.text for entry in entries)
+    assert changelog.filter_entries(tuple(entries), "dock") == ()
+
+
+def test_backup_job_permission_fix_has_its_own_notes():
+    entry, = (entry for entry in _entries() if entry.text.startswith("Backup-Jobs lassen sich"))
+    assert entry.kind == "behoben" and entry.bereich == "backups"
+    assert "Backup-Jobs" in entry.text and "Einstellungen" in entry.text
+    assert changelog.filter_entries((entry,), "dock") == ()
+
+
+def test_action_caller_permission_fix_is_documented():
+    entry, = (entry for entry in _entries() if entry.text.startswith("Aktionsvorschläge prüfen die Rechte"))
+    assert entry.kind == "behoben" and entry.bereich == "kern"
+    assert "aktuell angemeldeten Kontos" in entry.text and "Rechte der Erweiterung" in entry.text
 
 
 def test_unreleased_fragments_have_no_audit_numbers():
@@ -545,17 +600,22 @@ def test_command_palette_app_selection_note_has_a_descriptive_name(changelog_sta
 
 
 def test_shield_notes_are_not_shown_in_dock(changelog_state):
+    def is_shield_note(entry):
+        return entry.bereich == "shield" or "Shield" in entry.text or "ClamAV" in entry.text
+
     entries = [
         entry
         for path in (changelog.CHANGELOG_DIR / "unreleased").glob("shield-*.toml")
         for entry in changelog.read_fragment(path)
+        if is_shield_note(entry)
     ]
-    loaded = changelog.load_changelog()
-    entries.extend(entry for release in loaded.versions if release.version == "0.15.1" for entry in release.entries)
-    shield = [entry for entry in entries if "Shield" in entry.text or "ClamAV" in entry.text]
-    assert shield
+    releases = {release.version: release for release in changelog.load_changelog().versions}
+    for version in ("0.15.1", "0.15.2"):
+        shield = [entry for entry in releases[version].entries if is_shield_note(entry)]
+        assert shield, version
+        entries.extend(shield)
     dock = _entries("dock")
-    for entry in shield:
+    for entry in entries:
         assert entry.bereich == "shield", entry.text
         assert entry not in dock, entry.text
 
