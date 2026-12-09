@@ -6,7 +6,7 @@ Self-hosted, Quelltext einsehbar (PolyForm Noncommercial), kostenlos für privat
 
 **Ein Dashboard für dein ganzes Homelab: Server, VMs, Container, Backups und Systemzustand an einem Ort.**
 
-[English](README.en.md) · [Dokumentation](docs/README.md) · [Schnellstart](#schnellstart-in-5-minuten) · [Discord](https://discord.gg/gTTs7qMabt) · [Feedback](CONTRIBUTING.md)
+[English](README.en.md) · [Dokumentation](docs/README.md) · [Schnellstart](#schnellstart-in-5-minuten) · [Nodvard Scripts](https://nodvard.com/scripts/) · [Discord](https://discord.gg/gTTs7qMabt) · [Feedback](CONTRIBUTING.md)
 
 [![Version](https://img.shields.io/github/v/release/nodvard/deck?label=Version)](https://github.com/nodvard/deck/releases/latest)
 [![Lizenz: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/Lizenz-PolyForm%20Noncommercial%201.0.0-blue)](LICENSE)
@@ -262,6 +262,15 @@ Push-Nachrichten, Sicherung von Nodvard Deck selbst, Notfall-Befehle) steht in
 
 **Selbst bauen** (für Entwickler): Repository klonen, dann in `deploy/` `docker compose build --pull && docker compose up -d`.
 Bauen, Deployen, Sichern und Wiederherstellen: [deploy/README.md](deploy/README.md).
+
+### Für Proxmox
+
+Wer Deck oder andere Dienste auf Proxmox VE einrichten möchte, findet im Katalog [Nodvard Scripts](https://nodvard.com/scripts/) Installer mit Befehl, Anforderungen, Ports und Datum des letzten Echttests. Hintergrund und Anleitungen:
+
+- [Proxmox: LXC oder VM?](https://nodvard.com/proxmox-lxc-oder-vm.html)
+- [Docker auf Proxmox](https://nodvard.com/docker-auf-proxmox.html)
+- [Installationsskripte für Proxmox prüfen](https://nodvard.com/installationsskripte-proxmox-pruefen.html)
+- [Homelab-Dienste mit einem Befehl installieren](https://nodvard.com/homelab-dienste-mit-einem-befehl.html)
 
 ## Sicherheit und Datenschutz auf einen Blick
 
