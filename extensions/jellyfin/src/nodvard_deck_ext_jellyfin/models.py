@@ -50,6 +50,7 @@ class Connection(BaseModel):
     server_name: str | None = Field(description="Name des Servers, so wie er in Jellyfin eingetragen ist.")
     version: str | None = Field(description="Version von Jellyfin, z. B. 10.10.7.")
     playback_count: int | None = Field(description="Alle laufenden Wiedergaben; leer, wenn sie sich nicht lesen ließen.")
+    transcoding_count: int | None = Field(description="Alle laufenden Umrechnungen; leer, wenn sich die Wiedergaben nicht lesen ließen.")
     playbacks: list[Playback] | None = Field(description="Laufende Wiedergaben, gekürzt; die Gesamtzahl steht in playback_count.")
     counts: LibraryCounts | None
     latest: list[LatestItem] | None = Field(description="Zuletzt hinzugefügte Filme und Folgen, neueste zuerst.")

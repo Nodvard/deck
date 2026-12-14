@@ -410,16 +410,20 @@ function safeHref(url) {
 // ../../_shared/frontend/src/menu.tsx
 import { useEffect as useEffect3, useRef, useState as useState3 } from "react";
 import { jsx as jsx5, jsxs as jsxs3 } from "react/jsx-runtime";
+var MENU_WIDTH_PX = 232;
 function MoreMenu({
   items,
   label = "Mehr",
   title = "Weitere Aktionen",
   align = "left",
   small = false,
-  testId
+  testId,
+  summaryClassName = "",
+  className = ""
 }) {
   const ref = useRef(null);
   const [open, setOpen] = useState3(false);
+  const [side, setSide] = useState3(align);
   const close = (refocus) => {
     const details = ref.current;
     if (!details) return;
@@ -443,18 +447,32 @@ function MoreMenu({
       document.removeEventListener("keydown", escape);
     };
   }, [open]);
+  const itemClass = (danger) => `block rounded-md px-3 py-2 text-left text-sm disabled:opacity-50 ${danger ? "text-red-300 hover:bg-red-500/15" : "hover:bg-white/[0.06]"}`;
   return /* @__PURE__ */ jsxs3(
     "details",
     {
       ref,
-      className: "relative",
+      className: `relative ${className}`,
       "data-testid": testId,
-      onToggle: (e) => setOpen(e.currentTarget.open),
+      onToggle: (e) => {
+        const details = e.currentTarget;
+        if (details.open) {
+          const box = details.getBoundingClientRect();
+          if (box.width > 0) {
+            if (align === "right" && box.right < MENU_WIDTH_PX && window.innerWidth - box.left >= MENU_WIDTH_PX) setSide("left");
+            else if (align === "left" && window.innerWidth - box.left < MENU_WIDTH_PX && box.right >= MENU_WIDTH_PX) setSide("right");
+            else setSide(align);
+          } else {
+            setSide(align);
+          }
+        }
+        setOpen(details.open);
+      },
       onBlur: (e) => {
         if (ref.current?.open && e.relatedTarget && !ref.current.contains(e.relatedTarget)) close(false);
       },
       children: [
-        /* @__PURE__ */ jsxs3("summary", { title, "aria-label": `${label}: ${title}`, className: `${buttonClass("secondary", small)} cursor-pointer list-none [&::-webkit-details-marker]:hidden`, children: [
+        /* @__PURE__ */ jsxs3("summary", { title, "aria-label": `${label}: ${title}`, className: `${buttonClass("secondary", small)} whitespace-nowrap cursor-pointer list-none [&::-webkit-details-marker]:hidden ${summaryClassName}`, children: [
           label,
           " ",
           /* @__PURE__ */ jsx5(Icon, { name: "chevron-down", size: small ? 12 : 14 })
@@ -462,18 +480,31 @@ function MoreMenu({
         /* @__PURE__ */ jsx5(
           "div",
           {
-            className: `absolute ${align === "right" ? "right-0" : "left-0"} z-20 mt-1 flex w-56 max-w-[calc(100vw-2rem)] flex-col rounded-xl border border-white/10 bg-[var(--color-surface)] p-1 shadow-xl`,
-            children: items.map((item) => /* @__PURE__ */ jsx5(
+            className: `absolute ${side === "right" ? "right-0" : "left-0"} z-20 mt-1 flex w-56 max-w-[calc(100vw-2rem)] flex-col rounded-xl border border-white/10 bg-[var(--color-surface)] p-1 shadow-xl`,
+            children: items.map((item) => item.href !== void 0 ? /* @__PURE__ */ jsx5(
+              "a",
+              {
+                href: item.href,
+                target: item.external ? "_blank" : void 0,
+                rel: item.external ? "noreferrer" : void 0,
+                title: item.title,
+                onClick: () => close(false),
+                className: itemClass(item.danger),
+                children: item.label
+              },
+              item.id
+            ) : /* @__PURE__ */ jsx5(
               "button",
               {
                 type: "button",
                 disabled: item.disabled,
                 title: item.title,
+                "aria-expanded": item.pressed,
                 onClick: () => {
                   close(true);
                   item.run();
                 },
-                className: `rounded-md px-3 py-2 text-left text-sm disabled:opacity-50 ${item.danger ? "text-red-300 hover:bg-red-500/15" : "hover:bg-white/[0.06]"}`,
+                className: itemClass(item.danger),
                 children: item.label
               },
               item.id

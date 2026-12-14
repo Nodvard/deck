@@ -3,7 +3,7 @@ Argon2-Prüfung."""
 
 from __future__ import annotations
 
-import hashlib
+import hmac
 import ipaddress
 import math
 import secrets
@@ -34,6 +34,7 @@ sich mit immer neuen Token weiter raten."""
 MFA_ENTRY_TTL_SECONDS = 60 * 60
 """So lange wird der Zähler je `mfa_token` aufgehoben, länger als jedes Token lebt."""
 _MFA_KEY = secrets.token_bytes(32)
+"""Zufälliger Prozessschlüssel für MFA-Zwischentoken im Speicher."""
 
 MAX_MFA_FAILURES_PER_ACCOUNT = 10
 """Falsche 2FA-Codes je Konto im Fenster, egal von welcher IP, danach 429; sonst ließe sich der Code mit vielen
@@ -66,7 +67,7 @@ NAME_NETWORKS = 8192
 _PASSWORD_HISTORY_SHARDS = 32
 _PASSWORD_OVERFLOW_SLOTS = 8192
 _PROCESS_KEY = secrets.token_bytes(32)
-"""Je Prozess neu, damit Schlüssel für Namen außerhalb nicht nachrechenbar sind."""
+"""Zufälliger Prozessschlüssel für Benutzernamen im Speicher, keine Passwörter."""
 LOCAL_NETWORKS = tuple(
     ipaddress.ip_network(net)
     for net in (
@@ -303,7 +304,7 @@ def _retry_after_window(dq: deque[float], limit: int, window: float, now: float)
 
 
 def _name_hash(username: str) -> bytes:
-    return hashlib.blake2b(username.encode("utf-8", errors="surrogatepass"), key=_PROCESS_KEY, digest_size=8).digest()
+    return hmac.digest(_PROCESS_KEY, username.encode("utf-8", errors="surrogatepass"), "sha256")
 
 
 def _name_slot(username: str) -> int:
@@ -485,9 +486,7 @@ def _sweep(now: float) -> None:
 
 
 def _mfa_key(mfa_token: str) -> str:
-    return hashlib.blake2b(
-        mfa_token.encode("utf-8", errors="surrogatepass"), key=_MFA_KEY, digest_size=32,
-    ).hexdigest()
+    return hmac.digest(_MFA_KEY, mfa_token.encode("utf-8", errors="surrogatepass"), "sha256").hex()
 
 
 def begin(

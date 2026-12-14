@@ -248,16 +248,22 @@ def test_update_asks_the_address_from_deck_env(env):
     assert set(env.fake.health_calls) == {("0.0.0.0", 8123)}
 
 
-def test_read_env_ignores_values_that_are_not_an_address_or_port(env, upd):
-    path = env.base / "deck.env"
-    path.write_text("UVICORN_HOST=localhost; rm -rf /\nUVICORN_PORT=99999\n")
-    assert upd.read_env(path) == ("0.0.0.0", 8080)
+@pytest.mark.parametrize("text", [
+    "UVICORN_HOST=localhost; rm -rf /\nUVICORN_PORT=99999\n",
+    "UVICORN_HOST=fe80::1%eth0\n",
+])
+def test_read_env_ignores_values_that_are_not_an_address_or_port(tmp_path, upd, text):
+    path = tmp_path / "deck.env"
+    path.write_text(text)
+    assert upd.read_env(path) == ("127.0.0.1", 8080)
+
+
+def test_read_env_reads_valid_addresses_and_ports(tmp_path, upd):
+    path = tmp_path / "deck.env"
     path.write_text("UVICORN_HOST=::1\nUVICORN_PORT=9000\n")
     assert upd.read_env(path) == ("::1", 9000)
     path.write_text('UVICORN_HOST="10.0.0.5"\nUVICORN_PORT=\'9001\'\n')
     assert upd.read_env(path) == ("10.0.0.5", 9001)
-    path.write_text("UVICORN_HOST=fe80::1%eth0\n")
-    assert upd.read_env(path) == ("0.0.0.0", 8080)
 
 
 def test_signals_are_held_while_switching(env):

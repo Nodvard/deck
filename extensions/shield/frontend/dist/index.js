@@ -1255,6 +1255,43 @@ var ACK_ONLY_IF = {
   new_port: "Nur best\xE4tigen, wenn du den Dienst dahinter kennst.",
   file_changed: "Sp\xE4tere \xC4nderungen werden mit diesem Stand verglichen. Nur best\xE4tigen, wenn du die \xC4nderung selbst gemacht hast oder kennst."
 };
+var SSH_ROOT_ERROR = /\b(?:permission denied|operation not permitted|must be root|keine berechtigung|zugriff verweigert)\b/i;
+var SSH_NO_HOSTKEYS = /\bno hostkeys available\b/i;
+var SSH_NOT_FOUND = /\bsshd\b.*\bnot found\b/i;
+function uniqueSshError(raw) {
+  const seen = /* @__PURE__ */ new Set();
+  const kept = [];
+  const sentences = raw.trim().split(/\.\s+/);
+  for (const [index, sentence] of sentences.entries()) {
+    const part = index < sentences.length - 1 ? `${sentence}.` : sentence;
+    const key = part.replace(/\.+$/, "").trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    kept.push(part);
+  }
+  return kept.join(" ") || raw.trim();
+}
+function SshErrorNotice({ error, isRoot }) {
+  const raw = error ? uniqueSshError(error) : "";
+  const noHostKeys = SSH_NO_HOSTKEYS.test(raw);
+  const needsRoot = !isRoot && (noHostKeys || SSH_ROOT_ERROR.test(raw));
+  let explanation = null;
+  if (noHostKeys) {
+    explanation = isRoot ? "Der SSH-Dienst konnte keinen Host-Schl\xFCssel laden." : "Die Host-Schl\xFCssel fehlen oder Nodvard Deck darf sie nicht lesen.";
+  } else if (SSH_NOT_FOUND.test(raw)) {
+    explanation = "Der SSH-Dienst wurde auf dem Server nicht gefunden.";
+  }
+  return /* @__PURE__ */ jsxs7(Fragment4, { children: [
+    /* @__PURE__ */ jsx8("p", { className: "text-xs text-white/50", children: "SSH-Einstellungen konnten nicht gelesen werden." }),
+    explanation && /* @__PURE__ */ jsx8("p", { className: "mt-1 text-xs text-white/50", children: explanation }),
+    needsRoot && /* @__PURE__ */ jsx8("p", { className: "mt-1 text-xs text-white/50", children: "Daf\xFCr braucht Nodvard Deck root oder sudo ohne Passwort." }),
+    raw && /* @__PURE__ */ jsxs7("blockquote", { className: "mt-1.5 border-l-2 border-white/15 pl-2 text-xs text-white/45", children: [
+      /* @__PURE__ */ jsx8("span", { children: "Meldung:" }),
+      " ",
+      /* @__PURE__ */ jsx8("code", { className: "font-mono text-white/70", children: raw })
+    ] })
+  ] });
+}
 var banKey = (hostId, ip) => `${hostId}:${ip}`;
 var fail2banKey = (hostId) => `${hostId}:fail2ban`;
 function sshJail(jails) {
@@ -1409,6 +1446,14 @@ function EventDetail({ ev, onBan, banning }) {
     ] }, p.key)) })
   ] });
 }
+function hostSshSummary(view) {
+  if (!view || view.error || view.ssh_window_error) return { status: "unavailable", failed_24h: 0, attackers: 0 };
+  return {
+    status: view.ssh_window_uncertain ? "partial" : "complete",
+    failed_24h: view.failed_24h,
+    attackers: view.attacker_count
+  };
+}
 function GuardTab({ canManage }) {
   const page = usePageActions();
   const { keys: { busy: acting }, signal: unmountSignal } = page;
@@ -1530,19 +1575,20 @@ function GuardTab({ canManage }) {
   if (error) return /* @__PURE__ */ jsx8(Notice, { text: `Fehler: ${error}` });
   if (!data || !events) return /* @__PURE__ */ jsx8("p", { className: "text-sm text-white/50", children: "Lade \u2026" });
   const sm = data.summary;
-  const sshUnavailable = sm.ssh_window_status === "unavailable";
-  const sshPartial = sm.ssh_window_status === "partial";
-  const sshFailures = sshUnavailable ? "unbekannt" : sshPartial ? `mindestens ${sm.failed_24h}` : sm.failed_24h;
   if (hosts.length === 0) {
     return /* @__PURE__ */ jsx8(EmptyState, { icon: "eye", title: "Keine Server", text: "Sobald Linux-Server mit SSH-Zugang angelegt sind, \xFCberwacht der Einbruchschutz ihre SSH-Anmeldungen, Ports und wichtigen Dateien.", action: /* @__PURE__ */ jsx8(ServerSetupLink, { className: "text-sm" }) });
   }
+  const ssh = hostFilter ? hostSshSummary(hosts[0].view) : { status: sm.ssh_window_status ?? "complete", failed_24h: sm.failed_24h, attackers: sm.attackers };
+  const sshUnavailable = ssh.status === "unavailable";
+  const sshPartial = ssh.status === "partial";
+  const sshFailures = sshUnavailable ? "unbekannt" : sshPartial ? `mindestens ${ssh.failed_24h}` : ssh.failed_24h;
   return /* @__PURE__ */ jsxs7(Fragment4, { children: [
     page.notices && /* @__PURE__ */ jsx8(RunNotices, { notices: page.notices, onClose: (key) => page.report(key, null) }),
     notice && /* @__PURE__ */ jsx8(RunNotice, { notice, onClose: () => setNotice(null) }),
     /* @__PURE__ */ jsx8("p", { className: "mb-4 text-sm text-white/55", "data-testid": "guard-intro", children: "Der Einbruchschutz zeigt, wer sich von au\xDFen auf deinen Servern anzumelden versucht (per SSH, dem Fernzugang) und was sich auf ihnen ver\xE4ndert. Fail2ban ist ein kleines Programm, das Adressen sperrt, die zu oft ein falsches Passwort probieren." }),
     /* @__PURE__ */ jsxs7("div", { className: "mb-4 grid grid-cols-2 gap-3 lg:grid-cols-4", children: [
-      /* @__PURE__ */ jsx8(Stat, { label: "Fehlgeschlagene SSH-Anmeldungen", value: sshFailures, hint: "letzte 24 Stunden", tone: sshUnavailable || sshPartial || sm.failed_24h > 100 ? "warn" : void 0 }),
-      /* @__PURE__ */ jsx8(Stat, { label: "Angreifende Adressen", value: sshUnavailable ? "\u2013" : sm.attackers, hint: sshPartial ? "best\xE4tigte Adressen" : void 0 }),
+      /* @__PURE__ */ jsx8(Stat, { label: "Fehlgeschlagene SSH-Anmeldungen", value: sshFailures, hint: "letzte 24 Stunden", tone: sshUnavailable || sshPartial || ssh.failed_24h > 100 ? "warn" : void 0 }),
+      /* @__PURE__ */ jsx8(Stat, { label: "Angreifende Adressen", value: sshUnavailable ? "\u2013" : ssh.attackers, hint: sshPartial ? "best\xE4tigte Adressen" : void 0 }),
       /* @__PURE__ */ jsx8(Stat, { label: "Von Fail2ban gesperrt", value: sm.banned, hint: `Fail2ban l\xE4uft auf ${sm.fail2ban_running}/${sm.hosts} Servern${sm.fail2ban_unreadable ? ` \xB7 bei ${sm.fail2ban_unreadable} nicht lesbar` : ""}`, tone: sm.fail2ban_running < sm.hosts ? "warn" : "good" }),
       /* @__PURE__ */ jsx8(Stat, { label: "Offene Ereignisse", value: sm.open_events, tone: sm.open_events ? "bad" : "good" })
     ] }),
@@ -1725,8 +1771,7 @@ function GuardTab({ canManage }) {
               } }),
               v.ssh_findings === null && /* @__PURE__ */ jsxs7("section", { "data-testid": `sshd-${h.host_id}`, children: [
                 /* @__PURE__ */ jsx8("p", { className: "mb-1.5 text-xs text-white/40", children: "SSH-Einstellungen" }),
-                /* @__PURE__ */ jsx8("p", { className: "text-xs text-white/50", children: v.ssh_error ? `SSH-Einstellungen konnten nicht gelesen werden: ${v.ssh_error}` : "SSH-Einstellungen konnten nicht gelesen werden." }),
-                !v.is_root && v.ssh_error && /\b(?:permission denied|operation not permitted|must be root|keine berechtigung|zugriff verweigert)\b/i.test(v.ssh_error) && /* @__PURE__ */ jsx8("p", { className: "mt-1 text-xs text-white/50", children: "Daf\xFCr braucht Nodvard Deck root oder sudo ohne Passwort." })
+                /* @__PURE__ */ jsx8(SshErrorNotice, { error: v.ssh_error, isRoot: v.is_root })
               ] }),
               v.ssh_findings && /* @__PURE__ */ jsxs7("section", { "data-testid": `sshd-${h.host_id}`, children: [
                 /* @__PURE__ */ jsxs7("p", { className: "mb-1.5 text-xs text-white/40", children: [
@@ -1784,6 +1829,7 @@ function GuardTab({ canManage }) {
               ] }),
               /* @__PURE__ */ jsxs7("section", { children: [
                 /* @__PURE__ */ jsx8("p", { className: "mb-1.5 text-xs text-white/40", children: "Datei-W\xE4chter" }),
+                data.config.file_watch && !v.is_root && /* @__PURE__ */ jsx8("p", { className: "mb-1.5 text-xs text-amber-200", children: "Ohne Root-Rechte sind manche Dateien nicht lesbar. Fehlende Dateien werden erst mit Root-Rechten gepr\xFCft." }),
                 v.files_pending.length === 0 ? /* @__PURE__ */ jsxs7("p", { className: "text-xs text-emerald-300/80", children: [
                   v.files_watched,
                   " Dateien \xFCberwacht \u2013 keine offenen \xC4nderungen."
@@ -1928,25 +1974,31 @@ function CheckedAt({ value, previous = false }) {
 }
 function CveResults({ check }) {
   if (!check) return /* @__PURE__ */ jsx10("p", { className: "text-sm text-white/55", children: "Noch keine CVE-Pr\xFCfung. Bekannte Sicherheitsl\xFCcken wurden noch nicht abgeglichen." });
-  const complete = check.status === "ok";
+  const hasResults = check.status === "ok";
+  const partial = hasResults && Boolean(check.error);
   return /* @__PURE__ */ jsxs9(Fragment5, { children: [
-    !complete && /* @__PURE__ */ jsxs9("p", { className: "text-sm text-amber-200", children: [
+    !hasResults && /* @__PURE__ */ jsxs9("p", { className: "text-sm text-amber-200", children: [
       check.status === "unsupported" ? "CVE-Pr\xFCfung f\xFCr dieses System nicht verf\xFCgbar." : "CVE-Pr\xFCfung nicht abgeschlossen.",
       " ",
       check.error
     ] }),
-    complete && /* @__PURE__ */ jsxs9(Fragment5, { children: [
-      /* @__PURE__ */ jsxs9("div", { className: "mb-3 flex flex-wrap gap-2", children: [
-        /* @__PURE__ */ jsxs9(Badge, { tone: check.counts.critical ? "bad" : "neutral", children: [
+    partial && /* @__PURE__ */ jsxs9("p", { className: "mb-3 text-sm text-amber-200", children: [
+      "CVE-Pr\xFCfung unvollst\xE4ndig. ",
+      check.error
+    ] }),
+    hasResults && /* @__PURE__ */ jsxs9(Fragment5, { children: [
+      (!partial || check.counts.critical > 0 || check.counts.high > 0) && /* @__PURE__ */ jsxs9("div", { className: "mb-3 flex flex-wrap gap-2", children: [
+        (!partial || check.counts.critical > 0) && /* @__PURE__ */ jsxs9(Badge, { tone: check.counts.critical ? "bad" : "neutral", children: [
           check.counts.critical,
           " kritisch"
         ] }),
-        /* @__PURE__ */ jsxs9(Badge, { tone: check.counts.high ? "bad" : "neutral", children: [
+        (!partial || check.counts.high > 0) && /* @__PURE__ */ jsxs9(Badge, { tone: check.counts.high ? "bad" : "neutral", children: [
           check.counts.high,
           " hoch"
         ] })
       ] }),
-      check.findings.length === 0 ? /* @__PURE__ */ jsx10("p", { className: "text-sm text-white/55", children: "Keine L\xFCcken, f\xFCr die es eine Korrektur gibt." }) : /* @__PURE__ */ jsxs9(Fragment5, { children: [
+      !partial && check.findings.length === 0 && /* @__PURE__ */ jsx10("p", { className: "text-sm text-white/55", children: "Keine L\xFCcken, f\xFCr die es eine Korrektur gibt." }),
+      check.findings.length > 0 && /* @__PURE__ */ jsxs9(Fragment5, { children: [
         check.findings.some((finding) => finding.fixed_version) && /* @__PURE__ */ jsx10("p", { className: "mb-2 text-xs text-white/50", children: "F\xFCr Funde mit Korrekturversion gilt: Es gibt beim Hersteller der Distribution eine Korrektur, installiert ist eine \xE4ltere Version: aktualisieren oder, bei Altpaketen ohne Quelle, entfernen." }),
         /* @__PURE__ */ jsx10("ul", { className: "divide-y divide-white/[0.06]", children: check.findings.map((finding) => {
           const severity = SEVERITIES[finding.severity.toLowerCase()] ?? { label: "Unbekannt", tone: "neutral" };
@@ -1965,7 +2017,7 @@ function CveResults({ check }) {
         }) })
       ] })
     ] }),
-    complete && check.unrated && (check.unrated.no_fix > 0 || check.unrated.undetermined > 0 || (check.unrated.foreign ?? 0) > 0) && /* @__PURE__ */ jsxs9("p", { className: "mt-3 text-xs text-white/50", children: [
+    hasResults && check.unrated && (check.unrated.no_fix > 0 || check.unrated.undetermined > 0 || (check.unrated.foreign ?? 0) > 0) && /* @__PURE__ */ jsxs9("p", { className: "mt-3 text-xs text-white/50", children: [
       "Nicht gemeldet:",
       check.unrated.no_fix > 0 ? ` ${check.unrated.no_fix} L\xFCcken ohne verf\xFCgbare Korrektur${check.unrated.unimportant > 0 ? ` (davon ${check.unrated.unimportant} von Debian als unbedeutend eingestuft)` : ""}.` : "",
       check.unrated.undetermined > 0 ? ` ${check.unrated.undetermined} L\xFCcken noch nicht bewertet.` : "",

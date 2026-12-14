@@ -228,25 +228,22 @@ def test_the_topic_field_offers_a_random_name_that_fits_its_pattern():
 
 # --- Link zum Abonnieren ------------------------------------------------------------------------------------------
 
-NAME = "display=Nodvard%20Deck"
-
-
 @pytest.mark.parametrize(
     ("server", "topic", "link"),
     [
-        ("https://ntfy.sh", "mein-thema", f"ntfy://ntfy.sh/mein-thema?{NAME}"),
-        ("https://ntfy.sh/", "mein-thema", f"ntfy://ntfy.sh/mein-thema?{NAME}"),
-        ("http://192.168.2.40:8080", "alarm", f"ntfy://192.168.2.40:8080/alarm?secure=false&{NAME}"),
-        ("https://deck.example.org:8443/ntfy/", "alarm", f"ntfy://deck.example.org:8443/ntfy/alarm?{NAME}"),
-        ("http://bastel-pi/ntfy", "alarm", f"ntfy://bastel-pi/ntfy/alarm?secure=false&{NAME}"),
-        ("HTTPS://Ntfy.Example.ORG", "alarm", f"ntfy://ntfy.example.org/alarm?{NAME}"),
-        ("http://[fd00::1]:8080", "alarm", f"ntfy://[fd00::1]:8080/alarm?secure=false&{NAME}"),
-        ("  https://ntfy.sh  ", "  mein-thema ", f"ntfy://ntfy.sh/mein-thema?{NAME}"),
+        ("https://ntfy.sh", "mein-thema", "https://ntfy.sh/mein-thema"),
+        ("https://ntfy.sh/", "mein-thema", "https://ntfy.sh/mein-thema"),
+        ("http://192.168.2.40:8080", "alarm", "http://192.168.2.40:8080/alarm"),
+        ("https://deck.example.org:8443/ntfy/", "alarm", "https://deck.example.org:8443/ntfy/alarm"),
+        ("http://bastel-pi/ntfy", "alarm", "http://bastel-pi/ntfy/alarm"),
+        ("HTTPS://Ntfy.Example.ORG", "alarm", "https://ntfy.example.org/alarm"),
+        ("http://[fd00::1]:8080", "alarm", "http://[fd00::1]:8080/alarm"),
+        ("  https://ntfy.sh  ", "  mein-thema ", "https://ntfy.sh/mein-thema"),
         # Sonderzeichen im Thema stehen nie roh im Link (ein "/" wuerde sonst einen Pfad daraus machen)
-        ("https://ntfy.sh", "a b/ü?x=1#y", f"ntfy://ntfy.sh/a%20b%2F%C3%BC%3Fx%3D1%23y?{NAME}"),
+        ("https://ntfy.sh", "a b/ü?x=1#y", "https://ntfy.sh/a%20b%2F%C3%BC%3Fx%3D1%23y"),
     ],
 )
-def test_the_subscribe_link_follows_the_ntfy_deep_link_format(server, topic, link):
+def test_the_subscribe_link_is_a_web_topic_url(server, topic, link):
     _ntfy_extension_class()
     from nodvard_deck_ext_ntfy import build_subscribe_link
 
@@ -256,8 +253,8 @@ def test_the_subscribe_link_follows_the_ntfy_deep_link_format(server, topic, lin
 @pytest.mark.parametrize(
     ("server", "link"),
     [
-        ("https://name:" + "geheimes-passwort@ntfy.example.org/ntfy?token=tk_geheim#frag", f"ntfy://ntfy.example.org/ntfy/alarm?{NAME}"),
-        ("http://name:" + "geheimes-passwort@192.168.2.40:8080", f"ntfy://192.168.2.40:8080/alarm?secure=false&{NAME}"),
+        ("https://name:" + "geheimes-passwort@ntfy.example.org/ntfy?token=tk_geheim#frag", "https://ntfy.example.org/ntfy/alarm"),
+        ("http://name:" + "geheimes-passwort@192.168.2.40:8080", "http://192.168.2.40:8080/alarm"),
     ],
 )
 def test_the_subscribe_link_carries_no_credentials_from_the_address(server, link):
@@ -265,9 +262,10 @@ def test_the_subscribe_link_carries_no_credentials_from_the_address(server, link
     _ntfy_extension_class()
     from nodvard_deck_ext_ntfy import build_subscribe_link
 
-    assert build_subscribe_link(server, "alarm") == (link, None)
+    actual, error = build_subscribe_link(server, "alarm")
+    assert (actual, error) == (link, None)
     for secret in ("name:", "geheimes-passwort", "tk_geheim", "frag", "@"):
-        assert secret not in link
+        assert secret not in actual
 
 
 @pytest.mark.parametrize(
@@ -296,7 +294,16 @@ def test_the_subscribe_link_says_in_a_sentence_what_is_missing(server, topic, pa
 
 
 @pytest.mark.asyncio
-async def test_the_subscribe_link_route_serves_the_saved_settings_and_needs_the_settings_right(client, db_session, test_settings):
+@pytest.mark.parametrize(
+    ("server", "app_url"),
+    [
+        ("https://ntfy.sh", "ntfy://ntfy.sh/nodvard-abc123?display=Nodvard%20Deck"),
+        ("http://192.168.2.40:8080", "ntfy://192.168.2.40:8080/nodvard-abc123?secure=false&display=Nodvard%20Deck"),
+    ],
+)
+async def test_the_subscribe_link_route_serves_the_saved_settings_and_needs_the_settings_right(
+    client, db_session, test_settings, server, app_url,
+):
     from nodvard_deck.core import security
     from nodvard_deck.models import User
     from nodvard_deck.services import auth as auth_service
@@ -314,12 +321,12 @@ async def test_the_subscribe_link_route_serves_the_saved_settings_and_needs_the_
     # Noch nichts eingerichtet: ein Satz statt eines Links, kein Fehlerstatus.
     empty = await client.get(route, headers=owner)
     assert empty.status_code == 200
-    assert empty.json()["url"] is None and empty.json()["text"] is None
-    assert "Adresse des ntfy-Servers und das Thema" in empty.json()["error"]
+    empty_body = empty.json()
+    assert "Adresse des ntfy-Servers und das Thema" in empty_body["error"]
 
     saved = await client.put(
         "/api/v1/extensions/ntfy/settings",
-        json={"values": {"server_url": "http://192.168.2.40:8080", "topic": "nodvard-abc123"}},
+        json={"values": {"server_url": server, "topic": "nodvard-abc123"}},
         headers=owner,
     )
     assert saved.status_code == 200, saved.text
@@ -330,8 +337,20 @@ async def test_the_subscribe_link_route_serves_the_saved_settings_and_needs_the_
     answer = await client.get(route, headers=owner)
     assert answer.status_code == 200
     body = answer.json()
-    assert body["url"] == f"ntfy://192.168.2.40:8080/nodvard-abc123?secure=false&{NAME}"
-    assert body["error"] is None and "ntfy-App" in body["text"]
+    assert body == {
+        "url": app_url,
+        "text": (
+            "Halte die Kamera deines Handys auf den Code: Die ntfy-App öffnet sich und bietet an, dieses Thema zu abonnieren. "
+            "Klappt das nicht, trage Server und Thema in der ntfy-App von Hand ein."
+        ),
+        "error": None,
+        "qr_url": f"{server}/nodvard-abc123",
+        "qr_text": (
+            "Scanne den QR-Code mit der Handykamera und öffne die Themenadresse im Browser. "
+            "Zum Abonnieren trägst du Server und Thema in der ntfy-App von Hand ein."
+        ),
+    }
+    assert all(empty_body[field] is None for field in ("url", "text", "qr_url", "qr_text"))
     assert "tk_geheimes-token-4711" not in answer.text
 
     # Gerechnet wird aus dem GESPEICHERTEN Stand: eine neue Adresse gilt erst nach dem Speichern.
@@ -341,7 +360,9 @@ async def test_the_subscribe_link_route_serves_the_saved_settings_and_needs_the_
         json={"current_password": "correct-horse-battery", "values": {"server_url": "https://ntfy.example.org"}}, headers=owner,
     )
     assert moved.status_code == 200, moved.text
-    assert (await client.get(route, headers=owner)).json()["url"] == f"ntfy://ntfy.example.org/nodvard-abc123?{NAME}"
+    moved_body = (await client.get(route, headers=owner)).json()
+    assert moved_body["url"] == "ntfy://ntfy.example.org/nodvard-abc123?display=Nodvard%20Deck"
+    assert moved_body["qr_url"] == "https://ntfy.example.org/nodvard-abc123"
 
     assert (await client.get(route)).status_code == 401
     roles = await auth_service.ensure_builtin_roles(db_session)

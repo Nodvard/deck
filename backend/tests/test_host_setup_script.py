@@ -69,6 +69,12 @@ def _script(user="lattice", key=KEY, *, processes: str = NO_PROCESSES, full_sudo
     return build_setup_script(user, key, full_sudo=full_sudo, **kw)[0].replace(host_setup._PROC_COMMS, processes)
 
 
+def _command_script(command: str) -> str:
+    words = shlex.split(command.split("$S sh -c ", 1)[1].replace("\\\n", ""))
+    assert len(words) == 1
+    return words[0]
+
+
 # ---------------------------------------------------------------------------
 # Aufbau des Skripts
 # ---------------------------------------------------------------------------
@@ -80,8 +86,7 @@ def test_script_has_no_single_quote_in_any_variant():
             for sudo in (False, True):
                 script, one_liner = build_setup_script(user, KEY, groups=groups, sudo=sudo, full_sudo=sudo)
                 assert "'" not in script, (user, groups, sudo)
-                # Im Einzeiler kommen Hochkommas nur als aeusserer Rahmen um das Skript vor.
-                assert one_liner.count("'") == 2, (user, groups, sudo)
+                assert _command_script(one_liner) == "; ".join(script.split("\n")), (user, groups, sudo)
 
 
 def test_user_variant_creates_user_with_locked_password_and_restricted_key():
@@ -166,11 +171,9 @@ def test_sudo_rule_is_checked_with_visudo_before_install_and_rolled_back():
 def test_one_liner_runs_as_root_directly_and_otherwise_via_sudo():
     script, one_liner = build_setup_script("lattice", KEY, groups=("docker",), sudo=True, full_sudo=True)
     assert one_liner.startswith('S=; [ "$(id -u)" = 0 ] || S=sudo; $S sh -c ')
-    # Der Rest ist EIN Argument fuer `sh -c`: das Skript, Anweisungen mit "; " verbunden.
-    words = shlex.split(one_liner.split("$S sh -c ", 1)[1])
-    assert len(words) == 1
-    assert words[0] == "; ".join(script.split("\n"))
-    assert "\n" not in one_liner
+    assert _command_script(one_liner) == "; ".join(script.split("\n"))
+    assert "\\\n" in one_liner
+    assert max(len(line.encode("utf-8")) for line in one_liner.splitlines()) <= 1000
 
 
 def test_script_and_one_liner_are_in_the_same_order_and_single_line_statements():
@@ -1813,7 +1816,8 @@ def test_state_report_is_only_in_the_script_deck_runs_itself():
         plain, _ = build_setup_script(user, KEY, sudo=sudo, full_sudo=sudo)
         reported, one_liner = build_setup_script(user, KEY, sudo=sudo, report_state=True, full_sudo=sudo)
         assert "ST before" not in plain and host_setup.STATE_MARK not in plain
-        assert "'" not in reported and one_liner.count("'") == 2
+        assert "'" not in reported
+        assert _command_script(one_liner) == "; ".join(reported.split("\n"))
         lines = reported.split("\n")
         first_change = next(i for i, line in enumerate(lines) if "useradd" in line or "authorized_keys" in line and "ST " not in line)
         assert lines.index(next(line for line in lines if line.startswith("for f in") and "ST before" in line)) < first_change

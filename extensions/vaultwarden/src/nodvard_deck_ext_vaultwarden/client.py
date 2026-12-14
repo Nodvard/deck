@@ -103,13 +103,18 @@ class VaultwardenClient:
         body = _json(config) if config.status_code == 200 else None
         if not isinstance(body, dict) or "version" not in body:
             raise VaultwardenError("Unter der Adresse antwortet kein Vaultwarden (/api/config fehlt oder ist unlesbar).")
-        version = await self._get("/api/version")
+        try:
+            version_response = await self._get("/api/version")
+        except VaultwardenError:
+            version = None
+        else:
+            version = _text(_json(version_response), _VERSION_RE) if version_response.status_code == 200 else None
         server = body.get("server") if isinstance(body.get("server"), dict) else {}
         settings = body.get("settings") if isinstance(body.get("settings"), dict) else {}
         environment = body.get("environment") if isinstance(body.get("environment"), dict) else {}
         closed = settings.get("disableUserRegistration")
         return {
-            "version": _text(_json(version), _VERSION_RE) if version.status_code == 200 else None,
+            "version": version,
             "api_version": _text(body.get("version"), _VERSION_RE),
             "server_name": _text(server.get("name"), _NAME_RE),
             # Ältere Versionen sagen das nicht: dann unbekannt. `True` heißt nur „nicht als abgeschaltet gemeldet“:

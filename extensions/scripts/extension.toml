@@ -19,4 +19,5 @@ permissions = [
   "notify.send",
   "audit.write",
   "actions.standing_approval",
+  "events.subscribe:action.executed",
 ]

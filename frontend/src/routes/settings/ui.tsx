@@ -103,7 +103,7 @@ export function Badge({ children, tone = "neutral" }: { children: ReactNode; ton
     bad: "bg-red-500/15 text-red-300",
     accent: "bg-[color-mix(in_srgb,var(--color-accent)_20%,transparent)] text-white",
   }[tone];
-  return <span className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-[11px] font-medium ${styles}`}>{children}</span>;
+  return <span className={`inline-flex items-center whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] font-medium ${styles}`}>{children}</span>;
 }
 
 /** Erweiterungszustand anzeigen; „failed“ wird als kompatibler Alias für „error“ behandelt. */

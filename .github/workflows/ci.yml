@@ -84,22 +84,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Image bauen
-        run: docker build -f deploy/Dockerfile --build-arg NODVARD_DECK_EXTENSIONS=docker --build-arg EDITION=dock -t ghcr.io/nodvard/dock:latest .
+        run: |
+          image="$(docker compose -f deploy/nodvard-dock/compose.yml config --images)"
+          docker build -f deploy/Dockerfile --build-arg NODVARD_DECK_EXTENSIONS=docker --build-arg EDITION=dock -t "$image" .
+          echo "DOCK_IMAGE=$image" >> "$GITHUB_ENV"
       - name: Nur das Modul docker im Image
         run: |
-          found="$(docker run --rm --entrypoint sh ghcr.io/nodvard/dock:latest -c 'cd /app/extensions && ls -d */ | tr -d / | tr "\n" " "')"
+          found="$(docker run --rm --pull=never --entrypoint sh "$DOCK_IMAGE" -c 'cd /app/extensions && ls -d */ | tr -d / | tr "\n" " "')"
           if [ "$found" != "_shared docker " ]; then
             echo "Im Image liegen andere Module: $found" >&2
             exit 1
           fi
-          if docker run --rm --entrypoint sh ghcr.io/nodvard/dock:latest -c 'command -v tesseract'; then
+          if docker run --rm --pull=never --entrypoint sh "$DOCK_IMAGE" -c 'command -v tesseract'; then
             echo "Tesseract gehört nur zum Modul documents." >&2
             exit 1
           fi
       - name: Start mit der Compose-Datei
         working-directory: deploy/nodvard-dock
         run: |
-          docker compose up -d
+          docker compose up -d --pull never
           for i in $(seq 1 60); do
             curl -fsS http://127.0.0.1:8080/api/v1/health 2>/dev/null | grep -q '"status":"ok"' && break
             if [ "$i" = 60 ]; then
@@ -162,7 +165,7 @@ jobs:
       # nur in der Zusammenfassung; er schwankt mit dem Runner und taugt nicht als Grenze.
       - name: Größe unter 350 MB, Speicher nach dem Start
         run: |
-          out="$(docker run --rm --network none --cap-drop ALL --cap-add DAC_READ_SEARCH --entrypoint du ghcr.io/nodvard/dock:latest -sxb /)"
+          out="$(docker run --rm --pull=never --network none --cap-drop ALL --cap-add DAC_READ_SEARCH --entrypoint du "$DOCK_IMAGE" -sxb /)"
           size="${out%%[[:space:]]*}"
           case "$size" in
             ''|*[!0-9]*) echo "Größe des Images nicht messbar: $out" >&2; exit 1 ;;

@@ -19,6 +19,7 @@ from nodvard_sdk import (
     PageSpec,
     Risk,
 )
+from nodvard_sdk.errors import error_message
 from pydantic import BaseModel, ConfigDict
 
 from . import commands
@@ -27,7 +28,7 @@ from .discovery import find_bots
 from .executor import ACTIONS, CREATE, BotActionExecutor, create_spec, desired_spec, operation_specs, secret_names, secrets_missing, secrets_unconfirmed, validate_request
 from .files import BotFiles
 from .fingerprint import fingerprint as secrets_fingerprint, matches
-from .host import HostProblem, check_host, probe, tag_of
+from .host import HostProblem, ProbeProblem, check_host, probe, tag_of
 from .logs import BUSY, CHANGED, MAX_STREAMS_PER_BOT, LogRefused, Redactor, check_applied, encode, events, read_secrets, read_target
 from .shell import BotShell
 from .store import BotStore
@@ -163,8 +164,10 @@ async def setup_bots(ctx: ExtensionContext, store: BotStore) -> None:
         try:
             with ctx.exec.read_access(host, timeout_s=45):
                 found = await probe(ctx, host)
+        except ProbeProblem as exc:
+            return {"ok": False, "reason": exc.reason}
         except HostProblem as exc:
-            return {"ok": False, "reason": str(exc)}
+            return {"ok": False, "reason": error_message(exc, "Der Bot-Server ließ sich nicht prüfen.")}
         return {"ok": True, "docker_version": found.docker_version}
 
     @act.post("/bots", status_code=http_status.HTTP_202_ACCEPTED, responses=_responses(404, 409, 422))

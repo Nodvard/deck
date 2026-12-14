@@ -16,7 +16,8 @@ import { LoadError, errorMessage, fetchJson } from "../../../_shared/frontend/sr
 import { useUnmountSignal } from "../../../_shared/frontend/src/lifecycle";
 import { SettingsLink, safeHref, useSettingText } from "../../../_shared/frontend/src/links";
 import { useUrlParams } from "../../../_shared/frontend/src/location";
-import { Button, EmptyState } from "../../../_shared/frontend/src/ui";
+import { MoreMenu, type MenuItem } from "../../../_shared/frontend/src/menu";
+import { Button, EmptyState, buttonClass } from "../../../_shared/frontend/src/ui";
 import { deck } from "../../../_shared/frontend/src/deck";
 
 import { BulkProposeButton } from "./BulkPropose";
@@ -54,18 +55,26 @@ interface ServiceEntry {
 }
 
 type Verb = "start" | "stop" | "restart" | "remove";
-type Sortierspalte = "name" | "state" | "uptime" | "cpu" | "ram";
+const SORTIERSPALTEN = { name: "Container", state: "Zustand", uptime: "Status/Laufzeit", cpu: "CPU", ram: "RAM" };
+type Sortierspalte = keyof typeof SORTIERSPALTEN;
+const SORTIERRICHTUNGEN = [["ascending", "aufsteigend"], ["descending", "absteigend"]] as const;
+const KARTENSORTIERUNGEN = (Object.keys(SORTIERSPALTEN) as Sortierspalte[]).flatMap((spalte) =>
+  SORTIERRICHTUNGEN.map(([richtung, text]) => ({
+    value: `${spalte}:${richtung}`, label: `${SORTIERSPALTEN[spalte]} ${text}`, sortierung: { spalte, richtung },
+  })),
+);
+const KARTENSORTIEROPTIONEN = KARTENSORTIERUNGEN.map(({ value, label }): [string, string] => [value, label]);
 
-function Sortierkopf({ spalte, label, sortierung, onSort, className = "" }: {
-  spalte: Sortierspalte; label: string; sortierung: Sortierung<Sortierspalte>;
-  onSort: (spalte: Sortierspalte) => void; className?: string;
+function Sortierkopf({ spalte, sortierung, onSort }: {
+  spalte: Sortierspalte; sortierung: Sortierung<Sortierspalte>;
+  onSort: (spalte: Sortierspalte) => void;
 }) {
   const richtung = sortierung?.spalte === spalte ? sortierung.richtung : undefined;
   return (
-    <th scope="col" className={`px-2 py-1 whitespace-nowrap first:pl-0 ${className}`} aria-sort={richtung}>
+    <th scope="col" className="px-2 py-1 whitespace-nowrap first:pl-0" aria-sort={richtung}>
       <button type="button" className="rounded text-left hover:underline focus-visible:outline focus-visible:outline-2"
         onClick={() => onSort(spalte)}>
-        {label}{richtung && <span aria-hidden="true"> {richtung === "ascending" ? "↑" : "↓"}</span>}
+        {SORTIERSPALTEN[spalte]}{richtung && <span aria-hidden="true"> {richtung === "ascending" ? "↑" : "↓"}</span>}
       </button>
     </th>
   );
@@ -96,13 +105,12 @@ const TONE_CLASS: Record<string, string> = {
   neutral: "bg-white/10 opacity-70",
 };
 
-/** Eine Zeile der Container-Tabelle wird am Handy zur Karte (siehe Tabelle unten). */
 const CARD_ROW =
-  "max-[899px]:flex max-[899px]:flex-wrap max-[899px]:items-center max-[899px]:gap-x-3 max-[899px]:gap-y-2 max-[899px]:rounded-lg max-[899px]:border max-[899px]:border-white/10 max-[899px]:bg-white/[0.03] max-[899px]:p-3";
-/** Wert mit eigener Beschriftung (`data-label`), solange die Spaltenköpfe fehlen. */
-const CARD_LABEL = "max-[899px]:before:mr-1 max-[899px]:before:opacity-60 max-[899px]:before:content-[attr(data-label)]";
-/** Größere Knöpfe am Handy: ein Finger trifft die kleinen Schaltflächen sonst kaum. */
+  "max-xl:flex max-xl:flex-wrap max-xl:items-center max-xl:gap-x-3 max-xl:gap-y-2 max-xl:rounded-lg max-xl:border max-xl:border-white/10 max-xl:bg-white/[0.03] max-xl:p-3";
+const CARD_LABEL = "max-xl:before:mr-1 max-xl:before:opacity-60 max-xl:before:content-[attr(data-label)]";
 const TOUCH = "max-[899px]:px-3 max-[899px]:py-2";
+const START_BUTTON =
+  "inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-50";
 
 /** Dockers Zustandswörter auf Deutsch; die Farbe kommt vom `tone` des Backends, nicht vom Text. */
 export const STATE_LABEL: Record<string, string> = {
@@ -328,7 +336,7 @@ function StaleNote({ result }: { result: ImageResult }): JSX.Element | null {
 function NeutralBadge({ label, reason }: { label: string; reason: string | null }): JSX.Element {
   return (
     <span title={reason ?? undefined}>
-      <span className={`rounded border px-1.5 py-0.5 text-xs ${TONE_CLASS.neutral}`}>{label}</span>
+      <span className={`inline-block whitespace-nowrap rounded border px-1.5 py-0.5 text-xs ${TONE_CLASS.neutral}`}>{label}</span>
       {reason && <span className="mt-0.5 block max-w-[15rem] whitespace-normal break-words text-[11px] opacity-60">{reason}</span>}
     </span>
   );
@@ -351,7 +359,7 @@ export function ImageUpdateBadge({ result, checking = false, running = true, ope
   if (result.status === "current") {
     return (
       <span>
-        <span className={`rounded border px-1.5 py-0.5 text-xs ${TONE_CLASS.good}`} title={result.image}>aktuell</span>
+        <span className={`inline-block whitespace-nowrap rounded border px-1.5 py-0.5 text-xs ${TONE_CLASS.good}`} title={result.image}>aktuell</span>
         <StaleNote result={result} />
       </span>
     );
@@ -361,7 +369,7 @@ export function ImageUpdateBadge({ result, checking = false, running = true, ope
     return (
       <span>
         <span
-          className={`rounded border px-1.5 py-0.5 text-xs ${TONE_CLASS.warn}`}
+          className={`inline-block whitespace-nowrap rounded border px-1.5 py-0.5 text-xs ${TONE_CLASS.warn}`}
           title={`${result.image}: Bei der Registry liegt eine neuere Version${short ? ` (${short})` : ""}.`}
         >
           Update verfügbar
@@ -663,17 +671,6 @@ function UrlPanel({ entry, onSaved, onClose }: { entry: ServiceEntry; onSaved: (
         <button type="button" onClick={onClose} className={`rounded px-2 py-1 opacity-70 hover:opacity-100 ${TOUCH}`}>Abbrechen</button>
       </div>
     </form>
-  );
-}
-
-/** „Öffnen“ nur für http- und https-Adressen: Eine eigene Adresse wie `javascript:…` wird nie ein Link. */
-function OpenLink({ url }: { url: string | null | undefined }) {
-  const href = safeHref(url);
-  if (!href) return null;
-  return (
-    <a href={href} target="_blank" rel="noreferrer" className="px-1 py-1 text-xs opacity-70 hover:opacity-100 hover:underline max-[899px]:px-2 max-[899px]:py-2">
-      Öffnen
-    </a>
   );
 }
 
@@ -1008,6 +1005,13 @@ function ContainerList({ tabs }: { tabs: ReactNode }): JSX.Element {
           )}
           <FilterSelect label="Zustand" all="Alle Zustände" value={stateFilter} options={STATE_FILTERS.map((f) => [f.value, f.label])}
             onChange={(v) => updateUrl({ state: v })} />
+          {byHost.size > 0 && (
+            <div className="xl:hidden">
+              <FilterSelect label="Container sortieren" all="Standardsortierung"
+                value={sortierung ? `${sortierung.spalte}:${sortierung.richtung}` : null} options={KARTENSORTIEROPTIONEN}
+                onChange={(value) => setSortierung(KARTENSORTIERUNGEN.find((option) => option.value === value)?.sortierung ?? null)} />
+            </div>
+          )}
           {filtered && (
             <button type="button" onClick={() => updateUrl({ host: null, stack: null, state: null })}
               className="px-2 py-1 text-xs border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition">
@@ -1089,43 +1093,77 @@ function ContainerList({ tabs }: { tabs: ReactNode }): JSX.Element {
               <StoragePanel hostId={storageFor} />
             </div>
           )}
-          {/* In schmaler Ansicht (unter 900 px) wird jede Zeile zur Karte, nichts liegt außerhalb des Bildschirms. Die Spaltenköpfe
-              entfallen, die Werte tragen ihre Beschriftung selbst (`data-label`). Die Rollen erhalten die Tabellen-Bedeutung
-              für Vorlese-Programme, die sie bei `display: block` sonst verlieren. */}
-          <div className="max-w-full overflow-x-auto overscroll-x-contain" data-testid={`container-table-scroll-${entries[0]?.host_id ?? host}`}>
-            <table role="table" className="w-full text-sm md:min-w-[68rem] md:table-fixed max-[899px]:!min-w-0 max-[899px]:block">
-              <colgroup className="max-[899px]:hidden">
-                <col className="w-[14rem]" />
-                <col className="w-[7rem]" />
-                <col className="w-[12rem]" />
-                <col className="w-[9rem]" />
-                <col className="w-[4.5rem]" />
-                <col className="w-[5.5rem]" />
-                <col className="w-[16rem]" />
+          <div className="max-w-full" data-testid={`container-table-scroll-${entries[0]?.host_id ?? host}`}>
+            <table role="table" className="w-full text-sm xl:table-fixed max-xl:block">
+              <colgroup className="max-xl:hidden">
+                <col />
+                <col className="w-[6.5rem]" />
+                <col className="w-[9.5rem]" />
+                <col className="w-[8.5rem]" />
+                <col className="w-[4rem]" />
+                <col className="w-[4.75rem]" />
+                <col className="w-[19.5rem]" />
               </colgroup>
-              <thead className="max-[899px]:hidden">
+              <thead className="max-xl:hidden">
               <tr className="border-b border-white/10 text-left text-xs opacity-60">
-                <Sortierkopf spalte="name" label="Container" sortierung={sortierung} onSort={onSort} />
-                <Sortierkopf spalte="state" label="Zustand" sortierung={sortierung} onSort={onSort} />
-                <Sortierkopf spalte="uptime" label="Status/Laufzeit" sortierung={sortierung} onSort={onSort} />
+                <Sortierkopf spalte="name" sortierung={sortierung} onSort={onSort} />
+                <Sortierkopf spalte="state" sortierung={sortierung} onSort={onSort} />
+                <Sortierkopf spalte="uptime" sortierung={sortierung} onSort={onSort} />
                 <th className="px-2 py-1 whitespace-nowrap">Image-Update</th>
-                <Sortierkopf spalte="cpu" label="CPU" sortierung={sortierung} onSort={onSort} />
-                <Sortierkopf spalte="ram" label="RAM" sortierung={sortierung} onSort={onSort} />
+                <Sortierkopf spalte="cpu" sortierung={sortierung} onSort={onSort} />
+                <Sortierkopf spalte="ram" sortierung={sortierung} onSort={onSort} />
                 <th className="py-1 pl-2 whitespace-nowrap">Aktionen</th>
               </tr>
               </thead>
-              <tbody role="rowgroup" className="divide-y divide-white/5 max-[899px]:block max-[899px]:space-y-2 max-[899px]:divide-y-0">
+              <tbody role="rowgroup" className="divide-y divide-white/5 max-xl:block max-xl:space-y-2 max-xl:divide-y-0">
               {(sortierung ? sortieren(entries, sortierwert, sortierung.richtung) : entries).map((s) => {
                 const manageable = Boolean(s.host_id && s.container) && s.state !== "error";
                 const isRunning = s.state === "running" || s.state === "restarting";
                 const logsOpen = logsFor === s.id;
                 const busy = (verb: Verb) => pending === `${s.id}:${verb}`;
-                // Am Handy steht in der Karte kein einsames „–“: die Zelle erscheint erst mit einem Ergebnis.
-                const imageShown = Boolean(images?.data[s.id]) || Boolean(s.host_id && images?.hosts[s.host_id]?.checking);
+                const imageResult = images?.data[s.id];
+                const imageChecking = Boolean(s.host_id && images?.hosts[s.host_id]?.checking);
+                const applying = images?.applying?.[s.id];
+                const applied = images?.applied?.[s.id];
+                const imageShown = Boolean(imageResult || imageChecking || (manageable && (applying || applied)));
+                const openHref = safeHref(s.url);
+                const moreItems: MenuItem[] = [];
+                if (manageable) {
+                  moreItems.push({
+                    id: "details",
+                    label: "Details",
+                    pressed: detailsFor === s.id,
+                    run: () => setDetailsFor(detailsFor === s.id ? null : s.id),
+                  });
+                  if (isRunning && !s.is_self && !s.operate_only && s.host_id && s.container && deck().hasPermission("hosts.execute")) {
+                    moreItems.push({ id: "console", label: "Konsole", href: consoleHref(s.host_id, s.container) });
+                  }
+                  if (openHref) {
+                    moreItems.push({ id: "open", label: "Öffnen", href: openHref, external: true });
+                  }
+                  if (s.host_id && s.container && deck().hasPermission("apps.write")) {
+                    moreItems.push({
+                      id: "url",
+                      label: s.url_custom ? "Adresse (eigene)" : "Adresse",
+                      title: s.url_custom ? "Eigene Adresse – hier ändern oder die erkannte wieder nehmen." : "Adresse für „Öffnen“ selbst festlegen.",
+                      pressed: urlFor === s.id,
+                      run: () => setUrlFor(urlFor === s.id ? null : s.id),
+                    });
+                  }
+                  if (REMOVABLE_STATES.has(s.state) && !s.is_self && !s.operate_only) {
+                    moreItems.push({
+                      id: "remove",
+                      label: busy("remove") ? "…" : "Löschen",
+                      disabled: busy("remove"),
+                      danger: true,
+                      run: () => void trigger(s, "remove"),
+                    });
+                  }
+                }
                 return (
                   <Fragment key={s.id}>
                     <tr role="row" className={CARD_ROW} data-testid={`row-${s.id}`}>
-                      <td role="cell" className="py-1.5 pr-2 break-words max-[899px]:w-full max-[899px]:py-0 max-[899px]:text-base">
+                      <td role="cell" className="py-1.5 pr-2 break-words [overflow-wrap:anywhere] max-xl:w-full max-xl:py-0 max-xl:text-base">
                         {s.name}
                         {s.is_self && <span className="ml-1.5 rounded bg-white/10 px-1 text-[10px] opacity-70">{productText("Nodvard Deck")}</span>}
                         {s.compose_project && s.operate_only && (
@@ -1144,12 +1182,12 @@ function ContainerList({ tabs }: { tabs: ReactNode }): JSX.Element {
                         )}
                         {s.image && <span className="block text-xs opacity-50">{s.image}</span>}
                       </td>
-                      <td role="cell" className="px-2 py-1.5 max-[899px]:px-0 max-[899px]:py-0">
-                        <span className={`rounded border px-1.5 py-0.5 text-xs ${TONE_CLASS[s.tone] ?? TONE_CLASS.neutral}`}>
+                      <td role="cell" className="px-2 py-1.5 max-xl:px-0 max-xl:py-0">
+                        <span className={`inline-block whitespace-nowrap rounded border px-1.5 py-0.5 text-xs ${TONE_CLASS[s.tone] ?? TONE_CLASS.neutral}`}>
                           {STATE_LABEL[s.state] ?? s.state}
                         </span>
                       </td>
-                      <td role="cell" className="px-2 py-1.5 break-words opacity-70 max-[899px]:min-w-0 max-[899px]:flex-1 max-[899px]:px-0 max-[899px]:py-0 max-[899px]:text-xs" title={s.status !== statusText(s.status) ? s.status : undefined}>
+                      <td role="cell" className="px-2 py-1.5 break-words opacity-70 max-xl:min-w-0 max-xl:flex-1 max-xl:px-0 max-xl:py-0 max-xl:text-xs" title={s.status !== statusText(s.status) ? s.status : undefined}>
                         {statusText(s.status)}
                         {restarts[s.id] > 0 && (
                           <span className={`ml-1 whitespace-nowrap ${restartsAreAProblem(restarts[s.id], s.status) ? "text-amber-300" : ""}`}
@@ -1158,24 +1196,24 @@ function ContainerList({ tabs }: { tabs: ReactNode }): JSX.Element {
                           </span>
                         )}
                       </td>
-                      <td role="cell" className={`px-2 py-1.5 text-xs max-[899px]:w-full max-[899px]:px-0 max-[899px]:py-0 ${imageShown ? "" : "max-[899px]:hidden"}`}>
+                      <td role="cell" className={`px-2 py-1.5 text-xs max-xl:w-full max-xl:px-0 max-xl:py-0 ${imageShown ? "" : "max-xl:hidden"}`}>
                         <div data-testid={`image-${s.id}`}>
-                          {manageable && <ImageUpdateBadge result={images?.data[s.id]} checking={Boolean(s.host_id && images?.hosts[s.host_id]?.checking)} running={isRunning}
+                          {manageable && <ImageUpdateBadge result={imageResult} checking={imageChecking} running={isRunning}
                             operateOnly={s.operate_only} />}
                         </div>
                         {manageable && (
                           <ImageUpdateAction
                             entryId={s.id}
-                            offer={isRunning && !s.is_self && !s.operate_only && images?.data[s.id]?.status === "update" && deck().hasPermission("hosts.execute")}
-                            apply={images?.data[s.id]?.apply}
-                            applying={images?.applying?.[s.id]}
-                            applied={images?.applied?.[s.id]}
+                            offer={isRunning && !s.is_self && !s.operate_only && imageResult?.status === "update" && deck().hasPermission("hosts.execute")}
+                            apply={imageResult?.apply}
+                            applying={applying}
+                            applied={applied}
                             open={updateFor === s.id}
                             onToggle={() => setUpdateFor(updateFor === s.id ? null : s.id)}
                           />
                         )}
                       </td>
-                      <td role="cell" data-label="CPU" className={`px-2 py-1.5 whitespace-nowrap text-xs opacity-80 max-[899px]:px-0 max-[899px]:py-0 ${CARD_LABEL}`} data-testid={`cpu-${s.id}`}>
+                      <td role="cell" data-label="CPU" className={`px-2 py-1.5 whitespace-nowrap text-xs opacity-80 max-xl:px-0 max-xl:py-0 ${CARD_LABEL}`} data-testid={`cpu-${s.id}`}>
                         {!statsLoaded ? (
                           <span title={MEASURING_HINT}>…</span>
                         ) : stats[s.id]?.cpu_percent != null ? (
@@ -1184,7 +1222,7 @@ function ContainerList({ tabs }: { tabs: ReactNode }): JSX.Element {
                           "–"
                         )}
                       </td>
-                      <td role="cell" data-label="RAM" className={`px-2 py-1.5 whitespace-nowrap text-xs opacity-80 max-[899px]:px-0 max-[899px]:py-0 ${CARD_LABEL}`} data-testid={`mem-${s.id}`}>
+                      <td role="cell" data-label="RAM" className={`px-2 py-1.5 whitespace-nowrap text-xs opacity-80 max-xl:px-0 max-xl:py-0 ${CARD_LABEL}`} data-testid={`mem-${s.id}`}>
                         {!statsLoaded ? (
                           <span title={MEASURING_HINT}>…</span>
                         ) : stats[s.id] ? (
@@ -1197,88 +1235,72 @@ function ContainerList({ tabs }: { tabs: ReactNode }): JSX.Element {
                           "–"
                         )}
                       </td>
-                      <td role="cell" className="py-1.5 pl-2 max-[899px]:w-full max-[899px]:py-0 max-[899px]:pl-0">
-                        <div className="flex flex-wrap gap-1.5">
+                      <td role="cell" className="py-1.5 pl-2 max-xl:w-full max-xl:py-0 max-xl:pl-0">
+                        <div className="flex flex-wrap items-center gap-1.5 xl:flex-nowrap">
                           {manageable && !isRunning && (
                             <button type="button" disabled={busy("start")} onClick={() => void trigger(s, "start")}
-                              className={`rounded bg-emerald-500/20 px-2 py-1 text-xs text-emerald-300 hover:bg-emerald-500/30 disabled:opacity-40 ${TOUCH}`}>
+                              className={`${START_BUTTON} ${TOUCH}`}>
                               {busy("start") ? "…" : "Starten"}
-                            </button>
-                          )}
-                          {manageable && REMOVABLE_STATES.has(s.state) && !s.is_self && !s.operate_only && (
-                            <button type="button" disabled={busy("remove")} onClick={() => void trigger(s, "remove")}
-                              className={`rounded px-2 py-1 text-xs text-red-300 hover:bg-red-500/20 disabled:opacity-40 ${TOUCH}`}>
-                              {busy("remove") ? "…" : "Löschen"}
                             </button>
                           )}
                           {manageable && isRunning && (
                             <button type="button" disabled={busy("restart")} onClick={() => void trigger(s, "restart")}
-                              className={`px-2 py-1 text-xs disabled:opacity-40 border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition ${TOUCH}`}>
+                              className={`${buttonClass("secondary", true)} whitespace-nowrap ${TOUCH}`}>
                               {busy("restart") ? "…" : "Neustart"}
                             </button>
                           )}
                           {manageable && isRunning && (
                             <button type="button" disabled={busy("stop") || s.is_self} onClick={() => void trigger(s, "stop")}
                               title={s.is_self ? productText("Das ist Nodvard Deck selbst – Stoppen nur direkt auf dem Server.") : undefined}
-                              className={`rounded bg-red-500/20 px-2 py-1 text-xs text-red-300 hover:bg-red-500/30 disabled:opacity-40 ${TOUCH}`}>
+                              className={`${buttonClass("danger", true)} whitespace-nowrap ${TOUCH}`}>
                               {busy("stop") ? "…" : "Stoppen"}
                             </button>
                           )}
                           {manageable && (
-                            <button type="button" onClick={() => setDetailsFor(detailsFor === s.id ? null : s.id)} aria-expanded={detailsFor === s.id}
-                              className={`rounded px-2 py-1 text-xs hover:bg-white/20 ${TOUCH} ${detailsFor === s.id ? "bg-white/20" : "bg-white/10"}`}>
-                              Details
-                            </button>
-                          )}
-                          {manageable && isRunning && !s.is_self && !s.operate_only && s.host_id && s.container && deck().hasPermission("hosts.execute") && (
-                            // Shell im Container über das Terminal des Kerns (scope/ref, siehe shell.py).
-                            <a href={consoleHref(s.host_id, s.container)}
-                              className={`rounded bg-white/10 px-2 py-1 text-xs hover:bg-white/20 ${TOUCH}`}>
-                              Konsole
-                            </a>
-                          )}
-                          {manageable && (
                             <button type="button" onClick={() => setLogsFor(logsOpen ? null : s.id)} aria-expanded={logsOpen}
-                              className={`rounded px-2 py-1 text-xs hover:bg-white/20 ${TOUCH} ${logsOpen ? "bg-white/20" : "bg-white/10"}`}>
+                              className={`${buttonClass("secondary", true)} whitespace-nowrap ${TOUCH} ${logsOpen ? "border-white/25 bg-white/20" : ""}`}>
                               Logs
                             </button>
                           )}
-                          <OpenLink url={s.url} />
-                          {manageable && s.host_id && s.container && deck().hasPermission("apps.write") && (
-                            <button type="button" onClick={() => setUrlFor(urlFor === s.id ? null : s.id)} aria-expanded={urlFor === s.id}
-                              title={s.url_custom ? "Eigene Adresse – hier ändern oder die erkannte wieder nehmen." : "Adresse für „Öffnen“ selbst festlegen."}
-                              className={`px-1 py-1 text-xs opacity-70 hover:opacity-100 hover:underline max-[899px]:px-2 max-[899px]:py-2`}>
-                              {s.url_custom ? "Adresse (eigene)" : "Adresse"}
-                            </button>
+                          {moreItems.length > 0 && (
+                            <MoreMenu
+                              items={moreItems}
+                              small
+                              align="right"
+                              title={`Weitere Aktionen für ${s.name}`}
+                              testId={`more-${s.id}`}
+                              className="max-xl:ml-auto"
+                              summaryClassName={TOUCH}
+                            />
                           )}
                         </div>
                       </td>
                     </tr>
                     {urlFor === s.id && s.host_id && s.container && (
-                      <tr role="row" className="max-[899px]:block">
-                        <td role="cell" colSpan={7} className="bg-black/20 p-2 max-[899px]:block">
+                      <tr role="row" className="max-xl:block">
+                        <td role="cell" colSpan={7} className="bg-black/20 p-2 max-xl:block">
                           <UrlPanel entry={s} onSaved={load} onClose={() => setUrlFor(null)} />
                         </td>
                       </tr>
                     )}
                     {detailsFor === s.id && (
-                      <tr role="row" className="max-[899px]:block">
-                        <td role="cell" colSpan={7} className="bg-black/20 p-2 max-[899px]:block">
+                      <tr role="row" className="max-xl:block">
+                        <td role="cell" colSpan={7} className="bg-black/20 p-2 max-xl:block">
                           <DetailsPanel entry={s} onChanged={(text) => { setDetailsFor(null); setMessage(text); load(); }} />
                         </td>
                       </tr>
                     )}
                     {updateFor === s.id && s.host_id && s.container && (
-                      <tr role="row" className="max-[899px]:block">
-                        <td role="cell" colSpan={7} className="bg-black/20 p-2 max-[899px]:block">
-                          <UpdatePanel hostId={s.host_id} container={s.container} applying={images?.applying?.[s.id]}
+                      <tr role="row" className="max-xl:block">
+                        <td role="cell" colSpan={7} className="bg-black/20 p-2 max-xl:block">
+                          <UpdatePanel hostId={s.host_id} container={s.container} applying={applying}
                             onStarted={reloadImages} onFinished={load} onClose={() => setUpdateFor(null)} />
                         </td>
                       </tr>
                     )}
                     {logsOpen && (
-                      <tr role="row" className="max-[899px]:block">
-                        <td role="cell" colSpan={7} className="bg-black/20 p-2 max-[899px]:block">
+                      <tr role="row" className="max-xl:block">
+                        <td role="cell" colSpan={7} className="bg-black/20 p-2 max-xl:block">
                           <LogPanel entry={s} onClose={() => setLogsFor(null)} />
                         </td>
                       </tr>

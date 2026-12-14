@@ -6,6 +6,8 @@ import asyncio
 import time
 from typing import TYPE_CHECKING, Any
 
+import httpx
+
 from .certificate import CHANGED_CODE, INVALID_CODE, INVALID_TEXT, normalize_fingerprint
 from .transport import (
     carries_foreign_text,
@@ -19,6 +21,9 @@ from .transport import (
 
 if TYPE_CHECKING:
     from nodvard_sdk import ExtensionContext
+
+
+_APT_UPDATES_MAX_BYTES = 2 * 1024 * 1024
 
 
 class ProxmoxApiError(Exception):
@@ -109,7 +114,7 @@ class ProxmoxConnector:
 
         return urlsplit(self._base_url).hostname or self._base_url
 
-    async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+    async def _request(self, method: str, path: str, *, max_bytes: int | None = None, **kwargs: Any) -> Any:
         url = f"{self._base_url}/api2/json{path}"
         headers = {**self._auth_header, **kwargs.pop("headers", {})}
         # Netzwerkfehler werden einheitlich zu `ProxmoxApiError` (Aufrufer fangen nur diesen und `RuntimeError`, eine rohe
@@ -121,7 +126,14 @@ class ProxmoxConnector:
         cause: BaseException | None = None
         response: Any = None
         try:
-            response = await self._ctx.http.request(method, url, headers=headers, **self._tls(), **kwargs)
+            if max_bytes is None:
+                response = await self._ctx.http.request(method, url, headers=headers, **self._tls(), **kwargs)
+            else:
+                headers["Accept-Encoding"] = "identity"
+                async with self._ctx.http.stream(method, url, headers=headers, **self._tls(), **kwargs) as stream:
+                    if 300 <= stream.status_code < 400:
+                        raise ProxmoxApiError(redirect_text(stream.status_code), status_code=stream.status_code)
+                    response = await self._read_limited_response(stream, max_bytes)
         except ProxmoxApiError:
             raise
         except Exception as exc:  # noqa: BLE001 - jeder Netzwerkfehler wird hier vereinheitlicht
@@ -140,6 +152,20 @@ class ProxmoxConnector:
         if not isinstance(body, dict):
             raise ProxmoxApiError(unexpected_format_text(response.status_code))
         return body.get("data")
+
+    @staticmethod
+    async def _read_limited_response(response: httpx.Response, max_bytes: int) -> httpx.Response:
+        # Ohne Kompression begrenzt das Leselimit zugleich die Größe der dekodierten Antwort.
+        if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
+            raise ProxmoxApiError("Proxmox hat eine nicht unterstützte Inhaltskodierung geliefert.")
+        body = bytearray()
+        async for chunk in response.aiter_raw():
+            if len(body) + len(chunk) > max_bytes:
+                raise ProxmoxApiError("Die Paketantwort von Proxmox ist zu groß.")
+            body.extend(chunk)
+        return httpx.Response(
+            response.status_code, headers=response.headers, extensions=response.extensions, content=bytes(body),
+        )
 
     async def version(self) -> dict[str, Any]:
         return await self._request("GET", "/version")
@@ -267,7 +293,17 @@ class ProxmoxConnector:
 
     async def apt_updates(self, node: str) -> list[dict[str, Any]]:
         """Liest wartende Pakete; ein POST auf denselben Pfad würde den Paketindex neu laden."""
-        return await self._request("GET", f"/nodes/{node}/apt/update", timeout=30.0) or []
+        packages = await self._request(
+            "GET", f"/nodes/{node}/apt/update", max_bytes=_APT_UPDATES_MAX_BYTES, timeout=30.0,
+        )
+        if not isinstance(packages, list) or any(
+            not isinstance(package, dict)
+            or not isinstance(package.get("Package"), str)
+            or not package["Package"].strip()
+            for package in packages
+        ):
+            raise ProxmoxApiError("Proxmox hat eine ungültige Paketliste geliefert.")
+        return packages
 
     async def apt_versions(self, node: str) -> list[dict[str, Any]]:
         """Installierte Proxmox-Pakete inkl. aller Kernel-Images (für "Neustart ausstehend")."""

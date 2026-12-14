@@ -13,7 +13,7 @@ Eingeschaltet wird es wie jedes Modul ([Erst-Einrichtung, Abschnitt 4](11-ERST-E
 ## Einrichten
 
 **Konto:** Lege in DSM ein eigenes Konto nur für Nodvard Deck an (Systemsteuerung → Benutzer und Gruppe) und trag es
-in den Einstellungen des Moduls ein, das Passwort kommt in den Tresor. Ehrlich gesagt: Speicher, Auslastung, Updates
+in den Einstellungen des Moduls ein, das Passwort kommt in den Tresor. Speicher, Auslastung, Updates
 und Hyper Backup gibt DSM nur an Konten in der Gruppe **„administrators“** heraus. Ein Konto ohne diese Gruppe
 funktioniert, die Seite zeigt dann aber nur, was es lesen darf, und sagt bei jedem Teil, dass Rechte fehlen. Weil das
 Konto damit Administrator ist, gib ihm ein langes, eigenes Passwort, das du sonst nirgends nutzt.
@@ -52,7 +52,7 @@ Tresor-Eintrag „synology-password“ bleiben unverändert stehen, damit ein Zu
 findet. Solange das Gerät „synology“ in der Liste steht, bleibt der alte Eintrag im Tresor; er gehört dem Modul und
 lässt sich dort nicht einzeln löschen. Entfernst du das Gerät „synology“ später oder benennst es um, löscht Nodvard Deck
 den alten Eintrag gleich mit, danach führt kein Weg mehr zurück auf die ältere Version. Ein neues Passwort trägst du ab
-jetzt beim Gerät „synology“ ein. Weitere Geräte kommen einfach dazu.
+jetzt beim Gerät „synology“ ein. Weitere Geräte kannst du hinzufügen.
 
 ## Falsches Passwort
 

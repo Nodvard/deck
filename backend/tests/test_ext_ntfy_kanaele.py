@@ -710,12 +710,13 @@ async def test_health_probes_and_forgets_an_old_error_after_a_new_address(fake_s
 
 
 def test_subscribe_link_does_not_nag_when_only_channels_are_used():
-    sys.path.insert(0, str(REPO_EXTENSIONS_DIR / "ntfy" / "src"))
+    _ntfy_extension_class()
     from nodvard_deck_ext_ntfy import subscribe_link_for
 
     only_channels = subscribe_link_for({"channels": [{"name": "telegram"}]})
     assert only_channels.url is None and "brauchen ihn nicht" in only_channels.error
-    assert "fehlen noch" in (subscribe_link_for({}).error or "") or subscribe_link_for({}).error
+    empty = subscribe_link_for({})
+    assert empty.error and empty.error.startswith("Es fehlen noch die Adresse des ntfy-Servers und das Thema.")
     assert subscribe_link_for({"server_url": "https://ntfy.example", "topic": "t"}).url
 
 

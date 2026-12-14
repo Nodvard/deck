@@ -4,16 +4,35 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qs, unquote
 
-from .cve import Inventory, Package, SourceError, Unsupported, finding, rpm_compare, source_json
+from .cve import (
+    _SOURCE_NOTICES,
+    SOURCE_SCAN_SECONDS,
+    Inventory,
+    Package,
+    SourceError,
+    SourceLimitError,
+    SourceNetworkError,
+    Unsupported,
+    _limit,
+    _source_scan_step,
+    _SourcePages,
+    _SourceScanTimeout,
+    finding,
+    rpm_compare,
+    source_json,
+    source_notice,
+)
 
 API_URL = "https://access.redhat.com/hydra/rest/securitydata"
 PAGE_SIZE = 1000
-MAX_PAGES = 100
-MAX_ADVISORIES = 2000
+MAX_PAGES = 256
+MAX_ADVISORIES = 20_000
 _ADVISORY = re.compile(r"RH(?:SA|BA|EA)-[0-9]{4}:[0-9]+")
 _CVE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,}")
 
@@ -38,15 +57,47 @@ def _list(value: Any) -> list:
     return value
 
 
-async def advisory_ids(ctx: Any, major: str) -> list[str]:
-    selected: set[str] = set()
+async def advisory_ids(ctx: Any, major: str, *, started: float | None = None) -> list[str]:
+    if started is None:
+        started = time.monotonic()
+    return sorted([advisory async for batch in _advisory_pages(ctx, major, started) for advisory in batch])
+
+
+async def _advisory_pages(ctx: Any, major: str, started: float) -> AsyncIterator[list[str]]:
+    selected = 0
     seen: set[str] = set()
     release = re.compile(rf"\.el{re.escape(major)}(?:[_.+@]|$)")
-    for page in range(1, MAX_PAGES + 1):
-        url = f"{API_URL}/csaf.json?per_page={PAGE_SIZE}&page={page}&isCompressed=false"
-        rows = _list(await source_json(ctx, url))
+    page = 1
+    incomplete = False
+
+    def page_url(page: int) -> str:
+        return f"{API_URL}/csaf.json?per_page={PAGE_SIZE}&page={page}&isCompressed=false"
+
+    cache = _SourcePages(page_url, MAX_PAGES)
+    while page <= MAX_PAGES:
+        try:
+            async with _source_scan_step("RHEL-CSAF-Laufzeit", started, SOURCE_SCAN_SECONDS, time.monotonic):
+                rows = _list(await cache.load(ctx, page, source_json))
+        except _SourceScanTimeout as exc:
+            source_notice(str(exc))
+            return
+        except SourceLimitError as exc:
+            source_notice(
+                f"1 RHEL-CSAF-Seite übersprungen (Seite {page}). {exc}", summary="RHEL-CSAF-Seiten übersprungen.",
+            )
+            incomplete = True
+            page += 1
+            continue
         if len(rows) > PAGE_SIZE:
-            raise SourceError("Der RHEL-CSAF-Index überschreitet die angeforderte Seitengröße.")
+            source_notice(
+                f"1 RHEL-CSAF-Seite übersprungen (Seite {page}): erreicht {len(rows)}, Grenze {PAGE_SIZE} Einträge.",
+                summary="RHEL-CSAF-Seiten übersprungen.",
+            )
+            incomplete = True
+            page += 1
+            continue
+        identifiers = []
+        over_limit = False
         for value in rows:
             row = _mapping(value)
             advisory = row.get("RHSA")
@@ -57,14 +108,25 @@ async def advisory_ids(ctx: Any, major: str) -> list[str]:
                 raise SourceError("Der RHEL-CSAF-Index enthält ungültige Paketnamen.")
             seen.add(advisory)
             if any(release.search(package) for package in packages):
-                selected.add(advisory)
-                if len(selected) > MAX_ADVISORIES:
-                    raise SourceError("Für diese RHEL-Version überschreitet der CSAF-Abgleich die unterstützte Größe.")
-        if len(rows) < PAGE_SIZE:
-            if not selected:
+                if selected >= MAX_ADVISORIES:
+                    over_limit = True
+                    break
+                selected += 1
+                identifiers.append(advisory)
+        final_page = len(rows) < PAGE_SIZE
+        if final_page and not incomplete and not over_limit:
+            await cache.complete(page)
+        if identifiers:
+            yield sorted(identifiers)
+        if over_limit:
+            source_notice(str(_limit("RHEL-CSAF-Meldungszahl", selected + 1, MAX_ADVISORIES, "Meldungen")))
+            return
+        if final_page:
+            if not selected and not incomplete:
                 raise Unsupported("Für diese RHEL-Version enthält der CSAF-Index keine Sicherheitsupdates.")
-            return sorted(selected)
-    raise SourceError("Der RHEL-CSAF-Index konnte nicht vollständig gelesen werden.")
+            return
+        page += 1
+    source_notice(str(_limit("RHEL-CSAF-Seitenzahl", page, MAX_PAGES, "Seiten")))
 
 
 def _platform(cpe: Any, release: str) -> str:
@@ -218,31 +280,63 @@ async def check_rhel(ctx: Any, inventory: Inventory) -> list[dict]:
     major = inventory.release.split(".")[0]
     if inventory.distro != "rhel" or not major.isdigit() or int(major) < 10:
         raise Unsupported("Der RHEL-CSAF-Abgleich unterstützt RHEL ab Version 10.")
-    identifiers = await advisory_ids(ctx, major)
-    findings = []
+    started = time.monotonic()
+    findings: list[tuple[str, list[dict]]] = []
     covered = False
     failure: SourceError | None = None
+    checked = False
+    notices = _SOURCE_NOTICES.get()
+    before = notices.total if notices is not None else 0
 
     async def check(advisory: str) -> tuple[list[dict], bool, SourceError | None]:
         try:
-            data = await source_json(ctx, f"{API_URL}/csaf/{advisory}.json")
-            document = _mapping(_mapping(data).get("document"))
-            if _mapping(document.get("tracking")).get("id") != advisory:
-                raise SourceError("Das RHEL-CSAF-Dokument gehört nicht zur angeforderten Sicherheitsmeldung.")
-            rows, supported = await asyncio.to_thread(match_advisory, inventory, data)
+            async with _source_scan_step("RHEL-CSAF-Laufzeit", started, SOURCE_SCAN_SECONDS, time.monotonic):
+                data = await source_json(ctx, f"{API_URL}/csaf/{advisory}.json")
+                document = _mapping(_mapping(data).get("document"))
+                if _mapping(document.get("tracking")).get("id") != advisory:
+                    raise SourceError("Das RHEL-CSAF-Dokument gehört nicht zur angeforderten Sicherheitsmeldung.")
+                rows, supported = await asyncio.to_thread(match_advisory, inventory, data)
             return rows, supported, None
         except SourceError as exc:
             return [], False, exc
 
-    # Immer dieselben Distributionsdaten laden, unabhängig von installierten Paketen.
-    for offset in range(0, len(identifiers), 2):
-        results = await asyncio.gather(*(check(advisory) for advisory in identifiers[offset:offset + 2]))
-        for rows, supported, error in results:
-            findings.extend(rows)
-            covered = covered or supported
-            failure = failure or error
-    if failure is not None:
-        raise failure
-    if not covered:
-        raise Unsupported("Die CSAF-Daten enthalten keine eindeutig passende RHEL-Version für diesen Server.")
-    return findings
+    try:
+        # Meldungen einer Seite prüfen, solange die gemeinsame Frist noch läuft.
+        async for identifiers in _advisory_pages(ctx, major, started):
+            timeout = None
+            checked = True
+            for offset in range(0, len(identifiers), 2):
+                batch = identifiers[offset:offset + 2]
+                results = await asyncio.gather(*(check(advisory) for advisory in batch))
+                for advisory, (rows, supported, error) in zip(batch, results):
+                    if rows:
+                        findings.append((advisory, rows))
+                    covered = covered or supported
+                    if isinstance(error, SourceNetworkError):
+                        timeout = error
+                    elif isinstance(error, _SourceScanTimeout):
+                        timeout = timeout or error
+                    elif isinstance(error, SourceLimitError):
+                        source_notice(
+                            f"1 RHEL-CSAF-Meldung {advisory} übersprungen. {error}",
+                            summary="RHEL-CSAF-Meldungen übersprungen.",
+                        )
+                    else:
+                        failure = failure or error
+                if isinstance(timeout, SourceNetworkError):
+                    raise timeout
+                if timeout is not None:
+                    source_notice(str(timeout))
+                    break
+            if timeout is not None:
+                break
+    except SourceNetworkError as exc:
+        if not findings or notices is None:
+            raise
+        source_notice(str(exc))
+    else:
+        if failure is not None:
+            raise failure
+        if checked and not covered and (notices is None or notices.total == before):
+            raise Unsupported("Die CSAF-Daten enthalten keine eindeutig passende RHEL-Version für diesen Server.")
+    return [row for _, rows in sorted(findings) for row in rows]

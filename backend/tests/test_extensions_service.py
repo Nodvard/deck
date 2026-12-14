@@ -62,6 +62,62 @@ def _fake_login(app: FastAPI) -> None:
     app.dependency_overrides[get_current_user] = lambda: object()
 
 
+@pytest.mark.parametrize(("permissions", "expected_state"), [
+    ([], "enabled"),
+    (["events.subscribe:action.*"], "enabled"),
+    (["events.subscribe:host.*"], "error"),
+])
+async def test_boot_loads_extension_with_event_subscription(db_session, test_settings, permissions, expected_state):
+    from nodvard_deck.core.events import get_event_bus
+    from nodvard_sdk import Event
+
+    ext_dir = test_settings.extensions_dir / "event-listener"
+    package = ext_dir / "src" / "nodvard_deck_ext_event_listener"
+    package.mkdir(parents=True)
+    (ext_dir / "extension.toml").write_text(
+        f"""
+        [extension]
+        id = "event-listener"
+        name = "Event Listener"
+        version = "0.1.0"
+        api_version = "0.1"
+        entrypoint = "nodvard_deck_ext_event_listener:Extension"
+        {f"permissions = {permissions!r}" if permissions else ""}
+        """,
+        encoding="utf-8",
+    )
+    (package / "__init__.py").write_text(
+        "from nodvard_sdk import NodvardExtension\n"
+        "class Extension(NodvardExtension):\n"
+        "    async def setup(self, ctx):\n"
+        "        self.received = []\n"
+        "        ctx.events.subscribe('action.*', self.receive)\n"
+        "    async def receive(self, event):\n"
+        "        self.received.append(event)\n",
+        encoding="utf-8",
+    )
+    app = FastAPI()
+    await extensions_service.discover_and_sync(db_session, test_settings)
+    record = await db_session.get(ExtensionRecord, "event-listener")
+    record.state = "enabled"
+    await db_session.commit()
+
+    await extensions_service.load_enabled_from_registry(app, db_session, test_settings)
+
+    assert record.state == expected_state, record.last_error
+    assert record.granted_permissions == permissions
+    runtime = get_extension_runtime()
+    if expected_state == "error":
+        assert "event-listener" not in runtime.loaded
+        assert not get_event_bus().matching_handlers("action.executed")
+        return
+    loaded = runtime.loaded["event-listener"]
+    event = Event(name="action.executed", payload={"action_id": "a1"})
+    await get_event_bus().publish(event)
+    assert loaded.instance.received == [event]
+    await extensions_service.disable_extension(app, db_session, "event-listener")
+
+
 @pytest.mark.asyncio
 async def test_enable_hello_world_registers_page_widget_and_mounts_router(db_session, test_settings):
     settings = _real_settings(test_settings)
@@ -75,6 +131,7 @@ async def test_enable_hello_world_registers_page_widget_and_mounts_router(db_ses
     assert record.state == "enabled", record.last_error
     assert record.granted_permissions == [
         "hosts.read", "schedule.register", "audit.write", "secrets.read:hello-*", "notify.send",
+        "events.publish:hello.tick",
     ]
 
     runtime = get_extension_runtime()

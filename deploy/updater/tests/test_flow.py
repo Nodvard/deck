@@ -125,7 +125,8 @@ def test_a_self_built_image_with_the_containerd_store(tmp_path, uid, pruned):
             assert lab.world.mutations == before  # nichts verändert, auch kein gezogenes Image
             assert lab.fake.calls("POST", "/images/create")[-1].query["tag"] == [lab.old_digest]
             assert lab.only_deck()["Id"] == installed["Id"] and lab.world.tagged(LATEST) == newer
-            assert lab.state().slot == slot and lab.state().actions == actions  # der Slot bleibt, zählt nicht
+            assert lab.state().slot == slot
+            assert lab.state().actions == actions + [int(lab.clock.t)]
             assert lab.steps == ["begin", None] and not lab.journal_left()
     finally:
         lab.close()
@@ -308,30 +309,86 @@ def _pulled_image_shows(**changes):
     return prepare
 
 
-@pytest.mark.parametrize(("prepare", "code"), [
-    (lambda lab: lab.release("0.7.1", label="0.7.2"), policy.TAG_NOT_ON_VERSION),  # das Tag zeigt auf etwas anderes
-    (lambda lab: lab.release("0.7.1", label=""), policy.TAG_NOT_ON_VERSION),  # ohne Versions-Label
-    (_point_latest_at_the_old_image, policy.TAG_NOT_ON_VERSION),  # umgehängt auf die alte Version
-    (lambda lab: lab.release("0.7.1", Architecture="arm64"), policy.PLATFORM_MISMATCH),
-    (lambda lab: lab.release("0.7.1", tag=None), policy.PULL_FAILED),  # die Registry kennt das Tag nicht
-    (lambda lab: lab.release("0.7.1", Config=None), policy.IMAGE_CONFIG_MISSING),
+@pytest.mark.parametrize(("prepare", "code", "pulls"), [
+    (lambda lab: lab.release("0.7.1", label="0.7.2"), policy.TAG_NOT_ON_VERSION, 1),  # anderes Versions-Label
+    (lambda lab: lab.release("0.7.1", label=""), policy.TAG_NOT_ON_VERSION, 1),  # ohne Versions-Label
+    (_point_latest_at_the_old_image, policy.TAG_NOT_ON_VERSION, 1),  # umgehängt auf die alte Version
+    (lambda lab: lab.release("0.7.1", Architecture="arm64"), policy.PLATFORM_MISMATCH, 1),
+    (lambda lab: lab.release("0.7.1", tag=None), policy.PULL_FAILED, 0),  # die Registry kennt das Tag nicht
+    (lambda lab: lab.release("0.7.1", Config=None), policy.IMAGE_CONFIG_MISSING, 1),
     # Die Registry nennt keinen gültigen Digest; das gezogene Image nennt den aufgelösten Digest nicht; es hat keine
     # gültige Image-ID.
-    pytest.param(_registry_names("sha256:" + "z" * 64), policy.PULL_FAILED, id="resolved_digest_invalid"),
-    pytest.param(_registry_names(None), policy.PULL_FAILED, id="resolved_digest_missing"),
-    pytest.param(_pulled_image_shows(RepoDigests=[f"{REPOSITORY}@sha256:{'5' * 64}"]), policy.PULL_FAILED,
+    pytest.param(_registry_names("sha256:" + "z" * 64), policy.PULL_FAILED, 0, id="resolved_digest_invalid"),
+    pytest.param(_registry_names(None), policy.PULL_FAILED, 0, id="resolved_digest_missing"),
+    pytest.param(_pulled_image_shows(RepoDigests=[f"{REPOSITORY}@sha256:{'5' * 64}"]), policy.PULL_FAILED, 1,
                  id="repo_digest_other"),
-    pytest.param(_pulled_image_shows(RepoDigests=[]), policy.PULL_FAILED, id="repo_digest_missing"),
-    pytest.param(_pulled_image_shows(Id="sha256:kaputt"), policy.PULL_FAILED, id="image_id_invalid"),
+    pytest.param(_pulled_image_shows(RepoDigests=[]), policy.PULL_FAILED, 1, id="repo_digest_missing"),
+    pytest.param(_pulled_image_shows(Id="sha256:kaputt"), policy.PULL_FAILED, 1, id="image_id_invalid"),
 ])
-def test_wrong_pulled_image_changes_nothing(lab, prepare, code):
+def test_wrong_pulled_image_changes_nothing(lab, prepare, code, pulls):
     prepare(lab)
+    started = int(lab.clock.t)
     outcome = lab.run()
     assert outcome_of(outcome) == ("refused", code)
     assert {kind for kind, _ in lab.mutations()} <= {"pull"}  # höchstens ein gezogenes Image
     assert lab.only_deck()["Id"] == lab.old_id and lab.world.tagged(LATEST) == lab.old_image
     assert lab.steps[-1] is None and not lab.journal_left()
-    assert lab.state().actions == []  # abgelehnt: zählt nicht für die Grenze
+    assert len(lab.fake.calls("POST", "/images/create")) == pulls
+    assert lab.state().actions == [started] * pulls
+
+
+@pytest.mark.parametrize("action", ["update", "rollback"])
+def test_a_pull_counts_before_the_engine_call_and_the_switch_refreshes_it(lab, action):
+    if action == "rollback":
+        _updated(lab)
+        lab.world.prune_all()
+        lab.clock.t += policy.ACTION_INTERVAL_S
+    else:
+        lab.release("0.7.1")
+    before = lab.state().actions
+    started = int(lab.clock.t)
+    saved = []
+
+    def pull(request):
+        saved.extend(lab.state().actions)
+        lab.clock.t += 30
+        return lab.world.answer(request)
+
+    lab.fake.route("POST", "/images/create", pull)
+    outcome = lab.run(action, "0.7.0" if action == "rollback" else "0.7.1")
+    assert outcome_of(outcome) == ("reverted" if action == "rollback" else "applied", None)
+    assert saved == before + [started]
+    assert lab.state().actions == before + [started + 30]
+
+
+@pytest.mark.parametrize("action", ["update", "rollback"])
+def test_a_pull_needs_a_saved_action(lab, monkeypatch, action):
+    if action == "rollback":
+        _updated(lab)
+        lab.world.prune_all()
+        lab.clock.t += policy.ACTION_INTERVAL_S
+    else:
+        lab.release("0.7.1")
+    before = len(lab.fake.calls("POST", "/images/create"))
+    actions = lab.state().actions
+    save_state = lab.store.save_state
+    failed = False
+
+    def full(state):
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise OSError("voll")
+        save_state(state)
+
+    monkeypatch.setattr(lab.store, "save_state", full)
+    outcome = lab.run(action, "0.7.0" if action == "rollback" else "0.7.1")
+    assert outcome_of(outcome) == ("refused", policy.STATE_UNSAFE)
+    assert len(lab.fake.calls("POST", "/images/create")) == before
+    state = lab.state()
+    assert state.actions == actions
+    assert state.results[-1]["id"] == outcome.request_id
+    assert not lab.journal_left()
 
 
 def test_a_requested_digest_is_pulled_when_the_tag_points_to_it(lab):
@@ -373,7 +430,8 @@ def test_pull_error_changes_nothing(lab, response):
     assert outcome_of(outcome) == ("refused", policy.PULL_FAILED)
     assert lab.world.mutations == []
     assert [r.method for r in lab.fake.requests if r.method != "GET"] == ["POST"]  # nur der Pull
-    assert lab.steps == ["begin", None] and lab.state().actions == []
+    assert lab.steps == ["begin", None]
+    assert lab.state().actions == [int(lab.clock.t)]
 
 
 def test_a_running_journal_refuses(lab):

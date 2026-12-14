@@ -26,7 +26,7 @@
 └──────────────────────────────────────────────────────────────┘
 ```
 
-**Die eine Regel, aus der alles andere folgt:** Abhängigkeiten zeigen nur nach oben.
+**Abhängigkeiten:** Abhängigkeiten zeigen im Schichtenmodell nur nach oben.
 Eine Extension importiert `nodvard_sdk`. Der Kern importiert **nie** eine Extension und
 kennt keinen Extension-Namen. Der Kern kennt nur *Fähigkeiten* (Protokolle), nie
 *Anbieter*.
@@ -41,9 +41,7 @@ an ihrer Fundstelle belegt.
 Kommentare und Docstrings sind ausgenommen: verboten ist die *Abhängigkeit*, nicht die
 Erwähnung: ein Protokoll darf und soll in seiner Dokumentation Beispiele nennen.
 
-Die Prüfung läuft automatisch, weil eine Regel allein nicht reicht: Ohne sie erodiert
-die Grenze innerhalb weniger Wochen, weil "nur diese eine Sonderbehandlung" immer
-plausibel klingt.
+Die automatische Prüfung meldet Verstöße gegen diese Trennung.
 
 **Dasselbe Prinzip in der Oberfläche:** Der Code einer Erweiterung unter `extensions/<id>/frontend/src` bindet nur
 sich selbst und das gemeinsame UI-Kit (`extensions/_shared/frontend/src`) ein, nie Quelltext des Kerns und nie eine
@@ -58,17 +56,15 @@ Erweiterungen teilen, etwa die Server-Auswahl und den Zeitplan-Wähler, liegt im
 **Ein Prozess.** Extensions sind Python-Pakete, die in den Kern-Prozess geladen werden:
 keine Sidecars, keine Subprozesse, kein gRPC.
 
-Begründung: Zielhardware ist ein Raspberry Pi oder ein kleiner x86-Rechner; ein Prozess pro Extension
-wäre bei acht Extensions der teuerste Teil des Systems. Und: es gibt genau einen
-Administrator, der alle Extensions selbst schreibt oder bewusst installiert.
+Begründung: Zielhardware ist ein Raspberry Pi oder ein kleiner x86-Rechner.
+Ein Prozess pro Extension würde bei acht Extensions acht zusätzliche Prozesse bedeuten.
+Es gibt genau einen Administrator, der die Extensions schreibt oder installiert.
 
-**Was dazu offen gesagt werden muss:** eine Extension läuft mit den
+**Rechte:** Eine Extension läuft mit den
 vollen Rechten des Kerns. Das Berechtigungsmodell (Manifest-Permissions, siehe
 [02](02-EXTENSION-API.md)) ist eine *Struktur- und Nachvollziehbarkeitsmaßnahme*, keine
-Sandbox. Es verhindert Versehen und macht Zugriffe im Audit sichtbar, es hält keinen
-bösartigen Code auf. Das ist dieselbe Vertrauensposition wie bei WordPress-Plugins,
-Home-Assistant-Custom-Components oder Proxmox-Hooks. Sie muss benannt, nicht versteckt
-werden.
+Sandbox. Es strukturiert Zugriffe und macht sie im Audit sichtbar. Es hält keinen
+bösartigen Code auf.
 
 Damit ein späterer Wechsel möglich bleibt, ist der `ExtensionContext` bewusst so
 geschnitten, dass jeder Aufruf serialisierbar ist (Daten rein, Daten raus, keine

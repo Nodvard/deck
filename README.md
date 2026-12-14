@@ -4,9 +4,11 @@
 
 Self-hosted, Quelltext einsehbar (PolyForm Noncommercial), kostenlos für private Nutzung
 
-**Ein Dashboard für dein ganzes Homelab: Server, VMs, Container, Backups und Systemzustand an einem Ort.**
+Installer für Proxmox und Docker Compose findest du unter [Nodvard Scripts](https://nodvard.com/scripts/).
 
-[English](README.en.md) · [Dokumentation](docs/README.md) · [Schnellstart](#schnellstart-in-5-minuten) · [Discord](https://discord.gg/gTTs7qMabt) · [Feedback](CONTRIBUTING.md)
+Dashboard für Server, VMs, Container, Backups und Systemzustand.
+
+[English](README.en.md) · [Dokumentation](docs/README.md) · [Schnellstart](#schnellstart-in-5-minuten) · [Nodvard Scripts](https://nodvard.com/scripts/) · [Discord](https://discord.gg/gTTs7qMabt) · [Feedback](CONTRIBUTING.md)
 
 [![Version](https://img.shields.io/github/v/release/nodvard/deck?label=Version)](https://github.com/nodvard/deck/releases/latest)
 [![Lizenz: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/Lizenz-PolyForm%20Noncommercial%201.0.0-blue)](LICENSE)
@@ -25,8 +27,8 @@ Was etwas verändert, startest du selbst oder gibst es unter „Aktionen“ frei
 [Sicherheit und Datenschutz](#sicherheit-und-datenschutz-auf-einen-blick). Einige
 Module sind noch Beta oder nur lesend (siehe die Tabellen unter [Funktionen](#funktionen)).
 
-> **Stand:** Nodvard Deck ist in aktiver Entwicklung (Beta). Es läuft rund um die Uhr in einem
-> echten Homelab, Schnittstellen und Datenformate können sich aber noch ändern.
+> **Stand:** Nodvard Deck ist in Entwicklung (Beta) und wird in einem privaten Homelab betrieben.
+> Schnittstellen und Datenformate können sich noch ändern.
 
 ## Warum eine nichtkommerzielle Lizenz?
 
@@ -36,14 +38,14 @@ Für Ausnahmen erreichst du den Entwickler unter **kontakt@nodvard.com** oder im
 
 ## Was Deck kann und was nicht
 
-- **Ein gemeinsamer Blick aufs Homelab:** Zustand, Protokolle und Aktionen unterstützter Dienste an einem Ort; zusätzliche Dienste brauchen eine passende Erweiterung.
+- **Unterstützte Dienste:** Deck zeigt Zustand, Protokolle und Aktionen. Zusätzliche Dienste brauchen eine passende Erweiterung.
 - **Mit oder ohne Proxmox:** Linux-Server lassen sich per SSH anbinden; Deck installiert weder Docker noch deine Anwendungen für dich.
-- **Rechte bleiben echte Rechte:** Ein SSH-Zugang ist nötig, manche Funktionen brauchen Root-Rechte oder die praktisch gleich mächtige Gruppe `docker`.
+- **Zugriffsrechte:** Ein SSH-Zugang ist nötig. Manche Funktionen brauchen Root-Rechte oder die praktisch gleichberechtigte Gruppe `docker`.
 - **Du steuerst Änderungen:** Aktionen lassen sich freigeben und protokollieren; aktivierte Automatik und eine eingeschaltete Virenquarantäne können ohne weiteren Klick handeln.
 - **Sicherheitshilfen mit Grenzen:** Scans, Audits und Warnungen helfen beim Prüfen; sie garantieren weder einen sicheren Server noch die Erkennung jedes Angriffs.
 - **Sicherungen brauchen einen zweiten Ort:** Deck kann seine Daten verschlüsselt sichern; eine Sicherung im selben Volume schützt nicht vor dem Ausfall dieses Datenträgers.
-- **Beta im privaten Betrieb:** Deck wird in einem Homelab rund um die Uhr genutzt, bietet aber keine garantierte Verfügbarkeit und keinen 24/7-Support; Datenformate können sich ändern und manche Module lesen nur.
-- **Die Oberfläche spricht Deutsch:** Die Dokumentation gibt es auch auf Englisch; eine englische Bedienoberfläche gibt es derzeit nicht.
+- **Beta im privaten Betrieb:** Deck wird in einem privaten Homelab genutzt. Es gibt keine garantierte Verfügbarkeit und keinen 24/7-Support. Datenformate können sich ändern und manche Module lesen nur.
+- **Sprache:** Die Oberfläche ist auf Deutsch verfügbar, die Dokumentation auch auf Englisch.
 
 ## So sieht es aus
 
@@ -65,7 +67,7 @@ Die Bilder zeigen Beispieldaten. Klicke auf ein Bild für die vergrößerte Ansi
 - Verschlüsselter Tresor für API-Tokens und SSH-Zugänge
 - Web-Terminal (SSH) und Dateimanager über alle Server
 - Benachrichtigungszentrale, Push-Nachrichten über ntfy
-- White-Label: Name, Logo und Farben sind Einstellungen, kein Code
+- White-Label: Name, Logo und Farben über Einstellungen ändern
 - Als App auf dem Handy installierbar (PWA)
 
 **Erweiterungen** (einzeln an- und abschaltbar)
@@ -75,7 +77,7 @@ Die Bilder zeigen Beispieldaten. Klicke auf ein Bild für die vergrößerte Ansi
 | Erweiterung | Was sie macht |
 |---|---|
 | Proxmox VE (nur mit Proxmox) | Nodes, VMs und Container: Start/Stopp, Konsole im Browser, Snapshots, Hardware, Speicher, Updates, Festplatten-Zustand |
-| Proxmox-Backups (nur mit Proxmox) | Alle Proxmox-Backups auf einen Blick, Backup-Jobs anlegen und bearbeiten, Warnungen bei fehlenden oder fehlgeschlagenen Backups |
+| Proxmox-Backups (nur mit Proxmox) | Proxmox-Backups anzeigen, Backup-Jobs anlegen und bearbeiten, Warnungen bei fehlenden oder fehlgeschlagenen Backups |
 | Docker | Docker-Container auf deinen Servern: Start/Stopp, Live-Logs, Details, Aufräumen, Compose-Stacks, Image-Update-Prüfung |
 | Server-Zustand | Linux-Server per SSH: Betriebssystem, Last, Platten, fehlgeschlagene Dienste, ausstehende Updates |
 | Nodvard Shield | Sicherheit: Virenscan (ClamAV), Härtungs-Audits (Lynis), Update-Zentrale, Einbruchserkennung, Datei-Integrität, Container-Wache |
@@ -100,7 +102,7 @@ Die Bilder zeigen Beispieldaten. Klicke auf ein Bild für die vergrößerte Ansi
 | Synology DSM (Beta) | Modell, DSM-Version, Auslastung, Speicherpools, Volumes, Festplatten, Hyper Backup und ob ein Update bereitsteht (nur lesend); meldet, wenn etwas nicht stimmt; am besten mit einem eigenen DSM-Konto ohne Zwei-Faktor, für Speicher, Updates und Hyper Backup in der Gruppe „administrators“ |
 | Vaultwarden (Beta) | Ob dein Passwort-Manager läuft, welche Version, ob er über HTTPS erreichbar ist und ob sich Fremde registrieren können; Nodvard Deck sieht nie ein Passwort (nur lesend) |
 
-„Beta“ heißt: Die Erweiterung funktioniert, ist aber noch nicht so gründlich erprobt wie der Rest. Rückmeldungen helfen.
+„Beta“ heißt: Die Erweiterung funktioniert, ist aber noch nicht so gründlich erprobt wie der Rest.
 
 Du brauchst **kein Proxmox**: Ein Raspberry Pi, eine Debian-VM, ein NAS oder ein paar Docker-Hosts reichen.
 Server legst du von Hand an, Auslastung, Docker-Container, Updates und Sicherheit laufen per SSH.
@@ -112,7 +114,9 @@ Der frühere [Netzwerk-Wegweiser](extensions/network/extension.toml) zu Pi-hole 
 ebenfalls im Quellbaum für eigene Builds, gehört aber nicht mehr zum Standardimage.
 Vor einem Update beide Module ausschalten, falls sie noch aktiv sind: [Hinweise zum Bauen](deploy/README.md#bauen).
 
-## Schnellstart in 5 Minuten
+<a id="schnellstart-in-5-minuten"></a>
+
+## Schnellstart
 
 ### Starten mit Docker Compose
 
@@ -263,7 +267,18 @@ Push-Nachrichten, Sicherung von Nodvard Deck selbst, Notfall-Befehle) steht in
 **Selbst bauen** (für Entwickler): Repository klonen, dann in `deploy/` `docker compose build --pull && docker compose up -d`.
 Bauen, Deployen, Sichern und Wiederherstellen: [deploy/README.md](deploy/README.md).
 
-## Sicherheit und Datenschutz auf einen Blick
+### Für Proxmox
+
+Wer Deck oder andere Dienste auf Proxmox VE einrichten möchte, findet im Katalog [Nodvard Scripts](https://nodvard.com/scripts/) Installer mit Befehl, Anforderungen, Ports und Datum des letzten Echttests. Hintergrund und Anleitungen:
+
+- [Proxmox: LXC oder VM?](https://nodvard.com/proxmox-lxc-oder-vm.html)
+- [Docker auf Proxmox](https://nodvard.com/docker-auf-proxmox.html)
+- [Installationsskripte für Proxmox prüfen](https://nodvard.com/installationsskripte-proxmox-pruefen.html)
+- [Homelab-Dienste mit einem Befehl installieren](https://nodvard.com/homelab-dienste-mit-einem-befehl.html)
+
+<a id="sicherheit-und-datenschutz-auf-einen-blick"></a>
+
+## Sicherheit und Datenschutz
 
 - **Keine Telemetrie:** Ohne Zustimmung sendet Deck keine Nutzungs- oder Absturzdaten an Nodvard
   oder einen Analysedienst. Die Netzverbindungen dienen den unten genannten Funktionen; nachprüfbar in den
@@ -283,11 +298,16 @@ Bauen, Deployen, Sichern und Wiederherstellen: [deploy/README.md](deploy/README.
   [Ziele und Signaturprüfung](backend/src/nodvard_deck/core/updates.py)).
 - **Eingerichtete Verbindungen:** Deck spricht per SSH oder API mit deinen eingetragenen Servern und Diensten.
   Eigene App-Kacheln speichern nur Links; Deck baut keine automatischen Verbindungen zu ihren Zieladressen auf
-  ([Eigene App-Links](backend/src/nodvard_deck/services/custom_apps.py)). Sprachmodell-Anbieter sind optional:
-  Die vorhandene Ollama-Anbindung kontaktiert nur eingetragene Haupt- oder Ersatzserver und übermittelt dabei
-  Anfragen, Servernamen und für die Container-Analyse auch Protokollauszüge; ohne eingerichtete Adresse kein Aufruf
-  ([Ollama-Anbindung](extensions/shield/src/nodvard_deck_ext_shield/ollama.py),
-  [Zusammenstellung der Anfragen](extensions/shield/src/nodvard_deck_ext_shield/__init__.py)).
+  ([Eigene App-Links](backend/src/nodvard_deck/services/custom_apps.py)). Sprachmodell-Anbieter sind optional.
+  Ollama (lokal) ist die Voreinstellung. Deck kontaktiert die eingerichteten Haupt- oder Ersatzserver.
+  Der gewählte Anbieter erhält die jeweilige Anfrage und die dafür zusammengestellten Server- oder Containerdaten,
+  darunter Servernamen und bei der Container-Analyse auch Protokollauszüge. Die gesamte Deck-Datenbank wird dafür
+  nicht übertragen. Ein hinterlegter Anbieter-Token wird zur Anmeldung verwendet. Ohne eingerichtete Adresse
+  findet kein Aufruf statt. Bei externen Anbietern verlassen diese Daten dein Netz. Auch ein privater Endpunkt
+  kann Anfragen weiterleiten. Der Hinweis „Daten verlassen dein Netz“ bewertet nur die eingetragene Adresse,
+  nicht den Anbieter ([Anbieter einrichten](docs/18-SHIELD.md#nodvard-ki-anbieter-einrichten),
+  [Anbindung](extensions/shield/src/nodvard_deck_ext_shield/ollama.py),
+  [Anfragedaten](extensions/shield/src/nodvard_deck_ext_shield/__init__.py)).
 - **Deine Server fragen selbst nach:** Nodvard Shield lässt sie einmal am Tag ihre Paketlisten bei ihren Paketquellen
   neu laden, um Updates zu finden. Schaltest du im Modul Docker die Suche nach neuen Images ein (Standard aus), fragen
   deine Docker-Server bei den Registries ihrer Container nach. Für Docker-Stacks aus Git baut Nodvard Deck außerdem
@@ -371,8 +391,8 @@ deploy/      Dockerfile, docker-compose, Backup-/Restore-Skripte
 docs/        Architektur, Extension-API, Datenmodell, API-Referenz
 ```
 
-Der Kern kennt keinen Hersteller beim Namen. Alles Spezifische (Proxmox, Docker, Pi-hole …)
-steckt in Erweiterungen. Ein Prüfskript (`scripts/check_core_purity.py`) stellt das sicher.
+Der Kern enthält keinen herstellerspezifischen Code. Die Anbindungen (Proxmox, Docker, Pi-hole …)
+liegen in Erweiterungen. Das Prüfskript `scripts/check_core_purity.py` prüft diese Trennung.
 Mehr dazu: [docs/01-ARCHITECTURE.md](docs/01-ARCHITECTURE.md).
 
 ## Entwicklung
@@ -404,10 +424,10 @@ Images baut und prüft danach der Release-Ablauf bei GitHub (`.github/workflows/
 Für private und andere nicht-kommerzielle Zwecke ist Nodvard Deck kostenlos, der Quellcode ist einsehbar.
 
 - **Pull Requests** für dieses Repository nimmt das Projekt derzeit nicht an.
-- **Willkommen** sind Fehlermeldungen, Ideen und Rückmeldungen: Wie das geht, steht in
+- **Fehlermeldungen, Ideen und Rückmeldungen:** Wie du sie einreichst, steht in
   [CONTRIBUTING.md](CONTRIBUTING.md) (auf Englisch). Fragen und Austausch gibt es im
   [Discord](https://discord.gg/gTTs7qMabt).
-- **Willkommen** sind auch eigene Erweiterungen, die du über das SDK baust, siehe
+- **Eigene Erweiterungen:** Du kannst sie mit dem SDK bauen, siehe
   [docs/02-EXTENSION-API.md](docs/02-EXTENSION-API.md).
 
 Nodvard Deck ist ein privates, nicht-kommerzielles Projekt.

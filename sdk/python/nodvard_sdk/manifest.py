@@ -27,6 +27,8 @@ KNOWN_PERMISSIONS = frozenset(
         "secrets.write",
         "audit.read",
         "audit.write",
+        "events.publish",
+        "events.subscribe",
         "notify.send",
         "schedule.register",
         "files.provide",

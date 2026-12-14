@@ -16,6 +16,9 @@ def server(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
     log = tmp_path / "calls"
+    process = tmp_path / "proc/120/cmdline"
+    process.parent.mkdir(parents=True)
+    process.write_bytes(b"sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups\0")
     tools = {
         "sshd": f'''echo "sshd $*" >> '{log}'
 if [ ! -f '{tmp_path}/silent' ]; then
@@ -25,18 +28,130 @@ if [ -f '{tmp_path}/match-block' ]; then
     echo "debug3: checking syntax for 'Match User legacy' on line 1" >&2
 fi
 if [ "$1" = -t ]; then
+    if [ -f '{tmp_path}/needs-runtime' ] && [ ! -d '{tmp_path}/run/sshd' ]; then
+        echo 'Missing privilege separation directory: /run/sshd' >&2
+        exit 1
+    fi
     [ ! -f '{tmp_path}/invalid' ] || [ ! -f '{conf}' ] || exit 1
     [ ! -f '{tmp_path}/invalid-without-conf' ] || [ -f '{conf}' ]
 elif [ -f '{tmp_path}/ignored' ]; then
+    [ ! -f '{tmp_path}/fail-cleanup' ] || touch '{tmp_path}/invalid-without-conf'
     echo 'passwordauthentication yes'
 elif [ -f '{conf}' ]; then
+    [ ! -f '{tmp_path}/later-query-fails' ] || touch '{tmp_path}/service-query-fails'
     tr 'A-Z' 'a-z' < '{conf}' | if [ -f '{tmp_path}/report-filter' ]; then sed -f '{tmp_path}/report-filter'; else cat; fi
 else
     echo 'passwordauthentication yes'
 fi
 ''',
-        "systemctl": f'''echo "reload $*" >> '{log}'
-[ ! -f '{tmp_path}/reload-fails' ]
+        "ss": f'''[ ! -f '{tmp_path}/listeners' ] || cat '{tmp_path}/listeners'
+''',
+        "ps": f'''[ "$*" = '-p 121 -o lstart=' ] && [ ! -f '{tmp_path}/start-time-unavailable' ] || exit 1
+echo 'Sat Jan 1 00:00:00 2000'
+''',
+        "stat": f'''if [ "$1:$2:$3" = '-c:%Z:--' ]; then
+    shift 3
+    newer=
+    [ ! -f '{tmp_path}/newer-configuration' ] || read -r newer < '{tmp_path}/newer-configuration'
+    for path do
+        if [ "$path" = "$newer" ]; then
+            echo 1000000000
+        else
+            echo 900000000
+        fi
+    done
+    exit
+fi
+exec /usr/bin/stat "$@"
+''',
+        "service": f'''echo "service $*" >> '{log}'
+[ "$*" = 'sshd reload' ] && rm -f '{tmp_path}/loaded-sshd.service'
+''',
+        "systemctl": f'''standalone_active() {{
+    case "$1" in
+        ssh.service) [ -f '{tmp_path}/standalone-ssh-active' ] ;;
+        sshd.service)
+            [ -f '{tmp_path}/standalone-sshd-active' ] ||
+                {{ [ ! -f '{tmp_path}/socket-active' ] && [ ! -f '{tmp_path}/standalone-ssh-active' ] &&
+                   [ ! -f '{tmp_path}/no-standalone' ]; }}
+            ;;
+        *) return 1 ;;
+    esac
+}}
+if [ "$1" = --job-mode=ignore-dependencies ]; then
+    shift
+elif [ "$1" = reload ] && [ -f '{tmp_path}/reload-waits-for-boot-unit' ]; then
+    exit 1
+fi
+if [ "$1" = is-active ]; then
+    echo "systemctl $*" >> '{log}'
+    case "$3" in
+        ssh.socket) [ -f '{tmp_path}/socket-active' ] || exit 3 ;;
+        ssh.service|sshd.service) standalone_active "$3" || exit 3 ;;
+        *) exit 4 ;;
+    esac
+    exit $?
+fi
+if [ "$1" = show ]; then
+    echo "systemctl $*" >> '{log}'
+    case "$3:$5" in
+        LoadState:ssh.socket)
+            if [ -f '{tmp_path}/socket-configured' ] || [ -f '{tmp_path}/socket-active' ]; then echo loaded; else echo not-found; fi
+            ;;
+        Triggers:ssh.socket)
+            [ ! -f '{tmp_path}/triggers-query-fails' ] || exit 1
+            if [ -f '{tmp_path}/socket-target' ]; then cat '{tmp_path}/socket-target'; else echo ssh.service; fi
+            ;;
+        ExecStart:*.service)
+            [ ! -f '{tmp_path}/execstart-query-fails' ] || exit 1
+            options=-D
+            if [ -f '{tmp_path}/start-options' ]; then options=$(cat '{tmp_path}/start-options'); fi
+            echo "{{ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd $options ; ignore_errors=no ; }}"
+            ;;
+        Environment:*.service|PassEnvironment:*.service)
+            [ ! -f '{tmp_path}/'"$3" ] || cat '{tmp_path}/'"$3"
+            ;;
+        EnvironmentFiles:*.service)
+            [ ! -f '{tmp_path}/ssh-environment-file' ] || echo '/etc/default/ssh (ignore_errors=yes)'
+            ;;
+        MainPID:*.service)
+            if [ -f '{tmp_path}/pid-'"$5" ]; then cat '{tmp_path}/pid-'"$5"; else echo 120; fi
+            ;;
+        ActiveState:*.service)
+            if [ -f '{tmp_path}/service-query-fails' ]; then
+                if [ -f '{tmp_path}/start-during-apply' ] && [ -f '{conf}' ]; then
+                    cp '{conf}' '{tmp_path}/loaded-configuration'
+                    touch '{tmp_path}/service-active'
+                fi
+                exit 1
+            fi
+            if [ -f '{tmp_path}/service-active' ] || [ -f '{tmp_path}/active-'"$5" ] || standalone_active "$5"; then
+                echo active
+            else
+                echo inactive
+            fi
+            ;;
+        Id:*.service)
+            if [ -f '{tmp_path}/service-alias' ] && [ "$5" = sshd.service ]; then
+                echo ssh.service
+            else
+                echo "$5"
+            fi
+            ;;
+        *) exit 1 ;;
+    esac
+    exit $?
+fi
+echo "reload $*" >> '{log}'
+[ ! -f '{tmp_path}/reload-fails' ] && [ ! -f '{tmp_path}/reload-fails-'"$2" ] || exit 1
+case "$2" in *.service) unit=$2 ;; *) unit=$2.service ;; esac
+if [ -f '{conf}' ]; then
+    [ ! -f '{tmp_path}/reload-with-conf-fails-'"$unit" ] || exit 1
+    cp '{conf}' '{tmp_path}/loaded-'"$unit"
+else
+    [ ! -f '{tmp_path}/reload-without-conf-fails-'"$unit" ] || exit 1
+    rm -f '{tmp_path}/loaded-configuration' '{tmp_path}/loaded-'"$unit"
+fi
 ''',
         "nohup": f'''echo watchdog >> '{log}'
 touch '{tmp_path}/watchdog'
@@ -45,6 +160,7 @@ if [ -f '{tmp_path}/automatic-rollback' ]; then
     printf '%s\\n' "$?" > '{tmp_path}/done'
 fi
 ''',
+        "systemd-run": "exit 1\n",
         "getent": f"""if [ "$2" = root ] && [ -d '{tmp_path}/roothome' ]; then
     echo 'root:x:0:0::{tmp_path}/roothome:/bin/sh'
 else
@@ -112,11 +228,11 @@ def test_apply_failure_preserves_foreign_file(server, tmp_path, failure):
     assert "shield-root:" in result.stderr, "ein Fehlschlag nennt den Grund"
     pending = tmp_path / "run/nodvard-shield-ssh/pending"
     if failure == "reload-fails":
-        assert conf.exists()
+        assert not conf.exists()
         assert pending.read_text().strip() == TOKEN
         status = run("status")
         assert "@@managed=yes" in status.stdout
-        assert "@@hardened=no" in status.stdout
+        assert "@@reload=pending" in status.stdout
     else:
         assert not conf.exists()
         assert not pending.exists()
@@ -125,13 +241,13 @@ def test_apply_failure_preserves_foreign_file(server, tmp_path, failure):
         assert log.read_text().splitlines().count("sshd -t") == 3
 
 
-@pytest.mark.parametrize("failure", ["reload-fails", "invalid-without-conf"])
-def test_failed_off_restores_confirmed_change(server, tmp_path, failure):
+def test_failed_off_restores_confirmed_change(server, tmp_path):
     run, conf, _, _ = server
     assert run("apply", TOKEN).returncode == 0
     assert run("confirm", TOKEN).returncode == 0
     original = conf.read_text()
-    (tmp_path / failure).touch()
+    fail = tmp_path / "reload-without-conf-fails-sshd.service"
+    fail.touch()
     result = run("off")
     assert result.returncode != 0
     assert "@@hardened=no" not in result.stdout
@@ -140,12 +256,697 @@ def test_failed_off_restores_confirmed_change(server, tmp_path, failure):
     assert "@@managed=yes" in status.stdout
     assert "@@hardened=yes" in status.stdout
     assert not (tmp_path / "run/nodvard-shield-ssh/pending").exists()
-    (tmp_path / failure).unlink()
+    fail.unlink()
     assert run("off").returncode == 0
     assert not conf.exists()
     status = run("status")
     assert "@@hardened=no" in status.stdout
     assert "@@managed=yes" not in status.stdout
+
+
+@pytest.mark.parametrize("op", ["apply", "off", "rollback", "expire"])
+def test_missing_sshd_runtime_directory_is_created(server, tmp_path, op):
+    run, conf, _, log = server
+    runtime = tmp_path / "run/sshd"
+    (tmp_path / "needs-runtime").touch()
+    if op != "apply":
+        assert run("apply", TOKEN).returncode == 0
+        runtime.rmdir()
+    assert not runtime.exists()
+    result = run(op, *([] if op == "off" else [TOKEN]))
+    assert result.returncode == 0, result.stderr
+    assert runtime.is_dir() and runtime.stat().st_mode & 0o777 == 0o755
+    assert conf.exists() is (op == "apply")
+    assert not any("restart" in line or "start " in line for line in log.read_text().splitlines())
+
+
+@pytest.mark.parametrize("active", [False, True])
+@pytest.mark.parametrize("op", ["off", "rollback", "expire"])
+def test_socket_activation_reloads_only_a_running_service(server, tmp_path, active, op):
+    run, conf, _, log = server
+    (tmp_path / "socket-active").touch()
+    if active:
+        (tmp_path / "service-active").touch()
+    assert run("apply", TOKEN).returncode == 0
+    result = run(op, *([] if op == "off" else [TOKEN]))
+    assert result.returncode == 0, result.stderr
+    assert not conf.exists()
+    calls = log.read_text().splitlines()
+    assert "systemctl is-active --quiet ssh.socket" in calls
+    assert [line for line in calls if line.startswith("reload ")] == (["reload reload ssh.service"] * 2 if active else [])
+    assert not any("restart" in line or "start " in line for line in calls)
+
+
+@pytest.mark.parametrize("failure", ["service-query-fails", "later-query-fails"])
+def test_socket_service_query_failure_blocks_apply(server, tmp_path, failure):
+    run, conf, _, log = server
+    (tmp_path / "socket-active").touch()
+    (tmp_path / "service-active").touch()
+    (tmp_path / failure).touch()
+    result = run("apply", TOKEN)
+    assert result.returncode != 0
+    assert "@@pending=yes" not in result.stdout
+    if failure == "service-query-fails":
+        _assert_no_hardening_files(conf, tmp_path)
+        assert not conf.parent.exists()
+    else:
+        assert not conf.exists()
+        assert "@@reload=pending" in run("status").stdout
+    assert not any(line.startswith("reload ") for line in log.read_text().splitlines())
+
+
+def test_rejected_hardening_stays_removed_when_service_query_fails(server, tmp_path):
+    run, conf, _, _ = server
+    for flag in ("socket-active", "service-active", "match-block", "later-query-fails"):
+        (tmp_path / flag).touch()
+
+    result = run("apply", TOKEN)
+
+    assert result.returncode != 0
+    assert "validation failed" in result.stderr
+    assert not conf.exists()
+    result = run("expire", TOKEN)
+    assert result.returncode != 0
+    assert not conf.exists()
+
+
+@pytest.mark.parametrize("op", ["off", "rollback", "expire"])
+def test_removal_keeps_its_socket_target_when_another_service_starts(server, tmp_path, op):
+    run, conf, _, log = server
+    (tmp_path / "socket-active").touch()
+    (tmp_path / "socket-target").write_text("sshd-custom.service\n")
+    (tmp_path / "service-active").touch()
+    assert run("apply", TOKEN).returncode == 0
+    if op == "off":
+        assert run("confirm", TOKEN).returncode == 0
+        _reboot(tmp_path)
+        (tmp_path / "socket-target").write_text("ssh.service\n")
+        (tmp_path / "service-active").unlink()
+        (tmp_path / "active-sshd-custom.service").touch()
+    (tmp_path / "standalone-sshd-active").touch()
+
+    result = run(op, *([] if op == "off" else [TOKEN]))
+
+    assert result.returncode == 0, result.stderr
+    _assert_no_hardening_files(conf, tmp_path)
+    expected = ["reload reload sshd-custom.service"] * 2 + ["reload reload sshd.service"]
+    assert [line for line in log.read_text().splitlines() if line.startswith("reload ")] == expected
+
+
+def test_rollback_waits_for_reload_if_service_started_during_apply(server, tmp_path):
+    run, conf, _, _ = server
+    for flag in ("socket-active", "later-query-fails", "start-during-apply"):
+        (tmp_path / flag).touch()
+
+    assert run("apply", TOKEN).returncode != 0
+    assert not conf.exists()
+    loaded = tmp_path / "loaded-configuration"
+    assert "PasswordAuthentication no" in loaded.read_text()
+
+    result = run("rollback", TOKEN)
+    assert result.returncode != 0
+    assert "@@rollback=yes" not in result.stdout
+    assert loaded.exists()
+    status = run("status").stdout
+    assert all(marker in status.splitlines() for marker in ("@@unconfirmed=yes", "@@reload=pending", "@@managed=yes"))
+
+    (tmp_path / "service-query-fails").unlink()
+    result = run("rollback", TOKEN)
+    assert result.returncode == 0, result.stderr
+    assert "@@rollback=yes" in result.stdout
+    assert not loaded.exists()
+    _assert_no_hardening_files(conf, tmp_path)
+
+
+def _assert_no_hardening_files(conf, tmp_path):
+    assert not conf.exists()
+    assert not (tmp_path / "run/nodvard-shield-ssh/pending").exists()
+    assert not (tmp_path / "etc/ssh/nodvard-haertung.pending").exists()
+    assert not (tmp_path / "etc/ssh/nodvard-haertung.reload-target").exists()
+    units = tmp_path / "etc/systemd/system"
+    assert not (units / "nodvard-ssh-revert.service").exists()
+    assert not (units / "multi-user.target.wants/nodvard-ssh-revert.service").is_symlink()
+
+
+@pytest.mark.parametrize("standalone", ["ssh", "sshd"])
+@pytest.mark.parametrize("socket_service_active", [False, True])
+def test_additional_active_ssh_service_blocks_socket_apply(server, tmp_path, standalone, socket_service_active):
+    run, conf, _, log = server
+    (tmp_path / "socket-active").touch()
+    (tmp_path / "socket-target").write_text("sshd-custom.service\n")
+    (tmp_path / f"standalone-{standalone}-active").touch()
+    if socket_service_active:
+        (tmp_path / "service-active").touch()
+
+    result = run("apply", TOKEN)
+
+    assert result.returncode != 0
+    assert "@@pending=yes" not in result.stdout
+    _assert_no_hardening_files(conf, tmp_path)
+    assert not conf.parent.exists()
+    assert not any(line.startswith("reload ") for line in log.read_text().splitlines())
+
+
+def test_socket_service_alias_does_not_count_as_another_service(server, tmp_path):
+    run, _, _, log = server
+    (tmp_path / "socket-active").touch()
+    (tmp_path / "socket-target").write_text("ssh.service\n")
+    (tmp_path / "service-active").touch()
+    (tmp_path / "standalone-ssh-active").touch()
+    (tmp_path / "standalone-sshd-active").touch()
+    (tmp_path / "service-alias").touch()
+
+    result = run("apply", TOKEN)
+
+    assert result.returncode == 0, result.stderr
+    assert [line for line in log.read_text().splitlines() if line.startswith("reload ")] == ["reload reload ssh.service"]
+
+
+@pytest.mark.parametrize("aliases", [False, True])
+def test_standalone_apply_requires_one_ssh_service(server, tmp_path, aliases):
+    run, conf, _, log = server
+    (tmp_path / "standalone-ssh-active").touch()
+    (tmp_path / "standalone-sshd-active").touch()
+    if aliases:
+        (tmp_path / "service-alias").touch()
+
+    result = run("apply", TOKEN)
+
+    if aliases:
+        assert result.returncode == 0, result.stderr
+        assert "@@pending=yes" in result.stdout
+    else:
+        assert result.returncode != 0
+        assert "@@pending=yes" not in result.stdout
+        _assert_no_hardening_files(conf, tmp_path)
+        assert not any(line.startswith("reload ") for line in log.read_text().splitlines())
+
+
+def test_socket_activation_reloads_its_configured_service(server, tmp_path):
+    run, _, _, log = server
+    (tmp_path / "socket-active").touch()
+    (tmp_path / "socket-target").write_text("sshd-custom.service\n")
+    (tmp_path / "service-active").touch()
+    (tmp_path / "start-options").write_text("-D $SSHD_OPTS")
+    (tmp_path / "ssh-environment-file").touch()
+    defaults = tmp_path / "etc/default/ssh"
+    defaults.parent.mkdir(parents=True)
+    defaults.write_text('# SSH options\nSSHD_OPTS=""\n')
+    (tmp_path / "listeners").write_text(
+        'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=120,fd=3),("systemd",pid=1,fd=2))\n'
+    )
+    result = run("apply", TOKEN)
+    assert result.returncode == 0, result.stderr
+    calls = log.read_text().splitlines()
+    assert [line for line in calls if line.startswith("reload ")] == ["reload reload sshd-custom.service"]
+
+
+@pytest.mark.parametrize("socket", [False, True])
+@pytest.mark.parametrize("options", ["-D -f /etc/ssh/custom.conf", "-D -o PasswordAuthentication=yes"])
+def test_apply_rejects_nonstandard_sshd_options(server, tmp_path, options, socket):
+    run, conf, _, log = server
+    if socket:
+        (tmp_path / "socket-active").touch()
+        (tmp_path / "socket-target").write_text("sshd-custom.service\n")
+    (tmp_path / "start-options").write_text(options)
+
+    result = run("apply", TOKEN)
+
+    assert result.returncode != 0
+    assert "@@pending=yes" not in result.stdout
+    _assert_no_hardening_files(conf, tmp_path)
+    assert not any(line.startswith("reload ") for line in log.read_text().splitlines())
+
+
+@pytest.mark.parametrize("socket", [False, True])
+@pytest.mark.parametrize("source", ["environment", "running-process"])
+def test_apply_rejects_options_outside_execstart(server, tmp_path, source, socket):
+    run, conf, _, _ = server
+    if socket:
+        (tmp_path / "socket-active").touch()
+        (tmp_path / "active-ssh.service").touch()
+    if source == "environment":
+        (tmp_path / "start-options").write_text("-D $SSHD_OPTS")
+        (tmp_path / "ssh-environment-file").touch()
+        defaults = tmp_path / "etc/default/ssh"
+        defaults.parent.mkdir(parents=True)
+        defaults.write_text('SSHD_OPTS="-f /etc/ssh/custom.conf"\n')
+    else:
+        (tmp_path / "proc/120/cmdline").write_bytes(b"sshd: /usr/sbin/sshd -D -f /etc/ssh/custom.conf [listener] 0 of 10-100 startups\0")
+
+    assert run("apply", TOKEN).returncode != 0
+    _assert_no_hardening_files(conf, tmp_path)
+
+
+@pytest.mark.parametrize("socket", [False, True])
+def test_apply_rejects_a_second_custom_listener(server, tmp_path, socket):
+    run, conf, _, _ = server
+    if socket:
+        (tmp_path / "socket-active").touch()
+        (tmp_path / "socket-target").write_text("sshd-custom.service\n")
+        (tmp_path / "active-sshd-custom.service").touch()
+    (tmp_path / "listeners").write_text(
+        'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=120,fd=3),("systemd",pid=1,fd=2))\n'
+        'LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:(("sshd",pid=121,fd=3))\n'
+    )
+
+    result = run("apply", TOKEN)
+
+    assert result.returncode != 0
+    assert "@@pending=yes" not in result.stdout
+    _assert_no_hardening_files(conf, tmp_path)
+
+
+@pytest.mark.parametrize("old_active", [False, True])
+def test_off_reloads_the_changed_socket_target_before_clearing_state(server, tmp_path, old_active):
+    run, conf, _, _ = server
+    (tmp_path / "socket-active").touch()
+    (tmp_path / "socket-target").write_text("sshd-old.service\n")
+    if old_active:
+        (tmp_path / "active-sshd-old.service").touch()
+    assert run("apply", TOKEN).returncode == 0
+    assert run("confirm", TOKEN).returncode == 0
+    hardened = conf.read_bytes()
+    old_loaded = tmp_path / "loaded-sshd-old.service"
+
+    (tmp_path / "socket-target").write_text("sshd-new.service\n")
+    (tmp_path / "active-sshd-new.service").touch()
+    loaded = tmp_path / "loaded-sshd-new.service"
+    shutil.copyfile(conf, loaded)
+    fail = tmp_path / "reload-fails-sshd-new.service"
+    fail.touch()
+
+    result = run("off")
+
+    assert result.returncode != 0
+    assert "@@hardened=no" not in result.stdout
+    assert "@@managed=yes" in run("status").stdout
+    assert loaded.read_bytes() == hardened
+    if old_active:
+        assert old_loaded.is_file()
+        assert old_loaded.read_bytes() == hardened
+    fail.unlink()
+    assert run("off").returncode == 0
+    assert not loaded.exists() and not old_loaded.exists()
+    _assert_no_hardening_files(conf, tmp_path)
+
+
+def test_off_reports_unknown_after_failed_restoration_reload(server, tmp_path):
+    run, conf, _, _ = server
+    (tmp_path / "socket-active").touch()
+    target = tmp_path / "socket-target"
+    target.write_text("sshd-old.service\n")
+    (tmp_path / "active-sshd-old.service").touch()
+    assert run("apply", TOKEN).returncode == 0
+    assert run("confirm", TOKEN).returncode == 0
+    hardened = conf.read_bytes()
+    old_loaded = tmp_path / "loaded-sshd-old.service"
+    assert old_loaded.read_bytes() == hardened
+
+    target.write_text("sshd-new.service\n")
+    new_active = tmp_path / "active-sshd-new.service"
+    new_active.touch()
+    (tmp_path / "reload-without-conf-fails-sshd-new.service").touch()
+    (tmp_path / "reload-with-conf-fails-sshd-old.service").touch()
+
+    assert run("off").returncode != 0
+    assert conf.read_bytes() == hardened
+    assert not old_loaded.exists()
+    target.write_text("sshd-old.service\n")
+    new_active.unlink()
+    status = run("status")
+    assert status.returncode == 0, status.stderr
+    assert {"@@hardened=unknown", "@@managed=yes"} <= set(status.stdout.splitlines())
+    assert "@@hardened=yes" not in status.stdout
+
+    assert run("off").returncode == 0
+    assert "@@hardened=no" in run("status").stdout
+    _assert_no_hardening_files(conf, tmp_path)
+
+
+def test_off_reloads_the_previous_standalone_service_after_socket_activation(server, tmp_path):
+    run, conf, _, _ = server
+    (tmp_path / "standalone-sshd-active").touch()
+    assert run("apply", TOKEN).returncode == 0
+    assert run("confirm", TOKEN).returncode == 0
+    old_loaded = tmp_path / "loaded-sshd.service"
+    assert old_loaded.read_bytes() == conf.read_bytes()
+
+    (tmp_path / "socket-active").touch()
+    (tmp_path / "active-ssh.service").touch()
+    new_loaded = tmp_path / "loaded-ssh.service"
+    shutil.copyfile(conf, new_loaded)
+
+    result = run("off")
+
+    assert result.returncode == 0, result.stderr
+    assert "@@hardened=no" in result.stdout
+    assert not old_loaded.exists() and not new_loaded.exists()
+    _assert_no_hardening_files(conf, tmp_path)
+
+
+@pytest.mark.parametrize("aliases", [False, True])
+def test_off_reloads_the_current_standalone_service(server, tmp_path, aliases):
+    run, conf, _, log = server
+    assert run("apply", TOKEN).returncode == 0
+    assert run("confirm", TOKEN).returncode == 0
+    target = tmp_path / "etc/ssh/nodvard-haertung.reload-target"
+    assert target.read_text().strip() == "sshd.service"
+    (tmp_path / "loaded-sshd.service").unlink()
+    (tmp_path / "standalone-ssh-active").touch()
+    if aliases:
+        (tmp_path / "service-alias").touch()
+        (tmp_path / "standalone-sshd-active").touch()
+    loaded = tmp_path / "loaded-ssh.service"
+    shutil.copyfile(conf, loaded)
+    before = len(log.read_text().splitlines())
+
+    result = run("off")
+
+    assert result.returncode == 0, result.stderr
+    assert "@@hardened=no" in result.stdout
+    assert not loaded.exists()
+    assert [line for line in log.read_text().splitlines()[before:] if line.startswith("reload ")] == [
+        "reload reload ssh.service",
+    ]
+    _assert_no_hardening_files(conf, tmp_path)
+
+
+def test_off_reloads_legacy_standalone_service_and_socket_target(server, tmp_path):
+    run, conf, _, _ = server
+    (tmp_path / "standalone-sshd-active").touch()
+    assert run("apply", TOKEN).returncode == 0
+    assert run("confirm", TOKEN).returncode == 0
+    (tmp_path / "etc/ssh/nodvard-haertung.reload-target").unlink()
+    (tmp_path / "socket-active").touch()
+    (tmp_path / "active-ssh.service").touch()
+    old_loaded = tmp_path / "loaded-sshd.service"
+    new_loaded = tmp_path / "loaded-ssh.service"
+    shutil.copyfile(conf, new_loaded)
+
+    result = run("off")
+
+    assert result.returncode == 0, result.stderr
+    assert "@@hardened=no" in result.stdout
+    assert not old_loaded.exists() and not new_loaded.exists()
+    _assert_no_hardening_files(conf, tmp_path)
+
+
+def _custom_ssh_service(tmp_path, target, custom):
+    if target == "socket":
+        (tmp_path / "socket-active").touch()
+        (tmp_path / "active-ssh.service").touch()
+    else:
+        (tmp_path / "standalone-ssh-active").touch()
+    if target == "legacy":
+        (tmp_path / "etc/ssh/nodvard-haertung.reload-target").unlink()
+    (tmp_path / "pid-ssh.service").write_text("121\n")
+    cmdline = tmp_path / "proc/121/cmdline"
+    cmdline.parent.mkdir()
+    for path in ("root", "ns/mnt"):
+        current = tmp_path / "proc/self" / path
+        current.parent.mkdir(parents=True, exist_ok=True)
+        current.touch()
+        daemon = cmdline.parent / path
+        daemon.parent.mkdir(parents=True, exist_ok=True)
+        daemon.hardlink_to(current)
+    if target == "socket":
+        cmdline.write_bytes(f"/usr/sbin/sshd\0-D\0-f{custom.as_posix()}\0".encode())
+    else:
+        cmdline.write_bytes(f"sshd: /usr/sbin/sshd -D -f {custom.as_posix()} [listener] 0 of 10-100 startups\0".encode())
+
+
+@pytest.mark.parametrize("target", ["standalone", "socket", "legacy"])
+@pytest.mark.parametrize("include", ["none", "direct", "nested", "independent", "unmatched", "symlink"])
+def test_off_reloads_only_services_using_the_managed_configuration(server, tmp_path, target, include):
+    run, conf, _, log = server
+    (tmp_path / "standalone-sshd-active").touch()
+    assert run("apply", TOKEN).returncode == 0
+    assert run("confirm", TOKEN).returncode == 0
+    custom = tmp_path / "etc/ssh/independent.conf"
+    extra = custom.parent / "extra"
+    extra.mkdir()
+    separate = extra / "separate.conf"
+    separate.write_text("Port 2222\n")
+    config = {
+        "none": "Port 2222\n",
+        "direct": f"Include={conf.as_posix()}\n",
+        "nested": f'Include "{extra.as_posix()}/*.conf"\n',
+        "independent": f'# Include {conf.as_posix()}\niNcLuDe=extra/*.conf "{separate.as_posix()}"\n',
+        "unmatched": "Include extra/no-match*.conf\n",
+        "symlink": f"Include {separate.as_posix()}\n",
+    }[include]
+    if include == "nested":
+        separate.write_text("Match all\n    Include sshd_config.d/*.conf\n")
+    if include == "symlink":
+        separate.unlink()
+        separate.symlink_to(conf)
+    custom.write_text(config)
+    _custom_ssh_service(tmp_path, target, custom)
+    (tmp_path / "reload-fails-ssh.service").touch()
+    before = len(log.read_text().splitlines())
+
+    result = run("off")
+
+    calls = log.read_text().splitlines()[before:]
+    needs_reload = include in ("direct", "nested", "symlink")
+    assert ("reload reload ssh.service" in calls) is needs_reload
+    assert "reload reload sshd.service" in calls
+    if needs_reload:
+        assert result.returncode != 0
+        assert conf.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert "@@hardened=no" in result.stdout
+        _assert_no_hardening_files(conf, tmp_path)
+
+
+@pytest.mark.parametrize("change", ["root-file", "included-file", "glob-entry", "unknown-start"])
+def test_off_requires_reload_when_loaded_configuration_cannot_be_proven(server, tmp_path, change):
+    run, conf, _, _ = server
+    (tmp_path / "standalone-sshd-active").touch()
+    assert run("apply", TOKEN).returncode == 0
+    assert run("confirm", TOKEN).returncode == 0
+    custom = conf.parent.parent / "custom.conf"
+    extra = custom.parent / "extra"
+    extra.mkdir()
+    leaf = extra / "leaf.conf"
+    custom.write_text("Include extra/*.conf\n" if change != "root-file" else f"Include {conf}\n")
+    leaf.write_text(f"Include {conf}\n")
+    _custom_ssh_service(tmp_path, "standalone", custom)
+    loaded = tmp_path / "loaded-ssh.service"
+    shutil.copyfile(conf, loaded)
+    if change == "root-file":
+        custom.write_text("Port 2222\n")
+        newer = custom
+    elif change == "included-file":
+        leaf.write_text("Port 2222\n")
+        newer = leaf
+    else:
+        leaf.unlink()
+        newer = extra
+    if change == "unknown-start":
+        (tmp_path / "start-time-unavailable").touch()
+    else:
+        (tmp_path / "newer-configuration").write_text(f"{newer.as_posix()}\n")
+    fail = tmp_path / "reload-fails-ssh.service"
+    fail.touch()
+
+    result = run("off")
+
+    assert result.returncode != 0
+    assert "@@hardened=no" not in result.stdout
+    assert loaded.read_bytes() == conf.read_bytes()
+    assert (custom.parent / "nodvard-haertung.reload-target").is_file()
+    fail.unlink()
+    assert run("off").returncode == 0
+    assert not loaded.exists()
+    _assert_no_hardening_files(conf, tmp_path)
+
+
+def test_rollback_reloads_a_service_started_during_confirmation(server, tmp_path):
+    run, conf, _, _ = server
+    (tmp_path / "standalone-sshd-active").touch()
+    assert run("apply", TOKEN).returncode == 0
+    custom = conf.parent.parent / "custom.conf"
+    custom.write_text(f"Include {conf}\n")
+    _custom_ssh_service(tmp_path, "standalone", custom)
+    loaded = tmp_path / "loaded-ssh.service"
+    shutil.copyfile(conf, loaded)
+    custom.write_text("Port 2222\n")
+    (tmp_path / "newer-configuration").write_text(f"{custom.as_posix()}\n")
+    fail = tmp_path / "reload-fails-ssh.service"
+    fail.touch()
+
+    result = run("rollback", TOKEN)
+
+    assert result.returncode != 0
+    assert "@@rollback=yes" not in result.stdout
+    assert not conf.exists() and loaded.exists()
+    assert "@@reload=pending" in run("status").stdout
+    fail.unlink()
+    assert run("rollback", TOKEN).returncode == 0
+    assert not loaded.exists()
+    _assert_no_hardening_files(conf, tmp_path)
+
+
+def test_apply_without_systemd_cannot_confirm_a_custom_configuration(server, tmp_path):
+    run, conf, _, log = server
+    (tmp_path / "sd").rmdir()
+    custom = conf.parent.parent / "custom.conf"
+    (tmp_path / "proc/120/cmdline").write_bytes(f"/usr/sbin/sshd\0-D\0-f\0{custom}\0".encode())
+
+    result = run("apply", TOKEN)
+
+    assert result.returncode != 0
+    assert "cannot verify SSH service" in result.stderr
+    assert "@@pending=yes" not in result.stdout
+    _assert_no_hardening_files(conf, tmp_path)
+    assert not any(line.startswith("service ") for line in log.read_text().splitlines())
+
+
+def test_existing_hardening_without_systemd_can_still_be_removed(server, tmp_path):
+    run, conf, _, log = server
+    assert run("apply", TOKEN).returncode == 0
+    assert run("confirm", TOKEN).returncode == 0
+    (tmp_path / "sd").rmdir()
+
+    assert "@@hardened=unknown" in run("status").stdout
+    result = run("off")
+
+    assert result.returncode == 0, result.stderr
+    assert "@@hardened=no" in result.stdout
+    assert "service sshd reload" in log.read_text().splitlines()
+    assert not (tmp_path / "loaded-sshd.service").exists()
+    _assert_no_hardening_files(conf, tmp_path)
+
+
+def test_apply_without_socket_or_active_service_leaves_configuration_unchanged(server, tmp_path):
+    run, conf, _, log = server
+    (tmp_path / "no-standalone").touch()
+
+    result = run("apply", TOKEN)
+
+    assert result.returncode != 0
+    assert "cannot verify SSH service" in result.stderr
+    _assert_no_hardening_files(conf, tmp_path)
+    assert not any(line.startswith("reload ") for line in log.read_text().splitlines())
+
+
+def test_expire_reloads_saved_service_if_socket_query_fails(server, tmp_path):
+    run, conf, _, _ = server
+    (tmp_path / "socket-active").touch()
+    (tmp_path / "socket-target").write_text("sshd-custom.service\n")
+    (tmp_path / "active-sshd-custom.service").touch()
+    assert run("apply", TOKEN).returncode == 0
+    loaded = tmp_path / "loaded-sshd-custom.service"
+    assert loaded.read_bytes() == conf.read_bytes()
+    fail = tmp_path / "triggers-query-fails"
+    fail.touch()
+
+    result = run("expire", TOKEN)
+
+    assert result.returncode != 0
+    assert "@@rollback=yes" not in result.stdout
+    assert not conf.exists() and not loaded.exists()
+    assert {"@@managed=yes", "@@reload=pending", "@@unconfirmed=yes"} <= set(run("status").stdout.splitlines())
+    fail.unlink()
+    assert run("off").returncode == 0
+    _assert_no_hardening_files(conf, tmp_path)
+
+
+@pytest.mark.parametrize("socket", [False, True])
+def test_status_is_unknown_after_service_query_failure(server, tmp_path, socket):
+    run, conf, _, _ = server
+    if socket:
+        (tmp_path / "socket-active").touch()
+    assert run("apply", TOKEN).returncode == 0
+    assert run("confirm", TOKEN).returncode == 0
+    (tmp_path / "execstart-query-fails").touch()
+
+    result = run("status")
+
+    assert result.returncode == 0, result.stderr
+    assert {"@@hardened=unknown", "@@managed=yes"} <= set(result.stdout.splitlines())
+    assert "@@hardened=no" not in result.stdout
+    assert conf.exists()
+    assert run("off").returncode == 0
+    _assert_no_hardening_files(conf, tmp_path)
+
+
+@pytest.mark.parametrize("operation", ["confirm", "status", "legacy-status"])
+def test_standalone_configuration_change_cannot_be_confirmed(server, tmp_path, operation):
+    run, conf, _, _ = server
+    assert run("apply", TOKEN).returncode == 0
+    if operation != "confirm":
+        assert run("confirm", TOKEN).returncode == 0
+    if operation == "legacy-status":
+        (tmp_path / "etc/ssh/nodvard-haertung.reload-target").unlink()
+    (tmp_path / "proc/120/cmdline").write_bytes(
+        b"sshd: /usr/sbin/sshd -D -f /etc/ssh/custom.conf [listener] 0 of 10-100 startups\0"
+    )
+
+    if operation == "confirm":
+        assert run("confirm", TOKEN).returncode != 0
+    else:
+        status = run("status")
+        assert {"@@hardened=unknown", "@@managed=yes"} <= set(status.stdout.splitlines())
+    assert conf.exists()
+
+
+def test_failed_validation_keeps_confirmed_hardening_available_for_retry(server, tmp_path):
+    run, conf, _, log = server
+    assert run("apply", TOKEN).returncode == 0
+    assert run("confirm", TOKEN).returncode == 0
+    hardened = conf.read_bytes()
+    reloads = sum(line.startswith("reload ") for line in log.read_text().splitlines())
+    invalid = tmp_path / "invalid-without-conf"
+    invalid.touch()
+    result = run("off")
+    assert result.returncode != 0
+    assert {"@@restored=hardening", "@@reload=skipped"} <= set(result.stdout.splitlines())
+    assert "@@restored=yes" not in result.stdout
+    assert "@@hardened=no" not in result.stdout
+    assert sum(line.startswith("reload ") for line in log.read_text().splitlines()) == reloads
+    status = run("status")
+    assert "@@managed=yes" in status.stdout and "@@hardened=yes" in status.stdout
+    assert conf.read_bytes() == hardened
+    invalid.unlink()
+    assert run("off").returncode == 0
+    assert "@@managed=yes" not in run("status").stdout
+
+
+@pytest.mark.parametrize("op", ["off", "rollback", "expire"])
+def test_failed_validation_leaves_unconfirmed_hardening_removed(server, tmp_path, op):
+    run, conf, _, log = server
+    original = tmp_path / "etc/ssh/sshd_config"
+    original.parent.mkdir(parents=True)
+    original.write_bytes(b"# original\nPasswordAuthentication yes\n")
+    assert run("apply", TOKEN).returncode == 0
+    (tmp_path / "invalid-without-conf").touch()
+    before = [line for line in log.read_text().splitlines() if line != "watchdog"]
+    result = run(op, *([] if op == "off" else [TOKEN]))
+    assert result.returncode != 0
+    assert "@@restored=yes" in result.stdout and "@@reload=skipped" in result.stdout
+    assert "@@hardened=no" not in result.stdout and "@@rollback=yes" not in result.stdout
+    assert "original configuration restored" in result.stderr
+    assert not conf.exists()
+    assert original.read_bytes() == b"# original\nPasswordAuthentication yes\n"
+    after = [line for line in log.read_text().splitlines() if line != "watchdog"]
+    assert after == before + ["sshd -t"]
+    (tmp_path / "invalid-without-conf").unlink()
+    assert run(op, *([] if op == "off" else [TOKEN])).returncode == 0
+    assert not conf.exists()
+
+
+def test_failed_apply_does_not_restore_rejected_hardening(server, tmp_path):
+    run, conf, _, _ = server
+    (tmp_path / "ignored").touch()
+    (tmp_path / "fail-cleanup").touch()
+    result = run("apply", TOKEN)
+    assert result.returncode != 0
+    assert "@@restored=yes" in result.stdout and "@@reload=skipped" in result.stdout
+    assert not conf.exists()
 
 
 @pytest.mark.parametrize("op", ["off", "rollback", "expire"])
@@ -496,8 +1297,18 @@ def test_root_status_leaves_no_files(server, tmp_path, condition):
             assert ("@@hardened=yes" in result.stdout) is (condition == "hardened")
         assert list((tmp_path / "run").iterdir()) == []
         assert (conf.read_bytes() if conf.exists() else None) == original
-    if log.exists():
-        assert log.read_text().splitlines() == ["sshd -T -ddd"] * 2
+    calls = log.read_text().splitlines() if log.exists() else []
+    expected = [] if condition in ("unmanaged", "invalid-key") else [
+        "systemctl is-active --quiet ssh.socket",
+        "systemctl is-active --quiet ssh.service",
+        "systemctl is-active --quiet sshd.service",
+        "systemctl show -p Id --value sshd.service",
+        "systemctl show -p ExecStart --value sshd.service",
+        "systemctl show -p ActiveState --value sshd.service",
+        "systemctl show -p MainPID --value sshd.service",
+        "sshd -T -ddd",
+    ]
+    assert calls == expected * 2
 
 
 def test_root_status_checks_a_real_key_without_a_file(server, tmp_path):
@@ -593,7 +1404,7 @@ def test_unconfirmed_change_is_rolled_back_at_boot(server, tmp_path):
     assert run("apply", TOKEN).returncode == 0
     unit = tmp_path / "etc/systemd/system/nodvard-ssh-revert.service"
     wants = tmp_path / "etc/systemd/system/multi-user.target.wants/nodvard-ssh-revert.service"
-    assert "ssh-hardening boot-revert root" in unit.read_text() and "Before=ssh.service sshd.service" in unit.read_text()
+    assert "ssh-hardening boot-revert root" in unit.read_text()
     assert wants.is_symlink()
     _reboot(tmp_path)
     assert conf.exists()
@@ -603,6 +1414,61 @@ def test_unconfirmed_change_is_rolled_back_at_boot(server, tmp_path):
     assert not conf.exists() and not unit.exists() and not wants.is_symlink()
     assert not (tmp_path / "etc/ssh/nodvard-haertung.pending").exists()
     assert "@@unconfirmed=yes" not in run("status").stdout
+
+
+def test_boot_unit_precedes_socket_and_custom_service(server, tmp_path):
+    run, _, _, _ = server
+    (tmp_path / "socket-active").touch()
+    (tmp_path / "socket-target").write_text("sshd-custom.service\n")
+
+    assert run("apply", TOKEN).returncode == 0
+
+    unit = (tmp_path / "etc/systemd/system/nodvard-ssh-revert.service").read_text().splitlines()
+    before = next(line for line in unit if line.startswith("Before=")).removeprefix("Before=").split()
+    assert {"ssh.socket", "sshd-custom.service"} <= set(before)
+    assert "DefaultDependencies=no" in unit
+
+
+def test_boot_revert_keeps_state_if_the_running_service_cannot_reload(server, tmp_path):
+    run, conf, _, _ = server
+    (tmp_path / "socket-active").touch()
+    (tmp_path / "socket-target").write_text("sshd-custom.service\n")
+    assert run("apply", TOKEN).returncode == 0
+    _reboot(tmp_path)
+    (tmp_path / "active-sshd-custom.service").touch()
+    loaded = tmp_path / "loaded-sshd-custom.service"
+    shutil.copyfile(conf, loaded)
+    fail = tmp_path / "reload-fails-sshd-custom.service"
+    fail.touch()
+
+    result = run("boot-revert", user="root")
+
+    assert result.returncode != 0
+    assert not conf.exists() and loaded.exists()
+    status = run("status").stdout.splitlines()
+    assert {"@@managed=yes", "@@reload=pending", "@@unconfirmed=yes"} <= set(status)
+    fail.unlink()
+    assert run("off").returncode == 0
+    assert not loaded.exists()
+    _assert_no_hardening_files(conf, tmp_path)
+
+
+def test_boot_revert_can_reload_a_running_ordered_service(server, tmp_path):
+    run, conf, _, _ = server
+    (tmp_path / "socket-active").touch()
+    (tmp_path / "socket-target").write_text("sshd-custom.service\n")
+    assert run("apply", TOKEN).returncode == 0
+    _reboot(tmp_path)
+    (tmp_path / "active-sshd-custom.service").touch()
+    (tmp_path / "reload-waits-for-boot-unit").touch()
+    loaded = tmp_path / "loaded-sshd-custom.service"
+    shutil.copyfile(conf, loaded)
+
+    result = run("boot-revert", user="root")
+
+    assert result.returncode == 0, result.stderr
+    assert not loaded.exists()
+    _assert_no_hardening_files(conf, tmp_path)
 
 
 def test_boot_revert_leaves_a_change_inside_the_confirmation_window(server):

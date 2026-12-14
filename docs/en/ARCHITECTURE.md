@@ -28,7 +28,7 @@
 └──────────────────────────────────────────────────────────────┘
 ```
 
-**The one rule from which everything else follows:** dependencies only point upward.
+**Dependencies:** Dependencies only point upward in the layer model.
 An extension imports `nodvard_sdk`. The core **never** imports an extension and
 doesn't know any extension name. The core only knows *capabilities* (protocols), never
 *providers*.
@@ -42,9 +42,7 @@ and fails if the code in `backend/src/nodvard_deck/` contains a word from a bloc
 Comments and docstrings are exempt: what's forbidden is the *dependency*, not the
 mention. A protocol may, and should, name examples in its documentation.
 
-The check runs automatically because a rule alone isn't enough: without it, the
-boundary erodes within a few weeks, because "just this one special case" always
-sounds plausible.
+The automatic check reports violations of this separation.
 
 **The same principle in the UI:** An extension's code under `extensions/<id>/frontend/src` only imports
 itself and the shared UI kit (`extensions/_shared/frontend/src`), never core source code and never another
@@ -59,16 +57,15 @@ extensions share, such as the server picker and the schedule picker, lives in th
 **One process.** Extensions are Python packages loaded into the core process:
 no sidecars, no subprocesses, no gRPC.
 
-Rationale: the target hardware is a Raspberry Pi or a small x86 machine; one process per extension
-would be the most expensive part of the system with eight extensions. Also: there is exactly one
-administrator, who writes all extensions themselves or installs them deliberately.
+Rationale: the target hardware is a Raspberry Pi or a small x86 machine.
+One process per extension would mean eight additional processes for eight extensions.
+There is exactly one administrator, who writes or installs the extensions.
 
-**What has to be said openly:** an extension runs with the
+**Privileges:** An extension runs with the
 full privileges of the core. The permission model (manifest permissions, see the
 [Extension interface](EXTENSION-API.md)) is a *structure and traceability measure*, not a
-sandbox. It prevents mistakes and makes accesses visible in the audit log, but it doesn't stop
-malicious code. This is the same trust position as with WordPress plugins,
-Home Assistant custom components, or Proxmox hooks. It must be named, not hidden.
+sandbox. It structures access and makes it visible in the audit log. It does not stop
+malicious code.
 
 To keep a later switch possible, the `ExtensionContext` is deliberately
 designed so that every call is serializable (data in, data out, no

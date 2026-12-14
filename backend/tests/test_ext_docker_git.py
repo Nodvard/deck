@@ -944,6 +944,26 @@ async def test_the_worker_process_fetches_and_answers(tmp_path, no_proxy):
         assert all(path.stat().st_mode & 0o077 == 0 for path in (tmp_path / "store").rglob("*"))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [10, 160])
+async def test_the_worker_limits_the_total_warning_text(tmp_path, no_proxy, count):
+    gs = _gs()
+    paths = [f"/etc/shared/{'x' * 210}{i:03d}.env" for i in range(count)]
+    compose = COMPOSE + ("    env_file:\n" + "".join(f"      - {path}\n" for path in paths)).encode()
+    origin = tmp_path / "origin"
+    _commit(origin, {"shop": {"compose.yaml": compose}})
+    with _serve(_git_app(origin)) as base:
+        fetched = gs.parse_answer(await gs.run_worker(_request(tmp_path, base), gs.LIMITS), gs.LIMITS)
+    if count == 160:
+        assert fetched.warnings == []
+        assert len(fetched.problems) == 1 and "Sicherheitshinweise" in fetched.problems[0]
+    else:
+        assert fetched.problems == []
+        assert fetched.warnings == [
+            f"„web“ liest Variablen aus Dateien mit absoluten oder möglicherweise externen Pfaden (env_file: {', '.join(paths)})."
+        ]
+
+
 @POSIX_LIMITS
 @pytest.mark.asyncio
 async def test_a_pack_bomb_hits_the_memory_limit_of_the_worker(tmp_path, no_proxy):
@@ -986,6 +1006,15 @@ GOOD = {"ok": True, "commit": "a" * 40, "ref_kind": "branch", "author": "A", "wh
 def test_a_good_answer_of_the_worker_is_read():
     fetched = _gs().parse_answer(GOOD, _gs().LIMITS)
     assert (fetched.commit, fetched.files) == ("a" * 40, {"conf/a.ini": (0o755, b"x")})
+
+
+@pytest.mark.parametrize("warnings", [
+    ["Hinweis " + "w" * 600 + " /opt/anderer-dienst/secret.env"],
+    [f"Warnung {i}" for i in range(61)],
+])
+def test_the_parser_keeps_complete_warnings(warnings):
+    fetched = _gs().parse_answer({**GOOD, "warnings": warnings}, _gs().LIMITS)
+    assert fetched.warnings == warnings
 
 
 @pytest.mark.parametrize(("change", "limits"), [
@@ -1313,10 +1342,10 @@ configs:
         "Die Datei bindet eine weitere Compose-Datei von außerhalb des Ordners ein (include: ../common/compose.yaml).",
         "Die Datei bindet eine weitere Compose-Datei von außerhalb des Ordners ein (include: /srv/other.yaml).",
         "Die Datei bindet eine weitere Compose-Datei von außerhalb des Ordners ein (include: oci://registry.example.org/compose:1 (aus dem Netz)).",
-        "Die Datei bindet eine weitere Compose-Datei von außerhalb des Ordners ein (include: git@git.example.org:team/common.git (aus dem Netz)).",
+        "Die Datei bindet eine weitere Compose-Datei von außerhalb des Ordners ein (include: git.example.org:team/common.git (aus dem Netz)).",
         "„local“ wird auf dem Server gebaut (build): Dabei läuft Code aus dem Repository auf dem Server.",
         "„web“ erbt Einstellungen aus einer Datei außerhalb des Ordners (extends: ../base.yaml).",
-        "„web“ liest Variablen aus Dateien außerhalb des Ordners (env_file: ../shared.env, /etc/app.env).",
+        "„web“ liest Variablen aus Dateien mit absoluten oder möglicherweise externen Pfaden (env_file: ../shared.env, /etc/app.env).",
         "„web“ bindet Ordner oder Dateien vom Server ein, die nicht aus dem Repository kommen: /srv/media, $HOME/x (enthält Variablen), ~/y, ../../secret.",
         "„worker“ wird auf dem Server gebaut (build): Dabei läuft Code aus dem Repository auf dem Server. Gebaut wird von außerhalb des Ordners (../src).",
         "Das Geheimnis „key“ kommt aus einer Datei außerhalb des Ordners (../key.txt).",
@@ -1326,6 +1355,70 @@ configs:
 def test_compose_tags_are_read_as_data():
     text = b"services:\n  web:\n    image: nginx\n    ports: !reset []\n    volumes: !override\n      - /srv:/srv\n"
     assert _gf().compose_warnings(text) == (["„web“ bindet Ordner oder Dateien vom Server ein, die nicht aus dem Repository kommen: /srv."], None)
+
+
+@pytest.mark.parametrize("context", [
+    "${BUILD_CONTEXT:-https" + "://user:" + "example@git.example.org/team/shop.git?ref=main#subdir}",
+    "${BUILD_CONTEXT-https" + "://user:" + "example@git.example.org/team/shop.git?ref=main#subdir}",
+    "${BUILD_CONTEXT:-https" + "://user:" + "example@git.example.org}/team/shop.git?ref=main#subdir",
+])
+def test_build_warning_shows_the_sanitized_variable_default(context):
+    text = f'services:\n  web:\n    build:\n      context: "{context}"\n'.encode()
+
+    assert _gf().compose_warnings(text) == ([
+        "„web“ wird auf dem Server gebaut (build): Dabei läuft Code aus dem Repository auf dem Server. "
+        "Gebaut wird von außerhalb des Ordners (https://git.example.org/team/shop.git (enthält Variablen)).",
+    ], None)
+
+
+@pytest.mark.parametrize(("context", "shown"), [
+    ("./build/${FLAVOR:-dev}", "./build/${FLAVOR:-dev}"),
+    ("../build/${FLAVOR-dev}", "../build/${FLAVOR-dev}"),
+    ("/srv/build/${FLAVOR}", "/srv/build/${FLAVOR}"),
+    ("~/build/${FLAVOR}", "~/build/${FLAVOR}"),
+    ("build/${FLAVOR:-dev}", "build/${FLAVOR:-dev}"),
+    ("${BUILD_ROOT}/build", "Netzwerkadresse"),
+    ("./build/${FLAVOR:-https" + "://example-user:" + "example-password@build.example.org}", "Lokaler Pfad"),
+])
+def test_build_warning_distinguishes_local_paths_with_variables(context, shown):
+    text = f'services:\n  web:\n    build:\n      context: "{context}"\n'.encode()
+
+    assert _gf().compose_warnings(text) == ([
+        "„web“ wird auf dem Server gebaut (build): Dabei läuft Code aus dem Repository auf dem Server. "
+        f"Gebaut wird von außerhalb des Ordners ({shown} (enthält Variablen)).",
+    ], None)
+
+
+def test_warning_names_and_paths_are_not_shortened():
+    name = "service" + "n" * 150
+    path = "/opt/" + "folder/" * 30 + "secret.env"
+    text = (f"services:\n  {name}:\n    image: nginx\n    env_file: {path}\n"
+            f"secrets:\n  {name}: {{file: {path}}}\n").encode()
+    assert _gf().compose_warnings(text) == ([
+        f"„{name}“ liest Variablen aus Dateien mit absoluten oder möglicherweise externen Pfaden (env_file: {path}).",
+        f"Das Geheimnis „{name}“ kommt aus einer Datei außerhalb des Ordners ({path}).",
+    ], None)
+
+
+def test_warning_paths_keep_significant_whitespace_through_the_worker_answer():
+    paths = ["/etc/shop one.env", "/etc/shop  one.env", "/etc/shop\tone.env", "/etc/shop one.env ", r"/etc/shop\tone.env"]
+    text = COMPOSE + ("    env_file: " + json.dumps(paths) + "\n").encode()
+    warnings, problem = _gf().compose_warnings(text)
+    assert problem is None
+    fetched = _gs().parse_answer({**GOOD, "warnings": warnings}, _gs().LIMITS)
+    expected = (
+        "„web“ liest Variablen aus Dateien mit absoluten oder möglicherweise externen Pfaden "
+        r"(env_file: /etc/shop one.env, /etc/shop\u0020\u0020one.env, /etc/shop\tone.env, "
+        r"/etc/shop one.env\u0020, /etc/shop\\tone.env)."
+    )
+    assert fetched.warnings == [expected]
+
+
+def test_compose_warnings_are_not_limited_by_count():
+    text = COMPOSE + ("secrets:\n" + "".join(f"  key{i:02d}: {{file: /s}}\n" for i in range(61))).encode()
+    assert _gf().compose_warnings(text) == ([
+        f"Das Geheimnis „key{i:02d}“ kommt aus einer Datei außerhalb des Ordners (/s)." for i in range(61)
+    ], None)
 
 
 def test_names_and_paths_in_warnings_are_shown_without_control_characters():

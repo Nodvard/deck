@@ -96,7 +96,7 @@ def parse_transfer(body: Any) -> Transfer | None:
     return Transfer(
         download_speed=_whole(body.get("dl_info_speed")) or 0,
         upload_speed=_whole(body.get("up_info_speed")) or 0,
-        connection=status if status in _CONNECTIONS else "unknown",
+        connection=status if isinstance(status, str) and status in _CONNECTIONS else "unknown",
         download_limit=down_limit,
         upload_limit=up_limit,
         limited=down_limit is not None or up_limit is not None,

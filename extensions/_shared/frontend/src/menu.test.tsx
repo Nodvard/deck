@@ -77,4 +77,27 @@ describe("MoreMenu", () => {
     // Der sichtbare Text „Mehr“ steht vorne im Namen: so klappt auch die Sprachsteuerung („Klick auf Mehr“).
     expect(screen.getByTestId("m2").querySelector("summary")).toHaveAttribute("aria-label", "Mehr: Weitere Aktionen für docker");
   });
+
+  it("rendert Links als Anker und schließt beim Klick", async () => {
+    render(
+      <MoreMenu
+        testId="links"
+        items={[
+          { id: "console", label: "Konsole", href: "/terminal?host=h1" },
+          { id: "open", label: "Öffnen", href: "https://example.invalid", external: true },
+        ]}
+      />,
+    );
+    const menu = screen.getByTestId("links");
+    await open(menu);
+    const consoleLink = screen.getByRole("link", { name: "Konsole" });
+    expect(consoleLink).toHaveAttribute("href", "/terminal?host=h1");
+    expect(consoleLink).not.toHaveAttribute("target");
+    const openLink = screen.getByRole("link", { name: "Öffnen" });
+    expect(openLink).toHaveAttribute("href", "https://example.invalid");
+    expect(openLink).toHaveAttribute("target", "_blank");
+    expect(openLink).toHaveAttribute("rel", "noreferrer");
+    fireEvent.click(consoleLink);
+    expect(menu).not.toHaveAttribute("open");
+  });
 });

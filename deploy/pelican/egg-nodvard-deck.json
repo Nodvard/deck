@@ -40,7 +40,7 @@
         },
         {
             "name": "Vertrauenswürdige Proxys",
-            "description": "Kommagetrennte IP-Adressen oder Netze der vorgeschalteten HTTPS-Proxys. Leer lassen, wenn kein Proxy verwendet wird.",
+            "description": "Kommagetrennte IP-Adressen oder Netze der HTTPS-Proxys. Einträge im Panel haben Vorrang. Bei leerem Feld gilt die gespeicherte Liste, sofern keine Proxy-Umgebungsvariable greift. Bei Deck 0.14.3 zählt auch LATTICE_TRUSTED_PROXIES.",
             "env_variable": "NODVARD_DECK_TRUSTED_PROXIES",
             "default_value": "",
             "user_viewable": true,

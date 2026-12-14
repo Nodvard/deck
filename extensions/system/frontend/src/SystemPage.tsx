@@ -85,6 +85,9 @@ export interface SystemInfo {
   /** Dienste, für die "Neu starten" überhaupt in Frage kommt (ohne gesperrte wie ssh, dbus, systemd-…). */
   restartable_units?: string[];
   updates: { package: string; security: boolean }[] | null;
+  updates_error?: string;
+  updates_source?: "ssh";
+  ssh_security_updates?: string[];
   reboot_required: boolean;
   temperature_c: number | null;
   temperature_tone?: string;
@@ -148,6 +151,7 @@ function InfoView({ info, canRestart, busyUnit, onRestart, onTempLimitChanged }:
   const memPct = memUsed != null && info.mem_total ? (100 * memUsed) / info.mem_total : null;
   const swapPct = info.swap_total ? (100 * (info.swap_used ?? 0)) / info.swap_total : null;
   const security = (info.updates ?? []).filter((u) => u.security).length;
+  const sshSecurity = info.ssh_security_updates ?? [];
   const load = info.load.map((l) => l.toFixed(2)).join(" / ");
   // Knöpfe nur, wo der Server den Neustart auch zulässt -- sonst käme die Rückfrage und danach eine Absage.
   const restartable = new Set(info.restartable_units ?? []);
@@ -233,10 +237,16 @@ function InfoView({ info, canRestart, busyUnit, onRestart, onTempLimitChanged }:
         </div>
         <div>
           <h3 className="mb-2 text-sm font-semibold opacity-70">Updates</h3>
-          {info.updates == null ? (
+          {info.updates_error ? (
+            <p className="text-sm text-amber-300">{info.updates_error}</p>
+          ) : info.updates == null ? (
             <p className="text-sm opacity-70">Paketverwaltung nicht unterstützt (nur apt).</p>
           ) : info.updates.length === 0 ? (
-            <p className="text-sm opacity-70">Auf dem neuesten Stand (laut letzter Paketlisten-Aktualisierung).</p>
+            <p className="text-sm opacity-70">
+              {sshSecurity.length > 0
+                ? "Proxmox meldet keine offenen Updates."
+                : "Auf dem neuesten Stand (laut letzter Paketlisten-Aktualisierung)."}
+            </p>
           ) : (
             <details data-testid="updates">
               <summary className="cursor-pointer text-sm">
@@ -246,6 +256,15 @@ function InfoView({ info, canRestart, busyUnit, onRestart, onTempLimitChanged }:
                 {info.updates.map((u) => (
                   <li key={u.package} className={`break-words ${u.security ? "text-amber-300" : ""}`}>{u.package}</li>
                 ))}
+              </ul>
+            </details>
+          )}
+          {info.updates_source === "ssh" && <p className="mt-1 text-xs opacity-70">Quelle: SSH</p>}
+          {sshSecurity.length > 0 && (
+            <details className="mt-2 text-sm text-amber-300">
+              <summary className="cursor-pointer">Sicherheits-Updates laut SSH</summary>
+              <ul className="mt-1 columns-2 break-words text-xs">
+                {sshSecurity.map((name) => <li key={name}>{name}</li>)}
               </ul>
             </details>
           )}

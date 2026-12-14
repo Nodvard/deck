@@ -173,6 +173,10 @@ function Outages({ outages, state }: { outages: Outage[]; state: string }) {
   );
 }
 
+function unknownCount(s: Summary): number {
+  return s.total - s.up - s.pending - s.maintenance - (s.paused ?? 0) - s.down;
+}
+
 function headline(connection: Connection): { label: string; tone: Tone } {
   if (connection.state === "not_configured") return { label: "nicht eingerichtet", tone: "neutral" };
   if (connection.state !== "ok" && !connection.summary) return PROBLEM[connection.state as keyof typeof PROBLEM] ?? PROBLEM.error;
@@ -180,13 +184,14 @@ function headline(connection: Connection): { label: string; tone: Tone } {
   if (s && s.down > 0) return { label: `${s.down} ausgefallen`, tone: "bad" };
   if (connection.state !== "ok") return PROBLEM[connection.state as keyof typeof PROBLEM] ?? PROBLEM.error;
   if (s && s.total === 0) return { label: "keine Monitore", tone: "neutral" };
-  if (s && s.up < s.total) return { label: `${s.up} von ${s.total} laufen`, tone: s.pending > 0 ? "warn" : "neutral" };
+  if (s && s.up < s.total) return { label: `${s.up} von ${s.total} laufen`, tone: s.pending > 0 || unknownCount(s) > 0 ? "warn" : "neutral" };
   return { label: "alles in Ordnung", tone: "good" };
 }
 
 function ConnectionCard({ connection, onRetry }: { connection: Connection; onRetry: () => void }) {
   const head = headline(connection);
   const s = connection.summary;
+  const unknown = s ? unknownCount(s) : 0;
   const problem = connection.state !== "ok" && connection.state !== "not_configured";
   const canManage = deck().hasPermission("extensions.manage");
   const openHref = safeHref(connection.url);
@@ -216,12 +221,13 @@ function ConnectionCard({ connection, onRetry }: { connection: Connection; onRet
           </div>
         )}
         {s && (
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-6">
             <Stat label="Laufen" value={s.up} tone={s.total > 0 && s.up === s.total ? "good" : undefined} />
             <Stat label="Ausgefallen" value={s.down} tone={s.down > 0 ? "bad" : undefined} />
             <Stat label="Ausstehend" value={s.pending} tone={s.pending > 0 ? "warn" : undefined} />
             <Stat label="In Wartung" value={s.maintenance} />
             <Stat label="Pausiert" value={s.paused ?? 0} />
+            <Stat label="Unbekannt" value={unknown} tone={unknown > 0 ? "warn" : undefined} />
           </div>
         )}
         {connection.monitors.length > 0 && <MonitorList monitors={connection.monitors} />}

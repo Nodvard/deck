@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import pytest
 from nodvard_sdk import HostRequirementSpec
+from test_host_setup_script import _command_script
 
 from nodvard_deck.ext.runtime import get_extension_runtime
 
@@ -378,7 +379,6 @@ async def _docker_host_with_key(client, token, name="docker", **gen) -> tuple[di
 @pytest.mark.asyncio
 async def test_setup_returns_one_liner_script_and_the_derived_public_key(client, caplog):
     import logging
-    import shlex
 
     caplog.set_level(logging.DEBUG)
     token = await _bootstrap_owner(client)
@@ -397,7 +397,9 @@ async def test_setup_returns_one_liner_script_and_the_derived_public_key(client,
     assert body["public_key"] == gen["public_key"] and body["fingerprint"] == gen["fingerprint"]
     assert (body["username"], body["groups"], body["sudo"]) == ("lattice", ["docker"], True)
     assert body["one_liner"].startswith('S=; [ "$(id -u)" = 0 ] || S=sudo; $S sh -c ')
-    inner = shlex.split(body["one_liner"].split("$S sh -c ", 1)[1])[0]
+    inner = _command_script(body["one_liner"])
+    assert inner == "; ".join(body["script"].split("\n"))
+    assert max(len(line.encode("utf-8")) for line in body["one_liner"].splitlines()) <= 1000
     assert f'K="{gen["public_key"]}"' in inner and "NOPASSWD: ALL" in inner and 'usermod -aG docker "$U"' in inner
     assert "'" not in body["script"] and "restrict,pty" in body["script"]
     assert any("praktisch alles" in n for n in body["notes"])
@@ -534,7 +536,7 @@ async def test_setup_ignores_the_comment_of_a_pasted_key(client):
     assert body["public_key"].endswith(" nodvard@bastel-pi") and len(body["public_key"].split(" ")) == 3
     for text in (body["one_liner"], body["script"]):
         assert "touch /tmp" not in text and "evil" not in text and "pwned" not in text
-    assert body["one_liner"].count("'") == 2
+    assert _command_script(body["one_liner"]) == "; ".join(body["script"].split("\n"))
 
 
 @pytest.mark.asyncio

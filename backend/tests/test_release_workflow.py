@@ -57,20 +57,16 @@ def test_builds_both_architectures_with_qemu_and_buildx():
     assert build["platforms"] == "linux/amd64,linux/arm64"
     assert build["file"] == "deploy/Dockerfile"
     assert build["context"] == "."
-    assert build["push"] is True
-    assert build["tags"] == "${{ steps.meta.outputs.tags }}"
+    assert build["outputs"] == "type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true"
     assert build["labels"] == "${{ steps.meta.outputs.labels }}"
 
 
-def test_tags_are_version_major_minor_and_latest():
-    meta = _step("docker/metadata-action")["with"]
-    tags = meta["tags"]
-    assert "type=semver,pattern={{version}}" in tags
-    assert "type=semver,pattern={{major}}.{{minor}}" in tags
-    assert "type=raw,value=latest" in tags
-    # `latest` nie automatisch, nur für die höchste fertige Version.
-    assert "latest=false" in meta["flavor"]
-    assert "type=raw,value=latest,enable=${{ steps.newest.outputs.newest == 'true' }}" in tags
+def test_deck_tags_prereleases_at_the_built_digest():
+    index, tag = _named("Versions-Tag setzen")
+    assert index > _named("Bauen und veroeffentlichen")[0]
+    assert tag["if"] == "${{ contains(github.ref_name, '-') }}"
+    assert tag["env"] == {"DIGEST": "${{ steps.build.outputs.digest }}"}
+    assert tag["run"] == 'docker buildx imagetools create --tag "$IMAGE_NAME:$VERSION" "$IMAGE_NAME@$DIGEST"'
 
 
 def test_oci_labels_source_license_version():
@@ -99,6 +95,9 @@ def test_login_uses_only_the_github_token_and_least_privilege():
         if name == "helper-release":
             # Legt das GitHub-Release an: Schreibrecht aufs Repository, keins auf die Registry.
             assert other["permissions"] == {"contents": "write"}
+            continue
+        if name == "release-tags":
+            assert other["permissions"] == {"contents": "read", "packages": "write"}
             continue
         assert other["permissions"] == {"contents": "read", "packages": "write", "id-token": "write", "attestations": "write"}, name
     for forbidden in ("ssh", "scp", "deploy_pi", "docker compose", "kubectl"):
@@ -262,17 +261,12 @@ def _run_guard(version: str):
     return subprocess.run([bash, "-eo", "pipefail", "-c", guard["run"]], cwd=ROOT, env=env, capture_output=True, text=True, check=False)
 
 
-def test_newest_version_is_decided_after_the_tag_guard_and_before_the_tags():
-    guard_index, _ = _named("Tag passt zu version.py")
-    newest_index, newest = _named("Höchste fertige Version")
-    meta_index = next(i for i, s in enumerate(_steps()) if str(s.get("uses", "")).startswith("docker/metadata-action@"))
-    assert guard_index < newest_index < meta_index
-    assert newest["id"] == "newest"
-    assert "${{" not in newest["run"], "VERSION nur über die Umgebung, nie in den Befehl eingesetzt"
-    assert "if" not in newest and "continue-on-error" not in newest, "ohne Ergebnis darf der Lauf nicht weitergehen"
-    assert _workflow()["jobs"]["image"]["outputs"] == {
-        "newest": "${{ steps.newest.outputs.newest }}", "digest": "${{ steps.build.outputs.digest }}",
-    }
+def _registry_job() -> dict:
+    return _workflow()["jobs"]["release-tags"]
+
+
+def _registry_named(name: str) -> dict:
+    return next(s for s in _registry_job()["steps"] if s.get("name") == name)
 
 
 def _run_newest(tmp_path: Path, version: str, tags: list[str], *, git_exit: int = 0):
@@ -284,20 +278,16 @@ def _run_newest(tmp_path: Path, version: str, tags: list[str], *, git_exit: int 
     bash = shutil.which("bash")
     if bash is None or shutil.which("python3") is None:
         pytest.skip("braucht bash und python3 (wie der Runner von GitHub)")
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    listing = tmp_path / "tags"
-    listing.write_text("".join(f"{'a' * 40}\trefs/tags/v{tag}\n" for tag in tags), encoding="utf-8")
-    (bin_dir / "git").write_text(f'#!/bin/sh\ncat "{listing}"\nexit {git_exit}\n', encoding="utf-8")
-    (bin_dir / "git").chmod(0o755)
     output = tmp_path / "output"
     output.write_text("", encoding="utf-8")
-    _, step = _named("Höchste fertige Version")
-    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", "VERSION": version,
-           "GITHUB_OUTPUT": str(output)}
+    step = _registry_named("Höchste fertige Version")
+    listing = "\n".join(f"{'a' * 40}\trefs/tags/v{tag}" for tag in tags)
+    env = {**os.environ, "VERSION": version, "GITHUB_OUTPUT": output.as_posix(),
+           "REMOTE_TAGS": listing, "GIT_EXIT": str(git_exit)}
+    git = 'git() { printf "%s\\n" "$REMOTE_TAGS"; return "$GIT_EXIT"; }\n'
     # Ohne `shell:` startet der Runner `bash -e {0}`, pipefail nur bei `shell: bash`.
     flags = ["-eo", "pipefail"] if step.get("shell") == "bash" else ["-e"]
-    done = subprocess.run([bash, *flags, "-c", step["run"]], cwd=ROOT, env=env, capture_output=True, text=True,
+    done = subprocess.run([bash, *flags, "-c", git + step["run"]], cwd=ROOT, env=env, capture_output=True, text=True,
                           check=False)
     return done, output.read_text(encoding="utf-8")
 
@@ -398,8 +388,8 @@ def _updater_named(name: str) -> tuple[int, dict]:
     return found[0]
 
 
-def test_jobs_are_the_dashboard_the_helper_dock_and_the_release():
-    assert list(_workflow()["jobs"]) == ["image", "updater-image", "dock-image", "helper-release"]
+def test_jobs_build_the_images_prepare_the_release_and_tag_images():
+    assert list(_workflow()["jobs"]) == ["image", "updater-image", "dock-image", "helper-release", "release-tags"]
 
 
 def test_helper_image_waits_for_the_dashboard_image():
@@ -417,8 +407,7 @@ def test_helper_image_is_built_from_deploy_updater_for_both_architectures():
     assert args["file"] == "deploy/updater/Dockerfile"
     assert args["context"] == "."
     assert args["platforms"] == "linux/amd64,linux/arm64"
-    assert args["push"] is True
-    assert args["tags"] == "${{ steps.meta.outputs.tags }}"
+    assert args["outputs"] == "type=image,name=${{ env.IMAGE_NAME }}-updater,push-by-digest=true,name-canonical=true,push=true"
     assert args["labels"] == "${{ steps.meta.outputs.labels }}"
     assert dict(line.split("=", 1) for line in args["build-args"].strip().splitlines()) == {"VERSION": "${{ env.VERSION }}"}
     # Kein gemeinsamer Build-Cache mit dem Dashboard-Image (und keiner, der in ein Image mit Docker-Zugriff wandert).
@@ -432,11 +421,9 @@ def test_helper_image_name_follows_the_dashboard_image_name():
     assert "deck-updater" not in RELEASE.read_text(encoding="utf-8")
 
 
-def test_helper_image_tags_and_labels():
+def test_helper_image_labels():
     _, meta = _updater_step("docker/metadata-action")
     args = meta["with"]
-    assert "latest=false" in args["flavor"]
-    assert [line.strip() for line in args["tags"].strip().splitlines()] == ["type=semver,pattern={{version}}"]
     labels = args["labels"]
     for label in ("org.opencontainers.image.title=", "org.opencontainers.image.source=", "org.opencontainers.image.version=${{ env.VERSION }}",
                   "org.opencontainers.image.licenses=PolyForm-Noncommercial-1.0.0"):
@@ -492,17 +479,16 @@ def test_helper_selftest_cannot_be_skipped_or_ignored():
     for step in _updater_steps():
         assert "continue-on-error" not in step, step
         if "if" in step:
-            assert step.get("name") == "Tag 1 setzen", step
+            assert step.get("name") == "Versions-Tag setzen", step
 
 
-def test_helper_tag_1_moves_only_after_the_selftest_and_only_for_the_newest_version():
-    """`:1` nimmt die Compose-Datei mit Helfer: erst nach dem Selbsttest und nur für die höchste fertige Version."""
+def test_helper_prerelease_tag_moves_only_after_the_selftest():
     test_index, _ = _updater_named("Selbsttest am Digest (amd64 und arm64)")
-    tag_index, step = _updater_named("Tag 1 setzen")
+    tag_index, step = _updater_named("Versions-Tag setzen")
     assert tag_index == test_index + 1 == len(_updater_steps()) - 1
-    assert step["if"] == "${{ needs.image.outputs.newest == 'true' }}"
+    assert step["if"] == "${{ contains(github.ref_name, '-') }}"
     assert step["env"] == {"IMAGE": "${{ env.IMAGE_NAME }}-updater", "DIGEST": "${{ steps.build.outputs.digest }}"}
-    assert step["run"].strip() == 'docker buildx imagetools create --tag "$IMAGE:1" "$IMAGE@$DIGEST"'
+    assert step["run"] == 'docker buildx imagetools create --tag "$IMAGE:$VERSION" "$IMAGE@$DIGEST"'
 
 
 # ---------------------------------------------------------------------------
@@ -600,6 +586,7 @@ def test_helper_version_is_the_dashboard_version():
 
 DIGEST = "sha256:" + "ab" * 32
 COMPOSE = "compose.standalone-mit-helfer.yml"
+DOCK_ASSET = "compose.nodvard-dock.yml"
 GH_STEP = "Entwurf anlegen oder Release ergänzen"
 
 
@@ -617,11 +604,12 @@ def test_helper_digest_is_an_output_of_the_helper_job():
     assert _workflow()["jobs"]["updater-image"]["outputs"] == {"digest": "${{ steps.build.outputs.digest }}"}
 
 
-def test_release_comes_after_tag_1_only_for_final_versions_with_least_privilege():
+def test_release_follows_the_image_checks_only_for_final_versions_with_least_privilege():
     job = _release_job()
-    assert set(job) == {"needs", "if", "runs-on", "permissions", "steps"}, sorted(job)
+    assert set(job) == {"needs", "if", "runs-on", "concurrency", "permissions", "steps"}, sorted(job)
     assert job["needs"] == ["image", "updater-image", "dock-image"]
     assert job["if"] == "${{ !contains(github.ref_name, '-') }}"
+    assert job["concurrency"] == {"group": "release-assets-${{ github.ref }}", "cancel-in-progress": False}
     assert job["permissions"] == {"contents": "write"}
     checkout = job["steps"][0]
     assert str(checkout["uses"]).split("@")[0] == "actions/checkout"
@@ -654,16 +642,15 @@ def test_only_the_gh_step_sees_the_token():
     assert all("GH_TOKEN" not in str(s) and "secrets" not in str(s) for s in others)
 
 
-def _gh_flags(job: dict) -> dict[str, list[str]]:
+def _gh_flags(job: dict) -> list[tuple[str, list[str]]]:
     import re
     import shlex
 
-    found: dict[str, list[str]] = {}
-    for step in job["steps"]:
-        for command, rest in re.findall(r"\bgh release (\w+) ([^\n;|&]*)", step.get("run", "")):
-            assert command not in found, command
-            found[command] = [token for token in shlex.split(rest) if token.startswith("-")]
-    return found
+    return [
+        (command, [token for token in shlex.split(rest) if token.startswith("-")])
+        for step in job["steps"]
+        for command, rest in re.findall(r"\bgh release (\w+) ([^\n;|&]*)", step.get("run", ""))
+    ]
 
 
 def test_the_release_job_never_publishes_and_never_sets_latest():
@@ -672,12 +659,13 @@ def test_the_release_job_never_publishes_and_never_sets_latest():
     job = _release_job()
     text = json.dumps(job, ensure_ascii=False)
     assert re.findall(r"draft\W{0,4}(?:false|0|f)\b|--latest|make_latest|\bgh api\b", text, re.IGNORECASE) == []
-    assert _gh_flags(job) == {
-        "view": ["--json", "--jq"],
-        "upload": ["--clobber"],
-        "edit": ["--notes-file"],
-        "create": ["--draft", "--verify-tag", "--title", "--notes-file"],
-    }
+    assert _gh_flags(job) == [
+        ("view", ["--json"]),
+        ("upload", ["--clobber"]),
+        ("edit", ["--notes-file"]),
+        ("upload", []),
+        ("create", ["--draft", "--verify-tag", "--title", "--notes-file"]),
+    ]
 
 
 # Ersatz für `gh` mit einem Release als Zustand, nach den Regeln von gh: `create` ohne `--draft` veröffentlicht, `edit`
@@ -690,7 +678,7 @@ from pathlib import Path
 state, args = Path(sys.argv[1]), sys.argv[2:]
 with (state / "calls.jsonl").open("a", encoding="utf-8") as log:
     log.write(json.dumps(args) + "\\n")
-switches, values = {"--draft", "--latest", "--prerelease", "--verify-tag", "--clobber"}, {"--title", "--notes-file", "--json", "--jq"}
+switches, values = {"--draft", "--latest", "--prerelease", "--verify-tag", "--clobber"}, {"--title", "--notes-file", "--json"}
 flags, positional = {}, []
 rest = iter(args[2:])
 for arg in rest:
@@ -724,9 +712,16 @@ elif command not in ("view", "upload", "edit"):
 elif release is None or release["tag"] != positional[0]:
     sys.exit("release not found")
 elif command == "view":
-    sys.stdout.write(release["body"] + "\\n")
+    fields = {"body": release["body"],
+              "assets": [{"name": name} for name in release["assets"]]}
+    print(json.dumps({key: fields[key] for key in flags["--json"].split(",")}))
+    if (state / "publish-on-view").exists():
+        release["draft"] = False
+        saved.write_text(json.dumps(release), encoding="utf-8")
     sys.exit(0)
 elif command == "edit":
+    if (state / "edit-error").exists():
+        sys.exit("HTTP 502: Bad Gateway")
     for flag, key in (("--draft", "draft"), ("--latest", "latest"), ("--prerelease", "prerelease"), ("--title", "title")):
         if flag in flags:
             release[key] = flags[flag]
@@ -740,7 +735,8 @@ saved.write_text(json.dumps(release), encoding="utf-8")
 '''
 
 
-def _fake_gh(tmp_path: Path, release: dict | None, view_error: str | None) -> tuple[Path, Path]:
+def _fake_gh(tmp_path: Path, release: dict | None, view_error: str | None, fail_edit: bool,
+             publish_on_view: bool) -> tuple[Path, Path]:
     import sys
 
     state = tmp_path / "github"
@@ -749,6 +745,10 @@ def _fake_gh(tmp_path: Path, release: dict | None, view_error: str | None) -> tu
         (state / "release.json").write_text(json.dumps(release), encoding="utf-8")
     if view_error is not None:
         (state / "view-error").write_text(view_error, encoding="utf-8")
+    if fail_edit:
+        (state / "edit-error").touch()
+    if publish_on_view:
+        (state / "publish-on-view").touch()
     (tmp_path / "fake_gh.py").write_text(FAKE_GH, encoding="utf-8")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -765,8 +765,11 @@ def _sbom_assets() -> dict[str, str]:
 
 
 def _run_release(tmp_path: Path, release: dict | None = None, digest: str = DIGEST, *, version: str | None = None,
-                 view_error: str | None = None, files_out: list | None = None, missing_asset: str | None = None):
-    """Beide Schritte in bash wie auf dem Runner; zurück kommen Ergebnis, `gh`-Aufrufe, Release danach und RUNNER_TEMP."""
+                 view_error: str | None = None, files_out: list | None = None, missing_asset: str | None = None,
+                 fail_edit: bool = False, dock_digest: str = "sha256:" + "34" * 32,
+                 deck_digest: str = "sha256:" + "12" * 32, remote_tags: tuple[str, ...] | None = None,
+                 publish_on_view: bool = False):
+    """Führt die Release-Schritte in Bash aus und gibt Aufrufe und Zustand zurück."""
     import os
     import shutil
     import subprocess
@@ -777,7 +780,7 @@ def _run_release(tmp_path: Path, release: dict | None = None, digest: str = DIGE
     if bash is None or shutil.which("python3") is None:
         pytest.skip("braucht bash und python3 (wie der Runner von GitHub)")
     version = version or __version__
-    bin_dir, state = _fake_gh(tmp_path, release and {"tag": f"v{version}", **release}, view_error)
+    bin_dir, state = _fake_gh(tmp_path, release and {"tag": f"v{version}", **release}, view_error, fail_edit, publish_on_view)
     runner_temp = tmp_path / "runner"
     runner_temp.mkdir()
     sbom = runner_temp / "sbom"
@@ -786,23 +789,49 @@ def _run_release(tmp_path: Path, release: dict | None = None, digest: str = DIGE
         if name != missing_asset:
             (sbom / name).write_text(content, encoding="utf-8")
     image = _workflow()["env"]["IMAGE_NAME"] + "-updater"
-    env = {**os.environ, "VERSION": version, "IMAGE": image, "DIGEST": digest, "RUNNER_TEMP": str(runner_temp),
-           "DECK_IMAGE": _workflow()["env"]["IMAGE_NAME"], "DECK_DIGEST": "sha256:" + "12" * 32,
-           "DOCK_IMAGE": _workflow()["env"]["DOCK_IMAGE_NAME"], "DOCK_DIGEST": "sha256:" + "34" * 32,
-           "REPOSITORY": "nodvard/deck"}
-    files = subprocess.run([bash, "-eo", "pipefail", "-c", _release_named("Dateien fürs Release")["run"]], cwd=ROOT, env=env,
-                           capture_output=True, text=True, check=False)
+    env = {**os.environ, "VERSION": version, "IMAGE": image, "DIGEST": digest, "RUNNER_TEMP": runner_temp.as_posix(),
+           "DECK_IMAGE": _workflow()["env"]["IMAGE_NAME"], "DECK_DIGEST": deck_digest,
+           "DOCK_IMAGE": _workflow()["env"]["DOCK_IMAGE_NAME"], "DOCK_DIGEST": dock_digest,
+           "REPOSITORY": "nodvard/deck", "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+    gh_env = {**env, "GH_TOKEN": "x", "GH_REPO": "nodvard/deck", "TAG": f"v{version}"}
+
+    def run(commands, step_env):
+        return subprocess.run([bash, "-eo", "pipefail", "-c", commands], cwd=ROOT, env=step_env,
+                              capture_output=True, text=True, timeout=30, check=False)
+
+    done = run(_release_named("Dateien fürs Release")["run"], env)
     if files_out is not None:
-        files_out.append(files)
-    done = files
-    if files.returncode == 0:
-        env.update(PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", GH_TOKEN="x", GH_REPO="nodvard/deck", TAG=f"v{version}")
-        done = subprocess.run([bash, "-eo", "pipefail", "-c", _release_named(GH_STEP)["run"]], cwd=ROOT, env=env,
-                              capture_output=True, text=True, check=False)
+        files_out.append(done)
+    if done.returncode == 0:
+        done = run(_release_named(GH_STEP)["run"], gh_env)
+    if remote_tags is not None and (done.returncode == 0 or "helper-release" not in _registry_job()["needs"]):
+        tagged = _run_registry_tags(run, env, remote_tags)
+        if done.returncode == 0:
+            done = tagged
     log, saved = state / "calls.jsonl", state / "release.json"
     calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
     after = json.loads(saved.read_text(encoding="utf-8")) if saved.exists() else None
     return done, calls, after, runner_temp
+
+
+def _run_registry_tags(run, env, remote_tags):
+    stubs = '''\
+docker() { printf '%s\\n' "$*" >> "$RUNNER_TEMP/registry-tags"; }
+git() { printf '%s\\n' "$REMOTE_TAGS"; }
+'''
+    scripts = [
+        stubs,
+        _registry_named("Versions-Tags setzen")["run"],
+        _registry_named("Höchste fertige Version")["run"],
+        'if grep -Fxq "newest=true" "$GITHUB_OUTPUT"; then',
+        _registry_named("Latest und Helfer-Tag 1 setzen")["run"],
+        "fi",
+    ]
+    return run("\n".join(scripts), {
+        **env, **_workflow()["env"], "UPDATER_DIGEST": env["DIGEST"],
+        "GITHUB_OUTPUT": env["RUNNER_TEMP"] + "/newest",
+        "REMOTE_TAGS": "\n".join(f"{'a' * 40}\trefs/tags/{tag}" for tag in remote_tags),
+    })
 
 
 def _old_section() -> str:
@@ -817,14 +846,19 @@ def test_a_new_release_is_only_a_draft_with_the_text_the_pinned_file_and_the_dig
     image = _workflow()["env"]["IMAGE_NAME"] + "-updater"
     pinned = (out / COMPOSE).read_text(encoding="utf-8")
     assert f"image: {image}@{DIGEST}" in pinned and f"image: {image}:1" not in pinned
+    dock = release["assets"][DOCK_ASSET]
+    yaml = pytest.importorskip("yaml")
+    dock_source = yaml.safe_load(dock)["services"]["nodvard-dock"]["image"]
+    assert dock_source == "ghcr.io/nodvard/dock@sha256:" + "34" * 32
+    assert f"| dock | `{dock_source}` |" in release["body"]
     assert release == {
         "tag": "v0.11.0", "draft": True, "latest": None, "prerelease": False,
         "title": (out / "release-title.txt").read_text(encoding="utf-8").strip(),
-        "body": (out / "release-notes.md").read_text(encoding="utf-8"),
-        "assets": {COMPOSE: pinned, **_sbom_assets()},
+        "body": (out / "release-notes.md").read_bytes().decode("utf-8"),
+        "assets": {COMPOSE: pinned, DOCK_ASSET: (out / DOCK_ASSET).read_text(encoding="utf-8"), **_sbom_assets()},
     }
     assert release["title"].startswith("Nodvard Deck 0.11.0 – ")
-    assert release["body"].startswith("*English version: [below](#english).*\n")
+    assert release["body"].splitlines()[0] == "*English version: [below](#english).*"
     assert f"`{image}@{DIGEST}`" in release["body"]
     for name, sha in (("deck", "12" * 32), ("dock", "34" * 32), ("deck-updater", "ab" * 32)):
         source = f"ghcr.io/nodvard/{name}@sha256:{sha}"
@@ -840,13 +874,15 @@ def test_an_existing_draft_keeps_title_status_and_text_around_the_section(tmp_pa
     draft = {"draft": True, "latest": None, "prerelease": False, "title": "Von Hand", "body": body, "assets": {}}
     done, calls, release, runner_temp = _run_release(tmp_path, draft, version="0.11.0")
     assert done.returncode == 0, done.stderr
-    assert [c[:2] for c in calls] == [["release", "view"], ["release", "upload"], ["release", "edit"]]
+    assert [c[:2] for c in calls] == [["release", "view"], ["release", "upload"], ["release", "edit"], ["release", "upload"]]
+    assert Path(calls[-1][-1]).name == DOCK_ASSET and "--clobber" not in calls[-1]
     out = runner_temp / "release"
     section = (out / "helper-digest.md").read_text(encoding="utf-8").rstrip("\n")
     assert release == {
         **draft, "tag": "v0.11.0",
         "body": f"Von Hand geschrieben.\r\n\r\n{section}\r\n\r\nDarunter auch.\r\n",
-        "assets": {COMPOSE: (out / COMPOSE).read_text(encoding="utf-8"), **_sbom_assets()},
+        "assets": {COMPOSE: (out / COMPOSE).read_text(encoding="utf-8"),
+                   DOCK_ASSET: (out / DOCK_ASSET).read_text(encoding="utf-8"), **_sbom_assets()},
     }
     assert "::notice::v0.11.0 ergänzt" in done.stdout
 
@@ -860,8 +896,107 @@ def test_a_published_release_stays_published_and_gets_the_new_file(tmp_path):
     assert release == {
         **published, "tag": release["tag"],
         "body": "Von Hand.\n\n" + (out / "helper-digest.md").read_text(encoding="utf-8"),
-        "assets": {COMPOSE: (out / COMPOSE).read_text(encoding="utf-8"), **_sbom_assets()},
+        "assets": {COMPOSE: (out / COMPOSE).read_text(encoding="utf-8"),
+                   DOCK_ASSET: (out / DOCK_ASSET).read_text(encoding="utf-8"), **_sbom_assets()},
     }
+
+
+@pytest.mark.parametrize("has_digest", [True, False], ids=["anderer-digest", "anhang-ohne-digest"])
+def test_a_release_rerun_cannot_replace_the_published_dock_digest(tmp_path, has_digest):
+    first, rerun = tmp_path / "first", tmp_path / "rerun"
+    first.mkdir()
+    rerun.mkdir()
+    done, _, published, _ = _run_release(first)
+    assert done.returncode == 0, done.stderr
+    published["draft"] = False
+    if not has_digest:
+        published["body"] = "Von Hand."
+    done, calls, release, _ = _run_release(rerun, published, dock_digest="sha256:" + "56" * 32)
+    assert release == published
+    assert [c[:2] for c in calls] == [["release", "view"]]
+    assert done.returncode == 1 and "Dock-Digest" in done.stderr
+
+
+@pytest.mark.parametrize("draft", [True, False], ids=["entwurf", "veröffentlicht"])
+def test_a_rejected_rerun_does_not_move_any_image_tags(tmp_path, draft):
+    first, rerun = tmp_path / "first", tmp_path / "rerun"
+    first.mkdir()
+    rerun.mkdir()
+    version = "0.12.2"
+    remote_tags = (f"v{version}",)
+    done, _, previous, first_runner = _run_release(first, version=version, remote_tags=remote_tags)
+    assert done.returncode == 0, done.stderr
+    assert _registry_calls(first_runner) == [
+        ["--tag", "ghcr.io/nodvard/deck:0.12.2", "--tag", "ghcr.io/nodvard/deck:0.12", "ghcr.io/nodvard/deck@sha256:" + "12" * 32],
+        ["--tag", "ghcr.io/nodvard/deck-updater:0.12.2", f"ghcr.io/nodvard/deck-updater@{DIGEST}"],
+        ["--tag", "ghcr.io/nodvard/dock:0.12.2", "ghcr.io/nodvard/dock@sha256:" + "34" * 32],
+        ["--tag", "ghcr.io/nodvard/deck:latest", "ghcr.io/nodvard/deck@sha256:" + "12" * 32],
+        ["--tag", "ghcr.io/nodvard/deck-updater:1", f"ghcr.io/nodvard/deck-updater@{DIGEST}"],
+        ["--tag", "ghcr.io/nodvard/dock:latest", "ghcr.io/nodvard/dock@sha256:" + "34" * 32],
+    ]
+    previous["draft"] = draft
+    done, calls, release, runner_temp = _run_release(
+        rerun, previous, version=version, remote_tags=remote_tags, digest="sha256:" + "78" * 32,
+        dock_digest="sha256:" + "56" * 32, deck_digest="sha256:" + "90" * 32,
+    )
+    assert done.returncode == 1 and "Dock-Digest" in done.stderr
+    assert not (runner_temp / "registry-tags").exists()
+    assert [c[:2] for c in calls] == [["release", "view"]]
+    assert release == previous
+
+
+def _registry_calls(runner_temp):
+    return [line.split()[3:] for line in (runner_temp / "registry-tags").read_text(encoding="utf-8").splitlines()]
+
+
+def test_an_older_run_finishing_late_only_sets_its_version_tags(tmp_path):
+    newer, older = tmp_path / "newer", tmp_path / "older"
+    newer.mkdir()
+    older.mkdir()
+    remote_tags = ("v0.12.2", "v0.13.0")
+    done, _, _, newer_runner = _run_release(newer, version="0.13.0", remote_tags=remote_tags)
+    assert done.returncode == 0, done.stderr
+    assert any("ghcr.io/nodvard/dock:latest" in call for call in _registry_calls(newer_runner))
+    done, _, _, older_runner = _run_release(older, version="0.12.2", remote_tags=remote_tags)
+    assert done.returncode == 0, done.stderr
+    assert {call[1] for call in _registry_calls(older_runner)} == {
+        "ghcr.io/nodvard/deck:0.12.2", "ghcr.io/nodvard/deck-updater:0.12.2", "ghcr.io/nodvard/dock:0.12.2",
+    }
+
+
+@pytest.mark.parametrize("same_digest", [False, True], ids=["anderer-digest", "gleicher-digest"])
+def test_publishing_a_draft_during_a_rerun_preserves_the_dock_attachment(tmp_path, same_digest):
+    first, rerun = tmp_path / "first", tmp_path / "rerun"
+    first.mkdir()
+    rerun.mkdir()
+    done, _, draft, _ = _run_release(first)
+    assert done.returncode == 0, done.stderr
+    dock_digest = "sha256:" + ("34" if same_digest else "56") * 32
+    done, calls, release, _ = _run_release(rerun, draft, fail_edit=True, dock_digest=dock_digest, publish_on_view=True)
+    assert not release["draft"] and release["body"] == draft["body"]
+    assert release["assets"][DOCK_ASSET] == draft["assets"][DOCK_ASSET]
+    assert all(Path(arg).name != DOCK_ASSET for call in calls for arg in call)
+    if same_digest:
+        assert [c[:2] for c in calls] == [["release", "view"], ["release", "upload"], ["release", "edit"]]
+        assert "HTTP 502" in done.stderr
+    else:
+        assert [c[:2] for c in calls] == [["release", "view"]]
+        assert "Dock-Digest" in done.stderr
+    assert done.returncode != 0
+
+
+def test_a_published_release_can_be_updated_with_the_same_dock_digest(tmp_path):
+    first, rerun = tmp_path / "first", tmp_path / "rerun"
+    first.mkdir()
+    rerun.mkdir()
+    done, _, published, _ = _run_release(first)
+    assert done.returncode == 0, done.stderr
+    published["draft"] = False
+    done, calls, release, _ = _run_release(rerun, published, digest="sha256:" + "cd" * 32)
+    assert done.returncode == 0, done.stderr
+    assert [c[:2] for c in calls] == [["release", "view"], ["release", "upload"], ["release", "edit"]]
+    assert release["draft"] is False and release["body"] != published["body"]
+    assert release["assets"][DOCK_ASSET] == published["assets"][DOCK_ASSET]
 
 
 @pytest.mark.parametrize("body", [
@@ -1054,6 +1189,8 @@ def _dock_named(name: str) -> tuple[int, dict]:
 
 
 def test_dock_image_name_sits_next_to_the_dashboard_name():
+    from nodvard_deck.version import __version__
+
     yaml = pytest.importorskip("yaml")
     env = _workflow()["env"]
     assert env["DOCK_IMAGE_NAME"] == "ghcr.io/nodvard/dock"
@@ -1062,7 +1199,7 @@ def test_dock_image_name_sits_next_to_the_dashboard_name():
     _, meta = _dock_step("docker/metadata-action")
     assert meta["with"]["images"] == "${{ env.DOCK_IMAGE_NAME }}"
     compose = yaml.safe_load(DOCK_COMPOSE.read_text(encoding="utf-8"))
-    assert compose["services"]["nodvard-dock"]["image"] == env["DOCK_IMAGE_NAME"] + ":latest"
+    assert compose["services"]["nodvard-dock"]["image"] == f"{env['DOCK_IMAGE_NAME']}:{__version__}"
 
 
 def test_dock_image_waits_for_the_dashboard_image():
@@ -1070,6 +1207,21 @@ def test_dock_image_waits_for_the_dashboard_image():
     job = _dock_job()
     assert job["needs"] == "image"
     assert set(job) == {"needs", "runs-on", "permissions", "outputs", "steps"}, sorted(job)
+
+
+def test_dock_prerelease_tag_points_to_the_checked_digest():
+    _, build = _dock_step("docker/build-push-action")
+    assert "tags" not in build["with"]
+    assert build["with"]["outputs"].split(",") == [
+        "type=image", "name=${{ env.DOCK_IMAGE_NAME }}", "push-by-digest=true", "name-canonical=true", "push=true",
+    ]
+    check_index, _ = _dock_named("Prüfung am Digest (amd64 und arm64)")
+    tag_index, tag = _dock_named("Versions-Tag setzen")
+    assert check_index < tag_index
+    assert tag["env"] == {"IMAGE": "${{ env.DOCK_IMAGE_NAME }}", "DIGEST": "${{ steps.build.outputs.digest }}"}
+    assert tag["run"] == 'docker buildx imagetools create --tag "$IMAGE:$VERSION" "$IMAGE@$DIGEST"'
+    assert tag["if"] == "${{ contains(github.ref_name, '-') }}"
+    assert "continue-on-error" not in tag
 
 
 def test_dock_image_is_the_dashboard_dockerfile_with_only_the_docker_module():
@@ -1081,8 +1233,6 @@ def test_dock_image_is_the_dashboard_dockerfile_with_only_the_docker_module():
     assert args["file"] == "deploy/Dockerfile"
     assert args["context"] == "."
     assert args["platforms"] == "linux/amd64,linux/arm64"
-    assert args["push"] is True
-    assert args["tags"] == "${{ steps.meta.outputs.tags }}"
     assert args["labels"] == "${{ steps.meta.outputs.labels }}"
     assert dict(line.split("=", 1) for line in args["build-args"].strip().splitlines()) == {
         "VERSION": "${{ env.VERSION }}",
@@ -1091,8 +1241,6 @@ def test_dock_image_is_the_dashboard_dockerfile_with_only_the_docker_module():
         "NODVARD_DECK_EXTENSIONS": "docker",
         "APT_REFRESH": "${{ github.run_id }}",
     }
-    ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
-    assert "--build-arg NODVARD_DECK_EXTENSIONS=docker --build-arg EDITION=dock -t ghcr.io/nodvard/dock:latest" in ci
 
 
 def test_dock_image_reads_the_dashboard_cache_but_writes_its_own():
@@ -1103,11 +1251,9 @@ def test_dock_image_reads_the_dashboard_cache_but_writes_its_own():
     assert "scope=" not in dashboard["cache-to"]
 
 
-def test_dock_tags_and_labels():
+def test_dock_labels():
     _, meta = _dock_step("docker/metadata-action")
     args = meta["with"]
-    assert "latest=false" in args["flavor"]
-    assert [line.strip() for line in args["tags"].strip().splitlines()] == ["type=semver,pattern={{version}}"]
     labels = args["labels"]
     for label in ("org.opencontainers.image.title=Nodvard Dock", "org.opencontainers.image.source=",
                   "org.opencontainers.image.version=${{ env.VERSION }}",
@@ -1127,12 +1273,12 @@ def test_dock_version_login_and_actions_as_for_the_dashboard():
             assert step["uses"] == pinned[str(step["uses"]).split("@")[0]], step["uses"]
 
 
-def test_dock_latest_moves_only_after_the_check_and_only_for_the_newest_version():
+def test_dock_check_precedes_any_tag_and_cannot_be_ignored():
     steps = _dock_job()["steps"]
     build_index, _ = _dock_step("docker/build-push-action")
     check_index, check = _dock_named("Prüfung am Digest (amd64 und arm64)")
-    latest_index, latest = _dock_named("Tag latest setzen")
-    assert build_index < check_index == latest_index - 1 == len(steps) - 2
+    version_index, _ = _dock_named("Versions-Tag setzen")
+    assert build_index < check_index < version_index == len(steps) - 1
     environment = {"IMAGE": "${{ env.DOCK_IMAGE_NAME }}", "DIGEST": "${{ steps.build.outputs.digest }}"}
     assert set(check) == {"name", "env", "run"}, sorted(check)
     assert check["env"] == environment
@@ -1141,10 +1287,49 @@ def test_dock_latest_moves_only_after_the_check_and_only_for_the_newest_version(
     for step in steps:
         assert "continue-on-error" not in step, step
         if "if" in step:
-            assert step.get("name") == "Tag latest setzen", step
-    assert latest["if"] == "${{ needs.image.outputs.newest == 'true' }}"
-    assert latest["env"] == environment
-    assert latest["run"].strip() == 'docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$DIGEST"'
+            assert step.get("name") == "Versions-Tag setzen", step
+
+
+def test_final_tags_wait_for_the_release_and_use_checked_digests():
+    job = _registry_job()
+    assert job["needs"] == ["image", "updater-image", "dock-image", "helper-release"]
+    assert not {"if", "continue-on-error"} & job.keys()
+    checkout, setup, login, version, versions, newest, latest = job["steps"]
+    assert checkout["uses"] == _steps()[0]["uses"]
+    assert setup == _dock_step("docker/setup-buildx-action")[1]
+    assert login == _dock_step("docker/login-action")[1]
+    assert version == _named("Version aus dem Tag")[1]
+    assert newest["id"] == "newest" and "${{" not in newest["run"]
+    assert all("continue-on-error" not in step for step in job["steps"])
+    assert all("if" not in step for step in job["steps"][:-1])
+    assert versions["env"] == latest["env"] == {
+        "DECK_DIGEST": "${{ needs.image.outputs.digest }}",
+        "UPDATER_DIGEST": "${{ needs.updater-image.outputs.digest }}",
+        "DOCK_DIGEST": "${{ needs.dock-image.outputs.digest }}",
+    }
+
+
+def test_dock_latest_rechecks_remote_tags_under_a_shared_lock():
+    job = _registry_job()
+    assert "helper-release" in job["needs"]
+    lock = job.get("concurrency", {})
+    assert lock.get("group") == "release-image-tags"
+    assert lock.get("queue") == "max", "ein wartender Lauf darf keinen anderen Versionslauf verdrängen"
+    assert lock.get("cancel-in-progress") is not True
+    _, newest, latest = job["steps"][-3:]
+    assert "git ls-remote --tags --refs origin" in newest["run"]
+    assert "if" not in newest and "continue-on-error" not in newest
+    assert latest["if"] == "${{ steps.newest.outputs.newest == 'true' }}"
+
+
+@pytest.mark.parametrize("name", ["image", "updater-image", "dock-image"])
+def test_a_rejected_release_cannot_move_final_tags_from_a_build_job(name):
+    job = _workflow()["jobs"][name]
+    build = next(step["with"] for step in job["steps"] if step.get("id") == "build")
+    assert "tags" not in build and "push-by-digest=true" in build["outputs"]
+    for step in job["steps"]:
+        if "imagetools create" in step.get("run", ""):
+            assert step["if"] == "${{ contains(github.ref_name, '-') }}"
 
 
 def _run_dock_check(tmp_path: Path, modules: list[str], *, tesseract: bool = False, fail: bool = False):

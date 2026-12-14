@@ -1395,19 +1395,44 @@ class SchedulerHandle:
         return await get_scheduler_service().trigger_now(job, handler, params=params or None)
 
 
+CORE_EVENT_NAMESPACES = frozenset({*rbac.EVENT_PREFIX_PERMISSIONS, *rbac.PUBLIC_EVENT_PREFIXES, "system"})
+
+
+def _event_namespace(name: str, *, pattern: bool = False) -> str:
+    suffix = r"[a-zA-Z0-9_.*?\[\]!-]+" if pattern else r"[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*"
+    if not re.fullmatch(rf"[a-zA-Z][a-zA-Z0-9_-]*\.{suffix}", name):
+        raise ValueError("Ereignisnamen brauchen einen Namensraum und einen Namen, getrennt durch einen Punkt.")
+    return name.split(".", 1)[0]
+
+
 class EventsHandle:
-    def __init__(self, perm: _PermissionChecker, ext_id: str, *, own_ids: Sequence[str] = ()) -> None:
+    def __init__(
+        self, perm: _PermissionChecker, ext_id: str, *, own_ids: Sequence[str] = (), legacy_subscriptions: bool = False,
+    ) -> None:
         self._perm = perm
         self._ext_id = ext_id
         self._own_ids = {ext_id, *own_ids}
+        self._legacy_subscriptions = legacy_subscriptions
         self._subscriptions: list[tuple[str, Callable[[Event], Awaitable[None]]]] = []
 
     async def publish(self, event: Event) -> None:
+        namespace = _event_namespace(event.name)
+        if namespace in CORE_EVENT_NAMESPACES:
+            raise ValueError("Dieser Ereignisnamensraum ist dem Kern vorbehalten.")
+        if namespace not in self._own_ids:
+            self._perm.require(f"events.publish:{event.name}")
         await get_event_bus().publish(event)
 
     def subscribe(self, pattern: str, handler: Callable[[Event], Awaitable[None]]) -> None:
+        from ..core import gate
+
+        if not self._legacy_subscriptions:
+            namespace = None if pattern == "*" else _event_namespace(pattern, pattern=True)
+            if namespace in CORE_EVENT_NAMESPACES or namespace not in self._own_ids:
+                self._perm.require(f"events.subscribe:{pattern}")
+
         async def deliver(event: Event) -> None:
-            with background_context():
+            with background_context(), gate.without_execution():
                 await handler(self._visible(event))
 
         get_event_bus().subscribe(pattern, deliver)
@@ -1660,6 +1685,7 @@ class ActionsHandle:
                 request=request,
                 command_field=spec.command_field if spec is not None else None,
                 fingerprint_exclude_fields=spec.fingerprint_exclude_fields if spec is not None else (),
+                require_confirmation=spec.require_confirmation if spec is not None else False,
                 wait_s=wait_s,
             )
 
@@ -2563,7 +2589,12 @@ def build_context(
         secrets=SecretsHandle(perm, manifest.id, settings, own_ids=[store, *manifest.legacy_ids]),
         settings=SettingsHandle(loaded, manifest.id, store_id=store),
         scheduler=SchedulerHandle(perm, manifest.id, runtime, store_id=store),
-        events=EventsHandle(perm, manifest.id, own_ids=[store, *manifest.legacy_ids]),
+        events=EventsHandle(
+            perm,
+            manifest.id,
+            own_ids=[store, *manifest.legacy_ids],
+            legacy_subscriptions=not any(p.partition(":")[0] == "events.subscribe" for p in manifest.permissions),
+        ),
         notify=NotifyHandle(perm, manifest.id),
         audit=AuditHandle(perm, manifest.id),
         ws=WsHandle(manifest.id, lambda: [spec for ext_id, spec in runtime.ui.all_widgets() if ext_id == manifest.id]),

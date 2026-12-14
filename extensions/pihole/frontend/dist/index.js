@@ -432,11 +432,12 @@ function BlockingCard({ data, canAct, busy, onPause, onResume }) {
   const enabled = data.blocking?.enabled;
   const minutesLeft = data.blocking?.timer_s ? Math.max(1, Math.round(data.blocking.timer_s / 60)) : null;
   const badge = enabled === true ? { label: "Blockierung aktiv", tone: "good" } : enabled === false ? minutesLeft ? { label: `pausiert \u2013 noch ${minutesLeft} Min.`, tone: "warn" } : { label: "Blockierung aus", tone: "bad" } : { label: "Zustand unklar", tone: "warn" };
+  const activeOrUnknownHint = enabled === true ? canAct ? "Blockierung pausieren:" : "Werbung und Tracker werden im ganzen Netz blockiert." : "Pi-hole meldet keinen eindeutigen Zustand.";
   return /* @__PURE__ */ jsx3(Card, { title: "Blockierung", actions: /* @__PURE__ */ jsx3(Badge, { tone: badge.tone, children: badge.label }), children: /* @__PURE__ */ jsx3("div", { "data-testid": "blocking", className: "flex flex-wrap items-center gap-2", children: enabled === false ? /* @__PURE__ */ jsxs2(Fragment2, { children: [
     /* @__PURE__ */ jsx3("span", { className: "text-sm text-white/70", children: minutesLeft ? `Blockierung pausiert, noch ${minutesLeft} Min.` : "Blockierung ist ausgeschaltet \u2013 Werbung und Tracker kommen durch." }),
     canAct && /* @__PURE__ */ jsx3(Button, { variant: "primary", small: true, disabled: busy !== null, onClick: onResume, children: "Blockierung fortsetzen" })
   ] }) : /* @__PURE__ */ jsxs2(Fragment2, { children: [
-    /* @__PURE__ */ jsx3("span", { className: "text-sm text-white/70", children: canAct ? "Blockierung pausieren:" : "Werbung und Tracker werden im ganzen Netz blockiert." }),
+    /* @__PURE__ */ jsx3("span", { className: "text-sm text-white/70", children: activeOrUnknownHint }),
     canAct && PAUSE_MINUTES.map((m) => /* @__PURE__ */ jsxs2(Button, { small: true, disabled: busy !== null, onClick: () => onPause(m), ariaLabel: `${m} Minuten pausieren`, children: [
       m,
       " Min."

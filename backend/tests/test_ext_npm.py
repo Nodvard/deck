@@ -421,6 +421,80 @@ async def test_npm_disable_host_through_the_gate(client, db_session, test_settin
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("code", "message", "status", "result"), [
+    (400, "Name already in use", "failed", {"error": "Nginx Proxy Manager meldet einen Fehler (HTTP 400)."}),
+    (404, "Not Found", "failed", {"error": "Proxy-Host 3 gibt es im Nginx Proxy Manager nicht (mehr)."}),
+])
+async def test_npm_enable_host_response_through_the_gate(client, db_session, test_settings, code, message, status, result):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers)
+    proposed = await client.post("/api/v1/ext/npm/hosts/3/enable", headers=headers)
+    assert proposed.status_code == 200, proposed.text
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/nginx/proxy-hosts/3/enable":
+            return httpx.Response(code, json={"error": {"code": code, "message": message}})
+        return fake.handler(request)
+
+    await _mock_npm_http(get_extension_runtime().loaded["npm"].ctx.http, handler)
+    approved = await _approve(client, headers, proposed.json()["action_id"])
+    assert approved["status"] == status, approved
+    for key, value in result.items():
+        assert approved["result"][key] == value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("verb", "host_id", "enabled", "output"), [
+    ("enable", 3, True, "„alt.home.example“ war schon eingeschaltet."),
+    ("disable", 1, 0, "„cloud.home.example“ war schon ausgeschaltet."),
+])
+async def test_npm_host_switched_between_proposal_and_approval(client, db_session, test_settings, verb, host_id, enabled, output):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers)
+    proposed = await client.post(f"/api/v1/ext/npm/hosts/{host_id}/{verb}", headers=headers)
+    assert proposed.status_code == 200 and proposed.json()["status"] == "proposed", proposed.text
+
+    host = next(h for h in fake.hosts if h["id"] == host_id)
+    host["enabled"] = enabled
+
+    approved = await _approve(client, headers, proposed.json()["action_id"])
+    assert approved["status"] == "succeeded", approved
+    assert fake.npm_calls == [f"{verb} {host_id}"]
+    assert approved["result"]["detail"] == {"host_id": host_id, "changed": False}
+    assert approved["result"]["output"] == output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("verb", "host_id", "listed_hosts"), [
+    ("enable", 3, [{"id": 3, "enabled": False}]),
+    ("disable", 1, [{"id": 1, "enabled": True}]),
+    ("disable", 1, [{"id": 1}]),
+    ("disable", 1, [{"id": 1, "enabled": "unbekannt"}]),
+    ("disable", 1, [{"id": 2, "enabled": False}]),
+    ("disable", 1, None),
+], ids=["still-disabled", "still-enabled", "missing-state", "invalid-state", "missing-host", "unavailable"])
+async def test_npm_already_switched_response_requires_confirmation(client, db_session, test_settings, verb, host_id, listed_hosts):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers)
+    proposed = await client.post(f"/api/v1/ext/npm/hosts/{host_id}/{verb}", headers=headers)
+    assert proposed.status_code == 200 and proposed.json()["status"] == "proposed", proposed.text
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/api/nginx/proxy-hosts/{host_id}/{verb}":
+            return httpx.Response(400, json={"error": {"message": f"Host is already {verb}d"}})
+        if request.url.path == "/api/nginx/proxy-hosts":
+            if listed_hosts is None:
+                return httpx.Response(503)
+            return httpx.Response(200, json=listed_hosts)
+        return fake.handler(request)
+
+    await _mock_npm_http(get_extension_runtime().loaded["npm"].ctx.http, handler)
+    approved = await _approve(client, headers, proposed.json()["action_id"])
+    assert approved["status"] == "failed", approved
+    assert approved["result"]["error"] == f"Nginx Proxy Manager hat den Zielzustand für Proxy-Host {host_id} nicht bestätigt."
+
+
+@pytest.mark.asyncio
 async def test_connection_test_checks_the_password_now_in_the_vault(client, db_session, test_settings):
     headers, fake = await _enable(client, db_session, test_settings)
     await _configure(client, headers)
@@ -553,6 +627,56 @@ async def test_cert_watch_notifies_once_per_certificate_and_day(client, db_sessi
     )
     assert saved.status_code == 200
     assert (await certwatch.run_cert_watch(loaded.ctx, loaded.instance._service, now=tomorrow + timedelta(days=1)))["notified"] == 0
+
+
+@pytest.mark.asyncio
+async def test_cert_watch_notifies_without_proxy_hosts(client, db_session, test_settings):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers)
+    fake.certs = [fake.certs[1]]
+    original = fake._npm
+
+    def proxy_hosts_down(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/nginx/proxy-hosts":
+            return httpx.Response(503)
+        return original(request)
+
+    fake._npm = proxy_hosts_down
+    handler = get_extension_runtime().scheduler.get("npm", "cert-watch")
+
+    assert await handler() == {"checked": 1, "notified": 1}
+    assert await _cert_notifications(db_session) == [("warning", "Zertifikat läuft bald ab: nas.home.example")]
+    assert [r.url.path for r in fake.requests] == ["/api/tokens", "/api/nginx/certificates"]
+
+
+@pytest.mark.asyncio
+async def test_cert_watch_logs_certificate_failure_without_old_notifications(client, db_session, test_settings, caplog):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers)
+    fake.certs = [fake.certs[1]]
+    summary = (await client.get("/api/v1/ext/npm/summary", headers=headers)).json()
+    assert summary["state"] == "ok" and summary["certificates"][0]["status"] == "warn"
+    fake.requests.clear()
+    original = fake._npm
+
+    def certificates_down(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/nginx/certificates":
+            return httpx.Response(503)
+        return original(request)
+
+    fake._npm = certificates_down
+    handler = get_extension_runtime().scheduler.get("npm", "cert-watch")
+    with caplog.at_level(logging.WARNING, logger="nodvard_deck.ext.npm"):
+        result = await handler()
+
+    reason = (
+        "Nginx Proxy Manager startet gerade noch oder ist kurz nicht bereit. "
+        "Bitte in einer Minute erneut versuchen."
+    )
+    assert result == {"checked": 0, "notified": 0, "skipped": reason}
+    assert f"Zertifikatsprüfung übersprungen: {reason}" in caplog.text
+    assert await _cert_notifications(db_session) == []
+    assert [r.url.path for r in fake.requests] == ["/api/nginx/certificates"]
 
 
 @pytest.mark.asyncio

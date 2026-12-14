@@ -315,7 +315,7 @@ def test_the_helper_only_gets_a_plan_that_matches_the_approved_command(monkeypat
         pa.poll_as_root("upd_x; id")
 
 
-@pytest.mark.parametrize(("bundled_version", "accepts_poll"), [(35, True), (36, True), (37, True), (38, False), (39, False), (40, False), (41, False), (42, False)])
+@pytest.mark.parametrize(("bundled_version", "accepts_poll"), [(35, True), (36, True), (37, True), (38, False), (39, False), (40, False), (41, False), (42, False), (43, False)])
 @pytest.mark.parametrize(("args", "helper_only", "accepts_legacy"), [
     (["upgrade-poll", RID], False, True),
     (["upgrade-start", RID, "apt", "all", "plain"], False, False),
@@ -334,7 +334,7 @@ def test_version_31_is_accepted_only_for_update_polls(
 
 
 @needs_sh
-@pytest.mark.parametrize(("bundled_version", "accepts_poll"), [(35, True), (36, True), (37, True), (38, False), (39, False), (40, False), (41, False), (42, False)])
+@pytest.mark.parametrize(("bundled_version", "accepts_poll"), [(35, True), (36, True), (37, True), (38, False), (39, False), (40, False), (41, False), (42, False), (43, False)])
 def test_version_31_helper_can_poll_but_cannot_start_an_update(tmp_path, monkeypatch, bundled_version, accepts_poll):
     av, dt, pa, up = _mods()
     monkeypatch.setattr(av, "HELPER_BUNDLED", (bundled_version, av.HELPER_BUNDLED[1]))

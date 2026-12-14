@@ -25,13 +25,20 @@ Ubuntu-Pro-/ESM-Daten werden nicht mit dem normalen Ubuntu-Paketbestand vermisch
 Pro-Daten vorliegen, wird als nicht unterstützt angezeigt. Bei Ubuntu verarbeitet Shield auch größere
 Sicherheitsarchive und begrenzt den Speicherbedarf einzelner Einträge. Fehlen Daten für eine Ubuntu-Version,
 überschreiten sie deren Speichergrenze oder dauert das Entpacken zu lange, bleibt das Archiv für andere Server
-verfügbar; bei einem Abbruch nennt Shield den Grund und was du tun kannst. Ist das Archiv beschädigt oder enthält es
-ungültige Versionsangaben zu einem installierten Paket, lädt Shield es bei der nächsten Prüfung neu.
+verfügbar; bei einem Abbruch nennt Shield den Grund und was du tun kannst. Bei ungültigen Meldungen in einem
+zwischengespeicherten Archiv versucht Shield den Neuabruf noch während derselben Prüfung. Schlägt er fehl, bleiben die
+lesbaren Funde erhalten. Enthält ein neu geladenes Archiv weiterhin ungültige Meldungen, verwendet Shield die lesbaren
+Daten daraus bis zur nächsten regulären Aktualisierung. Ein beschädigtes Archiv lädt Shield bei der nächsten Prüfung neu.
 RHEL 8 und 9 verwenden OVAL einschließlich noch
 nicht behobener Lücken, RHEL ab Version 10 die veröffentlichten CSAF-Sicherheitsmeldungen. Noch nicht behobene
 Lücken sind in diesen CSAF-Meldungen nicht vollständig enthalten. Nicht mit der Paketliste prüfbare OVAL-Regeln
 und nicht eindeutig zuordenbare Produktvarianten erscheinen als Prüfproblem.
 Drittanbieterpakete und nicht unterstützte Distributionsstände können außerhalb der Datenquellen liegen.
+
+Der CVE-Abgleich unterstützt ausschließlich Debian, Ubuntu, RHEL und Fedora mit passenden Sicherheitsdaten.
+Nicht unterstützt werden alle anderen Distributionen, darunter Alpine, Arch Linux, openSUSE, SLES,
+Rocky Linux, AlmaLinux, CentOS sowie Debian- und Ubuntu-Ableger wie Linux Mint, Kali Linux und Raspbian.
+Shield zeigt diese Prüfungen als nicht unterstützt an; das ist keine Entwarnung.
 
 Die **Externe Prüfung** baut von Deck aus kurze TCP-Verbindungen zu gängigen und bekannten Dienstports des Servers auf
 (höchstens 128 Ports mit vier gleichzeitigen Verbindungen). Der erste erfolgreiche Lauf bildet den Vergleichsstand.
@@ -153,8 +160,13 @@ Morgen-Briefing an.
 Unter **Einstellungen → Erweiterungen → Nodvard Shield** wählst du den Anbieter.
 **Ollama (lokal)** bleibt die Voreinstellung. Für OpenRouter, vLLM oder llama.cpp wählst du
 **OpenAI-kompatibel** (`openai_compat`). Trage die Basis-URL und den genauen Modellnamen ein.
-Ein lokaler Server kann zum Beispiel unter `http://127.0.0.1:8080/v1` laufen. In einem Container
-bezeichnet `127.0.0.1` den Deck-Container selbst. Nutze dort eine von Deck erreichbare Adresse.
+Für einen Dienst im selben Netzwerk-Namensraum wie Deck kannst du zum Beispiel
+`http://127.0.0.1:8080/v1` verwenden. Shield erreicht aus dem Loopback-Bereich nur `127.0.0.1`
+und `::1`. Zeigt dein Rechnername über `/etc/hosts` auf `127.0.1.1` (wie oft unter Debian),
+sperrt Shield die Verbindung. Verwende dann eine der beiden erlaubten Adressen, sofern der Dienst
+dort lauscht. Läuft Deck in einem Container, beziehen sich diese Adressen auf dessen Netzwerk-Namensraum.
+Verwende für Verbindungen über das Heimnetz HTTPS, damit der API-Schlüssel verschlüsselt übertragen wird.
+
 Der Anbieter muss `POST /v1/chat/completions` ohne Streaming unterstützen. Ein bereits vorhandenes
 `/v1` wird nicht doppelt angehängt; ein Anbieterpräfix vor `/v1` bleibt erhalten.
 
@@ -174,9 +186,12 @@ aus Deck. Der Test benötigt das Recht, Einstellungen zu ändern.
 Bei einer öffentlichen Basis-URL erscheint automatisch **Daten verlassen dein Netz**.
 Das gilt auch für einen öffentlichen Ersatz-Server. Bei localhost, privaten IP-Netzen und
 Tailscale-Namen entfällt dieser Hinweis. Er beschreibt die eingetragene Adresse, keine Prüfung
-des Anbieters: Auch ein privater Server kann Anfragen weiterleiten. An den gewählten Anbieter
-gehen die jeweilige Anfrage und die dafür verwendeten Server- oder Containerdaten. Prüfe vor
-der Nutzung eines externen Anbieters, welche Daten du dorthin senden möchtest.
+des Anbieters: Auch ein privater Server kann Anfragen weiterleiten. An den gewählten Haupt- oder
+Ersatzserver gehen die jeweilige Anfrage und die dafür zusammengestellten Server- oder Containerdaten,
+darunter Servernamen und bei der Container-Analyse auch Protokollauszüge. Die gesamte Deck-Datenbank
+wird dafür nicht übertragen. Ein hinterlegter Anbieter-Token wird zur Anmeldung verwendet.
+Ohne eingerichtete Adresse findet kein Aufruf statt. Bei externen Anbietern verlassen diese Daten
+dein Netz. Prüfe vor der Nutzung, welche Daten du dorthin senden möchtest.
 
 ## Fail2ban je Server einstellen
 

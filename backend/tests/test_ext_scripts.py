@@ -32,7 +32,7 @@ REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 
 _PERMISSIONS = [
     "hosts.read", "hosts.execute", "secrets.read:scripts-*", "schedule.register", "notify.send",
-    "audit.write", "actions.standing_approval",
+    "audit.write", "actions.standing_approval", "events.subscribe:action.executed",
 ]
 
 

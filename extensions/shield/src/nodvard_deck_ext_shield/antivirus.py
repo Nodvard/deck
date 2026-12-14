@@ -289,7 +289,7 @@ class HelperUse:
 
     async def call(self, run: Callable[[str], Awaitable[Any]], command: str, read: Sequence[str] | None = None) -> Any:
         result = await run(command)
-        lines = (result.stdout or "").splitlines()
+        lines = strip_terminal_control_sequences(result.stdout or "").splitlines()
         unusable = NO_ROOT_HELPER_MISSING in lines or any(line.split(" ")[0] == NO_ROOT_HELPER for line in lines)
         if not self.root or NO_ROOT not in lines or not unusable:
             return result
@@ -301,7 +301,7 @@ class HelperUse:
         if install is None:
             return result
         done = await run(install)
-        answer = (done.stdout or "").splitlines()
+        answer = strip_terminal_control_sequences(done.stdout or "").splitlines()
         if done.exit_code == 0 and HELPER_INSTALLED in answer:
             self.installed = True
             return await run(command)

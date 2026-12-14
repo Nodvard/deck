@@ -39,15 +39,21 @@ class FakeVaultwarden:
         self.config = _fixture("config.json")
         self.version: object = _fixture("version.json")
         self.answers: dict[str, httpx.Response] = {}
+        self.errors: dict[str, Exception] = {}
         self.error: Exception | None = None
+        self.prefix = ""
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         if self.error is not None:
             raise self.error
         path = request.url.path
+        if path in self.errors:
+            raise self.errors[path]
         if path in self.answers:
             return self.answers[path]
+        if self.prefix and path.startswith(self.prefix + "/"):
+            path = path[len(self.prefix):]
         if path == "/alive":
             return httpx.Response(200, json=_fixture("alive.json"))
         if path == "/api/config":
@@ -229,6 +235,35 @@ async def test_older_versions_without_the_new_fields_still_work(client, db_sessi
 
 
 @pytest.mark.asyncio
+async def test_version_timeout_keeps_confirmed_status_while_alive_timeout_fails(client, db_session, test_settings):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers)
+    fake.errors["/api/version"] = httpx.ReadTimeout("timed out")
+    summary = await _summary(client, headers)
+    assert summary == {
+        "state": "ok", "message": None, "url": URL, "https": True, "version": None, "api_version": "2024.6.2",
+        "server_name": "Vaultwarden", "signups_open": False, "domain": URL, "domain_matches": True,
+    }
+    widget = (await client.get("/api/v1/ext/vaultwarden/widgets/status", headers=headers)).json()
+    assert widget["meta"] == {"state": "ok"}
+    assert [(r["title"], r["label"], r["tone"]) for r in widget["data"]] == [
+        ("Vaultwarden", "läuft", "good"), ("Verbindung", "HTTPS", "good"), ("Registrierung", "zu", "good"),
+    ]
+    assert widget["data"][0]["subtitle"] == "Läuft"
+    assert (await _health()).healthy is True
+
+    fake.errors = {"/alive": httpx.ReadTimeout("timed out")}
+    fake.requests.clear()
+    failed = await _summary(client, headers)
+    assert (failed["state"], failed["message"]) == ("unreachable", "Vaultwarden antwortet nicht (Zeitüberschreitung).")
+    assert [r.url.path for r in fake.requests] == ["/alive"]
+    failed_widget = (await client.get("/api/v1/ext/vaultwarden/widgets/status", headers=headers)).json()
+    assert failed_widget["meta"] == {"state": "unreachable"}
+    assert [(r["label"], r["tone"]) for r in failed_widget["data"]] == [("nicht erreichbar", "danger")]
+    assert (await _health()).healthy is False
+
+
+@pytest.mark.asyncio
 async def test_odd_values_from_the_server_are_not_passed_on(client, db_session, test_settings):
     headers, fake = await _enable(client, db_session, test_settings)
     await _configure(client, headers)
@@ -382,3 +417,42 @@ def test_the_admin_page_copied_from_the_browser_becomes_the_base_address(url, ex
     from nodvard_deck_ext_vaultwarden.config import normalize_url
 
     assert normalize_url(url) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "reported", "prefix", "matches"),
+    [
+        ("https://vault.example.org/Tresor", "https://vault.example.org/tresor", "/Tresor", False),
+        ("https://vault.example.org/tresor", "https://vault.example.org/Tresor", "/tresor", False),
+        ("https://Vault.Example.Org/Tresor/", "HTTPS://vault.example.org/Tresor", "/Tresor", True),
+        ("https://vault.example.org/Tresor", "https://VAULT.EXAMPLE.ORG/Tresor/", "/Tresor", True),
+    ],
+)
+async def test_domain_comparison_keeps_path_case_and_ignores_host_case(
+    client, db_session, test_settings, configured, reported, prefix, matches,
+):
+    headers, fake = await _enable(client, db_session, test_settings)
+    fake.prefix = prefix
+    fake.config["environment"]["vault"] = reported
+    await _configure(client, headers, configured)
+    summary = await _summary(client, headers)
+    assert summary["state"] == "ok"
+    assert summary["domain"] == reported.rstrip("/")
+    assert summary["domain_matches"] is matches
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "expected"),
+    [
+        ("https://vault.example.org/Tresor", "https://vault.example.org/tresor", False),
+        ("https://vault.example.org/Tresor/", "https://vault.example.org/Tresor", True),
+        ("HTTPS://VAULT.EXAMPLE.ORG/Tresor/", "https://vault.example.org/Tresor", True),
+        ("https://vault.example.org/", "https://vault.example.org", True),
+    ],
+)
+def test_same_address_preserves_path_case_and_tolerates_trailing_slash(a, b, expected):
+    sys.path.insert(0, str(REPO_EXTENSIONS_DIR / "vaultwarden" / "src"))
+    from nodvard_deck_ext_vaultwarden.service import _same_address
+
+    assert _same_address(a, b) is expected

@@ -56,6 +56,29 @@ it("zeigt CVEs und HTTPS-Befunde mit dem Update-Link für genau diesen Server", 
   expect(host.getByText("Schwache TLS-Protokolle: TLSv1")).toBeInTheDocument();
 });
 
+it("zeigt übersprungene Ubuntu-Meldungen neben den geprüften CVEs", async () => {
+  const error = "1 Meldung aus dem Ubuntu-Archiv übersprungen. Ein Eintrag enthält zu viele JSON-Werte (Grenze: 200000).";
+  vi.stubGlobal("fetch", vi.fn(async () => json({ hosts: [{ ...HOST, cve: { ...HOST.cve, error } }] })));
+  render(<SecurityChecks canManage />);
+  const host = within(await screen.findByTestId("checks-server/1"));
+  expect(host.getByText(`CVE-Prüfung unvollständig. ${error}`)).toBeInTheDocument();
+  expect(host.getByText("CVE-2026-1234")).toBeInTheDocument();
+  expect(host.queryByText(/CVE-Prüfung nicht abgeschlossen/)).toBeNull();
+});
+
+it("gibt bei ausschließlich übersprungenen Ubuntu-Meldungen keine Entwarnung", async () => {
+  const error = "2 Meldungen aus dem Ubuntu-Archiv übersprungen. Ungültiges JSON oder Meldungsformat.";
+  vi.stubGlobal("fetch", vi.fn(async () => json({ hosts: [{ ...HOST,
+    cve: { ...HOST.cve, status: "error", findings: [], counts: { high: 0, critical: 0 }, error },
+  }] })));
+  render(<SecurityChecks canManage />);
+  const host = within(await screen.findByTestId("checks-server/1"));
+  expect(host.queryByText("Keine Lücken, für die es eine Korrektur gibt.")).toBeNull();
+  expect(host.queryByText("0 kritisch")).toBeNull();
+  expect(host.queryByText("0 hoch")).toBeNull();
+  expect(host.getByText(`CVE-Prüfung nicht abgeschlossen. ${error}`)).toBeInTheDocument();
+});
+
 it("zeigt im Serverfilter nur den gewählten Server und keine Verwaltungsaktionen ohne Berechtigung", async () => {
   vi.stubGlobal("fetch", vi.fn(async () => json({ hosts: [HOST, { ...HOST, host_id: "other", host_name: "Zweiter Server" }] })));
   render(<HostFilter.Provider value="other"><SecurityChecks canManage={false} /></HostFilter.Provider>);

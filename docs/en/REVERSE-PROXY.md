@@ -14,7 +14,7 @@ the container. The `"8080:8080"` mapping publishes that port on all network addr
 proxy does not automatically close this direct HTTP route. Restrict the port mapping to match where your
 proxy runs ([section 6](#6-security-what-to-keep-in-mind)).
 
-Without a proxy you need none of this. Just leave the setting empty.
+Without a proxy you need none of this. Leave the setting empty.
 
 ## Contents
 
@@ -46,7 +46,7 @@ from addresses you explicitly enter as a **trusted proxy**. From everyone else t
 First set up your proxy so that you reach Nodvard Deck at the new address. The target is always the Nodvard Deck
 container on port **8080** (without HTTPS; the proxy handles that).
 
-The easiest and safest setup is to run the proxy and Nodvard Deck in the **same Docker network**. The proxy then
+If the proxy and Nodvard Deck run in the **same Docker network**, the proxy
 reaches Nodvard Deck by its container name, and the proxy's address is unambiguous (see section 3).
 
 ### Nginx Proxy Manager
@@ -141,7 +141,7 @@ the address of the Caddy container (or of the host Caddy runs on).
 
 ## 3. Find the proxy's address
 
-**The easiest way:** open Nodvard Deck through the proxy's new address and go to **Settings → System → Trusted proxy**
+Open Nodvard Deck through the proxy's new address and go to **Settings → System → Trusted proxy**
 („Einstellungen → System → Vertrauenswürdiger Proxy“). At the top it says how your request arrives right now, for
 example:
 
@@ -204,8 +204,8 @@ which is fine. So `0.0.0.0/0` ("trust everyone") is not possible. If you write a
 (`192.168.2.0/24`).
 
 If an entry means a network with more than 16 addresses (IPv4 larger than `/28`, IPv6 larger than `/124`), the card
-shows a yellow warning, even for private networks. Saving still works, but the single address of your proxy is the
-safest choice (section 6).
+shows a yellow warning, even for private networks. You can still save the entry. Using the single address of your
+proxy limits trust to that host (section 6).
 
 ## 5. Check that everything works
 
@@ -281,12 +281,11 @@ safest choice (section 6).
   only `127.0.0.1:8080:8080` as above). Otherwise, depending on your Docker setup, connections from other devices also
   arrive through the gateway and could fake their address. If you bind the port to `127.0.0.1`, connections from the
   host itself also show the gateway's address; that then only affects programs on that host.
-- The proxy should set `X-Forwarded-For` itself or append its address. Nginx Proxy Manager, Traefik and Caddy do so out
-  of the box. If a device sends a made-up address itself, it ends up to the left of the real one in the chain. Nodvard
-  Deck reads the chain from the right and takes the first address that is not entered itself; whatever is to the
-  left of it is not read. That holds as long as only your proxy is entered. If you enter a whole network, any device in
-  it can claim an address, because Nodvard Deck then keeps reading the chain to the left across all devices of that
-  network.
+- The first proxy overwrites `X-Forwarded-For` with the client's IP address and `X-Forwarded-Proto` with the protocol
+  the client used to connect. Each subsequent proxy appends the IP address of its immediate peer to `X-Forwarded-For`
+  and preserves the `X-Forwarded-Proto` header set by the first proxy. Trust only the proxies in the chain. Nodvard Deck
+  reads the address chain from the right up to the first address outside the trusted list. If you trust a whole network,
+  every address in that network counts as a proxy when Deck reads the chain.
 - The sign-in cookie gets `Secure` automatically as soon as the request came over HTTPS. The environment variable
   `NODVARD_DECK_COOKIE_SECURE` (`true`/`false`) still forces it if you need that.
 - Over HTTPS, Nodvard Deck sends `Strict-Transport-Security`. The browser remembers it for one year for the host

@@ -15,9 +15,8 @@ from .discovery import DiscoveredExtension
 
 logger = logging.getLogger("nodvard_deck.ext")
 
-MAX_HELPER_BYTES = 56 * 1024
-"""Größte erlaubte Datei: Das Skript reist base64-kodiert als ein `sh -c`-Argument mit (128 KiB), alle Module
-zusammen bleiben darunter."""
+MAX_HELPER_BYTES = 65 * 1024
+"""Maximale Rohgröße je Hilfsskript. Die Einrichtung prüft zusätzlich die Länge des gesamten Befehls."""
 SHEBANG = "#!/bin/sh"
 _ALLOWED_BYTES = frozenset(range(0x20, 0x7F)) | {0x0A, 0x09}
 """Druckbares ASCII, Zeilenumbruch und Tabulator; kein CR (mit Windows-Zeilenenden liefe das Skript auf dem Server

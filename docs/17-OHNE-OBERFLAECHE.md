@@ -158,7 +158,7 @@ sudo usermod -aG docker nodvard        # nur wo Docker läuft
 
 ## Root-Rechte ohne Passwort
 
-Für Root-Rechte ohne Passwort (siehe [Erst-Einrichtung, Anhang F](11-ERST-EINRICHTUNG.md#f-root-rechte-ohne-passwort-und-gruppe-docker) – praktisch root!):
+Für Root-Rechte ohne Passwort (siehe [Erst-Einrichtung, Anhang F](11-ERST-EINRICHTUNG.md#f-root-rechte-ohne-passwort-und-gruppe-docker), praktisch root):
 
 ```bash
 echo 'nodvard ALL=(root) NOPASSWD: ALL' > /tmp/nodvard-sudo

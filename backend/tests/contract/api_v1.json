@@ -6953,6 +6953,9 @@
          "state": {
           "type": "string"
          },
+         "transcoding_count": {
+          "type": "integer|null"
+         },
          "url": {
           "type": "null|string"
          },
@@ -8859,6 +8862,12 @@
     "200": {
      "fields": {
       "error": {
+       "type": "null|string"
+      },
+      "qr_text": {
+       "type": "null|string"
+      },
+      "qr_url": {
        "type": "null|string"
       },
       "text": {

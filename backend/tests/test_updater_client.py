@@ -425,12 +425,14 @@ def test_the_status_written_by_the_real_helper_channel_is_read_back(channel):
     helper_channel = helper_module("channel")
     versions = list(helper_module("policy").REQUEST_VERSIONS)
     doc = status_doc(request_versions=versions, results=[result()],
-                     previous={"version": "0.7.0", "until": int(time.time()) + 600})
+                     previous={"version": "0.7.0", "until": int(time.time()) + 600},
+                     action_wait_until=int(time.time()) + 120)
     with helper_channel.Channel(channel, expected_uid=os.getuid()) as writer:
         writer.setup()
         writer.write_status(doc)
     status = client.read_status(channel)
     assert status.present and status.doc["results"] == doc["results"]
+    assert status.doc["action_wait_until"] == doc["action_wait_until"]
     assert stat.S_IMODE(os.stat(channel / "status.json").st_mode) == 0o644
 
 
@@ -439,7 +441,7 @@ def test_the_status_written_by_the_real_helper_channel_is_read_back(channel):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("field", ["heartbeat_at", "previous", "busy", "results"])
+@pytest.mark.parametrize("field", ["heartbeat_at", "previous", "busy", "results", "action_wait_until"])
 def test_gigantic_numbers_make_the_status_invalid_instead_of_crashing(channel, field):
     huge = 10 ** 400  # passt in 16 KiB, ist aber als Zeit unbrauchbar (Ueberlauf beim Rechnen mit Gleitkommazahlen)
     changes = {
@@ -448,6 +450,7 @@ def test_gigantic_numbers_make_the_status_invalid_instead_of_crashing(channel, f
         "busy": {"state": "busy", "ready": False, "target": None,
                  "busy": {"id": REQUEST_ID, "action": "update", "step": "started", "since": huge}},
         "results": {"results": [result(finished_at=huge)]},
+        "action_wait_until": {"action_wait_until": huge},
     }[field]
     write_status(channel, status_doc(**changes))
     status = client.read_status(channel)

@@ -296,6 +296,51 @@ async def test_pause_and_resume_keep_their_action_types(client, db_session, test
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status, enabled, error", [
+    ("enabled", True, "Pi-hole hat die Pause nicht übernommen. Die Blockierung ist weiter aktiv."),
+    ("failed", None, "Pi-hole hat die Pause nicht bestätigt. Der Blockierungszustand ist unbekannt."),
+    ("unknown", None, "Pi-hole hat die Pause nicht bestätigt. Der Blockierungszustand ist unbekannt."),
+])
+async def test_pause_reports_unconfirmed_blocking(client, db_session, test_settings, status, enabled, error):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers)
+    fake.overrides["/api/dns/blocking"] = lambda request: httpx.Response(200, json={"blocking": status, "timer": None})
+
+    proposed = (await client.post("/api/v1/ext/pihole/pause", json={"minutes": 15}, headers=headers)).json()
+    approved = await _approve(client, headers, proposed["action_id"])
+
+    assert approved["status"] == "failed", approved
+    result = approved["result"]
+    assert result["error"] == error
+    assert not result.get("output")
+    assert result["detail"]["blocking"] == {"status": status, "enabled": enabled, "timer_s": None}
+    if enabled is None:
+        assert "weiter aktiv" not in result["error"]
+    posted = [r for r in fake.requests if r.url.path == "/api/dns/blocking" and r.method == "POST"]
+    assert [_body(r) for r in posted] == [{"blocking": False, "timer": 900}]
+
+
+@pytest.mark.asyncio
+async def test_pause_without_timer_warns_that_automatic_return_is_unconfirmed(client, db_session, test_settings):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers)
+    fake.overrides["/api/dns/blocking"] = lambda request: httpx.Response(200, json={"blocking": "disabled"})
+
+    proposed = (await client.post("/api/v1/ext/pihole/pause", json={"minutes": 15}, headers=headers)).json()
+    approved = await _approve(client, headers, proposed["action_id"])
+
+    assert approved["status"] == "succeeded", approved
+    assert approved["result"]["output"] == (
+        "Pi-hole-Blockierung für 15 Minuten pausiert. Achtung: Pi-hole meldet keine Restzeit. "
+        "Die automatische Rückkehr der Blockierung ist nicht bestätigt. "
+        "Falls sie nicht von selbst zurückkommt, bitte „Fortsetzen“ drücken."
+    )
+    assert approved["result"]["detail"]["blocking"] == {"status": "disabled", "enabled": False, "timer_s": None}
+    posted = [r for r in fake.requests if r.url.path == "/api/dns/blocking" and r.method == "POST"]
+    assert [_body(r) for r in posted] == [{"blocking": False, "timer": 900}]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("minutes", [0, 7, 1440, -5])
 async def test_pause_route_only_accepts_the_fixed_lengths(client, db_session, test_settings, minutes):
     headers, _ = await _enable(client, db_session, test_settings)

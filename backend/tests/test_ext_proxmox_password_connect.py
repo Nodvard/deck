@@ -1748,12 +1748,11 @@ async def test_old_deck_tokens_are_listed_with_the_command_to_remove_them(client
     state = fake_pve["state"]
     for name in ("deck", "deck-2", "skript"):
         _old_token(state, name)
-    _old_token(state, "deck", user="nodvard-backup@pve")
-    token = await _owner_with_proxmox(client, db_session, test_settings)
-    r = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"])
+    token = await _owner_with_proxmox(client, db_session, test_settings, backups=[])
+    r = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], backups=False)
     assert r.status_code == 200, r.text
     assert r.json()["connection"]["token_id"] == "nodvard@pve!deck-3"
-    # Fremde Tokens nie; die von Proxmox-Backups nicht, solange das Modul aus ist (sie koennten dort stecken).
+    # Das Namensmuster erfasst auch manuell angelegte Tokens.
     assert r.json()["old_tokens"] == [
         {"token_id": "nodvard@pve!deck", "user": "nodvard@pve", "name": "deck", "privsep": True,
          "command": "pveum user token remove nodvard@pve deck"},
@@ -1767,9 +1766,12 @@ async def test_old_deck_tokens_are_listed_with_the_command_to_remove_them(client
     listed = await client.get("/api/v1/ext/proxmox/connections/pve1/old-tokens", headers=_h(token))
     assert listed.status_code == 200, listed.text
     assert [t["token_id"] for t in listed.json()["tokens"]] == ["nodvard@pve!deck", "nodvard@pve!deck-2"]
-    assert listed.json()["backups_checked"] is False
+    assert listed.json()["backups_checked"] is True
     new_requests = state["requests"][before:]
-    assert [(m, p) for m, p, _f in new_requests] == [("GET", "/api2/json/access/users/nodvard@pve")]
+    assert [(m, p) for m, p, _f in new_requests] == [
+        ("GET", "/api2/json/access/users/nodvard@pve"),
+        ("GET", "/api2/json/access/users/nodvard-backup@pve"),
+    ]
     assert ("nodvard@pve!deck-3", "GET", "/api2/json/access/users/nodvard@pve") in state["token_requests"]
     assert state["deleted_tokens"] == []
 
@@ -1787,6 +1789,26 @@ async def test_old_tokens_skip_the_ones_still_used_by_backups(client, db_session
     listed = await client.get("/api/v1/ext/proxmox/connections/pve1/old-tokens", headers=_h(token))
     assert listed.json()["backups_checked"] is True
     assert [t["token_id"] for t in listed.json()["tokens"]] == ["nodvard@pve!deck", "nodvard-backup@pve!deck"]
+
+
+@pytest.mark.asyncio
+async def test_old_tokens_skip_shared_token_when_backups_is_disabled(client, db_session, test_settings, fake_pve):
+    base_url = fake_pve["base_url"]
+    _old_token(fake_pve["state"], "deck")
+    shared = {"name": "pve1", "base_url": base_url, "token_id": "nodvard@pve!deck"}
+    token = await _owner_with_proxmox(client, db_session, test_settings, connections=[shared], backups=[shared])
+    disabled = await client.post("/api/v1/extensions/backups/disable", headers=_h(token))
+    assert disabled.status_code == 200, disabled.text
+    assert (await _backups_settings(db_session))["connections"] == [shared]
+
+    r = await _connect(client, token, base_url, fingerprint=fake_pve["fingerprint"], backups=False)
+    assert r.status_code == 200, r.text
+    assert r.json()["connection"]["token_id"] == "nodvard@pve!deck-2"
+    listed = await client.get("/api/v1/ext/proxmox/connections/pve1/old-tokens", headers=_h(token))
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["backups_checked"] is False
+    assert r.json()["old_tokens"] == []
+    assert listed.json()["tokens"] == []
 
 
 @pytest.mark.asyncio
@@ -2014,6 +2036,36 @@ async def test_replacing_the_backups_token_asks_for_the_deck_password(client, db
     done = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], current_password=OWNER_PASSWORD)
     assert done.status_code == 200, done.text
     assert done.json()["backups"]["replaced_token_id"] == "nodvard-backup@pve!alt"
+
+
+@pytest.mark.asyncio
+async def test_a_late_secret_conflict_reports_the_new_user_left_in_proxmox(
+    client, db_session, test_settings, fake_pve, monkeypatch,
+):
+    token = await _owner_with_proxmox(client, db_session, test_settings)
+    http = get_extension_runtime().loaded["proxmox"].ctx.http
+    request = http.request
+
+    async def store_during_setup(method, url, **kwargs):
+        if method == "POST" and url.endswith("/access/users/nodvard@pve/token/deck"):
+            await _own_secret("proxmox", "proxmox-token:pve1", "alter-wert")
+        return await request(method, url, **kwargs)
+
+    monkeypatch.setattr(http, "request", store_during_setup)
+    response = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"])
+
+    assert response.status_code == 409, response.text
+    body = response.json()
+    assert body["code"] == "secret_unconfirmed"
+    assert fake_pve["state"]["tokens"] == {}
+    assert fake_pve["state"]["deleted_tokens"] == ["nodvard@pve!deck"]
+    assert "nodvard@pve" in fake_pve["state"]["users"]
+    assert "Benutzer nodvard@pve" in body["created"]
+    assert "Benutzer nodvard@pve" in body["detail"]
+    assert "Das bleibt bestehen, ein neuer Versuch nutzt es weiter." in body["detail"]
+    assert "Der neue Token wurde in Proxmox wieder entfernt." in body["detail"]
+    assert (await _settings(db_session))["connections"] == []
+    assert await _stored_secret("proxmox", "proxmox-token:pve1") == "alter-wert"
 
 
 @pytest.mark.asyncio

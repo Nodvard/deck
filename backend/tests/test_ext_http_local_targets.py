@@ -709,9 +709,9 @@ def test_websockets_starts_at_the_version_with_the_hook():
 def test_shield_ai_errors_pass_the_advice_on(ext_import):
     ollama = ext_import("shield", "nodvard_deck_ext_shield.ollama")
     openai_compat = ext_import("shield", "nodvard_deck_ext_shield.openai_compat")
-    blocked = OutboundLocalDenied("shield", "127.0.1.1", "ki")
-    assert ollama._unreachable_text(blocked).startswith(HOME)
-    assert str(openai_compat._network_error(blocked)).startswith(HOME)
+    blocked = OutboundLocalDenied("shield", "0.0.0.0")
+    assert ollama._unreachable_text(blocked) == str(blocked)
+    assert str(openai_compat._network_error(blocked)) == str(blocked)
     for permission in ("net.outbound.insecure_tls", "net.outbound:nas.test"):
         other = PermissionDenied("shield", permission)
         assert "Permission" not in ollama._unreachable_text(other)
@@ -805,6 +805,39 @@ async def test_shield_with_a_placeholder_address_gets_no_ban_on_127_0_0_1(ext_im
         await handle.aclose()
     text = ollama._unreachable_text(caught.value)
     assert text.startswith(PLACEHOLDER) and "127.0.0.1" not in text.split(":")[0]
+
+
+@pytest.mark.parametrize("provider", ["ollama", "openai_compat"])
+async def test_shield_connection_test_recommends_loopback_or_https(ext_import, resolve_to, provider):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    ai = ext_import("shield", "nodvard_deck_ext_shield.ai")
+    resolve_to({"mein-server": ["127.0.1.1"]})
+    manifest = load_manifest(REPO / "extensions" / "shield" / "extension.toml")
+    handle = HttpHandle(_PermissionChecker("shield", manifest.permissions), manifest.permissions)
+    url = "http://mein-server:11434"
+    ctx = SimpleNamespace(
+        http=handle,
+        settings=SimpleNamespace(get=AsyncMock(return_value={
+            "ai_provider": provider, f"{provider}_url": url, f"{provider}_model": "demo",
+        })),
+        secrets=SimpleNamespace(exists=AsyncMock(return_value=False)),
+    )
+    try:
+        with pytest.raises(OutboundLocalDenied) as caught:
+            await handle.get(f"{url}/api/tags")
+        result = await ai.test_connection(ctx, "primary")
+    finally:
+        await handle.aclose()
+    expected = f"{HOME_OR_DNS}: 'mein-server' zeigt auf 127.0.1.1, also auf eine Adresse von Deck selbst."
+    assert str(caught.value) == expected
+    assert result["ok"] is False and result["error_code"] == "unreachable"
+    message = result["message"]
+    assert "127.0.1.1" in message
+    assert HOME not in message
+    assert "127.0.0.1 oder ::1" in message
+    assert "im Heimnetz HTTPS" in message
 
 
 class _Refusing:

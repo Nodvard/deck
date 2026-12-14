@@ -108,7 +108,7 @@ a password (Nodvard Deck then runs the same command).
   watch of Nodvard Shield; they call `docker` without sudo. The group is only entered if it exists on the server. For a
   server tagged only `docker-bedienen` the page does not offer the group; the helper script is enough there.
 
-Without either tick box you get the **lean variant**: its own user, key only, no root rights. That is enough for
+Without either tick box you get the **setup without root rights**: its own user, key only. That is enough for
 Terminal, Files and Scripts.
 
 ## What the "Root rights" tick box does exactly
@@ -284,7 +284,7 @@ Back to a full Docker server: set the tag `docker` again and run the setup comma
 
 ## Proxmox nodes and existing users
 
-**Proxmox nodes:** There, Nodvard Deck is easiest to log in directly as `root` (enter user `root` when generating).
+**Proxmox nodes:** You can sign in directly as `root` (enter user `root` when generating).
 Then it needs neither sudo nor tick boxes. The key ends up in `/root/.ssh/authorized_keys`, which on Proxmox is a link
 into the cluster folder – so it then applies on **all nodes of the cluster**.
 

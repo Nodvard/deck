@@ -717,6 +717,70 @@ def test_rate_limit_after_an_update_and_a_second_update_later(env):
     assert env.lab.protect("0.7.0") is None and env.lab.protect("0.7.1") is not None  # der ersetzte Slot gibt frei
 
 
+def test_a_long_pull_keeps_the_rollback_wait_after_switching(env):
+    env.lab.release("0.7.1")
+
+    def pull(request):
+        env.clock.t += policy.ACTION_INTERVAL_S + 60
+        return env.world.answer(request)
+
+    env.fake.route("POST", "/images/create", pull)
+    env.start()
+    update = env.request()
+    env.next_round()
+    assert env.outcome(update) == ("applied", None)
+    switched_at = NOW + 5 + policy.ACTION_INTERVAL_S + 60
+    assert env.status()["action_wait_until"] == switched_at + policy.ACTION_INTERVAL_S
+    installed = env.lab.only_deck()["Id"]
+    rollback = env.request("rollback", "0.7.0")
+    env.next_round()
+    assert env.outcome(rollback) == ("refused", policy.RATE_LIMITED)
+    assert env.lab.only_deck()["Id"] == installed
+
+
+@pytest.mark.parametrize(("image", "code"), [
+    ({"label": "0.7.2"}, policy.TAG_NOT_ON_VERSION),
+    ({"Architecture": "arm64"}, policy.PLATFORM_MISMATCH),
+])
+def test_refusal_after_a_pull_limits_further_requests_after_restart(env, image, code):
+    env.lab.release("0.7.1", **image)
+    env.start()
+    first = env.request()
+    env.tick(NOW + 5)
+    assert env.outcome(first) == ("refused", code)
+    assert len(env.fake.calls("POST", "/images/create")) == 1
+    assert saved_state(env)["actions"] == [NOW + 5]
+    env.restart()
+    env.start(NOW + 10)
+    later = NOW + 5 + policy.ACTION_INTERVAL_S
+    second = env.request(created_at=later - 1)
+    env.tick(later - 1)
+    assert env.outcome(second) == ("refused", policy.RATE_LIMITED)
+    assert len(env.fake.calls("POST", "/images/create")) == 1
+    third = env.request(created_at=later)
+    env.tick(later)
+    assert env.outcome(third) == ("refused", code)
+    assert len(env.fake.calls("POST", "/images/create")) == 2
+    assert saved_state(env)["actions"] == [later]
+    assert env.lab.only_deck()["Id"] == env.lab.old_id
+
+
+def test_status_shows_the_wait_after_a_refused_pull_and_restart(env):
+    env.lab.release("0.7.1", label="0.7.2")
+    env.start()
+    assert env.status()["action_wait_until"] is None
+    first = env.request()
+    env.tick(NOW + 5)
+    assert env.outcome(first) == ("refused", policy.TAG_NOT_ON_VERSION)
+    until = NOW + 5 + policy.ACTION_INTERVAL_S
+    assert env.status()["action_wait_until"] == until
+    env.restart()
+    env.start(until - 1)
+    assert env.status()["action_wait_until"] == until
+    env.tick(until)
+    assert env.status()["action_wait_until"] is None
+
+
 def test_a_signed_update_pulls_exactly_the_released_digest(env):
     new_image, digest = env.lab.release("0.7.1")
     env.start()

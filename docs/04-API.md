@@ -1057,7 +1057,12 @@ zusätzlich `totp_code`, den aktuellen sechsstelligen Code aus der App (Wiederhe
   legt Anforderungen (Aktion, Version und, wenn der Helfer es annimmt, den Digest) unter `requests/` ab. Fehlt der Ordner, gibt es keinen Helfer (`present: false`,
   `reason: missing`). Eingeschaltet wird der Helfer mit einer eigenen Compose-Datei
   ([deploy/README „Update-Helfer“](../deploy/README.md#update-helfer)). Verbindlich entscheidet immer der Helfer;
-  was das Dashboard vorher prüft, sorgt für eine klare Antwort. Gezogen wird immer der Digest, auf den das bewegliche
+  was das Dashboard vorher prüft, sorgt für eine klare Antwort. Der Helfer meldet in `status.json` mit
+  `action_wait_until` das Ende der gemeinsamen Wartezeit für Update und Rückweg als Unix-Zeit in Sekunden
+  oder `null`, wenn sie abgelaufen ist. Die zehn Minuten beginnen vor dem Image-Abruf und erneut vor dem
+  Containerwechsel. Solange die gemeldete Frist läuft, antworten `apply` und `rollback` mit `429 rate_limited`
+  und `Retry-After` in Sekunden. Fehlt das Feld bei einem älteren Helfer, gilt die lokale Drosselung des Dashboards.
+  Gezogen wird immer der Digest, auf den das bewegliche
   Tag im offiziellen Repository gerade zeigt; ein Digest in der Anforderung muss derselbe sein (`digest_changed`), er
   wählt nichts aus. Ein Update per Knopf gibt es nur mit Freigabe aus der Update-Suche (`approved`, sonst `409`
   `not_released`). Deck sendet Updates nur als `v: 3` mit Release-Freigabe und eigener Signatur
@@ -1584,6 +1589,8 @@ Der Serverstand enthält:
 | `external` | `null` vor der ersten Außenprüfung, sonst `{status, checked_at, open_ports[], new_ports[], certificates[], warnings[], error}` |
 
 Zeitangaben sind Unix-Sekunden. `cve.status` ist `ok`, `error` oder `unsupported`.
+Bei einer unvollständigen Prüfung ohne Funde ist der Status `error`. Liegen bereits Funde vor, liefert Shield diese
+mit `ok` und einem Hinweis auf die unvollständige Prüfung in `error`.
 Ein CVE-Fund enthält `{package, installed_version, cve, severity, fixed_version}`.
 `severity` ist `critical`, `high`, `medium`, `low` oder `unknown`; `fixed_version` ist ohne bekannte Behebung `null`.
 `counts` enthält `high` und `critical` als Anzahl der Paket/CVE-Funde dieser Schwere.
@@ -1680,8 +1687,9 @@ bestätigten Fingerabdruck und bleibt aus, wenn sie aus war), `old_tokens` (wie 
 Benutzer (`nodvard@pve`, dazu `nodvard-backup@pve`, wenn Proxmox-Backups gefragt werden konnte), `tokens` je
 `{token_id, user, name, privsep, command}` – nur Tokens dieser Benutzer mit den Namen, die Nodvard Deck vergibt
 (`deck…`), die keine Verbindung mehr benutzt; `command` ist der `pveum`-Befehl zum Löschen. `privsep_off`: Tokens
-dieser Benutzer ohne Privilegientrennung. `backups_checked`: ob Proxmox-Backups gefragt werden konnte (sonst zählen
-dessen Tokens nie als alt). `404` unbekannte Verbindung, `502` Proxmox nicht lesbar.
+dieser Benutzer ohne Privilegientrennung. `backups_checked`: ob Proxmox-Backups gefragt werden konnte. Bei `false`
+bleiben `tokens` und `old_tokens` leer, weil beide Module dieselbe Token-ID nutzen können.
+`404` unbekannte Verbindung, `502` Proxmox nicht lesbar.
 
 **Fehler** (`connect…`): Body `{detail, code}`, dazu je nach Fall `certificate` (das Zertifikat, das der Server jetzt
 zeigt), `created` (was in Proxmox angelegt blieb), `leftover_token`/`leftover_tokens` (neue Tokens, die vielleicht in
@@ -1946,20 +1954,20 @@ Die alten Adressen `/ext/nexus-soc/…` antworten gleich (veraltet, siehe §7).
 ### Abo-Link für die ntfy-App (Erweiterung `ntfy`)
 
 ```
-GET /ext/ntfy/subscribe-link   → 200 {url, text, error}   Recht: extensions.manage
+GET /ext/ntfy/subscribe-link   → 200 {url, text, error, qr_url, qr_text}   Recht: extensions.manage
 ```
 
-Die Erweiterung `ntfy` heißt in der Oberfläche „Push-Nachrichten“. Die Route liefert den Link, mit dem die ntfy-App auf dem
-Handy das Thema des Dashboards abonniert; die Einstellungsseite macht daraus den QR-Code (`x-qr-url` in
-`settings.schema.json`). Die Route hat keine Parameter und rechnet aus den **gespeicherten** Einstellungen (`server_url`, `topic`),
-nicht aus ungespeicherten Eingaben. Der Link enthält nur Adresse, Port, Pfad und Thema, nie Zugangsdaten aus der Adresse, das
-Zugriffstoken oder ein anderes Geheimnis. Die Antwort ist immer `200`; lässt sich kein Link berechnen, steht ein Satz in
-`error` und kein Fehlerstatus.
+Die Erweiterung `ntfy` heißt in der Oberfläche „Push-Nachrichten“. Die Route liefert einen Abo-Link für die ntfy-App und
+eine Themenadresse für den QR-Code der Einstellungsseite (`x-qr-url` in `settings.schema.json`). Sie hat keine Parameter
+und berechnet beide Links aus den **gespeicherten** Einstellungen (`server_url`, `topic`). Beide Links sind frei von
+Zugangsdaten, Zugriffstoken und anderen Geheimnissen. Auch wenn kein Link berechnet werden kann, antwortet die Route mit `200`.
 
 - `url`: `ntfy://<Server>[:<Port>][/<Pfad>]/<Thema>?display=Nodvard%20Deck`, bei einem `http://`-Server zusätzlich
   `secure=false` (sonst nimmt die App https an). Beispiel: `ntfy://ntfy.example.com/deck-alarme?display=Nodvard%20Deck`.
-- `text`: ein Satz, was man mit dem Code tut (Kamera darauf halten, die ntfy-App bietet das Abonnieren an).
-- `error`: ein Satz, wenn kein Link möglich ist; dann sind `url` und `text` `null`. Gründe: Adresse des Servers und/oder Thema
+- `text`: Hinweis zum Abonnieren mit dem App-Link in `url`.
+- `qr_url`: HTTP(S)-Themenadresse für den QR-Code, zum Beispiel `https://ntfy.example.com/deck-alarme`.
+- `qr_text`: Hinweis zum Öffnen der Themenadresse im Browser und zum manuellen Abonnieren in der ntfy-App.
+- `error`: ein Satz, wenn kein Link möglich ist. Dann sind `url`, `text`, `qr_url` und `qr_text` `null`. Gründe: Adresse des Servers und/oder Thema
   fehlen noch, die Adresse ist ungültig (etwa weder `http` noch `https`), oder es sind nur weitere Kanäle eingerichtet (Telegram,
   Discord usw.) und ntfy selbst nicht – der QR-Code gehört zu ntfy.
 

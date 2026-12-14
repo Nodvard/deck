@@ -70,7 +70,14 @@ echo @@mem; grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo
 echo @@disks; {DF_CMD}
 echo @@failed; {FAILED_UNITS_CMD}
 echo @@services; systemctl list-units --type=service --state=running --no-legend --plain 2>/dev/null | awk '{print $1}'
-echo @@updates; if command -v apt >/dev/null 2>&1; then LC_ALL=C apt list --upgradable 2>/dev/null | grep upgradable | cut -d' ' -f1; else echo @unsupported; fi
+echo @@updates
+if ! command -v apt >/dev/null 2>&1; then
+  echo @unsupported
+elif apt_output=$(LC_ALL=C apt list --upgradable 2>/dev/null); then
+  printf '%s\n' "$apt_output" | grep upgradable | cut -d' ' -f1
+else
+  echo @failed
+fi
 echo @@reboot; if [ -f /var/run/reboot-required ]; then echo yes; else echo no; fi
 echo @@kernels; ls -1 /boot/vmlinuz-* 2>/dev/null | sed 's#.*/vmlinuz-##'
 echo @@temp; cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null
@@ -259,7 +266,8 @@ def parse_system_info(text: str, *, host: Any = None) -> dict[str, Any]:
     disks = parse_disks(s.get("disks", []))
 
     updates_raw = s.get("updates", [])
-    if updates_raw[:1] == ["@unsupported"]:
+    update_status = _first(s, "updates")
+    if update_status in ("@unsupported", "@failed"):
         updates: list[dict[str, Any]] | None = None
     else:
         updates = [
@@ -275,7 +283,7 @@ def parse_system_info(text: str, *, host: Any = None) -> dict[str, Any]:
     kernel = _first(s, "kernel")
     newest_kernel = _newer_kernel(kernel, s.get("kernels", []))
 
-    return {
+    info = {
         "complete": "end" in s,
         "os": _first(s, "os"),
         "kernel": kernel,
@@ -299,6 +307,9 @@ def parse_system_info(text: str, *, host: Any = None) -> dict[str, Any]:
         "newest_kernel": newest_kernel,
         "temperature_c": None if lxc else temp,
     }
+    if update_status == "@failed":
+        info["updates_error"] = "Updates nicht abrufbar: Die Paketabfrage per SSH ist fehlgeschlagen."
+    return info
 
 
 def apply_thresholds(info: dict[str, Any], disk_percent: float, temp_c: float) -> None:
@@ -348,7 +359,11 @@ def summary_findings(info: dict[str, Any]) -> list[dict[str, str]]:
     elif info.get("reboot_required"):
         findings.append({"tone": "warn", "text": "Neustart nötig (nach Updates)"})
     security = [u for u in info.get("updates") or [] if u["security"]]
-    if security:
+    if info.get("updates_error"):
+        findings.append({"tone": "warn", "text": info["updates_error"]})
+    if ssh_security := info.get("ssh_security_updates"):
+        findings.append({"tone": "warn", "text": f"{len(ssh_security)} Sicherheits-Update(s) ausstehend (Quelle: SSH)"})
+    elif security:
         findings.append({"tone": "warn", "text": f"{len(security)} Sicherheits-Update(s) ausstehend"})
     if info.get("temperature_c") is not None and info["temperature_c"] >= info.get("temp_warn_c", 75):
         findings.append({"tone": "warn", "text": f"Temperatur {info['temperature_c']:.0f} °C"})

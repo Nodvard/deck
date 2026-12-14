@@ -11,6 +11,7 @@ Was passiert (alles oder nichts – vorher wird alles geprüft, erst dann geschr
    heutigen Datum (oder `--date`) und optional `--title`.
 2. Die Bruchstücke werden gelöscht (die README.md bleibt).
 3. Die Versionsnummer wird an allen Stellen angehoben: `backend/src/nodvard_deck/version.py`,
+   `deploy/nodvard-dock/compose.yml`,
    `backend/pyproject.toml`, `frontend/package.json`, die beiden Wurzel-Einträge in
    `frontend/package-lock.json` (sonst zeigt der nächste `npm install` einen Unterschied) und die
    Version des Update-Helfers (`deploy/updater/nodvard_deck_updater/__init__.py`, er wird mit jedem
@@ -62,6 +63,7 @@ from nodvard_deck.changelog import (  # noqa: E402
 )
 
 PATCH_KINDS = ("behoben", "sicherheit")
+DOCK_COMPOSE_PATH = "deploy/nodvard-dock/compose.yml"
 
 
 class ReleaseError(Exception):
@@ -124,6 +126,10 @@ class Tree:
     def package_lock(self) -> Path:
         return self.root / "frontend" / "package-lock.json"
 
+    @property
+    def dock_compose(self) -> Path:
+        return self.root / DOCK_COMPOSE_PATH
+
 
 # --- Versionsstellen lesen und anheben -----------------------------------------------
 
@@ -132,6 +138,7 @@ _PYPROJECT_PROJECT_RE = re.compile(r"(?ms)^\[project\][^\n]*\n(.*?)(?=^\[|\Z)")
 _PYPROJECT_VERSION_RE = re.compile(r'(?m)^(version\s*=\s*")([^"]*)(")')
 _JSON_VERSION_RE = re.compile(r'(?m)^(  "version":\s*")([^"]*)(")')
 _LOCK_ROOT_RE = re.compile(r'(?s)("packages":\s*\{\s*"":\s*\{.*?"version":\s*")([^"]*)(")')
+_DOCK_IMAGE_RE = re.compile(r'(?m)^([ \t]*image: ghcr\.io/nodvard/dock:)([^\s]+)([ \t]*\r?)$')
 
 
 def _read(path: Path) -> str:
@@ -176,6 +183,9 @@ def read_versions(tree: Tree) -> dict[str, str | None]:
         top, root_pkg = _lock_versions(_read(tree.package_lock))
         found["frontend/package-lock.json"] = top
         found["frontend/package-lock.json (packages)"] = root_pkg
+    if tree.dock_compose.exists():
+        match = _DOCK_IMAGE_RE.search(_read(tree.dock_compose))
+        found[DOCK_COMPOSE_PATH] = match.group(2) if match else None
     return found
 
 
@@ -193,9 +203,10 @@ def released_versions(tree: Tree) -> list[Release]:
 
 
 def current_version(tree: Tree) -> str:
-    """Die aktuelle Version – nur, wenn ALLE Stellen (auch die neueste Versionsdatei)
-    dieselbe nennen. Sonst weiß niemand, von welcher Nummer aus hochgezählt wird."""
+    """Alle Versionsangaben müssen dieselbe Version nennen. Älteres Dock-Compose nutzt `latest`."""
     found = read_versions(tree)
+    if found.get(DOCK_COMPOSE_PATH) == "latest":
+        del found[DOCK_COMPOSE_PATH]
     released = released_versions(tree)
     if released:
         newest = max(released, key=lambda r: parse_version(r.version))
@@ -234,6 +245,9 @@ def bumped_files(tree: Tree, version: str) -> dict[Path, str]:
         lock = _read(tree.package_lock)
         lock = _sub_once(_JSON_VERSION_RE, lock, version, "package-lock.json")
         out[tree.package_lock] = _sub_once(_LOCK_ROOT_RE, lock, version, "package-lock.json (packages)")
+
+    if tree.dock_compose.exists():
+        out[tree.dock_compose] = _sub_once(_DOCK_IMAGE_RE, _read(tree.dock_compose), version, "Dock-Compose")
 
     # Gegenprobe im Speicher: jede Stelle muss danach die neue Nummer nennen.
     if _VERSION_PY_RE.search(out[tree.version_py]).group(2) != version:  # type: ignore[union-attr]

@@ -7,8 +7,10 @@ import codecs
 import json
 import re
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from bisect import bisect_left
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
 from dataclasses import dataclass
+from itertools import combinations
 from typing import Any
 from urllib.parse import quote, quote_plus
 
@@ -28,8 +30,22 @@ CUT = " … (Zeile gekürzt)"
 MAX_STREAMS_PER_BOT = 3
 BUSY = "Am Bot läuft gerade eine Aktion. Öffne den Live-Log gleich noch einmal."
 CHANGED = "Die Geheimnisse des Bots wurden geändert. Wähle erst „Anwenden“, dann gibt es wieder einen Live-Log."
-# Farbcodes, Steuerzeichen und unsichtbare Zeichen: Sie könnten einen Geheimwert sonst in zwei Hälften teilen.
-_CONTROL_RE = re.compile("\x1b\\[[0-?]*[ -/]*[@-~]|[\x00-\x08\x0a-\x1f\x7f-\x9f\u00ad\u200b-\u200f\u2060\ufeff]")
+_MAX_AMBIGUOUS_CSI = 4
+_CSI_START = r"(?:\x1b\[|\x9b)"
+_CSI_PREFIX = r"[\x30-\x3f]*[\x20-\x2f]*"
+_CSI_FINAL = r"[\x40-\x7e]"
+_CSI_BODY = _CSI_PREFIX + _CSI_FINAL
+_CONTROL_CHARS = "".join(map(chr, (
+    *range(0x00, 0x09), *range(0x0A, 0x20), *range(0x7F, 0xA0), *range(0x200B, 0x2010),
+))) + "\u00ad\u2060\ufeff"
+_CONTROL_CHAR = "[" + re.escape(_CONTROL_CHARS) + "]"
+_CONTROL_RE = re.compile(_CSI_START + _CSI_BODY + r"|" + _CONTROL_CHAR)
+_CSI_TAIL_RE = re.compile(_CSI_START + _CSI_PREFIX + r"\Z")
+_LOG_CONTROL_RE = re.compile(
+    r"\x1b\[" + _CSI_BODY
+    + r"|\x9b(?:[\x21-\x3f][\x30-\x3f]*[\x21-\x2f]*" + _CSI_FINAL + r"|(?P<short>[HJKm]))"
+    + r"|" + _CONTROL_CHAR
+)
 
 
 class LogRefused(Exception):
@@ -82,6 +98,41 @@ def _lower(text: str) -> str:
     return low if len(low) == len(text) else "".join(c.lower() if len(c.lower()) == 1 else c for c in text)
 
 
+def _strip_csi_tail(raw: str) -> str:
+    # Wagenrückläufe können auch innerhalb einer offenen CSI-Folge stehen.
+    return _CSI_TAIL_RE.sub("", raw.replace("\r", "").rstrip(_CONTROL_CHARS))
+
+
+def _log_controls(raw: str) -> Iterator[tuple[int, int]]:
+    """Lässt bei mehrdeutigem Kurz-CSI den Anfang eines sichtbaren Wortes stehen."""
+    pos = 0
+    previous = ""
+    for match in _LOG_CONTROL_RE.finditer(raw):
+        start, stop = match.span()
+        if start > pos:
+            previous = raw[start - 1]
+        if match["short"] and not (previous.isalnum() or previous == "_"):
+            following = raw[stop:stop + 1]
+            if following.isalnum() or following == "_":
+                stop -= 1
+        yield start, stop
+        pos = stop
+
+
+def _log_view(raw: str, controls: Iterable[tuple[int, int]]) -> tuple[str, list[int]]:
+    """Entfernt Steuerzeichen und merkt die ursprünglichen Positionen."""
+    parts: list[str] = []
+    positions: list[int] = []
+    pos = 0
+    for start, stop in controls:
+        parts.append(raw[pos:start])
+        positions.extend(range(pos, start))
+        pos = stop
+    parts.append(raw[pos:])
+    positions.extend(range(pos, len(raw)))
+    return "".join(parts), positions
+
+
 class Redactor:
     """Ersetzt bekannte Geheimwerte, auch in anderer Groß- und Kleinschreibung oder kodiert."""
 
@@ -91,16 +142,20 @@ class Redactor:
         self._patterns = sorted({_lower(form) for value in usable for form in _variants(value)}, key=lambda p: (-len(p), p))
         self.longest = len(self._patterns[0]) if self._patterns else 0
 
-    def redact(self, text: str, limit: int | None = None) -> str:
-        """Schwärzt `text`; mit `limit` endet die Ausgabe an dieser Stelle des Originals."""
-        end = len(text) if limit is None else max(0, min(limit, len(text)))
+    def _spans(self, text: str, end: int) -> Iterator[tuple[int, int]]:
+        """Findet Geheimwerte, die vor `end` anfangen."""
         low = _lower(text)
-        found: list[tuple[int, int]] = []
         for pattern in self._patterns:
             at = low.find(pattern)
             while 0 <= at < end:
-                found.append((at, at + len(pattern)))
+                yield at, at + len(pattern)
                 at = low.find(pattern, at + 1)
+
+    def redact(self, text: str, limit: int | None = None, *, extra_spans: Iterable[tuple[int, int]] = ()) -> str:
+        """Schwärzt `text` und kürzt ihn bei `limit`."""
+        end = len(text) if limit is None else max(0, min(limit, len(text)))
+        found = list(extra_spans)
+        found.extend(self._spans(text, end))
         # Treffer, die sich überlappen, werden ein Block; sonst bliebe vom zweiten ein Rest stehen.
         spans: list[list[int]] = []
         for start, stop in sorted(found):
@@ -120,29 +175,38 @@ class LineReader:
 
     def __init__(self, redactor: Redactor) -> None:
         self._redactor = redactor
-        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape")
         self._buffer = ""
         self._skipping = False
+
+    def _decode(self, chunk: bytes, *, final: bool = False) -> str:
+        # Gültiges UTF-8 hat Vorrang. Ein einzelnes CSI-Byte bleibt für die Bereinigung erhalten.
+        text = self._decoder.decode(chunk, final=final).replace("\udc9b", "\x9b")
+        return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
     def feed(self, chunk: bytes) -> list[str]:
         return [self.render(line) for line in self.split(chunk)]
 
     def split(self, chunk: bytes) -> list[tuple[str, bool]]:
         """Fertige Zeilen noch ungeschwärzt, je mit der Angabe, ob die Zeile ganz gelesen ist."""
-        self._buffer += self._decoder.decode(chunk)
+        self._buffer += self._decode(chunk)
         lines: list[tuple[str, bool]] = []
         while (end := self._buffer.find("\n")) >= 0:
             raw, self._buffer = self._buffer[:end], self._buffer[end + 1:]
             if self._skipping:
                 self._skipping = False
             else:
-                lines.append((_CONTROL_RE.sub("", raw), True))
+                lines.append((raw, True))
         if self._skipping:
             self._buffer = ""
         elif self._buffer:
-            cleaned = _CONTROL_RE.sub("", self._buffer)
-            if len(cleaned) >= MAX_LINE + self._redactor.longest or len(self._buffer) > _RAW_CAP:
-                lines.append((cleaned, False))
+            raw = _strip_csi_tail(self._buffer)
+            if "\x9b" in raw:
+                size = len(raw) - sum(stop - start for start, stop in _log_controls(raw))
+            else:
+                size = len(_LOG_CONTROL_RE.sub("", raw))
+            if size >= MAX_LINE + self._redactor.longest or len(self._buffer) > _RAW_CAP:
+                lines.append((self._buffer, False))
                 self._buffer, self._skipping = "", True
         return lines
 
@@ -150,18 +214,57 @@ class LineReader:
         return [self.render(line) for line in self.rest()]
 
     def rest(self) -> list[tuple[str, bool]]:
-        rest, self._buffer = self._buffer + self._decoder.decode(b"", final=True), ""
+        rest, self._buffer = self._buffer + self._decode(b"", final=True), ""
         if self._skipping or not rest:
             return []
-        return [(_CONTROL_RE.sub("", rest), True)]
+        return [(rest, True)]
 
     def render(self, line: tuple[str, bool]) -> str:
-        text, complete = line
-        if complete and len(text) <= MAX_LINE:
-            return self._redactor.redact(text)
+        raw, complete = line
+        raw = raw.replace("\r", "") if complete else _strip_csi_tail(raw)
+        visible: list[int] = []
+        if "\x9b" in raw:
+            text, visible = _log_view(raw, _log_controls(raw))
+        else:
+            text = _LOG_CONTROL_RE.sub("", raw)
         # Eine abgeschnittene Zeile zeigt nur, was sicher vor einem angefangenen Geheimwert liegt.
-        limit = MAX_LINE if complete else min(MAX_LINE, len(text) - self._redactor.longest + 1)
-        return self._redactor.redact(text, limit) + CUT
+        limit = min(MAX_LINE, len(text))
+        if not complete:
+            limit = min(limit, max(0, len(text) - self._redactor.longest + 1))
+        rendered = (
+            self._redact_csi(raw, text, visible, limit, complete)
+            if self._redactor.count and visible and limit else self._redactor.redact(text, limit)
+        )
+        return rendered + CUT if not complete or len(text) > MAX_LINE else rendered
+
+    def _redact_csi(self, raw: str, text: str, visible: list[int], limit: int, complete: bool) -> str:
+        controls = [match.span() for match in _CONTROL_RE.finditer(raw)]
+        ambiguous = [start for start, stop in controls if stop > start + 1 and raw[start] == "\x9b"]
+        # Die Zahl der Lesarten verdoppelt sich mit jeder mehrdeutigen Folge.
+        if len(ambiguous) > _MAX_AMBIGUOUS_CSI:
+            return MASK
+        if not complete:
+            _, shortest = _log_view(raw, controls)
+            safe = len(shortest) - self._redactor.longest + 1
+            if safe <= 0:
+                return ""
+            limit = min(limit, bisect_left(visible, shortest[safe - 1] + 1))
+
+        raw_limit = visible[limit] if limit < len(visible) else len(raw)
+        extra: list[tuple[int, int]] = []
+        for count in range(len(ambiguous) + 1):
+            for literal in combinations(ambiguous, count):
+                alternate, positions = _log_view(
+                    raw, ((start, start + 1 if start in literal else stop) for start, stop in controls),
+                )
+                if positions == visible:
+                    continue
+                for start, stop in self._redactor._spans(alternate, bisect_left(positions, raw_limit)):
+                    first = bisect_left(visible, positions[start])
+                    last = bisect_left(visible, positions[stop - 1] + 1)
+                    if first < min(last, limit):
+                        extra.append((first, last))
+        return self._redactor.redact(text, limit, extra_spans=extra)
 
 
 async def read_secrets(ctx: Any, bot: str, entry: dict[str, Any]) -> dict[str, str]:

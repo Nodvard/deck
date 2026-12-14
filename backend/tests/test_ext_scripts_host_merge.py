@@ -34,7 +34,7 @@ async def test_existing_script_keeps_target_after_host_merge(tmp_path, db_sessio
         tmp_path / "scripts", ext_id="scripts", settings=test_settings,
         permissions=[
             "hosts.read", "hosts.execute", "secrets.read:scripts-*", "schedule.register", "notify.send",
-            "audit.write", "actions.standing_approval",
+            "audit.write", "actions.standing_approval", "events.subscribe:action.executed",
         ],
     )
     extension = scripts_module.Extension()

@@ -71,17 +71,22 @@ function CheckedAt({ value, previous = false }: { value: number; previous?: bool
 
 function CveResults({ check }: { check: CveCheck | null }) {
   if (!check) return <p className="text-sm text-white/55">Noch keine CVE-Prüfung. Bekannte Sicherheitslücken wurden noch nicht abgeglichen.</p>;
-  const complete = check.status === "ok";
+  const hasResults = check.status === "ok";
+  const partial = hasResults && Boolean(check.error);
   return (
     <>
-      {!complete && <p className="text-sm text-amber-200">{check.status === "unsupported" ? "CVE-Prüfung für dieses System nicht verfügbar." : "CVE-Prüfung nicht abgeschlossen."} {check.error}</p>}
-      {complete && (
+      {!hasResults && <p className="text-sm text-amber-200">{check.status === "unsupported" ? "CVE-Prüfung für dieses System nicht verfügbar." : "CVE-Prüfung nicht abgeschlossen."} {check.error}</p>}
+      {partial && <p className="mb-3 text-sm text-amber-200">CVE-Prüfung unvollständig. {check.error}</p>}
+      {hasResults && (
         <>
-          <div className="mb-3 flex flex-wrap gap-2">
-            <Badge tone={check.counts.critical ? "bad" : "neutral"}>{check.counts.critical} kritisch</Badge>
-            <Badge tone={check.counts.high ? "bad" : "neutral"}>{check.counts.high} hoch</Badge>
-          </div>
-          {check.findings.length === 0 ? <p className="text-sm text-white/55">Keine Lücken, für die es eine Korrektur gibt.</p> : (
+          {(!partial || check.counts.critical > 0 || check.counts.high > 0) && (
+            <div className="mb-3 flex flex-wrap gap-2">
+              {(!partial || check.counts.critical > 0) && <Badge tone={check.counts.critical ? "bad" : "neutral"}>{check.counts.critical} kritisch</Badge>}
+              {(!partial || check.counts.high > 0) && <Badge tone={check.counts.high ? "bad" : "neutral"}>{check.counts.high} hoch</Badge>}
+            </div>
+          )}
+          {!partial && check.findings.length === 0 && <p className="text-sm text-white/55">Keine Lücken, für die es eine Korrektur gibt.</p>}
+          {check.findings.length > 0 && (
             <>
             {check.findings.some((finding) => finding.fixed_version) && (
               <p className="mb-2 text-xs text-white/50">Für Funde mit Korrekturversion gilt: Es gibt beim Hersteller der Distribution eine Korrektur, installiert ist eine ältere Version: aktualisieren oder, bei Altpaketen ohne Quelle, entfernen.</p>
@@ -103,7 +108,7 @@ function CveResults({ check }: { check: CveCheck | null }) {
           )}
         </>
       )}
-      {complete && check.unrated && (check.unrated.no_fix > 0 || check.unrated.undetermined > 0 || (check.unrated.foreign ?? 0) > 0) && (
+      {hasResults && check.unrated && (check.unrated.no_fix > 0 || check.unrated.undetermined > 0 || (check.unrated.foreign ?? 0) > 0) && (
         <p className="mt-3 text-xs text-white/50">
           Nicht gemeldet:
           {check.unrated.no_fix > 0 ? ` ${check.unrated.no_fix} Lücken ohne verfügbare Korrektur${check.unrated.unimportant > 0 ? ` (davon ${check.unrated.unimportant} von Debian als unbedeutend eingestuft)` : ""}.` : ""}

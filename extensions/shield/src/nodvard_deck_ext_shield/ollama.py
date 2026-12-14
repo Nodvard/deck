@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any, AsyncIterator
 from nodvard_sdk.errors import TargetAddressBlocked
 from nodvard_sdk.types import ConnectorHealth
 
+from .provider_errors import blocked_target_message
+
 if TYPE_CHECKING:
     from nodvard_sdk import ExtensionContext
 
@@ -49,7 +51,7 @@ def _unreachable_text(exc: BaseException) -> str:
 
     Der Ausnahmetext selbst bleibt draußen, httpx und h11 zitieren darin Teile der fremden Antwort."""
     if isinstance(exc, TargetAddressBlocked):
-        return str(exc)  # gesperrte Zieladresse: Satz des Kerns samt Rat
+        return blocked_target_message(exc)
     text = f"{type(exc).__name__} {exc}".lower()
     if "timeout" in text or "timed out" in text:
         return "Keine Antwort vom KI-Server – Adresse und Port prüfen."

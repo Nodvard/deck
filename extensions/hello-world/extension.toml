@@ -17,4 +17,5 @@ permissions = [
   "audit.write",
   "secrets.read:hello-*",
   "notify.send",
+  "events.publish:hello.tick",
 ]

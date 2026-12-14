@@ -461,6 +461,23 @@ describe("ActionsPage", () => {
     expect(screen.getByText("Testabschaltung")).toBeInTheDocument();
   });
 
+  it.each([true, false])("zeigt die vollständige Git-Quelle bei Freigaberecht %s", async (canApprove) => {
+    useAuthStore.setState({ accessToken: "tok", status: "authenticated", mfaToken: null, user: {
+      id: "u3", username: "gast", display_name: null, email: null, is_owner: false, locale: "de",
+      permissions: canApprove ? ["hosts.read", "actions.approve:high"] : ["hosts.read", "hosts.execute"],
+    } });
+    const source = { url: `https://git.example.org/team/${"a".repeat(150)}/shop`, ref: `release/${"b".repeat(150)}`, path: "shop/compose.yaml" };
+    const apply = { ...PROPOSED_ACTION, action_type: "docker.stack_git_apply", ext_id: "docker", payload: { source } };
+    vi.stubGlobal("fetch", mockFetch(undefined, [apply]));
+    render(<ActionsPage />);
+
+    const row = (await screen.findByText("Testabschaltung")).closest("tr")!;
+    for (const value of Object.values(source)) {
+      if (canApprove) expect(within(row).getByText(value)).toBeInTheDocument();
+      else expect(within(row).queryByText(value)).toBeNull();
+    }
+  });
+
   it("zeigt den Befehl einer Aktion, damit man weiß, was man bestätigt", async () => {
     loginAsAdmin();
     const withCommand = { ...PROPOSED_ACTION, action_type: "shell.exec", ext_id: "terminal", payload: { command: "apt-get upgrade -y\nreboot" } };
@@ -819,6 +836,26 @@ describe("ActionsPage", () => {
     fireEvent.change(screen.getByRole("combobox"), { target: { value: "failed" } });
 
     await waitFor(() => expect(calledUrls.some((u) => u.includes("status_=failed"))).toBe(true));
+  });
+
+  it("zeigt bei einem durch das Update verworfenen Git-Vorschlag den nächsten Schritt", async () => {
+    useAuthStore.setState({ accessToken: "tok", status: "authenticated", mfaToken: null, user: {
+      id: "u3", username: "gast", display_name: null, email: null, is_owner: false, locale: "de",
+      permissions: ["hosts.read", "actions.read"],
+    } });
+    const hint = "Die Sicherheitshinweise wurden geändert. Bitte erneut aus Git einspielen.";
+    const dismissed = {
+      ...PROPOSED_ACTION, ext_id: "docker", action_type: "docker.stack_git_apply", status: "dismissed",
+      gate_decision: { dismiss_reason: hint }, output_hidden: true, result: { success: false, error: null },
+    };
+    const fetch = mockFetch(undefined, [dismissed]);
+    vi.stubGlobal("fetch", (input: string, init?: RequestInit) =>
+      input.includes("status_=proposed") ? Promise.resolve(new Response("[]")) : fetch(input, init));
+    render(<ActionsPage />);
+
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "dismissed" } });
+    const status = (await screen.findByText("Verworfen", { selector: "span" })).closest("td")!;
+    expect(within(status).getByText(hint)).toBeInTheDocument();
   });
 
   it("behält nach einer verspäteten Korrekturantwort die Liste des gewählten Filters", async () => {

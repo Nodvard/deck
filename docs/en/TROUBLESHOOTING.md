@@ -29,12 +29,12 @@ Nodvard Deck is licensed under PolyForm Noncommercial: source-available, free fo
 
 ## 6. Outdated root helpers after update
 * **Symptom:** Under Settings → System → Updates the update helper reports `not ready`, or host access tests flag helper scripts as outdated in yellow.
-* **Cause:** A newly deployed release of Nodvard Deck bundled updated helper binaries with refreshed checksums or expects a newer update helper container build.
+* **Cause:** A newly deployed release of Nodvard Deck expects updated helper scripts with refreshed checksums or a newer update helper container build.
 * **Solution:** Pull the newest update helper image in your compose file and re-run the setup command on each affected host.
 
 ## 7. Proxmox token rejected or missing permissions
 * **Symptom:** The Proxmox module reports `HTTP 401: Proxmox rejected access` or `HTTP 403: The token lacks a permission for this request`.
-* **Cause:** The token secret was entered incorrectly, the token was deleted on the hypervisor, or the assigned Proxmox role lacks required permissions like `VM.Audit`.
+* **Cause:** The token ID or secret was entered incorrectly, or the assigned Proxmox role lacks required read permissions like `VM.Audit` for querying guests.
 * **Solution:** Save the correct token secret in the extension settings and verify that the corresponding Proxmox role possesses all necessary permissions on the target path.
 
 ## 8. Incorrect timezone configuration
@@ -92,7 +92,7 @@ Nodvard Deck is licensed under PolyForm Noncommercial: source-available, free fo
 * **Cause:** The Docker container lacks the required `restart: unless-stopped` directive, or the backup archive was produced on a newer application version.
 * **Solution:** Start the container manually from your compose folder and ensure the running image version matches or exceeds the backup version.
 
-## 19. Ubuntu updates held back or delayed by phasing
+## 19. Updates held back by phasing or apt-hold
 * **Symptom:** Packages in the Nodvard Shield update manager appear permanently as delayed or held back and cannot be installed.
 * **Cause:** Ubuntu delivers certain packages in staggered phases, apt requires the removal or installation of other packages, or a package was explicitly locked with `apt-mark hold`.
 * **Solution:** Phasing: wait. Held-back dependencies: run `sudo apt full-upgrade` on the server and review the listed changes. Explicit hold: `apt-mark showhold` lists it; if unintended, `sudo apt-mark unhold <package>` lifts it. A `full-upgrade` does not lift such a hold.

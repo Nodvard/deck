@@ -179,12 +179,19 @@ def parse_certificate(raw: Any, now: datetime) -> dict[str, Any] | None:
     }
 
 
-def parse_proxy_host(raw: Any, certificates: dict[int, dict[str, Any]]) -> dict[str, Any] | None:
+def parse_proxy_host(
+    raw: Any, certificates: dict[int, dict[str, Any]], *, require_known_state: bool = False
+) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
     host_id = as_int(raw.get("id"))
     if host_id is None:
         return None
+    enabled = raw.get("enabled")
+    if require_known_state:
+        state = enabled.strip().lower() if isinstance(enabled, str) else enabled
+        if state not in (0, 1, "0", "1", "false", "true", "no", "yes"):
+            return None
     scheme = str(raw.get("forward_scheme") or "http")
     forward_host = str(raw.get("forward_host") or "").strip()
     port = as_int(raw.get("forward_port"))
@@ -201,7 +208,7 @@ def parse_proxy_host(raw: Any, certificates: dict[int, dict[str, Any]]) -> dict[
         "forward_host": forward_host or None,
         "forward_port": port,
         # Ältere NPM-Versionen liefern `enabled` und `ssl_forced` als 0/1.
-        "enabled": as_bool(raw.get("enabled")),
+        "enabled": as_bool(enabled),
         "ssl_forced": as_bool(raw.get("ssl_forced")),
         "certificate_id": cert_id,
         "certificate": certificates.get(cert_id) if cert_id else None,
@@ -404,19 +411,22 @@ class NpmClient:
         moment = now or datetime.now(timezone.utc)
         return [c for c in (parse_certificate(raw, moment) for raw in body) if c is not None]
 
-    async def proxy_hosts(self, certificates: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    async def proxy_hosts(
+        self, certificates: list[dict[str, Any]] | None = None, *, require_known_state: bool = False
+    ) -> list[dict[str, Any]]:
         body = await self._api_json("GET", "/api/nginx/proxy-hosts")
         if not isinstance(body, list):
             raise NpmError("Nginx Proxy Manager hat keine Liste der Proxy-Hosts geliefert.")
         by_id = {c["id"]: c for c in certificates or []}
-        return [h for h in (parse_proxy_host(raw, by_id) for raw in body) if h is not None]
+        hosts = (parse_proxy_host(raw, by_id, require_known_state=require_known_state) for raw in body)
+        return [host for host in hosts if host is not None]
 
     async def set_host_enabled(self, host_id: int, enabled: bool) -> bool:
-        """`True`, wenn sich etwas geändert hat; `False`, wenn der Host schon so war."""
+        """`True` bei erfolgreicher Änderung, `False` wenn NPM meldet, dass der Host schon so war."""
         verb = "enable" if enabled else "disable"
         response = await self._api("POST", f"/api/nginx/proxy-hosts/{int(host_id)}/{verb}")
         # Ist der Host schon so, antwortet NPM mit 400 "Host is already enabled/disabled".
-        if response.status_code == 400 and "already" in (error_message(response) or "").lower():
+        if response.status_code == 400 and error_message(response) == f"Host is already {verb}d":
             return False
         if response.status_code == 404:
             raise NpmError(f"Proxy-Host {host_id} gibt es im Nginx Proxy Manager nicht (mehr).")

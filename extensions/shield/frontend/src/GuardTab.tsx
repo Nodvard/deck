@@ -114,6 +114,53 @@ const ACK_ONLY_IF: Record<string, string> = {
   file_changed: "Spätere Änderungen werden mit diesem Stand verglichen. Nur bestätigen, wenn du die Änderung selbst gemacht hast oder kennst.",
 };
 
+const SSH_ROOT_ERROR = /\b(?:permission denied|operation not permitted|must be root|keine berechtigung|zugriff verweigert)\b/i;
+const SSH_NO_HOSTKEYS = /\bno hostkeys available\b/i;
+const SSH_NOT_FOUND = /\bsshd\b.*\bnot found\b/i;
+
+function uniqueSshError(raw: string): string {
+  const seen = new Set<string>();
+  const kept: string[] = [];
+  const sentences = raw.trim().split(/\.\s+/);
+  for (const [index, sentence] of sentences.entries()) {
+    const part = index < sentences.length - 1 ? `${sentence}.` : sentence;
+    const key = part.replace(/\.+$/, "").trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    kept.push(part);
+  }
+  return kept.join(" ") || raw.trim();
+}
+
+function SshErrorNotice({ error, isRoot }: { error?: string | null; isRoot: boolean }) {
+  const raw = error ? uniqueSshError(error) : "";
+  const noHostKeys = SSH_NO_HOSTKEYS.test(raw);
+  const needsRoot = !isRoot && (noHostKeys || SSH_ROOT_ERROR.test(raw));
+  let explanation = null;
+  if (noHostKeys) {
+    explanation = isRoot
+      ? "Der SSH-Dienst konnte keinen Host-Schlüssel laden."
+      : "Die Host-Schlüssel fehlen oder Nodvard Deck darf sie nicht lesen.";
+  } else if (SSH_NOT_FOUND.test(raw)) {
+    explanation = "Der SSH-Dienst wurde auf dem Server nicht gefunden.";
+  }
+  return (
+    <>
+      <p className="text-xs text-white/50">SSH-Einstellungen konnten nicht gelesen werden.</p>
+      {explanation && <p className="mt-1 text-xs text-white/50">{explanation}</p>}
+      {needsRoot && (
+        <p className="mt-1 text-xs text-white/50">Dafür braucht Nodvard Deck root oder sudo ohne Passwort.</p>
+      )}
+      {raw && (
+        <blockquote className="mt-1.5 border-l-2 border-white/15 pl-2 text-xs text-white/45">
+          <span>Meldung:</span>{" "}
+          <code className="font-mono text-white/70">{raw}</code>
+        </blockquote>
+      )}
+    </>
+  );
+}
+
 const banKey = (hostId: string, ip: string) => `${hostId}:${ip}`;
 const fail2banKey = (hostId: string) => `${hostId}:fail2ban`;
 
@@ -282,6 +329,15 @@ function EventDetail({ ev, onBan, banning }: {
   );
 }
 
+function hostSshSummary(view: GuardView | null): { status: "complete" | "partial" | "unavailable"; failed_24h: number; attackers: number } {
+  if (!view || view.error || view.ssh_window_error) return { status: "unavailable", failed_24h: 0, attackers: 0 };
+  return {
+    status: view.ssh_window_uncertain ? "partial" : "complete",
+    failed_24h: view.failed_24h,
+    attackers: view.attacker_count,
+  };
+}
+
 export function GuardTab({ canManage }: { canManage: boolean }) {
   const page = usePageActions();
   const { keys: { busy: acting }, signal: unmountSignal } = page;
@@ -425,13 +481,17 @@ export function GuardTab({ canManage }: { canManage: boolean }) {
   if (error) return <Notice text={`Fehler: ${error}`} />;
   if (!data || !events) return <p className="text-sm text-white/50">Lade …</p>;
   const sm = data.summary;
-  const sshUnavailable = sm.ssh_window_status === "unavailable";
-  const sshPartial = sm.ssh_window_status === "partial";
-  const sshFailures = sshUnavailable ? "unbekannt" : sshPartial ? `mindestens ${sm.failed_24h}` : sm.failed_24h;
 
   if (hosts.length === 0) {
     return <EmptyState icon="eye" title="Keine Server" text="Sobald Linux-Server mit SSH-Zugang angelegt sind, überwacht der Einbruchschutz ihre SSH-Anmeldungen, Ports und wichtigen Dateien." action={<ServerSetupLink className="text-sm" />} />;
   }
+
+  const ssh = hostFilter
+    ? hostSshSummary(hosts[0].view)
+    : { status: sm.ssh_window_status ?? "complete", failed_24h: sm.failed_24h, attackers: sm.attackers };
+  const sshUnavailable = ssh.status === "unavailable";
+  const sshPartial = ssh.status === "partial";
+  const sshFailures = sshUnavailable ? "unbekannt" : sshPartial ? `mindestens ${ssh.failed_24h}` : ssh.failed_24h;
 
   return (
     <>
@@ -444,8 +504,8 @@ export function GuardTab({ canManage }: { canManage: boolean }) {
       </p>
 
       <div className="mb-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <Stat label="Fehlgeschlagene SSH-Anmeldungen" value={sshFailures} hint="letzte 24 Stunden" tone={sshUnavailable || sshPartial || sm.failed_24h > 100 ? "warn" : undefined} />
-        <Stat label="Angreifende Adressen" value={sshUnavailable ? "–" : sm.attackers} hint={sshPartial ? "bestätigte Adressen" : undefined} />
+        <Stat label="Fehlgeschlagene SSH-Anmeldungen" value={sshFailures} hint="letzte 24 Stunden" tone={sshUnavailable || sshPartial || ssh.failed_24h > 100 ? "warn" : undefined} />
+        <Stat label="Angreifende Adressen" value={sshUnavailable ? "–" : ssh.attackers} hint={sshPartial ? "bestätigte Adressen" : undefined} />
         <Stat label="Von Fail2ban gesperrt" value={sm.banned} hint={`Fail2ban läuft auf ${sm.fail2ban_running}/${sm.hosts} Servern${sm.fail2ban_unreadable ? ` · bei ${sm.fail2ban_unreadable} nicht lesbar` : ""}`} tone={sm.fail2ban_running < sm.hosts ? "warn" : "good"} />
         <Stat label="Offene Ereignisse" value={sm.open_events} tone={sm.open_events ? "bad" : "good"} />
       </div>
@@ -635,14 +695,7 @@ export function GuardTab({ canManage }: { canManage: boolean }) {
                     {v.ssh_findings === null && (
                       <section data-testid={`sshd-${h.host_id}`}>
                         <p className="mb-1.5 text-xs text-white/40">SSH-Einstellungen</p>
-                        <p className="text-xs text-white/50">
-                          {v.ssh_error
-                            ? `SSH-Einstellungen konnten nicht gelesen werden: ${v.ssh_error}`
-                            : "SSH-Einstellungen konnten nicht gelesen werden."}
-                        </p>
-                        {!v.is_root && v.ssh_error && /\b(?:permission denied|operation not permitted|must be root|keine berechtigung|zugriff verweigert)\b/i.test(v.ssh_error) && (
-                          <p className="mt-1 text-xs text-white/50">Dafür braucht Nodvard Deck root oder sudo ohne Passwort.</p>
-                        )}
+                        <SshErrorNotice error={v.ssh_error} isRoot={v.is_root} />
                       </section>
                     )}
                     {v.ssh_findings && (
@@ -696,6 +749,11 @@ export function GuardTab({ canManage }: { canManage: boolean }) {
 
                     <section>
                       <p className="mb-1.5 text-xs text-white/40">Datei-Wächter</p>
+                      {data.config.file_watch && !v.is_root && (
+                        <p className="mb-1.5 text-xs text-amber-200">
+                          Ohne Root-Rechte sind manche Dateien nicht lesbar. Fehlende Dateien werden erst mit Root-Rechten geprüft.
+                        </p>
+                      )}
                       {v.files_pending.length === 0 ? (
                         <p className="text-xs text-emerald-300/80">{v.files_watched} Dateien überwacht – keine offenen Änderungen.</p>
                       ) : (

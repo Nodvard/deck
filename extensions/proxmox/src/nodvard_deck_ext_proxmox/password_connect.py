@@ -216,9 +216,9 @@ _ERRORS: dict[str, tuple[int, str]] = {
     "secret_foreign": (
         409,
         ("Im Tresor liegt schon ein Geheimnis „{name}“, das nicht von Proxmox VE stammt (etwa von Hand angelegt). "
-         "Nodvard Deck ändert und löscht es nicht – nimm einen anderen Kurznamen oder lösch das Geheimnis selbst unter "
-         "Einstellungen → Tresor, mit deinem Passwort und, wenn Zwei-Faktor an ist, dem Code aus der App (API: "
-         "DELETE /api/v1/secrets/{id} mit current_password). In Nodvard Deck wurde nichts gespeichert."),
+         "Lösch das Geheimnis selbst unter Einstellungen → Tresor, mit deinem Passwort und, wenn Zwei-Faktor an ist, "
+         "dem Code aus der App (API: DELETE /api/v1/secrets/{id} mit current_password). Nur für eine neue Verbindung "
+         "kannst du auch einen anderen Kurznamen wählen. In Nodvard Deck wurde nichts gespeichert."),
     ),
     "secret_unconfirmed": (
         409,
@@ -1487,7 +1487,7 @@ def _foreign_backup_secret_note(label: Any) -> str:
         f"Für Proxmox-Backups liegt im Tresor schon ein Geheimnis „{shown}“, das nicht von Proxmox-Backups stammt (etwa "
         "von Hand angelegt) – dort hat Nodvard Deck deshalb nichts gespeichert. Lösch es selbst unter Einstellungen → "
         "Tresor, mit deinem Passwort und, wenn Zwei-Faktor an ist, dem Code aus der App (API: DELETE "
-        "/api/v1/secrets/{id} mit current_password), oder nimm einen anderen Kurznamen."
+        "/api/v1/secrets/{id} mit current_password)."
     )
 
 
@@ -1511,24 +1511,24 @@ async def tokens_in_use(ctx: Any) -> tuple[set[str], bool]:
         try:
             in_use |= {str(t) for t in await receiver.received_token_ids()}
             asked = True
-        except Exception as exc:  # noqa: BLE001 - dann gelten Backup-Tokens als benutzt (siehe old_tokens_of)
+        except Exception as exc:  # noqa: BLE001 - ohne Prüfung keine Löschvorschläge
             ctx.logger.warning("Proxmox-Backups: Token-Liste nicht lesbar (%s)", type(exc).__name__)
+            return in_use, False
     return in_use, asked
 
 
 def old_tokens_of(
     rows_by_user: dict[str, Sequence[dict[str, Any]]], in_use: set[str], *, backups_asked: bool,
 ) -> list[dict[str, Any]]:
-    """Tokens von `nodvard@pve` und `nodvard-backup@pve`, die Nodvard Deck angelegt hat (`DECK_TOKEN_PATTERN`) und die
-    keine Verbindung mehr benutzt; fremde nie. Konnte Proxmox-Backups nicht gefragt werden, zählen die Tokens von
-    `nodvard-backup@pve` nie als alt: sie könnten dort noch stecken."""
+    """Tokens nach `DECK_TOKEN_PATTERN`, die keine Verbindung mehr benutzt."""
+    # Auch ein Token von nodvard@pve kann in Proxmox-Backups hinterlegt sein.
+    if not backups_asked:
+        return []
     # Löschen kann Nodvard Deck sie nicht: Ein API-Token braucht dafür `User.Modify` (`userid-param self` gilt nicht für die
     # Token-ID), und damit könnte er Tokens ohne Privilegientrennung anlegen, andere umstellen (alle Rechte des Benutzers)
     # oder den Benutzer löschen. Darum nur die Liste mit dem `pveum`-Befehl.
     out: list[dict[str, Any]] = []
     for user in (PVE_USER, BACKUP_USER):
-        if user == BACKUP_USER and not backups_asked:
-            continue
         for row in rows_by_user.get(user) or ():
             name = str(row.get("tokenid") or "")
             if not DECK_TOKEN_PATTERN.fullmatch(name):

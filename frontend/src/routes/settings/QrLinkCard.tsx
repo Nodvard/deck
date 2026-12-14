@@ -1,7 +1,5 @@
 /**
- * Karte unter dem Einstellungs-Formular einer Erweiterung, wenn deren Schema `x-qr-url` nennt (Pfad unter /api/v1,
- * Antwort `{url, text, error}`): `url` steckt im QR-Code, `text` sagt, was man damit tut, `error` ersetzt den Code,
- * wenn sich kein Link berechnen lässt. Nach jedem Speichern wird aus den gespeicherten Einstellungen neu geladen.
+ * Karte für `x-qr-url` mit eigenen QR-Feldern oder dem Link und Hinweis aus `url` und `text`.
  */
 import { useEffect, useState } from "react";
 
@@ -13,6 +11,8 @@ interface QrLinkAnswer {
   url?: string | null;
   text?: string | null;
   error?: string | null;
+  qr_url?: string | null;
+  qr_text?: string | null;
 }
 
 type Loaded = { state: "loading" } | { state: "failed" } | { state: "ready"; data: QrLinkAnswer };
@@ -40,6 +40,8 @@ export function QrLinkCard({
     return () => { alive = false; };
   }, [path, enabled, reloadKey]);
 
+  const data = result.state === "ready" ? result.data : undefined;
+  const url = data?.qr_url || data?.url;
   let body: JSX.Element;
   if (!enabled) {
     body = <p className="text-sm text-white/55">Der QR-Code erscheint, sobald die Erweiterung eingeschaltet ist.</p>;
@@ -47,15 +49,16 @@ export function QrLinkCard({
     body = <p className="text-sm text-white/50">Lade …</p>;
   } else if (result.state === "failed") {
     body = <p role="alert" className="text-sm text-red-300">Der QR-Code konnte nicht geladen werden.</p>;
-  } else if (!result.data.url) {
+  } else if (!url) {
     body = <p role="status" className="text-sm text-amber-200/90">{result.data.error || "Es lässt sich noch kein QR-Code berechnen."}</p>;
   } else {
+    const hint = result.data.qr_url ? result.data.qr_text : result.data.text;
     body = (
       <div className="flex flex-wrap items-start gap-5">
-        <QrCode value={result.data.url} label="QR-Code" size={176} />
+        <QrCode value={url} label="QR-Code" size={176} />
         <div className="min-w-[14rem] flex-1 space-y-2">
-          {result.data.text && <p className="text-sm text-white/70">{result.data.text}</p>}
-          <p data-testid="qr-link" className="break-all rounded-lg border border-white/10 bg-black/25 px-3 py-2 font-mono text-xs text-white/80">{result.data.url}</p>
+          {hint && <p className="text-sm text-white/70">{hint}</p>}
+          <p data-testid="qr-link" className="break-all rounded-lg border border-white/10 bg-black/25 px-3 py-2 font-mono text-xs text-white/80">{url}</p>
         </div>
       </div>
     );

@@ -80,7 +80,8 @@
     "icon": false,
     "label": true,
     "params_schema": false,
-    "permissions": false
+    "permissions": false,
+    "require_confirmation": false
    }
   },
   "nodvard_sdk.ActionStatus": {
@@ -1073,7 +1074,8 @@
     "icon": false,
     "label": true,
     "params_schema": false,
-    "permissions": false
+    "permissions": false,
+    "require_confirmation": false
    }
   },
   "nodvard_sdk.actions.ActionStatus": {

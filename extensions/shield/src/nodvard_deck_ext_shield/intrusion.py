@@ -24,8 +24,7 @@ DEFAULT_WATCH_FILES = [
     "/etc/profile", "/etc/bash.bashrc", "/root/.bashrc", "/etc/rc.local",
 ]
 
-# Programmdateien werden zusätzlich gegen die Prüfsummen ihres Pakets geprüft (`/var/lib/dpkg/info/*.md5sums`): Eine
-# Änderung durch ein normales Update passt zum Paket und wird still übernommen, eine andere deutet auf ein Rootkit.
+# Paketprüfsummen bestätigen den Inhalt einer Programmdatei; Rechte und Besitzer werden separat verglichen.
 WATCH_BINARIES = [
     "/usr/bin/sudo", "/usr/sbin/sshd", "/usr/bin/ssh", "/usr/bin/passwd", "/usr/bin/login", "/usr/bin/su",
     "/usr/bin/ls", "/usr/bin/ps", "/usr/bin/ss", "/usr/bin/top", "/usr/bin/find", "/usr/sbin/cron",
@@ -36,6 +35,7 @@ WATCH_BINARIES = [
 # gespeicherter Wert würde sonst eine später erweiterte Vorgabe überdecken).
 DEFAULT_DYNAMIC_PROCESSES = [
     "tailscaled",  # UDP- und TCP-Port der Tailscale-Adresse
+    "cloudflared",
     "rpc.mountd", "rpc.statd", "rpcbind",  # NFS-Hilfsdienste (RPC)
     "avahi-daemon",  # mDNS-Antwort-Ports
     "dhclient", "dhcpcd",  # neben Port 68 zufällige Ports
@@ -247,9 +247,12 @@ def guard_command(watch_files: list[str] | None = None) -> str:
         "guard_file \"$f\" -; done; "
         "echo @@bins; for f in " + bin_list + "; do [ -f \"$f\" ] || continue; v=-; "
         "if command -v dpkg >/dev/null 2>&1; then r=$(readlink -f \"$f\"); "
+        "a=$r; case $r in /usr/bin/* | /usr/sbin/*) a=${r#/usr} ;; /bin/* | /sbin/*) a=/usr$r ;; esac; "
+        "[ \"$(readlink -f \"$a\")\" = \"$r\" ] || a=$r; "
         "p=$(dpkg -S \"$r\" 2>/dev/null | head -n 1 | cut -d: -f1); [ -z \"$p\" ] && p=$(dpkg -S \"$f\" 2>/dev/null | head -n 1 | cut -d: -f1); "
+        "[ -z \"$p\" ] && p=$(dpkg -S \"$a\" 2>/dev/null | head -n 1 | cut -d: -f1); "
         "if [ -n \"$p\" ]; then m=$(md5sum \"$f\" | cut -d' ' -f1); "
-        "if grep -qE \"^$m  (${r#/}|${f#/})$\" /var/lib/dpkg/info/$p.md5sums /var/lib/dpkg/info/$p:*.md5sums 2>/dev/null; "
+        "if grep -qE \"^$m  (${r#/}|${f#/}|${a#/})$\" /var/lib/dpkg/info/$p.md5sums /var/lib/dpkg/info/$p:*.md5sums 2>/dev/null; "
         "then v=pkg-ok; else v=pkg-mismatch; fi; fi; fi; "
         "guard_file \"$f\" \"$v\"; done; "
         "echo @@end"
@@ -922,9 +925,9 @@ def parse_ports(lines: list[str], *, dynamic_processes: list[str] | None = None,
     einen Schlüssel ohne Port, sonst meldet jeder Neustart 15 "neue" Ports; RPC-Dienste zählen auch im Bereich
     600-1023 so. Ports in einem eigenen Bereich (`ranges`) zählen je Bereich als ein Eintrag."""
     builtin = {n.lower() for n in DEFAULT_DYNAMIC_PROCESSES}
-    # Eingebaute Namen behalten ihre Regeln, auch wenn sie (alter gespeicherter Wert) zusätzlich in der Einstellung
-    # stehen; nur weitere Programme aus der Einstellung gelten für TCP und UDP.
-    extra = {n.strip().lower() for n in (dynamic_processes or []) if isinstance(n, str) and n.strip()} - builtin
+    configured = {n.strip().lower() for n in (dynamic_processes or []) if isinstance(n, str) and n.strip()}
+    # Eine ausdrückliche Einstellung für cloudflared gilt auch für TCP.
+    extra = configured - (builtin - {"cloudflared"})
     ports: dict[str, Port] = {}
     seen: dict[str, set[int]] = {}
     proc_inodes = _proc_port_inodes(lines)
@@ -1137,7 +1140,8 @@ def parse_guard(output: str, dynamic_processes: list[str] | None = None, ranges:
     files = parse_files(s.get("files", []), binary=False)
     files.update(parse_files(s.get("bins", []), binary=True))
     sshd, ssh_findings = check_sshd(s.get("sshd", []))
-    sshd_error = " ".join(line[1:].strip() for line in s.get("sshderror", []) if line.startswith("!"))[:300]
+    sshd_error_lines = (line[1:].strip() for line in s.get("sshderror", []) if line.startswith("!"))
+    sshd_error = " ".join(dict.fromkeys(sshd_error_lines))[:300]
     containers = s.get("containers", [])
     ports = s.get("ports", [])
     cgroups64 = s.get("cgroups64", [])
@@ -1203,9 +1207,10 @@ def diff_files(accepted: dict[str, dict[str, Any]], current: dict[str, FileEntry
                 note = "neue SSH-Schlüsseldatei – wer darf sich hier anmelden?"
             changes.append(Change(path=path, change="added", severity=sev, note=note))
             continue
-        if old.get("sha256") == entry.sha256 and old.get("mode") == entry.mode and old.get("owner") == entry.owner:
+        same_metadata = old.get("mode") == entry.mode and old.get("owner") == entry.owner
+        if old.get("sha256") == entry.sha256 and same_metadata:
             continue
-        if entry.binary:
+        if entry.binary and (entry.verify != "pkg-ok" or same_metadata):
             if entry.verify == "pkg-ok":
                 changes.append(Change(path=path, change="changed", severity="info", note="durch Paket-Update geändert (passt zum Paket)", auto_accept=True))
             elif entry.verify == "pkg-mismatch":

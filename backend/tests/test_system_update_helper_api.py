@@ -456,9 +456,29 @@ async def test_a_refused_request_frees_the_window(client, channel):
     owner = await _owner(client)
     first = (await client.post("/api/v1/system/updates/apply", json=apply_body(), headers=owner)).json()
     take_requests(channel)
-    write_status(channel, status_doc(results=[result(first["request_id"], outcome="refused", code="tag_not_on_version")]))
+    write_status(channel, status_doc(results=[result(first["request_id"], outcome="refused", code="digest_changed")]))
     assert (await client.get("/api/v1/system/updates/helper", headers=owner)).status_code == 200
     assert (await client.post("/api/v1/system/updates/apply", json=apply_body(), headers=owner)).status_code == 202
+
+
+@pytest.mark.parametrize("endpoint", ["apply", "rollback"])
+async def test_a_refused_pull_limits_both_actions_until_the_helper_deadline(client, channel, endpoint):
+    owner = await _owner(client)
+    first = (await client.post("/api/v1/system/updates/apply", json=apply_body(), headers=owner)).json()
+    take_requests(channel)
+    now = int(time.time())
+    status = status_doc(action_wait_until=now + 120, previous={"version": "0.6.9", "until": now + 3600},
+                        results=[result(first["request_id"], outcome="refused", code="tag_not_on_version")])
+    write_status(channel, status)
+    path = f"/api/v1/system/updates/{endpoint}"
+    body = apply_body() if endpoint == "apply" else {"current_password": OWNER_PW}
+    r = await client.post(path, json=body, headers=owner)
+    assert r.status_code == 429 and r.json()["code"] == "rate_limited"
+    assert 0 < int(r.headers["retry-after"]) <= 120
+    assert requests_in(channel) == []
+    write_status(channel, {**status, "action_wait_until": int(time.time())})
+    assert (await client.post(path, json=body, headers=owner)).status_code == 202
+    assert len(requests_in(channel)) == 1
 
 
 async def test_two_simultaneous_requests_write_only_one(client, channel):

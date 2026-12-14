@@ -98,8 +98,14 @@ container in the interface, and you enter commands such as the emergency command
 Access through `http://<computer-IP>:8080` is unencrypted. Someone on your home network could read your
 session cookie. A warning therefore appears in step 1 of setup and under **Settings → System → Trusted
 proxy** („Einstellungen → System → Vertrauenswürdiger Proxy“). You can dismiss it for the session.
-It returns at the next login while you still use HTTP. It does not appear with HTTPS or when accessing
-Deck through `localhost`, `127.0.0.1` or `::1`.
+It returns at the next login while you still use HTTP. It does not appear with HTTPS. When accessing Deck
+directly through `localhost`, `127.0.0.1` or `::1`, the warning is hidden only if Deck sees a loopback
+address as its peer. With a Docker port mapping, Deck usually sees the Docker network gateway (such as
+`172.18.0.1`) and still shows the warning.
+
+When a trusted proxy forwards the protocol (`X-Forwarded-Proto`) and client address (`X-Forwarded-For`),
+Deck uses that information to decide whether to show the warning. The warning can be hidden even if the
+proxy connects to Deck over HTTP. Check encryption between the proxy and Deck separately.
 
 There are two ways to protect the connection:
 
@@ -272,9 +278,9 @@ Whatever you type or paste is cleared from the form when you submit it.
 
 ### 3.3 Run the setup command on the server
 
-The command is **a single one-liner**. Copy it to the clipboard with **"Copy"** („Kopieren“) (this also works on
-`http://`, without a secure context), log in to the server (via `ssh`, at the screen, or via the console of your VM
-management), paste it, press Enter. It
+The command uses **short lines of at most 1000 characters**. Copy it to the clipboard with **"Copy"** („Kopieren“)
+(this also works on `http://`, without a secure context), log in to the server (via `ssh`, at the screen, or via the
+console of your VM management), paste the entire command, press Enter. Keep the line breaks. It
 
 - creates the user if necessary (without a password, login only with the key),
 - adds the public key to `~/.ssh/authorized_keys` (with `restrict,pty`: terminal, files and commands work,
@@ -288,10 +294,13 @@ as well as on Debian or the Pi and can safely be run several times. As of versio
 pins checksums for the helper scripts when using classic sudo. On systems with `sudo-rs` (the default
 starting with Ubuntu 25.10), checksum verification is not supported.
 
+Setting up with your own account with sudo does not require enabling `PermitRootLogin`.
+`PermitRootLogin no` can stay in place if Nodvard Deck also uses a dedicated user such as `nodvard`.
+
 **Root rights and the docker group:** You do not have to change the command by hand for this. The page sets the tick
 boxes "Root rights without a password" („Root-Rechte ohne Passwort“) and "Add to the docker group" („Zur Gruppe docker
-hinzufügen“) itself, because the switched-on modules report what they need. Without either tick box you get the **lean
-variant**: a user of its own, key only, no root rights. That is enough for Terminal, Files and Scripts. What the tick
+hinzufügen“) itself, because the switched-on modules report what they need. Without either tick box you get the **setup
+without root rights**: a user of its own, key only. That is enough for Terminal, Files and Scripts. What the tick
 boxes allow: [appendix F](#f-root-rights-without-a-password-and-the-docker-group).
 
 #### Set up with a password (Nodvard Deck runs the command)
@@ -334,7 +343,7 @@ what does not – with a hint on what to do:
 1. **Server reachable** – address, port, firewall, is SSH running?
 2. **Server key** – see below.
 3. **Login** – does the server accept the key or the password?
-4. **Root rights** – does `sudo` work without a password? (Only a hint, not an error: the lean variant without root
+4. **Root rights**: Does `sudo` work without a password? (Only a hint, not an error: the setup without root
    rights is allowed.)
 5. **What extensions need** – e.g. Docker without sudo for the Docker module.
 6. **Operating system** – e.g. "Debian 12 · aarch64 · Raspberry Pi 4 Model B".
@@ -1189,7 +1198,7 @@ a password (Nodvard Deck then runs the same command).
   watch of Nodvard Shield; they call `docker` without sudo. The group is only entered if it exists on the server. For a
   server tagged only `docker-bedienen` the page does not offer the group; the helper script is enough there.
 
-Without either tick box you get the **lean variant**: its own user, key only, no root rights. That is enough for
+Without either tick box you get the **setup without root rights**: its own user, key only. That is enough for
 Terminal, Files and Scripts.
 
 **What the "Root rights" tick box sets up:** By default only the modules' helper scripts (Nodvard Shield, Server status
@@ -1207,7 +1216,7 @@ sudo rule can do practically anything on the server. Without a helper script Nod
 security comes from the fact that **only** this one user gets the rights, can log in **only with the key**, and the key
 is stored encrypted in Nodvard Deck.
 
-**Proxmox nodes:** There, Nodvard Deck is easiest to log in directly as `root` (enter user `root` when generating).
+**Proxmox nodes:** You can sign in directly as `root` (enter user `root` when generating).
 Then it needs neither sudo nor tick boxes. The key ends up in `/root/.ssh/authorized_keys`, which on Proxmox is a link
 into the cluster folder – so it then applies on **all nodes of the cluster**.
 

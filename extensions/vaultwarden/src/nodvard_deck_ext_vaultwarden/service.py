@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from .client import VaultwardenClient, VaultwardenError
 from .config import InvalidSetting, NotConfigured, vaultwarden_config
@@ -11,8 +12,13 @@ if TYPE_CHECKING:
     from nodvard_sdk import ExtensionContext
 
 
+def _address_key(url: str) -> tuple[str, str, str, str, str]:
+    parts = urlsplit(url)
+    return (parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip("/"), parts.query, parts.fragment)
+
+
 def _same_address(a: str, b: str) -> bool:
-    return a.rstrip("/").lower() == b.rstrip("/").lower()
+    return _address_key(a) == _address_key(b)
 
 
 class VaultwardenService:

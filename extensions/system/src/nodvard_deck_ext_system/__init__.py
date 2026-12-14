@@ -24,6 +24,7 @@ from nodvard_sdk import (
     Refresh,
     WidgetSpec,
 )
+from nodvard_sdk.capabilities import HostProvider
 from nodvard_sdk.errors import error_message
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -53,6 +54,7 @@ from .warnung import (
 # Das Lesende läuft über `ctx.exec.run()` und braucht deshalb `hosts.execute`; schreibend ist nur „Dienst neu starten“
 # (`actions.py`), als Vorschlag ans Aktions-Gate.
 _WIDGET_CACHE_S = 300
+_WIDGET_PROVIDER_TIMEOUT_S = 5.0
 _TONE_ORDER = {"danger": 0, "warn": 1, "good": 2, "neutral": 3}
 
 
@@ -86,6 +88,37 @@ def error_text(exc: BaseException) -> str:
     if isinstance(exc, ConnectionRefusedError):
         return "Verbindung abgelehnt – läuft der SSH-Dienst?"
     return error_message(exc)
+
+
+async def apply_provider_updates(
+    ctx: ExtensionContext, host: Any, info: dict[str, Any], *, timeout_s: float | None = None,
+) -> None:
+    provider_id = getattr(host, "provider_ext_id", None)
+    provider_ref = getattr(host, "provider_ref", None)
+    if not provider_id or not provider_ref:
+        return
+    for provider in await ctx.capabilities.query(HostProvider):
+        query = getattr(provider, "host_updates", None)
+        if provider.provider_id != provider_id or query is None:
+            continue
+        ssh_security = dict.fromkeys(u["package"] for u in info.get("updates") or [] if u["security"])
+        try:
+            async with asyncio.timeout(timeout_s):
+                packages = await query(provider_ref)
+        except Exception as exc:  # noqa: BLE001
+            ctx.logger.warning("Server-Zustand: Updates beim Anbieter nicht abrufbar (%s)", type(exc).__name__)
+            info["updates"] = None
+            info["updates_error"] = "Updates nicht abrufbar: Die Verbindung zum Anbieter ist gestört."
+        else:
+            if packages is None:
+                if info.get("updates") is not None:
+                    info["updates_source"] = "ssh"
+                return
+            info["updates"] = [{"package": name, "security": name in ssh_security} for name in packages]
+            info.pop("updates_error", None)
+        if ssh_security:
+            info["ssh_security_updates"] = list(ssh_security)
+        return
 
 
 _KIND_WORDS = {"vm": "VM", "lxc": "LXC"}
@@ -273,6 +306,7 @@ class Extension(NodvardExtension):
             ctx.actions.register(spec)
         router = APIRouter()
         widget_cache = WidgetCache(_WIDGET_CACHE_S)
+        widget_refresh = asyncio.Lock()
 
         async def _query(host: Any) -> dict[str, Any]:
             if is_demo_host(host):
@@ -292,6 +326,7 @@ class Extension(NodvardExtension):
             if "@@os" not in result.stdout:
                 return widget_row(host, None, "Abfrage fehlgeschlagen")
             info = parse_system_info(result.stdout, host=host)
+            await apply_provider_updates(ctx, host, info, timeout_s=_WIDGET_PROVIDER_TIMEOUT_S)
             apply_thresholds(info, *_thresholds(await ctx.settings.get(), host.id))
             info["findings"] = summary_findings(info)
             return widget_row(host, info, None)
@@ -300,18 +335,18 @@ class Extension(NodvardExtension):
         async def health_widget() -> dict:
             """Alle Linux-Server mit SSH-Zugang, schlimmster zuerst; fünf Minuten zwischengespeichert."""
             # Je Server ein SSH-Aufruf mit 1 s CPU-Messung, das soll nicht bei jedem Refresh laufen.
-            now = time.monotonic()
             hosts = [h for h in await ctx.hosts.list() if h.os_family == "linux" and (h.has_credential or is_demo_host(h))]
             key = hosts_key(hosts)
-            cached = widget_cache.get(key, now)
-            if cached is not None:
-                return {"data": cached, "meta": {"cached": True}}
-            rows = list(await asyncio.gather(*(_query(h) for h in hosts)))
-            # Schlimmster zuerst, bei gleichem Zustand nach Art (Server, VM, LXC) wie die anderen Server-Listen.
-            rows.sort(key=lambda r: (
-                _TONE_ORDER.get(r["tone"], 2), _KIND_ORDER.get(r["kind"].split(" ", 1)[0], 0), r["name"].lower(),
-            ))
-            widget_cache.put(key, now, rows)
+            async with widget_refresh:
+                cached = widget_cache.get(key, time.monotonic())
+                if cached is not None:
+                    return {"data": cached, "meta": {"cached": True}}
+                rows = list(await asyncio.gather(*(_query(h) for h in hosts)))
+                # Schlimmster zuerst, bei gleichem Zustand nach Art (Server, VM, LXC) wie die anderen Server-Listen.
+                rows.sort(key=lambda r: (
+                    _TONE_ORDER.get(r["tone"], 2), _KIND_ORDER.get(r["kind"].split(" ", 1)[0], 0), r["name"].lower(),
+                ))
+                widget_cache.put(key, time.monotonic(), rows)
             return {"data": rows, "meta": {"cached": False}}
 
         @router.get(
@@ -368,6 +403,7 @@ class Extension(NodvardExtension):
                     detail = error_message(RuntimeError(result.stderr), "Abfrage fehlgeschlagen.")
                     raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=detail)
                 info = parse_system_info(result.stdout, host=host)
+                await apply_provider_updates(ctx, host, info)
             settings = await ctx.settings.get()
             apply_thresholds(info, *_thresholds(settings, host.id))
             info["temp_warn_own_c"] = own_temp_limit(settings, host.id)

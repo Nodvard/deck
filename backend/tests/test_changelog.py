@@ -42,17 +42,12 @@ def changelog_state(request, tmp_path, monkeypatch):
     for folder in ("versions", "unreleased"):
         shutil.copytree(changelog.CHANGELOG_DIR / folder, tmp_path / folder)
     if request.param:
-        released = tmp_path / "versions" / "0.15.1.toml"
-        # Nach dem echten Release liegt 0.15.1.toml schon da; Fragmente, die ein Patch-Release nicht mitnimmt, bleiben offen.
-        if not released.exists():
-            fragments = sorted((tmp_path / "unreleased").glob("*.toml"))
-            if fragments:
-                body = "\n".join(path.read_text(encoding="utf-8") for path in fragments)
-                _version_file(tmp_path, "0.15.1", body)
-                for path in fragments:
-                    path.unlink()
-            assert not list((tmp_path / "unreleased").glob("*.toml"))
-        assert released.exists()
+        fragments = sorted((tmp_path / "unreleased").glob("*.toml"))
+        if fragments:
+            body = "\n".join(path.read_text(encoding="utf-8") for path in fragments)
+            _version_file(tmp_path, "1000.0.0", body)
+            for path in fragments:
+                path.unlink()
     monkeypatch.setattr(changelog, "CHANGELOG_DIR", tmp_path)
 
 
@@ -69,6 +64,34 @@ def test_shipped_files_are_all_valid():
     loaded = changelog.load_changelog()
     assert loaded.versions, "es muss mindestens eine Version geben"
     assert len(loaded.versions) == len(list((changelog.CHANGELOG_DIR / "versions").glob("*.toml")))
+
+
+@pytest.mark.parametrize(("bereich", "words"), [
+    ("docker", ("Container-Liste", "Karten", "Aktionen")),
+    ("kern", ("Einstellungsleiste", "Statusabzeichen im Protokoll")),
+])
+def test_narrow_window_fixes_are_listed_in_dock(bereich, words):
+    matches = [
+        entry for entry in _entries("dock")
+        if entry.kind == "behoben" and all(word in entry.text for word in words)
+    ]
+    assert matches, f"Dock-Eintrag fehlt: {', '.join(words)}"
+    entry, = matches
+    assert entry.bereich == bereich
+
+
+def test_ntfy_qr_code_fix_is_documented():
+    assert any(
+        entry.kind == "behoben" and entry.bereich == "ntfy"
+        and all(word in entry.text for word in ("QR-Code", "Themenadresse", "iPhone-Kamera", "#28"))
+        for entry in _entries()
+    )
+
+
+def test_short_setup_command_is_listed_as_a_core_fix():
+    entry, = (entry for entry in _entries() if "#23" in entry.text)
+    assert entry.kind == "behoben" and entry.bereich == "kern"
+    assert all(text in entry.text for text in ("Einrichtungsbefehl", "kurze Zeilen", "Proxmox", "PuTTY"))
 
 
 @pytest.mark.parametrize(("edition", "listed"), [("deck", True), ("dock", False)])
@@ -107,11 +130,22 @@ def test_shield_quarantine_helper_version_is_documented():
     )
 
 
-def test_shield_helper_setup_note_covers_sudo_only_accounts():
-    entry, = (entry for entry in _entries() if entry.text.startswith("Für den Shield-Helfer 42"))
+@pytest.mark.parametrize("version", [42, 43, 44])
+def test_shield_helper_setup_note_covers_sudo_only_accounts(changelog_state, version):
+    entry, = (entry for entry in _entries() if entry.text.startswith(f"Für den Shield-Helfer {version}"))
     assert entry.kind == "behoben" and entry.bereich == "shield"
     assert all(word in entry.text for word in ("Einrichtungsbefehl", "erneut", "nur sudo für den Shield-Helfer"))
     assert "laufenden Update-Abfragen" in entry.text and "Prüfsumme des mitgelieferten Helfers" in entry.text
+
+
+@pytest.mark.parametrize("topic", ["laufenden Update-Abfragen", "Programme unter Debian"])
+def test_setup_notes_use_the_bundled_helper_version(changelog_state, topic):
+    manifest = tomllib.loads((REPO_ROOT / "extensions/shield/extension.toml").read_text(encoding="utf-8"))
+    version = manifest["extension"]["root_helper"]["version"]
+    [entry] = [entry for entry in _entries() if entry.bereich == "shield" and topic in entry.text
+               and f"Shield-Helfer {version} " in entry.text]
+    assert entry.kind == "behoben"
+    assert all(word in entry.text for word in ("Einrichtungsbefehl", "erneut", "nur sudo für den Shield-Helfer"))
 
 
 def test_folder_exclusion_notes_are_patch_fixes_only_for_shield():
@@ -605,7 +639,7 @@ def test_shield_notes_are_not_shown_in_dock(changelog_state):
 
     entries = [
         entry
-        for path in (changelog.CHANGELOG_DIR / "unreleased").glob("shield-*.toml")
+        for path in (changelog.CHANGELOG_DIR / "unreleased").glob("*.toml")
         for entry in changelog.read_fragment(path)
         if is_shield_note(entry)
     ]
@@ -664,6 +698,13 @@ def test_shield_helper_update_instruction_matches_the_bundled_helper(changelog_s
     assert old_helper == instruction
     assert "auch zum Abfragen laufender Updates nicht mehr angenommen" in instruction.text
     assert not any("die Ausnahme für laufende Update-Abfragen bleibt erhalten" in entry.text for entry in entries)
+
+
+def test_shield_ssh_hardening_note_names_helper_44(changelog_state):
+    entry, = [entry for entry in _entries() if entry.text.startswith("Shield-Helfer ")]
+    assert entry.text.startswith("Shield-Helfer 44.")
+    assert entry.kind == "behoben"
+    assert entry.bereich == "shield"
 
 
 def test_shield_helper_calls_check_the_bundled_checksum_for_update_polls(changelog_state):

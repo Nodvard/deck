@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 from nodvard_sdk.actions import ActionRequest, ActionResult, ActionSpec, DryRunReport
 from nodvard_sdk.types import DiscoveredHost, Host as SdkHost, HostStatus, Risk
 
-from .config import ConnectionMissing, build_connectors
+from .config import ConnectionMissing, build_connector, build_connectors
 from .connector import ProxmoxApiError, ProxmoxConnector
 from .guest_config import guest_observation
 from .guest_edit import ConfigEditError, build_update, describe, pending_keys
@@ -269,6 +269,19 @@ class ProxmoxHostProvider:
         """Kennungs-Anfänge der Gäste, deren Liste nicht lesbar war: je Verbindung oder je Knoten."""
         self.connections: set[str] = set()
         """Verbindungen, die der letzte `discover_hosts()` abgefragt hat; deaktivierte und unvollständige fehlen."""
+
+    async def host_updates(self, provider_ref: str) -> list[str] | None:
+        connection, kind, node, _vmid = _parse_ref(provider_ref)
+        if kind != "node":
+            return None
+        connector = await build_connector(self._ctx, connection)
+        try:
+            packages = await connector.apt_updates(node)
+        except ProxmoxApiError as exc:
+            if exc.status_code == 403:  # „Nur ansehen“ hat für die Paketliste kein Sys.Modify.
+                return None
+            raise
+        return [p["Package"] for p in packages]
 
     async def discover_hosts(self) -> list[DiscoveredHost]:
         discovered: list[DiscoveredHost] = []

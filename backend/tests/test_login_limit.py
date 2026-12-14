@@ -17,6 +17,25 @@ from totp_helpers import setup_confirm_code
 PASSWORD = "correct-horse-battery"
 
 
+def test_name_hash_uses_hmac_sha256(monkeypatch):
+    monkeypatch.setattr(login_limit, "_PROCESS_KEY", b"\x0b" * 20)
+    expected = "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    assert login_limit._name_hash("Hi There").hex() == expected
+    monkeypatch.setattr(login_limit, "_PROCESS_KEY", b"\x0c" * 20)
+    assert login_limit._name_hash("Hi There").hex() != expected
+
+
+def test_mfa_key_uses_hmac_sha256(monkeypatch):
+    monkeypatch.setattr(login_limit, "_MFA_KEY", b"\x0b" * 20)
+    assert login_limit._mfa_key("Hi There") == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+
+
+@pytest.mark.parametrize("username", ["nico", "ä\ud800"])
+def test_name_hash_keeps_surrogates_and_distinguishes_names(username):
+    assert login_limit._name_hash(username) == login_limit._name_hash(username)
+    assert login_limit._name_hash(username) != login_limit._name_hash(username + "x")
+
+
 def test_mfa_token_key_is_stable_and_process_secret_keyed(monkeypatch):
     token = "mfa-zwischentoken"
 

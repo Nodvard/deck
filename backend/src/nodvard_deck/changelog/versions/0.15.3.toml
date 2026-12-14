@@ -1,0 +1,236 @@
+version = "0.15.3"
+date = "2026-12-14"
+
+[[entries]]
+kind = "behoben"
+text = "Bei schmaleren Fenstern zeigt die Container-Liste Karten mit allen Werten und Aktionen. Die Karten lassen sich sortieren und zeigen den Stand von Image-Updates auch ohne Prüfergebnis. In der breiten Tabelle liegen die Aktionen in einer Zeile mit einem Menü für seltenere Schritte."
+bereich = "docker"
+
+[[entries]]
+kind = "behoben"
+text = "Die Pfeile der Einstellungsleiste liegen neben den Reitern und verschwinden, sobald alle Reiter Platz haben. Statusabzeichen im Protokoll brechen nicht mehr mitten im Wort um."
+bereich = "kern"
+
+[[entries]]
+kind = "behoben"
+text = "Vaultwarden erkennt unterschiedlich geschriebene Unterpfade in den Verbindungsadressen."
+bereich = "vaultwarden"
+
+[[entries]]
+kind = "behoben"
+text = "Vaultwarden bleibt mit seinen bestätigten Angaben sichtbar, wenn allein die Versionsabfrage ausfällt."
+bereich = "vaultwarden"
+
+[[entries]]
+kind = "behoben"
+text = "Die englische Pi-hole-Checkliste erklärt, wie lange Deck beim Laden der Sperrlisten auf die einzelnen Verbindungsschritte wartet."
+bereich = "pihole"
+
+[[entries]]
+kind = "behoben"
+text = "Die Pi-hole-Modulseite erklärt jetzt auch in der Leseansicht, wenn der Blockierungszustand unklar ist."
+bereich = "pihole"
+
+[[entries]]
+kind = "behoben"
+text = "Kann Shield die SSH-Einstellungen eines Servers nicht lesen, erklärt die Karte bekannte Ursachen auf Deutsch und weist bei möglicherweise fehlenden Leserechten auf root oder sudo ohne Passwort hin. Die Originalmeldung bleibt sichtbar, wiederholte Fehlerzeilen erscheinen nur einmal."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "In Uptime Kuma wird die 24-Stunden-Verfügbarkeit bei vorhandener Monitor-ID nicht mehr ersatzweise über den Namen eines anderen Monitors zugeordnet."
+bereich = "uptime-kuma"
+
+[[entries]]
+kind = "behoben"
+text = "Die Einzelansicht eines Servers im Einbruchschutz zeigt dessen eigenen SSH-Stand, und Übersicht sowie Morgen-Briefing nennen fehlende SSH-Prüfstände auch vor der ersten Prüfung."
+bereich = "shield"
+
+[[entries]]
+kind = "sicherheit"
+text = "Die Anmeldebremse schützt ihre internen Kennungen für Benutzernamen und die Zwei-Faktor-Anmeldung mit Schlüsseln, die bei jedem Neustart neu erzeugt werden."
+bereich = "kern"
+
+[[entries]]
+kind = "sicherheit"
+text = "Die Bot-Prüfung nennt bekannte Ursachen und zeigt auch bei Verbindungsfehlern während der Benutzer- und Gruppenabfrage eine Fehlerkennung. Das Live-Protokoll schwärzt bekannte Geheimwerte auch, wenn ein einzelnes Steuerzeichen direkt davor steht."
+bereich = "gameserver"
+
+[[entries]]
+kind = "sicherheit"
+text = "Die native Installation ist standardmäßig nur auf dem Server erreichbar und gibt den passenden SSH-Tunnel-Befehl für IPv4 und IPv6 aus. Wer alle Netzwerkschnittstellen ausdrücklich öffnet, erhält einen Firewall-Hinweis."
+bereich = "kern"
+
+[[entries]]
+kind = "sicherheit"
+text = "Beim Einspielen aus Git bleiben die Sicherheitswarnungen vollständig. Werden sie zu lang, bricht Deck die Erstellung des Vorschlags bereits beim Sammeln der Hinweise mit einer Begründung ab. Das Update bereinigt alte Freigabetexte und gespeicherte Risikohinweise im Aktionsjournal sowie Freigabetexte im Protokoll, auch bei abgeschlossenen Aktionen. Offene Vorschläge müssen erneut erstellt werden."
+bereich = "stacks-git"
+
+[[entries]]
+kind = "sicherheit"
+text = "Adressen für Docker-Builds erscheinen in Sicherheitswarnungen ohne Zugangsdaten, URL-Parameter und Fragmente. Das gilt auch für die SSH-Kurzform in Compose-Variablen. In lokalen Pfadvorlagen blendet Deck eingebettete Adressen aus. Bei mehrdeutigen Vorlagen erscheint ein allgemeiner Adresshinweis."
+bereich = "stacks-git"
+
+[[entries]]
+kind = "behoben"
+text = "Beim direkten Einspielen zeigt Deck vor der Freigabe die vollständige Git-Quelle und alle gespeicherten Risikohinweise. Die Freigabe ist auch bei Vollautonomie nötig. Die Hinweise nennen jeden absoluten Pfad zu einer Umgebungsdatei nur einmal pro Dienst, auch im Stack-Ordner. Doppelpunkte und Kommas in lokalen Pfaden bleiben erkennbar. Lange Folgen gleicher Leerzeichen oder Tabulatoren zeigt Deck mit ihrer Anzahl an."
+bereich = "stacks-git"
+
+[[entries]]
+kind = "behoben"
+text = "Der Einrichtungsbefehl verwendet kurze Zeilen, damit er sich auch in Proxmox-Webkonsolen und PuTTY vollständig einfügen lässt (#23)."
+bereich = "kern"
+
+[[entries]]
+kind = "behoben"
+text = "Deck schlägt alte Proxmox-Tokens erst zum Löschen vor, wenn es auch die in Proxmox-Backups hinterlegten Token-IDs geprüft hat."
+bereich = "proxmox"
+
+[[entries]]
+kind = "behoben"
+text = "Jellyfin zählt auch Umrechnungen von Wiedergaben, die wegen der Zeilenbegrenzung ausgeblendet sind."
+bereich = "jellyfin"
+
+[[entries]]
+kind = "sicherheit"
+text = "Module können durch ein Ereignis keine Serverfreigabe einer anderen laufenden Aktion mehr mitbenutzen."
+bereich = "kern"
+
+[[entries]]
+kind = "sicherheit"
+text = "Module brauchen ein Recht, um Ereignisse unter fremden Modulnamen zu senden. Kernereignisse darf nur der Kern senden. Jeder Ereignis-Handler erhält eine eigene Kopie. Bestehende Abos funktionieren beim Update weiter. Sobald ein Modul Abo-Rechte angibt, gelten diese für alle fremden Ereignisse."
+bereich = "kern"
+
+[[entries]]
+kind = "behoben"
+text = "Der Netzwerk-Wegweiser führt in eigenen Builds zu verfügbaren Modulen und erklärt fehlende Ziele."
+bereich = "network"
+
+[[entries]]
+kind = "behoben"
+text = "Die native Installation zeigt bei lokalem Zugriff auch für die Notseite den nötigen SSH-Tunnel an."
+bereich = "kern"
+
+[[entries]]
+kind = "behoben"
+text = "Das Bot-Protokoll bewahrt Wortanfänge wie „Keine Verbindung“ neben Steuerzeichen, entfernt gängige Formatierungs- und Cursorbefehle und schützt Geheimwerte beim Kürzen auch dann, wenn ein Wagenrücklauf in einer unvollständigen Steuerfolge steht."
+bereich = "gameserver"
+
+[[entries]]
+kind = "behoben"
+text = "Deck zeigt abgewiesene Änderungen am Proxy-Host als Fehler an. Meldet Nginx Proxy Manager, dass der Host schon ein- oder ausgeschaltet ist, muss die aktuelle Hostliste den gewünschten Zustand bestätigen."
+bereich = "npm"
+
+[[entries]]
+kind = "behoben"
+text = "Der QR-Code enthält die ntfy-Themenadresse ohne Zugangsdaten oder Zugriffstoken. Die iPhone-Kamera kann die Adresse im Browser öffnen. Ein Hinweis erklärt das manuelle Abo in der ntfy-App (#28)."
+bereich = "ntfy"
+
+[[entries]]
+kind = "behoben"
+text = "Kann Pi-hole eine Pause nicht bestätigen, erklärt Deck den unbekannten Blockierungszustand."
+bereich = "pihole"
+
+[[entries]]
+kind = "behoben"
+text = "Server-Zustand nutzt bei Proxmox-Knoten dieselbe Paketliste wie die Proxmox-Seite und zählt neu benötigte Pakete mit. Per SSH erkannte Sicherheitsupdates bleiben mit Quellenangabe sichtbar, auch bei leerer Proxmox-Liste. Im Modus „Nur ansehen“ stammt die gesamte Liste aus der SSH-Abfrage. Fehler beim Abruf und ungültige Paketdaten werden beim betroffenen Knoten angezeigt. Zu große Paketantworten werden abgebrochen. Gleichzeitige Widget-Aufrufe teilen sich die Aktualisierung, die pro Knoten höchstens fünf zusätzliche Sekunden auf die Proxmox-Paketliste wartet."
+bereich = "system"
+
+[[entries]]
+kind = "behoben"
+text = "Nach einem Passwortwechsel liest qBittorrent verfügbare Torrent-Zahlen und freien Platz wieder ein."
+bereich = "qbittorrent"
+
+[[entries]]
+kind = "behoben"
+text = "Die qBittorrent-Übersicht bezeichnet den Sammelzähler für weitere Torrent-Zustände korrekt."
+bereich = "qbittorrent"
+
+[[entries]]
+kind = "behoben"
+text = "Ein unlesbarer qBittorrent-Verbindungsstatus verdeckt keine gültigen Übertragungswerte mehr."
+bereich = "qbittorrent"
+
+[[entries]]
+kind = "behoben"
+text = "Die Release-Hinweise für 0.14.0 verlinken die Anleitung zum Update-Helfer und zum Hinterlegen des Installationsschlüssels direkt."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Der CVE-Abgleich verwendet vorhandene Ubuntu-Sicherheitsdaten weiter, merkt sich Versionen ohne Daten pro Archiv und begrenzt den Speicher bereits beim Einlesen weiterer Versionen."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield zeigt Funde aus teilweise geprüften Sicherheitsquellen mit einem Warnhinweis. Eine unvollständige Prüfung ohne Funde meldet Shield als Fehler. Fedora und RHEL-CSAF verwenden zusammengehörige Indexseiten und überspringen zu große Seiten. RHEL-CSAF gleicht die Meldungen jeder Seite innerhalb der gemeinsamen Frist ab und zeigt bei einer späten Zeitüberschreitung beim Abruf die bisherigen Funde an. Bei einem Rückgriff auf gespeicherte RHEL-OVAL-Daten zeigt Shield das Alter des ursprünglichen Downloads."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Für den Shield-Helfer 43 musst du den Einrichtungsbefehl für den Server erneut ausführen, wenn das Serverkonto nur sudo für den Shield-Helfer nutzen darf. Auch bei laufenden Update-Abfragen prüft Shield die Prüfsumme des mitgelieferten Helfers."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Der Shield-Datei-Wächter prüft Programme unter Debian auch bei unterschiedlichen Pfaden für dieselbe Datei gegen ihr Paket. Änderungen an Dateirechten oder Besitzern meldet er weiterhin. Für den Shield-Helfer 43 musst du den Einrichtungsbefehl für den Server erneut ausführen, wenn das Serverkonto nur sudo für den Shield-Helfer nutzen darf."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield fasst zufällige UDP-Ports von cloudflared zusammen. Es warnt auch dann, wenn eine zuvor nur lokal erreichbare Portgruppe bereits bei der ersten Prüfung nach dem Update im Netz erreichbar ist. Eine ausdrücklich eingerichtete Gruppierung von cloudflared gilt auch für TCP."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Ohne Root-Rechte zeigt der Shield-Datei-Wächter an, dass die Prüfung eingeschränkt ist. Bei einer Sammelbestätigung genügt eine Abfrage je Server. Shield übernimmt die Ereignisse zu lesbaren Dateien. Die übrigen bleiben offen. Erst eine Prüfung mit Root-Rechten kann bestätigen, dass eine fehlende Datei gelöscht wurde. Den Nachweis über solche Löschungen behält Shield auch bei einer erneuten Servereinrichtung."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield kennzeichnet fehlende SSH-Prüfstände als unbekannt und zeigt bei Teildaten die bestätigte Untergrenze."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield berücksichtigt beim Einlesen großer Ubuntu-CVE-Meldungen auch den aktuellen Paketeintrag im Speicherbudget und übergeht zurückgezogene Meldungen. Einträge mit ungültigem Rückzugszeitpunkt meldet Shield als übersprungen. Bei ungültigen Meldungen im Zwischenspeicher versucht Shield auch bei erreichtem Indexlimit einen Neuabruf. Bei einem fehlgeschlagenen Neuabruf oder einer abgelaufenen Entpackfrist bleiben lesbare Funde verfügbar, sofern ein früherer Index vorliegt. Ein frisch geladenes Archiv wird für weitere Ubuntu-Versionen wiederverwendet. Shield behält den letzten geprüften Archivstand pro Ubuntu-Version und gleicht identische Paketeinträge je Server nur einmal ab. Der Paketabgleich blockiert andere Ubuntu-Prüfungen nicht mehr."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Für den Shield-Helfer 44 musst du den Einrichtungsbefehl für den Server erneut ausführen, wenn das Serverkonto nur sudo für den Shield-Helfer nutzen darf. Auch bei laufenden Update-Abfragen prüft Shield die Prüfsumme des mitgelieferten Helfers. Der Datei-Wächter prüft Programme unter Debian auch bei unterschiedlichen Pfaden für dieselbe Datei gegen ihr Paket."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield aktiviert die SSH-Härtung nur, wenn es den SSH-Dienst und seine Standardkonfiguration über systemd prüfen kann. Abweichende Startoptionen, weitere SSH-Listener oder ein nicht eindeutig zugeordneter Dienst verhindern die Härtung. Bei Lesefehlern zeigt die Serverkarte „Zustand unbekannt“. Shield bietet die Rücknahme einer verwalteten Härtung weiterhin an."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Bei der Rücknahme berücksichtigt Shield den gespeicherten Dienst, den Dienst des SSH-Sockets und laufende SSH-Dienste. Shield überspringt einen Dienst, wenn seine Konfiguration nachweislich unabhängig von der Härtung ist. Hat sich die Konfiguration seit dem Dienststart geändert, muss der Dienst neu geladen werden. Scheitert das bei einer bestätigten Härtung, stellt Shield die Datei wieder her und lädt betroffene Dienste erneut. Scheitert auch das, zeigt die Serverkarte „Zustand unbekannt“ und die Rücknahme bleibt verfügbar. Nach einem Neustart nimmt Shield eine unbestätigte Härtung vor dem Start des SSH-Sockets zurück."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield-Helfer 44. Bei Root-Anmeldung erkennt Deck fehlende oder veraltete Shield-Hilfsskripte auch bei farbiger Ausgabe. Scheitert die Konfigurationsprüfung bei der Rücknahme einer bestätigten Härtung, meldet Deck, dass Shield die Härtungsdatei wiederhergestellt hat. Die Härtung kann weiter aktiv sein. Technische Details stehen im Container-Protokoll."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Die Uptime-Kuma-Übersicht zählt auch Monitore mit unbekanntem Zustand."
+bereich = "uptime-kuma"
+
+[[entries]]
+kind = "behoben"
+text = "Die Wartezeit von zehn Minuten gilt ab dem Beginn des Downloads und beginnt beim Wechsel der Version erneut. Bei einem Schreibfehler vor dem Download wird keine Wartezeit ausgelöst. Während der Wartezeit meldet das Dashboard bei Update und Rückweg, wie lange du noch warten musst."
+
+[[entries]]
+kind = "behoben"
+text = "Gleichnamige Monitore übernehmen keine Verfügbarkeitswerte voneinander."
+bereich = "uptime-kuma"
+
+[[entries]]
+kind = "behoben"
+text = "Der Zertifikatswächter meldet ablaufende Zertifikate auch dann, wenn die Proxy-Host-Liste vorübergehend ausfällt."
+bereich = "npm"

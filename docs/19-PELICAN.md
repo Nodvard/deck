@@ -17,8 +17,20 @@ Anwendungsdaten von Dateien getrennt, die ein Nutzer über Pelicans Dateiverwalt
 
 Das Egg folgt dem Format des [offiziellen generischen Python-Eggs](https://github.com/pelican-eggs/generic/blob/main/python/egg-pterodactyl-python-generic.json).
 Beim Stoppen und Neustarten im Panel sendet Wings über den [Stop-Wert `^C`](https://pelican.dev/docs/eggs/creating-a-custom-egg/#stop-command) SIGINT, damit Deck sauber herunterfährt.
-Bei einem Reverse-Proxy trägst Du dessen Netz als vertrauenswürdigen Proxy ein. Sichere Cookies aktivierst Du nur für
-einen ausschließlich per HTTPS erreichbaren Server.
+
+Das Feld **Vertrauenswürdige Proxys** im Pelican-Panel ist standardmäßig leer. Die in Deck gespeicherte Liste gilt dann,
+sofern keine andere Proxy-Umgebungsvariable greift. Deck 0.14.3 berücksichtigt auch den alten Namen `LATTICE_TRUSTED_PROXIES`.
+
+Wenn Du einen Reverse-Proxy nutzt, trag die IP-Adresse ein, von der aus er den Deck-Container tatsächlich erreicht.
+Bei einem Proxy auf demselben Wings-Server kann das die Adresse des Docker-Gateways sein, zum Beispiel `172.18.0.1`.
+Vertraue der Gateway-Adresse nur, wenn darüber ausschließlich Dein Proxy auf Deck zugreift. Der erste Proxy muss
+`X-Forwarded-For` mit der IP-Adresse des Clients und `X-Forwarded-Proto` mit dem Protokoll der Client-Verbindung
+überschreiben. Hinweise zur Weitergabe dieser Header in Proxy-Ketten stehen im
+[Sicherheitsabschnitt der Reverse-Proxy-Anleitung](12-REVERSE-PROXY.md#6-sicherheit-was-du-beachten-solltest).
+
+Ein Eintrag im Panel hat Vorrang und sperrt die Bearbeitung der Liste in Deck. Um die Liste wieder in Deck zu ändern,
+leere das Feld, entferne weitere Vorgaben für die Proxy-Liste aus der Umgebung und gegebenenfalls aus `.env` und starte
+den Server neu. Sichere Cookies aktivierst Du nur für einen ausschließlich per HTTPS erreichbaren Server.
 
 ## Aktualisieren und Grenzen
 

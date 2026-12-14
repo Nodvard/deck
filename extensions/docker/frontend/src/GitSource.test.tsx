@@ -4,6 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vite
 import { GitSourcePanel, type Preview } from "./GitSource";
 
 const SOURCE = { url: "https://github.com/team/stacks", ref: "main", path: "shop/compose.yaml", access: null, set_at: "2026-10-24T00:00:00+00:00" };
+const SAVED_SOURCE = { url: SOURCE.url, ref: SOURCE.ref, path: "deploy/compose.yaml" };
+const SAVED_PROPOSAL = { id: "a1", status: "proposed", risk: "high", payload: { source: SAVED_SOURCE },
+  reason: "Riskant: „web“ läuft privilegiert. Kein Dienst muss zusätzlich neu gestartet werden." };
 const PREVIEW: Preview = {
   commit: { id: "a".repeat(40), short: "aaaaaaa", ref_kind: "branch", author: "Ada Lovelace", date: "2026-10-23T22:00:00+02:00", message: "Neustart" },
   ok: true,
@@ -32,6 +35,7 @@ function serve(state: Record<string, unknown>, over: Record<string, (init?: Requ
     if (key === "GET /git") return Response.json(state);
     if (key === "GET /git/applied") return Response.json(applied);
     if (key === "GET /git/watch") return Response.json({ watch: null });
+    if (key === "GET /actions/a1") return Response.json(SAVED_PROPOSAL);
     if (key === "PUT /git") return Response.json({ source: { ...SOURCE, ...(JSON.parse(String(init?.body)) as object) } });
     if (key === "POST /git/fetch") return Response.json(PREVIEW);
     if (key === "DELETE /git") return Response.json({ source: null });
@@ -225,6 +229,31 @@ describe("Stack aus Git", () => {
     fireEvent.click(screen.getByRole("button", { name: "Einspielen" }));
     await waitFor(() => expect(done).toHaveBeenCalledWith("Stand aaaaaaa eingespielt."));
     expect(requests.find((r) => r.url.endsWith("/git/apply"))?.body).toEqual({ commit: "a".repeat(40), backup: false });
+  });
+
+  it.each([true, false])("wartet mit der Freigabe auf die Bestätigung der gespeicherten Hinweise (%s)", async (confirmed) => {
+    let decide!: (value: boolean) => void;
+    const confirmation = new Promise<boolean>((resolve) => { decide = resolve; });
+    const confirmDialog = window.__nodvardDeck.confirmDialog as Mock;
+    confirmDialog.mockResolvedValueOnce(true).mockReturnValueOnce(confirmation);
+    serve({ source: SOURCE, accesses: [], layout_problem: null }, {
+      "POST /git/apply": () => Response.json({ action_id: "a1", status: "proposed", risk: "high" }, { status: 202 }),
+      "POST /actions/a1/approve": () => Response.json({ id: "a1", status: "succeeded", result: { success: true, output: "Eingespielt." } }),
+    });
+    const done = vi.fn();
+    render(<GitSourcePanel hostId="h1" project="shop" onDone={done} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Holen und ansehen" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Einspielen" }));
+
+    await waitFor(() => expect(confirmDialog).toHaveBeenCalledTimes(2));
+    expect(requests.find((r) => r.url.endsWith("/actions/a1"))?.method).toBe("GET");
+    const [message] = confirmDialog.mock.calls[1];
+    for (const text of [...Object.values(SAVED_SOURCE), SAVED_PROPOSAL.reason]) expect(message).toContain(text);
+    expect(requests.some((r) => r.url.endsWith("/approve"))).toBe(false);
+
+    decide(confirmed);
+    await waitFor(() => expect(done).toHaveBeenCalledWith(confirmed ? "Eingespielt." : expect.stringContaining("Es fehlt noch die Freigabe")));
+    expect(requests.some((r) => r.method === "POST" && r.url.endsWith("/actions/a1/approve"))).toBe(confirmed);
   });
 
   it("sichert auf Wunsch die Volumes vorher und nennt, wer dafür stillsteht", async () => {

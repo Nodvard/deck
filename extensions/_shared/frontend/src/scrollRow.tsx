@@ -14,7 +14,7 @@ export interface Edges {
 const FADE_PX = 40;
 
 /** Merkt sich, ob die Leiste links oder rechts über den Rand reicht, und schiebt den aktiven Eintrag ins Bild. */
-export function useScrollRow<T extends HTMLElement>(active: unknown): {
+export function useScrollRow<T extends HTMLElement>(active: unknown, { arrowsOutside = false } = {}): {
   ref: (row: T | null) => void;
   row: T | null;
   edges: Edges;
@@ -22,14 +22,17 @@ export function useScrollRow<T extends HTMLElement>(active: unknown): {
   // Als Callback-Ref: Die Leiste kann erst nach dem ersten Rendern erscheinen (etwa nach einer Weiterleitung).
   const [row, setRow] = useState<T | null>(null);
   const [edges, setEdges] = useState<Edges>({ left: false, right: false });
+  const outer = arrowsOutside ? row?.parentElement : undefined;
 
   const measure = useCallback(() => {
     if (!row) return;
     const max = row.scrollWidth - row.clientWidth;
-    const left = row.scrollLeft > 1;
-    const right = row.scrollLeft < max - 1;
+    // Außenliegende Pfeile beanspruchen Platz in der Leiste.
+    const fits = outer != null && row.scrollWidth <= outer.clientWidth + 1;
+    const left = !fits && row.scrollLeft > 1;
+    const right = !fits && row.scrollLeft < max - 1;
     setEdges((old) => (old.left === left && old.right === right ? old : { left, right }));
-  }, [row]);
+  }, [row, outer]);
 
   useEffect(() => {
     if (!row) return;
@@ -37,6 +40,7 @@ export function useScrollRow<T extends HTMLElement>(active: unknown): {
     row.addEventListener("scroll", measure, { passive: true });
     window.addEventListener("resize", measure);
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    if (outer) observer?.observe(outer);
     // Auch die Einträge: Sie werden breiter, wenn etwa ein Abzeichen nachlädt, die Leiste selbst bleibt gleich breit.
     for (const el of [row, ...Array.from(row.children)]) observer?.observe(el);
     return () => {
@@ -44,7 +48,7 @@ export function useScrollRow<T extends HTMLElement>(active: unknown): {
       window.removeEventListener("resize", measure);
       observer?.disconnect();
     };
-  }, [row, measure]);
+  }, [row, outer, measure]);
 
   useEffect(() => {
     const item = row?.querySelector<HTMLElement>('[aria-selected="true"], [aria-current="page"]');

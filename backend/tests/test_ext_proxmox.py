@@ -297,6 +297,10 @@ def _build_mock_proxmox_app() -> tuple[FastAPI, dict]:
 
     @app.get("/api2/json/nodes/{node}/apt/update")
     async def apt_update_list(node: str, _: None = Depends(_check_auth)) -> dict:
+        if delay := state.get("apt_updates_delay_s"):
+            await asyncio.sleep(delay)
+        if state.get("apt_updates_forbidden"):
+            raise HTTPException(status_code=403, detail="Permission check failed")
         if state.get("apt_updates_error"):
             raise HTTPException(status_code=503, detail="Package list unavailable")
         return {"data": state["apt_updates"]}
@@ -580,6 +584,116 @@ async def test_proxmox_registers_guest_ops(client, db_session, test_settings, mo
     assert isinstance(providers[0][1], GuestOps)
     [wrapped] = await CapabilitiesHandle(runtime, "updates", ["proxmox"]).query(GuestOps)
     assert isinstance(wrapped, GuestOps) and wrapped is not providers[0][1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("provider_ref", "api_result"), [
+    ("primary/node/pve1", "ok"),
+    ("primary/node/pve1", "empty"),
+    ("primary/node/pve1", "ok_ssh_failed"),
+    ("primary/node/pve1", "forbidden"),
+    ("primary/node/pve1", "forbidden_ssh_failed"),
+    ("primary/node/pve1", "unavailable"),
+    ("primary/node/pve1", "invalid"),
+    ("primary/node/pve1", "slow"),
+    ("primary/qemu/pve1/100", "ok"),
+    ("primary/qemu/pve1/100", "unavailable"),
+    ("primary/lxc/pve1/201", "ok"),
+    ("primary/lxc/pve1/201", "unavailable"),
+    (None, "ok"),
+    (None, "unavailable"),
+])
+async def test_system_updates_use_the_proxmox_package_list_only_for_nodes(
+    client, db_session, test_settings, mock_proxmox, monkeypatch, provider_ref, api_result,
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from nodvard_sdk import Host as SdkHost
+
+    base_url, state = mock_proxmox
+    headers = _auth_header(await _setup_proxmox(client, db_session, test_settings, base_url))
+    enabled = await client.post("/api/v1/extensions/system/enable", headers=headers)
+    assert enabled.status_code == 200, enabled.text
+    ctx = get_extension_runtime().loaded["system"].ctx
+    host = SdkHost(
+        id="pve", name="pve", display_name="Proxmox", address="192.0.2.10",
+        provider_ext_id="proxmox" if provider_ref else None, provider_ref=provider_ref,
+    )
+    other_host = SdkHost(id="other", name="other", display_name="Anderer Server", address="192.0.2.11")
+    monkeypatch.setattr(ctx.hosts, "get", AsyncMock(return_value=host))
+    monkeypatch.setattr(ctx.hosts, "list", AsyncMock(return_value=[host, other_host]))
+    ssh_packages = [f"paket-{i}/stable" for i in range(45)]
+    ssh_packages[0] = "paket-0/stable-security"
+    output = "\n".join(["@@os", "Debian", "@@updates", *ssh_packages, "@@end"])
+
+    async def ssh_info(target, *_args, **_kwargs):
+        stdout = output
+        if target.id == host.id and api_result.endswith("_ssh_failed"):
+            stdout = "@@os\nDebian\n@@updates\n@failed\n@@end"
+        return SimpleNamespace(stdout=stdout, stderr="", exit_code=0)
+
+    monkeypatch.setattr(ctx.exec, "run", ssh_info)
+    state["apt_updates"] = [{"Package": f"paket-{i}", "Version": "2"} for i in range(46)]
+    state["apt_updates_forbidden"] = api_result.startswith("forbidden")
+    state["apt_updates_error"] = api_result == "unavailable"
+    if api_result == "empty":
+        state["apt_updates"] = []
+    if api_result == "invalid":
+        state["apt_updates"][0]["Package"] = 123
+
+    response = await client.get("/api/v1/ext/system/hosts/pve/info", headers=headers)
+    assert response.status_code == 200, response.text
+    info = response.json()
+    is_node = provider_ref == "primary/node/pve1"
+    updates_failed = is_node and api_result in {"unavailable", "invalid", "forbidden_ssh_failed"}
+    if is_node:
+        if updates_failed:
+            assert info["updates"] is None
+            assert "Updates nicht abrufbar" in info["updates_error"]
+            assert {"tone": "warn", "text": info["updates_error"]} in info["findings"]
+            if api_result in {"invalid", "unavailable"}:
+                assert info["ssh_security_updates"] == ["paket-0"]
+                assert {"tone": "warn", "text": "1 Sicherheits-Update(s) ausstehend (Quelle: SSH)"} in info["findings"]
+        elif api_result == "forbidden":
+            assert info["updates_source"] == "ssh"
+            assert len(info["updates"]) == 45
+            assert info["updates"][0] == {"package": "paket-0", "security": True}
+            assert info.get("updates_error") is None
+        elif api_result == "empty":
+            assert info["updates"] == []
+            assert {"tone": "warn", "text": "1 Sicherheits-Update(s) ausstehend (Quelle: SSH)"} in info["findings"]
+            assert info["ssh_security_updates"] == ["paket-0"]
+        else:
+            proxmox = await client.get("/api/v1/ext/proxmox/updates", headers=headers)
+            assert proxmox.status_code == 200, proxmox.text
+            node = proxmox.json()["nodes"][0]
+            assert len(info["updates"]) == node["count"] == 46
+            assert [u["package"] for u in info["updates"]] == [p["Package"] for p in state["apt_updates"]]
+            assert info["updates"][0]["security"] is (api_result != "ok_ssh_failed")
+            assert info.get("ssh_security_updates") == (None if api_result == "ok_ssh_failed" else ["paket-0"])
+            assert info["updates"][-1] == {"package": "paket-45", "security": False}
+            assert info.get("updates_error") is None
+    else:
+        assert len(info["updates"]) == 45
+        assert info.get("updates_error") is None
+    assert info["os"] == "Debian"
+
+    if api_result == "slow":
+        monkeypatch.setattr(sys.modules["nodvard_deck_ext_system"], "_WIDGET_PROVIDER_TIMEOUT_S", 0.05, raising=False)
+        state["apt_updates_delay_s"] = 0.5
+
+    if updates_failed or api_result in {"empty", "slow"}:
+        widget = await client.get("/api/v1/ext/system/widgets/health", headers=headers)
+        assert widget.status_code == 200, widget.text
+        rows = {row["host_id"]: row for row in widget.json()["data"]}
+        if api_result == "empty":
+            expected = "1 Sicherheits-Update(s) ausstehend (Quelle: SSH)"
+        else:
+            expected = info.get("updates_error") or "Updates nicht abrufbar: Die Verbindung zum Anbieter ist gestört."
+        assert rows["pve"]["summary"] == expected
+        assert rows["pve"]["tone"] == "warn" and rows["pve"]["reachable"] is True
+        assert rows["other"]["summary"] == "1 Sicherheits-Update(s) ausstehend"
 
 
 def test_new_node_identifiers_are_lowercase_and_not_doubled():
@@ -4392,6 +4506,63 @@ def _proxmox_connector_answering(status_code: int, content: bytes, headers: dict
 
     connector = ProxmoxConnector(type("C", (), {"http": _Http()})(), base_url="https://x:8006", token_id="a@pve!t", token_secret="geheim-1234")
     return connector, ProxmoxApiError
+
+
+@pytest.fixture
+def proxmox_connector_module(monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO_EXTENSIONS_DIR / "proxmox" / "src"))
+    from nodvard_deck_ext_proxmox import connector
+
+    return connector
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["fits", "too_long", "encoded"])
+async def test_proxmox_package_response_has_a_read_limit(monkeypatch, proxmox_connector_module, reply):
+    from types import SimpleNamespace
+
+    import httpx
+    from nodvard_deck.ext.context import HttpHandle, _PermissionChecker
+
+    connector = proxmox_connector_module
+    wire = b'{"data":[{"Package":"test"}]}'
+    monkeypatch.setattr(connector, "_APT_UPDATES_MAX_BYTES", len(wire), raising=False)
+    if reply == "too_long":
+        wire += b"   "
+
+    class PackageStream(httpx.AsyncByteStream):
+        reads = 0
+        closed = False
+
+        async def __aiter__(self):
+            for byte in wire:
+                self.reads += 1
+                yield bytes([byte])
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = PackageStream()
+    headers = {"Content-Encoding": "gzip"} if reply == "encoded" else {}
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, headers=headers, stream=stream))
+    monkeypatch.setattr("nodvard_deck.ext.context._direct_transport", lambda *_args, **_kwargs: transport)
+    permissions = ["net.outbound"]
+    http = HttpHandle(_PermissionChecker("proxmox", permissions), permissions)
+    try:
+        proxmox = connector.ProxmoxConnector(
+            SimpleNamespace(http=http), base_url="https://pve.example", token_id=_TOKEN_ID, token_secret=_TOKEN_SECRET,
+        )
+        if reply == "fits":
+            assert await proxmox.apt_updates("pve") == [{"Package": "test"}]
+            assert stream.reads == len(wire)
+        else:
+            message = "zu groß" if reply == "too_long" else "Inhaltskodierung"
+            with pytest.raises(connector.ProxmoxApiError, match=message):
+                await proxmox.apt_updates("pve")
+            assert stream.reads == (len(wire) - 2 if reply == "too_long" else 0)
+    finally:
+        await http.aclose()
+    assert stream.closed
 
 
 @pytest.mark.asyncio

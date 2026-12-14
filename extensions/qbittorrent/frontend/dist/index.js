@@ -516,7 +516,7 @@ function ConnectionCard({ connection, onRetry }) {
           /* @__PURE__ */ jsx4(Stat, { label: "Verteilen", value: counts.seeding.toLocaleString("de-DE") }),
           /* @__PURE__ */ jsx4(Stat, { label: "Pausiert", value: counts.paused.toLocaleString("de-DE") }),
           /* @__PURE__ */ jsx4(Stat, { label: "Fehler", value: counts.error.toLocaleString("de-DE"), tone: counts.error > 0 ? "warn" : void 0 }),
-          /* @__PURE__ */ jsx4(Stat, { label: "Warten oder pr\xFCfen", value: counts.other.toLocaleString("de-DE") })
+          /* @__PURE__ */ jsx4(Stat, { label: "Weitere Zust\xE4nde", value: counts.other.toLocaleString("de-DE"), hint: "Wartend, in Pr\xFCfung, beim Verschieben oder unbekannt." })
         ] }) }),
         ok && active && /* @__PURE__ */ jsx4(Section, { title: `Aktiv (${active.length}${connection.active_more ? "+" : ""})`, children: active.length === 0 ? /* @__PURE__ */ jsx4("p", { "data-testid": "no-active", className: "text-sm text-white/50", children: "Gerade bewegt sich nichts." }) : /* @__PURE__ */ jsxs3(Fragment2, { children: [
           /* @__PURE__ */ jsx4("ul", { "data-testid": "active", className: "-mx-5 divide-y divide-white/[0.06] border-t border-white/[0.06]", children: active.map((t, i) => /* @__PURE__ */ jsx4(TorrentRow, { torrent: t }, `${i}-${t.name}`)) }),

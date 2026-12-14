@@ -54,7 +54,7 @@ test.each([
   ]],
   ["Docker-Speicher", "../extensions/docker/frontend/src/ContainersPage.test.tsx", [
     "Docker-Speicher bleibt unter 900 px eine Karte",
-    ...[390, 768, 899, 900, 1024, 1440].map(width => `Tabellenlayout bei ${width} px`),
+    ...[390, 768, 899, 900, 960, 1024, 1280, 1440].map(width => `Tabellenlayout bei ${width} px`),
   ]],
 ])("Mobiler Testlauf wählt die Layouttests für %s aus", (_module, file, expectedNames) => {
   const [config, files] = suites.find(([config]) => config === "vitest.extensions.config.ts");

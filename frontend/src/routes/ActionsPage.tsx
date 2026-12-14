@@ -5,7 +5,7 @@ import { useInRouterContext, useLocation } from "react-router-dom";
 import { LoadError } from "../components/LoadError";
 import { SAVE_ACTION_TYPE, SaveProposalView } from "../components/SaveProposalView";
 import { CARD_BODY, CARD_CELL, CARD_CELL_PLAIN, CARD_HEAD, CARD_ROW, CARD_TABLE } from "../components/cardTable";
-import { actionReason, describeActionOutcome, OUTCOME_TEXT_CLASS, OUTPUT_HIDDEN_HINT, type ActionOutcome } from "../lib/actionOutcome";
+import { actionReason, describeActionOutcome, OUTCOME_TEXT_CLASS, OUTPUT_HIDDEN_HINT, type ActionOutcome, type ActionOutcomeSource } from "../lib/actionOutcome";
 import {
   ACTION_POLL_INTERVAL_MS,
   ACTION_POLL_MAX_MS,
@@ -51,7 +51,7 @@ interface ActionOut {
   reason: string;
   // Ergebnis der Ausführung und Gate-Entscheidung (api/v1/actions.py ActionOut) --
   // ohne diese Felder könnte die Seite keinen Fehlergrund zeigen.
-  gate_decision: { rule?: string | null; detail?: string | null; user_reason?: string | null };
+  gate_decision: NonNullable<ActionOutcomeSource["gate_decision"]>;
   result: { success?: boolean; error?: string | null; exit_code?: number | null };
   /** Ausgabe und Fehlertext fehlen, weil dem Nutzer die Server-Rechte fehlen. */
   output_hidden?: boolean;
@@ -100,6 +100,13 @@ const SINGLE_APPROVAL_RISKS = ["high", "critical"];
 function commandOf(a: ActionOut): string | null {
   const command = a.payload?.command;
   return typeof command === "string" && command.trim() !== "" ? command : null;
+}
+
+function gitSourceOf(a: ActionOut): { url: string; ref: string; path: string } | null {
+  const source = a.payload?.source;
+  if (a.action_type !== "docker.stack_git_apply" || a.payload_hidden || !source || typeof source !== "object") return null;
+  const { url, ref, path } = source as Record<string, unknown>;
+  return typeof url === "string" && typeof ref === "string" && typeof path === "string" ? { url, ref, path } : null;
 }
 
 const COMMAND_HIDDEN_HINT = "Befehl nur für Nutzer mit Server-Rechten sichtbar";
@@ -876,6 +883,7 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
             <tbody role="rowgroup" className={CARD_BODY}>
               {rows.map((a) => {
                 const canDecide = hasPermission(`actions.approve:${a.risk}`);
+                const source = canDecide && a.status === "proposed" ? gitSourceOf(a) : null;
                 const why = actionReason(a);
                 const decided = a.status === "proposed" ? null : decidedByText(a);
                 const overdue = isOverdue(a, nowMs);
@@ -919,6 +927,13 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
                         </pre>
                       ) : (
                         a.payload_hidden && <p className="mt-1 max-w-xs break-words text-xs opacity-70">{COMMAND_HIDDEN_HINT}</p>
+                      )}
+                      {source && (
+                        <dl className="mt-1 max-w-md space-y-1 text-xs">
+                          <div><dt className="opacity-70">Git-Repository</dt><dd className="break-all">{source.url}</dd></div>
+                          <div><dt className="opacity-70">Branch oder Tag</dt><dd className="break-all">{source.ref}</dd></div>
+                          <div><dt className="opacity-70">Compose-Datei</dt><dd className="whitespace-pre-wrap break-all">{source.path}</dd></div>
+                        </dl>
                       )}
                       {a.action_type === SAVE_ACTION_TYPE && a.status === "proposed" && a.host_id && typeof a.payload?.project === "string"
                         && (canDecide || (a.proposed_by_type === "user" && a.proposed_by_id === me?.id)) && (

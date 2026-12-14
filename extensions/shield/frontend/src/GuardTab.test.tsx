@@ -82,6 +82,78 @@ beforeEach(() => {
 });
 
 describe("Einbruchschutz", () => {
+  it("kennzeichnet die eingeschränkte Dateiprüfung ohne Root-Rechte", async () => {
+    vi.stubGlobal("fetch", mockFetch([]));
+    render(<GuardTab canManage />);
+    const note = "Ohne Root-Rechte sind manche Dateien nicht lesbar. Fehlende Dateien werden erst mit Root-Rechten geprüft.";
+    const host = within(await screen.findByTestId("guard-h-pi"));
+    expect(host.getByText(note)).toBeInTheDocument();
+    expect(within(screen.getByTestId("guard-h-pve2")).queryByText(note)).toBeNull();
+  });
+
+  it.each([
+    ["unavailable", null, "unbekannt"],
+    ["partial", 0, "mindestens 0"],
+    ["partial", 57, "mindestens 57"],
+    ["complete", 0, "0"],
+  ] as const)("zeigt den SSH-Gesamtzähler bei %s mit Prüfstand %s", async (status, count, text) => {
+    const [host, other] = OVERVIEW.hosts;
+    const unchecked = { ...other, view: null };
+    const checked = { ...host, view: { ...host.view!, failed_24h: count ?? 0 } };
+    const hosts = status === "unavailable" ? [unchecked] : status === "partial" ? [checked, unchecked] : [checked];
+    const summary = { ...OVERVIEW.summary, failed_24h: count ?? 0, ssh_window_status: status, hosts: hosts.length };
+    const fallback = mockFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) =>
+      input.toString().endsWith("/defender/guard")
+        ? new Response(JSON.stringify({ ...OVERVIEW, hosts, summary }), { status: 200 })
+        : fallback(input, init),
+    ));
+    render(<GuardTab canManage />);
+    const label = await screen.findByText("Fehlgeschlagene SSH-Anmeldungen");
+    const stat = within(label.parentElement!);
+    expect(stat.getByText(text)).toBeInTheDocument();
+    if (status !== "complete") {
+      expect(stat.getByText(text)).toHaveClass("text-amber-300");
+      expect(within(screen.getByTestId("guard-h-pi")).getByText(/^Noch keine Daten/)).toBeInTheDocument();
+      expect(stat.queryByText("0")).toBeNull();
+    } else {
+      expect(stat.queryByText("unbekannt")).toBeNull();
+      expect(within(screen.getByTestId("guard-h-pve2")).getByText("0 Fehlversuche")).toBeInTheDocument();
+    }
+  });
+
+  it.each([
+    ["h-pve2", 0, 0, "0", "0", false],
+    ["h-pi", 57, 2, "unbekannt", "–", true],
+  ] as const)("leitet den SSH-Zähler in der Einzelansicht (%s) vom gewählten Server ab", async (hostId, checkedFailed, checkedAttackers, expectedFailures, expectedAttackers, warn) => {
+    const [host, other] = OVERVIEW.hosts;
+    const checked = { ...host, view: { ...host.view!, failed_24h: checkedFailed, attacker_count: checkedAttackers, attackers: checkedAttackers ? host.view!.attackers : [] } };
+    const unchecked = { ...other, view: null };
+    const summary = { ...OVERVIEW.summary, failed_24h: checkedFailed, attackers: checkedAttackers, ssh_window_status: "partial" as const, hosts: 2 };
+    const fallback = mockFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) =>
+      input.toString().endsWith("/defender/guard")
+        ? new Response(JSON.stringify({ ...OVERVIEW, hosts: [checked, unchecked], summary }), { status: 200 })
+        : fallback(input, init),
+    ));
+    render(<HostFilter.Provider value={hostId}><GuardTab canManage /></HostFilter.Provider>);
+    const failuresStat = within((await screen.findByText("Fehlgeschlagene SSH-Anmeldungen")).parentElement!);
+    expect(failuresStat.getByText(expectedFailures)).toBeInTheDocument();
+    expect(failuresStat.queryByText(`mindestens ${checkedFailed}`)).toBeNull();
+    if (warn) expect(failuresStat.getByText(expectedFailures)).toHaveClass("text-amber-300");
+    else expect(failuresStat.getByText(expectedFailures)).not.toHaveClass("text-amber-300");
+    const attackersStat = within(screen.getByText("Angreifende Adressen").parentElement!);
+    expect(attackersStat.getByText(expectedAttackers)).toBeInTheDocument();
+    expect(attackersStat.queryByText("bestätigte Adressen")).toBeNull();
+    if (hostId === "h-pve2") {
+      expect(within(screen.getByTestId("guard-h-pve2")).getByText("0 Fehlversuche")).toBeInTheDocument();
+      expect(screen.queryByTestId("guard-h-pi")).toBeNull();
+    } else {
+      expect(within(screen.getByTestId("guard-h-pi")).getByText(/^Noch keine Daten/)).toBeInTheDocument();
+      expect(screen.queryByTestId("guard-h-pve2")).toBeNull();
+    }
+  });
+
   it("kennzeichnet eine unvollständige SSH-Zählung beim betroffenen Server", async () => {
     const fallback = mockFetch([]);
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -320,30 +392,83 @@ describe("Einbruchschutz", () => {
     expect(noSshd.queryByText(/Sicher eingestellt/)).toBeNull();
   });
 
-  it.each([
-    { is_root: false, reason: "/usr/sbin/sshd: not found", needsRoot: false },
-    { is_root: false, reason: "sshd: no hostkeys available -- exiting.", needsRoot: false },
-    { is_root: false, reason: "/etc/ssh/sshd_config: Permission denied", needsRoot: true },
-    { is_root: true, reason: "/etc/ssh/sshd_config: Permission denied", needsRoot: false },
-  ])("zeigt den Grund für unlesbare SSH-Einstellungen ($reason, root=$is_root)", async ({ is_root, reason, needsRoot }) => {
+  function stubSshError(ssh_error: string, is_root = false) {
     const base = OVERVIEW.hosts[1];
     const overview: GuardOverview = {
       ...OVERVIEW,
-      hosts: [{ ...base, view: { ...base.view!, is_root, ssh_findings: null, ssh_error: reason } }],
+      hosts: [{ ...base, view: { ...base.view!, is_root, ssh_findings: null, ssh_error } }],
     };
     const fallback = mockFetch([]);
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
       return url.endsWith("/defender/guard") ? new Response(JSON.stringify(overview), { status: 200 }) : fallback(input, init);
     }));
+  }
+
+  it.each([
+    { is_root: false, reason: "/usr/sbin/sshd: not found", needsRoot: false, explanation: "Der SSH-Dienst wurde auf dem Server nicht gefunden." },
+    { is_root: false, reason: "sshd: no hostkeys available -- exiting.", needsRoot: true, explanation: "Die Host-Schlüssel fehlen oder Nodvard Deck darf sie nicht lesen." },
+    { is_root: true, reason: "sshd: no hostkeys available -- exiting.", needsRoot: false, explanation: "Der SSH-Dienst konnte keinen Host-Schlüssel laden." },
+    { is_root: false, reason: "/etc/ssh/sshd_config: Permission denied", needsRoot: true, explanation: null },
+    { is_root: true, reason: "/etc/ssh/sshd_config: Permission denied", needsRoot: false, explanation: null },
+    { is_root: false, reason: "/etc/ssh/sshd_config: Zugriff verweigert", needsRoot: true, explanation: null },
+    { is_root: false, reason: "Die Ausgabe von sshd -T war leer.", needsRoot: false, explanation: null },
+    { is_root: false, reason: "sshd -T ist fehlgeschlagen (Exit-Code 1).", needsRoot: false, explanation: null },
+  ])("zeigt den Grund für unlesbare SSH-Einstellungen ($reason, root=$is_root)", async ({ is_root, reason, needsRoot, explanation }) => {
+    stubSshError(reason, is_root);
     render(<GuardTab canManage />);
 
     const sshd = within(await screen.findByTestId("sshd-h-pi"));
-    expect(sshd.getByText(`SSH-Einstellungen konnten nicht gelesen werden: ${reason}`)).toBeInTheDocument();
+    expect(sshd.getByText("SSH-Einstellungen konnten nicht gelesen werden.")).toBeInTheDocument();
+    expect(sshd.getByText("Meldung:")).toBeInTheDocument();
+    expect(sshd.getByText(reason)).toHaveClass("font-mono");
+    if (explanation) expect(sshd.getByText(explanation)).toBeInTheDocument();
     const hint = sshd.queryByText("Dafür braucht Nodvard Deck root oder sudo ohne Passwort.");
     if (needsRoot) expect(hint).toBeInTheDocument();
     else expect(hint).toBeNull();
     expect(sshd.queryByText(/Sicher eingestellt/)).toBeNull();
+  });
+
+  it("erklärt bekannte SSH-Fehler auf Deutsch, zeigt doppelte Sätze nur einmal und lässt unbekannte unerklärt", async () => {
+    const hostkey = "sshd: no hostkeys available -- exiting.";
+    stubSshError(hostkey);
+    const view = render(<GuardTab canManage />);
+    let section = await screen.findByTestId("sshd-h-pi");
+    let sshd = within(section);
+    expect(sshd.getByText("SSH-Einstellungen konnten nicht gelesen werden.")).toBeInTheDocument();
+    expect(sshd.getByText("Die Host-Schlüssel fehlen oder Nodvard Deck darf sie nicht lesen.")).toBeInTheDocument();
+    expect(sshd.getByText("Meldung:")).toBeInTheDocument();
+    expect(sshd.getByText(hostkey)).toHaveClass("font-mono");
+    expect(sshd.queryByText(/SSH-Einstellungen konnten nicht gelesen werden:/)).toBeNull();
+    view.unmount();
+
+    stubSshError(`${hostkey} ${hostkey}`);
+    const dup = render(<GuardTab canManage />);
+    section = await screen.findByTestId("sshd-h-pi");
+    sshd = within(section);
+    expect(sshd.getByText("Die Host-Schlüssel fehlen oder Nodvard Deck darf sie nicht lesen.")).toBeInTheDocument();
+    expect(sshd.getByText("Meldung:")).toBeInTheDocument();
+    expect(sshd.getByText(hostkey)).toHaveClass("font-mono");
+    expect(section.textContent?.match(/no hostkeys available/gi)).toHaveLength(1);
+    dup.unmount();
+
+    stubSshError(`${hostkey} ${hostkey.toUpperCase()}`);
+    const dupCase = render(<GuardTab canManage />);
+    section = await screen.findByTestId("sshd-h-pi");
+    expect(within(section).getByText(hostkey)).toHaveClass("font-mono");
+    expect(section.textContent?.match(/no hostkeys available/gi)).toHaveLength(1);
+    dupCase.unmount();
+
+    const unknown = "sshd: unexpected error";
+    stubSshError(unknown);
+    render(<GuardTab canManage />);
+    section = await screen.findByTestId("sshd-h-pi");
+    sshd = within(section);
+    expect(sshd.getByText("SSH-Einstellungen konnten nicht gelesen werden.")).toBeInTheDocument();
+    expect(sshd.getByText("Meldung:")).toBeInTheDocument();
+    expect(sshd.getByText(unknown)).toHaveClass("font-mono");
+    expect(sshd.queryByText(/Host-Schlüssel|nicht gefunden|root oder sudo/)).toBeNull();
+    expect(section.children).toHaveLength(3);
   });
 
   it("zeigt einen ohne root nicht lesbaren Fail2ban-Zustand nicht als gestoppt", async () => {

@@ -46,6 +46,9 @@ class HostProvider(Protocol):
     async def host_status(self, provider_ref: str) -> HostStatus: ...
     async def host_actions(self, provider_ref: str) -> list[ActionSpec]: ...
 
+    # Optional: `async host_updates(provider_ref) -> list[str] | None`: Paketnamen aus derselben Quelle wie beim
+    # Anbieter. `None`, wenn er Updates dieses Hosts nicht kennt; Lesefehler werden als Ausnahme gemeldet.
+
 
 @runtime_checkable
 class MetricsProvider(Protocol):

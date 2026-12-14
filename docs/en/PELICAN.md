@@ -18,8 +18,20 @@ also separates application data from files managed through Pelican's file manage
 
 The egg follows the format of the [official generic Python egg](https://github.com/pelican-eggs/generic/blob/main/python/egg-pterodactyl-python-generic.json).
 When stopping or restarting from the panel, Wings sends SIGINT through the [stop value `^C`](https://pelican.dev/docs/eggs/creating-a-custom-egg/#stop-command) so Deck shuts down gracefully.
-When using a reverse proxy, enter its network as a trusted proxy. Enable secure cookies only when the server is
-available exclusively through HTTPS.
+
+The **Trusted proxies** field in the Pelican panel is empty by default. Deck then uses its saved proxy list if no other
+proxy environment variable takes effect. Deck 0.14.3 also reads the old name `LATTICE_TRUSTED_PROXIES`.
+
+If you use a reverse proxy, enter the IP address it connects from to reach the Deck container.
+For a proxy on the same Wings host, this may be the Docker gateway address, for example `172.18.0.1`.
+Trust the gateway address only if all connections to Deck from that address come from your proxy. The first proxy must
+overwrite `X-Forwarded-For` with the client's IP address and `X-Forwarded-Proto` with the protocol the client used to
+connect. For how to pass these headers along a proxy chain, see the
+[security section of the reverse proxy guide](REVERSE-PROXY.md#6-security-what-to-keep-in-mind).
+
+A value in the panel takes precedence and locks the list in Deck. To manage the list in Deck again, clear the field
+in the panel, remove any other proxy list overrides from the environment and from `.env` if present, and restart the
+server. Enable secure cookies only when the server is available exclusively through HTTPS.
 
 ## Updates and limitations
 

@@ -100,6 +100,131 @@ async def test_hardening_checks_then_reloads_then_opens_new_connection(setup):
     assert ctx.audit.log.call_args.kwargs["outcome"] == "success"
 
 
+@pytest.mark.parametrize(("markers", "unconfirmed"), [
+    ("@@hardened=no\n@@reload=pending\n@@unconfirmed=yes\n", True),
+    ("@@hardened=unknown\n", False),
+])
+async def test_unknown_state_keeps_rollback_available(setup, ssh_module, markers, unconfirmed):
+    _, session, _ = setup
+    session.run = AsyncMock(return_value=SimpleNamespace(
+        exit_code=0, stdout=f"@@managed=yes\n{markers}", stderr="",
+    ))
+
+    state = await ssh_module.inspect(session)
+
+    assert state["hardened"] is None
+    assert state["managed"] and state["unconfirmed"] is unconfirmed
+
+
+@pytest.mark.parametrize("mode", ["on", "off"])
+async def test_hardening_accepts_colored_helper_markers(setup, mode):
+    service, session, _ = setup
+    plain = session.run
+
+    async def colored(cmd):
+        result = await plain(cmd)
+        result.stdout = "\n".join(f"\x1b[32m{line}\x1b[0m" for line in result.stdout.splitlines())
+        return result
+
+    session.run = colored
+    assert (await service.execute(request(session, mode))).success
+    if mode == "on":
+        session.verify_key.assert_awaited_once()
+
+
+@pytest.mark.parametrize("mode", ["on", "off"])
+async def test_restored_configuration_diagnostics_stay_in_container_log(setup, ssh_module, caplog, mode):
+    service, session, ctx = setup
+    plain = session.run
+
+    async def run(cmd):
+        if cmd.split()[1] in ("off", "rollback"):
+            return SimpleNamespace(exit_code=1, stdout="\x1b[32m@@restored=yes\x1b[0m\n@@reload=skipped\n",
+                                   stderr="\x1b[31mBad configuration option\x1b[0m")
+        return await plain(cmd)
+
+    session.run = run
+    if mode == "on":
+        session.fail = "verify"
+    result = await service.execute(request(session, mode))
+    assert not result.success
+    assert result.error == f"{ssh_module.RESTORED_NOT_RELOADED} {ssh_module.IN_LOG}"
+    assert ctx.audit.log.call_args.kwargs["reason"] == result.error
+    assert "Bad configuration option" in caplog.text
+
+
+@pytest.mark.skipif(sys.platform == "win32" or not shutil.which("sh"), reason="braucht eine POSIX-Shell")
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_failed_removal_warns_that_hardening_may_still_be_active(setup, helper_server, tmp_path, caplog, confirmed):
+    service, session, ctx = setup
+    run, conf, _, _ = helper_server
+    assert run("add-key", *KEY.split()).returncode == 0
+
+    async def run_helper(cmd):
+        parts = cmd.split()
+        if parts[1] in ("off", "rollback"):
+            (tmp_path / "invalid-without-conf").touch()
+        result = run(parts[1], *parts[3:], user=parts[2])
+        return SimpleNamespace(exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr)
+
+    session.run = run_helper
+    if confirmed:
+        assert (await service.execute(request(session))).success
+        result = await service.execute(request(session, "off"))
+        assert "Shield hat die Härtungsdatei wiederhergestellt" in result.error
+        assert "original configuration failed validation" in caplog.text
+    else:
+        session.fail = "verify"
+        result = await service.execute(request(session))
+        assert "Die ursprüngliche SSH-Konfiguration wurde" in result.error
+        assert "original configuration restored" in caplog.text
+    assert not result.success
+    assert "Die Härtung kann weiterhin aktiv sein" in result.error
+    assert "SSH-Zustand prüfen" in result.error
+    assert conf.exists() is confirmed
+    assert ctx.audit.log.call_args.kwargs["reason"] == result.error
+
+
+async def test_proposal_keeps_helper_diagnostics_in_container_log(setup, ssh_module, caplog):
+    service, session, ctx = setup
+    session.fail = "status"
+    app = FastAPI()
+    app.include_router(service.routers()[1])
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/defender/hosts/h1/ssh-hardening", json={"mode": "on"})
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == f"{ssh_module.UNCONFIRMED} {ssh_module.IN_LOG}"
+    assert "fehlgeschlagen" in caplog.text
+    ctx.actions.propose.assert_not_awaited()
+
+
+@pytest.mark.skipif(sys.platform == "win32" or not shutil.which("sh"), reason="braucht eine POSIX-Shell")
+@pytest.mark.parametrize("active", [False, True])
+async def test_lxc_hardening_and_undo_with_colored_output(setup, helper_server, tmp_path, active):
+    service, session, _ = setup
+    run, conf, _, _ = helper_server
+    session.username = "root"
+    (tmp_path / "needs-runtime").touch()
+    (tmp_path / "socket-active").touch()
+    if active:
+        (tmp_path / "service-active").touch()
+    assert run("add-key", *KEY.split(), user="root").returncode == 0
+
+    async def run_helper(cmd):
+        parts = cmd.split()
+        done = run(parts[1], *parts[3:], user=parts[2])
+        out = "\n".join(f"\x1b[32m{line}\x1b[0m" for line in done.stdout.splitlines())
+        return SimpleNamespace(exit_code=done.returncode, stdout=out, stderr=done.stderr)
+
+    session.run = run_helper
+    assert (await service.execute(request(session))).success
+    assert conf.exists()
+    (tmp_path / "run/sshd").rmdir()
+    assert (await service.execute(request(session, "off"))).success
+    assert not conf.exists()
+
+
 @pytest.mark.parametrize("failure", ["apply", "verify", "confirm"])
 async def test_failure_uses_old_session_for_rollback(setup, failure):
     service, session, ctx = setup
@@ -359,7 +484,8 @@ async def test_status_reports_password_and_root_without_mutation(setup, ssh_modu
 def test_helper_only_and_version(ssh_module):
     cmd = ssh_module.command("apply", "deck", "a" * 32)
     assert "ssh-hardening apply deck" in cmd
-    assert f"-ge {ssh_module.VERSION}" in cmd and ssh_module.VERSION == 26
+    assert f"-ge {ssh_module.VERSION}" in cmd and ssh_module.VERSION == 44
+    assert ssh_module.VERSION == ssh_module.av.HELPER_BUNDLED[0]
     assert "sudo -n sh -c" not in cmd
     assert not ssh_module.SPEC.host_bound and ssh_module.SPEC.command_field == "command"
 
@@ -630,29 +756,35 @@ async def test_state_log_line_stays_on_one_line(setup, caplog):
     assert "\n" not in record.getMessage() and len(record.getMessage()) < 1300
 
 
-async def test_action_result_keeps_the_server_output(setup):
-    service, session, _ = setup
+async def test_action_result_keeps_server_output_in_container_log(setup, ssh_module, caplog):
+    service, session, ctx = setup
     session.fail = "off"
     result = await service.execute(request(session, "off"))
     assert not result.success
-    assert result.error == "Das SSH-Hilfsskript konnte den Schritt nicht bestätigen. fehlgeschlagen"
+    assert result.error == f"{ssh_module.UNCONFIRMED} {ssh_module.IN_LOG}"
+    assert ctx.audit.log.call_args.kwargs["reason"] == result.error
+    assert "fehlgeschlagen" in caplog.text
 
 
 MISSING = SimpleNamespace(exit_code=126, stdout="@@noroot\n@@noroot-helper-missing\n", stderr="")
 
 
-def without_helper(session, av):
-    """Der Server hat kein Hilfsskript, bis der Ablegebefehl gelaufen ist."""
+def without_helper(session, av, *, stale=False, color_install=False):
+    """Der Server hat vor dem Ablegen kein passendes Hilfsskript."""
     plain, session.helper = session.run, False
+    unavailable = SimpleNamespace(
+        exit_code=126, stdout=f"\x1b[31m{av.NO_ROOT}\x1b[0m\n\x1b[31m{av.NO_ROOT_HELPER} 42\x1b[0m\n", stderr="",
+    ) if stale else MISSING
+    installed = f"\x1b[32m{av.HELPER_INSTALLED}\x1b[0m" if color_install else av.HELPER_INSTALLED
 
     async def run(cmd):
         if cmd == av.helper_install_command():
             session.calls.append("install")
             session.helper = True
-            return SimpleNamespace(exit_code=0, stdout=av.HELPER_INSTALLED + "\n", stderr="")
+            return SimpleNamespace(exit_code=0, stdout=installed + "\n", stderr="")
         if cmd.startswith("helper ") and not session.helper:
             session.calls.append(cmd)
-            return MISSING
+            return unavailable
         if cmd == av.helper_inline_command(("ssh-hardening", "status", session.username, *session.public_key.split())):
             session.calls.append("inline")
             return SimpleNamespace(exit_code=0, stdout="@@authorized=yes\n@@hardened=no\n", stderr="")
@@ -661,10 +793,11 @@ def without_helper(session, av):
     session.run = run
 
 
-async def test_looking_at_the_state_as_root_installs_nothing(setup, ssh_module):
+@pytest.mark.parametrize("stale", [False, True])
+async def test_looking_at_the_state_as_root_installs_nothing(setup, ssh_module, stale):
     service, session, _ = setup
     session.username = "root"
-    without_helper(session, ssh_module.av)
+    without_helper(session, ssh_module.av, stale=stale)
     app = FastAPI()
     app.include_router(service.routers()[0])
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -698,6 +831,17 @@ async def test_approved_change_as_root_installs_the_helper_and_logs_it(setup, ss
     assert result.success, result.error
     assert session.calls.count("install") == 1 and "inline" not in session.calls
     assert ctx.audit.log.await_args.kwargs["detail"] == {"mode": mode, "helper_installed": True}
+
+
+@pytest.mark.parametrize("stale", [False, True])
+async def test_approved_change_as_root_accepts_colored_installation(setup, ssh_module, stale):
+    service, session, ctx = setup
+    session.username = "root"
+    without_helper(session, ssh_module.av, stale=stale, color_install=True)
+    result = await service.execute(request(session, "off"))
+    assert result.success, result.error
+    assert session.calls == ["helper off root", "install", "helper off root"]
+    assert ctx.audit.log.await_args.kwargs["detail"] == {"mode": "off", "helper_installed": True}
 
 
 @pytest.mark.parametrize("mode", ["on", "add-key", "off"])
