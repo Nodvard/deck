@@ -1,0 +1,13 @@
+version = "0.15.4"
+date = "2026-12-17"
+title = "Bauwerkzeuge und Anmeldebremse"
+
+[[entries]]
+kind = "sicherheit"
+text = "Die Oberfläche wird mit Vite 7.3.8 gebaut. Die geschlossene Lücke betrifft nur den Entwicklungsserver von Vite, der im fertigen Programm nicht läuft. Dazu kommt semver 6.3.2 in den Bauwerkzeugen."
+bereich = "kern"
+
+[[entries]]
+kind = "sicherheit"
+text = "Falsche Codes der Zwei-Faktor-Anmeldung zählt die Anmeldebremse über die Kennung des Zwischentokens. Das Token selbst behält sie nicht mehr im Speicher."
+bereich = "kern"

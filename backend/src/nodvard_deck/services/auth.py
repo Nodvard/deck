@@ -124,7 +124,7 @@ def _begin_attempt(
     ip: str | None,
     username: str,
     *,
-    mfa_token: str | None = None,
+    mfa_id: str | None = None,
     account: str | None = None,
     brake_name: bool = False,
     password_login: bool = False,
@@ -133,7 +133,7 @@ def _begin_attempt(
 ) -> login_limit.Attempt:
     try:
         return login_limit.begin(
-            ip, username, mfa_token=mfa_token, account=account, brake_name=brake_name, password_login=password_login,
+            ip, username, mfa_id=mfa_id, account=account, brake_name=brake_name, password_login=password_login,
             address=address, setup=setup,
         )
     except login_limit.MfaTokenUsed:
@@ -864,6 +864,10 @@ async def verify_mfa(
         payload = security.decode_jwt(mfa_token, secret=secret, expected_type="mfa")
     except security.TokenError as exc:
         raise InvalidMfaCode(str(exc)) from exc
+    # Die Anmeldebremse zählt je `jti`, so bleibt das Token selbst nicht im Speicher.
+    mfa_id = payload.get("jti")
+    if not isinstance(mfa_id, str) or not mfa_id:
+        raise InvalidMfaCode("Token ist nicht lesbar.")
 
     user = await session.get(User, payload["sub"])
     if (
@@ -885,7 +889,7 @@ async def verify_mfa(
     attempt = _begin_attempt(
         ip or payload.get("ip"),
         normalize_username(user.username),
-        mfa_token=mfa_token,
+        mfa_id=mfa_id,
         account=None if via_recovery else user.id,
     )
     totp_step: int | None = None

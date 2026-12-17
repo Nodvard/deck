@@ -390,11 +390,11 @@ def test_restored_failures_lock_like_counted_ones(monkeypatch):
     wall = 1_800_000_000.0
     login_limit.restore_account_failures("u1", [wall - 60 * i for i in range(LIMIT)], now_wall=wall)
     with pytest.raises(login_limit.Locked) as err:
-        login_limit.begin("192.168.2.1", "nico", mfa_token="t", account="u1")
+        login_limit.begin("192.168.2.1", "nico", mfa_id="t", account="u1")
     # Der aelteste der zehn ist 9 Minuten alt: noch 6 Minuten bis zum Ende des 15-Minuten-Fensters.
     assert abs(err.value.retry_after - (login_limit.ACCOUNT_WINDOW_SECONDS - 9 * 60)) <= 1
     now[0] += login_limit.ACCOUNT_WINDOW_SECONDS
-    login_limit.begin("192.168.2.1", "nico", mfa_token="t2", account="u1")
+    login_limit.begin("192.168.2.1", "nico", mfa_id="t2", account="u1")
 
 
 # ---------------------------------------------------------------------------
@@ -450,7 +450,7 @@ async def test_the_start_loads_the_failures_before_the_first_request(started_app
     login_limit.reset()
     async with make():
         with pytest.raises(login_limit.Locked):
-            login_limit.begin("192.168.2.1", "nico", mfa_token="t", account=user_id)
+            login_limit.begin("192.168.2.1", "nico", mfa_id="t", account=user_id)
 
 
 @pytest.mark.asyncio

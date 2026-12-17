@@ -33,8 +33,6 @@ MAX_MFA_FAILURES = 5
 sich mit immer neuen Token weiter raten."""
 MFA_ENTRY_TTL_SECONDS = 60 * 60
 """So lange wird der Zähler je `mfa_token` aufgehoben, länger als jedes Token lebt."""
-_MFA_KEY = secrets.token_bytes(32)
-"""Zufälliger Prozessschlüssel für MFA-Zwischentoken im Speicher."""
 
 MAX_MFA_FAILURES_PER_ACCOUNT = 10
 """Falsche 2FA-Codes je Konto im Fenster, egal von welcher IP, danach 429; sonst ließe sich der Code mit vielen
@@ -209,7 +207,7 @@ _by_ip: dict[str, deque[float]] = {}
 _announced: set[tuple[str | int, ...]] = set()
 """Schlüssel, deren laufende Sperre schon gemeldet wurde (ein Audit-Eintrag je Sperre)."""
 _mfa: dict[str, tuple[int, float]] = {}
-"""Hash des `mfa_token` -> (falsche Codes, erster Versuch)."""
+"""Kennung (`jti`) des `mfa_token` -> (falsche Codes, erster Versuch)."""
 _by_account: dict[str, deque[float]] = {}
 """Konto -> Zeitpunkte der 2FA-Versuche (länger als `WINDOW_SECONDS` aufgehoben)."""
 _by_name: dict[int, deque[float]] = {}
@@ -237,7 +235,7 @@ _name_nets: dict[tuple[int, str], tuple[float, int]] = {}
 """(Platz, Netz) -> (letzter Versuch, Zahl der Versuche) aus diesem Netz; die Wartezeit hängt nur daran, damit Versuche
 von anderswo niemanden aussperren."""
 _mfa_used: dict[str, float] = {}
-"""Hash des `mfa_token` -> Zeitpunkt, an dem damit eine Anmeldung gelungen ist."""
+"""Kennung (`jti`) des `mfa_token` -> Zeitpunkt, an dem damit eine Anmeldung gelungen ist."""
 _totp_steps: dict[str, int] = {}
 """Konto -> letzter angenommener TOTP-Zeitschritt; nach einem Neustart gilt ein Code noch höchstens für sein
 Zeitfenster erneut."""
@@ -485,15 +483,11 @@ def _sweep(now: float) -> None:
     )
 
 
-def _mfa_key(mfa_token: str) -> str:
-    return hmac.digest(_MFA_KEY, mfa_token.encode("utf-8", errors="surrogatepass"), "sha256").hex()
-
-
 def begin(
     ip: str | None,
     username: str,
     *,
-    mfa_token: str | None = None,
+    mfa_id: str | None = None,
     account: str | None = None,
     brake_name: bool = False,
     password_login: bool = False,
@@ -501,7 +495,8 @@ def begin(
     setup: bool = False,
 ) -> Attempt:
     """Vor der Passwort-/Code-Prüfung aufrufen: wirft `MfaTokenUsed`, `MfaExhausted` oder `Locked`, sonst zählt der
-    Versuch sofort. `brake_name` nur bei der Anmeldung aus einem fremden Netz; `password_login` wirkt nur dort."""
+    Versuch sofort. `mfa_id` ist der `jti` des geprüften `mfa_token`, `brake_name` gilt nur bei der Anmeldung aus einem
+    fremden Netz; `password_login` wirkt nur dort."""
     # `ip` ist `request.client.host`. Hinter einem Reverse-Proxy ist das die echte Adresse nur, wenn der Proxy unter
     # `system.trusted_proxies` steht (`api/proxy_headers.py`); sonst teilen sich alle Anfragen die Grenze je IP.
     ip = ip or _UNKNOWN_IP
@@ -515,9 +510,8 @@ def begin(
     password_login = password_login and foreign
     with _lock:
         now = _now()
-        mfa_key = None
-        if mfa_token is not None:
-            mfa_key = _mfa_key(mfa_token)
+        mfa_key = mfa_id
+        if mfa_key is not None:
             if mfa_key in _mfa_used:
                 raise MfaTokenUsed()
             if _mfa.get(mfa_key, (0, now))[0] >= MAX_MFA_FAILURES:
@@ -541,16 +535,16 @@ def begin(
         wait_name = 0
         wait_password = 0
         slot = _name_slot(username) if brake_name else 0
-        password_key = (username, bucket) if password_login else None
+        net_key = (username, bucket) if password_login else None
         known_until = None
-        if password_key is not None:
+        if net_key is not None:
             _prune_password_attempts(now)
             attempts = _by_password_name.get(username, ())
             wait_password = _retry_after(deque(entry.ts for entry in attempts), MAX_PASSWORD_FAILURES_PER_NAME, now)
             wait_known = _retry_after(
                 deque(entry.ts for entry in attempts if entry.known), MAX_PASSWORD_FAILURES_KNOWN_NETS, now
             )
-            known_until = _password_net_known_until(password_key, now)
+            known_until = _password_net_known_until(net_key, now)
             if not wait_password:
                 _password_announced.discard((username, "all"))
             if not wait_known:
@@ -592,7 +586,7 @@ def begin(
         if address_bucket is not None and address_bucket != bucket:
             _by_ip.setdefault(address_bucket, deque()).append(now)
         password_reservation = None
-        if password_key is not None:
+        if net_key is not None:
             password_reservation = _PasswordReservation(ts=now, known=known_until is not None, bucket=bucket)
             _by_password_name.setdefault(username, []).append(password_reservation)
             _password_attempts[password_reservation] = username
@@ -752,12 +746,12 @@ def succeeded(attempt: Attempt, *, password_bucket: str | None = None) -> None:
         if attempt.braked:
             _remove_name_attempt(attempt)
         _name_nets.pop((slot, password_bucket), None)
-        password_key = (attempt.username, password_bucket)
-        _password_nets.pop(password_key, None)
-        _repeated_password_nets.get(_password_history_shard(attempt.username), {}).pop(password_key, None)
-        overflow_slot = _password_overflow_slot(password_key)
+        net_key = (attempt.username, password_bucket)
+        _password_nets.pop(net_key, None)
+        _repeated_password_nets.get(_password_history_shard(attempt.username), {}).pop(net_key, None)
+        overflow_slot = _password_overflow_slot(net_key)
         overflow = _password_overflow.get(overflow_slot)
-        if overflow is not None and overflow[0] == password_key:
+        if overflow is not None and overflow[0] == net_key:
             del _password_overflow[overflow_slot]
         for entry in _by_password_name.get(attempt.username, ()):
             if entry.bucket == password_bucket and entry.failed:

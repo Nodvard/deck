@@ -109,10 +109,10 @@ def test_name_brake_counts_a_surrogate_name(monkeypatch):
     assert waits[-1] > 0
 
 
-def test_mfa_slot_takes_a_surrogate_token():
-    attempt = login_limit.begin(LOCAL, "demo", mfa_token="a\ud800")
-    assert attempt.mfa_key == login_limit._mfa_key("a\ud800")
-    assert attempt.mfa_key != login_limit._mfa_key("a\udfff")
+def test_mfa_slot_takes_a_surrogate_id():
+    attempt = login_limit.begin(LOCAL, "demo", mfa_id="a\ud800")
+    assert attempt.mfa_key == "a\ud800"
+    assert list(login_limit._mfa) == ["a\ud800"]
 
 
 def test_decode_jwt_rejects_a_surrogate_token():
