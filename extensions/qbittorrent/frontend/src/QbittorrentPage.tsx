@@ -248,7 +248,7 @@ function ConnectionCard({ connection, onRetry }: { connection: Connection; onRet
                 <Stat label="Verteilen" value={counts.seeding.toLocaleString("de-DE")} />
                 <Stat label="Pausiert" value={counts.paused.toLocaleString("de-DE")} />
                 <Stat label="Fehler" value={counts.error.toLocaleString("de-DE")} tone={counts.error > 0 ? "warn" : undefined} />
-                <Stat label="Warten oder prüfen" value={counts.other.toLocaleString("de-DE")} />
+                <Stat label="Weitere Zustände" value={counts.other.toLocaleString("de-DE")} hint="Wartend, in Prüfung, beim Verschieben oder unbekannt." />
               </div>
             )}
           </Section>

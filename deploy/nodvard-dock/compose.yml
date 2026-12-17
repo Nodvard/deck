@@ -1,21 +1,18 @@
 # Nodvard Dock (Beta): Container-Verwaltung für Docker, ohne das Repository installieren.
-#   1. Diese Datei als compose.yml in einen leeren Ordner laden:
-#        curl -fsSL -o compose.yml https://raw.githubusercontent.com/nodvard/deck/main/deploy/nodvard-dock/compose.yml
-#   2. In diesem Ordner:  docker compose up -d
-#   3. Browser öffnen: http://<Adresse-des-Rechners>:8080  und der Anleitung auf dem Bildschirm folgen.
-#      (Der Einrichtungscode steht im Protokoll: docker compose logs nodvard-dock)
+# Schnellstart: https://github.com/nodvard/dock/blob/main/README.md#loslegen
+# Quick start: https://github.com/nodvard/dock/blob/main/README.en.md#getting-started
 #
-# Aktualisieren: docker compose pull && docker compose up -d
+# Aktualisieren: image-Zeile aus der gewünschten Release-Datei übernehmen, dann docker compose pull && docker compose up -d
 # Anderer Port: Umgebungsvariable NODVARD_DOCK_PORT setzen (z. B. in einer Datei .env neben dieser Datei).
 # Kein Docker-Socket: Nodvard Dock verwaltet auch diesen Rechner über SSH. Warum, steht im README daneben.
-# Portainer: Stacks -> Add stack, als Aufbau "Web editor" mit dem INHALT dieser Datei, nicht mit den Befehlen oben.
+# Portainer: Unter Stacks -> Add stack den Inhalt dieser Datei in den "Web editor" einfügen.
 
 # Fester Projektname: Der Ordnername bestimmt sonst den Namen des Datenspeichers.
 name: nodvard-dock
 
 services:
   nodvard-dock:
-    image: ghcr.io/nodvard/dock:latest
+    image: ghcr.io/nodvard/dock:0.15.3
     restart: unless-stopped
     user: "1000:1000"
     read_only: true

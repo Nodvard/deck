@@ -13,7 +13,12 @@ frontend    = "frontend/dist/index.js"
 # Nur für den Nextcloud-Ordner als Eingang (inbox.py): ohne "nextcloud" fehlt nur dieser Teil.
 requires    = ["nextcloud"]
 
-permissions = ["schedule.register"]
+permissions = [
+  "schedule.register",
+  "events.subscribe:inventory.item_deleted",
+  "events.subscribe:inventory.started",
+  "events.publish:inventory.items_check_requested",
+]
 
 [settings]
 schema = "settings.schema.json"

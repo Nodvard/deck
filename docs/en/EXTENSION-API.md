@@ -335,7 +335,7 @@ and `pattern`. In addition, these additions (all optional; unknown ones are igno
 | `x-options-url` | `remote-select` | Path under `/api/v1`, e.g. `/ext/shield/ai/models?which=primary`. The interface sends no form values along; the extension only asks for what is stored (no address parameter – otherwise the route would be a way to send requests to arbitrary addresses, including the key). After entering a new address: save, then "Reload" („Neu laden“). Response: `{"options": [{"value": "…", "label": "…"}], "error": null}`; on problems `options: []` and `error` as a German sentence (no error status). |
 | `x-empty-label` | selection | Text for "nothing selected" (default "– nicht gesetzt –", i.e. "– not set –"), e.g. "alle Server" ("all servers"). |
 | `x-generate` | text | Button next to the field (caption `label`, default "Zufällig wählen", i.e. "Choose randomly") that inserts `prefix` plus `length` random characters from `a-z0-9`: `{"label": "Zufällig wählen", "prefix": "nodvard-", "length": 20}`. The randomness comes from the browser's `crypto.getRandomValues`. The result must satisfy the field's `pattern` (and fit in `maxLength`), otherwise the interface inserts nothing; a test checks this for the bundled extensions. |
-| `x-qr-url` | top level | Path under `/api/v1`, e.g. `/ext/ntfy/subscribe-link`: a card with a QR code and the link as text appears below the form. Response: `{"url": "…", "text": "…", "error": null}` (`url` goes into the code, `text` says what to do with it); if no link can be computed, `url` is empty and `error` is a German sentence (no error status). As with `x-options-url`, no form values are sent: the extension computes from the saved settings, and the interface reloads after every save. The link must not contain a secret. |
+| `x-qr-url` | top level | Path under `/api/v1`, e.g. `/ext/ntfy/subscribe-link`. A card with a QR code and the link as text appears below the form. The response includes `url`, `text`, and `error`. When `qr_url` is set, the card uses that URL with the optional instructions in `qr_text`. Otherwise it uses `url` and `text`. If no link can be built, `error` contains a German sentence and the status is `200`. The extension builds the link from the saved settings, and the interface reloads after every save. The link must not contain a secret. |
 | `pattern` | text, words of a list | Regular expression (as in JSON Schema, not anchored). The interface shows the message at the field and disables "Save"; the backend checks the same (`422`). Empty values are always allowed. |
 | `x-pattern-message` | next to `pattern` | German message when the pattern does not match (default: "Das Format stimmt nicht.", i.e. "The format is not correct."). |
 | `minimum`, `maximum` | number (`integer`, `number`) | Smallest and largest allowed value, both inclusive. The UI limits the field and shows "Erlaubt sind Werte von 2 bis 59." ("Allowed are values from 2 to 59.") next to it; `PUT /extensions/{id}/settings` checks the same (`422`). The backend always rejects `NaN` and infinity. Empty stays allowed (then `default` applies). A value stored before the bound existed stays as it is: the extension should clamp it itself when reading. |
@@ -459,7 +459,7 @@ permission-checked and writes to the audit log where needed.
 | `ctx.db` | AsyncSession factory, **only** on `ext_<id>_*` tables (after a rename also on the prefixes of the old IDs, see section 1 "Renaming an extension"). SQLite checks every statement: other tables (including `sqlite_master`), PRAGMA, ATTACH and schema changes end with `sqlalchemy.exc.DatabaseError` ("not authorized" or "access to … is prohibited") and a warning in the log. A session is valid only inside `async with`; afterwards every statement raises `RuntimeError` | — |
 | `ctx.settings` | `declare(schema)`, `get()`, `set()`, `core(key)` (reads only the core settings `system.timezone` and `maintenance.windows`, otherwise `PermissionDenied`; older cores returned any) | — |
 | `ctx.scheduler` | `register_job(JobSpec)`; On `POST /jobs/{id}/run`, the core checks the optional `manual_permission` and every permission in `manual_permissions` (`JobSpecWithManualPermissions`). `nodvard_sdk.current_job_actor()` gives the handler the authenticated user of that request, or `None` otherwise. If a user initiates a run through `trigger()`, the extension is responsible for checking the required permissions. `validate_schedule(schedule)` checks a cron expression exactly like `register_job()` does, without registering anything (`ValueError` with a German message): for schedules that an extension stores itself (such as a script's), check first, then store, because a stored broken schedule would make `register_job()` fail on the next start. Older cores do not have the method. If a job handler reports an expected failure with `NodvardError`, the run is shown as failed with that text, without a traceback (in the run log and in the container log); any other exception comes with a traceback. A scheduled run knows no person, even if the job was registered during a request; a manual run (`POST /jobs/{id}/run`) knows whoever started it (section 3, "Who proposes") | `schedule.register` |
-| `ctx.events` | `publish(Event)`, `subscribe(pattern, handler)`; a handler knows no person, not even whoever triggered the event (section 3, "Who proposes") | — |
+| `ctx.events` | `publish(Event)`, `subscribe(pattern, handler)`; names start with `<id>.`, including `legacy_ids` and the storage ID for own names. Only the core may publish core events. Each handler receives its own copy of the event and inherits neither the caller's user nor action approval or SSH access (section 3, "Who proposes") | Own names need no extra permission. For other names, publishing requires `events.publish:<name>` and subscriptions require `events.subscribe:<pattern>` when the manifest declares subscription permissions. |
 | `ctx.notify` | `send(Notification, raise_on_failure=False)` → `NotifyResult` (`notification_id`, `suppressed`, `delivered`) – with `raise_on_failure=True` it raises `NotificationNotDelivered` if there were channels and none delivered (for "try again"); `would_suppress(host_id=…, host_ids=…)` only asks whether a maintenance window would currently silence a notification (see below) | `notify.send` |
 | `ctx.audit` | `log(entry)`. Extensions write under their own name, for example `<id>.<event>`. Actions whose name starts with `mfa.`, `auth.`, `login.`, `system.` or `user.` (case and surrounding spaces do not matter) are written only by the core, because it reads them back and decides on them: the call then raises `ValueError` and writes nothing. With `actor=` a person is the actor of the entry only if the core knows them right now: the user of the running request (the core remembers them when it checks the access token, for example via `Depends(ctx.api.current_actor)`) or, while the core runs an action, whoever proposed and approved it (section 3, "Who proposes"). Otherwise the core writes the entry under the extension and keeps the named actor only in `detail.on_behalf_of` (older cores took anyone) | `audit.write` |
 | `ctx.http` | preconfigured `httpx.AsyncClient` with target checking, plus `websocket(url, …)`. The target check only covers the start address: `websocket()` never follows redirects (3xx) during the handshake (`async with` then raises a `ConnectionError` with a German message, no second connection is made); `get()`, `post()`, `request()` and `stream()` never follow them either: a response with status 3xx comes back unchanged, and the extension queries the new address itself. `follow_redirects=True` (or any other true value) raises `ValueError` before a request goes out, also with `insecure_tls=True`; `follow_redirects=False` is still allowed. Reason: the check of allowed addresses (`net.outbound`) only knows the address of the call and would never see the target of a redirect. `ctx.http` never uses a proxy from the environment (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, for `websocket()` also `WS_PROXY`, `WSS_PROXY`, `SOCKS_PROXY`), every connection goes directly to the checked address; `SSL_CERT_FILE` and `SSL_CERT_DIR` still apply. `peer_certificate(url)` only reads the certificate of an `https://`/`wss://` target (SHA-256 fingerprint, `trusted`: valid according to the certificate authorities) without sending a request. `pinned_sha256=` on `get()`, `post()`, `request()`, `stream()` and `websocket()` accepts exactly the certificate with this fingerprint and otherwise aborts in the TLS handshake with `CertificateMismatch` before a single byte of the request is sent (for self-signed certificates when something secret goes out; like `insecure_tls` it needs `net.outbound.insecure_tls`); such calls never keep cookies set by the server. With only `net.outbound:<cidr>`, only IP addresses from those ranges work; a DNS name needs the free permission `net.outbound` (older cores let it through unchecked). The resolved address is checked when the connection is opened, and the connection goes to exactly that address: addresses of the machine itself (127.0.0.0/8, `::1`), link-local addresses (169.254.0.0/16, `fe80::/10`) and 0.0.0.0 or `::` are blocked even with the free `net.outbound`, also as IPv4 in IPv6 (`::ffff:127.0.0.1`, `::127.0.0.1`, NAT64 `64:ff9b::7f00:1`, 6to4 `2002:7f00:1::`), as a number (`2130706433`) or through a name such as `localhost`. They are reachable only with an entry of their own whose range lies entirely inside such a network, for example `net.outbound:127.0.0.1` or `net.outbound:::1/128` (a wide range such as `net.outbound:0.0.0.0/0` does not count); otherwise the call raises `TargetAddressBlocked` (from `nodvard_sdk`, a kind of `PermissionDenied`; a module may show its text unchanged) with a sentence for users (address or name and advice depending on the kind: enter the address in the home network, for a name other than `localhost` also check a DNS filter or hosts entry, give the device a fixed address, enter the real address instead of 0.0.0.0 or `::`, or, for a name that points there, check the block list of the DNS filter); the entry the manifest needs goes to the log (`nodvard_deck.ext`, at most every ten minutes per extension, name and address). If a name resolves to several allowed addresses, `ctx.http` tries them in order, each with a share of the time limit, so that a silent address does not use up the time of the others (one after the other, not in parallel: if the first one hangs, for example IPv6 without a route, the next one gets its turn after about half of the time limit) | `net.outbound:<cidr>` |
@@ -471,6 +471,16 @@ permission-checked and writes to the audit log where needed.
 Deliberately not available on the context: direct access to core tables, the `asyncio`
 loop object, other extensions (only via `ctx.events` and declared `requires` +
 `ctx.capabilities.query()`).
+
+### Event permissions when updating custom modules
+
+Existing subscriptions continue to work when the manifest omits `events.subscribe` entries. Once the manifest declares
+a subscription permission, every subscription outside the module's own namespace needs a matching entry. Add a
+permission like `events.subscribe:action.*` or `events.subscribe:inventory.item_deleted` to `permissions`.
+`events.subscribe:*` allows all subscriptions.
+
+To publish to another module's namespace, add `events.publish:<name>` to `permissions`.
+A module's own events must start with its ID.
 
 ### SSH and approval
 
@@ -1353,25 +1363,19 @@ their own. The core renders one explorer across all of them.
 
 ## 9. Why the script repository is a *bundled* extension and not a core module
 
-It is tempting to put the script repository into the core platform. The reasoning behind
-that is sound — the repository is generic and valuable to every self-hoster. It still ships
-as a bundled extension, for three reasons:
+The script repository ships as a bundled extension for three reasons:
 
-1. **It keeps the interface honest.** The script repository is the most demanding generic
-   module: execution, schedule, secrets, gate, run logs, its own editor. If it can be
-   built *against* the interface, the interface is sound. If it is built into the core
-   instead, it goes unnoticed which gaps the interface has — until a third-party extension
-   trips over them.
-2. **It keeps the core empty.** An empty, renameable core
-   ([Architecture, section 1](ARCHITECTURE.md#1-the-three-layers)) is
-   only empty if it really contains nothing infrastructure-specific. A script runner in the
-   core is a feature every installation carries whether it needs it or not — and one that
-   could then not be switched off.
-3. **Nothing changes for the user.** Bundled and enabled by default, it feels like part of
-   the core. The only difference is that it can be switched off.
+1. **Check the interface.** The script repository uses execution, scheduling, secrets,
+   the gate, run logs and its own editor. Implementing it through the SDK shows
+   which features the interface covers and where features are missing.
+2. **Keep infrastructure features outside the core.** The renameable core
+   ([Architecture, section 1](ARCHITECTURE.md#1-the-three-layers)) contains no infrastructure modules.
+   A script runner in the core would be present in every installation and could not be switched off.
+3. **Operation.** The extension is bundled and enabled by default.
+   You can switch it off.
 
-What **really** belongs in the core is what the script repository presupposes: execution
-layer, scheduler, gate, vault, run log, audit. Those are exactly the core services.
+The script repository uses the core services: execution layer, scheduler, gate,
+vault, run log and audit.
 
 ---
 

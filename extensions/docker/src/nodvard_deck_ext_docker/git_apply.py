@@ -17,9 +17,10 @@ import secrets
 import shutil
 import stat as statmod
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -37,15 +38,16 @@ from .editor import (
     OUTSIDE_DATA,
     VARIABLE_PATH,
     Checked,
+    _host_path,
     _replace,
     _stack_key,
     _temp_path,
     _write_private,
+    iter_risky_findings,
     parse_check,
-    risky_settings,
     sha256,
 )
-from .git_fetch import Fetched, GitProblem, load_compose
+from .git_fetch import Fetched, GitProblem, load_compose, shown_local_path
 from .git_source import (
     CHANGED,
     ENV_NAME,
@@ -53,6 +55,7 @@ from .git_source import (
     GitStacks,
     content_problems,
     env_file,
+    host_of,
     layout_problem,
     server_path,
 )
@@ -103,6 +106,8 @@ NAMES_SHOWN = 10
 NAME_CHARS = 80
 """So viele Zeichen eines Namens zeigt die Freigabe, vom Ende her; mehr verdrängt nur andere Hinweise."""
 REASON_LIMIT = 4000
+APPROVAL_TOO_LONG = ("Die Sicherheitshinweise passen nicht vollständig in die Freigabe. Eingespielt wurde nichts. "
+                     "Bitte den Umfang der Änderungen im Repository verkleinern und erneut vorschlagen.")
 
 NOT_A_USER = "Einen Stand aus Git spielt nur ein Mensch über die Docker-Seite ein."
 STALE = "Auf dem Server hat sich seit dem Vorschlag etwas geändert. Hol den Stand noch einmal und sieh ihn dir an."
@@ -118,6 +123,7 @@ def action_specs() -> list[ActionSpec]:
     return [
         ActionSpec(
             action_type=APPLY_ACTION, label="Stand aus Git einspielen", icon="download",
+            require_confirmation=True,
             description="Schreibt den geholten Stand eines Repositorys in den Ordner eines übernommenen Stacks, prüft ihn mit Compose "
             "und wendet ihn an.",
             confirm_text="Die Dateien aus dem Repository werden auf den Server geschrieben, Compose wendet den Stack an, und die in der "
@@ -835,23 +841,38 @@ def local_config(compose: bytes, folder: str) -> dict[str, Any] | None:
     return {**config, **sections, "services": services}
 
 
-def variable_paths(config: dict[str, Any]) -> list[str]:
+def _variable_path_warnings(config: dict[str, Any], show_path: Callable[[str], str]) -> Iterator[str]:
     """Ordner, deren Ziel eine Variable bestimmt; sie sind vor dem Schreiben nicht zu prüfen und gelten erst danach."""
-    found: list[str] = []
     services = config.get("services") if isinstance(config.get("services"), dict) else {}
     for name, svc in sorted(services.items()):
         for volume in (svc.get("volumes") or []) if isinstance(svc, dict) else []:
             source = volume.get("source") if isinstance(volume, dict) else None
             if isinstance(source, str) and ("$" in source or source.startswith("~")):
-                found.append(f"„{name}“ bindet einen {VARIABLE_PATH} ({source}); wohin er zeigt, wird erst nach dem Schreiben geprüft und kann außerhalb der Datenordner liegen.")
+                yield (f"„{name}“ bindet einen {VARIABLE_PATH} ({show_path(source)}); wohin er zeigt, wird erst nach dem Schreiben "
+                       "geprüft und kann außerhalb der Datenordner liegen.")
     for section, key in (("volumes", "device"), ("secrets", "file"), ("configs", "file")):
         entries = config.get(section) if isinstance(config.get(section), dict) else {}
         for name, entry in sorted(entries.items()):
             opts = entry.get("driver_opts") if isinstance(entry, dict) and isinstance(entry.get("driver_opts"), dict) else entry
             value = opts.get(key) if isinstance(opts, dict) else None
             if isinstance(value, str) and ("$" in value or value.startswith("~")):
-                found.append(f"„{name}“ nutzt einen {VARIABLE_PATH} ({value}); wohin er zeigt, wird erst nach dem Schreiben geprüft und kann außerhalb der Datenordner liegen.")
-    return found
+                yield (f"„{name}“ nutzt einen {VARIABLE_PATH} ({show_path(value)}); wohin er zeigt, wird erst nach dem Schreiben "
+                       "geprüft und kann außerhalb der Datenordner liegen.")
+
+
+def _static_warnings(config: dict[str, Any], folder: str, *, for_display: bool) -> list[str]:
+    findings = iter_risky_findings(config, roots=(folder,), show_path=shown_local_path if for_display else _host_path)
+    lines = chain((finding.text for finding in findings), _variable_path_warnings(config, shown_local_path if for_display else str))
+    if not for_display:
+        return list(lines)
+    risks: list[str] = []
+    remaining = REASON_LIMIT
+    for line in lines:
+        remaining -= len(line) + bool(risks)
+        if remaining < 0:
+            raise Refused(APPROVAL_TOO_LONG)
+        risks.append(line)
+    return risks
 
 
 def static_view(compose: bytes, folder: str, changed: list[str], project: str | None = None) -> tuple[list[str], list[str]]:
@@ -861,7 +882,9 @@ def static_view(compose: bytes, folder: str, changed: list[str], project: str | 
     if config is not None and project:
         config = {**config, "name": project}
     try:
-        return ([] if config is None else [*risky_settings(config, roots=(folder,)), *variable_paths(config)]), readers(config, changed)
+        return ([] if config is None else _static_warnings(config, folder, for_display=True)), readers(config, changed)
+    except Refused:
+        raise
     except Exception:  # eine ungewöhnliche Datei darf den Vorschlag nicht verhindern
         log.warning("docker_git_static_view_failed folder=%s", folder, exc_info=True)
         return [], []
@@ -1156,6 +1179,16 @@ class DockerStackGitApplyExecutor:
                     return plan.problems[0]
                 if not _as_proposed(plan, payload):
                     return STALE
+                risky = list(payload.get("risky") or [])
+                if risky and payload.get("risky_paths_shown") is True:
+                    # Zum Pfadvergleich zählt der unveränderte Entwurf mit seinen vollständigen Pfaden.
+                    config = local_config(files[stack.files[0]][1], stack.working_dir)
+                    if config is None:
+                        return STALE
+                    config["name"] = stack.project
+                    if _static_warnings(config, stack.working_dir, for_display=True) != risky:
+                        return STALE
+                    risky = _static_warnings(config, stack.working_dir, for_display=False)
                 previous = Previous(
                     id=secrets.token_hex(16), commit=commit, commit_before=commit_before, at=_now(), written={}, removed=[],
                     restore={p: _restore_entry(n, plan.targets[p]) for n, p in enumerate(p for p in (*plan.writes, *plan.removes)
@@ -1168,7 +1201,7 @@ class DockerStackGitApplyExecutor:
                     )
                 except OSError:
                     return "Der Stand davor ließ sich nicht sichern, deshalb wurde nichts geändert."
-                restarts = await self._write(sftp, host, stack, plan, previous, staged, list(payload.get("risky") or []))
+                restarts = await self._write(sftp, host, stack, plan, previous, staged, risky)
                 if isinstance(restarts, str):
                     return restarts
         except Refused as exc:
@@ -1605,19 +1638,27 @@ def _short(name: str) -> str:
     return name if len(name) <= NAME_CHARS else "…" + name[-(NAME_CHARS - 1):]
 
 
+def _short_url(url: str) -> str:
+    if len(url) <= NAME_CHARS:
+        return url
+    prefix = f"https://{host_of(url)}/…"
+    room = NAME_CHARS - len(prefix)
+    return prefix + url[-room:] if room > 0 else prefix
+
+
 def _names(stack: Stack, paths: list[str]) -> str:
-    return _listed([posixpath.relpath(path, stack.working_dir) for path in paths])
+    return _listed([shown_local_path(posixpath.relpath(path, stack.working_dir)) for path in paths])
 
 
 def _cut(text: str, room: int) -> str:
     return text if len(text) <= room else text[: max(room - 1, 0)].rstrip() + "…"
 
 
-def _fit(head: list[str], parts: list[str], limit: int, first: str = NO_VOLUME_BACKUP) -> str:
-    """Der Freigabetext in `limit` Zeichen: Anfang und der Satz zu den Volumes bleiben immer, danach folgen die Teile in ihrer
-    Reihenfolge, bis kein Platz mehr ist."""
-    must = f"Hinweise: {first}"
-    text = f"{_cut(' '.join(head), limit - len(must) - 1)} {must}"
+def _fit(head: list[str], parts: list[str], limit: int, first: str = NO_VOLUME_BACKUP, required: list[str] | None = None) -> str:
+    """Pflichttexte bleiben vollständig; nur optionale Dateilisten dürfen gekürzt werden."""
+    text = " ".join([*head, f"Hinweise: {first}", *(required or [])])
+    if len(text) > limit:
+        raise Refused(APPROVAL_TOO_LONG)
     for part in parts:
         room = limit - len(text) - 1
         if len(part) > room:
@@ -1657,7 +1698,7 @@ def apply_reason(source: Any, stack: Stack, commit: str, plan: Plan, risky: list
     if plan.owner_changes:
         hints.append(f"Gehört danach dem Besitzer des Stack-Ordners statt einem anderen Benutzer: {_names(stack, plan.owner_changes)}.")
     if plan.mode_changes:
-        shown = ", ".join(f"{_short(posixpath.relpath(path, stack.working_dir))} {old:o} → {new_mode:o}"
+        shown = ", ".join(f"{_short(shown_local_path(posixpath.relpath(path, stack.working_dir)))} {old:o} → {new_mode:o}"
                           for path, old, new_mode in plan.mode_changes[:NAMES_SHOWN])
         hints.append(f"Rechte werden strenger, erlaubt sind nur 0600, 0644 und 0755: {shown}.")
     if plan.kept:
@@ -1665,7 +1706,13 @@ def apply_reason(source: Any, stack: Stack, commit: str, plan: Plan, risky: list
     added = [path for path in plan.writes if plan.targets[path].sha256 is None]
     replaced = [path for path in plan.writes if plan.targets[path].sha256 is not None]
     lists = [f"{label}: {_names(stack, paths)}." for label, paths in (("Neu", added), ("Geändert", replaced), ("Entfernt", plan.removes)) if paths]
-    return _fit(head, [*notes, *hints, *lists], REASON_LIMIT, backup)
+    required = [*notes, *hints]
+    try:
+        return _fit(head, lists, REASON_LIMIT, backup, required)
+    except Refused:
+        head[1 if risky else 0] = (f"Stand {commit[:7]} aus {_short_url(source.url)} ({_short(source.ref)}) in Stack „{_short(stack.project)}“ "
+                                   f"einspielen: {new} neu, {changed} geändert, {removed} entfernt; danach wendet Compose den Stack an.")
+        return _fit(head, lists, REASON_LIMIT, backup, required)
 
 
 def apply_routes(apply: GitApply, docker_host: Callable[[str], Awaitable[Any]], current_actor: Any) -> APIRouter:
@@ -1748,7 +1795,10 @@ def apply_routes(apply: GitApply, docker_host: Callable[[str], Awaitable[Any]], 
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=plan.problems[0])
         if not plan.writes and not plan.removes:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Auf dem Server steht schon genau dieser Stand.")
-        risky, restarts = apply.preview(stack, files[stack.files[0]][1], [*plan.writes, *plan.removes])
+        try:
+            risky, restarts = apply.preview(stack, files[stack.files[0]][1], [*plan.writes, *plan.removes])
+        except Refused as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
         backup, sentence = None, NO_VOLUME_BACKUP
         if body.backup:
             try:
@@ -1760,6 +1810,10 @@ def apply_routes(apply: GitApply, docker_host: Callable[[str], Awaitable[Any]], 
             backup = {"volumes": sorted(planned["volumes"]), "services": planned["services"]}
             sentence = backup_sentence(backup["volumes"], backup["services"], planned["volumes"])
         try:
+            reason = apply_reason(source, stack, fetched.commit, plan, risky, restarts, list(fetched.warnings), sentence)
+        except Refused as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+        try:
             draft = await asyncio.to_thread(apply.drafts.put, host.id, project, fetched.commit, files)
         except OSError as exc:
             raise HTTPException(
@@ -1769,13 +1823,13 @@ def apply_routes(apply: GitApply, docker_host: Callable[[str], Awaitable[Any]], 
             ) from exc
         decision = await apply.propose(ActionRequest(
             action_type=APPLY_ACTION, host_ref=host.id, risk=RISK, proposed_by=actor,
-            reason=apply_reason(source, stack, fetched.commit, plan, risky, restarts, list(fetched.warnings), sentence),
+            reason=reason,
             payload={
                 "project": project, "commit": fetched.commit, "draft": draft,
                 "source": {"url": source.url, "ref": source.ref, "path": source.path},
                 "files": {path: sha256(data) for path, (_, data) in files.items()},
                 "writes": plan.writes, "removes": plan.removes, "bases": plan.bases(), "kept": plan.kept, "env_kept": plan.env_kept,
-                "risky": risky, "restarts": restarts, "backup": backup,
+                "risky": risky, "risky_paths_shown": True, "restarts": restarts, "backup": backup,
             },
         ))
         return {"action_id": decision.action_id, "status": decision.status.value, "risk": RISK.value, "detail": decision.detail}
@@ -1795,7 +1849,7 @@ def apply_routes(apply: GitApply, docker_host: Callable[[str], Awaitable[Any]], 
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Der Stand davor hat sich inzwischen geändert. Lade die Ansicht neu.")
         back_to = previous.commit_before[:7] if previous.commit_before else "vor dem ersten Einspielen"
         compose = await _compose_after(host, stack, previous)
-        restarts = static_view(compose, stack.working_dir, sorted({*previous.written, *previous.removed}))[1]
+        restarts = readers(local_config(compose, stack.working_dir), sorted({*previous.written, *previous.removed}))
         named = (f" Neu starten, weil sie zurückgestellte Dateien einlesen: {', '.join(restarts)}." if restarts else
                  " Welche Dienste zurückgestellte Dateien einlesen, ließ sich vorab nicht lesen; das Ergebnis nennt sie." if not compose else
                  " Kein Dienst liest eine zurückgestellte Datei ein; eigens neu gestartet wird keiner.")

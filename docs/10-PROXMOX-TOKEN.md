@@ -25,7 +25,7 @@ laufende Verbindung legt es einen eigenen Benutzer mit API-Token an, wie unten v
    überein, setzt du den Haken. Das Passwort geht danach nur an einen Server mit **genau diesem** Zertifikat; zeigt er
    inzwischen ein anderes, bricht Nodvard Deck ab, bevor das Passwort gesendet ist, und zeigt den neuen Fingerabdruck.
    Wechselt das Zertifikat erst **nach** der Anmeldung (während Nodvard Deck den Zugang anlegt), bricht es ebenfalls
-   sofort ab und sagt das ehrlich: Das Passwort ging nur an den Server mit dem bestätigten Zertifikat; die Meldung
+   sofort ab und meldet das: Das Passwort ging nur an den Server mit dem bestätigten Zertifikat; die Meldung
    nennt den neuen Fingerabdruck und was in Proxmox schon angelegt war. Stimmt der Fingerabdruck nicht, gib nichts
    ein. Ist das Zertifikat von einer anerkannten Stelle bestätigt (z. B. Let's Encrypt über die ACME-Funktion von
    Proxmox), entfällt dieser Schritt.
@@ -105,14 +105,20 @@ sich Sicherungen löschen. Deshalb bekommt „Proxmox-Backups“ seinen eigenen 
 Einen vorhandenen Pool `nodvard-kopien` übernimmt Nodvard Deck nur, wenn sein Kommentar genau „Nodvard Deck:
 wiederhergestellte Kopien“ lautet und darin nichts Fremdes liegt: kein Speicher, und Gäste nur, wenn
 `nodvard-backup@pve` dort schon die Rolle `NodvardDeckRestore` hatte (dann sind es Kopien von Nodvard Deck). Sonst
-bekommt der Zugang dort keine Rechte – er dürfte die Gäste darin ändern und löschen –, und die Meldung sagt das. Kommt
-später ein Backup-Speicher dazu, verbinde noch einmal mit Passwort oder gib dem Benutzer und dem Backup-Token dort
-die Rolle selbst:
+bekommt der Zugang dort keine Rechte – er dürfte die Gäste darin ändern und löschen –, und die Meldung sagt das.
+
+Kommt später ein Backup-Speicher dazu, gelten diese Befehle nur, wenn Deck den aktuellen Backup-Token automatisch mit
+**„Ansehen und steuern“** angelegt hat und er `nodvard-backup@pve` gehört. Für diesen Zugang kannst du auch noch einmal
+per Passwort mit „Ansehen und steuern“ verbinden, damit Deck die Rolle automatisch vergibt.
 
 ```bash
 pveum acl modify /storage/SPEICHERNAME --users nodvard-backup@pve --roles NodvardDeckBackupStore
-pveum acl modify /storage/SPEICHERNAME --tokens 'nodvard-backup@pve!deck' --roles NodvardDeckBackupStore
+pveum acl modify /storage/SPEICHERNAME --tokens 'BACKUP_TOKEN_ID' --roles NodvardDeckBackupStore
 ```
+
+Ersetze `SPEICHERNAME` durch den Namen des neuen Speichers und `BACKUP_TOKEN_ID` durch die vollständige
+aktuelle API-Token-ID unter **Einstellungen → Erweiterungen → Proxmox-Backups → Konfigurieren**,
+zum Beispiel `nodvard-backup@pve!deck-2`.
 
 Gut zu wissen:
 
@@ -131,18 +137,22 @@ Gut zu wissen:
 - Nodvard Deck legt die Token-Geheimnisse im eigenen Tresor unter `proxmox-token:<Kurzname>` bzw.
   `backups-token:<Kurzname>` ab. Liegt dort unter dem Namen schon ein Geheimnis, das nicht von der Erweiterung stammt
   (etwa von Hand über die Tresor-Schnittstelle angelegt), ändert und löscht Nodvard Deck es nie: Das Verbinden bricht
-  vor dem Passwort ab (bei einem selbst gewählten Kurznamen) bzw. bevor etwas gespeichert ist, und die Meldung sagt,
-  was zu tun ist – einen anderen Kurznamen nehmen oder das Geheimnis selbst löschen: unter Einstellungen → Tresor, mit
-  dem eigenen Passwort und, wenn Zwei-Faktor an ist, dem Code aus der App (API: `DELETE /api/v1/secrets/{id}` mit
-  `current_password` und gegebenenfalls `totp_code`).
+  vor dem Passwort ab (bei einer neuen Proxmox-VE-Verbindung mit selbst gewähltem Kurznamen) oder beim Speichern.
+  Lösche das fremde Geheimnis unter Einstellungen → Tresor mit deinem Passwort und, wenn Zwei-Faktor an ist,
+  dem Code aus der App (API: `DELETE /api/v1/secrets/{id}` mit `current_password` und gegebenenfalls `totp_code`).
+  Kollidiert ein Proxmox-VE-Geheimnis beim Anlegen einer neuen Verbindung, kannst du auch einen anderen Kurznamen
+  wählen. Verwende bei einer bestehenden Verbindung weiter ihren Kurznamen. Betrifft der Konflikt nur das
+  Backup-Geheimnis, speichert Deck die Proxmox-VE-Verbindung. Behebe dann den Konflikt im Tresor und wiederhole
+  das Verbinden mit demselben Proxmox-VE-Kurznamen.
 
 **Alte Tokens.** Jedes Verbinden mit Passwort legt in Proxmox neue Tokens an. Ersetzt du dabei hinterlegte Zugangsdaten
 in Nodvard Deck oder Proxmox-Backups, bestätigst du den Austausch mit deinem Deck-Passwort und bei aktivem
 Zwei-Faktor-Schutz mit dem Code aus der App (siehe [04-API.md](04-API.md) §3, „Tresor“). Das alte Token bleibt in Proxmox gültig. Welche Tokens von
 Nodvard Deck (`deck…`) keine Verbindung mehr benutzt, zeigt die Proxmox-Seite im Reiter „Verbindungen“ →
 „Alte Tokens“ (auch gleich nach dem Verbinden), mit dem Befehl zum Löschen, z. B.
-`pveum user token remove nodvard@pve deck-2` bzw. `pveum user token remove nodvard-backup@pve deck`. Andere Tokens
-der beiden Benutzer zeigt sie nie; die von `nodvard-backup@pve` nur, wenn „Proxmox-Backups“ an ist. Löschen musst du
+`pveum user token remove nodvard@pve deck-2` bzw. `pveum user token remove nodvard-backup@pve deck`. Deck zeigt
+die Liste erst, wenn es die hinterlegten Token-IDs in Proxmox-Backups prüfen konnte. Schalte das Modul dafür
+ein, falls es aus ist. Löschen musst du
 sie selbst (in Proxmox unter Rechenzentrum → Rechte → API-Token oder mit dem Befehl auf dem Server): Ein Token
 darf die Tokens seines eigenen Benutzers nur mit dem Recht `User.Modify` löschen, und damit könnte er sich alle Rechte
 seines Benutzers geben (einen Token ohne Privilegientrennung anlegen) oder den Benutzer löschen. Benutzt ein zweites Nodvard Deck dieselben Tokens, lass sie
@@ -208,7 +218,9 @@ Abfrage.“, dahinter den Grund, den Proxmox nennt („Grund laut Proxmox: …�
 dem Speicher Platz belegen darf (`Datastore.AllocateSpace`). Mit reinen Leserechten bleibt
 die Liste leer.
 
-## So läuft das mit den Rechten (einmal lesen, dann klappt es)
+<a id="so-läuft-das-mit-den-rechten-einmal-lesen-dann-klappt-es"></a>
+
+## So funktionieren die Rechte
 
 - **Rolle** = Liste von Rechten. **Berechtigung** = „dieser Benutzer/Token bekommt diese
   Rolle auf diesem Pfad“. Pfad `/` mit „Vererben“ gilt für alles darunter.

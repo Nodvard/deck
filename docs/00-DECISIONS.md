@@ -24,10 +24,10 @@ Dokumente verweisen mit der Kennung `D-<n>` darauf; die Nummern bleiben stabil.
 **Entscheidung:** Das Backend ist in Python 3.12 mit FastAPI geschrieben.
 
 **Begründung:** async für WebSockets und Terminal. Außerdem senkt Python das Risiko bei
-der Ablösung des Vorgängersystems, das ebenfalls in Python geschrieben war: bewährte
+der Ablösung des Vorgängersystems, das ebenfalls in Python geschrieben war: vorhandene
 Regex-Muster (z. B. die Sperrliste für Befehle), Prompts und Heuristiken (z. B. gegen
 Neustart-Schleifen) sind aus dem Vorgängersystem übernommen, statt in eine andere
-Sprache übersetzt zu werden. Das Ökosystem passt: `asyncssh`, `httpx`,
+Sprache übersetzt zu werden. Für die Anbindungen nutzt Deck `asyncssh`, `httpx`,
 `cryptography`, `pyotp`.
 
 **Auflage 1: genau ein Worker-Prozess** (`uvicorn --workers 1`), kein
@@ -39,13 +39,13 @@ vorher externalisieren — das ist ein bewusster, dokumentierter Bruch, kein Ver
 
 **Auflage 2: kein blockierender Code im Event-Loop.** Alles, was blockiert
 (`subprocess`, `paramiko`, Tesseract, ClamAV), läuft über `asyncio.to_thread` / einen
-expliziten Executor. Das ist die häufigste Fehlerquelle in FastAPI-Projekten dieser Größe
-und der Grund für die `asyncssh`-Entscheidung (D-05).
+expliziten Executor. Deshalb nutzt der SSH-Layer `asyncssh` (D-05).
 
-**Verworfene Alternative:** Go. Wäre auf einem Raspberry Pi sparsamer und erlaubte eine
-Auslieferung als einzelne Binärdatei. Unterliegt aber bei der Übernahme aus dem
-Vorgängersystem und beim Python-Ökosystem für die Infrastruktur-Anbindung. Die
-Auslieferungsfrage löst stattdessen ein Multi-Arch-Docker-Image (D-10).
+Für Go sprachen der geringere Ressourcenbedarf auf einem Raspberry Pi und die Auslieferung
+als einzelne Binärdatei. Ausschlaggebend für Python waren die Übernahme des bestehenden Codes
+und die Bibliotheken für die Infrastruktur-Anbindung.
+
+**Auslieferung:** Deck wird als Multi-Arch-Docker-Image ausgeliefert (D-10).
 
 ---
 
@@ -67,9 +67,8 @@ gegen PostgreSQL, und der Treiber `asyncpg` ist nicht im Image.
    ohne Lizenzserver, mit Dokumentation statt Support-Kontakt. Jede zusätzliche
    Pflicht-Komponente ist eine weitere Hürde bei der Installation und eine weitere
    Fehlerquelle. `docker run` mit einem Volume muss reichen.
-3. **Die Last rechtfertigt Postgres nicht.** Eine Handvoll Nutzer, ein paar Dutzend Hosts,
-   Audit- und Run-Logs im Bereich einiger tausend Zeilen pro Woche. SQLite im WAL-Modus
-   liegt Größenordnungen über diesem Bedarf.
+3. **Erwartete Last.** Eine Handvoll Nutzer, ein paar Dutzend Hosts,
+   Audit- und Run-Logs im Bereich einiger tausend Zeilen pro Woche. Dafür verwendet Deck SQLite im WAL-Modus.
 
 **Umsetzung:** SQLAlchemy 2.0 (async) + Alembic. `NODVARD_DECK_DATABASE_URL` entscheidet;
 `sqlite+aiosqlite:///./data/lattice.db` ist der Default. Der Dateiname bleibt für bestehende
@@ -111,18 +110,16 @@ nie gespeichert.
 
 **Entscheidung:** React 18 mit Vite und TypeScript, ergänzt um folgende Festlegungen:
 
-- **UI-Basis: Tailwind CSS + Radix UI Primitives.** Bewusst *kein* fertiges
-  Komponenten-Framework (MUI, Mantine, Ant). Grund: White-Labeling muss **zur Laufzeit**
-  funktionieren — ein Admin ändert Farben in den Einstellungen, ohne das Frontend neu zu
-  bauen. Das geht sauber nur über CSS-Custom-Properties, die aus `GET /api/v1/branding`
-  gespeist werden. Fertige Frameworks bringen eigene, teils zur Build-Zeit fixierte
-  Theming-Systeme mit und arbeiten dagegen.
+- **UI-Basis: Tailwind CSS + Radix UI Primitives.** White-Labeling erfolgt **zur Laufzeit**.
+  Ein Admin ändert Farben in den Einstellungen, ohne das Frontend neu zu bauen.
+  Die CSS-Custom-Properties werden aus `GET /api/v1/branding` gespeist.
+  Die Komponenten-Frameworks MUI, Mantine und Ant wurden wegen ihrer eigenen Theming-Systeme,
+  die zum Teil Vorgaben zur Build-Zeit erfordern, verworfen.
 - **Server-State: TanStack Query.** Client-State: Zustand. Kein Redux.
 - **Routing: React Router v7** mit Lazy-Routes — Extension-Seiten hängen sich dort ein.
 - **Terminal: xterm.js** + `@xterm/addon-fit`.
-- **Editor (Script-Repository): ein einfaches `<textarea>`**, kein Monaco und kein CodeMirror.
-  Monaco ist ~4 MB und zieht Web-Worker nach; auch CodeMirror 6 ist nicht eingebaut. So braucht
-  das Bundle der Erweiterung nur React über die Import-Map.
+- **Editor (Script-Repository): ein `<textarea>`**. Das Bundle der Erweiterung
+  braucht nur React über die Import-Map.
 - **Build-Ziel:** Das Frontend wird statisch gebaut und vom Backend ausgeliefert
   (`StaticFiles`), kein separater Webserver. Ein Port, ein Dienst, ein
   Reverse-Proxy-Eintrag.
@@ -133,8 +130,8 @@ nie gespeichert.
 
 ## D-04 Mobile: Flutter, Widgets deklarativ
 
-**Entscheidung:** Die geplante App wird mit Flutter gebaut: echte APK, natives Gefühl,
-iOS bleibt möglich.
+**Entscheidung:** Die geplante App wird mit Flutter als APK gebaut.
+Eine iOS-Ausgabe bleibt möglich.
 
 **Konsequenz:** Eine Extension kann keine Flutter-UI ausliefern, sie liefert React. Wären
 Widgets React-Komponenten, sähe die App von den Extensions **nichts** — und der
@@ -159,11 +156,8 @@ Die App wird erst gebaut, wenn die API stabil ist.
 **Entscheidung:** Das Web-Terminal ist kein lokales PTY, sondern ein entferntes PTY über
 SSH; der Browser zeigt es mit xterm.js an. SSH spricht der Kern über `asyncssh`.
 
-**`asyncssh` statt `paramiko`.** Paramiko ist blockierend und bräuchte pro Sitzung einen
-Thread plus Brücke in den Event-Loop. Bei mehreren offenen Terminals, Script-Läufen und
-Watcher-Loops auf schwacher Hardware wie einem Raspberry Pi ist das genau die
-Architektur, die später unerklärliche Hänger produziert. `asyncssh` ist async-nativ, kann
-Verbindungen und Kanäle poolen und passt zum Objektmodell des restlichen Kerns.
+**SSH-Anbindung:** `asyncssh` arbeitet asynchron und kann Verbindungen und Kanäle poolen.
+Das blockierende `paramiko` hätte pro Sitzung einen eigenen Thread mit Anbindung an den Event-Loop erfordert.
 
 Derselbe SSH-Layer bedient **drei** Verbraucher: Web-Terminal, Script-Ausführung (es gibt
 keinen zweiten Ausführungsweg) und KI-Remediation. Ein Layer, ein Audit-Punkt, ein

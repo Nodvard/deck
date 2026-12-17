@@ -20,7 +20,7 @@ import stat as statmod
 import sys
 import time
 import unicodedata
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
@@ -50,7 +50,6 @@ CONNECT_TIMEOUT_S = 15
 READ_TIMEOUT_S = 60
 MAX_REDIRECTS = 5
 MAX_PROBLEMS = 20
-MAX_WARNINGS = 40
 MAX_STORAGE_BYTES = 500 * 1024 * 1024
 _GITLINK = 0o160000
 MEMORY = "Holen brauchte mehr Speicher, als Deck dafür hergibt. Ist das Repository ungewöhnlich groß?"
@@ -110,10 +109,37 @@ def _mb(size: int) -> str:
     return f"{size / (1024 * 1024):g} MB"
 
 
-def _shown(text: str, limit: int = 120) -> str:
-    """Text aus dem Repository oder vom Server für eine Meldung: gekürzt und ohne Steuer- oder Richtungszeichen."""
+def _shown(text: str, limit: int | None = 120) -> str:
+    """Text ohne Steuer- oder Richtungszeichen, bei gesetzter Grenze gekürzt."""
     text = "".join("?" if unicodedata.category(c).startswith("C") else c for c in " ".join(text.split()))
-    return text if len(text) <= limit else text[: limit - 1] + "…"
+    return text if limit is None or len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _shown_whitespace(match: re.Match[str]) -> str:
+    run = match[0]
+    count = len(run)
+    escape = r"\u0020" if run[0] == " " else ascii(run[0])[1:-1]
+    if count <= 2:
+        return escape * count
+    counted = f"\\{{{count}×{escape}}}"
+    return counted if len(counted) < len(escape) * count else escape * count
+
+
+def _shown_path(raw: str) -> str:
+    """Pfad mit sichtbaren Leerraumzeichen, wo Text und Oberfläche sie sonst zusammenziehen."""
+    text = raw.replace("\\", "\\\\")
+    text = re.sub(r" {2,}|^ | $|([^\S ])\1*", _shown_whitespace, text)
+    return _shown(text, None)
+
+
+def shown_local_path(raw: str) -> str:
+    """Lokaler Pfad für Warnungen, mit ausgeblendeten eingebetteten Adressen."""
+    if "$" in raw and any(marker in raw for marker in (":/", "@", "?", "#")):
+        return "Lokaler Pfad"
+    _, separator, address = raw.partition("://")
+    if separator and (_REMOTE_RE.match(raw) or any(marker in address for marker in "@?#")):
+        return "Lokaler Pfad"
+    return _shown_path(raw)
 
 
 def _origin(url: str) -> tuple[str, str, int]:
@@ -519,20 +545,49 @@ _ComposeLoader.add_multi_constructor("!", _tagged)
 
 _REMOTE_RE = re.compile(r"^[^/]+:")
 """`git@server:team/stacks.git`: Compose holt so eine Angabe aus dem Netz, auch ohne `://`."""
+_URL_DEFAULT_RE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*:?-([^${}]+)\}([/?#][^${}]*)?")
+
+
+def _shown_url(raw: str) -> str:
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return "Netzwerkadresse"
+    if not parts.scheme or (not parts.netloc and parts.scheme != "file"):
+        return "Netzwerkadresse"
+    host = parts.netloc.rsplit("@", 1)[-1]
+    return _shown_path(f"{parts.scheme}://{host}{parts.path}")
 
 
 def _outside(raw: Any) -> str | None:
     """Wohin ein Pfad aus der Compose-Datei zeigt, wenn nicht in den Ordner aus dem Repository, sonst `None`."""
     if not isinstance(raw, str) or not raw:
         return None
-    if "$" in raw:
-        return f"{_shown(raw)} (enthält Variablen)"
+    has_variables = "$" in raw
+    hint = "enthält Variablen" if has_variables else "aus dem Netz"
+    if has_variables:
+        prefix, slash, _ = raw.partition("/")
+        if slash and not any(marker in prefix for marker in "$:@?#"):
+            return f"{shown_local_path(raw)} ({hint})"
+        default = _URL_DEFAULT_RE.fullmatch(raw)
+        if default and _REMOTE_RE.match(default[1]):
+            raw = default[1] + (default[2] or "")
+        elif "${" in raw or any(marker in raw for marker in ":@?#"):
+            # Variablen können auch die Trennzeichen um Zugangsdaten liefern.
+            return f"Netzwerkadresse ({hint})"
+    if not raw.startswith(("/", "~")) and _REMOTE_RE.match(raw):
+        if "://" in raw:
+            return f"{_shown_url(raw)} ({hint})"
+        address = raw.split("#", 1)[0].split("?", 1)[0]
+        host, colon, path = address.partition(":")
+        shown = _shown_path(f"{host.rsplit('@', 1)[-1]}:{path}") if colon else "Netzwerkadresse"
+        return f"{shown} ({hint})"
+    if has_variables:
+        return f"{shown_local_path(raw)} ({hint})"
     if raw.startswith(("/", "~")):
-        return _shown(raw)
-    if "://" in raw or _REMOTE_RE.match(raw):
-        return f"{_shown(raw)} (aus dem Netz)"
+        return shown_local_path(raw)
     normal = posixpath.normpath(raw)
-    return _shown(raw) if normal == ".." or normal.startswith("../") else None
+    return shown_local_path(raw) if normal == ".." or normal.startswith("../") else None
 
 
 def _paths(value: Any, key: str | None = None) -> list[Any]:
@@ -559,6 +614,10 @@ def _bind_source(volume: Any) -> Any:
 
 MAX_COMPOSE_ALIASES = 200
 MAX_COMPOSE_NODES = 200_000
+MAX_WARNING_CHARS = 32 * 1024
+"""Der gesamte Warntext muss auch nach JSON-Escapes in die Worker-Antwort passen."""
+WARNING_LIMIT = ("Die Compose-Datei erzeugt zu viele oder zu lange Sicherheitshinweise. "
+                 "Vereinfache die Compose-Datei und hol den Stand erneut.")
 
 
 class ComposeTooComplex(yaml.YAMLError):
@@ -653,37 +712,64 @@ def compose_warnings(text: bytes) -> tuple[list[str], str | None]:
         return [], "Die Compose-Datei ist zu tief verschachtelt."
     if not isinstance(config, dict):
         return [], "Die Compose-Datei enthält keine Zuordnung mit services."
+    try:
+        return _compose_warnings(config), None
+    except GitProblem as exc:
+        return [], str(exc)
+
+
+def _compose_warnings(config: dict[str, Any]) -> list[str]:
     found: list[str] = []
+    remaining = MAX_WARNING_CHARS
+
+    def warn(prefix: str, locations: Iterable[str] | None = None, suffix: str = "") -> None:
+        nonlocal remaining
+        room = remaining - len(prefix) - len(suffix) - 1
+        paths: list[str] = []
+        if locations is not None:
+            for path in locations:
+                if "," in path or '"' in path:
+                    path = '"' + path.replace('"', r'\"') + '"'
+                room -= len(path) + (2 if paths else 0)
+                if room < 0:
+                    raise GitProblem(WARNING_LIMIT)
+                paths.append(path)
+            if not paths:
+                return
+        if room < 0:
+            raise GitProblem(WARNING_LIMIT)
+        found.append(f"{prefix}{', '.join(paths)}{suffix}")
+        remaining = room
+
     for raw in _paths(config.get("include") or [], "path"):
         if where := _outside(raw):
-            found.append(f"Die Datei bindet eine weitere Compose-Datei von außerhalb des Ordners ein (include: {where}).")
+            warn(f"Die Datei bindet eine weitere Compose-Datei von außerhalb des Ordners ein (include: {where}).")
     services = config.get("services")
     for name, svc in sorted(services.items() if isinstance(services, dict) else [], key=lambda kv: str(kv[0])):
         if not isinstance(svc, dict):
             continue
-        who = f"„{_shown(str(name))}“"
+        who = f"„{_shown(str(name), None)}“"
         extends = svc.get("extends")
         if isinstance(extends, dict) and (where := _outside(extends.get("file"))):
-            found.append(f"{who} erbt Einstellungen aus einer Datei außerhalb des Ordners (extends: {where}).")
-        outside_env = [w for raw in _paths(svc.get("env_file") or [], "path") if (w := _outside(raw))]
-        if outside_env:
-            found.append(f"{who} liest Variablen aus Dateien außerhalb des Ordners (env_file: {', '.join(outside_env)}).")
+            warn(f"{who} erbt Einstellungen aus einer Datei außerhalb des Ordners (extends: {where}).")
+        env_paths = dict.fromkeys(raw for raw in _paths(svc.get("env_file") or [], "path") if isinstance(raw, str))
+        outside_env = (w for raw in env_paths if (w := _outside(raw)))
+        warn(f"{who} liest Variablen aus Dateien mit absoluten oder möglicherweise externen Pfaden (env_file: ", outside_env, ").")
         volumes = svc.get("volumes")
-        binds = [w for volume in (volumes if isinstance(volumes, list) else []) if (w := _outside(_bind_source(volume)))]
-        if binds:
-            found.append(f"{who} bindet Ordner oder Dateien vom Server ein, die nicht aus dem Repository kommen: {', '.join(binds)}.")
+        binds = (w for volume in (volumes if isinstance(volumes, list) else []) if (w := _outside(_bind_source(volume))))
+        warn(f"{who} bindet Ordner oder Dateien vom Server ein, die nicht aus dem Repository kommen: ", binds, ".")
         build = svc.get("build")
         if build is not None:
             context = build.get("context", ".") if isinstance(build, dict) else build
             where = _outside(context)
-            found.append(f"{who} wird auf dem Server gebaut (build): Dabei läuft Code aus dem Repository auf dem Server."
-                         + (f" Gebaut wird von außerhalb des Ordners ({where})." if where else ""))
+            warn(f"{who} wird auf dem Server gebaut (build): Dabei läuft Code aus dem Repository auf dem Server."
+                 + (f" Gebaut wird von außerhalb des Ordners ({where})." if where else ""))
     for section, label in (("secrets", "Das Geheimnis"), ("configs", "Die Konfiguration")):
         entries = config.get(section)
         for name, entry in sorted(entries.items() if isinstance(entries, dict) else [], key=lambda kv: str(kv[0])):
             if isinstance(entry, dict) and (where := _outside(entry.get("file"))):
-                found.append(f"{label} „{_shown(str(name))}“ kommt aus einer Datei außerhalb des Ordners ({where}).")
-    return found[:MAX_WARNINGS], None
+                warn(f"{label} „{_shown(str(name), None)}“ kommt aus einer Datei außerhalb des Ordners ({where}).")
+    return found
 
 
 @dataclass

@@ -250,16 +250,8 @@ def is_below_minimum(notification: Notification, settings: Mapping[str, Any]) ->
     return _SEVERITY_RANK.get(notification.severity, 0) < _SEVERITY_RANK[min_severity_from_settings(settings)]
 
 
-# Name, unter dem die ntfy-App das abonnierte Thema anzeigt (`display=` im Link).
-_SUBSCRIBE_NAME = "Nodvard Deck"
-
-
 def build_subscribe_link(server_url: Any, topic: Any) -> tuple[str | None, str | None]:
-    """Link, mit dem die ntfy-App ein Thema abonniert: `ntfy://<host[:port][/pfad]>/<thema>`.
-
-    Liefert `(Link, None)` oder `(None, Satz)`; der Satz ist fertiges Deutsch."""
-    # Der Link steht auf der Einstellungsseite und im QR-Code: Nur Adresse, Port, Pfad und Thema kommen hinein, nie
-    # Zugangsdaten aus der eingetragenen Adresse (`https://<name>:<passwort>@...`), Abfrage, Fragment oder das Zugriffstoken.
+    """Themenadresse für den QR-Code, ohne Zugangsdaten."""
     server = server_url.strip() if isinstance(server_url, str) else ""
     name = topic.strip() if isinstance(topic, str) else ""
     if not server and not name:
@@ -281,10 +273,7 @@ def build_subscribe_link(server_url: Any, topic: Any) -> tuple[str | None, str |
     if port is not None:
         authority += f":{port}"
     path = quote(parts.path.rstrip("/"), safe="/%")
-    # Bei `http://` braucht die App `secure=false`, sonst nimmt sie https an (docs.ntfy.sh/subscribe/phone).
-    query = {"secure": "false"} if parts.scheme == "http" else {}
-    query["display"] = _SUBSCRIBE_NAME
-    return f"ntfy://{authority}{path}/{quote(name, safe='')}?{urlencode(query, quote_via=quote)}", None
+    return f"{parts.scheme}://{authority}{path}/{quote(name, safe='')}", None
 
 
 def build_message(
@@ -573,17 +562,24 @@ class _TokenIn(BaseModel):
 
 
 class SubscribeLinkOut(BaseModel):
-    """Antwort von `GET /ext/ntfy/subscribe-link`: `url` steckt im QR-Code, `text` sagt, was man damit tut, `error` ist
-    ein fertiger Satz, wenn sich kein Link berechnen lässt (dann sind `url` und `text` leer)."""
+    """App-Link und QR-Themenadresse mit Hinweisen oder einem Fehlertext."""
 
     url: str | None = None
     text: str | None = None
     error: str | None = None
+    qr_url: str | None = None
+    qr_text: str | None = None
 
 
 _SUBSCRIBE_HINT = (
     "Halte die Kamera deines Handys auf den Code: Die ntfy-App öffnet sich und bietet an, dieses Thema zu abonnieren. "
     "Klappt das nicht, trage Server und Thema in der ntfy-App von Hand ein."
+)
+
+
+_QR_HINT = (
+    "Scanne den QR-Code mit der Handykamera und öffne die Themenadresse im Browser. "
+    "Zum Abonnieren trägst du Server und Thema in der ntfy-App von Hand ein."
 )
 
 
@@ -593,14 +589,18 @@ _ONLY_CHANNELS_HINT = (
 
 
 def subscribe_link_for(settings: Mapping[str, Any]) -> SubscribeLinkOut:
-    """Antwort von `GET /ext/ntfy/subscribe-link` zu den gespeicherten Einstellungen; wer nur weitere Kanäle nutzt, bekommt
-    einen ruhigen Hinweis statt „es fehlt noch ...“."""
+    """Erstellt beide Links aus denselben gespeicherten Einstellungen."""
     if not settings.get("server_url") and not settings.get("topic") and channel_entries(settings):
         return SubscribeLinkOut(error=_ONLY_CHANNELS_HINT)
-    url, error = build_subscribe_link(settings.get("server_url"), settings.get("topic"))
-    if url is None:
+    qr_url, error = build_subscribe_link(settings.get("server_url"), settings.get("topic"))
+    if qr_url is None:
         return SubscribeLinkOut(error=error)
-    return SubscribeLinkOut(url=url, text=_SUBSCRIBE_HINT)
+    scheme, _, topic_path = qr_url.partition("://")
+    # Ohne `secure=false` verwendet die App HTTPS.
+    query = {"secure": "false"} if scheme == "http" else {}
+    query["display"] = "Nodvard Deck"
+    url = f"ntfy://{topic_path}?{urlencode(query, quote_via=quote)}"
+    return SubscribeLinkOut(url=url, text=_SUBSCRIBE_HINT, qr_url=qr_url, qr_text=_QR_HINT)
 
 
 class Extension(NodvardExtension):
@@ -659,9 +659,7 @@ class Extension(NodvardExtension):
 
         @link_router.get("/subscribe-link", response_model=SubscribeLinkOut)
         async def get_subscribe_link() -> SubscribeLinkOut:
-            """Link zum Abonnieren für den QR-Code der Einstellungsseite (`x-qr-url` im Schema).
-
-            Rechnet aus den gespeicherten Einstellungen, ohne Token oder anderes Geheimnis; fehlt etwas, kommt `error`."""
+            """Liefert App-Link und QR-Themenadresse aus den gespeicherten Einstellungen."""
             return subscribe_link_for(await ctx.settings.get())
 
         ctx.api.include_router(link_router, permission="extensions.manage")

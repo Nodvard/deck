@@ -123,6 +123,9 @@ function BlockingCard({ data, canAct, busy, onPause, onResume }: {
     enabled === true ? { label: "Blockierung aktiv", tone: "good" }
       : enabled === false ? (minutesLeft ? { label: `pausiert – noch ${minutesLeft} Min.`, tone: "warn" } : { label: "Blockierung aus", tone: "bad" })
         : { label: "Zustand unklar", tone: "warn" };
+  const activeOrUnknownHint = enabled === true
+    ? (canAct ? "Blockierung pausieren:" : "Werbung und Tracker werden im ganzen Netz blockiert.")
+    : "Pi-hole meldet keinen eindeutigen Zustand.";
   return (
     <Card title="Blockierung" actions={<Badge tone={badge.tone}>{badge.label}</Badge>}>
       <div data-testid="blocking" className="flex flex-wrap items-center gap-2">
@@ -135,7 +138,7 @@ function BlockingCard({ data, canAct, busy, onPause, onResume }: {
           </>
         ) : (
           <>
-            <span className="text-sm text-white/70">{canAct ? "Blockierung pausieren:" : "Werbung und Tracker werden im ganzen Netz blockiert."}</span>
+            <span className="text-sm text-white/70">{activeOrUnknownHint}</span>
             {canAct && PAUSE_MINUTES.map((m) => (
               <Button key={m} small disabled={busy !== null} onClick={() => onPause(m)} ariaLabel={`${m} Minuten pausieren`}>
                 {m} Min.

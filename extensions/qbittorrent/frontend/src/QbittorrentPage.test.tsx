@@ -99,7 +99,7 @@ describe("qBittorrent-Seite", () => {
     expect(counts.getByText("Verteilen").closest("div")).toHaveTextContent("3");
     expect(counts.getByText("Pausiert").closest("div")).toHaveTextContent("2");
     expect(counts.getByText("Fehler").closest("div")).toHaveTextContent("2");
-    expect(counts.getByText("Warten oder prüfen").closest("div")).toHaveTextContent("3");
+    expect(counts.getByText("Weitere Zustände").closest("div")).toHaveTextContent("3");
 
     expect(card.getByText("Aktiv (2)")).toBeInTheDocument();
     const rows = card.getAllByTestId("torrent");
@@ -112,6 +112,22 @@ describe("qBittorrent-Seite", () => {
     expect(within(rows[1]).getByText("100 % · ↑ 512 KB/s · 650 MB")).toBeInTheDocument();
     expect(within(rows[1]).getByText("verteilt")).toBeInTheDocument();
     expect(urls).toEqual(["/api/v1/ext/qbittorrent/overview"]);
+  });
+
+  it("fasst wartende, verschobene und unbekannte Zustände unter Weitere Zustände zusammen", async () => {
+    answer = () => ok(overviewOf(connection({
+      active: [
+        { ...ubuntu, name: "queuedDL", state: "queued" },
+        { ...ubuntu, name: "moving", state: "moving" },
+        { ...ubuntu, name: "etwasNeues", state: "unknown" },
+      ],
+      counts: { total: 3, downloading: 0, seeding: 0, paused: 0, error: 0, other: 3 },
+    })));
+    render(<QbittorrentPage />);
+    const counts = within(await screen.findByTestId("counts"));
+    const other = within(counts.getByText("Weitere Zustände").closest("div")!);
+    expect(other.getByText("3")).toBeInTheDocument();
+    expect(other.getByText("Wartend, in Prüfung, beim Verschieben oder unbekannt.")).toBeInTheDocument();
   });
 
   it("ohne Fehler und mit Bewegung heißt es „aktiv“", async () => {

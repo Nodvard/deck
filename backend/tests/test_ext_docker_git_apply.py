@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from docker_stack_fakes import (  # noqa: F401 - Fixtures
+from docker_stack_fakes import (
     EXT_DIR,
     FakeSftp,
     docker_on,
@@ -20,6 +20,8 @@ from docker_stack_fakes import (  # noqa: F401 - Fixtures
     result,
 )
 from test_ext_docker_git import COMPOSE, _adopted, _commit, _git, _in_process, _local
+
+__all__ = ["docker_on", "real_sftp"]
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -67,6 +69,7 @@ FOLDER = "/opt/stacks/shop"
 COMPOSE_PATH = f"{FOLDER}/compose.yaml"
 NEW = COMPOSE + b"    restart: always\n"
 URL = "https://git.example.org/team/stacks"
+BUILD_CREDENTIALS = "example-user:example-password"
 
 
 def _sha(data: bytes) -> str:
@@ -127,6 +130,30 @@ async def test_apply_through_the_gate_and_one_step_back(client, docker_on, tmp_p
     assert files[COMPOSE_PATH] == old and f"{FOLDER}/conf/app.ini" not in files and f"{FOLDER}/start.sh" not in files
     assert f"{FOLDER}/conf" not in sftp.dirs, "der Ordner, den das Einspielen angelegt hat, geht leer wieder weg"
     assert (await client.get(f"{url}/applied", headers=docker_on.owner)).json() == {"applied": None, "previous": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_risk", ["low", "high"])
+async def test_git_apply_waits_for_explicit_approval_under_full_autonomy(client, docker_on, tmp_path, db_session, max_risk):
+    from nodvard_deck.services.settings import set_global
+
+    await set_global(db_session, "autonomy.mode", "full")
+    await set_global(db_session, "autonomy.max_risk", max_risk)
+    await db_session.commit()
+    url, commit = await _source(client, docker_on, tmp_path, {"compose.yaml": NEW})
+    before = dict(docker_on.exec.files)
+
+    proposed = await client.post(f"{url}/apply", headers=docker_on.owner, json={"commit": commit})
+
+    assert proposed.status_code == 202, proposed.text
+    assert proposed.json()["status"] == "proposed"
+    assert docker_on.exec.files == before
+    journal = await client.get(f"/api/v1/actions/{proposed.json()['action_id']}", headers=docker_on.owner)
+    assert journal.status_code == 200, journal.text
+    assert journal.json()["status"] == "proposed"
+    assert f"Stand {commit[:7]} aus {URL}" in journal.json()["reason"]
+    assert (await _approve(client, docker_on, proposed))["status"] == "succeeded"
+    assert docker_on.exec.files[COMPOSE_PATH] == NEW
 
 
 @pytest.mark.asyncio
@@ -414,6 +441,22 @@ async def test_risky_settings_lead_the_approval_and_unseen_ones_stop_it(client, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("actual_path", "status"), [("/etc/shop  data", "succeeded"), ("/etc/shop data", "failed")])
+async def test_approval_compares_paths_with_significant_whitespace(client, docker_on, tmp_path, actual_path, status):
+    compose = COMPOSE + b"    volumes: ['/etc/shop  data:/data']\n"
+    url, commit = await _source(client, docker_on, tmp_path, {"compose.yaml": compose})
+    proposed = await client.post(f"{url}/apply", headers=docker_on.owner, json={"commit": commit})
+    assert proposed.status_code == 202, proposed.text
+    action = await client.get(f"/api/v1/actions/{proposed.json()['action_id']}", headers=docker_on.owner)
+    assert r"/etc/shop\u0020\u0020data" in action.json()["reason"]
+
+    volume = {"type": "bind", "source": actual_path, "target": "/data"}
+    docker_on.exec.config = result(json.dumps({"services": {"web": {"volumes": [volume]}}}))
+    assert (await _approve(client, docker_on, proposed))["status"] == status
+    assert (docker_on.exec.files[COMPOSE_PATH] == compose) == (status == "succeeded")
+
+
+@pytest.mark.asyncio
 async def test_a_path_from_a_variable_is_named_in_the_approval_and_may_resolve_outside(client, docker_on, tmp_path):
     compose = COMPOSE + b"    volumes: ['${DATA}/x:/data']\n"
     docker_on.exec.config = result(stderr="env file /opt/stacks/shop/app.env not found\n", code=1)
@@ -570,7 +613,7 @@ def test_readers_are_services_that_bind_a_changed_file():
     assert ga.readers({"services": {"web": {"volumes": [{"type": "bind", "source": f"{FOLDER}/./conf/"}]}}}, [f"{FOLDER}/conf/a"]) == ["web"]
     escape = ga.local_config(b"services:\n  web:\n    image: x\n    volumes: ['../../../etc:/host-etc']\n", FOLDER)
     assert escape["services"]["web"]["volumes"][0]["source"] == "/etc"
-    assert any("/etc" in line for line in ga.risky_settings(escape))
+    assert any("/etc" in finding.text for finding in ga.iter_risky_findings(escape))
     with pytest.raises(ValueError):
         ga.cmd_restart_services(SimpleNamespace(working_dir=FOLDER), ["web; rm -rf /"])
 
@@ -675,10 +718,10 @@ async def test_an_odd_compose_file_in_the_repository_does_not_break_the_proposal
 async def test_what_the_file_alone_cannot_tell_compose_checks_after_the_approval(client, docker_on, tmp_path, monkeypatch):
     ga = _ga()
 
-    def unreadable(config):
+    def unreadable(config, **_):
         raise TypeError("unerwartet")
 
-    monkeypatch.setattr(ga, "risky_settings", unreadable)
+    monkeypatch.setattr(ga, "iter_risky_findings", unreadable)
     url, commit = await _source(client, docker_on, tmp_path, {"compose.yaml": NEW})
     assert (await client.post(f"{url}/apply", headers=docker_on.owner, json={"commit": commit})).status_code == 202
 
@@ -1001,9 +1044,8 @@ def test_the_approval_keeps_its_fixed_hints_when_it_gets_long():
     plan.targets = {path: ga.Target(path) for path in writes}
     risky = ["„web“ bekommt alle Rechte des Servers (privileged)."]
     for head, notes in ((risky, ["Hinweis aus dem Repository. " * 20] * 20), (risky * 200, [])):
-        text = ga.apply_reason(source, stack, "c" * 40, plan, head, [], notes)
-        assert len(text) <= ga.REASON_LIMIT and text.startswith("Riskant:")
-        assert ga.NO_VOLUME_BACKUP in text
+        with pytest.raises(ga.Refused, match="Sicherheitshinweise"):
+            ga.apply_reason(source, stack, "c" * 40, plan, head, [], notes)
     assert "Diese Umgebungsdateien bleiben auf dem Server, wie sie sind; die aus dem Repository werden nicht übernommen: .env." in (
         ga.apply_reason(source, stack, "c" * 40, plan, risky, [], []))
 
@@ -1026,8 +1068,501 @@ def test_long_names_never_push_the_warnings_out_of_the_approval():
     crowded = ga.Plan("c" * 40, {}, writes=writes, env_kept=envs, env_left=envs, owner_changes=writes, kept=writes,
                       mode_changes=[(path, 0o640, 0o600) for path in writes])
     crowded.targets = plan.targets
-    text = ga.apply_reason(source, stack, "c" * 40, crowded, [], [], [warning])
-    assert len(text) <= ga.REASON_LIMIT and ga.NO_VOLUME_BACKUP in text and warning in text, "auch volle Hinweise verdrängen keine Warnung"
+    with pytest.raises(ga.Refused, match="Sicherheitshinweise"):
+        ga.apply_reason(source, stack, "c" * 40, crowded, [], [], [warning])
+
+
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+def test_approval_limit_never_cuts_a_warning(offset):
+    ga = _ga()
+    prefix = "Riskant: "
+    suffix = f" Hinweise: {ga.NO_VOLUME_BACKUP}"
+    warning = "w" * (ga.REASON_LIMIT - len(prefix) - len(suffix) + offset)
+    if offset > 0:
+        with pytest.raises(ga.Refused, match="Sicherheitshinweise"):
+            ga._fit([prefix + warning], ["Neu: optional.txt."], ga.REASON_LIMIT)
+    else:
+        text = ga._fit([prefix + warning], ["Neu: optional.txt."], ga.REASON_LIMIT)
+        assert text == prefix + warning + suffix
+        assert len(text) == ga.REASON_LIMIT + offset
+
+
+@pytest.mark.parametrize("kind", ["risk", "note"])
+def test_a_single_oversized_warning_refuses_the_approval(kind):
+    ga = _ga()
+    plan = ga.Plan("c" * 40, {})
+    warning = "Warnung: " + "w" * ga.REASON_LIMIT + " Zugriff auf den ganzen Server."
+    with pytest.raises(ga.Refused, match="Sicherheitshinweise"):
+        ga.apply_reason(SimpleNamespace(url=URL, ref="main"), SimpleNamespace(working_dir=FOLDER, project="shop"),
+                        plan.commit, plan, [warning] if kind == "risk" else [], [], [warning] if kind == "note" else [])
+
+
+@pytest.mark.parametrize("kind", ["risk", "note"])
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+def test_warnings_at_the_approval_limit(kind, offset):
+    ga = _ga()
+    source = SimpleNamespace(url=URL, ref="main")
+    stack = SimpleNamespace(working_dir=FOLDER, project="shop")
+    plan = ga.Plan("c" * 40, {})
+    base = ga.apply_reason(source, stack, plan.commit, plan, [], [], [])
+    extra = len("Riskant: ") if kind == "risk" else 0
+    warning = "w" * (ga.REASON_LIMIT - len(base) - extra - 1 + offset)
+    args = (source, stack, plan.commit, plan, [warning] if kind == "risk" else [], [], [warning] if kind == "note" else [])
+    if offset > 0:
+        with pytest.raises(ga.Refused, match="Sicherheitshinweise"):
+            ga.apply_reason(*args)
+    else:
+        text = ga.apply_reason(*args)
+        assert warning in text and ga.NO_VOLUME_BACKUP in text
+        assert len(text) == ga.REASON_LIMIT + offset
+
+
+def test_short_approval_text_stays_the_same():
+    ga = _ga()
+    source = SimpleNamespace(url=URL, ref="main")
+    stack = SimpleNamespace(working_dir=FOLDER, project="shop")
+    plan = ga.Plan("c" * 40, {})
+    assert ga.apply_reason(source, stack, plan.commit, plan, [], [], []) == (
+        f"Stand ccccccc aus {URL} (main) in Stack „shop“ einspielen: 0 neu, 0 geändert, 0 entfernt; "
+        "danach wendet Compose den Stack an. Kein Dienst liest eine geänderte Datei ein; eigens neu gestartet wird keiner. "
+        "Hinweise: Volumes werden vorher nicht gesichert.")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backup", [False, True])
+async def test_all_warnings_reach_the_saved_approval(client, docker_on, tmp_path, monkeypatch, db_session, backup):
+    from dataclasses import replace
+
+    from nodvard_deck.models import Action
+
+    ga = _ga()
+    services = [f"service{i}" + "s" * 160 for i in range(3)]
+    compose = ("services:\n" + "".join(f"  {name}:\n    image: busybox:1.37\n    privileged: true\n" for name in services)).encode()
+    entries = {"compose.yaml": compose, **{f"{'f' * 200}{i}.txt": b"neu\n" for i in range(12)}}
+    url, commit = await _source(client, docker_on, tmp_path, entries)
+    apply = _instance(docker_on)._git_apply
+    source = replace(apply.git.sources.get(docker_on.host, "shop"), url=URL + "/" + "/".join(["u" * 150] * 3), ref="r" * 100)
+    assert _commit(tmp_path / "origin", {"shop": entries}, branch=source.ref) == commit
+    await apply.git.sources.put(docker_on.host, "shop", source)
+    notes = [f"Repository-Warnung {i}: " + "Datei nicht geprüft. " * 39 for i in range(3)]
+    notes.append("Wichtig am Ende: Beim Bauen läuft fremder Code auf dem Server.")
+    fetch = apply.git.fetch
+
+    async def with_warnings(*args):
+        return replace(await fetch(*args), warnings=notes)
+
+    monkeypatch.setattr(apply.git, "fetch", with_warnings)
+    sentence = ga.NO_VOLUME_BACKUP
+    if backup:
+        async def volume_plan(*args):
+            return {"error": None, "volumes": {"shop-data": 1024}, "services": [services[0]]}
+
+        monkeypatch.setattr(apply, "volume_plan", volume_plan)
+        sentence = ga.backup_sentence(["shop-data"], [services[0]], {"shop-data": 1024})
+    proposed = await client.post(f"{url}/apply", headers=docker_on.owner, json={"commit": commit, "backup": backup})
+    assert proposed.status_code == 202, proposed.text
+    action_id = proposed.json()["action_id"]
+    saved = await db_session.get(Action, action_id)
+    await db_session.refresh(saved)
+    action = (await client.get(f"/api/v1/actions/{action_id}", headers=docker_on.owner)).json()
+    listed = (await client.get("/api/v1/actions", headers=docker_on.owner)).json()
+    assert action["reason"] == saved.reason == next(row["reason"] for row in listed if row["id"] == action_id)
+    assert len(saved.reason) <= ga.REASON_LIMIT
+    assert saved.status == "proposed" and len(action["payload"]["risky"]) == len(services)
+    assert action["payload"]["source"] == {"url": source.url, "ref": source.ref, "path": source.path}
+    for warning in [*action["payload"]["risky"], *notes, sentence]:
+        assert warning in saved.reason
+    assert "git.example.org" in saved.reason
+    assert source.url not in saved.reason and source.ref not in saved.reason
+    assert docker_on.exec.files[COMPOSE_PATH] != compose
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("context", "shown"), [
+    (f"https://{BUILD_CREDENTIALS}@build.example.org/team/base.git?example=query#example-ref",
+     "https://build.example.org/team/base.git (aus dem Netz)"),
+    ("example-user@build.example.org:team/base.git#example-ref", "build.example.org:team/base.git (aus dem Netz)"),
+    ("${BUILD_CONTEXT:-example-user@build.example.org:team/base.git#example-ref}",
+     "build.example.org:team/base.git (enthält Variablen)"),
+    ("https://example-user:example-password${AT}build.example.org/team/base.git?example=query#example-ref",
+     "Netzwerkadresse (enthält Variablen)"),
+    ("./build/${FLAVOR:-dev}", "./build/${FLAVOR:-dev} (enthält Variablen)"),
+    ("/etc/build/${FLAVOR:-https://build.example.org/base.git?example=query#example-ref}", "Lokaler Pfad (enthält Variablen)"),
+    ("/opt/build/${FLAVOR-https://build.example.org/base.git?example=query#example-ref}", "Lokaler Pfad (enthält Variablen)"),
+])
+async def test_preview_and_journal_show_safe_build_contexts(client, docker_on, tmp_path, context, shown):
+    compose = COMPOSE + f"    build: {{context: '{context}'}}\n".encode()
+    url, commit = await _source(client, docker_on, tmp_path, {"compose.yaml": compose})
+
+    preview = await client.post(f"{url}/fetch", headers=docker_on.owner)
+    assert preview.status_code == 200, preview.text
+    [warning] = preview.json()["warnings"]
+    assert shown in warning
+    proposed = await client.post(f"{url}/apply", headers=docker_on.owner, json={"commit": commit})
+    assert proposed.status_code == 202, proposed.text
+    listed = await client.get("/api/v1/actions", headers=docker_on.viewer)
+    assert listed.status_code == 200, listed.text
+    reason = next(row["reason"] for row in listed.json() if row["id"] == proposed.json()["action_id"])
+    assert warning in reason
+    assert all(word not in reason for word in ("example-user", "example-password", "example=query", "example-ref"))
+
+
+def test_static_warnings_omit_address_defaults_in_local_paths():
+    path = "/etc/build/${FLAVOR:-https://build.example.org/base.git?example=query}"
+    compose = COMPOSE + f"    build: {{context: '{path}'}}\n".encode()
+
+    risks, _ = _ga().static_view(compose, FOLDER, [])
+    assert any("baut sein Image aus" in warning for warning in risks)
+    assert all("example=query" not in warning for warning in risks)
+
+
+@pytest.mark.asyncio
+async def test_journal_omits_address_defaults_in_local_paths(client, docker_on, tmp_path):
+    path = "/etc/build/${FLAVOR:-https://build.example.org/base.git?example=query}"
+    compose = COMPOSE + f"""    build: {{context: ., dockerfile: '{path}'}}
+    volumes:
+      - {{type: bind, source: '{path}', target: /build}}
+configs:
+  settings: {{file: '{path}'}}
+volumes:
+  builds:
+    driver_opts: {{type: none, o: bind, device: '{path}'}}
+""".encode()
+    url, commit = await _source(client, docker_on, tmp_path, {"compose.yaml": compose})
+
+    proposed = await client.post(f"{url}/apply", headers=docker_on.owner, json={"commit": commit})
+    assert proposed.status_code == 202, proposed.text
+    listed = await client.get("/api/v1/actions", headers=docker_on.viewer)
+    assert listed.status_code == 200, listed.text
+    reason = next(row["reason"] for row in listed.json() if row["id"] == proposed.json()["action_id"])
+    assert "baut sein Image aus" in reason and "Das Volume „builds“" in reason and "Die Konfiguration „settings“" in reason
+    assert "example=query" not in reason
+    action = await client.get(f"/api/v1/actions/{proposed.json()['action_id']}", headers=docker_on.owner)
+    risks = action.json()["payload"]["risky"]
+    assert risks and all("example=query" not in line for line in risks)
+
+
+@pytest.mark.asyncio
+async def test_a_server_env_file_with_an_absolute_path_is_warned_about(client, docker_on, tmp_path):
+    path = f"{FOLDER}/server.env"
+    docker_on.exec.files[path] = b"COLOR=blue\n"
+    compose = COMPOSE + f"    env_file: {path}\n".encode()
+    url, commit = await _source(client, docker_on, tmp_path, {"compose.yaml": compose})
+
+    preview = await client.post(f"{url}/fetch", headers=docker_on.owner)
+    assert preview.status_code == 200, preview.text
+    [warning] = preview.json()["warnings"]
+    assert f"env_file: {path}" in warning
+    proposed = await client.post(f"{url}/apply", headers=docker_on.owner, json={"commit": commit})
+    assert proposed.status_code == 202, proposed.text
+    action = await client.get(f"/api/v1/actions/{proposed.json()['action_id']}", headers=docker_on.owner)
+    assert warning in action.json()["reason"]
+
+
+async def _upgrade_git_proposals(db_session):
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from alembic.script import ScriptDirectory
+
+    script = ScriptDirectory(str(Path(__file__).resolve().parents[1] / "migrations"))
+    revision = script.get_revision("4de8a27cd639")
+
+    def upgrade(connection):
+        with Operations.context(MigrationContext.configure(connection)):
+            revision.module.upgrade()
+
+    await (await db_session.connection()).run_sync(upgrade)
+    await db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_an_upgrade_discards_an_old_proposal_with_a_valid_draft(client, docker_on, tmp_path, db_session):
+    from nodvard_deck.models import Action, AuditEntry
+    from sqlalchemy import select
+
+    url, commit = await _source(client, docker_on, tmp_path, {"compose.yaml": NEW})
+    proposed = await client.post(f"{url}/apply", headers=docker_on.owner, json={"commit": commit})
+    assert proposed.status_code == 202, proposed.text
+    action_id = proposed.json()["action_id"]
+    action = await db_session.get(Action, action_id)
+    assert action is not None and action.status == "proposed"
+    audit = await db_session.scalar(select(AuditEntry).where(
+        AuditEntry.action == "action.proposed", AuditEntry.target_type == "action", AuditEntry.target_id == action_id,
+    ))
+    assert audit is not None and audit.reason == action.reason
+    old_reason = f"Gebaut wird von außerhalb des Ordners (https://{BUILD_CREDENTIALS}@build.example.org/base.git)."
+    action.reason = audit.reason = old_reason
+    action.payload = {**action.payload, "risky": [old_reason]}
+    draft = _instance(docker_on)._git_apply.drafts.get(action.payload["draft"])
+    assert draft is not None and _ga()._draft_fits(draft[0], docker_on.host, "shop", action.payload)
+    await db_session.commit()
+
+    await _upgrade_git_proposals(db_session)
+
+    approval = await client.post(f"/api/v1/actions/{action_id}/approve", headers=docker_on.owner)
+    assert approval.status_code == 409, approval.text
+    hint = "Die Sicherheitshinweise wurden geändert. Bitte erneut aus Git einspielen."
+    saved = await client.get(f"/api/v1/actions/{action_id}", headers=docker_on.owner)
+    assert saved.json()["status"] == "dismissed"
+    assert saved.json()["reason"] == hint
+    assert saved.json()["result"]["error"] == hint
+    assert saved.json()["payload"]["risky"] == []
+    await db_session.refresh(audit)
+    assert audit.reason == hint
+
+    listed = await client.get("/api/v1/actions", headers=docker_on.viewer, params={"status_": "dismissed"})
+    assert listed.status_code == 200, listed.text
+    record = next(row for row in listed.json() if row["id"] == action_id)
+    assert record["reason"] == hint
+    assert record["gate_decision"]["dismiss_reason"] == hint
+    assert record["result"]["error"] is None and record["output_hidden"] is True
+    viewer_detail = await client.get(f"/api/v1/actions/{action_id}", headers=docker_on.viewer)
+    assert viewer_detail.status_code == 200, viewer_detail.text
+    assert viewer_detail.json() == record
+    assert docker_on.exec.files[COMPOSE_PATH] != NEW
+    assert (await _apply(client, docker_on, url, commit))["status"] == "succeeded"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "rule", "events"), [
+    ("denied", "user:reject", ("action.proposed",)),
+    ("denied", "flap_limit", ("action.denied",)),
+    ("dismissed", "autonomy:propose", ("action.proposed",)),
+    ("expired", "autonomy:propose", ("action.proposed", "action.expired")),
+    ("succeeded", "autonomy:full", ("action.approved", "action.executed")),
+    ("failed", "autonomy:propose", ("action.proposed", "action.executed")),
+])
+async def test_upgrade_cleans_closed_git_proposals(client, docker_on, tmp_path, db_session, status, rule, events):
+    from nodvard_deck.models import Action, AuditEntry
+    from nodvard_deck.services.audit import log
+    from sqlalchemy import select
+    from test_action_payload import _user_headers
+
+    url, commit = await _source(client, docker_on, tmp_path, {"compose.yaml": NEW})
+    proposed = await client.post(f"{url}/apply", headers=docker_on.owner, json={"commit": commit})
+    assert proposed.status_code == 202, proposed.text
+    action_id = proposed.json()["action_id"]
+    action = await db_session.get(Action, action_id)
+    audit_rows = select(AuditEntry).where(AuditEntry.target_type == "action", AuditEntry.target_id == action_id)
+    audit = await db_session.scalar(audit_rows)
+    old_reason = "Alter Freigabetext mit eingebetteter Build-Adresse."
+    action.reason = audit.reason = old_reason
+    action.payload = {**action.payload, "risky": [old_reason]}
+    audit.action = events[0]
+    decision = {"rule": rule}
+    outcome = {"success": status == "succeeded", "output": "Ausgabe"} if status in ("succeeded", "failed") else {}
+    action.gate_decision, action.result, action.status = decision, outcome, status
+    for event in events[1:]:
+        await log(db_session, actor_type="system", actor_id="gate", action=event, outcome="denied",
+                  target_type="action", target_id=action_id, reason=old_reason)
+    if rule == "user:reject":
+        decision["user_reason"] = "Manueller Grund"
+        await log(db_session, actor_type="user", actor_id="owner", action="action.denied", outcome="denied",
+                  target_type="action", target_id=action_id, reason=decision["user_reason"])
+    await db_session.commit()
+
+    await _upgrade_git_proposals(db_session)
+    db_session.expire_all()
+
+    await db_session.refresh(action)
+    approver = await _user_headers(client, db_session, "approver", ["hosts.read", "actions.approve:high"])
+    listed = await client.get("/api/v1/actions", headers=approver)
+    assert listed.status_code == 200, listed.text
+    record = next(row for row in listed.json() if row["id"] == action_id)
+    hint = "Der ursprüngliche Freigabetext wurde aus Sicherheitsgründen entfernt."
+    assert record["reason"] == hint
+    assert record["payload_hidden"] is False
+    assert record["payload"]["risky"] == []
+    assert record["payload"]["commit"] == commit
+    detail = await client.get(f"/api/v1/actions/{action_id}", headers=approver)
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["payload"] == record["payload"]
+    assert (action.status, action.gate_decision, action.result) == (status, decision, outcome)
+    rows = (await db_session.scalars(audit_rows.execution_options(populate_existing=True))).all()
+    expected = dict.fromkeys(events, hint)
+    if rule == "user:reject":
+        expected["action.denied"] = decision["user_reason"]
+    assert {row.action: row.reason for row in rows} == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blank", [" ", "\t"])
+async def test_long_whitespace_runs_fit_in_the_saved_approval(client, docker_on, tmp_path, blank):
+    paths = [f"/etc/app{i}{blank * 100}settings.env" for i in range(7)]
+    compose = COMPOSE + ("    env_file: " + json.dumps(paths) + "\n").encode()
+    url, commit = await _source(client, docker_on, tmp_path, {"compose.yaml": compose})
+    preview = await client.post(f"{url}/fetch", headers=docker_on.owner)
+    assert preview.status_code == 200, preview.text
+    [warning] = preview.json()["warnings"]
+    proposed = await client.post(f"{url}/apply", headers=docker_on.owner, json={"commit": commit})
+    assert proposed.status_code == 202, proposed.text
+    action = await client.get(f"/api/v1/actions/{proposed.json()['action_id']}", headers=docker_on.owner)
+    reason = action.json()["reason"]
+    assert warning in reason and len(reason) <= _ga().REASON_LIMIT
+    escape = r"\u0020" if blank == " " else r"\t"
+    for i in range(7):
+        assert f"/etc/app{i}\\{{100×{escape}}}settings.env" in warning
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("paths", "shown"), [
+    (["/etc/archive://one.env", "/etc/archive://two.env"], "/etc/archive://one.env, /etc/archive://two.env"),
+    (["../archive://one.env", "../archive://two.env"], "../archive://one.env, ../archive://two.env"),
+    (["/etc/archive://files.example.org/value?example=query"], "Lokaler Pfad"),
+    (["/etc/a, /etc/b.env"], '"/etc/a, /etc/b.env"'),
+    (["/etc/a", "/etc/b.env"], "/etc/a, /etc/b.env"),
+    (['/etc/a", b.env'], r'"/etc/a\", b.env"'),
+])
+async def test_env_file_warnings_show_unambiguous_paths(client, docker_on, tmp_path, paths, shown):
+    compose = COMPOSE + ("    env_file: " + json.dumps(paths) + "\n").encode()
+    url, commit = await _source(client, docker_on, tmp_path, {"compose.yaml": compose})
+    preview = await client.post(f"{url}/fetch", headers=docker_on.owner)
+    assert preview.status_code == 200, preview.text
+    [warning] = preview.json()["warnings"]
+    assert f"(env_file: {shown})." in warning
+    proposed = await client.post(f"{url}/apply", headers=docker_on.owner, json={"commit": commit})
+    assert proposed.status_code == 202, proposed.text
+    action = await client.get(f"/api/v1/actions/{proposed.json()['action_id']}", headers=docker_on.owner)
+    assert warning in action.json()["reason"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("padding", [1, 20, 60, 160])
+async def test_env_file_warnings_survive_the_parser_in_the_saved_approval(client, docker_on, tmp_path, db_session, padding):
+    from nodvard_deck.models import Action
+
+    external = "/opt/anderer-dienst/secret.env"
+    absolute = f"{FOLDER}/padding.env"
+    paths = [absolute] * padding + [external] * 2
+    compose = COMPOSE + ("    env_file:\n" + "".join(f"      - {path}\n" for path in paths)).encode()
+    docker_on.exec.files[external] = b"PRIVATE_VALUE=test\n"
+    url, commit = await _source(client, docker_on, tmp_path, {"compose.yaml": compose, "padding.env": b""})
+    files = dict(docker_on.exec.files)
+    proposed = await client.post(f"{url}/apply", headers=docker_on.owner, json={"commit": commit})
+    assert proposed.status_code == 202, proposed.text
+    saved = await db_session.get(Action, proposed.json()["action_id"])
+    await db_session.refresh(saved)
+    assert f"(env_file: {absolute}, {external})." in saved.reason
+    assert saved.reason.count(external) == saved.reason.count(absolute) == 1
+    assert saved.status == "proposed" and len(saved.reason) <= _ga().REASON_LIMIT
+    action = await client.get(f"/api/v1/actions/{saved.id}", headers=docker_on.owner)
+    assert action.json()["reason"] == saved.reason
+    assert docker_on.exec.files == files
+
+
+@pytest.mark.asyncio
+async def test_env_file_warnings_distinguish_whitespace_in_the_saved_approval(client, docker_on, tmp_path):
+    kept = ["shop one.env", "shop  one.env"]
+    paths = [f"{FOLDER}/{name}" for name in kept] + ["/etc/shop\tone.env", "/etc/shop one.env "]
+    compose = COMPOSE + ("    env_file:\n" + "".join(f"      - {json.dumps(path)}\n" for path in [*paths, paths[1]])).encode()
+    expected = (
+        rf"(env_file: {FOLDER}/shop one.env, {FOLDER}/shop\u0020\u0020one.env, "
+        r"/etc/shop\tone.env, /etc/shop one.env\u0020)."
+    )
+    docker_on.exec.files.update({f"{FOLDER}/{name}": b"COLOR=blue\n" for name in kept})
+    url, commit = await _source(client, docker_on, tmp_path, {"compose.yaml": compose, **dict.fromkeys(kept, b"COLOR=red\n")})
+
+    preview = await client.post(f"{url}/fetch", headers=docker_on.owner)
+    assert preview.status_code == 200, preview.text
+    [warning] = preview.json()["warnings"]
+    assert expected in warning
+    proposed = await client.post(f"{url}/apply", headers=docker_on.owner, json={"commit": commit})
+    assert proposed.status_code == 202, proposed.text
+    action = await client.get(f"/api/v1/actions/{proposed.json()['action_id']}", headers=docker_on.owner)
+    assert action.status_code == 200, action.text
+    reason = action.json()["reason"]
+    assert warning in reason
+    assert r"die aus dem Repository werden nicht übernommen: shop\u0020\u0020one.env, shop one.env." in reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [41, 61])
+async def test_all_compose_warnings_reach_the_saved_approval(client, docker_on, tmp_path, db_session, count):
+    from nodvard_deck.models import Action
+    from sqlalchemy import select
+
+    compose = COMPOSE + ("secrets:\n" + "".join(f"  key{i:02d}: {{file: /data/s}}\n" for i in range(count - 1))
+                         + "  zz: {file: /opt/anderer-dienst/secret.env}\n").encode()
+    url, commit = await _source(client, docker_on, tmp_path, {"compose.yaml": compose})
+    before = list((await db_session.scalars(select(Action.id))).all())
+    files = dict(docker_on.exec.files)
+    proposed = await client.post(f"{url}/apply", headers=docker_on.owner, json={"commit": commit})
+    if count == 61:
+        assert proposed.status_code == 409, proposed.text
+        assert "Sicherheitshinweise" in proposed.json()["detail"]
+        assert list((await db_session.scalars(select(Action.id))).all()) == before
+        assert not list((docker_on.data_dir / "git-apply" / "drafts").glob("*/meta.json"))
+    else:
+        assert proposed.status_code == 202, proposed.text
+        saved = await db_session.get(Action, proposed.json()["action_id"])
+        await db_session.refresh(saved)
+        for i in range(count - 1):
+            assert f"Das Geheimnis „key{i:02d}“ kommt aus einer Datei außerhalb des Ordners (/data/s)." in saved.reason
+        assert "Das Geheimnis „zz“ kommt aus einer Datei außerhalb des Ordners (/opt/anderer-dienst/secret.env)." in saved.reason
+        assert saved.status == "proposed" and len(saved.reason) <= _ga().REASON_LIMIT
+    assert docker_on.exec.files == files
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variable", [False, True])
+async def test_proposal_stops_building_static_warnings_at_the_limit(client, docker_on, tmp_path, monkeypatch, db_session, variable):
+    from nodvard_deck.models import Action
+    from sqlalchemy import select
+
+    ga = _ga()
+    paths = [f"~/{name}/$CONFIG" if variable else f"/etc/{name}" for name in ("one", "two", "three")]
+    compose = COMPOSE + b"    volumes:\n" + "".join(f"      - {path}:/app{i}\n" for i, path in enumerate(paths)).encode()
+    url, commit = await _source(client, docker_on, tmp_path, {"compose.yaml": compose})
+    before = list((await db_session.scalars(select(Action.id))).all())
+    show_path = ga.shown_local_path
+    shown = []
+
+    def record_path(path):
+        if path in paths:
+            shown.append(path)
+        return show_path(path)
+
+    monkeypatch.setattr(ga, "shown_local_path", record_path)
+    monkeypatch.setattr(ga, "REASON_LIMIT", 240 if variable else 70)
+    proposed = await client.post(f"{url}/apply", headers=docker_on.owner, json={"commit": commit})
+    assert proposed.status_code == 409, proposed.text
+    assert "Sicherheitshinweise" in proposed.json()["detail"]
+    assert shown == paths[:2]
+    assert list((await db_session.scalars(select(Action.id))).all()) == before
+    assert not list((docker_on.data_dir / "git-apply" / "drafts").glob("*/meta.json"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["risk", "note"])
+async def test_unreadable_approval_never_creates_an_action(client, docker_on, tmp_path, monkeypatch, db_session, kind):
+    from dataclasses import replace
+
+    from nodvard_deck.models import Action
+    from sqlalchemy import select
+
+    ga = _ga()
+    url, commit = await _source(client, docker_on, tmp_path, {"compose.yaml": NEW})
+    apply = _instance(docker_on)._git_apply
+    before = list((await db_session.scalars(select(Action.id))).all())
+    files = dict(docker_on.exec.files)
+    calls_before = len(docker_on.exec.argv_calls)
+    warning = "Warnung: " + "w" * ga.REASON_LIMIT + " Zugriff auf den ganzen Server."
+    if kind == "risk":
+        monkeypatch.setattr(apply, "preview", lambda *args: ([warning], []))
+    else:
+        fetch = apply.git.fetch
+
+        async def with_warning(*args):
+            return replace(await fetch(*args), warnings=[warning])
+
+        monkeypatch.setattr(apply.git, "fetch", with_warning)
+    proposed = await client.post(f"{url}/apply", headers=docker_on.owner, json={"commit": commit})
+    assert proposed.status_code == 409, proposed.text
+    assert "Sicherheitshinweise" in proposed.json()["detail"] and "nicht" in proposed.json()["detail"]
+    assert list((await db_session.scalars(select(Action.id))).all()) == before
+    assert not list((docker_on.data_dir / "git-apply" / "drafts").glob("*/meta.json"))
+    assert docker_on.exec.files == files
+    assert not [argv for argv in docker_on.exec.argv_calls[calls_before:] if "compose" in argv]
 
 
 def test_reading_as_the_owner_names_the_real_reason():
@@ -1527,7 +2062,6 @@ def test_payload_and_draft_must_match():
     assert not ga._draft_fits(meta, "h", "shop", {**good, "files": {"/a": "2"}})
     assert not ga._draft_fits(meta, "anderer", "shop", good)
     assert not ga._draft_fits(meta, "h", "shop", {**good, "commit": "d"})
-    assert json.dumps(good)
 
 
 # --- Mit den Rechten des Besitzers --------------------------------------------------------------------------------------

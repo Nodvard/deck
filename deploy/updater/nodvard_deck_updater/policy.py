@@ -78,7 +78,7 @@ REQUEST_MAX_BYTES = 4096
 REQUEST_MAX_AGE_S = 600
 REQUEST_MAX_FUTURE_S = 60
 ACTION_INTERVAL_S = 600
-"""Höchstens eine angenommene Aktion je 10 Minuten (abgelehnte zählen nicht)."""
+"""Höchstens eine Aktion je 10 Minuten, auch bei Ablehnung nach Beginn des Image-Abrufs."""
 BLOCK_AFTER_ROLLBACK_S = 24 * 3600
 """Nach einem Rückweg von Version X: so lange kein Update auf X."""
 SEEN_TTL_S = 3600

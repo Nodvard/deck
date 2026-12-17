@@ -4,9 +4,11 @@
 
 **Docker-Verwaltung für deine Server: auf Deutsch, über SSH, ohne Agent.**
 
+Installer für Proxmox findest du bei [Nodvard Scripts](https://nodvard.com/scripts/).
+
 Self-hosted, Quelltext einsehbar (PolyForm Noncommercial), kostenlos für private Nutzung
 
-[English](README.en.md) · [Loslegen](#loslegen) · [Dokumentation](../../docs/dock/README.md) · [Umsteigen von Portainer](#umsteigen-von-portainer) · [Discord](https://discord.gg/gTTs7qMabt)
+[English](README.en.md) · [Loslegen](#loslegen) · [Dokumentation](../../docs/dock/README.md) · [Nodvard Scripts](https://nodvard.com/scripts/) · [Vorhandene Stacks übernehmen](#vorhandene-stacks-übernehmen) · [Discord](https://discord.gg/gTTs7qMabt)
 
 [![Lizenz: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/Lizenz-PolyForm%20Noncommercial%201.0.0-blue)](../../LICENSE)
 ![Status: Beta](https://img.shields.io/badge/Status-Beta-orange)
@@ -20,12 +22,12 @@ Self-hosted, Quelltext einsehbar (PolyForm Noncommercial), kostenlos für privat
 
 ---
 
-## Was Dock ist: der Unterschied zu Deck in fünf Sätzen
+## Was Dock macht
 
-Nodvard Dock ist die Docker-Ausgabe von [Nodvard Deck](../../README.md), gebaut mit `EDITION=dock` und `NODVARD_DECK_EXTENSIONS=docker`.
-Dock bietet nur Docker-Verwaltung für Container, Images, Volumes, Netze und Compose-Stacks.
+Nodvard Dock verwaltet Docker-Container, Images, Volumes, Netze und Compose-Stacks.
 Es verbindet Docker-Hosts über SSH, ohne Agent auf den Hosts und ohne Docker-Socket im Dock-Container.
 Der gemeinsame Kern stellt Konten, Tresor, Freigaben, Protokoll und die Sicherung der Dock-Einstellungen bereit.
+Dock ist die Docker-Ausgabe von [Nodvard Deck](../../README.md), gebaut mit `EDITION=dock` und `NODVARD_DECK_EXTENSIONS=docker`.
 Server-Module wie Proxmox, Server-Zustand und Nodvard Shield gehören zu Deck und sind in Dock nicht enthalten.
 
 Die [Editionsübersicht mit Codebelegen](../../docs/dock/README.md#edition-und-umfang) erklärt auch die feste Modulauswahl und den Update-Weg.
@@ -84,15 +86,30 @@ Die [Editionsübersicht mit Codebelegen](../../docs/dock/README.md#edition-und-u
 **Voraussetzung:** ein Rechner mit Docker und Docker Compose, etwa ein Raspberry Pi 4/5 mit 64-Bit-System oder ein
 x86-64-Rechner, ein per SSH erreichbarer Linux-Docker-Host und ein vorbereitetes HTTPS-Git-Repository mit Compose-Datei.
 Die fünf Minuten setzen voraus, dass Docker, SSH und das Repository schon bereitstehen; der Image-Download kann länger dauern.
-Die Befehle gelten für eine Linux-Shell; in PowerShell `curl.exe` verwenden und die Befehle einzeln ausführen.
+Führe die Befehle in einer Linux-Shell aus.
 
 ### 1. Starten
 
 ```bash
-mkdir ~/nodvard-dock && cd ~/nodvard-dock
-curl -fsSL -o compose.yml https://raw.githubusercontent.com/nodvard/deck/main/deploy/nodvard-dock/compose.yml
-docker compose up -d
+mkdir -p ~/nodvard-dock && cd ~/nodvard-dock &&
+  if [ -e compose.yml ] || [ -L compose.yml ]; then
+    printf '%s\n' 'compose.yml ist schon vorhanden. Folge dem Abschnitt „Dock aktualisieren“.' >&2
+    false
+  else
+    (
+      tmp=$(mktemp .compose.yml.XXXXXX) || exit 1
+      trap 'rm -f -- "$tmp"' EXIT
+      curl -fsSL -o "$tmp" https://github.com/nodvard/deck/releases/latest/download/compose.nodvard-dock.yml &&
+        ln -T -- "$tmp" compose.yml &&
+        docker compose up -d
+    )
+  fi
 ```
+
+Der Schnellstart lädt die Compose-Datei mit dem festgelegten Image-Digest aus dem veröffentlichten Release.
+Schlägt der Download fehl, stoppt der Schnellstart. Du kannst denselben Befehl erneut ausführen.
+Liegt schon eine `compose.yml` im Ordner, stoppt der Schnellstart. Für diese Installation siehe
+[Dock aktualisieren](#dock-aktualisieren).
 
 - **Öffnen:** `http://<dein-server>:8080`
 - **Einrichtungscode:** `docker compose logs nodvard-dock` im selben Ordner, die Zeile beginnt mit
@@ -147,7 +164,9 @@ Nodvard Deck kann es nicht übernehmen, weil darin Daten von Modulen liegen, die
 > **Bekannt in dieser Beta:** Steht in Titel oder Anmeldung noch „Nodvard Deck“, ist der Name aus einer älteren Beta
 > gespeichert: unter Einstellungen → Darstellung ändern.
 
-## Umsteigen von Portainer
+**Auf Proxmox:** Dock läuft auch auf einem Docker-Host in Proxmox. Dazu passt die Anleitung [Docker auf Proxmox](https://nodvard.com/docker-auf-proxmox.html).
+
+## Vorhandene Stacks übernehmen
 
 1. **Nebeneinander starten:** Nodvard Dock einrichten, Portainer läuft weiter. Nodvard Dock ändert nichts, solange du
    nichts auslöst, und zeigt nach dem Einrichten alle Container, auch die aus Portainer.
@@ -155,7 +174,7 @@ Nodvard Deck kann es nicht übernehmen, weil darin Daten von Modulen liegen, die
    **Übernehmen**. Stacks, die Portainer selbst angelegt hat, tragen das Abzeichen „Portainer“. **Von Portainer
    übernehmen** holt Datei und Variablen aus Portainers Datenspeicher, legt sie in einen eigenen Ordner (Vorgabe
    `/opt/stacks/<Name>`) und rollt den Stack unter demselben Namen neu aus. Die Volumes bleiben dieselben.
-3. **Portainer abschalten,** wenn alle Stacks umgezogen sind. Deine anderen Container laufen dabei weiter.
+3. **Ergebnis prüfen:** Kontrolliere nach dem Übernehmen die Container und Logs des Stacks in Dock.
 
 **Wichtig:** Einen umgezogenen Stack in Portainer weder löschen noch neu ausrollen. Er hat denselben Namen, und
 Portainer würde die neuen Container entfernen oder mit seiner alten Datei ersetzen. Lass den Eintrag einfach stehen.
@@ -209,7 +228,7 @@ Dateisystem. Währenddessen darf kein anderer Container den Datenordner verwende
 - **Kein Docker-Socket im Container:** Wer den Socket hat, ist root auf dem Rechner, und das wäre jeder, der in die
   Oberfläche kommt. Darum arbeitet Nodvard Dock über SSH mit einem eigenen Benutzer.
 - **Die Gruppe `docker` ist so viel wie root:** Wer Docker steuern darf, kann jeden Ordner des Rechners in einen
-  Container einhängen. Das gilt für jedes Werkzeug dieser Art, auch für Portainer.
+  Container einhängen.
 - **Modus „Nur bedienen“ ohne die Gruppe:** Für Server mit der Markierung `docker-bedienen` erlaubt ein eigenes
   Hilfsskript per sudo nur Ansehen, Logs, Starten, Stoppen und Neustarten. Stacks, Updates und die Konsole gibt es
   dort nicht. Eine früher eingetragene Gruppe `docker` bleibt aber bestehen, eine früher angelegte volle sudo-Regel
@@ -222,16 +241,17 @@ Dateisystem. Währenddessen darf kein anderer Container den Datenordner verwende
   stellen. Hinter einem Reverse Proxy mit HTTPS: [docs/12-REVERSE-PROXY.md](../../docs/12-REVERSE-PROXY.md).
 - **Rollen:** Administrator, Bediener und Betrachter legen fest, wer was darf.
 - **Stacks aus Git schreiben mit den Rechten des Ordners:** Nodvard Dock schreibt die Dateien mit den Rechten des
-  Besitzers des Stack-Ordners. Legt ein Container im Ordner einen Verweis an, kann darüber also nur etwas
-  überschrieben werden, wo der Besitzer ohnehin schreiben darf. Gehört der Ordner root, ist das der ganze Rechner, und
-  dann schützt nur die Prüfung direkt vor jeder Datei. Darum Stacks in Ordnern eines normalen Benutzers anlegen, nicht
-  unter root.
+  Besitzers des Stack-Ordners. Verwende dafür Ordner eines normalen Benutzers. Gehört der Ordner root, erfolgen
+  Schreibzugriffe mit root-Rechten.
 
-Sicherheitslücken bitte **nicht** öffentlich melden, sondern wie in der [SECURITY.md](../../SECURITY.md) beschrieben.
+Sicherheitslücken bitte **nicht** öffentlich melden, sondern wie in der [SECURITY.md](SECURITY.md) beschrieben.
 
 ## Dock aktualisieren
 
-Vor einem Update eine Dock-Sicherung herunterladen und die Versionshinweise lesen. Im Ordner der `compose.yml`:
+Vor einem Update eine Dock-Sicherung herunterladen und die Versionshinweise lesen.
+Die `image:`-Zeile aus der Compose-Datei am gewünschten Release in die eigene `compose.yml` übernehmen.
+Für Releases ohne die Datei die ganze Zeile auf `image: ghcr.io/nodvard/dock:<Version>` setzen.
+Danach im Ordner der `compose.yml`:
 
 ```bash
 docker compose pull

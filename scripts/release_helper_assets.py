@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Dateien fürs GitHub-Release: die Compose-Datei mit Helfer, fest auf den geprüften Digest, und der Text dazu.
-
-Läuft im Job `helper-release` von `.github/workflows/release.yml`; im Repository bleibt `:1`.
-"""
+"""Compose-Dateien fürs GitHub-Release mit geprüften Digests und dem Text dazu erzeugen."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from pathlib import Path
@@ -16,12 +14,14 @@ COMPOSE = REPO_ROOT / "deploy" / "compose.standalone-mit-helfer.yml"
 NOTES_DIR = REPO_ROOT / "docs" / "release-notes"
 
 COMPOSE_NAME = "compose.standalone-mit-helfer.yml"
+DOCK_COMPOSE_NAME = "compose.nodvard-dock.yml"
 SECTION_NAME = "helper-digest.md"
 NOTES_NAME = "release-notes.md"
 TITLE_NAME = "release-title.txt"
 
 MARKER = "<!-- nodvard-helper-digest -->"
 MARKER_END = "<!-- /nodvard-helper-digest -->"
+DOCK_ROW_RE = re.compile(r"^\| dock \| `([^`\r\n]+)` \|", re.MULTILINE)
 
 _NUM = r"(0|[1-9][0-9]{0,8})"
 VERSION_RE = re.compile(rf"{_NUM}\.{_NUM}\.{_NUM}", re.ASCII)
@@ -34,13 +34,13 @@ class AssetError(Exception):
     """Abgelehnt; die Meldung sagt warum (Exit-Code 1)."""
 
 
-def pin_compose(text: str, image: str, digest: str) -> str:
-    """`text` mit `image: <image>@<digest>` statt der einzigen Zeile `image: <image>:1`."""
-    tagged = f"image: {image}:1"
+def pin_compose(text: str, image: str, digest: str, *, tag_pattern: str = "1", filename: str = COMPOSE_NAME) -> str:
+    """Ersetzt die einzige passende Image-Zeile durch die Referenz per Digest."""
+    tagged = re.compile(rf"image: {re.escape(image)}:{tag_pattern}")
     lines = text.splitlines(keepends=True)
-    hits = [i for i, line in enumerate(lines) if line.strip() == tagged]
+    hits = [i for i, line in enumerate(lines) if tagged.fullmatch(line.strip())]
     if len(hits) != 1:
-        raise AssetError(f"In {COMPOSE_NAME} steht „{tagged}“ {len(hits)}-mal, erwartet genau einmal.")
+        raise AssetError(f"In {filename} muss {image} genau einmal mit passendem Tag stehen ({len(hits)} gefunden).")
     line = lines[hits[0]]
     indent = line[: len(line) - len(line.lstrip())]
     ending = line[len(line.rstrip("\r\n")):]
@@ -106,6 +106,23 @@ def merge(existing: str, part: str) -> str:
     return existing[:start] + part.rstrip("\n") + existing[end + len(MARKER_END):]
 
 
+def dock_attached(release: dict) -> bool:
+    return any(asset["name"] == DOCK_COMPOSE_NAME for asset in release["assets"])
+
+
+def merge_release(release: dict, part: str) -> str:
+    existing = release["body"]
+    body = merge(existing, part)
+    old_section = existing.partition(MARKER)[2].partition(MARKER_END)[0]
+    old_dock = DOCK_ROW_RE.findall(old_section)
+    if (old_dock or dock_attached(release)) and (len(old_dock) != 1 or old_dock != DOCK_ROW_RE.findall(part)):
+        raise AssetError(
+            "Der Dock-Digest im Release fehlt oder weicht vom neuen Build ab. "
+            "Für den neuen Build ein neues Release anlegen."
+        )
+    return body
+
+
 def _check(version: str, image: str, digest: str) -> None:
     if VERSION_RE.fullmatch(version) is None:
         raise AssetError(f"Keine fertige Version: {version!r}.")
@@ -116,17 +133,26 @@ def _check(version: str, image: str, digest: str) -> None:
 
 
 def write_files(version: str, image: str, digest: str, out: Path, *,
-                images: tuple[tuple[str, str, str], ...] = (), repository: str = "nodvard/deck") -> None:
+                images: tuple[tuple[str, str, str], ...] = (), repository: str = "nodvard/deck",
+                dock_compose: Path | None = None) -> None:
     _check(version, image, digest)
     for _, source, sha in images:
         _check(version, source, sha)
     if REPOSITORY_RE.fullmatch(repository) is None:
         raise AssetError(f"Kein GitHub-Repository: {repository!r}.")
-    pinned = pin_compose(COMPOSE.read_text(encoding="utf-8"), image, digest)
+    compose_files = {COMPOSE_NAME: pin_compose(COMPOSE.read_text(encoding="utf-8"), image, digest)}
+    if dock_compose is not None:
+        dock = next(((source, sha) for name, source, sha in images if name == "dock"), None)
+        if dock is None:
+            raise AssetError("Für die Dock-Compose-Datei fehlen Image und Digest.")
+        compose_files[DOCK_COMPOSE_NAME] = pin_compose(
+            dock_compose.read_text(encoding="utf-8"), *dock, tag_pattern=VERSION_RE.pattern, filename=str(dock_compose),
+        )
     part = section(version, image, digest, images=images, repository=repository)
     title, body = notes(version, part)
     out.mkdir(parents=True, exist_ok=True)
-    (out / COMPOSE_NAME).write_text(pinned, encoding="utf-8")
+    for filename, compose in compose_files.items():
+        (out / filename).write_text(compose, encoding="utf-8")
     (out / SECTION_NAME).write_text(part, encoding="utf-8")
     (out / NOTES_NAME).write_text(body, encoding="utf-8")
     (out / TITLE_NAME).write_text(title + "\n", encoding="utf-8")
@@ -137,6 +163,8 @@ files schreibt compose.standalone-mit-helfer.yml (die Datei aus deploy/, nur das
 helper-digest.md (Abschnitt mit dem Digest), release-notes.md (docs/release-notes/<version>.md ohne die Überschrift, dazu
 der Abschnitt) und release-title.txt, die beiden letzten nur für einen neuen Entwurf. merge setzt den Abschnitt in den Text
 eines vorhandenen Entwurfs oder Releases: genau an die Stelle des älteren Abschnitts, sonst ans Ende; der übrige Text bleibt.
+Mit --dock-compose schreibt files zusätzlich compose.nodvard-dock.yml mit dem Digest aus --dock-digest.
+Mit merge --release-json wird ein bereits festgelegter Dock-Digest geprüft, auch in Entwürfen.
 """
 
 
@@ -153,11 +181,15 @@ def main(argv: list[str] | None = None) -> int:
     files.add_argument("--deck-digest")
     files.add_argument("--dock-image")
     files.add_argument("--dock-digest")
+    files.add_argument("--dock-compose", type=Path)
     files.add_argument("--repository", default="nodvard/deck")
     combine = commands.add_parser("merge")
-    combine.add_argument("--existing", required=True, type=Path)
+    current = combine.add_mutually_exclusive_group(required=True)
+    current.add_argument("--existing", type=Path)
+    current.add_argument("--release-json", type=Path)
     combine.add_argument("--section", required=True, type=Path)
     combine.add_argument("--out", required=True, type=Path)
+    combine.add_argument("--dock-asset-status", action="store_true", help="Mit --release-json: present oder missing ausgeben.")
     args = parser.parse_args(argv)
     try:
         if args.command == "files":
@@ -168,15 +200,25 @@ def main(argv: list[str] | None = None) -> int:
                     if not image or not digest:
                         raise AssetError(f"Für {name} fehlen Image oder Digest.")
                     images.append((name, image, digest))
-            write_files(args.version, args.image, args.digest, args.out, images=tuple(images), repository=args.repository)
+            write_files(args.version, args.image, args.digest, args.out, images=tuple(images), repository=args.repository,
+                        dock_compose=args.dock_compose)
         else:
+            if args.dock_asset_status and args.release_json is None:
+                parser.error("--dock-asset-status braucht --release-json.")
             part = args.section.read_text(encoding="utf-8")
             if not (part.startswith(MARKER) and part.rstrip("\n").endswith(MARKER_END)):
                 raise AssetError(f"{args.section} ist kein Abschnitt aus „files“.")
-            # Als Bytes, damit Zeilenenden aus dem Editor von GitHub (\r\n) bleiben; das letzte \n hängt `gh --jq` an.
-            existing = args.existing.read_bytes().decode("utf-8").removesuffix("\n")
-            args.out.write_bytes(merge(existing, part).encode("utf-8"))
-    except (AssetError, OSError) as exc:
+            if args.release_json is not None:
+                release = json.loads(args.release_json.read_bytes())
+                body = merge_release(release, part)
+            else:
+                # Die Zeilenenden des Editors bleiben erhalten; das letzte \n stammt von `gh --jq`.
+                existing = args.existing.read_bytes().decode("utf-8").removesuffix("\n")
+                body = merge(existing, part)
+            args.out.write_bytes(body.encode("utf-8"))
+            if args.dock_asset_status:
+                print("present" if dock_attached(release) else "missing")
+    except (AssetError, OSError, json.JSONDecodeError) as exc:
         print(f"Abgelehnt: {exc}", file=sys.stderr)
         return 1
     return 0

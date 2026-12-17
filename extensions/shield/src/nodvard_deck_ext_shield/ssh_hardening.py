@@ -17,7 +17,7 @@ from .ids import LOGGER
 log = logging.getLogger(f"{LOGGER}.ssh_hardening")
 
 ACTION = "shield.ssh_hardening"
-VERSION = 26
+VERSION = 44
 NO_KEY = "Der Deck-Zugang nutzt nur ein Passwort. Bitte zuerst einen SSH-Schlüssel hinterlegen."
 ROOT_WARNING = "Deck meldet sich als root an. Root bleibt mit Schlüssel erlaubt (PermitRootLogin prohibit-password)."
 ROOT_KEYS_NOTE = ("Für root sind Schlüssel eingetragen. Damit niemand ausgesperrt wird, bleibt root mit Schlüssel erlaubt "
@@ -31,6 +31,11 @@ TWO_FACTOR = ("Dieser Server verlangt beim SSH-Login einen zweiten Faktor (PAM o
 UNCONFIRMED = "Das SSH-Hilfsskript konnte den Schritt nicht bestätigen."
 IN_LOG = "Einzelheiten stehen im Container-Protokoll von Nodvard Deck."
 STATE_FAILED = f"Der SSH-Zustand ließ sich nicht prüfen. {IN_LOG}"
+RESTORED_NOT_RELOADED = ("Die ursprüngliche SSH-Konfiguration wurde auf dem Server wiederhergestellt. Die Prüfung ist "
+                        "fehlgeschlagen und SSH wurde nicht neu geladen. Die Härtung kann weiterhin aktiv sein. "
+                        "Bitte „SSH-Zustand prüfen“ ausführen.")
+HARDENING_RESTORED = ("Shield hat die Härtungsdatei wiederhergestellt, weil die SSH-Konfiguration ohne sie die Prüfung "
+                     "nicht bestanden hat. Die Härtung kann weiterhin aktiv sein. Bitte „SSH-Zustand prüfen“ ausführen.")
 LABELS = {"on": "SSH härten", "off": "Härtung zurücknehmen", "add-key": "Deck-Schlüssel eintragen"}
 SPEC = ActionSpec(action_type=ACTION, label="SSH-Härtung", default_risk=Risk.HIGH,
                   permissions=["hosts.execute"], host_bound=False, command_field="command",
@@ -73,16 +78,32 @@ class HelperProblem(ValueError):
         self.shown = shown
 
 
+class RestoreProblem(HelperProblem):
+    pass
+
+
+def log_helper_problem(host_ref: str | None, exc: HelperProblem) -> None:
+    log.warning("ssh_hardening_helper_failed host=%r error=%r", host_ref, str(exc))
+
+
 async def checked(deck_ssh, cmd: str, marker: str | None = None, *, use: av.HelperUse | None = None,
                   read: tuple[str, ...] | None = None) -> str:
     result = await deck_ssh.run(cmd) if use is None else await use.call(deck_ssh.run, cmd, read)
-    out = result.stdout or ""
+    out = av.strip_terminal_control_sequences(result.stdout or "")
     if av.NO_ROOT in out:
         message = av.no_root_message(out)
         raise HelperProblem(message, shown=message)
-    if result.exit_code != 0 or (marker and marker not in out.splitlines()):
-        raise HelperProblem(f"{UNCONFIRMED} " + (result.stderr or out).strip()[-1000:],
-                            shown=f"{UNCONFIRMED} {IN_LOG}")
+    lines = out.splitlines()
+    if result.exit_code != 0 or (marker and marker not in lines):
+        message = UNCONFIRMED
+        if "@@reload=skipped" in lines:
+            if "@@restored=hardening" in lines:
+                message = HARDENING_RESTORED
+            elif "@@restored=yes" in lines:
+                message = RESTORED_NOT_RELOADED
+        diagnostics = av.strip_terminal_control_sequences(result.stderr or out).strip()[-1000:]
+        problem = RestoreProblem if message != UNCONFIRMED else HelperProblem
+        raise problem(f"{message} {diagnostics}", shown=f"{message} {IN_LOG}")
     return out
 
 
@@ -92,14 +113,16 @@ async def inspect(deck_ssh, use: av.HelperUse | None = None) -> dict:
     use = use or av.HelperUse(root=deck_ssh.username == "root")
     args = ("ssh-hardening", "status", deck_ssh.username, *(key.split() if key else []))
     out = await checked(deck_ssh, command(*args[1:]), use=use, read=args)
+    lines = out.splitlines()
     warning = ROOT_WARNING if deck_ssh.username == "root" else None
     if warning and use.missing and not use.installed:
         warning += " " + av.HELPER_LATER_NOTE
-    return {"has_key": bool(key), "authorized": "@@authorized=yes" in out.splitlines(),
-            "hardened": "@@hardened=yes" in out.splitlines(), "managed": "@@managed=yes" in out.splitlines(),
+    unknown = "@@hardened=unknown" in lines or "@@reload=pending" in lines
+    return {"has_key": bool(key), "authorized": "@@authorized=yes" in lines,
+            "hardened": None if unknown else "@@hardened=yes" in lines, "managed": "@@managed=yes" in lines,
             "root": deck_ssh.username == "root", "warning": warning,
-            "helper_missing": use.missing and not use.installed, "root_keys": "@@root_keys=yes" in out.splitlines(),
-            "two_factor": "@@two_factor=yes" in out.splitlines(), "unconfirmed": "@@unconfirmed=yes" in out.splitlines(),
+            "helper_missing": use.missing and not use.installed, "root_keys": "@@root_keys=yes" in lines,
+            "two_factor": "@@two_factor=yes" in lines, "unconfirmed": "@@unconfirmed=yes" in lines,
             "login_has_key": bool(deck_ssh.public_key), "credential_id": deck_ssh.credential_id,
             "key_credential_id": deck_ssh.key_credential_id}
 
@@ -174,15 +197,25 @@ class SshHardening:
                         await deck_ssh.verify_key()
                         await checked(deck_ssh, command("confirm", deck_ssh.username, token), "@@hardened=yes")
                     except BaseException as exc:
+                        if isinstance(exc, HelperProblem):
+                            log_helper_problem(req.host_ref, exc)
                         try:
                             await asyncio.shield(checked(deck_ssh, command("rollback", deck_ssh.username, token), "@@rollback=yes"))
                             error = "Die SSH-Härtung ist fehlgeschlagen und wurde zurückgenommen."
-                        except Exception:
+                        except RestoreProblem as rollback:
+                            log_helper_problem(req.host_ref, rollback)
+                            error = rollback.shown
+                        except Exception as rollback:
+                            if isinstance(rollback, HelperProblem):
+                                log_helper_problem(req.host_ref, rollback)
                             error = "Die SSH-Härtung ist fehlgeschlagen. Der Rückweg konnte nicht bestätigt werden. Bitte „SSH-Zustand prüfen“ ausführen."
                         if isinstance(exc, asyncio.CancelledError):
                             raise
                         return ActionResult(success=False, error=error)
                 return ActionResult(success=True, detail={"note": f"{LABELS[mode]}: erledigt."})
+        except HelperProblem as exc:
+            log_helper_problem(req.host_ref, exc)
+            return ActionResult(success=False, error=exc.shown)
         except ValueError as exc:
             return ActionResult(success=False, error=str(exc))
 
@@ -262,6 +295,9 @@ class SshHardening:
                     action_type=ACTION, host_ref=host.id, payload=fields, risk=Risk.HIGH, proposed_by=actor, reason=reason,
                 ))
                 return {"action_id": decision.action_id, "status": decision.status.value, "risk": "high"}
+            except HelperProblem as exc:
+                log_helper_problem(host_id, exc)
+                raise HTTPException(400, exc.shown) from exc
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
 

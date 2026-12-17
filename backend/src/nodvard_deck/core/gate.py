@@ -222,6 +222,18 @@ def authorized_ssh(
         _ssh_access.reset(token)
 
 
+@contextmanager
+def without_execution() -> Iterator[None]:
+    """Ohne Aktionsfreigabe und SSH-Zugriff des Aufrufers."""
+    execution_token = _execution.set(None)
+    access_token = _ssh_access.set(None)
+    try:
+        yield
+    finally:
+        _ssh_access.reset(access_token)
+        _execution.reset(execution_token)
+
+
 def blocked(rule: str, detail: str) -> Exception:
     """Ablehnung des Kerns mit festem Text; `readable` lässt ihn in Aktion und Antwort stehen (`describe_error`)."""
     from nodvard_sdk.errors import ActionBlocked
@@ -609,6 +621,7 @@ async def _standing_note(session: AsyncSession, granted_by_user_id: str, granted
 async def propose(
     session: AsyncSession, *, ext_id: str, request: ActionRequest, command_field: str | None,
     wait_s: float | None = None, fingerprint_exclude_fields: Sequence[str] = (),
+    require_confirmation: bool = False,
 ) -> GateDecision:
     """Prüft Sperrliste, Anti-Flapping, Autonomie und Audit für einen Vorschlag; die Berechtigungen prüft der
     Aufrufer vorher."""
@@ -642,13 +655,13 @@ async def propose(
         max_risk = Risk(max_risk_raw)
     except ValueError:
         max_risk = Risk.LOW
-    auto_allow = mode == "full" and _RISK_ORDER[request.risk] <= _RISK_ORDER[max_risk]
+    auto_allow = not require_confirmation and mode == "full" and _RISK_ORDER[request.risk] <= _RISK_ORDER[max_risk]
     rule = "autonomy:full" if auto_allow else "autonomy:propose"
     gate_decision: dict[str, Any] = {}
     approved_by_user_id: str | None = None
     standing = request.standing_approval
     reason = request.reason
-    if standing is not None:
+    if standing is not None and not require_confirmation:
         # Eine gültige Dauerfreigabe ersetzt den Klick, unabhängig von der Automatik-Einstellung;
         # Sperrliste und Anti-Flapping (oben) gelten trotzdem.
         from nodvard_sdk import ActorType

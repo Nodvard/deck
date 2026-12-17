@@ -255,6 +255,60 @@ def test_status_page_uptime_last_beat_and_outages():
     ]
 
 
+@pytest.mark.parametrize("page_ids", [("1",), ("1", "2")])
+def test_merge_uptime_uses_only_the_monitor_id(page_ids):
+    service = importlib.import_module("nodvard_deck_ext_uptime_kuma.service")
+    page = statuspage.StatusPage(
+        monitors=[statuspage.PageMonitor(monitor_id, "Router") for monitor_id in page_ids],
+        uptime_by_id={"1": 94.12},
+    )
+    monitors = service.merge([
+        metrics.MonitorData(id="1", name="Router", url="198.51.100.1", status=1),
+        metrics.MonitorData(id="2", name="Router", url="198.51.100.2", status=1),
+    ], page)
+    assert [(m.url, m.uptime_24h) for m in monitors] == [("198.51.100.1", 94.12), ("198.51.100.2", None)]
+
+
+def test_merge_uptime_does_not_fall_back_to_name_when_id_is_missing_from_uptime_by_id(monkeypatch):
+    service = importlib.import_module("nodvard_deck_ext_uptime_kuma.service")
+    page = statuspage.StatusPage(
+        monitors=[statuspage.PageMonitor("1", "Wiki")],
+        uptime_by_id={"1": 99.93},
+    )
+    assert page.uptime_for("Wiki") == 99.93
+
+    monitors = service.merge(
+        [metrics.MonitorData(id="2", name="Wiki", url="https://wiki.example.com/", status=1)],
+        page,
+    )
+    assert [(m.name, m.uptime_24h) for m in monitors] == [("Wiki", None)]
+
+    page_without_uptime = statuspage.StatusPage(monitors=[statuspage.PageMonitor("2", "Wiki")], uptime_by_id={})
+    monkeypatch.setattr(page_without_uptime, "uptime_for", lambda name: pytest.fail(f"unerwarteter Fallback auf {name}"))
+    monitors = service.merge(
+        [metrics.MonitorData(id="2", name="Wiki", url="https://wiki.example.com/", status=1)],
+        page_without_uptime,
+    )
+    assert [(m.name, m.uptime_24h) for m in monitors] == [("Wiki", None)]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_merge_uptime_without_ids_requires_a_unique_name(reverse):
+    service = importlib.import_module("nodvard_deck_ext_uptime_kuma.service")
+    page = statuspage.StatusPage(
+        monitors=[
+            statuspage.PageMonitor("1", "Router"), statuspage.PageMonitor("2", "Router"),
+            statuspage.PageMonitor("3", "Wiki"), statuspage.PageMonitor("4", "NAS"),
+        ],
+        uptime_by_id={"1": 94.12, "3": 99.93},
+    )
+    if reverse:
+        page.monitors.reverse()
+    samples, _ = metrics.parse_prometheus(_metric_lines([("Router", 1), ("Wiki", 1), ("NAS", 1), ("Intern", 1)]))
+    monitors = service.merge(metrics.collect_monitors(samples), page)
+    assert {m.name: m.uptime_24h for m in monitors} == {"Router": None, "Wiki": 99.93, "NAS": None, "Intern": None}
+
+
 def test_status_page_caps_outages_and_shortens_messages():
     monitors = [statuspage.PageMonitor("1", "Dienst")]
     beats = []

@@ -142,6 +142,86 @@ def test_colour_codes_inside_a_secret_do_not_hide_it():
     assert _lines(reader, raw) == ["x *** y"]
 
 
+@pytest.mark.parametrize("prefix", [b"\xc2\x9b", b"\x9b"], ids=["utf8", "einbyte"])
+@pytest.mark.parametrize("sequence", [b"31m", b"0m", b"38:2::1:2:3m", b"?25l"])
+def test_short_csi_codes_inside_a_secret_do_not_hide_it(prefix, sequence):
+    m = _mods()
+    reader = m.logs.LineReader(m.logs.Redactor([TOKEN]))
+    start = f"x {TOKEN[:5]}".encode()
+    end = f"{TOKEN[5:]} y\n".encode()
+    assert _lines(reader, start + prefix[:1], prefix[1:] + sequence + end) == ["x *** y"]
+
+
+@pytest.mark.parametrize("prefix", [b"\xc2\x9b", b"\x9b"], ids=["utf8", "einbyte"])
+@pytest.mark.parametrize("ending", [b"\n", b""], ids=["zeile", "stromende"])
+def test_standalone_csi_leaves_no_secret_fragment(prefix, ending):
+    m = _mods()
+    reader = m.logs.LineReader(m.logs.Redactor([TOKEN]))
+    value = f"{TOKEN[:5]}\x1b[31m{TOKEN[5:]}\x1b[0m".encode()
+    assert _lines(reader, b"x " + prefix[:1], prefix[1:] + value + b" y" + ending) == ["x *** y"]
+
+
+@pytest.mark.parametrize("prefix", [b"\xc2\x9b", b"\x9b"], ids=["utf8", "einbyte"])
+def test_standalone_and_parameterless_csi_can_share_a_secret(prefix):
+    m = _mods()
+    reader = m.logs.LineReader(m.logs.Redactor([TOKEN]))
+    value = prefix + TOKEN[:5].encode() + prefix + b"K" + TOKEN[5:].encode()
+    assert _lines(reader, b"x " + value + b" y\n") == ["x *** y"]
+
+
+def test_excessive_csi_ambiguity_hides_the_line():
+    m = _mods()
+    reader = m.logs.LineReader(m.logs.Redactor([TOKEN]))
+    raw = b"x " + b"\x9bA" * 20 + b" " + TOKEN.encode() + b"\nnext\n"
+    assert _lines(reader, raw) == ["***", "next"]
+
+
+@pytest.mark.parametrize("prefix", [b"\xc2\x9b", b"\x9b"], ids=["utf8", "einbyte"])
+@pytest.mark.parametrize("line", [
+    b"Info\n", b"Warning", b"Debug\tweiter\n", b" Info\n", b"42 Versuche\n", b"I am ready\n",
+    b"Keine Verbindung\n", b"Hallo\n", b"Jetzt bereit\n", b"mehr Text\n",
+])
+def test_standalone_csi_preserves_normal_log_text(prefix, line):
+    m = _mods()
+    reader = m.logs.LineReader(m.logs.Redactor([TOKEN]))
+    assert _lines(reader, b"x \x1b[31m" + prefix[:1], prefix[1:] + line) == [
+        "x " + line.decode().removesuffix("\n"),
+    ]
+
+
+@pytest.mark.parametrize("prefix", [b"\x1b[", b"\xc2\x9b", b"\x9b"], ids=["esc", "utf8", "einbyte"])
+@pytest.mark.parametrize("final", [b"H", b"K"])
+def test_parameterless_csi_at_end_of_line_is_removed(prefix, final):
+    m = _mods()
+    reader = m.logs.LineReader(m.logs.Redactor([TOKEN]))
+    assert _lines(reader, b"fertig" + prefix + final + b"\n") == ["fertig"]
+
+
+@pytest.mark.parametrize("prefix", [b"\xc2\x9b", b"\x9b"], ids=["utf8", "einbyte"])
+@pytest.mark.parametrize("final", [b"H", b"J", b"K", b"m"])
+def test_parameterless_csi_is_removed_inside_log_text(prefix, final):
+    m = _mods()
+    reader = m.logs.LineReader(m.logs.Redactor([TOKEN]))
+    assert _lines(reader, b"fast" + prefix + final + b"fertig\n") == ["fastfertig"]
+
+
+def test_log_decoding_keeps_utf8_continuation_bytes_and_marks_invalid_text():
+    m = _mods()
+    reader = m.logs.LineReader(m.logs.Redactor([]))
+    assert _lines(reader, b"\xc5", b"\x9b\n\xff") == ["ś", "�"]
+
+
+@pytest.mark.parametrize("prefix", ["\x1b[", "\x9b"])
+def test_csi_byte_ranges_are_exact(prefix):
+    pattern = _mods().logs._CONTROL_RE
+    for code in range(128):
+        char = chr(code)
+        assert bool(pattern.fullmatch(prefix + char + "m")) == (0x20 <= code <= 0x3f)
+        assert bool(pattern.fullmatch(prefix + char)) == (0x40 <= code <= 0x7e)
+    assert pattern.fullmatch(prefix + "?1;2:3 /m")
+    assert not pattern.fullmatch(prefix + " /1m")
+
+
 def test_escape_or_invisible_characters_do_not_split_a_secret():
     m = _mods()
     reader = m.logs.LineReader(m.logs.Redactor(["Zabcdefg"]))
@@ -207,6 +287,14 @@ def test_secret_at_the_cut_never_shows_a_part(before, split):
     assert not any(TOKEN[:size] in shown for size in range(3, len(TOKEN) + 1))
 
 
+def test_standalone_csi_at_the_cut_leaves_no_secret_fragment():
+    m = _mods()
+    reader = m.logs.LineReader(m.logs.Redactor([TOKEN]))
+    start = b"a" * (m.logs.MAX_LINE - 3) + b" "
+    assert reader.feed(start + b"\x9b" + TOKEN.encode() + b"b" * 100) == [start.decode() + "***" + m.logs.CUT]
+    assert reader.feed(b"\nnext\n") == ["next"]
+
+
 def test_buffer_is_bounded_without_a_line_end():
     m = _mods()
     reader = m.logs.LineReader(m.logs.Redactor([TOKEN]))
@@ -224,6 +312,42 @@ def test_cut_without_a_line_end_hides_a_started_secret():
     assert len(out) == 1 and out[0].endswith(m.logs.CUT)
     assert TOKEN[:4] not in out[0]
     assert reader.feed(TOKEN[10:].encode() + b" rest\nnext\n") == ["next"]
+
+
+@pytest.mark.parametrize("at_raw_cap", [False, True])
+def test_split_csi_body_does_not_count_towards_a_safe_cut(at_raw_cap):
+    m = _mods()
+    redactor = m.logs.Redactor([TOKEN])
+    reader = m.logs.LineReader(redactor)
+    prefix = b"a" * (m.logs.MAX_LINE - 6) + b" "
+    chunk = prefix + TOKEN[:6].encode() + b"\x1b[" + b"1" * (redactor.longest + 10)
+    rest = b"m" + TOKEN[6:].encode() + b"\nnext\n"
+    if at_raw_cap:
+        safe = len(prefix) + 6 - redactor.longest + 1
+        assert reader.feed(b"\x00" * m.logs._RAW_CAP + chunk) == [prefix[:safe].decode() + m.logs.CUT]
+        assert reader.feed(rest) == ["next"]
+    else:
+        assert reader.feed(chunk) == []
+        assert reader.feed(rest) == [prefix.decode() + "***" + m.logs.CUT, "next"]
+
+
+@pytest.mark.parametrize("csi", [b"\x1b[", b"\xc2\x9b", b"\x9b"], ids=["esc", "utf8", "einbyte"])
+@pytest.mark.parametrize("at_raw_cap", [False, True])
+@pytest.mark.parametrize("after_cr", [b"", b";2"], ids=["am-ende", "mittendrin"])
+def test_carriage_return_in_open_csi_does_not_count_towards_a_safe_cut(csi, at_raw_cap, after_cr):
+    m = _mods()
+    redactor = m.logs.Redactor([TOKEN])
+    reader = m.logs.LineReader(redactor)
+    prefix = b"a" * (m.logs.MAX_LINE - 6) + b" "
+    chunk = prefix + TOKEN[:6].encode() + csi + b"1" * (redactor.longest + 10) + b"\r" + after_cr
+    rest = b"m" + TOKEN[6:].encode() + b"\nnext\n"
+    if at_raw_cap:
+        safe = len(prefix) + 6 - redactor.longest + 1
+        assert reader.feed(b"\x00" * m.logs._RAW_CAP + chunk) == [prefix[:safe].decode() + m.logs.CUT]
+        assert reader.feed(rest) == ["next"]
+    else:
+        assert reader.feed(chunk) == []
+        assert reader.feed(rest) == [prefix.decode() + "***" + m.logs.CUT, "next"]
 
 
 # --- Strom: Rate, Dauer, laufende Prüfung -----------------------------------------------------------------------------

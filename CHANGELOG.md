@@ -10,6 +10,29 @@ shown inside Nodvard Deck under *Settings → About Nodvard Deck*. This file is 
 
 ## [Unreleased]
 
+## [0.15.3] – 2026-12-14
+
+A bugfix release without new features. Shield's SSH hardening works in LXC containers, the CVE check no longer aborts
+on Ubuntu servers, and several modules get fixes.
+
+### Security
+
+- Modules need their own permission to send events under other module names; only the core sends core events, and an event can no longer reuse another action's server approval.
+- The login throttle protects its internal identifiers with keys that are created anew on every restart.
+- The bot live log masks known secret values even in split lines.
+- The native installation is only reachable on the server itself by default and prints the matching SSH tunnel command.
+- Security warnings when applying from Git stay complete and show Docker build addresses without credentials.
+
+### Fixed
+
+- Shield only enables SSH hardening when it can check the SSH service through systemd; reverting works in LXC containers (#26).
+- The Shield CVE check no longer aborts on Ubuntu servers with too many JSON values and limits memory use.
+- The Shield file watcher checks Debian programs against their package even with different paths and shows when root is missing.
+- The setup command uses short lines so it pastes completely into Proxmox web consoles and PuTTY (#23).
+- The ntfy QR code holds the topic address without credentials (#28).
+- Fixes for Vaultwarden, Pi-hole, Uptime Kuma, qBittorrent, Jellyfin, Nginx Proxy Manager, server health and Proxmox tokens.
+- If the Shield helper may only be used via sudo, run the server setup command again to update it to version 44.
+
 ## [0.15.2] – 2026-12-07
 
 A bugfix release without new features. Shield quick scans get more time on large servers, folder exclusions can be

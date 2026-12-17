@@ -570,6 +570,7 @@ class Helper:
 
     def status(self, now: float) -> dict[str, Any]:
         """Der Status (nur feste Codes). `results` kommt aus dem Zustand, `target` gibt es nur ohne laufenden Vorgang."""
+        now_s = int(now)
         with self._lock:
             state_name, ready, reason = self._summary(now)
             check = self._preflight
@@ -581,15 +582,22 @@ class Helper:
                 busy = {"id": journal.request_id, "action": journal.action, "step": journal.step,
                         "since": journal.started_at}
             previous = None
-            if slot is not None and slot.until > int(now):
+            if slot is not None and slot.until > now_s:
                 previous = {"version": slot.from_version, "until": slot.until}
+            last_action = max(state.actions, default=None) if state is not None else None
+            action_wait_until = None
+            # Weit in der Zukunft liegende Zeiten korrigiert die nächste Prüfung des Zustands.
+            if (last_action is not None
+                    and now_s - policy.ACTION_INTERVAL_S < last_action <= now_s + policy.CLOCK_SLACK_S):
+                action_wait_until = last_action + policy.ACTION_INTERVAL_S
             return {
                 "proto": policy.PROTOCOL,
                 "helper_version": __version__,
                 "request_versions": list(policy.request_versions(self._trusted_keys)),
                 "request_options": list(policy.REQUEST_OPTIONS),
                 "seq": self._seq,
-                "heartbeat_at": max(0, int(now)),
+                "heartbeat_at": max(0, now_s),
+                "action_wait_until": action_wait_until,
                 "state": state_name,
                 "ready": ready,
                 "reason": reason,

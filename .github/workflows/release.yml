@@ -14,8 +14,8 @@
 # deploy/compose.standalone.yml, ohne das Repository zu kennen. Danach baut der Job `updater-image` das Image des
 # Update-Helfers (deploy/updater/Dockerfile) für deploy/compose.standalone-mit-helfer.yml und der Job `dock-image`
 # Nodvard Dock (nur das Modul docker) für deploy/nodvard-dock/compose.yml. Der Job `helper-release` legt zum Tag einen
-# Entwurf des GitHub-Releases an oder ergänzt ein vorhandenes, mit der Compose-Datei mit Helfer, die den geprüften Helfer
-# per Digest nennt. Veröffentlicht wird das Release immer von Hand („Publish release“).
+# Entwurf des GitHub-Releases an oder ergänzt ein vorhandenes, mit den Compose-Dateien für den geprüften Helfer und
+# das geprüfte Dock-Image. Veröffentlicht wird das Release immer von Hand („Publish release“).
 #
 # Die Actions sind auf eine Commit-SHA festgelegt (Version als Kommentar), damit ein verschobenes Tag
 # keinen fremden Code in den Lauf mit Schreibrecht auf die Registry bringt.
@@ -49,7 +49,6 @@ jobs:
       id-token: write
       attestations: write
     outputs:
-      newest: ${{ steps.newest.outputs.newest }}
       digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
@@ -99,15 +98,6 @@ jobs:
         id: kinds
         run: python3 scripts/release_kinds.py "$VERSION" >> "$GITHUB_OUTPUT"
 
-      # `latest` und die Tags ohne Nummer gehören der höchsten fertigen Version: Ein Patch für eine ältere Reihe (etwa
-      # 0.12.2 nach 0.13.0, vom Zweig release/0.12) bekommt nur seine eigenen Tags. Ohne Liste bricht der Lauf ab. Ein
-      # Schritt ohne `shell:` läuft ohne pipefail; die Zuweisung bricht unter `-e` ab, eine Pipe nicht.
-      - name: Höchste fertige Version
-        id: newest
-        run: |
-          tags="$(git ls-remote --tags --refs origin 'v*')"
-          python3 scripts/release_newest.py "$VERSION" <<< "$tags" >> "$GITHUB_OUTPUT"
-
       # QEMU, damit der x86-Runner auch das arm64-Image bauen kann.
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130  # v3.7.0
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3.12.0
@@ -118,18 +108,11 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Tags und Labels festlegen
+      - name: Labels festlegen
         id: meta
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051  # v5.10.0
         with:
           images: ${{ env.IMAGE_NAME }}
-          # latest nie automatisch: nur für die höchste fertige Version, nie für Vorabversionen (v1.2.3-rc1).
-          flavor: |
-            latest=false
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ steps.newest.outputs.newest == 'true' }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.licenses=PolyForm-Noncommercial-1.0.0
@@ -142,10 +125,9 @@ jobs:
           context: .
           file: deploy/Dockerfile
           platforms: linux/amd64,linux/arm64
-          push: true
           sbom: true
           provenance: mode=max
-          tags: ${{ steps.meta.outputs.tags }}
+          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
           annotations: ${{ steps.kinds.outputs.annotation }}
           # Herkunft und Version fuer "Nach Updates suchen" im Dashboard: landen als Datei /app/image-info.json im
@@ -197,11 +179,16 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+      - name: Versions-Tag setzen
+        if: ${{ contains(github.ref_name, '-') }}
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: docker buildx imagetools create --tag "$IMAGE_NAME:$VERSION" "$IMAGE_NAME@$DIGEST"
+
   # Image des Update-Helfers (deploy/updater), Name: IMAGE_NAME mit "-updater". Erst nach dem Dashboard-Image (`needs`):
   # So gibt es keinen Helfer zu einem Tag, das der Schritt "Tag passt zu version.py" oben abgelehnt hat.
-  # Getaggt mit der genauen Version und mit "1" (alle Helfer mit derselben Schnittstelle; das nimmt
-  # deploy/compose.standalone-mit-helfer.yml). "1" wandert erst, wenn der Selbsttest auf beiden Plattformen am
-  # veröffentlichten Digest bestanden ist, und nur für die höchste fertige Version (wie `latest` beim Dashboard).
+  # Der Selbsttest läuft am hochgeladenen Digest. Vorabversionen erhalten hier ihren Versions-Tag,
+  # fertige Versionen werden in release-tags getaggt.
   updater-image:
     needs: image
     runs-on: ubuntu-latest
@@ -261,15 +248,11 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Tags und Labels festlegen
+      - name: Labels festlegen
         id: meta
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051  # v5.10.0
         with:
           images: ${{ env.IMAGE_NAME }}-updater
-          flavor: |
-            latest=false
-          tags: |
-            type=semver,pattern={{version}}
           labels: |
             org.opencontainers.image.title=Nodvard Deck Update-Helfer
             org.opencontainers.image.description=Aktualisiert Nodvard Deck auf Wunsch aus dem Dashboard (Compose-Installationen).
@@ -285,10 +268,9 @@ jobs:
           context: .
           file: deploy/updater/Dockerfile
           platforms: linux/amd64,linux/arm64
-          push: true
           sbom: true
           provenance: mode=max
-          tags: ${{ steps.meta.outputs.tags }}
+          outputs: type=image,name=${{ env.IMAGE_NAME }}-updater,push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=${{ env.VERSION }}
@@ -348,16 +330,16 @@ jobs:
             docker image rm "$IMAGE@$DIGEST" >/dev/null
           done
 
-      - name: Tag 1 setzen
-        if: ${{ needs.image.outputs.newest == 'true' }}
+      - name: Versions-Tag setzen
+        if: ${{ contains(github.ref_name, '-') }}
         env:
           IMAGE: ${{ env.IMAGE_NAME }}-updater
           DIGEST: ${{ steps.build.outputs.digest }}
-        run: docker buildx imagetools create --tag "$IMAGE:1" "$IMAGE@$DIGEST"
+        run: docker buildx imagetools create --tag "$IMAGE:$VERSION" "$IMAGE@$DIGEST"
 
   # Nodvard Dock: dasselbe Dockerfile, nur mit dem Modul docker. Erst nach dem Dashboard-Image (`needs`), also nur zu
-  # einem Tag, das zu version.py passt. `latest` (das nimmt deploy/nodvard-dock/compose.yml) wandert erst, wenn die
-  # Prüfung am veröffentlichten Digest auf beiden Plattformen bestanden ist, und nur für die höchste fertige Version.
+  # einem Tag, das zu version.py passt. Nach der Prüfung am Digest bekommt eine Vorabversion hier ihren Tag.
+  # Die Tags für fertige Versionen folgen in release-tags.
   dock-image:
     needs: image
     runs-on: ubuntu-latest
@@ -385,16 +367,11 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Tags und Labels festlegen
+      - name: Labels festlegen
         id: meta
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051  # v5.10.0
         with:
           images: ${{ env.DOCK_IMAGE_NAME }}
-          flavor: |
-            latest=false
-          # Kein rollendes `X.Y`: Es wanderte schon vor der Prüfung, und die Compose-Datei nimmt nur `latest`.
-          tags: |
-            type=semver,pattern={{version}}
           labels: |
             org.opencontainers.image.title=Nodvard Dock
             org.opencontainers.image.description=Container-Verwaltung für Docker: Nodvard Deck nur mit dem Modul Docker.
@@ -404,17 +381,16 @@ jobs:
 
       # Liest den Cache des Dashboard-Images mit (dieselben Stufen bis zur Auswahl der Module), schreibt aber in einen
       # eigenen, damit keiner den anderen verdrängt.
-      - name: Bauen und veröffentlichen
+      - name: Bauen und per Digest hochladen
         id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6.19.2
         with:
           context: .
           file: deploy/Dockerfile
           platforms: linux/amd64,linux/arm64
-          push: true
           sbom: true
           provenance: mode=max
-          tags: ${{ steps.meta.outputs.tags }}
+          outputs: type=image,name=${{ env.DOCK_IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=${{ env.VERSION }}
@@ -483,17 +459,17 @@ jobs:
             docker image rm "$IMAGE@$DIGEST" >/dev/null
           done
 
-      - name: Tag latest setzen
-        if: ${{ needs.image.outputs.newest == 'true' }}
+      - name: Versions-Tag setzen
+        if: ${{ contains(github.ref_name, '-') }}
         env:
           IMAGE: ${{ env.DOCK_IMAGE_NAME }}
           DIGEST: ${{ steps.build.outputs.digest }}
-        run: docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+        run: docker buildx imagetools create --tag "$IMAGE:$VERSION" "$IMAGE@$DIGEST"
 
   # Entwurf des GitHub-Releases zum Tag mit der Compose-Datei mit Helfer, fest auf den Digest, den der Selbsttest
   # geprüft hat (scripts/release_helper_assets.py; bei der höchsten fertigen Version zeigt auch Tag 1 darauf). Im
   # Repository bleibt `:1`, kein Commit nach dem Release. Nur für fertige Versionen, auch für Patches älterer Reihen.
-  # Der Job veröffentlicht nie und setzt nie „latest“: Den Entwurf prüft ein Mensch und klickt „Publish release“. Der
+  # Der Entwurf enthält auch die Compose-Datei mit dem Digest des geprüften Dock-Images. Veröffentlicht wird von Hand. Der
   # einzige Job mit Schreibrecht auf das Repository, ohne Zugriff auf die Registry; der Token steht nur im letzten
   # Schritt (dort laufen `gh` und `release_helper_assets.py merge` vom Tag) und nicht in der Arbeitskopie
   # (`persist-credentials: false`). Titel und Text eines neuen Entwurfs kommen aus docs/release-notes/<version>.md im
@@ -502,6 +478,9 @@ jobs:
     needs: [image, updater-image, dock-image]
     if: ${{ !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-assets-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -533,7 +512,8 @@ jobs:
         run: |
           [ -f "docs/release-notes/$VERSION.md" ] || echo "::warning::docs/release-notes/$VERSION.md fehlt im Tag: Ein neuer Entwurf bekommt nur Titel und Digest."
           python3 scripts/release_helper_assets.py files --version "$VERSION" --image "$IMAGE" --digest "$DIGEST" --out "$RUNNER_TEMP/release" \
-            --deck-image "$DECK_IMAGE" --deck-digest "$DECK_DIGEST" --dock-image "$DOCK_IMAGE" --dock-digest "$DOCK_DIGEST" --repository "$REPOSITORY"
+            --deck-image "$DECK_IMAGE" --deck-digest "$DECK_DIGEST" --dock-image "$DOCK_IMAGE" --dock-digest "$DOCK_DIGEST" \
+            --dock-compose deploy/nodvard-dock/compose.yml --repository "$REPOSITORY"
           for name in deck dock updater; do
             for arch in amd64 arm64; do
               test -s "$RUNNER_TEMP/sbom/$name-linux-$arch.spdx.json"
@@ -551,15 +531,74 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           out="$RUNNER_TEMP/release"
-          if gh release view "$TAG" --json body --jq .body > "$out/current.md" 2> "$out/view.err"; then
-            python3 scripts/release_helper_assets.py merge --existing "$out/current.md" --section "$out/helper-digest.md" --out "$out/release-notes.md"
-            gh release upload "$TAG" "$out/compose.standalone-mit-helfer.yml" "$RUNNER_TEMP"/sbom/*.json --clobber
+          dock="$out/compose.nodvard-dock.yml"
+          assets=("$out/compose.standalone-mit-helfer.yml" "$RUNNER_TEMP"/sbom/*.json)
+          if gh release view "$TAG" --json body,assets > "$out/current.json" 2> "$out/view.err"; then
+            dock_asset="$(python3 scripts/release_helper_assets.py merge --release-json "$out/current.json" \
+              --section "$out/helper-digest.md" --out "$out/release-notes.md" --dock-asset-status)"
+            gh release upload "$TAG" "${assets[@]}" --clobber
             gh release edit "$TAG" --notes-file "$out/release-notes.md"
+            if [ "$dock_asset" = missing ]; then
+              gh release upload "$TAG" "$dock"
+            fi
             echo "::notice::$TAG ergänzt: Datei angehängt, Abschnitt mit dem Digest gesetzt. Titel, übriger Text und Status bleiben."
           elif grep -q "release not found" "$out/view.err"; then
-            gh release create "$TAG" --draft --verify-tag --title "$(cat "$out/release-title.txt")" --notes-file "$out/release-notes.md" "$out/compose.standalone-mit-helfer.yml" "$RUNNER_TEMP"/sbom/*.json
+            gh release create "$TAG" --draft --verify-tag --title "$(cat "$out/release-title.txt")" --notes-file "$out/release-notes.md" "$dock" "${assets[@]}"
             echo "::notice::Entwurf für $TAG angelegt. Veröffentlichen: auf GitHub unter Releases den Entwurf prüfen, dann „Publish release“."
           else
             cat "$out/view.err" >&2
             exit 1
           fi
+
+  # Erst nach erfolgreichem helper-release dürfen sich die Registry-Tags einer fertigen Version bewegen.
+  release-tags:
+    needs: [image, updater-image, dock-image, helper-release]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-image-tags
+      queue: max
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3.12.0
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9  # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Version aus dem Tag
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: echo "VERSION=${REF_NAME#v}" >> "$GITHUB_ENV"
+
+      - name: Versions-Tags setzen
+        env:
+          DECK_DIGEST: ${{ needs.image.outputs.digest }}
+          UPDATER_DIGEST: ${{ needs.updater-image.outputs.digest }}
+          DOCK_DIGEST: ${{ needs.dock-image.outputs.digest }}
+        run: |
+          docker buildx imagetools create --tag "$IMAGE_NAME:$VERSION" --tag "$IMAGE_NAME:${VERSION%.*}" "$IMAGE_NAME@$DECK_DIGEST"
+          docker buildx imagetools create --tag "$IMAGE_NAME-updater:$VERSION" "$IMAGE_NAME-updater@$UPDATER_DIGEST"
+          docker buildx imagetools create --tag "$DOCK_IMAGE_NAME:$VERSION" "$DOCK_IMAGE_NAME@$DOCK_DIGEST"
+
+      # Erst unter der gemeinsamen Sperre abfragen: Während des Builds kann ein neueres Tag hinzugekommen sein.
+      - name: Höchste fertige Version
+        id: newest
+        run: |
+          tags="$(git ls-remote --tags --refs origin 'v*')"
+          python3 scripts/release_newest.py "$VERSION" <<< "$tags" >> "$GITHUB_OUTPUT"
+
+      - name: Latest und Helfer-Tag 1 setzen
+        if: ${{ steps.newest.outputs.newest == 'true' }}
+        env:
+          DECK_DIGEST: ${{ needs.image.outputs.digest }}
+          UPDATER_DIGEST: ${{ needs.updater-image.outputs.digest }}
+          DOCK_DIGEST: ${{ needs.dock-image.outputs.digest }}
+        run: |
+          docker buildx imagetools create --tag "$IMAGE_NAME:latest" "$IMAGE_NAME@$DECK_DIGEST"
+          docker buildx imagetools create --tag "$IMAGE_NAME-updater:1" "$IMAGE_NAME-updater@$UPDATER_DIGEST"
+          docker buildx imagetools create --tag "$DOCK_IMAGE_NAME:latest" "$DOCK_IMAGE_NAME@$DOCK_DIGEST"

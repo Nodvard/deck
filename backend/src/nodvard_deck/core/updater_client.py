@@ -269,6 +269,9 @@ def clean_status(raw: object) -> dict[str, Any]:
         raise _Invalid(PROTO)
     if not _int(raw.get("heartbeat_at")):
         raise _Invalid()
+    action_wait_until = raw.get("action_wait_until")
+    if action_wait_until is not None and not _int(action_wait_until):
+        raise _Invalid()
     if raw.get("state") not in STATES or not isinstance(raw.get("ready"), bool):
         raise _Invalid()
     reason = raw.get("reason")
@@ -291,6 +294,7 @@ def clean_status(raw: object) -> dict[str, Any]:
         "request_options": sorted({o for o in options if o in REQUEST_OPTIONS}) if isinstance(options, list) else [],
         "seq": seq if _int(seq) else None,
         "heartbeat_at": raw["heartbeat_at"],
+        "action_wait_until": action_wait_until,
         "state": raw["state"],
         "ready": raw["ready"],
         "reason": reason,

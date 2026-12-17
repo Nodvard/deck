@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 from test_host_setup_helpers import SHIELD, USER, _helper, _helper_sandbox
-from test_host_setup_script import KEY, _run, _stub, needs_sh
+from test_host_setup_script import KEY, _command_script, _run, _stub, needs_sh
 
 from nodvard_deck.ext.root_helpers import RootHelperFile
 from nodvard_deck.services import host_setup
@@ -46,7 +46,8 @@ def test_the_command_has_the_helper_rule_but_no_full_rule():
     script, one_liner = build_setup_script(USER, KEY, sudo=True, helpers=[DOCKER], full_sudo=False)
     assert "docker-root" in script and '"/etc/sudoers.d/nodvard_docker_$U"' in script
     assert "NOPASSWD: ALL" not in script and "nodvard-$U" not in script and "lattice-$U" not in script
-    assert "'" not in script and one_liner.count("'") == 2
+    assert "'" not in script
+    assert _command_script(one_liner) == "; ".join(script.split("\n"))
     for text in (script, one_liner):
         done = subprocess.run(["sh", "-n", "-c", text], capture_output=True, text=True, timeout=20, check=False)
         assert done.returncode == 0, done.stderr

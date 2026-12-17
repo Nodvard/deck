@@ -125,6 +125,13 @@ def test_the_module_compares_against_the_file_the_setup_brings():
     assert _av().HELPER_BUNDLED == (manifest["root_helper"]["version"], hashlib.sha256(SCRIPT.read_bytes()).hexdigest())
 
 
+def test_helper_matches_uses_bundled_version_for_guard_package_paths():
+    av = _av()
+    assert av.HELPER_BUNDLED[0] == 44
+    assert av.HELPER_BUNDLED[1] in av.helper_matches()
+    assert "69d049ca85508508864e8803bbb97b0234efcb45239e18d6f6b1f16ceb245da4" not in av.helper_matches()
+
+
 def test_helper_matches_uses_the_bundled_checksum_for_signature_setup():
     av = _av()
     assert hashlib.sha256(SCRIPT.read_bytes()).hexdigest() in av.helper_matches()
@@ -446,6 +453,82 @@ def test_guard_round_trips_watched_file_with_line_break(tmp_path, collector):
     assert entry.sha256 == hashlib.sha256(b"example").hexdigest()
 
 
+@needs_sh
+@pytest.mark.parametrize("collector", ["command", "helper"])
+def test_guard_filename_cannot_inject_report_sections(tmp_path, collector):
+    ix = _ix()
+    bin_dir, patterns = _guard_world(tmp_path)
+    watched = tmp_path / "etc/conf.d/name\n@@uid\n1234\n@@end\n@@files\r.conf"
+    watched.write_text("example")
+    done = _guard_with_proc(tmp_path, bin_dir, patterns, collector)
+    assert done.returncode == 0, done.stderr
+    assert ix.guard_complete(done.stdout)
+    assert done.stdout.splitlines().count("@@uid") == 1
+    assert done.stdout.splitlines().count("@@end") == 1
+    assert ix.parse_guard(done.stdout).files[str(watched)].sha256 == hashlib.sha256(b"example").hexdigest()
+
+
+@needs_sh
+@pytest.mark.parametrize("collector", ["command", "helper"])
+@pytest.mark.parametrize(("resolved", "package_path"), [
+    ("/usr/bin/ls", "/bin/ls"), ("/usr/bin/ps", "/bin/ps"), ("/usr/bin/ss", "/bin/ss"),
+    ("/usr/bin/su", "/bin/su"), ("/usr/bin/login", "/bin/login"), ("/usr/sbin/cron", "/sbin/cron"),
+    ("/bin/ls", "/usr/bin/ls"), ("/sbin/cron", "/usr/sbin/cron"),
+])
+@pytest.mark.parametrize("state", ["unchanged", "changed", "other-file", "changed-mode"])
+def test_guard_checks_merged_usr_package_paths(tmp_path, monkeypatch, collector, resolved, package_path, state):
+    ix = _ix()
+    bin_dir, patterns = _guard_world(tmp_path)
+    program = tmp_path / "program"
+    program.write_bytes(b"original")
+    info = tmp_path / "info"
+    info.mkdir()
+    checksum = hashlib.md5(program.read_bytes()).hexdigest()
+    (info / "test-package.md5sums").write_text(f"{checksum}  {package_path.lstrip('/')}\n")
+    if state == "changed":
+        program.write_bytes(b"modified")
+    elif state == "changed-mode":
+        program.chmod(0o4755)
+    alias_target = "/opt/other" if state == "other-file" else resolved
+    _stub(bin_dir / "readlink", f'''case "$2" in
+  {package_path}) printf '%s\\n' '{alias_target}';;
+  {program}) printf '%s\\n' '{resolved}';;
+  *) exec /usr/bin/readlink "$@";;
+esac
+''')
+    _stub(bin_dir / "dpkg", f'''[ "$1" = -S ] || exit 1
+shift
+status=0
+for query do
+  if [ "$query" = '{package_path}' ]; then
+    printf '%s\\n' 'test-package: {package_path}'
+  else
+    status=1
+  fi
+done
+exit "$status"
+''')
+    monkeypatch.setattr(ix, "WATCH_BINARIES", [str(program)])
+    if collector == "command":
+        done = _sh(ix.guard_command(patterns).replace("/var/lib/dpkg/info", str(info)), bin_dir)
+    else:
+        helper = _helper_copy(tmp_path, bin_dir)
+        helper.write_text(helper.read_text().replace("/var/lib/dpkg/info", str(info)))
+        done = _helper(helper, bin_dir, *ix.guard_args(patterns))
+    assert done.returncode == 0, done.stderr
+    assert ix.guard_complete(done.stdout)
+    expected = {"unchanged": "pkg-ok", "changed": "pkg-mismatch", "other-file": "-", "changed-mode": "pkg-ok"}
+    files = ix.parse_guard(done.stdout).files
+    entry = files[str(program)]
+    assert entry.verify == expected[state]
+    if state == "changed-mode":
+        assert entry.mode == "4755"
+        accepted = {str(program): {**ix.file_entry_dict(entry), "mode": "755"}}
+        [change] = ix.diff_files(accepted, {str(program): entry})
+        assert change.severity == "warning"
+        assert not change.auto_accept
+
+
 def _guard_with_proc(tmp_path, bin_dir, patterns, collector):
     ix = _ix()
     def fake_proc(text):
@@ -759,6 +842,14 @@ def test_sshd_error_reaches_the_view(config):
     view = Guard(None, None)._view(snap, {}, {}, {})
     assert view["ssh_error"] == expected
     assert view["ssh_findings"] == ([] if config else None)
+
+
+def test_sshd_error_keeps_each_line_once():
+    snap = _ix().parse_guard(
+        "@@sshd\n@@sshderror\n!sshd: unexpected error\n!missing configuration\n"
+        "!sshd: unexpected error\n@@end\n"
+    )
+    assert snap.sshd_error == "sshd: unexpected error missing configuration"
 
 
 def test_sshd_error_is_short():

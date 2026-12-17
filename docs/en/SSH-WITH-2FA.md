@@ -12,7 +12,7 @@ Never disable 2FA globally across the entire server. Instead, create a targeted 
 
 1. **Dedicated User:** Always use the dedicated user `nodvard` rather than your personal account or `root`.
 2. **Key-Only Authentication:** Deck creates this user without a password. Authentication relies strictly on the SSH key stored in Deck's encrypted vault.
-3. **Targeted Bypass:** The 2FA prompt is bypassed only for user `nodvard`. Interactive logins for all other users remain fully protected.
+3. **Targeted Bypass:** The 2FA prompt is bypassed only for user `nodvard`. For all other accounts, the second factor stays active.
 4. **Least Privilege:** Keep the minimal setup without root privileges, or use Deck's helper scripts with checksums rather than a full sudo rule.
 
 ## 1. OpenSSH (sshd_config)
@@ -122,7 +122,7 @@ For general Tailscale setup and networking details, see [docs/13-TAILSCALE.md](.
 - **Do not assign a password to nodvard:** Keep the account passwordless.
 - **Never bypass 2FA for root:** Never configure a 2FA exemption for the `root` user. Always isolate access to the dedicated user.
 - **Keep authorized_keys restrictions:** Do not delete options like `restrict,pty` added by Deck's setup command.
-- **Avoid unnecessary root rights:** Use Deck's helper scripts or run the slim variant without root privileges.
+- **Avoid unnecessary root rights:** Use Deck's helper scripts or run the setup without root privileges.
 
 ## Testing the Connection
 
@@ -131,4 +131,4 @@ After configuring the exemption:
 1. In the dashboard, navigate to **Settings → Servers & access** (**Einstellungen → Server & Zugänge**).
 2. Select the server and click **Check connection** (**Verbindung prüfen**).
 3. If this is the first connection, verify and confirm the server fingerprint.
-4. Once verified, the access badge turns green and all extensions can connect.
+4. Once verified, the access badge turns green and the terminal as well as all extensions can reach the server.

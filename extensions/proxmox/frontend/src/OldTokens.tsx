@@ -89,13 +89,14 @@ export function OldTokens({ connection }: { connection: string }) {
       <h4 className="text-xs font-medium">Alte Tokens – {connection}</h4>
       {!data && !error && <p className="text-xs opacity-60">Lade …</p>}
       {error && <p role="alert" className="text-xs text-red-300">Nicht lesbar: {error}</p>}
-      {data && data.tokens.length === 0 && (
+      {data && data.backups_checked && data.tokens.length === 0 && (
         <p className="text-xs opacity-70">In Proxmox liegen keine alten Tokens von Nodvard Deck.</p>
       )}
-      {data && <OldTokenList tokens={data.tokens} />}
+      {data?.backups_checked && <OldTokenList tokens={data.tokens} />}
       {data && !data.backups_checked && (
         <p className="text-xs text-white/45">
-          Proxmox-Backups ist aus – dessen Tokens (nodvard-backup@pve) zählen deshalb nie als alt.
+          Deck konnte die Token-IDs in Proxmox-Backups nicht prüfen. Schalte Proxmox-Backups zur Prüfung ein,
+          falls es ausgeschaltet ist.
         </p>
       )}
       {data && data.privsep_off.length > 0 && (

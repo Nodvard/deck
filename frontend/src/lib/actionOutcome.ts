@@ -12,7 +12,7 @@ export interface ActionOutcomeSource {
   /** `true`: dem Nutzer fehlen die Server-Rechte, Ausgabe und Fehlertext sind leer (api/v1/actions.py). */
   output_hidden?: boolean | null;
   result?: { success?: boolean; error?: string | null } | null;
-  gate_decision?: { rule?: string | null; detail?: string | null; user_reason?: string | null } | null;
+  gate_decision?: { rule?: string | null; detail?: string | null; user_reason?: string | null; dismiss_reason?: string | null } | null;
 }
 
 export type OutcomeTone = "success" | "error" | "pending" | "neutral";
@@ -40,12 +40,12 @@ function isUserReject(a: ActionOutcomeSource): boolean {
 }
 
 /**
- * Warum eine Aktion nicht lief: Fehlermeldung der Ausführung bzw. Begründung der Sperre/Ablehnung. `null` bei allen
- * anderen Zuständen oder ohne Angabe.
+ * Warum eine Aktion nicht lief: Fehler der Ausführung oder Grund für Sperre, Ablehnung oder Verwerfen.
  */
 export function actionReason(a: ActionOutcomeSource): string | null {
   if (a.status === "failed") return nonEmpty(a.result?.error);
   if (a.status === "denied") return nonEmpty(a.gate_decision?.detail) ?? nonEmpty(a.gate_decision?.user_reason);
+  if (a.status === "dismissed") return nonEmpty(a.gate_decision?.dismiss_reason);
   return null;
 }
 

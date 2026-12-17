@@ -12,7 +12,7 @@ IPv4-Adressen im Container. Die Portfreigabe `"8080:8080"` veröffentlicht den P
 des Rechners. Ein HTTPS-Proxy schließt diesen direkten HTTP-Zugang nicht automatisch. Beschränke die
 Portfreigabe deshalb passend zum Standort des Proxys ([Abschnitt 6](#6-sicherheit-was-du-beachten-solltest)).
 
-Ohne Proxy brauchst du nichts davon. Lass die Einstellung dann einfach leer.
+Ohne Proxy brauchst du nichts davon. Lass die Einstellung dann leer.
 
 ## Inhalt
 
@@ -44,7 +44,7 @@ nicht beachtet.
 Richte zuerst deinen Proxy ein, so dass du Nodvard Deck über die neue Adresse erreichst. Ziel ist immer der Container
 von Nodvard Deck auf Port **8080** (ohne HTTPS, das macht der Proxy).
 
-Am einfachsten und sichersten ist es, wenn Proxy und Nodvard Deck im **selben Docker-Netz** laufen. Dann erreicht der
+Laufen Proxy und Nodvard Deck im **selben Docker-Netz**, erreicht der
 Proxy Nodvard Deck über den Namen des Containers, und die Adresse des Proxys ist eindeutig (siehe Abschnitt 3).
 
 ### Nginx Proxy Manager
@@ -139,7 +139,7 @@ Eingetragen wird die Adresse des Caddy-Containers (oder des Rechners, auf dem Ca
 
 ## 3. Adresse des Proxys herausfinden
 
-**Der einfachste Weg:** Öffne Nodvard Deck über die neue Adresse des Proxys und geh zu **Einstellungen → System →
+Öffne Nodvard Deck über die neue Adresse des Proxys und geh zu **Einstellungen → System →
 Vertrauenswürdiger Proxy**. Oben steht, wie deine Anfrage gerade ankommt, zum Beispiel:
 
 > Deine Anfrage kommt gerade von 172.18.0.5 (direkt) über http.
@@ -202,8 +202,8 @@ ist als der Bereich selbst (höchstens `/8`), bei IPv6 alles größer als `/48`.
 (`192.168.2.0/24`) meinst.
 
 Meint ein Eintrag ein Netz mit mehr als 16 Adressen (IPv4 größer als `/28`, IPv6 größer als `/124`), zeigt die Karte
-eine gelbe Warnung, auch in privaten Netzen. Speichern geht trotzdem, am sichersten ist aber die einzelne Adresse
-deines Proxys (Abschnitt 6).
+eine gelbe Warnung, auch in privaten Netzen. Du kannst den Eintrag trotzdem speichern. Mit der einzelnen Adresse
+deines Proxys begrenzt du das Vertrauen auf diesen Rechner (Abschnitt 6).
 
 ## 5. Prüfen, ob alles stimmt
 
@@ -281,12 +281,11 @@ deines Proxys (Abschnitt 6).
   oder nur `127.0.0.1:8080:8080` wie oben). Sonst kommen je nach Docker-Einrichtung auch Verbindungen anderer Geräte
   über das Gateway an und dürften ihre Adresse fälschen. Bindest du den Port an `127.0.0.1`, erscheinen Verbindungen
   vom Rechner selbst ebenfalls mit der Adresse des Gateways; das betrifft dann nur Programme auf diesem Rechner.
-- Der Proxy sollte `X-Forwarded-For` selbst setzen bzw. seine Adresse anhängen. Das tun Nginx Proxy Manager, Traefik
-  und Caddy von sich aus. Schickt ein Gerät selbst eine erfundene Adresse mit, steht sie in der Kette links von der
-  echten. Nodvard Deck liest die Kette von rechts und nimmt die erste Adresse, die nicht selbst eingetragen ist; was
-  links davon steht, wird nicht gelesen. Das gilt, solange nur dein Proxy eingetragen ist. Trägst du ein ganzes Netz
-  ein, kann jedes Gerät darin eine Adresse vorgeben, denn Nodvard Deck liest die Kette dann über alle Geräte dieses
-  Netzes hinweg weiter nach links.
+- Der erste Proxy überschreibt `X-Forwarded-For` mit der IP-Adresse des Clients und `X-Forwarded-Proto` mit dem
+  Protokoll der Client-Verbindung. Jeder nachgelagerte Proxy hängt die IP-Adresse seiner direkten Gegenstelle an
+  `X-Forwarded-For` an und gibt das vom ersten Proxy gesetzte `X-Forwarded-Proto` weiter. Trag nur die beteiligten
+  Proxys als vertrauenswürdig ein. Nodvard Deck liest die Adresskette von rechts bis zur ersten Adresse außerhalb
+  dieser Liste. Trägst du ein ganzes Netz ein, gilt jede Adresse darin beim Lesen der Kette als Proxy.
 - Das Anmelde-Cookie bekommt `Secure` automatisch, sobald die Anfrage über HTTPS kam. Die Umgebungsvariable
   `NODVARD_DECK_COOKIE_SECURE` (`true`/`false`) erzwingt es weiter, falls du das brauchst.
 - Über HTTPS schickt Nodvard Deck `Strict-Transport-Security` mit. Der Browser merkt sich das ein Jahr lang für den

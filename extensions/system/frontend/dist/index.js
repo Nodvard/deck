@@ -1326,6 +1326,7 @@ function InfoView({ info, canRestart, busyUnit, onRestart, onTempLimitChanged })
   const memPct = memUsed != null && info.mem_total ? 100 * memUsed / info.mem_total : null;
   const swapPct = info.swap_total ? 100 * (info.swap_used ?? 0) / info.swap_total : null;
   const security = (info.updates ?? []).filter((u) => u.security).length;
+  const sshSecurity = info.ssh_security_updates ?? [];
   const load = info.load.map((l) => l.toFixed(2)).join(" / ");
   const restartable = new Set(info.restartable_units ?? []);
   return /* @__PURE__ */ jsxs7("div", { "data-testid": "system-info", children: [
@@ -1403,13 +1404,18 @@ function InfoView({ info, canRestart, busyUnit, onRestart, onTempLimitChanged })
       ] }),
       /* @__PURE__ */ jsxs7("div", { children: [
         /* @__PURE__ */ jsx8("h3", { className: "mb-2 text-sm font-semibold opacity-70", children: "Updates" }),
-        info.updates == null ? /* @__PURE__ */ jsx8("p", { className: "text-sm opacity-70", children: "Paketverwaltung nicht unterst\xFCtzt (nur apt)." }) : info.updates.length === 0 ? /* @__PURE__ */ jsx8("p", { className: "text-sm opacity-70", children: "Auf dem neuesten Stand (laut letzter Paketlisten-Aktualisierung)." }) : /* @__PURE__ */ jsxs7("details", { "data-testid": "updates", children: [
+        info.updates_error ? /* @__PURE__ */ jsx8("p", { className: "text-sm text-amber-300", children: info.updates_error }) : info.updates == null ? /* @__PURE__ */ jsx8("p", { className: "text-sm opacity-70", children: "Paketverwaltung nicht unterst\xFCtzt (nur apt)." }) : info.updates.length === 0 ? /* @__PURE__ */ jsx8("p", { className: "text-sm opacity-70", children: sshSecurity.length > 0 ? "Proxmox meldet keine offenen Updates." : "Auf dem neuesten Stand (laut letzter Paketlisten-Aktualisierung)." }) : /* @__PURE__ */ jsxs7("details", { "data-testid": "updates", children: [
           /* @__PURE__ */ jsxs7("summary", { className: "cursor-pointer text-sm", children: [
             info.updates.length,
             " Update(s) ausstehend",
             security ? `, davon ${security} Sicherheits-Update(s)` : ""
           ] }),
           /* @__PURE__ */ jsx8("ul", { className: "mt-1 columns-2 text-xs opacity-80", children: info.updates.map((u) => /* @__PURE__ */ jsx8("li", { className: `break-words ${u.security ? "text-amber-300" : ""}`, children: u.package }, u.package)) })
+        ] }),
+        info.updates_source === "ssh" && /* @__PURE__ */ jsx8("p", { className: "mt-1 text-xs opacity-70", children: "Quelle: SSH" }),
+        sshSecurity.length > 0 && /* @__PURE__ */ jsxs7("details", { className: "mt-2 text-sm text-amber-300", children: [
+          /* @__PURE__ */ jsx8("summary", { className: "cursor-pointer", children: "Sicherheits-Updates laut SSH" }),
+          /* @__PURE__ */ jsx8("ul", { className: "mt-1 columns-2 break-words text-xs", children: sshSecurity.map((name) => /* @__PURE__ */ jsx8("li", { children: name }, name)) })
         ] }),
         info.reboot_required && /* @__PURE__ */ jsx8("p", { className: "mt-2 text-sm text-amber-300", children: "Neustart n\xF6tig, damit installierte Updates greifen." })
       ] })

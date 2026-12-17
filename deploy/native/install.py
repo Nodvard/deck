@@ -36,7 +36,7 @@ SERVICE_NAME = "nodvard-deck.service"
 SUPPORTED_SYSTEMS = (("debian", "13"), ("ubuntu", "24.04"))
 MIN_PYTHON = (3, 12)
 DEFAULT_PORT = 8080
-DEFAULT_HOST = "0.0.0.0"
+DEFAULT_HOST = "127.0.0.1"
 HEALTH_WAIT_S = 300.0
 USER_GONE_WAIT_S = 30.0
 HELD_SIGNALS = (signal.SIGINT, signal.SIGHUP, signal.SIGTERM) if hasattr(signal, "SIGHUP") else (signal.SIGINT, signal.SIGTERM)
@@ -301,7 +301,7 @@ class Installer:
         if not 1024 <= self.port <= 65535:
             found.append(f"Der Port {self.port} geht nicht, erlaubt sind 1024 bis 65535 (der Dienst läuft ohne root-Rechte).")
         elif "%" in self.host:
-            found.append(f"Die Adresse {self.host} nennt eine Netzwerkschnittstelle (%). Nimm die Adresse ohne Zusatz oder 0.0.0.0.")
+            found.append(f"Die Adresse {self.host} nennt eine Netzwerkschnittstelle (%). Nimm die Adresse ohne Zusatz.")
         elif not self._valid_host():
             found.append(f"Die Adresse {self.host} ist keine IP-Adresse.")
         elif not self.port_free(self.host, self.port):
@@ -539,14 +539,27 @@ class Installer:
             if status in ("ok", "rescue"):
                 break
             self.sleep(2)
-        if status == "ok":
-            self.out(f"Fertig. Nodvard Deck läuft: http://<Adresse dieses Rechners>:{self.port}")
-            code = self._setup_code()
-            if code:
-                self.out(f"Einrichtungscode für das erste Konto: {code}")
-            return 0
-        if status == "rescue":
-            self.out("Nodvard Deck ist installiert, der Start ist aber gescheitert. Statt der Anwendung läuft die Notseite.")
+        if status in ("ok", "rescue"):
+            address = ipaddress.ip_address(self.host)
+            netloc = "<Adresse dieses Rechners>" if address.is_unspecified else (
+                f"[{address}]" if address.version == 6 else str(address)
+            )
+            if status == "ok":
+                self.out(f"Fertig. Nodvard Deck läuft: http://{netloc}:{self.port}")
+            else:
+                self.out("Nodvard Deck ist installiert, der Start ist aber gescheitert. Statt der Anwendung läuft die Notseite.")
+            mapped = address.ipv4_mapped if isinstance(address, ipaddress.IPv6Address) else None
+            if (mapped or address).is_loopback:
+                page = "Deck" if status == "ok" else "Die Notseite"
+                self.out(f"{page} ist nur auf diesem Rechner erreichbar.")
+                self.out("Starte auf deinem eigenen Rechner einen SSH-Tunnel (ersetze BENUTZER@SERVER durch deinen SSH-Zugang):")
+                self.out(f"  ssh -N -L '127.0.0.1:{self.port}:{netloc}:{self.port}' BENUTZER@SERVER")
+                self.out(f"Öffne danach http://127.0.0.1:{self.port} auf deinem Rechner.")
+            if status == "ok":
+                code = self._setup_code()
+                if code:
+                    self.out(f"Einrichtungscode für das erste Konto: {code}")
+                return 0
         else:
             self.out("Nodvard Deck ist installiert, antwortet aber noch nicht.")
         self.out("Was passiert ist, zeigt: journalctl -u nodvard-deck")
@@ -660,9 +673,18 @@ def _interrupt(number: int, frame: object) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="install.sh", description="Installiert Nodvard Deck ohne Docker.")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Port der Oberfläche (Vorgabe {DEFAULT_PORT})")
-    parser.add_argument("--host", default=DEFAULT_HOST, help=f"Adresse, auf der Deck antwortet (Vorgabe {DEFAULT_HOST})")
+    parser.add_argument(
+        "--host", default=DEFAULT_HOST,
+        help=f"Adresse, auf der Deck antwortet (Vorgabe {DEFAULT_HOST}); 0.0.0.0 oder :: öffnet alle Netzwerkschnittstellen",
+    )
     parser.add_argument("--check", action="store_true", help="nur prüfen, nichts ändern")
     args = parser.parse_args(argv)
+    try:
+        all_interfaces = ipaddress.ip_address(args.host).is_unspecified
+    except ValueError:
+        all_interfaces = False
+    if all_interfaces:
+        print("Hinweis: Deck wird auf allen Netzwerkschnittstellen erreichbar. Beschränke den Zugriff mit einer Firewall.")
     # Reißt die Verbindung ab oder wird das Programm beendet, nimmt die Installation wie bei Strg+C zurück.
     for number in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(number, _interrupt)

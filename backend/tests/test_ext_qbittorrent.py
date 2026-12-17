@@ -107,7 +107,11 @@ def test_transfer_limits_are_read_defensively(body, limited, limits):
 
 @pytest.mark.parametrize(
     ("status", "expected"),
-    [("connected", "connected"), ("firewalled", "firewalled"), ("disconnected", "disconnected"), ("kaputt", "unknown"), (5, "unknown")],
+    [
+        ("connected", "connected"), ("firewalled", "firewalled"), ("disconnected", "disconnected"),
+        ("kaputt", "unknown"), (5, "unknown"), (None, "unknown"), (True, "unknown"),
+        ({"status": "connected"}, "unknown"), (["connected"], "unknown"),
+    ],
 )
 def test_connection_status_is_one_of_the_known_values(status, expected):
     transfer = parse.parse_transfer({"dl_info_speed": 0, "connection_status": status})
@@ -761,6 +765,27 @@ async def test_full_overview_shows_version_speed_active_torrents_counts_and_free
 
 
 @pytest.mark.asyncio
+async def test_unreadable_connection_status_keeps_transfer_and_other_sections(client, db_session, test_settings):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    fake.transfer["connection_status"] = {"status": "connected"}
+
+    body = await _overview(client, headers)
+    connection = _only(body)
+    assert connection["state"] == "ok" and connection["problems"] == []
+    assert connection["transfer"] == {
+        "download_speed": 4 * 1024 * 1024 + 100 * 1024, "upload_speed": 800 * 1024, "connection": "unknown",
+        "download_limit": None, "upload_limit": None, "limited": False, "alt_limits": False,
+    }
+    assert [t["name"] for t in connection["active"]] == [
+        "ubuntu-24.04.iso", "Beispiel-Hörbuch (2019)", "debian-12.5.0-amd64-netinst.iso", "freebsd-14.0-amd64-disc1.iso",
+    ]
+    assert connection["counts"] == {"total": 14, "downloading": 4, "seeding": 3, "paused": 2, "error": 2, "other": 3}
+    assert connection["free_space"] == 500 * 1024**3
+    assert body["summary"] == {"connections": 1, "download_speed": 4 * 1024 * 1024 + 100 * 1024, "upload_speed": 800 * 1024, "active": 4}
+
+
+@pytest.mark.asyncio
 async def test_login_sends_the_form_with_referer_and_origin_and_then_every_read_carries_the_session(client, db_session, test_settings):
     headers, fake = await _enable(client, db_session, test_settings)
     await _configure(client, headers, _connection())
@@ -1373,7 +1398,8 @@ async def test_oversized_answers_are_refused_while_streaming(client, db_session,
 
 
 @pytest.mark.asyncio
-async def test_a_library_too_big_for_one_request_leaves_counts_and_free_space_unknown_without_an_error(client, db_session, test_settings):
+@pytest.mark.parametrize("recovery", ["timeout", "password"])
+async def test_a_library_too_big_for_one_request_leaves_counts_and_free_space_unknown_without_an_error(client, db_session, test_settings, recovery):
     assert transport.MAX_SYNC_BYTES == 8 * 1024 * 1024 and qbt_service.TOO_LARGE_PAUSE_S == 600.0
     headers, fake = await _enable(client, db_session, test_settings)
     await _configure(client, headers, _connection())
@@ -1406,10 +1432,51 @@ async def test_a_library_too_big_for_one_request_leaves_counts_and_free_space_un
     again = _only(await _overview(client, headers, "?refresh=true"))
     assert again["notes"] == connection["notes"]
     assert sum(1 for r in fake.requests if r.url.path == "/api/v2/sync/maindata") == asked
-    now[0] += qbt_service.TOO_LARGE_PAUSE_S
+    if recovery == "timeout":
+        now[0] += qbt_service.TOO_LARGE_PAUSE_S
+    else:
+        fake.password = "Neues Passwort"
+        await _set_password(client, headers, fake.password)
     fake.overrides.pop("/api/v2/sync/maindata")
     recovered = _only(await _overview(client, headers))
     assert recovered["counts"]["total"] == 14 and recovered["notes"] == []
+    assert recovered["free_space"] == 500 * 1024**3
+    if recovery == "password":
+        assert fake.logins == 2 and fake.failed_logins == 0
+        form = dict(parse_qsl(fake.posts()[-1].content.decode("utf-8")))
+        assert form["password"] == fake.password
+
+
+@pytest.mark.asyncio
+async def test_an_oversized_answer_with_the_old_password_cannot_restore_the_pause(client, db_session, test_settings):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    now = [100.0]
+    _service()._clock = lambda: now[0]
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def slow(request):
+        entered.set()
+        await release.wait()
+        return httpx.Response(200, content=b" " * (transport.MAX_SYNC_BYTES + 1))
+
+    fake.overrides["/api/v2/sync/maindata"] = slow
+    first = asyncio.create_task(_overview(client, headers))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        fake.password = "Neues Passwort"
+        await _set_password(client, headers, fake.password)
+    finally:
+        release.set()
+        old = _only(await asyncio.wait_for(first, 10))
+    assert (old["counts"], old["free_space"]) == (None, None) and old["notes"]
+    fake.overrides.pop("/api/v2/sync/maindata")
+    recovered = _only(await _overview(client, headers))
+    assert recovered["counts"]["total"] == 14 and recovered["notes"] == []
+    assert recovered["free_space"] == 500 * 1024**3
+    assert fake.logins == 2 and fake.failed_logins == 0
+    form = dict(parse_qsl(fake.posts()[-1].content.decode("utf-8")))
+    assert form["password"] == fake.password
 
 
 @pytest.mark.asyncio

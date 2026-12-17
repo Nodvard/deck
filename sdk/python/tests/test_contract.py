@@ -53,6 +53,24 @@ def test_job_spec_keeps_manual_permission_optional():
     assert isinstance(JobWithManualPermission(), sdk.JobSpecWithManualPermission)
 
 
+@pytest.mark.parametrize("caller_permissions", [None, [], ["hosts.execute"]])
+@pytest.mark.parametrize("require_confirmation", [False, True])
+def test_action_spec_keeps_confirmation_and_caller_permissions(require_confirmation, caller_permissions):
+    default = sdk.ActionSpec(action_type="docker.git.apply", label="Git anwenden")
+    assert default.require_confirmation is False
+    assert default.caller_permissions is None
+
+    spec = sdk.ActionSpec(
+        action_type="docker.git.apply",
+        label="Git anwenden",
+        require_confirmation=require_confirmation,
+        caller_permissions=caller_permissions,
+    )
+    saved = sdk.ActionSpec.model_validate(spec.model_dump())
+    assert saved.require_confirmation is require_confirmation
+    assert saved.caller_permissions == caller_permissions
+
+
 def test_action_request_requires_nonempty_reason():
     """Die Begruendungspflicht ist im Datentyp
     verankert, nicht nur in Anwendungslogik -- sie kann nicht versehentlich

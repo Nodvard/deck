@@ -17,7 +17,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from test_host_setup_script import KEY, _run, _sandbox, _stub, needs_sh
+from test_host_setup_script import KEY, _command_script, _run, _sandbox, _stub, needs_sh
 
 from nodvard_deck.ext.root_helpers import RootHelperFile
 from nodvard_deck.services import host_setup
@@ -383,7 +383,8 @@ def test_helpers_require_sudo_except_for_root():
 def test_with_helpers_the_script_keeps_its_shape():
     script, one_liner = build_setup_script(USER, KEY, sudo=True, helpers=[SHIELD, SYSTEM], full_sudo=True)
     assert "'" not in script and "\n\n" not in script
-    assert one_liner.count("'") == 2 and "\n" not in one_liner
+    assert _command_script(one_liner) == "; ".join(script.split("\n"))
+    assert max(len(line.encode("utf-8")) for line in one_liner.splitlines()) <= 1000
     assert script.index("NOPASSWD: ALL") < script.index("HS shield-root") < script.index("HS system-root")
     assert script.index("HS system-root") < script.index('[ -z "$F" ]'), "vor der Schlussprüfung"
     for done in (

@@ -13,7 +13,7 @@ Schalte 2FA auf dem Server niemals komplett ab. Richte stattdessen eine gezielte
 1. **Eigener Nutzer:** Verwende für Deck immer den vorgeschlagenen Benutzer `nodvard` statt deines persönlichen Nutzers oder `root`.
 2. **Nur SSH-Schlüssel, kein Passwort:** Der Einrichtungsbefehl von Deck richtet den Nutzer ohne Passwort ein. Die Anmeldung klappt nur mit dem im Tresor liegenden SSH-Schlüssel.
 3. **Ausnahme nur für diesen Nutzer:** Die 2FA-Prüfung wird nur für den Nutzer `nodvard` übersprungen. Für alle anderen Konten bleibt der zweite Faktor aktiv.
-4. **Rechte beschränken:** Belasse es bei der schlanken Variante ohne Root-Rechte oder verwende die Hilfsskripte mit Prüfsumme von Deck statt einer vollen sudo-Regel.
+4. **Rechte beschränken:** Belasse es bei der Variante ohne Root-Rechte oder verwende die Hilfsskripte mit Prüfsumme von Deck statt einer vollen sudo-Regel.
 
 ## 1. OpenSSH (sshd_config)
 
@@ -122,7 +122,7 @@ Weitere Hinweise zur Netzwerkanbindung über Tailscale findest du in [docs/13-TA
 - **Kein Passwort für nodvard vergeben:** Vergib für das Deck-Konto kein Passwort.
 - **Keine 2FA-Ausnahme für root:** Richte eine Ausnahme niemals für das Konto `root` ein. Nutze immer einen separaten Nutzer.
 - **Optionen in authorized_keys nicht entfernen:** Die vom Einrichtungsbefehl eingetragenen Einschränkungen (`restrict,pty`) schützen den Schlüssel zusätzlich.
-- **Keine unnötigen Root-Rechte:** Nutze die Hilfsskripte von Deck oder die schlanke Variante ohne Root-Rechte.
+- **Keine unnötigen Root-Rechte:** Nutze die Hilfsskripte von Deck oder die Variante ohne Root-Rechte.
 
 ## Verbindung prüfen
 

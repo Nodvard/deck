@@ -138,6 +138,17 @@ describe("Pi-hole-Seite", () => {
     expect(screen.queryByTestId("domain-form")).not.toBeInTheDocument();
   });
 
+  it("zeigt Viewern einen unklaren Blockierungszustand ohne Schutzversprechen", async () => {
+    permissions = new Set(["hosts.read"]);
+    vi.stubGlobal("fetch", mockFetch([], { ...PIHOLE, blocking: { status: "unknown", enabled: null, timer_s: null } }));
+    render(<PiholePage />);
+
+    expect(await screen.findByText("Zustand unklar")).toBeInTheDocument();
+    const blocking = within(screen.getByTestId("blocking"));
+    expect(blocking.queryByText("Werbung und Tracker werden im ganzen Netz blockiert.")).not.toBeInTheDocument();
+    expect(blocking.getByText("Pi-hole meldet keinen eindeutigen Zustand.")).toBeInTheDocument();
+  });
+
   it("zeigt Fehler mit „Erneut versuchen“", async () => {
     vi.stubGlobal("fetch", mockFetch([], { ...NOT_CONFIGURED, state: "auth_failed", message: "Pi-hole hat das Passwort abgelehnt." }));
     render(<PiholePage />);

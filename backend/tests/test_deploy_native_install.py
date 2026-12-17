@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import importlib.util
+import ipaddress
 import os
 import re
 import shutil
@@ -11,6 +12,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -146,7 +148,7 @@ def test_install_creates_release_config_data_and_service(env):
     assert (p.data, 995, 994) in env.fake.chowns
     assert stat.S_IMODE(p.env.stat().st_mode) == 0o640
     assert (p.env, 0, 994) in env.fake.chowns
-    assert "UVICORN_HOST=0.0.0.0\nUVICORN_PORT=8080\n" in p.env.read_text()
+    assert "UVICORN_HOST=127.0.0.1\nUVICORN_PORT=8080\n" in p.env.read_text()
     assert p.unit.read_text() == UNIT.read_text()
     assert stat.S_IMODE(p.unit.stat().st_mode) == 0o644
     assert (release / "install-info.json").is_file()
@@ -459,6 +461,57 @@ def test_refuses_hosts_that_are_no_ip_address(env, host):
 @posix_only
 def test_refuses_a_busy_port(env):
     _refused(env, env.make(port_free=lambda host, port: False), "schon belegt")
+
+
+def test_default_host_is_loopback_and_used_for_the_port_check(env):
+    checked = []
+    installer = env.make(port_free=lambda host, port: checked.append((host, port)) or True)
+    assert installer.host == "127.0.0.1"
+    assert installer.problems() == []
+    assert checked == [("127.0.0.1", 8080)]
+
+
+@pytest.mark.parametrize("host", [None, "192.0.2.10", "0.0.0.0", "::", "::0"])
+@pytest.mark.parametrize("check", [False, True])
+def test_cli_only_opens_all_interfaces_explicitly(inst, monkeypatch, capsys, host, check):
+    chosen = {}
+    def installer(package, **kwargs):
+        chosen.update(kwargs)
+        return SimpleNamespace(install=lambda: 0, problems=list)
+    monkeypatch.setattr(inst, "Installer", installer)
+    monkeypatch.setattr(inst.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(inst.signal, "SIGHUP", 1, raising=False)
+    argv = ["--host", host] if host is not None else []
+    assert inst.main(argv + (["--check"] if check else [])) == 0
+    assert chosen["host"] == (host or "127.0.0.1")
+    output = capsys.readouterr().out
+    assert ("allen Netzwerkschnittstellen" in output) == (host in ("0.0.0.0", "::", "::0"))
+    if host in ("0.0.0.0", "::", "::0"):
+        assert "Firewall" in output
+
+
+@pytest.mark.parametrize("options, netloc, local_only", [
+    ({}, "127.0.0.1", True),
+    ({"host": "192.0.2.10"}, "192.0.2.10", False),
+    ({"host": "::1"}, "[::1]", True),
+    ({"host": "::ffff:127.0.0.1"}, f"[{ipaddress.IPv6Address('::ffff:127.0.0.1')}]", True),
+    ({"host": "0.0.0.0"}, "<Adresse dieses Rechners>", False),
+])
+@pytest.mark.parametrize("status", ["ok", "rescue"])
+def test_ready_message_uses_the_chosen_address(inst, monkeypatch, options, netloc, local_only, status):
+    lines = []
+    monkeypatch.setattr(inst.Installer, "_setup_code", lambda self: None)
+    installer = inst.Installer(NATIVE, port=9000, health=lambda host, port: status, out=lines.append, **options)
+    if status == "ok":
+        assert installer._wait_until_ready() == 0
+        assert f"Fertig. Nodvard Deck läuft: http://{netloc}:9000" in lines
+    else:
+        assert installer._wait_until_ready() == 1
+        assert any("Notseite" in line for line in lines)
+        assert any("journalctl" in line for line in lines)
+    assert any("nur auf diesem Rechner erreichbar" in line for line in lines) is local_only
+    commands = [line for line in lines if line.lstrip().startswith("ssh -N -L ")]
+    assert commands == ([f"  ssh -N -L '127.0.0.1:9000:{netloc}:9000' BENUTZER@SERVER"] if local_only else [])
 
 
 def test_port_check_finds_a_busy_port(inst):
@@ -995,6 +1048,7 @@ def test_an_interrupt_after_the_start_keeps_the_installation_and_says_so(env):
 @pytest.mark.parametrize("host", ["fe80::1%$(id)", "fe80::1%a b", "fe80::1%eth0", "::1%lo"])
 def test_refuses_a_host_with_an_interface_zone(env, host):
     _refused(env, env.make(host=host), "Netzwerkschnittstelle")
+    assert not any("0.0.0.0" in line for line in env.fake.lines)
 
 
 def test_unit_has_the_extra_hardening():

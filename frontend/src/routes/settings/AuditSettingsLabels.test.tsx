@@ -1,4 +1,4 @@
-import { cardTable } from "../../test/mobileLayout";
+import { auditBadgeLayout, cardTable, mobileBrowserEnabled } from "../../test/mobileLayout";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
@@ -35,7 +35,7 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 function renderAudit() {
-  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><MemoryRouter><AuditSettings /></MemoryRouter></QueryClientProvider>);
+  return render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><MemoryRouter><AuditSettings /></MemoryRouter></QueryClientProvider>);
 }
 
 describe("auditActionLabel", () => {
@@ -95,4 +95,25 @@ it("390 px: Audit-Einträge und Einzelheiten bleiben in Karten", async () => {
   fireEvent.click(cell);
   await waitFor(() => expect(screen.getByText("Bestätigter Zugriff")).toBeInTheDocument());
   await cardTable(table, ["Zeitpunkt", "Vorgang", "Wer", "Ziel", "Ergebnis"]);
+}, 30000);
+
+it("Ergebnis-Abzeichen Fehlgeschlagen bricht nicht um und die Spalte hat Mindestbreite", async () => {
+  entries = [entry("f1", "login.failed", { outcome: "failure", target_type: "host", target_id: "docker-server-prod-01" })];
+  renderAudit();
+  const row = (await screen.findByText("Anmeldung fehlgeschlagen")).closest("tr")!;
+  const badge = within(row).getByText("Fehlgeschlagen");
+  const cell = badge.closest("td")!;
+  const header = screen.getByRole("columnheader", { name: "Ergebnis" });
+  expect(badge.className).toContain("whitespace-nowrap");
+  expect(cell.className).toContain("sm:min-w-[8rem]");
+  expect(cell.className).toContain("sm:whitespace-nowrap");
+  expect(cell.className).not.toContain("[overflow-wrap:anywhere]");
+  expect(header.className).toContain("sm:min-w-[8rem]");
+});
+
+it.skipIf(!mobileBrowserEnabled).each([960, 1440])("960 px und 1440 px: Protokoll-Abzeichen Fehlgeschlagen bricht bei %i px nicht um", async (width) => {
+  entries = [entry("f1", "login.failed", { outcome: "failure", target_type: "host", target_id: "docker-server-prod-01" })];
+  const { container } = renderAudit();
+  await screen.findByText("Anmeldung fehlgeschlagen");
+  await auditBadgeLayout(container, width);
 }, 30000);

@@ -3100,7 +3100,7 @@ async def test_event_handler_does_not_act_in_the_name_of_the_publisher(tmp_path,
     from nodvard_deck.core import known_actors
     from nodvard_deck.core.events import get_event_bus
 
-    _, _, ctx = _build(tmp_path, permissions=["hosts.execute"])
+    _, _, ctx = _build(tmp_path, permissions=["hosts.execute", "events.subscribe:demo.*"])
     seen: list[object] = []
 
     async def on_event(event: Event) -> None:
@@ -3264,7 +3264,7 @@ async def test_action_executed_carries_the_payload_only_for_those_who_may_see_it
 
     from nodvard_deck.core.events import get_event_bus
 
-    _, _, ctx = _build(tmp_path, ext_id=ext_id, permissions=permissions, **names)
+    _, _, ctx = _build(tmp_path, ext_id=ext_id, permissions=[*permissions, "events.subscribe:action.*"], **names)
     received: list[Event] = []
 
     async def on_event(event: Event) -> None:

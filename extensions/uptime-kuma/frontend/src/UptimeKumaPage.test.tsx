@@ -72,6 +72,7 @@ describe("Uptime-Kuma-Seite", () => {
     expect(card.getByText("Ausgefallen").closest("div")).toHaveTextContent("1");
     expect(card.getByText("Ausstehend").closest("div")).toHaveTextContent("1");
     expect(card.getByText("In Wartung").closest("div")).toHaveTextContent("0");
+    expect(card.getByText("Unbekannt").nextElementSibling).toHaveTextContent(/^0$/);
 
     const rows = screen.getAllByTestId("monitor");
     expect(rows.map((r) => within(r).getAllByText(/./)[0].textContent)).toEqual(["Router", "NAS", "Nextcloud", "Wiki"]);
@@ -115,6 +116,33 @@ describe("Uptime-Kuma-Seite", () => {
     expect(screen.getByText("Wartung")).toBeInTheDocument();
     expect(screen.getByText("Pausiert").closest("div")).toHaveTextContent("1");
     expect(screen.getByText("In Wartung").closest("div")).toHaveTextContent("1");
+    expect(screen.getByText("Unbekannt").nextElementSibling).toHaveTextContent(/^0$/);
+    expect(screen.getByText("0 von 2 laufen")).toHaveClass("text-white/70");
+    expect(screen.queryByText("alles in Ordnung")).not.toBeInTheDocument();
+  });
+
+  it("zählt laufende, pausierte und unbekannte Monitore vollständig", async () => {
+    const monitors = [monitor({ name: "Web" }), monitor({ name: "Nachtlauf", status: "paused" }), monitor({ name: "Neu", status: "unknown" })];
+    answer = () => ok(overviewOf(connection({ monitors, summary: summaryOf(monitors), outages: [] })));
+    render(<UptimeKumaPage />);
+    const card = within(await screen.findByTestId("connection-kuma"));
+
+    const values = ["Laufen", "Ausgefallen", "Ausstehend", "In Wartung", "Pausiert", "Unbekannt"].map((label) =>
+      Number(card.getByText(label).nextElementSibling?.textContent),
+    );
+    expect(values).toEqual([1, 0, 0, 0, 1, 1]);
+    expect(values.reduce((sum, value) => sum + value, 0)).toBe(monitors.length);
+    expect(card.getAllByTestId("monitor")).toHaveLength(3);
+    expect(card.getByText("unbekannt")).toBeInTheDocument();
+    expect(card.getByText("Unbekannt").nextElementSibling).toHaveClass("text-amber-300");
+  });
+
+  it.each(["unknown", "neuer-zustand"])("warnt im Kopf bei einem Monitor mit Zustand %s", async (status) => {
+    const monitors = [monitor({ name: "Web" }), monitor({ name: "Nachtlauf", status: "paused" }), monitor({ name: "Neu", status })];
+    answer = () => ok(overviewOf(connection({ monitors, summary: summaryOf(monitors), outages: [] })));
+    render(<UptimeKumaPage />);
+
+    expect(await screen.findByText("1 von 3 laufen")).toHaveClass("text-amber-300");
     expect(screen.queryByText("alles in Ordnung")).not.toBeInTheDocument();
   });
 

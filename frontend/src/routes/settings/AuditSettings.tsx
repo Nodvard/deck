@@ -379,7 +379,7 @@ export function AuditSettings(): JSX.Element {
       </div>
 
       <div className="panel p-3 sm:p-0">
-        <table role="table" className={`${CARD_TABLE} text-left text-left text-sm`}>
+        <table role="table" className={`${CARD_TABLE} text-left text-sm`}>
           <thead role="rowgroup" className={`${CARD_HEAD} border-b border-white/[0.06] text-xs text-white/40`}>
             <tr>
               <th className="w-6 px-3 py-2.5" />
@@ -387,7 +387,7 @@ export function AuditSettings(): JSX.Element {
               <th className="px-3 py-2.5 font-medium">Vorgang</th>
               <th className="px-3 py-2.5 font-medium">Wer</th>
               <th className="px-3 py-2.5 font-medium">Ziel</th>
-              <th className="px-3 py-2.5 font-medium">Ergebnis</th>
+              <th className="whitespace-nowrap px-3 py-2.5 font-medium sm:min-w-[8rem]">Ergebnis</th>
             </tr>
           </thead>
           <tbody role="rowgroup" className={CARD_BODY}>
@@ -401,8 +401,8 @@ export function AuditSettings(): JSX.Element {
                     <span className="block" title={auditActionLabel(e.action) ? e.action : undefined}>{auditActionLabel(e.action) ?? e.action}</span>
                   </td>
                   <td data-label="Wer" role="cell" className={`${CARD_CELL} min-w-0 [overflow-wrap:anywhere] sm:px-3 sm:py-2 text-white/70`}>{actorName(e)}</td>
-                  <td data-label="Ziel" role="cell" className={`${CARD_CELL} min-w-0 [overflow-wrap:anywhere] sm:max-w-[16rem] sm:truncate sm:px-3 sm:py-2 text-white/60`} title={e.target_id ?? undefined}>{targetText(e, { users: userNames, hosts: hostNames, extension: extensionLabel })}</td>
-                  <td data-label="Ergebnis" role="cell" className={`${CARD_CELL} min-w-0 [overflow-wrap:anywhere] sm:px-3 sm:py-2`}><Badge tone={OUTCOME_TONE[e.outcome] ?? "neutral"}>{OUTCOME_LABELS[e.outcome] ?? e.outcome}</Badge></td>
+                  <td data-label="Ziel" role="cell" className={`${CARD_CELL} min-w-0 [overflow-wrap:anywhere] sm:max-w-[10rem] lg:max-w-[16rem] sm:truncate sm:px-3 sm:py-2 text-white/60`} title={e.target_id ?? undefined}>{targetText(e, { users: userNames, hosts: hostNames, extension: extensionLabel })}</td>
+                  <td data-label="Ergebnis" role="cell" className={`${CARD_CELL} min-w-0 sm:min-w-[8rem] sm:whitespace-nowrap sm:px-3 sm:py-2`}><Badge tone={OUTCOME_TONE[e.outcome] ?? "neutral"}>{OUTCOME_LABELS[e.outcome] ?? e.outcome}</Badge></td>
                 </tr>
                 {open === e.id && (
                   <tr role="row" className={`${CARD_ROW} bg-black/20`}>

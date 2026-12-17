@@ -24,9 +24,9 @@ Für die interne Bewertung gilt die zusätzliche Erlaubnis in [LICENSE-ZUSATZ.md
 
 Ja, solange dein Zweck und deine Weitergabe nicht-kommerziell bleiben. Die Lizenz erlaubt dir, den Code anzupassen und Kopien sowie abgeleitete Werke weiterzugeben. Jeder Empfänger muss ein Exemplar der Lizenzbedingungen oder deren URL sowie den vorgeschriebenen Urheberrechtshinweis erhalten: `Required Notice: Copyright (c) 2026 Nico Benks (https://github.com/nodvard/deck)`.
 
-## 8. Warum wird Nodvard Deck nicht als „Open Source“ bezeichnet?
+## 8. Welche Lizenz gilt und ist der Quelltext einsehbar?
 
-Nodvard Deck steht unter der PolyForm Noncommercial License 1.0.0. Der Quelltext ist vollständig einsehbar und die private Nutzung ist für dich kostenlos. Die Lizenz schließt eine kommerzielle Nutzung ohne gesonderte Erlaubnis aus. Deshalb beschreibt sich Nodvard Deck präzise so: Quelltext einsehbar, kostenlos für die private Nutzung.
+Nodvard Deck steht unter der PolyForm Noncommercial License 1.0.0. Du kannst den Quelltext einsehen und Deck privat kostenlos nutzen. Kommerzielle Nutzung braucht eine gesonderte Erlaubnis.
 
 ## 10. Sind diese FAQ verbindlich und stellen sie Rechtsrat dar?
 

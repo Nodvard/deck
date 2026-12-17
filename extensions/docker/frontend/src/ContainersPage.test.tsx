@@ -199,24 +199,23 @@ describe("ContainersPage", () => {
     );
   });
 
-  it("Handy: jede Zeile wird zur Karte (Tabelle ohne Spaltenköpfe, Werte mit Beschriftung, Knöpfe in der Karte)", async () => {
+  it("Handy und schmale Ansicht: jede Zeile wird unter 1280 px zur Karte mit allen Aktionen", async () => {
     vi.stubGlobal("fetch", mockFetch());
     render(<ContainersPage />);
     await screen.findByText("nginx");
     const row = screen.getByTestId("row-h1:nginx");
-    // Ab 900 px Breite bleibt es die Tabelle; darunter liegen die Zellen untereinander in einer Karte.
-    expect(row.className).toContain("max-[899px]:flex");
-    expect(row.className).toContain("max-[899px]:flex-wrap");
+    expect(row.className).toContain("max-xl:flex");
+    expect(row.className).toContain("max-xl:flex-wrap");
     const table = row.closest("table")!;
-    expect(table.className).toContain("max-[899px]:block");
-    expect(table.querySelector("thead")!.className).toContain("max-[899px]:hidden");
+    expect(table.className).toContain("max-xl:block");
+    expect(table.querySelector("thead")!.className).toContain("max-xl:hidden");
     expect(screen.getByTestId("cpu-h1:nginx")).toHaveAttribute("data-label", "CPU");
     expect(screen.getByTestId("mem-h1:nginx")).toHaveAttribute("data-label", "RAM");
-    // Die Knöpfe sind Teil derselben Karte (kein seitliches Wischen nötig) und am Handy größer.
-    const details = within(row).getByRole("button", { name: "Details" });
-    expect(details.className).toContain("max-[899px]:py-2");
+    const restart = within(row).getByRole("button", { name: "Neustart" });
+    expect(restart.className).toContain("max-[899px]:py-2");
+    expect(within(row).getByTestId("more-h1:nginx").querySelector("summary")?.className).toContain("max-[899px]:py-2");
     expect(within(row).getByRole("button", { name: "Logs" })).toBeInTheDocument();
-    expect(within(row).getByRole("button", { name: "Neustart" })).toBeInTheDocument();
+    expect(within(row).getByRole("button", { name: "Details" })).toBeInTheDocument();
   });
 
   async function renderLongContainer() {
@@ -234,29 +233,79 @@ describe("ContainersPage", () => {
     return { ...view, row, longImage };
   }
 
-  it("setzt Spaltenbreiten, Textumbruch und den Scrollbereich der Containertabelle", async () => {
+  it("setzt Spaltenbreiten, einzeilige gerahmte Aktionen und bündelt seltene Aktionen im Menü", async () => {
     const { row, longImage } = await renderLongContainer();
     const table = row.closest("table")!;
-    const scroll = screen.getByTestId("container-table-scroll-h1");
-    expect(scroll.className).toContain("overflow-x-auto");
-    expect(scroll.parentElement?.className).not.toContain("overflow-x-auto");
-    expect(table.className).toContain("md:min-w-[68rem]");
-    expect(table.className).toContain("md:table-fixed");
+    expect(table.className).toContain("xl:table-fixed");
+    expect(table.className).toContain("max-xl:block");
     expect([...table.querySelectorAll("col")].map((col) => col.className)).toEqual([
-      "w-[14rem]", "w-[7rem]", "w-[12rem]", "w-[9rem]", "w-[4.5rem]", "w-[5.5rem]", "w-[16rem]",
+      "", "w-[6.5rem]", "w-[9.5rem]", "w-[8.5rem]", "w-[4rem]", "w-[4.75rem]", "w-[19.5rem]",
     ]);
     expect(screen.getByText(longImage).closest("td")?.className).toContain("break-words");
-    expect(within(row).getByRole("button", { name: "Neustart" })).toBeVisible();
-    expect(within(row).getByRole("button", { name: "Stoppen" })).toBeVisible();
-    expect(within(row).getByRole("button", { name: "Details" })).toBeVisible();
-    expect(within(row).getByRole("button", { name: "Logs" })).toBeVisible();
+    const actionsCell = row.querySelector("td:last-child")!;
+    const actionsRow = actionsCell.firstElementChild!;
+    expect(actionsRow.className).toContain("xl:flex-nowrap");
+    const directButtons = within(row).getAllByRole("button").filter((button) => !button.closest("details"));
+    expect(directButtons.map((button) => button.textContent)).toEqual(["Neustart", "Stoppen", "Logs"]);
+    for (const button of directButtons) {
+      expect(button.className).toContain("border");
+      expect(button.className).toContain("whitespace-nowrap");
+    }
+    const more = within(row).getByTestId("more-h1:long");
+    expect(more.querySelector("summary")?.className).toContain("border");
+    expect(more.querySelector("summary")?.className).toContain("whitespace-nowrap");
+    expect(within(more).getByRole("button", { name: "Details" })).toBeInTheDocument();
+    expect(within(more).getByRole("link", { name: "Konsole" })).toBeInTheDocument();
+    expect(within(more).getByRole("link", { name: "Öffnen" })).toBeInTheDocument();
+    expect(within(more).getByRole("button", { name: "Adresse" })).toBeInTheDocument();
     expect(screen.getAllByRole("columnheader").map((header) => header.textContent)).toEqual([
       "Container", "Zustand", "Status/Laufzeit", "Image-Update", "CPU", "RAM", "Aktionen",
     ]);
   });
 
+  it("sortiert die Containerkarten in beide Richtungen und setzt die Reihenfolge zurück", async () => {
+    vi.stubGlobal("fetch", mockFetch());
+    render(<ContainersPage />);
+    const nginx = await screen.findByTestId("row-h1:nginx");
+    const table = within(nginx.closest("table")!);
+    const order = () => table.getAllByTestId(/^row-/).map((row) => row.dataset.testid);
+    const sort = screen.getByRole("combobox", { name: "Container sortieren" });
+    const original = ["row-h1:nginx", "row-h1:worker", "row-h1:nodvard-deck-1"];
+    expect(order()).toEqual(original);
+
+    for (const label of ["Container", "Zustand", "Status/Laufzeit", "CPU", "RAM"]) {
+      expect(within(sort).getByRole("option", { name: `${label} aufsteigend` })).toBeInTheDocument();
+      expect(within(sort).getByRole("option", { name: `${label} absteigend` })).toBeInTheDocument();
+    }
+
+    fireEvent.change(sort, { target: { value: "name:ascending" } });
+    expect(order()).toEqual(["row-h1:nginx", "row-h1:nodvard-deck-1", "row-h1:worker"]);
+    expect(table.getByRole("columnheader", { name: "Container" })).toHaveAttribute("aria-sort", "ascending");
+
+    fireEvent.change(sort, { target: { value: "name:descending" } });
+    expect(order()).toEqual(["row-h1:worker", "row-h1:nodvard-deck-1", "row-h1:nginx"]);
+    fireEvent.click(table.getByRole("button", { name: "Container" }));
+    expect(order()).toEqual(original);
+    expect(sort).toHaveValue("");
+  });
+
+  it("gestoppter Container: Starten und Logs direkt mit Rahmen, Adresse und Löschen im Menü", async () => {
+    vi.stubGlobal("fetch", mockFetch());
+    render(<ContainersPage />);
+    const row = await screen.findByTestId("row-h1:worker");
+    const directButtons = within(row).getAllByRole("button").filter((button) => !button.closest("details"));
+    expect(directButtons.map((button) => button.textContent)).toEqual(["Starten", "Logs"]);
+    for (const button of directButtons) expect(button.className).toContain("border");
+    const more = within(row).getByTestId("more-h1:worker");
+    expect(within(more).getByRole("button", { name: "Details" })).toBeInTheDocument();
+    expect(within(more).getByRole("button", { name: "Adresse" })).toBeInTheDocument();
+    expect(within(more).getByRole("button", { name: "Löschen" })).toBeInTheDocument();
+    fireEvent.click(within(more).getByRole("button", { name: "Adresse" }));
+    expect(await screen.findByText(/Adresse, die „Öffnen“ und die Kachel aufrufen/)).toBeInTheDocument();
+  });
+
   const browserEnabled = (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env.DECK_MOBILE_BROWSER;
-  it.skipIf(!browserEnabled).each([390, 768, 899, 900, 1024, 1440])("Tabellenlayout bei %i px: Texte überlappen nicht und Aktionen sind erreichbar", async (width) => {
+  it.skipIf(!browserEnabled).each([390, 768, 899, 900, 960, 1024, 1280, 1440])("Tabellenlayout bei %i px: Texte überlappen nicht und Aktionen sind erreichbar", async (width) => {
     const { container } = await renderLongContainer();
     await containerTableLayout(container, width);
   }, 30000);
@@ -1404,6 +1453,22 @@ describe("ContainersPage -- Image-Update einspielen", () => {
       vi.useRealTimers();
     }
   });
+
+  it.each([
+    ["laufenden", { applying: { "h1:nginx": { phase: "pull", started_at: "2026-09-30T07:00:00+00:00", run_id: "imgupd_0123456789abcdef" } } }, /Update läuft – lädt Image/],
+    ["abgeschlossenen", { applied: { "h1:nginx": { ok: true, summary: "nginx aktualisiert", finished_at: "2026-09-30T07:01:00+00:00" } } }, /eingespielt/],
+  ] satisfies [string, Omit<Server, "data">, RegExp][])(
+    "zeigt den %s Update-Stand in der Karte ohne Prüfergebnis",
+    async (_state, update, message) => {
+      vi.stubGlobal("fetch", serverFetch([], { data: {}, ...update }));
+      render(<ContainersPage />);
+
+      const action = await screen.findByTestId("image-action-h1:nginx");
+      expect(action).toHaveTextContent(message);
+      expect(action.closest("td")).not.toHaveClass("max-xl:hidden");
+      expect(screen.getByTestId("image-h1:worker").closest("td")).toHaveClass("max-xl:hidden");
+    },
+  );
 
   it("ein fehlgeschlagenes Update steht in der Spalte, der Knopf bleibt für einen neuen Versuch", async () => {
     await open({

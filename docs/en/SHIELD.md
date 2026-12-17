@@ -23,8 +23,10 @@ Debian matches use the distribution codename; Ubuntu uses the official JSON data
 Ubuntu Pro/ESM data is kept separate from regular Ubuntu packages. Releases for which only Pro data remains
 are reported as unsupported. For Ubuntu, Shield also processes larger security archives and limits the memory used by
 individual entries. If data for an Ubuntu release is missing, exceeds its memory limit or takes too long to unpack, the
-archive remains available for other servers; on an abort, Shield states the reason and what you can do. If the archive
-is damaged or contains invalid version data for an installed package, Shield downloads it again on the next check.
+archive remains available for other servers; on an abort, Shield states the reason and what you can do. If a cached
+archive contains invalid advisories, Shield tries downloading it again during the same check. If the download fails,
+Shield keeps the readable findings. If a newly downloaded archive still contains invalid advisories, Shield uses the
+readable data until the next regular refresh. Shield downloads a damaged archive again on the next check.
 RHEL 8 and 9 use OVAL including unfixed vulnerabilities; RHEL 10 and later use
 published CSAF security advisories. Those advisories do not fully cover unfixed vulnerabilities.
 OVAL rules that cannot be evaluated from package inventory and ambiguous product variants are reported as
@@ -137,10 +139,15 @@ fails, Shield keeps the stored state and shows the error in the security tile an
 Select a provider under **Settings → Extensions → Nodvard Shield**.
 **Ollama (local)** remains the default. For OpenRouter, vLLM or llama.cpp, select
 **OpenAI-compatible** (`openai_compat`) and enter the base URL and exact model name.
-A local server might use `http://127.0.0.1:8080/v1`. Inside a container, `127.0.0.1` refers to
-the Deck container itself. Use an address reachable from Deck there. The provider must support
-`POST /v1/chat/completions` without streaming. An existing `/v1` is not appended twice;
-provider prefixes before `/v1` are preserved.
+A service in the same network namespace as Deck can use a URL such as `http://127.0.0.1:8080/v1`.
+Within the loopback range, Shield can reach only `127.0.0.1` and `::1`. If your hostname resolves
+to `127.0.1.1` via `/etc/hosts` (as is common on Debian), Shield blocks the connection. Use one
+of the two allowed addresses if the service listens there. If Deck runs in a container, these
+addresses refer to that container's network namespace. Use HTTPS over your home network to encrypt
+the API key in transit.
+
+The provider must support `POST /v1/chat/completions` without streaming. An existing `/v1` is not
+appended twice; provider prefixes before `/v1` are preserved.
 
 Store the token in the matching **vault field**, never in the base URL or model name.
 Local providers without authentication do not need a token. A provider's primary and fallback
@@ -158,8 +165,11 @@ Testing requires permission to change settings.
 A public base URL automatically shows **Daten verlassen dein Netz** ("Data leaves your network").
 This also applies to a public fallback server. The notice is omitted for localhost, private IP
 networks and Tailscale names. It describes the configured address rather than verifying the
-provider: a private server can also forward requests. The selected provider receives the current
-request and the server or container data included in it. Before using an external provider,
+provider: a private server can also forward requests. The configured primary or fallback server
+receives the current request and the server or container data assembled for it, including server
+names and, for container analysis, log excerpts. The entire Deck database is not sent for this
+purpose. A stored provider token is used for authentication. Without a configured address, no
+request is made. With external providers, this data leaves your network. Before using a provider,
 consider which data you want to send there.
 
 ## Fail2ban settings per server

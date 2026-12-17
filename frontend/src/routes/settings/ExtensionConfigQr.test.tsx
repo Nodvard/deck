@@ -3,6 +3,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { GlobalDialogs } from "../../components/GlobalDialogs";
+import { qrPath } from "../../components/QrCode";
 import { useAuthStore } from "../../state/auth";
 import { ExtensionConfigPage } from "./ExtensionConfigPage";
 
@@ -78,6 +79,24 @@ describe("QR-Code (x-qr-url)", () => {
     const headings = screen.getAllByRole("heading", { level: 3 }).map((h) => h.textContent);
     expect(headings.indexOf("Einstellungen")).toBeLessThan(headings.indexOf("QR-Code"));
     expect(headings.indexOf("QR-Code")).toBeLessThan(headings.indexOf("Verbindung"));
+  });
+
+  it("verwendet die Themenadresse und den eigenen Hinweis für den QR-Code", async () => {
+    const qrUrl = "https://ntfy.example.org/nodvard-abc";
+    const qrText = "Öffne die Themenadresse im Browser.";
+    mockApi({
+      "GET /extensions/demo": () => ext(),
+      "GET /extensions/demo/settings": () => settings(),
+      [`GET ${QR_PATH}`]: () => ({
+        url: LINK, text: "Öffne die ntfy-App.", error: null, qr_url: qrUrl, qr_text: qrText,
+      }),
+    });
+    renderConfig();
+    const svg = await screen.findByRole("img", { name: "QR-Code" });
+    expect(screen.getByText(qrText)).toBeInTheDocument();
+    expect(screen.queryByText("Öffne die ntfy-App.")).toBeNull();
+    expect(screen.getByTestId("qr-link")).toHaveTextContent(qrUrl);
+    expect(svg.querySelector("path")).toHaveAttribute("d", qrPath(qrUrl)!.path);
   });
 
   it("zeigt bei `error` den Satz statt eines Codes", async () => {

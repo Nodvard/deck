@@ -15,7 +15,7 @@ It is switched on like any other module ([first setup, section 4](FIRST-SETUP.md
 ## Setting up
 
 **Account:** Create a separate DSM account just for Nodvard Deck (Control Panel → User & Group) and enter it in the
-module's settings; the password goes into the vault. To be honest: DSM only hands out storage, load, updates and
+module's settings; the password goes into the vault. DSM only hands out storage, load, updates and
 Hyper Backup to accounts in the **"administrators"** group. An account outside that group works, but the page then
 only shows what it may read and says for each part that rights are missing. Since the account is an administrator,
 give it a long password of its own that you use nowhere else.
@@ -54,7 +54,7 @@ old vault entry „synology-password“ stay as they were, so a step back to the
 long as the device „synology“ is in the list, the old entry stays in the vault; it belongs to the module and cannot be
 deleted there on its own. If you later remove the device „synology“ or rename it, Nodvard Deck deletes the old entry
 with it, and there is no way back to the older version after that. From now on you enter a new password at the device
-„synology“. More devices simply get added.
+„synology“. You can add more devices.
 
 ## Wrong password
 

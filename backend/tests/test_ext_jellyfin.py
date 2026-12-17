@@ -600,6 +600,7 @@ async def test_connection_without_key_is_not_configured(client, db_session, test
     assert connection["state"] == "not_configured"
     assert connection["message"] == "Für jf fehlt der API-Schlüssel. Unter Einstellungen → Erweiterungen → Jellyfin eintragen."
     assert (connection["playbacks"], connection["playback_count"], connection["counts"], connection["latest"]) == (None, None, None, None)
+    assert connection["transcoding_count"] is None
     rows = (await _widget(client, headers))["data"]
     assert rows == [{"title": "jf: nicht eingerichtet", "subtitle": connection["message"], "label": "nicht eingerichtet", "tone": "neutral"}]
     assert fake.requests == []
@@ -652,6 +653,7 @@ async def test_full_overview_shows_server_playbacks_libraries_and_new_media(clie
     assert (connection["name"], connection["url"], connection["state"], connection["message"]) == ("jf", BASE, "ok", None)
     assert (connection["server_name"], connection["version"], connection["problems"]) == ("Heimkino", "10.10.7", [])
     assert connection["playback_count"] == 2
+    assert connection["transcoding_count"] == 1
     assert [(p["user"], p["title"], p["transcoding"], p["paused"], p["progress_percent"]) for p in connection["playbacks"]] == [
         ("anna", "Der Beispielfilm", False, False, 25), ("ben", "Der Besuch", True, True, 33),
     ]
@@ -719,6 +721,7 @@ async def test_a_base_path_in_the_address_is_kept(client, db_session, test_setti
     })
     connection = _only(await _overview(client, headers))
     assert connection["state"] == "ok" and connection["playbacks"] == [] and connection["latest"] == []
+    assert (connection["playback_count"], connection["transcoding_count"]) == (0, 0)
     assert sorted(fake.paths()) == ["/jellyfin/Items", "/jellyfin/Items/Counts", "/jellyfin/Sessions", "/jellyfin/System/Info"]
 
 
@@ -771,6 +774,49 @@ async def test_widget_shows_at_most_ten_rows_and_says_how_many_playbacks_are_mis
 
 
 @pytest.mark.asyncio
+async def test_overview_counts_transcoding_playbacks_beyond_the_row_limit(client, db_session, test_settings):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    fake.sessions = [_session(f"u{i:03d}", f"Film {i}") for i in range(50)]
+    fake.sessions.append(_session("z", "Ausgeblendeter Film", PlayMethod="Transcode"))
+
+    body = await _overview(client, headers)
+    connection = _only(body)
+    assert connection["playback_count"] == 51 and len(connection["playbacks"]) == 50
+    assert not any(p["transcoding"] for p in connection["playbacks"])
+    assert body["summary"] == {"connections": 1, "playing": 51, "transcoding": 1}
+    assert connection["transcoding_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_widget_counts_transcoding_playbacks_beyond_the_row_limit(client, db_session, test_settings):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    fake.sessions = [_session(f"u{i:03d}", f"Film {i}") for i in range(50)]
+    fake.sessions.append(_session("z", "Ausgeblendeter Film", PlayMethod="Transcode"))
+
+    widget = await _widget(client, headers)
+    rows = widget["data"]
+    assert len(rows) == jf_widgets.MAX_ROWS
+    assert rows == [
+        *[
+            {"title": f"Film {i}", "subtitle": f"u{i:03d} · Gerät u{i:03d} · 50 %", "label": "läuft", "tone": "good"}
+            for i in range(8)
+        ],
+        {
+            "title": "… und 43 weitere Wiedergaben", "subtitle": "Alle stehen auf der Seite „Jellyfin“.",
+            "label": "–", "tone": "neutral",
+        },
+        {
+            "title": "Jellyfin 10.10.7",
+            "subtitle": "jf · Heimkino · 51 Wiedergaben (1 transkodiert) · 482 Filme, 37 Serien, 1.296 Folgen, 318 Alben",
+            "label": "51 laufen", "tone": "good",
+        },
+    ]
+    assert widget["meta"] == {"connections": 1, "playing": 51, "transcoding": 1}
+
+
+@pytest.mark.asyncio
 async def test_widget_with_many_connections_stays_within_ten_rows(client, db_session, test_settings):
     headers, _ = await _enable(client, db_session, test_settings)
     await _configure(client, headers, *[_connection(f"jf{i}") for i in range(7)])
@@ -803,6 +849,7 @@ async def test_one_failing_part_does_not_hide_the_others(client, db_session, tes
     connection = _only(await _overview(client, headers))
     assert connection["state"] == "ok" and connection["message"] is None
     assert (connection["playbacks"], connection["playback_count"]) == (None, None)
+    assert connection["transcoding_count"] is None
     assert connection["counts"]["movies"] == 482 and len(connection["latest"]) == 5
     assert connection["problems"] == ["Laufende Wiedergaben: Jellyfin „jf“ meldet einen Fehler (HTTP 500). Schau in das Protokoll von Jellyfin."]
     rows = (await _widget(client, headers))["data"]
@@ -1466,7 +1513,7 @@ def test_openapi_describes_the_overview_with_typed_fields():
     assert set(schema["properties"]) == {"connections", "summary"}
     assert set(schema["$defs"]) >= {"Connection", "LatestItem", "LibraryCounts", "Playback", "Summary"}
     assert set(schema["$defs"]["Connection"]["properties"]) == {
-        "name", "url", "state", "message", "server_name", "version", "playback_count", "playbacks", "counts", "latest", "problems",
+        "name", "url", "state", "message", "server_name", "version", "playback_count", "transcoding_count", "playbacks", "counts", "latest", "problems",
     }
     media = {"title", "kind", "series", "season", "episode", "artist", "year"}
     assert set(schema["$defs"]["Playback"]["properties"]) == media | {"user", "device", "client", "play_method", "transcoding", "progress_percent", "paused"}

@@ -15,8 +15,10 @@ import re
 import secrets
 import stat as statmod
 import time
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from itertools import chain
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -139,41 +141,43 @@ def _sensitive(path: str) -> bool:
     return path == "/" or _under(path, _SENSITIVE_DIRS) or any(root.startswith(path + "/") for root in _SENSITIVE_DIRS)
 
 
-def _path_warning(who: str, raw: Any, verb: str = "bindet", *, read_only: bool = False) -> str | None:
+def _path_warning(who: str, raw: str, verb: str, show_path: Callable[[str], str], *, read_only: bool) -> str | None:
     """Ein Satz, wenn ein Pfad vom Server Docker selbst oder einen Systemordner in den Container bringt."""
-    if not isinstance(raw, str) or not raw.startswith("/"):
-        return None
     path = _host_path(raw)
-    if path.endswith(_SOCKETS):
-        return f"{who} bekommt Zugriff auf {posixpath.basename(path)}; wer den Container steuert, steuert damit den Server."
+    if socket := next((name for name in _SOCKETS if path.endswith(name)), None):
+        shown = posixpath.basename(show_path(raw))
+        return f"{who} bekommt Zugriff auf {shown if shown.endswith(socket) else socket}; wer den Container steuert, steuert damit den Server."
     if not _sensitive(path):
         return None
+    shown = show_path(raw)
     if verb != "bindet":
-        return f"{who} {verb} {path} vom Server."
+        return f"{who} {verb} {shown} vom Server."
     # Lesend oder schreibend steht im Satz, damit das Freigeben von Schreibrechten als neue Warnung zählt.
-    return f"{who} bindet {path} vom Server ein{' (nur lesend)' if read_only else ''}."
+    return f"{who} bindet {shown} vom Server ein{' (nur lesend)' if read_only else ''}."
 
 
 def _roots(extra: tuple[str, ...]) -> tuple[str, ...]:
     return (*_DATA_ROOTS, *(_host_path(r) for r in extra if r.startswith("/") and _host_path(r) != "/"))
 
 
-def _outside_warning(who: str, raw: Any, verb: str, roots: tuple[str, ...], resolved: dict[str, str] | None, *, read_only: bool = False) -> str | None:
+def _outside_warning(who: str, raw: Any, verb: str, roots: tuple[str, ...], resolved: dict[str, str] | None,
+                     show_path: Callable[[str], str], *, read_only: bool = False) -> str | None:
     """Ein Pfad gilt nur als unbedenklich, wenn er und sein tatsächliches Ziel auf dem Server in einem Datenordner liegen."""
     if not isinstance(raw, str) or not raw.startswith("/"):
         return None
     path = _host_path(raw)
-    real = _host_path(resolved[path]) if resolved and path in resolved else path
-    for candidate in (path, real):
-        if line := _path_warning(who, candidate, verb, read_only=read_only):
+    real_raw = resolved.get(path, raw) if resolved else raw
+    real = _host_path(real_raw)
+    for candidate in (raw, real_raw):
+        if line := _path_warning(who, candidate, verb, show_path, read_only=read_only):
             return line
     if _under(path, _HARMLESS) and _under(real, _HARMLESS):
         return None
     ro = " (nur lesend)" if read_only else ""
     if real != path and not _under(real, roots):
-        return f"{who} {verb} {path}, das auf dem Server auf {real} zeigt, {OUTSIDE_DATA}{ro}."
+        return f"{who} {verb} {show_path(raw)}, das auf dem Server auf {show_path(real_raw)} zeigt, {OUTSIDE_DATA}{ro}."
     if not _under(path, roots):
-        return f"{who} {verb} {path} vom Server, {OUTSIDE_DATA}{ro}."
+        return f"{who} {verb} {show_path(raw)} vom Server, {OUTSIDE_DATA}{ro}."
     return None
 
 
@@ -189,87 +193,87 @@ def _shares_with_others(key: str, value: Any, own: set[str]) -> bool:
     return value.startswith("container:") or (value.startswith("service:") and value.removeprefix("service:") not in own)
 
 
-def _service_findings(name: str, svc: dict[str, Any], roots: tuple[str, ...], resolved: dict[str, str] | None, own: set[str]) -> list[str]:
-    found: list[str] = []
+def _service_findings(name: str, svc: dict[str, Any], roots: tuple[str, ...], resolved: dict[str, str] | None, own: set[str],
+                      show_path: Callable[[str], str]) -> Iterator[str]:
     who = f"„{name}“"
     for key in sorted(set(svc) - _SAFE_SERVICE_KEYS - _CHECKED_SERVICE_KEYS):
         if not key.startswith("x-"):
-            found.append(f"{who} nutzt die unbekannte Einstellung „{key}“; was nicht als harmlos bekannt ist, gilt als riskant.")
+            yield f"{who} nutzt die unbekannte Einstellung „{key}“; was nicht als harmlos bekannt ist, gilt als riskant."
     if svc.get("privileged") is True:
-        found.append(f"{who} bekommt alle Rechte des Servers (privileged).")
+        yield f"{who} bekommt alle Rechte des Servers (privileged)."
     for key, what in _SHARED.items():
         if svc.get(key) == "host":
-            found.append(f"{who} teilt {what} mit dem Server ({key}: host).")
+            yield f"{who} teilt {what} mit dem Server ({key}: host)."
         elif _shares_with_others(key, svc.get(key), own):
-            found.append(f"{who} teilt {what} mit einem anderen Container ({key}: {svc[key]}).")
+            yield f"{who} teilt {what} mit einem anderen Container ({key}: {svc[key]})."
     caps = {str(c).upper().removeprefix("CAP_") for c in svc.get("cap_add") or [] if isinstance(c, str)}
     if caps & _RISKY_CAPS:
-        found.append(f"{who} bekommt besondere Rechte: {', '.join(sorted(caps & _RISKY_CAPS))} (cap_add).")
+        yield f"{who} bekommt besondere Rechte: {', '.join(sorted(caps & _RISKY_CAPS))} (cap_add)."
     for opt in svc.get("security_opt") or []:
         if not isinstance(opt, str):
             continue
         if opt.replace("=", ":", 1) in _UNCONFINED:
-            found.append(f"{who} schaltet einen Schutz ab ({opt}).")
+            yield f"{who} schaltet einen Schutz ab ({opt})."
         elif opt not in _SAFE_SECURITY_OPT:
-            found.append(f"{who} ändert eine Schutzeinstellung ({opt}).")
-    for hook in (*(svc.get("post_start") or []), *(svc.get("pre_stop") or [])):
+            yield f"{who} ändert eine Schutzeinstellung ({opt})."
+    for hook in chain(svc.get("post_start") or [], svc.get("pre_stop") or []):
         if isinstance(hook, dict) and hook.get("privileged") is True:
-            found.append(f"{who} führt einen Befehl mit allen Rechten des Servers aus (post_start oder pre_stop mit privileged).")
+            yield f"{who} führt einen Befehl mit allen Rechten des Servers aus (post_start oder pre_stop mit privileged)."
     build = svc.get("build")
     if isinstance(build, dict):
         for key in sorted(set(build) - _SAFE_BUILD_KEYS):
-            found.append(f"{who} baut sein Image mit der Einstellung „{key}“ (build); die gilt als riskant.")
+            yield f"{who} baut sein Image mit der Einstellung „{key}“ (build); die gilt als riskant."
         for key in ("context", "dockerfile"):
-            if line := _outside_warning(who, build.get(key), "baut sein Image aus", roots, resolved):
-                found.append(line)
+            if line := _outside_warning(who, build.get(key), "baut sein Image aus", roots, resolved, show_path):
+                yield line
     for volume in svc.get("volumes") or []:
         if not isinstance(volume, dict) or volume.get("type") != "bind":
             continue
-        if line := _outside_warning(who, volume.get("source"), "bindet", roots, resolved, read_only=volume.get("read_only") is True):
-            found.append(line)
+        if line := _outside_warning(who, volume.get("source"), "bindet", roots, resolved, show_path, read_only=volume.get("read_only") is True):
+            yield line
     for device in svc.get("devices") or []:
         source = _device(device)
         if source and source.startswith("/"):
             path = _host_path(source)
             if not _under(path, _HARMLESS) and not path.startswith(_HARMLESS_DEVICES):
-                found.append(f"{who} bekommt das Gerät {path} des Servers (devices).")
+                yield f"{who} bekommt das Gerät {show_path(source)} des Servers (devices)."
     if svc.get("volumes_from"):
-        found.append(f"{who} übernimmt alle Ordner anderer Container (volumes_from).")
+        yield f"{who} übernimmt alle Ordner anderer Container (volumes_from)."
     if svc.get("device_cgroup_rules"):
-        found.append(f"{who} bekommt Zugriff auf Geräte des Servers (device_cgroup_rules).")
+        yield f"{who} bekommt Zugriff auf Geräte des Servers (device_cgroup_rules)."
     provider = svc.get("provider")
     if isinstance(provider, dict) and provider.get("type"):
-        found.append(f"{who} startet beim Anwenden ein Programm direkt auf dem Server, außerhalb jedes Containers (provider: {provider['type']}).")
-    return found
+        yield f"{who} startet beim Anwenden ein Programm direkt auf dem Server, außerhalb jedes Containers (provider: {provider['type']})."
 
 
-def _volume_findings(name: str, entry: dict[str, Any], project: Any, roots: tuple[str, ...], resolved: dict[str, str] | None, flag_external: bool) -> list[str]:
+def _volume_findings(name: str, entry: dict[str, Any], project: Any, roots: tuple[str, ...], resolved: dict[str, str] | None,
+                     flag_external: bool, show_path: Callable[[str], str]) -> Iterator[str]:
     label = f"Das Volume „{name}“"
     if entry.get("external"):
-        if not flag_external:
-            return []
-        return [f"{label} ist ein vorhandenes Volume des Servers, dessen Inhalt diese Datei nicht festlegt (external)."]
-    found: list[str] = []
+        if flag_external:
+            yield f"{label} ist ein vorhandenes Volume des Servers, dessen Inhalt diese Datei nicht festlegt (external)."
+        return
     served = entry.get("name")
     if isinstance(project, str) and isinstance(served, str) and not served.startswith(f"{project}_"):
-        found.append(f"{label} nutzt den festen Namen „{served}“, den auch andere Stacks verwenden können.")
+        yield f"{label} nutzt den festen Namen „{served}“, den auch andere Stacks verwenden können."
     if entry.get("driver") not in (None, "local"):
-        found.append(f"{label} nutzt den Treiber „{entry['driver']}“, der auf dem Server eigene Programme ausführt.")
+        yield f"{label} nutzt den Treiber „{entry['driver']}“, der auf dem Server eigene Programme ausführt."
     opts = entry.get("driver_opts") if isinstance(entry.get("driver_opts"), dict) else {}
     raw, kind = opts.get("device"), opts.get("type")
     if isinstance(raw, str) and _host_path(raw).startswith("/dev/"):
-        return [*found, f"{label} bindet das Gerät {_host_path(raw)} des Servers ein."]
+        yield f"{label} bindet das Gerät {show_path(raw)} des Servers ein."
+        return
     if kind == "overlay":
-        return [*found, f"{label} legt Ordner des Servers übereinander (overlay)."]
+        yield f"{label} legt Ordner des Servers übereinander (overlay)."
+        return
     # Mit `o: bind` gilt der Dateisystemtyp nicht, das Volume ist dann ein Ordner des Servers.
     binds = "bind" in str(opts.get("o", "")) or kind == "none"
     if kind in _SAFE_VOLUME_TYPES and not binds:
-        return found
+        return
     if kind not in (None, "none") and not binds:
-        return [*found, f"{label} bindet ein Dateisystem des Servers ein (type: {kind})."]
-    if binds and (line := _outside_warning(label, raw, "bindet", roots, resolved)):
-        found.append(line)
-    return found
+        yield f"{label} bindet ein Dateisystem des Servers ein (type: {kind})."
+    if binds and (line := _outside_warning(label, raw, "bindet", roots, resolved, show_path)):
+        yield line
 
 
 def bind_sources(config: dict[str, Any], roots: tuple[str, ...] = ()) -> list[str]:
@@ -305,32 +309,31 @@ class Finding(NamedTuple):
     text: str
 
 
-def risky_findings(
+def iter_risky_findings(
     config: dict[str, Any], *, flag_external: bool = True, roots: tuple[str, ...] = (), resolved: dict[str, str] | None = None,
-) -> list[Finding]:
-    """Einstellungen, mit denen ein Container den Server übernehmen oder Schutz abschalten kann, mit ihrem Träger.
-
-    Riskant ist alles, was nicht als harmlos bekannt ist: unbekannte Schlüssel und Ordner außerhalb der Datenordner (`roots` und
-    die festen Datenordner). `resolved` ordnet Ordner dem tatsächlichen Ziel auf dem Server zu (Verweise aufgelöst)."""
-    found: list[Finding] = []
+    show_path: Callable[[str], str] = _host_path,
+) -> Iterator[Finding]:
+    """Erzeugt Risikohinweise für Compose einzeln und ordnet sie ihren Einträgen zu."""
     allowed = _roots(roots)
     for key in sorted(set(config) - _SAFE_TOP_KEYS):
         if not str(key).startswith("x-"):
-            found.append(Finding("top", str(key), f"Die Datei nutzt die unbekannte Einstellung „{key}“; was nicht als harmlos bekannt ist, gilt als riskant."))
-    services = config.get("services")
-    for name, svc in sorted(services.items() if isinstance(services, dict) else []):
+            yield Finding("top", str(key), f"Die Datei nutzt die unbekannte Einstellung „{key}“; was nicht als harmlos bekannt ist, gilt als riskant.")
+    services = config["services"] if isinstance(config.get("services"), dict) else {}
+    own = set(services)
+    for name, svc in sorted(services.items()):
         if isinstance(svc, dict):
-            found.extend(Finding("service", name, line) for line in _service_findings(name, svc, allowed, resolved, set(services)))
+            yield from (Finding("service", name, line) for line in _service_findings(name, svc, allowed, resolved, own, show_path))
     volumes = config.get("volumes")
     for name, entry in sorted(volumes.items() if isinstance(volumes, dict) else []):
         if isinstance(entry, dict):
-            found.extend(Finding("volume", name, line) for line in _volume_findings(name, entry, config.get("name"), allowed, resolved, flag_external))
+            yield from (Finding("volume", name, line)
+                        for line in _volume_findings(name, entry, config.get("name"), allowed, resolved, flag_external, show_path))
     # Geheimnisse und Konfigurationen lesen Dateien des Servers.
     for section, kind, label in (("secrets", "secret", "Das Geheimnis"), ("configs", "config", "Die Konfiguration")):
         entries = config.get(section)
         for name, entry in sorted(entries.items() if isinstance(entries, dict) else []):
-            if isinstance(entry, dict) and (line := _outside_warning(f"{label} „{name}“", entry.get("file"), "liest", allowed, resolved)):
-                found.append(Finding(kind, name, line))
+            if isinstance(entry, dict) and (line := _outside_warning(f"{label} „{name}“", entry.get("file"), "liest", allowed, resolved, show_path)):
+                yield Finding(kind, name, line)
     networks = config.get("networks")
     for name, entry in sorted(networks.items() if isinstance(networks, dict) else []):
         if not isinstance(entry, dict):
@@ -338,19 +341,27 @@ def risky_findings(
         label = f"Das Netz „{name}“"
         if entry.get("external"):
             if flag_external:
-                found.append(Finding("network", name, f"{label} ist ein vorhandenes Netz des Servers, das diese Datei nicht festlegt (external)."))
+                yield Finding("network", name, f"{label} ist ein vorhandenes Netz des Servers, das diese Datei nicht festlegt (external).")
         elif entry.get("name") == "host" or entry.get("driver") == "host":
-            found.append(Finding("network", name, f"{label} ist das Netz des Servers selbst (host)."))
+            yield Finding("network", name, f"{label} ist das Netz des Servers selbst (host).")
         elif entry.get("driver") not in (None, *_SAFE_NETWORK_DRIVERS):
-            found.append(Finding("network", name, f"{label} nutzt den Treiber „{entry['driver']}“, der sich direkt ins Netz des Servers hängt."))
-    return found
+            yield Finding("network", name, f"{label} nutzt den Treiber „{entry['driver']}“, der sich direkt ins Netz des Servers hängt.")
+
+
+def risky_findings(
+    config: dict[str, Any], *, flag_external: bool = True, roots: tuple[str, ...] = (), resolved: dict[str, str] | None = None,
+    show_path: Callable[[str], str] = _host_path,
+) -> list[Finding]:
+    """Sammelt alle Compose-Risikohinweise."""
+    return list(iter_risky_findings(config, flag_external=flag_external, roots=roots, resolved=resolved, show_path=show_path))
 
 
 def risky_settings(
     config: dict[str, Any], *, flag_external: bool = True, roots: tuple[str, ...] = (), resolved: dict[str, str] | None = None,
+    show_path: Callable[[str], str] = _host_path,
 ) -> list[str]:
     """Wie `risky_findings`, nur die Sätze für Menschen."""
-    return [f.text for f in risky_findings(config, flag_external=flag_external, roots=roots, resolved=resolved)]
+    return [f.text for f in risky_findings(config, flag_external=flag_external, roots=roots, resolved=resolved, show_path=show_path)]
 
 
 # Abschnitt der Datei, in dem ein Dienst einen Eintrag der obersten Ebene benutzt.

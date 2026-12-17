@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { GlobalDialogs } from "../../components/GlobalDialogs";
 import { browserTimeZone, getDeckTimezone, setDeckTimezone } from "../../lib/deckTimezone";
+import { mobileBrowserEnabled, settingsTabBarLayout } from "../../test/mobileLayout";
 import { useAuthStore } from "../../state/auth";
 import { useBrandingStore } from "../../state/branding";
 import { AccountSettings } from "./AccountSettings";
@@ -144,6 +145,80 @@ describe("Einstellungen", () => {
     expect(screen.getByRole("button", { name: "Nach rechts blättern" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Nach links blättern" })).not.toBeInTheDocument();
   });
+
+  it("blendet den Reiterpfeil aus, sobald die Reiter bei größerer Breite Platz haben", () => {
+    render(
+      <MemoryRouter initialEntries={["/settings/account"]}>
+        <Routes><Route path="/settings/*" element={<SettingsLayout />} /></Routes>
+      </MemoryRouter>,
+    );
+    const nav = screen.getByRole("navigation", { name: "Einstellungen" });
+    const list = nav.querySelector("ul")!;
+    const row = list.parentElement!;
+    const contentWidth = 680;
+    let availableWidth = 660;
+    Object.defineProperty(row, "clientWidth", { get: () => availableWidth });
+    Object.defineProperty(list, "clientWidth", {
+      get: () => availableWidth - 36 * row.querySelectorAll("button").length,
+    });
+    Object.defineProperty(list, "scrollWidth", {
+      get: () => Math.max(contentWidth, list.clientWidth),
+    });
+
+    fireEvent(window, new Event("resize"));
+    expect(screen.getByRole("button", { name: "Nach rechts blättern" })).toBeInTheDocument();
+    availableWidth = 690;
+    fireEvent(window, new Event("resize"));
+    expect(screen.queryByRole("button", { name: "Nach rechts blättern" })).not.toBeInTheDocument();
+    expect(list.clientWidth).toBe(list.scrollWidth);
+    availableWidth = 660;
+    fireEvent(window, new Event("resize"));
+    expect(screen.getByRole("button", { name: "Nach rechts blättern" })).toBeInTheDocument();
+  });
+
+  it("Reiterpfeile liegen als undurchsichtige Schaltflächen außerhalb des Scrollbereichs", () => {
+    setUser(["*"], true);
+    render(
+      <MemoryRouter initialEntries={["/settings/account"]}>
+        <Routes><Route path="/settings/*" element={<SettingsLayout />} /></Routes>
+      </MemoryRouter>,
+    );
+    const nav = screen.getByRole("navigation", { name: "Einstellungen" });
+    const list = nav.querySelector("ul")!;
+    Object.defineProperty(list, "scrollWidth", { configurable: true, value: 1200 });
+    Object.defineProperty(list, "clientWidth", { configurable: true, value: 360 });
+    list.scrollLeft = 200;
+    fireEvent.scroll(list);
+
+    const leftBtn = screen.getByRole("button", { name: "Nach links blättern" });
+    const rightBtn = screen.getByRole("button", { name: "Nach rechts blättern" });
+    const row = list.parentElement!;
+    expect(row.className).toContain("flex");
+    expect(list.className).toContain("min-w-0");
+    expect(list.className).toContain("flex-1");
+    expect(Array.from(row.children)).toEqual([leftBtn, list, rightBtn]);
+    for (const button of [leftBtn, rightBtn]) {
+      expect(button.className).not.toContain("absolute");
+      expect(button.className).toContain("flex-none");
+      expect(button.className).toContain("bg-[var(--color-surface)]");
+      expect(button.className).toContain("lg:hidden");
+    }
+  });
+
+  it.skipIf(!mobileBrowserEnabled).each([960, 1440])("960 px und 1440 px: Einstellungs-Reiterleiste bei %i px ohne überdeckten Text", async (width) => {
+    setUser(["*"], true);
+    const { container } = render(
+      <MemoryRouter initialEntries={["/settings/account"]}>
+        <Routes><Route path="/settings/*" element={<SettingsLayout />} /></Routes>
+      </MemoryRouter>,
+    );
+    const list = screen.getByRole("navigation", { name: "Einstellungen" }).querySelector("ul")!;
+    Object.defineProperty(list, "scrollWidth", { configurable: true, value: 1200 });
+    Object.defineProperty(list, "clientWidth", { configurable: true, value: 360 });
+    list.scrollLeft = 200;
+    fireEvent.scroll(list);
+    await settingsTabBarLayout(container, width);
+  }, 30000);
 
   it("Mein Konto: Profil speichern und Passwort mit Prüfung ändern", async () => {
     const me = { id: "u1", username: "nico", display_name: "Nico", email: null, is_owner: false, locale: "de", permissions: ["*"], totp_enabled: false };

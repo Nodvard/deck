@@ -1,5 +1,7 @@
 import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -26,6 +28,39 @@ def _section(text, heading):
     return text.split(f"## {heading}\n", 1)[1].split("\n## ", 1)[0]
 
 
+@pytest.mark.parametrize("download_status", [0, 22], ids=["öffentlich", "fehlt"])
+def test_publication_checks_the_public_compose_download_before_export(download_status):
+    path = ROOT / "docs" / "VEROEFFENTLICHEN.md"
+    if not path.exists():
+        pytest.skip("Die Anleitung fehlt im öffentlichen Export.")
+    publication = path.read_text(encoding="utf-8").split("### Dock-Repository veröffentlichen\n", 1)[1]
+    publication = publication.split("\n## ", 1)[0]
+    commands = re.search(r"```bash\n(.*?)\n```", publication, re.DOTALL)[1]
+    command = re.search(r"^curl -fsSL -o /dev/null (https://\S+) &&$", commands, re.MULTILINE)
+    assert command, "Der Download muss öffentlich funktionieren, bevor der Dock-Export veröffentlicht wird."
+    for name, headings in LANGUAGES:
+        quickstart = _section((FOLDER / name).read_text(encoding="utf-8"), headings[0])
+        assert f'curl -fsSL -o "$tmp" {command[1]}' in quickstart
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("braucht bash für die Veröffentlichungsanleitung")
+    stubs = '''\
+curl() { printf 'Download\\n'; return "$download_status"; }
+scripts/export_dock.sh() { printf 'Export\\n'; }
+cd() { printf 'Ordner\\n'; }
+git() { printf '%s\\n' "$*"; }
+'''
+    result = subprocess.run(
+        [bash, "-c", 'download_status="$1"\n' + stubs + commands, "publication", str(download_status)],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert result.returncode == download_status, result.stderr
+    log = ["Download"]
+    if download_status == 0:
+        log += ["Export", "Ordner", "remote add origin https://github.com/nodvard/dock.git", "push -u origin main"]
+    assert result.stdout.splitlines() == log
+
+
 @pytest.mark.parametrize("name,headings", LANGUAGES)
 def test_dock_readme_structure_and_setup_steps(name, headings):
     text = (FOLDER / name).read_text(encoding="utf-8")
@@ -37,6 +72,69 @@ def test_dock_readme_structure_and_setup_steps(name, headings):
         assert label in quick
     for token in ("docker compose logs nodvard-dock", "NODVARD_DOCK_PORT=8081", "docker compose up -d"):
         assert token in quick
+
+
+@pytest.mark.parametrize("name,headings", LANGUAGES)
+@pytest.mark.parametrize("scenario", ["release", "fallback", "partial", "installed"])
+def test_dock_quickstart_downloads_only_for_a_new_installation(tmp_path, name, headings, scenario):
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("braucht bash für den Schnellstart")
+    compose = tmp_path / "nodvard-dock" / "compose.yml"
+    custom_compose = b"services:\n  nodvard-dock:\n    volumes: [./meine-daten:/app/data]\n"
+    if scenario == "installed":
+        compose.parent.mkdir()
+        compose.write_bytes(custom_compose)
+    quick = _section((FOLDER / name).read_text(encoding="utf-8"), headings[0])
+    commands = re.search(r"```bash\n(.*?)\n```", quick, re.DOTALL)[1]
+    commands = commands.replace("~/nodvard-dock", "./nodvard-dock")
+    stubs = '''\
+curl() {
+    case "$4" in
+        https://github.com/nodvard/deck/releases/latest/download/compose.nodvard-dock.yml) source=release ;;
+        https://raw.githubusercontent.com/nodvard/deck/v0.15.2/deploy/nodvard-dock/compose.yml) source=fallback ;;
+        *) return 2 ;;
+    esac
+    printf 'Download: %s\\n' "$source"
+    if [ "$available" = partial ]; then
+        printf 'incomplete\\n' > "$3"
+        return 18
+    fi
+    [ "$source" = "$available" ] || return 22
+    printf '%s\\n' "$source" > "$3"
+}
+docker() {
+    printf 'Docker: %s\\n' "$*"
+    [ -s compose.yml ] && printf 'Compose: %s\\n' "$(<compose.yml)"
+}
+'''
+    def run(available):
+        return subprocess.run(
+            [bash, "-c", 'available="$1"\n' + stubs + commands, "quickstart", available],
+            cwd=tmp_path, capture_output=True, text=True, timeout=15, check=False,
+        )
+
+    result = run(scenario)
+    if scenario == "installed":
+        assert compose.read_bytes() == custom_compose
+        assert result.stdout == ""
+        assert result.returncode == 1
+        update = "Dock aktualisieren" if name == "README.md" else "Updating Dock"
+        assert update in result.stderr
+        return
+    if scenario == "fallback":
+        assert result.returncode == 22, result.stdout
+        assert result.stdout.splitlines() == ["Download: release"]
+        assert not compose.exists()
+        return
+    if scenario == "partial":
+        assert result.returncode == 18, result.stderr
+        assert not list(compose.parent.iterdir())
+        assert result.stdout.splitlines() == ["Download: release"]
+        result = run("release")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["Download: release", "Docker: compose up -d", "Compose: release"]
+    assert list(compose.parent.iterdir()) == [compose]
 
 
 @pytest.mark.parametrize("name,headings", LANGUAGES)
@@ -99,19 +197,17 @@ def test_dock_readme_license_feedback_and_images(name, headings):
 @pytest.mark.parametrize("name,headings", LANGUAGES)
 def test_dock_readme_links_work_before_and_after_export(name, headings):
     text = (FOLDER / name).read_text(encoding="utf-8")
-    deck_raw = "https://raw.githubusercontent.com/nodvard/deck/main/deploy/nodvard-dock/compose.yml"
-    dock_raw = "https://raw.githubusercontent.com/nodvard/dock/main/compose.yml"
-    assert deck_raw in text
+    release_compose = "https://github.com/nodvard/deck/releases/latest/download/compose.nodvard-dock.yml"
+    assert release_compose in text
     for target in re.findall(r"\]\(([^)]+)\)", text):
         if not target.startswith(("https://", "http://", "#", "mailto:")):
             assert (FOLDER / target.split("#", 1)[0]).is_file(), target
     exported = text.replace("](../../LICENSE)", "](LICENSE)")
     exported = exported.replace("](../../SECURITY.md)", "](SECURITY.md)")
     exported = exported.replace("](../../", "](https://github.com/nodvard/deck/blob/main/")
-    exported = exported.replace(deck_raw, dock_raw)
-    assert "](LICENSE)" in exported and dock_raw in exported
+    assert "](LICENSE)" in exported and release_compose in exported
     assert "[SECURITY.md](SECURITY.md)" in exported
-    assert "../../" not in exported and deck_raw not in exported
+    assert "../../" not in exported
     local_files = {"README.md", "README.en.md", "compose.yml", "SECURITY.md", "LICENSE"}
     for target in re.findall(r"\]\(([^)]+)\)", exported):
         if not target.startswith(("https://", "http://", "#", "mailto:")):

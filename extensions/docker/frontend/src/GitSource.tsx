@@ -13,6 +13,10 @@ import { DiffView } from "./DiffView";
 import { JSON_HEADERS, withResult } from "./StackEditor";
 
 interface Source { url: string; ref: string; path: string; access: string | null; set_at: string }
+interface GitApplyProposal extends ActionState {
+  reason?: string;
+  payload?: { source?: Pick<Source, "url" | "ref" | "path"> };
+}
 interface Access { name: string; host: string }
 interface GitOut { source: Source | null; accesses: Access[]; layout_problem: string | null }
 interface Applied {
@@ -248,9 +252,25 @@ export function GitSourcePanel({ hostId, project, onDone }: {
     if (kind !== "restart") setStale(null);
     let submitted = false;
     try {
-      const proposal = await fetchJson<ActionState>(`${url}/${path}`, { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(body) });
+      let proposal = await fetchJson<ActionState>(`${url}/${path}`, { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(body) });
       submitted = true;
-      const run = await settleAction(proposal);
+      let approve = kind !== "apply";
+      const id = proposal.id ?? proposal.action_id;
+      if (kind === "apply" && proposal.status === "proposed" && id && proposal.risk && deck().hasPermission(`actions.approve:${proposal.risk}`)) {
+        const saved = await fetchJson<GitApplyProposal>(`/actions/${encodeURIComponent(id)}`);
+        proposal = { ...proposal, ...saved };
+        if (saved.status === "proposed") {
+          const source = saved.payload?.source;
+          if (!saved.reason?.trim() || !source?.url || !source.ref || !source.path) {
+            throw new Error("Der Vorschlag enthält keine vollständigen Angaben zur Freigabe.");
+          }
+          approve = await deck().confirmDialog(
+            `Repository ${source.url}\nBranch oder Tag ${source.ref}\nCompose-Datei ${source.path}\n\n${saved.reason}`,
+            { title: "Einspielen freigeben", confirmLabel: "Freigeben", cancelLabel: "Später" },
+          );
+        }
+      }
+      const run = await settleAction(proposal, { approve });
       const action = await withResult(run.action);
       const outcome = describeActionOutcome(action);
       const left = action.result?.detail?.stale;

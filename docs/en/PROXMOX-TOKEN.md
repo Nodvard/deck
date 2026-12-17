@@ -10,60 +10,98 @@ against VE 8). Special cases for Proxmox VE 8 and older versions are listed unde
 
 ## Quick way: connect with a password
 
-Instead of the commands below, Nodvard Deck can set up the access itself. On the **"Proxmox"** page click
-**"Connect with password"** („Mit Passwort verbinden“; admin rights in Nodvard Deck needed), enter the address
-(`https://…:8006`; `http://` is refused) and **compare the SHA-256 fingerprint** of the certificate with the one in
-Proxmox (node → System → Certificates, column "Fingerprint"; `pveproxy-ssl.pem` if present, otherwise `pve-ssl.pem`).
-Then enter user (default `root@pam`), password, an optional short name and "view and control" (default) or "view
-only". If the "Proxmox backups" module is on, "Also connect Proxmox backups" („Auch Proxmox-Backups verbinden“, on by
-default) creates a separate access for it. If your account asks for a second factor, Nodvard Deck asks for the code
-(TOTP app, recovery key or YubiKey OTP; WebAuthn/U2F keys are not supported – use the manual way). Proxmox VE 7.1 or
-newer is required.
+Instead of the commands below, you can let Nodvard Deck create the access itself. You enter the address and password of a Proxmox administrator **once** (usually `root@pam`). Nodvard Deck uses the password for exactly one login and forgets it immediately: it is never written to the database, the vault, or the log. For the ongoing connection it creates a dedicated user with an API token, just as described manually below.
 
-The password is used for exactly one login, only towards a server presenting exactly the confirmed certificate, and
-is never stored or logged. If the certificate changes after the login, Nodvard Deck stops at once and says so (the
-password went only to the confirmed server) and shows the new fingerprint. Nodvard Deck then creates (idempotently) the
-role `NodvardDeck` (or `NodvardDeckRO`), the user `nodvard@pve` without password, the API token `nodvard@pve!deck`
-(`deck-2`, … if it exists; existing tokens are never deleted) with privilege separation, and ACLs on `/` for user and
-token. Role privileges: `Sys.Audit`, `VM.Audit`, `VM.GuestAgent.Audit` (VE 9 only), `Datastore.Audit`; for "view and
-control" additionally `VM.PowerMgmt`, `VM.Snapshot`, `VM.Console`, `VM.Config.CPU`, `VM.Config.Memory`,
-`VM.Config.Options`, `Sys.PowerMgmt`, `Sys.Modify` and `VM.Config.Disk` (the last two are also needed just to read
-pending updates and guest disks). No backup privileges for this token.
+**Open Nodvard Deck over HTTPS before entering the Proxmox administrator password.** Over HTTP, the password travels unencrypted from your browser to Nodvard Deck, even on a home network. The certificate check in step 3 protects the connection from Nodvard Deck to Proxmox. If you only have HTTP access to Deck, follow the [manual API token setup](#which-variant) below.
 
-With "Also connect Proxmox backups" the backups module gets its own user `nodvard-backup@pve` (no password) and token
-`nodvard-backup@pve!deck` (privilege separation) with the role `NodvardDeckBackup` on `/` (`Sys.Audit`, `VM.Audit`,
-`Datastore.Audit`, `VM.Backup`, `Sys.Modify`, `Datastore.AllocateSpace`, `SDN.Use`; "view only": `NodvardDeckBackupRO`
-with the first three), and for "view and control" the role `NodvardDeckBackupStore` (`Datastore.Audit`,
-`Datastore.AllocateSpace`, `Datastore.Allocate`) only on storages with content "backup", plus the pool `nodvard-kopien`
-with the role `NodvardDeckRestore` (`VM.Allocate`, `VM.Audit`, `VM.Config.Options`, `VM.Config.Network`) only on that
-pool (for restoring a backup as a copy). Same ACLs for `nodvard-backup@pve`; `nodvard@pve` gets none of them. Proxmox
-also lets this access delete backups and restore a backup over an existing guest – Nodvard Deck never does either. If
-`nodvard-backup@pve` already has a token without privilege separation, no backup access is created. An existing pool
-`nodvard-kopien` is only used if its comment is exactly "Nodvard Deck: wiederhergestellte Kopien" and it holds nothing
-foreign (no storage; guests only if `nodvard-backup@pve` already had `NodvardDeckRestore` there). An existing backups
-connection to the same address never gets a weaker certificate check (it remembers the confirmed fingerprint like the
-Proxmox connection) and stays switched off if it was. If that part fails,
-the Proxmox connection still stays.
+1. Page **"Proxmox"** → **"Connect with password"** („Mit Passwort verbinden“; centered when no server is configured yet, otherwise in the "Connections" tab, „Verbindungen“). You need admin rights in Nodvard Deck for this.
+2. Enter the **address**, e.g. `https://192.168.2.10:8006` (without a port, Nodvard Deck uses 8006). `http://` does not work here, because the password would otherwise travel unencrypted over the network.
+3. **Compare the fingerprint.** Proxmox usually has a self-signed certificate. Nodvard Deck only reads it first (sending nothing) and shows the SHA-256 fingerprint. In Proxmox you find it like this: click the node on the left → **System** → **Certificates** („Zertifikate“), column "Fingerprint" („Fingerabdruck“), on `pveproxy-ssl.pem` if that row exists, otherwise on `pve-ssl.pem`. On the server you can also run `openssl x509 -noout -fingerprint -sha256 -in /etc/pve/local/pve-ssl.pem` (or `pveproxy-ssl.pem`). If both match, tick the checkbox. After that, the password is only sent to a server showing **this exact** certificate. If it shows a different one in the meantime, Nodvard Deck stops before sending the password and shows the new fingerprint. If the certificate changes **after** login (while Nodvard Deck is creating the access), it also stops immediately and states this clearly: the password only went to the server with the confirmed certificate, and the message lists the new fingerprint and what was already created in Proxmox. If the fingerprint does not match, do not enter anything. If the certificate is trusted by a recognised authority (for example Let's Encrypt via Proxmox's ACME feature), this step is skipped.
+4. **User** (default `root@pam`, always with realm), **password**, an optional **short name** (empty uses the name of the cluster or node), and **"View and control"** („Ansehen und steuern“, default) or **"View only"** („Nur ansehen“). If the **"Proxmox-Backups"** module is enabled, **"Also connect Proxmox backups"** („Auch Proxmox-Backups verbinden“, on by default) appears below: it then gets its own access (see below). Click **"Connect"** („Verbinden“).
+5. **Two-factor authentication:** If your account requires a second factor, Nodvard Deck asks for the code: from your authenticator app (TOTP), a recovery key, or a YubiKey one-time code. The password is not sent again. A security key (WebAuthn, U2F) only works in the browser at Proxmox itself; in that case use the manual commands below. Nodvard Deck requires Proxmox VE 7.1 or newer for this.
 
-Token secrets are stored as `proxmox-token:<name>` and `backups-token:<name>`. A secret under that name that the
-extension did not create (e.g. added by hand through the secrets API) is never changed or deleted: connecting stops
-before anything is stored and says so (HTTP 409, code `secret_foreign`).
+Right afterwards, Nodvard Deck reads in nodes, VMs, and containers (in the background, usually visible on the page after a few seconds). If that fails, the regular sync every 5 minutes catches up.
 
-Nodvard Deck reads once with each new token and only then stores connections and token secrets; right after that it
-reads in nodes, VMs and containers in the background. Every error message lists what was already created in Proxmox.
-Old tokens of Nodvard Deck that no connection uses any more are listed on the Proxmox page in the "Connections" tab →
-"Old tokens" („Verbindungen“ → „Alte Tokens“) with the command to delete them (`pveum user token remove nodvard@pve
-deck-2`, `pveum user token remove nodvard-backup@pve deck`); Nodvard Deck does not delete them itself, because a token
-needs `User.Modify` for that, which would let it give itself all privileges of its user. To undo everything: remove
-the connections in Nodvard Deck, then on the Proxmox server `pveum user delete nodvard@pve` and
-`pveum user delete nodvard-backup@pve`, `pveum role delete` for `NodvardDeck`, `NodvardDeckBackup`,
-`NodvardDeckBackupStore`, `NodvardDeckRestore` and `pveum pool delete nodvard-kopien`. Details in the section
-[Quick way: connect with a password](#quick-way-connect-with-a-password).
+**What Nodvard Deck creates in Proxmox** (running it a second time creates nothing twice):
+
+- Role `NodvardDeck` ("View and control") or `NodvardDeckRO` ("View only") with the privileges below, limited to those that exist in your Proxmox version. If the role already exists, missing privileges are added and nothing is removed. If an existing role allows more than Nodvard Deck needs, Nodvard Deck lists those extra privileges after connecting (and in the log). The new token inherits them; remove them in Proxmox if you did not grant them intentionally.
+- Nodvard Deck creates `nodvard@pve` without a password. Existing accounts keep any password they already have, and re-enabling a disabled account can restore password-based sign-in to the Proxmox web interface.
+- API token `nodvard@pve!deck` with privilege separation. If `deck` already exists, the new token is named `deck-2`, `deck-3`, and so on. An existing token is never deleted or replaced, because it might still be used elsewhere.
+- Permission on `/` with the role, for the user **and** the token (with privilege separation the token may only do what both may do, so it receives exactly the role).
+- With **"Also connect Proxmox backups"** („Auch Proxmox-Backups verbinden“), an additional dedicated access for it (table below) with its **own user** `nodvard-backup@pve` (same password and reactivation rules as for `nodvard@pve`): role `NodvardDeckBackup` (`NodvardDeckBackupRO` for "View only") on `/`, token `nodvard-backup@pve!deck` (`deck-2`, …) with privilege separation, and for "View and control" also the role `NodvardDeckBackupStore` **only** on storages with content "Backup" (all that exist when connecting) and the pool `nodvard-kopien` (comment "Nodvard Deck: wiederhergestellte Kopien") with the role `NodvardDeckRestore` **only** on that pool. Each is granted to both `nodvard-backup@pve` and its token. `nodvard@pve` and the Proxmox token receive none of these privileges, not even a token of `nodvard@pve` without privilege separation. If `nodvard-backup@pve` already has a token **without** privilege separation, Nodvard Deck does not create a backup access (that token would receive all backup privileges) and names it. Afterwards, the connection appears under "Proxmox-Backups" with the same short name. If the address already exists there, that connection receives the new token and otherwise stays as it is: its certificate check is never weakened, it remembers the confirmed fingerprint like the Proxmox connection, and if it is disabled it stays off. If this part fails, the Proxmox connection still stays in place and the message states what is missing.
+
+Afterwards, Nodvard Deck performs one read with the new token (node list and status of a node; for the backup token, the backup jobs). Only when that succeeds are the connection and token secret saved in Nodvard Deck, just as if you had entered them under "Settings → Extensions → Proxmox VE" („Einstellungen → Erweiterungen → Proxmox VE“). If it fails, Nodvard Deck deletes the new token right away. If deleting it also fails (or the connection dropped right after creation), the message names the token so you can delete it in Proxmox yourself. Everything else already created (roles, users, permissions, pool) is listed in every error message ("Created in Proxmox: …", „In Proxmox angelegt: …“), and a new attempt reuses it. If the address is already registered as a connection, it receives the new token: its secret is replaced in one step, and if that fails it keeps working with the old one. The old token remains in Proxmox (see "Old tokens").
+
+| Privilege | What for | View only |
+|---|---|---|
+| `Sys.Audit` | Nodes: status, history, disks, tasks, kernel | yes |
+| `VM.Audit` | VMs and containers: list, status, hardware, snapshots | yes |
+| `VM.GuestAgent.Audit` | Real IP addresses of VMs (only exists from Proxmox VE 9; on VE 8 Nodvard Deck leaves it out and never uses VE 8's `VM.Monitor`) | yes |
+| `Datastore.Audit` | Storage usage | yes |
+| `VM.PowerMgmt`, `VM.Snapshot`, `VM.Console` | Start, shut down, reboot, snapshots, console | no |
+| `VM.Config.CPU`, `VM.Config.Memory`, `VM.Config.Options` | Change hardware (cores, RAM, autostart, start order) | no |
+| `Sys.PowerMgmt` | Reboot node | no |
+| `Sys.Modify` | **Read** pending updates, refresh package lists, start order for VMs (in Proxmox this also allows changing system settings) | no |
+| `VM.Config.Disk` | **Read** which guest disks lie on which storage (in Proxmox this also allows resizing or moving disks) | no |
+
+Not included here are `VM.Backup` and `Datastore.AllocateSpace`: only "Proxmox-Backups" needs them, and they also allow deleting backups. That is why "Proxmox-Backups" gets its own access:
+
+| Role (path) | Privileges | What for |
+|---|---|---|
+| `NodvardDeckBackup` (`/`) | `Sys.Audit`, `VM.Audit`, `Datastore.Audit` (this is also `NodvardDeckBackupRO`) | Backup jobs, "Not backed up", nightly runs, guests and disk sizes, backup storage |
+| | `VM.Backup` | Start a backup now, view existing backups, read a backup to restore it. In Proxmox this also allows restoring a backup **over** an existing guest and deleting backups; Nodvard Deck never does either |
+| | `Sys.Modify` | Create and change backup jobs (Proxmox requires this on `/`), runs with bandwidth limit or ionice, restore privileged containers (in Proxmox this also allows changing system settings, as with the `NodvardDeck` role) |
+| | `Datastore.AllocateSpace` | Space on the target storage when restoring as a copy, fleecing storage of a job |
+| | `SDN.Use` (from Proxmox VE 8) | Bridges of a restored copy |
+| `NodvardDeckBackupStore` (`/storage/<backup-storage>`) | `Datastore.Audit`, `Datastore.AllocateSpace`, `Datastore.Allocate` | Create and change jobs using this storage, runs with retention (Nodvard Deck always sends one). `Datastore.Allocate` can also delete files on that storage, so it is granted only there |
+| `NodvardDeckRestore` (`/pool/nodvard-kopien`) | `VM.Allocate`, `VM.Audit`, `VM.Config.Options`, `VM.Config.Network` | Create a copy from a backup that lands in this pool and finish setting it up (name, autostart, disconnect network cards). This access may also edit and delete guests in the pool, so do not put other guests there |
+
+Nodvard Deck only adopts an existing pool `nodvard-kopien` if its comment is exactly "Nodvard Deck: wiederhergestellte Kopien" and it contains nothing foreign: no storage, and guests only if `nodvard-backup@pve` already had the `NodvardDeckRestore` role there (which means they are copies from Nodvard Deck). Otherwise the access gets no permissions on the pool (since it could edit and delete guests inside it), and the message says so.
+
+If you add another backup storage later, use these commands only if the current backup token was automatically set up with **"View and control"** („Ansehen und steuern“) and the token belongs to `nodvard-backup@pve`. For that connection, you can also reconnect with a password using "View and control" to grant the role automatically.
+
+```bash
+pveum acl modify /storage/STORAGE_NAME --users nodvard-backup@pve --roles NodvardDeckBackupStore
+pveum acl modify /storage/STORAGE_NAME --tokens 'BACKUP_TOKEN_ID' --roles NodvardDeckBackupStore
+```
+
+Replace `STORAGE_NAME` with the new storage name. For `BACKUP_TOKEN_ID`, use the full **API token ID** („API-Token-ID“) currently shown for that server under **Settings → Extensions → Proxmox-Backups → Configure** („Einstellungen → Erweiterungen → Proxmox-Backups → Konfigurieren“), for example `nodvard-backup@pve!deck-2`.
+
+Good to know:
+
+- For a self-signed certificate, Nodvard Deck remembers the confirmed fingerprint and checks it on every later request, including for Proxmox-Backups ([see below](#certificate-remember-the-fingerprint)). "Allow self-signed certificate" („Selbstsigniertes Zertifikat erlauben“) stays off. For a recognised certificate, normal verification applies.
+- At most 5 attempts in 10 minutes per Proxmox server (10 per user), and only one at a time. Counting is per address and per certificate, so another spelling of the same address does not grant extra attempts. Every attempt appears under Settings → Log („Einstellungen → Protokoll“) as „Proxmox mit Passwort verbinden“ with address, user, token IDs, fingerprint, and what was created, never the password.
+- The Proxmox account must be allowed to create roles, users, permissions, pools, and tokens; `root@pam` is allowed to do this.
+- If `nodvard@pve` (or `nodvard-backup@pve`) has a token **without** privilege separation, Nodvard Deck names it after connecting: it may do everything its user may do.
+- Nodvard Deck stores the token secrets in its vault under `proxmox-token:<short-name>` and `backups-token:<short-name>`. It preserves secrets created outside the respective extension, such as a secret you added through the vault API.
+  - For a new Proxmox connection with a short name you enter, Deck stops before sending the password to Proxmox. If Deck derives the short name, it checks for the conflict after logging in. For an existing connection, Deck detects the conflict when saving after logging in. A conflict with the Proxmox secret returns HTTP 409 (`secret_foreign`).
+  - If only the backup secret conflicts, Deck saves the Proxmox connection and returns HTTP 200 with a warning, without saving a backup connection.
+  - The message explains how to delete the conflicting secret yourself under Settings → Vault („Einstellungen → Tresor“) using your own password and, if two-factor authentication is on, your app code (API: `DELETE /api/v1/secrets/{id}` with `current_password` and `totp_code` if applicable). If a Proxmox VE secret conflicts while you are adding a new connection, you can also choose a different short name. For an existing connection, keep its short name and resolve the conflict in the vault. If only the backup secret conflicts, resolve it in the vault and reconnect using the same Proxmox VE name.
+
+**Old tokens.** Each password connection creates new tokens while the old ones stay in place. For this reason, connecting replaces the token in Nodvard Deck without asking for your Deck password (the only exception of this kind, see [API.md](API.md) §3, "Vault"): it requires the Proxmox server's password, and the old token remains valid in Proxmox.
+
+Right after connecting and under "Connections" → "Old tokens" („Verbindungen“ → „Alte Tokens“), Deck lists tokens for `nodvard@pve` and `nodvard-backup@pve` named `deck` or `deck-` followed by one to four digits, if this Deck instance has no connection using their token IDs. Deck needs to check the token IDs in Proxmox-Backups before either account's tokens can appear in the list. If the module is off, enable it to check the list. The list can include manually created tokens. Before deleting a token, check whether scripts or other Nodvard Deck instances still use it.
+
+To delete a token yourself, use Datacenter → Permissions → API Tokens in Proxmox or run the displayed command on the server, for example `pveum user token remove nodvard@pve deck-2`. Deleting tokens of its own user would require `User.Modify`, which would also let a token grant itself all of its user's privileges by creating a token without privilege separation, or delete the user.
+
+**Undo:** In Nodvard Deck on the Proxmox page in the "Connections" tab („Verbindungen“) → "Remove" („Entfernen“; the token secret is deleted along with it), and the same on the "Backups" page. In Proxmox under Datacenter → Permissions („Rechenzentrum → Rechte“), delete the API tokens, then the users `nodvard@pve` and `nodvard-backup@pve`, the roles, and the pool, or run on the server:
+
+```bash
+pveum user token remove nodvard@pve deck
+pveum user token remove nodvard-backup@pve deck
+pveum user delete nodvard@pve              # also deletes its tokens and permissions
+pveum user delete nodvard-backup@pve       # same
+pveum role delete NodvardDeck              # or NodvardDeckRO
+pveum role delete NodvardDeckBackup        # or NodvardDeckBackupRO
+pveum role delete NodvardDeckBackupStore
+pveum role delete NodvardDeckRestore
+pveum pool delete nodvard-kopien           # only once no copy is left in it (older versions: pvesh delete /pools/nodvard-kopien)
+```
 
 ## In brief
 
 - Nodvard Deck talks to Proxmox only through the web API (port 8006) and logs in with an
-  **API token**, never with a password.
+  **API token**, never with a password. (In the quick way above, the password is only used once to create the token.)
 - Two extensions need the token: **Proxmox VE** (servers, VMs, containers) and
   **Proxmox-Backups** (backup jobs and backups). Each has its own server list and its own token
   field. You can enter the same token in both.
@@ -104,7 +142,9 @@ only reads it. The tile then shows "Not available: … HTTP 403: the token lacks
 may allocate space on the storage (`Datastore.AllocateSpace`). With read-only privileges the
 list stays empty.
 
-## How permissions work (read once, then it just works)
+<a id="how-permissions-work-read-once-then-it-just-works"></a>
+
+## How permissions work
 
 - **Role** = a list of privileges. **Permission** = "this user/token gets this role on this
   path". Path `/` with "Propagate" applies to everything below it.

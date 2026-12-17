@@ -74,13 +74,19 @@ class _Box:
     session: SessionBox
 
 
+@dataclass
+class _Pause:
+    fingerprint: Any
+    expires: float
+
+
 class QbittorrentService:
     def __init__(self, ctx: ExtensionContext, *, clock: Callable[[], float] = time.monotonic) -> None:
         self._ctx = ctx
         self._clock = clock
         self._cache: dict[str, _Entry] = {}
         self._boxes: dict[str, _Box] = {}
-        self._too_large: dict[str, float] = {}
+        self._too_large: dict[str, _Pause] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         # Steht in jeder Kennung; nach einem neuen Passwort gilt so auch nichts, was eine laufende Abfrage noch einträgt.
         self._generation: dict[str, int] = {}
@@ -96,6 +102,7 @@ class QbittorrentService:
         Passwort im Tresor."""
         self._generation[name] = self._generation.get(name, 0) + 1
         self._cache.pop(name, None)
+        self._too_large.pop(name, None)
         box = self._boxes.pop(name, None)
         if box is None:
             return
@@ -167,6 +174,7 @@ class QbittorrentService:
     async def _load(self, cfg: ConnectionConfig, has_password: bool) -> Connection:
         if cfg.problem or cfg.base_url is None:
             return self._failed(cfg, "error", cfg.problem or f"Die Adresse von {cfg.name} fehlt.")
+        fingerprint = (cfg, has_password, self._generation.get(cfg.name, 0))
         password = ""
         try:
             client, password = await self.client(cfg, has_password)
@@ -175,7 +183,8 @@ class QbittorrentService:
             version = await client.version()
         except QbtError as exc:
             return self._failed(cfg, exc.state, _clean(exc, password))
-        skip_totals = self._too_large.get(cfg.name, 0.0) > self._clock()
+        pause = self._too_large.get(cfg.name)
+        skip_totals = pause is not None and pause.fingerprint == fingerprint and pause.expires > self._clock()
         (api_version, _), (transfer, transfer_error), (active, active_error), (main, main_error) = await asyncio.gather(
             _section(client.api_version()), _section(client.transfer()), _section(client.active()),
             _section(_skip() if skip_totals else client.maindata()),
@@ -183,7 +192,7 @@ class QbittorrentService:
         notes: list[str] = []
         too_large = isinstance(main_error, ResponseTooLarge)
         if too_large:
-            self._too_large[cfg.name] = self._clock() + TOO_LARGE_PAUSE_S
+            self._too_large[cfg.name] = _Pause(fingerprint, self._clock() + TOO_LARGE_PAUSE_S)
         if too_large or skip_totals:
             notes.append(TOO_LARGE_NOTE)
             main_error = None

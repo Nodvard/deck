@@ -151,10 +151,10 @@ def test_updates_are_found_on_a_server_with_german_system_language(tmp_path):
     apt = tmp_path / "apt"
     apt.write_bytes(FAKE_APT.encode("utf-8"))
     apt.chmod(0o755)
-    line = next(part for part in SCRIPT.splitlines() if part.startswith("echo @@updates"))
+    section = SCRIPT[SCRIPT.index("echo @@updates"):SCRIPT.index("echo @@reboot")]
     env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "LANG": "de_DE.UTF-8", "LANGUAGE": "de"}
     env.pop("LC_ALL", None)
-    done = subprocess.run([shutil.which("sh"), "-c", line], capture_output=True, text=True, timeout=30, check=True, env=env)
+    done = subprocess.run([shutil.which("sh"), "-c", section], capture_output=True, text=True, timeout=30, check=True, env=env)
     assert parse_system_info(done.stdout + "@@end\n")["updates"] == [
         {"package": "libssl3t64", "security": True},
         {"package": "zfsutils-linux", "security": False},

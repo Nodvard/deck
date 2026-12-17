@@ -411,12 +411,16 @@ class SchedulerHandle(Protocol):
 
 
 class EventsHandle(Protocol):
-    async def publish(self, event: Event) -> None: ...
+    async def publish(self, event: Event) -> None:
+        """Eigener Namensraum oder `events.publish:<name>`; Kernereignisse bleiben dem Kern vorbehalten."""
+        ...
+
     def subscribe(
         self, pattern: str, handler: Callable[[Event], Awaitable[None]]
     ) -> None:
-        """Pattern mit Stern als Platzhalter, z. B. action.* oder host.down; `action.executed` trägt den `payload`
-        der Aktion nur für das vorschlagende Modul oder mit `hosts.execute`."""
+        """Deklariert das Manifest Abo-Rechte, brauchen fremde Namen ein passendes `events.subscribe:<pattern>`.
+        Handler übernehmen keine Aktionsfreigabe und erhalten eigene Ereigniskopien; `action.executed` enthält den
+        Aktionspayload nur für das vorschlagende Modul oder mit `hosts.execute`."""
         ...
 
 

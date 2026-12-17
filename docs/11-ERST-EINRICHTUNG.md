@@ -97,7 +97,14 @@ Beim Aufruf über `http://<Rechner-IP>:8080` ist die Verbindung unverschlüsselt
 Sitzungs-Cookie mitgelesen werden. Deshalb erscheint in Schritt 1 der Einrichtung und unter
 **Einstellungen → System → Vertrauenswürdiger Proxy** ein Warnbalken. Du kannst ihn für die Sitzung
 ausblenden. Bei der nächsten Anmeldung erscheint er wieder, solange du HTTP verwendest. Bei HTTPS
-und beim Zugriff über `localhost`, `127.0.0.1` oder `::1` erscheint er nicht.
+erscheint er nicht. Beim direkten Zugriff über `localhost`, `127.0.0.1` oder `::1` entfällt er nur,
+wenn Deck als Gegenstelle eine Loopback-Adresse sieht. Bei einer Docker-Installation mit Portweiterleitung
+sieht Deck meist die Gateway-Adresse des Docker-Netzes (etwa `172.18.0.1`) und zeigt den Warnbalken weiterhin.
+
+Wenn ein vertrauenswürdiger Proxy das Protokoll (`X-Forwarded-Proto`) und die Client-Adresse
+(`X-Forwarded-For`) weiterleitet, verwendet Deck für den Warnbalken diese Angaben. Der Balken kann
+auch dann fehlen, wenn der Proxy per HTTP mit Deck verbunden ist. Prüfe die Verschlüsselung zwischen
+Proxy und Deck separat.
 
 Du kannst die Verbindung auf zwei Wegen schützen:
 
@@ -283,9 +290,9 @@ Was du eintippst oder einfügst, wird beim Abschicken aus dem Formular gelöscht
 
 ### 3.3 Einrichtungsbefehl auf dem Server ausführen
 
-Der Befehl ist **ein einziger Einzeiler**. Mit **Kopieren** (geht auch auf `http://`, ohne
+Der Befehl besteht aus **kurzen Zeilen mit höchstens 1000 Zeichen**. Mit **Kopieren** (geht auch auf `http://`, ohne
 sicheren Kontext) in die Zwischenablage, auf dem Server anmelden (per `ssh`, am Bildschirm oder über die
-Konsole deiner VM-Verwaltung), einfügen, Enter. Er
+Konsole deiner VM-Verwaltung), vollständig einfügen, Enter. Die Zeilenumbrüche gehören zum Befehl. Er
 
 - legt den Benutzer an, falls nötig (ohne Passwort, Anmeldung nur mit dem Schlüssel),
 - trägt den öffentlichen Schlüssel in `~/.ssh/authorized_keys` ein (mit `restrict,pty`: Terminal, Dateien und Befehle
@@ -297,9 +304,12 @@ Unter „Was macht der Befehl?“ steht derselbe Ablauf lesbar, Zeile für Zeile
 mehrfach ausführen. Ab Version 0.13.0 verankert der Befehl bei klassischem sudo Prüfsummen für die Hilfsskripte.
 Auf Systemen mit `sudo-rs` (Standard ab Ubuntu 25.10) wird die Absicherung per Prüfsumme nicht unterstützt.
 
+Für die Einrichtung mit deinem eigenen Konto mit sudo musst du `PermitRootLogin` nicht freigeben.
+`PermitRootLogin no` kann bleiben, wenn auch Nodvard Deck einen eigenen Benutzer wie `nodvard` verwendet.
+
 **Root-Rechte und Gruppe docker:** Am Befehl musst du dafür nichts von Hand ändern. Die Seite setzt die Haken „Root-Rechte
 ohne Passwort“ und „Zur Gruppe docker hinzufügen“ selbst, weil die eingeschalteten Module melden, was sie brauchen.
-Ohne beide Haken bekommst du die **schlanke Variante**: eigener Benutzer, nur Schlüssel, keine Root-Rechte. Die reicht für
+Ohne beide Haken bekommst du die **Variante ohne Root-Rechte**: eigener Benutzer, nur Schlüssel. Die reicht für
 Terminal, Dateien und Skripte. Was die Haken erlauben: [Anhang F](#f-root-rechte-ohne-passwort-und-gruppe-docker).
 
 #### Mit Passwort einrichten (Nodvard Deck führt den Befehl aus)
@@ -339,7 +349,7 @@ und was nicht – mit Hinweis, was zu tun ist:
 1. **Server erreichbar** – Adresse, Port, Firewall, läuft SSH?
 2. **Server-Schlüssel** – siehe unten.
 3. **Anmeldung** – nimmt der Server den Schlüssel bzw. das Passwort?
-4. **Root-Rechte** – geht `sudo` ohne Passwort? (Nur ein Hinweis, kein Fehler: Die schlanke
+4. **Root-Rechte**: Geht `sudo` ohne Passwort? (Nur ein Hinweis, kein Fehler: Die
    Variante ohne Root-Rechte ist erlaubt.)
 5. **Was Erweiterungen brauchen** – z. B. Docker ohne sudo für das Modul Docker.
 6. **Betriebssystem** – z. B. „Debian 12 · aarch64 · Raspberry Pi 4 Model B“.
@@ -947,7 +957,7 @@ Handy-Startbildschirm, also kurz halten), Akzentfarbe → „Speichern“, oder 
 (Klassisch hell, Schlicht dunkel, Profi dunkel, Bisher) gibt es später unter Einstellungen → Darstellung. Logo und
 Favicon werden dort **hochgeladen**; Bilder von fremden Adressen lädt Nodvard Deck nicht. Stand früher eine fremde
 Adresse drin, zeigt die Karte „Marke“ einen Hinweis, bis du das Bild hochlädst oder entfernst.
-Dort können Admins (Recht `branding.write`) auch **eigenes CSS** für alle hinterlegen, am einfachsten als
+Dort können Admins (Recht `branding.write`) auch **eigenes CSS** für alle hinterlegen, zum Beispiel als
 Variablen der Themes, z. B. `:root { --radius: 0px; }`. Erlaubt sind eingebettete Bilder (`data:`) und Pfade auf
 Nodvard Deck selbst, kein `@import` und keine fremden Adressen. **Notausgang:** Macht das eigene CSS die Oberfläche
 unbedienbar, hänge `?ohne-css=1` an die Adresse (z. B. `http://deck:8080/settings/appearance?ohne-css=1`). Dann lädt
@@ -1220,8 +1230,8 @@ mit Passwort einrichtest (Nodvard Deck führt dann denselben Befehl aus).
   dem Server gibt. Einem Server nur mit der Markierung `docker-bedienen` bietet die Seite die Gruppe nicht an; dort
   reicht das Hilfsskript.
 
-Ohne beide Haken bekommst du die **schlanke Variante**: eigener Benutzer, nur Schlüssel, keine
-Root-Rechte. Die reicht für Terminal, Dateien und Skripte.
+Ohne beide Haken bekommst du die **Variante ohne Root-Rechte**: eigener Benutzer, nur Schlüssel.
+Die reicht für Terminal, Dateien und Skripte.
 
 **Was der Haken „Root-Rechte“ einrichtet:** Standardmäßig nur die Hilfsskripte der Module (Nodvard Shield,
 Server-Zustand und Docker im Modus „Nur bedienen“), jedes mit einer eigenen, engen sudo-Regel; eine volle sudo-Regel
@@ -1238,7 +1248,7 @@ darf alles. Die Sicherheit kommt daher, dass **nur**
 dieser eine Benutzer die Rechte bekommt, er sich **nur mit dem Schlüssel** anmelden kann und der
 Schlüssel verschlüsselt in Nodvard Deck liegt.
 
-**Proxmox-Knoten:** Dort meldet sich Nodvard Deck am einfachsten direkt als `root` an (Benutzer
+**Proxmox-Knoten:** Dort kannst du Nodvard Deck direkt als `root` anmelden (Benutzer
 `root` beim Erzeugen eintragen). Dann braucht es kein sudo und keine Haken. Der Schlüssel landet in
 `/root/.ssh/authorized_keys`, das bei Proxmox ein Verweis in den Cluster-Ordner ist – er gilt dann
 auf **allen Knoten des Clusters**.

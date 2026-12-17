@@ -9,6 +9,7 @@ icon        = "cpu"
 category    = "servers"
 sort_order  = 10
 entrypoint  = "nodvard_deck_ext_system:Extension"
+requires    = ["proxmox"]
 frontend    = "frontend/dist/index.js"
 # Hilfsskript für root-Befehle (inline, nicht als eigener Abschnitt; Regeln in nodvard_sdk.RootHelperSpec).
 root_helper = { file = "root-helper/system-root.sh", version = 3 }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import sys
@@ -199,6 +200,17 @@ def test_diff_files_rates_changes(ix):
     assert changes["/usr/bin/sudo"].auto_accept and changes["/usr/bin/sudo"].severity == "info"
     assert changes["/usr/bin/ps"].severity == "critical" and "Rootkit" in changes["/usr/bin/ps"].note
     assert changes["/etc/cron.d/old"].change == "removed"
+
+
+@pytest.mark.parametrize(("mode", "owner"), [("4755", "root"), ("755", "deck")])
+@pytest.mark.parametrize("sha", [SHA_A, SHA_B], ids=["gleicher-inhalt", "neuer-inhalt"])
+def test_package_checksum_does_not_confirm_changed_metadata(ix, mode, owner, sha):
+    path = "/usr/bin/ls"
+    accepted = {path: {"sha256": SHA_A, "mode": "755", "owner": "root"}}
+    current = ix.parse_files([f"{sha} {mode} {owner} 1 10 pkg-ok {path}"], binary=True)
+    [change] = ix.diff_files(accepted, current)
+    assert change.severity == "warning"
+    assert not change.auto_accept
 
 
 def test_guard_keeps_watching_a_file_with_non_utf8_name(ix):
@@ -737,7 +749,11 @@ async def test_a_cut_off_answer_raises_no_file_alarm():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reply", [OSError("timeout"), "@@uid\n0\n@@ssh\n"], ids=["nicht-erreichbar", "abgebrochen"])
+@pytest.mark.parametrize(
+    "reply",
+    [OSError("timeout"), "@@uid\n0\n@@ssh\n", _output().replace("@@uid\n0\n", "@@uid\n1000\n")],
+    ids=["nicht-erreichbar", "abgebrochen", "ohne-root"],
+)
 async def test_acknowledging_a_file_change_keeps_it_open_when_the_server_does_not_deliver(reply):
     from nodvard_deck_ext_shield.guard import GuardUnavailable
 
@@ -759,8 +775,34 @@ async def test_acknowledging_a_file_change_keeps_it_open_when_the_server_does_no
     calls = []
     ctx.exec.run = lambda host, command, timeout_s=60: calls.append(command) or run(host, command, timeout_s)
     assert await guard.acknowledge_all() == (0, 2)
-    assert len(calls) == 1  # einmal warten reicht
+    assert len(calls) == 1
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_guard_reports_file_removal_only_with_root(shield_guard):
+    Guard, Defender = shield_guard
+    passwd = f"{SHA_A} 644 root 1 10 - /etc/passwd"
+    shadow = f"{SHA_A} 640 root 1 10 - /etc/shadow"
+    first = _output(files=f"{passwd}\n{shadow}")
+    without_shadow = _output(files=passwd)
+    limited = without_shadow.replace("@@uid\n0\n", "@@uid\n1000\n")
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [first, limited, without_shadow])
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        files, _ = await _files(ctx)
+        assert "/etc/shadow" in files["accepted"]
+        view = (await guard.overview())["hosts"][0]["view"]
+        assert view["is_root"] is False
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [event] = await guard.list_events()
+        [change] = event["detail"]["changes"]
+        assert (change["path"], change["change"]) == ("/etc/shadow", "removed")
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -930,6 +972,27 @@ async def test_acknowledge_all_reports_what_it_did_and_what_stays_open():
     ctx.exec.run = unreachable
     assert await guard.acknowledge_all() == (1, 1)
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_bulk_acknowledgment_keeps_only_the_unreadable_file_open():
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [])
+        guard, (passwd, shadow) = await _two_file_events(ctx)
+        limited = _output(files=BOTH_CHANGED.splitlines()[0]).replace("@@uid\n0\n", "@@uid\n1000\n")
+        ctx.commands.clear()
+        ctx.outputs[:] = [limited]
+        assert await guard.acknowledge_all() == (1, 1)
+        assert len(ctx.commands) == 1
+        assert [event["id"] for event in await guard.list_events()] == [shadow["id"]]
+        assert passwd["id"] in {event["id"] for event in await guard.list_events(include_acknowledged=True)
+                                if event["acknowledged"]}
+        ctx.outputs[:] = [_output(files=BOTH_CHANGED)]
+        assert await guard.acknowledge_all() == (1, 0)
+        assert len(ctx.commands) == 2
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -1130,6 +1193,112 @@ async def test_guard_includes_failed_host_checks_in_the_ssh_count_status(guard_s
         await engine.dispose()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("checked_count", [None, 0, 1], ids=["unchecked", "mixed-empty", "mixed-counted"])
+async def test_guard_api_includes_unchecked_hosts_in_the_ssh_count_status(guard_services, checked_count):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from nodvard_deck_ext_shield.defender_api import build_routers
+
+    Guard, Defender = guard_services
+    engine, sm = await _engine()
+    try:
+        ssh = "1792894200 host sshd[1]: Failed password for root from 192.0.2.1 port 22 ssh2" if checked_count else ""
+        ctx = _Ctx(sm, [_output(ssh=ssh)])
+        other = ctx._host.model_copy(update={"id": "h2", "name": "ungeprüft", "display_name": "ungeprüft"})
+
+        async def hosts(tag=None):
+            return [ctx._host, other] if checked_count is not None else [ctx._host]
+
+        ctx.hosts.list = hosts
+        ctx.api = SimpleNamespace(current_actor=lambda: None, require_permission=lambda permission: lambda: None)
+        defender = Defender(ctx)
+        guard = Guard(ctx, defender)
+        if checked_count is not None:
+            assert await guard.inspect(ctx._host) == {"events": 0}
+        read, _ = build_routers(ctx, defender, guard=guard)
+        app = FastAPI()
+        app.include_router(read)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.get("/defender/guard")
+        assert response.status_code == 200
+        overview = response.json()
+        assert overview["hosts"][-1]["view"] is None
+        assert overview["summary"]["hosts"] == (1 if checked_count is None else 2)
+        assert overview["summary"]["ssh_window_status"] == ("unavailable" if checked_count is None else "partial")
+        assert overview["summary"]["failed_24h"] == (checked_count or 0)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_hosts", [True, False], ids=["unchecked", "empty"])
+async def test_security_widget_and_briefing_show_unknown_ssh_state_before_first_check(guard_services, has_hosts):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from nodvard_deck_ext_shield.defender import build_briefing
+    from nodvard_deck_ext_shield.defender_api import build_routers
+
+    Guard, Defender = guard_services
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [])
+        if not has_hosts:
+            async def no_hosts(tag=None):
+                return []
+
+            ctx.hosts.list = no_hosts
+        ctx.api = SimpleNamespace(current_actor=lambda: None, require_permission=lambda permission: lambda: None)
+        defender = Defender(ctx)
+        guard = Guard(ctx, defender)
+        read, _ = build_routers(ctx, defender, guard=guard)
+        app = FastAPI()
+        app.include_router(read)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.get("/defender/widgets/security")
+        assert response.status_code == 200
+        rows = response.json()["data"]
+        line, todo = await guard.summary_line()
+        if not has_hosts:
+            assert rows == []
+            assert (line, todo) == (None, [])
+            return
+        [row] = rows
+        assert row["title"] == "Einbruchschutz"
+        assert row["label"] == "SSH-Zählung unvollständig"
+        assert row["tone"] == "warn"
+        assert row["subtitle"] == "Anzahl der SSH-Fehlversuche unbekannt · 0 gesperrt · Fail2ban 0/1"
+        expected_line = (
+            "Einbruchschutz: Anzahl fehlgeschlagener SSH-Anmeldungen (24 h) unbekannt, "
+            "0 gesperrt, 0 offene Ereignis(se)"
+        )
+        assert line == expected_line
+        assert todo == []
+        overview = {
+            "summary": {"score": 50, "protected": 0, "hosts": 1, "open_threats": 0, "quarantined": 0, "findings_30d": 0},
+            "hosts": [],
+        }
+        _, body, _ = build_briefing(overview, [ctx._host], guard=(line, todo))
+        assert line in body
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_guard_keeps_a_fully_read_empty_ssh_window_at_zero(guard_services):
+    Guard, Defender = guard_services
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [_output()])
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        summary = (await guard.overview())["summary"]
+        assert summary["ssh_window_status"] == "complete"
+        assert summary["failed_24h"] == 0
+    finally:
+        await engine.dispose()
+
+
 def test_briefing_includes_guard_line():
     from nodvard_deck_ext_shield.defender import build_briefing
 
@@ -1257,6 +1426,31 @@ def test_builtin_programs_with_changing_udp_ports_collapse(ix, proc):
     second = ix.parse_ports([_ss("udp", 36001, proc)])
     assert [p.dynamic for p in first] == [True] and [p.key for p in first] == [p.key for p in second]
     assert first[0].count == 2
+
+
+def test_cloudflared_udp_ports_share_a_key_after_restart(ix):
+    fixed = [_ss("tcp", 40000, "cloudflared"), _ss("udp", 20241, "cloudflared")]
+    first = ix.parse_ports([*fixed, _ss("udp", 41641, "cloudflared"), _ss("udp", 50123, "cloudflared", "[::]")])
+    second = ix.parse_ports([*fixed, _ss("udp", 36001, "cloudflared")], dynamic_processes=["chronyd"])
+    assert {p.key for p in first} == {p.key for p in second} == {
+        "tcp/40000/cloudflared", "udp/20241/cloudflared", "udp/dyn/cloudflared",
+    }
+    assert next(p for p in first if p.dynamic).count == 2
+    assert ix.port_is_known(next(p for p in second if p.dynamic), {"udp/41641/cloudflared"})
+    assert not ix.parse_ports([_ss("udp", 40000, "cloudflared")], dynamic_min=49152)[0].dynamic
+
+
+def test_configured_cloudflared_tcp_ports_keep_the_existing_group(ix):
+    [port] = ix.parse_ports([_ss("tcp", 45021, "cloudflared")], dynamic_processes=["cloudflared"])
+    assert port.key == "tcp/dyn/cloudflared"
+    assert ix.port_is_known(port, {"tcp/dyn/cloudflared"})
+
+
+def test_cloudflared_settings_help_explains_the_udp_default_and_tcp_override(ix):
+    path = Path(ix.__file__).resolve().parents[2] / "settings.schema.json"
+    description = json.loads(path.read_text(encoding="utf-8"))["properties"]["guard_dynamic_processes"]["description"]
+    assert re.search(r"cloudflared[^.]*automatisch[^.]*UDP", description)
+    assert re.search(r"cloudflared[^.]*hier einträgst[^.]*TCP", description)
 
 
 @pytest.mark.parametrize("proc", ["chronyd", "dhclient", "dhcpcd", "avahi-daemon", "rpcbind", "tailscaled", "pihole-FTL",
@@ -1705,6 +1899,63 @@ async def test_first_scan_during_docker_failure_does_not_hide_public_binding(shi
         assert current["new"] and current["public"]
         assert await guard.inspect(ctx._host) == {"events": 0}
         assert [note.severity.value for note in ctx.notes] == ["warning"]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_scan", [True, False], ids=["erster-lauf", "bestaetigt"])
+async def test_local_cloudflared_group_does_not_cover_public_binding(shield_guard, first_scan):
+    Guard, Defender = shield_guard
+    local = _output(ports=_ss("udp", 45021, "cloudflared", "127.0.0.1"))
+    restarted = local.replace("45021", "45022")
+    exposed = restarted.replace("127.0.0.1", "0.0.0.0")
+    engine, sm = await _engine()
+    try:
+        outputs = [local, restarted, exposed] if first_scan else [_output(), local, restarted, exposed]
+        ctx = _Ctx(sm, outputs)
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        if not first_scan:
+            assert await guard.inspect(ctx._host) == {"events": 1}
+            [hint] = await guard.list_events()
+            assert hint["severity"] == "info"
+            assert await guard.acknowledge(hint["id"])
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [warning] = await guard.list_events()
+        assert warning["severity"] == "warning"
+        assert warning["detail"]["ports"][0]["key"] == "udp/dyn/cloudflared"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("previous_binding", [None, "local", "public"])
+async def test_legacy_cloudflared_group_preserves_previous_binding(shield_guard, previous_binding):
+    from nodvard_deck_ext_shield.patching import save_baseline
+
+    Guard, Defender = shield_guard
+    key = "udp/dyn/cloudflared"
+    local = _output(ports=_ss("udp", 45021, "cloudflared", "127.0.0.1"))
+    exposed = local.replace("127.0.0.1:45021", "0.0.0.0:45022")
+    engine, sm = await _engine()
+    try:
+        scans = {None: [local], "local": [local], "public": [exposed]}
+        ctx = _Ctx(sm, [*scans[previous_binding], exposed], settings={"guard_dynamic_processes": ["cloudflared"]})
+        guard = Guard(ctx, Defender(ctx))
+        if previous_binding is None:
+            await save_baseline(ctx, "h1", "ports", {"known": [key], "alerted": []})
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        if previous_binding is not None:
+            await save_baseline(ctx, "h1", "ports", {"known": [key], "alerted": []})
+        assert await guard.inspect(ctx._host) == {"events": int(previous_binding != "public")}
+        if previous_binding == "public":
+            assert await guard.list_events() == []
+            return
+        [warning] = await guard.list_events()
+        assert warning["severity"] == "warning"
+        assert warning["detail"]["ports"][0]["key"] == key
     finally:
         await engine.dispose()
 
@@ -2846,6 +3097,51 @@ async def test_own_setup_is_taken_over_quietly_but_other_changes_still_alert():
     o = await guard.overview()
     assert o["hosts"][0]["open_events"] == 2, "die übernommene Einrichtung zählt nicht als offen"
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setup_repeated", [False, True])
+async def test_partial_file_check_keeps_setup_evidence_only_for_unseen_files(shield_guard, setup_repeated):
+    from datetime import UTC, datetime, timedelta
+
+    Guard, Defender = shield_guard
+    rule_path = "/etc/sudoers.d/lattice-nodvard"
+    rule = _full_rule("nodvard")
+    passwd = f"{SHA_A} 644 root 1 10 - /etc/passwd"
+    limited = _output(files=passwd).replace("@@uid\n0\n", "@@uid\n1000\n")
+    restored = _output(files=passwd.replace(SHA_A, SHA_B))
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [_output(files=f"{passwd}\n{rule} 440 root 1 10 - {rule_path}"), limited, limited, restored])
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        end = datetime.now(UTC) - timedelta(seconds=1)
+        files = await load_files(ctx)
+        files["checked_at"] = (end - timedelta(minutes=2)).timestamp()
+        await save_files(ctx, files)
+        ctx._host.metadata["setup_run"] = {
+            "from": (end - timedelta(minutes=1)).isoformat(), "to": end.isoformat(), "user": "nodvard",
+            "actions": ["legacy_rule_removed", "user_created"], "legacy_sudoers": {rule_path: rule},
+            "files": {"/etc/passwd": {"before": _state(SHA_A, "644", "root"), "after": _state(SHA_B, "644", "root")}},
+        }
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        if setup_repeated:
+            from nodvard_deck.services.hosts import record_setup_run
+
+            run_end = datetime.now(UTC)
+            host_row = SimpleNamespace(host_metadata=ctx._host.metadata)
+            record_setup_run(host_row, run_end, run_end, record={"user": "nodvard", "actions": []})
+            ctx._host.metadata.update(host_row.host_metadata)
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 2}
+        [warning] = await guard.list_events()
+        assert [change["path"] for change in warning["detail"]["changes"]] == ["/etc/passwd"]
+        [adopted] = [event for event in await guard.list_events(include_acknowledged=True) if event["acknowledged"]]
+        assert adopted["detail"]["by_setup"] is True
+        assert [change["path"] for change in adopted["detail"]["changes"]] == [rule_path]
+        assert rule_path not in (await load_files(ctx))["accepted"]
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio

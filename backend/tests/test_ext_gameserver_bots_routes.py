@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from types import SimpleNamespace
 
@@ -56,6 +57,94 @@ async def test_bot_watch_is_registered_separately(client, db_session, test_setti
     bot_watch = scheduler.get("gameserver", "bots-watch")
     game_watch = scheduler.get("gameserver", "watch")
     assert bot_watch is not None and game_watch is not None and bot_watch is not game_watch
+
+
+async def test_bot_host_check_hides_exception_details(client, db_session, test_settings, monkeypatch, caplog):
+    from nodvard_deck_ext_gameserver import bots
+
+    host, auth, _ = await _setup(client, db_session, test_settings)
+    async def probe(*args):
+        raise bots.HostProblem("internes-detail /srv/privat/zugang")
+    monkeypatch.setattr(bots, "probe", probe)
+    response = await client.post(f"/api/v1/ext/gameserver/bots/hosts/{host.id}/check", headers=auth)
+    assert response.status_code == 200
+    assert response.json()["ok"] is False
+    reason = response.json()["reason"]
+    assert re.fullmatch(r"Der Bot-Server ließ sich nicht prüfen\. Fehlerkennung: [0-9a-f]{32}\.", reason)
+    assert "internes-detail" not in response.text and "/srv/privat" not in response.text
+    reference = re.search(r"[0-9a-f]{32}", reason).group()
+    assert f"id={reference} type=HostProblem" in caplog.text
+    assert "frames=" in caplog.text
+
+
+@pytest.mark.parametrize("docker_stderr, uid, expected", [
+    ("permission denied: internes-detail", "1000", "Bots brauchen den vollen Docker-Zugang."),
+    ("internes-detail", "1000", "Auf diesem Server ist Docker nicht erreichbar."),
+    ("", "internes-detail", "Die Benutzernummer des Zugangs ließ sich nicht lesen."),
+    ("", "0", "Nimm einen normalen Benutzer als Zugang des Servers."),
+])
+async def test_bot_host_check_reports_probe_failures(client, db_session, test_settings, monkeypatch, docker_stderr, uid, expected):
+    from nodvard_deck.ext.context import ExecHandle
+
+    host, auth, _ = await _setup(client, db_session, test_settings)
+
+    async def run(self, host, argv, **kwargs):
+        if argv[0] == "docker":
+            return SimpleNamespace(exit_code=int(bool(docker_stderr)), stderr=docker_stderr, stdout="25.0")
+        return SimpleNamespace(exit_code=0, stdout=uid if argv == ["id", "-u"] else "1000")
+
+    monkeypatch.setattr(ExecHandle, "run_argv", run)
+    response = await client.post(f"/api/v1/ext/gameserver/bots/hosts/{host.id}/check", headers=auth)
+    assert response.status_code == 200
+    assert response.json()["ok"] is False
+    assert expected in response.json()["reason"]
+    assert "internes-detail" not in response.text
+
+
+@pytest.mark.parametrize("failed_command,error", [("docker", OSError), ("-u", TimeoutError), ("-g", TimeoutError)])
+async def test_bot_host_check_reports_connection_failure(
+    client, db_session, test_settings, monkeypatch, caplog, failed_command, error,
+):
+    from nodvard_deck.ext.context import ExecHandle
+
+    host, auth, _ = await _setup(client, db_session, test_settings)
+
+    async def run(self, host, argv, **kwargs):
+        command = argv[0] if argv[0] == "docker" else argv[1]
+        if command == failed_command:
+            raise error("internes-detail")
+        return SimpleNamespace(exit_code=0, stdout="25.0" if command == "docker" else "1000")
+
+    monkeypatch.setattr(ExecHandle, "run_argv", run)
+    response = await client.post(f"/api/v1/ext/gameserver/bots/hosts/{host.id}/check", headers=auth)
+    assert response.status_code == 200
+    assert response.json()["ok"] is False
+    reason = response.json()["reason"]
+    assert "Server nicht erreichbar" in reason
+    reference = re.search(r"Fehlerkennung: ([0-9a-f]{32})\.", reason).group(1)
+    assert f"id={reference} type={error.__name__}" in caplog.text
+    assert "internes-detail" not in response.text and "internes-detail" not in caplog.text
+
+
+@pytest.mark.parametrize("flag,reason", [("-u", "Benutzernummer"), ("-g", "Gruppennummer")])
+@pytest.mark.parametrize(
+    "invalid", ["²", "１２", "4294967296", "9" * 5000], ids=["hochzahl", "nicht-ascii", "zu-gross", "zu-lang"],
+)
+async def test_bot_host_check_rejects_invalid_id_output(client, db_session, test_settings, monkeypatch, flag, reason, invalid):
+    from nodvard_deck.ext.context import ExecHandle
+
+    host, auth, _ = await _setup(client, db_session, test_settings)
+
+    async def run(self, host, argv, **kwargs):
+        if argv[0] == "docker":
+            return SimpleNamespace(exit_code=0, stdout="25.0")
+        return SimpleNamespace(exit_code=0, stdout=invalid if argv[1] == flag else "1000")
+
+    monkeypatch.setattr(ExecHandle, "run_argv", run)
+    response = await client.post(f"/api/v1/ext/gameserver/bots/hosts/{host.id}/check", headers=auth)
+    assert response.status_code == 200
+    assert response.json()["ok"] is False
+    assert response.json()["reason"] == f"Die {reason} des Zugangs ließ sich nicht lesen."
 
 
 async def test_enable_registers_all_bot_routes(client, db_session, test_settings):

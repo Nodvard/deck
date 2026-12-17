@@ -362,7 +362,7 @@ Container Station 3 needs QTS 5.1.0 or QuTS hero h5.1.0 or newer and is installe
 
 ### Unraid
 
-Unraid ships Docker but not Docker Compose. The easiest way is a template of your own:
+Unraid ships Docker but not Docker Compose. You can use a template of your own:
 
 Before the first start, prepare the data folder as root in the Unraid terminal:
 

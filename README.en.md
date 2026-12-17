@@ -4,7 +4,9 @@
 
 Self-hosted, source available to read (PolyForm Noncommercial), free for personal use
 
-**One dashboard for your whole homelab: servers, VMs, containers, backups, security and more.**
+Installers for Proxmox and Docker Compose are available at [Nodvard Scripts](https://nodvard.com/en/scripts/).
+
+Dashboard for servers, VMs, containers, backups and security status.
 
 [Deutsch](README.md) · [Documentation](docs/README.md) · [Quick start](#quick-start-in-5-minutes) · [Nodvard Scripts](https://nodvard.com/en/scripts/) · [Discord](https://discord.gg/gTTs7qMabt) · [Feedback](CONTRIBUTING.md)
 
@@ -21,14 +23,14 @@ The web interface is currently available in German only. This README is also ava
 
 ---
 
-Nodvard Deck bundles the state, logs and actions of your homelab in **one web interface**, with an **approval gate**
-for changes to your servers. Every server gets its own page with its status, live load, actions and settings.
+Nodvard Deck shows the state, logs and actions of your homelab in a web interface.
+Every server gets its own page with its status, live load, actions and settings.
 Whatever changes something is started by you or released through an approval; the exceptions are listed under
 [Security and privacy](#security-and-privacy-at-a-glance). Some modules are still beta or read-only (see the tables
 under [Features](#features)).
 
-> **Status:** Nodvard Deck is in active development (beta). It runs 24/7 in a real homelab,
-> but APIs and data formats may still change between versions.
+> **Status:** Nodvard Deck is in development (beta) and runs in a personal homelab.
+> APIs and data formats may still change between versions.
 
 ## Why a noncommercial license?
 
@@ -38,14 +40,14 @@ For exceptions, contact the developer at **kontakt@nodvard.com** or on [Discord]
 
 ## What Deck can and cannot do
 
-- **One view of your homelab:** status, logs and actions for supported services in one place; additional services need a suitable extension.
+- **Supported services:** Deck shows status, logs and actions. Additional services need a suitable extension.
 - **With or without Proxmox:** connect Linux servers via SSH; Deck does not install Docker or your applications for you.
 - **Access rights matter:** an SSH account is required, and some features need root rights or the practically equivalent `docker` group.
 - **You control changes:** actions can be approved and logged; enabled automation and a switched-on antivirus quarantine can act without another click.
 - **Security tools have limits:** scans, audits and warnings help you check; they cannot guarantee a secure server or detect every attack.
 - **Backups need a second location:** Deck can encrypt backups of its data; a backup in the same volume does not protect against that disk failing.
-- **Beta for personal operation:** Deck runs around the clock in a homelab, with no guaranteed availability or 24/7 support; data formats may change and some modules only read.
-- **The interface is German:** documentation is also available in English; an English user interface is currently unavailable.
+- **Beta for personal operation:** Deck runs in a personal homelab. There is no guaranteed availability or 24/7 support. Data formats may change and some modules only read.
+- **Language:** the interface is available in German and the documentation also in English.
 
 ## What it looks like
 
@@ -67,7 +69,7 @@ The screenshots show sample data (the interface is in German for now).
 - Encrypted secrets vault for API tokens and SSH credentials
 - Web terminal (SSH) and file manager across servers
 - Notifications center, push notifications via ntfy
-- White-label branding: name, logo and colors are settings, not code
+- White-label branding: change name, logo and colors in settings
 - Installable as an app on phones (PWA)
 
 **Extensions** (each can be switched on or off)
@@ -77,7 +79,7 @@ The screenshots show sample data (the interface is in German for now).
 | Extension | What it does |
 |---|---|
 | Proxmox VE (Proxmox only) | Nodes, VMs and containers: start/stop, console in the browser, snapshots, hardware settings, storage, updates, disk health |
-| Proxmox-Backups (Proxmox only) | All Proxmox backups at a glance, create and edit backup jobs, warnings for missing or failed backups |
+| Proxmox-Backups (Proxmox only) | View Proxmox backups, create and edit backup jobs, warnings for missing or failed backups |
 | Docker | Docker containers on your servers: start/stop, live logs, details, storage cleanup, compose stacks, image update check |
 | Server status („Server-Zustand“) | Linux servers over SSH: OS, load, disks, failed services, pending updates |
 | Nodvard Shield | Security: antivirus (ClamAV), hardening audits (Lynis), update center, intrusion detection, file integrity monitoring, container watcher |
@@ -102,7 +104,7 @@ The screenshots show sample data (the interface is in German for now).
 | Synology DSM (beta) | Model, DSM version, load, storage pools, volumes, disks, Hyper Backup and whether an update is available (read-only); reports when something is wrong; best with a dedicated DSM account without two-factor, and for storage, updates and Hyper Backup a member of the "administrators" group |
 | Vaultwarden (beta) | Whether your password manager is running, which version, whether it is reachable over HTTPS and whether strangers can sign up; Nodvard Deck never sees a password (read-only) |
 
-"Beta" means: the extension works, but is not yet as thoroughly tested as the rest. Feedback helps.
+"Beta" means: the extension works, but is not yet as thoroughly tested as the rest.
 
 You do **not** need Proxmox: a Raspberry Pi, a Debian VM, a NAS or a few Docker hosts are enough. You add
 servers by hand; load, Docker containers, updates and security all work over SSH.
@@ -114,11 +116,13 @@ The former [Network signpost](extensions/network/extension.toml) to Pi-hole and 
 in the source tree for custom builds, but is no longer part of the standard image.
 Before updating, switch both modules off if they are still active: [build notes](deploy/README.md#bauen).
 
-## Quick start in 5 minutes
+<a id="quick-start-in-5-minutes"></a>
+
+## Quick start
 
 ### Starting with Docker Compose
 
-**Requirements:** Docker with Docker Compose. Nodvard Deck runs fine on a Raspberry Pi 4/5 (arm64) as well as on any
+**Requirements:** Docker with Docker Compose. Nodvard Deck runs on a Raspberry Pi 4/5 (arm64) as well as on an
 x86-64 machine. Nothing is built: the ready-made image comes from the GitHub Container Registry
 (`ghcr.io/nodvard/deck`).
 
@@ -272,7 +276,9 @@ If you want to set up Deck or other services on Proxmox VE, the [Nodvard Scripts
 - [Checking install scripts for Proxmox](https://nodvard.com/en/checking-install-scripts-for-proxmox.html)
 - [Install homelab services with one command](https://nodvard.com/en/install-homelab-services-one-command.html)
 
-## Security and privacy at a glance
+<a id="security-and-privacy-at-a-glance"></a>
+
+## Security and privacy
 
 - **No telemetry:** Without consent, Deck sends no usage or crash data to Nodvard or an analytics
   service. Network connections serve the functions listed below; see the
@@ -291,11 +297,16 @@ If you want to set up Deck or other services on Proxmox VE, the [Nodvard Scripts
   [destinations and signature verification](backend/src/nodvard_deck/core/updates.py)).
 - **Configured connections:** Deck uses SSH or APIs to contact the servers and services you enter.
   Custom app tiles only store links; Deck makes no automatic connections to their target addresses
-  ([Custom app links](backend/src/nodvard_deck/services/custom_apps.py)). Language model providers are optional:
-  the supplied Ollama integration only contacts configured primary or fallback servers, sending requests,
-  server names and, for container analysis, log excerpts; no configured address means no request
-  ([Ollama integration](extensions/shield/src/nodvard_deck_ext_shield/ollama.py),
-  [request contents](extensions/shield/src/nodvard_deck_ext_shield/__init__.py)).
+  ([Custom app links](backend/src/nodvard_deck/services/custom_apps.py)). Language model providers are optional.
+  Ollama (local) is the default. Deck contacts the configured primary or fallback servers.
+  The selected provider receives the current request and the server or container data assembled for it,
+  including server names and, for container analysis, log excerpts. The entire Deck database is not sent
+  for this purpose. A stored provider token is used for authentication. Without a configured address,
+  no request is made. With external providers, this data leaves your network. A private endpoint can also
+  forward requests. The notice "Data leaves your network" describes the configured address, not the provider
+  ([provider setup](docs/en/SHIELD.md#nodvard-ai-configure-a-provider),
+  [integration](extensions/shield/src/nodvard_deck_ext_shield/ollama.py),
+  [request data](extensions/shield/src/nodvard_deck_ext_shield/__init__.py)).
 - **Your servers ask on their own:** Nodvard Shield has them reload their package lists from their package sources once
   a day to find updates. If you switch on the search for newer images in the Docker module (off by default), your
   Docker servers ask the registries of their containers. Docker stacks configured from Git also cause outgoing
@@ -330,7 +341,7 @@ If you want to set up Deck or other services on Proxmox VE, the [Nodvard Scripts
 - **Changes need your OK:** whatever changes something on your servers is started by you (risky steps ask first) or
   approved under "Actions" („Aktionen“), and it is logged. Without a click only what you explicitly allow runs: the
   "Act autonomously" mode („Selbstständig handeln“), a standing approval, automatic updates or the antivirus's
-  automatic quarantine. None of these is on out of the box; where Shield has already checked something, the
+  automatic quarantine. None of these is enabled by default; where Shield has already checked something, the
   quarantine stays on after the update (reversible, can be switched off).
 
 ### Access required by each module
@@ -379,8 +390,8 @@ deploy/      Dockerfile, docker-compose, backup/restore scripts
 docs/        architecture, extension API, data model, API reference
 ```
 
-The core knows no vendor by name. Everything specific (Proxmox, Docker, Pi-hole, …)
-lives in extensions. A CI check (`scripts/check_core_purity.py`) enforces this.
+The core contains no vendor-specific code. Integrations (Proxmox, Docker, Pi-hole, …)
+live in extensions. The CI script `scripts/check_core_purity.py` checks this separation.
 More: [docs/en/ARCHITECTURE.md](docs/en/ARCHITECTURE.md).
 
 ## Development
@@ -412,9 +423,9 @@ GitHub (`.github/workflows/release.yml`) then builds and checks the published im
 Nodvard Deck is free for personal and other noncommercial use, and its source code is available to read.
 
 - **Pull requests** for this repository are not accepted by the project at the moment.
-- **Welcome** are bug reports, ideas and feedback: see [CONTRIBUTING.md](CONTRIBUTING.md) for how. Questions, ideas and
-  chat: join the [Discord](https://discord.gg/gTTs7qMabt) (mostly German, English is welcome in #english).
-- **Welcome** too are your own extensions built with the SDK, see
+- **Bug reports, ideas and feedback:** see [CONTRIBUTING.md](CONTRIBUTING.md) for how to submit them. For questions and
+  discussion, use [Discord](https://discord.gg/gTTs7qMabt) (mostly German; use #english for English).
+- **Your own extensions:** you can build them with the SDK, see
   [docs/en/EXTENSION-API.md](docs/en/EXTENSION-API.md).
 
 Nodvard Deck is a private, noncommercial project.

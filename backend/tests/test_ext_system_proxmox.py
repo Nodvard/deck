@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 import subprocess
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -23,12 +25,88 @@ REFUSAL = "Dieser Dienst gehört zur Virtualisierung oder Verwaltung des Servers
 @pytest.fixture
 def system_ext(monkeypatch):
     monkeypatch.syspath_prepend(str(EXT_DIR / "src"))
-    from nodvard_deck_ext_system import actions, live, sysinfo, warnung
+    from nodvard_deck_ext_system import Extension, actions, live, sysinfo, warnung
 
-    yield SimpleNamespace(actions=actions, live=live, sysinfo=sysinfo, warnung=warnung)
+    yield SimpleNamespace(Extension=Extension, actions=actions, live=live, sysinfo=sysinfo, warnung=warnung)
     for name in list(sys.modules):
         if name.startswith("nodvard_deck_ext_system"):
             del sys.modules[name]
+
+
+@pytest.mark.asyncio
+async def test_health_widget_shares_one_refresh(system_ext):
+    host = Host(
+        id="pve", name="pve", display_name="Proxmox", address="192.0.2.10",
+        provider_ext_id="proxmox", provider_ref="lab/node/pve",
+    )
+    started, release, joined = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    list_calls = 0
+
+    async def hosts():
+        nonlocal list_calls
+        list_calls += 1
+        if list_calls == 2:
+            joined.set()
+        return [host]
+
+    async def packages(_ref):
+        started.set()
+        await release.wait()
+        return []
+
+    provider = SimpleNamespace(provider_id="proxmox", host_updates=AsyncMock(side_effect=packages))
+    result = SimpleNamespace(stdout="@@os\nDebian\n@@updates\n@@end\n", stderr="", exit_code=0)
+    app = FastAPI()
+    ctx = SimpleNamespace(
+        api=SimpleNamespace(
+            include_router=lambda router, **_kwargs: app.include_router(router),
+            current_actor=lambda: Actor.user("test", "test"),
+        ),
+        hosts=SimpleNamespace(list=hosts),
+        exec=SimpleNamespace(run=AsyncMock(return_value=result), read_access=lambda _host: nullcontext()),
+        capabilities=SimpleNamespace(provide=lambda _provider: None, query=AsyncMock(return_value=[provider])),
+        actions=SimpleNamespace(register=lambda _spec: None),
+        scheduler=SimpleNamespace(register_job=AsyncMock()),
+        settings=SimpleNamespace(get=AsyncMock(return_value={})),
+        ui=Mock(),
+    )
+    await system_ext.Extension().setup(ctx)
+
+    async with (
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://system") as client,
+        asyncio.timeout(5),
+        asyncio.TaskGroup() as requests,
+    ):
+        first = requests.create_task(client.get("/widgets/health"))
+        await started.wait()
+        second = requests.create_task(client.get("/widgets/health"))
+        await joined.wait()
+        release.set()
+
+    assert first.result().status_code == second.result().status_code == 200
+    provider.host_updates.assert_awaited_once_with(host.provider_ref)
+    ctx.exec.run.assert_awaited_once()
+    assert first.result().json()["data"] == second.result().json()["data"]
+    assert second.result().json()["meta"] == {"cached": True}
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="braucht eine POSIX-Shell")
+@pytest.mark.parametrize("exit_code", [0, 100])
+def test_ssh_package_query_distinguishes_empty_list_from_failure(system_ext, exit_code):
+    script = system_ext.sysinfo.SCRIPT
+    section = script[script.index("echo @@updates"):script.index("echo @@reboot")]
+    apt = f"apt() {{ printf '%s\\n' 'Listing...'; return {exit_code}; }}\n"
+    result = subprocess.run(
+        [shutil.which("sh"), "-c", apt + section], capture_output=True, text=True, timeout=5, check=True,
+    )
+    info = system_ext.sysinfo.parse_system_info(result.stdout)
+
+    if exit_code == 0:
+        assert info["updates"] == []
+        assert system_ext.sysinfo.summary_findings(info) == []
+    else:
+        assert info["updates"] is None
+        assert system_ext.sysinfo.summary_findings(info) == [{"tone": "warn", "text": info["updates_error"]}]
 
 
 @pytest.mark.parametrize("unit", UNITS)

@@ -1,13 +1,13 @@
 """Shield-Prüfungen und Scans im Hintergrund."""
 
 import asyncio
-import json
 import socket
 import time
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 import ssh_gate_helpers as gate_helpers
 from nodvard_deck.core import gate, ssh
@@ -158,8 +158,13 @@ async def test_cve_check_uses_real_ssh(shield_api, db_session, fake_probe, monke
         "CVE-2026-1001": {"releases": {"bookworm": {"status": "resolved", "fixed_version": "3.0.13-1~deb12u1", "urgency": "high"}}},
         "CVE-2026-1002": {"releases": {"bookworm": {"status": "open", "urgency": "high"}}},
     }}
-    download = AsyncMock(return_value=SimpleNamespace(status_code=200, content=json.dumps(data).encode()))
-    monkeypatch.setattr(ctx.http, "get", download)
+
+    @asynccontextmanager
+    async def stream(*args, **kwargs):
+        yield httpx.Response(200, json=data)
+
+    download = Mock(side_effect=stream)
+    monkeypatch.setattr(ctx.http, "stream", download)
     with pytest.raises(ActionBlocked):
         await ctx.exec.run(host, cve.inventory_command())
 
@@ -183,7 +188,7 @@ async def test_cve_check_uses_real_ssh(shield_api, db_session, fake_probe, monke
     assert result["cve"]["counts"] == {"high": 1, "critical": 0}
     assert [(row["package"], row["cve"]) for row in result["cve"]["findings"]] == [("libssl3", "CVE-2026-1001")]
     assert result["cve"]["unrated"] == {"no_fix": 1, "unimportant": 0, "undetermined": 0, "foreign": 0}
-    download.assert_awaited_once_with(cve.DEBIAN_URL, timeout=60.0, follow_redirects=False)
+    download.assert_called_once_with("GET", cve.DEBIAN_URL, timeout=60.0, follow_redirects=False)
     with pytest.raises(ActionBlocked):
         await ctx.exec.run(host, cve.inventory_command())
 

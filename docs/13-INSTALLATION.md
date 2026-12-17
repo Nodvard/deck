@@ -378,7 +378,7 @@ z. B. `"8090:8080"` statt `"8080:8080"` in der kurzen Fassung.
 
 ### Unraid
 
-Unraid bringt Docker mit, aber kein Docker Compose. Der einfachste Weg ist eine eigene Vorlage:
+Unraid bringt Docker mit, aber kein Docker Compose. Du kannst eine eigene Vorlage verwenden:
 
 Vor dem ersten Start im Unraid-Terminal als root den Datenordner vorbereiten:
 

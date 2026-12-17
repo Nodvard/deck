@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import threading
 import time
 import weakref
@@ -270,9 +271,11 @@ def _require_no_pending(settings: Settings) -> None:
         raise HelperRefused(409, "request_pending", "Es wartet schon eine Anforderung auf den Update-Helfer.")
 
 
-def _hit_window() -> None:
-    wait = _request_window.hit(_WINDOW_KEY)
-    if wait:
+def _hit_window(action_wait_until: int | None) -> None:
+    wait = math.ceil(action_wait_until - time.time()) if action_wait_until is not None else 0
+    if wait <= 0:
+        wait = _request_window.hit(_WINDOW_KEY)
+    if wait > 0:
         raise HelperRefused(
             429, "rate_limited",
             f"Gerade erst angefordert. Bitte in {rate_limit.wait_text(wait)} erneut versuchen.", retry_after=wait,
@@ -364,7 +367,7 @@ async def apply(session: AsyncSession, settings: Settings, *, version: str) -> d
         if grant is not None:
             digest = grant["grant"]["digest"]
         await asyncio.to_thread(_require_no_pending, settings)
-        _hit_window()
+        _hit_window(doc["action_wait_until"])
         request = await asyncio.to_thread(_write, settings, action="update", version=version, digest=digest,
                                           grant=grant)
         entry = {"id": request["id"], "action": "update", "at": request["created_at"], "from": current, "to": version,
@@ -416,7 +419,7 @@ async def rollback(settings: Settings, *, accept_data_loss: bool) -> dict[str, A
                 422, "accept_data_loss",
                 "Beim Rückweg geht alles verloren, was seit dem Update geändert wurde. Bitte bestätige das.",
             )
-        _hit_window()
+        _hit_window(doc["action_wait_until"])
         if data_revert:
             # Zuerst die Vormerkung, dann die Anforderung: Die alte Version spielt beim Start die Kopie ein.
             assert copy is not None
@@ -617,7 +620,7 @@ async def record_results(settings: Settings) -> int:
                 logger.warning("update_helper_seen_not_written")
             await asyncio.to_thread(reconcile_rollback, settings, fresh)
             if any(r["outcome"] == "refused" and r["id"] in own for r in fresh):
-                _request_window.reset()  # eine abgelehnte Anforderung zählt beim Helfer nicht, hier auch nicht
+                _request_window.reset()  # Eine Wartezeit des Helfers kommt direkt aus seinem Status.
             return logged
     except Exception:
         logger.exception("update_helper_record_results_failed")

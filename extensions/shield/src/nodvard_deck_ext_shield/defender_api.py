@@ -1000,7 +1000,7 @@ def build_routers(
         if guard is not None:
             go = await guard.overview()
             gs = go["summary"]
-            if any(h["view"] for h in go["hosts"]):
+            if go["hosts"]:
                 window_status = gs.get("ssh_window_status")
                 if window_status == "unavailable":
                     ssh = "Anzahl der SSH-Fehlversuche unbekannt"

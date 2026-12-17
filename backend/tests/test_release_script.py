@@ -28,6 +28,7 @@ BASE_VERSION = "0.4.0"
 _COPIED = (
     "backend/src/nodvard_deck/version.py",
     "deploy/updater/nodvard_deck_updater/__init__.py",
+    "deploy/nodvard-dock/compose.yml",
     "backend/pyproject.toml",
     "frontend/package.json",
     "frontend/package-lock.json",
@@ -171,6 +172,7 @@ def test_release_writes_version_file_bumps_everything_and_removes_fragments(tree
     # Alle Versionsstellen zeigen die neue Nummer und stimmen wieder ueberein.
     assert release.current_version(tree) == "0.5.0"
     assert set(release.read_versions(tree).values()) == {"0.5.0"}
+    assert "    image: ghcr.io/nodvard/dock:0.5.0" in tree.dock_compose.read_text(encoding="utf-8").splitlines()
     loaded = changelog.load_changelog(tree.changelog_dir)
     assert [r.version for r in loaded.versions][:2] == ["0.5.0", "0.4.0"]
     assert loaded.unreleased == ()
@@ -331,9 +333,28 @@ def test_files_keep_their_line_endings(tree):
 def test_the_real_repository_passes_the_sync_check():
     """Auf den echten Dateien: alle Stellen im Gleichschritt, das Skript findet sie alle."""
     found = release.read_versions(release.Tree(REPO_ROOT))
-    assert len(found) == 6 and None not in found.values()
+    assert found == dict.fromkeys((*_COPIED, "frontend/package-lock.json (packages)"), __version__)
     assert release.current_version(release.Tree(REPO_ROOT)) == __version__
-    assert found["deploy/updater/nodvard_deck_updater/__init__.py"] == __version__
+
+
+def test_a_patch_replaces_the_legacy_dock_image_tag(tree):
+    compose = tree.dock_compose.read_text(encoding="utf-8")
+    tree.dock_compose.write_text(compose.replace(f"dock:{BASE_VERSION}", "dock:latest"), encoding="utf-8")
+    _fragment(tree, "fix", '[[entries]]\nkind = "behoben"\ntext = "Fehler."\n')
+
+    assert release.main(["0.4.1"], root=tree.root) == 0
+    assert release.read_versions(tree)["deploy/nodvard-dock/compose.yml"] == "0.4.1"
+
+
+def test_a_mismatched_fixed_dock_image_tag_stops_the_release(tree, capsys):
+    compose = tree.dock_compose.read_text(encoding="utf-8")
+    tree.dock_compose.write_text(compose.replace(f"dock:{BASE_VERSION}", "dock:0.3.9"), encoding="utf-8")
+    _fragment(tree, "fix", '[[entries]]\nkind = "behoben"\ntext = "Fehler."\n')
+    before = _snapshot(tree)
+
+    assert release.main(["0.4.1"], root=tree.root) == 1
+    assert "deploy/nodvard-dock/compose.yml: 0.3.9" in capsys.readouterr().err
+    assert _snapshot(tree) == before
 
 
 def test_a_patch_takes_only_fixes_and_security(tree, capsys):

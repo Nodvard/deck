@@ -90,13 +90,18 @@ class NpmActionExecutor:
         client = await self._service.npm_client()
         changed = await client.set_host_enabled(host_id, enabled)
         word = "eingeschaltet" if enabled else "ausgeschaltet"
-        name = f"Proxy-Host {host_id}"
-        try:  # nur für eine lesbare Meldung, die Änderung selbst ist schon passiert
-            match = next((h for h in await client.proxy_hosts() if h["id"] == host_id), None)
-            if match and match["domains"]:
-                name = f"„{', '.join(match['domains'])}“"
+        match = None
+        try:
+            hosts = await client.proxy_hosts(require_known_state=not changed)
+            match = next((host for host in hosts if host["id"] == host_id), None)
         except NpmError:
             pass
+        if not changed and (match is None or match["enabled"] != enabled):
+            raise NpmError(f"Nginx Proxy Manager hat den Zielzustand für Proxy-Host {host_id} nicht bestätigt.")
+
+        name = f"Proxy-Host {host_id}"
+        if match and match["domains"]:
+            name = f"„{', '.join(match['domains'])}“"
         if not changed:
             return ActionResult(success=True, output=f"{name} war schon {word}.", detail={"host_id": host_id, "changed": False})
         return ActionResult(success=True, output=f"{name} ist jetzt {word}.", detail={"host_id": host_id, "changed": True})

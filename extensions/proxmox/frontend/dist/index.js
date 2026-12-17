@@ -528,16 +528,20 @@ function useUrlParams() {
 // ../../_shared/frontend/src/menu.tsx
 import { useEffect as useEffect4, useRef as useRef2, useState as useState3 } from "react";
 import { jsx as jsx4, jsxs as jsxs3 } from "react/jsx-runtime";
+var MENU_WIDTH_PX = 232;
 function MoreMenu({
   items,
   label = "Mehr",
   title = "Weitere Aktionen",
   align = "left",
   small = false,
-  testId
+  testId,
+  summaryClassName = "",
+  className = ""
 }) {
   const ref = useRef2(null);
   const [open, setOpen] = useState3(false);
+  const [side, setSide] = useState3(align);
   const close = (refocus) => {
     const details = ref.current;
     if (!details) return;
@@ -561,18 +565,32 @@ function MoreMenu({
       document.removeEventListener("keydown", escape);
     };
   }, [open]);
+  const itemClass = (danger) => `block rounded-md px-3 py-2 text-left text-sm disabled:opacity-50 ${danger ? "text-red-300 hover:bg-red-500/15" : "hover:bg-white/[0.06]"}`;
   return /* @__PURE__ */ jsxs3(
     "details",
     {
       ref,
-      className: "relative",
+      className: `relative ${className}`,
       "data-testid": testId,
-      onToggle: (e) => setOpen(e.currentTarget.open),
+      onToggle: (e) => {
+        const details = e.currentTarget;
+        if (details.open) {
+          const box = details.getBoundingClientRect();
+          if (box.width > 0) {
+            if (align === "right" && box.right < MENU_WIDTH_PX && window.innerWidth - box.left >= MENU_WIDTH_PX) setSide("left");
+            else if (align === "left" && window.innerWidth - box.left < MENU_WIDTH_PX && box.right >= MENU_WIDTH_PX) setSide("right");
+            else setSide(align);
+          } else {
+            setSide(align);
+          }
+        }
+        setOpen(details.open);
+      },
       onBlur: (e) => {
         if (ref.current?.open && e.relatedTarget && !ref.current.contains(e.relatedTarget)) close(false);
       },
       children: [
-        /* @__PURE__ */ jsxs3("summary", { title, "aria-label": `${label}: ${title}`, className: `${buttonClass("secondary", small)} cursor-pointer list-none [&::-webkit-details-marker]:hidden`, children: [
+        /* @__PURE__ */ jsxs3("summary", { title, "aria-label": `${label}: ${title}`, className: `${buttonClass("secondary", small)} whitespace-nowrap cursor-pointer list-none [&::-webkit-details-marker]:hidden ${summaryClassName}`, children: [
           label,
           " ",
           /* @__PURE__ */ jsx4(Icon, { name: "chevron-down", size: small ? 12 : 14 })
@@ -580,18 +598,31 @@ function MoreMenu({
         /* @__PURE__ */ jsx4(
           "div",
           {
-            className: `absolute ${align === "right" ? "right-0" : "left-0"} z-20 mt-1 flex w-56 max-w-[calc(100vw-2rem)] flex-col rounded-xl border border-white/10 bg-[var(--color-surface)] p-1 shadow-xl`,
-            children: items.map((item) => /* @__PURE__ */ jsx4(
+            className: `absolute ${side === "right" ? "right-0" : "left-0"} z-20 mt-1 flex w-56 max-w-[calc(100vw-2rem)] flex-col rounded-xl border border-white/10 bg-[var(--color-surface)] p-1 shadow-xl`,
+            children: items.map((item) => item.href !== void 0 ? /* @__PURE__ */ jsx4(
+              "a",
+              {
+                href: item.href,
+                target: item.external ? "_blank" : void 0,
+                rel: item.external ? "noreferrer" : void 0,
+                title: item.title,
+                onClick: () => close(false),
+                className: itemClass(item.danger),
+                children: item.label
+              },
+              item.id
+            ) : /* @__PURE__ */ jsx4(
               "button",
               {
                 type: "button",
                 disabled: item.disabled,
                 title: item.title,
+                "aria-expanded": item.pressed,
                 onClick: () => {
                   close(true);
                   item.run();
                 },
-                className: `rounded-md px-3 py-2 text-left text-sm disabled:opacity-50 ${item.danger ? "text-red-300 hover:bg-red-500/15" : "hover:bg-white/[0.06]"}`,
+                className: itemClass(item.danger),
                 children: item.label
               },
               item.id
@@ -607,29 +638,32 @@ function MoreMenu({
 import { useCallback as useCallback2, useEffect as useEffect5, useState as useState4 } from "react";
 import { Fragment as Fragment2, jsx as jsx5, jsxs as jsxs4 } from "react/jsx-runtime";
 var FADE_PX = 40;
-function useScrollRow(active) {
+function useScrollRow(active, { arrowsOutside = false } = {}) {
   const [row, setRow] = useState4(null);
   const [edges, setEdges] = useState4({ left: false, right: false });
+  const outer = arrowsOutside ? row?.parentElement : void 0;
   const measure = useCallback2(() => {
     if (!row) return;
     const max = row.scrollWidth - row.clientWidth;
-    const left = row.scrollLeft > 1;
-    const right = row.scrollLeft < max - 1;
+    const fits = outer != null && row.scrollWidth <= outer.clientWidth + 1;
+    const left = !fits && row.scrollLeft > 1;
+    const right = !fits && row.scrollLeft < max - 1;
     setEdges((old) => old.left === left && old.right === right ? old : { left, right });
-  }, [row]);
+  }, [row, outer]);
   useEffect5(() => {
     if (!row) return;
     measure();
     row.addEventListener("scroll", measure, { passive: true });
     window.addEventListener("resize", measure);
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    if (outer) observer?.observe(outer);
     for (const el of [row, ...Array.from(row.children)]) observer?.observe(el);
     return () => {
       row.removeEventListener("scroll", measure);
       window.removeEventListener("resize", measure);
       observer?.disconnect();
     };
-  }, [row, measure]);
+  }, [row, outer, measure]);
   useEffect5(() => {
     const item = row?.querySelector('[aria-selected="true"], [aria-current="page"]');
     if (!row || !item) return;
@@ -898,9 +932,9 @@ function OldTokens({ connection }) {
       "Nicht lesbar: ",
       error
     ] }),
-    data && data.tokens.length === 0 && /* @__PURE__ */ jsx7("p", { className: "text-xs opacity-70", children: "In Proxmox liegen keine alten Tokens von Nodvard Deck." }),
-    data && /* @__PURE__ */ jsx7(OldTokenList, { tokens: data.tokens }),
-    data && !data.backups_checked && /* @__PURE__ */ jsx7("p", { className: "text-xs text-white/45", children: "Proxmox-Backups ist aus \u2013 dessen Tokens (nodvard-backup@pve) z\xE4hlen deshalb nie als alt." }),
+    data && data.backups_checked && data.tokens.length === 0 && /* @__PURE__ */ jsx7("p", { className: "text-xs opacity-70", children: "In Proxmox liegen keine alten Tokens von Nodvard Deck." }),
+    data?.backups_checked && /* @__PURE__ */ jsx7(OldTokenList, { tokens: data.tokens }),
+    data && !data.backups_checked && /* @__PURE__ */ jsx7("p", { className: "text-xs text-white/45", children: "Deck konnte die Token-IDs in Proxmox-Backups nicht pr\xFCfen. Schalte Proxmox-Backups zur Pr\xFCfung ein, falls es ausgeschaltet ist." }),
     data && data.privsep_off.length > 0 && /* @__PURE__ */ jsxs6("p", { className: "text-xs text-amber-300", children: [
       "Ohne Privilegientrennung (darf alles, was sein Benutzer darf): ",
       data.privsep_off.join(", "),

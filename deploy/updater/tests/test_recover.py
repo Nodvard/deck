@@ -48,7 +48,7 @@ Update auf 0.7.1 auf Wunsch zurueck auf 0.7.0. `replacing`: wie `update`, aber e
 (Slot samt Schutz-Tag, von einem frueheren Update); der neue ersetzt ihn, und sein Schutz-Tag geht."""
 
 UPDATE_POINTS = [
-    "before:begin", "after:begin", "call:pull", "before:pulled", "after:pulled", "before:state", "after:state",
+    "before:begin", "after:begin", "before:state", "after:state", "call:pull", "before:pulled", "after:pulled",
     "before:protected", "after:protected", "call:tag_image", "before:renamed", "after:renamed", "call:rename_container",
     "before:tagged", "after:tagged", "call:tag_image", "before:creating", "after:creating", "call:create_container",
     "before:created", "after:created", "call:connect_network", "before:old_stopped", "after:old_stopped",
@@ -68,7 +68,8 @@ FAILING_POINTS = UPDATE_POINTS[:UPDATE_POINTS.index("before:committed")] + [
 """Der neue Container beendet sich: der Rueckbau kuendigt sich im Journal an, bevor er etwas zuruecknimmt. Er stoppt den
 neuen Container auch, wenn der schon steht (ein Start kann noch nachkommen; der Docker-Dienst antwortet dann 304)."""
 _COMMIT = UPDATE_POINTS.index("call:remove_container")
-ROLLBACK_POINTS = ([point for point in UPDATE_POINTS[:_COMMIT + 1] if point != "call:pull"]
+ROLLBACK_POINTS = (["before:begin", "after:begin", "before:pulled", "after:pulled", "before:state", "after:state"]
+                   + UPDATE_POINTS[UPDATE_POINTS.index("before:protected"):_COMMIT + 1]
                    + ["call:remove_protect_tag", "call:remove_protect_tag"] + UPDATE_POINTS[_COMMIT + 1:])
 """Rueckweg auf Wunsch: das Image liegt noch da (kein Pull), beim Commit gehen beide Schutz-Tags."""
 _EARLY = UPDATE_POINTS.index("after:committed") + 3
@@ -123,7 +124,7 @@ def find(scenario: str, point: str, occurrence: int = 1) -> int:
 
 
 def counted(scenario: str, index: int) -> bool:
-    """Die Aktion zählt, sobald sie nach `pulled` gespeichert ist (vor der ersten Änderung)."""
+    """Die Aktion zählt, sobald sie gespeichert ist."""
     return "after:state" in POINTS[scenario][:index + 1]
 
 

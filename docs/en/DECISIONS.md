@@ -26,10 +26,10 @@ documents refer to them by the identifier `D-<n>`; the numbers stay stable.
 **Decision:** The backend is written in Python 3.12 with FastAPI.
 
 **Rationale:** async for WebSockets and the terminal. Python also lowers the risk when
-replacing the predecessor system, which was also written in Python: proven regex
+replacing the predecessor system, which was also written in Python: existing regex
 patterns (e.g. the command blocklist), prompts and heuristics (e.g. against restart
 loops) were carried over from the predecessor instead of being translated into another
-language. The ecosystem fits: `asyncssh`, `httpx`,
+language. Deck uses these libraries for its integrations: `asyncssh`, `httpx`,
 `cryptography`, `pyotp`.
 
 **Constraint 1: exactly one worker process** (`uvicorn --workers 1`), no Gunicorn
@@ -41,13 +41,12 @@ deliberate, documented break, not an oversight.
 
 **Constraint 2: no blocking code in the event loop.** Anything that blocks
 (`subprocess`, `paramiko`, Tesseract, ClamAV) runs via `asyncio.to_thread` / an explicit
-executor. This is the most common source of errors in FastAPI projects of this size and
-the reason for the `asyncssh` decision (D-05).
+executor. This is why the SSH layer uses `asyncssh` (D-05).
 
-**Rejected alternative:** Go. It would be leaner on a Raspberry Pi and would allow
-delivery as a single binary. However, it loses out on carrying over code from the
-predecessor system and on the Python ecosystem for infrastructure integration. The
-delivery question is solved instead by a multi-arch Docker image (D-10).
+Go would have used fewer resources on a Raspberry Pi and allowed delivery as a single binary.
+The ability to reuse existing code and the available infrastructure libraries drove the choice of Python.
+
+**Delivery:** Deck ships as a multi-arch Docker image (D-10).
 
 ---
 
@@ -69,9 +68,8 @@ PostgreSQL yet, and the `asyncpg` driver is not in the image.
    offline, without a license server, with documentation instead of a support contact.
    Every additional mandatory component is another hurdle during installation and another
    source of errors. `docker run` with one volume has to be enough.
-3. **The load doesn't justify Postgres.** A handful of users, a few dozen hosts, audit
-   and run logs in the range of a few thousand rows per week. SQLite in WAL mode is
-   orders of magnitude above this need.
+3. **Expected load.** A handful of users, a few dozen hosts, audit
+   and run logs in the range of a few thousand rows per week. Deck uses SQLite in WAL mode for this workload.
 
 **Implementation:** SQLAlchemy 2.0 (async) + Alembic. `DATABASE_URL` decides;
 `sqlite+aiosqlite:///./data/lattice.db` is the default. `postgresql+asyncpg://…` is
@@ -113,18 +111,16 @@ never stored.
 **Decision:** React 18 with Vite and TypeScript, supplemented by the following
 specifications:
 
-- **UI foundation: Tailwind CSS + Radix UI Primitives.** Deliberately *no* ready-made
-  component framework (MUI, Mantine, Ant). Reason: white-labeling must work **at
-  runtime**: an admin changes colors in the settings without rebuilding the frontend.
-  This works cleanly only via CSS custom properties fed from `GET /api/v1/branding`.
-  Ready-made frameworks bring their own theming systems, some fixed at build time, and
-  work against this.
+- **UI foundation: Tailwind CSS + Radix UI Primitives.** White-labeling works **at runtime**.
+  An admin changes colors in the settings without rebuilding the frontend.
+  CSS custom properties are supplied by `GET /api/v1/branding`.
+  The component frameworks MUI, Mantine and Ant were ruled out because their own theming systems
+  rely in part on build-time configuration.
 - **Server state: TanStack Query.** Client state: Zustand. No Redux.
 - **Routing: React Router v7** with lazy routes, where extension pages hook in.
 - **Terminal: xterm.js** + `@xterm/addon-fit`.
-- **Editor (script repository): a plain `<textarea>`**, neither Monaco nor CodeMirror.
-  Monaco is ~4 MB and pulls in web workers; CodeMirror 6 is not built in either. This way
-  the extension's bundle only needs React via the import map.
+- **Editor (script repository): a `<textarea>`**. The extension's bundle
+  only needs React via the import map.
 - **Build target:** The frontend is built statically and served by the backend
   (`StaticFiles`), with no separate web server. One port, one service, one reverse-proxy
   entry.
@@ -135,8 +131,8 @@ specifications:
 
 ## D-04 Mobile: Flutter, declarative widgets
 
-**Decision:** The planned app will be built with Flutter: a real APK, native feel, iOS
-remains possible.
+**Decision:** The planned app will be built with Flutter as an APK.
+An iOS version remains possible.
 
 **Consequence:** An extension cannot ship a Flutter UI; it ships React. If widgets were
 React components, the app would see **nothing** of the extensions, and the principle
@@ -161,11 +157,8 @@ The app will only be built once the API is stable.
 **Decision:** The web terminal is not a local PTY but a remote PTY over SSH; the browser
 displays it with xterm.js. The core speaks SSH via `asyncssh`.
 
-**`asyncssh` instead of `paramiko`.** Paramiko is blocking and would need one thread per
-session plus a bridge into the event loop. With several open terminals, script runs and
-watcher loops on weak hardware such as a Raspberry Pi, that is exactly the architecture
-that later produces inexplicable hangs. `asyncssh` is async-native, can pool connections
-and channels, and fits the object model of the rest of the core.
+**SSH integration:** `asyncssh` works asynchronously and can pool connections and channels.
+The blocking `paramiko` library would have required a separate thread per session and a bridge into the event loop.
 
 The same SSH layer serves **three** consumers: web terminal, script execution (there is
 no second execution path) and AI remediation. One layer, one audit point, one failure

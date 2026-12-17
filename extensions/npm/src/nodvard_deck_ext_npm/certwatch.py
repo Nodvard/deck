@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from nodvard_sdk import Notification, Severity
 
+from .client import NpmError
+from .config import NotConfigured
 from .widgets import date_text
 
 if TYPE_CHECKING:
     from nodvard_sdk import ExtensionContext
 
     from .service import NpmService
+
+_log = logging.getLogger("nodvard_deck.ext.npm")
 
 # {Zertifikat-ID: "JJJJ-MM-TT"}: so gibt es auch bei einem manuellen Lauf oder nach einem Neustart nur eine Meldung am Tag.
 STATE_FILE = "cert-notified.json"
@@ -35,16 +40,19 @@ async def run_cert_watch(ctx: ExtensionContext, service: NpmService, *, now: dat
     if config is None or not config.notify_expiring:
         return {"checked": 0, "notified": 0, "skipped": "nicht eingerichtet" if config is None else "abgeschaltet"}
     moment = now or datetime.now(timezone.utc)
-    status = await service.npm_status(now=moment)
-    if status["state"] != "ok":
-        return {"checked": 0, "notified": 0, "skipped": status["message"]}
+    try:
+        client = await service.npm_client()
+        certificates = await client.certificates(now=moment)
+    except (NotConfigured, NpmError) as exc:
+        _log.warning("Zertifikatsprüfung übersprungen: %s", exc)
+        return {"checked": 0, "notified": 0, "skipped": str(exc)}
 
     path = Path(str(ctx.data_dir)) / STATE_FILE
     notified = _load(path)
     today = moment.date().isoformat()
     sent = 0
     urgent_ids: set[str] = set()
-    for cert in status["certificates"]:
+    for cert in certificates:
         if cert["status"] not in ("warn", "expired"):
             continue
         key = str(cert["id"])
@@ -74,7 +82,7 @@ async def run_cert_watch(ctx: ExtensionContext, service: NpmService, *, now: dat
     notified = {k: v for k, v in notified.items() if k in urgent_ids}
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(notified, indent=1, sort_keys=True), encoding="utf-8")
-    return {"checked": len(status["certificates"]), "notified": sent}
+    return {"checked": len(certificates), "notified": sent}
 
 
 class CertWatchJob:

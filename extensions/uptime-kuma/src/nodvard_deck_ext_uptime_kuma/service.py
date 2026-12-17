@@ -47,9 +47,7 @@ def summarize(monitors: list[Monitor]) -> Summary:
 def _from_metrics(data: MonitorData, page: StatusPage | None) -> Monitor:
     uptime: float | None = None
     if page is not None:
-        uptime = page.uptime_by_id.get(data.id) if data.id is not None else None
-        if uptime is None:
-            uptime = page.uptime_for(data.name)
+        uptime = page.uptime_by_id.get(data.id) if data.id is not None else page.uptime_for(data.name)
     return Monitor(
         name=data.name,
         type=data.type,

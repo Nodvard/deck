@@ -42,10 +42,10 @@ class StatusPage:
     outages: list[Outage] = field(default_factory=list)
 
     def uptime_for(self, name: str) -> float | None:
-        """Per Name, weil `/metrics` älterer Versionen keine Nummer liefert; bei doppelten Namen gilt der erste."""
-        for monitor in self.monitors:
-            if monitor.name == name:
-                return self.uptime_by_id.get(monitor.id)
+        """Per eindeutigem Namen für ältere Messreihen ohne Nummer."""
+        matches = [monitor for monitor in self.monitors if monitor.name == name]
+        if len(matches) == 1:
+            return self.uptime_by_id.get(matches[0].id)
         return None
 
 

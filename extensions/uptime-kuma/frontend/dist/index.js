@@ -425,6 +425,9 @@ function Outages({ outages, state }) {
     ] })
   ] }, `${o.monitor}-${o.time}-${i}`)) });
 }
+function unknownCount(s) {
+  return s.total - s.up - s.pending - s.maintenance - (s.paused ?? 0) - s.down;
+}
 function headline(connection) {
   if (connection.state === "not_configured") return { label: "nicht eingerichtet", tone: "neutral" };
   if (connection.state !== "ok" && !connection.summary) return PROBLEM[connection.state] ?? PROBLEM.error;
@@ -432,12 +435,13 @@ function headline(connection) {
   if (s && s.down > 0) return { label: `${s.down} ausgefallen`, tone: "bad" };
   if (connection.state !== "ok") return PROBLEM[connection.state] ?? PROBLEM.error;
   if (s && s.total === 0) return { label: "keine Monitore", tone: "neutral" };
-  if (s && s.up < s.total) return { label: `${s.up} von ${s.total} laufen`, tone: s.pending > 0 ? "warn" : "neutral" };
+  if (s && s.up < s.total) return { label: `${s.up} von ${s.total} laufen`, tone: s.pending > 0 || unknownCount(s) > 0 ? "warn" : "neutral" };
   return { label: "alles in Ordnung", tone: "good" };
 }
 function ConnectionCard({ connection, onRetry }) {
   const head = headline(connection);
   const s = connection.summary;
+  const unknown = s ? unknownCount(s) : 0;
   const problem = connection.state !== "ok" && connection.state !== "not_configured";
   const canManage = deck().hasPermission("extensions.manage");
   const openHref = safeHref(connection.url);
@@ -460,12 +464,13 @@ function ConnectionCard({ connection, onRetry }) {
           ] }),
           s && connection.monitors.length > 0 && /* @__PURE__ */ jsx4("p", { className: "text-xs text-white/45", children: "Angezeigt wird, was trotzdem zu lesen war." })
         ] }),
-        s && /* @__PURE__ */ jsxs3("div", { className: "grid grid-cols-2 gap-3 lg:grid-cols-5", children: [
+        s && /* @__PURE__ */ jsxs3("div", { className: "grid grid-cols-2 gap-3 lg:grid-cols-6", children: [
           /* @__PURE__ */ jsx4(Stat, { label: "Laufen", value: s.up, tone: s.total > 0 && s.up === s.total ? "good" : void 0 }),
           /* @__PURE__ */ jsx4(Stat, { label: "Ausgefallen", value: s.down, tone: s.down > 0 ? "bad" : void 0 }),
           /* @__PURE__ */ jsx4(Stat, { label: "Ausstehend", value: s.pending, tone: s.pending > 0 ? "warn" : void 0 }),
           /* @__PURE__ */ jsx4(Stat, { label: "In Wartung", value: s.maintenance }),
-          /* @__PURE__ */ jsx4(Stat, { label: "Pausiert", value: s.paused ?? 0 })
+          /* @__PURE__ */ jsx4(Stat, { label: "Pausiert", value: s.paused ?? 0 }),
+          /* @__PURE__ */ jsx4(Stat, { label: "Unbekannt", value: unknown, tone: unknown > 0 ? "warn" : void 0 })
         ] }),
         connection.monitors.length > 0 && /* @__PURE__ */ jsx4(MonitorList, { monitors: connection.monitors }),
         connection.state === "ok" && s && s.total === 0 && /* @__PURE__ */ jsx4("p", { className: "text-sm text-white/50", children: "In Uptime Kuma ist noch kein Monitor angelegt." }),

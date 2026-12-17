@@ -16,6 +16,7 @@ import pytest
 ROOT = Path(__file__).parents[2]
 PELICAN = ROOT / "deploy" / "pelican"
 ENTRYPOINT = PELICAN / "entrypoint.sh"
+PELICAN_BASE_IMAGE = "ghcr.io/nodvard/deck:0.14.3"
 
 
 def test_entrypoint_has_lf_bytes():
@@ -74,6 +75,124 @@ def _image_environment(home: Path) -> tuple[dict[str, str], Path]:
 def _egg_environment() -> dict[str, str]:
     egg = json.loads((PELICAN / "egg-nodvard-deck.json").read_text(encoding="utf-8"))
     return {item["env_variable"]: item["default_value"] for item in egg["variables"]}
+
+
+@pytest.mark.parametrize(
+    ("guide", "security_link", "edge_rule", "chain_rule"),
+    [
+        (
+            "docs/19-PELICAN.md",
+            "12-REVERSE-PROXY.md#6-sicherheit-was-du-beachten-solltest",
+            "überschreibt `X-Forwarded-For` mit der IP-Adresse des Clients",
+            "hängt die IP-Adresse seiner direkten Gegenstelle",
+        ),
+        (
+            "docs/en/PELICAN.md",
+            "REVERSE-PROXY.md#6-security-what-to-keep-in-mind",
+            "overwrites `X-Forwarded-For` with the client's IP address",
+            "appends the IP address of its immediate peer",
+        ),
+    ],
+    ids=["de", "en"],
+)
+def test_pelican_guide_documents_forwarded_headers(guide, security_link, edge_rule, chain_rule):
+    guide_path = ROOT / guide
+    instructions = guide_path.read_text(encoding="utf-8")
+    assert "`X-Forwarded-For`" in instructions
+    assert "`X-Forwarded-Proto`" in instructions
+    assert f"]({security_link})" in instructions
+    proxy_guide = guide_path.with_name(security_link.split("#")[0]).read_text(encoding="utf-8")
+    security_section = proxy_guide.split("\n## 6. ", 1)[1].split("\n## ", 1)[0]
+    guidance = " ".join(security_section.split())
+    assert edge_rule in guidance
+    assert chain_rule in guidance
+
+
+@pytest.mark.parametrize("guide", ["docs/19-PELICAN.md", "docs/en/PELICAN.md"])
+def test_pelican_guide_documents_legacy_proxy_override(guide):
+    instructions = (ROOT / guide).read_text(encoding="utf-8")
+    assert "`LATTICE_TRUSTED_PROXIES`" in instructions
+
+
+def test_egg_documents_legacy_proxy_override():
+    egg = json.loads((PELICAN / "egg-nodvard-deck.json").read_text(encoding="utf-8"))
+    field = next(item for item in egg["variables"] if item["env_variable"] == "NODVARD_DECK_TRUSTED_PROXIES")
+    assert "LATTICE_TRUSTED_PROXIES" in field["description"]
+
+
+def test_egg_base_image_uses_legacy_proxy_override():
+    docker = shutil.which("docker")
+    if docker is None:
+        pytest.skip("Docker fehlt")
+    image = subprocess.run(
+        [docker, "image", "inspect", PELICAN_BASE_IMAGE], capture_output=True, timeout=10, check=False,
+    )
+    if image.returncode != 0:
+        pytest.skip("Das Pelican-Basisabbild ist lokal nicht verfügbar")
+
+    egg_value = _egg_environment()["NODVARD_DECK_TRUSTED_PROXIES"]
+    assert egg_value == ""
+    probe = """
+import asyncio
+
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from nodvard_deck.config import Settings
+from nodvard_deck.core import trusted_proxies
+from nodvard_deck.models import Setting
+from nodvard_deck.services.settings import set_global
+
+
+async def check_proxy_list():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Setting.__table__.create)
+        async with async_sessionmaker(engine)() as session:
+            await set_global(session, trusted_proxies.SETTING_KEY, ["192.0.2.1"])
+            configured = await trusted_proxies.load(session, Settings(_env_file=None))
+            assert configured.entries == ("192.0.2.2",), configured
+            assert configured.source == "env", configured
+    finally:
+        await engine.dispose()
+
+
+asyncio.run(check_proxy_list())
+"""
+    result = subprocess.run(
+        [docker, "run", "--rm", "--pull=never", "--network=none", "--entrypoint", "python",
+         "-e", f"NODVARD_DECK_TRUSTED_PROXIES={egg_value}", "-e", "LATTICE_TRUSTED_PROXIES=192.0.2.2",
+         PELICAN_BASE_IMAGE, "-c", probe],
+        text=True, capture_output=True, timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("override", "stored", "entries", "source"),
+    [
+        (None, [], (), "setting"),
+        (None, ["192.0.2.1"], ("192.0.2.1",), "setting"),
+        ("172.18.0.1", ["192.0.2.1"], ("172.18.0.1",), "env"),
+    ],
+    ids=["egg-default", "saved-proxy", "explicit-proxy"],
+)
+async def test_egg_trusted_proxy_configuration(db_session, monkeypatch, override, stored, entries, source):
+    from nodvard_deck.config import Settings
+    from nodvard_deck.core import trusted_proxies
+    from nodvard_deck.services import settings as settings_service
+
+    name = trusted_proxies.ENV_NAME
+    value = _egg_environment()[name] if override is None else override
+    monkeypatch.setenv(name, value)
+    monkeypatch.delenv("LATTICE_TRUSTED_PROXIES", raising=False)
+    if stored:
+        await settings_service.set_global(db_session, trusted_proxies.SETTING_KEY, stored)
+    configured = await trusted_proxies.load(db_session, Settings(_env_file=None))
+    assert configured.entries == entries
+    assert configured.source == source
+    assert configured.contains(trusted_proxies.parse_address("172.18.0.1")) is (override is not None)
+    assert not configured.contains(trusted_proxies.parse_address("127.0.0.1"))
 
 
 def _expand_startup(monkeypatch, data: Path) -> list[str]:
@@ -361,7 +480,7 @@ def test_egg_has_one_dynamic_port_and_expected_format():
 
 def test_pelican_image_is_non_root_and_uses_persistent_home():
     dockerfile = (PELICAN / "Dockerfile").read_text(encoding="utf-8")
-    assert "ARG BASIS=ghcr.io/nodvard/deck:0.14.3" in dockerfile
+    assert f"ARG BASIS={PELICAN_BASE_IMAGE}" in dockerfile
     assert "WORKDIR /app" in dockerfile
     assert "NODVARD_DECK_DATA_DIR=/home/container/data" in dockerfile
     assert "chmod 1777 /home/container /home/container/data" in dockerfile

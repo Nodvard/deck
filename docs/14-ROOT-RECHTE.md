@@ -106,8 +106,8 @@ mit Passwort einrichtest (Nodvard Deck führt dann denselben Befehl aus).
   dem Server gibt. Einem Server nur mit der Markierung `docker-bedienen` bietet die Seite die Gruppe nicht an; dort
   reicht das Hilfsskript.
 
-Ohne beide Haken bekommst du die **schlanke Variante**: eigener Benutzer, nur Schlüssel, keine
-Root-Rechte. Die reicht für Terminal, Dateien und Skripte.
+Ohne beide Haken bekommst du die **Variante ohne Root-Rechte**: eigener Benutzer, nur Schlüssel.
+Die reicht für Terminal, Dateien und Skripte.
 
 ## Was der Haken „Root-Rechte“ genau tut
 
@@ -279,7 +279,7 @@ hinzufügen“ ausführen.
 
 ## Proxmox-Knoten und vorhandene Benutzer
 
-**Proxmox-Knoten:** Dort meldet sich Nodvard Deck am einfachsten direkt als `root` an (Benutzer
+**Proxmox-Knoten:** Dort kannst du Nodvard Deck direkt als `root` anmelden (Benutzer
 `root` beim Erzeugen eintragen). Dann braucht es kein sudo und keine Haken. Der Schlüssel landet in
 `/root/.ssh/authorized_keys`, das bei Proxmox ein Verweis in den Cluster-Ordner ist – er gilt dann
 auf **allen Knoten des Clusters**.

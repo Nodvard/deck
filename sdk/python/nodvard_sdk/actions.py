@@ -60,6 +60,9 @@ class ActionSpec(BaseModel):
     fingerprint_exclude_fields: list[str] = Field(default_factory=list)
     """Payload-Felder, die bei der Wiederholungssperre nicht zählen, etwa einmalige Bestätigungstoken."""
 
+    require_confirmation: bool = False
+    """Die Aktion braucht eine einzelne Freigabe, auch bei Vollautonomie oder einer Dauerfreigabe."""
+
     caller_permissions: list[str] | None = None
     """Rechte der Aufrufenden bei `ctx.actions.propose`, mit `None` wie in `permissions`."""
 

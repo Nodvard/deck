@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
+import hashlib
+import json
+import os
 import sys
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 EXT_DIR = Path(__file__).resolve().parents[2] / "extensions" / "shield"
@@ -206,9 +213,8 @@ async def test_duplicate_pages_and_limits_are_errors(csaf, monkeypatch):
     monkeypatch.setattr(csaf, "source_json", source)
     with pytest.raises(csaf.SourceError, match="doppelte"):
         await csaf.advisory_ids(object(), "10")
-    source.side_effect = [[_index()]]
-    monkeypatch.setattr(csaf, "MAX_PAGES", 1)
-    with pytest.raises(csaf.SourceError, match="vollständig"):
+    monkeypatch.setattr(csaf, "SOURCE_SCAN_SECONDS", -1)
+    with pytest.raises(csaf.SourceError, match="RHEL-CSAF-Laufzeit.*Grenze -1 Sekunden"):
         await csaf.advisory_ids(object(), "10")
 
 
@@ -233,3 +239,335 @@ def test_duplicate_product_relationship_is_rejected(csaf):
     document["product_tree"]["relationships"].append(copy.deepcopy(document["product_tree"]["relationships"][0]))
     with pytest.raises(csaf.SourceError, match="doppelte"):
         csaf.match_advisory(_inventory(csaf), document)
+
+
+@contextmanager
+def _notices():
+    from nodvard_deck_ext_shield.cve import _SOURCE_NOTICES, _SourceNotices
+
+    notices = []
+    collector = _SourceNotices()
+    token = _SOURCE_NOTICES.set(collector)
+    try:
+        yield notices
+    finally:
+        _SOURCE_NOTICES.reset(token)
+        notices.extend(collector.messages())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pages", [101, 102])
+async def test_index_reads_past_100_full_pages_to_the_end(csaf, monkeypatch, pages):
+    async def source(ctx, url):
+        page = int(url.split("page=")[-1].split("&")[0])
+        start = 1000 + (page - 1) * csaf.PAGE_SIZE
+        if page >= pages:
+            return []
+        return [_index(f"RHSA-2026:{start + offset}", release="el10" if offset == csaf.PAGE_SIZE - 1 else "el9")
+                for offset in range(csaf.PAGE_SIZE)]
+
+    loader = AsyncMock(side_effect=source)
+    monkeypatch.setattr(csaf, "source_json", loader)
+    identifiers = await csaf.advisory_ids(object(), "10")
+    assert len(identifiers) == pages - 1
+    assert loader.await_count == pages
+    assert f"RHSA-2026:{999 + (pages - 1) * csaf.PAGE_SIZE}" in identifiers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["rows", "bytes"])
+async def test_index_skips_one_oversized_page_and_keeps_neighbors(csaf, monkeypatch, boundary):
+    monkeypatch.setattr(csaf, "PAGE_SIZE", 1)
+    oversized = ([_index("RHSA-2026:9998"), _index("RHSA-2026:9999")] if boundary == "rows"
+                 else csaf._limit("CVE-Download", 513, 512, "Bytes"))
+    loader = AsyncMock(side_effect=[[_index()], oversized, [_index("RHSA-2026:1002")], []])
+    monkeypatch.setattr(csaf, "source_json", loader)
+    with _notices() as notices:
+        identifiers = await csaf.advisory_ids(object(), "10")
+    assert identifiers == ["RHSA-2026:1001", "RHSA-2026:1002"]
+    assert loader.await_count == 4
+    assert len(notices) == 1 and "1 RHEL-CSAF-Seite übersprungen (Seite 2)" in notices[0]
+    assert ("erreicht 2, Grenze 1" if boundary == "rows" else "513 Bytes, Grenze 512 Bytes") in notices[0]
+
+
+@pytest.mark.asyncio
+async def test_index_skips_expired_page_when_an_advisory_moves(csaf, tmp_path, monkeypatch):
+    from nodvard_deck_ext_shield import cve
+
+    body = json.dumps([_index()]).encode()
+    current = body
+
+    @asynccontextmanager
+    async def stream(method, url, **kwargs):
+        async def chunks(size):
+            if "&page=1&" in url:
+                yield current
+            else:
+                yield body if "&page=2&" in url else b"[]"
+        yield SimpleNamespace(status_code=200, aiter_bytes=chunks)
+
+    ctx = SimpleNamespace(data_dir=tmp_path, http=SimpleNamespace(stream=stream))
+    monkeypatch.setattr(cve, "MAX_ADVISORY_BYTES", len(body))
+    monkeypatch.setattr(csaf, "PAGE_SIZE", 1)
+    url = f"{csaf.API_URL}/csaf.json?per_page={csaf.PAGE_SIZE}&page=1&isCompressed=false"
+    await cve.source_json(ctx, url)
+    os.utime(next((tmp_path / "cve-cache").iterdir()), (0, 0))
+    current = body + b" "
+
+    with _notices() as notices:
+        identifiers = await csaf.advisory_ids(ctx, "10")
+    assert identifiers == ["RHSA-2026:1001"]
+    assert len(notices) == 1 and "RHEL-CSAF-Seite übersprungen (Seite 1)" in notices[0]
+
+
+@pytest.mark.asyncio
+async def test_csaf_index_and_final_advisory_share_one_deadline(csaf, monkeypatch):
+    clock = [0]
+    monkeypatch.setattr(csaf, "SOURCE_SCAN_SECONDS", 1)
+    monkeypatch.setattr(csaf, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    interrupted = asyncio.Event()
+
+    async def source(ctx, url):
+        if "/csaf.json?" in url:
+            clock[0] = 0.98
+            return [_index()]
+        try:
+            await asyncio.sleep(10)
+        finally:
+            interrupted.set()
+
+    monkeypatch.setattr(csaf, "source_json", source)
+    with _notices() as notices:
+        async with asyncio.timeout(0.5):
+            rows = await csaf.check_rhel(object(), _inventory(csaf))
+    assert rows == []
+    assert interrupted.is_set()
+    assert any("RHEL-CSAF-Laufzeit" in notice for notice in notices)
+
+
+@pytest.mark.parametrize("cached", [True, False])
+async def test_csaf_checks_discovered_advisories_before_the_index_expires(csaf, tmp_path, monkeypatch, cached):
+    clock = [0]
+    fetched = []
+    identifier = "RHSA-2026:1001"
+    advisory_url = f"{csaf.API_URL}/csaf/{identifier}.json"
+    monkeypatch.setattr(csaf, "PAGE_SIZE", 1)
+    monkeypatch.setattr(csaf, "SOURCE_SCAN_SECONDS", 1)
+    monkeypatch.setattr(csaf, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    @asynccontextmanager
+    async def stream(method, url, **kwargs):
+        fetched.append(url)
+
+        async def chunks(size):
+            if url == advisory_url:
+                body = _advisory(identifier)
+            elif "&page=1&" in url:
+                body = [_index(identifier)]
+            else:
+                clock[0] = 2
+                body = []
+            yield json.dumps(body).encode()
+
+        yield SimpleNamespace(status_code=200, aiter_bytes=chunks)
+
+    ctx = SimpleNamespace(data_dir=tmp_path, http=SimpleNamespace(stream=stream))
+    if cached:
+        await csaf.source_json(ctx, advisory_url)
+        fetched.clear()
+    with _notices() as notices:
+        rows = await csaf.check_rhel(ctx, _inventory(csaf))
+
+    assert [row["cve"] for row in rows] == ["CVE-2026-12345"]
+    assert len(notices) == 1 and "RHEL-CSAF-Laufzeit" in notices[0]
+    assert fetched.count(advisory_url) == (0 if cached else 1)
+
+
+@pytest.mark.parametrize("expired_page", [0, 1, 2])
+async def test_csaf_refreshes_the_page_set_when_one_page_expires(csaf, tmp_path, monkeypatch, expired_page):
+    monkeypatch.setattr(csaf, "PAGE_SIZE", 1)
+    downloaded = []
+    first = 1001
+
+    @asynccontextmanager
+    async def stream(method, url, **kwargs):
+        downloaded.append(url)
+        page = int(url.split("&page=")[1].split("&")[0])
+
+        async def chunks(size):
+            yield json.dumps([_index(f"RHSA-2026:{first + page - 1}")] if page < 3 else []).encode()
+
+        yield SimpleNamespace(status_code=200, aiter_bytes=chunks)
+
+    ctx = SimpleNamespace(data_dir=tmp_path, http=SimpleNamespace(stream=stream))
+    assert await csaf.advisory_ids(ctx, "10") == ["RHSA-2026:1001", "RHSA-2026:1002"]
+    path = tmp_path / "cve-cache" / hashlib.sha256(downloaded[expired_page].encode()).hexdigest()
+    os.utime(path, (0, 0))
+    first += 1
+
+    for _ in range(2):
+        assert await csaf.advisory_ids(ctx, "10") == ["RHSA-2026:1002", "RHSA-2026:1003"]
+    assert len(downloaded) == 6
+
+
+@pytest.mark.asyncio
+async def test_csaf_checks_2001_advisories_in_batches(csaf, monkeypatch):
+    identifiers = [f"RHSA-2026:{number}" for number in range(1000, 3001)]
+
+    async def source(ctx, url):
+        if "/csaf.json?" in url:
+            page = int(url.split("&page=")[1].split("&")[0])
+            start = (page - 1) * csaf.PAGE_SIZE
+            return [_index(identifier) for identifier in identifiers[start:start + csaf.PAGE_SIZE]]
+        identifier = url.rsplit("/", 1)[1].removesuffix(".json")
+        return _advisory(identifier)
+
+    loader = AsyncMock(side_effect=source)
+    monkeypatch.setattr(csaf, "source_json", loader)
+    rows = await csaf.check_rhel(object(), _inventory(csaf))
+    assert len(rows) == 2001
+    assert loader.await_count == 2004
+    assert loader.call_args.args[1].endswith("RHSA-2026:3000.json")
+
+
+@pytest.mark.asyncio
+async def test_csaf_index_selects_more_than_2000_advisories(csaf, monkeypatch):
+    pages = [[_index(f"RHSA-2026:{number}") for number in range(start, start + 1000)] for start in (1000, 2000)]
+    pages.append([_index("RHSA-2026:3000")])
+    monkeypatch.setattr(csaf, "source_json", AsyncMock(side_effect=pages))
+    identifiers = await csaf.advisory_ids(object(), "10")
+    assert len(identifiers) == 2001 and identifiers[-1] == "RHSA-2026:3000"
+
+
+@pytest.mark.asyncio
+async def test_csaf_keeps_findings_before_and_after_a_large_advisory(csaf, monkeypatch):
+    identifiers = [f"RHSA-2026:{number}" for number in range(1001, 1004)]
+    first, last = _advisory(identifiers[0]), _advisory(identifiers[2])
+    last["vulnerabilities"][0]["cve"] = "CVE-2026-54321"
+    loader = AsyncMock(side_effect=[
+        list(map(_index, identifiers)), first, csaf._limit("CVE-Download", 513, 512, "Bytes"), last,
+    ])
+    monkeypatch.setattr(csaf, "source_json", loader)
+    with _notices() as notices:
+        rows = await csaf.check_rhel(object(), _inventory(csaf))
+    assert [row["cve"] for row in rows] == ["CVE-2026-12345", "CVE-2026-54321"]
+    assert loader.await_count == 4
+    assert len(notices) == 1
+    assert "1 RHEL-CSAF-Meldung RHSA-2026:1002 übersprungen" in notices[0]
+    assert "513 Bytes, Grenze 512 Bytes" in notices[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["index", "advisories"])
+async def test_csaf_time_budget_keeps_completed_results(csaf, monkeypatch, stage):
+    clock = [0]
+    monkeypatch.setattr(csaf, "SOURCE_SCAN_SECONDS", 1)
+    monkeypatch.setattr(csaf, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    if stage == "index":
+        monkeypatch.setattr(csaf, "PAGE_SIZE", 1)
+
+        async def source(ctx, url):
+            if "&page=2&" in url:
+                clock[0] = 2
+            return [_index()]
+
+        monkeypatch.setattr(csaf, "source_json", AsyncMock(side_effect=source))
+        with _notices() as notices:
+            assert await csaf.advisory_ids(object(), "10") == ["RHSA-2026:1001"]
+    else:
+        async def source(ctx, url):
+            if "/csaf.json?" in url:
+                return [_index(f"RHSA-2026:{number}") for number in range(1001, 1004)]
+            if url.endswith("1003.json"):
+                clock[0] = 2
+            return _advisory(url.rsplit("/", 1)[1].removesuffix(".json"))
+
+        loader = AsyncMock(side_effect=source)
+        monkeypatch.setattr(csaf, "source_json", loader)
+        with _notices() as notices:
+            assert len(await csaf.check_rhel(object(), _inventory(csaf))) == 2
+        assert loader.await_count == 4
+    assert len(notices) == 1
+    assert "erreicht 2 Sekunden, Grenze 1 Sekunden" in notices[0]
+
+
+@pytest.mark.parametrize("stage", ["index", "advisories"])
+async def test_csaf_aborts_on_network_timeout(csaf, tmp_path, monkeypatch, stage):
+    calls = []
+    expected = 1 if stage == "index" else 3
+
+    @asynccontextmanager
+    async def stream(method, url, **kwargs):
+        calls.append(url)
+        if len(calls) > expected:
+            pytest.fail("Nach einer Unterbrechung darf keine weitere Anfrage beginnen.")
+        if stage == "index" or "/csaf.json?" not in url:
+            raise httpx.ReadTimeout("interne Angabe")
+
+        async def chunks(size):
+            yield json.dumps([_index(f"RHSA-2026:{number}") for number in range(1001, 1005)]).encode()
+
+        yield SimpleNamespace(status_code=200, aiter_bytes=chunks)
+
+    ctx = SimpleNamespace(data_dir=tmp_path, http=SimpleNamespace(stream=stream))
+    with _notices(), pytest.raises(csaf.SourceError, match="Internetverbindung") as caught:
+        if stage == "index":
+            await csaf.advisory_ids(ctx, "10")
+        else:
+            await csaf.check_rhel(ctx, _inventory(csaf))
+    assert not isinstance(caught.value, csaf.SourceLimitError)
+    assert len(calls) == expected
+
+
+@pytest.mark.parametrize("stage", ["index", "advisories"])
+async def test_csaf_host_check_keeps_findings_after_a_late_network_timeout(csaf, tmp_path, monkeypatch, stage):
+    from nodvard_deck_ext_shield import cve
+
+    calls = []
+    monkeypatch.setattr(csaf, "PAGE_SIZE", 2 if stage == "index" else 10)
+
+    @asynccontextmanager
+    async def stream(method, url, **kwargs):
+        calls.append(url)
+        if "&page=2&" in url or url.endswith("1003.json"):
+            raise httpx.ReadTimeout("interne Angabe")
+        if "&page=1&" in url:
+            count = 2 if stage == "index" else 5
+            data = [_index(f"RHSA-2026:{number}") for number in range(1001, 1001 + count)]
+        else:
+            identifier = url.rsplit("/", 1)[1].removesuffix(".json")
+            data = _advisory(identifier, name="openssl" if identifier.endswith("1001") else "example")
+
+        async def chunks(size):
+            yield json.dumps(data).encode()
+
+        yield SimpleNamespace(status_code=200, aiter_bytes=chunks)
+
+    stdout = (
+        '@@os\nID=rhel\nVERSION_ID="10.1"\n@@packages\n'
+        'ii \topenssl\t0:1.0-1.el10\topenssl-1.0-1.el10.src.rpm\t0:1.0-1.el10\tx86_64\n@@end\n'
+    )
+    ctx = SimpleNamespace(
+        data_dir=tmp_path, http=SimpleNamespace(stream=stream), hosts=SimpleNamespace(get=AsyncMock(return_value=object())),
+        exec=SimpleNamespace(read_access=lambda *args, **kwargs: nullcontext(),
+                             run=AsyncMock(return_value=SimpleNamespace(exit_code=0, stdout=stdout))),
+    )
+
+    result = await cve.check_host(ctx, "host-1")
+
+    assert result["status"] == "ok"
+    assert [row["cve"] for row in result["findings"]] == ["CVE-2026-12345"]
+    assert result["counts"]["high"] == 1
+    assert "Quelle unvollständig" in result["error"] and "Internetverbindung" in result["error"]
+    assert len(calls) == (4 if stage == "index" else 5)
+    assert not any(url.endswith("1005.json") for url in calls)
+
+
+async def test_csaf_index_enforces_its_advisory_budget(csaf, monkeypatch):
+    monkeypatch.setattr(csaf, "MAX_ADVISORIES", 2, raising=False)
+    loader = AsyncMock(return_value=[_index(f"RHSA-2026:{n}") for n in range(1001, 1004)])
+    monkeypatch.setattr(csaf, "source_json", loader)
+    with _notices() as notices:
+        identifiers = await csaf.advisory_ids(object(), "10")
+    assert identifiers == ["RHSA-2026:1001", "RHSA-2026:1002"]
+    assert "Grenze 2 Meldungen" in " ".join(notices)

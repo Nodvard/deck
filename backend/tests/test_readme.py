@@ -6,9 +6,11 @@ from pathlib import Path
 import pytest
 
 README = Path(__file__).resolve().parents[2] / "README.md"
-SECURITY = "## Sicherheit und Datenschutz auf einen Blick"
 README_EN = README.with_name("README.en.md")
-SECURITY_EN = "## Security and privacy at a glance"
+QUICK_START = "Schnellstart"
+QUICK_START_EN = "Quick start"
+SECURITY = "Sicherheit und Datenschutz"
+SECURITY_EN = "Security and privacy"
 
 
 @pytest.fixture(scope="module")
@@ -76,21 +78,27 @@ def test_english_setup_reference_matches_target_section(anchor):
     assert section.group(1) == heading.split()[0].removesuffix("."), heading
 
 
+@pytest.mark.parametrize("readme, path", [(README, "scripts/"), (README_EN, "en/scripts/")])
+def test_installer_links_use_the_readme_language(readme, path):
+    text = readme.read_text(encoding="utf-8")
+    links = re.findall(r"\]\(https://nodvard\.com/((?:en/)?scripts/)\)", text)
+    assert set(links) == {path}
+
+
 def test_security_section_appears_once_after_setup():
-    text = README.read_text(encoding="utf-8")
-    assert text.count(SECURITY) == 1
-    assert text.index("## Schnellstart in 5 Minuten") < text.index(SECURITY) < text.index("## Aufbau")
+    lines = README.read_text(encoding="utf-8").splitlines()
+    assert lines.count(f"## {SECURITY}") == 1
+    assert lines.index(f"## {QUICK_START}") < lines.index(f"## {SECURITY}") < lines.index("## Aufbau")
 
 
 def test_english_security_section_appears_once_after_setup():
-    text = README_EN.read_text(encoding="utf-8")
-    assert text.count(SECURITY_EN) == 1
-    assert text.index("## Quick start in 5 minutes") < text.index(SECURITY_EN) < text.index("## Architecture")
+    lines = README_EN.read_text(encoding="utf-8").splitlines()
+    assert lines.count(f"## {SECURITY_EN}") == 1
+    assert lines.index(f"## {QUICK_START_EN}") < lines.index(f"## {SECURITY_EN}") < lines.index("## Architecture")
 
 
 def test_security_section_describes_outgoing_connections():
-    text = README.read_text(encoding="utf-8")
-    section = text.split("## Schnellstart in 5 Minuten", 1)[1].split(SECURITY, 1)[1].split("## Aufbau", 1)[0]
+    section = _section(README.read_text(encoding="utf-8"), SECURITY)
     for host in (
         "ghcr.io",
         "github.com",
@@ -177,12 +185,12 @@ def test_license_wording_describes_source_availability(readme):
 
 LANGUAGES = (
     (README, "Self-hosted, Quelltext einsehbar (PolyForm Noncommercial), kostenlos für private Nutzung",
-     "Warum eine nichtkommerzielle Lizenz?", "Schnellstart in 5 Minuten",
-     "Was Deck kann und was nicht", "Sicherheit und Datenschutz auf einen Blick",
+     "Warum eine nichtkommerzielle Lizenz?", QUICK_START,
+     "Was Deck kann und was nicht", SECURITY,
      "docs/11-ERST-EINRICHTUNG.md", "schnellstart-in-5-minuten"),
     (README_EN, "Self-hosted, source available to read (PolyForm Noncommercial), free for personal use",
-     "Why a noncommercial license?", "Quick start in 5 minutes",
-     "What Deck can and cannot do", "Security and privacy at a glance",
+     "Why a noncommercial license?", QUICK_START_EN,
+     "What Deck can and cannot do", SECURITY_EN,
      "docs/en/FIRST-SETUP.md", "quick-start-in-5-minutes"),
 )
 
@@ -223,7 +231,7 @@ def test_english_license_section_does_not_repeat_the_explanation():
 def test_security_preserves_usage_data_consent_and_connection_evidence(readme, heading, statements, guide):
     text = readme.read_text(encoding="utf-8")
     assert re.search(r"^(?:<{7}|={7}|>{7})(?: |$)", text, re.MULTILINE) is None
-    section = _section(text, heading.removeprefix("## "))
+    section = _section(text, heading)
     normalized = " ".join(section.split())
     for statement in statements:
         assert statement in normalized
@@ -249,7 +257,7 @@ def test_security_preserves_usage_data_consent_and_connection_evidence(readme, h
     ),
 )
 def test_security_describes_custom_apps_as_links(readme, heading, statement, label):
-    section = _section(readme.read_text(encoding="utf-8"), heading.removeprefix("## "))
+    section = _section(readme.read_text(encoding="utf-8"), heading)
     assert statement in " ".join(section.split())
     assert f"[{label}](backend/src/nodvard_deck/services/custom_apps.py)" in section
 

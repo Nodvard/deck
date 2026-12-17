@@ -16,6 +16,8 @@ import httpx
 from nodvard_sdk.errors import TargetAddressBlocked
 from nodvard_sdk.types import ConnectorHealth
 
+from .provider_errors import blocked_target_message
+
 if TYPE_CHECKING:
     from nodvard_sdk import ExtensionContext
 
@@ -97,7 +99,7 @@ def _has_token(text: str, token: str) -> bool:
 
 def _network_error(exc: Exception) -> ProviderUnavailable:
     if isinstance(exc, TargetAddressBlocked):
-        return ProviderUnavailable(str(exc), "unreachable")  # gesperrte Zieladresse: Satz des Kerns samt Rat
+        return ProviderUnavailable(blocked_target_message(exc), "unreachable")
     if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
         return ProviderUnavailable("Der KI-Server antwortet nicht rechtzeitig. Prüfe den Server und versuche es erneut.", "timeout")
     return ProviderUnavailable("KI-Server nicht erreichbar. Prüfe Adresse, Port und Verbindung.", "unreachable")

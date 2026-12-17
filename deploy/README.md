@@ -746,8 +746,8 @@ dann abgelehnt. Nach dem Zurückspielen einer Sicherung den öffentlichen Schlü
 des Schlüssels erfordert denselben Wechsel. Der Helfer liest den öffentlichen Schlüssel für jede Anforderung neu.
 
 Die privaten Schlüssel für Release-Freigaben verwaltet der Projektinhaber getrennt und offline. Sie gehören nicht
-auf diesen Rechner. [Freigaben und Schlüsselwechsel](../docs/VEROEFFENTLICHEN.md#offline-schlüssel-und-schlüsselwechsel)
-beschreibt den Ablauf für Veröffentlichungen und den Austausch der fest eingebauten Schlüssel.
+auf diesen Rechner. Im Repository und im Update-Helfer liegen ausschließlich die öffentlichen Schlüssel. Bei einem
+Schlüsselwechsel erscheint ein neues Helfer-Image, das du wie oben beschrieben von Hand aktualisierst.
 
 ## Paket ohne Docker (Aufbau)
 

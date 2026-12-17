@@ -35,13 +35,14 @@ class EventBus:
     async def publish(self, event: Event) -> None:
         """Ruft jeden passenden Handler auf und verteilt das Event an den WebSocket-Kanal `events`. Ein fehlerhafter
         Handler darf weder die anderen noch den Aufrufer abbrechen, sonst legte eine kaputte Extension den Bus lahm."""
+        event = event.model_copy(deep=True)
         # Vor den Handlern einreihen, damit ihre Korrektur auf jeder Verbindung danach kommt.
         execution = event.name == "action.executed"
         if execution:
             await self._publish_ws(event)
         for handler in self.matching_handlers(event.name):
             try:
-                await handler(event)
+                await handler(event.model_copy(deep=True))
             except Exception:
                 logger.exception("event_handler_failed name=%s", event.name)
         if not execution:

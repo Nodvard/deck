@@ -44,7 +44,8 @@ def helper_copy(base: Path, *, path: str, sdmark: Path, rt_settle: int = 0) -> P
     values = {
         "JOBDIR": base / "jobs", "SELF": helper, "SDMARK": sdmark, "QDIR": base / "q", "AUDITDIR": base / "audit",
         "LYNIS_REPORT": base / "lynis-report.dat", "LYNIS_PIDS": "'" + " ".join(lynis_pid_files(base)) + "'",
-        "LOCKDIR": base / "lock", "TMPRUN": base / "run", "ETCDIR": base / "etc", "RT_WAIT": 4, "RT_SETTLE": rt_settle,
+        "LOCKDIR": base / "lock", "TMPRUN": base / "run", "ETCDIR": base / "etc", "PROCDIR": base / "proc",
+        "RT_WAIT": 4, "RT_SETTLE": rt_settle,
         "RT_LOG": base / "onaccess.log", "RT_BATCH": 3,
     }
     for name, value in values.items():

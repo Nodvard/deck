@@ -335,7 +335,7 @@ unbekannte werden ignoriert):
 | `x-options-url` | `remote-select` | Pfad unter `/api/v1`, z. B. `/ext/shield/ai/models?which=primary`. Die Oberfläche schickt keine Formularwerte mit; die Extension fragt nur, was gespeichert ist (kein Adress-Parameter – sonst wäre die Route ein Weg für Anfragen an beliebige Adressen, samt Schlüssel). Nach einer neuen Adresse: speichern, dann „Neu laden“. Antwort: `{"options": [{"value": "…", "label": "…"}], "error": null}`; bei Problemen `options: []` und `error` als deutscher Satz (kein Fehlerstatus). |
 | `x-empty-label` | Auswahl | Text für „nichts gewählt“ (Standard „– nicht gesetzt –“), z. B. „alle Server“. |
 | `x-generate` | Text | Knopf neben dem Feld (Beschriftung `label`, Standard „Zufällig wählen“), der `prefix` plus `length` zufällige Zeichen aus `a-z0-9` einsetzt: `{"label": "Zufällig wählen", "prefix": "nodvard-", "length": 20}`. Der Zufall kommt von `crypto.getRandomValues` des Browsers. Das Ergebnis muss zum `pattern` des Felds passen (und in `maxLength`), sonst setzt die Oberfläche nichts ein; ein Test prüft das für die mitgelieferten Erweiterungen. |
-| `x-qr-url` | Kopfebene | Pfad unter `/api/v1`, z. B. `/ext/ntfy/subscribe-link`: Unter dem Formular erscheint eine Karte mit QR-Code und dem Link als Text. Antwort: `{"url": "…", "text": "…", "error": null}` (`url` steckt im Code, `text` sagt, was man damit tut); lässt sich kein Link berechnen, ist `url` leer und `error` ein deutscher Satz (kein Fehlerstatus). Wie bei `x-options-url` ohne Formularwerte: Die Extension rechnet aus den gespeicherten Einstellungen, die Oberfläche lädt nach jedem Speichern neu. Der Link darf kein Geheimnis enthalten. |
+| `x-qr-url` | Kopfebene | Pfad unter `/api/v1`, z. B. `/ext/ntfy/subscribe-link`. Unter dem Formular erscheint eine Karte mit QR-Code und dem Link als Text. Die Antwort enthält `url`, `text` und `error`. Wenn `qr_url` gesetzt ist, zeigt die Karte diese Adresse mit dem optionalen Hinweis `qr_text`. Sonst verwendet sie `url` und `text`. Ist kein Link möglich, enthält `error` einen deutschen Satz bei Status `200`. Die Extension berechnet den Link aus den gespeicherten Einstellungen, die Oberfläche lädt nach jedem Speichern neu. Der Link darf kein Geheimnis enthalten. |
 | `pattern` | Text, Wörter einer Liste | Regulärer Ausdruck (wie JSON-Schema, nicht verankert). Die Oberfläche zeigt die Meldung am Feld und sperrt „Speichern“; das Backend prüft dasselbe (`422`). Leere Werte sind immer erlaubt. |
 | `x-pattern-message` | neben `pattern` | Deutsche Meldung, wenn das Muster nicht passt (Standard: „Das Format stimmt nicht.“). |
 | `minimum`, `maximum` | Zahl (`integer`, `number`) | Kleinster und größter erlaubter Wert, beide eingeschlossen. Die Oberfläche begrenzt das Feld und zeigt am Feld „Erlaubt sind Werte von 2 bis 59.“; `PUT /extensions/{id}/settings` prüft dasselbe (`422`). `NaN` und unendlich lehnt das Backend immer ab. Leer bleibt erlaubt (dann gilt `default`). Ein Wert, der vor der Grenze gespeichert wurde, bleibt stehen: Die Erweiterung sollte ihn beim Lesen selbst auf die Grenzen setzen. |
@@ -466,7 +466,7 @@ permission-geprüft und schreibt bei Bedarf ins Audit-Log.
 | `ctx.db` | AsyncSession-Factory, **nur** auf `ext_<id>_*`-Tabellen (nach einer Umbenennung auch auf die Präfixe der alten Kennungen, siehe §1 „Erweiterung umbenennen“). SQLite prüft jede Anweisung: Andere Tabellen (auch `sqlite_master`), PRAGMA, ATTACH und Schemaänderungen enden mit `sqlalchemy.exc.DatabaseError` („not authorized“ bzw. „access to … is prohibited“) und einer Warnung im Log. Eine Session gilt nur innerhalb von `async with`, danach wirft jede Anweisung `RuntimeError` | — |
 | `ctx.settings` | `declare(schema)`, `get()`, `set()`, `core(key)` (liest nur die Kern-Einstellungen `system.timezone` und `maintenance.windows`, sonst `PermissionDenied`; ältere Kerne lieferten jede) | — |
 | `ctx.scheduler` | `register_job(JobSpec)`; Bei `POST /jobs/{id}/run` prüft der Kern das optionale `manual_permission` und alle Rechte aus `manual_permissions` (`JobSpecWithManualPermissions`). `nodvard_sdk.current_job_actor()` gibt dem Handler den angemeldeten Nutzer dieses Aufrufs zurück, sonst `None`. Löst ein Nutzer über die Erweiterung `trigger()` aus, prüft die Erweiterung die nötigen Rechte selbst. `validate_schedule(schedule)` prüft einen Cron-Ausdruck genau so wie `register_job()`, ohne etwas anzumelden (`ValueError` mit deutscher Meldung): für Zeitpläne, die eine Erweiterung selbst speichert (etwa den eines Skripts), erst prüfen, dann speichern, denn ein gespeicherter kaputter Zeitplan ließe `register_job()` beim nächsten Start scheitern. Ältere Kerne haben die Methode nicht. Meldet ein Job-Handler einen erwarteten Fehlschlag mit `NodvardError`, steht der Lauf als fehlgeschlagen mit diesem Text da, ohne Traceback (im Lauf-Protokoll und im Container-Log); jede andere Ausnahme kommt mit Traceback. Ein Lauf nach Zeitplan kennt keinen Menschen, auch wenn der Job in einer Anfrage angemeldet wurde; ein Lauf von Hand (`POST /jobs/{id}/run`) kennt den, der ihn auslöst (§3, „Wer vorschlägt“) | `schedule.register` |
-| `ctx.events` | `publish(Event)`, `subscribe(pattern, handler)`; ein Handler kennt keinen Menschen, auch nicht den, der das Ereignis ausgelöst hat (§3, „Wer vorschlägt“) | — |
+| `ctx.events` | `publish(Event)`, `subscribe(pattern, handler)`; Namen beginnen mit `<kennung>.`, auch Kennungen aus `legacy_ids` und die Speicher-Kennung zählen als eigene. Kernereignisse darf nur der Kern veröffentlichen. Jeder Handler erhält eine eigene Kopie des Ereignisses und übernimmt weder Nutzer noch Aktionsfreigabe oder SSH-Zugriff des Aufrufers (§3, „Wer vorschlägt“) | Eigene Namen ohne Zusatzrecht. Für fremde Namen gilt `events.publish:<name>` beim Senden und `events.subscribe:<pattern>` bei deklarierten Abo-Rechten. |
 | `ctx.notify` | `send(Notification, raise_on_failure=False)` → `NotifyResult` (`notification_id`, `suppressed`, `delivered`) – mit `raise_on_failure=True` wirft `NotificationNotDelivered`, wenn es Kanäle gab und keiner zugestellt hat (für „erneut versuchen“); `would_suppress(host_id=…, host_ids=…)` fragt nur, ob ein Wartungsfenster gerade still schalten würde (siehe unten) | `notify.send` |
 | `ctx.audit` | `log(entry)`. Erweiterungen schreiben unter eigenem Namen, zum Beispiel `<kennung>.<ereignis>`. Aktionen, deren Name mit `mfa.`, `auth.`, `login.`, `system.` oder `user.` beginnt (Groß-/Kleinschreibung und Leerzeichen am Rand zählen nicht), schreibt nur der Kern, weil er sie wieder liest und danach entscheidet: Der Aufruf wirft dann `ValueError` und schreibt nichts. Mit `actor=` steht ein Mensch nur dann als Akteur im Eintrag, wenn der Kern ihn gerade kennt: den Nutzer der laufenden Anfrage (der Kern merkt ihn sich beim Prüfen des Zugangs-Tokens, etwa über `Depends(ctx.api.current_actor)`) oder, während der Kern eine Aktion ausführt, wer sie vorgeschlagen und wer sie freigegeben hat (§3, „Wer vorschlägt“). Sonst schreibt der Kern den Eintrag unter der Erweiterung und vermerkt den genannten Akteur nur in `detail.on_behalf_of` (ältere Kerne übernahmen jeden) | `audit.write` |
 | `ctx.http` | vorkonfigurierter `httpx.AsyncClient` mit Zielprüfung, dazu `websocket(url, …)`. Die Zielprüfung gilt nur für die Start-Adresse: `websocket()` folgt Weiterleitungen (3xx) beim Verbindungsaufbau nie (`async with` wirft dann ein `ConnectionError` mit deutschem Text, eine zweite Verbindung entsteht nicht); `get()`, `post()`, `request()` und `stream()` folgen ihnen ebenfalls nie: Eine Antwort mit Status 3xx kommt unverändert zurück, und die Erweiterung fragt die neue Adresse selbst ab. `follow_redirects=True` (oder ein anderer Wahrheitswert) wirft `ValueError`, bevor eine Anfrage hinausgeht, auch mit `insecure_tls=True`; `follow_redirects=False` bleibt erlaubt. Grund: Die Prüfung der erlaubten Adressen (`net.outbound`) kennt nur die Adresse des Aufrufs, das Ziel einer Weiterleitung sähe sie nie. Einen Proxy aus der Umgebung (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, bei `websocket()` auch `WS_PROXY`, `WSS_PROXY`, `SOCKS_PROXY`) benutzt `ctx.http` nie, jede Verbindung geht direkt an die geprüfte Adresse; `SSL_CERT_FILE` und `SSL_CERT_DIR` gelten weiter. `peer_certificate(url)` liest nur das Zertifikat eines `https://`-/`wss://`-Ziels (Fingerabdruck SHA-256, `trusted`: gilt nach den Zertifizierungsstellen), ohne eine Anfrage zu senden. `pinned_sha256=` an `get()`, `post()`, `request()`, `stream()` und `websocket()` nimmt genau das Zertifikat mit diesem Fingerabdruck an und bricht sonst im TLS-Handshake mit `CertificateMismatch` ab, bevor ein Byte der Anfrage gesendet ist (für selbstsignierte Zertifikate, wenn etwas Geheimes hinausgeht; braucht wie `insecure_tls` `net.outbound.insecure_tls`). Aufrufe mit `pinned_sha256` merken sich keine Cookies des Servers. Mit nur `net.outbound:<cidr>` gehen nur IP-Adressen aus diesen Bereichen; ein DNS-Name braucht das freie Recht `net.outbound` (ältere Kerne ließen ihn ungeprüft durch). Geprüft wird beim Verbindungsaufbau die aufgelöste Adresse, verbunden wird genau mit ihr: Adressen des Rechners selbst (127.0.0.0/8, `::1`), link-lokale Adressen (169.254.0.0/16, `fe80::/10`) und 0.0.0.0 bzw. `::` sind auch mit dem freien `net.outbound` gesperrt, ebenso als IPv4 in IPv6 (`::ffff:127.0.0.1`, `::127.0.0.1`, NAT64 `64:ff9b::7f00:1`, 6to4 `2002:7f00:1::`), als Zahl (`2130706433`) oder über einen Namen wie `localhost`. Erreichbar sind sie nur mit einem eigenen Eintrag, dessen Bereich ganz in so einem Netz liegt, etwa `net.outbound:127.0.0.1` oder `net.outbound:::1/128` (ein weiter Bereich wie `net.outbound:0.0.0.0/0` zählt nicht); sonst wirft der Aufruf `TargetAddressBlocked` (aus `nodvard_sdk`, eine Unterart von `PermissionDenied`; ein Modul darf den Text unverändert zeigen) mit einem Satz für Anwender (Adresse bzw. Name und ein Rat je nach Art: Adresse im Heimnetz eintragen, bei einem anderen Namen als `localhost` zusätzlich DNS-Filter oder hosts-Eintrag prüfen, dem Gerät eine feste Adresse geben, statt 0.0.0.0 bzw. `::` die echte Adresse eintragen, oder bei einem Namen, der darauf zeigt, die Sperrliste des DNS-Filters prüfen); den nötigen Eintrag fürs Manifest schreibt das Protokoll (`nodvard_deck.ext`, je Erweiterung, Name und Adresse höchstens alle zehn Minuten). Liefert ein Name mehrere erlaubte Adressen, versucht `ctx.http` sie der Reihe nach, jede mit einem Teil der Frist, damit eine stumme Adresse die übrigen nicht aussticht (nacheinander, nicht gleichzeitig: Hängt die erste, etwa IPv6 ohne Route, kommt die nächste nach etwa der Hälfte der Frist dran) | `net.outbound:<cidr>` |
@@ -479,6 +479,16 @@ permission-geprüft und schreibt bei Bedarf ins Audit-Log.
 Nicht am Kontext und bewusst nicht verfügbar: direkter Zugriff auf Kern-Tabellen, das
 `asyncio`-Loop-Objekt, andere Extensions (nur über `ctx.events` und deklarierte
 `requires` + `ctx.capabilities.query()`).
+
+### Ereignisrechte beim Update eigener Module
+
+Bestehende Abos ohne `events.subscribe`-Eintrag im Manifest funktionieren weiter. Sobald das Manifest ein Abo-Recht
+nennt, muss jedes Abo außerhalb des eigenen Namensraums von einem passenden Eintrag gedeckt sein. Trage dafür etwa
+`events.subscribe:action.*` oder `events.subscribe:inventory.item_deleted` in `permissions` ein.
+`events.subscribe:*` erlaubt alle Abos.
+
+Für das Senden in einen fremden Modul-Namensraum ergänze `events.publish:<name>` in `permissions`.
+Eigene Ereignisse müssen mit der Modulkennung beginnen.
 
 ### SSH und Freigabe
 
@@ -1363,25 +1373,19 @@ Extensions. Der Kern rendert einen Explorer über alle.
 
 ## 9. Warum das Script-Repository eine *mitgelieferte* Extension ist und kein Core-Modul
 
-Naheliegend wäre, das Script-Repository in den Kern zu legen. Der Nutzen-Gedanke stimmt — das
-Repository ist generisch und für jeden Selbsthoster wertvoll. Die Ablage ist trotzdem
-eine mitgelieferte Extension, aus drei Gründen:
+Das Script-Repository ist eine mitgelieferte Extension, aus drei Gründen:
 
-1. **Es macht die Schnittstelle ehrlich.** Das Script-Repository ist das anspruchsvollste
-   generische Modul: Ausführung, Zeitplan, Secrets, Gate, Run-Logs, eigener Editor. Wenn
-   es *gegen* die Schnittstelle baubar ist, ist sie tragfähig. Baut man es daneben in den
-   Kern, bleibt unbemerkt, welche Lücken die Schnittstelle hat — bis eine Fremd-Extension
-   darüber stolpert.
-2. **Es hält den Kern leer.** Ein leerer, umbenennbarer Kern
-   ([01 §1](01-ARCHITECTURE.md#1-die-drei-schichten)) ist nur dann leer, wenn er wirklich
-   nichts Infrastruktur-Spezifisches enthält. Ein Script-Runner im Kern ist eine Funktion,
-   die jede Installation mitbringt, ob sie sie braucht oder nicht — und die sich dann nicht
-   abschalten ließe.
-3. **Für den Nutzer ändert sich nichts.** Mitgeliefert und per Default aktiviert fühlt
-   sich an wie Kern. Der Unterschied ist nur, dass sie abschaltbar ist.
+1. **Schnittstelle prüfen.** Das Script-Repository nutzt Ausführung, Zeitplan, Secrets,
+   Gate, Run-Logs und einen eigenen Editor. Seine Umsetzung über das SDK zeigt,
+   welche Funktionen die Schnittstelle abdeckt und wo Funktionen fehlen.
+2. **Infrastruktur-Funktionen aus dem Kern halten.** Der umbenennbare Kern
+   ([01 §1](01-ARCHITECTURE.md#1-die-drei-schichten)) enthält keine Infrastruktur-Module.
+   Ein Script-Runner im Kern wäre in jeder Installation vorhanden und ließe sich nicht abschalten.
+3. **Bedienung.** Die Extension wird mitgeliefert und standardmäßig aktiviert.
+   Du kannst sie abschalten.
 
-Was **wirklich** in den Kern gehört, ist das, was das Script-Repository voraussetzt:
-Ausführungs-Layer, Scheduler, Gate, Vault, Run-Log, Audit. Genau die sind Kern-Dienste.
+Das Script-Repository nutzt die Kern-Dienste Ausführungs-Layer, Scheduler, Gate,
+Vault, Run-Log und Audit.
 
 ---
 

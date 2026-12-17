@@ -338,8 +338,8 @@ STATUS_KEYS = (
     "proto", "helper_version", "request_versions", "seq", "heartbeat_at", "state", "ready", "reason", "target",
     "busy", "previous", "results",
 )
-OPTIONAL_STATUS_KEYS = ("request_options",)
-"""Fehlt im Status älterer Helfer; dieser schreibt es immer."""
+OPTIONAL_STATUS_KEYS = ("request_options", "action_wait_until")
+"""Diese Felder können im Status älterer Helfer fehlen."""
 TARGET_KEYS = ("current_version", "floating_tag", "pinned")
 BUSY_KEYS = ("id", "action", "step", "since")
 PREVIOUS_KEYS = ("version", "until")
@@ -376,6 +376,8 @@ def validate_status(doc: object) -> None:
            and all(type(v) is int for v in doc["request_versions"]), "request_versions")
     if "request_options" in doc:
         _check(doc["request_options"] == list(policy.REQUEST_OPTIONS), "request_options")
+    if doc.get("action_wait_until") is not None:
+        _int(doc["action_wait_until"], "action_wait_until")
     _int(doc["seq"], "seq")
     _int(doc["heartbeat_at"], "heartbeat_at")
     _check(isinstance(doc["state"], str) and doc["state"] in policy.STATES, "state")

@@ -10,6 +10,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from nodvard_deck.version import __version__
 
 ROOT = Path(__file__).resolve().parents[2]
 FOLDER = ROOT / "deploy" / "nodvard-dock"
@@ -18,7 +19,7 @@ README = FOLDER / "README.md"
 README_EN = FOLDER / "README.en.md"
 STANDALONE = ROOT / "deploy" / "compose.standalone.yml"
 CI = ROOT / ".github" / "workflows" / "ci.yml"
-RAW_URL = "https://raw.githubusercontent.com/nodvard/deck/main/deploy/nodvard-dock/compose.yml"
+RELEASE_URL = "https://github.com/nodvard/deck/releases/latest/download/compose.nodvard-dock.yml"
 
 
 def _load(path: Path) -> dict:
@@ -34,7 +35,7 @@ def test_one_service_from_the_published_image():
     data = _load(COMPOSE)
     assert list(data["services"]) == ["nodvard-dock"]
     service = _service()
-    assert service["image"] == "ghcr.io/nodvard/dock:latest"
+    assert service["image"] == f"ghcr.io/nodvard/dock:{__version__}"
     assert "build" not in service
     assert service["restart"] == "unless-stopped"
 
@@ -72,19 +73,21 @@ def test_logging_and_healthcheck_as_in_the_deck_file():
     assert service["healthcheck"] == deck["healthcheck"]
 
 
-def test_header_explains_the_three_steps():
-    head = "\n".join(COMPOSE.read_text(encoding="utf-8").splitlines()[:12])
+@pytest.mark.parametrize(("readme", "heading"), [(README, "Loslegen"), (README_EN, "Getting started")])
+def test_header_links_to_the_readme_quickstart(readme, heading):
+    head = COMPOSE.read_text(encoding="utf-8").split("\nname:", 1)[0]
     assert head.startswith("# Nodvard Dock")
-    assert f"curl -fsSL -o compose.yml {RAW_URL}" in head
-    assert "docker compose up -d" in head
-    assert "docker compose logs nodvard-dock" in head
+    anchor = heading.lower().replace(" ", "-")
+    assert f"https://github.com/nodvard/dock/blob/main/{readme.name}#{anchor}" in head
+    assert f"\n## {heading}\n" in readme.read_text(encoding="utf-8")
+    assert RELEASE_URL not in head
     assert "NODVARD_DOCK_PORT" in head
 
 
 @pytest.mark.parametrize("readme", [README, README_EN], ids=["deutsch", "englisch"])
 def test_readme_uses_the_same_commands_and_names(readme):
     text = readme.read_text(encoding="utf-8")
-    assert f"curl -fsSL -o compose.yml {RAW_URL}" in text
+    assert f'curl -fsSL -o "$tmp" {RELEASE_URL}' in text
     assert "docker compose logs nodvard-dock" in text
     assert "NODVARD_DOCK_PORT=8081" in text
     assert "--build-arg NODVARD_DECK_EXTENSIONS=docker --build-arg EDITION=dock" in text
@@ -146,10 +149,10 @@ def test_both_languages_link_to_each_other():
 @pytest.mark.parametrize(
     ("readme", "intro", "quickstart", "update", "backup", "limits", "header"),
     [
-        (README, "Was Dock ist: der Unterschied zu Deck in fünf Sätzen", "Schnellstart in 5 Minuten",
+        (README, "Was Dock macht", "Schnellstart in 5 Minuten",
          "Dock aktualisieren", "Sicherung und Wiederherstellung", "Grenzen",
          "Self-hosted, Quelltext einsehbar (PolyForm Noncommercial), kostenlos für private Nutzung"),
-        (README_EN, "What Dock is: the difference from Deck in five sentences", "Quick start in 5 minutes",
+        (README_EN, "What Dock does", "Quick start in 5 minutes",
          "Updating Dock", "Backup and restore", "Limits",
          "Self-hosted, source available (PolyForm Noncommercial), free for personal use"),
     ],
@@ -158,10 +161,11 @@ def test_both_languages_link_to_each_other():
 def test_readme_explains_scope_setup_and_recovery(readme, intro, quickstart, update, backup, limits, header):
     text = readme.read_text(encoding="utf-8")
     assert header in text.split("</div>", 1)[0]
-    paragraph = text.split(f"## {intro}\n\n", 1)[1].split("\n\n", 1)[0]
-    assert len(re.split(r"(?<=[.!?])\s+", paragraph)) == 5
-    for fact in ("EDITION=dock", "NODVARD_DECK_EXTENSIONS=docker", "SSH", "Proxmox", "Server-Zustand", "Nodvard Shield"):
-        assert fact in paragraph
+    paragraph = re.search(rf"^## {re.escape(intro)}\n\n(.+?)(?:\n\n|\Z)", text, re.MULTILINE | re.DOTALL)
+    assert paragraph is not None, intro
+    scope = "Docker-Container, Images, Volumes, Netze und Compose-Stacks" if readme == README else "containers, images, volumes, networks and Compose stacks"
+    for fact in (scope, "EDITION=dock", "NODVARD_DECK_EXTENSIONS=docker", "SSH", "Proxmox", "Server-Zustand", "Nodvard Shield"):
+        assert fact in paragraph[1], fact
     setup = text.split(f"### {quickstart}\n", 1)[1].split("\n## ", 1)[0]
     assert re.findall(r"^### ([1-4])\. ", setup, re.MULTILINE) == ["1", "2", "3", "4"]
     for step in (
@@ -204,8 +208,8 @@ def test_relative_links_of_the_readme_have_a_target(readme):
             assert (FOLDER / link).resolve().exists(), link
 
 
-def test_shared_issue_templates_and_security_policy():
-    folder = ROOT / ".github" / "ISSUE_TEMPLATE"
+def test_dock_issue_templates_and_security_policy():
+    folder = FOLDER / ".github" / "ISSUE_TEMPLATE"
     templates = sorted(folder.glob("*.yml"))
     assert [t.name for t in templates] == ["bug_report.yml", "config.yml", "feature_request.yml"]
     for template in templates:
@@ -213,15 +217,22 @@ def test_shared_issue_templates_and_security_policy():
         ids = [field["id"] for field in data.get("body", []) if "id" in field]
         assert len(ids) == len(set(ids)), template.name
     assert _load(folder / "config.yml")["blank_issues_enabled"] is False
-    policy = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
-    assert "https://github.com/nodvard/deck/security/advisories/new" in policy and "kontakt@nodvard.com" in policy
+    policy = (FOLDER / "SECURITY.md").read_text(encoding="utf-8")
+    assert "https://github.com/nodvard/dock/security/advisories/new" in policy and "kontakt@nodvard.com" in policy
 
 
 def test_ci_job_starts_the_image_of_this_file():
     job = _load(CI)["jobs"]["dock-image"]
-    runs = "\n".join(step.get("run", "") for step in job["steps"])
-    assert f"--build-arg NODVARD_DECK_EXTENSIONS=docker --build-arg EDITION=dock -t {_service()['image']} ." in runs
-    assert any(step.get("working-directory") == "deploy/nodvard-dock" for step in job["steps"])
+    build, = [step for step in job["steps"] if "docker build " in step.get("run", "")]
+    compose_path = COMPOSE.relative_to(ROOT).as_posix()
+    assert f'image="$(docker compose -f {compose_path} config --images)"' in build["run"]
+    assert '--build-arg NODVARD_DECK_EXTENSIONS=docker --build-arg EDITION=dock -t "$image" .' in build["run"]
+    assert 'echo "DOCK_IMAGE=$image" >> "$GITHUB_ENV"' in build["run"]
+    checks = [line for step in job["steps"] for line in step.get("run", "").splitlines() if "docker run " in line]
+    assert len(checks) == 3 and all('"$DOCK_IMAGE"' in line and "--pull=never" in line for line in checks)
+    start, = [step for step in job["steps"] if "docker compose up " in step.get("run", "")]
+    assert start["working-directory"] == "deploy/nodvard-dock"
+    assert "docker compose up -d --pull never" in start["run"]
 
 
 def test_ci_runs_the_edition_smoke_test_against_its_image():

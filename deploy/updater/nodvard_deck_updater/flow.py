@@ -16,12 +16,13 @@ und die Fake-Engine der Tests prüft dasselbe gegen die Datei auf der Platte.
   nur dieser Rechner kennt (selbst gebautes Image, siehe `policy.require_registry_digest`); das Update selbst hängt
   nicht davon ab. Das bewegliche Tag in der Registry auflösen (`/distribution`, ein Digest D). Nennt die Anforderung
   einen Digest (`digest`, aus der Update-Suche des Dashboards), muss er D sein, sonst `digest_changed`: Das Tag bleibt
-  die Quelle und der Hebel für einen Rückruf, auch eine signierte Anforderung wählt nichts aus. Nach D ziehen, das
+  die Quelle und der Hebel für einen Rückruf, auch eine signierte Anforderung wählt nichts aus. Vor dem Ziehen zählt
+  die Aktion für die Grenze von einer Aktion je 10 Minuten (`State.record_action`, gespeichert). Nach D ziehen, das
   Image per `<repository>@D` lesen: `RepoDigests` enthält D, das Versions-Label ist **genau** X (sonst
   `tag_not_on_version`), X ist neuer, Betriebssystem und Architektur wie beim laufenden Image (`platform_mismatch`).
-  Scheitert das, ist nichts verändert außer einem gezogenen Image: Ergebnis `refused` (zählt nicht für die Grenze).
-* `pulled`: das neue Image steht im Journal. Den `create`-Body bauen (`clone.build`). Ab hier zählt die Aktion für die
-  Grenze von einer Aktion je 10 Minuten (`State.record_action`, gespeichert, bevor sich etwas ändert).
+  Scheitert das, ist nichts verändert außer einem gezogenen Image: Ergebnis `refused`, die Aktion zählt trotzdem.
+* `pulled`: das neue Image steht im Journal. Den `create`-Body bauen (`clone.build`). Vor dem Containerwechsel
+  beginnt die Wartezeit neu. Liegt das Image beim Rückweg bereits vor, zählt die Aktion erst jetzt.
 * `protected`: das alte Image bekommt das Schutz-Tag `nodvard-deck-previous:<alte Version>`.
 * `renamed`: der alte Container (läuft weiter) heißt jetzt `<name>-previous`.
 * `tagged`: das bewegliche Tag zeigt auf das neue Image.
@@ -318,6 +319,7 @@ class _Run:
     binding: Binding | None = None
     new_image: dict[str, Any] | None = None
     plan: clone.Plan | None = None
+    counted_at: int | None = None
     restart_base: int = 0
     """`RestartCount` des neuen Containers vor dem Start."""
     watch_until: float | None = None
@@ -735,6 +737,7 @@ class Flow:
             raise Refusal(policy.DIGEST_CHANGED)
         binding = self._engine.bind(journal, self._own_id, pull_digest=digest)
         ref = f"{self._repository}@{digest}"
+        self._count(run)
         try:
             self._engine.pull(digest, binding=binding)
             image = self._engine.inspect_image(ref)
@@ -772,6 +775,7 @@ class Flow:
             if not exc.not_found:
                 raise
             binding = self._engine.bind(journal, self._own_id, slot=slot, pull_digest=digest)
+            self._count(run)
             try:
                 self._engine.pull(digest, binding=binding)
                 image = self._engine.inspect_image(slot.repo_digest)
@@ -803,12 +807,20 @@ class Flow:
             run.plan.body["User"] = user
 
     def _count(self, run: _Run) -> None:
-        """Ab hier ändert sich etwas: die Aktion zählt für die Grenze, gespeichert vor der ersten Änderung."""
-        run.state.record_action(self._now())
+        """Speichert den Beginn des Image-Abrufs oder des Containerwechsels."""
+        now = self._now()
+        if run.counted_at == now:
+            return
+        actions = run.state.actions.copy()
+        if run.counted_at is not None:
+            run.state.actions.remove(run.counted_at)
+        run.state.record_action(now)
         try:
             self._save_state(run.state)
         except (OSError, ValueError):
+            run.state.actions = actions
             raise Refusal(policy.STATE_UNSAFE, "state_write") from None
+        run.counted_at = now
 
     def _refuse(self, run: _Run, code: str, detail: str | None) -> Outcome:
         """Nichts verändert (höchstens ein Image gezogen): Journal löschen, falls es eins gibt."""

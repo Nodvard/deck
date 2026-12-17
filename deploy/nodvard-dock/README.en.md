@@ -4,9 +4,11 @@
 
 **Docker management for your servers: over SSH, without an agent.**
 
+Find installers for Proxmox at [Nodvard Scripts](https://nodvard.com/scripts/).
+
 Self-hosted, source available (PolyForm Noncommercial), free for personal use
 
-[Deutsch](README.md) · [Getting started](#getting-started) · [Documentation](../../docs/en/dock/README.md) · [Moving from Portainer](#moving-from-portainer) · [Discord](https://discord.gg/gTTs7qMabt)
+[Deutsch](README.md) · [Getting started](#getting-started) · [Documentation](../../docs/en/dock/README.md) · [Nodvard Scripts](https://nodvard.com/en/scripts/) · [Importing existing stacks](#importing-existing-stacks) · [Discord](https://discord.gg/gTTs7qMabt)
 
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-blue)](../../LICENSE)
 ![Status: Beta](https://img.shields.io/badge/Status-Beta-orange)
@@ -18,12 +20,12 @@ Self-hosted, source available (PolyForm Noncommercial), free for personal use
 
 ---
 
-## What Dock is: the difference from Deck in five sentences
+## What Dock does
 
-Nodvard Dock is the Docker edition of [Nodvard Deck](../../README.en.md), built with `EDITION=dock` and `NODVARD_DECK_EXTENSIONS=docker`.
-Dock provides only Docker management for containers, images, volumes, networks and Compose stacks.
+Nodvard Dock manages Docker containers, images, volumes, networks and Compose stacks.
 It connects to Docker hosts over SSH, without an agent on the hosts or a Docker socket in the Dock container.
 The shared core provides accounts, the vault, approvals, the audit log and backups of Dock settings.
+Dock is the Docker edition of [Nodvard Deck](../../README.en.md), built with `EDITION=dock` and `NODVARD_DECK_EXTENSIONS=docker`.
 Server modules such as Proxmox, Server-Zustand and Nodvard Shield belong to Deck and are not included in Dock.
 
 The [edition overview with code references](../../docs/en/dock/README.md#edition-and-scope) also explains the fixed module selection and update method.
@@ -84,15 +86,29 @@ The [edition overview with code references](../../docs/en/dock/README.md#edition
 **You need** a computer with Docker and Docker Compose, for example a Raspberry Pi 4/5 with a 64-bit system or an
 x86-64 machine, a Linux Docker host reachable over SSH and a prepared HTTPS Git repository containing a Compose file.
 The five minutes assume Docker, SSH and the repository are ready; downloading the image may take longer.
-The commands use a Linux shell; in PowerShell use `curl.exe` and run each command separately.
+Run the commands in a Linux shell.
 
 ### 1. Start
 
 ```bash
-mkdir ~/nodvard-dock && cd ~/nodvard-dock
-curl -fsSL -o compose.yml https://raw.githubusercontent.com/nodvard/deck/main/deploy/nodvard-dock/compose.yml
-docker compose up -d
+mkdir -p ~/nodvard-dock && cd ~/nodvard-dock &&
+  if [ -e compose.yml ] || [ -L compose.yml ]; then
+    printf '%s\n' 'compose.yml already exists. Follow the "Updating Dock" section.' >&2
+    false
+  else
+    (
+      tmp=$(mktemp .compose.yml.XXXXXX) || exit 1
+      trap 'rm -f -- "$tmp"' EXIT
+      curl -fsSL -o "$tmp" https://github.com/nodvard/deck/releases/latest/download/compose.nodvard-dock.yml &&
+        ln -T -- "$tmp" compose.yml &&
+        docker compose up -d
+    )
+  fi
 ```
+
+The quick start downloads the published release's Compose file, which pins the image digest.
+If the download fails, the quick start stops. You can run the same command again.
+If the folder already contains a `compose.yml`, the quick start stops. See [Updating Dock](#updating-dock) for that installation.
 
 - **Open:** `http://<your-server>:8080`
 - **Setup code:** `docker compose logs nodvard-dock` in the same folder, the line starts with "Einrichtungscode".
@@ -147,7 +163,9 @@ a Nodvard Deck, because that holds data of modules Dock does not know.
 > **Known in this beta:** If the title or sign-in page still says "Nodvard Deck", an older beta saved that name:
 > change it under Einstellungen → Darstellung (Settings → Appearance).
 
-## Moving from Portainer
+**On Proxmox:** Dock also runs on a Docker host inside Proxmox. See the guide [Docker on Proxmox](https://nodvard.com/en/docker-on-proxmox.html).
+
+## Importing existing stacks
 
 1. **Run both side by side:** set up Nodvard Dock while Portainer keeps running. Nodvard Dock changes nothing unless
    you trigger it, and once set up it shows all containers, including the ones from Portainer.
@@ -155,7 +173,7 @@ a Nodvard Deck, because that holds data of modules Dock does not know.
    (adopt). Stacks created by Portainer itself carry the badge "Portainer". **Von Portainer übernehmen** (move from
    Portainer) fetches the file and variables from Portainer's data volume, puts them in a folder of their own
    (default `/opt/stacks/<name>`) and redeploys the stack under the same name. The volumes stay the same.
-3. **Turn Portainer off** once all stacks have moved. Your other containers keep running.
+3. **Check the result:** after adopting a stack, check its containers and logs in Dock.
 
 **Important:** do not delete a moved stack in Portainer and do not redeploy it there. It has the same name, and
 Portainer would remove the new containers or replace them with its old file. Just leave the entry as it is.
@@ -208,7 +226,7 @@ folder during migration. On NAS shares without `chown` support, grant `1000:1000
 - **No Docker socket in the container:** whoever has the socket is root on the machine, and that would be anyone who
   gets into the interface. So Nodvard Dock works over SSH with a user of its own.
 - **The `docker` group is as good as root:** whoever controls Docker can mount any folder of the machine into a
-  container. This is true for every tool of this kind, Portainer included.
+  container.
 - **"Operate only" mode without the group:** for servers tagged `docker-bedienen`, a dedicated helper script allows
   only viewing, logs, start, stop and restart through sudo. Stacks, updates and the console are not available there.
   A `docker` group membership set up earlier stays in place, though, and so does a full sudo rule until you take it
@@ -221,15 +239,17 @@ folder during migration. On NAS shares without `chown` support, grant `1000:1000
   reverse proxy with HTTPS: [docs/en/REVERSE-PROXY.md](../../docs/en/REVERSE-PROXY.md).
 - **Roles:** administrator, operator and viewer decide who may do what.
 - **Stacks from Git write with the folder's rights:** Nodvard Dock writes the files with the rights of the stack
-  folder's owner. So a container that places a link inside the folder can only get files overwritten where the owner
-  may write anyway. If the folder belongs to root, that is the whole machine, and then only the check right before
-  each file protects you. So keep stacks in folders of a normal user, not under root.
+  folder's owner. Use folders owned by a normal user. If the folder belongs to root, files are written with root
+  privileges.
 
-Please do **not** report security issues publicly; see [SECURITY.md](../../SECURITY.md).
+Please do **not** report security issues publicly; see [SECURITY.md](SECURITY.md).
 
 ## Updating Dock
 
-Before updating, download a Dock backup and read the release notes. In the folder containing `compose.yml`:
+Before updating, download a Dock backup and read the release notes.
+Copy the `image:` line from the Compose file attached to the desired release into your own `compose.yml`.
+For releases without the file, set the whole line to `image: ghcr.io/nodvard/dock:<version>`.
+Then, in the folder containing `compose.yml`:
 
 ```bash
 docker compose pull

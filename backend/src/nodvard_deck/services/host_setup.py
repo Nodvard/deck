@@ -509,7 +509,7 @@ def build_setup_script(
     helpers: Sequence[RootHelperFile] = (), helper_dir: str = ROOT_HELPER_DIR, report_state: bool = False,
     full_sudo: bool = False, drop_full_rule: bool = False,
 ) -> tuple[str, str]:
-    """`(skript, einzeiler)`: das Skript zum Lesen und dasselbe als Argument für `sh -c`. Gruppen und sudo gelten nur
+    """`(skript, befehl)`: das Skript zum Lesen und dasselbe als Argument für `sh -c`. Gruppen und sudo gelten nur
     ohne root; `full_sudo=False` heißt nur die Regeln der Hilfsskripte, `drop_full_rule` nimmt dazu die volle
     zurück, `report_state` meldet den Stand der Dateien für `setup_report`. Ungültiges ergibt `SetupError`."""
     user = _check_user(user)
@@ -642,7 +642,9 @@ def build_setup_script(
     lines.append('echo "Fertig. Jetzt im Dashboard „Verbindung prüfen“ drücken."')
 
     script = "\n".join(lines)
-    one_liner = f'S=; [ "$(id -u)" = 0 ] || S=sudo; $S sh -c {shlex.quote("; ".join(lines))}'
+    command = "; ".join(lines)
+    parts = (shlex.quote(command[i:i + 800]) for i in range(0, len(command), 800))
+    one_liner = 'S=; [ "$(id -u)" = 0 ] || S=sudo; $S sh -c ' + "\\\n".join(parts)
     if len(one_liner.encode("utf-8")) > MAX_ONE_LINER:
         raise SetupError("Der Einrichtungsbefehl wäre zu lang.")
     return script, one_liner

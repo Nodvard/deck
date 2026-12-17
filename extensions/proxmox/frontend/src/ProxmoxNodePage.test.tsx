@@ -603,7 +603,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     expect(deleted).toBe(false);
   });
 
-  it("Alte Tokens: Liste mit dem Befehl zum Löschen, Nodvard Deck selbst löscht nichts", async () => {
+  it.each([true, false])("Alte Tokens: Löschbefehle nur nach Backup-Prüfung (%s)", async (backupsChecked) => {
     const conn = { name: "pve2", base_url: "https://x:8006", token_id: "nodvard@pve!deck-3", tls_insecure_skip_verify: true, enabled: true, has_token: true };
     const calls: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -614,7 +614,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
       if (url.endsWith("/ext/proxmox/connections") && method === "GET") return new Response(JSON.stringify([conn]), { status: 200 });
       if (url.endsWith("/ext/proxmox/connections/pve2/old-tokens") && method === "GET") {
         return new Response(JSON.stringify({
-          connection: "pve2", user: "nodvard@pve", backups_checked: true, privsep_off: ["nodvard@pve!voll"],
+          connection: "pve2", user: "nodvard@pve", backups_checked: backupsChecked, privsep_off: ["nodvard@pve!voll"],
           tokens: [
             { token_id: "nodvard@pve!deck", name: "deck", privsep: true, command: "pveum user token remove nodvard@pve deck" },
             { token_id: "nodvard@pve!deck-2", name: "deck-2", privsep: true, command: "pveum user token remove nodvard@pve deck-2" },
@@ -626,11 +626,15 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     render(<ProxmoxNodePage />);
 
     fireEvent.click(await screen.findByRole("button", { name: "Alte Tokens" }));
-    const commands = await screen.findByLabelText("Befehle zum Löschen");
-    expect(commands.textContent).toBe(
-      "pveum user token remove nodvard@pve deck\npveum user token remove nodvard@pve deck-2",
-    );
-    expect(screen.getByText(/Ohne Privilegientrennung/)).toHaveTextContent("nodvard@pve!voll");
+    expect(await screen.findByText(/Ohne Privilegientrennung/)).toHaveTextContent("nodvard@pve!voll");
+    if (backupsChecked) {
+      expect(screen.getByLabelText("Befehle zum Löschen").textContent).toBe(
+        "pveum user token remove nodvard@pve deck\npveum user token remove nodvard@pve deck-2",
+      );
+    } else {
+      expect(screen.getByText(/Deck konnte die Token-IDs/)).toBeInTheDocument();
+      expect(screen.queryByLabelText("Befehle zum Löschen")).not.toBeInTheDocument();
+    }
     expect(calls.filter((c) => !c.startsWith("GET "))).toEqual([]);
   });
   it("Konsole: Link auf die Kern-Konsole nur fuer laufende Gaeste", async () => {

@@ -65,6 +65,8 @@ PINNED = {
     ("shield", 40): "22710f104436034180793c20a5146d5b18ce1348b97bf01375f9a062c8d16758",
     ("shield", 41): "de2d78fd5bef7812109634e2a50c83cf8821fcbe34764aac59eb9f0321c733bc",
     ("shield", 42): "69d049ca85508508864e8803bbb97b0234efcb45239e18d6f6b1f16ceb245da4",
+    ("shield", 43): "0148c39140979ee17f94a9450823393e102976f63807798c23592c80fbe238a7",
+    ("shield", 44): "4e13b1940b2887d11732025ea872b2e17948a6b7e6d7c62d1d8b5994095d8e93",
     ("system", 1): "dbae0a1432917b084dbe06cf43a155bfc0d7de38dfa06342267e545e09004368",
     ("system", 2): "116c19ce9b50057456f4cd1b35091564f6d7ce327aea086f9c965e3c2330c994",
     ("system", 3): "36ab4f91a5986b375570e7150b47be513c04ee588e70668a7a8bbf17523d051c",
@@ -128,14 +130,16 @@ def test_every_helper_is_pinned_to_its_version():
     (39, "f78fb995db612a2b11a97dbc75d8e22a49b3bd676d4ff6f104b2ef0ffbec8b6f"),
     (40, "22710f104436034180793c20a5146d5b18ce1348b97bf01375f9a062c8d16758"),
     (41, "de2d78fd5bef7812109634e2a50c83cf8821fcbe34764aac59eb9f0321c733bc"),
+    (42, "69d049ca85508508864e8803bbb97b0234efcb45239e18d6f6b1f16ceb245da4"),
+    (43, "0148c39140979ee17f94a9450823393e102976f63807798c23592c80fbe238a7"),
 ])
 def test_shield_keeps_released_helper_checksums(version, sha):
     assert PINNED[("shield", version)] == sha
 
 
 def test_shield_helper_has_no_intermediate_versions():
-    assert _helpers()["shield"].version >= 42
-    assert {version for ext_id, version in PINNED if ext_id == "shield" and version > 32} == set(range(34, _helpers()["shield"].version + 1))
+    assert _helpers()["shield"].version == 44
+    assert {version for ext_id, version in PINNED if ext_id == "shield" and version > 32} == set(range(34, 45))
 
 
 def test_shield_helper_fits_the_installation_limit():
@@ -192,6 +196,9 @@ def test_docker_helper_upgrade_keeps_root_access(installed):
     (38, PINNED[("shield", 38)]),
     (39, PINNED[("shield", 39)]),
     (40, PINNED[("shield", 40)]),
+    (41, PINNED[("shield", 41)]),
+    (42, PINNED[("shield", 42)]),
+    (43, PINNED[("shield", 43)]),
 ])
 def test_shield_helper_upgrade_replaces_older_versions(version, sha):
     from nodvard_deck.services import host_check
@@ -218,7 +225,7 @@ def test_shield_ssh_settings_helper_replaces_version_21():
     assert _helpers()["shield"].version > 21
 
 
-@pytest.mark.parametrize("installed_version", [28, 30, 32, 34, 35, 36, 37, 38, 39, 40])
+@pytest.mark.parametrize("installed_version", [28, 30, 32, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43])
 @pytest.mark.asyncio
 async def test_shield_upgrade_restores_a_dismissed_setup_hint(db_session, installed_version):
     from nodvard_deck.models import Host

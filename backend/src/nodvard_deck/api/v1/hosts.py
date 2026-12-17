@@ -1026,6 +1026,7 @@ async def trigger_host_action(
     )
     decision = await gate_service.propose(
         session, ext_id="core", request=request, command_field=spec.command_field,
+        require_confirmation=spec.require_confirmation,
         wait_s=gate_service.WAIT_S if wait is None else min(wait, gate_service.WAIT_S),
     )
 

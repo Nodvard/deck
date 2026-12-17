@@ -144,11 +144,16 @@ class PiholeActionExecutor:
     async def _pause(self, minutes: int) -> ActionResult:
         client = await self._service.client()
         state = await client.set_blocking(False, timer_s=minutes * 60)
+        if state["enabled"] is True:
+            return ActionResult(success=False, error="Pi-hole hat die Pause nicht übernommen. Die Blockierung ist weiter aktiv.", detail={"blocking": state})
         if state["enabled"] is not False:
-            return ActionResult(success=False, error="Pi-hole hat die Pause nicht übernommen – die Blockierung ist weiter aktiv.", detail={"blocking": state})
+            return ActionResult(success=False, error="Pi-hole hat die Pause nicht bestätigt. Der Blockierungszustand ist unbekannt.", detail={"blocking": state})
         output = f"Pi-hole-Blockierung für {pause_text(minutes)} pausiert."
         if state["timer_s"] is None:
-            output += " Achtung: Pi-hole meldet keine Restzeit – falls die Blockierung nicht von selbst zurückkommt, bitte „Fortsetzen“ drücken."
+            output += (
+                " Achtung: Pi-hole meldet keine Restzeit. Die automatische Rückkehr der Blockierung ist nicht bestätigt."
+                " Falls sie nicht von selbst zurückkommt, bitte „Fortsetzen“ drücken."
+            )
         return ActionResult(success=True, output=output, detail={"blocking": state})
 
     async def _resume(self) -> ActionResult:

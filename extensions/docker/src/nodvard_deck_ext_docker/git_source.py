@@ -446,7 +446,8 @@ def parse_answer(answer: dict[str, Any], limits: Limits) -> Fetched:
         if len(files) > limits.files or sum(len(data) for _, data in files.values()) > limits.total_bytes:
             raise ValueError("zu groß")
         texts = {key: str(answer[key]) for key in ("commit", "ref_kind", "author", "when", "message", "compose")}
-        lines = [[_shown(str(line), 600) for line in answer[key]][:MAX_PROBLEMS * 2] for key in ("problems", "warnings")]
+        problems = [_shown(str(line), 600) for line in answer["problems"]][:MAX_PROBLEMS * 2]
+        warnings = [_shown(str(line), None) for line in answer["warnings"]]
         if any(len(texts[key]) > 300 for key in texts) or not name_ok(texts["compose"]):
             raise ValueError("zu lang")
         texts.update(author=_shown(texts["author"], 300), message=_shown(texts["message"], 300))
@@ -454,7 +455,7 @@ def parse_answer(answer: dict[str, Any], limits: Limits) -> Fetched:
         raise GitProblem(UNREADABLE) from None
     if not re.match(r"^[0-9a-f]{40}\Z", texts["commit"]) or texts["ref_kind"] not in ("branch", "tag"):
         raise GitProblem(UNREADABLE)
-    return Fetched(files=files, problems=lines[0], warnings=lines[1], **texts)
+    return Fetched(files=files, problems=problems, warnings=warnings, **texts)
 
 
 class GitStacks:

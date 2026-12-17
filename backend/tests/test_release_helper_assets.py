@@ -86,6 +86,19 @@ def test_files_for_a_version_without_release_notes(tmp_path):
     assert assets.notes(VERSION, part, tmp_path) == (f"Nodvard Deck {VERSION}", part)
 
 
+@pytest.mark.parametrize("language", ["de", "en"])
+def test_release_notes_0140_link_to_update_guide_in_the_tag(language):
+    version = "0.14.0"
+    if language == "de":
+        _, body = assets.notes(version, assets.section(version, IMAGE, DIGEST))
+    else:
+        body = (REPO_ROOT / "docs" / "en" / "release-notes" / f"{version}.md").read_text(encoding="utf-8")
+    target = "deploy/README.md#schlüssel-für-update-anforderungen"
+    assert f"](https://github.com/nodvard/deck/blob/v{version}/{target})" in body
+    assert f"](../../{target})" not in body
+    assert f"](../../../{target})" not in body
+
+
 @pytest.mark.parametrize("target", [
     "deploy/README.md#schlüssel-für-update-anforderungen",
     "docs/13-INSTALLATION.md#proxmox-installation-des-skripts-aktualisieren",

@@ -813,6 +813,38 @@ async def test_npm_enable_disable_host():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("enabled", "message"), [
+    (True, "Name already in use"),
+    (True, "Host is already disabled"),
+    (False, "Host is already enabled"),
+    (True, "Host is already enabled: Name already in use"),
+])
+async def test_npm_rejected_host_change_is_an_error(enabled, message):
+    fake = FakeNpm()
+    verb = "enable" if enabled else "disable"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/api/nginx/proxy-hosts/8/{verb}":
+            return httpx.Response(400, json={"error": {"code": 400, "message": message}})
+        return fake(request)
+
+    client, _, _ = _npm(handler)
+    with pytest.raises(NpmError) as exc:
+        await client.set_host_enabled(8, enabled)
+    assert str(exc.value) == "Nginx Proxy Manager meldet einen Fehler (HTTP 400)."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_npm_host_already_in_target_state_is_unchanged(enabled):
+    fake = FakeNpm()
+    fake.hosts[0]["enabled"] = enabled
+    client, _, _ = _npm(fake)
+
+    assert await client.set_host_enabled(7, enabled) is False
+
+
+@pytest.mark.asyncio
 async def test_npm_missing_password_is_an_auth_error_without_a_request():
     client, http, _ = _npm(FakeNpm(), Password(None))
     with pytest.raises(NpmAuthError, match="fehlt noch das Passwort"):

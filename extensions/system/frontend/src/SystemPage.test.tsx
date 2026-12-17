@@ -94,6 +94,46 @@ beforeEach(() => {
 });
 
 describe("SystemPage", () => {
+  it("zeigt SSH-Sicherheitsupdates auch bei leerer Proxmox-Paketliste", async () => {
+    window.history.replaceState({}, "", "/ext/system/system?host=h-pi");
+    const info = { ...INFO, updates: [], ssh_security_updates: ["openssl"] };
+    vi.stubGlobal("fetch", mockFetch([], 200, info));
+    render(<SystemPage />);
+    fireEvent.click(await screen.findByRole("tab", { name: "Zustand & Updates" }));
+    const updates = within((await screen.findByRole("heading", { name: "Updates" })).parentElement!);
+    expect(updates.getByText("Proxmox meldet keine offenen Updates.")).toBeInTheDocument();
+    expect(updates.getByText(/Sicherheits-Update.*SSH/)).toBeInTheDocument();
+    expect(updates.getByText("openssl")).toBeInTheDocument();
+    expect(updates.queryByText(/Auf dem neuesten Stand/)).not.toBeInTheDocument();
+  });
+
+  it("zeigt einen Fehler der Update-Quelle ohne eine andere Paketanzahl", async () => {
+    window.history.replaceState({}, "", "/ext/system/system?host=h-pi");
+    const error = "Updates nicht abrufbar: Die Verbindung zum Anbieter ist gestört.";
+    const info = { ...INFO, updates: null, updates_error: error, findings: [{ tone: "warn", text: error }] };
+    vi.stubGlobal("fetch", mockFetch([], 200, info));
+    render(<SystemPage />);
+    fireEvent.click(await screen.findByRole("tab", { name: "Zustand & Updates" }));
+    const heading = await screen.findByRole("heading", { name: "Updates" });
+    const updates = within(heading.parentElement!);
+    expect(updates.getByText(error)).toBeInTheDocument();
+    expect(within(screen.getByTestId("findings")).getByText(error)).toBeInTheDocument();
+    expect(updates.queryByTestId("updates")).toBeNull();
+    expect(updates.queryByText("Paketverwaltung nicht unterstützt (nur apt).")).toBeNull();
+    expect(screen.getByText(/Debian GNU\/Linux 13/)).toBeInTheDocument();
+  });
+
+  it("kennzeichnet die per SSH gelesene Paketliste", async () => {
+    window.history.replaceState({}, "", "/ext/system/system?host=h-pi");
+    const info: SystemInfo = { ...INFO, updates: [{ package: "paket-0", security: true }], updates_source: "ssh" };
+    vi.stubGlobal("fetch", mockFetch([], 200, info));
+    render(<SystemPage />);
+    fireEvent.click(await screen.findByRole("tab", { name: "Zustand & Updates" }));
+    const updates = await screen.findByRole("heading", { name: "Updates" });
+    expect(within(updates.parentElement!).getByText("Quelle: SSH")).toBeInTheDocument();
+    expect(within(updates.parentElement!).getByText(/1 Sicherheits-Update/)).toBeInTheDocument();
+  });
+
   it.each([
     { percent: null, display: "Messung nicht verfügbar" },
     { percent: 0, display: "0 %" },

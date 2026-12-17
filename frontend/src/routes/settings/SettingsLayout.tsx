@@ -2,12 +2,11 @@
  * Einstellungen mit Seitennavigation. Jeder Bereich ist eine eigene Unterseite
  * (/settings/<bereich>); Bereiche ohne passende Berechtigung werden nicht angezeigt.
  */
-import { styleRef } from "../../../../extensions/_shared/frontend/src/csp";
-import { BookOpen, Blocks, Bot, ExternalLink, HardDrive, History, Info, KeyRound, Palette, Server, UserCircle, Users } from "lucide-react";
+import { BookOpen, Blocks, Bot, ChevronLeft, ChevronRight, ExternalLink, HardDrive, History, Info, KeyRound, Palette, Server, UserCircle, Users } from "lucide-react";
 import { Bell, type LucideIcon } from "lucide-react";
 import { NavLink, Navigate, Outlet, useLocation } from "react-router-dom";
 
-import { fadeStyle, ScrollArrows, useScrollRow } from "../../../../extensions/_shared/frontend/src/scrollRow";
+import { useScrollRow } from "../../../../extensions/_shared/frontend/src/scrollRow";
 import { guideUrl } from "../../lib/docs";
 import { useAuthStore } from "../../state/auth";
 import { useEdition } from "../../state/edition";
@@ -61,7 +60,15 @@ export function useVisibleSections(): Section[] {
 export function SettingsLayout(): JSX.Element {
   const sections = useVisibleSections();
   const location = useLocation();
-  const { ref: bar, row, edges } = useScrollRow<HTMLUListElement>(location.pathname);
+  const { ref: bar, row, edges } = useScrollRow<HTMLUListElement>(location.pathname, { arrowsOutside: true });
+
+  function scrollBar(direction: -1 | 1) {
+    const calm = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    row?.scrollBy({ left: direction * row.clientWidth * 0.7, behavior: calm ? "auto" : "smooth" });
+  }
+
+  const arrowButton =
+    "flex h-8 w-8 flex-none items-center justify-center rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] text-white/75 hover:border-[var(--color-line-strong)] hover:text-white lg:hidden";
 
   if (location.pathname.replace(/\/$/, "") === "/settings") {
     return <Navigate to="/settings/account" replace />;
@@ -71,8 +78,13 @@ export function SettingsLayout(): JSX.Element {
     <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 p-4 sm:p-6 lg:flex-row">
       <nav aria-label="Einstellungen" className="lg:w-60 lg:flex-none">
         <h1 className="mb-3 px-2 text-xs font-semibold text-white/40">Einstellungen</h1>
-        <div className="relative">
-          <ul ref={styleRef(fadeStyle(edges), bar)} className="flex gap-1 overflow-x-auto pb-1 lg:flex-col lg:pb-0">
+        <div className="flex items-center gap-1 lg:block">
+          {edges.left && (
+            <button type="button" tabIndex={-1} aria-label="Nach links blättern" onClick={() => scrollBar(-1)} className={arrowButton}>
+              <ChevronLeft size={16} aria-hidden="true" />
+            </button>
+          )}
+          <ul ref={bar} className="flex min-w-0 flex-1 gap-1 overflow-x-auto pb-1 lg:flex-col lg:pb-0">
             {sections.map(({ path, label, description, icon: Icon }) => (
               <li key={path}>
                 <NavLink
@@ -115,7 +127,11 @@ export function SettingsLayout(): JSX.Element {
               </a>
             </li>
           </ul>
-          <ScrollArrows edges={edges} row={row} />
+          {edges.right && (
+            <button type="button" tabIndex={-1} aria-label="Nach rechts blättern" onClick={() => scrollBar(1)} className={arrowButton}>
+              <ChevronRight size={16} aria-hidden="true" />
+            </button>
+          )}
         </div>
       </nav>
       <div className="min-w-0 flex-1">

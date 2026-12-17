@@ -1,6 +1,7 @@
 #!/bin/sh
 # Installiert Nodvard Deck ohne Docker (Debian 13, Ubuntu 24.04, mit systemd). Als root aus dem ausgepackten Paket:
-#   sh deploy/native/install.sh [--port 8080] [--host 0.0.0.0] [--check]
+#   sh deploy/native/install.sh [--port 8080] [--host <Adresse>] [--check]
+# Vorgabe: 127.0.0.1 (nur auf diesem Rechner erreichbar). Bei Zugriff übers Netz eine Firewall verwenden.
 # Die Prüfungen und Schritte stehen in install.py daneben.
 set -eu
 
