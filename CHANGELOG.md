@@ -10,6 +10,15 @@ shown inside Nodvard Deck under *Settings → About Nodvard Deck*. This file is 
 
 ## [Unreleased]
 
+## [0.15.4] – 2026-12-17
+
+A maintenance release for the build tools and the login throttle.
+
+### Security
+
+- The web interface is built with Vite 7.3.8. The fixed issue only affects Vite's development server, which does not run in Nodvard Deck. The build tools also move to semver 6.3.2.
+- The login throttle counts wrong two-factor codes by the ID of the intermediate token and no longer keeps the token itself in memory.
+
 ## [0.15.3] – 2026-12-14
 
 A bugfix release without new features. Shield's SSH hardening works in LXC containers, the CVE check no longer aborts

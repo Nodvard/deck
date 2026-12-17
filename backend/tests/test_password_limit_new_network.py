@@ -109,7 +109,7 @@ def test_success_forgets_the_network(clock, two_factor):
         _fill_known(clock)
         with pytest.raises(login_limit.Locked):
             _try(ip)
-        attempt = login_limit.begin(ip, "demo", mfa_token="mfa-test")
+        attempt = login_limit.begin(ip, "demo", mfa_id="mfa-test")
         assert login_limit.claim_success(attempt)
     login_limit.succeeded(attempt)
 
@@ -275,7 +275,7 @@ def test_full_history_keeps_a_network_out_of_the_reserve(clock, monkeypatch, fai
     assert len(login_limit._password_nets) <= login_limit.NAME_NETWORKS
     assert sum(map(len, login_limit._repeated_password_nets.values())) <= login_limit.NAME_NETWORKS
 
-    login_limit.succeeded(login_limit.begin(ip, "demo", mfa_token="mfa-test"))
+    login_limit.succeeded(login_limit.begin(ip, "demo", mfa_id="mfa-test"))
     login_limit.release(_plain(ip))
 
 

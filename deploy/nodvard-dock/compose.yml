@@ -12,7 +12,7 @@ name: nodvard-dock
 
 services:
   nodvard-dock:
-    image: ghcr.io/nodvard/dock:0.15.3
+    image: ghcr.io/nodvard/dock:0.15.4
     restart: unless-stopped
     user: "1000:1000"
     read_only: true

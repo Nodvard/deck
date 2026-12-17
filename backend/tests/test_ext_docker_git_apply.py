@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1172,7 +1173,7 @@ async def test_all_warnings_reach_the_saved_approval(client, docker_on, tmp_path
     assert action["payload"]["source"] == {"url": source.url, "ref": source.ref, "path": source.path}
     for warning in [*action["payload"]["risky"], *notes, sentence]:
         assert warning in saved.reason
-    assert "git.example.org" in saved.reason
+    assert re.search(r"\bgit\.example\.org\b", saved.reason)
     assert source.url not in saved.reason and source.ref not in saved.reason
     assert docker_on.exec.files[COMPOSE_PATH] != compose
 

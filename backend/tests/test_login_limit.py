@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import time
 
+import jwt
 import pyotp
 import pytest
 from httpx import ASGITransport, AsyncClient
-from nodvard_deck.core import login_limit
+from nodvard_deck.core import login_limit, security
 from nodvard_deck.models import AuditEntry
 from sqlalchemy import select
 from totp_helpers import setup_confirm_code
@@ -25,42 +25,10 @@ def test_name_hash_uses_hmac_sha256(monkeypatch):
     assert login_limit._name_hash("Hi There").hex() != expected
 
 
-def test_mfa_key_uses_hmac_sha256(monkeypatch):
-    monkeypatch.setattr(login_limit, "_MFA_KEY", b"\x0b" * 20)
-    assert login_limit._mfa_key("Hi There") == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
-
-
 @pytest.mark.parametrize("username", ["nico", "ä\ud800"])
 def test_name_hash_keeps_surrogates_and_distinguishes_names(username):
     assert login_limit._name_hash(username) == login_limit._name_hash(username)
     assert login_limit._name_hash(username) != login_limit._name_hash(username + "x")
-
-
-def test_mfa_token_key_is_stable_and_process_secret_keyed(monkeypatch):
-    token = "mfa-zwischentoken"
-
-    monkeypatch.setattr(login_limit, "_MFA_KEY", b"first-process-key")
-    first_key = login_limit._mfa_key(token)
-    assert first_key == login_limit._mfa_key(token)
-
-    monkeypatch.setattr(login_limit, "_MFA_KEY", b"second-process-key")
-    assert login_limit._mfa_key(token) != first_key
-    assert login_limit._mfa_key(token) == login_limit._mfa_key(token)
-    assert login_limit._mfa_key(token) != hashlib.sha256(token.encode()).hexdigest()
-
-
-@pytest.mark.parametrize("token", ["mfa-token", "ä\ud800"])
-def test_mfa_key_is_stable_and_distinct(token):
-    key = login_limit._mfa_key(token)
-    assert login_limit._mfa_key(token) == key
-    assert login_limit._mfa_key(token + "x") != key
-
-
-def test_mfa_key_uses_the_process_secret(monkeypatch):
-    monkeypatch.setattr(login_limit, "_MFA_KEY", b"a" * 32, raising=False)
-    key = login_limit._mfa_key("mfa-token")
-    monkeypatch.setattr(login_limit, "_MFA_KEY", b"b" * 32)
-    assert login_limit._mfa_key("mfa-token") != key
 
 
 async def _bootstrap(client, username="nico"):
@@ -444,6 +412,34 @@ async def test_mfa_token_works_only_once(client, totp_clock):
     assert "erneut an" in r.json()["detail"]
 
 
+def _token_id(token: str) -> str:
+    return jwt.decode(token, options={"verify_signature": False})["jti"]
+
+
+@pytest.mark.asyncio
+async def test_mfa_limit_counts_by_token_id_and_keeps_no_token(client, totp_clock):
+    secret = await _enable_totp(client, totp_clock[0])
+    token = await _mfa_token(client)
+    assert (await _mfa(client, token, _wrong_code(secret))).status_code == 401
+    assert list(login_limit._mfa) == [_token_id(token)]
+    assert login_limit._mfa[_token_id(token)][0] == 1
+    assert (await _mfa(client, token, pyotp.TOTP(secret).at(totp_clock[0]))).status_code == 200
+    assert list(login_limit._mfa_used) == [_token_id(token)]
+    assert token not in login_limit._mfa and token not in login_limit._mfa_used
+
+
+@pytest.mark.asyncio
+async def test_mfa_token_without_id_is_refused(client, test_settings):
+    secret = await _enable_totp(client)
+    claims = jwt.decode(await _mfa_token(client), options={"verify_signature": False})
+    del claims["jti"]
+    bare = jwt.encode(claims, test_settings.get_or_create_jwt_secret(), algorithm=security.JWT_ALGORITHM)
+    r = await _mfa(client, bare, pyotp.TOTP(secret).now())
+    assert r.status_code == 401
+    assert r.json()["detail"] == "Token ist nicht lesbar."
+    assert not login_limit._mfa and not login_limit._mfa_used
+
+
 @pytest.mark.asyncio
 async def test_used_code_is_logged_as_replay(client, db_session, totp_clock):
     secret = await _enable_totp(client, totp_clock[0])
@@ -499,16 +495,16 @@ async def test_wrong_codes_from_many_addresses_lock_the_account(client, db_sessi
 
 
 def test_account_day_limit_holds_beyond_the_short_window(clock):
-    first = login_limit.begin("192.168.2.1", "nico", mfa_token="t0", account="u1")
+    first = login_limit.begin("192.168.2.1", "nico", mfa_id="t0", account="u1")
     login_limit.failed(first)
     for i in range(1, login_limit.MAX_MFA_FAILURES_PER_ACCOUNT_DAY):
         clock[0] += login_limit.ACCOUNT_WINDOW_SECONDS  # nie mehr als 1 je Kurzfenster
-        login_limit.failed(login_limit.begin(f"192.168.2.{i + 1}", "nico", mfa_token=f"t{i}", account="u1"))
+        login_limit.failed(login_limit.begin(f"192.168.2.{i + 1}", "nico", mfa_id=f"t{i}", account="u1"))
     with pytest.raises(login_limit.Locked) as err:
-        login_limit.begin("192.168.2.99", "nico", mfa_token="neu", account="u1")
+        login_limit.begin("192.168.2.99", "nico", mfa_id="neu", account="u1")
     assert err.value.retry_after > login_limit.ACCOUNT_WINDOW_SECONDS
     # Ein anderes Konto ist nicht betroffen.
-    login_limit.begin("192.168.2.99", "anna", mfa_token="neu2", account="u2")
+    login_limit.begin("192.168.2.99", "anna", mfa_id="neu2", account="u2")
 
 
 @pytest.mark.asyncio
@@ -542,11 +538,11 @@ def test_used_mfa_tokens_are_swept_after_their_lifetime(clock):
     """Verbrauchte `mfa_token` werden nur aufgehoben, solange ein Token ueberhaupt gelten kann --
     auch wenn sonst kaum Eintraege anfallen (viele erfolgreiche Anmeldungen ueber Monate)."""
     for i in range(login_limit._SWEEP_THRESHOLD + 1):
-        attempt = login_limit.begin("192.168.2.5", "nico", mfa_token=f"tok{i}", account="u1")
+        attempt = login_limit.begin("192.168.2.5", "nico", mfa_id=f"tok{i}", account="u1")
         assert login_limit.claim_success(attempt)
         login_limit.succeeded(attempt)
     clock[0] += login_limit.MFA_ENTRY_TTL_SECONDS + 1
-    login_limit.begin("192.168.2.5", "nico", mfa_token="frisch", account="u1")
+    login_limit.begin("192.168.2.5", "nico", mfa_id="frisch", account="u1")
     assert len(login_limit._mfa_used) == 0
 
 
