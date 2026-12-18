@@ -32,6 +32,21 @@ afterEach(() => {
   useEditionStore.setState({ edition: DECK_EDITION });
 });
 
+it.each(["vm", "lxc"])("sendet die unveränderte Proxmox-Gastadresse nur nach Bestätigung (%s)", async (kind) => {
+  const guest = host({ provider_ext_id: "proxmox", kind });
+  const calls = mockHostsApi({ "PATCH /hosts/h1": guest });
+  renderForm(guest);
+  const save = screen.getByRole("button", { name: "Speichern" });
+  fireEvent.click(save);
+  expect(await screen.findByText("Nichts geändert.")).toBeInTheDocument();
+  expect(calls).toHaveLength(0);
+
+  fireEvent.click(checkbox("Adresse für die Erreichbarkeitsprüfung bestätigen"));
+  fireEvent.click(save);
+  await waitFor(() => expect(calls).toHaveLength(1));
+  expect(calls[0].body).toEqual({ address: guest.address, confirm_reachability_address: true });
+});
+
 describe("Server-Markierungen", () => {
   it("bietet deutsche Haken mit Erklärungen und darunter eigene Markierungen an", () => {
     renderForm();

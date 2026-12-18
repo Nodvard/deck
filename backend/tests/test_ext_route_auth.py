@@ -20,6 +20,8 @@ from nodvard_deck.models import Action
 from nodvard_deck.services import extensions as extensions_service
 from sqlalchemy import select
 
+from extension_test_support import enable_module
+
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 
 
@@ -62,7 +64,7 @@ async def test_extension_routes_reject_anonymous_requests(client, db_session, te
     login = await client.post("/api/v1/auth/login", json={"username": "owner1", "password": "correct-horse-battery"})
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
     for ext_id in ("proxmox", "gameserver", "backups", "docker", "documents", "inventory"):
-        enabled = await client.post(f"/api/v1/extensions/{ext_id}/enable", headers=headers)
+        enabled = await enable_module(client, f"/api/v1/extensions/{ext_id}/enable", headers=headers)
         assert enabled.status_code == 200, (ext_id, enabled.text)
 
     results = {f"{m} {p}": (await client.request(m, p)).status_code for m, p in ROUTES}
@@ -94,7 +96,7 @@ async def test_no_bundled_extension_route_is_reachable_without_login(client, db_
     login = await client.post("/api/v1/auth/login", json={"username": "owner1", "password": "correct-horse-battery"})
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
     for ext_id in sorted(discovered):
-        enabled = await client.post(f"/api/v1/extensions/{ext_id}/enable", headers=headers)
+        enabled = await enable_module(client, f"/api/v1/extensions/{ext_id}/enable", headers=headers)
         assert enabled.status_code == 200, (ext_id, enabled.text)
 
     # OpenAPI statt der internen Routenliste: das ist die oeffentliche Sicht auf alle
@@ -206,7 +208,7 @@ async def _enable_probe(client, db_session, test_settings, tmp_path, **kwargs):
     await client.post("/api/v1/auth/bootstrap", json={"username": "owner1", "password": "correct-horse-battery", "setup_code": "TEST-CODE-2345"})
     login = await client.post("/api/v1/auth/login", json={"username": "owner1", "password": "correct-horse-battery"})
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
-    enabled = await client.post("/api/v1/extensions/probe/enable", headers=headers)
+    enabled = await enable_module(client, "/api/v1/extensions/probe/enable", headers=headers)
     assert enabled.status_code == 200, enabled.text
     assert enabled.json()["state"] == "enabled", enabled.text
     return headers
@@ -280,7 +282,7 @@ async def test_extension_without_api_public_cannot_open_routes(client, db_sessio
     login = await client.post("/api/v1/auth/login", json={"username": "owner1", "password": "correct-horse-battery"})
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
 
-    enabled = await client.post("/api/v1/extensions/probe/enable", headers=headers)
+    enabled = await enable_module(client, "/api/v1/extensions/probe/enable", headers=headers)
 
     assert enabled.status_code == 200, enabled.text
     body = enabled.json()
@@ -376,7 +378,7 @@ async def _enable_raw(client, db_session, test_settings, tmp_path, **kwargs):
     await client.post("/api/v1/auth/bootstrap", json={"username": "owner1", "password": "correct-horse-battery", "setup_code": "TEST-CODE-2345"})
     login = await client.post("/api/v1/auth/login", json={"username": "owner1", "password": "correct-horse-battery"})
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
-    enabled = await client.post("/api/v1/extensions/raw/enable", headers=headers)
+    enabled = await enable_module(client, "/api/v1/extensions/raw/enable", headers=headers)
     assert enabled.status_code == 200, enabled.text
     return enabled.json()
 
@@ -476,7 +478,7 @@ async def test_route_added_in_on_start_without_login_check_is_refused(client, db
     login = await client.post("/api/v1/auth/login", json={"username": "owner1", "password": "correct-horse-battery"})
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
 
-    enabled = await client.post("/api/v1/extensions/starter/enable", headers=headers)
+    enabled = await enable_module(client, "/api/v1/extensions/starter/enable", headers=headers)
 
     assert enabled.status_code == 200, enabled.text
     body = enabled.json()

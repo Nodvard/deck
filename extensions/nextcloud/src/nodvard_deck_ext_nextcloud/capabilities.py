@@ -4,18 +4,30 @@ mehrere Nextclouds sind nicht vorgesehen."""
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import AsyncIterator
+from contextlib import aclosing, asynccontextmanager
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
 from nodvard_sdk import FileEntry, FileSourceCaps, Page, SourceInfo
+from nodvard_sdk.errors import FileSearchIncomplete
 
-from .connector import NextcloudConnector, WebDavEntry, WebDavError
+from .connector import (
+    NextcloudConnector,
+    WebDavEntry,
+    WebDavError,
+    WebDavMetadataTimeout,
+)
 
 if TYPE_CHECKING:
     from nodvard_sdk import ExtensionContext
 
 SOURCE_ID = "nextcloud"
+
+
+def _absolute_path(path: PurePosixPath) -> str:
+    return "/" + str(path).lstrip("/")
 
 
 def _to_file_entry(entry: WebDavEntry) -> FileEntry:
@@ -35,7 +47,11 @@ _TEXT_EXTENSIONS = {
 Inhaltssuche. Die Terminal-Erweiterung führt bewusst eine eigene Kopie."""
 
 _MAX_CONTENT_BYTES_PER_FILE = 64 * 1024
-_MAX_CONTENT_READS = 50
+_MAX_CONTENT_READS = 200
+_MAX_SEARCH_DIRS = 2_000
+_MAX_SEARCH_ENTRIES = 200_000
+_MAX_CONCURRENT_PROPFIND = 4
+_METADATA_SLOT_TIMEOUT_S = 10.0
 
 
 def _looks_like_text(name: str, mime: str | None) -> bool:
@@ -51,14 +67,12 @@ def _looks_like_text(name: str, mime: str | None) -> bool:
 
 
 class NextcloudFileSource:
-    """Erfüllt `FileSource` über WebDAV; die Suche wandert begrenzt durch die Ordner, weil WebDAV keine portable
+    """Erfüllt `FileSource` über WebDAV; die Suche wandert durch die Ordner, weil WebDAV keine portable
     Volltextsuche hat."""
 
-    _MAX_RESULTS = 200
-    _MAX_DIRS_VISITED = 500
-    _MAX_CONCURRENCY = 8
-
-    def __init__(self, ctx: "ExtensionContext", connector: NextcloudConnector) -> None:
+    def __init__(
+        self, ctx: "ExtensionContext", connector: NextcloudConnector, *, metadata_slots: asyncio.Semaphore | None = None,
+    ) -> None:
         self.source_id = SOURCE_ID
         self.label = "Nextcloud"
         self.icon = "cloud"
@@ -67,12 +81,32 @@ class NextcloudFileSource:
         self.required_permission = "files.nextcloud"
         self._ctx = ctx
         self._connector = connector
+        self._metadata_slots = metadata_slots if metadata_slots is not None else asyncio.Semaphore(_MAX_CONCURRENT_PROPFIND)
+
+    @asynccontextmanager
+    async def _metadata_slot(self) -> AsyncIterator[None]:
+        try:
+            async with asyncio.timeout(_METADATA_SLOT_TIMEOUT_S):
+                await self._metadata_slots.acquire()
+        except TimeoutError:
+            raise WebDavMetadataTimeout(
+                "Zu viele Nextcloud-Abrufe laufen gleichzeitig. Versuche es gleich noch einmal."
+            ) from None
+        try:
+            yield
+        finally:
+            self._metadata_slots.release()
 
     async def stat(self, path: PurePosixPath) -> FileEntry:
-        return _to_file_entry(await self._connector.stat_one(str(path)))
+        async with self._metadata_slot():
+            return _to_file_entry(await self._connector.stat_one(str(path)))
+
+    async def _list_children(self, path: PurePosixPath) -> list[WebDavEntry]:
+        async with self._metadata_slot():
+            return await self._connector.list_children(str(path))
 
     async def list_dir(self, path: PurePosixPath, *, cursor: str | None = None) -> Page[FileEntry]:
-        entries = await self._connector.list_children(str(path))
+        entries = await self._list_children(path)
         return Page(items=[_to_file_entry(e) for e in entries])
 
     async def open_read(self, path: PurePosixPath, *, offset: int = 0) -> AsyncIterator[bytes]:
@@ -83,78 +117,113 @@ class NextcloudFileSource:
 
     async def open_write(self, path: PurePosixPath, stream: AsyncIterator[bytes], *, size: int | None = None) -> FileEntry:
         await self._connector.upload(str(path), stream)
-        return await self.stat(path)
+        return await self._stat_after_write(path, is_dir=False, size=size)
 
     async def mkdir(self, path: PurePosixPath) -> FileEntry:
         await self._connector.mkdir(str(path))
-        return await self.stat(path)
+        return await self._stat_after_write(path, is_dir=True)
+
+    async def _stat_after_write(self, path: PurePosixPath, *, is_dir: bool, size: int | None = None) -> FileEntry:
+        try:
+            return await self.stat(path)
+        except WebDavError:
+            # Nextcloud hat den Schreibvorgang bereits bestätigt.
+            return FileEntry(name=path.name, path=_absolute_path(path), is_dir=is_dir, size=size)
 
     async def remove(self, path: PurePosixPath, *, recursive: bool = False) -> None:
         """WebDAV `DELETE` löscht einen Ordner immer samt Inhalt, auch bei `recursive=False`."""
         await self._connector.remove(str(path))
 
     async def rename(self, src: PurePosixPath, dst: PurePosixPath) -> FileEntry:
-        await self._connector.rename(str(src), str(dst))
-        return await self.stat(dst)
-
-    async def _list_children_or_empty(self, path: PurePosixPath) -> list[WebDavEntry]:
+        self._connector.validate_path(str(dst))
         try:
-            return await self._connector.list_children(str(path))
+            entry = await self.stat(src)
         except WebDavError:
-            # Ein Unterordner, der nicht antwortet oder gesperrt ist, fehlt im Ergebnis, statt die Suche abzubrechen.
-            return []
+            entry = None
+        await self._connector.rename(str(src), str(dst))
+        if entry is None:
+            return await self._stat_after_write(dst, is_dir=False)
+        return entry.model_copy(update={"name": dst.name, "path": _absolute_path(dst)})
 
     async def _content_matches(self, path: str, needle: str) -> bool:
-        """Sucht nur in den ersten `_MAX_CONTENT_BYTES_PER_FILE` Bytes, damit ein großes Log die Suche nicht bremst;
-        nicht lesbares UTF-8 wird übergangen statt abzubrechen."""
-        read = 0
+        """Sucht in den ersten `_MAX_CONTENT_BYTES_PER_FILE` Bytes."""
         buf = bytearray()
-        try:
-            async for chunk in self.open_read(PurePosixPath(path)):
-                buf.extend(chunk)
-                read += len(chunk)
-                if read >= _MAX_CONTENT_BYTES_PER_FILE:
+        async with aclosing(self.open_read(PurePosixPath(path))) as stream:
+            async for chunk in stream:
+                buf.extend(chunk[:_MAX_CONTENT_BYTES_PER_FILE - len(buf)])
+                if len(buf) >= _MAX_CONTENT_BYTES_PER_FILE:
                     break
-        except WebDavError:
-            return False
         return needle in buf.decode("utf-8", errors="ignore").lower()
 
-    async def search(self, query: str, *, root: PurePosixPath) -> AsyncIterator[FileEntry]:  # noqa: ANN201
-        """Breitensuche ab `root` nach Name oder Inhalt, je Runde bis zu `_MAX_CONCURRENCY` Ordner gleichzeitig, weil
-        jeder Ordner einen eigenen Netz-Umlauf kostet. Inhalte nur von Text-Dateien und höchstens
-        `_MAX_CONTENT_READS` je Aufruf."""
+    def search(self, query: str, *, root: PurePosixPath) -> AsyncIterator[FileEntry]:
+        return self._search(query, root=root, paged=False)
+
+    def search_page(self, query: str, *, root: PurePosixPath) -> AsyncIterator[FileEntry]:
+        """Liest auch große Ordner für paginierte Suchergebnisse als Stream."""
+        return self._search(query, root=root, paged=True)
+
+    async def _search_children(
+        self, path: PurePosixPath, *, limit: int, paged: bool,
+    ) -> AsyncIterator[WebDavEntry | None]:
+        async with self._metadata_slot(), aclosing(
+            self._connector.search_children(str(path), limit=limit, paged=paged)
+        ) as children:
+            async for child in children:
+                yield child
+
+    async def _search(self, query: str, *, root: PurePosixPath, paged: bool) -> AsyncIterator[FileEntry]:
+        """Sucht in Namen und Textdateien mit einem festen Arbeitslimit."""
+        self._connector.validate_path(str(root))
         needle = query.lower()
-        frontier: list[PurePosixPath] = [root]
-        visited_dirs = 0
-        results = 0
-        content_reads_used = 0
-        while frontier and results < self._MAX_RESULTS and visited_dirs < self._MAX_DIRS_VISITED:
-            budget = self._MAX_DIRS_VISITED - visited_dirs
-            batch, frontier = frontier[: min(self._MAX_CONCURRENCY, budget)], frontier[min(self._MAX_CONCURRENCY, budget) :]
-            listings = await asyncio.gather(*(self._list_children_or_empty(p) for p in batch))
-            visited_dirs += len(batch)
-            for children in listings:
-                for child in children:
-                    matched = needle in child.name.lower()
-                    if (
-                        not matched
-                        and not child.is_dir
-                        and content_reads_used < _MAX_CONTENT_READS
-                        and _looks_like_text(child.name, child.mime)
-                    ):
-                        content_reads_used += 1
-                        matched = await self._content_matches(child.path, needle)
-                    if matched:
-                        yield _to_file_entry(child)
-                        results += 1
-                        if results >= self._MAX_RESULTS:
-                            return
-                    if child.is_dir:
-                        frontier.append(PurePosixPath(child.path))
+        max_dirs = _MAX_SEARCH_DIRS if paged else 500
+        max_content_reads = _MAX_CONTENT_READS if paged else 50
+        frontier = deque([root])
+        seen = {root}
+        scanned = content_reads = 0
+        incomplete = False
+        while frontier:
+            path = frontier.popleft()
+            try:
+                async with aclosing(self._search_children(path, limit=_MAX_SEARCH_ENTRIES - scanned, paged=paged)) as children:
+                    async for child in children:
+                        scanned += 1
+                        if child is None:
+                            continue
+                        matched = needle in child.name.lower()
+                        if not matched and not child.is_dir and _looks_like_text(child.name, child.mime):
+                            if content_reads >= max_content_reads:
+                                incomplete = True
+                            else:
+                                content_reads += 1
+                                try:
+                                    matched = await self._content_matches(child.path, needle)
+                                except WebDavError:
+                                    incomplete = True
+                        if matched:
+                            yield _to_file_entry(child)
+                        if child.is_dir:
+                            folder = PurePosixPath(child.path)
+                            if folder not in seen:
+                                if len(seen) >= max_dirs:
+                                    incomplete = True
+                                else:
+                                    seen.add(folder)
+                                    frontier.append(folder)
+            except (FileSearchIncomplete, TimeoutError):
+                incomplete = True
+                if scanned >= _MAX_SEARCH_ENTRIES:
+                    break
+            except Exception as exc:
+                if path == root and not isinstance(exc, WebDavError):
+                    raise
+                incomplete = True
+        if incomplete:
+            raise FileSearchIncomplete
 
     async def info(self) -> SourceInfo:
         try:
-            await self._connector.stat_one("/")
+            async with self._metadata_slot():
+                await self._connector.stat_one("/")
         except WebDavError as exc:
             return SourceInfo(healthy=False, message=str(exc))
         return SourceInfo(healthy=True)
@@ -166,6 +235,7 @@ class NextcloudFileSourceProvider:
 
     def __init__(self, ctx: "ExtensionContext") -> None:
         self._ctx = ctx
+        self._metadata_slots = asyncio.Semaphore(_MAX_CONCURRENT_PROPFIND)
 
     async def file_sources(self) -> list[NextcloudFileSource]:
         from .config import build_connector
@@ -173,4 +243,4 @@ class NextcloudFileSourceProvider:
         connector = await build_connector(self._ctx)
         if connector is None:
             return []
-        return [NextcloudFileSource(self._ctx, connector)]
+        return [NextcloudFileSource(self._ctx, connector, metadata_slots=self._metadata_slots)]

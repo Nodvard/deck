@@ -13,6 +13,7 @@ export interface FailureCauseOut {
   finished_at: number | null;
   status: string | null;
   log_readable: boolean;
+  coverage_note?: string | null;
   key: string;
   what: string;
   todo: string;
@@ -49,6 +50,7 @@ export function FailureCause({ jobRef, upid = null }: { jobRef: string; upid?: s
       {cause && (
         <>
           <p><span className="font-medium">Was ist passiert?</span> {cause.what}</p>
+          {cause.coverage_note && <p className="text-amber-300">{cause.coverage_note}</p>}
           <p><span className="font-medium">Was kannst du tun?</span> {cause.todo}</p>
           {cause.detail && (
             <p className="break-all font-mono opacity-70" data-testid="failure-detail">Proxmox meldet: {cause.detail}</p>

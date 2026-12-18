@@ -51,6 +51,8 @@ export function AccountSettings(): JSX.Element {
 function ProfileCard({ me, onSaved }: { me: Me; onSaved: (me: Me) => void }) {
   const [displayName, setDisplayName] = useState(me.display_name);
   const [email, setEmail] = useState(me.email ?? "");
+  const savedLocale = me.locale === "en" ? "en" : "de";
+  const [locale, setLocale] = useState(savedLocale);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
 
@@ -58,10 +60,16 @@ function ProfileCard({ me, onSaved }: { me: Me; onSaved: (me: Me) => void }) {
     setBusy(true);
     setNotice(null);
     try {
-      const updated = await api.patch<Me>("/me", { display_name: displayName, email });
+      const updated = await api.patch<Me>("/me", {
+        display_name: displayName,
+        email,
+        ...(locale !== savedLocale ? { locale } : {}),
+      });
       onSaved(updated);
       const current = useAuthStore.getState().user;
-      if (current) useAuthStore.setState({ user: { ...current, display_name: updated.display_name, email: updated.email, locale: updated.locale } });
+      if (current?.id === updated.id) {
+        useAuthStore.setState({ user: { ...current, display_name: updated.display_name, email: updated.email, locale: updated.locale } });
+      }
       setNotice({ kind: "ok", text: "Profil gespeichert." });
     } catch (err) {
       setNotice({ kind: "error", text: errorText(err) });
@@ -86,6 +94,12 @@ function ProfileCard({ me, onSaved }: { me: Me; onSaved: (me: Me) => void }) {
         </Field>
         <Field label="E-Mail" hint="Optional.">
           <input type="email" value={email} maxLength={255} onChange={(e) => setEmail(e.target.value)} className={inputClass} />
+        </Field>
+        <Field label="Sprache für übersetzte Hinweise">
+          <select value={locale} className={inputClass} onChange={(e) => setLocale(e.target.value === "en" ? "en" : "de")}>
+            <option value="de">Deutsch</option>
+            <option value="en" lang="en">English</option>
+          </select>
         </Field>
       </div>
     </Card>

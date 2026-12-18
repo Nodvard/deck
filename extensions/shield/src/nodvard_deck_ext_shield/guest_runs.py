@@ -21,7 +21,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import and_, func, not_, select
 
 from . import updates as up
-from .defender_api import STALE_MESSAGE, ActionCommands, blocked_reason
+from .defender_api import STALE_MESSAGE, ActionCommands, _granted, blocked_reason
 from .guests import choose_way, is_guest
 from .ids import ACTION_GUEST_DISCARD, ACTION_GUEST_ROLLBACK, ACTION_GUEST_UPGRADE, ACTION_UPGRADE, EXT_ID, LOGGER
 from .models import GuestRunRecord, UpdateRunRecord
@@ -73,9 +73,13 @@ DISCARD_CONFIRM = (
     "Der Snapshot vor dem fehlgeschlagenen Update wird gelöscht. Danach kann Deck den Gast nicht mehr auf diesen Stand zurücksetzen."
 )
 CANCELLED = "Der Lauf wurde abgebrochen, bevor er fertig war. Prüfe den Gast, bevor du es noch einmal versuchst."
-FOLLOW_GAVE_UP = "Das Update hat sich nicht mehr gemeldet, der Ausgang ist unklar. Der Snapshot {snapshot} bleibt stehen."
+_FOLLOW_GAVE_UP_REASON = "Das Update hat sich nicht mehr gemeldet, der Ausgang ist unklar."
+FOLLOW_GAVE_UP = f"{_FOLLOW_GAVE_UP_REASON} Der Snapshot {{snapshot}} bleibt stehen."
 UPDATE_FAILED = "Das Update ist fehlgeschlagen. Der Snapshot {snapshot} bleibt stehen, zurückgesetzt wird nur auf deinen Klick."
-STOPPED_AFTER = "Nach dem Update läuft der Gast nicht mehr. Der Snapshot {snapshot} bleibt stehen, zurückgesetzt wird nur auf deinen Klick."
+_STOPPED_AFTER_REASON = "Nach dem Update läuft der Gast nicht mehr."
+STOPPED_AFTER = f"{_STOPPED_AFTER_REASON} Der Snapshot {{snapshot}} bleibt stehen, zurückgesetzt wird nur auf deinen Klick."
+_UNKNOWN_AFTER_REASON = "Nach dem Update ist der Zustand des Gasts unbekannt."
+UNKNOWN_AFTER = f"{_UNKNOWN_AFTER_REASON} Der Snapshot {{snapshot}} bleibt stehen. Prüfe den Gast in Proxmox."
 RESTARTED = "Das Dashboard wurde währenddessen neu gestartet. Updates wurden nicht eingespielt."
 RISK_ORDER = (Risk.LOW, Risk.MEDIUM, Risk.HIGH, Risk.CRITICAL)
 RESTARTED_UNKNOWN = "Das Dashboard wurde währenddessen neu gestartet, der Ausgang des Updates ist unklar."
@@ -142,13 +146,46 @@ TOUCHED = not_(and_(
 ))
 
 
-def run_out(row: GuestRunRecord, *, can_rollback: bool = False, can_discard: bool = False) -> dict[str, Any]:
+_RUN_SUMMARIES = {
+    "queued": "Gast-Update wartet.",
+    "snapshotting": "Snapshot wird angelegt.",
+    "starting": "Gast wird gestartet.",
+    "updating": "Gast-Update läuft.",
+    "checking": "Gast wird geprüft.",
+    "stopping": "Gast wird angehalten.",
+    "ok": "Gast-Update abgeschlossen.",
+    "error": "Gast-Update fehlgeschlagen.",
+    "rolled_back": "Gast wurde zurückgesetzt.",
+}
+
+
+def _hidden_run_summary(row: GuestRunRecord) -> str:
+    if row.status == "error" and row.summary:
+        if row.summary.startswith(_FOLLOW_GAVE_UP_REASON):
+            return ("Das Gast-Update hat keine Rückmeldung geliefert. Der Ausgang ist unklar. "
+                    "Prüfe den Gast und den Snapshot in Proxmox.")
+        if row.summary == RESTARTED_UNKNOWN:
+            return ("Nodvard Deck wurde während des Gast-Updates neu gestartet. Der Ausgang ist unklar. "
+                    "Prüfe den Gast und den Snapshot in Proxmox.")
+        if row.summary.startswith(RESTARTED):
+            return ("Gast-Update nach einem Neustart von Nodvard Deck abgebrochen. "
+                    "Prüfe in Proxmox, ob ein Snapshot vorhanden ist.")
+        if row.summary.startswith(CANCELLED):
+            return "Gast-Update abgebrochen. Prüfe den Gast und einen vorhandenen Snapshot, bevor du es erneut versuchst."
+        for reason in (_STOPPED_AFTER_REASON, _UNKNOWN_AFTER_REASON):
+            if row.summary.startswith(reason):
+                return f"{reason} Prüfe den Gast und den Snapshot in Proxmox."
+    return _RUN_SUMMARIES.get(row.status, "Gast-Update-Status unbekannt.")
+
+
+def run_out(row: GuestRunRecord, *, show_output: bool, can_rollback: bool = False, can_discard: bool = False) -> dict[str, Any]:
     from .defender import _ts
 
     return {
         "id": row.id, "host_id": row.host_id, "host_name": row.host_name, "node": row.node, "kind": row.kind,
         "vmid": row.vmid, "way": row.way, "status": row.status, "snapshot": row.snapshot, "upgraded": row.upgraded,
-        "summary": row.summary, "update_run_id": row.update_run_id, "started_at": _ts(row.started_at),
+        "summary": row.summary if show_output else _hidden_run_summary(row),
+        "output_hidden": not show_output, "update_run_id": row.update_run_id, "started_at": _ts(row.started_at),
         "finished_at": _ts(row.finished_at), "can_rollback": can_rollback, "can_discard": can_discard,
     }
 
@@ -241,7 +278,7 @@ class GuestRuns:
             return OWN_GUEST
         return None
 
-    async def list(self) -> list[dict[str, Any]]:
+    async def list(self, *, show_output: bool) -> list[dict[str, Any]]:
         """Die jüngsten Läufe und, unabhängig von dieser Grenze, der neueste Lauf jedes Gasts, der etwas verändert hat."""
         last = (
             select(GuestRunRecord.host_id, func.max(GuestRunRecord.started_at).label("at"))
@@ -265,7 +302,7 @@ class GuestRuns:
             if first:
                 newest.add(row.host_id)
             kept = first and bool(row.snapshot)
-            out.append(run_out(row, can_rollback=kept and row.status in ("ok", "error"),
+            out.append(run_out(row, show_output=show_output, can_rollback=kept and row.status in ("ok", "error"),
                                can_discard=kept and row.status == "error"))
         return out
 
@@ -400,8 +437,9 @@ class GuestRuns:
                                     exit_code=exit_code)
 
         await self._set(run_id, status="checking", upgraded=result.upgraded)
-        if not await self._still_running(ops, host):
-            return await self._fail(run_id, host, STOPPED_AFTER.format(snapshot=name), upgraded=result.upgraded)
+        problem = await self._post_update_problem(ops, host)
+        if problem:
+            return await self._fail(run_id, host, problem.format(snapshot=name), upgraded=result.upgraded)
 
         summary = f"{result.public} Snapshot vorher: {name}."
         await self._set(run_id, status="ok", summary=summary, finished_at=_now())
@@ -419,13 +457,17 @@ class GuestRuns:
             return False
         return not isinstance(present, GuestReadError) and name in {snap.name for snap in present}
 
-    async def _still_running(self, ops: GuestOps, host: Host) -> bool:
+    async def _post_update_problem(self, ops: GuestOps | None, host: Host | None) -> str | None:
+        if host is None or ops is None:
+            return UNKNOWN_AFTER
         try:
             info = await ops.guest_info(host)
         except Exception:  # noqa: BLE001 - nicht lesbar heißt: nicht bestätigt
             _log.exception("shield_guest_check_failed host=%s", host.id)
-            return False
-        return info is not None and info.power == "running"
+            return UNKNOWN_AFTER
+        if info is None or info.power not in ("running", "stopped", "paused"):
+            return UNKNOWN_AFTER
+        return None if info.power == "running" else STOPPED_AFTER
 
     async def _cleanup(self, ops: GuestOps, host: Host, run_id: str) -> None:
         """Löscht ältere Snapshots abgeschlossener Läufe dieses Gasts; Snapshots fehlgeschlagener Läufe bleiben."""
@@ -630,6 +672,7 @@ class GuestRuns:
                     update = await session.get(UpdateRunRecord, row.update_run_id)
                     state = (update.status, update.upgraded) if update is not None else None
                     late = update is not None and update.late_until is not None and update.late_until > _now()
+                    no_reply = update is not None and (update.error_kind == "no_reply" or update.late_until is not None)
                 if state is None or (state[0] != "running" and not late and not self._updates.provisional(row.update_run_id)):
                     break
                 if asyncio.get_running_loop().time() >= deadline:
@@ -637,13 +680,15 @@ class GuestRuns:
                     return
                 await asyncio.sleep(FOLLOW_INTERVAL_S)
             if state is None or state[0] != "ok":
-                await self._close(run_id, "error", UPDATE_FAILED.format(snapshot=row.snapshot),
+                message = FOLLOW_GAVE_UP if no_reply else UPDATE_FAILED
+                await self._close(run_id, "error", message.format(snapshot=row.snapshot),
                                   upgraded=state[1] if state else 0)
                 return
             host = await self._ctx.hosts.get(row.host_id)
             ops = await self.ops()
-            if host is None or ops is None or not await self._still_running(ops, host):
-                await self._close(run_id, "error", STOPPED_AFTER.format(snapshot=row.snapshot), upgraded=state[1])
+            problem = await self._post_update_problem(ops, host)
+            if problem:
+                await self._close(run_id, "error", problem.format(snapshot=row.snapshot), upgraded=state[1])
                 return
             await self._close(run_id, "ok", f"Updates eingespielt. Snapshot vorher: {row.snapshot}.", upgraded=state[1])
         except Exception:
@@ -723,6 +768,7 @@ def build_routers(ctx: ExtensionContext, runs: GuestRuns, updates: UpdateCenter,
     manage = APIRouter(prefix="/defender/guests")
     errors = {code: {"description": HTTPStatus(code).phrase, "content": {"application/json": {}}} for code in (404, 409)}
     execute = [Depends(ctx.api.require_permission("hosts.execute"))]
+    may_execute = _granted(ctx.api.require_permission("hosts.execute"))
 
     def _conflict(text: str) -> HTTPException:
         return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=text)
@@ -734,8 +780,8 @@ def build_routers(ctx: ExtensionContext, runs: GuestRuns, updates: UpdateCenter,
         return host
 
     @read.get("/runs")
-    async def guest_runs() -> dict:
-        return {"runs": await runs.list()}
+    async def guest_runs(show_output: bool = Depends(may_execute)) -> dict:
+        return {"runs": await runs.list(show_output=show_output)}
 
     @manage.post("/{host_id}/upgrade", dependencies=execute, responses=errors)
     async def guest_upgrade(host_id: str, payload: _GuestUpgradeIn, actor: Actor = Depends(ctx.api.current_actor)) -> dict:

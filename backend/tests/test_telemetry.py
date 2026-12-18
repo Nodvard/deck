@@ -70,6 +70,17 @@ async def test_basis_uses_product_and_fixed_values(db_session, enabled):
     assert data["preview"]["basis"] == {"version": __version__, "produkt": "dock", "installation": "docker", "arch": "arm64", "sprache": "en"}
 
 
+async def test_dock_usage_includes_the_foreign_module_count(db_session, enabled, transport):
+    enabled.edition = "dock"
+    db_session.add(ExtensionRecord(id="docker", version="1", api_version="1", state="enabled"))
+    await db_session.commit()
+    await service.configure(db_session, enabled, Choices(nutzung=True))
+    preview = (await service.status(db_session, enabled))["preview"]
+    assert preview["nutzung"]["fremd"] == "0"
+    assert await service.send(db_session, enabled) == "sent"
+    assert transport[0][2] == preview
+
+
 async def test_usage_buckets_hide_names_and_foreign_ids(db_session, enabled):
     for i in range(27):
         db_session.add(Host(name=f"private-host-{i}", address="203.0.113.4"))

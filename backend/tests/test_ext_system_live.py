@@ -156,3 +156,100 @@ def test_script_runs_on_a_real_linux_shell():
     assert live["cpu"]["cores"] >= 1 and live["cpu"]["total"] is not None
     assert live["memory"]["total"] > 0
     assert live["processes"], "mindestens dieser Prozess selbst"
+
+
+def test_linux_boot_time_is_live_metadata():
+    assert "btime " in LIVE_SCRIPT
+    live = parse_live(PI_LIVE.replace("@@stat1\n", "@@stat1\nbtime 1700000000\n"))
+    assert live["boot_time_s"] == 1700000000
+    assert "boot_time_s" not in metrics_from_live(live)
+    assert parse_live(PI_LIVE)["boot_time_s"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("uptime_line", "stat_line", "expected"), [
+    ("25.50", "btime 1700000000", (1700000000.0, 25.5)),
+    ("", "btime 1700000000", (1700000000.0, None)),
+    ("nan", "btime 1700000000", (1700000000.0, None)),
+    ("25.50", "", (None, 25.5)),
+    ("", "", None),
+])
+async def test_guest_boot_time_is_read_with_independent_uptime_without_root(uptime_line, stat_line, expected):
+    from types import SimpleNamespace
+    from nodvard_deck_ext_system import SshMetricsProvider
+
+    calls = []
+
+    async def run(host, command, **kwargs):
+        calls.append(command)
+        stdout = f"@@virt\nnone\n@@uptime\n{uptime_line}\n@@cpu_source\n@@stat\n{stat_line}\n"
+        return SimpleNamespace(stdout=stdout, exit_code=0)
+
+    provider = SshMetricsProvider(SimpleNamespace(exec=SimpleNamespace(run=run)))
+    assert await provider.boot_sample(SimpleNamespace(id="guest")) == expected
+    command, = calls
+    assert "read_cpu stat grep '^btime '" in command
+    assert "/proc/uptime" in command
+    assert "sudo" not in command
+    assert "boot_time_s" not in await provider.metric_names()
+
+
+@pytest.mark.parametrize("virt", ["kvm", "lxc"])
+def test_important_filesystem_metrics_survive_a_week_and_restart(tmp_path, virt):
+    from nodvard_deck.core.metrics_history import MetricsStore
+
+    output = (
+        f"@@virt\n{virt}\n@@fs\n"
+        "/dev/root ext4 1000 910 90 91% /\n"
+        "/dev/data btrfs 1000 600 400 60% /srv\n"
+        "/dev/data btrfs 1000 600 400 60% /srv/snapshots\n"
+        "/dev/efi vfat 1000 900 100 90% /boot/efi\n"
+        "/dev/fuse fuse.pmxcfs 1000 900 100 90% /etc/pve\n"
+        "@@dfstatus\nok\n@@dfcomplete\n"
+        "@@end\n"
+    )
+    values = metrics_from_live(parse_live(output))
+    assert {key: value for key, value in values.items() if key.startswith("fs_used_percent:")} == {
+        "fs_used_percent:/": 91.0, "fs_used_percent:/srv": 60.0,
+    }
+    at = 1_760_000_000 // 1200 * 1200
+    path = tmp_path / "metrics.db"
+    store = MetricsStore(path)
+    store.insert("gast", at, values)
+    store.insert("anderer", at, {"fs_used_percent:/": 99.0})
+    now = at + 6 * 86400
+    store.maintain(now, raw_retention_s=48 * 3600, rollup_retention_s=35 * 86400)
+    store.close()
+    reopened = MetricsStore(path)
+    try:
+        data = reopened.query("gast", "7d", now, interval_s=30, raw_retention_s=48 * 3600)
+        assert [v for v in data["series"]["fs_used_percent:/"] if v is not None] == [91.0]
+        assert [v for v in data["series"]["fs_used_percent:/srv"] if v is not None] == [60.0]
+        assert None in data["series"]["fs_used_percent:/srv"]
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("status", ["ok", "timeout"], ids=["teilweise", "zeitlimit"])
+def test_incomplete_filesystem_read_keeps_raw_and_rolled_history(tmp_path, status):
+    from nodvard_deck.core.metrics_history import ROLLUP_S, MetricsStore
+
+    at = 1_800_000_000
+    now = at + ROLLUP_S + 30
+    store = MetricsStore(tmp_path / "metrics.db")
+    names = {f"fs_used_percent:/srv/disk-{index:02d}": 42.0 for index in range(31)}
+    oldest = "fs_used_percent:/srv/disk-00"
+    store.insert("gast", at, names)
+    store.maintain(at + ROLLUP_S, raw_retention_s=3600, rollup_retention_s=86400)
+    live = parse_live(
+        f"@@fs\n/dev/new ext4 1000 500 500 50% /srv/new\n@@dfstatus\n{status}\n@@t1\n120.0\n@@end\n",
+    )
+    try:
+        store.insert("gast", now, metrics_from_live(live))
+        for range_name in ("1h", "7d"):
+            data = store.query("gast", range_name, now, interval_s=30, raw_retention_s=3600)
+            assert 42.0 in data["series"][oldest]
+            assert "fs_used_percent:/srv/new" not in data["series"]
+        assert store.latest(["gast"], now, max_age_s=600)["gast"]["uptime_s"] == (now, 120.0)
+    finally:
+        store.close()

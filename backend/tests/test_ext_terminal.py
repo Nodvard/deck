@@ -676,3 +676,91 @@ async def test_terminal_rejects_access_without_matching_authorization(
             await extension.file_source_for(host.id).stat(PurePosixPath("test.txt"))
     assert raised.value.rule == "action_gate"
     ctx.exec._connection.assert_not_awaited()
+
+@pytest.mark.asyncio
+async def test_file_search_reaches_100000_names_after_more_than_500_folders(local_ssh_server, db_session, tmp_path, settings_bound, monkeypatch):
+    from nodvard_sdk import FileEntry
+
+    host, _root = await _make_host_with_credential(db_session, settings_bound, local_ssh_server)
+    _runtime, _ctx, extension = await _setup_terminal_extension(tmp_path, settings_bound, ["hosts.read", "hosts.execute"])
+    source = _authorized_source(extension.file_source_for(host.id))
+
+    async def children(self, sftp, path, *, limit):
+        if str(path) == ".":
+            for i in range(600):
+                yield FileEntry(name=f"ordner{i:03d}", path=f"ordner{i:03d}", is_dir=True)
+        else:
+            folder = int(path.name.removeprefix("ordner"))
+            for i in range(folder, 100_000, 600):
+                yield FileEntry(name=f"treffer{i:06d}.bin", path=f"{path}/treffer{i:06d}.bin", is_dir=False)
+
+    monkeypatch.setattr(type(extension.file_source_for(host.id)), "_search_children", children)
+    hits = [entry.path async for entry in source.search("treffer", root=PurePosixPath("."))]
+    assert len(hits) == len(set(hits)) == 100_000
+    assert "ordner599/treffer099599.bin" in hits
+
+@pytest.mark.asyncio
+async def test_file_content_search_reaches_files_after_the_first_50(local_ssh_server, db_session, tmp_path, settings_bound):
+    host, root = await _make_host_with_credential(db_session, settings_bound, local_ssh_server)
+    _runtime, _ctx, extension = await _setup_terminal_extension(tmp_path, settings_bound, ["hosts.read", "hosts.execute"])
+    source = _authorized_source(extension.file_source_for(host.id))
+    for i in range(60):
+        (root / f"datei{i:03d}.txt").write_text("gesucht" if i == 59 else "anderer Inhalt")
+    hits = [entry.path async for entry in source.search("gesucht", root=PurePosixPath("."))]
+    assert hits == ["datei059.txt"]
+
+
+@pytest.mark.asyncio
+async def test_file_search_stops_reading_sftp_at_the_entry_limit(local_ssh_server, db_session, tmp_path, settings_bound, monkeypatch):
+    import asyncssh
+    from nodvard_sdk.errors import FileSearchIncomplete
+
+    host, root = await _make_host_with_credential(db_session, settings_bound, local_ssh_server)
+    _runtime, _ctx, extension = await _setup_terminal_extension(tmp_path, settings_bound, ["hosts.read", "hosts.execute"])
+    raw_source = extension.file_source_for(host.id)
+    monkeypatch.setitem(raw_source.search.__func__.__globals__, "_MAX_SEARCH_ENTRIES", 2)
+    source = _authorized_source(raw_source)
+    for i in range(10):
+        (root / f"treffer{i}.bin").touch()
+    scandir = asyncssh.SFTPClient.scandir
+    reads = []
+
+    async def count(sftp, path):
+        async for entry in scandir(sftp, path):
+            if entry.filename not in (".", ".."):
+                reads.append(entry.filename)
+            yield entry
+
+    monkeypatch.setattr(asyncssh.SFTPClient, "scandir", count)
+    hits = []
+    with pytest.raises(FileSearchIncomplete):
+        async for entry in source.search("treffer", root=PurePosixPath(".")):
+            hits.append(entry.name)
+    assert len(hits) == 2 and len(reads) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unreadable", [".", "unterordner"])
+async def test_file_search_signals_unreadable_folders(local_ssh_server, db_session, tmp_path, settings_bound, monkeypatch, unreadable):
+    from nodvard_sdk.errors import FileSearchIncomplete
+
+    host, root = await _make_host_with_credential(db_session, settings_bound, local_ssh_server)
+    _runtime, _ctx, extension = await _setup_terminal_extension(tmp_path, settings_bound, ["hosts.read", "hosts.execute"])
+    source = _authorized_source(extension.file_source_for(host.id))
+    (root / "unterordner").mkdir()
+    (root / "treffer.bin").touch()
+    source_class = type(extension.file_source_for(host.id))
+    list_children = source_class._search_children
+
+    async def children(self, sftp, path, *, limit):
+        if str(path) == unreadable:
+            raise PermissionError
+        async for entry in list_children(self, sftp, path, limit=limit):
+            yield entry
+
+    monkeypatch.setattr(source_class, "_search_children", children)
+    hits = []
+    with pytest.raises(PermissionError if unreadable == "." else FileSearchIncomplete):
+        async for entry in source.search("treffer", root=PurePosixPath(".")):
+            hits.append(entry.name)
+    assert hits == ([] if unreadable == "." else ["treffer.bin"])

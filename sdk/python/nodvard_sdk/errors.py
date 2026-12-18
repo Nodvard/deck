@@ -26,6 +26,10 @@ class NodvardError(Exception):
     """Basis für alle SDK-Fehler."""
 
 
+class FileSearchIncomplete(NodvardError):
+    """Am Ende einer Dateisuche signalisiert der Fehler, dass Treffer fehlen können."""
+
+
 class PermissionDenied(NodvardError):
     """Die Extension hat diese Permission nicht im Manifest — oder sie wurde nicht gewährt."""
 
@@ -62,9 +66,8 @@ class SecretNotOwned(PermissionDenied):
                 f"Das Geheimnis „{label}“ gehört nicht der Erweiterung „{ext_id}“. Ersetzen oder löschen darf sie nur "
                 "ihre eigenen."
             )
-        NodvardError.__init__(self, text)
-        self.ext_id = ext_id
-        self.permission = f"secrets.read:{label}"
+        super().__init__(ext_id, f"secrets.read:{label}")
+        self.args = (text,)  # statt des Standardtexts von PermissionDenied
         self.label = label
         self.login_secret = login_secret
 
@@ -80,9 +83,8 @@ class TargetAddressBlocked(PermissionDenied):
     nennt. Der Text ist ein Satz für Anwender samt Rat und nennt höchstens den Rechnernamen; Module dürfen ihn zeigen."""
 
     def __init__(self, ext_id: str, address: str, message: str) -> None:
-        NodvardError.__init__(self, message)
-        self.ext_id = ext_id
-        self.permission = f"net.outbound:{address}"
+        super().__init__(ext_id, f"net.outbound:{address}")
+        self.args = (message,)  # statt des Standardtexts von PermissionDenied
         self.address = address
 
     def __reduce__(self) -> tuple[Any, ...]:
@@ -108,6 +110,10 @@ class HostUnreachable(NodvardError):
     pass
 
 
+class HttpResponseTooLarge(Exception):
+    """Die HTTP-Antwort hat das Größenlimit beim Empfang oder Entpacken überschritten."""
+
+
 # Ältere Kerne haben die Klasse nicht, dort scheitert schon der Import. Eine Erweiterung, die auch dort laufen soll,
 # importiert sie in `try/except ImportError` und kehrt ohne sie einfach zurück (ältere Kerne verbuchen das als `sent`).
 class NotificationSkipped(NodvardError):
@@ -117,16 +123,15 @@ class NotificationSkipped(NodvardError):
 
 
 class NotificationNotDelivered(NodvardError):
-    """`ctx.notify.send(..., raise_on_failure=True)`: es gab Kanäle, aber keiner hat die
-    Benachrichtigung zugestellt. Sie steht trotzdem im In-App-Verlauf; `failures` sind die
-    fehlgeschlagenen Kanäle als (Kanal-ID, Fehlertext)."""
+    """Kein Kanal hat zugestellt; `notification_id` bezeichnet die gespeicherte Meldung, `failures` die Kanalfehler."""
 
-    def __init__(self, failures: list[tuple[str, str]]) -> None:
+    def __init__(self, failures: list[tuple[str, str]], *, notification_id: str | None = None) -> None:
         super().__init__(
             "Benachrichtigung nicht zugestellt: "
             + "; ".join(f"{channel}: {error}" if error else channel for channel, error in failures)
         )
         self.failures = failures
+        self.notification_id = notification_id
 
 
 class IncompatibleExtension(NodvardError):

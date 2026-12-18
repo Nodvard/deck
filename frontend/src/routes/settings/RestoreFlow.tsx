@@ -37,6 +37,7 @@ type Phase =
 
 export interface RestoreFlowProps {
   mode: RestoreMode;
+  pelican?: boolean;
   /** Einrichtung: der Einrichtungscode, gehalten vom Aufrufer (wie beim Konto anlegen). */
   setupCode?: string;
   onSetupCodeChange?: (code: string) => void;
@@ -58,7 +59,7 @@ function secretKindLabel(mode: "passwort" | "schluessel" | undefined): string {
 }
 
 export function RestoreFlow(props: RestoreFlowProps): JSX.Element {
-  const { mode, setupCode = "", onSetupCodeChange, codeHelp, resume, maxUploadBytes, onDone, onLeave } = props;
+  const { mode, pelican, setupCode = "", onSetupCodeChange, codeHelp, resume, maxUploadBytes, onDone, onLeave } = props;
   const initial: Phase = resume?.staged
     ? resume.staged.state === "ready" && resume.staged.summary
       ? { kind: "summary", staged: resume.staged }
@@ -266,7 +267,9 @@ export function RestoreFlow(props: RestoreFlowProps): JSX.Element {
       <div className="space-y-2">
         <Field
           label="Einrichtungscode"
-          hint="Steht im Protokoll des Containers. Er schützt davor, dass jemand anderes im Netz eine Sicherung einspielt."
+          hint={pelican
+            ? "Steht beim Start in der Konsole des Servers. Er schützt davor, dass jemand anderes im Netz eine Sicherung einspielt."
+            : "Steht im Protokoll des Containers. Er schützt davor, dass jemand anderes im Netz eine Sicherung einspielt."}
         >
           <input
             value={setupCode}
@@ -293,9 +296,15 @@ export function RestoreFlow(props: RestoreFlowProps): JSX.Element {
         {phase.slow ? (
           <>
             <p className="text-white/70">
-              Sieh im Protokoll des Containers nach, was passiert.{" "}
-              Läuft er gar nicht mehr, fehlt vermutlich die Neustart-Regel (<code>restart: unless-stopped</code>): dann den Container von Hand starten,
-              z. B. mit <code>docker compose up -d</code>. Die Sicherung wird beim Start eingespielt.
+              {pelican ? (
+                <>Sieh in der Konsole des Servers im Pelican-Panel nach. Ist der Server gestoppt, starte ihn dort wieder. Die Sicherung wird beim Start eingespielt.</>
+              ) : (
+                <>
+                  Sieh im Protokoll des Containers nach, was passiert.{" "}
+                  Läuft er gar nicht mehr, fehlt vermutlich die Neustart-Regel (<code>restart: unless-stopped</code>): dann den Container von Hand starten,
+                  z. B. mit <code>docker compose up -d</code>. Die Sicherung wird beim Start eingespielt.
+                </>
+              )}
             </p>
             <Button
               onClick={() => {
@@ -456,8 +465,14 @@ export function RestoreFlow(props: RestoreFlowProps): JSX.Element {
               Betreibe danach nur eine von beiden.
             </li>
             <li>
-              {productText("Nodvard Deck")} startet dafür neu. Das klappt nur, wenn der Container eine Neustart-Regel hat (in den mitgelieferten Compose-Dateien steht{" "}
-              <code>restart: unless-stopped</code>). Ohne sie bleibt er danach aus und muss von Hand gestartet werden, z. B. mit <code>docker compose up -d</code>.
+              {pelican ? (
+                <>Die Sicherung wird beim Neustart eingespielt. Wenn der Server nicht automatisch wieder startet, starte ihn im Pelican-Panel.</>
+              ) : (
+                <>
+                  {productText("Nodvard Deck")} startet dafür neu. Das klappt nur, wenn der Container eine Neustart-Regel hat (in den mitgelieferten Compose-Dateien steht{" "}
+                  <code>restart: unless-stopped</code>). Ohne sie bleibt er danach aus und muss von Hand gestartet werden, z. B. mit <code>docker compose up -d</code>.
+                </>
+              )}
             </li>
           </ul>
         </div>
@@ -538,6 +553,11 @@ export function RestoreFlow(props: RestoreFlowProps): JSX.Element {
   }
 
   // idle: Datei wählen
+  const uploadLimit = formatSize(maxUploadBytes);
+  const fileSize = formatSize(file?.size);
+  const showExactSizes = tooBig && (
+    uploadLimit === fileSize || formatSize(maxUploadBytes, true) !== uploadLimit || formatSize(file?.size, true) !== fileSize
+  );
   return (
     <form
       className="space-y-4"
@@ -555,7 +575,7 @@ export function RestoreFlow(props: RestoreFlowProps): JSX.Element {
       {codeField}
       <Field
         label="Sicherungsdatei"
-        hint={maxUploadBytes ? `Dateiendung .ndbak, höchstens ${formatSize(maxUploadBytes)}.` : "Dateiendung .ndbak."}
+        hint={maxUploadBytes ? `Dateiendung .ndbak, höchstens ${uploadLimit}.` : "Dateiendung .ndbak."}
       >
         <input
           type="file"
@@ -568,13 +588,16 @@ export function RestoreFlow(props: RestoreFlowProps): JSX.Element {
       {file && (
         <p className="flex flex-wrap items-center gap-2 text-xs text-white/55">
           <FileUp size={14} />
-          <span className="break-all">{file.name}</span> · {formatSize(file.size)}
+          <span className="break-all">{file.name}</span> · {fileSize}
           {tooBig && <Badge tone="bad">zu groß</Badge>}
         </p>
       )}
-      {tooBig && maxUploadBytes !== undefined && (
+      {tooBig && maxUploadBytes !== undefined && file && (
         <p role="alert" className="text-xs text-red-300">
-          Die Datei ist größer als erlaubt ({formatSize(maxUploadBytes)}). Die Obergrenze lässt sich mit <code>NODVARD_DECK_RESTORE_MAX_UPLOAD_BYTES</code> anheben.
+          Die Datei ist größer als erlaubt. Erlaubt sind höchstens {uploadLimit}
+          {showExactSizes && ` (${maxUploadBytes} Bytes)`}. Die ausgewählte Datei ist {fileSize}
+          {showExactSizes && ` (${file.size} Bytes)`} groß.
+          {" "}Die Obergrenze lässt sich mit <code>NODVARD_DECK_RESTORE_MAX_UPLOAD_BYTES</code> anheben.
         </p>
       )}
       {needsAccountPassword && (

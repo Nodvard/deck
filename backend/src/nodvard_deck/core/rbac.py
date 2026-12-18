@@ -6,8 +6,8 @@ from collections.abc import Iterable
 
 
 def _split(permission: str) -> tuple[str, str | None]:
-    base, _, scope = permission.partition(":")
-    return base, (scope or None)
+    base, separator, scope = permission.partition(":")
+    return base, scope if separator else None
 
 
 def _scope_matches(granted_scope: str | None, required_scope: str | None) -> bool:
@@ -27,8 +27,12 @@ def _scope_matches(granted_scope: str | None, required_scope: str | None) -> boo
 def has_permission(granted: Iterable[str], required: str) -> bool:
     """Ob `required` durch mindestens eine der `granted`-Berechtigungen gedeckt ist."""
     req_base, req_scope = _split(required)
+    if req_scope == "":
+        return False
     for g in granted:
         g_base, g_scope = _split(g)
+        if g_scope == "":
+            continue
         if g_base == "*":
             return True
         if g_base != req_base:
@@ -79,7 +83,7 @@ def sees_other_users(permissions: Iterable[str]) -> bool:
     """Ob diese Rechte Benutzernamen anderer Konten zeigen: `users.read` oder ein `actions.approve`-Recht."""
     permissions = list(permissions)
     return has_permission(permissions, "users.read") or any(
-        permission.partition(":")[0] == "actions.approve" for permission in permissions
+        base == "actions.approve" and scope != "" for base, scope in map(_split, permissions)
     )
 
 

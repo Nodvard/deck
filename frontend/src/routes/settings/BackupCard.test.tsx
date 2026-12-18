@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { browserDownload, newPasswordProblem, protectedConfigChanges, recoveryKeyFile, type BackupOverview } from "../../lib/backups";
@@ -43,7 +43,7 @@ function mockApi(routes: Record<string, Handler>) {
     calls.push({ method, path, body });
     const handler = routes[`${method} ${path}`];
     if (!handler) throw new Error(`Unerwarteter Fetch: ${method} ${path}`);
-    const result = handler(body);
+    const result = await handler(body);
     if (result instanceof Response) return result;
     return result === undefined ? new Response(null, { status: 204 }) : new Response(JSON.stringify(result), { status: 200 });
   }));
@@ -61,6 +61,94 @@ const typeInto = (label: string, value: string) => fireEvent.change(screen.getBy
 
 beforeEach(() => setUser(true));
 afterEach(() => vi.restoreAllMocks());
+
+it("verlangt beim Sicherungsschlüssel den Zwei-Faktor-Code", async () => {
+  const calls = mockApi({
+    "GET /system/backups": () => overview(),
+    "GET /me": () => ({ totp_enabled: true }),
+    "PUT /system/backups/key": () => ({ key_id: "0123456789abcdef", recipient: "age1abc", recovery_key: RECOVERY }),
+  });
+  render(<BackupCard />);
+  fireEvent.click(await screen.findByRole("button", { name: "Sicherungspasswort festlegen" }));
+  const form = within(screen.getByLabelText("Neues Sicherungspasswort").closest("form")!);
+  typeInto("Neues Sicherungspasswort", "mein-sicheres-pw-1");
+  typeInto("Sicherungspasswort wiederholen", "mein-sicheres-pw-1");
+  typeInto("Anmeldepasswort zur Bestätigung", "konto-pw");
+  fireEvent.click(screen.getByRole("checkbox", { name: /Ich habe verstanden/ }));
+  await form.findByPlaceholderText("123456");
+  const submit = screen.getByRole("button", { name: "Passwort festlegen" });
+  expect(submit).toBeDisabled();
+  fireEvent.change(form.getByPlaceholderText("123456"), { target: { value: "123456" } });
+  fireEvent.click(submit);
+  await screen.findByTestId("recovery-key");
+  expect(calls.find((c) => c.method === "PUT")?.body).toEqual({
+    current_password: "konto-pw", password: "mein-sicheres-pw-1", totp_code: "123456",
+  });
+});
+
+it("fragt beim Sicherungsschlüssel nach einem fehlenden oder abgelehnten Code erneut", async () => {
+  let attempts = 0;
+  const calls = mockApi({
+    "GET /system/backups": () => overview(),
+    "GET /me": () => ({ totp_enabled: false }),
+    "PUT /system/backups/key": () => {
+      attempts += 1;
+      if (attempts === 1) return new Response(JSON.stringify({ detail: "Code fehlt.", code: "totp_missing" }), { status: 403 });
+      if (attempts === 2) return new Response(JSON.stringify({ detail: "Code stimmt nicht.", code: "totp_wrong" }), { status: 400 });
+      return { key_id: "0123456789abcdef", recipient: "age1abc", recovery_key: RECOVERY };
+    },
+  });
+  render(<BackupCard />);
+  fireEvent.click(await screen.findByRole("button", { name: "Sicherungspasswort festlegen" }));
+  const form = within(screen.getByLabelText("Neues Sicherungspasswort").closest("form")!);
+  typeInto("Neues Sicherungspasswort", "mein-sicheres-pw-1");
+  typeInto("Sicherungspasswort wiederholen", "mein-sicheres-pw-1");
+  typeInto("Anmeldepasswort zur Bestätigung", "konto-pw");
+  fireEvent.click(screen.getByRole("checkbox", { name: /Ich habe verstanden/ }));
+  fireEvent.click(form.getByRole("button", { name: "Passwort festlegen" }));
+  await form.findByText("Code fehlt.");
+  expect(form.getByLabelText("Anmeldepasswort zur Bestätigung")).toHaveValue("konto-pw");
+  fireEvent.change(await form.findByPlaceholderText("123456"), { target: { value: "111111" } });
+  fireEvent.click(form.getByRole("button", { name: "Passwort festlegen" }));
+  await form.findByText("Code stimmt nicht.");
+  expect(form.getByPlaceholderText("123456")).toHaveValue("");
+  expect(form.getByLabelText("Anmeldepasswort zur Bestätigung")).toHaveValue("konto-pw");
+  fireEvent.change(form.getByPlaceholderText("123456"), { target: { value: "222222" } });
+  fireEvent.click(form.getByRole("button", { name: "Passwort festlegen" }));
+  await screen.findByTestId("recovery-key");
+  expect(calls.filter((c) => c.method === "PUT").map((c) => c.body)).toEqual([
+    { current_password: "konto-pw", password: "mein-sicheres-pw-1" },
+    { current_password: "konto-pw", password: "mein-sicheres-pw-1", totp_code: "111111" },
+    { current_password: "konto-pw", password: "mein-sicheres-pw-1", totp_code: "222222" },
+  ]);
+});
+
+it("stellt nach dem Abbrechen das Anmeldepasswort nicht wieder her", async () => {
+  let respond!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => { respond = resolve; });
+  const calls = mockApi({
+    "GET /system/backups": () => overview(),
+    "GET /me": () => ({ totp_enabled: false }),
+    "PUT /system/backups/key": () => pending,
+  });
+  render(<BackupCard />);
+  fireEvent.click(await screen.findByRole("button", { name: "Sicherungspasswort festlegen" }));
+  typeInto("Neues Sicherungspasswort", "mein-sicheres-pw-1");
+  typeInto("Sicherungspasswort wiederholen", "mein-sicheres-pw-1");
+  typeInto("Anmeldepasswort zur Bestätigung", "konto-pw");
+  fireEvent.click(screen.getByRole("checkbox", { name: /Ich habe verstanden/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Passwort festlegen" }));
+  expect(calls.filter((call) => call.method === "PUT")).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "Abbrechen" }));
+  fireEvent.click(screen.getByRole("button", { name: "Sicherungspasswort festlegen" }));
+
+  await act(async () => {
+    respond(new Response(JSON.stringify({ detail: "Code fehlt.", code: "totp_missing" }), { status: 403 }));
+  });
+
+  expect(screen.getByLabelText("Anmeldepasswort zur Bestätigung")).toHaveValue("");
+  expect(screen.queryByText("Code fehlt.")).not.toBeInTheDocument();
+});
 
 describe("Hilfsfunktionen", () => {
   it("prüft neue Passwörter auf Länge und Wiederholung", () => {

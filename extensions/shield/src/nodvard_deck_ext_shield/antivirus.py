@@ -32,10 +32,6 @@ WATCH_PATHS = ["/tmp", "/var/tmp", "/dev/shm", "/home", "/root", "/opt"]  # nose
 # sich ständig, und clamscan lädt bei jedem Lauf die ganze Datenbank.
 WATCH_EXCLUDED = ["/dev/shm/qb-*"]  # nosec B108
 
-# clamdscan meldet eine zwischen `find` und Scan verschwundene Datei mit Code 2 und "ERROR: Can't access file ..." (1.0.5);
-# die übrigen sind trotzdem geprüft. Erweitertes grep-Muster für die erlaubten Zeilen: genau diese Meldung und Funde.
-_CLAMD_SKIP_OK = "^(ERROR|WARNING): Can.t access file | FOUND$"
-
 # Höchstens so viele neue Dateien prüft ein Wächterlauf (Laufzeit); den Rest meldet die Shell als `Skipped files: N`.
 WATCH_MAX_FILES = 2000
 # `clamscan --file-list` liest je Zeile höchstens 1023 Zeichen (`fgets(buff, 1024, ...)`); ein längerer Pfad zerfiele in
@@ -50,6 +46,30 @@ _ALWAYS_EXCLUDED = ["/proc", "/sys", "/dev", "/run", QUARANTINE_DIR]
 # brauchen dieselbe Marke (`build_*_command(..., mark=m)`, `parse_scan_output(..., m)`).
 _RC_MARK_RE = re.compile(r"@@scan-rc-[0-9a-f]{16}=")
 NO_ROOT = "@@noroot"
+NO_ROOT_UID = "@@noroot-uid"
+_UID_ERRORS = {
+    "empty": "Die Ausgabe war leer.",
+    "invalid": "Die letzte Ausgabezeile war keine gültige UID (Inhalt ausgeblendet).",
+    "failed": "Der Befehl wurde mit einem Fehler beendet.",
+}
+_ROOT_UID_V1 = (
+    "U=$(id -u 2>/dev/null) || U='!failed'; "
+    "U=$(printf '%s\\n' \"$U\" | awk 'NF {v=$0} END {"
+    'gsub(/^[ \\t]+|[ \\t\\r]+$/, "", v); '
+    'if (v == "!failed") print v; else if (v == "") print "!empty"; '
+    'else if (v ~ /^[0-9]+$/ && length(v) <= 10) print v; else print "!invalid"}'
+    "'); "
+)
+_UID_DIAGNOSE = f'case "$U" in !empty|!invalid|!failed) echo "{NO_ROOT_UID} ${{U#!}}";; esac; '
+_SSH_ROOT_UID_DIAGNOSE = f'case "$U" in 0|!*) ;; *) echo "{NO_ROOT_UID} $U";; esac; '
+_ROOT_UID = (
+    "U=$(id -u 2>/dev/null) || U='!failed'; "
+    "U=$(printf '%s\\n' \"$U\" | { R=; T=$(printf '\\t'); C=$(printf '\\r'); while IFS= read -r L; do "
+    'L=${L#"${L%%[! "$T"]*}"}; L=${L%"${L##*[! "$T$C"]}"}; '
+    '[ -z "$L" ] || R=$L; done; printf %s "$R"; }); '
+    'case "$U" in !failed) ;; "") U="!empty";; *[!0-9]*) U="!invalid";; '
+    '*) [ "${#U}" -le 10 ] || U="!invalid";; esac; '
+)
 NO_ROOT_HELPER = "@@noroot-helper"
 """Zusätzlich zu NO_ROOT: Auf dem Server liegt ein Hilfsskript, das nicht das mitgelieferte ist (`no_root_message`)."""
 NO_ROOT_HELPER_UNREADABLE = "@@noroot-helper-unreadable"
@@ -63,8 +83,7 @@ NO_ROOT_AS_ROOT = "@@noroot-as-root"
 HELPER_INSTALLED = "@@helper-installed"
 HELPER_NOT_INSTALLED = "@@helper-not-installed"
 NO_ROOT_MESSAGE = (
-    "Keine root-Rechte: Das Dashboard ist auf diesem Server nicht als root angemeldet und "
-    "darf sudo nicht ohne Passwort nutzen."
+    "Für diese Aktion braucht Deck root-Rechte oder die Hilfsskripte aus „Server für diesen Schlüssel einrichten“."
 )
 
 
@@ -72,10 +91,19 @@ def as_root(command: str, *, required: bool = True) -> str:
     """Führt `command` als root aus: direkt, wenn schon root, sonst über `sudo -n` (ohne Passwortabfrage).
 
     Geht beides nicht: bei `required` Abbruch mit NO_ROOT, sonst als normaler Benutzer (Scan nur lesbarer Dateien)."""
-    inner = shlex.quote(command)
-    fallback = f"sh -c {inner}" if not required else f"echo '{NO_ROOT}'; exit 126"
+    return _as_root(shlex.quote(command), required=required)
+
+
+def _as_root(inner: str, *, required: bool, helper_branch: str = "", matches: str | None = None) -> str:
+    if not required:
+        fallback = f"sh -c {inner}"
+    elif matches is None:
+        fallback = f"echo '{NO_ROOT}'; {_UID_DIAGNOSE}exit 126"
+    else:
+        fallback = _no_root_exit(matches)
     return (
-        f"if [ \"$(id -u)\" -eq 0 ]; then sh -c {inner}; "
+        _ROOT_UID + f'if [ "$U" = 0 ]; then sh -c {inner}; '
+        f"{helper_branch}"
         f"elif sudo -n true 2>/dev/null; then sudo -n sh -c {inner}; "
         f"else {fallback}; fi"
     )
@@ -107,11 +135,16 @@ HELPER_INSTALL_VERIFY_VERSION = 34
 HELPER_UPDATE_VERSION = 4
 """Ab dieser Version kennt das Hilfsskript `reboot`, `upgrade-start` und `upgrade-poll`."""
 HELPER_UPDATE_POLL_V31_SHA256 = "97b957bc450f0c9fec6db3f4a4f6618e39994fa35242e1c56a0b4486d6a13724"
+HELPER_UPDATE_POLL_V35_SHA256 = "84912122584917a3bdc2879db7149e6617229594ed18e00cfffc6d6bc555cf48"
+HELPER_UPDATE_POLL_V36_SHA256 = "c59c629a0fbbb447beedf58c0c58e74b6f48335479e94cb48296cd00b7d32272"
+HELPER_UPDATE_POLL_V42_SHA256 = "69d049ca85508508864e8803bbb97b0234efcb45239e18d6f6b1f16ceb245da4"
+HELPER_UPDATE_POLL_V43_SHA256 = "0148c39140979ee17f94a9450823393e102976f63807798c23592c80fbe238a7"
 HELPER_AUDIT_VERSION = 5
 """Ab dieser Version kennt das Hilfsskript `audit-start`, `audit-poll` und `audit-stop`."""
-HELPER_SCAN_VERSION = 6
-"""Ab dieser Version kennt das Hilfsskript `scan` und `watch`."""
-HELPER_QUICK_SCAN_VERSION = 42
+HELPER_SCAN_VERSION = 47
+"""Ab dieser Version meldet der Helfer unbekannte Scangrenzen und erhält Funde beim Ersatzscan."""
+HELPER_QUICK_SCAN_VERSION = 47
+HELPER_WATCH_VERSION = 47
 HELPER_QUARANTINE_VERSION = 8
 """Ab dieser Version verschiebt das Hilfsskript nur, was ClamAV selbst findet (zuerst am Ort, dann im Prüfordner), und
 legt nur an den Ort zurück, den es dabei hinterlegt hat (`restore <name>`), auch bei zwei gleichzeitigen Aufrufen mit
@@ -145,13 +178,6 @@ def helper_matches(*, update_poll: bool = False) -> str | None:
     return f"[ -x {helper} ] && {{ case {digest} in {'|'.join(allowed)}) true;; *) false;; esac; }}"
 
 
-def _no_root(required: bool, inner: str, matches: str) -> str:
-    """Letzter Zweig ohne root: als normaler Benutzer oder `_no_root_exit`."""
-    if not required:
-        return f"sh -c {inner}"
-    return _no_root_exit(matches)
-
-
 def _no_root_exit(matches: str, *, missing: bool = False) -> str:
     """NO_ROOT; liegt ein Hilfsskript da, das nicht das mitgelieferte ist, dazu `@@noroot-helper <Version aus seinem
     Text>` für `no_root_message`, bei einem unlesbaren `@@noroot-helper-unreadable`, mit `missing` bei gar keinem
@@ -161,7 +187,7 @@ def _no_root_exit(matches: str, *, missing: bool = False) -> str:
     return (
         f"echo '{NO_ROOT}'; if [ -e {helper} ] && ! {{ {matches}; }}; then if [ -r {helper} ]; then "
         f"echo \"{NO_ROOT_HELPER} $(sed -n 's/^HELPER_VERSION=//p' {helper} 2>/dev/null | head -n 1)\"; "
-        f"else echo '{NO_ROOT_HELPER_UNREADABLE}'; fi; {absent}fi; exit 126"
+        f"else echo '{NO_ROOT_HELPER_UNREADABLE}'; fi; {absent}fi; {_UID_DIAGNOSE}exit 126"
     )
 
 
@@ -179,21 +205,23 @@ def via_helper(
         return _helper_only(args, version, matches)
     if command is None:
         raise ValueError("Ohne helper_only braucht es den alten Befehl.")
-    if matches is None or HELPER_BUNDLED is None or HELPER_BUNDLED[0] < version:
-        return as_root(command, required=required)
-    helper = shlex.quote(HELPER)
-    inner = shlex.quote(command)
-    call = " ".join(shlex.quote(a) for a in args)
+    script = shlex.quote(command)
+    scan = bool(args) and args[0] in {"scan", "scan-clamd", "watch"}
+    inner = '"$1"' if scan else script
     # Zuerst die Prüfsumme, die der angemeldete Benutzer selbst liest: Ohne passendes Skript kein sudo-Aufruf (jeder
     # landet im Protokoll, ohne sudo-Recht sogar als Mail an root). `version` prüft danach, ob sudo das Skript erlaubt;
     # ohne Recht ist die Ausgabe leer, der Vergleich scheitert, und es geht auf dem alten Weg weiter.
-    return (
-        f"if [ \"$(id -u)\" -eq 0 ]; then sh -c {inner}; "
-        f"elif {matches} && [ \"$(sudo -n {helper} version 2>/dev/null)\" -ge {version} ] 2>/dev/null; then "
-        f"sudo -n {helper} {call}; "
-        f"elif sudo -n true 2>/dev/null; then sudo -n sh -c {inner}; "
-        f"else {_no_root(required, inner, matches)}; fi"
-    )
+    if matches is None or HELPER_BUNDLED is None or HELPER_BUNDLED[0] < version:
+        wrapped = _as_root(inner, required=required)
+    else:
+        helper = shlex.quote(HELPER)
+        call = " ".join(shlex.quote(a) for a in args)
+        helper_branch = (
+            f"elif {matches} && [ \"$(sudo -n {helper} version 2>/dev/null)\" -ge {version} ] 2>/dev/null; then "
+            f"sudo -n {helper} {call}; "
+        )
+        wrapped = _as_root(inner, required=required, helper_branch=helper_branch, matches=matches)
+    return f"run_scan() {{ {wrapped}; }}; run_scan {script}" if scan else wrapped
 
 
 HELPER_NOT_BUNDLED = ("In dieser Installation fehlt das mitgelieferte Hilfsskript von Nodvard Shield. Bitte Nodvard "
@@ -206,12 +234,22 @@ def _helper_only(args: Sequence[str], version: int, matches: str | None) -> str:
         raise ValueError(HELPER_NOT_BUNDLED)
     helper = shlex.quote(HELPER)
     call = " ".join(shlex.quote(a) for a in args)
+    diagnose = ""
+    if len(args) > 2 and args[0] == "ssh-hardening" and args[2] == "root":
+        diagnose = _SSH_ROOT_UID_DIAGNOSE
     return (
-        f"if [ \"$(id -u)\" -eq 0 ] && {matches}; then {helper} {call}; "
+        _ROOT_UID + f'if [ "$U" = 0 ] && {matches}; then {helper} {call}; '
         f"elif {matches} && [ \"$(sudo -n {helper} version 2>/dev/null)\" -ge {version} ] 2>/dev/null; then "
         f"sudo -n {helper} {call}; "
-        f"else {_no_root_exit(matches, missing=True)}; fi"
+        f"else {diagnose}{_no_root_exit(matches, missing=True)}; fi"
     )
+
+
+def helper_command_matches(proposed: Any, command: str) -> bool:
+    if proposed == command or proposed == command.replace(_ROOT_UID, _ROOT_UID_V1, 1):
+        return True
+    legacy = command.replace(_ROOT_UID, "", 1).replace('[ "$U" = 0 ]', '[ "$(id -u)" -eq 0 ]', 1)
+    return proposed == legacy.replace(_UID_DIAGNOSE, "").replace(_SSH_ROOT_UID_DIAGNOSE, "")
 
 
 def _packed_helper() -> str | None:
@@ -233,10 +271,10 @@ def helper_install_command() -> str | None:
         return None
     folder, helper = shlex.quote(posixpath.dirname(HELPER)), shlex.quote(HELPER)
     return (
-        'W() { [ ! -L "$1" ] && [ "$(stat -c %u "$1" 2>/dev/null)" = 0 ] || return 1; '
+        _ROOT_UID + 'W() { [ ! -L "$1" ] && [ "$(stat -c %u "$1" 2>/dev/null)" = 0 ] || return 1; '
         'M=$(stat -c %a "$1" 2>/dev/null) || return 1; case "$M" in ""|*[2367]|*[2367]?) return 1;; esac; return 0; }; '
         'WD() { P="$1"; while :; do W "$P" || return 1; [ "$P" = / ] && return 0; P=$(dirname "$P"); done; }; '
-        f'[ "$(id -u)" -eq 0 ] || exit 126; D={folder}; Y=; '
+        f'[ "$U" = 0 ] || {{ {_UID_DIAGNOSE}exit 126; }}; D={folder}; Y=; '
         'if WD "$(dirname "$D")" && [ ! -L "$D" ] && install -d -m 0755 -o root -g root "$D" && W "$D" && Y=$(mktemp) '
         f'&& printf %s {blob} | base64 -d 2>/dev/null | gzip -dc > "$Y" 2>/dev/null '
         f'&& [ "$(sha256sum < "$Y")" = "{HELPER_BUNDLED[1]}  -" ] '
@@ -260,7 +298,7 @@ def helper_inline_command(args: Sequence[str]) -> str | None:
     if blob is None:
         return None
     return (
-        '[ "$(id -u)" -eq 0 ] || exit 126; '
+        _ROOT_UID + f'[ "$U" = 0 ] || {{ {_UID_DIAGNOSE}exit 126; }}; '
         f"if S=$(printf %s {blob} | base64 -d 2>/dev/null | gzip -dc 2>/dev/null) "
         f"&& [ \"$(printf '%s\\n' \"$S\" | sha256sum)\" = \"{HELPER_BUNDLED[1]}  -\" ]; "
         f"then /bin/sh -c \"$S\" shield-root {' '.join(shlex.quote(a) for a in call)}; "
@@ -290,6 +328,8 @@ class HelperUse:
     async def call(self, run: Callable[[str], Awaitable[Any]], command: str, read: Sequence[str] | None = None) -> Any:
         result = await run(command)
         lines = strip_terminal_control_sequences(result.stdout or "").splitlines()
+        if any(line.startswith(NO_ROOT_UID + " ") for line in lines):
+            return result
         unusable = NO_ROOT_HELPER_MISSING in lines or any(line.split(" ")[0] == NO_ROOT_HELPER for line in lines)
         if not self.root or NO_ROOT not in lines or not unusable:
             return result
@@ -327,7 +367,15 @@ def no_root_message(output: str | None) -> str:
     """Die Meldung zu NO_ROOT: Liegt ein Hilfsskript auf dem Server, das nicht das mitgelieferte ist oder sich nicht lesen
     lässt, sagt sie das und verlangt „neu einrichten“. Sonst `NO_ROOT_MESSAGE`. Höchstens 200 Zeichen: Anzeigen mit
     einer Zeile schneiden sonst den Teil mit „neu einrichten“ ab."""
-    text = output or ""
+    text = strip_terminal_control_sequences(output or "")
+    for line in text.splitlines():
+        if line.startswith(NO_ROOT_UID + " "):
+            value = line[len(NO_ROOT_UID) + 1:]
+            detail = _UID_ERRORS.get(value)
+            if re.fullmatch(r"[0-9]{1,10}", value) and value != "0":
+                detail = f"Die UID war {value}, erwartet wurde 0."
+            if detail:
+                return f"Root-Prüfung „id -u“ fehlgeschlagen: {detail}"
     if HELPER_BUNDLED is not None and NO_ROOT_AS_ROOT in text.splitlines():
         return HELPER_ROOT_MESSAGE
     if HELPER_BUNDLED is not None and NO_ROOT_HELPER_MISSING in text.splitlines():
@@ -389,6 +437,8 @@ class ScanResult:
     hint: str | None = None
     # Die fehlende Endmarke zeigt einen Abbruch an. Die Fund-Zeilen können zusätzlich mehrdeutig sein.
     aborted: bool = False
+    # Der Scan ist unvollständig, aber seine Fundpfade dürfen einzeln vor der Quarantäne geprüft werden.
+    can_confirm_findings: bool = False
     # Der Abschnitt blieb teilweise ungeprüft, weitere Ordner können trotzdem geprüft werden.
     section_incomplete: bool = False
     # Auch bei einem insgesamt unsicheren Ergebnis können einzelne Funde eindeutig bestätigt sein.
@@ -400,6 +450,7 @@ class ScanResult:
     # ClamAV hat Pfade oder Fundzahlen ausgegeben, die sich nicht eindeutig zuordnen lassen.
     ambiguous_output: bool = False
     start_failed: bool = False
+    watch_batch: str | None = None
 
 
 def _q(value: str) -> str:
@@ -505,33 +556,70 @@ def scan_exclude_regex(folder: object) -> str | None:
     return f"^{escaped}(/|$)"
 
 
+def _helper_functions(names: Sequence[str]) -> str | None:
+    """Liest die benötigten Shell-Funktionen aus dem Hilfsskript."""
+    try:
+        text = HELPER_FILE.read_text(encoding="ascii")
+    except (OSError, UnicodeDecodeError):
+        return None
+    sections = re.split(r"(?m)(?=^[A-Za-z_]\w*\(\) [({]\n)", text)
+    parts = []
+    for name in names:
+        pattern = rf"{re.escape(name)}\(\) (?:{{\n.*\n}}|\(\n.*\n\)) # ende\n"
+        matches = [match.group(0) for part in sections if (match := re.match(pattern, part, re.DOTALL))]
+        if len(matches) != 1:
+            return None
+        parts.append(matches[0])
+    return "".join(parts)
+
+
+_SCAN_MEMORY = _helper_functions(("scan_memory",)) or ""
+_CLAMD_BATCH = _helper_functions(("clamd_batch",)) or ""
+_CLAMD_SCAN = _helper_functions(("clamd_scan", "scan_cleanup", "scan_tmp", "scan_find", "scan_files", "scan_quick")) or ""
+
+
 def build_scan_command(
     paths: list[str], *, max_filesize_mb: int = 50, exclude: list[str] | None = None, mark: str | None = None,
     use_clamd: bool = False,
 ) -> str:
-    """`clamscan` rekursiv, nur Funde ausgeben (`-i`), mit Zusammenfassung am Ende für die Dateizahl.
-
-    `mark`: Zufallsmarke des Laufs (`new_rc_mark()`), dieselbe geht an `parse_scan_output`; sonst wird eine gezogen."""
+    """Rekursiver Scan über clamd, sonst clamscan mit Speicherprüfung."""
     mark = _checked_mark(mark)
     excluded = [*_ALWAYS_EXCLUDED, *(exclude or [])]
     regexes = [regex for folder in excluded if (regex := scan_exclude_regex(folder))]
     roots = _resolve_roots_command(paths, mark)
     if use_clamd:
-        functions = _helper_functions(("scan_cleanup", "scan_tmp", "scan_find", "scan_files", "scan_quick", "watch_run"))
+        functions = _helper_functions(("scan_memory", "scan_cleanup", "scan_tmp", "scan_find", "scan_files",
+                                       "scan_quick", "watch_clamd", "watch_run"))
         if functions is None:
             raise ValueError("Die Scan-Funktionen des Hilfsskripts fehlen.")
         args = " ".join(_q(p) for p in [*regexes, "--", *paths])
         return (f"{roots}{functions}mark={_q(mark)}; mb={int(max_filesize_mb)}; "
                 f"hex={mark.removeprefix('@@scan-rc-').removesuffix('=')}; "
-                f"SCAN_CLAMD=1; TMPRUN=/run; scan_quick {args}")
+                f"TMPRUN=/run; scan_quick {args}")
 
     parts = ["clamscan", "-r", "-i", "--stdout", "--cross-fs=no" if paths == ["/"] else "",
              f"--max-filesize={max_filesize_mb}M", f"--max-scansize={max_filesize_mb * 4}M"]
     parts += [f"--exclude-dir={_q(regex)}" for regex in regexes]
-    parts += [_q(p) for p in paths]
+    parts += [_q(p if p.startswith("/") else f"./{p}") for p in paths]
     cmd = " ".join(p for p in parts if p)
-    # Der Rückgabecode wird angehängt, weil 1 hier "Fund" heißt und nicht Fehler.
-    return f'{roots}{cmd} 2>&1; echo "{mark}$?"'
+    tag = mark[len("@@scan-rc-"):]
+    args = " ".join(_q(p) for p in [tag, str(max_filesize_mb), *regexes, "--"])
+    # Der Daemon-Stapel erwartet absolute Pfade. find soll Verknüpfungen selbst verfolgen.
+    args += " " + " ".join(_q(p) if p.startswith("/") else '"${PWD%/}"/' + _q(p) for p in paths)
+    batch = 'sh -c ' + _q(_CLAMD_BATCH + 'clamd_batch "$@"') + ' sh'
+    functions = _helper_functions(("clamd_scan", "scan_tmp", "scan_find"))
+    if functions is None:
+        raise ValueError("Die Scan-Funktionen des Hilfsskripts fehlen.")
+    scan = functions.replace('/bin/sh "$SELF" clamd-batch', batch)
+    return (
+        _resolve_roots_command(paths, mark) + "TMPRUN=/run; ETCDIR=/etc; "
+        "RT_NL=$(printf '\\nx'); RT_NL=${RT_NL%x}; RT_CR=$(printf '\\r'); export ETCDIR RT_NL RT_CR; " + _SCAN_MEMORY + scan
+        + f'clamd_scan {args}; R=$?; '
+        'if [ "$R" -gt 1 ]; then '
+        f'echo "{_run_label(mark, "retry")}"; '
+        f'if scan_memory; then {cmd} 2>&1; R=$?; else R=2; fi; '
+        f'echo "{_run_label(mark, "fallback")}"; fi; echo "{mark}$R"'
+    )
 
 
 # Pfade mit Zeilenumbruch/Wagenrücklauf oder ab 1023 Bytes dürfen nicht in die `--file-list` (ein Pfad je Zeile,
@@ -543,27 +631,24 @@ _ODD_NAME_TEST = '\\( -path "*$NL*" -o -path "*$CR*" -o -path "$LONG" \\)'
 # X ist die Ausgabe, Y je Stapel "Rückgabecode Dateizahl". Die Argumente beginnen immer mit dem absoluten Startpfad von
 # `find`, nie mit `-`. Der Lauf ist selten und lädt die Datenbank neu, auch mit clamd: Richtigkeit geht vor Tempo.
 _ODD_NAME_SCAN = (
-    "sh -c 'o=$0; r=$1; shift; n=$#; clamscan -i --stdout --no-summary \"$@\" >> \"$o\" 2>&1; "
-    "echo \"$? $n\" >> \"$r\"' \"$X\" \"$Y\" {} +"
+    "sh -c " + _q(_SCAN_MEMORY + 'o=$0; r=$1; shift; n=$#; '
+                  '{ scan_memory && clamscan -i --stdout --no-summary "$@"; } >> "$o" 2>&1; '
+                  'echo "$? $n" >> "$r"') + ' "$X" "$Y" {} +'
 )
 # Rückgabecodes der Sonderläufe in den Gesamtcode (R): 127 (nicht installiert) vor 1 (Fund) vor allem anderen; ein
-# Fehler (2, Absturz ...) nur, wenn bisher alles sauber war oder nur Code 2 vorlag.
+# Fehler (2, Absturz ...) nur, wenn bisher alles sauber war oder nur Code 2 vorlag. Scheitert ein Sonderlauf ohne jede
+# Meldung, steht das als eigene Marke da, sonst verdeckten verschwundene Dateien des Hauptlaufs den Fehler.
 _ODD_NAME_MERGE = (
-    'T=0; while read -r r n; do T=$((T + ${n:-0})); case "$r" in 0) ;; '
+    'F=$R; [ -z "${C:-}" ] || F=0; T=0; E=0; while read -r r n; do T=$((T + ${n:-0})); case "$r" in 0) ;; '
     '1) [ "$R" -eq 127 ] || R=1;; '
-    '*) [ "$R" -eq 0 ] || [ "$R" -eq 2 ] && R=$r;; esac; done < "$Y"; '
+    '*) [ -s "$X" ] || E=$r; [ "$F" -gt 2 ] || F=$r; [ "$R" -eq 0 ] || [ "$R" -eq 2 ] && R=$r;; esac; done < "$Y"; '
     f'[ "$T" -eq 0 ] || echo "{_ODD_NAME_LABEL}: $T"; '
+    '[ "$R" -ne 1 ] || [ "$F" -le 1 ] || echo "@@scan-watch-error-$hex=$F"; '
+    '[ "$E" -eq 0 ] || echo "@@scan-odd-error-$hex=$E"; '
 )
-# Obergrenze: `awk` schreibt die ersten `WATCH_MAX_FILES` Pfade in die Liste und zählt den Rest in die Datei K; es liest
-# alles, damit `find` nie per SIGPIPE abbricht, bevor es Sondernamen übergibt (`head` wirft beim blockweisen Lesen
-# Zeilen weg). `Skipped files: N` steht hinter allen Dateinamen, der letzte Treffer gilt.
 _SKIPPED_LABEL = "Skipped files"
-_CAP_LIST = (
-    'L="$L" K="$K" awk \'NR <= ' + str(WATCH_MAX_FILES) + ' { print > ENVIRON["L"] } '
-    'END { print (NR > ' + str(WATCH_MAX_FILES) + ' ? NR - ' + str(WATCH_MAX_FILES) + ' : 0) > ENVIRON["K"] }\''
-)
 _SKIPPED_REPORT = (
-    'S=$(tr -cd 0-9 < "$K"); [ "${S:-0}" -eq 0 ] || ' + f'echo "{_SKIPPED_LABEL}: $S"; '
+    'read -r S walk_failed < "$K"; [ "${S:-0}" -eq 0 ] || ' + f'echo "{_SKIPPED_LABEL}: $S"; '
 )
 
 
@@ -588,9 +673,13 @@ def _prune_expression(folders: list[str]) -> str:
     return f"\\( {' -o '.join(tests)} \\) -prune -o " if tests else ""
 
 
+_WATCH_CLAMD = _helper_functions(("watch_clamd",)) or ""
+_WATCH_LIST = _helper_functions(("watch_list", "watch_state", "watch_save")) or ""
+
+
 def build_watch_command(
     paths: list[str], *, minutes: int, max_filesize_mb: int = 50, exclude: list[str] | None = None,
-    use_clamd: bool = False, mark: str | None = None, skip_folders: list[str] | None = None,
+    use_clamd: bool = False, mark: str | None = None, skip_folders: list[str] | None = None, resume: str | None = None,
 ) -> str:
     """Der kurze Wächter-Lauf: prüft nur Dateien, die in den letzten `minutes` Minuten neu oder geändert wurden.
 
@@ -598,47 +687,56 @@ def build_watch_command(
     mark = _checked_mark(mark)
     finds = " ".join(_q(p) for p in paths)
     skip = " ".join(f"-not -path {_q(p)}" for p in (WATCH_EXCLUDED if exclude is None else exclude))
-    clamscan = 'clamscan -i --stdout --file-list="$L" 2>&1; R=$?'
+    scope = " ".join(_q(p) for p in [
+        str(int(max_filesize_mb)), skip, _prune_expression(skip_folders or []), "--", *paths,
+    ])
+    clamscan = 'scan_memory && clamscan -i --stdout --file-list="$L" 2>&1; R=$?'
+    # Was clamd als verschwunden meldet und die Shell bestätigt hat, zählt nicht als geprüft.
     if use_clamd:
-        # Antwortet clamd (`--ping 1`), prüft der Wächter über ihn (`--fdpass`), sonst mit clamscan. Nur ein sauberer
-        # Lauf zählt: Code 0, oder 1/2 mit nur `_CLAMD_SKIP_OK` (verschwundene Dateien sind Alltag). Alles andere wird
-        # mit clamscan wiederholt: Code 1 kommt auch mit späteren Verbindungsfehlern, die Dateien danach blieben ungeprüft.
         scan = (
-            'C=; if clamdscan --ping 1 >/dev/null 2>&1; then '
-            'O=$(clamdscan --fdpass --no-summary -i --file-list="$L" 2>&1); R=$?; '
-            'if [ "$R" -eq 0 ] || { [ "$R" -le 2 ] && '
-            "! printf '%s\\n' \"$O\" | grep -qvE '" + _CLAMD_SKIP_OK + "'; }; then "
-            'C=1; [ -z "$O" ] || printf \'%s\\n\' "$O"; '
-            'echo "Scanned files: $(wc -l < "$L" | tr -d \' \')"; fi; fi; '
-            f'if [ -z "$C" ]; then {clamscan}; fi'
+            'C=; if clamdscan --ping 1 >/dev/null 2>&1 && O=$(mktemp -p /run 2>/dev/null || mktemp); then '
+            + _WATCH_CLAMD
+            + 'if watch_clamd; then '
+            'C=1; G=$(grep -c "^ERROR: Can\'t access file /" "$O"); '
+            'echo "Scanned files: $(($(wc -l < "$L") - G))"; '
+            '[ "$G" -eq 0 ] || echo "@@scan-watch-gone-$hex=$G"; fi; fi; '
+            'if [ -z "$C" ]; then '
+            # Sonderdateien gelten auch im Ersatzlauf.
+            f'if [ -n "$O" ]; then echo "{_run_label(mark, "retry")}"; cat "$X"; fi; '
+            f'{clamscan}; echo "{_run_label(mark, "fallback")}"; fi'
         )
     else:
-        scan = clamscan
+        scan = f'{clamscan}; echo "{_run_label(mark, "watch-standalone")}"'
     return (
         # Die Dateiliste darf nicht selbst ein Treffer sein: `mktemp` legt sie ohne TMPDIR (über SSH/sudo nie gesetzt)
         # im überwachten /tmp an, clamscan liefe bei jedem Lauf. Darum /run (nur root, nie überwacht), und `find`
         # schließt die vier Dateien (L, X, Y, K) zusätzlich aus.
-        _resolve_roots_command(paths, mark)
-        # Beendet das Zeitlimit den Lauf (`guard_command`, erst TERM), bleiben die vier Dateien nicht liegen.
-        + "trap 'rm -f \"$L\" \"$X\" \"$Y\" \"$K\" 2>/dev/null; exit 143' TERM; "
+        _resolve_roots_command(paths, mark) + _SCAN_MEMORY + _WATCH_LIST
+        + f"hex={mark[len('@@scan-rc-'):-1]}; WACK={_q(resume or '')}; WBASE=; WNEXT=; "
+        'if [ "${LOCK_RC:-1}" -eq 0 ]; then WBASE="$SHIELD_SCAN_LOCK.watch"; fi; '
+        + "O=; trap 'rm -f \"$L\" \"$X\" \"$Y\" \"$K\" ${O:+\"$O\"} ${WNEXT:+\"$WNEXT\"} 2>/dev/null; exit 143' TERM; "
         "L=$(mktemp -p /run 2>/dev/null || mktemp); X=$(mktemp -p /run 2>/dev/null || mktemp); "
         "Y=$(mktemp -p /run 2>/dev/null || mktemp); K=$(mktemp -p /run 2>/dev/null || mktemp); "
+        f"watch_state {scope}; "
         # LONG: 1023 `?` und ein `*`; `find` läuft mit `LC_ALL=C`, damit ein `?` ein Byte trifft und kein Zeichen.
         f"LONG=$(printf '%0{_LONG_PATH_BYTES}d' 0 | tr 0 '?'); LONG=\"$LONG*\"; "
         # `-H`: Ein Ordner, der selbst eine Verknüpfung ist (`/home` -> `/data/home`), wird durchsucht, nicht übergangen.
-        f"LC_ALL=C find -H {finds} -xdev {_prune_expression(skip_folders or [])}"
+        f"{{ LC_ALL=C find -H {finds} -xdev {_prune_expression(skip_folders or [])}"
         # Auch `-cmin`: Wer per Freigabe (Samba, Nextcloud-Sync, `cp -p`, `rsync -a`) kopiert, behält die alte Änderungszeit
         # (mtime); die Zeit des Eintrags (ctime) setzt das System beim Anlegen und lässt sich nicht vorgeben.
         f"-type f \\( -mmin -{int(minutes)} -o -cmin -{int(minutes)} \\) -size -{int(max_filesize_mb)}M "
         f"-not -path {_q(QUARANTINE_DIR + '/*')} {skip} -not -path \"$L\" -not -path \"$X\" -not -path \"$Y\" "
-        f"-not -path \"$K\" \\( {_ODD_NAME_TEST} -exec {_ODD_NAME_SCAN} -o -print \\) 2>/dev/null "
-        f"| {_CAP_LIST}; "
+        f"-not -path \"$K\" -not -path \"$WBASE.*\" \\( {_ODD_NAME_TEST} -exec {_ODD_NAME_SCAN} "
+        f"-o -printf '%C@ %D:%i %p\\n' \\) 2>/dev/null || echo '!'; }} | watch_list || {{ "
+        f'cat "$X"; rm -f "$L" "$X" "$Y" "$K" ${{WNEXT:+"$WNEXT"}}; '
+        f'echo "{_run_label(mark, "watch-list-failed")}"; echo "@@scan-rc-$hex=2"; exit 0; }}; '
         'cat "$X"; '
         f"if [ -s \"$L\" ]; then {scan}; "
         f"else echo 'Scanned files: 0'; R=0; fi; "
         + _ODD_NAME_MERGE
         + _SKIPPED_REPORT
-        + f'rm -f "$L" "$X" "$Y" "$K"; echo "{mark}$R"'
+        + f'[ "$walk_failed" -eq 0 ] || echo "{_run_label(mark, "watch-list-failed")}"; '
+        + 'watch_save; rm -f "$L" "$X" "$Y" "$K" ${O:+"$O"} ${WNEXT:+"$WNEXT"}; ' + f'echo "{mark}$R"'
     )
 
 
@@ -696,10 +794,11 @@ def guard_command(
         'if [ -d "$D" ] && [ ! -L "$D" ] '
         '&& case "$(stat -c %u:%a "$D" 2>/dev/null)" in "$(id -u):700"|"$(id -u):2700") true;; *) false;; esac '
         '&& (: >> "$D/$N") 2>/dev/null; then F="$D/$N"; fi; fi;; esac; '
-        f"P=; [ -z \"$F\" ] || P='{take}; [ $? -ne 1 ] || {{ echo \"{busy}\"; exit 0; }}; '; "
+        f"P='LOCK_RC=1; '; [ -z \"$F\" ] || P='{take}; LOCK_RC=$?; "
+        f'[ "$LOCK_RC" -ne 1 ] || {{ echo "{busy}"; exit 0; }}; \' ; '
         'T=; case "$(timeout --version 2>/dev/null)" in *coreutils*) '
         f'timeout -k 1 5 sh -c : 2>/dev/null && T="timeout -k {KILL_AFTER_S} {limit}";; esac; '
-        f'$T sh -c "$P"{_q(command)} 9>>"${{F:-/dev/null}}"; R=$?; '
+        f'SHIELD_SCAN_LOCK="$F" $T sh -c "$P"{_q(command)} 9>>"${{F:-/dev/null}}"; R=$?; '
         f'if [ -n "$T" ] && {{ [ "$R" -eq 124 ] || [ "$R" -eq 137 ]; }}; then echo "{late}"; fi'
     )
 
@@ -732,7 +831,7 @@ def scan_helper_args(
 
 def watch_helper_args(
     paths: list[str], *, minutes: int, max_filesize_mb: int, use_clamd: bool, mark: str,
-    skip_folders: list[str] | None, limit_s: int,
+    skip_folders: list[str] | None, limit_s: int, resume: str | None = None,
 ) -> list[str] | None:
     """Derselbe Lauf wie `guard_command(build_watch_command(...), ...)` (mit dem Standard für `exclude`) als Aufruf
     von `shield-root watch` (ab Version 6), oder `None`. Die Ordner gehen fertig als Muster für `find -path` mit."""
@@ -740,7 +839,8 @@ def watch_helper_args(
     if not _helper_scan_ok(paths, mark, numbers):
         return None
     skips = [_find_literal(f) for f in (exclude_folder(e) for e in (skip_folders or [])) if f is not None]
-    return ["watch", mark, *map(str, numbers), "1" if use_clamd else "0", *skips, "--", *paths]
+    continuation = [f"resume={resume}"] if resume is not None else []
+    return ["watch", mark, *map(str, numbers), "1" if use_clamd else "0", *continuation, *skips, "--", *paths]
 
 
 _FOUND_RE = re.compile(r"^(?P<path>/.*): (?P<sig>.+) FOUND$")
@@ -833,16 +933,30 @@ def duration_text(seconds: float) -> str:
     return f"{total} Sekunden"
 
 
-def timeout_message(limit_s: int | None = None) -> str:
+def timeout_message(limit_s: int | None = None, *, kind: str = "quick") -> str:
     """Text, wenn `timeout` auf dem Server den Lauf beendet hat; `limit_s` ist das Dashboard-Zeitlimit dieser Art."""
     when = f" nach etwa {duration_text(limit_s)}" if limit_s else ""
-    return f"Zeitüberschreitung: Der Scan hat zu lange gebraucht und wurde{when} auf dem Server beendet. {SCAN_TIMEOUT_HELP}"
+    return f"Zeitüberschreitung: Der Scan hat zu lange gebraucht und wurde{when} auf dem Server beendet. {scan_timeout_help(kind)}"
 
 
+SCAN_REST_UNCHECKED = "Der Rest ist ungeprüft."
 SCAN_TIMEOUT_HELP = (
-    "Der Rest ist ungeprüft. Trage große Ordner unter „Ausgenommene Ordner“ ein oder passe „Ordner für den Schnellscan“ "
+    f"{SCAN_REST_UNCHECKED} Trage große Ordner unter „Ausgenommene Ordner“ ein oder passe „Ordner für den Schnellscan“ "
     "an. Du kannst auch „Zeitlimit für den Schnellscan“ erhöhen und den Schnellscan erneut starten."
 )
+
+
+def scan_timeout_help(kind: str) -> str:
+    if kind == "quick":
+        return SCAN_TIMEOUT_HELP
+    if kind == "deep":
+        return (
+            "Der Rest ist ungeprüft. Trage große Ordner unter „Ausgenommene Ordner“ ein oder erhöhe "
+            "„Zeitlimit für den Tiefenscan“ auf bis zu 168 Stunden und starte den Tiefenscan erneut."
+        )
+    return "Der Rest ist ungeprüft. Prüfe kleinere Ordner einzeln oder trage große Ordner unter „Ausgenommene Ordner“ ein."
+
+
 SCAN_MEMORY_MESSAGE = (
     "Schnellscan nicht gestartet: Für eine eigene ClamAV-Datenbank ist zu wenig Arbeitsspeicher verfügbar "
     "(mindestens 2 GB insgesamt und etwa 1,2 GB frei nötig). Bitte Speicher freigeben oder den täglichen Schnellscan "
@@ -850,16 +964,19 @@ SCAN_MEMORY_MESSAGE = (
 )
 SCAN_CLAMD_INCOMPLETE_MESSAGE = (
     "Schnellscan unvollständig: Shield konnte nicht bestätigen, welche Dateien der ClamAV-Dienst vollständig geprüft "
-    "hat. Für eine vollständige Prüfung mit eigener ClamAV-Datenbank ist zu wenig Arbeitsspeicher verfügbar."
+    "hat."
+)
+_SCAN_CLAMD_INCOMPLETE_MEMORY = (
+    "Für eine vollständige Prüfung mit eigener ClamAV-Datenbank ist zu wenig Arbeitsspeicher verfügbar."
 )
 SCAN_ROOT_UNAVAILABLE_MESSAGE = "Schnellscan unvollständig: Mindestens ein Scanpfad ist nicht erreichbar."
 
 
-def aborted_message(limit_s: int | None = None, *, reason: str | None = None) -> str:
+def aborted_message(limit_s: int | None = None, *, reason: str | None = None, kind: str = "quick") -> str:
     """Hinweis zu Funden eines Scans, der vor der Endmarke abbrach; der Tipp nur beim Zeitlimit."""
     when = f" nach etwa {duration_text(limit_s)}" if limit_s else ""
     text = (
-        f"Der Scan wurde{when} abgebrochen, bevor er fertig war. Der Rest ist ungeprüft. "
+        f"Der Scan wurde{when} abgebrochen, bevor er fertig war. {SCAN_REST_UNCHECKED} "
         "Es wurde nichts automatisch verschoben."
     )
     if reason:
@@ -867,7 +984,7 @@ def aborted_message(limit_s: int | None = None, *, reason: str | None = None) ->
     elif not limit_s:
         text += " Der Grund ist unbekannt."
     if limit_s:
-        text += f" {SCAN_TIMEOUT_HELP}"
+        text += f" {scan_timeout_help(kind)}"
     return text
 
 
@@ -877,9 +994,24 @@ BUSY_MESSAGE = (
 )
 UNKNOWN_ABORT_MESSAGE = "Der Scan wurde abgebrochen, bevor er fertig war. Der Grund ist unbekannt."
 CONNECTION_LOST_MESSAGE = "Scan fehlgeschlagen: Die Verbindung zum Server ist abgebrochen, bevor der Scan fertig war."
+CLAMD_FALLBACK_MESSAGE = (
+    "clamd konnte den Scan nicht abschließen oder seine Größenlimits waren nicht verfügbar. "
+    "Shield verwendet clamscan, wenn genug Arbeitsspeicher frei ist. "
+    "Bitte den Virenschutzdienst, seine Konfiguration und den Zugriff auf seinen Socket prüfen."
+)
+CLAMD_LIMITS_UNVERIFIED_MESSAGE = (
+    "Der Scan ist unvollständig: Die wirksamen Größenlimits von clamd sind unbekannt. "
+    "Wie viele Dateien geprüft wurden, lässt sich deshalb nicht feststellen."
+)
+SCAN_MEMORY_ERRORS = (
+    "Scan fehlgeschlagen: ERROR: Freier Arbeitsspeicher nicht feststellbar. clamscan wurde nicht gestartet.",
+    "Scan fehlgeschlagen: ERROR: Zu wenig freier Arbeitsspeicher: clamscan braucht mindestens 1536 MiB. "
+    "Bitte clamd starten oder Arbeitsspeicher freigeben.",
+)
 AMBIGUOUS_FINDINGS_HINT = (
     "Die Meldung von ClamAV ist nicht eindeutig lesbar (zum Beispiel ein Zeilenumbruch im Dateinamen)."
 )
+CLAMD_UNCONFIRMED_HINT = "clamd meldete Funde, die der Ersatzscan nicht eindeutig bestätigt hat."
 
 
 def _has_label(lines: list[str], mark: str | None, word: str) -> bool:
@@ -899,9 +1031,15 @@ NOT_INSTALLED_MESSAGE = "ClamAV ist auf diesem Server nicht installiert."
 SKIPPED_PREFIX = f"Der Wächter hat nur {WATCH_MAX_FILES} von "
 
 
-def skipped_message(skipped: int, *, moved: bool = False) -> str:
+def skipped_message(skipped: int, *, moved: bool = False, batch_saved: bool = True, scan_failed: bool = False) -> str:
     """Hinweis, wenn der Wächter wegen der Obergrenze nicht alle neuen Dateien geprüft hat."""
-    text = f"{SKIPPED_PREFIX}{WATCH_MAX_FILES + skipped} neuen Dateien geprüft, der Rest blieb ungeprüft."
+    if scan_failed:
+        rest = "blieb 1 weitere Datei" if skipped == 1 else f"blieben {skipped} weitere Dateien"
+        text = f"Wegen des Dateilimits {rest} ungeprüft."
+    else:
+        text = f"{SKIPPED_PREFIX}{WATCH_MAX_FILES + skipped} neuen Dateien geprüft, der Rest blieb ungeprüft."
+    if not batch_saved:
+        text += " Ohne gespeicherten Fortschritt können diese Dateien aus dem Suchfenster fallen."
     if moved:
         text += " Es wurde nichts automatisch verschoben."
     return text + " Bitte einen Schnell- oder Tiefenscan starten."
@@ -959,13 +1097,67 @@ def _split_resolved_roots(body: str, roots: list[str], mark: str | None) -> tupl
     return resolved, "\n".join(lines[len(roots):])
 
 
+def complete_lines(output: str) -> str:
+    """Die Ausgabe bis zur letzten vollständigen Zeile: Bei einem abgebrochenen Lauf kann die angefangene letzte Zeile
+    eine gekürzte Abschlussmarke sein, aus `=127` würde sonst der Fundcode `=1`."""
+    return output[: output.rfind("\n") + 1]
+
+
 def parse_scan_output(
     output: str, mark: str | None = None, roots: list[str] | None = None, limit_s: int | None = None,
-    abort_reason: str | None = None,
+    abort_reason: str | None = None, *, kind: str = "quick",
 ) -> ScanResult:
-    """Wertet die Ausgabe von `build_scan_command` / `build_watch_command` aus.
+    """Wertet den Scan aus und erhält Funde aus einem abgebrochenen Daemon-Lauf."""
+    retry = re.search(rf"^{_scan_label_pattern(mark, 'retry')}\r?$", output, re.MULTILINE)
+    if retry is None:
+        return _parse_scan_legacy(output, mark, roots, limit_s, abort_reason, kind=kind)
+    resolved, _ = _split_resolved_roots(output, roots or [], mark)
+    check_roots = [*roots, *resolved] if roots is not None else None
+    first_output = output[:retry.start()]
+    partial = _parse_scan_attempt(
+        first_output, mark, check_roots, limit_s, abort_reason, kind=kind, allow_path_errors=True,
+    )
+    fallback = _parse_scan_attempt(
+        output[retry.end():], mark, check_roots, limit_s, abort_reason, kind=kind,
+        require_complete=partial.status == "infected",
+        root_unavailable=_has_label(first_output.split("\n"), mark, "root-unavailable"),
+    )
+    if partial.status != "infected":
+        return fallback
+    if (
+        fallback.status == "infected" and not fallback.unreliable and partial.aborted and not partial.ambiguous_output
+        and set(partial.findings) <= set(fallback.findings)
+    ):
+        return fallback
 
-    Sie enthält Dateinamen vom Server, ClamAV schreibt sie unverändert hin: Ein Name darf die Auswertung nie steuern."""
+    findings = list(dict.fromkeys([*partial.findings, *fallback.findings]))
+    capped = fallback.error is not None and fallback.error.startswith(SKIPPED_PREFIX)
+    aborted = (fallback.status == "error" and not capped) or fallback.aborted
+    hint = f"{CLAMD_UNCONFIRMED_HINT} Es wurde nichts automatisch verschoben."
+    if fallback.error and not capped:
+        hint = f"{fallback.error} {SCAN_REST_UNCHECKED} Es wurde nichts automatisch verschoben."
+    elif fallback.aborted and fallback.hint:
+        hint = fallback.hint
+    ambiguous_output = partial.ambiguous_output or fallback.ambiguous_output
+    if ambiguous_output and AMBIGUOUS_FINDINGS_HINT not in hint:
+        hint = f"{hint} {AMBIGUOUS_FINDINGS_HINT} Bitte auf dem Server nachsehen."
+    return ScanResult(
+        status="infected", files_scanned=fallback.files_scanned, findings=findings, errors=fallback.errors,
+        infected=max(partial.infected, fallback.infected, len(findings)), unreliable=True,
+        paths_unsure=True, hint=hint, aborted=aborted, abort_reason=fallback.abort_reason,
+        section_incomplete=fallback.section_incomplete, confirmed_paths=fallback.confirmed_paths,
+        skipped=fallback.skipped, ambiguous_output=ambiguous_output, watch_batch=fallback.watch_batch,
+    )
+
+
+def _scan_label_pattern(mark: str | None, word: str) -> str:
+    return rf"@@scan-{word}-[0-9a-f]{{16}}" if mark is None else re.escape(_run_label(mark, word))
+
+
+def _parse_scan_legacy(
+    output: str, mark: str | None, roots: list[str] | None, limit_s: int | None, abort_reason: str | None,
+    *, kind: str,
+) -> ScanResult:
     check_roots = None
     if roots is not None:
         # Nur die Wurzeln selbst dürfen aufgelöst werden. Ein Link innerhalb einer Wurzel erweitert sie nicht.
@@ -975,9 +1167,9 @@ def parse_scan_output(
     label = re.escape(_run_label(mark, "clamd-fallback")) if mark else r"@@scan-clamd-fallback-[0-9a-f]{16}"
     boundary = re.search(rf"^{label}\r?\n", output, re.MULTILINE)
     if boundary is None:
-        return _parse_scan_attempt(output, mark, check_roots, limit_s, abort_reason)
-    first = _parse_scan_attempt(output[:boundary.start()], mark, check_roots, limit_s, abort_reason)
-    result = _parse_scan_attempt(output[boundary.end():], mark, check_roots, limit_s, abort_reason)
+        return _parse_scan_attempt(output, mark, check_roots, limit_s, abort_reason, kind=kind)
+    first = _parse_scan_attempt(output[:boundary.start()], mark, check_roots, limit_s, abort_reason, kind=kind)
+    result = _parse_scan_attempt(output[boundary.end():], mark, check_roots, limit_s, abort_reason, kind=kind)
     confirmed_paths = {path for path, _ in result.findings}
     unconfirmed = [(path, sig) for path, sig in first.findings if path not in confirmed_paths]
     if unconfirmed or (first.infected and not first.findings):
@@ -994,7 +1186,8 @@ def parse_scan_output(
 
 def _parse_scan_attempt(
     output: str, mark: str | None, check_roots: list[str] | None, limit_s: int | None,
-    abort_reason: str | None = None,
+    abort_reason: str | None = None, *, kind: str = "quick",
+    allow_path_errors: bool = False, require_complete: bool = False, root_unavailable: bool = False,
 ) -> ScanResult:
     # ClamAV 1.0.5 gibt Zeilenumbruch, Wagenrücklauf, Seitenvorschub und ESC im Namen roh aus. Es zählt der letzte
     # Treffer der Marke am Zeilenanfang (die echte steht ganz am Ende, ein Dateiname mit Marke davor versteckt nichts);
@@ -1009,7 +1202,8 @@ def _parse_scan_attempt(
         return ScanResult(status="error", error=NOT_INSTALLED_MESSAGE)
 
     findings: list[tuple[str, str]] = []
-    errors: list[str] = []
+    used_fallback = _has_label(body.split("\n"), mark, "fallback")
+    errors: list[str] = [CLAMD_FALLBACK_MESSAGE] if used_fallback else []
     found_lines = 0  # Zeilen, die auf " FOUND" enden (auch unlesbare und eingeschmuggelte)
     unreadable_findings = 0
     stray = 0  # Zeilen mit Pfad am Anfang, die kein Fund sind
@@ -1017,6 +1211,16 @@ def _parse_scan_attempt(
     summary_infected: int | None = None
     odd_names = 0
     skipped = 0
+    size_skipped = 0
+    size_pattern = re.compile(_scan_label_pattern(mark, "size-skipped") + r"=([0-9]+)")
+    batch_pattern = re.compile(_scan_label_pattern(mark, "watch-batch") + r"=([0-9]+)")
+    watch_error_pattern = re.compile(_scan_label_pattern(mark, "watch-error") + r"=([0-9]{1,3})")
+    odd_error_pattern = re.compile(_scan_label_pattern(mark, "odd-error") + r"=([0-9]{1,3})")
+    watch_gone_pattern = re.compile(_scan_label_pattern(mark, "watch-gone") + r"=([0-9]+)")
+    batch_size = None
+    watch_error_rc = 0
+    odd_error_rc = 0
+    watch_gone = 0
     access_errors: list[str] = []  # Pfade aus "kann Datei nicht lesen"-Meldungen
     gone_paths: list[str] = []  # Pfade aus Meldungen "Datei verschwunden / keine normale Datei mehr"
     gone_lines: set[str] = set()  # die Meldungen selbst (für den Grund eines Fehlers)
@@ -1047,12 +1251,13 @@ def _parse_scan_attempt(
             else:
                 findings.append((path, m.group("sig")))
         elif line.startswith("/"):
-            # Mit `-i` schreibt ClamAV Pfade nur in Fund-Zeilen; der Anfang eines Fundes mit Zeilenumbruch im Namen
-            # ("/tmp/q") beginnt immer mit dem Pfad des gescannten Ordners.
-            stray += 1
+            # Vor dem Ersatzscan darf clamd Pfadfehler melden. Andere Zeilen können Teile eines Dateinamens sein.
+            tail = _ACCESS_ERROR_TAIL_RE.match(line) if line.endswith(" ERROR") else None
+            if not (allow_path_errors and tail):
+                stray += 1
             shell_not_found = shell_not_found or bool(_NOT_INSTALLED_RE.match(line))
             if line.endswith(" ERROR"):
-                if (tail := _ACCESS_ERROR_TAIL_RE.match(line)) is not None:
+                if tail is not None:
                     access_errors.append(tail.group("path"))
             elif not is_found_line:
                 # clamscan: `perror` vor "WARNING: <Pfad>: Can't access file" ("<Pfad>: No such file or directory")
@@ -1094,6 +1299,16 @@ def _parse_scan_attempt(
             odd_names = int(summary.group(1))  # steht als Letztes vor der Marke, nach allen Namen
         elif (summary := _SKIPPED_RE.match(line)) is not None:
             skipped = int(summary.group(1))  # ebenso: die letzte Zeile gilt, die echte steht direkt vor der Marke
+        elif (summary := size_pattern.fullmatch(line)) is not None:
+            size_skipped = int(summary.group(1))
+        elif (summary := batch_pattern.fullmatch(line)) is not None:
+            batch_size = int(summary.group(1))
+        elif (summary := watch_error_pattern.fullmatch(line)) is not None:
+            watch_error_rc = int(summary.group(1))
+        elif (summary := odd_error_pattern.fullmatch(line)) is not None:
+            odd_error_rc = int(summary.group(1))
+        elif (summary := watch_gone_pattern.fullmatch(line)) is not None:
+            watch_gone = int(summary.group(1))
         elif (summary := _TOTAL_ERRORS_RE.match(line)) is not None:
             total_errors = int(summary.group(1))
         else:
@@ -1117,6 +1332,9 @@ def _parse_scan_attempt(
     summary_files = files
     if odd_names:
         files = (files or 0) + odd_names
+    limits_unverified = _has_label(nonblank, mark, "limits-unverified")
+    if limits_unverified:
+        files = None
 
     # Pfade, die nicht zu den gescannten Wurzeln passen, stammen aus einem Dateinamen (oder einem Bruchstück davon):
     # Fund und Lauf sind `unreliable`, ein Lauf mit Code 2 gilt nicht als sauber. Zweite Absicherung hinter der
@@ -1127,18 +1345,61 @@ def _parse_scan_attempt(
     )
     # Nicht alle neuen Dateien geprüft (Obergrenze des Wächters): nie "sauber", nie automatisch verschieben.
     daemon_incomplete = rc is None and _has_label(nonblank, mark, "clamd-incomplete")
-    root_error = SCAN_ROOT_UNAVAILABLE_MESSAGE if _has_label(nonblank, mark, "root-unavailable") else None
-    daemon_error = " ".join(filter(None, (root_error, SCAN_CLAMD_INCOMPLETE_MESSAGE))) if daemon_incomplete else None
-    incomplete = skipped_message(skipped) if skipped else None
+    root_unavailable = root_unavailable or _has_label(nonblank, mark, "root-unavailable")
+    root_error = SCAN_ROOT_UNAVAILABLE_MESSAGE if root_unavailable else None
+    memory_error = next(
+        (error for error in SCAN_MEMORY_ERRORS if error.removeprefix("Scan fehlgeschlagen: ") in errors), None,
+    )
+    daemon_error = None
+    if daemon_incomplete:
+        detail = memory_error or _SCAN_CLAMD_INCOMPLETE_MEMORY
+        daemon_error = " ".join(filter(None, (root_error, SCAN_CLAMD_INCOMPLETE_MESSAGE, detail)))
+    size_hint = None
+    if size_skipped:
+        count = "1 Datei blieb" if size_skipped == 1 else f"{size_skipped} Dateien blieben"
+        size_hint = f"{count} wegen der eingestellten Größenlimits von clamd ungeprüft."
+    if limits_unverified:
+        size_hint = f"{size_hint} {CLAMD_LIMITS_UNVERIFIED_MESSAGE}" if size_hint else CLAMD_LIMITS_UNVERIFIED_MESSAGE
+    direct_watch = _has_label(nonblank, mark, "watch-standalone")
     # Code 2 ohne geprüfte Datei ist nur sauber, wenn ClamAV für jede Datei meldet, dass sie verschwunden oder keine
     # normale Datei mehr ist (beim Wächter Alltag), "Total errors" dazu passt und keine Wurzel betroffen ist. Sonst
     # (fehlende Leserechte oder Wurzel, nicht ladbare Datenbank mit 0 Dateien) ist es ein Fehler.
     root_paths = {_absolute(root) for root in check_roots or []}
-    nothing_left = (
-        rc == 2 and summary_files == 0 and summary_infected is not None and not odd_names and check_roots is not None
+    only_gone = (
+        summary_files is not None and summary_infected is not None and check_roots is not None
+        and (not odd_names or ((direct_watch or used_fallback) and summary_files > 0))
         and bool(gone_paths) and not blocking and total_errors <= gone_open
         and not any(_absolute(path) in root_paths for path in gone_paths)
     )
+    # Im clamd-Lauf des Wächters hat die Shell jede Zeile „Can't access file“ als verschwundene Datei bestätigt.
+    daemon_gone = bool(watch_gone) and blocking == watch_gone and not total_errors and not used_fallback
+    nothing_left = summary_files == 0 and (only_gone or daemon_gone)
+    list_error = None
+    if _has_label(nonblank, mark, "watch-list-failed"):
+        list_error = "Die Dateiliste des Wächters konnte nicht vollständig erstellt werden."
+    fallback_error = None
+    unread = total_errors - gone_open
+    failure_rc = watch_error_rc if rc == 1 else 0
+    if direct_watch or used_fallback or _has_label(nonblank, mark, "standalone"):
+        if rc == 2 or (rc == 1 and odd_names and (blocking or unread > 0) and not failure_rc):
+            failure_rc = 2
+    failure_rc = max(failure_rc, odd_error_rc)
+    if failure_rc > 1 and (failure_rc != 2 or not only_gone or odd_error_rc):
+        # Ohne Diagnose können die übrigen Zeilen vom Fund mit Sondernamen stammen.
+        diagnostics = [] if (watch_error_rc or odd_error_rc) and not blocking and unread <= 0 else nonblank
+        detail = _failure_reason(diagnostics, failure_rc, unread=unread, gone_lines=gone_lines, perror=perror)
+        fallback_error = f"Scan fehlgeschlagen: {detail}"
+    section_error = " ".join(filter(None, (root_error, list_error, fallback_error))) or None
+    watch_batch = None
+    if (mark and (rc in (0, 1) or (rc == 2 and daemon_gone)) and batch_size is not None
+            and summary_files is not None and batch_size == summary_files + watch_gone
+            and not ((blocking and not daemon_gone) or total_errors or foreign or section_error or memory_error)):
+        watch_batch = mark[len("@@scan-rc-"):-1]
+    skipped_hint = (
+        skipped_message(skipped, batch_saved=watch_batch is not None, scan_failed=bool(section_error or memory_error))
+        if skipped else None
+    )
+    incomplete = " ".join(filter(None, (memory_error, size_hint, skipped_hint))) or None
 
     server_timed_out = rc is None and _has_label(nonblank, mark, "timeout")
     if infected_count:
@@ -1153,37 +1414,66 @@ def _parse_scan_attempt(
         )
         aborted = rc is None and not daemon_incomplete
         paths_unsure = aborted or daemon_incomplete or lines_unsure
-        hint = daemon_error or root_error
+        hint = daemon_error or section_error
         if aborted:
             hint_reason = abort_reason
             if server_timed_out:
-                abort_reason = timeout_message(limit_s)
+                abort_reason = timeout_message(limit_s, kind=kind)
                 hint_reason = "Zeitüberschreitung auf dem Server."
             stopped = aborted_message(
                 limit_s if server_timed_out else None,
                 reason=hint_reason,
+                kind=kind,
             )
             hint = " ".join(filter(None, (root_error, stopped)))
+        can_confirm_findings = (
+            limits_unverified and rc == 1 and check_roots is not None and not paths_unsure and not require_complete
+            and not (blocking or total_errors or memory_error or skipped or root_error)
+        )
+        incomplete_hint = size_hint if daemon_incomplete else memory_error or size_hint
+        if incomplete_hint:
+            if not (aborted or can_confirm_findings):
+                incomplete_hint = f"{incomplete_hint} Es wurde nichts automatisch verschoben."
+            hint = f"{hint} {incomplete_hint}" if hint else incomplete_hint
+        fallback_incomplete = require_complete and (
+            rc != 1 or summary_files is None or summary_infected is None or blocking > 0 or total_errors > gone_open
+        )
         if hint and lines_unsure:
             hint += f" {AMBIGUOUS_FINDINGS_HINT} Bitte auf dem Server nachsehen."
         return ScanResult(
             status="infected", files_scanned=files, findings=findings, errors=errors,
-            error=daemon_error or root_error, section_incomplete=daemon_incomplete or (bool(root_error) and rc is not None),
-            infected=infected_count, unreliable=paths_unsure or skipped > 0, paths_unsure=paths_unsure,
-            skipped=skipped, hint=hint, aborted=aborted, abort_reason=abort_reason if aborted else None,
-            ambiguous_output=lines_unsure,
+            error=daemon_error or section_error,
+            section_incomplete=daemon_incomplete or limits_unverified or (section_error is not None and rc is not None),
+            infected=infected_count,
+            unreliable=paths_unsure or incomplete is not None or fallback_incomplete
+            or list_error is not None or fallback_error is not None,
+            paths_unsure=paths_unsure,
+            skipped=skipped, hint=hint, aborted=aborted, can_confirm_findings=can_confirm_findings,
+            confirmed_paths={path for path, _ in findings} if can_confirm_findings else set(), abort_reason=abort_reason if aborted else None,
+            ambiguous_output=lines_unsure, watch_batch=None if lines_unsure else watch_batch,
         )
+    if memory_error:
+        reason = daemon_error or " ".join(filter(None, (root_error, memory_error)))
+        error = " ".join(filter(None, (reason, size_hint, skipped_hint)))
+        return ScanResult(status="error", files_scanned=files, errors=errors, error=error, unreliable=True,
+                          skipped=skipped, section_incomplete=daemon_incomplete or root_unavailable or bool(skipped))
+    if list_error or fallback_error:
+        error = " ".join(filter(None, (section_error, incomplete)))
+        return ScanResult(status="error", files_scanned=files, errors=errors, error=error, unreliable=True,
+                          skipped=skipped, section_incomplete=True)
     if rc == 0:
         if incomplete:
-            return ScanResult(status="error", files_scanned=files, errors=errors, error=incomplete,
-                              unreliable=True, skipped=skipped)
+            error = " ".join(filter(None, (root_error, incomplete)))
+            return ScanResult(status="error", files_scanned=files, errors=errors, error=error,
+                              unreliable=True, skipped=skipped, section_incomplete=limits_unverified or root_unavailable,
+                              watch_batch=watch_batch)
         return ScanResult(status="error" if root_error else "clean", files_scanned=files, errors=errors,
-                          error=root_error, section_incomplete=bool(root_error))
+                          error=root_error, section_incomplete=bool(root_error), watch_batch=watch_batch)
     if rc == 2 and (summary_files or nothing_left):
         # `files` zählt auch die Sonderdateien (Zahl von der Shell) und beweist bei Code 2 nichts: Eine kaputte
         # Datenbank plus eine Datei mit Zeilenumbruch im Namen sähe sonst nach einem Lauf über eine Datei aus. Darum
         # zählt nur die ClamAV-Zusammenfassung; mit Sonderdateien nur Meldungen über nicht lesbare Dateien.
-        other_errors = [e for e in errors if not _is_access_message(e)]
+        other_errors = [e for e in errors if e != CLAMD_FALLBACK_MESSAGE and not _is_access_message(e)]
         if odd_names and other_errors:
             return ScanResult(status="error", files_scanned=files, errors=errors,
                               error=f"Scan fehlgeschlagen: {other_errors[0]}")
@@ -1195,7 +1485,7 @@ def _parse_scan_attempt(
         # Rest ist sauber; die Meldungen bleiben in `errors` sichtbar.
         if incomplete:
             return ScanResult(status="error", files_scanned=files, errors=errors, error=incomplete,
-                              unreliable=True, skipped=skipped)
+                              unreliable=True, skipped=skipped, watch_batch=watch_batch)
         return ScanResult(status="error" if root_error else "clean", files_scanned=files, errors=errors,
                           error=root_error, section_incomplete=bool(root_error))
     if rc is None:
@@ -1208,7 +1498,7 @@ def _parse_scan_attempt(
         if _has_label(nonblank, mark, "busy"):
             return ScanResult(status="error", errors=errors, error=BUSY_MESSAGE, busy=True)
         if server_timed_out:
-            error = " ".join(filter(None, (root_error, timeout_message(limit_s))))
+            error = " ".join(filter(None, (root_error, timeout_message(limit_s, kind=kind))))
             return ScanResult(status="error", files_scanned=files, errors=errors, error=error, timed_out=True)
         if root_error and len(set(nonblank)) == 1:
             return ScanResult(status="error", error=root_error, section_incomplete=True)
@@ -1229,8 +1519,7 @@ RPM_OSTREE_GUARD = f"if {RPM_OSTREE_CHECK}; then echo {shlex.quote(RPM_OSTREE_ME
 FRESHCLAM_NOT_STARTED = "Automatische Signaturupdates konnten nicht aktiviert werden. Bitte den Dienst clamav-freshclam auf dem Server prüfen."
 ONLY_APT = "Nur für Debian/Ubuntu (apt)"
 FRESHCLAM_NO_INIT = ("Automatische Signaturupdates werden auf diesem System noch nicht unterstützt: "
-                     "systemd ist nicht aktiv, OpenRC wird noch nicht unterstützt. ClamAV bleibt installiert, "
-                     "Signaturen musst du von Hand aktualisieren.")
+                     "systemd ist nicht aktiv, OpenRC wird noch nicht unterstützt.")
 FRESHCLAM_ONCE_CLEANUP = (
     "if systemctl cat clamav-freshclam-once.timer >/dev/null 2>&1 && "
     "systemctl is-enabled --quiet clamav-freshclam >/dev/null 2>&1; then "
@@ -1289,6 +1578,7 @@ class ProtectionStatus:
     os_id: str | None = None
     rpm_ostree: bool = False
     init_system: str | None = None
+    complete: bool = False
 
 
 def parse_status(output: str) -> ProtectionStatus:
@@ -1298,6 +1588,8 @@ def parse_status(output: str) -> ProtectionStatus:
     for line in output.splitlines():
         if line.startswith("@@"):
             current = line[2:].strip()
+            if current in sections:
+                return ProtectionStatus(clamav_installed=False)
             sections[current] = ""
         elif current:
             sections[current] += line.strip() + "\n"
@@ -1326,6 +1618,7 @@ def parse_status(output: str) -> ProtectionStatus:
         os_id=sections.get("os", "").strip() or None,
         rpm_ostree=sections.get("rpm_ostree", "").strip() == "yes",
         init_system=init if init in ("systemd", "openrc", "none") else None,
+        complete=current == "end",
     )
 
 
@@ -1362,21 +1655,6 @@ QUARANTINE_HELPER_MISSING = ("In dieser Installation fehlt das mitgelieferte Hil
 _QUARANTINE_FUNCTIONS = ("die", "check_qname", "confirm_finding", "mode4", "split_path", "qdir_safe", "put_back",
                          "keep_rejected", "quarantine")
 _QNAME_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*")
-
-
-def _helper_functions(names: Sequence[str]) -> str | None:
-    """Die Shell-Funktionen `names` wörtlich aus dem mitgelieferten Hilfsskript, `None`, wenn eine fehlt."""
-    try:
-        text = HELPER_FILE.read_text(encoding="ascii")
-    except (OSError, UnicodeDecodeError):
-        return None
-    parts = []
-    for name in names:
-        match = re.search(rf"^{name}\(\) {{\n.*?^}}\n", text, re.MULTILINE | re.DOTALL)
-        if match is None:
-            return None
-        parts.append(match.group(0))
-    return "".join(parts)
 
 
 _QUARANTINE_SH = _helper_functions(_QUARANTINE_FUNCTIONS)
@@ -1541,7 +1819,7 @@ def helper_text(output: str) -> str:
     """Die Ausgabe des Hilfsskripts mit den Sätzen des Moduls statt `@@msg=<kennung>`; andere Zeilen bleiben."""
     lines = []
     for line in output.split("\n"):
-        match = _HELPER_MSG_RE.match(line)
+        match = _HELPER_MSG_RE.match(strip_terminal_control_sequences(line))
         text = HELPER_MESSAGES.get(match.group(1)) if match else None
         if text is None:
             lines.append(line)

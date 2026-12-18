@@ -552,29 +552,28 @@ async def test_drop_host_keeps_comparable_partial_result(external, monkeypatch):
     monkeypatch.setattr(external, "SCAN_TIMEOUT_S", 0.03)
     monkeypatch.setattr(external, "MAX_PARALLEL", 2)
     opened = {2222}
-    active = 0
+    active: set[int] = set()
 
     async def connect(address, port):
-        nonlocal active
-        active += 1
+        active.add(port)
         try:
             if port in opened:
                 return "open"
             await asyncio.sleep(0.005)
             return "filtered"
         finally:
-            active -= 1
+            active.remove(port)
 
     monkeypatch.setattr(external, "_connect", connect)
     ctx = _ctx(_host(address="127.0.0.1"))
     first = await external.check_host(ctx, "h1", scan_all_ports=True)
     assert first["status"] == "warning"
     assert first["open_ports"] == [2222]
-    assert active == 0
+    assert not active
     opened.add(1)
     second = await external.check_host(ctx, "h1", first, scan_all_ports=True)
     assert second["new_ports"] == [1]
-    assert active == 0
+    assert not active
 
 
 @pytest.mark.asyncio

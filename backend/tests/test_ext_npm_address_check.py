@@ -38,10 +38,13 @@ def check_all(*args, **kwargs):
 
 
 def _c(name: str, state: str = "running", *, host: str = "docker", host_id: str = "h1", address: str = "10.0.0.85",
-       ports: list[int] | None = None, image: str = "app:latest", project: str | None = None) -> dict:
+       ports: list[int] | None = None, image: str = "app:latest", project: str | None = None,
+       network_mode: str | None = None) -> dict:
     return {
         "id": f"{host_id}:{name}", "name": name, "container": name, "host": host, "host_id": host_id,
         "host_address": address, "state": state, "image": image, "published_ports": ports or [], "compose_project": project,
+        "loopback_ports": {"127.0.0.1": ports or [], "::1": ports or []},
+        "network_mode": network_mode,
     }
 
 
@@ -53,7 +56,111 @@ def _one(proxy: dict, rows: list[dict], npm_url: str | None = None) -> dict:
     return check_all([proxy], rows, npm_url=npm_url)[0]
 
 
-NPM = _c("npm", image="jc21/nginx-proxy-manager:latest", ports=[80, 81, 443])
+NPM = _c("npm", image="jc21/nginx-proxy-manager:latest", ports=[80, 81, 443], network_mode="bridge")
+
+
+@pytest.mark.parametrize("image", [
+    "zoeyvid/npmplus:latest", "docker.io/zoeyvid/npmplus:2026-11-18-r1",
+    "ghcr.io/zoeyvid/npmplus:latest", "index.docker.io/zoeyvid/npmplus",
+    "ghcr.io/zoeyvid/npmplus@sha256:" + "a" * 64,
+])
+def test_npmplus_in_host_network_is_recognized_by_image(image):
+    rows = [
+        _c("proxy", image=image, network_mode="host"), _c("app", "exited", ports=[3000]),
+        _c("app", host="mini", host_id="h2", address="10.0.0.65", ports=[3000]),
+    ]
+    out = _one(_p("localhost", 3000), rows, npm_url="https://proxy.example:81")
+    assert (out["status"], out["docker_host_id"], out["can_start"]) == ("stopped", "h1", True)
+
+
+@pytest.mark.parametrize("image", [
+    "example/nginx-proxy-manager-backup:latest", "example/npmplus:latest", "example/zoeyvid/npmplus:latest",
+    "registry.example/zoeyvid/npmplus:latest", "zoeyvid/npmplus-extra:latest", "nginx:latest",
+    "docker.io/zoeyvid/npmplus:caddy", "ghcr.io/zoeyvid/npmplus:caddy@sha256:" + "a" * 64,
+])
+def test_proxy_names_labels_and_ports_do_not_identify_an_unrelated_image(image):
+    proxy = _c("npmplus", image=image, ports=[80, 81, 443])
+    proxy["labels"] = {"com.docker.compose.service": "npmplus", "org.opencontainers.image.title": "NPMplus"}
+    out = _one(_p("host.docker.internal", 3000), [proxy, _c("app", ports=[3000])])
+    assert out["status"] == "unknown" and out["container"] is None
+
+
+@pytest.mark.parametrize(("network_mode", "ports"), [("bridge", [81, 443]), ("bridge", []), (None, [])])
+def test_localhost_requires_a_confirmed_host_network(network_mode, ports):
+    rows = [
+        _c("proxy", image="zoeyvid/npmplus:latest", ports=ports, network_mode=network_mode),
+        _c("app", "exited", ports=[3000]),
+    ]
+    out = _one(_p("localhost", 3000), rows)
+    assert (out["status"], out["can_start"]) == ("unknown", False)
+    assert _one(_p("host.docker.internal", 3000), rows)["status"] == "stopped"
+
+
+def test_configured_address_and_npmplus_on_different_servers_leave_the_target_open():
+    rows = [
+        _c("proxy", image="local/proxy:latest"), _c("app", "exited", ports=[3000]),
+        _c("proxy", image="zoeyvid/npmplus:latest", host="mini", host_id="h2", address="10.0.0.65"),
+        _c("app", host="mini", host_id="h2", address="10.0.0.65"),
+    ]
+    npm_url = "https://10.0.0.85:81"
+    out = _one(_p("app"), rows, npm_url=npm_url)
+    assert (out["status"], out["docker_host_id"], out["can_start"]) == ("ambiguous", None, False)
+    assert _one(_p("host.docker.internal", 3000), rows, npm_url=npm_url)["status"] == "unknown"
+    assert _one(_p("10.0.0.85", 3000), rows, npm_url=npm_url)["can_start"] is True
+
+
+def test_stopped_proxy_elsewhere_does_not_override_the_management_address():
+    rows = [
+        _c("proxy", image="local/proxy:latest"), _c("app", ports=[3000]),
+        _c("old", "exited", image=NPM["image"], host="mini", host_id="h2", address="10.0.0.65"),
+    ]
+    out = _one(_p("host.docker.internal", 3000), rows, npm_url="https://10.0.0.85:81")
+    assert (out["status"], out["docker_host_id"]) == ("running", "h1")
+
+
+@pytest.mark.parametrize("image", [
+    "registry.example/jc21/nginx-proxy-manager:2",
+    "registry.example:5000/jc21/nginx-proxy-manager@sha256:" + "a" * 64,
+])
+def test_npm_image_from_private_registry_identifies_the_server(image):
+    rows = [_c("proxy", image=image), _c("app", ports=[3000])]
+    out = _one(_p("host.docker.internal", 3000), rows, npm_url="https://proxy.example:81")
+    assert (out["status"], out["docker_host_id"]) == ("running", "h1")
+
+
+def test_only_the_running_proxy_determines_the_network_mode():
+    rows = [
+        _c("proxy", image="zoeyvid/npmplus", network_mode="host"),
+        _c("old", "exited", image=NPM["image"], network_mode="bridge"),
+        _c("app", ports=[3000]),
+    ]
+    assert _one(_p("localhost", 3000), rows)["status"] == "running"
+    rows[1]["state"] = "running"
+    assert _one(_p("localhost", 3000), rows)["status"] == "unknown"
+
+
+def test_loopback_never_offers_to_start_a_lan_only_container():
+    rows = [
+        _c("proxy", image=NPM["image"], network_mode="host"),
+        {**_c("local"), "loopback_ports": {"127.0.0.1": [3000]}},
+        {**_c("lan", "exited", ports=[3000]), "loopback_ports": {}},
+    ]
+    for target in ("localhost", "127.0.0.1"):
+        out = _one(_p(target, 3000), rows)
+        assert (out["status"], out["container"], out["can_start"]) == ("running", "local", False)
+    assert _one(_p("::1", 3000), rows)["status"] == "unknown"
+    assert _one(_p("10.0.0.85", 3000), rows)["container"] == "lan"
+
+
+def test_multiple_npmplus_servers_need_the_configured_address():
+    rows = [
+        _c("proxy", image="zoeyvid/npmplus:latest", network_mode="host"), _c("app", ports=[3000]),
+        _c("proxy", image="ghcr.io/zoeyvid/npmplus:latest", host="mini", host_id="h2", address="10.0.0.65", network_mode="host"),
+        _c("app", "exited", ports=[3000], host="mini", host_id="h2", address="10.0.0.65"),
+    ]
+    assert _one(_p("localhost", 3000), rows)["status"] == "unknown"
+    out = _one(_p("localhost", 3000), rows, npm_url="https://10.0.0.65:81")
+    assert (out["status"], out["docker_host_id"]) == ("stopped", "h2")
 
 
 def test_server_address_and_port_finds_the_stopped_container():
@@ -110,7 +217,7 @@ def test_a_port_without_container_is_neutral_not_an_error():
 
 
 def test_localhost_means_the_server_the_proxy_manager_runs_on():
-    npm_host_net = _c("npm", image="jc21/nginx-proxy-manager:latest")  # Host-Netz: veroeffentlicht keine Ports
+    npm_host_net = _c("npm", image="jc21/nginx-proxy-manager:latest", network_mode="host")
     others = [_c("app", "exited", ports=[3000]), _c("app", ports=[3000], host="mini", host_id="h2", address="10.0.0.65")]
     for target in ("localhost", "127.0.0.1", "host.docker.internal", "172.17.0.1", "172.18.0.1"):
         out = _one(_p(target, 3000), [npm_host_net, *others])
@@ -119,7 +226,7 @@ def test_localhost_means_the_server_the_proxy_manager_runs_on():
     for target in ("localhost", "127.0.0.1"):
         out = _one(_p(target, 3000), [NPM, *others])
         assert (out["status"], out["tone"], out["container"]) == ("unknown", "neutral", None), target
-        assert "vermutlich der Nginx Proxy Manager selbst" in out["text"]
+        assert "Host-Netz" in out["text"]
     assert _one(_p("host.docker.internal", 3000), [NPM, *others])["status"] == "stopped"
 
 
@@ -267,6 +374,21 @@ async def test_endpoint_maps_every_proxy_host(client, db_session, test_settings,
     npm = (await client.get("/api/v1/ext/npm/summary", headers=headers)).json()
     cloud = next(h for h in npm["hosts"] if h["id"] == 1)
     assert (cloud["forward_host"], cloud["forward_port"]) == ("192.168.1.85", 8080)
+
+
+@pytest.mark.asyncio
+async def test_endpoint_recognizes_npmplus_in_host_network(client, db_session, test_settings, catalog):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers)
+    fake.hosts[0].update(forward_host="localhost", forward_port=3000)
+    catalog([
+        _c("proxy", image="docker.io/zoeyvid/npmplus:2026-11-18-r1", network_mode="host"),
+        _c("app", "exited", ports=[3000]),
+        _c("app", host="mini", host_id="h2", address="10.0.0.65", ports=[3000]),
+    ])
+    body = (await client.get("/api/v1/ext/npm/address-check", headers=headers)).json()
+    out = next(c for c in body["checks"] if c["proxy_id"] == 1)
+    assert (body["state"], out["status"], out["docker_host_id"], out["can_start"]) == ("ok", "stopped", "h1", True)
 
 
 @pytest.mark.asyncio

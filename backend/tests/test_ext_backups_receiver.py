@@ -17,6 +17,8 @@ from nodvard_deck.models import ExtensionRecord
 from nodvard_deck.models.security import AuditEntry
 from nodvard_deck.services import extensions as extensions_service
 
+from extension_test_support import enable_module
+
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 URL = "https://192.168.2.10:8006"
 
@@ -39,7 +41,7 @@ async def _receiver(client, db_session, test_settings, connections: list[dict]):
     )
     login = await client.post("/api/v1/auth/login", json={"username": "owner1", "password": "correct-horse-battery"})
     token = login.json()["access_token"]
-    enabled = await client.post("/api/v1/extensions/backups/enable", headers={"Authorization": f"Bearer {token}"})
+    enabled = await enable_module(client, "/api/v1/extensions/backups/enable", headers={"Authorization": f"Bearer {token}"})
     assert enabled.status_code == 200, enabled.text
     record = await db_session.get(ExtensionRecord, "backups")
     record.settings = {"connections": connections}

@@ -291,14 +291,44 @@ async def test_index_skips_one_oversized_page_and_keeps_neighbors(csaf, monkeypa
 
 
 @pytest.mark.asyncio
+async def test_index_retries_when_only_the_empty_last_page_was_read(csaf, tmp_path, monkeypatch):
+    from nodvard_deck_ext_shield import cve
+
+    ctx = SimpleNamespace(data_dir=tmp_path)
+    monkeypatch.setattr(csaf, "PAGE_SIZE", 1)
+    skipped = True
+
+    async def source(_ctx, url):
+        cache = cve._SOURCE_PAGES.get()
+        cache.prepare(tmp_path, 512)
+        first_page = "&page=1&" in url
+        if url in cache.cached_gaps or (skipped and first_page):
+            raise cve._SourceDownloadSizeLimit(513, 512)
+        rows = [_index()] if first_page else []
+        if not cache.count:
+            await cve._store_source_file(cve._source_path(tmp_path, url), json.dumps(rows).encode(), cache.stamp)
+        return rows
+
+    monkeypatch.setattr(csaf, "source_json", source)
+    with _notices():
+        assert await csaf.advisory_ids(ctx, "10") == []
+
+    skipped = False
+    with _notices():
+        assert await csaf.advisory_ids(ctx, "10") == ["RHSA-2026:1001"]
+
+
+@pytest.mark.asyncio
 async def test_index_skips_expired_page_when_an_advisory_moves(csaf, tmp_path, monkeypatch):
     from nodvard_deck_ext_shield import cve
 
     body = json.dumps([_index()]).encode()
     current = body
+    downloads = []
 
     @asynccontextmanager
     async def stream(method, url, **kwargs):
+        downloads.append(url)
         async def chunks(size):
             if "&page=1&" in url:
                 yield current
@@ -318,6 +348,12 @@ async def test_index_skips_expired_page_when_an_advisory_moves(csaf, tmp_path, m
         identifiers = await csaf.advisory_ids(ctx, "10")
     assert identifiers == ["RHSA-2026:1001"]
     assert len(notices) == 1 and "RHEL-CSAF-Seite übersprungen (Seite 1)" in notices[0]
+
+    downloads.clear()
+    with _notices() as cached_notices:
+        assert await csaf.advisory_ids(ctx, "10") == identifiers
+    assert cached_notices == notices
+    assert downloads == []
 
 
 @pytest.mark.asyncio

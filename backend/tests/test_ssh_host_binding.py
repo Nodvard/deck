@@ -1,6 +1,7 @@
 """Host-Bindung über registrierte Router, Aktionsfreigaben und echte SSH-Handles."""
 
 import time
+from base64 import b64encode
 from contextlib import nullcontext
 
 import pytest
@@ -317,7 +318,7 @@ async def test_metrics_without_unique_owner_never_sample(ssh_api, db_session, fa
 
 async def test_fail2ban_save_uses_host_bound_preflight(shield_api, db_session, fake_probe):
     from nodvard_deck.services import settings as settings_service
-    from nodvard_deck_ext_shield import fail2ban, intrusion
+    from nodvard_deck_ext_shield import fail2ban
     from sqlalchemy import select
     from test_ext_shield_fail2ban_config import PEER, READ
     from test_ssh_api_access import _login
@@ -331,7 +332,7 @@ async def test_fail2ban_save_uses_host_bound_preflight(shield_api, db_session, f
     current = fail2ban.parse(READ, PEER)
     fields = fail2ban.settings({**body, **{key: current[key] for key in ("deck_address", "available_jails", "sshd_backend")}})
     command = fail2ban.command(fields)
-    fake_probe[intrusion.DECK_ADDRESS_COMMAND] = (0, PEER + "\n", "")
+    fake_probe[fail2ban.ADDRESS_COMMAND] = (0, f"{fail2ban.ADDRESS_MARKER}{PEER}\n", "")
     fake_probe[fail2ban.read_command()] = (0, READ, "")
     fake_probe[command] = (0, "gespeichert\n", "")
     response = await shield_api.client.post(
@@ -348,7 +349,7 @@ async def test_fail2ban_save_uses_host_bound_preflight(shield_api, db_session, f
             assert action.result["output"] == "gespeichert\n"
     ctx = get_extension_runtime().loaded["shield"].ctx
     with pytest.raises(ActionBlocked):
-        await ctx.exec.run(await ctx.hosts.get(shield_api.host.id), intrusion.DECK_ADDRESS_COMMAND)
+        await ctx.exec.run(await ctx.hosts.get(shield_api.host.id), fail2ban.ADDRESS_COMMAND)
 
 
 @pytest.mark.parametrize("trigger", ["schedule", "manual"])
@@ -403,7 +404,8 @@ async def test_docker_stats_read_each_host_explicitly(docker_api, fake_probe):
 async def test_watch_templates_read_each_host_explicitly(shield_api, fake_probe):
     from nodvard_deck_ext_shield.watch_templates import detect_command
 
-    fake_probe[detect_command()] = (0, "@@samba\n[uploads]\npath = /srv/uploads\n@@end\n", "")
+    data = b64encode(b"@@samba\n[uploads]\npath = /srv/uploads\n@@end\n").decode("ascii")
+    fake_probe[detect_command()] = (0, f"\n@@templates={data}\n", "")
     response = await shield_api.client.get("/api/v1/ext/shield/defender/watch-templates", headers=shield_api.headers)
     assert response.status_code == 200, response.text
     assert response.json()["errors"] == []
@@ -422,11 +424,12 @@ async def test_realtime_watch_reads_and_confirms_with_own_access(shield_api, fak
     ctx = runtime.loaded["shield"].ctx
     host_id = shield_api.host.id
     await save_baseline(ctx, host_id, rt.STATE_KIND, {"enabled": True})
-    command = av.via_helper(["realtime-log", "0"], rt.log_command(0), version=av.HELPER_REALTIME_LOG_VERSION)
-    confirm = av.via_helper(["realtime-confirm", "/tmp/eicar"], rt.confirm_command(["/tmp/eicar"]),
-                            version=av.HELPER_REALTIME_LOG_VERSION)
-    fake_probe[command] = (0, "@@active=yes\n@@lines=0-1\n/tmp/eicar: Eicar.Test FOUND\n@@end\n", "")
-    fake_probe[confirm] = (0, "/tmp/eicar: OK\n@@rc=0\n", "")
+    command = rt.encode_probe(av.via_helper(["realtime-log", "0"], rt.log_command(0), version=av.HELPER_REALTIME_LOG_VERSION))
+    confirm = rt.encode_probe(rt.confirm_probe(["/tmp/eicar"]))
+    data = b64encode(b"@@active=yes\n@@lines=0-1\n/tmp/eicar: Eicar.Test FOUND\n@@end\n").decode("ascii")
+    checked = b64encode(b"\n@@confirm\n/tmp/eicar: OK\n@@rc=0\n").decode("ascii")
+    fake_probe[command] = (0, f"\n@@realtime={data}\n", "")
+    fake_probe[confirm] = (0, f"\n@@realtime={checked}\n", "")
     handler = runtime.scheduler.get("shield", "defender-watch")
     status, _, error = await get_scheduler_service()._await_handler("watch-job", "watch-run", handler, {}, "schedule", [])
     assert (status, error) == ("succeeded", None)

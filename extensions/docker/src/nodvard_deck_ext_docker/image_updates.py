@@ -295,6 +295,7 @@ def parse_manifest_inspect(text: str, platform: str) -> RemoteAnswer | None:
 
 
 _NO_IMAGETOOLS_RE = re.compile(r"is not a docker command|unknown command|unknown (?:shorthand )?flag", re.IGNORECASE)
+OCI_MEDIA_TYPE_REASON = "Docker auf dem Server oder die Registry (einschließlich Mirror) unterstützt dieses OCI-Manifest möglicherweise nicht."
 
 
 @dataclass(frozen=True)
@@ -328,8 +329,9 @@ def classify_registry_error(stderr: str, exit_code: int = 1) -> RegistryProblem:
         f"application/vnd.oci.image.{kind}.v1+json" in low for kind in ("manifest", "index")
     ):
         return RegistryProblem("docker_old", (
-            "Die Docker-CLI auf dem Server ist für dieses OCI-Manifest zu alt. "
-            "Docker-CLI aktualisieren oder ein aktuelles Docker-Buildx-Plugin installieren und die Image-Updates erneut prüfen."
+            f"{OCI_MEDIA_TYPE_REASON} Registry oder Mirror prüfen. "
+            "Bei älterer Docker-CLI diese aktualisieren oder ein aktuelles Docker-Buildx-Plugin installieren "
+            "und die Image-Updates erneut prüfen."
         ))
     line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
     return RegistryProblem("error", f"Abfrage fehlgeschlagen: {line[:160] or f'Exit-Code {exit_code}'}")

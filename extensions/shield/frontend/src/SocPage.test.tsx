@@ -11,6 +11,7 @@ const OVERVIEW = {
     {
       host_id: "h-pi", host_name: "Raspberry Pi", host_status: "up", reachable: true, clamav_installed: true, clamav_version: "1.0.7",
       signature_version: "27410", signature_date: "Wed Sep 24 2026", freshclam_active: true, lynis_installed: true, quarantine_files: 1,
+      open_findings: 1,
       last_scan: { id: "s1", host_id: "h-pi", host_name: "Raspberry Pi", kind: "quick", kind_label: "Schnellscan", paths: ["/tmp"], trigger: "schedule",
         status: "clean", files_scanned: 1200, infected: 0, error: null, output_tail: null, started_at: Date.now() / 1000 - 600, finished_at: null },
       last_audit: { status: "ok", hardening_index: 68, warnings: 2, created_at: 1, error: null }, scanning: false, auditing: false,
@@ -18,6 +19,7 @@ const OVERVIEW = {
     {
       host_id: "h-docker", host_name: "docker", host_status: "up", reachable: true, clamav_installed: false, lynis_installed: false,
       last_scan: null, last_audit: null, scanning: false, auditing: false,
+      open_findings: 0,
     },
   ],
   summary: { hosts: 2, protected: 1, open_threats: 1, quarantined: 1, neutralized_total: 3, findings_30d: 2, avg_hardening: 68, score: 55 },
@@ -33,13 +35,19 @@ const FINDINGS = [
 
 type Call = { url: string; method: string; body: unknown };
 
-function mockFetch(calls: Call[]) {
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((complete) => { resolve = complete; });
+  return { promise, resolve };
+}
+
+function mockFetch(calls: Call[], overview: typeof OVERVIEW & { open_findings_by_host?: Record<string, number> } = OVERVIEW) {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input.toString();
     const method = init?.method ?? "GET";
     calls.push({ url, method, body: init?.body ? JSON.parse(init.body as string) : null });
     const json = (data: unknown) => new Response(JSON.stringify(data), { status: 200 });
-    if (url.includes("/defender/overview")) return json(OVERVIEW);
+    if (url.includes("/defender/overview")) return json(overview);
     if (url.endsWith("/defender/updates")) return json({ hosts: [], runs: [], summary: { hosts: 2, checked: 2, up_to_date: 1, packages: 3, security: 2, reboot: 0 } });
     if (url.endsWith("/defender/guard")) return json({ hosts: [], summary: { failed_24h: 57, banned: 1, open_events: 0, fail2ban_running: 2, hosts: 2 } });
     if (url.includes("/defender/events") && method === "GET") return json([]);
@@ -99,7 +107,7 @@ describe("Nodvard Shield Virenschutz", () => {
     const fallback = mockFetch([]);
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(input.toString(), window.location.origin);
-      if (url.pathname.endsWith("/defender/findings/page")) {
+      if (url.pathname.endsWith("/defender/findings-page")) {
         calls.push(url.search);
         const items = url.searchParams.get("host") === "h-pi" ? [FINDINGS[0]] : [];
         return new Response(JSON.stringify({ items, total: items.length, next_cursor: null }), { status: 200 });
@@ -117,7 +125,7 @@ describe("Nodvard Shield Virenschutz", () => {
     const fallback = mockFetch([]);
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(input.toString(), window.location.origin);
-      if (url.pathname.endsWith("/defender/findings/page")) {
+      if (url.pathname.endsWith("/defender/findings-page")) {
         calls.push(url.searchParams);
         const more = url.searchParams.get("cursor") === "nach-f1";
         const items = more ? FINDINGS : [FINDINGS[0]];
@@ -128,16 +136,16 @@ describe("Nodvard Shield Virenschutz", () => {
     }));
     render(<SocPage />);
     expect(await screen.findByText("1 von 2 angezeigt")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Weitere Funde laden" }));
+    fireEvent.click(screen.getByRole("button", { name: "Ältere anzeigen" }));
     expect(await screen.findByTestId("finding-text-f2")).toBeInTheDocument();
     expect(screen.getAllByTestId("finding-text-f1")).toHaveLength(1);
     expect(screen.getAllByTestId("finding-text-f2")).toHaveLength(1);
-    expect(screen.queryByRole("button", { name: "Weitere Funde laden" })).toBeNull();
-    expect(calls[0].get("limit")).toBe("1000");
+    expect(screen.queryByRole("button", { name: "Ältere anzeigen" })).toBeNull();
+    expect(calls[0].get("limit")).toBe("200");
     expect(calls[0].has("cursor")).toBe(false);
-    expect(calls[1].get("limit")).toBe("1000");
+    expect(calls[1].get("limit")).toBe("200");
     expect(calls[1].get("cursor")).toBe("nach-f1");
-    expect(calls.every((query) => query.get("active_only") === "true")).toBe(true);
+    expect(calls.every((query) => query.get("active") === "true")).toBe(true);
   });
 
   it("behält geladene Funde und wiederholt nur die fehlgeschlagene Folgeseite", async () => {
@@ -147,7 +155,7 @@ describe("Nodvard Shield Virenschutz", () => {
     const third = { ...FINDINGS[0], id: "f3" };
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(input.toString(), window.location.origin);
-      if (!url.pathname.endsWith("/defender/findings/page")) return fallback(input, init);
+      if (!url.pathname.endsWith("/defender/findings-page")) return fallback(input, init);
       const cursor = url.searchParams.get("cursor");
       calls.push(cursor);
       if (cursor === "nach-f2" && calls.length === 3) return new Response("{}", { status: 503 });
@@ -159,7 +167,7 @@ describe("Nodvard Shield Virenschutz", () => {
       return new Response(JSON.stringify(data), { status: 200 });
     }));
     render(<SocPage />);
-    const more = () => screen.getByRole("button", { name: "Weitere Funde laden" });
+    const more = () => screen.getByRole("button", { name: "Ältere anzeigen" });
     await screen.findByTestId("finding-text-f1");
     fireEvent.click(more());
     await screen.findByTestId("finding-text-f2");
@@ -179,20 +187,20 @@ describe("Nodvard Shield Virenschutz", () => {
     const fallback = mockFetch([]);
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(input.toString(), window.location.origin);
-      if (url.pathname.endsWith("/defender/findings/page")) {
+      if (url.pathname.endsWith("/defender/findings-page")) {
         calls.push(url.searchParams);
-        const items = url.searchParams.get("active_only") === "false" ? [{ ...FINDINGS[0], status: "deleted" }] : [];
+        const items = url.searchParams.get("active") === "false" ? [{ ...FINDINGS[0], status: "deleted" }] : [];
         return new Response(JSON.stringify({ items, total: items.length, next_cursor: null }), { status: 200 });
       }
       return fallback(input, init);
     }));
     render(<SocPage />);
-    await screen.findByText("Keine Funde");
+    await screen.findByText("Keine offenen Funde und keine Dateien in Quarantäne. Erledigte Funde findest du unter „Alle, inkl. erledigt“.");
     fireEvent.change(screen.getByRole("combobox", { name: "Filter" }), { target: { value: "all" } });
     expect(await screen.findByTestId("finding-text-f1")).toHaveTextContent("gelöscht");
     expect(calls[1].has("cursor")).toBe(false);
     expect(calls[1].get("host")).toBe("h-pi");
-    expect(calls[1].get("active_only")).toBe("false");
+    expect(calls[1].get("active")).toBe("false");
   });
 
   it.each([false, true])("rpm-ostree zeigt die manuelle Installation, ClamAV vorhanden: %s", async (clamavInstalled) => {
@@ -230,12 +238,15 @@ describe("Nodvard Shield Virenschutz", () => {
     expect(document.body.textContent).not.toContain("Server-Seite ein");
   });
 
-  it("zeigt Schutzwert, Kennzahlen und den Schutzstatus je Server", async () => {
-    vi.stubGlobal("fetch", mockFetch([]));
+  it.each([0, 1])("zeigt Schutzwert, Kennzahlen und den Schutzstatus je Server bei %s offenen Funden", async (open) => {
+    vi.stubGlobal("fetch", mockFetch([], {
+      ...OVERVIEW, hosts: [{ ...OVERVIEW.hosts[0], open_findings: open }, OVERVIEW.hosts[1]],
+      summary: { ...OVERVIEW.summary, open_threats: open },
+    }));
     render(<SocPage />);
     const pi = within(await screen.findByTestId("host-h-pi"));
     expect(pi.getByText("ClamAV 1.0.7")).toBeInTheDocument();
-    expect(pi.getByText("sauber")).toBeInTheDocument();
+    expect(pi.getByText(open ? "1 offene Bedrohung" : "sauber")).toBeInTheDocument();
     expect(screen.getByRole("img", { name: "Schutzwert 55 von 100" })).toBeInTheDocument();
     expect(screen.getByText("1 / 2")).toBeInTheDocument();
     expect(within(screen.getByTestId("host-h-docker")).getByText("nicht installiert")).toBeInTheDocument();
@@ -254,6 +265,53 @@ describe("Nodvard Shield Virenschutz", () => {
     expect(window.location.search).toBe("");
   });
 
+  it("kennzeichnet Quarantänefunde anderer Server als Gesamtzahl", async () => {
+    window.history.replaceState(null, "", "/ext/shield/soc?host=h-docker");
+    vi.stubGlobal("fetch", mockFetch([]));
+    render(<SocPage />);
+
+    const threats = await screen.findByRole("button", { name: /Offene Bedrohungen/ });
+    expect(within(threats).getByText("0")).toBeInTheDocument();
+    const label = screen.getByText("In Quarantäne (alle Server)");
+    expect(within(label.closest(".panel") as HTMLElement).getByText("1")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Alle Server anzeigen" }));
+    expect(screen.getByText("In Quarantäne")).toBeInTheDocument();
+  });
+
+  it.each(["__proto__", "constructor", "toString"])("ignoriert geerbte Fundzahlen beim Serverfilter %s", async (hostId) => {
+    window.history.replaceState(null, "", `/ext/shield/soc?host=${hostId}`);
+    vi.stubGlobal("fetch", mockFetch([], { ...OVERVIEW, open_findings_by_host: {} }));
+    render(<SocPage />);
+    const threats = await screen.findByRole("button", { name: /Offene Bedrohungen/ });
+    expect(within(threats).getByText("0")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Alle Server anzeigen" }));
+    expect(within(threats).getByText("1")).toBeInTheDocument();
+    expect(await screen.findByTestId("host-h-pi")).toBeInTheDocument();
+  });
+
+  it.each([null, "75", { count: 75 }])("berechnet bei ungültiger Fundzahl %j aus dem Serverstatus", async (value) => {
+    window.history.replaceState(null, "", "/ext/shield/soc?host=h-pi");
+    const base = mockFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input.toString().includes("/defender/overview")) return new Response(JSON.stringify({
+        ...OVERVIEW, open_findings_by_host: { "h-pi": value },
+      }), { status: 200 });
+      return base(input, init);
+    }));
+    render(<SocPage />);
+    const threats = await screen.findByRole("button", { name: /Offene Bedrohungen/ });
+    expect(within(threats).getByText("1")).toBeInTheDocument();
+  });
+
+  it.each([0, 4])("akzeptiert eine eigene numerische Fundzahl %s für __proto__", async (value) => {
+    window.history.replaceState(null, "", "/ext/shield/soc?host=__proto__");
+    vi.stubGlobal("fetch", mockFetch([], { ...OVERVIEW, open_findings_by_host: { ["__proto__"]: value } }));
+    render(<SocPage />);
+    const threats = await screen.findByRole("button", { name: /Offene Bedrohungen/ });
+    expect(within(threats).getByText(String(value))).toBeInTheDocument();
+  });
+
   it("zeigt die Lage aus Updates und Einbruchschutz und springt in den Reiter", async () => {
     vi.stubGlobal("fetch", mockFetch([]));
     render(<SocPage />);
@@ -261,6 +319,39 @@ describe("Nodvard Shield Virenschutz", () => {
     expect(side.getByText("2 Sicherheitsupdates offen")).toBeInTheDocument();
     expect(side.getByText(/ruhig · 57 SSH-Fehlversuche/)).toBeInTheDocument();
     expect(within(screen.getByRole("tab", { name: /Updates/ })).getByTitle("Sicherheitsupdates")).toHaveTextContent("2");
+  });
+
+  it.each([false, true])("zählt offene Funde ohne SSH-Zugang, weitere scanbare Server: %s", async (otherHosts) => {
+    window.history.replaceState(null, "", "/ext/shield/soc?host=h-pi");
+    const fallback = mockFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input.toString(), window.location.origin);
+      const json = (data: unknown) => new Response(JSON.stringify(data), { status: 200 });
+      if (url.pathname.endsWith("/defender/overview")) return json({
+        ...OVERVIEW,
+        hosts: otherHosts ? [OVERVIEW.hosts[1]] : [],
+        open_findings_by_host: { "h-pi": 75, "h-docker": 1 },
+        summary: { ...OVERVIEW.summary, hosts: otherHosts ? 1 : 0, hosts_known: 2, open_threats: 76 },
+      });
+      if (url.pathname.endsWith("/defender/findings-page")) {
+        expect(url.searchParams.get("active")).toBe("true");
+        if (url.searchParams.get("host") === "h-pi") return json({ items: [FINDINGS[0]], total: 75 });
+        expect(url.searchParams.has("host")).toBe(false);
+        return json({ items: FINDINGS, total: 76 });
+      }
+      return fallback(input, init);
+    }));
+    render(<SocPage />);
+    const threats = await screen.findByRole("button", { name: /Offene Bedrohungen/ });
+    expect(within(threats).getByText("75")).toBeInTheDocument();
+    expect(within(threats).queryByText("keine")).toBeNull();
+    expect(within(screen.getByRole("tab", { name: /Quarantäne/ })).getByText("75")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Funde ansehen" }));
+    expect(await screen.findByText("1 von 75 angezeigt")).toBeInTheDocument();
+    expect(screen.getByTestId("finding-text-f1")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Alle Server anzeigen" }));
+    expect(await screen.findByText("2 von 76 angezeigt")).toBeInTheDocument();
+    expect(within(screen.getByRole("tab", { name: /Quarantäne/ })).getByText("76")).toBeInTheDocument();
   });
 
   it.each([0, 1])("meldet fehlgeschlagene Update-Prüfungen auch bei %s erfolgreich geprüften Servern", async (checked) => {
@@ -394,10 +485,14 @@ describe("Nodvard Shield Virenschutz", () => {
     expect(calls.find((c) => c.url.endsWith("/hosts/h-pi/install"))?.body).toEqual({ package: "signatures" });
   });
 
-  it.each(["none", "openrc"])("zeigt bei %s die manuelle Signaturaktualisierung", async (initSystem) => {
+  it.each([
+    ["none", null, /kein unterstützter Systemdienst/],
+    ["openrc", null, /Status der Auto-Updates unbekannt/],
+    ["openrc", true, /Auto-Update läuft/],
+  ])("zeigt bei %s die manuelle Signaturaktualisierung (Auto-Update: %s)", async (initSystem, freshclamActive, serviceStatus) => {
     const noInit = {
       ...OVERVIEW,
-      hosts: [{ ...OVERVIEW.hosts[0], freshclam_active: null, init_system: initSystem }, OVERVIEW.hosts[1]],
+      hosts: [{ ...OVERVIEW.hosts[0], freshclam_active: freshclamActive, init_system: initSystem }, OVERVIEW.hosts[1]],
       attention: [{
         kind: "signatures", tone: "warn", host_id: "h-pi", host_name: "Raspberry Pi",
         title: "Raspberry Pi: Virensignaturen sind 5 Tage alt",
@@ -414,8 +509,7 @@ describe("Nodvard Shield Virenschutz", () => {
     render(<SocPage />);
     const pi = within(await screen.findByTestId("host-h-pi"));
     expect(pi.getByText(/ClamAV/)).toBeInTheDocument();
-    if (initSystem === "none") expect(pi.getByText(/kein unterstützter Systemdienst/)).toBeInTheDocument();
-    else expect(pi.getByText(/Status der Auto-Updates unbekannt/)).toBeInTheDocument();
+    expect(pi.getByText(serviceStatus)).toBeInTheDocument();
     expect(pi.queryByRole("button", { name: "Signaturen" })).not.toBeInTheDocument();
     expect(pi.getByText("sudo freshclam")).toBeInTheDocument();
     const attention = within(screen.getByTestId("shield-attention"));
@@ -482,6 +576,620 @@ describe("Nodvard Shield Virenschutz", () => {
     expect(confirmDialog).toHaveBeenCalledWith(expect.stringContaining("Fehlalarm"), expect.objectContaining({ danger: true }));
   });
 
+  it("Quarantäne zeigt 75 ältere offene Funde trotz 250 neuerer erledigter Funde", async () => {
+    const open = Array.from({ length: 75 }, (_, i) => ({
+      ...FINDINGS[0], id: `open-${i}`, path: `/tmp/open-${i}`, detected_at: 1750000000 - i,
+    }));
+    const resolved = Array.from({ length: 250 }, (_, i) => ({
+      ...FINDINGS[0], id: `resolved-${i}`, path: `/tmp/resolved-${i}`, status: "deleted", detected_at: 1750100000 - i,
+    }));
+    const byNewest = [...open, ...resolved].sort((a, b) => b.detected_at - a.detected_at);
+    const base = mockFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input.toString(), window.location.origin);
+      if (url.pathname.endsWith("/defender/findings-page")) {
+        const matching = url.searchParams.get("active") === "false" ? byNewest : byNewest.filter((row) => row.status === "detected");
+        const limit = Number(url.searchParams.get("limit") ?? 200);
+        return new Response(JSON.stringify({ items: matching.slice(0, limit), total: matching.length }), { status: 200 });
+      }
+      return base(input, init);
+    }));
+    window.history.replaceState(null, "", "/ext/shield/soc?tab=quarantine");
+
+    render(<SocPage />);
+
+    expect(await screen.findByText("75 von 75 angezeigt")).toBeInTheDocument();
+    expect(within(screen.getByTestId("findings")).getAllByText("Win.Test.EICAR_HC-1")).toHaveLength(75);
+    expect(screen.getByTestId("finding-text-open-74")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Filter"), { target: { value: "all" } });
+    expect(await screen.findByText("200 von 325 angezeigt")).toBeInTheDocument();
+    expect(screen.getByTestId("finding-text-resolved-199")).toBeInTheDocument();
+    expect(screen.queryByTestId("finding-text-open-0")).toBeNull();
+  });
+
+  it.each(["ignored", "restored", "deleted"])("erledigte Funde bleiben ohne aktive Funde erreichbar: %s", async (status) => {
+    const base = mockFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input.toString(), window.location.origin);
+      if (url.pathname.endsWith("/defender/findings-page")) {
+        const items = url.searchParams.get("active") === "true" ? [] : [{ ...FINDINGS[0], status }];
+        return new Response(JSON.stringify({ items, total: items.length }), { status: 200 });
+      }
+      return base(input, init);
+    }));
+    window.history.replaceState(null, "", "/ext/shield/soc?tab=quarantine");
+    render(<SocPage />);
+    fireEvent.change(await screen.findByLabelText("Filter"), { target: { value: "all" } });
+    expect(await screen.findByTestId("finding-text-f1")).toBeInTheDocument();
+    if (status !== "deleted") expect(screen.getByRole("button", { name: "Wieder beachten" })).toBeInTheDocument();
+  });
+
+  it("nach Ignorieren des letzten Fundes bleibt der Filter erreichbar", async () => {
+    const base = mockFetch([]);
+    let ignored = false;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input.toString(), window.location.origin);
+      if (url.pathname.endsWith("/findings/f1/ignore")) {
+        ignored = true;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.pathname.endsWith("/defender/findings-page")) {
+        const items = ignored && url.searchParams.get("active") === "true" ? [] : [{ ...FINDINGS[0], status: ignored ? "ignored" : "detected" }];
+        return new Response(JSON.stringify({ items, total: items.length }), { status: 200 });
+      }
+      return base(input, init);
+    }));
+    window.history.replaceState(null, "", "/ext/shield/soc?tab=quarantine");
+    render(<SocPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Ignorieren" }));
+    await waitFor(() => expect(screen.queryByTestId("finding-text-f1")).toBeNull());
+    fireEvent.change(screen.getByLabelText("Filter"), { target: { value: "all" } });
+    expect(await screen.findByRole("button", { name: "Wieder beachten" })).toBeInTheDocument();
+  });
+
+  it.each([
+    ["Server", 200], ["Server", 503], ["Filter", 200], ["Filter", 503],
+  ] as const)("Auswahlwechsel (%s, Antwort %s) entfernt den vorigen Stand sofort", async (selection, status) => {
+    const base = mockFetch([]);
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { finish = resolve; });
+    const queries: URLSearchParams[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input.toString(), window.location.origin);
+      if (url.pathname.endsWith("/defender/findings-page")) {
+        queries.push(url.searchParams);
+        if (queries.length > 1) return pending;
+        return new Response(JSON.stringify({ items: FINDINGS, total: 3, next_cursor: "older" }), { status: 200 });
+      }
+      return base(input, init);
+    }));
+    window.history.replaceState(null, "", "/ext/shield/soc?tab=quarantine&host=h-pi");
+    render(<SocPage />);
+    await screen.findByText("2 von 3 angezeigt");
+    expect(screen.getByRole("button", { name: "Ignorieren" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Endgültig löschen" })).toBeEnabled();
+
+    if (selection === "Server") navigateTo("/ext/shield/soc?tab=quarantine&host=h-docker");
+    else fireEvent.change(screen.getByLabelText("Filter"), { target: { value: "all" } });
+
+    expect(queries).toHaveLength(2);
+    expect(queries[1].get("offset")).toBe("0");
+    expect(queries[1].has("cursor")).toBe(false);
+    expect(queries[1].get("host")).toBe(selection === "Server" ? "h-docker" : "h-pi");
+    expect(queries[1].get("active")).toBe(selection === "Filter" ? "false" : "true");
+    expect.soft(screen.queryByTestId("finding-text-f1")).toBeNull();
+    expect.soft(screen.queryByTestId("finding-text-f2")).toBeNull();
+    expect.soft(screen.queryByRole("button", { name: "Ignorieren" })).toBeNull();
+    expect.soft(screen.queryByRole("button", { name: "Endgültig löschen" })).toBeNull();
+    expect.soft(screen.queryByText("2 von 3 angezeigt")).toBeNull();
+    expect.soft(screen.queryByRole("button", { name: "Ältere anzeigen" })).toBeNull();
+
+    const row = { ...FINDINGS[0], id: "new", host_id: selection === "Server" ? "h-docker" : "h-pi" };
+    await act(async () => {
+      finish(new Response(JSON.stringify(status === 200
+        ? { items: [row], total: 1, next_cursor: null }
+        : { detail: "Vorübergehend nicht erreichbar" }), { status }));
+    });
+    if (status === 200) {
+      expect(await screen.findByTestId("finding-text-new")).toBeInTheDocument();
+      expect(screen.getByText("1 von 1 angezeigt")).toBeInTheDocument();
+    } else {
+      expect(await screen.findByTestId("load-error")).toHaveTextContent("Vorübergehend nicht erreichbar");
+      expect(screen.queryByText(/Zuletzt geladener Stand/)).toBeNull();
+      expect(screen.queryByText(/Keine offenen Funde/)).toBeNull();
+    }
+    expect(screen.queryByTestId("finding-text-f1")).toBeNull();
+    expect(screen.queryByTestId("finding-text-f2")).toBeNull();
+  });
+
+  it("der Statusfilter bleibt beim Laden und nach einem Ladefehler bedienbar", async () => {
+    const base = mockFetch([]);
+    const failure = deferred<Response>();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input.toString(), window.location.origin);
+      if (!url.pathname.endsWith("/defender/findings-page")) return base(input, init);
+      if (url.searchParams.get("active") === "false") return failure.promise;
+      return Response.json({ items: [FINDINGS[0]], total: 1, next_cursor: null });
+    }));
+    window.history.replaceState(null, "", "/ext/shield/soc?tab=quarantine");
+    render(<SocPage />);
+    const filter = screen.queryByLabelText("Filter");
+    expect.soft(filter).toBeEnabled();
+    expect(await screen.findByTestId("finding-text-f1")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Filter"), { target: { value: "all" } });
+    expect.soft(screen.queryByLabelText("Filter")).toHaveValue("all");
+    expect(screen.queryByTestId("finding-text-f1")).toBeNull();
+    await act(async () => failure.resolve(Response.json({ detail: "Vorübergehend nicht erreichbar" }, { status: 503 })));
+    expect(screen.getByTestId("load-error")).toHaveTextContent("Vorübergehend nicht erreichbar");
+    expect(screen.getByLabelText("Filter")).toHaveValue("all");
+
+    fireEvent.change(screen.getByLabelText("Filter"), { target: { value: "active" } });
+    expect(await screen.findByTestId("finding-text-f1")).toBeInTheDocument();
+    expect(screen.queryByTestId("load-error")).toBeNull();
+  });
+
+  it("lädt nach einem Reiterwechsel neu, wenn zugleich eine weitere Fundaktion beginnt", async () => {
+    const base = mockFetch([]);
+    const firstAction = deferred<Response>();
+    const secondAction = deferred<Response>();
+    const secondConfirmation = deferred<boolean>();
+    const started: string[] = [];
+    const secondFinding = { ...FINDINGS[0], id: "second", path: "/tmp/second.txt" };
+    let ignored = false;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input.toString(), window.location.origin);
+      if (url.pathname.endsWith("/defender/findings-page")) {
+        const items = ignored ? [secondFinding] : [FINDINGS[0], secondFinding];
+        return Response.json({ items, total: items.length, next_cursor: null });
+      }
+      if (url.pathname.endsWith("/findings/f1/ignore")) {
+        started.push("f1");
+        return firstAction.promise;
+      }
+      if (url.pathname.endsWith("/findings/second/ignore")) {
+        started.push("second");
+        return secondAction.promise;
+      }
+      return base(input, init);
+    }));
+    window.history.replaceState(null, "", "/ext/shield/soc?tab=quarantine");
+    render(<SocPage />);
+    const findingRow = (id: string) => within(screen.getByTestId(`finding-text-${id}`).closest("li")!);
+    await screen.findByTestId("finding-text-f1");
+    fireEvent.click(findingRow("f1").getByRole("button", { name: "Ignorieren" }));
+    await waitFor(() => expect(started).toEqual(["f1"]));
+
+    fireEvent.click(screen.getByRole("tab", { name: "Scans" }));
+    expect(screen.queryByTestId("findings")).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: /Quarantäne/ }));
+    await screen.findByTestId("finding-text-f1");
+    expect(findingRow("f1").getByRole("button", { name: "Ignoriere …" })).toBeDisabled();
+
+    confirmDialog.mockImplementationOnce(() => secondConfirmation.promise);
+    fireEvent.click(findingRow("second").getByRole("button", { name: "Ignorieren" }));
+    await act(async () => {
+      secondConfirmation.resolve(true);
+      ignored = true;
+      firstAction.resolve(Response.json({ ok: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(started).toEqual(["f1", "second"]);
+    expect(findingRow("second").getByRole("button", { name: "Ignoriere …" })).toBeDisabled();
+    expect(screen.queryByTestId("finding-text-f1")).toBeNull();
+    await act(async () => secondAction.resolve(Response.json({ ok: true })));
+  });
+
+  it.each(["ignore", "exclude-folder", "reopen-folder"] as const)("alte Aktion (%s) lädt nach Serverwechsel nur die aktuelle Auswahl", async (action) => {
+    const base = mockFetch([]);
+    const json = (data: unknown) => new Response(JSON.stringify(data), { status: 200 });
+    let finishA!: (response: Response) => void;
+    let finishB!: (response: Response) => void;
+    let confirmB!: (ok: boolean) => void;
+    const pendingA = new Promise<Response>((resolve) => { finishA = resolve; });
+    const pendingB = new Promise<Response>((resolve) => { finishB = resolve; });
+    const confirmationB = new Promise<boolean>((resolve) => { confirmB = resolve; });
+    const queries: string[] = [];
+    const started: string[] = [];
+    let firstFinished = false;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input.toString(), window.location.origin);
+      if (url.pathname.endsWith("/defender/findings-page")) {
+        const host = url.searchParams.get("host")!;
+        queries.push(host);
+        const items = Array.from({ length: action === "exclude-folder" ? 10 : 1 }, (_, i) => ({
+          ...FINDINGS[0], id: `${host}-${i}`, host_id: host, host_name: host === "h-pi" ? "Raspberry Pi" : "docker",
+          path: `/usr/share/sploits/bin/${i}.zip`, status: action === "reopen-folder" ? "ignored" : "detected",
+          note: action === "reopen-folder" ? "Der Ordner /usr/share/sploits/bin ist auf allen Servern von den Scans ausgenommen." : null,
+        }));
+        if (host === "h-docker" && firstFinished) {
+          items.push({ ...items[0], id: "fresh", path: "/tmp/fresh.txt", status: "detected", note: null });
+        }
+        return json({ items, total: items.length, next_cursor: null });
+      }
+      if (init?.method === "POST" && url.pathname.endsWith(`/${action}`)) {
+        const host = action === "ignore" ? url.pathname.includes("/h-pi-0/") ? "h-pi" : "h-docker"
+          : (JSON.parse(init.body as string) as { host_id: string }).host_id;
+        started.push(host);
+        return host === "h-pi" ? pendingA : pendingB;
+      }
+      return base(input, init);
+    }));
+    window.history.replaceState(null, "", "/ext/shield/soc?tab=quarantine&host=h-pi");
+    render(<SocPage />);
+    if (action === "reopen-folder") fireEvent.change(await screen.findByLabelText("Filter"), { target: { value: "all" } });
+    const buttonName = action === "ignore" ? "Ignorieren" : action === "exclude-folder"
+      ? "Diesen Ordner ausnehmen" : "Alle Funde dieses Ordners wieder beachten";
+    fireEvent.click(await screen.findByRole("button", { name: buttonName }));
+    await waitFor(() => expect(started).toEqual(["h-pi"]));
+
+    navigateTo("/ext/shield/soc?tab=quarantine&host=h-docker");
+    await screen.findByTestId("finding-text-h-docker-0");
+    const switchedAt = queries.length;
+    confirmDialog.mockImplementationOnce(() => confirmationB);
+    fireEvent.click(screen.getByRole("button", { name: buttonName }));
+    // Beide Änderungen landen im selben Commit: Die Zahl laufender Aktionen bleibt eins.
+    await act(async () => {
+      confirmB(true);
+      firstFinished = true;
+      finishA(json({ ok: true, closed: 10, reopened: 1 }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(started).toEqual(["h-pi", "h-docker"]);
+    expect.soft(queries.slice(switchedAt)).toContain("h-docker");
+    expect.soft(queries.slice(switchedAt)).not.toContain("h-pi");
+    expect.soft(screen.queryByTestId("finding-text-fresh")).toBeInTheDocument();
+    expect.soft(screen.queryByTestId("finding-text-h-pi-0")).toBeNull();
+    expect.soft(screen.queryByTestId("finding-text-h-docker-0")).toBeInTheDocument();
+    expect(within(screen.getByTestId("host-filter")).getByText("docker")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: action === "ignore" ? "Ignoriere …" : buttonName })).toBeDisabled();
+    await act(async () => { finishB(json({ ok: true, closed: 10, reopened: 1 })); });
+  });
+
+  it("Nachladen derselben Auswahl behält die bisherigen Funde während der Anfrage", async () => {
+    const base = mockFetch([]);
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { finish = resolve; });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input.toString(), window.location.origin);
+      if (url.pathname.endsWith("/defender/findings-page")) {
+        if (url.searchParams.get("offset") !== "0") return pending;
+        return new Response(JSON.stringify({ items: [FINDINGS[0]], total: 2, next_cursor: "older" }), { status: 200 });
+      }
+      return base(input, init);
+    }));
+    window.history.replaceState(null, "", "/ext/shield/soc?tab=quarantine");
+    render(<SocPage />);
+    const more = await screen.findByRole("button", { name: "Ältere anzeigen" });
+    fireEvent.click(more);
+    expect(screen.getByTestId("finding-text-f1")).toBeInTheDocument();
+    expect(screen.getByText("1 von 2 angezeigt")).toBeInTheDocument();
+    expect(more).toBeDisabled();
+    await act(async () => {
+      finish(new Response(JSON.stringify({ items: [FINDINGS[1]], total: 2, next_cursor: null }), { status: 200 }));
+    });
+    expect(await screen.findByTestId("finding-text-f2")).toBeInTheDocument();
+    expect(screen.getByTestId("finding-text-f1")).toBeInTheDocument();
+    expect(screen.getByText("2 von 2 angezeigt")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["ignore", 200, "Ignorieren"],
+    ["ignore", 503, "Ignorieren"],
+    ["exclude-folder", 200, "Ordner ausnehmen"],
+    ["reopen-folder", 200, "Alle Funde dieses Ordners wieder beachten"],
+  ] as const)("behält nach %s (HTTP %s) die nachgeladenen Funde", async (action, status, button) => {
+    const base = mockFetch([]);
+    const initialStatus = action === "reopen-folder" ? "ignored" : "detected";
+    const older = {
+      ...FINDINGS[0], id: "older", path: "/usr/share/archive/test.zip", status: initialStatus,
+      note: action === "reopen-folder" ? "Der Ordner /usr/share/archive ist auf allen Servern von den Scans ausgenommen." : null,
+    };
+    const rows = [
+      ...Array.from({ length: 200 }, (_, i) => ({ ...FINDINGS[0], id: `new-${i}` })),
+      older, { ...FINDINGS[0], id: "oldest" },
+    ];
+    let acted = false;
+    const refreshCursors: (string | null)[] = [];
+    const json = (data: unknown, code = 200) => new Response(JSON.stringify(data), { status: code });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input.toString(), window.location.origin);
+      if (url.pathname.endsWith("/defender/findings-page")) {
+        const cursor = url.searchParams.get("cursor");
+        if (acted) refreshCursors.push(cursor);
+        const matching = rows.filter((row) => url.searchParams.get("active") === "false" || row.status === "detected");
+        const offset = cursor ? matching.findIndex((row) => row.id === cursor) + 1 : Number(url.searchParams.get("offset"));
+        const items = matching.slice(offset, offset + Number(url.searchParams.get("limit")));
+        return json({ items, total: matching.length, next_cursor: offset + items.length < matching.length ? items.at(-1)?.id : null });
+      }
+      if (init?.method === "POST" && url.pathname.endsWith(`/${action}`)) {
+        acted = true;
+        if (status === 503) return json({ detail: "Aktion fehlgeschlagen" }, status);
+        older.status = action === "reopen-folder" ? "detected" : "ignored";
+        return json({ ok: true, closed: 1, reopened: 1 });
+      }
+      return base(input, init);
+    }));
+    window.history.replaceState(null, "", "/ext/shield/soc?tab=quarantine");
+    render(<SocPage />);
+    if (action === "reopen-folder") fireEvent.change(await screen.findByLabelText("Filter"), { target: { value: "all" } });
+    fireEvent.click(await screen.findByText("Ältere anzeigen", { selector: "button" }));
+    const row = (await screen.findByTestId("finding-text-older")).closest("li")!;
+    await act(async () => { fireEvent.click(within(row).getByRole("button", { name: button })); });
+
+    expect(refreshCursors).toContain("new-199");
+    expect(screen.getByTestId("finding-text-oldest")).toBeInTheDocument();
+    if (status === 200 && action !== "reopen-folder") expect(screen.queryByTestId("finding-text-older")).toBeNull();
+    else expect(screen.getByTestId("finding-text-older")).toBeInTheDocument();
+  });
+
+  it("lädt die angeforderte ältere Seite neu, wenn Ignorieren zuerst fertig wird", async () => {
+    const base = mockFetch([]);
+    const json = (data: unknown) => new Response(JSON.stringify(data), { status: 200 });
+    let finishIgnore!: () => void;
+    let finishOlder!: () => void;
+    const ignore = new Promise<void>((resolve) => { finishIgnore = resolve; });
+    const older = new Promise<void>((resolve) => { finishOlder = resolve; });
+    const cursors: (string | null)[] = [];
+    let ignoring = false;
+    let ignored = false;
+    const oldest = { ...FINDINGS[0], id: "oldest" };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input.toString(), window.location.origin);
+      if (url.pathname.endsWith("/findings/f1/ignore") && init?.method === "POST") {
+        ignoring = true;
+        await ignore;
+        ignored = true;
+        return json({ ok: true });
+      }
+      if (url.pathname.endsWith("/defender/findings-page")) {
+        const cursor = url.searchParams.get("cursor");
+        cursors.push(cursor);
+        if (cursor === "older") {
+          await older;
+          return json({ items: [oldest], total: 3, next_cursor: null });
+        }
+        if (cursor === "refreshed") return json({ items: [oldest], total: 2, next_cursor: null });
+        return ignored
+          ? json({ items: [FINDINGS[1]], total: 2, next_cursor: "refreshed" })
+          : json({ items: FINDINGS, total: 3, next_cursor: "older" });
+      }
+      return base(input, init);
+    }));
+    window.history.replaceState(null, "", "/ext/shield/soc?tab=quarantine");
+    render(<SocPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Ignorieren" }));
+    await waitFor(() => expect(ignoring).toBe(true));
+    fireEvent.click(screen.getByRole("button", { name: "Ältere anzeigen" }));
+    expect(cursors).toContain("older");
+
+    await act(async () => { finishIgnore(); });
+    await act(async () => { finishOlder(); });
+
+    expect(cursors).toContain("refreshed");
+    expect(screen.getByTestId("finding-text-oldest")).toBeInTheDocument();
+    expect(screen.queryByTestId("finding-text-f1")).toBeNull();
+    expect(screen.getByText("2 von 2 angezeigt")).toBeInTheDocument();
+  });
+
+  it("mehrfaches Nachladen lädt jede Seite nur einmal und erreicht die ältesten Funde", async () => {
+    const base = mockFetch([]);
+    const rows = Array.from({ length: 600 }, (_, i) => ({ ...FINDINGS[0], id: `page-${i}`, path: `/tmp/${i}` }));
+    const offsets: number[] = [];
+    let finish: () => void = () => undefined;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input.toString(), window.location.origin);
+      if (url.pathname.endsWith("/defender/findings-page")) {
+        const offset = Number(url.searchParams.get("offset"));
+        offsets.push(offset);
+        if (offset === 200) await pending;
+        return new Response(JSON.stringify({ items: rows.slice(offset, offset + 200), total: rows.length }), { status: 200 });
+      }
+      return base(input, init);
+    }));
+    window.history.replaceState(null, "", "/ext/shield/soc?tab=quarantine");
+    render(<SocPage />);
+    const more = await screen.findByText("Ältere anzeigen", { selector: "button" });
+    act(() => { fireEvent.click(more); fireEvent.click(more); });
+    await act(async () => { finish(); await pending; });
+    await screen.findByText(/von 600 angezeigt/);
+    expect(offsets).toEqual([0, 200]);
+    await waitFor(() => expect(more).toBeEnabled());
+    fireEvent.click(more);
+    expect(await screen.findByTestId("finding-text-page-599")).toBeInTheDocument();
+    expect(screen.getByText("600 von 600 angezeigt")).toBeInTheDocument();
+    expect(offsets).toEqual([0, 200, 400]);
+    expect(screen.queryByText("Ältere anzeigen", { selector: "button" })).toBeNull();
+  }, 15000);
+
+  it("lädt den ältesten offenen Fund auch nach einer Änderung durch einen anderen Client", async () => {
+    const base = mockFetch([]);
+    const rows = Array.from({ length: 201 }, (_, i) => ({
+      ...FINDINGS[0], id: `page-${i}`, path: `/tmp/${i}`, detected_at: FINDINGS[0].detected_at - i,
+    }));
+    const cursors: (string | null)[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input.toString(), window.location.origin);
+      if (url.pathname.endsWith("/defender/findings-page")) {
+        const cursor = url.searchParams.get("cursor");
+        cursors.push(cursor);
+        const start = cursor ? rows.findIndex((row) => row.id === cursor) + 1 : Number(url.searchParams.get("offset"));
+        const items = rows.slice(start, start + 200);
+        const next_cursor = start + items.length < rows.length ? items.at(-1)!.id : null;
+        return new Response(JSON.stringify({ items, total: rows.length, next_cursor }), { status: 200 });
+      }
+      return base(input, init);
+    }));
+    window.history.replaceState(null, "", "/ext/shield/soc?tab=quarantine");
+    window.__nodvardDeck.hasPermission = vi.fn().mockReturnValue(false);
+    render(<SocPage />);
+    const more = await screen.findByText("Ältere anzeigen", { selector: "button" });
+    rows.shift();
+    fireEvent.click(more);
+    expect(await screen.findByTestId("finding-text-page-200")).toBeInTheDocument();
+    expect(screen.getByText("201 geladen · aktuell 200 Funde")).toBeInTheDocument();
+    expect(cursors).toEqual([null, "page-199"]);
+    expect(screen.queryByText("Ältere anzeigen", { selector: "button" })).toBeNull();
+  });
+
+  it("holt einen neueren Fund nach dem Ende der Liste durch Aktualisieren", async () => {
+    const base = mockFetch([]);
+    const rows = Array.from({ length: 201 }, (_, i) => ({
+      ...FINDINGS[0], id: `page-${i}`, path: `/tmp/${i}`, detected_at: FINDINGS[0].detected_at - i,
+    }));
+    const cursors: (string | null)[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input.toString(), window.location.origin);
+      if (url.pathname.endsWith("/defender/findings-page")) {
+        const cursor = url.searchParams.get("cursor");
+        cursors.push(cursor);
+        const start = cursor ? rows.findIndex((row) => row.id === cursor) + 1 : Number(url.searchParams.get("offset"));
+        const items = rows.slice(start, start + Number(url.searchParams.get("limit")));
+        const next_cursor = start + items.length < rows.length ? items.at(-1)!.id : null;
+        return new Response(JSON.stringify({ items, total: rows.length, next_cursor }), { status: 200 });
+      }
+      return base(input, init);
+    }));
+    window.history.replaceState(null, "", "/ext/shield/soc?tab=quarantine");
+    window.__nodvardDeck.hasPermission = vi.fn().mockReturnValue(false);
+    render(<SocPage />);
+
+    const more = await screen.findByRole("button", { name: "Ältere anzeigen" });
+    expect(screen.getByRole("button", { name: "Liste aktualisieren" })).toBeEnabled();
+    rows.unshift({ ...rows[0], id: "newer", path: "/tmp/newer", detected_at: rows[0].detected_at + 1 });
+    fireEvent.click(more);
+    expect(await screen.findByText("201 von 202 angezeigt")).toBeInTheDocument();
+    expect(screen.queryByTestId("finding-text-newer")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Ältere anzeigen" })).toBeNull();
+    const hint = screen.getByText("Die Liste ist unvollständig.");
+    fireEvent.click(within(hint.parentElement!).getByRole("button", { name: "Liste aktualisieren" }));
+    expect(await screen.findByTestId("finding-text-newer")).toBeInTheDocument();
+    expect(screen.getByTestId("finding-text-page-200")).toBeInTheDocument();
+    expect(screen.getByText("202 von 202 angezeigt")).toBeInTheDocument();
+    expect(screen.queryByText(/Die Liste ist unvollständig/)).toBeNull();
+    expect(cursors).toEqual([null, "page-199", null, "page-198"]);
+  });
+
+  it("warnt bei ausgetauschten Funden trotz gleicher Gesamtzahl", async () => {
+    const base = mockFetch([]);
+    const rows = Array.from({ length: 201 }, (_, i) => ({
+      ...FINDINGS[0], id: `page-${i}`, path: `/tmp/${i}`, detected_at: FINDINGS[0].detected_at - i,
+    }));
+    let revision = "before";
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input.toString(), window.location.origin);
+      if (!url.pathname.endsWith("/defender/findings-page")) return base(input, init);
+      const cursor = url.searchParams.get("cursor");
+      const start = cursor ? rows.findIndex((row) => row.id === cursor) + 1 : 0;
+      const items = rows.slice(start, start + Number(url.searchParams.get("limit")));
+      return Response.json({ items, total: rows.length, next_cursor: start + items.length < rows.length ? items.at(-1)!.id : null, revision });
+    }));
+    window.history.replaceState(null, "", "/ext/shield/soc?tab=quarantine");
+    window.__nodvardDeck.hasPermission = vi.fn().mockReturnValue(false);
+    render(<SocPage />);
+    const more = await screen.findByText("Ältere anzeigen", { selector: "button" });
+    rows.splice(0, 1, { ...rows[0], id: "newer", path: "/tmp/newer", detected_at: rows[0].detected_at + 1 });
+    revision = "after";
+
+    fireEvent.click(more);
+    expect(await screen.findByTestId("finding-text-page-200")).toBeInTheDocument();
+    expect(screen.queryByText("201 von 201 angezeigt")).toBeNull();
+    const hint = screen.getByText("Die Liste kann veraltet sein.");
+    fireEvent.click(within(hint.parentElement!).getByRole("button", { name: "Liste aktualisieren" }));
+    expect(await screen.findByTestId("finding-text-newer")).toBeInTheDocument();
+    expect(screen.queryByTestId("finding-text-page-0")).toBeNull();
+    expect(screen.getByTestId("finding-text-page-200")).toBeInTheDocument();
+    expect(screen.getByText("201 von 201 angezeigt")).toBeInTheDocument();
+    expect(screen.queryByText("Die Liste kann veraltet sein.")).toBeNull();
+  });
+
+  it("behält die Bedrohungszahl der jüngsten Aktualisierung", async () => {
+    const noThreats = { ...OVERVIEW, summary: { ...OVERVIEW.summary, open_threats: 0 } };
+    const base = mockFetch([], noThreats);
+    const olderOverview = deferred<Response>();
+    const newerOverview = deferred<Response>();
+    let requests = 0;
+    let reopened = false;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input.toString();
+      if (url.endsWith("/defender/overview")) {
+        requests += 1;
+        if (requests === 2) return olderOverview.promise;
+        if (requests === 3) return newerOverview.promise;
+      }
+      if (url.includes("/defender/findings-page")) {
+        const items = reopened ? [FINDINGS[0]] : [];
+        return Response.json({ items, total: items.length, next_cursor: null });
+      }
+      return base(input, init);
+    }));
+    window.history.replaceState(null, "", "/ext/shield/soc?tab=quarantine");
+    render(<SocPage />);
+    await screen.findByText("0 von 0 angezeigt");
+    const refresh = screen.getByRole("button", { name: "Liste aktualisieren" });
+    fireEvent.click(refresh);
+    await waitFor(() => expect(refresh).toBeEnabled());
+
+    reopened = true;
+    fireEvent.click(refresh);
+    await screen.findByTestId("finding-text-f1");
+    await act(async () => { newerOverview.resolve(Response.json(OVERVIEW)); });
+    const quarantine = screen.getByRole("tab", { name: /^Quarantäne/ });
+    expect(within(quarantine).getByText("1")).toBeInTheDocument();
+
+    await act(async () => { olderOverview.resolve(Response.json(noThreats)); });
+    expect(within(quarantine).getByText("1")).toBeInTheDocument();
+  });
+
+  it("überlappende Seiten zeigen IDs nur einmal und behalten den Seitenoffset", async () => {
+    const base = mockFetch([]);
+    const rows = ["a", "b", "b", "c", "d", "e"].map((id) => ({ ...FINDINGS[0], id }));
+    const offsets: number[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input.toString(), window.location.origin);
+      if (url.pathname.endsWith("/defender/findings-page")) {
+        const offset = Number(url.searchParams.get("offset"));
+        offsets.push(offset);
+        return new Response(JSON.stringify({ items: rows.slice(offset, offset + 2), total: rows.length }), { status: 200 });
+      }
+      return base(input, init);
+    }));
+    window.history.replaceState(null, "", "/ext/shield/soc?tab=quarantine");
+    render(<SocPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Ältere anzeigen" }));
+    await screen.findByTestId("finding-text-c");
+    expect(screen.getAllByTestId("finding-text-b")).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Ältere anzeigen" }));
+    expect(await screen.findByTestId("finding-text-e")).toBeInTheDocument();
+    expect(offsets).toEqual([0, 2, 4]);
+    expect(screen.queryByRole("button", { name: "Ältere anzeigen" })).toBeNull();
+  });
+
+  it("Erneut versuchen lädt nach einem Fehler mit einem ganzzahligen Offset", async () => {
+    const base = mockFetch([]);
+    const offsets: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input.toString(), window.location.origin);
+      if (url.pathname.endsWith("/defender/findings-page")) {
+        const offset = url.searchParams.get("offset")!;
+        offsets.push(offset);
+        if (offsets.length === 1) return new Response(JSON.stringify({ detail: "Vorübergehend nicht erreichbar" }), { status: 503 });
+        if (!/^\d+$/.test(offset)) return new Response(JSON.stringify({ detail: "Offset muss eine Ganzzahl sein" }), { status: 422 });
+        return new Response(JSON.stringify({ items: FINDINGS, total: FINDINGS.length }), { status: 200 });
+      }
+      return base(input, init);
+    }));
+    window.history.replaceState(null, "", "/ext/shield/soc?tab=quarantine");
+    render(<SocPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Erneut versuchen" }));
+    await waitFor(() => expect(offsets).toEqual(["0", "0"]));
+    expect(await screen.findByTestId("finding-text-f1")).toBeInTheDocument();
+    expect(screen.queryByTestId("load-error")).toBeNull();
+  });
+
   it("viele offene Funde in einem Ordner: Hinweis, Ordner ausnehmen nach Rückfrage", async () => {
     const calls: Call[] = [];
     const crowd = Array.from({ length: 10 }, (_, i) => ({
@@ -506,14 +1214,42 @@ describe("Nodvard Shield Virenschutz", () => {
     expect(hint).toHaveTextContent("„/usr/share/sploits/bin“");
     expect(hint).toHaveTextContent("Auf Raspberry Pi sind 13 Funde");
     expect(hint).toHaveTextContent("Ausgenommene Ordner");
-    fireEvent.click(screen.getByRole("button", { name: "Ordner ausnehmen und Funde schließen" }));
+    fireEvent.click(screen.getByRole("button", { name: "Diesen Ordner ausnehmen" }));
     await waitFor(() => expect(calls.some((c) => c.url.endsWith("/findings/exclude-folder"))).toBe(true));
     expect(confirmDialog).toHaveBeenCalledWith(expect.stringContaining("auf ALLEN Servern"), expect.objectContaining({ danger: true }));
-    expect(confirmDialog).toHaveBeenCalledWith(expect.stringContaining("Offene Funde in diesem Ordner werden auf allen Servern geschlossen."), expect.anything());
+    expect(confirmDialog).toHaveBeenCalledWith(expect.stringContaining("Funde mit bestätigten Pfaden werden geschlossen. Ungeprüfte Funde bleiben offen."), expect.anything());
     expect(confirmDialog).toHaveBeenCalledWith(expect.stringContaining("Entfernst du den Ausschluss"), expect.anything());
     expect(calls.find((c) => c.url.endsWith("/findings/exclude-folder"))?.body).toEqual({ host_id: "h-pi", folder: "/usr/share/sploits/bin", all_servers: true });
     expect(confirmDialog).toHaveBeenCalledTimes(2);
   });
+
+  it.each([{ closed: 0, unchecked: 3 }, { closed: 2, unchecked: 1 }, { closed: 3, unchecked: 0 }])(
+    "erklärt nach der Ordnerausnahme $unchecked ungeprüfte Funde bei $closed geschlossenen",
+    async ({ closed, unchecked }) => {
+      const base = mockFetch([]);
+      const folder = "/usr/share/adaptixc2/extenders";
+      vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = input.toString();
+        if (url.includes("/defender/findings") && (init?.method ?? "GET") === "GET") {
+          return new Response(JSON.stringify([{ ...FINDINGS[0], path: `${folder}/stub.x64.bin`, status: "detected" }]), { status: 200 });
+        }
+        if (url.endsWith("/findings/exclude-folder")) return new Response(JSON.stringify({ ok: true, closed, unchecked }), { status: 200 });
+        return base(input, init);
+      }));
+      window.history.replaceState(null, "", "/ext/shield/soc?tab=quarantine");
+      render(<SocPage />);
+      fireEvent.click(await screen.findByRole("button", { name: "Ordner ausnehmen" }));
+      const notice = await screen.findByText(new RegExp(`ausgenommen, ${closed} (Fund|Funde) geschlossen`));
+      if (unchecked) {
+        expect(notice).toHaveTextContent(`${unchecked} ${unchecked === 1 ? "Fund" : "Funde"} unter diesem Ordner`);
+        expect(notice).toHaveTextContent("weil der Scan abgebrochen wurde oder die Pfade nicht gesichert sind");
+        expect(notice).toHaveTextContent("Ein vollständiger Scan muss die Pfade bestätigen");
+        expect(notice).toHaveTextContent("Ausgenommene Ordner");
+      } else {
+        expect(notice).not.toHaveTextContent("ungeprüft");
+      }
+    },
+  );
 
   it.each([
     { answers: [false], sent: false },
@@ -572,7 +1308,7 @@ describe("Nodvard Shield Virenschutz", () => {
     await screen.findByTestId("host-h-pi");
     fireEvent.click(screen.getByRole("tab", { name: /Quarantäne/ }));
     const list = within(await screen.findByTestId("findings"));
-    expect(list.getAllByRole("button", { name: "Ordner ausnehmen" })).toHaveLength(200);
+    expect(list.getAllByText("Ordner ausnehmen", { selector: "button" })).toHaveLength(200);
     expect(screen.queryByTestId("crowded-folder")).toBeNull();
     const row = list.getByTestId("finding-text-bulk-149").closest("li")!;
     await act(async () => { fireEvent.click(within(row).getByRole("button", { name: "Ordner ausnehmen" })); });
@@ -629,9 +1365,9 @@ describe("Nodvard Shield Virenschutz", () => {
     await screen.findByTestId("host-h-pi");
     fireEvent.click(screen.getByRole("tab", { name: /Quarantäne/ }));
     expect(await screen.findByTestId("crowded-folder")).toHaveTextContent("samt Unterordnern offen");
-    fireEvent.click(screen.getByRole("button", { name: "Ordner ausnehmen und Funde schließen" }));
+    fireEvent.click(screen.getByRole("button", { name: "Diesen Ordner ausnehmen" }));
     await waitFor(() => expect(calls.filter((c) => c.url.endsWith("/findings/exclude-folder"))).toHaveLength(1));
-    expect(screen.getByRole("button", { name: "Ordner ausnehmen und Funde schließen" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Diesen Ordner ausnehmen" })).toBeDisabled();
     expect(confirmDialog).toHaveBeenCalledWith(expect.stringContaining("„/usr/share/sploits/bin“ samt Unterordnern auf ALLEN"), expect.anything());
     expect(confirmDialog).toHaveBeenCalledWith(expect.stringContaining("nicht geprüft, ob dort andere Konten in den Ordner schreiben dürfen"), expect.anything());
     finish();
@@ -726,7 +1462,7 @@ describe("Nodvard Shield Virenschutz", () => {
     await screen.findByTestId("host-h-pi");
     fireEvent.click(screen.getByRole("tab", { name: /Quarantäne/ }));
     await screen.findByTestId("crowded-folder");
-    fireEvent.click(screen.getByRole("button", { name: "Ordner ausnehmen und Funde schließen" }));
+    fireEvent.click(screen.getByRole("button", { name: "Diesen Ordner ausnehmen" }));
     await waitFor(() => expect(confirmDialog).toHaveBeenCalledTimes(2));
     expect(confirmDialog).toHaveBeenLastCalledWith(expect.stringContaining("allen Servern"), expect.anything());
     expect(calls.some((c) => c.url.endsWith("/findings/exclude-folder"))).toBe(false);
@@ -748,7 +1484,7 @@ describe("Nodvard Shield Virenschutz", () => {
     await screen.findByTestId("host-h-pi");
     fireEvent.click(screen.getByRole("tab", { name: /Quarantäne/ }));
     expect(await screen.findByTestId("crowded-folder")).toHaveTextContent("mindestens 200 Funde");
-    fireEvent.click(screen.getByRole("button", { name: "Ordner ausnehmen und Funde schließen" }));
+    fireEvent.click(screen.getByText("Diesen Ordner ausnehmen", { selector: "button" }));
     await waitFor(() => expect(confirmDialog).toHaveBeenCalledWith(expect.stringContaining("mindestens 200 offenen Funde"), expect.anything()));
   });
 

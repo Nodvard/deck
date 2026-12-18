@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -71,12 +72,20 @@ def _run_guarded(ix, tmp_path: Path, ip: str, peer: dict[str, str]) -> tuple[sub
     bindir.mkdir(exist_ok=True)
     log = tmp_path / "aufrufe"
     stub = bindir / "fail2ban-client"
-    stub.write_text(f'#!/bin/sh\necho "$*" >> {log}\n')
+    stub.write_text(f'#!/bin/sh\necho "$*" >> {shlex.quote(str(log))}\n')
     stub.chmod(0o755)
     env = {"PATH": f"{bindir}:/usr/bin:/bin", "LC_ALL": "C", **peer}
     done = subprocess.run(["sh", "-c", ix.deck_address_guard(ip) + ix.ban_command(ip)], capture_output=True, text=True,
                           env=env, timeout=30, check=False)
     return done, log.read_text().splitlines() if log.exists() else []
+
+
+def test_no_windows_paths_are_tracked_in_repository_root():
+    root = Path(__file__).resolve().parents[2]
+    tracked = subprocess.run(["git", "ls-files", "-z"], cwd=root, capture_output=True, check=True).stdout
+    bad_names = [name for name in tracked.decode().split("\0") if "/" not in name and "\\" not in name and "\uf03a" in name]
+    assert bad_names == []
+    assert not [path.name for path in root.iterdir() if path.is_file() and "\uf03a" in path.name]
 
 
 @pytest.mark.skipif(shutil.which("sh") is None, reason="braucht eine POSIX-Shell")

@@ -35,6 +35,8 @@ from nodvard_sdk import ActionResult
 from nodvard_sdk.errors import PermissionDenied
 from sqlalchemy import select
 
+from extension_test_support import enable_module
+
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 SHIELD_SRC = REPO_EXTENSIONS_DIR / "shield" / "src"
 
@@ -105,9 +107,7 @@ def _old_image_folder(tmp_path: Path) -> Path:
     # Die nachgebaute alte Erweiterung braucht für die neuen Tabellen ihre eigene Vorsilbe.
     models = target / "src" / OLD_PACKAGE / "models.py"
     text = models.read_text(encoding="utf-8")
-    for table in ("weekly_reports", "guest_runs"):
-        assert f'__tablename__ = "ext_shield_{table}"' in text
-        text = text.replace(f'__tablename__ = "ext_shield_{table}"', f'__tablename__ = "ext_nexus_soc_{table}"')
+    text = text.replace('__tablename__ = "ext_shield_', '__tablename__ = "ext_nexus_soc_')
     models.write_text(text, encoding="utf-8")
     return root
 
@@ -174,9 +174,12 @@ async def _state_of_0_6(db_session, shield_models, host_id: str) -> dict:
     """Die Datenbank einer Installation mit 0.6: Zeile `nexus-soc` (eingeschaltet, mit Einstellungen), ihre Zeitplaene,
     ein Fund in der Quarantaene und ein offener Vorschlag `nexus_soc.upgrade`. -> Zeitplan-Kennungen je Schluessel
     und die Kennung des Vorschlags."""
+    from nodvard_sdk import load_manifest
+
+    granted = load_manifest(REPO_EXTENSIONS_DIR / "shield" / "extension.toml").permissions
     db_session.add(ExtensionRecord(
         id="nexus-soc", version="0.1.0", api_version="0.1.0", state="enabled", source="bundled",
-        settings=dict(SETTINGS_OF_0_6), manifest={"id": "nexus-soc", "name": "Nodvard Shield"}, granted_permissions=[],
+        settings=dict(SETTINGS_OF_0_6), manifest={"id": "nexus-soc", "name": "Nodvard Shield"}, granted_permissions=granted,
     ))
     job_ids = {}
     for key in JOB_KEYS:
@@ -389,7 +392,7 @@ async def test_a_new_installation_stores_everything_under_shield_and_the_old_add
     ids = await _row_ids(db_session)
     assert "shield" in ids and "nexus-soc" not in ids
 
-    enabled = await client.post("/api/v1/extensions/shield/enable", headers=headers)
+    enabled = await enable_module(client, "/api/v1/extensions/shield/enable", headers=headers)
     assert enabled.status_code == 200, enabled.text
     loaded = get_extension_runtime().loaded["shield"]
     assert loaded.store_id == "shield"
@@ -429,7 +432,7 @@ async def test_the_old_addresses_change_an_incident_only_with_soc_manage(
     owner = await _owner_headers(client)
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
-    assert (await client.post("/api/v1/extensions/shield/enable", headers=owner)).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/shield/enable", headers=owner)).status_code == 200
 
     role = Role(name="nur-lesen", permissions=[RolePermission(permission="soc.read")])
     user = User(username="leser", password_hash=security.hash_password("correct-horse-battery"), is_active=True)

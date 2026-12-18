@@ -12,9 +12,9 @@ from nodvard_deck.ext.runtime import get_extension_runtime
 from nodvard_sdk import FileEntry, FileSourceProvider, Page
 from test_ext_documents import (  # noqa: F401
     _auth_header,
-    _cleanup_sys_path,
     _create_documents_tables,
     _enable_documents,
+    _extension_path,
     _png_bytes,
 )
 
@@ -183,8 +183,10 @@ async def test_at_most_a_batch_per_run(client, db_session, test_settings):
         source.put(f"/Scans/scan{i:02d}.pdf", _pdf() + str(i).encode())
     first = await _fetch(client, headers)
     assert first["imported"] == MAX_FILES_PER_RUN and first["more_waiting"] is True
+    assert first["remaining"] == 2
     second = await _fetch(client, headers)
     assert second["imported"] == 2 and second["more_waiting"] is False
+    assert second["remaining"] == 0
 
 
 @pytest.mark.asyncio
@@ -206,6 +208,7 @@ async def test_a_file_that_cannot_be_saved_does_not_stop_the_rest(client, db_ses
     monkeypatch.setattr(documents_module, "save_document", _save)
     run = await _fetch(client, headers)
     assert run["ok"] is True and run["imported"] == 1 and run["failed"] == ["a-kaputt.pdf"]
+    assert run["remaining"] == 0 and run["more_waiting"] is False
     assert await _documents(client, headers) == ["b-gut.pdf"], "kein halbes Dokument von der kaputten Datei"
     remembered = {r.path for r in (await db_session.execute(select(InboxFile))).scalars()}
     assert remembered == {"/Scans/b-gut.pdf"}, "die kaputte kommt beim nächsten Lauf wieder dran"
@@ -228,6 +231,58 @@ async def test_unreadable_files_do_not_hold_up_new_ones(client, db_session, test
     run = await _fetch(client, headers)
     assert run["failed"] == ["alt0.pdf", "alt1.pdf", "alt2.pdf"]
     assert run["imported"] == MAX_FILES_PER_RUN and run["more_waiting"] is True
+    assert run["remaining"] == 1
+    run = await _fetch(client, headers)
+    assert run["imported"] == 1 and run["failed"] == ["alt0.pdf", "alt1.pdf", "alt2.pdf"]
+    assert run["remaining"] == 0 and run["more_waiting"] is False
+
+
+@pytest.mark.asyncio
+async def test_attempt_limit_counts_only_untried_files(client, db_session, test_settings, monkeypatch):
+    from nodvard_deck_ext_documents import inbox
+
+    monkeypatch.setattr(inbox, "MAX_ATTEMPTS_PER_RUN", 2)
+    headers, source = await _setup(client, db_session, test_settings)
+    for i in range(3):
+        path = f"/Scans/scan{i}.pdf"
+        source.put(path, _pdf())
+        source.broken.add(path)
+    run = await _fetch(client, headers)
+    assert run["failed"] == ["scan0.pdf", "scan1.pdf"]
+    assert run["remaining"] == 1 and run["more_waiting"] is True
+    source.broken.remove("/Scans/scan2.pdf")
+    next_run = await _fetch(client, headers)
+    # Die unversuchte Datei kommt vor den Wiederholungen; das Limit reicht danach nur noch für eine davon.
+    assert next_run["imported"] == 1 and next_run["failed"] == ["scan0.pdf"]
+    assert next_run["remaining"] == 1 and next_run["more_waiting"] is True
+    assert await _documents(client, headers) == ["scan2.pdf"]
+    # Die abgeschnittene Wiederholung wartet länger und kommt zuerst dran.
+    last_run = await _fetch(client, headers)
+    assert last_run["failed"] == ["scan1.pdf", "scan0.pdf"]
+    assert last_run["remaining"] == 0 and last_run["more_waiting"] is False
+
+
+@pytest.mark.asyncio
+async def test_untried_inbox_files_stay_ahead_of_failures_from_multiple_runs(client, db_session, test_settings, monkeypatch):
+    from nodvard_deck_ext_documents import inbox
+
+    monkeypatch.setattr(inbox, "MAX_ATTEMPTS_PER_RUN", 2)
+    headers, source = await _setup(client, db_session, test_settings)
+    for i in range(5):
+        path = f"/Scans/scan{i}.pdf"
+        source.put(path, _pdf())
+        if i < 4:
+            source.broken.add(path)
+
+    first = await _fetch(client, headers)
+    assert first["failed"] == ["scan0.pdf", "scan1.pdf"]
+    second = await _fetch(client, headers)
+    assert second["failed"] == ["scan2.pdf", "scan3.pdf"]
+    third = await _fetch(client, headers)
+    assert third["imported"] == 1 and third["failed"] == ["scan0.pdf"]
+    assert await _documents(client, headers) == ["scan4.pdf"]
+    fourth = await _fetch(client, headers)
+    assert fourth["failed"] == ["scan1.pdf", "scan2.pdf"]
 
 
 @pytest.mark.asyncio
@@ -318,3 +373,75 @@ def test_content_check_and_folder_rules():
     assert normalize_folder("Scans\\Eingang//") == "/Scans/Eingang"
     with pytest.raises(InboxError):
         normalize_folder("/Scans/../etc")
+
+@pytest.mark.asyncio
+async def test_inbox_counts_100000_files_beyond_100_pages_and_reaches_the_last_page(client, db_session, test_settings, monkeypatch):
+    headers, source = await _setup(client, db_session, test_settings)
+    calls = []
+
+    async def list_dir(path, *, cursor=None):
+        offset = int(cursor or 0)
+        calls.append(offset)
+        items = [FileEntry(name=f"notiz{i}.txt", path=f"/Scans/notiz{i}.txt", is_dir=False) for i in range(offset, min(offset + 500, 100_000))]
+        if offset == 99_500:
+            items[-1] = FileEntry(name="letzte.pdf", path="/Scans/letzte.pdf", is_dir=False, size=len(_pdf()), modified_at=T1)
+        return Page(items=items, next_cursor=str(offset + 500) if offset + 500 < 100_000 else None)
+
+    source.put("/Scans/letzte.pdf", _pdf())
+    monkeypatch.setattr(source, "list_dir", list_dir)
+    run = await _fetch(client, headers)
+    assert run["ok"] and run["imported"] == 1 and run["remaining"] == 0
+    assert calls == list(range(0, 100_000, 500))
+    assert await _documents(client, headers) == ["letzte.pdf"]
+
+
+@pytest.mark.asyncio
+async def test_inbox_rejects_repeated_cursor_instead_of_reporting_completion(client, db_session, test_settings, monkeypatch):
+    headers, source = await _setup(client, db_session, test_settings)
+
+    async def list_dir(path, *, cursor=None):
+        return Page(items=[], next_cursor="wiederholt")
+
+    monkeypatch.setattr(source, "list_dir", list_dir)
+    run = await _fetch(client, headers)
+    assert run["ok"] is False and "nicht vollständig" in run["message"]
+
+
+@pytest.mark.asyncio
+async def test_scheduled_empty_inbox_clears_the_remaining_count(client, db_session, test_settings, monkeypatch):
+    headers, source = await _setup(client, db_session, test_settings)
+    from nodvard_deck_ext_documents import inbox
+
+    monkeypatch.setattr(inbox, "MAX_FILES_PER_RUN", 1)
+    source.put("/Scans/a.pdf", _pdf())
+    source.put("/Scans/b.pdf", _pdf())
+    first = await _fetch(client, headers)
+    assert first["imported"] == 1 and first["remaining"] == 1
+    source.files.clear()
+
+    job = get_extension_runtime().scheduler.get("documents", "inbox")
+    assert (await job())["imported"] == 0
+    last = (await client.get(f"{API}/inbox", headers=headers)).json()["last_run"]
+    assert last["remaining"] == 0 and not last["more_waiting"]
+    assert last["imported"] == 1 and last["at"] == first["at"]
+
+
+@pytest.mark.asyncio
+async def test_inbox_reports_the_remaining_eligible_files_in_a_100000_file_folder(client, db_session, test_settings, monkeypatch):
+    headers, source = await _setup(client, db_session, test_settings)
+
+    async def list_dir(path, *, cursor=None):
+        offset = int(cursor or 0)
+        items = [FileEntry(name=f"scan{i:06d}.pdf", path=f"/Scans/scan{i:06d}.pdf", is_dir=False, size=len(_pdf()), modified_at=T1) for i in range(offset, min(offset + 500, 100_000))]
+        return Page(items=items, next_cursor=str(offset + 500) if offset + 500 < 100_000 else None)
+
+    async def open_read(path, *, offset=0):
+        yield _pdf()[offset:]
+
+    monkeypatch.setattr(source, "list_dir", list_dir)
+    monkeypatch.setattr(source, "open_read", open_read)
+    first = await _fetch(client, headers)
+    assert first["imported"] == 20 and first["remaining"] == 99_980 and first["more_waiting"]
+    second = await _fetch(client, headers)
+    assert second["imported"] == 20 and second["remaining"] == 99_960 and second["more_waiting"]
+    assert len(await _documents(client, headers)) == 40

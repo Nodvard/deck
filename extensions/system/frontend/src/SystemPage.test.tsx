@@ -55,6 +55,9 @@ const LIVE: LiveData = {
 
 /** Antwort auf `GET` und `PUT …/temp-limit` (allgemeine Grenze 75 °C), für alle Mocks, die sonst Unbekanntes ablehnen. */
 function tempLimitAnswer(url: string, init?: RequestInit): Response | null {
+  if (/\/ext\/system\/hosts\/[^/]+\/service-watch$/.test(url)) {
+    return new Response(JSON.stringify({ units: [], enabled: true, interval_min: 2 }));
+  }
   const match = /\/ext\/system\/hosts\/([^/]+)\/temp-limit$/.exec(url);
   if (!match) return null;
   const own = init?.method === "PUT" ? (JSON.parse(String(init.body)) as { own_c: number | null }).own_c : null;
@@ -94,6 +97,47 @@ beforeEach(() => {
 });
 
 describe("SystemPage", () => {
+  it("zeigt bereits gelesene Pakete neben dem Hinweis zum Teilstand", async () => {
+    window.history.replaceState({}, "", "/ext/system/system?host=h-pi");
+    const info = { ...INFO, updates_error: "Unvollständig, 2 von 10 Paketen" };
+    vi.stubGlobal("fetch", mockFetch([], 200, info));
+    render(<SystemPage />);
+    fireEvent.click(await screen.findByRole("tab", { name: "Zustand & Updates" }));
+    const updates = within((await screen.findByRole("heading", { name: "Updates" })).parentElement!);
+    expect(updates.getByText(info.updates_error)).toBeInTheDocument();
+    expect(updates.getByText("openssl")).toBeInTheDocument();
+  });
+
+  it("bietet die Dienstüberwachung beim gewählten Server an", async () => {
+    vi.stubGlobal("fetch", mockFetch([]));
+    navigateTo("/ext/system/system?host=h-pi");
+    render(<SystemPage />);
+    fireEvent.click(await screen.findByRole("tab", { name: "Zustand & Updates" }));
+    expect(await screen.findByTestId("service-watch")).toHaveTextContent("Dienste überwachen");
+    expect(await screen.findByLabelText("nginx.service")).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "Alarm-Regeln" })).toBeInTheDocument();
+  });
+
+  it("öffnet die Alarm-Regeln für den gewählten Server", async () => {
+    window.history.replaceState({}, "", "/ext/system/system?host=h-pi");
+    const fetch = mockFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/hosts/h-pi/alarm-rules")) {
+        return new Response(JSON.stringify({ rules: {
+          cpu: { enabled: true, threshold: 90, duration_min: 10, severity: "warning", recovery: 80 },
+          load: { enabled: true, threshold: 100, duration_min: 10, severity: "warning", recovery: 80 },
+          ram: { enabled: true, threshold: 90, duration_min: 10, severity: "warning", recovery: 85 },
+          swap: { enabled: true, threshold: 80, duration_min: 20, severity: "warning", recovery: 60 },
+        }, own: false, enabled: true }));
+      }
+      return fetch(input, init);
+    }));
+    render(<SystemPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Alarm-Regeln" }));
+    expect(await screen.findByLabelText("CPU Grenze (%)")).toHaveValue(90);
+    expect(screen.getByRole("button", { name: "Alarm-Regeln" })).toHaveAttribute("aria-expanded", "true");
+  });
+
   it("zeigt SSH-Sicherheitsupdates auch bei leerer Proxmox-Paketliste", async () => {
     window.history.replaceState({}, "", "/ext/system/system?host=h-pi");
     const info = { ...INFO, updates: [], ssh_security_updates: ["openssl"] };

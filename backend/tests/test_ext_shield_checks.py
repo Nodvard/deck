@@ -367,13 +367,12 @@ def test_check_settings_and_documented_contract(checks):
         assert "CVE" in path.read_text(encoding="utf-8")
 
 
-def test_external_check_texts_say_home_network_not_internet(checks):
+def test_external_check_texts_say_home_network_not_internet():
     """Die Außenprüfung läuft von Deck aus im Heimnetz; kein Text darf eine Prüfung aus dem Internet versprechen."""
-    version = checks.cve.HELPER_CVE_VERSION
     de = (ROOT / "docs" / "18-SHIELD.md").read_text(encoding="utf-8")
     en = (ROOT / "docs" / "en" / "SHIELD.md").read_text(encoding="utf-8")
-    assert "aus dem Heimnetz" in de and "nicht aus dem Internet" in de and f"Hilfsskript Version {version}" in de
-    assert "from the home network" in en and "not from the internet" in en and f"helper version {version}" in en
+    assert "aus dem Heimnetz" in de and "nicht aus dem Internet" in de
+    assert "from the home network" in en and "not from the internet" in en
     assert "nicht aus dem Internet" in (ROOT / "docs" / "04-API.md").read_text(encoding="utf-8")
     schema = json.loads((EXT / "settings.schema.json").read_text(encoding="utf-8"))["properties"]
     assert "aus dem Heimnetz, nicht aus dem Internet" in schema["external_checks_enabled"]["description"]

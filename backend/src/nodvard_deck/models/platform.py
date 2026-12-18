@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 
-from sqlalchemy import JSON, Boolean, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import JSON, Boolean, Date, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ..config import LOCAL_TIMEZONE
@@ -127,6 +127,17 @@ class NotificationDelivery(Base, IdMixin):
     status: Mapped[str] = mapped_column(String(16))
     error: Mapped[str | None] = mapped_column(Text)
     sent_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+
+
+class DailyNotificationMarker(Base):
+    __tablename__ = "daily_notification_markers"
+
+    source_ext_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    key: Mapped[str] = mapped_column(Text, primary_key=True)
+    pending_notification_id: Mapped[str | None] = mapped_column(String(36))
+    pending_message: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    completed_deliveries: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
 
 
 class Setting(Base):

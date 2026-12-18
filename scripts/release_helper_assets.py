@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -18,6 +19,7 @@ DOCK_COMPOSE_NAME = "compose.nodvard-dock.yml"
 SECTION_NAME = "helper-digest.md"
 NOTES_NAME = "release-notes.md"
 TITLE_NAME = "release-title.txt"
+INSTALLER_NAME = "install-proxmox-lxc.sh"
 
 MARKER = "<!-- nodvard-helper-digest -->"
 MARKER_END = "<!-- /nodvard-helper-digest -->"
@@ -60,14 +62,18 @@ def section(version: str, image: str, digest: str, *, images: tuple[tuple[str, s
         f"`docker buildx imagetools inspect {image}:{version}` (line “Digest”).\n"
     )
     if images:
+        published = (*images, ("updater", image, digest))
+        names = "|".join(name for name, _, _ in published)
         part += "\n## Bausteinlisten und Herkunft / Components and provenance\n\n"
-        part += "SPDX-JSON und CycloneDX: `<deck|dock|updater>-linux-<amd64|arm64>.spdx.json` / `.cdx.json`.\n\n"
+        part += f"SPDX-JSON und CycloneDX: `<{names}>-linux-<amd64|arm64>.spdx.json` / `.cdx.json`.\n\n"
         part += "| Image | Digest | SLSA-Attestation |\n|---|---|---|\n"
-        for name, source, sha in (*images, ("updater", image, digest)):
+        for name, source, sha in published:
             url = f"https://github.com/{repository}/releases/download/v{version}/{name}.sigstore.json"
             part += f"| {name} | `{source}@{sha}` | [{name}.sigstore.json]({url}) |\n"
         part += "\nHerkunft lesen und prüfen / Inspect and verify provenance:\n\n```bash\n"
-        for _, source, sha in (*images, ("updater", image, digest)):
+        for name, source, sha in published:
+            if name == "pelican":
+                part += f"docker buildx imagetools inspect {source}:{version}\n"
             part += f"docker buildx imagetools inspect {source}@{sha} --format '{{{{ json .Provenance }}}}'\n"
             part += (f"gh attestation verify oci://{source}@{sha} --repo {repository} "
                      f"--signer-workflow {repository}/.github/workflows/release.yml --source-ref refs/tags/v{version}\n")
@@ -146,11 +152,25 @@ def write_files(version: str, image: str, digest: str, out: Path, *,
         if dock is None:
             raise AssetError("Für die Dock-Compose-Datei fehlen Image und Digest.")
         compose_files[DOCK_COMPOSE_NAME] = pin_compose(
-            dock_compose.read_text(encoding="utf-8"), *dock, tag_pattern=VERSION_RE.pattern, filename=str(dock_compose),
+            dock_compose.read_text(encoding="utf-8"), *dock,
+            tag_pattern=rf"(?:{VERSION_RE.pattern}|\$\{{NODVARD_DOCK_VERSION:-{VERSION_RE.pattern}\}})",
+            filename=str(dock_compose),
         )
     part = section(version, image, digest, images=images, repository=repository)
+    installer = (REPO_ROOT / "deploy" / INSTALLER_NAME).read_text(encoding="utf-8")
+    compose = (REPO_ROOT / "deploy/compose.standalone.yml").read_bytes()
+    installer, count = re.subn(r'^readonly COMPOSE_SHA256="[0-9a-f]{64}"$',
+                             f'readonly COMPOSE_SHA256="{hashlib.sha256(compose).hexdigest()}"', installer, flags=re.MULTILINE)
+    if count != 1:
+        raise AssetError("Im Proxmox-Skript fehlt die Compose-Prüfsumme.")
+    start = installer.index('release_url="')
+    end = installer.index('compose_url="', start)
+    installer = installer[:start] + f'version="{version}"\n' + installer[end:]
+    installer_sha = hashlib.sha256(installer.encode()).hexdigest()
+    part = part.replace(MARKER_END, f"## Proxmox\n\nSHA256 von `{INSTALLER_NAME}` für Version {version}:\n\n`{installer_sha}`\n\n{MARKER_END}")
     title, body = notes(version, part)
     out.mkdir(parents=True, exist_ok=True)
+    (out / INSTALLER_NAME).write_bytes(installer.encode())
     for filename, compose in compose_files.items():
         (out / filename).write_text(compose, encoding="utf-8")
     (out / SECTION_NAME).write_text(part, encoding="utf-8")
@@ -159,7 +179,8 @@ def write_files(version: str, image: str, digest: str, out: Path, *,
 
 
 USAGE = """\
-files schreibt compose.standalone-mit-helfer.yml (die Datei aus deploy/, nur das Image des Helfers per Digest statt :1),
+files schreibt install-proxmox-lxc.sh (auf die Version festgelegt, Prüfsumme im Release-Text),
+compose.standalone-mit-helfer.yml (die Datei aus deploy/, nur das Image des Helfers per Digest statt :1),
 helper-digest.md (Abschnitt mit dem Digest), release-notes.md (docs/release-notes/<version>.md ohne die Überschrift, dazu
 der Abschnitt) und release-title.txt, die beiden letzten nur für einen neuen Entwurf. merge setzt den Abschnitt in den Text
 eines vorhandenen Entwurfs oder Releases: genau an die Stelle des älteren Abschnitts, sonst ans Ende; der übrige Text bleibt.
@@ -181,6 +202,8 @@ def main(argv: list[str] | None = None) -> int:
     files.add_argument("--deck-digest")
     files.add_argument("--dock-image")
     files.add_argument("--dock-digest")
+    files.add_argument("--pelican-image")
+    files.add_argument("--pelican-digest")
     files.add_argument("--dock-compose", type=Path)
     files.add_argument("--repository", default="nodvard/deck")
     combine = commands.add_parser("merge")
@@ -194,7 +217,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "files":
             images = []
-            for name in ("deck", "dock"):
+            for name in ("deck", "dock", "pelican"):
                 image, digest = getattr(args, f"{name}_image"), getattr(args, f"{name}_digest")
                 if image is not None or digest is not None:
                     if not image or not digest:

@@ -1124,9 +1124,10 @@ def _system_lines() -> list[str]:
         f"Das Image baut auf {base} auf (Debian mit Python)"
         + (f", dazu kommen {' und '.join(parts)}" if parts else "")
         + ". Diese Programme des Betriebssystems sind nicht Teil von Nodvard Deck und stehen unter ihren eigenen "
-        "Lizenzen; den Text zu jedem Paket enthält das Image unter /usr/share/doc/<paket>/copyright."
+        "Lizenzen."
     )
-    return ["Systempakete im Image", _THIN, *_wrap(text, "", 78), ""]
+    notice = (REPO_ROOT / "deploy/DEBIAN_SOURCES").read_text(encoding="utf-8").splitlines()
+    return ["Systempakete im Image", _THIN, *_wrap(text, "", 78), "", *notice, ""]
 
 
 def sorted_packages(packages: list[Package]) -> list[Package]:
@@ -1142,15 +1143,16 @@ def render(python_packages: list[Package], npm_packages: list[Package]) -> str:
         _RULE,
         "",
         "Nodvard Deck steht unter der PolyForm Noncommercial License 1.0.0 (siehe LICENSE).",
-        "Diese Datei nennt die Fremdkomponenten, die im Docker-Image bzw. im ausgelieferten",
-        "Frontend stecken, mit Version, Lizenz und vollem Lizenztext. Bei den Paketen",
-        "steht außerdem, was sie selbst mitbringen: einkompilierte Bestandteile laut SBOM",
-        "(z. B. Rust-Crates), fest eingebaute Bibliotheken (libuv, libffi, Rust-Standardbibliothek), mitgelieferter",
-        "Fremdcode und die Lizenzköpfe einzelner Dateien.",
+        "Diese Datei nennt die Python- und npm-Pakete der Anwendung mit Version, Lizenz",
+        "und vollem Lizenztext. Die Einträge nennen auch einkompilierte Bestandteile",
+        "laut SBOM (z. B. Rust-Crates), fest eingebaute Bibliotheken (libuv, libffi,",
+        "Rust-Standardbibliothek), mitgelieferten Fremdcode und die Lizenzköpfe",
+        "einzelner Dateien.",
         "",
         "Automatisch erzeugt mit `python scripts/third_party_licenses.py` -- nicht von Hand",
-        "ändern. Erlaubt sind nur freizügige Lizenzen; `python scripts/check_licenses.py`",
-        "prüft das bei jedem Testlauf.",
+        "ändern. Der Lizenzwächter `python scripts/check_licenses.py` prüft Python- und",
+        "npm-Pakete sowie die erfassten, in Wheels eingebauten Bibliotheken.",
+        "Debian-Systempakete prüft er nicht. Siehe dazu „Systempakete im Image“.",
         "",
         "Inhalt",
         _THIN,

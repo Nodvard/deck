@@ -283,7 +283,8 @@ proxy limits trust to that host (section 6).
   host itself also show the gateway's address; that then only affects programs on that host.
 - The first proxy overwrites `X-Forwarded-For` with the client's IP address and `X-Forwarded-Proto` with the protocol
   the client used to connect. Each subsequent proxy appends the IP address of its immediate peer to `X-Forwarded-For`
-  and preserves the `X-Forwarded-Proto` header set by the first proxy. Trust only the proxies in the chain. Nodvard Deck
+  and accepts `X-Forwarded-Proto` only from its trusted upstream proxy. For direct client connections, it must set
+  both headers itself or reject the connection. Trust only the proxies in the chain. Nodvard Deck
   reads the address chain from the right up to the first address outside the trusted list. If you trust a whole network,
   every address in that network counts as a proxy when Deck reads the chain.
 - The sign-in cookie gets `Secure` automatically as soon as the request came over HTTPS. The environment variable

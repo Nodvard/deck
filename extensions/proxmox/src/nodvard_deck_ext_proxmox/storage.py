@@ -107,7 +107,9 @@ async def collect_storage(
     """`details=False` (Widget): nur die Belegung, eine Abfrage je Knoten; `details=True` (Seite): auch der Inhalt je Pool.
     Ein geteilter Speicher (NFS ...) kommt nur einmal vor, mit `nodes`: Belegung und Größe sind überall gleich und werden
     nicht addiert. `merge_connections` gilt auch über Verbindungen hinweg."""
-    pools: list[dict[str, Any]] = []
+    from . import demo
+
+    pools: list[dict[str, Any]] = demo.storage() if await demo.node(ctx) is not None else []
     errors: list[dict[str, str]] = []
     names = await _guest_names(ctx) if details else {}
     shared_rows: dict[tuple[Any, ...], dict[str, Any]] = {}

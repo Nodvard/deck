@@ -50,7 +50,7 @@ export function GlobalDialogs() {
         // Wechselt der Schlüssel (neue Anfrage), montiert React die Komponente
         // komplett neu -- ihr `useState(defaultValue)` startet dadurch automatisch
         // wieder frisch, ohne einen manuellen Abgleich in einem Effekt/Render-Zweig.
-        key={promptPending ? `${promptPending.message}:${promptPending.defaultValue}` : "closed"}
+        key={promptPending ? `prompt:${promptPending.message}:${promptPending.defaultValue}` : "prompt"}
         open={promptPending !== null}
         message={promptPending?.message ?? ""}
         defaultValue={promptPending?.defaultValue ?? ""}
@@ -59,7 +59,7 @@ export function GlobalDialogs() {
       />
 
       <IdentityDialogContent
-        key={identityPending ? `${identityPending.message}:${identityPending.twoFactor}` : "closed"}
+        key={identityPending ? `identity:${identityPending.message}:${identityPending.twoFactor}` : "identity"}
         open={identityPending !== null}
         message={identityPending?.message ?? ""}
         twoFactor={identityPending?.twoFactor ?? false}

@@ -13,8 +13,10 @@ import { ConfirmForm, FollowPanel, HelperStatusLine, LastResultLine, formatUnix,
 import { Button, Card, NoticeLine, Toggle, errorText, inputClass, type Notice } from "./ui";
 import { HELPER_CODE_TEXTS } from "./updaterTexts";
 import { UpdateOverview } from "./UpdateOverview";
+import { PelicanUpdates, type PelicanStatus } from "./PelicanUpdates";
 
 export interface UpdateStatus {
+  pelican?: PelicanStatus | null;
   current: string;
   latest: string | null;
   latest_digest?: string | null;
@@ -615,7 +617,8 @@ export function UpdatesCard(): JSX.Element {
       )}
 
       {/* Der Update-Helfer aktualisiert nur das Image von Nodvard Deck. */}
-      {edition.repo_tools && <HelperSection status={status} sqlite={!info?.database || info.database === "sqlite"} database={info?.database} />}
+      {status.pelican ? <PelicanUpdates status={status} onStatus={setStatus} /> :
+        edition.repo_tools && <HelperSection status={status} sqlite={!info?.database || info.database === "sqlite"} database={info?.database} />}
 
       {!status.official_image && (
         <p className="mt-4 text-xs text-white/55">
@@ -657,7 +660,7 @@ export function UpdatesCard(): JSX.Element {
               <select
                 className={inputClass}
                 value={status.channel}
-                disabled={locked}
+                disabled={locked || Boolean(status.pelican)}
                 aria-label="Welche Versionen"
                 onChange={(e) => void save("channel", e.target.value)}
               >
@@ -680,6 +683,7 @@ export function UpdatesCard(): JSX.Element {
         )}
       </div>
 
+      {!status.pelican &&
       <details className="mt-5 border-t border-white/[0.06] pt-4" data-testid="manual-update-guide">
         <summary className="mb-2 cursor-pointer text-sm font-semibold">Von Hand aktualisieren</summary>
         <div role="tablist" aria-label="Anleitung für" className="mb-3 flex flex-wrap gap-1">
@@ -732,7 +736,7 @@ export function UpdatesCard(): JSX.Element {
             )}
           </p>
         </div>
-      </details>
+      </details>}
     </Card>
   );
 }

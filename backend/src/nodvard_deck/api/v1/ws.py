@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 
 from ...config import Settings, get_settings
 from ...core import security
-from ...core.ws_hub import ConnectionLimitReached, get_ws_hub
+from ...core.ws_hub import SEND_TIMEOUT_S, ConnectionLimitReached, get_ws_hub
 from ...db.session import session_scope
 from ...models import User
 from ...services import session_guard
@@ -141,30 +141,49 @@ async def ws_multiplex(websocket: WebSocket, settings: Annotated[Settings, Depen
                     if current is not None:
                         hub.set_permissions(conn_id, user_permissions(current))
                 return reason
-        except Exception:  # ein Datenbank-Hänger beendet keine laufende Verbindung
+        except Exception:  # noqa: BLE001
             logger.warning("ws_recheck_failed conn_id=%s", conn_id, exc_info=True)
-            return None
+            return "Die Zugriffsrechte konnten nicht geprüft werden."
 
-    async def _pinger() -> str | None:
-        """Pingt alle `_PING_INTERVAL_S` Sekunden und prüft dabei, ob Konto und Anmeldung noch gelten; läuft vorher das
-        Zugangs-Token ab, endet die Verbindung dann. Rückgabe: der Grund, wenn sie enden muss, sonst `None`."""
-        # Wird nie mitten in der Datenbankabfrage abgebrochen, sondern über `stop` gestoppt (siehe api/v1/terminal.py).
+    async def _pinger() -> None:
+        while True:
+            await asyncio.sleep(_PING_INTERVAL_S)
+            await websocket.send_json({"type": "ping"})
+
+    async def _watch_access() -> str | None:
+        """Prüft Konto, Anmeldung und Tokenablauf unabhängig vom Versand."""
+        # Bei normalem Schließen darf die Datenbankabfrage bis zu ihrer Frist fertig werden.
         # Eine beendete Verbindung kommt sofort aus dem Hub: bis zum Schließen geht keine Nachricht mehr an sie,
         # auch nicht auf Kanälen ohne Rechteprüfung.
         try:
             while True:
-                # Höchstens bis zum Ablauf des Tokens warten, nicht eine ganze Runde darüber hinaus.
-                wait_s = max(0.0, min(_PING_INTERVAL_S, token_expires_at - time.time()))
+                remaining = token_expires_at - time.time()
+                wait_for_expiry = remaining <= _PING_INTERVAL_S
+                wait_s = max(0.0, min(_PING_INTERVAL_S, remaining))
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=wait_s)
                     return None
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     pass
-                if time.time() >= token_expires_at:
+                remaining = token_expires_at - time.time()
+                if remaining <= 0:
                     hub.disconnect(conn_id)
                     return TOKEN_EXPIRED_MESSAGE
-                await websocket.send_json({"type": "ping"})
-                reason = await _recheck()
+                # Weckt der Ablauftimer zu früh, ist keine weitere Datenbankabfrage fällig.
+                if wait_for_expiry:
+                    continue
+                try:
+                    reason = await session_guard.recheck_with_timeout(
+                        _recheck(), min(session_guard.RECHECK_TIMEOUT_S, remaining)
+                    )
+                except TimeoutError:
+                    if remaining <= session_guard.RECHECK_TIMEOUT_S:
+                        reason = TOKEN_EXPIRED_MESSAGE
+                    else:
+                        logger.warning("ws_recheck_timed_out conn_id=%s", conn_id)
+                        reason = "Die Zugriffsrechte konnten nicht geprüft werden."
+                if time.time() >= token_expires_at:
+                    reason = TOKEN_EXPIRED_MESSAGE
                 if reason is not None:
                     hub.disconnect(conn_id)
                     return reason
@@ -208,31 +227,36 @@ async def ws_multiplex(websocket: WebSocket, settings: Annotated[Settings, Depen
 
     serve_task = asyncio.ensure_future(_serve())
     ping_task = asyncio.ensure_future(_pinger())
+    access_task = asyncio.ensure_future(_watch_access())
     close_code = 1000
     ended_reason: str | None = None
     try:
-        await asyncio.wait({serve_task, ping_task}, return_when=asyncio.FIRST_COMPLETED)
-        if serve_task.done():
-            serve_task.result()  # ein Fehler der Schleife geht nach oben
-        elif not ping_task.cancelled() and ping_task.exception() is None:
-            ended_reason = ping_task.result()
+        await asyncio.wait({serve_task, ping_task, access_task}, return_when=asyncio.FIRST_COMPLETED)
+        if access_task.done() and not access_task.cancelled():
+            ended_reason = access_task.result()
             if ended_reason is not None:
                 close_code = _WS_ACCESS_ENDED
+        elif serve_task.done():
+            serve_task.result()
     finally:
-        serve_task.cancel()
-        stop.set()
-        try:
-            await asyncio.wait_for(asyncio.gather(serve_task, ping_task, return_exceptions=True), timeout=5.0)
-        except (asyncio.TimeoutError, Exception):  # noqa: BLE001
-            pass
         hub.disconnect(conn_id)
+        serve_task.cancel()
+        ping_task.cancel()
+        stop.set()
         if ended_reason is not None:
             logger.info("ws_access_ended conn_id=%s user_id=%s", conn_id, watch.user_id)
             try:
-                await websocket.send_json({"type": "error", "payload": {"title": ended_reason}})
+                async with asyncio.timeout(SEND_TIMEOUT_S):
+                    await websocket.send_json({"type": "error", "payload": {"title": ended_reason}})
             except Exception:  # noqa: BLE001 - der Client ist möglicherweise schon weg
                 pass
         try:
-            await websocket.close(code=close_code)
+            async with asyncio.timeout(SEND_TIMEOUT_S):
+                await websocket.close(code=close_code)
         except Exception:  # noqa: BLE001 - möglicherweise schon zu
+            pass
+        cleanup = asyncio.gather(serve_task, ping_task, access_task, return_exceptions=True)
+        try:
+            await asyncio.wait_for(asyncio.shield(cleanup), timeout=SEND_TIMEOUT_S)
+        except TimeoutError:
             pass

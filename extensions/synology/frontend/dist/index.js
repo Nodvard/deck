@@ -46,7 +46,7 @@ var UNITLESS = /* @__PURE__ */ new Set([
   "zIndex",
   "zoom"
 ]);
-function styleRef(values, ref) {
+function styleOnlyRef(values) {
   let style;
   return (node) => {
     style?.remove();
@@ -67,13 +67,11 @@ function styleRef(values, ref) {
         declaration.setProperty(name, `${value}${unit}`);
       }
     }
-    if (typeof ref === "function") ref(node);
-    else if (ref) ref.current = node;
   };
 }
 
 // src/SynologyPage.tsx
-import { useCallback as useCallback2, useEffect as useEffect4, useRef as useRef2, useState as useState3 } from "react";
+import { useCallback as useCallback2, useEffect as useEffect3, useRef as useRef2, useState as useState2 } from "react";
 
 // ../../_shared/frontend/src/lifecycle.ts
 import { useEffect, useRef } from "react";
@@ -351,8 +349,7 @@ function LoadError({ what, error, onRetry, hint, compact = false }) {
   ] });
 }
 
-// ../../_shared/frontend/src/links.tsx
-import { useEffect as useEffect2, useState } from "react";
+// ../../_shared/frontend/src/SettingsLink.tsx
 import { jsx as jsx3 } from "react/jsx-runtime";
 function SettingsLink({
   to,
@@ -363,6 +360,8 @@ function SettingsLink({
   if (!deck().hasPermission(permission)) return null;
   return /* @__PURE__ */ jsx3("a", { href: to, className: buttonClass(variant), children });
 }
+
+// ../../_shared/frontend/src/safeHref.ts
 function safeHref(url) {
   const text = url?.trim();
   if (!text || !/^https?:\/\//i.test(text)) return void 0;
@@ -375,11 +374,11 @@ function safeHref(url) {
 }
 
 // ../../_shared/frontend/src/location.ts
-import { useCallback, useEffect as useEffect3, useMemo, useState as useState2 } from "react";
+import { useCallback, useEffect as useEffect2, useMemo, useState } from "react";
 function useUrlParams() {
-  const [search, setSearch] = useState2(() => window.location.search);
-  const [visits, setVisits] = useState2(0);
-  useEffect3(() => {
+  const [search, setSearch] = useState(() => window.location.search);
+  const [visits, setVisits] = useState(0);
+  useEffect2(() => {
     const sync = () => setSearch(window.location.search);
     const visit = () => {
       sync();
@@ -495,7 +494,7 @@ function UsageBar({ volume }) {
         "aria-valuemax": 100,
         "aria-valuenow": volume.percent,
         className: "h-1.5 w-full overflow-hidden rounded bg-white/10",
-        children: /* @__PURE__ */ jsx4("div", { className: `h-full rounded ${full ? "bg-amber-400" : "bg-[var(--color-accent)]"}`, ref: styleRef({ width: `${volume.percent}%` }) })
+        children: /* @__PURE__ */ jsx4("div", { className: `h-full rounded ${full ? "bg-amber-400" : "bg-[var(--color-accent)]"}`, ref: styleOnlyRef({ width: `${volume.percent}%` }) })
       }
     ),
     /* @__PURE__ */ jsx4("p", { className: `text-xs ${full ? "text-amber-300" : "text-white/60"}`, children: usageText(volume) })
@@ -729,7 +728,7 @@ var PANEL_ID = "synology-panel";
 var tabId = (index) => `synology-tab-${index}`;
 function DeviceTabs({ devices, selected, onSelect }) {
   const buttons = useRef2([]);
-  useEffect4(() => {
+  useEffect3(() => {
     buttons.current[selected]?.scrollIntoView?.({ block: "nearest", inline: "center" });
   }, [selected]);
   function onKeyDown(e, index) {
@@ -783,13 +782,13 @@ function NotConfiguredDevice({ data }) {
 function SynologyPage() {
   const unmountSignal = useUnmountSignal();
   const [urlParams, updateUrl] = useUrlParams();
-  const [devices, setDevices] = useState3(null);
-  const [error, setError] = useState3(null);
-  const [loading, setLoading] = useState3(true);
+  const [devices, setDevices] = useState2(null);
+  const [error, setError] = useState2(null);
+  const [loading, setLoading] = useState2(true);
   const seq = useRef2(0);
   const retrying = useRef2(/* @__PURE__ */ new Set());
-  const [retryingNames, setRetryingNames] = useState3(/* @__PURE__ */ new Set());
-  const [retryErrors, setRetryErrors] = useState3(/* @__PURE__ */ new Map());
+  const [retryingNames, setRetryingNames] = useState2(/* @__PURE__ */ new Set());
+  const [retryErrors, setRetryErrors] = useState2(/* @__PURE__ */ new Map());
   const retried = useRef2(/* @__PURE__ */ new Map());
   const load = useCallback2((refresh) => {
     const mine = ++seq.current;
@@ -807,7 +806,7 @@ function SynologyPage() {
       if (mine === seq.current) setLoading(false);
     });
   }, [unmountSignal]);
-  useEffect4(() => {
+  useEffect3(() => {
     load(false);
   }, [load]);
   const reload = useCallback2(() => load(true), [load]);

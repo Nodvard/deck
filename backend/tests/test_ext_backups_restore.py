@@ -30,6 +30,8 @@ from nodvard_deck.models import Action, AuditEntry, ExtensionRecord
 from nodvard_deck.services import extensions as extensions_service
 from sqlalchemy import select
 
+from extension_test_support import enable_module
+
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 _TOKEN_ID = "nodvard@pve!dashboard"
 _TOKEN_SECRET = "test-secret-uuid"
@@ -374,7 +376,7 @@ async def _setup(client, db_session, test_settings, base_url: str) -> str:
     )
     login = await client.post("/api/v1/auth/login", json={"username": "owner1", "password": "correct-horse-battery"})
     token = login.json()["access_token"]
-    enabled = await client.post("/api/v1/extensions/backups/enable", headers=_auth(token))
+    enabled = await enable_module(client, "/api/v1/extensions/backups/enable", headers=_auth(token))
     assert enabled.status_code == 200, enabled.text
     record = await db_session.get(ExtensionRecord, "backups")
     record.settings = {"connections": [{"name": "pve", "base_url": base_url, "token_id": _TOKEN_ID}]}

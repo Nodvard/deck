@@ -315,6 +315,17 @@ class Settings(BaseSettings):
     env: str = "prod"
     """NODVARD_DECK_ENV: `prod` (Standard) oder `dev`. Nur `dev` schaltet Hilfen für die Entwicklung ein (API-Doku ohne
     Anmeldung, `api_docs_public`); gesetzt wird es nur in der Entwicklung (`.env` aus `.env.example`, Tests)."""
+    hosting: str = ""
+    """NODVARD_DECK_HOSTING: `pelican` im Pelican-Abbild; ohne Vorgabe ebenso, wenn Wings `P_SERVER_UUID` oder der
+    Pelican-Entrypoint `NODVARD_DECK_PELICAN=1` setzt."""
+
+    @model_validator(mode="after")
+    def _pelican_hosting(self) -> Settings:
+        # Einrichtung und Updates (`pelican_updates.detected`) sollen denselben Betrieb erkennen.
+        if not self.hosting and (os.environ.get("NODVARD_DECK_PELICAN") == "1" or os.environ.get("P_SERVER_UUID")):
+            self.hosting = "pelican"
+        return self
+
     log_json: bool = False
     csp_legacy: bool = False
     """Veraltet: NODVARD_DECK_CSP_LEGACY wird für bestehende Konfigurationen akzeptiert, aber mit Logwarnung ignoriert.
@@ -492,15 +503,15 @@ class Settings(BaseSettings):
     # Bei Uploads ohne Länge (chunked) zählt nur die Middleware mit, mindestens bis `max_body_bytes`; die Quelle hat das Ziel
     # beim Abbruch dann schon geöffnet (SFTP schreibt in eine Temp-Datei und lässt das Ziel unberührt).
 
-    restore_max_upload_bytes: int = 4 * 1024**3
-    """NODVARD_DECK_RESTORE_MAX_UPLOAD_BYTES: größte Sicherungsdatei beim Wiederherstellen (Standard 4 GiB), schon am Kopf
+    restore_max_upload_bytes: int = 64 * 1024**3
+    """NODVARD_DECK_RESTORE_MAX_UPLOAD_BYTES: größte Sicherungsdatei beim Wiederherstellen (Standard 64 GiB), schon am Kopf
     der Anfrage geprüft, nicht erst nach dem Hochladen."""
 
-    restore_max_unpacked_bytes: int = 16 * 1024**3
-    """NODVARD_DECK_RESTORE_MAX_UNPACKED_BYTES: wie groß eine Sicherung entpackt werden darf (Standard 16 GiB, nie mehr als
+    restore_max_unpacked_bytes: int = 128 * 1024**3
+    """NODVARD_DECK_RESTORE_MAX_UNPACKED_BYTES: wie groß eine Sicherung entpackt werden darf (Standard 128 GiB, nie mehr als
     der freie Platz). Schutz vor Bomben."""
 
-    restore_max_entries: int = 200_000
+    restore_max_entries: int = 500_000
     """NODVARD_DECK_RESTORE_MAX_ENTRIES: wie viele Dateien und Ordner eine Sicherung höchstens enthalten darf."""
 
     ext_data_dir: Path = Path("./data/ext")
@@ -566,6 +577,11 @@ class Settings(BaseSettings):
     """NODVARD_DECK_TRUSTED_PROXIES: Adressen oder Netze der Reverse-Proxys, deren `X-Forwarded-For` und `X-Forwarded-Proto`
     gelten (kommagetrennt, z. B. `192.0.2.10, 198.51.100.0/24`). Gesetzt gewinnt sie über die Einstellung
     `system.trusted_proxies` (dann nicht änderbar); ungültige Einträge werden mit Warnung übersprungen (`core.trusted_proxies`)."""
+
+    public_url: str | None = None
+    """NODVARD_DECK_PUBLIC_URL: Adresse, unter der die Server Nodvard Deck erreichen, nur Schema, Rechner und Port (z. B.
+    `http://192.168.1.10:8080`). Sie kommt in den kurzen Einrichtungsbefehl (`services.setup_links`). Nicht gesetzt gilt
+    die Adresse, unter der der Browser Deck gerade öffnet."""
 
     terminal_session_ttl_s: float = 30.0
     """Wie lange ein per `POST /terminal/sessions` erzeugtes, noch nicht per WebSocket eingelöstes Session-Ticket gültig

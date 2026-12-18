@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 from shield_test_helpers import FakeActions
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from nodvard_deck.core import gate
 from nodvard_deck.core.cron import cron_trigger
 from nodvard_deck.ext.context import CapabilitiesHandle
@@ -190,6 +190,21 @@ class Env:
             api=SimpleNamespace(current_actor=lambda: Actor.user("u1", "nico"), require_permission=lambda _p: lambda: None),
         )
         self.runs = gr_module.GuestRuns(self.ctx, self.updates, self.commands)
+        self.tasks: set[asyncio.Task] = set()
+
+    def background(self, coroutine):
+        task = asyncio.ensure_future(coroutine)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        return task
+
+    async def close(self):
+        tasks = {*self.tasks, *self.runs._follows,
+                 *getattr(self.updates, "_late", ()), *getattr(self.updates, "_running", ())}
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await self.engine.dispose()
 
     async def start(self) -> None:
         from nodvard_deck_ext_shield.models import Base
@@ -283,11 +298,64 @@ class Env:
 async def env(gr):
     env = Env(gr, [_guest("101"), _guest("102"), _guest("201", node="berg")])
     await env.start()
-    yield env
-    await env.engine.dispose()
+    try:
+        yield env
+    finally:
+        await env.close()
 
 
 G1 = _guest("101")
+
+
+async def test_env_closes_background_tasks_before_disposing_the_engine(env, monkeypatch):
+    finished = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def follow():
+        try:
+            entered.set()
+            await asyncio.Event().wait()
+        finally:
+            finished.set()
+
+    task = env.background(follow())
+    env.runs._follows.add(task)
+    await entered.wait()
+    dispose = env.engine.dispose
+
+    async def checked_dispose(engine):
+        assert task.done() and finished.is_set()
+        await dispose()
+
+    monkeypatch.setattr(type(env.engine), "dispose", checked_dispose)
+    await env.close()
+
+
+async def test_wait_until_waits_for_a_delayed_state():
+    ready = asyncio.Event()
+    handle = asyncio.get_running_loop().call_later(0.15, ready.set)
+    try:
+        await _wait_until(ready.is_set, "Zustand wurde nicht erreicht")
+        assert ready.is_set()
+    finally:
+        handle.cancel()
+
+
+async def test_wait_until_reports_the_missing_state():
+    with pytest.raises(AssertionError, match="Zustand wurde nicht erreicht"):
+        await _wait_until(lambda: False, "Zustand wurde nicht erreicht", timeout=0)
+
+
+async def test_wait_for_status_waits_for_the_update_hold():
+    ready = asyncio.Event()
+    row = SimpleNamespace(status="updating")
+    env = SimpleNamespace(rows=AsyncMock(return_value=[row]), updates=SimpleNamespace(busy=lambda _: ready.is_set()))
+    handle = asyncio.get_running_loop().call_later(0.15, ready.set)
+    try:
+        assert await _wait_for_status(env, "updating", busy=True) is row
+        assert ready.is_set()
+    finally:
+        handle.cancel()
 
 
 # --- Ablauf ----------------------------------------------------------------------------------------
@@ -319,7 +387,7 @@ async def test_failed_or_unfinished_snapshot_means_no_update(env, gr, error):
     assert env.updates.executed == []
     [row] = await env.rows()
     assert (row.status, row.snapshot, row.summary) == ("error", None, result.error)
-    assert (await env.runs.list())[0]["can_rollback"] is False
+    assert (await env.runs.list(show_output=True))[0]["can_rollback"] is False
     assert LEAK not in str(result) + str(env.audit) + str(row.summary)
 
 
@@ -333,7 +401,7 @@ async def test_failed_update_keeps_the_snapshot_and_never_rolls_back_by_itself(e
     assert env.ops.did("rollback") == [] and env.ops.did("delete") == [] and env.ops.did("power") == []
     [row] = await env.rows()
     assert (row.status, row.snapshot) == ("error", name)
-    assert (await env.runs.list())[0]["can_rollback"] is True
+    assert (await env.runs.list(show_output=True))[0]["can_rollback"] is True
     assert LEAK not in str(result.error) + str(env.audit) + str(row.summary)
 
 
@@ -500,8 +568,7 @@ async def test_cancelled_run_does_not_keep_the_guest_locked(env, gr, monkeypatch
 
         async with env._session() as db:
             (await db.get(UpdateRunRecord, row.update_run_id)).status = "error"
-        await asyncio.sleep(0.1)
-        [row] = await env.rows()
+        row = await _wait_for_status(env, "error")
         assert row.status == "error" and row.snapshot is not None
     assert "g101" not in env.runs._claimed
 
@@ -512,8 +579,13 @@ async def test_following_gives_up_with_an_error_instead_of_hanging(env, gr, monk
     await env.add_run(G1, status="updating", update_run_id="upd_lang", run_id="r-lang")
     await env.add_update_run("upd_lang", G1, "running")
     await env.runs.resume_interrupted()
-    await asyncio.sleep(0.2)
-    [row] = await env.rows()
+    # Unter Last braucht das Nachverfolgen länger als feste 0,2 s: warten, bis der Lauf aufgegeben hat
+    async with asyncio.timeout(10):
+        while True:
+            [row] = await env.rows()
+            if row.status != "updating":
+                break
+            await asyncio.sleep(0.05)
     assert row.status == "error" and OLD in row.summary
 
 
@@ -525,8 +597,9 @@ async def test_guests_on_one_node_run_one_after_another(env):
     first = asyncio.ensure_future(env.upgrade(_guest("101")))
     second = asyncio.ensure_future(env.upgrade(_guest("102")))
     other_node = asyncio.ensure_future(env.upgrade(_guest("201", node="berg")))
-    for _ in range(50):
-        await asyncio.sleep(0.01)
+    async with asyncio.timeout(5):
+        while len(env.ops.did("snapshot")) < 2:
+            await asyncio.sleep(0.01)
     assert {call[1] for call in env.ops.did("snapshot")} == {"g101", "g201"}
     assert {row.host_id: row.status for row in await env.rows()}["g102"] == "queued"
     env.ops.snapshot_gate.set()
@@ -640,7 +713,7 @@ async def test_discarding_the_snapshot_allows_a_new_update(env, gr):
     [row] = await env.rows()
     assert (row.status, row.snapshot) == ("error", None)
     assert ("shield.guest_discard", "success") in {(e["action"], e["outcome"]) for e in env.audit}
-    assert (await env.runs.list())[0]["can_rollback"] is False
+    assert (await env.runs.list(show_output=True))[0]["can_rollback"] is False
     assert (await env.upgrade(G1)).success
 
 
@@ -732,12 +805,12 @@ async def test_discard_only_for_the_guest_of_the_run(env, gr):
 
 async def test_discard_of_a_snapshot_that_is_gone_just_clears_the_run(env):
     run_id = await env.add_run(G1, status="error")
-    [listed] = await env.runs.list()
+    [listed] = await env.runs.list(show_output=True)
     assert listed["can_discard"] and env.ops.did("snapshots") == []
     assert (await env.discard(G1, {"run_id": run_id, "snapshot": OLD})).success
     [row] = await env.rows()
     assert row.snapshot is None and env.ops.did("delete") == []
-    [listed] = await env.runs.list()
+    [listed] = await env.runs.list(show_output=True)
     assert not listed["can_discard"]
 
 
@@ -1026,7 +1099,7 @@ async def real(env, gr, monkeypatch):
     monkeypatch.setattr(gr, "FOLLOW_INTERVAL_S", 0.01)
     server = SimpleNamespace(poll=POLL_DONE, probes=["@@unknown", NONE], commands=[])
 
-    async def run(host, command, timeout_s=60, *, terminal_controls=False):
+    async def run(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         server.commands.append(command)
         if "docker inspect" in command:
             return SimpleNamespace(exit_code=0, stdout=server.probes[0], stderr="", duration_ms=1)
@@ -1044,13 +1117,23 @@ async def real(env, gr, monkeypatch):
     return center, server
 
 
-async def _wait_for_status(env, wanted: str) -> object:
-    for _ in range(500):
+async def _wait_until(check, message: str, *, timeout=5):
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not check():
+        assert asyncio.get_running_loop().time() < deadline, message
+        await asyncio.sleep(0.02)
+
+
+async def _wait_for_status(env, wanted: str, *, busy=None) -> object:
+    deadline = asyncio.get_running_loop().time() + 5
+    while True:
         [row] = await env.rows()
-        if row.status == wanted:
+        if row.status == wanted and (busy is None or env.updates.busy("g101") == busy):
             return row
-        await asyncio.sleep(0.01)
-    raise AssertionError(f"Lauf steht auf {row.status}, erwartet {wanted}")
+        assert asyncio.get_running_loop().time() < deadline, (
+            f"Lauf steht auf {row.status}, erwartet {wanted}, busy={busy}"
+        )
+        await asyncio.sleep(0.02)
 
 
 async def test_update_that_outlasts_the_wait_limit_and_then_succeeds_ends_ok(env, gr, real, monkeypatch):
@@ -1068,8 +1151,7 @@ async def test_update_that_outlasts_the_wait_limit_and_then_succeeds_ends_ok(env
         update = await db.get(UpdateRunRecord, row.update_run_id)
     # Die Update-Zentrale führt die Zeile nach ihrer Wartezeit vorläufig als Fehler und fragt weiter nach.
     assert update.status == "error" and center.provisional(row.update_run_id) and center.busy("g101")
-    await asyncio.sleep(0.1)
-    [row] = await env.rows()
+    row = await _wait_for_status(env, "updating")
     assert row.status == "updating"
     server.poll = POLL_DONE
     row = await _wait_for_status(env, "ok")
@@ -1134,11 +1216,10 @@ async def test_late_update_survives_a_restart_and_then_ends_ok(env, gr, real, mo
     assert (await _update_row(env, row.update_run_id)).late_until is not None
     center = await _restart(env, gr, center)
     await env.runs.resume_interrupted()
-    await asyncio.sleep(0.1)
     # Auch bevor die Update-Zentrale wieder nachfragt, gilt der Fehler an der Zeile nur vorläufig.
-    assert (await env.rows())[0].status == "updating"
-    resume = asyncio.ensure_future(center.resume_interrupted())
-    await asyncio.sleep(0.1)
+    await _wait_for_status(env, "updating")
+    resume = env.background(center.resume_interrupted())
+    await _wait_for_status(env, "updating", busy=True)
     assert (await env.rows())[0].status == "updating" and center.busy("g101")
     server.poll = POLL_DONE
     row = await _wait_for_status(env, "ok")
@@ -1149,9 +1230,9 @@ async def test_late_update_survives_a_restart_and_then_ends_ok(env, gr, real, mo
 
 async def test_late_update_that_fails_after_a_restart_ends_as_error(env, gr, real, monkeypatch):
     center, server = real
-    row = await _late_update(env, real, monkeypatch)
+    await _late_update(env, real, monkeypatch)
     center = await _restart(env, gr, center)
-    resume = asyncio.ensure_future(center.resume_interrupted())
+    resume = env.background(center.resume_interrupted())
     await env.runs.resume_interrupted()
     server.poll = "@@rc=100\n@@summary\n@@tail\nE: dpkg was interrupted\n@@upgrade-done\n"
     row = await _wait_for_status(env, "error")
@@ -1160,7 +1241,7 @@ async def test_late_update_that_fails_after_a_restart_ends_as_error(env, gr, rea
     assert (await _update_row(env, row.update_run_id)).late_until is None
 
 
-async def test_restart_after_the_late_deadline_takes_the_error_as_final(env, gr, real, monkeypatch):
+async def test_restart_after_the_late_deadline_keeps_the_outcome_unknown(env, gr, real, monkeypatch):
     center, server = real
     row = await _late_update(env, real, monkeypatch)
     center = await _restart(env, gr, center)
@@ -1174,7 +1255,7 @@ async def test_restart_after_the_late_deadline_takes_the_error_as_final(env, gr,
     assert update.status == "error" and update.late_until is None
     await env.runs.resume_interrupted()
     row = await _wait_for_status(env, "error")
-    assert row.summary == gr.UPDATE_FAILED.format(snapshot=row.snapshot)
+    assert row.summary == gr.FOLLOW_GAVE_UP.format(snapshot=row.snapshot)
     assert len(server.commands) == polled and not center.busy("g101")
 
 
@@ -1186,7 +1267,7 @@ async def test_restart_without_the_server_ends_the_late_follow(env, gr, real, mo
     await center.resume_interrupted()
     assert (await _update_row(env, row.update_run_id)).late_until is None and not center.busy("g101")
     await env.runs.resume_interrupted()
-    assert (await _wait_for_status(env, "error")).summary == gr.UPDATE_FAILED.format(snapshot=row.snapshot)
+    assert (await _wait_for_status(env, "error")).summary == gr.FOLLOW_GAVE_UP.format(snapshot=row.snapshot)
 
 
 async def test_late_follow_that_runs_out_makes_the_error_final(env, gr, real, monkeypatch):
@@ -1199,6 +1280,9 @@ async def test_late_follow_that_runs_out_makes_the_error_final(env, gr, real, mo
     await env.upgrade(G1)
     row = await _wait_for_status(env, "error")
     assert (await _update_row(env, row.update_run_id)).late_until is None and not center.busy("g101")
+    assert row.summary == gr.FOLLOW_GAVE_UP.format(snapshot=row.snapshot)
+    [hidden] = await env.runs.list(show_output=False)
+    assert "Ausgang ist unklar" in hidden["summary"] and hidden["can_rollback"]
 
 
 @pytest.mark.parametrize("broken", ["check_host", "audit"])
@@ -1217,7 +1301,7 @@ async def test_failed_closing_of_a_late_update_keeps_following(env, gr, real, mo
     assert not result.success
     [row] = await env.rows()
     assert row.status == "updating" and center.busy("g101") and center.provisional(row.update_run_id)
-    await asyncio.sleep(0.1)
+    await _wait_for_status(env, "updating")
     assert (await env.rows())[0].status == "updating" and await env.runs.pending("g101") is None
     server.poll = POLL_DONE
     row = await _wait_for_status(env, "ok")
@@ -1255,7 +1339,7 @@ async def test_late_update_keeps_its_node_after_a_restart(env, gr, real, monkeyp
     center = await _restart(env, gr, center)
     monkeypatch.setattr(gr, "QUEUE_WAIT_S", 0.05)
     await env.runs.resume_interrupted()
-    resume = asyncio.ensure_future(center.resume_interrupted())
+    resume = env.background(center.resume_interrupted())
     assert (await env.upgrade(_guest("102"))).error == gr.QUEUE_TIMEOUT
     server.poll = POLL_DONE
     await _status_of(env, "g101", "ok")
@@ -1277,7 +1361,7 @@ async def test_gate_time_limit_leaves_the_update_running_with_its_hold(env, gr, 
     [row] = await env.rows()
     assert row.status == "updating" and center.busy("g101")
     polled = len(server.commands)
-    await asyncio.sleep(0.1)
+    await _wait_until(lambda: len(server.commands) > polled, "Update wird nicht erneut abgefragt")
     assert len(server.commands) > polled
     server.poll = POLL_DONE
     row = await _wait_for_status(env, "ok")
@@ -1308,7 +1392,7 @@ async def test_rollback_drops_the_package_status_and_checks_again(env, gr, real,
     reads = []
     earlier = env.ctx.exec.run
 
-    async def run(host, command, timeout_s=60, *, terminal_controls=False):
+    async def run(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         if "@@pm" not in command:
             return await earlier(host, command, timeout_s, terminal_controls=terminal_controls)
         reads.append(command)
@@ -1647,7 +1731,7 @@ async def test_interrupted_runs_are_closed_at_start(env, gr, monkeypatch):
     await env.add_update_run("upd_ok", G1, "ok", upgraded=4)
     await env.add_update_run("upd_bad", G1, "error")
     assert await env.runs.resume_interrupted() == 6
-    await asyncio.sleep(0.2)
+    await _wait_until(lambda: not env.runs._follows, "Gastläufe wurden nicht abgeschlossen")
     rows = {row.id: row for row in await env.rows()}
     assert {key: row.status for key, row in rows.items()} == {
         "r-queued": "error", "r-snap": "error", "r-check": "error", "r-ok": "ok", "r-bad": "error", "r-weg": "error",
@@ -1667,16 +1751,37 @@ async def test_snapshot_finished_during_a_restart_stays_with_the_run(env, gr):
     assert (await env.discard(G1, {"run_id": run_id, "snapshot": OLD})).success
 
 
-@pytest.mark.parametrize("after", [None, GuestInfo(kind="lxc", vmid="101", node="pve", power="stopped")])
-async def test_following_after_a_restart_checks_that_the_guest_still_runs(env, gr, monkeypatch, after):
-    monkeypatch.setattr(gr, "FOLLOW_INTERVAL_S", 0.01)
-    env.ops.info = after
-    await env.add_run(G1, status="updating", update_run_id="upd_ok", run_id="r-ok")
-    await env.add_update_run("upd_ok", G1, "ok", upgraded=2)
-    await env.runs.resume_interrupted()
-    await asyncio.sleep(0.2)
-    [row] = await env.rows()
-    assert row.status == "error" and row.summary == gr.STOPPED_AFTER.format(snapshot=OLD) and row.snapshot == OLD
+@pytest.mark.parametrize("follow", [False, True])
+@pytest.mark.parametrize("power", [None, "unknown", "stopped"])
+async def test_guest_check_after_update_distinguishes_unreadable_from_stopped(env, gr, real, follow, power):
+    def denied():
+        raise HTTPException(status_code=403)
+
+    env.ctx.api.require_permission = lambda _permission: denied
+    after = GuestInfo(kind="lxc", vmid="101", node="pve", power=power) if power else None
+    if follow:
+        env.ops.info = after
+        await env.add_run(G1, status="updating", update_run_id="upd_ok")
+        await env.add_update_run("upd_ok", G1, "ok", upgraded=2)
+        await env.runs.resume_interrupted()
+    else:
+        env.ops.info_after = after
+        assert not (await env.upgrade(G1)).success
+    row = await _wait_for_status(env, "error")
+    assert row.upgraded == 2 and row.snapshot and row.snapshot in row.summary
+    assert env.ops.did("info") and not env.ops.did("rollback")
+    read, _ = gr.build_routers(env.ctx, env.runs, env.updates, env.commands)
+    app = FastAPI()
+    app.include_router(read)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/defender/guests/runs")
+    assert response.status_code == 200
+    [run] = response.json()["runs"]
+    assert run["output_hidden"] and run["can_rollback"]
+    reason = ("Nach dem Update läuft der Gast nicht mehr." if power == "stopped"
+              else "Nach dem Update ist der Zustand des Gasts unbekannt.")
+    assert run["summary"] == f"{reason} Prüfe den Gast und den Snapshot in Proxmox."
+    assert row.summary.startswith(reason)
 
 
 # --- Durch das echte Gate --------------------------------------------------------------------------

@@ -6,7 +6,7 @@ import { Link, useSearchParams } from "react-router-dom";
 
 import { HostPicker, statusTone, tileFromHost, type HostTile } from "../../../extensions/_shared/frontend/src/HostPicker";
 import { ButtonLink, EmptyState } from "../components/EmptyState";
-import { api } from "../lib/api";
+import { api, ApiError } from "../lib/api";
 import { loadOnce } from "../lib/chunkLoad";
 import { sortTerminalHosts } from "../lib/terminalHosts";
 import { useAuthStore } from "../state/auth";
@@ -74,11 +74,24 @@ const STATUS_DOT: Record<TabStatus, string> = {
 /** Close-Codes aus api/v1/terminal.py: in Worte gefasst statt nur als Zahl. */
 const CLOSE_REASON: Record<number, string> = {
   4404: "Sitzungsticket unbekannt oder abgelaufen.",
-  4501: "Dafür bietet kein Modul ein Terminal an.",
+  4501: "Diese Konsole ist für den Server gerade nicht verfügbar.",
   4500: "Sitzung konnte nicht geöffnet werden.",
   4401: "Die Sitzung wurde beendet: Konto, Berechtigung oder Anmeldung gelten nicht mehr.",
   4408: "Die Sitzung wurde wegen Leerlauf beendet.",
 };
+
+const NON_RETRYABLE_CODES = new Set([
+  "shell_no_provider",
+  "shell_invalid_ref",
+  "own_container",
+]);
+const HOST_SETUP_CODES = new Set(["host_no_credential", "host_not_configured"]);
+
+function apiErrorCode(err: unknown): string | null {
+  if (!(err instanceof ApiError) || typeof err.detail !== "object" || err.detail === null) return null;
+  const code = (err.detail as { code?: unknown }).code;
+  return typeof code === "string" && code ? code : null;
+}
 
 /** Einmal laden und für alle Tabs teilen, sonst wartete jeder neue Tab auf einen eigenen Import desselben Pakets.
  * Ein Fehlschlag (alter Chunk nach einem Deploy) bleibt nicht gespeichert, "Neu verbinden" versucht es wieder. */
@@ -92,17 +105,26 @@ function TerminalView({
   hostId,
   inside,
   visible,
+  canWriteHosts,
+  canManageExtensions,
+  chooseModules,
   onStatus,
 }: {
   hostId: string;
   inside?: ShellScope;
   visible: boolean;
+  canWriteHosts: boolean;
+  canManageExtensions: boolean;
+  chooseModules: boolean;
   onStatus: (status: TabStatus) => void;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const fitRef = useRef<{ fit: () => void } | null>(null);
   const termRef = useRef<{ focus: () => void } | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
+  const [reasonCode, setReasonCode] = useState<string | null>(null);
+  const [retryable, setRetryable] = useState(true);
   const [ended, setEnded] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const onStatusRef = useRef(onStatus);
@@ -116,6 +138,9 @@ function TerminalView({
       if (!disposed) onStatusRef.current(s);
     };
     setMessage(null);
+    setErrorCode(null);
+    setReasonCode(null);
+    setRetryable(true);
     setEnded(false);
     report("connecting");
 
@@ -160,7 +185,7 @@ function TerminalView({
       };
       socket.onmessage = (ev: MessageEvent) => {
         if (typeof ev.data === "string") {
-          let control: { type?: string; code?: number | null; message?: string } = {};
+          let control: { type?: string; code?: number | string | null; reason_code?: string; message?: string } = {};
           try {
             control = JSON.parse(ev.data);
           } catch {
@@ -169,12 +194,17 @@ function TerminalView({
           if (control.type === "exit") {
             finished = true;
             term?.write(`\r\n\x1b[2m[Sitzung beendet${control.code != null ? `, Code ${control.code}` : ""}]\x1b[0m\r\n`);
+            setRetryable(true);
             setEnded(true);
             report("closed");
           } else if (control.type === "error") {
             finished = true;
+            const code = typeof control.code === "string" ? control.code : null;
             // `||` statt `??`: ein leerer Grund ("") soll den Standardtext zeigen, nicht gar nichts.
             setMessage(control.message || "Sitzung konnte nicht geöffnet werden.");
+            setErrorCode(code);
+            setReasonCode(typeof control.reason_code === "string" ? control.reason_code : null);
+            setRetryable(!code || !NON_RETRYABLE_CODES.has(code));
             setEnded(true);
             report("error");
           }
@@ -188,6 +218,9 @@ function TerminalView({
         const reason = CLOSE_REASON[ev.code];
         if (reason) {
           setMessage(reason);
+          if (ev.code === 4401) {
+            setRetryable(false);
+          }
           report("error");
         } else {
           term?.write("\r\n\x1b[2m[Verbindung getrennt]\x1b[0m\r\n");
@@ -202,7 +235,13 @@ function TerminalView({
       });
     })().catch((err: unknown) => {
       if (disposed) return;
+      const code = apiErrorCode(err);
+      const needsHostSetup = code !== null && HOST_SETUP_CODES.has(code);
+      const permanentStatus = err instanceof ApiError
+        && (err.status === 403 || err.status === 409 || (err.status === 404 && !needsHostSetup));
       setMessage(err instanceof Error ? err.message : String(err));
+      setErrorCode(code);
+      setRetryable(!(permanentStatus || (code !== null && NON_RETRYABLE_CODES.has(code))));
       setEnded(true);
       report("error");
     });
@@ -237,18 +276,42 @@ function TerminalView({
     return () => observer.disconnect();
   }, [visible]);
 
+  const needsHostSetup = errorCode !== null && HOST_SETUP_CODES.has(errorCode);
+  const canRetry = retryable && (!needsHostSetup || canWriteHosts);
+  const setupLink =
+    needsHostSetup && canWriteHosts
+      ? { to: `/settings/hosts/${encodeURIComponent(hostId)}`, label: "Server einrichten" }
+      : errorCode === "container_stopped" && reasonCode !== "container_paused"
+        ? { to: `/ext/docker/matrix?host=${encodeURIComponent(hostId)}`, label: "Container öffnen" }
+        : errorCode === "shell_no_provider" && canManageExtensions && chooseModules
+          ? { to: "/settings/extensions", label: "Erweiterungen öffnen" }
+          : null;
+
   return (
     <div className={`${visible ? "flex" : "hidden"} min-h-0 flex-1 flex-col`}>
       {(message || ended) && (
-        <div className="mb-2 flex items-center gap-2 text-sm">
+        <div className="mb-2 flex flex-wrap items-center gap-2 text-sm">
           {message && <span className="text-red-400">{message}</span>}
-          <button
-            type="button"
-            onClick={() => setAttempt((n) => n + 1)}
-            className="rounded bg-white/10 px-2 py-0.5 text-xs hover:bg-white/20"
-          >
-            Neu verbinden
-          </button>
+          {setupLink && (
+            <Link
+              to={setupLink.to}
+              target={canRetry ? "_blank" : undefined}
+              rel={canRetry ? "noopener noreferrer" : undefined}
+              title={canRetry ? "Öffnet in einem neuen Tab" : undefined}
+              className="rounded bg-white/10 px-2 py-0.5 text-xs underline underline-offset-2 hover:bg-white/20"
+            >
+              {setupLink.label}
+            </Link>
+          )}
+          {canRetry && (
+            <button
+              type="button"
+              onClick={() => setAttempt((n) => n + 1)}
+              className="rounded bg-white/10 px-2 py-0.5 text-xs hover:bg-white/20"
+            >
+              Neu verbinden
+            </button>
+          )}
         </div>
       )}
       <div ref={containerRef} className="min-h-0 flex-1 rounded border border-white/10 bg-[#0b0f14] p-1" data-testid="terminal-screen" />
@@ -474,6 +537,9 @@ export function TerminalPage() {
             hostId={t.hostId}
             inside={t.inside}
             visible={active === t.key}
+            canWriteHosts={canWriteHosts}
+            canManageExtensions={canManageExtensions}
+            chooseModules={edition.choose_modules}
             onStatus={(s) => setTabStatus(t.key, s)}
           />
         ))}

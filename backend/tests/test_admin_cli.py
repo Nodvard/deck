@@ -249,7 +249,7 @@ def test_root_owned_folder_falls_back_to_the_image_user(tmp_path, monkeypatch, o
     folder = tmp_path / "datenordner"
     folder.mkdir()
     calls = _fake_ids(monkeypatch, euid=0, owner=owner)
-    monkeypatch.setattr(pwd, "getpwnam", lambda name: pwd.struct_passwd(("lattice", "x", 1000, 1000, "", "/nonexistent", "/usr/sbin/nologin")) if name == "lattice" else (_ for _ in ()).throw(KeyError(name)))
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: pwd.struct_passwd(("nodvard-deck", "x", 1000, 1000, "", "/nonexistent", "/usr/sbin/nologin")) if name == "nodvard-deck" else (_ for _ in ()).throw(KeyError(name)))
     _REAL_DROP(_settings(folder))
     assert calls == [("groups", []), ("gid", 1000), ("uid", 1000)]
 
@@ -266,12 +266,12 @@ def test_root_owned_folder_without_an_image_user_aborts_with_a_clear_hint(tmp_pa
     monkeypatch.setattr(pwd, "getpwnam", missing)
     with pytest.raises(admin.CliError) as info:
         _REAL_DROP(_settings(folder))
-    assert "exec -u lattice" in str(info.value)
+    assert "exec -u nodvard-deck" in str(info.value)
     assert calls == [], "nichts gewechselt, nichts als root weitergemacht"
     # Ueber main(): verstaendliche Meldung, Exit-Code 1, keine Datenbank angefasst.
     monkeypatch.setattr(admin, "drop_root_to_data_owner", _REAL_DROP)
     assert admin.main(["list-users"], settings=_settings(folder)) == 1
-    assert "exec -u lattice" in capsys.readouterr().err
+    assert "exec -u nodvard-deck" in capsys.readouterr().err
     assert not (folder / "cli.db").exists()
 
 
@@ -280,7 +280,7 @@ def test_an_image_user_that_is_root_is_not_accepted(tmp_path, monkeypatch):
     folder = tmp_path / "datenordner"
     folder.mkdir()
     calls = _fake_ids(monkeypatch, euid=0, owner=(0, 0))
-    monkeypatch.setattr(pwd, "getpwnam", lambda name: pwd.struct_passwd(("lattice", "x", 0, 0, "", "/", "/bin/sh")))
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: pwd.struct_passwd(("nodvard-deck", "x", 0, 0, "", "/", "/bin/sh")))
     with pytest.raises(admin.CliError):
         _REAL_DROP(_settings(folder))
     assert calls == []

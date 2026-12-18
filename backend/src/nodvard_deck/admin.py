@@ -319,7 +319,7 @@ async def _run(args: argparse.Namespace, settings: Settings) -> list[str]:
 
 def drop_root_to_data_owner(settings: Settings) -> None:
     """Als root gestartet (z. B. `docker compose exec` ohne `-u`): zum Besitzer des Datenordners wechseln, gehört er
-    root, zum Benutzer `lattice`; gibt es den nicht, Abbruch mit Hinweis statt als root weiterzulaufen."""
+    root, zum Benutzer `nodvard-deck`; gibt es den nicht, Abbruch mit Hinweis statt als root weiterzulaufen."""
     # Das Image gibt die Rechte im Entrypoint ab, `compose exec` läuft aber als root. Ohne Wechsel könnte der Befehl
     # root-eigene Dateien im Datenordner anlegen (z. B. SQLite-Nebendateien), die die Anwendung später nicht schreiben kann.
     # Nicht als root (oder ohne `geteuid`, etwa unter Windows) bleibt alles, wie es ist.
@@ -334,13 +334,13 @@ def drop_root_to_data_owner(settings: Settings) -> None:
         import pwd  # nur unter Unix da, dort wo `geteuid` existiert
 
         try:
-            entry = pwd.getpwnam("lattice")
+            entry = pwd.getpwnam("nodvard-deck")
         except KeyError:
             entry = None
         if entry is None or entry.pw_uid == 0 or entry.pw_gid == 0:
             raise CliError(
-                "Der Befehl läuft als root, der Datenordner gehört aber auch root, und einen Benutzer „lattice“ gibt es hier nicht. "
-                "Bitte als Benutzer „lattice“ aufrufen, also mit `compose exec -u lattice …`."
+                "Der Befehl läuft als root, der Datenordner gehört aber auch root, und einen Benutzer „nodvard-deck“ gibt es hier nicht. "
+                "Bitte als Benutzer „nodvard-deck“ aufrufen, also mit `compose exec -u nodvard-deck …`."
             )
         uid, gid = entry.pw_uid, entry.pw_gid
     # Reihenfolge wichtig: Zusatzgruppen und Gruppe, erst zuletzt die Benutzernummer.

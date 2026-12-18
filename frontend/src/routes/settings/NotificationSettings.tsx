@@ -9,6 +9,13 @@ interface Preference { enabled: boolean; priority: Priority | null }
 type Preferences = Record<string, Preference>;
 const KEY = "notifications.push_types";
 const PRIORITIES: Priority[] = ["min", "low", "default", "high", "urgent"];
+const PRIORITY_LABELS: Record<Priority, string> = {
+  min: "Sehr niedrig",
+  low: "Niedrig",
+  default: "Normal",
+  high: "Hoch",
+  urgent: "Dringend",
+};
 
 export function NotificationSettings(): JSX.Element {
   const [types, setTypes] = useState<MessageType[]>([]);
@@ -25,7 +32,10 @@ export function NotificationSettings(): JSX.Element {
     ]).then(([kinds, settings]) => {
       if (!active) return;
       const stored = (settings.find((row) => row.key === KEY)?.value ?? {}) as Preferences;
-      const initial = Object.fromEntries(kinds.map(({ id }) => [id, stored[id] ?? { enabled: true, priority: null }]));
+      const initial = {
+        ...stored,
+        ...Object.fromEntries(kinds.map(({ id }) => [id, stored[id] ?? { enabled: true, priority: null }])),
+      };
       setTypes(kinds);
       setSaved(initial);
       setValues(initial);
@@ -59,7 +69,7 @@ export function NotificationSettings(): JSX.Element {
       {saved === null ? (
         !notice && <p className="text-sm text-white/50">Lade …</p>
       ) : (
-        <Card title="Push-Meldungen" description="„Wie bisher“ verwendet die Priorität aus den Einstellungen von Push-Nachrichten: standardmäßig Info = default, Warnung = high, Kritisch = urgent. Die Mindest-Stufe und Wartungsfenster gelten weiterhin."
+        <Card title="Push-Meldungen" description="„Wie bisher“ übernimmt bei ntfy die eingestellte Priorität je Meldungsstufe. Andere Kanäle verwenden ihre Standardpriorität je Meldungsstufe. Die Mindeststufe und Wartungsfenster gelten weiterhin."
           footer={<Button variant="primary" disabled={!dirty} busy={busy} onClick={() => void save()}>Speichern</Button>}>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm" aria-label="Meldungsarten">
@@ -70,7 +80,7 @@ export function NotificationSettings(): JSX.Element {
                   <td className="px-3 py-3"><input type="checkbox" role="switch" aria-label={`${label}: Push`} checked={values[id].enabled} disabled={busy} onChange={(event) => change(id, { enabled: event.target.checked })} /></td>
                   <td className="py-3"><select className={inputClass} aria-label={`${label}: Priorität`} value={values[id].priority ?? ""} disabled={busy} onChange={(event) => change(id, { priority: (event.target.value || null) as Priority | null })}>
                     <option value="">Wie bisher</option>
-                    {PRIORITIES.map((priority) => <option key={priority} value={priority}>{priority}</option>)}
+                    {PRIORITIES.map((priority) => <option key={priority} value={priority}>{PRIORITY_LABELS[priority]}</option>)}
                   </select></td>
                 </tr>
               ))}</tbody>

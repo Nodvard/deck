@@ -31,7 +31,7 @@
       "type": "boolean",
       "default": true,
       "title": "Vor ablaufenden Zertifikaten warnen",
-      "description": "Einmal am Tag eine Meldung, wenn ein Zertifikat in den nächsten 14 Tagen abläuft oder schon abgelaufen ist."
+      "description": "Höchstens eine Meldung je Zertifikat und Tag, auch bei abgelaufenen Zertifikaten. Die Warnfrist beträgt ein Drittel der Gültigkeitsdauer, höchstens 14 Tage. Ist die Gültigkeitsdauer unbekannt, gelten 14 Tage."
     }
   },
   "x-secrets": [

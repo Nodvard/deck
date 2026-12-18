@@ -4,7 +4,7 @@
 
 **Docker management for your servers: over SSH, without an agent.**
 
-Find installers for Proxmox at [Nodvard Scripts](https://nodvard.com/scripts/).
+Find installers for Proxmox and Docker Compose at [Nodvard Scripts](https://nodvard.com/en/scripts/).
 
 Self-hosted, source available (PolyForm Noncommercial), free for personal use
 
@@ -20,13 +20,15 @@ Self-hosted, source available (PolyForm Noncommercial), free for personal use
 
 ---
 
-## What Dock does
+## What Dock is
 
-Nodvard Dock manages Docker containers, images, volumes, networks and Compose stacks.
+This repository contains installation files and issue reporting for Nodvard Dock.
+The source code, tests and Dockerfile live in [nodvard/deck](https://github.com/nodvard/deck).
+Nodvard Dock is its Docker edition, built with `EDITION=dock` and `NODVARD_DECK_EXTENSIONS=docker`.
+Dock manages Docker containers, images, volumes, networks and Compose stacks.
 It connects to Docker hosts over SSH, without an agent on the hosts or a Docker socket in the Dock container.
 The shared core provides accounts, the vault, approvals, the audit log and backups of Dock settings.
-Dock is the Docker edition of [Nodvard Deck](../../README.en.md), built with `EDITION=dock` and `NODVARD_DECK_EXTENSIONS=docker`.
-Server modules such as Proxmox, Server-Zustand and Nodvard Shield belong to Deck and are not included in Dock.
+Server modules such as Proxmox, Server Status and Nodvard Shield belong to Deck and are not included in Dock.
 
 The [edition overview with code references](../../docs/en/dock/README.md#edition-and-scope) also explains the fixed module selection and update method.
 
@@ -81,12 +83,12 @@ The [edition overview with code references](../../docs/en/dock/README.md#edition
 
 ## Getting started
 
-### Quick start in 5 minutes
+### Quick start
 
 **You need** a computer with Docker and Docker Compose, for example a Raspberry Pi 4/5 with a 64-bit system or an
 x86-64 machine, a Linux Docker host reachable over SSH and a prepared HTTPS Git repository containing a Compose file.
-The five minutes assume Docker, SSH and the repository are ready; downloading the image may take longer.
-Run the commands in a Linux shell.
+Have Docker, SSH and the repository ready before starting. The image download can take longer.
+Run the quick start in Bash, for example in Git Bash on Windows.
 
 ### 1. Start
 
@@ -110,10 +112,13 @@ The quick start downloads the published release's Compose file, which pins the i
 If the download fails, the quick start stops. You can run the same command again.
 If the folder already contains a `compose.yml`, the quick start stops. See [Updating Dock](#updating-dock) for that installation.
 
-- **Open:** `http://<your-server>:8080`
+- **Open over the network:** Use a [reverse proxy with HTTPS](../../docs/en/REVERSE-PROXY.md)
+  or start an SSH tunnel on your computer with `ssh -N -L 127.0.0.1:8080:127.0.0.1:8080 USER@SERVER`.
+  Open `http://127.0.0.1:8080` through the tunnel. If Docker runs on your computer, open this address directly.
 - **Setup code:** `docker compose logs nodvard-dock` in the same folder, the line starts with "Einrichtungscode".
 - **Port already in use?** Put a file `.env` next to `compose.yml` with the line `NODVARD_DOCK_PORT=8081` and run
-  `docker compose up -d` again.
+  `docker compose up -d` again. For direct access from the same computer, open the new port in your browser.
+  For an SSH tunnel, change the last port in the command. For a reverse proxy, update its local target.
 
 ### 2. Set up and first login
 
@@ -125,7 +130,7 @@ Setup covers the account, time zone and further settings:
 2. **Zeitzone** (time zone): choose the time zone. Dock then enables the **Docker** module automatically.
 3. **Zwei-Faktor-Anmeldung (optional)** (two-factor sign-in): optional, but strongly recommended.
 4. **Aussehen (optional)** (appearance): adjust the product name, short name and accent color, or skip this step.
-5. **Fertig** (done): choose **Weiter zum Dashboard** to open Dock.
+5. **Fertig** (done): choose **Weiter zum Dashboard** (continue to dashboard) to open Dock.
 
 If enabling Docker fails, an extra module step offers a retry.
 Use the account you created for later sign-ins.
@@ -173,7 +178,9 @@ a Nodvard Deck, because that holds data of modules Dock does not know.
    (adopt). Stacks created by Portainer itself carry the badge "Portainer". **Von Portainer übernehmen** (move from
    Portainer) fetches the file and variables from Portainer's data volume, puts them in a folder of their own
    (default `/opt/stacks/<name>`) and redeploys the stack under the same name. The volumes stay the same.
-3. **Check the result:** after adopting a stack, check its containers and logs in Dock.
+3. **Check the result:** After adopting a stack, check its containers and logs in Dock.
+   Manage moved stacks in Nodvard Dock from then on.
+   You can stop Portainer if it is no longer needed. Your other containers keep running.
 
 **Important:** do not delete a moved stack in Portainer and do not redeploy it there. It has the same name, and
 Portainer would remove the new containers or replace them with its old file. Just leave the entry as it is.
@@ -182,12 +189,12 @@ Portainer would remove the new containers or replace them with its old file. Jus
 several files (for example from Git) or does not match the running services. Nodvard Dock then says why, for relative
 paths also where the data is.
 
-## Difference to Deck
+## Difference from Deck
 
 | Feature | Nodvard Dock | Nodvard Deck |
 |---|---|---|
 | Purpose | Docker and Compose management | Dashboard for more areas of your homelab |
-| Modules in the official image | Only `docker` | Additional modules, such as Proxmox, Backups, Server-Zustand and Shield |
+| Modules in the official image | Only `docker` | Additional modules, such as Proxmox, Backups, Server Status and Shield |
 | Edition | `EDITION=dock` | `EDITION=deck` |
 | Image | `ghcr.io/nodvard/dock` | `ghcr.io/nodvard/deck` |
 | Data volume in the supplied Compose file | `nodvard-dock-data` | `nodvard-deck-data` |
@@ -202,7 +209,12 @@ data migration when switching editions.
 Dock starts as `1000:1000`. Compose sets `read_only`, a tmpfs at `/tmp`, `cap_drop: ALL` and
 `no-new-privileges`. Port 8080 and management over SSH need no additional capabilities.
 A fresh `nodvard-dock-data` volume gets its permissions from the image. Bind mounts must belong to UID/GID 1000
-before starting. For existing installations with different ownership, create a backup, pull the new image and
+before starting.
+
+<details>
+<summary>Change ownership of an existing data folder</summary>
+
+For existing installations with different ownership, create a backup, pull the new image and
 run this once with Dock stopped:
 
 ```bash
@@ -216,6 +228,8 @@ security settings. Only the migration needs `CHOWN` to change ownership and `DAC
 folders. It does not follow links and changes only `/app/data` on its filesystem. No other container may use that
 folder during migration. On NAS shares without `chown` support, grant `1000:1000` access on the NAS.
 
+</details>
+
 - **No telemetry by default:** Nodvard Dock sends no usage or crash data by default.
 - **By default, the only automatic outgoing connection** is the update search: once a day Nodvard Dock asks `ghcr.io` for a new
   version, and the registry sees your IP address and the time (can be turned off under Einstellungen → System → Updates).
@@ -223,8 +237,8 @@ folder during migration. On NAS shares without `chown` support, grant `1000:1000
   checks (off by default), your Docker servers contact their containers' registries. The optional scheduled Git check
   is also off by default; it reports new commits and does not apply them. Without a schedule, Dock contacts the Git
   repository when you click.
-- **No Docker socket in the container:** whoever has the socket is root on the machine, and that would be anyone who
-  gets into the interface. So Nodvard Dock works over SSH with a user of its own.
+- **Management over SSH:** Nodvard Dock uses a dedicated user on each host and does not mount a Docker socket
+  into its container. The user's permissions determine which commands Dock can execute on that host.
 - **The `docker` group is as good as root:** whoever controls Docker can mount any folder of the machine into a
   container.
 - **"Operate only" mode without the group:** for servers tagged `docker-bedienen`, a dedicated helper script allows
@@ -234,7 +248,9 @@ folder during migration. On NAS shares without `chown` support, grant `1000:1000
   "Verbindung prüfen" (check connection) shows this, as well as a login as `root`. `sudo gpasswd -d <user> docker`
   takes the login out of the group; the rest is in
   [guide to root rights](../../docs/en/ROOT-RIGHTS.md#switching-docker-to-operate-only).
-- **Keys in the vault:** the SSH keys are stored encrypted in Nodvard Dock. Whoever can use Nodvard Dock can control
+- **Keys in the vault:** SSH keys are stored encrypted in the database. The key files `master.key` and
+  `vault_keyring.json` are in the same data volume by default. Access to both the database and key files allows
+  decryption of the stored credentials. Whoever can use Nodvard Dock can control
   your servers. So: a strong password, two-factor on, and do not expose Nodvard Dock to the internet. Behind a
   reverse proxy with HTTPS: [docs/en/REVERSE-PROXY.md](../../docs/en/REVERSE-PROXY.md).
 - **Roles:** administrator, operator and viewer decide who may do what.
@@ -246,9 +262,17 @@ Please do **not** report security issues publicly; see [SECURITY.md](SECURITY.md
 
 ## Updating Dock
 
-Before updating, download a Dock backup and read the release notes.
-Copy the `image:` line from the Compose file attached to the desired release into your own `compose.yml`.
-For releases without the file, set the whole line to `image: ghcr.io/nodvard/dock:<version>`.
+Before updating, download a Dock backup and read the [Dock release notes](https://github.com/nodvard/dock/releases)
+for the version you want to install.
+
+- For a quick start installation, copy the `image:` line from the Compose file attached to the desired Deck release.
+  For releases without the attachment, use `image: ghcr.io/nodvard/dock:<version>`.
+  This also applies to an older installation using `image: ghcr.io/nodvard/dock:latest`.
+  Replace only that line to preserve your local settings.
+- The Compose template from the Dock repository defaults to its fixed release tag. If your `image:` line already
+  uses `NODVARD_DOCK_VERSION`, you can update by tag by setting the desired version without the leading `v`
+  in `.env` next to `compose.yml`.
+
 Then, in the folder containing `compose.yml`:
 
 ```bash
@@ -259,8 +283,8 @@ docker compose logs --tail=100 nodvard-dock
 ```
 
 Short form: `docker compose pull && docker compose up -d`. The data volume `nodvard-dock-data` is preserved.
-Einstellungen → System → Updates (Settings → System → Updates) shows available Dock versions. Dock uses neither the
-Deck update helper nor `scripts/deploy_pi.sh`. A container image alone does not undo a database migration; keep
+Einstellungen → System → Updates (Settings → System → Updates) shows available Dock versions.
+A container image alone does not undo a database migration; keep
 the backup and its matching image version for recovery.
 Updating your applications is covered separately: [Image updates](../../docs/en/dock/image-updates.md).
 
@@ -269,7 +293,8 @@ Updating your applications is covered separately: [Image updates](../../docs/en/
 - **Back up Nodvard Dock itself** under **Einstellungen → System → Sicherung** (Settings → System → Backup):
   encrypted, on a schedule if you like, and as a download. It holds accounts, settings, the vault with the SSH keys
   and the list of adopted stacks. For a folder outside the data volume (another drive, a NAS), uncomment the line
-  `- ./sicherungen:/backups` in `compose.yml`; what else is needed is written there.
+  `- ./sicherungen:/backups` in `compose.yml`, create the folder and grant UID/GID 1000 access
+  (`mkdir sicherungen && sudo chown 1000:1000 sicherungen`). Select `/backups` as the backup folder in Dock.
 - **Restore** under **Einstellungen → System → Wiederherstellen** (Settings → System → Restore), or on a fresh
   installation in the first step of the setup assistant with **Sicherung einspielen** (restore a backup).
 - **Verify recovery:** keep the backup file and its backup password or recovery key outside the Dock volume.
@@ -293,10 +318,10 @@ Updating your applications is covered separately: [Image updates](../../docs/en/
 - Git supports HTTPS with a branch or tag, without SSH Git URLs, submodules or Git LFS files.
   The optional check reports new commits; applying them needs your action and approval.
 - An image rollback or Git rollback does not restore application data. Automatic image rollback is excluded
-  for detected databases and data stores and does not replace a backup.
+  for detected databases and data stores such as Redis or MinIO and does not replace a backup.
 - The `docker` group grants extensive host privileges. Dock backups and application backups are separate tasks.
-- The image check compares the digest under the same tag and does not look for higher version tags. Automatic
-  rollback does not apply to a bare `unhealthy` status or to detected databases and data stores such as Redis or MinIO.
+- The image check compares the digest under the same tag and does not look for higher version tags.
+  A bare `unhealthy` status does not trigger automatic rollback.
 - Bind mounts, that is data in host folders, are not included in the volume backup before a stack update.
 - Logs load at most 5000 lines, and the search covers only those. The Compose editor history keeps up to 20 older
   versions per stack.
@@ -307,21 +332,20 @@ Further reading: [Stacks from Git](../../docs/en/dock/stacks-from-git.md), [Imag
 ## Build it yourself
 
 In a clone of [nodvard/deck](https://github.com/nodvard/deck), preferably on a PC (on a Raspberry Pi the build takes
-very long):
+a very long time):
 
 ```bash
-docker build -f deploy/Dockerfile --build-arg NODVARD_DECK_EXTENSIONS=docker --build-arg EDITION=dock -t nodvard-dock:selbst .
+docker build -f deploy/Dockerfile --build-arg NODVARD_DECK_EXTENSIONS=docker --build-arg EDITION=dock -t nodvard-dock:local .
 ```
 
 `EDITION=dock` sets the edition, `NODVARD_DECK_EXTENSIONS=docker` the module selection.
-Then change the `image:` line in `compose.yml` to `nodvard-dock:selbst` and run `docker compose up -d`.
+Then change the `image:` line in `compose.yml` to `nodvard-dock:local` and run `docker compose up -d`.
 
 ## Source code and bugs
 
 - **Source code:** Nodvard Dock is built from [nodvard/deck](https://github.com/nodvard/deck), the core of Nodvard
   Deck with the module `extensions/docker`.
 - **Bugs and ideas:** please open an issue in [nodvard/dock](https://github.com/nodvard/dock/issues).
-- **More about Nodvard:** [nodvard.com](https://nodvard.com)
 
 ## Contributing
 
@@ -329,7 +353,7 @@ Report bugs, feature requests and unclear documentation using the [issue templat
 Include the version, your installation method and steps to reproduce.
 External pull requests or patches are not accepted. Describe suggestions in words in an issue.
 Private modifications and builds are allowed under the PolyForm Noncommercial License terms.
-See [CONTRIBUTING.md](../../CONTRIBUTING.md) for the policy.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the policy.
 
 ## Support
 
@@ -338,8 +362,10 @@ For setup questions and community discussion, visit the help forum on
 
 ## License
 
-Same as Nodvard Deck: **PolyForm Noncommercial License 1.0.0**, see [LICENSE](../../LICENSE). In short (only the
-license text is binding): free for personal and other non-commercial use. Companies and paid services need separate
-permission. Inquiries: **kontakt@nodvard.com**. The source code is available to read.
+**PolyForm Noncommercial License 1.0.0**, see [LICENSE](../../LICENSE), with the additional permission in
+[LICENSE-ZUSATZ.md](../../LICENSE-ZUSATZ.md). Personal and other noncommercial use is free.
+Companies may evaluate Deck and Dock internally for up to 30 days under the conditions stated there,
+without production use or use for customers. Further commercial use requires separate permission.
+Inquiries: **kontakt@nodvard.com**. The source code is available to read.
 
 Docker and Portainer are trademarks of their respective owners. Nodvard Dock is not affiliated with them.

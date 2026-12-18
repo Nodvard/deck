@@ -16,18 +16,18 @@ Nicht-kommerziell bedeutet jede Nutzung, die nicht geschäftlich betrieben wird 
 
 Ja. Die PolyForm Noncommercial License erlaubt den Einsatz ausdrücklich für gemeinnützige Vereine und Organisationen, Bildungseinrichtungen wie Schulen und Hochschulen, öffentliche Forschungseinrichtungen, Einrichtungen des Rettungs- und Gesundheitswesens, Umweltschutzorganisationen sowie staatliche Stellen. Das gilt unabhängig davon, wie die jeweilige Einrichtung finanziert wird.
 
-## 5. Wie bekommt eine Firma eine Erlaubnis oder kommerzielle Lizenz?
+## 4. Wie bekommt eine Firma eine Erlaubnis oder kommerzielle Lizenz?
 
 Für die interne Bewertung gilt die zusätzliche Erlaubnis in [LICENSE-ZUSATZ.md](../LICENSE-ZUSATZ.md). Für eine weitere Nutzung wende dich per E-Mail an **kontakt@nodvard.com**.
 
-## 6. Darf man Nodvard Deck verändern und weitergeben?
+## 5. Darf man Nodvard Deck verändern und weitergeben?
 
 Ja, solange dein Zweck und deine Weitergabe nicht-kommerziell bleiben. Die Lizenz erlaubt dir, den Code anzupassen und Kopien sowie abgeleitete Werke weiterzugeben. Jeder Empfänger muss ein Exemplar der Lizenzbedingungen oder deren URL sowie den vorgeschriebenen Urheberrechtshinweis erhalten: `Required Notice: Copyright (c) 2026 Nico Benks (https://github.com/nodvard/deck)`.
 
-## 8. Welche Lizenz gilt und ist der Quelltext einsehbar?
+## 6. Welche Lizenz gilt und ist der Quelltext einsehbar?
 
 Nodvard Deck steht unter der PolyForm Noncommercial License 1.0.0. Du kannst den Quelltext einsehen und Deck privat kostenlos nutzen. Kommerzielle Nutzung braucht eine gesonderte Erlaubnis.
 
-## 10. Sind diese FAQ verbindlich und stellen sie Rechtsrat dar?
+## 7. Sind diese FAQ verbindlich und stellen sie Rechtsrat dar?
 
 Nein. Diese FAQ dienen ausschließlich als Orientierungshilfe. Rechtlich maßgeblich sind die PolyForm Noncommercial License 1.0.0 in LICENSE und die zusätzliche Erlaubnis in [LICENSE-ZUSATZ.md](../LICENSE-ZUSATZ.md). Wenn du versehentlich gegen Bedingungen der Lizenz verstößt, sieht die Lizenz bei der ersten schriftlichen Benachrichtigung eine Frist von 32 Tagen vor, um alle Vorgaben wieder vollständig zu erfüllen und bisherige Verstöße zu beheben.

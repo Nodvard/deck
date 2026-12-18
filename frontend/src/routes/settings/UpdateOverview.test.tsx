@@ -2,6 +2,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useAuthStore } from "../../state/auth";
+import { DECK_EDITION, useEditionStore } from "../../state/edition";
 import { UpdateOverview } from "./UpdateOverview";
 import type { UpdateStatus } from "./UpdatesCard";
 
@@ -21,7 +22,7 @@ function user(permissions: string[]) {
 }
 
 function backend(options: {
-  extensions?: { id: string; state: string }[];
+  extensions?: { id: string; state: string; unavailable?: boolean; manifest_id?: string }[];
   packages?: unknown;
   containers?: unknown;
   containerHosts?: { id: string; mode: "full" | "operate" }[];
@@ -232,6 +233,21 @@ describe("Gemeinsame Update-Übersicht", () => {
     expect(calls).toEqual(["/extensions"]);
   });
 
+  it.each([
+    { id: "docker", state: "enabled", unavailable: true },
+    { id: "service-matrix", state: "enabled", unavailable: true, manifest_id: "docker" },
+  ])("überspringt die Statusquellen des entfallenen Moduls $id", async (extension) => {
+    const calls = backend({
+      extensions: [{ id: "shield", state: "enabled" }, extension],
+      fail: "/ext/docker/image-updates",
+    });
+    render(<UpdateOverview deck={DECK} />);
+
+    expect(await screen.findByText("Modul ist nicht verfügbar", { exact: false })).toBeInTheDocument();
+    expect(screen.getByText("4 Paket-Updates", { exact: false })).toBeInTheDocument();
+    expect(calls).toEqual(["/extensions", "/ext/shield/defender/updates"]);
+  });
+
   it("zeigt fehlende Leserechte und ruft die nicht erlaubten Module nicht auf", async () => {
     user(["system.read"]);
     const calls = backend();
@@ -248,5 +264,24 @@ describe("Gemeinsame Update-Übersicht", () => {
     expect(await screen.findByText("Status konnte nicht geladen werden", { exact: false })).toBeInTheDocument();
     expect(screen.queryByText("Keine Container-Updates", { exact: false })).not.toBeInTheDocument();
     expect(screen.getByText("4 Paket-Updates", { exact: false })).toBeInTheDocument();
+  });
+
+  it("zeigt in Dock nur Dock und Container ohne Pakete-Zeile", async () => {
+    const previous = useEditionStore.getState();
+    useEditionStore.setState({
+      edition: { ...DECK_EDITION, id: "dock", product_name: "Nodvard Dock", choose_modules: false, repo_tools: false },
+      loaded: true,
+    });
+    try {
+      const calls = backend({ extensions: [{ id: "docker", state: "enabled" }] });
+      render(<UpdateOverview deck={{ ...DECK, available: false, latest: null }} />);
+      expect(await screen.findByText("1 Container-Update", { exact: false })).toBeInTheDocument();
+      expect(screen.getByText("Keine Dock-Updates", { exact: false })).toBeInTheDocument();
+      expect(screen.queryByText("Pakete")).toBeNull();
+      expect(document.body.textContent).not.toContain("Deck");
+      expect(calls).not.toContain("/ext/shield/defender/updates");
+    } finally {
+      useEditionStore.setState(previous);
+    }
   });
 });

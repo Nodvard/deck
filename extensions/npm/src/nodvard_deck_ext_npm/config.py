@@ -95,11 +95,15 @@ def shown_url(raw: Any, url: str) -> str | None:
     return urlunsplit(parts._replace(netloc=parts.netloc.rpartition("@")[2]))
 
 
+def npm_url(raw: Any) -> str | None:
+    return normalize_url(raw, strip_suffixes=("/api",))
+
+
 def npm_config(settings: dict[str, Any]) -> NpmConfig:
     """Ohne Passwortprüfung (die braucht den Tresor, siehe `service.py`)."""
     raw_url = settings.get("url")
     try:
-        url = normalize_url(raw_url, strip_suffixes=("/api",))
+        url = npm_url(raw_url)
     except ValueError as exc:
         # Mit `@` könnte die Eingabe ein Passwort enthalten, dann wird sie nicht zitiert.
         shown = "" if _at_signs(str(raw_url or "")) else f" „{exc}“"

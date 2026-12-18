@@ -9,6 +9,7 @@ Schritte lokal aus (kein Lauf bei GitHub).
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -69,6 +70,14 @@ def test_deck_tags_prereleases_at_the_built_digest():
     assert tag["run"] == 'docker buildx imagetools create --tag "$IMAGE_NAME:$VERSION" "$IMAGE_NAME@$DIGEST"'
 
 
+def test_tags_are_version_major_minor_and_latest():
+    versions = _registry_named("Versions-Tags setzen")
+    latest = _registry_named("Latest und Helfer-Tag 1 setzen")
+    assert 'docker buildx imagetools create --tag "$IMAGE_NAME:$VERSION" --tag "$IMAGE_NAME:${VERSION%.*}" "$IMAGE_NAME@$DECK_DIGEST"' in versions["run"].splitlines()
+    assert 'docker buildx imagetools create --tag "$IMAGE_NAME:latest" "$IMAGE_NAME@$DECK_DIGEST"' in latest["run"].splitlines()
+    assert latest["if"] == "${{ steps.newest.outputs.newest == 'true' }}"
+
+
 def test_oci_labels_source_license_version():
     labels = _step("docker/metadata-action")["with"]["labels"]
     assert "org.opencontainers.image.source=" in labels
@@ -84,14 +93,22 @@ def test_login_uses_only_the_github_token_and_least_privilege():
     login = _step("docker/login-action")["with"]
     assert login["registry"] == "ghcr.io"
     assert login["password"] == "${{ secrets.GITHUB_TOKEN }}"
-    # Keine anderen Geheimnisse, kein Deploy. Jeder Job meldet sich einzeln an, immer nur mit dem GITHUB_TOKEN.
+    # Jeder Veröffentlichungsjob meldet sich einzeln mit dem GITHUB_TOKEN an.
     import re
 
     text = RELEASE.read_text(encoding="utf-8")
     # Jede Erwaehnung von `secrets` ausser `secrets.GITHUB_TOKEN`, auch `secrets['X']` und `toJSON(secrets)`.
     assert re.findall(r"\bsecrets\b(?!\.GITHUB_TOKEN\b)", text) == []
-    assert text.count("secrets.GITHUB_TOKEN") == len(workflow["jobs"])
+    read_only_jobs = {"shield-echtdaten", "grossmengen"}
+    assert text.count("secrets.GITHUB_TOKEN") == len(workflow["jobs"]) - len(read_only_jobs)
     for name, other in workflow["jobs"].items():
+        token_uses = json.dumps(other).count("secrets.GITHUB_TOKEN")
+        if name in read_only_jobs:
+            assert other.get("permissions", workflow.get("permissions")) == {"contents": "read"}
+            assert token_uses == 0
+            assert all(step.get("uses", "").split("@")[0] != "docker/login-action" for step in other["steps"])
+            continue
+        assert token_uses == 1, name
         if name == "helper-release":
             # Legt das GitHub-Release an: Schreibrecht aufs Repository, keins auf die Registry.
             assert other["permissions"] == {"contents": "write"}
@@ -105,7 +122,30 @@ def test_login_uses_only_the_github_token_and_least_privilege():
 
 
 def test_existing_workflows_are_untouched_by_this_file():
-    assert sorted(p.name for p in WORKFLOWS.glob("*.yml")) == ["ci.yml", "release.yml"]
+    expected = {"ci.yml", "docs-links.yml", "release.yml", "shield-echtdaten.yml"}
+    # Das Exportskript fehlt im öffentlichen Schnappschuss genau wie der interne Doku-Workflow.
+    if (ROOT / "scripts" / "export_public.sh").is_file():
+        expected.add("public-documentation.yml")
+    assert {path.name for path in WORKFLOWS.glob("*.yml")} == expected
+
+
+def test_shield_probe_runs_without_publication_permissions():
+    jobs = _workflow()["jobs"]
+    probe_steps = [
+        (name, job, step) for name, job in jobs.items() for step in job.get("steps", [])
+        if "scripts/shield_echtdaten_pruefen.py --json" in step.get("run", "")
+    ]
+    assert len(probe_steps) == 1
+    name, job, probe_step = probe_steps[0]
+    assert name != "image"
+    assert job["permissions"] == {"contents": "read"}
+    assert set(jobs["image"]["needs"]) == {name, "grossmengen"}
+    assert "if" not in jobs["image"]
+    for level in (job, probe_step):
+        assert "if" not in level
+        assert level.get("continue-on-error", False) is False
+    checkout = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@"))
+    assert checkout["with"]["persist-credentials"] is False
 
 
 def test_every_action_is_pinned_to_a_commit_sha_with_the_version_as_comment():
@@ -269,6 +309,25 @@ def _registry_named(name: str) -> dict:
     return next(s for s in _registry_job()["steps"] if s.get("name") == name)
 
 
+def test_newest_version_is_decided_after_the_tag_guard_and_before_latest():
+    guard_index, _ = _named("Tag passt zu version.py")
+    meta_index = next(i for i, s in enumerate(_steps()) if str(s.get("uses", "")).startswith("docker/metadata-action@"))
+    assert guard_index < meta_index
+    job = _registry_job()
+    assert "image" in job["needs"]
+    newest = _registry_named("Höchste fertige Version")
+    latest = _registry_named("Latest und Helfer-Tag 1 setzen")
+    assert job["steps"].index(newest) < job["steps"].index(latest)
+    assert newest["id"] == "newest"
+    assert "${{" not in newest["run"], "VERSION nur über die Umgebung, nie in den Befehl eingesetzt"
+    assert "if" not in newest and "continue-on-error" not in newest, "ohne Ergebnis darf der Lauf nicht weitergehen"
+    assert _workflow()["jobs"]["image"]["outputs"] == {
+        "digest": "${{ steps.build.outputs.digest }}",
+        "kinds_annotation": "${{ steps.kinds.outputs.annotation }}",
+        "pelican": "${{ steps.pelican.outputs.enabled }}",
+    }
+
+
 def _run_newest(tmp_path: Path, version: str, tags: list[str], *, git_exit: int = 0):
     """Führt den Schritt wie der Runner aus, mit einem `git`, das die Tags wie `git ls-remote` ausgibt."""
     import os
@@ -389,7 +448,106 @@ def _updater_named(name: str) -> tuple[int, dict]:
 
 
 def test_jobs_build_the_images_prepare_the_release_and_tag_images():
-    assert list(_workflow()["jobs"]) == ["image", "updater-image", "dock-image", "helper-release", "release-tags"]
+    assert list(_workflow()["jobs"]) == [
+        "shield-echtdaten", "grossmengen", "image", "pelican-image", "updater-image", "dock-image",
+        "helper-release", "release-tags",
+    ]
+
+
+def _pelican_step(uses_prefix: str) -> dict:
+    steps = _workflow()["jobs"]["pelican-image"]["steps"]
+    found = [s for s in steps if str(s.get("uses", "")).split("@")[0] == uses_prefix]
+    assert len(found) == 1, f"genau ein Schritt mit {uses_prefix} erwartet"
+    return found[0]
+
+
+def test_pelican_build_uses_the_dashboard_digest_for_both_architectures():
+    workflow = _workflow()
+    job = workflow["jobs"]["pelican-image"]
+    assert job["needs"] == "image"
+    assert set(job) == {"needs", "if", "runs-on", "permissions", "outputs", "steps"}
+    assert job["if"] == "${{ needs.image.outputs.pelican == 'true' }}"
+    assert workflow["jobs"]["image"]["outputs"]["digest"] == "${{ steps.build.outputs.digest }}"
+    _pelican_step("actions/checkout")
+    _pelican_step("docker/setup-qemu-action")
+    _pelican_step("docker/setup-buildx-action")
+    build = _pelican_step("docker/build-push-action")
+    assert build["id"] == "build"
+    assert build["with"] == {
+        "context": ".",
+        "file": "deploy/pelican/Dockerfile",
+        "platforms": "linux/amd64,linux/arm64",
+        "sbom": True,
+        "provenance": "mode=max",
+        "outputs": "type=image,name=${{ env.IMAGE_NAME }}-pelican,push-by-digest=true,name-canonical=true,push=true",
+        "labels": "${{ steps.meta.outputs.labels }}",
+        "annotations": (
+            "${{ needs.image.outputs.kinds_annotation }}\n"
+            "index:org.opencontainers.image.version=${{ env.VERSION }}\n"
+        ),
+        "build-args": "BASIS=${{ env.IMAGE_NAME }}@${{ needs.image.outputs.digest }}\n",
+    }
+    version = next(s for s in job["steps"] if s.get("name") == "Version aus dem Tag")
+    assert version["env"] == {"REF_NAME": "${{ github.ref_name }}"}
+    assert version["run"] == next(s for s in _steps() if s.get("name") == "Version aus dem Tag")["run"]
+    assert job["steps"].index(version) < job["steps"].index(build)
+    assert _pelican_step("docker/login-action")["with"] == {
+        "registry": "ghcr.io", "username": "${{ github.actor }}", "password": "${{ secrets.GITHUB_TOKEN }}",
+    }
+
+
+@pytest.mark.parametrize("has_dockerfile", [True, False])
+def test_pelican_availability_comes_from_the_tagged_tree(tmp_path, has_dockerfile):
+    import os
+    import shutil
+    import subprocess
+
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("braucht bash")
+    if has_dockerfile:
+        dockerfile = tmp_path / "deploy/pelican/Dockerfile"
+        dockerfile.parent.mkdir(parents=True)
+        shutil.copy(ROOT / "deploy/pelican/Dockerfile", dockerfile)
+    checkout = _step("actions/checkout")
+    index, step = _named("Pelican-Abbild im Quellcode prüfen")
+    assert _steps().index(checkout) < index
+    assert step["id"] == "pelican"
+    output = tmp_path / "output"
+    subprocess.run([bash, "-eo", "pipefail", "-c", step["run"]], cwd=tmp_path,
+                   env={**os.environ, "GITHUB_OUTPUT": output.as_posix()}, check=True)
+    assert output.read_text(encoding="utf-8") == f"enabled={str(has_dockerfile).lower()}\n"
+
+
+def test_pelican_tags_and_labels_use_the_release_version():
+    meta = _pelican_step("docker/metadata-action")["with"]
+    assert meta["images"] == "${{ env.IMAGE_NAME }}-pelican"
+    steps = _workflow()["jobs"]["pelican-image"]["steps"]
+    tag = steps[-1]
+    assert tag["name"] == "Versions-Tag setzen"
+    assert tag["if"] == "${{ contains(github.ref_name, '-') }}"
+    assert tag["env"] == {"IMAGE": "${{ env.IMAGE_NAME }}-pelican", "DIGEST": "${{ steps.build.outputs.digest }}"}
+    assert tag["run"] == 'docker buildx imagetools create --tag "$IMAGE:$VERSION" "$IMAGE@$DIGEST"'
+    assert set(meta["labels"].splitlines()) == {
+        "org.opencontainers.image.title=Nodvard Deck für Pelican",
+        "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}",
+        "org.opencontainers.image.licenses=PolyForm-Noncommercial-1.0.0",
+        "org.opencontainers.image.version=${{ env.VERSION }}",
+    }
+
+
+def test_pelican_build_never_sets_stable():
+    assert "stable" not in json.dumps(_workflow()["jobs"]["pelican-image"])
+
+
+def test_pelican_index_has_the_release_kinds_and_version():
+    jobs = _workflow()["jobs"]
+    build = next(step for step in jobs["pelican-image"]["steps"] if step.get("id") == "build")
+    assert jobs["image"]["outputs"]["kinds_annotation"] == "${{ steps.kinds.outputs.annotation }}"
+    assert build["with"]["annotations"].splitlines() == [
+        "${{ needs.image.outputs.kinds_annotation }}",
+        "index:org.opencontainers.image.version=${{ env.VERSION }}",
+    ]
 
 
 def test_helper_image_waits_for_the_dashboard_image():
@@ -491,6 +649,16 @@ def test_helper_prerelease_tag_moves_only_after_the_selftest():
     assert step["run"] == 'docker buildx imagetools create --tag "$IMAGE:$VERSION" "$IMAGE@$DIGEST"'
 
 
+def test_helper_tag_1_moves_only_after_the_selftest_and_only_for_the_newest_version():
+    assert "updater-image" in _registry_job()["needs"]
+    versions = _registry_named("Versions-Tags setzen")
+    latest = _registry_named("Latest und Helfer-Tag 1 setzen")
+    assert versions["env"]["UPDATER_DIGEST"] == latest["env"]["UPDATER_DIGEST"] == "${{ needs.updater-image.outputs.digest }}"
+    assert 'docker buildx imagetools create --tag "$IMAGE_NAME-updater:$VERSION" "$IMAGE_NAME-updater@$UPDATER_DIGEST"' in versions["run"].splitlines()
+    assert 'docker buildx imagetools create --tag "$IMAGE_NAME-updater:1" "$IMAGE_NAME-updater@$UPDATER_DIGEST"' in latest["run"].splitlines()
+    assert latest["if"] == "${{ steps.newest.outputs.newest == 'true' }}"
+
+
 # ---------------------------------------------------------------------------
 # Job `updater-image`: das Tag passt zur Version des Helfers
 # ---------------------------------------------------------------------------
@@ -586,6 +754,7 @@ def test_helper_version_is_the_dashboard_version():
 
 DIGEST = "sha256:" + "ab" * 32
 COMPOSE = "compose.standalone-mit-helfer.yml"
+INSTALLER = "install-proxmox-lxc.sh"
 DOCK_ASSET = "compose.nodvard-dock.yml"
 GH_STEP = "Entwurf anlegen oder Release ergänzen"
 
@@ -607,8 +776,13 @@ def test_helper_digest_is_an_output_of_the_helper_job():
 def test_release_follows_the_image_checks_only_for_final_versions_with_least_privilege():
     job = _release_job()
     assert set(job) == {"needs", "if", "runs-on", "concurrency", "permissions", "steps"}, sorted(job)
-    assert job["needs"] == ["image", "updater-image", "dock-image"]
-    assert job["if"] == "${{ !contains(github.ref_name, '-') }}"
+    assert job["needs"] == ["image", "pelican-image", "updater-image", "dock-image"]
+    assert job["if"] == (
+        "${{ !cancelled() && !contains(github.ref_name, '-') "
+        "&& needs.image.result == 'success' && needs.updater-image.result == 'success' && needs.dock-image.result == 'success' "
+        "&& (needs.pelican-image.result == 'success' || (needs.image.outputs.pelican == 'false' "
+        "&& needs.pelican-image.result == 'skipped')) }}"
+    )
     assert job["concurrency"] == {"group": "release-assets-${{ github.ref }}", "cancel-in-progress": False}
     assert job["permissions"] == {"contents": "write"}
     checkout = job["steps"][0]
@@ -628,6 +802,8 @@ def test_release_files_get_the_published_digest_only_through_the_environment():
         "IMAGE": "${{ env.IMAGE_NAME }}-updater", "DIGEST": "${{ needs.updater-image.outputs.digest }}",
         "DECK_IMAGE": "${{ env.IMAGE_NAME }}", "DECK_DIGEST": "${{ needs.image.outputs.digest }}",
         "DOCK_IMAGE": "${{ env.DOCK_IMAGE_NAME }}", "DOCK_DIGEST": "${{ needs.dock-image.outputs.digest }}",
+        "PELICAN_IMAGE": "${{ env.IMAGE_NAME }}-pelican", "PELICAN_DIGEST": "${{ needs.pelican-image.outputs.digest }}",
+        "PELICAN_RESULT": "${{ needs.pelican-image.result }}",
         "REPOSITORY": "${{ github.repository }}",
     }
     assert "${{" not in step["run"]
@@ -757,9 +933,10 @@ def _fake_gh(tmp_path: Path, release: dict | None, view_error: str | None, fail_
     return bin_dir, state
 
 
-def _sbom_assets() -> dict[str, str]:
+def _sbom_assets(*, pelican: bool = True) -> dict[str, str]:
+    images = ("deck", "dock", "updater", "pelican") if pelican else ("deck", "dock", "updater")
     return {f"{name}{suffix}": json.dumps({"image": name, "file": suffix})
-            for name in ("deck", "dock", "updater")
+            for name in images
             for suffix in ("-linux-amd64.spdx.json", "-linux-amd64.cdx.json", "-linux-arm64.spdx.json",
                            "-linux-arm64.cdx.json", ".sigstore.json")}
 
@@ -768,7 +945,7 @@ def _run_release(tmp_path: Path, release: dict | None = None, digest: str = DIGE
                  view_error: str | None = None, files_out: list | None = None, missing_asset: str | None = None,
                  fail_edit: bool = False, dock_digest: str = "sha256:" + "34" * 32,
                  deck_digest: str = "sha256:" + "12" * 32, remote_tags: tuple[str, ...] | None = None,
-                 publish_on_view: bool = False):
+                 publish_on_view: bool = False, pelican: bool = True, pelican_digest: str = "sha256:" + "ef" * 32):
     """Führt die Release-Schritte in Bash aus und gibt Aufrufe und Zustand zurück."""
     import os
     import shutil
@@ -785,13 +962,15 @@ def _run_release(tmp_path: Path, release: dict | None = None, digest: str = DIGE
     runner_temp.mkdir()
     sbom = runner_temp / "sbom"
     sbom.mkdir()
-    for name, content in _sbom_assets().items():
+    for name, content in _sbom_assets(pelican=pelican).items():
         if name != missing_asset:
             (sbom / name).write_text(content, encoding="utf-8")
     image = _workflow()["env"]["IMAGE_NAME"] + "-updater"
     env = {**os.environ, "VERSION": version, "IMAGE": image, "DIGEST": digest, "RUNNER_TEMP": runner_temp.as_posix(),
            "DECK_IMAGE": _workflow()["env"]["IMAGE_NAME"], "DECK_DIGEST": deck_digest,
            "DOCK_IMAGE": _workflow()["env"]["DOCK_IMAGE_NAME"], "DOCK_DIGEST": dock_digest,
+           "PELICAN_IMAGE": _workflow()["env"]["IMAGE_NAME"] + "-pelican", "PELICAN_DIGEST": pelican_digest if pelican else "",
+           "PELICAN_RESULT": "success" if pelican else "skipped",
            "REPOSITORY": "nodvard/deck", "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
     gh_env = {**env, "GH_TOKEN": "x", "GH_REPO": "nodvard/deck", "TAG": f"v{version}"}
 
@@ -838,6 +1017,12 @@ def _old_section() -> str:
     return "<!-- nodvard-helper-digest -->\n## Update-Helfer / Update helper\n\nsha256:" + "cd" * 32 + "\n<!-- /nodvard-helper-digest -->"
 
 
+def _assert_installer_digest(out: Path, release: dict) -> None:
+    digest = hashlib.sha256((out / INSTALLER).read_bytes()).hexdigest()
+    version = release["tag"].removeprefix("v")
+    assert f"SHA256 von `{INSTALLER}` für Version {version}:\n\n`{digest}`" in release["body"].replace("\r\n", "\n")
+
+
 def test_a_new_release_is_only_a_draft_with_the_text_the_pinned_file_and_the_digest(tmp_path):
     done, calls, release, runner_temp = _run_release(tmp_path, version="0.11.0")
     assert done.returncode == 0, done.stderr
@@ -855,8 +1040,11 @@ def test_a_new_release_is_only_a_draft_with_the_text_the_pinned_file_and_the_dig
         "tag": "v0.11.0", "draft": True, "latest": None, "prerelease": False,
         "title": (out / "release-title.txt").read_text(encoding="utf-8").strip(),
         "body": (out / "release-notes.md").read_bytes().decode("utf-8"),
-        "assets": {COMPOSE: pinned, DOCK_ASSET: (out / DOCK_ASSET).read_text(encoding="utf-8"), **_sbom_assets()},
+        "assets": {COMPOSE: pinned, INSTALLER: (out / INSTALLER).read_text(encoding="utf-8"),
+                   DOCK_ASSET: (out / DOCK_ASSET).read_text(encoding="utf-8"), **_sbom_assets()},
     }
+    _assert_installer_digest(out, release)
+    assert f"| pelican | `ghcr.io/nodvard/deck-pelican@sha256:{'ef' * 32}` |" in release["body"]
     assert release["title"].startswith("Nodvard Deck 0.11.0 – ")
     assert release["body"].splitlines()[0] == "*English version: [below](#english).*"
     assert f"`{image}@{DIGEST}`" in release["body"]
@@ -881,24 +1069,34 @@ def test_an_existing_draft_keeps_title_status_and_text_around_the_section(tmp_pa
     assert release == {
         **draft, "tag": "v0.11.0",
         "body": f"Von Hand geschrieben.\r\n\r\n{section}\r\n\r\nDarunter auch.\r\n",
-        "assets": {COMPOSE: (out / COMPOSE).read_text(encoding="utf-8"),
-                   DOCK_ASSET: (out / DOCK_ASSET).read_text(encoding="utf-8"), **_sbom_assets()},
+        "assets": {
+            COMPOSE: (out / COMPOSE).read_text(encoding="utf-8"),
+            INSTALLER: (out / INSTALLER).read_text(encoding="utf-8"),
+            DOCK_ASSET: (out / DOCK_ASSET).read_text(encoding="utf-8"),
+            **_sbom_assets(),
+        },
     }
+    _assert_installer_digest(out, release)
     assert "::notice::v0.11.0 ergänzt" in done.stdout
 
 
 def test_a_published_release_stays_published_and_gets_the_new_file(tmp_path):
     published = {"draft": False, "latest": True, "prerelease": False, "title": "Schon draußen", "body": "Von Hand.",
-                 "assets": {COMPOSE: "alt\n"}}
+                 "assets": {COMPOSE: "alt\n", INSTALLER: "alt\n"}}
     done, _, release, runner_temp = _run_release(tmp_path, published)
     assert done.returncode == 0, done.stderr
     out = runner_temp / "release"
     assert release == {
         **published, "tag": release["tag"],
         "body": "Von Hand.\n\n" + (out / "helper-digest.md").read_text(encoding="utf-8"),
-        "assets": {COMPOSE: (out / COMPOSE).read_text(encoding="utf-8"),
-                   DOCK_ASSET: (out / DOCK_ASSET).read_text(encoding="utf-8"), **_sbom_assets()},
+        "assets": {
+            COMPOSE: (out / COMPOSE).read_text(encoding="utf-8"),
+            INSTALLER: (out / INSTALLER).read_text(encoding="utf-8"),
+            DOCK_ASSET: (out / DOCK_ASSET).read_text(encoding="utf-8"),
+            **_sbom_assets(),
+        },
     }
+    _assert_installer_digest(out, release)
 
 
 @pytest.mark.parametrize("has_digest", [True, False], ids=["anderer-digest", "anhang-ohne-digest"])
@@ -928,6 +1126,7 @@ def test_a_rejected_rerun_does_not_move_any_image_tags(tmp_path, draft):
     assert done.returncode == 0, done.stderr
     assert _registry_calls(first_runner) == [
         ["--tag", "ghcr.io/nodvard/deck:0.12.2", "--tag", "ghcr.io/nodvard/deck:0.12", "ghcr.io/nodvard/deck@sha256:" + "12" * 32],
+        ["--tag", "ghcr.io/nodvard/deck-pelican:0.12.2", "--tag", "ghcr.io/nodvard/deck-pelican:0.12", "ghcr.io/nodvard/deck-pelican@sha256:" + "ef" * 32],
         ["--tag", "ghcr.io/nodvard/deck-updater:0.12.2", f"ghcr.io/nodvard/deck-updater@{DIGEST}"],
         ["--tag", "ghcr.io/nodvard/dock:0.12.2", "ghcr.io/nodvard/dock@sha256:" + "34" * 32],
         ["--tag", "ghcr.io/nodvard/deck:latest", "ghcr.io/nodvard/deck@sha256:" + "12" * 32],
@@ -937,12 +1136,27 @@ def test_a_rejected_rerun_does_not_move_any_image_tags(tmp_path, draft):
     previous["draft"] = draft
     done, calls, release, runner_temp = _run_release(
         rerun, previous, version=version, remote_tags=remote_tags, digest="sha256:" + "78" * 32,
-        dock_digest="sha256:" + "56" * 32, deck_digest="sha256:" + "90" * 32,
+        dock_digest="sha256:" + "56" * 32, deck_digest="sha256:" + "90" * 32, pelican_digest="sha256:" + "bc" * 32,
     )
     assert done.returncode == 1 and "Dock-Digest" in done.stderr
     assert not (runner_temp / "registry-tags").exists()
     assert [c[:2] for c in calls] == [["release", "view"]]
     assert release == previous
+
+
+def test_a_release_without_pelican_uses_only_the_other_images(tmp_path):
+    done, _, release, runner_temp = _run_release(tmp_path, pelican=False, version="0.11.0", remote_tags=("v0.11.0",))
+    assert done.returncode == 0, done.stderr
+    assert set(release["assets"]) == {COMPOSE, INSTALLER, DOCK_ASSET, *_sbom_assets(pelican=False)}
+    assert "pelican" not in release["body"]
+    assert len(_registry_calls(runner_temp)) == 6
+    assert all("pelican" not in arg for call in _registry_calls(runner_temp) for arg in call)
+
+
+def test_a_missing_pelican_digest_after_build_stops_the_release(tmp_path):
+    done, calls, release, _ = _run_release(tmp_path, pelican_digest="")
+    assert done.returncode == 1 and "Für pelican fehlen Image oder Digest" in done.stderr
+    assert calls == [] and release is None
 
 
 def _registry_calls(runner_temp):
@@ -960,7 +1174,8 @@ def test_an_older_run_finishing_late_only_sets_its_version_tags(tmp_path):
     done, _, _, older_runner = _run_release(older, version="0.12.2", remote_tags=remote_tags)
     assert done.returncode == 0, done.stderr
     assert {call[1] for call in _registry_calls(older_runner)} == {
-        "ghcr.io/nodvard/deck:0.12.2", "ghcr.io/nodvard/deck-updater:0.12.2", "ghcr.io/nodvard/dock:0.12.2",
+        "ghcr.io/nodvard/deck:0.12.2", "ghcr.io/nodvard/deck-pelican:0.12.2",
+        "ghcr.io/nodvard/deck-updater:0.12.2", "ghcr.io/nodvard/dock:0.12.2",
     }
 
 
@@ -1043,6 +1258,7 @@ def test_missing_sbom_or_attestation_stops_before_github(tmp_path, missing):
     ("image", "deck", "${{ env.IMAGE_NAME }}"),
     ("dock-image", "dock", "${{ env.DOCK_IMAGE_NAME }}"),
     ("updater-image", "updater", "${{ env.IMAGE_NAME }}-updater"),
+    ("pelican-image", "pelican", "${{ env.IMAGE_NAME }}-pelican"),
 ])
 def test_all_images_publish_sbom_and_signed_provenance(job_name, name, image):
     job = _workflow()["jobs"][job_name]
@@ -1112,7 +1328,9 @@ for i, arg in enumerate(args):
     return done, calls
 
 
-@pytest.mark.parametrize(("job_name", "name"), [("image", "deck"), ("dock-image", "dock"), ("updater-image", "updater")])
+@pytest.mark.parametrize(("job_name", "name"), [
+    ("image", "deck"), ("dock-image", "dock"), ("updater-image", "updater"), ("pelican-image", "pelican"),
+])
 def test_sboms_scan_the_published_digest_for_each_platform(tmp_path, job_name, name):
     done, calls = _run_sbom(tmp_path, job_name, False)
     assert done.returncode == 0, done.stderr
@@ -1126,7 +1344,7 @@ def test_sboms_scan_the_published_digest_for_each_platform(tmp_path, job_name, n
     assert (out / f"{name}.sigstore.json").read_text() == '{"signed":true}'
 
 
-@pytest.mark.parametrize("job_name", ["image", "dock-image", "updater-image"])
+@pytest.mark.parametrize("job_name", ["image", "dock-image", "updater-image", "pelican-image"])
 def test_a_failed_sbom_scan_stops_the_step(tmp_path, job_name):
     done, calls = _run_sbom(tmp_path, job_name, True)
     assert done.returncode == 2 and len(calls) == 1
@@ -1142,7 +1360,7 @@ def test_sbom_user_guides_are_linked_and_cover_formats_digests_and_provenance():
             assert command in text
         for value in ("SPDX", "CycloneDX", "packages", "components", "amd64", "arm64", ".SBOM", ".Provenance"):
             assert value in text
-        for image in ("deck", "dock", "deck-updater"):
+        for image in ("deck", "dock", "deck-updater", "deck-pelican"):
             assert f"ghcr.io/nodvard/{image}" in text
 
 
@@ -1153,6 +1371,37 @@ def test_publishing_guide_explains_the_optional_attestation_check():
     guide = path.read_text(encoding="utf-8")
     assert "## Bausteinliste und Herkunft prüfen" in guide
     assert "--verify-attestation" in guide and "](BAUSTEINLISTE.md)" in guide
+
+
+def test_debian_sources_are_archived_before_each_version_tag():
+    jobs = _workflow()["jobs"]
+    for name in ("image", "dock-image", "updater-image"):
+        steps = jobs[name]["steps"]
+        build = next(s for s in steps if s.get("id") == "build")
+        tag = next(s for s in steps if s.get("name") == "Versions-Tag setzen")
+        archive = [s for s in steps if "scripts/release_debian_sources.py" in s.get("run", "")]
+        assert len(archive) == 1, name
+        step = archive[0]
+        assert steps.index(build) < steps.index(step) < steps.index(tag)
+        assert "if" not in step and "continue-on-error" not in step
+        assert step["env"] == {"IMAGE": build["with"]["outputs"].split("name=")[1].split(",")[0],
+                               "DIGEST": "${{ steps.build.outputs.digest }}"}
+        assert 'python3 scripts/release_debian_sources.py "$IMAGE" "$DIGEST"' in step["run"]
+        assert step["run"].endswith(' "$RUNNER_TEMP/debian-sources.txt"')
+        proof = steps[steps.index(step) + 1]
+        assert proof.get("uses") == next(s["uses"] for s in steps if s.get("id") == "attest")
+        assert proof["with"] == {"subject-path": "${{ runner.temp }}/debian-sources.txt"}
+        assert "if" not in proof and "continue-on-error" not in proof
+        assert steps.index(proof) < steps.index(tag)
+
+
+def test_debian_sources_changelog_entry():
+    import tomllib
+
+    changelog = ROOT / "backend/src/nodvard_deck/changelog"
+    entries = [entry for folder in ("unreleased", "versions") for path in (changelog / folder).glob("*.toml")
+               for entry in tomllib.loads(path.read_text(encoding="utf-8"))["entries"]]
+    assert any(e["kind"] == "dokumentation" and "Debian" in e["text"] and "Quelltext" in e["text"] for e in entries)
 
 
 def test_sbom_changelog_entry_is_a_security_change():
@@ -1199,7 +1448,9 @@ def test_dock_image_name_sits_next_to_the_dashboard_name():
     _, meta = _dock_step("docker/metadata-action")
     assert meta["with"]["images"] == "${{ env.DOCK_IMAGE_NAME }}"
     compose = yaml.safe_load(DOCK_COMPOSE.read_text(encoding="utf-8"))
-    assert compose["services"]["nodvard-dock"]["image"] == f"{env['DOCK_IMAGE_NAME']}:{__version__}"
+    assert compose["services"]["nodvard-dock"]["image"] == (
+        f"{env['DOCK_IMAGE_NAME']}:${{NODVARD_DOCK_VERSION:-{__version__}}}"
+    )
 
 
 def test_dock_image_waits_for_the_dashboard_image():
@@ -1233,6 +1484,7 @@ def test_dock_image_is_the_dashboard_dockerfile_with_only_the_docker_module():
     assert args["file"] == "deploy/Dockerfile"
     assert args["context"] == "."
     assert args["platforms"] == "linux/amd64,linux/arm64"
+    assert args["outputs"] == "type=image,name=${{ env.DOCK_IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true"
     assert args["labels"] == "${{ steps.meta.outputs.labels }}"
     assert dict(line.split("=", 1) for line in args["build-args"].strip().splitlines()) == {
         "VERSION": "${{ env.VERSION }}",
@@ -1273,6 +1525,31 @@ def test_dock_version_login_and_actions_as_for_the_dashboard():
             assert step["uses"] == pinned[str(step["uses"]).split("@")[0]], step["uses"]
 
 
+def test_dock_version_tag_uses_the_checked_digest():
+    build_index, build = _dock_step("docker/build-push-action")
+    check_index, check = _dock_named("Prüfung am Digest (amd64 und arm64)")
+    tag_index, tag = _dock_named("Versions-Tag setzen")
+    assert build_index < check_index < tag_index
+    assert "tags" not in build["with"]
+    assert "push-by-digest=true" in build["with"]["outputs"]
+    assert tag["env"] == check["env"]
+    assert tag["run"] == 'docker buildx imagetools create --tag "$IMAGE:$VERSION" "$IMAGE@$DIGEST"'
+    stable_tag = _registry_named("Versions-Tags setzen")
+    assert stable_tag["env"]["DOCK_DIGEST"] == "${{ needs.dock-image.outputs.digest }}"
+    assert 'docker buildx imagetools create --tag "$DOCK_IMAGE_NAME:$VERSION" "$DOCK_IMAGE_NAME@$DOCK_DIGEST"' in stable_tag["run"].splitlines()
+
+
+def test_dock_latest_moves_only_after_the_check_and_only_for_the_newest_version():
+    tags_job = _registry_job()
+    assert "dock-image" in tags_job["needs"]
+    versions, newest, latest = tags_job["steps"][-3:]
+    assert versions == _registry_named("Versions-Tags setzen")
+    assert newest["id"] == "newest"
+    assert latest["if"] == "${{ steps.newest.outputs.newest == 'true' }}"
+    assert latest["env"]["DOCK_DIGEST"] == "${{ needs.dock-image.outputs.digest }}"
+    assert 'docker buildx imagetools create --tag "$DOCK_IMAGE_NAME:latest" "$DOCK_IMAGE_NAME@$DOCK_DIGEST"' in latest["run"].splitlines()
+
+
 def test_dock_check_precedes_any_tag_and_cannot_be_ignored():
     steps = _dock_job()["steps"]
     build_index, _ = _dock_step("docker/build-push-action")
@@ -1292,8 +1569,9 @@ def test_dock_check_precedes_any_tag_and_cannot_be_ignored():
 
 def test_final_tags_wait_for_the_release_and_use_checked_digests():
     job = _registry_job()
-    assert job["needs"] == ["image", "updater-image", "dock-image", "helper-release"]
-    assert not {"if", "continue-on-error"} & job.keys()
+    assert job["needs"] == ["image", "pelican-image", "updater-image", "dock-image", "helper-release"]
+    assert job["if"] == "${{ !cancelled() && needs.helper-release.result == 'success' }}"
+    assert "continue-on-error" not in job
     checkout, setup, login, version, versions, newest, latest = job["steps"]
     assert checkout["uses"] == _steps()[0]["uses"]
     assert setup == _dock_step("docker/setup-buildx-action")[1]
@@ -1302,11 +1580,12 @@ def test_final_tags_wait_for_the_release_and_use_checked_digests():
     assert newest["id"] == "newest" and "${{" not in newest["run"]
     assert all("continue-on-error" not in step for step in job["steps"])
     assert all("if" not in step for step in job["steps"][:-1])
-    assert versions["env"] == latest["env"] == {
+    assert latest["env"] == {
         "DECK_DIGEST": "${{ needs.image.outputs.digest }}",
         "UPDATER_DIGEST": "${{ needs.updater-image.outputs.digest }}",
         "DOCK_DIGEST": "${{ needs.dock-image.outputs.digest }}",
     }
+    assert versions["env"] == {**latest["env"], "PELICAN_DIGEST": "${{ needs.pelican-image.outputs.digest }}"}
 
 
 def test_dock_latest_rechecks_remote_tags_under_a_shared_lock():
@@ -1322,7 +1601,7 @@ def test_dock_latest_rechecks_remote_tags_under_a_shared_lock():
     assert latest["if"] == "${{ steps.newest.outputs.newest == 'true' }}"
 
 
-@pytest.mark.parametrize("name", ["image", "updater-image", "dock-image"])
+@pytest.mark.parametrize("name", ["image", "pelican-image", "updater-image", "dock-image"])
 def test_a_rejected_release_cannot_move_final_tags_from_a_build_job(name):
     job = _workflow()["jobs"][name]
     build = next(step["with"] for step in job["steps"] if step.get("id") == "build")

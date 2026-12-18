@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 
@@ -13,10 +14,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...core import vault
+from ...db.session import release_connection
 from ...ext.runtime import get_extension_runtime
 from ...models import Host, HostCredential, Secret, SecretUsage, User
 from ...services import audit as audit_service
+from ...services import extension_settings, extension_setup
 from ...services import extensions as extensions_service
+from ...services import pelican_updates
 from ..deps import SessionDep, SettingsDep, require_permission
 from ..models import RequestModel
 from ..responses import error_responses
@@ -51,6 +55,8 @@ class SecretOut(BaseModel):
     rotated_at: datetime | None
     last_used_at: datetime | None
     expires_at: datetime | None = None
+    target_extension_id: str | None = None
+    target: extension_setup.VaultSecretTarget | None = None
     used_by: list[SecretUsageOut] = []
     bound: list[SecretUsageOut] = []
     """Nur die festen Bindungen aus `used_by` (Besitzer-Modul, Server-Zugang, Zwei-Faktor). Solange hier etwas steht,
@@ -59,7 +65,9 @@ class SecretOut(BaseModel):
     @classmethod
     def from_model(
         cls, secret: Secret, used_by: list[SecretUsageOut] | None = None, bound: list[SecretUsageOut] | None = None,
-    ) -> "SecretOut":
+        *, vault_target: tuple[str, extension_setup.VaultSecretTarget | None] | None = None,
+    ) -> SecretOut:
+        target_extension_id, target = vault_target if vault_target is not None else (None, None)
         return cls(
             id=secret.id,
             label=secret.label,
@@ -72,6 +80,8 @@ class SecretOut(BaseModel):
             rotated_at=secret.rotated_at,
             last_used_at=secret.last_used_at,
             expires_at=secret.expires_at,
+            target_extension_id=target_extension_id,
+            target=target,
             used_by=used_by or [],
             bound=bound or [],
         )
@@ -103,6 +113,7 @@ class SecretConfirm(RequestModel):
 
 class SecretValueUpdate(SecretConfirm):
     value: str = Field(min_length=1)
+    target_revision: str | None = Field(default=None, min_length=64, max_length=64)
 
 
 class SecretPatch(SecretExpiry):
@@ -204,12 +215,35 @@ def _as_utc(value: datetime | None) -> datetime | None:
         ) from exc
 
 
+async def _vault_targets(
+    session: AsyncSession, labels: Iterable[str],
+) -> dict[str, tuple[str, extension_setup.VaultSecretTarget | None]]:
+    from .extension_settings import vault_target_candidate
+
+    values_by_extension = {}
+    targets = {}
+    for label in labels:
+        candidate = vault_target_candidate(label)
+        if candidate is None:
+            continue
+        ext_id, schema = candidate
+        if ext_id not in values_by_extension:
+            record = await extensions_service.get_record(session, ext_id)
+            values_by_extension[ext_id] = dict(record.settings or {}) if record else {}
+        values = values_by_extension[ext_id]
+        slot = extension_setup.secret_slot_for(schema, values, label)
+        if slot and slot.get("x-secret-vault-target-revision"):
+            targets[label] = ext_id, extension_setup.vault_secret_target(schema, values, slot)
+    return targets
+
+
 @router.get("", dependencies=[Depends(require_permission("secrets.read"))], responses=error_responses(401, 403, 507))
 async def list_secrets(session: SessionDep) -> list[SecretOut]:
     result = await session.execute(select(Secret).order_by(Secret.label))
     secrets = list(result.scalars().all())
     users = await _used_by(session, [s.id for s in secrets])
-    return [SecretOut.from_model(s, *users.get(s.id, ([], []))) for s in secrets]
+    targets = await _vault_targets(session, (s.label for s in secrets))
+    return [SecretOut.from_model(s, *users[s.id], vault_target=targets.get(s.label)) for s in secrets]
 
 
 @router.post("", status_code=status.HTTP_201_CREATED, responses=error_responses(401, 403, 409, 422, 507))
@@ -240,7 +274,8 @@ async def create_secret(
     )
     await _audit(session, request, user, "secret.created", secret, kind=secret.kind)
     await extensions_service.notify_secret_changed(session, [secret.label])
-    return SecretOut.from_model(secret)
+    targets = await _vault_targets(session, [secret.label])
+    return SecretOut.from_model(secret, vault_target=targets.get(secret.label))
 
 
 async def _audit(session: AsyncSession, request: Request, user: User, action: str, secret: Secret, **detail) -> None:
@@ -259,13 +294,18 @@ LOGIN_SECRET_MESSAGE = (
 )
 
 
-async def _refuse_login_secret(session: SessionDep, secret_id: str) -> None:
-    """Der Zwei-Faktor-Schlüssel eines Kontos ist hier tabu (409)."""
+async def _refuse_managed_secret(session: SessionDep, secret_id: str) -> None:
+    """Fest gebundene Systemzugänge können nur an ihrer Quelle geändert werden."""
     # Ersetzt hätte jeder mit `secrets.write` einen eigenen Authenticator für ein fremdes Konto; gelöscht käme der
     # Besitzer nicht mehr hinein.
     owner_of = await session.execute(select(User.id).where(User.totp_secret_id == secret_id).limit(1))
     if owner_of.first() is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=LOGIN_SECRET_MESSAGE)
+    if await pelican_updates.is_connection_secret(session, secret_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Der Inhaber verwaltet diesen Pelican-Schlüssel unter Einstellungen > System > Updates.",
+        )
 
 
 @router.put(
@@ -283,19 +323,57 @@ async def replace_secret_value(
     user: Annotated[User, Depends(require_permission("secrets.write"))],
 ) -> JSONResponse | None:
     """Ersetzt den Wert; verlangt das eigene Passwort und, wenn Zwei-Faktor an ist, den Code aus der App."""
-    await _refuse_login_secret(session, secret_id)
+    from .extension_settings import vault_target_candidate
+
     secret = await session.get(Secret, secret_id)
     if secret is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Diesen Eintrag gibt es nicht (mehr).")
-    refused = await confirm_stored_secret_change(
-        request, session, settings, user, payload.current_password, payload.totp_code, "tresor_ersetzen",
-        "Zum Ersetzen bitte das aktuelle Passwort eingeben.",
-    )
-    if refused is not None:
-        return refused
-    await vault.replace_secret_value(session, vault.load_keyring(settings), secret_id, payload.value)
-    await _audit(session, request, user, "secret.replaced", secret)
-    await extensions_service.notify_secret_changed(session, [secret.label])
+    label = secret.label
+    target_candidate = vault_target_candidate(label)
+    candidate = target_candidate or vault_target_candidate(label, require_revision=False)
+    lock = nullcontext()
+    if candidate is not None:
+        await release_connection(session)
+        lock = extension_settings.lock_for(get_extension_runtime().store_id(candidate[0]))
+    async with lock:
+        await _refuse_managed_secret(session, secret_id)
+        if candidate is not None:
+            ext_id, schema = candidate
+            secret = await session.get(Secret, secret_id, populate_existing=True)
+            if secret is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Diesen Eintrag gibt es nicht (mehr).")
+            record = await extensions_service.get_record(session, ext_id)
+            values = dict(record.settings or {}) if record else {}
+            slot = extension_setup.secret_slot_for(schema, values, label)
+            target_slot = slot if slot and slot.get("x-secret-vault-target-revision") else None
+            revision = extension_setup.secret_target_revision(schema, values, target_slot) if target_slot else None
+            if target_candidate is not None and payload.target_revision is not None and payload.target_revision != revision:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Das Ziel für diese Zugangsdaten wurde geändert. Bitte öffne das Formular erneut und prüfe das Ziel.",
+                )
+            invalid_target = target_slot is not None and (
+                extension_setup.secret_target_missing(schema, values, target_slot)
+                or extension_setup.secret_name_twice(values, target_slot)
+            )
+            if invalid_target:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Bitte öffne die Einstellungen der Erweiterung, prüfe das Ziel und ersetze dort die Zugangsdaten.",
+                )
+        refused = await confirm_stored_secret_change(
+            request, session, settings, user, payload.current_password, payload.totp_code, "tresor_ersetzen",
+            "Zum Ersetzen bitte das aktuelle Passwort eingeben.",
+        )
+        if refused is not None:
+            return refused
+        await vault.replace_secret_value(session, vault.load_keyring(settings), secret_id, payload.value)
+        await _audit(session, request, user, "secret.replaced", secret)
+        if candidate is not None:
+            if slot is not None:
+                await extension_setup.clear_last_test(session, ext_id)
+            await session.commit()
+    await extensions_service.notify_secret_changed(session, [label])
     return None
 
 
@@ -308,7 +386,7 @@ async def update_secret(
     user: Annotated[User, Depends(require_permission("secrets.write"))],
 ) -> SecretOut:
     """Beschreibung und Ablaufdatum ändern; der Wert bleibt (dafür `PUT /{secret_id}/value`)."""
-    await _refuse_login_secret(session, secret_id)
+    await _refuse_managed_secret(session, secret_id)
     secret = await session.get(Secret, secret_id)
     if secret is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Diesen Eintrag gibt es nicht (mehr).")
@@ -319,7 +397,8 @@ async def update_secret(
     await session.flush()
     await _audit(session, request, user, "secret.updated", secret, fields=sorted(payload.model_fields_set))
     users = await _used_by(session, [secret.id])
-    return SecretOut.from_model(secret, *users.get(secret.id, ([], [])))
+    targets = await _vault_targets(session, [secret.label])
+    return SecretOut.from_model(secret, *users[secret.id], vault_target=targets.get(secret.label))
 
 
 IN_USE_MESSAGE = (
@@ -346,7 +425,7 @@ async def delete_secret(
     Bindungen in `used_by`), mit Passwort und gegebenenfalls Code. Eine nur festgehaltene Nutzung sperrt nicht.
 
     Ein schon gelöschter oder unbekannter Eintrag ist kein Fehler."""
-    await _refuse_login_secret(session, secret_id)
+    await _refuse_managed_secret(session, secret_id)
     # Gesperrt nur durch feste Bindungen: Ein von Hand angelegter Eintrag, den ein Modul einmal gelesen hat, bliebe sonst
     # für immer liegen, denn die festgehaltene Nutzung verschwindet nie von selbst.
     _, used = (await _used_by(session, [secret_id], bound_only=True))[secret_id]

@@ -10,6 +10,8 @@ from alembic.config import Config
 
 from .config import get_settings, legacy_env_blocking, legacy_env_refusal
 
+RETIRED_PROXMOX_APPROVAL_REVISION = "8f1b3d5a7c92"
+
 
 class DuplicateRevisions(RuntimeError):
     """Dieselbe Revision liegt in zwei Erweiterungsordnern (meist blieb nach einer Umbenennung der alte liegen)."""
@@ -74,12 +76,13 @@ def alembic_config(database_url: str | None = None, repo_root: Path | None = Non
 
 
 def known_revisions(repo_root: Path | None = None) -> tuple[set[str], set[str]]:
-    """Alle Revisionen dieses Images und deren Köpfe, zum Prüfen einer fremden Datenbank auf bekannte Stände."""
+    """Akzeptierte Datenbankstände und die regulären Köpfe dieses Images."""
     from alembic.script import ScriptDirectory
 
     cfg, _ = alembic_config(repo_root=repo_root)
     script = ScriptDirectory.from_config(cfg)
     every = {rev.revision for rev in script.walk_revisions()}
+    every.add(RETIRED_PROXMOX_APPROVAL_REVISION)
     return every, set(script.get_heads())
 
 
@@ -91,6 +94,8 @@ def upgrade_heads() -> list[Path]:
     settings.ensure_data_dir()
 
     cfg, locations = alembic_config(settings.database_url)
+    # Ergänzt nur Metadaten, damit ältere Images denselben Datenbankstand lesen können.
+    cfg.attributes["backfill_proxmox_guest_approvals"] = True
     command.upgrade(cfg, "heads")
     return locations
 

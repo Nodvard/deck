@@ -36,7 +36,7 @@ CPU_SAMPLE_CMD = r"""read_cpu() (
 # Netzlaufwerke werden nicht abgefragt, sondern nur aus /proc/mounts aufgelistet. Keine Variable als Befehl (zsh).
 _DF_EXCLUDES = "-x tmpfs -x devtmpfs -x overlay -x squashfs -x efivarfs -x ramfs -x iso9660 -x udf -x nfs -x nfs4 -x cifs -x smb3 -x fuse.sshfs"
 DF_CMD = (
-    'dfs=unavailable; dff=$(mktemp 2>/dev/null)\n'
+    'dfs=unavailable; dfcomplete=no; dff=$(mktemp 2>/dev/null)\n'
     'if [ -n "$dff" ]; then\n'
     "  trap 'kill -9 $dfp 2>/dev/null; unlink \"$dff\" 2>/dev/null; exit 1' INT TERM HUP\n"
     f'  df -P -T {_DF_EXCLUDES} >"$dff" 2>/dev/null </dev/null &\n'
@@ -44,10 +44,12 @@ DF_CMD = (
     "  sleep 0.01 2>/dev/null || { dfstep=1; dfmax=5; }\n"
     '  while kill -0 $dfp 2>/dev/null && [ $dfi -lt $dfmax ]; do sleep $dfstep; dfi=$((dfi+1)); done\n'
     '  if kill -0 $dfp 2>/dev/null; then kill -9 $dfp 2>/dev/null; dfs=timeout\n'
-    '  elif wait $dfp || [ -n "$(tail -n +2 "$dff")" ]; then dfs=ok; else dfs=failed; fi\n'
+    '  elif wait $dfp; then dfs=ok; dfcomplete=yes\n'
+    '  elif [ -n "$(tail -n +2 "$dff")" ]; then dfs=ok; else dfs=failed; fi\n'
     '  dfp=; tail -n +2 "$dff"; unlink "$dff" 2>/dev/null; trap - INT TERM HUP\n'
     'fi\n'
     'echo @@dfstatus; echo $dfs\n'
+    'if [ "$dfcomplete" = yes ]; then echo @@dfcomplete; fi\n'
     "echo @@netmounts; awk '$3==\"nfs\"||$3==\"nfs4\"||$3==\"cifs\"||$3==\"smb3\"||$3==\"fuse.sshfs\" {print $3, $2, $1}' /proc/mounts 2>/dev/null"
 )
 
@@ -208,6 +210,18 @@ def cpu_deltas(before: list[int], after: list[int]) -> list[int]:
 
 def is_pve_config_fs(fstype: str, mount: str) -> bool:
     return mount == "/etc/pve" and fstype in {"fuse", "fuse.pmxcfs", "pmxcfs"}
+
+
+def important_disks(disks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    best: dict[str, dict[str, Any]] = {}
+    for disk in disks:
+        mount = disk["mount"]
+        if mount == "/boot/efi" or mount.startswith("/boot/efi/"):
+            continue
+        known = best.get(disk["device"])
+        if known is None or len(mount) < len(known["mount"]):
+            best[disk["device"]] = disk
+    return sorted(best.values(), key=lambda disk: disk["mount"])
 
 
 def parse_disks(lines: list[str]) -> list[dict[str, Any]]:

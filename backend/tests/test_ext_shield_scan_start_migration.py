@@ -13,6 +13,25 @@ MIGRATION = (
 )
 
 
+def test_watch_progress_migration_keeps_legacy_rows():
+    migration = run_path(str(MIGRATION.with_name("35c82f7d1a64_shield_watch_progress.py")))
+    engine = create_engine("sqlite://")
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("CREATE TABLE ext_nexus_soc_scans (id TEXT PRIMARY KEY, error TEXT)"))
+            conn.execute(text("INSERT INTO ext_nexus_soc_scans VALUES ('old', 'Lesefehler')"))
+            with Operations.context(MigrationContext.configure(conn)):
+                migration["upgrade"]()
+                assert conn.execute(text("SELECT error, watch_complete, watch_batch FROM ext_nexus_soc_scans")).one() == (
+                    "Lesefehler", None, None,
+                )
+                migration["downgrade"]()
+            assert {column["name"] for column in inspect(conn).get_columns("ext_nexus_soc_scans")} == {"id", "error"}
+            assert conn.scalar(text("SELECT error FROM ext_nexus_soc_scans WHERE id = 'old'")) == "Lesefehler"
+    finally:
+        engine.dispose()
+
+
 def test_scan_start_migration_keeps_existing_errors():
     migration = run_path(str(MIGRATION))
     engine = create_engine("sqlite://")

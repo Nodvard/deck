@@ -6,7 +6,7 @@ import { productText } from "./product";
  */
 import { useEffect, useState } from "react";
 
-import { settleAction } from "../../../_shared/frontend/src/actions";
+import { describeActionOutcome, runAction, settleAction, waitForAction, type OutcomeTone } from "../../../_shared/frontend/src/actions";
 import { authedFetch, errorFromBody, errorText } from "../../../_shared/frontend/src/api";
 import { useUnmountSignal } from "../../../_shared/frontend/src/lifecycle";
 import { deck } from "../../../_shared/frontend/src/deck";
@@ -62,6 +62,8 @@ export const PHASE_TEXT: Record<ApplyPhase, string> = {
   rollback: "neue Version startet nicht – zurück zur alten …",
 };
 const DOWNTIME_TEXT = "Der Container wird neu erstellt und ist dabei kurz nicht erreichbar (meist unter einer Minute; das Herunterladen vorher kann dauern).";
+const COMPOSE_STATUS_TIMEOUT_MS = 60_000;
+const COMPOSE_STATUS_HINT = "Die Installation ist noch nicht abgeschlossen. Den aktuellen Stand findest du unter „Aktionen“. Lade die Übersicht danach neu, statt erneut zu installieren.";
 
 function timeOf(iso: string): string {
   const d = new Date(iso);
@@ -115,8 +117,15 @@ type Run =
   | { state: "idle" }
   | { state: "posting" }
   | { state: "proposed" }
-  | { state: "done"; ok: boolean; text: string; output: string | null }
+  | { state: "done"; tone: OutcomeTone; text: string; output: string | null }
   | { state: "error"; message: string; conflict: boolean };
+
+const OUTCOME_CLASS: Record<OutcomeTone, string> = {
+  success: "text-emerald-300",
+  error: "text-red-300",
+  pending: "text-amber-300",
+  neutral: "opacity-70",
+};
 
 /** Die Übersicht vor dem Einspielen und, nach dem Klick, der Verlauf bis zum Ergebnis. */
 export function UpdatePanel({
@@ -137,6 +146,10 @@ export function UpdatePanel({
   const [error, setError] = useState<string | null>(null);
   const [run, setRun] = useState<Run>({ state: "idle" });
   const [reload, setReload] = useState(0);
+  const [installing, setInstalling] = useState(false);
+  // Die Abfrage endete vor dem Ergebnis: bis die Übersicht neu geladen ist, kein zweiter Vorschlag.
+  const [installOpen, setInstallOpen] = useState(false);
+  const [installResult, setInstallResult] = useState<{ text: string; ok: boolean } | null>(null);
   // Solange die Freigabe/der Start noch wartet (bis zu 20 s), weiter nachfragen.
   useEffect(() => {
     if (run.state !== "posting") return;
@@ -150,6 +163,8 @@ export function UpdatePanel({
     setPlan(null);
     setError(null);
     setRun({ state: "idle" });
+    setInstallResult(null);
+    setInstallOpen(false);
     authedFetch(`${base}/plan`)
       .then(async (res) => {
         if (!res.ok) throw new Error(await errorText(res));
@@ -159,6 +174,59 @@ export function UpdatePanel({
       .catch((err: unknown) => { if (!cancelled) setError(err instanceof Error ? err.message : String(err)); });
     return () => { cancelled = true; };
   }, [base, reload]);
+
+  async function installCompose() {
+    const signal = unmountSignal();
+    const polling = new AbortController();
+    const abortPolling = () => polling.abort();
+    const stillOpen = () => {
+      setInstallOpen(true);
+      setInstallResult({ ok: false, text: COMPOSE_STATUS_HINT });
+    };
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    setInstalling(true);
+    try {
+      const confirmed = await deck().confirmDialog(
+        "Compose v2 über den Paketmanager aus den Paketquellen deines Servers installieren?",
+        { title: "Compose installieren", confirmLabel: "Installieren", danger: true },
+      );
+      if (!confirmed || signal.aborted) return;
+      setInstallResult(null);
+      const result = await runAction(`/ext/docker/hosts/${hostId}/compose-install`,
+        { method: "POST", signal }, { risk: "high", signal, poll: false });
+      if (signal.aborted) return;
+      signal.addEventListener("abort", abortPolling, { once: true });
+      timeout = setTimeout(abortPolling, COMPOSE_STATUS_TIMEOUT_MS);
+      let action = result.action;
+      let outcome = describeActionOutcome(action);
+      const id = action.id ?? action.action_id;
+      while (id && outcome.tone === "pending" && !polling.signal.aborted) {
+        setInstallResult({ ok: false, text: outcome.text });
+        // Ein Poll pro Runde, damit auch der Wechsel von vorgeschlagen zu laufend sichtbar wird.
+        action = await waitForAction(id, action, { signal: polling.signal, maxMs: 0 });
+        outcome = describeActionOutcome(action);
+      }
+      if (signal.aborted) return;
+      if (outcome.tone === "pending") {
+        stillOpen();
+        return;
+      }
+      const ok = action.status === "succeeded";
+      setInstallResult({ ok, text: ok ? "Compose ist installiert. Du kannst das Update erneut starten." : outcome.text });
+      if (ok) onFinished();
+    } catch (err) {
+      if (signal.aborted) return;
+      if (err instanceof DOMException && err.name === "AbortError") {
+        if (polling.signal.aborted) stillOpen();
+        return;
+      }
+      setInstallResult({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      clearTimeout(timeout);
+      signal.removeEventListener("abort", abortPolling);
+      if (!signal.aborted) setInstalling(false);
+    }
+  }
 
   async function start(p: UpdatePlan) {
     setRun({ state: "posting" });
@@ -170,32 +238,19 @@ export function UpdatePanel({
         return;
       }
       onStarted();
-      // Selbst freigeben, wenn erlaubt (die Übersicht war die Bestätigung), hier statt in `settleAction`, damit der Stand
-      // gleich danach neu geladen werden kann.
-      let action = body as { id?: string; action_id?: string; status?: string; risk?: string };
-      let approvedHere = false;
-      const id = action.id ?? action.action_id;
-      if (action.status === "proposed" && id && deck().hasPermission(`actions.approve:${action.risk ?? p.risk}`)) {
-        const approveRes = await authedFetch(`/actions/${id}/approve`, { method: "POST", signal: unmountSignal() });
-        const approveBody = await approveRes.json().catch(() => ({}));
-        if (!approveRes.ok) throw new Error(errorFromBody(approveBody, approveRes.status));
-        action = { ...action, ...(approveBody as object) };
-        approvedHere = true;
-        onStarted();
-      }
-      const outcome = await settleAction(action, { risk: p.risk, approve: false, signal: unmountSignal() });
+      const outcome = await settleAction(body, { risk: p.risk, signal: unmountSignal(), onApproved: onStarted });
       const status = outcome.action.status;
-      if (!approvedHere && status === "proposed") {
+      if (!outcome.approved && status === "proposed") {
         setRun({ state: "proposed" });
         return;
       }
       if (status === "succeeded") {
         const output = outcome.action.result?.output ?? null;
-        setRun({ state: "done", ok: true, text: `Fertig: ${(output ?? "").split("\n")[0] || "eingespielt"}`, output });
+        setRun({ state: "done", tone: "success", text: `Fertig: ${(output ?? "").split("\n")[0] || "eingespielt"}`, output });
       } else if (status === "failed") {
-        setRun({ state: "done", ok: false, text: `Fehlgeschlagen: ${outcome.action.result?.error ?? "unbekannter Fehler"}`, output: outcome.action.result?.output ?? null });
+        setRun({ state: "done", tone: "error", text: `Fehlgeschlagen: ${outcome.action.result?.error ?? "unbekannter Fehler"}`, output: outcome.action.result?.output ?? null });
       } else {
-        setRun({ state: "done", ok: outcome.tone !== "error", text: outcome.text, output: null });
+        setRun({ state: "done", tone: outcome.tone, text: outcome.text, output: null });
       }
       onFinished();
     } catch (err) {
@@ -212,6 +267,18 @@ export function UpdatePanel({
         <div>
           <p className="opacity-90">{plan.reason}</p>
           <button type="button" onClick={onClose} className={`mt-2 ${BUTTON}`}>Schließen</button>
+          {plan.kind === "compose_missing" && deck().hasPermission("hosts.execute") && !installResult?.ok && (
+            <button type="button" disabled={installing || installOpen} onClick={() => void installCompose()} className={`ml-2 mt-2 ${BUTTON}`}>
+              {installOpen ? "Bereits vorgeschlagen" : installing ? "Installiert …" : "Compose installieren"}
+            </button>
+          )}
+          {installOpen && (
+            <button type="button" onClick={() => setReload((n) => n + 1)} className={`ml-2 mt-2 ${BUTTON}`}>Neu laden</button>
+          )}
+          {installResult && <p role="status" className="mt-2">{installResult.text}</p>}
+          {installResult?.ok && (
+            <button type="button" onClick={() => setReload((n) => n + 1)} className={`ml-2 mt-2 ${BUTTON}`}>Update erneut starten</button>
+          )}
         </div>
       )}
       {plan?.ok && (
@@ -276,9 +343,9 @@ export function UpdatePanel({
           )}
           {run.state === "done" && (
             <div role="status">
-              <p className={run.ok ? "text-emerald-300" : "text-red-300"}>{run.text}</p>
+              <p className={OUTCOME_CLASS[run.tone]}>{run.text}</p>
               {run.output && (
-                run.ok ? (
+                run.tone === "success" ? (
                   <details className="mt-1">
                     <summary className="cursor-pointer opacity-70">Protokoll und Rückweg</summary>
                     <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded bg-black/60 p-2 font-mono text-[11px]">{run.output}</pre>

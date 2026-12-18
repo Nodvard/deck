@@ -9,7 +9,7 @@ import { authedFetch, errorFromBody } from "../../../_shared/frontend/src/api";
 import { useUnmountSignal } from "../../../_shared/frontend/src/lifecycle";
 import { Badge, Button, Card, Notice, Page, SearchInput, Stat, buttonClass, type Tone } from "../../../_shared/frontend/src/ui";
 import { deck } from "../../../_shared/frontend/src/deck";
-import { safeHref } from "../../../_shared/frontend/src/links";
+import { safeHref } from "../../../_shared/frontend/src/safeHref";
 
 const API = "/ext/npm";
 const SETTINGS_PATH = "/settings/extensions/npm";
@@ -41,13 +41,17 @@ export interface ProxyHost {
   nginx_error: string | null;
 }
 
+type ProxySummary = { hosts: number; hosts_enabled: number };
+
 export interface NpmStatus {
   state: ServiceState;
   message: string | null;
   url: string | null;
   hosts: ProxyHost[];
   certificates: Certificate[];
-  summary: { hosts: number; hosts_enabled: number; certificates: number; certificates_warn: number; certificates_expired: number } | null;
+  certificate_error?: string;
+  proxy_summary?: ProxySummary;
+  summary: (ProxySummary & { certificates: number; certificates_warn: number; certificates_expired: number }) | null;
 }
 
 export interface AddressCheck {
@@ -223,10 +227,11 @@ function NpmSection({ data, canAct, busy, onToggle, onRetry, checks, checking, o
   }, [data.hosts, search, byProxy]);
 
   if (data.state === "not_configured") return <NotSetUp title="Nginx Proxy Manager" message={data.message} testId="npm-not-configured" />;
-  if (data.state !== "ok" || !data.summary) {
+  const s = data.state === "ok" ? data.summary : null;
+  const proxies = s ?? data.proxy_summary;
+  if (!proxies) {
     return <Problem title="Nginx Proxy Manager" state={data.state} message={data.message} onRetry={onRetry} testId="npm-problem" />;
   }
-  const s = data.summary;
   const urgent = data.certificates.filter((c) => c.status === "warn" || c.status === "expired");
   const summary = addressSummary(checks, checking);
   const adminHref = safeHref(data.url);
@@ -238,14 +243,20 @@ function NpmSection({ data, canAct, busy, onToggle, onRetry, checks, checking, o
         description={adminHref ? <a href={adminHref} target="_blank" rel="noreferrer" className="hover:text-white hover:underline">Verwaltung öffnen</a> : undefined}
       >
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          <Stat label="Proxy-Hosts" value={`${s.hosts_enabled} / ${s.hosts}`} hint="eingeschaltet / gesamt" />
-          <Stat label="Zertifikate" value={s.certificates} />
-          <Stat label="Laufen bald ab" value={s.certificates_warn} hint="in den nächsten 14 Tagen" tone={s.certificates_warn > 0 ? "warn" : undefined} />
-          <Stat label="Abgelaufen" value={s.certificates_expired} tone={s.certificates_expired > 0 ? "bad" : undefined} />
+          <Stat label="Proxy-Hosts" value={`${proxies.hosts_enabled} / ${proxies.hosts}`} hint="eingeschaltet / gesamt" />
+          {s && !data.certificate_error && (
+            <>
+              <Stat label="Zertifikate" value={s.certificates} />
+              <Stat label="Laufen bald ab" value={s.certificates_warn} hint="abhängig von der Laufzeit" tone={s.certificates_warn > 0 ? "warn" : undefined} />
+              <Stat label="Abgelaufen" value={s.certificates_expired} tone={s.certificates_expired > 0 ? "bad" : undefined} />
+            </>
+          )}
         </div>
       </Card>
 
-      {urgent.length > 0 ? (
+      {data.certificate_error ? (
+        <Notice text={data.certificate_error} />
+      ) : urgent.length > 0 ? (
         <Card title="Zertifikate, die Aufmerksamkeit brauchen" description="Nginx Proxy Manager erneuert Let's-Encrypt-Zertifikate normalerweise selbst. Steht eins hier, klemmt meist die Erneuerung.">
           <ul data-testid="urgent-certificates" className="divide-y divide-white/[0.06]">
             {urgent.map((c) => (
@@ -260,7 +271,7 @@ function NpmSection({ data, canAct, busy, onToggle, onRetry, checks, checking, o
           </ul>
         </Card>
       ) : (
-        data.certificates.length > 0 && <p className="text-sm text-emerald-300">Alle Zertifikate sind noch mindestens 14 Tage gültig.</p>
+        data.certificates.length > 0 && <p className="text-sm text-emerald-300">Aktuell gibt es keine Ablaufwarnungen.</p>
       )}
 
       <Card
@@ -294,7 +305,9 @@ function NpmSection({ data, canAct, busy, onToggle, onRetry, checks, checking, o
                     {canAct && check?.can_start && check.docker_host_id && (
                       <Button small variant="primary" disabled={busy !== null} onClick={() => onStart(h, check)}>Container starten</Button>
                     )}
-                    <CertBadge cert={h.certificate} />
+                    {data.certificate_error && h.certificate_id
+                      ? <Badge tone="neutral">Zertifikat nicht geprüft</Badge>
+                      : <CertBadge cert={h.certificate} />}
                     {h.enabled ? <Badge tone="good">an</Badge> : <Badge tone="neutral">aus</Badge>}
                     {canAct && (
                       <Button small variant={h.enabled ? "danger" : "secondary"} disabled={busy !== null} onClick={() => onToggle(h)}>
@@ -339,7 +352,7 @@ export function NpmPage(): JSX.Element {
     call<NpmStatus>(`${API}/summary`)
       .then((status) => {
         setNpm(status);
-        if (status.state === "ok") loadChecks();
+        if (status.state === "ok" || status.proxy_summary) loadChecks();
       })
       .catch((err: unknown) => setLoadError(err instanceof Error ? err.message : String(err)));
   }, [loadChecks]);

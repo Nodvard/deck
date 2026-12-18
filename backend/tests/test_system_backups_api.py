@@ -143,6 +143,89 @@ async def test_missing_password_is_403_and_wrong_password_is_throttled(client, e
     assert (await _overview(client, owner))["key"] is None
 
 
+@pytest.mark.asyncio
+async def test_backup_key_requires_two_factor_code(client, env, monkeypatch):
+    import time
+
+    import pyotp
+    from cryptography.fernet import Fernet
+    from totp_helpers import setup_confirm_code
+
+    from nodvard_deck.services import auth as auth_service
+
+    now = time.time()
+    monkeypatch.setattr(auth_service, "_totp_now", lambda: now)
+    env["settings"].master_key_path.write_bytes(Fernet.generate_key())
+    owner = await _owner(client)
+    before = await _set_key(client, owner)
+    setup = await client.post("/api/v1/me/totp/setup", json={"current_password": OWNER_PW}, headers=owner)
+    assert setup.status_code == 200, setup.text
+    secret = setup.json()["secret"]
+    enabled = await client.post(
+        "/api/v1/me/totp/confirm", json={"code": setup_confirm_code(secret, now)}, headers=owner,
+    )
+    assert enabled.status_code == 200, enabled.text
+    body = {"current_password": OWNER_PW, "password": BACKUP_PW + "-neu"}
+    missing = await client.put("/api/v1/system/backups/key", json=body, headers=owner)
+    assert missing.status_code == 403 and missing.json()["code"] == "totp_missing", missing.text
+    assert (await _overview(client, owner))["key"]["key_id"] == before["key_id"]
+    wrong = await client.put("/api/v1/system/backups/key", json={**body, "totp_code": "falsch"}, headers=owner)
+    assert wrong.status_code == 400, wrong.text
+    assert (await _overview(client, owner))["key"]["key_id"] == before["key_id"]
+    body["totp_code"] = pyotp.TOTP(secret).at(now)
+    short = await client.put("/api/v1/system/backups/key", json={**body, "password": "zu-kurz"}, headers=owner)
+    assert short.status_code == 422, short.text
+    assert (await _overview(client, owner))["key"]["key_id"] == before["key_id"]
+    ok = await client.put("/api/v1/system/backups/key", json=body, headers=owner)
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["key_id"] != before["key_id"]
+    again = await client.put("/api/v1/system/backups/key", json=body, headers=owner)
+    assert again.status_code == 400 and again.json()["code"] == "totp_used", again.text
+
+
+@pytest.mark.asyncio
+async def test_key_write_rechecks_two_factor_after_key_derivation(client, env, monkeypatch):
+    import asyncio
+    from threading import Event
+
+    from cryptography.fernet import Fernet
+    from nodvard_deck.db import utcnow
+    from nodvard_deck.models import User
+    from sqlalchemy import select
+
+    env["settings"].master_key_path.write_bytes(Fernet.generate_key())
+    owner = await _owner(client)
+    setup = await client.post("/api/v1/me/totp/setup", json={"current_password": OWNER_PW}, headers=owner)
+    assert setup.status_code == 200
+    derive = crypto.derive_key
+    loop = asyncio.get_running_loop()
+    deriving = asyncio.Event()
+    resume = Event()
+
+    def derive_with_pause(password):
+        loop.call_soon_threadsafe(deriving.set)
+        assert resume.wait(10)
+        return derive(password)
+
+    monkeypatch.setattr(crypto, "derive_key", derive_with_pause)
+    async with asyncio.TaskGroup() as tasks:
+        request = tasks.create_task(client.put(
+            "/api/v1/system/backups/key", json={"current_password": OWNER_PW, "password": BACKUP_PW}, headers=owner,
+        ))
+        try:
+            await asyncio.wait_for(deriving.wait(), timeout=5)
+            async with env["sessionmaker"]() as session:
+                user = (await session.execute(select(User).where(User.is_owner.is_(True)))).scalar_one()
+                user.totp_confirmed_at = utcnow()
+                await session.commit()
+        finally:
+            resume.set()
+
+    assert request.result().status_code == 409
+    async with env["sessionmaker"]() as session:
+        assert await backups_service.load_key(session) is None
+
+
 # ---------------------------------------------------------------------------
 # Schluessel und Einstellungen
 # ---------------------------------------------------------------------------
@@ -352,6 +435,38 @@ async def test_admin_cannot_pause_or_delete_the_backup_job_via_jobs_api(client, 
 # ---------------------------------------------------------------------------
 # Laeufe, Liste, Pruefen, Rotation, Loeschen
 # ---------------------------------------------------------------------------
+
+
+async def test_run_now_audits_the_owner_before_the_backup_starts(client, env, monkeypatch):
+    from nodvard_deck.models import AuditEntry, JobRun, User
+    from sqlalchemy import select
+
+    owner = await _owner(client)
+    await _set_key(client, owner)
+    async with env["sessionmaker"]() as session:
+        owner_id = (await session.scalars(select(User.id).where(User.username == "owner1"))).one()
+    observed = []
+
+    async def fail_at_start(*, trigger, user_id, lock_token):
+        async with env["sessionmaker"]() as session:
+            targets = await session.scalars(select(AuditEntry.target_id).where(AuditEntry.action == "job.run.started"))
+            observed.extend((target, trigger, user_id) for target in targets)
+        raise backups_service.BackupError("Sicherung im Test abgebrochen.")
+
+    monkeypatch.setattr(backups_service, "run_backup", fail_at_start)
+    await _run(client, owner)
+    response = await client.get("/api/v1/audit", headers=owner, params={"action": "job.run.started"})
+    assert response.status_code == 200, response.text
+    [start] = response.json()
+    assert (start["actor_type"], start["actor_id"], start["target_type"], start["outcome"]) == (
+        "user", owner_id, "job_run", "success",
+    )
+    assert observed == [(start["target_id"], "manual", owner_id)]
+    async with env["sessionmaker"]() as session:
+        run = await session.get(JobRun, start["target_id"])
+    assert (run.trigger, run.status) == ("manual", "failed")
+    assert run.actor == {"type": "user", "id": owner_id, "label": "owner1"}
+    assert start["detail"] == {"job_id": run.job_id, "ext_id": None}
 
 
 @pytest.mark.asyncio

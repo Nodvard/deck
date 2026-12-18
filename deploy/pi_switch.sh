@@ -402,22 +402,23 @@ cmd_bootstrap() {
 # eine Zeile
 #   Erweiterungen geladen: <Speicher-Kennungen, sortiert, durch Komma getrennt>      oder      ... (keine)
 # ins Protokoll (backend/src/nodvard_deck/services/extensions.py, `_announce_loaded`; ein Test hält den Text
-# gleich), die letzte sagt, was gerade läuft. scripts/deploy_pi.sh vergleicht die Zeile des alten mit der des neuen Containers: Eine Erweiterung,
-# die vorher geladen war und nachher fehlt, gilt als Fehler -- auch wenn nichts sonst meldet, dass sie nicht
-# läuft (z. B. die Zeile der Erweiterung bleibt "eingeschaltet", der Dienst findet sie aber nicht mehr).
+# gleich). Für den Vergleich mit dem alten Container zählt die letzte Zeile. Sie kann auch die Speicher-Kennungen
+# von Modulen mit offenen Berechtigungen und von beim Start als entfallen erkannten Modulen enthalten.
 LOADED_MARKER='Erweiterungen geladen: '
+PENDING_MARKER=' | Berechtigungen offen: '
 
 # Liest ein Protokoll von stdin, nimmt die LETZTE Zeile mit dem Text (ein Neustart oder ein Ein-/Ausschalten schreibt
 # eine neue) und gibt aus:
 #   none            keine solche Zeile
 #   invalid         die Zeile ist nicht lesbar (keine gültige Liste hinter dem Text)
 #   list=<a,b,c>    die Kennungen; `list=` ohne etwas dahinter: es war keine Erweiterung geladen ("(keine)")
+# Mit --with-pending kann " pending=<a,b,c>" folgen, mit removed zusätzlich "|removed=<a,b,c>".
 # Vor der Zeile darf alles stehen (Zeitstempel, Ebene, Farbcodes). Dahinter muss genau die Liste folgen: Kennungen
 # (a-z, 0-9, Bindestrich; Anfang a-z), durch Kommas getrennt, danach Ende der Zeile, Leerraum oder ein Anführungs-/
 # Klammerzeichen (falls einmal als JSON geschrieben). Alles andere ist `invalid`, nie eine verkürzte Liste. Nichts davon
 # wird je als Befehl oder Muster ausgewertet, es wird nur verglichen.
 loaded_from_log() {
-  local LC_ALL=C line rest esc re_none re_list
+  local LC_ALL=C line rest esc re_none re_list re_pending re_removed ids pending="" prefix answer
   line="$(grep -a -F -- "$LOADED_MARKER" | tail -n 1)" || true
   if [ -z "$line" ]; then say none; return 0; fi
   esc="$(printf '\033')"
@@ -425,28 +426,48 @@ loaded_from_log() {
   rest="${line##*"$LOADED_MARKER"}"
   re_none='^\(keine\)([]}"[:space:]]|$)'
   re_list='^([a-z][a-z0-9-]*(,[a-z][a-z0-9-]*)*)([]}"[:space:]]|$)'
-  if [[ "$rest" =~ $re_none ]]; then
-    say "list="
+  re_pending='^(\(keine\)|[a-z][a-z0-9-]*(,[a-z][a-z0-9-]*)*) \| Berechtigungen offen: ([a-z][a-z0-9-]*(,[a-z][a-z0-9-]*)*)([]}"[:space:]]|$)'
+  if [[ "$rest" == *"$PENDING_MARKER"* ]]; then
+    if [[ ! "$rest" =~ $re_pending ]]; then say invalid; return 0; fi
+    ids="${BASH_REMATCH[1]}"
+    pending="${BASH_REMATCH[3]}"
+    if [ "$ids" = "(keine)" ]; then ids=""; fi
+  elif [[ "$rest" =~ $re_none ]]; then
+    ids=""
   elif [[ "$rest" =~ $re_list ]]; then
-    say "list=${BASH_REMATCH[1]}"
+    ids="${BASH_REMATCH[1]}"
   else
     say invalid
+    return 0
   fi
+  prefix="${BASH_REMATCH[0]}"
+  rest="${rest#"$prefix"}"
+  answer="list=$ids"
+  if [ "${1:-}" = "--with-pending" ]; then
+    [ -z "$pending" ] || answer+=" pending=$pending"
+    shift
+  fi
+  re_removed='^\(entfallen=([a-z][a-z0-9-]*(,[a-z][a-z0-9-]*)*)\)([]}"[:space:]]|$)'
+  if [ "${1:-}" = removed ] && [[ "$prefix" == *' ' && "$rest" =~ $re_removed ]]; then
+    answer+="|removed=${BASH_REMATCH[1]}"
+  fi
+  say "$answer"
 }
 
-# `loaded [sekunden]`: Antwort für das gerade laufende Dashboard, ohne etwas zu verändern. Läuft keins, oder steht
-# noch keine Zeile im Protokoll, wird bis zu `sekunden` gewartet (Standard 0 = ein Versuch; die Zeile steht vor dem
-# ersten Health-Ok im Protokoll, das Warten fängt nur die Verzögerung des Docker-Protokolls ab), danach `none`. Das
+# `loaded [sekunden] [--with-pending] [removed]`: Antwort für das laufende Dashboard.
+# Läuft keins oder steht noch keine Zeile im Protokoll, wird bis zu `sekunden` gewartet (Standard 0 = ein Versuch;
+# die Zeile steht vor dem ersten Health-Ok im Protokoll, das Warten fängt nur die Verzögerung des Docker-Protokolls ab),
+# danach `none`. Das
 # ganze Protokoll wird gelesen (Docker begrenzt es auf 3 x 10 MB): Der Start liegt oft weit zurück, und jede Anfrage
 # steht auch darin.
 cmd_loaded() {
   need_docker
   local secs="${1:-0}" answer deadline
-  case "$secs" in ''|*[!0-9]*) echo "Nutzung: $0 loaded [sekunden]" >&2; exit 2 ;; esac
+  case "$secs" in ''|*[!0-9]*) echo "Nutzung: $0 loaded [sekunden] [--with-pending] [removed]" >&2; exit 2 ;; esac
   if ! container_running "$CONTAINER"; then say none; return 0; fi
   deadline=$((SECONDS + secs))
   while :; do
-    answer="$(docker logs "$CONTAINER" 2>&1 | loaded_from_log || true)"
+    answer="$(docker logs "$CONTAINER" 2>&1 | loaded_from_log "${@:2}" || true)"
     [ "$answer" = none ] || break
     [ "$SECONDS" -lt "$deadline" ] || break
     container_running "$CONTAINER" || break

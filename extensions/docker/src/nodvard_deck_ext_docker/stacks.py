@@ -3,7 +3,7 @@ etwas ändern würde, weil die Prüfsumme eines Dienstes in der Datei nicht mehr
 
 from __future__ import annotations
 
-from http import HTTPStatus
+import asyncio
 import contextlib
 import hashlib
 import json
@@ -11,8 +11,9 @@ import re
 import secrets
 import shlex
 import stat as statmod
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, replace
+from http import HTTPStatus
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, status
@@ -50,7 +51,11 @@ LIST_FORMAT = (
 """Eine JSON-Zeile je Container; Pfade und Namen dürfen so jedes Zeichen enthalten, ohne die Felder zu verschieben."""
 HASH_RE = re.compile(r"^[0-9a-f]{64}\Z")
 MAX_STACKS = 60
-"""So viele Stacks prüft ein Abruf je Server auf Änderungen; die übrigen heißen „nicht geprüft“."""
+"""Stacks je Prüfblock."""
+MAX_HASH_SCRIPT_BYTES = 120 * 1024
+"""Das Skript ist ein einzelnes Argument für sh -c. Linux erlaubt bei 4-KiB-Seiten knapp 128 KiB."""
+MAX_SERVICES = 200 * 5
+"""200 Dienste in großen Stacks, mit fünffacher Reserve."""
 MAX_FILE_BYTES = 256 * 1024
 FILE_SUFFIXES = (".yml", ".yaml")
 """Nur Compose-Dateien werden gezeigt: Die Pfade stammen aus Labels, die jeder mit Zugriff auf Docker setzen kann."""
@@ -67,6 +72,12 @@ _WARNING_RE = re.compile(r"^\s*(?:WARN\b|time=\S+ level=(?:warning|info|debug)\b
 
 class StackProblem(Exception):
     """Der Server ließ sich nicht lesen; der Text ist für Menschen."""
+
+
+def check_service_count(services: list[str]) -> list[str]:
+    if len(services) > MAX_SERVICES:
+        raise ValueError(f"Zu viele Dienste: Grenze {MAX_SERVICES}, erreicht {len(services)}.")
+    return services
 
 
 @dataclass
@@ -123,20 +134,34 @@ def compose_argv(stack: Stack, *args: str, stdin_index: int | None = None) -> li
     return with_saved_env(argv + list(args), stack.env_names)
 
 
+def _hash_script(stack: Stack, marker: str) -> str:
+    cd = f"cd -- {shlex.quote(stack.working_dir)}"
+    return "\n".join(
+        f"printf '%s\\n' {shlex.quote(f'#{marker} {kind} {stack.project}')}; "
+        f"({cd} && {shlex.join(compose_argv(stack, *args))}) 2>&1; printf '#{marker} rc %s\\n' \"$?\""
+        for kind, args in (("hashes", ("--profile", "*", "config", "--hash", "*")), ("services", ("config", "--services")))
+    )
+
+
 def cmd_hashes(stacks: list[Stack], marker: str) -> str:
-    """Ein Aufruf je Server, je Stack im eigenen Ordner wie beim Start (`${PWD}` in der Datei): die Prüfsummen aller
-    Dienste, auch derer mit Profil, und die Dienste, die ohne Profil starten; `marker` macht die Trennzeilen unfälschbar."""
+    """Prüfsummen aller Dienste und die Dienste ohne Profil, je Stack im eigenen Ordner wie beim Start."""
     if not re.fullmatch(r"[0-9a-f]{8,32}", marker):
         raise ValueError(f"Ungültige Trennmarke: {marker!r}")
-    parts = []
+    return shlex.join(["sh", "-c", "\n".join(_hash_script(stack, marker) for stack in stacks)])
+
+
+def _hash_batches(stacks: list[Stack], marker: str) -> Iterator[list[Stack]]:
+    batch: list[Stack] = []
+    size = 0
     for stack in stacks:
-        cd = f"cd -- {shlex.quote(stack.working_dir)}"
-        for kind, args in (("hashes", ("--profile", "*", "config", "--hash", "*")), ("services", ("config", "--services"))):
-            parts.append(
-                f"printf '%s\\n' {shlex.quote(f'#{marker} {kind} {stack.project}')}; "
-                f"({cd} && {shlex.join(compose_argv(stack, *args))}) 2>&1; printf '#{marker} rc %s\\n' \"$?\""
-            )
-    return shlex.join(["sh", "-c", "\n".join(parts)])
+        script_bytes = len(_hash_script(stack, marker).encode()) + 1
+        if batch and (len(batch) == MAX_STACKS or size + script_bytes > MAX_HASH_SCRIPT_BYTES):
+            yield batch
+            batch, size = [], 0
+        batch.append(stack)
+        size += script_bytes
+    if batch:
+        yield batch
 
 
 def parse_members(text: str, *, targets: dict[str, Stack] | None = None) -> list[Stack]:
@@ -271,20 +296,24 @@ def has_problem(member: Member, *, stack_running: bool = False) -> bool:
     return stack_running and member.state == "exited" and failed is not None and failed.group(1) != "0"
 
 
-def stack_out(
-    stack: Stack, check: Check | None, *, unchecked: str | None = None, adopted: bool = False, adoption_note: str | None = None,
-) -> dict[str, Any]:
-    """`unchecked`: warum ein Stack mit lesbarer Datei nicht geprüft wurde; `adoption_note`: warum eine Übernahme nicht mehr passt."""
+def _check_out(stack: Stack, check: Check | None, *, unchecked: str | None = None, checking: bool = False) -> dict[str, Any]:
     # Ohne Container gibt es nichts zu vergleichen; „neu in der Datei“ wäre dann jeder Dienst.
     changes = pending_changes(stack, check) if check is not None and stack.members else None
     if not stack.members:
         check_error = None
     elif check is not None and check.error:
         check_error = f"Die Datei ließ sich nicht prüfen: {check.error}"
-    elif stack.source == "compose" and changes is None:
+    elif stack.source == "compose" and changes is None and not checking:
         check_error = unchecked or "Nicht geprüft: Die Prüfung lieferte für diesen Stack keine Antwort."
     else:
         check_error = None
+    return {"changes": changes, "changed": None if changes is None else any(changes.values()), "check_error": check_error}
+
+
+def stack_out(
+    stack: Stack, check: Check | None, *, unchecked: str | None = None, adopted: bool = False, adoption_note: str | None = None,
+    checking: bool = False,
+) -> dict[str, Any]:
     return {
         "project": stack.project,
         "state": stack_state(stack.members),
@@ -296,9 +325,7 @@ def stack_out(
         "working_dir": stack.working_dir or None,
         "config_files": list(stack.files or ()),
         "is_self": any(is_own_container(m.id) for m in stack.members),
-        "changes": changes,
-        "changed": None if changes is None else any(changes.values()),
-        "check_error": check_error,
+        **_check_out(stack, check, unchecked=unchecked, checking=checking),
         "adopted": adopted,
         "adoption_note": adoption_note,
     }
@@ -353,39 +380,63 @@ class DockerStacks:
                 stack.env_names = entry.env_names
         return stacks
 
-    async def overview(self, host: Any) -> dict[str, Any]:
+    async def _check_batch(self, host: Any, batch: list[Stack], marker: str) -> tuple[dict[str, Check], str | None]:
+        try:
+            result = await self._exec(host, cmd_hashes(batch, marker), HASH_TIMEOUT_S)
+        except StackProblem as exc:
+            return {}, f"Die Prüfung auf Änderungen ist abgebrochen. {exc}"
+        parsed = parse_hashes(result.stdout, marker)
+        if not parsed and result.exit_code != 0:
+            return parsed, f"Die Prüfung auf Änderungen ist gescheitert: {_first_line(result.stderr) or result.exit_code}"
+        return parsed, None
+
+    async def check_page(self, host: Any, after: str | None) -> dict[str, Any]:
+        from .demo import is_demo_host
+
+        stacks = [] if is_demo_host(host) else await self.stacks(host)
+        readable = sorted((s for s in stacks if s.source == "compose" and s.members and (after is None or s.project > after)),
+                          key=lambda s: s.project)
+        marker = secrets.token_hex(8)
+        batch = next(_hash_batches(readable, marker), None)
+        if batch is None:
+            return {"checks": {}, "check_error": None, "next_after": None}
+        checks, problem = await self._check_batch(host, batch, marker)
+        return {
+            "checks": {s.project: _check_out(s, checks.get(s.project), unchecked="Nicht geprüft." if problem else None) for s in batch},
+            "check_error": problem,
+            "next_after": batch[-1].project if len(batch) < len(readable) else None,
+        }
+
+    async def overview(self, host: Any, *, check: bool = True) -> dict[str, Any]:
         from .demo import is_demo_host, stack_overview
 
         if is_demo_host(host):
-            return stack_overview()
+            return stack_overview(host)
         stacks = await self.stacks(host)
         adopted = self._adopted.for_host(host.id) if self._adopted is not None else {}
         running = {s.project for s in stacks}
         # Ein übernommener Stack ohne Container (nach `docker compose down`) bleibt mit seiner Datei in der Liste.
         stacks = sorted(stacks + [entry.stack(p) for p, entry in adopted.items() if p not in running], key=lambda s: s.project)
-        readable = [s for s in stacks if s.source == "compose" and s.members]
+        readable = [s for s in stacks if check and s.source == "compose" and s.members]
         checks: dict[str, Check] = {}
         check_error = None
-        if readable:
-            marker = secrets.token_hex(8)
-            try:
-                result = await self._exec(host, cmd_hashes(readable[:MAX_STACKS], marker), HASH_TIMEOUT_S)
-            except StackProblem as exc:
-                check_error = f"Die Prüfung auf Änderungen ist abgebrochen. {exc}"
-            else:
-                checks = parse_hashes(result.stdout, marker)
-                if not checks and result.exit_code != 0:
-                    check_error = f"Die Prüfung auf Änderungen ist gescheitert: {_first_line(result.stderr) or result.exit_code}"
-        reasons = {s.project: f"Nicht geprüft: Je Server werden höchstens {MAX_STACKS} Stacks geprüft." for s in readable[MAX_STACKS:]}
-        if check_error:
-            reasons.update({s.project: "Nicht geprüft." for s in readable[:MAX_STACKS]})
+        marker = secrets.token_hex(8)
+        try:
+            async with asyncio.timeout(HASH_TIMEOUT_S):
+                for batch in _hash_batches(readable, marker):
+                    parsed, check_error = await self._check_batch(host, batch, marker)
+                    checks.update(parsed)
+                    if check_error:
+                        break
+        except TimeoutError:
+            check_error = f"Die Prüfung auf Änderungen wurde nach insgesamt {HASH_TIMEOUT_S} Sekunden abgebrochen."
         out = []
         for stack in stacks:
             entry = adopted.get(stack.project)
             note = entry.note(stack) if entry is not None else None
             out.append(stack_out(
-                stack, checks.get(stack.project), unchecked=reasons.get(stack.project),
-                adopted=entry is not None and note is None, adoption_note=note,
+                stack, checks.get(stack.project), unchecked="Nicht geprüft." if check_error else None,
+                adopted=entry is not None and note is None, adoption_note=note, checking=not check,
             ))
         return {"stacks": out, "check_error": check_error}
 
@@ -407,7 +458,7 @@ class DockerStacks:
         from .demo import is_demo_host, stack_usage
 
         if is_demo_host(host):
-            return stack_usage()
+            return stack_usage(host)
         stacks = await self.stacks(host)
         result = await self._exec(host, commands.stats(), STATS_TIMEOUT_S)
         if result.exit_code != 0:
@@ -632,11 +683,20 @@ def stack_routes(stacks: DockerStacks, docker_host: Callable[[str], Awaitable[An
     @router.get(
         "/hosts/{host_id}/stacks",
         responses={code: {"description": HTTPStatus(code).phrase, "content": {"application/json": {}}}
-                   for code in (502,)},
+                   for code in (404, 409, 502)},
     )
-    async def list_stacks(host_id: str) -> dict:
+    async def list_stacks(host_id: str, check: bool = True) -> dict:
         """Alle Compose-Projekte des Servers mit Zustand und dem Hinweis, ob die Datei seit dem letzten Anwenden geändert wurde."""
-        return {"host_id": host_id, **await _guarded(host_id, stacks.overview)}
+        return {"host_id": host_id, **await _guarded(host_id, lambda host: stacks.overview(host, check=check))}
+
+    @router.get(
+        "/hosts/{host_id}/stacks/checks",
+        responses={code: {"description": HTTPStatus(code).phrase, "content": {"application/json": {}}}
+                   for code in (404, 409, 502)},
+    )
+    async def stack_checks(host_id: str, after: str | None = None) -> dict:
+        """Liefert den nächsten Prüfblock nach dem genannten Stack."""
+        return await _guarded(host_id, lambda host: stacks.check_page(host, after))
 
     @router.get(
         "/hosts/{host_id}/stacks/usage",

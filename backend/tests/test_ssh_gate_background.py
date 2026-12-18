@@ -121,7 +121,7 @@ async def test_manual_shield_check_finishes_in_background(shield_api, db_session
     else:
         settings = await extension._ctx.settings.get()
         fake_probe[guard_as_root(settings.get("guard_watch_files") or ix.DEFAULT_WATCH_FILES)] = (
-            0, "@@auth\n@@fail2ban\nactive\n@@ports\n@@files\n@@end\n", "",
+            0, "@@uid\n0\n@@auth\n@@fail2ban\nactive\n@@ports\n@@files\n@@end\n", "",
         )
     headers = await _login(shield_api.client, db_session, "manager", permissions=("soc.manage",))
     response = await shield_api.client.post(

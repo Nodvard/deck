@@ -41,10 +41,32 @@ class AuthFailed(JellyfinError):
     state = "auth_failed"
 
 
+class Forbidden(AuthFailed):
+    """Der Schlüssel hat für diese Abfrage keine Berechtigung (HTTP 403)."""
+
+
+class ResponseTooLarge(JellyfinError):
+    """Die einzelne Antwort überschreitet ihr Größenlimit."""
+
+
 @dataclass(frozen=True)
 class Reply:
     status_code: int
     body: bytes
+
+
+@dataclass
+class ResponseBudget:
+    remaining: int
+
+    def consume(self, size: int) -> None:
+        if self.remaining == 0 or size > self.remaining:
+            self.remaining = 0
+            raise JellyfinError(
+                "Deck hat den Abruf gestoppt, weil Jellyfin insgesamt zu viele Daten geschickt hat. "
+                "Bereits gelesene Titel bleiben sichtbar. Die vollständige Liste findest du in Jellyfin."
+            )
+        self.remaining -= size
 
 
 def _short(text: str, limit: int = 160) -> str:
@@ -166,10 +188,13 @@ class _TooLarge(Exception):
     pass
 
 
-async def _read_limited(response: Any, limit: int) -> bytes:
+async def _read_limited(response: httpx.Response, limit: int, budget: ResponseBudget | None) -> bytes:
     chunks: list[bytes] = []
     total = 0
-    async for chunk in response.aiter_bytes():
+    stream = response.aiter_bytes() if response.is_stream_consumed else response.aiter_raw()
+    async for chunk in stream:
+        if budget is not None:
+            budget.consume(len(chunk))
         total += len(chunk)
         if total > limit:
             raise _TooLarge
@@ -188,22 +213,37 @@ async def get(
     timeout_s: float = DEFAULT_TIMEOUT_S,
     total_timeout_s: float = TOTAL_TIMEOUT_S,
     max_bytes: int = MAX_SMALL_BYTES,
+    budget: ResponseBudget | None = None,
 ) -> Reply:
     """GET ohne Weiterleitung (3xx ist ein Fehler); mit `pin` gilt nur dieses Zertifikat, und es wirft nur `JellyfinError`."""
     # Nur über `ctx.http` (Zielprüfung), nie ein eigener httpx-Client; Weiterleitungen folgt es nicht.
     tls: dict[str, Any] = {"pinned_sha256": pin} if pin else {"insecure_tls": insecure_tls}
+    request_headers = httpx.Headers(headers)
+    request_headers["Accept-Encoding"] = "identity"
     problem: JellyfinError
+    if budget is not None:
+        budget.consume(0)
     try:
         async with asyncio.timeout(total_timeout_s):
-            async with http.stream("GET", url, timeout=timeout_s, headers=headers or {}, **tls) as response:
+            async with http.stream("GET", url, timeout=timeout_s, headers=request_headers, **tls) as response:
                 status = response.status_code
                 if 300 <= status < 400:
                     problem = JellyfinError(redirect_text(service, status))
+                elif status in (401, 403, 404):
+                    return Reply(status, b"")
+                elif response.headers.get("Content-Encoding", "").strip().lower() not in ("", "identity"):
+                    if status != 200:
+                        return Reply(status, b"")
+                    problem = JellyfinError(
+                        f"{service} schickt die Antwort in einem Format, das Deck nicht lesen kann. "
+                        "Prüfe, ob ein Proxy vor Jellyfin die Antworten komprimiert, und schalte das dort bei Bedarf aus."
+                    )
                 else:
-                    return Reply(status, await _read_limited(response, max_bytes))
+                    return Reply(status, await _read_limited(response, max_bytes, budget))
     except _TooLarge:
-        problem = JellyfinError(
-            f"{service} schickt eine ungewöhnlich große Antwort (mehr als {max_bytes // _MIB} MB). "
+        limit = f"{max_bytes // _MIB} MB" if max_bytes >= _MIB else f"{max_bytes // 1024} KB"
+        problem = ResponseTooLarge(
+            f"{service} schickt eine ungewöhnlich große Antwort (mehr als {limit}). "
             "Sie wird nicht gelesen. Prüfe, ob die Adresse wirklich zu Jellyfin führt."
         )
     except (NodvardError, httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:

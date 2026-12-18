@@ -7,16 +7,29 @@ import asyncio
 import json
 import logging
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
 import pytest
 from nodvard_deck.core import vault
+from nodvard_deck.core.cron import cron_trigger
 from nodvard_deck.ext.runtime import get_extension_runtime
-from nodvard_deck.models import Action, AuditEntry, ExtensionRecord, Secret
+from nodvard_deck.models import (
+    Action,
+    AuditEntry,
+    ExtensionRecord,
+    Notification,
+    NotificationDelivery,
+    Secret,
+)
 from nodvard_deck.services import extensions as extensions_service
+from nodvard_deck.services import jobs as jobs_service
+from nodvard_deck.services import notifications as notifications_service
+from nodvard_sdk.capabilities import NotificationChannel
 from sqlalchemy import select
+
+from extension_test_support import enable_module
 
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 NPM_URL = "http://npm.test:81"
@@ -44,7 +57,8 @@ def _expiry(days: float) -> str:
 class FakeServers:
     """Nginx Proxy Manager im Kleinen."""
 
-    def __init__(self) -> None:
+    def __init__(self, host: str = "npm.test") -> None:
+        self.host = host
         self.requests: list[httpx.Request] = []
         self.down: set[str] = set()
         self.npm_tokens: set[str] = set()
@@ -67,7 +81,7 @@ class FakeServers:
         self.requests.append(request)
         if request.url.host in self.down:
             raise httpx.ConnectError("[Errno 111] Connection refused")
-        if request.url.host == "npm.test":
+        if request.url.host == self.host:
             return self._npm(request)
         return httpx.Response(404)
 
@@ -108,7 +122,7 @@ async def _enable(client, db_session, test_settings) -> tuple[dict, FakeServers]
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     headers = await _login(client)
-    enabled = await client.post("/api/v1/extensions/npm/enable", headers=headers)
+    enabled = await enable_module(client, "/api/v1/extensions/npm/enable", headers=headers)
     assert enabled.status_code == 200, enabled.text
 
     fake = FakeServers()
@@ -603,6 +617,64 @@ async def _cert_notifications(db_session) -> list[tuple[str, str]]:
 
 
 @pytest.mark.asyncio
+async def test_short_lived_certificate_stays_quiet_until_renewal_is_due(client, db_session, test_settings):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    start = now - timedelta(days=1)
+    end = start + timedelta(days=6)
+    cert = {
+        "id": 11, "provider": "letsencrypt", "nice_name": "cloud.home.example",
+        "domain_names": ["cloud.home.example"], "expires_on": end.isoformat(),
+        "meta": {"letsencrypt_certificate": {"dates": {"from": start.timestamp(), "to": end.timestamp()}}},
+    }
+    fake.certs = [cert]
+    loaded = get_extension_runtime().loaded["npm"]
+    certwatch = sys.modules["nodvard_deck_ext_npm.certwatch"]
+
+    summary = (await client.get("/api/v1/ext/npm/summary", headers=headers)).json()
+    assert summary["summary"]["certificates_warn"] == 0
+    assert next(h for h in summary["hosts"] if h["id"] == 1)["certificate"]["status"] == "ok"
+    rows = (await client.get("/api/v1/ext/npm/widgets/certificates", headers=headers)).json()["data"]
+    assert rows[0]["title"] == "Alle Zertifikate gültig" and rows[0]["tone"] == "good"
+    assert (await certwatch.run_cert_watch(loaded.ctx, loaded.instance._service, now=now))["notified"] == 0
+    assert await _cert_notifications(db_session) == []
+
+    due = end - timedelta(days=1)
+    assert (await certwatch.run_cert_watch(loaded.ctx, loaded.instance._service, now=due))["notified"] == 1
+    assert await _cert_notifications(db_session) == [("warning", "Zertifikat läuft bald ab: cloud.home.example")]
+    assert (await certwatch.run_cert_watch(loaded.ctx, loaded.instance._service, now=due))["notified"] == 0
+    assert (await certwatch.run_cert_watch(loaded.ctx, loaded.instance._service, now=end))["notified"] == 1
+    assert ("critical", "Zertifikat abgelaufen: cloud.home.example") in await _cert_notifications(db_session)
+
+    cert["expires_on"] = (end + timedelta(days=6)).isoformat()
+    cert["meta"]["letsencrypt_certificate"]["dates"] = {"from": end.timestamp(), "to": (end + timedelta(days=6)).timestamp()}
+    assert (await certwatch.run_cert_watch(loaded.ctx, loaded.instance._service, now=end))["notified"] == 0
+
+
+@pytest.mark.asyncio
+async def test_scheduled_watch_warns_before_a_two_day_certificate_expires(client, db_session, test_settings):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers)
+    end = datetime(2026, 12, 12, 3, tzinfo=UTC)
+    start = end - timedelta(days=2)
+    fake.certs = [{
+        "id": 11, "provider": "letsencrypt", "domain_names": ["cloud.home.example"], "expires_on": end.isoformat(),
+        "meta": {"letsencrypt_certificate": {"dates": {"from": start.timestamp(), "to": end.timestamp()}}},
+    }]
+    loaded = get_extension_runtime().loaded["npm"]
+    certwatch = sys.modules["nodvard_deck_ext_npm.certwatch"]
+    trigger = cron_trigger(certwatch.CertWatchJob.schedule, timezone=UTC)
+    first = trigger.get_next_fire_time(None, end - timedelta(hours=16))
+    assert first is not None and first < end
+    assert (await certwatch.run_cert_watch(loaded.ctx, loaded.instance._service, now=first))["notified"] == 1
+    next_run = trigger.get_next_fire_time(first, first + timedelta(seconds=1))
+    assert next_run.date() == first.date()
+    assert (await certwatch.run_cert_watch(loaded.ctx, loaded.instance._service, now=next_run))["notified"] == 0
+    assert [severity for severity, _ in await _cert_notifications(db_session)] == ["warning"]
+
+
+@pytest.mark.asyncio
 async def test_cert_watch_notifies_once_per_certificate_and_day(client, db_session, test_settings):
     headers, _fake = await _enable(client, db_session, test_settings)
     await _configure(client, headers)
@@ -627,6 +699,385 @@ async def test_cert_watch_notifies_once_per_certificate_and_day(client, db_sessi
     )
     assert saved.status_code == 200
     assert (await certwatch.run_cert_watch(loaded.ctx, loaded.instance._service, now=tomorrow + timedelta(days=1)))["notified"] == 0
+
+
+async def test_cert_watch_limits_certificate_count(client, db_session, test_settings):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers)
+    sample = fake.certs[0]
+    fake.certs = [dict(sample, id=index) for index in range(1, 1001)]
+
+    handler = get_extension_runtime().scheduler.get("npm", "cert-watch")
+    assert await handler() == {"checked": 1000, "notified": 0}
+
+
+async def test_cert_watch_reports_certificate_limit_in_run_log(client, db_session, test_settings):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers)
+    fake.certs = [dict(fake.certs[0], id=index) for index in range(1, 1002)]
+
+    ctx = get_extension_runtime().loaded["npm"].ctx
+    run = await jobs_service.get_run(db_session, await ctx.scheduler.trigger("cert-watch"))
+
+    message = "Nginx Proxy Manager hat mehr als 1000 Zertifikate geliefert."
+    assert (run.status, run.error) == ("failed", message)
+    assert message in Path(run.output_ref).read_text(encoding="utf-8")
+    assert await _cert_notifications(db_session) == []
+
+
+async def test_npm_keeps_proxy_hosts_when_certificate_limit_is_exceeded(client, db_session, test_settings):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers)
+    fake.certs = [dict(fake.certs[-1], id=index) for index in range(1, 1002)]
+
+    response = await client.get("/api/v1/ext/npm/summary", headers=headers)
+    assert response.status_code == 200
+    status = response.json()
+    message = "Nginx Proxy Manager hat mehr als 1000 Zertifikate geliefert."
+    assert (status["state"], status["message"]) == ("ok", None)
+    assert status["summary"] == {
+        "hosts": 3, "hosts_enabled": 2, "certificates": 0, "certificates_warn": 0, "certificates_expired": 0,
+    }
+    assert {host["id"] for host in status["hosts"]} == {1, 2, 3}
+    assert status["proxy_summary"] == {"hosts": 3, "hosts_enabled": 2}
+    assert status["certificates"] == []
+    assert status["certificate_error"] == message
+    alias = await client.get("/api/v1/ext/network/npm", headers=headers)
+    assert alias.status_code == 200 and alias.json() == status
+    widget = await client.get("/api/v1/ext/npm/widgets/certificates", headers=headers)
+    assert widget.json()["data"][0]["title"] == "Zertifikate konnten nicht geprüft werden"
+    assert widget.json()["data"][0]["subtitle"] == message
+
+
+async def test_npm_connection_test_shows_certificate_limit(client, db_session, test_settings):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers)
+    fake.certs = [dict(fake.certs[-1], id=index) for index in range(1, 1002)]
+
+    response = await client.post("/api/v1/extensions/npm/test", headers=headers)
+    assert response.status_code == 200
+    result = response.json()
+    assert result["ok"] is True
+    assert result["details"] == [{
+        "name": "Nginx Proxy Manager",
+        "ok": True,
+        "message": "Nginx Proxy Manager hat mehr als 1000 Zertifikate geliefert.",
+    }]
+
+
+async def test_cert_watch_uses_no_marker_file_for_new_warnings(client, db_session, test_settings):
+    headers, _ = await _enable(client, db_session, test_settings)
+    await _configure(client, headers)
+    runtime = get_extension_runtime()
+    path = Path(str(runtime.loaded["npm"].ctx.data_dir)) / "cert-notified.json"
+
+    assert (await runtime.scheduler.get("npm", "cert-watch")())["notified"] == 2
+    assert not path.exists()
+    assert len(await _cert_notifications(db_session)) == 2
+
+
+@pytest.mark.parametrize("delete_history", [False, True])
+@pytest.mark.parametrize("switch_instance", [False, True], ids=["same-instance", "new-instance"])
+@pytest.mark.parametrize("proxy_hosts_down", [False, True])
+async def test_cert_watch_restarts_after_cancellation_during_delivery(
+    client, db_session, test_settings, delete_history, switch_instance, proxy_hosts_down,
+):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers)
+    if proxy_hosts_down:
+        npm_handler = fake._npm
+
+        def npm(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/nginx/proxy-hosts":
+                return httpx.Response(503)
+            return npm_handler(request)
+
+        fake._npm = npm
+    runtime = get_extension_runtime()
+    loaded = runtime.loaded["npm"]
+    certwatch = sys.modules["nodvard_deck_ext_npm.certwatch"]
+    service_class = type(loaded.instance._service)
+    now = datetime.now(UTC)
+    sending = asyncio.Event()
+    interrupted = False
+    deliveries = []
+
+    class Channel:
+        def __init__(self, channel_id):
+            self.channel_id = channel_id
+
+        async def send(self, notification):
+            nonlocal interrupted
+            if self.channel_id == "second" and not interrupted:
+                interrupted = True
+                sending.set()
+                await asyncio.Future()
+            deliveries.append((self.channel_id, notification))
+
+    for channel_id in ("first", "second", "third"):
+        runtime.capabilities.provide("test-ext", NotificationChannel, Channel(channel_id))
+    task = asyncio.create_task(certwatch.run_cert_watch(loaded.ctx, loaded.instance._service, now=now))
+    try:
+        await asyncio.wait_for(sending.wait(), timeout=5)
+        assert await _cert_notifications(db_session) == [("critical", "Zertifikat abgelaufen: Altes Zertifikat")]
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    [(channel, original)] = deliveries
+    assert (channel, original.correlation_id) == ("first", "network-cert:13")
+    if delete_history:
+        notification_id = await db_session.scalar(
+            select(Notification.id).where(Notification.correlation_id == original.correlation_id)
+        )
+        assert notification_id is not None
+        assert await notifications_service.delete_notifications(db_session, [notification_id]) == 1
+        await db_session.commit()
+        assert await _cert_notifications(db_session) == []
+    if switch_instance:
+        other = FakeServers("other-npm.test")
+        other.certs = [dict(fake.certs[-1], nice_name="Zertifikat der neuen Instanz", domain_names=["other.example"])]
+        await _mock_npm_http(loaded.ctx.http, other.handler)
+        await _configure(client, headers, url="http://other-npm.test:81")
+
+        assert await certwatch.run_cert_watch(loaded.ctx, service_class(loaded.ctx), now=now) == {
+            "checked": 1, "notified": 1,
+        }
+        assert (await certwatch.run_cert_watch(loaded.ctx, service_class(loaded.ctx), now=now))["notified"] == 0
+        assert [(channel, notice.title) for channel, notice in deliveries[1:]] == [
+            (channel, "Zertifikat abgelaufen: Zertifikat der neuen Instanz")
+            for channel in ("first", "second", "third")
+        ]
+        return
+    fake.certs[-1]["nice_name"] = "Umbenanntes Zertifikat"
+    result = await certwatch.run_cert_watch(loaded.ctx, service_class(loaded.ctx), now=now)
+    assert result == {"checked": 3, "notified": 1}
+    assert (await certwatch.run_cert_watch(loaded.ctx, service_class(loaded.ctx), now=now))["notified"] == 0
+    assert [(channel, notice.correlation_id) for channel, notice in deliveries] == [
+        (channel, f"network-cert:{cert_id}")
+        for cert_id in (13, 12) for channel in ("first", "second", "third")
+    ]
+    assert [notice for _, notice in deliveries[:3]] == [original] * 3
+    expected_history = [("warning", "Zertifikat läuft bald ab: nas.home.example")]
+    if not delete_history:
+        expected_history.insert(0, ("critical", "Zertifikat abgelaufen: Altes Zertifikat"))
+    assert sorted(await _cert_notifications(db_session)) == expected_history
+    logged = (await db_session.execute(select(NotificationDelivery.channel_id, NotificationDelivery.status))).all()
+    assert sorted(logged) == [(channel, "sent") for channel in ("first", "second", "third") for _ in expected_history]
+
+
+async def test_cert_watch_tolerates_old_temporary_directory(client, db_session, test_settings):
+    headers, _ = await _enable(client, db_session, test_settings)
+    await _configure(client, headers)
+    runtime = get_extension_runtime()
+    path = Path(str(runtime.loaded["npm"].ctx.data_dir)) / "cert-notified.json.tmp"
+    path.mkdir(parents=True)
+
+    handler = runtime.scheduler.get("npm", "cert-watch")
+    assert (await handler())["notified"] == 2
+    assert (await handler())["notified"] == 0
+    assert path.is_dir()
+    assert len(await _cert_notifications(db_session)) == 2
+
+
+@pytest.mark.asyncio
+async def test_cert_watch_retries_after_failed_commit_preparation(client, db_session, test_settings, monkeypatch):
+    headers, _ = await _enable(client, db_session, test_settings)
+    await _configure(client, headers)
+    loaded = get_extension_runtime().loaded["npm"]
+    certwatch = sys.modules["nodvard_deck_ext_npm.certwatch"]
+    service_class = type(loaded.instance._service)
+    now = datetime.now(UTC)
+    prepare_delivery = notifications_service.prepare_delivery
+
+    async def fail_second(session, **kwargs):
+        prepared = await prepare_delivery(session, **kwargs)
+        if prepared.row.correlation_id == "network-cert:12":
+            raise RuntimeError("Speichern fehlgeschlagen")
+        return prepared
+
+    with monkeypatch.context() as patch:
+        patch.setattr(notifications_service, "prepare_delivery", fail_second)
+        with pytest.raises(RuntimeError, match="Speichern fehlgeschlagen"):
+            await certwatch.run_cert_watch(loaded.ctx, loaded.instance._service, now=now)
+
+    assert await _cert_notifications(db_session) == [("critical", "Zertifikat abgelaufen: Altes Zertifikat")]
+
+    result = await certwatch.run_cert_watch(loaded.ctx, service_class(loaded.ctx), now=now)
+    assert result["notified"] == 1
+    assert sorted(await _cert_notifications(db_session)) == [
+        ("critical", "Zertifikat abgelaufen: Altes Zertifikat"),
+        ("warning", "Zertifikat läuft bald ab: nas.home.example"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cert_watch_respects_legacy_marker_on_update(client, db_session, test_settings):
+    headers, _ = await _enable(client, db_session, test_settings)
+    await _configure(client, headers)
+    loaded = get_extension_runtime().loaded["npm"]
+    certwatch = sys.modules["nodvard_deck_ext_npm.certwatch"]
+    now = datetime.now(UTC)
+    path = Path(str(loaded.ctx.data_dir)) / certwatch.STATE_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    previous = json.dumps({"13": now.date().isoformat()})
+    path.write_text(previous, encoding="utf-8")
+
+    service = loaded.instance._service
+    assert (await certwatch.run_cert_watch(loaded.ctx, service, now=now))["notified"] == 1
+    assert (await certwatch.run_cert_watch(loaded.ctx, service, now=now))["notified"] == 0
+    assert await _cert_notifications(db_session) == [("warning", "Zertifikat läuft bald ab: nas.home.example")]
+    assert path.read_text(encoding="utf-8") == previous
+    assert (await certwatch.run_cert_watch(loaded.ctx, service, now=now + timedelta(days=1)))["notified"] == 2
+
+
+@pytest.mark.parametrize("old_certificate_present", [False, True])
+async def test_cert_watch_scopes_legacy_markers_to_the_first_instance(
+    client, db_session, test_settings, old_certificate_present,
+):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers)
+    old_certificate = fake.certs[-1]
+    if not old_certificate_present:
+        fake.certs.pop()
+    loaded = get_extension_runtime().loaded["npm"]
+    certwatch = sys.modules["nodvard_deck_ext_npm.certwatch"]
+    service_class = type(loaded.instance._service)
+    now = datetime.now(UTC)
+    path = Path(str(loaded.ctx.data_dir)) / certwatch.STATE_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({str(old_certificate["id"]): now.date().isoformat()}), encoding="utf-8")
+
+    assert (await certwatch.run_cert_watch(loaded.ctx, service_class(loaded.ctx), now=now))["notified"] == 1
+    other = FakeServers("other-npm.test")
+    other.certs = [dict(old_certificate, nice_name="Zertifikat der neuen Instanz", domain_names=["other.example"])]
+    await _mock_npm_http(loaded.ctx.http, other.handler)
+    await _configure(client, headers, url="http://other-npm.test:81")
+
+    assert await certwatch.run_cert_watch(loaded.ctx, service_class(loaded.ctx), now=now) == {
+        "checked": 1, "notified": 1,
+    }
+    assert (await certwatch.run_cert_watch(loaded.ctx, service_class(loaded.ctx), now=now))["notified"] == 0
+    assert sorted(await _cert_notifications(db_session)) == [
+        ("critical", "Zertifikat abgelaufen: Zertifikat der neuen Instanz"),
+        ("warning", "Zertifikat läuft bald ab: nas.home.example"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["enabled", "just_disabled", "already_disabled"])
+async def test_cert_watch_ignores_legacy_marker_after_address_change(client, db_session, test_settings, state):
+    runtime = get_extension_runtime()
+    if state == "already_disabled":
+        test_settings.extensions_dir = REPO_EXTENSIONS_DIR
+        await extensions_service.discover_and_sync(db_session, test_settings)
+        record = await db_session.get(ExtensionRecord, "npm")
+        assert record.state == "disabled"
+        record.settings = {"url": NPM_URL, "identity": "admin@home.example"}
+        await db_session.commit()
+        headers = await _login(client)
+        fake = FakeServers()
+        data_dir = test_settings.ext_data_dir / "npm"
+        assert "npm" not in runtime.loaded
+    else:
+        headers, fake = await _enable(client, db_session, test_settings)
+        await _configure(client, headers)
+        data_dir = Path(str(runtime.loaded["npm"].ctx.data_dir))
+    now = datetime.now(UTC)
+    path = data_dir / "cert-notified.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"13": now.date().isoformat()}), encoding="utf-8")
+    other = FakeServers("other-npm.test")
+    other.certs = [dict(fake.certs[-1], nice_name="Zertifikat der neuen Instanz")]
+    if state == "just_disabled":
+        res = await client.post("/api/v1/extensions/npm/disable", headers=headers)
+        assert res.status_code == 200, res.text
+    if state != "enabled":
+        res = await client.put("/api/v1/extensions/npm/settings", headers=headers, json={
+            "current_password": "correct-horse-battery", "values": {"url": "http://other-npm.test:81"},
+        })
+        assert res.status_code == 200, res.text
+        res = await enable_module(client, "/api/v1/extensions/npm/enable", headers=headers)
+        assert res.status_code == 200, res.text
+    await _mock_npm_http(runtime.loaded["npm"].ctx.http, other.handler)
+    await _configure(client, headers, url="http://other-npm.test:81")
+
+    result = await get_extension_runtime().scheduler.get("npm", "cert-watch")()
+
+    assert result == {"checked": 1, "notified": 1}
+    assert await _cert_notifications(db_session) == [("critical", "Zertifikat abgelaufen: Zertifikat der neuen Instanz")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ["/", "/api/", "/nginx/proxy?tab=1"])
+async def test_disabled_npm_keeps_legacy_markers_at_the_same_address(client, db_session, test_settings, suffix):
+    test_settings.extensions_dir = REPO_EXTENSIONS_DIR
+    await extensions_service.discover_and_sync(db_session, test_settings)
+    record = await db_session.get(ExtensionRecord, "npm")
+    assert record.state == "disabled"
+    record.settings = {"url": NPM_URL, "identity": "admin@home.example"}
+    await db_session.commit()
+    headers = await _login(client)
+    fake = FakeServers()
+    path = test_settings.ext_data_dir / "npm" / "cert-notified.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"13": datetime.now(UTC).date().isoformat()}), encoding="utf-8")
+
+    url = NPM_URL + suffix
+    saved = await client.put("/api/v1/extensions/npm/settings", headers=headers, json={"values": {"url": url}})
+    assert saved.status_code == 200, saved.text
+    enabled = await enable_module(client, "/api/v1/extensions/npm/enable", headers=headers)
+    assert enabled.status_code == 200, enabled.text
+    runtime = get_extension_runtime()
+    await _mock_npm_http(runtime.loaded["npm"].ctx.http, fake.handler)
+    await _configure(client, headers, url=url)
+
+    assert (await runtime.scheduler.get("npm", "cert-watch")())["notified"] == 1
+    assert await _cert_notifications(db_session) == [("warning", "Zertifikat läuft bald ab: nas.home.example")]
+
+
+@pytest.mark.asyncio
+async def test_cert_watch_serializes_parallel_runs(client, db_session, test_settings, monkeypatch):
+    headers, _ = await _enable(client, db_session, test_settings)
+    await _configure(client, headers)
+    loaded = get_extension_runtime().loaded["npm"]
+    certwatch = sys.modules["nodvard_deck_ext_npm.certwatch"]
+    service = loaded.instance._service
+    now = datetime.now(UTC)
+    get_settings = loaded.ctx.settings.get
+    original_send = loaded.ctx.notify.send_once_per_day
+    first_sending, second_started, second_checking = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def settings():
+        if asyncio.current_task() is second:
+            second_checking.set()
+        return await get_settings()
+
+    async def send(notification, **kwargs):
+        if asyncio.current_task() is first:
+            first_sending.set()
+            await second_started.wait()
+            assert not second_checking.is_set()
+        return await original_send(notification, **kwargs)
+
+    async def run_second():
+        await first_sending.wait()
+        second_started.set()
+        return await certwatch.run_cert_watch(loaded.ctx, service, now=now)
+
+    monkeypatch.setattr(loaded.ctx.settings, "get", settings)
+    monkeypatch.setattr(loaded.ctx.notify, "send_once_per_day", send)
+    first = asyncio.create_task(certwatch.run_cert_watch(loaded.ctx, service, now=now))
+    second = asyncio.create_task(run_second())
+    results = await asyncio.wait_for(asyncio.gather(first, second), timeout=5)
+
+    assert second_checking.is_set()
+    assert results == [{"checked": 3, "notified": 2}, {"checked": 3, "notified": 0}]
+    assert sorted(await _cert_notifications(db_session)) == [
+        ("critical", "Zertifikat abgelaufen: Altes Zertifikat"),
+        ("warning", "Zertifikat läuft bald ab: nas.home.example"),
+    ]
 
 
 @pytest.mark.asyncio

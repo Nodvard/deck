@@ -40,6 +40,8 @@ from test_ext_synology import (
     synology_clock as synology_clock,  # noqa: PLC0414 - Fixture für pytest importieren
 )
 
+from extension_test_support import enable_module
+
 DS920 = "https://ds920.test:5001"
 DS415 = "https://ds415.test:5001"
 PASSWORD_B = "Zweites&Passwort 2"
@@ -89,7 +91,7 @@ async def _discover(db_session, test_settings) -> None:
 
 
 async def _enable_extension(client, headers) -> None:
-    enabled = await client.post(f"/api/v1/extensions/{EXT}/enable", headers=headers)
+    enabled = await enable_module(client, f"/api/v1/extensions/{EXT}/enable", headers=headers)
     assert enabled.status_code == 200, enabled.text
 
 

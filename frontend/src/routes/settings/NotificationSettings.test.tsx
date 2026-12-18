@@ -48,13 +48,22 @@ describe("Benachrichtigungen je Art", () => {
     expect(screen.getByLabelText("Server nicht erreichbar: Priorität")).toHaveValue("urgent");
     expect(screen.getByRole("switch", { name: "Backup fehlgeschlagen: Push" })).toBeChecked();
     expect(screen.getByLabelText("Backup fehlgeschlagen: Priorität")).toHaveValue("");
-    expect(within(screen.getByLabelText("Backup fehlgeschlagen: Priorität")).getAllByRole("option").map((o) => o.textContent))
-      .toEqual(["Wie bisher", "min", "low", "default", "high", "urgent"]);
+    const priorityOptions = within(screen.getByLabelText("Backup fehlgeschlagen: Priorität")).getAllByRole("option") as HTMLOptionElement[];
+    expect(priorityOptions.map((o) => o.textContent))
+      .toEqual(["Wie bisher", "Sehr niedrig", "Niedrig", "Normal", "Hoch", "Dringend"]);
+    expect(priorityOptions.map((o) => o.value))
+      .toEqual(["", "min", "low", "default", "high", "urgent"]);
+    expect(document.body.textContent).not.toMatch(/\b(default|high|urgent)\b/i);
     expect(screen.getByRole("button", { name: "Speichern" })).toBeDisabled();
   });
 
   it("speichert Schalter und Priorität gemeinsam und übernimmt die Serverantwort", async () => {
-    const calls = mockSettings();
+    const calls = mockSettings({
+      "PUT /settings/notifications.push_types": { key: KEY, value: {
+        ...stored,
+        "backups.failed": { enabled: true, priority: "high" },
+      } },
+    });
     render(<NotificationSettings />);
     await screen.findByRole("table");
     fireEvent.click(screen.getByRole("switch", { name: "Server nicht erreichbar: Push" }));
@@ -66,7 +75,36 @@ describe("Benachrichtigungen je Art", () => {
       "host.down": { enabled: true, priority: "urgent" },
       "backups.failed": { enabled: true, priority: "low" },
     } });
+    expect(screen.getByRole("switch", { name: "Server nicht erreichbar: Push" })).not.toBeChecked();
+    expect(screen.getByLabelText("Backup fehlgeschlagen: Priorität")).toHaveValue("high");
     expect(screen.getByRole("button", { name: "Speichern" })).toBeDisabled();
+  });
+
+  it("sendet gespeicherte Regeln außerhalb der sichtbaren Meldungsarten mit", async () => {
+    const hidden = { enabled: false, priority: "low" };
+    const calls = mockSettings({
+      "GET /settings": [{ key: KEY, value: { ...stored, "deck.update_result": hidden } }],
+    });
+    render(<NotificationSettings />);
+    const table = await screen.findByRole("table");
+    expect(within(table).getAllByRole("row")).toHaveLength(types.length + 1);
+    fireEvent.click(screen.getByRole("switch", { name: "Backup fehlgeschlagen: Push" }));
+    fireEvent.click(screen.getByRole("button", { name: "Speichern" }));
+    await screen.findByText("Benachrichtigungen gespeichert.");
+    expect(calls.find((call) => call.method === "PUT")?.body).toMatchObject({ value: {
+      "deck.update_result": hidden,
+      "backups.failed": { enabled: false, priority: null },
+    } });
+  });
+
+  it("beschreibt die ntfy-Einstellung und die Standardpriorität anderer Kanäle", async () => {
+    mockSettings();
+    render(<NotificationSettings />);
+    await screen.findByRole("table");
+    expect(screen.getByText(/„Wie bisher“ übernimmt bei ntfy die eingestellte Priorität je Meldungsstufe/))
+      .toBeInTheDocument();
+    expect(screen.getByText(/Andere Kanäle verwenden ihre Standardpriorität je Meldungsstufe/))
+      .toBeInTheDocument();
   });
 
   it("kann eine Priorität wieder auf das bisherige Verhalten zurücksetzen", async () => {

@@ -1,6 +1,6 @@
 /** Kernweite Vorschläge über /actions bestätigen, ablehnen oder verwerfen. */
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useInRouterContext, useLocation } from "react-router-dom";
+import { Link, useInRouterContext, useLocation } from "react-router-dom";
 
 import { LoadError } from "../components/LoadError";
 import { SAVE_ACTION_TYPE, SaveProposalView } from "../components/SaveProposalView";
@@ -25,6 +25,7 @@ import { visibleCommand } from "../lib/visibleCommand";
 import { useWsSubscription } from "../lib/ws";
 import { confirmDialog, promptDialog } from "../state/dialogs";
 import { currentSessionGuard, useAuthStore } from "../state/auth";
+import { useEdition } from "../state/edition";
 
 interface ActionOut {
   id: string;
@@ -285,6 +286,8 @@ function RoutedActionsPage(): JSX.Element {
 }
 
 function ActionsContent({ search }: { search?: string }): JSX.Element {
+  const edition = useEdition();
+  const inRouter = useInRouterContext();
   const hasPermission = useAuthStore((s) => s.hasPermission);
   const me = useAuthStore((s) => s.user);
   const [statusFilter, setStatusFilter] = useState("proposed");
@@ -788,8 +791,9 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
     <div className="p-4 sm:p-6">
       <h2 className="mb-1 text-lg font-semibold">Aktionen</h2>
       <p className="mb-4 text-sm opacity-70">
-        Vorschläge aus Modulen (z. B. Updates, Docker-Dienste, Skripte) und Nodvard KI (Container-Wache in Nodvard Shield) --
-        jede Aktion läuft über dieselbe Bestätigung, egal wer sie vorgeschlagen hat.
+        {edition.choose_modules
+          ? "Vorschläge aus Modulen (z. B. Updates, Docker-Dienste, Skripte) und Nodvard KI (Container-Wache in Nodvard Shield). Jede Aktion läuft über dieselbe Bestätigung, egal wer sie vorgeschlagen hat."
+          : "Vorschläge für Änderungen an Containern, Stacks und Images. Jede Aktion läuft über dieselbe Bestätigung."}
       </p>
 
       <div className="mb-3 flex flex-wrap items-center gap-2">
@@ -859,7 +863,29 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
       {focusError && (
         <p className="mb-2 text-sm text-amber-300" role="status">Die Aktion aus dem Link ließ sich gerade nicht laden: {focusError}</p>
       )}
-      {rows && rows.length === 0 && <p className="text-sm opacity-60">Keine Aktionen in diesem Filter.</p>}
+      {rows && rows.length === 0 && (
+        <div className="space-y-1.5 text-sm opacity-70" data-testid="actions-empty">
+          <p className="opacity-85">Keine Aktionen in diesem Filter.</p>
+          <p className="text-xs">
+            {edition.choose_modules
+              ? "Einträge entstehen, sobald Module oder Regeln eine Änderung vorschlagen, die auf Freigabe wartet."
+              : "Einträge entstehen, sobald Änderungen an Containern, Stacks oder Images eine Freigabe brauchen."}
+          </p>
+          {inRouter && (
+            <p className="text-xs">
+              {edition.choose_modules ? (
+                <Link to={hasPermission("settings.write") ? "/settings/automation" : "/"} className="underline underline-offset-2">
+                  {hasPermission("settings.write") ? "Automatik & Sicherheit öffnen" : "Zur Übersicht"}
+                </Link>
+              ) : (
+                <Link to="/ext/docker/matrix" className="underline underline-offset-2">
+                  Docker öffnen
+                </Link>
+              )}
+            </p>
+          )}
+        </div>
+      )}
 
       {/* Handy: Karten statt Tabelle (components/cardTable.ts); die Rollen erhalten die Tabelle für Vorlese-Programme. */}
       {rows && rows.length > 0 && (

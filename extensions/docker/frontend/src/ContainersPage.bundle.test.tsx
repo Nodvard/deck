@@ -21,7 +21,7 @@ beforeEach(() => {
     const url = String(input);
     requests.push(`${init?.method ?? "GET"} ${url}`);
     if (url.endsWith("/ext/docker/hosts")) return Response.json({ hosts: [{ id: "h1", name: "Server" }] });
-    if (url.endsWith("/stacks")) return Response.json({ host_id: "h1", stacks, check_error: null });
+    if (url.endsWith("/stacks?check=false")) return Response.json({ host_id: "h1", stacks, check_error: null });
     if (url.endsWith("/stacks/usage")) return Response.json({ host_id: "h1", usage: {} });
     if (url.endsWith("/update")) return Response.json({ services: [], updates: [], data_store: false, rollback: [] });
     if (url.endsWith("/git")) return Response.json({ source: null, accesses: [], layout_problem: null });

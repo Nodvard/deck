@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import hashlib
 import os
 import platform
 import re
@@ -15,9 +16,77 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "deploy" / "install-proxmox-lxc.sh"
-pytestmark = pytest.mark.skipif(
+needs_bash = pytest.mark.skipif(
     os.name != "posix" or shutil.which("bash") is None, reason="braucht Bash unter POSIX"
 )
+
+
+def test_checked_in_proxmox_installer_matches_compose_bytes():
+    compose = (ROOT / "deploy/compose.standalone.yml").read_bytes()
+    sha = hashlib.sha256(compose).hexdigest()
+    assert f'readonly COMPOSE_SHA256="{sha}"' in SCRIPT.read_text(encoding="utf-8")
+
+
+@needs_bash
+@pytest.mark.parametrize("tampered", [False, True])
+def test_compose_checksum_is_checked_before_docker_starts(tmp_path: Path, tampered: bool):
+    compose = (ROOT / "deploy/compose.standalone.yml").read_bytes()
+    source = SCRIPT.read_text(encoding="utf-8")
+    checksum = next(line for line in source.splitlines() if line.startswith("readonly COMPOSE_SHA256="))
+    payload = tmp_path / "download.yml"
+    payload.write_bytes(compose + (b"\n# veraendert\n" if tampered else b""))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in {
+        "curl": 'while [ "$1" != -o ]; do shift; done; cp "$COMPOSE_SOURCE" "$2"',
+        "apt-get": "exit 0",
+        "docker": 'echo "$*" >> "$DOCKER_LOG"',
+    }.items():
+        program = bin_dir / name
+        program.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        program.chmod(0o755)
+    directory = tmp_path / "deck"
+    assignment = next(line for line in source.splitlines() if line.startswith("install_cmd="))
+    command = f"version=1.0.2\ncompose_url=https://example.invalid/compose.yml\n{checksum}\n{assignment}\nbash -c \"$install_cmd\""
+    log = tmp_path / "docker.log"
+    done = subprocess.run(
+        ["bash", "-c", command.replace("/opt/nodvard-deck", str(directory))],
+        env=os.environ | {"PATH": f"{bin_dir}:{os.environ['PATH']}", "COMPOSE_SOURCE": str(payload), "DOCKER_LOG": str(log)},
+        capture_output=True, text=True, timeout=10, check=False,
+    )
+    assert (done.returncode == 0) is not tampered, done.stdout + done.stderr
+    assert log.exists() is not tampered
+
+
+def test_documented_proxmox_download_checks_a_release_before_execution():
+    guide = (ROOT / "docs/13-INSTALLATION.md").read_text(encoding="utf-8")
+    install = guide.split("#### Proxmox: Installation mit einem Befehl\n", 1)[1].split("#### ", 1)[0]
+    assert "/main/" not in install and "/releases/download/v$VERSION/" in install
+    assert install.index("sha256sum -c -") < install.index('bash "$DIR/install-deck-lxc.sh"')
+
+
+@needs_bash
+@pytest.mark.parametrize("tampered", [False, True])
+def test_documented_proxmox_command_rejects_a_modified_installer(tmp_path: Path, tampered: bool):
+    guide = (ROOT / "docs/13-INSTALLATION.md").read_text(encoding="utf-8")
+    install = guide.split("#### Proxmox: Installation mit einem Befehl\n", 1)[1].split("#### ", 1)[0]
+    command = re.search(r"```bash\n(.*?)```", install, re.DOTALL).group(1)
+    original = 'printf installiert > "$INSTALL_LOG"\n'
+    sha = hashlib.sha256(original.encode()).hexdigest()
+    payload = tmp_path / "download.sh"
+    payload.write_text(original + ("echo fremd\n" if tampered else ""), encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    curl = bin_dir / "curl"
+    curl.write_text('#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done; cp "$INSTALL_SOURCE" "$2"\n', encoding="utf-8")
+    curl.chmod(0o755)
+    log = tmp_path / "installed"
+    done = subprocess.run(
+        ["bash", "-c", command], input=f"1.0.2\n{sha}\n", capture_output=True, text=True, timeout=10, check=False,
+        env=os.environ | {"PATH": f"{bin_dir}:{os.environ['PATH']}", "INSTALL_SOURCE": str(payload), "INSTALL_LOG": str(log), "TMPDIR": str(tmp_path)},
+    )
+    assert (done.returncode == 0) is not tampered, done.stdout + done.stderr
+    assert log.exists() is not tampered
 
 
 def _write_guard(tmp_path: Path):
@@ -117,6 +186,7 @@ case "$*" in *url_effective*) printf 'https://github.com/nodvard/deck/releases/t
     )
 
 
+@needs_bash
 def test_dry_run_builds_unprivileged_debian_lxc_command(tmp_path: Path):
     result = _run(tmp_path)
     assert result.returncode == 0, result.stderr
@@ -134,6 +204,7 @@ def test_dry_run_builds_unprivileged_debian_lxc_command(tmp_path: Path):
     assert "Trockenlauf beendet" in result.stdout
 
 
+@needs_bash
 def test_rejects_invalid_values_before_pct_create(tmp_path: Path):
     result = _run(tmp_path, DECK_HOSTNAME="nicht_gültig")
     assert result.returncode != 0
@@ -141,6 +212,7 @@ def test_rejects_invalid_values_before_pct_create(tmp_path: Path):
     assert "pct create" not in result.stdout
 
 
+@needs_bash
 @pytest.mark.parametrize("ctid", ["101", "234"])
 def test_success_prints_host_shell_entry_command(tmp_path: Path, ctid: str):
     result = _run(tmp_path, DECK_DRY_RUN="0", DECK_CTID=ctid)
@@ -160,12 +232,14 @@ def test_documented_lxc_access_starts_on_proxmox_host():
     assert "Konsole des Containers" not in update
 
 
+@needs_bash
 def test_rejects_storage_not_reported_by_pvesm(tmp_path: Path):
     result = _run(tmp_path, DECK_STORAGE="fremd")
     assert result.returncode != 0
     assert "Containerspeicher 'fremd'" in result.stderr
 
 
+@needs_bash
 def test_rejects_invalid_network_bridge(tmp_path: Path):
     result = _run(tmp_path, DECK_BRIDGE="vmbr0,firewall=0")
     assert result.returncode != 0
@@ -173,12 +247,14 @@ def test_rejects_invalid_network_bridge(tmp_path: Path):
     assert "pct create" not in result.stdout
 
 
+@needs_bash
 def test_dry_run_writes_only_to_tmp_path(tmp_path: Path):
     result = _run(tmp_path, restrict_writes=True)
     assert result.returncode == 0, result.stderr
     assert (tmp_path / "commands").read_text(encoding="utf-8") == "pct status 101\n"
 
 
+@needs_bash
 @pytest.mark.parametrize(("command", "existing"), [
     ("printf changed > {path}", True),
     ("bash -c {shell}", True),
@@ -210,6 +286,7 @@ def test_dry_run_guard_rejects_child_process_writes(tmp_path: Path, monkeypatch,
         assert not outside.exists()
 
 
+@needs_bash
 @pytest.mark.parametrize(("euid", "proxmox", "error"), [
     (1000, True, "als root"),
     (0, False, "Kein Proxmox-VE-Knoten erkannt"),
@@ -221,6 +298,7 @@ def test_rejects_unsupported_host(tmp_path: Path, euid: int, proxmox: bool, erro
     assert not (tmp_path / "commands").exists()
 
 
+@needs_bash
 def test_documented_lxc_update_changes_the_pinned_image(tmp_path: Path):
     guide = (ROOT / "docs/13-INSTALLATION.md").read_text(encoding="utf-8")
     commands = [block for block in re.findall(r"```bash\n(.*?)```", guide, re.DOTALL)

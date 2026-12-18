@@ -14,7 +14,7 @@ LANGUAGES = (
         "Selbst bauen", "Mitmachen", "Support", "Lizenz",
     )),
     ("README.en.md", (
-        "Getting started", "Difference to Deck", "Security and privacy at a glance", "Limits",
+        "Getting started", "Difference from Deck", "Security and privacy at a glance", "Limits",
         "Build it yourself", "Contributing", "Support", "License",
     )),
 )
@@ -46,10 +46,23 @@ def test_publication_checks_the_public_compose_download_before_export(download_s
         pytest.skip("braucht bash für die Veröffentlichungsanleitung")
     stubs = '''\
 curl() { printf 'Download\\n'; return "$download_status"; }
-scripts/export_dock.sh() { printf 'Export\\n'; }
+deck-tools/scripts/export_dock.sh() {
+    [ "$NODVARD_DECK_EXPORT_SOURCE" = deck-release ] &&
+        [ "$*" = 'deck-release/../nodvard-dock-public --for-main' ] &&
+        [ "$(cat)" = tags ] || exit 1
+    printf 'Export\\n'
+}
 cd() { printf 'Ordner\\n'; }
-git() { printf '%s\\n' "$*"; }
+git() {
+    if [ "$*" = 'ls-remote --tags --refs https://github.com/nodvard/deck.git v*' ]; then
+        printf 'tags\\n'
+    else
+        printf '%s\\n' "$*"
+    fi
+}
 '''
+    commands = commands.replace("/absoluter/pfad/zur/deck-main-arbeitskopie", "deck-tools")
+    commands = commands.replace("/absoluter/pfad/zur/deck-release-arbeitskopie", "deck-release")
     result = subprocess.run(
         [bash, "-c", 'download_status="$1"\n' + stubs + commands, "publication", str(download_status)],
         capture_output=True, text=True, timeout=15, check=False,
@@ -203,12 +216,14 @@ def test_dock_readme_links_work_before_and_after_export(name, headings):
         if not target.startswith(("https://", "http://", "#", "mailto:")):
             assert (FOLDER / target.split("#", 1)[0]).is_file(), target
     exported = text.replace("](../../LICENSE)", "](LICENSE)")
+    exported = exported.replace("](../../LICENSE-ZUSATZ.md)", "](LICENSE-ZUSATZ.md)")
     exported = exported.replace("](../../SECURITY.md)", "](SECURITY.md)")
     exported = exported.replace("](../../", "](https://github.com/nodvard/deck/blob/main/")
     assert "](LICENSE)" in exported and release_compose in exported
+    assert "](LICENSE-ZUSATZ.md)" in exported
     assert "[SECURITY.md](SECURITY.md)" in exported
     assert "../../" not in exported
-    local_files = {"README.md", "README.en.md", "compose.yml", "SECURITY.md", "LICENSE"}
+    local_files = {"README.md", "README.en.md", "compose.yml", "SECURITY.md", "CONTRIBUTING.md", "LICENSE", "LICENSE-ZUSATZ.md"}
     for target in re.findall(r"\]\(([^)]+)\)", exported):
         if not target.startswith(("https://", "http://", "#", "mailto:")):
             assert target.split("#", 1)[0] in local_files, target

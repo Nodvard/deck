@@ -85,12 +85,15 @@ def test_stale_clamav_never_scores_below_no_clamav():
 
 
 def test_attention_items_name_the_action():
-    rows = [_row("a", True, 36), _row("b", False, 2), _row("c", None), {"host_id": "h-d", "host_name": "d", "clamav_installed": False}]
+    rows = [_row("a", True, 36, init_system="systemd"), _row("b", False, 2), _row("c", None, init_system="openrc"),
+            {"host_id": "h-d", "host_name": "d", "clamav_installed": False}]
     items = protection.attention_items(rows)
     assert [(i["host_id"], i["kind"], i["tone"]) for i in items] == [("h-a", "signatures", "warn"), ("h-c", "signatures", "info")]
     assert items[0]["title"] == "a: Virensignaturen sind 5 Wochen alt"
     assert items[0]["action_label"] == "Signaturen aktualisieren"
     assert "unbekannt" in items[1]["title"]
+    assert items[1]["action_label"] == ""
+    assert "sudo freshclam" in items[1]["hint"]
 
 
 def test_briefing_lists_stale_signatures_but_not_unknown_age():
@@ -158,14 +161,14 @@ async def _engine():
 async def test_overview_reports_signature_age_and_lowers_the_score():
     engine, sm = await _engine()
     old = (datetime.now(UTC) - timedelta(days=36)).strftime("%a %b %d %H:%M:%S %Y")
-    stale = await Defender(_Ctx(sm, _status(old))).overview()
+    stale = await Defender(_Ctx(sm, _status(old))).overview(show_output=True)
     row = stale["hosts"][0]
     assert (row["signature_stale"], row["signature_age_days"]) == (True, 36)
     assert stale["summary"]["stale_signatures"] == 1
     assert stale["attention"][0]["kind"] == "signatures" and stale["attention"][0]["host_id"] == "h1"
 
     recent = (datetime.now(UTC) - timedelta(days=1)).strftime("%a %b %d %H:%M:%S %Y")
-    fresh = await Defender(_Ctx(sm, _status(recent))).overview()
+    fresh = await Defender(_Ctx(sm, _status(recent))).overview(show_output=True)
     assert fresh["hosts"][0]["signature_stale"] is False and fresh["attention"] == []
     assert fresh["summary"]["score"] - stale["summary"]["score"] == protection.STALE_PENALTY_POINTS
     await engine.dispose()
@@ -174,7 +177,7 @@ async def test_overview_reports_signature_age_and_lowers_the_score():
 @pytest.mark.asyncio
 async def test_overview_without_signature_date_is_unknown_not_fresh():
     engine, sm = await _engine()
-    out = await Defender(_Ctx(sm, "@@clam\nClamAV 1.0.7\n@@fresh\nactive\n@@lynis\nnone\n@@quarantine\n0\n@@os\ndebian\n@@end\n")).overview()
+    out = await Defender(_Ctx(sm, "@@clam\nClamAV 1.0.7\n@@fresh\nactive\n@@lynis\nnone\n@@quarantine\n0\n@@os\ndebian\n@@end\n")).overview(show_output=True)
     assert out["hosts"][0]["signature_stale"] is None and out["hosts"][0]["signature_age_days"] is None
     assert out["attention"][0]["tone"] == "info"
     await engine.dispose()
@@ -183,7 +186,7 @@ async def test_overview_without_signature_date_is_unknown_not_fresh():
 @pytest.mark.asyncio
 async def test_overview_with_unreadable_signature_date_is_unknown_too():
     engine, sm = await _engine()
-    out = await Defender(_Ctx(sm, _status("Wed Foo 24 08:23:12 2026"))).overview()
+    out = await Defender(_Ctx(sm, _status("Wed Foo 24 08:23:12 2026"))).overview(show_output=True)
     row = out["hosts"][0]
     # Das Datum ist da, aber nicht lesbar: wie "kein Datum" ein unbekanntes Alter, nicht "frisch".
     assert row["signature_date"] == "Wed Foo 24 08:23:12 2026"
@@ -204,7 +207,7 @@ async def test_failed_audit_keeps_the_earlier_successful_result_visible():
         s.add(AuditRecord(id="a2", host_id="h1", host_name="Pi", status="error", hardening_index=None, warnings=[], suggestions=[],
                           error="Lynis hat nicht geantwortet", created_at=now - timedelta(hours=3)))
         await s.commit()
-    out = await Defender(_Ctx(sm, _status(recent))).overview()
+    out = await Defender(_Ctx(sm, _status(recent))).overview(show_output=True)
     row = out["hosts"][0]
     assert row["last_audit"]["status"] == "error" and row["last_audit"]["error"] == "Lynis hat nicht geantwortet"
     assert row["last_ok_audit"]["hardening_index"] == 64 and row["last_ok_audit"]["warnings"] == 1
@@ -293,7 +296,7 @@ async def test_overview_score_counts_updates_and_names_the_reasons():
     async with sm() as session:
         session.add(_scan("s0", "clean", datetime.now(UTC) - timedelta(days=1)))
         await session.commit()
-    before = (await Defender(_Ctx(sm, _status(recent))).overview())["summary"]
+    before = (await Defender(_Ctx(sm, _status(recent))).overview(show_output=True))["summary"]
     assert before["score_reasons"] == []
     async with sm() as session:
         session.add(BaselineRecord(id="h1:updates", host_id="h1", kind="updates", data={"security_count": 2}, updated_at=datetime.now(UTC)))
@@ -303,7 +306,7 @@ async def test_overview_score_counts_updates_and_names_the_reasons():
             acknowledged=False, created_at=datetime.now(UTC),
         ))
         await session.commit()
-    after = (await Defender(_Ctx(sm, _status(recent))).overview())["summary"]
+    after = (await Defender(_Ctx(sm, _status(recent))).overview(show_output=True))["summary"]
     lost = protection.UPDATES_PENALTY_POINTS + protection.FAIL2BAN_PENALTY_POINTS + protection.EVENT_POINTS
     assert after["score"] == max(0, before["score"] - lost)
     assert [r.split(" (")[0] for r in after["score_reasons"]] == [
@@ -339,11 +342,11 @@ async def test_a_running_scan_does_not_lower_the_score():
     async with sm() as s:
         s.add(scan("s1", "clean", now - timedelta(days=2)))
         await s.commit()
-    before = await Defender(_Ctx(sm, _status(recent))).overview()
+    before = await Defender(_Ctx(sm, _status(recent))).overview(show_output=True)
     async with sm() as s:
         s.add(scan("s2", "running", now - timedelta(minutes=1)))
         await s.commit()
-    during = await Defender(_Ctx(sm, _status(recent))).overview()
+    during = await Defender(_Ctx(sm, _status(recent))).overview(show_output=True)
     assert during["hosts"][0]["last_scan"]["status"] == "running"
     assert during["hosts"][0]["last_completed_scan_at"] == pytest.approx((now - timedelta(days=2)).timestamp())
     assert during["summary"]["score"] == before["summary"]["score"]
@@ -351,7 +354,7 @@ async def test_a_running_scan_does_not_lower_the_score():
     async with sm() as s:
         s.add(scan("s3", "error", now))
         await s.commit()
-    old_only = await Defender(_Ctx(sm, _status(recent))).overview()
+    old_only = await Defender(_Ctx(sm, _status(recent))).overview(show_output=True)
     assert old_only["summary"]["score"] == before["summary"]["score"]
     await engine.dispose()
 
@@ -362,12 +365,12 @@ async def test_without_a_finished_scan_the_running_one_still_does_not_count():
 
     engine, sm = await _engine()
     recent = (datetime.now(UTC) - timedelta(days=1)).strftime("%a %b %d %H:%M:%S %Y")
-    none = await Defender(_Ctx(sm, _status(recent))).overview()
+    none = await Defender(_Ctx(sm, _status(recent))).overview(show_output=True)
     async with sm() as s:
         s.add(ScanRecord(id="s1", host_id="h1", host_name="Pi", kind="quick", paths=["/home"], trigger="manual",
                          status="running", files_scanned=None, infected=0, started_at=datetime.now(UTC), finished_at=None))
         await s.commit()
-    running = await Defender(_Ctx(sm, _status(recent))).overview()
+    running = await Defender(_Ctx(sm, _status(recent))).overview(show_output=True)
     assert running["hosts"][0]["last_completed_scan_at"] is None
     assert running["summary"]["score"] == none["summary"]["score"]
     await engine.dispose()
@@ -381,13 +384,13 @@ async def test_an_old_scan_still_counts_as_old_while_a_new_one_runs_and_the_reas
     async with sm() as s:
         s.add(_scan("fresh", "clean", now - timedelta(days=1)))
         await s.commit()
-    fresh = (await Defender(_Ctx(sm, _status(recent))).overview())["summary"]
+    fresh = (await Defender(_Ctx(sm, _status(recent))).overview(show_output=True))["summary"]
     async with sm() as s:
         await s.delete(await s.get(type(_scan("x", "clean", now)), "fresh"))
         s.add(_scan("old", "infected", now - timedelta(days=9)))
         s.add(_scan("run", "running", now - timedelta(minutes=1)))
         await s.commit()
-    stale = (await Defender(_Ctx(sm, _status(recent))).overview())["summary"]
+    stale = (await Defender(_Ctx(sm, _status(recent))).overview(show_output=True))["summary"]
     assert fresh["score"] - stale["score"] in (25, 26)  # gerundet
     assert stale["score_reasons"] == ["Kein fertiger Scan in den letzten 8 Tagen: Pi (−25)"]
 
@@ -395,7 +398,7 @@ async def test_an_old_scan_still_counts_as_old_while_a_new_one_runs_and_the_reas
         s.add(_scan("ok", "clean", now - timedelta(hours=2)))
         s.add(_scan("err", "error", now))  # neuer als der laufende von eben
         await s.commit()
-    failed = (await Defender(_Ctx(sm, _status(recent))).overview())["summary"]
+    failed = (await Defender(_Ctx(sm, _status(recent))).overview(show_output=True))["summary"]
     # Ein gescheiterter Scan senkt den Wert nicht (der vorige fertige zaehlt), steht aber als Grund da.
     assert failed["score"] == fresh["score"]
     assert failed["score_reasons"] == ["Letzter Scan auf Pi fehlgeschlagen"]
@@ -427,14 +430,14 @@ async def test_a_held_reboot_needs_attention_until_a_clean_run():
         s.add(_update_run("u1", "error", now - timedelta(hours=2)))
         await s.commit()
 
-    [item] = (await Defender(ctx).overview())["attention"]
+    [item] = (await Defender(ctx).overview(show_output=True))["attention"]
     assert (item["kind"], item["tone"], item["host_id"]) == ("reboot_held", "warn", "h1")
     assert item["title"] == "Pi: Neustart wartet auf ein sauberes Update"
 
     async with sm() as s:
         s.add(_update_run("u2", "ok", now - timedelta(hours=1)))
         await s.commit()
-    assert (await Defender(ctx).overview())["attention"] == []
+    assert (await Defender(ctx).overview(show_output=True))["attention"] == []
     await engine.dispose()
 
 
@@ -449,7 +452,7 @@ async def test_a_running_update_is_no_held_reboot():
     async with sm() as s:
         s.add(_update_run("u1", "running", datetime.now(UTC) - timedelta(minutes=5)))
         await s.commit()
-    assert (await Defender(ctx).overview())["attention"] == []
+    assert (await Defender(ctx).overview(show_output=True))["attention"] == []
     await engine.dispose()
 
 
@@ -472,6 +475,6 @@ async def test_only_servers_of_the_automatic_updates_wait_for_their_reboot(tags,
         s.add(_update_run("u1", "error", datetime.now(UTC) - timedelta(hours=2)))
         await s.commit()
 
-    attention = (await Defender(ctx).overview())["attention"]
+    attention = (await Defender(ctx).overview(show_output=True))["attention"]
     assert [i["kind"] for i in attention] == (["reboot_held"] if held else [])
     await engine.dispose()

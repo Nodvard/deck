@@ -5,6 +5,7 @@
  */
 import { KeyRound, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { Link, useInRouterContext } from "react-router-dom";
 
 import { ApiError, api } from "../../lib/api";
 import { useAuthStore } from "../../state/auth";
@@ -17,6 +18,13 @@ export interface SecretUsage {
   id: string;
   name: string;
   last_used_at: string | null;
+}
+
+interface VaultTarget {
+  addresses: string[];
+  revision: string;
+  tls_mode: "ca" | "pin" | "off" | "locked" | null;
+  fingerprint: string | null;
 }
 
 export interface VaultEntry {
@@ -32,6 +40,8 @@ export interface VaultEntry {
   used_by: SecretUsage[];
   /** Nur die festen Bindungen (Modul, Server, Anmeldung): Nur sie sperren das Löschen. */
   bound: SecretUsage[];
+  target_extension_id?: string | null;
+  target?: VaultTarget | null;
 }
 
 const KIND_LABELS: Record<string, string> = {
@@ -76,7 +86,25 @@ function isLogin(entry: VaultEntry): boolean {
   return entry.kind === "totp" || entry.used_by.some((u) => u.type === "login");
 }
 
-type Pending = { id: string; kind: "replace" | "delete" | "edit" } | null;
+type Pending = { kind: "replace"; target: VaultTarget | null } | { kind: "delete" | "edit" } | null;
+
+function TargetDetails({ target }: { target: VaultTarget }) {
+  const certificate = target.fingerprint ?? (target.tls_mode === "off"
+    ? "Zertifikat wird nicht geprüft"
+    : target.tls_mode === "ca" ? "Zertifikat wird geprüft" : null);
+  return (
+    <dl className="min-w-0 basis-full space-y-1 text-sm">
+      <dt className="text-white/70">Adresse prüfen</dt>
+      {target.addresses.map((address) => <dd key={address} className="break-all">{address}</dd>)}
+      {certificate && target.addresses.some((address) => address.startsWith("https://")) && (
+        <>
+          <dt className="text-white/70">{target.fingerprint ? "Fingerabdruck des Zertifikats" : "Zertifikatsprüfung"}</dt>
+          <dd className="break-all">{certificate}</dd>
+        </>
+      )}
+    </dl>
+  );
+}
 
 function NewEntry({ onDone }: { onDone: () => Promise<void> }) {
   const edition = useEdition();
@@ -144,6 +172,7 @@ function NewEntry({ onDone }: { onDone: () => Promise<void> }) {
 function EntryRow({ entry, canWrite, twoFactor, now, onChanged }: {
   entry: VaultEntry; canWrite: boolean; twoFactor: boolean; now: number; onChanged: (notice: Notice) => Promise<void>;
 }) {
+  const canManageExtensions = useAuthStore((s) => s.hasPermission("extensions.manage"));
   const [pending, setPending] = useState<Pending>(null);
   const [value, setValue] = useState("");
   const [password, setPassword] = useState("");
@@ -157,9 +186,10 @@ function EntryRow({ entry, canWrite, twoFactor, now, onChanged }: {
   const inUse = entry.bound.length > 0;
   const isBound = (u: SecretUsage) => entry.bound.some((b) => b.type === u.type && b.id === u.id);
   const needsCode = twoFactor || askedForCode;
+  const targetUnavailable = Boolean(entry.target_extension_id && !entry.target);
 
   function open(kind: NonNullable<Pending>["kind"]) {
-    setPending({ id: entry.id, kind });
+    setPending(kind === "replace" ? { kind, target: entry.target ?? null } : { kind });
     setValue(""); setPassword(""); setCode(""); setNotice(null);
     setDescription(entry.description); setExpires(isoToDate(entry.expires_at));
   }
@@ -167,6 +197,7 @@ function EntryRow({ entry, canWrite, twoFactor, now, onChanged }: {
   async function confirm(event: FormEvent) {
     event.preventDefault();
     if (!pending) return;
+    if (pending.kind === "replace" && !pending.target && entry.target_extension_id) return;
     const current = password;
     const totp = code.trim();
     const confirmation = totp ? { current_password: current, totp_code: totp } : { current_password: current };
@@ -175,7 +206,7 @@ function EntryRow({ entry, canWrite, twoFactor, now, onChanged }: {
     try {
       const url = `/secrets/${encodeURIComponent(entry.id)}`;
       if (pending.kind === "replace") {
-        await api.put(`${url}/value`, { value, ...confirmation });
+        await api.put(`${url}/value`, { value, ...confirmation, target_revision: pending.target?.revision });
         await onChanged({ kind: "ok", text: `„${entry.label}“ ersetzt.` });
       } else if (pending.kind === "delete") {
         await api.delete(url, confirmation);
@@ -194,8 +225,14 @@ function EntryRow({ entry, canWrite, twoFactor, now, onChanged }: {
       } else {
         setPassword("");
       }
-      if (err instanceof ApiError && err.status === 409 && pending.kind === "delete") {
-        await onChanged(null);
+      if (err instanceof ApiError && err.status === 409) {
+        if (pending.kind === "replace" && pending.target) {
+          await onChanged(null);
+          setPending(null);
+          setValue(""); setCode("");
+        } else if (pending.kind === "delete") {
+          await onChanged(null);
+        }
       }
       setNotice({ kind: "error", text: errorText(err) });
     } finally {
@@ -204,7 +241,8 @@ function EntryRow({ entry, canWrite, twoFactor, now, onChanged }: {
   }
 
   const codeMissing = pending?.kind !== "edit" && needsCode && !code.trim();
-  const ready = pending?.kind === "edit" || (password && !codeMissing && (pending?.kind !== "replace" || value));
+  const ready = pending?.kind === "edit" || (password && !codeMissing
+    && (pending?.kind !== "replace" || (value && (pending.target || !entry.target_extension_id))));
 
   return (
     <li data-testid={`vault-${entry.label}`} className="px-4 py-3">
@@ -237,7 +275,16 @@ function EntryRow({ entry, canWrite, twoFactor, now, onChanged }: {
       )}
       {canWrite && !login && !pending && (
         <div className="mt-2 flex flex-wrap gap-2">
-          <Button variant="ghost" onClick={() => open("replace")}><RefreshCw size={14} /> Ersetzen</Button>
+          {entry.target_extension_id && canManageExtensions ? (
+            <Link to={`/settings/extensions/${encodeURIComponent(entry.target_extension_id)}`}
+              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium text-white/60 transition hover:bg-white/[0.06] hover:text-white">
+              <RefreshCw size={14} /> In Moduleinstellungen ersetzen
+            </Link>
+          ) : (
+            <Button variant="ghost" onClick={() => open("replace")} disabled={targetUnavailable}>
+              <RefreshCw size={14} /> Ersetzen
+            </Button>
+          )}
           <Button variant="ghost" onClick={() => open("edit")}><Pencil size={14} /> Beschreibung und Ablauf</Button>
           <Button variant="ghost" onClick={() => open("delete")} disabled={inUse}
             title={inUse ? "Gehört fest zu einem Modul oder Server: erst dort austauschen oder entfernen." : undefined}>
@@ -245,9 +292,13 @@ function EntryRow({ entry, canWrite, twoFactor, now, onChanged }: {
           </Button>
         </div>
       )}
+      {canWrite && !login && !canManageExtensions && targetUnavailable && (
+        <p className="mt-2 text-xs text-white/60">Das Ziel dieses Eintrags muss zuerst in den Moduleinstellungen geprüft werden.</p>
+      )}
       <NoticeLine notice={notice} />
       {pending && (
         <form data-testid="vault-confirm" className="mt-3 flex flex-wrap items-end gap-2 rounded-lg bg-black/20 p-3" onSubmit={(e) => void confirm(e)}>
+          {pending.kind === "replace" && pending.target && <TargetDetails target={pending.target} />}
           {pending.kind === "replace" && (
             <Field label="Neuer Wert" className="min-w-0 basis-full">
               {entry.kind === "ssh_private_key" ? (
@@ -286,7 +337,10 @@ function EntryRow({ entry, canWrite, twoFactor, now, onChanged }: {
 }
 
 export function VaultSettings(): JSX.Element {
+  const edition = useEdition();
+  const inRouter = useInRouterContext();
   const canWrite = useAuthStore((s) => s.hasPermission("secrets.write"));
+  const canWriteHosts = useAuthStore((s) => s.hasPermission("hosts.write"));
   const twoFactor = useTwoFactorEnabled(canWrite) === true;
   const [entries, setEntries] = useState<VaultEntry[] | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
@@ -319,7 +373,19 @@ export function VaultSettings(): JSX.Element {
         {entries === null ? (
           <p className="text-sm text-white/50">Lade …</p>
         ) : entries.length === 0 ? (
-          <p className="text-sm text-white/50"><KeyRound size={14} className="mr-1 inline" />Noch nichts im Tresor.</p>
+          <div className="space-y-2 text-sm text-white/55" data-testid="vault-empty">
+            <p><KeyRound size={14} className="mr-1 inline" />Noch nichts im Tresor.</p>
+            <p className="text-xs text-white/45">
+              Einträge entstehen automatisch, sobald du SSH-Zugänge für Server oder Zugangsdaten für {edition.choose_modules ? "Module" : "Registries und Git"} hinterlegst, oder direkt über „Neuer Eintrag“.
+            </p>
+            {inRouter && canWriteHosts && (
+              <p className="text-xs">
+                <Link to="/settings/hosts" className="text-white/75 underline underline-offset-2 hover:text-white">
+                  Server &amp; Zugänge einrichten
+                </Link>
+              </p>
+            )}
+          </div>
         ) : (
           <ul data-testid="vault-list" className="-mx-5 -my-4 divide-y divide-white/[0.06]">
             {entries.map((e) => (

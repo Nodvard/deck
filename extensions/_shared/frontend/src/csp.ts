@@ -18,7 +18,7 @@ const UNITLESS = new Set([
 ]);
 
 /** Dynamische Werte bleiben in einem freigegebenen Stylesheet, auch beim erneuten Rendern. */
-export function styleRef<T extends HTMLElement | SVGElement>(values: CSSProperties | undefined, ref?: Ref<T>): RefCallback<T> {
+export function styleOnlyRef<T extends HTMLElement | SVGElement>(values: CSSProperties | undefined): RefCallback<T> {
   let style: HTMLStyleElement | undefined;
   return (node) => {
     style?.remove();
@@ -39,8 +39,16 @@ export function styleRef<T extends HTMLElement | SVGElement>(values: CSSProperti
         declaration.setProperty(name, `${value}${unit}`);
       }
     }
+  };
+}
+
+export function styleRef<T extends HTMLElement | SVGElement>(values: CSSProperties | undefined, ref?: Ref<T>): RefCallback<T> {
+  const apply = styleOnlyRef<T>(values);
+  if (!ref) return apply;
+  return (node) => {
+    apply(node);
     if (typeof ref === "function") ref(node);
-    else if (ref) (ref as { current: T | null }).current = node;
+    else (ref as { current: T | null }).current = node;
   };
 }
 

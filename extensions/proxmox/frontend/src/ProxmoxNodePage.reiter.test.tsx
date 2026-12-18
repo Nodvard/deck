@@ -34,7 +34,7 @@ function mockFetch() {
     const method = init?.method ?? "GET";
     calls.push(`${method} ${url}`);
     const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status });
-    if (url.includes("/hosts?tag=proxmox")) return json(HOSTS);
+    if (url.includes("/ext/proxmox/hosts")) return json(HOSTS);
     if (url.endsWith("/ext/proxmox/connections")) return json([]);
     if (url.endsWith("/ext/proxmox/updates")) return json(UPDATES);
     if (url.endsWith("/ext/proxmox/storage")) {
@@ -241,7 +241,7 @@ describe("Reiter", () => {
 
   it("ohne Proxmox-Server: keine Kacheln und keine Reiter, nur der Weg zum Verbinden", async () => {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).includes("/hosts?tag=proxmox")) return new Response("[]", { status: 200 });
+      if (String(input).includes("/ext/proxmox/hosts")) return new Response("[]", { status: 200 });
       return mockFetch()(input, init);
     }));
     render(<ProxmoxNodePage />);

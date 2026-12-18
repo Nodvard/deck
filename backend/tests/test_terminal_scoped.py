@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 from httpx import AsyncClient
@@ -95,11 +96,95 @@ async def test_scope_and_ref_are_checked_before_a_ticket_exists(running_app, db_
         ):
             r = await ac.post("/api/v1/terminal/sessions", json={"host_id": host.id, **body}, headers=auth)
             assert r.status_code == 422, (body, r.text)
-        for body in ({"scope": "vm", "ref": "nginx"}, {"scope": "container", "ref": "fremd"}):
+        for body, code in (
+            ({"scope": "vm", "ref": "nginx"}, "shell_no_provider"),
+            ({"scope": "container", "ref": "fremd"}, "host_no_credential"),
+        ):
             r = await ac.post("/api/v1/terminal/sessions", json={"host_id": host.id, **body}, headers=auth)
             assert r.status_code == 404, (body, r.text)
-            assert "kein Modul" in r.json()["detail"]
+            assert r.json()["code"] == code
     assert shell.opened == []
+
+
+@pytest.mark.asyncio
+async def test_scoped_refusal_has_a_fallback_when_the_explanation_fails(
+    running_app, db_session, shell, test_settings, monkeypatch,
+):
+    explain = AsyncMock(side_effect=RuntimeError("Einstellungen konnten nicht gelesen werden"))
+    monkeypatch.setattr(shell, "refusal_reason", explain, raising=False)
+    http_base, _ = running_app
+    host = await hosts_service.create_host(db_session, name="docker-host", address="10.0.0.5")
+    await hosts_service.add_credential(
+        db_session, test_settings, host_id=host.id, kind="ssh_password",
+        username="demo", port=22, secret_value="secret",
+    )
+    await db_session.commit()
+    token = await _bootstrap_owner(http_base)
+    async with AsyncClient(base_url=http_base) as ac:
+        refused = await ac.post(
+            "/api/v1/terminal/sessions", json={"host_id": host.id, "scope": "container", "ref": "fremd"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+    explain.assert_awaited_once()
+    assert refused.status_code == 404
+    assert refused.json() == {
+        "code": "host_not_configured",
+        "detail": "Dieser Server ist für diese Konsole nicht eingerichtet.",
+    }
+
+
+@pytest.mark.asyncio
+async def test_dock_keeps_the_marking_in_a_scoped_refusal(client, db_session, shell, test_settings, monkeypatch):
+    from test_edition import _owner
+
+    monkeypatch.setattr(test_settings, "edition", "dock")
+    message = "Für die Konsole braucht der Server die Markierung „Deck-Server“."
+    monkeypatch.setattr(shell, "refusal_reason", AsyncMock(return_value=("host_not_configured", message)), raising=False)
+    host = await hosts_service.create_host(db_session, name="docker-host", address="10.0.0.5")
+    await hosts_service.add_credential(
+        db_session, test_settings, host_id=host.id, kind="ssh_password",
+        username="demo", port=22, secret_value="secret",
+    )
+    await db_session.commit()
+    refused = await client.post(
+        "/api/v1/terminal/sessions", json={"host_id": host.id, "scope": "container", "ref": "fremd"},
+        headers=await _owner(client),
+    )
+    assert refused.status_code == 404
+    assert refused.json() == {"code": "host_not_configured", "detail": message}
+
+
+@pytest.mark.asyncio
+async def test_scoped_socket_preserves_the_container_name_and_specific_reason(
+    running_app, db_session, shell, test_settings, monkeypatch,
+):
+    import websockets
+
+    monkeypatch.setattr(test_settings, "edition", "dock")
+
+    class Refused(RuntimeError):
+        readable = True
+        code = "container_stopped"
+        reason_code = "container_paused"
+
+    message = "Der Container „Deck-cache“ ist pausiert."
+    monkeypatch.setattr(shell, "open_in", AsyncMock(side_effect=Refused(message)))
+    http_base, ws_base = running_app
+    host = await hosts_service.create_host(db_session, name="docker-host", address="10.0.0.5")
+    await db_session.commit()
+    token = await _bootstrap_owner(http_base)
+    async with AsyncClient(base_url=http_base) as ac:
+        created = await ac.post(
+            "/api/v1/terminal/sessions", json={"host_id": host.id, "scope": "container", "ref": "Deck-cache"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+    assert created.status_code == 200
+    async with websockets.connect(f"{ws_base}{created.json()['ws_url']}") as ws:
+        assert json.loads(await ws.recv()) == {
+            "type": "error", "code": "container_stopped", "reason_code": "container_paused", "message": message,
+        }
+    failure = (await db_session.execute(select(AuditEntry).where(AuditEntry.action == "terminal.open"))).scalar_one()
+    assert failure.outcome == "failure" and failure.reason == message
 
 
 @pytest.mark.asyncio

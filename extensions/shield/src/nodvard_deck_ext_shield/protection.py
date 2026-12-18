@@ -106,20 +106,30 @@ def attention_items(rows: list[dict[str, Any]], held_reboots: frozenset[str] = f
     for row in rows:
         if not row.get("clamav_installed"):
             continue
+        init = row.get("init_system")
+        action_label = "Signaturen aktualisieren" if init == "systemd" else ""
+        if init in {"openrc", "none"}:
+            manual_hint = "Signaturen auf dem Server mit sudo freshclam aktualisieren."
+        else:
+            manual_hint = "Systemdienst unbekannt. Status des Servers erneut prüfen."
         if row.get("signature_stale") is True:
             items.append({
                 "kind": "signatures", "tone": "warn", "host_id": row["host_id"], "host_name": row["host_name"],
                 "title": f"{row['host_name']}: Virensignaturen sind {age_text(int(row.get('signature_age_days') or 0))} alt",
-                "hint": "Mit alten Signaturen erkennt ClamAV neue Schadprogramme nicht. Signaturen aktualisieren – "
-                        "dabei wird auch das automatische Update eingeschaltet.",
-                "action_label": "Signaturen aktualisieren",
+                "hint": "Mit alten Signaturen erkennt ClamAV neue Schadprogramme nicht. " + (
+                    "Signaturen aktualisieren – dabei wird auch das automatische Update eingeschaltet."
+                    if action_label else manual_hint
+                ),
+                "action_label": action_label,
             })
         elif row.get("signature_stale") is None and row.get("reachable") is not False:
             items.append({
                 "kind": "signatures", "tone": "info", "host_id": row["host_id"], "host_name": row["host_name"],
                 "title": f"{row['host_name']}: Alter der Virensignaturen unbekannt",
-                "hint": "Das Datum der Signaturen fehlt oder ist nicht lesbar, vielleicht fehlen die Signaturen. Aktualisieren behebt das meist.",
-                "action_label": "Signaturen aktualisieren",
+                "hint": "Das Datum der Signaturen fehlt oder ist nicht lesbar. " + (
+                    "Aktualisieren behebt das meist." if action_label else manual_hint
+                ),
+                "action_label": action_label,
             })
     return items
 

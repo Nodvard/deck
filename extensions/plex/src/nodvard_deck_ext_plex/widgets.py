@@ -86,7 +86,7 @@ def _playing_text(connection: Connection) -> str:
     if connection.playback_count == 0:
         return "nichts läuft"
     text = _plural(connection.playback_count, "Wiedergabe", "Wiedergaben")
-    transcoding = sum(1 for p in connection.playbacks or [] if p.transcoding)
+    transcoding = connection.transcoding_count
     return f"{text} ({transcoding} transkodiert)" if transcoding else text
 
 

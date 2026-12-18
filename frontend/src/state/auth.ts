@@ -135,6 +135,10 @@ let inFlightRefresh: Promise<boolean> | null = null;
  */
 let sessionGeneration = 0;
 
+export function getSessionGeneration(): number {
+  return sessionGeneration;
+}
+
 function accessTokenSessionId(token: string | null): string | undefined {
   const payload = token?.split(".")[1];
   if (!payload) return undefined;

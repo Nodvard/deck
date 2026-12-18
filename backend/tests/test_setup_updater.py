@@ -276,9 +276,12 @@ def test_private_key_can_be_loaded_by_the_application(setup_env, existing, conta
     assert done.returncode == 0, done.stderr
     key = data / updater_signing.KEY_NAME
     assert (key.stat().st_uid, key.stat().st_gid, key.stat().st_mode & 0o777) == (uid, gid, 0o600)
+    check_key = (
+        "import sys; from pathlib import Path; "
+        "from nodvard_deck.core.updater_signing import load_key; load_key(Path(sys.argv[1]))"
+    )
     loaded = subprocess.run(
-        [sys.executable, "-c", "import sys; from pathlib import Path; "
-         "from nodvard_deck.core.updater_signing import load_key; load_key(Path(sys.argv[1]))", str(data)],
+        [sys.executable, "-c", check_key, str(data)],
         preexec_fn=run_as_user, capture_output=True, text=True, check=False, timeout=30,
     )
     assert loaded.returncode == 0, loaded.stderr

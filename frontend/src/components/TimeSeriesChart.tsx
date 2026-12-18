@@ -81,6 +81,7 @@ export function TimeSeriesChart({ title, timestamps, series, format, yMax, heigh
         let area = "";
         let segStart: number | null = null;
         let prevX = 0;
+        const points: { x: number; y: number; index: number }[] = [];
         s.values.forEach((v, i) => {
           const px = x(timestamps[i]);
           if (!isValue(v)) {
@@ -89,6 +90,9 @@ export function TimeSeriesChart({ title, timestamps, series, format, yMax, heigh
             return;
           }
           const py = y(v);
+          if (!isValue(s.values[i - 1]) && !isValue(s.values[i + 1])) {
+            points.push({ x: px, y: py, index: i });
+          }
           if (segStart === null) {
             line += `M${px},${py}`;
             area += `M${px},${py}`;
@@ -100,7 +104,7 @@ export function TimeSeriesChart({ title, timestamps, series, format, yMax, heigh
           prevX = px;
         });
         if (segStart !== null) area += `L${prevX},${PAD.top + plotH}L${segStart},${PAD.top + plotH}Z`;
-        return { key: s.key, color: s.color, line, area };
+        return { key: s.key, color: s.color, line, area, points };
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [series, timestamps, width, top, height],
@@ -149,6 +153,9 @@ export function TimeSeriesChart({ title, timestamps, series, format, yMax, heigh
             ))}
             {paths.map((p) => <path key={`${p.key}-a`} d={p.area} fill={p.color} opacity={0.12} />)}
             {paths.map((p) => <path key={p.key} d={p.line} fill="none" stroke={p.color} strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />)}
+            {paths.map((p) => p.points.map((point) => (
+              <circle key={`${p.key}-${point.index}`} cx={point.x} cy={point.y} r={2.5} fill={p.color} />
+            )))}
             {hover !== null && (
               <g>
                 <line x1={hoverX} x2={hoverX} y1={PAD.top} y2={PAD.top + plotH} stroke="rgb(var(--ink) / 0.35)" />

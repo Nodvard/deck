@@ -28,7 +28,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from nodvard_sdk import REQUEST_WAIT_S
 from nodvard_sdk.actions import ActionRequest, ActionResult, ActionSpec, DryRunReport
 from nodvard_sdk.types import Actor, Risk
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 from .after_check import cmd_state_argv
 from .commands import CONTAINER_NAME_RE, VOLUME_NAME_RE
@@ -71,7 +71,7 @@ from .stack_actions import (
 )
 from .stack_backup import _gb, restore_hint
 from .stack_update import DockerStackUpdateExecutor, StackUpdate
-from .stacks import Stack, StackProblem, compose_argv, no_such_file
+from .stacks import MAX_SERVICES, Stack, StackProblem, check_service_count, compose_argv, no_such_file
 
 log = logging.getLogger(__name__)
 
@@ -111,10 +111,10 @@ APPROVAL_TOO_LONG = ("Die Sicherheitshinweise passen nicht vollständig in die F
 
 NOT_A_USER = "Einen Stand aus Git spielt nur ein Mensch über die Docker-Seite ein."
 STALE = "Auf dem Server hat sich seit dem Vorschlag etwas geändert. Hol den Stand noch einmal und sieh ihn dir an."
+STALE_WARNINGS = "Die Darstellung der Sicherheitshinweise hat sich geändert. Bitte erneut aus Git einspielen und freigeben."
 NO_PREVIOUS = "Für diesen Stack gibt es keinen Stand vor dem letzten Einspielen."
 UNSEEN_RISK = "Compose zeigt nach dem Schreiben riskante Einstellungen, die nicht in der Freigabe standen: {lines}"
 STALE_SERVICES = "Diese Dienste lesen vielleicht noch den alten Stand: {names}."
-MAX_SERVICES = 50
 
 
 def action_specs() -> list[ActionSpec]:
@@ -1067,6 +1067,11 @@ class DockerStackGitApplyExecutor:
                 return await self._rollback(host, stack, str(payload.get("previous") or ""), list(payload.get("restarts") or []))
         if req.action_type == RESTART_ACTION:
             services = payload.get("services")
+            if isinstance(services, list):
+                try:
+                    check_service_count(services)
+                except ValueError as exc:
+                    return _fail(str(exc))
             if not valid_service_names(services):
                 return _fail("Ungültige Dienstnamen.")
             with self._apply.actions.locks.hold(host.id, stack.project, "Neustart") as busy:
@@ -1096,8 +1101,24 @@ class DockerStackGitApplyExecutor:
     async def _run(self, host: Any, stack: Stack, payload: dict[str, Any], files: dict[str, tuple[int, bytes]]) -> ActionResult:
         started = time.monotonic()
         approved = list(payload.get("restarts") or [])
+        risky = list(payload.get("risky") or [])
+        if risky and payload.get("risky_paths_shown") is True:
+            # Zum Pfadvergleich zählt der unveränderte Entwurf mit seinen vollständigen Pfaden.
+            compose = files.get(stack.files[0])
+            if compose is None:
+                return _fail(STALE, started)
+            config = local_config(compose[1], stack.working_dir)
+            if config is None:
+                return _fail(STALE_WARNINGS, started)
+            config["name"] = stack.project
+            try:
+                if _static_warnings(config, stack.working_dir, for_display=True) != risky:
+                    return _fail(STALE_WARNINGS, started)
+                risky = _static_warnings(config, stack.working_dir, for_display=False)
+            except Refused:
+                return _fail(STALE_WARNINGS, started)
         if payload.get("backup") is None:
-            put = await self._put(host, stack, payload, files)
+            put = await self._put(host, stack, payload, files, risky)
             return _fail(put, started) if isinstance(put, str) else await self._up(host, stack, put[0], started, put[1], approved)
         chosen = _chosen(payload.get("backup"))
         if chosen is None:
@@ -1118,7 +1139,7 @@ class DockerStackGitApplyExecutor:
             return _fail(f"{_sentence(problem)} Eingespielt wurde nichts; {after}", started)
         saved = f" Volumes gesichert in {folder}. {restore_hint()}"
         try:
-            put = await self._put(host, stack, payload, files)
+            put = await self._put(host, stack, payload, files, risky)
             if isinstance(put, str):
                 return _fail(f"{_sentence(put)}{await self._start_again(host, stack, services)}{saved}", started)
             result = await self._up(host, stack, put[0] + saved, started, put[1], approved)
@@ -1168,7 +1189,9 @@ class DockerStackGitApplyExecutor:
             return plan.problems[0]
         return None if _as_proposed(plan, payload) else STALE
 
-    async def _put(self, host: Any, stack: Stack, payload: dict[str, Any], files: dict[str, tuple[int, bytes]]) -> str | tuple[str, list[str]]:
+    async def _put(
+        self, host: Any, stack: Stack, payload: dict[str, Any], files: dict[str, tuple[int, bytes]], risky: list[str],
+    ) -> str | tuple[str, list[str]]:
         """Schreibt den Stand und prüft ihn mit Compose: die Meldung und die Dienste, die dafür neu starten, oder der Grund dagegen."""
         apply, commit = self._apply, str(payload.get("commit") or "")
         commit_before, at_before, manifest_before = apply.state.written(host.id, stack.project)
@@ -1179,16 +1202,6 @@ class DockerStackGitApplyExecutor:
                     return plan.problems[0]
                 if not _as_proposed(plan, payload):
                     return STALE
-                risky = list(payload.get("risky") or [])
-                if risky and payload.get("risky_paths_shown") is True:
-                    # Zum Pfadvergleich zählt der unveränderte Entwurf mit seinen vollständigen Pfaden.
-                    config = local_config(files[stack.files[0]][1], stack.working_dir)
-                    if config is None:
-                        return STALE
-                    config["name"] = stack.project
-                    if _static_warnings(config, stack.working_dir, for_display=True) != risky:
-                        return STALE
-                    risky = _static_warnings(config, stack.working_dir, for_display=False)
                 previous = Previous(
                     id=secrets.token_hex(16), commit=commit, commit_before=commit_before, at=_now(), written={}, removed=[],
                     restore={p: _restore_entry(n, plan.targets[p]) for n, p in enumerate(p for p in (*plan.writes, *plan.removes)
@@ -1631,7 +1644,9 @@ class _RollbackIn(BaseModel):
 
 class _RestartIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    services: list[str] = Field(min_length=1, max_length=MAX_SERVICES)
+    services: list[str] = Field(min_length=1, json_schema_extra={"maxItems": MAX_SERVICES})
+
+    _service_count = field_validator("services")(check_service_count)
 
 
 def _short(name: str) -> str:

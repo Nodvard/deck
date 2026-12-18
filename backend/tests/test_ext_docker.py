@@ -13,11 +13,13 @@ from pathlib import Path
 
 import docker_stack_fakes as fakes
 import pytest
+from docker_stack_fakes import EXT_DIR, FakeSettings
 from exec_gate_helpers import ReadingExec
-from docker_stack_fakes import EXT_DIR, FakeSettings, docker_on  # noqa: F401 - Fixture
-
 from nodvard_deck.services import extensions as extensions_service
 
+from extension_test_support import enable_module
+
+docker_on = fakes.docker_on
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 
 
@@ -49,11 +51,12 @@ def _auth_header(token: str) -> dict:
 
 
 class _FakeHost:
-    def __init__(self, id: str, name: str, address: str, display_name: str | None = None) -> None:
+    def __init__(self, id: str, name: str, address: str, display_name: str | None = None, *, tags=("docker",)) -> None:
         self.id = id
         self.name = name
         self.address = address
         self.display_name = display_name or name
+        self.tags = list(tags)
 
 
 class _FakeExecResult:
@@ -76,7 +79,7 @@ class _FakeHostsHandle:
         self._hosts = hosts
 
     async def list(self, *, tag: str | None = None) -> list[_FakeHost]:
-        return self._hosts
+        return [host for host in self._hosts if tag is None or tag in host.tags]
 
 
 class _FakeExecHandle(ReadingExec):
@@ -306,7 +309,7 @@ async def test_tile_url_is_saved_reset_and_only_for_docker_hosts(client, db_sess
     await db_session.commit()
     token = await _bootstrap_owner(client)
     auth = _auth_header(token)
-    assert (await client.post("/api/v1/extensions/docker/enable", headers=auth)).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/docker/enable", headers=auth)).status_code == 200
     base = f"/api/v1/ext/docker/containers/{host.id}/pihole/url"
     ctx = get_extension_runtime().loaded["docker"].instance._ctx
 
@@ -394,14 +397,16 @@ def test_port_80_stays_http_even_with_https_as_link_scheme():
 
 @pytest.mark.asyncio
 async def test_uses_configured_tag_and_url_scheme():
-    host = _FakeHost("h1", "docker-lxc", "10.0.0.9")
+    host = _FakeHost("h1", "docker-lxc", "10.0.0.9", tags=("docker-hosts",))
+    default_host = _FakeHost("h2", "docker-default", "10.0.0.10")
+    output = _FakeExecResult(0, _ps_line("grafana", "running", "Up", "0.0.0.0:3000->3000/tcp"))
     ctx = _FakeCtx(
         settings={"docker_host_tag": "docker-hosts", "url_scheme": "https"},
-        hosts=[host],
-        outputs={"h1": _FakeExecResult(0, _ps_line("grafana", "running", "Up", "0.0.0.0:3000->3000/tcp"))},
+        hosts=[host, default_host],
+        outputs={"h1": output, "h2": output},
     )
     services = await _catalog(ctx).list_services()
-    assert services[0]["url"] == "https://10.0.0.9:3000"
+    assert [(service["host_id"], service["url"]) for service in services] == [("h1", "https://10.0.0.9:3000")]
 
 
 @pytest.mark.asyncio
@@ -428,7 +433,7 @@ async def test_matrix_page_is_registered_after_enabling(client, db_session, test
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
 
-    enabled = await client.post("/api/v1/extensions/docker/enable", headers=_auth_header(token))
+    enabled = await enable_module(client, "/api/v1/extensions/docker/enable", headers=_auth_header(token))
     assert enabled.status_code == 200, enabled.text
 
     pages = await client.get("/api/v1/pages", headers=_auth_header(token))
@@ -451,7 +456,7 @@ async def test_container_tool_follows_the_configured_docker_tag(client, db_sessi
     token = await _bootstrap_owner(client)
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
-    assert (await client.post("/api/v1/extensions/docker/enable", headers=_auth_header(token))).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/docker/enable", headers=_auth_header(token))).status_code == 200
 
     runtime = get_extension_runtime()
     tags = lambda: [t.tags for e, t in runtime.ui.all_host_tools() if e == "docker" and t.id == "containers"]  # noqa: E731
@@ -468,7 +473,7 @@ async def test_container_tool_promises_nothing_that_operate_servers_lack(client,
     token = await _bootstrap_owner(client)
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
-    assert (await client.post("/api/v1/extensions/docker/enable", headers=_auth_header(token))).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/docker/enable", headers=_auth_header(token))).status_code == 200
 
     [tool] = [t for e, t in get_extension_runtime().ui.all_host_tools() if e == "docker" and t.id == "containers"]
     assert "docker-bedienen" in tool.tags
@@ -484,7 +489,7 @@ async def test_docker_group_requirement_follows_the_configured_docker_tag(client
     token = await _bootstrap_owner(client)
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
-    assert (await client.post("/api/v1/extensions/docker/enable", headers=_auth_header(token))).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/docker/enable", headers=_auth_header(token))).status_code == 200
 
     runtime = get_extension_runtime()
     specs = lambda: [r for e, r in runtime.ui.all_host_requirements() if e == "docker" and r.id == "docker-group"]  # noqa: E731
@@ -509,7 +514,7 @@ async def test_operate_requirement_brings_the_helper(client, db_session, test_se
     token = await _bootstrap_owner(client)
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
-    assert (await client.post("/api/v1/extensions/docker/enable", headers=_auth_header(token))).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/docker/enable", headers=_auth_header(token))).status_code == 200
     runtime = get_extension_runtime()
     [spec] = [r for e, r in runtime.ui.all_host_requirements() if e == "docker" and r.id == "docker-operate"]
     assert spec.tags == ["docker-bedienen"] and spec.needs_root is True and spec.unix_group is None
@@ -540,6 +545,8 @@ class _RecordingExec:
         for prefix, result in self._results.items():
             if command.startswith(prefix):
                 return result
+        if command == _HELPER_VERSION_COMMAND:
+            return _FakeExecResult(0, "7\n")
         result = _FakeExecResult(0, "ok\n")
         result.duration_ms = 5
         return result
@@ -565,24 +572,23 @@ def _quick_after_check(monkeypatch, _ext_docker_on_path):
 
 
 class _ExecutorCtx:
-    def __init__(self, exec_handle: _RecordingExec) -> None:
+    def __init__(self, exec_handle: _RecordingExec, *, hosts=None) -> None:
         self.exec = exec_handle
         self.settings = FakeSettings()
-        host = _FakeHost("h1", "pi-host", "192.168.1.72")
-        host.tags = ["docker"]
+        hosts = hosts or [_FakeHost("h1", "pi-host", "192.168.1.72", tags=["docker", "dashboard"])]
 
         class _Hosts:
             async def get(self, host_id: str):  # noqa: ANN202
-                return host if host_id == "h1" else None
+                return next((host for host in hosts if host.id == host_id), None)
 
         self.hosts = _Hosts()
 
 
-def _request(action_type: str, container: str):  # noqa: ANN202
+def _request(action_type: str, container: str, *, host_ref: str = "h1"):  # noqa: ANN202
     from nodvard_sdk import ActionRequest, Actor
 
     return ActionRequest(
-        action_type=action_type, payload={"container": container}, host_ref="h1",
+        action_type=action_type, payload={"container": container}, host_ref=host_ref,
         proposed_by=Actor.user("u1", "owner1"), reason="Test",
     )
 
@@ -615,29 +621,71 @@ async def test_executor_builds_the_exact_docker_command():
 
 
 @pytest.mark.asyncio
-async def test_executor_refuses_to_stop_the_container_the_dashboard_runs_in(monkeypatch):
+@pytest.mark.parametrize("tags", [("docker", "dashboard"), ("docker",), ("docker-bedienen",)])
+async def test_executor_refuses_to_stop_the_container_the_dashboard_runs_in(monkeypatch, tags):
     """Nodvard Deck läuft selbst als Container auf einem der Server -- "Stoppen" darauf schaltete
     genau die Oberfläche ab, mit der man ihn wieder starten müsste."""
     import nodvard_deck_ext_docker.capabilities as caps
 
-    monkeypatch.setattr(caps, "_own_container_id", lambda: "3f2a9c1b7d4e")
-    exec_handle = _RecordingExec({"docker inspect": _FakeExecResult(0, "3f2a9c1b7d4e0011223344\n")})
-    result = await caps.DockerContainerExecutor(_ExecutorCtx(exec_handle)).execute(
+    monkeypatch.setattr(caps, "_own_container_identity", lambda: ("3f2a9c1b7d4e", False))
+    exec_handle = _RecordingExec({"docker inspect": _FakeExecResult(0, "3f2a9c1b7d4e" * 5 + "0011\n")})
+    host = _FakeHost("h1", "pi-host", "10.0.0.5", tags=tags)
+    result = await caps.DockerContainerExecutor(_ExecutorCtx(exec_handle, hosts=[host])).execute(
         _request("container.stop", "lattice-deploy-test-lattice-1")
     )
     assert result.success is False
     assert "Nodvard Deck selbst" in (result.error or "")
-    assert not any(c.startswith("docker stop") for c in exec_handle.commands)
+    assert not any(c.startswith(("docker stop", "sh -c ")) for c in exec_handle.commands)
 
 
-def _inspect_json(image: str) -> _FakeExecResult:
-    return _FakeExecResult(0, json.dumps([{"Config": {"Image": image}}]) + "\n")
+def _inspect_json(image: str, labels=None, *, container_id=None) -> _FakeExecResult:
+    return _FakeExecResult(0, json.dumps([{
+        "Id": container_id or _OTHER_ID, "Config": {"Image": image, "Labels": labels},
+    }]) + "\n")
+
+
+_BOOT_ID = "e84c9265-475a-4be4-9243-b6b7748f5ff3"
+_REMOTE_BOOT_ID = "944d20ce-9e98-4fd0-88d1-0fa156267bea"
+_BOOT_ID_COMMAND = "cat /proc/sys/kernel/random/boot_id"
+_HELPER_VERSION_COMMAND = "sudo -n /usr/local/lib/nodvard-deck/docker-root version"
 
 
 @pytest.mark.asyncio
-async def test_executor_refuses_to_stop_the_dashboard_image_with_a_custom_hostname():
+@pytest.mark.parametrize("mount_names", [("hostname",), ("hostname", "hosts", "resolv.conf")])
+@pytest.mark.parametrize("has_dockerenv", [False, True])
+async def test_foreign_etc_mounts_do_not_confirm_the_own_container_id(monkeypatch, mount_names, has_dockerenv):
     import nodvard_deck_ext_docker.capabilities as caps
 
+    foreign_id = "b" * 64
+
+    def read_text(path, **kwargs):
+        if path.name == "cgroup":
+            return "0::/\n"
+        return "\n".join(
+            f"245 147 8:1 /var/lib/docker/containers/{foreign_id}/{name} /etc/{name} rw - ext4 /dev/sda1 rw"
+            for name in mount_names
+        )
+
+    monkeypatch.setattr(caps.Path, "read_text", read_text)
+    monkeypatch.setattr(caps.Path, "exists", lambda path: path.name == ".dockerenv" and has_dockerenv)
+    monkeypatch.setattr(caps.socket, "gethostname", lambda: "deck")
+    handle = _RecordingExec({
+        "docker inspect -f": _FakeExecResult(0, _OTHER_ID + "\n"),
+        "docker inspect --type container": _inspect_json("local/deck"),
+    })
+    result = await caps.DockerContainerExecutor(_ExecutorCtx(handle)).execute(_request("container.stop", "deck"))
+
+    assert not result.success
+    assert not caps.is_own_container(foreign_id)
+    assert handle.commands == [caps.commands.container_id("deck")]
+
+
+@pytest.mark.asyncio
+async def test_executor_refuses_to_stop_its_cgroup_id_with_a_custom_hostname(monkeypatch):
+    import nodvard_deck_ext_docker.capabilities as caps
+
+    monkeypatch.setattr(caps.socket, "gethostname", lambda: "deck")
+    monkeypatch.setattr(caps.Path, "read_text", lambda *a, **kw: f"0::/system.slice/docker-{_OTHER_ID}.scope\n")
     exec_handle = _RecordingExec({
         "docker inspect -f": _FakeExecResult(0, _OTHER_ID + "\n"),
         "docker inspect --type container": _inspect_json("ghcr.io/nodvard/deck:0.14.1"),
@@ -645,67 +693,346 @@ async def test_executor_refuses_to_stop_the_dashboard_image_with_a_custom_hostna
     result = await caps.DockerContainerExecutor(_ExecutorCtx(exec_handle)).execute(_request("container.stop", "deck"))
     assert result.success is False
     assert "Nodvard Deck selbst" in (result.error or "")
-    assert not any(c.startswith("docker stop") for c in exec_handle.commands)
+    assert not any(c.startswith(("docker stop", "sh -c ")) for c in exec_handle.commands)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failing", ["docker inspect -f", "docker inspect --type container"])
-async def test_executor_does_not_stop_when_the_self_check_fails(failing):
+@pytest.mark.parametrize("own_mount_visible", [True, False])
+@pytest.mark.parametrize("hostname", ["deck", "b" * 12, "b" * 64])
+async def test_executor_does_not_stop_deck_with_a_private_cgroup_and_custom_hostname(monkeypatch, own_mount_visible, hostname):
+    import nodvard_deck_ext_docker.capabilities as caps
+
+    def read_text(path, **kwargs):
+        if path.name == "cgroup":
+            return "0::/\n"
+        if path.name == "mountinfo" and own_mount_visible:
+            return f"245 147 8:1 /var/lib/docker/containers/{_OTHER_ID}/hostname /etc/hostname rw - ext4 /dev/sda1 rw\n"
+        if path.name == "boot_id":
+            return _BOOT_ID + "\n"
+        return ""
+
+    monkeypatch.setattr(caps.socket, "gethostname", lambda: hostname)
+    monkeypatch.setattr(caps.Path, "read_text", read_text)
+    monkeypatch.setattr(caps.Path, "exists", lambda path: path.name == ".dockerenv")
+    exec_handle = _RecordingExec({
+        "docker inspect -f": _FakeExecResult(0, _OTHER_ID + "\n"),
+        "docker inspect --type container": _inspect_json("custom-deck:latest"),
+        _BOOT_ID_COMMAND: _FakeExecResult(0, _BOOT_ID + "\n"),
+    })
+    host = _FakeHost("h1", "Deck-Server", "10.0.0.5", tags=["docker"])
+    result = await caps.DockerContainerExecutor(_ExecutorCtx(exec_handle, hosts=[host])).execute(_request("container.stop", "deck"))
+    assert result.success is False
+    assert "ließ sich nicht prüfen" in (result.error or "")
+    assert exec_handle.commands == [caps.commands.container_id("deck")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("image", "labels"), [
+    ("ghcr.io/nodvard/deck-updater:1", None),
+    ("registry.example/tools/updater:1", {"org.opencontainers.image.title": "Nodvard Deck Update-Helfer"}),
+])
+async def test_executor_refuses_to_stop_the_update_helper(monkeypatch, image, labels):
+    import nodvard_deck_ext_docker.capabilities as caps
+
+    monkeypatch.setattr(caps, "_own_container_identity", lambda: ("b" * 64, True))
+    host = _FakeHost("h1", "pi-host", "10.0.0.5", tags=["docker"])
+    exec_handle = _RecordingExec({
+        "docker inspect -f": _FakeExecResult(0, _OTHER_ID + "\n"),
+        "docker inspect --type container": _inspect_json(image, labels),
+    })
+    result = await caps.DockerContainerExecutor(_ExecutorCtx(exec_handle, hosts=[host])).execute(
+        _request("container.stop", "nodvard-deck-updater-1")
+    )
+    assert result.success is False
+    assert "Update-Helfer" in (result.error or "")
+    assert not any(c.startswith(("docker stop", "sh -c ")) for c in exec_handle.commands)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_code", [1, 126])
+async def test_executor_does_not_stop_when_the_self_check_fails(exit_code):
     import nodvard_deck_ext_docker.capabilities as caps
 
     exec_handle = _RecordingExec({
-        "docker inspect -f": _FakeExecResult(0, _OTHER_ID + "\n"),
-        "docker inspect --type container": _inspect_json("nginx:1"),
-        failing: _FakeExecResult(126, ""),
+        "docker inspect -f": _FakeExecResult(exit_code, ""),
     })
     result = await caps.DockerContainerExecutor(_ExecutorCtx(exec_handle)).execute(_request("container.stop", "web"))
     assert result.success is False
     assert "ließ sich nicht prüfen" in (result.error or "")
-    assert not any(c.startswith("docker stop") for c in exec_handle.commands)
+    assert not any(c.startswith(("docker stop", "sh -c ")) for c in exec_handle.commands)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("output", ["kein json\n", "[]\n", json.dumps([{"Config": {}}]) + "\n", json.dumps({"Config": {"Image": "x"}}) + "\n"])
-async def test_executor_does_not_stop_when_inspect_output_is_unreadable(output):
+@pytest.mark.parametrize("output", ["", "kurz", "a" * 12, "a" * 65, "Z" * 64, "a" * 64 + "\n" + "b" * 64])
+async def test_executor_does_not_stop_when_the_id_is_unreadable(output):
     import nodvard_deck_ext_docker.capabilities as caps
 
     exec_handle = _RecordingExec({
-        "docker inspect -f": _FakeExecResult(0, _OTHER_ID + "\n"),
-        "docker inspect --type container": _FakeExecResult(0, output),
+        "docker inspect -f": _FakeExecResult(0, output),
     })
     result = await caps.DockerContainerExecutor(_ExecutorCtx(exec_handle)).execute(_request("container.stop", "web"))
     assert result.success is False
     assert "ließ sich nicht prüfen" in (result.error or "")
-    assert not any(c.startswith("docker stop") for c in exec_handle.commands)
-
-
-@pytest.mark.asyncio
-async def test_executor_stops_an_ordinary_container_after_both_checks():
-    import nodvard_deck_ext_docker.capabilities as caps
-
-    exec_handle = _RecordingExec({
-        "docker inspect -f": _FakeExecResult(0, _OTHER_ID + "\n"),
-        "docker inspect --type container": _inspect_json("nginx:1"),
-        "docker container inspect": _running_state(),
-    })
-    result = await caps.DockerContainerExecutor(_ExecutorCtx(exec_handle)).execute(_request("container.stop", "web"))
-    assert any(c == "docker stop web" for c in exec_handle.commands), result.error
+    assert exec_handle.commands == [caps.commands.container_id("web")]
 
 
 _OTHER_ID = "0123456789ab" * 5 + "0011"
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("details", [
+    _FakeExecResult(1, ""), _FakeExecResult(0, "kein json\n"), _FakeExecResult(0, "[]\n"),
+    _FakeExecResult(0, json.dumps([{"Id": _OTHER_ID, "Config": {}}])),
+    _FakeExecResult(0, '{"Config": {"Image": "x"}}'),
+    _FakeExecResult(0, json.dumps([{"Id": _OTHER_ID, "Config": {"Image": None}}])),
+])
+async def test_executor_does_not_stop_when_inspect_details_are_unreadable(monkeypatch, details):
+    import nodvard_deck_ext_docker.capabilities as caps
+
+    monkeypatch.setattr(caps, "_own_container_identity", lambda: ("b" * 64, True))
+    exec_handle = _RecordingExec({
+        "docker inspect -f": _FakeExecResult(0, _OTHER_ID + "\n"),
+        "docker inspect --type container": details,
+    })
+    result = await caps.DockerContainerExecutor(_ExecutorCtx(exec_handle)).execute(_request("container.stop", "web"))
+    assert result.success is False
+    assert "ließ sich nicht prüfen" in (result.error or "")
+    assert len(exec_handle.commands) == 2
+    assert exec_handle.commands[1] == caps.commands.inspect_container(_OTHER_ID)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inspected_id", [None, "c" * 64])
+async def test_stop_requires_details_of_the_resolved_container(monkeypatch, inspected_id):
+    import nodvard_deck_ext_docker.capabilities as caps
+
+    monkeypatch.setattr(caps, "_own_container_identity", lambda: ("b" * 64, True))
+    details = [{"Id": inspected_id, "Config": {"Image": "nginx:1", "Labels": {}}}]
+    commands = {
+        caps.commands.container_id("web"): _FakeExecResult(0, _OTHER_ID + "\n"),
+        caps.commands.inspect_container(_OTHER_ID): _FakeExecResult(0, json.dumps(details)),
+    }
+    handle = _RecordingExec(commands)
+    result = await caps.DockerContainerExecutor(_ExecutorCtx(handle)).execute(_request("container.stop", "web"))
+
+    assert not result.success
+    assert handle.commands == list(commands)
+
+
+@pytest.mark.asyncio
+async def test_stop_uses_the_id_even_if_the_name_now_points_to_another_container(monkeypatch):
+    import nodvard_deck_ext_docker.capabilities as caps
+
+    own_id = "b" * 64
+    monkeypatch.setattr(caps, "_own_container_identity", lambda: (own_id, True))
+    stopped = _FakeExecResult(0, _OTHER_ID + "\n")
+    stopped.duration_ms = 5
+    stop = caps.commands.guarded_container_verb("stop", _OTHER_ID)
+    exec_handle = _RecordingExec({
+        caps.commands.container_id("web"): _FakeExecResult(0, _OTHER_ID + "\n"),
+        caps.commands.inspect_container(_OTHER_ID): _inspect_json("nginx:1"),
+        caps.commands.inspect_container("web"): _inspect_json("ghcr.io/nodvard/deck:0.14.1"),
+        stop: stopped,
+    })
+    result = await caps.DockerContainerExecutor(_ExecutorCtx(exec_handle)).execute(_request("container.stop", "web"))
+    assert result.success, result.error
+    assert result.output == "web\n"
+    assert exec_handle.commands == [
+        caps.commands.container_id("web"), caps.commands.inspect_container(_OTHER_ID), stop,
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_docker", [True, False])
+async def test_stop_without_own_id_allows_other_hosts_and_native_deck(monkeypatch, in_docker):
+    import nodvard_deck_ext_docker.capabilities as caps
+
+    monkeypatch.setattr(caps, "_own_container_identity", lambda: ("deck-host", False))
+    monkeypatch.setattr(caps.Path, "exists", lambda path: in_docker and path.name == ".dockerenv")
+    monkeypatch.setattr(caps.Path, "read_text", lambda path, **kw: _BOOT_ID + "\n")
+    host = _FakeHost("h1", "Server", "10.0.0.5", tags=["docker-bedienen"] if in_docker else ["docker", "dashboard"])
+    exec_handle = _RecordingExec({
+        "docker inspect -f": _FakeExecResult(0, _OTHER_ID + "\n"),
+        "docker inspect --type container": _inspect_json("nginx:1", {"org.opencontainers.image.title": None}),
+        _BOOT_ID_COMMAND: _FakeExecResult(0, (_REMOTE_BOOT_ID if in_docker else _BOOT_ID) + "\n"),
+    })
+    result = await caps.DockerContainerExecutor(_ExecutorCtx(exec_handle, hosts=[host])).execute(_request("container.stop", "web"))
+    assert result.success, result.error
+    assert (_BOOT_ID_COMMAND in exec_handle.commands) is in_docker
+    assert exec_handle.commands[-1] == caps.commands.guarded_container_verb("stop", _OTHER_ID)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hostname", ["deck-host", "b" * 12, "b" * 64])
+@pytest.mark.parametrize("image", ["ghcr.io/nodvard/deck:0.14.1", "registry.example/retagged:1"])
+async def test_stop_without_own_id_protects_deck_through_a_remote_docker_context(monkeypatch, hostname, image):
+    import nodvard_deck_ext_docker.capabilities as caps
+
+    monkeypatch.setattr(caps.socket, "gethostname", lambda: hostname)
+    monkeypatch.setattr(caps.Path, "exists", lambda path: path.name == ".dockerenv")
+    monkeypatch.setattr(caps.Path, "read_text", lambda path, **kw: _BOOT_ID + "\n")
+    id_command = caps.commands.container_id("deck")
+    inspect_command = caps.commands.inspect_container(_OTHER_ID)
+    exec_handle = _RecordingExec({
+        id_command: _FakeExecResult(0, _OTHER_ID + "\n"),
+        inspect_command: _inspect_json(image),
+        _BOOT_ID_COMMAND: _FakeExecResult(0, _REMOTE_BOOT_ID + "\n"),
+    })
+    host = _FakeHost("h1", "Server", "10.0.0.5", tags=["docker"])
+    result = await caps.DockerContainerExecutor(_ExecutorCtx(exec_handle, hosts=[host])).execute(_request("container.stop", "deck"))
+    assert not result.success, exec_handle.commands
+    assert "ließ sich nicht prüfen" in (result.error or "")
+    assert exec_handle.commands == [id_command]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operate_only", [False, True])
+async def test_short_id_match_with_a_different_ssh_boot_id(monkeypatch, operate_only):
+    import nodvard_deck_ext_docker.capabilities as caps
+
+    monkeypatch.setattr(caps.socket, "gethostname", lambda: _OTHER_ID[:12])
+    monkeypatch.setattr(caps.Path, "exists", lambda path: path.name == ".dockerenv")
+    monkeypatch.setattr(caps.Path, "read_text", lambda path, **kw: _BOOT_ID + "\n")
+    exec_handle = _RecordingExec({
+        "docker inspect -f": _FakeExecResult(0, _OTHER_ID + "\n"),
+        "docker inspect --type container": _inspect_json("custom-web:1", {"org.opencontainers.image.title": "Web"}),
+        _BOOT_ID_COMMAND: _FakeExecResult(0, _REMOTE_BOOT_ID + "\n"),
+    })
+    host = _FakeHost("h1", "Server", "10.0.0.5", tags=["docker-bedienen" if operate_only else "docker"])
+    result = await caps.DockerContainerExecutor(_ExecutorCtx(exec_handle, hosts=[host])).execute(_request("container.stop", "web"))
+    assert result.success is operate_only, result.error
+    assert (caps.commands.guarded_container_verb("stop", _OTHER_ID) in exec_handle.commands) is operate_only
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("image", ["nodvard-deck:latest", "ghcr.io/nodvard/deck:0.14.1", "nginx:1"])
+@pytest.mark.parametrize("remote_id", [_OTHER_ID[:12] + "c" * 52, "b" * 64])
+async def test_same_container_name_on_another_server_can_be_stopped(monkeypatch, image, remote_id):
+    import nodvard_deck_ext_docker.capabilities as caps
+
+    monkeypatch.setattr(caps, "_own_container_identity", lambda: (_OTHER_ID, True))
+    hosts = [
+        _FakeHost("h1", "Test-Pi", "10.0.0.5", tags=["docker", "dashboard"]),
+        _FakeHost("h2", "Mini (Nodvard OS)", "10.0.0.6", tags=["docker"]),
+    ]
+    exec_handle = _RecordingExec({
+        "docker inspect -f": _FakeExecResult(0, remote_id + "\n"),
+        "docker inspect --type container": _inspect_json(image, container_id=remote_id),
+        "docker container inspect": _running_state("nodvard-deck-1"),
+    })
+    executor = caps.DockerContainerExecutor(_ExecutorCtx(exec_handle, hosts=hosts))
+    remote = await executor.execute(_request("container.stop", "nodvard-deck-1", host_ref="h2"))
+    assert remote.success, remote.error
+    assert exec_handle.commands[-1] == caps.commands.guarded_container_verb("stop", remote_id)
+
+    exec_handle._results["docker inspect -f"] = _FakeExecResult(0, _OTHER_ID + "\n")
+    exec_handle.commands.clear()
+    own = await executor.execute(_request("container.stop", "nodvard-deck-1"))
+    assert not own.success and "Nodvard Deck selbst" in (own.error or "")
+    assert not any(c.startswith(("docker stop", "sh -c ")) for c in exec_handle.commands)
+    assert (await executor.execute(_request("container.restart", "nodvard-deck-1"))).success
+
+
+@pytest.mark.asyncio
+async def test_another_container_on_the_deck_server_can_be_stopped(monkeypatch):
+    import nodvard_deck_ext_docker.capabilities as caps
+
+    monkeypatch.setattr(caps, "_own_container_identity", lambda: ("b" * 64, True))
+    exec_handle = _RecordingExec({
+        "docker inspect -f": _FakeExecResult(0, _OTHER_ID + "\n"),
+        "docker inspect --type container": _inspect_json("nodvard-deck:latest"),
+    })
+    result = await caps.DockerContainerExecutor(_ExecutorCtx(exec_handle)).execute(_request("container.stop", "nodvard-deck-1"))
+    assert result.success, result.error
+    assert exec_handle.commands[-1] == caps.commands.guarded_container_verb("stop", _OTHER_ID)
+
+
+@pytest.mark.parametrize("cgroup", [
+    "12:memory:/docker/{id}\n",
+    "0::/system.slice/docker-{id}.scope\n",
+])
+def test_own_id_comes_from_cgroup_with_a_custom_hostname(monkeypatch, cgroup):
+    import nodvard_deck_ext_docker.capabilities as caps
+
+    monkeypatch.setattr(caps.Path, "read_text", lambda *a, **kw: cgroup.format(id=_OTHER_ID))
+    monkeypatch.setattr(caps.socket, "gethostname", lambda: "deck")
+    assert caps._own_container_id() == _OTHER_ID
+    assert caps.is_own_container(_OTHER_ID[:12])
+
+
+@pytest.mark.parametrize("cgroup", ["0::/\n", None])
+def test_own_id_falls_back_to_the_container_hostname(monkeypatch, cgroup):
+    import nodvard_deck_ext_docker.capabilities as caps
+
+    def read_text(*a, **kw):
+        if cgroup is None:
+            raise OSError("nicht lesbar")
+        return cgroup
+
+    monkeypatch.setattr(caps.Path, "read_text", read_text)
+    monkeypatch.setattr(caps.socket, "gethostname", lambda: _OTHER_ID[:12])
+    assert caps.is_own_container(_OTHER_ID)
+
+
+@pytest.mark.parametrize(("hostname", "mount_ids", "expected"), [
+    (_OTHER_ID[:12], [_OTHER_ID], (_OTHER_ID, True)),
+    (_OTHER_ID, [_OTHER_ID], (_OTHER_ID, True)),
+    (_OTHER_ID[:12], [_OTHER_ID, "b" * 64], ("", False)),
+    (_OTHER_ID[:12], ["b" * 64], ("", False)),
+])
+def test_mount_id_needs_one_candidate_and_a_matching_kernel_hostname(monkeypatch, hostname, mount_ids, expected):
+    import nodvard_deck_ext_docker.capabilities as caps
+
+    def read_text(path, **kwargs):
+        if path.name == "cgroup":
+            return "0::/\n"
+        return "\n".join(
+            f"245 147 8:1 /var/lib/docker/containers/{item}/hosts /etc/hosts rw - ext4 /dev/sda1 rw"
+            for item in mount_ids
+        )
+
+    monkeypatch.setattr(caps.Path, "read_text", read_text)
+    monkeypatch.setattr(caps.socket, "gethostname", lambda: hostname)
+    assert caps._own_container_identity() == expected
+
+
+@pytest.mark.parametrize(("own", "container_id"), [
+    (_OTHER_ID, _OTHER_ID[:1]),
+    ("nodvard-deck-1", "nodvard-deck-1"),
+    (_OTHER_ID + "a", _OTHER_ID),
+])
+def test_only_docker_ids_identify_the_own_container(monkeypatch, own, container_id):
+    import nodvard_deck_ext_docker.capabilities as caps
+
+    monkeypatch.setattr(caps, "_own_container_id", lambda: own)
+    assert not caps.is_own_container(container_id)
+
+
+@pytest.mark.asyncio
+async def test_same_id_on_another_server_does_not_protect_removal(monkeypatch):
+    import nodvard_deck_ext_docker.capabilities as caps
+
+    monkeypatch.setattr(caps, "_own_container_id", lambda: _OTHER_ID[:12])
+    host = _FakeHost("h1", "Mini (Nodvard OS)", "10.0.0.6", tags=["docker"])
+    exec_handle = _RecordingExec({"docker inspect": _FakeExecResult(0, f"{_OTHER_ID}|exited\n")})
+    result = await caps.DockerContainerExecutor(_ExecutorCtx(exec_handle, hosts=[host])).execute(
+        _request("container.remove", "nodvard-deck-1")
+    )
+    assert result.success, result.error
+    assert exec_handle.commands[-1] == caps.commands.guarded_container_verb("rm", _OTHER_ID)
+
+
+@pytest.mark.asyncio
 async def test_remove_deletes_only_a_stopped_container_and_keeps_volumes():
-    """`container.remove` läuft als `docker rm <name>` -- ohne `-f` (Docker lehnt einen laufenden Container
+    """`container.remove` läuft als `docker rm <id>` -- ohne `-f` (Docker lehnt einen laufenden Container
     selbst ab) und ohne `-v` (Volumes bleiben)."""
-    from nodvard_deck_ext_docker.capabilities import DockerContainerExecutor
+    from nodvard_deck_ext_docker import capabilities as caps
 
     exec_handle = _RecordingExec({"docker inspect": _FakeExecResult(0, f"{_OTHER_ID}|exited\n")})
-    result = await DockerContainerExecutor(_ExecutorCtx(exec_handle)).execute(_request("container.remove", "alt-1"))
+    result = await caps.DockerContainerExecutor(_ExecutorCtx(exec_handle)).execute(_request("container.remove", "alt-1"))
     assert result.success, result.error
     # Gelöscht wird die geprüfte volle ID, nicht noch einmal der Name.
-    assert exec_handle.commands[-1] == f"docker rm {_OTHER_ID}"
+    assert exec_handle.commands[-1] == caps.commands.guarded_container_verb("rm", _OTHER_ID)
     assert "--type container" in exec_handle.commands[0]
 
 
@@ -732,7 +1059,7 @@ async def test_remove_refuses_running_own_or_unreadable_containers(monkeypatch, 
     result = await caps.DockerContainerExecutor(_ExecutorCtx(exec_handle)).execute(_request("container.remove", "weg"))
     assert result.success is False
     assert expected in (result.error or "")
-    assert not any(c.startswith("docker rm") for c in exec_handle.commands)
+    assert len(exec_handle.commands) == 1
 
 
 @pytest.mark.asyncio
@@ -754,22 +1081,115 @@ def test_remove_is_a_high_risk_docker_host_action():
 
 
 @pytest.mark.asyncio
-async def test_own_container_is_flagged_in_the_listing(monkeypatch):
+@pytest.mark.parametrize("tags", [("docker", "dashboard"), ("docker",), ("docker-bedienen",)])
+@pytest.mark.parametrize("short_ids", [False, True])
+async def test_own_container_is_flagged_in_the_listing(monkeypatch, tags, short_ids):
     import nodvard_deck_ext_docker.capabilities as caps
 
-    monkeypatch.setattr(caps, "_own_container_id", lambda: "3f2a9c1b7d4e")
+    monkeypatch.setattr(caps, "_own_container_id", lambda: _OTHER_ID)
+    monkeypatch.setattr(caps.Path, "read_text", lambda path, **kw: _BOOT_ID + "\n")
     ctx = _FakeCtx(
-        settings={}, hosts=[_FakeHost("h1", "pi-host", "10.0.0.5")],
-        outputs={"h1": _FakeExecResult(0, "\n".join([
-            _ps_line("lattice-1", "running", "Up", container_id="3f2a9c1b7d4e"),
-            _ps_line("pihole", "running", "Up", container_id="0123456789ab"),
-        ]))},
+        settings={}, hosts=[_FakeHost("h1", "pi-host", "10.0.0.5", tags=tags)], outputs={},
     )
+    commands = []
+    port_ids = sorted([_OTHER_ID[:12], "b" * 12])
+    ports = caps.commands.port_bindings(port_ids)
+
+    async def run(host, command, **kwargs):
+        commands.append(command)
+        if command == _HELPER_VERSION_COMMAND:
+            return _FakeExecResult(0, "3\n" if short_ids else "5\n")
+        if command == _BOOT_ID_COMMAND:
+            return _FakeExecResult(0, _BOOT_ID + "\n")
+        if command == ports:
+            return _FakeExecResult(0, "\n".join(f'{cid}|[{{}},"bridge"]' for cid in port_ids))
+        assert command == caps.commands.ps_all()
+        width = 12 if short_ids else 64
+        return _FakeExecResult(0, "\n".join([
+            _ps_line("lattice-1", "running", "Up", container_id=_OTHER_ID[:width]),
+            _ps_line("pihole", "running", "Up", container_id="b" * width),
+        ]))
+
+    monkeypatch.setattr(ctx.exec, "run", run)
     services = {s["name"]: s for s in await caps.DockerServiceCatalog(ctx).list_services()}
     assert services["lattice-1"]["is_self"] is True
     assert services["pihole"]["is_self"] is False
+    operate = tags == ("docker-bedienen",)
+    assert [row["operate_only"] for row in services.values()] == [operate, operate]
+    expected = [caps.commands.ps_all()]
+    if operate:
+        expected.append(_HELPER_VERSION_COMMAND)
+        if not short_ids:
+            expected.append(_BOOT_ID_COMMAND)
+    expected.append(ports)
+    assert commands == expected
+    assert [row["network_mode"] for row in services.values()] == ["bridge", "bridge"]
     assert services["pihole"]["host_id"] == "h1"
     assert services["pihole"]["container"] == "pihole"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_listing_marks_deck_through_a_remote_docker_context(monkeypatch, confirmed):
+    import nodvard_deck_ext_docker.capabilities as caps
+
+    def read_text(path, **kwargs):
+        if path.name == "cgroup" and confirmed:
+            return f"0::/docker/{_OTHER_ID}\n"
+        return _BOOT_ID + "\n" if path.name == "boot_id" else ""
+
+    monkeypatch.setattr(caps.Path, "read_text", read_text)
+    monkeypatch.setattr(caps.socket, "gethostname", lambda: _OTHER_ID[:12])
+    host = _FakeHost("h1", "SSH-Server", "10.0.0.5", tags=["docker"])
+    ctx = _FakeCtx(settings={}, hosts=[host], outputs={})
+
+    async def run(host, command, **kwargs):
+        if command == _BOOT_ID_COMMAND:
+            return _FakeExecResult(0, _REMOTE_BOOT_ID + "\n")
+        width = 64 if "--no-trunc" in command.split() else 12
+        other_id = _OTHER_ID[:12] + "b" * 52
+        return _FakeExecResult(0, "\n".join([
+            _ps_line("deck", "running", "Up", container_id=_OTHER_ID[:width]),
+            _ps_line("other", "running", "Up", container_id=other_id[:width]),
+        ]))
+
+    monkeypatch.setattr(ctx.exec, "run", run)
+    services = {s["name"]: s for s in await caps.DockerServiceCatalog(ctx).list_services()}
+    assert services["deck"]["is_self"] is True
+    if confirmed:
+        assert services["other"]["is_self"] is False
+
+
+@pytest.mark.asyncio
+async def test_listing_checks_server_and_id_instead_of_name_image_or_project(monkeypatch):
+    import nodvard_deck_ext_docker.capabilities as caps
+
+    monkeypatch.setattr(caps, "_own_container_id", lambda: _OTHER_ID[:12])
+    hosts = [
+        _FakeHost("h1", "Test-Pi", "10.0.0.5", tags=["docker-bedienen", "dashboard"]),
+        _FakeHost("h2", "Mini (Nodvard OS)", "10.0.0.6", tags=["docker-bedienen"]),
+    ]
+    line = _ps_line("nodvard-deck-1", "running", "Up", container_id=_OTHER_ID[:12], image="nodvard-deck:latest", project="deploy")
+    other = _ps_line("deploy-nodvard-deck-1", "running", "Up", container_id="b" * 12, image="nodvard-deck:latest", project="deploy")
+    ctx = _FakeCtx(settings={}, hosts=hosts, outputs={
+        "h1": _FakeExecResult(0, line + "\n" + other),
+        "h2": _FakeExecResult(0, line),
+    })
+    run = ctx.exec.run
+
+    async def run_with_boot_id(host, command, **kwargs):
+        if command == _HELPER_VERSION_COMMAND:
+            return _FakeExecResult(0, "4\n")
+        if command == _BOOT_ID_COMMAND:
+            return _FakeExecResult(0, (_BOOT_ID if host.id == "h1" else _REMOTE_BOOT_ID) + "\n")
+        return await run(host, command, **kwargs)
+
+    monkeypatch.setattr(caps.Path, "read_text", lambda path, **kw: _BOOT_ID + "\n")
+    monkeypatch.setattr(ctx.exec, "run", run_with_boot_id)
+    services = {s["id"]: s for s in await caps.DockerServiceCatalog(ctx).list_services()}
+    assert services["h1:nodvard-deck-1"]["is_self"] is True
+    assert services["h1:deploy-nodvard-deck-1"]["is_self"] is False
+    assert services["h2:nodvard-deck-1"]["is_self"] is False
 
 
 async def _setup_real_docker_host(running_app, db_session, test_settings, local_ssh_server, docker):  # noqa: ANN202
@@ -792,7 +1212,7 @@ async def _setup_real_docker_host(running_app, db_session, test_settings, local_
     await extensions_service.discover_and_sync(db_session, test_settings)
     async with AsyncClient(base_url=http_base) as ac:
         token = await _bootstrap_owner(ac)
-        enabled = await ac.post("/api/v1/extensions/docker/enable", headers=_auth_header(token))
+        enabled = await enable_module(ac, "/api/v1/extensions/docker/enable", headers=_auth_header(token))
         assert enabled.status_code == 200, enabled.text
     return http_base, token, host, docker
 
@@ -1374,7 +1794,7 @@ async def test_image_update_settings_are_declared_and_the_job_follows_them(clien
     token = await _bootstrap_owner(client)
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
-    assert (await client.post("/api/v1/extensions/docker/enable", headers=_auth_header(token))).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/docker/enable", headers=_auth_header(token))).status_code == 200
 
     async def job() -> Job:
         db_session.expire_all()

@@ -31,7 +31,7 @@ function mockFetch(calls: Call[], broken: string[] = []) {
     if (url.includes("/defender/overview")) return json(OVERVIEW);
     if (url.endsWith("/defender/updates")) return json({ hosts: [], runs: [], summary: { hosts: 2, checked: 2, up_to_date: 2, packages: 0, security: 0, reboot: 0 } });
     if (url.endsWith("/defender/guard")) return json({ hosts: [], summary: { failed_24h: 0, banned: 0, open_events: 0, fail2ban_running: 2, hosts: 2 } });
-    if (url.includes("/defender/findings") && method === "GET") return json([]);
+    if (url.includes("/defender/findings-page") && method === "GET") return json({ items: [], total: 0, next_cursor: null });
     if (url.includes("/defender/scans") && method === "GET") return json([]);
     if (url.includes("/defender/audits") && method === "GET") return json([]);
     if (url.includes("/defender/scans") && method === "POST") return json({ scans: ["s1", "s2"] });
@@ -57,18 +57,20 @@ function openTab(tab: string) {
 describe("Ladefehler sind keine Entwarnung", () => {
   it("Quarantäne: sagt den Grund statt „Keine Funde“ und lädt auf Wunsch neu", async () => {
     openTab("quarantine");
+    const emptyText = /^Keine offenen Funde und keine Dateien in Quarantäne/;
     const calls: Call[] = [];
-    const fetchMock = mockFetch(calls, ["/defender/findings"]);
+    const fetchMock = mockFetch(calls, ["/defender/findings-page"]);
     vi.stubGlobal("fetch", fetchMock);
     render(<SocPage />);
     const alert = await screen.findByTestId("load-error");
     expect(alert).toHaveTextContent("Die Liste der Funde ließ sich gerade nicht laden: Datenbank gerade gesperrt.");
     expect(alert).toHaveTextContent("Das heißt nicht, dass alles in Ordnung ist.");
-    expect(screen.queryByText("Keine Funde")).toBeNull();
+    expect(screen.queryByText(emptyText)).not.toBeInTheDocument();
 
     fetchMock.heal();
     fireEvent.click(within(alert).getByRole("button", { name: "Erneut versuchen" }));
-    expect(await screen.findByText("Keine Funde")).toBeInTheDocument();
+    expect(await screen.findByText(emptyText)).toBeInTheDocument();
+    expect(screen.getByLabelText("Filter")).toBeInTheDocument();
     expect(screen.queryByTestId("load-error")).toBeNull();
   });
 
@@ -94,6 +96,48 @@ describe("Ladefehler sind keine Entwarnung", () => {
 });
 
 describe("Pentest-Systeme", () => {
+  it("lädt nach einer Werkzeug-Ausnahme alle geöffneten Fundseiten des Servers neu", async () => {
+    window.history.replaceState(null, "", "/ext/shield/soc?tab=quarantine&host=h1");
+    let changed = false;
+    const queries: URLSearchParams[] = [];
+    const posts: unknown[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input.toString(), window.location.origin);
+      const json = (body: unknown) => new Response(JSON.stringify(body));
+      if (url.pathname.endsWith("/findings/pentest-folders")) {
+        posts.push(JSON.parse(init?.body as string));
+        changed = true;
+        return json({ changed: 1 });
+      }
+      if (url.pathname.endsWith("/overview")) return json({ ...OVERVIEW, hosts: [
+        { ...OVERVIEW.hosts[0], os_id: "kali", pentest_system: true, pentest_tools_excluded: changed },
+        OVERVIEW.hosts[1],
+      ] });
+      if (url.pathname.endsWith("/findings-page")) {
+        queries.push(url.searchParams);
+        const older = url.searchParams.get("cursor") === "older";
+        return json({
+          items: [{ id: older ? "f2" : "f1", host_id: "h1", host_name: "pi", path: older ? "/tmp/b" : "/tmp/a",
+            signature: `${older ? "Älter" : "Aktuell"}${changed ? " neu" : ""}`, status: "detected", detected_at: 1 }],
+          total: 2, next_cursor: older ? null : "older", revision: changed ? "2" : "1",
+        });
+      }
+      return json({ hosts: [], runs: [], summary: {} });
+    }));
+    render(<SocPage />);
+    await screen.findByText("Aktuell");
+    fireEvent.click(await screen.findByRole("button", { name: "Ältere anzeigen" }));
+    await screen.findByText("Älter");
+    fireEvent.click(screen.getByRole("button", { name: "Werkzeug-Ordner dieses Systems ausnehmen" }));
+    await screen.findByText("Älter neu");
+    expect(screen.getByText("Aktuell neu")).toBeInTheDocument();
+    expect(screen.getByText("2 von 2 angezeigt")).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Werkzeug-Ordner wieder prüfen" })).toBeInTheDocument();
+    expect(posts).toEqual([{ host_id: "h1", os_id: "kali", enabled: true }]);
+    expect(queries.map((query) => query.get("offset"))).toEqual(["0", "1", "0", "1"]);
+    expect(queries.every((query) => query.get("host") === "h1" && query.get("active") === "true")).toBe(true);
+  });
+
   it("löst die Wächter-Bindung erst nach Bestätigung und bietet danach das Einschalten an", async () => {
     openTab("quarantine");
     const changedAt = "2026-10-16T07:00:00+00:00";
@@ -204,7 +248,7 @@ describe("Pentest-Systeme", () => {
     }));
     render(<SocPage />);
 
-    await screen.findByText("Keine Funde");
+    await screen.findByText(/^Keine offenen Funde und keine Dateien in Quarantäne/);
     expect(screen.getByTestId("host-filter")).toHaveTextContent("Ansicht für pi");
     const label = excluded ? "Werkzeug-Ordner wieder prüfen" : "Werkzeug-Ordner dieses Systems ausnehmen";
     expect(screen.queryByRole("button", { name: label })).toBeNull();
@@ -250,7 +294,7 @@ describe("Pentest-Systeme", () => {
     openTab("quarantine");
     vi.stubGlobal("fetch", mockFetch([]));
     render(<SocPage />);
-    await screen.findByText("Keine Funde");
+    await screen.findByText(/^Keine offenen Funde und keine Dateien in Quarantäne/);
     expect(screen.queryByRole("button", { name: "Werkzeug-Ordner dieses Systems ausnehmen" })).toBeNull();
   });
 

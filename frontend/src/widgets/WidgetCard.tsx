@@ -9,7 +9,7 @@ import { usePages } from "../lib/catalog";
 import { useWsSubscription } from "../lib/ws";
 import { MIN_ROWS, MORE_LINE_PX, capRows, fitCount, rowsToPx, stageFor } from "./fit";
 import { widgetDataQuery } from "./query";
-import type { WidgetDataResponse, WidgetOut } from "./types";
+import type { WidgetOut } from "./types";
 import {
   ActionsView,
   ChartView,
@@ -87,7 +87,7 @@ export function WidgetCard({
   // der ganze Inhalt.
   const fitKey = `${dataUpdatedAt}:${errorUpdatedAt}:${width}:${maxRows}:${editing}`;
   const limit = fit?.key === fitKey ? fit.limit : null;
-  const settled = Boolean(response || error);
+  const settled = response !== undefined || error !== null;
   const fitRef = useRef(fit);
   fitRef.current = fit;
 
@@ -212,7 +212,7 @@ export function WidgetCard({
               Fehler im Modul: {error instanceof Error ? error.message : String(error)}
             </p>
           )}
-          {response && renderBody(widget, response)}
+          {response !== undefined && renderBody(widget, response)}
           {hiddenCount > 0 &&
             (pageHref ? (
               <Link to={pageHref} className="mt-2 block text-[12px] leading-5 text-white/50 hover:text-white" data-testid="widget-more">
@@ -228,8 +228,8 @@ export function WidgetCard({
     </div>
   );
 
-  function renderBody(spec: WidgetOut, res: WidgetDataResponse) {
-    if (typeof res !== "object" || res === null || !("data" in res)) {
+  function renderBody(spec: WidgetOut, res: unknown) {
+    if (!res || typeof res !== "object" || !("data" in res)) {
       return <p className="text-sm text-red-400">Fehler im Modul: Die Antwort enthält keine Daten.</p>;
     }
     const { data } = res;

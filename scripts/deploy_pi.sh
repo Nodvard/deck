@@ -2,16 +2,14 @@
 # Nodvard Deck auf einen Raspberry Pi (oder einen anderen Linux-Server) ausliefern, OHNE dort
 # zu bauen.
 #
-# Warum: Der Pi hat 3,7 GB RAM. Ein Docker-Build dort treibt die Last auf 18, lässt
-# den Container über 90 s lang starten und hat schon zu falschen "DEPLOY-FAIL"-
-# Meldungen geführt. Das Image wird deshalb hier auf dem PC gebaut (Docker Desktop
-# mit QEMU für linux/arm64; die Frontend-Stufe läuft nativ, siehe deploy/Dockerfile
-# `FROM --platform=$BUILDPLATFORM`) und fertig auf den Pi kopiert.
+# Das Image auf dem PC bauen und zum Zielrechner kopieren.
 #
 # Aufruf aus dem Repository-Root (Git Bash):
 #   scripts/deploy_pi.sh                 # HEAD bauen, ausliefern, prüfen
 #   scripts/deploy_pi.sh --no-build      # zuletzt gebautes Image erneut ausliefern
 #   PI_HOST=admin@192.168.1.50 scripts/deploy_pi.sh
+#   EXPECTED_REMOVED_EXTENSIONS=network,hello-world scripts/deploy_pi.sh
+#     Bewusst entfallene Speicher-Kennungen. Deck muss ihr Fehlen beim Start bestätigen.
 #
 # Zielrechner und Optionen: als Umgebungsvariablen ODER (bequemer) einmalig in der
 # lokalen, git-ignorierten Datei deploy/.env.deploy (Vorlage: deploy/.env.deploy.example):
@@ -31,9 +29,9 @@
 # mit dem neuen Image und dem alten Volume läuft) -> bis zu 4 Minuten auf /api/v1/health
 # warten -> Image/Volume-Prüfung wiederholen -> Datencheck (/api/v1/auth/bootstrap muss
 # needed=false bleiben, wenn es vorher so war) -> Erweiterungen vergleichen (jeder Start und jedes Ein- oder Ausschalten
-# schreibt die Zeile "Erweiterungen geladen: <Kennungen>" ins Protokoll, die letzte zählt; fehlt nachher eine
-# Erweiterung, die vorher geladen war, ist das ein Fehler wie ein gescheiterter Datencheck, auch wenn sonst nichts
-# meldet, dass sie nicht läuft; kennt der alte Stand die Zeile noch nicht, gibt es nur einen Hinweis) -> Logs auf
+# schreibt "Erweiterungen geladen: <Kennungen>" ins Protokoll, die letzte Zeile zählt. Zuvor geladene Module müssen
+# wieder laufen, auf die Bestätigung neuer Rechte warten oder laut Vorgabe und Deck entfallen sein. Kennt der alte
+# Stand die Zeile noch nicht, gibt es nur einen Hinweis) -> Logs auf
 # Tracebacks prüfen. Scheitert der Start des neuen Images
 # (Migration), antwortet statt der Anwendung die Notseite mit 503 `{"status":"rescue"}`: nie "ok", also Rollback
 # (und ohne die volle Wartezeit). Schlägt etwas
@@ -76,6 +74,7 @@ CONTAINER="${CONTAINER:-deploy-nodvard-deck-1}"
 HEALTH_TIMEOUT_S="${HEALTH_TIMEOUT_S:-240}"
 ROLLBACK_HEALTH_TIMEOUT_S="${ROLLBACK_HEALTH_TIMEOUT_S:-120}"
 LOADED_WAIT_S="${LOADED_WAIT_S:-30}"   # so lange höchstens auf die Zeile "Erweiterungen geladen" des neuen Stands warten
+EXPECTED_REMOVED_EXTENSIONS="${EXPECTED_REMOVED_EXTENSIONS:-}"
 BUILD=1
 for arg in "$@"; do
   case "$arg" in
@@ -92,6 +91,10 @@ SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 "$PI_HOST")
 
 say() { printf '\n== %s ==\n' "$*"; }
 fail() { echo "DEPLOY-FAIL: $*" >&2; exit 1; }
+
+if ! [[ "$EXPECTED_REMOVED_EXTENSIONS" =~ ^([a-z][a-z0-9-]*(,[a-z][a-z0-9-]*)*)?$ ]]; then
+  fail "EXPECTED_REMOVED_EXTENSIONS muss eine durch Kommas getrennte Liste von Speicher-Kennungen sein."
+fi
 
 if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
   echo "Hinweis: Arbeitskopie hat nicht committete Aenderungen; gebaut wird der Arbeitsbaum, nicht $SHA." >&2
@@ -224,7 +227,11 @@ esac
 # Bindestrich, Anfang a-z, durch Komma getrennt; leer = keine). Alles andere gilt als `invalid`, damit nichts
 # Unerwartetes aus der Verbindung je weiterverarbeitet oder ausgegeben wird.
 clean_loaded_answer() {
-  local re='^list=([a-z][a-z0-9-]*(,[a-z][a-z0-9-]*)*)?$'
+  local ids='[a-z][a-z0-9-]*(,[a-z][a-z0-9-]*)*'
+  local re="^list=(${ids})?$"
+  if [ "${2:-}" = "--with-pending" ]; then
+    re="^list=(${ids})?( pending=${ids})?$"
+  fi
   case "$1" in
     none|invalid) printf '%s' "$1" ;;
     *) if [[ "$1" =~ $re ]]; then printf '%s' "$1"; else printf 'invalid'; fi ;;
@@ -257,7 +264,7 @@ boot_state() {
 mig_at() { sed -n '/"last_migration"/,/}/{/"at"/{s/.*"at": *"\([^"]*\)".*/\1/p;q;}}'; }
 
 # Welche Erweiterungen hat der laufende Dienst geladen (letzte Zeile "Erweiterungen geladen: ..." in seinem Protokoll)?
-# Nach dem Umschalten muss jede davon wieder geladen sein. Kennt der alte Stand die Zeile noch nicht (erster Lauf mit
+# Kennt der alte Stand die Zeile noch nicht (erster Lauf mit
 # dieser Prüfung) oder ist sie aus dem Protokoll herausgerollt (Docker behält nur 3 x 10 MB), gibt es nichts zu
 # vergleichen: dann nur ein Hinweis, kein Fehler. Auf einer frischen Maschine (nichts läuft) entfällt es ganz.
 PRE_LOADED=""   # leer = kein Vergleich
@@ -354,7 +361,7 @@ if [ "$HEALTHY" = 1 ] && [ "$PRE_NEEDED" = false ]; then
   fi
 fi
 
-# Erweiterungen: Jede, die vorher geladen war, muss auch im neuen Container geladen sein (neue dazu sind in Ordnung).
+# Zuvor geladene Erweiterungen müssen wieder laufen oder auf die Bestätigung neuer Rechte warten.
 # Die Zeile steht schon vor dem ersten Health-Ok im Protokoll; gewartet wird nur auf die Verzögerung des Docker-Protokolls:
 # höchstens LOADED_WAIT_S, nie über den Rest der Health-Wartezeit hinaus (mindestens 5 s). Fehlt die Zeile ganz, obwohl der alte
 # Stand eine hatte, gilt das wie eine fehlende Erweiterung: Der Vergleich ist dann nicht möglich, und genau so sieht ein
@@ -366,20 +373,44 @@ if [ "$HEALTHY" = 1 ] && [ "$IMAGE_OK" = 1 ] && [ "$DATA_OK" = 1 ] && [ -n "$PRE
   [ "$LOADED_LEFT" -ge 5 ] || LOADED_LEFT=5
   LOADED_SECS="$LOADED_WAIT_S"
   [ "$LOADED_SECS" -le "$LOADED_LEFT" ] || LOADED_SECS="$LOADED_LEFT"
+  LOADED_ARGS=("$LOADED_SECS" --with-pending)
+  [ -z "$EXPECTED_REMOVED_EXTENSIONS" ] || LOADED_ARGS+=(removed)
   POST_LOADED_RC=0
-  POST_LOADED="$(pi_switch loaded "$LOADED_SECS")" || POST_LOADED_RC=$?
+  POST_LOADED="$(pi_switch loaded "${LOADED_ARGS[@]}")" || POST_LOADED_RC=$?
   if [ "$POST_LOADED_RC" != 0 ]; then
     fail "Die geladenen Erweiterungen des neuen Stands liessen sich nicht lesen (Verbindung abgerissen? Code $POST_LOADED_RC), der Zustand ist unklar. KEIN automatischer Rollback. Bitte auf dem Pi pruefen: bash pi_switch.sh loaded; docker logs $CONTAINER 2>&1 | grep 'Erweiterungen geladen'; bash pi_switch.sh verify"
   fi
-  POST_LOADED="$(clean_loaded_answer "$POST_LOADED")"
+  POST_REMOVED=""
+  if [ -n "$EXPECTED_REMOVED_EXTENSIONS" ] && [[ "$POST_LOADED" == list=*'|removed='* ]]; then
+    POST_REMOVED="$(clean_loaded_answer "list=${POST_LOADED#*|removed=}")"
+    case "$POST_REMOVED" in list=*) POST_REMOVED="${POST_REMOVED#list=}" ;; *) POST_REMOVED="" ;; esac
+    POST_LOADED="${POST_LOADED%%|removed=*}"
+  fi
+  POST_LOADED="$(clean_loaded_answer "$POST_LOADED" --with-pending)"
   case "$POST_LOADED" in
     list=*)
-      LOADED_MISSING="$(missing_ids "$PRE_LOADED" "${POST_LOADED#list=}")"
+      POST_LOADED_IDS="${POST_LOADED%% *}"
+      POST_LOADED_IDS="${POST_LOADED_IDS#list=}"
+      POST_PENDING=""
+      if [[ "$POST_LOADED" == *" pending="* ]]; then
+        POST_PENDING="${POST_LOADED##* pending=}"
+        echo "Berechtigungen bestätigen: $POST_PENDING"
+      fi
+      LOADED_MISSING="$(missing_ids "$PRE_LOADED" "$POST_LOADED_IDS,$POST_PENDING")"
+      LOADED_REMOVED=""
+      if [ -n "$LOADED_MISSING" ] && [ -n "$POST_REMOVED" ]; then
+        UNAPPROVED="$(missing_ids "$LOADED_MISSING" "$EXPECTED_REMOVED_EXTENSIONS")"
+        UNCONFIRMED="$(missing_ids "$LOADED_MISSING" "$POST_REMOVED")"
+        LOADED_REMOVED="$(missing_ids "$LOADED_MISSING" "$UNAPPROVED,$UNCONFIRMED")"
+        LOADED_MISSING="$(missing_ids "$LOADED_MISSING" "$LOADED_REMOVED")"
+        [ -z "$LOADED_REMOVED" ] || echo "Erwartet entfallene Erweiterungen: $LOADED_REMOVED"
+      fi
       if [ -n "$LOADED_MISSING" ]; then
         LOADED_OK=0
-        echo "Erweiterungen: Vorher geladen, jetzt nicht mehr: $LOADED_MISSING (vorher: $PRE_LOADED; jetzt: ${POST_LOADED#list=})." >&2
-        echo "  Soll eine davon mit dem neuen Stand bewusst wegfallen: sie erst in den Einstellungen ausschalten, dann das Deploy wiederholen." >&2
-      else
+        echo "Erweiterungen: Vorher geladen, jetzt nicht mehr: $LOADED_MISSING (vorher: $PRE_LOADED; jetzt: $POST_LOADED_IDS)." >&2
+        echo "  Bewusst entfallene Module beim Deploy mit EXPECTED_REMOVED_EXTENSIONS angeben." >&2
+        echo "  Andere Module, die bewusst wegfallen sollen, erst in den Einstellungen ausschalten und dann das Deploy wiederholen." >&2
+      elif [ -z "$LOADED_REMOVED" ] && [ -z "$POST_PENDING" ]; then
         echo "Erweiterungen ok: alles, was vorher geladen war, ist wieder geladen ($PRE_LOADED)."
       fi
       ;;

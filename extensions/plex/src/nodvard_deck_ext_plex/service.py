@@ -107,7 +107,7 @@ class PlexService:
     ) -> Connection:
         return Connection(
             name=cfg.name, url=cfg.base_url, state=state, message=message, server_name=server_name, version=version,
-            playback_count=None, playbacks=None, libraries=None, latest=None, problems=[],
+            playback_count=None, transcoding_count=None, playbacks=None, libraries=None, libraries_hidden=None, latest=None, problems=[],
         )
 
     async def _load(self, cfg: ConnectionConfig, has_token: bool) -> Connection:
@@ -142,8 +142,10 @@ class PlexService:
             server_name=info.name,
             version=info.version,
             playback_count=None if sessions is None else len(sessions),
+            transcoding_count=None if sessions is None else sum(1 for p in sessions if p.transcoding),
             playbacks=None if sessions is None else sessions[:MAX_PLAYBACKS],
             libraries=None if reading is None else reading.libraries,
+            libraries_hidden=None if reading is None else reading.hidden,
             latest=latest,
             problems=problems,
         )
@@ -221,5 +223,5 @@ class PlexService:
         summary = Summary(connections=len(connections), playing=0, transcoding=0)
         for connection in connections:
             summary.playing += connection.playback_count or 0
-            summary.transcoding += sum(1 for p in connection.playbacks or [] if p.transcoding)
+            summary.transcoding += connection.transcoding_count or 0
         return Overview(connections=connections, summary=summary)

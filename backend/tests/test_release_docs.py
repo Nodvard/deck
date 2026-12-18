@@ -47,6 +47,7 @@ def test_changelog_has_section_for_current_version():
 
 def test_docs_index_links_current_release_notes():
     rows = [line for line in _read(DOCS / "README.md").splitlines() if "release-notes/" in line]
+    assert len(rows) == 1
     current = [
         row for row in rows
         if row.startswith(f"| [en/release-notes/{__version__}.md](en/release-notes/{__version__}.md)")
@@ -81,7 +82,7 @@ def test_troubleshooting_counts_match_and_name_no_phone_app(guide, intro, row):
     numbers = [int(number) for number in re.findall(r"^## (\d+)\. ", text, flags=re.MULTILINE)]
     assert numbers == list(range(1, len(numbers) + 1))
     assert int(re.search(intro, text).group(1)) == len(numbers)
-    assert int(re.search(row, _read(DOCS / "README.md")).group(1)) == len(numbers)
+    assert re.findall(row, _read(DOCS / "README.md")) == [str(len(numbers))]
     # Eine eigene Handy-App ist nicht veröffentlicht, die Fehlersuche darf kein App-Update empfehlen.
     assert not re.search(r"Smartphone-App|App-Fassung|mobilen App|mobile application|app builds", text, flags=re.IGNORECASE)
 
@@ -212,6 +213,46 @@ def test_dock_release_0152_notes_use_a_dock_title():
     paragraphs = _read(DOCS / "release-notes" / "dock-0.15.2.md").split("\n\n")
     assert paragraphs[2] == "Korrekturen für Dock-Oberfläche und Sicherheit"
     assert release.title not in paragraphs
+
+
+@pytest.mark.parametrize(("language", "heading", "proposal", "action"), [
+    ("", "Was du tun musst", "Offene Git-Einspielvorschläge", "erstelle sie nach dem Update erneut"),
+    ("en", "What you need to do", "Open Git apply proposals", "recreate them after updating"),
+], ids=["deutsch", "englisch"])
+def test_release_0153_explains_how_to_continue_open_git_proposals(language, heading, proposal, action):
+    notes = _read(DOCS / language / "release-notes" / "0.15.3.md")
+    steps = notes.split(f"### {heading}\n", 1)[1].split("\n### ", 1)[0]
+    point, = (line for line in _points(steps) if proposal in line)
+    assert action in point
+
+
+def _release_0153_notes(path):
+    text = _read(REPO_ROOT / path)
+    if path == "CHANGELOG.md":
+        return text.split("## [0.15.3]", 1)[1].split("## [", 1)[0]
+    return text
+
+
+@pytest.mark.parametrize(("path", "skipped", "findings", "error"), [
+    ("docs/release-notes/0.15.3.md", "überspringt übergroße", "verwertbare Funde", "ohne Funde meldet Shield als Fehler"),
+    ("docs/en/release-notes/0.15.3.md", "skips oversized", "keeps usable findings", "reports an error if an incomplete check has no findings"),
+    ("CHANGELOG.md", "skips oversized", "keeps usable findings", "reports an error if an incomplete check has no findings"),
+], ids=["deck-de", "deck-en", "changelog"])
+def test_release_0153_explains_partial_ubuntu_cve_checks(path, skipped, findings, error):
+    points = _points(_release_0153_notes(path))
+    point, = (line for line in points if "Shield" in line and "CVE" in line)
+    assert all(detail in point for detail in (skipped, findings, error))
+
+
+@pytest.mark.parametrize(("path", "linewise", "controls", "cut"), [
+    ("docs/release-notes/0.15.3.md", "zeilenweise", "Steuerzeichen", "gekürzten Zeilen"),
+    ("docs/en/release-notes/0.15.3.md", "one line at a time", "control characters", "truncated lines"),
+    ("CHANGELOG.md", "one line at a time", "control characters", "truncated lines"),
+], ids=["deck-de", "deck-en", "changelog"])
+def test_release_0153_explains_the_scope_of_bot_log_redaction(path, linewise, controls, cut):
+    points = _points(_release_0153_notes(path))
+    point, = (line for line in points if "Bot" in line or "bot live log" in line)
+    assert all(detail in point for detail in (linewise, controls, cut))
 
 
 @pytest.mark.parametrize("path,topic,server,ssh", [

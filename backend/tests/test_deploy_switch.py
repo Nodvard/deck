@@ -50,6 +50,10 @@ needs_gnu_tar = pytest.mark.skipif(not _has_gnu_tar(), reason="braucht GNU tar (
 OLD, NEW, BAD, MID, OLDER, LOOP = "sha256:old", "sha256:new", "sha256:bad", "sha256:mid", "sha256:older", "sha256:loop"
 VOL = "deploy_lattice_data"
 NEW_C = "deploy-nodvard-deck-1"
+NEW_C_ID = "a" * 64
+BACKUP_STOP = f"container stop {NEW_C_ID}"
+BACKUP_START = f"container start {NEW_C_ID}"
+BACKUP_IMAGE_PROBE = "image inspect -f {{.Id}} nodvard-deck:latest"
 PRE_RENAME_C = "deploy-lattice-1"
 UP = "compose -p deploy up -d --no-build"
 # backup.sh und restore.sh fragen das als Erstes ab; es liest nur, darum zählen die Tests die übrigen Aufrufe.
@@ -57,7 +61,7 @@ PRE_RENAME_PROBE = f"container inspect -f {{{{.State.Status}}}} {PRE_RENAME_C}"
 
 # `docker`-Attrappe. Zustand: {"images": {ref: id}, "containers": {name: {"image", "running", ...}}}.
 DOCKER_STUB = r'''#!__PYTHON__
-import json, os, signal, sys
+import json, os, re, signal, sys
 
 if "STUB_STATE" not in os.environ:
     probe = os.path.join(os.path.dirname(__file__), "compose-probe.json")
@@ -78,6 +82,7 @@ with open(STATE, encoding="utf-8") as fh:
     st = json.load(fh)
 args = sys.argv[1:]
 NEW_C = "deploy-nodvard-deck-1"
+NEW_C_ID = "__SERVICE_ID__"
 env = os.environ.get
 
 
@@ -109,6 +114,10 @@ def is_check(a):
     return "-c" in a and ".restore-austausch" in script and "tar xzf -" not in script and ".restore-alt" not in script
 
 
+def is_source_check(a):
+    return "-c" in a and "--entrypoint" in a and a[a.index("--entrypoint") + 1] == "python"
+
+
 def swap_path(volume):
     """PATH fuer das echte Austausch-Skript. STUB_SWAP_FAILS=alt|neu (1 = neu): `mv` scheitert beim Beiseiteschieben der alten
     bzw. beim Einsetzen der neuen Daten, nachdem es den ersten Eintrag schon verschoben hat -- wie ein echter Abbruch mittendrin."""
@@ -136,24 +145,25 @@ def swap_path(volume):
     return shim_dir + os.pathsep + os.environ["PATH"]
 
 
-def helper_container(a):
-    """`compose run` fuer die Hilfscontainer von backup.sh / restore.sh (tar, sh, python). Unbekannte Formen: Exit 0."""
+def helper_container(a, image="nodvard-deck"):
+    """Hilfscontainer für backup.sh und restore.sh (tar, sh, python)."""
     import hashlib, io, stat, subprocess, tarfile, time
 
-    if "nodvard-deck" not in a:
+    if image not in a:
         return
     entry = a[a.index("--entrypoint") + 1] if "--entrypoint" in a else None
     binds = [a[i + 1].split(":") for i, x in enumerate(a) if x == "-v"]
-    cmd = a[a.index("nodvard-deck") + 1:]
+    cmd = a[a.index(image) + 1:]
+    has_tty = "-T" not in a if image == "nodvard-deck" else "-t" in a or "--tty" in a
     # Der Container laeuft als Benutzer 1000: einen root-eigenen Ordner (STUB_ROOT_OWNED_DIR) darf er weder lesen noch beschreiben.
     for src, *_ in binds:
         if env("STUB_ROOT_OWNED_DIR") and src == env("STUB_ROOT_OWNED_DIR"):
             sys.stderr.write("tar: /backup: Cannot open: Permission denied\n")
             sys.exit(2)
-    # Compose meldet auf STDERR; auf stdout steht nur, was der Container ausgibt.
-    sys.stderr.write(" Container deploy-nodvard-deck-run-1  Creating\n Container deploy-nodvard-deck-run-1  Started\n")
+    if image == "nodvard-deck":
+        sys.stderr.write(" Container deploy-nodvard-deck-run-1  Creating\n Container deploy-nodvard-deck-run-1  Started\n")
     if entry == "tar" and cmd[:2] == ["czf", "-"]:
-        if "-T" not in a:  # ohne -T haengt Compose ein TTY an und verfaelscht die Binaerdaten
+        if has_tty:
             sys.stderr.write("the input device is not a TTY\n")
             sys.exit(1)
         if env("STUB_VOLUME"):  # das echte tar gegen den Ersatz-Ordner, mit genau den Optionen des Skripts
@@ -186,7 +196,7 @@ def helper_container(a):
     if entry == "sh" and cmd[:1] == ["-c"] and "tar xzf -" in cmd[1]:
         # Schritt 1 von restore.sh: entpacken. Mit STUB_VOLUME=<Ordner> laeuft das echte Skript gegen diesen Ordner
         # (statt /app/data); ohne bildet die Attrappe nur nach, dass die Datei ankommt.
-        if "-T" not in a:
+        if has_tty:
             sys.stderr.write("the input device is not a TTY\n")
             sys.exit(1)
         if env("STUB_HUP_ON_UNPACK") == "1":  # die SSH-Verbindung reisst mitten im Einspielen ab: SIGHUP an die ganze Gruppe
@@ -234,7 +244,7 @@ def helper_container(a):
         sys.exit(0)
     if entry == "sh" and is_check(cmd):
         # Vorabpruefung (Marke eines unterbrochenen Austauschs): mit STUB_VOLUME das echte Skript, sonst "keine Marke".
-        if "-T" not in a:
+        if has_tty:
             sys.stderr.write("the input device is not a TTY\n")
             sys.exit(1)
         if env("STUB_CHECK_FAILS") == "1":
@@ -245,7 +255,7 @@ def helper_container(a):
         sys.exit(0)
     if entry == "sh" and cmd[:1] == ["-c"] and ".restore-alt" in cmd[1]:
         # Schritt 2 von restore.sh: austauschen (nur Umbenennungen).
-        if "-T" not in a:
+        if has_tty:
             sys.stderr.write("the input device is not a TTY\n")
             sys.exit(1)
         if env("STUB_SIGNAL_ON_SWAP"):  # HUP / INT / TERM waehrend des Austauschs, an die Shell und an diesen Prozess (wie vom Terminal)
@@ -260,9 +270,38 @@ def helper_container(a):
             sys.stderr.write("mv: cannot move: Input/output error\n")
             sys.exit(2)
         sys.exit(0)
+    volume = env("STUB_BACKUP_DATABASES")
+    if entry == "python" and (is_source_check(a) or (volume and cmd[-1] in ("backup-key", "create-backup"))):
+        from pathlib import Path
+
+        volume = Path(volume) if volume else Path(STATE).parent / "data"
+
+        forwarded = {}
+        for i, flag in enumerate(a):
+            if flag == "--env":
+                name, separator, value = a[i + 1].partition("=")
+                value = value if separator else env(name)
+                if value is not None:
+                    forwarded[name] = str(volume) if value == "/app/data" else value.replace("/app/data/", str(volume) + "/", 1)
+        for field in ("DATA_DIR", "DATABASE_URL", "MASTER_KEY_PATH", "VAULT_KEYRING_PATH", "EXT_DATA_DIR", "JWT_SECRET_PATH", "JWT_SECRET"):
+            os.environ.pop("NODVARD_DECK_" + field, None)
+            os.environ.pop("LATTICE_" + field, None)
+        os.environ.update(forwarded)
+        os.chdir(volume.parent)
+        if is_source_check(a):
+            exec(cmd[1].replace('Path("/app/data")', f"Path({str(volume)!r})"), {})
+            sys.exit(0)
+
+        from unittest.mock import patch
+
+        from nodvard_deck import admin
+        from nodvard_deck.config import Settings
+
+        with patch.object(admin, "drop_root_to_data_owner"):
+            sys.exit(admin.main([cmd[-1]], Settings(_env_file=None, data_dir=volume)))
     if entry == "python" and "backup-key" in cmd:
         # STUB_BACKUP_KEY: leer = kein Schluessel, `alt` = Image ohne den Befehl, `kaputt` = DB unlesbar, sonst key_id.
-        if "-T" not in a:
+        if has_tty:
             sys.stderr.write("the input device is not a TTY\n")
             sys.exit(1)
         key = env("STUB_BACKUP_KEY", "")
@@ -275,7 +314,7 @@ def helper_container(a):
         sys.stdout.write(("schluessel " + key if key else "kein-schluessel") + "\n")
         sys.exit(0)
     if entry == "python" and "create-backup" in cmd:
-        if "-T" not in a:
+        if has_tty:
             sys.stderr.write("the input device is not a TTY\n")
             sys.exit(1)
         data = b"NODVARD-DECK-BACKUP/1\n" + b'{"mode": "schluessel"}\n' + os.urandom(4096)
@@ -321,7 +360,7 @@ elif cmd == "image" and rest and rest[0] == "inspect":
         sys.exit(1)
     out(st["images"][ref] if fmt else json.dumps([{"Id": st["images"][ref]}]))
 elif cmd == "container" and rest and rest[0] == "inspect":
-    name = rest[-1]
+    name = NEW_C if rest[-1] == NEW_C_ID else rest[-1]
     fmt = fmt_of(rest)
     if name not in st["containers"]:
         sys.stderr.write("Error: No such container: %s\n" % name)
@@ -329,8 +368,41 @@ elif cmd == "container" and rest and rest[0] == "inspect":
     c = st["containers"][name]
     if fmt and ".Created" in fmt:
         out(env("STUB_CREATED", "2026-10-02T03:00:00.123456789Z"))
-    elif fmt and "Mounts" in fmt:
+    elif fmt == (
+        '{{range .Mounts}}{{json .Destination}} {{.Type}}{{if .Name}} {{.Name}}{{end}}{{println}}{{end}}'
+        '{{range $path, $_ := .HostConfig.Tmpfs}}{{json $path}} tmpfs{{println}}{{end}}'
+        '{{range .HostConfig.Mounts}}{{if and .VolumeOptions .VolumeOptions.Subpath}}'
+        '{{json .Target}} volume-subpath{{println}}{{end}}{{end}}'
+    ):
+        mounts = [{"Type": "volume", "Name": c.get("volume", "deploy_lattice_data"), "Destination": "/app/data"}]
+        for mount in [*mounts, *c.get("mounts", [])]:
+            name = " " + mount["Name"] if mount.get("Name") else ""
+            out(f'{json.dumps(mount["Destination"], ensure_ascii=False)} {mount["Type"]}{name}')
+        config = c.get("host_config", {})
+        for dest in config.get("Tmpfs", {}):
+            out(f'{json.dumps(dest, ensure_ascii=False)} tmpfs')
+        for mount in config.get("Mounts", []):
+            if mount.get("VolumeOptions", {}).get("Subpath"):
+                out(f'{json.dumps(mount["Target"], ensure_ascii=False)} volume-subpath')
+    elif fmt == '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{.Name}}{{end}}{{end}}':
         out(c.get("volume", "deploy_lattice_data"))
+    elif fmt and "Mounts" in fmt:
+        sys.exit("docker-Attrappe: unbekanntes Format für Einbindungen")
+    elif fmt == "{{.Config.WorkingDir}}.":
+        out(c.get("working_dir", "/app") + ".")
+    elif fmt and ".Config.Env" in fmt:
+        name = re.search(r'"(NODVARD_DECK_[A-Z_]+)"', fmt).group(1)
+        settings = c.get("env", {})
+        value = c.get(name.removeprefix("NODVARD_DECK_").lower())
+        if value is not None:
+            settings = {name: value, **settings}
+        if '(lower (index (split' in fmt:
+            matches = [f"{n}={v}" for n, v in settings.items() if n.lower() == name.lower()]
+            if name == "NODVARD_DECK_JWT_SECRET" and "=aus-umgebung" in fmt:
+                matches = [name + ("=aus-umgebung" if entry.partition("=")[2] else "=") for entry in matches]
+            out(("!" if len(matches) > 1 else "".join(matches)) + ".")
+        else:
+            out((f"{name}={settings[name]}" if name in settings else "") + ".")
     elif fmt and "Restarting" in fmt:
         out("true" if c.get("restarting") else "false")
     elif fmt and "Status" in fmt:
@@ -339,6 +411,27 @@ elif cmd == "container" and rest and rest[0] == "inspect":
         out(c["image"])
     else:
         out(json.dumps([c]))
+elif cmd == "container" and rest and rest[0] == "ls":
+    filters = {rest[i + 1] for i, flag in enumerate(rest) if flag == "--filter"}
+    if filters != {"label=com.docker.compose.project=deploy", "label=com.docker.compose.service=nodvard-deck",
+                   "label=com.docker.compose.oneoff=False"}:
+        sys.exit("docker-Attrappe: Container-Auswahl ohne passende Compose-Labels")
+    if NEW_C in st["containers"]:
+        out(NEW_C_ID)
+elif cmd == "container" and rest and rest[0] in ("stop", "start"):
+    if rest[1:] != [NEW_C_ID] or NEW_C not in st["containers"]:
+        sys.exit("docker-Attrappe: unbekannte Container-ID")
+    st["containers"][NEW_C]["running"] = rest[0] == "start"
+    save()
+elif cmd == "run":
+    image = st["images"].get("nodvard-deck:latest")
+    mount = "type=volume,source=deploy_lattice_data,target=/app/data,volume-nocopy"
+    if image not in rest or mount not in rest or "--pull" not in rest or rest[rest.index("--pull") + 1] != "never":
+        sys.exit("docker-Attrappe: Hilfscontainer ohne lokales Image oder Datenvolume")
+    if env("STUB_RUN_FAILS") == "1" and not is_check(rest) and not is_source_check(rest) and "backup-key" not in rest:
+        sys.exit(1)
+    helper_container(rest, image)
+    sys.exit(0)
 elif cmd == "tag":
     src, dst = rest
     if src not in st["images"]:
@@ -557,7 +650,7 @@ class Machine:
         self.env_file = tmp_path / "deploy.env"
         self.bin = tmp_path / "bin"
         self.bin.mkdir()
-        _executable(self.bin / "docker", DOCKER_STUB.replace("__PYTHON__", sys.executable))
+        _executable(self.bin / "docker", DOCKER_STUB.replace("__PYTHON__", sys.executable).replace("__SERVICE_ID__", NEW_C_ID))
         _executable(self.bin / "curl", CURL_STUB.replace("__PYTHON__", sys.executable))
         # Ein echtes `sync` ohne Ziel (Austausch-Schritt von restore.sh) wartet, bis alle Dateisysteme geschrieben sind.
         # In der vollen Test-Suite schreiben gleichzeitig viele andere Tests, dann dauert das so lange, dass Läufe an ihre
@@ -1792,7 +1885,7 @@ def test_backup_and_restore_refuse_while_the_container_from_before_0_6_runs(
     assert result.returncode != 0
     assert "vor Version 0.6" in result.stderr and "v0.11.1" in result.stderr
     assert machine.containers[PRE_RENAME_C]["running"] is True
-    assert not any(c.startswith(("stop", "start", "compose")) for c in machine.calls), machine.calls
+    assert not any(c.startswith(("container stop", "container start", "run ", "compose ")) for c in machine.calls), machine.calls
     assert not target.exists(), "kein Zielordner angelegt"
 
 
@@ -1807,7 +1900,7 @@ def test_backup_and_restore_refuse_a_stopped_container_from_before_0_6_without_t
     args = (str(tmp_path),) if script == "backup.sh" else (str(archive),)
     result = backup_env(script, *args, stdin="y\n")
     assert result.returncode != 0 and "vor Version 0.6" in result.stderr
-    assert not any(c.startswith(("stop", "start", "compose")) for c in machine.calls), machine.calls
+    assert not any(c.startswith(("container stop", "container start", "run ", "compose ")) for c in machine.calls), machine.calls
 
 
 @needs_bash
@@ -1845,8 +1938,10 @@ def test_backup_and_restore_keep_their_old_behaviour_when_only_the_new_service_r
     result = backup_env(script, *args, stdin="y\n")
     assert result.returncode == 0, result.stdout + result.stderr
     calls = machine.calls
-    assert not any(c.startswith("stop") for c in calls)
-    assert calls.index("compose -p deploy stop nodvard-deck") < calls.index(_run_call(machine)) < calls.index("compose -p deploy start nodvard-deck")
+    stop, start = (BACKUP_STOP, BACKUP_START) if script == "backup.sh" else (
+        "compose -p deploy stop nodvard-deck", "compose -p deploy start nodvard-deck",
+    )
+    assert calls.index(stop) < calls.index(_run_call(machine)) < calls.index(start)
 
 
 @needs_bash
@@ -1871,7 +1966,7 @@ def test_backup_and_restore_helper_container_runs_as_the_image_user_not_as_root(
     _write_archive(archive)
     args = (str(tmp_path),) if script == "backup.sh" else (str(archive),)
     assert backup_env(script, *args, stdin="y\n").returncode == 0
-    runs = [c for c in machine.calls if c.startswith("compose -p deploy run")]
+    runs = [c for c in machine.calls if _is_run_call(c)]
     assert runs and all("--user 1000:1000" in c for c in runs), runs
 
 
@@ -1886,28 +1981,34 @@ def _backups_in(directory: Path) -> list[Path]:
     return sorted(directory.iterdir()) if directory.exists() else []
 
 
+def _is_run_call(call: str) -> bool:
+    return call.startswith(("run ", "compose -p deploy run "))
+
+
 def _is_check_call(call: str) -> bool:
     """Die Vorabpruefung auf die Marke eines unterbrochenen Austauschs (aendert nichts)."""
-    return call.startswith("compose -p deploy run") and ".restore-austausch" in call and "exit 3" in call and "tar xzf -" not in call
+    return _is_run_call(call) and ".restore-austausch" in call and "exit 3" in call and "tar xzf -" not in call
 
 
 def _is_key_call(call: str) -> bool:
     """Die Frage von backup.sh nach dem Sicherungsschluessel (aendert nichts)."""
-    return call.startswith("compose -p deploy run") and "nodvard_deck.admin backup-key" in call
+    return _is_run_call(call) and "nodvard_deck.admin backup-key" in call
 
 
 def _run_call(machine: Machine) -> str:
     """Der erste Hilfscontainer, der Daten bewegt (tar bzw. Entpacken), ohne die Vorabpruefungen."""
     return next(
-        c for c in machine.calls if c.startswith("compose -p deploy run") and not _is_check_call(c) and not _is_key_call(c)
+        c for c in machine.calls if _is_run_call(c) and not _is_check_call(c) and not _is_key_call(c)
+        and not ("--entrypoint python" in c and " -c " in c)
     )
 
 
 @needs_bash
-def test_backup_streams_tar_over_stdout_and_the_host_shell_creates_the_file(machine, backup_env, tmp_path):
+@pytest.mark.parametrize("env", [{}, {"POSIXLY_CORRECT": "1"}], ids=["standard", "posixly-correct"])
+def test_backup_streams_tar_over_stdout_and_the_host_shell_creates_the_file(machine, backup_env, tmp_path, env):
     _up(machine)
     out = tmp_path / "sicherungen"
-    result = backup_env("backup.sh", str(out))
+    result = backup_env("backup.sh", str(out), **env)
     assert result.returncode == 0, result.stdout + result.stderr
     files = _backups_in(out)
     assert len(files) == 1 and files[0].name.startswith("nodvard-deck-backup-") and files[0].name.endswith(".tar.gz"), files
@@ -1916,12 +2017,14 @@ def test_backup_streams_tar_over_stdout_and_the_host_shell_creates_the_file(mach
         assert {"./lattice.db", "./jwt_secret.key"} <= set(tf.getnames())
     call = _run_call(machine)
     # Container schreibt nach stdout (`czf -`, ohne TTY), der Zielordner wird NICHT in den Container eingebunden.
-    assert " -T " in call and "--entrypoint tar" in call and "--user 1000:1000" in call
+    assert not {"-t", "--tty"}.intersection(call.split())
+    assert "--log-driver none" in call
+    assert "--entrypoint tar" in call and "--user 1000:1000" in call
     assert "czf - --exclude=./.restore-neu --exclude=./.restore-alt* --exclude=./.restore-austausch* -C /app/data ." in call
     assert " -v " not in call and "/backup" not in call, call
     # Dienst: erst stoppen, dann sichern, dann wieder starten.
     calls = machine.calls
-    assert calls.index("compose -p deploy stop nodvard-deck") < calls.index(call) < calls.index("compose -p deploy start nodvard-deck")
+    assert calls.index(BACKUP_STOP) < calls.index(call) < calls.index(BACKUP_START)
 
 
 @needs_bash
@@ -1948,7 +2051,35 @@ def test_backup_file_is_private_even_when_the_callers_umask_is_open(machine, tmp
     assert result.returncode == 0, result.stdout + result.stderr
     (archive,) = _backups_in(out)
     assert stat.S_IMODE(archive.stat().st_mode) == 0o600
-    assert not list(out.glob("*.partial"))
+
+
+@needs_bash
+@pytest.mark.skipif(shutil.which("setfacl") is None, reason="braucht setfacl für POSIX-ACLs")
+def test_backup_file_is_private_with_an_inherited_acl(machine, backup_env, tmp_path):
+    _up(machine)
+    out = tmp_path / "ziel"
+    out.mkdir()
+    subprocess.run(["setfacl", "-m", "d:g::r-x", str(out)], check=True, timeout=5)
+
+    result = backup_env("backup.sh", str(out))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    (archive,) = _backups_in(out)
+    assert stat.S_IMODE(archive.stat().st_mode) == 0o600
+
+
+@needs_bash
+def test_backup_stops_before_writing_if_file_permissions_cannot_be_set(machine, backup_env, tmp_path):
+    _up(machine)
+    _wrap(machine, "chmod", 'if [ "$1" = 0600 ] || [ "${2:-}" = 0600 ]; then exit 1; fi')
+    out = tmp_path / "ziel"
+
+    result = backup_env("backup.sh", str(out))
+
+    assert result.returncode == 1 and "Fertig:" not in result.stdout
+    assert list(out.iterdir()) == []
+    assert not any(_is_run_call(c) for c in machine.calls)
+    assert machine.containers[NEW_C]["running"] is True
 
 
 @needs_bash
@@ -1965,7 +2096,7 @@ def test_backup_that_goes_wrong_leaves_no_file_behind_and_still_starts_the_servi
     assert "FEHLER" in result.stderr
     assert "Fertig" not in result.stdout
     assert _backups_in(out) == [], "weder eine fertige noch eine halbe Datei"
-    assert "compose -p deploy start nodvard-deck" in machine.calls, "der Dienst laeuft danach wieder"
+    assert BACKUP_START in machine.calls, "der Dienst laeuft danach wieder"
     assert machine.containers[NEW_C]["running"] is True
 
 
@@ -1997,20 +2128,310 @@ def test_backup_with_a_key_writes_an_encrypted_backup_instead_of_a_tar(machine, 
     assert "0123456789abcdef" in result.stdout and "WARNUNG" not in result.stderr
     call = _run_call(machine)
     assert "--entrypoint python" in call and "nodvard_deck.admin create-backup" in call
-    assert " -T " in call and "--user 1000:1000" in call and " -v " not in call
+    assert not {"-t", "--tty"}.intersection(call.split())
+    assert "--user 1000:1000" in call and " -v " not in call
     assert not any("--entrypoint tar" in c for c in machine.calls)
     # Erst fragen (vor dem Anhalten), dann stoppen, sichern, wieder starten.
     calls = machine.calls
     key_call = next(c for c in calls if _is_key_call(c))
-    assert calls.index(key_call) < calls.index("compose -p deploy stop nodvard-deck") < calls.index(call)
-    assert calls.index(call) < calls.index("compose -p deploy start nodvard-deck")
+    assert calls.index(key_call) < calls.index(BACKUP_STOP) < calls.index(call) < calls.index(BACKUP_START)
 
 
 @needs_bash
-@pytest.mark.parametrize(("key", "reason"), [("", "kein Sicherungsschluessel"), ("alt", "aeltere Version")])
-def test_backup_without_a_usable_key_writes_the_tar_and_warns(machine, backup_env, tmp_path, key, reason):
-    # Kein Schluessel eingerichtet, oder ein Image, das `backup-key` noch nicht kennt: weiter tar.gz, aber mit Warnung.
+@pytest.mark.parametrize(("database", "master_override", "keyring_override", "ext_data_dir", "env_case"), [
+    ("custom", True, True, "/app/data/Module=aktiv", str.upper),
+    ("custom", False, False, "./data/Module=aktiv", str.upper),
+    ("custom", True, True, "/app/data/Module=aktiv", str.lower),
+    ("custom", True, True, "./data/Module=aktiv", str.title),
+    ("default", False, False, None, str.upper),
+    ("default", True, False, None, str.upper),
+    ("default", False, True, None, str.upper),
+    ("missing", True, True, None, str.lower),
+    ("empty", False, False, None, str.lower),
+])
+def test_backup_uses_the_service_database_and_keys(
+    machine, backup_env, tmp_path, database, master_override, keyring_override, ext_data_dir, env_case,
+):
+    _check_backup_sources(machine, backup_env, tmp_path, database, master_override, keyring_override, ext_data_dir, env_case)
+
+
+def _check_backup_sources(
+    machine, backup_env, tmp_path, database, master_override, keyring_override, ext_data_dir, env_case, *,
+    jwt_env=None, jwt_path="/app/data/jwt-instance.key",
+):
+    from sqlalchemy import create_engine
+
+    from nodvard_deck.core.backup import container, crypto
+    from nodvard_deck.models import Setting
+
+    volume = tmp_path / "data"
+    volume.mkdir()
+    database_name = "lattice.db" if database == "default" else "Deck Daten=aktiv.db"
+    master_key_name = "Tresor Master=aktiv.key" if master_override else "master.key"
+    keyring_name = "Tresor Schlüsselbund=aktiv.json" if keyring_override else "vault_keyring.json"
+    master_key = os.urandom(44)
+    keyring = b'{"fixture": "Schluesselbund"}'
+    jwt_key = os.urandom(44)
+    (volume / master_key_name).write_bytes(master_key)
+    (volume / keyring_name).write_bytes(keyring)
+    (volume / "jwt_secret.key").write_bytes(b"alter Anmeldeschluessel")
+    (volume / "jwt-instance.key").write_bytes(jwt_key)
+    module_root = volume / (Path(ext_data_dir).name if ext_data_dir else "ext")
+    script = module_root / "scripts" / "wartung.sh"
+    script.parent.mkdir(parents=True)
+    script.write_bytes(b"echo wartung\n")
+    identity = crypto.identity_string(os.urandom(32))
+    recipient = crypto.recipient_of(identity)
+    key = {"recipient": recipient, "key_id": crypto.key_id_of(recipient), "kdf": crypto.KdfParams.new().to_dict()}
+    old_recipient = crypto.recipient_of(crypto.identity_string(os.urandom(32)))
+    old_key = {**key, "recipient": old_recipient, "key_id": crypto.key_id_of(old_recipient)}
+    database_exists = database in ("custom", "default")
+    database_names = {"lattice.db", database_name} if database_exists else {"lattice.db"}
+    for name in database_names:
+        engine = create_engine(f"sqlite:///{volume / name}")
+        try:
+            with engine.begin() as conn:
+                Setting.__table__.create(conn)
+                if name == database_name or database == "custom":
+                    conn.execute(Setting.__table__.insert().values(
+                        key="backup.key", value={"value": key if name == database_name else old_key},
+                    ))
+        finally:
+            engine.dispose()
+    database_url = {"default": None, "empty": ""}.get(database, f"sqlite+aiosqlite:////app/data/{database_name}")
+    settings = {
+        "DATABASE_URL": database_url,
+        "MASTER_KEY_PATH": f"/app/data/{master_key_name}" if master_override else None,
+        "VAULT_KEYRING_PATH": f"./data/{keyring_name}" if keyring_override else None,
+        "EXT_DATA_DIR": ext_data_dir,
+        "JWT_SECRET_PATH": jwt_path,
+        "JWT_SECRET": jwt_env,
+    }
+    service_env = {env_case(f"NODVARD_DECK_{name}"): value for name, value in settings.items() if value is not None}
+    machine.set(images={"nodvard-deck:latest": NEW}, containers={NEW_C: _running(NEW, env=service_env)})
+    out = tmp_path / "sicherungen"
+
+    result = backup_env("backup.sh", str(out), STUB_BACKUP_DATABASES=str(volume))
+    if jwt_env:
+        assert jwt_env not in result.stdout + result.stderr
+        assert all(jwt_env not in call for call in machine.calls)
+
+    if database_exists:
+        assert result.returncode == 0, result.stdout + result.stderr
+        (archive,) = _backups_in(out)
+        assert archive.suffix == ".ndbak"
+        assert key["key_id"] in result.stdout
+        restored = tmp_path / "entpackt"
+        restored.mkdir()
+        with archive.open("rb") as stream:
+            container.read_backup(stream, identity, restored)
+        assert (restored / "files" / "master.key").read_bytes() == master_key
+        assert (restored / "files" / "vault_keyring.json").read_bytes() == keyring
+        restored_jwt = restored / "files" / "jwt_secret.key"
+        if jwt_env:
+            assert not restored_jwt.exists()
+        else:
+            assert restored_jwt.read_bytes() == jwt_key
+        assert (restored / "files" / "ext" / "scripts" / "wartung.sh").read_bytes() == script.read_bytes()
+    else:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert BACKUP_STOP not in machine.calls
+        assert _backups_in(out) == []
+
+
+@needs_bash
+@pytest.mark.parametrize("jwt_path", ["/app/data/jwt-instance.key", "/etc/deck/jwt.key"])
+def test_backup_ignores_jwt_file_when_service_uses_environment(machine, backup_env, tmp_path, jwt_path):
+    _check_backup_sources(
+        machine, backup_env, tmp_path, "default", False, False, None, str.lower,
+        jwt_env="test-jwt-from-environment", jwt_path=jwt_path,
+    )
+
+
+@pytest.mark.parametrize("jwt_env", ["", "test-jwt-from-environment"])
+def test_backup_source_check_only_requires_an_active_jwt_file(tmp_path, monkeypatch, jwt_env):
+    script = (ROOT / "deploy" / "backup.sh").read_text(encoding="utf-8")
+    check = script.split("CHECK_SOURCES='", 1)[1].split("\n'", 1)[0]
+    monkeypatch.chdir(tmp_path)
+    volume = tmp_path / "data"
+    volume.mkdir()
+    monkeypatch.setenv("NODVARD_DECK_JWT_SECRET", jwt_env)
+    monkeypatch.setenv("NODVARD_DECK_JWT_SECRET_PATH", str(tmp_path / "unused.key"))
+
+    check = check.replace('Path("/app/data")', f"Path({str(volume)!r})")
+    if jwt_env:
+        exec(check, {})
+    else:
+        with pytest.raises(SystemExit, match="NODVARD_DECK_JWT_SECRET_PATH"):
+            exec(check, {})
+
+
+@needs_bash
+def test_backup_refuses_conflicting_spellings_of_a_setting(machine, backup_env, tmp_path):
+    setting = "NODVARD_DECK_DATABASE_URL"
+    machine.set(images={"nodvard-deck:latest": NEW}, containers={NEW_C: _running(NEW, env={
+        setting: "sqlite+aiosqlite:////app/data/lattice.db",
+        setting.lower(): "sqlite+aiosqlite:////app/data/aktiv.db",
+    })})
+    out = tmp_path / "sicherungen"
+
+    result = backup_env("backup.sh", str(out), STUB_BACKUP_KEY="test-key")
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert setting in result.stderr
+    assert not any(_is_run_call(call) for call in machine.calls)
+    assert BACKUP_STOP not in machine.calls and BACKUP_START not in machine.calls
+    assert not out.exists()
+
+
+@needs_bash
+@pytest.mark.parametrize(("setting", "path", "mount"), [
+    ("EXT_DATA_DIR", "/moduldaten", "/moduldaten"),
+    ("EXT_DATA_DIR", "./moduldaten", "/app/moduldaten"),
+    ("EXT_DATA_DIR", "/app/data/../data-alt/ext", "/app/data-alt"),
+    ("EXT_DATA_DIR", "/app/data\n", "/app/data\n"),
+    ("MASTER_KEY_PATH", "/tresor/master.key", "/tresor"),
+    ("VAULT_KEYRING_PATH", "/tresor/vault_keyring.json", "/tresor"),
+    ("JWT_SECRET_PATH", "/tresor/jwt_secret.key", "/tresor"),
+    ("DATABASE_URL", "sqlite+aiosqlite:////datenbank/aktiv.db", "/datenbank"),
+    ("DATA_DIR", "/zustand", "/zustand"),
+])
+@pytest.mark.parametrize("key", ["test-key", ""])
+def test_backup_refuses_sources_outside_the_data_volume(machine, backup_env, tmp_path, setting, path, mount, key):
+    setting = f"NODVARD_DECK_{setting}"
+    machine.set(images={"nodvard-deck:latest": NEW}, containers={
+        NEW_C: _running(NEW, env={setting.lower(): path}, mounts=[{"Type": "bind", "Destination": mount}]),
+    })
+    out = tmp_path / "sicherungen"
+
+    result = backup_env("backup.sh", str(out), STUB_BACKUP_KEY=key)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert setting in result.stderr and "/app/data" in result.stderr
+    assert "Fertig:" not in result.stdout and _backups_in(out) == []
+    assert not any(_is_key_call(call) for call in machine.calls)
+    assert BACKUP_STOP not in machine.calls and BACKUP_START not in machine.calls
+
+
+@needs_bash
+def test_backup_refuses_a_service_workdir_that_changes_relative_paths(machine, backup_env, tmp_path):
+    machine.set(images={"nodvard-deck:latest": NEW}, containers={NEW_C: _running(NEW, working_dir="/app/andere")})
+
+    result = backup_env("backup.sh", str(tmp_path / "sicherungen"), STUB_BACKUP_KEY="test-key")
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Arbeitsverzeichnis" in result.stderr
+    assert not any(_is_run_call(call) for call in machine.calls)
+    assert BACKUP_STOP not in machine.calls and BACKUP_START not in machine.calls
+
+
+@needs_bash
+@pytest.mark.parametrize("inside_volume", [False, True])
+def test_backup_refuses_linked_module_roots(machine, backup_env, tmp_path, inside_volume):
+    volume = tmp_path / "data"
+    volume.mkdir()
+    target = (volume if inside_volume else tmp_path) / "module"
+    target.mkdir()
+    (volume / "ext").symlink_to(target, target_is_directory=True)
     _up(machine)
+    out = tmp_path / "sicherungen"
+
+    result = backup_env("backup.sh", str(out), STUB_BACKUP_KEY="test-key")
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "NODVARD_DECK_EXT_DATA_DIR" in result.stderr
+    assert _backups_in(out) == []
+    assert BACKUP_STOP not in machine.calls and BACKUP_START not in machine.calls
+
+
+@needs_bash
+@pytest.mark.parametrize(("destination", "blocked"), [
+    ("/app/.env", True), ("/app", True), ("/", True), ("/app/frontend/dist", False),
+    ("/app/data-old", False), ('/tmp/andere\n"/app"', False),
+])
+def test_backup_checks_mounts_that_can_supply_dotenv(machine, backup_env, tmp_path, destination, blocked):
+    machine.set(images={"nodvard-deck:latest": NEW}, containers={
+        NEW_C: _running(NEW, mounts=[{"Type": "bind", "Destination": destination}]),
+    })
+    out = tmp_path / "sicherungen"
+
+    result = backup_env("backup.sh", str(out), STUB_BACKUP_KEY="test-key")
+
+    if not blocked:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert BACKUP_STOP in machine.calls
+    else:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "/app/.env" in result.stderr
+        assert not any(_is_run_call(call) for call in machine.calls)
+        assert BACKUP_STOP not in machine.calls
+        assert BACKUP_START not in machine.calls
+        assert not out.exists()
+
+
+@needs_bash
+@pytest.mark.parametrize(("mount_type", "destination", "database"), [
+    ("bind", "/app/data/db", "/app/data/db/lattice.db"),
+    ("volume", "/app/data/lattice.db", None),
+    ("bind", "/app/data/lattice.db-wal", None),
+    ("bind", "/app/data/Tresor Schlüssel\naktiv", None),
+    ("tmpfs", "/app/data/ext", None),
+])
+@pytest.mark.parametrize("key", ["test-key", ""])
+def test_backup_refuses_overlaid_data_before_touching_the_service(
+    machine, backup_env, tmp_path, mount_type, destination, database, key,
+):
+    mount = {"Type": mount_type, "Destination": destination}
+    if mount_type == "volume":
+        mount["Name"] = "extra"
+    machine.set(images={"nodvard-deck:latest": NEW}, containers={
+        NEW_C: _running(
+            NEW, mounts=[mount],
+            database_url=f"sqlite+aiosqlite:///{database}" if database else None,
+        ),
+    })
+    out = tmp_path / "sicherungen"
+
+    result = backup_env("backup.sh", str(out), STUB_BACKUP_KEY=key)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "überlagert /app/data" in result.stderr
+    assert not any(_is_run_call(call) for call in machine.calls)
+    assert BACKUP_STOP not in machine.calls and BACKUP_START not in machine.calls
+    assert not out.exists()
+
+
+@needs_bash
+@pytest.mark.parametrize(("host_config", "expected"), [
+    ({"Tmpfs": {"/app": "rw"}}, "/app/.env"),
+    ({"Tmpfs": {"/app/data": "rw"}}, "überlagert /app/data"),
+    ({"Tmpfs": {"/app/data/ext": "rw"}}, "überlagert /app/data"),
+    ({"Mounts": [{"Type": "volume", "Target": "/app/data", "VolumeOptions": {"Subpath": "instance"}}]}, "überlagert /app/data"),
+])
+def test_backup_refuses_overlaid_paths_from_host_config(machine, backup_env, tmp_path, host_config, expected):
+    machine.set(images={"nodvard-deck:latest": NEW}, containers={NEW_C: _running(NEW, host_config=host_config)})
+    out = tmp_path / "sicherungen"
+
+    result = backup_env("backup.sh", str(out))
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert expected in result.stderr
+    assert not any(_is_run_call(call) for call in machine.calls)
+    assert BACKUP_STOP not in machine.calls and BACKUP_START not in machine.calls
+    assert not out.exists()
+
+
+@needs_bash
+@pytest.mark.parametrize(("key", "reason", "database_url"), [
+    ("", "kein Sicherungsschluessel", None),
+    ("alt", "aeltere Version", None),
+    ("alt", "aeltere Version", "sqlite+aiosqlite:///./data/lattice.db"),
+    ("alt", "aeltere Version", "sqlite+aiosqlite:///data/lattice.db"),
+    ("alt", "aeltere Version", "sqlite+aiosqlite:////app/data/lattice.db"),
+])
+def test_backup_without_a_usable_key_writes_the_tar_and_warns(machine, backup_env, tmp_path, key, reason, database_url):
+    # Kein Schluessel eingerichtet, oder ein Image, das `backup-key` noch nicht kennt: weiter tar.gz, aber mit Warnung.
+    machine.set(images={"nodvard-deck:latest": NEW}, containers={NEW_C: _running(NEW, database_url=database_url)})
     out = tmp_path / "sicherungen"
     result = backup_env("backup.sh", str(out), STUB_BACKUP_KEY=key)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -2022,16 +2443,20 @@ def test_backup_without_a_usable_key_writes_the_tar_and_warns(machine, backup_en
 
 
 @needs_bash
-def test_backup_that_cannot_ask_for_the_key_stops_nothing(machine, backup_env, tmp_path):
+@pytest.mark.parametrize(("key", "database_url", "error"), [
+    ("kaputt", None, "disk I/O error"),
+    ("alt", "sqlite+aiosqlite:////app/data/eigene.db", "invalid choice"),
+])
+def test_backup_that_cannot_ask_for_the_key_stops_nothing(machine, backup_env, tmp_path, key, database_url, error):
     # Laesst sich nicht feststellen, ob es einen Schluessel gibt, wird nicht still unverschluesselt gesichert.
-    _up(machine)
+    machine.set(images={"nodvard-deck:latest": NEW}, containers={NEW_C: _running(NEW, database_url=database_url)})
     out = tmp_path / "ziel"
-    result = backup_env("backup.sh", str(out), STUB_BACKUP_KEY="kaputt")
+    result = backup_env("backup.sh", str(out), STUB_BACKUP_KEY=key)
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "Sicherungsschluessel" in result.stderr and "disk I/O error" in result.stderr
+    assert "Sicherungsschluessel" in result.stderr and error in result.stderr
     assert "nichts angehalten" in result.stderr
     assert _backups_in(out) == []
-    assert "compose -p deploy stop nodvard-deck" not in machine.calls
+    assert BACKUP_STOP not in machine.calls
     assert machine.containers[NEW_C]["running"] is True
 
 
@@ -2044,7 +2469,7 @@ def test_encrypted_backup_that_goes_wrong_leaves_no_file_and_starts_the_service(
     assert result.returncode != 0, result.stdout + result.stderr
     assert "FEHLER" in result.stderr and "Fertig" not in result.stdout
     assert _backups_in(out) == [], "weder eine fertige noch eine halbe Datei"
-    assert "compose -p deploy start nodvard-deck" in machine.calls
+    assert BACKUP_START in machine.calls
     assert machine.containers[NEW_C]["running"] is True
 
 
@@ -2057,7 +2482,7 @@ def test_backup_into_a_folder_that_cannot_be_written_fails_before_the_service_is
     _executable(machine.bin / "mktemp", '#!/usr/bin/env bash\necho "mktemp: failed to create file via template: Permission denied" >&2\nexit 1\n')
     result = subprocess.run(["bash", str(_script_copy(tmp_path, "backup.sh")), str(out)], env=machine.env(), capture_output=True, text=True, timeout=60, check=False)
     assert result.returncode != 0 and "laesst sich nicht schreiben" in result.stderr and "nichts angehalten" in result.stderr
-    assert not any(c.startswith(("stop", "compose")) for c in machine.calls), machine.calls
+    assert not any(_is_run_call(c) or c.startswith("container stop ") for c in machine.calls), machine.calls
     assert machine.containers[NEW_C]["running"] is True
 
 
@@ -2077,17 +2502,16 @@ def test_backup_whose_cleanup_fails_still_starts_the_service(machine, backup_env
     result = backup_env("backup.sh", str(out), **extra)
     assert result.returncode != 0, result.stdout + result.stderr
     assert "bitte von Hand entfernen" in result.stderr, "ein Hinweis statt eines stillen Abbruchs"
-    assert "compose -p deploy start nodvard-deck" in machine.calls
+    assert BACKUP_START in machine.calls
     assert machine.containers[NEW_C]["running"] is True
-    assert len(list(out.glob("*.partial.*"))) == 1, "die halbe Datei bleibt liegen (rm scheiterte), der Dienst laeuft trotzdem"
-    assert not list(out.glob("*.tar.gz"))
+    (work_dir,) = _backups_in(out)
+    assert (work_dir / "backup.partial").is_file()
 
 
 @needs_bash
 @pytest.mark.parametrize("target_exists", [True, False])
 def test_backup_does_not_follow_links_planted_in_the_target_folder(machine, backup_env, tmp_path, target_exists):
-    # Wer in den Zielordner schreiben darf, legt Links unter den frueher vorhersehbaren Namen ab: root darf dadurch keine
-    # fremde Datei ueberschreiben. Der Zwischenname ist jetzt zufaellig, und umbenannt wird mit `mv -fT` (ersetzt den Link).
+    # Ein Link unter dem Endnamen wird durch die fertige Datei ersetzt. Sein Ziel bleibt unberührt.
     _up(machine)
     _executable(machine.bin / "date", '#!/usr/bin/env bash\necho 20260101-000000\n')
     out = tmp_path / "ziel"
@@ -2109,6 +2533,100 @@ def test_backup_does_not_follow_links_planted_in_the_target_folder(machine, back
 
 
 @needs_bash
+def test_backup_refuses_a_symlink_in_place_of_its_work_directory(machine, backup_env, tmp_path):
+    import shlex
+
+    _up(machine)
+    out = tmp_path / "ziel"
+    out.mkdir()
+    other = tmp_path / "anderer-ordner"
+    other.mkdir(mode=0o700)
+    candidate = out / ".backup.test"
+    candidate.symlink_to(other, target_is_directory=True)
+    _executable(machine.bin / "mktemp", f"#!/usr/bin/env bash\nprintf '%s\\n' {shlex.quote(str(candidate))}\n")
+
+    result = backup_env("backup.sh", str(out))
+
+    assert candidate.is_symlink() and list(other.iterdir()) == []
+    assert result.returncode != 0 and "Fertig:" not in result.stdout
+    assert BACKUP_STOP not in machine.calls
+    assert machine.containers[NEW_C]["running"] is True
+
+
+@needs_bash
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_backup_publishes_from_a_private_directory(machine, backup_env, tmp_path, encrypted):
+    _up(machine)
+    out = tmp_path / "ziel"
+    out.mkdir()
+    out.chmod(0o777)
+    _wrap(machine, "mv", '''
+source_dir=${3%/*}
+target_dir=${4%/*}
+if [ "$source_dir" -ef "$target_dir" ] || [ "$(stat -Lc %a -- "$source_dir")" != 700 ]; then
+    echo "Sicherung liegt beim Umbenennen nicht in einem privaten Verzeichnis." >&2
+    exit 1
+fi
+''')
+
+    result = backup_env("backup.sh", str(out), STUB_BACKUP_KEY="0123456789abcdef" if encrypted else "")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    (archive,) = _backups_in(out)
+    assert f"Fertig: {archive}\n" in result.stdout
+    assert stat.S_IMODE(archive.stat().st_mode) == 0o600
+
+
+@needs_bash
+def test_backup_reports_an_error_if_the_destination_moves_before_publication(machine, backup_env, tmp_path):
+    _up(machine)
+    out = tmp_path / "ziel"
+    moved = tmp_path / "verschoben"
+    out.mkdir()
+    _wrap(machine, "sync", 'mv -- "$STUB_BACKUP_DEST" "$STUB_MOVED_DEST" && mkdir -- "$STUB_BACKUP_DEST"')
+
+    result = backup_env("backup.sh", str(out), STUB_BACKUP_DEST=str(out), STUB_MOVED_DEST=str(moved))
+
+    assert result.returncode == 1 and "Fertig:" not in result.stdout
+    assert "Zielordner" in result.stderr and str(out) in result.stderr
+    assert list(out.iterdir()) == []
+    (archive,) = _backups_in(moved)
+    assert tarfile.is_tarfile(archive)
+    assert machine.containers[NEW_C]["running"] is True
+
+
+@needs_bash
+def test_backup_restarts_the_service_after_the_deploy_directory_moves(machine, backup_env, tmp_path):
+    _up(machine)
+    deploy = _script_copy(tmp_path, "backup.sh").parent
+    moved = tmp_path / "deploy-umgezogen"
+    out = tmp_path / "ziel"
+    _wrap(machine, "sync", 'mv -- "$STUB_DEPLOY_DIR" "$STUB_MOVED_DEPLOY_DIR"')
+
+    result = backup_env("backup.sh", str(out), STUB_DEPLOY_DIR=str(deploy), STUB_MOVED_DEPLOY_DIR=str(moved))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert moved.is_dir()
+    assert not any(call.startswith("compose ") for call in machine.calls)
+    assert machine.calls.index(BACKUP_STOP) < machine.calls.index(BACKUP_START)
+    assert machine.containers[NEW_C]["running"] is True
+
+
+@needs_bash
+@pytest.mark.parametrize("parts", [("ordner\n",), ("elternordner\n", "ordner")], ids=["name", "elternordner"])
+def test_backup_preserves_newlines_in_a_new_destination(machine, backup_env, tmp_path, parts):
+    _up(machine)
+    out = tmp_path.joinpath(*parts)
+
+    result = backup_env("backup.sh", str(out))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    (archive,) = _backups_in(out)
+    assert tarfile.is_tarfile(archive)
+    assert not tmp_path.joinpath(*(part.rstrip("\n") for part in parts)).exists()
+
+
+@needs_bash
 def test_backup_with_a_folder_in_the_place_of_the_final_name_fails_cleanly(machine, backup_env, tmp_path):
     _up(machine)
     _executable(machine.bin / "date", '#!/usr/bin/env bash\necho 20260101-000000\n')
@@ -2124,14 +2642,13 @@ def test_backup_with_a_folder_in_the_place_of_the_final_name_fails_cleanly(machi
 
 @needs_bash
 def test_backup_without_the_image_stops_before_anything_is_changed(machine, backup_env, tmp_path):
-    # Fehlt das Image, wuerde `compose run` es erst bauen -- bei gestopptem Dienst, und mit dem Bauprotokoll auf stdout.
     machine.set(images={}, containers={NEW_C: _running(NEW, volume=VOL)})
     out = tmp_path / "ziel"
     result = backup_env("backup.sh", str(out))
     assert result.returncode != 0 and "nodvard-deck:latest" in result.stderr and "nichts angehalten" in result.stderr
     assert "gibt es hier nicht" in result.stderr and "Docker antwortet nicht" not in result.stderr
     assert machine.all_calls[0] == PRE_RENAME_PROBE
-    assert machine.calls == ["image inspect nodvard-deck:latest", "info"], (
+    assert machine.calls == [BACKUP_IMAGE_PROBE, "info"], (
         "nur Prüfungen: nichts gestoppt, nichts gestartet, nichts gebaut"
     )
     assert machine.containers[NEW_C]["running"] is True
@@ -2160,8 +2677,8 @@ def test_backup_writes_the_file_to_disk_before_it_gets_its_final_name(machine, b
     result = backup_env("backup.sh", str(out))
     assert result.returncode == 0, result.stdout + result.stderr
     steps = trace.read_text(encoding="utf-8").splitlines()
-    syncs = [i for i, s in enumerate(steps) if s.startswith("sync ") and ".partial." in s]
-    renames = [i for i, s in enumerate(steps) if s.startswith("mv -fT ") and ".partial." in s]
+    syncs = [i for i, s in enumerate(steps) if s.startswith("sync ") and ".partial" in s]
+    renames = [i for i, s in enumerate(steps) if s.startswith("mv -fT ") and ".partial" in s]
     assert len(syncs) == len(renames) == 1 and syncs[0] < renames[0], steps
     assert len(_backups_in(out)) == 1
 
@@ -2189,7 +2706,7 @@ def test_backup_without_access_to_docker_says_so_instead_of_claiming_the_image_i
     assert "permission denied" in result.stderr, "Dockers eigene Meldung steht dabei"
     assert "sudo" in result.stderr and "Gruppe docker" in result.stderr and "nichts angehalten" in result.stderr, "sagt, was zu tun ist"
     assert "gibt es hier nicht" not in result.stderr and "noch nicht gebaut" not in result.stderr
-    assert not any(c.startswith(("stop", "compose")) for c in machine.calls), machine.calls
+    assert not any(_is_run_call(c) or c.startswith("container stop ") for c in machine.calls), machine.calls
     assert machine.containers[NEW_C]["running"] is True
     assert _backups_in(out) == []
 
@@ -2204,7 +2721,7 @@ def test_backup_as_root_without_an_answer_from_docker_does_not_suggest_sudo(mach
     assert result.returncode != 0 and "Docker antwortet nicht" in result.stderr and "Docker-Dienst" in result.stderr
     assert "sudo" not in result.stderr and "Gruppe docker" not in result.stderr and "nichts angehalten" in result.stderr
     assert "gibt es hier nicht" not in result.stderr
-    assert not any(c.startswith(("stop", "compose")) for c in machine.calls), machine.calls
+    assert not any(_is_run_call(c) or c.startswith("container stop ") for c in machine.calls), machine.calls
     assert _backups_in(out) == []
 
 
@@ -2232,12 +2749,33 @@ def test_backup_started_as_root_gives_the_file_to_the_right_owner(machine, backu
     assert result.returncode == 0, result.stdout + result.stderr
     log = Path(str(machine.state_file) + ".chown")
     calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
-    calls = [c for c in calls if ".backup-restore.lock" not in c]  # die Sperrdatei gehoert (nach sudo) dem Aufrufer: eigener Test
+    calls = [c for c in calls if not c.endswith("/fd/9")]
     if expected is None:
         assert calls == []
     else:
         (call,) = calls
-        assert call.startswith(f"-h {expected} {out}/nodvard-deck-backup-") and ".tar.gz.partial." in call, "die Zwischendatei, per -h (kein Link verfolgt)"
+        assert call.startswith(f"-h {expected} ") and call.endswith("/backup.partial")
+
+
+@needs_bash
+@pytest.mark.parametrize("parent_mode", [0o755, 0o775, 0o777])
+def test_backup_hands_over_a_new_folder_only_under_a_protected_parent(
+    machine, backup_env, tmp_path, parent_mode,
+):
+    _up(machine)
+    _fake_uid(machine)
+    _executable(machine.bin / "chown", '#!/usr/bin/env bash\necho "$*" >> "$STUB_STATE.chown"\n')
+    parent = tmp_path / "sicherungen"
+    parent.mkdir()
+    parent.chmod(parent_mode)
+
+    result = backup_env("backup.sh", str(parent / "neu"), STUB_ID_U="0", SUDO_UID="12345", SUDO_GID="23456")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = Path(str(machine.state_file) + ".chown").read_text(encoding="utf-8").splitlines()
+    calls = [call for call in calls if not call.endswith("/fd/9")]
+    assert calls[0].startswith("-h 12345:23456 ") and calls[0].endswith("/backup.partial")
+    assert calls[1:] == (["-h 12345:23456 ."] if parent_mode == 0o755 else [])
 
 
 @needs_bash
@@ -2695,7 +3233,8 @@ def test_backup_refuses_after_a_broken_swap_and_neither_stops_nor_starts_the_ser
     assert result.returncode == 3 and "Fertig" not in result.stdout
     assert "./restore.sh" in result.stderr and "nichts gestartet" in result.stderr, "sagt, was zu tun ist"
     calls = machine.calls[before:]
-    assert len(calls) == 2 and calls[0] == "image inspect nodvard-deck:latest" and _is_check_call(calls[1]), calls
+    assert _is_check_call(calls[-1]), calls
+    assert all(c.startswith(("image inspect ", "container ls ", "container inspect ")) for c in calls[:-1]), calls
     assert machine.containers[NEW_C]["running"] is False
     assert _backups_in(out) == []
 
@@ -2706,7 +3245,7 @@ def test_backup_that_cannot_check_the_data_folder_stops_nothing(machine, backup_
     out = tmp_path / "sicherungen"
     result = backup_env("backup.sh", str(out), STUB_CHECK_FAILS="1")
     assert result.returncode != 0 and "nichts angehalten" in result.stderr
-    assert not any(c.startswith(("stop", "compose -p deploy stop", "compose -p deploy start")) for c in machine.calls)
+    assert not any(c.startswith(("container stop ", "container start ")) for c in machine.calls)
     assert machine.containers[NEW_C]["running"] is True and _backups_in(out) == []
 
 
@@ -2922,7 +3461,8 @@ def test_backup_with_a_damaged_mark_refuses_with_its_own_code_and_changes_nothin
     assert ".restore-alt" in result.stderr and "-f /app/data/.restore-austausch" in result.stderr and "nichts automatisch geloescht" in result.stderr
     assert _tree(vol) == before and _backups_in(out) == []
     new_calls = machine.calls[calls_before:]
-    assert [c for c in new_calls if not c.startswith("image inspect")] == [c for c in new_calls if _is_check_call(c)] and len(new_calls) == 2
+    assert _is_check_call(new_calls[-1]), new_calls
+    assert all(c.startswith(("image inspect ", "container ls ", "container inspect ")) for c in new_calls[:-1]), new_calls
     assert machine.containers[NEW_C]["running"] is False
 
 
@@ -3122,6 +3662,51 @@ def test_backup_is_refused_while_another_run_holds_the_lock(machine, backup_env,
 
 @needs_bash
 @needs_flock
+def test_relative_backup_script_ignores_cdpath(machine, tmp_path):
+    _up(machine)
+    deploy = tmp_path / "deploy"
+    deploy.mkdir()
+    shutil.copy2(ROOT / "deploy" / "backup.sh", deploy / "backup.sh")
+    elsewhere = tmp_path / "anderer-checkout"
+    (elsewhere / "deploy").mkdir(parents=True)
+
+    result = subprocess.run(
+        ["bash", "deploy/backup.sh", "sicherungen"], cwd=tmp_path, env=machine.env(CDPATH=str(elsewhere)),
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (deploy / ".backup-restore.lock").is_file()
+    assert len(_backups_in(deploy / "sicherungen")) == 1
+    assert list((elsewhere / "deploy").iterdir()) == []
+
+
+@needs_bash
+@needs_flock
+def test_backup_uses_lock_created_during_open_in_posix_mode(machine, tmp_path):
+    script = _script_copy(tmp_path, "backup.sh")
+    out = tmp_path / "sicherungen"
+    held_dir = tmp_path / "halter"
+    held_dir.mkdir()
+    # Der zweite Prozess veröffentlicht seine schon gehaltene Sperre unmittelbar vor der exklusiven Anlage.
+    with _HeldLock(held_dir) as held:
+        result = subprocess.run(
+            ["bash", "-c", '''set -o posix
+set -T
+held=$1
+trap 'if [[ $BASH_COMMAND == "set -C" ]]; then ln -- "$held" .backup-restore.lock; fi' DEBUG
+source "$0" "$2"
+''', str(script), str(held), str(out)],
+            env=machine.env(), capture_output=True, text=True, timeout=60, check=False,
+        )
+
+    assert result.returncode == 4 and BUSY in result.stderr, result.stdout + result.stderr
+    assert _lock_path(tmp_path).samefile(held)
+    assert machine.calls == [] and not out.exists()
+
+
+@needs_bash
+@needs_flock
 def test_a_second_run_is_refused_while_a_restore_really_runs_even_after_hangup_and_works_again_afterwards(machine, backup_env, tmp_path):
     # Der echte Fall: Die SSH-Verbindung reisst ab, Lauf 1 laeuft (HUP wird ignoriert) im Hintergrund weiter, und jemand startet
     # restore.sh noch einmal; oder eine Cron-Sicherung kommt dazwischen.
@@ -3257,23 +3842,30 @@ def test_sudo_hands_the_lock_file_and_the_log_to_the_sudo_user(machine, backup_e
     # Als root (per sudo) angelegt, gehoerten Sperrdatei und Protokoll root: spaetere Laeufe ohne sudo schrieben still kein Protokoll.
     _up(machine)
     _fake_uid(machine)
-    _wrap(machine, "chown", 'echo "$*" >> "$STUB_STATE.chown"')
+    _wrap(machine, "chown", '''
+echo "$*" >> "$STUB_STATE.chown"
+if [[ "${!#}" == /proc/*/fd/* && "${!#}" -ef "$STUB_LOCK_PATH" ]]; then
+  echo "${@: -2:1}" >> "$STUB_STATE.lock-owner"
+fi''')
     archive = tmp_path / "neu.tar.gz"
     _write_archive(archive)
     args = (str(tmp_path / "ziel"),) if script == "backup.sh" else (str(archive),)
-    result = backup_env(script, *args, stdin="y\n", STUB_ID_U="0", SUDO_UID="12345", SUDO_GID="23456")
+    result = backup_env(script, *args, stdin="y\n", STUB_ID_U="0", SUDO_UID="12345", SUDO_GID="23456",
+                        STUB_LOCK_PATH=str(_lock_path(tmp_path)))
     assert result.returncode == 0, result.stdout + result.stderr
     chowns = Path(str(machine.state_file) + ".chown").read_text(encoding="utf-8").splitlines()
-    assert f"-h 12345:23456 {_lock_path(tmp_path)}" in chowns, chowns
     if script == "restore.sh":
+        assert f"-h 12345:23456 {_lock_path(tmp_path)}" in chowns, chowns
         assert f"-h 12345:23456 {tmp_path / 'logs' / 'restore.log'}" in chowns, chowns
+    else:
+        assert Path(str(machine.state_file) + ".lock-owner").read_text(encoding="utf-8").splitlines() == ["12345:23456"]
     # Ohne sudo (SUDO_UID fehlt) wird an den beiden Dateien nichts umgehaengt.
     chown_log = Path(str(machine.state_file) + ".chown")
     chown_log.unlink()
-    plain = backup_env(script, *args, stdin="y\n", STUB_ID_U="0")
+    plain = backup_env(script, *args, stdin="y\n", STUB_ID_U="0", STUB_LOCK_PATH=str(_lock_path(tmp_path)))
     assert plain.returncode == 0
     left = chown_log.read_text(encoding="utf-8").splitlines() if chown_log.exists() else []
-    assert not [c for c in left if str(_lock_path(tmp_path)) in c or "restore.log" in c], left
+    assert not [c for c in left if str(_lock_path(tmp_path)) in c or "restore.log" in c or "/fd/9" in c], left
 
 
 @needs_bash
@@ -3515,7 +4107,7 @@ def test_pi_switch_precheck_and_bootstrap_report_the_rescue_page_as_an_http_stat
 # ---------------------------------------------------------------------------
 LOADED_LINE = "Erweiterungen geladen: "
 FAST_LOADED = {"LOADED_POLL_SLEEP_S": "0", "LOADED_WAIT_S": "2"}
-DROP_ON_PURPOSE_HINT = "Soll eine davon mit dem neuen Stand bewusst wegfallen: sie erst in den Einstellungen ausschalten, dann das Deploy wiederholen."
+DROP_ON_PURPOSE_HINT = "Bewusst entfallene Module beim Deploy mit EXPECTED_REMOVED_EXTENSIONS angeben."
 
 
 def _logs(by_image: dict[str, str]) -> dict[str, str]:
@@ -3588,6 +4180,22 @@ def test_pi_switch_loaded_reads_the_last_line_of_the_log_of_the_running_dashboar
     result = machine.switch("loaded", **_logs({OLD: text}))
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.strip() == expected
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    ("line", "extended"),
+    [
+        ("backups (entfallen=old-ext)", "list=backups|removed=old-ext"),
+        ("(keine) (entfallen=old-ext)", "list=|removed=old-ext"),
+        ("backups (entfallen=old-ext,)", "list=backups"),
+    ],
+)
+def test_pi_switch_loaded_returns_removals_only_on_request(machine, line, extended):
+    machine.set(images={}, containers=_old_running())
+    logs = _logs({OLD: f"{LOADED_LINE}{line}\n"})
+    assert machine.switch("loaded", **logs).stdout.strip() == extended.partition("|")[0]
+    assert machine.switch("loaded", "0", "removed", **logs).stdout.strip() == extended
 
 
 @needs_bash
@@ -3690,6 +4298,52 @@ def test_deploy_pi_new_extensions_and_another_order_are_fine(machine, deploy_run
     result = deploy_run(**_logs({OLD: f"{LOADED_LINE}b-ext,a-ext\n", NEW: f"{LOADED_LINE}a-ext,b-ext,c-ext\n"}))
     assert result.returncode == 0, result.stdout + result.stderr
     assert "DEPLOY-OK" in result.stdout
+
+
+@needs_bash
+@pytest.mark.parametrize("pending", ["shield", "shield-beta"])
+def test_deploy_pi_only_accepts_missing_extensions_with_pending_permissions(machine, deploy_run, pending):
+    _deploy_state(machine, deploy_run)
+    result = deploy_run(**_logs({
+        OLD: f"{LOADED_LINE}backups,shield\n",
+        NEW: f"{LOADED_LINE}backups | Berechtigungen offen: {pending}\n",
+    }))
+    if pending == "shield":
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "Berechtigungen bestätigen: shield" in result.stdout
+        assert "DEPLOY-OK" in result.stdout
+    else:
+        assert result.returncode != 0
+        assert "Rollback ausgefuehrt" in result.stderr
+        assert machine.containers == _old_running()
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    ("retired", "allowed", "success"),
+    [
+        ("old-ext", "old-ext", True),
+        ("old-ext", "", False),
+        ("old-ext", "other-ext", False),
+        ("other-ext", "old-ext", False),
+        ("", "old-ext", False),
+    ],
+)
+def test_deploy_pi_only_accepts_declared_and_confirmed_removals(machine, deploy_run, retired, allowed, success):
+    _deploy_state(machine, deploy_run)
+    line = f"{LOADED_LINE}backups" + (f" (entfallen={retired})" if retired else "")
+    result = deploy_run(
+        EXPECTED_REMOVED_EXTENSIONS=allowed,
+        **_logs({OLD: f"{LOADED_LINE}backups,old-ext\n", NEW: f"{line}\n"}),
+    )
+    if success:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "Erwartet entfallene Erweiterungen: old-ext" in result.stdout
+        assert "DEPLOY-OK" in result.stdout
+    else:
+        assert result.returncode != 0 and "DEPLOY-OK" not in result.stdout
+        assert "jetzt nicht mehr: old-ext" in result.stderr
+        assert machine.containers == _old_running()
 
 
 @needs_bash
@@ -3829,7 +4483,10 @@ def test_deploy_pi_waits_for_the_line_within_the_health_window(machine, deploy_r
     _deploy_state(machine, deploy_run)
     result = deploy_run(**env, **_same(f"{LOADED_LINE}a-ext\n"))
     assert result.returncode == 0, result.stdout + result.stderr
-    waits = [int(m.group(1)) for c in _ssh_commands(machine) if (m := re.search(r"pi_switch\.sh loaded (\d+)$", c))]
+    waits = [
+        int(m.group(1)) for c in _ssh_commands(machine)
+        if (m := re.search(r"pi_switch\.sh loaded (\d+) --with-pending$", c))
+    ]
     assert len(waits) == 1 and low <= waits[0] <= high, waits
 
 

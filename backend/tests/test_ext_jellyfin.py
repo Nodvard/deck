@@ -3,23 +3,29 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import importlib
 import json
 import logging
 import re
 import sys
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+from nodvard_deck.core import vault
 from nodvard_deck.ext.runtime import get_extension_runtime
-from nodvard_deck.models import AuditEntry, ExtensionRecord
+from nodvard_deck.models import AuditEntry, ExtensionRecord, Secret
+from nodvard_deck.services import extension_settings
 from nodvard_deck.services import extensions as extensions_service
 from nodvard_sdk import CertificateMismatch
 from nodvard_sdk.errors import PermissionDenied
 from sqlalchemy import select
+
+from extension_test_support import enable_module
 
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 
@@ -222,8 +228,9 @@ def test_counts_fixture_and_odd_values():
 
 
 def test_latest_fixture_keeps_the_order_and_reads_dates():
-    latest = parse.parse_latest(_json("latest_items.json"))
-    assert latest is not None
+    entries = parse.parse_items_entries(_json("latest_items.json"))
+    assert entries is not None
+    latest = [entry.item for entry in entries]
     assert [(i.kind, i.series, i.season, i.episode, i.title, i.year) for i in latest] == [
         ("movie", None, None, None, "Der zweite Beispielfilm", 2024),
         ("episode", "Die Beispielserie", 2, 5, "Der Besuch", None),
@@ -235,11 +242,12 @@ def test_latest_fixture_keeps_the_order_and_reads_dates():
 
 
 def test_latest_dates_and_broken_entries():
-    latest = parse.parse_latest({"Items": [
+    entries = parse.parse_items_entries({"Items": [
         {"Name": "A", "DateCreated": "kein Datum"}, {"Name": "B", "DateCreated": 5}, {"Name": "C", "DateCreated": "2026-10-01T10:00:00"},
         {"Name": "D", "DateCreated": "2026-10-01T10:00:00.1234567+02:00"}, "kaputt", None, 3, {},
     ]})
-    assert latest is not None
+    assert entries is not None
+    latest = [entry.item for entry in entries]
     assert [i.title for i in latest] == ["A", "B", "C", "D", parse.UNKNOWN_TITLE]
     assert [i.added_at is not None for i in latest] == [False, False, True, True, False]
     assert latest[2].added_at is not None and latest[2].added_at.utcoffset() is not None, "ohne Zone gilt UTC"
@@ -247,7 +255,7 @@ def test_latest_dates_and_broken_entries():
 
 @pytest.mark.parametrize("body", [{}, {"Items": "x"}, {"Items": None}, [], "x", None])
 def test_latest_without_an_items_list_is_refused(body):
-    assert parse.parse_latest(body) is None
+    assert parse.parse_items_entries(body) is None
 
 
 def test_titles_for_the_tile():
@@ -344,6 +352,58 @@ async def test_transport_stops_reading_a_huge_answer_early():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("available", "message", "remaining"),
+    [(12, "ungewöhnlich große Antwort", 5), (6, "insgesamt zu viele Daten", 0)],
+)
+async def test_transport_charges_the_full_received_chunk(available, message, remaining):
+    async def body():
+        yield b"1234567"
+
+    budget = transport.ResponseBudget(available)
+    http = _Http(lambda request: httpx.Response(200, content=body()))
+    with pytest.raises(transport.JellyfinError, match=message):
+        await transport.get(http, f"{BASE}/Items", service="Jellyfin", max_bytes=4, budget=budget)
+    assert budget.remaining == remaining
+
+
+@pytest.mark.asyncio
+async def test_transport_explains_compression():
+    sent = 0
+    encodings: list[str] = []
+
+    async def body():
+        nonlocal sent
+        sent += 1
+        yield gzip.compress(b"{}")
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        encodings.append(request.headers["Accept-Encoding"])
+        return httpx.Response(200, headers={"Content-Encoding": "gzip"}, content=body())
+
+    with pytest.raises(transport.JellyfinError, match="Prüfe, ob ein Proxy vor Jellyfin.*komprimiert"):
+        await transport.get(_Http(reply), f"{BASE}/System/Info", service="Jellyfin")
+    assert encodings == ["identity"]
+    assert sent == 0
+
+
+@pytest.mark.asyncio
+async def test_compressed_error_keeps_http_status():
+    sent = False
+
+    async def body():
+        nonlocal sent
+        sent = True
+        yield gzip.compress(b"{}")
+
+    http = _Http(lambda request: httpx.Response(500, headers={"Content-Encoding": "gzip"}, content=body()))
+    jellyfin = jf_client.JellyfinClient(http, name="jf", base_url=BASE, api_key=KEY)
+    with pytest.raises(transport.JellyfinError, match="HTTP 500"):
+        await jellyfin.system_info()
+    assert not sent
+
+
+@pytest.mark.asyncio
 async def test_transport_gives_up_after_the_total_time_limit():
     async def slow(request: httpx.Request) -> httpx.Response:
         await asyncio.sleep(5)
@@ -428,7 +488,7 @@ async def test_transport_knows_a_changed_certificate(wrapped):
 
 
 class FakeJellyfin:
-    """Jellyfin mit den vier Aufrufen, die das Modul braucht; Anmeldung per `MediaBrowser Token="..."`."""
+    """Jellyfin-Nachbau; Anmeldung per `MediaBrowser Token="..."`."""
 
     def __init__(self) -> None:
         self.requests: list[httpx.Request] = []
@@ -440,8 +500,39 @@ class FakeJellyfin:
         self.sessions = _json("sessions.json")
         self.counts = _json("item_counts.json")
         self.latest = _json("latest_items.json")
+        self.users: list[dict[str, Any]] = [
+            {
+                "Id": "3c4d5e6f708192a3b4c5d6e7f8091a2b",
+                "Name": "anna",
+                "Policy": {"IsAdministrator": True, "IsDisabled": False, "EnableAllFolders": True},
+                "Configuration": {"HidePlayedInLatest": False},
+            }
+        ]
+        self.media_folders: dict[str, Any] = {
+            "Items": [
+                {"Id": "lib-movies", "Name": "Filme", "CollectionType": "movies"},
+                {"Id": "lib-tv", "Name": "Serien", "CollectionType": "tvshows"},
+            ]
+        }
+        self.latest_by_parent: dict[str, list[dict[str, Any]]] | None = None
         self.overrides: dict[str, Callable[[httpx.Request], Any]] = {}
         self.error: Exception | None = None
+
+    def _latest_reply(self, request: httpx.Request) -> Any:
+        parent_id = request.url.params.get("ParentId")
+        if self.latest_by_parent is not None and parent_id is not None:
+            items = self.latest_by_parent.get(parent_id, [])
+        else:
+            items = self.latest.get("Items", []) if isinstance(self.latest, dict) else self.latest
+            if isinstance(items, list) and parent_id == "lib-movies":
+                items = [i for i in items if isinstance(i, dict) and i.get("Type") == "Movie"]
+            if isinstance(items, list) and parent_id == "lib-tv":
+                items = [i for i in items if isinstance(i, dict) and i.get("Type") != "Movie"]
+        if not isinstance(items, list):
+            return items
+        start = int(request.url.params.get("StartIndex", 0))
+        limit = int(request.url.params.get("Limit", len(items)))
+        return items[start:start + limit]
 
     def handler(self, request: httpx.Request) -> Any:
         self.requests.append(request)
@@ -452,7 +543,17 @@ class FakeJellyfin:
             return self.overrides[path](request)
         if request.headers.get("Authorization") != f'MediaBrowser Token="{self.key}"':
             return httpx.Response(401, text="Unauthorized")
-        answers = {"/System/Info": self.info, "/Sessions": self.sessions, "/Items/Counts": self.counts, "/Items": self.latest}
+        if path == "/Items/Latest" or (path.startswith("/Users/") and path.endswith("/Items/Latest")):
+            return httpx.Response(200, json=self._latest_reply(request))
+        if path == "/Items":
+            return httpx.Response(200, json={"Items": self._latest_reply(request)})
+        answers = {
+            "/System/Info": self.info,
+            "/Sessions": self.sessions,
+            "/Items/Counts": self.counts,
+            "/Users": self.users,
+            "/Library/MediaFolders": self.media_folders,
+        }
         if path in answers:
             return httpx.Response(200, json=answers[path])
         return httpx.Response(404, text="Not Found")
@@ -482,7 +583,7 @@ async def _enable(client, db_session, test_settings) -> tuple[dict, FakeJellyfin
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     headers = await _login(client)
-    enabled = await client.post(f"/api/v1/extensions/{EXT}/enable", headers=headers)
+    enabled = await enable_module(client, f"/api/v1/extensions/{EXT}/enable", headers=headers)
     assert enabled.status_code == 200, enabled.text
 
     fake = FakeJellyfin()
@@ -659,12 +760,17 @@ async def test_full_overview_shows_server_playbacks_libraries_and_new_media(clie
     ]
     assert connection["playbacks"][1]["series"] == "Die Beispielserie" and (connection["playbacks"][1]["season"], connection["playbacks"][1]["episode"]) == (2, 5)
     assert connection["counts"] == {"movies": 482, "series": 37, "episodes": 1296, "albums": 318, "songs": 4210, "music_videos": 0, "box_sets": 12, "books": 0}
-    assert [i["title"] for i in connection["latest"]] == ["Der zweite Beispielfilm", "Der Besuch", "Die Abreise", "Pilot", "Ein alter Beispielfilm"]
+    assert [i["title"] for i in connection["latest"]] == [
+        "Der zweite Beispielfilm", "Die Beispielserie (2 Folgen)", "Pilot", "Ein alter Beispielfilm",
+    ]
     assert connection["latest"][0]["added_at"] == "2026-10-11T18:22:31Z"
     assert body["summary"] == {"connections": 1, "playing": 2, "transcoding": 1}
 
     # Nur lesen, mit dem Schlüssel im Header; `/System/Info` zuerst (wird der Schlüssel abgelehnt, bleibt es dabei).
-    assert fake.paths()[0] == "/System/Info" and sorted(fake.paths()) == ["/Items", "/Items/Counts", "/Sessions", "/System/Info"]
+    assert fake.paths()[0] == "/System/Info"
+    assert sorted(fake.paths()) == [
+        "/Items/Counts", "/Items/Latest", "/Items/Latest", "/Library/MediaFolders", "/Sessions", "/System/Info", "/Users",
+    ]
     assert {r.method for r in fake.requests} == {"GET"}
     assert all(r.headers["Authorization"] == AUTH_HEADER and r.headers["Accept"] == "application/json" for r in fake.requests)
     assert not any(name.lower().startswith(("x-emby", "x-mediabrowser")) for r in fake.requests for name in r.headers)
@@ -694,19 +800,26 @@ async def test_full_overview_shows_server_playbacks_libraries_and_new_media(clie
 
 
 @pytest.mark.asyncio
-async def test_latest_media_are_asked_without_a_user_and_without_virtual_items(client, db_session, test_settings):
+async def test_latest_media_are_asked_per_library_with_grouping_and_music(client, db_session, test_settings):
     headers, fake = await _enable(client, db_session, test_settings)
     await _configure(client, headers, _connection())
     await _overview(client, headers)
-    request = next(r for r in fake.requests if r.url.path == "/Items")
-    assert dict(request.url.params) == {
-        "SortBy": "DateCreated", "SortOrder": "Descending", "Recursive": "true", "IncludeItemTypes": "Movie,Episode",
-        "ExcludeLocationTypes": "Virtual", "Fields": "DateCreated", "EnableImages": "false", "EnableUserData": "false",
-        "EnableTotalRecordCount": "false", "Limit": "10",
-    }
-    assert jf_client.LATEST_QUERY.startswith("?SortBy=DateCreated&SortOrder=Descending")
-    assert not any("UserId" in r.url.params or "userId" in r.url.params for r in fake.requests)
-    assert not any(r.url.path == "/Items/Latest" for r in fake.requests)
+    latest_requests = [r for r in fake.requests if r.url.path == "/Items/Latest"]
+    assert len(latest_requests) == 2
+    assert {r.url.params["ParentId"] for r in latest_requests} == {"lib-movies", "lib-tv"}
+    for request in latest_requests:
+        params = dict(request.url.params)
+        params.pop("ParentId")
+        assert params == {
+            "userId": "3c4d5e6f708192a3b4c5d6e7f8091a2b",
+            "Limit": "50",
+            "GroupItems": "false",
+            "IncludeItemTypes": "Movie,Episode,Audio,AudioBook,MusicVideo,Video",
+            "ExcludeLocationTypes": "Virtual",
+            "Fields": "DateCreated",
+            "EnableImages": "false",
+            "EnableUserData": "false",
+        }
 
 
 @pytest.mark.asyncio
@@ -717,12 +830,18 @@ async def test_a_base_path_in_the_address_is_kept(client, db_session, test_setti
         "/jellyfin/System/Info": lambda r: httpx.Response(200, json=fake.info),
         "/jellyfin/Sessions": lambda r: httpx.Response(200, json=[]),
         "/jellyfin/Items/Counts": lambda r: httpx.Response(200, json=fake.counts),
+        "/jellyfin/Users": lambda r: httpx.Response(200, json=fake.users),
+        "/jellyfin/Library/MediaFolders": lambda r: httpx.Response(200, json=fake.media_folders),
+        "/jellyfin/Items/Latest": lambda r: httpx.Response(200, json=[]),
         "/jellyfin/Items": lambda r: httpx.Response(200, json={"Items": []}),
     })
     connection = _only(await _overview(client, headers))
     assert connection["state"] == "ok" and connection["playbacks"] == [] and connection["latest"] == []
     assert (connection["playback_count"], connection["transcoding_count"]) == (0, 0)
-    assert sorted(fake.paths()) == ["/jellyfin/Items", "/jellyfin/Items/Counts", "/jellyfin/Sessions", "/jellyfin/System/Info"]
+    assert sorted(fake.paths()) == [
+        "/jellyfin/Items", "/jellyfin/Items", "/jellyfin/Items/Counts", "/jellyfin/Items/Latest", "/jellyfin/Items/Latest",
+        "/jellyfin/Library/MediaFolders", "/jellyfin/Sessions", "/jellyfin/System/Info", "/jellyfin/Users",
+    ]
 
 
 @pytest.mark.asyncio
@@ -833,12 +952,793 @@ async def test_widget_with_many_connections_stays_within_ten_rows(client, db_ses
 
 
 @pytest.mark.asyncio
-async def test_new_media_are_cut_to_ten(client, db_session, test_settings):
+async def test_new_media_are_cut_to_twelve(client, db_session, test_settings):
     headers, fake = await _enable(client, db_session, test_settings)
     await _configure(client, headers, _connection())
     fake.latest = {"Items": [{"Name": f"Film {i}", "Type": "Movie"} for i in range(25)]}
     connection = _only(await _overview(client, headers))
-    assert [i["title"] for i in connection["latest"]] == [f"Film {i}" for i in range(10)]
+    assert [i["title"] for i in connection["latest"]] == [f"Film {i}" for i in range(12)]
+
+
+@pytest.mark.asyncio
+async def test_latest_combines_multiple_libraries_with_movies_series_and_music(client, db_session, test_settings):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    fake.users = [
+        {"Id": "u-kids", "Name": "kind", "Policy": {"IsAdministrator": False, "IsDisabled": False, "EnableAllFolders": False}},
+        {
+            "Id": "u-admin",
+            "Name": "admin",
+            "Policy": {"IsAdministrator": True, "IsDisabled": False, "EnableAllFolders": True},
+            "Configuration": {"HidePlayedInLatest": False},
+        },
+    ]
+    fake.media_folders = {
+        "Items": [
+            {"Id": "lib-movies", "Name": "Filme", "CollectionType": "movies"},
+            {"Id": "lib-tv", "Name": "Serien", "CollectionType": "tvshows"},
+            {"Id": "lib-music", "Name": "Musik", "CollectionType": "music"},
+            {"Id": "lib-boxsets", "Name": "Sammlungen", "CollectionType": "boxsets"},
+        ]
+    }
+    # Ohne Bibliotheksabfrage würde `/Items` hier nur einen einzelnen Eintrag liefern.
+    fake.latest = {
+        "Items": [{"Id": "m-old", "Name": "Einzelner Film", "Type": "Movie", "DateCreated": "2026-10-10T10:00:00Z"}]
+    }
+    fake.latest_by_parent = {
+        "lib-movies": [
+            {"Id": "m1", "Name": "Neuer Film", "Type": "Movie", "ProductionYear": 2025, "DateCreated": "2026-10-12T10:00:00Z"},
+            {"Id": "m2", "Name": "Zweiter Film", "Type": "Movie", "ProductionYear": 2024, "DateCreated": "2026-10-11T09:00:00Z"},
+        ],
+        "lib-tv": [
+            *[
+                {
+                    "Id": f"s1-e{i}", "Name": f"Teil {i}", "Type": "Episode", "SeriesId": "s1",
+                    "SeriesName": "Die Beispielserie", "DateCreated": f"2026-10-12T12:00:0{i}Z",
+                }
+                for i in range(1, 5)
+            ],
+            {
+                "Id": "e1",
+                "Name": "Teil 2",
+                "Type": "Episode",
+                "SeriesId": "s2",
+                "SeriesName": "Noch eine Serie",
+                "ParentIndexNumber": 1,
+                "IndexNumber": 2,
+                "DateCreated": "2026-10-11T20:00:00Z",
+            },
+            {
+                "Id": "e2",
+                "Name": "Teil 1",
+                "Type": "Episode",
+                "SeriesId": "s2",
+                "SeriesName": "Noch eine Serie",
+                "ParentIndexNumber": 1,
+                "IndexNumber": 1,
+                "DateCreated": "2026-10-11T19:00:00Z",
+            },
+            {
+                "Id": "e3",
+                "Name": "Auftakt",
+                "Type": "Episode",
+                "SeriesId": "s3",
+                "SeriesName": "Einzelserie",
+                "ParentIndexNumber": 1,
+                "IndexNumber": 1,
+                "DateCreated": "2026-10-11T15:00:00Z",
+            },
+        ],
+        "lib-music": [
+            {"Id": "a1-t1", "Name": "Hinweg", "Type": "Audio", "Album": "Nachtfahrt", "AlbumId": "a1",
+             "AlbumArtist": "Die Band", "DateCreated": "2026-10-12T11:00:00Z"},
+            {"Id": "a1-t2", "Name": "Rückweg", "Type": "Audio", "Album": "Nachtfahrt", "AlbumId": "a1",
+             "AlbumArtist": "Die Band", "DateCreated": "2026-10-12T10:30:00Z"},
+            {"Id": "t1", "Name": "Morgenlicht", "Type": "Audio", "Artists": ["Künstlerin"], "DateCreated": "2026-10-11T12:00:00Z"},
+        ],
+    }
+
+    connection = _only(await _overview(client, headers))
+    assert connection["state"] == "ok" and connection["problems"] == []
+    assert [(i["kind"], i["title"], i["series"], i["artist"], i["year"]) for i in connection["latest"]] == [
+        ("other", "Die Beispielserie (4 Folgen)", None, None, None),
+        ("audio", "Nachtfahrt", None, "Die Band", None),
+        ("movie", "Neuer Film", None, None, 2025),
+        ("other", "Noch eine Serie (2 Folgen)", None, None, None),
+        ("episode", "Auftakt", "Einzelserie", None, None),
+        ("audio", "Morgenlicht", None, "Künstlerin", None),
+        ("movie", "Zweiter Film", None, None, 2024),
+    ]
+    latest_reqs = [r for r in fake.requests if r.url.path == "/Items/Latest"]
+    assert {r.url.params["ParentId"] for r in latest_reqs} == {"lib-movies", "lib-tv", "lib-music"}
+    assert all(r.url.params["userId"] == "u-admin" for r in latest_reqs)
+    assert all(r.url.params["GroupItems"] == "false" and r.url.params["Limit"] == "50" for r in latest_reqs)
+
+
+@pytest.mark.asyncio
+async def test_latest_falls_back_to_user_latest_route_and_items_on_404(client, db_session, test_settings):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    fake.overrides["/Items/Latest"] = lambda r: httpx.Response(404, text="Not Found")
+
+    connection = _only(await _overview(client, headers))
+    assert [i["title"] for i in connection["latest"]] == [
+        "Der zweite Beispielfilm", "Die Beispielserie (2 Folgen)", "Pilot", "Ein alter Beispielfilm",
+    ]
+    legacy = [r for r in fake.requests if r.url.path == "/Users/3c4d5e6f708192a3b4c5d6e7f8091a2b/Items/Latest"]
+    assert {r.url.params["ParentId"] for r in legacy} == {"lib-movies", "lib-tv"}
+    assert all(r.url.params["GroupItems"] == "false" and r.url.params["Limit"] == "50" for r in legacy)
+
+    fake.requests.clear()
+    fake.overrides[legacy[0].url.path] = lambda r: httpx.Response(404)
+    _service().clear()
+    connection = _only(await _overview(client, headers))
+    assert connection["problems"] == []
+    assert [i["title"] for i in connection["latest"]] == [
+        "Der zweite Beispielfilm", "Die Beispielserie (2 Folgen)", "Pilot", "Ein alter Beispielfilm",
+    ]
+    assert {r.url.params.get("ParentId") for r in fake.requests if r.url.path == "/Items"} == {
+        "lib-movies", "lib-tv",
+    }
+
+    # Ohne `/Users` und `/Library/MediaFolders` greift `/Items` als Rückfall und gruppiert weiterhin.
+    fake.requests.clear()
+    fake.overrides.clear()
+    fake.overrides["/Users"] = lambda r: httpx.Response(404, text="Not Found")
+    fake.overrides["/Library/MediaFolders"] = lambda r: httpx.Response(404, text="Not Found")
+    _service().clear()
+    connection = _only(await _overview(client, headers))
+    assert [i["title"] for i in connection["latest"]] == [
+        "Der zweite Beispielfilm", "Die Beispielserie (2 Folgen)", "Pilot", "Ein alter Beispielfilm",
+    ]
+    items_req = next(r for r in fake.requests if r.url.path == "/Items")
+    assert (items_req.url.params["SortBy"], items_req.url.params["SortOrder"]) == ("DateCreated", "Descending")
+    assert items_req.url.params["ExcludeLocationTypes"] == "Virtual"
+    assert "Audio" in items_req.url.params["IncludeItemTypes"]
+
+
+@pytest.mark.asyncio
+async def test_latest_deduplicates_across_libraries_and_groups_music_tracks(client, db_session, test_settings):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    fake.latest_by_parent = {
+        "lib-movies": [
+            {"Id": "dup-1", "Name": "Doppelter Film", "Type": "Movie", "DateCreated": "2026-10-12T08:00:00Z"},
+            {"Id": "tr-1", "Name": "Lied 1", "Type": "Audio", "Album": "Live", "AlbumId": "alb-1", "Artists": ["Band"], "DateCreated": "2026-10-12T09:00:00Z"},
+            {"Id": "tr-2", "Name": "Lied 2", "Type": "Audio", "Album": "Live", "AlbumId": "alb-1", "Artists": ["Band"], "DateCreated": "2026-10-12T09:05:00Z"},
+        ],
+        "lib-tv": [
+            {"Id": "dup-1", "Name": "Doppelter Film", "Type": "Movie", "DateCreated": "2026-10-12T10:00:00Z"},
+        ],
+    }
+    connection = _only(await _overview(client, headers))
+    assert [(i["title"], i["kind"], i["artist"], i["added_at"]) for i in connection["latest"]] == [
+        ("Doppelter Film", "movie", None, "2026-10-12T10:00:00Z"),
+        ("Live", "audio", "Band", "2026-10-12T09:05:00Z"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/Users", "/Library/MediaFolders"])
+@pytest.mark.parametrize("status", [403, 404, 500, 200])
+async def test_failed_latest_discovery_keeps_the_available_ids(client, db_session, test_settings, path, status):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    fake.overrides[path] = lambda request: httpx.Response(status, content=b"kein JSON")
+    connection = _only(await _overview(client, headers))
+    assert connection["state"] == "ok" and connection["problems"] == []
+    assert connection["playback_count"] == 2 and connection["counts"]["movies"] == 482
+    assert connection["latest"][0]["title"] == "Der zweite Beispielfilm"
+    if path == "/Users":
+        assert {r.url.params.get("ParentId") for r in fake.requests if r.url.path == "/Items"} == {
+            "lib-movies", "lib-tv",
+        }
+    else:
+        latest = [r for r in fake.requests if r.url.path == "/Items/Latest"]
+        assert len(latest) == 1
+        assert latest[0].url.params["userId"] == fake.users[0]["Id"]
+        assert "ParentId" not in latest[0].url.params
+        assert "/Items" not in fake.paths()
+
+
+@pytest.mark.asyncio
+async def test_latest_discovery_leaves_time_for_the_media_queries(monkeypatch):
+    fake = FakeJellyfin()
+    monkeypatch.setattr(sys.modules[jf_client.JellyfinClient.__module__], "MEDIA_TIMEOUT_S", 0.3)
+    closed = asyncio.Event()
+
+    async def users(request):
+        try:
+            await asyncio.Future()
+        finally:
+            closed.set()
+
+    fake.overrides["/Users"] = users
+    jellyfin = jf_client.JellyfinClient(_Http(fake.handler), name="jf", base_url=BASE, api_key=KEY)
+    assert (await jellyfin.latest())[0].title == "Der zweite Beispielfilm"
+    assert closed.is_set()
+    assert {r.url.params.get("ParentId") for r in fake.requests if r.url.path == "/Items"} == {
+        "lib-movies", "lib-tv",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty", [False, True])
+async def test_latest_prefers_an_enabled_user_who_shows_played_items(empty):
+    fake = FakeJellyfin()
+    fake.media_folders = {"Items": [{"Id": "lib-movies"}]}
+    fake.users = [
+        {"Id": "admin", "Policy": {"IsAdministrator": True, "EnableAllFolders": True},
+         "Configuration": {"HidePlayedInLatest": True}},
+        {"Id": "disabled", "Policy": {"IsAdministrator": True, "IsDisabled": True, "EnableAllFolders": True},
+         "Configuration": {"HidePlayedInLatest": False}},
+        {"Id": "viewer", "Policy": {"EnableAllFolders": True},
+         "Configuration": {"HidePlayedInLatest": False}},
+    ]
+
+    def latest(request):
+        if request.url.params["userId"] == "viewer" and not empty:
+            return httpx.Response(200, json=[{"Name": "Vom Konto sichtbar"}])
+        return httpx.Response(200, json=[])
+
+    fake.overrides["/Items/Latest"] = latest
+    jellyfin = jf_client.JellyfinClient(_Http(fake.handler), name="jf", base_url=BASE, api_key=KEY)
+    expected = ["Der zweite Beispielfilm", "Ein alter Beispielfilm"] if empty else ["Vom Konto sichtbar"]
+    assert [item.title for item in await jellyfin.latest()] == expected
+    assert [r.url.params["userId"] for r in fake.requests if r.url.path == "/Items/Latest"] == ["viewer"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configuration", [{"HidePlayedInLatest": True}, {}])
+async def test_latest_includes_played_titles(configuration):
+    fake = FakeJellyfin()
+    fake.users[0]["Configuration"] = configuration
+    fake.media_folders = {"Items": [{"Id": "lib-movies"}]}
+    played = {"Name": "Neuer, abgespielter Film", "Type": "Movie", "DateCreated": "2026-10-13T00:00:00Z"}
+    unplayed = {"Name": "Älterer Film", "Type": "Movie", "DateCreated": "2026-10-12T00:00:00Z"}
+    fake.latest_by_parent = {"lib-movies": [played, unplayed]}
+    fake.overrides["/Items/Latest"] = lambda request: httpx.Response(200, json=[unplayed])
+
+    jellyfin = jf_client.JellyfinClient(_Http(fake.handler), name="jf", base_url=BASE, api_key=KEY)
+    items, error = await jellyfin.latest_section()
+    assert error is None
+    assert items is not None
+    assert [item.title for item in items] == [played["Name"], unplayed["Name"]]
+    assert "/Items/Latest" not in fake.paths()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restriction", [
+    {"MaxParentalRating": 0}, {"BlockedTags": ["grusel"]},
+    {"AllowedTags": ["familie"]}, {"BlockUnratedItems": ["Movie"]},
+])
+async def test_latest_skips_restricted_accounts(restriction):
+    fake = FakeJellyfin()
+    fake.users[0]["Policy"].update(restriction)
+    fake.media_folders = {"Items": [{"Id": "lib-movies"}]}
+    movie = {"Name": "Neuer Film", "Type": "Movie", "DateCreated": "2026-10-13T00:00:00Z"}
+    older = {"Name": "Älterer Film", "Type": "Movie", "DateCreated": "2026-10-12T00:00:00Z"}
+    fake.latest_by_parent = {"lib-movies": [movie, older]}
+    fake.overrides["/Items/Latest"] = lambda request: httpx.Response(200, json=[older])
+
+    jellyfin = jf_client.JellyfinClient(_Http(fake.handler), name="jf", base_url=BASE, api_key=KEY)
+    items, error = await jellyfin.latest_section()
+    assert error is None
+    assert items is not None
+    assert [item.title for item in items] == ["Neuer Film", "Älterer Film"]
+    assert "/Items/Latest" not in fake.paths()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("latest_status, latest_only", [(200, False), (200, True), (404, False)])
+async def test_latest_reads_past_a_page_full_of_episodes(latest_status, latest_only):
+    fake = FakeJellyfin()
+    fake.media_folders = {"Items": [{"Id": "lib-tv"}]}
+    entries = [
+        {"Id": f"e{i}", "Name": f"Folge {i}", "Type": "Episode", "SeriesId": "s1", "SeriesName": "Serie"}
+        for i in range(50)
+    ] + [{"Id": "older", "Name": "Anderer Titel", "Type": "Movie"}]
+    latest_entries = entries[:50]
+    if latest_only:
+        latest_entries[-1] = {"Id": "latest-only", "Name": "Neuer Film", "Type": "Movie", "DateCreated": "2026-10-13T00:00:00Z"}
+
+    def latest(request):
+        if latest_status == 404:
+            return httpx.Response(404)
+        return httpx.Response(200, json=latest_entries[:int(request.url.params["Limit"])])
+
+    def items(request):
+        start = int(request.url.params.get("StartIndex", 0))
+        limit = int(request.url.params["Limit"])
+        return httpx.Response(200, json={"Items": entries[start:start + limit]})
+
+    fake.overrides["/Items/Latest"] = latest
+    fake.overrides[f"/Users/{fake.users[0]['Id']}/Items/Latest"] = latest
+    fake.overrides["/Items"] = items
+    jellyfin = jf_client.JellyfinClient(_Http(fake.handler), name="jf", base_url=BASE, api_key=KEY)
+    expected = ["Serie (50 Folgen)", "Anderer Titel"]
+    if latest_only:
+        expected.insert(0, "Neuer Film")
+    assert [item.title for item in await jellyfin.latest()] == expected
+    assert any(r.url.params.get("StartIndex") == "50" for r in fake.requests if r.url.path == "/Items")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_user", [True, False])
+async def test_latest_queries_all_libraries_before_backfill(monkeypatch, with_user):
+    fake = FakeJellyfin()
+    parents = [f"lib-{i}" for i in range(7)]
+    fake.media_folders = {"Items": [{"Id": parent} for parent in parents]}
+    monkeypatch.setattr(sys.modules[jf_client.JellyfinClient.__module__], "MEDIA_TIMEOUT_S", 0.5)
+    first_requests: set[str] = set()
+    backfill_requests: list[str] = []
+    backfill_started = asyncio.Event()
+    if not with_user:
+        fake.overrides["/Users"] = lambda request: httpx.Response(404)
+
+    async def first_page(request):
+        parent = request.url.params["ParentId"]
+        first_requests.add(parent)
+        if parent == parents[-1]:
+            await backfill_started.wait()
+            return [{"Id": "movie", "Name": "Film aus der siebten Bibliothek", "Type": "Movie"}]
+        return [
+            {"Id": f"{parent}-{i}", "Name": f"Folge {i}", "Type": "Episode", "SeriesId": parent, "SeriesName": parent}
+            for i in range(50)
+        ]
+
+    async def items(request):
+        if with_user or "StartIndex" in request.url.params:
+            assert first_requests == set(parents)
+            parent = request.url.params["ParentId"]
+            backfill_requests.append(parent)
+            backfill_started.set()
+            return httpx.Response(200, json={"Items": [
+                {"Id": f"{parent}-50", "Name": "Folge 50", "Type": "Episode", "SeriesId": parent, "SeriesName": parent}
+            ]})
+        return httpx.Response(200, json={"Items": await first_page(request)})
+
+    async def latest(request):
+        return httpx.Response(200, json=await first_page(request))
+
+    fake.overrides["/Items/Latest"] = latest
+    fake.overrides["/Items"] = items
+    jellyfin = jf_client.JellyfinClient(_Http(fake.handler), name="jf", base_url=BASE, api_key=KEY)
+    results, error = await jellyfin.latest_section()
+    assert results is not None
+    assert "Film aus der siebten Bibliothek" in [item.title for item in results]
+    assert error is None
+    assert set(backfill_requests) == set(parents[:-1])
+    assert len(backfill_requests) == 6
+
+
+@pytest.mark.asyncio
+async def test_empty_latest_queues_items_behind_waiting_libraries():
+    fake = FakeJellyfin()
+    parents = [f"lib-{i}" for i in range(7)]
+    fake.media_folders = {"Items": [{"Id": parent} for parent in parents]}
+    fallback_started = asyncio.Event()
+
+    async def latest(request):
+        if request.url.params["ParentId"] != parents[-1]:
+            return httpx.Response(200, json=[])
+        await fallback_started.wait()
+        return httpx.Response(200, json=[{"Id": "movie", "Name": "Neuer Film", "Type": "Movie"}])
+
+    async def items(request):
+        fallback_started.set()
+        return httpx.Response(200, json={"Items": []})
+
+    fake.overrides.update({"/Items/Latest": latest, "/Items": items})
+    jellyfin = jf_client.JellyfinClient(_Http(fake.handler), name="jf", base_url=BASE, api_key=KEY)
+    results, error = await jellyfin.latest_section(deadline=asyncio.get_running_loop().time() + 1)
+
+    media_requests = [(r.url.path, r.url.params["ParentId"]) for r in fake.requests if "ParentId" in r.url.params]
+    assert media_requests[:len(parents)] == [("/Items/Latest", parent) for parent in parents]
+    assert [parent for path, parent in media_requests if path == "/Items"] == parents[:-1]
+    assert error is None
+    assert results is not None and [item.title for item in results] == ["Neuer Film"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_latest_queues_behind_waiting_libraries():
+    fake = FakeJellyfin()
+    parents = [f"lib-{i}" for i in range(7)]
+    fake.media_folders = {"Items": [{"Id": parent} for parent in parents]}
+    legacy_path = f"/Users/{fake.users[0]['Id']}/Items/Latest"
+    last_library_started = asyncio.Event()
+
+    def latest(request):
+        if request.url.params["ParentId"] != parents[-1]:
+            return httpx.Response(404)
+        last_library_started.set()
+        return httpx.Response(200, json=[{"Id": "movie", "Name": "Neuer Film", "Type": "Movie"}])
+
+    async def legacy(request):
+        await last_library_started.wait()
+        return httpx.Response(200, json=[{"Id": "older", "Name": "Älterer Film", "Type": "Movie"}])
+
+    fake.overrides.update({"/Items/Latest": latest, legacy_path: legacy})
+    jellyfin = jf_client.JellyfinClient(_Http(fake.handler), name="jf", base_url=BASE, api_key=KEY)
+    results, error = await jellyfin.latest_section(deadline=asyncio.get_running_loop().time() + 1)
+
+    media_requests = [(r.url.path, r.url.params["ParentId"]) for r in fake.requests if "ParentId" in r.url.params]
+    assert media_requests[:len(parents)] == [("/Items/Latest", parent) for parent in parents]
+    assert [parent for path, parent in media_requests if path == legacy_path] == parents[:-1]
+    assert error is None
+    assert results is not None and "Neuer Film" in {item.title for item in results}
+
+
+@pytest.mark.parametrize(("kind", "id_field", "name_field", "group_title"), [
+    ("Episode", "SeriesId", "SeriesName", "Serie (2 Folgen)"),
+    ("Audio", "AlbumId", "Album", "Serie"),
+])
+def test_latest_groups_by_id_even_when_a_name_is_missing(kind, id_field, name_field, group_title):
+    first = parse.parse_latest_entries([
+        {"Name": "Eins", "Type": kind, id_field: "g1"},
+        {"Name": "Drei", "Type": kind, name_field: "Gleichnamig"},
+    ])
+    second = parse.parse_latest_entries([
+        {"Name": "Zwei", "Type": kind, id_field: "g1", name_field: "Serie"},
+        {"Name": "Vier", "Type": kind, name_field: "Gleichnamig"},
+    ])
+    assert first is not None and second is not None
+    assert [item.title for item in parse.merge_latest([first, second], limit=12)] == [group_title, "Drei", "Vier"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["http", "timeout"])
+async def test_latest_keeps_completed_libraries_and_waits_for_cleanup(client, db_session, test_settings, monkeypatch, failure):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    monkeypatch.setattr(sys.modules[jf_client.JellyfinClient.__module__], "MEDIA_TIMEOUT_S", 0.2, raising=False)
+    monkeypatch.setattr(sys.modules[type(_service()).__module__], "CONNECTION_TIMEOUT_S", 1.0)
+    failed = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def latest(request):
+        if request.url.params["ParentId"] == "lib-tv":
+            failed.set()
+            if failure == "http":
+                return httpx.Response(500)
+            try:
+                await asyncio.Future()
+            finally:
+                closed.set()
+        await failed.wait()
+        if failure == "http":
+            await asyncio.sleep(0.02)
+            closed.set()
+        return httpx.Response(200, json=fake._latest_reply(request))
+
+    fake.overrides["/Items/Latest"] = latest
+    connection = _only(await _overview(client, headers))
+    assert closed.is_set()
+    assert connection["state"] == "ok" and connection["playback_count"] == 2
+    assert connection["counts"]["movies"] == 482
+    assert [item["title"] for item in connection["latest"]] == ["Der zweite Beispielfilm", "Ein alter Beispielfilm"]
+    assert len(connection["problems"]) == 1
+    assert ("HTTP 500" if failure == "http" else "Zeitüberschreitung") in connection["problems"][0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 500])
+async def test_empty_latest_section_requires_every_library_to_succeed(client, db_session, test_settings, status):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    fake.latest_by_parent = {}
+
+    def latest(request):
+        return httpx.Response(status if request.url.params["ParentId"] == "lib-tv" else 200, json=[])
+
+    fake.overrides["/Items/Latest"] = latest
+    connection = _only(await _overview(client, headers))
+    assert connection["state"] == "ok" and connection["counts"]["movies"] == 482
+    if status == 500:
+        assert connection["latest"] is None
+        assert len(connection["problems"]) == 1 and "1 von 2 Bibliotheken gelesen" in connection["problems"][0]
+    else:
+        assert connection["latest"] == [] and connection["problems"] == []
+
+
+@pytest.mark.asyncio
+async def test_latest_ranks_old_series_by_its_newest_episode(client, db_session, test_settings):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    fake.latest_by_parent = {
+        "lib-movies": [
+            {"Name": f"Film {i}", "Type": "Movie", "DateCreated": "2026-10-11T00:00:00Z"}
+            for i in range(12)
+        ],
+    }
+
+    def latest(request):
+        if request.url.params["ParentId"] == "lib-movies":
+            return httpx.Response(200, json=fake._latest_reply(request))
+        if request.url.params["GroupItems"] == "true":
+            return httpx.Response(200, json=[
+                {"Id": "s1", "Name": "Serie", "Type": "Series", "ChildCount": 2, "DateCreated": "2020-01-01T00:00:00Z"},
+            ])
+        return httpx.Response(200, json=[
+            {"Id": "e1", "Name": "Teil 2", "Type": "Episode", "SeriesId": "s1", "SeriesName": "Serie",
+             "DateCreated": "2026-10-12T00:00:00Z"},
+            {"Id": "e2", "Name": "Teil 1", "Type": "Episode", "SeriesId": "s1", "SeriesName": "Serie",
+             "DateCreated": "2026-10-10T00:00:00Z"},
+        ])
+
+    fake.overrides["/Items/Latest"] = latest
+    connection = _only(await _overview(client, headers))
+    assert (connection["latest"][0]["title"], connection["latest"][0]["added_at"]) == ("Serie (2 Folgen)", "2026-10-12T00:00:00Z")
+
+
+@pytest.mark.asyncio
+async def test_invalid_child_count_keeps_the_overview_available(client, db_session, test_settings):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    fake.latest_by_parent = {"lib-tv": [{"Name": "Serie", "Type": "Series", "ChildCount": 10**400}]}
+    connection = _only(await _overview(client, headers))
+    assert connection["state"] == "ok" and connection["playback_count"] == 2
+    assert connection["counts"]["movies"] == 482
+    assert [item["title"] for item in connection["latest"]] == ["Serie"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_latest_excludes_virtual_episodes(client, db_session, test_settings, legacy):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    if legacy:
+        fake.overrides["/Items/Latest"] = lambda request: httpx.Response(404)
+    fake.latest_by_parent = {
+        "lib-tv": [
+            {"Id": "e1", "Name": "Echte Folge", "Type": "Episode", "SeriesId": "s1", "SeriesName": "Serie"},
+            {"Id": "e2", "Name": "Platzhalter", "Type": "Episode", "SeriesId": "s1", "SeriesName": "Serie",
+             "LocationType": "Virtual"},
+        ],
+    }
+    connection = _only(await _overview(client, headers))
+    assert [item["title"] for item in connection["latest"]] == ["Echte Folge"]
+
+
+@pytest.mark.asyncio
+async def test_latest_limits_each_library_response_and_the_number_of_parsed_items(monkeypatch):
+    calls = 0
+    make_entry = parse._latest_entry
+
+    def count_entry(item):
+        nonlocal calls
+        calls += 1
+        return make_entry(item)
+
+    monkeypatch.setattr(sys.modules[make_entry.__module__], "_latest_entry", count_entry)
+    fake = FakeJellyfin()
+
+    def latest(request):
+        if request.url.params["ParentId"] == "lib-movies":
+            return httpx.Response(200, json=[{"Name": "Zu große Antwort", "Unused": "x" * (512 * 1024)}])
+        return httpx.Response(200, json=[{"Name": f"Folge {i}"} for i in range(150)])
+
+    fake.overrides["/Items/Latest"] = latest
+    jellyfin = jf_client.JellyfinClient(_Http(fake.handler), name="jf", base_url=BASE, api_key=KEY)
+    assert [item.title for item in await jellyfin.latest()] == [f"Folge {i}" for i in range(12)]
+    assert calls == 50
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_user", [True, False])
+async def test_latest_retries_an_oversized_page_and_continues_at_the_next_item(with_user):
+    fake = FakeJellyfin()
+    fake.media_folders = {"Items": [{"Id": "lib-tv"}]}
+    if not with_user:
+        fake.users = []
+    entries = [
+        {"Id": f"e{i}", "Name": f"Folge {i}", "Type": "Episode", "SeriesId": "s1", "SeriesName": "Serie",
+         "Unused": "x" * (10 * 1024)}
+        for i in range(30)
+    ] + [{"Id": "movie", "Name": "Film auf der nächsten Seite", "Type": "Movie"}]
+    fake.latest_by_parent = {"lib-tv": entries}
+
+    jellyfin = jf_client.JellyfinClient(_Http(fake.handler), name="jf", base_url=BASE, api_key=KEY)
+    items, error = await jellyfin.latest_section()
+    assert error is None
+    assert items is not None
+    assert [item.title for item in items] == ["Serie (30 Folgen)", "Film auf der nächsten Seite"]
+    first_path = "/Items/Latest" if with_user else "/Items"
+    assert [r.url.params["Limit"] for r in fake.requests if r.url.path == first_path][:2] == ["50", "25"]
+    assert any(r.url.params.get("StartIndex") == "25" for r in fake.requests if r.url.path == "/Items")
+
+
+@pytest.mark.asyncio
+async def test_empty_latest_retry_uses_the_items_fallback():
+    fake = FakeJellyfin()
+    fake.media_folders = {"Items": [{"Id": "lib-movies"}]}
+    fake.latest_by_parent = {"lib-movies": [{"Id": "movie", "Name": "Film", "Type": "Movie"}]}
+
+    def latest(request):
+        if request.url.params["Limit"] == "50":
+            return httpx.Response(200, json=[{"Name": "Film", "Unused": "x" * (512 * 1024)}])
+        return httpx.Response(200, json=[])
+
+    fake.overrides["/Items/Latest"] = latest
+    jellyfin = jf_client.JellyfinClient(_Http(fake.handler), name="jf", base_url=BASE, api_key=KEY)
+    items, error = await jellyfin.latest_section()
+
+    assert error is None
+    assert items is not None and [item.title for item in items] == ["Film"]
+    assert fake.paths()[2:] == ["/Items/Latest", "/Items/Latest", "/Items"]
+
+
+@pytest.mark.asyncio
+async def test_latest_explains_response_budget():
+    fake = FakeJellyfin()
+    fake.media_folders = {"Items": [{"Id": f"lib-{i}"} for i in range(30)]}
+    fake.overrides["/Items/Latest"] = lambda request: httpx.Response(200, json=[
+        {"Name": request.url.params["ParentId"], "Unused": "x" * (240 * 1024)},
+    ])
+    jellyfin = jf_client.JellyfinClient(_Http(fake.handler), name="jf", base_url=BASE, api_key=KEY)
+    items, error = await jellyfin.latest_section()
+    assert items is not None and len(items) == 12
+    assert error is not None
+    assert "Bereits gelesene Titel bleiben sichtbar" in str(error)
+    assert "Die vollständige Liste findest du in Jellyfin" in str(error)
+    assert fake.paths().count("/Items/Latest") < 30
+
+
+@pytest.mark.asyncio
+async def test_latest_explains_page_limit():
+    fake = FakeJellyfin()
+    fake.users = []
+    fake.media_folders = {"Items": [{"Id": "lib-tv"}]}
+    fake.latest_by_parent = {"lib-tv": [
+        {"Id": f"e{i}", "Name": f"Folge {i}", "Type": "Episode", "SeriesId": "s1", "SeriesName": "Serie"}
+        for i in range(500)
+    ] + [{"Name": "Weiterer Titel", "Type": "Movie"}]}
+
+    jellyfin = jf_client.JellyfinClient(_Http(fake.handler), name="jf", base_url=BASE, api_key=KEY)
+    items, error = await jellyfin.latest_section()
+    assert items is not None and [item.title for item in items] == ["Serie (500 Folgen)"]
+    assert error is not None
+    assert "die neuesten 500 Einträge" in str(error)
+    assert "Weitere Titel können fehlen" in str(error)
+    assert "Die vollständige Liste findest du in Jellyfin" in str(error)
+    assert fake.paths().count("/Items") == 10
+
+
+@pytest.mark.asyncio
+async def test_latest_prioritizes_first_responses():
+    fake = FakeJellyfin()
+    fake.media_folders = {"Items": [{"Id": name} for name in ("lib-large-1", "lib-large-2", "lib-movies")]}
+
+    async def oversized():
+        for _ in range(16):
+            yield b" " * (64 * 1024)
+
+    async def latest(request):
+        if request.url.params["ParentId"] != "lib-movies":
+            return httpx.Response(200, content=oversized())
+        # Die beiden zu großen Antworten können bereits Wiederholungen eingeplant haben.
+        await asyncio.sleep(0)
+        return httpx.Response(200, json=[{"Id": "movie", "Name": "Film", "Type": "Movie"}])
+
+    fake.overrides["/Items/Latest"] = latest
+    jellyfin = jf_client.JellyfinClient(_Http(fake.handler), name="jf", base_url=BASE, api_key=KEY)
+    items, error = await jellyfin.latest_section()
+    assert items is not None
+    assert [item.title for item in items] == ["Film"]
+    assert error is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [True, False])
+async def test_latest_continues_a_library_while_another_is_waiting(retry, monkeypatch):
+    monkeypatch.setattr(importlib.import_module("nodvard_deck_ext_jellyfin.client"), "MEDIA_TIMEOUT_S", 1)
+    fake = FakeJellyfin()
+    fake.users = []
+    fake.media_folders = {"Items": [{"Id": "fast"}, {"Id": "slow"}]}
+    continued = asyncio.Event()
+
+    async def items(request):
+        params = request.url.params
+        if params["ParentId"] == "slow":
+            await continued.wait()
+            return httpx.Response(200, json={"Items": [{"Name": "Langsamer Film", "Type": "Movie"}]})
+        if params["Limit"] == "50" and "StartIndex" not in params:
+            if retry:
+                return httpx.Response(200, content=b" " * (256 * 1024 + 1))
+            return httpx.Response(200, json={"Items": [
+                {"Id": f"episode-{i}", "Name": f"Folge {i}", "Type": "Episode",
+                 "SeriesId": "series", "SeriesName": "Serie"} for i in range(50)
+            ]})
+        continued.set()
+        return httpx.Response(200, json={"Items": [{"Name": "Schneller Film", "Type": "Movie"}]})
+
+    fake.overrides["/Items"] = items
+    jellyfin = jf_client.JellyfinClient(_Http(fake.handler), name="jf", base_url=BASE, api_key=KEY)
+    items, error = await jellyfin.latest_section()
+    assert error is None, error
+    assert items is not None
+    assert {item.title for item in items} >= {"Langsamer Film", "Schneller Film"}
+
+
+@pytest.mark.asyncio
+async def test_latest_falls_back_after_a_large_not_found_response():
+    fake = FakeJellyfin()
+    fake.media_folders = {"Items": []}
+    legacy = f"/Users/{fake.users[0]['Id']}/Items/Latest"
+    fake.overrides["/Items/Latest"] = lambda request: httpx.Response(404, content=b" " * (256 * 1024 + 1))
+    fake.overrides[legacy] = lambda request: httpx.Response(
+        200, json=[{"Name": "Film vom alten Endpunkt", "Type": "Movie"}],
+    )
+    jellyfin = jf_client.JellyfinClient(_Http(fake.handler), name="jf", base_url=BASE, api_key=KEY)
+    items, error = await jellyfin.latest_section()
+    assert error is None, error
+    assert items is not None
+    assert [item.title for item in items] == ["Film vom alten Endpunkt"]
+    assert fake.paths()[2:] == ["/Items/Latest", legacy]
+
+
+@pytest.mark.asyncio
+async def test_latest_ignores_unsafe_ids_and_caps_library_queries(client, db_session, test_settings):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    fake.users = [
+        {"Id": user_id, "Policy": {"EnableAllFolders": True}, "Configuration": {"HidePlayedInLatest": False}}
+        for user_id in ("../evil", "u-safe")
+    ]
+    fake.media_folders = {
+        "Items": [
+            {"Id": "../escape", "CollectionType": "movies"},
+            {"Id": "a&b=1", "CollectionType": "tvshows"},
+            *[{"Id": f"lib-{i}", "CollectionType": "movies"} for i in range(40)],
+        ]
+    }
+    fake.latest_by_parent = {
+        "lib-0": [{"Name": "Sichtbarer Film", "Type": "Movie", "DateCreated": "2026-10-10T00:00:00Z"}],
+        "lib-30": [{"Name": "Neuester Film", "Type": "Movie", "DateCreated": "2026-10-11T00:00:00Z"}],
+    }
+    connection = _only(await _overview(client, headers))
+    assert connection["state"] == "ok"
+    assert [item["title"] for item in connection["latest"]] == ["Sichtbarer Film"]
+    assert connection["problems"] == [
+        "Neu hinzugefügt: 30 von 40 Bibliotheken gelesen. Deck prüft höchstens 30 Bibliotheken pro Jellyfin-Server.",
+    ]
+    latest_reqs = [r for r in fake.requests if r.url.path == "/Items/Latest"]
+    assert len(latest_reqs) == jf_client.MAX_LIBRARIES
+    assert all(r.url.params["userId"] == "u-safe" for r in latest_reqs)
+    assert all(".." not in str(r.url) and "b=1" not in str(r.url) for r in latest_reqs)
+
+
+def test_parse_users_folders_and_grouped_series_defensively():
+    assert parse.parse_user_ids([
+        {"Id": "disabled", "Policy": {"IsAdministrator": True, "IsDisabled": True, "EnableAllFolders": True}, "Configuration": {"HidePlayedInLatest": False}},
+        {"Id": "limited", "Policy": {"IsAdministrator": False, "IsDisabled": False, "EnableAllFolders": False}, "Configuration": {"HidePlayedInLatest": False}},
+        {"Id": "admin-hide", "Policy": {"IsAdministrator": True, "IsDisabled": False, "EnableAllFolders": True}, "Configuration": {"HidePlayedInLatest": True}},
+        {"Id": "admin-show", "Policy": {"IsAdministrator": True, "IsDisabled": False, "EnableAllFolders": True}, "Configuration": {"HidePlayedInLatest": False}},
+        {"Id": "../bad", "Policy": {"EnableAllFolders": True}, "Configuration": {"HidePlayedInLatest": False}},
+    ]) == ["admin-show"]
+    assert parse.parse_user_ids({}) is None
+    assert parse.parse_media_folders({
+        "Items": [
+            {"Id": "m1", "CollectionType": "movies"},
+            {"Id": "m1", "CollectionType": "movies"},
+            {"Id": "b1", "CollectionType": "boxsets"},
+            {"Id": "p1", "CollectionType": "playlists"},
+            {"Id": "mix1"},
+            {"Id": "bad/id"},
+        ]
+    }) == ["m1", "mix1"]
+    assert parse.parse_media_folders([]) is None
+    assert parse.parse_latest_entries({}) is None
+
+    long_series = parse.parse_latest_entries([
+        {"Id": "s1", "Name": "S" * 120, "Type": "Series", "ChildCount": 12, "DateLastMediaAdded": "2026-10-12T10:00:00Z", "DateCreated": "2020-01-01T00:00:00Z"},
+        {"Id": "a1", "Name": "Album", "Type": "MusicAlbum", "AlbumArtists": [{"Name": "Orchester"}], "DateCreated": "2026-10-11T10:00:00Z"},
+    ])
+    assert long_series is not None
+    merged = parse.merge_latest([long_series], limit=12)
+    assert len(merged[0].title) == parse.MAX_TEXT and merged[0].title.endswith(" (12 Folgen)")
+    assert merged[0].added_at is not None and merged[0].added_at.isoformat() == "2026-10-12T10:00:00+00:00"
+    assert (merged[1].kind, merged[1].title, merged[1].artist) == ("audio", "Album", "Orchester")
 
 
 @pytest.mark.asyncio
@@ -850,14 +1750,14 @@ async def test_one_failing_part_does_not_hide_the_others(client, db_session, tes
     assert connection["state"] == "ok" and connection["message"] is None
     assert (connection["playbacks"], connection["playback_count"]) == (None, None)
     assert connection["transcoding_count"] is None
-    assert connection["counts"]["movies"] == 482 and len(connection["latest"]) == 5
+    assert connection["counts"]["movies"] == 482 and len(connection["latest"]) == 4
     assert connection["problems"] == ["Laufende Wiedergaben: Jellyfin „jf“ meldet einen Fehler (HTTP 500). Schau in das Protokoll von Jellyfin."]
     rows = (await _widget(client, headers))["data"]
     assert len(rows) == 1 and rows[0]["label"] == "unvollständig" and rows[0]["tone"] == "warn"
     assert "Wiedergaben nicht lesbar" in rows[0]["subtitle"] and "meldet einen Fehler (HTTP 500)" in rows[0]["subtitle"]
 
     fake.overrides["/Items/Counts"] = lambda request: httpx.Response(200, text="<html>")
-    fake.overrides["/Items"] = lambda request: httpx.Response(200, json={"Items": "x"})
+    fake.overrides["/Items/Latest"] = lambda request: httpx.Response(200, json={"Items": "x"})
     _service().clear()
     connection = _only(await _overview(client, headers))
     assert connection["state"] == "error", "wenn nichts zu lesen war, ist es ein Fehler"
@@ -873,7 +1773,36 @@ async def test_a_revoked_key_during_the_queries_is_an_auth_failure(client, db_se
     fake.overrides["/Sessions"] = lambda request: httpx.Response(401, text="no")
     connection = _only(await _overview(client, headers))
     assert connection["state"] == "auth_failed" and "API-Schlüssel wurde abgelehnt" in connection["message"]
-    assert connection["version"] == "10.10.7" and connection["playbacks"] is None
+    assert connection["version"] == "10.10.7"
+    assert (connection["playbacks"], connection["counts"], connection["latest"]) == (None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_rejected_key_in_items_pauses_manual_refreshes(client, db_session, test_settings):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    fake.users = []
+
+    def items(request):
+        if request.url.params["ParentId"] == "lib-movies":
+            return httpx.Response(500)
+        return httpx.Response(401, headers={"Content-Encoding": "unsupported"})
+
+    fake.overrides["/Items"] = items
+    now = [1000.0]
+    _service()._clock = lambda: now[0]
+
+    connection = _only(await _overview(client, headers))
+    assert {"/Items", "/Sessions", "/Items/Counts"} <= set(fake.paths())
+    assert connection["state"] == "auth_failed" and "HTTP 401" in connection["message"]
+    calls = len(fake.requests)
+
+    now[0] += jf_service.AUTH_FAILED_TTL_S - 1
+    assert _only(await _overview(client, headers, "?refresh=true"))["state"] == "auth_failed"
+    assert len(fake.requests) == calls
+    now[0] += 1
+    await _overview(client, headers, "?refresh=true")
+    assert len(fake.requests) == 2 * calls
 
 
 @pytest.mark.asyncio
@@ -1091,7 +2020,7 @@ async def test_redirects_are_reported_never_followed_and_never_show_the_foreign_
 async def test_a_redirect_in_one_part_is_a_problem_of_that_part_only(client, db_session, test_settings):
     headers, fake = await _enable(client, db_session, test_settings)
     await _configure(client, headers, _connection())
-    fake.overrides["/Items"] = lambda request: httpx.Response(307, headers={"Location": "https://angreifer.example/"})
+    fake.overrides["/Items/Latest"] = lambda request: httpx.Response(307, headers={"Location": "https://angreifer.example/"})
     connection = _only(await _overview(client, headers))
     assert connection["state"] == "ok" and connection["latest"] is None
     assert "Neu hinzugefügt: Jellyfin „jf“ leitet auf eine andere Adresse um (HTTP 307)." in connection["problems"][0]
@@ -1129,10 +2058,11 @@ async def test_the_server_vanishing_after_the_first_answer_is_unreachable(client
     headers, fake = await _enable(client, db_session, test_settings)
     await _configure(client, headers, _connection())
 
-    def gone(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("[Errno 111] Connection refused")
+    def last_answer(request: httpx.Request) -> httpx.Response:
+        fake.error = httpx.ConnectError("[Errno 111] Connection refused")
+        return httpx.Response(200, json=fake.info)
 
-    fake.overrides.update({"/Sessions": gone, "/Items/Counts": gone, "/Items": gone})
+    fake.overrides["/System/Info"] = last_answer
     connection = _only(await _overview(client, headers))
     assert connection["state"] == "unreachable" and connection["version"] == "10.10.7"
 
@@ -1225,7 +2155,9 @@ async def test_a_fingerprint_goes_into_the_call_instead_of_the_switch(client, db
     await _configure(client, headers, _connection(url="https://jellyfin.example.com", pin="ab" * 32, insecure=True))
     connection = _only(await _overview(client, headers))
     assert connection["state"] == "ok", connection["message"]
-    assert sorted(r.url.path for r in fake.pinned_requests) == ["/Items", "/Items/Counts", "/Sessions", "/System/Info"]
+    assert sorted(r.url.path for r in fake.pinned_requests) == [
+        "/Items/Counts", "/Items/Latest", "/Items/Latest", "/Library/MediaFolders", "/Sessions", "/System/Info", "/Users",
+    ]
     assert fake.insecure_requests == [], "mit Fingerabdruck wird nie ungeprüft verbunden, auch wenn der Schalter an ist"
     health = await _health()
     assert health.healthy is True
@@ -1289,21 +2221,22 @@ async def test_results_are_cached_for_a_short_time_and_the_key_is_read_only_when
     first = await _overview(client, headers)
     assert (await client.get(f"{API}/widgets/status", headers=headers)).status_code == 200
     assert await _overview(client, headers) == first
-    assert len(fake.requests) == 4, "Seite und Kachel fragen Jellyfin nur einmal (vier Aufrufe)"
+    assert len(fake.requests) == 7, "Seite und Kachel fragen Jellyfin nur einmal"
     assert reads == ["jellyfin-key:jf"]
 
+    now[0] += 5.0
     await _overview(client, headers, "?refresh=true")
-    assert len(fake.requests) == 8, "der Knopf Aktualisieren umgeht den Zwischenspeicher"
+    assert len(fake.requests) == 14, "nach der Mindestpause kann Aktualisieren den Zwischenspeicher umgehen"
     assert reads == ["jellyfin-key:jf"] * 2
 
     await _overview(client, headers)
-    assert len(fake.requests) == 8
+    assert len(fake.requests) == 14
     now[0] += jf_service.CACHE_TTL_S - 1
     await _overview(client, headers)
-    assert len(fake.requests) == 8
+    assert len(fake.requests) == 14
     now[0] += 2.0
     await _overview(client, headers)
-    assert len(fake.requests) == 12, "nach 20 Sekunden wird neu gefragt"
+    assert len(fake.requests) == 21, "nach 20 Sekunden wird neu gefragt"
 
     saved = await client.put(
         f"/api/v1/extensions/{EXT}/settings", json={"current_password": "correct-horse-battery", "values": {"connections": [_connection(insecure=True)]}}, headers=headers,
@@ -1311,7 +2244,56 @@ async def test_results_are_cached_for_a_short_time_and_the_key_is_read_only_when
     assert saved.status_code == 200, saved.text
     assert not saved.json().get("secrets_cleared"), "dieselbe Adresse: der Schlüssel bleibt"
     assert _only(await _overview(client, headers))["state"] == "ok"
-    assert len(fake.requests) == 16, "nach geänderten Einstellungen wird sofort neu gefragt"
+    assert len(fake.requests) == 28, "nach geänderten Einstellungen wird sofort neu gefragt"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_refreshes_share_a_result_and_observe_the_minimum_interval(client, db_session, test_settings):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    service = _service()
+    now = [1000.0]
+    service._clock = lambda: now[0]
+    started = asyncio.Event()
+    waiting = asyncio.Event()
+    release_first = asyncio.Event()
+    release_second = asyncio.Event()
+
+    class RefreshLock(asyncio.Lock):
+        async def acquire(self) -> bool:
+            if self.locked():
+                waiting.set()
+                await release_second.wait()
+            return await super().acquire()
+
+    async def info(request):
+        started.set()
+        await release_first.wait()
+        return httpx.Response(200, json=fake.info)
+
+    service._locks["jf"] = RefreshLock()
+    fake.overrides["/System/Info"] = info
+    async with asyncio.TaskGroup() as refreshes:
+        first = refreshes.create_task(_overview(client, headers, "?refresh=true"))
+        await asyncio.wait_for(started.wait(), 5)
+        second = refreshes.create_task(_overview(client, headers, "?refresh=true"))
+        await asyncio.wait_for(waiting.wait(), 5)
+        release_first.set()
+        result = await first
+
+        now[0] += 4.0
+        assert await _overview(client, headers, "?refresh=true") == result
+        assert fake.paths().count("/System/Info") == 1
+        # Der wartende Abruf prüft den Cache erst nach Ablauf der Mindestpause.
+        now[0] += 1.0
+        release_second.set()
+
+    assert second.result() == result
+    assert fake.paths().count("/System/Info") == 1
+    assert fake.paths().count("/Items/Latest") == 2
+
+    await _overview(client, headers, "?refresh=true")
+    assert fake.paths().count("/System/Info") == 2
 
 
 @pytest.mark.asyncio
@@ -1328,6 +2310,232 @@ async def test_changing_the_address_removes_the_key_so_it_never_goes_to_a_new_ta
     connection = _only(await _overview(client, headers))
     assert connection["state"] == "not_configured"
     assert all(r.url.host != "angreifer.example.com" for r in fake.requests)
+
+
+@pytest.mark.asyncio
+async def test_waiting_refresh_resolves_current_address_and_tls(client, db_session, test_settings, monkeypatch):
+    headers, _ = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    service = _service()
+    cfg, = await service.configs()
+    entered = asyncio.Event()
+    loaded_configs = []
+
+    class ObservedLock(asyncio.Lock):
+        async def acquire(self):
+            if self.locked():
+                entered.set()
+            return await super().acquire()
+
+    async def load(current, has_key):
+        assert has_key
+        loaded_configs.append(current)
+        return service._failed(current, "error", "Test")
+
+    monkeypatch.setattr(service, "_load_bounded", load)
+    lock = service._locks[cfg.name] = ObservedLock()
+    new_url = "https://jellyfin-neu.example.com:8920"
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        async with lock:
+            tasks.create_task(service.overview(refresh=True))
+            await entered.wait()
+            await _configure(client, headers, _connection(url=new_url, pin=PIN))
+
+    assert loaded_configs == [jf_config.ConnectionConfig(cfg.name, new_url, False, PIN)]
+
+
+@pytest.mark.asyncio
+async def test_settings_and_key_are_read_under_the_same_lock(client, db_session, test_settings, monkeypatch):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection(url="https://jellyfin.example.com:8920", pin=PIN))
+    loaded = get_extension_runtime().loaded[EXT]
+    service = _service()
+    cfg, = await service.configs()
+    lock = extension_settings.lock_for(loaded.store_id or EXT)
+    config_read = service._current_config
+    vault_use = loaded.ctx.vault_use
+    lock_states = []
+
+    async def read_config(name):
+        lock_states.append(lock.locked())
+        return await config_read(name)
+
+    @asynccontextmanager
+    async def read_key(handle):
+        lock_states.append(lock.locked())
+        async with vault_use(handle) as value:
+            yield value
+
+    monkeypatch.setattr(service, "_current_config", read_config)
+    monkeypatch.setattr(loaded.ctx, "vault_use", read_key)
+    connection = await service._test_one(cfg)
+
+    assert connection == {"healthy": True}
+    assert lock_states == [True, True]
+    assert fake.paths() == ["/System/Info"]
+    assert not lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_vault_replacement_requires_current_jellyfin_target(
+    client, db_session, test_settings, monkeypatch,
+):
+    from nodvard_deck.core import security
+    from nodvard_deck.models import Role, RolePermission, User
+
+    headers, _ = await _enable(client, db_session, test_settings)
+    url = "https://jellyfin.example.com:8920"
+    connection_url = f"{url}?ignored=fixture"
+    await _configure(client, headers, _connection(url=connection_url, pin=PIN))
+    settings_path = f"/api/v1/extensions/{EXT}/settings"
+    password = "Tresor-Beispielpasswort"
+    role = Role(name="tresor", permissions=[RolePermission(permission=p) for p in ("secrets.read", "secrets.write")])
+    user = User(username="tresor", password_hash=security.hash_password(password), is_active=True, roles=[role])
+    db_session.add(user)
+    await db_session.commit()
+    login = await client.post("/api/v1/auth/login", json={"username": user.username, "password": password})
+    assert login.status_code == 200
+    vault_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    assert (await client.get(settings_path, headers=vault_headers)).status_code == 403
+
+    listed = await client.get("/api/v1/secrets", headers=vault_headers)
+    assert listed.status_code == 200
+    secret, = listed.json()
+    assert secret["target_extension_id"] == EXT
+    old_revision = (await client.get(settings_path, headers=headers)).json()["secrets"][0]["target_revision"]
+    assert secret["target"] == {"addresses": [url], "revision": old_revision, "tls_mode": "pin", "fingerprint": PIN}
+    new_pin = ":".join(["CD"] * 32)
+    await _configure(client, headers, _connection(url=connection_url, pin=new_pin), key=None)
+
+    path = f"/api/v1/secrets/{secret['id']}/value"
+    replacement = "neuerbeispielschluessel"
+    payload = {"current_password": password, "value": replacement, "target_revision": secret["target"]["revision"]}
+    refused = await client.put(path, json=payload, headers=vault_headers)
+    assert refused.status_code == 409, refused.text
+    service = _service()
+    cfg, = await service.configs()
+    assert await service.read_key(cfg) == KEY
+
+    lock = extension_settings.lock_for(get_extension_runtime().store_id(EXT))
+    replace = vault.replace_secret_value
+
+    async def replace_under_lock(*args):
+        assert lock.locked()
+        return await replace(*args)
+
+    monkeypatch.setattr(vault, "replace_secret_value", replace_under_lock)
+    refreshed, = (await client.get("/api/v1/secrets", headers=vault_headers)).json()
+    target = refreshed["target"]
+    assert target["revision"] != old_revision
+    assert target["fingerprint"] == new_pin
+    saved = await client.put(path, json={**payload, "target_revision": target["revision"]}, headers=vault_headers)
+    assert saved.status_code == 204, saved.text
+    assert await service.read_key(cfg) == replacement
+
+
+@pytest.mark.asyncio
+async def test_existing_vault_caller_can_replace_jellyfin_key(client, db_session, test_settings):
+    headers, _ = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    secret, = (await client.get("/api/v1/secrets", headers=headers)).json()
+    path = f"/api/v1/secrets/{secret['id']}/value"
+    replacement = "neuerbeispielschluessel"
+    denied = await client.put(path, json={"value": replacement}, headers=headers)
+    assert denied.status_code == 403, denied.text
+    saved = await client.put(
+        path, json={"current_password": "correct-horse-battery", "value": replacement}, headers=headers,
+    )
+    assert saved.status_code == 204, saved.text
+    service = _service()
+    cfg, = await service.configs()
+    assert await service.read_key(cfg) == replacement
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label", ["jellyfin-key:Archiv Notiz", "jellyfin-key:unbelegt"])
+async def test_vault_replaces_unbound_labels_with_jellyfin_prefix(client, db_session, test_settings, label):
+    headers, _ = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    created = await client.post(
+        "/api/v1/secrets", json={"label": label, "kind": "generic", "value": "alterwert"}, headers=headers,
+    )
+    assert created.status_code == 201, created.text
+    secret_id = created.json()["id"]
+    entries = (await client.get("/api/v1/secrets", headers=headers)).json()
+    assert next(entry for entry in entries if entry["id"] == secret_id).get("target_extension_id") is None
+    replacement = "neuerwert"
+    saved = await client.put(
+        f"/api/v1/secrets/{secret_id}/value",
+        json={"current_password": "correct-horse-battery", "value": replacement},
+        headers=headers,
+    )
+    assert saved.status_code == 204, saved.text
+    row = await db_session.get(Secret, secret_id, populate_existing=True)
+    keyring = vault.load_keyring(test_settings)
+    assert vault.decrypt_str(vault.fernet_for_version(keyring, row.key_version), row.ciphertext) == replacement
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["settings", "fingerprint", "put_secret", "delete_secret", "vault"])
+async def test_settings_writes_release_connection_before_waiting(client, file_db, test_settings, monkeypatch, route):
+    test_settings.extensions_dir = REPO_EXTENSIONS_DIR
+    async with file_db.begin() as session:
+        await extensions_service.discover_and_sync(session, test_settings)
+    headers = await _login(client)
+    extension = f"/api/v1/extensions/{EXT}"
+    enabled = await enable_module(client, f"{extension}/enable", headers=headers)
+    assert enabled.status_code == 200, enabled.text
+    await _configure(client, headers, _connection(url="https://jellyfin.example.com:8920", pin=PIN))
+    secret, = (await client.get("/api/v1/secrets", headers=headers)).json()
+    confirm = {"current_password": "correct-horse-battery"}
+    label = "jellyfin-key:jf"
+    value = {"value": "neuerbeispielschluessel", **confirm}
+    method, path, body, status = {
+        "settings": ("PUT", f"{extension}/settings", {"values": {}}, 200),
+        "fingerprint": ("PUT", f"{extension}/settings/fingerprint", {"connection": "jf", "sha256": PIN, **confirm}, 200),
+        "put_secret": ("PUT", f"{extension}/secrets", {"label": label, **value}, 204),
+        "delete_secret": ("DELETE", f"{extension}/secrets?label={label}", confirm, 204),
+        "vault": ("PUT", f"/api/v1/secrets/{secret['id']}/value", value, 204),
+    }[route]
+    lock_for = extension_settings.lock_for
+    lock = lock_for(get_extension_runtime().store_id(EXT))
+    waiting = asyncio.Event()
+
+    @asynccontextmanager
+    async def watch_lock(store_id):
+        waiting.set()
+        async with lock_for(store_id):
+            yield
+
+    monkeypatch.setattr(extension_settings, "lock_for", watch_lock)
+    pool = file_db.kw["bind"].pool
+    assert pool.checkedout() == 0
+    try:
+        async with lock:
+            request = asyncio.create_task(client.request(method, path, json=body, headers=headers))
+            await asyncio.wait_for(waiting.wait(), 3)
+            pool_in_use = pool.checkedout()
+    finally:
+        response = await request
+    assert pool_in_use == 0
+    assert response.status_code == status, response.text
+
+
+@pytest.mark.asyncio
+async def test_connection_check_discards_a_config_after_an_address_change(client, db_session, test_settings, monkeypatch):
+    headers, _ = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    service = _service()
+    cfg, = await service.configs()
+    await _configure(client, headers, _connection(url="https://jellyfin-neu.example.com:8920"))
+
+    def open_client(*args, **kwargs):
+        pytest.fail("Für die veraltete Konfiguration darf kein HTTP-Client entstehen")
+
+    monkeypatch.setattr(service, "client", open_client)
+    result = await service._test_one(cfg)
+    assert result["healthy"] is False
+    assert "während der Abfrage geändert" in result["error"]
 
 
 @pytest.mark.asyncio
@@ -1361,9 +2569,14 @@ async def test_the_three_parts_of_one_connection_are_asked_at_the_same_time(clie
         return meet
 
     fake.overrides.update({
-        "/Sessions": meeting(fake.sessions), "/Items/Counts": meeting(fake.counts), "/Items": meeting(fake.latest),
+        "/Sessions": meeting(fake.sessions), "/Items/Counts": meeting(fake.counts), "/Users": meeting(fake.users),
     })
-    assert _only(await _overview(client, headers))["state"] == "ok"
+    connection = _only(await _overview(client, headers))
+    assert connection["state"] == "ok" and connection["problems"] == []
+    assert [item["title"] for item in connection["playbacks"]] == ["Der Beispielfilm", "Der Besuch"]
+    assert connection["counts"]["movies"] == 482
+    assert connection["latest"][0]["title"] == "Der zweite Beispielfilm"
+    assert fake.paths().count("/Items/Latest") == 2
 
 
 @pytest.mark.asyncio
@@ -1405,6 +2618,7 @@ def test_time_limits_are_thirty_seconds_per_request_and_fifty_per_connection():
 @pytest.mark.asyncio
 async def test_unusable_entries_become_error_cards_without_a_request(client, db_session, test_settings):
     headers, fake = await _enable(client, db_session, test_settings)
+    _service()._clock = lambda: 1000.0
     loaded = get_extension_runtime().loaded[EXT]
     await loaded.ctx.settings.set({"connections": [
         {"name": "ok", "base_url": BASE},
@@ -1417,7 +2631,9 @@ async def test_unusable_entries_become_error_cards_without_a_request(client, db_
     assert "mehrfach vergeben" in body["connections"][1]["message"]
     assert "passwort" not in json.dumps(body)
     assert body["connections"][2]["url"] is None
-    assert len(fake.requests) == 4 and {r.url.host for r in fake.requests} == {"jellyfin.example.com"}, "nur der brauchbare Eintrag fragt an"
+    assert len(fake.requests) == 7 and {r.url.host for r in fake.requests} == {"jellyfin.example.com"}, "nur der brauchbare Eintrag fragt an"
+    assert await _overview(client, headers) == body
+    assert len(fake.requests) == 7
 
 
 @pytest.mark.asyncio

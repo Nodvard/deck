@@ -22,6 +22,7 @@ import httpx
 
 from .. import edition, image_info
 from ..version import __version__
+from . import release_signing
 
 logger = logging.getLogger("nodvard_deck.updates")
 
@@ -30,6 +31,7 @@ REPOSITORY = "nodvard/deck"
 Als Text, weil der Update-Helfer ihn hier ohne Import liest. Gesucht wird nach dem Image der laufenden Ausgabe."""
 
 REGISTRY_HOST = "ghcr.io"
+PELICAN_REPOSITORY = "nodvard/deck-pelican"
 OFFICIAL_IMAGE = f"{REGISTRY_HOST}/{REPOSITORY}"
 # Release-Notizen: CHANGELOG.md im Stand des Tags. Das Tag gibt es sofort, die Release-Seite erst nach dem
 # Veröffentlichen.
@@ -53,8 +55,7 @@ DEFAULT_CHANNEL = "stable"
 TIMEOUT_S = 5.0
 """Höchstdauer je Anfrage."""
 TOTAL_TIMEOUT_S = 15.0
-"""Höchstdauer der ganzen Prüfung: Token und alle Seiten müssen darin fertig sein, das Manifest (Digest)
-bekommt nur den Rest."""
+"""Frist für die Versionssuche; ältere Pelican-Abbilder bekommen danach bis zu TIMEOUT_S für Zwischenversionen."""
 PAGE_SIZE = 100
 MAX_PAGES = 10
 MAX_BODY_BYTES = 1024 * 1024
@@ -63,10 +64,12 @@ MAX_TAG_LENGTH = 64
 
 KINDS_ANNOTATION = "io.nodvard.deck.release.kinds"
 """Annotation am Image-Index, die `release.yml` aus dem Änderungsprotokoll der Version schreibt."""
+VERSION_ANNOTATION = "org.opencontainers.image.version"
 KINDS = ("sicherheit", "behoben", "verbessert", "neu", "dokumentation")
 MAX_KIND_LOOKUPS = 10
 """So viele Versionen ab der neuesten werden höchstens nach ihren Arten gefragt; was darüber hinausgeht, bleibt
 unbekannt."""
+PELICAN_LOOKUP_CONCURRENCY = 16
 
 CACHE_NAME = "update_check.json"
 STALE_TMP_S = 3600
@@ -153,15 +156,19 @@ def versions_up_to(tags: list[Any], latest: str, channel: str) -> list[str]:
     return [found[key] for key in sorted(found, reverse=True)]
 
 
-def kinds_of(manifest: bytes) -> tuple[list[str], bool] | None:
-    """Die bekannten Arten aus der Annotation am Image-Index in fester Reihenfolge und ob es nur bekannte waren;
-    `None`, wenn die Annotation fehlt oder unlesbar ist."""
+def _annotations_of(manifest: bytes) -> dict[str, Any]:
     try:
         data = json.loads(manifest)
     except (ValueError, RecursionError):
-        return None
+        return {}
     annotations = data.get("annotations") if isinstance(data, dict) else None
-    value = annotations.get(KINDS_ANNOTATION) if isinstance(annotations, dict) else None
+    return annotations if isinstance(annotations, dict) else {}
+
+
+def kinds_of(manifest: bytes) -> tuple[list[str], bool] | None:
+    """Die bekannten Arten aus der Annotation am Image-Index in fester Reihenfolge und ob es nur bekannte waren;
+    `None`, wenn die Annotation fehlt oder unlesbar ist."""
+    value = _annotations_of(manifest).get(KINDS_ANNOTATION)
     if not isinstance(value, str):
         return None
     named = {part.strip() for part in value.split(",")} - {""}
@@ -317,7 +324,8 @@ def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def parse_grant(raw: bytes, raw_sig: bytes, *, version: str, digest: str) -> dict[str, Any] | None:
+def parse_grant(raw: bytes, raw_sig: bytes, *, version: str, digest: str,
+                repository: str = REPOSITORY) -> dict[str, Any] | None:
     """Freigabe und Signatur (`{"grant": ..., "sig": ...}`), wenn Form und Ziel passen; die Signatur prüft der
     Helfer."""
     try:
@@ -325,10 +333,10 @@ def parse_grant(raw: bytes, raw_sig: bytes, *, version: str, digest: str) -> dic
         sig = raw_sig.decode("ascii").strip()
     except (UnicodeDecodeError, ValueError, RecursionError):
         return None
-    return {"grant": grant, "sig": sig} if grant_fits(grant, sig, version=version, digest=digest) else None
+    return {"grant": grant, "sig": sig} if grant_fits(grant, sig, version=version, digest=digest, repository=repository) else None
 
 
-def grant_fits(grant: Any, sig: Any, *, version: str, digest: str | None) -> bool:
+def grant_fits(grant: Any, sig: Any, *, version: str, digest: str | None, repository: str = REPOSITORY) -> bool:
     """Ob `grant` und `sig` die Form einer Freigabe haben und genau zu Version (fertig, keine Vorabversion) und Digest
     passen."""
     if not isinstance(grant, dict) or set(grant) != GRANT_KEYS or not isinstance(sig, str):
@@ -339,19 +347,40 @@ def grant_fits(grant: Any, sig: Any, *, version: str, digest: str | None) -> boo
                 and grant["issued_at"] < grant["expires_at"] <= grant["issued_at"] + GRANT_MAX_S)
     return (
         type(grant["fmt"]) is int and grant["fmt"] == GRANT_FORMAT
-        and grant["repo"] == OFFICIAL_IMAGE and grant["version"] == version
+        and grant["repo"] == f"{REGISTRY_HOST}/{repository}" and grant["version"] == version
         and digest is not None and grant["digest"] == digest
         and isinstance(grant["key_id"], str) and _KEY_ID_RE.fullmatch(grant["key_id"]) is not None
         and times_ok and _SIGNATURE_RE.fullmatch(sig) is not None
     )
 
 
-async def _fetch_grant(client: httpx.AsyncClient, version: str, digest: str) -> dict[str, Any] | None:
-    raw = await _release_file(client, version, GRANT_NAME)
-    raw_sig = await _release_file(client, version, GRANT_SIG_NAME) if raw is not None else None
+async def _fetch_grant(client: httpx.AsyncClient, version: str, digest: str,
+                       repository: str = REPOSITORY) -> dict[str, Any] | None:
+    if repository == PELICAN_REPOSITORY:
+        async def download(name: str) -> bytes | None | Exception:
+            try:
+                return await _release_file(client, version, name)
+            except (CheckFailed, httpx.HTTPError) as exc:
+                return exc
+
+        async with asyncio.TaskGroup() as group:
+            files = [group.create_task(download(name)) for name in ("freigabe-pelican.json", "freigabe-pelican.json.sig")]
+            for downloaded in asyncio.as_completed(files):
+                if await downloaded is None:
+                    # Eine fehlende Datei ist auch dann eindeutig, wenn der andere Abruf noch läuft.
+                    for task in files:
+                        task.cancel()
+                    return None
+        raw, raw_sig = (task.result() for task in files)
+        for result in (raw, raw_sig):
+            if isinstance(result, Exception):
+                raise result
+    else:
+        raw = await _release_file(client, version, GRANT_NAME)
+        raw_sig = await _release_file(client, version, GRANT_SIG_NAME) if raw is not None else None
     if raw is None or raw_sig is None:
         return None
-    found = parse_grant(raw, raw_sig, version=version, digest=digest)
+    found = parse_grant(raw, raw_sig, version=version, digest=digest, repository=repository)
     if found is None:
         logger.warning("update_check_grant_unusable version=%s", version)
     return found
@@ -373,16 +402,145 @@ class Found(NamedTuple):
     """`False`, wenn Tags oder Arten nicht vollständig ermittelt werden konnten."""
 
 
+async def _signed_pelican_grant(
+    client: httpx.AsyncClient, version: str, digest: str, previous_grant: Any, timeout: float,
+) -> dict[str, Any] | None:
+    try:
+        async with asyncio.timeout(timeout):
+            found = await _fetch_grant(client, version, digest, PELICAN_REPOSITORY)
+    except (CheckFailed, httpx.HTTPError, TimeoutError):
+        found = previous_grant
+    if (
+        isinstance(found, dict)
+        and grant_fits(found.get("grant"), found.get("sig"), version=version, digest=digest,
+                       repository=PELICAN_REPOSITORY)
+        and release_signing.verify(found["grant"], found["sig"])
+    ):
+        return found
+    return None
+
+
+async def _pelican_manifest(client: httpx.AsyncClient, token: str, tag: str, deadline: float) -> bytes | None:
+    try:
+        async with asyncio.timeout_at(min(deadline, asyncio.get_running_loop().time() + TIMEOUT_S)):
+            return await _manifest(client, token, tag, PELICAN_REPOSITORY)
+    except TimeoutError:
+        return None
+
+
+async def _find_pelican_stable_version(
+    client: httpx.AsyncClient, token: str, tags: list[str], stable: bytes, digest: str, deadline: float,
+    previous_grant: Any,
+) -> tuple[str, dict[str, Any] | None]:
+    top = pick_latest(tags, "stable")
+    candidates = versions_up_to(tags, top, "stable") if top else []
+    versions = iter(candidates)
+    loop = asyncio.get_running_loop()
+    # Mehrere Tags können auf denselben Index zeigen. Ein gleiches Manifest zählt erst, wenn keine laufende Abfrage
+    # eine signierte Freigabe findet, sonst entschiede die Antwortzeit über die angezeigte Version.
+    matched: list[str] = []
+
+    async def search() -> tuple[str, dict[str, Any]] | None:
+        for version in versions:
+            remaining = deadline - loop.time()
+            if matched or remaining <= 0:
+                break
+            async with asyncio.TaskGroup() as group:
+                body = group.create_task(_pelican_manifest(client, token, version, deadline))
+                signed = await _signed_pelican_grant(client, version, digest, previous_grant, min(remaining, TIMEOUT_S))
+                if signed is not None:
+                    body.cancel()
+                    return version, signed
+            if body.result() == stable:
+                matched.append(version)
+        return None
+
+    async with asyncio.TaskGroup() as group:
+        tasks = [group.create_task(search()) for _ in range(min(len(candidates), PELICAN_LOOKUP_CONCURRENCY))]
+        try:
+            for task in asyncio.as_completed(tasks):
+                if (found := await task) is not None:
+                    return found
+        finally:
+            for task in tasks:
+                task.cancel()
+    if matched:
+        return max(matched, key=_version_key), None
+    raise CheckFailed("Version des Pelican-stable-Abbilds nicht gefunden")
+
+
+async def _pelican_kinds(
+    client: httpx.AsyncClient, token: str, stable: bytes, latest: str, current: str,
+    deadline: float, tags: list[str] | None, tags_complete: bool,
+) -> tuple[list[str], bool]:
+    if not is_newer(latest, current):
+        return [], True
+    stable_kinds = kinds_of(stable)
+    kinds = set(stable_kinds[0]) if stable_kinds else set()
+    complete = False
+    try:
+        if tags is None:
+            async with asyncio.timeout_at(deadline):
+                tags, tags_complete = await _tags(client, token, PELICAN_REPOSITORY)
+        older = [tag for tag in versions_up_to(tags, latest, "stable") if tag != latest]
+        complete = bool(stable_kinds and stable_kinds[1] and tags_complete)
+        complete = complete and sum(is_newer(tag, current) for tag in older) < MAX_KIND_LOOKUPS
+        wanted = older[:MAX_KIND_LOOKUPS - 1]
+        bodies = await asyncio.gather(*(_pelican_manifest(client, token, tag, deadline) for tag in wanted))
+        for tag, body in zip(wanted, bodies):
+            if is_newer(tag, current):
+                older_kinds = kinds_of(body) if body else None
+                if older_kinds:
+                    kinds.update(older_kinds[0])
+                complete = complete and bool(older_kinds and older_kinds[1])
+    except (CheckFailed, httpx.HTTPError, TimeoutError):
+        complete = False
+    return [kind for kind in KINDS if kind in kinds], complete
+
+
+async def _fetch_pelican_latest(
+    client: httpx.AsyncClient, current: str, deadline: float, previous_grant: Any,
+) -> Found:
+    tags, tags_complete = None, False
+    async with asyncio.timeout_at(deadline):
+        token = await _token(client, PELICAN_REPOSITORY)
+        stable = await _manifest(client, token, "stable", PELICAN_REPOSITORY)
+        if stable is None:
+            raise CheckFailed("Pelican-stable-Manifest fehlt")
+        digest = "sha256:" + hashlib.sha256(stable).hexdigest()
+        latest = _annotations_of(stable).get(VERSION_ANNOTATION)
+        if _version_key(latest, allow_pre=False) is None:
+            # Ältere Abbilder tragen die Version noch nicht im Index.
+            tags, tags_complete = await _tags(client, token, PELICAN_REPOSITORY)
+
+    loop = asyncio.get_running_loop()
+    if tags is None:
+        signed, (kinds, complete) = await asyncio.gather(
+            _signed_pelican_grant(client, latest, digest, previous_grant, min(TIMEOUT_S, deadline - loop.time())),
+            _pelican_kinds(client, token, stable, latest, current, deadline, tags, tags_complete),
+        )
+    else:
+        latest, signed = await _find_pelican_stable_version(client, token, tags, stable, digest, deadline, previous_grant)
+        # Auch nach einer langen Versionssuche bekommen Zwischenversionen Zeit für ihre Manifeste.
+        kinds, complete = await _pelican_kinds(
+            client, token, stable, latest, current, max(deadline, loop.time() + TIMEOUT_S), tags, tags_complete,
+        )
+    grant = _usable_grant({"grant": signed}, latest, digest, time.time(), PELICAN_REPOSITORY)
+    return Found(latest, digest, grant, kinds, complete)
+
+
 async def fetch_latest(
     channel: str, *, current: str = __version__, repository: str = REPOSITORY,
     transport: httpx.AsyncBaseTransport | None = None, previous_grant: Any = None,
 ) -> Found:
     """Neueste Version, Digest, Freigabe und Arten seit `current`; bei Abruffehlern bleibt eine passende Freigabe.
-    Wirft `CheckFailed`, wenn Token oder Tags nicht rechtzeitig kommen. Freigaben gibt es nur für Deck."""
+    Wirft `CheckFailed`, wenn die Versionssuche scheitert."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + TOTAL_TIMEOUT_S
     async with _make_client(transport) as client:
         try:
+            if repository == PELICAN_REPOSITORY:
+                return await _fetch_pelican_latest(client, current, deadline, previous_grant)
             token, tags, latest, tags_complete = await asyncio.wait_for(_find_latest(client, channel, repository), TOTAL_TIMEOUT_S)
         except TimeoutError as exc:
             raise CheckFailed("Zeitlimit") from exc
@@ -409,11 +567,12 @@ async def fetch_latest(
                 digest = "sha256:" + hashlib.sha256(body).hexdigest()
                 if repository == REPOSITORY:
                     try:
-                        grant = await asyncio.wait_for(_fetch_grant(client, latest, digest), max(0.0, deadline - loop.time()))
+                        grant = await asyncio.wait_for(_fetch_grant(client, latest, digest, repository), max(0.0, deadline - loop.time()))
                     except Exception as exc:  # noqa: BLE001 - die Freigabe ist nur eine Zugabe
                         logger.info("update_check_grant_skipped reason=%s", str(exc) or type(exc).__name__)
                         fits = isinstance(previous_grant, dict) and grant_fits(
-                            previous_grant.get("grant"), previous_grant.get("sig"), version=latest, digest=digest)
+                            previous_grant.get("grant"), previous_grant.get("sig"), version=latest, digest=digest,
+                            repository=repository)
                         grant = previous_grant if fits else None
             if tag not in newer:
                 continue
@@ -497,12 +656,13 @@ def _same_search(cache: dict[str, Any], channel: str, repository: str) -> bool:
     return cache.get("channel") == channel and cache.get("repository", REPOSITORY) == repository
 
 
-def _usable_grant(cache: dict[str, Any], latest: str | None, digest: str | None, now: float) -> dict[str, Any] | None:
+def _usable_grant(cache: dict[str, Any], latest: str | None, digest: str | None, now: float,
+                  repository: str = REPOSITORY) -> dict[str, Any] | None:
     found = cache.get("grant")
     if not latest or not isinstance(found, dict):
         return None
     grant, sig = found.get("grant"), found.get("sig")
-    if not grant_fits(grant, sig, version=latest, digest=digest):
+    if not grant_fits(grant, sig, version=latest, digest=digest, repository=repository):
         return None
     if grant["issued_at"] > now + GRANT_CLOCK_SLACK_S or now >= grant["expires_at"]:
         return None
@@ -538,7 +698,7 @@ def _result(
     error = _str_or_none(own.get("error"))
     if source == "cache" and error:
         source = "offline"
-    grant = _usable_grant(own, latest, digest, time.time()) if repository == REPOSITORY else None
+    grant = _usable_grant(own, latest, digest, time.time(), repository) if repository in (REPOSITORY, PELICAN_REPOSITORY) else None
     return {
         "current": current,
         "latest": latest,

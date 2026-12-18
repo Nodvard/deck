@@ -671,6 +671,29 @@ describe("ContainersPage -- Container-Verwaltung", () => {
     expect(within(panel).queryByRole("button", { name: "In Stack umwandeln" })).toBeNull();
   });
 
+  it.each([false, true])("Details: gestoppter Container mit unbekannten Ports: %s", async (portsUnknown) => {
+    const base = dockerFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await base(input, init);
+      if (!String(input).endsWith("/nginx/inspect")) return response;
+      return Response.json({ ...await response.json(), running: false, ports_unknown: portsUnknown });
+    }));
+    render(<ContainersPage />);
+    const row = (await screen.findByText("nginx")).closest("tr")!;
+    fireEvent.click(within(row).getByRole("button", { name: "Details" }));
+    const panel = within(await screen.findByTestId("inspect-h1:nginx"));
+    expect(panel.getByText("gestoppt")).toBeInTheDocument();
+    expect(panel.queryByText("gesund")).toBeNull();
+    expect(panel.getByText("Konfigurierte Ports (Container gestoppt)")).toBeInTheDocument();
+    if (portsUnknown) {
+      expect(panel.getByText(/Ports unbekannt, das Hilfsskript auf diesem Server ist älter/)).toBeInTheDocument();
+      expect(panel.queryByText("8080 → 80/tcp")).toBeNull();
+    } else {
+      expect(panel.getByText("8080 → 80/tcp")).toBeInTheDocument();
+    }
+    expect(panel.getByRole("button", { name: "ändern" })).toBeInTheDocument();
+  });
+
   it("Neustart-Regel: ändern mit Rückfrage und Stack-Hinweis über die Freigabe", async () => {
     const calls: { url: string; method: string; body?: unknown }[] = [];
     vi.stubGlobal("fetch", dockerFetch(calls));

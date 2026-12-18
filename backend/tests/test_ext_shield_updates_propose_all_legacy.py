@@ -10,10 +10,10 @@ from datetime import timedelta
 import pytest
 from test_ext_shield_updates_propose_all import (  # noqa: F401 -- shield_tables ist ein Fixture
     NOW,
+    _extension_path,
     _real_app,
     _upgrade_actions,
     shield_tables,
-    up,
 )
 
 NEW_URL = "/api/v1/ext/shield/defender/updates/propose-all"
@@ -23,6 +23,7 @@ OLD_URL = "/api/v1/ext/nexus-soc/defender/updates/propose-all"
 @pytest.mark.asyncio
 async def test_an_open_proposal_from_before_the_rename_still_counts(client, db_session, test_settings, shield_tables, monkeypatch):  # noqa: F811
     from nodvard_deck.models import Action
+    from nodvard_deck_ext_shield import updates as up
 
     app = await _real_app(client, db_session, test_settings, shield_tables, monkeypatch)
     # Ein Vorschlag aus 0.6, als die Erweiterung noch `nexus-soc` hiess (die Zeile in der Datenbank behaelt die alte Kennung).

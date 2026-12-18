@@ -491,7 +491,8 @@ async def test_an_address_the_loaded_source_serves_itself_stays_with_it(tmp_path
     ([], False, ["hosts.read", "hosts.execute"]),
     (["hosts.read"], False, ["hosts.execute"]),
     (["hosts.read", "hosts.execute"], True, []),
-    (["*"], True, []),
+    # „*“ bestätigt keine aktuelle Rechteliste.
+    (["*"], False, ["hosts.read", "hosts.execute"]),
 ])
 async def test_switched_on_only_with_rights_the_old_module_had(tmp_path, db_session, test_settings, granted, enabled, extra):
     """Eingeschaltet wird das neue Modul nur, wenn die Quelle schon alle seine Rechte hatte; sonst übernimmt es
@@ -499,6 +500,10 @@ async def test_switched_on_only_with_rights_the_old_module_had(tmp_path, db_sess
     _write_ext(tmp_path / "extensions", "old-src")
     _write_ext(tmp_path / "extensions", "new-mod", ADOPTS, permissions='["hosts.read", "hosts.execute"]')
     await _old_installation(db_session, granted=granted)
+
+    await extensions_service.discover_and_sync(db_session, _settings(test_settings, tmp_path))
+    record = await extensions_service.get_record(db_session, "new-mod")
+    assert record.granted_permissions == (["hosts.read", "hosts.execute"] if enabled else [])
 
     await _boot(_app(), db_session, _settings(test_settings, tmp_path))
 

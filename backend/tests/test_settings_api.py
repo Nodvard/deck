@@ -40,7 +40,10 @@ async def test_list_settings_returns_defaults_when_unset(client):
         "notifications.retention_days": 90,
         "notifications.push_types": push_defaults(),
         # Erreichbarkeitspruefung: an, alle 2 Minuten.
+        "hosts.reboots.enabled": True, "hosts.reboots.severity": "warning",
         "hosts.reachability.enabled": True, "hosts.reachability.interval_minutes": 2,
+        "hosts.reachability.ping_enabled": True, "hosts.reachability.loss_percent": 25,
+        "hosts.metrics_alerts.enabled": True, "hosts.metrics_alerts.timeout_minutes": 5,
         # Nach Updates suchen: an, nur fertige Versionen.
         "system.update_check.enabled": True, "system.update_check.channel": "stable",
         "system.update_check.auto_security": False,
@@ -90,6 +93,39 @@ async def test_push_preferences_and_security_updates_roundtrip(client):
         assert by_key[key] == value
 
 
+async def test_dock_accepts_saved_push_preferences_outside_its_catalog(client, test_settings, db_session, monkeypatch):
+    from nodvard_deck.services import settings as store
+
+    monkeypatch.setattr(test_settings, "edition", "dock")
+    key = "notifications.push_types"
+    saved = {
+        "deck.update_result": {"enabled": False, "priority": "low"},
+        "removed.module_event": {"enabled": True, "priority": None},
+    }
+    await store.set_global(db_session, key, saved)
+    await db_session.commit()
+    headers = _auth_header(await _bootstrap_owner(client))
+    catalog = await client.get("/api/v1/settings/notification-types", headers=headers)
+    assert catalog.status_code == 200
+    assert saved.keys().isdisjoint(item["id"] for item in catalog.json())
+    read = await client.get("/api/v1/settings", headers=headers)
+    assert read.status_code == 200, read.text
+    preferences = next(row["value"] for row in read.json() if row["key"] == key)
+    assert {name: preferences[name] for name in saved} == saved
+    preferences["host.down"] = {"enabled": False, "priority": "high"}
+    url = f"/api/v1/settings/{key}"
+    proof = {"current_password": "correct-horse-battery"}
+    written = await client.put(url, json={"value": preferences, **proof}, headers=headers)
+    assert written.status_code == 200, written.text
+    assert written.json()["value"] == preferences
+    reread = await client.get("/api/v1/settings", headers=headers)
+    assert next(row["value"] for row in reread.json() if row["key"] == key) == preferences
+
+    invalid = {**preferences, "unknown.event": {"enabled": True}}
+    response = await client.put(url, json={"value": invalid, **proof}, headers=headers)
+    assert response.status_code == 422
+
+
 @pytest.mark.asyncio
 async def test_put_rejects_invalid_autonomy_mode(client):
     token = await _bootstrap_owner(client)
@@ -115,6 +151,49 @@ async def test_put_rejects_non_string_list_items(client):
         "/api/v1/settings/security.deny_patterns", json={"value": [123]}, headers=_auth_header(token)
     )
     assert r.status_code == 422
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pattern", ["[", "(", "*", r"\q", "test{4294967296}"])
+async def test_invalid_deny_pattern_keeps_saved_patterns(client, pattern):
+    token = await _bootstrap_owner(client)
+    headers = _auth_header(token)
+    url = "/api/v1/settings/security.deny_patterns"
+    confirmation = {"current_password": "correct-horse-battery"}
+    saved = [r"systemctl\s+restart\s+database"]
+    response = await client.put(url, json={**confirmation, "value": saved}, headers=headers)
+    assert response.status_code == 200, response.text
+
+    response = await client.put(url, json={**confirmation, "value": ["uptime", pattern]}, headers=headers)
+    assert response.status_code == 422, response.text
+    assert "security.deny_patterns" in response.json()["detail"]
+    assert "2" in response.json()["detail"]
+    listed = await client.get("/api/v1/settings", headers=headers)
+    assert {row["key"]: row["value"] for row in listed.json()}["security.deny_patterns"] == saved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("key", "invalid", "valid"), [
+    ("security.deny_patterns", ["(?<name>shutdown)"], ["(?P<name>shutdown)"]),
+    ("maintenance.windows",
+     [{"cron": "0 3 * * *", "duration_minutes": 10**14}],
+     [{"cron": "0 3 * * *", "duration_minutes": 60}]),
+])
+async def test_settings_validate_before_saving(client, key, invalid, valid):
+    headers = _auth_header(await _bootstrap_owner(client))
+    url = f"/api/v1/settings/{key}"
+    confirmation = {"current_password": "correct-horse-battery"}
+    rejected = await client.put(url, json={**confirmation, "value": invalid}, headers=headers)
+    assert rejected.status_code == 422, rejected.text
+    listed = await client.get("/api/v1/settings", headers=headers)
+    assert listed.status_code == 200, listed.text
+    assert {row["key"]: row["value"] for row in listed.json()}[key] == []
+
+    saved = await client.put(url, json={**confirmation, "value": valid}, headers=headers)
+    assert saved.status_code == 200, saved.text
+    listed = await client.get("/api/v1/settings", headers=headers)
+    assert listed.status_code == 200, listed.text
+    assert {row["key"]: row["value"] for row in listed.json()}[key] == valid
 
 
 @pytest.mark.asyncio
@@ -152,6 +231,17 @@ async def test_put_maintenance_windows_rejects_missing_duration(client):
         headers=_auth_header(token),
     )
     assert r.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_put_maintenance_windows_rejects_unrepresentable_duration(client):
+    headers = _auth_header(await _bootstrap_owner(client))
+    response = await client.put(
+        "/api/v1/settings/maintenance.windows",
+        headers=headers,
+        json={"value": [{"cron": "0 2 * * 0", "duration_minutes": 10**14}]},
+    )
+    assert response.status_code == 422, response.text
 
 
 @pytest.mark.asyncio
@@ -198,7 +288,10 @@ async def test_list_settings_survives_saved_branding(client):
     assert {row["key"] for row in r.json()} == {
         "autonomy.mode", "autonomy.max_risk", "security.deny_patterns", "maintenance.windows",
         "system.timezone", "audit.retention_days", "jobs.run_retention_days", "notifications.retention_days",
+        "hosts.reboots.enabled", "hosts.reboots.severity",
         "hosts.reachability.enabled", "hosts.reachability.interval_minutes",
+        "hosts.reachability.ping_enabled", "hosts.reachability.loss_percent",
+        "hosts.metrics_alerts.enabled", "hosts.metrics_alerts.timeout_minutes",
         "system.update_check.enabled", "system.update_check.channel", "system.update_check.auto_security",
         "ssh.confirm_new_host_keys", "system.trusted_proxies", "notifications.push_types",
     }

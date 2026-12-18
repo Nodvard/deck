@@ -517,6 +517,49 @@ def test_apply_rejects_a_second_custom_listener(server, tmp_path, socket):
     _assert_no_hardening_files(conf, tmp_path)
 
 
+@pytest.mark.parametrize("listener_parent,session_parent,session_uids,other_exe,allowed", [
+    pytest.param(121, 120, (0, 0), None, True, id="privilege-separated"),
+    pytest.param(120, 120, (0, 0), None, True, id="direct-parent"),
+    pytest.param(121, 120, (1000, 0), None, False, id="parent-real-uid"),
+    pytest.param(121, 120, (0, 1000), None, False, id="parent-effective-uid"),
+    pytest.param(121, 120, (0, 0), 121, False, id="parent-executable"),
+    pytest.param(121, 1, (0, 0), None, False, id="parent-outside-service"),
+    pytest.param(121, 120, (0, 0), 122, False, id="listener-executable"),
+])
+def test_apply_checks_ssh_session_listener(
+    server, tmp_path, listener_parent, session_parent, session_uids, other_exe, allowed,
+):
+    run, conf, _, log = server
+    process = tmp_path / "proc"
+    main_exe = process / "120/exe"
+    main_exe.touch()
+    for pid, parent, (uid, euid) in ((121, session_parent, session_uids), (122, listener_parent, (1000, 1000))):
+        directory = process / str(pid)
+        directory.mkdir()
+        exe = directory / "exe"
+        if pid == other_exe:
+            exe.touch()
+        else:
+            exe.hardlink_to(main_exe)
+        (directory / "status").write_text(f"PPid:\t{parent}\nUid:\t{uid}\t{euid}\t{uid}\t{uid}\n")
+    (tmp_path / "listeners").write_text(
+        'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=120,fd=3))\n'
+        'LISTEN 0 128 127.0.0.1:2222 0.0.0.0:* users:(("sshd",pid=122,fd=4))\n'
+    )
+
+    result = run("apply", TOKEN)
+
+    if allowed:
+        assert result.returncode == 0, result.stderr
+        assert "@@pending=yes" in result.stdout.splitlines()
+    else:
+        assert result.returncode != 0
+        assert "cannot verify SSH service" in result.stderr
+        assert "@@pending=yes" not in result.stdout.splitlines()
+        _assert_no_hardening_files(conf, tmp_path)
+        assert not any(line.startswith("reload ") for line in log.read_text().splitlines())
+
+
 @pytest.mark.parametrize("old_active", [False, True])
 def test_off_reloads_the_changed_socket_target_before_clearing_state(server, tmp_path, old_active):
     run, conf, _, _ = server
@@ -796,6 +839,7 @@ def test_apply_without_systemd_cannot_confirm_a_custom_configuration(server, tmp
     custom = conf.parent.parent / "custom.conf"
     (tmp_path / "proc/120/cmdline").write_bytes(f"/usr/sbin/sshd\0-D\0-f\0{custom}\0".encode())
 
+    assert "@@systemd=no" in run("status").stdout.splitlines()
     result = run("apply", TOKEN)
 
     assert result.returncode != 0

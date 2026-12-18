@@ -278,9 +278,30 @@ Whatever you type or paste is cleared from the form when you submit it.
 
 ### 3.3 Run the setup command on the server
 
-The command uses **short lines of at most 1000 characters**. Copy it to the clipboard with **"Copy"** („Kopieren“)
-(this also works on `http://`, without a secure context), log in to the server (via `ssh`, at the screen, or via the
-console of your VM management), paste the entire command, press Enter. Keep the line breaks. It
+At the top is the **short command**: a single line of fewer than 300 characters, for example
+
+```sh
+F=$(mktemp) && curl -fsS -o "$F" 'http://192.168.1.10:8080/api/v1/einrichtung/<token>' && echo '<checksum>  '"$F" | sha256sum -c - && sh "$F"; rm -f "$F"
+```
+
+Copy it to the clipboard with **"Copy"** („Kopieren“) (this also works on `http://`, without a secure context), log in
+to the server (via `ssh`, at the screen, or via the console of your VM management), paste it, press Enter. The command
+downloads the setup script from Nodvard Deck into a file of its own, checks its SHA-256 checksum, which is fixed in the
+command, and only then runs it. A modified script does not run, not even over `http://` in your home network. The file
+is deleted afterwards. If `curl` is missing, use the line below it with `wget`. The address in the command is valid
+for **30 minutes**; after that, reload the page. It only works for this server and key and only while you are signed
+in.
+
+The Nodvard Deck address in the command is the one you opened the page with. If the server reaches Nodvard Deck under
+a different address, set `NODVARD_DECK_PUBLIC_URL` (scheme, host and port only, for example
+`http://192.168.1.10:8080`). If the page is open via `localhost` and the variable is not set, Nodvard Deck shows a
+hint and the long command right away.
+
+**Without a connection to Nodvard Deck** („Ohne Verbindung zu Nodvard Deck“, expandable below the short command): the
+long command brings everything along and needs no connection back. It uses
+**short lines of at most 1000 characters**, but with the helper scripts it is several kilobytes long; some web
+consoles hang when pasting it. Paste
+the entire command, press Enter. Keep the line breaks. Both commands do the same. It
 
 - creates the user if necessary (without a password, login only with the key),
 - adds the public key to `~/.ssh/authorized_keys` (with `restrict,pty`: terminal, files and commands work,
@@ -370,18 +391,14 @@ When the access badge turns green and how new server keys are remembered:
 [appendix E.6](#e6-server-keys-and-the-green-badge). Replacing or deleting access, groups, deleting a server:
 [appendix E.7](#e7-replace-access-delete-groups).
 
-**Testing:** In the "Terminal" menu the server now appears (the Terminal extension switches itself on with the first
-SSH login, unless you had switched it off yourself). Open a session – if the login works, it works for all the other
-extensions too. A terminal session without any input or output closes by itself after 30 minutes.
+**Testing:** Turn on Terminal under **Settings → Extensions** and confirm the SSH permissions.
+The server will appear in the "Terminal" menu. Open a session to check that the login works.
+A terminal session without any input or output closes by itself after 30 minutes.
 
 ## 4. Enable extensions
 
-On a fresh installation, **all extensions are off** – with one exception: **Terminal switches
-itself on** as soon as you give the first server an SSH login (generate a key, password or your
-own key; see [3.2](#32-set-up-ssh-access--three-ways)). The audit log records it
-(„Erweiterung automatisch eingeschaltet“). This only happens as long as nobody has ever switched
-Terminal on or off themselves: if you switch it off on purpose, it stays off. Existing
-installations are not affected.
+On a fresh installation, **all extensions are off**. Turn on Terminal and confirm its SSH
+permissions to open servers in the web terminal.
 
 In the setup wizard (step 3, see [2.](#2-setup-wizard-setup)) you switch on the modules you want to use with a
 click. Later you can do that at any time under Settings → Extensions („Einstellungen → Erweiterungen“), with the
@@ -594,7 +611,7 @@ with the login password) or, on a **fresh installation**, in the setup wizard un
 when creating the first account).
 
 1. **Choose the file** (`.ndbak`) and upload it. There is a progress indicator; the file is streamed to disk, not held
-   in memory. Upper limit 4 GiB (`NODVARD_DECK_RESTORE_MAX_UPLOAD_BYTES`).
+   in memory. Upper limit 64 GiB (`NODVARD_DECK_RESTORE_MAX_UPLOAD_BYTES`).
 2. Enter the **password or recovery key** (for a file "with its own one-time password", only the one-time password).
    Nodvard Deck decrypts and checks everything in a separate staging folder; the backup's database is only read and
    never executed.
@@ -951,7 +968,8 @@ on). Everyone else keeps the CSS until you fix and save it.
 The three independent switches default to off. “Das wird gesendet” previews the actual JSON.
 “Weiter ohne Teilen” continues without consent. “Teilen” saves your explicit selection. Sharing
 remains locked until a receiver and privacy release are configured. [Details](USAGE-DATA.md).
-Nodvard Dock omits the module selection, so its wizard has six steps.
+In Nodvard Dock, the wizard turns on Docker automatically when all permissions are already confirmed. If permissions
+are pending or startup fails, the wizard shows the module step. Setup continues once Docker is running.
 
 **Step 7 of 7: Done** („Fertig“)
 
@@ -1234,19 +1252,27 @@ after the setup: **[Root rights and helper scripts](ROOT-RIGHTS.md)**.
 
 - **Status (online/offline):** Nodvard Deck checks servers created by hand **by itself every 2 minutes**
   (Settings → Servers & access → "Check reachability" („Einstellungen → Server & Zugänge → Erreichbarkeit prüfen“);
-  switch and interval from 1 to 60 minutes). It only checks whether the server's SSH port (default 22, otherwise the
-  port of the login) accepts a connection: without logging in, also for servers without a login. A server is only
+  switch and interval from 1 to 60 minutes). To determine the status, Deck checks whether the server's SSH port
+  (default 22, otherwise the port of the login) accepts a connection, even if no login is configured. A server is only
   considered "unreachable" („nicht erreichbar“) after **two failed attempts in a row**; "back again" counts immediately.
   When a server goes down (or comes back), there is **one notification** with a link to the server page, optionally
   also as a push; the cockpit shows it under "Needs attention" („Braucht Aufmerksamkeit“). During a **maintenance
   window** there is no push (only the history); if the outage continues after the window, the notification is
   delivered once afterwards. A server that has **never answered** (for example a typo in the address) simply shows as
-  "unreachable", without a notification. Not checked are servers that a module reads in itself (such as Proxmox
-  guests), sample servers, servers in the "Maintenance" („Wartung“) state, and servers whose default login is not SSH.
+  "unreachable", without a notification. Deck skips sample servers, servers in the "Maintenance" („Wartung“)
+  state, and servers whose default login is not SSH.
   A server without an SSH service (for example a device with SSH turned off) therefore permanently shows
   "unreachable"; if you do not want that, turn off the check on its page. "Check connection" („Verbindung prüfen“)
   still exists for the precise test including login. For unchecked servers, the cockpit shows "not checked
   yet" („noch nicht geprüft“).
+- **Ping:** Deck measures ping replies by default and shows them in the history. Partial packet loss at or above
+  the warning threshold (25% by default) can trigger a notification. For servers created by hand, Deck records
+  complete ping loss in the history. The SSH port check reports outages and recoveries for those servers.
+  Deck also checks standalone Proxmox nodes and running Proxmox guests whose manually entered address is also
+  reported by Proxmox. A ping outage can trigger a notification for these hosts. If ping measurement is unavailable
+  and a default SSH credential is configured, Deck falls back to a port check. Proxmox continues to supply their status.
+  If the history says that ping is unavailable or blocked on Linux, check that `net.ipv4.ping_group_range` in
+  Deck's network namespace includes the Deck process's group ID. Host networking uses the host's setting.
 - **Utilization and history** (CPU, memory, disk, network, temperature) come from the **Server status** module („Server-Zustand“, called "System" up to version 0.8.0) via SSH, only
   for Linux servers with an SSH login. Without this module the server page shows a notice instead of the rings and
   curves. The history is measured every 30 seconds and is still empty for the first few minutes. If the server has
@@ -1408,9 +1434,12 @@ phone the cards are stacked: height, group and removing work there too, moving a
 
 For each connection, Deck stores an API key encrypted in the vault. The key belongs to the configured server address;
 changing that address deletes it. Jellyfin keys have administrative privileges and cannot be restricted to read-only,
-although this module only reads data. It reads server details, library counts, up to ten recently added films and
-episodes, and current playback details including user and device names. Requests go only to the configured address and
-redirects are rejected. Everyone with `hosts.read`, including viewers, can see these details.
+although this module only reads data. It reads server details, library counts, up to twelve recently added entries
+including films, shows and albums, and current playback details including user and device names. To fetch recent
+media, Deck reads the Jellyfin accounts and their settings for library access, visibility of played items, and filters
+for age ratings or tags. If no account can see every title, Deck fetches the list without an account.
+Requests go only to the configured address and redirects are rejected. Everyone with `hosts.read`, including viewers,
+can see the media and playback details.
 
 ### G.8 Plex (Beta, read-only)
 
@@ -1427,6 +1456,35 @@ address changes. The module reads version, transfer rates, connection state, lim
 and up to 50 active torrents with their names and progress. It changes no torrents and only sends write requests to
 sign in and out. Everyone with `hosts.read`, including viewers, can see active torrent names. After a rejected login,
 Deck waits 30 minutes before trying again; **Test connection** ends that pause.
+
+### G.10 Pi-hole (Beta)
+
+For Pi-hole (version 6 or newer), Deck stores the password or app password encrypted in the vault and deletes it when the configured server address changes; with two-factor authentication enabled in Pi-hole, use an app password, and if Pi-hole requires no password, leave the field empty.
+
+The module reads DNS query counts, blocked share, blocked domain count, last blocklist update time, active client count, blocking state, and pause timer.
+For up to five top clients, it reads the query count as well as the device name and IP address, where available.
+Through the approval gate, the module can pause blocking for 5, 15, or 60 minutes, resume blocking, reload blocklists, and allow or deny individual domains.
+Requests go only to the configured address and redirects are rejected; after a rejected login, Deck waits 30 seconds before trying again, and **Test connection** checks the stored password immediately.
+
+Everyone with `hosts.read`, including viewers, can see the statistics, blocking state, and top client details. Only users with `hosts.execute` can propose changes.
+
+### G.11 Uptime Kuma (Beta, read-only)
+
+For each connection, Deck can store an API key encrypted in the vault and deletes it when the configured server address changes; you can also or instead enter the slug of a public status page (at least one is required).
+
+With an API key, the module reads monitor names, types, targets, states, response times, and certificate validity and days remaining from `/metrics`.
+Deck removes the username, password, query string, and fragment from each displayed target URL. The URL path remains visible and may contain access keys.
+With a status page, it also reads the page's monitors, 24-hour uptime, and up to ten recent outages. Requests are read-only GET requests to the configured address and redirects are rejected; the module changes nothing in Uptime Kuma.
+
+Everyone with `hosts.read`, including viewers, can see monitor names, targets, states, and recent outage messages.
+
+### G.12 Home Assistant (Beta, read-only)
+
+For each connection, Deck stores a long-lived access token encrypted in the vault and deletes it when the configured server address changes; create a dedicated non-admin account for it, because the module only reads data, and optionally pin a self-signed HTTPS certificate with its SHA-256 fingerprint. The module reads version and location name from `/api/config`, plus total entity counts, up to 50 pending updates, up to 50 unavailable entities, and the state and unit of up to 30 selected entities from `/api/states`. Requests are read-only GET requests to the configured address and redirects are rejected. After a rejected token, Deck waits 30 minutes before trying again so Home Assistant does not ban its address; **Test connection** or saving a new token ends that pause. Everyone with `hosts.read`, including viewers, can see these details.
+
+### G.13 Vaultwarden (Beta)
+
+This module needs no password or token and stores no credentials in the vault; Bitwarden apps connect directly to Vaultwarden, and Deck never sees master passwords or vault items. It sends read-only GET requests only to the public endpoints `/alive`, `/api/config`, and `/api/version` at the configured address and rejects redirects. It reads reachability, HTTPS status, server name, program and API versions, the configured domain compared to the entered address, and whether user registration is reported as disabled, changing nothing in Vaultwarden. Everyone with `hosts.read`, including viewers, can see these details.
 
 ## H. Automation and maintenance windows
 
@@ -1915,6 +1973,7 @@ migrate them to `NODVARD_DECK_*` as described in the table.
 | Name | Where | Current state and transition |
 |---|---|---|
 | User `lattice` | SSH logins created by an older version | The servers are set up that way, the logins keep working unchanged. For new keys the page suggests `nodvard` |
+| User `lattice` in the container | older instructions with `docker compose exec -u lattice` | The user in the container is now called `nodvard-deck`. The old name keeps working as a second name for the same number (until 2.0), so old commands work unchanged. Use `-u nodvard-deck` for new commands |
 | Comment `lattice@…` | older keys in `~/.ssh/authorized_keys` | The setup command recognizes it and does not add the key twice. New keys get `nodvard@…` |
 | `/etc/sudoers.d/lattice-<user>` | older full sudo rule on servers | The setup command replaces it with `nodvard-<user>` if it is exactly the one Nodvard Deck created earlier ([Root rights](ROOT-RIGHTS.md#the-full-sudo-rule)) |
 | systemd units `lattice-upgrade-…` | Nodvard Shield updates on your servers | Still the current name, including for new runs. Resuming and rolling back updates depend on them |

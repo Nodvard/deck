@@ -7,7 +7,7 @@ PYTHONPATH="$ROOT/sdk/python"
 export PYTHONPATH
 
 shield_antivirus() {
-    python - "$@" <<'PY'
+    python -c "$(cat <<'PY'
 import importlib.util
 import os
 import sys
@@ -22,7 +22,7 @@ operation = sys.argv[1]
 if operation == "status":
     print(antivirus.STATUS_COMMAND)
 elif operation in ("status-before", "status-after"):
-    output = "\n" + sys.argv[2] + "\n"
+    output = "\n" + sys.stdin.read().rstrip("\n") + "\n"
     if "\n@@init\nnone\n" not in output or not output.endswith("\n@@end\n"):
         sys.exit("Die Statusabfrage muss vollständig sein und den Init-Typ none melden.")
     if operation == "status-before":
@@ -37,16 +37,17 @@ elif operation in ("status-before", "status-after"):
 elif operation in ("install-clamav", "install-lynis"):
     section, program = ("clam", "ClamAV") if operation == "install-clamav" else ("lynis", "Lynis")
     # Der Installationsbefehl gibt den Nachweis nach den Paketmanager-Ausgaben aus.
-    version = sys.argv[2].strip().rpartition("\n")[2]
+    version = sys.stdin.read().strip().rpartition("\n")[2]
     status = antivirus.parse_status(f"@@{section}\n{version}")
     if not (status.clamav_installed or status.lynis_installed):
         sys.exit(f"Versionsnachweis für {program} fehlt.")
 elif operation == "signatures-no-init":
-    if antivirus.FRESHCLAM_NO_INIT not in sys.argv[2].splitlines():
+    if antivirus.FRESHCLAM_NO_INIT not in sys.stdin.read().splitlines():
         sys.exit("Die Begründung für den Abbruch ohne systemd fehlt.")
 else:
     print(antivirus.INSTALL_COMMANDS[operation])
 PY
+    )" "$1"
 }
 
 command_text() {
@@ -77,7 +78,7 @@ run_step() {
         return 1
     fi
     if [ "$#" -eq 5 ]; then
-        shield_antivirus "$5" "$result"
+        printf '%s\n' "$result" | shield_antivirus "$5"
     fi
 }
 

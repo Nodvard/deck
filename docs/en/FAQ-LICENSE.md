@@ -16,18 +16,18 @@ Noncommercial means any purpose that does not involve commercial business activi
 
 Yes. The PolyForm Noncommercial License explicitly allows use by charitable organizations, educational institutions such as schools and universities, public research bodies, public safety and healthcare entities, environmental organizations, and government agencies, regardless of how those institutions are funded.
 
-## 5. How does a company obtain commercial permission or a license?
+## 4. How does a company obtain commercial permission or a license?
 
 For internal evaluation, the additional permission in [LICENSE-ZUSATZ.md](../../LICENSE-ZUSATZ.md) applies. For further use, contact **kontakt@nodvard.com** by email.
 
-## 6. Can I modify and distribute Nodvard Deck?
+## 5. Can I modify and distribute Nodvard Deck?
 
 Yes, as long as both modification and distribution remain noncommercial. The PolyForm Noncommercial License grants permission to modify the software and distribute original or modified copies. Any recipient must receive a copy of these terms or their URL, together with the notice line: `Required Notice: Copyright (c) 2026 Nico Benks (https://github.com/nodvard/deck)`.
 
-## 8. Which license applies and can I read the source code?
+## 6. Which license applies and can I read the source code?
 
 Nodvard Deck is licensed under the PolyForm Noncommercial License 1.0.0. You can read the source code and use Deck for personal purposes free of charge. Commercial use requires separate permission.
 
-## 10. Are these FAQs binding and do they constitute legal advice?
+## 7. Are these FAQs binding and do they constitute legal advice?
 
 No. This FAQ is provided solely as practical guidance. Legally decisive are the PolyForm Noncommercial License 1.0.0 in LICENSE and the additional permission in [LICENSE-ZUSATZ.md](../../LICENSE-ZUSATZ.md). If you inadvertently violate any license terms, the license provides a 32-day period following the first written notification to return to full compliance and take practical steps to correct past violations.

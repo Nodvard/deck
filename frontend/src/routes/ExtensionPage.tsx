@@ -3,24 +3,27 @@ import { useEffect, useLayoutEffect, useState, type ComponentType } from "react"
 import { Link, Navigate, useLocation, useParams } from "react-router-dom";
 
 import { BetaPageNotice, isBeta } from "../components/BetaBadge";
-import { api } from "../lib/api";
+import { api, ApiError } from "../lib/api";
 import { refreshExtensionQueries, usePages } from "../lib/catalog";
 import { dispatchDeckEvent, findDeck } from "../lib/deckGlobal";
 import { loadExtensionBundle } from "../lib/extensionBundle";
 import { extensionErrorText } from "../lib/extensionError";
 import { useExtensionLabel } from "../lib/extensionNames";
+import { confirmExtensionPermissions, extensionEnablePayload } from "../lib/extensionPermissions";
 import type { ExtensionInfo } from "../lib/firstSteps";
 import { useAuthStore } from "../state/auth";
+import { useEdition } from "../state/edition";
 import { Button, errorText } from "./settings/ui";
 
 /** Erklärt fehlende Modulseiten und bietet bei ausgeschalteten Modulen das Einschalten an. */
 function PageMissing({ extId }: { extId: string | undefined }) {
+  const edition = useEdition();
   const queryClient = useQueryClient();
   const canManage = useAuthStore((s) => s.hasPermission("extensions.manage"));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [switchedOn, setSwitchedOn] = useState(false);
-  const { data: ext } = useQuery({
+  const { data: ext, refetch } = useQuery({
     queryKey: ["extensions", "one", extId],
     queryFn: () => api.get<ExtensionInfo>(`/extensions/${encodeURIComponent(extId ?? "")}`),
     enabled: Boolean(extId),
@@ -29,10 +32,13 @@ function PageMissing({ extId }: { extId: string | undefined }) {
   const name = ext?.name ?? extId;
 
   async function enable() {
+    if (!ext || !(await confirmExtensionPermissions(ext.name ?? ext.id, ext.pending_permissions))) return;
     setBusy(true);
     setError(null);
     try {
-      const result = await api.post<{ state?: string; last_error?: string | null } | undefined>(`/extensions/${encodeURIComponent(extId ?? "")}/enable`);
+      const result = await api.post<{ state?: string; last_error?: string | null } | undefined>(
+        `/extensions/${encodeURIComponent(extId ?? "")}/enable`, extensionEnablePayload(ext.pending_permissions),
+      );
       // Das Backend antwortet auch dann mit 200, wenn das Modul beim Laden abstürzt: dann nicht „eingeschaltet“ melden.
       if (result?.state && result.state !== "enabled") {
         setError(`„${name}“ ließ sich nicht einschalten${result.last_error ? `: ${extensionErrorText(result.last_error)}` : "."}`);
@@ -42,6 +48,7 @@ function PageMissing({ extId }: { extId: string | undefined }) {
       await refreshExtensionQueries(queryClient);
     } catch (err) {
       setError(errorText(err));
+      if (err instanceof ApiError && err.status === 409) await refetch();
     } finally {
       setBusy(false);
     }
@@ -53,7 +60,9 @@ function PageMissing({ extId }: { extId: string | undefined }) {
         <p className="text-sm">Das Modul „{name}“ ist in dieser Version nicht enthalten, darum ist diese Seite nicht verfügbar.</p>
         <p className="mt-1 text-sm opacity-70">
           Seine Einstellungen bleiben erhalten.{" "}
-          {canManage ? <Link to="/settings/extensions" className="underline underline-offset-2">Einstellungen → Erweiterungen</Link> : "Ein Administrator kann dir weiterhelfen."}
+          {canManage && edition.choose_modules
+            ? <Link to="/settings/extensions" className="underline underline-offset-2">Einstellungen → Erweiterungen</Link>
+            : !canManage ? "Ein Administrator kann dir weiterhelfen." : null}
         </p>
       </div>
     );
@@ -66,7 +75,11 @@ function PageMissing({ extId }: { extId: string | undefined }) {
       <div className="p-6" data-testid="module-off">
         <p className="text-sm">Das Modul „{name}“ ist ausgeschaltet, darum gibt es diese Seite gerade nicht.</p>
         <p className="mt-1 text-sm opacity-70">
-          {canManage ? "Du kannst es gleich hier einschalten. Ausschalten geht jederzeit wieder unter Einstellungen → Erweiterungen." : "Ein Administrator kann es einschalten."}
+          {canManage
+            ? edition.choose_modules
+              ? "Du kannst es gleich hier einschalten. Ausschalten geht jederzeit wieder unter Einstellungen → Erweiterungen."
+              : "Du kannst es gleich hier einschalten."
+            : "Ein Administrator kann es einschalten."}
         </p>
         {canManage && <div className="mt-3"><Button variant="primary" busy={busy} onClick={() => void enable()}>Einschalten</Button></div>}
         {error && <p role="alert" className="mt-2 text-sm text-red-300">{error}</p>}
@@ -76,7 +89,17 @@ function PageMissing({ extId }: { extId: string | undefined }) {
   if (ext && ext.state !== "enabled") {
     return (
       <div className="p-6" data-testid="module-broken">
-        <p className="text-sm">Das Modul „{name}“ läuft gerade nicht. Auf der Erweiterungen-Seite in den Einstellungen steht, woran es liegt.</p>
+        <p className="text-sm">
+          Das Modul „{name}“ läuft gerade nicht.{" "}
+          {edition.choose_modules
+            ? "Auf der Erweiterungen-Seite in den Einstellungen steht, woran es liegt."
+            : canManage && extId
+              ? <Link to={`/settings/extensions/${encodeURIComponent(extId)}`} className="underline underline-offset-2">Einstellungen → {name}</Link>
+              : null}
+        </p>
+        {!edition.choose_modules && canManage && (
+          <div className="mt-3"><Button variant="primary" busy={busy} onClick={() => void enable()}>Einschalten</Button></div>
+        )}
         {/* Ein gescheitertes Einschalten von eben: der Grund bleibt stehen, auch wenn der neue Zustand schon da ist. */}
         {error && <p role="alert" className="mt-2 text-sm text-red-300">{error}</p>}
       </div>
@@ -93,13 +116,19 @@ function PageMissing({ extId }: { extId: string | undefined }) {
 /** Das Programm einer Seite ließ sich nicht laden (nach einem Update oft nur ein alter Stand im Browser) oder hat
  * keine passende Seite mitgebracht. Der Satz sagt, was man tun kann; die technische Meldung steht klein darunter. */
 function ModuleLoadError({ extId, message }: { extId: string; message: string }) {
+  const edition = useEdition();
   const label = useExtensionLabel();
+  const extLabel = label(extId);
   return (
     <div className="p-6" data-testid="module-load-error">
-      <p role="alert" className="text-sm text-red-300">Das Modul „{label(extId)}“ ließ sich nicht laden.</p>
+      <p role="alert" className="text-sm text-red-300">Das Modul „{extLabel}“ ließ sich nicht laden.</p>
       <p className="mt-1 text-sm opacity-70">
         Lade die Seite einmal neu. Hilft das nicht, schau unter{" "}
-        <Link to="/settings/extensions" className="underline underline-offset-2">Einstellungen → Erweiterungen</Link>{" "}
+        {edition.choose_modules ? (
+          <Link to="/settings/extensions" className="underline underline-offset-2">Einstellungen → Erweiterungen</Link>
+        ) : (
+          <Link to={`/settings/extensions/${encodeURIComponent(extId)}`} className="underline underline-offset-2">Einstellungen → {extLabel}</Link>
+        )}{" "}
         nach, ob dort ein Fehler zum Modul steht.
       </p>
       <div className="mt-3"><Button onClick={() => window.location.reload()}>Seite neu laden</Button></div>

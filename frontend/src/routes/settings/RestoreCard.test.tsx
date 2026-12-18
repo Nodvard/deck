@@ -264,13 +264,31 @@ describe("Karte Wiederherstellen: Ablauf", () => {
   });
 
   it("Datei über der Obergrenze: Hinweis, Hochladen gesperrt", async () => {
-    mockApi({ "GET /system/restore/status": () => status({ limits: { max_upload_bytes: 1000, max_unpacked_bytes: 5000, expires_in: 3600 } }) });
+    mockApi({ "GET /system/restore/status": () => status({ limits: { max_upload_bytes: 1024, max_unpacked_bytes: 5000, expires_in: 3600 } }) });
     render(<RestoreCard />);
     await screen.findByRole("button", { name: "Hochladen" });
-    chooseFile(5000);
+    chooseFile(5120);
     typeInto("Anmeldepasswort zum Hochladen", "pw");
     expect(screen.getByRole("button", { name: "Hochladen" })).toBeDisabled();
     expect(screen.getByRole("alert")).toHaveTextContent(/größer als erlaubt/);
+    expect(screen.getByRole("alert")).toHaveTextContent("Erlaubt sind höchstens 1 KB. Die ausgewählte Datei ist 5 KB groß.");
+  });
+
+  it("Datei knapp über der Obergrenze: genaue Werte sichtbar", async () => {
+    mockApi({ "GET /system/restore/status": () => status({ limits: { max_upload_bytes: 1024, max_unpacked_bytes: 5000, expires_in: 3600 } }) });
+    render(<RestoreCard />);
+    await screen.findByRole("button", { name: "Hochladen" });
+    chooseFile(1025);
+    expect(screen.getByRole("alert")).toHaveTextContent("Erlaubt sind höchstens 1 KB (1024 Bytes). Die ausgewählte Datei ist 1 KB (1025 Bytes) groß.");
+  });
+
+  it("zeigt genaue Bytewerte auch bei gerundeten Größen mit verschiedenen Einheiten", async () => {
+    mockApi({ "GET /system/restore/status": () => status({ limits: { max_upload_bytes: 1048575, max_unpacked_bytes: 5000000, expires_in: 3600 } }) });
+    render(<RestoreCard />);
+    await screen.findByRole("button", { name: "Hochladen" });
+    chooseFile(1048576);
+    expect(screen.getByRole("alert")).toHaveTextContent("1.024 KB (1048575 Bytes)");
+    expect(screen.getByRole("alert")).toHaveTextContent("1 MB (1048576 Bytes)");
   });
 
   it("vorgemerkt, aber Neustart gescheitert: nichts geht verloren, noch einmal versuchen oder abbrechen", async () => {
@@ -383,20 +401,25 @@ describe("Karte Wiederherstellen: Ablauf", () => {
     ]);
   });
 
-  it("Wartebildschirm: dauert es zu lange, kommt ein Hinweis mit der Neustart-Regel", async () => {
+  it.each([undefined, "pelican"] as const)("zeigt bei Bestätigung und ausbleibendem Neustart die passende Hilfe (%s)", async (hosting) => {
     mockApi({
-      "GET /system/restore/status": () => status({ staged: staged({ state: "ready", summary: SUMMARY }) }),
+      "GET /system/restore/status": () => status({ hosting, staged: staged({ state: "ready", summary: SUMMARY }) }),
       [`POST /system/restore/${ID}/schedule`]: () => ({ id: ID, source: "owner", scheduled_at: "x", expires_in: 3000, sign_out_all: true, backup: {} }),
       "POST /system/restart": () => ({ restarting: true, exit_code: 75 }),
     });
     vi.spyOn(restartProbe, "health").mockResolvedValue(null); // kommt nie wieder
     restartTiming.timeoutMs = 40;
     render(<RestoreCard />);
-    fireEvent.click(await screen.findByRole("checkbox", { name: /Ich habe verstanden/ }));
+    const warning = await screen.findByRole("note", { name: "Wichtig" });
+    expect.soft(warning).toHaveTextContent(hosting ? /starte ihn im Pelican-Panel/ : /restart: unless-stopped/);
+    expect.soft(warning).not.toHaveTextContent(hosting ? /Compose|unless-stopped/i : /Pelican/);
+    fireEvent.click(screen.getByRole("checkbox", { name: /Ich habe verstanden/ }));
     typeInto("Anmeldepasswort zur Bestätigung", "konto-pw");
     fireEvent.click(screen.getByRole("button", { name: "Einspielen und neu starten" }));
     expect(await screen.findByText("Das dauert länger als erwartet.")).toBeInTheDocument();
-    expect(screen.getByText(/restart: unless-stopped/)).toBeInTheDocument();
+    const waiting = screen.getByTestId("restore-waiting");
+    expect.soft(waiting).toHaveTextContent(hosting ? /Konsole.*Pelican-Panel/ : /restart: unless-stopped/);
+    expect.soft(waiting).not.toHaveTextContent(hosting ? /Compose|unless-stopped/i : /Pelican/);
     expect(browserNavigation.assign).not.toHaveBeenCalled();
   });
 });

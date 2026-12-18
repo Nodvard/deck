@@ -8,7 +8,9 @@ from http import HTTPStatus
 import asyncio
 import logging
 import re
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import replace
+from functools import partial
 from typing import Any
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -22,7 +24,8 @@ from nodvard_sdk import (
     Notification,
     Severity,
 )
-from nodvard_sdk.errors import NotificationSkipped, PermissionDenied, TargetAddressBlocked
+from nodvard_sdk.errors import NotificationSkipped, PermissionDenied, SecretUnavailable, TargetAddressBlocked
+from nodvard_sdk.capabilities import NotificationTarget
 from pydantic import BaseModel, ConfigDict
 
 from .channels import NAME_PATTERN as CHANNEL_NAME
@@ -345,8 +348,6 @@ def channel_entries(settings: Mapping[str, Any]) -> list[dict[str, Any]]:
 class _NtfyChannel:
     """Erfüllt `nodvard_sdk.capabilities.NotificationChannel`."""
 
-    # Alle weiteren Kanäle laufen als EIN Kanal für den Kern: Er meldet den Zustellstatus je Kanal-Objekt, und Kanäle
-    # lassen sich nur beim Start anmelden, die Liste in den Einstellungen ändert sich aber jederzeit.
     channel_id = "ntfy"
     label = "Push-Nachrichten"
     uses_push_preferences = True
@@ -365,11 +366,14 @@ class _NtfyChannel:
     async def _target(self, name: str) -> tuple[Target, str]:
         """Adresse eines weiteren Kanals aus dem Tresor samt Abdruck; `ChannelError`, wenn sie fehlt oder nicht passt."""
         label = secret_label(name)
-        if not await self._ctx.secrets.exists(label):
-            raise ChannelError(f"Für „{name}“ fehlt noch die Adresse des Kanals (Einstellungen, unten unter „Zugangsdaten“).")
-        handle = await self._ctx.secrets.get_handle(label)
-        async with self._ctx.vault_use(handle) as url:
-            return parse_channel_url(url), fingerprint(url)
+        try:
+            if await self._ctx.secrets.exists(label):
+                handle = await self._ctx.secrets.get_handle(label)
+                async with self._ctx.vault_use(handle) as url:
+                    return parse_channel_url(url), fingerprint(url)
+        except SecretUnavailable:
+            pass
+        raise ChannelError(f"Für „{name}“ fehlt noch die Adresse des Kanals (Einstellungen, unten unter „Zugangsdaten“).")
 
     async def _send_extra(
         self, item: Mapping[str, Any], notification: Notification, dashboard_url: str | None
@@ -428,14 +432,7 @@ class _NtfyChannel:
         settings = await self._ctx.settings.get()
         extras = channel_entries(settings)
         if not extras:
-            # Ohne Einrichtung wirft `_config` auch dann, wenn die Meldung sowieso übersprungen würde: Ein nicht
-            # eingerichteter Kanal soll nie wie ein gesunder aussehen.
-            self._config(settings)
-            if is_below_minimum(notification, settings):
-                # `NotificationSkipped` statt Fehler: Der Kern verbucht „übersprungen“, versucht nichts erneut, und keine
-                # Seite behauptet „zugestellt“. Unter „Meldungen“ steht die Meldung trotzdem.
-                raise NotificationSkipped("Unter der eingestellten Mindest-Stufe.")
-            await self._send_ntfy(settings, notification)
+            await self._send_primary(settings, notification)
             return
         dashboard_url = self._dashboard_url(settings)
         jobs: list[Awaitable[tuple[str, str, str | None]]] = []
@@ -456,6 +453,71 @@ class _NtfyChannel:
             self._ctx.logger.warning("Push-Nachrichten: ein Kanal hat die Meldung nicht (ganz) angenommen: %s", failure)
         if sent == 0:
             raise NotificationSkipped("Unter der eingestellten Mindest-Stufe.")
+
+    async def delivery_targets(self) -> dict[str, NotificationTarget]:
+        settings = await self._ctx.settings.get()
+        extras = channel_entries(settings)
+        if not extras:
+            return {"primary": partial(self._send_primary, settings)}
+        targets = {}
+        if ntfy_configured(settings):
+            targets["primary"] = partial(self._send_target, "ntfy", partial(self._ntfy_job, settings))
+        dashboard_url = self._dashboard_url(settings)
+        for item in extras:
+            name = str(item["name"])
+            try:
+                target, mark = await self._target(name)
+            except Exception:  # noqa: BLE001 - der Zielversand meldet auch Tresorfehler pro Kanal
+                target = None
+            if target is not None and target.kind == "matrix":
+                targets.update(self._matrix_delivery_targets(item, dashboard_url, target, mark))
+                continue
+            job = partial(self._send_extra, item, dashboard_url=dashboard_url)
+            targets[f"extra/{name}"] = partial(self._send_target, f"„{name}“", job)
+        return targets
+
+    def _matrix_delivery_targets(
+        self, item: Mapping[str, Any], dashboard_url: str | None, target: Target, mark: str,
+    ) -> dict[str, NotificationTarget]:
+        name = str(item["name"])
+        started = False
+
+        async def send_room(room: str, message: Notification) -> tuple[str, str | None]:
+            nonlocal started
+            if below_minimum(message, item.get("min_severity")):
+                return "skipped", None
+            if not started:
+                started = True
+                _last_failures.pop(name, None)
+            room_target = replace(target, parts={**target.parts, "rooms": [room]})
+            try:
+                await send_to(self._ctx.http, room_target, message, dashboard_url)
+            except ChannelError as exc:
+                _last_failures[name] = (mark, str(exc))
+                raise
+            return "sent", None
+
+        return {
+            f"extra/{name}/matrix/{fingerprint(room)}": partial(self._send_target, f"„{name}“", partial(send_room, room))
+            for room in target.parts["rooms"]
+        }
+
+    async def _send_primary(self, settings: Mapping[str, Any], notification: Notification) -> None:
+        self._config(settings)
+        outcome, _ = await self._ntfy_job(settings, notification)
+        if outcome == "skipped":
+            raise NotificationSkipped("Unter der eingestellten Mindest-Stufe.")
+
+    async def _send_target(
+        self, who: str, job: Callable[[Notification], Awaitable[tuple[str, str | None]]], notification: Notification,
+    ) -> None:
+        _, outcome, problem = await self._guarded(who, job(notification))
+        if outcome == "failed":
+            raise ChannelsFailed(f"{who}: {problem}")
+        if outcome == "skipped":
+            raise NotificationSkipped("Unter der eingestellten Mindest-Stufe.")
+        if problem:
+            self._ctx.logger.warning("Push-Nachrichten: %s hat die Meldung nicht ganz angenommen: %s", who, problem)
 
     async def _ntfy_job(self, settings: Mapping[str, Any], notification: Notification) -> tuple[str, str | None]:
         if is_below_minimum(notification, settings):

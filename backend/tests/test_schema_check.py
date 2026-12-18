@@ -286,7 +286,9 @@ def test_real_proxmox_schemas_accept_the_values_the_executor_accepts(proxmox_ext
     from nodvard_deck_ext_proxmox.capabilities import _VM_ACTION_SPECS
 
     specs = {s.action_type: s for s in _VM_ACTION_SPECS if s.params_schema}
-    assert set(specs) == {"vm.snapshot_rollback", "vm.snapshot_delete", "vm.config_set"}
+    assert set(specs) == {"vm.snapshot", "vm.snapshot_rollback", "vm.snapshot_delete", "vm.config_set"}
+    check_value({}, specs["vm.snapshot"].params_schema)
+    check_value({"snapname": "vor-update"}, specs["vm.snapshot"].params_schema)
     check_value({"snapname": "vor-update"}, specs["vm.snapshot_rollback"].params_schema)
     check_value({"snapname": "vor-update"}, specs["vm.snapshot_delete"].params_schema)
     check_value({"changes": {"cores": 4}}, specs["vm.config_set"].params_schema)

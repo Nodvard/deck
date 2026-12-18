@@ -29,7 +29,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = typeof input === "string" ? input : input.toString();
     for (const [part, reason] of broken) if (url.includes(part)) return fail(reason);
-    if (url.includes("/hosts?tag=proxmox")) return ok(HOSTS);
+    if (url.includes("/ext/proxmox/hosts")) return ok(HOSTS);
     if (url.endsWith("/ext/proxmox/connections")) return ok([]);
     if (url.endsWith("/ext/proxmox/updates")) return ok({ nodes: [], errors: [] });
     if (url.endsWith("/ext/proxmox/storage")) return ok({ pools: [], errors: [] });
@@ -73,7 +73,7 @@ describe("ProxmoxNodePage bei Ladefehlern", () => {
   });
 
   it("Server-Liste: Grund vom Server statt „Fehler: HTTP 500“, erneut versuchen", async () => {
-    broken.set("/hosts?tag=proxmox", "Datenbank gerade gesperrt.");
+    broken.set("/ext/proxmox/hosts", "Datenbank gerade gesperrt.");
     render(<ProxmoxNodePage />);
     const alert = await screen.findByTestId("load-error");
     expect(alert).toHaveTextContent("Die Liste der Proxmox-Server ließ sich gerade nicht laden: Datenbank gerade gesperrt.");

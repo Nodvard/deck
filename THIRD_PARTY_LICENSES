@@ -2,15 +2,16 @@ THIRD_PARTY_LICENSES
 ==============================================================================
 
 Nodvard Deck steht unter der PolyForm Noncommercial License 1.0.0 (siehe LICENSE).
-Diese Datei nennt die Fremdkomponenten, die im Docker-Image bzw. im ausgelieferten
-Frontend stecken, mit Version, Lizenz und vollem Lizenztext. Bei den Paketen
-steht außerdem, was sie selbst mitbringen: einkompilierte Bestandteile laut SBOM
-(z. B. Rust-Crates), fest eingebaute Bibliotheken (libuv, libffi, Rust-Standardbibliothek), mitgelieferter
-Fremdcode und die Lizenzköpfe einzelner Dateien.
+Diese Datei nennt die Python- und npm-Pakete der Anwendung mit Version, Lizenz
+und vollem Lizenztext. Die Einträge nennen auch einkompilierte Bestandteile
+laut SBOM (z. B. Rust-Crates), fest eingebaute Bibliotheken (libuv, libffi,
+Rust-Standardbibliothek), mitgelieferten Fremdcode und die Lizenzköpfe
+einzelner Dateien.
 
 Automatisch erzeugt mit `python scripts/third_party_licenses.py` -- nicht von Hand
-ändern. Erlaubt sind nur freizügige Lizenzen; `python scripts/check_licenses.py`
-prüft das bei jedem Testlauf.
+ändern. Der Lizenzwächter `python scripts/check_licenses.py` prüft Python- und
+npm-Pakete sowie die erfassten, in Wheels eingebauten Bibliotheken.
+Debian-Systempakete prüft er nicht. Siehe dazu „Systempakete im Image“.
 
 Inhalt
 ------------------------------------------------------------------------------
@@ -142,8 +143,27 @@ f7b77cf3033e805bb0f5296f51b4b auf (Debian mit Python), dazu kommen die
 Debian-Pakete libgssapi-krb5-2, libk5crypto3, libkrb5-3, libkrb5support0,
 tesseract-ocr, tesseract-ocr-deu (nur in Images mit dem Modul documents).
 Diese Programme des Betriebssystems sind nicht Teil von Nodvard Deck und
-stehen unter ihren eigenen Lizenzen; den Text zu jedem Paket enthält das Image
-unter /usr/share/doc/<paket>/copyright.
+stehen unter ihren eigenen Lizenzen.
+
+Debian-Quelltext für Nodvard Deck, Nodvard Dock und den Update-Helfer
+
+Einige Debian-Systempakete stehen unter der GNU GPL oder LGPL. Ihre Lizenzen
+stehen im jeweiligen Image unter /usr/share/doc/<paket>/copyright.
+Den Quelltext der mitgelieferten Debian-Pakete schicke ich auf Anfrage an
+kontakt@nodvard.com für drei Jahre ab Veröffentlichung des jeweiligen Images zu.
+Bitte Image-Name, Digest des Image-Index (sha256:…) und Architektur angeben.
+
+So ermitteln Sie auf dem Docker-Host für ein Binärpaket im konkreten Image
+Quellpaket und Quellversion. Setzen Sie IMAGE auf den Namen samt @sha256:…
+und PAKET auf den Paketnamen. Für arm64 ersetzen Sie amd64 durch arm64.
+
+  docker run --rm --platform linux/amd64 --network none --entrypoint dpkg-query \
+    "$IMAGE" -W --showformat='${source:Package} ${source:Version}\n' "$PAKET"
+
+Setzen Sie die beiden Werte einschließlich einer etwaigen Epochennummer in
+https://snapshot.debian.org/package/<Quellpaket>/<Quellversion>/ ein.
+Laden Sie unter „Source Files“ die .dsc-Datei und alle darin genannten Dateien
+in denselben Ordner. Dafür brauchen Sie keine APT-Paketlisten im Image.
 
 Hinweis zu MPL-2.0-Komponenten
 ------------------------------------------------------------------------------

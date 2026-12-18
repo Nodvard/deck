@@ -8,6 +8,7 @@ import { authedFetch, errorFromBody } from "../../../_shared/frontend/src/api";
 import { deck } from "../../../_shared/frontend/src/deck";
 import { useUnmountSignal } from "../../../_shared/frontend/src/lifecycle";
 import { EXT_API } from "./ids";
+import { needsRootAccess } from "./ServerSetupLink";
 
 /** Server-Ansicht: Kommt man über die Kachel „Sicherheit“ auf der Server-Seite (`?host=<id>`) her, zeigen alle Reiter
  * nur diesen Server. */
@@ -68,7 +69,7 @@ export async function proposeAndApprove(path: string, body: unknown, risk: "low"
     case "failed":
     case "denied": {
       const { tone, text } = describeActionOutcome(await withReason(action));
-      const needsAccess = text.includes("root-Rechte") && deck().hasPermission("hosts.write");
+      const needsAccess = needsRootAccess(text) && deck().hasPermission("hosts.write");
       // Von einem Menschen abgelehnt ist eine Entscheidung, kein Fehler.
       return outcome(tone === "error" ? "error" : "warn", text, needsAccess ? [{ href: "/settings/hosts", label: "Zugang einrichten" }] : []);
     }

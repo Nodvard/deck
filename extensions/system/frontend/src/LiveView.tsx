@@ -7,7 +7,7 @@ import { CARD_BODY, CARD_CELL, CARD_CELL_PLAIN, CARD_HEAD, CARD_ROW, CARD_TABLE 
 import { styleRef } from "../../../_shared/frontend/src/csp";
 import { useEffect, useState } from "react";
 
-import { SettingsLink } from "../../../_shared/frontend/src/links";
+import { SettingsLink } from "../../../_shared/frontend/src/SettingsLink";
 import { dfFailedText, formatBytes, formatUptime } from "./format";
 import { TempLimit } from "./TempLimit";
 import { SystemQueryError } from "./systemQuery";

@@ -232,8 +232,7 @@ def test_a_new_file_with_an_old_import_is_a_finding(tmp_path):
         "- lattice_data:/app/data",
         "name: deploy_lattice_data",
         # Namen auf fremden Rechnern und im Container
-        "RUN groupadd --gid 1000 lattice && useradd --uid 1000 --gid lattice lattice",
-        "chown -R lattice:lattice /app",
+        "    && useradd --non-unique --uid 1000 --gid 1000 --no-create-home --shell /usr/sbin/nologin lattice",
         "ssh-ed25519 AAAA lattice@server1",
         'username: str = "lattice"',
         "systemd-run --unit=lattice-upgrade-upd_1 --collect",
@@ -276,6 +275,37 @@ def test_names_that_stay_are_allowed(line):
 )
 def test_a_new_use_of_the_old_name_is_found(line):
     assert kinds(line) == ["name"], line
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "RUN groupadd --gid 1000 nodvard-deck && chown lattice:lattice /app/data",
+        "chown -R lattice /app/data",
+        "docker compose exec -u lattice nodvard-deck python -m nodvard_deck.admin list-users",
+        "docker compose exec --user lattice nodvard-deck sh",
+        "docker compose run --user=lattice nodvard-deck true",
+        'uid="$(id -u lattice 2>/dev/null || echo 1000)"',
+        'entry = pwd.getpwnam("lattice")',
+        "USER lattice",
+        '    user: "lattice"',
+    ],
+)
+def test_the_old_container_user_is_a_finding(line):
+    assert kinds(line) == ["benutzer"], line
+    assert kinds(line, rel="deploy/entrypoint.sh") == ["benutzer"], line
+
+
+def test_only_the_dockerfile_may_add_the_old_name_and_only_as_second_name():
+    alias = "    && useradd --non-unique --uid 1000 --gid 1000 --no-create-home --shell /usr/sbin/nologin lattice"
+    group = "    && groupadd --non-unique --gid 1000 lattice \\"
+    assert kinds(alias, rel="deploy/Dockerfile") == [] and kinds(group, rel="deploy/Dockerfile") == []
+    assert kinds("RUN groupadd --gid 1000 lattice \\", rel="deploy/Dockerfile") == ["benutzer"]
+    assert kinds("    && useradd --uid 1000 --gid 1000 lattice", rel="deploy/Dockerfile") == ["benutzer"]
+    # Auf verwalteten Servern heißen ältere Zugänge weiter so: das ist kein Container-Benutzer.
+    server = "backend/tests/test_host_setup_script.py"
+    assert kinds('assert "useradd -m -s /bin/bash -c Nodvard Deck lattice" in calls', rel=server) == []
+    assert kinds('as_user = "runuser -u lattice -- "', rel=server) == []
 
 
 @pytest.mark.parametrize(("line", "rel"), [
@@ -365,6 +395,17 @@ def shield_findings() -> list:
 def test_the_repository_does_not_use_the_old_shield_name():
     findings = shield_findings()
     assert not findings, "\n" + "\n".join(f"  {f}" for f in findings)
+
+
+@pytest.mark.parametrize("rel", [
+    "backend/src/nodvard_deck/services/reboots.py",
+    "backend/tests/test_reboots.py",
+])
+def test_only_the_saved_restart_actions_are_allowed_in_restart_detection(rel):
+    line = 'actions = {"nexus_soc.reboot", "nexus_soc.guest_rollback"}'
+    assert shield_kinds(line, rel) == []
+    assert shield_kinds(line) == ["shield-name"]
+    assert shield_kinds('action = "nexus_soc.reboot_extra"', rel) == ["shield-name"]
 
 
 @pytest.mark.parametrize(
@@ -520,6 +561,11 @@ def test_shield_names_that_stay_are_allowed_where_they_are_listed(line, rel):
         ('x = "@@nexus-rc=0"', "backend/tests/test_ext_shield_antivirus.py", "extensions/shield/src/nodvard_deck_ext_shield/antivirus.py"),
         ('labels = {"nexus-soc"}', "backend/tests/test_migrate.py", "backend/tests/test_hosts_api.py"),
         ('source_ext_id: "nexus-soc"', "frontend/src/routes/Cockpit.test.tsx", "frontend/src/routes/ActionsPage.test.tsx"),
+        (
+            'command.upgrade(cfg, "nexus-soc@head")',
+            "backend/tests/test_ext_shield_update_action_migration.py",
+            "backend/tests/test_ext_shield.py",
+        ),
         ('"reference/nexus/hub.py"', "backend/tests/test_export_public.py", "backend/tests/test_ext_shield.py"),
     ],
 )

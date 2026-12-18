@@ -38,6 +38,7 @@ const connection = (over: Partial<Connection> = {}): Connection => ({
   playback_count: 2,
   playbacks: [film, folge],
   libraries: LIBRARIES,
+  libraries_hidden: 0,
   latest: LATEST,
   problems: [],
   ...over,
@@ -139,6 +140,22 @@ describe("Plex-Seite", () => {
     render(<PlexPage />);
     expect(await screen.findByTestId("no-libraries")).toHaveTextContent("Noch keine Bibliotheken eingerichtet.");
     expect(screen.queryByTestId("libraries")).not.toBeInTheDocument();
+  });
+
+  it.each([30, 31, 32])("zeigt bei %i Bibliotheken die Kürzung nur für ausgeblendete Einträge", async (total) => {
+    const libraries = Array.from({ length: total }, (_, i) => ({ ...LIBRARIES[0], title: `Bibliothek ${i + 1}` }));
+    answer = () => ok(overviewOf(connection({ libraries: libraries.slice(0, 30), libraries_hidden: total - 30 })));
+    render(<PlexPage />);
+    const list = await screen.findByTestId("libraries");
+    expect(list.children).toHaveLength(30);
+    expect(within(list).getByText("Bibliothek 30")).toBeInTheDocument();
+    expect(screen.queryByText("Bibliothek 31")).not.toBeInTheDocument();
+    if (total > 30) {
+      const noun = total === 31 ? "Bibliothek" : "Bibliotheken";
+      expect(screen.getByText(`${total - 30} weitere ${noun} wegen der Anzeigegrenze ausgeblendet.`)).toBeInTheDocument();
+    } else {
+      expect(screen.queryByText(/wegen der Anzeigegrenze ausgeblendet/)).not.toBeInTheDocument();
+    }
   });
 
   it("eine Bibliothek ohne lesbare Zahl zeigt einen Strich statt einer Null", async () => {

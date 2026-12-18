@@ -124,12 +124,14 @@ async def update_me(payload: MeUpdate, user: CurrentUser, session: SessionDep) -
 
 FIRST_STEPS_KEY = "ui.first_steps_dismissed"
 THEME_KEY = "ui.theme"
+VARD_KEY = "ui.vard_enabled"
 DESIGN_NOTICE_KEY = settings_service.DESIGN_NOTICE_KEY
 Theme = Literal["classic", "simple", "pro", "original"]
 DEFAULT_THEME: Theme = "simple"
 
 
 class PreferencesOut(BaseModel):
+    vard_enabled: bool = True
     first_steps_dismissed: bool = False
     """„Erste Schritte“ im Cockpit ausgeblendet; gilt für den Benutzer auf jedem Gerät."""
     theme: Theme = DEFAULT_THEME
@@ -144,6 +146,7 @@ class PreferencesOut(BaseModel):
 
 
 class PreferencesUpdate(RequestModel):
+    vard_enabled: bool | None = None
     first_steps_dismissed: bool | None = None
     theme: Theme | None = None
     design_notice_dismissed: bool | None = None
@@ -154,6 +157,7 @@ class PreferencesUpdate(RequestModel):
 async def _preferences(session: SessionDep, user_id: str) -> PreferencesOut:
     theme = await settings_service.get_user(session, user_id, THEME_KEY, DEFAULT_THEME)
     return PreferencesOut(
+        vard_enabled=await settings_service.get_user(session, user_id, VARD_KEY, True) is True,
         first_steps_dismissed=bool(await settings_service.get_user(session, user_id, FIRST_STEPS_KEY, False)),
         # Ein Wert, den es nicht mehr gibt, fällt auf den Standard zurück statt die Antwort zu sprengen.
         theme=theme if theme in get_args(Theme) else DEFAULT_THEME,
@@ -174,6 +178,8 @@ async def get_preferences(user: CurrentUser, session: SessionDep) -> Preferences
 
 @router.patch("/preferences", responses=error_responses(401, 403, 507))
 async def update_preferences(payload: PreferencesUpdate, user: CurrentUser, session: SessionDep) -> PreferencesOut:
+    if payload.vard_enabled is not None:
+        await settings_service.set_user(session, user.id, VARD_KEY, payload.vard_enabled)
     if payload.first_steps_dismissed is not None:
         await settings_service.set_user(session, user.id, FIRST_STEPS_KEY, payload.first_steps_dismissed)
     if payload.theme is not None:

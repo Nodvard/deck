@@ -11,10 +11,10 @@ const win = window as unknown as Record<string, unknown>;
 
 const nodeFs = "node:" + "fs";
 const { existsSync, readFileSync } = (await import(/* @vite-ignore */ nodeFs)) as {
-  existsSync: (file: string) => boolean;
-  readFileSync: (file: string, encoding: "utf-8") => string;
+  existsSync: (file: URL) => boolean;
+  readFileSync: (file: URL, encoding: "utf-8") => string;
 };
-const nextToTest = (relative: string) => decodeURIComponent(new URL(relative, import.meta.url).pathname);
+const nextToTest = (relative: string) => new URL(relative, import.meta.url);
 
 afterEach(() => {
   delete (window as Partial<Window>).__nodvardDeck;

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db import utcnow
@@ -30,7 +31,7 @@ async def get_global(session: AsyncSession, key: str, default: Any = None) -> An
         )
     )
     row = result.scalar_one_or_none()
-    if row is None:
+    if row is None or not isinstance(row.value, dict):
         return default
     return row.value.get("value", default)
 
@@ -63,14 +64,23 @@ async def get_user(session: AsyncSession, user_id: str, key: str, default: Any =
 
 
 async def set_user(session: AsyncSession, user_id: str, key: str, value: Any) -> None:
-    row = await session.get(Setting, (key, "user", user_id))
-    if row is None:
-        row = Setting(key=key, scope="user", user_id=user_id)
-        session.add(row)
-    row.value = {"value": value}
-    row.updated_at = utcnow()
-    row.updated_by_user_id = user_id
-    await session.flush()
+    fields = {"value": {"value": value}, "updated_at": utcnow(), "updated_by_user_id": user_id}
+    statement = (
+        update(Setting)
+        .where(Setting.key == key, Setting.scope == "user", Setting.user_id == user_id)
+        .values(**fields)
+    )
+    # SQLite holt die Schreibsperre schon beim UPDATE, auch wenn die Zeile noch fehlt.
+    if (await session.execute(statement)).rowcount:
+        return
+    try:
+        async with session.begin_nested():
+            session.add(Setting(key=key, scope="user", user_id=user_id, **fields))
+            await session.flush()
+    except IntegrityError:
+        # Auf PostgreSQL kann eine andere Transaktion die fehlende Zeile zuerst anlegen.
+        if not (await session.execute(statement)).rowcount:
+            raise
 
 
 async def delete_user_settings(session: AsyncSession, user_id: str) -> None:

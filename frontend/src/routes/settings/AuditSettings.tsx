@@ -4,14 +4,14 @@ import { CARD_BODY, CARD_CELL, CARD_CELL_PLAIN, CARD_HEAD, CARD_ROW, CARD_TABLE 
  * ausgeführte Befehle, Einstellungs-Änderungen) mit Filter und Export.
  */
 import { ChevronDown, ChevronRight, Download, Search } from "lucide-react";
-import { Fragment, useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useId, useMemo, useState } from "react";
 
 import { api, apiErrorFromResponse, apiFetchResponse } from "../../lib/api";
 import { saveFile } from "../../lib/download";
 import { useExtensionLabel } from "../../lib/extensionNames";
 import { useAuthStore } from "../../state/auth";
 import { Badge, Button, NoticeLine, PageHeader, Toggle, errorText, inputClass, type Notice } from "./ui";
-import { useEdition } from "../../state/edition";
+import { productText, useEdition } from "../../state/edition";
 
 interface AuditEntry {
   id: string;
@@ -71,6 +71,8 @@ const ACTION_LABELS: Record<string, string> = {
   "backups.restore_copy": "Gast aus Sicherung als Kopie wiederhergestellt",
   "service_matrix.image_update": "Container-Image aktualisiert",
   "ext_system.temp_limit_changed": "Temperaturgrenze eines Servers geändert",
+  "ext_system.service_watch_changed": "Dienstauswahl für die Überwachung geändert",
+  "ext_system.alarm_rules_changed": "Alarmregeln geändert",
   "hello.started": "Hello World gestartet",
   "exec.denied": "Befehl gesperrt",
   "console.open": "Konsole geöffnet",
@@ -99,6 +101,7 @@ const ACTION_LABELS: Record<string, string> = {
   "system.backup.downloaded": "Sicherung heruntergeladen",
   "system.backup.verified": "Sicherung geprüft",
   "system.backup.deleted": "Sicherung gelöscht",
+  "job.run.started": "Job-Lauf gestartet",
   "job.run.cancelled": "Job-Lauf abgebrochen",
   "system.restore.uploaded": "Sicherung zum Wiederherstellen hochgeladen",
   "system.restore.upload_failed": "Hochladen zum Wiederherstellen fehlgeschlagen",
@@ -113,6 +116,7 @@ const ACTION_LABELS: Record<string, string> = {
   "system.restart.requested": "Neustart von Nodvard Deck angefordert",
   "system.update.requested": "Update angefordert",
   "system.update.request_refused": "Update-Anforderung abgelehnt",
+  "system.update.request_unclear": "Update angefordert, Ausgang unklar",
   "system.update.rollback_requested": "Rückweg auf die vorige Version angefordert",
   "system.update.rollback_refused": "Rückweg abgelehnt",
   "system.update.applied": "Update eingespielt",
@@ -122,6 +126,9 @@ const ACTION_LABELS: Record<string, string> = {
   "system.update.aborted": "Update abgebrochen",
   "system.update.failed_manual": "Update: bitte von Hand nachsehen",
   "system.update.external_change": "Update abgebrochen: Container von außen geändert",
+  "system.update.failed": "Update fehlgeschlagen",
+  "system.pelican.configured": "Pelican-Updates eingerichtet",
+  "system.pelican.config_refused": "Einrichtung der Pelican-Updates abgelehnt",
   "system.demo.seeded": "Beispieldaten angelegt",
   "system.demo.removed": "Beispieldaten entfernt",
   "extension.settings": "Erweiterung eingerichtet",
@@ -132,6 +139,7 @@ const ACTION_LABELS: Record<string, string> = {
   "extension.disabled": "Erweiterung ausgeschaltet",
   "extension.auto_enabled": "Erweiterung automatisch eingeschaltet",
   "extension.adopted": "Erweiterung übernimmt Einstellungen eines anderen Moduls",
+  "extension.permissions_updated": "Neue Rechte eines mitgelieferten Moduls mit dem Update übernommen",
   "extension.takeover_allowed": "Erweiterung darf Daten einer entfernten übernehmen",
   "proxmox.connect_with_password": "Proxmox mit Passwort verbinden",
   "backups.connection_received": "Proxmox-Backups: Zugang übernommen",
@@ -150,6 +158,7 @@ const ACTION_LABELS: Record<string, string> = {
   "host.connection_checked": "Verbindung geprüft",
   "host.ssh_retry_reset": "Anmeldepause aufgehoben",
   "host.setup_with_password": "Server mit Passwort einrichten",
+  "host.helpers_updated": "Server-Hilfsskripte aktualisieren",
   "host.group_changed": "Gruppe geändert",
   "shield.finding_ignored": "Fund ignoriert",
   "shield.folder_excluded": "Ordner von den Scans ausgenommen",
@@ -212,9 +221,12 @@ const LEGACY_ACTION_PREFIXES: Record<string, string> = { "nexus_soc.": "shield."
  * Der Test `backend/tests/test_audit_labels.py` sorgt dafür, dass jeder Vorgang, den der Code auslöst, eine hat. */
 export function auditActionLabel(action: string): string | undefined {
   const direct = ACTION_LABELS[action];
-  if (direct) return direct;
+  if (direct) return productText(direct);
   for (const [legacy, current] of Object.entries(LEGACY_ACTION_PREFIXES)) {
-    if (action.startsWith(legacy)) return ACTION_LABELS[current + action.slice(legacy.length)];
+    if (action.startsWith(legacy)) {
+      const mapped = ACTION_LABELS[current + action.slice(legacy.length)];
+      return mapped ? productText(mapped) : undefined;
+    }
   }
   return undefined;
 }
@@ -261,16 +273,56 @@ export function targetText(
 
 const ACTOR_LABELS: Record<string, string> = { user: "Benutzer", system: "System", extension: "Erweiterung", ai: "KI", token: "API-Token", anonymous: "Nicht angemeldet" };
 
+const SYSTEM_ACTOR_LABELS: Record<string, string> = {
+  "demo-mode": "Demo-Modus",
+  backup: "Sicherung",
+  updater: "Update-Helfer",
+  "update-helper": "Update-Helfer",
+  gate: "Freigabe",
+  scheduler: "Zeitplan",
+  reachability: "Erreichbarkeit",
+  metrics: "Messwerte",
+  restore: "Wiederherstellung",
+  telemetry: "Nutzungsdaten",
+};
+
+function validCalendarDate(year: number, month: number, day: number): string | null {
+  if (year < 1970 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) return null;
+  return `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+/** Parst eine Datumseingabe im Format der Sprache (de: TT.MM.JJJJ, en: MM/DD/YYYY) oder ISO (JJJJ-MM-TT). */
+export function parseLocaleDate(raw: string, locale = "de"): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (iso) return validCalendarDate(Number(iso[1]), Number(iso[2]), Number(iso[3]));
+  if (locale.toLowerCase().startsWith("en")) {
+    const us = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(trimmed);
+    return us ? validCalendarDate(Number(us[3]), Number(us[1]), Number(us[2])) : null;
+  }
+  const de = /^(\d{1,2})\.(\d{1,2})\.(\d{4})$/.exec(trimmed);
+  return de ? validCalendarDate(Number(de[3]), Number(de[2]), Number(de[1])) : null;
+}
+
 export function AuditSettings(): JSX.Element {
   const edition = useEdition();
   const hasPermission = useAuthStore((s) => s.hasPermission);
+  const locale = useAuthStore((s) => s.user?.locale ?? "de");
+  const dateFormat = locale.toLowerCase().startsWith("en") ? "MM/DD/YYYY" : "TT.MM.JJJJ";
+  const dateErrorId = useId();
   const [entries, setEntries] = useState<AuditEntry[]>([]);
   const [done, setDone] = useState(false);
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<Notice>(null);
   const [outcome, setOutcome] = useState("");
   const [actorType, setActorType] = useState("");
-  const [since, setSince] = useState("");
+  const [sinceText, setSinceText] = useState("");
+  const parsedSince = parseLocaleDate(sinceText, locale);
+  const since = parsedSince ?? "";
+  const sinceInvalid = sinceText.trim() !== "" && parsedSince === null;
   const [search, setSearch] = useState("");
   const [hideAutomatic, setHideAutomatic] = useState(true);
   const [open, setOpen] = useState<string | null>(null);
@@ -342,7 +394,11 @@ export function AuditSettings(): JSX.Element {
 
   function actorName(e: AuditEntry): string {
     if (e.actor_type === "user") return userNames[e.actor_id] ?? e.actor_id;
-    const who = e.actor_type === "extension" && e.actor_id ? extensionLabel(e.actor_id) : e.actor_id;
+    const who = e.actor_type === "extension" && e.actor_id
+      ? extensionLabel(e.actor_id)
+      : e.actor_type === "system" && e.actor_id
+        ? (SYSTEM_ACTOR_LABELS[e.actor_id] ?? e.actor_id)
+        : e.actor_id;
     return `${ACTOR_LABELS[e.actor_type] ?? e.actor_type}${who && who !== e.actor_type ? ` · ${who}` : ""}`;
   }
 
@@ -355,7 +411,7 @@ export function AuditSettings(): JSX.Element {
       />
       <NoticeLine notice={notice} />
 
-      <div className="mb-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="mb-4 grid items-start gap-2 sm:grid-cols-2 lg:grid-cols-4">
         <span className="relative block">
           <Search size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-white/35" />
           <input aria-label="Suchen" placeholder="Suchen …" value={search} onChange={(e) => setSearch(e.target.value)} className={`${inputClass} pl-9`} />
@@ -371,7 +427,24 @@ export function AuditSettings(): JSX.Element {
           <option value="">Alle Auslöser</option>
           {Object.entries(ACTOR_LABELS).filter(([k]) => edition.choose_modules || k !== "ai").map(([k, v]) => <option key={k} value={k}>{v}</option>)}
         </select>
-        <input aria-label="Seit" type="date" value={since} onChange={(e) => setSince(e.target.value)} className={inputClass} />
+        <div>
+          <input
+            aria-label="Seit"
+            type="text"
+            inputMode="numeric"
+            placeholder={dateFormat}
+            aria-invalid={sinceInvalid || undefined}
+            aria-describedby={sinceInvalid ? dateErrorId : undefined}
+            value={sinceText}
+            onChange={(e) => setSinceText(e.target.value)}
+            className={`${inputClass}${sinceInvalid ? " border-red-500/60" : ""}`}
+          />
+          {sinceInvalid && (
+            <p id={dateErrorId} className="mt-1 text-xs text-red-300">
+              Datum nicht erkannt. Verwende {dateFormat}. Der Datumsfilter ist inaktiv.
+            </p>
+          )}
+        </div>
       </div>
       <div className="mb-4 flex items-center gap-2.5 text-sm text-white/65">
         <Toggle label="Automatische Zugriffe ausblenden" checked={hideAutomatic} onChange={setHideAutomatic} />

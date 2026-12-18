@@ -3,6 +3,7 @@ import { Badge, Button, inputClass } from "../../../_shared/frontend/src/ui";
 import { deck } from "../../../_shared/frontend/src/deck";
 import { API, call, proposeAndApprove, track, usePageActions, useReloadWhenSettled } from "./api";
 import { RunNotices } from "./RunNotice";
+import { RootAccessHint } from "./ServerSetupLink";
 
 interface State {
   has_key: boolean;
@@ -14,6 +15,7 @@ interface State {
   root_keys?: boolean;
   two_factor?: boolean;
   unconfirmed?: boolean;
+  apply_blocked?: string;
   error?: string;
 }
 
@@ -89,10 +91,11 @@ export function SshHardening({ hostId, canManage }: { hostId: string; canManage:
     <section className="mb-4 space-y-2 text-sm" aria-label="SSH-Härtung">
       {page.notices && <RunNotices notices={page.notices} onClose={(id) => page.report(id, null)} />}
       <Badge tone={state?.hardened ? "good" : "neutral"}>
-        SSH: {state && state.hardened !== null ? state.hardened ? "gehärtet" : "nicht gehärtet" : "Zustand unbekannt"}
+        SSH: {state && !state.error && state.hardened !== null ? state.hardened ? "gehärtet" : "nicht gehärtet" : "Zustand unbekannt"}
       </Badge>
-      {error && <p className="text-xs text-amber-200">{error}</p>}
-      {state?.error && <p className="text-xs text-amber-200">{state.error}</p>}
+      {error && <p className="text-xs text-amber-200">{error}<RootAccessHint text={error} /></p>}
+      {state?.error && <p className="text-xs text-amber-200">{state.error}<RootAccessHint text={state.error} /></p>}
+      {state?.apply_blocked && <p className="text-xs text-amber-200">{state.apply_blocked}</p>}
       {canManage && credentials && credentials.length > 0 && <div className="flex flex-wrap gap-2">
         <label className="space-y-1">Anmelden mit
           <select aria-label="Anmelden mit" className={inputClass} value={credentialId} disabled={page.keys.busy.has(key)} onChange={(event) => {
@@ -120,10 +123,10 @@ export function SshHardening({ hostId, canManage }: { hostId: string; canManage:
       {canManage && login?.kind === "ssh_key" && credentialId === keyId && (error || (state?.has_key && !state.authorized)) && <p className="text-xs text-amber-200">Zum Eintragen zuerst unter „Anmelden mit“ einen bereits funktionierenden Zugang wählen, zum Beispiel einen Passwortzugang.</p>}
       {state?.has_key && (login?.kind !== "ssh_key" || !login.is_default || keyId !== credentialId) && <p className="text-xs text-white/60">Zum Härten den eingetragenen Schlüssel unter Einstellungen → Server & Zugänge als Standard setzen und hier als Anmeldezugang wählen.</p>}
       {canManage && <div className="flex flex-wrap gap-2">
-        <Button small disabled={!state || !state.has_key || !state.authorized || state.managed || !!state.two_factor || login?.kind !== "ssh_key" || !login.is_default || keyId !== credentialId || page.keys.busy.has(key)} onClick={() => void change("on")}>SSH härten</Button>
+        <Button small disabled={!state || !!state.error || !state.has_key || !state.authorized || state.managed || !!state.two_factor || !!state.apply_blocked || login?.kind !== "ssh_key" || !login.is_default || keyId !== credentialId || page.keys.busy.has(key)} onClick={() => void change("on")}>SSH härten</Button>
         {state && !state.has_key && deck().hasPermission("hosts.write") && <a className="underline" href="/settings/hosts">Schlüssel hinterlegen</a>}
         {state?.has_key && !state.error && !state.authorized && <Button small disabled={credentialId === keyId || page.keys.busy.has(key)} onClick={() => void change("add-key")}>Deck-Schlüssel eintragen</Button>}
-        {state?.managed && <Button small disabled={page.keys.busy.has(key)} onClick={() => void change("off")}>Härtung zurücknehmen</Button>}
+        {state?.managed && !state.error && <Button small disabled={page.keys.busy.has(key)} onClick={() => void change("off")}>Härtung zurücknehmen</Button>}
         <Button small variant="ghost" disabled={page.keys.busy.has(key)} onClick={() => credentials ? load() : setCredentialReload((value) => value + 1)}>SSH-Zustand prüfen</Button>
       </div>}
     </section>

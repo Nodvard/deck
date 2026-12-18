@@ -9,9 +9,10 @@ import { browserTimeZone, getDeckTimezone, setDeckTimezone } from "../../lib/dec
 import { mobileBrowserEnabled, settingsTabBarLayout } from "../../test/mobileLayout";
 import { useAuthStore } from "../../state/auth";
 import { useBrandingStore } from "../../state/branding";
+import { DECK_EDITION, useEditionStore } from "../../state/edition";
 import { AccountSettings } from "./AccountSettings";
 import { AppearanceSettings } from "./AppearanceSettings";
-import { AuditSettings, targetText } from "./AuditSettings";
+import { AuditSettings, parseLocaleDate, targetText } from "./AuditSettings";
 import { AutomationSettings } from "./AutomationSettings";
 import { ExtensionConfigPage } from "./ExtensionConfigPage";
 import { ExtensionsSettings } from "./ExtensionsSettings";
@@ -637,13 +638,46 @@ describe("Einstellungen", () => {
     delete document.documentElement.dataset.theme;
   });
 
-  it("Darstellung: ohne Branding-Recht nur das Theme", () => {
+  it("Darstellung: ohne Branding-Recht bleibt Branding verborgen", () => {
     setUser(["audit.read"]);
     mockApi({});
     render(<AppearanceSettings />);
-    expect(screen.getByRole("radiogroup", { name: "Theme" })).toBeInTheDocument();
+    expect(screen.getByRole("radiogroup", { name: "Farbschema" })).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/\bTheme\b/);
     expect(screen.queryByRole("region", { name: "Branding" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Speichern" })).toBeNull();
+  });
+
+  it("Darstellung: Vard ist ohne Branding-Recht bedienbar und die Theme-Auswahl funktioniert weiter", async () => {
+    setUser([]);
+    const previous = useEditionStore.getState();
+    useEditionStore.setState({ edition: DECK_EDITION, loaded: true });
+    let preferences = { first_steps_dismissed: false, theme: "simple", vard_enabled: false };
+    const calls = mockApi({
+      "GET /me/preferences": () => preferences,
+      "PATCH /me/preferences": (_method, body) => (preferences = { ...preferences, ...(body as object) }),
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = render(<QueryClientProvider client={client}><AppearanceSettings /></QueryClientProvider>);
+    try {
+      await waitFor(() => expect(screen.getByRole("switch", { name: "Vard anzeigen" })).toBeEnabled());
+      expect(document.querySelector('img[src*="/vard/"]')).toBeNull();
+      fireEvent.click(screen.getByRole("switch", { name: "Vard anzeigen" }));
+      await waitFor(() => expect(screen.getByRole("switch")).toBeChecked());
+      fireEvent.click(screen.getByRole("radio", { name: /Klassisch hell/ }));
+      await waitFor(() => expect(preferences.theme).toBe("classic"));
+      expect(document.documentElement.dataset.theme).toBe("classic");
+      expect(preferences.vard_enabled).toBe(true);
+      expect(calls.filter((call) => call.method === "PATCH").map((call) => call.body)).toEqual([
+        { vard_enabled: true }, { theme: "classic" },
+      ]);
+      expect(screen.queryByText("Eigenes CSS")).toBeNull();
+    } finally {
+      view.unmount();
+      client.clear();
+      useEditionStore.setState(previous);
+      delete document.documentElement.dataset.theme;
+    }
   });
 
   it("Darstellung: eigenes CSS lädt erst beim Öffnen, speichert und zeigt die Ablehnung des Servers", async () => {
@@ -820,8 +854,10 @@ describe("Einstellungen", () => {
     await screen.findByText("Das ist kein gültiger regulärer Ausdruck.");
     fireEvent.change(screen.getByLabelText("Neues Muster"), { target: { value: "docker\\s+volume\\s+rm" } });
     fireEvent.click(screen.getByRole("button", { name: "Hinzufügen" }));
+    fireEvent.change(await screen.findByLabelText("Anmeldepasswort zur Bestätigung"), { target: { value: "konto-pw" } });
+    fireEvent.click(screen.getByRole("button", { name: "Bestätigen und speichern" }));
     await screen.findByText("Muster hinzugefügt.");
-    expect(calls.at(-1)?.body).toEqual({ value: ["docker\\s+volume\\s+rm"] });
+    expect(calls.at(-1)?.body).toEqual({ value: ["docker\\s+volume\\s+rm"], current_password: "konto-pw", totp_code: "" });
 
     fireEvent.click(screen.getByRole("button", { name: "Fenster hinzufügen" }));
     const win = within(screen.getByTestId("maintenance-window"));
@@ -865,12 +901,30 @@ describe("Einstellungen", () => {
       expect((await screen.findByRole("button", { name: /Hoch/ })).textContent).toContain("Gäste aus Sicherungen wiederherstellen");
     });
 
+    it("Dock nennt bei der Stufe „Hoch“ keine Gäste aus Sicherungen", async () => {
+      const previous = useEditionStore.getState();
+      useEditionStore.setState({
+        edition: { ...DECK_EDITION, id: "dock", product_name: "Nodvard Dock", choose_modules: false, repo_tools: false },
+        loaded: true,
+      });
+      try {
+        autonomyServer();
+        render(<AutomationSettings />);
+        const high = await screen.findByRole("button", { name: /Hoch/ });
+        expect(high.textContent).toContain("Container und Volumes löschen");
+        expect(high.textContent).not.toContain("Gäste aus Sicherungen");
+      } finally {
+        useEditionStore.setState(previous);
+      }
+    });
+
     it("andere als der Inhaber sehen die Einstellung, ändern sie aber nicht", async () => {
       const calls = autonomyServer();
       render(<AutomationSettings />);
       expect(await screen.findByRole("radio", { name: /Nur vorschlagen/ })).toBeDisabled();
       expect(screen.getByRole("button", { name: /Hoch/ })).toBeDisabled();
-      expect(screen.getByText(/Das ändert nur der Inhaber/)).toBeInTheDocument();
+      expect(screen.getAllByText(/Das ändert nur der Inhaber/)).toHaveLength(2);
+      expect(screen.getByRole("button", { name: "Hinzufügen" })).toBeDisabled();
       // Der einzige „Speichern“-Knopf gehört zum Wartungsfenster, nicht zur Selbstständigkeit.
       expect(screen.queryAllByRole("button", { name: "Speichern" })).toHaveLength(1);
       expect(puts(calls)).toEqual([]);
@@ -962,7 +1016,7 @@ describe("Einstellungen", () => {
         row("kaputt", "error", "on_start() fehlgeschlagen: boom"),
         row("alt", "incompatible", "api_version '0.1' inkompatibel"),
         row("weg", "uninstalling"),
-        row("nicht-mehr-da", "enabled", null, true),
+        row("nicht-mehr-da", "disabled", null, true),
         row("aus", "disabled"),
         row("an", "enabled"),
       ],
@@ -975,26 +1029,67 @@ describe("Einstellungen", () => {
     expect((await badge("weg")).getByText("Wird entfernt")).toBeInTheDocument();
     expect((await badge("weg")).getByRole("switch")).toBeDisabled();
     expect((await badge("nicht-mehr-da")).getByText("Nicht mehr vorhanden")).toBeInTheDocument();
-    expect((await badge("nicht-mehr-da")).getByRole("button", { name: "nicht-mehr-da ausschalten" })).toBeEnabled();
+    expect((await badge("nicht-mehr-da")).queryByRole("button", { name: "nicht-mehr-da ausschalten" })).toBeNull();
+    expect((await badge("nicht-mehr-da")).queryByRole("button", { name: "nicht-mehr-da neu starten" })).toBeNull();
     expect((await badge("nicht-mehr-da")).queryByRole("switch")).toBeNull();
+    expect((await badge("nicht-mehr-da")).queryByText("Aus")).toBeNull();
     expect((await badge("nicht-mehr-da")).queryByText("Fehler")).toBeNull();
     expect((await badge("aus")).getByText("Aus")).toBeInTheDocument();
     expect((await badge("an")).getByText("Aktiv")).toBeInTheDocument();
   });
 
-  it("Erweiterungen: nicht mehr vorhandene Module lassen sich nach Bestätigung ausschalten", async () => {
-    let visible = true;
-    const calls = mockApi({
-      "GET /extensions": () => visible ? [{
-        id: "fehlt", version: "1.0.0", state: "enabled", unavailable: true, source: "bundled", name: "Fehlendes Modul",
-        description: null, icon: null, granted_permissions: [], last_error: null,
-      }] : [],
-      "GET /hosts": () => [],
-      "POST /extensions/fehlt/disable": () => { visible = false; return { id: "fehlt", state: "disabled" }; },
+  it("Erweiterungen: bei fehlenden Modulen lassen sich nur aktive Module ausschalten", async () => {
+    mockApi({
+      "GET /extensions": () => [
+        {
+          id: "fehlt-aus", version: "1.0.0", state: "disabled", unavailable: true, source: "bundled", name: "Fehlendes Modul",
+          description: null, icon: null, granted_permissions: [], last_error: null,
+        },
+        {
+          id: "fehlt-alt", version: "1.0.0", state: "enabled", unavailable: true, source: "bundled", name: "Altes Modul",
+          description: null, icon: null, granted_permissions: [], last_error: null,
+        },
+        {
+          id: "vorhanden", version: "1.0.0", state: "enabled", unavailable: false, source: "bundled", name: "Vorhandenes Modul",
+          description: null, icon: null, granted_permissions: [], last_error: null,
+        },
+      ],
     });
     render(<><ExtensionsSettings /><GlobalDialogs /></>, { wrapper: QueryWrapper });
+    for (const id of ["fehlt-aus", "fehlt-alt"]) {
+      const row = within(await screen.findByTestId(`ext-${id}`));
+      expect(row.getByText("Nicht mehr vorhanden")).toBeInTheDocument();
+      expect(row.queryByRole("button", { name: /neu starten/i })).toBeNull();
+      expect(row.queryByRole("switch")).toBeNull();
+    }
+    expect(within(screen.getByTestId("ext-fehlt-aus")).queryByRole("button", { name: /ausschalten/i })).toBeNull();
+    expect(within(screen.getByTestId("ext-fehlt-alt")).getByRole("button", { name: "Altes Modul ausschalten" })).toBeEnabled();
+    const present = within(screen.getByTestId("ext-vorhanden"));
+    expect(present.getByText("Aktiv")).toBeInTheDocument();
+    expect(present.getByRole("switch", { name: "Vorhandenes Modul ausschalten" })).toBeInTheDocument();
+  });
+
+  it("Erweiterungen: gemeldete Module sind eingeklappt und lassen sich dauerhaft ausschalten", async () => {
+    let active = true;
+    const calls = mockApi({
+      "GET /extensions": () => active ? [{
+        id: "fehlt", version: "1.0.0", state: "enabled", unavailable: true, removal_reported: true,
+        source: "bundled", name: "Fehlendes Modul", description: null, icon: null,
+        granted_permissions: [], last_error: null,
+      }] : [],
+      "GET /hosts": () => [],
+      "POST /extensions/fehlt/disable": () => { active = false; return { id: "fehlt", state: "disabled" }; },
+    });
+    render(<><ExtensionsSettings /><GlobalDialogs /></>, { wrapper: QueryWrapper });
+
+    const summary = await screen.findByText("Nicht mehr vorhandene Module");
+    const details = summary.closest("details");
+    expect(details).not.toHaveAttribute("open");
+    fireEvent.click(summary);
+    expect(details).toHaveAttribute("open");
+
     const row = within(await screen.findByTestId("ext-fehlt"));
-    expect(row.queryByRole("switch")).toBeNull();
+    expect(row.getByText("Nicht mehr vorhanden")).toBeInTheDocument();
     expect(row.queryByRole("button", { name: /neu starten/i })).toBeNull();
     fireEvent.click(row.getByRole("button", { name: "Fehlendes Modul ausschalten" }));
     const dialog = within(await screen.findByRole("dialog"));
@@ -1409,6 +1504,7 @@ describe("Protokoll", () => {
       ["host.known_key_forgotten", "Server-Schlüssel vergessen"], ["host.connection_checked", "Verbindung geprüft"],
       ["host.group_changed", "Gruppe geändert"], ["host.credential_made_default", "Standard-Zugang umgestellt"],
       ["host.setup_with_password", "Server mit Passwort einrichten"],
+      ["host.helpers_updated", "Server-Hilfsskripte aktualisieren"],
       ["extension.enabled", "Erweiterung eingeschaltet"], ["extension.disabled", "Erweiterung ausgeschaltet"],
       ["extension.auto_enabled", "Erweiterung automatisch eingeschaltet"],
       ["extension.adopted", "Erweiterung übernimmt Einstellungen eines anderen Moduls"],
@@ -1539,6 +1635,36 @@ describe("Protokoll: Namen statt Codes und Nummern", () => {
     ).toBe("Meldung · Neue Login-IP");
     expect(targetText({ target_type: "notification", target_id: null, action: "notifications.deleted", detail: { count: 3 } }, names)).toBe("Meldung");
     expect(targetText({ target_type: "gibtsnicht", target_id: "x" }, names)).toBe("gibtsnicht · x");
+  });
+
+  it("Datumsfeld richtet sich nach der Sprache und System-Auslöser stehen auf Deutsch", async () => {
+    const urls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      urls.push(url);
+      const path = url.replace(/^\/api\/v1/, "").split("?")[0];
+      if (path === "/audit") return new Response(JSON.stringify([entry({ id: "a9", actor_type: "system", actor_id: "demo-mode", action: "system.demo.seeded" })]), { status: 200 });
+      if (path === "/users" || path === "/hosts" || path === "/extensions") return new Response(JSON.stringify([]), { status: 200 });
+      throw new Error(`Unerwarteter Fetch: ${url}`);
+    }));
+    const view = render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><MemoryRouter><AuditSettings /></MemoryRouter></QueryClientProvider>);
+    expect(await screen.findByText("System · Demo-Modus")).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain("demo-mode");
+    const since = screen.getByLabelText("Seit") as HTMLInputElement;
+    expect(since.type).toBe("text");
+    expect(since.placeholder).toBe("TT.MM.JJJJ");
+    fireEvent.change(since, { target: { value: "09.12.2026" } });
+    await waitFor(() => expect(urls.some((u) => u.includes("since=2026-12-09T00%3A00%3A00.000Z"))).toBe(true));
+    expect(parseLocaleDate("12/09/2026", "en")).toBe("2026-12-09");
+    expect(parseLocaleDate("09.12.2026", "de")).toBe("2026-12-09");
+    expect(parseLocaleDate("31.02.2026", "de")).toBeNull();
+    view.unmount();
+
+    useAuthStore.setState({
+      user: { ...useAuthStore.getState().user!, locale: "en" },
+    });
+    render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><MemoryRouter><AuditSettings /></MemoryRouter></QueryClientProvider>);
+    expect((await screen.findByLabelText("Seit") as HTMLInputElement).placeholder).toBe("MM/DD/YYYY");
   });
 });
 

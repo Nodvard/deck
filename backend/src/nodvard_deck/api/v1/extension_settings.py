@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
+from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
@@ -11,17 +13,20 @@ from fastapi.responses import JSONResponse
 from nodvard_sdk import sha256_fingerprint
 from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ... import edition
 from ...branding import load_branding
+from ...config import Settings
 from ...core import vault
 from ...core.cron import cron_trigger
 from ...core.schema_check import PATTERN_MAX_LENGTH as _PATTERN_MAX_LENGTH
-from ...edition import display_text
 from ...core.schema_check import bound as _bound
 from ...core.schema_check import number_text as _number_text
 from ...core.schema_check import pattern_matches as _pattern_matches
 from ...core.schema_check import range_text as _range_text
+from ...db.session import release_connection
+from ...edition import display_text
 from ...ext.runtime import get_extension_runtime
 from ...models import ExtensionRecord, Secret
 from ...services import audit as audit_service
@@ -117,6 +122,28 @@ def schema_for(ext_id: str) -> dict[str, Any] | None:
     return loaded.settings_schema if loaded is not None else None
 
 
+def vault_target_candidate(label: str, *, require_revision: bool = True) -> tuple[str, dict[str, Any]] | None:
+    """Findet das Schema für ein Tresor-Label, bei Bedarf mit Zielprüfung."""
+    runtime = get_extension_runtime()
+    for ext_id in dict.fromkeys((*runtime.discovered, *runtime.loaded)):
+        schema = schema_for(ext_id)
+        if not schema:
+            continue
+        for spec in schema.get("x-secrets") or []:
+            if not isinstance(spec, dict) or (require_revision and not spec.get("x-secret-vault-target-revision")):
+                continue
+            pattern = spec.get("label")
+            if not isinstance(pattern, str):
+                continue
+            prefix, marker, suffix = pattern.partition("{name}")
+            if spec.get("per_item") and marker:
+                if label.startswith(prefix) and label.endswith(suffix) and len(label) > len(prefix) + len(suffix):
+                    return ext_id, schema
+            elif label == pattern:
+                return ext_id, schema
+    return None
+
+
 _secret_slots_spec = extension_setup.secret_slots_spec
 
 
@@ -208,9 +235,13 @@ def _check(value: Any, schema: dict[str, Any], path: str) -> None:
     max_items = schema.get("maxItems")
     if expected == "array" and isinstance(value, list) and isinstance(max_items, int) and len(value) > max_items:
         raise HTTPException(status_code=422, detail=f"„{_field_name(schema, path)}“: höchstens {max_items} Einträge.")
-    if expected == "array" and isinstance(value, list) and isinstance(schema.get("items"), dict):
-        for i, item in enumerate(value):
-            _check(item, schema["items"], f"{path}[{i + 1}]")
+    items = schema.get("items")
+    if expected == "array" and isinstance(value, list) and isinstance(items, dict):
+        for i, item in enumerate(value, start=1):
+            item_path = f"{path}[{i}]"
+            if item is None and items.get("type") == "object":
+                raise HTTPException(status_code=422, detail=f"„{item_path}“ benötigt einen Eintrag.")
+            _check(item, items, item_path)
 
 
 async def _record(session, ext_id: str, *, change: bool = False) -> tuple[str, ExtensionRecord]:  # noqa: ANN001
@@ -284,7 +315,9 @@ async def put_extension_settings(
     incoming = {k: v for k, v in payload.values.items() if k in writable}
     _check(incoming, {"type": "object", "properties": writable}, "Einstellungen")
 
+    await release_connection(session)
     async with extension_settings.lock_for(record.id):
+        await extension_settings.reserve_merge_settings_write(session, record.id)
         await session.refresh(record, ["settings"])
         stored = dict(record.settings or {})
         merged = {**stored, **incoming}
@@ -342,6 +375,14 @@ async def put_extension_settings(
             )
             if refused is not None:
                 return refused
+        if ext_id == "npm" and "url" in changed:
+            try:
+                await extensions_service.preserve_unbound_npm_cert_markers(settings, record.id, stored.get("url"))
+            except OSError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Die alten Zertifikatsmarkierungen konnten keiner Adresse zugeordnet werden.",
+                ) from exc
         cleared = []
         for row in stored_rows:
             cleared.append(row.label)
@@ -350,14 +391,13 @@ async def put_extension_settings(
             await session.flush()
 
         record.settings = merged
-        await session.flush()
+        await extension_setup.clear_last_test(session, ext_id)
         await session.commit()
 
     loaded = get_extension_runtime().loaded.get(ext_id)
     if loaded is not None:
         await loaded.ctx.settings._notify_changed(merged)
 
-    await extension_setup.clear_last_test(session, ext_id)
     await audit_service.log(
         session, actor_type="user", actor_id=user.id, action="extension.settings", outcome="success",
         target_type="extension", target_id=ext_id,
@@ -393,6 +433,7 @@ async def pin_extension_fingerprint(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
 
+    await release_connection(session)
     async with extension_settings.lock_for(record.id):
         await session.refresh(record, ["settings"])
         stored = dict(record.settings or {})
@@ -428,13 +469,12 @@ async def pin_extension_fingerprint(
             if refused is not None:
                 return refused
         record.settings = merged
-        await session.flush()
+        await extension_setup.clear_last_test(session, ext_id)
         await session.commit()
 
     loaded = get_extension_runtime().loaded.get(ext_id)
     if loaded is not None:
         await loaded.ctx.settings._notify_changed(merged)
-    await extension_setup.clear_last_test(session, ext_id)
     await audit_service.log(
         session, actor_type="user", actor_id=user.id, action="extension.settings", outcome="success",
         target_type="extension", target_id=ext_id,
@@ -470,6 +510,7 @@ async def put_extension_secret(
     gegebenenfalls Code (403 `confirm_required`, sonst wie `PUT /secrets/{id}/value`)."""
     ext_id, record = await _record(session, ext_id, change=True)
     schema = schema_for(ext_id)
+    await release_connection(session)
     async with extension_settings.lock_for(record.id):
         await session.refresh(record, ["settings"])
         values = dict(record.settings or {})
@@ -534,6 +575,7 @@ async def delete_extension_secret(
     gegebenenfalls Code im Body (403 `confirm_required`). Idempotent: ein nicht gesetztes Geheimnis ist kein Fehler."""
     ext_id, record = await _record(session, ext_id, change=True)
     schema = schema_for(ext_id)
+    await release_connection(session)
     async with extension_settings.lock_for(record.id):
         await session.refresh(record, ["settings"])
         values = dict(record.settings or {})
@@ -560,18 +602,25 @@ async def delete_extension_secret(
     return None
 
 
-async def _known_secret_values(session, settings, ext_id: str, values: dict[str, Any]) -> list[str]:  # noqa: ANN001
-    """Klartexte der Geheimnisse dieser Erweiterung, nur um sie aus Fehlertexten zu schwärzen
-    (`extension_test.scrub`). Sie verlassen diese Funktion nie."""
+async def _test_secret_versions(
+    session: AsyncSession, schema: dict[str, Any] | None, values: dict[str, Any],
+) -> dict[str, datetime | None]:
+    labels = {label for spec in _secret_slots_spec(schema, values) for label in spec["labels"]}
+    if not labels:
+        return {}
+    rows = await session.execute(select(Secret.id, Secret.rotated_at).where(Secret.label.in_(labels)))
+    return {secret_id: rotated_at for secret_id, rotated_at in rows}
+
+
+async def _known_secret_values(session: AsyncSession, settings: Settings, secret_ids: Iterable[str]) -> list[str]:
+    """Klartexte nur zum Schwärzen von Fehlertexten."""
     keyring = vault.load_keyring(settings)
     out: list[str] = []
-    for spec in _secret_slots_spec(schema_for(ext_id), values):
-        rows = (await session.execute(select(Secret).where(Secret.label.in_(spec["labels"])))).scalars().all()
-        for row in rows:
-            try:
-                out.append(await vault.read_secret_plaintext(session, keyring, row.id))
-            except Exception:  # noqa: BLE001 - ein unlesbares Geheimnis darf den Test nicht verhindern
-                continue
+    for secret_id in secret_ids:
+        try:
+            out.append(await vault.read_secret_plaintext(session, keyring, secret_id))
+        except Exception:  # noqa: BLE001, S112 - ein unlesbares Geheimnis darf den Test nicht verhindern
+            continue
     return out
 
 
@@ -603,11 +652,19 @@ async def test_extension(
 
     extension_test.check_rate_limit(user.id)
 
-    values = dict(record.settings or {})
+    store_id = record.id
     schema = schema_for(ext_id)
-    secrets = await _known_secret_values(session, settings, ext_id, values)
+    async with extension_settings.lock_for(store_id):
+        await session.refresh(record, ["settings", "updated_at"])
+        values = dict(record.settings or {})
+        tested_settings = record.updated_at
+        tested_secrets = await _test_secret_versions(session, schema, values)
+        secrets = await _known_secret_values(session, settings, tested_secrets)
+        if payload.mode == "message":
+            branding = await load_branding(session, edition.of(settings))
+        await release_connection(session)
+
     if payload.mode == "message":
-        branding = await load_branding(session, edition.of(settings))
         outcome = await extension_test.send_test_message(
             channel=channel, settings=values, schema=schema, secrets=secrets, product_name=branding.product_name
         )
@@ -617,10 +674,16 @@ async def test_extension(
         )
     del secrets  # nach dem Schwärzen nicht länger als nötig im Speicher halten
 
-    await extension_setup.record_test(
-        session, ext_id, ok=outcome.ok, message=outcome.message, actor_id=user.id,
-        mode=payload.mode, kind=outcome.kind,
-    )
+    async with extension_settings.lock_for(store_id):
+        current_settings = await extensions_service.get_record_updated_at(session, store_id)
+        save_result = current_settings == tested_settings and (
+            await _test_secret_versions(session, schema, values) == tested_secrets
+        )
+        await extension_setup.record_test(
+            session, ext_id, ok=outcome.ok, message=outcome.message, actor_id=user.id,
+            mode=payload.mode, kind=outcome.kind, save_result=save_result,
+        )
+        await session.commit()
     return TestOut(
         ok=outcome.ok,
         message=outcome.message,

@@ -45,6 +45,26 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("Sicherungen", () => {
+  it.each([256, 257])("beschränkt die Auswahl bei %i rückspielbaren Volumes", async (count) => {
+    const volumes = Array.from({ length: count }, (_, n) => ({ ...LIST.backups[0].volumes[0], name: `data-${n}` }));
+    serve({ "/backups": () => Response.json({ ...LIST, backups: [{ ...LIST.backups[0], volumes }] }) });
+    window.__nodvardDeck.hasPermission = vi.fn((permission: string) => !permission.startsWith("actions.approve"));
+    render(<BackupsPanel hostId="h1" project="shop" onDone={vi.fn()} />);
+    const boxes = Array.from((await screen.findByTestId("backup-20261016-041500")).querySelectorAll("input"));
+    const restore = screen.getByRole("button", { name: "Zurückspielen" });
+    expect(boxes.filter((box) => box.checked)).toHaveLength(count === 256 ? 256 : 0);
+    if (count > 256) {
+      expect(restore).toBeDisabled();
+      for (const box of boxes.slice(0, 256)) fireEvent.click(box);
+      expect(boxes[256]).toBeDisabled();
+      fireEvent.click(boxes[0]);
+      expect(boxes[256]).toBeEnabled();
+      fireEvent.click(boxes[256]);
+    }
+    fireEvent.click(restore);
+    await waitFor(() => expect(bodies.at(-1)).toEqual({ volumes: volumes.slice(count - 256).map((v) => v.name) }));
+  });
+
   it("zeigt die Sicherung, wählt nur Volumes des Stacks und spielt über die Freigabe zurück", async () => {
     const onDone = vi.fn();
     serve({ "/actions/b1/approve": () => Response.json({ id: "b1", status: "succeeded", result: { output: "Stack „shop“: shop_data auf den Stand vom 16.10.2026, 06:15 zurückgespielt." } }) });

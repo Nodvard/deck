@@ -9,8 +9,8 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from fastapi.responses import Response
 from fastapi.responses import FileResponse, JSONResponse
-from nodvard_sdk import max_body_bytes
-from pydantic import BaseModel, Field
+from nodvard_sdk import Actor, max_body_bytes
+from pydantic import BaseModel, Field, SecretStr
 from sqlalchemy.engine import make_url
 from starlette.background import BackgroundTask
 
@@ -19,13 +19,15 @@ from ...core import rate_limit, updates
 from ...core import restart as restart_service
 from ...core import timezone as timezone_service
 from ...core import trusted_proxies as trusted_proxies_service
-from ...core.backup import premigrate, store
+from ...core.backup import crypto, premigrate, store
 from ...core.backup.errors import BackupError
 from ...core.backup.tickets import TICKET_TTL_S, get_ticket_registry
 from ...db import utcnow
+from ...db.session import release_connection
 from ...models import User
 from ...services import audit as audit_service
 from ...services import backups as backups_service
+from ...services import pelican_updates
 from ...services import restore as restore_service
 from ...services import session_guard
 from ...services import update_check as update_check_service
@@ -41,6 +43,7 @@ from .auth import (
     confirm_current_password,
     confirm_current_totp,
     confirm_password_and_code,
+    recheck_owner_confirmation,
 )
 from .overview import UntrustedProxyOut, untrusted_proxy_hints
 from .restore_common import (
@@ -83,15 +86,15 @@ class BackupConfigIn(PasswordConfirm):
     include_runs: bool = False
 
 
-class BackupKeyIn(PasswordConfirm):
-    password: str = Field(max_length=1024)
-    """Neues Sicherungspasswort (mindestens 12 Zeichen)."""
-
-
 class TotpConfirm(RequestModel):
     totp_code: str = Field(default="", max_length=64)
     """Aktueller Zwei-Faktor-Code aus der App; Pflicht, wenn Zwei-Faktor an ist (sonst 403 mit `code: "totp_missing"`).
     Im Schema optional, ohne Zwei-Faktor entfällt er."""
+
+
+class BackupKeyIn(PasswordConfirm, TotpConfirm):
+    password: str = Field(max_length=1024)
+    """Neues Sicherungspasswort (mindestens 12 Zeichen)."""
 
 
 class DownloadIn(PasswordConfirm, TotpConfirm):
@@ -229,6 +232,22 @@ async def openapi_document(request: Request) -> JSONResponse:
     return JSONResponse(app.openapi(), headers=_NO_STORE)
 
 
+class PelicanResultOut(BaseModel):
+    from_: str = Field(alias="from", serialization_alias="from")
+    to: str
+    current: str
+    success: bool
+    request_id: str | None = None
+
+
+class PelicanStatusOut(BaseModel):
+    configured: bool
+    panel: str | None = None
+    pending: bool = False
+    last_result: PelicanResultOut | None = None
+    pending_id: str | None = None
+
+
 class UpdateStatusOut(BaseModel):
     """Stand von "Nach Updates suchen" (`core.updates`, `services.update_check`)."""
 
@@ -275,6 +294,7 @@ class UpdateStatusOut(BaseModel):
     approved_key: str | None = None
     """Kennung des Schlüssels, den die Freigabe nennt (16 Hex-Zeichen)."""
     release_notes_url: str | None = None
+    pelican: PelicanStatusOut | None = None
 
 
 @router.get(
@@ -405,6 +425,17 @@ class UpdateRollbackIn(PasswordConfirm):
     """Aktueller Zwei-Faktor-Code, Pflicht, wenn Zwei-Faktor an ist."""
 
 
+class PelicanConfigIn(PasswordConfirm):
+    panel: str = Field(max_length=2048)
+    api_key: SecretStr = Field(max_length=512)
+    totp_code: str = Field(default="", max_length=64)
+
+
+class PelicanConfigOut(BaseModel):
+    panel: str
+    configured: bool
+
+
 class UpdateRequestedOut(BaseModel):
     request_id: str
     action: Literal["update", "rollback"]
@@ -421,6 +452,8 @@ class UpdateRequestedOut(BaseModel):
 
 def _helper_refused(exc: update_helper_service.HelperRefused) -> JSONResponse:
     content: dict = {"detail": exc.message, "code": exc.code}
+    if exc.request_id is not None:
+        content["request_id"] = exc.request_id
     if exc.helper_reason is not None:
         content["helper_reason"] = exc.helper_reason
     headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
@@ -485,9 +518,9 @@ async def update_apply(
     payload: UpdateApplyIn, request: Request, user: CurrentUser, session: SessionDep, settings: SettingsDep
 ):
     """Update auf `version` beim Helfer anfordern (Owner, Passwort, ggf. Zwei-Faktor-Code); 202, Ergebnis unter
-    `GET /system/updates/helper`. 403 Owner, Passwort oder Code fehlt, 400 falsch, 409 Helfer nicht bereit, Image/Tag
-    unpassend, ohne Digest oder noch nicht freigegeben, 422 Version ungültig oder nicht neuer, 429 höchstens einmal je
-    10 Min.; mit `code`."""
+    `GET /system/updates/helper`, unter Pelican in `pelican.last_result` von `GET /system/updates`. 403 Owner, Passwort
+    oder Code fehlt, 400 falsch, 409 Helfer nicht bereit, Image/Tag unpassend, ohne Digest oder noch nicht freigegeben,
+    422 Version ungültig oder nicht neuer, 429 höchstens einmal je 10 Min., 502 Panel unter Pelican; mit `code`."""
     # Nur eine gültige Version ins Protokoll, nie beliebiger Text des Aufrufers.
     detail = {"version": payload.version if updates.is_version(payload.version) else None}
     refused = await _confirm_helper_request(
@@ -497,16 +530,41 @@ async def update_apply(
     if refused is not None:
         return refused
     try:
-        result = await update_helper_service.apply(session, settings, version=payload.version)
+        service = pelican_updates if pelican_updates.detected() else update_helper_service
+        result = await service.apply(session, settings, version=payload.version)
     except update_helper_service.HelperRefused as exc:
-        await _helper_audit(session, request, user, "system.update.request_refused", outcome="failure",
-                            detail={**detail, "code": exc.code})
+        # Mit `request_id` ist die Anforderung schon gestellt, nur ihr Ausgang ist offen.
+        unclear = exc.request_id is not None
+        await _helper_audit(session, request, user,
+                            "system.update.request_unclear" if unclear else "system.update.request_refused",
+                            outcome="failure",
+                            detail={**detail, "code": exc.code, **({"request_id": exc.request_id} if unclear else {})})
         return _helper_refused(exc)
     await _helper_audit(session, request, user, "system.update.requested", outcome="success",
                         detail={"request_id": result["request_id"], "from": result["from"], "to": result["to"],
                                 "digest": result["digest"], "signed": result["signed"]})
     return JSONResponse(UpdateRequestedOut.model_validate(result).model_dump(by_alias=True),
                         status_code=status.HTTP_202_ACCEPTED, headers=_NO_STORE)
+
+
+@router.put("/updates/pelican", response_model=PelicanConfigOut,
+            responses=error_responses(400, 401, 403, 409, 422, 429, 507))
+async def configure_pelican(
+    payload: PelicanConfigIn, request: Request, user: CurrentUser, session: SessionDep, settings: SettingsDep
+):
+    refused = await _confirm_helper_request(
+        request, session, settings, user, payload, kind="pelican_einrichten",
+        audit_action="system.pelican.config_refused", detail={},
+    )
+    if refused is not None:
+        return refused
+    try:
+        result = await pelican_updates.configure(session, settings, panel=payload.panel,
+                                                 api_key=payload.api_key.get_secret_value(), user_id=user.id)
+    except update_helper_service.HelperRefused as exc:
+        return _helper_refused(exc)
+    await _helper_audit(session, request, user, "system.pelican.configured", outcome="success", detail={})
+    return JSONResponse(result, headers=_NO_STORE)
 
 
 @router.post(
@@ -579,14 +637,37 @@ async def put_backup_config(
 
 
 @router.put("/backups/key", responses=error_responses(400, 401, 403, 404, 409, 422, 429, 503, 507))
-async def put_backup_key(payload: BackupKeyIn, request: Request, user: OwnerUser, session: SessionDep) -> JSONResponse:
+async def put_backup_key(
+    payload: BackupKeyIn, request: Request, user: OwnerUser, session: SessionDep, settings: SettingsDep,
+) -> JSONResponse:
     """Sicherungspasswort festlegen oder ändern. Die Antwort enthält EINMALIG den Wiederherstellungsschlüssel;
     gespeichert wird er nirgends."""
-    await _confirm(request, session, user, payload.current_password, "sicherungsschluessel")
+    action = "sicherungsschluessel"
+    password_hash = user.password_hash
+    await _confirm(request, session, user, payload.current_password, action)
     try:
-        key = await backups_service.set_key(session, payload.password, user_id=user.id)
+        backups_service.validate_key_password(payload.password)
     except ValueError as exc:
         raise _http_error(exc) from exc
+    user = await recheck_owner_confirmation(request, session, user.id, password_hash)
+    try:
+        await confirm_current_totp(request, session, settings, user, payload.totp_code, action)
+    except TotpMissing as exc:
+        return exc.response()
+    factor = (user.totp_secret_id, user.totp_confirmed_at)
+    # Die Schlüsselableitung kann dauern. Danach die Bestätigung unter der Schreibsperre absichern.
+    await release_connection(session)
+    try:
+        key = await asyncio.to_thread(crypto.derive_key, payload.password)
+    except ValueError as exc:
+        raise _http_error(exc) from exc
+    user = await recheck_owner_confirmation(request, session, user.id, password_hash)
+    if (user.totp_secret_id, user.totp_confirmed_at) != factor:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Die Zwei-Faktor-Anmeldung wurde geändert. Bitte versuche es erneut.",
+        )
+    await backups_service.set_key(session, key, user_id=user.id)
     await session.commit()
     await backups_service.sync_job()
     return JSONResponse(
@@ -602,7 +683,7 @@ async def put_backup_key(payload: BackupKeyIn, request: Request, user: OwnerUser
 )
 async def run_backup_now(user: OwnerUser) -> dict:
     try:
-        await backups_service.start_manual_run(user_id=user.id)
+        await backups_service.start_manual_run(actor=Actor.user(user.id, user.username))
     except BackupError as exc:
         raise _http_error(exc) from exc
     return {"started": True}

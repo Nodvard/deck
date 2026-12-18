@@ -2,14 +2,16 @@ import { ChevronDown, ChevronRight } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Navigate, useNavigate } from "react-router-dom";
 
+import { GlobalDialogs } from "../components/GlobalDialogs";
 import { GuideLink } from "../components/GuideLink";
 import { InsecureConnectionWarning } from "../components/InsecureConnectionWarning";
+import { LoadError } from "../components/LoadError";
 import { apiFetch } from "../lib/api";
 import { SHORT_NAME_HINT, type Branding } from "../lib/branding";
 import { PASSWORD_HINT, USERNAME_HINT, passwordProblem, usernameProblem } from "../lib/credentials";
 import { useAuthStore } from "../state/auth";
 import { useBrandingStore } from "../state/branding";
-import { loadedEdition, useEdition } from "../state/edition";
+import { loadedEdition, useEdition, useEditionStore } from "../state/edition";
 import { CopyButton } from "./settings/hosts/CopyButton";
 import { RestoreFlow } from "./settings/RestoreFlow";
 import { Button } from "./settings/ui";
@@ -23,7 +25,7 @@ import { TelemetrySettings } from "./settings/TelemetrySettings";
 /**
  * Einrichtungs-Assistent einer frischen Installation, sieben Schritte, nur der erste (Konto oder Sicherung einspielen)
  * ist Pflicht. Die Seite erscheint nur, solange `GET /auth/bootstrap` ein Konto verlangt, sonst geht es auf /login
- * statt auf einen 409 beim Absenden. Stehen die Module mit dem Image fest (Nodvard Dock), entfällt die Frage nach ihnen.
+ * statt auf einen 409 beim Absenden. Dock zeigt den Modulschritt, wenn Docker noch eingeschaltet werden muss.
  */
 type Step = "account" | "timezone" | "modules" | "totp" | "branding" | "telemetry" | "done";
 
@@ -39,20 +41,25 @@ const STEPS: { id: Step; title: string }[] = [
 
 /** Merkzettel fürs Neuladen: der zuletzt erreichte Schritt (nur pro Browser-Tab, nie das Konto selbst). */
 const RESUME_KEY = "deck.setup.step";
+const RESUME_MODULES_KEY = "deck.setup.visited-modules";
 
-function readResumeStep(): Step | null {
+function readResumeStep(): { step: Step; visitedModules: boolean } | null {
   try {
     const saved = sessionStorage.getItem(RESUME_KEY);
-    return STEPS.some((s) => s.id === saved) && saved !== "account" ? (saved as Step) : null;
+    const step = STEPS.find((s) => s.id === saved)?.id;
+    if (!step || step === "account") return null;
+    return { step, visitedModules: step === "modules" || sessionStorage.getItem(RESUME_MODULES_KEY) === "true" };
   } catch {
     return null;
   }
 }
 
-function writeResumeStep(step: Step | null): void {
+function writeResumeStep(step: Step | null, visitedModules = false): void {
   try {
     if (step && step !== "account") sessionStorage.setItem(RESUME_KEY, step);
     else sessionStorage.removeItem(RESUME_KEY);
+    if (visitedModules) sessionStorage.setItem(RESUME_MODULES_KEY, "true");
+    else sessionStorage.removeItem(RESUME_MODULES_KEY);
   } catch {
     /* Speicher gesperrt (privates Fenster): dann geht Neuladen eben auf /login */
   }
@@ -63,14 +70,19 @@ export function SetupPage() {
   /** `null` = wird geprüft, `false` = nichts zu tun (-> /login). */
   const [needed, setNeeded] = useState<boolean | null>(null);
   const [insecureConnection, setInsecureConnection] = useState(false);
+  const [pelican, setPelican] = useState(false);
   const bootstrap = useAuthStore((s) => s.bootstrap);
   const brandingLoaded = useBrandingStore((s) => s.loaded);
   const branding = useBrandingStore((s) => s.branding);
   const loadBranding = useBrandingStore((s) => s.load);
   const setAndApplyBranding = useBrandingStore((s) => s.setAndApply);
   const edition = useEdition();
+  const editionLoaded = useEditionStore((s) => s.loaded);
 
   const [step, setStep] = useState<Step>("account");
+  const [visitedModules, setVisitedModules] = useState(false);
+  const [editionLoadFailed, setEditionLoadFailed] = useState(false);
+  const waitingForModuleEdition = step === "modules" && !editionLoaded;
   const [setupCode, setSetupCode] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -88,7 +100,9 @@ export function SetupPage() {
   function goTo(next: Step) {
     setError(null);
     setStep(next);
-    writeResumeStep(next);
+    const includeModules = visitedModules || next === "modules";
+    setVisitedModules(includeModules);
+    writeResumeStep(next, includeModules);
   }
 
   useEffect(() => {
@@ -97,9 +111,12 @@ export function SetupPage() {
       let isNeeded: boolean;
       try {
         const res = await fetch("/api/v1/auth/bootstrap");
-        const info = (await res.json()) as { needed: boolean; insecure_connection: boolean };
+        const info = (await res.json()) as { needed: boolean; insecure_connection: boolean; hosting?: string };
         isNeeded = info.needed;
-        if (alive) setInsecureConnection(info.insecure_connection === true);
+        if (alive) {
+          setInsecureConnection(info.insecure_connection === true);
+          setPelican(info.hosting === "pelican");
+        }
       } catch {
         isNeeded = false; // API nicht erreichbar: lieber /login zeigen als eine tote Seite
       }
@@ -120,7 +137,8 @@ export function SetupPage() {
       }
       if (!alive) return;
       if (saved && signedIn) {
-        setStep(saved);
+        setStep(saved.step);
+        setVisitedModules(saved.visitedModules);
         setNeeded(true);
       } else {
         writeResumeStep(null);
@@ -130,6 +148,15 @@ export function SetupPage() {
     void check();
     return () => { alive = false; };
   }, []);
+
+  useEffect(() => {
+    if (!waitingForModuleEdition || editionLoadFailed) return;
+    let alive = true;
+    void loadedEdition().then((loaded) => {
+      if (alive && !loaded) setEditionLoadFailed(true);
+    });
+    return () => { alive = false; };
+  }, [waitingForModuleEdition, editionLoadFailed]);
 
   useEffect(() => {
     if (!brandingLoaded) void loadBranding();
@@ -223,7 +250,7 @@ export function SetupPage() {
     }
     setSwitchingOn(true);
     // Scheitert das Einschalten, zeigt der Schritt mit den Modulen den Grund und einen Schalter zum erneuten Versuch.
-    const ok = await switchOnAllModules();
+    const ok = await switchOnAllModules("docker");
     switching.current = false;
     setSwitchingOn(false);
     goTo(ok ? "totp" : "modules");
@@ -237,13 +264,15 @@ export function SetupPage() {
     navigate("/", { replace: true });
   }
 
-  const steps = STEPS.filter((s) => s.id !== "modules" || edition.choose_modules || step === "modules");
+  const showModuleStep = edition.choose_modules || visitedModules;
+  const steps = STEPS.filter((s) => s.id !== "modules" || showModuleStep);
   const index = steps.findIndex((s) => s.id === step);
   const restoreView = step === "account" && restoring;
   const wide = step === "modules" || restoreView;
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-[var(--color-background)] px-4 py-6 sm:px-6">
+      {step === "modules" && editionLoaded && <GlobalDialogs />}
       <div className={`w-full min-w-0 rounded-lg border border-white/10 bg-[var(--color-surface)] p-4 sm:p-6 ${wide ? "max-w-2xl" : "max-w-md"}`}>
         <h1 className="mb-1 text-lg font-semibold">Willkommen</h1>
         {restoreView ? (
@@ -265,9 +294,10 @@ export function SetupPage() {
         {restoreView ? (
           <RestoreFlow
             mode="setup"
+            pelican={pelican}
             setupCode={setupCode}
             onSetupCodeChange={setSetupCode}
-            codeHelp={<CodeHelp />}
+            codeHelp={<CodeHelp pelican={pelican} />}
             onLeave={() => setRestoring(false)}
             onDone={(outcome) => {
               // Bei Erfolg wechselt der Ablauf selbst zur Anmeldung (harter Seitenwechsel),
@@ -287,20 +317,26 @@ export function SetupPage() {
                   autoComplete="off"
                   spellCheck={false}
                   placeholder="XXXX-XXXX-XXXX"
-                  aria-describedby="setup-code-hint setup-code-command"
+                  aria-describedby={pelican ? "setup-code-hint" : "setup-code-hint setup-code-command"}
                   onChange={(e) => setSetupCode(e.target.value.toUpperCase())}
                   className="mt-1 w-full rounded border border-white/20 bg-transparent px-3 py-2 font-mono tracking-wider"
                 />
               </label>
               {/* Neben dem Etikett statt darin: Der Kopierknopf gehört nicht in den Namen des Feldes. */}
-              <p id="setup-code-hint" className="mt-1 text-xs opacity-60">
-                Er schützt die Einrichtung davor, dass jemand anderes im Netz das erste Konto anlegt. Hast du einen eigenen Code vorgegeben, gib ihn hier ein. Sonst findest du ihn im Protokoll (Log) des Containers:
-              </p>
-              <div className="mt-1 text-xs">
-                <Command id="setup-code-command" text={`docker compose logs ${edition.service}`} />
-              </div>
+              {pelican ? (
+                <PelicanCodeHint id="setup-code-hint" />
+              ) : (
+                <>
+                  <p id="setup-code-hint" className="mt-1 text-xs opacity-60">
+                    Er schützt die Einrichtung davor, dass jemand anderes im Netz das erste Konto anlegt. Hast du einen eigenen Code vorgegeben, gib ihn hier ein. Sonst findest du ihn im Protokoll (Log) des Containers:
+                  </p>
+                  <div className="mt-1 text-xs">
+                    <Command id="setup-code-command" text={`docker compose logs ${edition.service}`} />
+                  </div>
+                </>
+              )}
             </div>
-            <CodeHelp />
+            <CodeHelp pelican={pelican} />
             <label className="text-sm">
               Benutzername
               <input
@@ -355,12 +391,22 @@ export function SetupPage() {
             {error && <p role="alert" className="mb-3 text-sm text-red-400">{error}</p>}
             <TimezoneStep onNext={() => void afterTimezone()} />
           </>
+        ) : waitingForModuleEdition ? (
+          editionLoadFailed ? (
+            <LoadError what="Die Ausgabe" error="Keine gültige Antwort vom Server." onRetry={() => setEditionLoadFailed(false)} />
+          ) : (
+            <p className="text-sm opacity-60" role="status">Die Ausgabe wird geladen …</p>
+          )
         ) : step === "modules" ? (
-          <ModulesStep onBack={() => goTo("timezone")} onNext={() => goTo("totp")} />
+          <ModulesStep
+            requiredModule={edition.choose_modules ? undefined : "docker"}
+            onBack={() => goTo("timezone")}
+            onNext={() => goTo("totp")}
+          />
         ) : step === "totp" ? (
           <TotpStep
             username={username || useAuthStore.getState().user?.username || ""}
-            onBack={() => goTo(edition.choose_modules ? "modules" : "timezone")}
+            onBack={() => goTo(showModuleStep ? "modules" : "timezone")}
             onNext={() => goTo("branding")}
           />
         ) : step === "branding" ? (
@@ -410,6 +456,15 @@ export function SetupPage() {
   );
 }
 
+function PelicanCodeHint({ id }: { id?: string }) {
+  return (
+    <p id={id} className="mt-1 text-xs opacity-60">
+      Der Code verhindert, dass jemand anderes im Netz das erste Konto anlegt. Hast du einen eigenen Code vorgegeben, gib ihn hier ein.
+      Den gültigen Einrichtungscode siehst du beim Start in der Konsole des Servers. Nur wenn Deck den Code automatisch erzeugt und du den Standard-Datenordner nutzt, findest du ihn vor der Einrichtung auch im Dateimanager unter <code>data/setup_code.txt</code>.
+    </p>
+  );
+}
+
 /** Befehl zum Abschreiben, mit Kopierknopf daneben. */
 function Command({ text, id }: { text: string; id?: string }) {
   return (
@@ -421,7 +476,7 @@ function Command({ text, id }: { text: string; id?: string }) {
 }
 
 /** Aufklappbare Anleitung: wo steht der Einrichtungscode? (Text im Protokoll: core/setup_code.py::banner) */
-function CodeHelp() {
+function CodeHelp({ pelican }: { pelican: boolean }) {
   const [open, setOpen] = useState(false);
   const { service } = useEdition();
   return (
@@ -438,45 +493,55 @@ function CodeHelp() {
       </button>
       {open && (
         <div id="setup-code-help" className="flex flex-col gap-3 border-t border-white/10 px-3 py-3 text-xs">
-          <p className="opacity-70">
-            Der Code steht im <strong>Protokoll (Log)</strong> des Containers „{service}“: in einer umrahmten Box aus <code>=</code>- und <code>|</code>-Zeichen,
-            in einer eigenen Zeile, etwa <code>K7MQ-X2VD-H9PA</code>. Solange noch kein Konto existiert, erscheint er bei jedem Start.
-          </p>
-          <div>
-            <p className="font-medium">Eigenen Code vorgeben (optional)</p>
-            <p className="opacity-70">
-              Vor dem ersten Start kannst du <code>NODVARD_DECK_SETUP_CODE=HIER-EIGENEN-CODE-EINTRAGEN</code> in eine Datei <code>.env</code> neben
-              der Compose-Datei schreiben. In Portainer trägst du <code>NODVARD_DECK_SETUP_CODE</code> unter „Environment variables“ des Stacks ein.
-              Ersetze den Platzhalter durch deinen Code. Er braucht mindestens 12 Buchstaben von A bis Z oder Ziffern von 0 bis 9. Kleinbuchstaben sind erlaubt, Trennzeichen zählen nicht mit.
-              Ist der Wert leer oder zu kurz oder steht noch der Platzhalter da, erzeugt der Container selbst einen Code. Sobald ein Konto existiert, wird die Variable ignoriert;
-              das steht beim nächsten Start im Protokoll.
-            </p>
-          </div>
-          <div>
-            <p className="font-medium">Befehlszeile</p>
-            <p className="opacity-70">Im Ordner mit der Compose-Datei:</p>
-            <Command text={`docker compose logs ${service} | grep -A1 Einrichtungscode`} />
-            <p className="mt-1 opacity-70">Windows PowerShell hat kein grep, dort:</p>
-            <Command text={`docker compose logs ${service} | Select-String -Context 0,4 Einrichtungscode`} />
-          </div>
-          <div>
-            <p className="font-medium">Docker Desktop</p>
-            <p className="opacity-70">Links „Containers“ → „{service}“ anklicken → Reiter „Logs“.</p>
-          </div>
-          <div>
-            <p className="font-medium">Portainer</p>
-            <p className="opacity-70">Containers → „{service}“ → Symbol „Logs“.</p>
-          </div>
-          <div>
-            <p className="font-medium">Synology Container Manager</p>
-            <p className="opacity-70">Container → „{service}“ auswählen → „Details“ → Reiter „Protokoll“.</p>
-          </div>
-          <div>
-            <p className="font-medium">Unraid</p>
-            <p className="opacity-70">Reiter „Docker“ → Symbol von „{service}“ anklicken → „Logs“.</p>
-          </div>
+          {pelican ? (
+            <PelicanCodeHint />
+          ) : (
+            <>
+              <p className="opacity-70">
+                Der Code steht im <strong>Protokoll (Log)</strong> des Containers „{service}“: in einer umrahmten Box aus <code>=</code>- und <code>|</code>-Zeichen,
+                in einer eigenen Zeile, etwa <code>K7MQ-X2VD-H9PA</code>. Solange noch kein Konto existiert, erscheint er bei jedem Start.
+              </p>
+              <div>
+                <p className="font-medium">Eigenen Code vorgeben (optional)</p>
+                <p className="opacity-70">
+                  Vor dem ersten Start kannst du <code>NODVARD_DECK_SETUP_CODE=HIER-EIGENEN-CODE-EINTRAGEN</code> in eine Datei <code>.env</code> neben
+                  der Compose-Datei schreiben. In Portainer trägst du <code>NODVARD_DECK_SETUP_CODE</code> unter „Environment variables“ des Stacks ein.
+                  Ersetze den Platzhalter durch deinen Code. Er braucht mindestens 12 Buchstaben von A bis Z oder Ziffern von 0 bis 9. Kleinbuchstaben sind erlaubt, Trennzeichen zählen nicht mit.
+                  Ist der Wert leer oder zu kurz oder steht noch der Platzhalter da, erzeugt der Container selbst einen Code. Sobald ein Konto existiert, wird die Variable ignoriert;
+                  das steht beim nächsten Start im Protokoll.
+                </p>
+              </div>
+              <div>
+                <p className="font-medium">Befehlszeile</p>
+                <p className="opacity-70">Im Ordner mit der Compose-Datei:</p>
+                <Command text={`docker compose logs ${service} | grep -A1 Einrichtungscode`} />
+                <p className="mt-1 opacity-70">Windows PowerShell hat kein grep, dort:</p>
+                <Command text={`docker compose logs ${service} | Select-String -Context 0,4 Einrichtungscode`} />
+              </div>
+              <div>
+                <p className="font-medium">Docker Desktop</p>
+                <p className="opacity-70">Links „Containers“ → „{service}“ anklicken → Reiter „Logs“.</p>
+              </div>
+              <div>
+                <p className="font-medium">Portainer</p>
+                <p className="opacity-70">Containers → „{service}“ → Symbol „Logs“.</p>
+              </div>
+              <div>
+                <p className="font-medium">Synology Container Manager</p>
+                <p className="opacity-70">Container → „{service}“ auswählen → „Details“ → Reiter „Protokoll“.</p>
+              </div>
+              <div>
+                <p className="font-medium">Unraid</p>
+                <p className="opacity-70">Reiter „Docker“ → Symbol von „{service}“ anklicken → „Logs“.</p>
+              </div>
+            </>
+          )}
           <p data-testid="setup-code-guide" className="opacity-70">
-            Alle Schritte des Assistenten erklärt die <GuideLink section="assistant">Anleitung</GuideLink>.
+            {pelican ? (
+              <>Mehr zum Einrichtungscode findest du in der <GuideLink section="pelican">Anleitung</GuideLink>.</>
+            ) : (
+              <>Alle Schritte des Assistenten erklärt die <GuideLink section="assistant">Anleitung</GuideLink>.</>
+            )}
           </p>
         </div>
       )}

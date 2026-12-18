@@ -390,7 +390,8 @@ async def test_setup_returns_one_liner_script_and_the_derived_public_key(client,
     body = r.json()
     assert set(body) == {
         "username", "public_key", "fingerprint", "one_liner", "script", "notes", "groups", "sudo", "helpers",
-        "full_sudo", "drop_full_rule",
+        "full_sudo", "drop_full_rule", "short_command", "short_command_wget", "short_command_note",
+        "short_command_expires_in_s",
     }
     assert body["helpers"] == [], "ohne eingeschaltete Erweiterung mit Hilfsskript bringt der Befehl keins mit"
     assert body["full_sudo"] is True, "ohne Hilfsskript bleibt nur die volle Regel"

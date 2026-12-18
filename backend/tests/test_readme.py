@@ -143,19 +143,19 @@ def test_optional_modules_are_documented_outside_the_standard_table(readme, feat
 
 
 @pytest.mark.parametrize(
-    ("readme", "dock", "guide", "back"),
+    ("readme", "dock", "guide"),
     [
-        (README, "deploy/nodvard-dock/README.md", "docs/dock/README.md", "README.md"),
-        (README_EN, "deploy/nodvard-dock/README.en.md", "docs/en/dock/README.md", "README.en.md"),
+        (README, "deploy/nodvard-dock/README.md", "docs/dock/README.md"),
+        (README_EN, "deploy/nodvard-dock/README.en.md", "docs/en/dock/README.md"),
     ],
     ids=["deutsch", "englisch"],
 )
-def test_deck_and_dock_link_to_the_matching_language(readme, dock, guide, back):
+def test_deck_and_dock_link_to_the_matching_language(readme, dock, guide):
     text = readme.read_text(encoding="utf-8")
     assert f"]({dock})" in text
     assert f"]({guide})" in text
     dock_text = (README.parent / dock).read_text(encoding="utf-8")
-    assert f"](../../{back})" in dock_text
+    assert "](https://github.com/nodvard/deck)" in dock_text
     assert f"](../../{guide})" in dock_text
     index = (README.parent / "docs/README.md").read_text(encoding="utf-8")
     assert f"]({guide.removeprefix('docs/')})" in index
@@ -265,7 +265,8 @@ def test_security_describes_custom_apps_as_links(readme, heading, statement, lab
 @pytest.mark.parametrize("readme,header,why,quick,promises,security,guide,anchor", LANGUAGES)
 def test_readmes_explain_license_before_features(readme, header, why, quick, promises, security, guide, anchor):
     text = readme.read_text(encoding="utf-8")
-    assert text.split("# Nodvard Deck\n", 1)[1].lstrip().splitlines()[0] == header
+    intro = text.split("# Nodvard Deck\n", 1)[1].split("</div>", 1)[0]
+    assert header in intro.splitlines()
     paragraph = _section(text, why).strip()
     assert len(re.split(r"(?<=[.!?])\s+", paragraph)) == 3
     assert "[LICENSE](LICENSE)" in paragraph

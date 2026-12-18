@@ -34,7 +34,7 @@ class DemoStatusOut(BaseModel):
 
 class DemoSeedOut(DemoStatusOut):
     created: bool
-    """`false`: es gab schon Beispieldaten, nichts wurde verändert."""
+    """`false`: Bestehende Beispieldaten bleiben unverändert."""
 
 
 class DemoRemoveOut(BaseModel):

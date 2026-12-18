@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import sys
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -320,13 +321,16 @@ async def _extension(db_session, tmp_path, test_settings, settings: dict, secret
     manifest = ExtensionManifest(
         id="ntfy", name="Push-Nachrichten", version="0.1.0", api_version="0.1.0",
         entrypoint="nodvard_deck_ext_ntfy:Extension",
-        permissions=["net.outbound", "secrets.read:ntfy-token", "secrets.read:push-kanal:*"],
+        permissions=["notify.send", "net.outbound", "secrets.read:ntfy-token", "secrets.read:push-kanal:*"],
     )
     runtime = ExtensionRuntime()
     loaded = LoadedExtension(manifest=manifest, instance=None, ctx=None, granted_permissions=manifest.permissions)
     ctx = build_context(runtime, loaded, manifest, manifest.permissions, tmp_path / "data", test_settings)
     loaded.ctx = ctx
-    db_session.add(ExtensionRecord(id="ntfy", version="0.1.0", api_version="0.1.0", state="enabled"))
+    db_session.add(ExtensionRecord(
+        id=manifest.id, version=manifest.version, api_version=manifest.api_version, state="enabled",
+        manifest=manifest.model_dump(mode="json", by_alias=True), granted_permissions=list(manifest.permissions),
+    ))
     await db_session.flush()
     extension = _ntfy_extension_class()()
     await extension.setup(ctx)
@@ -335,6 +339,574 @@ async def _extension(db_session, tmp_path, test_settings, settings: dict, secret
         await ctx.secrets.create(label=label, kind="generic", value=value)
     loaded.instance = extension
     return runtime.capabilities.query(NotificationChannel)[0], ctx, extension
+
+
+@pytest.mark.asyncio
+async def test_removal_push_allows_both_matrix_requests(db_session, tmp_path, test_settings, monkeypatch):
+    from nodvard_deck.ext.runtime import get_extension_runtime
+    from nodvard_deck.models import ExtensionRecord, NotificationDelivery
+    from nodvard_deck.services import extensions
+    from sqlalchemy import select
+
+    test_settings.extensions_dir = tmp_path / "extensions"
+    bundled = test_settings.extensions_dir / "hello-world"
+    bundled.mkdir(parents=True)
+    (bundled / "extension.toml").write_bytes((REPO_EXTENSIONS_DIR / "hello-world" / "extension.toml").read_bytes())
+    db_session.add(ExtensionRecord(
+        id="old-ext", version="0.1.0", api_version="0.1", state="enabled", source="bundled",
+        manifest={"id": "old-ext"},
+    ))
+    await db_session.commit()
+    await extensions.discover_and_sync(db_session, test_settings)
+    notices = await extensions.load_enabled_from_registry(FastAPI(), db_session, test_settings)
+    channel, ctx, _ = await _extension(
+        db_session, tmp_path, test_settings, {"channels": [{"name": "matrix", "min_severity": "info"}]},
+        {"push-kanal:matrix": "matrixs://syt_test@matrix.example/#warnungen:matrix.example"},
+    )
+    get_extension_runtime().capabilities.provide("ntfy", NotificationChannel, channel)
+    await db_session.commit()
+
+    methods = []
+    timeout = asyncio.timeout
+
+    async def request(method, url, **kwargs):
+        methods.append(method)
+        await asyncio.sleep(0.24)
+        body = {"room_id": "!raum:matrix.example"} if method == "GET" else {"event_id": "$meldung"}
+        return httpx.Response(200, json=body, request=httpx.Request(method, url))
+
+    monkeypatch.setattr(ctx.http, "request", request)
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio, "timeout", lambda seconds: timeout(seconds / 25 if seconds is not None else None))
+        await extensions.dispatch_removal_notices(notices)
+
+    assert methods == ["GET", "PUT"]
+    assert (await db_session.scalars(select(NotificationDelivery.status))).all() == ["sent"]
+
+
+@pytest.mark.asyncio
+async def test_removal_push_waits_when_provider_fails_on_first_start(db_session, tmp_path, test_settings, monkeypatch):
+    from nodvard_deck.ext.runtime import get_extension_runtime
+    from nodvard_deck.models import ExtensionRecord, NotificationDelivery, Setting
+    from nodvard_deck.services import extensions
+    from sqlalchemy import select
+
+    await _extension(
+        db_session, tmp_path, test_settings, {"channels": [{"name": "gotify", "min_severity": "info"}]},
+        {"push-kanal:gotify": "gotifys://gotify.example/test-key"},
+    )
+    ntfy = await db_session.get(ExtensionRecord, "ntfy")
+    ntfy.source = "bundled"
+    previous = ["net.outbound", "secrets.read:ntfy-token", "secrets.read:push-kanal:*"]
+    ntfy.manifest = {**ntfy.manifest, "permissions": previous}
+    ntfy.granted_permissions = previous
+    db_session.add(ExtensionRecord(
+        id="old-ext", version="0.1.0", api_version="0.1", state="enabled", source="bundled",
+        manifest={"id": "old-ext"},
+    ))
+    await db_session.commit()
+    test_settings.extensions_dir = tmp_path / "extensions"
+    for ext_id in ("ntfy", "hello-world"):
+        (test_settings.extensions_dir / ext_id).mkdir(parents=True)
+    manifest = test_settings.extensions_dir / "ntfy" / "extension.toml"
+    manifest.write_text("[", encoding="utf-8")
+    (test_settings.extensions_dir / "hello-world" / "extension.toml").write_bytes(
+        (REPO_EXTENSIONS_DIR / "hello-world" / "extension.toml").read_bytes(),
+    )
+
+    async def start():
+        reset_extension_runtime()
+        await extensions.discover_and_sync(db_session, test_settings)
+        notices = await extensions.load_enabled_from_registry(FastAPI(), db_session, test_settings)
+        await db_session.commit()
+        return notices
+
+    [key] = await start()
+    assert ntfy.last_error
+    await extensions.dispatch_removal_notices([key])
+    assert await db_session.scalar(select(Setting.key).where(Setting.key == key)) == key
+    await db_session.commit()
+
+    manifest.write_bytes((REPO_EXTENSIONS_DIR / "ntfy" / "extension.toml").read_bytes())
+    assert await start() == [key]
+    sent = []
+
+    async def request(method, url, **kwargs):
+        sent.append((method, url))
+        return httpx.Response(200, json={"id": 1})
+
+    channel_ctx = get_extension_runtime().loaded["ntfy"].ctx
+    monkeypatch.setattr(channel_ctx.http, "request", request)
+    await extensions.dispatch_removal_notices([key])
+    assert sent == [("POST", "https://gotify.example/message")]
+    assert (await db_session.scalars(select(NotificationDelivery.status))).all() == ["sent"]
+    assert await db_session.scalar(select(Setting.key).where(Setting.key == key)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other_channel", [False, True])
+async def test_removal_push_waits_when_ntfy_fails_on_first_boot(
+    db_session, tmp_path, test_settings, monkeypatch, other_channel,
+):
+    from nodvard_deck.ext.runtime import get_extension_runtime
+    from nodvard_deck.models import ExtensionRecord, NotificationDelivery
+    from nodvard_deck.services import extensions, settings
+    from sqlalchemy import select
+
+    await _extension(
+        db_session, tmp_path, test_settings, {"channels": [{"name": "gotify", "min_severity": "info"}]},
+        {"push-kanal:gotify": "gotifys://gotify.example/test-key"},
+    )
+    (await db_session.get(ExtensionRecord, "ntfy")).source = "bundled"
+    db_session.add(ExtensionRecord(
+        id="old-ext", version="0.1.0", api_version="0.1", state="enabled", source="bundled",
+        manifest={"id": "old-ext"},
+    ))
+    await db_session.commit()
+    test_settings.extensions_dir = tmp_path / "extensions"
+    manifest = test_settings.extensions_dir / "ntfy" / "extension.toml"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_bytes((REPO_EXTENSIONS_DIR / "ntfy" / "extension.toml").read_bytes())
+    sent = []
+
+    class OtherChannel:
+        channel_id = "other"
+
+        async def send(self, notification):
+            sent.append("other")
+
+    async def start():
+        reset_extension_runtime()
+        if other_channel:
+            get_extension_runtime().capabilities.provide("other", NotificationChannel, OtherChannel())
+        await extensions.discover_and_sync(db_session, test_settings)
+        notices = await extensions.load_enabled_from_registry(FastAPI(), db_session, test_settings)
+        await db_session.commit()
+        return notices
+
+    real_import = extensions.importlib.import_module
+
+    def broken_import(name, *args, **kwargs):
+        if name == "nodvard_deck_ext_ntfy":
+            raise ImportError("Push-Modul nicht ladbar")
+        return real_import(name, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(extensions.importlib, "import_module", broken_import)
+        (key,) = await start()
+    assert "ntfy" not in get_extension_runtime().loaded
+    assert (await db_session.get(ExtensionRecord, "ntfy")).state == "error"
+    await extensions.dispatch_removal_notices([key])
+    assert sent == (["other"] if other_channel else [])
+    assert await settings.get_global(db_session, key) is not None
+    await db_session.commit()
+
+    assert await start() == [key]
+    ctx = get_extension_runtime().loaded["ntfy"].ctx
+    assert (await db_session.get(ExtensionRecord, "ntfy")).state == "enabled"
+
+    async def request(method, url, **kwargs):
+        sent.append((method, url))
+        return httpx.Response(200, json={"id": 1})
+
+    monkeypatch.setattr(ctx.http, "request", request)
+    await extensions.dispatch_removal_notices([key])
+    assert sent == (["other"] if other_channel else []) + [("POST", "https://gotify.example/message")]
+    assert sorted(await db_session.scalars(select(NotificationDelivery.status))) == ["sent"] * (1 + other_channel)
+    assert await settings.get_global(db_session, key) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("providers", [None, {}, {"providers": []}, {"providers": ["hello-world"]}],
+                         ids=["neu", "ohne-liste", "leer", "alter-eintrag"])
+async def test_removal_notice_finishes_despite_a_broken_non_provider(db_session, monkeypatch, providers):
+    from nodvard_deck.core.ws_hub import get_ws_hub
+    from nodvard_deck.models import ExtensionRecord, Setting
+    from nodvard_deck.services import extensions, settings
+    from sqlalchemy import select
+
+    db_session.add(ExtensionRecord(
+        id="hello-world", version="0.1.0", api_version="0.1.0", state="error", last_error="Import fehlgeschlagen",
+    ))
+    await db_session.commit()
+    await extensions._save_removal_notice(db_session, "old-ext", "Altes Modul")
+    key = await db_session.scalar(select(Setting.key).where(
+        Setting.key.startswith(extensions.REMOVAL_DELIVERY_KEY_PREFIX, autoescape=True),
+    ))
+    if providers is None:
+        assert (await settings.get_global(db_session, key))["providers"] == []
+    else:
+        await settings.set_global(db_session, key, {"suppressed": False, **providers})
+    await db_session.commit()
+    published = []
+
+    async def publish(topic, message, **kwargs):
+        published.append((topic, message["id"]))
+
+    monkeypatch.setattr(get_ws_hub(), "publish", publish)
+    await extensions.dispatch_removal_notices([key])
+
+    assert await settings.get_global(db_session, key) is None
+    assert published == [("notifications", key.removeprefix(extensions.REMOVAL_DELIVERY_KEY_PREFIX))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disabled", [False, True])
+async def test_only_enabled_known_notification_providers_delay_removal(
+    db_session, tmp_path, test_settings, monkeypatch, disabled,
+):
+    from nodvard_deck.models import ExtensionRecord
+    from nodvard_deck.services import extensions, settings
+    from nodvard_sdk import ConnectorHealth, NodvardExtension
+
+    test_settings.extensions_dir = tmp_path / "extensions"
+    manifest = test_settings.extensions_dir / "push-example" / "extension.toml"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(
+        '[extension]\nid = "push-example"\nname = "Push-Beispiel"\nversion = "0.1.0"\napi_version = "0.1.0"\n'
+        'entrypoint = "push_example:Extension"\npermissions = ["notify.send"]\n',
+        encoding="utf-8",
+    )
+    sent = []
+
+    class Push(NodvardExtension):
+        channel_id = "push-example"
+        label = "Push-Beispiel"
+
+        async def setup(self, ctx):
+            ctx.capabilities.provide(self)
+
+        async def send(self, notification):
+            sent.append(notification.payload["notification_type"])
+
+        async def test(self):
+            return ConnectorHealth(ok=True)
+
+    real_import = extensions.importlib.import_module
+    broken = False
+
+    def import_module(name, *args, **kwargs):
+        if name != "push_example":
+            return real_import(name, *args, **kwargs)
+        if broken:
+            raise ImportError("Push-Modul nicht ladbar")
+        return SimpleNamespace(Extension=Push)
+
+    monkeypatch.setattr(extensions.importlib, "import_module", import_module)
+    await extensions.discover_and_sync(db_session, test_settings)
+    await extensions.enable_extension(FastAPI(), db_session, test_settings, "push-example")
+    assert (await db_session.get(ExtensionRecord, "push-example")).state == "enabled"
+    db_session.add(ExtensionRecord(
+        id="old-ext", version="0.1.0", api_version="0.1.0", state="enabled", source="bundled",
+    ))
+    await db_session.commit()
+    broken = True
+
+    async def start():
+        reset_extension_runtime()
+        await extensions.discover_and_sync(db_session, test_settings)
+        notices = await extensions.load_enabled_from_registry(FastAPI(), db_session, test_settings)
+        await db_session.commit()
+        return notices
+
+    (key,) = await start()
+    assert (await settings.get_global(db_session, key))["providers"] == ["push-example"]
+    if disabled:
+        await extensions.disable_extension(FastAPI(), db_session, "push-example")
+    await db_session.commit()
+    await extensions.dispatch_removal_notices([key])
+    assert sent == []
+    assert (await settings.get_global(db_session, key) is None) is disabled
+    await db_session.commit()
+
+    broken = False
+    await extensions.dispatch_removal_notices(await start())
+    assert sent == ([] if disabled else ["deck.extension_removed"])
+    assert await settings.get_global(db_session, key) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("job_state", ["existing", "legacy", "new"])
+async def test_removal_push_waits_for_a_broken_provider(db_session, tmp_path, test_settings, monkeypatch, job_state):
+    from nodvard_deck.ext.runtime import get_extension_runtime
+    from nodvard_deck.models import ExtensionRecord, NotificationDelivery, Setting
+    from nodvard_deck.services import extensions, settings
+    from sqlalchemy import select
+
+    channel, ctx, _ = await _extension(
+        db_session, tmp_path, test_settings, {"channels": [{"name": "gotify", "min_severity": "info"}]},
+        {"push-kanal:gotify": "gotifys://gotify.example/test-key"},
+    )
+    get_extension_runtime().capabilities.provide("ntfy", NotificationChannel, channel)
+    record = await db_session.get(ExtensionRecord, "ntfy")
+    record.source = "bundled"
+    if job_state == "new":
+        db_session.add(ExtensionRecord(
+            id="old-ext", version="0.1.0", api_version="0.1.0", state="enabled", source="bundled",
+        ))
+        await db_session.commit()
+    else:
+        await extensions._save_removal_notice(db_session, "old-ext", "Altes Modul")
+        key = await db_session.scalar(select(Setting.key).where(
+            Setting.key.startswith(extensions.REMOVAL_DELIVERY_KEY_PREFIX, autoescape=True),
+        ))
+        if job_state == "legacy":
+            await settings.set_global(db_session, key, {"suppressed": False})
+            await db_session.commit()
+
+        started = asyncio.Event()
+
+        async def interrupted(*args, **kwargs):
+            started.set()
+            await asyncio.Future()
+
+        monkeypatch.setattr(ctx.http, "request", interrupted)
+        task = asyncio.create_task(extensions.dispatch_removal_notices([key]))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    test_settings.extensions_dir = tmp_path / "extensions"
+    manifest = test_settings.extensions_dir / "ntfy" / "extension.toml"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text("[", encoding="utf-8")
+    bundled = test_settings.extensions_dir / "hello-world"
+    bundled.mkdir()
+    (bundled / "extension.toml").write_bytes((REPO_EXTENSIONS_DIR / "hello-world" / "extension.toml").read_bytes())
+
+    async def start():
+        reset_extension_runtime()
+        await extensions.discover_and_sync(db_session, test_settings)
+        notices = await extensions.load_enabled_from_registry(FastAPI(), db_session, test_settings)
+        await db_session.commit()
+        return notices
+
+    pending = await start()
+    if job_state == "new":
+        key, = pending
+    assert pending == [key]
+    assert record.last_error
+    assert not get_extension_runtime().capabilities.query(NotificationChannel)
+    await extensions.dispatch_removal_notices([key])
+    assert await db_session.scalar(select(Setting.key).where(Setting.key == key)) == key
+    await db_session.commit()
+
+    manifest.write_bytes((REPO_EXTENSIONS_DIR / "ntfy" / "extension.toml").read_bytes())
+    assert await start() == [key]
+    ctx = get_extension_runtime().loaded["ntfy"].ctx
+    sent = []
+
+    async def request(method, url, **kwargs):
+        sent.append((method, url))
+        return httpx.Response(200, json={"id": 1})
+
+    monkeypatch.setattr(ctx.http, "request", request)
+    await extensions.dispatch_removal_notices([key])
+    assert sent == [("POST", "https://gotify.example/message")]
+    assert (await db_session.scalars(select(NotificationDelivery.status))).all() == ["sent"]
+    assert await db_session.scalar(select(Setting.key).where(Setting.key == key)) is None
+
+
+@pytest.mark.asyncio
+async def test_checkpointed_push_keeps_healthy_targets_when_a_secret_is_unreadable(
+    db_session, tmp_path, test_settings, monkeypatch,
+):
+    from nodvard_deck.ext.runtime import get_extension_runtime
+    from nodvard_deck.models import NotificationDelivery, Secret, Setting
+    from nodvard_deck.services import extensions
+    from sqlalchemy import select
+
+    channel, ctx, _ = await _extension(db_session, tmp_path, test_settings, {
+        "server_url": "https://ntfy.example", "topic": "test-topic",
+        "channels": [{"name": name, "min_severity": "info"} for name in ("broken", "gotify")],
+    }, {
+        "push-kanal:broken": "gotifys://broken.example/test-key",
+        "push-kanal:gotify": "gotifys://gotify.example/test-key",
+    })
+    damaged = await db_session.scalar(select(Secret).where(Secret.label.endswith("push-kanal:broken")))
+    assert damaged is not None
+    damaged.ciphertext = b"defekt"
+    get_extension_runtime().capabilities.provide("ntfy", NotificationChannel, channel)
+    await extensions._save_removal_notice(db_session, "old-ext", "Altes Modul")
+    key = await db_session.scalar(select(Setting.key).where(
+        Setting.key.startswith(extensions.REMOVAL_DELIVERY_KEY_PREFIX, autoescape=True),
+    ))
+    sent = []
+
+    async def request(method, url, **kwargs):
+        sent.append((method, url))
+        return httpx.Response(200, json={"id": 1})
+
+    monkeypatch.setattr(ctx.http, "request", request)
+    await extensions.dispatch_removal_notices([key])
+    assert {httpx.URL(url).host for _, url in sent} == {"ntfy.example", "gotify.example"}
+    assert sorted(await db_session.scalars(select(NotificationDelivery.status))) == ["failed", "sent", "sent"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_checkpoint", [False, True])
+async def test_removal_push_resumes_only_unconfirmed_matrix_rooms(
+    db_session, tmp_path, test_settings, monkeypatch, legacy_checkpoint,
+):
+    from nodvard_deck.db.session import session_scope
+    from nodvard_deck.ext.runtime import get_extension_runtime
+    from nodvard_deck.models import NotificationDelivery, Setting
+    from nodvard_deck.services import extensions, settings
+    from sqlalchemy import select
+
+    channel, ctx, _ = await _extension(
+        db_session, tmp_path, test_settings, {"channels": [{"name": "matrix", "min_severity": "info"}]},
+        {"push-kanal:matrix": "matrixs://syt_test@matrix.example/!erste:matrix.example/#warnungen"},
+    )
+    get_extension_runtime().capabilities.provide("ntfy", NotificationChannel, channel)
+    await extensions._save_removal_notice(db_session, "old-ext", "Altes Modul")
+    key = await db_session.scalar(select(Setting.key).where(
+        Setting.key.startswith(extensions.REMOVAL_DELIVERY_KEY_PREFIX, autoescape=True),
+    ))
+    blocked = asyncio.Event()
+    accepted = []
+
+    async def request(method, url, **kwargs):
+        if method == "GET":
+            return httpx.Response(200, json={"room_id": "!zweite:matrix.example"})
+        room = httpx.URL(url).path.split("/rooms/")[1].split("/")[0]
+        if not legacy_checkpoint and room == "!zweite:matrix.example" and not blocked.is_set():
+            blocked.set()
+            await asyncio.Future()
+        accepted.append(room)
+        return httpx.Response(200, json={"event_id": "$meldung"})
+
+    monkeypatch.setattr(ctx.http, "request", request)
+    if legacy_checkpoint:
+        await settings.set_global(db_session, key, {
+            "completed": {"ntfy/ntfy/0/extra/matrix": ["ntfy", "sent", None]},
+        })
+        await db_session.commit()
+        await extensions.dispatch_removal_notices([key])
+        assert accepted == []
+        assert (await db_session.scalars(select(NotificationDelivery.status))).all() == ["sent"]
+        return
+
+    task = asyncio.create_task(extensions.dispatch_removal_notices([key]))
+    try:
+        await asyncio.wait_for(blocked.wait(), timeout=2)
+        async with asyncio.timeout(2):
+            while True:
+                async with session_scope() as session:
+                    job = await settings.get_global(session, key, {})
+                if job.get("completed"):
+                    break
+                await asyncio.sleep(0.01)
+        assert accepted == ["!erste:matrix.example"]
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    await extensions.dispatch_removal_notices([key])
+    assert accepted == ["!erste:matrix.example", "!zweite:matrix.example"]
+    assert (await db_session.scalars(select(NotificationDelivery.status))).all() == ["sent", "sent"]
+
+
+@pytest.mark.asyncio
+async def test_pending_alert_resumes_only_unconfirmed_push_targets(db_session, tmp_path, test_settings, monkeypatch):
+    from nodvard_deck.ext.runtime import get_extension_runtime
+    from nodvard_deck.models import Host
+    from nodvard_deck.services import metrics_alerts
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    channel, ctx, _ = await _extension(
+        db_session, tmp_path, test_settings,
+        {"channels": [{"name": "schnell"}, {"name": "langsam"}]},
+        {"push-kanal:schnell": "gotify://first.example/test-key", "push-kanal:langsam": "gotify://second.example/test-key"},
+    )
+    get_extension_runtime().capabilities.provide("ntfy", NotificationChannel, channel)
+    blocked, confirmed = asyncio.Event(), asyncio.Event()
+    accepted = []
+
+    async def request(method, url, **kwargs):
+        destination = httpx.URL(url).host
+        if destination == "second.example" and not blocked.is_set():
+            blocked.set()
+            await asyncio.Future()
+        accepted.append(destination)
+        if destination == "first.example":
+            confirmed.set()
+        return httpx.Response(200, json={"id": 1})
+
+    monkeypatch.setattr(ctx.http, "request", request)
+    row = Host(name="server", address="10.0.0.5")
+    db_session.add(row)
+    await db_session.commit()
+    t0 = 1_760_000_000
+    await metrics_alerts.check(db_session, {row.id}, {}, t0)
+    assert await metrics_alerts.check(db_session, {row.id}, {}, t0 + 301)
+    await db_session.commit()
+
+    factory = async_sessionmaker(db_session.bind, expire_on_commit=False)
+    async with factory() as first:
+        task = asyncio.create_task(metrics_alerts.deliver_next(first, asyncio.Lock()))
+        try:
+            await asyncio.wait_for(blocked.wait(), timeout=2)
+            await asyncio.wait_for(confirmed.wait(), timeout=2)
+            assert accepted == ["first.example"]
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    async with factory() as restarted:
+        assert await metrics_alerts.deliver_next(restarted, asyncio.Lock())
+
+    assert accepted == ["first.example", "second.example"]
+
+
+@pytest.mark.asyncio
+async def test_pending_alert_delivers_primary_when_extra_secret_is_removed(
+    db_session, tmp_path, test_settings, monkeypatch,
+):
+    from nodvard_deck.ext.runtime import get_extension_runtime
+    from nodvard_deck.models import Host, NotificationDelivery
+    from nodvard_deck.services import metrics_alerts
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    channel, ctx, _ = await _extension(
+        db_session, tmp_path, test_settings,
+        {"server_url": "https://ntfy.example", "topic": "meldungen", "channels": [{"name": "extra"}]},
+        {"push-kanal:extra": "gotify://extra.example/test-key"},
+    )
+    get_extension_runtime().capabilities.provide("ntfy", NotificationChannel, channel)
+    get_handle = ctx.secrets.get_handle
+
+    async def remove_before_reading(label):
+        assert await ctx.secrets.delete(label)
+        return await get_handle(label)
+
+    sent = []
+
+    async def request(method, url, **kwargs):
+        sent.append((method, url))
+        return httpx.Response(200, request=httpx.Request(method, url))
+
+    monkeypatch.setattr(ctx.secrets, "get_handle", remove_before_reading)
+    monkeypatch.setattr(ctx.http, "request", request)
+    row = Host(name="server", address="10.0.0.5")
+    db_session.add(row)
+    await db_session.commit()
+    t0 = 1_760_000_000
+    await metrics_alerts.check(db_session, {row.id}, {}, t0)
+    assert await metrics_alerts.check(db_session, {row.id}, {}, t0 + 301)
+    await db_session.commit()
+
+    factory = async_sessionmaker(db_session.bind, expire_on_commit=False)
+    async with factory() as delivery:
+        assert await metrics_alerts.deliver_next(delivery, asyncio.Lock())
+
+    assert sent == [("POST", "https://ntfy.example/")]
+    assert sorted(await db_session.scalars(select(NotificationDelivery.status))) == ["failed", "sent"]
 
 
 @pytest.mark.asyncio

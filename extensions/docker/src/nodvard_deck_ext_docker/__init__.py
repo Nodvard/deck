@@ -42,6 +42,8 @@ from .capabilities import (
     url_overrides,
 )
 from .applier import IMAGE_UPDATE_SPEC, ImageApplier, ImageUpdateExecutor
+from .compose_install import SPEC as COMPOSE_INSTALL_SPEC, ComposeInstallExecutor
+from .compose_install import preflight_failure as compose_preflight_failure
 from .docker_details import parse_images, parse_system_df, summarize_inspect
 from .events import event_routes
 from .image_apply import NotUpdatable
@@ -197,6 +199,8 @@ class Extension(NodvardExtension):
         self._resources = DockerResources(ctx)
         ctx.capabilities.provide(DockerMaintenanceExecutor(ctx, self._locks, self._resources))
         ctx.capabilities.provide(ImageUpdateExecutor(self._applier))
+        self._compose_install = ComposeInstallExecutor(ctx)
+        ctx.capabilities.provide(self._compose_install)
         ctx.capabilities.provide(ContainerShell(ctx))
         ctx.capabilities.provide(DockerResourceExecutor(ctx, self._resources))
         ctx.capabilities.provide(DockerImagePullExecutor(ctx, self._resources))
@@ -205,6 +209,7 @@ class Extension(NodvardExtension):
         # Nicht in `container_action_specs` (die hängen am Docker-Tag): den Befehl baut immer die Extension, die Aktion
         # kommt nur über die Route unten, nie über die Server-Seite.
         ctx.actions.register(IMAGE_UPDATE_SPEC)
+        ctx.actions.register(COMPOSE_INSTALL_SPEC)
         ctx.actions.register(save_action_spec())
         ctx.actions.register(create_action_spec())
         ctx.actions.register(delete_action_spec())
@@ -321,6 +326,23 @@ class Extension(NodvardExtension):
             hosts = [await _full_docker_host(host_id)] if host_id else await self._images.docker_hosts()
             self._images.start(hosts, force=force)
             return self._snapshot()
+
+        @logs_router.post(
+            "/hosts/{host_id}/compose-install", status_code=status.HTTP_202_ACCEPTED,
+            responses={code: {"description": HTTPStatus(code).phrase, "content": {"application/json": {}}}
+                       for code in (404, 409, 502)},
+        )
+        async def compose_install(host_id: str, actor: Actor = Depends(ctx.api.current_actor)) -> dict:
+            host = await _full_docker_host(host_id)
+            try:
+                return await self._compose_install.propose(host, actor)
+            except ValueError as exc:
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+            except Exception as exc:
+                # Zuerst die SSH-Fehler des Kerns: `SshTimeout` ist auch ein `TimeoutError`.
+                if (detail := compose_preflight_failure(exc)) is None:
+                    raise
+                raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=detail) from exc
 
         @logs_router.get(
             "/containers/{host_id}/{container}/image-update/plan",

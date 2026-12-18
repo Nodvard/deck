@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import shutil
 import sys
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -27,7 +28,7 @@ from nodvard_deck.ext.runtime import (
     get_extension_runtime,
     reset_extension_runtime,
 )
-from nodvard_deck.models import ExtensionRecord, Job, Setting
+from nodvard_deck.models import AuditEntry, ExtensionRecord, Job, Notification, Setting, User
 from nodvard_deck.services import extension_setup
 from nodvard_deck.services import extensions as extensions_service
 from nodvard_deck.services import jobs as jobs_service
@@ -323,6 +324,7 @@ async def test_disabling_a_renamed_extension_removes_its_jobs(tmp_path, db_sessi
 async def test_renamed_extension_missing_at_boot_keeps_the_old_row_enabled(tmp_path, db_session, test_settings):
     """Fehlende umbenannte Module behalten die aktivierte alte Zeile ohne Fehler bis zur Rückkehr."""
     ext_dir = _write_ext(tmp_path / "extensions", "renamed-ext", legacy_ids=["old-ext"])
+    _write_ext(tmp_path / "extensions", "healthy-ext")
     settings = _settings(test_settings, tmp_path)
     await _old_installation(db_session)
     app = _app()
@@ -345,7 +347,7 @@ async def test_renamed_extension_missing_at_boot_keeps_the_old_row_enabled(tmp_p
 @pytest.mark.asyncio
 @pytest.mark.parametrize("state", ["enabled", "disabled"])
 async def test_renamed_extension_with_broken_manifest_keeps_its_reason(tmp_path, db_session, test_settings, state):
-    from nodvard_deck.api.v1.extensions import ExtensionOut, _left_over
+    from nodvard_deck.api.v1.extensions import list_extensions
 
     ext_dir = _write_ext(tmp_path / "extensions", "renamed-ext", legacy_ids=["old-ext"])
     settings = _settings(test_settings, tmp_path)
@@ -362,8 +364,9 @@ async def test_renamed_extension_with_broken_manifest_keeps_its_reason(tmp_path,
     record = await db_session.get(ExtensionRecord, "old-ext")
     assert record.state == state
     assert not runtime.loaded
-    assert not _left_over(runtime, record)
-    item = ExtensionOut.from_model(record)
+    items = await list_extensions(db_session, User(is_owner=True), settings)
+    assert [item.id for item in items] == ["old-ext"]
+    item = items[0]
     assert item.unavailable is False
     if state == "enabled":
         assert extensions_service.BROKEN_MANIFEST in record.last_error
@@ -379,7 +382,7 @@ async def test_renamed_extension_with_broken_manifest_keeps_its_reason(tmp_path,
 async def test_first_rename_with_broken_manifest_keeps_its_reason(
     tmp_path, db_session, test_settings, state, folder,
 ):
-    from nodvard_deck.api.v1.extensions import ExtensionOut, _left_over
+    from nodvard_deck.api.v1.extensions import list_extensions
 
     ext_dir = _write_ext(tmp_path / "extensions", "renamed-ext", legacy_ids=["old-ext"])
     if folder != ext_dir.name:
@@ -399,8 +402,9 @@ async def test_first_rename_with_broken_manifest_keeps_its_reason(
 
     runtime = get_extension_runtime()
     record = await db_session.get(ExtensionRecord, "old-ext")
-    item = ExtensionOut.from_model(record)
-    assert not _left_over(runtime, record)
+    items = await list_extensions(db_session, User(is_owner=True), settings)
+    assert [item.id for item in items] == ["old-ext"]
+    item = items[0]
     assert item.unavailable is False
     assert item.state == ("error" if state == "enabled" else "disabled")
     if state == "enabled":
@@ -591,6 +595,232 @@ async def test_several_old_ids_use_the_first_existing_row_in_order(tmp_path, db_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["enabled", "disabled"])
+@pytest.mark.parametrize(
+    "history", ["single", "reordered", "older_registry", "interrupted_scan", "renamed_twice", "changed_twin"],
+)
+async def test_removal_notification_follows_the_last_manifest(
+    tmp_path, db_session, test_settings, capsys, state, history,
+):
+    settings = _settings(test_settings, tmp_path)
+    _write_ext(settings.extensions_dir, "healthy-ext")
+    await _old_installation(db_session)
+    if history == "renamed_twice":
+        ext = _write_ext(settings.extensions_dir, "mid-ext", legacy_ids=["old-ext"])
+        await _boot(_app(), db_session, settings)
+        assert get_extension_runtime().store_ids["mid-ext"] == "old-ext"
+        shutil.rmtree(ext)
+    db_session.add(ExtensionRecord(
+        id="mid-ext", version="0.1.5", api_version="0.1", state=state, source="bundled",
+        manifest={"id": "mid-ext"}, granted_permissions=["schedule.register"],
+    ))
+    if history in ("reordered", "older_registry", "interrupted_scan"):
+        ext = _write_ext(settings.extensions_dir, "renamed-ext", legacy_ids=["old-ext", "mid-ext"])
+        await _boot(_app(), db_session, settings)
+        assert get_extension_runtime().store_ids["renamed-ext"] == "old-ext"
+        shutil.rmtree(ext)
+    ext = _write_ext(settings.extensions_dir, "renamed-ext", legacy_ids=["mid-ext", "old-ext"])
+    await _boot(_app(), db_session, settings)
+    assert get_extension_runtime().store_ids["renamed-ext"] == "mid-ext"
+    if history == "reordered":
+        twin = await db_session.get(ExtensionRecord, "old-ext")
+        twin.settings = {"wert": 3}
+    elif history == "changed_twin":
+        twin = await db_session.get(ExtensionRecord, "old-ext")
+        twin.state = "disabled"
+        twin.updated_at += timedelta(days=1)
+    elif history in ("older_registry", "interrupted_scan"):
+        selection = await db_session.get(
+            Setting, (extensions_service.LAST_STORE_ID_KEY_PREFIX + "renamed-ext", "global", ""),
+        )
+        await db_session.delete(selection)
+    await db_session.commit()
+    capsys.readouterr()
+
+    shutil.move(str(ext), str(tmp_path / "weg"))
+    if history == "interrupted_scan":
+        broken = settings.extensions_dir / "unknown-ext"
+        broken.mkdir()
+        (broken / "extension.toml").write_text("[", encoding="utf-8")
+        await _boot(_app(), db_session, settings)
+        assert not get_extension_runtime().bundled_scan_complete
+        assert (await _stored(db_session, "old-ext"))["last_error"]
+        assert await extensions_service.removal_notified_ids(db_session) == set()
+        shutil.rmtree(broken)
+        capsys.readouterr()
+    await _boot(_app(), db_session, settings)
+    await _boot(_app(), db_session, settings)
+
+    assert get_extension_runtime().missing_bundled_twins == {"old-ext": "mid-ext"}
+    assert (await _stored(db_session, "mid-ext"))["state"] == state
+    assert (await _stored(db_session, "old-ext"))["state"] == ("disabled" if history == "changed_twin" else "enabled")
+    assert await extensions_service.removal_notified_ids(db_session) == ({"mid-ext"} if state == "enabled" else set())
+    notes = (await db_session.execute(select(Notification))).scalars().all()
+    assert [note.title for note in notes] == (
+        ["Erweiterung Test renamed-ext beim Start nicht verfügbar"] if state == "enabled" else []
+    )
+    lines = capsys.readouterr().out.splitlines()
+    expected = "Erweiterungen geladen: (keine)" + (" (entfallen=mid-ext)" if state == "enabled" else "")
+    assert [line for line in lines if line.startswith("Erweiterungen geladen: ")] == [expected, expected]
+
+
+@pytest.mark.asyncio
+async def test_renamed_extension_loads_beside_an_empty_old_folder(tmp_path, db_session, test_settings):
+    settings = _settings(test_settings, tmp_path)
+    _write_ext(settings.extensions_dir, "renamed-ext", legacy_ids=["old-ext"])
+    (settings.extensions_dir / "old-ext").mkdir()
+    await _old_installation(db_session)
+
+    app = _app()
+    await _boot(app, db_session, settings)
+
+    loaded = get_extension_runtime().loaded["renamed-ext"]
+    assert loaded.store_id == "old-ext"
+    assert await loaded.ctx.settings.get() == {"wert": 1}
+    assert (await _stored(db_session, "old-ext"))["last_error"] is None
+    await extensions_service.disable_extension(app, db_session, "renamed-ext")
+
+
+@pytest.mark.asyncio
+async def test_switching_off_a_missing_renamed_extension_uses_its_storage_row(
+    client, tmp_path, db_session, test_settings,
+):
+    test_settings.extensions_dir = tmp_path / "extensions"
+    _write_ext(test_settings.extensions_dir, "healthy-ext")
+    ext = _write_ext(test_settings.extensions_dir, "renamed-ext", legacy_ids=["mid-ext", "old-ext"])
+    db_session.add(ExtensionRecord(
+        id="mid-ext", version="0.1.5", api_version="0.1", state="enabled", source="bundled",
+        manifest={"id": "mid-ext"}, granted_permissions=["schedule.register"],
+    ))
+    await _old_installation(db_session)
+    await _boot(_app(), db_session, test_settings)
+    shutil.move(str(ext), str(tmp_path / "weg"))
+    await _boot(_app(), db_session, test_settings)
+
+    await client.post("/api/v1/auth/bootstrap", json={
+        "username": "owner1", "password": "correct-horse-battery", "setup_code": "TEST-CODE-2345",
+    })
+    login = await client.post("/api/v1/auth/login", json={"username": "owner1", "password": "correct-horse-battery"})
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    listed = await client.get("/api/v1/extensions", headers=headers)
+    assert listed.status_code == 200
+    assert [(row["id"], row["unavailable"]) for row in listed.json()] == [
+        ("healthy-ext", False), ("mid-ext", True),
+    ]
+    assert listed.json()[1]["manifest_id"] == "renamed-ext"
+
+    twin = await client.post("/api/v1/extensions/old-ext/disable", headers=headers)
+    assert twin.status_code == 409 and "mid-ext" in twin.json()["detail"]
+    assert (await _stored(db_session, "old-ext"))["state"] == "enabled"
+    assert (await _stored(db_session, "mid-ext"))["state"] == "enabled"
+
+    stopped = await client.post("/api/v1/extensions/mid-ext/disable", headers=headers)
+    assert stopped.status_code == 200 and stopped.json()["state"] == "disabled"
+    listed = await client.get("/api/v1/extensions", headers=headers)
+    assert [row["id"] for row in listed.json()] == ["healthy-ext"]
+    shutil.move(str(tmp_path / "weg"), str(ext))
+    await _boot(_app(), db_session, test_settings)
+    assert "renamed-ext" not in get_extension_runtime().loaded
+    assert (await _stored(db_session, "mid-ext"))["state"] == "disabled"
+
+    test_settings.extensions_dir = tmp_path / "old-image"
+    _write_ext(test_settings.extensions_dir, "old-ext")
+    await _boot(_app(), db_session, test_settings)
+    assert "old-ext" not in get_extension_runtime().loaded
+    assert (await _stored(db_session, "old-ext"))["state"] == "disabled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_store_history", [True, False])
+async def test_removed_module_uses_last_registry_row_after_rollback(
+    db_session, test_settings, tmp_path, capsys, has_store_history,
+):
+    settings = _settings(test_settings, tmp_path)
+    app = FastAPI()
+    _write_ext(tmp_path / "renamed-image", "renamed-ext", legacy_ids=["old-ext"])
+    _write_ext(tmp_path / "rollback-image", "old-ext")
+    _write_ext(tmp_path / "reduced-image", "other-ext")
+
+    async def scan(image):
+        reset_extension_runtime()
+        settings.extensions_dir = tmp_path / image
+        await extensions_service.discover_and_sync(db_session, settings)
+        await db_session.commit()
+
+    await scan("renamed-image")
+    assert (await db_session.get(ExtensionRecord, "renamed-ext")).state == "disabled"
+    await scan("rollback-image")
+    await extensions_service.enable_extension(app, db_session, settings, "old-ext")
+    assert get_extension_runtime().loaded["old-ext"].store_id == "old-ext"
+    if has_store_history:
+        stale = await db_session.get(ExtensionRecord, "renamed-ext")
+        stale.updated_at += timedelta(days=1)
+    else:
+        for ext_id in ("old-ext", "renamed-ext"):
+            key = extensions_service.LAST_STORE_ID_KEY_PREFIX + ext_id
+            row = await db_session.get(Setting, (key, "global", ""))
+            if row is not None:
+                await db_session.delete(row)
+    await db_session.commit()
+
+    await scan("reduced-image")
+    await extensions_service.load_enabled_from_registry(app, db_session, settings)
+
+    assert get_extension_runtime().missing_bundled_twins == {"renamed-ext": "old-ext"}
+    assert get_extension_runtime().gone_bundled_ids == ["old-ext"]
+    assert capsys.readouterr().out.splitlines()[-1] == "Erweiterungen geladen: (keine) (entfallen=old-ext)"
+
+
+@pytest.mark.asyncio
+async def test_removed_module_follows_a_rollback_without_a_selection_marker(
+    client, db_session, test_settings, tmp_path, monkeypatch,
+):
+    test_settings.extensions_dir = tmp_path / "renamed-image"
+    _write_ext(test_settings.extensions_dir, "renamed-ext", legacy_ids=["mid-ext", "old-ext"])
+    await _old_installation(db_session, state="disabled")
+    db_session.add(ExtensionRecord(
+        id="mid-ext", version="0.1.5", api_version="0.1", state="disabled", source="bundled",
+        manifest={"id": "mid-ext"},
+    ))
+    await _boot(_app(), db_session, test_settings)
+    key = extensions_service.LAST_STORE_ID_KEY_PREFIX + "renamed-ext"
+    selection = await db_session.get(Setting, (key, "global", ""))
+    assert selection.value["value"] == "mid-ext"
+    selected_at = selection.updated_at
+
+    test_settings.extensions_dir = tmp_path / "older-image"
+    _write_ext(test_settings.extensions_dir, "old-ext")
+    set_global = settings_service.set_global
+
+    async def set_without_selection(session, key, value, **kwargs):
+        if not key.startswith(extensions_service.LAST_STORE_ID_KEY_PREFIX):
+            await set_global(session, key, value, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(settings_service, "set_global", set_without_selection)
+        await _boot(_app(), db_session, test_settings)
+    await client.post("/api/v1/auth/bootstrap", json={
+        "username": "owner1", "password": "correct-horse-battery", "setup_code": "TEST-CODE-2345",
+    })
+    login = await client.post("/api/v1/auth/login", json={"username": "owner1", "password": "correct-horse-battery"})
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    enabled = await client.post("/api/v1/extensions/old-ext/enable", headers=headers)
+    assert enabled.status_code == 200 and enabled.json()["state"] == "enabled"
+    await db_session.refresh(selection)
+    assert selection.updated_at == selected_at
+
+    test_settings.extensions_dir = tmp_path / "reduced-image"
+    _write_ext(test_settings.extensions_dir, "healthy-ext")
+    await _boot(_app(), db_session, test_settings)
+    listed = await client.get("/api/v1/extensions", headers=headers)
+    assert [(row["id"], row["unavailable"]) for row in listed.json()] == [
+        ("healthy-ext", False), ("old-ext", True),
+    ]
+    disabled = await client.post("/api/v1/extensions/old-ext/disable", headers=headers)
+    assert disabled.status_code == 200 and disabled.json()["state"] == "disabled"
+
+
+@pytest.mark.asyncio
 async def test_auto_enable_skips_a_stale_twin(tmp_path, db_session, test_settings):
     """Der Zwilling traegt noch den Merker "unberuehrt" (das alte Image hat ihn angelegt): ein neuer
     SSH-Zugang darf darueber nicht die bewusst ausgeschaltete Erweiterung einschalten."""
@@ -625,6 +855,7 @@ async def test_auto_enable_of_a_renamed_extension_uses_the_old_row(tmp_path, db_
     settings = _settings(test_settings, tmp_path)
     db_session.add(ExtensionRecord(
         id="old-ext", version="0.1.0", api_version="0.1", state="disabled", source="bundled", manifest={},
+        granted_permissions=["schedule.register"],
     ))
     await settings_service.set_global(db_session, extensions_service.UNTOUCHED_KEY_PREFIX + "old-ext", True)
     await db_session.commit()
@@ -852,22 +1083,34 @@ async def test_hosts_write_alone_is_still_fine(tmp_path, db_session, test_settin
 
 
 @pytest.mark.asyncio
-async def test_renamed_extension_with_other_permissions_loads(tmp_path, db_session, test_settings):
-    """Gegenprobe zur Ablehnung: dieselbe Umbenennung mit Berechtigungen, die nichts unter der Kennung
-    speichern (Lesen, Meldungen, Protokoll, Geheimnisse), laeuft wie bisher."""
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_renamed_extension_requires_confirmed_permissions(tmp_path, db_session, test_settings, confirmed):
+    permissions = ["schedule.register", "hosts.read", "hosts.execute", "notify.send", "audit.write", "secrets.read:x-*"]
     _write_ext(
         tmp_path / "extensions", "renamed-ext", legacy_ids=["old-ext"],
-        permissions=["schedule.register", "hosts.read", "hosts.execute", "notify.send", "audit.write", "secrets.read:x-*"],
+        permissions=permissions,
     )
     settings = _settings(test_settings, tmp_path)
     await _old_installation(db_session)
+    if confirmed:
+        record = await db_session.get(ExtensionRecord, "old-ext")
+        record.granted_permissions = permissions
+        await db_session.commit()
 
     app = _app()
     await _boot(app, db_session, settings)
 
     runtime = get_extension_runtime()
-    assert list(runtime.loaded) == ["renamed-ext"] and runtime.refused == {}
+    assert runtime.refused == {}
+    # Ein umbenanntes mitgeliefertes Modul bleibt Deck-eigen: Neue Rechte gelten mit dem Update als bestätigt.
+    assert list(runtime.loaded) == ["renamed-ext"]
     assert runtime.loaded["renamed-ext"].store_id == "old-ext"
+    record = await extensions_service.get_record(db_session, "renamed-ext")
+    assert record.id == "old-ext" and record.granted_permissions == permissions
+    entries = (await db_session.execute(
+        select(AuditEntry).where(AuditEntry.action == "extension.permissions_updated"),
+    )).scalars().all()
+    assert [entry.detail["permissions"] for entry in entries] == ([] if confirmed else [permissions[1:]])
     await extensions_service.disable_extension(app, db_session, "renamed-ext")
 
 

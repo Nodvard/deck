@@ -6,6 +6,7 @@ Ein Manifest, das nicht parst, darf die anderen Extensions nicht aufhalten: Fehl
 from __future__ import annotations
 
 import importlib.metadata
+import logging
 import re
 import tomllib
 from collections.abc import Collection, Iterable
@@ -18,6 +19,7 @@ from nodvard_sdk.manifest import ID_RE
 from .old_names import OLD_ENTRY_POINT_GROUP, OLD_GROUP_ERROR
 
 DEFAULT_ENTRY_POINT_GROUPS = ("nodvard_deck.extensions",)
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -34,6 +36,8 @@ class DiscoveredExtension:
     """Gefunden, aber nie geladen; `error` ist der Grund für die Zeile der Erweiterung."""
     error_ids: tuple[str, ...] = ()
     """Lesbare Kennungen eines ungültigen Manifests, nur zur Fehlerzuordnung."""
+    missing_manifest: bool = False
+    """Ein bekannter Modulordner oder Quellcode ohne Manifest."""
 
     @property
     def ok(self) -> bool:
@@ -55,20 +59,35 @@ def _manifest_error_ids(path: Path) -> tuple[str, ...]:
     ))
 
 
-def scan_directory(extensions_dir: Path) -> list[DiscoveredExtension]:
+def scan_directory(
+    extensions_dir: Path, *, known_bundled_ids: Collection[str] = (),
+) -> list[DiscoveredExtension]:
     """Ein Unterverzeichnis pro Extension, `extension.toml` direkt darin."""
-    if not extensions_dir.is_dir():
+    try:
+        children = sorted(extensions_dir.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError:
+        log.warning("Erweiterungsverzeichnis '%s' konnte nicht gelesen werden.", extensions_dir)
         return []
 
     found: list[DiscoveredExtension] = []
-    for child in sorted(extensions_dir.iterdir()):
-        if not child.is_dir():
-            continue
+    for child in children:
         manifest_path = child / "extension.toml"
-        if not manifest_path.exists():
-            continue
-
         try:
+            if not child.is_dir():
+                continue
+            if not manifest_path.exists():
+                # Bei bekannten Modulordnern und Ordnern mit Quellcode ist das Manifest Pflicht.
+                if child.name not in known_bundled_ids and not (
+                    ID_RE.fullmatch(child.name) and (child / "src").is_dir()
+                ):
+                    continue
+                found.append(DiscoveredExtension(
+                    id=child.name, source="bundled", source_path=child, manifest=None,
+                    error="extension.toml fehlt.", missing_manifest=True,
+                ))
+                continue
             manifest = load_manifest(manifest_path)
         except Exception as exc:  # noqa: BLE001 - ein kaputtes Manifest darf die anderen nicht stoppen
             found.append(
@@ -82,7 +101,8 @@ def scan_directory(extensions_dir: Path) -> list[DiscoveredExtension]:
         found.append(
             DiscoveredExtension(id=manifest.id, source="bundled", source_path=child, manifest=manifest)
         )
-    return found
+    valid_ids = {d.id for d in found if d.ok}
+    return [d for d in found if not d.missing_manifest or d.id not in valid_ids]
 
 
 def _normalize_dist_name(name: str) -> str:
@@ -159,10 +179,15 @@ def scan_old_entry_points(skip: Collection[str] = ()) -> list[DiscoveredExtensio
 
 
 def discover_all(
-    extensions_dir: Path, *, entry_point_group: str | Iterable[str] = DEFAULT_ENTRY_POINT_GROUPS
+    extensions_dir: Path, *, entry_point_group: str | Iterable[str] = DEFAULT_ENTRY_POINT_GROUPS,
+    known_bundled_ids: Collection[str] = (),
 ) -> list[DiscoveredExtension]:
     pip = scan_entry_points(entry_point_group)
-    return [*scan_directory(extensions_dir), *pip, *scan_old_entry_points({d.id for d in pip})]
+    return [
+        *scan_directory(extensions_dir, known_bundled_ids=known_bundled_ids),
+        *pip,
+        *scan_old_entry_points({d.id for d in pip}),
+    ]
 
 
 # Berechtigungen, die Daten unter der Kennung speichern und sie darüber wiederfinden (`hosts.write`:
@@ -199,11 +224,11 @@ def resolve_legacy(
     # Wartet ein Fund auf die Daten unter seiner eigenen Kennung, zählt er nicht als da: Ein Paket mit der früheren
     # Kennung eines mitgelieferten Moduls verdrängt dieses sonst.
     same = {ext_id for ext_id, old in awaiting_consent if ext_id == old}
-    # Als "da" zählt ein Ordner mit dem Namen (auch mit kaputtem Manifest) oder ein Paket mit lesbarem Manifest;
-    # ein Paket mit kaputtem Manifest trägt den Distributionsnamen und blockiert nichts.
+    # Ein vorhandenes, auch ungültiges Manifest blockiert die Nachfolge; ein Ordner ohne Manifest zählt nur als Ladefehler.
+    # Ein Paket mit kaputtem Manifest trägt den Distributionsnamen und blockiert nichts.
     present: dict[str, DiscoveredExtension] = {}
     for d in found:
-        if not (d.ok and d.id in same):
+        if not d.missing_manifest and not (d.ok and d.id in same):
             present.setdefault(d.id, d)
     # Ist die alte noch installiert, gilt der Grund dafür; die Erlaubnis änderte daran nichts. Bei derselben Kennung
     # ist der Fund dort höchstens ein kaputtes Paket gleichen Namens, und das ersetzt keine Erlaubnis.

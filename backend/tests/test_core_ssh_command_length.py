@@ -8,6 +8,7 @@ import ast
 import re
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from exec_gate_helpers import execute_approved
@@ -54,9 +55,11 @@ class _Conn:
         self.runs: list[tuple[str, dict]] = []
         self.processes: list[tuple[tuple, dict]] = []
 
-    async def run(self, command, **kwargs):
+    async def create_session(self, _factory, command, **kwargs):
         self.runs.append((command, kwargs))
-        return SimpleNamespace(exit_status=0, stdout=b"", stderr=b"")
+        channel = SimpleNamespace(write=lambda data: kwargs.update(input=data), write_eof=lambda: None)
+        result = SimpleNamespace(exit_status=0, stdout=b"", stderr=b"")
+        return channel, SimpleNamespace(wait=AsyncMock(return_value=result))
 
     async def create_process(self, *args, **kwargs):
         self.processes.append((args, kwargs))

@@ -47,14 +47,14 @@ Diese Checkliste dient als Arbeitsblatt für den Test des Moduls Vaultwarden an 
 ### 7. Dienst nicht erreichbar und HTTP-Weiterleitungen
 * **Schritt:** Stoppe Vaultwarden (oder trage einen geschlossenen Port ein) und teste außerdem eine Adresse, die per HTTP-Weiterleitung (3xx, etwa von `http://` auf `https://`) umleitet.
 * **Erwartetes Verhalten:**
-  1. Dienst nicht erreichbar: Seite und Kachel zeigen das rote Abzeichen `nicht erreichbar`, den Knopf `Erneut versuchen` sowie die feste Meldung `ist nicht erreichbar. Prüfe die Adresse in den Einstellungen (http:// oder https://, Port).`
+  1. Bei einem nicht erreichbaren Dienst zeigen Seite und Kachel das rote Abzeichen `nicht erreichbar` sowie die Meldung `ist nicht erreichbar. Prüfe die Adresse in den Einstellungen (http:// oder https://, Port).` Auf der Modulseite erscheint zusätzlich der Knopf `Erneut versuchen`. Die Kachel aktualisiert sich automatisch.
   2. HTTP-Weiterleitungen: Statuscodes 3xx werden aus Sicherheitsgründen nicht befolgt; die Oberfläche meldet `leitet auf eine andere Adresse um` mit dem Hinweis, die endgültige Adresse direkt einzutragen.
 * **Fehlerfall:** Weiterleitungen werden still verfolgt, oder bei gestopptem Dienst erscheinen unverständliche rohe Ausnahme-Texte statt des deutschen Hinweises.
 
 ### 8. Zeitüberschreitung
-* **Schritt:** Blockiere oder verzögere den Netzwerkweg zur eingetragenen Vaultwarden-Adresse so, dass innerhalb von 10 Sekunden keine Antwort eintrifft, und lade die Seite neu.
-* **Erwartetes Verhalten:** Das feste Zeitlimit von 10 Sekunden je Anfrage greift zuverlässig. Die Oberfläche wechselt in den Zustand `unreachable` mit dem roten Abzeichen `nicht erreichbar` und zeigt die Meldung `antwortet nicht (Zeitüberschreitung).` Nach Behebung der Störung lädt ein Klick auf `Erneut versuchen` oder `Aktualisieren` wieder den normalen Zustand.
-* **Fehlerfall:** Die Abfrage blockiert über Minuten ohne `Zeitüberschreitung`, oder die Seite erholt sich nach der Störung nicht durch `Erneut versuchen`.
+* **Schritt:** Verzögere die Antwort auf `/alive` oder `/api/config` über das Zeitlimit von 10 Sekunden je Anfrage. Verzögere in einem zweiten Durchlauf nur `/api/version`.
+* **Erwartetes Verhalten:** Bei einer Zeitüberschreitung von `/alive` oder `/api/config` meldet die Oberfläche `unreachable` mit dem roten Abzeichen `nicht erreichbar` und dem Hinweis `antwortet nicht (Zeitüberschreitung).` Nach Behebung der Störung stellt `Erneut versuchen` auf der Modulseite den normalen Zustand wieder her. Überschreitet nur `/api/version` das Zeitlimit, bleibt der Zustand `ok` mit dem Abzeichen `läuft`. Auf der Modulseite steht die Version auf `unbekannt`, auf der Kachel entfällt die Versionsangabe.
+* **Fehlerfall:** Die Seite meldet eine fehlgeschlagene Erreichbarkeitsprüfung nicht, lässt keinen erneuten Versuch zu oder zeigt Vaultwarden allein wegen einer fehlenden Version als nicht erreichbar an.
 
 ### 9. Selbstsigniertes Zertifikat
 * **Schritt:** Teste eine Vaultwarden-Instanz über `https://` mit selbstsigniertem Zertifikat zunächst ohne aktivierte TLS-Ausnahme und aktiviere danach in den Einstellungen den Schalter `Selbstsigniertes Zertifikat erlauben`.

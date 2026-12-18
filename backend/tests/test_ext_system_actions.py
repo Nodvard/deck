@@ -24,10 +24,10 @@ from nodvard_sdk import ActionRequest, Actor, GateDecision, GateOutcome, Host, R
 from nodvard_sdk.actions import ActionStatus
 from sqlalchemy import select
 
-REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
-sys.path.insert(0, str(REPO_EXTENSIONS_DIR / "system" / "src"))
+from extension_test_support import enable_module, extension_path
 
-from nodvard_deck_ext_system import actions as sa  # noqa: E402
+REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
+_extension_path = extension_path("system")
 
 RESTART_OK = "@@rc=0\nactive\n"
 
@@ -40,23 +40,21 @@ def _state(active: str = "active", sub: str = "running", result: str = "success"
 
 
 STATE_RUNNING = _state()
+LOG_HINT = "Das Protokoll des Dienstes zeigt den Grund."
+
+
+@pytest.fixture
+def sa(_extension_path):
+    from nodvard_deck_ext_system import actions
+
+    return actions
 
 
 @pytest.fixture(autouse=True)
-def _quick_check(monkeypatch):
+def _quick_check(monkeypatch, sa):
     """Die Pruefung nach dem Neustart wartet sonst 10 s auf die zweite ruhige Lesung."""
     monkeypatch.setattr(sa, "CHECK_STABLE_S", 0)
     monkeypatch.setattr(sa, "CHECK_INTERVAL_S", 0)
-
-
-@pytest.fixture(autouse=True)
-def _cleanup_sys_path():
-    before = list(sys.path)
-    yield
-    sys.path[:] = before
-    for name in list(sys.modules):
-        if name.startswith(("nodvard_deck_ext_", "lattice_ext_")):
-            del sys.modules[name]
 
 
 # ---------------------------------------------------------------------------
@@ -65,7 +63,7 @@ def _cleanup_sys_path():
 
 
 @pytest.mark.parametrize("unit", ["nginx.service", "docker.socket", "apt-daily.timer", "getty@tty1.service", "user@1000.service", "a_b.c:d-e.service", "X" * 128 + ".service"])
-def test_normal_unit_names_are_accepted(unit):
+def test_normal_unit_names_are_accepted(unit, sa):
     assert sa.validate_unit(unit) == unit
 
 
@@ -98,7 +96,7 @@ def test_normal_unit_names_are_accepted(unit):
         ["nginx.service"],
     ],
 )
-def test_injection_and_odd_names_are_rejected(unit):
+def test_injection_and_odd_names_are_rejected(unit, sa):
     with pytest.raises(sa.PayloadError):
         sa.validate_unit(unit)
     with pytest.raises(sa.PayloadError):
@@ -113,42 +111,42 @@ def test_injection_and_odd_names_are_rejected(unit):
         {"host_id": "h1", "unit": "nginx.service", "command": "reboot"},
     ],
 )
-def test_payload_needs_exactly_host_and_unit(payload):
+def test_payload_needs_exactly_host_and_unit(payload, sa):
     with pytest.raises(sa.PayloadError):
         sa.validate_payload(payload)
 
 
-def test_valid_payload():
+def test_valid_payload(sa):
     assert sa.validate_payload({"host_id": "h1", "unit": "nginx.service"}) == ("h1", "nginx.service")
 
 
 @pytest.mark.parametrize(
     ("unit", "expected"),
     [
-        ("sshd.service", sa.REFUSAL_SSH), ("ssh.service", sa.REFUSAL_SSH), ("ssh.socket", sa.REFUSAL_SSH), ("sshd@1.service", sa.REFUSAL_SSH),
-        ("SSHD.service", sa.REFUSAL_SSH), ("sshd-keygen.service", sa.REFUSAL_SSH),
-        ("systemd-journald.service", sa.REFUSAL_SYSTEM), ("systemd-logind.service", sa.REFUSAL_SYSTEM), ("systemd-resolved.socket", sa.REFUSAL_SYSTEM),
-        ("dbus.service", sa.REFUSAL_SYSTEM), ("dbus.socket", sa.REFUSAL_SYSTEM), ("dbus-broker.service", sa.REFUSAL_SYSTEM),
-        ("networking.service", sa.REFUSAL_NETWORK), ("NetworkManager.service", sa.REFUSAL_NETWORK), ("dhcpcd.service", sa.REFUSAL_NETWORK),
-        ("lattice.service", sa.REFUSAL_DASHBOARD), ("lattice-backend.service", sa.REFUSAL_DASHBOARD),
-        ("nodvard-deck.service", sa.REFUSAL_DASHBOARD), ("nodvard-deck-backend.service", sa.REFUSAL_DASHBOARD),
-        ("Nodvard-Deck.service", sa.REFUSAL_DASHBOARD), ("nodvard.service", sa.REFUSAL_DASHBOARD),
+        ("sshd.service", "REFUSAL_SSH"), ("ssh.service", "REFUSAL_SSH"), ("ssh.socket", "REFUSAL_SSH"), ("sshd@1.service", "REFUSAL_SSH"),
+        ("SSHD.service", "REFUSAL_SSH"), ("sshd-keygen.service", "REFUSAL_SSH"),
+        ("systemd-journald.service", "REFUSAL_SYSTEM"), ("systemd-logind.service", "REFUSAL_SYSTEM"), ("systemd-resolved.socket", "REFUSAL_SYSTEM"),
+        ("dbus.service", "REFUSAL_SYSTEM"), ("dbus.socket", "REFUSAL_SYSTEM"), ("dbus-broker.service", "REFUSAL_SYSTEM"),
+        ("networking.service", "REFUSAL_NETWORK"), ("NetworkManager.service", "REFUSAL_NETWORK"), ("dhcpcd.service", "REFUSAL_NETWORK"),
+        ("lattice.service", "REFUSAL_DASHBOARD"), ("lattice-backend.service", "REFUSAL_DASHBOARD"),
+        ("nodvard-deck.service", "REFUSAL_DASHBOARD"), ("nodvard-deck-backend.service", "REFUSAL_DASHBOARD"),
+        ("Nodvard-Deck.service", "REFUSAL_DASHBOARD"), ("nodvard.service", "REFUSAL_DASHBOARD"),
     ],
 )
-def test_deny_list_holds_on_every_host(unit, expected):
+def test_deny_list_holds_on_every_host(unit, expected, sa):
     for dashboard in (True, False, None):
-        assert sa.deny_reason(unit, dashboard_host=dashboard) == expected
+        assert sa.deny_reason(unit, dashboard_host=dashboard) == getattr(sa, expected)
 
 
 @pytest.mark.parametrize("unit", ["docker.service", "docker.socket", "containerd.service", "docker-cleanup.timer"])
-def test_docker_is_only_blocked_on_the_dashboard_host(unit):
+def test_docker_is_only_blocked_on_the_dashboard_host(unit, sa):
     assert sa.deny_reason(unit, dashboard_host=True) == sa.REFUSAL_DASHBOARD_HOST
     assert sa.deny_reason(unit, dashboard_host=None) == sa.REFUSAL_UNKNOWN_HOST
     assert sa.deny_reason(unit, dashboard_host=False) is None
 
 
 @pytest.mark.parametrize("unit", ["nginx.service", "cron.service", "pihole-FTL.service", "sshguard.service", "systemdfoo.service", "cloud-init.service", "getty@tty1.service"])
-def test_normal_services_are_not_blocked(unit):
+def test_normal_services_are_not_blocked(unit, sa):
     assert sa.deny_reason(unit, dashboard_host=False) is None
     assert sa.needs_dashboard_check(unit) is False
 
@@ -162,7 +160,7 @@ def test_normal_services_are_not_blocked(unit):
         ("mnt-daten.mount", False), ("user.slice", False), ("session-1.scope", False), ("-x.service", False), ("", False),
     ],
 )
-def test_is_restartable_is_a_static_check_by_name(unit, expected):
+def test_is_restartable_is_a_static_check_by_name(unit, expected, sa):
     assert sa.is_restartable(unit) is expected
 
 
@@ -171,14 +169,14 @@ def test_is_restartable_is_a_static_check_by_name(unit, expected):
 # ---------------------------------------------------------------------------
 
 
-def test_restart_command_is_exact():
+def test_restart_command_is_exact(sa):
     assert sa.restart_command("nginx.service") == 'systemctl restart -- nginx.service; echo "@@rc=$?"; systemctl is-active -- nginx.service'
     # Ein Name mit Sonderzeichen, die systemd erlaubt (@ : .), braucht keine Anfuehrungszeichen;
     # shlex.quote schuetzt trotzdem, falls die Regel je erweitert wird.
     assert shlex.quote("getty@tty1.service") == "getty@tty1.service"
 
 
-def test_as_root_wraps_with_sudo_fallback():
+def test_as_root_wraps_with_sudo_fallback(sa):
     inner = sa.restart_command("nginx.service")
     wrapped = sa.as_root(inner)
     assert wrapped == (
@@ -211,14 +209,14 @@ def _run_in_fake_shell(tmp_path: Path, command: str, *, uid: str, sudo: bool, re
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="braucht eine echte POSIX-Shell (sh, ausführbare Fake-Programme)")
-def test_command_runs_in_a_real_shell_as_root(tmp_path):
+def test_command_runs_in_a_real_shell_as_root(tmp_path, sa):
     res = _run_in_fake_shell(tmp_path, sa.as_root(sa.restart_command("nginx.service")), uid="0", sudo=False)
     assert sa.parse_restart_output(res.stdout) == (0, "active")
     assert (tmp_path / "calls.log").read_text().splitlines() == ["systemctl restart -- nginx.service", "systemctl is-active -- nginx.service"]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="braucht eine echte POSIX-Shell (sh, ausführbare Fake-Programme)")
-def test_command_uses_sudo_when_not_root(tmp_path):
+def test_command_uses_sudo_when_not_root(tmp_path, sa):
     res = _run_in_fake_shell(tmp_path, sa.as_root(sa.restart_command("nginx.service")), uid="1000", sudo=True)
     assert sa.parse_restart_output(res.stdout) == (0, "active")
     calls = (tmp_path / "calls.log").read_text().splitlines()
@@ -226,7 +224,7 @@ def test_command_uses_sudo_when_not_root(tmp_path):
     assert "systemctl restart -- nginx.service" in calls
 
 
-def test_command_reports_missing_rights_without_running_systemctl(tmp_path):
+def test_command_reports_missing_rights_without_running_systemctl(tmp_path, sa):
     res = _run_in_fake_shell(tmp_path, sa.as_root(sa.restart_command("nginx.service")), uid="1000", sudo=False)
     assert res.stdout.strip() == "@@noroot" and res.returncode == 126
     assert not (tmp_path / "calls.log").exists()
@@ -239,7 +237,7 @@ def test_command_reports_missing_rights_without_running_systemctl(tmp_path):
         ("", (None, "")), ("active\n@@rc=0\ninactive\n", (0, "inactive")),
     ],
 )
-def test_parse_restart_output(stdout, expected):
+def test_parse_restart_output(stdout, expected, sa):
     assert sa.parse_restart_output(stdout) == expected
 
 
@@ -291,6 +289,8 @@ class _Ctx:
 
 
 def _req(unit="nginx.service", host_id="h1", host_ref="h1", **extra) -> ActionRequest:
+    from nodvard_deck_ext_system import actions as sa
+
     return ActionRequest(
         action_type=sa.SERVICE_RESTART, payload={"host_id": host_id, "unit": unit, **extra}, host_ref=host_ref,
         risk=Risk.MEDIUM, proposed_by=Actor.user("u1", "nico"), reason="Test",
@@ -298,7 +298,7 @@ def _req(unit="nginx.service", host_id="h1", host_ref="h1", **extra) -> ActionRe
 
 
 @pytest.mark.asyncio
-async def test_executor_builds_the_exact_command_and_reports_the_state():
+async def test_executor_builds_the_exact_command_and_reports_the_state(sa):
     ctx = _Ctx()
     result = await sa.SystemActionExecutor(ctx).execute(_req())
     assert ctx.commands[0] == sa.restart_as_root("nginx.service")
@@ -310,7 +310,7 @@ async def test_executor_builds_the_exact_command_and_reports_the_state():
 
 
 @pytest.mark.asyncio
-async def test_executor_ignores_a_command_smuggled_into_the_payload():
+async def test_executor_ignores_a_command_smuggled_into_the_payload(sa):
     ctx = _Ctx()
     result = await sa.SystemActionExecutor(ctx).execute(_req(command="rm -rf /"))
     assert result.success is False and "unerwartete Angaben (command)" in result.error
@@ -319,7 +319,7 @@ async def test_executor_ignores_a_command_smuggled_into_the_payload():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("unit", ["nginx.service; reboot", "$(reboot).service", "-x.service", "nginx.service\n"])
-async def test_executor_revalidates_the_unit(unit):
+async def test_executor_revalidates_the_unit(unit, sa):
     ctx = _Ctx()
     result = await sa.SystemActionExecutor(ctx).execute(_req(unit=unit))
     assert result.success is False and "Ungültiger Dienstname" in result.error
@@ -328,7 +328,7 @@ async def test_executor_revalidates_the_unit(unit):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("unit", ["sshd.service", "ssh.socket", "systemd-logind.service", "dbus.service", "lattice.service", "nodvard-deck.service"])
-async def test_executor_refuses_the_deny_list(unit):
+async def test_executor_refuses_the_deny_list(unit, sa):
     ctx = _Ctx()
     result = await sa.SystemActionExecutor(ctx).execute(_req(unit=unit))
     assert result.success is False
@@ -337,7 +337,7 @@ async def test_executor_refuses_the_deny_list(unit):
 
 
 @pytest.mark.asyncio
-async def test_executor_refuses_docker_on_the_dashboard_host_only():
+async def test_executor_refuses_docker_on_the_dashboard_host_only(sa):
     on_dashboard = _Ctx()
     on_dashboard.probe_reply = SimpleNamespace(exit_code=0, stdout="@@own\n", stderr="", duration_ms=1)
     refused = await sa.SystemActionExecutor(on_dashboard).execute(_req(unit="docker.service"))
@@ -364,7 +364,7 @@ async def test_executor_refuses_docker_on_the_dashboard_host_only():
     assert not any("systemctl restart" in c for c in unknown.commands)
 
 
-def test_container_probe_quotes_the_id():
+def test_container_probe_quotes_the_id(sa):
     probe = sa.own_container_probe("ab12cd34ef56")
     assert "docker inspect --format '{{.Id}}' ab12cd34ef56" in probe
     assert "sudo" not in probe  # kein Rueckweg ueber sudo: die Abfrage laeuft nur mit den Rechten des Dashboard-Kontos
@@ -375,6 +375,8 @@ def _run_probe(tmp_path: Path, *, docker: str) -> tuple[str, bool]:
     """Die Probe in einer echten Shell mit gefaelschtem `docker` und einem `sudo`, das jeden Aufruf festhaelt.
 
     Rueckgabe: die Ausgabe der Probe und ob `sudo` aufgerufen wurde."""
+    from nodvard_deck_ext_system import actions as sa
+
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     sudo_called = tmp_path / "sudo-called"
@@ -415,7 +417,7 @@ def test_container_probe_without_docker_rights_says_unknown_and_never_tries_sudo
 
 
 @pytest.mark.asyncio
-async def test_executor_needs_a_linux_host_that_exists_and_matches():
+async def test_executor_needs_a_linux_host_that_exists_and_matches(sa):
     ex = sa.SystemActionExecutor(_Ctx(os_family="windows"))
     assert "nur auf Linux-Servern" in (await ex.execute(_req())).error
     ex = sa.SystemActionExecutor(_Ctx())
@@ -425,7 +427,7 @@ async def test_executor_needs_a_linux_host_that_exists_and_matches():
 
 
 @pytest.mark.asyncio
-async def test_executor_reports_failures_honestly():
+async def test_executor_reports_failures_honestly(sa):
     ctx = _Ctx()
     ctx.replies = [SimpleNamespace(exit_code=126, stdout="@@noroot\n", stderr="", duration_ms=1)]
     assert (await sa.SystemActionExecutor(ctx).execute(_req())).error == sa.NO_ROOT_MESSAGE
@@ -466,7 +468,7 @@ async def test_executor_reports_failures_honestly():
 
 
 @pytest.mark.asyncio
-async def test_dry_run_only_describes():
+async def test_dry_run_only_describes(sa):
     ctx = _Ctx()
     ex = sa.SystemActionExecutor(ctx)
     report = await ex.dry_run(_req())
@@ -477,7 +479,7 @@ async def test_dry_run_only_describes():
 
 
 @pytest.fixture
-async def route():
+async def route(sa):
     ctx = _Ctx()
     app = FastAPI()
     app.include_router(sa.build_action_router(ctx))
@@ -501,7 +503,7 @@ async def test_route_proposes_with_medium_risk_and_never_executes(route):
 
 
 @pytest.mark.asyncio
-async def test_route_rejects_bad_requests_before_proposing(route):
+async def test_route_rejects_bad_requests_before_proposing(route, sa):
     post = route.client.post
     assert (await post("/hosts/weg/services/restart", json={"unit": "nginx.service"})).status_code == 404
     assert (await post("/hosts/h1/services/restart", json={"unit": "nginx.service; reboot"})).status_code == 422
@@ -521,7 +523,7 @@ async def test_route_rejects_bad_requests_before_proposing(route):
 
 
 @pytest.mark.asyncio
-async def test_route_refuses_windows_hosts():
+async def test_route_refuses_windows_hosts(sa):
     ctx = _Ctx(os_family="windows")
     app = FastAPI()
     app.include_router(sa.build_action_router(ctx))
@@ -530,7 +532,7 @@ async def test_route_refuses_windows_hosts():
     assert res.status_code == 400 and ctx.proposals == []
 
 
-def test_action_spec_is_medium_and_not_offered_on_the_host_page():
+def test_action_spec_is_medium_and_not_offered_on_the_host_page(sa):
     [spec] = sa.ACTION_SPECS
     assert (spec.action_type, spec.default_risk, spec.host_bound, spec.permissions) == ("system.service_restart", Risk.MEDIUM, False, ["hosts.execute"])
 
@@ -561,7 +563,7 @@ async def _enable(client, db_session, test_settings, monkeypatch) -> tuple[dict,
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     headers = await _login(client)
-    enabled = await client.post("/api/v1/extensions/system/enable", headers=headers)
+    enabled = await enable_module(client, "/api/v1/extensions/system/enable", headers=headers)
     assert enabled.status_code == 200, enabled.text
     host = (await client.post("/api/v1/hosts", json={"name": "pi", "address": "10.0.0.5"}, headers=headers)).json()
     await _give_access(client, headers, host["id"])
@@ -585,7 +587,7 @@ async def _enable(client, db_session, test_settings, monkeypatch) -> tuple[dict,
 
 
 @pytest.mark.asyncio
-async def test_restart_goes_through_the_gate_and_reaches_the_server(client, db_session, test_settings, monkeypatch):
+async def test_restart_goes_through_the_gate_and_reaches_the_server(client, db_session, test_settings, monkeypatch, sa):
     headers, host, commands = await _enable(client, db_session, test_settings, monkeypatch)
     url = f"/api/v1/ext/system/hosts/{host['id']}/services/restart"
 
@@ -741,29 +743,29 @@ async def test_forged_payloads_fail_in_the_executor(client, db_session, test_set
     (_state(), False, (True, "läuft stabil.")),
     (_state(sub="exited"), False, (True, "hat seine Aufgabe erledigt (aktiv, ohne laufenden Prozess).")),
     (_state("failed", "failed", "exit-code", status=1), False,
-     (False, f"ist aber gleich wieder ausgefallen (Zustand: failed, Exit-Code 1). {sa.LOG_HINT}")),
+     (False, f"ist aber gleich wieder ausgefallen (Zustand: failed, Exit-Code 1). {LOG_HINT}")),
     (_state("failed", "failed", "signal", status=11), False,
-     (False, f"ist aber gleich wieder ausgefallen (Zustand: failed, Signal 11). {sa.LOG_HINT}")),
+     (False, f"ist aber gleich wieder ausgefallen (Zustand: failed, Signal 11). {LOG_HINT}")),
     (_state("failed", "failed", "oom-kill", status=9), False,
-     (False, f"ist aber gleich wieder ausgefallen (Zustand: failed, Speicher voll, vom System beendet). {sa.LOG_HINT}")),
+     (False, f"ist aber gleich wieder ausgefallen (Zustand: failed, Speicher voll, vom System beendet). {LOG_HINT}")),
     (_state("activating", "auto-restart", "exit-code", restarts=2), False, None),
-    (_state("activating", "auto-restart", "exit-code", restarts=2), True, (False, sa.CRASH_LOOP_TEXT)),
-    (_state("inactive", "dead", "exit-code"), False, (False, f"ist aber nicht mehr aktiv (Ergebnis: exit-code). {sa.LOG_HINT}")),
+    (_state("activating", "auto-restart", "exit-code", restarts=2), True, (False, f"startet aber immer wieder neu (stürzt ab, systemd startet ihn erneut). {LOG_HINT}")),
+    (_state("inactive", "dead", "exit-code"), False, (False, f"ist aber nicht mehr aktiv (Ergebnis: exit-code). {LOG_HINT}")),
     (_state("inactive", "dead"), False,
      (True, "hat sich gleich wieder ohne Fehler beendet. Soll er dauerhaft laufen, zeigt das Protokoll den Grund.")),
     (_state("deactivating", "stop-sigterm"), False, None),
-    (_state("deactivating", "stop-sigterm"), True, (False, f"fährt aber gerade herunter (Zustand: deactivating). {sa.LOG_HINT}")),
+    (_state("deactivating", "stop-sigterm"), True, (False, f"fährt aber gerade herunter (Zustand: deactivating). {LOG_HINT}")),
     (_state("active", "listening", restarts=None, pid=0), False, (True, "läuft stabil.")),
     (_state("active", "waiting", restarts=None, pid=0), False, (True, "läuft stabil.")),
     (_state("activating", "start"), False, None),
     (_state("activating", "start"), True, (True, "startet noch (Zustand: activating) – bitte später nachsehen.")),
 ])
-def test_judge_state(state, final, expected):
+def test_judge_state(state, final, expected, sa):
     st = sa.parse_state(state)
     assert st is not None and sa.judge_state(st, final) == expected
 
 
-def test_parse_state_and_command():
+def test_parse_state_and_command(sa):
     assert sa.parse_state("") is None and sa.parse_state("Fehler\n") is None
     st = sa.parse_state("ActiveState=active\nSubState=running\nNRestarts=\nMainPID=0\n")
     assert st == sa.UnitState("active", "running", "", None, 0, None)
@@ -775,7 +777,7 @@ def test_parse_state_and_command():
 
 
 @pytest.mark.asyncio
-async def test_a_service_that_crashes_right_after_the_restart_fails_the_action():
+async def test_a_service_that_crashes_right_after_the_restart_fails_the_action(sa):
     ctx = _Ctx()
     ctx.states = [_state(), _state("failed", "failed", "exit-code", status=203)]
     result = await sa.SystemActionExecutor(ctx).execute(_req())
@@ -788,7 +790,7 @@ async def test_a_service_that_crashes_right_after_the_restart_fails_the_action()
 
 
 @pytest.mark.asyncio
-async def test_one_automatic_restart_is_tolerated_two_are_a_loop():
+async def test_one_automatic_restart_is_tolerated_two_are_a_loop(sa):
     ctx = _Ctx()
     ctx.states = [_state(restarts=0), _state("activating", "auto-restart", "exit-code", restarts=1, pid=0),
                   _state(restarts=1, pid=4343)]
@@ -802,7 +804,7 @@ async def test_one_automatic_restart_is_tolerated_two_are_a_loop():
 
 
 @pytest.mark.asyncio
-async def test_a_new_main_process_alone_is_no_crash_when_systemd_counts_restarts():
+async def test_a_new_main_process_alone_is_no_crash_when_systemd_counts_restarts(sa):
     """Ein Reload mit neuem Hauptprozess (nginx-Binary-Upgrade, haproxy) ist kein Absturz, solange NRestarts gleich bleibt."""
     ctx = _Ctx()
     ctx.states = [_state(pid=100), _state(pid=200), _state(pid=300)]
@@ -811,7 +813,7 @@ async def test_a_new_main_process_alone_is_no_crash_when_systemd_counts_restarts
 
 
 @pytest.mark.asyncio
-async def test_without_nrestarts_the_main_process_counts():
+async def test_without_nrestarts_the_main_process_counts(sa):
     ctx = _Ctx()
     ctx.states = [_state(restarts=None, pid=100), _state(restarts=None, pid=200), _state(restarts=None, pid=300)]
     result = await sa.SystemActionExecutor(ctx).execute(_req())
@@ -819,7 +821,7 @@ async def test_without_nrestarts_the_main_process_counts():
 
 
 @pytest.mark.asyncio
-async def test_sockets_and_timers_without_a_main_process_are_fine():
+async def test_sockets_and_timers_without_a_main_process_are_fine(sa):
     for sub in ("listening", "waiting"):
         ctx = _Ctx()
         ctx.states = [_state("active", sub, restarts=None, pid=0)]
@@ -828,7 +830,7 @@ async def test_sockets_and_timers_without_a_main_process_are_fine():
 
 
 @pytest.mark.asyncio
-async def test_a_flicker_restarts_the_quiet_observation():
+async def test_a_flicker_restarts_the_quiet_observation(sa):
     ctx = _Ctx()
     ctx.states = [_state(), _state("activating", "start"), _state(), _state()]
     result = await sa.SystemActionExecutor(ctx).execute(_req())
@@ -837,7 +839,7 @@ async def test_a_flicker_restarts_the_quiet_observation():
 
 
 @pytest.mark.asyncio
-async def test_without_an_answer_the_restart_still_counts_but_says_so(monkeypatch):
+async def test_without_an_answer_the_restart_still_counts_but_says_so(monkeypatch, sa):
     monkeypatch.setattr(sa, "CHECK_TIMEOUT_S", 0.05)
     ctx = _Ctx()
     ctx.states = [OSError("weg")]
@@ -848,7 +850,7 @@ async def test_without_an_answer_the_restart_still_counts_but_says_so(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_the_check_only_reads_and_runs_without_root():
+async def test_the_check_only_reads_and_runs_without_root(sa):
     ctx = _Ctx()
     await sa.SystemActionExecutor(ctx).execute(_req())
     checks = [c for c in ctx.commands if c.startswith("systemctl show")]

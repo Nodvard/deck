@@ -157,9 +157,6 @@ async def test_a_disabled_extension_is_not_listed(tmp_path, db_session, test_set
 
 @pytest.mark.asyncio
 async def test_an_extension_that_is_enabled_but_gone_is_not_listed(tmp_path, db_session, test_settings, capsys):
-    # Genau der Fall, den die Auslieferung abfangen soll: Die Zeile steht auf "eingeschaltet", der Dienst
-    # findet die Erweiterung aber nicht (Ordner umbenannt, Paket fehlt). Nichts meldet einen Fehler, nur die
-    # Zeile zeigt, dass sie nicht laeuft.
     ext_dir = _write_ext(tmp_path / "extensions", "gone-ext")
     _write_ext(tmp_path / "extensions", "stays-ext")
     app, settings = await _first_boot_then_enable(tmp_path, db_session, test_settings, "gone-ext", "stays-ext")
@@ -170,7 +167,7 @@ async def test_an_extension_that_is_enabled_but_gone_is_not_listed(tmp_path, db_
     shutil.rmtree(ext_dir)
     await _boot(app, db_session, settings)
 
-    assert _loaded_lines(capsys) == ["Erweiterungen geladen: stays-ext"]
+    assert _loaded_lines(capsys) == ["Erweiterungen geladen: stays-ext (entfallen=gone-ext)"]
     record = await db_session.get(ExtensionRecord, "gone-ext")
     assert record.state == "enabled", "die Entscheidung 'eingeschaltet' bleibt, nur geladen ist sie nicht"
 
@@ -301,6 +298,9 @@ async def test_switching_on_by_itself_writes_the_new_list(tmp_path, db_session, 
     app = _app()
     await _boot(app, db_session, settings)
     assert _loaded_lines(capsys) == ["Erweiterungen geladen: (keine)"]
+    record = await extensions_service.get_record(db_session, "auto-ext")
+    record.granted_permissions = ["schedule.register"]
+    await db_session.commit()
 
     enabled = await extensions_service.auto_enable_for(app, db_session, settings, "host_credential")
     await db_session.commit()

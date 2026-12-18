@@ -46,6 +46,12 @@ Alias-Tests (gemeint sind Adressen mit `/` davor). Gespeicherte Namen (Speicher-
 bleiben ohne Positivliste erlaubt.
 Nicht geprüft wird dasselbe wie bei Regel 3.
 
+**Regel 5 (Container-Benutzer, hart):** Im Image heißt der Benutzer `nodvard-deck` (UID 1000). `lattice` gibt es dort nur
+noch als zweiten Namen für dieselbe Nummer, angelegt in `deploy/Dockerfile` mit `--non-unique`. Kein Code verwendet den
+alten Namen als Benutzer (`lattice:lattice`, `exec -u lattice`, `run --user lattice`, `id -u lattice`,
+`getpwnam("lattice")`, `chown lattice`, `USER lattice`, `user: lattice`), und in `deploy/Dockerfile` legt keine andere
+Zeile einen Benutzer oder eine Gruppe `lattice` an.
+
 Der Wächter läuft als pytest-Test (`backend/tests/test_legacy_names.py`), also mit `pytest backend/tests` und in der CI.
 """
 
@@ -120,6 +126,20 @@ MODULE_TEXT_RE = re.compile(
 )
 OLD_CLASS_RE = re.compile(r"\bLattice(?:Extension|Error)\b")
 
+# --------------------------------------------------------------------------- Regel 5 (Container-Benutzer)
+
+CONTAINER_USER_RE = re.compile(
+    r"\blattice:lattice\b"
+    r"|\b(?:exec|run)\b.*\s(?:-u|--user)[= ]lattice\b"  # docker oder compose; `runuser -u lattice` gilt Zugängen auf Servern
+    r"|\bid\s+-[a-zA-Z]+\s+lattice\b"
+    r"|\bgetpwnam\(\s*[rf]?[\"']lattice[\"']"
+    r"|\bchown\s+(?:-\w+\s+)*lattice\b"
+    r"|^\s*USER\s+lattice\b"
+    r"|\buser:\s*[\"']?lattice\b"
+)
+CONTAINER_ALIAS_FILE = "deploy/Dockerfile"
+CONTAINER_ADD_RE = re.compile(r"\b(?:user|group)add\b.*\blattice\b")
+
 # --------------------------------------------------------------------------- Regel 2 (Positivliste)
 
 TOKEN_RE = re.compile(r"lattice|LATTICE")
@@ -176,8 +196,8 @@ KEPT_NAMES: tuple[Kept, ...] = (
        "Test: Windows liest Umgebungsvariablen ohne Gross-/Kleinschreibung (`lattice_env` wird wie `LATTICE_ENV` erkannt).",
        paths=r"^backend/tests/"),
     # --- Namen auf anderen Rechnern und im Container ----------------------------------------------------------------
-    _k("Container-Benutzer und alter Schluesselkommentar und Proxmox-Namen", r"lattice:lattice\b|lattice@|!lattice\b|lattice-\{",
-       "Der Linux-Benutzer `lattice` (UID 1000) im Container bleibt. Auf den verwalteten Servern heissen aeltere Zugaenge weiter "
+    _k("Alter Schluesselkommentar und Proxmox-Namen", r"lattice@|!lattice\b|lattice-\{",
+       "Auf den verwalteten Servern heissen aeltere Zugaenge weiter "
        "`lattice`, und aeltere Schluessel tragen dort den Kommentar `lattice@<Name>`: neue Schluessel bekommen `nodvard@<Name>`, "
        "der Einrichtungsbefehl erkennt alte Eintraege aber an Art und Schluesseltext, nicht am Kommentar (die Tests pruefen "
        "genau das mit `lattice@...`). Dazu das Proxmox-Token `...!lattice` und der Proxmox-Snapshot `lattice-<Zeitstempel>`: "
@@ -208,7 +228,8 @@ KEPT_NAMES: tuple[Kept, ...] = (
        "unter dem alten und dem neuen Namen und bekommt dafuer Beispielwerte in den Tests.",
        paths=r"^extensions/docker/|test_ext_docker"),
     _k("Einzelnes Wort als Wert", r"(?<![\w.])lattice(?![\w@:-]|\.\w|/\w)",
-       "Das einzelne Wort `lattice` als Wert: Linux-/SSH-Benutzer, Host-Markierung (Tag), alter Image-Name, Beispielname in "
+       "Das einzelne Wort `lattice` als Wert: SSH-Benutzer auf verwalteten Servern, zweiter Name des Container-Benutzers "
+       "(nur in `deploy/Dockerfile`, Regel 5), Host-Markierung (Tag), alter Image-Name, Beispielname in "
        "Tests, API-Wert `source: \"lattice\"` (dokumentierter Altwert, bleibt) und Suchwort. Imports faengt Regel 1 vorher ab."),
 )
 
@@ -295,6 +316,11 @@ KEPT_SHIELD: tuple[Kept, ...] = (
         [*_f("extensions/shield/src/nodvard_deck_ext_shield/ids.py", "frontend/src/lib/actionNames.test.ts",
             "frontend/src/routes/ActionsPage.test.tsx"),
          _SHIELD_OWN_TESTS, LEGACY_TEST_WHERE]),
+    _ks("Shield: gespeicherte Neustartaktionen",
+        r"""(?<=["'])nexus_soc\.(?:reboot|guest_rollback)(?=["'])""",
+        "Die Neustarterkennung gleicht geplante Neustarts mit den gespeicherten Aktionsarten ab. "
+        "Der Test verwendet dieselben Kennungen wie die Datenbank.",
+        _f("backend/src/nodvard_deck/services/reboots.py", "backend/tests/test_reboots.py")),
     _ks("Shield: alte Audit-Namen",
         r"nexus_soc\.(?:incident(?:_status)?|proposal_rejected|\$\{\w+\}|<Vorgang>|\*)",
         "Aeltere Eintraege im Protokoll (`audit_log`) heissen `nexus_soc.incident`, `nexus_soc.incident_status` und "
@@ -330,7 +356,8 @@ KEPT_SHIELD: tuple[Kept, ...] = (
         "Die Alembic-Revisionen der Erweiterung behalten Dateinamen und `branch_labels=(\"nexus-soc\",)`: ausgelieferte Revisionen aendern sich "
         "nie, und ein zweites Label wuerde alle Label-Mengen des Vertrags aendern. Die Tests nennen Label und den alten Ordner "
         "(`VERSCHOBEN`), um das festzuhalten.",
-        [*_f("backend/tests/contract/test_alembic_revisions.py", "backend/tests/test_migrate.py")]),
+        [*_f("backend/tests/contract/test_alembic_revisions.py", "backend/tests/test_migrate.py",
+             "backend/tests/test_ext_shield_update_action_migration.py")]),
     _ks("Shield: Manifest",
         r"legacy_ids\s*=\s*\[\"nexus-soc\"\]",
         "Das Manifest nennt die alte Kennung als `legacy_ids`: Darueber findet der Kern die Registry-Zeile einer bestehenden "
@@ -439,6 +466,11 @@ def check_text(rel: str, text: str) -> list[Finding]:
             continue
         if MODULE_TEXT_RE.search(line):
             findings.append(Finding(rel, lineno, "modul", line))
+            continue
+        if CONTAINER_USER_RE.search(line) or (
+            rel == CONTAINER_ALIAS_FILE and CONTAINER_ADD_RE.search(line) and "--non-unique" not in line
+        ):
+            findings.append(Finding(rel, lineno, "benutzer", line))
             continue
         if TOKEN_RE.search(mask_kept(line, rel)):
             findings.append(Finding(rel, lineno, "name", line))

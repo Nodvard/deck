@@ -9,6 +9,7 @@ import shlex
 import sys
 import time
 import types
+from base64 import b64encode
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -404,8 +405,9 @@ async def test_npm_address_check_delegates_to_real_docker_catalog(docker_api, fa
     client = SimpleNamespace(
         base_url=f"http://{docker_api.host.address}:81",
         proxy_hosts=AsyncMock(return_value=[
-            {"id": 1, "forward_host": docker_api.host.address, "forward_port": 8080, "enabled": True},
+            {"id": 1, "forward_host": docker_api.host.name, "forward_port": 8080, "enabled": True},
             {"id": 2, "forward_host": "idle", "forward_port": 80, "enabled": True},
+            {"id": 3, "forward_host": "127.0.0.1", "forward_port": 8080, "enabled": True},
         ]),
     )
     monkeypatch.setattr(NpmService, "npm_client", AsyncMock(return_value=client))
@@ -421,6 +423,8 @@ async def test_npm_address_check_delegates_to_real_docker_catalog(docker_api, fa
     checks = {row["proxy_id"]: row for row in body["checks"]}
     assert (checks[1]["status"], checks[1]["container"], checks[1]["can_start"]) == ("running", "web", False)
     assert (checks[2]["status"], checks[2]["container"], checks[2]["can_start"]) == ("stopped", "idle", True)
+    # Ohne bestätigtes Host-Netz ist die Loopback-Adresse des Testservers kein eindeutiges Proxy-Ziel.
+    assert (checks[3]["status"], checks[3]["container"], checks[3]["can_start"]) == ("unknown", None, False)
     assert checks[1]["docker_host_id"] == checks[2]["docker_host_id"] == docker_api.host.id
     assert fake_docker["calls"]
     ctx = runtime.loaded["docker"].ctx
@@ -722,7 +726,8 @@ async def test_shield_scan_routes_require_execute_for_raw_output(shield_api, fak
 async def test_watch_templates_accepts_authorized_manager(shield_api, fake_probe, db_session):
     from nodvard_deck_ext_shield.watch_templates import detect_command
 
-    fake_probe[detect_command()] = (0, "@@nextcloud\n/srv/cloud\n@@end\n", "")
+    data = b64encode(b"@@nextcloud\n/srv/cloud\n@@end\n").decode("ascii")
+    fake_probe[detect_command()] = (0, f"\n@@templates={data}\n", "")
     headers = await _login(shield_api.client, db_session, "template-manager", permissions=("soc.manage",))
     response = await shield_api.client.get("/api/v1/ext/shield/defender/watch-templates", headers=headers)
     assert response.status_code == 200, response.text

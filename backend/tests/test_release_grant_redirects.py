@@ -16,6 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 TOKEN_URL = "https://ghcr.io/token?scope=repository%3Anodvard%2Fdeck%3Apull&service=ghcr.io"
 MANIFEST_URL = "https://ghcr.io/v2/nodvard/deck/manifests/0.12.0"
 MANIFEST = b'{"schemaVersion":2}'
+RELEASE_URL = "https://github.com/nodvard/deck/releases/download/v0.15.2/freigabe-pelican.json"
 
 
 @pytest.fixture
@@ -74,3 +75,19 @@ def test_registry_redirects_are_rejected_before_a_second_request(tool, monkeypat
         tool.registry_digest("0.12.0")
     expected = [TOKEN_URL] if endpoint == TOKEN_URL else [TOKEN_URL, MANIFEST_URL]
     assert [url for url, _ in asked] == expected
+
+
+def test_public_asset_follows_github_storage_redirect_without_credentials(tool, monkeypatch):
+    location = "https://release-assets.githubusercontent.com/download"
+    asked = _registry(monkeypatch, tool, endpoint=RELEASE_URL, location=location)
+    assert tool._release_asset("0.15.2", tool.PELICAN_GRANT_NAME) == MANIFEST
+    assert [url for url, _ in asked] == [RELEASE_URL, location]
+    assert all("Authorization" not in headers for _, headers in asked)
+
+
+@pytest.mark.parametrize("location", ["https://example.org/download", "http://github.com/download"])
+def test_public_asset_rejects_untrusted_redirects(tool, monkeypatch, location):
+    asked = _registry(monkeypatch, tool, endpoint=RELEASE_URL, location=location)
+    with pytest.raises(tool.GrantError, match="unbekannte Adresse"):
+        tool._release_asset("0.15.2", tool.PELICAN_GRANT_NAME)
+    assert [url for url, _ in asked] == [RELEASE_URL]

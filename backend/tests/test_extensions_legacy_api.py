@@ -23,6 +23,8 @@ from nodvard_deck.models import Action, AuditEntry, ExtensionRecord, Secret, Set
 from nodvard_deck.services import extensions as extensions_service
 from sqlalchemy import select
 
+from extension_test_support import enable_module
+
 BUNDLE = "export const kennung = 'renamed-ext';\n"
 
 
@@ -136,7 +138,7 @@ def _write_ext(root: Path, ext_id: str, *, legacy_ids: list[str] | None = None, 
 def _row(ext_id: str, *, state: str, settings: dict, name: str | None = None) -> ExtensionRecord:
     return ExtensionRecord(
         id=ext_id, version="0.1.0", api_version="0.1", state=state, source="bundled", settings=settings,
-        manifest={"id": ext_id, "name": name or f"Erweiterung {ext_id}"}, granted_permissions=[],
+        manifest={"id": ext_id, "name": name or f"Erweiterung {ext_id}"}, granted_permissions=["api.public"],
     )
 
 
@@ -233,7 +235,7 @@ async def test_old_route_address_answers_like_the_new_one_and_is_deprecated(clie
     assert not [p for p in paths if p.startswith(("/api/v1/ext/old-ext", "/api/v1/ext/renamed-ext"))]
 
     # Wieder einschalten ueber die alte Kennung: Routen unter beiden Kennungen, Protokoll mit der heutigen.
-    r = await client.post("/api/v1/extensions/old-ext/enable", headers=headers)
+    r = await enable_module(client, "/api/v1/extensions/old-ext/enable", headers=headers)
     assert r.status_code == 200, r.text
     assert r.json()["id"] == "renamed-ext" and r.json()["state"] == "enabled"
     assert (await client.get("/api/v1/ext/old-ext/x", headers=headers)).status_code == 200
@@ -253,7 +255,7 @@ async def test_current_id_comes_first_for_url_building_and_in_the_schema(client,
     _write_ext(test_settings.extensions_dir, "renamed-ext", legacy_ids=["mid-ext", "old-ext"])
     await _boot(db_session, test_settings)
     headers = {"Authorization": f"Bearer {await _owner_token(client)}"}
-    assert (await client.post("/api/v1/extensions/renamed-ext/enable", headers=headers)).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/renamed-ext/enable", headers=headers)).status_code == 200
 
     assert app.url_path_for("x") == "/api/v1/ext/renamed-ext/x"
     assert app.url_path_for("ping") == "/api/v1/ext/renamed-ext/hook/ping"
@@ -337,7 +339,7 @@ async def test_old_address_works_on_a_new_installation(client, db_session, test_
     headers = {"Authorization": f"Bearer {await _owner_token(client)}"}
     assert await _row_ids(db_session) == ["renamed-ext"]
 
-    r = await client.post("/api/v1/extensions/old-ext/enable", headers=headers)
+    r = await enable_module(client, "/api/v1/extensions/old-ext/enable", headers=headers)
     assert r.status_code == 200, r.text
     assert (r.json()["id"], r.json()["state"]) == ("renamed-ext", "enabled")
     r = await client.put("/api/v1/extensions/old-ext/settings", headers=headers, json={"values": {"ziel": "pve1"}})
@@ -440,14 +442,14 @@ async def test_stale_twin_is_not_listed_and_its_address_changes_nothing(client, 
     listed = (await client.get("/api/v1/extensions", headers=headers)).json()
     assert [(e["id"], e["state"]) for e in listed] == [("renamed-ext", "disabled")]
 
-    r = await client.post("/api/v1/extensions/old-ext/enable", headers=headers)
+    r = await enable_module(client, "/api/v1/extensions/old-ext/enable", headers=headers)
     assert r.status_code == 409, r.text
     assert "renamed-ext" in r.json()["detail"]
     assert runtime.loaded == {}
     assert (await _stored(db_session, "renamed-ext"))["state"] == "disabled"
     assert await _stored(db_session, "old-ext") == twin
 
-    assert (await client.post("/api/v1/extensions/renamed-ext/enable", headers=headers)).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/renamed-ext/enable", headers=headers)).status_code == 200
     assert "renamed-ext" in runtime.loaded
     real = await _stored(db_session, "renamed-ext")
 
@@ -623,7 +625,7 @@ async def test_extension_without_legacy_ids_keeps_its_addresses_and_answers(clie
     headers = {"Authorization": f"Bearer {await _owner_token(client)}"}
     before = set(_openapi_paths())
 
-    r = await client.post("/api/v1/extensions/plain-ext/enable", headers=headers)
+    r = await enable_module(client, "/api/v1/extensions/plain-ext/enable", headers=headers)
     assert r.status_code == 200, r.text
     assert (r.json()["id"], r.json()["legacy_ids"]) == ("plain-ext", [])
     runtime = get_extension_runtime()

@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from nodvard_sdk import Actor
 from nodvard_sdk.errors import NodvardError
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -267,11 +268,13 @@ def protected_changes(old: BackupConfig, payload: dict[str, Any], settings: Sett
     return reasons
 
 
-async def set_key(session: AsyncSession, password: str, *, user_id: str) -> crypto.DerivedKey:
+def validate_key_password(password: str) -> None:
     if len(password) < crypto.MIN_PASSWORD_LENGTH:
         raise ValueError(f"Das Sicherungspasswort braucht mindestens {crypto.MIN_PASSWORD_LENGTH} Zeichen.")
+
+
+async def set_key(session: AsyncSession, key: crypto.DerivedKey, *, user_id: str) -> None:
     old = await load_key(session)
-    key = await asyncio.to_thread(crypto.derive_key, password)
     await settings_service.set_global(
         session, SETTING_KEY,
         {"recipient": key.recipient, "key_id": key.key_id, "kdf": key.kdf.to_dict(), "created_at": utcnow().isoformat()},
@@ -282,7 +285,6 @@ async def set_key(session: AsyncSession, password: str, *, user_id: str) -> cryp
         target_type="setting", target_id=SETTING_KEY,
         detail={"key_id": key.key_id, "previous_key_id": old["key_id"] if old else None},
     )
-    return key
 
 
 def database_file(settings: Settings) -> Path:
@@ -547,7 +549,7 @@ async def sync_job() -> None:
     await get_scheduler_service().schedule(job, _job_handler)
 
 
-async def start_manual_run(*, user_id: str) -> None:
+async def start_manual_run(*, actor: Actor) -> None:
     """Startet "Jetzt sichern": sperrt sofort (409, wenn schon eine läuft) und läuft als Job im Hintergrund
     (Status im Job-Protokoll, Ergebnis unter `last_run`)."""
     from ..core.scheduler import get_scheduler_service
@@ -565,7 +567,9 @@ async def start_manual_run(*, user_id: str) -> None:
 
     async def _go() -> None:
         try:
-            await get_scheduler_service().trigger_now(job, _job_handler, params={"lock_token": token, "user_id": user_id})
+            await get_scheduler_service().trigger_now(
+                job, _job_handler, actor=actor, params={"lock_token": token, "user_id": actor.id},
+            )
         finally:
             _release(token)  # falls der Lauf vor dem Handler scheiterte; sonst ohne Wirkung
 

@@ -23,12 +23,12 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from nodvard_sdk.actions import ActionRequest, ActionResult, ActionSpec, DryRunReport
 from nodvard_sdk.types import Actor, Risk
 from nodvard_sdk.errors import error_message
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .applier import RISK_ORDER
 from .commands import CONTAINER_NAME_RE, IMAGE_ID_RE, VOLUME_NAME_RE
 from .editor import StackEditor
-from .image_apply import PROJECT_RE, SERVICE_RE, is_data_store
+from .image_apply import PROJECT_RE, SERVICE_RE, is_data_store, normalize_image
 from .image_updates import ImageUpdateService, _write_atomic, is_valid_ref
 from .stack_actions import (
     DockerStackExecutor,
@@ -55,9 +55,10 @@ from .stack_backup import (
     cmd_stop_archive,
     cmd_stop_services,
     contents,
+    contents_size_problem,
     restore_hint,
 )
-from .stacks import DockerStacks, Stack, StackProblem, no_such_file
+from .stacks import MAX_SERVICES, DockerStacks, Stack, StackProblem, check_service_count, no_such_file
 
 log = logging.getLogger(__name__)
 
@@ -70,7 +71,6 @@ BACKUP_UNTIL_S = 2700
 UP_TIMEOUT_S = 900
 READ_TIMEOUT_S = 60
 CLEANUP_TIMEOUT_S = 20 * 60
-MAX_SERVICES = 40
 IMAGES_FORMAT = (
     '{"name":{{json .Name}},"image_id":{{json .Image}},"ref":{{json .Config.Image}},"running":{{json .State.Running}},'
     '"service":{{json (index .Config.Labels "com.docker.compose.service")}},"mounts":{{json .Mounts}}}'
@@ -115,7 +115,8 @@ def rollback_ref(project: str, service: str, tag: str = "previous") -> str:
 
 
 def _services(services: list[str]) -> list[str]:
-    if not services or len(services) > MAX_SERVICES or not all(SERVICE_RE.match(s) for s in services):
+    check_service_count(services)
+    if not services or not all(SERVICE_RE.match(s) for s in services):
         raise ValueError(f"Ungültige Dienste: {services!r}")
     return services
 
@@ -212,8 +213,9 @@ def parse_container_images(text: str) -> dict[str, Running]:
 
 def with_sharers(images: dict[str, str], services: list[str]) -> list[str]:
     """Die Dienste samt allen, die denselben Image-Namen nutzen: Ein Update verschiebt den Namen für alle zugleich."""
-    refs = {images[s] for s in services if s in images}
-    return list(services) + sorted(other for other, ref in images.items() if ref in refs and other not in services)
+    chosen = set(services)
+    refs = {normalize_image(images[s]) for s in chosen if s in images}
+    return list(services) + sorted(other for other, ref in images.items() if other not in chosen and normalize_image(ref) in refs)
 
 
 @dataclass(frozen=True)
@@ -354,7 +356,7 @@ class StackUpdate:
                 out[service] = backup
         return out
 
-    async def plan(self, host: Any, stack: Stack) -> dict[str, Any]:
+    async def plan(self, host: Any, stack: Stack, *, include_volume_backup: bool = True) -> dict[str, Any]:
         """Je Dienst der Stand der Image-Prüfung, welche Dienste ein Update bekämen und wofür es eine passende Sicherung gibt."""
         running = await self.running(host, stack)
         backups = await self.fitting(host, stack, running)
@@ -362,7 +364,8 @@ class StackUpdate:
         for service, entry in sorted(running.items()):
             result = self._images.result_for(host.id, entry.container) or {}
             services.append({
-                "service": service, "container": entry.container, "image": entry.ref, "status": result.get("status"),
+                "service": service, "container": entry.container, "image": entry.ref, "image_key": normalize_image(entry.ref),
+                "status": result.get("status"),
                 "reason": result.get("reason"), "data_store": is_data_store(entry.ref, service), "stopped": not entry.running,
                 "mixed": entry.mixed, "backup": service in backups, "backup_at": backups[service].at if service in backups else None,
                 "volumes": list(entry.volumes),
@@ -371,19 +374,19 @@ class StackUpdate:
         changes = await self.unapplied(host, stack) if updates or backups else []
         together = with_sharers({e.service: e.ref for e in running.values()}, updates)
         stored = any(s["data_store"] for s in services if s["service"] in together)
-        volumes = sorted({v for s in services if s["service"] in together for v in s["volumes"]})
         return {
             "project": stack.project, "services": services, "updates": updates, "data_store": stored,
             "risk": (Risk.HIGH if stored else Risk.MEDIUM).value, "rollback": sorted(backups),
             "unapplied": changes if isinstance(changes, list) else [], "unapplied_error": changes if isinstance(changes, str) else None,
-            "volume_backup": await self._volume_plan(host, stack, running, together, volumes) if updates else None,
+            "volume_backup": await self.backup_plan(host, stack, services, together) if updates and include_volume_backup else None,
         }
 
-    async def _volume_plan(self, host: Any, stack: Stack, running: dict[str, Running], together: list[str], volumes: list[str]) -> dict[str, Any]:
-        plan = await self.volumes.plan(host, stack.project, volumes)
-        if plan["error"] is None and volumes:
-            plan["error"] = backup_refusal(_uses(running), together)
-        return plan
+    async def backup_plan(self, host: Any, stack: Stack, services: list[dict[str, Any]], chosen: list[str]) -> dict[str, Any]:
+        uses = {row["service"]: (tuple(row["volumes"]), not row["stopped"]) for row in services}
+        volumes = sorted({v for service in chosen for v in uses[service][0]})
+        if refusal := backup_refusal(uses, chosen):
+            return {"volumes": dict.fromkeys(volumes), "free_bytes": None, "folder": None, "error": refusal}
+        return await self.volumes.plan(host, stack.project, volumes)
 
 
 def backup_refusal(uses: dict[str, tuple[tuple[str, ...], bool]], services: Iterable[str]) -> str | None:
@@ -393,23 +396,14 @@ def backup_refusal(uses: dict[str, tuple[tuple[str, ...], bool]], services: Iter
     volumes = {v for s in chosen if s in uses for v in uses[s][0]}
     if not volumes:
         return NO_VOLUMES
+    if problem := contents_size_problem(sorted(volumes)):
+        return problem
     for service, (theirs, running) in sorted(uses.items()):
         shared = sorted(volumes & set(theirs))
         if service not in chosen and running and shared:
             return (f"Das Volume {shared[0]} nutzt auch der Dienst „{service}“, der dabei weiterliefe; das Archiv wäre nicht "
                     f"verlässlich. Stoppe „{service}“ vorher oder aktualisiere ohne Sicherung.")
     return None
-
-
-def _plan_refusal(plan: dict[str, Any], chosen: list[str]) -> str | None:
-    """Vor der Freigabe dieselbe Prüfung wie im Ausführer, für die gewählten Dienste statt für alle mit Update."""
-    uses = {row["service"]: (tuple(row["volumes"]), not row["stopped"]) for row in plan["services"]}
-    if (refusal := backup_refusal(uses, chosen)) is not None:
-        return refusal
-    error = (plan["volume_backup"] or {}).get("error")
-    together = with_sharers({row["service"]: row["image"] for row in plan["services"]}, plan["updates"])
-    # Der Plan prüft gemeinsam genutzte Volumes für alle Dienste mit Update; für die Auswahl zählt die Prüfung oben.
-    return None if error == backup_refusal(uses, together) else error
 
 
 def _leftovers(folder: str, volume: str) -> str:
@@ -508,8 +502,12 @@ class DockerStackUpdateExecutor:
             return ActionResult(success=False, error=target)
         host, stack = target
         services = payload.get("services")
-        if not isinstance(services, list) or not services or len(services) > MAX_SERVICES or not all(isinstance(s, str) and SERVICE_RE.match(s) for s in services):
+        if not isinstance(services, list) or not services or not all(isinstance(s, str) and SERVICE_RE.match(s) for s in services):
             return ActionResult(success=False, error="Ungültige Dienste.")
+        try:
+            check_service_count(services)
+        except ValueError as exc:
+            return ActionResult(success=False, error=str(exc))
         what = "Update" if req.action_type == UPDATE_ACTION else "Rückweg"
         with self._update.actions.locks.hold(host.id, stack.project, what) as busy:
             if busy is not None:
@@ -537,7 +535,7 @@ class DockerStackUpdateExecutor:
         return None
 
     async def _prepare(self, host: Any, stack: Stack, services: list[str], doing: str) -> tuple[dict[str, Running], list[str]] | str:
-        """Die laufenden Dienste und die Auswahl samt Diensten mit demselben Image, oder warum es so nicht geht."""
+        """Prüft die laufenden Dienste gegen die freigegebene Auswahl."""
         try:
             current = await self._update.running(host, stack)
         except StackProblem as exc:
@@ -545,7 +543,8 @@ class DockerStackUpdateExecutor:
         missing = [s for s in services if s not in current]
         if missing:
             return f"Zu {', '.join(missing)} gibt es gerade keinen Container. Wende den Stack an und versuch es dann noch einmal."
-        services = with_sharers({s: e.ref for s, e in current.items()}, services)
+        if with_sharers({s: e.ref for s, e in current.items()}, services) != services:
+            return "Weitere Dienste nutzen inzwischen dasselbe Image. Lade den Stack neu und erstelle einen neuen Vorschlag."
         for service in services:
             entry = current[service]
             if "@" in entry.ref:
@@ -864,6 +863,12 @@ class DockerStackUpdateExecutor:
 
     async def _back(self, host: Any, stack: Stack, targets: dict[str, tuple[str, str, str]]) -> tuple[bool, str]:
         """Setzt die Dienste auf ihre Sicherung zurück, je Dienst (Image-Name, ID davor, ID danach): (läuft wieder, ein Satz)."""
+        previous: dict[str, str] = {}
+        for ref, before, _ in targets.values():
+            name = normalize_image(ref)
+            if previous.setdefault(name, before) != before:
+                return False, (f"Rückweg gescheitert: Für {name} liegen verschiedene alte Images vor. "
+                               "Zurückgesetzt wurde nichts; die Sicherungen liegen bereit.")
         held: set[str] = set()
         try:
             return await self._back_held(host, stack, targets, held)
@@ -969,10 +974,21 @@ class DockerStackUpdateExecutor:
         return DryRunReport(would_change=True, summary=f"Würde im Stack „{payload.get('project', '?')}“ {services} {what}.")
 
 
-class _UpdateIn(BaseModel):
+class _ServicesIn(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    services: list[str] = Field(min_length=1, max_length=MAX_SERVICES)
+    services: list[str] = Field(min_length=1, json_schema_extra={"maxItems": MAX_SERVICES})
+
+    _service_count = field_validator("services")(check_service_count)
+
+
+class _UpdateIn(_ServicesIn):
     backup: bool = False
+    expected_services: list[str] | None = None
+
+    @field_validator("expected_services")
+    @classmethod
+    def _expected_service_count(cls, services: list[str] | None) -> list[str] | None:
+        return check_service_count(services) if services is not None else None
 
 
 def update_routes(update: StackUpdate, editor: StackEditor, docker_host: Any, current_actor: Any) -> APIRouter:
@@ -987,9 +1003,9 @@ def update_routes(update: StackUpdate, editor: StackEditor, docker_host: Any, cu
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=target)
         return target
 
-    async def _plan(host: Any, stack: Stack) -> dict[str, Any]:
+    async def _plan(host: Any, stack: Stack, *, include_volume_backup: bool = True) -> dict[str, Any]:
         try:
-            return await update.plan(host, stack)
+            return await update.plan(host, stack, include_volume_backup=include_volume_backup)
         except (OSError, StackProblem) as exc:
             raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=error_message(exc, "Server nicht erreichbar.")) from None
 
@@ -1002,14 +1018,43 @@ def update_routes(update: StackUpdate, editor: StackEditor, docker_host: Any, cu
         """Je Dienst der Stand der Image-Prüfung, welche ein Update bekämen und wofür es eine Sicherung gibt."""
         return await _plan(*await _target(host_id, project))
 
-    async def _propose(host_id: str, project: str, body: _UpdateIn, actor: Actor, action_type: str) -> dict:
-        host, stack = await _target(host_id, project)
-        plan = await _plan(host, stack)
-        wanted = plan["updates"] if action_type == UPDATE_ACTION else plan["rollback"]
-        unknown = [s for s in body.services if s not in wanted]
+    def _chosen(plan: dict[str, Any], services: list[str], wanted: list[str]) -> list[str]:
+        unknown = [s for s in services if s not in wanted]
         if unknown:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Der Stand hat sich geändert ({', '.join(unknown)}); bitte neu laden.")
-        chosen = with_sharers({s["service"]: s["image"] for s in plan["services"]}, list(body.services))
+        chosen = with_sharers({s["service"]: s["image"] for s in plan["services"]}, services)
+        try:
+            check_service_count(chosen)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        return chosen
+
+    async def _backup_plan(host: Any, stack: Stack, plan: dict[str, Any], chosen: list[str]) -> dict[str, Any]:
+        try:
+            return await update.backup_plan(host, stack, plan["services"], chosen)
+        except (OSError, StackProblem) as exc:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=error_message(exc, "Server nicht erreichbar.")) from None
+
+    @router.post(
+        "/hosts/{host_id}/stacks/{project}/update/volume-backup",
+        responses={code: {"description": HTTPStatus(code).phrase, "content": {"application/json": {}}}
+                   for code in (400, 409, 502)},
+    )
+    async def volume_backup_plan(host_id: str, project: str, body: _ServicesIn) -> dict:
+        """Prüft die Volume-Sicherung für die gewählten Dienste und alle Dienste mit demselben Image."""
+        host, stack = await _target(host_id, project)
+        plan = await _plan(host, stack, include_volume_backup=False)
+        return await _backup_plan(host, stack, plan, _chosen(plan, body.services, plan["updates"]))
+
+    async def _propose(host_id: str, project: str, body: _UpdateIn, actor: Actor, action_type: str) -> dict:
+        host, stack = await _target(host_id, project)
+        plan = await _plan(host, stack, include_volume_backup=False)
+        wanted = plan["updates"] if action_type == UPDATE_ACTION else plan["rollback"]
+        chosen = _chosen(plan, body.services, wanted)
+        if body.expected_services is not None and set(chosen) != set(body.expected_services):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=(
+                "Welche Dienste dieselben Images nutzen, hat sich geändert. Lade die Übersicht neu und bestätige die Auswahl erneut."
+            ))
         if plan["unapplied_error"]:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=plan["unapplied_error"])
         if hit := [s for s in chosen if s in plan["unapplied"]]:
@@ -1021,8 +1066,10 @@ def update_routes(update: StackUpdate, editor: StackEditor, docker_host: Any, cu
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=(
                 f"{', '.join(missing)} nutzt dasselbe Image, hat aber keine passende Sicherung; so ginge nur ein Teil zurück."
             ))
-        if action_type == UPDATE_ACTION and body.backup and (refusal := _plan_refusal(plan, chosen)) is not None:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Sicherung der Volumes nicht möglich: {refusal}")
+        if action_type == UPDATE_ACTION and body.backup:
+            backup = await _backup_plan(host, stack, plan, chosen)
+            if refusal := backup["error"]:
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Sicherung der Volumes nicht möglich: {refusal}")
         stored = [s["service"] for s in plan["services"] if s["service"] in chosen and s["data_store"]]
         risk = Risk.HIGH if action_type == ROLLBACK_ACTION or stored else Risk.MEDIUM
         extra = [s for s in chosen if s not in body.services]

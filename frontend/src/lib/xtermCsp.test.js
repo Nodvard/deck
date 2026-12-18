@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { resolve, win32 } from "node:path";
 import { expect, it, vi } from "vitest";
 
 import { xtermCsp } from "../../xterm.csp";
@@ -38,9 +38,14 @@ it("bricht bei einer unerwarteten oder mehrfach vorhandenen Bibliotheksstelle ab
   expect(() => transform(transformed.code, filename)).toThrow("muss geprüft werden");
 });
 
+it("erkennt eine Windows-Modul-ID mit Backslashes", () => {
+  const windowsId = win32.resolve("C:/deck", "node_modules/@xterm/xterm/lib/xterm.mjs");
+  expect(xtermCsp().transform(source, windowsId)?.code).toContain("t.style.cssText=");
+});
+
 it("verändert fremde Module und andere Dateien des Pakets nicht", () => {
   const transform = xtermCsp().transform;
   expect(transform(source, "/app/src/terminal.mjs")).toBeNull();
-  expect(transform(source, filename.replace("@xterm/xterm", "other/xterm"))).toBeNull();
-  expect(transform(".xterm {}", filename.replace("lib/xterm.mjs", "css/xterm.css"))).toBeNull();
+  expect(transform(source, resolve("node_modules/other/xterm/lib/xterm.mjs"))).toBeNull();
+  expect(transform(".xterm {}", resolve("node_modules/@xterm/xterm/css/xterm.css"))).toBeNull();
 });

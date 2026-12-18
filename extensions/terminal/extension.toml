@@ -8,7 +8,7 @@ description = "Web-Terminal und Dateizugriff per SSH direkt im Browser, mit mehr
 icon        = "terminal"
 category    = "servers"
 sort_order  = 20
-enable_on   = ["host_credential"]  # schaltet sich ein, sobald ein Server einen SSH-Zugang bekommt
+# Terminal unter Einstellungen → Erweiterungen einschalten, um die SSH-Rechte zu bestätigen.
 entrypoint  = "nodvard_deck_ext_terminal:Extension"
 
 permissions = [

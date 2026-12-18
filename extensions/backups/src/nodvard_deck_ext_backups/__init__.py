@@ -5,7 +5,7 @@ from __future__ import annotations
 from http import HTTPStatus
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from fastapi.responses import JSONResponse
 from nodvard_sdk import (
     Actor,
@@ -28,6 +28,7 @@ from nodvard_sdk.actions import REQUEST_WAIT_S, ActionRequest, ActionSpec
 from nodvard_sdk.errors import NodvardError
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from . import demo
 from .capabilities import (
     AmbiguousJobRef,
     BackupActionExecutor,
@@ -201,7 +202,7 @@ class Extension(NodvardExtension):
                 action_type="backup.job_create",
                 label="Backup-Job anlegen",
                 description="Legt einen Backup-Job für einen Gast ohne Backup an.",
-                default_risk=Risk.LOW,
+                default_risk=Risk.HIGH,
                 permissions=["hosts.execute"],
                 caller_permissions=["settings.write"],
                 host_bound=False,
@@ -410,9 +411,12 @@ class Extension(NodvardExtension):
             responses={code: {"description": HTTPStatus(code).phrase, "content": {"application/json": {}}}
                        for code in (409,)},
         )
-        async def job_history(job_ref: str) -> list[dict[str, Any]]:
+        async def job_history(job_ref: str, response: Response, upid: str | None = None) -> list[dict[str, Any]]:
             try:
-                return await self._provider.job_history(job_ref)
+                history = await self._provider.job_history(job_ref, upid=upid)
+                if getattr(history, "note", None):
+                    response.headers["X-Deck-Coverage"] = history.note
+                return history
             except (RuntimeError, NodvardError, ProxmoxBackupApiError) as exc:
                 raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
@@ -444,7 +448,9 @@ class Extension(NodvardExtension):
         async def unprotected_guests() -> dict[str, Any]:
             """Gäste, die kein Backup-Job erfasst (Proxmox' eigene Auswertung)."""
             try:
-                return await self._provider.unprotected()
+                result = await self._provider.unprotected()
+                result["guests"].extend(await demo.unprotected(ctx))
+                return result
             except (RuntimeError, NodvardError) as exc:
                 raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
@@ -457,7 +463,9 @@ class Extension(NodvardExtension):
             """Was tatsächlich auf den Backup-Speichern liegt, je Gast. Nicht im Widget (alle 60 s), weil das Lesen
             der NFS-Verzeichnisse dauert."""
             try:
-                return await self._provider.inventory()
+                result = await self._provider.inventory()
+                result["guests"].extend(await demo.inventory(ctx))
+                return result
             except (RuntimeError, NodvardError) as exc:
                 raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
@@ -541,9 +549,9 @@ class Extension(NodvardExtension):
             payload: _JobCreateIn,
             actor: Actor = Depends(ctx.api.current_actor),
         ) -> Any:  # noqa: ANN401 - dict oder die 409-Platzwarnung
-            """Neuer Job nur für einen Gast ohne Backup, niedriges Risiko (ein zusätzliches Backup nimmt nichts weg).
-            Passt der Gast nicht auf den Speicher (space.py), kommt 409 mit `space_warning`; `ignore_space` heißt
-            „trotzdem“."""
+            """Neuer Job für einen Gast. Bei Platzmangel kommt 409 mit `space_warning`."""
+            if (connection, vmid) == demo.UNPROTECTED_GUEST:
+                raise HTTPException(status_code=404, detail="Beispieldaten können nur angesehen werden.")
             values, ignore_space = payload.values, payload.ignore_space
             connector = (await build_connectors(ctx)).get(connection)
             if connector is None:
@@ -559,9 +567,12 @@ class Extension(NodvardExtension):
             request = ActionRequest(
                 action_type="backup.job_create",
                 payload={"connection": connection, "vmid": vmid, "values": values},
-                risk=Risk.LOW,
+                risk=Risk.HIGH,
                 proposed_by=actor,
-                reason=f"Backup-Job für VMID {vmid} über die Seite „Proxmox-Backups“ angelegt.",
+                reason=(
+                    f"Backup-Job für VMID {vmid} über die Seite „Proxmox-Backups“ angelegt. "
+                    "Die Aufbewahrung kann vorhandene Sicherungen dieses Gastes auf dem Speicher löschen."
+                ),
                 correlation_id=f"{connection}/{vmid}",
             )
             decision = await ctx.actions.propose(request, wait_s=REQUEST_WAIT_S)
@@ -570,6 +581,8 @@ class Extension(NodvardExtension):
         ack_router = APIRouter()
 
         async def _set_acknowledged(connection: str, vmid: str, note: str | None) -> None:
+            if (connection, vmid) == demo.UNPROTECTED_GUEST:
+                raise HTTPException(status_code=404, detail="Beispieldaten können nur angesehen werden.")
             if not vmid.isdigit():
                 raise HTTPException(status_code=422, detail="VMID muss eine Zahl sein.")
             settings = await ctx.settings.get()
@@ -585,7 +598,7 @@ class Extension(NodvardExtension):
         @ack_router.put(
             "/unprotected/{connection}/{vmid}/acknowledged", status_code=status.HTTP_204_NO_CONTENT,
             responses={code: {"description": HTTPStatus(code).phrase, "content": {"application/json": {}}}
-                       for code in (422,)},
+                       for code in (404, 422,)},
         )
         async def acknowledge_unprotected(connection: str, vmid: str, payload: _AcknowledgeIn) -> None:
             """„Bewusst ohne Backup“: eine Konfigurationsentscheidung, daher `settings.write`. Der Gast bleibt auf
@@ -595,7 +608,7 @@ class Extension(NodvardExtension):
         @ack_router.delete(
             "/unprotected/{connection}/{vmid}/acknowledged", status_code=status.HTTP_204_NO_CONTENT,
             responses={code: {"description": HTTPStatus(code).phrase, "content": {"application/json": {}}}
-                       for code in (422,)},
+                       for code in (404, 422,)},
         )
         async def unacknowledge_unprotected(connection: str, vmid: str) -> None:
             await _set_acknowledged(connection, vmid, None)
@@ -645,8 +658,8 @@ class Extension(NodvardExtension):
             except (RuntimeError, NodvardError, ProxmoxBackupApiError):
                 jobs = []
             try:
-                unprotected = (await self._provider.unprotected())["guests"]
-            except (RuntimeError, NodvardError):
+                unprotected = (await unprotected_guests())["guests"]
+            except HTTPException:
                 unprotected = []
             # Nicht erreichbare Verbindungen und ungesicherte Gäste zuerst, sonst gehen sie auf der kleinen
             # Kachel unter. Ohne `job_ref` gibt es keinen Sicherungs-Knopf.
@@ -660,6 +673,10 @@ class Extension(NodvardExtension):
             for row in rows:
                 row["last_status_label"] = _LAST_STATUS_LABEL.get(row.get("last_status"), row.get("last_status"))
                 row["tone"] = _LAST_STATUS_TONE.get(row.get("last_status"), "neutral")
+                if row.get("coverage_note"):
+                    row["last_status_label"] += f" · {row['coverage_note']}"
+                    if row["tone"] in ("good", "neutral"):
+                        row["tone"] = "warn"
                 # Beide Knöpfe starten dasselbe Backup, heißen aber je nach Lage anders: „Erneut versuchen“ gibt
                 # es nur nach einem Fehlschlag. Ohne `job_ref` und während eines Laufs gibt es keinen.
                 has_job = bool(row.get("job_ref")) and not row.get("read_only")

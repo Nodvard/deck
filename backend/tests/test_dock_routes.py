@@ -12,6 +12,8 @@ from nodvard_deck.api.edition import (
     require_edition_route,
 )
 
+from extension_test_support import enable_module
+
 DOCK_MODULE = SimpleNamespace(manifest=SimpleNamespace(editions=["dock"]))
 """Fund eines Moduls, das laut Manifest (`editions`) fest zu Nodvard Dock gehört."""
 
@@ -45,6 +47,7 @@ DECK_ROUTES = {
     ("POST", "/api/v1/files/{source_id}/rename"),
     ("POST", "/api/v1/files/{source_id}/remove"),
     ("GET", "/api/v1/files/search"),
+    ("GET", "/api/v1/files/search/page"),
     ("POST", "/api/v1/files/transfer"),
     ("GET", "/api/v1/hosts/{host_id}/status"),
     ("GET", "/api/v1/hosts/{host_id}/metrics"),
@@ -52,6 +55,7 @@ DECK_ROUTES = {
     ("GET", "/api/v1/hosts/{host_id}/metrics/history"),
     ("GET", "/api/v1/hosts/{host_id}/actions"),
     ("GET", "/api/v1/hosts/{host_id}/tools"),
+    ("POST", "/api/v1/hosts/helpers/update"),
     ("GET", "/api/v1/host-groups"),
     ("POST", "/api/v1/host-groups"),
     ("PATCH", "/api/v1/host-groups/{group_id}"),
@@ -73,6 +77,7 @@ DECK_ROUTES = {
     ("GET", "/api/v1/system/updates/helper"),
     ("POST", "/api/v1/system/updates/apply"),
     ("POST", "/api/v1/system/updates/rollback"),
+    ("PUT", "/api/v1/system/updates/pelican"),
     ("GET", "/api/v1/system/backups/download/{ticket}/status"),
     ("GET", "/api/v1/terminal/hosts"),
 }
@@ -311,25 +316,35 @@ async def test_fresh_dock_can_switch_on_the_docker_module(client, db_session, te
     """Der Einrichtungsassistent und der Rauchtest schalten `docker` per POST ein; ein Nicht-Dock-Modul bleibt zu."""
     from pathlib import Path
 
+    from nodvard_deck.ext.runtime import get_extension_runtime
+    from nodvard_deck.main import app
     from nodvard_deck.services import extensions as extensions_service
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "extensions" / "docker" / "src"))
     test_settings.extensions_dir = Path(__file__).resolve().parents[2] / "extensions"
-    await extensions_service.discover_and_sync(db_session, test_settings)
+    monkeypatch.setattr(test_settings, "edition", "dock")
+    for _ in range(2):
+        await extensions_service.discover_and_sync(db_session, test_settings)
+        await extensions_service.load_enabled_from_registry(app, db_session, test_settings)
+        record = await extensions_service.get_record(db_session, "docker")
+        assert record.state == "disabled"
+        assert record.granted_permissions == []
+        assert "hosts.execute" in extensions_service.pending_permissions(record)
+        assert "docker" not in get_extension_runtime().loaded
     await client.post("/api/v1/auth/bootstrap", json={
         "username": "owner1", "password": "correct-horse-battery", "setup_code": test_settings.setup_code,
     })
     login = await client.post("/api/v1/auth/login", json={"username": "owner1", "password": "correct-horse-battery"})
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
-    monkeypatch.setattr(test_settings, "edition", "dock")
-
-    enabled = await client.post("/api/v1/extensions/docker/enable", headers=headers)
+    unconfirmed = await client.post("/api/v1/extensions/docker/enable", headers=headers)
+    assert unconfirmed.status_code == 409
+    enabled = await enable_module(client, "/api/v1/extensions/docker/enable", headers=headers)
     assert enabled.status_code == 200, enabled.text
     assert enabled.json()["state"] == "enabled"
     listed = await client.get("/api/v1/extensions", headers=headers)
     assert {row["id"]: row["state"] for row in listed.json()}["docker"] == "enabled"
 
-    other = await client.post("/api/v1/extensions/documents/enable", headers=headers)
+    other = await enable_module(client, "/api/v1/extensions/documents/enable", headers=headers)
     assert other.status_code == 404
     assert other.json()["detail"] == "Dieses Modul ist in dieser Ausgabe nicht verfügbar."
     disable = await client.post("/api/v1/extensions/docker/disable", headers=headers)
@@ -352,17 +367,3 @@ async def test_dock_service_refuses_module_without_dock_mark(db_session, test_se
     assert "documents" not in runtime.loaded
     await extensions_service.enable_extension(None, db_session, test_settings, "documents", at_boot=True)
     assert "documents" not in runtime.loaded
-
-
-async def test_dock_auto_enable_leaves_module_without_dock_mark_alone(db_session, test_settings, monkeypatch):
-    from pathlib import Path
-
-    from nodvard_deck.services import extensions as extensions_service
-
-    test_settings.extensions_dir = Path(__file__).resolve().parents[2] / "extensions"
-    await extensions_service.discover_and_sync(db_session, test_settings)
-    monkeypatch.setattr(test_settings, "edition", "dock")
-    enabled = await extensions_service.auto_enable_for(None, db_session, test_settings, "host_credential")
-    assert enabled == []
-    record = await extensions_service.get_record(db_session, "terminal")
-    assert record.state == "disabled" and record.last_error is None

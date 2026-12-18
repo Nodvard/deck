@@ -5,6 +5,7 @@ Ausführen, Speichern und Melden steht in `guard.py`."""
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 import shlex
 from base64 import b64decode, b64encode
@@ -12,7 +13,9 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from hashlib import sha256
-from typing import Any
+from typing import Any, Literal
+
+from nodvard_sdk import strip_terminal_control_sequences
 
 DEFAULT_WATCH_FILES = [
     "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow",
@@ -67,6 +70,20 @@ MAX_PORT_DATA_CHARS = 1024 * 1024
 _SAFE_GLOB_RE = re.compile(r"^/[A-Za-z0-9_./*@+-]+$")
 _SSH_LOG_LIMIT = 20_000
 _SSH_LOG_BYTES = 2 * 1024 * 1024
+
+# journalctl liefert auch Metadaten, die für die Auswertung nicht benötigt werden.
+_GUARD_SSH_JOURNAL_ROWS = r"""awk -v p="$ssh_patterns" '
+    $0 == "!unavailable" { print; next }
+    {
+        row = ""
+        while (match($0, /"(MESSAGE|SYSLOG_IDENTIFIER|_SYSTEMD_UNIT|__REALTIME_TIMESTAMP)"[ \t]*:[ \t]*"([^"\\]|\\.)*"/)) {
+            field = substr($0, RSTART, RLENGTH)
+            $0 = substr($0, RSTART + RLENGTH)
+            sub(/[ \t]*:[ \t]*/, ":", field)
+            row = row (row == "" ? "" : ",") field
+        }
+        if (row ~ ("\"MESSAGE\":\"(" p ")")) print "{" row "}"
+    }'"""
 
 # Dieselbe Grenze nutzt shield-root. Ganze Zeilen behalten, damit keine gekürzte Meldung ausgewertet wird.
 _GUARD_SSH_TAIL = r"""guard_ssh_tail() {
@@ -162,13 +179,13 @@ def guard_command(watch_files: list[str] | None = None) -> str:
         _GUARD_SSH_TAIL
         + _GUARD_SSH_FILES
         + "echo @@uid; id -u; "
-        "L=$(journalctl --system -t sshd -t sshd-session -t sshd-auth --since '24 hours ago' --no-pager -q -o short-unix 2>/dev/null); "
-        "journal_rc=$?; "
-        "ssh_patterns='Failed password|Failed publickey|Invalid user|Accepted |authenticating user'; "
-        "if [ \"$journal_rc\" -eq 0 ] && [ -n \"$L\" ]; then echo @@ssh; "
-        f"printf '%s\\n' \"$L\" | grep -E \"$ssh_patterns\" | tail -n {_SSH_LOG_LIMIT + 1} "
-        f"| guard_ssh_tail {_SSH_LOG_BYTES} {_SSH_LOG_LIMIT}; "
-        f"else ssh_logs=$(LC_ALL=C guard_ssh_files {_SSH_LOG_BYTES} {_SSH_LOG_LIMIT}); "
+        "ssh_patterns='Failed password|Failed publickey|Invalid user|Accepted |Connection closed by authenticating user'; "
+        "L=$({ journalctl --system --since '24 hours ago' --no-pager -q --all -o json "
+        "SYSLOG_IDENTIFIER=sshd SYSLOG_IDENTIFIER=sshd-session SYSLOG_IDENTIFIER=sshd-auth "
+        "+ _SYSTEMD_UNIT=ssh.service _SYSTEMD_UNIT=sshd.service 2>/dev/null || printf '\\n!unavailable\\n'; } "
+        f"| {_GUARD_SSH_JOURNAL_ROWS} | tail -n {_SSH_LOG_LIMIT + 1}); "
+        "journal_ok=yes; case \"$L\" in *'!unavailable') L=; journal_ok=no ;; esac; "
+        f"ssh_logs=; [ -n \"$L\" ] || ssh_logs=$(LC_ALL=C guard_ssh_files {_SSH_LOG_BYTES} {_SSH_LOG_LIMIT}); "
         "if [ -n \"$ssh_logs\" ]; then echo @@sshclock; ssh_hi=$(date +%s) "
         "&& ssh_lo=$((ssh_hi - 86400)) "
         "&& ssh_start=$(date -d \"@$ssh_lo\" +%Y-%m-%dT%H:%M:%S%z) "
@@ -186,9 +203,12 @@ def guard_command(watch_files: list[str] | None = None) -> str:
         "[ -z \"$ssh_prior\" ] || echo \"$ssh_prior\"; else echo '!partial'; fi; fi; "
         "echo @@ssh; printf '%s\\n' \"$ssh_logs\"; }; "
         # Ein erfolgreiches journalctl ohne Eintrag belegt keinen Zugriff auf das Systemjournal.
-        "else echo @@ssh; if [ \"$journal_rc\" -ne 0 ] || "
-        "! system_entry=$(journalctl --system --no-pager -q -n 1 -o short-unix 2>/dev/null) || [ -z \"$system_entry\" ]; "
-        "then echo '!unavailable'; fi; fi; fi; "
+        "else echo @@ssh; system_entry=; if [ \"$journal_ok\" = yes ] && [ -z \"$L\" ]; then "
+        "system_entry=$(journalctl --system --no-pager -q -n 1 -o short-unix 2>/dev/null) || system_entry=; fi; "
+        "if [ -z \"$L$system_entry\" ]; then echo '!unavailable'; else "
+        f"printf '%s\\n' \"$L\" | guard_ssh_tail {_SSH_LOG_BYTES} {_SSH_LOG_LIMIT}; "
+        "if ! older_entry=$(journalctl --system --until '24 hours ago' --no-pager -q -r -n 1 -o short-unix 2>/dev/null) "
+        "|| [ -z \"$older_entry\" ]; then echo '!journal-short'; fi; fi; fi; "
         # Ohne root scheitert `ping` am Socket-Recht ("Permission denied ... you must be root"): Das heißt
         # "nicht lesbar", nicht "gestoppt".
         "echo @@f2b; if command -v fail2ban-client >/dev/null 2>&1; then "
@@ -423,6 +443,7 @@ F2B_STATES = ("none", "stopped", "running", "noaccess")
 @dataclass
 class GuardSnapshot:
     is_root: bool = False
+    root_error: str | None = None
     failures: dict[str, Attacker] = field(default_factory=dict)
     logins: list[Login] = field(default_factory=list)
     fail2ban: str = "none"  # none | stopped | running | noaccess (ohne root nicht lesbar)
@@ -438,6 +459,8 @@ class GuardSnapshot:
     ssh_window_error: str | None = None
     containers_unavailable: bool = False
     ports_unavailable: bool = False
+    ssh_window_error_code: Literal["log_unavailable", "clock_unavailable"] | None = None
+    ssh_journal_short: bool = False
 
     @property
     def banned(self) -> set[str]:
@@ -455,6 +478,7 @@ class GuardOutputError(ValueError):
 def _sections(output: str) -> dict[str, list[str]]:
     if len(output) > MAX_GUARD_OUTPUT_CHARS:
         raise GuardOutputError("Die Antwort des Servers ist zu groß.")
+    output = strip_terminal_control_sequences(output)
     sections: dict[str, list[str]] = {}
     current: str | None = None
     # Nur am Zeilenvorschub trennen wie grep in den Befehlen: `splitlines()` trennt auch an U+2028, U+0085,
@@ -624,16 +648,42 @@ def _valid_ip(ip: str) -> bool:
         return False
 
 
+def _journal_auth_message(line: str) -> tuple[str, float] | None:
+    try:
+        row = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(row, dict):
+        return None
+    if row.get("_SYSTEMD_UNIT") not in ("ssh.service", "sshd.service") and row.get("SYSLOG_IDENTIFIER") not in (
+        "sshd", "sshd-session", "sshd-auth",
+    ):
+        return None
+    message = row.get("MESSAGE")
+    timestamp = row.get("__REALTIME_TIMESTAMP")
+    if not isinstance(message, str) or "\n" in message or "\r" in message:
+        return None
+    if not isinstance(timestamp, str) or not re.fullmatch(r"[0-9]{1,17}", timestamp):
+        return None
+    return message, int(timestamp) / 1_000_000
+
+
 def parse_ssh(lines: list[str]) -> tuple[dict[str, Attacker], list[Login]]:
     failures: dict[str, Attacker] = {}
     logins: list[Login] = []
     for line in lines:
-        m_ts = _TS_UNIX_RE.match(line)
-        ts = float(m_ts.group(1)) if m_ts else None
-        m_msg = _MSG_START_RE.match(line)
-        if not m_msg:
-            continue
-        msg = line[m_msg.end():]
+        if line.startswith("{"):
+            journal = _journal_auth_message(line)
+            if journal is None:
+                continue
+            msg, ts = journal
+        else:
+            m_msg = _MSG_START_RE.match(line)
+            if not m_msg:
+                continue
+            m_ts = _TS_UNIX_RE.match(line)
+            ts = float(m_ts.group(1)) if m_ts else None
+            msg = line[m_msg.end():]
         m = _ACCEPTED_RE.match(msg)
         if m:
             if _valid_ip(m.group("ip")):
@@ -1117,21 +1167,34 @@ def migrate_file_keys(accepted: dict[str, Any], current: dict[str, FileEntry]) -
 
 def parse_guard(output: str, dynamic_processes: list[str] | None = None, ranges: list[PortRange] | None = None) -> GuardSnapshot:
     s = _sections(output)
-    uid = (s.get("uid") or ["?"])[0].strip()
+    uid_rows = s.get("uid", [])
+    uid = uid_rows[-1].strip() if uid_rows else ""
+    root_error = None
+    if "uid" not in s:
+        root_error = "Root-Prüfung „id -u“ fehlgeschlagen: Der UID-Abschnitt fehlt."
+    elif not uid_rows:
+        root_error = "Root-Prüfung „id -u“ fehlgeschlagen: Die Ausgabe war leer."
+    elif not re.fullmatch(r"[0-9]{1,10}", uid):
+        root_error = ("Root-Prüfung „id -u“ fehlgeschlagen: Die letzte Ausgabezeile war keine gültige UID "
+                      f"({len(uid_rows)} Zeilen, Inhalt ausgeblendet).")
     dynamic_min = parse_port_range(s.get("range", []))
     ssh_rows = s.get("ssh", [])
-    ssh_lines = [line for line in ssh_rows if line not in {"!partial", "!unavailable"}]
-    ssh_log_found = any(not _AUTH_FILE_HEADER.fullmatch(line) for line in ssh_lines)
-    ssh_window_uncertain = "!partial" in ssh_rows
+    ssh_lines = [line for line in ssh_rows if line not in {"!partial", "!unavailable", "!journal-short"}]
+    ssh_log_found = "ssh" in s and "!unavailable" not in ssh_rows
+    ssh_journal_short = "!journal-short" in ssh_rows
+    ssh_window_uncertain = ssh_journal_short or "!partial" in ssh_rows
     ssh_window_error = None
+    ssh_window_error_code: Literal["log_unavailable", "clock_unavailable"] | None = None
     if "!unavailable" in ssh_rows:
         ssh_lines = []
         ssh_window_error = "Die SSH-Protokolle konnten nicht gelesen werden."
+        ssh_window_error_code = "log_unavailable"
     elif "sshclock" in s:
         recent = _recent_auth_lines(ssh_lines, s["sshclock"], s.get("sshclockchange", []))
         if recent is None:
             ssh_lines = []
             ssh_window_error = "Das SSH-Zeitfenster konnte nicht bestimmt werden."
+            ssh_window_error_code = "clock_unavailable"
         else:
             ssh_lines, auth_uncertain = recent
             ssh_window_uncertain |= auth_uncertain
@@ -1163,10 +1226,13 @@ def parse_guard(output: str, dynamic_processes: list[str] | None = None, ranges:
     return GuardSnapshot(
         sshd=sshd, ssh_findings=ssh_findings,
         sshd_error=(sshd_error or None) if not sshd else None,
-        is_root=uid == "0", failures=failures, logins=logins, fail2ban=state if state in F2B_STATES else "none",
+        is_root=uid == "0", root_error=root_error,
+        failures=failures, logins=logins, fail2ban=state if state in F2B_STATES else "none",
         jails=jails, ports=open_ports,
         files=files, ssh_log_found=ssh_log_found, dynamic_min=dynamic_min,
         ssh_window_uncertain=ssh_window_uncertain, ssh_window_error=ssh_window_error,
+        ssh_window_error_code=ssh_window_error_code,
+        ssh_journal_short=ssh_journal_short,
         containers_unavailable=containers_unavailable,
         ports_unavailable=ports_unavailable,
     )
@@ -1389,8 +1455,14 @@ JAILS_UNKNOWN = ("Shield weiß noch nicht, welche Jails Fail2ban auf diesem Serv
 JAILS_NONE = "Fail2ban hat auf diesem Server keinen Jail eingeschaltet und kann deshalb nichts sperren."
 # Die Gegenstelle der SSH-Verbindung; OpenSSH führt `SSH_CLIENT` als veraltet, `SSH_CONNECTION` beginnt genauso.
 _SSH_PEER = "${SSH_CLIENT:-${SSH_CONNECTION:-}}"
+
+
+def deck_address_command(output_format: str = "%s\\n") -> str:
+    return f'peer="{_SSH_PEER}"; printf {shlex.quote(output_format)} "${{peer%% *}}"'
+
+
 # Als angemeldeter Benutzer, nie über sudo: sudo setzt die Umgebung zurück, beide Variablen fehlen dort.
-DECK_ADDRESS_COMMAND = f'peer="{_SSH_PEER}"; printf "%s\\n" "${{peer%% *}}"'
+DECK_ADDRESS_COMMAND = deck_address_command()
 
 
 def _never_ban(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:

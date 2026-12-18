@@ -9,7 +9,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
-from docker_stack_fakes import EXT_DIR, FakeExec, SftpDenied, docker_on, real_sftp, result  # noqa: F401 - Fixtures
+from docker_stack_fakes import EXT_DIR, FakeExec, SftpDenied, docker_on as docker_on, real_sftp as real_sftp, result
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -494,7 +494,8 @@ async def test_a_broken_channel_is_no_missing_folder(tmp_path):
         raise _lost()
 
     env.sftp.lstat = broken
-    assert (await env.new.place(SimpleNamespace(id="h1")))["root_state"] == "unknown"
+    place = await env.new.place(SimpleNamespace(id="h1"))
+    assert (place["root_state"], place["home"], place["root_problem"]) == ("unknown", "/home/deck", None)
     unclear = "Ob es den Ordner /opt/stacks schon gibt, ließ sich nicht prüfen (Kanal zu). Versuch es noch einmal."
     assert (await env.create.execute(_request(env))).error == unclear
     env.new.conflict = lambda *_a: _async(None)
@@ -514,7 +515,7 @@ async def test_without_sftp_the_server_is_unreachable_and_the_place_open(tmp_pat
     env.fake.sftp = closed
     assert (await env.new.conflict(SimpleNamespace(id="h1"), "neu", ROOT)) == "Server nicht erreichbar: Kanal zu"
     place = await env.new.place(SimpleNamespace(id="h1"))
-    assert (place["root_state"], place["home"]) == ("unknown", None)
+    assert (place["root_state"], place["home"], place["root_problem"]) == ("unknown", None, None)
 
 
 @pytest.mark.asyncio

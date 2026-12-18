@@ -19,13 +19,13 @@ DOCKER_HOST=unix:///var/run/docker.sock
 DOCKER_CONFIG=/usr/local/lib/nodvard-deck/docker-root-config
 export DOCKER_HOST DOCKER_CONFIG
 
-HELPER_VERSION=3
+HELPER_VERSION=9
 MAX_ITEMS=200
 MAX_TAIL=5000
 PS_FORMAT='{{.ID}}|{{.Names}}|{{.State}}|{{.Status}}|{{.Image}}|{{.Label "com.docker.compose.project"}}|{{.Ports}}|{{.Label "com.docker.compose.project.working_dir"}}'
 STATS_FORMAT='{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}|{{.MemPerc}}'
-PORTS_FORMAT='{{.Id}}|{{json .HostConfig.PortBindings}}'
-DETAILS_FORMAT='[{"Name":{{json .Name}},"Image":{{json .Image}},"Created":{{json .Created}},"RestartCount":{{json .RestartCount}},"State":{{with .State}}{"Running":{{json .Running}},"StartedAt":{{json .StartedAt}},"FinishedAt":{{json .FinishedAt}},"ExitCode":{{json .ExitCode}},"OOMKilled":{{json .OOMKilled}},"Health":{{if .Health}}{"Status":{{json .Health.Status}}}{{else}}null{{end}}}{{end}},"HostConfig":{{with .HostConfig}}{"RestartPolicy":{"Name":{{json .RestartPolicy.Name}}},"Privileged":{{json .Privileged}},"NetworkMode":{{json .NetworkMode}},"Memory":{{json .Memory}},"PortBindings":{{json .PortBindings}}}{{end}},"NetworkSettings":{{with .NetworkSettings}}{"Ports":{{json .Ports}},"Networks":{ {{- $f := 1}}{{range $n, $v := .Networks}}{{if not $f}},{{end}}{{$f = 0}}{{json $n}}:{"IPAddress":{{json $v.IPAddress}}}{{end -}} }}{{end}},"Mounts":[{{range $i, $m := .Mounts}}{{if $i}},{{end}}{"Type":{{json .Type}},"Name":{{json .Name}},"Source":{{json .Source}},"Destination":{{json .Destination}},"RW":{{json .RW}}}{{end}}],"Config":{"Image":{{json .Config.Image}},"Env":[{{range $i, $e := .Config.Env}}{{if $i}},{{end}}{{json (index (split . "=") 0)}}{{end}}],"Labels":{{with .Config.Labels}}{"com.docker.compose.project":{{json (index . "com.docker.compose.project")}},"com.docker.compose.service":{{json (index . "com.docker.compose.service")}},"com.docker.compose.project.working_dir":{{json (index . "com.docker.compose.project.working_dir")}}}{{else}}{}{{end}}}}]'
+PORTS_FORMAT='{{.Id}}|{{json .HostConfig.PortBindings}}{{println}}mode:{{.Id}}|{{json .HostConfig.NetworkMode}}'
+DETAILS_FORMAT='[{"Id":{{json .Id}},"Name":{{json .Name}},"Image":{{json .Image}},"Created":{{json .Created}},"RestartCount":{{json .RestartCount}},"State":{{with .State}}{"Running":{{json .Running}},"StartedAt":{{json .StartedAt}},"FinishedAt":{{json .FinishedAt}},"ExitCode":{{json .ExitCode}},"OOMKilled":{{json .OOMKilled}},"Health":{{if .Health}}{"Status":{{json .Health.Status}}}{{else}}null{{end}}}{{end}},"HostConfig":{{with .HostConfig}}{"RestartPolicy":{"Name":{{json .RestartPolicy.Name}}},"Privileged":{{json .Privileged}},"NetworkMode":{{json .NetworkMode}},"Memory":{{json .Memory}},"PortBindings":{{json .PortBindings}}}{{end}},"NetworkSettings":{{with .NetworkSettings}}{"Ports":{{json .Ports}},"Networks":{ {{- $f := 1}}{{range $n, $v := .Networks}}{{if not $f}},{{end}}{{$f = 0}}{{json $n}}:{"IPAddress":{{json $v.IPAddress}}}{{end -}} }}{{end}},"Mounts":[{{range $i, $m := .Mounts}}{{if $i}},{{end}}{"Type":{{json .Type}},"Name":{{json .Name}},"Source":{{json .Source}},"Destination":{{json .Destination}},"RW":{{json .RW}}}{{end}}],"Config":{"Image":{{json .Config.Image}},"Env":[{{range $i, $e := .Config.Env}}{{if $i}},{{end}}{{json (index (split . "=") 0)}}{{end}}],"Labels":{{with .Config.Labels}}{"com.docker.compose.project":{{json (index . "com.docker.compose.project")}},"com.docker.compose.service":{{json (index . "com.docker.compose.service")}},"com.docker.compose.project.working_dir":{{json (index . "com.docker.compose.project.working_dir")}},"org.opencontainers.image.title":{{json (index . "org.opencontainers.image.title")}}}{{else}}{"org.opencontainers.image.title":null}{{end}}}}]'
 STATE_FORMAT='{"name":{{json .Name}},"image_id":{{json .Image}},"status":{{json .State.Status}},"exit_code":{{json .State.ExitCode}},"health":{{if .State.Health}}{{json .State.Health.Status}}{{else}}null{{end}},"restarts":{{json .RestartCount}},"started":{{json .State.StartedAt}}}'
 
 die() {
@@ -60,11 +60,12 @@ names() {
 command=$1
 shift
 case $command in
-version | ps | stats) [ "$#" -eq 0 ] || die "zu viele Argumente" ;;
+version | ps | stats | boot-id) [ "$#" -eq 0 ] || die "zu viele Argumente" ;;
 esac
 case $command in
 version) echo "$HELPER_VERSION" ;;
-ps) exec docker ps -a --format "$PS_FORMAT" ;;
+boot-id) exec cat /proc/sys/kernel/random/boot_id ;;
+ps) exec docker ps -a --no-trunc --format "$PS_FORMAT" ;;
 stats) exec docker stats --no-stream --format "$STATS_FORMAT" ;;
 ports)
 	[ "$#" -ge 1 ] && [ "$#" -le "$MAX_ITEMS" ] || die "falsche Zahl von Containern"
@@ -113,6 +114,25 @@ logs)
 	[ "$since" = "-" ] || set -- "$@" --since "$since"
 	[ "$follow" = "0" ] || set -- "$@" --follow
 	exec docker "$@" -- "$name"
+	;;
+stop-id)
+	[ "$#" -eq 1 ] && [ "${#1}" -eq 64 ] || die "volle Container-ID erforderlich"
+	check_id "$1"
+	found=$(docker ps -aq --no-trunc --filter "id=$1") || exit $?
+	[ "$found" = "$1" ] || die "Container-ID ist nicht mehr vorhanden"
+	before=$(docker inspect --type container --format '{{.Id}}|{{.HostConfig.AutoRemove}}' -- "$1") || exit $?
+	[ "$before" = "$1|true" ] || [ "$before" = "$1|false" ] || die "Container-ID vor dem Stopp nicht bestaetigt"
+	named=$(docker ps -aq --no-trunc --filter "name=^/?${1}$") || exit $?
+	[ -z "$named" ] || die "Ein Container hat die Ziel-ID als Namen"
+	docker stop -- "$1" >/dev/null || exit $?
+	if state=$(docker inspect --type container --format '{{.Id}}|{{.State.Running}}' -- "$1" 2>/dev/null); then
+		[ "$state" = "$1|false" ]
+	else
+		[ "$before" = "$1|true" ] &&
+			left=$(docker ps -aq --no-trunc --filter "id=$1") && [ -z "$left" ] &&
+			named=$(docker ps -aq --no-trunc --filter "name=^/?${1}$") && [ -z "$named" ]
+	fi || die "Container mit der Ziel-ID ist nach dem Stopp nicht sicher gestoppt"
+	printf '%s\n' "$1"
 	;;
 start | stop | restart)
 	names 1 "$@"

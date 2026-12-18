@@ -18,7 +18,7 @@ from .schedule import schedule_gap_days
 if TYPE_CHECKING:
     from nodvard_sdk import ExtensionContext
 
-    from .capabilities import ProxmoxBackupProvider
+    from .capabilities import FailureCause, ProxmoxBackupProvider
 
 AFTER_WINDOW_TITLE = " (seit dem Wartungsfenster)"
 AFTER_WINDOW_NOTE = "Das begann im Wartungsfenster (dort nur im Verlauf, ohne Push) und hält noch an."
@@ -550,7 +550,9 @@ async def _check_age(
             verdict: str | None
             if now - last_ok <= _limit_seconds(vm):
                 verdict = "good"
-            elif unsure_all or conn in unsure or conn in read_unsure:
+            elif unsure_all or conn in unsure or conn in read_unsure or any(
+                job.get("age_incomplete") for job in vm["jobs"]
+            ):
                 verdict = None  # die Speicher waren nicht (vollständig) lesbar: nicht auf Verdacht melden
             elif vm["running"]:
                 verdict = None  # gerade läuft eine Sicherung: abwarten, der bisherige Zustand bleibt
@@ -604,9 +606,9 @@ async def _would_alert(ctx: ExtensionContext, alerted: dict[str, Any], key: str,
     return _is_muted(alerted[key]) and not await _still_silenced(ctx, host_id or _muted_host(alerted[key]))
 
 
-async def _failure_cause(ctx: ExtensionContext, provider: ProxmoxBackupProvider, job_ref: str) -> dict[str, Any] | None:
+async def _failure_cause(ctx: ExtensionContext, read_cause: FailureCause) -> dict[str, Any] | None:
     try:
-        return await provider.failure_cause(job_ref)
+        return await read_cause()
     except Exception:  # die Ursache ist ein Extra: die Meldung geht auch ohne sie raus
         ctx.logger.warning("Backup-Wächter: Ursache des Fehlschlags nicht lesbar.", exc_info=True)
         return None
@@ -627,7 +629,8 @@ async def run_backup_watch(
     # Der Zustand liegt in einer Datei, damit ein Neustart keine Meldungsflut auslöst. "Läuft" und "unbekannt" ändern
     # nichts: ein laufender Wiederholungsversuch ist noch kein "wieder in Ordnung".
     path = Path(str(ctx.data_dir)) / "watch-state.json"
-    rows = [row for row in await provider.list_jobs() if not row.get("read_only")]
+    causes: dict[str, FailureCause] = {}
+    rows = [row for row in await provider.list_jobs(watch_causes=causes) if not row.get("read_only")]
     alerted = _load_state(ctx, path, rows, await _configured_connections(ctx))
     # Eine nicht erreichbare Verbindung liefert nur eine Platzhalterzeile --
     # ihre Jobs sind nicht weg, nur gerade nicht lesbar.
@@ -637,11 +640,18 @@ async def run_backup_watch(
     for job in jobs:
         key = job["job_ref"]
         status = job.get("last_status")
+        verdict = None
+        archive_read = not job.get("task_coverage_note")
+        latest_known = job.get("latest_task_known", archive_read)
+        if status == "failed" and latest_known:
+            verdict = "bad"
+        elif status == "ok" and latest_known and archive_read:
+            verdict = "good"
         cause = None
-        if status == "failed" and await _would_alert(ctx, alerted, key, job.get("host_id")):
-            cause = await _failure_cause(ctx, provider, key)
+        if verdict == "bad" and key in causes and await _would_alert(ctx, alerted, key, job.get("host_id")):
+            cause = await _failure_cause(ctx, causes[key])
         sent += await _step(
-            ctx, alerted, key, "bad" if status == "failed" else "good" if status == "ok" else None,
+            ctx, alerted, key, verdict,
             job.get("host_id"), job.get("last_run_at"),
             lambda after_window, job=job, key=key, cause=cause: _failed_notification(
                 job, key, after_window=after_window, cause=cause),

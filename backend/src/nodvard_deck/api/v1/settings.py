@@ -12,22 +12,26 @@ from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...config import Settings
+from ...core import maintenance
 from ...core import timezone as timezone_service
 from ...core import trusted_proxies as trusted_proxies_service
 from ...core.cron import cron_trigger
+from ...core.deny_patterns import compile_custom_pattern
+from ...edition import of as edition_of
 from ...models import User
 from ...services import audit as audit_service
 from ...services import job_retention as job_retention_service
+from ...services import metrics_alerts, notification_types
 from ...services import notification_retention as notification_retention_service
-from ...services import notification_types
 from ...services import reachability as reachability_service
+from ...services import reboots as reboots_service
 from ...services import settings as settings_service
 from ...services import update_check as update_check_service
 from ..deps import CurrentUser, SessionDep, SettingsDep, require_permission
+from ..errors import CodedHTTPException
 from ..models import RequestModel
 from ..responses import error_responses
-from ..errors import CodedHTTPException
-from .auth import TotpMissing, confirm_current_password, confirm_current_totp
+from .auth import TotpMissing, confirm_current_password, confirm_current_totp, recheck_owner_confirmation
 
 # `settings.write` gilt für Lesen und Schreiben: docs/03-DATA-MODEL.md kennt kein eigenes `settings.read`.
 router = APIRouter(
@@ -47,8 +51,14 @@ _MANAGED_KEYS: dict[str, type] = {
     "jobs.run_retention_days": int,
     "notifications.retention_days": int,
     notification_types.SETTING_KEY: dict,
+    "hosts.reboots.enabled": bool,
+    "hosts.reboots.severity": str,
     "hosts.reachability.enabled": bool,
     "hosts.reachability.interval_minutes": int,
+    "hosts.reachability.ping_enabled": bool,
+    "hosts.reachability.loss_percent": int,
+    metrics_alerts.KEY_ENABLED: bool,
+    metrics_alerts.KEY_MINUTES: int,
     "system.update_check.enabled": bool,
     "system.update_check.channel": str,
     "system.update_check.auto_security": bool,
@@ -62,8 +72,14 @@ _DEFAULTS: dict[str, Any] = {
     "maintenance.windows": [],
     "jobs.run_retention_days": job_retention_service.DEFAULT_RETENTION_DAYS,
     "notifications.retention_days": notification_retention_service.DEFAULT_RETENTION_DAYS,
+    "hosts.reboots.enabled": reboots_service.DEFAULT_ENABLED,
+    "hosts.reboots.severity": reboots_service.DEFAULT_SEVERITY,
     "hosts.reachability.enabled": reachability_service.DEFAULT_ENABLED,
     "hosts.reachability.interval_minutes": reachability_service.DEFAULT_INTERVAL_MINUTES,
+    "hosts.reachability.ping_enabled": True,
+    "hosts.reachability.loss_percent": reachability_service.DEFAULT_LOSS_PERCENT,
+    metrics_alerts.KEY_ENABLED: metrics_alerts.DEFAULT_ENABLED,
+    metrics_alerts.KEY_MINUTES: metrics_alerts.DEFAULT_MINUTES,
     "system.update_check.enabled": update_check_service.DEFAULT_ENABLED,
     "system.update_check.channel": update_check_service.DEFAULT_CHANNEL,
     "system.update_check.auto_security": update_check_service.DEFAULT_AUTO_SECURITY,
@@ -72,12 +88,14 @@ _DEFAULTS: dict[str, Any] = {
 }
 """Feste Vorgaben; Zeitzone, Audit-Aufbewahrung und Push-Katalog kommen aus `_default_for`."""
 _AUDITED_KEYS = {
+    metrics_alerts.KEY_ENABLED, metrics_alerts.KEY_MINUTES,
     notification_types.SETTING_KEY,
     "autonomy.mode", "autonomy.max_risk", "security.deny_patterns", "maintenance.windows",
     "system.timezone", "audit.retention_days", "jobs.run_retention_days", "notifications.retention_days",
     "hosts.reachability.enabled", "hosts.reachability.interval_minutes", "system.update_check.enabled",
     "system.update_check.channel", "system.update_check.auto_security", "ssh.confirm_new_host_keys",
-    "system.trusted_proxies",
+    "system.trusted_proxies", "hosts.reboots.enabled", "hosts.reboots.severity",
+    "hosts.reachability.ping_enabled", "hosts.reachability.loss_percent",
 }
 """Diese Einstellungen landen mit altem und neuem Wert im Protokoll (`system.settings.changed`).
 Dazu gehören die vier, die das Freigabe-Gate steuern: wer die Autonomie lockert oder Sperrmuster
@@ -86,6 +104,7 @@ _AUDIT_MAX_JSON_CHARS = 8000
 """Länger darf eine Liste im Protokoll nicht werden (JSON-Zeichen)."""
 _OWNER_CONFIRMED_KEYS = {
     "autonomy.mode", "autonomy.max_risk", "ssh.confirm_new_host_keys", "system.update_check.auto_security",
+    "system.trusted_proxies", "security.deny_patterns",
 }
 """Was ohne Rückfrage läuft, ob Deck neuen Server-Schlüsseln vertraut und ob es Sicherheitsupdates selbst einspielt:
 nur der Inhaber, mit Passwort und, wenn Zwei-Faktor an ist, dem Code aus der App. Eine gestohlene Sitzung reicht dafür
@@ -96,6 +115,8 @@ OWNER_PASSWORD_MISSING_CODE = "password_missing"
 _CONFIRM_ACTIONS = {
     "ssh.confirm_new_host_keys": "server_schluessel_regel_aendern",
     "system.update_check.auto_security": "sicherheitsupdates_selbst_einspielen",
+    "system.trusted_proxies": "vertrauenswuerdige_proxys_aendern",
+    "security.deny_patterns": "sperrmuster_aendern",
 }
 _REACHABILITY_KEYS = {"hosts.reachability.enabled", "hosts.reachability.interval_minutes"}
 _UPDATE_CHECK_JOB_KEYS = {"system.update_check.enabled"}
@@ -120,9 +141,9 @@ def _validate_maintenance_windows(value: list) -> None:
         host_ids = entry.get("host_ids", "all")
         if not isinstance(cron, str) or not cron.strip():
             raise HTTPException(status_code=422, detail="maintenance.windows: 'cron' fehlt oder ist kein String.")
-        if not isinstance(duration, (int, float)) or duration <= 0:
+        if not maintenance.valid_duration(duration):
             raise HTTPException(
-                status_code=422, detail="maintenance.windows: 'duration_minutes' muss eine Zahl > 0 sein."
+                status_code=422, detail="Die Dauer eines Wartungsfensters muss größer als 0 und höchstens 366 Tage sein."
             )
         if host_ids != "all" and not (
             isinstance(host_ids, list) and all(isinstance(h, str) for h in host_ids)
@@ -164,6 +185,10 @@ class SettingOut(BaseModel):
     value: Any
 
 
+def _notification_catalog(settings: Settings) -> dict[str, str]:
+    return notification_types.catalog(settings.extensions_dir, edition=edition_of(settings))
+
+
 async def _default_for(key: str, session: AsyncSession, settings: Settings) -> Any:
     """Wert, den `GET /settings` meldet, solange nichts gespeichert ist."""
     if key == "system.timezone":
@@ -171,7 +196,7 @@ async def _default_for(key: str, session: AsyncSession, settings: Settings) -> A
     if key == "audit.retention_days":
         return settings.audit_retention_days
     if key == notification_types.SETTING_KEY:
-        return notification_types.defaults(notification_types.catalog(settings.extensions_dir))
+        return notification_types.defaults(_notification_catalog(settings))
     return _DEFAULTS[key]
 
 
@@ -187,10 +212,21 @@ def _validate(key: str, value: Any) -> None:
         raise HTTPException(status_code=422, detail=f"autonomy.mode muss eines von {sorted(_VALID_AUTONOMY_MODES)} sein.")
     if key == "autonomy.max_risk" and value not in _VALID_RISKS:
         raise HTTPException(status_code=422, detail=f"autonomy.max_risk muss eines von {sorted(_VALID_RISKS)} sein.")
-    if key == "security.deny_patterns" and not all(isinstance(p, str) for p in value):
-        raise HTTPException(status_code=422, detail="security.deny_patterns muss eine Liste von Strings sein.")
+    if key == "security.deny_patterns":
+        if not all(isinstance(pattern, str) for pattern in value):
+            raise HTTPException(status_code=422, detail="security.deny_patterns muss eine Liste von Strings sein.")
+        for index, pattern in enumerate(value, start=1):
+            try:
+                compile_custom_pattern(pattern)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"security.deny_patterns: Sperrmuster {index} ist kein gültiger regulärer Ausdruck für Deck."
+                ) from exc
     if key == "maintenance.windows":
         _validate_maintenance_windows(value)
+    if key == "hosts.reachability.loss_percent" and not 1 <= value <= 99:
+        raise HTTPException(status_code=422, detail="Die Grenze für Paketverlust muss zwischen 1 und 99 % liegen.")
     if key == "system.timezone" and not timezone_service.is_valid_timezone(value):
         raise HTTPException(
             status_code=422, detail=f"system.timezone: unbekannte Zeitzone '{value}' (erwartet z. B. 'Europe/Berlin')."
@@ -225,11 +261,15 @@ def _validate(key: str, value: Any) -> None:
                 f"und {notification_retention_service.RETENTION_MAX_DAYS} Tagen liegen."
             ),
         )
+    if key == "hosts.reboots.severity" and value not in {"info", "warning", "critical"}:
+        raise HTTPException(status_code=422, detail="Die Meldestufe muss Info, Warnung oder Kritisch sein.")
     if key == "system.update_check.channel" and value not in update_check_service.CHANNELS:
         raise HTTPException(
             status_code=422,
             detail=f"system.update_check.channel muss eines von {list(update_check_service.CHANNELS)} sein.",
         )
+    if key == metrics_alerts.KEY_MINUTES and not metrics_alerts.MIN_MINUTES <= value <= metrics_alerts.MAX_MINUTES:
+        raise HTTPException(status_code=422, detail="Die Zeit ohne Messwerte muss zwischen 1 und 60 Minuten liegen.")
     if key == "hosts.reachability.interval_minutes" and not (
         reachability_service.MIN_INTERVAL_MINUTES <= value <= reachability_service.MAX_INTERVAL_MINUTES
     ):
@@ -245,7 +285,7 @@ def _validate(key: str, value: Any) -> None:
 async def _current(key: str, session: AsyncSession, settings: Settings) -> Any:
     stored = await settings_service.get_global(session, key)
     if key == notification_types.SETTING_KEY:
-        return notification_types.with_defaults(stored, notification_types.catalog(settings.extensions_dir))
+        return notification_types.with_defaults(stored, _notification_catalog(settings))
     return stored if stored is not None else await _default_for(key, session, settings)
 
 
@@ -261,7 +301,7 @@ async def list_settings(session: SessionDep, settings: SettingsDep) -> list[Sett
         else:
             value = stored[key] if key in stored else await _default_for(key, session, settings)
         if key == notification_types.SETTING_KEY:
-            value = notification_types.with_defaults(value, notification_types.catalog(settings.extensions_dir))
+            value = notification_types.with_defaults(value, _notification_catalog(settings))
         out.append(SettingOut(key=key, value=value))
     return out
 
@@ -269,10 +309,14 @@ async def list_settings(session: SessionDep, settings: SettingsDep) -> list[Sett
 @router.get("/notification-types", responses=error_responses(401, 403, 507))
 async def list_notification_types(settings: SettingsDep) -> list[notification_types.NotificationTypeOut]:
     return [notification_types.NotificationTypeOut(id=key, label=label)
-            for key, label in notification_types.catalog(settings.extensions_dir).items()]
+            for key, label in _notification_catalog(settings).items()]
 
 
 _OWNER_ONLY: dict[str, tuple[str, str]] = {
+    "security.deny_patterns": (
+        "Nur der Inhaber darf die Sperrmuster ändern.",
+        "Die eigenen Sperrmuster ändert nur der Inhaber (Owner).",
+    ),
     # Wer hier einträgt, entscheidet, wessen Angaben zur Absender-Adresse gelten (Sperre, Protokoll, HTTPS).
     trusted_proxies_service.SETTING_KEY: (
         "Nur der Inhaber darf die Proxy-Liste ändern.",
@@ -321,7 +365,9 @@ async def _confirm_owner(
     Antwort. `None` heißt bestätigt. Erst aufrufen, wenn der Wert geprüft ist, sonst kostet eine Ablehnung einen Code."""
     if not password:
         raise CodedHTTPException(status.HTTP_403_FORBIDDEN, OWNER_PASSWORD_REQUIRED, OWNER_PASSWORD_MISSING_CODE)
+    password_hash = user.password_hash
     await confirm_current_password(request, session, user, password, action)
+    user = await recheck_owner_confirmation(request, session, user.id, password_hash)
     try:
         await confirm_current_totp(request, session, settings, user, code, action)
     except TotpMissing as exc:
@@ -366,9 +412,11 @@ async def put_setting(
     key: Literal[
         "autonomy.mode", "autonomy.max_risk", "security.deny_patterns", "maintenance.windows",
         "system.timezone", "audit.retention_days", "jobs.run_retention_days", "notifications.retention_days",
-        "hosts.reachability.enabled", "hosts.reachability.interval_minutes", "system.update_check.enabled",
+        "hosts.reachability.enabled", "hosts.reachability.interval_minutes",
+        "hosts.reachability.ping_enabled", "hosts.reachability.loss_percent", "system.update_check.enabled",
         "system.update_check.channel", "system.update_check.auto_security", "ssh.confirm_new_host_keys",
-        "system.trusted_proxies", "notifications.push_types",
+        "system.trusted_proxies", "notifications.push_types", "hosts.reboots.enabled", "hosts.reboots.severity",
+        "hosts.metrics_alerts.enabled", "hosts.metrics_alerts.timeout_minutes",
     ],
     payload: SettingIn,
     request: Request,
@@ -380,10 +428,17 @@ async def put_setting(
     _validate(key, payload.value)
     value = payload.value
     if key == notification_types.SETTING_KEY:
-        types = notification_types.catalog(settings.extensions_dir)
+        types = _notification_catalog(settings)
+        allowed = set(types)
+        if value.keys() - allowed:
+            stored = await settings_service.get_global(session, key)
+            if isinstance(stored, dict):
+                allowed.update(stored)
+            if not edition_of(settings).choose_modules and value.keys() - allowed:
+                allowed.update(notification_types.catalog(settings.extensions_dir))
         normalized = {}
         for kind, preference in value.items():
-            if kind not in types:
+            if kind not in allowed:
                 raise HTTPException(status_code=422, detail=f"Unbekannte Meldungsart: {kind}.")
             try:
                 normalized[kind] = notification_types.PushPreference.model_validate(preference).model_dump()

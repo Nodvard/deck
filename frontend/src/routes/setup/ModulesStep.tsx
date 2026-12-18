@@ -1,10 +1,10 @@
 /**
  * Assistent, Schritt „Was willst du nutzen?“: die installierten Module als Kacheln mit Schalter.
  * Ein Klick schaltet das Modul ein oder aus (`POST /extensions/{id}/enable|disable`, dieselben
- * Endpunkte wie Einstellungen -> Erweiterungen). Kein Modul ist Pflicht.
+ * Endpunkte wie Einstellungen → Erweiterungen).
  *
  * Gruppe und Reihenfolge kommen aus dem Manifest der Module (`category`, `sort_order`, siehe
- * `lib/moduleGroups.ts`); der Kern kennt kein Modul beim Namen. Die Angaben, die ein Modul braucht
+ * `lib/moduleGroups.ts`). Die Angaben, die ein Modul braucht
  * (Adressen, Zugangsdaten), kommen erst danach unter Einstellungen -> Erweiterungen -- die Kachel sagt es.
  */
 import { AlertTriangle } from "lucide-react";
@@ -14,6 +14,7 @@ import { BetaBadge, BetaExplainer, isBeta } from "../../components/BetaBadge";
 import { Icon } from "../../components/Icon";
 import { api } from "../../lib/api";
 import { extensionErrorText } from "../../lib/extensionError";
+import { confirmExtensionPermissions, extensionEnablePayload } from "../../lib/extensionPermissions";
 import { forEveryone, groupModules } from "../../lib/moduleGroups";
 import { Button, NoticeLine, Toggle, errorText, type Notice } from "../settings/ui";
 import { StepNav } from "./StepNav";
@@ -34,6 +35,7 @@ interface ExtensionRow {
   stage?: string;
   /** Nur bei eingeschalteten Modulen: Pflichtangaben fehlen. */
   needs_setup?: boolean;
+  pending_permissions?: string[];
 }
 
 /**
@@ -59,15 +61,17 @@ export function shortDescription(text: string | null): string {
 
 /**
  * Für eine Ausgabe mit festen Modulen (Nodvard Dock): schaltet jedes installierte Modul ein, das aus ist. `false`, wenn
- * die Liste nicht lädt oder ein Modul nicht startet; dann soll der Schritt mit den Modulen den Grund zeigen.
+ * Rechte offen sind, die Liste nicht lädt oder ein Modul nicht startet.
  */
-export async function switchOnAllModules(): Promise<boolean> {
+export async function switchOnAllModules(requiredModule: string): Promise<boolean> {
   try {
     const rows = forEveryone(await api.get<ExtensionRow[]>("/extensions"));
-    if (rows.some((r) => r.state === "error")) return false;
+    const required = rows.find((r) => r.id === requiredModule);
+    if (required?.state !== "enabled" && required?.state !== "disabled") return false;
+    if (rows.some((r) => r.state === "error" || r.pending_permissions?.length)) return false;
     for (const ext of rows.filter((r) => r.state === "disabled")) {
-      const result = await api.post<Partial<ExtensionRow> | undefined>(`/extensions/${ext.id}/enable`);
-      if (result?.state && result.state !== "enabled") return false;
+      const result = await api.post<ExtensionRow>(`/extensions/${ext.id}/enable`);
+      if (result?.state !== "enabled") return false;
     }
     return true;
   } catch {
@@ -75,17 +79,23 @@ export async function switchOnAllModules(): Promise<boolean> {
   }
 }
 
-export function ModulesStep({ onBack, onNext }: { onBack: () => void; onNext: () => void }) {
+export function ModulesStep({ onBack, onNext, requiredModule }: {
+  onBack: () => void;
+  onNext: () => void;
+  requiredModule?: string;
+}) {
   const [rows, setRows] = useState<ExtensionRow[] | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
 
   async function load() {
+    setLoadError(null);
     try {
       setRows(await api.get<ExtensionRow[]>("/extensions"));
     } catch (err) {
-      setRows((old) => old ?? []);
-      setNotice({ kind: "error", text: `Die Module konnten nicht geladen werden: ${errorText(err)}` });
+      setRows(null);
+      setLoadError(`Die Module konnten nicht geladen werden: ${errorText(err)}`);
     }
   }
   useEffect(() => { void load(); }, []);
@@ -94,8 +104,15 @@ export function ModulesStep({ onBack, onNext }: { onBack: () => void; onNext: ()
     const label = ext.name ?? ext.id;
     setBusyId(ext.id);
     setNotice(null);
+    if (enable && !(await confirmExtensionPermissions(label, ext.pending_permissions))) {
+      setBusyId(null);
+      return;
+    }
     try {
-      const result = await api.post<Partial<ExtensionRow> | undefined>(`/extensions/${ext.id}/${enable ? "enable" : "disable"}`);
+      const result = await api.post<Partial<ExtensionRow> | undefined>(
+        `/extensions/${ext.id}/${enable ? "enable" : "disable"}`,
+        enable ? extensionEnablePayload(ext.pending_permissions) : undefined,
+      );
       // Der Server antwortet auch dann mit 200, wenn das Modul beim Starten scheitert (state "error").
       if (enable && result?.state && result.state !== "enabled") {
         setNotice({ kind: "error", text: `„${label}“ ließ sich nicht einschalten${result.last_error ? `: ${extensionErrorText(result.last_error)}` : "."}` });
@@ -111,15 +128,24 @@ export function ModulesStep({ onBack, onNext }: { onBack: () => void; onNext: ()
   const groups = useMemo(() => groupModules(forEveryone(rows ?? [])), [rows]);
   const enabledCount = (rows ?? []).filter((r) => r.state === "enabled").length;
   const needSetup = (rows ?? []).filter((r) => r.state === "enabled" && r.needs_setup).length;
+  const canContinue = !requiredModule || (busyId === null && rows?.some(
+    (r) => r.id === requiredModule && r.state === "enabled" && !r.pending_permissions?.length,
+  ));
 
   return (
     <div data-testid="setup-modules">
       <p className="mb-4 text-sm text-white/70">
-        Wähle die Module, die du nutzen möchtest, mit einem Klick auf den Schalter. Kein Modul ist Pflicht, und alles lässt sich später
-        unter Einstellungen → Erweiterungen ändern. Ausgeschaltete Module verschwinden aus dem Menü.
+        {requiredModule
+          ? "Schalte Docker ein, um mit der Einrichtung von Nodvard Dock fortzufahren."
+          : "Wähle die Module, die du nutzen möchtest, mit einem Klick auf den Schalter. Kein Modul ist Pflicht, und alles lässt sich später unter Einstellungen → Erweiterungen ändern. Ausgeschaltete Module verschwinden aus dem Menü."}
       </p>
       <NoticeLine notice={notice} />
-      {rows === null ? (
+      {loadError ? (
+        <>
+          <NoticeLine notice={{ kind: "error", text: loadError }} />
+          <Button onClick={() => void load()}>Erneut versuchen</Button>
+        </>
+      ) : rows === null ? (
         <p className="text-sm text-white/50">Lade …</p>
       ) : rows.length === 0 ? (
         <p className="rounded-lg border border-white/10 p-3 text-sm text-white/60">Es sind keine Module installiert.</p>
@@ -165,7 +191,7 @@ export function ModulesStep({ onBack, onNext }: { onBack: () => void; onNext: ()
                         </span>
                         <Toggle
                           checked={enabled}
-                          disabled={busyId !== null || unusable}
+                          disabled={busyId !== null || unusable || (enabled && ext.id === requiredModule)}
                           label={`${label} ${enabled ? "ausschalten" : "einschalten"}`}
                           onChange={(v) => void toggle(ext, v)}
                         />
@@ -190,7 +216,9 @@ export function ModulesStep({ onBack, onNext }: { onBack: () => void; onNext: ()
       </p>
 
       <StepNav onBack={onBack}>
-        <Button variant="primary" onClick={onNext}>{enabledCount > 0 ? "Weiter" : "Überspringen"}</Button>
+        <Button variant="primary" disabled={!canContinue} onClick={onNext}>
+          {requiredModule || enabledCount > 0 ? "Weiter" : "Überspringen"}
+        </Button>
       </StepNav>
     </div>
   );

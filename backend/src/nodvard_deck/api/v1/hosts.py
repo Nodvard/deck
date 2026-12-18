@@ -5,16 +5,17 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
-import math
 import re
+import sqlite3
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
 import asyncssh
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
-from nodvard_sdk import Actor, ActionRequest, GateOutcome, HostProvider, Risk
+from nodvard_sdk import ActionRequest, ActionSpec, Actor, GateOutcome, HostProvider, Risk
 from nodvard_sdk.errors import error_message
+from nodvard_sdk.types import public_guest_metadata
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -22,7 +23,13 @@ from sqlalchemy.exc import IntegrityError
 from ...core import gate as gate_service
 from ...core import ssh, ssh_retry
 from ...core.error_text import describe_connection_error, is_expected_connection_error
-from ...core.metrics_history import metrics_provider_owner, resolve_metrics_provider
+from ...core.metrics_history import (
+    get_metrics_collector,
+    guest_metrics_fallback,
+    metrics_provider_owner,
+    resolve_metrics_provider,
+    without_filesystem_metrics,
+)
 from ...core.schema_check import SchemaError, check_value
 from ...db.session import release_connection
 from ...ext.runtime import get_extension_runtime
@@ -32,6 +39,7 @@ from ...services import extensions as extensions_service
 from ...services import hosts as hosts_service
 from ...services.actor_labels import load_user_labels, raw_actor
 from ...services.auth import user_has_permission
+from ...services.os_updates import OsUpdateStateOut
 from ..deps import CurrentUser, SessionDep, SettingsDep, require_permission
 from ..models import RequestModel
 from ..responses import error_responses
@@ -41,6 +49,7 @@ from .secrets import SecretConfirm
 
 router = APIRouter(tags=["hosts"])
 logger = logging.getLogger("nodvard_deck.hosts")
+_HISTORY_FALLBACK_TIMEOUT_S = 2
 
 CredentialKind = Literal["ssh_key", "ssh_password", "api_token"]
 
@@ -162,25 +171,22 @@ class HostOut(BaseModel):
     sudo_full_wanted: bool = False
     """Die volle sudo-Regel ist hier gewollt (eigene Befehle mit sudo): „Verbindung prüfen“ und die Übersicht raten dann
     nicht, sie zu entfernen."""
+    os_update: OsUpdateStateOut | None = None
+    """Von einem gekoppelten Nodvard-OS-Gerät gemeldeter, nur lesbarer Update-Zustand."""
 
     @classmethod
     def from_model(cls, host: Host) -> "HostOut":
         default = next((c for c in host.credentials if c.is_default), None)
         placement = host.host_metadata or {}
-        observed_at = placement.get("guest_state_observed_at")
         return cls(
-            metadata=HostMetadataOut(
-                template=placement.get("template") is True,
-                lock=_text_or_none(placement.get("lock")),
-                observed_at=observed_at if isinstance(observed_at, float) and math.isfinite(observed_at) else None,
-                observation=_guest_observation_or_none(placement.get("guest_state_observation")),
-            ),
+            metadata=HostMetadataOut(**public_guest_metadata(placement)),
             category=host_category(host.kind),
             parent_label=_text_or_none(placement.get("parent_label")),
             power_state=_text_or_none(placement.get("power_state")),
             manual_entry=placement.get("manual_entry"),
             gone_since=_time_or_none(placement.get("gone_since")),
             sudo_full_wanted=hosts_service.full_sudo_wanted(host),
+            os_update=_os_update_or_none(placement.get(hosts_service.OS_UPDATE_KEY), host.address),
             login_ok_at=hosts_service.login_confirmed_at(host, default),
             managed_tags=[t.tag for t in host.tags if t.managed_by_ext_id is not None],
             credential=(
@@ -204,20 +210,20 @@ def _text_or_none(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _guest_observation_or_none(value: object) -> GuestObservationOut | None:
-    if isinstance(value, dict):
-        source = _text_or_none(value.get("source"))
-        order = value.get("order")
-        if source is not None and type(order) is int and 0 < order < 2**53:
-            return GuestObservationOut(source=source, order=order)
-    return None
-
-
 def _time_or_none(value: object) -> datetime | None:
     if not isinstance(value, str):
         return None
     try:
         return datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _os_update_or_none(value: object, address: str) -> OsUpdateStateOut | None:
+    if not isinstance(value, dict) or value.get("_host_address", address) != address:
+        return None
+    try:
+        return OsUpdateStateOut.model_validate(value)
     except ValueError:
         return None
 
@@ -307,6 +313,8 @@ class HostCreate(RequestModel):
 class HostUpdate(RequestModel):
     display_name: str | None = None
     address: str | None = None
+    confirm_reachability_address: bool = False
+    """Bestätigt die mitgesendete Adresse eines Proxmox-Gasts auch bei unveränderter Adresse."""
     os_family: str | None = None
     kind: str | None = None
     enabled: bool | None = None
@@ -554,9 +562,19 @@ async def patch_host(
     before = await session.get(Host, host_id)
     if before is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unbekannter Host.")
+    if (
+        payload.confirm_reachability_address and payload.address is not None
+        and not hosts_service.supports_reachability_confirmation(before, kind=payload.kind)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Die Adresse kann zurzeit nicht bestätigt werden. Prüfe, ob die zuständige Erweiterung aktiv ist.",
+        )
     old = {key: getattr(before, key) for key in ("display_name", "address", "os_family", "kind", "enabled", "is_managed")}
     old["tags"] = _manual_tags(before)
     old["sudo_full_wanted"] = hosts_service.full_sudo_wanted(before)
+    confirmation_key = hosts_service.MANUAL_REACHABILITY_ADDRESS_KEY
+    old[confirmation_key] = (before.host_metadata or {}).get(confirmation_key)
     password_credentials = {c.id for c in before.credentials if c.kind == "ssh_password"}
     if password_credentials and fields.get("address") is not None and fields["address"] != before.address:
         # Eine neue Adresse löscht die gespeicherten SSH-Passwörter (`forget_address_bound_access`): wie jedes Löschen
@@ -577,10 +595,18 @@ async def patch_host(
     new = {key: getattr(host, key) for key in ("display_name", "address", "os_family", "kind", "enabled", "is_managed")}
     new["tags"] = _manual_tags(host)
     new["sudo_full_wanted"] = hosts_service.full_sudo_wanted(host)
+    new[confirmation_key] = (host.host_metadata or {}).get(confirmation_key)
     changed = {key: {"from": old[key], "to": new[key]} for key in old if old[key] != new[key]}
     removed = len(password_credentials - {c.id for c in host.credentials})
-    if changed:
+    confirmed = (
+        payload.confirm_reachability_address and payload.address is not None
+        and hosts_service.supports_reachability_confirmation(host)
+        and new[confirmation_key] == payload.address
+    )
+    if changed or confirmed:
         detail: dict[str, Any] = {"changed": changed}
+        if confirmed:
+            detail["confirmed_reachability_address"] = new[confirmation_key]
         if removed:
             detail["password_credentials_removed"] = removed
         await _audit(session, user, "host.updated", target_id=host.id, detail=detail)
@@ -738,7 +764,7 @@ async def get_host_status(host_id: str, session: SessionDep, settings: SettingsD
     dependencies=[Depends(require_permission("hosts.read"))],
     responses=error_responses(401, 403, 404, 502, 503, 507),
 )
-async def get_host_metrics(host_id: str, session: SessionDep) -> HostMetricsOut:
+async def get_host_metrics(host_id: str, session: SessionDep, user: CurrentUser) -> HostMetricsOut:
     """Momentaufnahme der Messwerte eines Servers über seinen `MetricsProvider` (404 ohne Anbieter), keine Historie."""
     # Kein "proxmox" im Kern: der Endpunkt kennt nur das Protokoll, nie eine konkrete Extension.
     host = await session.get(Host, host_id)
@@ -751,10 +777,17 @@ async def get_host_metrics(host_id: str, session: SessionDep) -> HostMetricsOut:
     if provider is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Kein MetricsProvider für diesen Host registriert.")
 
+    fallback = guest_metrics_fallback(sdk_host, provider)
+    if fallback is not None:
+        metadata = sdk_host.metadata
+        power_state = get_metrics_collector().power_state(host_id, metadata)
+        if power_state != metadata.get("power_state"):
+            sdk_host = sdk_host.model_copy(update={"metadata": {**metadata, "power_state": power_state}})
+
     from ...db import utcnow
 
-    try:
-        owner = metrics_provider_owner(provider)
+    async def sample(source: Any) -> dict[str, float]:
+        owner = metrics_provider_owner(source)
         if owner is None:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Kein eindeutiger MetricsProvider registriert.",
@@ -762,7 +795,15 @@ async def get_host_metrics(host_id: str, session: SessionDep) -> HostMetricsOut:
         with gate_service.authorized_ssh(
             host_id, operations=frozenset({"command"}), ext_id=owner,
         ):
-            values = await provider.sample(sdk_host)
+            return await source.sample(sdk_host)
+
+    try:
+        try:
+            values = await sample(provider)
+        except Exception as exc:
+            if fallback is None or not is_expected_connection_error(exc):
+                raise
+            values = await sample(fallback)
     except Exception as exc:  # noqa: BLE001 - nur "Server nicht erreichbar" wird zur sauberen Antwort, alles andere bleibt ein Fehler
         if not is_expected_connection_error(exc):
             raise
@@ -771,6 +812,8 @@ async def get_host_metrics(host_id: str, session: SessionDep) -> HostMetricsOut:
         reason = describe_connection_error(exc, address=host.address)
         logger.info("host_metrics_unreachable host=%s reason=%s", host_id, reason)
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=reason) from exc
+    if not user_has_permission(user, "hosts.execute"):
+        values = without_filesystem_metrics(values)
     return HostMetricsOut(values=values, sampled_at=utcnow())
 
 
@@ -788,31 +831,49 @@ def _percent(used: float | None, total: float | None) -> float | None:
 async def get_hosts_latest_metrics(session: SessionDep) -> HostsLatestMetricsOut:
     """Letzte Messwerte ALLER Server in einer Abfrage, für die Auslastungs-Karten im Cockpit. Nur Server mit einem Wert
     der letzten `LATEST_WINDOW_S` Sekunden stehen drin, `stale` ab `STALE_AFTER_S`."""
-    # Liest nur, was der Sammler (alle 30 s) schon hat: den Verlauf in `metrics.db` und den aktuellen Wert der Hosts mit
-    # eigener Anbieter-Historie. Das Cockpit löst so keine Messung aus und wird mit mehr Servern nicht langsamer.
+    # Das Cockpit liest gesammelte Messwerte und feste Beispielwerte.
     import time as _time
 
-    from ...core.metrics_history import LATEST_WINDOW_S, STALE_AFTER_S, get_metrics_collector
+    from ...core.demo_seed import still_demo_hosts
+    from ...core.metrics_history import LATEST_WINDOW_S, STALE_AFTER_S, demo_latest_metrics
 
-    host_ids = list((await session.execute(select(Host.id).where(Host.enabled.is_(True)))).scalars().all())
+    collector = get_metrics_collector()
+    enabled = (await session.execute(select(Host.id, Host.host_metadata).where(Host.enabled.is_(True)))).all()
+    host_ids = []
+    for host_id, metadata in enabled:
+        metadata = metadata or {}
+        if not metadata.get("gone_since") and collector.power_state(host_id, metadata) not in ("stopped", "paused"):
+            host_ids.append(host_id)
     aliases = (await session.execute(select(HostMerge.source_id, HostMerge.host_id).where(HostMerge.host_id.in_(host_ids)))).all()
     metric_ids = host_ids + [source_id for source_id, _ in aliases]
     now = int(_time.time())
-    collector = get_metrics_collector()
     found = await asyncio.to_thread(collector.store.latest, metric_ids, now, max_age_s=LATEST_WINDOW_S)
     for host_id, values in collector.current(metric_ids, now, max_age_s=LATEST_WINDOW_S).items():
-        found.setdefault(host_id, values)
+        stored = found.setdefault(host_id, {})
+        for metric, sample in values.items():
+            if metric not in stored or sample[0] > stored[metric][0]:
+                stored[metric] = sample
     for source_id, host_id in aliases:
         for metric, sample in found.pop(source_id, {}).items():
             values = found.setdefault(host_id, {})
             if metric not in values or sample[0] > values[metric][0]:
                 values[metric] = sample
+    examples = await still_demo_hosts(session)
+    if examples:
+        for host_id, values in demo_latest_metrics(
+            (hosts_service.host_to_sdk(host) for host in examples if host.enabled), now,
+        ).items():
+            found.setdefault(host_id, values)
     out: dict[str, HostLatestMetricsOut] = {}
     for host_id, values in found.items():
         at = max(ts for ts, _ in values.values())
-        v = {name: value for name, (_, value) in values.items()}
-        cpu = v.get("cpu_percent")
         age = max(0, now - at)
+        stale = age > STALE_AFTER_S
+        v = {
+            name: value for name, (timestamp, value) in values.items()
+            if stale or now - timestamp <= STALE_AFTER_S
+        }
+        cpu = v.get("cpu_percent")
         out[host_id] = HostLatestMetricsOut(
             cpu=None if cpu is None else round(min(100.0, max(0.0, cpu)), 1),
             mem=_percent(v.get("mem_used_bytes"), v.get("mem_total_bytes")),
@@ -820,7 +881,7 @@ async def get_hosts_latest_metrics(session: SessionDep) -> HostsLatestMetricsOut
             mem_used_bytes=v.get("mem_used_bytes"), mem_total_bytes=v.get("mem_total_bytes"),
             disk_used_bytes=v.get("root_used_bytes"), disk_total_bytes=v.get("root_total_bytes"),
             uptime_s=v.get("uptime_s"),
-            at=datetime.fromtimestamp(at, UTC), age_s=age, stale=age > STALE_AFTER_S,
+            at=datetime.fromtimestamp(at, UTC), age_s=age, stale=stale,
         )
     return HostsLatestMetricsOut(hosts=out, stale_after_s=STALE_AFTER_S)
 
@@ -832,6 +893,11 @@ class HostMetricsHistoryOut(BaseModel):
     timestamps: list[int]
     series: dict[str, list[float | None]]
     max: dict[str, list[float | None]] = Field(default_factory=dict)
+    ping_available_latest: float | None = None
+    """Letzter Ping-Zustand im Zeitraum: -1 ausgeschaltet, 0 keine Messung möglich, 1 gemessen."""
+    ping_error_latest: Literal["unresolved", "timeout"] | None = None
+    unavailable_sources: list[Literal["provider", "lattice"]] = Field(default_factory=list)
+    includes_provider_history: bool = Field(default=False, exclude_if=lambda included: not included)
 
 
 @router.get(
@@ -839,12 +905,33 @@ class HostMetricsHistoryOut(BaseModel):
     dependencies=[Depends(require_permission("hosts.read"))],
     responses=error_responses(401, 403, 404, 422, 502, 507),
 )
-async def get_host_metrics_history(host_id: str, session: SessionDep, range: str = "1h") -> HostMetricsHistoryOut:  # noqa: A002 - Query-Name
-    """Verlauf für die Diagramme der Server-Seite: vom Anbieter (`MetricsProvider.history()`, z. B. Proxmox-RRD),
-    sonst vom eigenen Sammler (`core/metrics_history.py`)."""
+async def get_host_metrics_history(
+    host_id: str, session: SessionDep, user: CurrentUser, range: str = "1h",  # noqa: A002 - Query-Name
+    include_partial: bool = False,
+) -> HostMetricsHistoryOut:
+    """Verlauf vom Anbieter oder aus eigenen Messungen, bei Linux-Gästen bei Bedarf ergänzt."""
     import time as _time
 
-    from ...core.metrics_history import RANGES, get_metrics_collector
+    from ...core.metrics_history import RANGES, combine_history
+
+    def response(
+        source: Literal["provider", "lattice"], data: dict[str, Any], *, includes_provider_history: bool = False,
+    ) -> HostMetricsHistoryOut:
+        out = HostMetricsHistoryOut(range=range, source=source, includes_provider_history=includes_provider_history, **data)
+        if not user_has_permission(user, "hosts.execute"):
+            out.series = without_filesystem_metrics(out.series)
+            out.max = without_filesystem_metrics(out.max)
+        return out
+
+    def provider_response(data: dict[str, Any], local: dict[str, Any] | None) -> HostMetricsHistoryOut:
+        if local is None:
+            return response("provider", {**data, "unavailable_sources": ["lattice"]})
+        _merge_reachability_history(data, local)
+        return response("provider", {
+            **data,
+            "ping_available_latest": local["ping_available_latest"],
+            "ping_error_latest": local["ping_error_latest"],
+        })
 
     if range not in RANGES:
         raise HTTPException(status_code=422, detail=f"Zeitraum: {', '.join(RANGES)}.")
@@ -854,36 +941,115 @@ async def get_host_metrics_history(host_id: str, session: SessionDep, range: str
     sdk_host = hosts_service.host_to_sdk(host)
     aliases = list((await session.execute(select(HostMerge.source_id).where(HostMerge.host_id == host.id))).scalars())
     await release_connection(session)
-    provider = await resolve_metrics_provider(sdk_host, host.provider_ext_id)
-    if provider is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Kein MetricsProvider für diesen Host registriert.")
+    provider = await resolve_metrics_provider(sdk_host, sdk_host.provider_ext_id)
     history = getattr(provider, "history", None)
+    fallback = getattr(guest_metrics_fallback(sdk_host, provider), "history", None) if history is None else None
+    collector = get_metrics_collector()
+    now = int(_time.time())
+    local_error = None
+    try:
+        local = await asyncio.to_thread(
+            collector.store.query_hosts, host_id, aliases, range, now,
+            interval_s=max(collector.interval_s, 1), raw_retention_s=collector.raw_retention_s,
+        )
+    except (OSError, sqlite3.Error) as exc:
+        if history is None and fallback is None:
+            raise
+        logger.warning("metrics_history_store_unavailable")
+        local = None
+        local_error = exc
+
     if history is not None:
         try:
             data = await history(sdk_host, range)
         except Exception as exc:  # noqa: BLE001 - Anbieter-Fehler ist kein Server-Fehler
+            if include_partial and local is not None and (
+                local["ping_available_latest"] is not None
+                or any(
+                    value is not None
+                    for metric, series in local["series"].items() if metric.startswith(("ping_", "port_"))
+                    for value in series
+                )
+            ):
+                return response("lattice", {**local, "unavailable_sources": ["provider"]})
             raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=error_message(exc, "Verlauf nicht abrufbar.")) from None
-        return HostMetricsHistoryOut(range=range, source="provider", **data)
-    collector = get_metrics_collector()
-    data = await asyncio.to_thread(
-        collector.store.query_hosts, host.id, aliases, range, int(_time.time()),
-        interval_s=max(collector.interval_s, 1), raw_retention_s=collector.raw_retention_s,
-    )
-    return HostMetricsHistoryOut(range=range, source="lattice", **data)
+        return provider_response(data, local)
+    if fallback is not None:
+        try:
+            async with asyncio.timeout(_HISTORY_FALLBACK_TIMEOUT_S):
+                provider_data = await fallback(sdk_host, range)
+        except Exception:  # noqa: BLE001 - eigene Messungen bleiben verfügbar
+            logger.debug("host_metrics_history_fallback_unavailable host=%s", host_id)
+        else:
+            if provider_data["series"]:
+                if local is None or not any(value is not None for series in local["series"].values() for value in series):
+                    return provider_response(provider_data, local)
+                combined = combine_history(local, provider_data, range, now)
+                if combined is not None:
+                    return response("lattice", combined, includes_provider_history=True)
+    if local is None:
+        assert local_error is not None
+        raise local_error
+    if provider is None and not local["series"] and local["ping_available_latest"] is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Kein MetricsProvider für diesen Host registriert.")
+    return response("lattice", local)
 
 
-async def _resolve_action_spec(host: Host, action_type: str) -> Any | None:
-    """Zuerst der generische Katalog (dort steht `shell.exec` von `terminal`), dann der `HostProvider` des Hosts."""
-    runtime = get_extension_runtime()
-    entry = runtime.actions.get(action_type)
-    if entry is not None:
-        return entry[1] if _offered_for(entry[1], host) else None
-    if host.provider_ext_id:
-        provider = runtime.capabilities.provided_by(HostProvider, host.provider_ext_id)
-        if provider is not None:
-            for spec in await provider.host_actions(host.provider_ref):
-                if spec.action_type == action_type:
-                    return spec
+def _merge_reachability_history(data: dict, local: dict) -> None:
+    provider_times = data["timestamps"]
+    step = data["step_s"] if provider_times and data["step_s"] > 0 else local["step_s"]
+    origin = provider_times[0] if provider_times else 0
+    aligned_times = [ts - (ts - origin) % step for ts in local["timestamps"]]
+    means = {}
+    maxima = {}
+    for metric, values in local["series"].items():
+        if not metric.startswith(("ping_", "port_")):
+            continue
+        buckets: dict[int, list[float]] = {}
+        peaks: dict[int, list[float]] = {}
+        for bucket, value, peak in zip(aligned_times, values, local["max"][metric], strict=True):
+            if value is not None:
+                buckets.setdefault(bucket, []).append(value)
+                if peak is not None:
+                    peaks.setdefault(bucket, []).append(peak)
+        if buckets:
+            means[metric] = {ts: sum(samples) / len(samples) for ts, samples in buckets.items()}
+            maxima[metric] = {ts: max(samples) for ts, samples in peaks.items()}
+    if not means:
+        return
+
+    # Das lokale Raster enthält auch Lücken zwischen Messungen, selbst wenn kein RRD-Punkt dafür vorliegt.
+    missing_times = set(aligned_times).difference(provider_times)
+    axis = sorted(set(provider_times) | missing_times) if missing_times else provider_times
+    data["step_s"] = step
+    data["timestamps"] = axis
+    for field, local_values in (("series", means), ("max", maxima)):
+        columns = data.setdefault(field, {})
+        if axis is not provider_times:
+            for metric, values in columns.items():
+                by_time = dict(zip(provider_times, values, strict=True))
+                columns[metric] = [by_time.get(ts) for ts in axis]
+        columns.update({metric: [values.get(ts) for ts in axis] for metric, values in local_values.items()})
+
+
+async def _provider_action_specs(host: Host) -> list[ActionSpec]:
+    if host.provider_ext_id is None:
+        return []
+    provider = get_extension_runtime().capabilities.provided_by(HostProvider, host.provider_ext_id)
+    if provider is None:
+        return []
+    return [spec for spec in await provider.host_actions(host.provider_ref) if spec.host_bound]
+
+
+async def _resolve_action_spec(host: Host, action_type: str) -> tuple[str, ActionSpec] | None:
+    owner = host.provider_ext_id
+    if owner is not None:
+        for spec in await _provider_action_specs(host):
+            if spec.action_type == action_type:
+                return owner, spec
+    entry = get_extension_runtime().actions.get(action_type)
+    if entry is not None and _offered_for(entry[1], host):
+        return entry
     return None
 
 
@@ -907,18 +1073,16 @@ async def list_host_actions(host_id: str, session: SessionDep) -> list[ActionSpe
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unbekannter Host.")
 
     runtime = get_extension_runtime()
-    specs = [ActionSpecOut.from_spec(s) for s in runtime.actions.all_host_bound() if _offered_for(s, host)]
-    if host.provider_ext_id:
-        provider = runtime.capabilities.provided_by(HostProvider, host.provider_ext_id)
-        if provider is not None:
-            await release_connection(session)
-            known = {s.action_type for s in specs}
-            specs.extend(
-                ActionSpecOut.from_spec(s, source="host")
-                for s in await provider.host_actions(host.provider_ref)
-                if s.action_type not in known
-            )
-    return specs
+    provider_specs: list[ActionSpec] = []
+    if host.provider_ext_id is not None:
+        await release_connection(session)
+        provider_specs = await _provider_action_specs(host)
+    provider_types = {spec.action_type for spec in provider_specs}
+    specs = [
+        ActionSpecOut.from_spec(spec) for spec in runtime.actions.all_host_bound()
+        if spec.action_type not in provider_types and _offered_for(spec, host)
+    ]
+    return specs + [ActionSpecOut.from_spec(spec, source="host") for spec in provider_specs]
 
 
 CATEGORY_ORDER = {"control": 0, "monitoring": 1, "services": 2, "data": 3, "settings": 4}
@@ -992,12 +1156,13 @@ async def trigger_host_action(
 
     # Die Aktion kann beim Anbieter nachgeschlagen werden, noch vor der Rechteprüfung.
     await release_connection(session)
-    spec = await _resolve_action_spec(host, action_type)
-    if spec is None:
+    resolved = await _resolve_action_spec(host, action_type)
+    if resolved is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Aktion '{action_type}' ist auf diesem Host nicht verfügbar.",
         )
+    executor_ext_id, spec = resolved
 
     required_permissions = spec.permissions or ["hosts.execute"]
     for perm in required_permissions:
@@ -1025,7 +1190,8 @@ async def trigger_host_action(
         correlation_id=payload.correlation_id,
     )
     decision = await gate_service.propose(
-        session, ext_id="core", request=request, command_field=spec.command_field,
+        session, ext_id="core", request=request, command_field=spec.command_field, spec=spec,
+        executor_ext_id=executor_ext_id,
         require_confirmation=spec.require_confirmation,
         wait_s=gate_service.WAIT_S if wait is None else min(wait, gate_service.WAIT_S),
     )

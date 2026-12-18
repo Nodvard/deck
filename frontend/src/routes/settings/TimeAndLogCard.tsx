@@ -7,6 +7,7 @@ import { useMemo, useState } from "react";
 
 import { api } from "../../lib/api";
 import { setDeckTimezone } from "../../lib/deckTimezone";
+import { useEdition } from "../../state/edition";
 import { TimezonePicker } from "./TimezonePicker";
 import { Button, Card, Field, NoticeLine, errorText, inputClass, type Notice } from "./ui";
 
@@ -26,6 +27,7 @@ interface SettingRow {
 }
 
 export function TimeAndLogCard({ settings }: { settings: SettingRow[] }): JSX.Element {
+  const edition = useEdition();
   const stored = useMemo(() => Object.fromEntries(settings.map((r) => [r.key, r.value])), [settings]);
   const savedZone = typeof stored["system.timezone"] === "string" ? (stored["system.timezone"] as string) : "Europe/Berlin";
   const savedDays = typeof stored["audit.retention_days"] === "number" ? (stored["audit.retention_days"] as number) : 90;
@@ -104,7 +106,9 @@ export function TimeAndLogCard({ settings }: { settings: SettingRow[] }): JSX.El
           <p className="mb-1.5 text-sm text-white/70">Zeitzone</p>
           <TimezonePicker value={zone} savedZone={saved.zone} onChange={setZone} collapsible />
           <p className="mt-2 text-xs text-white/40">
-            Gilt für alle Zeitpläne (auch die der Erweiterungen, z. B. das Morgen-Briefing) und die Wartungsfenster.
+            {edition.choose_modules
+              ? "Gilt für alle Zeitpläne (auch die der Erweiterungen, z. B. das Morgen-Briefing) und die Wartungsfenster."
+              : "Gilt für alle Zeitpläne und Wartungsfenster."}{" "}
             Protokoll und Meldungen zeigen weiterhin die Uhrzeit deines Geräts. Bei einem Wechsel der Zone
             schiebt sich jeder Lauf auf dieselbe Uhrzeit in der neuen Zone; rund um die Zeitumstellung kann ein Lauf
             einmal ausfallen oder doppelt laufen.

@@ -10,7 +10,7 @@ td.machine-empty-metrics { display: none; }
 }
 
 @media (orientation: landscape) and (max-height: 480px) {
-  .app-header { height: 2.75rem; }
+  .app-header { height: 2.75rem; --vard-button-height: 2.5rem; }
   .demo-banner { padding-top: 0.25rem; padding-bottom: 0.25rem; }
   .demo-banner[data-expanded="false"] > :not(.demo-banner-summary) { display: none; }
   .demo-banner-summary { display: flex; }

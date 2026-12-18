@@ -3,6 +3,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 
 import { API, proposeAndApprove } from "./api";
 import { Fail2banSettings } from "./Fail2banSettings";
+import { ROOT_ACCESS_MESSAGE } from "./ServerSetupLink";
 
 vi.mock("./api", async (original) => ({ ...await original<typeof import("./api")>(), proposeAndApprove: vi.fn() }));
 
@@ -28,6 +29,14 @@ async function open(canManage = true, hostId = "h1", onSaved = vi.fn()) {
   await screen.findByLabelText("Versuche");
   return onSaved;
 }
+
+it("führt bei einem Rechtefehler beim Lesen zur Einrichtung", async () => {
+  vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({ detail: ROOT_ACCESS_MESSAGE }), { status: 400 }));
+  render(<Fail2banSettings hostId="h1" canManage onSaved={vi.fn()} />);
+  fireEvent.click(screen.getByRole("button", { name: "Fail2ban-Einstellungen" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(ROOT_ACCESS_MESSAGE);
+  expect(screen.getByRole("link", { name: "Zugang einrichten" })).toHaveAttribute("href", "/settings/hosts");
+});
 
 it("lädt je Server nur lesend und zeigt Pflicht-Jail und feste SSH-Ausnahme", async () => {
   await open(true, "server-2");

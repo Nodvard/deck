@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 from http import HTTPStatus
-from typing import Any
+from typing import Annotated, Any
 from typing import Literal
+from uuid import UUID
 
 from contextlib import AsyncExitStack, aclosing
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi import status as http_status
 from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
@@ -20,7 +21,7 @@ from nodvard_sdk import (
     Risk,
 )
 from nodvard_sdk.errors import error_message
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from . import commands
 from .bot_status import BotStatus
@@ -36,6 +37,8 @@ from .templates import TEMPLATES
 from .watch import BotWatchJob
 
 __all__ = ["BotStore", "setup_bots"]
+
+_CorrelationId = Annotated[UUID | None, Header(alias="X-Action-Correlation-ID")]
 
 
 def _responses(*codes: int) -> dict[int | str, dict[str, Any]]:
@@ -65,6 +68,7 @@ class _DeleteIn(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     remove_data: bool
+    creation_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
 
 
 class _ImportIn(BaseModel):
@@ -171,7 +175,9 @@ async def setup_bots(ctx: ExtensionContext, store: BotStore) -> None:
         return {"ok": True, "docker_version": found.docker_version}
 
     @act.post("/bots", status_code=http_status.HTTP_202_ACCEPTED, responses=_responses(404, 409, 422))
-    async def create_bot(payload: _CreateIn, actor: Actor = Depends(ctx.api.current_actor)) -> dict[str, Any]:
+    async def create_bot(
+        payload: _CreateIn, correlation_id: _CorrelationId = None, actor: Actor = Depends(ctx.api.current_actor),
+    ) -> dict[str, Any]:
         body = payload.model_dump()
         try:
             validate_request(body)
@@ -184,7 +190,7 @@ async def setup_bots(ctx: ExtensionContext, store: BotStore) -> None:
             ActionRequest(
                 action_type=CREATE, host_ref=host.id,
                 payload={k: v for k, v in body.items() if k != "host_id"},
-                risk=Risk.MEDIUM, proposed_by=actor,
+                risk=Risk.MEDIUM, proposed_by=actor, correlation_id=str(correlation_id) if correlation_id else None,
                 reason=f"Bot „{payload.name}“ über die Bots-Seite anlegen.",
             ),
             wait_s=REQUEST_WAIT_S,
@@ -214,35 +220,43 @@ async def setup_bots(ctx: ExtensionContext, store: BotStore) -> None:
         entry, _ = await _bot_or_404(bot_id)
         return {"secret_names": secret_names(entry), "remove_data": False}
 
-    async def _propose(bot_id: str, action: str, actor: Actor, remove_data: bool | None = None) -> dict[str, Any]:
+    async def _propose(
+        bot_id: str, action: str, actor: Actor, correlation_id: UUID | None, deletion: _DeleteIn | None = None,
+    ) -> dict[str, Any]:
         entry, host = await _bot_or_404(bot_id)
         label, risk = ACTIONS[action]
         payload: dict[str, Any] = {"bot_id": bot_id}
         reason = f"{label}: „{bot_id}“ über die Bots-Seite."
-        if action == "delete":
-            payload["remove_data"] = remove_data
+        if deletion is not None:
+            payload.update(deletion.model_dump(exclude_none=True))
             names = secret_names(entry)
-            reason += f" Geheimnisse: {', '.join(names) or 'keine'}. Code und Daten " + ("löschen." if remove_data else "behalten.")
+            reason += f" Geheimnisse: {', '.join(names) or 'keine'}. Code und Daten " + ("löschen." if deletion.remove_data else "behalten.")
         decision = await ctx.actions.propose(ActionRequest(
             action_type=f"gameserver.bot_{action}", host_ref=host.id, payload=payload, risk=risk,
-            proposed_by=actor, reason=reason,
+            proposed_by=actor, reason=reason, correlation_id=str(correlation_id) if correlation_id else None,
         ), wait_s=REQUEST_WAIT_S)
         return {"action_id": decision.action_id, "status": decision.status.value, "risk": risk.value}
 
     @act.post("/bots/{bot_id}/delete", status_code=202, responses=_responses(404, 422))
-    async def delete_bot(bot_id: str, payload: _DeleteIn, actor: Actor = Depends(ctx.api.current_actor)) -> dict[str, Any]:
-        return await _propose(bot_id, "delete", actor, payload.remove_data)
+    async def delete_bot(
+        bot_id: str, payload: _DeleteIn, correlation_id: _CorrelationId = None,
+        actor: Actor = Depends(ctx.api.current_actor),
+    ) -> dict[str, Any]:
+        return await _propose(bot_id, "delete", actor, correlation_id, payload)
 
     @act.post("/bots/{bot_id}/{action}", status_code=202, responses=_responses(404, 422))
-    async def operate_bot(bot_id: str, action: Literal["start", "stop", "restart", "apply"], actor: Actor = Depends(ctx.api.current_actor)) -> dict[str, Any]:
-        return await _propose(bot_id, action, actor)
+    async def operate_bot(
+        bot_id: str, action: Literal["start", "stop", "restart", "apply"], correlation_id: _CorrelationId = None,
+        actor: Actor = Depends(ctx.api.current_actor),
+    ) -> dict[str, Any]:
+        return await _propose(bot_id, action, actor, correlation_id)
 
     @act.post("/bots/hosts/{host_id}/search", responses=_responses(404, 422))
-    async def search_bots(host_id: str) -> dict[str, Any]:
+    async def search_bots(host_id: str, missing_base_ok: bool = False) -> dict[str, Any]:
         host = await _bot_host_or_404(host_id)
         try:
             with ctx.exec.read_access(host, timeout_s=60):
-                return {"found": await find_bots(ctx, store, host)}
+                return {"found": await find_bots(ctx, store, host, missing_base_ok=missing_base_ok)}
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 

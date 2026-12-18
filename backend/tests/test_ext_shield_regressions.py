@@ -46,13 +46,72 @@ async def ctx():
     try:
         yield SimpleNamespace(
             db=SimpleNamespace(session=session),
-            exec=SimpleNamespace(run=AsyncMock(), read_access=lambda host: nullcontext()),
+            exec=SimpleNamespace(run=AsyncMock(), read_access=lambda host, **kwargs: nullcontext()),
             settings=SimpleNamespace(core=AsyncMock(return_value=None), get=AsyncMock(return_value={})),
             audit=SimpleNamespace(log=AsyncMock()), notify=SimpleNamespace(send=AsyncMock()),
             ws=SimpleNamespace(broadcast=AsyncMock()),
         )
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity", [None, "server-key-h1"])
+@pytest.mark.parametrize("ending", ["", "@@end\n"])
+async def test_host_status_without_exit_code_requires_complete_output(ctx, identity, ending):
+    from nodvard_deck_ext_shield.antivirus import STATUS_COMMAND
+    from nodvard_deck_ext_shield.defender import STATUS_TIMEOUT, Defender
+
+    ctx.exec.run.return_value = SimpleNamespace(
+        stdout=f"\x9d0;Status\x9c@@os\nkali\n@@init\nopenrc\n{ending}",
+    )
+    defender = Defender(ctx)
+    host = SimpleNamespace(id="h1")
+    defender._status_cache[host.id] = (0, {"os_id": "debian"})
+
+    status = await defender.host_status(host, expected_ssh_identity=identity)
+
+    assert status["reachable"] is bool(ending)
+    if ending:
+        assert status["os_id"] == "kali" and status["init_system"] == "openrc"
+    else:
+        assert status["error"] == "Virenschutzstatus konnte nicht vollständig gelesen werden."
+    assert (host.id in defender._status_cache) is (bool(ending) and identity is None)
+    binding = {} if identity is None else {"expected_ssh_identity": identity}
+    ctx.exec.run.assert_awaited_once_with(
+        host, STATUS_COMMAND, timeout_s=STATUS_TIMEOUT, terminal_controls=True, **binding,
+    )
+
+
+@pytest.mark.asyncio
+async def test_pentest_preflight_reports_target_change_with_incomplete_status(ctx, monkeypatch):
+    from nodvard_deck_ext_shield.defender import (
+        PENTEST_EXCLUDES_KIND,
+        Defender,
+        ExcludeRefused,
+    )
+    from nodvard_deck_ext_shield.patching import load_baseline
+
+    host = SimpleNamespace(id="h1")
+    ctx.hosts = SimpleNamespace(
+        get=AsyncMock(return_value=host), ssh_identity=AsyncMock(return_value="old-key"),
+    )
+
+    async def probe(*args, **kwargs):
+        ctx.hosts.ssh_identity.return_value = "new-key"
+        return SimpleNamespace(stdout="@@os\nkali\n", exit_code=0)
+
+    ctx.exec.run.side_effect = probe
+    defender = Defender(ctx)
+    folder = AsyncMock()
+    monkeypatch.setattr(defender, "_folder_problem", folder)
+
+    with pytest.raises(ExcludeRefused, match="SSH-Ziel"):
+        await defender.set_pentest_tool_excludes(host.id, "kali", enabled=True)
+
+    folder.assert_not_awaited()
+    assert host.id not in defender._status_cache
+    assert await load_baseline(ctx, host.id, PENTEST_EXCLUDES_KIND) is None
 
 
 @pytest.mark.parametrize("manager", ["apt", "dnf", "apk"])

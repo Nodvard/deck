@@ -28,7 +28,8 @@ Ordner (`./daten:/app/data`) vor dem Start UID/GID `1000:1000` gehören. Das Ima
 `.github/workflows/release.yml` (Tags `:<version>`, `:<major>.<minor>`, `:latest`).
 
 **Benutzer im Container:** Das Image startet als root, übernimmt vorhandene Daten für UID/GID 1000 und wechselt
-vor Migration und Anwendung zu `1000:1000`. Die Compose-Dateien setzen ausdrücklich `user: "1000:1000"`,
+vor Migration und Anwendung zu `1000:1000` (Benutzer `nodvard-deck`; der frühere Name `lattice` gilt im Image als
+zweiter Name für dieselbe Nummer, ältere Befehle mit `-u lattice` gehen also weiter). Die Compose-Dateien setzen ausdrücklich `user: "1000:1000"`,
 `read_only`, `/tmp` als tmpfs, `no-new-privileges` und
 `cap_drop: ALL`. Frische Volumes bekommen die passenden Rechte aus dem Image. Bestehende Datenordner mit
 abweichenden Besitzrechten vor dem Update einmalig mit `/usr/local/bin/migrate-data` umstellen:
@@ -49,8 +50,8 @@ nimmt Gruppe und anderen alle Rechte an den Dateien und Ordnern darin (Links ble
 ältere Installationen mit offenen Rechten (0644/0755) nachgezogen. Ein eingebundener Hostordner ist danach nur für
 UID 1000 und root lesbar: Backup-Werkzeuge oder Dateimanager, die als anderer Benutzer laufen, brauchen `sudo`.
 Unterstützt der Speicher keine Rechte (manche NAS-Freigaben), läuft der Start weiter, im Protokoll steht höchstens
-eine Warnung. Code, Erweiterungen und Oberfläche unter `/app` gehören root und sind für `lattice` nur lesbar; unter
-`/app` darf `lattice` nur in `/app/data` schreiben. So kann ein Prozess als `lattice` in den Code unter `/app` nichts
+eine Warnung. Code, Erweiterungen und Oberfläche unter `/app` gehören root und sind für `nodvard-deck` nur lesbar; unter
+`/app` darf `nodvard-deck` nur in `/app/data` schreiben. So kann ein Prozess als `nodvard-deck` in den Code unter `/app` nichts
 einschleusen.
 
 **Zusatzgruppen (`group_add:`):** Sie bleiben beim direkten Start als UID 1000 erhalten. Der Datenordner muss
@@ -175,12 +176,13 @@ Was das Skript tut:
 6. Bis zu 4 Minuten auf `"status":"ok"` von `/api/v1/health` warten, dann `verify` noch einmal
    („gesund“ allein beweist nicht, dass das neue Image läuft), dann den **Datencheck**: War der Dienst
    vorher eingerichtet, muss `/api/v1/auth/bootstrap` weiter `"needed":false` liefern (sonst sind
-   die Daten weg). Dann der **Erweiterungen-Vergleich**: Jede Erweiterung, die vorher geladen war, muss im neuen
-   Container wieder geladen sein (neue dazu sind in Ordnung). Das Skript wartet dafür bis zu 30 Sekunden auf die Zeile des
-   neuen Stands (`LOADED_WAIT_S`, nie über den Rest der Health-Wartezeit hinaus). Fehlt eine Erweiterung oder fehlt die
-   Zeile ganz, obwohl der alte Stand eine hatte, gilt das wie ein gescheiterter Datencheck. Die Ausgabe nennt die
-   fehlenden Kennungen. Soll eine davon mit dem neuen Stand bewusst wegfallen: sie erst in den Einstellungen
-   ausschalten, dann das Deploy wiederholen. Dann die Logs der letzten 5 Minuten auf `Traceback` prüfen. Scheitert
+   die Daten weg). Beim **Erweiterungen-Vergleich** wartet das Skript bis zu 30 Sekunden auf die Startmeldung
+   des neuen Stands (`LOADED_WAIT_S`, höchstens so lange wie die restliche Health-Wartezeit). Fehlt ein zuvor
+   geladenes Modul unerwartet oder fehlt die Zeile ganz, gilt das wie ein gescheiterter Datencheck.
+   Für bewusst entfallene Module gib die Speicher-Kennungen beim Aufruf an, etwa
+   `EXPECTED_REMOVED_EXTENSIONS=network,hello-world scripts/deploy_pi.sh`. Das Skript akzeptiert den Wegfall,
+   wenn der neue Stand ihn in seiner Startmeldung bestätigt. Danach prüft es die Logs der letzten 5 Minuten auf
+   `Traceback`. Scheitert
    diese Log-Prüfung selbst (Verbindung weg), ist der Zustand unklar: `DEPLOY-FAIL`, ebenfalls ohne automatischen
    Rollback.
 7. Scheitert einer der Schritte, wird **automatisch zurückgeschaltet** (`pi_switch.sh rollback`):
@@ -358,8 +360,8 @@ weder als root noch als UID 1000 startet, braucht `setfacl`, sonst bricht es ab 
 Marke eines unterbrochenen `.tar.gz`-Einspielens (siehe unten), merkt es nichts vor (Exit-Code 3). **Nach einem Rückweg (`pi_switch.sh rollback`) auf ein Image von vor der Paket-Umbenennung**
 kennt das Image nur den alten Modulnamen; dann statt `restore.sh` direkt
 `docker compose -p deploy run --rm --no-deps --user 1000:1000 --entrypoint python -v "$PWD:/backup:ro" nodvard-deck -m lattice.admin restore-backup /backup/<datei>.ndbak`
-verwenden (`.tar.gz`-Sicherungen betrifft das nicht, die spielt `restore.sh` ohne Python ein). Das ist der Weg ohne Oberfläche. Hochladen größer als 4 GiB (`NODVARD_DECK_RESTORE_MAX_UPLOAD_BYTES`)
-oder mehr als 200 000 Dateien (`…_MAX_ENTRIES`) wird abgelehnt; entpackt dürfen es höchstens 16 GiB
+verwenden (`.tar.gz`-Sicherungen betrifft das nicht, die spielt `restore.sh` ohne Python ein). Das ist der Weg ohne Oberfläche. Hochladen größer als 64 GiB (`NODVARD_DECK_RESTORE_MAX_UPLOAD_BYTES`)
+oder mehr als 500 000 Dateien und Ordner (`…_MAX_ENTRIES`) wird abgelehnt; entpackt dürfen es höchstens 128 GiB
 (`…_MAX_UNPACKED_BYTES`) und nie mehr als der freie Platz sein. Zusätzlich verlangt das Verschieben, dass der
 Datenordner (Datenbank, Schlüssel, `ext`, `branding`, `runs`) auf **einem** Laufwerk liegt (`rename`).
 
@@ -376,10 +378,12 @@ cd deploy
 
 **Verschlüsselung:** Ist in Nodvard Deck ein Sicherungsschlüssel eingerichtet (Einstellungen → System → Sicherung),
 schreibt `backup.sh` eine verschlüsselte Sicherung wie aus der Oberfläche (`nodvard-deck-backup-<timestamp>.ndbak`,
-erzeugt von `python -m nodvard_deck.admin create-backup` im Hilfscontainer). `restore.sh` merkt sie wie jede `.ndbak`
+erzeugt von `python -m nodvard_deck.admin create-backup` im Hilfscontainer). Der Hilfscontainer übernimmt die Einstellungen
+für die Datenbank, die Tresor-Schlüsseldateien und die Moduldaten des Dienstes. Die Groß- und Kleinschreibung der
+Variablennamen spielt wie in Deck keine Rolle. `restore.sh` merkt die `.ndbak`
 zum Einspielen vor und fragt dabei das Sicherungspasswort oder den Wiederherstellungsschlüssel ab. **Ohne Schlüssel**
-(oder mit einem Image, das den Befehl noch nicht kennt) entsteht wie bisher ein `.tar.gz`, und das Skript warnt vor dem
-Anhalten und am Ende deutlich: **Das `.tar.gz` ist nicht verschlüsselt und enthält `master.key`.** Wer die Datei hat,
+(oder mit der Standarddatenbank auf einem Image, das den Befehl noch nicht kennt) entsteht wie bisher ein `.tar.gz`, und
+das Skript warnt vor dem Anhalten und am Ende deutlich: **Das `.tar.gz` ist nicht verschlüsselt und enthält den Master-Key.** Wer die Datei hat,
 kann alle gespeicherten Zugangsdaten entschlüsseln. Bewahre es auf wie ein Passwort (nicht in Cloud-Ordner, Chats oder
 unverschlüsselte Mails), oder richte den Sicherungsschlüssel ein. Lässt sich gar nicht feststellen, ob es einen Schlüssel
 gibt (Datenbank unlesbar), bricht `backup.sh` ab, bevor es etwas anhält. Bei Erfolg steht in der Ausgabe die Zeile
@@ -397,15 +401,22 @@ Ausfallzeit (Sekunden) der einfachste Weg, keine inkonsistente Kopie zu ziehen.
 
 **Rechte:** Ohne Zugriff auf Docker (nicht root, nicht in der Gruppe `docker`) beide mit `sudo` starten. Sonst brechen
 sie ab, bevor sie etwas anhalten oder verändern: `backup.sh` mit „Docker antwortet nicht …“, `restore.sh` mit „Der
-Datenordner liess sich nicht pruefen“. Mit `sudo` gestartet gehören die Sicherung und ein dabei neu angelegter
-Zielordner dem Aufrufer (`SUDO_UID`), als root ohne sudo (etwa aus der root-Crontab) dem Besitzer des Zielordners,
-wenn das nicht root ist. Eine `.tar.gz` liest `restore.sh` selbst und reicht sie über die Standardeingabe in den
-Container; eine Datei, die root gehört, geht also mit `sudo`.
+Datenordner liess sich nicht pruefen“. Mit `sudo` gestartet gehört die Sicherung dem Aufrufer (`SUDO_UID`).
+Einen neuen Zielordner übergibt das Skript nur, wenn der Elternordner root gehört und für Gruppe und andere
+schreibgeschützt ist. Lege den Zielordner bei Bedarf vorab mit deinem Benutzer an. Als root ohne sudo (etwa aus
+der root-Crontab) bekommt die Sicherung der Besitzer des Zielordners, wenn das nicht root ist. Eine `.tar.gz`
+liest `restore.sh` selbst und reicht sie über die Standardeingabe in den Container. Eine Datei, die root gehört,
+lässt sich also mit `sudo` einspielen.
 
 **`backup.sh`** prüft vor dem Anhalten, ob das Image `nodvard-deck:latest` da ist, ob sich in den Zielordner
-schreiben lässt und ob es einen Sicherungsschlüssel gibt. Die Datei entsteht unter einem Zwischennamen
-(`<name>.partial.<Zufall>`, Rechte 0600) und bekommt ihren Namen erst, wenn sie mindestens 1 KiB groß und ein lesbares
-tar.gz bzw. eine Sicherung von Nodvard Deck (Kopfzeile) ist; sonst wird sie gelöscht.
+schreiben lässt und ob es einen Sicherungsschlüssel gibt. Überlagert eine zusätzliche Einbindung Teile von `/app/data`
+oder verwendet der Dienst nur einen Unterordner des Datenvolumes, bricht das Skript ebenfalls vor dem Anhalten ab.
+Das gilt auch bei mehrfach gesetzten Schreibweisen derselben Einstellung, einem anderen Arbeitsverzeichnis als `/app`
+oder wenn eine Sicherungsquelle wie der Modulordner außerhalb von `/app/data` liegt oder selbst ein symbolischer Link ist.
+Für getrennt eingebundene Daten brauchst du ein Sicherungsverfahren, das alle Einbindungen erfasst.
+Die Datei (Rechte 0600) entsteht in einem privaten Arbeitsordner (`.backup.<Zufall>`, Rechte 0700) und bekommt ihren
+Namen erst, wenn sie mindestens 1 KiB groß und ein lesbares tar.gz bzw. eine Sicherung von Nodvard Deck (Kopfzeile) ist;
+sonst wird sie gelöscht.
 
 **Sperre:** Beide Skripte (auch `restore.sh` mit `.ndbak`) halten bis zum Ende dieselbe Sperre (`flock` auf
 `deploy/.backup-restore.lock`). Läuft schon eine Sicherung oder ein Einspielen (etwa eine Cron-Sicherung), bricht der
@@ -433,10 +444,10 @@ Betrieb:
 
 ```bash
 # Das Image hat keine sqlite3-Kommandozeile (python:3.12-slim), Pythons sqlite3-Modul reicht:
-docker compose exec -u lattice nodvard-deck python -c "import sqlite3; s=sqlite3.connect('/app/data/lattice.db'); d=sqlite3.connect('/app/data/_snapshot.db'); s.backup(d); d.close(); s.close()"
+docker compose exec -u nodvard-deck nodvard-deck python -c "import sqlite3; s=sqlite3.connect('/app/data/lattice.db'); d=sqlite3.connect('/app/data/_snapshot.db'); s.backup(d); d.close(); s.close()"
 docker compose cp nodvard-deck:/app/data/_snapshot.db ./nodvard-deck-db-snapshot.db
 chmod 600 ./nodvard-deck-db-snapshot.db   # die Kopie enthält die ganze Datenbank, nur für dich lesbar
-docker compose exec -u lattice nodvard-deck rm /app/data/_snapshot.db
+docker compose exec -u nodvard-deck nodvard-deck rm /app/data/_snapshot.db
 ```
 
 Beide Skripte lassen den Hilfscontainer bewusst **nicht** durch `/entrypoint.sh` laufen

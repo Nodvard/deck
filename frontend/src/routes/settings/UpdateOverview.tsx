@@ -3,11 +3,14 @@ import { useEffect, useState } from "react";
 import { api } from "../../lib/api";
 import { formatWhen } from "../../lib/backups";
 import { useAuthStore } from "../../state/auth";
+import { useEdition } from "../../state/edition";
 import type { UpdateStatus } from "./UpdatesCard";
 
 interface ExtensionInfo {
   id: string;
   state: string;
+  unavailable?: boolean;
+  manifest_id?: string | null;
 }
 
 interface PackageOverview {
@@ -85,6 +88,7 @@ function UpdateRow({ label, href, state }: { label: string; href: string; state:
 }
 
 export function UpdateOverview({ deck }: { deck: UpdateStatus }) {
+  const edition = useEdition();
   const hasPermission = useAuthStore((state) => state.hasPermission);
   const [packages, setPackages] = useState<SourceState>({ text: "Lade …", checkedAt: null });
   const [containers, setContainers] = useState<SourceState>({ text: "Lade …", checkedAt: null });
@@ -95,7 +99,10 @@ export function UpdateOverview({ deck }: { deck: UpdateStatus }) {
       .then(async (extensions) => {
         const load = async <T,>(id: string, permission: string, path: string, convert: (data: T) => SourceState | Promise<SourceState>) => {
           if (!hasPermission(permission)) return { text: "Keine Leserechte", checkedAt: null };
-          if (extensions.find((extension) => extension.id === id)?.state !== "enabled") return { text: "Modul ist deaktiviert", checkedAt: null };
+          const extension = extensions.find((item) => item.id === id)
+            ?? extensions.find((item) => item.unavailable && item.manifest_id === id);
+          if (extension?.unavailable) return { text: "Modul ist nicht verfügbar", checkedAt: null };
+          if (extension?.state !== "enabled") return { text: "Modul ist deaktiviert", checkedAt: null };
           try {
             return await convert(await api.get<T>(path));
           } catch {
@@ -103,7 +110,9 @@ export function UpdateOverview({ deck }: { deck: UpdateStatus }) {
           }
         };
         const [packageResult, containerResult] = await Promise.all([
-          load<PackageOverview>("shield", "soc.read", "/ext/shield/defender/updates", packageState),
+          edition.choose_modules
+            ? load<PackageOverview>("shield", "soc.read", "/ext/shield/defender/updates", packageState)
+            : Promise.resolve<SourceState>({ text: "", checkedAt: null }),
           load<ContainerOverview>("docker", "hosts.read", "/ext/docker/image-updates", async (data) =>
             containerState(data, await api.get<ContainerHosts>("/ext/docker/hosts"))),
         ]);
@@ -120,20 +129,21 @@ export function UpdateOverview({ deck }: { deck: UpdateStatus }) {
         }
       });
     return () => { alive = false; };
-  }, [hasPermission]);
+  }, [edition.choose_modules, hasPermission]);
 
+  const shortName = edition.product_name.replace(/^Nodvard\s+/, "");
   const deckState: SourceState = deck.error
     ? { text: "Prüfung fehlgeschlagen", checkedAt: deck.checked_at, error: true }
     : !deck.checked_at
       ? { text: "Noch nicht geprüft", checkedAt: null }
-      : { text: deck.available && deck.latest ? `Version ${deck.latest} verfügbar` : "Keine Deck-Updates", checkedAt: deck.checked_at };
+      : { text: deck.available && deck.latest ? `Version ${deck.latest} verfügbar` : `Keine ${shortName}-Updates`, checkedAt: deck.checked_at };
 
   return (
     <section className="mt-5" aria-labelledby="update-overview-title">
       <h3 id="update-overview-title" className="text-sm font-semibold">Alle Updates</h3>
       <ul className="mt-2">
-        <UpdateRow label="Deck" href="/settings/system" state={deckState} />
-        <UpdateRow label="Pakete" href="/ext/shield/soc?tab=updates" state={packages} />
+        <UpdateRow label={shortName} href="/settings/system" state={deckState} />
+        {edition.choose_modules && <UpdateRow label="Pakete" href="/ext/shield/soc?tab=updates" state={packages} />}
         <UpdateRow label="Container" href="/ext/docker/matrix" state={containers} />
       </ul>
     </section>

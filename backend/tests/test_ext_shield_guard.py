@@ -84,6 +84,7 @@ SSH_LINES = "\n".join([
     "Sep 25 10:00:00 pve2 sshd[105]: Accepted password for anna from 192.168.1.21 port 51001 ssh2",
 ])
 
+
 F2B = """running
 @@jail sshd
 Status for the jail: sshd
@@ -104,6 +105,24 @@ PORTS = "\n".join([
 ])
 
 
+@pytest.mark.parametrize(("rows", "readable"), [
+    ("", True), ("==> /var/log/auth.log <==", True), ("!partial", True),
+    ("!unavailable", False),
+    ("1700000000 host sshd[1]: Accepted publickey for root from 192.0.2.1 port 22 ssh2\n!unavailable", False),
+])
+def test_ssh_log_found_means_a_readable_source(ix, rows, readable):
+    snap = ix.parse_guard(_output(ssh=rows))
+    assert snap.ssh_log_found is readable
+    assert bool(snap.ssh_window_error) is not readable
+    assert snap.failed_total == 0
+    assert snap.logins == []
+
+
+def test_missing_ssh_section_is_not_a_readable_source(ix):
+    snap = ix.parse_guard("@@uid\n0\n@@end\n")
+    assert not snap.ssh_log_found
+
+
 def test_parse_ssh_counts_each_attempt_once_and_keeps_logins(ix):
     failures, logins = ix.parse_ssh(SSH_LINES.splitlines())
     assert failures["203.0.113.9"].count == 2 and failures["203.0.113.9"].users == {"admin", "root"}
@@ -113,6 +132,44 @@ def test_parse_ssh_counts_each_attempt_once_and_keeps_logins(ix):
         ("root", "192.168.1.20", "publickey"), ("anna", "192.168.1.21", "password"),
     ]
     assert logins[1].ts is None  # auth.log-Format ohne Unix-Zeit
+
+
+@pytest.mark.parametrize("output", [
+    b"@@uid\n\x1b[0m0\n@@files\n@@end\n",
+    b"\x1b[0m@@uid\n0\n@@files\n\x1b[0m@@end\n",
+    b"Willkommen\n\x1b[0m@@uid\n\x1b[0m0\n@@files\n@@end\n",
+])
+def test_guard_recognizes_root_with_shell_control_sequences(ix, output):
+    text = output.decode()
+    assert ix.parse_guard(text).is_root
+    assert ix.guard_complete(text)
+
+
+@pytest.mark.parametrize("uid", [
+    "Willkommen im LXC\n0", "Last login: Thu Dec 10 20:22:00\n\n0",
+    "\x1b[0mMeldung\r\n\t0\r", "1000\n0",
+])
+def test_guard_uses_the_uid_after_login_messages(ix, uid):
+    snap = ix.parse_guard(_output().replace("@@uid\n0\n", f"@@uid\n{uid}\n"))
+    assert snap.is_root and snap.root_error is None
+
+
+@pytest.mark.parametrize("uid", ["Willkommen\n1000", "0\n1000"])
+def test_guard_does_not_take_a_banner_uid_for_root(ix, uid):
+    snap = ix.parse_guard(_output().replace("@@uid\n0\n", f"@@uid\n{uid}\n"))
+    assert not snap.is_root and snap.root_error is None
+
+
+@pytest.mark.parametrize("uid,detail", [
+    (None, "UID-Abschnitt fehlt"), ("", "Ausgabe war leer"),
+    ("root", "keine gültige UID"), ("0\nvertraulicher Banner", "keine gültige UID"),
+    ("０", "keine gültige UID"),
+])
+def test_guard_reports_an_unusable_uid_without_banner_content(ix, uid, detail):
+    section = "" if uid is None else f"@@uid\n{uid}\n"
+    snap = ix.parse_guard(_output().replace("@@uid\n0\n", section))
+    assert not snap.is_root and "id -u" in snap.root_error and detail in snap.root_error
+    assert "vertraulich" not in snap.root_error
 
 
 def test_parse_fail2ban_ports_and_files(ix):
@@ -546,7 +603,8 @@ def test_guard_command_ignores_section_markers_smuggled_in_via_a_process_name(ix
         "EOF\n"
     )
     (bindir / "journalctl").write_text(
-        "#!/bin/sh\necho '1758800002.100000 pve2 sshd[101]: Failed password for root from 198.51.100.7 port 50000 ssh2'\n"
+        "#!/bin/sh\necho '{\"__REALTIME_TIMESTAMP\":\"1758800002100000\",\"SYSLOG_IDENTIFIER\":\"sshd\","
+        "\"MESSAGE\":\"Failed password for root from 198.51.100.7 port 50000 ssh2\"}'\n"
     )
     for name in ("ss", "journalctl"):
         (bindir / name).chmod(0o755)
@@ -571,7 +629,7 @@ def test_parse_guard_keeps_the_unreadable_fail2ban_state(ix):
 
 
 class _Ctx:
-    def __init__(self, sessionmaker, outputs: list[str], settings=None):
+    def __init__(self, sessionmaker, outputs: list[str | bytes], settings=None):
         from nodvard_sdk import Host
 
         self._sm = sessionmaker
@@ -598,10 +656,14 @@ class _Ctx:
     async def _get(self, host_id):
         return self._host if host_id == "h1" else None
 
-    async def _run(self, host, command, timeout_s=60):
+    async def _run(self, host, command, timeout_s=60, *, terminal_controls=False):
+        from nodvard_deck.core.ssh import _decode_command_output
+
         self.commands.append(command)
         out = self.outputs[0] if len(self.outputs) == 1 else self.outputs.pop(0)
-        return SimpleNamespace(exit_code=0, stdout=out, stderr="", duration_ms=5)
+        return SimpleNamespace(
+            exit_code=0, stdout=_decode_command_output(out, terminal_controls=terminal_controls), stderr="", duration_ms=5,
+        )
 
     @asynccontextmanager
     async def _session(self):
@@ -627,6 +689,36 @@ async def _engine():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     return engine, async_sessionmaker(engine, expire_on_commit=False)
+
+
+@pytest.mark.asyncio
+async def test_guard_detects_root_after_a_raw_csi_byte(shield_guard):
+    Guard, Defender = shield_guard
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [b"\x9b0m" + _output().encode()])
+        guard = Guard(ctx, Defender(ctx))
+
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert (await guard.overview())["hosts"][0]["view"]["is_root"] is True
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("uid", ["", "root", "0\nvertraulicher Banner"])
+async def test_guard_shows_the_failed_uid_check(shield_guard, uid):
+    Guard, Defender = shield_guard
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [_output().replace("@@uid\n0\n", f"@@uid\n{uid}\n")])
+        guard = Guard(ctx, Defender(ctx))
+        result = await guard.inspect(ctx._host)
+        assert "id -u" in result["error"] and "vertraulich" not in result["error"]
+        assert (await guard.overview())["hosts"][0]["view"]["error"] == result["error"]
+        assert not ctx.notes and not await guard.list_events()
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -815,6 +907,28 @@ async def test_acknowledging_a_file_change_of_a_removed_server_still_works():
     await engine.dispose()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("monitored", [False, True])
+async def test_overview_counts_open_events_of_previously_monitored_hosts(monkeypatch, monitored):
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [])
+        guard, events = await _two_file_events(ctx)
+        assert await guard.acknowledge(events[0]["id"])
+
+        async def target_hosts():
+            return [ctx._host.model_copy(update={"id": "h2"})] if monitored else []
+
+        monkeypatch.setattr(guard._defender, "target_hosts", target_hosts)
+        [event] = await guard.list_events()
+        overview = await guard.overview()
+        assert overview["summary"]["open_events"] == 1
+        assert overview["open_events_by_host"] == {event["host_id"]: 1}
+        assert [row["open_events"] for row in overview["hosts"]] == ([0] if monitored else [])
+    finally:
+        await engine.dispose()
+
+
 async def _none():
     return None
 
@@ -861,7 +975,7 @@ async def test_a_check_during_an_acknowledgement_keeps_what_it_found():
     [passwd] = await guard.list_events()
     in_ack, release = asyncio.Event(), asyncio.Event()
 
-    async def run(host, command, timeout_s=60):
+    async def run(host, command, timeout_s=60, *, terminal_controls=False):
         if not in_ack.is_set():
             in_ack.set()
             await asyncio.wait_for(release.wait(), 2)
@@ -896,6 +1010,39 @@ async def test_a_check_waits_while_an_acknowledgement_writes():
     lock.release()
     await check
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_failed_file_commit_does_not_invalidate_parallel_acknowledgment(monkeypatch):
+    from nodvard_deck_ext_shield.models import BaselineRecord
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [])
+        guard, (passwd, shadow) = await _two_file_events(ctx)
+        commit = AsyncSession.commit
+
+        async def fail_files(session):
+            if any(isinstance(row, BaselineRecord) and row.kind == "files" for row in session.dirty):
+                raise OSError("Platte voll")
+            await commit(session)
+
+        async def run(host, command, timeout_s=60):
+            ctx.exec.run = ctx._run
+            with monkeypatch.context() as patch:
+                patch.setattr(AsyncSession, "commit", fail_files)
+                with pytest.raises(OSError, match="Platte voll"):
+                    await guard.acknowledge(passwd["id"])
+            assert (await load_files(ctx))["accepted"]["/etc/passwd"]["sha256"] == SHA_A
+            return SimpleNamespace(stdout=_output(files=BOTH_CHANGED))
+
+        ctx.exec.run = run
+        assert await guard.acknowledge(passwd["id"])
+        assert (await load_files(ctx))["accepted"]["/etc/passwd"]["sha256"] == SHA_B
+        assert [event["id"] for event in await guard.list_events()] == [shadow["id"]]
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -975,6 +1122,54 @@ async def test_acknowledge_all_reports_what_it_did_and_what_stays_open():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("later_passwd", [
+    f"{'c' * 64} 644 root 3 12 - /etc/passwd",
+    f"{SHA_B} 600 root 2 11 - /etc/passwd",
+    f"{SHA_B} 644 deck 2 11 - /etc/passwd",
+    "",
+])
+async def test_bulk_acknowledgment_leaves_unreported_file_states_open(later_passwd):
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [])
+        guard, (passwd, _) = await _two_file_events(ctx)
+        through = await guard.event_cutoff()
+        later = _output(files="\n".join(filter(None, [later_passwd, BOTH_CHANGED.splitlines()[1]])))
+        ctx.outputs[:] = [later, later]
+
+        assert await guard.acknowledge_all(through=through) == (1, 1)
+        assert [event["id"] for event in await guard.list_events()] == [passwd["id"]]
+        files, _ = await _files(ctx)
+        assert files["accepted"]["/etc/passwd"]["sha256"] == SHA_A
+        assert files["accepted"]["/etc/shadow"]["sha256"] == SHA_B
+        assert await guard.inspect(ctx._host) == {"events": 1}
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_bulk_snapshot_leaves_legacy_warning_for_individual_acknowledgment():
+    from nodvard_deck_ext_shield.models import SecurityEventRecord
+
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [])
+        guard, (passwd, _) = await _two_file_events(ctx)
+        async with ctx.db.session() as session:
+            row = await session.get(SecurityEventRecord, passwd["id"])
+            [change] = row.detail["changes"]
+            row.detail = {"changes": [{key: value for key, value in change.items() if key != "file_state"}]}
+        ctx.outputs[:] = [_output(files=BOTH_CHANGED)] * 2
+
+        assert await guard.acknowledge_all(through=await guard.event_cutoff()) == (1, 1)
+        assert (await load_files(ctx))["accepted"]["/etc/passwd"]["sha256"] == SHA_A
+        assert await guard.acknowledge(passwd["id"])
+        assert (await load_files(ctx))["accepted"]["/etc/passwd"]["sha256"] == SHA_B
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_bulk_acknowledgment_keeps_only_the_unreadable_file_open():
     engine, sm = await _engine()
     try:
@@ -991,6 +1186,222 @@ async def test_bulk_acknowledgment_keeps_only_the_unreadable_file_open():
         ctx.outputs[:] = [_output(files=BOTH_CHANGED)]
         assert await guard.acknowledge_all() == (1, 0)
         assert len(ctx.commands) == 2
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_bulk_acknowledgment_refreshes_after_a_concurrent_file_confirmation(monkeypatch):
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [])
+        guard, (passwd, shadow) = await _two_file_events(ctx)
+        newer = BOTH_CHANGED.replace(f"{SHA_B} 644", f"{SHA_C} 644")
+        ctx.outputs[:] = [_output(files=BOTH_CHANGED)]
+        log = ctx.audit.log
+
+        async def log_and_confirm(**kwargs):
+            await log(**kwargs)
+            if kwargs.get("correlation_id") != shadow["id"]:
+                return
+            ctx.outputs[:] = [_output(files=newer)]
+            assert await guard.inspect(ctx._host) == {"events": 1}
+            new_passwd, _ = await guard.list_events()
+            ctx.outputs[:] = [_output(files=newer), _output(files=newer)]
+            assert await guard.acknowledge(new_passwd["id"])
+
+        monkeypatch.setattr(ctx.audit, "log", log_and_confirm)
+        assert await guard.acknowledge_all(event_ids={passwd["id"], shadow["id"]}) == (2, 0)
+        files, _ = await _files(ctx)
+        assert files["accepted"]["/etc/passwd"]["sha256"] == SHA_C
+        assert await guard.list_events() == []
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("concurrent", ["none", "modified", "removed", "legacy-removed", "legacy-removed-parallel"])
+async def test_bulk_acknowledgment_preserves_a_newer_file_baseline(shield_guard, concurrent):
+    from datetime import UTC, datetime, timedelta
+
+    from nodvard_deck_ext_shield.intrusion import file_path
+    from nodvard_deck_ext_shield.models import SecurityEventRecord
+    from nodvard_deck_ext_shield.patching import save_baseline
+    from nodvard_sdk import Host
+
+    Guard, Defender = shield_guard
+    legacy = concurrent.startswith("legacy-")
+    removed = concurrent == "removed" or legacy
+    parallel = concurrent == "legacy-removed-parallel"
+    raw_path = b"/etc/cron.d/job-\xff"
+    path = raw_path.decode("utf-8", errors="replace") if legacy else "/etc/passwd"
+    file_key = f"b64:{b64encode(raw_path).decode()}" if legacy else path
+    first_path = "/etc/shadow" if removed else path
+    first_file = f"{SHA_B} 644 root 2 11 - {first_path}"
+    latest = "c" * 64
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [])
+        guard = Guard(ctx, Defender(ctx))
+        other = Host(id="h2", name="zweiter", display_name="zweiter", address="192.0.2.2")
+        hosts = {"h1": ctx._host, "h2": other}
+
+        async def host_by_id(host_id):
+            return hosts.get(host_id)
+
+        ctx.hosts.get = host_by_id
+        for host_id in hosts:
+            initial_path = first_path if host_id == "h1" else path
+            await save_baseline(ctx, host_id, "files", {
+                "accepted": {initial_path: _state(SHA_A, "644", "root")}, "alerted": {},
+            })
+        now = datetime.now(UTC)
+        events = [("first", "h1"), ("other", "h2"), ("old", "h1"), ("single", "h1")]
+        if parallel:
+            events.append(("literal", "h1"))
+        async with ctx.db.session() as session:
+            for age, (event_id, host_id) in enumerate(events):
+                change = {"path": first_path if event_id == "first" else path}
+                if legacy and event_id == "old":
+                    change = {"path": file_path(file_key), "file_key": file_key}
+                elif event_id == "literal":
+                    change["file_key"] = path
+                session.add(SecurityEventRecord(
+                    id=event_id, host_id=host_id, host_name=hosts[host_id].name, kind="file_changed",
+                    severity="warning", title="Datei geändert",
+                    detail={"changes": [change]},
+                    created_at=now - timedelta(seconds=age),
+                ))
+        calls = []
+
+        async def run(host, command, timeout_s=60, *, terminal_controls=False):
+            calls.append(host.id)
+            files = f"{SHA_B} 644 root 2 11 - {path}"
+            if host.id == "h2":
+                if concurrent != "none":
+                    assert await guard.acknowledge("single")
+            elif removed:
+                read = calls.count("h1")
+                if parallel and read == 2:
+                    assert await guard.acknowledge("literal")
+                files = f"{first_file}\n{SHA_B} 644 root 2 11 - {file_key}" if read == 1 else first_file
+            elif concurrent == "modified" and calls.count("h1") > 1:
+                files = f"{latest} 644 root 2 11 - {path}"
+            return SimpleNamespace(stdout=_output(files=files))
+
+        ctx.exec.run = run
+        result = await guard.acknowledge_all(event_ids={"first", "other", "old"})
+        assert calls == ["h1", "h2"] + ["h1"] * (2 if parallel else int(concurrent != "none"))
+        accepted = (await load_files(ctx))["accepted"]
+        if removed:
+            assert file_key not in accepted
+            assert await guard.inspect(ctx._host) == {"events": 0}
+        else:
+            assert accepted[path]["sha256"] == (latest if concurrent == "modified" else SHA_B)
+        assert result == ((3, 0) if concurrent == "none" else (2, 1))
+        assert [event["id"] for event in await guard.list_events()] == (["single"] if concurrent == "none" else ["old"])
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_repeated_legacy_deletion_invalidates_intervening_bulk_snapshot(shield_guard):
+    from datetime import UTC, datetime
+
+    from nodvard_deck_ext_shield.guard import GuardStaleFiles
+    from nodvard_deck_ext_shield.intrusion import file_path
+    from nodvard_deck_ext_shield.models import SecurityEventRecord
+    from nodvard_deck_ext_shield.patching import save_baseline
+
+    Guard, Defender = shield_guard
+    raw = b"/etc/cron.d/job-\xff"
+    key = "b64:" + b64encode(raw).decode()
+    legacy = {"path": raw.decode(errors="replace")}
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [])
+        guard = Guard(ctx, Defender(ctx))
+        await save_baseline(ctx, "h1", "files", {"accepted": {}, "alerted": {}})
+        changes = {
+            "first": legacy, "second": legacy, "unrelated": {"path": "/etc/passwd"},
+            "raw": {"path": file_path(key), "file_key": key},
+        }
+        async with ctx.db.session() as session:
+            for event_id, change in changes.items():
+                session.add(SecurityEventRecord(
+                    id=event_id, host_id="h1", host_name="pve2", kind="file_changed",
+                    severity="warning", title="Datei geändert", detail={"changes": [change]}, created_at=datetime.now(UTC),
+                ))
+        snapshots = {}
+        passwd = f"{SHA_A} 644 root 2 11 - /etc/passwd"
+
+        async def run(host, command, timeout_s=60):
+            ctx.exec.run = ctx._run
+            ctx.outputs[:] = [_output(files=passwd), _output(files=f"{passwd}\n{SHA_B} 644 root 2 11 - {key}")]
+            assert await guard.acknowledge("first")
+            assert await guard._acknowledge("unrelated", None, file_snapshots=snapshots)
+            assert key in snapshots["h1"].snapshot.files
+            return SimpleNamespace(stdout=_output(files=passwd))
+
+        ctx.exec.run = run
+        assert await guard.acknowledge("second")
+        with pytest.raises(GuardStaleFiles):
+            await guard._acknowledge("raw", None, file_snapshots=snapshots)
+        assert key not in (await load_files(ctx))["accepted"]
+        assert [event["id"] for event in await guard.list_events()] == ["raw"]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_confirmed_deletions_do_not_accumulate_stored_revisions(shield_guard):
+    from nodvard_deck_ext_shield.patching import save_baseline
+
+    Guard, Defender = shield_guard
+    engine, sm = await _engine()
+    try:
+        present = _output(files=FILES_BEFORE)
+        removed = _output(files=FILES_BEFORE.splitlines()[0])
+        ctx = _Ctx(sm, [present, removed, removed])
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        files = await load_files(ctx)
+        files["ack_revisions"] = {"/etc/cron.d/old-job": 1}
+        await save_baseline(ctx, "h1", "files", files)
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [event] = await guard.list_events()
+        assert await guard.acknowledge(event["id"])
+        files = await load_files(ctx)
+        assert set(files["accepted"]) == {"/etc/passwd"}
+        assert not files.get("ack_revisions")
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_two_file_acknowledgments_with_the_same_snapshot_both_close(shield_guard):
+    Guard, Defender = shield_guard
+    latest = PASSWD_CHANGED.replace(SHA_B, "c" * 64)
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [_output(files=files) for files in (FILES_BEFORE, PASSWD_CHANGED, latest)])
+        guard = Guard(ctx, Defender(ctx))
+        for expected in (0, 1, 1):
+            assert await guard.inspect(ctx._host) == {"events": expected}
+        first, second = await guard.list_events()
+        first_read = True
+
+        async def run(host, command, timeout_s=60):
+            nonlocal first_read
+            if first_read:
+                first_read = False
+                assert await guard.acknowledge(second["id"])
+            return SimpleNamespace(stdout=_output(files=latest))
+
+        ctx.exec.run = run
+        assert await guard.acknowledge(first["id"])
+        assert await guard.list_events() == []
+        assert (await load_files(ctx))["accepted"]["/etc/passwd"]["sha256"] == "c" * 64
     finally:
         await engine.dispose()
 
@@ -1029,7 +1440,7 @@ def test_acknowledge_routes_say_what_stays_open():
 
     hosts_asked: list[str | None] = []
 
-    async def acknowledge_all(actor=None, host_id=None, *, event_ids=None):
+    async def acknowledge_all(actor=None, host_id=None, *, event_ids=None, through=None):
         hosts_asked.append(host_id)
         return 3, 1
 
@@ -1044,6 +1455,159 @@ def test_acknowledge_routes_say_what_stays_open():
     assert client.post("/defender/events/acknowledge-all").json() == {"acknowledged": 3, "kept_open": 1}
     client.post("/defender/events/acknowledge-all?host=h2")
     assert hosts_asked == [None, "h2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_snapshot", [False, True])
+async def test_bulk_acknowledgment_respects_its_scope_and_recounts_open_events(monkeypatch, use_snapshot):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from nodvard_sdk import Actor
+    from nodvard_deck_ext_shield.defender import Defender, _now
+    from nodvard_deck_ext_shield.defender_api import build_routers
+    from nodvard_deck_ext_shield.guard import Guard, _FileSnapshot
+    from nodvard_deck_ext_shield.models import SecurityEventRecord
+    from nodvard_deck_ext_shield.patching import load_baseline, save_baseline
+
+    engine, sm = await _engine()
+    ctx = _Ctx(sm, [])
+    ctx.api = SimpleNamespace(current_actor=lambda: Actor.user("u1", "anna"), require_permission=lambda permission: lambda: None)
+    defender = Defender(ctx)
+    guard = Guard(ctx, defender)
+    read, manage = build_routers(ctx, defender, guard=guard)
+    app = FastAPI()
+    app.include_router(read)
+    app.include_router(manage)
+
+    async def put(event_id, kind, detail):
+        async with ctx.db.session() as session:
+            session.add(SecurityEventRecord(id=event_id, host_id="h1", host_name="Server", kind=kind,
+                                            severity="warning", title=event_id, detail=detail, created_at=_now()))
+
+    changes = {"changes": [{"path": "/etc/example"}]}
+    other_state = {"sha256": SHA_B, "mode": "644", "owner": "root"}
+    try:
+        await save_baseline(ctx, "h1", "files", {"accepted": {}, "alerted": {}})
+        await put("overlap", "file_changed", changes)
+        await put("port", "new_port", {"ports": [{"key": "tcp:8080", "container": "app"}]})
+        await put("file", "file_changed", {"changes": [{"path": "/etc/other", "file_state": other_state}]})
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            params = {}
+            if use_snapshot:
+                snapshot = await client.get("/defender/events/acknowledge-all/snapshot")
+                assert snapshot.status_code == 200
+                params = snapshot.json()
+                await put("late", "file_changed", changes)
+
+            async def current_files(host):
+                assert await guard.acknowledge("port")
+                return _FileSnapshot("Server", True, {"/etc/example": {"sha256": "neu"}, "/etc/other": other_state})
+
+            monkeypatch.setattr(guard, "_current_files", current_files)
+            response = await client.post("/defender/events/acknowledge-all", params=params)
+        expected = {"acknowledged": 1, "kept_open": 1} if use_snapshot else {"acknowledged": 2, "kept_open": 0}
+        assert response.json() == expected
+        assert {e["id"] for e in await guard.list_events()} == ({"overlap", "late"} if use_snapshot else set())
+        accepted = {"/etc/other": other_state}
+        if not use_snapshot:
+            accepted["/etc/example"] = {"sha256": "neu"}
+        assert (await load_baseline(ctx, "h1", "files"))["accepted"] == accepted
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_events_filter_before_paginating_with_equal_timestamps():
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from nodvard_sdk import Actor
+    from nodvard_deck_ext_shield.defender import Defender, _now
+    from nodvard_deck_ext_shield.defender_api import build_routers
+    from nodvard_deck_ext_shield.guard import Guard
+    from nodvard_deck_ext_shield.models import SecurityEventRecord
+
+    engine, sm = await _engine()
+    ctx = _Ctx(sm, [])
+    ctx.api = SimpleNamespace(current_actor=lambda: Actor.user("u1", "anna"), require_permission=lambda permission: lambda: None)
+    defender = Defender(ctx)
+    read, _ = build_routers(ctx, defender, guard=Guard(ctx, defender))
+    app = FastAPI()
+    app.include_router(read)
+    try:
+        created_at = _now()
+        async with ctx.db.session() as session:
+            for n in range(405):
+                session.add(SecurityEventRecord(
+                    id=f"e{n:03}", host_id="h1" if n < 201 else "h2", host_name="Server", kind="bruteforce",
+                    severity="warning", title="Ereignis", detail={}, created_at=created_at,
+                ))
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            for params in ({"before": created_at.isoformat()}, {"before_id": "e000"}):
+                assert (await client.get("/defender/events", params=params)).status_code == 400
+            assert "400" in app.openapi()["paths"]["/defender/events"]["get"]["responses"]
+            first = (await client.get("/defender/events", params={"host": "h1"})).json()
+            assert [e["id"] for e in first] == [f"e{n:03}" for n in range(200, 0, -1)]
+            cursor = first[-1]
+            older = (await client.get("/defender/events", params={
+                "host": "h1", "before": cursor["created_at"], "before_id": cursor["id"],
+            })).json()
+            assert [e["id"] for e in older] == ["e000"]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host_id", [None, "h1"])
+async def test_bulk_acknowledgment_reaches_older_events_and_returns_totals(host_id, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    from unittest.mock import AsyncMock
+
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from nodvard_sdk import Actor
+    from nodvard_deck_ext_shield.defender import Defender
+    from nodvard_deck_ext_shield.defender_api import build_routers
+    from nodvard_deck_ext_shield.guard import Guard, GuardUnavailable
+    from nodvard_deck_ext_shield.models import SecurityEventRecord
+    from nodvard_deck_ext_shield.patching import save_baseline
+
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [])
+        ctx.api = SimpleNamespace(current_actor=lambda: Actor.user("u1", "anna"), require_permission=lambda permission: lambda: None)
+        defender = Defender(ctx)
+        guard = Guard(ctx, defender)
+        current_files = AsyncMock(side_effect=GuardUnavailable("Server nicht erreichbar."))
+        monkeypatch.setattr(guard, "_current_files", current_files)
+        await save_baseline(ctx, "h1", "files", {"accepted": {}, "alerted": {}})
+        created_at = datetime.now(UTC)
+        async with sm() as session:
+            for n in range(2408):
+                kind = "bruteforce" if n < 1200 or n >= 2405 else "file_changed" if n < 2400 else "new_port"
+                detail = {"ports": [{"container": "app"}]} if kind == "new_port" else {}
+                session.add(SecurityEventRecord(
+                    id=f"e{n:05}", host_id="h1" if n < 2405 else "h2", host_name="Server", kind=kind,
+                    severity="warning", title="Ereignis", detail=detail,
+                    created_at=created_at - timedelta(seconds=1 if host_id and n < 1300 else 0),
+                ))
+            await session.commit()
+        _, manage = build_routers(ctx, defender, guard=guard)
+        app = FastAPI()
+        app.include_router(manage)
+        scope = f"?host={host_id}" if host_id else ""
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(f"/defender/events/acknowledge-all{scope}")
+        done = 1200 if host_id else 1203
+        assert response.status_code == 200
+        assert response.json() == {"acknowledged": done, "kept_open": 1205}
+        assert len(ctx.audits) == done
+        assert current_files.await_count == 1
+        remaining = await guard.list_events(limit=3000)
+        assert len(remaining) == 1205 + (3 if host_id else 0)
+        assert all(e["kind"] != "bruteforce" for e in remaining if e["host_id"] == "h1")
+        assert await guard.acknowledge_all(host_id=host_id) == (0, 1205)
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -1130,11 +1694,12 @@ def guard_services(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("source", "status"), [
-    ("journal", "complete"), ("clock-change", "partial"), ("capped", "partial"),
-    ("clock", "unavailable"), ("unreadable", "unavailable"),
+@pytest.mark.parametrize(("source", "status", "error_code"), [
+    ("journal", "complete", None), ("clock-change", "partial", None), ("capped", "partial", None),
+    ("short-journal", "partial", None),
+    ("clock", "unavailable", "clock_unavailable"), ("unreadable", "unavailable", "log_unavailable"),
 ])
-async def test_guard_keeps_ssh_count_status_in_overview_and_briefing(guard_services, source, status):
+async def test_guard_keeps_ssh_count_status_in_overview_and_briefing(guard_services, source, status, error_code):
     Guard, Defender = guard_services
     failure = "host sshd[1]: Failed password for test from 192.0.2.1 port 22 ssh2"
     if status == "unavailable":
@@ -1149,8 +1714,9 @@ async def test_guard_keeps_ssh_count_status_in_overview_and_briefing(guard_servi
         )
         expected = "mindestens 1 fehlgeschlagene SSH-Anmeldungen"
     else:
-        output = _output(ssh=f"1792894200 {failure}" + ("\n!partial" if source == "capped" else ""))
-        expected = ("mindestens " if source == "capped" else "") + "1 fehlgeschlagene SSH-Anmeldungen"
+        marker = {"capped": "\n!partial", "short-journal": "\n!journal-short"}.get(source, "")
+        output = _output(ssh=f"1792894200 {failure}{marker}")
+        expected = ("mindestens " if marker else "") + "1 fehlgeschlagene SSH-Anmeldungen"
     engine, sm = await _engine()
     try:
         ctx = _Ctx(sm, [output])
@@ -1159,7 +1725,9 @@ async def test_guard_keeps_ssh_count_status_in_overview_and_briefing(guard_servi
         overview = await guard.overview()
         view = overview["hosts"][0]["view"]
         assert bool(view.get("ssh_window_error")) is (status == "unavailable")
+        assert view.get("ssh_window_error_code") == error_code
         assert view["ssh_window_uncertain"] is (status == "partial")
+        assert view["ssh_journal_short"] is (source == "short-journal")
         assert overview["summary"]["ssh_window_status"] == status
         assert overview["summary"]["failed_24h"] == (0 if status == "unavailable" else 1)
         line, _ = await guard.summary_line()
@@ -1292,9 +1860,28 @@ async def test_guard_keeps_a_fully_read_empty_ssh_window_at_zero(guard_services)
         ctx = _Ctx(sm, [_output()])
         guard = Guard(ctx, Defender(ctx))
         assert await guard.inspect(ctx._host) == {"events": 0}
-        summary = (await guard.overview())["summary"]
+        overview = await guard.overview()
+        assert overview["hosts"][0]["view"]["ssh_log_readable"] is True
+        summary = overview["summary"]
         assert summary["ssh_window_status"] == "complete"
         assert summary["failed_24h"] == 0
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_guard_marks_a_saved_empty_legacy_log_as_unknown(guard_services):
+    from nodvard_deck_ext_shield.patching import save_baseline
+
+    Guard, Defender = guard_services
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [])
+        guard = Guard(ctx, Defender(ctx))
+        await save_baseline(ctx, ctx._host.id, "guard", {"ssh_log_found": False, "failed_24h": 0})
+        overview = await guard.overview()
+        assert overview["summary"]["ssh_window_status"] == "unavailable"
+        assert overview["hosts"][0]["view"]["ssh_log_readable"] is None
     finally:
         await engine.dispose()
 
@@ -1318,7 +1905,8 @@ def test_security_widget_combines_updates_and_guard(status, count):
     from nodvard_deck_ext_shield.defender_api import build_routers
 
     class _Upd:
-        async def overview(self):
+        async def overview(self, *, show_output):
+            assert show_output is False
             return {"summary": {"checked": 2, "hosts": 2, "up_to_date": 1, "packages": 3, "security": 2, "reboot": 1}}
 
     class _Guard:
@@ -1931,8 +2519,10 @@ async def test_local_cloudflared_group_does_not_cover_public_binding(shield_guar
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("previous_binding", [None, "local", "public"])
-async def test_legacy_cloudflared_group_preserves_previous_binding(shield_guard, previous_binding):
+@pytest.mark.parametrize(("previous_binding", "scoped"), [
+    (None, False), ("local", False), ("local", True), ("public", False), ("public_then_local", True),
+])
+async def test_legacy_cloudflared_group_preserves_previous_binding(shield_guard, previous_binding, scoped):
     from nodvard_deck_ext_shield.patching import save_baseline
 
     Guard, Defender = shield_guard
@@ -1941,16 +2531,24 @@ async def test_legacy_cloudflared_group_preserves_previous_binding(shield_guard,
     exposed = local.replace("127.0.0.1:45021", "0.0.0.0:45022")
     engine, sm = await _engine()
     try:
-        scans = {None: [local], "local": [local], "public": [exposed]}
-        ctx = _Ctx(sm, [*scans[previous_binding], exposed], settings={"guard_dynamic_processes": ["cloudflared"]})
+        scans = {None: [local], "local": [local], "public": [exposed], "public_then_local": [exposed, local]}
+        outputs = [*scans[previous_binding], *([local] if previous_binding == "public" else []), exposed]
+        ctx = _Ctx(sm, outputs, settings={"guard_dynamic_processes": ["cloudflared"]})
         guard = Guard(ctx, Defender(ctx))
         if previous_binding is None:
             await save_baseline(ctx, "h1", "ports", {"known": [key], "alerted": []})
-        assert await guard.inspect(ctx._host) == {"events": 0}
+        for _ in scans[previous_binding]:
+            assert await guard.inspect(ctx._host) == {"events": 0}
         if previous_binding is not None:
-            await save_baseline(ctx, "h1", "ports", {"known": [key], "alerted": []})
-        assert await guard.inspect(ctx._host) == {"events": int(previous_binding != "public")}
+            saved = {"known": [key], "alerted": []}
+            if scoped:
+                saved["unscoped_ports"] = []
+            await save_baseline(ctx, "h1", "ports", saved)
         if previous_binding == "public":
+            assert await guard.inspect(ctx._host) == {"events": 0}
+        public_approval = previous_binding == "public" or scoped
+        assert await guard.inspect(ctx._host) == {"events": int(not public_approval)}
+        if public_approval:
             assert await guard.list_events() == []
             return
         [warning] = await guard.list_events()
@@ -3126,11 +3724,14 @@ async def test_partial_file_check_keeps_setup_evidence_only_for_unseen_files(shi
         }
         assert await guard.inspect(ctx._host) == {"events": 0}
         if setup_repeated:
+            from nodvard_deck.services import host_setup
             from nodvard_deck.services.hosts import record_setup_run
 
             run_end = datetime.now(UTC)
             host_row = SimpleNamespace(host_metadata=ctx._host.metadata)
-            record_setup_run(host_row, run_end, run_end, record={"user": "nodvard", "actions": []})
+            report = host_setup.setup_report("", user="nodvard")
+            record = host_setup.setup_record("nodvard", report, sudo=True)
+            record_setup_run(host_row, run_end, run_end, record=record)
             ctx._host.metadata.update(host_row.host_metadata)
         assert await guard.inspect(ctx._host) == {"events": 0}
         assert await guard.inspect(ctx._host) == {"events": 2}
@@ -3140,6 +3741,51 @@ async def test_partial_file_check_keeps_setup_evidence_only_for_unseen_files(shi
         assert adopted["detail"]["by_setup"] is True
         assert [change["path"] for change in adopted["detail"]["changes"]] == [rule_path]
         assert rule_path not in (await load_files(ctx))["accepted"]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_unchanged_setup_report_preserves_evidence_for_unreadable_file(shield_guard):
+    from datetime import UTC, datetime, timedelta
+
+    from nodvard_deck.services import host_setup
+    from nodvard_deck.services.hosts import record_setup_run
+
+    Guard, Defender = shield_guard
+    path = "/etc/gshadow"
+    passwd = f"{SHA_A} 644 root 1 10 - /etc/passwd"
+    group = f" 640 root 1 10 - {path}"
+    before = _output(files=f"{passwd}\n{SHA_A}{group}")
+    limited = _output(files=passwd).replace("@@uid\n0\n", "@@uid\n1000\n")
+    after = _output(files=f"{passwd}\n{SHA_B}{group}")
+    engine, sm = await _engine()
+    try:
+        ctx = _Ctx(sm, [before, limited, limited, after])
+        guard = Guard(ctx, Defender(ctx))
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        mark = host_setup.STATE_MARK
+
+        def setup(end, old, action=""):
+            output = f"{action}\n{mark} before {old} 640 root {path}\n{mark} after {SHA_B} 640 root {path}"
+            report = host_setup.setup_report(output, user="nodvard")
+            record = host_setup.setup_record("nodvard", report, sudo=False)
+            row = SimpleNamespace(host_metadata=ctx._host.metadata)
+            record_setup_run(row, end, end, record=record)
+            ctx._host.metadata.update(row.host_metadata)
+
+        end = datetime.now(UTC) - timedelta(seconds=1)
+        files = await load_files(ctx)
+        files["checked_at"] = (end - timedelta(seconds=1)).timestamp()
+        await save_files(ctx, files)
+        setup(end, SHA_A, "Zur Gruppe sudo hinzugefügt.")
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        setup(datetime.now(UTC), SHA_B)
+        assert await guard.inspect(ctx._host) == {"events": 0}
+        assert await guard.inspect(ctx._host) == {"events": 1}
+        [event] = await guard.list_events(include_acknowledged=True)
+        assert event["acknowledged"] and event["detail"]["by_setup"]
+        assert (await load_files(ctx))["accepted"][path]["sha256"] == SHA_B
     finally:
         await engine.dispose()
 

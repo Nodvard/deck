@@ -2,6 +2,8 @@
 
 # Nodvard Deck
 
+Installer für Proxmox und Docker Compose: https://nodvard.com/scripts/
+
 Self-hosted, Quelltext einsehbar (PolyForm Noncommercial), kostenlos für private Nutzung
 
 Installer für Proxmox und Docker Compose findest du unter [Nodvard Scripts](https://nodvard.com/scripts/).
@@ -90,7 +92,7 @@ Die Bilder zeigen Beispieldaten. Klicke auf ein Bild für die vergrößerte Ansi
 
 | Erweiterung | Was sie macht |
 |---|---|
-| Gameserver (Beta) | Gameserver starten/stoppen und aktuellen Beitrittscode anzeigen (bisher nur Valheim als Windows-Dienst) |
+| Gameserver (Beta) | Valheim als Windows-Dienst starten und stoppen, Beitrittscode anzeigen; eigene Bots auf Linux mit Docker hosten, mit Dateien, Live-Logs und Shell |
 | Dokumente | Dokumentenarchiv mit Texterkennung (OCR) und Volltextsuche |
 | Inventar | Geräte und Gegenstände mit Kaufdaten und Garantie-Erinnerung |
 | Nextcloud | Nextcloud als Quelle im Dateimanager, dazu eine Kachel mit Version, Updates, freiem Speicher, aktiven Nutzern und Last |
@@ -299,14 +301,17 @@ Wer Deck oder andere Dienste auf Proxmox VE einrichten möchte, findet im Katalo
 - **Eingerichtete Verbindungen:** Deck spricht per SSH oder API mit deinen eingetragenen Servern und Diensten.
   Eigene App-Kacheln speichern nur Links; Deck baut keine automatischen Verbindungen zu ihren Zieladressen auf
   ([Eigene App-Links](backend/src/nodvard_deck/services/custom_apps.py)). Sprachmodell-Anbieter sind optional.
-  Ollama (lokal) ist die Voreinstellung. Deck kontaktiert die eingerichteten Haupt- oder Ersatzserver.
+  Ollama (lokal) ist die Voreinstellung. Ollama und `openai_compat` kontaktieren die eingerichteten Haupt- oder
+  Ersatzanbieter. Dazu können externe Cloud-Anbieter wie OpenRouter gehören.
   Der gewählte Anbieter erhält die jeweilige Anfrage und die dafür zusammengestellten Server- oder Containerdaten,
   darunter Servernamen und bei der Container-Analyse auch Protokollauszüge. Die gesamte Deck-Datenbank wird dafür
   nicht übertragen. Ein hinterlegter Anbieter-Token wird zur Anmeldung verwendet. Ohne eingerichtete Adresse
   findet kein Aufruf statt. Bei externen Anbietern verlassen diese Daten dein Netz. Auch ein privater Endpunkt
   kann Anfragen weiterleiten. Der Hinweis „Daten verlassen dein Netz“ bewertet nur die eingetragene Adresse,
-  nicht den Anbieter ([Anbieter einrichten](docs/18-SHIELD.md#nodvard-ki-anbieter-einrichten),
-  [Anbindung](extensions/shield/src/nodvard_deck_ext_shield/ollama.py),
+  nicht den Anbieter; ohne eingerichteten Anbieter findet kein Aufruf statt
+  ([Anbieter einrichten](docs/18-SHIELD.md#nodvard-ki-anbieter-einrichten),
+  [Ollama-Anbindung](extensions/shield/src/nodvard_deck_ext_shield/ollama.py),
+  [OpenAI-kompatible Anbindung](extensions/shield/src/nodvard_deck_ext_shield/openai_compat.py),
   [Anfragedaten](extensions/shield/src/nodvard_deck_ext_shield/__init__.py)).
 - **Deine Server fragen selbst nach:** Nodvard Shield lässt sie einmal am Tag ihre Paketlisten bei ihren Paketquellen
   neu laden, um Updates zu finden. Schaltest du im Modul Docker die Suche nach neuen Images ein (Standard aus), fragen
@@ -358,7 +363,7 @@ Zugang mit weitreichenden Rechten benötigen. In Deck begrenzen Benutzerrollen d
 | [Nodvard Shield](extensions/shield/extension.toml) | SSH; Scans nur auf lesbaren Dateien, für vollständige Prüfungen, Updates und Quarantäne Root-Rechte über `sudo` und `shield-root`; Container-Wache zusätzlich mit Docker-Zugriff. |
 | [Docker](extensions/docker/extension.toml) | SSH und Gruppe `docker` für volle Funktionen, praktisch Root-Rechte; „Nur bedienen“ nutzt `sudo` mit `docker-root` ohne diese Gruppe und erlaubt keine Stack- oder Image-Verwaltung. |
 | [Terminal](extensions/terminal/extension.toml), [Skripte](extensions/scripts/extension.toml) | SSH; Befehle und Dateizugriffe haben die Rechte des angemeldeten Benutzers. Skripte benötigen je nach Inhalt zusätzliche Rechte. |
-| [Gameserver](extensions/gameserver/extension.toml) | SSH mit den Rechten für die im Profil hinterlegten Start-, Stopp- und Sicherungsbefehle. |
+| [Gameserver](extensions/gameserver/extension.toml) | SSH für die Start-, Stopp- und Sicherungsbefehle; für Bots zusätzlich Docker-Rechte, Dateizugriff und `secrets.read:bot-secret:*` zum Lesen hinterlegter Bot-Zugänge. |
 | [Inventar](extensions/inventory/extension.toml) | Manuelle Einträge ohne Serverzugang; Hardware-Auslesen über SSH. |
 | [Proxmox VE](extensions/proxmox/extension.toml), [Proxmox-Backups](extensions/backups/extension.toml) | Eigene API-Tokens mit Lese- bzw. Aktionsrechten; SSH nur für zusätzliche Serverfunktionen. Getrennte Rollen für Lesen, Steuern und Backups: [Rechte je API-Aufruf](docs/10-PROXMOX-TOKEN.md). |
 | [Pi-hole](extensions/pihole/extension.toml) | API-Passwort für Statistiken und die angebotenen Änderungen. |
@@ -391,8 +396,10 @@ deploy/      Dockerfile, docker-compose, Backup-/Restore-Skripte
 docs/        Architektur, Extension-API, Datenmodell, API-Referenz
 ```
 
-Der Kern enthält keinen herstellerspezifischen Code. Die Anbindungen (Proxmox, Docker, Pi-hole …)
-liegen in Erweiterungen. Das Prüfskript `scripts/check_core_purity.py` prüft diese Trennung.
+Die Anbindung der Dienste (Proxmox, Docker, Pi-hole …) steckt in Erweiterungen.
+`scripts/check_core_purity.py` prüft Python-Code des Kerns
+auf Erweiterungsimporte und ausgewählte Produktnamen. Das Vokabular für Nutzungsdaten enthält Produktkennungen;
+das Backend-Paket installiert auch gemeinsame Abhängigkeiten für Erweiterungen.
 Mehr dazu: [docs/01-ARCHITECTURE.md](docs/01-ARCHITECTURE.md).
 
 ## Entwicklung

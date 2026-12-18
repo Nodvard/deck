@@ -1,0 +1,806 @@
+version = "0.16.0"
+date = "2026-12-18"
+title = "Server-Warnungen und Erreichbarkeit"
+
+[[entries]]
+kind = "behoben"
+text = "In Nodvard Dock passen Produktnamen, Modullisten und Feldnamen zur Ausgabe. Die Automatik nennt das Löschen von Containern und Volumes als hohes Risiko. Die Nutzungsdaten erklären, wann das Teilen gesperrt ist und dass die Anzahl fremder Module als Größenklasse übermittelt wird. Dock bewahrt beim Speichern auch Push-Regeln für ausgeblendete Meldungsarten und kann beschädigte Meldungskataloge überspringen."
+bereich = "dock"
+
+[[entries]]
+kind = "behoben"
+text = "In Nodvard Dock startet das Docker-Modul automatisch. Die Server-Detailseite verlinkt auf die gefilterte Container-Ansicht. Leere Ansichten in Aktionen und Tresor erklären den ersten Schritt."
+bereich = "dock"
+
+[[entries]]
+kind = "behoben"
+text = "Die Einstellungen verwenden „Farbschema“ und deutsche Prioritäten für Push-Meldungen. „Wie bisher“ übernimmt bei ntfy die eingestellte Priorität. Andere Kanäle verwenden ihre Standardpriorität. Das Datumsfeld im Protokoll richtet sich nach der eingestellten Sprache und erklärt ungültige Eingaben. Die Container-Konsole gibt Hinweise zur Einrichtung und zum Zustand des Containers. Sie zeigt Containernamen und Server-Markierungen unverändert an. Zum Fortsetzen pausierter Container verweist sie direkt auf den Server. Nach der Korrektur kannst du die Verbindung erneut versuchen. Das Cockpit ergänzt fehlende Gastwerte aus Proxmox. Die Live-Messung berücksichtigt Gaststarts schon vor der nächsten Host-Erkennung."
+bereich = "kern"
+
+[[entries]]
+kind = "dokumentation"
+text = "Die Fehlersuche (deutsch und englisch) erklärt jetzt, was bei Pi-hole, Plex, Jellyfin, qBittorrent, Uptime Kuma, Home Assistant und Vaultwarden hilft, wenn das Modul nicht erreichbar ist, die Anmeldung abgelehnt wird oder nichts eingetragen ist."
+bereich = "deck"
+
+[[entries]]
+kind = "dokumentation"
+text = "Auf den Einstellungsseiten von Pi-hole, Uptime Kuma, Home Assistant, Vaultwarden, Jellyfin, Plex, qBittorrent, Nginx Proxy Manager und Synology führt ein Link zum passenden Abschnitt der Anleitung. Für Pi-hole, Uptime Kuma, Home Assistant und Vaultwarden gibt es neue Abschnitte auf Deutsch und Englisch. Sie erklären unter anderem, welche Geräte- und Adressdaten bei Pi-hole und Uptime Kuma sichtbar sind."
+bereich = "deck"
+
+[[entries]]
+kind = "dokumentation"
+text = "Die Abnahmeliste für Pi-hole nennt die Texte der Oberfläche jetzt wörtlich und beschreibt den Fall, in dem Pi-hole eine Pause nicht bestätigt."
+bereich = "pihole"
+
+[[entries]]
+kind = "dokumentation"
+text = "Für Nginx Proxy Manager, Uptime Kuma und Home Assistant gibt es Abnahmelisten, mit denen sich das Modul Schritt für Schritt an einem echten Dienst prüfen lässt."
+bereich = "deck"
+
+[[entries]]
+kind = "dokumentation"
+text = "Für Jellyfin, qBittorrent und Vaultwarden gibt es Abnahmelisten, mit denen sich das Modul Schritt für Schritt an einem echten Dienst prüfen lässt."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Fehlt eine eingeschaltete Erweiterung in der neuen Version, meldet Deck das einmal beim Start. Ist der Datenordner beim Start noch gesperrt, holt Deck den Push-Versand nach der Freigabe nach. Bei einem Ladefehler der Push-Erweiterung bleibt der Auftrag für den nächsten Start offen. Beim Fortsetzen überspringt Deck bereits bestätigte Ziele, auch einzelne Matrix-Räume. Hat jemand das umbenannte Modul nach einem Rückweg auf eine ältere Version eingeschaltet, berücksichtigt Deck den dort verwendeten Eintrag. Ausgeblendete Einträge lassen sich nicht versehentlich über ihre Kennung ausschalten. Unter „Nicht mehr vorhandene Module“ kannst du die Erweiterung ausschalten, damit sie bei ihrer Rückkehr aus bleibt. Ihre Daten bleiben erhalten. Ist die Beschreibungsdatei defekt oder fehlt sie, zeigt Deck einen Ladefehler. Bei einem leeren Ordner berücksichtigt Deck gültige Beschreibungsdateien in anderen Ordnern."
+bereich = "kern"
+
+[[entries]]
+kind = "behoben"
+text = "Die Update-Übersicht zeigt auch bei umbenannten Modulen an, wenn sie in der installierten Version fehlen, und überspringt ihre Statusabfragen."
+bereich = "kern"
+
+[[entries]]
+kind = "behoben"
+text = "Sind Push-Vorgaben in einer Sicherung fälschlich als Liste gespeichert, verwendet Deck für den Versand und in den Einstellungen die Standardwerte."
+bereich = "kern"
+
+[[entries]]
+kind = "sicherheit"
+text = "Eigene Sperrmuster gelten auch für Befehle, die Module selbst ausführen, und werden beim Freigeben wartender Vorschläge erneut geprüft. Deck wartet bis zu drei Sekunden auf einen freien Prüfplatz. Sobald der Platz frei ist, erhält die Prüfung bis zu drei weitere Sekunden. Läuft eine der Fristen ab, lehnt Deck den betroffenen Befehl mit einem Hinweis ab. Ungültige Einträge oder Listen werden beim Speichern abgelehnt und bei bereits gespeicherten Werten übersprungen und im Serverprotokoll gemeldet. Eine SSH-Sitzung prüft die Freigabe direkt vor dem Senden erneut."
+bereich = "kern"
+
+[[entries]]
+kind = "behoben"
+text = "Die Wiederholungssperre hält ihre Grenze auch bei gleichzeitigen Vorschlägen ein. Sie zählt Proxmox-Snapshots je Name und lässt Zusatzangaben ohne Wirkung bei Proxmox-Aktionen außer Acht. Auf Linux- und anderen Servern mit POSIX-Shell erkennt sie einfache Befehle trotz zusätzlicher Leerzeichen zwischen Argumenten oder Leerzeilen am Rand wieder. Das gilt auch für Befehle mit ANSI-C-Zitaten. Leerzeichen innerhalb dieser Zitate, in verschachtelten Befehlen und in Bash-Regulärausdrücken bleiben erhalten. Auf Windows-Servern zählt der Befehl wie eingegeben. Die Sperre unterscheidet Skripte mit eigenen Tresorwerten."
+bereich = "kern"
+
+[[entries]]
+kind = "sicherheit"
+text = "Module können die Aktionstypen anderer Module nicht mehr überschreiben. Bietet der Anbieter eines Servers eine gleichnamige Aktion für die Server-Seite an, gelten auf diesem Server seine Freigaberegeln und seine Ausführung. Bei einer internen Anbieteraktion bleibt die gleichnamige allgemeine Aktion verfügbar. Ältere Vorschläge mit unklarer Zuordnung müssen erneut gestellt werden."
+bereich = "kern"
+
+[[entries]]
+kind = "dokumentation"
+text = "Das Großmengen-Inventar erfasst die allgemeinen und serverbezogenen Alarm-Regeln mit ihrer festen Grenze von vier Regeln, Reihenfolge und Einstellungsvererbung."
+bereich = "system"
+
+[[entries]]
+kind = "behoben"
+text = "Die Backup-Übersicht prüft im Verlauf und in der automatischen Fehlersuche bis zu 16 fehlgeschlagene Sammelläufe je Abruf. Ist die Suche unvollständig, erscheint ein Hinweis. Beim Prüfen eines Sammelprotokolls zeigt der Verlauf das Ergebnis für den Gast an, sobald es feststeht. Bleibt es unklar, bezieht sich der Hinweis auf die gelesenen Protokollzeilen. Bei einem Lesefehler steht der Hinweis direkt am Lauf, und das Protokoll lässt sich dort erneut prüfen. Ein späterer Lesefehler überschreibt kein bereits gelesenes Protokoll."
+bereich = "backups"
+
+[[entries]]
+kind = "sicherheit"
+text = "Das Sicherungsskript übernimmt die Datenbank, Tresor-Schlüsseldateien und Moduldaten des Dienstes auch bei Klein- und Mischschreibung der Variablennamen. Es bricht vor dem Anhalten ab, wenn Einstellungen mehrfach gesetzt sind, der Arbeitsordner abweicht oder eine Quelle außerhalb des Datenvolumes liegt oder selbst eine Verknüpfung ist. Das gilt auch für Einbindungen, die die Konfigurationsdatei oder den Datenordner überlagern. Alte Images ohne den Sicherungsbefehl liefern mit der Standarddatenbank weiter ein tar.gz. Sicherungsdaten bleiben aus den Container-Protokollen. Das Skript startet die angehaltenen Container wieder. Parallele Aufrufe nutzen dieselbe Sperrdatei im richtigen Checkout. Mit erhöhten Rechten gehört eine neue Sperrdatei dem Aufrufer. Zielpfade behalten Zeilenumbrüche, die Zwischendatei bleibt privat, und neue Zielordner werden nur unter einem geschützten Elternordner übergeben."
+bereich = "backups"
+
+[[entries]]
+kind = "sicherheit"
+text = "Beim Anlegen eines Backup-Jobs warnt das Formular vorab, dass Proxmox ältere Sicherungen löschen kann. Der Job benötigt eine Freigabe mit hohem Risiko."
+bereich = "backups"
+
+[[entries]]
+kind = "behoben"
+text = "Deck lädt auch lange Backup-Verläufe und zeigt bei unvollständigen Verläufen und Protokollen, wie viel gelesen wurde. Bei einem Zeitlimit für Sammelprotokolle bleiben die bereits ermittelten Jobstände sichtbar. Das Cockpit zeigt bis zu fünf Lesehinweise und meldet, wenn Backup-Daten nicht abrufbar sind. Fehlgeschlagene Backups bleiben im Widget auch bei unvollständigen Daten rot. Der Backup-Wächter meldet Fehler und Entwarnungen für Jobs, die an einen erreichbaren Knoten gebunden sind, auch wenn ein anderer Knoten ausfällt."
+bereich = "backups"
+
+[[entries]]
+kind = "behoben"
+text = "Proxmox und die Systemseite zeigen bei großen Paketlisten auch einen teilweise gelesenen Stand an. Ein Hinweis zeigt, ob das Größen- oder Zeitlimit erreicht wurde. Bei einem Ausfall bleiben der zuletzt bestätigte Neustartbedarf und der Zeitpunkt einer gespeicherten Paketliste sichtbar. Auch gekürzte Listen aus einem früheren Abruf sind als alt gekennzeichnet."
+bereich = "deck"
+
+[[entries]]
+kind = "verbessert"
+text = "Über die Schnittstelle kann die Bot-Suche auf Wunsch eine leere Liste liefern, wenn der gemeinsame Ordner für Bots fehlt. Widersprüchliche Meldungen des Servers werden als Fehler angezeigt."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Die Bot-Abnahme ordnet Vorschläge und Bots dem eigenen Lauf zu, bevor sie aufräumt. Wenn sich Reste auf dem Bot-Server nicht ausschließen lassen, meldet sie den Rückbau als ungeklärt."
+bereich = "deck"
+
+[[entries]]
+kind = "verbessert"
+text = "Der Benutzer im Container heißt jetzt „nodvard-deck“. Die Einrichtung des Update-Helfers verwendet ebenfalls den neuen Namen. Befehle aus älteren Anleitungen mit dem alten Namen funktionieren weiter, deine Dateien bleiben, wie sie sind."
+
+[[entries]]
+kind = "verbessert"
+text = "Große Dateilisten und Suchergebnisse lassen sich seitenweise nachladen. Bot-Ordner werden beim Blättern nur einmal gelesen. Ist eine Fortsetzung abgelaufen, lädt Deck den Ordner neu. Die Suche prüft mehrere Quellen gleichzeitig und meldet unvollständige Ergebnisse. Nach einem Verbindungsfehler lässt sich auch die letzte Suchseite erneut abrufen. Wer während einer laufenden Anfrage einen neuen Suchbegriff mit Enter abschickt, startet damit die nächste Suche."
+bereich = "deck"
+
+[[entries]]
+kind = "verbessert"
+text = "Der Dokumenteingang liest alle Ordnerseiten. Auch über mehrere Abrufe hinweg kommen unversuchte Dateien zuerst an die Reihe. Fehlgeschlagene Dateien erscheinen separat und werden danach der Reihe nach erneut versucht."
+bereich = "documents"
+
+[[entries]]
+kind = "verbessert"
+text = "Die Wiederherstellung unterstützt größere Sicherungen mit vielen Moduldateien und langer Historie. Im Test mit 250.000 Dateien brauchte allein das Lesen des Inhaltsverzeichnisses rund 200 MiB Arbeitsspeicher. Die Statusabfrage liest die Metadaten der Vormerkung. Rundet Deck eine Größenangabe bei überschrittener Grenze, zeigt es auch die exakten Bytewerte."
+bereich = "kern"
+
+[[entries]]
+kind = "dokumentation"
+text = "Die Lizenzhinweise erklären, wie Sie den passenden Quelltext der Debian-Pakete für Deck, Dock und den Update-Helfer herunterladen oder anfordern können."
+
+[[entries]]
+kind = "sicherheit"
+text = "Die Debian-Quellarchive werden vor der Veröffentlichung anhand signierter Paketlisten geprüft. Ein signierter Nachweis ordnet jedem Image das passende Quellarchiv zu."
+
+[[entries]]
+kind = "verbessert"
+text = "Die Beispieldaten zeigen zusätzliche Server- und Gastarten, laufende und gestoppte Gäste, Vorlagen, fehlende und veraltete Hilfsskripte sowie weitere Zustände bei Server-Zustand, Proxmox, Backups und Containern. Das Cockpit zeigt CPU- und RAM-Werte für laufende Beispielserver."
+bereich = "kern"
+
+[[entries]]
+kind = "verbessert"
+text = "Bestehende Demo-Installationen erhalten beim nächsten Start im Demo-Modus die zusätzlichen Beispielserver. Bereits entdeckte Server behalten dabei ihre Zuordnungen."
+bereich = "kern"
+
+[[entries]]
+kind = "behoben"
+text = "Die Backup-Überwachung und Messwertverläufe verwenden auch bei aktiven Beispieldaten ausschließlich echte Messungen und Sicherungen. Das Backup-Center zeigt die Warnung beim zugehörigen Beispiellauf. Gespeicherte Hilfsskriptprüfungen haben Vorrang vor Beispielhinweisen. Proxmox ordnet Paketstände auch bei gleichnamigen Knoten korrekt zu, hält echte Gastverläufe frei von Beispielaufgaben und zeigt Beispielgäste schreibgeschützt an."
+bereich = "kern"
+
+[[entries]]
+kind = "dokumentation"
+text = "Die öffentlichen Texte von Nodvard Dock beschreiben den Funktionsumfang und verlinken passende Skripte. Der Schnellstart lädt die Compose-Datei mit dem Digest des geprüften Dock-Images. Vor der Veröffentlichung der Dock-READMEs wird dieser öffentliche Download geprüft. Nach einem Downloadfehler lässt sich der Schnellstart erneut ausführen. Bei einer vorhandenen `compose.yml` verweist er auf die Anleitung zum Aktualisieren. Die Versions-Tags werden erst nach erfolgreicher Release-Prüfung gesetzt. Das Dock-Tag `latest` bleibt bei überlappenden Release-Läufen bei der höheren Version."
+
+[[entries]]
+kind = "neu"
+text = "Fehlt Docker Compose v2 für ein Container-Update, kann Deck es jetzt aus den Paketquellen deines Servers nachinstallieren. Vorher fragt Deck nach deiner Freigabe."
+
+[[entries]]
+kind = "behoben"
+text = "Abgelehnte, abgelaufene und verworfene Image-Updates erscheinen im Update-Fenster neutral."
+
+[[entries]]
+kind = "behoben"
+text = "Der bisherige Beispiel-Webserver behält seine drei Container auch mit Docker-Markierungen. Die vollständigen Beispieldaten zeigen weiterhin alle zusätzlichen Containerzustände; Containerliste, Messwerte und Stack-Ansicht passen zusammen."
+bereich = "docker"
+
+[[entries]]
+kind = "behoben"
+text = "Kennt Deck seine eigene Container-ID, lassen sich andere Deck-Container auch bei gleichem Namen stoppen. Das laufende Deck bleibt auch ohne Server-Markierung geschützt. Deck bricht beim Stoppen und Löschen ab, wenn ein anderer Container die Ziel-ID als Namen trägt."
+
+[[entries]]
+kind = "behoben"
+text = "Deck erkennt beim Stoppen auch umbenannte Update-Helfer am Image-Label. Im Modus „Nur bedienen“ braucht das Stoppen docker-root ab Version 7. „Verbindung prüfen“ zeigt an, welche Funktionen mit einem älteren Helfer fehlen. Ab Version 4 liefert der Helfer der Containerliste vollständige IDs."
+
+[[entries]]
+kind = "behoben"
+text = "Die Containerliste erkennt Deck anhand der Container-ID auch über entfernte Docker-Kontexte. Eine ID aus /etc-Mounts zählt nur mit passendem Hostnamen. Läuft Deck in Docker und kann seine eigene Container-ID nicht bestätigen, sperrt es im vollen Docker-Modus das Stoppen. Im Modus „Nur bedienen“ kann Deck dann auf einem anderen Server stoppen, sofern es ihn anhand der Boot-ID eindeutig vom eigenen Server unterscheiden kann."
+
+[[entries]]
+kind = "behoben"
+text = "Die Stack-Liste erscheint, während Deck die Dateiprüfungen in Blöcken nachliefert. Fehlende Ergebnisse werden als ungeprüft angezeigt. Beim direkten Listenabruf mit Prüfung gilt ein gemeinsames Zeitlimit. Stack-Updates und Git-Neustarts unterstützen bis zu 1.000 Dienste. Die Update-Rückfrage nennt alle Dienste mit demselben Image-Tag, auch bei anderer Schreibweise. Ändert sich die Auswahl, ist ein neuer Vorschlag nötig. Bei verschiedenen alten Images für denselben Tag bricht Deck den Rückweg ab und behält die Sicherungen."
+bereich = "docker"
+
+[[entries]]
+kind = "behoben"
+text = "Ältere Shield-Ereignisse lassen sich auch je Server nachladen. Zähler und „Alle abhaken“ erfassen auch offene Ereignisse von Servern außerhalb der laufenden Überwachung. Die Sammelaktion berücksichtigt alle bis zum Öffnen der Rückfrage offenen Ereignisse der Auswahl. Bei Dateiänderungen bleibt die Warnung offen, wenn Shield den gemeldeten Stand beim Bestätigen nicht wiederfindet. Auch bei langsamen Antworten zeigt Shield an, wann eine Prüfung fertig ist."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Deck prüft vor einem Stack-Update, ob sich die Volumes der gewählten Dienste sichern lassen. Beim Zurückspielen aus großen Sicherungen lassen sich bis zu 256 Volumes je Durchgang auswählen. Ältere Sicherungen mit Inhaltslisten über 64 KiB lassen sich bis 1 MiB weiterhin lesen. Überschreitet eine neue Inhaltsliste die Größenbegrenzung, meldet Deck das vor dem Sichern."
+bereich = "docker"
+
+[[entries]]
+kind = "behoben"
+text = "Deck prüft vor dem Stoppen, ob ein Container die freigegebene ID als Namen trägt. Danach bestätigt Deck die ID und den gestoppten Zustand. Entfernt Docker den Container nach erfolgreichem Stopp wie vorgesehen automatisch, zählt das als Erfolg. Im Modus „Nur bedienen“ braucht das Stoppen docker-root ab Version 7. Die automatische Entfernung erkennt der Helfer ab Version 9."
+
+[[entries]]
+kind = "dokumentation"
+text = "Die Einrichtungsanleitung erklärt, wann der HTTP-Warnbalken beim direkten Zugriff auf einen Container erscheint und welche Angaben Deck bei einem vertrauenswürdigen Proxy auswertet. Die Auslieferungsanleitung beschreibt den Schlüsselwechsel für den Update-Helfer."
+
+[[entries]]
+kind = "dokumentation"
+text = "Die Shield-Anleitung und der Hinweis bei gesperrten Loopback-Adressen nennen 127.0.0.1 und ::1 für lokal erreichbare Dienste und empfehlen HTTPS für Verbindungen im Heimnetz."
+bereich = "shield"
+
+[[entries]]
+kind = "dokumentation"
+text = "README und Dokumentation sind sachlicher formuliert. Beide README-Dateien verlinken zur Installationsseite für Proxmox und Docker Compose. Die Datenschutzhinweise erklären, welche Daten an externe Anbieter gesendet werden."
+bereich = "kern"
+
+[[entries]]
+kind = "dokumentation"
+text = "Die README von Deck und die von Dock verweisen jetzt auf den Katalog Nodvard Scripts und auf die Anleitungen zu Proxmox auf nodvard.com. In der Dock-README heißt der Abschnitt zum Übernehmen vorhandener Stacks jetzt „Vorhandene Stacks übernehmen“."
+
+[[entries]]
+kind = "dokumentation"
+text = "Die Proxmox-Anleitung erklärt, wann ein Backup-Token Schreibrechte auf einem neuen Speicher braucht und wie du einen Namenskonflikt im Tresor löst. Die englische Fassung erklärt auch, wie du das Administratorpasswort geschützt eingibst und alte Tokens vor dem Löschen prüfst."
+bereich = "proxmox"
+
+[[entries]]
+kind = "neu"
+text = "Deck warnt, wenn ein Server länger als fünf Minuten keine Messwerte liefert, und gibt Entwarnung, sobald wieder Werte kommen. Die Wartezeit ist einstellbar. Für Proxmox-Gäste zählt der neueste bekannte Gastzustand. Fehlende Proxmox-Werte werden als Lücken erfasst. Bei langsamem Push läuft die Messung weiter. Deck prüft für ausstehende Zustellungen die aktuellen Push-Regeln und Wartungsfenster und holt eine stumme Entwarnung erst nach einer Messung außerhalb des Fensters nach. Wartende Pushes bleiben nach dem Löschen ihres Verlaufseintrags erhalten. Nach einem Neustart setzt Deck den Versand bei den noch offenen Push-Zielen fort."
+
+[[entries]]
+kind = "behoben"
+text = "Fehlerhafte Alarmdaten aus einer Sicherung blockieren keine weiteren Messwertwarnungen. Neue Wartungsfenster dürfen höchstens 366 Tage dauern. Deck überspringt ungültige gespeicherte Fenster."
+
+[[entries]]
+kind = "behoben"
+text = "Die Proxmox-Seite übernimmt Sperren von Gästen auch nach einem Neustart mit zurückgestellter Uhr in der richtigen Reihenfolge. Geöffnete Gastdetails werden auch bei einem vorübergehenden Fehler der Hostliste aktualisiert."
+bereich = "proxmox"
+
+[[entries]]
+kind = "behoben"
+text = "Beim gleichzeitigen Speichern von Einstellungen und Entfernen von Zugangsdaten bleibt deren Anzeige aktuell. Ein Fehler beim Entfernen erscheint direkt am betroffenen Zugang und bleibt neben der Bestätigung für die gespeicherten Einstellungen sichtbar."
+
+[[entries]]
+kind = "behoben"
+text = "Wenn ein Docker-Image wegen seines Formats nicht geprüft oder geladen werden kann, nennt Deck auch die Registry als mögliche Ursache."
+bereich = "docker"
+
+[[entries]]
+kind = "verbessert"
+text = "Vor dem Image-Bau prüft ein eigener Testlauf große Bestände mit Server-Attrappen ohne Netzwerk. Er kontrolliert Listen, Zähler, Teilfehler, das Fortsetzen nach Abbruch, Antwortzeiten und die Wiederherstellung beim Start. Die aktuelle Release-Vorbereitung prüft auch für Patch-Zweige, ob der Image-Bau auf diesen Lauf wartet."
+bereich = "kern"
+
+[[entries]]
+kind = "behoben"
+text = "Der Home-Assistant-Verbindungstest prüft den Lesezugriff auf Entitäten. Er meldet ungültige Antworten, zeigt eine Zugriffsverweigerung sofort an und nennt bei einer Zeitüberschreitung den betroffenen Schritt."
+bereich = "home-assistant"
+
+[[entries]]
+kind = "behoben"
+text = "Home-Assistant-Abfragen übernehmen keine Cookies aus Antworten. Ändern sich während eines Verbindungstests die Einstellungen oder Zugangsdaten, bleibt das Ergebnis für den neuen Stand offen."
+bereich = "home-assistant"
+
+[[entries]]
+kind = "sicherheit"
+text = "Deck begrenzt die Größe von Antworten angebundener Dienste beim Empfang und Entpacken. Deck weist unvollständige gzip- und Deflate-Antworten sowie gzip-Antworten mit zu vielen Abschnitten ab."
+
+[[entries]]
+kind = "behoben"
+text = "Deck liest gültige Deflate-Antworten auch bei mehrdeutigem Anfang und beliebiger Stückelung. Bei gültigen HEAD-Antworten bleiben die Statusangabe und die Kopfzeilen auch bei unbekannter Komprimierung verfügbar."
+
+[[entries]]
+kind = "sicherheit"
+text = "Deck lehnt komprimierte Antworten von Home Assistant sowie komprimierte Datei- und Server-Info-Antworten von Nextcloud ab. Bei komprimierten Anmeldefehlern greift die Anmeldepause für Home Assistant und Nextcloud Server-Info. Nextcloud-Uploads belegen erst für die Dateiinformationen einen der vier Plätze für Metadatenabrufe. Für Ordner- und Dateiinformationen gelten feste Wartezeiten und höchstens 4 MiB pro Antwort. Antworten beim Löschen und Verschieben in Nextcloud sind auf 64 KiB begrenzt. Nur Statuscodes für abgeschlossene Schreibvorgänge gelten als Erfolg. Ein bestätigter Schreibvorgang bleibt auch dann erfolgreich, wenn Zielinformationen fehlen. Bei zu großen oder verspäteten Nextcloud-Ordnerlisten, auch bei HTTP 504, und bei komprimiert übertragenen Dateien kennzeichnet Deck die Suche als unvollständig."
+bereich = "deck"
+
+[[entries]]
+kind = "verbessert"
+text = "Die Jellyfin-Tests prüfen die Erstabrufe aller Bibliotheken und die vollständige Menge der Ersatzabrufe. Ausstehende Antworten dürfen Ersatzabrufe bei freien Plätzen und ausreichendem Datenbudget nicht blockieren."
+bereich = "jellyfin"
+
+[[entries]]
+kind = "verbessert"
+text = "Unter „Zuletzt hinzugefügt“ siehst du bis zu zwölf Neuzugänge aus Jellyfin, darunter auch Alben und bereits abgespielte Titel."
+bereich = "jellyfin"
+
+[[entries]]
+kind = "behoben"
+text = "Wenn Deck nur einen Teil der Jellyfin-Daten abrufen kann, zeigt es die verfügbaren Daten weiter an und erklärt, warum etwas fehlt. Bei langsamen Bibliotheken laufen kleinere Ersatzanfragen und Folgeseiten parallel weiter, wenn das Datenlimit es erlaubt. Zu große Antworten zählen mit allen bereits empfangenen Daten. Liefert der neuere Abruf HTTP 404, versucht Deck den älteren auch bei großen Fehlerseiten."
+bereich = "jellyfin"
+
+[[entries]]
+kind = "behoben"
+text = "Wenn Jellyfin den Zugangsschlüssel ablehnt, zeigt Deck den Grund an und wartet fünf Minuten bis zum nächsten automatischen Abruf. Beim Ersetzen eines gebundenen Schlüssels kannst du Adresse und Zertifikatsprüfung auch mit reinen Tresorrechten prüfen. Ändert sich das Ziel währenddessen, musst du es erneut prüfen. Freie Tresoreinträge mit ähnlichem Namen kannst du direkt ersetzen."
+bereich = "jellyfin"
+
+[[entries]]
+kind = "behoben"
+text = "Manuell gestartete Jobs und „Jetzt sichern“ speichern das auslösende Konto am Lauf und erscheinen beim Start im Audit-Protokoll. Auch von Erweiterungen neu angelegte Tresor-Einträge werden protokolliert."
+bereich = "kern"
+
+[[entries]]
+kind = "sicherheit"
+text = "Ablauf-Erinnerungen verweisen ohne Namen oder Ablaufdaten auf den Tresor. Auch bei älteren Erinnerungen bleiben die Namen der Zugänge beim Abruf, im Löschprotokoll und im Protokollexport verborgen."
+bereich = "kern"
+
+[[entries]]
+kind = "sicherheit"
+text = "Nodvard Shield zeigt Fehlerdetails zu Härtungs-Audits und Ausgaben von Update-Läufen nur mit der Berechtigung zum Ausführen auf Servern. Neue und ältere Benachrichtigungen zu fehlgeschlagenen Härtungs-Audits zeigen einen allgemeinen Hinweis."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Der Einrichtungsbefehl ist jetzt eine kurze Zeile, die auch in Webkonsolen nicht mehr hängt. Er lädt das Einrichtungsskript von Nodvard Deck und führt es erst aus, wenn die Prüfsumme stimmt. Der lange Befehl bleibt unter „Ohne Verbindung zu Nodvard Deck“, gemeldet von Fantasenf (#23)."
+bereich = "kern"
+
+[[entries]]
+kind = "behoben"
+text = "Shield berücksichtigt zurückgezogene Meldungen auch dann, wenn es bei einer Ubuntu-Prüfung auf mehrere ältere Datenstände zurückgreift. Wenn vom RHEL-Index nur eine leere Abschlussseite gelesen werden konnte, fragt Shield die Daten beim nächsten Lauf erneut ab. Nach einem Neustart zeigen auch ausgenommene Funde den korrigierten Stand der Quarantäne-Nachschau."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Dienstwarnungen berücksichtigen eine geänderte Auswahl beim Versand und behalten den Hinweis zum Wartungsfenster auch nach einer verspäteten Prüfung."
+bereich = "system"
+
+[[entries]]
+kind = "behoben"
+text = "Verschlüsselte Sicherungen berücksichtigen den eingestellten Pfad, wenn Deck den Anmeldeschlüssel aus einer Datei liest. Tief verschachtelte Einstellungen blockieren Änderungen nicht mehr. Erneutes Speichern derselben Einstellungen verwirft keinen laufenden Verbindungstest. Das Cockpit blendet veraltete Einzelwerte aus, wenn eine frische Teilmessung vorliegt."
+bereich = "kern"
+
+[[entries]]
+kind = "neu"
+text = "Für CPU, Last je Kern, RAM und Swap gibt es eine fertige Linux-Vorlage. Du kannst die Alarmregeln für jeden Server einzeln anpassen. Deck warnt, wenn ein Messwert die Alarmgrenze lange genug erreicht, und meldet Entwarnung, sobald der Wert auf die Entwarnungsgrenze fällt. Beim Abschalten einer Regel meldet Deck offene Alarme als erledigt. Deck prüft Platten und Temperaturen auch dann weiter, wenn die Zuordnung der gespeicherten Alarmregeln zu Servern fehlerhaft ist."
+bereich = "system"
+
+[[entries]]
+kind = "neu"
+text = "Führt Deck zwei Server zusammen, ergänzt es fehlende Alarmregeln aus den gültigen Regeln des anderen Servers. Fehlt beim Zielserver eine gültige Temperaturgrenze, übernimmt Deck eine gültige Grenze des anderen Servers. Wenn die Zusammenführung rückgängig gemacht wird, bleiben später gespeicherte Änderungen am Zielserver erhalten."
+bereich = "system"
+
+[[entries]]
+kind = "neu"
+text = "Scheitert der Versand einer Warnung oder Entwarnung, versucht Deck die Zustellung bei einer späteren Prüfung erneut. Löst der Messwert nach einer Entwarnung einen neuen Alarm aus, bekommt er eine eigene Entwarnung mit dem aktuellen Messwert. Neue Warnungen verwenden die aktuellen Regeln. Änderst du die Temperaturgrenze während einer offenen Warnung, prüft Deck zwei Messungen gegen die neue Grenze."
+bereich = "system"
+
+[[entries]]
+kind = "behoben"
+text = "Änderungen an vorhandenen Listen in Modul-Einstellungen werden zuverlässig gespeichert, auch bei verschachtelten Werten."
+bereich = "kern"
+
+[[entries]]
+kind = "behoben"
+text = "Ein Modul behält den Zugriff auf seine Tabellen, wenn ein ähnlich benanntes Modul ohne gespeichertes Manifest bereits registriert ist. Die alte Freigabe „*“ bestätigt bei einer Übernahme keine aktuellen Modulrechte."
+bereich = "kern"
+
+[[entries]]
+kind = "behoben"
+text = "Ein selbst installiertes Modul lädt auch dann weiter, wenn sein Manifest ein HTTP-Recht mit Hostname statt Netzbereich oder ein Recht mit leerem Bereich nennt. Diese Einträge geben nichts frei, und Deck weist einmal mit einer Meldung darauf hin."
+bereich = "kern"
+
+[[entries]]
+kind = "sicherheit"
+text = "Auch beim Versand über ein anderes Modul braucht der Absender das Senderecht. Die passenden Rechte sind ebenso für freigegebene Aktionen und Terminals erforderlich. Meldungen über entfallene Module warten auch beim ersten Start nach einem Update auf die Reparatur eines bekannten Push-Anbieters. Fehlt die Adresse eines Zusatzkanals, bleiben die übrigen Kanäle erreichbar."
+
+[[entries]]
+kind = "sicherheit"
+text = "Deck fragt vor dem Einschalten nach offenen Modulrechten, auch im Einrichtungsassistenten und nach einer Wiederherstellung mit ungültigen Freigaben. Mitgelieferte Module behalten beim Update ihren Zustand. Neue Rechte aus dem Update gelten als bestätigt und stehen im Protokoll. Selbst installierte Module pausieren, bis du neue Rechte unter Einstellungen → Erweiterungen bestätigst. Dort schaltest du auch das Terminal ein. Fehlt ein Modul vorübergehend, wartet eine ausstehende Push-Warnung bis zu seiner Rückkehr. Deck verwirft sie, sobald das Modul ausgeschaltet ist oder die Rechte nicht mehr offen sind. Ungültige HTTP-Netzbereiche geben nichts frei. Kleinere oder gleichwertige Netze erfordern keine erneute Bestätigung. Für lokale Ziele gelten gesonderte Freigaben. Nach einem Ladefehler kannst du die Modulliste direkt neu laden. Nodvard Dock wartet bei der Einrichtung auf die Bestätigung der Docker-Rechte und zählt die besuchte Modulauswahl in der Schrittanzeige mit."
+
+[[entries]]
+kind = "sicherheit"
+text = "Deck behält die Zuordnung vorhandener Tabellen auch nach einem Neustart. Ähnlich benannte Module können ihre eigenen Tabellen weiter nutzen und auch nach einem Update in ihre Volltexttabellen schreiben. Bei unklarer Herkunft bleibt der Modulzugriff auf die betreffende Tabelle gesperrt."
+
+[[entries]]
+kind = "behoben"
+text = "Deck erkennt Anmeldeseiten bei Dateiänderungen in Nextcloud als Fehler. Umbenennen gelingt auch bei fehlenden Dateiinformationen. Bei Teilfehlern beim Löschen und Verschieben nennt Deck bis zu zehn betroffene Pfade, auch bei einer Nextcloud-Installation im Unterordner."
+bereich = "nextcloud"
+
+[[entries]]
+kind = "behoben"
+text = "Der Dateimanager verschiebt Dateien innerhalb einer Quelle direkt. Beim Kopieren zwischen Quellen bleibt das Original erhalten. Der Dateimanager verfolgt parallele Kopien bis zum jeweiligen Abschluss und zeigt beim Wechsel von Quelle oder Ordner die passende Dateiliste."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Die Nextcloud-Suche begrenzt das Einlesen großer Ordner und meldet unvollständige Ergebnisse. Ungültige Suchpfade werden vor dem Zugriff abgewiesen."
+bereich = "nextcloud"
+
+[[entries]]
+kind = "neu"
+text = "Nach „Verbindung prüfen“ zeigt Deck für Nodvard-OS-Geräte die installierte Version und das Ergebnis des letzten abgeschlossenen Update-Versuchs in der Serverübersicht und auf der Serverseite. Das Ergebnis bleibt während eines neuen Versuchs sichtbar. „Schlüssel vergessen“ entfernt den gespeicherten Bericht."
+
+[[entries]]
+kind = "behoben"
+text = "Die Adressprüfung erkennt NPMplus sowie das offizielle NPM-Image auch aus privaten Registrys. Gestoppte Vorgänger stören die Zuordnung nicht mehr. Im Host-Netz unterscheidet Deck lokale Ports von reinen LAN-Bindungen. Langsame Portabfragen lassen Zeit für weitere Server. Nach einem Update des Docker-Hilfsskripts liest Deck den Netzwerkmodus erneut. Mit dem neuen Hilfsskript bleiben die Ports gestoppter Container auch nach einem Deck-Rollback lesbar (#24)."
+bereich = "npm"
+
+[[entries]]
+kind = "behoben"
+text = "Deck prüft Zertifikate stündlich und meldet jedes höchstens einmal am Tag. Bei bekannter Gültigkeitsdauer beginnt die Warnfrist im letzten Drittel, höchstens 14 Tage vor Ablauf. Deck lädt Zertifikatsarchive nur über geprüftes HTTPS und gleicht auch nach einem Neustart vermeintlich abgelaufene Zertifikate ab. Langsame Exporte lassen Zeit für weitere Zertifikate. Scheitert ein Export, gilt das Ablaufdatum aus der Zertifikatsliste (#25)."
+bereich = "npm"
+
+[[entries]]
+kind = "dokumentation"
+text = "Die Anleitungen von Deck und Dock beschreiben externe Modellanbieter und deren Datenübertragung, Zugriffsrechte, Installation und Lizenzbedingungen genauer. Die Installer für Proxmox und Docker Compose sind direkt verlinkt."
+
+[[entries]]
+kind = "behoben"
+text = "Der öffentliche Export lässt interne Prüfseiten und Bestandslisten weg. Dock erhält eigene Meldevorlagen und Richtlinien. Der Schnellstart lädt die separat veröffentlichte Installationsvorlage mit dem festen Tag des auf beiden Plattformen geprüften Images. Für die Einrichtung über das Netz leitet er zum HTTPS-Zugang oder zu einem SSH-Tunnel. Patches für ältere Reihen stellen ihre Vorlage am jeweiligen Release bereit. Die Update-Anleitung erklärt den Wechsel von älteren Vorlagen."
+
+[[entries]]
+kind = "behoben"
+text = "Ausgeschaltete, nicht mehr mitgelieferte Erweiterungen bleiben auch bei einem Rückwechsel auf eine gespeicherte frühere Kennung aus. Push-Meldungen über fehlende Erweiterungen warten bei einem Ladefehler auf den betroffenen Anbieter. Ein unlesbarer Push-Kanal verhindert die Zustellung an andere Ziele nicht mehr."
+
+[[entries]]
+kind = "verbessert"
+text = "Jedes Release baut das Pelican-Abbild für amd64 und arm64 aus dem geprüften Deck-Abbild mit. Die Release-Seite nennt seinen Digest, seine Bausteinlisten und seinen signierten Herkunftsnachweis."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Unter Pelican erklärt die Einrichtung, wie du deinen eigenen Code verwendest und wann du den Code auch im Dateimanager findest. Bei fehlendem oder falschem Code verweist Deck auf die Serverkonsole, bei zu vielen Versuchen auf den Neustart im Panel. Beim Einspielen einer Sicherung erklären der Assistent und die Systemeinstellungen den Neustart im Panel. Das Egg zeigt, wie du beim Update die bisher wirksamen Einstellungen für sichere Cookies und vertrauenswürdige Proxys beibehältst."
+bereich = "deck"
+
+[[entries]]
+kind = "dokumentation"
+text = "Die Pelican-Anleitung beschreibt den Einrichtungscode in Konsole und Dateimanager, den eigenen Bau von Deck und Pelican-Abbild aus demselben Checkout und das Übernehmen alter Einstellungen beim Update, auch wenn der neue Name leer war."
+bereich = "deck"
+
+[[entries]]
+kind = "dokumentation"
+text = "Das Pelican-Feld für vertrauenswürdige Proxys ist standardmäßig leer. Die Anleitung erklärt, wie Du die Client-Adresse und das HTTPS-Protokoll auch über mehrere Proxys sicher an Deck weitergibst und alte Proxy-Vorgaben entfernst."
+bereich = "deck"
+
+[[entries]]
+kind = "sicherheit"
+text = "Das Pelican-Abbild erhält stable erst, wenn die signierte Freigabe für denselben Digest öffentlich abrufbar ist. Ein höheres Git-Tag ohne freigegebenes Abbild blockiert die Freigabe nicht. Parallele Freigaben vom selben Release-Rechner laufen auch über verschiedene Benutzerkonten hinweg nacheinander und benötigen keinen freien TCP-Port. Die öffentlichen Release-Schlüssel für das Backend werden aus derselben Quelle wie beim Update-Helfer erzeugt."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Pelican-Abbild, Egg und Anleitungen nennen dieselbe Version wie Deck. Das Release-Skript hebt sie mit an. Der Egg-Name zeigt den Umlaut in für Pelican korrekt an."
+bereich = "deck"
+
+[[entries]]
+kind = "neu"
+text = "Deck zeigt unter Pelican das freigegebene Abbild an. Sobald dessen Digest-Referenz im Panel eingetragen ist, kann der Inhaber den Neustart mit Passwort und gegebenenfalls Zwei-Faktor-Code auslösen. Den verschlüsselt gespeicherten Pelican-Schlüssel verwaltet der Inhaber unter den Update-Einstellungen."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Die Pelican-Update-Suche findet ältere Abbilder auch hinter vielen langsamen Registry-Antworten und behält bei einem fehlgeschlagenen Abruf den letzten bekannten Stand. Deck lädt Freigabedatei und Signatur gleichzeitig und meldet Sicherheitskorrekturen aus Zwischenversionen auch bei langsamen Freigabeabrufen. Der Neustartknopf braucht eine gültige Freigabe. Deck verfolgt Neustartaufträge auch nach einem Panel-Timeout, nach einer Fehlerantwort eines Proxys vor dem Panel oder wenn die Update-Suche sie aus einem anderen Tab übernimmt. Kommt keine Verbindung zum Panel zustande, geht ein neuer Versuch sofort. Die Neustartfrist läuft bei einer verstellten Systemuhr normal ab. Die Einrichtung klappt auch bei schon belegtem Tresornamen."
+bereich = "deck"
+
+[[entries]]
+kind = "neu"
+text = "Deck prüft Server und Proxmox-Einzelknoten zusätzlich per Ping. Bei Proxmox-Gästen beginnt die Prüfung, sobald Proxmox die Adresse meldet, die du von Hand eingetragen hast. Für Clusterknoten bleibt der Zustand aus Proxmox maßgeblich. Der Verlauf zeigt auch einzelne Messpunkte und meldet, wenn eine Verlaufsquelle ausgefallen ist. Er nennt außerdem Fehler bei der Adressauflösung und Zeitüberschreitungen. Bei Proxmox gibt es die ersatzweise Port-Prüfung nur mit eingerichtetem Standard-SSH-Zugang. Paketverlust, Ping-Ausfall und ersatzweise Port-Ausfälle haben eigene Meldungen und Entwarnungen."
+
+[[entries]]
+kind = "behoben"
+text = "Deck vermerkt auch die erneute Bestätigung einer Gastadresse im Audit-Protokoll und zeigt bei deaktiviertem Proxmox eine Fehlermeldung. Servertyp und Adressbestätigung lassen sich in derselben Änderung speichern. Deck behält zuordenbare Gastfreigaben auch bei geänderter Großschreibung des Proxmox-Rechnernamens. Kann Deck eine ältere Freigabe nach dem Abgleich nicht zuordnen, kannst du die bisherige Gastadresse unter Server & Zugänge erneut bestätigen. Bei einer neuen Proxmox-Adresse wartet Deck auf einen neuen Abgleich. Bei fehlerhaften Verbindungen prüft Deck die übrigen Server weiter. Ist ein Gast ausgeschaltet, setzt Deck die Prüfung aus und behält seinen offenen Alarm. Nach abgebrochenen Prüfläufen holt Deck ausstehende Meldungen nach. Eine Entwarnung für Ping oder die ersatzweise Port-Prüfung setzt eine passende aktuelle Messung voraus. Im Wartungsfenster gespeicherte Entwarnungen bleiben im Verlauf und lösen keinen späteren Push aus."
+
+[[entries]]
+kind = "behoben"
+text = "Deck zeigt vollständigen Ping-Verlust auch bei manuell angelegten Servern. Die SSH-Port-Prüfung meldet Ausfall und Rückkehr je einmal, auch ohne Ping-Antwort. Ping lässt sich bei ungültiger Paketverlustgrenze abschalten. Nach dem Einschalten zählen nur neue Messungen für Paketverlustwarnungen. Der Verlauf ergänzt verspätete Messungen und räumt alte Werte auch ohne neue Messungen auf. Ping-Zustand und Fehlergrund stammen aus derselben Messung und sind vor dem ersten Kurvenpunkt sowie im Proxmox-Ersatzverlauf sichtbar. Ist der lokale Verlauf nicht lesbar, bleibt der Proxmox-Verlauf verfügbar. Deck startet auch mit Datenbanken aus der Ping-Vorabversion. Nach Rückwechsel auf 0.15.1 und erneutem Update bleiben der letzte Ping-Zustand und sein Fehlergrund auch nach dem Löschen verdichteter Rohwerte erhalten. Alte Tagesmarker gelten nur für eine NPM-Instanz. Unterbrochene Zustellungen laufen auch bei ungültigen gespeicherten Push-Einstellungen weiter."
+
+[[entries]]
+kind = "verbessert"
+text = "Die Plex-Seite zeigt an, wenn weitere Bibliotheken wegen der Anzeigegrenze ausgeblendet sind."
+bereich = "plex"
+
+[[entries]]
+kind = "behoben"
+text = "Plex zählt auch Transkodierungen von Wiedergaben, die wegen der Zeilenbegrenzung ausgeblendet sind."
+bereich = "plex"
+
+[[entries]]
+kind = "behoben"
+text = "Die Proxmox-Installation lädt das Skript einer gewählten Veröffentlichung und prüft vor dem Ausführen dessen Prüfsumme. Das Skript prüft auch die Compose-Datei vor dem Start."
+
+[[entries]]
+kind = "verbessert"
+text = "Veraltete Hilfsskripte lassen sich im Cockpit gemeinsam aktualisieren. Das Formular zeigt SSH-Adresse, Port, Fingerabdrücke, Standardzugang und verbleibende Anmeldeversuche. Ändert sich ein bestätigtes Ziel oder sein Standardzugang, bleibt das Passwort ungesendet."
+
+[[entries]]
+kind = "behoben"
+text = "Einrichtung und Aktualisierung von Hilfsskripten schließen sich auf dem Server gegenseitig aus. Würde ein Update die sudo-Regel eines weiteren Zugangs ungültig machen, bricht es vor dem Austausch ab, auch wenn die Regel einen Kommentar enthält. Das Update funktioniert auch dann, wenn sudo zum Auflisten der Regeln vom Standardzugang ein Passwort verlangt. Lädt sudo die neue Regel nicht oder kann der Standardzugang das Skript nicht starten, stellt Deck den vorherigen Stand wieder her und der Hinweis bleibt sichtbar."
+
+[[entries]]
+kind = "verbessert"
+text = "Proxmox-Gäste mit SSH-Zugang zeigen Linux-Messwerte in ihrer ursprünglichen Auflösung, ergänzt um ältere Proxmox-Werte. Bei einer langsamen Proxmox-Verbindung erscheint der Linux-Verlauf nach kurzer Wartezeit. Fehlen SSH-Messwerte, nutzt das Cockpit die verfügbaren Proxmox-Messwerte. Das Cockpit erkennt gestartete, gestoppte und pausierte Gäste auch bei SSH-Messungen und blendet alte Werte ausgeschalteter oder entfernter Gäste aus."
+bereich = "system"
+
+[[entries]]
+kind = "verbessert"
+text = "Wer Serverbefehle ausführen darf, sieht die Belegung von bis zu 32 Dateisystemen auch über sieben Tage. Bei voller Belegung können neue Einhängepunkte die am längsten ungenutzten ersetzen, sobald eine vollständige Plattenabfrage sie bestätigt. Warnungen und Entwarnungen nutzen weiterhin die Meldungszentrale und Wartungsfenster."
+bereich = "system"
+
+[[entries]]
+kind = "behoben"
+text = "Die Anleitung erklärt wieder, wie nach dem Einschalten weiterer Module fehlende Serverrechte über den Einrichtungsbefehl ergänzt werden."
+bereich = "deck"
+
+[[entries]]
+kind = "sicherheit"
+text = "Jeder neue Shield-Aktionsvorschlag prüft die erforderlichen Rechte, auch wenn bereits eine freigegebene Aktion läuft."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield-Helfer 47 enthält die Scans über den laufenden Virenschutzdienst und den bestätigten Fortschritt des Wächters. Auch laufende Update-Abfragen akzeptieren nur die Prüfsumme des mitgelieferten Helfers."
+bereich = "shield"
+
+[[entries]]
+kind = "dokumentation"
+text = "Die Shield-Anleitung nennt die unterstützten und ausgeschlossenen Linux-Distributionen für den CVE-Abgleich."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield verwendet lesbare Indexseiten von Fedora und RHEL-CSAF auch nach dem Überspringen zu großer Seiten bei weiteren Prüfungen samt Warnhinweis wieder. Fehlen im Zwischenspeicher alle Seiten, lädt Shield den Index neu."
+bereich = "shield"
+
+[[entries]]
+kind = "verbessert"
+text = "Shield prüft die CVE-Quellen wöchentlich und vor jedem Release. Die Prüfung meldet eine Grenzauslastung über 80 Prozent, auch für Download, Entpacken und Indexgröße bei Ubuntu. Bei Zeitüberschreitung bleiben frühere Ubuntu-Paketfunde verfügbar, zurückgezogene Meldungen bleiben ausgeschlossen. Der Fedora-Abgleich erkennt fehlende Updates und lässt zwischenzeitlich veröffentlichte Updates zu. Shield begrenzt Downloads beim Einlesen, meldet ungültige Ubuntu-Kennungen, nicht auswertbare RHEL-OVAL-Regeln und unvollständige Fedora- und RHEL-Daten. RHEL-CSAF-Einstufungen werden auch ohne passende installierte Pakete geprüft."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Der Datei-Wächter bewahrt neuere Bestätigungen auch bei wiederholter Löschung von Dateien mit ungültigem UTF-8 im Namen und schließt bei gleichzeitiger Bestätigung desselben Dateistands beide Meldungen. Scheitert das Speichern, kann eine parallele Bestätigung weiterlaufen. Shield entfernt alte Bestätigungszähler aus den gespeicherten Prüfdaten. Der Nachweis einer Einrichtung bleibt bei einer erneuten Einrichtung erhalten, wenn die Datei unverändert bleibt oder die zuvor entfernte sudo-Regel weiterhin fehlt."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Bei einem SSH-Ausfall nutzt Deck die von Proxmox gemeldete Knotenlaufzeit für die Neustarterkennung."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Die Fundliste lädt weitere Funde im gewählten Serverfilter nach, erkennt zwischenzeitliche Änderungen und kann fehlgeschlagene Folgeseiten erneut abrufen. Beide API-Adressen für Fundseiten bleiben erreichbar und erhalten eindeutige Kennungen in der API-Beschreibung."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Leere Fundseiten hinter dem Listenende belasten die Datenbank weniger. Die Fundzählung in der Shield-Übersicht übermittelt nur Kennungen von Servern mit offenen Funden."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield erhält beim Nachladen der Funde die Werkzeugordner- und Wächteraktionen. Nach einer Änderung werden die bereits geöffneten Fundseiten und der Serverstatus neu geladen."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Beim Update ergänzt Shield fehlende Fundzähler, damit die Fundliste wieder seitenweise lädt. Vorhandene Funde und Zähler bleiben erhalten. Bei einer fehlerhaften Zählertabelle brechen sowohl das Update als auch das offline erzeugte SQL-Skript ab, ohne die Reparatur als erledigt zu markieren."
+bereich = "shield"
+
+[[entries]]
+kind = "sicherheit"
+text = "Shield zeigt Ausgaben und Fehlerdetails zu Updates sowie ausführliche Fehlermeldungen bei Paketquellen und Statusabfragen nur Konten mit dem Recht zum Ausführen auf Servern. Diese Konten sehen auch beim Sammelvorschlag, warum ein Server wegen einer fehlgeschlagenen Update-Suche übersprungen wurde. Andere Konten erhalten kurze Hinweise zu abgebrochenen und nicht auffindbaren Läufen. Bleibt das Ergebnis eines Gast-Updates oder der Zustand des Gasts in Proxmox unklar, weist Shield darauf hin. Die Echtzeitabfrage zeigt nur bekannte Container-Typen an."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Der Einrichtungsbefehl enthält wieder das Hilfsskript für Shield. Shield zeigt Virenfunde und Lesefehler auch dann gemeinsam an, wenn es Dateien mit ungewöhnlichen Namen separat prüft."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Deck liefert Shield-Helfer 47 mit. Ohne installierten Helfer bleiben die Shell-Funktionen für Quarantäne und Schutzprüfungen samt ihren inneren Blöcken vollständig."
+bereich = "shield"
+
+[[entries]]
+kind = "sicherheit"
+text = "Shield startet die Stapel eines Virenscans über einen festen Helferbefehl. Update-Abfragen prüfen die Prüfsumme des mitgelieferten Helfers."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield aktualisiert seine Datenbank nach einem Update von 0.14.4 oder 0.15.0 wieder vollständig. Wurde das Anlegen der Fundzähler unterbrochen, kann Shield das Update beim nächsten Start fortsetzen."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Der Regressionstest für das Entfernen einer Ordnerausnahme während der Ordneraktion berücksichtigt die gemeinsame Ausschlusssperre. Er prüft alle Funde auf beiden Servern und ihre Zähler."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Ordnerausnahmen lassen ungeprüfte Funde offen, bis ein Nachscan ihre Pfade bestätigt. Shield meldet auch bestätigte Dateifunde, deren Pfad einem ausgenommenen Ordner auf einem anderen Server entspricht. Bei eingeschalteter Automatik verschiebt Shield diese Dateien in Quarantäne. Die Warnung berücksichtigt auch Funde, die ein laufender Scan speichert, während Shield die Ordneraktion protokolliert. Meldet der Echtzeit-Wächter trotz einer Ordnerausnahme einen Fund, bleibt dieser auch nach einem fehlgeschlagenen Quarantäneversuch über einen Neustart hinweg offen. Der Nachscan-Hinweis erklärt, welche Ausnahmen für Ordner, Unterordner und Werkzeuge vorübergehend entfernt und vor dem Wiedereinschalten der automatischen Quarantäne wiederhergestellt werden sollen. Zeitlimit-Hinweise nennen die passende Scan-Einstellung. Beide Hinweise sind mit englischer Spracheinstellung im Profil auf Englisch verfügbar."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Nach dem Entfernen einer Ordnerausnahme öffnet Shield bestätigte Funde auch bei gleichen Anzeigenamen wieder. Offene Vorschläge für SSH-Härtung und Fail2ban bleiben nach der geänderten Root-Prüfung gültig. Die UID-Prüfung funktioniert auch auf Servern ohne awk. Die SSH-Härtung benötigt weiterhin awk."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Eine gespeicherte Freigabe für eine öffentliche Portgruppe bleibt auch bei einer vorübergehend lokalen Bindung erhalten."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Bestätigt ein anderer Aufruf während einer Sammelbestätigung einen Dateistand, fragt Shield den Server erneut ab."
+bereich = "shield"
+
+[[entries]]
+kind = "dokumentation"
+text = "Die Shield-Anleitung erklärt, wann Deck das installierte Hilfsskript für den Paketabgleich verwendet und wann es die Paketliste direkt liest. Die externe Prüfung läuft aus dem Heimnetz."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Die Workflow-Prüfung berücksichtigt die Unterschiede zwischen öffentlichem Export und internem Repository."
+
+[[entries]]
+kind = "behoben"
+text = "Die Installationsvorlage eines Dock-Releases lädt die Compose-Datei für dieselbe Version. Ältere Patches werden getrennt vom Schnellstart veröffentlicht."
+
+[[entries]]
+kind = "behoben"
+text = "Offene Funde in Shield bleiben auch bei einem langen Verlauf und ohne SSH-Zugang sichtbar und werden in der Serveransicht richtig gezählt. Die Übersicht verwendet für die Gesamtzahl und die einzelnen Server denselben Stand. Die Quarantänekachel in der Serveransicht kennzeichnet ihre Zahl als Gesamtzahl aller Server. Ältere Funde lassen sich weiter nachladen, wenn ein anderer Nutzer zwischenzeitlich einen geladenen Fund ignoriert. Neu hinzugekommene Funde lassen sich direkt im Reiter Quarantäne über „Liste aktualisieren“ nachladen. Bleibt die Liste am Ende unvollständig, bietet Shield dort ebenfalls eine Aktualisierung an. Ändern sich Funde beim Nachladen, weist Shield auf die möglicherweise veraltete Liste hin. Das gilt auch bei unveränderter Gesamtzahl, etwa wenn ein neuer Scan einen bestehenden Fund erneut meldet oder Shield nach der Nachschau zur Quarantäne eine Warnnotiz ergänzt. Beim Nachladen berechnet Shield den Listenstand ohne erneutes Aufbereiten des gesamten Verlaufs."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Verspätete Antworten setzen die Zahl offener Bedrohungen nicht zurück. Nach Fund- und Ordneraktionen lädt Shield bereits angezeigte und gerade angeforderte Seiten neu. Der Statusfilter bleibt beim Laden und nach Ladefehlern bedienbar. Erneutes Laden nach einem Fehler funktioniert wieder. Beim Wechsel des Servers oder Filters verschwinden die bisherigen Funde und ihre Aktionen sofort, auch wenn das Laden der neuen Auswahl fehlschlägt. Nach Abschluss einer Aktion lädt Shield die aktuelle Fundliste auch nach einem Reiterwechsel neu, selbst wenn gleichzeitig eine weitere Aktion startet. Die Vorschau ohne Proxmox zeigt nur Funde der dort vorhandenen Server."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Die Shield-Übersicht bleibt auch bei einem ungültigen Serverfilter in der Adresse bedienbar. Die Fundliste von Shield weist übergroße Seitenangaben als ungültig zurück und verursacht dabei keinen Serverfehler mehr."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield erkennt root-Zugänge und Container auch dann, wenn der Server beim Anmelden eine Begrüßung zeigt. Fehlen Rechte für eine Installation, den Wächter oder die SSH-Härtung, sagt Shield das klar und zeigt, wie man den Server einrichtet. Ist die Antwort des Servers widersprüchlich, versucht Deck, die SSH-Härtung zurückzunehmen."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Die Fail2ban-Einstellungen funktionieren auch auf Servern mit besonderer Anmelde-Begrüßung. Kann der Echtzeit-Wächter einzelne Funde nicht prüfen, prüft er die übrigen trotzdem und verschiebt bestätigte Funde wie eingestellt in die Quarantäne. Ungeprüfte Funde bleiben mit Hinweis sichtbar, bis ein Scan sie bestätigt. Wächter-Vorlagen zeigen Ordner mit Umlauten auf NFS-Freigaben richtig an und melden eine abgebrochene Antwort mit Hinweis."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield erkennt root auch mit zusätzlichen Zeilen vor der UID. Leere, ungültige oder fehlgeschlagene Rechteprüfungen werden mit einer eigenen Diagnose angezeigt."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield startet Tiefenscans mit einem kürzeren Befehl und kann dadurch Zeitüberschreitungen nach dem Start melden."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield nutzt für Virenscans erst Hilfsskript 47 und weicht bei älteren Skripten auf den direkten Scan aus."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield kennzeichnet Schnell- und Tiefenscans als unvollständig, wenn die wirksamen Größenlimits des Virenschutzdienstes unbekannt sind. Eindeutige Funde aus regulär beendeten Läufen bleiben für die automatische Einzelprüfung verfügbar, auch bei relativen Tiefenscan-Ordnern. Fällt der Virenschutzdienst beim Schnellscan aus oder meldet er dem Wächter einen Lesefehler, startet Shield bei genug freiem Arbeitsspeicher einen Ersatzscan. Das gilt auch bei einem unvollständigen Mitschnitt des Wächters. Beide Scans melden fehlende Ordner und fehlgeschlagene Leseversuche. Update-Abfragen prüfen die Prüfsumme des mitgelieferten Helfers."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Nach einer Zeitüberschreitung bleiben bereits gemeldete Wächterfunde sichtbar. Der Wächter behält nach einem fehlgeschlagenen Lauf sein Nachholfenster und den letzten bestätigten Fortschritt bei. Am Dateilimit prüft er ordnerübergreifend die zuletzt geänderten Dateien zuerst und meldet das Limit auch bei einem Lesefehler. Fehlt der gespeicherte Fortschritt, warnt er, dass Dateien aus dem Suchfenster fallen können. Nach der Wiederherstellung eines Backups prüft er Dateien erneut, deren Stapel Deck nicht bestätigen kann. Beim Ausschalten des Echtzeit-Wächters stellt Shield auch nach einem Helfer-Update den zuvor gespeicherten Zustand des Virenschutzdienstes wieder her."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield erhält bereits gemeldete Virenfunde, wenn Deck wegen einer SSH-Zeitüberschreitung aufhört, auf den Scan zu warten."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield liest SSH-Anmeldungen auch aus dem Systemprotokoll älterer Server, wertet bei vielen Anmeldungen mehr Einträge aus und weist auf unvollständige oder unlesbare Anmeldeprotokolle hin."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield zeigt den laufenden Signaturdienst unter OpenRC an und erklärt Abbrüche bei Prüfungen genauer."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Shield liest den Schutzstatus und erkennt Pentest-Systeme wieder zuverlässig. Ändert sich das SSH-Ziel während der Prüfung, müssen die Werkzeug-Ausnahmen erneut geprüft werden."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Scheitert ein Neuabruf nach ungültigen Cache-Einträgen oder kann Shield die Integrität des neuen Archivs wegen eines Archivlimits nicht vollständig prüfen, kann es aktuelle Ubuntu-CVE-Funde aus einem älteren Archiv mit geprüfter Integrität ergänzen. Das kann auch ein gemeinsames Archiv mehrerer Ubuntu-Versionen sein. Shield zeigt das Alter der älteren Daten und berücksichtigt Auslassungen aus beiden Archiven. Beim Einlesen einer Sicherung kann Shield Speicher anderer Ubuntu-Versionen mit passender Sicherung freigeben. Lesbare Funde bleiben so für die nächste Serverprüfung verfügbar."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Die Zeitgrenze der Update-Suche umfasst auch den SSH-Aufbau. Nach Ablauf der Frist startet Deck keine neue Abfrage. Paketabfrage und Docker-Nachprüfung nutzen dieselbe Anmeldung. Antwortet ein Server nicht, bleibt sein letzter Paketstand mit einem sichtbaren Zeitüberschreitungsgrund erhalten. Die übrigen Server werden weiter geprüft, und laufende SSH-Terminals bleiben verbunden."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "SSH-Befehle geben ihren Kanal nach Zeitüberschreitung oder Abbruch frei. Bestätigt der Server die Öffnung erst danach, schließt Deck den Kanal, bevor es den Befehl sendet. Blockieren 16 aufgegebene Kanalöffnungen eine gemeinsame SSH-Verbindung, baut Deck für neue Aufrufe eine Ersatzverbindung auf. Die abgelöste Verbindung bleibt für laufende Terminals bis zu 15 Minuten offen. Muss Deck für denselben Server erneut eine Verbindung ablösen, schließt es die ältere."
+bereich = "kern"
+
+[[entries]]
+kind = "behoben"
+text = "Verschwundene Dateien lösen beim Wächter keinen unnötigen Ersatzscan mehr aus. Funde bleiben erhalten und Tiefenscans verwenden kürzere SSH-Befehle. Die SSH-Härtung verlangt die mitgelieferte Helferversion."
+bereich = "shield"
+
+[[entries]]
+kind = "sicherheit"
+text = "Vertrauenswürdige Proxys, eigene Sperrmuster und Sicherungsschlüssel ändern sich nur mit dem Passwort des Inhabers und bei aktivierter Zwei-Faktor-Anmeldung mit einem aktuellen Code. Dabei prüft Deck auch, ob die Anmeldung noch gilt. Ungültige Sperrmuster und zu kurze Sicherungspasswörter werden abgelehnt, ohne den Code zu verbrauchen. Nach dem Abbrechen bleibt das Feld für das Anmeldepasswort beim erneuten Öffnen leer."
+
+[[entries]]
+kind = "sicherheit"
+text = "Terminal, grafische Konsole und Live-Verbindung werden beendet, wenn Deck ihre Zugriffsrechte nicht rechtzeitig prüfen kann. Auch bei langsamer Live-Verbindung prüft Deck die Rechte und schließt die Verbindung nach Ablauf des Zugangs-Tokens. Das Terminal schließt auch bei einem verzögerten Protokolleintrag."
+
+[[entries]]
+kind = "sicherheit"
+text = "Ein Recht mit einem leeren Bereich gewährt keinen Zugriff. Das gilt auch für Namen und Rollen fremder Konten im Protokoll und für deren Kontomeldungen."
+
+[[entries]]
+kind = "behoben"
+text = "Können die eigenen Befehlssperren nicht geladen werden, wird kein Befehl gesendet und weitere Updates bleiben möglich."
+
+[[entries]]
+kind = "behoben"
+text = "Auf Servern ohne systemd weist Shield bereits bei der Zustandsprüfung darauf hin, dass die SSH-Härtung nicht verfügbar ist. Portweiterleitungen einer bestehenden SSH-Sitzung blockieren die Härtung nicht."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Für den Shield-Helfer 47 musst du den Einrichtungsbefehl für den Server erneut ausführen, wenn das Serverkonto nur sudo für den Shield-Helfer nutzen darf und eine ältere Version eingerichtet ist. Auch bei laufenden Update-Abfragen prüft Shield die Prüfsumme des mitgelieferten Helfers."
+bereich = "shield"
+
+[[entries]]
+kind = "neu"
+text = "Je Server lassen sich wichtige Dienste zur regelmäßigen Prüfung auswählen. Deck meldet Ausfälle und Entwarnungen. Die Meldungen erklären auch, wenn ein Dienst fehlt oder gesperrt ist. Bleibt ein ausgefallener Dienst abgewählt, meldet Deck das Ende seiner Überwachung. Ausstehende Push-Meldungen holt Deck nach dem Wartungsfenster nach, wenn sie noch zutreffen. Nach einem Push-Fehler versucht Deck die Zustellung erneut, wenn die Meldung noch zutrifft. Die Warnung nennt dann die zuletzt gemessene Ausfallursache. Die Dienstauswahl zeigt an, wenn ein Server von Warnungen ausgeschlossen ist. Der Ausschluss greift auch während einer laufenden Prüfung. Fehlende Messungen für weiterhin überwachte Dienste stehen mit Server und Dienst im Laufprotokoll. Fehlen solche Messungen und konnte kein Dienst geprüft werden, markiert Deck den Lauf als fehlgeschlagen. Änderungen der Auswahl stehen im Protokoll."
+bereich = "system"
+
+[[entries]]
+kind = "behoben"
+text = "Eine kühle Messung setzt die Zählung für die nächste Temperaturwarnung auch dann zurück, wenn eine Entwarnung noch auf ihre Zustellung wartet."
+bereich = "system"
+
+[[entries]]
+kind = "behoben"
+text = "Nach einem Tokenwechsel im Tresor wird der alte Verbindungstest für Home Assistant zurückgesetzt."
+bereich = "home-assistant"
+
+[[entries]]
+kind = "behoben"
+text = "Wenn für das Server-Terminal ein Modul fehlt, führt ein Link zur Modulauswahl."
+bereich = "terminal"
+
+[[entries]]
+kind = "neu"
+text = "Deck meldet ungeplante Neustarts von Linux-Servern und Gästen. Per SSH genügt auch die Startzeit oder bei Linux außerhalb von LXC die Laufzeit allein. Sind beide Werte verfügbar, verhindert die Laufzeit Fehlalarme bei einer Korrektur der Server-Uhr. Bei Proxmox-VMs mit SSH-Zugang zählt die Messung im Gast. Deck überspringt die SSH-Abfrage der Startzeit bei Gästen, die der Anbieter als ausgeschaltet, pausiert oder nicht mehr vorhanden meldet. Wartungsfenster halten auch wartende Push-Nachrichten zurück. War die Warnung hörbar, wird eine zurückgestellte Entwarnung nach dem Fenster und nach mindestens zwei Minuten stabiler Laufzeit aus dem vorhandenen Verlaufseintrag zugestellt. Geplante Neustarts bleiben still, auch bei Proxmox-Gästen nach einem Neustart ihres Knotens. Meldestufe und Push-Versand lassen sich in Deck einstellen."
+bereich = "deck"
+
+[[entries]]
+kind = "neu"
+text = "Deck erkennt automatische Neustarts durch Shield auch nach einem Abbruch des Laufs als geplant, sobald Shield die Bestätigung des Servers gespeichert hat."
+bereich = "shield"
+
+[[entries]]
+kind = "neu"
+text = "Du kannst Vard jederzeit ein- oder ausschalten. Beim Öffnen der Darstellung wird die Einstellung deines Kontos erneut geladen. Im niedrigen Querformat passt der Vard-Knopf in die Kopfleiste."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Die Vard-Einstellung lässt sich beim ersten Mal auch in zwei Tabs gleichzeitig speichern."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Meldungen über entfallene Module warten nicht mehr auf ausgefallene Module ohne Push-Kanal. Schlägt das Laden einer eingeschalteten Erweiterung fehl, versucht Deck es beim nächsten Start erneut und holt offene Push-Zustellungen nach."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Liefert ein Modul keine Daten, zeigt die Startseite in der betroffenen Kachel eine Fehlermeldung statt einer leeren Fläche."
+
+[[entries]]
+kind = "behoben"
+text = "Der Nginx Proxy Manager meldet das Überschreiten der Grenze von 1.000 Zertifikaten und zeigt weiterhin die Proxy-Hosts. Alte Warnmarkierungen gelten auch bei ausgeschaltetem Modul weiter für dieselbe Instanz, etwa wenn sich nur der abschließende Schrägstrich der Adresse ändert. Eine andere Instanz kann eigene Warnungen melden."
+bereich = "npm"
+
+[[entries]]
+kind = "behoben"
+text = "Die Freigabe für Container-Änderungen zeigt unsichtbare Zeichen in Dateipfaden eindeutig an. Lange Folgen bleiben auch bei vielen unterschiedlichen Sonderzeichen platzsparend und vollständig sichtbar. Hat sich die Darstellung seit dem Vorschlag geändert, bittet Deck um eine neue Freigabe."
+bereich = "docker"
+
+[[entries]]
+kind = "behoben"
+text = "Shield behält die letzten Ubuntu-Schwachstellenfunde einer Version, wenn ein neues Archiv für eine andere Version nur zurückgezogene Meldungen liefert. Beim Rückgriff auf eine Sicherungskopie berücksichtigt Shield bekannte Rückzüge der betreffenden Version."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Der NPM-Zertifikatswächter holt beim nächsten Lauf am selben Tag ausstehende Zustellungen für dieselbe NPM-Adresse nach, auch wenn der Verlaufseintrag inzwischen gelöscht wurde. Nach einem Adresswechsel meldet Deck Zertifikate der neuen Instanz separat. Geplante und manuelle Prüfungen laufen nacheinander. Bei mehr als 1000 Zertifikaten meldet Deck den Abbruch der Zertifikatsprüfung im Jobprotokoll, im Verbindungstest und in der API. Erreichbare Proxy-Hosts bleiben auch in älteren Clients sichtbar."
+bereich = "npm"

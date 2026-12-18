@@ -8,7 +8,7 @@ import pickle
 
 import pytest
 
-from nodvard_sdk.errors import PermissionDenied, SecretNotOwned, error_message
+from nodvard_sdk.errors import PermissionDenied, SecretNotOwned, TargetAddressBlocked, error_message
 
 
 @pytest.mark.parametrize(
@@ -17,8 +17,9 @@ from nodvard_sdk.errors import PermissionDenied, SecretNotOwned, error_message
         PermissionDenied("demo", "hosts.write"),
         SecretNotOwned("proxmox", "proxmox-token:pve9"),
         SecretNotOwned("demo", "totp:nutzer:1", login_secret=True),
+        TargetAddressBlocked("demo", "example.org", "Ziel gesperrt."),
     ],
-    ids=["permission", "fremdes-geheimnis", "anmelde-geheimnis"],
+    ids=["permission", "fremdes-geheimnis", "anmelde-geheimnis", "zieladresse"],
 )
 def test_errors_survive_copy_and_pickle(error):
     for clone in (copy.copy(error), copy.deepcopy(error), pickle.loads(pickle.dumps(error))):  # noqa: S301 - eigene Daten
@@ -26,6 +27,15 @@ def test_errors_survive_copy_and_pickle(error):
         assert str(clone) == str(error)
         assert clone.__dict__ == error.__dict__
     assert isinstance(SecretNotOwned("a", "b"), PermissionDenied)
+
+
+def test_specific_permission_errors_keep_their_message_and_permission():
+    secret = SecretNotOwned("demo", "beispiel", login_secret=True)
+    assert (secret.ext_id, secret.permission) == ("demo", "secrets.read:beispiel")
+    assert "Zwei-Faktor-Anmeldung" in str(secret)
+    blocked = TargetAddressBlocked("demo", "example.org", "Ziel gesperrt.")
+    assert (blocked.ext_id, blocked.permission) == ("demo", "net.outbound:example.org")
+    assert blocked.args == ("Ziel gesperrt.",)
 
 
 def test_error_message_without_traceback_logs_caller_without_values(caplog):

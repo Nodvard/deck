@@ -1,7 +1,6 @@
 /**
  * Server anlegen und bearbeiten (Einstellungen → Server & Zugänge). Die Prüfung der Eingaben macht das Backend, seine
- * deutschen Meldungen erscheinen am Feld. Beim Bearbeiten geht nur das über die Leitung, was sich geändert hat: Eine
- * unveränderte Adresse mitzuschicken leert sonst ohne Grund die offenen SSH-Verbindungen.
+ * deutschen Meldungen erscheinen am Feld. Beim Bearbeiten werden Änderungen und ausdrücklich bestätigte Adressen gesendet.
  */
 import { useQueryClient } from "@tanstack/react-query";
 import { useId, useState, type FormEvent } from "react";
@@ -81,6 +80,7 @@ export function HostForm({
   const [nameTouched, setNameTouched] = useState(false);
   const [displayName, setDisplayName] = useState(host?.display_name ?? "");
   const [address, setAddress] = useState(host?.address ?? "");
+  const [confirmAddress, setConfirmAddress] = useState(false);
   const [osFamily, setOsFamily] = useState(host?.os_family ?? "linux");
   const [selectedTags, setSelectedTags] = useState(manualTags.filter(isPresetTag));
   const [tagsText, setTagsText] = useState(manualTags.filter((tag) => !isPresetTag(tag)).join(", "));
@@ -90,6 +90,8 @@ export function HostForm({
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [notice, setNotice] = useState<Notice>(null);
   const [busy, setBusy] = useState(false);
+  const canConfirmAddress = host?.provider_ext_id === "proxmox" && (host.kind === "vm" || host.kind === "lxc")
+    && address.trim() === host.address;
   const tags = [...new Set([...selectedTags, ...parseTags(tagsText)])].filter((tag) => !managedTags.includes(tag));
 
   function toggleTag(tag: string, checked: boolean) {
@@ -117,8 +119,8 @@ export function HostForm({
         const changes: Record<string, unknown> = {};
         const shownName = displayName.trim() || host.name;
         if (shownName !== host.display_name) changes.display_name = shownName;
-        // Die Adresse nur, wenn sie sich geändert hat.
-        if (address.trim() !== host.address) changes.address = address.trim();
+        if (address.trim() !== host.address || (canConfirmAddress && confirmAddress)) changes.address = address.trim();
+        if (canConfirmAddress && confirmAddress) changes.confirm_reachability_address = true;
         if (osFamily !== host.os_family) changes.os_family = osFamily;
         if (enabled !== host.enabled) changes.enabled = enabled;
         if (isManaged !== host.is_managed) changes.is_managed = isManaged;
@@ -190,9 +192,17 @@ export function HostForm({
             )}
           </FormField>
         )}
-        <FormField label="Adresse (IP oder Name)" hint={addressHint(host) ?? "Nur die Adresse, ohne http:// und ohne Port, z. B. 192.168.2.40."} error={errors.address}>
-          {(p) => <input {...p} className={inputClass} value={address} onChange={(e) => setAddress(e.target.value)} inputMode="url" autoCapitalize="none" autoCorrect="off" spellCheck={false} placeholder="192.168.2.40" />}
-        </FormField>
+        <div>
+          <FormField label="Adresse (IP oder Name)" hint={addressHint(host) ?? "Nur die Adresse, ohne http:// und ohne Port, z. B. 192.168.2.40."} error={errors.address}>
+            {(p) => <input {...p} className={inputClass} value={address} onChange={(e) => setAddress(e.target.value)} inputMode="url" autoCapitalize="none" autoCorrect="off" spellCheck={false} placeholder="192.168.2.40" />}
+          </FormField>
+          {canConfirmAddress && (
+            <label className="mt-2 flex items-center gap-2 text-sm text-white/80">
+              <input type="checkbox" className="accent-sky-400" checked={confirmAddress} onChange={(e) => setConfirmAddress(e.target.checked)} />
+              Adresse für die Erreichbarkeitsprüfung bestätigen
+            </label>
+          )}
+        </div>
         <FormField
           label="Betriebssystem"
           hint={osFamily === "windows" ? "Für Windows-Server gibt es keinen Einrichtungsbefehl und keine Rechte-Prüfung." : undefined}

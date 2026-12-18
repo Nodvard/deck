@@ -5,7 +5,7 @@ Eine Extension meldet eine Implementierung an: `ctx.capabilities.provide(Nextclo
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import PurePosixPath
 from typing import Any, Protocol, runtime_checkable
 
@@ -51,6 +51,19 @@ class HostProvider(Protocol):
 
 
 @runtime_checkable
+class HostReachabilityProvider(Protocol):
+    """Gibt Adressen eigener Hosts zur Erreichbarkeitsprüfung durch den Kern frei."""
+
+    def reachability_targets(self, hosts: list[Host], settings: dict[str, Any]) -> dict[str, str | None]:
+        """Freigegebene Host-IDs und optionale Zielkennungen aus Hostdaten und Einstellungen, ohne E/A."""
+        ...
+
+    def supports_reachability_confirmation(self, host: Host) -> bool:
+        """Darf der Nutzer die Adresse bestätigen? Dann speichert der Kern sie als `manual_reachability_address`."""
+        ...
+
+
+@runtime_checkable
 class MetricsProvider(Protocol):
     """Momentaufnahmen für Kacheln und Kurven."""
 
@@ -67,6 +80,15 @@ class MetricsProvider(Protocol):
     # gestoppt), ein fehlender Host „nicht gefragt oder nicht erreichbar“. Für Anbieter mit `history` holt der Kern
     # alle `interval_s` den aktuellen Wert ihrer Hosts für die Übersicht: mit `sample_many`, sonst je Host `sample()`.
     # Anbieter ohne `history` fragt er nie über `sample_many`.
+
+    # Optional: `sample_many_with_power_state(hosts)` ersetzt `sample_many` im Sammler und liefert
+    # `(messwerte, gastzustände)`. Gastzustände sind nach `Host.id` indiziert und enthalten nur in derselben Abfrage
+    # beobachtete Werte (`running`, `stopped`, `paused`). Sie steuern die Warnung bei fehlenden Messwerten.
+
+    # Optional: `sample_many_with_timestamps(hosts)` hat Vorrang und liefert `(messwerte, gastzustände, zeitpunkte)`.
+    # `zeitpunkte` enthält den Empfang der jeweiligen Messung als Unix-Sekunden (`int`) je `Host.id`.
+    # Optional: `sample_many_with_observations(hosts)` hat Vorrang und liefert dasselbe Tupel mit Unix-Sekunden
+    # (`float`) auch für beobachtete Gastzustände ohne Messwerte.
 
     # Optional: `async def supports(self, host: Host) -> bool`. Hat ein Host keinen
     # eigenen Anbieter (kein provider_ext_id, z. B. ein Raspberry Pi), fragt der Kern
@@ -184,6 +206,7 @@ class FileSource(Protocol):
     caps: FileSourceCaps
 
     async def stat(self, path: PurePosixPath) -> FileEntry: ...
+    # Optional: `async list_dir_snapshot(path, *, limit) -> Page[FileEntry]` liest den Ordner bis zur angegebenen Grenze.
     async def list_dir(
         self, path: PurePosixPath, *, cursor: str | None = None
     ) -> Page[FileEntry]: ...
@@ -198,7 +221,12 @@ class FileSource(Protocol):
     async def rename(self, src: PurePosixPath, dst: PurePosixPath) -> FileEntry: ...
     async def search(
         self, query: str, *, root: PurePosixPath
-    ) -> AsyncIterator[FileEntry]: ...
+    ) -> AsyncIterator[FileEntry]:
+        """Nach Teilergebnissen ausgelassene Bereiche mit `nodvard_sdk.errors.FileSearchIncomplete` melden.
+
+        Bietet die Quelle optional `search_page` mit derselben Signatur an, nutzt Deck sie für paginierte Suchen.
+        """
+        ...
     async def info(self) -> SourceInfo: ...
 
 
@@ -253,6 +281,9 @@ class AIProvider(Protocol):
     async def health(self) -> ConnectorHealth: ...
 
 
+NotificationTarget = Callable[[Notification], Awaitable[None]]
+
+
 @runtime_checkable
 class NotificationChannel(Protocol):
     channel_id: str
@@ -260,6 +291,9 @@ class NotificationChannel(Protocol):
 
     async def send(self, notification: Notification) -> None: ...
     async def test(self) -> ConnectorHealth: ...
+
+    # Optional: delivery_targets() liefert {stabile Zielkennung: Sendefunktion} für gespeicherten Versand.
+    # Die Kennungen dürfen keine Zugangsdaten enthalten. Sendefunktionen verhalten sich wie send().
 
 
 @runtime_checkable
@@ -405,6 +439,7 @@ class GuestOps(Protocol):
 
 ALL_CAPABILITIES: tuple[type, ...] = (
     HostProvider,
+    HostReachabilityProvider,
     MetricsProvider,
     ActionExecutor,
     TerminalTarget,

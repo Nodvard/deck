@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Nodvard Deck is licensed under PolyForm Noncommercial: source-available, free for personal use. Below are 19 frequent issues during initial setup and everyday operation with symptoms, causes, and solutions.
+Nodvard Deck is licensed under PolyForm Noncommercial: source-available, free for personal use. Below are 34 frequent issues during initial setup and everyday operation with symptoms, causes, and solutions.
 
 ## 1. Setup code not found
 * **Symptom:** Opening the setup wizard at `/setup` prompts for an initial setup code that is not displayed on the web interface.
@@ -96,3 +96,78 @@ Nodvard Deck is licensed under PolyForm Noncommercial: source-available, free fo
 * **Symptom:** Packages in the Nodvard Shield update manager appear permanently as delayed or held back and cannot be installed.
 * **Cause:** Ubuntu delivers certain packages in staggered phases, apt requires the removal or installation of other packages, or a package was explicitly locked with `apt-mark hold`.
 * **Solution:** Phasing: wait. Held-back dependencies: run `sudo apt full-upgrade` on the server and review the listed changes. Explicit hold: `apt-mark showhold` lists it; if unintended, `sudo apt-mark unhold <package>` lifts it. A `full-upgrade` does not lift such a hold.
+
+## 20. Image updates: Docker CLI cannot read OCI manifests
+* **Symptom:** The image update check fails with a message stating that the Docker CLI on the server cannot read OCI manifests.
+* **Cause:** An older Docker CLI is installed on the server and cannot read OCI manifests.
+* **Solution:** Update the Docker CLI on the server or install a current Docker Buildx plugin, then repeat the check.
+
+## 21. NPMplus login fails or shows a wait time
+* **Symptom:** During setup or "Test connection" for NPMplus, Nodvard Deck reports an HTTPS requirement, missing session data, unsupported two-factor authentication, a remaining wait time, or a prompt to reload the page.
+* **Cause:** The NPMplus login mode only sends the password over HTTPS and does not support two-factor authentication. After too many login attempts, Nodvard Deck waits up to 15 minutes; if the management URL, certificate check, or login mode changed elsewhere, the form in an older tab is outdated.
+* **Solution:** Use an HTTPS address for NPMplus and an account without two-factor authentication. Wait out the displayed time if rate-limited, reload the page when prompted, and enter the password again.
+
+## 22. Shield virus scan aborted (restart, SSH, or timeout)
+* **Symptom:** A virus scan stops and reports a Deck restart, an SSH connection drop, a timeout, or a failed scan start in the scan list, finding note, and push notification. An additional note may warn that the scan can still be running on the server.
+* **Cause:** Nodvard Deck was restarted or shut down normally while the scan ran, the server rejected the SSH session or dropped the connection, or a long deep scan exceeded the timeout (default: 4 hours).
+* **Solution:** Restart the scan after a Deck restart or after checking the SSH connection. For long deep scans, adjust the timeout in the Shield settings (configurable from 1 to 168 hours).
+
+## 23. Shield: Update check or package inspection failed
+* **Symptom:** The update check reports an error in the job status, names the server and affected check step or a timeout, while keeping the last known update state. Skipped servers may appear in the report as stored states.
+* **Cause:** A server did not respond in time during the package or Deck check, the connection failed, or the package check output was incomplete or unreadable.
+* **Solution:** Check whether the reported server is reachable, review any warnings about unreachable package sources, and run the update check again. Other servers continue to be checked.
+
+## 24. Shield warns again about container ports or port check fails
+* **Symptom:** Shield reports previously known container ports again, warns about publicly reachable ports despite an earlier approval, or shows a port check error in the security tile and morning briefing.
+* **Cause:** Port approvals are bound to the Docker container ID, so recreated container instances and older name-based approvals require confirmation again. Older local single-port approvals do not cover network exposure or a standalone service taking over the port.
+* **Solution:** Check the approval scope shown in the confirmation dialog and approve the port or port group again if the change is expected. If the port check fails, Shield keeps the stored state; check the server connection and repeat the check.
+
+## 25. Shield: ClamAV or Lynis not detected / signature update failed
+* **Symptom:** ClamAV or Lynis is not reported as installed, the system service status remains unknown, or the signature update shows an error or instructions for updating manually.
+* **Cause:** Shield only treats ClamAV and Lynis as installed when they return a valid version output; missing service details or failed queries leave the service status unknown. Servers using OpenRC or no supported system service require manual signature updates.
+* **Solution:** Check on the server that ClamAV or Lynis outputs a valid version, and re-run the server access setup if Shield reports missing root privileges. On servers with OpenRC or without a supported system service, follow the manual signature update hint shown in Shield.
+
+## 26. Shield: Real-time guard asks for reconfiguration
+* **Symptom:** After changing server access settings, Shield asks you to set up the real-time guard again, older activation proposals no longer apply, or the guard falls back to interval checks when tool exclusions are active.
+* **Cause:** The real-time guard, activation proposals, and tool exclusions are tied to the verified SSH target (address, default access, and server key). Older guards without a stored SSH target also require clearing the existing binding first.
+* **Solution:** Open the server's quarantine view as an admin, clear the previous binding by confirming that the old guard is no longer running, and turn on real-time scanning again.
+
+## 27. Shield: Ubuntu CVE check aborted
+* **Symptom:** The CVE check for an Ubuntu server aborts and displays the reason along with what you can do.
+* **Cause:** Data for that Ubuntu version is missing from the security archive, entries exceed the memory limit, unpacking took too long, or the archive was damaged or contained invalid version data for an installed package.
+* **Solution:** Follow the displayed hint and run the check again. If the security archive is damaged or has invalid version data for an installed package, Shield downloads it again on the next check; other servers remain unaffected.
+
+## 28. Pi-hole not configured, unreachable, outdated, or login failed
+* **Symptom:** The Pi-hole beta module shows “not configured”, “unreachable”, “outdated”, or “login failed” on its page or tile, with messages such as “Pi-hole v5 is not supported”, “Pi-hole requires a password”, “Pi-hole rejected the password. With two-factor authentication, use an app password.”, or “Pi-hole does not allow a login right now (too many attempts or all API slots busy). Try again later.”.
+* **Cause:** The address is missing or invalid, the service is down, or it does not answer as Pi-hole version 6 or newer (“No Pi-hole interface (v6) answers at this address.”). Other causes distinguished by the module are HTTP redirects (3xx), an untrusted HTTPS certificate, a missing or wrong password in the vault, active two-factor authentication without an app password, or exhausted API session slots and rate limits (HTTP 429).
+* **Solution:** Follow “Configure under Settings → Extensions → Pi-hole.” and enter the final base URL without a username or password together with a password or app password in the vault (an app password is required when two-factor authentication is enabled). For a self-signed certificate on your own network, enable “Allow self-signed certificate”; upgrade Pi-hole v5 to version 6, and wait briefly before retrying on HTTP 429.
+
+## 29. Plex not configured, unreachable, error, or login failed
+* **Symptom:** The Plex beta module reports “not configured”, “unreachable”, “error”, or “login failed” and displays messages such as “The token was rejected (HTTP 401).” or “The token was rejected or lacks permission (HTTP 403).”.
+* **Cause:** No connection or Plex token is stored in the vault yet, the address (default port 32400) or short name is invalid, the server does not respond or issues a redirect, or `http://` and `https://` do not match the port. Token failures occur when the token is invalid, unreadable, contains disallowed characters (such as a pasted `X-Plex-Token=` prefix), or was rejected; over HTTPS, an untrusted certificate or a mismatch against the pinned SHA-256 fingerprint also stops the connection.
+* **Solution:** Follow “Configure under Settings → Extensions → Plex.”, check the final base URL including port, and store only the raw Plex token in the vault. For a self-signed certificate, prefer setting its SHA-256 fingerprint (with `https://` only) or enable “Allow self-signed certificate” on your own network, then click “Test connection” after fixing the settings to end the five-minute pause after a rejected login immediately.
+
+## 30. Jellyfin not configured, unreachable, error, or login failed
+* **Symptom:** The Jellyfin beta module shows “not configured”, “unreachable”, “error”, or “login failed”, for example with “The API key was rejected (HTTP 401).” or “The API key was rejected or lacks permission (HTTP 403).”.
+* **Cause:** No connection or API key is stored in the vault yet, the address (usually port 8096 for HTTP or 8920 for HTTPS) or a reverse-proxy subpath is wrong, the server is unreachable or redirects, or the protocol does not match the port. Jellyfin also rejects deleted or invalid API keys, disallowed characters in the key prevent requests, and HTTPS fails when the certificate is untrusted or no longer matches the pinned SHA-256 fingerprint.
+* **Solution:** Follow “Configure under Settings → Extensions → Jellyfin.”, verify the address, port, and subpath, and create a new key in Jellyfin under Dashboard → API Keys without spaces or special characters if needed. For a self-signed certificate, enter its SHA-256 fingerprint (with `https://` only) or enable “Allow self-signed certificate” on your own network, then click “Test connection” to clear the five-minute pause after a rejected key.
+
+## 31. qBittorrent not configured, unreachable, error, or login failed
+* **Symptom:** The qBittorrent beta module reports “not configured”, “unreachable”, “error”, or “login failed”, for instance with “Username or password rejected”, “qBittorrent banned the dashboard address after too many failed logins.”, or “Is a proxy stripping cookies?”.
+* **Cause:** A connection, username, or vault password is missing (when qBittorrent requires authentication), or the address (usually port 8080), certificate, or fingerprint does not match. Other causes distinguished by the module are wrong credentials, a temporary IP ban in qBittorrent after repeated failed logins, a reverse proxy stripping session cookies, strict Host-header or CSRF checks in the WebUI, and HTTP redirects.
+* **Solution:** Follow “Configure under Settings → Extensions → qBittorrent.”, check the address, username, and vault password (or enable “Bypass authentication for clients in whitelisted IP subnets” in qBittorrent under Options → WebUI), and on HTTP 401 or 403 review Host-header validation, CSRF protection, and proxy cookie handling. For a self-signed certificate, enter the SHA-256 fingerprint or enable “Allow self-signed certificate” on your own network, wait out any active IP ban, and click “Test connection” after fixing the settings to end the 30-minute dashboard pause.
+
+## 32. Uptime Kuma not configured, unreachable, error, or login failed
+* **Symptom:** The Uptime Kuma beta module shows “not configured”, “unreachable”, “error”, or “login failed”, for example with “did not accept the API key.”, “No Uptime Kuma answers at this address or /metrics is disabled.”, or a status page message stating it “requires a login and cannot be read this way.”.
+* **Cause:** No connection or neither data source (vault API key and optional status page slug) is configured, the address is invalid or unreachable, or encryption and port do not match. Requests also fail if the API key is invalid or disabled, `/metrics` is turned off or returns no metrics, the configured status page does not exist or requires login, a redirect occurs, or the HTTPS certificate is not accepted.
+* **Solution:** Follow “Configure under Settings → Extensions → Uptime Kuma.”, check the final base URL, and configure at least one valid, active API key from Uptime Kuma (Settings → API Keys) or the slug of a public status page. For a self-signed certificate on your own network, enable “Allow self-signed certificate” and avoid protected status pages or redirects.
+
+## 33. Home Assistant not configured, unreachable, error, or login failed
+* **Symptom:** The Home Assistant beta module reports “not configured”, “unreachable”, “error”, or “login failed”, including “The access token was rejected (HTTP 401).”, “The access token was rejected or Home Assistant banned this machine's address (HTTP 403).”, or “No Home Assistant runs at this address or the API is disabled.”.
+* **Cause:** A connection or long-lived access token in the vault is missing, the address (usually port 8123) or configured entity IDs (at most 30) are invalid, the server does not respond or redirects, or the API integration is disabled. On HTTP 401 or 403, the token was rejected or the machine's IP was banned after repeated failed attempts; disallowed characters in the token, an untrusted certificate, or a changed SHA-256 fingerprint also abort the connection.
+* **Solution:** Follow “Configure under Settings → Extensions → Home Assistant.”, verify the address, entity IDs, and long-lived access token (ideally from a dedicated non-admin user, without spaces or line breaks), and on HTTP 403 check `ip_bans.yaml` for a ban. For a self-signed certificate, enter its SHA-256 fingerprint (with `https://` only) or enable “Allow self-signed certificate” on your own network, then click “Test connection” after fixing the settings to end the 30-minute pause immediately.
+
+## 34. Vaultwarden not configured or unreachable
+* **Symptom:** The Vaultwarden beta module shows “not configured” or “unreachable” on its page or tile, for example with “The address contains a username or password.”, “No Vaultwarden answers at this address (/api/config missing or unreadable).”, or “Nodvard Deck does not follow such redirects.”.
+* **Cause:** No address is entered yet, the address is invalid or contains credentials (this module needs no login and no vault password), or the service is unreachable at the given address or port. Other causes are HTTP redirects (3xx, often from `http://` to `https://`), an untrusted self-signed HTTPS certificate, or another service at that address that does not answer `/alive` or `/api/config` like Vaultwarden.
+* **Solution:** Follow “Enter the address under Settings → Extensions → Vaultwarden.” and use the final address directly without a username or password (preferably over `https://` so the web vault and Bitwarden apps work without warnings). For a self-signed certificate on your own network, enable “Allow self-signed certificate” and make sure Vaultwarden answers directly without redirects.

@@ -49,7 +49,7 @@ no
 
 
 def is_demo_host(host: Any) -> bool:
-    if (getattr(host, "metadata", None) or {}).get("demo_fixture") != "node" or host.provider_ext_id:
+    if (getattr(host, "metadata", None) or {}).get("demo_fixture") not in ("node", "guest", "server") or host.provider_ext_id:
         return False
     try:
         return ipaddress.ip_address(host.address.strip()) in ipaddress.ip_network("192.0.2.0/24")
@@ -57,13 +57,32 @@ def is_demo_host(host: Any) -> bool:
         return False
 
 
-def system_info() -> dict[str, Any]:
-    return parse_system_info(_INFO)
+def system_info(host: Any = None) -> dict[str, Any]:
+    info = parse_system_info(_INFO)
+    live = live_info(host)
+    if host is not None:
+        info["hostname"] = host.name
+    if getattr(host, "name", None) != "demo-heimserver" and host is not None:
+        info["failed_units"] = []
+    info["cpus"] = live["cpu"]["cores"]
+    info["mem_total"] = live["memory"]["total"]
+    info["mem_available"] = live["memory"]["available"]
+    if getattr(host, "kind", None) in ("vm", "lxc"):
+        info["disks"] = [{**live["filesystems"][0], "tone": "good"}]
+    info["temperature_c"] = live["temperatures"][0]["celsius"] if live["temperatures"] else None
+    if getattr(host, "name", None) == "demo-nas":
+        info["disks"][0].update(percent=92.0, used=92 * 1024**3, available=8 * 1024**3)
+    if getattr(host, "name", None) == "demo-webserver":
+        info["updates"] = [{"package": "openssl", "security": True}, {"package": "curl", "security": False}]
+    if getattr(host, "name", None) == "demo-pi":
+        info["arch"] = "aarch64"
+        info["kernel"] = "6.12.0-rpi-arm64"
+    return info
 
 
-def live_info() -> dict[str, Any]:
+def live_info(host: Any = None) -> dict[str, Any]:
     gib = 1024**3
-    return {
+    info = {
         "complete": True, "interval_s": 3, "uptime_s": 259200,
         "cpu": {"model": "Beispiel-Prozessor", "cores": 8,
                 "total": {"percent": 22.0, "user": 15.0, "system": 7.0, "iowait": 0.0, "steal": 0.0},
@@ -72,7 +91,8 @@ def live_info() -> dict[str, Any]:
         "memory": {"total": 16 * gib, "used": 6 * gib, "available": 10 * gib, "free": 8 * gib,
                    "buffers": 0, "cached": 2 * gib, "shared": 0, "dirty": 0,
                    "swap_total": 2 * gib, "swap_used": 0},
-        "temperatures": [{"source": "cpu", "label": "CPU", "celsius": 47.0}], "fans": [],
+        "temperatures": [{"source": "cpu", "label": "CPU", "celsius": 47.0}],
+        "fans": [{"label": "Gehäuse", "rpm": 850}],
         "disks": [{"name": "sda", "read_bps": 2048, "write_bps": 4096,
                    "read_iops": 2.0, "write_iops": 3.0, "busy_percent": 4.0}],
         "network": [{"name": "eth0", "virtual": False, "rx_bps": 8192, "tx_bps": 4096,
@@ -84,3 +104,20 @@ def live_info() -> dict[str, Any]:
         "processes": [{"pid": 1000, "name": "beispiel-web", "user": "demo", "cpu_percent": 1.2,
                        "mem_bytes": 256 * 1024**2}], "process_count": 96, "throttled": None,
     }
+    kind = getattr(host, "kind", None)
+    if kind in ("vm", "lxc"):
+        info["cpu"]["cores"] = 4
+        info["cpu"]["per_core"] = info["cpu"]["per_core"][:4]
+        info["temperatures"] = []
+        info["fans"] = []
+        info["memory"].update(total=4 * gib, used=1.5 * gib, available=2.5 * gib, free=2 * gib, cached=0.5 * gib)
+        info["filesystems"][0].update(size=32 * gib, used=12 * gib, available=20 * gib, percent=37.5)
+        for core in info["cpu"]["per_core"]:
+            core["freq_mhz"] = None
+    if getattr(host, "name", None) == "demo-pi":
+        info["cpu"]["model"] = "ARM Cortex-A76"
+        info["cpu"]["cores"] = 4
+        info["cpu"]["per_core"] = [{"id": i, "percent": 18.0 + i, "freq_mhz": 2400} for i in range(4)]
+        info["temperatures"] = [{"source": "cpu", "label": "SoC", "celsius": 52.0}]
+        info["throttled"] = {"raw": "0x0", "flags": []}
+    return info

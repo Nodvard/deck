@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { ProxmoxNodePage } from "./ProxmoxNodePage";
@@ -9,6 +9,7 @@ let failed: boolean;
 let rebootPending: boolean;
 let staleNode: boolean;
 let responseDelay: number;
+let partial: boolean;
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -18,6 +19,7 @@ beforeEach(() => {
   rebootPending = false;
   staleNode = false;
   responseDelay = 0;
+  partial = false;
   window.history.replaceState({}, "", "/ext/proxmox/nodes?tab=updates");
   window.__nodvardDeck = {
     React: undefined as never, ReactDOM: undefined as never, ReactJsxRuntime: undefined as never,
@@ -26,15 +28,16 @@ beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     let body: unknown = {};
-    if (url.includes("/hosts?tag=proxmox")) body = [{
+    if (url.includes("/ext/proxmox/hosts")) body = [{
       id: "h-node", name: "pve1", display_name: "pve1", status: "up", kind: "hypervisor", provider_ref: "primary/node/pve1",
     }];
     else if (url.endsWith("/ext/proxmox/updates")) {
       reads += 1;
       body = { nodes: [{
         connection: "primary", node: "pve1", count, error: failed ? "Nicht erreichbar" : null, packages: [],
+        complete: !partial, total: partial ? 10000 : count,
         stale: failed, observed_at: 1_700_000_000, reboot_pending: rebootPending,
-        summary: count ? `${count} Updates verfügbar` : "Auf dem neuesten Stand",
+        summary: partial ? `Unvollständig, ${count} von 10000 Paketen` : count ? `${count} Updates verfügbar` : "Auf dem neuesten Stand",
         badge: count ? `${count} Updates` : "aktuell", tone: count ? "warn" : "good",
       }, ...(staleNode ? [{
         connection: "primary", node: "pve2", count: 0, error: "Nicht erreichbar", packages: [],
@@ -47,6 +50,50 @@ beforeEach(() => {
 });
 
 afterEach(() => vi.useRealTimers());
+
+it.each([0, 31])("kennzeichnet %i gelesene Pakete in einer unvollständigen Liste", async (loaded) => {
+  partial = true;
+  count = loaded;
+  await act(async () => { render(<ProxmoxNodePage />); });
+  const tile = screen.getByTestId("tile-updates");
+  expect(tile).toHaveTextContent(`Unvollständig, ${loaded} von 10000 Paketen`);
+  expect(tile).not.toHaveTextContent("alles auf dem neuesten Stand");
+});
+
+it("zeigt neben einem Nullstand auch den Teilstand eines anderen Knotens", async () => {
+  count = 0;
+  partial = true;
+  staleNode = true;
+  await act(async () => { render(<ProxmoxNodePage />); });
+  const tile = screen.getByTestId("tile-updates");
+  expect(tile).toHaveTextContent("pve1: Unvollständig, 0 von 10000 Paketen");
+  expect(tile).toHaveTextContent("Stand von");
+});
+
+it("ordnet bei gleichen Namen jeder Knotenkarte ihren eigenen Paketstand zu", async () => {
+  const provider_ref = "Demo/node/demo-heimserver";
+  const base = { status: "up", kind: "hypervisor", provider_ref };
+  const update = { connection: "Demo", node: "demo-heimserver", error: null, packages: [], tone: "warn" };
+  vi.mocked(fetch).mockImplementation(async (input) => {
+    const url = String(input);
+    const body = url.endsWith("/ext/proxmox/hosts")
+      ? [
+        { ...base, id: "example-node", name: "demo-heimserver", display_name: "Beispiel-Heimserver", metadata: { demo_fixture: "node" } },
+        { ...base, id: "real-node", name: "demo-heimserver", display_name: "Echter Heimserver" },
+      ]
+      : url.endsWith("/ext/proxmox/updates")
+        ? { nodes: [
+          { ...update, example: true, count: 1, badge: "1 Update", summary: "Beispiel-Paket" },
+          { ...update, count: 4, badge: "4 Updates", summary: "Echte Pakete" },
+        ] }
+        : [];
+    return new Response(JSON.stringify(body), { status: 200 });
+  });
+
+  const { container } = await act(async () => render(<ProxmoxNodePage />));
+  expect(within(container.querySelector<HTMLElement>("#host-real-node")!).getByTitle("Zu den Updates")).toHaveTextContent("4 Updates");
+  expect(within(container.querySelector<HTMLElement>("#host-example-node")!).getByTitle("Zu den Updates")).toHaveTextContent("1 Update");
+});
 
 it("holt nach Ablauf der Frist die leere Paketliste und entfernt die alte Zahl", async () => {
   await act(async () => { render(<ProxmoxNodePage />); });

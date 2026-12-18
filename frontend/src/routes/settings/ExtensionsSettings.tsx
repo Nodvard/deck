@@ -9,9 +9,10 @@ import { Link } from "react-router-dom";
 
 import { BetaBadge, BetaExplainer, isBeta } from "../../components/BetaBadge";
 import { Icon } from "../../components/Icon";
-import { api } from "../../lib/api";
+import { api, ApiError } from "../../lib/api";
 import { refreshExtensionQueries } from "../../lib/catalog";
 import { extensionErrorText } from "../../lib/extensionError";
+import { confirmExtensionPermissions, extensionEnablePayload } from "../../lib/extensionPermissions";
 import { groupModules } from "../../lib/moduleGroups";
 import { confirmDialog } from "../../state/dialogs";
 import { Badge, ExtensionStateBadge, NoticeLine, PageHeader, Toggle, errorText, type Notice } from "./ui";
@@ -32,13 +33,15 @@ interface ExtensionRow {
   id: string;
   version: string;
   state: string;
-  /** Eingeschaltetes mitgeliefertes Modul fehlt im Image; fehlt bei älteren Servern. */
+  /** Früher mitgeliefertes Modul fehlt im Image; fehlt bei älteren Servern. */
   unavailable?: boolean;
+  removal_reported?: boolean;
   source: string;
   name: string | null;
   description: string | null;
   icon: string | null;
   granted_permissions: string[];
+  pending_permissions?: string[];
   last_error: string | null;
   has_settings?: boolean;
   /** Gruppe und Reihenfolge aus dem Manifest (siehe `lib/moduleGroups.ts`); fehlen bei älteren Servern. */
@@ -106,15 +109,23 @@ export function ExtensionsSettings(): JSX.Element {
     const label = ext.name ?? ext.id;
     if (!enable) {
       const hostsText = providedHostsText(await countProvidedHosts(ext));
-      const ok = await confirmDialog(`„${label}“ ausschalten? Das Modul verschwindet aus Menü und Übersicht, seine Daten bleiben erhalten.${hostsText}`, {
+      const effect = ext.unavailable
+        ? "Es bleibt auch ausgeschaltet, wenn es in einer anderen Version wieder mitgeliefert wird. Seine Daten bleiben erhalten."
+        : "Das Modul verschwindet aus Menü und Übersicht, seine Daten bleiben erhalten.";
+      const ok = await confirmDialog(`„${label}“ ausschalten? ${effect}${hostsText}`, {
         confirmLabel: "Ausschalten",
       });
       if (!ok) return;
+    } else if (!(await confirmExtensionPermissions(label, ext.pending_permissions))) {
+      return;
     }
     setBusyId(ext.id);
     setNotice(null);
     try {
-      const result = await api.post<Partial<ExtensionRow> | undefined>(`/extensions/${ext.id}/${enable ? "enable" : "disable"}`);
+      const result = await api.post<Partial<ExtensionRow> | undefined>(
+        `/extensions/${ext.id}/${enable ? "enable" : "disable"}`,
+        enable ? extensionEnablePayload(ext.pending_permissions) : undefined,
+      );
       // Das Backend antwortet auch dann mit 200, wenn das Modul beim Laden abstürzt (state "error" oder
       // "incompatible", Grund in last_error): dann nicht „eingeschaltet“ melden.
       if (enable && result?.state && result.state !== "enabled") {
@@ -126,6 +137,7 @@ export function ExtensionsSettings(): JSX.Element {
       await refreshExtensionQueries(queryClient);
     } catch (err) {
       setNotice({ kind: "error", text: errorText(err) });
+      if (enable && err instanceof ApiError && err.status === 409) load();
     } finally {
       setBusyId(null);
     }
@@ -158,6 +170,12 @@ export function ExtensionsSettings(): JSX.Element {
     }
   }
 
+  const groups = groupModules(rows?.filter((row) => !row.removal_reported) ?? []);
+  const reported = rows?.filter((row) => row.removal_reported) ?? [];
+  if (reported.length) {
+    groups.push({ id: "removed", title: "Nicht mehr vorhandene Module", rows: reported });
+  }
+
   return (
     <div>
       <PageHeader title="Erweiterungen" description="Module ein- und ausschalten und einrichten, z. B. Server-Überwachung, Docker-Dienste, Push-Nachrichten oder den Proxmox-Zugang. Ausgeschaltete Module verschwinden aus Menü und Übersicht." />
@@ -166,13 +184,20 @@ export function ExtensionsSettings(): JSX.Element {
         <p className="text-sm text-white/50">Lade …</p>
       ) : (
         <div className="space-y-6">
-          {groupModules(rows).map((group) => (
-            <section key={group.id} aria-label={group.title} data-testid={`ext-group-${group.id}`}>
-              <h2 className="text-xs font-semibold text-white/45">{group.title}</h2>
+          {groups.map((group) => {
+            const Group = group.id === "removed" ? "details" : "section";
+            return <Group key={group.id} aria-label={group.title} data-testid={`ext-group-${group.id}`}>
+              {Group === "details" ? (
+                <summary className="cursor-pointer text-xs font-semibold text-white/70">{group.title}</summary>
+              ) : (
+                <h2 className="text-xs font-semibold text-white/45">{group.title}</h2>
+              )}
               {group.hint && <p className="mt-0.5 text-xs text-white/40">{group.hint}</p>}
               <ul className="panel mt-2 divide-y divide-white/[0.06]">
                 {group.rows.map((ext) => {
                   const enabled = ext.state === "enabled";
+                  const failed = ext.state === "error";
+                  const enableLabel = ext.pending_permissions?.length ? "Einschalten" : "Neu starten";
                   return (
                     <li key={ext.id} data-testid={`ext-${ext.id}`} className="flex flex-col items-start gap-4 px-5 py-4 sm:flex-row sm:items-center">
                       <span className="grid h-10 w-10 flex-none place-items-center rounded-lg bg-white/[0.06] text-[var(--color-accent)]">
@@ -197,7 +222,9 @@ export function ExtensionsSettings(): JSX.Element {
                             {ext.setup_reasons!.length > MAX_REASONS && <li className="pl-[18px] text-white/45">und {ext.setup_reasons!.length - MAX_REASONS} weitere</li>}
                           </ul>
                         )}
-                        {ext.last_error && <p className="mt-1 text-xs text-red-300">{extensionErrorText(ext.last_error)}</p>}
+                        {!ext.unavailable && ext.last_error && (
+                          <p className="mt-1 text-xs text-red-300">{extensionErrorText(ext.last_error)}</p>
+                        )}
                         {ext.takeover_requests?.map((request) => (
                           <div
                             key={`${request.id}:${request.old_id}`}
@@ -238,18 +265,17 @@ export function ExtensionsSettings(): JSX.Element {
                           <Settings2 size={14} /> {ext.needs_setup ? "Jetzt einrichten" : "Konfigurieren"}
                         </Link>
                       )}
-                      {ext.state === "error" || ext.unavailable ? (
-                        // Auch fehlende oder beim Start abgestürzte Module bleiben intern eingeschaltet.
+                      {ext.unavailable && !enabled && !failed ? null : ext.unavailable || failed ? (
                         <>
-                          {ext.state === "error" && !ext.unavailable && (
+                          {!ext.unavailable && (
                             <button
                               type="button"
                               disabled={busyId !== null}
                               onClick={() => void toggle(ext, true)}
-                              aria-label={`${ext.name ?? ext.id} neu starten`}
+                              aria-label={`${ext.name ?? ext.id} ${enableLabel.toLowerCase()}`}
                               className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.06] px-3 py-1.5 text-sm font-medium hover:bg-white/[0.12] disabled:opacity-50"
                             >
-                              Neu starten
+                              {enableLabel}
                             </button>
                           )}
                           <button
@@ -274,8 +300,8 @@ export function ExtensionsSettings(): JSX.Element {
                   );
                 })}
               </ul>
-            </section>
-          ))}
+            </Group>;
+          })}
           {rows.some((r) => isBeta(r.stage)) && <BetaExplainer />}
         </div>
       )}

@@ -5,17 +5,18 @@ import re
 import shutil
 import sys
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import asyncssh
 import httpx
 import pytest
-from shield_test_helpers import FakeActions
 import test_ext_shield_root_helper_ssh as root_helper_ssh
 from fastapi import FastAPI
 from nodvard_sdk import ActionRequest, Actor, Host, Risk
+from shield_test_helpers import FakeActions, legacy_helper_only
 
 KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest"
 helper_server = root_helper_ssh.server
@@ -45,7 +46,7 @@ class Session:
         if self.fail == "verify":
             raise ConnectionError("abgelehnt")
 
-    async def run(self, cmd):
+    async def run(self, cmd, *, terminal_controls=False):
         self.calls.append(cmd)
         op = cmd.split()[1]
         if self.fail == op:
@@ -100,20 +101,77 @@ async def test_hardening_checks_then_reloads_then_opens_new_connection(setup):
     assert ctx.audit.log.call_args.kwargs["outcome"] == "success"
 
 
+@pytest.mark.parametrize("uid_check", [False, True])
+@pytest.mark.parametrize("username", ["deck", "root"])
+@pytest.mark.parametrize("mode", ["on", "off", "add-key"])
+@pytest.mark.parametrize("change", [None, "command", "field"])
+async def test_pending_hardening_survives_uid_check_changes(setup, ssh_module, monkeypatch, uid_check, username, mode, change):
+    service, session, _ = setup
+    av = ssh_module.av
+    monkeypatch.setattr(ssh_module, "command", lambda op, user, *args: av.via_helper(
+        ["ssh-hardening", op, user, *args], None, version=ssh_module.VERSION, helper_only=True,
+    ))
+    session.username = username
+    with monkeypatch.context() as old:
+        old.setattr(av, "_helper_only", partial(legacy_helper_only, uid_check=uid_check))
+        req = request(session, mode)
+    current = ssh_module.build(req.payload)
+    assert req.payload["command"] != current
+    if change == "command":
+        req.payload["command"] += "; id"
+    elif change == "field":
+        req.payload["username"] = "someone"
+    outputs = (["@@authorized=yes\n@@hardened=no", "@@pending=yes", "@@hardened=yes"] if mode == "on"
+               else ["@@hardened=no" if mode == "off" else "@@authorized=yes"])
+    session.run = AsyncMock(side_effect=[SimpleNamespace(exit_code=0, stdout=out, stderr="") for out in outputs])
+    result = await service.execute(req)
+    assert result.success == (change is None), result.error
+    if change is None:
+        assert current in [call.args[0] for call in session.run.await_args_list]
+        assert req.payload["command"] not in [call.args[0] for call in session.run.await_args_list]
+    else:
+        session.run.assert_not_awaited()
+
+
+async def test_hardening_without_systemd_is_rejected_before_proposal(setup, ssh_module):
+    service, session, ctx = setup
+    session.run = AsyncMock(return_value=SimpleNamespace(
+        exit_code=0, stdout="@@authorized=yes\n@@hardened=no\n@@systemd=no\n", stderr="",
+    ))
+    app = FastAPI()
+    for router in service.routers():
+        app.include_router(router)
+    url = "/defender/hosts/h1/ssh-hardening"
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        state = await client.get(url)
+        response = await client.post(url, json={"mode": "on"})
+
+    assert state.json()["apply_blocked"] == ssh_module.NEEDS_SYSTEMD
+    assert response.status_code == 400
+    assert response.json()["detail"] == ssh_module.NEEDS_SYSTEMD
+    ctx.actions.propose.assert_not_awaited()
+
+
 @pytest.mark.parametrize(("markers", "unconfirmed"), [
     ("@@hardened=no\n@@reload=pending\n@@unconfirmed=yes\n", True),
     ("@@hardened=unknown\n", False),
 ])
-async def test_unknown_state_keeps_rollback_available(setup, ssh_module, markers, unconfirmed):
+@pytest.mark.parametrize("colored", [False, True])
+async def test_unknown_state_keeps_rollback_available(setup, ssh_module, markers, unconfirmed, colored):
     _, session, _ = setup
+    output = f"@@managed=yes\n{markers}"
+    if colored:
+        output = "\n".join(f"\x1b[32m{line}\x1b[0m" for line in output.splitlines())
     session.run = AsyncMock(return_value=SimpleNamespace(
-        exit_code=0, stdout=f"@@managed=yes\n{markers}", stderr="",
+        exit_code=0, stdout=output, stderr="",
     ))
 
     state = await ssh_module.inspect(session)
 
     assert state["hardened"] is None
     assert state["managed"] and state["unconfirmed"] is unconfirmed
+    assert session.run.await_args.kwargs == {"terminal_controls": True}
 
 
 @pytest.mark.parametrize("mode", ["on", "off"])
@@ -121,7 +179,7 @@ async def test_hardening_accepts_colored_helper_markers(setup, mode):
     service, session, _ = setup
     plain = session.run
 
-    async def colored(cmd):
+    async def colored(cmd, *, terminal_controls=False):
         result = await plain(cmd)
         result.stdout = "\n".join(f"\x1b[32m{line}\x1b[0m" for line in result.stdout.splitlines())
         return result
@@ -137,7 +195,7 @@ async def test_restored_configuration_diagnostics_stay_in_container_log(setup, s
     service, session, ctx = setup
     plain = session.run
 
-    async def run(cmd):
+    async def run(cmd, *, terminal_controls=False):
         if cmd.split()[1] in ("off", "rollback"):
             return SimpleNamespace(exit_code=1, stdout="\x1b[32m@@restored=yes\x1b[0m\n@@reload=skipped\n",
                                    stderr="\x1b[31mBad configuration option\x1b[0m")
@@ -160,7 +218,7 @@ async def test_failed_removal_warns_that_hardening_may_still_be_active(setup, he
     run, conf, _, _ = helper_server
     assert run("add-key", *KEY.split()).returncode == 0
 
-    async def run_helper(cmd):
+    async def run_helper(cmd, *, terminal_controls=False):
         parts = cmd.split()
         if parts[1] in ("off", "rollback"):
             (tmp_path / "invalid-without-conf").touch()
@@ -211,7 +269,7 @@ async def test_lxc_hardening_and_undo_with_colored_output(setup, helper_server, 
         (tmp_path / "service-active").touch()
     assert run("add-key", *KEY.split(), user="root").returncode == 0
 
-    async def run_helper(cmd):
+    async def run_helper(cmd, *, terminal_controls=False):
         parts = cmd.split()
         done = run(parts[1], *parts[3:], user=parts[2])
         out = "\n".join(f"\x1b[32m{line}\x1b[0m" for line in done.stdout.splitlines())
@@ -251,7 +309,8 @@ async def test_confirmation_timeout_does_not_claim_rollback(setup, helper_server
     run, conf, _, _ = helper_server
     assert run("add-key", *KEY.split()).returncode == 0
 
-    async def run_helper(cmd):
+    async def run_helper(cmd, *, terminal_controls=False):
+        assert terminal_controls
         session.calls.append(cmd)
         parts = cmd.split()
         done = run(parts[1], *parts[3:])
@@ -378,7 +437,8 @@ esac
         return_value=key.export_private_key().decode(),
     ))
     prepared = await host_access.credential_setup(
-        "h1", "c1", SimpleNamespace(get=AsyncMock(return_value=credential)), test_settings, None,
+        host_id="h1", credential_id="c1", request=SimpleNamespace(state=SimpleNamespace()),
+        session=SimpleNamespace(get=AsyncMock(return_value=credential)), settings=test_settings, user=None,
         sudo=sudo, groups=[],
     )
     assert [item.ext_id for item in prepared.helpers] == ["shield"]
@@ -396,7 +456,7 @@ esac
     session.username = "root"
     session.public_key = prepared.public_key.rsplit(" ", 1)[0]
 
-    async def run(cmd):
+    async def run(cmd, *, terminal_controls=False):
         result = _run(cmd, bin_dir)
         return SimpleNamespace(exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr)
 
@@ -430,7 +490,9 @@ async def test_fingerprint_fields_come_from_action_spec(ssh_module, tmp_path, db
             proposed_by=Actor.extension("test-ext"), reason="SSH ändern",
         ))
         assert decision.status.value == "proposed"
-    ctx.actions.register(ssh_module.SPEC.model_copy(update={"action_type": "test.full", "fingerprint_exclude_fields": []}))
+    ctx.actions.register(ssh_module.SPEC.model_copy(update={
+        "action_type": "test.full", "command_field": None, "fingerprint_exclude_fields": [],
+    }))
     for number in range(4):
         decision = await ctx.actions.propose(ActionRequest(
             action_type="test.full", payload={**payload, "token": str(number)},
@@ -484,7 +546,7 @@ async def test_status_reports_password_and_root_without_mutation(setup, ssh_modu
 def test_helper_only_and_version(ssh_module):
     cmd = ssh_module.command("apply", "deck", "a" * 32)
     assert "ssh-hardening apply deck" in cmd
-    assert f"-ge {ssh_module.VERSION}" in cmd and ssh_module.VERSION == 44
+    assert f"-ge {ssh_module.VERSION}" in cmd and ssh_module.VERSION == 47
     assert ssh_module.VERSION == ssh_module.av.HELPER_BUNDLED[0]
     assert "sudo -n sh -c" not in cmd
     assert not ssh_module.SPEC.host_bound and ssh_module.SPEC.command_field == "command"
@@ -702,7 +764,7 @@ async def _state(service):
 async def test_state_keeps_server_output_out_of_the_answer(setup, ssh_module, caplog):
     service, session, _ = setup
 
-    async def run(_cmd):
+    async def run(_cmd, *, terminal_controls=False):
         return SimpleNamespace(exit_code=1, stdout="", stderr=f"sudo: /etc/shadow: {MARKER}")
 
     session.run = run
@@ -718,7 +780,7 @@ async def test_state_keeps_server_output_out_of_the_answer(setup, ssh_module, ca
 async def test_state_keeps_foreign_error_text_out_of_the_answer(setup, ssh_module, caplog):
     service, session, _ = setup
 
-    async def run(_cmd):
+    async def run(_cmd, *, terminal_controls=False):
         raise ValueError(f"Traceback (most recent call last): {MARKER}")
 
     session.run = run
@@ -734,7 +796,7 @@ async def test_state_still_names_missing_root_rights(setup, ssh_module):
     service, session, _ = setup
     av = sys.modules["nodvard_deck_ext_shield.antivirus"]
 
-    async def run(_cmd):
+    async def run(_cmd, *, terminal_controls=False):
         return SimpleNamespace(exit_code=126, stdout=f"{av.NO_ROOT}\n{MARKER}\n", stderr=MARKER)
 
     session.run = run
@@ -743,10 +805,41 @@ async def test_state_still_names_missing_root_rights(setup, ssh_module):
     assert MARKER not in response.text
 
 
+@pytest.mark.parametrize("detail", ["empty", "invalid", "failed"])
+async def test_state_shows_the_failed_uid_check_without_server_text(setup, ssh_module, detail):
+    service, session, _ = setup
+    session.username = "root"
+
+    async def run(_cmd, *, terminal_controls=False):
+        return SimpleNamespace(exit_code=126, stdout=f"@@noroot\n@@noroot-uid {detail}\n{MARKER}\n", stderr=MARKER)
+
+    session.run = run
+    response = await _state(service)
+    state = response.json()
+    assert "Root-Prüfung „id -u“ fehlgeschlagen" in state["error"]
+    assert state["hardened"] is None and not state["authorized"] and MARKER not in response.text
+
+
+@pytest.mark.parametrize("output", ["", "Willkommen\n" + MARKER + "\n", "@@authorized=yes\n"])
+async def test_state_reports_a_missing_status_result(setup, output):
+    service, session, _ = setup
+
+    async def run(_cmd, *, terminal_controls=False):
+        return SimpleNamespace(exit_code=0, stdout=output, stderr="")
+
+    session.run = run
+    response = await _state(service)
+    state = response.json()
+    assert "SSH-Prüfung „status“ fehlgeschlagen" in state["error"]
+    assert "@@hardened" in state["error"] and "Rückgabecode 0" in state["error"]
+    assert f"{len(output.splitlines())} Ausgabezeilen" in state["error"]
+    assert state["hardened"] is None and not state["authorized"] and MARKER not in response.text
+
+
 async def test_state_log_line_stays_on_one_line(setup, caplog):
     service, session, _ = setup
 
-    async def run(_cmd):
+    async def run(_cmd, *, terminal_controls=False):
         raise ValueError("eins\nERROR gefälscht\n" + "x" * 5000)
 
     session.run = run
@@ -777,7 +870,7 @@ def without_helper(session, av, *, stale=False, color_install=False):
     ) if stale else MISSING
     installed = f"\x1b[32m{av.HELPER_INSTALLED}\x1b[0m" if color_install else av.HELPER_INSTALLED
 
-    async def run(cmd):
+    async def run(cmd, *, terminal_controls=False):
         if cmd == av.helper_install_command():
             session.calls.append("install")
             session.helper = True
@@ -859,3 +952,143 @@ async def test_audit_names_the_helper_only_when_it_was_installed(setup, ssh_modu
     session.username = "root"
     assert (await service.execute(request(session, "off"))).success
     assert ctx.audit.log.await_args.kwargs["detail"] == {"mode": "off"}
+
+
+async def test_root_state_with_raw_terminal_control_bytes(ssh_module):
+    from nodvard_deck.core import gate, ssh
+    from nodvard_deck.ext.context import SshSession
+
+    replies = [
+        SimpleNamespace(exit_status=MISSING.exit_code, stdout=b"\x9b0m" + MISSING.stdout.encode(), stderr=b""),
+        SimpleNamespace(exit_status=0, stdout=b"\x9b0m@@hardened=no\n", stderr=b""),
+    ]
+    channel = SimpleNamespace(write=Mock(), write_eof=Mock())
+    conn = SimpleNamespace(create_session=AsyncMock(side_effect=[
+        (channel, SimpleNamespace(wait=AsyncMock(return_value=reply))) for reply in replies
+    ]))
+    handle = SimpleNamespace(_reject_denied=AsyncMock(), _perm=Mock(ext_id="shield"))
+    target = ssh.ConnectionTarget("h1", "192.0.2.1", 22, "root", "ssh_password", "test")
+    session = SshSession(handle, conn, target, 10)
+
+    with gate.authorized_ssh("h1", operations=frozenset({"command"}), ext_id="shield"):
+        state = await ssh_module.inspect(session)
+
+    assert state["hardened"] is False and state["helper_missing"] is True
+    assert conn.create_session.await_count == 2
+
+
+@pytest.mark.parametrize("mode", ["on", "add-key", "off"])
+async def test_root_changes_with_noisy_shell_and_no_helper(setup, ssh_module, mode):
+    service, session, ctx = setup
+    session.username = "root"
+    without_helper(session, ssh_module.av)
+    plain = session.run
+
+    async def run(cmd, *, terminal_controls=False):
+        result = await plain(cmd)
+        return SimpleNamespace(exit_code=result.exit_code, stdout="Willkommen\n\x1b[0m" + result.stdout, stderr=result.stderr)
+
+    session.run = run
+    result = await service.execute(request(session, mode))
+    assert result.success, result.error
+    assert session.calls.count("install") == 1
+    assert ctx.audit.log.await_args.kwargs["detail"]["helper_installed"] is True
+
+
+async def test_root_state_with_noisy_shell_and_no_helper(setup, ssh_module):
+    service, session, _ = setup
+    session.username = "root"
+    without_helper(session, ssh_module.av)
+    plain = session.run
+
+    async def run(cmd, *, terminal_controls=False):
+        result = await plain(cmd)
+        return SimpleNamespace(exit_code=result.exit_code, stdout="\x1b[0m" + result.stdout, stderr=result.stderr)
+
+    session.run = run
+    response = await _state(service)
+    state = response.json()
+    assert state["authorized"] and state["hardened"] is False and not state["managed"]
+    assert "error" not in state and "install" not in session.calls
+
+
+@pytest.mark.parametrize("stage", ["status", "apply"])
+async def test_missing_rights_never_claims_a_rollback(setup, ssh_module, stage):
+    service, session, _ = setup
+    plain = session.run
+
+    async def run(cmd, *, terminal_controls=False):
+        if cmd.split()[1] == stage:
+            session.calls.append(cmd)
+            return SimpleNamespace(exit_code=126, stdout="\x1b[0m@@noroot\n", stderr="")
+        return await plain(cmd)
+
+    session.run = run
+    result = await service.execute(request(session))
+    assert not result.success and result.error == ssh_module.av.NO_ROOT_MESSAGE
+    assert "Schlüssel einrichten" in result.error
+    assert not any(" rollback " in cmd for cmd in session.calls)
+    if stage == "status":
+        assert not any(" apply " in cmd for cmd in session.calls)
+    session.verify_key.assert_not_awaited()
+
+
+@pytest.mark.parametrize("exit_code", [0, 126])
+async def test_apply_with_conflicting_rights_and_pending_markers_rolls_back(setup, exit_code):
+    service, session, _ = setup
+    plain = session.run
+
+    async def run(cmd, *, terminal_controls=False):
+        if cmd.split()[1] == "apply":
+            session.calls.append(cmd)
+            return SimpleNamespace(exit_code=exit_code, stdout="@@noroot\n@@pending=yes\n", stderr="")
+        return await plain(cmd)
+
+    session.run = run
+    result = await service.execute(request(session))
+    assert not result.success and "zurückgenommen" in result.error
+    assert session.calls[-1].startswith("helper rollback ")
+    session.verify_key.assert_not_awaited()
+
+
+async def test_missing_rights_after_apply_still_rolls_back(setup, ssh_module):
+    service, session, _ = setup
+    plain = session.run
+
+    async def run(cmd, *, terminal_controls=False):
+        if cmd.split()[1] == "confirm":
+            session.calls.append(cmd)
+            return SimpleNamespace(exit_code=126, stdout="@@noroot\n", stderr="")
+        return await plain(cmd)
+
+    session.run = run
+    result = await service.execute(request(session))
+    assert not result.success and ssh_module.av.NO_ROOT_MESSAGE in result.error
+    assert "zurückgenommen" in result.error
+    assert session.calls[-1].startswith("helper rollback ")
+
+
+@pytest.mark.parametrize(("restored", "message"), [
+    ("yes", "RESTORED_NOT_RELOADED"),
+    ("hardening", "HARDENING_RESTORED"),
+])
+async def test_missing_rights_after_apply_keeps_restore_diagnostics(setup, ssh_module, caplog, restored, message):
+    service, session, _ = setup
+    plain = session.run
+
+    async def run(cmd, *, terminal_controls=False):
+        assert terminal_controls
+        if cmd.split()[1] == "confirm":
+            return SimpleNamespace(exit_code=126, stdout="\x1b[31m@@noroot\x1b[0m\n", stderr="")
+        if cmd.split()[1] == "rollback":
+            return SimpleNamespace(exit_code=1, stdout=f"@@restored={restored}\n@@reload=skipped\n",
+                                   stderr="\x1b[31mBad configuration option\x1b[0m")
+        return await plain(cmd)
+
+    session.run = run
+    result = await service.execute(request(session))
+
+    assert not result.success
+    assert result.error == f"{ssh_module.av.NO_ROOT_MESSAGE} {getattr(ssh_module, message)} {ssh_module.IN_LOG}"
+    assert "Bad configuration option" in caplog.text and "\x1b" not in caplog.text
+    session.verify_key.assert_awaited_once()

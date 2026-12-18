@@ -1,0 +1,28 @@
+name: Shield-Echtdaten
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pruefen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -c deploy/constraints.txt -e sdk/python -e backend
+      - name: Alle aktuellen CVE-Quellen vollständig lesen
+        shell: bash
+        run: python scripts/shield_echtdaten_pruefen.py --json | tee shield-echtdaten.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shield-echtdaten
+          path: shield-echtdaten.json

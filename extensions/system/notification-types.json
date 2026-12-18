@@ -1,4 +1,9 @@
 {
+  "system.cpu": "CPU erhöht oder wieder normal",
+  "system.load": "Last erhöht oder wieder normal",
+  "system.ram": "RAM knapp oder wieder frei",
+  "system.swap": "Swap belegt oder wieder frei",
   "system.disk": "Speicherplatz knapp oder wieder frei",
-  "system.temperature": "Temperatur erhöht oder wieder normal"
+  "system.temperature": "Temperatur erhöht oder wieder normal",
+  "system.service": "Überwachter Dienst ausgefallen oder wieder aktiv"
 }

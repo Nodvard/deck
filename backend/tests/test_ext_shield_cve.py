@@ -316,14 +316,17 @@ async def test_ubuntu_skips_bad_members_and_keeps_findings_and_notice_in_cache(c
     assert next((tmp_path / "cve-cache").iterdir()).exists()
 
 
-async def test_ubuntu_counts_all_bad_members_even_without_usable_records(cve, tmp_path):
+async def test_ubuntu_counts_all_bad_members_even_without_usable_records(cve, tmp_path, monkeypatch):
     ctx = ubuntu_context(tmp_path, archive(b'{!affected! : []}', b'[]'))
+    reader = Mock(wraps=cve._UbuntuReader)
+    monkeypatch.setattr(cve, "_UbuntuReader", reader)
     for _ in range(2):
         result = await cve.check_host(ctx, "host-1")
         assert result["status"] == "error"
         assert result["findings"] == []
         assert result["error"].startswith("2 Meldungen aus dem Ubuntu-Archiv übersprungen.")
     ctx.http.stream.assert_called_once()
+    reader.assert_called_once()
 
 
 async def test_ubuntu_reports_counts_per_skip_reason(cve, tmp_path):
@@ -340,6 +343,13 @@ async def test_ubuntu_reports_counts_per_skip_reason(cve, tmp_path):
 
 
 async def test_ubuntu_skips_oversized_member_and_reaches_the_next_one(cve, tmp_path, monkeypatch):
+    older = dict(osv(), id="UBUNTU-CVE-2026-1002")
+    ctx = ubuntu_context(tmp_path, archive(older))
+    previous = await cve.check_host(ctx, "host-1")
+    assert [row["cve"] for row in previous["findings"]] == ["CVE-2026-1002"]
+    path, _ = await cve.ubuntu_source(ctx)
+    assert path.with_suffix(".24.04.good").is_file()
+    os.utime(path, (0, 0))
     monkeypatch.setattr(cve, "MAX_UBUNTU_MEMBER", 512)
     record = dict(osv(), details="x" * 1024)
     ctx = ubuntu_context(tmp_path, archive(record, osv()))
@@ -348,6 +358,7 @@ async def test_ubuntu_skips_oversized_member_and_reaches_the_next_one(cve, tmp_p
     assert [row["cve"] for row in result["findings"]] == ["CVE-2026-1001"]
     assert result["error"].startswith("1 Meldung aus dem Ubuntu-Archiv übersprungen.")
     assert f"{len(json.dumps(record).encode())} Bytes, Grenze 512 Bytes" in result["error"]
+    assert "letzter geprüfter Stand" not in result["error"]
 
 
 def test_ubuntu_discards_a_whole_member_with_a_late_error(cve):
@@ -829,6 +840,23 @@ async def test_ubuntu_failed_refresh_keeps_readable_findings_and_archive(cve, tm
 
 
 @pytest.mark.parametrize("large", [False, True])
+async def test_ubuntu_fallback_keeps_withdrawn_advisories_closed(cve, tmp_path, large):
+    withdrawn = dict(osv(), withdrawn="2026-12-01T00:00:00Z")
+    if large:
+        withdrawn["details"] = "x" * 65536
+    still_affected = dict(osv(), id="UBUNTU-CVE-2026-1002")
+    path, _ = await cve.ubuntu_source(ubuntu_context(tmp_path, archive(withdrawn, b"[]")))
+    path.with_suffix(".24.04.good").write_bytes(archive(osv(), still_affected))
+    ctx = ubuntu_context(tmp_path, b"")
+    ctx.http.response.status_code = 503
+
+    result = await cve.check_host(ctx, "host-1")
+
+    assert [row["cve"] for row in result["findings"]] == ["CVE-2026-1002"]
+    assert "letzter geprüfter Stand" in result["error"]
+
+
+@pytest.mark.parametrize("large", [False, True])
 @pytest.mark.parametrize("field", ["affected", "events"])
 def test_ubuntu_rejects_mappings_where_package_or_event_lists_are_expected(cve, large, field):
     record = dict(osv(), id="UBUNTU-CVE-2026-1002")
@@ -868,6 +896,24 @@ async def test_ubuntu_large_withdrawn_record_ignores_invalid_versions(cve, tmp_p
     ctx.http.stream.assert_not_called()
 
 
+@pytest.mark.parametrize("withdrawn_first", [True, False])
+@pytest.mark.parametrize("metadata", ["x", int("7" * 180)], ids=["text", "number"])
+def test_ubuntu_late_withdrawal_survives_staged_packages_at_memory_limit(cve, monkeypatch, withdrawn_first, metadata):
+    monkeypatch.setattr(cve, "MAX_UBUNTU_INDEX_CACHE", 14_000)
+    monkeypatch.setattr(cve, "MAX_UBUNTU_INDEX", 14_000)
+    record = dict(osv(), details="x" * 65536)
+    record["affected"] *= 12
+    record.update({f"metadata_{i:02d}": metadata for i in range(24)})
+    withdrawal = {"withdrawn": "2026-12-01T00:00:00Z"}
+    host = inventory(cve, "ubuntu", "24.04", "noble")
+
+    withdrawn = {**withdrawal, **record} if withdrawn_first else {**record, **withdrawal}
+    skipped = {}
+    rows = cve.match_ubuntu_osv(host, archive(withdrawn, dict(osv(), id="UBUNTU-CVE-2026-1002")), skipped)
+    assert [row["cve"] for row in rows] == ["CVE-2026-1002"]
+    assert skipped == {}
+
+
 @pytest.mark.parametrize("large", [False, True])
 @pytest.mark.parametrize("withdrawn", [True, False, None, "2026-02-30T00:00:00Z", "2026-01-01"])
 async def test_ubuntu_invalid_withdrawal_is_reported_as_an_omission(cve, tmp_path, large, withdrawn):
@@ -883,7 +929,7 @@ async def test_ubuntu_invalid_withdrawal_is_reported_as_an_omission(cve, tmp_pat
     assert "Rückzugszeitpunkt" in result["error"]
 
 
-@pytest.mark.parametrize("failure", ["release", "replace"])
+@pytest.mark.parametrize("failure", ["release", "replace", "http", "timeout"])
 async def test_ubuntu_failed_refresh_keeps_both_archives(cve, tmp_path, monkeypatch, failure):
     good = archive(osv())
     first = ubuntu_context(tmp_path, good)
@@ -891,11 +937,15 @@ async def test_ubuntu_failed_refresh_keeps_both_archives(cve, tmp_path, monkeypa
     path, _ = await cve.ubuntu_source(first)
     saved = path.with_suffix(".24.04.good")
     os.utime(path, (0, 0))
-    partial = archive(osv(), b"[]")
+    partial = archive(dict(osv(), id="UBUNTU-CVE-2026-1002"), b"[]")
     await cve.ubuntu_source(ubuntu_context(tmp_path, partial))
     replacement = osv("Ubuntu:22.04:LTS" if failure == "release" else "Ubuntu:24.04:LTS")
-    replacement["id"] = "UBUNTU-CVE-2026-1002"
+    replacement["id"] = "UBUNTU-CVE-2026-1003"
     ctx = ubuntu_context(tmp_path, archive(replacement))
+    if failure == "http":
+        ctx.http.response.status_code = 503
+    if failure == "timeout":
+        ctx.http.stream.side_effect = httpx.ReadTimeout("Zeitüberschreitung")
     if failure == "replace":
         replace = Path.replace
 
@@ -908,8 +958,10 @@ async def test_ubuntu_failed_refresh_keeps_both_archives(cve, tmp_path, monkeypa
 
     result = await cve.check_host(ctx, "host-1")
 
-    assert [row["cve"] for row in result["findings"]] == ["CVE-2026-1001"]
-    assert "Neuabruf fehlgeschlagen" in result["error"]
+    assert result["status"] == "ok"
+    assert [row["cve"] for row in result["findings"]] == ["CVE-2026-1001", "CVE-2026-1002"]
+    assert "letzter geprüfter Stand vor" in result["error"]
+    assert ("unterbrochen" if failure == "timeout" else "Neuabruf fehlgeschlagen") in result["error"]
     assert path.read_bytes() == partial
     assert saved.read_bytes() == good
     ctx.http.stream.assert_called_once()
@@ -1449,66 +1501,56 @@ def test_fedora_source_package_epoch_release_and_bug_cve(cve):
     assert cve.match_fedora(inventory(cve, "fedora", "43", "", "3:1.0-1.fc43"), [row]) == []
 
 
+def public_response(payload):
+    async def chunks(size=64 * 1024):
+        for offset in range(0, len(payload), size):
+            yield payload[offset:offset + size]
+
+    return SimpleNamespace(status_code=200, headers={}, aiter_bytes=chunks, closed=False)
+
+
+@contextlib.asynccontextmanager
+async def open_response(response):
+    try:
+        yield response
+    finally:
+        response.closed = True
+
+
 def context(tmp_path, payload=b"{}"):
-    ctx = SimpleNamespace(data_dir=tmp_path, http=SimpleNamespace(get=AsyncMock(return_value=SimpleNamespace(status_code=200, content=payload))),
-                          hosts=SimpleNamespace(get=AsyncMock(return_value=SimpleNamespace(id="host-1"))),
-                          exec=SimpleNamespace(read_access=lambda *args, **kwargs: contextlib.nullcontext(),
-                                               run=AsyncMock(return_value=SimpleNamespace(exit_code=0, stdout=APT, truncated=False))))
-
-    @contextlib.asynccontextmanager
-    async def stream(method, url, **kwargs):
-        response = await ctx.http.get(url, **kwargs)
-
-        async def chunks(size):
-            for offset in range(0, len(response.content), size):
-                yield response.content[offset:offset + size]
-
-        yield SimpleNamespace(status_code=response.status_code, aiter_bytes=chunks)
-
-    ctx.http.stream = Mock(side_effect=stream)
-    return ctx
+    response = public_response(payload)
+    http = SimpleNamespace(response=response, get=AsyncMock(),
+                           stream=Mock(side_effect=lambda *args, **kwargs: open_response(response)))
+    return SimpleNamespace(data_dir=tmp_path, http=http,
+                           hosts=SimpleNamespace(get=AsyncMock(return_value=SimpleNamespace(id="host-1"))),
+                           exec=SimpleNamespace(read_access=lambda *args, **kwargs: contextlib.nullcontext(),
+                                                run=AsyncMock(return_value=SimpleNamespace(exit_code=0, stdout=APT, truncated=False))))
 
 
 def ubuntu_context(tmp_path, payload):
-    ctx = context(tmp_path)
+    ctx = context(tmp_path, payload)
     ctx.exec.run.return_value.stdout = (
         '@@os\nID=ubuntu\nVERSION_ID=24.04\nVERSION_CODENAME=noble\n@@packages\n'
         'ii \tlibexample\t1.0-1\texample\t1.0-1\tamd64\n@@end\n'
     )
-
-    async def chunks(size):
-        for offset in range(0, len(payload), size):
-            yield payload[offset:offset + size]
-
-    response = SimpleNamespace(status_code=200, headers={}, aiter_bytes=chunks, closed=False)
-
-    @contextlib.asynccontextmanager
-    async def stream(*args, **kwargs):
-        try:
-            yield response
-        finally:
-            response.closed = True
-
-    ctx.http.stream = Mock(side_effect=stream)
-    ctx.http.response = response
     return ctx
 
 
 async def test_public_source_cache_is_shared_for_24_hours_and_serializes_downloads(cve, tmp_path):
     ctx = context(tmp_path, b'{"public":true}')
     assert await asyncio.gather(cve.source_bytes(ctx, cve.DEBIAN_URL), cve.source_bytes(ctx, cve.DEBIAN_URL)) == [b'{"public":true}'] * 2
-    assert ctx.http.get.await_count == 1
+    assert ctx.http.stream.call_count == 1
     path = next((tmp_path / "cve-cache").iterdir())
     os.utime(path, (0, 0))
     await cve.source_bytes(ctx, cve.DEBIAN_URL)
-    assert ctx.http.get.await_count == 2
+    assert ctx.http.stream.call_count == 2
 
 
 async def test_failed_refresh_never_uses_expired_public_data_as_current(cve, tmp_path):
     ctx = context(tmp_path)
     await cve.source_bytes(ctx, cve.DEBIAN_URL)
     os.utime(next((tmp_path / "cve-cache").iterdir()), (0, 0))
-    ctx.http.get.side_effect = RuntimeError("network failed")
+    ctx.http.stream.side_effect = RuntimeError("network failed")
     with pytest.raises(cve.SourceError):
         await cve.source_bytes(ctx, cve.DEBIAN_URL)
 
@@ -1519,8 +1561,8 @@ async def test_host_check_sends_no_package_data_and_reports_counts(cve, tmp_path
     result = await cve.check_host(ctx, "host-1")
     assert result["status"] == "ok" and result["error"] is None
     assert result["counts"] == {"high": 1, "critical": 0}
-    ctx.http.get.assert_awaited_once_with(cve.DEBIAN_URL, timeout=60.0, follow_redirects=False)
-    assert "libssl" not in str(ctx.http.get.call_args) and "openssl" not in str(ctx.http.get.call_args)
+    ctx.http.stream.assert_called_once_with("GET", cve.DEBIAN_URL, timeout=60.0, follow_redirects=False)
+    assert "libssl" not in str(ctx.http.stream.call_args) and "openssl" not in str(ctx.http.stream.call_args)
     assert "libssl" not in next((tmp_path / "cve-cache").iterdir()).name
 
 
@@ -1529,11 +1571,18 @@ async def test_truncated_inventory_and_network_failure_are_errors(cve, tmp_path)
     ctx.exec.run.return_value.truncated = True
     result = await cve.check_host(ctx, "host-1")
     assert result["status"] == "error" and result["error"]
-    ctx.http.get.assert_not_awaited()
+    ctx.http.stream.assert_not_called()
     ctx.exec.run.return_value.truncated = False
-    ctx.http.get.side_effect = RuntimeError("sensitive remote text")
+    ctx.http.stream.side_effect = RuntimeError("sensitive remote text")
     result = await cve.check_host(ctx, "host-1")
     assert result["status"] == "error" and "sensitive" not in result["error"]
+
+
+@pytest.mark.parametrize("path", ["docs/18-SHIELD.md", "docs/en/SHIELD.md"])
+def test_shield_docs_describe_both_helper_calls(path):
+    section = (Path(__file__).resolve().parents[2] / path).read_text(encoding="utf-8").split("\n## ")[1]
+    assert "`version`" in section
+    assert "`package-inventory`" in section
 
 
 async def test_unsupported_distribution_does_not_fetch_wrong_feed(cve, tmp_path):
@@ -1541,7 +1590,7 @@ async def test_unsupported_distribution_does_not_fetch_wrong_feed(cve, tmp_path)
     ctx.exec.run.return_value.stdout = APT.replace("ID=debian", "ID=arch")
     result = await cve.check_host(ctx, "host-1")
     assert result["status"] == "unsupported"
-    ctx.http.get.assert_not_awaited()
+    ctx.http.stream.assert_not_called()
 
 
 async def test_duplicate_findings_keep_highest_severity_and_earliest_fix(cve, tmp_path, monkeypatch):
@@ -1559,14 +1608,13 @@ async def test_duplicate_findings_keep_highest_severity_and_earliest_fix(cve, tm
 
 async def test_fedora_pagination_reads_whole_release_without_package_filters(cve, tmp_path):
     ctx = context(tmp_path)
-    ctx.http.get.side_effect = [SimpleNamespace(status_code=200, content=json.dumps({
-        "updates": [{"alias": "FEDORA-1"}], "pages": 2,
-    }).encode()), SimpleNamespace(status_code=200, content=json.dumps({
-        "updates": [{"alias": "FEDORA-2"}], "pages": 2,
-    }).encode())]
+    ctx.http.stream.side_effect = [
+        open_response(public_response(json.dumps({"updates": [{"alias": f"FEDORA-{page}"}], "pages": 2}).encode()))
+        for page in (1, 2)
+    ]
     rows = await cve.fedora_data(ctx, "43")
     assert [row["alias"] for row in rows] == ["FEDORA-1", "FEDORA-2"]
-    urls = [call.args[0] for call in ctx.http.get.await_args_list]
+    urls = [call.args[1] for call in ctx.http.stream.call_args_list]
     assert all("releases=F43" in url and "package" not in url for url in urls)
     assert "page=1" in urls[0] and "page=2" in urls[1]
 
@@ -1580,29 +1628,30 @@ async def test_fedora_repeated_pages_are_not_a_complete_result(cve, tmp_path):
 @pytest.mark.parametrize("expired_page", [0, 1])
 async def test_fedora_refreshes_the_page_set_when_one_page_expires(cve, tmp_path, expired_page):
     def page(first):
-        return SimpleNamespace(status_code=200, content=json.dumps({
+        return open_response(public_response(json.dumps({
             "updates": [{"alias": first}], "pages": 2,
-        }).encode())
+        }).encode()))
 
     ctx = context(tmp_path)
-    ctx.http.get.side_effect = [page("FEDORA-1"), page("FEDORA-2"), page("FEDORA-2"), page("FEDORA-3")]
+    ctx.http.stream.side_effect = [page("FEDORA-1"), page("FEDORA-2"), page("FEDORA-2"), page("FEDORA-3")]
     assert [row["alias"] for row in await cve.fedora_data(ctx, "43")] == ["FEDORA-1", "FEDORA-2"]
-    cached_url = ctx.http.get.await_args_list[expired_page].args[0]
+    cached_url = ctx.http.stream.call_args_list[expired_page].args[1]
     cached_page = tmp_path / "cve-cache" / cve.hashlib.sha256(cached_url.encode()).hexdigest()
     os.utime(cached_page, (0, 0))
 
     for _ in range(2):
         assert [row["alias"] for row in await cve.fedora_data(ctx, "43")] == ["FEDORA-2", "FEDORA-3"]
-    assert ctx.http.get.await_count == 4
+    assert ctx.http.stream.call_count == 4
+    ctx.http.get.assert_not_awaited()
 
 
 async def test_source_redirect_and_malformed_json_are_errors(cve, tmp_path):
     ctx = context(tmp_path, b"not JSON")
-    ctx.http.get.return_value.status_code = 302
+    ctx.http.response.status_code = 302
     with pytest.raises(cve.SourceError, match="HTTP 302"):
         await cve.source_json(ctx, cve.DEBIAN_URL)
     assert not (tmp_path / "cve-cache").exists()
-    ctx.http.get.return_value.status_code = 200
+    ctx.http.response.status_code = 200
     with pytest.raises(cve.SourceError, match="JSON"):
         await cve.source_json(ctx, cve.DEBIAN_URL)
 
@@ -1753,7 +1802,8 @@ def test_ubuntu_total_limits_keep_the_last_good_index(cve, tmp_path, monkeypatch
         monkeypatch.setattr(cve, "UBUNTU_PARSE_SECONDS", -1)
     skipped = {}
     rows = cve.match_ubuntu_osv(inv, path, skipped)
-    assert [row["cve"] for row in rows] == ["CVE-2026-1001"]
+    expected = ["CVE-2026-1002", "CVE-2026-1001"] if boundary == "expanded" else ["CVE-2026-1001"]
+    assert [row["cve"] for row in rows] == expected
     assert cve._UBUNTU_INDEX is previous
     assert "Letzter geprüfter Index" in " ".join(skipped)
     assert "Grenze" in " ".join(skipped)
@@ -1904,16 +1954,45 @@ async def test_fedora_oversized_first_page_still_reads_second_page(cve, tmp_path
         os.utime(next((tmp_path / "cve-cache").iterdir()), (0, 0))
     monkeypatch.setattr(cve, "MAX_ADVISORY_BYTES", len(next_page))
     ctx = context(tmp_path)
-    ctx.http.get.side_effect = [
-        SimpleNamespace(status_code=200, content=b"x" * (len(next_page) + 1)),
-        SimpleNamespace(status_code=200, content=next_page),
+    ctx.http.stream.side_effect = [
+        open_response(public_response(b"x" * (len(next_page) + 1))),
+        open_response(public_response(next_page)),
     ]
 
     with source_notices(cve) as notices:
         rows = await cve.fedora_data(ctx, "43")
     assert rows == [{"alias": "on-second-page"}]
-    assert ctx.http.get.await_count == 2
+    assert ctx.http.stream.call_count == 2
+    ctx.http.get.assert_not_awaited()
     assert len(notices) == 1 and "Fedora-Seite übersprungen (Seite 1)" in notices[0]
+
+    with source_notices(cve) as cached_notices:
+        assert await cve.fedora_data(ctx, "43") == rows
+    assert cached_notices == notices
+    assert ctx.http.stream.call_count == 2
+    ctx.http.get.assert_not_awaited()
+
+
+async def test_source_pages_retries_when_no_page_was_saved(cve, tmp_path, monkeypatch):
+    monkeypatch.setattr(cve, "MAX_ADVISORY_BYTES", 2)
+
+    def page_url(page):
+        return f"https://example.test/updates?page={page}"
+
+    first = cve._SourcePages(page_url, 1)
+    oversized = context(tmp_path, b"[ ]")
+    directory = tmp_path / "cve-cache"
+    directory.mkdir()
+    with pytest.raises(cve.SourceLimitError):
+        await first.load(oversized, 1, cve.source_json)
+    await first.complete(1)
+    assert list(directory.iterdir()) == [first.marker]
+
+    second = cve._SourcePages(page_url, 1)
+    healthy = context(tmp_path, b"{}")
+    assert await second.load(healthy, 1, cve.source_json) == {}
+    healthy.http.stream.assert_called_once()
+    healthy.http.get.assert_not_awaited()
 
 
 async def test_fedora_final_download_cannot_outlive_the_scan(cve, monkeypatch):
@@ -1964,15 +2043,24 @@ def test_rhel_oval_limit_plus_one_preserves_completed_rules(cve, monkeypatch):
     assert "XML-Integrität nicht vollständig geprüft" in " ".join(notices)
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-async def test_ubuntu_reuses_the_good_archive_after_restart_and_expanded_limit(cve, tmp_path, monkeypatch, legacy):
-    good = archive(osv())
+@pytest.mark.parametrize("backup", ["release", "legacy", "legacy_partial"])
+async def test_ubuntu_reuses_the_good_archive_after_restart_and_expanded_limit(cve, tmp_path, monkeypatch, backup):
+    records = [osv()]
+    if backup == "legacy_partial":
+        records.extend([osv(events=[{"fixed": "ungültig"}]), osv("Ubuntu:22.04:LTS")])
+    good = archive(*records)
     ctx = ubuntu_context(tmp_path, good)
+    release = "24.04"
+    if backup == "legacy_partial":
+        release = "22.04"
+        ctx.exec.run.return_value.stdout = ctx.exec.run.return_value.stdout.replace(
+            "VERSION_ID=24.04\nVERSION_CODENAME=noble", "VERSION_ID=22.04\nVERSION_CODENAME=jammy",
+        )
     assert (await cve.check_host(ctx, "host-1"))["error"] is None
     path = (await cve.ubuntu_source(ctx))[0]
-    saved = path.with_suffix(".24.04.good")
+    saved = path.with_suffix(f".{release}.good")
     assert saved.read_bytes() == good
-    if legacy:
+    if backup != "release":
         saved = saved.rename(path.with_suffix(".good"))
     os.utime(path, (0, 0))
     monkeypatch.setattr(cve, "_UBUNTU_INDEX", None)
@@ -1983,8 +2071,87 @@ async def test_ubuntu_reuses_the_good_archive_after_restart_and_expanded_limit(c
     assert [row["cve"] for row in result["findings"]] == ["CVE-2026-1001"]
     assert "Grenze" in result["error"] and "Archivintegrität nicht vollständig geprüft" in result["error"]
     assert "letzter geprüfter Stand vor" in result["error"]
+    if backup == "legacy_partial":
+        assert "1 Meldung aus dem Ubuntu-Archiv übersprungen" in result["error"]
     assert saved.read_bytes() == good
     assert path.read_bytes() == newer
+
+
+@pytest.mark.parametrize("jammy_backup", [True, False])
+async def test_ubuntu_fallback_only_evicts_backed_up_releases(cve, tmp_path, monkeypatch, jammy_backup):
+    good = archive(*(dict(osv(), id=f"UBUNTU-CVE-2026-{number}") for number in range(1001, 1025)))
+    ctx = ubuntu_context(tmp_path, good)
+    checked = await cve.check_host(ctx, "host-1")
+    assert checked["error"] is None and len(checked["findings"]) == 24
+    backup_size = cve._ubuntu_cache_size()
+    path, _ = await cve.ubuntu_source(ctx)
+    saved = path.with_suffix(".24.04.good")
+    assert saved.read_bytes() == good
+
+    jammy_records = [dict(osv("Ubuntu:22.04:LTS"), id=f"UBUNTU-CVE-2026-{number}") for number in range(1101, 1125)]
+    if not jammy_backup:
+        jammy_records.append(b"[]")
+    jammy = ubuntu_context(tmp_path, archive(*jammy_records))
+    jammy.exec.run.return_value.stdout = jammy.exec.run.return_value.stdout.replace(
+        "VERSION_ID=24.04\nVERSION_CODENAME=noble", "VERSION_ID=22.04\nVERSION_CODENAME=jammy",
+    )
+    monkeypatch.setattr(cve, "CACHE_TTL", 0)
+    jammy_checked = await cve.check_host(jammy, "host-2")
+    assert len(jammy_checked["findings"]) == 24
+    assert path.with_suffix(".22.04.good").is_file() == jammy_backup
+    monkeypatch.setattr(cve, "MAX_UBUNTU_INDEX_CACHE", max(backup_size, cve._ubuntu_cache_size()) + 4096)
+    expanded_limit = len(lzma.decompress(good))
+    monkeypatch.setattr(cve, "MAX_UBUNTU_TAR", expanded_limit)
+    newer = archive(dict(osv(), details="x" * (expanded_limit + 1)))
+
+    updated = ubuntu_context(tmp_path, newer)
+    result = await cve.check_host(updated, "host-1")
+
+    assert "Archivintegrität nicht vollständig geprüft" in result["error"]
+    assert saved.read_bytes() == good
+    if jammy_backup:
+        assert result["findings"] == checked["findings"]
+        assert "letzter geprüfter Stand vor" in result["error"]
+        assert cve._UBUNTU_INDEX is None
+
+    updated.exec.run.return_value.stdout = jammy.exec.run.return_value.stdout
+    repeated = await cve.check_host(updated, "host-2")
+    assert repeated["findings"] == jammy_checked["findings"]
+
+
+@pytest.mark.parametrize("backup_has_findings", [False, True])
+@pytest.mark.parametrize("fallback_source", ["disk", "ram", "both"])
+async def test_ubuntu_fallback_preserves_current_findings(cve, tmp_path, monkeypatch, backup_has_findings, fallback_source):
+    old = osv()
+    if backup_has_findings:
+        good = archive(old, dict(osv(), id="UBUNTU-CVE-2026-1002"))
+    else:
+        old["affected"][0]["package"]["name"] = "other"
+        good = archive(old)
+    ctx = ubuntu_context(tmp_path, good)
+    assert (await cve.check_host(ctx, "host-1"))["error"] is None
+    path, _ = await cve.ubuntu_source(ctx)
+    saved = path.with_suffix(".24.04.good")
+    assert saved.read_bytes() == good
+    monkeypatch.setattr(cve, "CACHE_TTL", 0)
+    if fallback_source == "disk":
+        monkeypatch.setattr(cve, "_UBUNTU_INDEX", None)
+    if fallback_source == "ram":
+        saved.unlink()
+    monkeypatch.setattr(cve, "MAX_UBUNTU_TAR", 16 * 1024)
+    current = osv(events=[{"introduced": "0"}, {"fixed": "1.0-3ubuntu1"}])
+    newer = archive(current, dict(osv(), id="UBUNTU-CVE-2026-1003"), dict(osv(), details="x" * 32768))
+
+    result = await cve.check_host(ubuntu_context(tmp_path, newer), "host-1")
+
+    expected = {"CVE-2026-1001": "1.0-3ubuntu1", "CVE-2026-1003": "1.0-2ubuntu1"}
+    if backup_has_findings:
+        expected["CVE-2026-1002"] = "1.0-2ubuntu1"
+    assert result["status"] == "ok"
+    assert {row["cve"]: row["fixed_version"] for row in result["findings"]} == expected
+    assert "Archivintegrität nicht vollständig geprüft" in result["error"]
+    assert ("letzter geprüfter Stand vor" in result["error"]) == (fallback_source != "ram")
+    assert ("Letzter geprüfter Index" in result["error"]) == (fallback_source != "disk")
 
 
 async def test_ubuntu_keeps_each_releases_verified_archive(cve, tmp_path, monkeypatch):
@@ -2018,6 +2185,49 @@ async def test_ubuntu_keeps_each_releases_verified_archive(cve, tmp_path, monkey
         assert "letzter geprüfter Stand vor" in result["error"]
 
 
+async def test_ubuntu_legacy_archive_keeps_current_findings_for_the_next_host(cve, tmp_path, monkeypatch):
+    current = dict(osv(), id="UBUNTU-CVE-2026-1002")
+    current["affected"][0]["package"]["name"] = "other"
+    body = archive(current, dict(osv(), details="x" * 32768))
+    first_host = ubuntu_context(tmp_path, body)
+    second_host = ubuntu_context(tmp_path, body)
+    second_host.exec.run.return_value.stdout = second_host.exec.run.return_value.stdout.replace("example", "other")
+    path, _ = await cve.ubuntu_source(first_host)
+    legacy = path.with_suffix(".good")
+    legacy.write_bytes(archive(osv(), b"[]"))
+    now = int(cve.time.time())
+    os.utime(legacy, (now - 3600, now - 3600))
+    monkeypatch.setattr(cve, "time", SimpleNamespace(time=lambda: now, monotonic=cve.time.monotonic))
+    monkeypatch.setattr(cve, "MAX_UBUNTU_TAR", 16 * 1024)
+
+    first = await cve.check_host(first_host, "host-1")
+    second = await cve.check_host(second_host, "host-2")
+    repeated = await cve.check_host(first_host, "host-1")
+
+    assert [row["cve"] for row in first["findings"]] == ["CVE-2026-1001"]
+    assert "letzter geprüfter Stand vor 3600 Sekunden" in first["error"]
+    assert [row["cve"] for row in second["findings"]] == ["CVE-2026-1002"]
+    assert [row["cve"] for row in repeated["findings"]] == ["CVE-2026-1001"]
+    assert "letzter geprüfter Stand vor 3600 Sekunden" in repeated["error"]
+
+
+async def test_ubuntu_legacy_archive_adds_omissions_from_both_archives(cve, tmp_path, monkeypatch):
+    current = dict(osv(), id="UBUNTU-CVE-2026-1002")
+    body = archive(current, b"[]", b"[]", osv(events=[{"fixed": "ungültig"}]), dict(osv(), details="x" * 32768))
+    ctx = ubuntu_context(tmp_path, body)
+    path, _ = await cve.ubuntu_source(ctx)
+    path.with_suffix(".good").write_bytes(archive(osv(), b"[]"))
+    monkeypatch.setattr(cve, "MAX_UBUNTU_TAR", 16 * 1024)
+
+    result = await cve.check_host(ctx, "host-1")
+
+    assert [row["cve"] for row in result["findings"]] == ["CVE-2026-1001", "CVE-2026-1002"]
+    assert "4 Meldungen aus dem Ubuntu-Archiv übersprungen" in result["error"]
+    assert "3 × Ungültiges JSON oder Meldungsformat." in result["error"]
+    assert "1 × Das Ubuntu-CVE-Archiv enthält eine ungültige Versionsgrenze." in result["error"]
+    assert "Die Auslassungszahlen berücksichtigen beide Archive." in result["error"]
+
+
 @pytest.mark.parametrize("partial", [True, False])
 async def test_ubuntu_keeps_previous_index_without_disk_backup_when_rebuild_expires(cve, tmp_path, monkeypatch, partial):
     if not partial:
@@ -2049,6 +2259,119 @@ async def test_ubuntu_keeps_previous_index_without_disk_backup_when_rebuild_expi
     assert "Archivintegrität nicht vollständig geprüft" in result["error"]
     assert "Letzter geprüfter Index" in result["error"]
     assert path.read_bytes() == newer
+
+
+async def test_ubuntu_keeps_withdrawal_from_memory_when_also_using_disk(cve, tmp_path, monkeypatch):
+    retained = dict(osv(), id="UBUNTU-CVE-2026-1002")
+    oldest = archive(osv(), retained)
+    ctx = ubuntu_context(tmp_path, oldest)
+    assert len((await cve.check_host(ctx, "host-1"))["findings"]) == 2
+    path, _ = await cve.ubuntu_source(ctx)
+    assert path.with_suffix(".24.04.good").read_bytes() == oldest
+    os.utime(path, (0, 0))
+
+    withdrawal = dict(osv(), withdrawn="2026-12-01T00:00:00Z")
+    ctx = ubuntu_context(tmp_path, archive(withdrawal, retained, b"[]"))
+    assert [row["cve"] for row in (await cve.check_host(ctx, "host-1"))["findings"]] == ["CVE-2026-1002"]
+    assert path.with_suffix(".24.04.good").read_bytes() == oldest
+    os.utime(path, (0, 0))
+
+    monkeypatch.setattr(cve, "MAX_UBUNTU_TAR", 16 * 1024)
+    newest = archive(dict(retained, details="x" * 32768), withdrawal)
+    result = await cve.check_host(ubuntu_context(tmp_path, newest), "host-1")
+
+    assert "Letzter geprüfter Index" in result["error"]
+    assert "letzter geprüfter Stand" in result["error"]
+    assert [row["cve"] for row in result["findings"]] == ["CVE-2026-1002"]
+
+
+def test_ubuntu_withdrawals_keep_other_packages_of_the_same_release(cve, tmp_path, monkeypatch):
+    path = tmp_path / "ubuntu.tar.xz"
+    host = inventory(cve, "ubuntu", "24.04", "noble")
+    retained = dict(osv(), id="UBUNTU-CVE-2026-1002")
+    path.write_bytes(archive(osv(), retained, b"[]"))
+    assert len(cve.match_ubuntu_osv(host, path, {})) == 2
+    path.write_bytes(archive(dict(osv(), withdrawn="2026-12-01T00:00:00Z"), b"[]"))
+    for _ in range(2):
+        withdrawn = set()
+        assert cve.match_ubuntu_osv(host, path, {}, withdrawn=withdrawn) == []
+        assert withdrawn == {"CVE-2026-1001"}
+    assert not list(tmp_path.glob("*.good"))
+
+    path.write_bytes(archive(retained))
+    monkeypatch.setattr(cve, "UBUNTU_PARSE_SECONDS", -1)
+    withdrawn, skipped = set(), {}
+    rows = cve.match_ubuntu_osv(host, path, skipped, withdrawn=withdrawn)
+    assert "Letzter geprüfter Index" in " ".join(skipped)
+    assert withdrawn == {"CVE-2026-1001"}
+    assert [row["cve"] for row in rows] == ["CVE-2026-1002"]
+
+
+def test_ubuntu_withdrawals_keep_the_index_of_another_release(cve, tmp_path, monkeypatch):
+    path = tmp_path / "ubuntu.tar.xz"
+    noble = inventory(cve, "ubuntu", "24.04", "noble")
+    jammy = inventory(cve, "ubuntu", "22.04", "jammy")
+    path.write_bytes(archive(osv(), b"[]"))
+    assert [row["cve"] for row in cve.match_ubuntu_osv(noble, path, {})] == ["CVE-2026-1001"]
+    assert not list(tmp_path.glob("*.good"))
+
+    withdrawal = dict(osv("Ubuntu:22.04:LTS"), id="UBUNTU-CVE-2026-1002", withdrawn="2026-12-01T00:00:00Z")
+    path.write_bytes(archive(withdrawal, b"[]"))
+    withdrawn, skipped = set(), {}
+    assert cve.match_ubuntu_osv(jammy, path, skipped, withdrawn=withdrawn) == []
+    assert withdrawn == {"CVE-2026-1002"}
+    assert sum(skipped.values()) == 1
+
+    monkeypatch.setattr(cve, "UBUNTU_PARSE_SECONDS", -1)
+    skipped = {}
+    assert [row["cve"] for row in cve.match_ubuntu_osv(noble, path, skipped)] == ["CVE-2026-1001"]
+    assert "Letzter geprüfter Index" in " ".join(skipped)
+
+
+async def test_ubuntu_keeps_withdrawals_for_another_release_when_using_disk(cve, tmp_path, monkeypatch):
+    noble = inventory(cve, "ubuntu", "24.04", "noble")
+    jammy = inventory(cve, "ubuntu", "22.04", "jammy")
+    advisory = dict(osv("Ubuntu:22.04:LTS"), id="UBUNTU-CVE-2026-1002")
+    retained = dict(advisory, id="UBUNTU-CVE-2026-1003")
+
+    ctx = ubuntu_context(tmp_path, archive(advisory, retained))
+    path, _ = await cve.ubuntu_source(ctx)
+    assert len(await cve._ubuntu_findings(ctx, jammy, {})) == 2
+    good = path.with_suffix(".22.04.good")
+    assert good.is_file()
+    os.utime(path, (0, 0))
+    ctx = ubuntu_context(tmp_path, archive(osv(), b"[]"))
+    assert [row["cve"] for row in await cve._ubuntu_findings(ctx, noble, {})] == ["CVE-2026-1001"]
+
+    withdrawal = dict(advisory, withdrawn="2026-12-01T00:00:00Z")
+    os.utime(path, (0, 0))
+    ctx = ubuntu_context(tmp_path, archive(withdrawal, b"[]"))
+    skipped = {}
+    assert await cve._ubuntu_findings(ctx, jammy, skipped) == []
+    assert sum(skipped.values()) == 1
+
+    os.utime(path, (0, 0))
+    ctx = ubuntu_context(tmp_path, archive(dict(retained, details="x" * 32768), withdrawal))
+    ctx.exec.run.return_value.stdout = ctx.exec.run.return_value.stdout.replace("24.04", "22.04").replace("noble", "jammy")
+    monkeypatch.setattr(cve, "MAX_UBUNTU_TAR", 16 * 1024)
+    result = await cve.check_host(ctx, "host-1")
+    assert "letzter geprüfter Stand" in result["error"]
+    assert [row["cve"] for row in result["findings"]] == ["CVE-2026-1003"]
+    assert [row["cve"] for row in cve.match_ubuntu_osv(noble, path, {})] == ["CVE-2026-1001"]
+
+
+def test_ubuntu_caches_unsupported_release_with_a_withdrawal(cve, tmp_path, monkeypatch):
+    path = tmp_path / "ubuntu.tar.xz"
+    path.write_bytes(archive(dict(osv(), withdrawn="2026-12-01T00:00:00Z")))
+    requested = inventory(cve, "ubuntu", "20.04", "focal")
+    load = Mock(wraps=cve._read_ubuntu_json)
+    monkeypatch.setattr(cve, "_read_ubuntu_json", load)
+
+    for _ in range(2):
+        with pytest.raises(cve.Unsupported):
+            cve.match_ubuntu_osv(requested, path)
+
+    load.assert_called_once()
 
 
 async def test_ubuntu_good_archive_cannot_hide_new_findings_at_index_limit(cve, tmp_path, monkeypatch):

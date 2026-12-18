@@ -29,7 +29,7 @@ const EXTENSIONS = [
 ];
 
 /** Ein kleines Attrappen-Backend: merkt sich Zustand und Aufrufe, wie es der echte Server täte. */
-function makeBackend(opts: { bootstrapNeeded?: boolean; refreshOk?: boolean; timezone?: string; totp?: boolean; insecureConnection?: boolean } = {}) {
+function makeBackend(opts: { bootstrapNeeded?: boolean; refreshOk?: boolean; timezone?: string; totp?: boolean; insecureConnection?: boolean; hosting?: string } = {}) {
   const state = {
     bootstrapNeeded: opts.bootstrapNeeded ?? true,
     refreshOk: opts.refreshOk ?? false,
@@ -53,7 +53,7 @@ function makeBackend(opts: { bootstrapNeeded?: boolean; refreshOk?: boolean; tim
     const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
     calls.push({ method, path, body });
 
-    if (path === "/auth/bootstrap" && method === "GET") return json({ needed: state.bootstrapNeeded, insecure_connection: opts.insecureConnection ?? false });
+    if (path === "/auth/bootstrap" && method === "GET") return json({ needed: state.bootstrapNeeded, insecure_connection: opts.insecureConnection ?? false, hosting: opts.hosting });
     if (path === "/auth/bootstrap" && method === "POST") {
       state.bootstrapNeeded = false;
       return json({ id: "u1", username: "nico", is_owner: true }, 201);
@@ -79,8 +79,14 @@ function makeBackend(opts: { bootstrapNeeded?: boolean; refreshOk?: boolean; tim
     const toggle = path.match(/^\/extensions\/([^/]+)\/(enable|disable)$/);
     if (toggle && method === "POST") {
       const ext = state.extensions.find((e) => e.id === toggle[1])!;
+      if (toggle[2] === "enable" && Array.isArray(ext.pending_permissions) && ext.pending_permissions.length) {
+        if (JSON.stringify(body?.confirmed_permissions) !== JSON.stringify(ext.pending_permissions)) {
+          return json({ detail: "Bitte prüfe und bestätige die aktuellen Modulrechte." }, 409);
+        }
+        ext.pending_permissions = [];
+      }
       ext.state = toggle[2] === "disable" ? "disabled" : state.brokenModules.has(ext.id as string) ? "error" : "enabled";
-      if (ext.state === "error") ext.last_error = "on_start() fehlgeschlagen: kein Zugriff";
+      ext.last_error = ext.state === "error" ? "on_start() fehlgeschlagen: kein Zugriff" : null;
       return json(ext);
     }
     if (path === "/me/totp/setup" && method === "POST") {
@@ -176,6 +182,45 @@ afterEach(() => {
 });
 
 describe("SetupPage", () => {
+  it("nennt unter Pelican die Konsole und grenzt den Dateihinweis auf automatisch erzeugte Codes ein", async () => {
+    makeBackend({ hosting: "pelican" });
+    renderSetup();
+    const code = await screen.findByLabelText("Einrichtungscode");
+    expect(code).toHaveAttribute("aria-describedby", "setup-code-hint");
+    expect(code).toHaveAccessibleDescription(/erste Konto.*eigenen Code vorgegeben, gib ihn hier ein/);
+    expect(code).toHaveAccessibleDescription(/Konsole des Servers.*automatisch erzeugt.*Standard-Datenordner.*data\/setup_code\.txt/);
+    fireEvent.click(screen.getByRole("button", { name: "Wo finde ich den Code?" }));
+    expect(document.getElementById("setup-code-help")).toHaveTextContent(/automatisch erzeugt.*Standard-Datenordner.*data\/setup_code\.txt/);
+    expect(document.body).not.toHaveTextContent("docker compose");
+  });
+
+  it("zeigt den Pelican-Hinweis nur auf Deutsch", async () => {
+    makeBackend({ hosting: "pelican" });
+    renderSetup();
+    const code = await screen.findByLabelText("Einrichtungscode");
+    expect(code).not.toHaveAccessibleDescription(/The setup code/);
+    fireEvent.click(screen.getByRole("button", { name: "Wo finde ich den Code?" }));
+    expect(document.body).not.toHaveTextContent(/The setup code/);
+  });
+
+  it("verlinkt in der Pelican-Codehilfe direkt auf den Einrichtungscode", async () => {
+    makeBackend({ hosting: "pelican" });
+    renderSetup();
+    fireEvent.click(await screen.findByRole("button", { name: "Wo finde ich den Code?" }));
+    const link = within(screen.getByTestId("setup-code-guide")).getByRole("link", { name: /Anleitung/ });
+    expect(link).toHaveAttribute("href", "https://github.com/nodvard/deck/blob/main/docs/19-PELICAN.md#einrichtungscode");
+  });
+
+  it.each([undefined, "anders"])("behält ohne Pelican die Docker-Hilfe bei (%s)", async (hosting) => {
+    makeBackend({ hosting });
+    renderSetup();
+    await screen.findByLabelText("Einrichtungscode");
+    expect(screen.getByText("docker compose logs nodvard-deck")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Wo finde ich den Code?" }));
+    expect(screen.getByText("docker compose logs nodvard-deck | grep -A1 Einrichtungscode")).toBeInTheDocument();
+    expect(screen.queryByText("data/setup_code.txt")).not.toBeInTheDocument();
+  });
+
   it("warnt in Schritt 1 bei HTTP und verlinkt die Hilfe", async () => {
     makeBackend({ insecureConnection: true });
     renderSetup();
@@ -853,6 +898,33 @@ describe("SetupPage", () => {
       expect(sessionStorage.getItem("deck.setup.step")).toBeNull();
     });
 
+    it("zeigt offene Modulrechte auch nach dem Fortsetzen und schaltet erst nach Zustimmung ein", async () => {
+      const backend = makeBackend({ bootstrapNeeded: false, refreshOk: true });
+      const enablePath = "/extensions/system/enable";
+      backend.state.extensions.find((ext) => ext.id === "system")!.pending_permissions = ["hosts.read"];
+      sessionStorage.setItem("deck.setup.step", "modules");
+      renderSetup();
+
+      const toggle = await screen.findByRole("switch", { name: "System einschalten" });
+      fireEvent.click(toggle);
+      let dialog = await screen.findByRole("dialog");
+      expect(dialog).toHaveTextContent("hosts.read");
+      expect(backend.count("POST", enablePath)).toBe(0);
+      fireEvent.click(within(dialog).getByRole("button", { name: "Abbrechen" }));
+      await waitFor(() => expect(toggle).toBeEnabled());
+      expect(toggle).not.toBeChecked();
+      expect(backend.count("POST", enablePath)).toBe(0);
+
+      fireEvent.click(toggle);
+      dialog = await screen.findByRole("dialog");
+      fireEvent.click(within(dialog).getByRole("button", { name: "Einschalten" }));
+      expect(await screen.findByRole("switch", { name: "System ausschalten" })).toBeChecked();
+      expect(backend.count("POST", enablePath)).toBe(1);
+      expect(backend.calls.find((c) => c.method === "POST" && c.path === enablePath)?.body).toEqual({
+        confirmed_permissions: ["hosts.read"],
+      });
+    });
+
     it("ohne gemerkten Schritt geht es wie bisher auf /login, ohne Anmeldung zu versuchen", async () => {
       const backend = makeBackend({ bootstrapNeeded: false, refreshOk: true });
       renderSetup();
@@ -936,6 +1008,57 @@ describe("Nodvard Dock", () => {
     await screen.findByTestId("setup-timezone");
   });
 
+  it("lässt Dock bei offenen Docker-Rechten erst nach erfolgreichem Einschalten fertig einrichten", async () => {
+    const backend = makeBackend();
+    backend.state.extensions = [{ ...DOCKER, pending_permissions: ["hosts.execute"] }];
+    backend.state.brokenModules.add("docker");
+    renderSetup();
+    await fillAccount();
+    fireEvent.click(screen.getByRole("button", { name: "Konto anlegen" }));
+    await screen.findByText("Schritt 2 von 6: Zeitzone");
+    fireEvent.click(screen.getByRole("button", { name: "Überspringen" }));
+
+    const enablePath = "/extensions/docker/enable";
+    const toggle = await screen.findByRole("switch", { name: "Docker einschalten" });
+    expect(toggle).not.toBeChecked();
+    expect(screen.queryByRole("button", { name: "Überspringen" })).not.toBeInTheDocument();
+    const next = screen.getByRole("button", { name: "Weiter" });
+    expect(next).toBeDisabled();
+
+    fireEvent.click(toggle);
+    let dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("hosts.execute");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Abbrechen" }));
+    await waitFor(() => expect(toggle).toBeEnabled());
+    expect(next).toBeDisabled();
+    expect(backend.count("POST", enablePath)).toBe(0);
+
+    fireEvent.click(toggle);
+    dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Einschalten" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("ließ sich nicht einschalten");
+    expect(next).toBeDisabled();
+    await waitFor(() => expect(toggle).toBeEnabled());
+
+    backend.state.brokenModules.delete("docker");
+    fireEvent.click(toggle);
+    expect(await screen.findByRole("switch", { name: "Docker ausschalten" })).toBeChecked();
+    await waitFor(() => expect(next).toBeEnabled());
+    const requests = backend.calls.filter((c) => c.method === "POST" && c.path === enablePath);
+    expect(requests.map((c) => c.body)).toEqual([
+      { confirmed_permissions: ["hosts.execute"] },
+      undefined,
+    ]);
+
+    fireEvent.click(next);
+    fireEvent.click(await screen.findByRole("button", { name: "Später einrichten" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Überspringen" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Weiter ohne Teilen" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Weiter zum Dashboard" }));
+    expect((await screen.findByTestId("where")).textContent).toBe("/");
+    expect(backend.state.extensions[0].state).toBe("enabled");
+  });
+
   it("wartet nach der Zeitzone auf die Ausgabe, wenn sie beim Start noch nicht da war", async () => {
     useEditionStore.setState({ edition: DECK_EDITION, loaded: false });
     const backend = makeBackend();
@@ -961,6 +1084,56 @@ describe("Nodvard Dock", () => {
     answer(new Response(JSON.stringify(DOCK), { status: 200 }));
     await screen.findByTestId("setup-totp");
     expect(backend.count("POST", "/extensions/docker/enable")).toBe(1);
+  });
+
+  it("lädt die Modulliste nach einem Fehler direkt im selben Schritt neu", async () => {
+    const backend = makeBackend({ bootstrapNeeded: false, refreshOk: true });
+    backend.state.extensions = [{ ...DOCKER, state: "enabled" }];
+    const online = backend.fetchMock.getMockImplementation()!;
+    let attempts = 0;
+    backend.fetchMock.mockImplementation(async (input, init) => {
+      if (String(input) === "/api/v1/extensions" && ++attempts === 1) return new Response("", { status: 503 });
+      return online(input, init);
+    });
+    sessionStorage.setItem("deck.setup.step", "modules");
+    renderSetup();
+
+    expect(await screen.findByText(/Die Module konnten nicht geladen werden/)).toBeInTheDocument();
+    expect(screen.queryByText("Es sind keine Module installiert.")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Weiter" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Erneut versuchen" }));
+    expect(await screen.findByTestId("module-docker")).toBeInTheDocument();
+    expect(screen.queryByText(/Die Module konnten nicht geladen werden/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Weiter" })).toBeEnabled();
+    expect(attempts).toBe(2);
+  });
+
+  it("behält beim Neuladen die Modulauswahl, wenn die Ausgabe erst beim erneuten Versuch antwortet", async () => {
+    useEditionStore.setState({ edition: DECK_EDITION, loaded: false });
+    const backend = makeBackend({ bootstrapNeeded: false, refreshOk: true });
+    backend.state.extensions = [{ ...DOCKER, pending_permissions: ["hosts.execute"] }];
+    const online = backend.fetchMock.getMockImplementation()!;
+    let asked = 0;
+    backend.fetchMock.mockImplementation(async (input, init) => {
+      if (String(input) !== "/api/v1/edition") return online(input, init);
+      return ++asked === 1 ? new Response("", { status: 503 }) : new Response(JSON.stringify(DOCK), { status: 200 });
+    });
+    sessionStorage.setItem("deck.setup.step", "modules");
+    renderSetup();
+
+    await waitFor(() => expect(asked).toBe(1));
+    expect(sessionStorage.getItem("deck.setup.step")).toBe("modules");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Die Ausgabe ließ sich gerade nicht laden");
+    expect(screen.queryByTestId("setup-timezone")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("setup-modules")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Erneut versuchen" }));
+    expect(await screen.findByRole("switch", { name: "Docker einschalten" })).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "Weiter" })).toBeDisabled();
+    expect(sessionStorage.getItem("deck.setup.step")).toBe("modules");
+    expect(backend.count("POST", "/auth/refresh")).toBe(1);
+    expect(backend.count("POST", "/extensions/docker/enable")).toBe(0);
+    expect(asked).toBe(2);
   });
 
   it.each(["Weiter", "Überspringen"])("bleibt die Ausgabe aus, bleibt %s bei der Zeitzone und lässt es erneut versuchen", async (button) => {
@@ -1055,7 +1228,7 @@ describe("Nodvard Dock", () => {
     const backend = makeBackend();
     backend.state.extensions = [{ ...DOCKER }];
     backend.state.brokenModules.add("docker");
-    renderSetup();
+    const setup = renderSetup();
     await fillAccount();
     fireEvent.click(screen.getByRole("button", { name: "Konto anlegen" }));
     fireEvent.click(await screen.findByRole("button", { name: "Überspringen" }));
@@ -1063,6 +1236,18 @@ describe("Nodvard Dock", () => {
     await screen.findByTestId("setup-modules");
     expect(progress()).toBe("Schritt 3 von 7: Was willst du nutzen?");
     expect(await screen.findByText("Beim Starten des Moduls ist ein Fehler aufgetreten: kein Zugriff")).toBeInTheDocument();
+
+    backend.state.brokenModules.delete("docker");
+    fireEvent.click(screen.getByRole("switch", { name: "Docker einschalten" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Weiter" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Weiter" }));
+    await screen.findByTestId("setup-totp");
+    expect(progress()).toBe("Schritt 4 von 7: Zwei-Faktor-Anmeldung (optional)");
+
+    setup.unmount();
+    renderSetup();
+    await screen.findByTestId("setup-totp");
+    expect(progress()).toBe("Schritt 4 von 7: Zwei-Faktor-Anmeldung (optional)");
   });
 });
 
@@ -1077,8 +1262,8 @@ describe("Sicherung einspielen im Assistenten", () => {
   type Seen = { method: string; path: string; headers: Record<string, string>; body: unknown };
 
   /** makeBackend plus the restore routes; `afterRestart` is what GET /auth/bootstrap answers after the restart. */
-  function withRestore(opts: { afterRestart?: unknown; inspect?: () => Response } = {}) {
-    const backend = makeBackend();
+  function withRestore(opts: { afterRestart?: unknown; inspect?: () => Response; hosting?: string } = {}) {
+    const backend = makeBackend({ hosting: opts.hosting });
     const online = backend.fetchMock.getMockImplementation()!;
     const seen: Seen[] = [];
     let restarted = false;
@@ -1123,6 +1308,34 @@ describe("Sicherung einspielen im Assistenten", () => {
     fireEvent.click(screen.getByRole("button", { name: "Zurück" }));
     expect(await screen.findByLabelText("Passwort bestätigen")).toBeInTheDocument();
     expect(progress()).toBe("Schritt 1 von 7: Administrator-Konto anlegen");
+  });
+
+  it("erklärt unter Pelican Codefeld, Bestätigung und ausbleibenden Neustart im Panel", async () => {
+    withRestore({ hosting: "pelican" });
+    vi.spyOn(uploadTransport, "send").mockResolvedValue({ status: 201, text: JSON.stringify(STAGED) });
+    vi.spyOn(restartProbe, "health").mockResolvedValue(null);
+    restartTiming.timeoutMs = 30;
+    renderSetup();
+    await openRestore();
+    expect.soft(document.body).toHaveTextContent(/Konsole des Servers/);
+    expect.soft(document.body).not.toHaveTextContent(/Protokoll des Containers/);
+    fireEvent.click(screen.getByRole("button", { name: "Wo finde ich den Code?" }));
+    expect(document.getElementById("setup-code-help")).toHaveTextContent("data/setup_code.txt");
+    expect(document.body).not.toHaveTextContent("docker compose");
+    fireEvent.change(screen.getByLabelText("Sicherungsdatei"), { target: { files: [new File(["test"], "x.ndbak")] } });
+    fireEvent.change(screen.getByLabelText("Einrichtungscode"), { target: { value: "ABCD-EFGH-JKMN" } });
+    fireEvent.click(screen.getByRole("button", { name: "Hochladen" }));
+    fireEvent.change(await screen.findByLabelText("Passwort der Sicherung"), { target: { value: "test" } });
+    fireEvent.click(screen.getByRole("button", { name: "Prüfen" }));
+    const warning = await screen.findByRole("note", { name: "Wichtig" });
+    expect.soft(warning).toHaveTextContent(/Pelican-Panel/);
+    expect.soft(warning).not.toHaveTextContent(/Compose|unless-stopped/i);
+    fireEvent.click(screen.getByRole("checkbox", { name: /Ich habe verstanden/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Einspielen und neu starten" }));
+    await screen.findByRole("button", { name: "Weiter warten" });
+    const waiting = screen.getByTestId("restore-waiting");
+    expect.soft(waiting).toHaveTextContent(/Konsole.*Pelican-Panel/);
+    expect.soft(waiting).not.toHaveTextContent(/Container|Compose|unless-stopped/i);
   });
 
   it("derselbe Ablauf über die Assistenten-Endpunkte: Code in jedem Aufruf, nie ein Konto, am Ende zur Anmeldung", async () => {

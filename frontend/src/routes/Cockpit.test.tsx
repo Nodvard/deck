@@ -59,6 +59,27 @@ beforeEach(() => {
 });
 
 describe("Cockpit", () => {
+  it("zeigt Nodvard-OS-Updates und den letzten Versuch bei Knoten und Maschinen", async () => {
+    const hosts = respond("/api/v1/hosts", "GET") as Record<string, unknown>[];
+    vi.stubGlobal("fetch", mockFetch({
+      "/hosts": hosts.map((host) => host.id === "n-pve2" || host.id === "g-docker" ? {
+        ...host,
+        os_update: {
+          current_version: "0.8.1",
+          available_update: { version: "0.9.0" },
+          last_update_attempt: { at: "2026-12-05T18:42:00Z", result: "failed", version: "0.9.0" },
+        },
+      } : host),
+    }));
+    renderCockpit();
+
+    for (const id of ["node-n-pve2", "machine-g-docker"]) {
+      const row = await screen.findByTestId(id);
+      expect(within(row).getByText("Nodvard OS 0.8.1 · Update 0.9.0 verfügbar")).toBeInTheDocument();
+      expect(within(row).getByText("Letzter Update-Versuch: Fehlgeschlagen auf 0.9.0")).toBeInTheDocument();
+    }
+  });
+
   it("zeigt die offene Zwei-Faktor-Erinnerung unabhängig von der Karte Erste Schritte", async () => {
     vi.stubGlobal("fetch", mockFetch({
       "/me/preferences": { first_steps_dismissed: true, totp_setup_skipped: true, totp_reminder_dismissed: false },
@@ -268,7 +289,7 @@ describe("Cockpit", () => {
     expect(screen.getByTestId("attention").textContent).toContain("Container ungesund: grafana");
   });
 
-  it("Hinweis „Server neu einrichten“: dezent, mit Link zur Einrichtung und zum Wegklicken, ohne „Nichts offen“", async () => {
+  it("Hinweis „Hilfsskripte aktualisieren“: dezent, mit Link zur Einrichtung und zum Wegklicken, ohne „Nichts offen“", async () => {
     const hint = {
       host_id: "h-pi", host_name: "Heimserver", modules: ["Nodvard Shield", "Server-Zustand"], checked_at: new Date().toISOString(),
     };
@@ -278,7 +299,7 @@ describe("Cockpit", () => {
     renderCockpit();
     const row = await screen.findByTestId("helper-hint");
     expect(row.textContent).toContain(
-      "Heimserver: Server neu einrichten, damit Nodvard Shield und Server-Zustand mit engen Rechten laufen",
+      "Heimserver: Hilfsskripte aktualisieren, damit Nodvard Shield und Server-Zustand mit engen Rechten laufen",
     );
     expect(within(row).getByRole("link")).toHaveAttribute("href", "/settings/hosts/h-pi?befehl=1");
     expect(screen.getByTestId("attention").textContent).not.toContain("Nichts offen");
@@ -298,9 +319,24 @@ describe("Cockpit", () => {
     vi.stubGlobal("fetch", mockFetch({ "/overview": overview }));
     renderCockpit();
     const row = await screen.findByTestId("helper-hint");
-    expect(row.textContent).toContain("Heimserver: Server neu einrichten, damit Nodvard Shield mit engen Rechten läuft");
+    expect(row.textContent).toContain("Heimserver: Hilfsskripte aktualisieren, damit Nodvard Shield mit engen Rechten läuft");
     expect(within(row).queryByRole("link")).toBeNull();
     expect(within(row).queryByRole("button")).toBeNull();
+  });
+
+  it("zeigt Hilfsskript-Beispiele als reine Hinweise", async () => {
+    const helper_hints = ["Hilfsskript fehlt.", "Hilfsskript ist veraltet."].map((example_note, i) => ({
+      host_id: `demo-${i}`, host_name: `Beispiel ${i}`, modules: [], checked_at: new Date().toISOString(), example_note,
+    }));
+    const overview = { ...(respond("/api/v1/overview", "GET") as object), helper_hints };
+    vi.stubGlobal("fetch", mockFetch({ "/overview": overview }));
+    renderCockpit();
+    for (const [i, row] of (await screen.findAllByTestId("helper-hint")).entries()) {
+      expect(row).toHaveTextContent(helper_hints[i].example_note);
+      expect(within(row).queryByRole("link")).toBeNull();
+      expect(within(row).queryByRole("button")).toBeNull();
+      expect(row).not.toHaveTextContent("geprüft");
+    }
   });
 
   it("Hinweis auf einem Server nur mit den Regeln der Skripte: sagt, dass dort kein root da ist", async () => {
@@ -311,7 +347,7 @@ describe("Cockpit", () => {
     vi.stubGlobal("fetch", mockFetch({ "/overview": overview }));
     renderCockpit();
     const row = await screen.findByTestId("helper-hint");
-    expect(row.textContent).toContain("Heimserver: Server neu einrichten, sonst hat Nodvard Shield dort kein root");
+    expect(row.textContent).toContain("Heimserver: Hilfsskripte aktualisieren, sonst hat Nodvard Shield dort kein root");
   });
 
   it("Volle sudo-Regel nicht nötig: Hinweis führt zum Einrichtungsbefehl mit „Volle sudo-Regel entfernen“", async () => {
@@ -479,7 +515,7 @@ describe("Cockpit", () => {
     expect(screen.getByTestId("stat-Backups")).toHaveTextContent("2/2");
   });
 
-  it("Backup-Verbindung nicht erreichbar: Warnung statt eines Jobs, zählt als Aufmerksamkeit", async () => {
+  it("meldet fehlende Backup-Daten ohne Aussage über die Erreichbarkeit", async () => {
     const base = respond("/api/v1/overview", "GET") as { backups: object };
     const overview = {
       ...base,
@@ -493,9 +529,31 @@ describe("Cockpit", () => {
     await waitFor(() => expect(screen.getByTestId("cockpit-status").textContent).toContain("Eine Sache braucht deine Aufmerksamkeit"));
     const stat = screen.getByTestId("stat-Backups").textContent ?? "";
     expect(stat).toContain("3/3");
-    expect(stat).toContain("Verbindung nicht erreichbar");
+    expect(stat).toContain("Eine Backup-Abfrage fehlgeschlagen");
     expect(stat).not.toContain("alle erfolgreich");
-    expect(screen.getByTestId("attention").textContent).toContain("Backup-Verbindung nicht erreichbar: pve1");
+    expect(screen.getByTestId("attention").textContent).toContain("Backup-Daten nicht abrufbar: pve1");
+  });
+
+  it("zeigt und zählt alle Hinweise zu unvollständigen Backup-Daten", async () => {
+    const overview = {
+      ...(respond("/api/v1/overview", "GET") as object),
+      pending_actions: 0,
+      attention: [],
+      backups: {
+        total: 2, ok: 2, failed: 0, running: 0, unknown: 0, failed_names: [], unreachable_names: [],
+        coverage_notes: ["VM 100: Unvollständig, 1 von 2", "VM 101: Unvollständig, 2 von 3"],
+      },
+    };
+    vi.stubGlobal("fetch", mockFetch({ "/overview": overview }));
+    renderCockpit();
+
+    expect(await screen.findByText("Unvollständiger Stand")).toHaveClass("text-amber-300");
+    const card = screen.getByTestId("stat-Backups");
+    expect(card).toHaveTextContent("2/2");
+    expect(card).not.toHaveTextContent("alle erfolgreich");
+    expect(screen.getByTestId("attention")).toHaveTextContent("VM 100: Unvollständig, 1 von 2");
+    expect(screen.getByTestId("attention")).toHaveTextContent("VM 101: Unvollständig, 2 von 3");
+    expect(screen.getByTestId("cockpit-status")).toHaveTextContent("2 Dinge brauchen deine Aufmerksamkeit");
   });
 
   it("nur tote Backup-Verbindungen: keine Zahl 0/0, sondern die Warnung", async () => {
@@ -513,7 +571,7 @@ describe("Cockpit", () => {
     const stat = screen.getByTestId("stat-Backups").textContent ?? "";
     expect(stat).toContain("–");
     expect(stat).not.toContain("0/0");
-    expect(stat).toContain("2 Verbindungen nicht erreichbar");
+    expect(stat).toContain("2 Backup-Abfragen fehlgeschlagen");
   });
 
   it("ohne hosts.read: nur Module, keine Infrastruktur-Abfragen", async () => {

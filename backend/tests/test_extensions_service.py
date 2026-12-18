@@ -9,6 +9,8 @@ haette den eigentlichen Code nie ausgefuehrt.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import json
 import re
 import shutil
 import sys
@@ -18,11 +20,13 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from nodvard_sdk import ConnectionReceiver
-from sqlalchemy import select
+from nodvard_sdk.errors import PermissionDenied
+from sqlalchemy import select, text
 
 from nodvard_deck.ext.runtime import get_extension_runtime, reset_extension_runtime
-from nodvard_deck.models import AuditEntry, ExtensionRecord, Job
+from nodvard_deck.models import AuditEntry, ExtensionRecord, Job, Notification
 from nodvard_deck.services import extensions as extensions_service
+from nodvard_deck.services import settings as settings_service
 
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 
@@ -41,6 +45,227 @@ def _reset_runtime_and_sys_path():
 
 def _real_settings(test_settings):
     return test_settings.model_copy(update={"extensions_dir": REPO_EXTENSIONS_DIR})
+
+
+def _as_pip(monkeypatch, *ext_ids: str) -> None:
+    """Wie ein selbst installiertes Paket: Nur dann wartet der Start auf die Bestätigung neuer Rechte."""
+    real = extensions_service.discover_all
+
+    def discover(*args, **kwargs):
+        found = [dataclasses.replace(d, source="pip") if d.id in ext_ids else d for d in real(*args, **kwargs)]
+        for d in found:
+            # Ein installiertes Paket liegt schon auf dem Suchpfad.
+            if d.id in ext_ids and str(d.source_path / "src") not in sys.path:
+                sys.path.insert(0, str(d.source_path / "src"))
+        return found
+
+    monkeypatch.setattr(extensions_service, "discover_all", discover)
+
+
+@pytest.mark.parametrize("granted", [[], ["hosts.read"], ["secrets.read:hello-token"]])
+async def test_boot_requires_confirmation_for_new_permissions(db_session, test_settings, monkeypatch, capsys, granted):
+    settings = _real_settings(test_settings)
+    _as_pip(monkeypatch, "hello-world")
+    app = FastAPI()
+    app.state.ext_mount_index = len(app.router.routes)
+    await extensions_service.discover_and_sync(db_session, settings)
+    record = await extensions_service.get_record(db_session, "hello-world")
+    record.state = "enabled"
+    record.granted_permissions = granted
+    await db_session.commit()
+    imports = []
+    original = extensions_service.importlib.import_module
+
+    def imported(name, package=None):
+        imports.append(name)
+        return original(name, package)
+
+    monkeypatch.setattr(extensions_service.importlib, "import_module", imported)
+    await extensions_service.load_enabled_from_registry(app, db_session, settings)
+
+    assert record.state == "enabled"
+    assert record.granted_permissions == granted
+    assert "erneut einschalten" in record.last_error
+    assert "hello-world" not in get_extension_runtime().loaded
+    assert "nodvard_deck_ext_hello_world" not in imports
+    assert capsys.readouterr().out == "Erweiterungen geladen: (keine) | Berechtigungen offen: hello-world\n"
+
+    await extensions_service.enable_extension(app, db_session, settings, "hello-world")
+    assert record.state == "enabled", record.last_error
+    assert record.granted_permissions == record.manifest["permissions"]
+    await extensions_service.disable_extension(app, db_session, "hello-world")
+
+
+async def test_boot_keeps_confirmed_scoped_permissions(db_session, test_settings):
+    settings = _real_settings(test_settings)
+    app = FastAPI()
+    app.state.ext_mount_index = len(app.router.routes)
+    await extensions_service.discover_and_sync(db_session, settings)
+    record = await extensions_service.get_record(db_session, "hello-world")
+    granted = ["hosts.read", "schedule.register", "audit.write", "secrets.read", "notify.send", "events.publish:hello.tick"]
+    record.state = "enabled"
+    record.granted_permissions = granted
+    await db_session.commit()
+
+    await extensions_service.load_enabled_from_registry(app, db_session, settings)
+
+    assert record.state == "enabled", record.last_error
+    assert record.granted_permissions == granted
+    loaded = get_extension_runtime().loaded["hello-world"]
+    assert loaded.granted_permissions == record.manifest["permissions"]
+    with pytest.raises(PermissionDenied):
+        await loaded.ctx.secrets.exists("other-token")
+    await extensions_service.disable_extension(app, db_session, "hello-world")
+
+
+async def test_boot_requires_confirmation_after_invalid_http_scope(tmp_path, db_session, test_settings):
+    settings = test_settings.model_copy(update={"extensions_dir": tmp_path / "extensions"})
+    extension = _write_simple_extension(tmp_path)
+    with (extension / "extension.toml").open("a", encoding="utf-8") as manifest:
+        manifest.write('\npermissions = ["net.outbound"]\n')
+    await extensions_service.discover_and_sync(db_session, settings)
+    record = await extensions_service.get_record(db_session, "gone-ext")
+    record.state = "enabled"
+    record.granted_permissions = ["net.outbound:"]
+    await db_session.commit()
+
+    await extensions_service.load_enabled_from_registry(FastAPI(), db_session, settings)
+
+    assert "gone-ext" not in get_extension_runtime().loaded
+    assert extensions_service.pending_permissions(record) == ["net.outbound"]
+
+
+async def test_old_manifest_with_unusable_scopes_keeps_loading(tmp_path, db_session, test_settings, caplog):
+    settings = test_settings.model_copy(update={"extensions_dir": tmp_path / "extensions"})
+    extension = _write_simple_extension(tmp_path)
+    old = ["net.outbound:panel.example", "hosts.read:", "schedule.register"]
+    with (extension / "extension.toml").open("a", encoding="utf-8") as manifest:
+        manifest.write("\npermissions = " + json.dumps(old) + "\n")
+    await extensions_service.discover_and_sync(db_session, settings)
+    record = await extensions_service.get_record(db_session, "gone-ext")
+    record.state = "enabled"
+    # So hat eine ältere Version die Freigabe gespeichert: das ganze Manifest.
+    record.granted_permissions = list(old)
+    await db_session.commit()
+    app = FastAPI()
+
+    await extensions_service.load_enabled_from_registry(app, db_session, settings)
+
+    assert record.state == "enabled", record.last_error
+    loaded = get_extension_runtime().loaded["gone-ext"]
+    assert loaded.granted_permissions == ["schedule.register"]
+    assert extensions_service.pending_permissions(record) == []
+    with pytest.raises(PermissionDenied):
+        await loaded.ctx.http.get("https://192.0.2.10/")
+    notices = (await db_session.scalars(select(Notification))).all()
+    assert [n.title for n in notices] == ["Modul Gone: Rechte ohne Wirkung"]
+    assert "hosts.read:, net.outbound:panel.example" in notices[0].body
+    assert "läuft ohne sie" in caplog.text
+    await extensions_service.discover_and_sync(db_session, settings)
+    await db_session.commit()
+    assert len((await db_session.scalars(select(Notification))).all()) == 1
+    await extensions_service.disable_extension(app, db_session, "gone-ext")
+
+
+async def test_ignored_permissions_are_computed_and_shown_bounded(tmp_path, db_session, test_settings, caplog):
+    settings = test_settings.model_copy(update={"extensions_dir": tmp_path / "extensions"})
+    extension = _write_simple_extension(tmp_path)
+    hosts = [f"net.outbound:host{n}.example" for n in range(7)]
+    injected = "net.outbound:" + "a" * 500 + "\n\x1b[31mZEILE\u202e"
+    with (extension / "extension.toml").open("a", encoding="utf-8") as manifest:
+        manifest.write("\npermissions = " + json.dumps([injected, *hosts]) + "\n")
+        manifest.write("ignored_permissions = " + json.dumps(["UNTERGESCHOBEN " * 200]) + "\n")
+
+    await extensions_service.discover_and_sync(db_session, settings)
+    await db_session.commit()
+
+    (notice,) = (await db_session.scalars(select(Notification))).all()
+    (warning,) = [r.getMessage() for r in caplog.records if "nichts freigeben" in r.getMessage()]
+    for shown in (notice.body, warning):
+        assert "UNTERGESCHOBEN" not in shown and "ZEILE" not in shown
+        assert not any(ch in shown for ch in "\x1b\u202e\n")
+    assert "net.outbound:" + "a" * 66 + "…, " in notice.body and "a" * 67 not in notice.body
+    assert "host3.example, 3 weitere." in notice.body and "host4" not in notice.body
+    assert len(notice.body) < 900
+    record = await extensions_service.get_record(db_session, "gone-ext")
+    assert "ignored_permissions" not in record.manifest
+
+
+@pytest.mark.loopback_guard
+@pytest.mark.parametrize(("granted", "requested", "covered"), [
+    ("10.0.0.0/8", "10.1.0.0/16", True),
+    ("10.1.0.1/16", "10.1.0.0/16", True),
+    ("2001:0db8::/32", "2001:db8:1::/48", True),
+    ("10.1.0.0/16", "10.0.0.0/8", False),
+    ("::/0", "fe80::/10", False),
+    ("0.0.0.0/0", "127.0.0.1/32", False),
+])
+def test_http_grants_compare_networks(granted, requested, covered):
+    permission = f"net.outbound:{requested}"
+    missing = extensions_service._uncovered([permission], [f"net.outbound:{granted}"])
+    assert missing == ([] if covered else [permission])
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_boot_requires_confirmation_for_new_local_http_scope(
+    tmp_path, db_session, test_settings, monkeypatch, confirmed,
+):
+    settings = test_settings.model_copy(update={"extensions_dir": tmp_path / "extensions"})
+    _as_pip(monkeypatch, "gone-ext")
+    extension = _write_simple_extension(tmp_path)
+    manifest = extension / "extension.toml"
+    local = "net.outbound:169.254.12.0/24"
+    original = manifest.read_text(encoding="utf-8")
+    granted = ["net.outbound", "net.outbound:169.254.0.0/16" if confirmed else "net.outbound:0.0.0.0/0"]
+    manifest.write_text(original + f"\npermissions = {json.dumps(granted)}\n", encoding="utf-8")
+    app = FastAPI()
+    await extensions_service.discover_and_sync(db_session, settings)
+    await extensions_service.enable_extension(app, db_session, settings, "gone-ext")
+    await db_session.commit()
+    reset_extension_runtime()
+
+    manifest.write_text(original + f'\npermissions = ["net.outbound", "{local}"]\n', encoding="utf-8")
+    await extensions_service.discover_and_sync(db_session, settings)
+    await extensions_service.load_enabled_from_registry(app, db_session, settings)
+
+    record = await extensions_service.get_record(db_session, "gone-ext")
+    assert extensions_service.pending_permissions(record) == ([] if confirmed else [local])
+    assert ("gone-ext" in get_extension_runtime().loaded) is confirmed
+    assert record.granted_permissions == granted
+    if not confirmed:
+        await extensions_service.enable_extension(app, db_session, settings, "gone-ext")
+        assert record.granted_permissions == ["net.outbound", local]
+    assert extensions_service.pending_permissions(record) == []
+    await extensions_service.disable_extension(app, db_session, "gone-ext")
+
+
+PUSH_GRANTS = ["notify.send", "secrets.read:push-kanal:*"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("grants", "state", "last_error", "marker", "delivered", "expected"), [
+    (PUSH_GRANTS, "error", "Import fehlgeschlagen", None, (), {"push-example"}),
+    (PUSH_GRANTS, "enabled", "Import fehlgeschlagen", None, (), {"push-example"}),
+    (PUSH_GRANTS, "disabled", "Import fehlgeschlagen", None, (), set()),
+    (PUSH_GRANTS, "enabled", None, None, (), set()),
+    (PUSH_GRANTS, "error", "Import fehlgeschlagen", False, (), set()),
+    (["notify.send"], "error", "Import fehlgeschlagen", None, (), set()),
+    ([], "error", "Import fehlgeschlagen", None, ("push-example",), {"push-example"}),
+    ([], "error", "Import fehlgeschlagen", True, (), {"push-example"}),
+])
+async def test_removal_waits_for_channel_providers_before_first_registration(
+    db_session, grants, state, last_error, marker, delivered, expected,
+):
+    db_session.add(ExtensionRecord(
+        id="push-example", version="0.1.0", api_version="0.1.0", state=state,
+        manifest={"id": "push-example", "permissions": grants}, granted_permissions=grants, last_error=last_error,
+    ))
+    if marker is not None:
+        key = extensions_service.CHANNEL_PROVIDER_KEY_PREFIX + "push-example"
+        await settings_service.set_global(db_session, key, marker)
+    await db_session.commit()
+
+    assert await extensions_service._failed_channel_providers(db_session, completed_providers=delivered) == expected
 
 
 @pytest.mark.asyncio
@@ -100,6 +325,8 @@ async def test_boot_loads_extension_with_event_subscription(db_session, test_set
     await extensions_service.discover_and_sync(db_session, test_settings)
     record = await db_session.get(ExtensionRecord, "event-listener")
     record.state = "enabled"
+    # Beim Start lädt nur ein Modul, dessen Rechte schon bestätigt sind.
+    record.granted_permissions = permissions
     await db_session.commit()
 
     await extensions_service.load_enabled_from_registry(app, db_session, test_settings)
@@ -679,6 +906,91 @@ def _write_simple_extension(tmp_path: Path) -> Path:
     return ext_dir
 
 
+@pytest.mark.parametrize("already_registered", [False, True])
+async def test_scan_preserves_existing_table_ownership(tmp_path, db_session, test_settings, already_registered):
+    settings = test_settings.model_copy(update={"extensions_dir": tmp_path / "extensions"})
+    incumbent = _write_simple_extension(tmp_path)
+    (incumbent / "src" / "nodvard_deck_ext_gone" / "__init__.py").write_text(
+        "from sqlalchemy import Column, Integer, MetaData, Table\n"
+        "class Extension:\n"
+        "    async def setup(self, ctx):\n"
+        "        metadata = MetaData()\n"
+        "        Table('ext_gone_ext_archive_items', metadata, Column('id', Integer, primary_key=True))\n"
+        "        ctx.db.declare_tables(metadata)\n"
+        "    async def on_start(self, ctx):\n"
+        "        pass\n"
+        "    async def on_stop(self, ctx):\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+    await extensions_service.discover_and_sync(db_session, settings)
+    await db_session.execute(text("CREATE TABLE ext_gone_ext_archive_items (id INTEGER PRIMARY KEY)"))
+    record = await extensions_service.get_record(db_session, "gone-ext")
+    record.state = "enabled"
+    await db_session.commit()
+    add_on = settings.extensions_dir / "gone-ext-archive"
+    add_on.mkdir()
+    (add_on / "extension.toml").write_text(
+        (incumbent / "extension.toml").read_text(encoding="utf-8").replace('"gone-ext"', '"gone-ext-archive"'),
+        encoding="utf-8",
+    )
+    if already_registered:
+        db_session.add(ExtensionRecord(
+            id="gone-ext-archive", version="0.1.0", api_version="0.1", state="disabled", source="bundled", manifest={},
+        ))
+        await db_session.commit()
+
+    reset_extension_runtime()
+    app = FastAPI()
+    await extensions_service.discover_and_sync(db_session, settings)
+    await extensions_service.load_enabled_from_registry(app, db_session, settings)
+    runtime = get_extension_runtime()
+    assert list(runtime.loaded) == ["gone-ext"]
+    assert "gone-ext-archive" in runtime.discovered
+    assert runtime.table_owners["ext_gone_ext_archive_items"] == "ext_gone_ext_"
+    async with runtime.loaded["gone-ext"].ctx.db.session() as db:
+        assert await db.scalar(text("SELECT count(*) FROM ext_gone_ext_archive_items")) == 0
+    await extensions_service.disable_extension(app, db_session, "gone-ext")
+
+
+@pytest.mark.parametrize(("archive_manifest", "owner"), [
+    ({}, "ext_gone_ext_"),
+    ({"name": "Archiv"}, "ext_gone_ext_"),
+    ({"id": None}, "ext_gone_ext_"),
+    ({"id": 42}, "ext_gone_ext_"),
+    ({"id": "gone-ext-archive"}, ""),
+])
+async def test_table_ownership_requires_a_stored_manifest(tmp_path, db_session, archive_manifest, owner):
+    from nodvard_deck.ext.discovery import scan_directory
+    from nodvard_deck.ext.tables import TablePrefixViolation, validate_table_prefix
+
+    incumbent = _write_simple_extension(tmp_path)
+    add_on = incumbent.with_name("gone-ext-archive")
+    add_on.mkdir()
+    (add_on / "extension.toml").write_text(
+        (incumbent / "extension.toml").read_text(encoding="utf-8").replace('"gone-ext"', '"gone-ext-archive"'),
+        encoding="utf-8",
+    )
+    records = [
+        ExtensionRecord(id="gone-ext", manifest={"id": "gone-ext"}),
+        ExtensionRecord(id="gone-ext-archive", manifest=archive_manifest),
+    ]
+    table = "ext_gone_ext_archive_items"
+    await db_session.execute(text(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY)"))
+    found = scan_directory(incumbent.parent)
+
+    owners = await extensions_service._protect_existing_tables(db_session, found, records)
+
+    assert owners == {table: owner}
+    for discovered in found:
+        if discovered.id == "gone-ext" and owner:
+            continue
+        with pytest.raises(TablePrefixViolation):
+            validate_table_prefix(
+                discovered.id, [table], expected_prefix=discovered.manifest.table_prefixes, table_owners=owners,
+            )
+
+
 async def _stored(db_session, ext_id: str) -> tuple[str, str | None]:
     """`state` und `last_error` so, wie sie in der Datenbank stehen (nicht aus der Identity Map)."""
     await db_session.commit()
@@ -694,6 +1006,9 @@ async def _stored(db_session, ext_id: str) -> tuple[str, str | None]:
 async def test_extension_missing_at_boot_stays_enabled_and_loads_again_when_back(tmp_path, db_session, test_settings):
     """Fehlende mitgelieferte Module behalten ihre Aktivierung ohne Fehler bis zur Rückkehr."""
     ext_dir = _write_simple_extension(tmp_path)
+    other = ext_dir.with_name("hello-world")
+    other.mkdir()
+    shutil.copyfile(REPO_EXTENSIONS_DIR / "hello-world" / "extension.toml", other / "extension.toml")
     settings = test_settings.model_copy(update={"extensions_dir": tmp_path / "extensions"})
     app = FastAPI()
     app.state.ext_mount_index = len(app.router.routes)
@@ -750,7 +1065,9 @@ async def test_boot_with_missing_extension_does_not_stop_the_others(db_session, 
             id="gone-ext", version="0.1.0", api_version="0.1", state="enabled", source=source, manifest={}
         )
     )
-    (await db_session.get(ExtensionRecord, "hello-world")).state = "enabled"
+    record = await db_session.get(ExtensionRecord, "hello-world")
+    record.state = "enabled"
+    record.granted_permissions = list(record.manifest["permissions"])
     await db_session.commit()
 
     await extensions_service.load_enabled_from_registry(app, db_session, settings)
@@ -854,7 +1171,9 @@ async def test_boot_reconciliation_twice_does_not_register_twice(db_session, tes
     app.state.ext_mount_index = len(app.router.routes)
 
     await extensions_service.discover_and_sync(db_session, settings)
-    (await db_session.get(ExtensionRecord, "hello-world")).state = "enabled"  # Entscheidung aus einem frueheren Lauf
+    record = await db_session.get(ExtensionRecord, "hello-world")
+    record.state = "enabled"
+    record.granted_permissions = list(record.manifest["permissions"])
     await db_session.commit()
 
     await extensions_service.load_enabled_from_registry(app, db_session, settings)
@@ -1032,3 +1351,15 @@ def test_lock_for_keeps_no_lock_for_unknown_ids():
     runtime = get_extension_runtime()
     runtime.lock_for("gibt-es-nicht")
     assert "gibt-es-nicht" not in runtime.locks
+
+
+async def test_scan_reserves_table_prefixes_of_disabled_and_missing_modules(db_session, test_settings):
+    db_session.add(ExtensionRecord(
+        id="demo-tools", version="1", api_version="0.1", state="disabled", source="pip",
+        manifest={"id": "demo-tools", "legacy_ids": ["old-tools"]},
+    ))
+    await db_session.commit()
+    await extensions_service.discover_and_sync(db_session, _real_settings(test_settings))
+
+    prefixes = get_extension_runtime().table_prefixes
+    assert {"ext_demo_tools_", "ext_old_tools_", "ext_hello_world_"} <= prefixes

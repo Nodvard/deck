@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import re
 from datetime import UTC, datetime
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Literal
@@ -24,7 +25,7 @@ from nodvard_sdk import (
     current_job_actor,
 )
 from nodvard_sdk.errors import ActionBlocked, NodvardError
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from . import antivirus as av
 from . import fail2ban as f2b
@@ -33,6 +34,7 @@ from . import realtime as rt
 from . import updates as up
 from .defender import (
     DEFAULT_CRONS,
+    STATUS_CHECK_FAILED,
     Defender,
     ExcludeRefused,
     _describe,
@@ -137,7 +139,7 @@ async def register_jobs(ctx: ExtensionContext, defender: Defender, updates: Upda
         return {"scans": await defender.start_scans(await defender.target_hosts(), "watch", paths=None, trigger="schedule", wait=True)}
 
     async def briefing() -> dict:
-        return await defender.send_briefing(await updates.overview(), await guard.summary_line() if guard else None)
+        return await defender.send_briefing(await updates.overview(show_output=False), await guard.summary_line() if guard else None)
 
     async def guard_run() -> dict:
         return await guard.inspect_all() if guard else {}
@@ -423,7 +425,9 @@ class DefenderExecutor:
             command = await self._commands.build(req.action_type, host, req.payload)
         except ValueError as exc:
             return ActionResult(success=False, error=str(exc))
-        if req.payload.get("command") != command:
+        matches = (av.helper_command_matches(req.payload.get("command"), command)
+                   if req.action_type == ACTION_FAIL2BAN_CONFIG else req.payload.get("command") == command)
+        if not matches:
             return ActionResult(success=False, error=STALE_MESSAGE)
         realtime_identity = None
         if req.action_type == ACTION_REALTIME:
@@ -526,9 +530,13 @@ class DefenderExecutor:
             # Auch nach einem Fehlschlag: clamd kann schon laufen, die gemerkte Eignung stimmt dann nicht mehr.
             self._defender.forget_readiness(host.id)
         # Nur bei einem Fehlschlag: Seit `restore` den Ort ausgibt, kann der Marker auch in einem Dateinamen stehen.
-        if not ok and av.NO_ROOT in (stdout or ""):
+        diagnostics = f"{stdout or ''}\n{result.stderr or ''}"
+        if not ok and any(
+            re.fullmatch(r"(?:\ufffd(?:[0-?]*[ -/]*[@-~])?)*" + re.escape(av.NO_ROOT), line.strip())
+            for line in av.strip_terminal_control_sequences(diagnostics).splitlines()
+        ):
             return ActionResult(
-                success=False, exit_code=result.exit_code, error=av.no_root_message(stdout),
+                success=False, exit_code=result.exit_code, error=av.no_root_message(diagnostics),
                 duration_ms=result.duration_ms if req.action_type == ACTION_INSTALL else None,
             )
         if req.action_type == ACTION_INSTALL:
@@ -877,7 +885,7 @@ def build_routers(
         return await defender.overview(refresh=refresh, show_output=show_output)
 
     @read.get("/realtime/readiness")
-    async def realtime_readiness(refresh: bool = False) -> dict:
+    async def realtime_readiness(refresh: bool = False, show_output: bool = Depends(may_execute)) -> dict:
         """Je Server: Könnte der Viren-Wächter dort in Echtzeit laufen, und läuft er schon so? Nur eine Abfrage."""
         hosts = await defender.target_hosts()
         rows = await asyncio.gather(*(defender.realtime_readiness(h, refresh=refresh) for h in hosts))
@@ -890,6 +898,8 @@ def build_routers(
             if notice:
                 mode["realtime_on"] = False
                 row = {**row, "notes": [*(row.get("notes") or []), notice]}
+            if not show_output and row.get("error"):
+                row = {**row, "error": STATUS_CHECK_FAILED}
             result.append({
                 "host_id": h.id, "host_name": h.display_name or h.name, **row,
                 **mode,
@@ -899,7 +909,7 @@ def build_routers(
     @read.get("/widgets/protection")
     async def protection_widget() -> dict:
         """Kachel für die Übersicht: erste Zeile Gesamtlage, danach je Server."""
-        o = await defender.overview()
+        o = await defender.overview(show_output=False)
         sm = o["summary"]
         if sm["hosts"] == 0:
             # Ohne prüfbaren Server wäre "Schutzwert 0 / 100, keine Bedrohung" irreführend. Entweder gibt es gar keinen
@@ -956,9 +966,9 @@ def build_routers(
         return {"data": rows, "meta": {}}
 
     @read.get("/updates")
-    async def updates_overview() -> dict:
+    async def updates_overview(show_output: bool = Depends(may_execute)) -> dict:
         assert updates is not None
-        return await updates.overview()
+        return await updates.overview(show_output=show_output)
 
     @read.get("/guests")
     async def guests_overview() -> dict:
@@ -969,17 +979,26 @@ def build_routers(
         assert guard is not None
         return await guard.overview()
 
-    @read.get("/events")
-    async def events(all: bool = False) -> list[dict]:  # noqa: A002 - Query-Parameter heißt so
+    @read.get(
+        "/events",
+        responses={400: {"description": HTTPStatus.BAD_REQUEST.phrase, "content": {"application/json": {}}}},
+    )
+    async def events(
+        all: bool = False, host: str | None = None,  # noqa: A002 - Query-Parameter heißt so
+        before: AwareDatetime | None = None, before_id: str | None = Query(None, max_length=64),
+    ) -> list[dict]:
         assert guard is not None
-        return await guard.list_events(include_acknowledged=all)
+        if (before is None) != (before_id is None):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Für ältere Ereignisse werden Zeitpunkt und Ereignis-ID benötigt.")
+        cursor = (before, before_id) if before is not None and before_id is not None else None
+        return await guard.list_events(include_acknowledged=all, host_id=host, before=cursor)
 
     @read.get("/widgets/security")
     async def security_widget() -> dict:
         """Kachel "Sicherheitslage": Updates, Einbruchschutz und die offenen Ereignisse."""
         rows: list[dict[str, Any]] = []
         if updates is not None:
-            us = (await updates.overview())["summary"]
+            us = (await updates.overview(show_output=False))["summary"]
             errors = us.get("errors", 0)
             if us["checked"] or errors:
                 if us["security"]:
@@ -1060,9 +1079,20 @@ def build_routers(
             before = (detected_at, finding_id)
         return await defender.findings_page(host=host, status=status_filter, active_only=active_only, before=before, limit=limit)
 
+    @read.get("/findings-page")
+    async def findings_page_with_offset(
+        active: bool = True, host: str | None = None, offset: int = Query(0, ge=0, le=9223372036854775807),
+        limit: int = Query(200, ge=1, le=500),
+        cursor: str | None = Query(None, max_length=256),
+    ) -> dict:
+        try:
+            return await defender.findings_page(active=active, host=host, offset=offset, limit=limit, cursor=cursor)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @read.get("/audits")
-    async def audits() -> list[dict]:
-        return await defender.latest_audits()
+    async def audits(show_output: bool = Depends(may_execute)) -> list[dict]:
+        return await defender.latest_audits(show_output=show_output)
 
     @manage.post(
         "/scans",
@@ -1109,11 +1139,17 @@ def build_routers(
         assert guard is not None
         return {"hosts": guard.start(await _hosts(payload.host_ids))}
 
+    @manage.get("/events/acknowledge-all/snapshot")
+    async def acknowledge_snapshot() -> dict:
+        assert guard is not None
+        return {"through": await guard.event_cutoff()}
+
     @manage.post("/events/acknowledge-all")
     async def acknowledge_all(payload: _AcknowledgeAllIn | None = None, host: str | None = None,
+                              through: AwareDatetime | None = None,
                               actor: Actor = Depends(ctx.api.current_actor)) -> dict:
         assert guard is not None
-        done, kept = await guard.acknowledge_all(actor, host_id=host, event_ids=set(payload.event_ids) if payload else None)
+        done, kept = await guard.acknowledge_all(actor, host_id=host, event_ids=set(payload.event_ids) if payload else None, through=through)
         return {"acknowledged": done, "kept_open": kept}
 
     @manage.post(
@@ -1260,7 +1296,7 @@ def build_routers(
                                 detail="Es werden gerade schon Vorschläge angelegt – bitte einen Moment warten.")
         propose_all_running = True
         try:
-            rows = {r["host_id"]: r for r in (await updates.overview())["hosts"]}
+            rows = {r["host_id"]: r for r in (await updates.overview(show_output=True))["hosts"]}
             if payload.host_ids is None:
                 chosen: list[str] = [hid for hid, r in rows.items() if _nothing_to_do(r, mode) is None]
             else:
@@ -1338,7 +1374,7 @@ def build_routers(
         briefing_running = True
         try:
             return await defender.send_briefing(
-                await updates.overview() if updates is not None else None, await guard.summary_line() if guard is not None else None,
+                await updates.overview(show_output=False) if updates is not None else None, await guard.summary_line() if guard is not None else None,
             )
         finally:
             briefing_running = False
@@ -1403,14 +1439,10 @@ def build_routers(
                 detail="Die Ausnahme gilt für alle Server. Das muss ausdrücklich bestätigt werden.",
             )
         try:
-            result = await defender.exclude_folder_for_findings(payload.host_id, payload.folder)
+            folder, closed, unchecked = await defender.exclude_folder_for_findings(payload.host_id, payload.folder, actor=actor)
         except ExcludeRefused as err:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Dieser Ordner lässt sich nicht ausnehmen: {err}") from err
-        folder, closed = result
-        await ctx.audit.log(
-            action=f"{EXT_ID}.folder_excluded", outcome="success", reason=f"{payload.host_id}:{folder} ({closed} Funde)", actor=actor,
-        )
-        return {"ok": True, "folder": folder, "closed": closed}
+        return {"ok": True, "folder": folder, "closed": closed, "unchecked": unchecked}
 
     @manage.post(
         "/findings/pentest-folders", dependencies=[*execute, Depends(ctx.api.require_permission("extensions.manage"))],

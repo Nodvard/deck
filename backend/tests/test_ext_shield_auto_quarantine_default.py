@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import sys
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -11,7 +12,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 from nodvard_sdk import Host
+from shield_helper_kit import SH, run_sh, stubs
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from extension_test_support import enable_module
 
 EXT_DIR = Path(__file__).resolve().parents[2] / "extensions" / "shield"
 NOW = datetime.now(UTC)
@@ -160,6 +164,59 @@ async def test_switched_on_quarantine_still_moves_findings(shield, kind):
     assert len(shield.moved) == 1
 
 
+@pytest.mark.parametrize(("extra", "may_confirm"), [
+    ("", True),
+    ("@@scan-size-skipped-0123456789abcdef=1\n", True),
+    ("Unusual file names: 1\n", False),
+])
+async def test_deep_scan_findings_can_be_checked_even_with_unknown_scan_limits(shield, extra, may_confirm):
+    scan = _rows(shield.mods.models)["scan"]
+    scan.kind = "deep"
+    await _add(shield, scan)
+    mark = "@@scan-rc-0123456789abcdef="
+    output = f"/tmp/fund: Test.Eicar FOUND\n@@scan-limits-unverified-0123456789abcdef\n{extra}{mark}1\n"
+    parsed = shield.mods.av.parse_scan_output(output, mark, roots=scan.paths)
+
+    await shield.defender._record_scan(shield.host, scan.id, "deep", parsed, output, 0, {"auto_quarantine": True})
+
+    [stored] = await shield.defender.list_scans(show_output=True)
+    [finding] = await shield.defender.list_findings()
+    assert (stored["status"], stored["files_scanned"]) == ("infected", None)
+    assert "Größenlimits" in stored["error"]
+    assert shield.moved == ([finding["id"]] if may_confirm else [])
+    assert ("1 in Quarantäne verschoben" in shield.notes[0].body) is may_confirm
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("find") is None, reason="braucht eine POSIX-Shell und find")
+async def test_quick_scan_daemon_finding_is_submitted_for_quarantine(shield, tmp_path):
+    scan = _rows(shield.mods.models)["scan"]
+    infected = tmp_path / "fund"
+    infected.touch()
+    scan.paths = [str(infected)]
+    await _add(shield, scan)
+    bin_dir = stubs(tmp_path, {"clamdscan": """[ "$1" != --ping ] || exit 0
+for a in "$@"; do
+    case $a in --file-list=*) IFS= read -r path < "${a#--file-list=}";; esac
+done
+test -r "$path" || exit 2
+printf '%s: Test.Signature FOUND\n' "$path"
+exit 1
+""", "clamscan": "exit 99"})
+    mark = "@@scan-rc-0123456789abcdef="
+    av = shield.mods.av
+    cmd = av.build_scan_command(scan.paths, mark=mark, use_clamd=True)
+    rc, output = run_sh([SH, "-c", cmd], f"{bin_dir}:/usr/bin:/bin")
+    assert rc == 0
+    parsed = av.parse_scan_output(output, mark, scan.paths)
+    await shield.defender._record_scan(shield.host, scan.id, "quick", parsed, output, 0, {"auto_quarantine": True})
+
+    [stored] = await shield.defender.list_scans(show_output=True)
+    [finding] = await shield.defender.list_findings()
+    assert (stored["status"], stored["files_scanned"]) == ("infected", None)
+    assert "Größenlimits" in stored["error"]
+    assert shield.moved == [finding["id"]]
+
+
 @pytest.mark.parametrize("summary_count", [1, 2], ids=["eindeutig", "mehrdeutig"])
 async def test_automatic_quarantine_moves_only_the_confirmed_quick_scan_finding(shield, summary_count):
     await _add(shield, shield.mods.models.ScanRecord(
@@ -242,7 +299,7 @@ async def test_mixed_sections_only_warn_about_the_unconfirmed_findings(shield):
 
     findings = {row["path"]: row for row in await shield.defender.list_findings()}
     assert shield.moved == [findings["/srv/bestaetigt"]["id"]]
-    scan, = await shield.defender.list_scans()
+    scan, = await shield.defender.list_scans(show_output=True)
     for message in (scan["error"], shield.notes[0].body):
         assert "Diese unsicheren Funde wurden nicht automatisch verschoben" in message
         assert "Es wurde nichts automatisch verschoben" not in message
@@ -259,7 +316,7 @@ async def test_unreadable_finding_after_timeout_keeps_both_messages(shield):
     result = shield.mods.av.parse_scan_output(output, mark, ["/tmp"], shield.mods.defender.SCAN_TIMEOUTS["deep"])
     await shield.defender._record_scan(shield.host, "s1", "deep", result, output, 0, {"auto_quarantine": True})
 
-    scan, = await shield.defender.list_scans()
+    scan, = await shield.defender.list_scans(show_output=True)
     note, = shield.notes
     assert (scan["status"], scan["infected"]) == ("infected", 1)
     assert not await shield.defender.list_findings()
@@ -308,7 +365,7 @@ async def _enable_shield(client, db_session, test_settings, before: dict | None 
     if before:
         saved = await client.put("/api/v1/extensions/shield/settings", json={"values": before}, headers=owner)
         assert saved.status_code == 200, saved.text
-    enabled = await client.post("/api/v1/extensions/shield/enable", headers=owner)
+    enabled = await enable_module(client, "/api/v1/extensions/shield/enable", headers=owner)
     assert enabled.status_code == 200, enabled.text
     db_session.expire_all()
     record = await db_session.get(ExtensionRecord, get_extension_runtime().store_id("shield"))
@@ -349,4 +406,4 @@ async def test_a_value_saved_meanwhile_is_kept(shield):
 
 
 async def test_overview_shows_quarantine_off_without_saved_value(shield):
-    assert (await shield.defender.overview())["config"]["auto_quarantine"] is False
+    assert (await shield.defender.overview(show_output=True))["config"]["auto_quarantine"] is False

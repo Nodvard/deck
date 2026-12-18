@@ -31,6 +31,8 @@ import re
 import shlex
 import sys
 
+os.environ["NODVARD_DECK_PELICAN"] = "1"
+
 if os.environ.get("NODVARD_DECK_COOKIE_SECURE") == "":
     del os.environ["NODVARD_DECK_COOKIE_SECURE"]
 

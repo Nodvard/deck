@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .client import WARN_DAYS, parse_datetime
+from .client import parse_datetime
 
 SETTINGS_HINT = "Unter Einstellungen → Erweiterungen → Nginx Proxy Manager eintragen."
 
@@ -31,10 +31,12 @@ def _problem_row(service: str, status: dict[str, Any]) -> dict[str, Any]:
 def widget_state(status: dict[str, Any]) -> str:
     """`meta.state` der Kachel: `not_configured`, wenn nichts eingetragen ist (die Übersicht blendet sie dann aus).
     Eine eingetragene, aber unbrauchbare Einstellung ist ein Fehler und bleibt sichtbar."""
-    return "error" if status.get("invalid") else str(status["state"])
+    return "error" if status.get("invalid") or status.get("certificate_error") else str(status["state"])
 
 
 def certificate_rows(status: dict[str, Any]) -> list[dict[str, Any]]:
+    if status.get("proxy_summary") and (error := status.get("certificate_error")):
+        return [{"title": "Zertifikate konnten nicht geprüft werden", "subtitle": error, "label": "nicht geprüft", "tone": "warn"}]
     if status.get("state") != "ok":
         return [_problem_row("Nginx Proxy Manager", status)]
     certificates = status.get("certificates") or []
@@ -48,7 +50,7 @@ def certificate_rows(status: dict[str, Any]) -> list[dict[str, Any]]:
         subtitle = f"{len(certificates)} Zertifikat{'e' if len(certificates) != 1 else ''}"
         if nxt:
             subtitle += f" · nächstes läuft am {date_text(nxt['expires_at'])} ab ({nxt['name']})"
-        return [{"title": f"Alle Zertifikate gültig (mehr als {WARN_DAYS} Tage)", "subtitle": subtitle, "label": "in Ordnung", "tone": "good"}]
+        return [{"title": "Alle Zertifikate gültig", "subtitle": subtitle, "label": "in Ordnung", "tone": "good"}]
     rows = []
     for cert in urgent:
         when = date_text(cert["expires_at"])

@@ -5,7 +5,7 @@
  */
 
 /** Ereignisse, die die Kern-Shell auf `window` meldet. */
-export type DeckEvent = "navigate" | "timezone";
+export type DeckEvent = "navigate" | "timezone" | "locale";
 
 const EVENT_PREFIX = "nodvard-deck:";
 

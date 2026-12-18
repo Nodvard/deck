@@ -167,6 +167,41 @@ async def test_operator_can_approve_low_risk_but_not_high_risk(client, db_sessio
 
 
 @pytest.mark.asyncio
+async def test_approve_keeps_denial_when_a_pattern_was_added(client, file_db):
+    from nodvard_sdk.actions import ActionSpec
+    from sqlalchemy import select
+
+    from nodvard_deck.models import AuditEntry
+    from nodvard_deck.services import settings as settings_service
+
+    token = await _bootstrap_owner(client)
+    runtime = get_extension_runtime()
+    runtime.actions.register("terminal", ActionSpec(
+        action_type="shell.exec", label="Befehl", command_field="command", permissions=["hosts.execute"],
+    ))
+    runtime.capabilities.provide("terminal", ActionExecutor, _FakeExecutor())
+    action = await _file_action(file_db)
+    async with file_db() as session:
+        await settings_service.set_global(session, "security.deny_patterns", ["^true$"])
+        await session.commit()
+
+    response = await client.post(f"/api/v1/actions/{action.id}/approve", headers=_auth_header(token))
+    assert response.status_code == 409, response.text
+    async with file_db() as verify:
+        stored = await verify.get(Action, action.id)
+        assert stored.status == "denied"
+        audit = (await verify.scalars(select(AuditEntry).where(
+            AuditEntry.action == "action.denied", AuditEntry.target_id == action.id,
+        ))).one()
+        assert audit.outcome == "denied"
+        assert audit.detail["rule"] == "deny_pattern:custom-0"
+    response = await client.get(f"/api/v1/actions/{action.id}", headers=_auth_header(token))
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "denied"
+    assert response.json()["gate_decision"]["rule"] == "deny_pattern:custom-0"
+
+
+@pytest.mark.asyncio
 async def test_approve_unknown_action_is_404(client):
     token = await _bootstrap_owner(client)
     r = await client.post("/api/v1/actions/does-not-exist/approve", headers=_auth_header(token))

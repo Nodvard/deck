@@ -5,21 +5,27 @@ unterdrückt: Das heißt, niemanden nachts per Push zu stören, nicht so zu tun,
 from __future__ import annotations
 
 import asyncio
+import re
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Any
+from weakref import WeakValueDictionary
 
 from nodvard_sdk import Notification as SdkNotification
 from nodvard_sdk import Severity
-from nodvard_sdk.capabilities import NotificationChannel
+from nodvard_sdk.capabilities import NotificationChannel, NotificationTarget
 from nodvard_sdk.errors import NotificationNotDelivered, NotificationSkipped
 from sqlalchemy import ColumnElement, Text, and_, delete, func, insert, literal, or_, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core import maintenance
 from ..db import new_id
-from ..models import Notification, NotificationDelivery
+from ..models import DailyNotificationMarker, Notification, NotificationDelivery
 from . import notification_types
+from . import secret_expiry
 from . import settings as settings_service
 
 _DELETE_BATCH = 500
@@ -36,13 +42,13 @@ def _payload_host_ids(payload: dict[str, Any]) -> list[str] | None:
     return None
 
 
-async def would_suppress(session: AsyncSession, payload: dict[str, Any] | None) -> bool:
+async def would_suppress(session: AsyncSession, payload: dict[str, Any] | None, *, at: datetime | None = None) -> bool:
     """Die eine Regel, nach der `deliver()` den Versand unterdrückt; auch einzeln abfragbar
     (`ctx.notify.would_suppress()`), damit ein Wächter eine im Fenster stumme Meldung später nachholt, ohne bei jeder
     Prüfung einen neuen Verlaufseintrag anzulegen."""
     payload = payload or {}
     return await maintenance.is_in_window(
-        session, host_id=payload.get("host_id"), host_ids=_payload_host_ids(payload)
+        session, host_id=payload.get("host_id"), host_ids=_payload_host_ids(payload), at=at,
     )
 
 
@@ -52,7 +58,100 @@ async def send(session: AsyncSession, **kwargs: Any) -> Notification:
     return row
 
 
-async def deliver(
+async def deliver(session: AsyncSession, **kwargs: Any) -> tuple[Notification, bool]:
+    """Liefert den Verlaufseintrag und ob der Versand unterdrückt wurde."""
+    row, suppressed, _ = await _deliver_attempt(session, **kwargs)
+    return row, suppressed
+
+
+@dataclass(frozen=True)
+class PreparedDelivery:
+    row: Notification
+    suppressed: bool
+    preferences: dict[str, Any]
+    reused: bool = False
+
+
+DeliveryOutcome = tuple[str, str, str | None]
+
+_daily_delivery_locks: WeakValueDictionary[tuple[str, date, str], asyncio.Lock] = WeakValueDictionary()
+
+
+async def _claim_daily_marker(session: AsyncSession, *, source_ext_id: str, day: date, key: str) -> bool:
+    """Reserviert den Tagesmarker in der Transaktion der Meldung."""
+    marker = DailyNotificationMarker.__table__
+    result = await session.execute(
+        sqlite_insert(marker).values(source_ext_id=source_ext_id, day=day, key=key).on_conflict_do_nothing()
+    )
+    if result.rowcount == 0:
+        return False
+    # Den Vortag für Läufe behalten, die über Mitternacht laufen.
+    await session.execute(
+        delete(marker).where(marker.c.source_ext_id == source_ext_id, marker.c.day < day - timedelta(days=1))
+    )
+    return True
+
+
+async def deliver_once_per_day(
+    session: AsyncSession, notification: SdkNotification, *, source_ext_id: str, day: date, key: str,
+) -> bool:
+    """Legt eine Tagesmeldung an oder setzt die Zustellung der bestehenden Meldung fort."""
+    identity = (source_ext_id, day, key)
+    lock = _daily_delivery_locks.setdefault(identity, asyncio.Lock())
+    async with lock:
+        created = await _claim_daily_marker(session, source_ext_id=source_ext_id, day=day, key=key)
+        marker = await session.get_one(DailyNotificationMarker, identity)
+        if not created and marker.pending_notification_id is None:
+            await session.commit()
+            return False
+        message = {
+            "title": notification.title, "body": notification.body, "severity": notification.severity.value,
+            "correlation_id": notification.correlation_id, "payload": notification.payload or {},
+        }
+        if created:
+            delivery = await prepare_delivery(session, source_ext_id=source_ext_id, **message)
+            marker.pending_notification_id = delivery.row.id
+            marker.pending_message = message
+        else:
+            if marker.pending_message is None:
+                # Ältere offene Zustellungen haben nur die ID des Verlaufseintrags.
+                previous = await session.get(Notification, marker.pending_notification_id)
+                if previous is not None:
+                    message = {
+                        "title": previous.title, "body": previous.body, "severity": previous.severity,
+                        "correlation_id": previous.correlation_id, "payload": previous.payload,
+                    }
+                marker.pending_message = message
+            row = Notification(id=marker.pending_notification_id, **marker.pending_message)
+            suppressed = await would_suppress(session, row.payload)
+            preferences = await settings_service.get_global(session, notification_types.SETTING_KEY, {})
+            delivery = PreparedDelivery(row, suppressed, notification_types.preferences_or_empty(preferences))
+        await session.commit()
+
+        completed: dict[str, DeliveryOutcome] = {
+            target: (channel_id, status, error)
+            for target, (channel_id, status, error) in (marker.completed_deliveries or {}).items()
+        }
+        checkpoint_lock = asyncio.Lock()
+
+        async def checkpoint(target: str, outcome: DeliveryOutcome) -> None:
+            async with checkpoint_lock:
+                completed[target] = outcome
+                marker.completed_deliveries = dict(completed)
+                await session.commit()
+
+        @asynccontextmanager
+        async def finalize(_suppressed: bool) -> AsyncIterator[None]:
+            marker.pending_notification_id = None
+            marker.pending_message = None
+            marker.completed_deliveries = None
+            yield
+
+        await dispatch(session, delivery, finalize=finalize, completed=completed, checkpoint=checkpoint)
+        return created
+
+
+async def _deliver_attempt(
     session: AsyncSession,
     *,
     title: str,
@@ -62,77 +161,203 @@ async def deliver(
     correlation_id: str | None = None,
     payload: dict[str, Any] | None = None,
     raise_on_failure: bool = False,
-) -> tuple[Notification, bool]:
-    """Legt die Meldung an, stellt sie zu und liefert `(Datensatz, unterdrückt)`; Kanalfehler stehen im
-    Zustellprotokoll. Mit `raise_on_failure` wirft es nach dem Speichern `NotificationNotDelivered`, wenn es Kanäle gab
-    und keiner zugestellt hat (kein Kanal oder ein Wartungsfenster ist kein Fehler)."""
+    retry_notification_id: str | None = None,
+) -> tuple[Notification, bool, list[str]]:
+    """Liefert den Verlaufseintrag, die Unterdrückung und die Ergebnisse dieses Versuchs."""
+    delivery = await prepare_delivery(
+        session, title=title, body=body, severity=severity, source_ext_id=source_ext_id,
+        correlation_id=correlation_id, payload=payload, retry_notification_id=retry_notification_id,
+        commit=True,
+    )
+    statuses = await dispatch(session, delivery, raise_on_failure=raise_on_failure)
+    return delivery.row, delivery.suppressed, statuses
+
+
+async def prepare_delivery(
+    session: AsyncSession,
+    *,
+    title: str,
+    body: str,
+    severity: str = Severity.INFO.value,
+    source_ext_id: str | None = None,
+    correlation_id: str | None = None,
+    payload: dict[str, Any] | None = None,
+    suppressed: bool | None = None,
+    commit: bool = False,
+    retry_notification_id: str | None = None,
+) -> PreparedDelivery:
+    """Legt die Meldung an und merkt sich die Versandentscheidung. Standardmäßig committet der Aufrufer."""
     # `payload["host_id"]` markiert eine host-bezogene Meldung für die Wartungsfenster-Prüfung (Konvention statt
     # SDK-Feld, um den stabilen `Notification`-Vertrag nicht zu ändern); ohne `host_id` wird nie unterdrückt. Eine
     # Sammelmeldung trägt `payload["host_ids"]`: still nur, wenn alle in einem laufenden Fenster liegen.
     payload = payload or {}
-    row = Notification(
-        severity=severity, title=title, body=body, source_ext_id=source_ext_id,
-        correlation_id=correlation_id, payload=payload,
-    )
-    session.add(row)
-    await session.flush()
-    notification_id = row.id
-
-    suppressed = await would_suppress(session, payload)
+    row = None
+    if retry_notification_id is not None and source_ext_id is not None:
+        row = await session.scalar(select(Notification).where(
+            Notification.id == retry_notification_id, Notification.source_ext_id == source_ext_id,
+        ))
+    reused = row is not None
+    if row is None:
+        row = Notification(
+            severity=severity, title=title, body=body, source_ext_id=source_ext_id,
+            correlation_id=correlation_id, payload=payload,
+        )
+        session.add(row)
+        await session.flush()
+    else:
+        payload = row.payload
+    if suppressed is None:
+        suppressed = await would_suppress(session, payload)
     preferences = await settings_service.get_global(session, notification_types.SETTING_KEY, {})
-    # Vor den Kanälen committen: Der flush hielte sonst die SQLite-Schreibsperre für die ganze Dauer des Push-Aufrufs,
-    # und ein Kanal, der selbst schreibt (Token aus dem Tresor, Audit über eine eigene Verbindung), scheiterte mit
-    # "database is locked". Einziger Aufrufer ist `NotifyHandle.send()` mit frischer `session_scope()`: der
-    # Zwischen-Commit nimmt nichts Fremdes mit.
-    await session.commit()
+    # Der Kanal kann beim Versand selbst schreiben und braucht dafür eine freie SQLite-Schreibsperre.
+    if commit:
+        await session.commit()
+    return PreparedDelivery(row, suppressed, notification_types.preferences_or_empty(preferences), reused)
 
+
+async def dispatch(
+    session: AsyncSession, delivery: PreparedDelivery, *, raise_on_failure: bool = False,
+    finalize: Callable[[bool], AbstractAsyncContextManager[None]] | None = None,
+    completed: Mapping[str, DeliveryOutcome] | None = None,
+    checkpoint: Callable[[str, DeliveryOutcome], Awaitable[None]] | None = None,
+    current_policy: Callable[[], Awaitable[tuple[bool, dict[str, Any]]]] | None = None,
+    publish_notification: bool = True,
+    target_timeout_s: float | None = None,
+    defer_finalize: bool = False,
+) -> list[str] | None:
+    """Stellt eine gespeicherte Meldung zu, ohne beim Netzaufruf eine DB-Verbindung zu belegen."""
     from ..ext.runtime import get_extension_runtime
 
+    row = delivery.row
+    notification_id, title, body, severity = row.id, row.title, row.body, row.severity
+    correlation_id, payload = row.correlation_id, row.payload
+    suppressed, preferences = delivery.suppressed, delivery.preferences
     runtime = get_extension_runtime()
     # Ohne Beschränkung auf Extensions: Das Notification-Center ist Kern-Code.
-    channels = runtime.capabilities.query(NotificationChannel, allowed_ext_ids=None)
+    channels = runtime.capabilities.query_named(NotificationChannel)
 
     kind = payload.get("notification_type")
-    preference = preferences.get(kind, {}) if isinstance(kind, str) else {}
-    push_payload = {k: v for k, v in payload.items() if k != "_push_priority"}
-    if preference.get("priority") is not None and payload.get("test") is not True:
-        push_payload["_push_priority"] = preference["priority"]
     sdk_notification = SdkNotification(
         title=title, body=body, severity=Severity(severity), correlation_id=correlation_id, payload=payload,
     )
 
-    # Erst alle Kanäle anfragen (ohne offene Schreibtransaktion), dann die Zustellprotokolle in einem Rutsch schreiben.
-    outcomes: list[tuple[str, str, str | None]] = []
-    for channel in channels:
-        if suppressed:
-            outcomes.append((channel.channel_id, "suppressed", None))
+    outcomes = list(completed.values()) if completed is not None else []
+    test = payload.get("test") is True
+
+    async def record(key: str, outcome: DeliveryOutcome) -> None:
+        if checkpoint is not None:
+            # Beim Herunterfahren eine bestätigte Zustellung noch speichern.
+            task = asyncio.ensure_future(checkpoint(key, outcome))
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
+        outcomes.append(outcome)
+
+    async def send_target(key: str, channel_id: str, send: NotificationTarget, uses_push_preferences: bool) -> None:
+        nonlocal suppressed
+        if completed is not None and key in completed:
+            return
+        muted, rules = await current_policy() if current_policy is not None else (delivery.suppressed, preferences)
+        if muted:
+            suppressed = True
+            outcomes.append((channel_id, "suppressed", None))
+            return
+        message = sdk_notification
+        if uses_push_preferences:
+            preference = notification_types.preferences_or_empty(rules).get(kind, {}) if isinstance(kind, str) else {}
+            if not isinstance(preference, dict):
+                preference = {}
+            if preference.get("enabled") is False and not test:
+                outcomes.append((channel_id, "skipped", None))
+                return
+            push_payload = {k: v for k, v in payload.items() if k != "_push_priority"}
+            if preference.get("priority") is not None and not test:
+                push_payload["_push_priority"] = preference["priority"]
+            message = SdkNotification(
+                title=title, body=body, severity=Severity(severity), correlation_id=correlation_id, payload=push_payload,
+            )
+        deadline = asyncio.timeout(target_timeout_s)
+        try:
+            async with deadline:
+                await send(message)
+            outcome = (channel_id, "sent", None)
+        except NotificationSkipped:
+            outcome = (channel_id, "skipped", None)
+        except Exception as exc:  # noqa: BLE001 - ein kaputter Kanal darf weder andere noch den Aufrufer stoppen
+            error = "Keine Antwort (Zeitüberschreitung)." if deadline.expired() else str(exc)
+            outcome = (channel_id, "failed", error)
+        await record(key, outcome)
+
+    registrations: dict[tuple[str, str], int] = {}
+    for ext_id, channel in channels:
+        channel_id = channel.channel_id
+        identity = (ext_id, channel_id)
+        position = registrations.get(identity, 0)
+        registrations[identity] = position + 1
+        channel_key = f"{ext_id}/{channel_id}/{position}"
+        if completed is not None and channel_key in completed:
             continue
         uses_push_preferences = getattr(channel, "uses_push_preferences", False)
-        if uses_push_preferences and preference.get("enabled") is False and payload.get("test") is not True:
-            outcomes.append((channel.channel_id, "skipped", None))
-            continue
-        try:
-            message = sdk_notification
-            if uses_push_preferences:
-                message = SdkNotification(
-                    title=title, body=body, severity=Severity(severity), correlation_id=correlation_id, payload=push_payload,
-                )
-            await channel.send(message)
-            outcomes.append((channel.channel_id, "sent", None))
-        except NotificationSkipped:
-            # Bewusst nicht weitergegeben (z. B. unter der Mindest-Stufe des Kanals): weder zugestellt noch Fehler.
-            outcomes.append((channel.channel_id, "skipped", None))
-        except Exception as exc:  # noqa: BLE001 - ein kaputter Kanal darf weder andere noch den Aufrufer stoppen
-            outcomes.append((channel.channel_id, "failed", str(exc)))
+        targets = {channel_key: channel.send}
+        if checkpoint is not None and not delivery.suppressed and hasattr(type(channel), "delivery_targets"):
+            deadline = asyncio.timeout(target_timeout_s)
+            try:
+                async with deadline:
+                    targets = {
+                        f"{channel_key}/{target_id}": send
+                        for target_id, send in (await channel.delivery_targets()).items()
+                    }
+            except Exception as exc:  # noqa: BLE001 - auch das Lesen der Ziele kann scheitern
+                error = "Keine Antwort (Zeitüberschreitung)." if deadline.expired() else str(exc)
+                await record(channel_key, (channel_id, "failed", error))
+                continue
+        if completed:
+            # Ein entfallenes Sammelziel kann durch einzelne Ziele mit derselben Vorsilbe ersetzt sein.
+            replaced = tuple(f"{saved}/" for saved in completed if saved not in targets)
+            targets = {key: send for key, send in targets.items() if not key.startswith(replaced)}
+        if len(targets) > 1:
+            async with asyncio.TaskGroup() as group:
+                for key, send in targets.items():
+                    group.create_task(send_target(key, channel_id, send, uses_push_preferences))
+        else:
+            for key, send in targets.items():
+                await send_target(key, channel_id, send, uses_push_preferences)
+    if not channels and current_policy is not None:
+        suppressed, _ = await current_policy()
+    if defer_finalize:
+        return None
 
-    await _log_deliveries(session, notification_id, outcomes)
-    await session.commit()
+    publish = True
+    sent = any(status == "sent" for _, status, _ in outcomes)
+    async with finalize(suppressed and not sent) if finalize is not None else nullcontext():
+        await _log_deliveries(session, notification_id, outcomes)
+        if finalize is not None:
+            publish = await session.scalar(select(Notification.id).where(Notification.id == notification_id)) is not None
+        await session.commit()
+    statuses = [status for _, status, _ in outcomes]
+    if not publish:
+        return statuses
 
+    if publish_notification and not delivery.reused:
+        await _publish_notification(notification_id, severity, title, body, payload, suppressed and not sent)
+    if raise_on_failure and not sent:
+        failures = [(channel_id, error or "") for channel_id, status, error in outcomes if status == "failed"]
+        if failures:
+            raise NotificationNotDelivered(failures, notification_id=notification_id)
+    return statuses
+
+
+async def _publish_notification(
+    notification_id: str, severity: str, title: str, body: str, payload: dict[str, Any], suppressed: bool,
+) -> None:
     from ..core.rbac import sees_other_users
     from ..core.ws_hub import get_ws_hub
 
     account_id = payload.get("account_id")
     actor_id = payload.get("actor_id")
+    kind = payload.get("notification_type")
     is_account_notice = isinstance(kind, str) and kind.startswith(ACCOUNT_PREFIX)
 
     def reaches(user_id: str, permissions: list[str]) -> bool:
@@ -143,7 +368,9 @@ async def deliver(
     def sees_actor(user_id: str, permissions: list[str]) -> bool:
         return actor_id is None or user_id == actor_id or sees_other_users(permissions)
 
-    message = {"id": notification_id, "severity": severity, "title": title, "body": body, "suppressed": suppressed}
+    message = {
+        "id": notification_id, "severity": severity, "title": title, "body": body, "suppressed": suppressed,
+    }
     hub = get_ws_hub()
     await hub.publish(
         "notifications", message, required_permission="notifications.read",
@@ -154,15 +381,13 @@ async def deliver(
             "notifications", {**message, "body": _neutral_body(payload)}, required_permission="notifications.read",
             audience=lambda user_id, permissions: reaches(user_id, permissions) and not sees_actor(user_id, permissions),
         )
-    if raise_on_failure and not any(status == "sent" for _, status, _ in outcomes):
-        failures = [(channel_id, error or "") for channel_id, status, error in outcomes if status == "failed"]
-        if failures:
-            raise NotificationNotDelivered(failures)
-    return row, suppressed
+
+
+dispatch_delivery = dispatch
 
 
 async def _log_deliveries(
-    session: AsyncSession, notification_id: str, outcomes: list[tuple[str, str, str | None]]
+    session: AsyncSession, notification_id: str, outcomes: list[DeliveryOutcome]
 ) -> None:
     """Schreibt die Zustellprotokolle, nur solange die Meldung noch da ist (jemand kann sie während des Versands
     löschen). Ein `INSERT ... SELECT ... WHERE EXISTS` je Kanal: Prüfung und Schreiben laufen in derselben
@@ -186,6 +411,8 @@ ACCOUNT_PREFIX = "account."
 
 # Text für Leser ohne Blick auf andere Konten, wenn eine Meldung keinen eigenen neutralen Text mitbringt.
 NEUTRAL_ACTOR_BODY = "Ein Konto mit Verwaltungsrechten hat den Zugang dieses Kontos geändert."
+
+_AUDIT_FAILURE_TITLE = re.compile(r"Härtungs-Audit: [0-9]+ Warnung\(en\), [1-9][0-9]* Fehler")
 
 
 def own_accounts_only(viewer_id: str) -> ColumnElement[bool]:
@@ -218,6 +445,12 @@ def body_for(row: Notification, viewer_id: str | None) -> str:
     ):
         return (
             "Ein geplanter Skriptlauf ist fehlgeschlagen. Den Grund siehst du in den Laufdetails, "
+            "wenn du Serverbefehle ausführen darfst."
+        )
+    # Im alten Format folgt auf „Fehler (“ die ungefilterte Diagnose, auch über mehrere Zeilen.
+    if row.source_ext_id and _AUDIT_FAILURE_TITLE.fullmatch(row.title) and ": Fehler (" in row.body:
+        return (
+            "Ein Härtungs-Audit ist fehlgeschlagen. Den Grund siehst du in den Audit-Details, "
             "wenn du Serverbefehle ausführen darfst."
         )
     actor = payload.get("actor_id")
@@ -351,7 +584,8 @@ async def delete_for_log(
     if row is None:
         return None
     payload = row.payload or {}
-    detail: dict[str, Any] = {"title": row.title}
+    expiry_message = secret_expiry.notice_message(row)
+    detail: dict[str, Any] = {"title": expiry_message[0] if expiry_message is not None else row.title}
     kind = payload.get("notification_type")
     if isinstance(kind, str) and kind.startswith(ACCOUNT_PREFIX):
         detail |= {"notification_type": kind, "account_id": payload.get("account_id")}

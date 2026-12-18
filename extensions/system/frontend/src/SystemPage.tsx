@@ -10,7 +10,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isActionRunning, runAction, RUNNING_IN_BACKGROUND } from "../../../_shared/frontend/src/actions";
 import { authedFetch } from "../../../_shared/frontend/src/api";
 import { useUnmountSignal } from "../../../_shared/frontend/src/lifecycle";
-import { SettingsLink } from "../../../_shared/frontend/src/links";
+import { SettingsLink } from "../../../_shared/frontend/src/SettingsLink";
 import { HostPicker, tileFromHost, type HostTile } from "../../../_shared/frontend/src/HostPicker";
 import { errorMessage, fetchJson, LoadError } from "../../../_shared/frontend/src/loadError";
 import { useUrlParams } from "../../../_shared/frontend/src/location";
@@ -19,6 +19,8 @@ import { deck } from "../../../_shared/frontend/src/deck";
 import { dfFailedText, formatBytes, formatUptime } from "./format";
 import { type LiveData, LiveView } from "./LiveView";
 import { TempLimit } from "./TempLimit";
+import { ServiceWatch } from "./ServiceWatch";
+import { AlarmRules } from "./AlarmRules";
 import { fetchSystem, SystemQueryError } from "./systemQuery";
 
 interface HostOut {
@@ -219,6 +221,7 @@ function InfoView({ info, canRestart, busyUnit, onRestart, onTempLimitChanged }:
       <div className="grid gap-6 lg:grid-cols-2">
         <div>
           <h3 className="mb-2 text-sm font-semibold opacity-70">Dienste</h3>
+          <ServiceWatch key={info.host.id} hostId={info.host.id} units={[...info.failed_units, ...(info.running_units ?? [])]} />
           {info.failed_units.length === 0 ? (
             <p className="text-sm opacity-70">Keine fehlgeschlagenen systemd-Dienste.</p>
           ) : (
@@ -237,9 +240,8 @@ function InfoView({ info, canRestart, busyUnit, onRestart, onTempLimitChanged }:
         </div>
         <div>
           <h3 className="mb-2 text-sm font-semibold opacity-70">Updates</h3>
-          {info.updates_error ? (
-            <p className="text-sm text-amber-300">{info.updates_error}</p>
-          ) : info.updates == null ? (
+          {info.updates_error && <p className="text-sm text-amber-300">{info.updates_error}</p>}
+          {info.updates_error && !info.updates?.length ? null : info.updates == null ? (
             <p className="text-sm opacity-70">Paketverwaltung nicht unterstützt (nur apt).</p>
           ) : info.updates.length === 0 ? (
             <p className="text-sm opacity-70">
@@ -292,6 +294,7 @@ export function SystemPage(): JSX.Element {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [tab, setTab] = useState<"live" | "info">("live");
+  const [showRules, setShowRules] = useState(false);
   // Der Server gehört zur Aktion: wechselt man währenddessen den Server, gehört sie nicht mehr zur Ansicht.
   const [busy, setBusy] = useState<{ hostId: string; unit: string } | null>(null);
   const [message, setMessage] = useState<Message | null>(null);
@@ -454,6 +457,10 @@ export function SystemPage(): JSX.Element {
         />
       )}
       {hostId && tab === "live" && <LiveView hostId={hostId} fetchLive={fetchLive} />}
+      {hostId && <div className="my-3">
+        <button type="button" className="rounded bg-white/10 px-3 py-2 text-sm" aria-expanded={showRules} onClick={() => setShowRules((shown) => !shown)}>Alarm-Regeln</button>
+        {showRules && <AlarmRules key={hostId} hostId={hostId} />}
+      </div>}
       {tab === "info" && error && <p className="text-sm text-red-400">Fehler: {error}</p>}
       {hostId && tab === "info" && loading && !info && <p className="text-sm opacity-60">Frage den Server ab … (dauert gut eine Sekunde, die CPU-Last wird über 1 s gemessen)</p>}
       {tab === "info" && message && <Notice kind={message.kind} text={message.text} onClose={() => setMessage(null)} />}

@@ -23,6 +23,7 @@ from nodvard_sdk import (
     WidgetSpec,
     same_target,
 )
+from nodvard_sdk.types import public_guest_metadata
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .capabilities import (
@@ -37,6 +38,7 @@ from .certificate import MAX_INPUT as MAX_FINGERPRINT_INPUT
 from .certificate import build_certificate_router, connection_pin, normalize_fingerprint, tls_weakened
 from .config import TOKEN_LABEL, build_connector, build_connectors, leftover_secret_text, stored_secret_text
 from .connector import ProxmoxApiError
+from . import demo
 from .guest_config import collect_guest_details
 from .guest_ops import ProxmoxGuestOps
 from .node_health import collect_disks, collect_node_health, temperature_setting
@@ -44,7 +46,7 @@ from .password_connect import build_router as build_password_connect_router
 from .places import ProxmoxFilePlaces
 from .storage import collect_storage, format_bytes, percent_badge, shared_label
 from .tasks import collect_tasks
-from .updates import collect_updates
+from .updates import UpdateSnapshot, collect_updates
 from .watch import run_watch
 
 
@@ -342,12 +344,22 @@ class Extension(NodvardExtension):
 
         data_router = APIRouter()
 
+        @data_router.get("/hosts")
+        async def host_list() -> list[dict]:
+            hosts = await ctx.hosts.list(tag="proxmox")
+            examples = [h for h in await ctx.hosts.list() if demo.is_demo_host(h)]
+            example_ids = {h.id for h in examples}
+            return [
+                {**h.model_dump(mode="json"), "metadata": public_guest_metadata(h.metadata)}
+                for h in hosts if h.id not in example_ids
+            ] + [demo.host_row(h) for h in examples]
+
         @data_router.get("/widgets/overview")
         async def overview_widget_data() -> dict:
             hosts = await ctx.hosts.list(tag="proxmox")
             demo_hosts = [
                 h for h in await ctx.hosts.list()
-                if (h.metadata or {}).get("demo_fixture") in ("node", "guest")
+                if demo.is_demo_host(h)
             ]
             hosts = [*hosts, *(h for h in demo_hosts if h.id not in {item.id for item in hosts})]
             return {
@@ -376,6 +388,8 @@ class Extension(NodvardExtension):
             """Snapshots eines Gasts, neueste zuerst, ohne Proxmox' Pseudo-Eintrag "current" (der laufende Zustand).
             Zurückrollen und Löschen laufen als Aktionen über das Gate, nicht hier."""
             host = await ctx.hosts.get(host_id)
+            if host is not None and demo.is_demo_host(host) and host.kind in ("vm", "lxc"):
+                return demo.snapshots(host)
             if host is None or host.provider_ext_id != ctx.ext_id or not host.provider_ref:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unbekannter Gast.")
             connection, kind, node, vmid = _parse_ref(host.provider_ref)
@@ -408,6 +422,8 @@ class Extension(NodvardExtension):
         async def guest_details(host_id: str) -> dict:
             """Kerne, RAM, Disks, Netzwerk und Gast-Agent (guest_config.py), nur Felder der Positivliste."""
             host = await ctx.hosts.get(host_id)
+            if host is not None and demo.is_demo_host(host) and host.kind in ("vm", "lxc"):
+                return demo.guest_details(host)
             if host is None or host.provider_ext_id != ctx.ext_id or not host.provider_ref:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unbekannter Gast.")
             connection, kind, node, vmid = _parse_ref(host.provider_ref)
@@ -427,6 +443,8 @@ class Extension(NodvardExtension):
         async def node_health(host_id: str) -> dict:
             """Prozessor, Last, Speicher, Systemplatte und Datenträger mit SMART-Zustand eines Knotens (node_health.py)."""
             host = await ctx.hosts.get(host_id)
+            if host is not None and demo.is_demo_host(host) and host.kind == "hypervisor":
+                return demo.node_health()
             if host is None or host.provider_ext_id != ctx.ext_id or not host.provider_ref:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unbekannter Knoten.")
             connection, kind, node, _vmid = _parse_ref(host.provider_ref)
@@ -443,6 +461,8 @@ class Extension(NodvardExtension):
         async def disks_widget_data() -> dict:
             """Datenträger aller Knoten, schlechtester Zustand zuerst; ein unerreichbarer Knoten wird eine eigene Zeile."""
             rows: list[dict] = []
+            if await demo.node(ctx) is not None:
+                rows.extend(demo.disks())
             temp_setting = temperature_setting((await ctx.settings.get()).get("disk_temp_warn_c"))
             for conn_name, connector in (await build_connectors(ctx)).items():
                 try:
@@ -473,13 +493,20 @@ class Extension(NodvardExtension):
         @data_router.get(
             "/tasks/{connection}/{node}/log",
             responses={code: {"description": HTTPStatus(code).phrase, "content": {"application/json": {}}}
-                       for code in (400, 502,)},
+                       for code in (400, 404, 502,)},
         )
         async def task_log(connection: str, node: str, upid: str) -> dict:
             """Protokoll eines Tasks. `upid` kommt als Query-Parameter (enthält Doppelpunkte) und muss zu `node` passen:
             Proxmox kodiert den Knoten in der UPID selbst (`UPID:<node>:...`)."""
             if not upid.startswith(f"UPID:{node}:") or "/" in upid:
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="UPID passt nicht zum Knoten.")
+            if connection == "Demo" and upid.startswith(demo.TASK_UPID_PREFIX):
+                example = await demo.node(ctx)
+                tasks = demo.tasks(example.metadata["demo_time"]) if example is not None else []
+                task = next((t for t in tasks if t["upid"] == upid), None)
+                if task is None:
+                    raise HTTPException(status_code=404, detail="Unbekannte Beispiel-Aufgabe.")
+                return {"lines": ["Beispiel-Sicherung gestartet", task["status"] or "Sicherung läuft"]}
             try:
                 connector = await build_connector(ctx, connection)
                 rows = await connector.task_log(node, upid)
@@ -487,7 +514,7 @@ class Extension(NodvardExtension):
                 raise bad_gateway(exc, ctx.logger) from exc
             return {"lines": [str(r.get("t", "")) for r in sorted(rows, key=lambda r: r.get("n", 0))]}
 
-        self._updates_snapshot: dict[tuple[str, str], dict[str, Any]] = {}
+        self._updates_snapshot: dict[tuple[str, str], UpdateSnapshot] = {}
         self._updates_lock = asyncio.Lock()
 
         @data_router.get("/updates")
@@ -504,7 +531,7 @@ class Extension(NodvardExtension):
             rows = [
                 {"connection": e["connection"], "node": e["connection"], "summary": e["error"], "badge": "nicht erreichbar", "tone": "danger"}
                 for e in overview["errors"]
-                if not any(node["connection"] == e["connection"] for node in overview["nodes"])
+                if not any(node["connection"] == e["connection"] and not node.get("example") for node in overview["nodes"])
             ]
             return {"data": rows + overview["nodes"], "meta": {"errors": overview["errors"]}}
 
@@ -545,6 +572,9 @@ class Extension(NodvardExtension):
             """Durchschnitt der CPU-Auslastung über alle bekannten Knoten; ein nicht erreichbarer Knoten wird einzeln
             übersprungen, solange mindestens einer antwortet."""
             nodes = await ctx.hosts.list(tag="node")
+            example = await demo.node(ctx)
+            if example is not None and not nodes:
+                return {"data": {"value": 22.0, "node_count": 1}, "meta": {}}
             if not nodes:
                 return {"data": {"value": None, "node_count": 0}, "meta": {}}
             metrics = ProxmoxMetricsProvider(ctx)

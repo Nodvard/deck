@@ -18,15 +18,17 @@ from typing import Literal
 import asyncssh
 from nodvard_sdk import HostRequirementSpec
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import Settings
 from ..core import rate_limit, ssh, ssh_retry
 from ..core.vault import VaultError
 from ..db import utcnow
+from ..db.session import release_connection
 from ..ext.root_helpers import RootHelperFile
-from ..models import Host, HostCredential
-from . import helper_hints
+from ..models import Host, HostCredential, KnownHostKey
+from . import helper_hints, os_updates
 from . import hosts as hosts_service
 
 log = logging.getLogger("nodvard_deck.host_check")
@@ -280,7 +282,7 @@ class _State:
         self.helper_without_root = False
         """Für denselben Hinweis: Ohne volle Regel haben diese Module dort gerade gar kein root."""
         self.helper_still_used: list[str] = []
-        """Für denselben Hinweis: Module, die ihr veraltetes Skript trotzdem aufrufen (`calls_any_version`)."""
+        """Für denselben Hinweis: Module, die ihr veraltetes Skript weiter verwenden."""
         self.full_rule_removable = False
 
     def add(self, id_: str, label: str, status: str, detail: str = "", hint: str = "") -> None:
@@ -312,6 +314,7 @@ async def run_check(
     *,
     user_id: str,
     helpers: Sequence[RootHelperFile] = (),
+    refresh_os_update: bool = False,
 ) -> ConnectionCheckOut:
     """Prüft `host` mit `credential` (`None`: nur Erreichbarkeit und Server-Schlüssel); `requirements` und `helpers`
     (ihre Hilfsskripte für root-Befehle) kommen von den Erweiterungen. `CheckRefused`, wenn für diesen Server schon
@@ -331,7 +334,9 @@ async def run_check(
                 "Es laufen gerade schon mehrere Prüfungen. Bitte in einem Moment erneut versuchen.", 10
             ) from None
         try:
-            return await _run(session, settings, host, credential, requirements, helpers)
+            return await _run(
+                session, settings, host, credential, requirements, helpers, refresh_os_update=refresh_os_update,
+            )
         finally:
             semaphore.release()
     finally:
@@ -345,11 +350,38 @@ async def _run(
     credential: HostCredential | None,
     requirements: Sequence[tuple[str, HostRequirementSpec]],
     helpers: Sequence[RootHelperFile] = (),
+    *,
+    refresh_os_update: bool = False,
 ) -> ConnectionCheckOut:
     state = _State()
+    checked_address = host.address
+    read_report = refresh_os_update and credential is not None and credential.is_default and host.os_family != "windows"
+    checked_key_id: str | None = None
+    update_report: os_updates.OsUpdateStateOut | None = None
+    update_checked = False
     try:
-        async with asyncio.timeout(OVERALL_TIMEOUT_S):
+        deadline = asyncio.get_running_loop().time() + OVERALL_TIMEOUT_S
+        async with asyncio.timeout_at(deadline):
+            known_keys = {}
+            if read_report:
+                rows = await session.execute(
+                    select(KnownHostKey.key_type, KnownHostKey.fingerprint, KnownHostKey.id)
+                    .where(KnownHostKey.host_id == host.id)
+                )
+                known_keys = {(key_type, fingerprint): key_id for key_type, fingerprint, key_id in rows}
             await _probe(state, session, settings, host, credential, requirements, helpers)
+        if state.host_key is not None:
+            checked_key_id = known_keys.get((state.host_key.key_type, state.host_key.fingerprint))
+        if checked_key_id is not None and state.conn is not None:
+            await release_connection(session)
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining > 0:
+                try:
+                    update_report = await os_updates.read_state(state.conn, timeout_s=remaining)
+                except TimeoutError:
+                    pass
+                else:
+                    update_checked = True
     except TimeoutError:
         state.add(
             "timeout", "Prüfung", "fail", f"Die Prüfung hat zu lange gedauert (über {int(OVERALL_TIMEOUT_S)} Sekunden).",
@@ -363,16 +395,20 @@ async def _run(
         state.conn = None
 
     if state.login_ok and credential is not None:
+        if credential.is_default:
+            # Die SQLite-Schreibtransaktion hält Ziel und SSH-Vertrauen bis zum Speichern stabil.
+            await ssh_retry.clear(session, host.id)
+            await session.refresh(host, ["host_metadata"])
+        if update_checked and checked_key_id is not None and state.host_key is not None:
+            await _store_os_update(
+                session, host, credential, checked_address, checked_key_id, state.host_key, update_report,
+            )
         host.status = "up"
         host.last_seen_at = utcnow()
         mark_login_ok(host, credential)
         # Neue Rechte (z. B. Gruppe docker) sollen für alle folgenden Verbindungen gelten, ohne ein
         # laufendes `docker logs -f` abzuschneiden.
         ssh.get_ssh_pool().retire_host(host.id)
-        if credential.is_default:
-            # Der Zugang der Hintergrundjobs klappt wieder: Deren Anmeldepause gilt nicht mehr. Die Verbindung ist
-            # schon zu, die Transaktion hält also nicht über das Netz.
-            await ssh_retry.clear(session, host.id)
     else:
         if credential is not None:
             _logins_ok.pop(credential.id, None)
@@ -384,6 +420,7 @@ async def _run(
         if state.host_key is not None and state.host_key.status == "changed":
             # Ein anderer Server-Schlüssel: Die bisherige Anmeldung galt einem anderen Gegenüber, mit jedem Zugang.
             hosts_service.clear_login_ok(host)
+            hosts_service.set_os_update(host, None)
         if state.unreachable:
             host.status = "down"
         elif state.key_problem:
@@ -402,6 +439,43 @@ async def _run(
     )
 
 
+async def _store_os_update(
+    session: AsyncSession,
+    host: Host,
+    credential: HostCredential,
+    address: str,
+    key_id: str,
+    key: HostKeyInfo,
+    report: os_updates.OsUpdateStateOut | None,
+) -> None:
+    current = await session.scalar(
+        select(Host.id)
+        .join(HostCredential, HostCredential.host_id == Host.id)
+        .join(KnownHostKey, KnownHostKey.host_id == Host.id)
+        .where(
+            Host.id == host.id, Host.address == address, Host.os_family != "windows",
+            HostCredential.id == credential.id, HostCredential.is_default.is_(True),
+            HostCredential.port == credential.port,
+            KnownHostKey.id == key_id, KnownHostKey.key_type == key.key_type, KnownHostKey.fingerprint == key.fingerprint,
+        )
+    )
+    if current is None:
+        return
+    data = report.model_dump(mode="json") if report is not None else None
+    if data is not None:
+        data["_host_address"] = address
+        data["_host_key_id"] = key_id
+        previous = (host.host_metadata or {}).get(hosts_service.OS_UPDATE_KEY)
+        if (
+            data["last_update_attempt"] is None
+            and isinstance(previous, dict)
+            and previous.get("_host_address") == address
+            and previous.get("_host_key_id") == key_id
+        ):
+            data["last_update_attempt"] = previous.get("last_update_attempt")
+    hosts_service.set_os_update(host, data)
+
+
 async def _probe(
     state: _State,
     session: AsyncSession,
@@ -415,9 +489,8 @@ async def _probe(
     if not await _step_reachable(state, host.address, port):
         return
     connect_timeout = min(settings.ssh_connect_timeout_s, MAX_CONNECT_TIMEOUT_S)
-    known = await ssh.load_known_fingerprints(session, host.id)
-
     if credential is None:
+        known = await ssh.load_known_fingerprints(session, host.id)
         if not await _step_key_without_login(state, host, port, known, connect_timeout):
             return
         state.add("login", "Anmeldung", "skipped", "Noch kein SSH-Zugang hinterlegt.")
@@ -745,8 +818,8 @@ async def _step_root(
 
 # 4b --------------------------------------------------------------------------
 # Hilfsskripte der Module. Ein Modul ruft sein Skript nur auf, wenn es Byte für Byte das mitgelieferte ist (sha256), sonst
-# nimmt es die volle sudo-Regel (ohne `sudo_fallback` hat es dann kein root); ein Modul mit `calls_any_version` ruft jede
-# Fassung auf, als root zählt aber nur eine lesbar ältere (`helper_hints.usable`). `ok` heißt: genau dieses Skript, und
+# nimmt es die volle sudo-Regel (ohne `sudo_fallback` hat es dann kein root). Bei deklarierter Kompatibilität kann es
+# lesbar ältere Fassungen weiter verwenden (`helper_hints.usable`). `ok` heißt: genau dieses Skript, und
 # nur root kann es ändern. Fehlt es, steht `skipped` da. Ein veraltetes oder neueres Skript und eines, das andere ändern
 # können, ist eine Warnung, ein verändertes Skript (gleiche Version, anderer Inhalt) ein Fehler. Die Abfrage führt das
 # Skript nie aus, auch nicht für die Version.
@@ -939,16 +1012,22 @@ def _add_helper_item(state: _State, helper: RootHelperFile, seen: _HelperSeen | 
 
 
 def _add_foreign_helper_item(state: _State, helper: RootHelperFile, seen: _HelperSeen) -> None:
-    """Ein Skript, das nicht das mitgelieferte ist: Bis der Server neu eingerichtet ist, ruft das Modul es nicht auf,
-    außer mit `calls_any_version`. Gleiche Version mit anderem Inhalt hat niemand von Nodvard Deck so ausgeliefert."""
+    """Bewertet ein Skript anhand seiner Version, Prüfsumme und deklarierten Kompatibilität."""
     id_, label = _helper_id(helper), _helper_label(helper)
-    if not helper.calls_any_version:
-        unused = " Nodvard Deck ruft es nicht auf."
-    elif helper_hints.usable(helper, seen) and (seen.tight_rule or state.sudo_full):
+    unused = ""
+    if helper_hints.usable(helper, seen) and (seen.tight_rule or state.sudo_full):
         # Nur dann zählt das Modul hier als „mit root“, wie beim Punkt Root-Rechte und in der Übersicht.
-        unused = f" {helper.ext_name} ruft es trotzdem auf, bis der Server neu eingerichtet ist."
-    else:
-        unused = ""
+        missing = [
+            f"{feature} ab Version {minimum}"
+            for feature, minimum in helper.features_since.items()
+            if seen.version is not None and seen.version < minimum
+        ]
+        if missing:
+            unused = f" {helper.ext_name} bleibt teilweise nutzbar. Es fehlen {', '.join(missing)}."
+        else:
+            unused = f" {helper.ext_name} ruft es trotzdem auf, bis der Server neu eingerichtet ist."
+    elif not helper.calls_any_version and not helper.features_since:
+        unused = " Nodvard Deck ruft es nicht auf."
     if seen.sha256 is None:
         state.add(id_, label, "warn", f"Die Prüfsumme lässt sich auf dem Server nicht bilden (sha256sum).{unused}")
     elif seen.version is None:

@@ -5,7 +5,10 @@ from __future__ import annotations
 import shutil
 import subprocess
 import sys
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from shield_helper_kit import helper_copy, stubs, wait_for
@@ -43,6 +46,52 @@ def f2b(monkeypatch):
 def values(**changes):
     return {"bantime": 3600, "findtime": 600, "maxretry": 3, "ignoreip": ["127.0.0.1/8", "2001:db8::/64"],
             "jails": ["sshd"], "available_jails": ["sshd", "nginx-http-auth"], "deck_address": PEER, **changes}
+
+
+def test_read_with_shell_control_sequences(f2b):
+    output = "Willkommen\n\x1b[0m" + READ.replace("600\n", "\x1b[0m600\n")
+    assert f2b.parse(output, PEER) == f2b.parse(READ, PEER)
+
+
+async def test_read_with_shell_control_sequences_before_peer_address(f2b):
+    run = AsyncMock(side_effect=[
+        SimpleNamespace(exit_code=0, stdout=f"Willkommen\n\x1b[0m@@deck-address={PEER}\n"),
+        SimpleNamespace(exit_code=0, stdout=READ),
+    ])
+    ctx = SimpleNamespace(exec=SimpleNamespace(run=run, read_access=lambda host: nullcontext()))
+    result = await f2b.read(ctx, SimpleNamespace(credential_username="root"))
+    assert result["deck_address"] == PEER and result["bantime"] == 600
+    assert run.await_args_list[0].args[1] == f2b.ADDRESS_COMMAND
+
+
+@pytest.mark.parametrize("address_prefix", [b"", b"\x9b0m"], ids=["helper", "address-and-helper"])
+async def test_read_with_raw_csi_before_helper_output(f2b, address_prefix):
+    from nodvard_deck.core import ssh
+
+    replies = [
+        SimpleNamespace(exit_status=0, stdout=address_prefix + f"@@deck-address={PEER}\n".encode(), stderr=b""),
+        SimpleNamespace(exit_status=0, stdout=b"\x9b0m" + READ.encode(), stderr=b""),
+    ]
+    conn = SimpleNamespace(create_session=AsyncMock(side_effect=[
+        (None, SimpleNamespace(wait=AsyncMock(return_value=reply))) for reply in replies
+    ]))
+
+    async def run(host, command, **kwargs):
+        code, stdout, stderr = await ssh.run(conn, command, **kwargs)
+        return SimpleNamespace(exit_code=code, stdout=stdout, stderr=stderr)
+
+    ctx = SimpleNamespace(exec=SimpleNamespace(run=run, read_access=lambda host: nullcontext()))
+    assert await f2b.read(ctx, SimpleNamespace(credential_username="root")) == f2b.parse(READ, PEER)
+
+
+@pytest.mark.parametrize("output", [f"{PEER}\n", "@@deck-address=\n", f"@@deck-address={PEER}\n@@deck-address=192.0.2.2\n"])
+async def test_read_requires_a_single_marked_peer_address(f2b, output):
+    run = AsyncMock(return_value=SimpleNamespace(exit_code=0, stdout=output))
+    ctx = SimpleNamespace(exec=SimpleNamespace(run=run, read_access=lambda host: nullcontext()))
+    with pytest.raises(ValueError) as error:
+        await f2b.read(ctx, SimpleNamespace(credential_username="root"))
+    assert str(error.value) == f2b.ix.DECK_ADDRESS_UNKNOWN
+    assert run.await_count == 1
 
 
 def test_content_protects_the_peer_and_configures_every_detected_jail(f2b):
@@ -477,7 +526,8 @@ def test_source_guard_refuses_changed_or_unknown_connection_before_privileged_co
                                                ("fe80::1", "fe80::1"), ("fe80::1", "fe80::1%eth0"),
                                                ("2001:db8::1", "2001:0db8:0000:0000:0000:0000:0000:0001")])
 def test_source_guard_accepts_the_approved_source_in_the_executing_connection(f2b, expected, seen):
-    guard = f2b.command(values(deck_address=expected)).split('if [ "$(id -u)"', 1)[0]
+    guard, separator, _ = f2b.command(values(deck_address=expected)).partition("U=$(id -u")
+    assert separator
     result = subprocess.run(["sh", "-c", guard + "echo reached"], capture_output=True, text=True, timeout=30,
                             env={"PATH": "/usr/bin:/bin", "SSH_CONNECTION": f"{seen} 5000 198.51.100.1 22"}, check=False)
     assert result.returncode == 0 and result.stdout == "reached\n", result.stderr

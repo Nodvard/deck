@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import re
 from pathlib import Path
 
 import pytest
@@ -16,6 +18,39 @@ _spec.loader.exec_module(assets)
 IMAGE = "ghcr.io/nodvard/deck-updater"
 DIGEST = "sha256:" + "ab" * 32
 VERSION = "0.12.0"
+
+
+def test_proxmox_release_pins_compose_and_publishes_installer_checksum(tmp_path):
+    assets.write_files(VERSION, IMAGE, DIGEST, tmp_path)
+    installer = tmp_path / "install-proxmox-lxc.sh"
+    raw = installer.read_bytes()
+    text = raw.decode("utf-8")
+    compose = (REPO_ROOT / "deploy/compose.standalone.yml").read_bytes()
+    assert f'COMPOSE_SHA256="{hashlib.sha256(compose).hexdigest()}"' in text
+    assert f'version="{VERSION}"' in text
+    assert "releases/latest" not in text
+    assert hashlib.sha256(raw).hexdigest() in (tmp_path / assets.NOTES_NAME).read_text(encoding="utf-8")
+    workflow = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    assert len(re.findall(r'"\$out/install-proxmox-lxc.sh"', workflow)) == 2
+
+
+def test_release_writes_proxmox_installer_and_pinned_dock_together(tmp_path):
+    dock_digest = "sha256:" + "cd" * 32
+    assets.write_files(
+        VERSION, IMAGE, DIGEST, tmp_path,
+        images=(("dock", "ghcr.io/nodvard/dock", dock_digest),),
+        dock_compose=REPO_ROOT / "deploy/nodvard-dock/compose.yml",
+    )
+    assert {path.name for path in tmp_path.iterdir()} == {
+        assets.COMPOSE_NAME, assets.DOCK_COMPOSE_NAME, assets.INSTALLER_NAME,
+        assets.SECTION_NAME, assets.NOTES_NAME, assets.TITLE_NAME,
+    }
+    dock = (tmp_path / assets.DOCK_COMPOSE_NAME).read_text(encoding="utf-8")
+    assert f"image: ghcr.io/nodvard/dock@{dock_digest}" in dock
+    installer_sha = hashlib.sha256((tmp_path / assets.INSTALLER_NAME).read_bytes()).hexdigest()
+    notes = (tmp_path / assets.NOTES_NAME).read_text(encoding="utf-8")
+    assert f"| dock | `ghcr.io/nodvard/dock@{dock_digest}` |" in notes
+    assert installer_sha in notes
 
 
 def _yaml(text: str) -> dict:
@@ -137,11 +172,25 @@ def test_cli_adds_deck_dock_and_repository_to_the_section(tmp_path):
     assert "--signer-workflow example/deck/.github/workflows/release.yml" in part
 
 
+def test_cli_lists_the_pelican_digest_and_verification(tmp_path):
+    image = "ghcr.io/nodvard/deck-pelican"
+    digest = "sha256:" + "56" * 32
+    assert assets.main(["files", "--version", VERSION, "--image", IMAGE, "--digest", DIGEST, "--out", str(tmp_path),
+                        "--pelican-image", image, "--pelican-digest", digest]) == 0
+    part = (tmp_path / assets.SECTION_NAME).read_text(encoding="utf-8")
+    assert f"| pelican | `{image}@{digest}` |" in part
+    assert f"/releases/download/v{VERSION}/pelican.sigstore.json" in part
+    assert "<pelican|updater>-linux-" in part
+    assert f"docker buildx imagetools inspect {image}:{VERSION}" in part
+    assert f"gh attestation verify oci://{image}@{digest}" in part
+
+
 @pytest.mark.parametrize("extra", [
     ["--deck-image", "ghcr.io/nodvard/deck"],
     ["--dock-digest", DIGEST],
     ["--deck-image", "ghcr.io/nodvard/deck", "--deck-digest", "sha256:falsch"],
     ["--dock-image", "ghcr.io/nodvard/dock:1", "--dock-digest", DIGEST],
+    ["--pelican-image", "ghcr.io/nodvard/deck-pelican"],
     ["--repository", "nodvard/deck\nanderes"],
 ])
 def test_incomplete_or_invalid_provenance_input_writes_nothing(tmp_path, extra):
@@ -150,11 +199,11 @@ def test_incomplete_or_invalid_provenance_input_writes_nothing(tmp_path, extra):
     assert not out.exists()
 
 
-def test_main_writes_all_four_files(tmp_path):
+def test_main_writes_all_release_files(tmp_path):
     out = tmp_path / "release"
     assert assets.main(["files", "--version", VERSION, "--image", IMAGE, "--digest", DIGEST, "--out", str(out)]) == 0
     assert sorted(p.name for p in out.iterdir()) == sorted(
-        [assets.COMPOSE_NAME, assets.SECTION_NAME, assets.NOTES_NAME, assets.TITLE_NAME]
+        [assets.COMPOSE_NAME, assets.INSTALLER_NAME, assets.SECTION_NAME, assets.NOTES_NAME, assets.TITLE_NAME]
     )
     assert f"image: {IMAGE}@{DIGEST}" in (out / assets.COMPOSE_NAME).read_text(encoding="utf-8")
     assert (out / assets.NOTES_NAME).read_text(encoding="utf-8").endswith((out / assets.SECTION_NAME).read_text(encoding="utf-8"))

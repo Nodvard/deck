@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from http import HTTPStatus
 import asyncio
+import re
 import time
+from collections.abc import Awaitable, Callable
+from functools import partial
+from http import HTTPStatus
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -24,6 +27,7 @@ from nodvard_sdk import (
     Refresh,
     WidgetSpec,
 )
+from nodvard_sdk._system_warning_settings import AlarmRulesIn
 from nodvard_sdk.capabilities import HostProvider
 from nodvard_sdk.errors import error_message
 from pydantic import BaseModel, ConfigDict, Field
@@ -36,8 +40,12 @@ from .actions import (
     is_restartable,
     needs_dashboard_check,
 )
-from .live import LIVE_SCRIPT, metrics_from_live, parse_live
-from .demo import is_demo_host, live_info as demo_live_info, system_info as demo_system_info
+from .alarm import host_rule_overrides, rules_for
+from .demo import is_demo_host
+from .demo import live_info as demo_live_info
+from .demo import system_info as demo_system_info
+from .dienste import UNIT_PATTERN, DiensteJobSpec, interval_min, selected_units
+from .live import BOOT_TIME_SCRIPT, LIVE_SCRIPT, metrics_from_live, parse_boot_sample, parse_live
 from .sysinfo import SCRIPT, apply_thresholds, parse_system_info, summary_findings
 from .warnung import (
     DEFAULT_DISK_PERCENT,
@@ -47,8 +55,10 @@ from .warnung import (
     global_temp_limit,
     own_temp_limit,
     own_temp_limits,
+    pending_metric_alarms,
     run_warnungen,
     temp_limit,
+    warn_host_is_skipped,
 )
 
 # Das Lesende läuft über `ctx.exec.run()` und braucht deshalb `hosts.execute`; schreibend ist nur „Dienst neu starten“
@@ -116,6 +126,8 @@ async def apply_provider_updates(
                 return
             info["updates"] = [{"package": name, "security": name in ssh_security} for name in packages]
             info.pop("updates_error", None)
+            if getattr(packages, "note", None):
+                info["updates_error"] = packages.note
         if ssh_security:
             info["ssh_security_updates"] = list(ssh_security)
         return
@@ -189,7 +201,7 @@ def widget_row(host: Any, info: dict[str, Any] | None, error: str | None) -> dic
 
 
 class SshMetricsProvider:
-    """Messwerte für Linux-Server ohne eigenen Anbieter: ein SSH-Aufruf mit dem Live-Skript (etwa 1 s wegen der Raten)."""
+    """Messwerte für Linux-Server mit SSH-Zugang, auch für Gäste beim Anbieter."""
     # Live-Ansicht, Live-Ringe der Server-Seite und der Verlaufs-Sammler des Kerns teilen sich eine kurz
     # zwischengespeicherte Messung, statt den Server mehrfach parallel abzufragen.
 
@@ -202,7 +214,14 @@ class SshMetricsProvider:
         self._locks: dict[str, asyncio.Lock] = {}
 
     async def supports(self, host: Any) -> bool:
-        return host.os_family == "linux" and bool(host.has_credential)
+        return (
+            host.os_family == "linux" and (
+                is_demo_host(host) or (
+                    bool(host.has_credential)
+                    and getattr(host, "credential_kind", None) in (None, "ssh_key", "ssh_password")
+                )
+            )
+        )
 
     async def metric_names(self) -> list[str]:
         return [
@@ -213,6 +232,10 @@ class SshMetricsProvider:
         ]
 
     async def live(self, host: Any, *, max_age_s: float | None = None) -> dict[str, Any]:
+        if is_demo_host(host):
+            if host.status.value != "up":
+                raise ConnectionRefusedError("Beispiel-Server ist offline oder ausgeschaltet.")
+            return demo_live_info(host)
         max_age = self._LIVE_CACHE_S if max_age_s is None else max_age_s
         lock = self._locks.setdefault(host.id, asyncio.Lock())
         async with lock:  # gleichzeitige Leser warten auf dieselbe Messung
@@ -227,8 +250,27 @@ class SshMetricsProvider:
             self._cache[host.id] = (time.monotonic(), live)
             return live
 
+    async def boot_sample(self, host: Any) -> tuple[float | None, float | None] | None:
+        result = await self._ctx.exec.run(host, BOOT_TIME_SCRIPT, timeout_s=10)
+        if result.exit_code != 0:
+            return None
+        return parse_boot_sample(result.stdout, host)
+
     async def sample(self, host: Any) -> dict[str, float]:
-        return metrics_from_live(await self.live(host, max_age_s=self._SAMPLE_CACHE_S))
+        if switched_off(host):
+            return {}
+        live = await self.live(host, max_age_s=self._SAMPLE_CACHE_S)
+        values = metrics_from_live(live)
+        if (started := live.get("boot_time_s")) is not None:
+            values["boot_time_s"] = float(started)
+        if (uptime := live.get("boot_uptime_s")) is not None:
+            values["boot_uptime_s"] = uptime
+        return values
+
+    def sample_demo(self, host: Any) -> dict[str, float]:
+        if host.os_family != "linux" or not is_demo_host(host) or host.status.value != "up":
+            return {}
+        return metrics_from_live(demo_live_info(host))
 
 
 class SystemFilePlaces:
@@ -257,20 +299,28 @@ def warn_interval_min(settings: dict[str, Any]) -> int:
 
 
 class _WarnJobSpec:
-    """Job für die Warnungen (Platte fast voll, Temperatur zu hoch); Zeitplan und Schalter kommen aus den Einstellungen."""
+    """Prüft Messwerte, Platten und Temperaturen nach dem eingestellten Zeitplan."""
 
     id = "warnung"
-    name = "Warnungen: Platte und Temperatur"
+    name = "Warnungen: Messwerte, Platte und Temperatur"
     params: dict[str, Any] = {}
 
-    def __init__(self, ctx: ExtensionContext, settings: dict[str, Any]) -> None:
+    def __init__(
+        self, ctx: ExtensionContext, settings: dict[str, Any], refresh: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         self._ctx = ctx
+        self._refresh = refresh
         interval = warn_interval_min(settings)
-        self.enabled = settings.get("warn_disk_enabled", True) is not False or settings.get("warn_temp_enabled", True) is not False
+        self.enabled = pending_metric_alarms(ctx) or any(settings.get(key, True) is not False for key in (
+            "warn_disk_enabled", "warn_temp_enabled", "warn_metrics_enabled",
+        ))
         self.schedule = f"*/{interval} * * * *" if self.enabled else _NEVER
 
     async def handler(self, **_: Any) -> dict[str, int]:
-        return await run_warnungen(self._ctx)
+        result = await run_warnungen(self._ctx)
+        if self._refresh is not None:
+            await self._refresh()
+        return result
 
 
 def _thresholds(settings: dict[str, Any], host_id: str) -> tuple[int, int]:
@@ -292,12 +342,38 @@ class _TempLimitIn(BaseModel):
     own_c: int | None = Field(..., ge=TEMP_LIMIT_MIN, le=TEMP_LIMIT_MAX, strict=True)
 
 
+class _ServicesIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    units: list[str] = Field(..., max_length=50)
+
+
 class Extension(NodvardExtension):
+    def __init__(self) -> None:
+        self._warn_job_lock = asyncio.Lock()
+        self._warn_schedule: str | None = None
+        self._stopped = False
+
+    async def _sync_warn_job(self, ctx: ExtensionContext, *, force: bool = False) -> None:
+        async with self._warn_job_lock:
+            if self._stopped:
+                return
+            spec = _WarnJobSpec(ctx, await ctx.settings.get(), partial(self._sync_warn_job, ctx))
+            if force or spec.schedule != self._warn_schedule:
+                await ctx.scheduler.register_job(spec)
+                self._warn_schedule = spec.schedule
+
     async def on_settings_changed(self, ctx: ExtensionContext, values: dict[str, Any]) -> None:
-        await ctx.scheduler.register_job(_WarnJobSpec(ctx, values))
+        await self._sync_warn_job(ctx, force=True)
+        await ctx.scheduler.register_job(DiensteJobSpec(ctx, values))
+
+    async def on_stop(self, ctx: ExtensionContext) -> None:
+        async with self._warn_job_lock:
+            self._stopped = True
 
     async def setup(self, ctx: ExtensionContext) -> None:
-        await ctx.scheduler.register_job(_WarnJobSpec(ctx, await ctx.settings.get()))
+        await self._sync_warn_job(ctx)
+        await ctx.scheduler.register_job(DiensteJobSpec(ctx, await ctx.settings.get()))
         metrics = SshMetricsProvider(ctx)
         ctx.capabilities.provide(metrics)
         ctx.capabilities.provide(SystemFilePlaces(ctx))
@@ -309,13 +385,15 @@ class Extension(NodvardExtension):
         widget_refresh = asyncio.Lock()
 
         async def _query(host: Any) -> dict[str, Any]:
+            if switched_off(host):
+                return off_row(host)
             if is_demo_host(host):
-                info = demo_system_info()
+                if host.status.value == "down":
+                    return widget_row(host, None, "Beispiel-Server ist offline")
+                info = demo_system_info(host)
                 apply_thresholds(info, *_thresholds(await ctx.settings.get(), host.id))
                 info["findings"] = summary_findings(info)
                 return widget_row(host, info, None)
-            if switched_off(host):
-                return off_row(host)
             try:
                 # Das äußere Zeitlimit (25 s) liegt über dem des SSH-Aufrufs (20 s), damit auch ein hängender
                 # Verbindungsaufbau endet.
@@ -368,12 +446,17 @@ class Extension(NodvardExtension):
                     "Hinterlege ihn unter Einstellungen → Server & Zugänge.",
                 )
             if is_demo_host(host):
-                return {**demo_live_info(), "host": {"id": host.id, "name": host.display_name or host.name}}
+                if host.status.value == "down":
+                    raise HTTPException(status_code=502, detail="Beispiel-Server ist offline oder ausgeschaltet.")
+                return {**demo_live_info(host), "host": {"id": host.id, "name": host.display_name or host.name}}
             try:
                 live = await metrics.live(host)
             except Exception as exc:  # noqa: BLE001 - dem Nutzer zeigen, nicht als 500 verstecken
                 raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Nicht erreichbar: {error_text(exc)}") from exc
-            return {**live, "host": {"id": host.id, "name": host.display_name or host.name}}
+            return {
+                **{key: value for key, value in live.items() if key != "boot_uptime_s"},
+                "host": {"id": host.id, "name": host.display_name or host.name},
+            }
 
         @router.get(
             "/hosts/{host_id}/info",
@@ -393,7 +476,9 @@ class Extension(NodvardExtension):
                     "Hinterlege ihn unter Einstellungen → Server & Zugänge.",
                 )
             if is_demo_host(host):
-                info = demo_system_info()
+                if host.status.value == "down":
+                    raise HTTPException(status_code=502, detail="Beispiel-Server ist offline oder ausgeschaltet.")
+                info = demo_system_info(host)
             else:
                 try:
                     result = await ctx.exec.run(host, SCRIPT, timeout_s=30)
@@ -423,6 +508,8 @@ class Extension(NodvardExtension):
         # ändern wie die übrigen Einstellungen mit `settings.write`.
         limit_read = APIRouter()
         limit_write = APIRouter()
+        service_watch_lock = asyncio.Lock()
+        host_not_found = {404: {"description": HTTPStatus.NOT_FOUND.phrase, "content": {"application/json": {}}}}
 
         async def _known_host(host_id: str) -> Any:
             host = await ctx.hosts.get(host_id)
@@ -430,29 +517,108 @@ class Extension(NodvardExtension):
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unbekannter Host.")
             return host
 
-        @limit_read.get("/hosts/{host_id}/temp-limit")
+        def _rules_out(settings: dict[str, Any], host_id: str | None = None) -> dict[str, Any]:
+            own = host_id is not None and host_id in host_rule_overrides(settings)
+            return {"rules": rules_for(settings, host_id), "own": own,
+                    "enabled": settings.get("warn_metrics_enabled", True) is not False}
+
+        @limit_read.get("/alarm-rules")
+        async def get_alarm_rules() -> dict[str, Any]:
+            return _rules_out(await ctx.settings.get())
+
+        @limit_read.get("/hosts/{host_id}/alarm-rules", responses=host_not_found)
+        async def get_host_alarm_rules(host_id: str) -> dict[str, Any]:
+            host = await _known_host(host_id)
+            return _rules_out(await ctx.settings.get(), host.id)
+
+        async def _orphaned_overrides(key: str) -> set[str]:
+            # Nur bereits gelesene Einträge prüfen. Inzwischen angelegte Server können neue Einträge speichern.
+            overrides = (await ctx.settings.get()).get(key)
+            if not isinstance(overrides, dict) or not overrides:
+                return set()
+            return overrides.keys() - {host.id for host in await ctx.hosts.list()}
+
+        async def _save_rules(payload: AlarmRulesIn, actor: Actor, host_id: str | None = None) -> dict[str, Any]:
+            values = {key: rule.model_dump() for key, rule in payload.rules.items()} if payload.rules is not None else None
+            key = "warn_metric_rules" if host_id is None else "warn_metric_by_host"
+            orphaned = await _orphaned_overrides(key) if host_id is not None else set()
+            previous: Any = None
+            saved: dict[str, Any] = {}
+
+            def change(current: Any, target_id: str | None = None) -> dict[str, Any]:
+                nonlocal previous, saved
+                previous = current
+                if target_id is None:
+                    saved = values or {}
+                    return saved
+                saved = {
+                    host: rules for host, rules in (current or {}).items() if host not in orphaned and host != target_id
+                }
+                if values is not None:
+                    saved[target_id] = values
+                return saved
+
+            if host_id is None:
+                await ctx.settings.update(key, change)
+            else:
+                host_id = await ctx.settings.update_for_host(key, host_id, change)
+                if host_id is None:
+                    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unbekannter Host.")
+            settings = await ctx.settings.get()
+            before = _rules_out({**settings, key: previous}, host_id)
+            out = _rules_out({**settings, key: saved}, host_id)
+            if before != out:
+                try:
+                    await ctx.audit.log(
+                        action="ext_system.alarm_rules_changed", outcome="success",
+                        target_type="host" if host_id else "extension", target_id=host_id or "system",
+                        detail={"before": before, "after": out}, actor=actor,
+                    )
+                except Exception:  # noqa: BLE001
+                    ctx.logger.warning("Protokolleintrag zu Alarm-Regeln fehlgeschlagen", exc_info=True)
+            return out
+
+        @limit_write.put("/alarm-rules")
+        async def set_alarm_rules(payload: AlarmRulesIn, actor: Actor = Depends(ctx.api.current_actor)) -> dict[str, Any]:  # noqa: B008
+            return await _save_rules(payload, actor)
+
+        @limit_write.put("/hosts/{host_id}/alarm-rules", responses=host_not_found)
+        async def set_host_alarm_rules(
+            host_id: str, payload: AlarmRulesIn, actor: Actor = Depends(ctx.api.current_actor),  # noqa: B008
+        ) -> dict[str, Any]:
+            return await _save_rules(payload, actor, host_id)
+
+        @limit_read.get("/hosts/{host_id}/temp-limit", responses=host_not_found)
         async def get_temp_limit(host_id: str) -> dict[str, Any]:
             """Ab welcher Temperatur dieser Server warnt: eigene Grenze (`own_c`, sonst null), allgemeine, gültige."""
             host = await _known_host(host_id)
             return _temp_limit_out(await ctx.settings.get(), host.id)
 
-        @limit_write.put("/hosts/{host_id}/temp-limit")
+        @limit_write.put("/hosts/{host_id}/temp-limit", responses=host_not_found)
         async def set_temp_limit(
             host_id: str, payload: _TempLimitIn, actor: Actor = Depends(ctx.api.current_actor),  # noqa: B008
         ) -> dict[str, Any]:
             """Setzt die eigene Grenze dieses Servers; `own_c: null` nimmt sie heraus (dann gilt die allgemeine)."""
-            host = await _known_host(host_id)
+            orphaned = await _orphaned_overrides("warn_temp_by_host")
+            before = None
+            saved: dict[str, int] = {}
+
+            def change(current: Any, target_id: str) -> dict[str, int]:
+                nonlocal before, saved
+                limits = own_temp_limits({"warn_temp_by_host": current})
+                before = limits.get(target_id)
+                saved = {k: v for k, v in limits.items() if k not in orphaned and k != target_id}
+                if payload.own_c is not None:
+                    saved[target_id] = payload.own_c
+                return saved
+
+            target_id = await ctx.settings.update_for_host("warn_temp_by_host", host_id, change)
+            if target_id is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unbekannter Host.")
             settings = await ctx.settings.get()
-            before = own_temp_limit(settings, host.id)
-            known = {h.id for h in await ctx.hosts.list()}
-            # Grenzen gelöschter Server fallen beim nächsten Speichern mit heraus.
-            by_host = {k: v for k, v in own_temp_limits(settings).items() if k in known and k != host.id}
-            if payload.own_c is not None:
-                by_host[host.id] = payload.own_c
-            await ctx.settings.set({**settings, "warn_temp_by_host": by_host})
-            out = _temp_limit_out(await ctx.settings.get(), host.id)
+            out = _temp_limit_out({**settings, "warn_temp_by_host": saved}, target_id)
             if out["own_c"] != before:
-                await _audit_temp_limit(host.id, before, out, actor)
+                await _audit_temp_limit(target_id, before, out, actor)
             return out
 
         async def _audit_temp_limit(host_id: str, before: int | None, out: dict[str, Any], actor: Actor) -> None:
@@ -463,6 +629,55 @@ class Extension(NodvardExtension):
                 )
             except Exception:  # noqa: BLE001 - die gespeicherte Grenze gilt auch ohne Protokollzeile
                 ctx.logger.warning("Protokolleintrag zur Temperaturgrenze von %s fehlgeschlagen", host_id, exc_info=True)
+
+        @limit_read.get(
+            "/hosts/{host_id}/service-watch",
+            responses={404: {"description": HTTPStatus.NOT_FOUND.phrase, "content": {"application/json": {}}}},
+        )
+        async def get_service_watch(host_id: str) -> dict[str, Any]:
+            host = await _known_host(host_id)
+            settings = await ctx.settings.get()
+            return {"units": selected_units(settings).get(host.id, []),
+                    "enabled": settings.get("warn_services_enabled", True) is not False,
+                    "interval_min": interval_min(settings),
+                    "excluded": warn_host_is_skipped(host, settings.get("warn_skip_hosts") or [])}
+
+        @limit_write.put(
+            "/hosts/{host_id}/service-watch",
+            responses={code: {"description": HTTPStatus(code).phrase, "content": {"application/json": {}}}
+                       for code in (400, 404)},
+        )
+        async def set_service_watch(
+            host_id: str, payload: _ServicesIn, actor: Actor = Depends(ctx.api.current_actor),  # noqa: B008
+        ) -> dict[str, Any]:
+            host = await _known_host(host_id)
+            if host.os_family != "linux":
+                raise HTTPException(status_code=400, detail="Dienstprüfungen gibt es nur für Linux-Server.")
+            if any(re.fullmatch(UNIT_PATTERN, unit) is None for unit in payload.units):
+                raise HTTPException(status_code=422, detail="Bitte Dienstnamen wie nginx.service eingeben.")
+            units = sorted(set(payload.units))
+            before: list[str] = []
+
+            def update_selection(raw: Any) -> dict[str, Any]:
+                nonlocal before
+                by_host = raw if isinstance(raw, dict) else {}
+                before = selected_units({"warn_services_by_host": by_host}).get(host.id, [])
+                updated = {key: value for key, value in by_host.items() if key in known}
+                updated[host.id] = units
+                return updated
+
+            async with service_watch_lock:
+                known = {h.id for h in await ctx.hosts.list()}
+                await ctx.settings.update("warn_services_by_host", update_selection)
+                if before != units:
+                    try:
+                        await ctx.audit.log(
+                            action="ext_system.service_watch_changed", outcome="success", target_type="host",
+                            target_id=host.id, detail={"units_before": before, "units": units}, actor=actor,
+                        )
+                    except Exception:
+                        ctx.logger.warning("Protokolleintrag zur Dienstauswahl von %s fehlgeschlagen", host.id, exc_info=True)
+                return await get_service_watch(host.id)
 
         ctx.api.include_router(limit_read, permission="hosts.read")
         ctx.api.include_router(limit_write, permission="settings.write")

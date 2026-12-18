@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from ..core import ssh
+from ..core.demo_seed import still_demo_hosts
 from ..db import utcnow
 from ..db.session import session_scope
 from ..ext.root_helpers import RootHelperFile
@@ -156,13 +157,14 @@ def stale_helpers(helpers: Sequence[RootHelperFile], seen: Mapping[str, Any]) ->
 
 def usable(helper: RootHelperFile, item: Any) -> bool:
     """Ob das Modul über dieses Skript root bekommt, sofern sudo es erlaubt: Nur root kann es ändern, und es ist das
-    mitgelieferte oder, bei `calls_any_version`, eine lesbar ältere Fassung. „Verbindung prüfen“ und der Job urteilen
+    mitgelieferte oder eine lesbar ältere Fassung mit mindestens teilweise kompatiblen Aufrufen. „Verbindung prüfen“ und der Job urteilen
     beide hiermit."""
     if item is None or not item.present or not item.owner_ok:
         return False
     if item.sha256 == helper.sha256:
         return True
-    return helper.calls_any_version and item.version is not None and item.version < helper.version
+    older = item.version is not None and 0 < item.version < helper.version
+    return older and bool(helper.calls_any_version or helper.features_since)
 
 
 def still_used(
@@ -244,22 +246,33 @@ class Hint:
     """Anzeigenamen der Module aus `modules`, die ohne ihr Skript auch mit der vollen Regel kein root haben."""
     full_rule_removable: bool = False
     """Die volle sudo-Regel ist dort nicht nötig, die Skripte reichen (`modules` kann dann leer sein)."""
+    example_note: str | None = None
 
 
 async def current_hints(
     session: AsyncSession, helpers_for: Callable[[Host], Sequence[RootHelperFile]],
     helpers_suffice: Callable[[Host], bool] = lambda _host: True,
 ) -> list[Hint]:
-    """Die offenen Hinweise, nur aus dem Merker. Ein Modul, das inzwischen aus ist, zählt nicht mehr mit; die unnötige
-    volle Regel nur, solange jedes Modul mit root-Bedarf ein Skript hat (`helpers_suffice`) und sie nicht gewollt
-    ist."""
+    """Liest offene Hinweise aus dem Prüfmerker und aus den Beispieldaten."""
     state: dict[str, Any] = dict(await settings_service.get_global(session, KEY_STATE, {}) or {})
+    hints: list[Hint] = []
+    for host in await still_demo_hosts(session):
+        metadata = host.host_metadata or {}
+        note = metadata.get("demo_note")
+        if (
+            host.enabled and host.os_family == "linux"
+            and _entry(state, host.id) is None
+            and metadata.get("demo_helper") in ("missing", "outdated") and isinstance(note, str)
+        ):
+            hints.append(Hint(
+                host_id=host.id, host_name=host.display_name or host.name, modules=[], checked_at=host.created_at,
+                example_note=note,
+            ))
     if not state:
-        return []
+        return hints
     hosts = (
         await session.execute(select(Host).where(Host.id.in_(list(state))).options(selectinload(Host.tags)))
     ).scalars().all()
-    hints: list[Hint] = []
     for host in sorted(hosts, key=lambda h: (h.display_name or h.name).lower()):
         entry = _entry(state, host.id) or {}
         stale = entry.get("stale") or {}

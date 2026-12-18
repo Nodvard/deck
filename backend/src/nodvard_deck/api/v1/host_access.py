@@ -8,7 +8,7 @@ from typing import Annotated, Any
 
 import asyncssh
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from nodvard_sdk import HostRequirementSpec
 from pydantic import BaseModel, Field, SecretStr, field_validator
 from sqlalchemy import select
@@ -24,14 +24,14 @@ from ...models import Host, HostCredential, KnownHostKey, User
 from ...services import audit as audit_service
 from ...services import extensions as extensions_service
 from ...services import helper_hints as helper_hints_service
-from ...services import host_check, host_setup, one_time_password
+from ...services import host_check, host_setup, one_time_password, session_guard, setup_links
 from ...services import hosts as hosts_service
 from ...services.host_check import ConnectionCheckOut
 from ...services.host_setup import GROUP_RE, SetupError
 from ..deps import SessionDep, SettingsDep, require_permission
-from ..models import RequestModel
-from ..responses import error_responses
 from ..errors import CodedHTTPException
+from ..models import RequestModel
+from ..responses import error_responses, file_responses
 from .auth import confirm_stored_secret_change
 from .hosts import (
     CredentialOut,
@@ -259,6 +259,16 @@ class SetupOut(BaseModel):
     """Ob der Befehl eine vorhandene volle Regel von Nodvard Deck entfernt (nur ohne `full_sudo`)."""
     helpers: list[SetupHelperOut] = Field(default_factory=list)
     """Die Hilfsskripte, die der Befehl mitbringt (nur mit `sudo`), samt Text: Im Befehl stehen sie base64-kodiert."""
+    short_command: str | None = None
+    """Der kurze Befehl in einer Zeile (curl): lädt `one_liner` als Skript von Nodvard Deck, prüft dessen SHA-256-Summe
+    und führt es erst dann aus. `None` ohne Adresse, unter der der Server Deck erreicht; warum, steht in
+    `short_command_note`."""
+    short_command_wget: str | None = None
+    """Derselbe kurze Befehl mit wget statt curl."""
+    short_command_note: str | None = None
+    """Warum es keinen kurzen Befehl gibt (nur ohne `short_command`)."""
+    short_command_expires_in_s: int | None = None
+    """So viele Sekunden lädt der kurze Befehl das Skript, danach antwortet die Adresse mit 404."""
 
 
 def _split_groups(raw: list[str] | None) -> list[str]:
@@ -407,27 +417,74 @@ def _notes(prepared: _PreparedSetup, settings: Settings) -> list[str]:
 async def credential_setup(
     host_id: str,
     credential_id: str,
+    request: Request,
     session: SessionDep,
     settings: SettingsDep,
-    _user: WriteUser,
+    user: WriteUser,
     sudo: bool = False,
     groups: Annotated[list[str] | None, Query()] = None,
     full_sudo: bool = False,
     drop_full_rule: bool = False,
+    base: Annotated[str | None, Query(max_length=300)] = None,
 ) -> SetupOut:
-    """Der Befehl, den man auf dem Server ausführt, damit sich Nodvard Deck mit diesem Schlüssel anmelden kann. `groups`
-    sind Wünsche (`?groups=docker` oder `?groups=a,b`), eingetragen werden nur Gruppen, die Erweiterungen verlangen;
-    `full_sudo` wünscht zu `sudo` die volle Regel, `drop_full_rule` entfernt sie. Ändert nichts, daher GET."""
+    """Der Befehl, mit dem man diesen Schlüssel auf dem Server einrichtet; `groups` sind Wünsche, eingetragen werden nur
+    Gruppen, die Erweiterungen verlangen. Mit `base` oder `NODVARD_DECK_PUBLIC_URL` legt der Aufruf den Befehl
+    zusätzlich 30 Minuten als Skript für den kurzen Befehl ab (`GET /einrichtung/{token}`)."""
     prepared = await _prepare_setup(
         session, settings, host_id, credential_id, sudo=sudo, groups=groups, full_sudo=full_sudo,
         drop_full_rule=drop_full_rule,
     )
     username = prepared.credential.username
+    short: tuple[str, str] | None = None
+    deck_base, short_note = setup_links.choose_base(settings.public_url, base)
+    if deck_base is not None:
+        token, link = setup_links.get_registry().create(
+            host_id=prepared.host.id, credential_id=prepared.credential.id, secret_id=prepared.credential.secret_id,
+            user_id=user.id, login_id=getattr(request.state, "login_id", None),
+            stamp=session_guard.credential_stamp(user), body=(prepared.one_liner + "\n").encode(),
+        )
+        short = host_setup.short_setup_commands(f"{deck_base}{setup_links.ROUTE}{token}", link.sha256)
+    elif short_note is not None:
+        short_note = short_note.replace("Nodvard Deck", of(settings).product_name)
     return SetupOut(
         username=username, public_key=prepared.info.public_key, fingerprint=prepared.info.fingerprint,
         one_liner=prepared.one_liner, script=prepared.script, notes=_notes(prepared, settings), groups=prepared.groups,
         sudo=prepared.sudo, full_sudo=prepared.full_sudo, drop_full_rule=prepared.drop_full_rule,
         helpers=[SetupHelperOut.from_file(h) for h in prepared.helpers],
+        short_command=short[0] if short else None, short_command_wget=short[1] if short else None,
+        short_command_note=None if short else short_note,
+        short_command_expires_in_s=setup_links.LINK_TTL_S if short else None,
+    )
+
+
+_SCRIPT_NOT_FOUND = "Nicht gefunden."
+
+
+@router.get(
+    "/einrichtung/{token}",
+    response_class=Response,
+    responses={**error_responses(404, 507), **file_responses("text/plain")},
+)
+async def setup_script(token: str, session: SessionDep) -> Response:
+    """Das Einrichtungsskript für den kurzen Befehl, ohne Anmeldung, weil das Token die Berechtigung ist. Passen Frist,
+    Server, Zugang, Schlüssel, Anmeldung oder `hosts.write` nicht mehr, antwortet die Route mit 404, gleich aus welchem
+    Grund."""
+    link = setup_links.get_registry().get(token)
+    if link is not None:
+        credential = await session.get(HostCredential, link.credential_id)
+        watch = session_guard.SessionWatch(user_id=link.user_id, stamp=link.stamp, login_id=link.login_id)
+        if (
+            credential is None or credential.host_id != link.host_id or credential.secret_id != link.secret_id
+            or await session.get(Host, link.host_id) is None
+            or await watch.ended_reason(session, permission="hosts.write") is not None
+        ):
+            link = None
+    if link is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_SCRIPT_NOT_FOUND)
+    log.info("host_setup_script_fetched host=%s credential=%s", link.host_id, link.credential_id)
+    return Response(
+        content=link.body, media_type="text/plain; charset=utf-8",
+        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
     )
 
 
@@ -436,19 +493,11 @@ _LOGIN_USER_ERROR = (
 )
 
 
-class SetupWithPasswordIn(RequestModel):
+class PasswordLoginIn(RequestModel):
     login_user: str = "root"
     """Das Konto für die EINE Anmeldung (root oder ein Konto mit sudo), nicht der Benutzer des Zugangs."""
     password: SecretStr
     """Wird einmal benutzt und nie gespeichert, protokolliert oder zurückgegeben."""
-    sudo: bool = False
-    """Wie `GET .../setup`: root ohne Passwort für den Benutzer des Zugangs einrichten."""
-    full_sudo: bool = False
-    """Wie `GET .../setup`: zu `sudo` die volle Regel statt nur der Regeln der Hilfsskripte."""
-    drop_full_rule: bool = False
-    """Wie `GET .../setup`: eine vorhandene volle Regel von Nodvard Deck entfernen."""
-    groups: list[str] = Field(default_factory=list, max_length=20)
-    """Wie `GET .../setup`: nur Gruppen, die Erweiterungen für diesen Server verlangen, werden eingetragen."""
     sudo_password_same: bool = True
     """Nur ohne root: sudo bekommt dasselbe Passwort (über die Standardeingabe, nie in der Befehlszeile).
     `false`: `sudo -n`, geht nur, wenn das Konto sudo ohne Passwort darf."""
@@ -476,6 +525,126 @@ class SetupWithPasswordIn(RequestModel):
         except UnicodeEncodeError:
             raise ValueError("Das Passwort enthält ein Zeichen, das sich nicht senden lässt.") from None
         return value
+
+
+class SetupWithPasswordIn(PasswordLoginIn):
+    sudo: bool = False
+    """Wie `GET .../setup`: root ohne Passwort für den Benutzer des Zugangs einrichten."""
+    full_sudo: bool = False
+    """Wie `GET .../setup`: zu `sudo` die volle Regel statt nur der Regeln der Hilfsskripte."""
+    drop_full_rule: bool = False
+    """Wie `GET .../setup`: eine vorhandene volle Regel von Nodvard Deck entfernen."""
+    groups: list[str] = Field(default_factory=list, max_length=20)
+    """Wie `GET .../setup`: nur Gruppen, die Erweiterungen für diesen Server verlangen, werden eingetragen."""
+
+
+class HelperUpdateTarget(RequestModel):
+    address: str
+    port: int
+    known_keys: dict[str, str]
+    """Bestätigte Server-Schlüssel als Schlüsseltyp und Fingerabdruck."""
+    credential_id: str | None = None
+    username: str | None = None
+
+
+async def helper_update_targets(session: SessionDep, host_ids: list[str]) -> dict[str, HelperUpdateTarget]:
+    if not host_ids:
+        return {}
+    rows = await session.execute(
+        select(
+            Host.id, Host.address, HostCredential.port, HostCredential.id, HostCredential.username,
+            KnownHostKey.key_type, KnownHostKey.fingerprint,
+        )
+        .join(HostCredential, HostCredential.host_id == Host.id)
+        .outerjoin(KnownHostKey, KnownHostKey.host_id == Host.id)
+        .where(Host.id.in_(host_ids), HostCredential.is_default.is_(True), HostCredential.kind.in_(_SSH_CREDENTIAL_KINDS))
+    )
+    targets: dict[str, HelperUpdateTarget] = {}
+    for host_id, address, port, credential_id, username, key_type, fingerprint in rows:
+        if host_id not in targets:
+            targets[host_id] = HelperUpdateTarget(
+                address=address, port=port, known_keys={}, credential_id=credential_id, username=username,
+            )
+        if key_type is not None:
+            targets[host_id].known_keys[key_type] = fingerprint
+    return targets
+
+
+class HelperUpdateIn(PasswordLoginIn):
+    host_ids: list[str] = Field(min_length=1, max_length=50)
+    targets: dict[str, HelperUpdateTarget] = Field(default_factory=dict, max_length=50)
+    """Das bei der Auswahl bestätigte SSH-Ziel je Host-ID."""
+
+
+class HelperUpdateOut(BaseModel):
+    host_id: str
+    updated: bool
+    detail: str
+
+
+@router.post(
+    "/hosts/helpers/update", dependencies=[Depends(require_permission("hosts.execute"))],
+    responses=error_responses(401, 403, 422, 507),
+)
+async def update_host_helpers(
+    payload: HelperUpdateIn, session: SessionDep, settings: SettingsDep, user: WriteUser,
+) -> list[HelperUpdateOut]:
+    results = []
+    for host_id in dict.fromkeys(payload.host_ids):
+        host = await session.get(Host, host_id)
+        expected = payload.targets.get(host_id)
+        detail = "Server fehlt oder ist kein eingeschalteter Linux-Server."
+        updated = False
+        if host is not None and host.enabled and host.os_family == "linux":
+            credential = await hosts_service.default_credential(session, host.id)
+            helpers = root_helpers_for(host)
+            if credential is None or not credential.kind.startswith("ssh") or not helpers:
+                detail = "SSH-Zugang oder Hilfsskripte fehlen."
+            else:
+                try:
+                    if expected is None:
+                        raise SetupError("Bitte bestätige zuerst das SSH-Ziel. Dein Passwort wurde nicht gesendet.")
+                    if (host.address, credential.port, credential.id, credential.username) != (
+                        expected.address, expected.port, expected.credential_id, expected.username,
+                    ):
+                        raise one_time_password.PasswordUseError("target_changed")
+                    script = host_setup.build_helper_update_script(credential.username, helpers)
+                    as_root = payload.login_user == "root"
+                    with_password = not as_root and payload.sudo_password_same
+                    command, stdin = host_setup.remote_setup_command(
+                        script, as_root=as_root, sudo_with_password=with_password,
+                    )
+                    started = utcnow()
+                    remote = await one_time_password.run_once(
+                        session, host=host, port=credential.port, user_id=user.id, login_user=payload.login_user,
+                        password=payload.password, command=command, stdin_payload=stdin,
+                        password_on_stdin=with_password, connect_timeout_s=settings.ssh_connect_timeout_s,
+                        flags=host_setup.SETUP_FLAGS, expected_keys=expected.known_keys,
+                        extract=lambda stdout, username=credential.username, offered=helpers: host_setup.helper_update_record(
+                            stdout, user=username, helpers=offered,
+                        ),
+                    )
+                    run = host_setup.evaluate_setup_run(
+                        remote.exit_status, remote.stdout, remote.stderr, via_sudo=not as_root,
+                        sudo_with_password=with_password, flags=remote.flags, long_command=bool(stdin),
+                    )
+                    updated = run.outcome == "ok"
+                    detail = "Hilfsskripte aktualisiert." if updated else " ".join([run.reason, *run.messages])
+                    if updated:
+                        current = await session.get(Host, host_id, populate_existing=True)
+                        if current is not None and (await helper_update_targets(session, [host_id])).get(host_id) == expected:
+                            if remote.extracted and remote.extracted["sudoers"]:
+                                hosts_service.record_setup_run(current, started, record=remote.extracted)
+                            await helper_hints_service.record(session, host_id, None)
+                except (one_time_password.PasswordUseError, SetupError) as exc:
+                    detail = str(exc)
+        await audit_service.log(
+            session, actor_type="user", actor_id=user.id, action="host.helpers_updated",
+            outcome="success" if updated else "failure", target_type="host", target_id=host_id,
+        )
+        await session.commit()
+        results.append(HelperUpdateOut(host_id=host_id, updated=updated, detail=detail))
+    return results
 
 
 class SetupWithPasswordOut(BaseModel):
@@ -751,7 +920,7 @@ async def check_connection(
     try:
         result = await host_check.run_check(
             session, settings, host, credential, [(e, spec) for e, spec in matching_requirements(host)],
-            user_id=user.id, helpers=root_helpers_for(host),
+            user_id=user.id, helpers=root_helpers_for(host), refresh_os_update=True,
         )
     except host_check.CheckRefused as exc:
         headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None

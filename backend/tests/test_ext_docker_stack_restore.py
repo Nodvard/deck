@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -494,7 +495,7 @@ async def test_an_update_whose_backup_broke_off_leaves_a_backup_that_says_what_i
     (b'["shop_data"]', 0o100600, "ist beschädigt"),
     (b'{"volumes": ["a;b"]}', 0o100600, "ist beschädigt"),
     (b"\xff", 0o100600, "ist beschädigt"),
-    (b'{"volumes": ["shop_data"]}' + b" " * 70 * 1024, 0o100600, "ist beschädigt"),
+    (b'{"volumes": ["shop_data"]}' + b" " * (1024 * 1024), 0o100600, "ist beschädigt"),
     (b"", 0o120777, "ließ sich nicht lesen (keine normale Datei)"),
 ], ids=["abgeschnitten", "kein-array", "keine-zuordnung", "ungueltig", "kein-utf8", "zu-gross", "verweis"])
 async def test_a_contents_list_that_cannot_be_read_is_never_complete(tmp_path, monkeypatch, content, mode, says):
@@ -514,7 +515,7 @@ def test_the_contents_list_format():
     assert sb.parse_contents(sb.contents(["shop_data", "shop.cache-2"])) == ["shop_data", "shop.cache-2"]
     with pytest.raises(ValueError):
         sb.contents(["a;b"])
-    padded = b'{"volumes": ["shop_data"]}' + b" " * sb.MAX_CONTENTS_BYTES
+    padded = b'{"volumes": ["shop_data"]}' + b" " * sb.MAX_READ_CONTENTS_BYTES
     for raw in (b'["shop_data"]', b'{"volumes": "shopdata"}', b'{"volumes": [1]}', b'{"volumes": ["a;b"]}', b"{}", b"", padded):
         assert sb.parse_contents(raw) is None, raw[:30]
 
@@ -1442,6 +1443,68 @@ async def test_restore_through_the_gate(client, docker_on, monkeypatch):
     assert bad_volume.status_code == 400 and bad_volume.json()["detail"] == "Ungültiger Name eines Volumes."
     bad_stack = await client.get(f"/api/v1/ext/docker/hosts/{docker_on.host}/stacks/Shop!/backups", headers=docker_on.owner)
     assert bad_stack.status_code == 400 and bad_stack.json()["detail"] == "Ungültiger Stack-Name."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [256, 257])
+async def test_restore_proposal_accepts_up_to_256_volumes_of_a_large_backup(client, docker_on, monkeypatch, count):  # noqa: F811
+    from test_ext_docker_stack_update import _adopted
+
+    docker = await _adopted(client, docker_on, monkeypatch)
+    volumes = [f"shop_data{n:03}" for n in range(count)]
+    docker.mounts["web"] = volumes
+    sftp = docker_on.exec.sftp_server
+    _backup(sftp, files=[f"{v}.tar.gz" for v in volumes])
+    sftp.files[f"{FOLDER}/inhalt.json"] = json.dumps({"volumes": volumes}).encode()
+    base = f"/api/v1/ext/docker/hosts/{docker_on.host}/stacks/shop/backups"
+    listing = await client.get(base, headers=docker_on.owner)
+    assert listing.status_code == 200, listing.text
+    selected = [volume["name"] for volume in listing.json()["backups"][0]["volumes"] if volume["restorable"]]
+    assert selected == volumes
+    if count > 256:
+        rejected = await client.post(f"{base}/{STAMP}/restore", json={"volumes": selected}, headers=docker_on.owner)
+        assert rejected.status_code == 422
+        selected = selected[1:]
+    proposed = await client.post(f"{base}/{STAMP}/restore", json={"volumes": selected}, headers=docker_on.owner)
+    assert proposed.status_code == 202, proposed.text
+    action = await client.get(f"/api/v1/actions/{proposed.json()['action_id']}", headers=docker_on.owner)
+    assert action.json()["payload"]["volumes"] == selected
+
+
+@pytest.mark.asyncio
+async def test_existing_large_manifest_lists_missing_archives(tmp_path, monkeypatch):
+    env = await _env(tmp_path, monkeypatch)
+    _backup(env.sftp)
+    names = [f"volume{n:03}{'x' * 244}" for n in range(257)]
+    raw = json.dumps({"volumes": ["shop_data", *names]}).encode()
+    assert len(raw) > 64 * 1024
+    env.sftp.files[f"{FOLDER}/inhalt.json"] = raw
+    [backup] = (await env.restore.backups(env.host, env.stack))["backups"]
+    assert backup["contents_error"] is None
+    assert backup["missing"] == names
+
+
+def test_oversized_manifest_is_rejected_when_writing():
+    from nodvard_deck_ext_docker.stack_backup import contents
+
+    volumes = [f"volume{n:03}{'x' * 246}" for n in range(254)]
+    with pytest.raises(ValueError, match="Inhaltsliste"):
+        contents(volumes)
+
+
+@pytest.mark.asyncio
+async def test_restore_executor_processes_all_volumes_of_a_large_backup(tmp_path, monkeypatch):
+    from nodvard_deck_ext_docker.stack_backup import contents
+
+    volumes = [f"shop_data{n:02}" for n in range(41)]
+    env = await _env(tmp_path, monkeypatch, used_by={v: ["shop-web-1"] for v in volumes})
+    env.docker.mounts["web"] = volumes
+    _backup(env.sftp, files=[f"{v}.tar.gz" for v in volumes])
+    env.sftp.files[f"{FOLDER}/inhalt.json"] = contents(volumes)
+    restored = await env.executor.execute(_request(volumes=volumes))
+    assert restored.success, restored.error
+    assert env.checked == volumes
+    assert len(env.restored) == len(volumes)
 
 
 @pytest.mark.asyncio

@@ -7,6 +7,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+
+from extension_test_support import enable_module
 from fastapi.routing import APIRoute
 from httpx import ASGITransport, AsyncClient
 from nodvard_sdk.errors import error_message
@@ -126,7 +128,7 @@ async def test_extension_load_errors_do_not_store_exception_values(client, db_se
         return module
 
     monkeypatch.setattr(extensions.importlib, "import_module", load)
-    response = await client.post("/api/v1/extensions/hello-world/enable", headers=_auth_header(token))
+    response = await enable_module(client, "/api/v1/extensions/hello-world/enable", headers=_auth_header(token))
     assert response.status_code == 200
     assert response.json()["state"] == "error"
     ident = reference(response.json()["last_error"])
@@ -209,7 +211,7 @@ async def test_system_info_hides_remote_errors(client, db_session, test_settings
     token = await _bootstrap_owner(client)
     await _discover_real_hello_world(db_session, test_settings)
     headers = {"Authorization": f"Bearer {token}"}
-    enabled = await client.post("/api/v1/extensions/system/enable", headers=headers)
+    enabled = await enable_module(client, "/api/v1/extensions/system/enable", headers=headers)
     assert enabled.json()["state"] == "enabled"
     ctx = get_extension_runtime().loaded["system"].ctx
     host = SimpleNamespace(id="host", os_family="linux", has_credential=True, name="host", display_name="host")

@@ -163,11 +163,12 @@ async def test_the_places_come_from_the_state_the_service_list_already_read(ext)
     ctx = _ctx(host, outputs={"h1": _Result(_ps("web", "shop", "/srv/shop") + "\n" + _ps("kuma", "uptime-kuma", "/opt/kuma"))})
     catalog = ext.docker_caps.DockerServiceCatalog(ctx)
     await catalog.list_services()
-    assert len(ctx.exec.commands) == 1
+    catalog_commands = ctx.exec.commands.copy()
+    assert catalog_commands.count((host.id, ext.docker_caps.commands.ps_all())) == 1
 
     places = await ext.DockerFilePlaces(ctx, catalog).places_for_host("h1")
 
-    assert len(ctx.exec.commands) == 1  # kein zweiter Befehl auf dem Server
+    assert ctx.exec.commands == catalog_commands  # kein weiterer Befehl auf dem Server
     assert [(p.label, p.path, p.icon) for p in places] == [
         ("Docker: shop", "/srv/shop", "boxes"),
         ("Docker: uptime-kuma", "/opt/kuma", "boxes"),
@@ -200,13 +201,16 @@ async def test_an_old_state_survives_a_host_that_stops_answering(monkeypatch, ex
     ctx = _ctx(host, outputs={"h1": _Result(_ps("web", "shop", "/srv/shop"))})
     catalog = ext.docker_caps.DockerServiceCatalog(ctx)
     await catalog.list_services()
+    ctx.exec.commands.clear()
     monkeypatch.setattr(ext.docker_caps, "COMPOSE_DIRS_TTL_S", 0.0)  # der Stand gilt als zu alt, also wird neu gelesen
 
+    refresh = (host.id, ext.docker_caps.commands.ps_all())
     ctx.exec.outputs["h1"] = TimeoutError("keine Antwort")
     assert await catalog.compose_dirs(host) == {"shop": "/srv/shop"}
+    assert ctx.exec.commands == [refresh]
     ctx.exec.outputs["h1"] = _Result("", exit_code=1, stderr="Cannot connect to the Docker daemon")
     assert await catalog.compose_dirs(host) == {"shop": "/srv/shop"}
-    assert len(ctx.exec.commands) == 3
+    assert ctx.exec.commands == [refresh, refresh]
 
 
 @pytest.mark.asyncio

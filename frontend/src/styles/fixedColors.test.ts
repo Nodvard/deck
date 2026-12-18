@@ -13,9 +13,11 @@ const fs = (await import(/* @vite-ignore */ nodeFs)) as {
   readdirSync: (dir: string, options?: { recursive: boolean }) => string[];
   existsSync: (path: string) => boolean;
 };
+const nodeUrl = "node:" + "url";
+const { fileURLToPath } = (await import(/* @vite-ignore */ nodeUrl)) as { fileURLToPath: (url: URL) => string };
 // Über eine Variable: `new URL("…", import.meta.url)` mit festem Text schreibt Vite beim Bauen um.
 const testFile = import.meta.url;
-const root = decodeURIComponent(new URL("../../../", testFile).pathname);
+const root = fileURLToPath(new URL("../../../", testFile));
 
 const FORBIDDEN: { what: string; re: RegExp }[] = [
   { what: "Weiß oder Schwarz mit Deckkraft", re: /rgba?\(\s*(255\s*,\s*255\s*,\s*255|0\s*,\s*0\s*,\s*0)\s*[,)]/ },
@@ -46,6 +48,7 @@ function sourceFiles(): string[] {
   return dirs.flatMap((dir) =>
     fs
       .readdirSync(`${root}${dir}`, { recursive: true })
+      .map((file) => file.replaceAll("\\", "/"))
       .filter((f) => /\.tsx?$/.test(f) && !/\.test\.tsx?$/.test(f) && !/(^|\/)(preview|test)\//.test(f))
       .map((f) => `${dir}/${f}`),
   );

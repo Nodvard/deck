@@ -26,6 +26,7 @@ from ..core.backup.errors import (
     NotEnoughSpace,
     WrongSecret,
 )
+from ..core.byte_size import byte_limit_detail, format_bytes
 from ..db.session import session_scope
 from ..version import __version__
 from . import audit as audit_service
@@ -202,15 +203,15 @@ def _staged_view(meta: dict[str, Any], now: float | None = None) -> dict[str, An
 async def status(settings: Settings, scope: Scope | None) -> dict[str, Any]:
     """Stand für die Oberfläche: Vormerkung, Zwischenstand (nur für den Eigentümer), letztes Ergebnis."""
     layout = layout_for(settings)
-    await asyncio.to_thread(_sweep, layout)
-    pending = restore.read_pending(layout)
+    keep = {_inspect_active} if _inspect_active else frozenset()
+    pending = await asyncio.to_thread(restore.sweep_status, layout, keep=keep)
     staged = None
     if scope is not None:
         for rid in restore.list_ids(layout):
             meta = restore.read_meta(layout, rid)
             if meta and meta.get("scope") == scope.key:
                 staged = _staged_view(meta)
-    return {
+    body = {
         "pending": _pending_view(pending) if pending else None,
         "staged": staged,
         "result": _result_view(restore.read_result(layout)),
@@ -218,10 +219,9 @@ async def status(settings: Settings, scope: Scope | None) -> dict[str, Any]:
         "limits": limits_info(settings),
         "busy": _upload_active or _inspect_active is not None,
     }
-
-
-def _mb(value: int) -> str:
-    return f"{max(1, value // (1024 * 1024))} MB"
+    if settings.hosting == "pelican":
+        body["hosting"] = "pelican"
+    return body
 
 
 async def receive_upload(settings: Settings, scope: Scope, chunks: AsyncIterator[bytes], content_length: int | None) -> dict[str, Any]:
@@ -230,7 +230,7 @@ async def receive_upload(settings: Settings, scope: Scope, chunks: AsyncIterator
     layout = layout_for(settings)
     limit = settings.restore_max_upload_bytes
     if content_length is not None and content_length > limit:
-        raise BackupTooLarge(f"Die Datei ist zu groß ({_mb(content_length)}; erlaubt sind höchstens {_mb(limit)}).")
+        raise BackupTooLarge(f"Die Datei ist zu groß ({byte_limit_detail(limit, content_length, 'angegebene Größe')}).")
     if content_length == 0:
         raise BackupError("Die Datei ist leer.")
     if _upload_active or _inspect_active is not None:
@@ -247,7 +247,8 @@ async def receive_upload(settings: Settings, scope: Scope, chunks: AsyncIterator
         needed = (content_length or 0) + restore.SPACE_RESERVE
         if free < needed:
             raise NotEnoughSpace(
-                f"Zu wenig freier Speicher für diese Datei ({_mb(free)} frei, etwa {_mb(needed)} nötig). Bitte zuerst Platz schaffen."
+                f"Zu wenig freier Speicher für diese Datei ({format_bytes(free)} frei, etwa {format_bytes(needed)} nötig). "
+                "Bitte zuerst Platz schaffen."
             )
         # Es gibt nur einen Zwischenstand: alles Alte (Vorgemerktes gibt es hier nicht) weg.
         await asyncio.to_thread(restore.cleanup_restore_dir, layout)
@@ -261,7 +262,9 @@ async def receive_upload(settings: Settings, scope: Scope, chunks: AsyncIterator
                 async for chunk in chunks:
                     total += len(chunk)
                     if total > limit:
-                        raise BackupTooLarge(f"Die Datei ist größer als erlaubt (höchstens {_mb(limit)}).")
+                        raise BackupTooLarge(
+                            f"Die Datei ist zu groß ({byte_limit_detail(limit, total, 'bis zum Abbruch empfangen')})."
+                        )
                     buffer += chunk
                     if len(buffer) >= _WRITE_BUFFER:
                         await asyncio.to_thread(out.write, bytes(buffer))
@@ -299,7 +302,10 @@ def _inspect_sync(settings: Settings, layout: restore.Layout, rid: str, secret: 
         directory / restore.UPLOAD_NAME, secret, directory / restore.STAGING_NAME, layout=layout, limits=limits, known=known,
         current_version=__version__, current_instance_id=instance_id, has_accounts=has_accounts,
     )
-    restore.write_json_atomic(directory / FILES_NAME, {"files": staged.files, "compat": staged.compat, "unpacked_bytes": staged.unpacked_bytes})
+    restore.write_json_atomic(
+        directory / FILES_NAME, {"files": staged.files, "compat": staged.compat, "unpacked_bytes": staged.unpacked_bytes},
+        max_bytes=restore.MAX_RESTORE_INDEX_BYTES,
+    )
     meta = restore.read_meta(layout, rid) or {}
     meta.update(state="ready", summary=staged.summary, unpacked_bytes=staged.unpacked_bytes)
     restore.write_meta(layout, rid, meta)
@@ -354,7 +360,7 @@ async def schedule(settings: Settings, scope: Scope, rid: str, *, sign_out_all: 
     if restore.pending_exists(layout):
         raise PendingExists()
     directory = layout.restore_dir / rid
-    info = restore.read_json(directory / FILES_NAME)
+    info = await asyncio.to_thread(restore.read_json, directory / FILES_NAME, max_bytes=restore.MAX_RESTORE_INDEX_BYTES)
     if not isinstance(info, dict) or not isinstance(info.get("files"), dict) or not (directory / restore.STAGING_NAME).is_dir():
         raise UnknownRestore()
     staged = restore.Staged(summary=meta["summary"], files=info["files"], unpacked_bytes=int(info.get("unpacked_bytes", 0)),

@@ -23,6 +23,8 @@ from nodvard_sdk import CertificateMismatch
 from nodvard_sdk.errors import PermissionDenied
 from sqlalchemy import select
 
+from extension_test_support import enable_module
+
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 
 
@@ -570,7 +572,7 @@ async def _enable(client, db_session, test_settings) -> tuple[dict, FakeQbt]:
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     headers = await _login(client)
-    enabled = await client.post(f"/api/v1/extensions/{EXT}/enable", headers=headers)
+    enabled = await enable_module(client, f"/api/v1/extensions/{EXT}/enable", headers=headers)
     assert enabled.status_code == 200, enabled.text
 
     fake = FakeQbt()

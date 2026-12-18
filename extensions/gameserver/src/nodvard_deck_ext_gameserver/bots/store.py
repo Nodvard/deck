@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 from .commands import NAME_RE
@@ -25,13 +27,16 @@ class BotStore:
         value = (await self._ctx.settings.get()).get("bots")
         return dict(value) if isinstance(value, dict) else {}
 
-    async def update_settings(self, change: Any) -> Any:
-        """Gemeinsamer Weg für alle Schreiber des Moduls: `change` ändert die gelesenen Einstellungen unter der Sperre."""
+    @asynccontextmanager
+    async def _edit_settings(self) -> AsyncIterator[dict[str, Any]]:
         async with self._lock:
             settings = dict(await self._ctx.settings.get())
-            result = change(settings)
+            yield settings
             await self._ctx.settings.set(settings)
-            return result
+
+    async def update_settings(self, change: Any) -> Any:
+        async with self._edit_settings() as settings:
+            return change(settings)
 
     async def _change(self, change: Any) -> Any:
         def apply(settings: dict[str, Any]) -> Any:
@@ -105,9 +110,7 @@ class BotStore:
         return value if isinstance(value, str) else None
 
     async def set_base_dir(self, host_id: str, path: str) -> None:
-        def apply(settings: dict[str, Any]) -> None:
+        async with self._edit_settings() as settings:
             hosts = dict(settings.get("bot_hosts") or {})
             hosts[host_id] = {"base_dir": path}
             settings["bot_hosts"] = hosts
-
-        await self.update_settings(apply)

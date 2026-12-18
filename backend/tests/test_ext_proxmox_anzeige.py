@@ -41,6 +41,7 @@ def test_guest_details_recognize_templates_and_locks(kind, template):
     assert details["template"] is (str(template) == "1")
     assert details["lock"] == "backup"
     assert details["os"] == ("Debian" if kind == "lxc" else "Linux")
+    assert details["os_label"] == ("Debian" if kind == "lxc" else "Linux")
 
 
 @pytest.mark.parametrize("kind", ["qemu", "lxc"])
@@ -110,6 +111,8 @@ async def test_sync_orders_each_guest_list_despite_wall_clock_rollback(monkeypat
 
     connector = SimpleNamespace(
         host="192.0.2.1",
+        endpoint_fingerprint="lab-endpoint",
+        legacy_endpoint_fingerprint="lab-endpoint",
         list_nodes=AsyncMock(return_value=[{"node": "pve", "status": "online"}]),
         list_qemu=list_guests,
         list_lxc=list_guests,
@@ -168,6 +171,8 @@ async def test_overlapping_syncs_keep_latest_guest_lock(monkeypatch, db_session,
 
     connector = SimpleNamespace(
         host="192.0.2.1",
+        endpoint_fingerprint="lab-endpoint",
+        legacy_endpoint_fingerprint="lab-endpoint",
         list_nodes=AsyncMock(return_value=[{"node": node, "status": "online"} for node in ("pve", "other")]),
         list_qemu=list_qemu,
         list_lxc=list_lxc,
@@ -200,4 +205,6 @@ async def test_overlapping_syncs_keep_latest_guest_lock(monkeypatch, db_session,
 def test_lxc_os_names(ostype, expected):
     from nodvard_deck_ext_proxmox.guest_config import summarize_config
 
-    assert summarize_config("lxc", {"ostype": ostype})["os"] == expected
+    details = summarize_config("lxc", {"ostype": ostype})
+    assert details["os"] == expected
+    assert details["os_label"] == expected

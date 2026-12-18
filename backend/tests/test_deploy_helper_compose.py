@@ -329,11 +329,15 @@ def test_helper_uses_the_python_of_the_dashboard_image_and_its_site_packages():
             assert rest.split()[-1] == f"/usr/local/lib/python{version}/site-packages/nodvard_deck_updater"
 
 
-def test_helper_copies_only_the_package_and_the_license():
+def test_helper_copies_only_the_package_license_and_source_notice():
     assert _dockerfile("ADD") == []
     copies = [rest.split() for rest in _dockerfile("COPY")]
     assert all(not part.startswith("--from") for parts in copies for part in parts)
-    assert sorted(parts[0] for parts in copies) == ["LICENSE", "deploy/updater/nodvard_deck_updater"]
+    assert sorted(parts[0] for parts in copies) == ["LICENSE", "deploy/DEBIAN_SOURCES", "deploy/updater/nodvard_deck_updater"]
+    assert ["deploy/DEBIAN_SOURCES", "/usr/share/doc/nodvard-deck-updater/DEBIAN_SOURCES"] in copies
+    notice = (DEPLOY / "DEBIAN_SOURCES").read_text(encoding="utf-8").strip()
+    assert "Update-Helfer" in notice and "Digest" in notice and "kontakt@nodvard.com" in notice
+    assert notice in (ROOT / "THIRD_PARTY_LICENSES").read_text(encoding="utf-8")
     assert all(len(parts) == 2 for parts in copies), copies
 
 

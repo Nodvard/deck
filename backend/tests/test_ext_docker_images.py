@@ -327,8 +327,7 @@ def test_unknown_registry_error_keeps_the_first_line_only():
 def test_unsupported_oci_manifest_explains_how_to_update_docker(media_type, error):
     problem = _iu().classify_registry_error(f"{error}: application/vnd.oci.image.{media_type}.v1+json")
     assert problem.kind == "docker_old"
-    assert "Docker-CLI auf dem Server" in problem.message
-    assert "zu alt" in problem.message
+    assert "Docker" in problem.message and "Registry" in problem.message and "Mirror" in problem.message
     assert "aktualisieren" in problem.message
     assert "Buildx" in problem.message
     assert "erneut prüfen" in problem.message
@@ -894,7 +893,7 @@ async def test_old_docker_without_buildx_explains_oci_errors_per_container(tmp_p
         assert result["status"] == iu.UNKNOWN
         assert result["remote_digest"] is None
         assert result["stale"] is False
-        assert "zu alt" in result["reason"]
+        assert "Registry" in result["reason"] and "Mirror" in result["reason"]
         assert "Docker-CLI" in result["reason"] and "Buildx" in result["reason"]
         assert "erneut prüfen" in result["reason"]
     assert result_of(service, "h1", "z-fine")["status"] == iu.CURRENT

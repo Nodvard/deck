@@ -21,6 +21,8 @@ from test_ext_gameserver import (
     _bootstrap_owner,
 )
 
+from extension_test_support import enable_module
+
 EXT_SRC = REPO_EXTENSIONS_DIR / "gameserver" / "src"
 
 
@@ -255,7 +257,11 @@ class _LocalExec:
         if argv[0] == "docker" and argv[1] in ("container", "network") and argv[2] == "inspect":
             kind, full = argv[1], argv[-1]
             if (kind, full) not in self.objects:
-                return SimpleNamespace(exit_code=1, stdout="", stderr="Error: No such object")
+                error = (
+                    f"Error response from daemon: network {full} not found"
+                    if kind == "network" and "nodvard.run" in argv[-2] else f"Error: No such object: {full}"
+                )
+                return SimpleNamespace(exit_code=1, stdout="", stderr=error)
             value = self.run_labels.get((kind, full), "") if "nodvard.run" in argv[-2] else self.objects[(kind, full)] or "abc123"
             return SimpleNamespace(exit_code=0, stdout=value, stderr="")
         if argv[0] == "docker":
@@ -363,6 +369,7 @@ async def test_create_lays_out_folder_with_exact_modes_and_starts_the_container(
     assert network == ["docker", "network", "create", "--label", "nodvard.bot=mein-bot", "--label", run_label, "nodvard-bot-mein-bot"]
     bots = await store.bots()
     assert bots["mein-bot"]["state"] == "ready" and bots["mein-bot"]["host_id"] == "h1"
+    assert bots["mein-bot"]["creation_id"] == result.detail["creation_id"] == run_label.split("=", 1)[1]
     assert bots["mein-bot"]["secret_names"] == []
     assert ctx.settings.data["bot_hosts"] == {"h1": {"base_dir": str(home / "nodvard-bots")}}
     assert ctx.audit_calls[0]["action"] == "gameserver.bot_create"
@@ -410,10 +417,62 @@ async def test_every_failure_point_rolls_back(tmp_path, fails):
     assert await store.bots() == {}
     calls = ctx.exec.calls
     assert ctx.exec.objects == {}
+    assert result.detail.get("rollback_complete") is True
     if fails == "start":
         assert ["docker", "network", "rm", "nodvard-bot-mein-bot"] in calls
     if fails == "network":
         assert not any(c[:3] == ["docker", "network", "rm"] for c in calls)
+
+
+async def test_lost_mkdir_status_leaves_base_unconfirmed(tmp_path):
+    ctx, home, _ = _ctx(tmp_path)
+    executor, store = _executor(ctx)
+    original = ctx.exec.run_argv
+    base = home / "nodvard-bots"
+
+    async def lose_mkdir_status(host, argv, **kwargs):
+        result = await original(host, argv, **kwargs)
+        if argv[0] == "mkdir" and argv[-1] == str(base):
+            assert result.exit_code == 0
+            return SimpleNamespace(exit_code=-1, stdout="", stderr="", connection_lost=True)
+        return result
+
+    ctx.exec.run_argv = lose_mkdir_status
+    result = await executor.execute(_req())
+    assert not result.success and result.detail["rollback_complete"] is False
+    assert str(base) in result.error and "nicht überprüfbar" in result.error
+    assert base.is_dir() and await store.bots() == {}
+
+
+@pytest.mark.parametrize("fails", ["remove", "inspect", "inspect-disconnected", "inspect-other-object", "inspect-ambiguous"])
+async def test_failed_start_reports_network_left_without_bot_folder(tmp_path, fails):
+    ctx, home, _ = _ctx(tmp_path, docker=lambda argv: (125, "", "start failed") if "-d" in argv else (0, "", ""))
+    executor, store = _executor(ctx)
+    original = ctx.exec.run_argv
+    network = ("network", "nodvard-bot-mein-bot")
+
+    async def fail_network_cleanup(host, argv, **kwargs):
+        if fails.startswith("inspect") and argv[:3] == ["docker", "network", "inspect"] and "nodvard.run" in argv[-2]:
+            error = {
+                "inspect": "dial unix /var/run/docker.sock: no such file or directory",
+                "inspect-disconnected": f"Error response from daemon: network {argv[-1]} not found",
+                "inspect-other-object": "Error: No such object: anderes-netz",
+                "inspect-ambiguous": f"Error: No such network: {argv[-1]}\nError: Permission denied",
+            }[fails]
+            lost = fails == "inspect-disconnected"
+            return SimpleNamespace(exit_code=-1 if lost else 1, stdout="", stderr=error, connection_lost=lost)
+        if fails == "remove" and argv[:3] == ["docker", "network", "rm"]:
+            assert network in ctx.exec.objects
+            return SimpleNamespace(exit_code=1, stdout="", stderr="network removal failed")
+        return await original(host, argv, **kwargs)
+
+    ctx.exec.run_argv = fail_network_cleanup
+    result = await executor.execute(_req())
+    assert not result.success
+    assert await store.bots() == {}
+    assert not (home / "nodvard-bots").exists()
+    assert network in ctx.exec.objects
+    assert result.detail.get("rollback_complete") is False
 
 
 async def test_half_created_container_of_this_run_is_removed(tmp_path):
@@ -643,7 +702,7 @@ async def _enable(client, db_session, test_settings):
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     token = await _bootstrap_owner(client)
-    enabled = await client.post("/api/v1/extensions/gameserver/enable", headers=_auth_header(token))
+    enabled = await enable_module(client, "/api/v1/extensions/gameserver/enable", headers=_auth_header(token))
     assert enabled.status_code == 200, enabled.text
     return token
 

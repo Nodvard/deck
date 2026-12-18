@@ -41,9 +41,9 @@ vorher externalisieren — das ist ein bewusster, dokumentierter Bruch, kein Ver
 (`subprocess`, `paramiko`, Tesseract, ClamAV), läuft über `asyncio.to_thread` / einen
 expliziten Executor. Deshalb nutzt der SSH-Layer `asyncssh` (D-05).
 
-Für Go sprachen der geringere Ressourcenbedarf auf einem Raspberry Pi und die Auslieferung
-als einzelne Binärdatei. Ausschlaggebend für Python waren die Übernahme des bestehenden Codes
-und die Bibliotheken für die Infrastruktur-Anbindung.
+**Sprachwahl:** Für Go sprachen der geringere Ressourcenbedarf auf einem Raspberry Pi und die Auslieferung
+als einzelne Binärdatei. Ausschlaggebend für Python waren die Übernahme des Codes aus dem
+Vorgängersystem und die Python-Bibliotheken für die Infrastruktur-Anbindung. Das Backend bleibt deshalb bei Python.
 
 **Auslieferung:** Deck wird als Multi-Arch-Docker-Image ausgeliefert (D-10).
 
@@ -72,7 +72,7 @@ gegen PostgreSQL, und der Treiber `asyncpg` ist nicht im Image.
 
 **Umsetzung:** SQLAlchemy 2.0 (async) + Alembic. `NODVARD_DECK_DATABASE_URL` entscheidet;
 `sqlite+aiosqlite:///./data/lattice.db` ist der Default. Der Dateiname bleibt für bestehende
-Datenordner und den Rückweg zu älteren Images erhalten ([Inventur](ALTE-NAMEN.md)). `postgresql+asyncpg://…` ist
+Datenordner und den Rückweg zu älteren Images erhalten. `postgresql+asyncpg://…` ist
 vorgesehen, gilt aber erst nach einem echten Testlauf als unterstützt.
 
 **Disziplin-Regeln, die die Wahlfreiheit erhalten — für jeden neuen Code verbindlich:**
@@ -148,6 +148,9 @@ mitliefern — aber nur als *Aufwertung* über der deklarativen Basis, nie als d
 Regel: **kein Widget ohne deklarative Form.**
 
 Die App wird erst gebaut, wenn die API stabil ist.
+
+Diese Entscheidung beschreibt eine geplante native Oberfläche. Der Quelltext mobiler Clients gehört nicht zu
+diesem Repository. Eine eingebettete Webansicht verwendet die Weboberfläche und erbt deren Einschränkungen.
 
 ---
 

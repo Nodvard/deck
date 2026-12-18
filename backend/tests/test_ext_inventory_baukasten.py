@@ -9,7 +9,12 @@ from __future__ import annotations
 import pytest
 
 # Die autouse-Fixtures (Tabellen anlegen, sys.path aufraeumen) gelten nur, wenn sie hier importiert sind.
-from test_ext_inventory import _auth_header, _cleanup_sys_path, _create_inventory_tables, _enable_inventory  # noqa: F401
+from test_ext_inventory import (  # noqa: F401
+    _auth_header,
+    _create_inventory_tables,
+    _enable_inventory,
+    _extension_path,
+)
 
 pytestmark = pytest.mark.asyncio
 

@@ -160,6 +160,7 @@ it.each([200, 502])("verwirft den Status einer verspäteten Live-Antwort mit HTT
     ]));
     if (url.endsWith("/health")) return new Response(JSON.stringify({ data: [] }));
     if (url.endsWith("/live")) return new Promise<Response>((resolve) => { resolveLive = resolve; });
+    if (url.endsWith("/service-watch")) return new Response(JSON.stringify({ units: [], enabled: true, interval_min: 2 }));
     return liveStatus === 200
       ? new Response(JSON.stringify({ detail: "SSH-Verbindung fehlgeschlagen" }), { status: 502 })
       : new Response(JSON.stringify(INFO));

@@ -32,12 +32,13 @@ def _commands():
 # Zeichen für Zeichen die Befehle, die das Modul bisher geschickt hat.
 SAME_AS_BEFORE = [
     (lambda c: c.ps_all(), (
-        "docker ps -a --format '{{.ID}}|{{.Names}}|{{.State}}|{{.Status}}|{{.Image}}"
+        "docker ps -a --no-trunc --format '{{.ID}}|{{.Names}}|{{.State}}|{{.Status}}|{{.Image}}"
         '|{{.Label "com.docker.compose.project"}}|{{.Ports}}|{{.Label "com.docker.compose.project.working_dir"}}\''
     )),
     (lambda c: c.stats(), "docker stats --no-stream --format '{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}|{{.MemPerc}}'"),
     (lambda c: c.port_bindings(["abc123def456", "0" * 64]),
-     f"docker inspect --type container --format '{{{{.Id}}}}|{{{{json .HostConfig.PortBindings}}}}' abc123def456 {'0' * 64}"),
+     "docker inspect --type container --format '{{.Id}}|{{json .HostConfig.PortBindings}}{{println}}"
+     "mode:{{.Id}}|{{json .HostConfig.NetworkMode}}' abc123def456 " + "0" * 64),
     (lambda c: c.system_df(), "docker system df --format '{{json .}}'"),
     (lambda c: c.images(), "docker images --format '{{json .}}'"),
     (lambda c: c.inspect_container("web.1"), "docker inspect --type container web.1"),
@@ -112,7 +113,9 @@ def test_an_unknown_cleanup_has_no_command():
 _BUILDER_NAME = re.compile(r"^(?:cmd_\w+|\w+_command)$")
 """Die Bauer außerhalb von `commands.py` (`image_apply`, `detached`, `after_check`, `image_updates`) prüfen und quoten
 selbst; ihre eigenen Tests decken das ab."""
-_CHANGING = {"container_verb", "compose_restart", "prune", "image_remove", "volume_remove", "network_remove"}
+_CHANGING = {
+    "container_verb", "guarded_container_verb", "compose_restart", "prune", "image_remove", "volume_remove", "network_remove",
+}
 """Bauer für ändernde Befehle: nur in den Ausführern der Gate-Aktionen."""
 _CHANGING_ELSEWHERE = {
     "cmd_verb", "cmd_take_down", "cmd_remove_folder", "cmd_stack_pull", "cmd_stack_up", "cmd_tag", "cmd_untag", "cmd_archive", "cmd_stop_services",

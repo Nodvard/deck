@@ -1,4 +1,4 @@
-"""Warnungen der system-Erweiterung: Platte fast voll und Temperatur zu hoch."""
+"""Warnungen zu Messwerten, Platten und Temperaturen."""
 
 from __future__ import annotations
 
@@ -7,19 +7,28 @@ import json
 import os
 import re
 import time
+from fractions import Fraction
 from pathlib import Path
+from sys import float_info
 from typing import TYPE_CHECKING, Any
+from weakref import WeakValueDictionary
 
 from nodvard_sdk import Notification, Severity
+from nodvard_sdk._system_warning_settings import (
+    TEMP_LIMIT_MAX as TEMP_LIMIT_MAX,
+    TEMP_LIMIT_MIN as TEMP_LIMIT_MIN,
+    valid_temp_limit,
+)
+from nodvard_sdk.errors import NotificationNotDelivered
 
-from .sysinfo import DF_CMD, VIRT_CMD, _sections, is_lxc, parse_disks
+from .alarm import check_rules
+from .live import alarm_values
+from .sysinfo import DF_CMD, VIRT_CMD, _sections, important_disks, is_lxc, parse_disks
 
 if TYPE_CHECKING:
     from nodvard_sdk import ExtensionContext
 
-# Ein Job (`warnung`) fragt jeden Linux-Server mit SSH-Zugang rein lesend mit einem kurzen Skript ab, nicht mit der
-# vollen Systemabfrage (die wartet 1 s auf die CPU-Messung und liest die Paketlisten). Der Zustand je Server und
-# Dateisystem bzw. Sensor steht in `data_dir/warnung-state.json`, ein Neustart meldet also nichts doppelt.
+# Der Zustand je Server bleibt in `data_dir/warnung-state.json` über Neustarts erhalten.
 PAGE_PATH = "/ext/system/system"
 STATE_FILE = "warnung-state.json"
 
@@ -33,11 +42,20 @@ REMIND_S = 24 * 3600
 # dazwischen darf der Server einmal nicht antworten).
 TEMP_CONFIRM = 2
 CONFIRM_WITHIN_S = 2 * 3600
-TEMP_LIMIT_MIN, TEMP_LIMIT_MAX = 40, 110  # wie `warn_temp_c` im Schema
 _PARALLEL_HOSTS = 6  # Server, die gleichzeitig abgefragt werden
+_RUN_LOCKS: WeakValueDictionary[Path, asyncio.Lock] = WeakValueDictionary()
 
 # `DF_CMD` fragt keine Netzlaufwerke ab und hat eine Zeitgrenze, ein hängendes Laufwerk blockiert die Prüfung also nicht.
-WARN_SCRIPT = VIRT_CMD + r"""echo @@disks
+WARN_SCRIPT = VIRT_CMD + r"""echo @@stat0
+grep '^cpu' /proc/stat
+sleep 1
+echo @@stat1
+grep '^cpu' /proc/stat
+echo @@mem
+cat /proc/meminfo
+echo @@load
+cat /proc/loadavg
+echo @@disks
 {DF_CMD}
 echo @@thermal
 for z in /sys/class/thermal/thermal_zone*; do [ -r "$z/temp" ] || continue; echo "$(basename "$z")|$(cat "$z/type" 2>/dev/null)|$(cat "$z/temp" 2>/dev/null)"; done
@@ -54,10 +72,6 @@ _VCGENCMD_RE = re.compile(r"temp\s*=\s*(-?\d+(?:\.\d+)?)")
 # ---------------------------------------------------------------------------
 
 
-def _is_boot_efi(mount: str) -> bool:
-    return mount == "/boot/efi" or mount.startswith("/boot/efi/")
-
-
 def _plausible(celsius: float) -> bool:
     return -50.0 <= celsius <= 150.0
 
@@ -65,16 +79,7 @@ def _plausible(celsius: float) -> bool:
 def parse_warn_output(text: str, *, host: Any = None) -> dict[str, Any]:
     """Ausgabe von `WARN_SCRIPT` als {"complete", "disks", "temps"}; fehlende oder unsinnige Werte fallen weg."""
     s = _sections(text)
-    # Je Gerät zählt nur der kürzeste Einhängepunkt, sonst zeigen btrfs-Unterdatenträger und Bind-Mounts dieselbe Platte
-    # mehrfach.
-    best: dict[str, dict[str, Any]] = {}
-    for disk in parse_disks(s.get("disks", [])):
-        if _is_boot_efi(disk["mount"]):
-            continue
-        known = best.get(disk["device"])
-        if known is None or len(disk["mount"]) < len(known["mount"]):
-            best[disk["device"]] = disk
-    disks = sorted(best.values(), key=lambda d: d["mount"])
+    disks = important_disks(parse_disks(s.get("disks", [])))
 
     temps: list[dict[str, Any]] = []
     for line in s.get("thermal", []):
@@ -92,6 +97,9 @@ def parse_warn_output(text: str, *, host: Any = None) -> dict[str, Any]:
                 temps.append({"sensor": "vcgencmd", "label": "Raspberry Pi", "celsius": round(float(match.group(1)), 1)})
                 break
     result: dict[str, Any] = {"complete": "end" in s, "disks": disks, "temps": [] if is_lxc(s, host) else temps}
+    metrics = alarm_values(text, host=host)
+    if metrics:
+        result["metrics"] = metrics
     if s.get("dfstatus"):
         result["df_status"] = s["dfstatus"][0].strip()
     return result
@@ -107,7 +115,10 @@ def whole(value: float) -> int:
     return int(value + 0.5)
 
 
-def decide(entry: dict[str, Any] | None, value: float, threshold: float, now: float, *, confirm: int = 1) -> str | None:
+def decide(
+    entry: dict[str, Any] | None, value: float | Fraction, threshold: float, now: float, *, confirm: int = 1,
+    recovery: float | None = None, hysteresis: float = HYSTERESIS,
+) -> str | None:
     """Was tun bei diesem Messwert? "warn", "remind", "recover", "wait" (über der Grenze, aber noch nicht `confirm`
     Messungen in Folge) oder None."""
     # Hysterese: Nach einer Warnung gilt das Problem erst als behoben, wenn der Wert mindestens `HYSTERESIS` unter der
@@ -117,7 +128,7 @@ def decide(entry: dict[str, Any] | None, value: float, threshold: float, now: fl
         if value < threshold:
             return None
         return "warn" if _above_in_a_row(entry, threshold, now) + 1 >= confirm else "wait"
-    if value <= threshold - HYSTERESIS:
+    if value <= (threshold - hysteresis if recovery is None else recovery):
         return "recover"
     if value >= threshold and now - float(entry.get("last_sent") or 0) >= REMIND_S:
         return "remind"
@@ -142,7 +153,7 @@ def own_temp_limits(settings: dict[str, Any]) -> dict[str, int]:
         return {}
     return {
         k: v for k, v in by_host.items()
-        if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and TEMP_LIMIT_MIN <= v <= TEMP_LIMIT_MAX
+        if isinstance(k, str) and valid_temp_limit(v)
     }
 
 
@@ -221,15 +232,47 @@ def temp_notification(
 # ---------------------------------------------------------------------------
 
 
+def _valid_entry(entry: Any) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    if any(type(entry[key]) is not bool for key in ("alerting", "muted", "heard", "ok_pending", "removed_pending") if key in entry):
+        return False
+    if "above" in entry and (type(entry["above"]) is not int or entry["above"] < 0):
+        return False
+    if any(not isinstance(entry[key], str) or not 0 < len(entry[key]) <= 36
+           for key in ("pending_push", "removed_push") if key in entry):
+        return False
+    for field in ("last_sent", "above_at", "above_limit", "sample_at", "since", "value"):
+        if field in entry:
+            value = entry[field]
+            if type(value) not in (int, float) or not -float_info.max <= value <= float_info.max:
+                return False
+    retries = entry.get("retries", {})
+    return isinstance(retries, dict) and all(
+        isinstance(retry, dict) and isinstance(retry.get("id"), str) and isinstance(retry.get("severity"), str)
+        for retry in retries.values()
+    )
+
+
 def _load(path: Path, logger: Any) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         logger.warning("system-Warnungen: Zustandsdatei unlesbar (%s) -- fange neu an", exc)
         return {}
+    if not isinstance(data, dict):
+        logger.warning("system-Warnungen: Zustandsdatei enthält kein Objekt")
+        return {}
+    state = {key: entry for key, entry in data.items() if _valid_entry(entry)}
+    if len(state) != len(data):
+        logger.warning("system-Warnungen: %d ungültige Zustandseinträge übersprungen", len(data) - len(state))
+    for entry in state.values():
+        # Eine offene Push-Zustellung setzt einen gespeicherten Alarm voraus.
+        if "warn" in entry.get("retries", {}):
+            entry["alerting"] = True
+    return state
 
 
 def _save(path: Path, state: dict[str, Any]) -> None:
@@ -239,25 +282,59 @@ def _save(path: Path, state: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
-def warn_hosts(hosts: list[Any], skip: list[str]) -> list[Any]:
-    """Linux-Server mit SSH-Zugang wie im Widget „Server-Zustand“, ohne die in den Einstellungen ausgenommenen."""
+def pending_metric_alarms(ctx: Any) -> bool:
+    if ctx is None:
+        return False
+    state = _load(Path(str(ctx.data_dir)) / STATE_FILE, ctx.logger)
+    return any(
+        "|metric|" in key and (entry.get("alerting") or entry.get("ok_pending") or "recover" in entry.get("retries", {}))
+        for key, entry in state.items()
+    )
+
+
+def warn_host_is_skipped(host: Any, skip: list[str]) -> bool:
     skipped = {s.strip().lower() for s in skip if isinstance(s, str) and s.strip()}
+    return bool({host.id.lower(), host.name.lower(), (host.display_name or "").lower()} & skipped)
+
+
+def warn_hosts(hosts: list[Any], skip: list[str]) -> list[Any]:
+    """Linux-Server mit SSH-Zugang, die in den Einstellungen nicht ausgenommen sind."""
     return [
         h for h in hosts
-        if h.os_family == "linux" and h.has_credential
-        and not ({h.id.lower(), h.name.lower(), (h.display_name or "").lower()} & skipped)
+        if h.os_family == "linux" and h.has_credential and not warn_host_is_skipped(h, skip)
     ]
 
 
-async def _send(ctx: "ExtensionContext", notification: Notification) -> bool | None:
-    """True, wenn ein Wartungsfenster den Push unterdrückt hat, False bei Zustellung, None bei Sendefehler (nächster
-    Lauf versucht es erneut)."""
-    # Ältere Kerne liefern kein Ergebnis; dann gilt die Meldung als zugestellt.
+async def _send(
+    ctx: ExtensionContext, state: dict[str, Any], key: str, kind: str, notification: Notification,
+    *, rule_version: list[int | bool] | None = None,
+) -> bool | None:
+    """True bei Wartungsfenstern, None bei Sendefehlern, sonst False."""
+    entry = state.get(key, {})
+    # Ohne gespeicherte Stufe lässt sich der alte Verlaufseintrag nicht sicher erneut zustellen.
+    entry.pop("retry", None)
+    retries = entry.get("retries", {})
+    retry = retries.get(kind)
+    severity = notification.severity.value
+    if rule_version is not None and kind in ("warn", "remind", "unmute_warn"):
+        rule_version = rule_version[:2]
+    if retry is not None and (retry["severity"] != severity or retry.get("rule") != rule_version):
+        del retries[kind]
+        retry = None
+    options = {"retry_notification_id": retry["id"]} if retry else {}
     try:
-        result = await ctx.notify.send(notification)
+        result = await ctx.notify.send(notification, raise_on_failure=True, **options)
     except Exception as exc:  # noqa: BLE001 - eine Meldung darf den Job nicht abbrechen
-        ctx.logger.warning("system-Warnungen: Meldung konnte nicht gesendet werden (%s)", exc)
+        if isinstance(exc, NotificationNotDelivered) and exc.notification_id is not None:
+            retries[kind] = {"id": exc.notification_id, "severity": severity}
+            if rule_version is not None:
+                retries[kind]["rule"] = rule_version
+            state.setdefault(key, {})["retries"] = retries
+        ctx.logger.warning("system-Warnungen: Meldung konnte nicht gesendet werden (%s)", type(exc).__name__)
         return None
+    retries.pop(kind, None)
+    if not retries:
+        entry.pop("retries", None)
     return getattr(result, "suppressed", False) is True
 
 
@@ -270,50 +347,87 @@ async def _window_over(ctx: "ExtensionContext", host_id: str) -> bool:
 
 
 async def _step(
-    ctx: "ExtensionContext", state: dict[str, Any], key: str, host_id: str, value: float, threshold: int, now: float, build: Any,
-    *, confirm: int = 1,
+    ctx: ExtensionContext, state: dict[str, Any], key: str, host_id: str, value: float | Fraction, threshold: int, now: float, build: Any,
+    *, confirm: int = 1, recovery: float | None = None, rule_version: list[int | bool] | None = None,
 ) -> int:
     """Prüft einen Messwert gegen seinen Zustand, liefert die Zahl gesendeter Meldungen; `build(kind, note)` baut sie."""
     # Eine im Wartungsfenster stumm geschaltete Meldung (`muted`) wird nur still vermerkt; ist das Fenster vorbei und
     # das Problem noch da, kommt sie einmal hörbar nach. Eine gehörte Warnung bekommt immer eine gehörte Entwarnung.
     entry = state.get(key)
-    action = decide(entry, value, threshold, now, confirm=confirm)
+    retries = entry.get("retries", {}) if entry else {}
+    retry = retries.get("warn")
+    if confirm > 1 and retry is not None:
+        # Ältere Temperaturwarnungen haben nur die Grenze aus der Bestätigung gespeichert.
+        if retry.setdefault("rule", [entry.get("above_limit")]) != rule_version:
+            entry = state[key] = {}
+            retries = {}
+    action = decide(entry, value, threshold, now, confirm=confirm, recovery=recovery)
+    stored_value = float(value) if isinstance(value, Fraction) else value
+    if entry and value >= threshold and "warn" in retries:
+        entry["value"] = stored_value
+        if not await _window_over(ctx, host_id):
+            return 0
+        action = "warn"
+    if "recover" in retries and value <= (threshold - HYSTERESIS if recovery is None else recovery):
+        action = "recover"
     sent = 0
     if action == "wait":
         # Über der Grenze, aber noch nicht oft genug in Folge: nur mitzählen.
         counted = _above_in_a_row(entry or {}, threshold, now)
-        state[key] = {**(entry or {}), "above": counted + 1, "above_at": now, "above_limit": threshold, "value": value}
+        state[key] = {**(entry or {}), "above": counted + 1, "above_at": now, "above_limit": threshold, "value": stored_value}
         return 0
     if action in ("warn", "remind"):
-        muted = await _send(ctx, build("warn", "Die Warnung besteht weiterhin (Erinnerung nach 24 Stunden)." if action == "remind" else ""))
+        if action == "warn" and entry and not entry.get("alerting"):
+            retries.pop("recover", None)
+        note = "Die Warnung besteht weiterhin (Erinnerung nach 24 Stunden)." if action == "remind" else ""
+        muted = await _send(ctx, state, key, action, build("warn", note), rule_version=rule_version)
         if muted is None:
+            current = state.get(key, {})
+            if action == "warn" and not current.get("alerting") and "warn" in current.get("retries", {}):
+                # Der Verlaufseintrag ist gespeichert. Nur der Push bleibt offen.
+                current.update(alerting=True, last_sent=now, muted=False, heard=False, ok_pending=False, value=stored_value)
             return 0
-        state[key] = {"alerting": True, "last_sent": now, "muted": muted, "heard": not muted or bool(entry and entry.get("heard") and action == "remind"),
-                      "ok_pending": False, "value": value}
+        heard = not muted or bool(entry and entry.get("heard") and action == "remind")
+        state[key] = {"alerting": True, "last_sent": now, "muted": muted, "heard": heard,
+                      "ok_pending": False, "value": stored_value}
+        if action == "remind" and entry:
+            pending_recovery = entry.get("retries", {}).get("recover")
+            if pending_recovery is not None:
+                state[key]["retries"] = {"recover": pending_recovery}
         return 1
     if action == "recover":
-        muted = await _send(ctx, build("recover", ""))
+        warning_pending = retries.pop("warn", None) is not None
+        muted = await _send(ctx, state, key, action, build("recover", ""), rule_version=rule_version)
         if muted is None:
+            pending = state.get(key, {}).get("retries", {})
+            if "recover" in pending and (confirm > 1 or warning_pending and not entry.get("heard")):
+                state[key] = {"alerting": False, "retries": pending, "value": stored_value}
             return 0
         # Fiel die Entwarnung einer gehörten Warnung ins Fenster, kommt sie danach nach (`ok_pending`).
         state[key] = {"alerting": False, "last_sent": now, "muted": False, "heard": False,
-                      "ok_pending": bool(muted and entry and entry.get("heard")), "value": value}
+                      "ok_pending": bool(muted and entry and entry.get("heard")), "value": stored_value}
         return 1
     if entry is None:
         return 0
-    entry["value"] = value
+    entry["value"] = stored_value
     if not entry.get("alerting"):
         # Unter der Grenze: die Zählung von vorn (`decide` liefert ohne Warnung über der Grenze nie None).
         for stale in ("above", "above_at", "above_limit"):
             entry.pop(stale, None)
+        retries = entry.get("retries", {})
+        retries.pop("warn", None)
+        if not retries:
+            entry.pop("retries", None)
     if entry.get("alerting") and value >= threshold and entry.get("muted") and await _window_over(ctx, host_id):
         # Im Fenster nur still gemeldet, Fenster vorbei, Problem besteht noch: einmal hörbar.
-        muted = await _send(ctx, build("warn", "Das begann im Wartungsfenster (dort nur im Verlauf, ohne Push) und hält noch an."))
+        note = "Das begann im Wartungsfenster (dort nur im Verlauf, ohne Push) und hält noch an."
+        muted = await _send(ctx, state, key, "unmute_warn", build("warn", note), rule_version=rule_version)
         if muted is not None:
             entry.update(muted=muted, heard=not muted, last_sent=now)
             sent = 1
     elif not entry.get("alerting") and entry.get("ok_pending") and await _window_over(ctx, host_id):
-        muted = await _send(ctx, build("recover", "Das wurde im Wartungsfenster wieder gut (dort nur im Verlauf, ohne Push)."))
+        note = "Das wurde im Wartungsfenster wieder gut (dort nur im Verlauf, ohne Push)."
+        muted = await _send(ctx, state, key, "unmute_recovery", build("recover", note), rule_version=rule_version)
         if muted is not None:
             entry["ok_pending"] = muted
             sent = 1
@@ -341,15 +455,18 @@ async def _read_host(ctx: "ExtensionContext", host: Any, sem: asyncio.Semaphore)
         return None
 
 
-async def run_warnungen(ctx: "ExtensionContext") -> dict[str, int]:
+async def run_warnungen(ctx: ExtensionContext) -> dict[str, int]:
+    path = (Path(str(ctx.data_dir)) / STATE_FILE).absolute()
+    async with _RUN_LOCKS.setdefault(path, asyncio.Lock()):
+        return await _run_warnungen(ctx, path)
+
+
+async def _run_warnungen(ctx: ExtensionContext, path: Path) -> dict[str, int]:
     settings = await ctx.settings.get()
     disk_on = settings.get("warn_disk_enabled", True) is not False
     temp_on = settings.get("warn_temp_enabled", True) is not False
+    metrics_on = settings.get("warn_metrics_enabled", True) is not False
     disk_limit = int(settings.get("warn_disk_percent") or DEFAULT_DISK_PERCENT)
-    if not (disk_on or temp_on):
-        return {"checked": 0, "unreachable": 0, "notified": 0}
-
-    path = Path(str(ctx.data_dir)) / STATE_FILE
     state = _load(path, ctx.logger)
     all_hosts = await ctx.hosts.list()
     hosts = warn_hosts(all_hosts, settings.get("warn_skip_hosts") or [])
@@ -358,20 +475,36 @@ async def run_warnungen(ctx: "ExtensionContext") -> dict[str, int]:
     for key in [k for k in state if k.split("|", 1)[0] not in known]:
         del state[key]
 
-    candidates = [h for h in hosts if getattr(h.status, "value", h.status) != "down"]
+    checks_on = disk_on or temp_on or metrics_on
+    candidates = [
+        h for h in hosts if getattr(h.status, "value", h.status) != "down"
+        and (getattr(h, "metadata", None) or {}).get("power_state") not in ("stopped", "paused")
+        and not (getattr(h, "metadata", None) or {}).get("gone_since")
+    ] if checks_on else []
+    candidate_ids = {host.id for host in candidates}
+    sent = 0
+    for host in all_hosts:
+        if host.id not in candidate_ids and any(k.startswith(f"{host.id}|metric|") for k in state):
+            sent += await check_rules(ctx, state, host, {}, settings, time.time(), reset_missing=False)
+    if not checks_on:
+        _save(path, state)
+        return {"checked": 0, "unreachable": 0, "notified": sent}
+
     for host in hosts:
-        if host not in candidates:
+        if host.id not in candidate_ids:
             ctx.logger.info("system-Warnungen: %s ist aus, übersprungen", host.name)
     sem = asyncio.Semaphore(_PARALLEL_HOSTS)
     readings = await asyncio.gather(*(_read_host(ctx, h, sem) for h in candidates))
 
     now = time.time()
-    sent = unreachable = 0
+    unreachable = 0
     for host, reading in zip(candidates, readings):
         if reading is None:
+            sent += await check_rules(ctx, state, host, {}, settings, now)
             unreachable += 1
             continue
         name = host.display_name or host.name
+        sent += await check_rules(ctx, state, host, reading.get("metrics", {}), settings, now)
         if reading.get("df_status") not in (None, "ok"):
             ctx.logger.warning("system-Warnungen: %s: Plattenbelegung nicht lesbar (%s), keine Platten-Prüfung", name, reading["df_status"])
         if disk_on:
@@ -388,7 +521,7 @@ async def run_warnungen(ctx: "ExtensionContext") -> dict[str, int]:
                     ctx, state, f"{host.id}|temp|{temp['sensor']}", host.id, whole(temp["celsius"]), limit, now,
                     lambda kind, note, t=temp, limit=limit, own=own: temp_notification(
                         kind, name, host.id, t, limit, several=several, note=note, own=own),
-                    confirm=TEMP_CONFIRM,
+                    confirm=TEMP_CONFIRM, rule_version=[limit],
                 )
     try:
         _save(path, state)

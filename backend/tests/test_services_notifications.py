@@ -4,11 +4,16 @@ Wartungsfenster-Unterdrueckung."""
 
 from __future__ import annotations
 
+import asyncio
 import sys
+from contextlib import asynccontextmanager, suppress
+from datetime import date
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from nodvard_sdk import Notification as SdkNotification
+from nodvard_sdk import Severity
 from nodvard_sdk.capabilities import NotificationChannel
 from nodvard_sdk.errors import NotificationNotDelivered
 from sqlalchemy import select
@@ -64,6 +69,60 @@ async def test_send_creates_row_and_delivers_to_all_channels(db_session):
         await db_session.execute(select(NotificationDelivery).where(NotificationDelivery.notification_id == row.id))
     ).scalars().all()
     assert {d.channel_id: d.status for d in deliveries} == {"chan-a": "sent", "chan-b": "sent"}
+
+
+@pytest.mark.asyncio
+async def test_audit_failure_is_delivered_and_displayed_without_diagnostics(db_session):
+    channel = _RecordingChannel("push")
+    _provide(channel)
+
+    row = await notifications_service.send(
+        db_session, title="Härtungs-Audit: 0 Warnung(en), 1 Fehler",
+        body="Server: Fehler (vertrauliche Diagnose\nweitere Details)", source_ext_id="shield",
+    )
+
+    assert notifications_service.body_for(row, None) == (
+        "Ein Härtungs-Audit ist fehlgeschlagen. Den Grund siehst du in den Audit-Details, "
+        "wenn du Serverbefehle ausführen darfst."
+    )
+    assert len(channel.received) == 1
+    delivery = (
+        await db_session.execute(select(NotificationDelivery).where(NotificationDelivery.notification_id == row.id))
+    ).scalar_one()
+    assert delivery.status == "sent"
+
+
+@pytest.mark.asyncio
+async def test_cancellation_waits_for_a_confirmed_delivery_checkpoint(db_session):
+    channel = _RecordingChannel("push")
+    _provide(channel)
+    delivery = await notifications_service.prepare_delivery(db_session, title="T", body="B")
+    await db_session.commit()
+    started, release = asyncio.Event(), asyncio.Event()
+    saved = []
+
+    async def checkpoint(key, outcome):
+        started.set()
+        await release.wait()
+        saved.append((key, outcome))
+
+    task = asyncio.create_task(notifications_service.dispatch(db_session, delivery, checkpoint=checkpoint))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert saved == [("chan-ext/push/0", ("push", "sent", None))]
+        assert len(channel.received) == 1
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
 
 
 @pytest.mark.asyncio
@@ -146,8 +205,301 @@ async def test_raise_on_failure_makes_a_total_delivery_failure_visible_to_the_ca
     assert "ntfy-dead ist nicht erreichbar" in str(info.value)
 
     [row] = (await db_session.execute(select(NotificationRow))).scalars().all()
+    assert info.value.notification_id == row.id
     [delivery] = (await db_session.execute(select(NotificationDelivery))).scalars().all()
     assert (delivery.notification_id, delivery.channel_id, delivery.status) == (row.id, "ntfy-dead", "failed")
+
+
+@pytest.mark.asyncio
+async def test_notify_retry_keeps_the_message_and_reports_only_the_current_attempt(file_db, monkeypatch):
+    from nodvard_deck.core.ws_hub import get_ws_hub
+    from nodvard_deck.db.session import get_engine
+    from nodvard_deck.ext.context import NotifyHandle, _PermissionChecker
+    from nodvard_deck.models import Notification
+
+    publish = AsyncMock()
+    monkeypatch.setattr(get_ws_hub(), "publish", publish)
+    held = []
+
+    class Channel(_RecordingChannel):
+        async def send(self, notification: SdkNotification) -> None:
+            held.append(get_engine().pool.checkedout())
+            await super().send(notification)
+
+    channel = Channel("push", fail=True)
+    _provide(channel)
+    handle = NotifyHandle(_PermissionChecker("system", ["notify.send"]), "system")
+    original = SdkNotification(
+        title="Alarm", body="Messwerte fehlen", severity=Severity.WARNING,
+        correlation_id="alarm:host-1", payload={"host_id": "host-1"},
+    )
+    with pytest.raises(NotificationNotDelivered) as failed:
+        await handle.send(original, raise_on_failure=True)
+    notification_id = failed.value.notification_id
+    assert notification_id is not None
+
+    channel.fail = False
+    result = await handle.send(
+        SdkNotification(title="Anderer Titel", body="Anderer Inhalt", payload={"host_id": "host-2"}),
+        raise_on_failure=True, retry_notification_id=notification_id,
+    )
+
+    assert result.notification_id == notification_id
+    assert (result.delivered, result.skipped, result.suppressed) == (True, False, False)
+    assert channel.received == [original]
+    assert held == [0, 0]
+    publish.assert_awaited_once()
+    async with file_db() as session:
+        [row] = (await session.execute(select(Notification))).scalars().all()
+        assert row.id == notification_id
+        statuses = (await session.execute(
+            select(NotificationDelivery.status).where(NotificationDelivery.notification_id == notification_id)
+        )).scalars().all()
+        assert sorted(statuses) == ["failed", "sent"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commit", [False, True])
+async def test_prepared_retry_preserves_transaction_choice(file_db, commit):
+    from nodvard_deck.db.session import get_engine
+    from nodvard_deck.models import Notification
+
+    async with file_db() as session:
+        original = await notifications_service.prepare_delivery(
+            session, title="Alarm", body="B", source_ext_id="system",
+        )
+        notification_id = original.row.id
+        await session.commit()
+        retry = await notifications_service.prepare_delivery(
+            session, title="Neu", body="B", source_ext_id="system",
+            retry_notification_id=notification_id, commit=commit,
+        )
+
+        assert retry.reused is True
+        assert retry.row.id == notification_id
+        assert retry.row.title == "Alarm"
+        assert session.in_transaction() is not commit
+        assert get_engine().pool.checkedout() == (0 if commit else 1)
+        await session.rollback()
+
+    async with file_db() as session:
+        [row] = (await session.execute(select(Notification))).scalars().all()
+        assert row.id == notification_id
+
+
+@pytest.mark.asyncio
+async def test_notify_handle_keeps_daily_markers_and_retry_delivery(file_db):
+    from nodvard_deck.ext.context import NotifyHandle, _PermissionChecker
+    from nodvard_deck.models import DailyNotificationMarker, Notification
+
+    channel = _RecordingChannel("push")
+    _provide(channel)
+    handle = NotifyHandle(_PermissionChecker("npm", ["notify.send"]), "npm")
+    note = SdkNotification(title="Zertifikat läuft ab", body="example.org", severity=Severity.WARNING)
+    day = date(2026, 12, 12)
+    assert await handle.send_once_per_day(note, day=day, key="cert:1") is True
+
+    handle = NotifyHandle(_PermissionChecker("npm", ["notify.send"]), "npm")
+    assert await handle.send_once_per_day(note, day=day, key="cert:1") is False
+    channel.fail = True
+    with pytest.raises(NotificationNotDelivered) as failed:
+        await handle.send(note, raise_on_failure=True)
+    notification_id = failed.value.notification_id
+    assert notification_id is not None
+
+    channel.fail = False
+    result = await handle.send(note, raise_on_failure=True, retry_notification_id=notification_id)
+    assert result.notification_id == notification_id
+    assert (result.delivered, result.skipped, result.suppressed) == (True, False, False)
+    assert channel.received == [note, note]
+    async with file_db() as session:
+        rows = (await session.execute(select(Notification))).scalars().all()
+        assert len(rows) == 2
+        marker = await session.get_one(DailyNotificationMarker, ("npm", day, "cert:1"))
+        assert marker.pending_notification_id is None
+        statuses = (await session.execute(
+            select(NotificationDelivery.status).where(NotificationDelivery.notification_id == notification_id)
+        )).scalars().all()
+        assert sorted(statuses) == ["failed", "sent"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preferences", [None, [], "ungültig", False, 7])
+async def test_daily_delivery_resumes_with_invalid_push_preferences(file_db, preferences):
+    from nodvard_deck.ext.context import NotifyHandle, _PermissionChecker
+    from nodvard_deck.models import DailyNotificationMarker
+    from nodvard_deck.services.notification_types import SETTING_KEY
+
+    waiting = asyncio.Event()
+
+    class PushChannel(_RecordingChannel):
+        uses_push_preferences = True
+
+        async def send(self, notification):
+            if not waiting.is_set():
+                waiting.set()
+                await asyncio.Future()
+            await super().send(notification)
+
+    first, push = _RecordingChannel("first"), PushChannel("push")
+    _provide(first)
+    _provide(push)
+    handle = NotifyHandle(_PermissionChecker("npm", ["notify.send"]), "npm")
+    note = SdkNotification(title="Zertifikat läuft ab", body="example.org", payload={"notification_type": "npm.certificate"})
+    day, key = date(2026, 12, 12), "cert:1"
+    task = asyncio.create_task(handle.send_once_per_day(note, day=day, key=key))
+    try:
+        await asyncio.wait_for(waiting.wait(), timeout=5)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    async with file_db() as session:
+        marker = await session.get_one(DailyNotificationMarker, ("npm", day, key))
+        assert marker.pending_notification_id is not None
+        await settings_service.set_global(session, SETTING_KEY, preferences)
+        await session.commit()
+
+    assert await handle.send_once_per_day(note, day=day, key=key) is False
+    assert first.received == push.received == [note]
+    async with file_db() as session:
+        marker = await session.get_one(DailyNotificationMarker, ("npm", day, key))
+        assert marker.pending_notification_id is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preferences", [None, [], "ungültig", False, 7])
+async def test_prepared_retry_normalizes_invalid_push_preferences(db_session, preferences):
+    from nodvard_deck.services.notification_types import SETTING_KEY
+
+    original = await notifications_service.prepare_delivery(
+        db_session, title="Alarm", body="B", source_ext_id="system",
+    )
+    await settings_service.set_global(db_session, SETTING_KEY, preferences)
+
+    retry = await notifications_service.prepare_delivery(
+        db_session, title="Neu", body="B", source_ext_id="system", retry_notification_id=original.row.id,
+    )
+
+    assert retry.row.id == original.row.id
+    assert retry.reused is True
+    assert retry.preferences == {}
+    assert await _notification_count(db_session) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defer_finalize", [False, True])
+async def test_dispatch_timeout_keeps_status_and_deferred_finalization(db_session, monkeypatch, defer_finalize):
+    from nodvard_deck.core.ws_hub import get_ws_hub
+
+    publish = AsyncMock()
+    monkeypatch.setattr(get_ws_hub(), "publish", publish)
+    checkpoint = AsyncMock()
+
+    class Channel(_RecordingChannel):
+        async def send(self, notification: SdkNotification) -> None:
+            await asyncio.Event().wait()
+
+    _provide(Channel("push"))
+    delivery = await notifications_service.prepare_delivery(db_session, title="Alarm", body="B")
+    await db_session.commit()
+    finalized = []
+
+    @asynccontextmanager
+    async def finalize(suppressed):
+        finalized.append(suppressed)
+        yield
+
+    statuses = await notifications_service.dispatch(
+        db_session, delivery, target_timeout_s=0.01, defer_finalize=defer_finalize,
+        checkpoint=checkpoint, finalize=finalize,
+    )
+
+    checkpoint.assert_awaited_once_with(
+        "chan-ext/push/0", ("push", "failed", "Keine Antwort (Zeitüberschreitung)."),
+    )
+    deliveries = (await db_session.execute(select(NotificationDelivery))).scalars().all()
+    if defer_finalize:
+        assert statuses is None
+        assert finalized == []
+        assert deliveries == []
+        publish.assert_not_awaited()
+    else:
+        assert statuses == ["failed"]
+        assert finalized == [False]
+        assert [(row.channel_id, row.status) for row in deliveries] == [("push", "failed")]
+        publish.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_prepared_retry_checks_the_saved_host_for_maintenance(db_session, window_clock):
+    original = await notifications_service.prepare_delivery(
+        db_session, title="Alarm", body="B", source_ext_id="system", payload={"host_id": "host-1"},
+    )
+    await db_session.commit()
+    await _running_window(db_session, ["host-1"])
+
+    retry = await notifications_service.prepare_delivery(
+        db_session, title="Neu", body="B", source_ext_id="system", payload={"host_id": "host-2"},
+        retry_notification_id=original.row.id,
+    )
+
+    assert retry.row.id == original.row.id
+    assert retry.row.payload == {"host_id": "host-1"}
+    assert retry.suppressed is True
+    assert await _notification_count(db_session) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_ext_id, existing", [(None, True), ("other", True), ("system", False)])
+async def test_retry_cannot_reuse_a_foreign_or_missing_notification(db_session, source_ext_id, existing):
+    original = await notifications_service.send(db_session, title="Alt", body="B", source_ext_id="system")
+
+    row, suppressed, statuses = await notifications_service._deliver_attempt(
+        db_session, title="Neu", body="B", source_ext_id=source_ext_id,
+        retry_notification_id=original.id if existing else "missing",
+    )
+
+    assert row.id != original.id
+    assert (row.title, row.source_ext_id) == ("Neu", source_ext_id)
+    assert suppressed is False
+    assert statuses == []
+    assert await _notification_count(db_session) == 2
+
+
+@pytest.mark.asyncio
+async def test_dispatch_preserves_a_completed_success_when_the_next_channel_is_muted(db_session, monkeypatch):
+    from nodvard_deck.core.ws_hub import get_ws_hub
+
+    publish = AsyncMock()
+    monkeypatch.setattr(get_ws_hub(), "publish", publish)
+    channel = _RecordingChannel("new")
+    _provide(channel)
+    delivery = await notifications_service.prepare_delivery(db_session, title="Alarm", body="B")
+    await db_session.commit()
+    finalized = []
+
+    async def current_policy():
+        return True, {}
+
+    @asynccontextmanager
+    async def finalize(suppressed):
+        finalized.append(suppressed)
+        yield
+
+    statuses = await notifications_service.dispatch(
+        db_session, delivery, raise_on_failure=True, finalize=finalize,
+        completed={"chan-ext/old/0": ("old", "sent", None)}, current_policy=current_policy,
+    )
+
+    assert statuses == ["sent", "suppressed"]
+    assert channel.received == []
+    assert finalized == [False]
+    publish.assert_awaited_once()
+    assert publish.await_args.args[1]["suppressed"] is False
+    deliveries = (await db_session.execute(select(NotificationDelivery))).scalars().all()
+    assert {row.channel_id: row.status for row in deliveries} == {"old": "sent", "new": "suppressed"}
 
 
 @pytest.mark.asyncio
@@ -420,6 +772,43 @@ async def test_notify_handle_returns_the_result_and_answers_would_suppress(db_se
     no_perm = NotifyHandle(_PermissionChecker("proxmox", []), "proxmox")
     with pytest.raises(PermissionDenied):
         await no_perm.would_suppress(host_id="host-1")
+
+
+@pytest.mark.asyncio
+async def test_retry_respects_notification_owner_correlation_and_maintenance(db_session, window_clock):
+    from nodvard_sdk.errors import PermissionDenied
+
+    from nodvard_deck.ext.context import NotifyHandle, _PermissionChecker
+
+    channel = _RecordingChannel("push", fail=True)
+    _provide(channel)
+    handle = NotifyHandle(_PermissionChecker("system", ["notify.send"]), "system")
+    notification = SdkNotification(title="Warnung", body="B", correlation_id="host-1:dienst", payload={"host_id": "host-1"})
+    with pytest.raises(NotificationNotDelivered) as failed:
+        await handle.send(notification, raise_on_failure=True)
+    notification_id = failed.value.notification_id
+    assert notification_id is not None
+    before = await _notification_count(db_session)
+    channel.fail = False
+
+    other = NotifyHandle(_PermissionChecker("other", ["notify.send"]), "other")
+    assert await other.retry(notification_id) is None
+    assert await handle.retry(notification_id, correlation_id="host-2:dienst") is None
+    no_perm = NotifyHandle(_PermissionChecker("system", []), "system")
+    with pytest.raises(PermissionDenied):
+        await no_perm.retry(notification_id)
+    await _running_window(db_session, ["host-1"])
+    result = await handle.retry(notification_id)
+    assert result is not None and result.suppressed is True
+    assert channel.received == []
+
+    await settings_service.set_global(db_session, "maintenance.windows", [])
+    await db_session.commit()
+    for _ in range(2):
+        result = await handle.retry(notification_id, correlation_id=notification.correlation_id)
+        assert result is not None and result.delivered is True
+    assert [n.title for n in channel.received] == ["Warnung"]
+    assert await _notification_count(db_session) == before
 
 
 @pytest.mark.asyncio

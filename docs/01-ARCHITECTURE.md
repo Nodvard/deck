@@ -1,7 +1,7 @@
 # 01: Architektur
 
 > Das Produkt heißt **Nodvard Deck**, im Code `nodvard_deck`. Technische Namen, die bestehende Installationen
-> weiter benötigen, stehen in [§ Alte und neue Namen](#alte-und-neue-namen) und in der [Inventur](ALTE-NAMEN.md).
+> weiter benötigen, stehen in [§ Alte und neue Namen](#alte-und-neue-namen).
 
 ## 1. Die drei Schichten
 
@@ -278,9 +278,7 @@ wird. Er hat zwei Positivlisten, beide mit Begründung je Eintrag: `KEPT_NAMES` 
 gilt; ein Test prüft, dass jede Angabe noch gebraucht wird). Diese beiden Listen sind maßgeblich. Für die alte Kennung
 des Moduls Docker braucht es keine Liste: Die Prüfung auf alte Namen verbietet nur das alte Paket und die alten Adressen.
 
-Die [zeilengenaue Inventur](ALTE-NAMEN.md) hält notwendige Kompatibilität (A), bereinigte Texte (B)
-und entfernte tote Logik (C) fest. A bleibt in dieser Bereinigung unverändert. Die Ausbauziele 1.0 und 1.1
-setzen eine eigene Migration mit geprüftem Rückweg voraus; die zugesagte API-Kompatibilität
+Das Entfernen alter technischer Namen setzt eine eigene Migration mit geprüftem Rückweg voraus; die zugesagte API-Kompatibilität
 ([04 §7](04-API.md#7-kompatibilität)) gilt dabei weiter. Alte API-Adressen bleiben in allen 1.x erreichbar.
 
 **Umbenannt: der alte Name funktioniert weiter (Übergang):**
@@ -309,7 +307,7 @@ setzen eine eigene Migration mit geprüftem Rückweg voraus; die zugesagte API-K
 | Datenbankdatei `lattice.db` (auch `db/lattice.db` in Sicherungen) | Umbenennen bräuchte eine Migration; nach einem Rollback öffnete das alte Image eine leere Datenbank |
 | Docker-Volume `deploy_lattice_data` | Sonst startet das Dashboard leer |
 | Zielordner `~/lattice-deploy-test` von `scripts/deploy_pi.sh` (Standardwert von `DEPLOY_ROOT`) | So ausgelieferte Installationen hängen daran; über `DEPLOY_ROOT` frei wählbar |
-| Linux-Benutzer `lattice` (UID 1000) im Container | Dateirechte im Datenordner |
+| Linux-Benutzer `lattice` im Container, nur noch als zweiter Name für UID 1000 (der Benutzer heißt `nodvard-deck`) | Ältere Anleitungen mit `compose exec -u lattice` gehen weiter; bleibt bis 2.0 |
 | Vorgabe `lattice` für `username` bei `POST /hosts/{id}/credentials/generate-key` (die Oberfläche schlägt beim Erzeugen `nodvard` vor und schickt den Namen immer mit); auf bestehenden Servern der Benutzer `lattice`, ältere Schlüssel mit Kommentar `lattice@<Name>` und alte sudo-Dateien `/etc/sudoers.d/lattice-<benutzer>` | Ältere Aufrufer der API schicken oft keinen Namen, ein anderer Standard wäre für sie eine stille Verhaltensänderung; bestehende Server sind so eingerichtet. Neue Schlüssel bekommen `nodvard@<Name>`, neue sudo-Regeln `/etc/sudoers.d/nodvard-<benutzer>`; eine alte Regel entfernt der Einrichtungsbefehl (mit sudo) nur, wenn sie genau die früher von Nodvard Deck angelegte ist |
 | Namen auf verwalteten Servern (systemd-Einheiten `lattice-upgrade-*`, Rollback-Tags, Zustandsordner) | Fortsetzen und Zurückrollen von Updates hängen daran |
 | API-Wert `source: "lattice"` | Dokumentierter Wert, Clients werten ihn aus |

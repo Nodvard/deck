@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from nodvard_deck.ext.runtime import get_extension_runtime, reset_extension_runtime
 from nodvard_deck.models import NotificationDelivery
-from nodvard_deck.services import notifications, settings, update_check
+from nodvard_deck.services import notifications, reachability, settings, update_check
 from nodvard_deck.services.notification_types import SETTING_KEY, catalog, defaults
 from nodvard_sdk.capabilities import NotificationChannel
 from sqlalchemy import select
@@ -123,6 +123,34 @@ async def test_defaults_preserve_existing_severity_priorities(stored, fake_ntfy_
     await notifications.send(db_session, title="Meldung", body="Inhalt", severity="warning",
                              payload={"notification_type": "host.down"})
     assert received[-1]["priority"] == "2"
+
+
+async def test_invalid_stored_push_rules_use_defaults(fake_ntfy_server, db_session, tmp_path, test_settings, client):
+    url, received, _ = fake_ntfy_server
+    await _channel(db_session, tmp_path, test_settings, url)
+    headers = _auth_header(await _bootstrap_owner(client))
+    await settings.set_global(db_session, SETTING_KEY, ["ungueltiger Wert"])
+    await db_session.commit()
+
+    await notifications.send(db_session, title="Meldung", body="Inhalt", payload={"notification_type": "host.down"})
+    assert [r["priority"] for r in received] == ["3"]
+    response = await client.get("/api/v1/settings", headers=headers)
+    assert response.status_code == 200
+    assert next(row["value"] for row in response.json() if row["key"] == SETTING_KEY) == defaults(TYPES)
+
+
+@pytest.mark.parametrize("commit", [False, True])
+@pytest.mark.parametrize("stored", [None, ["ungültiger Wert"], {"host.down": {"enabled": False}}])
+async def test_prepared_delivery_preserves_commit_and_push_preferences(db_session, commit, stored):
+    await settings.set_global(db_session, SETTING_KEY, stored)
+    delivery = await notifications.prepare_delivery(
+        db_session, title="Meldung", body="Inhalt", commit=commit,
+        payload={"notification_type": "host.down"},
+    )
+    assert db_session.in_transaction() is not commit
+    assert delivery.preferences == (stored if isinstance(stored, dict) else {})
+    assert delivery.row.id is not None
+    assert delivery.row.payload == {"notification_type": "host.down"}
 
 
 async def test_unknown_types_and_test_messages_still_send(fake_ntfy_server, db_session, tmp_path, test_settings):
@@ -245,7 +273,13 @@ def test_shipped_notification_builders_identify_their_types():
     root = Path(__file__).resolve().parents[2]
     seen = set()
     for path in (root / "extensions").glob("*/src/**/*.py"):
-        for call in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        module = ast.parse(path.read_text(encoding="utf-8"))
+        constants = {
+            target.id: assignment.value
+            for assignment in module.body if isinstance(assignment, ast.Assign)
+            for target in assignment.targets if isinstance(target, ast.Name)
+        }
+        for call in ast.walk(module):
             if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "Notification":
                 continue
             payload = next((kw.value for kw in call.keywords if kw.arg == "payload"), None)
@@ -254,23 +288,30 @@ def test_shipped_notification_builders_identify_their_types():
                          if isinstance(k, ast.Constant) and k.value == "notification_type"), None)
             assert kind is not None, str(path)
             if isinstance(kind, ast.Constant):
-                assert kind.value in TYPES, (str(path), kind.value)
-                seen.add(kind.value)
+                kinds = [kind]
+            elif isinstance(kind, ast.Subscript) and isinstance(kind.value, ast.Name):
+                mapping = constants.get(kind.value.id)
+                kinds = mapping.values if isinstance(mapping, ast.Dict) else []
+            else:
+                kinds = []
+            for entry in kinds:
+                assert isinstance(entry, ast.Constant) and entry.value in TYPES, (str(path), ast.unparse(entry))
+                seen.add(entry.value)
     assert {key for key in TYPES if key.split(".")[0] not in ("deck", "account", "host", "secret", "proxmox", "synology")
             and key not in ("shield.security_updates", "shield.updates_available", "shield.reboot_required",
                             "shield.update_check_failed")} <= seen
 
 
 @pytest.mark.parametrize("source", [
-    "api/v1/users.py", "services/auth.py", "services/backups.py", "services/update_helper.py", "services/reachability.py",
-    "services/update_check.py",
+    "api/v1/users.py", "services/auth.py", "services/backups.py", "services/extensions.py",
+    "services/update_helper.py", "services/update_check.py",
 ])
 def test_core_senders_identify_their_types(source):
     root = Path(__file__).resolve().parents[1] / "src" / "nodvard_deck"
     calls = [call for call in ast.walk(ast.parse((root / source).read_text(encoding="utf-8")))
              if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
              and isinstance(call.func.value, ast.Name) and call.func.value.id == "notifications_service"
-             and call.func.attr in ("send", "deliver")]
+             and call.func.attr in ("send", "deliver", "prepare_delivery")]
     assert calls
     for call in calls:
         payload = next((kw.value for kw in call.keywords if kw.arg == "payload"), None)
@@ -280,6 +321,32 @@ def test_core_senders_identify_their_types(source):
         assert kind is not None
         values = [kind.body, kind.orelse] if isinstance(kind, ast.IfExp) else [kind]
         assert all(isinstance(value, ast.Constant) and value.value in TYPES for value in values)
+
+
+@pytest.mark.parametrize(("signal", "loss", "kind"), [
+    ("ping_down", 100.0, "host.ping_down"),
+    ("ping_down_up", 0.0, "host.ping_up"),
+    ("loss", 33.3, "host.packet_loss"),
+    ("loss_up", 0.0, "host.packet_loss_up"),
+    ("port_down", None, "host.ping_down"),
+    ("port_down_up", None, "host.ping_up"),
+])
+async def test_prepared_ping_notification_identifies_its_type(db_session, signal, loss, kind):
+    target = reachability.Target("test-host", "Test", "192.0.2.1", 22)
+    delivery = await reachability._prepare_ping_message(db_session, target, signal, loss, True, None)
+    assert delivery.row.payload["notification_type"] == kind
+    assert kind in TYPES
+
+
+@pytest.mark.parametrize(("signal", "kind"), [
+    ("down", "host.down"), ("late_down", "host.down"), ("up", "host.up"),
+])
+async def test_prepared_port_notification_identifies_its_type(db_session, signal, kind):
+    target = reachability.Target("test-host", "Test", "192.0.2.1", 22)
+    delivery = await reachability._prepare_port_message(reachability._Message(signal, target))
+    assert delivery is not None
+    assert delivery.row.payload["notification_type"] == kind
+    assert kind in TYPES
 
 
 def test_catalog_combines_core_types_and_installed_extension_metadata(tmp_path):

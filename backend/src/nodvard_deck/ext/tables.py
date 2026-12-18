@@ -6,13 +6,15 @@ import asyncio
 import logging
 import re
 import sqlite3
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from sqlalchemy import Engine, event
 from sqlalchemy.util import await_only
 
 GUARD_OPTION = "nodvard_table_guard"
+TABLE_OWNERS_KEY = "extension.migrated_table_owners"
+UNRESOLVED_TABLE_OWNER = ""
 _LOCK = "nodvard_table_guard_lock"
 
 _log = logging.getLogger(__name__)
@@ -45,12 +47,24 @@ class TablePrefixViolation(Exception):
     pass
 
 
+def _owns_table(
+    name: str, prefixes: tuple[str, ...], known_prefixes: Iterable[str], table_owners: Mapping[str, str],
+) -> bool:
+    owner = table_owners.get(name)
+    if owner is None:
+        owner = max((p for p in (*prefixes, *known_prefixes) if name.startswith(p)), key=len, default=None)
+    return owner in prefixes
+
+
 def validate_table_prefix(
-    ext_id: str, table_names: Iterable[str], *, expected_prefix: str | tuple[str, ...]
+    ext_id: str, table_names: Iterable[str], *, expected_prefix: str | tuple[str, ...],
+    known_prefixes: Iterable[str] = (),
+    table_owners: Mapping[str, str] | None = None,
 ) -> None:
     """Jede Tabelle muss mit einem erlaubten Präfix beginnen (nach einer Umbenennung auch die der alten Kennungen)."""
     prefixes = (expected_prefix,) if isinstance(expected_prefix, str) else tuple(expected_prefix)
-    violations = [name for name in table_names if not name.startswith(prefixes)]
+    owners = {} if table_owners is None else table_owners
+    violations = [name for name in table_names if not _owns_table(name, prefixes, known_prefixes, owners)]
     if violations:
         allowed = " oder ".join(f"'{p}'" for p in prefixes)
         raise TablePrefixViolation(
@@ -62,9 +76,14 @@ def validate_table_prefix(
 class TableGuard:
     """SQLite-Autorisierer einer `ctx.db`-Session: Lesen und Schreiben nur in den Tabellen mit Präfix der Extension."""
 
-    def __init__(self, ext_id: str, prefixes: tuple[str, ...]) -> None:
+    def __init__(
+        self, ext_id: str, prefixes: tuple[str, ...], *, known_prefixes: Iterable[str] = (),
+        table_owners: Mapping[str, str] | None = None,
+    ) -> None:
         self.ext_id = ext_id
         self.prefixes = prefixes
+        self.known_prefixes = known_prefixes
+        self.table_owners = {} if table_owners is None else table_owners
         self.open = True
 
     def __call__(self, action: int, arg1: str | None, arg2: str | None, _db: str | None, _source: str | None) -> int:
@@ -78,7 +97,7 @@ class TableGuard:
         elif action == sqlite3.SQLITE_PRAGMA and arg1 == "data_version" and arg2 is None:
             return sqlite3.SQLITE_OK  # liest nur einen Zähler; FTS5 fragt ihn bei jeder Abfrage selbst ab
         elif action in _TABLE_ACTIONS:
-            if arg1 is not None and arg1.startswith(self.prefixes):
+            if arg1 is not None and _owns_table(arg1, self.prefixes, self.known_prefixes, self.table_owners):
                 return sqlite3.SQLITE_OK
             what = f"Tabelle {arg1}"
         else:

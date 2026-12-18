@@ -146,6 +146,7 @@ def test_format_bytes():
     assert format_bytes(4 * 1024**3) == "4 GB"
     assert format_bytes(1536 * 1024) == "1,5 MB"
     assert format_bytes(500) == "500 Bytes"
+    assert format_bytes(1024**3 * 10**400) == f"{10**400} GB"
 
 
 # --- Die echte App ----------------------------------------------------------
@@ -306,3 +307,26 @@ async def test_errors_of_the_app_after_the_413_are_swallowed_but_not_otherwise()
     accepted = BodyLimitMiddleware(failing_after_read, max_body_bytes=100)
     with pytest.raises(RuntimeError):
         await accepted(_scope([(b"content-length", b"50")]), _receiver([b"a" * 50]), send)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/api/v1/system/restore/upload", "/api/v1/auth/bootstrap/restore/upload"])
+@pytest.mark.parametrize("declared", [True, False])
+async def test_restore_body_limit_reports_human_readable_sizes(path, declared):
+    import json
+
+    sent = []
+
+    async def app(scope, receive, send):
+        while (await receive())["type"] != "http.disconnect":
+            pass
+
+    async def send(message):
+        sent.append(message)
+
+    scope = _scope([(b"content-length", b"2048")] if declared else [])
+    scope["path"] = path
+    await BodyLimitMiddleware(app, max_body_bytes=1024)(scope, _receiver([b"x" * 2048]), send)
+    assert sent[0]["status"] == 413
+    detail = json.loads(sent[1]["body"])["detail"]
+    assert "erlaubt sind höchstens 1 KB" in detail
+    assert ("angegebene Größe: 2 KB" if declared else "bis zum Abbruch empfangen: 2 KB") in detail

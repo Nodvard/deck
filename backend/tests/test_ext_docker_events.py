@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from http import HTTPStatus
 from types import SimpleNamespace
 
 import pytest
@@ -103,6 +104,21 @@ class _Exec:
 
 
 @pytest.mark.asyncio
+async def test_route_documents_errors(client, docker_on, monkeypatch):
+    from nodvard_deck.main import app
+
+    monkeypatch.setattr(app, "openapi_schema", None)
+    answer = await client.get("/api/v1/system/openapi.json", headers=docker_on.owner)
+    assert answer.status_code == 200
+    paths = answer.json()["paths"]
+    expected = {str(code): {"description": HTTPStatus(code).phrase, "content": {"application/json": {}}}
+                for code in (422, 502)}
+    for extension in ("docker", "service-matrix"):
+        responses = paths[f"/api/v1/ext/{extension}/hosts/{{host_id}}/events"]["get"]["responses"]
+        assert {code: responses.get(code) for code in expected} == expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("exec_", "error"), [
     (_Exec(error=TimeoutError()), "Docker hat nach 30 Sekunden nicht geantwortet."),
     (_Exec(error=ConnectionResetError("weg")), "Server nicht erreichbar: weg"),
@@ -121,12 +137,17 @@ async def test_read_errors_are_named(exec_, error):
 
 
 @pytest.mark.asyncio
-async def test_the_route(client, docker_on):
+async def test_the_route(client, db_session, docker_on):
+    from nodvard_deck.services import hosts as hosts_service
     from nodvard_deck_ext_docker.events import cmd_events
 
+    operate = await hosts_service.create_host(db_session, name="nur-bedienen", address="10.0.0.7", tags=["docker-bedienen"])
+    await db_session.commit()
     url = f"/api/v1/ext/docker/hosts/{docker_on.host}/events"
     assert (await client.get(url, headers=docker_on.viewer)).status_code == 403
     assert (await client.get(f"/api/v1/ext/docker/hosts/{docker_on.other}/events", headers=docker_on.owner)).status_code == 404
+    assert (await client.get(f"/api/v1/ext/docker/hosts/{operate.id}/events", headers=docker_on.owner)).status_code == 409
+    assert (await client.get(url, params={"host_id": docker_on.other}, headers=docker_on.owner)).status_code == 400
     assert (await client.get(f"{url}?hours=5", headers=docker_on.owner)).status_code == 422
     docker_on.exec.verb = result(_line("container", "die", 100, name="web", exitCode="1") + "\n")
     body = (await client.get(f"{url}?hours=168", headers=docker_on.owner)).json()

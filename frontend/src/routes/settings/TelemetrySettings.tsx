@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { apiFetch } from "../../lib/api";
 import { useAuthStore } from "../../state/auth";
+import { useEdition } from "../../state/edition";
 import { Button, Card, NoticeLine, PageHeader, type Notice } from "./ui";
 
 type Choices = { basis: boolean; nutzung: boolean; fehler: boolean };
@@ -22,6 +23,11 @@ const BLOCKED: Record<string, string> = {
   privacy: "Das Teilen bleibt gesperrt, bis die Datenschutzerklärung veröffentlicht und die Freigabe konfiguriert ist.",
   endpoint: "Es ist noch keine gültige Empfängeradresse konfiguriert. Es wird nichts gesendet.",
 };
+const DOCK_BLOCKED: Record<string, string> = {
+  ...BLOCKED,
+  privacy: "Das Teilen von Nutzungsdaten ist in dieser Version nicht freigeschaltet. Es wird nichts gesendet.",
+  endpoint: "Für diese Installation ist kein Empfänger eingerichtet. Es wird nichts gesendet.",
+};
 const RESULTS: Record<string, string> = {
   sent: "Bericht gesendet.", failed: "Der Versand ist fehlgeschlagen. Ein neuer Versuch ist frühestens nach 24 Stunden möglich.",
   disabled: "Es wird nichts gesendet. Das Teilen ist ausgeschaltet oder gesperrt.",
@@ -33,6 +39,7 @@ const RESULTS: Record<string, string> = {
 const OUTCOMES: Record<string, string> = { sent: "Gesendet", failed: "Fehlgeschlagen", sending: "Sendeversuch begonnen", deleted: "Löschwunsch bestätigt" };
 
 export function TelemetrySettings({ onNext, onBack }: { onNext?: () => void; onBack?: () => void }): JSX.Element {
+  const edition = useEdition();
   const owner = useAuthStore((s) => s.user?.is_owner === true);
   const [data, setData] = useState<TelemetryState | null>(null);
   const [draft, setDraft] = useState<Choices>(OFF);
@@ -115,12 +122,18 @@ export function TelemetrySettings({ onNext, onBack }: { onNext?: () => void; onB
   return <div data-testid="telemetry-settings">
     <PageHeader title="Nutzungsdaten" description="Freiwillig, standardmäßig aus. Jede Stufe lässt sich einzeln wählen und jederzeit ausschalten." />
     <NoticeLine notice={notice} />
-    {data.blocked && <p role="status" className="mb-4 text-sm">{BLOCKED[data.blocked]}</p>}
+    {data.blocked && <p role="status" className="mb-4 text-sm">{(edition.id === "dock" ? DOCK_BLOCKED : BLOCKED)[data.blocked]}</p>}
     <Card title="Nutzungsdaten teilen">
       <div className="flex flex-col gap-4">
         {([
           ["basis", "Stufe 1: Basis", "Version, Produkt, Installationsart, Architektur und Sprache."],
-          ["nutzung", "Stufe 2: Nutzung", "Mitgelieferte aktive Module, Anzahl fremder Module als Klasse, Server- und Benutzerklasse, Zwei-Faktor und automatische Deck-Sicherungen."],
+          [
+            "nutzung",
+            "Stufe 2: Nutzung",
+            edition.choose_modules
+              ? "Mitgelieferte aktive Module, Anzahl fremder Module als Klasse, Server- und Benutzerklasse, Zwei-Faktor und automatische Deck-Sicherungen."
+              : `Aktive Module, Anzahl fremder Module als Klasse, Server- und Benutzerklasse, Zwei-Faktor und automatische ${edition.product_name.replace(/^Nodvard\s+/, "")}-Sicherungen.`,
+          ],
           ["fehler", "Stufe 3: Fehler", "Zähler für feste Fehlerarten, höchstens 99 je Art. Keine Fehlertexte."],
         ] as const).map(([key, label, description]) => <label key={key} className="flex items-start gap-3 text-sm">
           <input type="checkbox" role="switch" checked={draft[key]} disabled={busy || (!!data.blocked && !draft[key])}

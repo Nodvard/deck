@@ -39,6 +39,11 @@ function renderAudit() {
 }
 
 describe("auditActionLabel", () => {
+  it("kennt Alarmregeln und Dienstauswahl", () => {
+    expect(auditActionLabel("ext_system.alarm_rules_changed")).toBe("Alarmregeln geändert");
+    expect(auditActionLabel("ext_system.service_watch_changed")).toBe("Dienstauswahl für die Überwachung geändert");
+  });
+
   it("kennt die Vorgänge der Wiederherstellung, des Updates und der Beispieldaten", () => {
     expect(auditActionLabel("system.restore.applied")).toBe("Wiederherstellung durchgeführt");
     expect(auditActionLabel("system.update.requested")).toBe("Update angefordert");

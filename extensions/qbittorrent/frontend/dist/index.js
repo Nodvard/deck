@@ -38,7 +38,7 @@ var UNITLESS = /* @__PURE__ */ new Set([
   "zIndex",
   "zoom"
 ]);
-function styleRef(values, ref) {
+function styleOnlyRef(values) {
   let style;
   return (node) => {
     style?.remove();
@@ -59,13 +59,11 @@ function styleRef(values, ref) {
         declaration.setProperty(name, `${value}${unit}`);
       }
     }
-    if (typeof ref === "function") ref(node);
-    else if (ref) ref.current = node;
   };
 }
 
 // src/QbittorrentPage.tsx
-import { useCallback, useEffect as useEffect3, useRef as useRef2, useState as useState2 } from "react";
+import { useCallback, useEffect as useEffect2, useRef as useRef2, useState } from "react";
 
 // ../../_shared/frontend/src/lifecycle.ts
 import { useEffect, useRef } from "react";
@@ -339,8 +337,7 @@ function LoadError({ what, error, onRetry, hint, compact = false }) {
   ] });
 }
 
-// ../../_shared/frontend/src/links.tsx
-import { useEffect as useEffect2, useState } from "react";
+// ../../_shared/frontend/src/SettingsLink.tsx
 import { jsx as jsx3 } from "react/jsx-runtime";
 function SettingsLink({
   to,
@@ -351,6 +348,8 @@ function SettingsLink({
   if (!deck().hasPermission(permission)) return null;
   return /* @__PURE__ */ jsx3("a", { href: to, className: buttonClass(variant), children });
 }
+
+// ../../_shared/frontend/src/safeHref.ts
 function safeHref(url) {
   const text = url?.trim();
   if (!text || !/^https?:\/\//i.test(text)) return void 0;
@@ -458,7 +457,7 @@ function TorrentRow({ torrent }) {
         "aria-valuemax": 100,
         "aria-valuenow": torrent.progress_percent,
         className: "h-1 w-full overflow-hidden rounded bg-white/10",
-        children: /* @__PURE__ */ jsx4("div", { className: "h-full rounded bg-[var(--color-accent)]", ref: styleRef({ width: `${torrent.progress_percent}%` }) })
+        children: /* @__PURE__ */ jsx4("div", { className: "h-full rounded bg-[var(--color-accent)]", ref: styleOnlyRef({ width: `${torrent.progress_percent}%` }) })
       }
     )
   ] });
@@ -532,9 +531,9 @@ function ConnectionCard({ connection, onRetry }) {
 }
 function QbittorrentPage() {
   const unmountSignal = useUnmountSignal();
-  const [data, setData] = useState2(null);
-  const [error, setError] = useState2(null);
-  const [loading, setLoading] = useState2(true);
+  const [data, setData] = useState(null);
+  const [error, setError] = useState(null);
+  const [loading, setLoading] = useState(true);
   const seq = useRef2(0);
   const load = useCallback((refresh) => {
     const mine = ++seq.current;
@@ -550,7 +549,7 @@ function QbittorrentPage() {
       if (mine === seq.current) setLoading(false);
     });
   }, [unmountSignal]);
-  useEffect3(() => {
+  useEffect2(() => {
     load(false);
   }, [load]);
   const reload = useCallback(() => load(true), [load]);

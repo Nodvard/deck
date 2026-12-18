@@ -9,7 +9,6 @@ import json
 import re
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -20,11 +19,10 @@ from nodvard_deck.services import extensions as extensions_service
 from nodvard_deck.services import hosts as hosts_service
 from sqlalchemy import select
 
-REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
-sys.path.insert(0, str(REPO_EXTENSIONS_DIR / "gameserver" / "src"))
+from extension_test_support import enable_module, extension_path
 
-from nodvard_deck_ext_gameserver.profiles import ServerConfig, get_profile  # noqa: E402
-from nodvard_deck_ext_gameserver.profiles.valheim import parse_server_args  # noqa: E402
+REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
+_extension_path = extension_path("gameserver")
 
 
 def _status(**overrides):
@@ -72,6 +70,8 @@ def _status(**overrides):
 def test_valheim_status_is_parsed_relative_to_the_vms_own_clock():
     import json
 
+    from nodvard_deck_ext_gameserver.profiles import get_profile
+
     s = get_profile("valheim-windows").parse_status("Warnung vorneweg\n" + json.dumps({**_status(), "service": "Running"}))
     assert (s["service_name"], s["running"], s["version"], s["join_code"], s["players_online"]) == ("ValheimServer", True, "1.0.12", "413749", 2)
     assert s["join_code_age_s"] == 5 * 3600 + 34 * 60 + 45
@@ -90,6 +90,9 @@ def test_valheim_status_is_parsed_relative_to_the_vms_own_clock():
 
 
 def test_server_args_and_invalid_config_values():
+    from nodvard_deck_ext_gameserver.profiles import ServerConfig, get_profile
+    from nodvard_deck_ext_gameserver.profiles.valheim import parse_server_args
+
     assert parse_server_args('-name "Mein Server" -world W -port 2457 -preset hard -modifier raids none -modifier portals casual')["modifiers"] == ["raids: none", "portals: casual"]
     assert parse_server_args("C:\\valheim\\valheim_server.exe -world W -public 0")["public"] is False
     profile = get_profile("valheim-windows")
@@ -100,10 +103,14 @@ def test_server_args_and_invalid_config_values():
 
 
 def test_server_name_may_contain_a_hyphen_surrounded_by_spaces():
+    from nodvard_deck_ext_gameserver.profiles.valheim import parse_server_args
+
     assert parse_server_args('-name "Hugin - West" -world Welt')["name"] == "Hugin - West"
 
 
 def test_default_world_name_is_used_by_status_and_backup_commands():
+    from nodvard_deck_ext_gameserver.profiles import ServerConfig, get_profile
+
     profile = get_profile("valheim-windows")
 
     config = ServerConfig(profile="valheim-windows")
@@ -112,6 +119,8 @@ def test_default_world_name_is_used_by_status_and_backup_commands():
 
 
 def test_stopped_service_does_not_report_players_from_old_log_lines():
+    from nodvard_deck_ext_gameserver.profiles import get_profile
+
     status = get_profile("valheim-windows").parse_status(json.dumps({**_status(), "service": "Stopped"}))
 
     assert status["players_online"] is None
@@ -119,6 +128,8 @@ def test_stopped_service_does_not_report_players_from_old_log_lines():
 
 def test_commands_fit_the_windows_command_line_and_never_carry_the_password():
     """cmd.exe (Standard-Shell von Windows-OpenSSH) nimmt hoechstens 8191 Zeichen."""
+    from nodvard_deck_ext_gameserver.profiles import ServerConfig, get_profile
+
     profile = get_profile("valheim-windows")
     config = ServerConfig(profile="valheim-windows", values={"log_path": "D:\\Spiele\\Valheim Dedicated Server\\logs\\service-out.log"})
     command = profile.status_command(config)
@@ -138,6 +149,8 @@ def test_service_actions_and_backup_stop_on_errors_and_check_the_state_afterward
     """Das Prelude setzt $ErrorActionPreference='SilentlyContinue' -- ein
     gescheitertes Start-Service/Copy-Item fiel dadurch nicht auf, der letzte Befehl
     gelang, Exit 0, Nodvard Deck meldete "erledigt"."""
+    from nodvard_deck_ext_gameserver.profiles import ServerConfig, get_profile
+
     profile = get_profile("valheim-windows")
     config = ServerConfig(profile="valheim-windows")
     for action, cmdlet, want in (("start", "Start-Service", "Running"), ("stop", "Stop-Service", "Stopped"), ("restart", "Restart-Service", "Running")):
@@ -175,6 +188,8 @@ needs_pwsh = pytest.mark.skipif(_PWSH is None, reason="PowerShell (pwsh) nicht i
 
 
 def _run_on_fake_windows(action: str, *, state: str = "Stopped", mode: str = "ok", values: dict | None = None):
+    from nodvard_deck_ext_gameserver.profiles import ServerConfig, get_profile
+
     config = ServerConfig(profile="valheim-windows", values={"service_name": "ValheimServer", **(values or {})})
     script = _FAKE_WINDOWS.replace("{STATE}", state).replace("{MODE}", mode) + _script(get_profile("valheim-windows").action_command(action, config))
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
@@ -235,7 +250,7 @@ async def _setup(client, db_session, test_settings, local_ssh_server, *, host_st
     login = await client.post("/api/v1/auth/login", json={"username": "owner1", "password": "correct-horse-battery"})
     token = login.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
-    assert (await client.post("/api/v1/extensions/gameserver/enable", headers=headers)).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/gameserver/enable", headers=headers)).status_code == 200
     return host, headers
 
 
@@ -272,15 +287,17 @@ async def test_details_show_players_world_and_join_code_over_real_ssh(client, db
 NO_POWERSHELL = (127, "", "bash: line 1: powershell: command not found\n")
 
 
-def _linux_answers(monkeypatch, command: str) -> None:
-    import conftest
-
-    monkeypatch.setitem(conftest.FAKE_PROBE, command, NO_POWERSHELL)
+def _linux_answers(fake_probe, command: str) -> None:
+    fake_probe[command] = NO_POWERSHELL
 
 
 @pytest.mark.asyncio
-async def test_linux_server_gets_a_clear_sentence_instead_of_an_error_id(client, db_session, test_settings, local_ssh_server, monkeypatch):
-    _linux_answers(monkeypatch, get_profile(None).status_command(ServerConfig(profile="valheim-windows")))
+async def test_linux_server_gets_a_clear_sentence_instead_of_an_error_id(
+    client, db_session, test_settings, local_ssh_server, fake_probe
+):
+    from nodvard_deck_ext_gameserver.profiles import ServerConfig, get_profile
+
+    _linux_answers(fake_probe, get_profile(None).status_command(ServerConfig(profile="valheim-windows")))
     host, headers = await _setup(client, db_session, test_settings, local_ssh_server)
 
     body = (await client.get(f"/api/v1/ext/gameserver/servers/{host.id}", headers=headers)).json()
@@ -302,12 +319,14 @@ async def test_other_failures_of_the_status_script_keep_the_error_id(client, db_
 
 
 @pytest.mark.asyncio
-async def test_own_join_code_command_runs_although_the_profile_does_not_fit(client, db_session, test_settings, local_ssh_server, monkeypatch):
-    import conftest
+async def test_own_join_code_command_runs_although_the_profile_does_not_fit(
+    client, db_session, test_settings, local_ssh_server, fake_probe
+):
+    from nodvard_deck_ext_gameserver.profiles import ServerConfig, get_profile
 
     log_command = "cat /srv/spiel/server.log"
-    _linux_answers(monkeypatch, get_profile(None).status_command(ServerConfig(profile="valheim-windows")))
-    monkeypatch.setitem(conftest.FAKE_PROBE, log_command, (0, 'Session "Test" registered with join code 123456\n', ""))
+    _linux_answers(fake_probe, get_profile(None).status_command(ServerConfig(profile="valheim-windows")))
+    fake_probe[log_command] = (0, 'Session "Test" registered with join code 123456\n', "")
     host, headers = await _setup(client, db_session, test_settings, local_ssh_server)
     record = await db_session.get(ExtensionRecord, "gameserver")
     record.settings = {"log_command": log_command}

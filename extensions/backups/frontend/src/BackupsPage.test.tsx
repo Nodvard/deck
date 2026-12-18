@@ -27,6 +27,9 @@ function mockFetch(opts: { jobs?: unknown[]; history?: unknown[]; onRetry?: () =
     if (url.endsWith("/ext/backups/unprotected")) {
       return new Response(JSON.stringify(opts.unprotected ?? { guests: [], errors: [] }), { status: 200 });
     }
+    if (url.endsWith("/ext/backups/unprotected/pve2/110/job") && method === "POST") {
+      return new Response(JSON.stringify({ action_id: "a1", status: "proposed", risk: "high" }), { status: 200 });
+    }
     if (url.endsWith("/history") && opts.history) {
       return new Response(JSON.stringify(opts.history), { status: 200 });
     }
@@ -63,6 +66,103 @@ beforeEach(() => {
 });
 
 describe("BackupsPage Zusammenfassung", () => {
+  it("zeigt beim Laden des Verlaufs den HTTP-Fehler einer HTML-Antwort", async () => {
+    const fetchMock = mockFetch();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/history")) {
+        return new Response("<html>Abfrage gescheitert</html>", { status: 500 });
+      }
+      return fetchMock(input, init);
+    }));
+    render(<BackupsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Verlauf" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("HTTP 500");
+  });
+
+  it.each([true, false])("zeigt Teilstände im Verlauf mit gelesenen Läufen: %s", async (hasEntries) => {
+    const fetchMock = mockFetch({ jobs: [{ ...JOBS[0], last_status: "ok", coverage_note: "Unvollständig, 500 von 601" }] });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/history")) return new Response(JSON.stringify(hasEntries ? [{
+        upid: "group", node: "pve2", status: "ok", started_at: 1700000000,
+        coverage_note: "Protokoll: Unvollständig, 5000 von 8000",
+      }] : []), { status: 200, headers: { "X-Deck-Coverage": "Unvollständig, 400 von 601" } });
+      return fetchMock(input, init);
+    }));
+    render(<BackupsPage />);
+    expect(await screen.findByText("Unvollständig, 500 von 601")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Verlauf" }));
+    expect(await screen.findByText("Unvollständig, 400 von 601")).toBeInTheDocument();
+    if (hasEntries) {
+      expect(await screen.findByText("Protokoll: Unvollständig, 5000 von 8000")).toBeInTheDocument();
+      expect(screen.getByText(/OK \(pve2\)/)).toBeInTheDocument();
+    }
+    expect(screen.queryByText("Keine Läufe bekannt.")).not.toBeInTheDocument();
+  });
+
+  it.each([false, true])("fragt vor dem Anlegen mit Löschhinweis nach (bestätigt: %s)", async (confirmed) => {
+    confirmDialog.mockResolvedValueOnce(confirmed);
+    const fetchMock = mockFetch({
+      unprotected: {
+        guests: [{ connection: "pve2", vmid: "110", name: "game-win", host_id: "h2", kind: "VM" }],
+        errors: [],
+      },
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<BackupsPage />);
+
+    await screen.findByRole("button", { name: "Verlauf" });
+    fireEvent.click(await screen.findByRole("button", { name: "Job anlegen" }));
+    fireEvent.click(screen.getByRole("button", { name: "Anlegen" }));
+
+    await waitFor(() => expect(confirmDialog).toHaveBeenCalled());
+    expect(confirmDialog.mock.calls[0][0]).toMatch(/Sicherungen .*gelöscht werden/);
+    if (confirmed) await screen.findByText("Angelegt.");
+    else expect(await screen.findByRole("button", { name: "Anlegen" })).toBeEnabled();
+    const posts = fetchMock.mock.calls.filter(([, init]) => init?.method === "POST").map(([url]) => url);
+    expect(posts).toEqual(confirmed ? [
+      expect.stringContaining("/ext/backups/unprotected/pve2/110/job"),
+      expect.stringContaining("/actions/a1/approve"),
+    ] : []);
+    if (confirmed) {
+      const createIndex = fetchMock.mock.calls.findIndex(([url]) => String(url).endsWith("/pve2/110/job"));
+      expect(confirmDialog.mock.invocationCallOrder[0]).toBeLessThan(fetchMock.mock.invocationCallOrder[createIndex]);
+    }
+  });
+
+  it("zeigt für einen ungesicherten Beispielgast keine Schreibaktionen", async () => {
+    vi.stubGlobal("fetch", mockFetch({ unprotected: {
+      guests: [
+        { connection: "Demo", vmid: "105", name: "Beispiel-LXC", kind: "Container", read_only: true },
+        { connection: "Demo", vmid: "105", name: "Echter Gast", kind: "Container" },
+      ], errors: [],
+    } }));
+    render(<BackupsPage />);
+
+    const box = within(await screen.findByTestId("unprotected"));
+    const [example, real] = box.getAllByRole("listitem").map((row) => within(row));
+    expect(example.getByText("Beispiel-LXC")).toBeInTheDocument();
+    expect(example.queryByRole("button")).toBeNull();
+    expect(real.getByRole("button", { name: "Bewusst so lassen" })).toBeEnabled();
+    expect(real.getByRole("button", { name: "Job anlegen" })).toBeEnabled();
+  });
+
+  it("ordnet Sicherungen nach Verbindung und Beispielstatus zu", async () => {
+    const job = { ...JOBS[0], connection: "Demo", vmid: "101" };
+    const exampleJob = { ...job, job_ref: "Demo--demo-taeglich--101", read_only: true };
+    const entry = { connection: "Demo", vmid: "101", newest_at: 1700000000, total_size: 100 };
+    vi.stubGlobal("fetch", mockFetch({
+      jobs: [job, exampleJob],
+      inventory: { guests: [
+        { ...entry, count: 1, storages: ["echter-speicher"] },
+        { ...entry, count: 7, storages: ["demo-speicher"], read_only: true },
+      ] },
+    }));
+    render(<BackupsPage />);
+
+    await waitFor(() => expect(screen.getByTestId(`inventory-${job.job_ref}`)).toHaveTextContent("echter-speicher"));
+    expect(screen.getByTestId(`inventory-${exampleJob.job_ref}`)).toHaveTextContent("demo-speicher");
+  });
+
   it.each([true, false])("ignoriert Beispielspeicher beim Job-Anlegen mit echtem Job: %s", async (withRealJob) => {
     const demoJobs = ["demo-taeglich", "demo-woechentlich"].map((jobId) => ({
       ...JOBS[0], job_ref: `Demo--${jobId}--101`, connection: "Demo", vmid: "101",
@@ -117,7 +217,80 @@ describe("BackupsPage Zusammenfassung", () => {
     fireEvent.click(screen.getByRole("button", { name: "Verlauf" }));
     await waitFor(() => expect(screen.getAllByText(/Job mit Fehlern, Gast unklar/)).toHaveLength(2));
     expect(screen.queryByRole("button", { name: /^Warum ist der Lauf/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Sammelprotokoll prüfen/ })).toBeNull();
     expect(screen.queryByTestId("failure-cause")).toBeNull();
+  });
+
+  it.each([
+    { status: "ok", logReadable: true, label: "OK" },
+    { status: "failed", logReadable: true, label: "Fehlgeschlagen" },
+    { status: "job_error", logReadable: true, label: "Job mit Fehlern, Gast unklar", message: "In den gelesenen Protokollzeilen steht kein Ergebnis für diesen Gast." },
+    { status: "job_error", logReadable: false, label: "Job mit Fehlern, Gast unklar", message: "Das Sammelprotokoll ließ sich nicht lesen." },
+    { status: null, logReadable: false, label: "Job mit Fehlern, Gast unklar", message: "Der Lauf ist nicht mehr verfügbar." },
+  ])("prüft das Sammelprotokoll im Verlauf: $status, lesbar: $logReadable", async ({ status, logReadable, label, message }) => {
+    const upid = "UPID:pve2:a:vzdump:";
+    const entry = { upid, node: "pve2", status: "job_error", started_at: 1700000000 };
+    const base = mockFetch({ history: [{ ...entry, log_unchecked: true }] });
+    const jobPath = `/jobs/${JOBS[0].job_ref}`;
+    const query = `?upid=${encodeURIComponent(upid)}`;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith(`${jobPath}/failure`)) {
+        return Response.json({ detail: "Die Suche ist unvollständig." }, { status: 409 });
+      }
+      if (url.endsWith(`${jobPath}/history${query}`)) {
+        return Response.json(status === null ? [] : [{ ...entry, status, log_readable: logReadable }]);
+      }
+      if (url.endsWith(`${jobPath}/failure${query}`) && status === "failed") {
+        return Response.json({ what: "Der Gast war gesperrt.", log_readable: true });
+      }
+      return base(input, init);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<BackupsPage />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Verlauf" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Die Suche ist unvollständig.");
+    const check = await screen.findByRole("button", { name: /^Sammelprotokoll prüfen/ });
+    const run = check.closest("li")!;
+    fireEvent.click(check);
+    expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining(`/history${query}`), expect.anything());
+    await waitFor(() => expect(run).toHaveTextContent(`– ${label} (pve2)`));
+    if (message) expect(await within(run).findByText(message)).toBeInTheDocument();
+    if (status === "failed") {
+      expect(await screen.findByText("Der Gast war gesperrt.")).toBeInTheDocument();
+      expect(within(run).getByRole("button", { name: /^Warum ist der Lauf/ })).toHaveAttribute("aria-pressed", "true");
+    } else {
+      expect(fetchMock).not.toHaveBeenCalledWith(expect.stringContaining(`/failure${query}`), expect.anything());
+    }
+    if (logReadable) expect(within(run).queryByRole("button", { name: /^Sammelprotokoll prüfen/ })).toBeNull();
+    else expect(within(run).getByRole("button", { name: /^Sammelprotokoll prüfen/ })).toBeEnabled();
+    expect(screen.queryByText(/Grund nicht lesbar/)).toBeNull();
+  });
+
+  it("zeigt ein unlesbares Sammelprotokoll im Verlauf und lässt es erneut prüfen", async () => {
+    const upid = "UPID:pve2:a:vzdump:";
+    const entry = { upid, node: "pve2", status: "job_error", started_at: 1700000000 };
+    const base = mockFetch({ history: [{ ...entry, log_readable: false }] });
+    const urlPart = `/jobs/${JOBS[0].job_ref}/history?upid=${encodeURIComponent(upid)}`;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith(urlPart)) {
+        return Response.json([{ ...entry, status: "ok", log_readable: true }]);
+      }
+      return base(input, init);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<BackupsPage />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Verlauf" }));
+    const message = await screen.findByText("Das Sammelprotokoll ließ sich nicht lesen.");
+    const run = message.closest("li")!;
+    fireEvent.click(within(run).getByRole("button", { name: /^Sammelprotokoll prüfen/ }));
+
+    expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining(urlPart), expect.anything());
+    await waitFor(() => expect(run).toHaveTextContent("– OK (pve2)"));
+    expect(within(run).queryByRole("button", { name: /^Sammelprotokoll prüfen/ })).toBeNull();
+    expect(within(run).queryByText("Das Sammelprotokoll ließ sich nicht lesen.")).toBeNull();
   });
 
   it.each([{ connections: [] }, { connections: [{ name: "pve1", base_url: "https://pve1:8006", enabled: true, has_token: true }] }])(

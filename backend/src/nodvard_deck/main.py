@@ -53,7 +53,7 @@ from .db.session import get_engine, session_scope
 from .ext.context import CallerPermissionDenied, OutboundLocalDenied
 from .services import update_helper
 from .services.auth import ensure_builtin_roles, prepare_setup_code, restore_code_limits
-from .services.extensions import discover_and_sync, load_enabled_from_registry
+from .services.extensions import discover_and_sync, dispatch_removal_notices, load_enabled_from_registry
 from .services.jobs import mark_interrupted_on_boot
 from .services.restore import record_result as record_restore_result
 from .version import __version__
@@ -66,6 +66,7 @@ _boot_logger = logging.getLogger("nodvard_deck.boot")
 APP_LOCK_WAIT_S = 20.0
 """So lange wartet die Anwendung auf die Sperre des Datenordners (etwa ein laufendes `boot`), bevor sie ohne Sperre
 weitermacht."""
+APP_LOCK_RETRY_S = 0.2
 STARTED_OK_RETRY_S = 60.0
 """Scheitert das Festhalten von `started_ok`, wird es in diesem Abstand wiederholt, bis es klappt."""
 
@@ -212,7 +213,8 @@ async def _log_event(event: Event) -> None:
     _event_logger.info("event name=%s correlation_id=%s", event.name, event.correlation_id)
 
 
-async def _take_boot_lock(settings) -> bootstate.Lock:
+async def _take_boot_lock(settings) -> tuple[bootstate.Lock, bool]:
+    """Liefert die Startsperre und meldet, ob sie ein anderer Prozess hält."""
     # Die laufende Anwendung hält die Sperre des Datenordners, damit `boot` nie unter ihr etwas einspielt; geht sie
     # nicht, wird ohne Sperre weitergemacht.
     try:
@@ -222,13 +224,27 @@ async def _take_boot_lock(settings) -> bootstate.Lock:
             "Die Sperre des Datenordners gehört einem anderen Prozess (läuft Nodvard Deck zweimal mit demselben Datenordner?). "
             "Ich starte trotzdem, aber ohne Sperre."
         )
-        return bootstate.Lock(None, False)
+        return bootstate.Lock(None, False), True
     except Exception:  # noqa: BLE001
         _boot_logger.exception("boot_lock_failed")
-        return bootstate.Lock(None, False)
+        return bootstate.Lock(None, False), False
     if not lock.held:
         _boot_logger.warning("Der Datenordner ließ sich nicht sperren (Dateisystem ohne Sperren?).")
-    return lock
+    return lock, False
+
+
+async def _dispatch_after_boot_lock(app: FastAPI, settings: Settings, notices: list[str]) -> None:
+    while True:
+        try:
+            app.state.boot_lock = bootstate.acquire_lock(settings.data_dir, purpose="app")
+        except bootstate.LockHeld:
+            await asyncio.sleep(APP_LOCK_RETRY_S)
+        except Exception:
+            _boot_logger.exception("boot_lock_retry_failed")
+            return
+        else:
+            break
+    await dispatch_removal_notices(notices)
 
 
 async def _mark_started_ok(settings, *, retry: bool = False) -> bool:
@@ -279,6 +295,18 @@ async def _restore_code_limits() -> None:
         _boot_logger.info("code_limits_restored entries=%d", restored)
 
 
+async def _record_pelican_result(settings) -> None:
+    # Scheitert das, etwa an einer kurz gesperrten Datenbank, bleibt der Neustartauftrag stehen, und der nächste Abruf
+    # von `GET /system/updates` hält das Ergebnis fest. Eine Zeile ohne Traceback wie bei `_restore_code_limits`.
+    from .services import pelican_updates
+
+    try:
+        await pelican_updates.record_result(settings)
+    except Exception as exc:  # noqa: BLE001 - nie ein Grund, nicht zu starten
+        first_line = next(iter(str(exc).splitlines()), "")[:200]
+        _boot_logger.warning("pelican_record_result_failed error=%s: %s", type(exc).__name__, first_line)
+
+
 def _remember_ext_data_dir(settings: Settings) -> None:
     try:
         settings.remember_ext_data_dir()
@@ -307,17 +335,17 @@ async def lifespan(app: FastAPI):
     if blocked:
         raise RuntimeError(legacy_env_refusal(blocked))
     settings.ensure_data_dir()
-    lock = await _take_boot_lock(settings)
+    lock, boot_lock_occupied = await _take_boot_lock(settings)
     app.state.boot_lock = lock
     try:
-        async with _lifespan_body(app):
+        async with _lifespan_body(app, boot_lock_occupied=boot_lock_occupied):
             yield
     finally:
-        lock.release()
+        app.state.boot_lock.release()
 
 
 @asynccontextmanager
-async def _lifespan_body(app: FastAPI):
+async def _lifespan_body(app: FastAPI, *, boot_lock_occupied: bool):
     settings = get_settings()
     install_access_log_filters()  # falls das Logging nach dem Import neu eingerichtet wurde
     _remember_ext_data_dir(settings)
@@ -348,14 +376,14 @@ async def _lifespan_body(app: FastAPI):
     # und als Meldung, genau einmal je Anforderung. Ist der Helfer noch beschäftigt (er wartet z. B. auf das erste
     # "gesund" dieses Starts), schaut ein kleiner Nachlauf alle 30 s nach, höchstens 30 Minuten.
     await update_helper.record_results(settings)
+    await _record_pelican_result(settings)
     helper_follow_up = update_helper.start_follow_up(settings)
 
-    # `NODVARD_DECK_DEMO_MODE=1` legt dieselben Beispieldaten an wie der Knopf „Mit Beispieldaten ansehen“, idempotent
-    # und nie auf einer Installation, die schon echte Server hat.
+    # Der Demo-Modus ergänzt beim Start auch ältere Beispieldaten.
     if settings.demo_mode:
         try:
             async with session_scope() as session:
-                await seed_demo_data(session)
+                await seed_demo_data(session, upgrade_existing=True)
         except DemoBlockedError:
             _demo_logger.info("demo_mode_skipped reason=hosts_exist")
 
@@ -376,7 +404,7 @@ async def _lifespan_body(app: FastAPI):
     # Boot-Fehler einer Extension verhindert den restlichen Start nie.
     async with session_scope() as session:
         await discover_and_sync(session, settings)
-        await load_enabled_from_registry(app, session, settings)
+        removal_notices = await load_enabled_from_registry(app, session, settings)
 
     # `interrupted` muss vor jeder neuen Ausführung laufen, sonst markiert ein sofort danach gestarteter echter Lauf
     # sich selbst um (docs/03 §7). Kern-Jobs haben kein `setup()`, das sie erneut anmeldet (anders als Extension-Jobs,
@@ -390,7 +418,19 @@ async def _lifespan_body(app: FastAPI):
     retry_mark = None if await _mark_started_ok(settings) else asyncio.create_task(_keep_marking_started_ok(settings))
 
     telemetry_task = asyncio.create_task(telemetry_service.run_daily())
-    yield
+    removal_task = None
+    if removal_notices:
+        if boot_lock_occupied:
+            removal_task = asyncio.create_task(_dispatch_after_boot_lock(app, settings, removal_notices))
+        else:
+            removal_task = asyncio.create_task(dispatch_removal_notices(removal_notices))
+    try:
+        yield
+    finally:
+        if removal_task is not None:
+            removal_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await removal_task
 
     await telemetry_service.stop(telemetry_task)
     await update_helper.stop_follow_up(helper_follow_up)

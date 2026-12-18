@@ -107,7 +107,7 @@ FORBIDDEN = "Zugriff verweigert – dem Konto oder Token fehlt ein Recht auf dem
     "text",
     [
         "GET /cluster/backup -> HTTP 403: Dem Token fehlt ein Recht für diese Abfrage. "
-        "Grund laut Proxmox: Permission check failed (/, Sys.Audit).",
+        + "Grund laut Proxmox: Permission check failed (/, Sys.Audit).",
         "PROPFIND / -> HTTP 403: Forbidden",
     ],
 )

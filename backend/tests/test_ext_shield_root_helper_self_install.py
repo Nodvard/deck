@@ -75,7 +75,7 @@ cp "$src" "$dest" && /bin/chmod 755 "$dest"
 
     def _stat(self):
         cases = "".join(f'  "{fmt}|{path}") echo {value};;\n' for (fmt, path), value in self.stat.items())
-        self._stub("stat", f'[ "$1" = -c ] || exit 2\ncase "$2|$3" in\n{cases}  %u\\|*) echo 0;;\n  %a\\|*) echo 755;;\n  *) exit 2;;\nesac\n')
+        self._stub("stat", f'[ "$1" = -c ] && [ -e "$3" ] || exit 2\ncase "$2|$3" in\n{cases}  %u\\|*) echo 0;;\n  %a\\|*) echo 755;;\n  *) exit 2;;\nesac\n')
 
     def set_stat(self, fmt, path, value):
         self.stat[(fmt, str(path))] = value
@@ -98,7 +98,7 @@ cp "$src" "$dest" && /bin/chmod 755 "$dest"
         async def run(host, command, **_kw):
             self.calls.append(command)
             if len(self.calls) == 1:
-                return SimpleNamespace(exit_code=0, stdout="192.0.2.7\n", stderr="")
+                return self.sh("SSH_CLIENT='192.0.2.7 12345 22'; printf 'Willkommen\\n\\033[0m'; " + command)
             return self.sh(command)
 
         return SimpleNamespace(exec=SimpleNamespace(run=run, read_access=lambda host: contextlib.nullcontext()))
@@ -126,6 +126,58 @@ async def test_root_without_helper_reads_ssh_state_and_puts_nothing_on_the_serve
                          shield.av.helper_inline_command(("ssh-hardening", "status", "root"))]
     assert not box.dir.exists() and "install" not in box.log_text()
     assert list((box.tmp / "bundled/run").iterdir()) == []
+
+
+@pytest.mark.parametrize("install", [False, True])
+async def test_root_login_with_noisy_shell(box, shield, install):
+    async def run(command, *, terminal_controls=False):
+        return box.sh("printf 'Willkommen\\n\\033[0m'; " + command)
+
+    session = box.session()
+    session.run = run
+    use = shield.av.HelperUse(root=True, install=install)
+    state = await shield.ssh.inspect(session, use)
+    assert state["root"] and state["hardened"] is False and state["managed"] is False
+    assert use.installed is install and box.helper.exists() is install
+
+
+@pytest.mark.parametrize("install", [False, True])
+@pytest.mark.parametrize("banner", ["Willkommen im LXC\\n", "Last login: Thu Dec 10 20:22:00\\r\\n\\n"])
+async def test_root_uid_after_banner_can_read_and_install(box, shield, install, banner):
+    box._stub("id", f'case "$1" in -u) printf "{banner}0\\n";; -gn) echo root;; esac\n')
+    use = shield.av.HelperUse(root=True, install=install)
+    state = await shield.ssh.inspect(box.session(), use)
+    assert state["root"] and state["hardened"] is False and "error" not in state
+    assert use.installed is install and box.helper.exists() is install
+    assert len(box.calls) == (3 if install else 2)
+
+
+@pytest.mark.parametrize("install", [False, True])
+@pytest.mark.parametrize("body,detail", [
+    ("exit 0", "Ausgabe war leer"),
+    ("echo vertraulicher-Banner; echo root", "keine gültige UID"),
+    ("echo 0; exit 1", "mit einem Fehler beendet"),
+])
+async def test_bad_uid_keeps_its_diagnosis_without_trying_to_install(box, shield, install, body, detail):
+    box._stub("id", body + "\n")
+    with pytest.raises(ValueError) as error:
+        await shield.ssh.inspect(box.session(), shield.av.HelperUse(root=True, install=install))
+    assert "id -u" in str(error.value) and detail in str(error.value)
+    assert "vertraulich" not in str(error.value)
+    assert len(box.calls) == 1 and not box.helper.exists()
+
+
+@pytest.mark.parametrize("installed", [False, True])
+async def test_root_login_with_other_uid_reports_the_value(box, shield, installed):
+    if installed:
+        assert box.sh(shield.av.helper_install_command()).exit_code == 0
+    box.set_uid(1000)
+    box._stub("sudo", "exit 1\n")
+    with pytest.raises(ValueError) as error:
+        await shield.ssh.inspect(box.session(), shield.av.HelperUse(root=True, install=True))
+    assert "Die UID war 1000, erwartet wurde 0" in str(error.value)
+    assert len(box.calls) == 1
+    assert box.helper.exists() is installed
 
 
 async def test_root_with_stale_helper_reads_ssh_state_and_keeps_the_file(box, shield):
@@ -264,6 +316,8 @@ def test_install_command_carries_the_script_packed(box, shield):
     ("%a", "/", "777"),
 ])
 def test_install_command_refuses_unsafe_folders(box, shield, fmt, where, value):
+    if where == "dir":
+        box.dir.mkdir()
     path = {"dir": box.dir, "parent": box.dir.parent, "grandparent": box.dir.parent.parent, "/": "/"}[where]
     box.set_stat(fmt, path, value)
     done = box.sh(shield.av.helper_install_command())
@@ -276,8 +330,8 @@ def test_install_command_refuses_links(box, shield, tmp_path, where):
     target = tmp_path / "woanders"
     target.mkdir()
     link = box.dir if where == "dir" else box.dir.parent
-    if where == "dir":
-        box.dir.parent.mkdir(parents=True)
+    if where == "parent":
+        link.rmdir()
     link.symlink_to(target, target_is_directory=True)
     done = box.sh(shield.av.helper_install_command())
     assert done.exit_code == 1 and done.stdout.splitlines() == [shield.av.HELPER_NOT_INSTALLED]
@@ -286,9 +340,18 @@ def test_install_command_refuses_links(box, shield, tmp_path, where):
 
 
 def test_install_command_refuses_a_script_others_can_write(box, shield):
+    box.dir.mkdir()
+    box.helper.write_text("#!/bin/sh\n", encoding="ascii")
     box.set_stat("%a", box.helper, "777")
     done = box.sh(shield.av.helper_install_command())
     assert done.exit_code == 1 and done.stdout.splitlines() == [shield.av.HELPER_NOT_INSTALLED]
+
+
+def test_install_command_refuses_a_missing_parent(box, shield):
+    box.dir.parent.rmdir()
+    done = box.sh(shield.av.helper_install_command())
+    assert done.exit_code == 1 and done.stdout.splitlines() == [shield.av.HELPER_NOT_INSTALLED]
+    assert "install " not in box.log_text()
 
 
 def test_install_command_checks_what_landed_on_the_server(box, shield):

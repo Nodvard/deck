@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 from nodvard_deck.services import extensions as extensions_service
 
+from extension_test_support import enable_module
+
 EXTENSIONS = Path(__file__).resolve().parents[2] / "extensions"
 DOC_ID = "4d1c2b3a-0000-4000-8000-00000000abcd"
 CONTENT = b"\x89PNG\r\n\x1a\n alte Rechnung"
@@ -80,7 +82,7 @@ async def test_a_document_at_the_old_place_downloads_after_the_update(
     })
     login = await client.post("/api/v1/auth/login", json={"username": "owner1", "password": "correct-horse-battery"})
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
-    enabled = await client.post("/api/v1/extensions/documents/enable", headers=headers)
+    enabled = await enable_module(client, "/api/v1/extensions/documents/enable", headers=headers)
     assert enabled.status_code == 200, enabled.text
 
     res = await client.get(f"/api/v1/ext/documents/documents/{DOC_ID}/download", headers=headers)

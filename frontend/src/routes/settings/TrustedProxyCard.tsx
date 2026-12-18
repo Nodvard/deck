@@ -10,8 +10,9 @@ import { InsecureConnectionWarning } from "../../components/InsecureConnectionWa
 import { api } from "../../lib/api";
 import { proxyHintText, type UntrustedProxy } from "../../lib/overview";
 import { useAuthStore } from "../../state/auth";
-import { Button, Card, Field, NoticeLine, errorText, inputClass, type Notice } from "./ui";
+import { Button, Card, Field, NoticeLine, inputClass, type Notice } from "./ui";
 import { productText } from "../../state/edition";
+import { OwnerConfirm, type OwnerProof } from "./OwnerConfirm";
 
 export const KEY_TRUSTED_PROXIES = "system.trusted_proxies";
 export const ENV_TRUSTED_PROXIES = "NODVARD_DECK_TRUSTED_PROXIES";
@@ -98,7 +99,7 @@ export function TrustedProxyCard({ settings }: { settings: SettingRow[] }): JSX.
   const initial = useMemo(() => (Array.isArray(stored) ? stored.filter((v): v is string => typeof v === "string") : []), [stored]);
   const [saved, setSaved] = useState<string[]>(initial);
   const [text, setText] = useState(initial.join("\n"));
-  const [busy, setBusy] = useState(false);
+  const [confirming, setConfirming] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
   const [connection, setConnection] = useState<ConnectionInfo | null>(null);
   const [connectionFailed, setConnectionFailed] = useState(false);
@@ -119,7 +120,7 @@ export function TrustedProxyCard({ settings }: { settings: SettingRow[] }): JSX.
   const isOwner = useAuthStore((s) => Boolean(s.user?.is_owner));
   // Ist die Umgebungsvariable NODVARD_DECK_TRUSTED_PROXIES gesetzt, zeigt die Karte deren Liste nur an.
   const fromEnv = connection?.trusted_proxies_source === "env";
-  const locked = fromEnv || !isOwner;
+  const locked = fromEnv || !isOwner || confirming;
   const entries = parseEntries(text);
   const dirty = !sameList(entries, saved);
   const peer = connection?.peer ?? null;
@@ -133,21 +134,12 @@ export function TrustedProxyCard({ settings }: { settings: SettingRow[] }): JSX.
     : [];
   const wide = wideNetworks(entries);
 
-  async function save() {
-    setBusy(true);
-    setNotice(null);
-    try {
-      const result = await api.put<SettingRow>(`/settings/${KEY_TRUSTED_PROXIES}`, { value: entries });
-      const next = Array.isArray(result?.value) ? (result.value as string[]) : entries;
-      setSaved(next);
-      setText(next.join("\n"));
-      setNotice({ kind: "ok", text: "Gespeichert. Ab der nächsten Anfrage gilt die neue Liste." });
-      loadConnection();
-    } catch (err) {
-      setNotice({ kind: "error", text: errorText(err) });
-    } finally {
-      setBusy(false);
-    }
+  async function save(proof: OwnerProof) {
+    const result = await api.put<SettingRow>(`/settings/${KEY_TRUSTED_PROXIES}`, { value: entries, ...proof });
+    const next = Array.isArray(result?.value) ? (result.value as string[]) : entries;
+    setSaved(next);
+    setText(next.join("\n"));
+    loadConnection();
   }
 
   function addPeer() {
@@ -159,7 +151,7 @@ export function TrustedProxyCard({ settings }: { settings: SettingRow[] }): JSX.
     <Card
       title="Vertrauenswürdiger Proxy"
       description={productText("Nur nötig, wenn du Nodvard Deck über einen Reverse-Proxy wie Nginx Proxy Manager, Traefik oder Caddy aufrufst. Dann zählen die echten Adressen deiner Geräte und HTTPS.")}
-      footer={<Button variant="primary" busy={busy} disabled={!dirty || locked} onClick={() => void save()}>Speichern</Button>}
+      footer={<Button variant="primary" disabled={!dirty || locked} onClick={() => { setNotice(null); setConfirming(true); }}>Speichern</Button>}
     >
       <InsecureConnectionWarning insecure={connection?.insecure_connection === true} />
       <NoticeLine notice={notice} />
@@ -210,7 +202,7 @@ export function TrustedProxyCard({ settings }: { settings: SettingRow[] }): JSX.
             rows={3}
             value={text}
             onChange={(e) => setText(e.target.value)}
-            disabled={locked || busy}
+            disabled={locked}
             spellCheck={false}
             aria-label="Vertrauenswürdiger Proxy"
             className={`${inputClass} font-mono`}
@@ -245,6 +237,16 @@ export function TrustedProxyCard({ settings }: { settings: SettingRow[] }): JSX.
           anderes ausgeben.
         </p>
       </div>
+      {confirming && (
+        <OwnerConfirm
+          send={save}
+          onDone={() => {
+            setConfirming(false);
+            setNotice({ kind: "ok", text: "Gespeichert. Ab der nächsten Anfrage gilt die neue Liste." });
+          }}
+          onCancel={() => setConfirming(false)}
+        />
+      )}
     </Card>
   );
 }

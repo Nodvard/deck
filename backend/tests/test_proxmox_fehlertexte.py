@@ -414,11 +414,10 @@ async def test_a_3xx_answer_names_no_address_and_has_no_cause(kind, status_code)
 
 
 class _WebsocketHttp:
-    """`request()` beantwortet den vncproxy-Aufruf, `websocket()` ist die echte `ctx.http`-Schicht."""
+    """Beantwortet vncproxy und delegiert den Verbindungsaufbau an den jeweiligen Test."""
 
-    def __init__(self, real) -> None:
-        self._real = real
-        self.websocket = real.websocket
+    def __init__(self, websocket) -> None:
+        self.websocket = websocket
 
     async def request(self, method, url, **kwargs):
         body = b'{"data": {"port": "5900", "ticket": "PVEVNC:abc+/=geheim-ticket", "password": "pw"}}'
@@ -433,7 +432,7 @@ async def test_console_handshake_answers_give_a_fixed_sentence(answer):
     real = _real_http()
     try:
         async with raw_http_server(WEBSOCKET_ANSWERS[answer]) as base:
-            connector, error_cls = _connector("proxmox", _WebsocketHttp(real), base)
+            connector, error_cls = _connector("proxmox", _WebsocketHttp(real.websocket), base)
             with pytest.raises(error_cls) as caught:
                 await connector.open_vnc("pve1", "qemu", "100")
     finally:
@@ -457,14 +456,10 @@ async def test_console_handshake_answers_give_a_fixed_sentence(answer):
 async def test_console_with_an_invalid_address_does_not_repeat_the_ticket():
     from websockets.exceptions import InvalidURI
 
-    class _Http(_WebsocketHttp):
-        def __init__(self) -> None:
-            pass
+    def websocket(url, **kwargs):
+        raise InvalidURI(url, "isn't a valid URI: angreifer")
 
-        def websocket(self, url, **kwargs):
-            raise InvalidURI(url, "isn't a valid URI: angreifer")
-
-    connector, error_cls = _connector("proxmox", _Http(), "http://xn--angreifer-.example")
+    connector, error_cls = _connector("proxmox", _WebsocketHttp(websocket), "http://xn--angreifer-.example")
     with pytest.raises(error_cls) as caught:
         await connector.open_vnc("pve1", "qemu", "100")
     assert str(caught.value) == f"vncwebsocket -> {BAD_ADDRESS_SENTENCE}"
@@ -475,14 +470,10 @@ async def test_console_with_an_invalid_address_does_not_repeat_the_ticket():
 async def test_console_with_an_untrusted_certificate_names_the_certificate():
     """Der WebSocket prueft das Zertifikat selbst; `websockets` reicht den Fehler von `ssl` ohne Huelle durch."""
 
-    class _Http(_WebsocketHttp):
-        def __init__(self) -> None:
-            pass
+    def websocket(url, **kwargs):
+        raise ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: angreifer")
 
-        def websocket(self, url, **kwargs):
-            raise ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: angreifer")
-
-    connector, error_cls = _connector("proxmox", _Http())
+    connector, error_cls = _connector("proxmox", _WebsocketHttp(websocket))
     with pytest.raises(error_cls) as caught:
         await connector.open_vnc("pve1", "qemu", "100")
     assert str(caught.value) == f"vncwebsocket -> {TLS_SENTENCE}"

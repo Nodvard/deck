@@ -55,6 +55,12 @@ def test_a_good_server_can_run_it():
     assert (r.clamd_installed, r.clamonacc_installed, r.clamd_active, r.root, r.apt) == (True, True, False, "sudo", True)
 
 
+def test_readiness_recognizes_root_with_shell_control_sequences():
+    output = "Willkommen\n\x1b[0m" + _out(root="\x1b[0mroot").replace("@@end", "\x1b[0m@@end")
+    r = rt.parse_readiness(output)
+    assert r.possible and r.root == "root" and r.reasons == []
+
+
 def test_a_container_is_refused():
     r = rt.parse_readiness(_out(virt="lxc"))
     assert not r.possible and r.container == "lxc"
@@ -228,6 +234,7 @@ class _Ctx:
         self.hosts_all = [Host(id="h1", name="pi", display_name="Pi", address="10.0.0.2"),
                           Host(id="h2", name="nas", display_name="", address="10.0.0.3")]
         self.broken = broken
+        self.output: str | bytes = _out()
         self.calls: list[str] = []
         self.settings = SimpleNamespace(get=self._settings)
         self.hosts = SimpleNamespace(list=self._list)
@@ -240,11 +247,25 @@ class _Ctx:
     async def _list(self, tag=None):
         return self.hosts_all
 
-    async def _run(self, host, command, timeout_s=60):
+    async def _run(self, host, command, timeout_s=60, *, terminal_controls=False):
+        from nodvard_deck.core.ssh import _decode_command_output
+
         self.calls.append(host.id)
         if host.id in self.broken:
             raise ConnectionError("Verbindung abgelehnt")
-        return SimpleNamespace(exit_code=0, stdout=_out(), stderr="", duration_ms=5)
+        stdout = _decode_command_output(self.output, terminal_controls=terminal_controls)
+        return SimpleNamespace(exit_code=0, stdout=stdout, stderr="", duration_ms=5)
+
+@pytest.mark.asyncio
+async def test_readiness_refuses_a_container_after_a_raw_csi_byte():
+    from nodvard_deck_ext_shield.defender import Defender
+
+    ctx = _Ctx()
+    ctx.output = b"\x9b0m" + _out(virt="lxc").encode()
+    result = await Defender(ctx).realtime_readiness(ctx.hosts_all[0])
+
+    assert result["reachable"] and not result["possible"]
+    assert result["container"] == "lxc"
 
 
 @pytest.mark.asyncio
@@ -271,7 +292,7 @@ async def test_the_route_lists_every_target_host_and_caches_the_answer(monkeypat
         assert (rows["h1"]["host_name"], rows["h1"]["reachable"], rows["h1"]["possible"]) == ("Pi", True, True)
         assert rows["h1"]["mem_total_mb"] == 8192 and rows["h1"]["reasons"] == []
         assert (rows["h2"]["host_name"], rows["h2"]["reachable"], rows["h2"]["possible"]) == ("nas", False, False)
-        assert rows["h2"]["reasons"] == ["Server nicht erreichbar."] and "Verbindung abgelehnt" in rows["h2"]["error"]
+        assert rows["h2"]["reasons"] == ["Statusabfrage fehlgeschlagen."] and "Verbindung abgelehnt" in rows["h2"]["error"]
         assert [r["realtime_on"] for r in first["hosts"]] == [False, False]
         assert sorted(ctx.calls) == ["h1", "h2"]
 

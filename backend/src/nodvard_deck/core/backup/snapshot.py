@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, TypeVar
 
+from ..byte_size import byte_limit_detail
 from . import format as fmt
 from .errors import BackupError, BackupTooLarge, DamagedBackup, NotEnoughSpace
 
@@ -293,6 +294,10 @@ def write_archive(
             {"dialect": "sqlite", "sha256": db_entry["sha256"], "size": db_entry["size"]}, files
         )
         data = json.dumps(manifest, sort_keys=True, ensure_ascii=False, indent=1).encode("utf-8")
+        if len(data) > fmt.MAX_MANIFEST_BYTES:
+            raise BackupTooLarge(
+                f"Das Inhaltsverzeichnis ist zu groß ({byte_limit_detail(fmt.MAX_MANIFEST_BYTES, len(data), 'Größe')})."
+            )
         info = tarfile.TarInfo(fmt.ARC_MANIFEST)
         info.size = len(data)
         info.mode = 0o600
@@ -314,11 +319,11 @@ class ExtractLimits:
     heißt die Meldung "zu wenig Speicher" statt "zu groß"."""
 
 
-def _over_limit(limits: ExtractLimits) -> BackupError:
-    megabytes = limits.max_total_bytes // (1024 * 1024)
+def _over_limit(limits: ExtractLimits, reached: int, label: str) -> BackupError:
+    detail = byte_limit_detail(limits.max_total_bytes, reached, label)
     if limits.space_limited:
-        return NotEnoughSpace(f"Zu wenig freier Speicher zum Entpacken der Sicherung (frei sind etwa {megabytes} MB).")
-    return BackupTooLarge(f"Die Sicherung ist entpackt größer als erlaubt ({megabytes} MB).")
+        return NotEnoughSpace(f"Zu wenig freier Speicher zum Entpacken der Sicherung ({detail}).")
+    return BackupTooLarge(f"Die Sicherung ist entpackt größer als erlaubt ({detail}).")
 
 
 class _CountingReader(io.RawIOBase):
@@ -339,7 +344,7 @@ class _CountingReader(io.RawIOBase):
         self.total += len(data)
         limits = self._limits
         if limits is not None and self.total > limits.max_total_bytes:
-            raise _over_limit(limits)
+            raise _over_limit(limits, self.total, "bis zum Abbruch entpackt")
         if self.header_start is not None and self.total - self.header_start > MAX_HEADER_BYTES:
             raise DamagedBackup("Kopf eines Eintrags zu gross")
         return data
@@ -393,7 +398,7 @@ def extract_archive(
                 name = member.name
                 entries += 1
                 if limits is not None and entries > limits.max_entries:
-                    raise BackupTooLarge(f"Die Sicherung enthält mehr als {limits.max_entries} Einträge.")
+                    raise BackupTooLarge(f"Die Sicherung enthält mehr als {limits.max_entries} Einträge (erreicht: {entries}).")
                 if manifest is not None:
                     raise DamagedBackup("unerwarteter Eintrag im Archiv")  # das Manifest ist der letzte Eintrag
                 is_plain_file = member.type in (tarfile.REGTYPE, tarfile.AREGTYPE)
@@ -429,9 +434,12 @@ def extract_archive(
                 if limits is not None:
                     declared += member.size
                     if declared > limits.max_total_bytes:
-                        raise _over_limit(limits)
+                        raise _over_limit(limits, declared, "bisher im Archiv angegeben")
                     if member.size > limits.max_file_bytes:
-                        raise BackupTooLarge(f"Eine Datei in der Sicherung ist größer als erlaubt ({name}).")
+                        raise BackupTooLarge(
+                            f"Eine Datei in der Sicherung ist größer als erlaubt ({name}, "
+                            f"{byte_limit_detail(limits.max_file_bytes, member.size, 'angegebene Größe')})."
+                        )
                     _filter_member(member, dest)
                 fh = tar.extractfile(member)
                 assert fh is not None
@@ -447,7 +455,9 @@ def extract_archive(
                     continue
                 if name == fmt.ARC_MANIFEST:
                     if member.size > fmt.MAX_MANIFEST_BYTES:
-                        raise DamagedBackup("Inhaltsverzeichnis zu gross")
+                        raise DamagedBackup(
+                            f"Inhaltsverzeichnis zu groß ({byte_limit_detail(fmt.MAX_MANIFEST_BYTES, member.size, 'angegebene Größe')})"
+                        )
                     manifest = json.loads(fh.read())
                     continue
                 target = dest / name

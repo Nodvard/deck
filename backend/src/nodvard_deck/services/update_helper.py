@@ -62,13 +62,14 @@ class HelperRefused(Exception):
     ein kurzer deutscher Satz."""
 
     def __init__(self, status_code: int, code: str, message: str, *, retry_after: int | None = None,
-                 helper_reason: str | None = None) -> None:
+                 helper_reason: str | None = None, request_id: str | None = None) -> None:
         super().__init__(code)
         self.status_code = status_code
         self.code = code
         self.message = message
         self.retry_after = retry_after
         self.helper_reason = helper_reason
+        self.request_id = request_id
 
 
 _lock_slots: dict[str, tuple[weakref.ReferenceType[asyncio.AbstractEventLoop], asyncio.Lock]] = {}

@@ -32,6 +32,11 @@ function connection(over: Partial<ConnectionInfo> = {}): ConnectionInfo {
 
 const rows = (value: unknown = []) => [{ key: "system.trusted_proxies", value }];
 
+async function confirmChange() {
+  fireEvent.change(await screen.findByLabelText("Anmeldepasswort zur Bestätigung"), { target: { value: "konto-pw" } });
+  fireEvent.click(screen.getByRole("button", { name: "Bestätigen und speichern" }));
+}
+
 beforeEach(() => {
   setUser(["*"]);
   useConnectionWarningStore.getState().reset();
@@ -42,6 +47,27 @@ afterEach(() => {
 });
 
 describe("Karte „Vertrauenswürdiger Proxy“", () => {
+  it("verlangt Passwort und Zwei-Faktor-Code vor dem Speichern", async () => {
+    const calls = mockHostsApi({
+      "GET /me": { totp_enabled: true },
+      "GET /system/connection": connection(),
+      "PUT /settings/system.trusted_proxies": { key: "system.trusted_proxies", value: ["172.18.0.5"] },
+    });
+    render(<TrustedProxyCard settings={rows()} />);
+    fireEvent.change(await screen.findByLabelText(FIELD), { target: { value: "172.18.0.5" } });
+    fireEvent.click(screen.getByRole("button", { name: "Speichern" }));
+    expect(calls.filter((c) => c.method === "PUT")).toHaveLength(0);
+    fireEvent.change(await screen.findByLabelText("Anmeldepasswort zur Bestätigung"), { target: { value: "konto-pw" } });
+    const submit = screen.getByRole("button", { name: "Bestätigen und speichern" });
+    expect(submit).toBeDisabled();
+    fireEvent.change(await screen.findByPlaceholderText("123456"), { target: { value: "123456" } });
+    fireEvent.click(submit);
+    await screen.findByText(/^Gespeichert\./);
+    expect(calls.filter((c) => c.method === "PUT").map((c) => c.body)).toEqual([
+      { value: ["172.18.0.5"], current_password: "konto-pw", totp_code: "123456" },
+    ]);
+  });
+
   it("warnt vor unverschlüsseltem Zugriff in den Systemeinstellungen", async () => {
     mockHostsApi({ "GET /system/connection": { ...connection(), insecure_connection: true } });
     render(<TrustedProxyCard settings={rows()} />);
@@ -155,11 +181,12 @@ describe("Karte „Vertrauenswürdiger Proxy“", () => {
     expect(screen.getByText("Eingetragen, noch nicht gespeichert.")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Speichern" }));
+    await confirmChange();
     expect(await screen.findByText(/^Gespeichert\./)).toBeInTheDocument();
     expect(await screen.findByText("Deine Anfrage kommt gerade von 192.168.2.40 über https, weitergeleitet von 172.18.0.5.")).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(calls.filter((c) => c.method === "PUT").map((c) => [c.path, c.body])).toEqual([
-      ["/settings/system.trusted_proxies", { value: ["172.18.0.5"] }],
+      ["/settings/system.trusted_proxies", { value: ["172.18.0.5"], current_password: "konto-pw", totp_code: "" }],
     ]);
     expect(calls.filter((c) => c.path === "/system/connection")).toHaveLength(2);
     expect(screen.queryByRole("button", { name: "Diese Adresse eintragen" })).not.toBeInTheDocument();
@@ -182,11 +209,14 @@ describe("Karte „Vertrauenswürdiger Proxy“", () => {
     const field = await screen.findByLabelText(FIELD);
     fireEvent.change(field, { target: { value: "0.0.0.0/0" } });
     fireEvent.click(screen.getByRole("button", { name: "Speichern" }));
+    await confirmChange();
     expect(await screen.findByRole("alert")).toHaveTextContent("ist zu groß");
+    fireEvent.click(screen.getByRole("button", { name: "Abbrechen" }));
     expect(screen.getByRole("button", { name: "Speichern" })).toBeEnabled();
 
     fireEvent.change(field, { target: { value: "::ffff:172.18.0.6" } });
     fireEvent.click(screen.getByRole("button", { name: "Speichern" }));
+    await confirmChange();
     await screen.findByText(/^Gespeichert\./);
     expect(field).toHaveValue("172.18.0.6");
   });
@@ -245,9 +275,10 @@ describe("Karte „Vertrauenswürdiger Proxy“", () => {
     const save = screen.getByRole("button", { name: "Speichern" });
     expect(save).toBeEnabled();
     fireEvent.click(save);
+    await confirmChange();
     await screen.findByText(/^Gespeichert\./);
     expect(calls.filter((c) => c.method === "PUT").map((c) => c.body)).toEqual([
-      { value: ["172.18.0.5", "172.18.0.0/16", "fd00:1:2:3::/64"] },
+      { value: ["172.18.0.5", "172.18.0.0/16", "fd00:1:2:3::/64"], current_password: "konto-pw", totp_code: "" },
     ]);
     expect(screen.getByTestId("wide-network-warning")).toBeInTheDocument();
 

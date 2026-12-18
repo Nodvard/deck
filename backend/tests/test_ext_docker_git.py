@@ -1425,9 +1425,9 @@ def test_names_and_paths_in_warnings_are_shown_without_control_characters():
     text = (b'include: ["oci://reg/\\e[1m"]\nservices:\n  "we\\u202eb":\n    image: nginx\n    volumes: ["/srv/\\e[31mx:/x", "$X/\\e:/y"]\n'
             b'secrets:\n  "k\\u202ey": {file: "../k\\a.txt"}\n')
     assert _gf().compose_warnings(text) == ([
-        "Die Datei bindet eine weitere Compose-Datei von außerhalb des Ordners ein (include: oci://reg/?[1m (aus dem Netz)).",
-        "„we?b“ bindet Ordner oder Dateien vom Server ein, die nicht aus dem Repository kommen: /srv/?[31mx, $X/? (enthält Variablen).",
-        "Das Geheimnis „k?y“ kommt aus einer Datei außerhalb des Ordners (../k?.txt).",
+        r"Die Datei bindet eine weitere Compose-Datei von außerhalb des Ordners ein (include: oci://reg/\x1b[1m (aus dem Netz)).",
+        r"„we?b“ bindet Ordner oder Dateien vom Server ein, die nicht aus dem Repository kommen: /srv/\x1b[31mx, $X/\x1b (enthält Variablen).",
+        r"Das Geheimnis „k?y“ kommt aus einer Datei außerhalb des Ordners (../k\x07.txt).",
     ], None)
     warnings, problem = _gf().compose_warnings("services: [a\u202e, b".encode())
     assert warnings == [] and problem.startswith("Die Compose-Datei ist kein gültiges YAML") and "\u202e" not in problem

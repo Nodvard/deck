@@ -1,10 +1,11 @@
 /** Plex-Seite (PageSpec `component="PlexPage"`): je Verbindung eine Karte, nur lesend. */
-import { styleRef } from "../../../_shared/frontend/src/csp";
+import { styleOnlyRef } from "../../../_shared/frontend/src/csp";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { useUnmountSignal } from "../../../_shared/frontend/src/lifecycle";
 import { errorMessage, fetchJson, LoadError } from "../../../_shared/frontend/src/loadError";
-import { SettingsLink, safeHref } from "../../../_shared/frontend/src/links";
+import { SettingsLink } from "../../../_shared/frontend/src/SettingsLink";
+import { safeHref } from "../../../_shared/frontend/src/safeHref";
 import { useDeckTimezone } from "../../../_shared/frontend/src/timezone";
 import { Badge, Button, Card, EmptyState, Page, Stat, buttonClass, type Tone } from "../../../_shared/frontend/src/ui";
 import { deck } from "../../../_shared/frontend/src/deck";
@@ -55,6 +56,7 @@ export interface Connection {
   playback_count: number | null;
   playbacks: Playback[] | null;
   libraries: Library[] | null;
+  libraries_hidden: number | null;
   latest: LatestItem[] | null;
   problems: string[];
 }
@@ -147,7 +149,7 @@ function PlaybackRow({ playback }: { playback: Playback }) {
           role="progressbar" aria-label={`Fortschritt von ${playback.title}`} aria-valuemin={0} aria-valuemax={100}
           aria-valuenow={playback.progress_percent} className="h-1 w-full overflow-hidden rounded bg-white/10"
         >
-          <div className="h-full rounded bg-[var(--color-accent)]" ref={styleRef({ width: `${playback.progress_percent}%` })} />
+          <div className="h-full rounded bg-[var(--color-accent)]" ref={styleOnlyRef({ width: `${playback.progress_percent}%` })} />
         </div>
       )}
     </li>
@@ -188,6 +190,7 @@ function ConnectionCard({ connection, zone, onRetry }: { connection: Connection;
   const playbacks = connection.playbacks;
   const hiddenPlaybacks = playbacks && connection.playback_count !== null ? connection.playback_count - playbacks.length : 0;
   const libraries = connection.libraries;
+  const hiddenLibraries = connection.libraries_hidden ?? 0;
   const ok = connection.state === "ok";
   const openHref = safeHref(connection.url);
   return (
@@ -247,6 +250,11 @@ function ConnectionCard({ connection, zone, onRetry }: { connection: Connection;
                   </div>
                 ))}
               </div>
+            )}
+            {hiddenLibraries > 0 && (
+              <p className="mt-2 text-xs text-white/45">
+                {numberText(hiddenLibraries)} weitere {hiddenLibraries === 1 ? "Bibliothek" : "Bibliotheken"} wegen der Anzeigegrenze ausgeblendet.
+              </p>
             )}
           </Section>
         )}

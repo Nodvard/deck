@@ -167,15 +167,20 @@ class Extension(NodvardExtension):
             )
         )
 
-        await ctx.scheduler.register_job(CertWatchJob(ctx, service))
+        config = await service.npm_settings()
+        self._cert_watch = CertWatchJob(ctx, service, configured_url=config.url if config else None)
+        await self._cert_watch.preserve_legacy()
+        await ctx.scheduler.register_job(self._cert_watch)
 
     async def on_start(self, ctx: ExtensionContext) -> None:
         return None
 
     async def on_stop(self, ctx: ExtensionContext) -> None:
+        await self._cert_watch.preserve_legacy()
         await self._service.close()
 
     async def on_settings_changed(self, ctx: ExtensionContext, values: dict[str, Any]) -> None:
+        await self._cert_watch.settings_changed()
         await self._service.refresh()
 
     async def on_secret_changed(self, ctx: ExtensionContext, label: str) -> None:
@@ -189,6 +194,11 @@ class Extension(NodvardExtension):
             state = await self._service.npm_status()
         except Exception as exc:  # noqa: BLE001 - Health darf nie werfen
             return HealthReport(healthy=False, message=str(exc))
+        if state.get("proxy_summary") is not None and (error := state.get("certificate_error")):
+            return HealthReport(
+                healthy=True, message=error,
+                details={"Nginx Proxy Manager": {"healthy": True, "note": error}},
+            )
         if state["state"] == "ok":
             return HealthReport(healthy=True, message="In Ordnung")
         return HealthReport(healthy=False, message=state["message"] or "Nginx Proxy Manager antwortet nicht.", details={"state": state["state"]})

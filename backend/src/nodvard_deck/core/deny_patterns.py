@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import re
+import sys
+from contextlib import suppress
 from dataclasses import dataclass
 
 
@@ -14,8 +18,18 @@ class DenyPattern:
     origin: str = "ported"      # "ported" = Grundbestand | "added" = Ergänzung
 
 
-def _p(pattern: str) -> re.Pattern[str]:
+def compile_pattern(pattern: str) -> re.Pattern[str]:
     return re.compile(pattern, re.IGNORECASE)
+
+
+_p = compile_pattern
+
+
+def compile_custom_pattern(pattern: str) -> re.Pattern[str]:
+    try:
+        return _p(pattern)
+    except (re.error, OverflowError, RecursionError) as exc:
+        raise ValueError(str(exc)) from exc
 
 
 # Schmale Sperrliste statt Fähigkeits-Whitelist: Die KI soll handlungsfähig bleiben, Sicherheit kommt aus
@@ -84,11 +98,61 @@ DEFAULT_DENY_PATTERNS: tuple[DenyPattern, ...] = (
 # <hostname>_server"). Sie ist keine generische Regel und gehört in eine Erweiterung.
 
 
-def match_deny_patterns(
-    command: str, extra: tuple[DenyPattern, ...] = ()
-) -> DenyPattern | None:
-    """Erstes greifendes Muster oder None."""
-    for dp in (*DEFAULT_DENY_PATTERNS, *extra):
+def match_deny_patterns(command: str) -> DenyPattern | None:
+    """Erster Treffer in der eingebauten Sperrliste."""
+    for dp in DEFAULT_DENY_PATTERNS:
         if dp.pattern.search(command):
             return dp
+    return None
+
+
+CUSTOM_CHECK_QUEUE_TIMEOUT_S = 3.0
+CUSTOM_CHECK_TIMEOUT_S = 3.0
+_custom_check_slots = asyncio.Semaphore(4)
+_CUSTOM_CHECK_SCRIPT = """
+import json
+import re
+import sys
+
+command, patterns = json.load(sys.stdin)
+for index, pattern in enumerate(patterns):
+    if re.search(pattern, command, re.IGNORECASE):
+        print(index)
+        break
+"""
+
+
+async def _search_custom(command: str, extra: tuple[DenyPattern, ...]) -> DenyPattern | None:
+    """Prüft eigene Muster in einem Prozess, der bei Fristablauf beendet werden kann."""
+    async with asyncio.timeout(CUSTOM_CHECK_QUEUE_TIMEOUT_S) as deadline, _custom_check_slots:
+        deadline.reschedule(asyncio.get_running_loop().time() + CUSTOM_CHECK_TIMEOUT_S)
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-I", "-S", "-c", _CUSTOM_CHECK_SCRIPT,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            data = json.dumps((command, [item.pattern.pattern for item in extra])).encode("ascii")
+            output, _ = await process.communicate(data)
+        finally:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+        if process.returncode:
+            raise OSError("Sperrmusterprüfung fehlgeschlagen")
+        return extra[int(output)] if output else None
+
+
+async def check_command(command: str, extra: tuple[DenyPattern, ...]) -> tuple[str, str] | None:
+    """Liefert Regel und Grund für die Ablehnung eines Befehls."""
+    matched = match_deny_patterns(command)
+    if matched is None and extra:
+        try:
+            matched = await _search_custom(command, extra)
+        except TimeoutError:
+            return "deny_pattern:custom-check", "Die Prüfung der eigenen Sperrmuster hat zu lange gedauert."
+        except (OSError, NotImplementedError):
+            return "deny_pattern:custom-check", "Die eigenen Sperrmuster konnten nicht geprüft werden."
+    if matched is not None:
+        return f"deny_pattern:{matched.id}", matched.description
     return None

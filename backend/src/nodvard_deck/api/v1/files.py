@@ -7,6 +7,9 @@ import functools
 import inspect
 import logging
 import re
+import secrets
+import time
+from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import quote
@@ -16,7 +19,7 @@ from fastapi.responses import Response
 from fastapi.responses import StreamingResponse
 from nodvard_sdk import FileEntry, FilePlace, FileSourceCaps, SourceInfo, max_body_bytes
 from nodvard_sdk.capabilities import FilePlaceProvider, FileSource, FileSourceProvider
-from nodvard_sdk.errors import error_message
+from nodvard_sdk.errors import FileSearchIncomplete, error_message
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.background import BackgroundTask
@@ -59,6 +62,20 @@ _MAX_PLACE_PATH = 1024
 
 # Fortschritt höchstens einmal pro Megabyte statt bei jedem Chunk, sonst flutet er bei kleinen Chunks den Kanal.
 _PROGRESS_EVERY_BYTES = 1_048_576
+_PAGE_SIZE = 500
+_PAGE_TTL_S = 300
+_MAX_PAGE_SNAPSHOTS = 8
+_MAX_USER_PAGE_SNAPSHOTS = 3
+_MAX_LIST_ENTRIES = 200_000
+_MAX_USER_PAGE_ENTRIES = _MAX_LIST_ENTRIES
+_MAX_CACHED_PAGE_ENTRIES = 2 * _MAX_USER_PAGE_ENTRIES
+_MAX_SEARCH_HITS = 100_000
+_MAX_LEGACY_HITS_PER_SOURCE = 200
+_SEARCH_TIMEOUT_S = 90
+_SOURCE_SEARCH_TIMEOUT_S = 45
+_SEARCH_WORKERS = 4
+_search_slots = asyncio.Semaphore(2)
+_CURSOR_STRIDE = 1_000_000
 
 
 class FileSourceOut(BaseModel):
@@ -112,6 +129,86 @@ class TransferOut(BaseModel):
 class SearchHit(BaseModel):
     source_id: str
     entry: FileEntry
+
+
+class SearchPage(BaseModel):
+    items: list[SearchHit]
+    next_cursor: str | None = None
+    failed_sources: list[str] = []
+    total: int = 0
+
+
+@dataclass(frozen=True)
+class _PageSnapshot[T]:
+    scope: tuple[object, ...]
+    items: list[T]
+    expires: float
+    failed: list[str]
+    page_size: int
+
+
+class _PageCache[T]:
+    def __init__(self, *, keep_completed: bool = False) -> None:
+        self.snapshots: dict[int, _PageSnapshot[T]] = {}
+        self.keep_completed = keep_completed
+
+    def _expire(self, now: float) -> None:
+        for key in [key for key, snapshot in self.snapshots.items() if snapshot.expires <= now]:
+            del self.snapshots[key]
+
+    def start(
+        self, scope: tuple[object, ...], items: list[T], failed: list[str], *, page_size: int | None = None,
+    ) -> tuple[list[T], str | None]:
+        page_size = _PAGE_SIZE if page_size is None else page_size
+        if len(items) <= page_size:
+            return items, None
+        now = time.monotonic()
+        self._expire(now)
+        own = {key: snapshot for key, snapshot in self.snapshots.items() if snapshot.scope[0] == scope[0]}
+        other_count = len(self.snapshots) - len(own)
+        other_entries = sum(len(snapshot.items) for key, snapshot in self.snapshots.items() if key not in own)
+        own_entries = len(items)
+        if (
+            other_count >= _MAX_PAGE_SNAPSHOTS
+            or own_entries > _MAX_USER_PAGE_ENTRIES
+            or other_entries + own_entries > _MAX_CACHED_PAGE_ENTRIES
+        ):
+            raise HTTPException(429, "Es sind bereits zu viele Dateilisten geöffnet. Bitte versuche es gleich erneut.")
+        own_entries += sum(len(snapshot.items) for snapshot in own.values())
+        while (
+            len(own) >= _MAX_USER_PAGE_SNAPSHOTS
+            or other_count + len(own) >= _MAX_PAGE_SNAPSHOTS
+            or own_entries > _MAX_USER_PAGE_ENTRIES
+            or other_entries + own_entries > _MAX_CACHED_PAGE_ENTRIES
+        ):
+            key = next(iter(own))
+            own_entries -= len(own.pop(key).items)
+            del self.snapshots[key]
+        key = secrets.randbits(96) + 1
+        self.snapshots[key] = _PageSnapshot(scope, items, now + _PAGE_TTL_S, failed, page_size)
+        asyncio.get_running_loop().call_later(_PAGE_TTL_S, self.snapshots.pop, key, None)
+        return items[:page_size], str(key * _CURSOR_STRIDE + page_size)
+
+    def resume(self, scope: tuple[object, ...], cursor: int) -> tuple[list[T], str | None, _PageSnapshot[T]]:
+        now = time.monotonic()
+        self._expire(now)
+        key, start = divmod(cursor, _CURSOR_STRIDE)
+        snapshot = self.snapshots.get(key)
+        if (
+            snapshot is None or snapshot.scope != scope
+            or start < snapshot.page_size or start >= len(snapshot.items) or start % snapshot.page_size
+        ):
+            raise HTTPException(400, "Diese Fortsetzung ist abgelaufen oder ungültig. Bitte neu laden.")
+        del self.snapshots[key]
+        end = start + snapshot.page_size
+        next_cursor = str(key * _CURSOR_STRIDE + end) if end < len(snapshot.items) else None
+        if next_cursor is not None or self.keep_completed:
+            self.snapshots[key] = snapshot
+        return snapshot.items[start:end], next_cursor, snapshot
+
+
+_directories = _PageCache[FileEntry]()
+_searches = _PageCache[SearchHit](keep_completed=True)
 
 
 async def _all_sources() -> list[FileSource]:
@@ -195,10 +292,11 @@ class _AuthorizedFileSource:
 
     def __getattr__(self, name: str) -> Any:
         value = getattr(self._source, name)
-        if inspect.isasyncgenfunction(value):
+        if inspect.isasyncgenfunction(value) or name in {"search", "search_page"}:
             @functools.wraps(value)
             async def stream(*args, **kwargs):
-                iterator = value(*args, **kwargs)
+                with gate.authorized_ssh(self._host_id, operations=frozenset({"sftp"})):
+                    iterator = aiter(value(*args, **kwargs))
                 try:
                     while True:
                         with gate.authorized_ssh(self._host_id, operations=frozenset({"sftp"})):
@@ -208,8 +306,10 @@ class _AuthorizedFileSource:
                                 return
                         yield item
                 finally:
-                    with gate.authorized_ssh(self._host_id, operations=frozenset({"sftp"})):
-                        await iterator.aclose()
+                    close = getattr(iterator, "aclose", None)
+                    if close is not None:
+                        with gate.authorized_ssh(self._host_id, operations=frozenset({"sftp"})):
+                            await close()
             return stream
         if inspect.iscoroutinefunction(value):
             @functools.wraps(value)
@@ -416,14 +516,45 @@ async def source_info(source_id: str, user: CurrentUser, session: SessionDep) ->
 @router.get(
     "/files/{source_id}/list",
     dependencies=[Depends(require_permission("files.read"))],
-    responses=error_responses(401, 403, 404, 502, 507),
+    responses=error_responses(400, 401, 403, 404, 413, 429, 502, 507),
 )
 async def list_dir(
-    source_id: str, user: CurrentUser, session: SessionDep, path: str = "/", cursor: str | None = None
+    source_id: str, user: CurrentUser, session: SessionDep, path: str = "/", cursor: str | None = None, paged: bool = False,
 ) -> Any:
     source = await _resolve_source(source_id, user, session)
-    page = await _call(source.list_dir(PurePosixPath(path), cursor=cursor))
-    return {"items": [e.model_dump(mode="json") for e in page.items], "next_cursor": page.next_cursor}
+    await release_connection(session)
+    folder = PurePosixPath(path)
+    page_size = _PAGE_SIZE if paged else getattr(source, "list_page_size", None)
+    if page_size is None or (not paged and cursor is not None and not cursor.startswith("deck:")):
+        page = await _call(source.list_dir(folder, cursor=cursor))
+        return {"items": page.items, "next_cursor": page.next_cursor, "total": getattr(page, "total", None)}
+
+    scope = (user.id, source_id, str(folder), paged)
+    if cursor is not None and cursor.startswith("deck:"):
+        try:
+            token = int(cursor.removeprefix("deck:"))
+        except ValueError:
+            raise HTTPException(400, "Ungültige Fortsetzung für diesen Ordner.") from None
+        items, following, snapshot = _directories.resume(scope, token)
+        return {"items": items, "next_cursor": f"deck:{following}" if following else None, "total": len(snapshot.items)}
+
+    if cursor is not None and not cursor.startswith("source:"):
+        raise HTTPException(400, "Ungültige Fortsetzung für diesen Ordner.")
+    full_list = getattr(source, "list_dir_snapshot", None)
+    if cursor is None and full_list is not None:
+        page = await _call(full_list(folder, limit=_MAX_LIST_ENTRIES))
+        if page.next_cursor is not None:
+            raise HTTPException(413, f"Dieser Ordner hat mehr als {_MAX_LIST_ENTRIES} Einträge.")
+    else:
+        page = await _call(source.list_dir(folder, cursor=cursor.removeprefix("source:") if cursor is not None else None))
+    if cursor is not None or page.next_cursor is not None:
+        following = f"source:{page.next_cursor}" if page.next_cursor is not None else None
+        return {"items": page.items, "next_cursor": following, "total": getattr(page, "total", None)}
+    if len(page.items) > _MAX_LIST_ENTRIES:
+        raise HTTPException(413, f"Dieser Ordner hat mehr als {_MAX_LIST_ENTRIES} Einträge.")
+    ordered = sorted(page.items, key=lambda entry: (not entry.is_dir, entry.name, entry.path))
+    items, following = _directories.start(scope, ordered, [], page_size=page_size)
+    return {"items": items, "next_cursor": f"deck:{following}" if following else None, "total": len(ordered)}
 
 
 # API-Vertrag: FileSource.stat() für externe Clients.
@@ -607,37 +738,120 @@ async def remove(source_id: str, payload: RemoveIn, user: CurrentUser, session: 
     return {"removed": True}
 
 
+async def _search_targets(user: User, sources: str | None) -> list[FileSource]:
+    wanted = set(sources.split(",")) if sources else None
+    return [
+        s for s in await _all_sources()
+        if (wanted is None or s.source_id in wanted) and s.caps.search and _may_use(user, s)
+    ]
+
+
+async def _scan_search(
+    user: User, session: AsyncSession, targets: list[FileSource], query: str, *, legacy: bool = False,
+) -> tuple[list[SearchHit], list[str]]:
+    for source in targets:
+        await _audit(session, user.id, source, "files.search")
+    await release_connection(session)
+    if not targets:
+        return [], []
+
+    deadline = time.monotonic() + _SEARCH_TIMEOUT_S
+    workers = min(_SEARCH_WORKERS, len(targets))
+    rounds = (len(targets) + workers - 1) // workers
+    per_source = min(_SOURCE_SEARCH_TIMEOUT_S, _SEARCH_TIMEOUT_S / rounds)
+    pending = iter(enumerate(targets))
+    batches: list[list[SearchHit]] = [[] for _ in targets]
+    failed: set[int] = set()
+    hit_count = 0
+
+    async def scan() -> None:
+        nonlocal hit_count
+        for index, source in pending:
+            remaining_time = min(per_source, deadline - time.monotonic())
+            if remaining_time <= 0 or hit_count >= _MAX_SEARCH_HITS:
+                failed.add(index)
+                continue
+            batch = batches[index]
+            try:
+                async with asyncio.timeout(remaining_time):
+                    authorized = _authorized_source(source)
+                    search_source = authorized.search if legacy else getattr(authorized, "search_page", authorized.search)
+                    stream = search_source(query, root=PurePosixPath("/"))
+                    try:
+                        async for entry in stream:
+                            if hit_count >= _MAX_SEARCH_HITS:
+                                raise FileSearchIncomplete
+                            batch.append(SearchHit(source_id=source.source_id, entry=entry))
+                            hit_count += 1
+                            if legacy and len(batch) == _MAX_LEGACY_HITS_PER_SOURCE:
+                                break
+                    finally:
+                        close = getattr(stream, "aclose", None)
+                        if close is not None:
+                            await close()
+            except FileSearchIncomplete:
+                failed.add(index)
+            except Exception as exc:  # noqa: BLE001 - andere Quellen bleiben durchsuchbar
+                if is_expected_connection_error(exc):
+                    logger.info("file_source_search_failed source_id=%s reason=%s", source.source_id, describe_connection_error(exc))
+                else:
+                    logger.warning("file_source_search_failed source_id=%s reason=%s", source.source_id, error_message(exc))
+                failed.add(index)
+
+    await asyncio.gather(*(scan() for _ in range(workers)))
+    return [hit for batch in batches for hit in batch], [targets[index].source_id for index in sorted(failed)]
+
+
+def _check_search_capacity() -> None:
+    if _search_slots.locked():
+        raise HTTPException(429, "Es laufen bereits mehrere Dateisuchen. Bitte versuche es gleich erneut.")
+
+
 @router.get(
     "/files/search",
     dependencies=[Depends(require_permission("files.read"))],
-    responses=error_responses(401, 403, 404, 502, 507),
+    responses={
+        200: {"headers": {"X-File-Search-Limited": {
+            "description": "Steht auf 1, wenn die Suche Ordnerlisten oder Dateiinhalte überspringen musste.",
+            "schema": {"type": "string"},
+        }}},
+        **error_responses(401, 403, 404, 429, 502, 507),
+    },
 )
-async def search(user: CurrentUser, session: SessionDep, q: str, sources: str | None = Query(None)) -> list[SearchHit]:
-    wanted = set(sources.split(",")) if sources else None
-    all_sources = await _all_sources()
-    targets = [
-        _authorized_source(s) for s in all_sources
-        if (wanted is None or s.source_id in wanted) and s.caps.search and _may_use(user, s)
-    ]
-    # Die Suche liest Dateiinhalte auf dem Server: je durchsuchter Quelle ein Eintrag (ohne Suchbegriff). Sofort
-    # speichern, damit die Datenbank während der oft langen Suche nicht gesperrt bleibt.
-    for source in targets:
-        await _audit(session, user.id, source, "files.search")
-    if targets:
-        await session.commit()
+async def search(response: Response, user: CurrentUser, session: SessionDep, q: str, sources: str | None = Query(None)) -> list[SearchHit]:
+    _check_search_capacity()
+    async with _search_slots:
+        items, failed = await _scan_search(user, session, await _search_targets(user, sources), q, legacy=True)
+    if failed:
+        response.headers["X-File-Search-Incomplete"] = "true"
+        response.headers["X-File-Search-Limited"] = "1"
+    return items
 
-    async def _search_one(source: FileSource) -> list[SearchHit]:
-        try:
-            return [SearchHit(source_id=source.source_id, entry=entry) async for entry in source.search(q, root=PurePosixPath("/"))]
-        except Exception as exc:  # noqa: BLE001 - eine kaputte Quelle darf die Suche der anderen nicht verhindern
-            if is_expected_connection_error(exc):  # Server aus: eine Zeile, kein Traceback
-                logger.info("file_source_search_failed source_id=%s reason=%s", source.source_id, describe_connection_error(exc))
-            else:
-                logger.warning("file_source_search_failed source_id=%s reason=%s", source.source_id, error_message(exc))
-            return []
 
-    results = await asyncio.gather(*(_search_one(s) for s in targets))
-    return [hit for group in results for hit in group]
+@router.get(
+    "/files/search/page",
+    dependencies=[Depends(require_permission("files.read"))],
+    responses=error_responses(400, 401, 403, 404, 429, 502, 507),
+)
+async def list_search(
+    user: CurrentUser, session: SessionDep, q: str, sources: str | None = Query(None), cursor: int = Query(0, ge=0),
+) -> SearchPage:
+    async def targets_and_scope() -> tuple[list[FileSource], tuple[object, ...]]:
+        targets = sorted(await _search_targets(user, sources), key=lambda source: source.source_id)
+        scope = (user.id, q, tuple((source.source_id, _required_permission(source)) for source in targets))
+        return targets, scope
+
+    if cursor:
+        _, scope = await targets_and_scope()
+        items, following, snapshot = _searches.resume(scope, cursor)
+        return SearchPage(items=items, next_cursor=following, failed_sources=snapshot.failed, total=len(snapshot.items))
+
+    _check_search_capacity()
+    async with _search_slots:
+        targets, scope = await targets_and_scope()
+        hits, failed = await _scan_search(user, session, targets, q)
+    items, following = _searches.start(scope, hits, failed)
+    return SearchPage(items=items, next_cursor=following, failed_sources=failed, total=len(hits))
 
 
 _IDENTITY_STAT_KEYS = ("size", "mtime", "uid", "gid", "mode")

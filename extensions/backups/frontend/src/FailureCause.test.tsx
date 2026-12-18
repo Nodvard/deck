@@ -54,6 +54,13 @@ beforeEach(() => {
 });
 
 describe("FailureCause", () => {
+  it("kennzeichnet eine Erklärung aus einem unvollständigen Protokoll", async () => {
+    mockFetch([], { ...CAUSE, coverage_note: "Unvollständig, 5000 von 8000" });
+    render(<FailureCause jobRef="pve2--job1--100" />);
+    expect(await screen.findByText("Unvollständig, 5000 von 8000")).toBeInTheDocument();
+    expect(screen.getByTestId("failure-detail")).toHaveTextContent("No space left on device");
+  });
+
   it("zeigt die zwei festen Sätze und die Zeile von Proxmox", async () => {
     const calls: string[] = [];
     mockFetch(calls);

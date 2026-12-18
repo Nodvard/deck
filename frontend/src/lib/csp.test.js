@@ -37,7 +37,7 @@ it("enthält keine Stilattribute oder Ereignisattribute in HTML und JSX", () => 
   }
   dirs.forEach(inspect);
   expect(found).toEqual([]);
-  for (const file of ["index.html", "preview.html", "terminal-test.html"]) {
+  for (const file of ["index.html", "preview.html"]) {
     const html = readFileSync(resolve(root, "frontend", file), "utf8");
     expect(html).not.toMatch(/\s(?:style|on\w+)\s*=/i);
     expect(html).not.toMatch(/<style\b|https?:\/\/[^"\s]*cdn/i);

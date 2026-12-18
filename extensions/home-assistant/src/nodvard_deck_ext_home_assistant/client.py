@@ -63,9 +63,19 @@ class HomeAssistantClient:
             timeout_s=self._timeout_s, total_timeout_s=self._total_timeout_s, max_bytes=max_bytes,
         )
 
-    def _status_problem(self, status: int) -> HaError:
+    def _status_problem(self, status: int, *, after_ping: bool = False) -> HaError:
         """Fester Satz zu einem Statuscode, der kein Erfolg ist."""
         service = self.service
+        if after_ping and status in (401, 403):
+            return AuthFailed(
+                f"{service} antwortet. Nodvard Deck kann die Entitäten nicht lesen (HTTP {status}). "
+                "Prüfe die Benutzerrechte in Home Assistant und die Regeln eines vorgeschalteten Proxys."
+            )
+        if after_ping and status == 404:
+            return HaError(
+                f"{service} antwortet. Die Liste der Entitäten unter /api/states wurde nicht gefunden (HTTP 404). "
+                "Prüfe, ob ein vorgeschalteter Proxy diesen Pfad an Home Assistant weiterleitet."
+            )
         if status in (401, 403):
             head = (
                 "Das Zugangs-Token wurde abgelehnt (HTTP 401)."
@@ -94,19 +104,24 @@ class HomeAssistantClient:
             return HaError(f"{service} meldet einen Fehler (HTTP {status}). Schau in das Protokoll von Home Assistant.")
         return HaError(f"{service} hat die Anfrage abgelehnt (HTTP {status}).")
 
-    def _bad_format(self, what: str) -> HaError:
+    def _bad_format(self, what: str, *, after_ping: bool = False) -> HaError:
+        if after_ping:
+            return HaError(
+                f"Die Antwort von {self.service} auf {what} enthält keine gültige Liste mit Entitäten. "
+                "Prüfe, ob ein vorgeschalteter Proxy die Anfrage an Home Assistant weiterleitet."
+            )
         return HaError(
             f"Die Antwort von {self.service} auf {what} hat nicht das erwartete Format. "
             "Führt die Adresse wirklich zu Home Assistant?"
         )
 
-    async def _json_ok(self, path: str, *, max_bytes: int) -> Any:
+    async def _json_ok(self, path: str, *, max_bytes: int, after_ping: bool = False) -> Any:
         reply = await self._get(path, max_bytes=max_bytes)
         if reply.status_code != 200:
-            raise self._status_problem(reply.status_code)
+            raise self._status_problem(reply.status_code, after_ping=after_ping)
         body = _json(reply)
         if body is _INVALID:
-            raise self._bad_format(path)
+            raise self._bad_format(path, after_ping=after_ping)
         return body
 
     async def ping(self) -> None:
@@ -121,9 +136,10 @@ class HomeAssistantClient:
             raise self._bad_format("/api/config")
         return parsed
 
-    async def states(self, wanted: tuple[str, ...] = ()) -> ParsedStates:
+    async def states(self, wanted: tuple[str, ...] = (), *, after_ping: bool = False) -> ParsedStates:
         """`GET /api/states`; `wanted` sind die ausgewählten Entitäten."""
-        parsed = parse_states(await self._json_ok("/api/states", max_bytes=MAX_STATES_BYTES), wanted)
+        body = await self._json_ok("/api/states", max_bytes=MAX_STATES_BYTES, after_ping=after_ping)
+        parsed = parse_states(body, wanted)
         if parsed is None:
-            raise self._bad_format("/api/states")
+            raise self._bad_format("/api/states", after_ping=after_ping)
         return parsed

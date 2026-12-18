@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import shlex
 import shutil
@@ -9,12 +11,16 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
+import docker_stack_fakes as fakes
 import pytest
-from docker_stack_fakes import EXT_DIR, docker_on, result  # noqa: F401 - Fixtures
+from docker_stack_fakes import EXT_DIR, result
 
+docker_on = fakes.docker_on
 SCRIPT = EXT_DIR / "root-helper" / "docker-root.sh"
 HELPER = "/usr/local/lib/nodvard-deck/docker-root"
 NAME, ID = "web-1", "a" * 64
+INSPECT_AUTO_REMOVE = f"inspect --type container --format {{{{.Id}}}}|{{{{.HostConfig.AutoRemove}}}} -- {ID}"
+INSPECT_RUNNING = f"inspect --type container --format {{{{.Id}}}}|{{{{.State.Running}}}} -- {ID}"
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -94,7 +100,32 @@ def test_the_script_knows_the_same_formats():
     assert value("PORTS_FORMAT") == m.commands.PORTS_FORMAT
     assert value("STATE_FORMAT") == m.image_apply.VERIFY_FORMAT
     assert value("DETAILS_FORMAT") == m.docker_details.DETAILS_FORMAT
+    assert 'index . "org.opencontainers.image.title"' in value("DETAILS_FORMAT")
     assert f"MAX_TAIL={m.commands.MAX_LOG_TAIL}" in text
+
+
+def test_only_the_fixed_host_boot_id_command_is_allowed():
+    m = _m()
+    command = m.commands.host_boot_id()
+    assert m.operate.helper_args(command) == ["boot-id"]
+    assert m.operate.helper_args(command + " /etc/shadow") is None
+
+
+def test_only_the_fixed_id_guard_maps_to_stop_id():
+    m = _m()
+    command = m.commands.guarded_container_verb("stop", ID)
+    assert m.operate.helper_args(command) == ["stop-id", ID]
+    assert m.operate.helper_args(command.replace("docker ps", "docker inspect")) is None
+    assert m.operate.helper_args(m.commands.guarded_container_verb("rm", ID)) is None
+
+
+def _shell_path(path):
+    if sys.platform == "win32":
+        cygpath = shutil.which("cygpath")
+        if cygpath is None:
+            pytest.skip("braucht cygpath für die POSIX-Shell unter Windows")
+        return subprocess.check_output([cygpath, "-u", str(path)], text=True, timeout=10).strip()
+    return str(path)
 
 
 def _script_with_fake_docker(tmp_path):
@@ -136,6 +167,208 @@ def test_the_script_runs_exactly_the_original_command(tmp_path, shell):
         assert [w for w in called if w != "--"] == shlex.split(command)[1:], command
 
 
+@pytest.mark.parametrize(("found", "named"), [
+    (ID, ""), (ID, ID), (ID, "b" * 64), (ID, None), ("", ""), ("b" * 64, ""), (ID + "\n" + "b" * 64, ""), (None, ""),
+])
+@pytest.mark.parametrize("verb", ["stop", "rm", "stop-id"])
+def test_docker_must_still_list_the_exact_id_before_mutating(tmp_path, monkeypatch, found, named, verb):
+    shell = _shells()[0]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "docker"
+    calls = tmp_path / "guard-calls"
+    ps_reply = "exit 1" if found is None else f"printf '%s\\n' {shlex.quote(found)}"
+    name_reply = "exit 1" if named is None else f"printf '%s\\n' {shlex.quote(named)}"
+    fake.write_text(
+        f"""#!/bin/sh
+printf '%s\\n' "$*" >> {shlex.quote(_shell_path(calls))}
+case "$1:$5" in
+    ps:id=*) {ps_reply};;
+    ps:name=*) {name_reply};;
+    inspect:*) printf '%s|false\n' {ID};;
+esac
+""",
+        encoding="ascii",
+        newline="\n",
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir), prepend=os.pathsep)
+    if verb == "stop-id":
+        shell_bin = shlex.quote(_shell_path(bin_dir))
+        script = SCRIPT.read_text(encoding="ascii").replace("PATH=/usr/sbin:/usr/bin:/sbin:/bin", f"PATH={shell_bin}:/usr/bin:/bin")
+        args = [shell, "-c", script, "docker-root", verb, ID]
+    else:
+        args = shlex.split(_m().commands.guarded_container_verb(verb, ID))
+        args[0] = shell
+    done = subprocess.run(args, capture_output=True, text=True, timeout=30, check=False)
+
+    expected = [f"ps -aq --no-trunc --filter id={ID}"]
+    if found == ID:
+        if verb != "rm":
+            expected.append(INSPECT_AUTO_REMOVE)
+        expected.append(f"ps -aq --no-trunc --filter name=^/?{ID}$")
+    allowed = found == ID and (named == "" or (verb == "rm" and named == ID))
+    if allowed:
+        expected.append(f"{'stop' if verb == 'stop-id' else verb} -- {ID}")
+        if verb != "rm":
+            expected.append(INSPECT_RUNNING)
+    assert (done.returncode == 0) is allowed, done.stderr
+    assert calls.read_text(encoding="ascii").splitlines() == expected
+
+
+@pytest.fixture(params=["direkt", "helfer"])
+def stop_run(tmp_path, monkeypatch, request):
+    shell = _shells()[0]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "calls"
+    monkeypatch.setenv("PATH", str(bin_dir), prepend=os.pathsep)
+
+    def run(body):
+        fake = bin_dir / "docker"
+        fake.write_text(
+            f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(_shell_path(calls))}\n{body}\n',
+            encoding="ascii", newline="\n",
+        )
+        fake.chmod(0o755)
+        if request.param == "helfer":
+            shell_bin = shlex.quote(_shell_path(bin_dir))
+            script = SCRIPT.read_text(encoding="ascii").replace(
+                "PATH=/usr/sbin:/usr/bin:/sbin:/bin", f"PATH={shell_bin}:/usr/bin:/bin",
+            )
+            args = [shell, "-c", script, "docker-root", "stop-id", ID]
+        else:
+            args = shlex.split(_m().commands.guarded_container_verb("stop", ID))
+            args[0] = shell
+        done = subprocess.run(args, capture_output=True, text=True, timeout=30, check=False)
+        return done, calls.read_text(encoding="ascii").splitlines()
+
+    return run
+
+
+@pytest.mark.parametrize("state", [ID + "|false", ID + "|true", "b" * 64 + "|false", "", None, ID + "|false\n" + ID + "|false"])
+def test_stop_1_bestaetigt_nur_die_gestoppte_ziel_id(stop_run, state):
+    reply = "exit 1" if state is None else f"printf '%s\\n' {shlex.quote(state)}"
+    done, calls = stop_run(f"""case "$1:$5" in
+    ps:id=*) printf '%s\\n' {ID};;
+    ps:name=*) ;;
+    stop:*) printf '%s\\n' {ID};;
+    inspect:*AutoRemove*) echo '{ID}|false';;
+    inspect:*Running*) {reply};;
+    *) exit 99;;
+esac""")
+    assert calls == [
+        f"ps -aq --no-trunc --filter id={ID}",
+        INSPECT_AUTO_REMOVE,
+        f"ps -aq --no-trunc --filter name=^/?{ID}$",
+        f"stop -- {ID}",
+        INSPECT_RUNNING,
+    ]
+    if state == ID + "|false":
+        assert done.returncode == 0 and done.stdout == ID + "\n", done.stderr
+    else:
+        assert done.returncode != 0 and done.stdout == ""
+        assert "nach dem Stopp nicht sicher gestoppt" in done.stderr
+
+
+@pytest.mark.parametrize(("auto_remove", "remaining", "named", "success"), [
+    ("true", "", "", True), ("false", "", "", False), ("true", ID, "", False),
+    ("true", None, "", False), ("true", "", "b" * 64, False),
+])
+def test_stop_erkennt_nur_bestaetigte_selbstentfernung(stop_run, tmp_path, auto_remove, remaining, named, success):
+    stopped = shlex.quote(_shell_path(tmp_path / "stopped"))
+    after = "exit 1" if remaining is None else f"printf '%s\\n' {shlex.quote(remaining)}"
+    done, calls = stop_run(f"""case "$1:$5" in
+    ps:id=*) if [ -f {stopped} ]; then {after}; else echo {ID}; fi;;
+    ps:name=*) if [ -f {stopped} ]; then echo '{named}'; fi;;
+    inspect:*AutoRemove*) printf '%s|%s\\n' {ID} {auto_remove};;
+    stop:*) : > {stopped}; echo {ID};;
+    inspect:*Running*) echo 'No such container' >&2; exit 1;;
+    *) exit 99;;
+esac""")
+    assert calls.count(f"stop -- {ID}") == 1
+    if success:
+        assert (done.returncode, done.stdout, done.stderr) == (0, ID + "\n", "")
+        assert calls.count(f"ps -aq --no-trunc --filter id={ID}") == 2
+        assert calls.count(f"ps -aq --no-trunc --filter name=^/?{ID}$") == 2
+    else:
+        assert done.returncode != 0 and done.stdout == ""
+        assert "nach dem Stopp nicht sicher gestoppt" in done.stderr
+
+
+@pytest.mark.parametrize("named", [ID, "b" * 64])
+def test_stop_2_jeder_containername_wie_die_ziel_id_sperrt_den_stopp(stop_run, named):
+    done, calls = stop_run(f"""case "$1:$5" in
+    ps:id=*) printf '%s\\n' {ID};;
+    inspect:*AutoRemove*) echo '{ID}|false';;
+    ps:name=*) printf '%s\\n' {named};;
+    *) exit 99;;
+esac""")
+    assert done.returncode != 0 and done.stdout == ""
+    assert "Ziel-ID als Namen" in done.stderr
+    assert calls == [f"ps -aq --no-trunc --filter id={ID}", INSPECT_AUTO_REMOVE, f"ps -aq --no-trunc --filter name=^/?{ID}$"]
+
+
+@pytest.mark.parametrize("collision", [False, True])
+def test_stop_3_verschwinden_zwischen_pruefung_und_stopp(stop_run, collision):
+    # Erst beim Stopp ist die ID verschwunden und eventuell als fremder Name vergeben.
+    done, calls = stop_run(f"""case "$1:$5" in
+    ps:id=*) echo {ID};;
+    inspect:*AutoRemove*) echo '{ID}|true';;
+    ps:name=*) ;;
+    stop:*)
+        if {str(collision).lower()}; then
+            echo {ID}
+        else
+            echo 'No such container' >&2
+            exit 1
+        fi;;
+    inspect:*Running*) echo '{'b' * 64}|false';;
+    *) exit 99;;
+esac""")
+    assert done.returncode != 0 and done.stdout == ""
+    assert calls == [
+        f"ps -aq --no-trunc --filter id={ID}",
+        INSPECT_AUTO_REMOVE,
+        f"ps -aq --no-trunc --filter name=^/?{ID}$",
+        f"stop -- {ID}",
+        *([INSPECT_RUNNING] if collision else []),
+    ]
+    assert ("nach dem Stopp nicht sicher gestoppt" if collision else "No such container") in done.stderr
+
+
+def test_stop_ersatz_unter_demselben_namen_bleibt_unberuehrt(stop_run, tmp_path):
+    current = tmp_path / "current-id"
+    current.write_text(ID, encoding="ascii")
+    current_path = shlex.quote(_shell_path(current))
+    replacement_id = "b" * 64
+    wrong_stop = tmp_path / "wrong-stop"
+    done, calls = stop_run(f"""case "$1:$5" in
+    ps:id=*) cat {current_path};;
+    inspect:*AutoRemove*) echo '{ID}|false';;
+    ps:name=*) printf '%s' {replacement_id} > {current_path};;
+    stop:*)
+        [ "$(cat {current_path})" = {replacement_id} ] || exit 99
+        case "$3" in
+            {NAME}|{replacement_id})
+                : > {shlex.quote(_shell_path(wrong_stop))}
+                printf '%s\\n' {replacement_id};;
+            *) echo "Error response from daemon: No such container: $3" >&2; exit 1;;
+        esac;;
+    *) exit 99;;
+esac""")
+    assert current.read_text(encoding="ascii") == replacement_id
+    assert not wrong_stop.exists()
+    assert done.returncode != 0 and done.stdout == ""
+    assert f"No such container: {ID}" in done.stderr
+    assert calls == [
+        f"ps -aq --no-trunc --filter id={ID}",
+        INSPECT_AUTO_REMOVE,
+        f"ps -aq --no-trunc --filter name=^/?{ID}$",
+        f"stop -- {ID}",
+    ]
+
+
 @pytest.mark.parametrize("args", [
     ["ps", "x"], ["stats", "--format", "{{json .}}"], ["ports"], ["ports", "nicht-hex-123"], ["ports", "abc"], ["inspect"],
     ["inspect", "-f"], ["inspect", "a", "b"], ["inspect", "--format={{.Config.Env}}"], ["inspect", "a;b"], ["inspect", "x" * 256],
@@ -144,7 +377,8 @@ def test_the_script_runs_exactly_the_original_command(tmp_path, shell):
     ["start"], ["start", "a", "b"], ["rm", "web"], ["kill", "web"], ["exec", "web", "sh"], ["run", "busybox"], ["start", "-a"],
     ["start", "web\nrm"], ["logs", "10", "15m\n", "0", "web"], ["ps\n"], ["version", "x"], ["logs", "10", "1a2m", "0", "web"],
     ["logs", "10", "10000m", "0", "web"], ["logs", "10", "5mh", "0", "web"], ["logs", "10", "-5m", "0", "web"], ["logs", "10", "m", "0", "web"],
-    ["state", *["web"] * 201], ["ports", *["a" * 12] * 201],
+    ["state", *["web"] * 201], ["ports", *["a" * 12] * 201], ["boot-id", "extra"],
+    ["stop-id"], ["stop-id", "web"], ["stop-id", ID[:12]], ["stop-id", ID, "extra"],
 ])
 def test_the_script_refuses_and_runs_nothing(tmp_path, args):
     copy = _script_with_fake_docker(tmp_path)
@@ -376,7 +610,7 @@ async def test_demo_host_with_docker_tags_appears_once(full_tag, operate_tag, mo
 
 
 @pytest.mark.asyncio
-async def test_an_operate_host_runs_only_the_helper(client, db_session, docker_on):
+async def test_an_operate_host_runs_only_the_helper(client, db_session, docker_on, monkeypatch):
     from nodvard_deck.services import hosts as hosts_service
 
     host = await hosts_service.create_host(db_session, name="nur-lesen", address="10.0.0.7", tags=["docker-bedienen"])
@@ -384,12 +618,33 @@ async def test_an_operate_host_runs_only_the_helper(client, db_session, docker_o
     listed = await client.get("/api/v1/ext/docker/hosts", headers=docker_on.owner)
     modes = {h["name"]: h["mode"] for h in listed.json()["hosts"]}
     assert modes == {"pi-host": "full", "nur-lesen": "operate"}
-    docker_on.exec.calls.clear()
-    await client.get("/api/v1/ext/docker/widgets/matrix", headers=docker_on.owner)
-    assert f"sudo -n {HELPER} ps" in docker_on.exec.calls and "docker ps -a --format" in " ".join(docker_on.exec.calls)
+    calls = []
+    full_ps = _m().commands.ps_all()
+    helper_ps = f"sudo -n {HELPER} ps"
+    full_ports = _m().commands.port_bindings([ID[:12]])
+    helper_ports = f"sudo -n {HELPER} ports {ID[:12]}"
+
+    async def run(target, command, timeout_s=60):
+        calls.append((target.id, command))
+        ps_command, ports_command, container_id = (
+            (helper_ps, helper_ports, ID[:12]) if target.id == host.id else (full_ps, full_ports, ID)
+        )
+        if command == ports_command:
+            return result(f'{container_id}|[{{}},"bridge"]\n')
+        assert command == ps_command
+        return result(f"{container_id}|web|running|Up|nginx:1|||\n")
+
+    monkeypatch.setattr(docker_on.handle, "run", run)
+    matrix = await client.get("/api/v1/ext/docker/widgets/matrix", headers=docker_on.owner)
+    assert matrix.status_code == 200, matrix.text
+    assert {row["id"]: row["operate_only"] for row in matrix.json()["data"]} == {
+        f"{docker_on.host}:web": False, f"{host.id}:web": True,
+    }
     stacks = await client.get(f"/api/v1/ext/docker/hosts/{host.id}/stacks", headers=docker_on.owner)
     assert "Nur bedienen" in stacks.text
-    assert not any(c.startswith("docker ") for c in docker_on.exec.calls if HELPER not in c and "10.0.0.7" in c)
+    assert [command for host_id, command in calls if host_id == docker_on.host] == [full_ps, full_ports]
+    assert [command for host_id, command in calls if host_id == host.id] == [helper_ps, helper_ports]
+    assert {row["network_mode"] for row in matrix.json()["data"]} == {"bridge"}
     shell = await client.post(f"/api/v1/hosts/{host.id}/actions/container.remove",
                               json={"payload": {"container": "web"}, "reason": "Test"}, headers=docker_on.owner)
     assert shell.status_code in (400, 404, 422), "Löschen gibt es im Modus „Nur bedienen“ nicht"
@@ -547,29 +802,56 @@ async def test_an_operate_host_is_checked_for_leftover_root(client, docker_on):
 
 
 @pytest.mark.asyncio
-async def test_stopping_on_an_operate_host_goes_through_the_gate_and_the_helper(client, db_session, docker_on, monkeypatch):
+@pytest.mark.parametrize(("version", "labels", "error"), [
+    (7, {"org.opencontainers.image.title": None}, None),
+    (7, {"org.opencontainers.image.title": "Nodvard Deck Update-Helfer"}, "Update-Helfer"),
+    (7, {}, "docker-root"),
+    (6, {"org.opencontainers.image.title": None}, "ab Version 7"),
+    (5, {"org.opencontainers.image.title": None}, "ab Version 7"),
+    (4, {"org.opencontainers.image.title": None}, "ab Version 7"),
+    (3, {}, "ab Version 7"),
+])
+async def test_stopping_on_an_operate_host_goes_through_the_gate_and_the_helper(
+    client, db_session, docker_on, monkeypatch, version, labels, error,
+):
     from nodvard_deck.services import hosts as hosts_service
+    from nodvard_deck_ext_docker import capabilities
 
     host = await hosts_service.create_host(db_session, name="nur-lesen", address="10.0.0.7", tags=["docker-bedienen"])
     await db_session.commit()
     calls = []
+    responses = {
+        f"sudo -n {HELPER} id web": ID + "\n",
+        f"sudo -n {HELPER} version": f"{version}\n",
+    }
+    if version == 7:
+        responses.update({
+            f"sudo -n {HELPER} inspect {ID}": json.dumps([{
+                "Id": ID, "Config": {"Image": "custom:1", "Labels": labels},
+            }]),
+            f"sudo -n {HELPER} stop-id {ID}": ID + "\n",
+        })
 
     async def run(target, command, timeout_s=60):
         calls.append((target.name, command))
-        return result('[{"Config": {"Image": "nginx:1"}}]\n' if command.endswith(" inspect web") else "")
+        return result(responses[command])
 
+    monkeypatch.setattr(capabilities, "_own_container_identity", lambda: ("b" * 64, True))
     monkeypatch.setattr(docker_on.handle, "run", run)
     proposed = await client.post(f"/api/v1/hosts/{host.id}/actions/container.stop",
                                  json={"payload": {"container": "web"}, "reason": "Test"}, headers=docker_on.owner)
     assert proposed.status_code == 202, proposed.text
     approved = await client.post(f"/api/v1/actions/{proposed.json()['id']}/approve", headers=docker_on.owner)
-    assert approved.json()["status"] == "succeeded", approved.text
-    # Erst ID und Image (Nodvard Deck stoppt sich nicht selbst), dann der Befehl, alles über das Hilfsskript.
-    assert calls == [
-        ("nur-lesen", f"sudo -n {HELPER} id web"),
-        ("nur-lesen", f"sudo -n {HELPER} inspect web"),
-        ("nur-lesen", f"sudo -n {HELPER} stop web"),
-    ]
+    if error is not None:
+        assert approved.json()["status"] == "failed", approved.text
+        assert error in approved.json()["result"]["error"]
+        expected = list(responses)
+        if version == 7:
+            expected.pop()
+    else:
+        assert approved.json()["status"] == "succeeded", approved.text
+        expected = list(responses)
+    assert calls == [("nur-lesen", command) for command in expected]
 
 
 @pytest.mark.asyncio
@@ -618,6 +900,7 @@ BODIES = {
     "POST /hosts/{host_id}/new-stack/check": {"name": "neu", "content": "services: {}\n"},
     "POST /hosts/{host_id}/new-stack": {"name": "neu", "content": "services: {}\n"},
     "POST /hosts/{host_id}/stacks/{project}/update": {"services": ["web"]},
+    "POST /hosts/{host_id}/stacks/{project}/update/volume-backup": {"services": ["web"]},
     "POST /hosts/{host_id}/stacks/{project}/rollback": {"services": ["web"]},
     "POST /hosts/{host_id}/stacks/{project}/backups/{stamp}/restore": {"volumes": ["data"]},
     "PUT /hosts/{host_id}/stacks/{project}/git": {"url": "https://github.com/team/stacks"},

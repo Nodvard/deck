@@ -415,7 +415,7 @@ function previewLive(): object {
       { device: "/dev/sda1", fstype: "vfat", mount: "/boot/firmware", size: 510e6, used: 94e6, available: 416e6, percent: 18.4 },
     ],
     processes: [
-      { pid: 812, name: "python3", user: "lattice", cpu_percent: 6.1 + 3 * Math.abs(w(2)), mem_bytes: 167e6 },
+      { pid: 812, name: "python3", user: "nodvard-deck", cpu_percent: 6.1 + 3 * Math.abs(w(2)), mem_bytes: 167e6 },
       { pid: 1320, name: "pihole-FTL", user: "pihole", cpu_percent: 1.8, mem_bytes: 101e6 },
       { pid: 2210, name: "node", user: "root", cpu_percent: 1.2, mem_bytes: 110e6 },
       { pid: 905, name: "tailscaled", user: "root", cpu_percent: 0.6, mem_bytes: 48e6 },
@@ -531,11 +531,12 @@ export const previewState: {
   helper: HelperScenario | "";
   /** `?theme=classic|simple|pro|original`: Theme der Vorschau. */
   theme: string;
+  locale: string;
   /** Eigenes CSS unter Einstellungen, Darstellung (nur in der Vorschau gespeichert, nicht angewendet). */
   customCss: string;
   /** `?scenario=neues-aussehen`: false = Hinweis „Deck hat ein neues Aussehen.“ noch offen. */
   designNoticeDismissed: boolean;
-} = { scenario: "ok", noHosts: false, start: false, firstStepsDismissed: false, setup: false, demo: false, restore: "", ohneProxmox: false, ohneProxmoxMin: false, noApps: false, customApps: null, helper: "", theme: "simple", customCss: "", designNoticeDismissed: true };
+} = { scenario: "ok", noHosts: false, start: false, firstStepsDismissed: false, setup: false, demo: false, restore: "", ohneProxmox: false, ohneProxmoxMin: false, noApps: false, customApps: null, helper: "", theme: "simple", locale: "de", customCss: "", designNoticeDismissed: true };
 
 /** Eine eigene App, wie `GET /apps` sie liefert (ohne die Zeitstempel). */
 interface PreviewApp {
@@ -671,9 +672,6 @@ const setupState = { enabled: new Set<string>(), totp: false, timezone: "UTC" };
 
 /** Antworten des Assistenten, der nach dem Konto Module, Zeitzone und Zwei-Faktor anfasst. */
 function setupRoutes(p: string, method: string, body?: unknown): { handled: boolean; value?: unknown } {
-  if (p === "/me") {
-    return { handled: true, value: { id: "u1", username: "admin", display_name: "Admin", email: null, is_owner: true, locale: "de", permissions: ["*"], totp_enabled: setupState.totp, timezone: setupState.timezone } };
-  }
   if (p === "/settings/system.timezone" && method === "PUT") {
     setupState.timezone = (body as { value: string }).value;
     return { handled: true, value: { key: p.slice("/settings/".length), value: setupState.timezone } };
@@ -760,6 +758,10 @@ const KNOWN_KEYS: Record<string, object[]> = {
   "n-pve2": [{ key_type: "ssh-ed25519", fingerprint: "SHA256:Hj7sWe3Lr9ZxKp1NbTqY5cDfVuAo2mGiR8yXtCvB0nE", first_seen_at: "2026-09-10T18:05:00Z", accepted_by_user_id: null, accepted_by_label: null }],
 };
 
+const SHORT_SETUP =
+  "F=$(mktemp) && {tool} 'http://192.168.1.10:8080/api/v1/einrichtung/Vb3kQ9xLm2Rt7NwPz4Hs8JcYe1UaDf6GiK0oTnWqXrE' && " +
+  "echo '3f7a9c2e5b8d1f4a6c0e9b2d5f8a1c4e7b0d3f6a9c2e5b8d1f4a7c0e3b6d9f2a  '\"$F\" | sha256sum -c - && sh \"$F\"; rm -f \"$F\"";
+
 function setupFor(hostId: string, sudo: boolean, groups: string[]) {
   const h = HOSTS.find((x) => x.id === hostId);
   const user = h?.credential?.username ?? "nodvard";
@@ -782,6 +784,10 @@ function setupFor(hostId: string, sudo: boolean, groups: string[]) {
     username: user, public_key: pub, fingerprint: "SHA256:Tt8sJ2wLr0ZxKp1NbQqY5cDfVuAo3mGiR9yXeCvB6nE",
     one_liner: `S=; [ "$(id -u)" = 0 ] || S=sudo; $S sh -c '${lines.join("; ")}'`,
     script: lines.join("\n"), notes, groups, sudo,
+    short_command: SHORT_SETUP.replace("{tool}", 'curl -fsS -o "$F"'),
+    short_command_wget: SHORT_SETUP.replace("{tool}", 'wget -qO "$F"'),
+    short_command_note: null,
+    short_command_expires_in_s: 1800,
   };
 }
 
@@ -1176,12 +1182,12 @@ const PVE_GUEST = (id: string) => {
 
 function proxmoxRoutes(p: string, method: string): { handled: boolean; value?: unknown } {
   const none = previewState.noHosts || previewState.ohneProxmox;
+  if (method !== "GET") return { handled: false };
   // Der Abgleich meldet Gäste als „up“/„down“ (HostStatus), nicht als „running“.
-  if (p === "/hosts?tag=proxmox") {
+  if (p === "/ext/proxmox/hosts" || p === "/hosts?tag=proxmox") {
     const rows = HOSTS.filter((h) => h.managed_tags.includes("proxmox")).map((h) => ({ ...h, status: h.status === "running" ? "up" : h.status }));
     return { handled: true, value: none ? [] : rows };
   }
-  if (method !== "GET") return { handled: false };
   if (p === "/ext/proxmox/updates") return { handled: true, value: none ? { nodes: [], errors: [] } : PVE_UPDATES };
   if (p === "/ext/proxmox/storage") return { handled: true, value: none ? { pools: [], errors: [] } : PVE_STORAGE };
   if (p.startsWith("/ext/proxmox/tasks?")) return { handled: true, value: { tasks: none ? [] : PVE_TASKS } };
@@ -1206,6 +1212,9 @@ function proxmoxRoutes(p: string, method: string): { handled: boolean; value?: u
 
 export function respond(path: string, method: string, body?: unknown): unknown {
   const p = path.replace(/^\/api\/v1/, "");
+  const findingsRoute = p.split("?", 1)[0];
+  const isShieldFindingsPage = findingsRoute === "/ext/shield/defender/findings-page"
+    || findingsRoute === "/ext/shield/defender/findings/page";
   const restore = restoreRoutes(p, method);
   if (restore.handled) return restore.value;
   if (p === "/demo" && method === "GET") return demoStatus();
@@ -1259,13 +1268,13 @@ export function respond(path: string, method: string, body?: unknown): unknown {
   if (p === "/auth/bootstrap") return { needed: new URLSearchParams(window.location.search).get("path") === "/setup" && method === "GET" };
   if (p === "/auth/login" && method === "POST") return {
     access_token: "preview", expires_in: 900,
-    user: { id: "u1", username: "admin", display_name: "Admin", email: null, is_owner: true, locale: "de", permissions: ["*"] },
+    user: { id: "u1", username: "admin", display_name: "Admin", email: null, is_owner: true, locale: previewState.locale, permissions: ["*"] },
   };
   // Die Shell erneuert das Token vorab (lib/tokenRefresh.ts) -- sonst wäre die Vorschau
   // nach 13 min abgemeldet. Format wie api/v1/auth.py::_tokens_response (Web: ohne refresh_token).
   if (p === "/auth/refresh" && method === "POST") return {
     access_token: "preview", expires_in: 900,
-    user: { id: "u1", username: "admin", display_name: "Admin", email: null, is_owner: true, locale: "de", permissions: ["*"] },
+    user: { id: "u1", username: "admin", display_name: "Admin", email: null, is_owner: true, locale: previewState.locale, permissions: ["*"] },
   };
   if (p === "/ext/inventory/categories") return [{ id: "c1", name: "Netzwerk" }, { id: "c2", name: "Werkzeug" }, { id: "c3", name: "Server" }];
   if (p === "/ext/inventory/locations") return [{ id: "l1", name: "Serverschrank", parent_id: null }, { id: "l2", name: "Keller", parent_id: null }];
@@ -1312,7 +1321,7 @@ export function respond(path: string, method: string, body?: unknown): unknown {
   ];
   if (p.startsWith("/ext/scripts/scripts/lynis-audit/history")) return [{ sha: "a1b2c3d4e5", message: "scripts: Lynis-Sicherheitsaudit als Erststand angelegt", commit_time: 1758700000 }];
   if (p === "/jobs") return [];
-  if (previewState.ohneProxmox && p.startsWith("/ext/shield/defender/") && method === "GET") {
+  if (previewState.ohneProxmox && p.startsWith("/ext/shield/defender/") && method === "GET" && !isShieldFindingsPage) {
     const base = respondWithoutScenario(p, method, body);
     const mapped = base && typeof base === "object" ? ohneProxmoxSoc(p, base as Record<string, unknown>) : base;
     if (mapped !== undefined) return mapped;
@@ -1376,6 +1385,8 @@ export function respond(path: string, method: string, body?: unknown): unknown {
       config: { enabled: true, interval_min: 15, threshold: 20, file_watch: true },
     };
   }
+  if (p === "/ext/shield/defender/events/acknowledge-all/snapshot" && method === "GET") return { through: new Date().toISOString() };
+  if (p.startsWith("/ext/shield/defender/events/acknowledge-all") && method === "POST") return { acknowledged: 2, kept_open: 0 };
   if (p.startsWith("/ext/shield/defender/events")) {
     const t = Date.now() / 1000;
     return [
@@ -1417,14 +1428,27 @@ export function respond(path: string, method: string, body?: unknown): unknown {
       finding("f-2", "h-pi", "/home/pi/test/eicar.txt", "Eicar-Test-Signature", "deleted", 40),
       finding("f-1", "h-pi", "/opt/tools/nc.exe", "PUA.Win.Tool.Netcat", "ignored", 60, "Absichtlich da (Werkzeug)"),
     ];
-    const [route, query] = p.split("?", 2);
-    const params = new URLSearchParams(query);
-    const host = params.get("host");
-    const status = params.get("status_filter");
-    const activeOnly = route.endsWith("/page") && params.get("active_only") === "true";
-    const items = findings.filter((f) => (!host || f.host_id === host) && (!status || f.status === status)
-      && (!activeOnly || f.status === "detected" || f.status === "quarantined"));
-    return route.endsWith("/page") ? { items, total: items.length, next_cursor: null } : items;
+    const [, search] = p.split("?", 2);
+    const query = new URLSearchParams(search);
+    const host = query.get("host");
+    const status = findingsRoute === "/ext/shield/defender/findings-page" ? null : query.get("status_filter");
+    const active = findingsRoute.endsWith("/page") ? query.get("active_only") === "true"
+      : isShieldFindingsPage && query.get("active") !== "false";
+    const scenarioFindings = previewState.ohneProxmox ? ohneProxmoxSocRows(findings) : findings;
+    const matches = scenarioFindings.filter((f) => (!host || f.host_id === host) && (!status || f.status === status)
+      && (!active || f.status === "detected" || f.status === "quarantined"));
+    if (!isShieldFindingsPage) return matches;
+    const offset = Number(query.get("offset") ?? 0);
+    const limit = Number(query.get("limit") ?? 200);
+    const cursorId = query.get("cursor")?.split("|", 2)[1];
+    const cursorIndex = matches.findIndex((f) => f.id === cursorId);
+    const start = cursorIndex >= 0 ? cursorIndex + 1 : offset;
+    const items = matches.slice(start, start + limit);
+    const last = items.at(-1);
+    const next_cursor = last && start + items.length < matches.length
+      ? `${new Date(last.detected_at * 1000).toISOString()}|${last.id}` : null;
+    return findingsRoute.endsWith("/page") ? { items, total: matches.length, next_cursor }
+      : { items, total: matches.length, offset, limit, next_cursor };
   }
   if (p.startsWith("/ext/shield/defender/scans") && method === "GET") {
     const t = Date.now() / 1000;
@@ -1479,7 +1503,17 @@ export function respond(path: string, method: string, body?: unknown): unknown {
     by_status: { open: 0, proposed: 1, reviewed: 0, resolved: 1, dismissed: 1 }, pending_batch: 0, watched_hosts: 2, ai_healthy: true, ai_message: null, ai_configured: true,
   };
   if (p === "/host-groups") return [];
-  if (p === "/me") return { id: "u1", username: "admin", display_name: "Admin", email: "admin@example.org", is_owner: true, locale: "de", permissions: ["*"], totp_enabled: false, timezone: "Europe/Berlin" };
+  if (p === "/me") {
+    if (method === "PATCH") {
+      const patch = body as { locale?: string } | undefined;
+      if (typeof patch?.locale === "string") previewState.locale = patch.locale;
+    }
+    return {
+      id: "u1", username: "admin", display_name: "Admin", email: previewState.setup ? null : "admin@example.org",
+      is_owner: true, locale: previewState.locale, permissions: ["*"],
+      totp_enabled: previewState.setup && setupState.totp, timezone: previewState.setup ? setupState.timezone : "Europe/Berlin",
+    };
+  }
   if (p === "/roles") return [
     { id: "r1", name: "admin", description: "", is_builtin: true },
     { id: "r2", name: "operator", description: "", is_builtin: true },
@@ -1570,7 +1604,7 @@ export function respond(path: string, method: string, body?: unknown): unknown {
   if (hostSub && hostSub[2] === "actions") return hostActions(hostSub[1]);
   if (hostSub) return HOSTS.find((h) => h.id === hostSub[1]);
   if (/^\/ext\/system\/hosts\/[^/]+\/live$/.test(p)) return previewLive();
-  const history = p.match(/^\/hosts\/([^/]+)\/metrics\/history\?range=(\w+)$/);
+  const history = p.match(/^\/hosts\/([^/]+)\/metrics\/history\?range=(\w+)(?:&include_partial=true)?$/);
   // Ohne das Modul „Server-Zustand“ gibt es keinen Messwert-Anbieter: das Backend antwortet mit 404.
   if (history) return previewState.ohneProxmoxMin ? undefined : metricsHistory(history[1], history[2]);
   const metrics = p.match(/^\/hosts\/([^/]+)\/metrics$/);
@@ -1656,13 +1690,15 @@ const NP_ID: Record<string, { id: string; name: string }> = {
   "h-docker": { id: "m-deb", name: "Debian-VM" },
 };
 
+function ohneProxmoxSocRows<T extends { host_id: string }>(rows: T[]) {
+  return rows
+    .filter((row) => NP_ID[row.host_id])
+    .map((row) => ({ ...row, host_id: NP_ID[row.host_id].id, host_name: NP_ID[row.host_id].name }));
+}
+
 /** Nodvard-Shield-Antworten auf die Server dieses Szenarios umbiegen (Pi und Debian-VM). */
 function ohneProxmoxSoc(p: string, base: Record<string, unknown>): unknown {
-  if (Array.isArray(base)) {
-    return base
-      .filter((e) => NP_ID[(e as { host_id: string }).host_id])
-      .map((e) => ({ ...(e as object), host_id: NP_ID[(e as { host_id: string }).host_id].id, host_name: NP_ID[(e as { host_id: string }).host_id].name }));
-  }
+  if (Array.isArray(base)) return ohneProxmoxSocRows(base);
   const hosts = (base.hosts as { host_id: string; host_name: string; host_status: string }[] | undefined) ?? [];
   const kept = hosts
     .filter((h) => NP_ID[h.host_id])

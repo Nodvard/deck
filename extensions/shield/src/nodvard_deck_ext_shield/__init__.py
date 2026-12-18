@@ -32,6 +32,7 @@ from nodvard_sdk import (
     WidgetAction,
     WidgetSpec,
 )
+from nodvard_sdk.errors import PermissionDenied
 from pydantic import BaseModel, ConfigDict
 
 from .defender import Defender
@@ -547,15 +548,15 @@ class Extension(NodvardExtension):
         ))
 
     async def on_start(self, ctx: ExtensionContext) -> None:
-        # Vor allem anderen: Scans und Wächter dieses Starts lesen den Schalter schon.
+        # Das Setzen der automatischen Quarantäne kann den Einstellungshook auslösen.
+        try:
+            await self._defender.sync_excluded_findings(startup=True)
+        except Exception:
+            logging.getLogger(LOGGER).exception("shield_excluded_findings_sync_failed")
         try:
             await self._defender.settle_auto_quarantine()
         except Exception:
             logging.getLogger(LOGGER).exception("shield_auto_quarantine_settle_failed")
-        try:
-            await self._defender.sync_excluded_findings()
-        except Exception:
-            logging.getLogger(LOGGER).exception("shield_excluded_findings_sync_failed")
         # Nicht in setup(): das liest die Einstellungen (I/O).
         self._register_docker_requirement(ctx, (await ctx.settings.get()).get("docker_host_tag") or "docker")
         # Läufe vom letzten Dashboard-Start sind mit dem Prozess gestorben: nicht ewig auf "läuft" stehen lassen
@@ -1221,17 +1222,22 @@ class Extension(NodvardExtension):
                 reason = f"[{tag}] {reason}"
             # `shell.exec` führt die `terminal`-Extension aus; ohne sie scheitert der Vorschlag sichtbar. Ein `requires`
             # ist nicht nötig, das Gate sucht Executoren ohnehin uneingeschränkt.
-            decision = await ctx.actions.propose(
-                ActionRequest(
-                    action_type="shell.exec",
-                    host_ref=host.id,
-                    payload={"command": command},
-                    risk=Risk.MEDIUM if target in (medium_targets or set()) else Risk.HIGH,
-                    proposed_by=Actor.ai(model=self._ai.model),
-                    reason=reason,
-                    correlation_id=correlation_id,
+            try:
+                decision = await ctx.actions.propose(
+                    ActionRequest(
+                        action_type="shell.exec",
+                        host_ref=host.id,
+                        payload={"command": command},
+                        risk=Risk.MEDIUM if target in (medium_targets or set()) else Risk.HIGH,
+                        proposed_by=Actor.ai(model=self._ai.model),
+                        reason=reason,
+                        correlation_id=correlation_id,
+                    )
                 )
-            )
+            except PermissionDenied:
+                summaries.append("Kein Aktionsvorschlag: Die erforderliche Berechtigung fehlt.")
+                outcome = "denied"
+                continue
             # Der Befehl steht nur in der Aktion selbst (dort sieht ihn, wer ihn ausführen oder bestätigen darf). Die
             # Zusammenfassung landet in Meldung, Vorfalls-Liste und Protokoll, die auch Leute mit reinem Leserecht sehen.
             summaries.append(f"Vorschlag ({decision.status.value}) auf {host.display_name}")

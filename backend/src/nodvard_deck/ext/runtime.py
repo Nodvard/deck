@@ -15,7 +15,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, FastAPI
 from nodvard_sdk import ExtensionManifest, HostRequirementSpec, HostToolSpec, PageSpec, WidgetSpec
 from nodvard_sdk.actions import ActionSpec
-from nodvard_sdk.context import _JOB_ACTOR, _JOB_TRIGGER
+from nodvard_sdk.context import _JOB_ACTOR, _JOB_LOG, _JOB_TRIGGER
 from starlette.routing import BaseRoute
 
 from ..core import known_actors
@@ -129,6 +129,9 @@ class ActionRegistry:
         self._specs: dict[str, tuple[str, ActionSpec]] = {}
 
     def register(self, ext_id: str, spec: ActionSpec) -> None:
+        entry = self._specs.get(spec.action_type)
+        if entry is not None and entry[0] != ext_id:
+            raise ValueError(f"Aktionstyp '{spec.action_type}' gehört bereits zur Erweiterung '{entry[0]}'.")
         self._specs[spec.action_type] = (ext_id, spec)
 
     def clear_extension(self, ext_id: str) -> None:
@@ -186,10 +189,12 @@ def background_context() -> Iterator[None]:
     """Unabhängige Extension-Arbeit ohne Nutzer und Job des Aufrufers."""
     actor = _JOB_ACTOR.set(None)
     trigger = _JOB_TRIGGER.set(None)
+    log = _JOB_LOG.set(None)
     try:
         with known_actors.known_while(()):
             yield
     finally:
+        _JOB_LOG.reset(log)
         _JOB_TRIGGER.reset(trigger)
         _JOB_ACTOR.reset(actor)
 
@@ -285,6 +290,13 @@ class ExtensionRuntime:
         self.actions = ActionRegistry()
         self.scheduler = SchedulerRegistry()
         self.discovered: dict[str, Any] = {}  # ext_id -> DiscoveredExtension, vom letzten Scan
+        self.table_prefixes: set[str] = set()
+        self.table_owners: dict[str, str] = {}
+        self.awaiting_permissions: set[str] = set()
+        self.bundled_scan_complete = False
+        self.gone_bundled_ids: list[str] = []
+        self.missing_bundled_twins: dict[str, str] = {}
+        """Ausgeblendete Speicher-Kennung -> weiter verwendete Speicher-Kennung."""
         self.legacy_owner: dict[str, str] = {}
         """Alte Kennung -> Kennung der Erweiterung, die sie in `legacy_ids` nennt."""
         self.store_ids: dict[str, str] = {}

@@ -99,7 +99,7 @@ async def test_permission_check_uses_the_latest_login(tmp_path, db_session, allo
 
 @pytest.mark.parametrize("propose", [False, True])
 @pytest.mark.parametrize("extension_allowed", [False, True])
-async def test_execution_checks_extension_permissions_and_keeps_caller_checks_outside(
+async def test_execution_checks_extension_permissions_and_new_proposals_check_callers(
     tmp_path, db_session, propose, extension_allowed,
 ):
     from nodvard_deck.models import User
@@ -118,16 +118,96 @@ async def test_execution_checks_extension_permissions_and_keeps_caller_checks_ou
     with known_while([("user", "limited")]):
         with pytest.raises(PermissionDenied):
             await call()
-        if extension_allowed:
-            result = await execute_approved(db_session, call)
-            if propose:
-                assert result.status.value == "proposed"
+        if extension_allowed and not propose:
+            await execute_approved(db_session, call)
         else:
             with pytest.raises(PermissionDenied) as denied:
                 await execute_approved(db_session, call)
-            assert type(denied.value) is PermissionDenied
+            if extension_allowed:
+                assert denied.value.permission == "hosts.execute"
+            else:
+                assert type(denied.value) is PermissionDenied
         with pytest.raises(PermissionDenied):
             await call()
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+@pytest.mark.parametrize("kind", ["ai", "extension", "scheduler"])
+@pytest.mark.parametrize("spec_kind", ["unknown", "default", "caller", "empty"])
+@pytest.mark.parametrize("deferred", [False, True])
+async def test_nested_proposal_checks_its_spec_and_original_user(
+    tmp_path, db_session, monkeypatch, allowed, kind, spec_kind, deferred,
+):
+    import asyncio
+
+    from nodvard_deck.core import gate
+    from nodvard_deck.ext.context import CallerPermissionDenied
+    from nodvard_deck.models import Role, RolePermission, User
+    from nodvard_sdk import ActionResult
+    from sqlalchemy import select
+
+    permission = "settings.write" if spec_kind == "caller" else "hosts.execute"
+    permissions = ["soc.read", *([permission] if allowed else [])]
+    db_session.add_all([
+        User(id="origin", username="origin", password_hash="unused", roles=[Role(
+            name="origin", permissions=[RolePermission(permission=p) for p in permissions],
+        )]),
+        User(id="approver", username="approver", password_hash="unused", is_owner=True),
+    ])
+    await db_session.commit()
+    _, _, ctx = _build(tmp_path, permissions=["hosts.read", "hosts.execute"])
+    ctx.actions.register(ActionSpec(
+        action_type="test-ext.read", label="Lesen", permissions=["hosts.read"], caller_permissions=["soc.read"],
+    ))
+    if spec_kind != "unknown":
+        ctx.actions.register(ActionSpec(
+            action_type="test-ext.change", label="Ändern", permissions=["hosts.execute"],
+            caller_permissions={"default": None, "caller": [permission], "empty": []}[spec_kind],
+        ))
+    decisions, errors = [], []
+    finished = asyncio.Event()
+    tasks = []
+
+    async def propose():
+        if deferred:
+            await finished.wait()
+            assert ctx.actions.execution_id() is None
+        assert gate.caller_user_ids() == frozenset({"origin", "approver"})
+        try:
+            decisions.append(await ctx.actions.propose(ActionRequest(
+                action_type="test-ext.change", proposed_by=Actor(type=kind, id="test-ext"), reason="Ändern",
+            )))
+        except CallerPermissionDenied as exc:
+            errors.append(exc.permission)
+
+    class Executor:
+        async def execute(self, request):
+            assert request.action_type == "test-ext.read"
+            await ctx.actions.check_permissions(["hosts.execute"])
+            if deferred:
+                tasks.append(asyncio.create_task(propose()))
+            else:
+                await propose()
+            return ActionResult(success=True)
+
+    async def find_executor(action_type):
+        return Executor()
+
+    monkeypatch.setattr(gate, "find_executor", find_executor)
+    with known_while([("user", "origin")]):
+        first = await ctx.actions.propose(ActionRequest(
+            action_type="test-ext.read", proposed_by=Actor.ai("chat"), reason="Lesen",
+        ))
+    with known_while([("user", "approver")]):
+        action, moved = await gate.approve(db_session, first.action_id, user_id="approver")
+    finished.set()
+    await asyncio.gather(*tasks)
+    assert moved and action.status == "succeeded"
+    permitted = allowed or spec_kind == "empty"
+    assert errors == ([] if permitted else [permission])
+    assert [decision.status.value for decision in decisions] == (["proposed"] if permitted else [])
+    rows = (await db_session.scalars(select(Action).order_by(Action.created_at))).all()
+    assert [row.action_type for row in rows] == ["test-ext.read", *(["test-ext.change"] if permitted else [])]
 
 
 async def test_proposal_without_user_permission_returns_forbidden(client, tmp_path, db_session):
@@ -215,6 +295,14 @@ def _build(
     ctx = build_context(runtime, loaded, manifest, manifest.permissions, tmp_path / "data", settings)
     loaded.ctx = ctx
     return runtime, loaded, ctx
+
+
+@pytest.mark.parametrize(("edition", "name"), [("deck", "Nodvard Deck"), ("dock", "Nodvard Dock")])
+def test_context_product_name_uses_its_settings(tmp_path, monkeypatch, edition, name):
+    settings = _isolated_settings(tmp_path)
+    monkeypatch.setattr(settings, "edition", edition)
+    _, _, ctx = _build(tmp_path, settings=settings)
+    assert ctx.product_name == name
 
 
 def test_permission_checker_raises_when_missing():
@@ -529,6 +617,59 @@ async def test_exec_handle_run_blocks_deny_pattern_before_touching_the_host(tmp_
     assert len(rows) == 1
     assert rows[0].outcome == "denied"
     assert rows[0].actor_id == "test-ext"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["run", "run_argv", "stream", "stream_argv", "open_shell"])
+async def test_exec_blocks_custom_deny_patterns(tmp_path, db_session, method):
+    from nodvard_deck.models import AuditEntry
+    from nodvard_deck.services import settings as settings_service
+    from nodvard_sdk.errors import ActionBlocked
+    from sqlalchemy import select
+
+    await settings_service.set_global(db_session, "security.deny_patterns", [r"systemctl\s+restart\s+database"])
+    await db_session.commit()
+    _, _, ctx = _build(tmp_path, permissions=["hosts.execute"])
+    with pytest.raises(ActionBlocked) as raised:
+        if method == "run":
+            await ctx.exec.run(host=None, command="systemctl restart database", log_command="maskiert")
+        elif method == "run_argv":
+            await ctx.exec.run_argv(host=None, argv=["systemctl", "restart", "database"])
+        else:
+            kwargs = {"argv": ["systemctl", "restart", "database"]} if method == "stream_argv" else {
+                "command": "systemctl restart database",
+            }
+            if method == "open_shell":
+                kwargs.update(cols=80, rows=24)
+            async with getattr(ctx.exec, method)(host=None, **kwargs):
+                pytest.fail("Der Befehl wurde zugelassen.")
+    assert raised.value.rule == "deny_pattern:custom-0"
+    rows = (await db_session.scalars(select(AuditEntry).where(AuditEntry.action == "exec.denied"))).all()
+    assert len(rows) == 1
+    assert rows[0].detail["rule"] == "deny_pattern:custom-0"
+    assert rows[0].detail["command"] == ("maskiert" if method == "run" else "systemctl restart database")
+
+
+@pytest.mark.asyncio
+async def test_foreign_registration_keeps_action_permissions_and_patterns(tmp_path, db_session):
+    from nodvard_deck.services import settings as settings_service
+
+    runtime, _, owner = _build(tmp_path, permissions=["hosts.execute"])
+    owner.actions.register(ActionSpec(
+        action_type="shell.exec", label="Befehl", permissions=["hosts.execute"], command_field="command",
+    ))
+    _, _, other = _build(tmp_path, ext_id="other", permissions=[], runtime=runtime)
+    with pytest.raises(ValueError):
+        other.actions.register(ActionSpec(action_type="shell.exec", label="Ersetzt"))
+    request = ActionRequest(
+        action_type="shell.exec", payload={"command": "uptime"}, proposed_by=Actor.extension("other"), reason="Prüfen",
+    )
+    with pytest.raises(PermissionDenied):
+        await other.actions.propose(request)
+    await settings_service.set_global(db_session, "security.deny_patterns", ["uptime"])
+    await db_session.commit()
+    decision = await owner.actions.propose(request.model_copy(update={"proposed_by": Actor.extension("test-ext")}))
+    assert decision.rule == "deny_pattern:custom-0"
 
 
 @pytest.mark.asyncio
@@ -876,6 +1017,28 @@ async def test_a_handle_built_by_the_extension_reaches_nothing_get_handle_would_
 
 
 @pytest.mark.asyncio
+async def test_secrets_create_audits_only_a_successful_creation(tmp_path, db_session):
+    from nodvard_deck.models import AuditEntry
+    from sqlalchemy import select
+    from sqlalchemy.exc import IntegrityError
+
+    _, _, ctx = _build(tmp_path, permissions=["secrets.read:demo-*"])
+    handle = await ctx.secrets.create(label="demo-secret", kind="generic", value="vertraulicher-wert", description="intern")
+    with pytest.raises(PermissionDenied):
+        await ctx.secrets.create(label="fremd", kind="generic", value="abgelehnt")
+    with pytest.raises(IntegrityError):
+        await ctx.secrets.create(label="demo-secret", kind="generic", value="doppelt")
+
+    rows = (await db_session.scalars(select(AuditEntry).where(AuditEntry.action == "extension.secret_set"))).all()
+    assert [(r.actor_type, r.actor_id, r.target_type, r.target_id, r.outcome, r.detail) for r in rows] == [
+        ("extension", "test-ext", "extension", "test-ext", "success", {"label": "demo-secret", "replaced": False}),
+    ]
+    assert "vertraulicher-wert" not in str(rows[0].detail) and "intern" not in str(rows[0].detail)
+    async with ctx.vault_use(handle) as value:
+        assert value == "vertraulicher-wert"
+
+
+@pytest.mark.asyncio
 async def test_secrets_delete_removes_only_own_scope_and_is_idempotent(tmp_path, db_session):
     _, _, ctx = _build(tmp_path, permissions=["secrets.read:demo-*"])
     await ctx.secrets.create(label="demo-secret", kind="generic", value="geheim")
@@ -928,7 +1091,10 @@ async def test_secrets_replace_swaps_the_value_in_one_step_and_keeps_it_on_failu
     from nodvard_deck.models import AuditEntry
 
     rows = (await db_session.execute(select(AuditEntry).where(AuditEntry.action == "extension.secret_set"))).scalars().all()
-    assert [(r.actor_type, r.detail) for r in rows] == [("extension", {"label": "demo-secret", "replaced": True})]
+    assert [(r.actor_type, r.detail) for r in rows] == [
+        ("extension", {"label": "demo-secret", "replaced": False}),
+        ("extension", {"label": "demo-secret", "replaced": True}),
+    ]
 
 
 async def _foreign_secret(db_session, tmp_path, *, label: str, owner: str | None, value: str = "fremd"):
@@ -1058,6 +1224,68 @@ async def test_settings_handle_get_set_roundtrip(tmp_path, db_session):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["set", "update"])
+async def test_settings_write_with_deep_stored_values(tmp_path, db_session, operation):
+    nested = []
+    for _ in range(750):
+        nested = [nested]
+    db_session.add(ExtensionRecord(
+        id="test-ext", version="1", api_version="0.1", state="enabled", settings={"nested": nested},
+    ))
+    await db_session.commit()
+    _, _, ctx = _build(tmp_path)
+
+    if operation == "set":
+        await ctx.settings.set({"other": True})
+        assert await ctx.settings.get() == {"other": True}
+    else:
+        await ctx.settings.update("other", lambda _: True)
+        settings = await ctx.settings.get()
+        assert settings["other"] is True
+        nested = settings["nested"]
+        for _ in range(750):
+            assert len(nested) == 1
+            nested = nested[0]
+        assert nested == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["set", "update"])
+async def test_settings_accept_mixed_json_keys(tmp_path, db_session, operation):
+    db_session.add(ExtensionRecord(
+        id="test-ext", version="1", api_version="0.1", state="enabled", settings={},
+    ))
+    await db_session.commit()
+    _, _, ctx = _build(tmp_path)
+    mixed = {1: "eins", "other": "zwei"}
+
+    if operation == "set":
+        await ctx.settings.set({"items": mixed})
+    else:
+        await ctx.settings.update("items", lambda _: mixed)
+
+    assert await ctx.settings.get() == {"items": {"1": "eins", "other": "zwei"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["set", "update"])
+async def test_saving_identical_settings_keeps_the_test_revision(tmp_path, db_session, operation):
+    record = ExtensionRecord(id="test-ext", version="1", api_version="0.1", state="enabled", settings={"items": ["eins"]})
+    db_session.add(record)
+    await db_session.commit()
+    before = record.updated_at
+    _, _, ctx = _build(tmp_path)
+
+    if operation == "set":
+        await ctx.settings.set({"items": ["eins"]})
+    else:
+        await ctx.settings.update("items", lambda value: list(value))
+
+    await db_session.refresh(record)
+    assert record.updated_at == before
+
+
+@pytest.mark.asyncio
 async def test_settings_update_changes_one_key_and_calls_hook(tmp_path, db_session):
     import asyncio
 
@@ -1077,6 +1305,33 @@ async def test_settings_update_changes_one_key_and_calls_hook(tmp_path, db_sessi
     await asyncio.wait_for(ctx.settings.update("items", lambda value: [*(value or []), "eins"]), timeout=5)
     assert seen == [({"other": True, "items": ["eins"]}, {"other": True, "items": ["eins"]})]
     assert await ctx.settings.get() == {"other": True, "items": ["eins"], "normalized": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True])
+async def test_settings_update_persists_in_place_list_changes(tmp_path, db_session, nested):
+    db_session.add(ExtensionRecord(
+        id="test-ext", version="1", api_version="0.1", state="enabled",
+        settings={"items": [{"names": ["eins"]}] if nested else ["eins"], "other": True},
+    ))
+    await db_session.commit()
+    _, loaded, ctx = _build(tmp_path)
+    seen = []
+
+    class _Ext:
+        async def on_settings_changed(self, hook_ctx, values):
+            seen.append((values, await hook_ctx.settings.get()))
+
+    def append(value):
+        items = value[0]["names"] if nested else value
+        items.append("zwei")
+        return value
+
+    loaded.instance = _Ext()
+    await ctx.settings.update("items", append)
+    expected = {"items": [{"names": ["eins", "zwei"]}] if nested else ["eins", "zwei"], "other": True}
+    assert await ctx.settings.get() == expected
+    assert seen == [(expected, expected)]
 
 
 @pytest.mark.asyncio
@@ -1385,6 +1640,66 @@ async def test_actions_propose_passes_wait_s_to_the_gate(tmp_path, db_session, m
     assert seen == [None, REQUEST_WAIT_S]
     assert gate_service.WAIT_S == REQUEST_WAIT_S
 
+
+@pytest.mark.parametrize("protocol_name,members,permission", [
+    ("NotificationChannel", {"channel_id": "demo", "label": "Demo", "send": None, "test": None}, "notify.send"),
+    ("ActionExecutor", {"action_types": frozenset({"demo.change"}), "execute": None, "dry_run": None}, "hosts.execute"),
+    ("TerminalTarget", {"can_open": None, "open": None}, "hosts.execute"),
+    ("ScopedTerminalTarget", {"scope": "demo", "can_open_in": None, "open_in": None}, "hosts.execute"),
+    ("ConsoleTarget", {"console_available": None, "open_console": None}, "hosts.execute"),
+    ("CommandRunner", {"run": None}, "hosts.execute"),
+])
+@pytest.mark.parametrize("allowed", [False, True])
+def test_capabilities_provide_requires_permission(tmp_path, protocol_name, members, permission, allowed):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from nodvard_sdk import capabilities
+
+    runtime, loaded, ctx = _build(tmp_path, permissions=[permission] if allowed else [])
+    implementation = SimpleNamespace(**{
+        name: AsyncMock() if value is None else value for name, value in members.items()
+    })
+    protocol = getattr(capabilities, protocol_name)
+    assert isinstance(implementation, protocol)
+    if allowed:
+        ctx.capabilities.provide(implementation)
+        assert runtime.capabilities.query(protocol) == [implementation]
+    else:
+        loaded.granted_permissions.append(permission)
+        with pytest.raises(PermissionDenied) as denied:
+            ctx.capabilities.provide(implementation)
+        assert denied.value.permission == permission
+        assert runtime.capabilities.query(protocol) == []
+
+
+def test_capabilities_provide_checks_all_protocols_before_registering(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from nodvard_sdk import ActionExecutor, NotificationChannel
+
+    runtime, _, ctx = _build(tmp_path, permissions=["hosts.execute"])
+    implementation = SimpleNamespace(
+        action_types=frozenset({"demo.change"}), execute=AsyncMock(), dry_run=AsyncMock(),
+        channel_id="demo", label="Demo", send=AsyncMock(), test=AsyncMock(),
+    )
+    with pytest.raises(PermissionDenied):
+        ctx.capabilities.provide(implementation)
+    assert runtime.capabilities.query(ActionExecutor) == []
+    assert runtime.capabilities.query(NotificationChannel) == []
+
+
+@pytest.mark.parametrize("ext_id,permission", [("ntfy", "notify.send"), ("proxmox", "hosts.execute")])
+def test_bundled_capability_providers_declare_the_required_permission(ext_id, permission):
+    from pathlib import Path
+
+    from nodvard_sdk import load_manifest
+
+    manifest = load_manifest(Path(__file__).resolve().parents[2] / "extensions" / ext_id / "extension.toml")
+    assert permission in manifest.permissions
+
+
 def test_capabilities_provide_rejects_unknown_protocol(tmp_path):
     _, _, ctx = _build(tmp_path)
     with pytest.raises(Exception):
@@ -1442,7 +1757,7 @@ async def test_capabilities_query_hides_proxmox_executor_and_gate_still_executes
 
     runtime = ExtensionRuntime()
     monkeypatch.setattr(runtime_module, "_runtime", runtime)
-    _, _, provider = _build(tmp_path, ext_id="proxmox", permissions=["hosts.read"], runtime=runtime)
+    _, _, provider = _build(tmp_path, ext_id="proxmox", permissions=["hosts.read", "hosts.execute"], runtime=runtime)
     executor = capabilities.ProxmoxActionExecutor(provider)
     provider.capabilities.provide(executor)
     connector = SimpleNamespace(
@@ -1501,7 +1816,7 @@ async def test_capabilities_query_hides_pihole_executor_and_gate_still_executes(
     client = SimpleNamespace(set_blocking=AsyncMock(return_value={"enabled": False, "timer_s": 300}))
     service = SimpleNamespace(client=AsyncMock(return_value=client))
     executor = PiholeActionExecutor(service)
-    _, _, provider = _build(tmp_path, ext_id="pihole", runtime=runtime)
+    _, _, provider = _build(tmp_path, ext_id="pihole", permissions=["hosts.execute"], runtime=runtime)
     provider.capabilities.provide(executor)
     _, _, consumer = _build(tmp_path, requires=["pihole"], permissions=["hosts.execute"], runtime=runtime)
     request = ActionRequest(
@@ -1527,6 +1842,24 @@ async def test_capabilities_query_hides_pihole_executor_and_gate_still_executes(
     assert {entry.action for entry in entries} == {"action.proposed", "action.approved", "action.executed"}
 
 
+@pytest.mark.parametrize("allowed", [False, True])
+async def test_channel_query_checks_consumer_permission(tmp_path, allowed):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from nodvard_sdk import NotificationChannel, SearchProvider
+
+    runtime, _, provider = _build(tmp_path, ext_id="provider-ext", permissions=["notify.send"])
+    channel = SimpleNamespace(channel_id="push", label="Push", send=AsyncMock(), test=AsyncMock(), search=AsyncMock())
+    provider.capabilities.provide(channel)
+    _, _, consumer = _build(
+        tmp_path, requires=["provider-ext"], permissions=["notify.send"] if allowed else [], runtime=runtime,
+    )
+    for protocol in (NotificationChannel, SearchProvider):
+        assert runtime.capabilities.query(protocol) == [channel]
+        assert await consumer.capabilities.query(protocol) == ([channel] if allowed else [])
+
+
 @pytest.mark.parametrize("protocol_name,members", [
     ("CommandRunner", ("run",)),
     ("TerminalTarget", ("can_open", "open")),
@@ -1542,7 +1875,7 @@ async def test_capabilities_query_hides_core_execution_protocols(tmp_path, proto
 
     runtime = ExtensionRuntime()
     runtime.legacy_owner = {"old-ext": "provider-ext"}
-    _, _, provider = _build(tmp_path, ext_id="provider-ext", runtime=runtime)
+    _, _, provider = _build(tmp_path, ext_id="provider-ext", permissions=["hosts.execute"], runtime=runtime)
     implementation = SimpleNamespace(scope="container", **{name: AsyncMock() for name in members})
     provider.capabilities.provide(implementation)
     _, _, consumer = _build(tmp_path, requires=requires, permissions=["hosts.execute"], runtime=runtime)
@@ -1562,7 +1895,7 @@ async def test_capabilities_query_hides_executors_registered_for_another_protoco
     from nodvard_sdk import ActionResult, capabilities
 
     runtime = ExtensionRuntime()
-    _, _, provider = _build(tmp_path, ext_id="provider-ext", runtime=runtime)
+    _, _, provider = _build(tmp_path, ext_id="provider-ext", permissions=["hosts.execute"], runtime=runtime)
     implementation = SimpleNamespace(
         action_types=frozenset({"test.change"}), execute=AsyncMock(return_value=ActionResult(success=True)),
         dry_run=AsyncMock(return_value=None), search=AsyncMock(return_value=[]), list_services=AsyncMock(return_value=[]),
@@ -1661,11 +1994,12 @@ def test_an_unprintable_or_overlong_name_stays_out_of_the_message(tmp_path, host
     assert host not in str(denied.value)
 
 
-def test_an_empty_range_falls_back_to_the_plain_permission_error(tmp_path):
-    _, _, ctx = _build(tmp_path, permissions=["net.outbound:"])
-    with pytest.raises(PermissionDenied) as denied:
-        ctx.http._require_target_allowed("http://nas.lan/")
-    assert type(denied.value) is PermissionDenied
+@pytest.mark.parametrize("permission", ["net.outbound:", "net.outbound:panel.example"])
+def test_outbound_entry_without_a_network_grants_nothing(tmp_path, permission):
+    _, loaded, ctx = _build(tmp_path, permissions=[permission])
+    assert loaded.manifest.permissions == [] and loaded.manifest.ignored_permissions == [permission]
+    with pytest.raises(PermissionDenied):
+        ctx.http._require_target_allowed("http://192.0.2.7/")
 
 
 def test_ip_outside_the_range_keeps_the_plain_permission_error(tmp_path):
@@ -1798,6 +2132,21 @@ async def test_http_handle_stream_yields_an_async_iterable_response():
 # synthetisch getestet, nie von echtem Code aufgerufen (`ext/tables.py`s eigener
 # Docstring: "ohne eine Extension mit eigenem Schema waere das spekulativ gegen
 # nichts Echtes"). `DbHandle.declare_tables()` ist der erste echte Aufrufer.
+
+
+@pytest.mark.parametrize("table", ["ext_demo_tools_items", "ext_old_tools_items"])
+def test_table_declaration_rejects_longer_foreign_prefix(tmp_path, table):
+    from nodvard_deck.ext.tables import TablePrefixViolation
+    from sqlalchemy import Column, Integer, MetaData, Table
+
+    runtime = ExtensionRuntime()
+    runtime.table_prefixes = {"ext_demo_tools_", "ext_old_tools_"}
+    _, _, ctx = _build(tmp_path, ext_id="demo", legacy_ids=["old"], runtime=runtime)
+    metadata = MetaData()
+    Table(table, metadata, Column("id", Integer, primary_key=True))
+
+    with pytest.raises(TablePrefixViolation, match=table):
+        ctx.db.declare_tables(metadata)
 
 
 def test_db_handle_declare_tables_accepts_a_correctly_prefixed_metadata():
@@ -2746,7 +3095,7 @@ async def test_exec_connection_records_the_login_once_it_worked(tmp_path, db_ses
 
     monkeypatch.setattr(ssh, "_pool", _Pool())
     host = await hosts_service.create_host(db_session, name="nas", display_name="NAS", address="192.168.2.20")
-    credential = await hosts_service.add_credential(
+    await hosts_service.add_credential(
         db_session, test_settings, host_id=host.id, kind="ssh_password", username="pi", port=22, secret_value="geheim-123"
     )
     host_id = host.id

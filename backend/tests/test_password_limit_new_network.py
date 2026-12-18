@@ -57,6 +57,7 @@ def test_known_networks_fill_only_their_share(clock):
 def test_new_network_counts_and_is_known_afterwards(clock):
     _guess_from(ATTACKERS, clock)
     login_limit.failed(_try("192.0.2.55"))
+    clock[0] += login_limit.NAME_FIRST_WAIT_SECONDS
     with pytest.raises(login_limit.Locked):
         _try("192.0.2.55")
 

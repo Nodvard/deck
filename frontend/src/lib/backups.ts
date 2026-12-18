@@ -106,7 +106,7 @@ export function newPasswordProblem(password: string, repeat: string, min = PASSW
   return null;
 }
 
-export function formatSize(bytes: number | null | undefined): string {
+export function formatSize(bytes: number | null | undefined, exactIfRounded = false): string {
   if (bytes == null) return "–";
   if (bytes < 1024) return `${bytes} B`;
   const units = ["KB", "MB", "GB", "TB"];
@@ -116,7 +116,11 @@ export function formatSize(bytes: number | null | undefined): string {
     value /= 1024;
     unit += 1;
   }
-  return `${value.toLocaleString("de-DE", { maximumFractionDigits: value < 10 ? 1 : 0 })} ${units[unit]}`;
+  const maximumFractionDigits = value < 10 ? 1 : 0;
+  const formatted = `${value.toLocaleString("de-DE", { maximumFractionDigits })} ${units[unit]}`;
+  return exactIfRounded && Number(value.toFixed(maximumFractionDigits)) !== value
+    ? `${formatted} (${bytes} Bytes)`
+    : formatted;
 }
 
 export function formatWhen(iso: string | null | undefined): string {

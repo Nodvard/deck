@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from nodvard_deck.core.rbac import BUILTIN_ROLES, has_permission, permission_for_event
 
 
@@ -17,6 +19,17 @@ def test_scope_wildcard_suffix():
 
 def test_unscoped_grant_covers_any_scope():
     assert has_permission(["secrets.read"], "secrets.read:beliebig")
+
+
+@pytest.mark.parametrize("required", ["secrets.read", "secrets.read:ssh-fleet", "secrets.read:api-token", "secrets.read:"])
+@pytest.mark.parametrize("granted", ["secrets.read:", "*:"])
+def test_empty_scope_grants_nothing(granted, required):
+    assert not has_permission([granted], required)
+
+
+@pytest.mark.parametrize("granted", ["*", "secrets.read", "secrets.read:*"])
+def test_empty_required_scope_is_refused(granted):
+    assert not has_permission([granted], "secrets.read:")
 
 
 def test_scoped_grant_does_not_cover_unscoped_requirement():

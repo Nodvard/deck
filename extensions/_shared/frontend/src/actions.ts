@@ -161,7 +161,11 @@ export interface RunActionOptions {
   risk?: string;
   /** Nur vorschlagen, nie selbst freigeben. */
   approve?: boolean;
+  /** Nach eigener Freigabe und vor der ersten Statusabfrage aufrufen. */
+  onApproved?: () => void;
   signal?: AbortSignal;
+  /** Den letzten Stand direkt zurückgeben, wenn die Seite selbst nachfragt. */
+  poll?: boolean;
   pollIntervalMs?: number;
   pollMaxMs?: number;
 }
@@ -190,15 +194,25 @@ export async function settleAction(proposal: ActionState, options: RunActionOpti
   if (action.status === "proposed" && id && options.approve !== false) {
     const risk = action.risk ?? options.risk;
     if (risk && deck().hasPermission(`actions.approve:${risk}`)) {
-      const approveRes = await authedFetch(`/actions/${id}/approve`, { method: "POST" });
+      const path = `/actions/${encodeURIComponent(id)}`;
+      const approveRes = await authedFetch(`${path}/approve`, { method: "POST", signal: options.signal });
       const approveBody = await readJson(approveRes);
-      if (!approveRes.ok) throw new Error(errorFromBody(approveBody, approveRes.status));
-      action = { ...action, ...(approveBody as ActionState) };
-      approved = true;
+      if (approveRes.ok) {
+        action = { ...action, ...(approveBody as ActionState) };
+        approved = true;
+        options.onApproved?.();
+      } else {
+        const current = approveRes.status === 409 ? await authedFetch(path, { signal: options.signal }) : null;
+        const state = current?.ok ? await readJson(current) as ActionState | null : null;
+        if (!state?.status || state.status === "proposed") {
+          throw new Error(errorFromBody(approveBody, approveRes.status));
+        }
+        action = { ...action, ...state };
+      }
     }
   }
 
-  if (id && isActionRunning(action.status)) {
+  if (id && options.poll !== false && isActionRunning(action.status)) {
     try {
       action = await waitForAction(id, action, {
         signal: options.signal, intervalMs: options.pollIntervalMs, maxMs: options.pollMaxMs,

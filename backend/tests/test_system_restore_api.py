@@ -94,6 +94,19 @@ async def test_admin_without_owner_gets_403_everywhere_and_viewer_cannot_even_lo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("hosting", ["pelican", "", "anders"])
+async def test_restore_status_only_reports_pelican_hosting(client, rapi, hosting):  # noqa: F811
+    owner = await make_owner(client)
+    rapi.settings.hosting = hosting
+    response = await client.get(f"{BASE}/restore/status", headers=owner)
+    assert response.status_code == 200
+    if hosting == "pelican":
+        assert response.json()["hosting"] == "pelican"
+    else:
+        assert "hosting" not in response.json()
+
+
+@pytest.mark.asyncio
 async def test_password_is_checked_before_the_body_is_read(client, rapi):
     owner = await make_owner(client)
     trip = Tripwire()
@@ -180,6 +193,7 @@ async def test_content_length_over_the_limit_is_413_without_reading(client, rapi
     r = await client.put(f"{BASE}/restore/upload", content=trip, headers=up_headers(owner, **{"Content-Length": "5000"}))
     assert r.status_code == 413 and trip.consumed is False
     assert "zu groß" in r.json()["detail"]
+    assert "erlaubt sind höchstens 1000 Bytes, angegebene Größe: 4,9 KB (5000 Bytes)" in r.json()["detail"]
     assert not list(restore.list_ids(rapi.layout))
 
 
@@ -195,6 +209,7 @@ async def test_chunked_upload_over_the_limit_is_stopped_midway_and_leaves_nothin
 
     r = await client.put(f"{BASE}/restore/upload", content=endless(), headers=up_headers(owner))
     assert r.status_code == 413
+    assert "erlaubt sind höchstens 98 KB (100000 Bytes), bis zum Abbruch empfangen: 107 KB (110000 Bytes)" in r.json()["detail"]
     assert not list(restore.list_ids(rapi.layout))
 
 
@@ -262,6 +277,27 @@ async def test_pending_restore_blocks_new_uploads(client, rapi, tmp_path):
     r = await upload(client, owner, backup_bytes(tmp_path, name="noch-eine"))
     assert r.status_code == 409 and "vorgemerkt" in r.json()["detail"]
     assert restore.pending_exists(rapi.layout) and (rapi.layout.restore_dir / rid / restore.STAGING_NAME).is_dir()
+
+
+@pytest.mark.asyncio
+async def test_status_uses_metadata_without_reading_the_pending_file_index(client, rapi, tmp_path, monkeypatch):  # noqa: F811
+    owner = await make_owner(client)
+    rid, _ = await inspected(client, owner, tmp_path)
+    response = await client.post(f"{BASE}/restore/{rid}/schedule", json={"current_password": OWNER_PW}, headers=owner)
+    assert response.status_code == 200
+    assert restore.read_pending(rapi.layout)["files"]
+    read_json = restore.read_json
+    reads = []
+
+    def track(path, **kwargs):
+        if path.name == restore.PENDING_NAME:
+            reads.append(path)
+        return read_json(path, **kwargs)
+
+    monkeypatch.setattr(restore, "read_json", track)
+    response = await client.get(f"{BASE}/restore/status", headers=owner)
+    assert response.status_code == 200 and response.json()["pending"]["id"] == rid
+    assert reads == []
 
 
 @pytest.mark.asyncio

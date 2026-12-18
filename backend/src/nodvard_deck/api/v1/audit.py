@@ -74,6 +74,7 @@ async def _for_viewer(session, user, entries):
     entfernt (die Antwort schwärzt sie zur Sicherheit trotzdem). Kennungen und Längen davon sieht nur der Owner, für
     alle anderen, auch Admins, werden sie geschwärzt, sonst käme ein Admin so an das Owner-Konto."""
     entries = await audit_service.hide_typed_names(session, entries, keep_traces=user.is_owner)
+    entries = audit_service.hide_legacy_expiry_titles(entries)
     # Namen und Rollen fremder Konten nur für den, der andere Konten sehen darf (wie bei Akteur-Namen).
     if may_see_other_users(user):
         return entries

@@ -17,6 +17,7 @@ from test_ext_backups import (  # noqa: F401 - Fixtures
     _make_recent,
     _run_backup_watch,
     _setup_backups,
+    ext_backups_src,
     mock_backup_api,
 )
 
@@ -114,6 +115,21 @@ def test_a_reason_only_in_an_info_line_still_counts_for_a_few_kinds():
     result = explain("100", "job errors", log)
     assert result["key"] == "permission"
     assert "Permission denied" in result["detail"]
+
+
+def test_large_log_uses_linear_error_membership():
+    class LogLine(str):
+        comparisons = 0
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            LogLine.comparisons += 1
+            return super().__eq__(other)
+
+    lines = [LogLine(f"ERROR: Sicherung {i}") for i in range(6000)]
+    result = _explain()("100", "job errors", lines + ["INFO: Permission denied"])
+    assert result["key"] == "permission"
+    assert LogLine.comparisons < len(lines) * 2
 
 
 def test_without_a_log_the_task_status_is_used_and_long_lines_are_cut():
@@ -260,3 +276,12 @@ def test_only_the_needed_lines_are_kept():
     kept = relevant_lines(log)
     assert "INFO:  42% (1.0 GiB of 2.4 GiB)" not in kept
     assert {"INFO: Starting Backup of VM 100 (qemu)", "ERROR: Backup of VM 100 failed - Broken pipe", "INFO: tar: x: Permission denied"} <= set(kept)
+
+
+def test_retained_log_lines_have_a_length_limit(ext_backups_src):  # noqa: F811
+    from nodvard_deck_ext_backups.failure_text import explain, relevant_lines
+
+    line = "ERROR: No space left on device " + "Beschreibung " * 1000
+    (kept,) = relevant_lines([line])
+    assert line.startswith(kept) and len(kept) <= 4096
+    assert explain("100", "job errors", [kept])["key"] == "no_space"

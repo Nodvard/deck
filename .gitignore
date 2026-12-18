@@ -15,9 +15,8 @@ dist/
 .vite/
 *.tsbuildinfo
 
-# Ausnahme: Beispiel-Extensions haben keine eigene Build-Pipeline/CI (WP-7) -- ihr
-# gebautes ESM-Bundle ist ein committetes Fixture (Tests/Live-Demo brauchen es direkt
-# nach `git clone`, ohne Node-Build-Schritt), kein Wegwerf-Artefakt wie frontend/dist/.
+# Erweiterungsbundles bleiben für Tests und eigene Builds eingecheckt.
+# CI prüft sie, der Image-Build erzeugt sie neu.
 !extensions/*/frontend/dist/
 !extensions/*/frontend/dist/**
 
@@ -30,6 +29,8 @@ master.key
 
 .env
 .env.local
+.env.vor-umbenennung
+.env.neu.*
 
 # Nextcloud-Konfliktdateien (Arbeitskopie in einem Sync-Ordner)
 *conflicted copy*
@@ -62,3 +63,7 @@ pr-description*.txt
 
 # Testläufe der Prüf- und Bauwerkzeuge
 /.pr-*.log
+/.test-npm-cache/
+
+# Lokale Protokolle der Bot-Hosting-Abnahme
+/tests/abnahme/belege/abnahme-*.json

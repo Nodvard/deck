@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Please report security issues privately: https://github.com/nodvard/dock/security/advisories/new.
+        Report security problems privately at https://github.com/nodvard/dock/security/advisories/new or as described in SECURITY.md.
         Remove passwords, tokens and internal addresses from logs before posting.
   - type: textarea
     id: what
@@ -28,7 +28,7 @@ body:
     id: version
     attributes:
       label: Nodvard Dock version
-      description: The Dock image tag you use, or the "version" field of /api/v1/health.
+      description: Provide the image tag or the version field of /api/v1/health, and the image digest if available, especially with a rolling tag.
     validations:
       required: true
   - type: dropdown

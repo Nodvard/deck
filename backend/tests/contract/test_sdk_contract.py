@@ -32,6 +32,7 @@ def test_ssh_zielbindung_und_terminalsteuerzeichen_sind_im_vertrag():
         assert run["expected_ssh_identity"] is False
         assert run["terminal_controls"] is False
         assert run["before_send"] is False
+        assert run["dedicated_connection"] is False
 
 
 def test_settings_update_ist_im_vertrag():
@@ -66,17 +67,33 @@ def test_fingerprint_ausnahmen_sind_optional_im_vertrag(name):
         assert snapshot["names"][name]["params"]["fingerprint_exclude_fields"] is False
 
 
+def test_freigabe_und_aufruferrechte_bleiben_erhalten():
+    from nodvard_sdk import ActionSpec
+
+    spec = ActionSpec(action_type="docker.compose.install", label="Compose installieren")
+    assert spec.require_confirmation is False
+    assert spec.caller_permissions is None
+
+    spec = ActionSpec(
+        action_type=spec.action_type, label=spec.label,
+        require_confirmation=True, caller_permissions=["docker.operate"],
+    )
+    saved = ActionSpec.model_validate(spec.model_dump())
+    assert saved.require_confirmation is True
+    assert saved.caller_permissions == ["docker.operate"]
+
+
 def test_ssh_sitzung_ist_im_vertrag():
     for snapshot in (_saved(), cl.build_sdk_snapshot()):
         names = snapshot["names"]
         assert names["nodvard_sdk.context.ExecHandle"]["methoden"]["read_access"] == {
-            "host": True, "timeout_s": False,
+            "deadline": False, "dedicated_connection": False, "host": True, "timeout_s": False,
         }
         assert names["nodvard_sdk.context.ExecHandle"]["methoden"]["ssh_session"] == {
             "credential_id": False, "host": True, "key_credential_id": False,
         }
         assert names["nodvard_sdk.context.SshSession"]["methoden"] == {
-            "run": {"command": True, "timeout_s": False}, "verify_key": {},
+            "run": {"command": True, "terminal_controls": False, "timeout_s": False}, "verify_key": {},
         }
 
 
@@ -89,6 +106,21 @@ def test_ssh_runtime_contract_has_a_scoped_exception(method):
     assert not cl.is_excepted(
         cl.Break(change.pfad, "SDK", "sdk_parameter_entfernt", method), exceptions,
     )
+
+
+@pytest.mark.parametrize("method", ["provide", "query"])
+def test_capability_permissions_have_scoped_exceptions(method):
+    change = cl.Break("nodvard_sdk.context.CapabilitiesHandle", "SDK", "sdk_verhalten_geaendert", method)
+    exceptions = cl.load_exceptions()
+    assert cl.is_excepted(change, exceptions), change.describe()
+    assert not cl.is_excepted(cl.Break(change.pfad, "SDK", "sdk_parameter_entfernt", method), exceptions)
+
+
+def test_unusable_permission_scopes_have_a_scoped_exception():
+    change = cl.Break("nodvard_sdk.manifest.ExtensionManifest", "SDK", "sdk_verhalten_geaendert", "permissions")
+    exceptions = cl.load_exceptions()
+    assert cl.is_excepted(change, exceptions), change.describe()
+    assert not cl.is_excepted(cl.Break(change.pfad, "SDK", "sdk_parameter_entfernt", "permissions"), exceptions)
 
 
 def test_ws_broadcast_runtime_contract_has_a_scoped_exception():

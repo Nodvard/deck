@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import time
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import httpx
 
 from .certificate import CHANGED_CODE, INVALID_CODE, INVALID_TEXT, normalize_fingerprint
+from .package_list import read_packages
 from .transport import (
     carries_foreign_text,
     certificate_changed,
@@ -24,6 +27,23 @@ if TYPE_CHECKING:
 
 
 _APT_UPDATES_MAX_BYTES = 2 * 1024 * 1024
+
+
+def fingerprint_endpoint(base_url: str) -> str:
+    url = urlsplit(base_url.rstrip("/"))
+    userinfo, at, authority = url.netloc.rpartition("@")
+    if authority.startswith("["):
+        address, bracket, port = authority.partition("]")
+        host, percent, zone = address.partition("%")
+        authority = host.lower() + percent + zone + bracket + port
+    else:
+        host, colon, port = authority.partition(":")
+        authority = host.lower() + colon + port
+    return sha256(url._replace(netloc=userinfo + at + authority).geturl().encode()).hexdigest()
+
+
+def legacy_endpoint_fingerprint(base_url: str) -> str:
+    return sha256(base_url.rstrip("/").encode()).hexdigest()
 
 
 class ProxmoxApiError(Exception):
@@ -110,11 +130,20 @@ class ProxmoxConnector:
     @property
     def host(self) -> str:
         """Nur für `Host.address`: der Proxmox-API-Host selbst, ohne Schema und Port."""
-        from urllib.parse import urlsplit
-
         return urlsplit(self._base_url).hostname or self._base_url
 
-    async def _request(self, method: str, path: str, *, max_bytes: int | None = None, **kwargs: Any) -> Any:
+    @property
+    def endpoint_fingerprint(self) -> str:
+        """Bindet eine bestätigte Gastadresse an die Basis-URL, ohne sie in die Gastdaten zu kopieren."""
+        return fingerprint_endpoint(self._base_url)
+
+    @property
+    def legacy_endpoint_fingerprint(self) -> str:
+        return legacy_endpoint_fingerprint(self._base_url)
+
+    async def _request(
+        self, method: str, path: str, *, max_bytes: int | None = None, packages: bool = False, **kwargs: Any,
+    ) -> Any:
         url = f"{self._base_url}/api2/json{path}"
         headers = {**self._auth_header, **kwargs.pop("headers", {})}
         # Netzwerkfehler werden einheitlich zu `ProxmoxApiError` (Aufrufer fangen nur diesen und `RuntimeError`, eine rohe
@@ -133,6 +162,13 @@ class ProxmoxConnector:
                 async with self._ctx.http.stream(method, url, headers=headers, **self._tls(), **kwargs) as stream:
                     if 300 <= stream.status_code < 400:
                         raise ProxmoxApiError(redirect_text(stream.status_code), status_code=stream.status_code)
+                    if packages and stream.status_code < 400:
+                        if stream.headers.get("content-encoding", "identity").strip().lower() != "identity":
+                            raise ProxmoxApiError("Proxmox hat eine nicht unterstützte Inhaltskodierung geliefert.")
+                        try:
+                            return await read_packages(stream, max_item_bytes=max_bytes)
+                        except ValueError:
+                            raise ProxmoxApiError("Proxmox hat eine ungültige Paketliste geliefert.") from None
                     response = await self._read_limited_response(stream, max_bytes)
         except ProxmoxApiError:
             raise
@@ -294,7 +330,7 @@ class ProxmoxConnector:
     async def apt_updates(self, node: str) -> list[dict[str, Any]]:
         """Liest wartende Pakete; ein POST auf denselben Pfad würde den Paketindex neu laden."""
         packages = await self._request(
-            "GET", f"/nodes/{node}/apt/update", max_bytes=_APT_UPDATES_MAX_BYTES, timeout=30.0,
+            "GET", f"/nodes/{node}/apt/update", packages=True, max_bytes=_APT_UPDATES_MAX_BYTES, timeout=30.0,
         )
         if not isinstance(packages, list) or any(
             not isinstance(package, dict)

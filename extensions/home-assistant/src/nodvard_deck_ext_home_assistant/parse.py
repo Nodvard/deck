@@ -100,7 +100,7 @@ class ParsedStates:
 def parse_states(body: Any, wanted: tuple[str, ...] | frozenset[str] = ()) -> ParsedStates | None:
     """Macht aus `GET /api/states` Zähler, Updates, nicht verfügbare und die gewählten Entitäten (`wanted`).
 
-    `None`, wenn es keine Liste ist; ein Eintrag ohne Kennung oder ohne Zustand als Text fällt weg."""
+    `None` bei anderen Formaten oder einer nicht leeren Liste ohne gültigen Eintrag."""
     if not isinstance(body, list):
         return None
     wanted_set = frozenset(wanted)
@@ -137,6 +137,8 @@ def parse_states(body: Any, wanted: tuple[str, ...] | frozenset[str] = ()) -> Pa
             result.selected[entity_id] = SelectedState(
                 entity_id, name, status, shown, clean_text(attrs.get("unit_of_measurement"), MAX_UNIT)
             )
+    if body and not result.total:
+        return None
     result.updates.sort(key=lambda u: (u.name.casefold(), u.entity_id))
     result.unavailable.sort(key=lambda u: (u.name.casefold(), u.entity_id))
     return result

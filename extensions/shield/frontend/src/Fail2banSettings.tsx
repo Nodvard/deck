@@ -3,6 +3,7 @@ import { useState } from "react";
 import { Button, inputClass } from "../../../_shared/frontend/src/ui";
 import { API, call, proposeAndApprove, track, usePageActions } from "./api";
 import { RunNotices } from "./RunNotice";
+import { RootAccessHint } from "./ServerSetupLink";
 
 interface Settings {
   bantime: number;
@@ -66,7 +67,7 @@ export function Fail2banSettings({ hostId, canManage, onSaved }: {
       {open && (
         <div className="mt-3 space-y-3 text-xs">
           {loading && <p>Lade Einstellungen …</p>}
-          {error && <p role="alert">{error} <button type="button" onClick={() => void load()}>Erneut laden</button></p>}
+          {error && <p role="alert">{error}<RootAccessHint text={error} /> <button type="button" onClick={() => void load()}>Erneut laden</button></p>}
           {settings && (
             <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); void save(); }}>
               <p>Änderungen werden nach Freigabe geprüft und nur bei gültiger Konfiguration aktiviert.</p>

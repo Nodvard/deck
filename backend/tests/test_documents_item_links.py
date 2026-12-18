@@ -4,14 +4,16 @@ Hochladen verknüpfen -- und das Aufräumen, wenn das Inventar einen Gegenstand 
 from __future__ import annotations
 
 import pytest
+from extension_test_support import enable_module, extension_path
 from test_ext_documents import (  # noqa: F401
     _auth_header,
-    _cleanup_sys_path,
     _create_documents_tables,
     _enable_documents,
     _png_bytes,
 )
 from test_ext_inventory import _create_inventory_tables  # noqa: F401
+
+_extension_path = extension_path("documents", "inventory")
 
 API = "/api/v1/ext/documents"
 
@@ -98,14 +100,14 @@ async def test_the_cleanup_ignores_broken_events_and_subscribes_once(client, db_
     assert before >= 1
     assert (await client.post("/api/v1/extensions/documents/disable", headers=headers)).status_code == 200
     assert handlers() == before - 1
-    assert (await client.post("/api/v1/extensions/documents/enable", headers=headers)).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/documents/enable", headers=headers)).status_code == 200
     assert handlers() == before
 
 
 @pytest.mark.asyncio
 async def test_deleting_the_item_in_the_inventory_removes_the_link_but_keeps_the_document(client, db_session, test_settings):
     headers = _auth_header(await _enable_documents(client, db_session, test_settings))
-    enabled = await client.post("/api/v1/extensions/inventory/enable", headers=headers)
+    enabled = await enable_module(client, "/api/v1/extensions/inventory/enable", headers=headers)
     assert enabled.status_code == 200, enabled.text
     item = await client.post("/api/v1/ext/inventory/items", json={"name": "NAS"}, headers=headers)
     assert item.status_code == 201, item.text
@@ -147,7 +149,7 @@ async def test_linking_needs_write_permission(client, db_session, test_settings)
 @pytest.mark.asyncio
 async def test_links_to_items_deleted_while_documents_were_off_are_cleaned_up_on_start(client, db_session, test_settings):
     headers = _auth_header(await _enable_documents(client, db_session, test_settings))
-    assert (await client.post("/api/v1/extensions/inventory/enable", headers=headers)).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/inventory/enable", headers=headers)).status_code == 200
     keep = (await client.post("/api/v1/ext/inventory/items", json={"name": "NAS"}, headers=headers)).json()
     gone = (await client.post("/api/v1/ext/inventory/items", json={"name": "Switch"}, headers=headers)).json()
     doc = await _upload(client, headers, "rechnung.png", item_id=keep["id"])
@@ -156,7 +158,7 @@ async def test_links_to_items_deleted_while_documents_were_off_are_cleaned_up_on
     # Dokumente aus, im Inventar löschen (die Meldung kommt nicht an), Dokumente wieder an: beim Start wird aufgeräumt.
     assert (await client.post("/api/v1/extensions/documents/disable", headers=headers)).status_code == 200
     assert (await client.delete(f"/api/v1/ext/inventory/items/{gone['id']}", headers=headers)).status_code == 204
-    assert (await client.post("/api/v1/extensions/documents/enable", headers=headers)).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/documents/enable", headers=headers)).status_code == 200
     assert (await client.get(f"{API}/documents/{doc['id']}", headers=headers)).json()["item_ids"] == [keep["id"]]
 
 
@@ -167,7 +169,7 @@ async def test_the_check_also_runs_when_the_inventory_starts_later(client, db_se
     # Das Inventar ist noch aus: niemand antwortet, die Zuordnung bleibt.
     assert (await client.get(f"{API}/documents/{doc['id']}", headers=headers)).json()["item_ids"] == ["item-gibt-es-nicht"]
 
-    assert (await client.post("/api/v1/extensions/inventory/enable", headers=headers)).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/inventory/enable", headers=headers)).status_code == 200
     assert (await client.get(f"{API}/documents/{doc['id']}", headers=headers)).json()["item_ids"] == []
 
 
@@ -177,7 +179,7 @@ async def test_the_inventory_answers_only_for_well_formed_missing_ids(client, db
     from nodvard_sdk import Event
 
     headers = _auth_header(await _enable_documents(client, db_session, test_settings))
-    assert (await client.post("/api/v1/extensions/inventory/enable", headers=headers)).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/inventory/enable", headers=headers)).status_code == 200
     there = (await client.post("/api/v1/ext/inventory/items", json={"name": "NAS"}, headers=headers)).json()
     bus = get_event_bus()
     deleted: list[str] = []
@@ -211,9 +213,9 @@ async def test_a_failing_check_never_stops_either_module_from_starting(client, d
         await original(self, event)
 
     monkeypatch.setattr(EventsHandle, "publish", _broken)
-    assert (await client.post("/api/v1/extensions/inventory/enable", headers=headers)).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/inventory/enable", headers=headers)).status_code == 200
     assert (await client.post("/api/v1/extensions/documents/disable", headers=headers)).status_code == 200
-    assert (await client.post("/api/v1/extensions/documents/enable", headers=headers)).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/documents/enable", headers=headers)).status_code == 200
     states = {e["id"]: e["state"] for e in (await client.get("/api/v1/extensions", headers=headers)).json()}
     assert states["inventory"] == "enabled" and states["documents"] == "enabled", states
     assert "Inventar gestartet" in caplog.text and "Nachfrage beim Inventar" in caplog.text

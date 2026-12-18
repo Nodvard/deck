@@ -23,7 +23,7 @@ function mockFetch(
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input.toString();
     const method = init?.method ?? "GET";
-    if (url.includes("/hosts?tag=proxmox")) {
+    if (url.includes("/ext/proxmox/hosts")) {
       return new Response(JSON.stringify(opts.hosts ?? HOSTS), { status: 200 });
     }
     if (url.includes("/hosts/") && url.includes("/metrics")) {
@@ -215,7 +215,7 @@ describe("ProxmoxNodePage", () => {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
       const method = init?.method ?? "GET";
-      if (url.includes("/hosts?tag=proxmox")) return new Response(JSON.stringify(HOSTS), { status: 200 });
+      if (url.includes("/ext/proxmox/hosts")) return new Response(JSON.stringify(HOSTS), { status: 200 });
       if (url.includes("/metrics")) return new Response(JSON.stringify(METRICS), { status: 200 });
       if (url.endsWith("/ext/proxmox/connections") && method === "GET") return new Response("[]", { status: 200 });
       const start = /\/hosts\/([^/]+)\/actions\/vm\.shutdown$/.exec(url);
@@ -333,7 +333,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
       const method = init?.method ?? "GET";
-      if (url.includes("/hosts?tag=proxmox")) return new Response(JSON.stringify([]), { status: 200 });
+      if (url.includes("/ext/proxmox/hosts")) return new Response(JSON.stringify([]), { status: 200 });
       if (url.endsWith("/ext/proxmox/connections") && method === "GET") {
         return new Response(JSON.stringify(created ? [created] : []), { status: 200 });
       }
@@ -367,7 +367,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
       const method = init?.method ?? "GET";
-      if (url.includes("/hosts?tag=proxmox")) return new Response(JSON.stringify([]), { status: 200 });
+      if (url.includes("/ext/proxmox/hosts")) return new Response(JSON.stringify([]), { status: 200 });
       if (url.endsWith("/ext/proxmox/connections") && method === "GET") return new Response(JSON.stringify([conn]), { status: 200 });
       if (url.endsWith("/ext/proxmox/connections/pve2/certificate") && method === "GET") {
         return new Response(JSON.stringify({ sha256: fresh, trusted: false, stored: old, stored_invalid: false, matches: false }), { status: 200 });
@@ -390,7 +390,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
       const method = init?.method ?? "GET";
-      if (url.includes("/hosts?tag=proxmox")) return new Response(JSON.stringify([]), { status: 200 });
+      if (url.includes("/ext/proxmox/hosts")) return new Response(JSON.stringify([]), { status: 200 });
       if (url.endsWith("/ext/proxmox/connections") && method === "GET") return new Response(JSON.stringify([conn]), { status: 200 });
       if (url.endsWith("/extensions/proxmox/secrets") && method === "PUT") {
         tokenBody = JSON.parse(init?.body as string);
@@ -416,7 +416,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
       const method = init?.method ?? "GET";
-      if (url.includes("/hosts?tag=proxmox")) return new Response(JSON.stringify([]), { status: 200 });
+      if (url.includes("/ext/proxmox/hosts")) return new Response(JSON.stringify([]), { status: 200 });
       if (url.endsWith("/ext/proxmox/connections") && method === "GET") return new Response(JSON.stringify([conn]), { status: 200 });
       if (url.endsWith("/extensions/proxmox/secrets") && method === "PUT") {
         put = JSON.parse(init?.body as string);
@@ -439,7 +439,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
       const method = init?.method ?? "GET";
-      if (url.includes("/hosts?tag=proxmox")) return new Response(JSON.stringify([]), { status: 200 });
+      if (url.includes("/ext/proxmox/hosts")) return new Response(JSON.stringify([]), { status: 200 });
       if (url.endsWith("/ext/proxmox/connections") && method === "GET") return new Response(JSON.stringify([conn]), { status: 200 });
       if (url.endsWith("/ext/proxmox/connections/pve2") && method === "PUT") {
         lastPatch = JSON.parse(init?.body as string);
@@ -462,7 +462,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
       const method = init?.method ?? "GET";
-      if (url.includes("/hosts?tag=proxmox")) return new Response(JSON.stringify([]), { status: 200 });
+      if (url.includes("/ext/proxmox/hosts")) return new Response(JSON.stringify([]), { status: 200 });
       if (url.endsWith("/ext/proxmox/connections") && method === "GET") {
         return new Response(JSON.stringify(deleted ? [] : [conn]), { status: 200 });
       }
@@ -499,7 +499,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
       const method = init?.method ?? "GET";
-      if (url.includes("/hosts?tag=proxmox")) return new Response(JSON.stringify([]), { status: 200 });
+      if (url.includes("/ext/proxmox/hosts")) return new Response(JSON.stringify([]), { status: 200 });
       if (url.endsWith("/ext/proxmox/connections") && method === "GET") return new Response(JSON.stringify(conns), { status: 200 });
       if (method !== "GET") {
         calls.push(`${method} ${url.replace(/^.*\/api\/v1/, "")}`);
@@ -530,7 +530,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
       const method = init?.method ?? "GET";
-      if (url.includes("/hosts?tag=proxmox")) return new Response(JSON.stringify([]), { status: 200 });
+      if (url.includes("/ext/proxmox/hosts")) return new Response(JSON.stringify([]), { status: 200 });
       if (url.endsWith("/ext/proxmox/connections") && method === "GET") {
         if (tokenDropped) readsAfterDrop += 1;
         return new Response(JSON.stringify([{ ...conn, has_token: !tokenDropped }]), { status: 200 });
@@ -572,7 +572,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
       const method = init?.method ?? "GET";
-      if (url.includes("/hosts?tag=proxmox")) return new Response(JSON.stringify([]), { status: 200 });
+      if (url.includes("/ext/proxmox/hosts")) return new Response(JSON.stringify([]), { status: 200 });
       if (url.endsWith("/ext/proxmox/connections") && method === "GET") {
         return new Response(JSON.stringify(deleted ? [] : [conn]), { status: 200 });
       }
@@ -610,7 +610,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
       const url = typeof input === "string" ? input : input.toString();
       const method = init?.method ?? "GET";
       calls.push(`${method} ${url}`);
-      if (url.includes("/hosts?tag=proxmox")) return new Response(JSON.stringify([]), { status: 200 });
+      if (url.includes("/ext/proxmox/hosts")) return new Response(JSON.stringify([]), { status: 200 });
       if (url.endsWith("/ext/proxmox/connections") && method === "GET") return new Response(JSON.stringify([conn]), { status: 200 });
       if (url.endsWith("/ext/proxmox/connections/pve2/old-tokens") && method === "GET") {
         return new Response(JSON.stringify({
@@ -648,7 +648,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = typeof input === "string" ? input : input.toString();
-        if (url.includes("/hosts?tag=proxmox")) return new Response(JSON.stringify(hosts), { status: 200 });
+        if (url.includes("/ext/proxmox/hosts")) return new Response(JSON.stringify(hosts), { status: 200 });
         return base(input, init);
       }),
     );
@@ -673,7 +673,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = typeof input === "string" ? input : input.toString();
-        if (url.includes("/hosts?tag=proxmox")) return new Response(JSON.stringify(hosts), { status: 200 });
+        if (url.includes("/ext/proxmox/hosts")) return new Response(JSON.stringify(hosts), { status: 200 });
         return base(input, init);
       }),
     );
@@ -716,7 +716,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
       const url = typeof input === "string" ? input : input.toString();
       const method = init?.method ?? "GET";
       calls.push({ url, method, body: init?.body ? JSON.parse(init.body as string) : undefined });
-      if (url.includes("/hosts?tag=proxmox")) return new Response(JSON.stringify(hosts), { status: 200 });
+      if (url.includes("/ext/proxmox/hosts")) return new Response(JSON.stringify(hosts), { status: 200 });
       if (url.endsWith("/ext/proxmox/storage")) return new Response(JSON.stringify(storage), { status: 200 });
       if (url.endsWith("/ext/proxmox/updates")) {
         return new Response(JSON.stringify({
@@ -801,6 +801,29 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     });
   }
 
+  it.each(["Starten", "Hardware ändern", "Zurückrollen", "Löschen", "Mehr"])(
+    "zeigt die Beispiel-Gastdetails ohne die Aktion %s",
+    async (action) => {
+      const base = richFetch([]);
+      vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const res = await base(input, init);
+        if (!String(input).includes("/ext/proxmox/hosts")) return res;
+        const hosts = await res.json();
+        return new Response(JSON.stringify(hosts.map((host: { id: string }) => host.id === "h-vm"
+          ? { ...host, status: "down", provider_ext_id: null, metadata: { demo_fixture: "guest" } }
+          : host)));
+      }));
+      render(<ProxmoxNodePage />);
+
+      const row = (await screen.findByText("docker")).closest("tr")!;
+      fireEvent.click(within(row).getByRole("button", { name: "Details anzeigen" }));
+      expect(await screen.findByTestId("details-h-vm")).toHaveTextContent("4 vCPU");
+      expect(await screen.findByTestId("snapshots-h-vm")).toHaveTextContent("vor-update");
+      expect(screen.queryByRole("button", { name: action })).not.toBeInTheDocument();
+      if (action === "Mehr") expect(within(row).queryByText("Mehr")).not.toBeInTheDocument();
+    },
+  );
+
   it("formatiert Speicher und Gast-RAM mit Komma und ohne unnötige Nachkommastelle", async () => {
     const base = richFetch([]);
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -881,7 +904,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     const base = richFetch([]);
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const res = await base(input, init);
-      if (!String(input).includes("/hosts?tag=proxmox")) return res;
+      if (!String(input).includes("/ext/proxmox/hosts")) return res;
       const hosts = await res.json();
       hosts.forEach((h: { status: string }) => { h.status = "down"; });
       return new Response(JSON.stringify(hosts));
@@ -897,7 +920,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     const base = richFetch([]);
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const res = await base(input, init);
-      if (!String(input).includes("/hosts?tag=proxmox")) return res;
+      if (!String(input).includes("/ext/proxmox/hosts")) return res;
       const hosts = await res.json();
       hosts[1] = { ...hosts[1], kind, status: "down", metadata: { template: true } };
       return new Response(JSON.stringify(hosts));
@@ -918,7 +941,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     const base = richFetch([]);
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const res = await base(input, init);
-      if (!String(input).includes("/hosts?tag=proxmox")) return res;
+      if (!String(input).includes("/ext/proxmox/hosts")) return res;
       const hosts = await res.json();
       hosts[1] = { ...hosts[1], kind, metadata: { lock: "backup" } };
       return new Response(JSON.stringify(hosts));
@@ -946,7 +969,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     let lock: string | null = "backup";
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const res = await base(input, init);
-      if (String(input).includes("/hosts?tag=proxmox")) {
+      if (String(input).includes("/ext/proxmox/hosts")) {
         const hosts = await res.json();
         hosts[1] = { ...hosts[1], kind, status, metadata: { lock } };
         return new Response(JSON.stringify(hosts));
@@ -986,6 +1009,34 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
       const calls = fetchMock.mock.calls.length;
       await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
       expect(fetchMock).toHaveBeenCalledTimes(calls);
+    } finally {
+      unmount?.();
+      vi.useRealTimers();
+    }
+  });
+
+  it("aktualisiert offene Gastdetails auch wenn die Hostliste vorübergehend ausfällt", async () => {
+    const base = richFetch([]);
+    let listUnavailable = false;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (listUnavailable && url.includes("/hosts?tag=proxmox")) return new Response("{}", { status: 503 });
+      const res = await base(input, init);
+      if (!url.includes("/guests/h-vm/details")) return res;
+      return new Response(JSON.stringify({ ...await res.json(), lock: listUnavailable ? "backup" : null }));
+    }));
+    vi.useFakeTimers();
+    let unmount: (() => void) | undefined;
+    try {
+      await act(async () => { ({ unmount } = render(<ProxmoxNodePage />)); });
+      const row = within(screen.getByText("docker").closest("tr")!);
+      fireEvent.click(row.getByRole("button", { name: "Details anzeigen" }));
+      await act(async () => {});
+      expect(row.getByRole("button", { name: "Herunterfahren" })).toBeEnabled();
+
+      listUnavailable = true;
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(row.getByRole("button", { name: "Herunterfahren" })).toBeDisabled();
     } finally {
       unmount?.();
       vi.useRealTimers();
@@ -1045,7 +1096,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const res = await base(input, init);
       const url = String(input);
-      if (url.includes("/hosts?tag=proxmox")) {
+      if (url.includes("/ext/proxmox/hosts")) {
         const hosts = await res.json();
         return new Response(JSON.stringify(hosts.map((host: { id: string }) => host.id === "h-vm"
           ? { ...host, metadata: { lock: listLock } }
@@ -1093,7 +1144,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const res = await base(input, init);
-      if (url.includes("/hosts?tag=proxmox")) {
+      if (url.includes("/ext/proxmox/hosts")) {
         const [node, vm] = await res.json();
         return new Response(JSON.stringify([node, { ...vm, metadata: listed }]));
       }
@@ -1141,7 +1192,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const res = await base(input, init);
-      if (url.includes("/hosts?tag=proxmox")) {
+      if (url.includes("/ext/proxmox/hosts")) {
         const [node, vm] = await res.json();
         return new Response(JSON.stringify([node, { ...vm, metadata: {
           lock: refreshed ? listLock : "backup", observed_at: refreshed ? listTime : 10,
@@ -1193,23 +1244,36 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     }
   });
 
-  it.each([false, true])("übernimmt eine erneut beobachtete Backup-Sperre bei geschlossenen Details (Gastwechsel: %s)", async (switchGuest) => {
+  it.each([
+    { switchGuest: false, restarted: false },
+    { switchGuest: true, restarted: false },
+    { switchGuest: false, restarted: true },
+  ])("übernimmt eine erneut beobachtete Backup-Sperre bei geschlossenen Details ($switchGuest, $restarted)", async ({ switchGuest, restarted }) => {
     const calls: { url: string; method: string; body?: unknown }[] = [];
     const base = richFetch(calls);
     let listObservedAt = 10;
     let detailObservedAt = 30;
+    let listSource = "vor-neustart";
+    let detailSource = listSource;
+    let detailLock: string | null = null;
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.includes("/guests/h-lxc/details")) return new Response("{}", { status: 503 });
       const res = await base(input, init);
-      if (url.includes("/hosts?tag=proxmox")) {
+      if (url.includes("/ext/proxmox/hosts")) {
         const [node, vm] = await res.json();
         return new Response(JSON.stringify([
-          node, { ...vm, metadata: { lock: "backup", observed_at: listObservedAt } }, { ...HOSTS[1], status: "up" },
+          node, { ...vm, metadata: {
+            lock: "backup", observed_at: listObservedAt,
+            ...(restarted && { observation: { source: listSource, order: listObservedAt } }),
+          } }, { ...HOSTS[1], status: "up" },
         ]));
       }
       if (url.includes("/guests/h-vm/details")) {
-        return new Response(JSON.stringify({ ...await res.json(), lock: null, observed_at: detailObservedAt }));
+        return new Response(JSON.stringify({
+          ...await res.json(), lock: detailLock, observed_at: detailObservedAt,
+          ...(restarted && { lock_observation: { source: detailSource, order: detailObservedAt } }),
+        }));
       }
       return res;
     }));
@@ -1240,7 +1304,8 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
       fireEvent.click(shutdown);
       expect(confirmDialog).toHaveBeenCalledTimes(1);
 
-      listObservedAt = 40;
+      listObservedAt = restarted ? 5 : 40;
+      if (restarted) listSource = "nach-neustart";
       await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
       await act(async () => { confirm(true); });
       expect(shutdown).toBeDisabled();
@@ -1249,12 +1314,18 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
       expect(calls.some(({ method }) => method === "POST")).toBe(false);
       expect(calls.filter(({ url }) => url.includes("/guests/h-vm/details"))).toHaveLength(1);
 
+      if (restarted) {
+        detailSource = listSource;
+        detailObservedAt = 6;
+        detailLock = "backup";
+      }
       fireEvent.click(row.getByRole("button", { name: "Details anzeigen" }));
       await act(async () => {});
       expect(screen.getByTestId("details-h-vm")).toHaveTextContent("Gesperrt: Backup");
       expect(shutdown).toBeDisabled();
 
       detailObservedAt = 50;
+      detailLock = null;
       await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
       expect(shutdown).toBeEnabled();
     } finally {
@@ -1271,7 +1342,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
       const url = String(input);
       if (url.includes("/guests/h-lxc/details")) return new Response("{}", { status: 503 });
       const res = await base(input, init);
-      if (url.includes("/hosts?tag=proxmox")) {
+      if (url.includes("/ext/proxmox/hosts")) {
         const [node, vm] = await res.json();
         return new Response(JSON.stringify([
           node, { ...vm, metadata: listLock ? { lock: listLock } : undefined }, { ...HOSTS[1], status: "up" },
@@ -1333,7 +1404,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
       }
       const res = await base(input, init);
       if (url.endsWith("/actions/a1/approve")) started = true;
-      if (!url.includes("/hosts?tag=proxmox")) return res;
+      if (!url.includes("/ext/proxmox/hosts")) return res;
       const status = started ? "up" : "down";
       if (++hostLoads === 2) await poll;
       const hosts = await res.json();
@@ -1372,7 +1443,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
       if (source === "Details" && url.includes("/guests/h-vm/details")) {
         return new Response(JSON.stringify({ ...await res.json(), lock }));
       }
-      if (source !== "Liste" || !url.includes("/hosts?tag=proxmox")) return res;
+      if (source !== "Liste" || !url.includes("/ext/proxmox/hosts")) return res;
       const hosts = await res.json();
       return new Response(JSON.stringify(hosts.map((host: { id: string }) => host.id === "h-vm"
         ? { ...host, metadata: { lock } }
@@ -1437,7 +1508,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
       await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
 
-      expect(calls.filter((c) => c.url.includes("/hosts?tag=proxmox"))).toHaveLength(3);
+      expect(calls.filter((c) => c.url.includes("/ext/proxmox/hosts"))).toHaveLength(3);
       expect(detailsCalls()).toBe(3);
       expect(screen.getByLabelText("Kerne")).toHaveValue(6);
       fireEvent.click(screen.getByRole("button", { name: "Speichern" }));
@@ -1454,7 +1525,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     const base = richFetch([]);
     let failRefresh = false;
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).includes("/hosts?tag=proxmox") && failRefresh) {
+      if (String(input).includes("/ext/proxmox/hosts") && failRefresh) {
         return new Response(JSON.stringify({ detail: "Vorübergehend nicht erreichbar" }), { status: 503 });
       }
       return base(input, init);
@@ -1486,7 +1557,7 @@ describe("ProxmoxNodePage ConnectionsPanel", () => {
     const base = richFetch([]);
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const res = await base(input, init);
-      if (!String(input).includes("/hosts?tag=proxmox")) return res;
+      if (!String(input).includes("/ext/proxmox/hosts")) return res;
       const hosts = await res.json();
       hosts[1] = { ...hosts[1], status: "unknown", metadata: { lock: "suspended" } };
       return new Response(JSON.stringify(hosts));
@@ -2068,7 +2139,7 @@ describe("ProxmoxNodePage ohne Server", () => {
   function emptyFetch() {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.includes("/hosts?tag=proxmox")) return new Response("[]", { status: 200 });
+      if (url.includes("/ext/proxmox/hosts")) return new Response("[]", { status: 200 });
       if (url.endsWith("/ext/proxmox/connections")) return new Response("[]", { status: 200 });
       throw new Error(`Unerwarteter Fetch in diesem Test: ${url}`);
     }));
@@ -2115,7 +2186,7 @@ describe("ProxmoxNodePage ohne Server", () => {
       let hostLoads = 0;
       vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
-        if (url.includes("/hosts?tag=proxmox")) {
+        if (url.includes("/ext/proxmox/hosts")) {
           hostLoads += 1;
           return new Response("[]", { status: 200 });
         }

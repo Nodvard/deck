@@ -3,10 +3,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+
 import asyncssh
 import pytest
 from nodvard_sdk import ActionResult, ActionSpec, DryRunReport, HostStatus, Risk
 from nodvard_sdk.capabilities import ActionExecutor, HostProvider, MetricsProvider
+from sqlalchemy import update
 
 from nodvard_deck.ext.runtime import get_extension_runtime
 
@@ -69,6 +73,168 @@ async def test_hosts_expose_only_public_guest_metadata(client, db_session, metad
         row = response.json()[0] if path == "/api/v1/hosts" else response.json()
         assert row["metadata"] == expected
         assert "internal-only" not in response.text and "hidden" not in response.text
+
+
+@pytest.fixture
+async def nodvard_os_host(client, local_ssh_server):
+    root = local_ssh_server[4]
+    release = root / "etc/nodvard-release"
+    report = root / "var/lib/nodvard/update.json"
+    release.parent.mkdir()
+    report.parent.mkdir(parents=True)
+    release.write_text(json.dumps({"schema_version": 1, "version": "0.8.1", "channel": "stable"}), encoding="utf-8")
+    report.write_text(json.dumps({
+        "schema_version": 1, "state": "failed", "previous_version": "0.8.1",
+        "target_version": "0.9.0", "message": "Prüfsumme stimmt nicht",
+        "updated_at": "2026-12-05T18:42:00Z", "reboot_required": False,
+    }), encoding="utf-8")
+
+    ctx = await _host_with_live_ssh(client, local_ssh_server)
+    headers = _auth_header(ctx["token"])
+    host_id = ctx["host"]["id"]
+    path = f"/api/v1/hosts/{host_id}"
+    first = await client.post(f"{path}/check", headers=headers)
+    assert first.status_code == 200
+    key = first.json()["host_key"]
+    assert key["status"] == "new"
+    assert (await client.get(path, headers=headers)).json()["os_update"] is None
+
+    pinned = await client.post(f"{path}/known-hosts", headers=headers, json={
+        "key_type": key["key_type"], "fingerprint": key["fingerprint"],
+    })
+    assert pinned.status_code == 201, pinned.text
+    return path, headers, key, report
+
+
+@pytest.mark.asyncio
+async def test_host_check_reads_nodvard_os_report(client, nodvard_os_host):
+    path, headers, _, report = nodvard_os_host
+    host_id = path.rsplit("/", 1)[-1]
+    other = await client.post("/api/v1/hosts", headers=headers, json={"name": "other", "address": "192.0.2.30"})
+    assert other.status_code == 201
+
+    checked = await client.post(f"{path}/check", headers=headers)
+    assert checked.status_code == 200
+    assert any(step["id"] == "login" and step["status"] == "ok" for step in checked.json()["items"])
+
+    detail = await client.get(path, headers=headers)
+    listed = await client.get("/api/v1/hosts", headers=headers)
+    assert detail.status_code == listed.status_code == 200
+    by_id = {host["id"]: host["os_update"] for host in listed.json()}
+    assert by_id[other.json()["id"]] is None
+    assert detail.json()["os_update"] == by_id[host_id] == {
+        "current_version": "0.8.1",
+        "available_update": None,
+        "last_update_attempt": {
+            "at": "2026-12-05T18:42:00Z", "result": "failed", "version": "0.9.0",
+            "message": "Prüfsumme stimmt nicht",
+        },
+    }
+
+    report.write_bytes(b" " * 8193)
+    assert (await client.post(f"{path}/check", headers=headers)).status_code == 200
+    assert (await client.get(path, headers=headers)).json()["os_update"] is None
+
+
+@pytest.mark.asyncio
+async def test_host_check_keeps_last_completed_os_update_during_next_attempt(client, nodvard_os_host, local_ssh_server):
+    path, headers, _, report = nodvard_os_host
+    phases = [
+        ("updating", "0.8.1", "failed"),
+        ("checking", "0.9.0", "failed"),
+        ("succeeded", "0.9.0", "success"),
+    ]
+    assert (await client.post(f"{path}/check", headers=headers)).status_code == 200
+    previous = (await client.get(path, headers=headers)).json()["os_update"]["last_update_attempt"]
+    assert previous["result"] == "failed"
+
+    release = local_ssh_server[4] / "etc/nodvard-release"
+    update = json.loads(report.read_text(encoding="utf-8"))
+    for phase, version, result in phases:
+        release.write_text(json.dumps({"schema_version": 1, "version": version}), encoding="utf-8")
+        update.update(state=phase, updated_at="2026-12-06T18:42:00Z")
+        report.write_text(json.dumps(update), encoding="utf-8")
+        assert (await client.post(f"{path}/check", headers=headers)).status_code == 200
+        current = (await client.get(path, headers=headers)).json()["os_update"]
+        assert current["current_version"] == version
+        if result == "failed":
+            assert current["last_update_attempt"] == previous
+        else:
+            assert current["last_update_attempt"]["result"] == result
+
+
+@pytest.mark.asyncio
+async def test_forgetting_ssh_key_clears_os_update_report(client, nodvard_os_host):
+    path, headers, key, _ = nodvard_os_host
+    assert (await client.post(f"{path}/check", headers=headers)).status_code == 200
+    assert (await client.get(path, headers=headers)).json()["os_update"] is not None
+    assert (await client.delete(f"{path}/known-hosts/{key['key_type']}", headers=headers)).status_code == 204
+    assert (await client.get(path, headers=headers)).json()["os_update"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["forget_key", "replace_key", "default_access", "address"])
+async def test_host_check_discards_report_when_connection_settings_change(client, nodvard_os_host, monkeypatch, change):
+    from nodvard_deck.db.session import session_scope
+    from nodvard_deck.models import Host, HostCredential, KnownHostKey
+    from nodvard_deck.services import hosts, os_updates
+
+    path, headers, key, _ = nodvard_os_host
+    host_id = path.rsplit("/", 1)[-1]
+    if change == "forget_key":
+        assert (await client.post(f"{path}/check", headers=headers)).status_code == 200
+        assert (await client.get(path, headers=headers)).json()["os_update"] is not None
+    read_state = os_updates.read_state
+
+    async def read_then_change(*args, **kwargs):
+        state = await read_state(*args, **kwargs)
+        assert state is not None
+        async with session_scope() as session:
+            if change in {"forget_key", "replace_key"}:
+                assert await hosts.clear_known_host_key(session, host_id, key["key_type"])
+                if change == "replace_key":
+                    session.add(KnownHostKey(host_id=host_id, key_type=key["key_type"], fingerprint=key["fingerprint"]))
+                    await hosts.host_key_was_confirmed(session, host_id)
+            elif change == "default_access":
+                await session.execute(
+                    update(HostCredential).where(HostCredential.host_id == host_id).values(is_default=False)
+                )
+            else:
+                await session.execute(update(Host).where(Host.id == host_id).values(address="192.0.2.20"))
+        return state
+
+    monkeypatch.setattr(os_updates, "read_state", read_then_change)
+    checked = await client.post(f"{path}/check", headers=headers)
+    assert checked.status_code == 200
+    assert checked.json()["ok"] is True
+    async with session_scope() as session:
+        host = await session.get(Host, host_id)
+        assert hosts.OS_UPDATE_KEY not in host.host_metadata
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["read", "close"])
+async def test_sftp_timeout_does_not_fail_host_check(client, nodvard_os_host, monkeypatch, operation):
+    from nodvard_deck.services import host_check
+
+    path, headers, _, _ = nodvard_os_host
+    assert (await client.post(f"{path}/check", headers=headers)).json()["ok"] is True
+    previous = (await client.get(path, headers=headers)).json()["os_update"]
+    assert previous is not None
+    entered = asyncio.Event()
+
+    async def stalled_sftp(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(host_check, "OVERALL_TIMEOUT_S", 2)
+    monkeypatch.setattr(asyncssh.SFTPClientFile, operation, stalled_sftp)
+    timed_out = await asyncio.wait_for(client.post(f"{path}/check", headers=headers), timeout=6)
+    assert timed_out.status_code == 200
+    assert entered.is_set()
+    assert timed_out.json()["ok"] is True
+    assert all(step["id"] != "timeout" for step in timed_out.json()["items"])
+    assert (await client.get(path, headers=headers)).json()["os_update"] == previous
 
 
 @pytest.mark.asyncio
@@ -472,6 +638,94 @@ async def test_list_host_actions_merges_provider_specific_specs(client, db_sessi
     assert by_type["shell.exec"]["source"] == "global"
 
 
+@pytest.fixture
+def overlapping_host_action(request):
+    host_bound = getattr(request, "param", True)
+
+    class ExampleProvider(_FakeHostProvider):
+        async def host_actions(self, provider_ref: str) -> list[ActionSpec]:
+            return [ActionSpec(
+                action_type="example.refresh", label="Beim Anbieter aktualisieren", host_bound=host_bound,
+            )]
+
+    class ExampleExecutor(_FakeShellExecutor):
+        action_types = frozenset({"example.refresh"})
+
+        def __init__(self, output):
+            self.output = output
+
+        async def execute(self, req) -> ActionResult:
+            return ActionResult(success=True, output=self.output)
+
+    runtime = get_extension_runtime()
+    runtime.actions.register(
+        "general-tools", ActionSpec(action_type="example.refresh", label="Allgemein aktualisieren"),
+    )
+    runtime.capabilities.provide("general-tools", ActionExecutor, ExampleExecutor("allgemein"))
+    runtime.capabilities.provide("fake-provider", HostProvider, ExampleProvider())
+    runtime.capabilities.provide("fake-provider", ActionExecutor, ExampleExecutor("Anbieter"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overlapping_host_action,source,label", [
+    (True, "host", "Beim Anbieter aktualisieren"),
+    (False, "global", "Allgemein aktualisieren"),
+], indirect=["overlapping_host_action"])
+async def test_action_list_prefers_visible_host_provider_spec(
+    client, db_session, overlapping_host_action, source, label,
+):
+    ctx = await _host_with_provider(client, db_session)
+    response = await client.get(f"/api/v1/hosts/{ctx['host']['id']}/actions", headers=_auth_header(ctx["token"]))
+    assert response.status_code == 200
+    matches = [spec for spec in response.json() if spec["action_type"] == "example.refresh"]
+    assert [(spec["source"], spec["label"]) for spec in matches] == [(source, label)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overlapping_host_action,label,output", [
+    (True, "Beim Anbieter aktualisieren", "Anbieter"),
+    (False, "Allgemein aktualisieren", "allgemein"),
+], indirect=["overlapping_host_action"])
+async def test_host_action_keeps_selected_executor_until_approval(
+    client, file_db, overlapping_host_action, label, output,
+):
+    async with file_db.begin() as session:
+        ctx = await _host_with_provider(client, session)
+    headers = _auth_header(ctx["token"])
+    proposal = await client.post(
+        f"/api/v1/hosts/{ctx['host']['id']}/actions/example.refresh", json={"reason": "Aktualisieren"}, headers=headers,
+    )
+    assert proposal.status_code == 202, proposal.text
+    assert proposal.json()["action_label"] == label
+    action_id = proposal.json()["id"]
+    result = await client.post(f"/api/v1/actions/{action_id}/approve", headers=headers)
+    assert result.status_code == 200, result.text
+    assert result.json()["action_label"] == label
+    assert result.json()["result"]["output"] == output
+
+
+@pytest.mark.asyncio
+async def test_old_host_action_with_ambiguous_owner_requires_new_proposal(client, file_db, overlapping_host_action):
+    from nodvard_deck.models import Action
+
+    async with file_db.begin() as session:
+        ctx = await _host_with_provider(client, session)
+        old = Action(
+            ext_id="core", action_type="example.refresh", host_id=ctx["host"]["id"], payload={},
+            risk=Risk.MEDIUM.value, status="proposed", proposed_by_type="user", proposed_by_id="test-owner",
+            reason="Aktualisieren", gate_decision={"rule": "autonomy:propose"},
+        )
+        session.add(old)
+        await session.flush()
+        action_id = old.id
+
+    headers = _auth_header(ctx["token"])
+    result = await client.post(f"/api/v1/actions/{action_id}/approve", headers=headers)
+    assert result.status_code == 409, result.text
+    action = await client.get(f"/api/v1/actions/{action_id}", headers=headers)
+    assert action.json()["gate_decision"]["rule"] == "host_action_owner_conflict"
+
+
 @pytest.mark.asyncio
 async def test_list_host_actions_unknown_host_is_404(client):
     token = await _bootstrap_owner(client)
@@ -825,6 +1079,37 @@ async def test_trigger_host_action_checks_params_of_provider_specific_specs(clie
 
     ok = await client.post(url, json={"payload": {"snapname": "vor-update"}, "reason": "Test"}, headers=_auth_header(token))
     assert ok.status_code == 202, ok.text
+
+
+@pytest.mark.asyncio
+async def test_provider_action_fingerprint_uses_its_spec(client, db_session):
+    from sqlalchemy import select
+
+    from nodvard_deck.models import ActionFlapHistory, Host
+
+    class _StatusProvider(_FakeHostProvider):
+        provider_id = "status-provider"
+
+        async def host_actions(self, provider_ref):
+            return [ActionSpec(action_type="demo.refresh", label="Status aktualisieren")]
+
+    token, host_id = await _params_host(client)
+    host = await db_session.get(Host, host_id)
+    host.provider_ext_id = _StatusProvider.provider_id
+    await db_session.flush()
+    get_extension_runtime().capabilities.provide(_StatusProvider.provider_id, HostProvider, _StatusProvider())
+    url = f"/api/v1/hosts/{host_id}/actions/demo.refresh"
+
+    for payload in ({}, {"note": "Statustafel"}):
+        response = await client.post(url, json={"payload": payload, "reason": "Test"}, headers=_auth_header(token))
+        assert response.status_code == 202, response.text
+        assert response.json()["payload"] == payload
+
+    fingerprints = (await db_session.scalars(
+        select(ActionFlapHistory.fingerprint).where(ActionFlapHistory.host_id == host_id)
+    )).all()
+    assert len(fingerprints) == 2
+    assert fingerprints[0] == fingerprints[1]
 
 
 @pytest.mark.asyncio

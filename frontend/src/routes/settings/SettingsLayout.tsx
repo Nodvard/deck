@@ -23,7 +23,7 @@ interface Section {
 
 export const SECTIONS: Section[] = [
   { path: "account", label: "Mein Konto", description: "Profil, Passwort, Zwei-Faktor", icon: UserCircle },
-  { path: "appearance", label: "Darstellung", description: "Theme, Logo, Akzentfarbe", icon: Palette },
+  { path: "appearance", label: "Darstellung", description: "Farbschema, Logo, Akzentfarbe", icon: Palette },
   { path: "users", label: "Benutzer", description: "Konten und Rollen", icon: Users, permission: "users.read" },
   { path: "hosts", label: "Server & Zugänge", description: "Server anlegen, SSH-Zugang, Prüfung", icon: Server, permission: "hosts.write" },
   { path: "vault", label: "Tresor", description: "Passwörter, Schlüssel, Tokens", icon: KeyRound, permission: "secrets.read" },

@@ -273,7 +273,9 @@ def _full_rights_help(helpers: Sequence[RootHelperFile]) -> str:
     return f"{head}: {_join(stuck)} {tail}."
 
 
-def _helper_functions(helper_dir: str, helpers: Sequence[RootHelperFile], *, sudo: bool = True) -> list[str]:
+def _helper_functions(
+    helper_dir: str, helpers: Sequence[RootHelperFile], *, sudo: bool = True, update: bool = False,
+) -> list[str]:
     """`D` und die Funktionen für die Hilfsskripte. Ein Skript bekommt seine Regel nur, wenn es und jeder Ordner bis `/`
     root gehören und weder andere noch der Benutzer selbst dort schreiben können (`W`): Sonst könnte er das Skript tauschen
     und wäre über die Regel root."""
@@ -328,7 +330,10 @@ def _helper_functions(helper_dir: str, helpers: Sequence[RootHelperFile], *, sud
     ]
     if not sudo:
         return lines
+    # Beim Update kann root die Regeln auch dann abfragen, wenn sudo vom Zugangsbenutzer dafür ein Passwort verlangt.
+    sudo_list = 'sudo -n -l -U "$U"' if update else 'R sudo -n -l'
     lines += [
+        f'SL() {{ LC_ALL=C {sudo_list} 2>/dev/null; }}',
         # HW: schreibt die Regel für Skript $1 nach $2, davor die Prüfsumme $3 (leer: ohne). Kennt visudo die Form nicht
         # (sudo vor 1.8.7, sudo-rs), gilt sie ohne (HQ).
         (
@@ -341,7 +346,7 @@ def _helper_functions(helper_dir: str, helpers: Sequence[RootHelperFile], *, sud
         ),
         # HV: 0, wenn `sudo -l` die Regel mit Prüfsumme zeigt, 1 ohne sie, 2, wenn sudo gar nichts auflistet.
         (
-            'HV() { HL=$(R sudo -n -l 2>/dev/null) || return 2; case "$HL" in *"sha256:$2 $D/$1"*) return 0;; esac; '
+            'HV() { HL=$(SL) || return 2; case "$HL" in *"sha256:$2 $D/$1"*) return 0;; esac; '
             'return 1; }'
         ),
         # HR: die Regel mit der Prüfsumme des Skripts, damit sudo nur genau diese Bytes startet. Lässt visudo sie durch,
@@ -391,7 +396,14 @@ def _skipped_with_full_rule(helpers: Sequence[RootHelperFile]) -> str:
     return f", {_join(rescued)} {'nutzt' if len(rescued) == 1 else 'nutzen'} die volle sudo-Regel, {lost}"
 
 
-def _helper_lines(helpers: Sequence[RootHelperFile], *, strict: bool = False, sudo: bool = True) -> list[str]:
+def _helper_done(helper: RootHelperFile, *, sudo: bool) -> str:
+    message = f"Hilfsskript {helper.ext_id}-root (Version {helper.version}) eingerichtet"
+    return message + ", mit eigener sudo-Regel" if sudo else message
+
+
+def _helper_lines(
+    helpers: Sequence[RootHelperFile], *, strict: bool = False, sudo: bool = True, update: bool = False,
+) -> list[str]:
     """Hilfsskripte der Module, base64-kodiert und gegen ihre sha256 geprüft, samt je einer eigenen sudo-Regel. Ein
     Fehlschlag ist neben der vollen Regel nur ein Hinweis (das Modul nimmt dann sie), ohne sie (`strict`) oder bei einem
     Modul ohne `sudo_fallback` ein Fehler."""
@@ -399,12 +411,17 @@ def _helper_lines(helpers: Sequence[RootHelperFile], *, strict: bool = False, su
     level, fail = ("FEHLER", " F=1;") if every else ("Hinweis", "")
     skipped = "" if strict else _skipped_with_full_rule(helpers)
     start = 'if ! command -v visudo >/dev/null; then HX=1; elif ' if sudo else 'if '
+    mkdir = 'install -d -m 0755 -o root -g root "$D"'
+    if update:
+        mkdir = f'{{ [ -d "$D" ] || {mkdir}; }}'
+    report = ' >> "$XT/report"' if update else ""
     lines = [
         (
             f'{start}! command -v base64 >/dev/null || ! command -v gzip >/dev/null || ! command -v sha256sum >/dev/null || ! command -v stat >/dev/null; then '
             f'echo "{level}: base64, gzip, sha256sum oder stat fehlt hier, die Hilfsskripte wurden übersprungen.";{fail} HX=1; '
             f'elif ! WD "$(dirname "$D")"; then WL={level}; WM "$P"; HX=2; '
-            f'elif [ -L "$D" ] || ! install -d -m 0755 -o root -g root "$D" || ! W "$D"; then WL={level}; WM "$D"; HX=2; fi; '
+            'elif [ -z "$XL" ] && ! LA; then exit 1; '
+            f'elif [ -L "$D" ] || ! {mkdir} || ! W "$D"; then WL={level}; WM "$D"; HX=2; fi; '
             f'[ "$HX" != 2 ] || {{ echo "{level}: Deshalb wurden die Hilfsskripte übersprungen{skipped}.";{fail} }}'
         ),
     ]
@@ -413,20 +430,26 @@ def _helper_lines(helpers: Sequence[RootHelperFile], *, strict: bool = False, su
         # mtime=0: gleicher Text, gleicher Befehl. Die Prüfsumme gilt weiter für den entpackten Text.
         blob = base64.b64encode(gzip.compress(helper.text.encode("ascii"), 9, mtime=0)).decode("ascii")
         own, own_fail = ("FEHLER", " F=1;") if strict or not helper.sudo_fallback else ("Hinweis", "")
-        done = f"Hilfsskript {name} (Version {helper.version}) eingerichtet"
+        done = _helper_done(helper, sudo=sudo)
         line = (
             f'if [ -z "$HX" ]; then if ! HS {name} {helper.sha256} "{blob}"; '
             f'then echo "{own}: Das Hilfsskript {name} wurde nicht eingerichtet: Die Datei ließ sich nicht prüfen oder nicht sicher ablegen.";{own_fail} '
         )
         if sudo:
-            done += ", mit eigener sudo-Regel"
+            loaded = (
+                f'elif HC="sha256:{helper.sha256} "; [ -z "$HQ" ] || HC=; ! HP {name} "$HC"; '
+                f'then echo "FEHLER: sudo hat die eigene Regel für {name} nicht geladen. Prüfe, ob sudoers.d eingebunden ist."; F=1; '
+                if update else ""
+            )
             line += (
                 f'elif ! HR {name} "{helper_sudoers_file(helper.ext_id)}" {helper.sha256}; '
                 f'then echo "{own}: Das Hilfsskript {name} wurde nicht eingerichtet: Seine sudo-Regel hat die Prüfung mit visudo nicht bestanden.";{own_fail} '
-                f'elif [ -z "$HQ" ]; then echo "{done}."; else HN=1; echo "{done} ohne Prüfsumme."; fi; fi'
+                f'{loaded}'
+                f'elif [ -z "$HQ" ]; then echo "{done}."{report}; '
+                f'else HN=1; echo "{done} ohne Prüfsumme."{report}; fi; fi'
             )
         else:
-            line += f'else echo "{done}."; fi; fi'
+            line += f'else echo "{done}."{report}; fi; fi'
         lines.append(line)
     return lines
 
@@ -454,7 +477,7 @@ def _drop_full_rule_lines(helpers: Sequence[RootHelperFile]) -> list[str]:
         (
             'XD() { XT=$(mktemp) || { echo "FEHLER: Es ließ sich keine Probedatei anlegen, die volle sudo-Regel bleibt '
             'stehen."; F=1; return 0; }; '
-            'trap "XU; rm -f \\"\\$XT\\"" EXIT; trap "exit 1" HUP INT TERM; '
+            'trap "XU; rm -f \\"\\$XT\\"; LU" EXIT; trap "exit 1" HUP INT TERM; '
             'echo "$U ALL=(root) NOPASSWD: ALL" > "$XT"; XC=; XK=; XR=; XP=; '
             'if ! command -v cmp >/dev/null 2>&1; then echo "Hinweis: cmp fehlt hier (Paket diffutils), darum bleibt '
             'die volle sudo-Regel stehen. diffutils installieren und noch einmal einrichten."; return 0; fi; '
@@ -504,6 +527,115 @@ _VISUDO_PRE_ERROR = (
 )
 
 
+_HELPER_LOCK = (
+    'XL=; LU() { [ -z "$XL" ] || rmdir -- "$XL"; }; '
+    'LA() { LL="$D.update-lock"; if mkdir -m 0700 -- "$LL" 2>/dev/null; then XL="$LL"; return 0; fi; '
+    'if [ -d "$LL" ]; then echo "FEHLER: Auf diesem Server läuft bereits eine Einrichtung oder Aktualisierung der Hilfsskripte."; '
+    'echo "Hinweis: Bleibt die Sperre nach einem Abbruch bestehen, prüfe, ob noch ein Lauf aktiv ist. '
+    'Erst wenn keiner mehr läuft, entferne als root den leeren Ordner $LL."; '
+    'else echo "FEHLER: Der Sperrordner $LL ließ sich nicht anlegen."; fi; return 1; }; '
+    'trap "LU" EXIT; trap "exit 1" HUP INT TERM'
+)
+
+
+def _helper_update_conflicts(helpers: Sequence[RootHelperFile]) -> list[str]:
+    return [
+        # Nur eine bekannte Regel ohne Prüfsumme oder mit der neuen Prüfsumme ist sicher.
+        (
+            'LC() { for LF in /etc/sudoers.d/nodvard_"$1"_*; do '
+            '[ "${LF##*/}" != "nodvard_${1}_$U" ] || continue; '
+            'if [ -f "$LF" ] && [ ! -L "$LF" ] && '
+            'LR=$(sed -E "/^[[:blank:]]*#include(dir)?[[:blank:]]/b; s/#.*//; '
+            's/^[[:blank:]]+//; s/[[:blank:]]+$//; /^$/d" "$LF"); then '
+            'LN=${LF##*/}; LP="${LN#nodvard_${1}_} ALL=(root) NOPASSWD: "; '
+            'case "$LR" in "$LP$D/$1-root"|"${LP}sha256:$2 $D/$1-root") continue;; esac; '
+            'elif [ ! -e "$LF" ] && [ ! -L "$LF" ]; then continue; fi; '
+            'echo "FEHLER: $LF gehört zu einem weiteren SSH-Zugang. Prüfe diese sudo-Regel vor dem Update."; exit 1; done; }'
+        ),
+        *(f'LC {helper.ext_id} {helper.sha256}' for helper in helpers),
+    ]
+
+
+def _helper_update_backup(helpers: Sequence[RootHelperFile], *, sudo: bool) -> list[str]:
+    files = [f"$D/{helper.ext_id}-root" for helper in helpers]
+    if sudo:
+        files += [helper_sudoers_file(helper.ext_id) for helper in helpers]
+    return [
+        'XT=; XR=; XD=',
+        f'XF="{" ".join(files)}"',
+        (
+            'XU() { if [ -n "$XR" ]; then XE=; for X in $XF; do XB="$XT/${X##*/}"; '
+            'if [ -f "$XB" ]; then if [ -d "$X" ] || ! cp -a -- "$XB" "$X"; then XE=1; fi; '
+            'else rm -f -- "$X" || XE=1; fi; done; '
+            'if [ -n "$XD" ] && [ -d "$D" ]; then rmdir "$D" || XE=1; fi; '
+            'if [ -n "$XE" ]; then echo "FEHLER: Der vorherige Stand ließ sich nicht vollständig wiederherstellen. '
+            'Die Sicherung liegt unter $XT."; return 1; fi; '
+            'echo "Hinweis: Der vorherige Stand der Hilfsskripte und sudo-Regeln wurde wiederhergestellt."; fi; '
+            '[ -z "$XT" ] || rm -rf -- "$XT"; }'
+        ),
+        'trap "XU || :; LU" EXIT',
+        'XT=$(mktemp -d); [ -d "$D" ] || XD=1',
+        (
+            'for X in $XF; do if [ -e "$X" ] || [ -L "$X" ]; then '
+            'if [ ! -f "$X" ] || [ -L "$X" ] || ! cp -a -- "$X" "$XT/${X##*/}"; then '
+            'echo "FEHLER: $X ließ sich nicht sichern. Die Aktualisierung wurde abgebrochen."; exit 1; fi; fi; done'
+        ),
+        ': > "$XT/report"; XR=1',
+    ]
+
+
+def build_helper_update_script(
+    user: str, helpers: Sequence[RootHelperFile], *, helper_dir: str = ROOT_HELPER_DIR,
+) -> str:
+    user = _check_user(user)
+    _check_helpers(helpers, helper_dir)
+    if not helpers:
+        raise SetupError("Keine Hilfsskripte für diesen Server.")
+    sudo = user != "root"
+    lines = ["set -e", "F=", f"U={shlex.quote(user)}", 'id "$U" >/dev/null']
+    if sudo:
+        lines.append(
+            'R() { if command -v runuser >/dev/null 2>&1; then runuser -u "$U" -- "$@"; '
+            'else su -s /bin/sh "$U" -c "exec \\"\\$@\\"" -- sh "$@"; fi; }'
+        )
+    lines += _helper_functions(helper_dir, helpers, sudo=sudo, update=True)
+    if sudo:
+        lines += _helper_precheck(helpers)
+        lines += [
+            _VISUDO_FUNCTIONS,
+            'HP() { HL=$(SL) || return 1; '
+            'printf "%s\\n" "$HL" | sed -nE "s/^[[:space:]]*\\((root|ALL)([[:space:]]*:[[:space:]]*(root|ALL))?\\)'
+            '[[:space:]]+NOPASSWD:[[:space:]]+//p" | grep -Fxq -- "$2$D/$1"; }',
+        ]
+    else:
+        lines += [
+            'if ! WD "$(dirname "$D")"; then WM "$P"; exit 1; fi',
+            'if { [ -e "$D" ] || [ -L "$D" ]; } && { [ ! -d "$D" ] || ! W "$D"; }; then WM "$D"; exit 1; fi',
+        ]
+    lines += [_HELPER_LOCK, 'LA || exit 1']
+    if sudo:
+        lines.append('VP=; visudo -c -q >/dev/null 2>&1 && VP=1; :')
+    lines += _helper_update_conflicts(helpers)
+    lines += _helper_update_backup(helpers, sudo=sudo)
+    lines += _helper_lines(helpers, strict=True, sudo=sudo, update=True)
+    lines.append('[ -z "$F" ] || exit 1')
+    run = "R sudo -n " if sudo else ""
+    for helper in helpers:
+        name = f"{helper.ext_id}-root"
+        if sudo:
+            lines.append(
+                f'if ! R test -r "$D/{name}" || ! R test -x "$D/{name}"; then '
+                f'echo "FEHLER: Der Standard-Zugang kann {name} nicht lesen und ausführen. '
+                'Prüfe die Zugriffsrechte auf $D und seine Elternordner."; exit 1; fi'
+            )
+        lines.append(
+            f'if ! XV=$({run}"$D/{name}" version 2>/dev/null) || [ "$XV" != {helper.version} ]; then '
+            f'echo "FEHLER: Der Standard-Zugang kann {name} nicht in Version {helper.version} starten."; exit 1; fi'
+        )
+    lines += ['XR=; cat "$XT/report"', f'[ -z "$HN" ] || echo "{PLAIN_RULE}"']
+    return "\n".join(lines)
+
+
 def build_setup_script(
     user: str, public_key: str, *, groups: Iterable[str] = (), sudo: bool = False,
     helpers: Sequence[RootHelperFile] = (), helper_dir: str = ROOT_HELPER_DIR, report_state: bool = False,
@@ -541,6 +673,8 @@ def build_setup_script(
         lines += _helper_functions(helper_dir, helpers, sudo=not is_root)
     if narrow:
         lines += _helper_precheck(helpers)
+    if with_helpers:
+        lines += [_HELPER_LOCK, 'if WD "$(dirname "$D")"; then LA || exit 1; fi']
     if report_state:
         lines += [_STATE_FUNCTION, f'for f in {" ".join(SETUP_ACCOUNT_FILES)}; do ST before "$f"; done']
     if not is_root:
@@ -613,8 +747,9 @@ def build_setup_script(
             # `visudo -c` scheitern, obwohl sudo läuft und die Regel von Nodvard Deck in Ordnung ist. visudo nennt die
             # Datei dann im Hinweis (VO).
             lines.append(_VISUDO_FUNCTIONS)
+            cleanup = "; LU" if with_helpers else ""
             lines.append(
-                'if command -v visudo >/dev/null; then T=$(mktemp); trap "rm -f \\"\\$T\\"" EXIT; N="/etc/sudoers.d/nodvard-$U"; O="/etc/sudoers.d/lattice-$U"; '
+                f'if command -v visudo >/dev/null; then T=$(mktemp); trap "rm -f \\"\\$T\\"{cleanup}" EXIT; N="/etc/sudoers.d/nodvard-$U"; O="/etc/sudoers.d/lattice-$U"; '
                 'VP=; visudo -c -q >/dev/null 2>&1 && VP=1; '
                 f'[ -n "$VP" ] || {{ {_VISUDO_PRE_ERROR} }}; '
                 'echo "$U ALL=(root) NOPASSWD: ALL" > "$T"; '
@@ -648,6 +783,22 @@ def build_setup_script(
     if len(one_liner.encode("utf-8")) > MAX_ONE_LINER:
         raise SetupError("Der Einrichtungsbefehl wäre zu lang.")
     return script, one_liner
+
+
+_SCRIPT_URL_RE = re.compile(r"https?://[A-Za-z0-9.:\[\]-]+/[A-Za-z0-9/_-]+")
+
+
+def short_setup_commands(url: str, sha256: str) -> tuple[str, str]:
+    """Der kurze Befehl, einmal mit curl und einmal mit wget: Er lädt das Skript von `url` in eine eigene Datei
+    (`mktemp`), prüft die SHA-256-Summe und führt es erst danach aus; die Datei wird in jedem Fall gelöscht. Das Skript
+    ist der lange Befehl aus `build_setup_script` und wechselt selbst über sudo zu root."""
+    if not _SCRIPT_URL_RE.fullmatch(url) or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+        raise SetupError("Die Adresse für den kurzen Befehl ist ungültig.")
+    run = f"echo '{sha256}  '\"$F\" | sha256sum -c - && sh \"$F\"; rm -f \"$F\""
+    return (
+        f"F=$(mktemp) && curl -fsS -o \"$F\" '{url}' && {run}",
+        f"F=$(mktemp) && wget -qO \"$F\" '{url}' && {run}",
+    )
 
 
 def _blocked_advice(no_fallback: Sequence[str]) -> str:
@@ -729,8 +880,8 @@ def setup_notes(
                 "Eine volle sudo-Regel, die Nodvard Deck selbst angelegt hat, entfernt der Befehl und fragt danach "
                 "jedes Hilfsskript über seine eigene Regel. Antwortet eins nicht oder bricht der Lauf ab, stellt er "
                 "sie sofort wieder her. Regeln mit anderem Inhalt und Links bleiben stehen. Danach gehen eigene "
-                "Befehle mit sudo über Nodvard Deck nicht mehr, und bringt ein Update neue Hilfsskripte, haben die "
-                "Module dort erst nach dem nächsten Einrichten wieder root."
+                "Befehle mit sudo über Nodvard Deck nicht mehr. Neue Hilfsskripte nach einem Deck-Update kannst du "
+                "im Cockpit über „Hilfsskripte aktualisieren“ übernehmen."
             )
         else:
             notes.append(
@@ -1041,3 +1192,19 @@ def setup_record(
         "user": user, "actions": list(report.get("actions", [])), "files": dict(report.get("files", {})),
         "sudoers": sudoers, "legacy_sudoers": legacy, "removed_sudoers": removed,
     }
+
+
+def helper_update_record(stdout: str, *, user: str, helpers: Sequence[RootHelperFile]) -> dict[str, Any]:
+    """Dateiwächter-Bericht für die tatsächlich angebotenen Hilfsskript-Regeln."""
+    lines = set(stdout.splitlines())
+    installed = []
+    plain = []
+    for helper in helpers:
+        done = _helper_done(helper, sudo=True)
+        if f"{done} ohne Prüfsumme." in lines:
+            plain.append(helper.ext_id)
+        elif f"{done}." in lines:
+            installed.append(helper.ext_id)
+    return setup_record(
+        user, {"helpers": installed + plain, "plain_rules": plain}, sudo=True, helpers=helpers, full_sudo=False,
+    )

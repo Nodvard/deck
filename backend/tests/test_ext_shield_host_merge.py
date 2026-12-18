@@ -428,7 +428,7 @@ async def test_scan_with_exclusions_refuses_a_new_default_login_before_connectin
     target = await ctx.hosts.get("target")
     await defender.start_scans([target], "deep", paths=["/usr/share"], trigger="manual", wait=True)
 
-    [result] = await defender.list_scans(host=target.id)
+    [result] = await defender.list_scans(host=target.id, show_output=True)
     assert result["status"] == "error" and "SSH-Ziel" in result["error"]
     connect.assert_not_awaited()
     run.assert_not_awaited()

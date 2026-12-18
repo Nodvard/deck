@@ -21,6 +21,8 @@ from nodvard_sdk import CertificateMismatch
 from nodvard_sdk.errors import PermissionDenied
 from sqlalchemy import select
 
+from extension_test_support import enable_module
+
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 
 
@@ -575,7 +577,7 @@ async def _enable(client, db_session, test_settings) -> tuple[dict, FakePlex]:
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     headers = await _login(client)
-    enabled = await client.post(f"/api/v1/extensions/{EXT}/enable", headers=headers)
+    enabled = await enable_module(client, f"/api/v1/extensions/{EXT}/enable", headers=headers)
     assert enabled.status_code == 200, enabled.text
 
     fake = FakePlex()
@@ -699,6 +701,8 @@ async def test_connection_without_token_is_not_configured(client, db_session, te
 
     connection = _only(await _overview(client, headers))
     assert connection["state"] == "not_configured"
+    assert connection["libraries_hidden"] is None
+    assert connection["transcoding_count"] is None
     assert connection["message"] == "Für pl fehlt der Plex-Token. Unter Einstellungen → Erweiterungen → Plex eintragen."
     assert (connection["playbacks"], connection["playback_count"], connection["libraries"], connection["latest"]) == (None, None, None, None)
     rows = (await _widget(client, headers))["data"]
@@ -752,6 +756,7 @@ async def test_full_overview_shows_server_playbacks_libraries_and_new_media(clie
     assert (connection["name"], connection["url"], connection["state"], connection["message"]) == ("pl", BASE, "ok", None)
     assert (connection["server_name"], connection["version"], connection["problems"]) == ("Heimkino", "1.41.3.9314-a0bfb8370", [])
     assert connection["playback_count"] == 2
+    assert connection["libraries_hidden"] == 0
     assert [(p["user"], p["title"], p["transcoding"], p["paused"], p["progress_percent"]) for p in connection["playbacks"]] == [
         ("anna", "Der Beispielfilm", False, False, 25), ("ben", "Der Besuch", True, True, 33),
     ]
@@ -881,6 +886,31 @@ async def test_widget_shows_at_most_ten_rows_and_says_how_many_playbacks_are_mis
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("display", ["overview", "widget"])
+async def test_transcoding_beyond_the_playback_limit_is_counted(client, db_session, test_settings, display):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    fake.sessions = _sessions(
+        *[_session(f"u{i:03d}", f"Film {i}") for i in range(50)],
+        _session("u050", "Film 50", transcode={"videoDecision": "transcode"}),
+    )
+    body = await _overview(client, headers)
+    connection = _only(body)
+    assert connection["playback_count"] == 51
+    assert len(connection["playbacks"]) == 50
+    assert not any(p["transcoding"] for p in connection["playbacks"])
+    if display == "overview":
+        assert body["summary"] == {"connections": 1, "playing": 51, "transcoding": 1}
+        assert connection["transcoding_count"] == 1
+    else:
+        widget = await _widget(client, headers)
+        assert "51 Wiedergaben (1 transkodiert)" in widget["data"][-1]["subtitle"]
+        assert widget["meta"] == {"connections": 1, "playing": 51, "transcoding": 1}
+        assert len(widget["data"]) == 10
+        assert widget["data"][-2]["title"] == "… und 43 weitere Wiedergaben"
+
+
+@pytest.mark.asyncio
 async def test_widget_with_many_connections_stays_within_ten_rows(client, db_session, test_settings):
     headers, _ = await _enable(client, db_session, test_settings)
     await _configure(client, headers, *[_connection(f"pl{i}") for i in range(7)])
@@ -985,11 +1015,12 @@ async def test_a_library_without_a_total_has_no_number(client, db_session, test_
 
 
 @pytest.mark.asyncio
-async def test_at_most_thirty_libraries_are_listed_and_counted_a_few_at_a_time(client, db_session, test_settings):
+@pytest.mark.parametrize("total", [30, 31, 40])
+async def test_at_most_thirty_libraries_are_listed_and_counted_a_few_at_a_time(client, db_session, test_settings, total):
     assert (plex_client.MAX_LIBRARIES, plex_client.COUNT_PARALLEL) == (30, 4)
     headers, fake = await _enable(client, db_session, test_settings)
     await _configure(client, headers, _connection())
-    fake.sections = _container(Directory=[{"key": str(n), "type": "movie", "title": f"Bibliothek {n}"} for n in range(1, 41)])
+    fake.sections = _container(Directory=[{"key": str(n), "type": "movie", "title": f"Bibliothek {n}"} for n in range(1, total + 1)])
     running = peak = 0
 
     async def count(request: httpx.Request) -> httpx.Response:
@@ -1000,12 +1031,13 @@ async def test_at_most_thirty_libraries_are_listed_and_counted_a_few_at_a_time(c
         running -= 1
         return httpx.Response(200, json=_container(size=0, totalSize=int(request.url.path.split("/")[3])))
 
-    for n in range(1, 41):
+    for n in range(1, total + 1):
         fake.overrides[f"/library/sections/{n}/all"] = count
     connection = _only(await _overview(client, headers))
     assert [lib["count"] for lib in connection["libraries"]] == list(range(1, 31))
     assert len([p for p in fake.paths() if p.startswith("/library/sections/")]) == 30
     assert 1 < peak <= 4
+    assert connection["libraries_hidden"] == total - 30
 
 
 @pytest.mark.asyncio
@@ -1848,7 +1880,7 @@ def test_openapi_describes_the_overview_with_typed_fields():
     assert set(schema["properties"]) == {"connections", "summary"}
     assert set(schema["$defs"]) >= {"Connection", "LatestItem", "Library", "Playback", "Summary"}
     assert set(schema["$defs"]["Connection"]["properties"]) == {
-        "name", "url", "state", "message", "server_name", "version", "playback_count", "playbacks", "libraries", "latest", "problems",
+        "name", "url", "state", "message", "server_name", "version", "playback_count", "transcoding_count", "playbacks", "libraries", "libraries_hidden", "latest", "problems",
     }
     media = {"title", "kind", "series", "season", "episode", "artist", "year"}
     assert set(schema["$defs"]["Playback"]["properties"]) == media | {"user", "device", "client", "play_method", "transcoding", "progress_percent", "paused"}

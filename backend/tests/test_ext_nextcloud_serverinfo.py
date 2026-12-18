@@ -22,6 +22,8 @@ from nodvard_deck.services import extensions as extensions_service
 from nodvard_sdk.errors import PermissionDenied
 from sqlalchemy import select
 
+from extension_test_support import enable_module
+
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 
 
@@ -317,6 +319,7 @@ async def test_token_is_sent_as_nc_token_header_and_never_as_basic_login():
     assert request.headers["NC-Token"] == TOKEN
     assert "Authorization" not in request.headers, "mit Token keine Basic-Anmeldung"
     assert request.headers["OCS-APIRequest"] == "true" and request.headers["Accept"] == "application/json"
+    assert request.headers["Accept-Encoding"] == "identity"
     assert http.insecure == [True]
 
 
@@ -432,6 +435,20 @@ async def test_an_answer_that_is_not_the_info_of_the_app_is_unexpected(response)
     assert error.state == "error"
     assert str(error).startswith("Unerwartete Antwort der Nextcloud:")
     assert "melde dich an" not in str(error)
+
+
+@pytest.mark.asyncio
+async def test_encoded_answer_is_rejected_before_reading_the_body():
+    read = False
+
+    async def body():
+        nonlocal read
+        read = True
+        yield b""
+
+    error = await _failure(lambda r: httpx.Response(200, headers={"Content-Encoding": "gzip"}, content=body()))
+    assert not read
+    assert "komprimiert" in str(error)
 
 
 @pytest.mark.asyncio
@@ -648,7 +665,7 @@ async def _enable(client, db_session, test_settings) -> tuple[dict, FakeNextclou
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     headers = await _login(client)
-    enabled = await client.post(f"/api/v1/extensions/{EXT}/enable", headers=headers)
+    enabled = await enable_module(client, f"/api/v1/extensions/{EXT}/enable", headers=headers)
     assert enabled.status_code == 200, enabled.text
 
     fake = FakeNextcloud()
@@ -999,13 +1016,23 @@ async def _viewer(client, headers) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_refresh_by_a_viewer_does_not_log_in_again_during_the_pause(client, db_session, test_settings):
+@pytest.mark.parametrize("encoded_status", [None, 401, 403])
+async def test_refresh_by_a_viewer_does_not_log_in_again_during_the_pause(client, db_session, test_settings, encoded_status):
     headers, fake = await _enable(client, db_session, test_settings)
     await _configure(client, headers, password="falsch-falsch")
     viewer = await _viewer(client, headers)
     service = _service()
     now = [5000.0]
     service._clock = lambda: now[0]
+    read = False
+
+    async def body():
+        nonlocal read
+        read = True
+        yield b""
+
+    if encoded_status is not None:
+        fake.override = lambda request: httpx.Response(encoded_status, headers={"Content-Encoding": "gzip"}, content=body())
 
     assert (await _serverinfo(client, viewer, "?refresh=true"))["state"] == "auth_failed"
     for _ in range(5):
@@ -1016,6 +1043,8 @@ async def test_refresh_by_a_viewer_does_not_log_in_again_during_the_pause(client
     now[0] = 5000.0 + nc_service.AUTH_FAILED_TTL_S + 1
     assert (await _serverinfo(client, viewer, "?refresh=true"))["state"] == "auth_failed"
     assert len(fake.requests) == 2, "nach der Frist wird wieder gefragt"
+    if encoded_status is not None:
+        assert not read
 
 
 @pytest.mark.asyncio

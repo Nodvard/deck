@@ -78,6 +78,7 @@ it.each([200, 502])("behält die Serverkacheln bei unverändertem Info-Status %i
     ]));
     if (url.endsWith("/health")) return new Response(JSON.stringify({ data: [] }));
     if (url.endsWith("/live")) return new Response(JSON.stringify(LIVE));
+    if (url.endsWith("/service-watch")) return new Response(JSON.stringify({ units: [], enabled: true, interval_min: 2 }));
     return new Response(JSON.stringify(status === 200 ? INFO : { detail: "SSH-Verbindung fehlgeschlagen" }), { status });
   });
   vi.stubGlobal("fetch", fetch);

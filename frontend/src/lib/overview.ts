@@ -50,6 +50,19 @@ export interface HostOut {
   gone_since?: string | null;
   /** Die volle sudo-Regel ist hier gewollt; „Verbindung prüfen“ rät dann nicht, sie zu entfernen. Fehlt bei älteren Kernen. */
   sudo_full_wanted?: boolean;
+  /** Von einem gekoppelten Nodvard-OS-Gerät gemeldeter Update-Zustand. */
+  os_update?: OsUpdateState | null;
+}
+
+export interface OsUpdateState {
+  current_version: string;
+  available_update: { version: string } | null;
+  last_update_attempt: {
+    at: string;
+    result: string;
+    version: string | null;
+    message: string | null;
+  } | null;
 }
 
 export interface MetricsOut {
@@ -136,12 +149,14 @@ export interface OverviewOut {
     failed_names: string[];
     /** Verbindungen, die nicht antworten: zählen nicht in `total`. */
     unreachable_names: string[];
+    coverage_notes?: string[];
   } | null;
   pending_actions: number;
   unread_notifications: number;
   attention: { id: string; ts: string; severity: string; title: string; source_ext_id: string | null }[];
   /** Server, die neu eingerichtet werden sollten: sudo führt dort Hilfsskripte aus, aber welche fehlen oder sind veraltet. */
   helper_hints?: HelperHint[];
+  helper_update_attempts_remaining?: number | null;
   /** Proxys aus dem Heimnetz, die nicht als vertrauenswürdig eingetragen sind (letzte 7 Tage). */
   untrusted_proxies?: UntrustedProxy[];
   /** Alte Umgebungsvariablen, die nicht mehr gelesen werden. Nur für den Inhaber. */
@@ -193,12 +208,21 @@ export function proxyHintText(addresses: string[]): string {
   return `Anmeldungen kommen über Proxys (${list}), die nicht eingetragen sind. Ohne Eintrag sieht Nodvard Deck die echten Adressen nicht.`;
 }
 
+export interface HelperUpdateTarget {
+  address: string;
+  port: number;
+  known_keys: Record<string, string>;
+  credential_id?: string | null;
+  username?: string | null;
+}
+
 export interface HelperHint {
   host_id: string;
   host_name: string;
   /** Anzeigenamen der Module, deren Skript fehlt oder veraltet ist. */
   modules: string[];
   checked_at: string;
+  update_target?: HelperUpdateTarget | null;
   /** Keine volle sudo-Regel: Diese Module haben dort gerade gar kein root. Fehlt bei älteren Servern. */
   without_root?: boolean;
   /** Module aus `modules`, die ihr veraltetes Skript weiter aufrufen und dort root haben. */
@@ -207,6 +231,7 @@ export interface HelperHint {
   no_fallback?: string[];
   /** Die volle sudo-Regel ist dort nicht nötig, die Hilfsskripte reichen; `modules` kann dann leer sein. */
   full_rule_removable?: boolean;
+  example_note?: string | null;
 }
 
 /** Blendet den Hinweis für einen Server aus, bis sich die fehlenden Skripte ändern. */
@@ -226,6 +251,7 @@ const FULL_RULE_NOT_NEEDED = "die volle sudo-Regel ist dort nicht nötig, die Hi
 
 /** „… damit Nodvard Shield und Server-Zustand mit engen Rechten laufen“, ohne volle Regel „… sonst haben … kein root“. */
 export function helperHintText(hint: HelperHint): string {
+  if (hint.example_note) return `${hint.host_name}: ${hint.example_note}`;
   if (!hint.modules.length) return `${hint.host_name}: ${FULL_RULE_NOT_NEEDED}`;
   const text = staleHintText(hint);
   return hint.full_rule_removable ? `${text}; ${FULL_RULE_NOT_NEEDED}` : text;
@@ -240,7 +266,7 @@ export function helperHintTarget(hint: HelperHint): string {
 }
 
 function staleHintText(hint: HelperHint): string {
-  const start = `${hint.host_name}: Server neu einrichten`;
+  const start = `${hint.host_name}: Hilfsskripte aktualisieren`;
   const noRootText = (names: string[]) => `sonst ${names.length === 1 ? "hat" : "haben"} ${joinNames(names)} dort kein root`;
   if (!hint.without_root) {
     // Mit voller Regel fehlt root nur einem Modul, das ohne sein Skript nicht auf sie ausweicht.

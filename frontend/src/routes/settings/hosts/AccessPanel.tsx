@@ -13,7 +13,7 @@ import { Badge, Button, NoticeLine, inputClass, type Notice } from "../ui";
 import { ConnectionCheck } from "./ConnectionCheck";
 import { FormField } from "./FormField";
 import { SetupCommand } from "./SetupCommand";
-import { useEditionStore, productText } from "../../../state/edition";
+import { productText, useEdition } from "../../../state/edition";
 
 type Mode = "generate" | "password" | "paste";
 
@@ -43,6 +43,7 @@ function NewAccessForm({
   onCreated: (credential: CredentialOut, notice: string) => void;
   onCancel: () => void;
 }) {
+  const edition = useEdition();
   // Neue Zugänge schlagen „nodvard“ vor. Bestehende behalten ihren Benutzer (oft „lattice“); der Standardwert der API
   // bleibt „lattice“, darum schickt das Formular den Namen immer mit.
   const [username, setUsername] = useState(mode === "generate" ? DEFAULT_KEY_USER : "");
@@ -100,7 +101,7 @@ function NewAccessForm({
           label={mode === "generate" ? "Benutzer auf dem Server" : "Benutzer"}
           hint={
             mode === "generate"
-              ? (useEditionStore.getState().edition.choose_modules
+              ? (edition.choose_modules
                 ? productText("Ein eigener Benutzer nur für Nodvard Deck. Er wird angelegt, falls es ihn noch nicht gibt. Bei Proxmox-Knoten „root“ nehmen. Ältere Zugänge heißen vielleicht noch „lattice“, sie laufen unverändert weiter.")
                 : "Ein eigener Benutzer nur für Nodvard Dock. Er wird angelegt, falls es ihn noch nicht gibt.")
               : "Ein Benutzer, der auf dem Server schon existiert."
@@ -184,14 +185,18 @@ function CredentialRow({
   onChanged: () => Promise<void>;
   onNotice: (n: Notice) => void;
 }) {
+  const edition = useEdition();
   const [busy, setBusy] = useState<"delete" | "default" | null>(null);
 
   async function remove() {
     const left = credential.kind === "ssh_key"
       ? "Auf dem Server bleibt der Schlüssel eingetragen, bei Bedarf dort aus ~/.ssh/authorized_keys entfernen."
       : "Auf dem Server ändert sich dadurch nichts.";
+    const impact = edition.choose_modules
+      ? "Terminal, Updates und Überwachung erreichen den Server dann nicht mehr."
+      : "Die Docker-Verwaltung erreicht den Server dann nicht mehr.";
     const ok = await confirmDialog(
-      `SSH-Zugang für „${host.display_name}“ löschen? Terminal, Updates und Überwachung erreichen den Server dann nicht mehr. ${left}`,
+      `SSH-Zugang für „${host.display_name}“ löschen? ${impact} ${left}`,
       { danger: true, confirmLabel: "Löschen" },
     );
     if (!ok) return;
@@ -283,6 +288,7 @@ export function AccessPanel({
   /** Dazu „Volle sudo-Regel entfernen“ ankreuzen (Hinweis in der Übersicht). */
   dropFullRule?: boolean;
 }) {
+  const { product_name: product } = useEdition();
   const queryClient = useQueryClient();
   const ssh = credentials.filter(isSshCredential);
   const hasDefault = ssh.some((c) => c.is_default);
@@ -331,7 +337,7 @@ export function AccessPanel({
       {noAccess && (
         <>
           <p className="mb-4 text-sm text-white/65">
-            Noch kein Zugang hinterlegt. Am einfachsten: {productText("Nodvard Deck")} erzeugt einen eigenen Schlüssel nur für diesen Server.
+            Noch kein Zugang hinterlegt. Am einfachsten: {product} erzeugt einen eigenen Schlüssel nur für diesen Server.
           </p>
           <ModeButtons onPick={setMode} />
         </>

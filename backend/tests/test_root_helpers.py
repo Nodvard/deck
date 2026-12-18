@@ -131,6 +131,13 @@ def test_a_bad_file_gives_no_helper_and_a_warning(tmp_path, caplog, text, case):
     assert len(_rejections(caplog)) == 1, case
 
 
+@pytest.mark.parametrize("extra", [0, 1])
+def test_helper_size_limit_in_bytes(tmp_path, extra):
+    raw = GOOD.encode("ascii")
+    _write_ext(tmp_path, "helper-ext", text=raw + b"#" * (MAX_HELPER_BYTES - len(raw) - 1 + extra) + b"\n")
+    assert (read_root_helper(_found(tmp_path)) is not None) == (extra == 0)
+
+
 def test_a_missing_file_gives_no_helper(tmp_path, caplog):
     _write_ext(tmp_path, "helper-ext", text=None)
     assert read_root_helper(_found(tmp_path)) is None
@@ -180,6 +187,7 @@ async def _boot(db_session, settings) -> None:
     await extensions_service.discover_and_sync(db_session, settings)
     for record in (await db_session.execute(select(ExtensionRecord))).scalars():
         record.state = "enabled"
+        record.granted_permissions = list(record.manifest["permissions"])
     await db_session.commit()
     await extensions_service.load_enabled_from_registry(app, db_session, settings)
     await db_session.commit()

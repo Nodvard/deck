@@ -225,7 +225,10 @@ async def test_overview_aggregates_services_backups_approvals_and_warnings(clien
     body = r.json()
     assert [s["name"] for s in body["services"]] == ["grafana", "alt"], "laufende zuerst, Fehlerkacheln raus"
     assert body["services_running"] == 1
-    assert body["backups"] == {"total": 4, "ok": 2, "failed": 1, "running": 0, "unknown": 1, "failed_names": ["docker"], "unreachable_names": []}
+    assert body["backups"] == {
+        "total": 4, "ok": 2, "failed": 1, "running": 0, "unknown": 1,
+        "failed_names": ["docker"], "unreachable_names": [], "coverage_notes": [],
+    }
     assert body["pending_actions"] == 1
     assert body["unread_notifications"] == 2
     assert [a["title"] for a in body["attention"]] == ["Datenträger auf pve2: SMART: FAILED"], "nur Warnungen/Kritisches"
@@ -272,7 +275,7 @@ async def test_unreachable_backup_connection_is_a_warning_not_a_job(client):
     # Die Platzhalterzeile zaehlt weder als Job noch als "unbekannter" Lauf.
     assert body["backups"] == {
         "total": 2, "ok": 1, "failed": 0, "running": 0, "unknown": 1,
-        "failed_names": [], "unreachable_names": ["pve1"],
+        "failed_names": [], "unreachable_names": ["pve1"], "coverage_notes": [],
     }
 
 
@@ -288,6 +291,36 @@ async def test_backups_with_only_unreachable_connections_still_show_a_summary(cl
     assert body["backups"]["total"] == 0
     assert body["backups"]["unknown"] == 0
     assert body["backups"]["unreachable_names"] == ["pve1", "pve2"]
+
+
+@pytest.mark.asyncio
+async def test_backup_summary_reports_incomplete_jobs(client):
+    token = await _bootstrap_owner(client)
+    get_extension_runtime().capabilities.provide("fake-backups", BackupProvider, _BackupsWithDeadConnection([
+        {"name": "VM 100", "last_status": "ok", "coverage_note": "Unvollständig, 1 von 2"},
+    ]))
+
+    body = (await client.get("/api/v1/overview", headers=_auth_header(token))).json()
+    assert body["backups"]["ok"] == body["backups"]["total"] == 1
+    assert body["backups"]["coverage_notes"] == ["VM 100: Unvollständig, 1 von 2"]
+
+
+@pytest.mark.asyncio
+async def test_backup_summary_limits_repeated_coverage_notes(client):
+    token = await _bootstrap_owner(client)
+    get_extension_runtime().capabilities.provide("fake-backups", BackupProvider, _BackupsWithDeadConnection([
+        {"name": f"VM {i}", "connection": "lab", "last_status": "ok",
+         "coverage_note": "Teilstand", "task_coverage_note": "Teilstand"}
+        for i in range(200)
+    ] + [
+        {"connection": f"labor-{i}", "last_status": "ok", "coverage_note": f"Hinweis {i}"}
+        for i in range(8)
+    ]))
+
+    response = await client.get("/api/v1/overview", headers=_auth_header(token))
+    summary = response.json()["backups"]
+    assert summary["total"] == summary["ok"] == 208
+    assert summary["coverage_notes"] == ["lab: Teilstand", *(f"labor-{i}: Hinweis {i}" for i in range(4))]
 
 
 @pytest.mark.asyncio

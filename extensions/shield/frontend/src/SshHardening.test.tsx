@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SshHardening } from "./SshHardening";
+import { ROOT_ACCESS_MESSAGE } from "./ServerSetupLink";
 
 const propose = vi.hoisted(() => vi.fn());
 vi.mock("./api", async (original) => ({ ...await original<typeof import("./api")>(), proposeAndApprove: propose }));
@@ -21,6 +22,16 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 describe("SSH-Härtung", () => {
+  it.each([false, true])("sperrt bei einem Rechtefehler Änderungen (Härtungsdatei vorhanden: %s)", async (managed) => {
+    Object.assign(state, { error: ROOT_ACCESS_MESSAGE, managed });
+    render(<SshHardening hostId="h1" canManage />);
+    expect(await screen.findByText(ROOT_ACCESS_MESSAGE)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Zugang einrichten" })).toHaveAttribute("href", "/settings/hosts");
+    expect(screen.getByText("SSH: Zustand unbekannt")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "SSH härten" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Härtung zurücknehmen" })).not.toBeInTheDocument();
+  });
+
   it("sperrt Passwortzugänge und führt zum Hinterlegen eines Schlüssels", async () => {
     state.has_key = false;
     state.authorized = false;
@@ -133,6 +144,17 @@ describe("SSH-Härtung", () => {
     expect(await screen.findByText("SSH: gehärtet")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Härtung zurücknehmen" }));
     await waitFor(() => expect(propose).toHaveBeenCalledWith(expect.any(String), { mode: "off", credential_id: "c1", key_credential_id: "c1" }, "high", expect.any(AbortSignal)));
+  });
+
+  it("sperrt die Härtung ohne systemd", async () => {
+    Object.assign(state, { apply_blocked: "SSH-Härtung ist nur mit systemd verfügbar." });
+    render(<SshHardening hostId="h1" canManage />);
+
+    expect(await screen.findByText(/nur mit systemd verfügbar/)).toBeInTheDocument();
+    const apply = screen.getByRole("button", { name: "SSH härten" });
+    expect(apply).toBeDisabled();
+    fireEvent.click(apply);
+    expect(propose).not.toHaveBeenCalled();
   });
 
   it("meldet einen nicht lesbaren Zustand und sperrt die Änderung", async () => {

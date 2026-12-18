@@ -6,7 +6,7 @@ import asyncio
 import secrets
 import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -241,11 +241,14 @@ async def _load_host_key_policy(
 
 async def connect(
     session: AsyncSession | None, target: ConnectionTarget, *, connect_timeout_s: float = 10.0, tofu: bool = True,
-    key_only: bool = False,
+    key_only: bool = False, pinned_fingerprints: dict[str, str] | None = None,
 ) -> asyncssh.SSHClientConnection:
     """Baut eine gepinnte Verbindung auf; ohne TOFU scheitert ein unbekannter Schlüssel vor der Anmeldung.
-    Mit `session=None` liegen DB-Zugriffe außerhalb des Netzaufrufs."""
-    if session is None:
+    Mit `session=None` liegen DB-Zugriffe außerhalb des Netzaufrufs. `pinned_fingerprints` legt die Schlüssel fest,
+    überspringt den DB-Zugriff und schaltet TOFU aus."""
+    if pinned_fingerprints is not None:
+        known, allow_tofu = pinned_fingerprints, False
+    elif session is None:
         async with session_scope() as read_session:
             known, allow_tofu = await _load_host_key_policy(read_session, target, tofu=tofu)
     else:
@@ -320,10 +323,10 @@ async def connect(
             error.fingerprint = holder[0].offered_fingerprint
         raise error from exc
 
-    client = holder[0]
-    if client.offered_type is not None and client.offered_type not in known:
-        if session is None:
-            try:
+    try:
+        client = holder[0]
+        if client.offered_type is not None and client.offered_type not in known:
+            if session is None:
                 async with session_scope() as write_session:
                     if target.generation is not None and get_ssh_pool().generation(target.host_id) != target.generation:
                         raise SshTargetChanged(_TARGET_CHANGED_TEXT)
@@ -340,11 +343,13 @@ async def connect(
                         await _remember_fingerprint(
                             write_session, target.host_id, client.offered_type, client.offered_fingerprint or "",
                         )
-            except BaseException:
-                await _close_quietly(conn)
-                raise
-        else:
-            await _remember_fingerprint(session, target.host_id, client.offered_type, client.offered_fingerprint or "")
+            else:
+                await _remember_fingerprint(
+                    session, target.host_id, client.offered_type, client.offered_fingerprint or "",
+                )
+    except BaseException:
+        conn.close()
+        raise
 
     return conn
 
@@ -411,6 +416,7 @@ class _Retired:
     host_id: str
     conn: asyncssh.SSHClientConnection
     handle: asyncio.TimerHandle | None = None
+    stalled: bool = False
 
 
 async def _close_quietly(conn: asyncssh.SSHClientConnection) -> None:
@@ -438,6 +444,7 @@ async def _store_retry(session: AsyncSession | None, host_id: str, state: ssh_re
 
 
 type _PoolKey = tuple[str, str] | tuple[str, str, str, int, str, tuple[tuple[str, str], ...]]
+_RETIRE_GRACE_S = 900.0
 
 
 class SshPool:
@@ -445,6 +452,7 @@ class SshPool:
 
     def __init__(self) -> None:
         self._connections: dict[_PoolKey, asyncssh.SSHClientConnection] = {}
+        self._dedicated: dict[asyncssh.SSHClientConnection, str] = {}
         # Eine Sperre je (Host, Zugangsdaten): ein nicht erreichbarer Host hält seine bis zum Connect-Timeout,
         # das darf Verbindungen zu anderen Hosts nicht aufhalten.
         self._locks: dict[_PoolKey, asyncio.Lock] = {}
@@ -461,13 +469,15 @@ class SshPool:
         *,
         credential_id: str,
         connect_timeout_s: float = 10.0,
+        close_with: ExitStack | None = None,
     ) -> asyncssh.SSHClientConnection:
+        """Mit `close_with` gehört die Verbindung allein dem Aufrufer und endet mit dessen Aufruf."""
         key: _PoolKey = (target.host_id, credential_id)
         if target.pinned_fingerprints is not None:
             # Nur Verbindungen wiederverwenden, die mit genau diesem Ziel und diesen Pins aufgebaut wurden.
             key = (*key, target.address, target.port, target.username, target.pinned_fingerprints)
-        conn = self._connections.get(key)
-        if conn is not None and not conn.is_closed():
+        conn = self._connections.get(key) if close_with is None else None
+        if conn is not None and not conn.is_closed() and not _command_opens_stalled(conn):
             return conn  # Schnellweg: lebende Verbindung, keine Sperre nötig
         # Vor dem Warten auf die Sperre festhalten: wer mit einem alten `target` wartet, darf nach einem
         # drop_host() nicht mit diesem in den Pool.
@@ -476,8 +486,8 @@ class SshPool:
         lock = self._locks.setdefault(key, asyncio.Lock())
         async with lock, self._auth_locks.setdefault(target.host_id, asyncio.Lock()):
             # Erneut prüfen: ein paralleler Aufrufer kann die Verbindung inzwischen aufgebaut haben.
-            conn = self._connections.get(key)
-            if conn is not None and not conn.is_closed():
+            conn = self._connections.get(key) if close_with is None else None
+            if conn is not None and not conn.is_closed() and not _command_opens_stalled(conn):
                 return conn
             if self._generation.get(target.host_id, 0) != generation:
                 raise SshTargetChanged(_TARGET_CHANGED_TEXT)  # schon vor dem Aufbau veraltet
@@ -493,14 +503,28 @@ class SshPool:
             except SshAuthError:
                 await _store_retry(session, target.host_id, retry.failed())
                 raise
-            if retry.failures:
-                await _store_retry(session, target.host_id, ssh_retry.RetryState())
-            if self._generation.get(target.host_id, 0) != generation:
-                # drop_host() lief während des Aufbaus: `target` kann veraltet sein, nicht poolen und nicht herausgeben.
-                await _close_quietly(conn)
-                raise SshTargetChanged(_TARGET_CHANGED_TEXT)
-            self._connections[key] = conn
+            try:
+                if retry.failures:
+                    await _store_retry(session, target.host_id, ssh_retry.RetryState())
+                if self._generation.get(target.host_id, 0) != generation:
+                    raise SshTargetChanged(_TARGET_CHANGED_TEXT)
+                if close_with is None:
+                    old = self._connections.get(key)
+                    if old is not None and not old.is_closed():
+                        self._retire_connection(target.host_id, old, grace_s=_RETIRE_GRACE_S, stalled=True)
+                    self._connections[key] = conn
+                else:
+                    close_with.callback(self._abort_dedicated, conn)
+                    self._dedicated[conn] = target.host_id
+            except BaseException:
+                conn.close()
+                raise
             return conn
+
+    def _abort_dedicated(self, conn: asyncssh.SSHClientConnection) -> None:
+        if self._dedicated.pop(conn, None) is not None:
+            # Beim Abbruch kann die Bestätigung des Befehlskanals noch ausstehen.
+            conn.abort()
 
     async def reset_auth_retry(self, host_id: str) -> None:
         async with self._auth_locks.setdefault(host_id, asyncio.Lock()):
@@ -514,20 +538,32 @@ class SshPool:
         """Schließt alle Verbindungen zu `host_id` sofort, für alles, was Vertrauen oder Ziel ändert."""
         self._generation[host_id] = self._generation.get(host_id, 0) + 1
         conns = [self._connections.pop(k) for k in [k for k in self._connections if k[0] == host_id]]
+        for conn in [conn for conn, owner in self._dedicated.items() if owner == host_id]:
+            self._abort_dedicated(conn)
+            conns.append(conn)
         for retired in [r for r in self._retired if r.host_id == host_id]:
             self._retire_done(retired)
             conns.append(retired.conn)
         # Die Sperren bleiben bewusst: eine gelöschte ließe einen Wartenden und einen Neuen gleichzeitig verbinden.
         await asyncio.gather(*(_close_quietly(conn) for conn in conns))
 
-    def retire_host(self, host_id: str, grace_s: float = 900.0) -> None:
+    def retire_host(self, host_id: str, grace_s: float = _RETIRE_GRACE_S) -> None:
         """Nimmt die Verbindungen zu `host_id` aus dem Pool und schließt die alten erst nach `grace_s` Sekunden
         (kein `tail -f` reißt ab)."""
-        loop = asyncio.get_running_loop()
         for key in [k for k in self._connections if k[0] == host_id]:
-            retired = _Retired(host_id, self._connections.pop(key))
-            retired.handle = loop.call_later(grace_s, self._expire, retired)
-            self._retired.append(retired)
+            self._retire_connection(host_id, self._connections.pop(key), grace_s=grace_s)
+
+    def _retire_connection(
+        self, host_id: str, conn: asyncssh.SSHClientConnection, *, grace_s: float, stalled: bool = False,
+    ) -> None:
+        if stalled:
+            # Pro Server bleibt nur eine wegen hängender Kanalöffnungen abgelöste Verbindung offen.
+            previous = next((r for r in self._retired if r.host_id == host_id and r.stalled), None)
+            if previous is not None:
+                self._expire(previous)
+        retired = _Retired(host_id, conn, stalled=stalled)
+        retired.handle = asyncio.get_running_loop().call_later(grace_s, self._expire, retired)
+        self._retired.append(retired)
 
     def _retire_done(self, retired: _Retired) -> None:
         if retired.handle is not None:
@@ -542,6 +578,9 @@ class SshPool:
     async def close_all(self) -> None:
         conns = list(self._connections.values())
         self._connections.clear()
+        for conn in list(self._dedicated):
+            self._abort_dedicated(conn)
+            conns.append(conn)
         for retired in list(self._retired):
             self._retire_done(retired)
             conns.append(retired.conn)
@@ -631,6 +670,34 @@ class DisconnectedRun(tuple[int, str, str]):
     __slots__ = ()
 
 
+class CommandTimeout(TimeoutError):
+    def __init__(self, stdout: str, stderr: str) -> None:
+        super().__init__()
+        self.partial_output = stdout, stderr
+
+
+_MAX_PENDING_COMMAND_OPENS = 16
+_pending_command_opens: dict[int, dict[asyncio.Task, bool]] = {}
+
+
+def _command_opens_stalled(conn: asyncssh.SSHClientConnection) -> bool:
+    pending = _pending_command_opens.get(id(conn))
+    return pending is not None and len(pending) >= _MAX_PENDING_COMMAND_OPENS and all(
+        abandoned and not task.done() for task, abandoned in pending.items()
+    )
+
+
+class _AbortedCommand(asyncssh.SSHClientProcess[bytes]):
+    def __init__(self, error: asyncio.CancelledError | TimeoutError) -> None:
+        super().__init__()
+        self._error = error
+
+    def connection_made(self, channel: asyncssh.SSHClientChannel[bytes]) -> None:
+        super().connection_made(channel)
+        channel.abort()
+        raise self._error
+
+
 def _decode_command_output(output: bytes | str | None, *, terminal_controls: bool) -> str:
     if not isinstance(output, bytes):
         return output or ""
@@ -645,9 +712,37 @@ def _decode_command_output(output: bytes | str | None, *, terminal_controls: boo
         return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
 
+async def _run_limited(
+    process: asyncssh.SSHClientProcess[bytes], max_output_bytes: int,
+) -> tuple[int | None, bytes, bytes]:
+    remaining = max_output_bytes
+
+    async def read(stream: asyncssh.SSHReader[bytes]) -> bytes:
+        nonlocal remaining
+        output = bytearray()
+        while chunk := await stream.read(max(1, min(65536, remaining + 1))):
+            remaining -= len(chunk)
+            if remaining < 0:
+                raise ValueError(f"SSH-Ausgabe überschreitet {max_output_bytes} Byte.")
+            output.extend(chunk)
+        return bytes(output)
+
+    readers = [asyncio.create_task(read(stream)) for stream in (process.stdout, process.stderr)]
+    try:
+        stdout, stderr = await asyncio.gather(*readers)
+        await process.wait_closed()
+        return process.exit_status, stdout, stderr
+    finally:
+        process.close()
+        for reader in readers:
+            reader.cancel()
+        await asyncio.gather(*readers, return_exceptions=True)
+
+
 async def run(
-    conn: asyncssh.SSHClientConnection, command: str, *, timeout_s: float = 60.0, stdin: bytes | None = None,
-    posix_shell: bool = True, terminal_controls: bool = False,
+    conn: asyncssh.SSHClientConnection, command: str, *, timeout_s: float | None = 60.0, stdin: bytes | None = None,
+    posix_shell: bool = True, terminal_controls: bool = False, deadline: float | None = None,
+    max_output_bytes: int | None = None,
 ) -> tuple[int, str, str]:
     """Führt ein lesendes Kommando ohne Nebenwirkung aus und liefert `(exit_code, stdout, stderr)`, nach `stdin` folgt
     EOF; über `INLINE_COMMAND_MAX` Byte geht es bei `posix_shell` über die Standardeingabe, mit eigener Eingabe gibt es
@@ -658,30 +753,91 @@ async def run(
             # Die Eingabe gehört dem Befehl, er müsste also auf die Befehlszeile.
             raise CommandTooLong(size)
         command, stdin = stdin_command(command)
+    if max_output_bytes is not None and max_output_bytes < 0:
+        raise ValueError("Die Obergrenze für die SSH-Ausgabe darf nicht negativ sein.")
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    if timeout_s is not None:
+        command_deadline = now + timeout_s
+        deadline = command_deadline if deadline is None else min(deadline, command_deadline)
+    if deadline is not None and now >= deadline:
+        raise TimeoutError
+
+    pending = _pending_command_opens.get(id(conn))
+    if pending is not None and len(pending) >= _MAX_PENDING_COMMAND_OPENS:
+        raise SshTimeout("Zu viele SSH-Kanäle warten auf Bestätigung. Bitte später erneut versuchen.")
+
+    caller = asyncio.current_task()
+    cancel_count = caller.cancelling() if caller is not None else 0
     # `encoding=None`: bei abweichenden Standard-Kodierungen von Client und Server wirft der Server einen unbehandelten
     # `TypeError`, und die ganze Verbindung fällt mit "Connection lost", nicht nur der Kanal. Rohe Bytes und
     # explizites Dekodieren sind robuster als auf übereinstimmende Kodierungen fremder Server zu bauen.
-    # asyncssh schreibt `input` samt EOF nur, wenn es nicht leer ist; leere Daten bekommen deshalb `DEVNULL` (sofort
-    # EOF), sonst wartet ein lesender Prozess bis zur Zeitgrenze.
-    redirect: dict[str, Any] = {}
-    if stdin is not None:
-        redirect = {"input": stdin} if stdin else {"stdin": asyncssh.DEVNULL}
+    process: asyncssh.SSHClientProcess[bytes] | None = None
+    abandoned = False
+
+    def make_process() -> asyncssh.SSHClientProcess[bytes]:
+        # AsyncSSH ruft die Factory zwischen Kanalbestätigung und Befehlsversand auf.
+        nonlocal process
+        if abandoned or (caller is not None and caller.cancelling() > cancel_count):
+            return _AbortedCommand(asyncio.CancelledError())
+        if deadline is not None and loop.time() >= deadline:
+            return _AbortedCommand(TimeoutError())
+        process = asyncssh.SSHClientProcess()
+        return process
+
+    def finish_opening(task: asyncio.Task) -> None:
+        del pending[task]
+        if not pending:
+            del _pending_command_opens[id(conn)]
+        if not task.cancelled():
+            task.exception()
+
+    # Auch ein abgebrochener Aufruf belegt den Platz bis zum Ende des Kanalaufbaus.
+    opening = asyncio.create_task(conn.create_session(make_process, command, encoding=None, env={"TERM": "dumb"}))
+    pending = _pending_command_opens.setdefault(id(conn), {})
+    pending[opening] = False
+    opening.add_done_callback(finish_opening)
     try:
-        result = await asyncio.wait_for(
-            conn.run(command, check=False, encoding=None, env={"TERM": "dumb"}, **redirect), timeout=timeout_s
-        )
+        async with asyncio.timeout_at(deadline):
+            channel, running = await asyncio.shield(opening)
+            if stdin is not None:
+                if stdin:
+                    channel.write(stdin)
+                channel.write_eof()
+            if max_output_bytes is None:
+                result = await running.wait()
+                status, stdout, stderr = result.exit_status, result.stdout, result.stderr
+            else:
+                status, stdout, stderr = await _run_limited(running, max_output_bytes)
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        if process is None:
+            # Erst nach der Bestätigung steht die Kanalnummer des Servers für den Abbruch fest.
+            abandoned = True
+            if not opening.done():
+                pending[opening] = True
+        else:
+            opening.cancel()
+            process.channel.abort()
+            if isinstance(exc, TimeoutError) and max_output_bytes is None:
+                stdout, stderr = process.collect_output()
+                if stdout or stderr:
+                    raise CommandTimeout(
+                        _decode_command_output(stdout, terminal_controls=terminal_controls),
+                        _decode_command_output(stderr, terminal_controls=terminal_controls),
+                    ) from exc
+        raise
     except asyncssh.ChannelOpenError as exc:
         # AsyncSSH meldet auch einen Verbindungsabbruch beim Kanalaufbau als ChannelOpenError.
         if conn.is_closed():
             raise asyncssh.ConnectionLost(exc.reason, exc.lang) from exc
         raise
     output = (
-        result.exit_status if result.exit_status is not None else -1,
-        _decode_command_output(result.stdout, terminal_controls=terminal_controls),
-        _decode_command_output(result.stderr, terminal_controls=terminal_controls),
+        status if status is not None else -1,
+        _decode_command_output(stdout, terminal_controls=terminal_controls),
+        _decode_command_output(stderr, terminal_controls=terminal_controls),
     )
     # AsyncSSH meldet ein Exit-Signal als Status -1 und einen Kanal ohne Status als None.
-    if result.exit_status is None and conn.is_closed():
+    if status is None and conn.is_closed():
         return DisconnectedRun(output)
     return output
 

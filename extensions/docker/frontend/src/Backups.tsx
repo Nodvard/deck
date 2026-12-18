@@ -17,6 +17,7 @@ interface Backup {
 interface BackupList { backups: Backup[]; folder: string | null; error: string | null; note?: string | null; busy?: string | null }
 
 const WAITING = "Vorgeschlagen. Es fehlt noch die Freigabe durch einen Admin, siehe „Aktionen“.";
+const MAX_RESTORE_VOLUMES = 256;
 
 function named(names: string[], one: string, many: string): string {
   return `${names.join(", ")} ${names.length === 1 ? one : many}`;
@@ -48,7 +49,10 @@ export function BackupsPanel({ hostId, project, onDone }: { hostId: string; proj
       .then((body) => {
         if (controller.signal.aborted) return;
         setList(body);
-        setChosen(Object.fromEntries(body.backups.map((b) => [b.stamp, b.volumes.filter((v) => v.restorable).map((v) => v.name)])));
+        setChosen(Object.fromEntries(body.backups.map((b) => {
+          const names = b.volumes.filter((v) => v.restorable).map((v) => v.name);
+          return [b.stamp, names.length <= MAX_RESTORE_VOLUMES ? names : []];
+        })));
       })
       .catch((err: unknown) => { if (!controller.signal.aborted) setError(errorMessage(err)); });
     return () => controller.abort();
@@ -99,6 +103,9 @@ export function BackupsPanel({ hostId, project, onDone }: { hostId: string; proj
       question += ` ${named(gaps, "ist nicht in dieser Sicherung und bleibt", "sind nicht in dieser Sicherung und bleiben")} auf dem heutigen Stand; `
         + "die Daten der Dienste passen danach vielleicht nicht zusammen.";
     }
+    if (backup.volumes.filter((v) => v.restorable).length > MAX_RESTORE_VOLUMES) {
+      question += " Die übrigen Volumes bleiben auf dem heutigen Stand, bis du sie separat zurückspielst.";
+    }
     void send(`${encodeURIComponent(backup.stamp)}/restore`, { volumes }, question, "Zurückspielen", true);
   }
 
@@ -131,6 +138,7 @@ export function BackupsPanel({ hostId, project, onDone }: { hostId: string; proj
           const picked = chosen[backup.stamp] ?? [];
           const unfinished = backup.unfinished ?? [];
           const gaps = notContained(backup);
+          const restorable = backup.volumes.filter((v) => v.restorable).length;
           return (
             <li key={backup.stamp} className="flex flex-col gap-1 rounded border border-white/10 p-2" data-testid={`backup-${backup.stamp}`}>
               <p className="font-medium">{when(backup.at)}</p>
@@ -138,7 +146,8 @@ export function BackupsPanel({ hostId, project, onDone }: { hostId: string; proj
                 {backup.volumes.map((v) => (
                   <li key={v.name} className="flex flex-wrap items-center gap-2">
                     {v.restorable ? (
-                      <input type="checkbox" aria-label={`${v.name} zurückspielen`} checked={picked.includes(v.name)} disabled={busy}
+                      <input type="checkbox" aria-label={`${v.name} zurückspielen`} checked={picked.includes(v.name)}
+                        disabled={busy || (picked.length >= MAX_RESTORE_VOLUMES && !picked.includes(v.name))}
                         onChange={(e) => setChosen((all) => ({
                           ...all, [backup.stamp]: e.target.checked ? [...picked, v.name] : picked.filter((x) => x !== v.name),
                         }))} />
@@ -164,6 +173,9 @@ export function BackupsPanel({ hostId, project, onDone }: { hostId: string; proj
                 </p>
               ))}
               {backup.contents_error && <p className="text-amber-300">{backup.contents_error}</p>}
+              {canChange && restorable > MAX_RESTORE_VOLUMES && (
+                <p className="text-amber-300">Wähle bis zu {MAX_RESTORE_VOLUMES} der {restorable} Volumes pro Rückspielvorgang ({picked.length} ausgewählt).</p>
+              )}
               {canChange && (
                 <div className="flex flex-wrap gap-1.5">
                   <Button small variant="danger" disabled={busy || Boolean(list.busy) || picked.length === 0} onClick={() => restore(backup)}>

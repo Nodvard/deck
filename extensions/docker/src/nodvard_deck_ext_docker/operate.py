@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import re
 import shlex
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
@@ -11,11 +12,15 @@ from types import SimpleNamespace
 from typing import Any
 
 from nodvard_sdk import root_helper_path
+from nodvard_sdk.types import ExecResult
 
 from . import commands
 from .image_apply import VERIFY_FORMAT
 
 HELPER = root_helper_path("docker")
+CMD_HELPER_VERSION = shlex.join(["sudo", "-n", HELPER, "version"])
+BOOT_ID_MIN_VERSION = 4
+STOP_MIN_VERSION = 7
 DEFAULT_TAG = "docker-bedienen"
 REFUSED_EXIT = 126
 # Exit 0, wenn der Zugang nur das Hilfsskript hat, sonst 1 (nie 127 = „nicht installiert“); `sh -c` für jede Login-Shell.
@@ -80,14 +85,24 @@ def _logs(rest: list[str]) -> list[str] | None:
 def helper_args(command: str) -> list[str] | None:
     """Die Argumente für `docker-root` zu einem Befehl aus `commands.py` oder `after_check`, oder `None`, wenn das Skript
     ihn nicht kennt."""
+    if command == CMD_HELPER_VERSION:
+        return ["version"]
+    if command == commands.host_boot_id():
+        return ["boot-id"]
     try:
         words = shlex.split(command)
     except ValueError:
         return None
+    if (
+        len(words) == 5
+        and words[:4] == ["sh", "-c", commands.STOP_BY_ID_SCRIPT, "docker"]
+        and commands.FULL_CONTAINER_ID_RE.fullmatch(words[-1])
+    ):
+        return ["stop-id", words[-1]]
     if words[:1] != ["docker"]:
         return None
     rest = words[1:]
-    if rest == ["ps", "-a", "--format", commands.PS_FORMAT]:
+    if rest == ["ps", "-a", "--no-trunc", "--format", commands.PS_FORMAT]:
         return ["ps"]
     if rest == ["stats", "--no-stream", "--format", commands.STATS_FORMAT]:
         return ["stats"]
@@ -114,15 +129,29 @@ def operate_command(command: str) -> str | None:
     return shlex.join(["sudo", "-n", HELPER, *args]) if args else None
 
 
-def refused(text: str = REFUSED) -> Any:
-    return SimpleNamespace(stdout="", stderr=text, exit_code=REFUSED_EXIT, duration_ms=0)
+async def installed_helper_version(ctx: Any, host: Any) -> int | None:
+    result = await ctx.exec.run(host, CMD_HELPER_VERSION, timeout_s=10)
+    version = result.stdout.strip()
+    return int(version) if result.exit_code == 0 and re.fullmatch(r"[1-9][0-9]{0,3}", version) else None
+
+
+class OperateRefusal(ExecResult):
+    """Ein lokal abgelehnter Docker-Befehl."""
+
+
+def refused(text: str = REFUSED) -> OperateRefusal:
+    return OperateRefusal(stdout="", stderr=text, exit_code=REFUSED_EXIT, duration_ms=0)
+
+
+def sudo_denied(stderr: str) -> bool:
+    return any(text in stderr for text in _SUDO_TROUBLE)
 
 
 def _explained(result: Any) -> Any:
     """Scheitert schon sudo oder fehlt das Skript, ein Satz dazu statt der rohen Meldung von sudo."""
     stderr = str(getattr(result, "stderr", "") or "")
     missing = HELPER in stderr and ("command not found" in stderr or "No such file" in stderr)
-    if result.exit_code == 0 or not (missing or any(text in stderr for text in _SUDO_TROUBLE)):
+    if result.exit_code == 0 or not (missing or sudo_denied(stderr)):
         return result
     return SimpleNamespace(stdout=result.stdout, stderr=MISSING, exit_code=result.exit_code, duration_ms=getattr(result, "duration_ms", 0))
 

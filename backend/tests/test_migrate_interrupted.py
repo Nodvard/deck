@@ -18,11 +18,17 @@ ROOT = Path(__file__).resolve().parents[2]
 HEADS_0150 = ("c8e42a91d6b3", "c7d8e9f0a1b2", "a7b8c9d0e1f4", "e1f2a3b4c5d6")
 MIGRATIONS = (
     ("c8e42a91d6b3", "7a42e6f1b903", "job_runs", ("output_permissions",), None),
+    ("91f2d074c6ba", "0f39acb6d521", "daily_notification_markers",
+     ("pending_notification_id", "completed_deliveries"), None),
+    ("0f39acb6d521", "35c68fe92a17", "daily_notification_markers", ("pending_message",), None),
     ("e1f2a3b4c5d6", "f2a3b4c5d6e7", "ext_nexus_soc_update_runs", ("action_id", "action_result"),
      "ix_ext_nexus_soc_update_runs_action_id"),
     ("f2a3b4c5d6e7", "a3b4c5d6e7f8", "ext_nexus_soc_scans", ("watch_window_min",), None),
     ("a3b4c5d6e7f8", "24a91c739e62", "ext_nexus_soc_findings", ("reopened_while_excluded",), None),
     ("24a91c739e62", "b4c5d6e7f8a9", "ext_nexus_soc_scans", ("start_failed",), None),
+    ("c5d6e7f8a9b0", "f3c7b8d029a1", "ext_nexus_soc_findings", ("path_bytes",), None),
+    ("8e2c6a9d104b", "62dae7015fb8", "ext_nexus_soc_update_runs", ("error_kind",), None),
+    ("62dae7015fb8", "35c82f7d1a64", "ext_nexus_soc_scans", ("watch_complete", "watch_batch"), None),
 )
 KILL_AFTER_DDL = """
 import os
@@ -45,6 +51,8 @@ config._settings = settings
 @event.listens_for(Engine, "after_cursor_execute")
 def stop(connection, cursor, statement, parameters, context, executemany):
     if statement.startswith(sys.argv[3]):
+        if sys.argv[4] == "legacy":
+            connection.exec_driver_sql("COMMIT")
         os._exit(137)
 
 cfg, _ = alembic_config(settings.database_url)
@@ -106,7 +114,8 @@ def database(tmp_path, monkeypatch):
         for step in range(1, len(migration[3]) + (1 if migration[4] else 0) + 1)
     ],
 )
-def test_upgrade_resumes_after_committed_ddl(database, previous, revision, table, columns, index, step):
+@pytest.mark.parametrize("mode", ["atomic", "legacy"])
+def test_upgrade_recovers_after_interruption(database, previous, revision, table, columns, index, step, mode):
     db_path, cfg = database
     command.upgrade(cfg, previous)
     with sqlite3.connect(db_path) as db:
@@ -120,15 +129,17 @@ def test_upgrade_resumes_after_committed_ddl(database, previous, revision, table
     )
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(str(path) for path in sys.path)}
     killed = subprocess.run(
-        [sys.executable, "-c", KILL_AFTER_DDL, str(db_path), revision, statement],
+        [sys.executable, "-c", KILL_AFTER_DDL, str(db_path), revision, statement, mode],
         cwd=ROOT, env=env, capture_output=True, text=True, timeout=60, check=False,
     )
     assert killed.returncode == 137, killed.stdout + killed.stderr
     with sqlite3.connect(db_path) as db:
         assert {row[0] for row in db.execute("SELECT version_num FROM alembic_version")} == before_heads
-        assert set(columns[:step]) <= {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+        interrupted_columns = before_columns if mode == "atomic" else [*before_columns, *columns[:step]]
+        assert [row[1] for row in db.execute(f"PRAGMA table_info({table})")] == interrupted_columns
+        assert [row[:len(before_columns)] for row in db.execute(f"SELECT * FROM {table}")] == before_rows
         if step > len(columns):
-            assert index in {row[1] for row in db.execute(f"PRAGMA index_list({table})")}
+            assert (index in {row[1] for row in db.execute(f"PRAGMA index_list({table})")}) == (mode == "legacy")
 
     command.upgrade(cfg, revision)
     with sqlite3.connect(db_path) as db:

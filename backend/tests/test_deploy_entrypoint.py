@@ -1,7 +1,7 @@
-"""deploy/entrypoint.sh: Besitzrechte am Datenordner und Wechsel vom Benutzer root zu `lattice`.
+"""deploy/entrypoint.sh: Besitzrechte am Datenordner und Wechsel vom Benutzer root zu `nodvard-deck`.
 
 Startet der Container als root, setzt das Skript die Besitzrechte an
-/app/data auf den Benutzer `lattice` und startet die Anwendung erst danach als dieser Benutzer.
+/app/data auf den Benutzer `nodvard-deck` und startet die Anwendung erst danach als dieser Benutzer.
 Laeuft der Container schon als Nicht-root (`user:` in Compose, Kubernetes), aendert sich nichts.
 
 Die Skripte laufen echt per Bash/sh; `id`, `chown`, `setpriv` und `python` sind Attrappen im PATH, die
@@ -12,9 +12,11 @@ eigener Test. Ein letzter Test nimmt die echten Programme, wenn der Test als roo
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -35,12 +37,12 @@ needs_sh = pytest.mark.skipif(
     reason="braucht eine echte POSIX-Shell (Attrappen sind Shell-Skripte im PATH)",
 )
 
-# `id`: -u -> aktueller Benutzer (STUB_UID); -u/-g lattice -> Nummer des Image-Benutzers.
+# `id`: -u -> aktueller Benutzer (STUB_UID); -u/-g nodvard-deck -> Nummer des Image-Benutzers.
 ID_STUB = """#!/bin/sh
 case "$*" in
   "-u") echo "$STUB_UID" ;;
-  "-u lattice") [ -n "${STUB_NO_IMAGE_USER:-}" ] && exit 1; echo "${STUB_IMG_UID:-1000}" ;;
-  "-g lattice") [ -n "${STUB_NO_IMAGE_USER:-}" ] && exit 1; echo "${STUB_IMG_GID:-1000}" ;;
+  "-u nodvard-deck") [ -n "${STUB_NO_IMAGE_USER:-}" ] && exit 1; echo "${STUB_IMG_UID:-1000}" ;;
+  "-g nodvard-deck") [ -n "${STUB_NO_IMAGE_USER:-}" ] && exit 1; echo "${STUB_IMG_GID:-1000}" ;;
   *) exit 2 ;;
 esac
 """
@@ -250,7 +252,7 @@ def test_as_root_takes_over_the_data_folder_and_then_runs_everything_as_the_imag
     assert str(setup.data / "lattice.db") in touched and str(setup.data / "unterordner" / "datei.txt") in touched
     assert all(path == str(setup.data) or path.startswith(str(setup.data) + os.sep) for path in touched), "nichts ausserhalb des Datenordners"
     assert str(setup.outside / "wichtig.txt") not in touched, "ein Link nach draussen wird nicht verfolgt"
-    # Der Wechsel passiert vor allem anderen: boot (Wiederherstellung + Migration) UND Anwendung laufen schon als lattice.
+    # Der Wechsel passiert vor allem anderen: boot (Wiederherstellung + Migration) UND Anwendung laufen schon als nodvard-deck.
     assert setup.lines("steps") == [f"boot uid={uid} -m nodvard_deck.boot", f"app uid={uid} --port 8080"]
     setpriv_calls = setup.lines("setpriv")
     assert any(f"--reuid={uid}" in c and f"--regid={gid}" in c and "--clear-groups" in c and "--no-new-privs" in c for c in setpriv_calls)
@@ -377,7 +379,7 @@ def test_failing_chown_only_warns_and_the_app_still_starts(setup):
 @needs_sh
 def test_a_failing_boot_step_starts_the_rescue_page_and_the_app_never_runs(setup):
     # Frueher: `set -e` brach den Start ab -- und Docker startete den Container endlos neu. Jetzt kommt die Notseite
-    # (als Benutzer lattice, mit dem Port der Anwendung); "neu versuchen" auf der Seite beendet sie mit 75.
+    # (als Benutzer nodvard-deck, mit dem Port der Anwendung); "neu versuchen" auf der Seite beendet sie mit 75.
     for uid in (0, 1000):
         setup.log.with_name("log.steps").unlink(missing_ok=True)
         result = setup.run(uid=uid, STUB_BOOT_FAILS="1")
@@ -535,7 +537,7 @@ def test_script_text_keeps_the_safety_properties():
     assert "-xdev" in text, "bleibt auf dem Dateisystem des Datenordners"
     assert "chown -h" in text, "folgt keinen Links"
     assert "chown -R" not in text and "chmod -R" not in text
-    # Rechte im Datenordner setzt erst der Prozess NACH dem Wechsel zu lattice (kein root-chmod, dem ein untergeschobener Link zum Ziel wird).
+    # Rechte im Datenordner setzt erst der Prozess NACH dem Wechsel zu nodvard-deck (kein root-chmod, dem ein untergeschobener Link zum Ziel wird).
     before_switch = text.split("exec setpriv", 1)[0]
     assert not any("chmod" in line and not line.lstrip().startswith("#") for line in before_switch.splitlines())
     assert "\numask 077\n" in text and text.index("\numask 077\n") < text.index('if [ "$(id -u)" = "0" ]')
@@ -579,12 +581,12 @@ def _real_programs_as_root(setup: Setup) -> None:
     # Der Benutzer 1000 muss das Protokoll beschreiben duerfen.
     Path(f"{setup.log}.steps").touch()
     Path(f"{setup.log}.steps").chmod(0o666)
-    # Ohne Benutzer `lattice` in der Testumgebung greift der Rueckfall 1000:1000.
+    # Ohne Benutzer `nodvard-deck` in der Testumgebung greift der Rückfall 1000:1000.
     result = setup.run(uid=0)
     assert result.returncode == 0, result.stderr
     assert (setup.data / "lattice.db").stat().st_uid == 1000
     assert (setup.data / "unterordner" / "datei.txt").stat().st_gid == 1000
-    assert (setup.data / "link-nach-draussen").lstat().st_uid == 1000, "der Link selbst gehoert jetzt lattice ..."
+    assert (setup.data / "link-nach-draussen").lstat().st_uid == 1000, "der Link selbst gehört jetzt nodvard-deck ..."
     assert (setup.outside / "wichtig.txt").stat().st_uid == 0, "... sein Ziel draussen nicht"
     steps = setup.lines("steps")
     assert steps and "Uid: 1000 1000 1000 1000" in steps[-1] and "NoNewPrivs: 1" in steps[-1]
@@ -598,6 +600,81 @@ def test_dockerfile_starts_as_root_and_hands_over_to_the_image_user():
     assert "setpriv" in code, "Bauzeit-Pruefung: fehlt setpriv im Basis-Image, schlaegt schon der Build fehl"
     assert 'ENTRYPOINT ["/entrypoint.sh"]' in code
     assert f"COPY --chmod=755 deploy/start.sh {START_IN_IMAGE}" in code
+
+
+def _image_user_step() -> str:
+    runtime = DOCKERFILE.read_text(encoding="utf-8").split("FROM python:", 1)[1]
+    [step] = [s for s in re.findall(r"^RUN ((?:.*\\\n)*.*)$", runtime, re.MULTILINE) if "useradd" in s]
+    return re.sub(r"\\\n\s*", " ", step)
+
+
+def _image_user_names() -> str:
+    entry = re.search(r'uid="\$\(id -u ([\w-]+) ', ENTRYPOINT.read_text(encoding="utf-8")).group(1)
+    admin = re.search(r'getpwnam\("([\w-]+)"\)', (ROOT / "backend/src/nodvard_deck/admin.py").read_text(encoding="utf-8")).group(1)
+    assert entry == admin == "nodvard-deck"
+    return entry
+
+
+def _account_files(etc: Path) -> tuple[list[list[str]], list[list[str]]]:
+    def rows(name: str) -> list[list[str]]:
+        return [line.split(":") for line in (etc / name).read_text(encoding="utf-8").splitlines() if line]
+    return rows("passwd"), rows("group")
+
+
+def _assert_one_number(passwd: list[list[str]], group: list[list[str]], entry: str) -> None:
+    users = {row[0]: (row[2], row[3]) for row in passwd}
+    groups = {row[0]: row[2] for row in group}
+    assert users[entry] == users["lattice"] == ("1000", "1000")
+    assert groups[entry] == groups["lattice"] == "1000"
+    # Die Suche nach der Nummer liefert den ersten Eintrag: Das zeigen id und ps.
+    assert next(row for row in passwd if row[2] == "1000") == [entry, "x", "1000", "1000", "", f"/home/{entry}", "/usr/sbin/nologin"]
+    assert next(row[0] for row in group if row[2] == "1000") == entry
+
+
+def _apply_like_shadow(step: str) -> tuple[list[list[str]], list[list[str]]]:
+    passwd, group = [["root", "x", "0", "0", "root", "/root", "/bin/bash"]], [["root", "x", "0", ""]]
+    for command in step.split("&&"):
+        tool, *args = shlex.split(command)
+        unique = "--non-unique" not in args
+        opts = dict(itertools.pairwise(args))
+        name = args[-1]
+        if tool == "groupadd":
+            gid = opts["--gid"]
+            assert not (unique and any(row[2] == gid for row in group)), f"groupadd: GID {gid} ist schon vergeben"
+            group.append([name, "x", gid, ""])
+        elif tool == "useradd":
+            uid, gid = opts["--uid"], opts["--gid"]
+            gid = next((row[2] for row in group if row[0] == gid), gid)
+            assert not (unique and any(row[2] == uid for row in passwd)), f"useradd: UID {uid} ist schon vergeben"
+            assert "--no-create-home" in args
+            passwd.append([name, "x", uid, gid, "", f"/home/{name}", opts["--shell"]])
+        else:
+            raise AssertionError(f"unerwarteter Befehl im Benutzer-Schritt: {tool}")
+    return passwd, group
+
+
+def test_image_user_step_gives_both_names_one_number():
+    _assert_one_number(*_apply_like_shadow(_image_user_step()), _image_user_names())
+
+
+@needs_sh
+@pytest.mark.needs_root
+@pytest.mark.skipif(getattr(os, "getuid", lambda: -1)() != 0 or not all(shutil.which(p) for p in ("useradd", "groupadd")),
+                    reason="braucht root und useradd")
+def test_image_user_and_its_old_name_share_the_number(tmp_path):
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    # Wie im Basis-Image: nur root, keine Nummer 1000 vergeben.
+    for name in ("passwd", "group", "shadow", "gshadow"):
+        if Path("/etc", name).exists():
+            lines = Path("/etc", name).read_text(encoding="utf-8").splitlines()
+            (etc / name).write_text("".join(f"{line}\n" for line in lines if line.startswith("root:")), encoding="utf-8")
+    if Path("/etc/login.defs").exists():
+        shutil.copy("/etc/login.defs", etc / "login.defs")
+    step = re.sub(r"\b(groupadd|useradd) ", r'\1 --prefix "$1" ', _image_user_step())
+    result = subprocess.run(["sh", "-c", step, "sh", str(tmp_path)], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    _assert_one_number(*_account_files(etc), _image_user_names())
 
 
 @needs_sh
@@ -752,7 +829,7 @@ def test_dockerfile_starts_uvicorn_with_a_small_websocket_message_limit():
 
 @needs_sh
 def test_after_the_switch_home_is_not_roots_home(setup):
-    # Als lattice mit HOME=/root scheiterte asyncssh an ~/.ssh/crt (kein Leserecht auf /root) -> jede SSH-Verbindung brach ab.
+    # Als nodvard-deck mit HOME=/root scheiterte asyncssh an ~/.ssh/crt (kein Leserecht auf /root) -> jede SSH-Verbindung brach ab.
     _executable(setup.bin / "app", 'echo "app home=$HOME" >> "$STUB_LOG.steps"\n')
     result = setup.run(uid=0, HOME="/root")
     assert result.returncode == 0, result.stderr
@@ -852,12 +929,12 @@ def test_dockerfile_hands_only_the_data_folder_to_the_image_user():
     text = DOCKERFILE.read_text(encoding="utf-8")
     code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
     flat = re.sub(r"\\\n\s*", " ", code)
-    assert not re.search(r"chown\s+-R\s+lattice", flat), "Code unter /app darf dem Dienstbenutzer nicht gehoeren"
-    assert "chown lattice:lattice /app/data" in flat, "nur der Datenordner gehoert lattice"
-    assert not re.search(r"chown\s+(-\w+\s+)*lattice(:lattice)?\s+/app(\s|$)", flat), "auch /app selbst nicht"
+    assert not re.search(r"chown\s+-R\s+(?:nodvard-deck|lattice)", flat), "Code unter /app darf dem Dienstbenutzer nicht gehoeren"
+    assert "chown nodvard-deck:nodvard-deck /app/data" in flat, "nur der Datenordner gehört nodvard-deck"
+    assert not re.search(r"chown\s+(-\w+\s+)*(?:nodvard-deck|lattice)(:\S+)?\s+/app(\s|$)", flat), "auch /app selbst nicht"
     assert "chown -R root:root /app" in flat and "go-w" in flat, "alles andere ist root-eigen und nicht fuer andere beschreibbar"
     assert "chmod 700 /app/data" in flat
-    # `lattice` darf keine `__pycache__` mehr anlegen: was zur Laufzeit importiert wird und nicht in site-packages liegt,
+    # `nodvard-deck` darf keine `__pycache__` mehr anlegen: was zur Laufzeit importiert wird und nicht in site-packages liegt,
     # uebersetzt schon der Build (Erweiterungen, Migrationen); sonst wuerde es bei jedem Start neu uebersetzt.
     compile_step = re.search(r"python -m compileall[^\n&|]*", flat)
     assert compile_step, "compileall im Build"

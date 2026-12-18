@@ -46,7 +46,7 @@ var UNITLESS = /* @__PURE__ */ new Set([
   "zIndex",
   "zoom"
 ]);
-function styleRef(values, ref) {
+function styleOnlyRef(values) {
   let style;
   return (node) => {
     style?.remove();
@@ -67,13 +67,20 @@ function styleRef(values, ref) {
         declaration.setProperty(name, `${value}${unit}`);
       }
     }
+  };
+}
+function styleRef(values, ref) {
+  const apply = styleOnlyRef(values);
+  if (!ref) return apply;
+  return (node) => {
+    apply(node);
     if (typeof ref === "function") ref(node);
-    else if (ref) ref.current = node;
+    else ref.current = node;
   };
 }
 
 // src/ProxmoxNodePage.tsx
-import { Fragment as Fragment4, useCallback as useCallback3, useEffect as useEffect8, useLayoutEffect, useRef as useRef3, useState as useState8 } from "react";
+import { Fragment as Fragment4, useCallback as useCallback3, useEffect as useEffect7, useLayoutEffect, useRef as useRef3, useState as useState7 } from "react";
 
 // ../../../frontend/src/lib/deckGlobal.ts
 var EVENT_PREFIX = "nodvard-deck:";
@@ -275,14 +282,24 @@ async function settleAction(proposal, options = {}) {
   if (action.status === "proposed" && id && options.approve !== false) {
     const risk = action.risk ?? options.risk;
     if (risk && deck().hasPermission(`actions.approve:${risk}`)) {
-      const approveRes = await authedFetch(`/actions/${id}/approve`, { method: "POST" });
+      const path = `/actions/${encodeURIComponent(id)}`;
+      const approveRes = await authedFetch(`${path}/approve`, { method: "POST", signal: options.signal });
       const approveBody = await readJson(approveRes);
-      if (!approveRes.ok) throw new Error(errorFromBody(approveBody, approveRes.status));
-      action = { ...action, ...approveBody };
-      approved = true;
+      if (approveRes.ok) {
+        action = { ...action, ...approveBody };
+        approved = true;
+        options.onApproved?.();
+      } else {
+        const current = approveRes.status === 409 ? await authedFetch(path, { signal: options.signal }) : null;
+        const state = current?.ok ? await readJson(current) : null;
+        if (!state?.status || state.status === "proposed") {
+          throw new Error(errorFromBody(approveBody, approveRes.status));
+        }
+        action = { ...action, ...state };
+      }
     }
   }
-  if (id && isActionRunning(action.status)) {
+  if (id && options.poll !== false && isActionRunning(action.status)) {
     try {
       action = await waitForAction(id, action, {
         signal: options.signal,
@@ -476,8 +493,7 @@ function LoadError({ what, error, onRetry, hint, compact = false }) {
   ] });
 }
 
-// ../../_shared/frontend/src/links.tsx
-import { useEffect as useEffect2, useState } from "react";
+// ../../_shared/frontend/src/SettingsLink.tsx
 import { jsx as jsx3 } from "react/jsx-runtime";
 function SettingsLink({
   to,
@@ -490,11 +506,11 @@ function SettingsLink({
 }
 
 // ../../_shared/frontend/src/location.ts
-import { useCallback, useEffect as useEffect3, useMemo, useState as useState2 } from "react";
+import { useCallback, useEffect as useEffect2, useMemo, useState } from "react";
 function useUrlParams() {
-  const [search, setSearch] = useState2(() => window.location.search);
-  const [visits, setVisits] = useState2(0);
-  useEffect3(() => {
+  const [search, setSearch] = useState(() => window.location.search);
+  const [visits, setVisits] = useState(0);
+  useEffect2(() => {
     const sync = () => setSearch(window.location.search);
     const visit = () => {
       sync();
@@ -526,7 +542,7 @@ function useUrlParams() {
 }
 
 // ../../_shared/frontend/src/menu.tsx
-import { useEffect as useEffect4, useRef as useRef2, useState as useState3 } from "react";
+import { useEffect as useEffect3, useRef as useRef2, useState as useState2 } from "react";
 import { jsx as jsx4, jsxs as jsxs3 } from "react/jsx-runtime";
 var MENU_WIDTH_PX = 232;
 function MoreMenu({
@@ -540,15 +556,15 @@ function MoreMenu({
   className = ""
 }) {
   const ref = useRef2(null);
-  const [open, setOpen] = useState3(false);
-  const [side, setSide] = useState3(align);
+  const [open, setOpen] = useState2(false);
+  const [side, setSide] = useState2(align);
   const close = (refocus) => {
     const details = ref.current;
     if (!details) return;
     if (refocus) details.querySelector("summary")?.focus();
     details.open = false;
   };
-  useEffect4(() => {
+  useEffect3(() => {
     if (!open) return;
     const outside = (e) => {
       if (ref.current && !ref.current.contains(e.target)) close(false);
@@ -635,12 +651,12 @@ function MoreMenu({
 }
 
 // ../../_shared/frontend/src/scrollRow.tsx
-import { useCallback as useCallback2, useEffect as useEffect5, useState as useState4 } from "react";
+import { useCallback as useCallback2, useEffect as useEffect4, useState as useState3 } from "react";
 import { Fragment as Fragment2, jsx as jsx5, jsxs as jsxs4 } from "react/jsx-runtime";
 var FADE_PX = 40;
 function useScrollRow(active, { arrowsOutside = false } = {}) {
-  const [row, setRow] = useState4(null);
-  const [edges, setEdges] = useState4({ left: false, right: false });
+  const [row, setRow] = useState3(null);
+  const [edges, setEdges] = useState3({ left: false, right: false });
   const outer = arrowsOutside ? row?.parentElement : void 0;
   const measure = useCallback2(() => {
     if (!row) return;
@@ -650,7 +666,7 @@ function useScrollRow(active, { arrowsOutside = false } = {}) {
     const right = !fits && row.scrollLeft < max - 1;
     setEdges((old) => old.left === left && old.right === right ? old : { left, right });
   }, [row, outer]);
-  useEffect5(() => {
+  useEffect4(() => {
     if (!row) return;
     measure();
     row.addEventListener("scroll", measure, { passive: true });
@@ -664,7 +680,7 @@ function useScrollRow(active, { arrowsOutside = false } = {}) {
       observer?.disconnect();
     };
   }, [row, outer, measure]);
-  useEffect5(() => {
+  useEffect4(() => {
     const item = row?.querySelector('[aria-selected="true"], [aria-current="page"]');
     if (!row || !item) return;
     const box = row.getBoundingClientRect();
@@ -714,7 +730,7 @@ function ScrollArrows({ edges, row }) {
 }
 
 // ../../_shared/frontend/src/certificate.tsx
-import { useEffect as useEffect6, useState as useState5 } from "react";
+import { useEffect as useEffect5, useState as useState4 } from "react";
 
 // ../../_shared/frontend/src/connectionToken.ts
 var STORED_SECRET_CODE = "stored_secret";
@@ -769,13 +785,13 @@ function ConnectionCertificate({
   hint = PROXMOX_FINGERPRINT_HINT,
   unchecked = false
 }) {
-  const [info, setInfo] = useState5(null);
-  const [error, setError] = useState5(null);
-  const [confirmed, setConfirmed] = useState5(false);
-  const [busy, setBusy] = useState5(false);
-  const [message, setMessage] = useState5(null);
+  const [info, setInfo] = useState4(null);
+  const [error, setError] = useState4(null);
+  const [confirmed, setConfirmed] = useState4(false);
+  const [busy, setBusy] = useState4(false);
+  const [message, setMessage] = useState4(null);
   const path = `/ext/${extId}/connections/${encodeURIComponent(connection)}/certificate`;
-  useEffect6(() => {
+  useEffect5(() => {
     let active = true;
     setInfo(null);
     setError(null);
@@ -875,13 +891,13 @@ function ConnectionCertificate({
 }
 
 // src/OldTokens.tsx
-import { useEffect as useEffect7, useState as useState6 } from "react";
+import { useEffect as useEffect6, useState as useState5 } from "react";
 import { jsx as jsx7, jsxs as jsxs6 } from "react/jsx-runtime";
 function canCopy() {
   return typeof navigator !== "undefined" && Boolean(navigator.clipboard?.writeText) && Boolean(window.isSecureContext);
 }
 function OldTokenList({ tokens }) {
-  const [copied, setCopied] = useState6(false);
+  const [copied, setCopied] = useState5(false);
   if (tokens.length === 0) return null;
   const commands = tokens.map((t) => t.command).join("\n");
   async function copy() {
@@ -905,9 +921,9 @@ function OldTokenList({ tokens }) {
   ] });
 }
 function OldTokens({ connection }) {
-  const [data, setData] = useState6(null);
-  const [error, setError] = useState6(null);
-  useEffect7(() => {
+  const [data, setData] = useState5(null);
+  const [error, setError] = useState5(null);
+  useEffect6(() => {
     let active = true;
     setData(null);
     setError(null);
@@ -944,7 +960,7 @@ function OldTokens({ connection }) {
 }
 
 // src/ProxmoxConnect.tsx
-import { useId, useState as useState7 } from "react";
+import { useId, useState as useState6 } from "react";
 
 // ../../_shared/frontend/src/passwordWarning.tsx
 import { Fragment as Fragment3, jsxs as jsxs7 } from "react/jsx-runtime";
@@ -1074,25 +1090,25 @@ function ProxmoxConnect({
   onClose,
   pageLocation
 }) {
-  const [step, setStep] = useState7("address");
-  const [address, setAddress] = useState7("");
-  const [baseUrl, setBaseUrl] = useState7("");
-  const [cert, setCert] = useState7(null);
-  const [confirmed, setConfirmed] = useState7(false);
-  const [username, setUsername] = useState7("root@pam");
-  const [password, setPassword] = useState7("");
-  const [name, setName] = useState7("");
-  const [access, setAccess] = useState7("full");
-  const [backupsAvailable, setBackupsAvailable] = useState7(false);
-  const [withBackups, setWithBackups] = useState7(true);
-  const [tfa, setTfa] = useState7(null);
-  const [tfaKind, setTfaKind] = useState7("totp");
-  const [code, setCode] = useState7("");
-  const [busy, setBusy] = useState7(false);
-  const [error, setError] = useState7(null);
-  const [result, setResult] = useState7(null);
-  const [pendingConfirmation, setPendingConfirmation] = useState7(null);
-  const [confirmFirst, setConfirmFirst] = useState7(null);
+  const [step, setStep] = useState6("address");
+  const [address, setAddress] = useState6("");
+  const [baseUrl, setBaseUrl] = useState6("");
+  const [cert, setCert] = useState6(null);
+  const [confirmed, setConfirmed] = useState6(false);
+  const [username, setUsername] = useState6("root@pam");
+  const [password, setPassword] = useState6("");
+  const [name, setName] = useState6("");
+  const [access, setAccess] = useState6("full");
+  const [backupsAvailable, setBackupsAvailable] = useState6(false);
+  const [withBackups, setWithBackups] = useState6(true);
+  const [tfa, setTfa] = useState6(null);
+  const [tfaKind, setTfaKind] = useState6("totp");
+  const [code, setCode] = useState6("");
+  const [busy, setBusy] = useState6(false);
+  const [error, setError] = useState6(null);
+  const [result, setResult] = useState6(null);
+  const [pendingConfirmation, setPendingConfirmation] = useState6(null);
+  const [confirmFirst, setConfirmFirst] = useState6(null);
   const confirmScope = JSON.stringify([baseUrl, cert?.sha256, name.trim(), backupsAvailable && withBackups]);
   function showFailure(failure) {
     setError(failure.detail);
@@ -1387,10 +1403,10 @@ var RELOAD_AFTER_CONNECT_MS = 5e3;
 var GUEST_REFRESH_MS = 15e3;
 function currentDetailState(details, list, sameObservation) {
   function isCurrent(observation) {
-    if (observation && list.observation && observation.source === list.observation.source) {
-      return observation.order >= list.observation.order;
+    if (observation && list.observation) {
+      return observation.source === list.observation.source ? observation.order >= list.observation.order : sameObservation;
     }
-    if (!observation && !list.observation && details.observed_at != null && list.observed_at != null) {
+    if (details.observed_at != null && list.observed_at != null) {
       return details.observed_at >= list.observed_at;
     }
     return sameObservation;
@@ -1502,13 +1518,14 @@ var BAR_TONE = {
 };
 function SnapshotsPanel({
   hostId,
+  readOnly,
   refreshKey,
   onAction,
   isPending
 }) {
-  const [snaps, setSnaps] = useState8(null);
-  const [error, setError] = useState8(null);
-  useEffect8(() => {
+  const [snaps, setSnaps] = useState7(null);
+  const [error, setError] = useState7(null);
+  useEffect7(() => {
     let cancelled = false;
     authedFetch(`/ext/proxmox/guests/${hostId}/snapshots`).then(async (res) => {
       if (!res.ok) throw new Error(await errorText(res));
@@ -1532,7 +1549,7 @@ function SnapshotsPanel({
       "-- ",
       snap.description
     ] }),
-    /* @__PURE__ */ jsxs9("span", { className: "ml-auto flex gap-1.5", children: [
+    !readOnly && /* @__PURE__ */ jsxs9("span", { className: "ml-auto flex gap-1.5", children: [
       /* @__PURE__ */ jsx9("button", { type: "button", disabled: isPending("vm.snapshot_rollback", snap.name), onClick: () => onAction("vm.snapshot_rollback", snap.name), className: "rounded bg-amber-500/20 px-2 py-0.5 text-amber-300 hover:bg-amber-500/30 disabled:opacity-40", children: "Zur\xFCckrollen" }),
       /* @__PURE__ */ jsx9("button", { type: "button", disabled: isPending("vm.snapshot_delete", snap.name), onClick: () => onAction("vm.snapshot_delete", snap.name), className: "px-2 py-0.5 border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition disabled:opacity-40", children: "L\xF6schen" })
     ] })
@@ -1556,7 +1573,10 @@ function UpdatesSection({ nodes, shieldHref }) {
     const href = !n.error && (n.count ?? 0) > 0 ? shieldHref?.(n) : void 0;
     return /* @__PURE__ */ jsxs9("li", { className: "text-sm", "data-testid": `updates-${n.node}`, children: [
       /* @__PURE__ */ jsxs9("div", { className: "flex flex-wrap items-center gap-2", children: [
-        /* @__PURE__ */ jsx9("span", { className: "font-medium", children: n.node }),
+        /* @__PURE__ */ jsxs9("span", { className: "font-medium", children: [
+          n.node,
+          n.example && " (Beispiel)"
+        ] }),
         /* @__PURE__ */ jsx9("span", { className: `rounded px-1.5 py-0.5 text-xs ${BADGE_TONE[n.tone] ?? BADGE_TONE.neutral}`, children: n.badge }),
         /* @__PURE__ */ jsx9("span", { className: "opacity-80", children: n.summary }),
         href && /* @__PURE__ */ jsx9("a", { href, className: "ml-auto text-xs underline underline-offset-2 hover:text-white", "data-testid": `updates-shield-${n.node}`, children: "In Shield einspielen" })
@@ -1590,7 +1610,7 @@ function UpdatesSection({ nodes, shieldHref }) {
           /* @__PURE__ */ jsx9("td", { "data-label": "Beschreibung", role: "cell", className: `${CARD_CELL} min-w-0 [overflow-wrap:anywhere] py-1 sm:py-0.5 opacity-60`, children: pkg.title })
         ] }, pkg.package)) }) })
       ] })
-    ] }, n.node);
+    ] }, `${n.example ? "example" : "node"}:${n.node}`);
   }) }) });
 }
 function UnreachableHint({
@@ -1654,9 +1674,9 @@ function formatDuration(seconds) {
   return minutes < 60 ? `${minutes}m ${seconds % 60}s` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
 }
 function TaskRow({ task }) {
-  const [lines, setLines] = useState8(null);
-  const [open, setOpen] = useState8(false);
-  const [error, setError] = useState8(null);
+  const [lines, setLines] = useState7(null);
+  const [open, setOpen] = useState7(false);
+  const [error, setError] = useState7(null);
   async function toggle() {
     const next = !open;
     setOpen(next);
@@ -1775,9 +1795,9 @@ function editChanges(kind, before, after) {
 }
 function GuestEditForm({ hostId, details, blocked, onDone }) {
   const unmountSignal = useUnmountSignal();
-  const [initial] = useState8(() => toEditValues(details));
-  const [values, setValues] = useState8(initial);
-  const [busy, setBusy] = useState8(false);
+  const [initial] = useState7(() => toEditValues(details));
+  const [values, setValues] = useState7(initial);
+  const [busy, setBusy] = useState7(false);
   const latestBlocked = useRef3(blocked);
   useLayoutEffect(() => {
     latestBlocked.current = blocked;
@@ -1839,14 +1859,14 @@ function GuestEditForm({ hostId, details, blocked, onDone }) {
     details.kind === "qemu" && /* @__PURE__ */ jsx9("p", { className: "mt-1 opacity-50", children: "Ballon-Minimum 0 schaltet Ballooning ab. Kerne und RAM greifen bei laufender VM meist erst nach einem Neustart." })
   ] });
 }
-function GuestDetailsPanel({ hostId, state, listState, refreshKey, onGuestState }) {
-  const [details, setDetails] = useState8(null);
-  const [error, setError] = useState8(null);
-  const [editing, setEditing] = useState8(false);
-  const [editMessage, setEditMessage] = useState8(null);
-  const [reloadKey, setReloadKey] = useState8(0);
+function GuestDetailsPanel({ hostId, readOnly, state, listState, refreshKey, onGuestState }) {
+  const [details, setDetails] = useState7(null);
+  const [error, setError] = useState7(null);
+  const [editing, setEditing] = useState7(false);
+  const [editMessage, setEditMessage] = useState7(null);
+  const [reloadKey, setReloadKey] = useState7(0);
   const refreshDetails = useRef3(null);
-  useEffect8(() => {
+  useEffect7(() => {
     let cancelled = false;
     let loading = false;
     let queued = null;
@@ -1883,7 +1903,7 @@ function GuestDetailsPanel({ hostId, state, listState, refreshKey, onGuestState 
       refreshDetails.current = null;
     };
   }, [hostId, reloadKey, onGuestState]);
-  useEffect8(() => {
+  useEffect7(() => {
     refreshDetails.current?.(listState);
   }, [hostId, reloadKey, refreshKey, listState]);
   const loadError = error ? /* @__PURE__ */ jsxs9("p", { className: "mt-2 text-xs text-red-400", children: [
@@ -1899,11 +1919,11 @@ function GuestDetailsPanel({ hostId, state, listState, refreshKey, onGuestState 
   return /* @__PURE__ */ jsxs9("div", { className: "mt-2 text-xs", "data-testid": `details-${hostId}`, children: [
     loadError,
     /* @__PURE__ */ jsx9(GuestBadges, { ...state }),
-    deck().hasPermission("hosts.execute") && !editing && /* @__PURE__ */ jsx9("button", { type: "button", disabled: !!state.lock, onClick: () => {
+    !readOnly && deck().hasPermission("hosts.execute") && !editing && /* @__PURE__ */ jsx9("button", { type: "button", disabled: !!state.lock, onClick: () => {
       setEditMessage(null);
       setEditing(true);
     }, className: "mb-2 px-2 py-1 border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition disabled:opacity-40", children: "Hardware \xE4ndern" }),
-    editing && /* @__PURE__ */ jsx9(
+    !readOnly && editing && /* @__PURE__ */ jsx9(
       GuestEditForm,
       {
         hostId,
@@ -1929,7 +1949,7 @@ function GuestDetailsPanel({ hostId, state, listState, refreshKey, onGuestState 
       /* @__PURE__ */ jsxs9("div", { children: [
         /* @__PURE__ */ jsx9("dt", { className: "opacity-60", children: "System" }),
         /* @__PURE__ */ jsxs9("dd", { children: [
-          d.os ?? "?",
+          d.os_label ?? d.os ?? "?",
           d.kind === "qemu" ? ` \xB7 ${d.bios} \xB7 ${d.machine}` : d.unprivileged ? " \xB7 unprivilegiert" : " \xB7 privilegiert"
         ] })
       ] }),
@@ -1984,9 +2004,9 @@ function GuestDetailsPanel({ hostId, state, listState, refreshKey, onGuestState 
   ] });
 }
 function NodeHealthPanel({ hostId }) {
-  const [health, setHealth] = useState8(null);
-  const [error, setError] = useState8(null);
-  useEffect8(() => {
+  const [health, setHealth] = useState7(null);
+  const [error, setError] = useState7(null);
+  useEffect7(() => {
     let cancelled = false;
     authedFetch(`/ext/proxmox/nodes/${hostId}/health`).then(async (res) => {
       if (!res.ok) throw new Error(await errorText(res));
@@ -2103,8 +2123,8 @@ function NodeCard({
   updates,
   onOpenUpdates
 }) {
-  const [open, setOpen] = useState8(focused);
-  useEffect8(() => {
+  const [open, setOpen] = useState7(focused);
+  useEffect7(() => {
     if (focused) setOpen(true);
   }, [focused, visit]);
   return /* @__PURE__ */ jsxs9("div", { id: `host-${node.id}`, className: `mb-2 rounded border border-white/10 p-2 text-sm ${focused ? FOCUS_CLASS : ""}`, children: [
@@ -2138,9 +2158,9 @@ function NodeCard({
   ] });
 }
 function MetricsPanel({ hostId }) {
-  const [metrics, setMetrics] = useState8(null);
-  const [error, setError] = useState8(null);
-  useEffect8(() => {
+  const [metrics, setMetrics] = useState7(null);
+  const [error, setError] = useState7(null);
+  useEffect7(() => {
     let cancelled = false;
     authedFetch(`/hosts/${hostId}/metrics`).then((res) => {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -2191,17 +2211,17 @@ function ConnectionsPanel({
   version = 0,
   bare = false
 }) {
-  const [connections, setConnections] = useState8(null);
-  const [error, setError] = useState8(null);
-  const [message, setMessage] = useState8(null);
-  const [showAddForm, setShowAddForm] = useState8(false);
-  const [newName, setNewName] = useState8("");
-  const [newBaseUrl, setNewBaseUrl] = useState8("");
-  const [newTokenId, setNewTokenId] = useState8("");
-  const [newTlsInsecure, setNewTlsInsecure] = useState8(false);
-  const [pending, setPending] = useState8(null);
-  const [oldTokensFor, setOldTokensFor] = useState8(null);
-  const [certificateFor, setCertificateFor] = useState8(null);
+  const [connections, setConnections] = useState7(null);
+  const [error, setError] = useState7(null);
+  const [message, setMessage] = useState7(null);
+  const [showAddForm, setShowAddForm] = useState7(false);
+  const [newName, setNewName] = useState7("");
+  const [newBaseUrl, setNewBaseUrl] = useState7("");
+  const [newTokenId, setNewTokenId] = useState7("");
+  const [newTlsInsecure, setNewTlsInsecure] = useState7(false);
+  const [pending, setPending] = useState7(null);
+  const [oldTokensFor, setOldTokensFor] = useState7(null);
+  const [certificateFor, setCertificateFor] = useState7(null);
   const load = useCallback3(() => {
     setError(null);
     authedFetch("/ext/proxmox/connections").then((res) => {
@@ -2209,7 +2229,7 @@ function ConnectionsPanel({
       return res.json();
     }).then(setConnections).catch((err) => setError(err instanceof Error ? err.message : String(err)));
   }, []);
-  useEffect8(() => {
+  useEffect7(() => {
     load();
   }, [load, version]);
   async function addConnection(e) {
@@ -2474,20 +2494,20 @@ function ProxmoxNodePage() {
   const tabParam = urlParams.get("tab");
   const tab = isTab(tabParam) ? tabParam : focusTasks ? "tasks" : "guests";
   const setTab = useCallback3((id) => updateUrl({ tab: id, host: null, tasks: null }), [updateUrl]);
-  const [hosts, setHosts] = useState8(null);
-  const [error, setError] = useState8(null);
-  const [pending, setPending] = useState8(() => /* @__PURE__ */ new Set());
-  const [actionMessages, setActionMessages] = useState8(() => /* @__PURE__ */ new Map());
-  const [expanded, setExpanded] = useState8(focusHost);
+  const [hosts, setHosts] = useState7(null);
+  const [error, setError] = useState7(null);
+  const [pending, setPending] = useState7(() => /* @__PURE__ */ new Set());
+  const [actionMessages, setActionMessages] = useState7(() => /* @__PURE__ */ new Map());
+  const [expanded, setExpanded] = useState7(focusHost);
   const expandedFor = useRef3(visits);
-  useEffect8(() => {
+  useEffect7(() => {
     if (expandedFor.current === visits) return;
     expandedFor.current = visits;
     setExpanded(focusHost);
   }, [visits, focusHost]);
   const taskFocus = focusTasks ? focusHost : null;
-  const [snapshotRefresh, setSnapshotRefresh] = useState8(0);
-  const [guestRefresh, setGuestRefresh] = useState8(0);
+  const [snapshotRefresh, setSnapshotRefresh] = useState7(0);
+  const [guestRefresh, setGuestRefresh] = useState7(0);
   const rememberGuestState = useCallback3(({ hostId, listState, details }) => {
     setHosts((previous) => previous?.map((host) => {
       if (host.id !== hostId) return host;
@@ -2500,23 +2520,23 @@ function ProxmoxNodePage() {
     latestHosts.current = hosts;
   }, [hosts]);
   const latestHostRequest = useRef3(0);
-  const [storage, setStorage] = useState8(null);
-  const [tasks, setTasks] = useState8(null);
-  const [updates, setUpdates] = useState8(null);
-  const [updatesErrors, setUpdatesErrors] = useState8([]);
-  const [storageErrors, setStorageErrors] = useState8([]);
-  const [updatesLoadError, setUpdatesLoadError] = useState8(null);
-  const [tasksLoadError, setTasksLoadError] = useState8(null);
-  const [storageLoadError, setStorageLoadError] = useState8(null);
+  const [storage, setStorage] = useState7(null);
+  const [tasks, setTasks] = useState7(null);
+  const [updates, setUpdates] = useState7(null);
+  const [updatesErrors, setUpdatesErrors] = useState7([]);
+  const [storageErrors, setStorageErrors] = useState7([]);
+  const [updatesLoadError, setUpdatesLoadError] = useState7(null);
+  const [tasksLoadError, setTasksLoadError] = useState7(null);
+  const [storageLoadError, setStorageLoadError] = useState7(null);
   const canConnect = deck().hasPermission("secrets.write");
-  const [connectOpen, setConnectOpen] = useState8(false);
-  const [connectionsVersion, setConnectionsVersion] = useState8(0);
-  const [connectedAt, setConnectedAt] = useState8(0);
+  const [connectOpen, setConnectOpen] = useState7(false);
+  const [connectionsVersion, setConnectionsVersion] = useState7(0);
+  const [connectedAt, setConnectedAt] = useState7(0);
   const updatesLoader = useRef3(null);
   const loadUpdates = useCallback3(() => {
     updatesLoader.current?.();
   }, []);
-  useEffect8(() => {
+  useEffect7(() => {
     let active = true;
     let running = false;
     let queued = false;
@@ -2557,12 +2577,12 @@ function ProxmoxNodePage() {
       window.removeEventListener("focus", loadUpdates);
     };
   }, [loadUpdates]);
-  const [showConsoleTasks, setShowConsoleTasks] = useState8(false);
+  const [showConsoleTasks, setShowConsoleTasks] = useState7(false);
   const loadTasks = useCallback3(() => {
     setTasksLoadError(null);
     fetchJson(`/ext/proxmox/tasks?limit=100${showConsoleTasks ? "&include_console=true" : ""}`).then((body) => setTasks(body.tasks ?? [])).catch((err) => setTasksLoadError(errorMessage(err)));
   }, [showConsoleTasks]);
-  useEffect8(() => {
+  useEffect7(() => {
     loadTasks();
   }, [loadTasks, snapshotRefresh]);
   const loadStorage = useCallback3(() => {
@@ -2572,20 +2592,20 @@ function ProxmoxNodePage() {
       setStorageErrors(body.errors ?? []);
     }).catch((err) => setStorageLoadError(errorMessage(err)));
   }, []);
-  useEffect8(() => {
+  useEffect7(() => {
     loadStorage();
   }, [loadStorage]);
   const load = useCallback3(() => {
     const request = ++latestHostRequest.current;
     setError(null);
-    return fetchJson("/hosts?tag=proxmox").then((rows) => {
+    return fetchJson("/ext/proxmox/hosts").then((rows) => {
       if (request !== latestHostRequest.current) return;
       setHosts((previous) => {
         const previousById = new Map(previous?.map((host) => [host.id, host]));
         return rows.map((host) => {
           const before = previousById.get(host.id);
           const metadata = host.metadata ?? {};
-          const sameObservation = before !== void 0 && before.metadata.observed_at === metadata.observed_at && before.metadata.observation?.source === metadata.observation?.source && before.metadata.observation?.order === metadata.observation?.order && before.metadata.template === metadata.template && before.metadata.lock === metadata.lock;
+          const sameObservation = before !== void 0 && before.metadata.observed_at === metadata.observed_at && before.metadata.observation?.source === metadata.observation?.source && before.metadata.observation?.order === metadata.observation?.order && before.metadata.demo_fixture === metadata.demo_fixture && before.metadata.template === metadata.template && before.metadata.lock === metadata.lock;
           const details = before?.detailState;
           return {
             ...host,
@@ -2594,12 +2614,13 @@ function ProxmoxNodePage() {
           };
         });
       });
-      setGuestRefresh((n) => n + 1);
     }).catch((err) => {
       if (request === latestHostRequest.current) setError(errorMessage(err));
+    }).finally(() => {
+      if (request === latestHostRequest.current) setGuestRefresh((n) => n + 1);
     });
   }, []);
-  useEffect8(() => {
+  useEffect7(() => {
     let cancelled = false;
     let timer;
     async function refresh() {
@@ -2612,13 +2633,13 @@ function ProxmoxNodePage() {
       window.clearTimeout(timer);
     };
   }, [load]);
-  useEffect8(() => {
+  useEffect7(() => {
     if (!connectedAt) return void 0;
     const timer = window.setTimeout(load, RELOAD_AFTER_CONNECT_MS);
     return () => window.clearTimeout(timer);
   }, [connectedAt, load]);
   const scrolledFor = useRef3(null);
-  useEffect8(() => {
+  useEffect7(() => {
     if (!hosts || !focusHost || scrolledFor.current === visits) return;
     const target = hosts.find((h) => h.id === focusHost);
     if (!target) return;
@@ -2628,9 +2649,9 @@ function ProxmoxNodePage() {
     const { connection } = parseProviderRef(target.provider_ref);
     scrollToElement(tab === "tasks" ? `tasks-${connection}` : tab === "storage" ? `storage-${connection}` : `host-${target.id}`);
   }, [hosts, tasks, storage, focusHost, tab, visits]);
-  const [shieldLinks, setShieldLinks] = useState8({});
+  const [shieldLinks, setShieldLinks] = useState7({});
   const nodeIds = (hosts ?? []).filter((h) => h.kind === "hypervisor" || h.kind === "node").map((h) => h.id).join(",");
-  useEffect8(() => {
+  useEffect7(() => {
     if (tab !== "updates" || !nodeIds) return;
     let cancelled = false;
     void Promise.all(nodeIds.split(",").map(async (id) => {
@@ -2698,25 +2719,25 @@ function ProxmoxNodePage() {
   const empty = !hosts || hosts.length === 0;
   const taskHost = (hosts ?? []).find((h) => h.id === taskFocus) ?? null;
   const taskRef = taskHost ? parseProviderRef(taskHost.provider_ref) : null;
+  const taskExample = Boolean(taskHost?.metadata?.demo_fixture);
   function tasksFor(connection) {
     const all = (tasks ?? []).filter((t) => t.connection === connection);
     if (!taskRef || taskRef.connection !== connection) return all;
-    return all.filter((t) => t.node === taskRef.node && (taskRef.vmid === null || t.guest_id === taskRef.vmid));
+    return all.filter((t) => Boolean(t.example) === taskExample && t.node === taskRef.node && (taskRef.vmid === null || t.guest_id === taskRef.vmid));
   }
   const taskConnections = taskRef ? connections.filter((c) => c === taskRef.connection) : connections;
   const storageFocus = tab === "storage" && focusHost ? (hosts ?? []).find((h) => h.id === focusHost) : void 0;
   const storageRef = storageFocus ? parseProviderRef(storageFocus.provider_ref) : null;
+  const matchesUpdate = (node, update) => {
+    const ref = parseProviderRef(node.provider_ref);
+    return ref.connection === update.connection && ref.node === update.node && node.metadata?.demo_fixture === "node" === Boolean(update.example);
+  };
   const shieldHrefFor = (u) => {
-    const node = nodes.find((h) => {
-      const ref = parseProviderRef(h.provider_ref);
-      return ref.connection === u.connection && ref.node === u.node;
-    });
+    if (u.example) return void 0;
+    const node = nodes.find((h) => matchesUpdate(h, u));
     return node ? shieldLinks[node.id] : void 0;
   };
-  const nodeUpdates = (node) => {
-    const ref = parseProviderRef(node.provider_ref);
-    return updates?.find((u) => u.connection === ref.connection && u.node === ref.node);
-  };
+  const nodeUpdates = (node) => updates?.find((u) => matchesUpdate(node, u));
   const ownUpdates = (updates ?? []).filter((u) => connections.includes(u.connection));
   const ownPools = (storage ?? []).filter((p) => connections.includes(p.connection));
   return /* @__PURE__ */ jsxs9("div", { className: "mx-auto w-full max-w-7xl p-4 sm:p-6", children: [
@@ -2796,9 +2817,10 @@ function ProxmoxNodePage() {
           /* @__PURE__ */ jsx9("tbody", { role: "rowgroup", className: CARD_BODY, children: guests.filter((g) => parseProviderRef(g.provider_ref).connection === connection).map((host) => {
             const { node } = parseProviderRef(host.provider_ref);
             const isExpanded = expanded === host.id;
+            const readOnly = host.metadata?.demo_fixture === "guest";
             const state = guestState(host);
             const blocked = (actionType) => isGuestActionBlocked(state, actionType);
-            const visible = state.template ? [] : VM_ACTIONS.filter((a) => !a.showWhen || a.showWhen(host.status));
+            const visible = readOnly || state.template ? [] : VM_ACTIONS.filter((a) => !a.showWhen || a.showWhen(host.status));
             const runAction2 = (action) => void trigger(host.id, host.display_name, action.type, action.confirm, {}, action.dangerConfirm);
             const isBusy = (type) => pending.has(`${host.id}:${type}`);
             return /* @__PURE__ */ jsxs9(Fragment4, { children: [
@@ -2825,7 +2847,7 @@ function ProxmoxNodePage() {
                 ] }),
                 /* @__PURE__ */ jsx9("td", { "data-label": "Status", role: "cell", className: `${CARD_CELL} min-w-0 [overflow-wrap:anywhere] hidden md:py-1.5 md:whitespace-nowrap md:table-cell ${STATUS_TONE[host.status] ?? ""}`, children: HOST_STATUS_LABEL[host.status] ?? host.status }),
                 /* @__PURE__ */ jsx9("td", { role: "cell", className: `${CARD_CELL_PLAIN} min-w-0 [overflow-wrap:anywhere] py-1 sm:py-1.5`, children: /* @__PURE__ */ jsxs9("div", { className: "flex flex-wrap gap-1.5 sm:justify-end", children: [
-                  host.status === "up" && !state.template ? /* @__PURE__ */ jsx9(
+                  readOnly ? null : host.status === "up" && !state.template ? /* @__PURE__ */ jsx9(
                     "a",
                     {
                       href: `/console/${host.id}`,
@@ -2876,12 +2898,13 @@ function ProxmoxNodePage() {
                 /* @__PURE__ */ jsx9("td", { role: "cell", className: `${CARD_CELL_PLAIN} min-w-0 [overflow-wrap:anywhere]` }),
                 /* @__PURE__ */ jsxs9("td", { role: "cell", colSpan: 3, className: `${CARD_CELL_PLAIN} min-w-0 [overflow-wrap:anywhere] bg-black/20 sm:py-2`, children: [
                   /* @__PURE__ */ jsx9(MetricsPanel, { hostId: host.id }),
-                  /* @__PURE__ */ jsx9(GuestDetailsPanel, { hostId: host.id, state, listState: host.metadata, refreshKey: guestRefresh, onGuestState: rememberGuestState }),
+                  /* @__PURE__ */ jsx9(GuestDetailsPanel, { hostId: host.id, readOnly, state, listState: host.metadata, refreshKey: guestRefresh, onGuestState: rememberGuestState }),
                   /* @__PURE__ */ jsx9("p", { className: "mt-2 mb-1 text-xs font-medium opacity-60", children: "Snapshots" }),
                   /* @__PURE__ */ jsx9(
                     SnapshotsPanel,
                     {
                       hostId: host.id,
+                      readOnly,
                       refreshKey: snapshotRefresh,
                       isPending: (actionType, snapname) => blocked(actionType) || pending.has(pendingKey(host.id, actionType, snapname)),
                       onAction: (actionType, snapname) => void trigger(
@@ -3063,7 +3086,7 @@ function Summary({ nodes, guests, connections, updates, pools, updatesIncomplete
   else {
     const count = updatesCount(updates);
     const reboot = updates.some((u) => u.reboot_pending);
-    const incomplete = updatesIncomplete || updates.some((u) => u.error) || connections.some((c) => !updates.some((u) => u.connection === c));
+    const incomplete = updatesIncomplete || updates.some((u) => u.error || u.complete === false) || connections.some((c) => !updates.some((u) => u.connection === c));
     const outdated = updates.some((u) => !u.error && (u.last_check_ok === false || u.last_check_stale));
     if (count > 0) updatesTile = { value: String(count), hint: count === 1 ? "Paket wartet" : "Pakete warten", tone: "warn" };
     else if (reboot) updatesTile = { value: "Neustart", hint: "Neustart n\xF6tig, damit ein Update gilt", tone: "warn" };
@@ -3072,9 +3095,11 @@ function Summary({ nodes, guests, connections, updates, pools, updatesIncomplete
     else updatesTile = { value: "aktuell", hint: "alles auf dem neuesten Stand", tone: "good" };
     if (count > 0 && reboot) updatesTile.hint += " \xB7 Neustart n\xF6tig";
     if ((count > 0 || reboot) && incomplete) updatesTile.hint += " \xB7 nicht alles abrufbar";
+    const coverage = updates.filter((u) => u.complete === false).map((u) => `${u.node}: ${u.summary}`);
+    if (coverage.length) updatesTile.hint += ` \xB7 ${coverage.join("; ")}`;
     const oldStamps = updates.filter((u) => u.stale && u.observed_at != null).map((u) => u.observed_at);
     if (oldStamps.length) {
-      if (count === 0 && !reboot) updatesTile = { value: "0", tone: "warn", hint: "nicht alles abrufbar" };
+      if (count === 0 && !reboot) updatesTile.value = "0";
       updatesTile.tone = "warn";
       updatesTile.hint += ` \xB7 Stand von ${new Date(Math.min(...oldStamps) * 1e3).toLocaleString("de-DE")}`;
     }

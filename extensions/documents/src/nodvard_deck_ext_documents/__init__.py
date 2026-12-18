@@ -103,6 +103,7 @@ class InboxRunOut(BaseModel):
     wrong_content: list[str] = []
     failed: list[str] = []
     more_waiting: bool = False
+    remaining: int = 0
 
 
 class InboxStatusOut(BaseModel):
@@ -485,6 +486,8 @@ class Extension(NodvardExtension):
 
         inbox_tasks: set[asyncio.Task[Any]] = set()
         inbox_ready: dict[str, Any] = {"value": None, "at": 0.0}
+        inbox_folder: str | None = None
+        inbox_failed_paths: dict[str, None] = {}
 
         async def _nextcloud_ready() -> bool:
             """Ob die Nextcloud eingerichtet ist. Die Abfrage baut die Verbindung samt Zugriff auf den Tresor, und
@@ -507,12 +510,17 @@ class Extension(NodvardExtension):
             verdrängt das letzte Ergebnis nicht, sonst wäre ein Hinweis auf eine übersprungene Datei nach
             15 Minuten weg; er setzt nur „zuletzt nachgesehen“."""
 
+            nonlocal inbox_folder
+            if inbox_folder != folder:
+                inbox_failed_paths.clear()
+                inbox_folder = folder
+
             async def _store(content: bytes, content_type: str, filename: str, mark: Any) -> str:
                 return (await _store_document(content, content_type, filename, on_saved=mark)).id
 
             notable = True
             try:
-                result = await fetch_inbox(ctx, folder, _store)
+                result = await fetch_inbox(ctx, folder, _store, failed_paths=inbox_failed_paths)
                 run = InboxRunOut(at=utcnow(), ok=True, **result.as_dict())
                 notable = result.notable
             except InboxError as exc:
@@ -523,8 +531,13 @@ class Extension(NodvardExtension):
                     at=utcnow(), ok=False, message="Der Abruf ist unerwartet gescheitert. Einzelheiten stehen im Protokoll des Servers.",
                 )
             inbox_state["last_checked_at"] = run.at
-            if manual or notable or inbox_state["last_run"] is None:
+            previous = inbox_state["last_run"]
+            if manual or notable or previous is None:
                 inbox_state["last_run"] = run
+            elif previous.more_waiting:
+                inbox_state["last_run"] = previous.model_copy(update={
+                    "remaining": run.remaining, "more_waiting": run.more_waiting,
+                })
             return run
 
         async def _inbox_job() -> dict[str, Any]:

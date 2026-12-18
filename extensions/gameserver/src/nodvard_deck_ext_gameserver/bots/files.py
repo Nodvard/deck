@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import contextlib
+import heapq
+import json
 import logging
 import re
 import secrets
@@ -187,6 +189,11 @@ class _TooMany(Exception):
     pass
 
 
+class BotFilePage(Page):
+    items: list[FileEntry]
+    total: int
+
+
 async def _scan(sftp: Any, folder: bytes, limit: int) -> list[Any]:
     """Liest einen Ordner mit Namen als Bytes und bricht ab, sobald er mehr als `limit` Einträge hat."""
     names = []
@@ -318,6 +325,16 @@ class BotFileSource:
             return _entry(_virtual(location), attrs)
 
     async def list_dir(self, path: PurePosixPath, *, cursor: str | None = None) -> Page[FileEntry]:
+        return await self._list_dir(path, cursor=cursor)
+
+    @property
+    def list_page_size(self) -> int:
+        return MAX_ENTRIES
+
+    async def list_dir_snapshot(self, path: PurePosixPath, *, limit: int) -> Page[FileEntry]:
+        return await self._list_dir(path, cursor=None, limit=limit)
+
+    async def _list_dir(self, path: PurePosixPath, *, cursor: str | None, limit: int | None = None) -> Page[FileEntry]:
         location = locate(path)
         if location.area is None:
             _, _, bots = await self._state()
@@ -330,20 +347,39 @@ class BotFileSource:
             real, attrs = await resolve(sftp, base, location)
             if not statmod.S_ISDIR(attrs.permissions):
                 raise _refused(400, "Das ist kein Ordner.")
-            try:
-                names = await _scan(sftp, real.encode(), MAX_ENTRIES)
-            except _TooMany:
-                raise _refused(413, f"Dieser Ordner hat mehr als {MAX_ENTRIES} Einträge. Deck zeigt ihn nicht an.") from None
+            after = None
+            if cursor is not None:
+                try:
+                    folder, is_file, filename = json.loads(cursor)
+                    if folder != str(path) or type(is_file) is not bool or not isinstance(filename, str):
+                        raise ValueError
+                    after = (is_file, filename)
+                except (ValueError, TypeError):
+                    raise _refused(400, "Ungültige Fortsetzung für diesen Ordner.") from None
+            parent = _virtual(location)
+            total = 0
+            page_size = MAX_ENTRIES if limit is None else limit
+            pending = []
+            async for name in sftp.scandir(real.encode()):
+                filename = name.filename.decode(errors="surrogateescape")
+                if not _visible(location, filename, name.attrs.permissions):
+                    continue
+                total += 1
+                if limit is not None and total > limit:
+                    raise _refused(413, f"Dieser Ordner hat mehr als {limit} Einträge.")
+                key = (not statmod.S_ISDIR(name.attrs.permissions), filename)
+                if after is not None and key <= after:
+                    continue
+                pending.append((key, name.attrs))
+                if len(pending) >= 2 * (page_size + 1):
+                    pending = heapq.nsmallest(page_size + 1, pending, key=lambda item: item[0])
+            pending = heapq.nsmallest(page_size + 1, pending, key=lambda item: item[0])
             # Gelesen wurde über den Pfad; zeigt er inzwischen woanders hin, könnten die Namen von dort stammen.
             await resolve(sftp, base, location)
-            parent = _virtual(location)
-            # Namen, die kein UTF-8 sind, kann die Oberfläche nicht ansprechen; sie fehlen in der Liste.
-            decoded = [(name.filename.decode(errors="surrogateescape"), name.attrs) for name in names]
-            items = [
-                _entry(parent / filename, attrs) for filename, attrs in decoded
-                if _visible(location, filename, attrs.permissions)
-            ]
-            return Page(items=sorted(items, key=lambda entry: (not entry.is_dir, entry.name)))
+            more = len(pending) > page_size
+            items = [_entry(parent / key[1], attrs) for key, attrs in pending[:page_size]]
+            next_cursor = json.dumps([str(path), *pending[page_size - 1][0]]) if more else None
+            return BotFilePage(items=items, next_cursor=next_cursor, total=total)
 
     async def open_read(self, path: PurePosixPath, *, offset: int = 0):
         location = locate(path)

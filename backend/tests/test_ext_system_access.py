@@ -9,6 +9,8 @@ import pytest
 from nodvard_deck.services import extensions as extensions_service
 from test_ext_system_lxc_cpu import LXC_CPU_SOURCE, lxc_stat  # noqa: F401
 
+from extension_test_support import enable_module
+
 EXTENSIONS = Path(__file__).resolve().parents[2] / "extensions"
 
 
@@ -42,7 +44,7 @@ async def test_missing_access_returns_conflict_without_ssh(client, db_session, t
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
     test_settings.extensions_dir = EXTENSIONS
     await extensions_service.discover_and_sync(db_session, test_settings)
-    assert (await client.post("/api/v1/extensions/system/enable", headers=headers)).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/system/enable", headers=headers)).status_code == 200
     ctx = get_extension_runtime().loaded["system"].ctx
     host = SimpleNamespace(id="h1", name="heimserver", display_name="Heimserver", os_family="linux", has_credential=False)
     monkeypatch.setattr(ctx.hosts, "get", AsyncMock(return_value=host))
@@ -77,7 +79,7 @@ async def test_lxc_assignment_filters_node_values(
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
     test_settings.extensions_dir = EXTENSIONS
     await extensions_service.discover_and_sync(db_session, test_settings)
-    assert (await client.post("/api/v1/extensions/system/enable", headers=headers)).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/system/enable", headers=headers)).status_code == 200
     ctx = get_extension_runtime().loaded["system"].ctx
     host = SimpleNamespace(
         id="ct", name="container", display_name="Container", address="192.0.2.10", kind="lxc",
@@ -140,7 +142,7 @@ async def test_health_widget_keeps_other_servers_when_lxc_cpu_is_invalid(client,
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
     test_settings.extensions_dir = EXTENSIONS
     await extensions_service.discover_and_sync(db_session, test_settings)
-    assert (await client.post("/api/v1/extensions/system/enable", headers=headers)).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/system/enable", headers=headers)).status_code == 200
     ctx = get_extension_runtime().loaded["system"].ctx
     container = SimpleNamespace(
         id="ct", name="container", display_name="Container", address="192.0.2.10", kind="lxc",

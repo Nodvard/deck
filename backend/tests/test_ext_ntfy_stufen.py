@@ -23,6 +23,8 @@ from nodvard_deck.ext.runtime import get_extension_runtime, reset_extension_runt
 from nodvard_deck.models import NotificationDelivery
 from nodvard_deck.services import notifications as notifications_service
 
+from extension_test_support import enable_module
+
 SCHEMA_PATH = REPO_EXTENSIONS_DIR / "ntfy" / "settings.schema.json"
 
 
@@ -311,7 +313,7 @@ async def test_the_subscribe_link_route_serves_the_saved_settings_and_needs_the_
 
     await extensions_service.discover_and_sync(db_session, test_settings.model_copy(update={"extensions_dir": REPO_EXTENSIONS_DIR}))
     owner = _auth_header(await _bootstrap_owner(client))
-    assert (await client.post("/api/v1/extensions/ntfy/enable", headers=owner)).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/ntfy/enable", headers=owner)).status_code == 200
 
     # Der Pfad, den das Schema nennt, ist wirklich die Route der Erweiterung.
     schema = (await client.get("/api/v1/extensions/ntfy/settings", headers=owner)).json()["schema"]

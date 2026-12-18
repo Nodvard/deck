@@ -69,7 +69,7 @@ def test_the_audit_result_carries_the_german_texts_for_its_findings():
         suggestions=["KRNL-6000: One or more sysctl values differ", "ZZZZ-1234: unbekannt"],
         error=None, created_at=datetime(2026, 10, 8, tzinfo=UTC),
     )
-    out = audit_out(record)
+    out = audit_out(record, show_output=True)
     assert set(out["help"]) == {"PKGS-7392", "KRNL-6000"}
     assert "Docker und Proxmox" in out["help"]["KRNL-6000"]["todo"]
     assert out["warnings"] == record.warnings and out["suggestions"] == record.suggestions

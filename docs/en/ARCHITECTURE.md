@@ -304,7 +304,7 @@ of the Docker module, no list is needed: the check for old names only forbids th
 | Database file `lattice.db` (also `db/lattice.db` in backups) | Renaming would need a migration; after a rollback, the old image would open an empty database |
 | Docker volume `deploy_lattice_data` | Otherwise the dashboard starts empty |
 | Target folder `~/lattice-deploy-test` of `scripts/deploy_pi.sh` (default value of `DEPLOY_ROOT`) | Installations deployed this way depend on it; freely selectable via `DEPLOY_ROOT` |
-| Linux user `lattice` (UID 1000) in the container | File permissions in the data folder |
+| Linux user `lattice` in the container, only as a second name for UID 1000 (the user is called `nodvard-deck`) | Older instructions with `compose exec -u lattice` keep working; stays until 2.0 |
 | Default `lattice` for `username` in `POST /hosts/{id}/credentials/generate-key` (when generating, the UI suggests `nodvard` and always sends the name); on existing servers the user `lattice`, older keys with comment `lattice@<name>`, and old sudo files `/etc/sudoers.d/lattice-<user>` | Older API callers often send no name, so a different default would be a silent behavior change for them; existing servers are set up this way. New keys get `nodvard@<name>`, new sudo rules `/etc/sudoers.d/nodvard-<user>`; the setup command (with sudo) removes an old rule only if it is exactly the one Nodvard Deck created earlier |
 | Names on managed servers (systemd units `lattice-upgrade-*`, rollback tags, state folders) | Resuming and rolling back updates depend on them |
 | API value `source: "lattice"` | Documented value, clients evaluate it |

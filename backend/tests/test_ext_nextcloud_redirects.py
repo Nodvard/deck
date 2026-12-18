@@ -6,11 +6,13 @@ nirgends in einem Text. `ctx.http` folgt Weiterleitungen nie."""
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from pathlib import Path, PurePosixPath
 
 import httpx
 import pytest
+from nodvard_sdk.errors import FileSearchIncomplete
 from raw_http_helpers import BROKEN_ANSWERS, REDIRECT_ANSWERS, raw_http_server, whole_chain
 from test_ext_nextcloud import _auth_header, _cleanup_sys_path, _setup_nextcloud  # noqa: F401 -- autouse-Fixture
 
@@ -43,7 +45,7 @@ class FakeHttp:
 
         self._client = httpx.AsyncClient(transport=httpx.MockTransport(_record))
 
-    async def request(self, method, url, *, insecure_tls=False, **kwargs):
+    async def request(self, method, url, *, insecure_tls=False, max_response_bytes=None, **kwargs):
         return await self._client.request(method, url, **kwargs)
 
     def stream(self, method, url, *, insecure_tls=False, **kwargs):
@@ -218,7 +220,7 @@ class RealHttp:
     def __init__(self) -> None:
         self._client = httpx.AsyncClient(trust_env=False)
 
-    async def request(self, method, url, *, insecure_tls=False, **kwargs):
+    async def request(self, method, url, *, insecure_tls=False, max_response_bytes=None, **kwargs):
         return await self._client.request(method, url, **kwargs)
 
     def stream(self, method, url, *, insecure_tls=False, **kwargs):
@@ -263,14 +265,12 @@ async def test_a_broken_body_while_downloading_is_a_readable_error():
 
 
 @pytest.mark.asyncio
-async def test_an_error_in_the_callers_code_stays_what_it_is():
+@pytest.mark.parametrize("error_type", [KeyError, ValueError])
+async def test_an_error_in_the_callers_code_stays_what_it_is(error_type):
     connector, _ = _connector(lambda request: httpx.Response(200, content=b"hallo"))
-    with pytest.raises(KeyError):
+    with pytest.raises(error_type, match="Fehler beim Aufrufer"):
         async with connector.open_read("/docs/a.txt"):
-            raise KeyError("Fehler beim Aufrufer")
-    with pytest.raises(ValueError, match="Fehler beim Aufrufer"):
-        async with connector.open_read("/docs/a.txt"):
-            raise ValueError("Fehler beim Aufrufer")
+            raise error_type("Fehler beim Aufrufer")
 
 
 @pytest.mark.asyncio
@@ -289,9 +289,71 @@ async def test_search_skips_a_file_whose_download_redirects_to_an_unusable_name(
 
     connector, http = _connector(handler)
     source = NextcloudFileSource(Ctx(handler), connector)
-    hits = [entry async for entry in source.search("geheim", root=PurePosixPath("/docs"))]
+    hits = []
+    with pytest.raises(FileSearchIncomplete):
+        async for entry in source.search("geheim", root=PurePosixPath("/docs")):
+            hits.append(entry)
     assert hits == []
-    assert any(r.method == "GET" for r in http.requests), "der Dateianfang wurde gelesen"
+    assert [(r.method, r.url.path) for r in http.requests] == [
+        ("PROPFIND", "/remote.php/dav/files/alice/docs"),
+        ("GET", "/remote.php/dav/files/alice/docs/notiz.txt"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["search", "search_page"])
+@pytest.mark.parametrize("self_entry", [False, True])
+async def test_search_stops_reading_propfind_at_the_entry_limit(monkeypatch, method, self_entry):
+    monkeypatch.setitem(NextcloudFileSource.search.__globals__, "_MAX_SEARCH_ENTRIES", 2)
+    reads = []
+    row = (
+        b"<d:response><d:href>/remote.php/dav/files/alice/treffer.bin</d:href>"
+        b"<d:propstat><d:prop/></d:propstat></d:response>"
+    )
+    closed = []
+
+    class Listing(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'<d:multistatus xmlns:d="DAV:">'
+            if self_entry:
+                yield b"<d:response><d:href>/remote.php/dav/files/alice/</d:href></d:response>"
+            for i in range(10):
+                reads.append(i)
+                yield row * 150
+            yield b"</d:multistatus>"
+
+        async def aclose(self):
+            closed.append(True)
+
+    ctx = Ctx(lambda request: httpx.Response(207, stream=Listing()))
+    connector = NextcloudConnector(ctx, base_url=BASE, username="alice", password="x")
+    source = NextcloudFileSource(ctx, connector)
+    hits = []
+    with pytest.raises(FileSearchIncomplete):
+        async for entry in getattr(source, method)("treffer", root=PurePosixPath("/")):
+            hits.append(entry.path)
+    assert hits == ["/treffer.bin", "/treffer.bin"]
+    assert reads == [0]
+    assert closed == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["search", "search_page"])
+async def test_search_propfind_deadline_marks_the_search_incomplete(monkeypatch, method):
+    monkeypatch.setitem(NextcloudConnector.search_children.__globals__, "_PROPFIND_TIMEOUT_S", 0)
+
+    async def handler(request):
+        await asyncio.Future()
+
+    ctx = Ctx(handler)
+    connector = NextcloudConnector(ctx, base_url=BASE, username="alice", password="x")
+    source = NextcloudFileSource(ctx, connector)
+
+    async def search():
+        return [entry async for entry in getattr(source, method)("treffer", root=PurePosixPath("/"))]
+
+    with pytest.raises(FileSearchIncomplete):
+        await asyncio.wait_for(search(), timeout=1)
 
 
 @pytest.mark.asyncio
@@ -310,13 +372,143 @@ async def test_download_streams_the_content_on_success(code):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("code", [200, 201, 204, 207])
-async def test_every_2xx_counts_as_success_for_the_writing_calls(code):
-    connector, _ = _connector(lambda request: httpx.Response(code, text=MULTISTATUS if code == 207 else ""))
-    await connector.mkdir("/docs/neu")
-    await connector.remove("/docs/a.txt")
-    await connector.rename("/docs/a.txt", "/docs/b.txt")
-    await _upload(connector)
+@pytest.mark.parametrize("call", ["mkdir", "upload", "remove", "rename"])
+@pytest.mark.parametrize("code", [200, 201, 204])
+async def test_completed_statuses_count_as_success_for_the_writing_calls(call, code):
+    connector, _ = _connector(lambda request: httpx.Response(code))
+    await CALLS[call](connector)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["mkdir", "upload", "remove", "rename"])
+@pytest.mark.parametrize(("media_type", "body"), [
+    ("text/html; charset=utf-8", b"Anmeldung"),
+    ("application/octet-stream", b" \r\n<!DOCTYPE HTML><html><form>Sign in</form></html>"),
+    ("application/xml", b'<?xml version="1.0"?><!-- Anmeldung --><html><form>Sign in</form></html>'),
+])
+async def test_html_login_is_not_a_completed_write(call, media_type, body):
+    connector, _ = _connector(lambda request: httpx.Response(200, headers={"Content-Type": media_type}, content=body))
+    with pytest.raises(WebDavError, match="keine gültige WebDAV-Antwort"):
+        await CALLS[call](connector)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["mkdir", "upload", "remove", "rename"])
+@pytest.mark.parametrize("code", [code for code in range(200, 300) if code not in (200, 201, 204, 207)])
+async def test_other_2xx_statuses_are_unexpected_for_the_writing_calls(call, code):
+    connector, _ = _connector(lambda request: httpx.Response(code))
+    with pytest.raises(WebDavError, match=rf"unerwartet geantwortet .*HTTP {code}"):
+        await CALLS[call](connector)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["mkdir", "upload"])
+async def test_multistatus_is_unexpected_for_creating_a_folder_or_uploading(call):
+    connector, _ = _connector(lambda request: httpx.Response(207, text=MULTISTATUS))
+    with pytest.raises(WebDavError, match=r"unerwartet geantwortet .*HTTP 207"):
+        await CALLS[call](connector)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("call", "action"), [("remove", "löschen"), ("rename", "verschieben")])
+@pytest.mark.parametrize("propstat", [False, True])
+@pytest.mark.parametrize("base_path", ["", "/nextcloud"])
+async def test_multistatus_reports_failed_entries_when_removing_or_renaming(call, action, propstat, base_path):
+    status = "<d:status>HTTP/1.1 423 Locked</d:status>"
+    if propstat:
+        status = f"<d:propstat><d:prop/>{status}</d:propstat>"
+    body = (
+        '<d:multistatus xmlns:d="DAV:"><d:response>'
+        f"<d:href>{base_path}/remote.php/dav/files/alice/docs/M%C3%A4rz.txt</d:href>"
+        f"{status}</d:response><d:response>"
+        f"<d:href>{BASE}{base_path}/remote.php/dav/files/alice/docs/b.txt</d:href>"
+        "<d:status>HTTP/1.1 403 Forbidden</d:status></d:response><d:response>"
+        f"<d:href>{base_path}/remote.php/dav/files/alice/docs/ok.txt</d:href>"
+        "<d:status>HTTP/1.1 204 No Content</d:status></d:response>"
+        "<d:responsedescription>angreifer.example</d:responsedescription></d:multistatus>"
+    )
+    connector, _ = _connector(lambda request: httpx.Response(207, text=body), BASE + base_path)
+    with pytest.raises(WebDavError) as exc:
+        await CALLS[call](connector)
+    text = str(exc.value)
+    assert f"nicht vollständig {action} (HTTP 207)" in text
+    assert "Betroffen: /docs/März.txt (HTTP 423), /docs/b.txt (HTTP 403)." in text
+    assert "ok.txt" not in text and "angreifer" not in whole_chain(exc.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["remove", "rename"])
+@pytest.mark.parametrize("base_path", ["", "/meine%20cloud/nextcloud"])
+async def test_multistatus_reports_only_paths_in_the_file_area(call, base_path):
+    prefix = f"{base_path}/remote.php/dav/files/alice"
+    body = (
+        '<d:multistatus xmlns:d="DAV:"><d:response>'
+        f"<d:href>{BASE}{prefix}/docs/Name%0Amit%0DZeile%09und%E2%80%A8Umbruch</d:href>"
+        "<d:status>HTTP/1.1 403 Forbidden</d:status></d:response><d:response>"
+        f"<d:href>{prefix}2/docs/fremd.txt</d:href>"
+        "<d:status>HTTP/1.1 403 Forbidden</d:status></d:response></d:multistatus>"
+    )
+    connector, _ = _connector(lambda request: httpx.Response(207, text=body), BASE + base_path)
+    with pytest.raises(WebDavError) as exc:
+        await CALLS[call](connector)
+    message = str(exc.value)
+    assert r"/docs/Name\nmit\rZeile\tund\u2028Umbruch (HTTP 403)" in message
+    assert "fremd.txt" not in message and len(message.splitlines()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["remove", "rename"])
+async def test_multistatus_limits_path_count_path_length_and_statuses(call):
+    status = "".join(f"<d:status>HTTP/1.1 {code} Fehler</d:status>" for code in range(400, 440))
+    entries = "".join(
+        f"<d:response><d:href>/remote.php/dav/files/alice/{i:02d}-{'l' * 400}</d:href>{status}</d:response>"
+        for i in range(20)
+    )
+    connector, _ = _connector(lambda request: httpx.Response(207, text=f'<d:multistatus xmlns:d="DAV:">{entries}</d:multistatus>'))
+    with pytest.raises(WebDavError) as exc:
+        await CALLS[call](connector)
+    message = str(exc.value)
+    assert "/00-" in message and "HTTP 400" in message
+    assert "/19-" not in message and "439" not in message
+    assert "l" * 300 not in message and len(message) < 3000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["remove", "rename"])
+@pytest.mark.parametrize("status", ["", "HTTP/1.1 unbekannt", "HTTP/1.1 ²", "HTTP/1.1 " + "9" * 5000])
+async def test_multistatus_names_entries_without_a_usable_status(call, status):
+    body = MULTISTATUS.replace("</d:response>", f"<d:status>{status}</d:status></d:response>")
+    connector, _ = _connector(lambda request: httpx.Response(207, text=body))
+    with pytest.raises(WebDavError, match=r"HTTP 207\).*Betroffen: /docs/\."):
+        await CALLS[call](connector)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["remove", "rename"])
+@pytest.mark.parametrize("body", [
+    "", "<html>angreifer.example", '<d:multistatus xmlns:d="DAV:"/>',
+    '<d:multistatus xmlns:d="DAV:"><d:response><d:href>/remote.php/dav/files/alice/docs/ok.txt</d:href>'
+    '<d:status>HTTP/1.1 204 No Content</d:status></d:response></d:multistatus>',
+])
+async def test_multistatus_stays_a_partial_failure_without_usable_details(call, body):
+    connector, _ = _connector(lambda request: httpx.Response(207, text=body))
+    with pytest.raises(WebDavError) as exc:
+        await CALLS[call](connector)
+    assert "nicht vollständig" in str(exc.value) and "HTTP 207" in str(exc.value)
+    assert "Betroffen:" not in str(exc.value) and "angreifer" not in whole_chain(exc.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["remove", "rename"])
+@pytest.mark.parametrize("dtd", [False, True])
+async def test_multistatus_rejects_dtd_even_with_an_usable_failure(call, dtd):
+    body = MULTISTATUS.replace("</d:response>", "<d:status>HTTP/1.1 423 Locked</d:status></d:response>")
+    if dtd:
+        body = body.replace("?><", "?><!DOCTYPE d:multistatus><", 1)
+    connector, _ = _connector(lambda request: httpx.Response(207, text=body))
+    with pytest.raises(WebDavError) as exc:
+        await CALLS[call](connector)
+    assert ("Betroffen: /docs/ (HTTP 423)." in str(exc.value)) is not dtd
 
 
 @pytest.mark.asyncio

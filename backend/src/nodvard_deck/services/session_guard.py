@@ -3,7 +3,11 @@ Live-Aktualisierung), gelesen wird neu aus der Datenbank."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import logging
+from collections.abc import Coroutine
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,6 +17,27 @@ from ..models import RefreshToken, User
 from .auth import SESSION_CHAIN_MAX_HOPS, session_chain_end, user_has_permission
 
 LOGGED_OUT_MESSAGE = "Du wurdest abgemeldet."
+RECHECK_TIMEOUT_S = 5.0
+logger = logging.getLogger("nodvard_deck.session_guard")
+
+
+def _log_recheck_error(task: asyncio.Task) -> None:
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logger.warning("session_recheck_cleanup_failed", exc_info=error)
+
+
+async def recheck_with_timeout[T](check: Coroutine[Any, Any, T], timeout: float) -> T:
+    """Begrenzt die Wartezeit auch dann, wenn die Datenbank nach dem Abbruch noch aufräumt."""
+    task = asyncio.create_task(check)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+        if done:
+            return task.result()
+        raise TimeoutError
+    finally:
+        if not task.done():
+            task.cancel()
+            task.add_done_callback(_log_recheck_error)
 
 
 def credential_stamp(user: User) -> str:

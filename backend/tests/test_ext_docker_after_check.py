@@ -230,11 +230,16 @@ async def test_a_start_that_stays_up_says_so():
 
 
 @pytest.mark.asyncio
-async def test_stop_and_a_failed_start_are_not_checked():
-    exec_handle = _Exec({"docker start web": [(1, "", "Error: port is already allocated")], "docker stop web": [(0, "web\n", "")],
-                         "docker inspect --type container": [(0, '[{"Config": {"Image": "nginx:1"}}]\n', "")],
-                         "docker inspect": [(0, "f" * 64 + "\n", "")]})
-    executor = _caps().DockerContainerExecutor(_ctx(exec_handle))
+async def test_stop_and_a_failed_start_are_not_checked(monkeypatch):
+    caps = _caps()
+    monkeypatch.setattr(caps, "_own_container_identity", lambda: ("b" * 64, True))
+    container_id = "f" * 64
+    details = json.dumps([{"Id": container_id, "Config": {"Image": "nginx:1"}}])
+    exec_handle = _Exec({"docker start web": [(1, "", "Error: port is already allocated")],
+                         caps.commands.guarded_container_verb("stop", container_id): [(0, "web\n", "")],
+                         "docker inspect --type container": [(0, details, "")],
+                         "docker inspect": [(0, container_id + "\n", "")]})
+    executor = caps.DockerContainerExecutor(_ctx(exec_handle))
     failed = await executor.execute(_req("container.start", {"container": "web"}))
     assert failed.success is False and failed.error == "Error: port is already allocated"
     assert (await executor.execute(_req("container.stop", {"container": "web"}))).success

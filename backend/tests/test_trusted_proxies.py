@@ -546,7 +546,10 @@ async def test_settings_api_saves_checks_and_logs(client, db_session, test_setti
     headers = await _owner(client)
     assert _value((await client.get("/api/v1/settings", headers=headers)).json()) == []
 
-    r = await client.put("/api/v1/settings/system.trusted_proxies", json={"value": [" 172.18.0.5", "fd00:1::/64", "::ffff:172.18.0.6"]}, headers=headers)
+    r = await client.put(
+        "/api/v1/settings/system.trusted_proxies",
+        json={"value": [" 172.18.0.5", "fd00:1::/64", "::ffff:172.18.0.6"], "current_password": PASSWORD}, headers=headers,
+    )
     assert r.status_code == 200, r.text
     assert r.json() == {"key": "system.trusted_proxies", "value": ["172.18.0.5", "fd00:1::/64", "172.18.0.6"]}
     assert _value((await client.get("/api/v1/settings", headers=headers)).json()) == ["172.18.0.5", "fd00:1::/64", "172.18.0.6"]
@@ -562,7 +565,9 @@ async def test_settings_api_saves_checks_and_logs(client, db_session, test_setti
         assert r.status_code == 422 and text in r.json()["detail"], r.text
     assert trusted_proxies.current().entries == ("172.18.0.5", "fd00:1::/64", "172.18.0.6"), "nichts Ungueltiges gilt"
 
-    r = await client.put("/api/v1/settings/system.trusted_proxies", json={"value": []}, headers=headers)
+    r = await client.put(
+        "/api/v1/settings/system.trusted_proxies", json={"value": [], "current_password": PASSWORD}, headers=headers,
+    )
     assert r.status_code == 200
     changes = [e.detail for e in await _audit(db_session, "system.settings.changed") if e.target_id == "system.trusted_proxies"]
     assert changes == [
@@ -593,7 +598,9 @@ async def test_a_change_takes_effect_without_restart(client, test_settings):
         assert (before["client"], before["scheme"], before["via_trusted_proxy"]) == (PROXY, "http", False)
         assert before["forwarded_headers"] is True
 
-        r = await client.put("/api/v1/settings/system.trusted_proxies", json={"value": [PROXY]}, headers=headers)
+        r = await client.put(
+            "/api/v1/settings/system.trusted_proxies", json={"value": [PROXY], "current_password": PASSWORD}, headers=headers,
+        )
         assert r.status_code == 200
         after = (await proxy.get("/api/v1/system/connection", headers=forwarded)).json()
         assert after == {
@@ -603,7 +610,10 @@ async def test_a_change_takes_effect_without_restart(client, test_settings):
             "insecure_connection": False,
         }
 
-        assert (await client.put("/api/v1/settings/system.trusted_proxies", json={"value": []}, headers=headers)).status_code == 200
+        removed = await client.put(
+            "/api/v1/settings/system.trusted_proxies", json={"value": [], "current_password": PASSWORD}, headers=headers,
+        )
+        assert removed.status_code == 200
         again = (await proxy.get("/api/v1/system/connection", headers=forwarded)).json()
         assert (again["client"], again["scheme"], again["via_trusted_proxy"]) == (PROXY, "http", False)
 
@@ -675,5 +685,7 @@ async def test_only_the_owner_changes_the_proxy_list(client, db_session):
     assert len(entries) == 2
     # Andere Einstellungen darf der Admin weiter aendern.
     assert (await client.put("/api/v1/settings/system.timezone", json={"value": "Europe/Berlin"}, headers=admin_headers)).status_code == 200
-    allowed = await client.put("/api/v1/settings/system.trusted_proxies", json={"value": ["172.18.0.5"]}, headers=owner)
+    allowed = await client.put(
+        "/api/v1/settings/system.trusted_proxies", json={"value": ["172.18.0.5"], "current_password": PASSWORD}, headers=owner,
+    )
     assert allowed.status_code == 200, allowed.text

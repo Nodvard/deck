@@ -23,6 +23,8 @@ from nodvard_deck.models import ExtensionRecord, Host
 from nodvard_deck.services import extensions as extensions_service
 from nodvard_deck.services import hosts as hosts_service
 
+from extension_test_support import enable_module
+
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 _TOKEN_ID = "root@pam!lattice"
 _TOKEN_SECRET = "test-secret-uuid"
@@ -103,7 +105,7 @@ async def _enable_gameserver_and_proxmox(client, db_session, test_settings, prox
 
     token = await _bootstrap_owner(client)
     for ext_id in ("proxmox", "gameserver"):
-        enabled = await client.post(f"/api/v1/extensions/{ext_id}/enable", headers=_auth_header(token))
+        enabled = await enable_module(client, f"/api/v1/extensions/{ext_id}/enable", headers=_auth_header(token))
         assert enabled.status_code == 200, enabled.text
 
     # Mehrere Verbindungen: proxmox erwartet jetzt `settings.connections` (eine
@@ -185,7 +187,7 @@ async def test_start_and_stop_use_gameservers_own_executor_over_real_ssh(
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     token = await _bootstrap_owner(client)
-    enabled = await client.post("/api/v1/extensions/gameserver/enable", headers=_auth_header(token))
+    enabled = await enable_module(client, "/api/v1/extensions/gameserver/enable", headers=_auth_header(token))
     assert enabled.status_code == 200, enabled.text
     headers = _auth_header(token)
 
@@ -229,7 +231,7 @@ async def test_start_uses_configured_service_name_and_custom_command(client, db_
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     token = await _bootstrap_owner(client)
-    await client.post("/api/v1/extensions/gameserver/enable", headers=_auth_header(token))
+    await enable_module(client, "/api/v1/extensions/gameserver/enable", headers=_auth_header(token))
     headers = _auth_header(token)
 
     record = await db_session.get(ExtensionRecord, "gameserver")
@@ -272,7 +274,7 @@ async def test_join_code_extracted_over_a_real_ssh_connection(
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     token = await _bootstrap_owner(client)
-    enabled = await client.post("/api/v1/extensions/gameserver/enable", headers=_auth_header(token))
+    enabled = await enable_module(client, "/api/v1/extensions/gameserver/enable", headers=_auth_header(token))
     assert enabled.status_code == 200, enabled.text
 
     record = await db_session.get(ExtensionRecord, "gameserver")
@@ -298,7 +300,7 @@ async def test_no_join_code_when_host_is_down(client, db_session, test_settings)
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     token = await _bootstrap_owner(client)
-    await client.post("/api/v1/extensions/gameserver/enable", headers=_auth_header(token))
+    await enable_module(client, "/api/v1/extensions/gameserver/enable", headers=_auth_header(token))
 
     res = await client.get("/api/v1/ext/gameserver/servers", headers=_auth_header(token))
     server = next(s for s in res.json() if s["host_id"] == host.id)
@@ -316,7 +318,7 @@ async def test_gameserver_page_is_registered_after_enabling(client, db_session, 
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
 
-    enabled = await client.post("/api/v1/extensions/gameserver/enable", headers=_auth_header(token))
+    enabled = await enable_module(client, "/api/v1/extensions/gameserver/enable", headers=_auth_header(token))
     assert enabled.status_code == 200, enabled.text
 
     pages = await client.get("/api/v1/pages", headers=_auth_header(token))

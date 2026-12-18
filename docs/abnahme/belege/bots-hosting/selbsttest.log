@@ -1,0 +1,190 @@
+TAP version 13
+# Subtest: Vollständiger Bedienweg mit Freigabe, Konsole, Dateirundweg und Aufräumen
+ok 1 - Vollständiger Bedienweg mit Freigabe, Konsole, Dateirundweg und Aufräumen
+  ---
+  duration_ms: 308.7093
+  type: 'test'
+  ...
+# Subtest: Fehler wird rot und räumt auf: start-missing
+ok 2 - Fehler wird rot und räumt auf: start-missing
+  ---
+  duration_ms: 718.2231
+  type: 'test'
+  ...
+# Subtest: Fehler wird rot und räumt auf: log-missing
+ok 3 - Fehler wird rot und räumt auf: log-missing
+  ---
+  duration_ms: 181.7373
+  type: 'test'
+  ...
+# Subtest: Fehler wird rot und räumt auf: log-wrong
+ok 4 - Fehler wird rot und räumt auf: log-wrong
+  ---
+  duration_ms: 185.3641
+  type: 'test'
+  ...
+# Subtest: Fehler wird rot und räumt auf: log-timeout
+ok 5 - Fehler wird rot und räumt auf: log-timeout
+  ---
+  duration_ms: 698.099
+  type: 'test'
+  ...
+# Subtest: Fehler wird rot und räumt auf: file-corrupt
+ok 6 - Fehler wird rot und räumt auf: file-corrupt
+  ---
+  duration_ms: 189.0562
+  type: 'test'
+  ...
+# Subtest: Fehler wird rot und räumt auf: file-denied
+ok 7 - Fehler wird rot und räumt auf: file-denied
+  ---
+  duration_ms: 195.9637
+  type: 'test'
+  ...
+# Subtest: Fehler wird rot und räumt auf: stop-status
+ok 8 - Fehler wird rot und räumt auf: stop-status
+  ---
+  duration_ms: 711.5355
+  type: 'test'
+  ...
+# Subtest: Fehler wird rot und räumt auf: start-time
+ok 9 - Fehler wird rot und räumt auf: start-time
+  ---
+  duration_ms: 711.7194
+  type: 'test'
+  ...
+# Subtest: Fehler wird rot und räumt auf: restart-noop
+ok 10 - Fehler wird rot und räumt auf: restart-noop
+  ---
+  duration_ms: 731.8273
+  type: 'test'
+  ...
+# Subtest: Fehler wird rot und räumt auf: approval-denied
+ok 11 - Fehler wird rot und räumt auf: approval-denied
+  ---
+  duration_ms: 214.0608
+  type: 'test'
+  ...
+# Subtest: Fehler wird rot und räumt auf: action-failed
+ok 12 - Fehler wird rot und räumt auf: action-failed
+  ---
+  duration_ms: 202.1512
+  type: 'test'
+  ...
+# Subtest: Fehler wird rot und räumt auf: result-failed
+ok 13 - Fehler wird rot und räumt auf: result-failed
+  ---
+  duration_ms: 226.5264
+  type: 'test'
+  ...
+# Subtest: Fehler wird rot und räumt auf: approver-missing
+ok 14 - Fehler wird rot und räumt auf: approver-missing
+  ---
+  duration_ms: 207.4681
+  type: 'test'
+  ...
+# Subtest: Fehler wird rot und räumt auf: wrong-host
+ok 15 - Fehler wird rot und räumt auf: wrong-host
+  ---
+  duration_ms: 214.5042
+  type: 'test'
+  ...
+# Subtest: Fehler wird rot und räumt auf: auto-approved
+ok 16 - Fehler wird rot und räumt auf: auto-approved
+  ---
+  duration_ms: 199.2074
+  type: 'test'
+  ...
+# Subtest: Aufräumfehler bleibt rot: cleanup-denied
+ok 17 - Aufräumfehler bleibt rot: cleanup-denied
+  ---
+  duration_ms: 201.6309
+  type: 'test'
+  ...
+# Subtest: Aufräumfehler bleibt rot: leftovers
+ok 18 - Aufräumfehler bleibt rot: leftovers
+  ---
+  duration_ms: 194.4397
+  type: 'test'
+  ...
+# Subtest: Aufräumfehler bleibt rot: search-denied
+ok 19 - Aufräumfehler bleibt rot: search-denied
+  ---
+  duration_ms: 202.0621
+  type: 'test'
+  ...
+# Subtest: Verlorene Antwort hinterlässt keinen offenen Vorschlag: create
+ok 20 - Verlorene Antwort hinterlässt keinen offenen Vorschlag: create
+  ---
+  duration_ms: 169.2264
+  type: 'test'
+  ...
+# Subtest: Verlorene Antwort hinterlässt keinen offenen Vorschlag: stop
+ok 21 - Verlorene Antwort hinterlässt keinen offenen Vorschlag: stop
+  ---
+  duration_ms: 190.7771
+  type: 'test'
+  ...
+# Subtest: Verlorene Antwort hinterlässt keinen offenen Vorschlag: delete
+ok 22 - Verlorene Antwort hinterlässt keinen offenen Vorschlag: delete
+  ---
+  duration_ms: 183.8572
+  type: 'test'
+  ...
+# Subtest: Vollständiger Rückbau des ersten Anlegens zählt als aufgeräumt
+ok 23 - Vollständiger Rückbau des ersten Anlegens zählt als aufgeräumt
+  ---
+  duration_ms: 170.7133
+  type: 'test'
+  ...
+# Subtest: Voraussetzung fehlt: tag
+ok 24 - Voraussetzung fehlt: tag
+  ---
+  duration_ms: 157.9491
+  type: 'test'
+  ...
+# Subtest: Voraussetzung fehlt: docker
+ok 25 - Voraussetzung fehlt: docker
+  ---
+  duration_ms: 160.8009
+  type: 'test'
+  ...
+# Subtest: Vorhandenes Protokoll wird vor dem ersten Zugriff abgewiesen
+ok 26 - Vorhandenes Protokoll wird vor dem ersten Zugriff abgewiesen
+  ---
+  duration_ms: 351.2504
+  type: 'test'
+  ...
+# Subtest: CLI-Exitcode: vollständiger Ablauf
+ok 27 - CLI-Exitcode: vollständiger Ablauf
+  ---
+  duration_ms: 10310.2664
+  type: 'test'
+  ...
+# Subtest: CLI-Exitcode: file-corrupt
+ok 28 - CLI-Exitcode: file-corrupt
+  ---
+  duration_ms: 4302.3445
+  type: 'test'
+  ...
+# Subtest: Konfiguration verlangt Wegwerf-Instanz und Teststand
+ok 29 - Konfiguration verlangt Wegwerf-Instanz und Teststand
+  ---
+  duration_ms: 3.9147
+  type: 'test'
+  ...
+# Subtest: Konfiguration erlaubt HTTP nur für Loopback
+ok 30 - Konfiguration erlaubt HTTP nur für Loopback
+  ---
+  duration_ms: 0.3612
+  type: 'test'
+  ...
+1..30
+# tests 30
+# suites 0
+# pass 30
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 22612.0035

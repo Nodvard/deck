@@ -7,8 +7,10 @@ known vulnerabilities, including installed version, CVE, severity and the fixed 
 The card counts high and critical findings. **View updates** ("Updates ansehen") opens the Update Center
 for that server. Findings do not install updates. Failed or unsupported checks do not mean a server is safe.
 
-The bundled Shield helper version 24 reads the installed package list with `dpkg-query` or `rpm`.
-Without a current helper, Shield attempts the same read-only query using the available access rights.
+For non-root logins, Shield reads the installed package list through the helper if its checksum matches
+that of the bundled helper and `sudo -n` reports a sufficient version when it runs `version`.
+If this initial check fails, Shield queries packages directly with `dpkg-query` or `rpm`, using `sudo` when permitted.
+If the initial check passes and the helper's `package-inventory` call fails, Shield reports a read error.
 Package names and versions only travel from the managed server to Deck. Deck downloads public security data,
 caches it for 24 hours and matches packages locally. Package lists, names and installed versions are never
 sent to the data providers. No account with an external security service is required. Matching considers
@@ -119,9 +121,9 @@ checks the latest package run again; a running or failed package run also pauses
 
 All Shield jobs, including the weekly report, require the Shield management permission when started from the job list.
 Virus scans, the real-time watcher and automatic updates additionally require the server execution permission. For
-helper calls, Shield verifies the installed helper script against the checksum of bundled version 39; version 31 is no
-longer accepted even when querying running updates. If the server account is only allowed to use `sudo` for the Shield
-helper, run the server setup command again to update the helper to version 39.
+helper calls, Shield verifies the installed helper script against the checksum of bundled version 42. Older helpers
+are not accepted, including when querying running updates. If the server account is only allowed to use `sudo` for the Shield
+helper, run the server setup command again to update the helper to version 42.
 
 ## Port checks and container port approvals
 
@@ -200,7 +202,7 @@ It runs `fail2ban-client -t` before activation and only runs `fail2ban-client re
 If testing or reloading fails, the previous file is restored. A failed reload may already have partially changed
 the running service; fix the error and apply again.
 
-The bundled Shield helper version 18 or later is required. Run server setup again after updating Deck if Shield
+The bundled Shield helper version 42 is required. Run server setup again after updating Deck if Shield
 reports an outdated helper. The new `fail2ban-config-read` and `fail2ban-config-write` subcommands accept fixed
 arguments and validate allowed content instead of accepting an arbitrary root command.
 

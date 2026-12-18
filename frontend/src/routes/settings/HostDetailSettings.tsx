@@ -92,9 +92,15 @@ function HostDetail({ hostId }: { hostId: string }) {
         title={h.display_name}
         description={`${h.name} · ${h.address}`}
         actions={
-          <Link to={`/hosts/${h.id}`} className="inline-flex items-center gap-2 text-sm text-white/70 hover:text-white">
-            <span className={`status-dot ${health}`} aria-hidden /> Server-Seite öffnen
-          </Link>
+          edition.choose_modules ? (
+            <Link to={`/hosts/${h.id}`} className="inline-flex items-center gap-2 text-sm text-white/70 hover:text-white">
+              <span className={`status-dot ${health}`} aria-hidden /> Server-Seite öffnen
+            </Link>
+          ) : (
+            <Link to={`/ext/docker/matrix?host=${encodeURIComponent(h.id)}`} className="inline-flex items-center gap-2 text-sm text-white/70 hover:text-white">
+              <span className={`status-dot ${health}`} aria-hidden /> Container anzeigen
+            </Link>
+          )
         }
       />
       <NoticeLine notice={notice} />

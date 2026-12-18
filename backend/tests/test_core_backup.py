@@ -659,3 +659,15 @@ def test_without_the_folder_or_user_numbers_the_message_stays_short(tmp_path, mo
     assert "gehört" not in message and "sudo chown 4242:1000" in message
     monkeypatch.delattr(store.os, "getuid")
     assert store._not_writable(tmp_path) == f"In {tmp_path} darf Nodvard Deck nicht schreiben."
+
+
+def test_export_checks_the_same_manifest_limit_as_restore(tmp_path, monkeypatch):
+    from nodvard_deck.core.backup.errors import BackupTooLarge
+
+    db = tmp_path / "db"
+    db.write_bytes(b"datenbank")
+    monkeypatch.setattr(fmt, "MAX_MANIFEST_BYTES", 100)
+    manifest = {"text": "x" * 101}
+    size = len(json.dumps(manifest, sort_keys=True, ensure_ascii=False, indent=1).encode())
+    with pytest.raises(BackupTooLarge, match=f"erlaubt sind höchstens 100 Bytes, Größe: {size} Bytes"):
+        snapshot.write_archive(io.BytesIO(), db_copy=db, entries=[], manifest_for=lambda db_info, files: manifest)

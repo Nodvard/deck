@@ -11,16 +11,18 @@ from __future__ import annotations
 import sys
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from shield_test_helpers import FakeActions
 from exec_gate_helpers import ReadingExec
 from fastapi import FastAPI, HTTPException
 from nodvard_sdk import ActionRequest, Actor, GateDecision, GateOutcome, Host, Risk
 from nodvard_sdk.actions import ActionStatus
+from shield_test_helpers import FakeActions, legacy_helper_only
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "shield" / "src"))
 
@@ -159,6 +161,21 @@ async def soc():
 def _req(action_type: str, payload: dict) -> ActionRequest:
     return ActionRequest(action_type=action_type, payload=payload, host_ref="h1", risk=Risk.LOW,
                          proposed_by=Actor.user("u1", "nico"), reason="Test")
+
+
+@pytest.mark.parametrize(("closed", "unchecked"), [(0, 3), (2, 1), (3, 0)])
+async def test_folder_exclusion_returns_the_unchecked_count(soc, monkeypatch, closed, unchecked):
+    from unittest.mock import AsyncMock
+
+    folder = "/usr/share/adaptixc2/extenders"
+    exclude = AsyncMock(return_value=(folder, closed, unchecked))
+    monkeypatch.setattr(soc.defender, "exclude_folder_for_findings", exclude)
+    response = await soc.client.post("/defender/findings/exclude-folder", json={
+        "host_id": "h1", "folder": folder, "all_servers": True,
+    })
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "folder": folder, "closed": closed, "unchecked": unchecked}
+    exclude.assert_awaited_once_with("h1", folder, actor=Actor.user("u1", "nico"))
 
 
 async def _click(soc, path: str, body: dict | None = None) -> ActionRequest:
@@ -407,6 +424,50 @@ async def test_install_with_an_outdated_root_helper_explains_setup(soc):
     assert "@@" not in result.error and result.output is None
 
 
+@pytest.mark.parametrize("package", ["clamav", "lynis", "fail2ban", "signatures"])
+async def test_install_reports_missing_rights_from_stderr(soc, package):
+    req = await _click(soc, "/defender/hosts/h1/install", {"package": package})
+    soc.ctx.next_result = SimpleNamespace(
+        exit_code=126, stdout="", stderr="\x1b[0m@@noroot\n", duration_ms=5,
+    )
+    result = await soc.executor.execute(req)
+    assert not result.success and result.exit_code == 126
+    assert result.error == av.NO_ROOT_MESSAGE and result.output is None
+    assert result.duration_ms == 5
+
+
+async def test_install_ignores_root_marker_inside_a_file_name(soc):
+    req = await _click(soc, "/defender/hosts/h1/install", {"package": "clamav"})
+    soc.ctx.next_result = SimpleNamespace(
+        exit_code=1, stdout="", stderr="ls: cannot access '/tmp/x@@noroot': No such file or directory\n", duration_ms=5,
+    )
+    result = await soc.executor.execute(req)
+    assert not result.success
+    assert result.error != av.NO_ROOT_MESSAGE
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize("prefix", [b"\x9b0m", b"\x9b?25l", b"\x9c", b"\x9b31m\x9c"])
+async def test_install_reports_root_marker_after_raw_c1_bytes(soc, monkeypatch, stream, prefix):
+    from nodvard_deck.core import ssh
+
+    req = await _click(soc, "/defender/hosts/h1/install", {"package": "clamav"})
+    reply = SimpleNamespace(exit_status=126, stdout=b"", stderr=b"")
+    setattr(reply, stream, prefix + b"@@noroot\n")
+    session = SimpleNamespace(wait=AsyncMock(return_value=reply))
+    conn = SimpleNamespace(create_session=AsyncMock(return_value=(None, session)))
+
+    async def run(host, command, **kwargs):
+        code, stdout, stderr = await ssh.run(conn, command)
+        return SimpleNamespace(exit_code=code, stdout=stdout, stderr=stderr, duration_ms=5)
+
+    monkeypatch.setattr(soc.ctx.exec, "run", run)
+    result = await soc.executor.execute(req)
+    assert not result.success and result.exit_code == 126
+    assert result.error == av.NO_ROOT_MESSAGE and result.output is None
+    assert result.duration_ms == 5
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("package", "message"), [
     ("lynis", "Die Installation ist fehlgeschlagen."),
@@ -424,22 +485,37 @@ async def test_install_error_uses_a_fixed_fallback(soc, package, message):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("controls", ["", "\x1b]3008;type=command\x07"])
-@pytest.mark.parametrize(("init_output", "exit_code", "expected"), [
-    ("", 255, None),
-    ("@@init\n", 255, None),
-    ("@@init\nunerwartet\n", 255, None),
-    ("@@init\nnone\n@@end\n", 0, "none"),
-    ("@@init\nopenrc\n@@end\n", 0, "openrc"),
-    ("@@init\nsystemd\n@@end\n", 0, "systemd"),
+@pytest.mark.parametrize(("init_output", "exit_code", "expected", "complete"), [
+    ("", 255, None, False),
+    ("@@init\n", 255, None, False),
+    ("@@init\nunerwartet\n", 0, None, False),
+    ("@@init\nsystemd\n@@end\n", 1, None, False),
+    ("@@init\nsystemd\n@@init\nnone\n@@end\n", 0, None, False),
+    ("@@init\nunerwartet\n@@end\n", 0, None, True),
+    ("@@init\nnone\n@@end\n", 0, "none", True),
+    ("@@init\nopenrc\n@@end\n", 0, "openrc", True),
+    ("@@init\nsystemd\n@@end\n", 0, "systemd", True),
 ])
-async def test_host_status_reports_only_recognized_init_systems(soc, controls, init_output, exit_code, expected):
+async def test_host_status_reports_only_recognized_init_systems(soc, controls, init_output, exit_code, expected, complete):
     host = await soc.ctx.hosts.get("h1")
     soc.ctx.next_result = SimpleNamespace(
         exit_code=exit_code, stdout=f"{controls}@@clam\nClamAV 1.4.3\n{controls}{init_output}", stderr="", duration_ms=5,
     )
     status = await soc.defender.host_status(host)
-    assert status["reachable"] and status["clamav_installed"]
+    assert status["reachable"] is complete and status["clamav_installed"] is complete
     assert status.get("init_system") == expected
+    assert (host.id in soc.defender._status_cache) is complete
+
+
+@pytest.mark.asyncio
+async def test_signatures_without_supported_service_make_no_installation_claim(soc):
+    req = await _click(soc, "/defender/hosts/h1/install", {"package": "signatures"})
+    soc.ctx.next_result = SimpleNamespace(
+        exit_code=2, stdout="@@msg=freshclam_no_init\n", stderr="", duration_ms=5,
+    )
+    result = await soc.executor.execute(req)
+    assert not result.success and result.error == av.FRESHCLAM_NO_INIT
+    assert "systemd" in result.error and "ClamAV" not in result.error
 
 
 @pytest.mark.parametrize("outcome", ["systemd", "none", "target_changed", "unreachable"])
@@ -890,11 +966,13 @@ def fail2ban_soc(soc, monkeypatch):
     soc.ctx.config_code = 0
     soc.ctx.config_reads = 0
 
-    async def run(host, command, timeout_s=60):
+    async def run(host, command, timeout_s=60, **kwargs):
+        if command == f2b.ADDRESS_COMMAND:
+            return SimpleNamespace(exit_code=0, stdout=f"Willkommen\n@@deck-address={soc.ctx.deck_address}\n", stderr="")
         if command == f2b.read_command():
             soc.ctx.config_reads += 1
             return SimpleNamespace(exit_code=soc.ctx.config_code, stdout=soc.ctx.config_output, stderr="", duration_ms=1)
-        return await original(host, command, timeout_s=timeout_s)
+        return await original(host, command, timeout_s=timeout_s, **kwargs)
 
     monkeypatch.setattr(soc.ctx.exec, "run", run)
     return soc
@@ -903,6 +981,26 @@ def fail2ban_soc(soc, monkeypatch):
 def _fail2ban_body(**changes):
     return {"bantime": 3600, "findtime": 900, "maxretry": 4, "ignoreip": ["192.0.2.0/24"],
             "jails": ["sshd", "nginx-http-auth"], **changes}
+
+
+@pytest.mark.parametrize("uid_check", [False, True])
+@pytest.mark.parametrize("change", [None, "command", "field"])
+async def test_pending_fail2ban_survives_uid_check_changes(fail2ban_soc, monkeypatch, uid_check, change):
+    from nodvard_deck_ext_shield import fail2ban as f2b
+
+    soc = fail2ban_soc
+    with monkeypatch.context() as old:
+        old.setattr(f2b.av, "_helper_only", partial(legacy_helper_only, uid_check=uid_check))
+        req = await _click(soc, "/defender/hosts/h1/fail2ban", _fail2ban_body())
+    current = f2b.command(req.payload)
+    assert req.payload["command"] != current
+    if change == "command":
+        req.payload["command"] += "; id"
+    elif change == "field":
+        req.payload["bantime"] = 7200
+    result = await soc.executor.execute(req)
+    assert result.success == (change is None), result.error
+    assert soc.ctx.commands == ([current] if change is None else [])
 
 
 @pytest.mark.asyncio
@@ -928,6 +1026,7 @@ async def test_fail2ban_proposals_keep_existing_request_validation_strict(fail2b
 @pytest.mark.asyncio
 async def test_fail2ban_proposal_renews_access_after_a_slow_address_read(fail2ban_soc, monkeypatch):
     from nodvard_deck.core import gate
+    from nodvard_deck_ext_shield import fail2ban as f2b
 
     soc = fail2ban_soc
     clock = [0.0]
@@ -938,7 +1037,7 @@ async def test_fail2ban_proposal_renews_access_after_a_slow_address_read(fail2ba
     async def run(host, command, **kwargs):
         gate.require_execution(host.id, ext_id="shield")
         calls.append((command, clock[0]))
-        if command == ix.DECK_ADDRESS_COMMAND:
+        if command == f2b.ADDRESS_COMMAND:
             clock[0] += 35
         return await original(host, command, **kwargs)
 
@@ -1050,9 +1149,9 @@ def no_helper(fail2ban_soc, monkeypatch):
     soc.ctx.audits = []
     installed = []
 
-    async def run(host, command, timeout_s=60):
-        if command == ix.DECK_ADDRESS_COMMAND:
-            return SimpleNamespace(exit_code=0, stdout=f"{soc.ctx.deck_address}\n", stderr="", duration_ms=1)
+    async def run(host, command, timeout_s=60, **kwargs):
+        if command == f2b.ADDRESS_COMMAND:
+            return SimpleNamespace(exit_code=0, stdout=f"@@deck-address={soc.ctx.deck_address}\n", stderr="", duration_ms=1)
         soc.ctx.commands.append(command)
         if command == av.helper_install_command():
             installed.append(True)

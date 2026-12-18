@@ -1,7 +1,7 @@
 # Security Policy
 
-Nodvard Deck manages servers, VMs and containers and stores access credentials, so we take
-security reports seriously.
+Nodvard Deck manages servers, VMs and containers and stores access credentials.
+The maintainer handles security reports.
 
 ## Reporting a vulnerability
 
@@ -18,8 +18,7 @@ Please include:
 - steps to reproduce or a proof of concept,
 - if possible, a suggested fix.
 
-You will get a first response within **7 days**. We will keep you informed while we work on
-a fix and credit you in the release notes if you wish.
+Include a contact address for follow-up questions. Credit in the release notes can be requested.
 
 ## Supported versions
 
@@ -27,8 +26,8 @@ Nodvard Deck is in beta. Security fixes are made for the **latest release only**
 
 | Version | Supported |
 |---|---|
-| latest release | ✅ |
-| older releases | ❌ |
+| latest release | yes |
+| older releases | no |
 
 ## Hardening notes for operators
 
@@ -38,4 +37,4 @@ Nodvard Deck is in beta. Security fixes are made for the **latest release only**
 - Enable two-factor login for every account.
 - Give Nodvard Deck's Proxmox API token and SSH users only the rights they need
   (see [docs/en/PROXMOX-TOKEN.md](docs/en/PROXMOX-TOKEN.md)).
-- Back up the data volume — it contains the encrypted secrets vault and its key.
+- Back up the data volume; it contains the encrypted secrets vault and its key.

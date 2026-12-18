@@ -14,6 +14,7 @@ import { CANCELLED, withConfirmation } from "../../lib/confirmation";
 import { EXTENSION_GUIDE } from "../../lib/docs";
 import { sameTarget } from "../../lib/targetAddress";
 import { confirmDialog } from "../../state/dialogs";
+import { useAuthStore } from "../../state/auth";
 import { useEdition } from "../../state/edition";
 import { QrLinkCard } from "./QrLinkCard";
 import { SchemaFields, schemaVisible, validateValues, type JsonSchema } from "./SchemaForm";
@@ -28,6 +29,8 @@ interface SecretSlot {
   optional?: boolean;
   target_revision?: string | null;
 }
+
+type RemoveError = { label: string; message: string };
 
 interface TestResultData {
   ok: boolean;
@@ -194,6 +197,7 @@ function secretsWithoutTarget(schema: (JsonSchema & { "x-secrets"?: unknown }) |
 
 export function ExtensionConfigPage(): JSX.Element {
   const edition = useEdition();
+  const canManage = useAuthStore((s) => s.hasPermission("extensions.manage"));
   const { extId = "" } = useParams();
   const navigate = useNavigate();
   const location = useLocation();
@@ -201,12 +205,15 @@ export function ExtensionConfigPage(): JSX.Element {
   const [data, setData] = useState<ExtSettings | null>(null);
   const [values, setValues] = useState<Record<string, unknown>>({});
   const [busy, setBusy] = useState(false);
+  const [enabling, setEnabling] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
+  const [removeError, setRemoveError] = useState<RemoveError | null>(null);
   // Zählt die gespeicherten Stände: danach rechnet die Erweiterung den QR-Code (`x-qr-url`) neu.
   const [saves, setSaves] = useState(0);
   // Die Erweiterung, deren Seite gerade offen ist (`null`: Seite verlassen). Eine Antwort, die erst nach dem Verlassen
   // oder nach dem Wechsel auf eine andere Erweiterung ankommt, ändert nichts mehr und leitet vor allem nicht mehr um.
   const openExt = useRef<string | null>(null);
+  const pendingSecretChanges = useRef<Map<string, { slot: SecretSlot; isSet: boolean }> | null>(null);
   const stillOpen = (id: string) => openExt.current === id;
   // Die Adresse von jetzt, nicht die vom Zeitpunkt der Anfrage (Abfrage und Anker für die Weiterleitung).
   const here = useRef(location);
@@ -231,6 +238,7 @@ export function ExtensionConfigPage(): JSX.Element {
 
   useEffect(() => {
     openExt.current = extId;
+    setRemoveError(null);
     refreshInfo();
     api.get<ExtSettings>(`/extensions/${extId}/settings`)
       .then((d) => { if (stillOpen(extId)) { setData(d); setValues(d.values); } })
@@ -249,6 +257,8 @@ export function ExtensionConfigPage(): JSX.Element {
   const pendingTwice = pendingTitles("twice");
 
   async function save() {
+    const secretChanges: NonNullable<typeof pendingSecretChanges.current> = new Map();
+    pendingSecretChanges.current = secretChanges;
     setBusy(true);
     setNotice(null);
     try {
@@ -258,7 +268,17 @@ export function ExtensionConfigPage(): JSX.Element {
         api.put<ExtSettings>(`/extensions/${extId}/settings`, { values: changed, ...confirmation }),
       );
       if (!stillOpen(extId) || d === CANCELLED) return;
-      setData(d);
+      // Ein Fehler, der erst während des Speicherns auftritt, bleibt sichtbar.
+      setRemoveError((current) => current === removeError ? null : current);
+      setData({
+        ...d,
+        secrets: d.secrets.map((slot) => {
+          const change = secretChanges.get(slot.label);
+          if (!change || (change.slot.target_revision ?? null) !== (slot.target_revision ?? null)
+            || d.secrets_cleared?.includes(slot.label)) return slot;
+          return { ...slot, is_set: change.isSet };
+        }),
+      });
       setValues(d.values);
       setSaves((n) => n + 1);
       const clearedBy = (reason: ClearReason) => (d.secrets_cleared ?? [])
@@ -281,11 +301,33 @@ export function ExtensionConfigPage(): JSX.Element {
     } catch (err) {
       if (stillOpen(extId)) setNotice({ kind: "error", text: errorText(err) });
     } finally {
+      if (pendingSecretChanges.current === secretChanges) pendingSecretChanges.current = null;
       setBusy(false);
     }
   }
 
+  async function enableModule() {
+    setEnabling(true);
+    setNotice(null);
+    try {
+      const updated = await api.post<ExtInfo>(`/extensions/${encodeURIComponent(extId)}/enable`);
+      if (!stillOpen(extId)) return;
+      if (updated?.state) setInfo((current) => (current ? { ...current, ...updated } : updated));
+      if (updated?.state === "enabled") {
+        setNotice({ kind: "ok", text: `„${info?.name ?? extId}“ eingeschaltet.` });
+      } else {
+        setNotice({ kind: "error", text: `„${info?.name ?? extId}“ ließ sich nicht einschalten.` });
+      }
+      refreshInfo();
+    } catch (err) {
+      if (stillOpen(extId)) setNotice({ kind: "error", text: errorText(err) });
+    } finally {
+      setEnabling(false);
+    }
+  }
+
   const name = info?.name ?? extId;
+  const canEnableHere = !edition.choose_modules && canManage && info !== null && !info.unavailable && (info.state === "disabled" || info.state === "error");
 
   return (
     <div>
@@ -311,6 +353,9 @@ export function ExtensionConfigPage(): JSX.Element {
           </div>
         </div>
         <div className="flex gap-2">
+          {canEnableHere && (
+            <Button variant="primary" busy={enabling} disabled={busy} onClick={() => void enableModule()}>Einschalten</Button>
+          )}
           <Button variant="ghost" disabled={!dirty || busy} onClick={() => data && setValues(data.values)}><RotateCcw size={14} /> Verwerfen</Button>
           <Button variant="primary" busy={busy} disabled={!dirty || formErrors.length > 0} title={formErrors.length > 0 ? "Erst die markierten Felder korrigieren." : undefined} onClick={() => void save()}>Speichern</Button>
         </div>
@@ -358,8 +403,10 @@ export function ExtensionConfigPage(): JSX.Element {
             pendingClears={pendingClears}
             noTarget={noTarget}
             lastTest={info?.last_test ?? null}
+            removeError={removeError}
             onSecretChanged={(slot, isSet) => {
               if (!stillOpen(extId)) return;
+              pendingSecretChanges.current?.set(slot.label, { slot, isSet });
               const matchesSlot = (candidate: SecretSlot) => candidate.label === slot.label
                 && (candidate.target_revision ?? null) === (slot.target_revision ?? null);
               setData((current) => {
@@ -371,6 +418,7 @@ export function ExtensionConfigPage(): JSX.Element {
               });
               refreshInfo();
             }}
+            onRemoveError={(error) => { if (stillOpen(extId)) setRemoveError(error); }}
             onTested={refreshInfo}
           />
           {dirty && (data.schema as { "x-secrets"?: { per_item?: string }[] })["x-secrets"]?.some((s) => s.per_item) && (
@@ -396,7 +444,7 @@ function SetupBanner({ reasons }: { reasons: string[] }) {
 }
 
 function ConnectionCard({
-  extId, slots, schema, values, state, dirty, pendingClears, noTarget, lastTest, onSecretChanged, onTested,
+  extId, slots, schema, values, state, dirty, pendingClears, noTarget, lastTest, removeError, onSecretChanged, onRemoveError, onTested,
 }: {
   extId: string;
   slots: SecretSlot[];
@@ -407,7 +455,9 @@ function ConnectionCard({
   pendingClears: Map<string, ClearReason>;
   noTarget: Set<string>;
   lastTest: { ok: boolean; message: string } | null;
+  removeError: RemoveError | null;
   onSecretChanged: (slot: SecretSlot, isSet: boolean) => void;
+  onRemoveError: (error: RemoveError | null) => void;
   onTested: () => void;
 }) {
   const canSendMessage = schema["x-test-message"] === true;
@@ -448,6 +498,9 @@ function ConnectionCard({
       title="Verbindung"
       description={visibleSlots.length > 0 ? "Zugangsdaten werden verschlüsselt gespeichert und nie wieder angezeigt. Zum Ändern einfach ersetzen." : "Prüft, ob die gespeicherten Einstellungen funktionieren."}
     >
+      {removeError && !visibleSlots.some((slot) => slot.label === removeError.label) && (
+        <NoticeLine notice={{ kind: "error", text: removeError.message }} />
+      )}
       {visibleSlots.length > 0 && (
         <div className="divide-y divide-white/[0.06]">
           {visibleSlots.map((slot) => (
@@ -456,7 +509,9 @@ function ConnectionCard({
               extId={extId}
               slot={slot}
               lockedHint={lockedHintFor(pendingClears.get(slot.label)) ?? (noTarget.has(slot.label) ? NO_TARGET_HINT : null)}
+              removeError={removeError?.label === slot.label ? removeError.message : null}
               onChanged={onSecretChanged}
+              onRemoveError={(message) => onRemoveError(message === null ? null : { label: slot.label, message })}
             />
           ))}
         </div>
@@ -536,7 +591,14 @@ function slotTitle(slot: SecretSlot): string {
   return slot.title + (slot.item ? ` (${slot.item})` : "");
 }
 
-function SecretRow({ extId, slot, lockedHint, onChanged }: { extId: string; slot: SecretSlot; lockedHint: string | null; onChanged: (slot: SecretSlot, isSet: boolean) => void }) {
+function SecretRow({ extId, slot, lockedHint, removeError, onChanged, onRemoveError }: {
+  extId: string;
+  slot: SecretSlot;
+  lockedHint: string | null;
+  removeError: string | null;
+  onChanged: (slot: SecretSlot, isSet: boolean) => void;
+  onRemoveError: (message: string | null) => void;
+}) {
   const [value, setValue] = useState("");
   const [editing, setEditing] = useState(!slot.is_set);
   const [busy, setBusy] = useState<"save" | "remove" | null>(null);
@@ -574,6 +636,7 @@ function SecretRow({ extId, slot, lockedHint, onChanged }: { extId: string; slot
     if (!ok) return;
     setBusy("remove");
     setNotice(null);
+    onRemoveError(null);
     try {
       const query = new URLSearchParams({ label: slot.label });
       if (slot.target_revision) query.set("target_revision", slot.target_revision);
@@ -586,7 +649,7 @@ function SecretRow({ extId, slot, lockedHint, onChanged }: { extId: string; slot
       onChanged(slot, false);
       setNotice({ kind: "ok", text: "Entfernt." });
     } catch (err) {
-      setNotice({ kind: "error", text: errorText(err) });
+      onRemoveError(errorText(err));
     } finally {
       setBusy(null);
     }
@@ -613,6 +676,7 @@ function SecretRow({ extId, slot, lockedHint, onChanged }: { extId: string; slot
         </div>
       </div>
       <NoticeLine notice={notice} />
+      <NoticeLine notice={removeError ? { kind: "error", text: removeError } : null} />
       {editing && lockedHint && <p className="mt-2 pl-6 text-xs text-amber-200/80">{lockedHint}</p>}
       {editing && (
         <div className="mt-2 flex gap-2 pl-6">

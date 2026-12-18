@@ -284,6 +284,7 @@ async def test_shield_first_update_keeps_result_during_check(
                     release_check.set()
                 if delayed:
                     await asyncio.wait_for(outcome_ready.wait(), 10)
+                    assert gate.is_running(decision.action_id)
                     assert attempts == 0
                     async with session_scope() as session:
                         assert (await session.get(Action, decision.action_id)).status == "executing"

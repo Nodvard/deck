@@ -10,13 +10,11 @@ import sys
 from pathlib import Path
 
 import pytest
+from extension_test_support import enable_module, extension_path
+from nodvard_deck.services import extensions as extensions_service
 
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
-sys.path.insert(0, str(REPO_EXTENSIONS_DIR / "system" / "src"))
-
-from nodvard_deck_ext_system.sysinfo import parse_system_info, summary_findings  # noqa: E402
-
-from nodvard_deck.services import extensions as extensions_service  # noqa: E402
+_extension_path = extension_path("system")
 
 PI = """@@os
 Debian GNU/Linux 13 (trixie)
@@ -58,6 +56,8 @@ no
 
 
 def test_parses_the_real_pi_output():
+    from nodvard_deck_ext_system.sysinfo import parse_system_info, summary_findings
+
     info = parse_system_info(PI)
     assert info["complete"] is True
     assert (info["os"], info["kernel"], info["arch"], info["hostname"]) == (
@@ -80,6 +80,8 @@ def test_parses_the_real_pi_output():
 
 
 def test_swap_warning_requires_high_swap_and_scarce_available_ram():
+    from nodvard_deck_ext_system.sysinfo import parse_system_info, summary_findings
+
     info = parse_system_info(PI)
     info["updates"] = []
     assert info["swap_used"] / info["swap_total"] > 0.5
@@ -96,6 +98,8 @@ def test_swap_warning_requires_high_swap_and_scarce_available_ram():
 
 @pytest.mark.parametrize("virt", ["lxc", "lxc-libvirt"])
 def test_lxc_info_omits_node_measurements(virt):
+    from nodvard_deck_ext_system.sysinfo import parse_system_info
+
     info = parse_system_info(PI + f"@@virt\n{virt}\n")
     assert info["temperature_c"] is None
     assert info["cpu_percent"] is None
@@ -105,6 +109,8 @@ def test_lxc_info_omits_node_measurements(virt):
 
 
 def test_running_services_are_listed_sorted_and_only_services():
+    from nodvard_deck_ext_system.sysinfo import parse_system_info
+
     info = parse_system_info("@@os\nDebian\n@@services\nnginx.service\ncron.service\nnginx.service\nfoo.mount\n@@updates\n@unsupported\n@@end\n")
     assert info["running_units"] == ["cron.service", "nginx.service"]
     # Ohne den Abschnitt (kein systemd): leer, kein Fehler.
@@ -146,7 +152,7 @@ echo "zfsutils-linux/stable 2.3.4-pve1 amd64 [$mark: 2.3.3-pve1]"
 
 @pytest.mark.skipif(shutil.which("sh") is None, reason="braucht eine POSIX-Shell")
 def test_updates_are_found_on_a_server_with_german_system_language(tmp_path):
-    from nodvard_deck_ext_system.sysinfo import SCRIPT
+    from nodvard_deck_ext_system.sysinfo import SCRIPT, parse_system_info
 
     apt = tmp_path / "apt"
     apt.write_bytes(FAKE_APT.encode("utf-8"))
@@ -162,6 +168,8 @@ def test_updates_are_found_on_a_server_with_german_system_language(tmp_path):
 
 
 def test_missing_tools_leave_only_their_section_empty():
+    from nodvard_deck_ext_system.sysinfo import parse_system_info, summary_findings
+
     info = parse_system_info(
         "@@os\nAlpine Linux v3.20\n@@disks\n/dev/vda1 ext4 1000 950 50 95% /\n@@failed\nnginx.service\n"
         "@@updates\n@unsupported\n@@reboot\nyes\n@@temp\n@@end\n"
@@ -183,6 +191,8 @@ def test_newer_installed_kernel_means_reboot_even_without_reboot_required_file()
     """Proxmox und Debian legen /var/run/reboot-required nicht an: ein
     neuerer installierter Kernel derselben Art zaehlt trotzdem als "Neustart noetig".
     Versionsvergleich numerisch ("-10-" ist neuer als "-4-"), nicht als Text."""
+    from nodvard_deck_ext_system.sysinfo import parse_system_info, summary_findings
+
     proxmox = parse_system_info(_with_kernels("6.8.12-4-pve", ["6.8.12-10-pve", "6.8.12-4-pve", "6.8.12-9-pve"]))
     assert proxmox["reboot_required"] is True
     assert proxmox["newest_kernel"] == "6.8.12-10-pve"
@@ -197,6 +207,8 @@ def test_newer_installed_kernel_means_reboot_even_without_reboot_required_file()
 
 
 def test_running_newest_kernel_is_no_reboot():
+    from nodvard_deck_ext_system.sysinfo import parse_system_info, summary_findings
+
     current = parse_system_info(_with_kernels("6.8.12-10-pve", ["6.8.12-4-pve", "6.8.12-10-pve"]))
     assert current["reboot_required"] is False and current["newest_kernel"] is None
     assert summary_findings(current) == []
@@ -208,6 +220,8 @@ def test_running_newest_kernel_is_no_reboot():
 def test_raspberry_pi_compares_only_kernels_of_the_same_flavor():
     """Pi 5: 2712- und v8-Kernel liegen nebeneinander in /boot; nur die laufende Art
     zaehlt, und der Vergleich darf nicht an gemischten Text/Zahl-Teilen scheitern."""
+    from nodvard_deck_ext_system.sysinfo import parse_system_info
+
     pi5 = parse_system_info(_with_kernels("6.12.47+rpt-rpi-2712", ["6.12.47+rpt-rpi-2712", "6.12.47+rpt-rpi-v8"]))
     assert pi5["reboot_required"] is False
     pi5_old = parse_system_info(_with_kernels(
@@ -228,6 +242,8 @@ def test_script_lists_installed_kernels():
 
 
 def test_truncated_output_is_marked_incomplete():
+    from nodvard_deck_ext_system.sysinfo import parse_system_info
+
     assert parse_system_info("@@os\nDebian\n@@kernel\n6.1\n")["complete"] is False
 
 
@@ -239,7 +255,7 @@ async def test_page_and_linux_only_host_tool_are_registered(client, db_session, 
     token = (await client.post("/api/v1/auth/login", json={"username": "owner1", "password": "correct-horse-battery"})).json()["access_token"]
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
-    enabled = await client.post("/api/v1/extensions/system/enable", headers={"Authorization": f"Bearer {token}"})
+    enabled = await enable_module(client, "/api/v1/extensions/system/enable", headers={"Authorization": f"Bearer {token}"})
     assert enabled.status_code == 200, enabled.text
 
     pages = (await client.get("/api/v1/pages", headers={"Authorization": f"Bearer {token}"})).json()
@@ -258,7 +274,7 @@ async def test_system_asks_for_root_to_restart_services(client, db_session, test
     token = (await client.post("/api/v1/auth/login", json={"username": "owner1", "password": "correct-horse-battery"})).json()["access_token"]
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
-    assert (await client.post("/api/v1/extensions/system/enable", headers={"Authorization": f"Bearer {token}"})).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/system/enable", headers={"Authorization": f"Bearer {token}"})).status_code == 200
 
     specs = [r for e, r in get_extension_runtime().ui.all_host_requirements() if e == "system"]
     assert [(r.id, r.needs_root, r.root_reason, r.tags, r.os_families) for r in specs] == [
@@ -314,6 +330,7 @@ def test_widget_row_worst_first_and_unreachable_is_danger():
     from types import SimpleNamespace
 
     from nodvard_deck_ext_system import widget_row
+    from nodvard_deck_ext_system.sysinfo import parse_system_info, summary_findings
 
     host = SimpleNamespace(id="h1", name="heimserver", display_name="Heimserver")
     info = parse_system_info(PI)
@@ -390,7 +407,7 @@ async def test_health_widget_skips_switched_off_guests_and_lists_them_last(clien
     headers = {"Authorization": f"Bearer {token}"}
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
-    assert (await client.post("/api/v1/extensions/system/enable", headers=headers)).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/system/enable", headers=headers)).status_code == 200
 
     def host(hid: str, name: str, kind: str | None, **metadata: str) -> SimpleNamespace:
         return SimpleNamespace(
@@ -434,6 +451,7 @@ def test_widget_row_text_is_the_worst_finding_not_the_first():
     from types import SimpleNamespace
 
     from nodvard_deck_ext_system import widget_row
+    from nodvard_deck_ext_system.sysinfo import parse_system_info, summary_findings
 
     host = SimpleNamespace(id="h1", name="heimserver", display_name="Heimserver")
     info = parse_system_info(
@@ -499,6 +517,7 @@ def test_failed_disk_query_is_a_warning_not_all_clear(status, text):
     from types import SimpleNamespace
 
     from nodvard_deck_ext_system import widget_row
+    from nodvard_deck_ext_system.sysinfo import parse_system_info, summary_findings
 
     info = parse_system_info(_df_output(status))
     info["findings"] = summary_findings(info)
@@ -509,12 +528,15 @@ def test_failed_disk_query_is_a_warning_not_all_clear(status, text):
 
 @pytest.mark.parametrize("status", ["ok", None])
 def test_disk_query_that_worked_or_has_no_marker_is_no_finding(status):
+    from nodvard_deck_ext_system.sysinfo import parse_system_info, summary_findings
+
     assert summary_findings(parse_system_info(_df_output(status))) == []
 
 
 @pytest.mark.parametrize("status", ["ok", "timeout", "failed", "unavailable", None])
 def test_df_status_is_the_same_in_both_parsers(status):
     from nodvard_deck_ext_system.live import parse_live
+    from nodvard_deck_ext_system.sysinfo import parse_system_info
 
     for parsed in (parse_system_info(_df_output(status)), parse_live(_df_output(status))):
         assert parsed["df_status"] == status
@@ -532,7 +554,7 @@ async def test_widget_and_page_report_a_failed_disk_query(client, db_session, te
     headers = {"Authorization": f"Bearer {token}"}
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
-    assert (await client.post("/api/v1/extensions/system/enable", headers=headers)).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/system/enable", headers=headers)).status_code == 200
     host = SimpleNamespace(
         id="h-node", name="pve1", display_name="pve1", address="192.168.2.10", os_family="linux", has_credential=True,
         kind="hypervisor", metadata={},
@@ -562,3 +584,45 @@ async def test_widget_and_page_report_a_failed_disk_query(client, db_session, te
     body = res.json()
     assert (body["df_status"], body["df_failed"], body["disks"]) == ("timeout", True, [])
     assert body["findings"] == [{"tone": "warn", "text": text}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata", [{"power_state": "stopped"}, {"power_state": "paused"}, {"gone_since": "2026-12-01"}])
+async def test_ssh_metrics_do_not_read_an_inactive_guest(metadata):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from nodvard_deck_ext_system import SshMetricsProvider
+
+    run = AsyncMock()
+    provider = SshMetricsProvider(SimpleNamespace(exec=SimpleNamespace(run=run)))
+    host = SimpleNamespace(id="gast", kind="vm", metadata=metadata)
+    assert await provider.sample(host) == {}
+    run.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("os_family, has_credential, credential_kind, demo, expected", [
+    ("linux", True, None, False, True),
+    ("linux", True, "ssh_key", False, True),
+    ("linux", True, "ssh_password", False, True),
+    ("linux", True, "api_token", False, False),
+    ("linux", False, None, False, False),
+    ("linux", False, "ssh_key", False, False),
+    ("linux", False, None, True, True),
+    ("linux", True, "api_token", True, True),
+    ("windows", True, "ssh_key", False, False),
+    ("windows", False, None, True, False),
+])
+async def test_ssh_metrics_supports_demo_hosts_and_checks_real_credentials(
+    os_family, has_credential, credential_kind, demo, expected,
+):
+    from types import SimpleNamespace
+
+    from nodvard_deck_ext_system import SshMetricsProvider
+
+    host = SimpleNamespace(
+        os_family=os_family, has_credential=has_credential, credential_kind=credential_kind,
+        metadata={"demo_fixture": "server"} if demo else {}, provider_ext_id=None, address="192.0.2.10",
+    )
+    assert await SshMetricsProvider(None).supports(host) is expected

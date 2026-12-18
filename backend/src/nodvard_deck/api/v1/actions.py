@@ -67,8 +67,7 @@ class ActionOut(BaseModel):
     expires_at: datetime | None
     created_at: datetime
     action_label: str | None = None
-    """Lesbarer Name der Aktionsart (`label` der `ActionSpec`, z. B. „Neu starten“), solange ihre Erweiterung
-    geladen ist; sonst `None` (dann `action_type` zeigen)."""
+    """Lesbarer Name der Aktionsart aus dem Vorschlag oder aus dem Aktionskatalog."""
     ext_name: str | None = None
     """Name der installierten Erweiterung zu `ext_id` (aus ihrem Manifest, auch bei einer alten Kennung); `None`, wenn es
     keine gibt (z. B. `ext_id` = `core` oder eine entfernte Erweiterung)."""
@@ -81,9 +80,11 @@ class ActionOut(BaseModel):
         haben bewusst keinen Standardwert: wer sie vergisst, bekommt einen Fehler statt Ausgabe für alle."""
         result, output_hidden = (a.result, False) if show_output else hide_result(a.result)
         payload, payload_hidden = (a.payload, False) if show_payload else visible_payload(a.payload)
-        # `action_label` und `ext_name` stammen aus dem Bestand der Laufzeit, ohne Datenbankabfrage.
         runtime = get_extension_runtime()
-        registered = runtime.actions.get(a.action_type)
+        action_label = a.gate_decision.get("action_label")
+        if not isinstance(action_label, str):
+            registered = runtime.actions.get(a.action_type)
+            action_label = registered[1].label if registered is not None else None
         return cls(
             id=a.id, ext_id=a.ext_id, action_type=a.action_type, host_id=a.host_id,
             payload=payload, payload_hidden=payload_hidden, risk=a.risk, status=a.status,
@@ -99,7 +100,7 @@ class ActionOut(BaseModel):
             output_hidden=output_hidden,
             correlation_id=a.correlation_id, idempotency_key=a.idempotency_key,
             expires_at=a.expires_at, created_at=a.created_at,
-            action_label=registered[1].label if registered is not None else None,
+            action_label=action_label,
             ext_name=_extension_name(runtime, a.ext_id),
         )
 
@@ -225,9 +226,8 @@ async def approve_action(
     result, moved = await gate_service.approve(session, action_id, user_id=user.id, wait_s=wait_s)
     assert result is not None  # oben bereits auf Existenz geprüft
     if not moved:
-        if result.status == "expired":
-            # approve() hat den abgelaufenen Vorschlag gerade auf 'expired' gesetzt. Ohne Commit rollt
-            # get_session() das beim 409 zurück, und die Zeile stünde weiter als 'Wartet' in Liste und Zähler.
+        if result.status in ("expired", "denied"):
+            # Den neuen Endstatus auch bei einer Antwort mit 409 speichern.
             await session.commit()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

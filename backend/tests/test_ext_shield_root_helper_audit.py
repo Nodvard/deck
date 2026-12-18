@@ -6,13 +6,13 @@ Rückgabecode, Protokoll und rc-Datei müssen gleich sein; nur die Prozessnummer
 
 from __future__ import annotations
 
-import fcntl
 import os
 import shutil
 import signal
 import subprocess
 import sys
 import tomllib
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -141,23 +141,17 @@ def test_without_lynis_nothing_runs(tmp_path):
     assert new == old and old["log"] == "@@nolynis\n" and old["rc"] == "0\n"
 
 
-def _hold_lock(base: Path):
-    (base / "audit").mkdir(mode=0o700)
-    fh = open(base / "audit" / "lynis.lock", "a")  # noqa: SIM115 - bleibt bis zum Ende des Tests offen
-    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    _held.append(fh)
-
-
-_held: list = []
-
-
 @needs_sh
 def test_a_running_audit_blocks_a_second_one(tmp_path):
-    try:
-        old, new = _run_both(tmp_path, lynis={}, prepare=_hold_lock)
-    finally:
-        while _held:
-            _held.pop().close()
+    import fcntl
+
+    with ExitStack() as locks:
+        def hold(base: Path) -> None:
+            (base / "audit").mkdir(mode=0o700)
+            fh = locks.enter_context((base / "audit" / "lynis.lock").open("a"))
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        old, new = _run_both(tmp_path, lynis={}, prepare=hold)
     assert new == old and old["log"].endswith("@@busy\n")
 
 

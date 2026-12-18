@@ -16,6 +16,7 @@ from httpx import ASGITransport, AsyncClient
 from nodvard_deck import config
 from nodvard_deck.api.deps import get_session
 from nodvard_deck.core import gate, security, ssh
+from nodvard_deck.core.ws_hub import get_ws_hub
 from nodvard_deck.db import utcnow
 from nodvard_deck.db.session import session_scope
 from nodvard_deck.ext.context import build_context
@@ -24,7 +25,7 @@ from nodvard_deck.ext.runtime import (
     get_extension_runtime,
     reset_extension_runtime,
 )
-from nodvard_deck.models import Action, ExtensionRecord, Host, RefreshToken, Role, RolePermission, User
+from nodvard_deck.models import Action, ExtensionRecord, Host, Notification, RefreshToken, Role, RolePermission, User
 from nodvard_deck.services import settings as settings_service
 from nodvard_sdk import ExtensionManifest
 from nodvard_sdk.capabilities import ActionExecutor
@@ -66,7 +67,8 @@ async def shield(monkeypatch, test_settings, db_session, tmp_path):
     runtime = get_extension_runtime()
     manifest = ExtensionManifest(
         id="shield", name="Shield", version="0.1.0", api_version="0.1", entrypoint="m:E",
-        permissions=["hosts.read", "hosts.execute", "audit.write"], legacy_ids=tomllib.loads((EXT / "extension.toml").read_text())["extension"]["legacy_ids"],
+        permissions=["hosts.read", "hosts.execute", "audit.write", "notify.send"],
+        legacy_ids=tomllib.loads((EXT / "extension.toml").read_text())["extension"]["legacy_ids"],
     )
     loaded = LoadedExtension(manifest=manifest, instance=None, ctx=None, granted_permissions=manifest.permissions)
     ctx = build_context(runtime, loaded, manifest, manifest.permissions, tmp_path / "shield", test_settings)
@@ -94,9 +96,10 @@ async def shield(monkeypatch, test_settings, db_session, tmp_path):
     for spec in (*defender_api.ACTION_SPECS, *guest_runs.ACTION_SPECS):
         ctx.actions.register(spec)
     runtime.capabilities.provide("shield", ActionExecutor, defender_api.DefenderExecutor(ctx, defender, updates))
-    _, manage = defender_api.build_routers(ctx, defender, updates, Guard(ctx, defender))
+    read, manage = defender_api.build_routers(ctx, defender, updates, Guard(ctx, defender))
     _, guests = guest_runs.build_routers(ctx, guest_runs.GuestRuns(ctx, updates, commands), updates, commands)
     ctx.api.include_router(manage, permission="soc.manage")
+    ctx.api.include_router(read, permission="soc.read")
     ctx.api.include_router(guests, permission="soc.manage")
     app = FastAPI()
     app.include_router(loaded.router, prefix=manifest.api_prefix)
@@ -148,6 +151,116 @@ async def _post(app: FastAPI, token: str, path: str, body: dict | None):
 async def _actions() -> list[Action]:
     async with session_scope() as current:
         return list((await current.scalars(select(Action))).all())
+
+
+@pytest.mark.parametrize("may_execute", [False, True])
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_audit_and_update_output_need_hosts_execute(
+    shield, db_session, test_settings, monkeypatch, may_execute, legacy,
+):
+    from nodvard_deck_ext_shield.models import AuditRecord, UpdateRunRecord
+    from nodvard_deck_ext_shield.updates import parse_upgrade_output
+
+    app, host_id, _ = shield
+    await _shield_tables()
+    defender = app.state.defender
+    host = await defender._ctx.hosts.get(host_id)
+    monkeypatch.setattr(defender, "target_hosts", AsyncMock(return_value=[host]))
+    monkeypatch.setattr(defender, "host_status", AsyncMock(return_value={"reachable": False}))
+    output = "Paketlauf beendet\nE: Paketquelle /interne/quelle nicht erreichbar"
+    summary = "Alte Diagnose: /interne/quelle" if legacy else parse_upgrade_output(output, 100).summary
+    async with defender._ctx.db.session() as session:
+        session.add_all([
+            AuditRecord(id="audit-output", host_id=host_id, host_name="pi", status="error", warnings=[], suggestions=[],
+                        error="Lynis: /interner/pfad", created_at=utcnow()),
+            UpdateRunRecord(id="update-output", host_id=host_id, host_name="pi", mode="all", trigger="manual", status="error",
+                            summary=summary, output_tail=None if legacy else output, started_at=utcnow()),
+        ])
+    permissions = ["soc.read", "hosts.execute"] if may_execute else ["soc.read"]
+    token = await _token(db_session, test_settings, permissions)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        responses = [await client.get(f"/api/v1/ext/shield/defender/{path}", headers={"Authorization": f"Bearer {token}"})
+                     for path in ("audits", "overview", "updates")]
+    for response in responses:
+        assert response.status_code == 200, response.text
+    audits, overview, updates = [response.json() for response in responses]
+    for audit in (audits[0], overview["hosts"][0]["last_audit"]):
+        assert audit["status"] == "error"
+        assert audit["error"] == ("Lynis: /interner/pfad" if may_execute else None)
+        assert audit["output_hidden"] is not may_execute
+    for run in (updates["runs"][0], updates["hosts"][0]["last_run"]):
+        assert run["status"] == "error"
+        assert run["summary"] == (summary if may_execute else "Update fehlgeschlagen.")
+        assert run["output_tail"] == (output if may_execute and not legacy else None)
+        assert run["output_hidden"] is not may_execute
+
+
+async def test_audit_start_failure_keeps_diagnostics_out_of_live_notifications(
+    shield, db_session, test_settings, monkeypatch,
+):
+    app, host_id, _ = shield
+    await _shield_tables()
+    defender = app.state.defender
+    host = await defender._ctx.hosts.get(host_id)
+    diagnostic = "Lynis: Diagnose aus /internem/pfad"
+    monkeypatch.setattr(ssh, "run", AsyncMock(return_value=(1, "", diagnostic)))
+    socket = SimpleNamespace(send_json=AsyncMock())
+    hub = get_ws_hub()
+    connection = hub.connect(socket, user_id="leser", permissions=["notifications.read"])
+    hub.subscribe(connection, "notifications")
+    try:
+        await defender.run_audits([host])
+    finally:
+        hub.disconnect(connection)
+
+    socket.send_json.assert_awaited_once()
+    event = socket.send_json.call_args.args[0]["payload"]
+    assert "1 Fehler" in event["title"]
+    assert diagnostic not in event["body"]
+    assert "fehlgeschlagen" in event["body"]
+    async with session_scope() as session:
+        [notice] = (await session.scalars(select(Notification))).all()
+    assert (notice.id, notice.body) == (event["id"], event["body"])
+    token = await _token(db_session, test_settings, ["soc.read", "hosts.execute"])
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(
+            "/api/v1/ext/shield/defender/audits", headers={"Authorization": f"Bearer {token}"},
+        )
+    assert response.status_code == 200, response.text
+    assert diagnostic in response.json()[0]["error"]
+
+
+@pytest.mark.parametrize("legacy_source", [False, True])
+@pytest.mark.parametrize("typed", [False, True])
+async def test_stored_audit_failure_hides_the_diagnosis(client, db_session, test_settings, legacy_source, typed):
+    manifest = tomllib.loads((EXT / "extension.toml").read_text(encoding="utf-8"))["extension"]
+    source = manifest["legacy_ids"][0] if legacy_source else manifest["id"]
+    token = await _token(db_session, test_settings, ["notifications.read"])
+    headers = {"Authorization": f"Bearer {token}"}
+    payload = {"path": "/ext/shield?tab=hardening", "tags": ["shield"]}
+    if typed:
+        payload["notification_type"] = "shield.audit"
+    failed = Notification(
+        title="Härtungs-Audit: 1 Warnung(en), 1 Fehler",
+        body="- pi: Fehler (Diagnose aus /internem/pfad\nZweite Diagnosezeile)\n- pve: Index 68, 1 Warnung(en)",
+        source_ext_id=source, payload=payload,
+    )
+    warnings = Notification(
+        title="Härtungs-Audit: 1 Warnung(en), 0 Fehler", body="- pi: Index 68, 1 Warnung(en)",
+        source_ext_id=source, payload=payload,
+    )
+    db_session.add_all([failed, warnings])
+    await db_session.commit()
+
+    listed = await client.get("/api/v1/notifications", headers=headers)
+    read = await client.get(f"/api/v1/notifications/{failed.id}", headers=headers)
+    assert listed.status_code == read.status_code == 200
+    by_id = {n["id"]: n for n in listed.json()}
+    assert read.json() == by_id[failed.id]
+    assert "/internem/pfad" not in read.json()["body"]
+    assert "Zweite Diagnosezeile" not in read.json()["body"]
+    assert "fehlgeschlagen" in read.json()["body"]
+    assert by_id[warnings.id]["body"] == warnings.body
 
 
 @pytest.mark.parametrize(("name", "path", "body"), ROUTES, ids=[r[0] for r in ROUTES])
@@ -400,16 +513,37 @@ async def test_manual_scan_job_needs_hosts_execute(shield, infected_scan, db_ses
     assert calls == []
 
 
-async def test_excluding_a_folder_closes_its_findings_with_both_permissions(shield, db_session, test_settings):
+@pytest.mark.parametrize("incomplete_scan", [False, True])
+async def test_excluding_a_folder_closes_confirmed_findings(shield, db_session, test_settings, incomplete_scan):
+    from nodvard_deck_ext_shield import antivirus as av
+    from nodvard_deck_ext_shield.models import ScanRecord
+
     app, host_id, calls = shield
+    defender = app.state.defender
+    folder = "/srv/daten/upload"
+    unchecked_path = f"{folder}/ungeprueft.sh"
     await _register_shield({})
     await _detected_finding(host_id)
+    if incomplete_scan:
+        async with session_scope() as current:
+            host = await current.get(Host, host_id)
+            current.add(ScanRecord(
+                id="scan", host_id=host_id, host_name=host.name, kind="quick", paths=[folder],
+                trigger="manual", status="running", started_at=utcnow(),
+            ))
+        output = f"{unchecked_path}: Test.Signature FOUND\n@@scan-clamd-incomplete-0123456789abcdef\n"
+        parsed = av.parse_scan_output(output, "@@scan-rc-0123456789abcdef=", [folder])
+        assert parsed.paths_unsure and parsed.findings == [(unchecked_path, "Test.Signature")]
+        await defender._record_scan(host, "scan", "quick", parsed, output, 0, {})
     token = await _token(db_session, test_settings, ["soc.manage", "hosts.execute", "extensions.manage"])
-    response = await _post(app, token, "findings/exclude-folder", {"host_id": host_id, "folder": "/srv/daten/upload", "all_servers": True})
+    response = await _post(app, token, "findings/exclude-folder", {"host_id": host_id, "folder": folder, "all_servers": True})
     assert response.status_code == 200, response.text
-    assert response.json() == {"ok": True, "folder": "/srv/daten/upload", "closed": 1}
+    assert response.json() == {"ok": True, "folder": folder, "closed": 1, "unchecked": int(incomplete_scan)}
     assert await _finding_status() == "ignored"
-    assert await _saved_exclude_paths() == ["/srv/daten/upload"]
+    if incomplete_scan:
+        statuses = {row.path: row.status for row in await _scan_findings()}
+        assert statuses[unchecked_path] == "detected"
+    assert await _saved_exclude_paths() == [folder]
     assert len(calls) == 3 and " stat " in f" {calls[0]} " and " find " in f" {calls[1]} " and "mountinfo" in calls[2] and all("LC_ALL=C" in c for c in calls)
 
 

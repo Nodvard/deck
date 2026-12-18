@@ -47,6 +47,8 @@ declare global {
     /** Zeitzone des Dashboards (z. B. "Europe/Berlin"), in der Zeitpläne ihre Uhrzeit meinen. Setzt die Kern-Shell
      * nach dem Anmelden (lib/deckTimezone.ts); ältere Kerne kennen sie nicht. */
     timezone?: string | null;
+    /** Profilsprache für übersetzte Texte; ältere Kerne kennen sie nicht. */
+    locale?: "de" | "en";
   }
   interface Window {
     __nodvardDeck: NodvardDeckShell;

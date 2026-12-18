@@ -6,7 +6,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from nodvard_sdk import root_helper_path
@@ -15,7 +15,7 @@ from .discovery import DiscoveredExtension
 
 logger = logging.getLogger("nodvard_deck.ext")
 
-MAX_HELPER_BYTES = 65 * 1024
+MAX_HELPER_BYTES = 68 * 1024
 """Maximale Rohgröße je Hilfsskript. Die Einrichtung prüft zusätzlich die Länge des gesamten Befehls."""
 SHEBANG = "#!/bin/sh"
 _ALLOWED_BYTES = frozenset(range(0x20, 0x7F)) | {0x0A, 0x09}
@@ -39,6 +39,8 @@ class RootHelperFile:
     """Das Modul ruft auch eine ältere Fassung auf dem Server auf (`RootHelperSpec.calls_any_version`)."""
     sudo_fallback: bool = True
     """Ohne sein Skript nimmt das Modul die volle sudo-Regel (`RootHelperSpec.sudo_fallback`)."""
+    features_since: dict[str, int] = field(default_factory=dict)
+    """Welche Funktionen eine bestimmte Fassung brauchen (`RootHelperSpec.features_since`)."""
 
 
 def _reject(ext_id: str, reason: str) -> None:
@@ -119,4 +121,5 @@ def read_root_helper(discovered: DiscoveredExtension) -> RootHelperFile | None:
         sha256=hashlib.sha256(raw).hexdigest(),
         calls_any_version=spec.calls_any_version,
         sudo_fallback=spec.sudo_fallback,
+        features_since=spec.features_since,
     )

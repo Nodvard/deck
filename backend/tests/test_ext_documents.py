@@ -27,27 +27,16 @@ from nodvard_deck.services import extensions as extensions_service
 from pdf_fixtures import pdf_with_image_pages, pdf_with_text_pages
 from PIL import Image, ImageDraw, ImageFont
 
-SRC = Path(__file__).resolve().parents[2] / "extensions" / "documents" / "src"
-if str(SRC) not in sys.path:
-    sys.path.insert(0, str(SRC))
-
-from nodvard_deck_ext_documents.models import Base as DocumentsBase  # noqa: E402
+from extension_test_support import enable_module, extension_path
 
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
+_extension_path = extension_path("documents")
 
 
 @pytest.fixture(autouse=True)
-def _cleanup_sys_path():
-    before = list(sys.path)
-    yield
-    sys.path[:] = before
-    for name in list(sys.modules):
-        if name.startswith(("nodvard_deck_ext_", "lattice_ext_")):
-            del sys.modules[name]
+async def _create_documents_tables(db_session, _extension_path):
+    from nodvard_deck_ext_documents.models import Base as DocumentsBase
 
-
-@pytest.fixture(autouse=True)
-async def _create_documents_tables(db_session):
     conn = await db_session.connection()
     await conn.run_sync(DocumentsBase.metadata.create_all)
 
@@ -87,7 +76,7 @@ async def _enable_documents(client, db_session, test_settings) -> str:
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     token = await _bootstrap_owner(client)
-    enabled = await client.post("/api/v1/extensions/documents/enable", headers=_auth_header(token))
+    enabled = await enable_module(client, "/api/v1/extensions/documents/enable", headers=_auth_header(token))
     assert enabled.status_code == 200, enabled.text
     return token
 

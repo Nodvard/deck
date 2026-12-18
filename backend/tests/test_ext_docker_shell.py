@@ -197,14 +197,17 @@ async def test_no_shell_unless_inspect_returns_exactly_one_full_id(container_id)
 
 
 @pytest.mark.asyncio
-async def test_no_shell_in_a_container_of_the_dashboard_image(monkeypatch):
+@pytest.mark.parametrize("product_name", ["Nodvard Deck", "Nodvard Dock"])
+async def test_no_shell_in_a_container_of_the_dashboard_image(monkeypatch, product_name):
     import nodvard_deck_ext_docker.capabilities as caps
     from nodvard_deck_ext_docker.shell import ContainerShell, ShellRefused
 
     monkeypatch.setattr(caps, "_own_container_id", lambda: "")
     exec_handle = _Exec(image="ghcr.io/nodvard/deck:1.0")
-    with pytest.raises(ShellRefused, match="Nodvard Deck selbst"):
-        await ContainerShell(_Ctx(exec_handle)).open_in(_Host(), "dash", cols=80, rows=24)
+    ctx = _Ctx(exec_handle)
+    ctx.product_name = product_name
+    with pytest.raises(ShellRefused, match=f"„Deck-cache“ ist der Container von {product_name} selbst"):
+        await ContainerShell(ctx).open_in(_Host(), "Deck-cache", cols=80, rows=24)
     assert exec_handle.opened == []
 
 
@@ -221,3 +224,44 @@ async def test_a_bad_name_or_a_failing_host_opens_nothing():
     with pytest.raises(ConnectionRefusedError):
         await ContainerShell(_Ctx(failing)).open_in(_Host(), "web", cols=80, rows=24)
     assert failing.closed == 0  # nichts geöffnet, nichts hängt
+
+
+@pytest.mark.asyncio
+async def test_refusal_reason_explains_missing_access_and_tag():
+    from nodvard_deck_ext_docker.shell import ContainerShell
+
+    shell = ContainerShell(_Ctx(_Exec(), {"docker_host_tag": "docker", "docker_operate_tag": "docker-bedienen"}))
+    assert await shell.refusal_reason(_Host(tags=["docker"], has_credential=False), "web") == (
+        "host_no_credential",
+        "Für diesen Server ist noch kein SSH-Zugang eingerichtet.",
+    )
+    code_op, msg_op = await shell.refusal_reason(_Host(tags=["docker-bedienen"]), "web")
+    assert code_op == "host_not_configured" and "Nur bedienen" in msg_op
+    code_tag, msg_tag = await shell.refusal_reason(_Host(tags=[]), "web")
+    assert code_tag == "host_not_configured" and "Markierung" in msg_tag
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("state", "expected", "reason_code"), [
+    ("created", "Starte ihn zuerst", None),
+    ("exited", "Starte ihn zuerst", None),
+    ("paused", "Setze ihn zuerst direkt auf dem Server fort", "container_paused"),
+    ("dead", "muss neu erstellt werden", "container_dead"),
+])
+async def test_open_refuses_unavailable_container_with_clear_reason(state, expected, reason_code):
+    from nodvard_deck_ext_docker.shell import ContainerShell, ShellRefused
+
+    class _StateExec(_Exec):
+        async def run(self, host, command: str, *, timeout_s: int = 60):
+            self.ran.append(command)
+            if "{{.State.Status}}" in command:
+                return _Result(0, f"{self.container_id}|{state}\n")
+            return _Result(0, f"{self.container_id}|{self.image}\n")
+
+    exec_handle = _StateExec()
+    with pytest.raises(ShellRefused, match=expected) as caught:
+        await ContainerShell(_Ctx(exec_handle)).open_in(_Host(), "web", cols=80, rows=24)
+    assert caught.value.readable is True
+    assert caught.value.code == "container_stopped"
+    assert getattr(caught.value, "reason_code", None) == reason_code
+    assert exec_handle.opened == []

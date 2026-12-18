@@ -27,8 +27,10 @@ import uvicorn
 from fastapi import FastAPI, Request
 
 from nodvard_deck.ext.runtime import get_extension_runtime
-from nodvard_deck.models import ExtensionRecord, Host
+from nodvard_deck.models import ExtensionRecord
 from nodvard_deck.services import extensions as extensions_service
+
+from extension_test_support import enable_module
 
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 
@@ -144,7 +146,7 @@ async def _setup_shield(client, db_session, test_settings, ollama_url: str) -> s
     await extensions_service.discover_and_sync(db_session, test_settings)
 
     token = await _bootstrap_owner(client)
-    enabled = await client.post("/api/v1/extensions/shield/enable", headers=_auth_header(token))
+    enabled = await enable_module(client, "/api/v1/extensions/shield/enable", headers=_auth_header(token))
     assert enabled.status_code == 200, enabled.text
     assert enabled.json()["state"] == "enabled"
 
@@ -860,7 +862,7 @@ async def test_history_survives_a_restart_of_the_extension(client, db_session, t
 
     disabled = await client.post("/api/v1/extensions/shield/disable", headers=_auth_header(token))
     assert disabled.status_code == 200, disabled.text
-    enabled = await client.post("/api/v1/extensions/shield/enable", headers=_auth_header(token))
+    enabled = await enable_module(client, "/api/v1/extensions/shield/enable", headers=_auth_header(token))
     assert enabled.status_code == 200, enabled.text
 
     r = await client.get("/api/v1/ext/shield/history", headers=_auth_header(token))
@@ -1058,6 +1060,77 @@ async def _token_with(client, db_session, username: str, *permissions: str) -> s
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("allowed", [False, True])
+async def test_user_report_keeps_reading_without_permission_for_a_new_action(
+    client, db_session, test_settings, mock_ollama, monkeypatch, allowed,
+):
+    from nodvard_deck.core import gate, known_actors
+    from nodvard_deck.db.session import session_scope
+    from nodvard_deck.models import Action, User
+    from nodvard_deck.models import Notification as NotificationRow
+    from nodvard_sdk import ActionRequest, ActionResult, Actor
+    from nodvard_sdk.actions import ActionSpec
+    from sqlalchemy import select
+
+    ollama_url, state = mock_ollama
+    state["next_reply"] = _CRASH_REPLY
+    owner = await _setup_shield(client, db_session, test_settings, ollama_url)
+    loaded = get_extension_runtime().loaded["shield"]
+    await _queue_crash(client, owner, loaded.instance, host_name="docker", target="nginx-proxy")
+    owner_id = await db_session.scalar(select(User.id).where(User.username == "owner1"))
+    token = await _token_with(client, db_session, "bericht", "soc.read", *(["hosts.execute"] if allowed else []))
+    user_id = await db_session.scalar(select(User.id).where(User.username == "bericht"))
+    await db_session.commit()
+    batch = loaded.instance._store.take_batch()
+    loaded.ctx.actions.register(ActionSpec(
+        action_type="shield.test_report", label="Bericht", permissions=["hosts.read"], caller_permissions=["soc.read"],
+    ))
+
+    class Executor:
+        async def execute(self, request):
+            assert request.action_type == "shield.test_report"
+            await loaded.instance._process_batch(loaded.ctx, batch)
+            return ActionResult(success=True)
+
+    async def find_executor(action_type):
+        return Executor()
+
+    monkeypatch.setattr(gate, "find_executor", find_executor)
+    with known_actors.known_while([("user", user_id)]):
+        first = await loaded.ctx.actions.propose(ActionRequest(
+            action_type="shield.test_report", proposed_by=Actor.ai("chat"), reason="Bericht lesen",
+        ))
+    with known_actors.known_while(()):
+        async with session_scope() as session:
+            action, moved = await gate.approve(session, first.action_id, user_id=owner_id)
+    assert moved and action.status == "succeeded", action.result
+    async with session_scope() as session:
+        actions = list((await session.scalars(select(Action).where(Action.action_type == "shell.exec"))).all())
+        reports = list((await session.scalars(
+            select(NotificationRow).where(NotificationRow.source_ext_id == "shield")
+        )).all())
+    assert [action.status for action in actions] == (["proposed"] if allowed else [])
+    assert reports
+    if not allowed:
+        assert all("actions" not in report.payload for report in reports)
+    for path in ("incidents", "history"):
+        response = await client.get(f"/api/v1/ext/shield/{path}", headers=_auth_header(token))
+        assert response.status_code == 200, response.text
+        assert "Lagebericht" in response.text
+        if not allowed:
+            assert "Die erforderliche Berechtigung fehlt." in response.text
+            assert '"action_id":null' in response.text
+    widget = await client.get("/api/v1/ext/shield/widgets/incidents", headers=_auth_header(token))
+    assert widget.status_code == 200, widget.text
+    if not allowed:
+        assert widget.json()["data"] == []
+    chat = await client.post("/api/v1/ext/shield/chat", headers=_auth_header(token), json={"message": "Wie geht es nginx?"})
+    assert chat.status_code == 200, chat.text
+    assert "Lagebericht" in chat.json()["reply"]
+    assert all(isinstance(proposal, str) for proposal in chat.json()["proposals"])
+
+
+@pytest.mark.asyncio
 async def test_soc_read_shows_incidents_but_only_soc_manage_changes_their_status(
     client, db_session, test_settings, mock_ollama
 ):
@@ -1117,9 +1190,12 @@ async def test_container_name_is_quoted_when_fetching_crash_logs(client, db_sess
         client, token, state, host_name="docker", target="web;touch${IFS}x",
         message="Container CRASH (Exited (1))", reply=_NONE_REPLY,
     )
-    assert commands == [
+    inspect_command = (
         "docker inspect --type container --format "
-        "'{{.Name}}|{{.State.OOMKilled}}|{{.State.ExitCode}}|{{.State.Running}}|{{.State.FinishedAt}}|{{.RestartCount}}|{{.Config.Image}}|{{.State.Error}}' 'web;touch${IFS}x'",
+        "'{{.Name}}|{{.State.OOMKilled}}|{{.State.ExitCode}}|{{.State.Running}}|{{.State.FinishedAt}}|{{.RestartCount}}|{{.Config.Image}}|{{.State.Error}}' 'web;touch${IFS}x'"
+    )
+    assert commands == [
+        inspect_command,
         "docker logs --tail 25 'web;touch${IFS}x' 2>&1",
     ]
 
@@ -1160,7 +1236,7 @@ async def _queue_rows(db_session) -> list[tuple]:
 async def _restart_extension(client, token):
     disabled = await client.post("/api/v1/extensions/shield/disable", headers=_auth_header(token))
     assert disabled.status_code == 200, disabled.text
-    enabled = await client.post("/api/v1/extensions/shield/enable", headers=_auth_header(token))
+    enabled = await enable_module(client, "/api/v1/extensions/shield/enable", headers=_auth_header(token))
     assert enabled.status_code == 200, enabled.text
     return get_extension_runtime().loaded["shield"]
 
@@ -1403,7 +1479,7 @@ async def test_without_any_ai_server_nothing_looks_broken(client, db_session, te
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     token = await _bootstrap_owner(client)
-    enabled = await client.post("/api/v1/extensions/shield/enable", headers=_auth_header(token))
+    enabled = await enable_module(client, "/api/v1/extensions/shield/enable", headers=_auth_header(token))
     assert enabled.status_code == 200, enabled.text
     if provider == "ollama":
         from nodvard_deck_ext_shield.ollama import NO_AI_TEXT
@@ -1437,7 +1513,7 @@ async def test_ai_server_entered_but_down_is_still_reported_as_unreachable(clien
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     token = await _bootstrap_owner(client)
-    await client.post("/api/v1/extensions/shield/enable", headers=_auth_header(token))
+    await enable_module(client, "/api/v1/extensions/shield/enable", headers=_auth_header(token))
     record = await db_session.get(ExtensionRecord, "shield")
     record.settings = {"ollama_url": "http://127.0.0.1:9"}  # nichts hört dort zu
     await db_session.flush()

@@ -62,7 +62,7 @@ class Extension(NodvardExtension):
 
         @router.get("/overview", response_model=Overview)
         async def overview(refresh: bool = False) -> Overview:
-            # `refresh=true` überspringt den Zwischenspeicher, nicht die Pause nach einem abgelehnten Schlüssel.
+            # `refresh=true` kann nach der Mindestpause früher neu laden.
             # Probleme stehen je Verbindung in `state`, nicht im Statuscode.
             return await service.overview(refresh=refresh)
 

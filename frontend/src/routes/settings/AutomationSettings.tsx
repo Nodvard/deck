@@ -37,6 +37,13 @@ const RISKS = [
   { value: "critical", label: "Kritisch", text: "z. B. Server neu starten, Daten löschen" },
 ];
 
+const DOCK_RISKS = [
+  { value: "low", label: "Niedrig", text: "z. B. Status abfragen, Logs lesen" },
+  { value: "medium", label: "Mittel", text: "z. B. Container neu starten, Images herunterladen" },
+  { value: "high", label: "Hoch", text: "z. B. Container und Volumes löschen, Stacks löschen" },
+  { value: "critical", label: "Kritisch", text: "Derzeit keine Docker-Aktion dieser Stufe" },
+];
+
 const DURATIONS = [
   { minutes: 30, label: "30 Minuten" },
   { minutes: 60, label: "1 Stunde" },
@@ -147,7 +154,7 @@ function AutonomyCard({ mode: initialMode, maxRisk: initialRisk }: { mode: strin
       <div className={`mt-5 ${mode === "full" ? "" : "opacity-50"}`}>
         <p className="mb-2 text-sm text-white/70">Ohne Rückfrage erlaubt bis Risikostufe</p>
         <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
-          {RISKS.map((r) => (
+          {(edition.choose_modules ? RISKS : DOCK_RISKS).map((r) => (
             <button
               key={r.value}
               type="button"
@@ -170,26 +177,28 @@ function AutonomyCard({ mode: initialMode, maxRisk: initialRisk }: { mode: strin
 }
 
 function DenyPatternsCard({ initial }: { initial: string[] }) {
+  const isOwner = useAuthStore((s) => Boolean(s.user?.is_owner));
   const [patterns, setPatterns] = useState(initial);
   const [draft, setDraft] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<{ patterns: string[]; text: string } | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
+  const locked = !isOwner || pending !== null;
 
-  async function store(next: string[], text: string) {
-    setBusy(true);
-    setNotice(null);
-    try {
-      await putSetting("security.deny_patterns", next);
-      setPatterns(next);
-      setNotice({ kind: "ok", text });
-    } catch (err) {
-      setNotice({ kind: "error", text: errorText(err) });
-    } finally {
-      setBusy(false);
-    }
+  async function store(proof: OwnerProof) {
+    if (!pending) return;
+    await api.put("/settings/security.deny_patterns", { value: pending.patterns, ...proof });
+  }
+
+  function done() {
+    if (!pending) return;
+    setPatterns(pending.patterns);
+    setNotice({ kind: "ok", text: pending.text });
+    setDraft("");
+    setPending(null);
   }
 
   function add() {
+    if (locked) return;
     const value = draft.trim();
     if (!value) return setNotice({ kind: "error", text: "Bitte ein Muster eingeben." });
     try {
@@ -199,8 +208,8 @@ function DenyPatternsCard({ initial }: { initial: string[] }) {
       return;
     }
     if (patterns.includes(value)) return setNotice({ kind: "error", text: "Dieses Muster steht schon in der Liste." });
-    setDraft("");
-    void store([...patterns, value], "Muster hinzugefügt.");
+    setNotice(null);
+    setPending({ patterns: [...patterns, value], text: "Muster hinzugefügt." });
   }
 
   return (
@@ -209,6 +218,7 @@ function DenyPatternsCard({ initial }: { initial: string[] }) {
       description="Befehle, die niemals automatisch ausgeführt werden – auch nicht mit Freigabe. Gefährliche Standardfälle (z. B. rm -rf /, Festplatte formatieren, SSH-Zugang kappen) sind immer gesperrt; hier ergänzt du eigene Muster (reguläre Ausdrücke)."
     >
       <div id="deny-pattern-notice"><NoticeLine notice={notice} /></div>
+      {!isOwner && <p className="mb-3 text-xs text-white/50">{OWNER_ONLY_HINT}</p>}
       {patterns.length === 0 ? (
         <p className="mb-3 text-sm text-white/45">Keine eigenen Muster – es gelten nur die eingebauten Sperren.</p>
       ) : (
@@ -216,7 +226,10 @@ function DenyPatternsCard({ initial }: { initial: string[] }) {
           {patterns.map((p) => (
             <li key={p} className="flex items-center justify-between gap-2 px-3 py-2">
               <code className="truncate font-mono text-xs">{p}</code>
-              <Button variant="ghost" disabled={busy} onClick={() => void store(patterns.filter((x) => x !== p), "Muster entfernt.")}>
+              <Button variant="ghost" disabled={locked} onClick={() => {
+                setNotice(null);
+                setPending({ patterns: patterns.filter((x) => x !== p), text: "Muster entfernt." });
+              }}>
                 <Trash2 size={14} /> <span className="sr-only">Entfernen</span>
               </Button>
             </li>
@@ -229,13 +242,15 @@ function DenyPatternsCard({ initial }: { initial: string[] }) {
           aria-describedby={notice ? "deny-pattern-notice" : undefined}
           aria-invalid={notice?.kind === "error"}
           value={draft}
+          disabled={locked}
           placeholder="z. B. docker\s+volume\s+rm"
           onChange={(e) => { setDraft(e.target.value); setNotice(null); }}
           onKeyDown={(e) => { if (e.key === "Enter") add(); }}
           className={`${inputClass} font-mono`}
         />
-        <Button busy={busy} onClick={add}><Plus size={14} /> Hinzufügen</Button>
+        <Button disabled={locked} onClick={add}><Plus size={14} /> Hinzufügen</Button>
       </div>
+      {pending && <OwnerConfirm send={store} onDone={done} onCancel={() => setPending(null)} />}
     </Card>
   );
 }

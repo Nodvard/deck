@@ -712,6 +712,15 @@ def test_the_public_pull_failure_text_never_quotes_a_line_from_the_host():
     assert ia.describe_pull_failure("no space left", public=True) == ia.describe_pull_failure("no space left")
 
 
+@pytest.mark.parametrize("public", [False, True])
+def test_oci_pull_failure_recommends_updating_docker(public):
+    log = "Error: unsupported media type application/vnd.oci.image.index.v1+json"
+    message = _ia().describe_pull_failure(log, public=public)
+    assert "Registry" in message and "Mirror" in message
+    assert "Docker aktualisieren" in message
+    assert "Buildx" not in message
+
+
 def test_result_texts_contain_ids_rollback_and_a_log_tail():
     ia = _ia()
     t = target()

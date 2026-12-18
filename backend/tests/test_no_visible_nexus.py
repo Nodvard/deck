@@ -15,8 +15,6 @@ NAME_ANY_CASE_RE = re.compile(r"\bnexus\b", re.IGNORECASE)
 # (Pfad-Endung, genauer Teilstring, Begruendung). Nur der Teilstring wird freigegeben, nicht die ganze Zeile.
 ALLOWED: list[tuple[str, str, str]] = [
     ("parsing.py", "(?:NODVARD|NEXUS)", "alte KI-Antworten mit dem frueheren Marker weiter erkennen"),
-    ("docs/ALTE-NAMEN.md", "Nachricht an NEXUS", "Die Inventur zitiert den bereinigten Testtext im Ausgangsstand."),
-    ("docs/ALTE-NAMEN.md", "(?:NODVARD&#124;NEXUS)", "Die Inventur zitiert das beibehaltene Erkennungsmuster als HTML-Code."),
 ]
 
 
@@ -112,9 +110,10 @@ def test_removed_rename_notice_is_rejected() -> None:
     assert NAME_RE.search(_strip_allowed("frontend/src/x.tsx", "Shield (bis 0.6 „Nexus SOC“)", used))
 
 
-def test_inventory_quotes_only_allow_the_exact_text_in_the_inventory() -> None:
+def test_internal_inventory_is_not_visible_and_has_no_text_exceptions() -> None:
+    assert ROOT / "docs/ALTE-NAMEN.md" not in set(_visible_files())
     for text in ("Nachricht an NEXUS", "(?:NODVARD&#124;NEXUS)"):
-        assert not NAME_RE.search(_strip_allowed("docs/ALTE-NAMEN.md", text, set()))
+        assert NAME_RE.search(_strip_allowed("docs/ALTE-NAMEN.md", text, set()))
         assert NAME_RE.search(_strip_allowed("frontend/src/x.tsx", text, set()))
         assert NAME_RE.search(_strip_allowed("docs/ALTE-NAMEN.md", f"{text} und Nexus", set()))
 

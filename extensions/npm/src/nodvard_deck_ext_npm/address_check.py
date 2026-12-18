@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
-NPM_IMAGE_HINT = "nginx-proxy-manager"
+NPM_IMAGES = frozenset({"jc21/nginx-proxy-manager", "jlesage/nginx-proxy-manager", "zoeyvid/npmplus"})
 # Ziel "dieser Rechner": im Host-Netz der Server des Proxy Managers, im Bridge-Netz der Proxy Manager selbst.
 LOOPBACK_TARGETS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})  # nosec B104 - Vergleichswert, kein Lauschen
 HOST_TARGETS = frozenset({"host.docker.internal"})
@@ -129,27 +129,39 @@ def _domain_of(url: str | None) -> frozenset[str]:
 
 
 def _npm_containers(host: DockerHost) -> list[dict[str, Any]]:
-    return [c for c in host.containers if NPM_IMAGE_HINT in str(c.get("image") or "").lower()]
+    found = []
+    for container in host.containers:
+        image = str(container.get("image") or "").strip().lower().split("@", 1)[0]
+        name, sep, tag = image.rpartition(":")
+        if sep and "/" not in tag:
+            image = name
+            if image.endswith("/npmplus") and tag == "caddy":
+                continue
+        registry, _, repository = image.partition("/")
+        if registry in {"docker.io", "index.docker.io", "ghcr.io"} or (
+            repository == "jc21/nginx-proxy-manager" and ("." in registry or ":" in registry or registry == "localhost")
+        ):
+            image = repository
+        if image in NPM_IMAGES:
+            found.append(container)
+    return found
 
 
 def npm_docker_host(hosts: dict[str, DockerHost], npm_url: str | None) -> DockerHost | None:
-    """Der Server des Nginx Proxy Managers: am Image erkannt (laufender vor gestopptem), sonst an der Adresse aus den
-    Einstellungen. Mehrdeutig: keiner."""
-    for running_only in (True, False):
-        by_image = [
-            h for h in hosts.values()
-            if any(not running_only or str(c.get("state") or "").lower() == RUNNING for c in _npm_containers(h))
-        ]
-        if len(by_image) == 1:
-            return by_image[0]
-        if by_image:
-            break
+    """Ordnet den Server zu, wenn sich Verwaltungsadresse und Container-Images nicht widersprechen."""
+    images = [(host, _npm_containers(host)) for host in hosts.values()]
+    running = [
+        host for host, containers in images
+        if any(str(c.get("state") or "").lower() == RUNNING for c in containers)
+    ]
     if npm_url:
         address = _norm(urlsplit(npm_url).hostname)
         by_address = [h for h in hosts.values() if _matches_address(address, h, _domain_of(npm_url))]
         if len(by_address) == 1:
-            return by_address[0]
-    return None
+            host = by_address[0]
+            return host if not running or host in running else None
+    by_image = running or [host for host, containers in images if containers]
+    return by_image[0] if len(by_image) == 1 else None
 
 
 def _service_match(container: dict[str, Any], target: str) -> bool:
@@ -205,12 +217,21 @@ def _container_result(host: DockerHost, container: dict[str, Any], *, sure: bool
     return result
 
 
+def _matches_port(container: dict[str, Any], target: str, port: int) -> bool:
+    if target not in LOOPBACK_TARGETS:
+        return port in (container.get("published_ports") or [])
+    bindings = container.get("loopback_ports") or {}
+    if target == "localhost":
+        return any(port in ports for ports in bindings.values())
+    return port in bindings.get("127.0.0.1" if target == "0.0.0.0" else target, [])
+
+
 def check_proxy_host(
     proxy: dict[str, Any], hosts: dict[str, DockerHost], npm_host: DockerHost | None, suffixes: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     # Das Ziel ist ein Docker-Server, ein Name für den Server des Proxy Managers (localhost, Gateway) oder ein Containername.
     # Nicht geprüft: Container im Host-Netz (zeigen keine Ports), Netzwerk-Aliase und weitere Orte (`locations`) eines
-    # Proxy-Hosts. An 127.0.0.1 gebundene Ports zählen nicht, weil sie von außen unerreichbar sind.
+    # Proxy-Hosts. Lokale Bindungen zählen nur für Loopback-Ziele im Host-Netz.
     target = _norm(proxy.get("forward_host"))
     port = proxy.get("forward_port")
     port = port if isinstance(port, int) and 0 < port <= 65535 else None
@@ -219,7 +240,7 @@ def check_proxy_host(
 
     server: DockerHost | None = None
     by_address = [h for h in hosts.values() if _matches_address(target, h, suffixes)]
-    if len(by_address) == 1:
+    if len(by_address) == 1 and target not in LOOPBACK_TARGETS:
         server = by_address[0]  # die Adresse eines Servers geht vor (auch wenn sie wie ein Docker-Gateway aussieht)
     elif target in LOOPBACK_TARGETS or target in HOST_TARGETS or _DOCKER_GATEWAY_RE.match(target):
         if npm_host is None:
@@ -228,15 +249,13 @@ def check_proxy_host(
                 "Das Ziel ist der Server, auf dem der Nginx Proxy Manager läuft. Welcher das ist, ließ sich nicht erkennen.",
             )
         if target in LOOPBACK_TARGETS:
-            npm = _npm_containers(npm_host)
-            # Nur im Host-Netz ist `localhost` der Server. Im Bridge-Netz (der Container veröffentlicht Ports) oder bei
-            # nicht erkennbarem Container wäre jede Zuordnung geraten.
-            if len(npm) != 1 or npm[0].get("published_ports"):
+            npm = [c for c in _npm_containers(npm_host) if str(c.get("state") or "").lower() == RUNNING]
+            if len(npm) != 1 or npm[0].get("network_mode") != "host":
                 return _result(
                     "unknown", "neutral",
-                    f"{target} ist hier vermutlich der Nginx Proxy Manager selbst (er läuft im Docker-Netz), nicht der "
-                    f"Server {npm_host.name}. Für einen Dienst auf dem Server passt meist dessen Adresse oder "
-                    "host.docker.internal.",
+                    f"{target} lässt sich auf {npm_host.name} nur zuordnen, wenn der Nginx Proxy Manager das Host-Netz "
+                    "nutzt. Das ließ sich nicht bestätigen. Für einen Dienst auf dem Server passt meist dessen Adresse "
+                    "oder host.docker.internal.",
                 )
         server = npm_host
 
@@ -245,7 +264,7 @@ def check_proxy_host(
             return _result("unreachable", "warn", f"{server.name} ist gerade nicht erreichbar, das Ziel ließ sich nicht prüfen.", host=server)
         if port is None:
             return _result("unknown", "neutral", f"Das Ziel ist {server.name}, aber ohne Port lässt sich kein Container zuordnen.", host=server)
-        found = [(server, c) for c in server.containers if port in (c.get("published_ports") or [])]
+        found = [(server, c) for c in server.containers if _matches_port(c, target, port)]
         running = [(h, c) for h, c in found if str(c.get("state") or "").lower() == RUNNING]
         if len(running) == 1:
             found = running  # alte gestoppte Container mit derselben Port-Zuordnung sind häufig und zählen nicht mit

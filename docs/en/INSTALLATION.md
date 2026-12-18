@@ -1,5 +1,7 @@
 # Installation per Platform
 
+Installers for Proxmox and Docker Compose: https://nodvard.com/scripts/
+
 > The Nodvard Deck interface is currently available in German only; an English interface is planned. UI labels are given in English with the German original in quotes.
 >
 > Deutsche Fassung: [../13-INSTALLATION.md](../13-INSTALLATION.md)

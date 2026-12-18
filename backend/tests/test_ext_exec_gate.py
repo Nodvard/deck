@@ -38,7 +38,7 @@ async def _invoke(handle, operation, host=HOST):
 
 
 @pytest.fixture
-def handle(monkeypatch):
+def handle(monkeypatch, db_session):
     handle = ExecHandle(_PermissionChecker("test-ext", ["hosts.execute"]), settings=None)
     handle._connection = AsyncMock(return_value=object())
     monkeypatch.setattr(ssh, "run", AsyncMock(return_value=(0, "fertig", "")))
@@ -81,6 +81,26 @@ async def test_run_keeps_target_binding_and_terminal_controls(handle, identity, 
         posix_shell=True, terminal_controls=terminal_controls,
     )
     assert (result.exit_code, result.stdout, result.stderr) == (0, "fertig", "")
+
+
+@pytest.mark.parametrize("operation", ["run", "run_argv"])
+async def test_command_timeout_starts_after_connecting(handle, monkeypatch, operation):
+    async def connect(host):
+        await asyncio.sleep(0.15)
+        return object()
+
+    async def run(conn, command, *, timeout_s, **kwargs):
+        await asyncio.wait_for(asyncio.sleep(0.15), timeout_s)
+        return 0, "fertig", ""
+
+    handle._connection.side_effect = connect
+    monkeypatch.setattr(ssh, "run", run)
+    with gate.authorized_ssh(HOST.id, operations=frozenset({"command"}), ext_id="test-ext"):
+        if operation == "run_argv":
+            result = await handle.run_argv(HOST, ["uname", "-r"], timeout_s=0.2)
+        else:
+            result = await handle.run(HOST, "uname -r", timeout_s=0.2)
+    assert result.stdout == "fertig"
 
 
 @pytest.mark.parametrize("identity", [None, "server-key-h1"])
@@ -643,6 +663,116 @@ async def test_approved_action_can_run_and_verify_session(db_session, session_ha
     handle._resolve.assert_awaited_once_with(HOST, credential_id="c1")
     pool.get.assert_awaited_once()
     ssh.connect.assert_awaited_once()
+
+
+@pytest.mark.parametrize("invalid", ["test{4294967296}", 42, False, None, {}, []])
+async def test_old_invalid_deny_pattern_does_not_stop_ssh_checks(handle, db_session, caplog, invalid):
+    await settings_service.set_global(db_session, "security.deny_patterns", [invalid, "^unused-command$"])
+    await db_session.commit()
+
+    with gate.authorized_ssh(HOST.id, operations=frozenset({"command"}), ext_id="test-ext"):
+        assert (await handle.run(HOST, "true")).exit_code == 0
+        with pytest.raises(ActionBlocked):
+            await handle.run(HOST, "unused-command")
+
+    ssh.run.assert_awaited_once()
+    assert "gate_invalid_deny_pattern index=1" in caplog.text
+
+
+@pytest.mark.parametrize("value", [42, "^true$", {"^true$": True}])
+async def test_invalid_stored_deny_list_is_skipped(handle, db_session, caplog, value):
+    await settings_service.set_global(db_session, "security.deny_patterns", value)
+    await db_session.commit()
+
+    with gate.authorized_ssh(HOST.id, operations=frozenset({"command"}), ext_id="test-ext"):
+        assert (await handle.run(HOST, "true")).exit_code == 0
+
+    assert "gate_invalid_deny_patterns" in caplog.text
+
+
+@pytest.mark.parametrize("operation", ["run", "run_argv", "stream", "stream_argv", "shell_command"])
+@pytest.mark.parametrize("failure", ["session", "read"])
+async def test_deny_pattern_load_failure_blocks_dispatch(handle, monkeypatch, operation, failure):
+    from nodvard_deck.ext import context as context_module
+
+    error = RuntimeError("Datenbank nicht verfügbar")
+    if failure == "session":
+        monkeypatch.setattr(context_module, "session_scope", Mock(side_effect=error))
+    else:
+        monkeypatch.setattr(settings_service, "get_global", AsyncMock(side_effect=error))
+
+    with (
+        gate.authorized_ssh(HOST.id, operations=frozenset({"command", "shell"}), ext_id="test-ext"),
+        pytest.raises(ActionBlocked) as raised,
+    ):
+        await _invoke(handle, operation)
+
+    assert raised.value.rule == "deny_pattern:custom-load"
+    assert raised.value.readable
+    assert "Der Befehl wurde nicht gesendet." in str(raised.value)
+    handle._connection.assert_not_awaited()
+    ssh.run.assert_not_awaited()
+
+
+async def test_custom_check_timeout_denies_only_that_command(handle, db_session, monkeypatch):
+    from nodvard_deck.core import deny_patterns
+
+    await settings_service.set_global(db_session, "security.deny_patterns", ["^unused-command$"])
+    await db_session.commit()
+    start = asyncio.create_subprocess_exec
+    processes = []
+
+    async def start_slow_check(executable, *_args, **kwargs):
+        process = await start(executable, "-I", "-S", "-c", "import time; time.sleep(10)", **kwargs)
+        processes.append(process)
+        return process
+
+    with gate.authorized_ssh(HOST.id, operations=frozenset({"command"}), ext_id="test-ext"):
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "create_subprocess_exec", start_slow_check)
+            patch.setattr(deny_patterns, "CUSTOM_CHECK_TIMEOUT_S", 0.5)
+            with pytest.raises(ActionBlocked) as raised:
+                await handle.run(HOST, "true")
+        assert raised.value.rule == "deny_pattern:custom-check"
+        assert len(processes) == 1 and processes[0].returncode is not None
+        ssh.run.assert_not_awaited()
+        assert (await handle.run(HOST, "true")).exit_code == 0
+
+
+async def test_custom_check_timeout_starts_after_acquiring_slot(monkeypatch):
+    from nodvard_deck.core import deny_patterns
+
+    slots = asyncio.Semaphore(1)
+    monkeypatch.setattr(deny_patterns, "_custom_check_slots", slots)
+    monkeypatch.setattr(deny_patterns, "CUSTOM_CHECK_TIMEOUT_S", 0.5)
+    pattern = deny_patterns.DenyPattern(
+        "test-rule", deny_patterns.compile_custom_pattern("^unused-command$"), "Testregel",
+    )
+
+    async with slots:
+        waiting = asyncio.create_task(deny_patterns.check_command("true", (pattern,)))
+        await asyncio.wait({waiting}, timeout=1)
+
+    assert await waiting is None
+
+
+async def test_session_requires_access_after_deny_pattern_lookup(session_handle, monkeypatch):
+    handle, _ = session_handle
+    now = [100.0]
+    monkeypatch.setattr(gate, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    get_global = settings_service.get_global
+
+    async def lookup(*args, **kwargs):
+        value = await get_global(*args, **kwargs)
+        now[0] = 110.0
+        return value
+
+    monkeypatch.setattr(settings_service, "get_global", lookup)
+    with gate.authorized_ssh(HOST.id, operations=frozenset({"command"}), ext_id="test-ext", timeout_s=10):
+        async with handle.ssh_session(HOST) as session:
+            with pytest.raises(ActionBlocked):
+                await session.run("true")
+    ssh.run.assert_not_awaited()
 
 
 @pytest.mark.parametrize("operation", ["run", "verify_key"])

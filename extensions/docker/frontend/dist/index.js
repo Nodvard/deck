@@ -193,14 +193,24 @@ async function settleAction(proposal, options = {}) {
   if (action.status === "proposed" && id && options.approve !== false) {
     const risk = action.risk ?? options.risk;
     if (risk && deck().hasPermission(`actions.approve:${risk}`)) {
-      const approveRes = await authedFetch(`/actions/${id}/approve`, { method: "POST" });
+      const path = `/actions/${encodeURIComponent(id)}`;
+      const approveRes = await authedFetch(`${path}/approve`, { method: "POST", signal: options.signal });
       const approveBody = await readJson(approveRes);
-      if (!approveRes.ok) throw new Error(errorFromBody(approveBody, approveRes.status));
-      action = { ...action, ...approveBody };
-      approved = true;
+      if (approveRes.ok) {
+        action = { ...action, ...approveBody };
+        approved = true;
+        options.onApproved?.();
+      } else {
+        const current = approveRes.status === 409 ? await authedFetch(path, { signal: options.signal }) : null;
+        const state = current?.ok ? await readJson(current) : null;
+        if (!state?.status || state.status === "proposed") {
+          throw new Error(errorFromBody(approveBody, approveRes.status));
+        }
+        action = { ...action, ...state };
+      }
     }
   }
-  if (id && isActionRunning(action.status)) {
+  if (id && options.poll !== false && isActionRunning(action.status)) {
     try {
       action = await waitForAction(id, action, {
         signal: options.signal,
@@ -414,6 +424,8 @@ function useUnmountSignal() {
 
 // ../../_shared/frontend/src/links.tsx
 import { useEffect as useEffect2, useState } from "react";
+
+// ../../_shared/frontend/src/SettingsLink.tsx
 import { jsx as jsx3 } from "react/jsx-runtime";
 function SettingsLink({
   to,
@@ -424,6 +436,8 @@ function SettingsLink({
   if (!deck().hasPermission(permission)) return null;
   return /* @__PURE__ */ jsx3("a", { href: to, className: buttonClass(variant), children });
 }
+
+// ../../_shared/frontend/src/safeHref.ts
 function safeHref(url) {
   const text = url?.trim();
   if (!text || !/^https?:\/\//i.test(text)) return void 0;
@@ -434,6 +448,8 @@ function safeHref(url) {
     return void 0;
   }
 }
+
+// ../../_shared/frontend/src/links.tsx
 function useSettingText(extId, key, fallback) {
   const [value, setValue] = useState(fallback);
   useEffect2(() => {
@@ -1512,6 +1528,8 @@ var PHASE_TEXT = {
   rollback: "neue Version startet nicht \u2013 zur\xFCck zur alten \u2026"
 };
 var DOWNTIME_TEXT = "Der Container wird neu erstellt und ist dabei kurz nicht erreichbar (meist unter einer Minute; das Herunterladen vorher kann dauern).";
+var COMPOSE_STATUS_TIMEOUT_MS = 6e4;
+var COMPOSE_STATUS_HINT = "Die Installation ist noch nicht abgeschlossen. Den aktuellen Stand findest du unter \u201EAktionen\u201C. Lade die \xDCbersicht danach neu, statt erneut zu installieren.";
 function timeOf(iso) {
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? "" : d.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
@@ -1567,6 +1585,12 @@ function ImageUpdateAction({
   if (parts.length === 0) return null;
   return /* @__PURE__ */ jsx11("div", { className: "mt-1", "data-testid": `image-action-${entryId}`, children: parts });
 }
+var OUTCOME_CLASS = {
+  success: "text-emerald-300",
+  error: "text-red-300",
+  pending: "text-amber-300",
+  neutral: "opacity-70"
+};
 function UpdatePanel({
   hostId,
   container,
@@ -1580,6 +1604,9 @@ function UpdatePanel({
   const [error, setError] = useState10(null);
   const [run, setRun] = useState10({ state: "idle" });
   const [reload, setReload] = useState10(0);
+  const [installing, setInstalling] = useState10(false);
+  const [installOpen, setInstallOpen] = useState10(false);
+  const [installResult, setInstallResult] = useState10(null);
   useEffect8(() => {
     if (run.state !== "posting") return;
     const interval = setInterval(onStarted, 2e3);
@@ -1591,6 +1618,8 @@ function UpdatePanel({
     setPlan(null);
     setError(null);
     setRun({ state: "idle" });
+    setInstallResult(null);
+    setInstallOpen(false);
     authedFetch(`${base}/plan`).then(async (res) => {
       if (!res.ok) throw new Error(await errorText(res));
       return res.json();
@@ -1603,6 +1632,60 @@ function UpdatePanel({
       cancelled = true;
     };
   }, [base, reload]);
+  async function installCompose() {
+    const signal = unmountSignal();
+    const polling = new AbortController();
+    const abortPolling = () => polling.abort();
+    const stillOpen = () => {
+      setInstallOpen(true);
+      setInstallResult({ ok: false, text: COMPOSE_STATUS_HINT });
+    };
+    let timeout;
+    setInstalling(true);
+    try {
+      const confirmed = await deck().confirmDialog(
+        "Compose v2 \xFCber den Paketmanager aus den Paketquellen deines Servers installieren?",
+        { title: "Compose installieren", confirmLabel: "Installieren", danger: true }
+      );
+      if (!confirmed || signal.aborted) return;
+      setInstallResult(null);
+      const result = await runAction(
+        `/ext/docker/hosts/${hostId}/compose-install`,
+        { method: "POST", signal },
+        { risk: "high", signal, poll: false }
+      );
+      if (signal.aborted) return;
+      signal.addEventListener("abort", abortPolling, { once: true });
+      timeout = setTimeout(abortPolling, COMPOSE_STATUS_TIMEOUT_MS);
+      let action = result.action;
+      let outcome = describeActionOutcome(action);
+      const id = action.id ?? action.action_id;
+      while (id && outcome.tone === "pending" && !polling.signal.aborted) {
+        setInstallResult({ ok: false, text: outcome.text });
+        action = await waitForAction(id, action, { signal: polling.signal, maxMs: 0 });
+        outcome = describeActionOutcome(action);
+      }
+      if (signal.aborted) return;
+      if (outcome.tone === "pending") {
+        stillOpen();
+        return;
+      }
+      const ok = action.status === "succeeded";
+      setInstallResult({ ok, text: ok ? "Compose ist installiert. Du kannst das Update erneut starten." : outcome.text });
+      if (ok) onFinished();
+    } catch (err) {
+      if (signal.aborted) return;
+      if (err instanceof DOMException && err.name === "AbortError") {
+        if (polling.signal.aborted) stillOpen();
+        return;
+      }
+      setInstallResult({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      clearTimeout(timeout);
+      signal.removeEventListener("abort", abortPolling);
+      if (!signal.aborted) setInstalling(false);
+    }
+  }
   async function start(p) {
     setRun({ state: "posting" });
     try {
@@ -1613,30 +1696,19 @@ function UpdatePanel({
         return;
       }
       onStarted();
-      let action = body;
-      let approvedHere = false;
-      const id = action.id ?? action.action_id;
-      if (action.status === "proposed" && id && deck().hasPermission(`actions.approve:${action.risk ?? p.risk}`)) {
-        const approveRes = await authedFetch(`/actions/${id}/approve`, { method: "POST", signal: unmountSignal() });
-        const approveBody = await approveRes.json().catch(() => ({}));
-        if (!approveRes.ok) throw new Error(errorFromBody(approveBody, approveRes.status));
-        action = { ...action, ...approveBody };
-        approvedHere = true;
-        onStarted();
-      }
-      const outcome = await settleAction(action, { risk: p.risk, approve: false, signal: unmountSignal() });
+      const outcome = await settleAction(body, { risk: p.risk, signal: unmountSignal(), onApproved: onStarted });
       const status2 = outcome.action.status;
-      if (!approvedHere && status2 === "proposed") {
+      if (!outcome.approved && status2 === "proposed") {
         setRun({ state: "proposed" });
         return;
       }
       if (status2 === "succeeded") {
         const output = outcome.action.result?.output ?? null;
-        setRun({ state: "done", ok: true, text: `Fertig: ${(output ?? "").split("\n")[0] || "eingespielt"}`, output });
+        setRun({ state: "done", tone: "success", text: `Fertig: ${(output ?? "").split("\n")[0] || "eingespielt"}`, output });
       } else if (status2 === "failed") {
-        setRun({ state: "done", ok: false, text: `Fehlgeschlagen: ${outcome.action.result?.error ?? "unbekannter Fehler"}`, output: outcome.action.result?.output ?? null });
+        setRun({ state: "done", tone: "error", text: `Fehlgeschlagen: ${outcome.action.result?.error ?? "unbekannter Fehler"}`, output: outcome.action.result?.output ?? null });
       } else {
-        setRun({ state: "done", ok: outcome.tone !== "error", text: outcome.text, output: null });
+        setRun({ state: "done", tone: outcome.tone, text: outcome.text, output: null });
       }
       onFinished();
     } catch (err) {
@@ -1652,7 +1724,11 @@ function UpdatePanel({
     !plan && !error && /* @__PURE__ */ jsx11("p", { className: "opacity-60", children: "Lade \xDCbersicht \u2026" }),
     plan && !plan.ok && /* @__PURE__ */ jsxs10("div", { children: [
       /* @__PURE__ */ jsx11("p", { className: "opacity-90", children: plan.reason }),
-      /* @__PURE__ */ jsx11("button", { type: "button", onClick: onClose, className: `mt-2 ${BUTTON2}`, children: "Schlie\xDFen" })
+      /* @__PURE__ */ jsx11("button", { type: "button", onClick: onClose, className: `mt-2 ${BUTTON2}`, children: "Schlie\xDFen" }),
+      plan.kind === "compose_missing" && deck().hasPermission("hosts.execute") && !installResult?.ok && /* @__PURE__ */ jsx11("button", { type: "button", disabled: installing || installOpen, onClick: () => void installCompose(), className: `ml-2 mt-2 ${BUTTON2}`, children: installOpen ? "Bereits vorgeschlagen" : installing ? "Installiert \u2026" : "Compose installieren" }),
+      installOpen && /* @__PURE__ */ jsx11("button", { type: "button", onClick: () => setReload((n) => n + 1), className: `ml-2 mt-2 ${BUTTON2}`, children: "Neu laden" }),
+      installResult && /* @__PURE__ */ jsx11("p", { role: "status", className: "mt-2", children: installResult.text }),
+      installResult?.ok && /* @__PURE__ */ jsx11("button", { type: "button", onClick: () => setReload((n) => n + 1), className: `ml-2 mt-2 ${BUTTON2}`, children: "Update erneut starten" })
     ] }),
     plan?.ok && /* @__PURE__ */ jsxs10("div", { className: "flex flex-col gap-2", children: [
       /* @__PURE__ */ jsxs10("p", { className: "text-sm font-medium", children: [
@@ -1727,8 +1803,8 @@ function UpdatePanel({
       ] }),
       run.state === "proposed" && /* @__PURE__ */ jsx11("p", { role: "status", children: "Vorgeschlagen \u2013 Freigabe durch einen Admin n\xF6tig, siehe \u201EAktionen\u201C." }),
       run.state === "done" && /* @__PURE__ */ jsxs10("div", { role: "status", children: [
-        /* @__PURE__ */ jsx11("p", { className: run.ok ? "text-emerald-300" : "text-red-300", children: run.text }),
-        run.output && (run.ok ? /* @__PURE__ */ jsxs10("details", { className: "mt-1", children: [
+        /* @__PURE__ */ jsx11("p", { className: OUTCOME_CLASS[run.tone], children: run.text }),
+        run.output && (run.tone === "success" ? /* @__PURE__ */ jsxs10("details", { className: "mt-1", children: [
           /* @__PURE__ */ jsx11("summary", { className: "cursor-pointer opacity-70", children: "Protokoll und R\xFCckweg" }),
           /* @__PURE__ */ jsx11("pre", { className: "mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded bg-black/60 p-2 font-mono text-[11px]", children: run.output })
         ] }) : /* @__PURE__ */ jsx11("pre", { className: "mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded bg-black/60 p-2 font-mono text-[11px]", children: run.output }))
@@ -9472,6 +9548,7 @@ import { useCallback as useCallback2, useEffect as useEffect16, useRef as useRef
 import { useEffect as useEffect12, useState as useState16 } from "react";
 import { jsx as jsx18, jsxs as jsxs17 } from "react/jsx-runtime";
 var WAITING3 = "Vorgeschlagen. Es fehlt noch die Freigabe durch einen Admin, siehe \u201EAktionen\u201C.";
+var MAX_RESTORE_VOLUMES = 256;
 function named(names, one, many) {
   return `${names.join(", ")} ${names.length === 1 ? one : many}`;
 }
@@ -9496,7 +9573,10 @@ function BackupsPanel({ hostId, project, onDone }) {
     fetchJson(base, { signal: controller.signal }).then((body) => {
       if (controller.signal.aborted) return;
       setList(body);
-      setChosen(Object.fromEntries(body.backups.map((b) => [b.stamp, b.volumes.filter((v) => v.restorable).map((v) => v.name)])));
+      setChosen(Object.fromEntries(body.backups.map((b) => {
+        const names = b.volumes.filter((v) => v.restorable).map((v) => v.name);
+        return [b.stamp, names.length <= MAX_RESTORE_VOLUMES ? names : []];
+      })));
     }).catch((err) => {
       if (!controller.signal.aborted) setError(errorMessage(err));
     });
@@ -9539,6 +9619,9 @@ function BackupsPanel({ hostId, project, onDone }) {
     if (gaps.length > 0) {
       question += ` ${named(gaps, "ist nicht in dieser Sicherung und bleibt", "sind nicht in dieser Sicherung und bleiben")} auf dem heutigen Stand; die Daten der Dienste passen danach vielleicht nicht zusammen.`;
     }
+    if (backup.volumes.filter((v) => v.restorable).length > MAX_RESTORE_VOLUMES) {
+      question += " Die \xFCbrigen Volumes bleiben auf dem heutigen Stand, bis du sie separat zur\xFCckspielst.";
+    }
     void send(`${encodeURIComponent(backup.stamp)}/restore`, { volumes }, question, "Zur\xFCckspielen", true);
   }
   function drop(backup) {
@@ -9571,6 +9654,7 @@ function BackupsPanel({ hostId, project, onDone }) {
       const picked = chosen[backup.stamp] ?? [];
       const unfinished = backup.unfinished ?? [];
       const gaps = notContained(backup);
+      const restorable = backup.volumes.filter((v) => v.restorable).length;
       return /* @__PURE__ */ jsxs17("li", { className: "flex flex-col gap-1 rounded border border-white/10 p-2", "data-testid": `backup-${backup.stamp}`, children: [
         /* @__PURE__ */ jsx18("p", { className: "font-medium", children: when(backup.at) }),
         /* @__PURE__ */ jsx18("ul", { className: "flex flex-col gap-0.5", children: backup.volumes.map((v) => /* @__PURE__ */ jsxs17("li", { className: "flex flex-wrap items-center gap-2", children: [
@@ -9580,7 +9664,7 @@ function BackupsPanel({ hostId, project, onDone }) {
               type: "checkbox",
               "aria-label": `${v.name} zur\xFCckspielen`,
               checked: picked.includes(v.name),
-              disabled: busy,
+              disabled: busy || picked.length >= MAX_RESTORE_VOLUMES && !picked.includes(v.name),
               onChange: (e) => setChosen((all) => ({
                 ...all,
                 [backup.stamp]: e.target.checked ? [...picked, v.name] : picked.filter((x) => x !== v.name)
@@ -9605,6 +9689,15 @@ function BackupsPanel({ hostId, project, onDone }) {
           unfinished.length > 0 && ` Von ${unfinished.join(", ")} liegt noch ein halbes Archiv im Ordner; \u201ESicherung l\xF6schen\u201C nimmt die Reste mit.`
         ] })),
         backup.contents_error && /* @__PURE__ */ jsx18("p", { className: "text-amber-300", children: backup.contents_error }),
+        canChange && restorable > MAX_RESTORE_VOLUMES && /* @__PURE__ */ jsxs17("p", { className: "text-amber-300", children: [
+          "W\xE4hle bis zu ",
+          MAX_RESTORE_VOLUMES,
+          " der ",
+          restorable,
+          " Volumes pro R\xFCckspielvorgang (",
+          picked.length,
+          " ausgew\xE4hlt)."
+        ] }),
         canChange && /* @__PURE__ */ jsxs17("div", { className: "flex flex-wrap gap-1.5", children: [
           /* @__PURE__ */ jsx18(Button, { small: true, variant: "danger", disabled: busy || Boolean(list.busy) || picked.length === 0, onClick: () => restore(backup), children: busy ? "\u2026" : "Zur\xFCckspielen" }),
           /* @__PURE__ */ jsx18(Button, { small: true, disabled: busy || Boolean(list.busy), onClick: () => drop(backup), children: "Sicherung l\xF6schen" })
@@ -10851,8 +10944,10 @@ var IMAGE_STATUS = {
   unknown: "nicht pr\xFCfbar"
 };
 function withSharers(plan, services) {
-  const images = new Set(plan.services.filter((s) => services.includes(s.service)).map((s) => s.image));
-  return [...services, ...plan.services.filter((s) => !services.includes(s.service) && images.has(s.image)).map((s) => s.service)];
+  const selected = new Set(services);
+  const images = new Set(plan.services.filter((s) => selected.has(s.service)).map((s) => s.image_key ?? s.image));
+  const sharers = plan.services.filter((s) => !selected.has(s.service) && images.has(s.image_key ?? s.image));
+  return [...services, ...sharers.map((s) => s.service).sort()];
 }
 function backupDate(plan) {
   const dates = plan.services.filter((s) => s.backup && s.backup_at).map((s) => new Date(s.backup_at));
@@ -10864,12 +10959,17 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
   const [error, setError] = useState21(null);
   const [failed, setFailed] = useState21(null);
   const [chosen, setChosen] = useState21([]);
+  const [backupPreview, setBackupPreview] = useState21(null);
   const [saveVolumes, setSaveVolumes] = useState21(false);
   const [sending, setSending] = useState21(false);
   const busy = sending || busyAction !== null;
   const pulling = busyAction === `${project}:pull`;
   const [reload, setReload] = useState21(0);
   const base = `/ext/docker/hosts/${encodeURIComponent(hostId)}/stacks/${encodeURIComponent(project)}`;
+  const together = plan ? withSharers(plan, chosen) : [];
+  const selectedServices = new Set(together);
+  const volumes = [...new Set(plan?.services.filter((s) => selectedServices.has(s.service)).flatMap((s) => s.volumes ?? []))].sort();
+  const backupSelection = plan && chosen.length !== plan.updates.length && volumes.length > 0 ? JSON.stringify({ services: [...chosen].sort() }) : null;
   useEffect16(() => {
     const controller = new AbortController();
     setPlan(null);
@@ -10883,7 +10983,23 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
     });
     return () => controller.abort();
   }, [base, reload]);
-  async function send(path, services, question, label, backup = false) {
+  useEffect16(() => {
+    setBackupPreview(null);
+    if (!backupSelection) return;
+    const controller = new AbortController();
+    fetchJson(`${base}/update/volume-backup`, {
+      method: "POST",
+      headers: JSON_HEADERS,
+      body: backupSelection,
+      signal: controller.signal
+    }).then((body) => {
+      if (!controller.signal.aborted) setBackupPreview({ selection: backupSelection, plan: body });
+    }).catch((err) => {
+      if (!controller.signal.aborted) setBackupPreview({ selection: backupSelection, error: errorMessage(err) });
+    });
+    return () => controller.abort();
+  }, [base, backupSelection]);
+  async function send(path, services, expectedServices, question, label, backup = false) {
     if (!await deck().confirmDialog(question, { confirmLabel: label })) return;
     setSending(true);
     setFailed(null);
@@ -10892,7 +11008,7 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
       const proposal = await fetchJson(`${base}/${path}`, {
         method: "POST",
         headers: JSON_HEADERS,
-        body: JSON.stringify(path === "update" ? { services, backup } : { services })
+        body: JSON.stringify({ services, expected_services: expectedServices, ...path === "update" ? { backup } : {} })
       });
       submitted = true;
       const run = await settleAction(proposal);
@@ -10921,7 +11037,6 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
     pull,
     /* @__PURE__ */ jsx23("p", { className: "text-xs opacity-60", children: "Lade die \xDCbersicht \u2026" })
   ] });
-  const together = withSharers(plan, chosen);
   const sharers = together.filter((s) => !chosen.includes(s));
   const stored = plan.services.filter((s) => together.includes(s.service) && s.data_store).map((s) => s.service);
   const unapplied = plan.unapplied ?? [];
@@ -10930,8 +11045,10 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
   const checkError = plan.unapplied_error ?? null;
   const since = backupDate(plan);
   const pause = "Die gew\xE4hlten Dienste werden neu erstellt und sind dabei kurz nicht erreichbar.";
-  const volumePlan = plan.volume_backup;
-  const volumes = [...new Set(plan.services.filter((s) => together.includes(s.service)).flatMap((s) => s.volumes ?? []))].sort();
+  const preview = backupPreview?.selection === backupSelection ? backupPreview : null;
+  const volumePlan = backupSelection ? preview?.plan : plan.volume_backup;
+  const backupError = preview?.error ?? volumePlan?.error;
+  const backupLoading = backupSelection !== null && !preview;
   const sizes = volumes.map((v) => volumePlan?.volumes[v]);
   const size2 = sizes.every((v) => v != null) ? formatBytes(sizes.reduce((sum, v) => sum + (v ?? 0), 0)) : "Gr\xF6\xDFe unbekannt";
   const canSave = !!volumePlan && !volumePlan.error && volumes.length > 0;
@@ -10996,7 +11113,7 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
           ")"
         ] })
       ] }),
-      volumePlan?.error ? /* @__PURE__ */ jsx23("p", { className: "opacity-70", children: volumePlan.error }) : /* @__PURE__ */ jsxs22("p", { className: "opacity-70", children: [
+      backupLoading ? /* @__PURE__ */ jsx23("p", { className: "opacity-70", children: "Pr\xFCfe die Sicherung f\xFCr diese Auswahl \u2026" }) : backupError ? /* @__PURE__ */ jsx23("p", { className: "opacity-70", children: backupError }) : /* @__PURE__ */ jsxs22("p", { className: "opacity-70", children: [
         "Die Dienste sind w\xE4hrend der Sicherung gestoppt. Die Archive kommen nach ",
         volumePlan?.folder ?? "\u2026",
         "; nur sie bringen auch Daten zur\xFCck, die die neue Version umbaut."
@@ -11010,8 +11127,8 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
         {
           small: true,
           variant: "primary",
-          disabled: busy || chosen.length === 0 || blockedUpdate.length > 0 || checkError !== null,
-          onClick: () => void send("update", chosen, `Stack \u201E${project}\u201C aktualisieren (${together.join(", ")})? ${pause}${withBackup ? " Vorher werden die Volumes gesichert; die Dienste sind dabei gestoppt." : ""}`, "Aktualisieren", withBackup),
+          disabled: busy || chosen.length === 0 || blockedUpdate.length > 0 || checkError !== null || saveVolumes && backupLoading,
+          onClick: () => void send("update", chosen, together, `Stack \u201E${project}\u201C aktualisieren (${together.join(", ")})? ${pause}${withBackup ? " Vorher werden die Volumes gesichert; die Dienste sind dabei gestoppt." : ""}`, "Aktualisieren", withBackup),
           children: busy ? "\u2026" : "Jetzt aktualisieren"
         }
       ),
@@ -11020,7 +11137,7 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
         {
           small: true,
           disabled: busy || blockedBack.length > 0 || checkError !== null,
-          onClick: () => void send("rollback", plan.rollback, `${plan.rollback.join(", ")} von \u201E${project}\u201C auf die Version vor dem letzten Update zur\xFCcksetzen? ${pause} Daten, die die neue Version schon umgebaut hat, bleiben so.`, "Zur\xFCcksetzen"),
+          onClick: () => void send("rollback", plan.rollback, plan.rollback, `${plan.rollback.join(", ")} von \u201E${project}\u201C auf die Version vor dem letzten Update zur\xFCcksetzen? ${pause} Daten, die die neue Version schon umgebaut hat, bleiben so.`, "Zur\xFCcksetzen"),
           children: [
             "Zur\xFCck zur vorigen Version (",
             plan.rollback.join(", "),
@@ -11056,6 +11173,7 @@ function usageText(usage2, measured, running) {
 function StackList({ hostId }) {
   const [stacks, setStacks] = useState21(null);
   const [checkError, setCheckError] = useState21(null);
+  const [checking, setChecking] = useState21(false);
   const [error, setError] = useState21(null);
   const [usage2, setUsage] = useState21({});
   const [measured, setMeasured] = useState21(false);
@@ -11070,12 +11188,41 @@ function StackList({ hostId }) {
     const controller = new AbortController();
     const base = `/ext/docker/hosts/${encodeURIComponent(hostId)}/stacks`;
     setStacks(null);
+    setCheckError(null);
+    setChecking(false);
     setError(null);
     setMeasured(false);
-    fetchJson(base, { signal: controller.signal }).then((body) => {
+    async function loadChecks(missing) {
+      setChecking(true);
+      let after = null;
+      try {
+        do {
+          const query = after === null ? "" : `?after=${encodeURIComponent(after)}`;
+          const body = await fetchJson(
+            `${base}/checks${query}`,
+            { signal: controller.signal }
+          );
+          if (controller.signal.aborted) return;
+          for (const project of Object.keys(body.checks)) missing.delete(project);
+          setStacks((current) => current?.map((stack) => Object.hasOwn(body.checks, stack.project) ? { ...stack, ...body.checks[stack.project] } : stack) ?? null);
+          if (body.check_error) setCheckError((previous) => previous ?? body.check_error);
+          after = body.next_after;
+        } while (after !== null);
+      } catch (err) {
+        if (!controller.signal.aborted) setCheckError(errorMessage(err));
+      } finally {
+        if (!controller.signal.aborted) {
+          setStacks((current) => current?.map((stack) => missing.has(stack.project) ? { ...stack, check_error: "Nicht gepr\xFCft: F\xFCr diesen Stack kam kein Pr\xFCfergebnis zur\xFCck." } : stack) ?? null);
+          setChecking(false);
+        }
+      }
+    }
+    fetchJson(`${base}?check=false`, { signal: controller.signal }).then((body) => {
       if (controller.signal.aborted) return;
       setStacks(body.stacks);
       setCheckError(body.check_error);
+      const missing = new Set(body.stacks.filter((stack) => stack.source === "compose" && stack.total > 0 && stack.changed === null && !stack.check_error).map((stack) => stack.project));
+      if (missing.size > 0) void loadChecks(missing);
     }).catch((err) => {
       if (!controller.signal.aborted) setError(errorMessage(err));
     });
@@ -11146,6 +11293,7 @@ function StackList({ hostId }) {
       "Ob Dateien seit dem letzten Start ge\xE4ndert wurden, lie\xDF sich nicht pr\xFCfen: ",
       checkError
     ] }),
+    checking && /* @__PURE__ */ jsx23("p", { className: "mb-2 text-xs opacity-70", children: "Pr\xFCfe Compose-Dateien auf \xC4nderungen \u2026" }),
     stacks.length === 0 && /* @__PURE__ */ jsx23("p", { className: "text-sm opacity-70", children: "Auf diesem Server l\xE4uft kein Compose-Projekt." }),
     /* @__PURE__ */ jsx23("ul", { className: CARD_LIST, children: stacks.map((stack) => {
       const state = STATE2[stack.state];

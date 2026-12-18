@@ -25,6 +25,7 @@ import ipaddress
 import json
 import socket
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -39,9 +40,11 @@ from window_helpers import window
 
 from nodvard_deck.ext.context import CapabilitiesHandle
 from nodvard_deck.ext.runtime import get_extension_runtime
-from nodvard_deck.models import ExtensionRecord, Host
+from nodvard_deck.models import ExtensionRecord, Host, Notification
 from nodvard_deck.services import extensions as extensions_service
 from nodvard_deck.services import settings as settings_service
+
+from extension_test_support import enable_module
 
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 _TOKEN_ID = "root@pam!lattice"
@@ -548,7 +551,7 @@ async def _setup_proxmox_connections(client, db_session, test_settings, connecti
     await extensions_service.discover_and_sync(db_session, test_settings)
 
     token = await _bootstrap_owner(client)
-    enabled = await client.post("/api/v1/extensions/proxmox/enable", headers=_auth_header(token))
+    enabled = await enable_module(client, "/api/v1/extensions/proxmox/enable", headers=_auth_header(token))
     assert enabled.status_code == 200, enabled.text
     assert enabled.json()["state"] == "enabled"
 
@@ -613,7 +616,7 @@ async def test_system_updates_use_the_proxmox_package_list_only_for_nodes(
 
     base_url, state = mock_proxmox
     headers = _auth_header(await _setup_proxmox(client, db_session, test_settings, base_url))
-    enabled = await client.post("/api/v1/extensions/system/enable", headers=headers)
+    enabled = await enable_module(client, "/api/v1/extensions/system/enable", headers=headers)
     assert enabled.status_code == 200, enabled.text
     ctx = get_extension_runtime().loaded["system"].ctx
     host = SdkHost(
@@ -694,6 +697,50 @@ async def test_system_updates_use_the_proxmox_package_list_only_for_nodes(
         assert rows["pve"]["summary"] == expected
         assert rows["pve"]["tone"] == "warn" and rows["pve"]["reachable"] is True
         assert rows["other"]["summary"] == "1 Sicherheits-Update(s) ausstehend"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["ok", "forbidden", "too_large"])
+async def test_provider_keeps_guest_confirmation_and_node_updates(
+    client, db_session, test_settings, mock_proxmox, monkeypatch, reply,
+):
+    from hashlib import sha256
+
+    from nodvard_sdk import Host as SdkHost
+
+    base_url, state = mock_proxmox
+    await _setup_proxmox(client, db_session, test_settings, base_url)
+    from nodvard_deck_ext_proxmox import connector
+    from nodvard_deck_ext_proxmox.capabilities import ProxmoxHostProvider
+    from nodvard_deck_ext_proxmox.config import build_connector
+
+    ctx = get_extension_runtime().loaded["proxmox"].ctx
+    provider = ProxmoxHostProvider(ctx)
+    api = await build_connector(ctx, "primary")
+    endpoint = sha256(base_url.rstrip("/").encode()).hexdigest()
+    assert api.endpoint_fingerprint == endpoint
+    assert connector.fingerprint_endpoint(f"{base_url.rstrip('/')}/") == endpoint
+    guest = SdkHost(
+        id="guest", name="guest", display_name="Gast", address="192.0.2.20", kind="vm",
+        metadata={
+            "connection": "primary", "reachability_address": "192.0.2.20",
+            "reachability_endpoint": endpoint, "manual_reachability_address": "192.0.2.20",
+        },
+    )
+    settings = await ctx.settings.get()
+    assert provider.supports_reachability_confirmation(guest)
+    assert provider.reachability_targets([guest], settings) == {guest.id: endpoint}
+    assert await provider.host_updates("primary/qemu/pve1/100") is None
+    state["apt_updates_forbidden"] = reply == "forbidden"
+    if reply == "too_large":
+        # Die Grenze gilt je Eintrag: Zu große Einträge machen die Liste unvollständig statt den Abruf scheitern zu lassen.
+        monkeypatch.setattr(connector, "_APT_UPDATES_MAX_BYTES", 1)
+        packages = await provider.host_updates("primary/node/pve1")
+        assert packages is not None and packages.complete is False
+    else:
+        packages = await provider.host_updates("primary/node/pve1")
+        assert packages == (None if reply == "forbidden" else [p["Package"] for p in state["apt_updates"]])
+    assert provider.reachability_targets([guest], settings) == {guest.id: endpoint}
 
 
 def test_new_node_identifiers_are_lowercase_and_not_doubled():
@@ -846,6 +893,149 @@ async def test_manual_host_matches_a_stopped_guest_using_its_last_known_address(
     assert host.provider_ref == "primary/qemu/pve1/100"
     assert host.status == "down" and host.host_metadata["power_state"] == "stopped"
     assert len(await hosts_service.list_hosts(db_session)) == 3
+
+
+@pytest.mark.asyncio
+async def test_discovery_only_probes_manually_registered_guest_addresses(
+    client, db_session, test_settings, mock_proxmox,
+):
+    from nodvard_deck.services import hosts as hosts_service
+    from nodvard_deck.services import reachability
+
+    base_url, state = mock_proxmox
+    await _setup_proxmox(client, db_session, test_settings, base_url)
+    await _run_discovery()
+    db_session.expire_all()
+    targets = await reachability.select_targets(db_session)
+    assert len(targets) == 1 and targets[0].address == "127.0.0.1"
+    state["guest_agent"]["100"] = [_agent_iface("eth0", "192.0.2.20")]
+    state["lxc_ifaces"]["201"] = [{"name": "eth0", "inet": "192.0.2.21/24"}]
+    await _run_discovery()
+    db_session.expire_all()
+    assert {t.address for t in await reachability.select_targets(db_session)} == {"127.0.0.1"}
+    await hosts_service.create_host(db_session, name="meine-vm", address="192.0.2.20")
+    await db_session.commit()
+    assert {t.address for t in await reachability.select_targets(db_session)} == {
+        "127.0.0.1", "192.0.2.20",
+    }
+    state["guest_agent"].clear()
+    await _run_discovery()
+    db_session.expire_all()
+    assert "192.0.2.20" in {t.address for t in await reachability.select_targets(db_session)}
+    state["guest_agent"]["100"] = [_agent_iface("eth0", "192.0.2.22")]
+    await _run_discovery()
+    db_session.expire_all()
+    assert {t.address for t in await reachability.select_targets(db_session)} == {"127.0.0.1"}
+    state["guest_agent"].clear()
+    await _run_discovery()
+    db_session.expire_all()
+    assert {t.address for t in await reachability.select_targets(db_session)} == {"127.0.0.1"}
+    state["guest_agent"]["100"] = [_agent_iface("eth0", "192.0.2.20")]
+    state["vms"]["100"]["template"] = "1"
+    state["containers"]["201"]["template"] = 1
+    await _run_discovery()
+    db_session.expire_all()
+    assert len(await reachability.select_targets(db_session)) == 1
+
+
+@pytest.mark.asyncio
+async def test_cluster_nodes_do_not_share_a_reachability_target(client, db_session, test_settings, mock_proxmox):
+    from nodvard_deck.services import reachability
+
+    base_url, state = mock_proxmox
+    await _setup_proxmox(client, db_session, test_settings, base_url)
+    await _run_discovery()
+    assert len(await reachability.select_targets(db_session)) == 1
+    state["nodes"]["pve2"] = {"node": "pve2", "status": "offline"}
+    state["offline_nodes"] = {"pve2"}
+    await _run_discovery()
+    db_session.expire_all()
+    assert await reachability.select_targets(db_session) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["guest_removed", "guest_stopped", "connection_disabled", "connection_replaced"])
+async def test_inactive_proxmox_targets_are_ignored_even_during_a_probe(
+    client, db_session, test_settings, mock_proxmox, monkeypatch, tmp_path, change,
+):
+    from nodvard_deck.core import metrics_history
+    from nodvard_deck.services import hosts as hosts_service
+    from nodvard_deck.services import reachability
+
+    base_url, state = mock_proxmox
+    state["guest_agent"]["100"] = [_agent_iface("eth0", "192.0.2.20")]
+    await _setup_proxmox(client, db_session, test_settings, base_url)
+    guest = await hosts_service.create_host(db_session, name="meine-vm", address="192.0.2.20")
+    guest_id = guest.id
+    await db_session.commit()
+    await _run_discovery()
+    db_session.expire_all()
+    target = next(t for t in await reachability.select_targets(db_session) if t.host_id == guest_id)
+
+    if change == "guest_removed":
+        del state["vms"]["100"]
+        await _run_discovery()
+    elif change == "guest_stopped":
+        state["vms"]["100"]["status"] = "stopped"
+        await _run_discovery()
+    else:
+        record = await db_session.get(ExtensionRecord, "proxmox")
+        connection, = record.settings["connections"]
+        update = {"enabled": False} if change == "connection_disabled" else {"base_url": "https://127.0.0.1:8006"}
+        await _proxmox_settings(db_session, connections=[{**connection, **update}])
+        await db_session.commit()
+    db_session.expire_all()
+
+    store = metrics_history.MetricsStore(tmp_path / "reachability.db")
+    collector = metrics_history.MetricsCollector(store, interval_s=30, raw_retention_s=86400, rollup_retention_s=86400)
+    monkeypatch.setattr(metrics_history, "_collector", collector)
+    try:
+        for _ in range(2):
+            await reachability._apply_pings(
+                [target], {guest_id: 100.0}, {guest_id: True}, reachability.Config(True, 2),
+            )
+        assert store.latest([guest_id], int(time.time()), max_age_s=600, metrics=("ping_available",)) == {}
+        assert not (await db_session.execute(select(Notification.id).where(
+            Notification.correlation_id == f"host-ping:{guest_id}:ping_down",
+        ))).scalars().all()
+        assert guest_id not in {t.host_id for t in await reachability.select_targets(db_session)}
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_replaced_proxmox_connection_requires_a_fresh_guest_address(
+    client, db_session, test_settings, mock_proxmox, mock_proxmox_https,
+):
+    from nodvard_deck.services import hosts as hosts_service
+    from nodvard_deck.services import reachability
+
+    base_url, state = mock_proxmox
+    replacement_url, replacement_state = mock_proxmox_https
+    address = "192.0.2.20"
+    state["guest_agent"]["100"] = [_agent_iface("eth0", address)]
+    await _setup_proxmox(client, db_session, test_settings, base_url)
+    guest = await hosts_service.create_host(db_session, name="meine-vm", address=address)
+    guest_id = guest.id
+    await db_session.commit()
+    await _run_discovery()
+    db_session.expire_all()
+    assert guest_id in {target.host_id for target in await reachability.select_targets(db_session)}
+
+    record = await db_session.get(ExtensionRecord, "proxmox")
+    connection, = record.settings["connections"]
+    await _proxmox_settings(db_session, connections=[{
+        **connection, "base_url": replacement_url, "tls_insecure_skip_verify": True,
+    }])
+    await db_session.commit()
+    await _run_discovery()
+    db_session.expire_all()
+    assert guest_id not in {target.host_id for target in await reachability.select_targets(db_session)}
+
+    replacement_state["guest_agent"]["100"] = [_agent_iface("eth0", address)]
+    await _run_discovery()
+    db_session.expire_all()
+    assert guest_id in {target.host_id for target in await reachability.select_targets(db_session)}
 
 
 @pytest.mark.asyncio
@@ -1339,6 +1529,44 @@ async def test_proxmox_vm_actions_go_through_gate_and_reach_the_real_mock(client
     snap_action_id = snapshot.json()["id"]
     await client.post(f"/api/v1/actions/{snap_action_id}/approve", headers=_auth_header(token))
     assert len(state["snapshots"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_snapshot_names_have_separate_flap_limits(client, db_session, test_settings, mock_proxmox):
+    base_url, _ = mock_proxmox
+    token = await _setup_proxmox(client, db_session, test_settings, base_url)
+    await _run_discovery()
+    vm = (await db_session.scalars(select(Host).where(Host.provider_ext_id == "proxmox", Host.kind == "vm"))).one()
+    url = f"/api/v1/hosts/{vm.id}/actions/vm.snapshot"
+    headers = _auth_header(token)
+
+    for snapname in ("daily", "weekly", "monthly", "yearly", "daily", "daily"):
+        result = await client.post(url, json={"payload": {"snapname": snapname}, "reason": "Test"}, headers=headers)
+        assert result.status_code == 202, result.text
+
+    result = await client.post(
+        url, json={"payload": {"snapname": "daily", "note": "Test"}, "reason": "Test"}, headers=headers,
+    )
+    assert result.status_code == 403, result.text
+    assert result.json()["gate_decision"]["rule"] == "flap_limit"
+
+
+@pytest.mark.asyncio
+async def test_snapshot_without_name_shares_one_flap_limit(client, db_session, test_settings, mock_proxmox):
+    base_url, _ = mock_proxmox
+    token = await _setup_proxmox(client, db_session, test_settings, base_url)
+    await _run_discovery()
+    vm = (await db_session.scalars(select(Host).where(Host.provider_ext_id == "proxmox", Host.kind == "vm"))).one()
+    url = f"/api/v1/hosts/{vm.id}/actions/vm.snapshot"
+    headers = _auth_header(token)
+
+    for payload in ({}, {"snapname": None}, {"snapname": ""}):
+        result = await client.post(url, json={"payload": payload, "reason": "Test"}, headers=headers)
+        assert result.status_code == 202, result.text
+
+    result = await client.post(url, json={"payload": {"snapname": False}, "reason": "Test"}, headers=headers)
+    assert result.status_code == 403, result.text
+    assert result.json()["gate_decision"]["rule"] == "flap_limit"
 
 
 @pytest.mark.asyncio
@@ -1882,7 +2110,7 @@ async def test_connections_crud_full_round_trip(client, db_session, test_setting
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     token = await _bootstrap_owner(client)
-    enabled = await client.post("/api/v1/extensions/proxmox/enable", headers=_auth_header(token))
+    enabled = await enable_module(client, "/api/v1/extensions/proxmox/enable", headers=_auth_header(token))
     assert enabled.status_code == 200, enabled.text
     headers = _auth_header(token)
 
@@ -1936,7 +2164,7 @@ async def test_add_connection_rejects_duplicate_name(client, db_session, test_se
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     token = await _bootstrap_owner(client)
-    await client.post("/api/v1/extensions/proxmox/enable", headers=_auth_header(token))
+    await enable_module(client, "/api/v1/extensions/proxmox/enable", headers=_auth_header(token))
     headers = _auth_header(token)
     payload = {"name": "pve1", "base_url": "https://192.168.1.63:8006", "token_id": _TOKEN_ID}
 
@@ -1983,7 +2211,7 @@ async def test_token_ersetzen_ueber_einstellungs_endpunkt(client, db_session, te
     await extensions_service.discover_and_sync(db_session, test_settings)
     token = await _bootstrap_owner(client)
     headers = _auth_header(token)
-    await client.post("/api/v1/extensions/proxmox/enable", headers=headers)
+    await enable_module(client, "/api/v1/extensions/proxmox/enable", headers=headers)
     payload = {"name": "pve1", "base_url": "https://192.168.1.63:8006", "token_id": _TOKEN_ID}
     assert (await client.post("/api/v1/ext/proxmox/connections", json=payload, headers=headers)).status_code == 201
 
@@ -2029,7 +2257,7 @@ async def test_no_token_is_taken_while_two_connections_share_the_name(client, db
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     headers = _auth_header(await _bootstrap_owner(client))
-    await client.post("/api/v1/extensions/proxmox/enable", headers=headers)
+    await enable_module(client, "/api/v1/extensions/proxmox/enable", headers=headers)
     twice = [{"name": "pve1", "base_url": url, "token_id": _TOKEN_ID} for url in ("https://eins.test:8006", "https://zwei.test:8006")]
     saved = await client.put("/api/v1/extensions/proxmox/settings", json={"values": {"connections": twice}}, headers=headers)
     assert saved.status_code == 200, saved.text
@@ -2044,7 +2272,7 @@ async def test_update_and_delete_unknown_connection_return_404(client, db_sessio
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     token = await _bootstrap_owner(client)
-    await client.post("/api/v1/extensions/proxmox/enable", headers=_auth_header(token))
+    await enable_module(client, "/api/v1/extensions/proxmox/enable", headers=_auth_header(token))
     headers = _auth_header(token)
 
     update = await client.put("/api/v1/ext/proxmox/connections/ghost", json={"enabled": False}, headers=headers)
@@ -2878,7 +3106,7 @@ async def test_updates_bound_snapshot_nodes(client, db_session, test_settings, m
 
 
 @pytest.mark.asyncio
-async def test_updates_do_not_cache_oversized_packages(client, db_session, test_settings, mock_proxmox, monkeypatch):
+async def test_updates_cache_the_summary_of_oversized_packages(client, db_session, test_settings, mock_proxmox, monkeypatch):
     base_url, state = mock_proxmox
     token = await _setup_proxmox(client, db_session, test_settings, base_url)
     from nodvard_deck_ext_proxmox import updates
@@ -2892,8 +3120,9 @@ async def test_updates_do_not_cache_oversized_packages(client, db_session, test_
     assert live.json()["nodes"][0]["packages"][0]["title"] == "ä" * 4096
     state["apt_updates_error"] = True
     fallback = await client.get("/api/v1/ext/proxmox/updates", headers=headers)
-    assert fallback.json()["nodes"][0]["count"] is None
-    assert fallback.json()["nodes"][0]["packages"] == []
+    (node,) = fallback.json()["nodes"]
+    assert node["count"] == 1 and node["packages"] == []
+    assert node["stale"] and not node["complete"]
 
 
 @pytest.mark.asyncio
@@ -3090,7 +3319,7 @@ async def test_container_details_rootfs_bind_mount_and_configured_ip(client, db_
     assert r.status_code == 200, r.text
     d = r.json()
     assert (d["kind"], d["cores"], d["memory_mb"], d["swap_mb"], d["sockets"]) == ("lxc", 2, 4096, 1024, None)
-    assert (d["unprivileged"], d["features"], d["os"]) == (True, ["nesting", "keyctl"], "Debian")
+    assert (d["unprivileged"], d["features"], d["os"], d["os_label"]) == (True, ["nesting", "keyctl"], "Debian", "Debian")
     assert "agent_enabled" not in d
     disks = {x["slot"]: x for x in d["disks"]}
     assert (disks["rootfs"]["storage"], disks["rootfs"]["size"]) == ("local-lvm", "25G")
@@ -4517,7 +4746,7 @@ def proxmox_connector_module(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reply", ["fits", "too_long", "encoded"])
+@pytest.mark.parametrize("reply", ["fits", "too_long"])
 async def test_proxmox_package_response_has_a_read_limit(monkeypatch, proxmox_connector_module, reply):
     from types import SimpleNamespace
 
@@ -4543,8 +4772,7 @@ async def test_proxmox_package_response_has_a_read_limit(monkeypatch, proxmox_co
             self.closed = True
 
     stream = PackageStream()
-    headers = {"Content-Encoding": "gzip"} if reply == "encoded" else {}
-    transport = httpx.MockTransport(lambda _request: httpx.Response(200, headers=headers, stream=stream))
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, stream=stream))
     monkeypatch.setattr("nodvard_deck.ext.context._direct_transport", lambda *_args, **_kwargs: transport)
     permissions = ["net.outbound"]
     http = HttpHandle(_PermissionChecker("proxmox", permissions), permissions)
@@ -4553,16 +4781,51 @@ async def test_proxmox_package_response_has_a_read_limit(monkeypatch, proxmox_co
             SimpleNamespace(http=http), base_url="https://pve.example", token_id=_TOKEN_ID, token_secret=_TOKEN_SECRET,
         )
         if reply == "fits":
-            assert await proxmox.apt_updates("pve") == [{"Package": "test"}]
+            assert await proxmox._request("GET", "/nodes/pve/apt/update", max_bytes=len(wire)) == [{"Package": "test"}]
             assert stream.reads == len(wire)
         else:
-            message = "zu groß" if reply == "too_long" else "Inhaltskodierung"
-            with pytest.raises(connector.ProxmoxApiError, match=message):
-                await proxmox.apt_updates("pve")
-            assert stream.reads == (len(wire) - 2 if reply == "too_long" else 0)
+            with pytest.raises(connector.ProxmoxApiError, match="zu groß"):
+                await proxmox._request("GET", "/nodes/pve/apt/update", max_bytes=connector._APT_UPDATES_MAX_BYTES)
+            assert stream.reads == len(wire) - 2
     finally:
         await http.aclose()
     assert stream.closed
+
+
+@pytest.mark.asyncio
+async def test_apt_updates_closes_encoded_response_without_reading(proxmox_connector_module, monkeypatch):
+    from types import SimpleNamespace
+
+    import httpx
+    from nodvard_deck.ext.context import HttpHandle, _PermissionChecker
+
+    class EncodedStream(httpx.AsyncByteStream):
+        reads = 0
+        closed = False
+
+        async def __aiter__(self):
+            self.reads += 1
+            yield b""
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = EncodedStream()
+    transport = httpx.MockTransport(
+        lambda _request: httpx.Response(200, headers={"Content-Encoding": "gzip"}, stream=stream),
+    )
+    monkeypatch.setattr("nodvard_deck.ext.context._direct_transport", lambda *_args, **_kwargs: transport)
+    permissions = ["net.outbound"]
+    http = HttpHandle(_PermissionChecker("proxmox", permissions), permissions)
+    try:
+        proxmox = proxmox_connector_module.ProxmoxConnector(
+            SimpleNamespace(http=http), base_url="https://pve.example", token_id=_TOKEN_ID, token_secret=_TOKEN_SECRET,
+        )
+        with pytest.raises(proxmox_connector_module.ProxmoxApiError, match="Inhaltskodierung"):
+            await proxmox.apt_updates("pve")
+        assert stream.reads == 0 and stream.closed
+    finally:
+        await http.aclose()
 
 
 @pytest.mark.asyncio

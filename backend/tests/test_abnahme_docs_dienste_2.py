@@ -97,6 +97,21 @@ def test_english_readme_lists_all_three_checklists() -> None:
         assert filename in readme, f"{filename} fehlt in docs/en/abnahme/README.md"
 
 
+def test_english_readme_lists_twelve_jellyfin_titles() -> None:
+    readme = EN_README.read_text(encoding="utf-8")
+    entry = re.search(r"^\* .*ABNAHME-JELLYFIN\.md\):\n([^\n]+)", readme, re.MULTILINE)
+    assert entry is not None
+    assert "up to twelve recently added titles" in entry[1]
+
+
+def test_jellyfin_checklist_documents_the_latest_routes_in_order() -> None:
+    text = (ABNAHME_DIR / "ABNAHME-JELLYFIN.md").read_text(encoding="utf-8")
+    latest = dict(_sections(text))[6]
+    expected = next(line for line in latest.splitlines() if "**Erwartetes Verhalten:**" in line)
+    routes = re.findall(r"GET (/[\w/{}]+)", expected)
+    assert routes == ["/Users", "/Library/MediaFolders", "/Items/Latest", "/Users/{userId}/Items/Latest", "/Items"]
+
+
 def test_english_readme_keeps_all_service_checklists() -> None:
     readme = EN_README.read_text(encoding="utf-8")
     assert not re.search(r"^(<{7}|={7}|>{7})", readme, re.MULTILINE)

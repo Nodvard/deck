@@ -5,6 +5,7 @@ Eine deaktivierte oder defekte Extension darf nicht laufen, nur weil die Registr
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import tomllib
@@ -46,6 +47,28 @@ KNOWN_PERMISSIONS = frozenset(
         "actions.standing_approval",
     }
 )
+
+
+def permission_scope_error(permission: str) -> str | None:
+    """Warum der Bereich eines Rechts nichts freigeben kann (`net.outbound:` ohne IP-Netz, leerer Bereich), sonst
+    `None`."""
+    base, separator, scope = permission.partition(":")
+    if base == "net.outbound" and separator:
+        try:
+            ipaddress.ip_network(scope, strict=False)
+        except ValueError:
+            return f"Ungültiger Netzbereich in {permission!r}."
+    elif separator and not scope:
+        return f"Leerer Geltungsbereich in {permission!r}."
+    return None
+
+
+def validate_permission(permission: str) -> None:
+    """Prüft ein Modulrecht aus einem Manifest oder der Registry."""
+    if permission.partition(":")[0] not in KNOWN_PERMISSIONS:
+        raise ValueError(f"Unbekannte Permission {permission!r}. Bekannt: {', '.join(sorted(KNOWN_PERMISSIONS))}")
+    if (error := permission_scope_error(permission)) is not None:
+        raise ValueError(error)
 
 
 RESERVED_EXTENSION_IDS = frozenset({"core"})
@@ -100,6 +123,17 @@ class RootHelperSpec(BaseModel):
     sudo_fallback: bool = Field(default=True, strict=True)
     """Ohne sein Skript nimmt das Modul die volle sudo-Regel. `false`: Ohne Skript hat es kein root, auch mit voller
     Regel; danach richten sich der Einrichtungsbefehl, „Verbindung prüfen“ und die Übersicht."""
+    features_since: dict[str, int] = Field(default_factory=dict)
+    """Teilweise kompatible ältere Fassungen. Die Schlüssel sind Anzeigenamen, die Werte die jeweilige Mindestversion.
+    Das Modul prüft diese Versionen vor den betreffenden Aufrufen."""
+
+    @model_validator(mode="after")
+    def _valid_feature_versions(self) -> RootHelperSpec:
+        if self.features_since and self.calls_any_version:
+            raise ValueError("features_since und calls_any_version schließen einander aus.")
+        if any(not feature.strip() or not 1 <= version <= self.version for feature, version in self.features_since.items()):
+            raise ValueError("features_since braucht Anzeigenamen und Mindestversionen bis zur mitgelieferten Fassung.")
+        return self
 
     @field_validator("file")
     @classmethod
@@ -209,6 +243,9 @@ class ExtensionManifest(BaseModel):
     frontend: str | None = None
     requires: list[str] = Field(default_factory=list)
     permissions: list[str] = Field(default_factory=list)
+    ignored_permissions: list[str] = Field(default_factory=list, exclude=True)
+    """Einträge aus `permissions`, deren Bereich nichts freigeben kann (`net.outbound:` ohne IP-Netz, leerer Bereich).
+    Nur aus `permissions` berechnet, ein eigener Wert im Manifest wird verworfen. Der Kern gewährt sie nie."""
     settings_schema: dict[str, Any] | None = None
     source: str = "local"
     enable_on: list[str] = Field(default_factory=list)
@@ -252,16 +289,27 @@ class ExtensionManifest(BaseModel):
         _refuse_reserved(v, "id")
         return v
 
+    @model_validator(mode="before")
+    @classmethod
+    def _set_aside_unusable_permissions(cls, data: Any) -> Any:
+        # Ältere Versionen haben solche Einträge angenommen. Ein installiertes Modul soll daran nicht scheitern.
+        if not isinstance(data, dict):
+            return data
+        permissions = data.get("permissions")
+        unusable = [
+            p for p in permissions
+            if isinstance(p, str) and p.partition(":")[0] in KNOWN_PERMISSIONS and permission_scope_error(p)
+        ] if isinstance(permissions, list) else []
+        data = {**data, "ignored_permissions": unusable}
+        if unusable:
+            data["permissions"] = [p for p in permissions if p not in unusable]
+        return data
+
     @field_validator("permissions")
     @classmethod
     def _known_permissions(cls, v: list[str]) -> list[str]:
         for perm in v:
-            base = perm.split(":", 1)[0]
-            if base not in KNOWN_PERMISSIONS:
-                raise ValueError(
-                    f"Unbekannte Permission {perm!r}. Bekannt: "
-                    f"{', '.join(sorted(KNOWN_PERMISSIONS))}"
-                )
+            validate_permission(perm)
         return v
 
     @field_validator("enable_on")

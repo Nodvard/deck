@@ -116,3 +116,15 @@ describe("Nextcloud-Ordner", () => {
     );
   });
 });
+
+it("zeigt den Restbestand und setzt den Dokumenteingang auf Knopfdruck fort", async () => {
+  inbox = { ...inbox, last_run: { ...RUN, imported: 20, remaining: 99_980, more_waiting: true } };
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  render(<DocumentsPage />);
+  expect(await screen.findByText(/Noch 99980 Dateien warten/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: /Weitere laden/ }));
+  await vi.advanceTimersByTimeAsync(1600);
+  expect(calls).toContainEqual({ method: "POST", url: expect.stringContaining("/ext/documents/inbox/fetch") });
+  expect(await screen.findByRole("button", { name: /Jetzt abholen/ })).toBeEnabled();
+  vi.useRealTimers();
+});

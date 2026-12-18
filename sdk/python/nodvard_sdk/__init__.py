@@ -33,6 +33,7 @@ from .capabilities import (
     FileSourceProvider,
     GuestOps,
     HostProvider,
+    HostReachabilityProvider,
     MetricsProvider,
     NotificationChannel,
     ScopedTerminalTarget,
@@ -51,6 +52,7 @@ from .context import (
     current_job_actor,
     current_job_is_shutting_down,
     current_job_trigger,
+    log_job_message,
 )
 from .errors import (
     ActionBlocked,
@@ -157,6 +159,7 @@ __all__ = [
     "current_job_actor",
     "current_job_is_shutting_down",
     "current_job_trigger",
+    "log_job_message",
     # Aktionen / Gate
     "ActionRequest",
     "ActionResult",
@@ -170,6 +173,7 @@ __all__ = [
     # Capabilities
     "ALL_CAPABILITIES",
     "HostProvider",
+    "HostReachabilityProvider",
     "MetricsProvider",
     "ActionExecutor",
     "TerminalTarget",

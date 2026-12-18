@@ -393,4 +393,101 @@ describe("TerminalPage", () => {
       "wss://deck.home.example/api/v1/ws/terminal/x",
     );
   });
+
+  it.each([
+    ["host_no_credential", true],
+    ["host_not_configured", true],
+    ["host_no_credential", false],
+    ["host_not_configured", false],
+  ])("behandelt %s passend zum Einrichtungsrecht (%s)", async (code, canWriteHosts) => {
+    if (!canWriteHosts) {
+      const user = useAuthStore.getState().user!;
+      useAuthStore.setState({ user: { ...user, is_owner: false, permissions: ["hosts.read", "hosts.execute"] } });
+    }
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/v1/hosts")) return new Response(JSON.stringify(HOSTS));
+      if (url.endsWith("/api/v1/terminal/hosts")) return new Response(JSON.stringify([]));
+      if (url.endsWith("/api/v1/console/hosts")) return new Response(JSON.stringify([]));
+      if (url.endsWith("/api/v1/terminal/sessions") && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ detail: "Der Server ist für die Konsole nicht eingerichtet.", code }),
+          { status: 404 },
+        );
+      }
+      throw new Error(`Unerwarteter Fetch: ${url}`);
+    }));
+    renderPage("/terminal?host=h-pi&scope=container&ref=nginx");
+    expect(await screen.findByText("Der Server ist für die Konsole nicht eingerichtet.")).toBeInTheDocument();
+    const setup = screen.queryByRole("link", { name: "Server einrichten" });
+    const retry = screen.queryByRole("button", { name: "Neu verbinden" });
+    if (canWriteHosts) {
+      expect(setup).toHaveAttribute("href", "/settings/hosts/h-pi");
+      expect(setup).toHaveAttribute("target", "_blank");
+      expect(retry).toBeInTheDocument();
+    } else {
+      expect(setup).toBeNull();
+      expect(retry).toBeNull();
+    }
+  });
+
+  it.each([
+    [undefined, "Der Container „nginx“ ist gestoppt. Starte ihn zuerst auf der Docker-Seite."],
+    ["container_paused", "Der Container „nginx“ ist pausiert. Setze ihn zuerst direkt auf dem Server fort."],
+  ])("öffnet beim erneuten Verbinden eine neue Sitzung (%s)", async (reasonCode, message) => {
+    const sessions: unknown[] = [];
+    vi.stubGlobal("fetch", mockFetch(sessions, { terminal: [], console: [] }, HOSTS.map((h) => ({ ...h, credential: { kind: "ssh_key" } }))));
+    renderPage("/terminal?host=h-pi&scope=container&ref=nginx");
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const ws = FakeWebSocket.instances[0];
+    act(() => ws.serverOpen());
+    act(() => ws.onmessage?.({
+      data: JSON.stringify({
+        type: "error",
+        code: "container_stopped",
+        reason_code: reasonCode,
+        message,
+      }),
+    }));
+    expect(await screen.findByText(message)).toBeInTheDocument();
+    const setup = screen.queryByRole("link", { name: "Container öffnen" });
+    if (reasonCode === "container_paused") {
+      expect(setup).not.toBeInTheDocument();
+    } else {
+      expect(setup).toHaveAttribute("href", "/ext/docker/matrix?host=h-pi");
+      expect(setup).toHaveAttribute("target", "_blank");
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Neu verbinden" }));
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    expect(sessions).toHaveLength(2);
+    expect(sessions[1]).toEqual(sessions[0]);
+  });
+
+  it("verweist bei einem fehlenden Terminal-Anbieter auf die Erweiterungen", async () => {
+    vi.stubGlobal("fetch", mockFetch([]));
+    renderPage("/terminal?host=h-pi");
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const ws = FakeWebSocket.instances[0];
+    act(() => ws.onmessage?.({
+      data: JSON.stringify({ type: "error", code: "shell_no_provider", message: "Für diese Konsole ist derzeit kein Modul aktiv." }),
+    }));
+    act(() => ws.onclose?.({ code: 4501 }));
+
+    expect(await screen.findByRole("link", { name: "Erweiterungen öffnen" })).toHaveAttribute("href", "/settings/extensions");
+    expect(screen.queryByRole("button", { name: "Neu verbinden" })).not.toBeInTheDocument();
+  });
+
+  it("verbindet die Container-Konsole erneut, wenn das Ziel wieder verfügbar ist", async () => {
+    const sessions: unknown[] = [];
+    vi.stubGlobal("fetch", mockFetch(sessions, { terminal: [], console: [] }));
+    renderPage("/terminal?host=h-pi&scope=container&ref=nginx");
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    act(() => FakeWebSocket.instances[0].onclose?.({ code: 4501 }));
+
+    fireEvent.click(await screen.findByRole("button", { name: "Neu verbinden" }));
+
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    expect(sessions).toHaveLength(2);
+    expect(sessions[1]).toEqual(sessions[0]);
+  });
 });

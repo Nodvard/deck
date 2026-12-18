@@ -1,10 +1,14 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useEffect, useState } from "react";
-import { Link, RouterProvider, createBrowserRouter, useLocation } from "react-router-dom";
+import { Link, MemoryRouter, Route, RouterProvider, Routes, createBrowserRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { deckEventName, installDeckGlobal } from "../lib/deckGlobal";
+import { useAuthStore } from "../state/auth";
+import { DECK_EDITION, useEditionStore } from "../state/edition";
 import { ExtensionPage } from "./ExtensionPage";
+import { ExtensionConfigPage } from "./settings/ExtensionConfigPage";
 
 // Die Seite der Erweiterung: liest die Adresszeile wie extensions/_shared/frontend/src/location.ts (beim Einhängen und
 // bei jedem Navigations-Ereignis) und zählt Einhängungen und Aufrufe.
@@ -37,6 +41,7 @@ function DemoPage() {
 
 vi.mock("../lib/catalog", () => ({
   usePages: () => ({ data: [{ ext_id: "demo", path: "/page", component: "DemoPage" }], isLoading: false }),
+  refreshExtensionQueries: vi.fn(async () => undefined),
 }));
 // Das Bundle laedt ExtensionPage per import(url) -- hier durch die Demo-Seite ersetzt.
 vi.mock("/api/v1/extensions/demo/frontend/index.js?v=dev", () => ({ DemoPage }));
@@ -134,5 +139,77 @@ describe("ExtensionPage meldet Navigationen", () => {
     const mountsBefore = mounts;
     fireEvent.click(screen.getByRole("link", { name: "Link Guard" }));
     await vi.waitFor(() => expect(mounts).toBeGreaterThan(mountsBefore));
+  });
+});
+
+describe("Dock: ausgeschaltetes Docker-Modul verweist nie auf Einstellungen → Erweiterungen", () => {
+  const DOCK = { ...DECK_EDITION, id: "dock", product_name: "Nodvard Dock", choose_modules: false, repo_tools: false };
+
+  afterEach(() => {
+    useEditionStore.setState({ edition: DECK_EDITION, loaded: false });
+  });
+
+  it("ExtensionPage zeigt Einschalten ohne Hinweis auf die fehlende Erweiterungen-Seite", async () => {
+    useEditionStore.setState({ edition: DOCK, loaded: true });
+    useAuthStore.setState({
+      accessToken: "tok",
+      status: "authenticated",
+      mfaToken: null,
+      user: { id: "u1", username: "owner1", display_name: null, email: null, is_owner: true, locale: "de", permissions: ["*"] },
+    });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/extensions/docker")) {
+        return new Response(JSON.stringify({ id: "docker", name: "Docker", state: "disabled" }), { status: 200 });
+      }
+      throw new Error(`Unerwarteter Fetch: ${url}`);
+    }));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={["/ext/docker/matrix"]}>
+          <Routes><Route path="/ext/:extId/*" element={<ExtensionPage />} /></Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const box = await screen.findByTestId("module-off");
+    expect(box.textContent).not.toContain("Erweiterungen");
+    expect(screen.getByRole("button", { name: "Einschalten" })).toBeInTheDocument();
+  });
+
+  it("ExtensionConfigPage bietet in Dock bei „Docker (Aus)“ einen Einschalten-Knopf", async () => {
+    useEditionStore.setState({ edition: DOCK, loaded: true });
+    useAuthStore.setState({
+      accessToken: "tok",
+      status: "authenticated",
+      mfaToken: null,
+      user: { id: "u1", username: "owner1", display_name: null, email: null, is_owner: true, locale: "de", permissions: ["*"] },
+    });
+    let state = "disabled";
+    let enabledCalls = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/extensions/docker") && (init?.method ?? "GET") === "GET") {
+        return new Response(JSON.stringify({ id: "docker", name: "Docker", description: null, icon: null, state, version: "0.1.0" }), { status: 200 });
+      }
+      if (url.endsWith("/api/v1/extensions/docker/settings")) {
+        return new Response(JSON.stringify({ schema: { type: "object", properties: {} }, values: {}, secrets: [] }), { status: 200 });
+      }
+      if (url.endsWith("/api/v1/extensions/docker/enable") && init?.method === "POST") {
+        enabledCalls += 1;
+        state = "enabled";
+        return new Response(JSON.stringify({ id: "docker", name: "Docker", description: null, icon: null, state: "enabled", version: "0.1.0" }), { status: 200 });
+      }
+      throw new Error(`Unerwarteter Fetch: ${init?.method ?? "GET"} ${url}`);
+    }));
+    render(
+      <MemoryRouter initialEntries={["/settings/extensions/docker"]}>
+        <Routes><Route path="/settings/extensions/:extId" element={<ExtensionConfigPage />} /></Routes>
+      </MemoryRouter>,
+    );
+    const btn = await screen.findByRole("button", { name: "Einschalten" });
+    fireEvent.click(btn);
+    await waitFor(() => expect(enabledCalls).toBe(1));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Einschalten" })).toBeNull());
   });
 });

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from .client import JellyfinClient
 from .config import SETTINGS_HINT, ConnectionConfig, key_label, read_connections
 from .models import Connection, Overview, Summary
-from .transport import TOTAL_TIMEOUT_S, AuthFailed, JellyfinError
+from .transport import TOTAL_TIMEOUT_S, AuthFailed, JellyfinError, Unreachable
 
 if TYPE_CHECKING:
     from nodvard_sdk import ExtensionContext
@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 # Seite und Kachel (fragt jede Minute) sollen Jellyfin nicht doppelt belasten.
 CACHE_TTL_S = 20.0
+MIN_REFRESH_INTERVAL_S = 5.0
 # Ein abgelehnter Schlüssel wird nicht besser: Nach `auth_failed` wird eine Weile nicht neu gefragt, auch nicht
 # auf „Aktualisieren“; „Verbindung testen“ und geänderte Einstellungen heben die Pause auf.
 AUTH_FAILED_TTL_S = 300.0
@@ -40,10 +41,13 @@ def _clean(problem: Exception, key: str) -> str:
     return text.replace(key, "…") if key else text
 
 
-async def _section[T](call: Awaitable[T]) -> tuple[T | None, JellyfinError | None]:
+async def _section[T](call: Awaitable[T], *, deadline: float, service: str) -> tuple[T | None, JellyfinError | None]:
     """Ein Abschnitt darf scheitern, ohne die anderen mitzureißen."""
     try:
-        return await call, None
+        async with asyncio.timeout_at(deadline):
+            return await call, None
+    except TimeoutError:
+        return None, Unreachable(f"{service} antwortet nicht (Zeitüberschreitung).")
     except JellyfinError as exc:
         return None, exc
 
@@ -52,6 +56,7 @@ async def _section[T](call: Awaitable[T]) -> tuple[T | None, JellyfinError | Non
 class _Entry:
     fingerprint: Any
     expires: float
+    refresh_after: float
     connection: Connection
 
 
@@ -73,12 +78,22 @@ class JellyfinService:
         self._generation[name] = self._generation.get(name, 0) + 1
         self._cache.pop(name, None)
 
-    async def read_key(self, name: str) -> str:
+    async def _current_config(self, name: str) -> ConnectionConfig | None:
+        return next((cfg for cfg in await self.configs() if cfg.name == name), None)
+
+    async def read_key(self, cfg: ConnectionConfig) -> str:
+        name = cfg.name
         label = key_label(name)
         try:
-            handle = await self._ctx.secrets.get_handle(label)
-            async with self._ctx.vault_use(handle) as value:
-                key = str(value or "").strip()
+            # Einstellungen und Schlüssel müssen zum selben Stand gehören.
+            async with self._ctx.settings.locked():
+                handle = await self._ctx.secrets.get_handle(label)
+                if await self._current_config(name) != cfg:
+                    raise JellyfinError(f"Die Einstellungen für {name} haben sich während der Abfrage geändert. Bitte aktualisieren.")
+                async with self._ctx.vault_use(handle) as value:
+                    key = str(value or "").strip()
+        except JellyfinError:
+            raise
         except Exception as exc:  # noqa: BLE001 - nie den Text der Ausnahme weitergeben
             logger.warning("Jellyfin %s: Schlüssel nicht lesbar (%s)", name, type(exc).__name__)
             raise JellyfinError(
@@ -111,24 +126,30 @@ class JellyfinService:
         )
 
     async def _load(self, cfg: ConnectionConfig, has_key: bool) -> Connection:
-        if cfg.problem or cfg.base_url is None:
-            return self._failed(cfg, "error", cfg.problem or f"Die Adresse von {cfg.name} fehlt.")
         if not has_key:
             return self._failed(cfg, "not_configured", f"Für {cfg.name} fehlt der API-Schlüssel. {SETTINGS_HINT}")
+        deadline = asyncio.get_running_loop().time() + CONNECTION_TIMEOUT_S
         key = ""
         try:
-            key = await self.read_key(cfg.name)
-            client = self.client(cfg, key)
-            # Zuerst allein: Wird der Schlüssel abgelehnt oder ist der Server weg, hilft keine zweite Anfrage.
-            info = await client.system_info()
+            async with asyncio.timeout_at(deadline):
+                key = await self.read_key(cfg)
+                client = self.client(cfg, key)
+                # Zuerst allein: Wird der Schlüssel abgelehnt oder ist der Server weg, hilft keine zweite Anfrage.
+                info = await client.system_info()
         except JellyfinError as exc:
             return self._failed(cfg, exc.state, _clean(exc, key))
-        (sessions, sessions_error), (counts, counts_error), (latest, latest_error) = await asyncio.gather(
-            _section(client.sessions()), _section(client.counts()), _section(client.latest())
-        )
+        async with asyncio.TaskGroup() as sections:
+            sessions_task = sections.create_task(_section(client.sessions(), deadline=deadline, service=client.service))
+            counts_task = sections.create_task(_section(client.counts(), deadline=deadline, service=client.service))
+            latest_task = sections.create_task(client.latest_section(deadline=deadline))
+        sessions, sessions_error = sessions_task.result()
+        counts, counts_error = counts_task.result()
+        latest, latest_error = latest_task.result()
         labelled = (("Laufende Wiedergaben", sessions_error), ("Bibliotheken", counts_error), ("Neu hinzugefügt", latest_error))
         errors = [error for _, error in labelled if error is not None]
-        broken = next((e for e in errors if isinstance(e, AuthFailed)), None) or (errors[0] if len(errors) == len(labelled) else None)
+        broken = next((e for e in errors if isinstance(e, AuthFailed)), None)
+        if broken is None and sessions is None and counts is None and latest is None and errors:
+            broken = errors[0]
         if broken is not None:
             return self._failed(cfg, broken.state, _clean(broken, key), server_name=info.name, version=info.version)
         return Connection(
@@ -148,25 +169,40 @@ class JellyfinService:
 
     async def _load_bounded(self, cfg: ConnectionConfig, has_key: bool) -> Connection:
         try:
-            async with asyncio.timeout(CONNECTION_TIMEOUT_S):
-                return await self._load(cfg, has_key)
+            return await self._load(cfg, has_key)
         except TimeoutError:
             return self._failed(cfg, "unreachable", f"Jellyfin „{cfg.name}“ antwortet nicht (Zeitüberschreitung).")
 
     async def _connection(self, cfg: ConnectionConfig, *, refresh: bool) -> Connection:
+        if cfg.problem or cfg.base_url is None:
+            return self._failed(cfg, "error", cfg.problem or f"Die Adresse von {cfg.name} fehlt.")
+        requested_at = self._clock()
         try:
-            has_key = False if cfg.problem else await self._ctx.secrets.exists(key_label(cfg.name))
             lock = self._locks.setdefault(cfg.name, asyncio.Lock())
             async with lock:
+                current = await self._current_config(cfg.name)
+                if current is None:
+                    return self._failed(
+                        ConnectionConfig(cfg.name, None, False), "not_configured", f"Die Verbindung {cfg.name} wurde entfernt."
+                    )
+                cfg = current
+                if cfg.problem or cfg.base_url is None:
+                    return self._failed(cfg, "error", cfg.problem or f"Die Adresse von {cfg.name} fehlt.")
+                has_key = await self._ctx.secrets.exists(key_label(cfg.name))
                 fingerprint = (cfg, has_key, self._generation.get(cfg.name, 0))
                 entry = self._cache.get(cfg.name)
-                fresh = entry is not None and entry.fingerprint == fingerprint and entry.expires > self._clock()
-                # „Aktualisieren“ umgeht den Zwischenspeicher, aber nicht die Pause nach einem abgelehnten Schlüssel.
-                if entry is not None and fresh and (not refresh or entry.connection.state == "auth_failed"):
+                # Wartende Aktualisierungen teilen sich das gerade geladene Ergebnis.
+                if (
+                    entry is not None
+                    and entry.fingerprint == fingerprint
+                    and entry.expires > self._clock()
+                    and (not refresh or entry.connection.state == "auth_failed" or requested_at < entry.refresh_after)
+                ):
                     return entry.connection
                 connection = await self._load_bounded(cfg, has_key)
                 ttl = AUTH_FAILED_TTL_S if connection.state == "auth_failed" else CACHE_TTL_S
-                self._cache[cfg.name] = _Entry(fingerprint, self._clock() + ttl, connection)
+                loaded_at = self._clock()
+                self._cache[cfg.name] = _Entry(fingerprint, loaded_at + ttl, loaded_at + MIN_REFRESH_INTERVAL_S, connection)
                 return connection
         except Exception:  # eine Verbindung darf nie die ganze Antwort kippen
             logger.exception("Jellyfin %s: unerwarteter Fehler", cfg.name)
@@ -184,7 +220,7 @@ class JellyfinService:
         try:
             if not await self._ctx.secrets.exists(key_label(cfg.name)):
                 return bad(f"Für {cfg.name} fehlt der API-Schlüssel. {SETTINGS_HINT}")
-            key = await self.read_key(cfg.name)
+            key = await self.read_key(cfg)
             await self.client(cfg, key, total_timeout_s=TEST_TIMEOUT_S).system_info()
         except JellyfinError as exc:
             return bad(_clean(exc, key))

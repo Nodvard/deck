@@ -81,6 +81,7 @@ def test_healthy_df_reports_ok(system_ext, tmp_path):
     env = _fake_df(tmp_path, f"cat <<'X'\n{DF_WITH_NFS}X\n")
     out = subprocess.run(["bash", "-c", _scripts(system_ext)["SCRIPT"]], env=env, capture_output=True, text=True, timeout=25).stdout
     assert "@@dfstatus\nok" in out
+    assert "@@dfcomplete" in out
     assert "/dev/mapper/pve-root" in out
 
 
@@ -170,6 +171,7 @@ def test_rows_with_exit_1_for_one_unreadable_mount_still_count_as_ok(system_ext,
     env = _fake_df(tmp_path, f"echo 'df: /run/user/1000/doc: Operation not permitted' >&2\ncat <<'X'\n{DF_WITH_NFS}X\nexit 1\n")
     out = subprocess.run(["bash", "-c", _scripts(system_ext)["SCRIPT"]], env=env, capture_output=True, text=True, timeout=25).stdout
     assert "@@dfstatus\nok" in out and "/boot/efi" in out
+    assert "@@dfcomplete" not in out
 
 
 def test_warn_parser_carries_df_status(system_ext):

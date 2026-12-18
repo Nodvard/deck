@@ -24,6 +24,8 @@ NON_PUBLIC = tuple(ipaddress.ip_network(n) for n in (
     "::1/128", "fc00::/7", "fe80::/10"))
 _IGNORE_ENTRY = re.compile(r"[0-9a-fA-F:./]+")
 FIELDS = ("bantime", "findtime", "maxretry", "ignoreip", "jails", "deck_address", "available_jails", "sshd_backend")
+ADDRESS_MARKER = "@@deck-address="
+ADDRESS_COMMAND = ix.deck_address_command(f"\\n{ADDRESS_MARKER}%s\\n")
 
 
 def address(raw: str) -> str:
@@ -139,6 +141,7 @@ def read_command() -> str:
 
 
 def parse(output: str, peer: str) -> dict[str, Any]:
+    output = av.strip_terminal_control_sequences(output)
     parts = re.split(r"(?m)^@@([a-z]+)\n", output.replace("\r\n", "\n"))
     sections = dict(zip(parts[1::2], parts[2::2], strict=True))
     runtime = sections.get("runtime", "1").strip() == "1"
@@ -174,12 +177,16 @@ async def read(ctx: Any, host: Any, use: av.HelperUse | None = None) -> dict[str
     """Liest die Einstellungen. Ohne `use` legt das nie etwas auf dem Server ab."""
     use = use or av.HelperUse(root=getattr(host, "credential_username", None) == "root")
     with ctx.exec.read_access(host):
-        seen = await ctx.exec.run(host, ix.DECK_ADDRESS_COMMAND, timeout_s=15)
-    if seen.exit_code != 0 or not (seen.stdout or "").strip():
+        seen = await ctx.exec.run(host, ADDRESS_COMMAND, timeout_s=15, terminal_controls=True)
+    lines = av.strip_terminal_control_sequences(seen.stdout or "").splitlines()
+    peers = [line.removeprefix(ADDRESS_MARKER) for line in lines if line.startswith(ADDRESS_MARKER)]
+    if seen.exit_code != 0 or len(peers) != 1 or not peers[0]:
         raise ValueError(ix.DECK_ADDRESS_UNKNOWN)
-    peer = address(seen.stdout)
+    peer = address(peers[0])
     with ctx.exec.read_access(host):
-        result = await use.call(lambda cmd: ctx.exec.run(host, cmd, timeout_s=30), read_command(), READ_ARGS)
+        result = await use.call(
+            lambda cmd: ctx.exec.run(host, cmd, timeout_s=30, terminal_controls=True), read_command(), READ_ARGS,
+        )
     if result.exit_code != 0:
         output = av.helper_text((result.stdout or "") + (result.stderr or ""))
         raise ValueError(av.no_root_message(output) if av.NO_ROOT in output else output or "Fail2ban ist nicht lesbar.")

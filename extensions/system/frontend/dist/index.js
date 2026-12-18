@@ -46,7 +46,7 @@ var UNITLESS = /* @__PURE__ */ new Set([
   "zIndex",
   "zoom"
 ]);
-function styleRef(values, ref) {
+function styleOnlyRef(values) {
   let style;
   return (node) => {
     style?.remove();
@@ -67,13 +67,20 @@ function styleRef(values, ref) {
         declaration.setProperty(name, `${value}${unit}`);
       }
     }
+  };
+}
+function styleRef(values, ref) {
+  const apply = styleOnlyRef(values);
+  if (!ref) return apply;
+  return (node) => {
+    apply(node);
     if (typeof ref === "function") ref(node);
-    else if (ref) ref.current = node;
+    else ref.current = node;
   };
 }
 
 // src/SystemPage.tsx
-import { useCallback as useCallback3, useEffect as useEffect7, useMemo as useMemo3, useRef as useRef3, useState as useState6 } from "react";
+import { useCallback as useCallback3, useEffect as useEffect8, useMemo as useMemo3, useRef as useRef3, useState as useState7 } from "react";
 
 // ../../../frontend/src/lib/deckGlobal.ts
 var EVENT_PREFIX = "nodvard-deck:";
@@ -247,14 +254,24 @@ async function settleAction(proposal, options = {}) {
   if (action.status === "proposed" && id && options.approve !== false) {
     const risk = action.risk ?? options.risk;
     if (risk && deck().hasPermission(`actions.approve:${risk}`)) {
-      const approveRes = await authedFetch(`/actions/${id}/approve`, { method: "POST" });
+      const path = `/actions/${encodeURIComponent(id)}`;
+      const approveRes = await authedFetch(`${path}/approve`, { method: "POST", signal: options.signal });
       const approveBody = await readJson(approveRes);
-      if (!approveRes.ok) throw new Error(errorFromBody(approveBody, approveRes.status));
-      action = { ...action, ...approveBody };
-      approved = true;
+      if (approveRes.ok) {
+        action = { ...action, ...approveBody };
+        approved = true;
+        options.onApproved?.();
+      } else {
+        const current = approveRes.status === 409 ? await authedFetch(path, { signal: options.signal }) : null;
+        const state = current?.ok ? await readJson(current) : null;
+        if (!state?.status || state.status === "proposed") {
+          throw new Error(errorFromBody(approveBody, approveRes.status));
+        }
+        action = { ...action, ...state };
+      }
     }
   }
-  if (id && isActionRunning(action.status)) {
+  if (id && options.poll !== false && isActionRunning(action.status)) {
     try {
       action = await waitForAction(id, action, {
         signal: options.signal,
@@ -286,9 +303,6 @@ function useUnmountSignal() {
   }, []);
   return useRef(() => ref.current.signal).current;
 }
-
-// ../../_shared/frontend/src/links.tsx
-import { useEffect as useEffect2, useState } from "react";
 
 // ../../_shared/frontend/src/ui.tsx
 import { Fragment, jsx, jsxs } from "react/jsx-runtime";
@@ -408,7 +422,7 @@ function Field({ label, children, className = "" }) {
   ] });
 }
 
-// ../../_shared/frontend/src/links.tsx
+// ../../_shared/frontend/src/SettingsLink.tsx
 import { jsx as jsx2 } from "react/jsx-runtime";
 function SettingsLink({
   to,
@@ -421,7 +435,7 @@ function SettingsLink({
 }
 
 // ../../_shared/frontend/src/HostPicker.tsx
-import { useEffect as useEffect3, useMemo, useRef as useRef2, useState as useState2 } from "react";
+import { useEffect as useEffect2, useMemo, useRef as useRef2, useState } from "react";
 
 // ../../_shared/frontend/src/hostKind.tsx
 import { Fragment as Fragment2, jsx as jsx3, jsxs as jsxs2 } from "react/jsx-runtime";
@@ -584,10 +598,10 @@ function matches(host, query) {
   return [host.name, host.address, osLabel(host.os), host.hint, kind].some((v) => (v ?? "").toLowerCase().includes(q));
 }
 function HostPicker({ hosts, value, onChange, storageKey, label = "Server w\xE4hlen", searchFrom = DEFAULT_SEARCH_FROM, actions, gridClass, groupByKind = true }) {
-  const [query, setQuery] = useState2("");
-  const [open, setOpen] = useState2(false);
+  const [query, setQuery] = useState("");
+  const [open, setOpen] = useState(false);
   const preselected = useRef2(false);
-  useEffect3(() => {
+  useEffect2(() => {
     if (preselected.current || hosts === null || actions) return;
     preselected.current = true;
     if (value) return;
@@ -702,11 +716,11 @@ function LoadError({ what, error, onRetry, hint, compact = false }) {
 }
 
 // ../../_shared/frontend/src/location.ts
-import { useCallback, useEffect as useEffect4, useMemo as useMemo2, useState as useState3 } from "react";
+import { useCallback, useEffect as useEffect3, useMemo as useMemo2, useState as useState2 } from "react";
 function useUrlParams() {
-  const [search, setSearch] = useState3(() => window.location.search);
-  const [visits, setVisits] = useState3(0);
-  useEffect4(() => {
+  const [search, setSearch] = useState2(() => window.location.search);
+  const [visits, setVisits] = useState2(0);
+  useEffect3(() => {
     const sync = () => setSearch(window.location.search);
     const visit = () => {
       sync();
@@ -771,10 +785,10 @@ function dfFailedText(status) {
 }
 
 // src/LiveView.tsx
-import { useEffect as useEffect6, useState as useState5 } from "react";
+import { useEffect as useEffect5, useState as useState4 } from "react";
 
 // src/TempLimit.tsx
-import { useCallback as useCallback2, useEffect as useEffect5, useState as useState4 } from "react";
+import { useCallback as useCallback2, useEffect as useEffect4, useState as useState3 } from "react";
 import { jsx as jsx6, jsxs as jsxs5 } from "react/jsx-runtime";
 var TEMP_LIMIT_MIN = 40;
 var TEMP_LIMIT_MAX = 110;
@@ -788,11 +802,11 @@ function draftOf(limit) {
   return limit.own_c === null ? "" : String(limit.own_c);
 }
 function TempLimit({ hostId, onChanged }) {
-  const [limit, setLimit] = useState4(null);
-  const [loadError, setLoadError] = useState4(null);
-  const [draft, setDraft] = useState4("");
-  const [busy, setBusy] = useState4(false);
-  const [message, setMessage] = useState4(null);
+  const [limit, setLimit] = useState3(null);
+  const [loadError, setLoadError] = useState3(null);
+  const [draft, setDraft] = useState3("");
+  const [busy, setBusy] = useState3(false);
+  const [message, setMessage] = useState3(null);
   const canChange = deck().hasPermission("settings.write");
   const url = `/ext/system/hosts/${encodeURIComponent(hostId)}/temp-limit`;
   const load = useCallback2((isCurrent = () => true) => {
@@ -805,7 +819,7 @@ function TempLimit({ hostId, onChanged }) {
       if (isCurrent()) setLoadError(errorMessage(err));
     });
   }, [url]);
-  useEffect5(() => {
+  useEffect4(() => {
     let current = true;
     setLimit(null);
     setMessage(null);
@@ -948,21 +962,21 @@ function push(list, value) {
   return next.length > HISTORY ? next.slice(next.length - HISTORY) : next;
 }
 function LiveView({ hostId, fetchLive }) {
-  const [data, setData] = useState5(null);
-  const [error, setError] = useState5(null);
-  const [paused, setPaused] = useState5(false);
-  const [updatedAt, setUpdatedAt] = useState5(null);
-  const [history, setHistory] = useState5(EMPTY_HISTORY);
-  const [procSort, setProcSort] = useState5("cpu");
-  const [showVirtual, setShowVirtual] = useState5(false);
-  useEffect6(() => {
+  const [data, setData] = useState4(null);
+  const [error, setError] = useState4(null);
+  const [paused, setPaused] = useState4(false);
+  const [updatedAt, setUpdatedAt] = useState4(null);
+  const [history, setHistory] = useState4(EMPTY_HISTORY);
+  const [procSort, setProcSort] = useState4("cpu");
+  const [showVirtual, setShowVirtual] = useState4(false);
+  useEffect5(() => {
     setData(null);
     setError(null);
     setHistory(EMPTY_HISTORY);
     setUpdatedAt(null);
     setPaused(false);
   }, [hostId]);
-  useEffect6(() => {
+  useEffect5(() => {
     if (paused) return;
     let cancelled = false;
     let busy = false;
@@ -1292,8 +1306,206 @@ function LiveView({ hostId, fetchLive }) {
   ] });
 }
 
+// src/ServiceWatch.tsx
+import { useEffect as useEffect6, useState as useState5 } from "react";
+import { Fragment as Fragment5, jsx as jsx8, jsxs as jsxs7 } from "react/jsx-runtime";
+function ServiceWatch({ hostId, units }) {
+  const [config, setConfig] = useState5(null);
+  const [selected, setSelected] = useState5([]);
+  const [extra, setExtra] = useState5("");
+  const [busy, setBusy] = useState5(false);
+  const [error, setError] = useState5(null);
+  const [saved, setSaved] = useState5(false);
+  const [reload, setReload] = useState5(0);
+  const canChange = deck().hasPermission("settings.write");
+  const url = `/ext/system/hosts/${encodeURIComponent(hostId)}/service-watch`;
+  useEffect6(() => {
+    let current = true;
+    setConfig(null);
+    setError(null);
+    setSaved(false);
+    setExtra("");
+    fetchJson(url).then((out) => {
+      if (current) {
+        setConfig(out);
+        setSelected(out.units);
+      }
+    }).catch((err) => {
+      if (current) setError(errorMessage(err));
+    });
+    return () => {
+      current = false;
+    };
+  }, [url, reload]);
+  async function save() {
+    setBusy(true);
+    setError(null);
+    setSaved(false);
+    try {
+      const out = await fetchJson(url, {
+        method: "PUT",
+        body: JSON.stringify({ units: selected })
+      });
+      setConfig(out);
+      setSelected(out.units);
+      setSaved(true);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+  const available = [.../* @__PURE__ */ new Set([...units.filter((u) => u.endsWith(".service")), ...selected])].sort();
+  const validExtra = /^[A-Za-z0-9][A-Za-z0-9_.@:\\-]{0,246}\.service$/.test(extra.trim());
+  return /* @__PURE__ */ jsxs7("div", { className: "mt-4 text-sm", "data-testid": "service-watch", children: [
+    /* @__PURE__ */ jsx8("h4", { className: "font-semibold", children: "Dienste \xFCberwachen" }),
+    /* @__PURE__ */ jsx8("p", { className: "mt-1 text-xs opacity-70", children: "W\xE4hle nur Dienste aus, die immer laufen m\xFCssen. Deck meldet Ausfall und R\xFCckkehr. Auch ein bereits ausgefallener Dienst wird bei der ersten Pr\xFCfung gemeldet." }),
+    config && /* @__PURE__ */ jsxs7("p", { className: "mt-1 text-xs opacity-70", children: [
+      config.excluded && "Dieser Server ist in den Moduleinstellungen unter \u201EServer ohne Warnungen\u201C ausgeschlossen.",
+      !config.excluded && !config.enabled && "Die Dienstpr\xFCfung ist in den Moduleinstellungen ausgeschaltet.",
+      !config.excluded && config.enabled && `Pr\xFCfung alle ${config.interval_min} Minute(n). Im Wartungsfenster gibt es keinen Push. Bleibt ein Ausfall bestehen, meldet Deck ihn danach.`
+    ] }),
+    error && /* @__PURE__ */ jsx8(Notice, { kind: "error", text: error, onClose: () => setError(null) }),
+    saved && /* @__PURE__ */ jsx8(Notice, { kind: "ok", text: "Auswahl gespeichert.", onClose: () => setSaved(false) }),
+    !config && !error && /* @__PURE__ */ jsx8("p", { className: "mt-2 opacity-60", children: "Lade die Dienstauswahl \u2026" }),
+    !config && error && /* @__PURE__ */ jsx8(Button, { onClick: () => setReload((n) => n + 1), children: "Erneut versuchen" }),
+    config && /* @__PURE__ */ jsxs7(Fragment5, { children: [
+      /* @__PURE__ */ jsxs7("div", { className: "my-2 max-h-60 overflow-y-auto", children: [
+        available.map((unit) => /* @__PURE__ */ jsxs7("label", { className: "flex items-center gap-2 py-1", children: [
+          /* @__PURE__ */ jsx8(
+            "input",
+            {
+              type: "checkbox",
+              checked: selected.includes(unit),
+              disabled: !canChange || busy,
+              onChange: (e) => {
+                setSelected((value) => e.target.checked ? [...value, unit] : value.filter((u) => u !== unit));
+                setSaved(false);
+              }
+            }
+          ),
+          /* @__PURE__ */ jsx8("span", { className: "break-all", children: unit })
+        ] }, unit)),
+        available.length === 0 && /* @__PURE__ */ jsx8("p", { className: "opacity-60", children: "Noch keine Dienste ausgew\xE4hlt." })
+      ] }),
+      canChange && /* @__PURE__ */ jsxs7(Fragment5, { children: [
+        /* @__PURE__ */ jsxs7("div", { className: "flex flex-wrap items-end gap-2", children: [
+          /* @__PURE__ */ jsx8(Field, { label: "Weiterer Dienst", className: "min-w-0 flex-1", children: /* @__PURE__ */ jsx8(
+            "input",
+            {
+              value: extra,
+              disabled: busy,
+              placeholder: "nginx.service",
+              className: inputClass,
+              onChange: (e) => setExtra(e.target.value)
+            }
+          ) }),
+          /* @__PURE__ */ jsx8(Button, { disabled: busy || !validExtra || selected.length >= 50, onClick: () => {
+            setSelected((value) => [.../* @__PURE__ */ new Set([...value, extra.trim()])]);
+            setExtra("");
+            setSaved(false);
+          }, children: "Hinzuf\xFCgen" })
+        ] }),
+        /* @__PURE__ */ jsx8("p", { className: "my-2 text-xs opacity-60", children: "Ein gestoppter Dienst fehlt vielleicht in der Liste. Trage dann seinen Namen mit .service ein. H\xF6chstens 50 Dienste je Server." }),
+        /* @__PURE__ */ jsx8(Button, { variant: "primary", disabled: busy || selected.length > 50, onClick: () => void save(), children: busy ? "Speichert \u2026" : "Auswahl speichern" })
+      ] })
+    ] })
+  ] });
+}
+
+// src/AlarmRules.tsx
+import { useEffect as useEffect7, useState as useState6 } from "react";
+import { Fragment as Fragment6, jsx as jsx9, jsxs as jsxs8 } from "react/jsx-runtime";
+var labels = { cpu: "CPU", load: "Last je Kern", ram: "RAM", swap: "Swap" };
+function AlarmRules({ hostId }) {
+  const [scope, setScope] = useState6("host");
+  const [out, setOut] = useState6(null);
+  const [draft, setDraft] = useState6(null);
+  const [error, setError] = useState6(null);
+  const [message, setMessage] = useState6(null);
+  const [busy, setBusy] = useState6(false);
+  const [retry, setRetry] = useState6(0);
+  const canChange = deck().hasPermission("settings.write");
+  const url = scope === "all" ? "/ext/system/alarm-rules" : `/ext/system/hosts/${encodeURIComponent(hostId)}/alarm-rules`;
+  useEffect7(() => {
+    let current = true;
+    setOut(null);
+    setDraft(null);
+    setError(null);
+    setMessage(null);
+    fetchJson(url).then((value) => {
+      if (current) {
+        setOut(value);
+        setDraft(value.rules);
+      }
+    }).catch((err) => {
+      if (current) setError(errorMessage(err));
+    });
+    return () => {
+      current = false;
+    };
+  }, [url, retry]);
+  function change(metric, patch) {
+    setDraft((rules) => rules && { ...rules, [metric]: { ...rules[metric], ...patch } });
+    setMessage(null);
+  }
+  async function save(rules) {
+    setBusy(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const value = await fetchJson(url, { method: "PUT", body: JSON.stringify({ rules }) });
+      setOut(value);
+      setDraft(value.rules);
+      setMessage("Alarm-Regeln gespeichert.");
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+  const invalid = draft && Object.entries(draft).some(([metric, rule]) => !Number.isInteger(rule.threshold) || rule.threshold < 1 || rule.threshold > (metric === "load" ? 1e3 : 100) || !Number.isInteger(rule.duration_min) || rule.duration_min < 1 || rule.duration_min > 1440 || !Number.isInteger(rule.recovery) || rule.recovery < 0 || rule.recovery >= rule.threshold);
+  return /* @__PURE__ */ jsxs8("div", { className: "panel mb-6 p-3 text-sm", children: [
+    /* @__PURE__ */ jsx9(Field, { label: "Regeln bearbeiten f\xFCr", children: /* @__PURE__ */ jsxs8("select", { className: inputClass, value: scope, disabled: busy, onChange: (e) => setScope(e.target.value), children: [
+      /* @__PURE__ */ jsx9("option", { value: "host", children: "Diesen Server" }),
+      /* @__PURE__ */ jsx9("option", { value: "all", children: "Alle Server (Linux-Vorlage)" })
+    ] }) }),
+    /* @__PURE__ */ jsx9("p", { className: "my-2 text-xs opacity-70", children: "Die Grenze muss bei jeder Pr\xFCfung mindestens so lange erreicht sein wie angegeben. Fehlende Messwerte unterbrechen die Wartezeit. Last je Kern: 100 % bedeutet eine Last von 4 auf einem Server mit 4 Kernen. RAM z\xE4hlt ohne frei verf\xFCgbaren Zwischenspeicher. Ohne Swap entf\xE4llt die Swap-Regel. Bei Linux-Containern sind CPU und Last nicht verf\xFCgbar. Entwarnung kommt bei oder unter der Entwarnungsgrenze. Wartungsfenster halten Push-Meldungen zur\xFCck, der Verlauf bleibt sichtbar." }),
+    error && (out ? /* @__PURE__ */ jsx9(Notice, { kind: "error", text: error }) : /* @__PURE__ */ jsx9(LoadError, { compact: true, what: "Die Alarm-Regeln", error, onRetry: () => setRetry((n) => n + 1) })),
+    !out && !error && /* @__PURE__ */ jsx9("p", { children: "Lade die Alarm-Regeln \u2026" }),
+    out && draft && /* @__PURE__ */ jsxs8(Fragment6, { children: [
+      !out.enabled && /* @__PURE__ */ jsx9("p", { role: "status", children: "Die Alarm-Regeln sind in den Einstellungen von Server-Zustand ausgeschaltet." }),
+      /* @__PURE__ */ jsx9("p", { className: "mb-2", children: scope === "all" ? "Diese Vorlage gilt f\xFCr Server ohne eigene Regeln." : out.own ? "Dieser Server nutzt eigene Regeln." : "Dieser Server nutzt die Linux-Vorlage." }),
+      /* @__PURE__ */ jsx9("fieldset", { disabled: busy || !canChange, children: Object.keys(labels).map((metric) => {
+        const rule = draft[metric];
+        return /* @__PURE__ */ jsxs8("div", { className: "mb-3 flex flex-wrap items-end gap-2", children: [
+          /* @__PURE__ */ jsxs8("label", { className: "w-32", children: [
+            /* @__PURE__ */ jsx9("input", { type: "checkbox", checked: rule.enabled, onChange: (e) => change(metric, { enabled: e.target.checked }) }),
+            " ",
+            labels[metric]
+          ] }),
+          /* @__PURE__ */ jsx9(Field, { label: `${labels[metric]} Grenze (%)`, className: "w-36", children: /* @__PURE__ */ jsx9("input", { className: inputClass, type: "number", min: 1, max: metric === "load" ? 1e3 : 100, step: 1, value: Number.isNaN(rule.threshold) ? "" : rule.threshold, onChange: (e) => change(metric, { threshold: e.target.valueAsNumber }) }) }),
+          /* @__PURE__ */ jsx9(Field, { label: `${labels[metric]} Mindestdauer (Minuten)`, className: "w-44", children: /* @__PURE__ */ jsx9("input", { className: inputClass, type: "number", min: 1, max: 1440, step: 1, value: Number.isNaN(rule.duration_min) ? "" : rule.duration_min, onChange: (e) => change(metric, { duration_min: e.target.valueAsNumber }) }) }),
+          /* @__PURE__ */ jsx9(Field, { label: `${labels[metric]} Meldestufe`, className: "w-36", children: /* @__PURE__ */ jsxs8("select", { className: inputClass, value: rule.severity, onChange: (e) => change(metric, { severity: e.target.value }), children: [
+            /* @__PURE__ */ jsx9("option", { value: "info", children: "Info" }),
+            /* @__PURE__ */ jsx9("option", { value: "warning", children: "Warnung" }),
+            /* @__PURE__ */ jsx9("option", { value: "critical", children: "Kritisch" })
+          ] }) }),
+          /* @__PURE__ */ jsx9(Field, { label: `${labels[metric]} Entwarnung bis (%)`, className: "w-44", children: /* @__PURE__ */ jsx9("input", { className: inputClass, type: "number", min: 0, max: rule.threshold - 1, step: 1, value: Number.isNaN(rule.recovery) ? "" : rule.recovery, onChange: (e) => change(metric, { recovery: e.target.valueAsNumber }) }) })
+        ] }, metric);
+      }) }),
+      invalid && /* @__PURE__ */ jsx9("p", { role: "alert", children: "Bitte ganze Zahlen eingeben. Entwarnung muss unter der Alarmgrenze liegen. Mindestdauer: 1 bis 1440 Minuten." }),
+      canChange && /* @__PURE__ */ jsxs8("div", { className: "flex flex-wrap gap-2", children: [
+        /* @__PURE__ */ jsx9(Button, { variant: "primary", disabled: busy || !!invalid || JSON.stringify(draft) === JSON.stringify(out.rules), onClick: () => void save(draft), children: busy ? "Speichert \u2026" : "Alarm-Regeln speichern" }),
+        /* @__PURE__ */ jsx9(Button, { disabled: busy || scope === "host" && !out.own, onClick: () => void save(null), children: scope === "all" ? "Linux-Vorlage zur\xFCcksetzen" : "Linux-Vorlage nutzen" })
+      ] }),
+      message && /* @__PURE__ */ jsx9(Notice, { kind: "ok", text: message })
+    ] })
+  ] });
+}
+
 // src/SystemPage.tsx
-import { jsx as jsx8, jsxs as jsxs7 } from "react/jsx-runtime";
+import { jsx as jsx10, jsxs as jsxs9 } from "react/jsx-runtime";
 function tileState(row) {
   if (!row || row.tone === "neutral") return { extra: null, hint: null };
   const load = [
@@ -1306,19 +1518,19 @@ function tileState(row) {
 var TONE_TEXT = { good: "text-emerald-300", warn: "text-amber-300", danger: "text-red-300" };
 var TONE_BAR = { good: "bg-emerald-400/70", warn: "bg-amber-400/80", danger: "bg-red-400/80" };
 function Bar({ percent, tone }) {
-  return /* @__PURE__ */ jsx8("div", { className: "h-1.5 w-full overflow-hidden rounded bg-white/10", children: /* @__PURE__ */ jsx8("div", { className: `h-full ${TONE_BAR[tone] ?? TONE_BAR.good}`, ref: styleRef({ width: `${Math.min(100, Math.max(0, percent))}%` }) }) });
+  return /* @__PURE__ */ jsx10("div", { className: "h-1.5 w-full overflow-hidden rounded bg-white/10", children: /* @__PURE__ */ jsx10("div", { className: `h-full ${TONE_BAR[tone] ?? TONE_BAR.good}`, ref: styleRef({ width: `${Math.min(100, Math.max(0, percent))}%` }) }) });
 }
 function Stat({ label, value, sub, tone }) {
-  return /* @__PURE__ */ jsxs7("div", { className: "panel p-3", children: [
-    /* @__PURE__ */ jsx8("p", { className: "text-xs opacity-50", children: label }),
-    /* @__PURE__ */ jsx8("p", { className: `text-lg font-semibold tabular-nums ${tone && tone !== "good" ? TONE_TEXT[tone] ?? "" : ""}`, children: value }),
-    sub && /* @__PURE__ */ jsx8("p", { className: "text-xs opacity-60", children: sub })
+  return /* @__PURE__ */ jsxs9("div", { className: "panel p-3", children: [
+    /* @__PURE__ */ jsx10("p", { className: "text-xs opacity-50", children: label }),
+    /* @__PURE__ */ jsx10("p", { className: `text-lg font-semibold tabular-nums ${tone && tone !== "good" ? TONE_TEXT[tone] ?? "" : ""}`, children: value }),
+    sub && /* @__PURE__ */ jsx10("p", { className: "text-xs opacity-60", children: sub })
   ] });
 }
 function UnitRow({ unit, tone, canRestart, busy, onRestart }) {
-  return /* @__PURE__ */ jsxs7("li", { className: "flex items-center justify-between gap-2 py-0.5", children: [
-    /* @__PURE__ */ jsx8("span", { className: `break-words ${tone ?? ""}`, children: unit }),
-    canRestart && /* @__PURE__ */ jsx8(Button, { small: true, ariaLabel: `${unit} neu starten`, disabled: busy !== null, onClick: () => onRestart(unit), children: busy === unit ? "Startet neu \u2026" : "Neu starten" })
+  return /* @__PURE__ */ jsxs9("li", { className: "flex items-center justify-between gap-2 py-0.5", children: [
+    /* @__PURE__ */ jsx10("span", { className: `break-words ${tone ?? ""}`, children: unit }),
+    canRestart && /* @__PURE__ */ jsx10(Button, { small: true, ariaLabel: `${unit} neu starten`, disabled: busy !== null, onClick: () => onRestart(unit), children: busy === unit ? "Startet neu \u2026" : "Neu starten" })
   ] });
 }
 function InfoView({ info, canRestart, busyUnit, onRestart, onTempLimitChanged }) {
@@ -1329,8 +1541,8 @@ function InfoView({ info, canRestart, busyUnit, onRestart, onTempLimitChanged })
   const sshSecurity = info.ssh_security_updates ?? [];
   const load = info.load.map((l) => l.toFixed(2)).join(" / ");
   const restartable = new Set(info.restartable_units ?? []);
-  return /* @__PURE__ */ jsxs7("div", { "data-testid": "system-info", children: [
-    /* @__PURE__ */ jsxs7("p", { className: "mb-4 text-sm opacity-70", children: [
+  return /* @__PURE__ */ jsxs9("div", { "data-testid": "system-info", children: [
+    /* @__PURE__ */ jsxs9("p", { className: "mb-4 text-sm opacity-70", children: [
       info.os ?? "Linux",
       " \xB7 Kernel ",
       info.kernel ?? "?",
@@ -1339,10 +1551,10 @@ function InfoView({ info, canRestart, busyUnit, onRestart, onTempLimitChanged })
       " \xB7 Hostname ",
       info.hostname ?? "?"
     ] }),
-    info.findings.length > 0 ? /* @__PURE__ */ jsx8("ul", { className: "panel mb-4 divide-y divide-white/5 text-sm", "data-testid": "findings", children: info.findings.map((f) => /* @__PURE__ */ jsx8("li", { className: `px-3 py-2 ${TONE_TEXT[f.tone] ?? ""}`, children: f.text }, f.text)) }) : /* @__PURE__ */ jsx8("p", { className: "panel mb-4 px-3 py-2 text-sm text-emerald-300", "data-testid": "findings", children: "Alles in Ordnung \u2013 nichts braucht Aufmerksamkeit." }),
-    /* @__PURE__ */ jsxs7("div", { className: "mb-6 grid grid-cols-2 gap-3 lg:grid-cols-5", children: [
-      /* @__PURE__ */ jsx8(Stat, { label: "L\xE4uft seit", value: formatUptime(info.uptime_s) }),
-      /* @__PURE__ */ jsx8(
+    info.findings.length > 0 ? /* @__PURE__ */ jsx10("ul", { className: "panel mb-4 divide-y divide-white/5 text-sm", "data-testid": "findings", children: info.findings.map((f) => /* @__PURE__ */ jsx10("li", { className: `px-3 py-2 ${TONE_TEXT[f.tone] ?? ""}`, children: f.text }, f.text)) }) : /* @__PURE__ */ jsx10("p", { className: "panel mb-4 px-3 py-2 text-sm text-emerald-300", "data-testid": "findings", children: "Alles in Ordnung \u2013 nichts braucht Aufmerksamkeit." }),
+    /* @__PURE__ */ jsxs9("div", { className: "mb-6 grid grid-cols-2 gap-3 lg:grid-cols-5", children: [
+      /* @__PURE__ */ jsx10(Stat, { label: "L\xE4uft seit", value: formatUptime(info.uptime_s) }),
+      /* @__PURE__ */ jsx10(
         Stat,
         {
           label: "CPU",
@@ -1350,39 +1562,39 @@ function InfoView({ info, canRestart, busyUnit, onRestart, onTempLimitChanged })
           sub: `${info.cpus ?? "?"} Kerne${load ? ` \xB7 Last ${load}` : ""}`
         }
       ),
-      /* @__PURE__ */ jsx8(Stat, { label: "RAM", value: memPct != null ? `${memPct.toFixed(0)} %` : "?", sub: `${formatBytes(memUsed)} von ${formatBytes(info.mem_total)}` }),
-      /* @__PURE__ */ jsx8(Stat, { label: "Swap", value: swapPct != null ? `${swapPct.toFixed(0)} %` : "keiner", sub: info.swap_total ? `${formatBytes(info.swap_used)} von ${formatBytes(info.swap_total)}` : void 0 }),
-      /* @__PURE__ */ jsx8(Stat, { label: "Temperatur", value: info.temperature_c != null ? `${info.temperature_c.toFixed(0)} \xB0C` : "\u2013", tone: info.temperature_tone })
+      /* @__PURE__ */ jsx10(Stat, { label: "RAM", value: memPct != null ? `${memPct.toFixed(0)} %` : "?", sub: `${formatBytes(memUsed)} von ${formatBytes(info.mem_total)}` }),
+      /* @__PURE__ */ jsx10(Stat, { label: "Swap", value: swapPct != null ? `${swapPct.toFixed(0)} %` : "keiner", sub: info.swap_total ? `${formatBytes(info.swap_used)} von ${formatBytes(info.swap_total)}` : void 0 }),
+      /* @__PURE__ */ jsx10(Stat, { label: "Temperatur", value: info.temperature_c != null ? `${info.temperature_c.toFixed(0)} \xB0C` : "\u2013", tone: info.temperature_tone })
     ] }),
-    info.temperature_c != null && /* @__PURE__ */ jsx8("div", { className: "panel mb-6 p-3", children: /* @__PURE__ */ jsx8(TempLimit, { hostId: info.host.id, onChanged: onTempLimitChanged }) }),
-    /* @__PURE__ */ jsx8("h3", { className: "mb-2 text-sm font-semibold opacity-70", children: "Dateisysteme" }),
-    /* @__PURE__ */ jsxs7("table", { role: "table", className: `${CARD_TABLE} text-left mb-6 w-full text-sm`, "data-testid": "disks", children: [
-      /* @__PURE__ */ jsx8("thead", { role: "rowgroup", className: CARD_HEAD, children: /* @__PURE__ */ jsxs7("tr", { className: "border-b border-white/10 text-left text-xs opacity-60", children: [
-        /* @__PURE__ */ jsx8("th", { className: "py-1", children: "Einh\xE4ngepunkt" }),
-        /* @__PURE__ */ jsx8("th", { className: "py-1", children: "Ger\xE4t" }),
-        /* @__PURE__ */ jsx8("th", { className: "py-1 w-1/3", children: "Belegung" }),
-        /* @__PURE__ */ jsx8("th", { className: "py-1", children: "Frei" })
+    info.temperature_c != null && /* @__PURE__ */ jsx10("div", { className: "panel mb-6 p-3", children: /* @__PURE__ */ jsx10(TempLimit, { hostId: info.host.id, onChanged: onTempLimitChanged }) }),
+    /* @__PURE__ */ jsx10("h3", { className: "mb-2 text-sm font-semibold opacity-70", children: "Dateisysteme" }),
+    /* @__PURE__ */ jsxs9("table", { role: "table", className: `${CARD_TABLE} text-left mb-6 w-full text-sm`, "data-testid": "disks", children: [
+      /* @__PURE__ */ jsx10("thead", { role: "rowgroup", className: CARD_HEAD, children: /* @__PURE__ */ jsxs9("tr", { className: "border-b border-white/10 text-left text-xs opacity-60", children: [
+        /* @__PURE__ */ jsx10("th", { className: "py-1", children: "Einh\xE4ngepunkt" }),
+        /* @__PURE__ */ jsx10("th", { className: "py-1", children: "Ger\xE4t" }),
+        /* @__PURE__ */ jsx10("th", { className: "py-1 w-1/3", children: "Belegung" }),
+        /* @__PURE__ */ jsx10("th", { className: "py-1", children: "Frei" })
       ] }) }),
-      /* @__PURE__ */ jsx8("tbody", { role: "rowgroup", className: CARD_BODY, children: info.disks.map((d) => /* @__PURE__ */ jsxs7("tr", { role: "row", className: CARD_ROW, children: [
-        /* @__PURE__ */ jsx8("td", { role: "cell", className: `${CARD_CELL_PLAIN} min-w-0 [overflow-wrap:anywhere] py-1 sm:py-1.5 break-words`, children: d.mount }),
-        /* @__PURE__ */ jsxs7("td", { "data-label": "Ger\xE4t", role: "cell", className: `${CARD_CELL} min-w-0 [overflow-wrap:anywhere] py-1 sm:py-1.5 break-words opacity-70`, children: [
+      /* @__PURE__ */ jsx10("tbody", { role: "rowgroup", className: CARD_BODY, children: info.disks.map((d) => /* @__PURE__ */ jsxs9("tr", { role: "row", className: CARD_ROW, children: [
+        /* @__PURE__ */ jsx10("td", { role: "cell", className: `${CARD_CELL_PLAIN} min-w-0 [overflow-wrap:anywhere] py-1 sm:py-1.5 break-words`, children: d.mount }),
+        /* @__PURE__ */ jsxs9("td", { "data-label": "Ger\xE4t", role: "cell", className: `${CARD_CELL} min-w-0 [overflow-wrap:anywhere] py-1 sm:py-1.5 break-words opacity-70`, children: [
           d.device,
           " \xB7 ",
           d.fstype
         ] }),
-        /* @__PURE__ */ jsxs7("td", { "data-label": "Belegung", role: "cell", className: `${CARD_CELL} min-w-0 [overflow-wrap:anywhere] py-1 sm:py-1.5 sm:pr-4`, children: [
-          /* @__PURE__ */ jsxs7("div", { className: `mb-0.5 text-xs ${TONE_TEXT[d.tone] ?? ""}`, children: [
+        /* @__PURE__ */ jsxs9("td", { "data-label": "Belegung", role: "cell", className: `${CARD_CELL} min-w-0 [overflow-wrap:anywhere] py-1 sm:py-1.5 sm:pr-4`, children: [
+          /* @__PURE__ */ jsxs9("div", { className: `mb-0.5 text-xs ${TONE_TEXT[d.tone] ?? ""}`, children: [
             d.percent.toFixed(0),
             " % von ",
             formatBytes(d.size)
           ] }),
-          /* @__PURE__ */ jsx8(Bar, { percent: d.percent, tone: d.tone })
+          /* @__PURE__ */ jsx10(Bar, { percent: d.percent, tone: d.tone })
         ] }),
-        /* @__PURE__ */ jsx8("td", { "data-label": "Frei", role: "cell", className: `${CARD_CELL} min-w-0 [overflow-wrap:anywhere] py-1 sm:py-1.5 sm:whitespace-nowrap opacity-80`, children: formatBytes(d.available) })
+        /* @__PURE__ */ jsx10("td", { "data-label": "Frei", role: "cell", className: `${CARD_CELL} min-w-0 [overflow-wrap:anywhere] py-1 sm:py-1.5 sm:whitespace-nowrap opacity-80`, children: formatBytes(d.available) })
       ] }, `${d.device}${d.mount}`)) })
     ] }),
-    info.df_failed && /* @__PURE__ */ jsx8("p", { className: "-mt-4 mb-6 text-sm text-amber-300", "data-testid": "df-timeout", children: dfFailedText(info.df_status) }),
-    (info.network_mounts?.length ?? 0) > 0 && /* @__PURE__ */ jsx8("ul", { className: "-mt-4 mb-6 text-sm opacity-80", "data-testid": "network-mounts", children: info.network_mounts?.map((m) => /* @__PURE__ */ jsxs7("li", { children: [
+    info.df_failed && /* @__PURE__ */ jsx10("p", { className: "-mt-4 mb-6 text-sm text-amber-300", "data-testid": "df-timeout", children: dfFailedText(info.df_status) }),
+    (info.network_mounts?.length ?? 0) > 0 && /* @__PURE__ */ jsx10("ul", { className: "-mt-4 mb-6 text-sm opacity-80", "data-testid": "network-mounts", children: info.network_mounts?.map((m) => /* @__PURE__ */ jsxs9("li", { children: [
       m.mount,
       " \xB7 ",
       m.device,
@@ -1390,34 +1602,36 @@ function InfoView({ info, canRestart, busyUnit, onRestart, onTempLimitChanged })
       m.fstype,
       ": Netzlaufwerk, Belegung nicht gemessen"
     ] }, m.mount)) }),
-    /* @__PURE__ */ jsxs7("div", { className: "grid gap-6 lg:grid-cols-2", children: [
-      /* @__PURE__ */ jsxs7("div", { children: [
-        /* @__PURE__ */ jsx8("h3", { className: "mb-2 text-sm font-semibold opacity-70", children: "Dienste" }),
-        info.failed_units.length === 0 ? /* @__PURE__ */ jsx8("p", { className: "text-sm opacity-70", children: "Keine fehlgeschlagenen systemd-Dienste." }) : /* @__PURE__ */ jsx8("ul", { className: "text-sm", "data-testid": "failed-units", children: info.failed_units.map((u) => /* @__PURE__ */ jsx8(UnitRow, { unit: u, tone: "text-red-300", canRestart: canRestart && restartable.has(u), busy: busyUnit, onRestart }, u)) }),
-        (info.running_units?.length ?? 0) > 0 && /* @__PURE__ */ jsxs7("details", { className: "mt-3", "data-testid": "running-units", children: [
-          /* @__PURE__ */ jsxs7("summary", { className: "cursor-pointer text-sm", children: [
+    /* @__PURE__ */ jsxs9("div", { className: "grid gap-6 lg:grid-cols-2", children: [
+      /* @__PURE__ */ jsxs9("div", { children: [
+        /* @__PURE__ */ jsx10("h3", { className: "mb-2 text-sm font-semibold opacity-70", children: "Dienste" }),
+        /* @__PURE__ */ jsx10(ServiceWatch, { hostId: info.host.id, units: [...info.failed_units, ...info.running_units ?? []] }, info.host.id),
+        info.failed_units.length === 0 ? /* @__PURE__ */ jsx10("p", { className: "text-sm opacity-70", children: "Keine fehlgeschlagenen systemd-Dienste." }) : /* @__PURE__ */ jsx10("ul", { className: "text-sm", "data-testid": "failed-units", children: info.failed_units.map((u) => /* @__PURE__ */ jsx10(UnitRow, { unit: u, tone: "text-red-300", canRestart: canRestart && restartable.has(u), busy: busyUnit, onRestart }, u)) }),
+        (info.running_units?.length ?? 0) > 0 && /* @__PURE__ */ jsxs9("details", { className: "mt-3", "data-testid": "running-units", children: [
+          /* @__PURE__ */ jsxs9("summary", { className: "cursor-pointer text-sm", children: [
             info.running_units?.length,
             " laufende Dienste"
           ] }),
-          /* @__PURE__ */ jsx8("ul", { className: "mt-1 max-h-72 overflow-y-auto text-xs opacity-90", children: info.running_units?.map((u) => /* @__PURE__ */ jsx8(UnitRow, { unit: u, canRestart: canRestart && restartable.has(u), busy: busyUnit, onRestart }, u)) })
+          /* @__PURE__ */ jsx10("ul", { className: "mt-1 max-h-72 overflow-y-auto text-xs opacity-90", children: info.running_units?.map((u) => /* @__PURE__ */ jsx10(UnitRow, { unit: u, canRestart: canRestart && restartable.has(u), busy: busyUnit, onRestart }, u)) })
         ] })
       ] }),
-      /* @__PURE__ */ jsxs7("div", { children: [
-        /* @__PURE__ */ jsx8("h3", { className: "mb-2 text-sm font-semibold opacity-70", children: "Updates" }),
-        info.updates_error ? /* @__PURE__ */ jsx8("p", { className: "text-sm text-amber-300", children: info.updates_error }) : info.updates == null ? /* @__PURE__ */ jsx8("p", { className: "text-sm opacity-70", children: "Paketverwaltung nicht unterst\xFCtzt (nur apt)." }) : info.updates.length === 0 ? /* @__PURE__ */ jsx8("p", { className: "text-sm opacity-70", children: sshSecurity.length > 0 ? "Proxmox meldet keine offenen Updates." : "Auf dem neuesten Stand (laut letzter Paketlisten-Aktualisierung)." }) : /* @__PURE__ */ jsxs7("details", { "data-testid": "updates", children: [
-          /* @__PURE__ */ jsxs7("summary", { className: "cursor-pointer text-sm", children: [
+      /* @__PURE__ */ jsxs9("div", { children: [
+        /* @__PURE__ */ jsx10("h3", { className: "mb-2 text-sm font-semibold opacity-70", children: "Updates" }),
+        info.updates_error && /* @__PURE__ */ jsx10("p", { className: "text-sm text-amber-300", children: info.updates_error }),
+        info.updates_error && !info.updates?.length ? null : info.updates == null ? /* @__PURE__ */ jsx10("p", { className: "text-sm opacity-70", children: "Paketverwaltung nicht unterst\xFCtzt (nur apt)." }) : info.updates.length === 0 ? /* @__PURE__ */ jsx10("p", { className: "text-sm opacity-70", children: sshSecurity.length > 0 ? "Proxmox meldet keine offenen Updates." : "Auf dem neuesten Stand (laut letzter Paketlisten-Aktualisierung)." }) : /* @__PURE__ */ jsxs9("details", { "data-testid": "updates", children: [
+          /* @__PURE__ */ jsxs9("summary", { className: "cursor-pointer text-sm", children: [
             info.updates.length,
             " Update(s) ausstehend",
             security ? `, davon ${security} Sicherheits-Update(s)` : ""
           ] }),
-          /* @__PURE__ */ jsx8("ul", { className: "mt-1 columns-2 text-xs opacity-80", children: info.updates.map((u) => /* @__PURE__ */ jsx8("li", { className: `break-words ${u.security ? "text-amber-300" : ""}`, children: u.package }, u.package)) })
+          /* @__PURE__ */ jsx10("ul", { className: "mt-1 columns-2 text-xs opacity-80", children: info.updates.map((u) => /* @__PURE__ */ jsx10("li", { className: `break-words ${u.security ? "text-amber-300" : ""}`, children: u.package }, u.package)) })
         ] }),
-        info.updates_source === "ssh" && /* @__PURE__ */ jsx8("p", { className: "mt-1 text-xs opacity-70", children: "Quelle: SSH" }),
-        sshSecurity.length > 0 && /* @__PURE__ */ jsxs7("details", { className: "mt-2 text-sm text-amber-300", children: [
-          /* @__PURE__ */ jsx8("summary", { className: "cursor-pointer", children: "Sicherheits-Updates laut SSH" }),
-          /* @__PURE__ */ jsx8("ul", { className: "mt-1 columns-2 break-words text-xs", children: sshSecurity.map((name) => /* @__PURE__ */ jsx8("li", { children: name }, name)) })
+        info.updates_source === "ssh" && /* @__PURE__ */ jsx10("p", { className: "mt-1 text-xs opacity-70", children: "Quelle: SSH" }),
+        sshSecurity.length > 0 && /* @__PURE__ */ jsxs9("details", { className: "mt-2 text-sm text-amber-300", children: [
+          /* @__PURE__ */ jsx10("summary", { className: "cursor-pointer", children: "Sicherheits-Updates laut SSH" }),
+          /* @__PURE__ */ jsx10("ul", { className: "mt-1 columns-2 break-words text-xs", children: sshSecurity.map((name) => /* @__PURE__ */ jsx10("li", { children: name }, name)) })
         ] }),
-        info.reboot_required && /* @__PURE__ */ jsx8("p", { className: "mt-2 text-sm text-amber-300", children: "Neustart n\xF6tig, damit installierte Updates greifen." })
+        info.reboot_required && /* @__PURE__ */ jsx10("p", { className: "mt-2 text-sm text-amber-300", children: "Neustart n\xF6tig, damit installierte Updates greifen." })
       ] })
     ] })
   ] });
@@ -1425,16 +1639,17 @@ function InfoView({ info, canRestart, busyUnit, onRestart, onTempLimitChanged })
 function SystemPage() {
   const [urlParams, updateUrl] = useUrlParams();
   const hostId = urlParams.get("host") || null;
-  const [hosts, setHosts] = useState6(null);
-  const [hostsError, setHostsError] = useState6(null);
-  const [health, setHealth] = useState6({});
-  const [connections, setConnections] = useState6({});
-  const [info, setInfo] = useState6(null);
-  const [error, setError] = useState6(null);
-  const [loading, setLoading] = useState6(false);
-  const [tab, setTab] = useState6("live");
-  const [busy, setBusy] = useState6(null);
-  const [message, setMessage] = useState6(null);
+  const [hosts, setHosts] = useState7(null);
+  const [hostsError, setHostsError] = useState7(null);
+  const [health, setHealth] = useState7({});
+  const [connections, setConnections] = useState7({});
+  const [info, setInfo] = useState7(null);
+  const [error, setError] = useState7(null);
+  const [loading, setLoading] = useState7(false);
+  const [tab, setTab] = useState7("live");
+  const [showRules, setShowRules] = useState7(false);
+  const [busy, setBusy] = useState7(null);
+  const [message, setMessage] = useState7(null);
   const unmountSignal = useUnmountSignal();
   const canRestart = deck().hasPermission("hosts.execute");
   const requests = useRef3({});
@@ -1468,7 +1683,7 @@ function SystemPage() {
       setHostsError(errorMessage(err));
     });
   }, []);
-  useEffect7(() => {
+  useEffect8(() => {
     loadHosts();
     authedFetch("/ext/system/widgets/health").then((res) => res.ok ? res.json() : null).then((body) => {
       if (body && Array.isArray(body.data)) setHealth(Object.fromEntries(body.data.map((r) => [r.host_id, r])));
@@ -1489,7 +1704,7 @@ function SystemPage() {
       setLoading(false);
     }
   }, [query]);
-  useEffect7(() => {
+  useEffect8(() => {
     setInfo(null);
     if (hostId && tab === "info") void load(hostId);
   }, [hostId, tab, load]);
@@ -1508,7 +1723,7 @@ function SystemPage() {
     }),
     [hosts, health, connections]
   );
-  useEffect7(() => {
+  useEffect8(() => {
     setMessage(null);
   }, [hostId]);
   async function restartUnit(unit) {
@@ -1541,13 +1756,13 @@ function SystemPage() {
       if (hostIdRef.current === hostId && tabRef.current === "info") void load(hostId);
     }
   }
-  return /* @__PURE__ */ jsxs7("div", { className: "p-4 sm:p-6", children: [
-    /* @__PURE__ */ jsxs7("div", { className: "mb-4 flex flex-wrap items-center gap-3", children: [
-      /* @__PURE__ */ jsxs7("h2", { className: "text-2xl font-semibold tracking-tight", children: [
+  return /* @__PURE__ */ jsxs9("div", { className: "p-4 sm:p-6", children: [
+    /* @__PURE__ */ jsxs9("div", { className: "mb-4 flex flex-wrap items-center gap-3", children: [
+      /* @__PURE__ */ jsxs9("h2", { className: "text-2xl font-semibold tracking-tight", children: [
         "Server-Zustand",
         hostName ? `: ${hostName}` : ""
       ] }),
-      hostId && /* @__PURE__ */ jsx8("div", { className: "flex overflow-hidden rounded-lg border border-white/10 text-xs", role: "tablist", "aria-label": "Ansicht", children: [["live", "Live"], ["info", "Zustand & Updates"]].map(([key, label]) => /* @__PURE__ */ jsx8(
+      hostId && /* @__PURE__ */ jsx10("div", { className: "flex overflow-hidden rounded-lg border border-white/10 text-xs", role: "tablist", "aria-label": "Ansicht", children: [["live", "Live"], ["info", "Zustand & Updates"]].map(([key, label]) => /* @__PURE__ */ jsx10(
         "button",
         {
           type: "button",
@@ -1559,28 +1774,32 @@ function SystemPage() {
         },
         key
       )) }),
-      hostId && tab === "info" && /* @__PURE__ */ jsx8("button", { type: "button", onClick: () => void load(hostId), disabled: loading, className: "rounded bg-white/10 px-2 py-1 text-xs hover:bg-white/20 disabled:opacity-40", children: loading ? "Frage ab \u2026" : "Aktualisieren" })
+      hostId && tab === "info" && /* @__PURE__ */ jsx10("button", { type: "button", onClick: () => void load(hostId), disabled: loading, className: "rounded bg-white/10 px-2 py-1 text-xs hover:bg-white/20 disabled:opacity-40", children: loading ? "Frage ab \u2026" : "Aktualisieren" })
     ] }),
-    hostsError && /* @__PURE__ */ jsx8(LoadError, { what: "Die Server-Liste", error: hostsError, onRetry: loadHosts }),
-    !hostId && hosts !== null && hosts.length > 0 && /* @__PURE__ */ jsx8("p", { className: "mb-2 text-sm opacity-60", children: "Einen Linux-Server w\xE4hlen \u2013 oder auf dessen Server-Seite die Kachel \u201EServer-Zustand\u201C \xF6ffnen." }),
-    (hosts === null || hosts.length > 0) && /* @__PURE__ */ jsx8("div", { className: "mb-4", children: /* @__PURE__ */ jsx8(HostPicker, { hosts: tiles, value: hostId, onChange: (id) => updateUrl({ host: id }), storageKey: "system" }) }),
-    !hostId && hosts !== null && hosts.length === 0 && !hostsError && /* @__PURE__ */ jsx8(
+    hostsError && /* @__PURE__ */ jsx10(LoadError, { what: "Die Server-Liste", error: hostsError, onRetry: loadHosts }),
+    !hostId && hosts !== null && hosts.length > 0 && /* @__PURE__ */ jsx10("p", { className: "mb-2 text-sm opacity-60", children: "Einen Linux-Server w\xE4hlen \u2013 oder auf dessen Server-Seite die Kachel \u201EServer-Zustand\u201C \xF6ffnen." }),
+    (hosts === null || hosts.length > 0) && /* @__PURE__ */ jsx10("div", { className: "mb-4", children: /* @__PURE__ */ jsx10(HostPicker, { hosts: tiles, value: hostId, onChange: (id) => updateUrl({ host: id }), storageKey: "system" }) }),
+    !hostId && hosts !== null && hosts.length === 0 && !hostsError && /* @__PURE__ */ jsx10(
       EmptyState,
       {
         icon: "eye",
         title: "Noch kein Linux-Server",
         text: "Lege unter Server & Zug\xE4nge einen Linux-Server mit SSH-Zugang an. Dann siehst du hier seine Auslastung, Dienste und Updates.",
-        action: /* @__PURE__ */ jsx8(SettingsLink, { to: "/settings/hosts", permission: "hosts.write", children: "Server & Zug\xE4nge \xF6ffnen" })
+        action: /* @__PURE__ */ jsx10(SettingsLink, { to: "/settings/hosts", permission: "hosts.write", children: "Server & Zug\xE4nge \xF6ffnen" })
       }
     ),
-    hostId && tab === "live" && /* @__PURE__ */ jsx8(LiveView, { hostId, fetchLive }),
-    tab === "info" && error && /* @__PURE__ */ jsxs7("p", { className: "text-sm text-red-400", children: [
+    hostId && tab === "live" && /* @__PURE__ */ jsx10(LiveView, { hostId, fetchLive }),
+    hostId && /* @__PURE__ */ jsxs9("div", { className: "my-3", children: [
+      /* @__PURE__ */ jsx10("button", { type: "button", className: "rounded bg-white/10 px-3 py-2 text-sm", "aria-expanded": showRules, onClick: () => setShowRules((shown) => !shown), children: "Alarm-Regeln" }),
+      showRules && /* @__PURE__ */ jsx10(AlarmRules, { hostId }, hostId)
+    ] }),
+    tab === "info" && error && /* @__PURE__ */ jsxs9("p", { className: "text-sm text-red-400", children: [
       "Fehler: ",
       error
     ] }),
-    hostId && tab === "info" && loading && !info && /* @__PURE__ */ jsx8("p", { className: "text-sm opacity-60", children: "Frage den Server ab \u2026 (dauert gut eine Sekunde, die CPU-Last wird \xFCber 1 s gemessen)" }),
-    tab === "info" && message && /* @__PURE__ */ jsx8(Notice, { kind: message.kind, text: message.text, onClose: () => setMessage(null) }),
-    tab === "info" && info && /* @__PURE__ */ jsx8(InfoView, { info, canRestart, busyUnit, onRestart: (u) => void restartUnit(u), onTempLimitChanged: () => void load(info.host.id) })
+    hostId && tab === "info" && loading && !info && /* @__PURE__ */ jsx10("p", { className: "text-sm opacity-60", children: "Frage den Server ab \u2026 (dauert gut eine Sekunde, die CPU-Last wird \xFCber 1 s gemessen)" }),
+    tab === "info" && message && /* @__PURE__ */ jsx10(Notice, { kind: message.kind, text: message.text, onClose: () => setMessage(null) }),
+    tab === "info" && info && /* @__PURE__ */ jsx10(InfoView, { info, canRestart, busyUnit, onRestart: (u) => void restartUnit(u), onTempLimitChanged: () => void load(info.host.id) })
   ] });
 }
 export {

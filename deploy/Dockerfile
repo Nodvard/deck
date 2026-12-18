@@ -10,7 +10,7 @@
 #
 #   docker buildx build -f deploy/Dockerfile --build-arg NODVARD_DECK_EXTENSIONS=docker -t nodvard-docker:test .
 #
-# Multi-Arch ohne Sonderfälle im Code: `python:3.12-slim` und `node:22-slim` liefern
+# Multi-Arch ohne Sonderfälle im Code: `python:3.12-slim` und `node:22.23.5-slim` liefern
 # beide Ziel-Architekturen (linux/arm64 für den Pi, linux/amd64 für x86-Rechner, D-10), und
 # keine Backend-Abhängigkeit (siehe backend/pyproject.toml) braucht eine Kompilierung
 # ohne vorgefertigtes Wheel für eine der beiden.
@@ -22,8 +22,9 @@
 # architekturunabhängig -- diese Stufe auf der BUILD-Maschine nativ laufen zu lassen
 # (statt sie für arm64 zu emulieren) beschleunigt einen Cross-Build für den Pi
 # erheblich. Nur die Python-Laufzeitstufe unten braucht die Ziel-Architektur wirklich.
-FROM --platform=$BUILDPLATFORM node:22-slim AS frontend-build
+FROM --platform=$BUILDPLATFORM node:22.23.5-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS frontend-build
 WORKDIR /src
+RUN node --version && npm --version
 
 COPY frontend/package.json frontend/package-lock.json* frontend/
 RUN cd frontend && npm ci
@@ -45,10 +46,7 @@ COPY sdk/python/tests/vectors/ sdk/python/tests/vectors/
 COPY deploy/updater/tests/vectors/ deploy/updater/tests/vectors/
 RUN cd frontend && npm run build
 
-# Extension-Frontend-Bundles sind laut .gitignore committete Fixtures (keine
-# eigene CI) -- hier trotzdem frisch gebaut, weil das Docker-Image bewusst nicht von
-# "hat jemand vor dem Commit an node build.mjs gedacht" abhängen soll. Kein Fehler,
-# wenn eine Extension kein frontend/ hat (nicht jede Extension hat eine eigene Seite).
+# Erweiterungsbundles für das Image frisch bauen.
 RUN for build_script in extensions/*/frontend/build.mjs; do \
       [ -f "$build_script" ] && node "$build_script"; \
     done; true
@@ -60,7 +58,12 @@ FROM python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805b
 
 # Kein root-Prozess für den Anwendungscode. Feste UID/GID (nicht `useradd` ohne -u/-g)
 # für reproduzierbare Ownership -- relevant für den Volume-Trick unten.
-RUN groupadd --gid 1000 lattice && useradd --uid 1000 --gid lattice --no-create-home --shell /usr/sbin/nologin lattice
+# `lattice` ist ein zweiter Name für dieselbe Nummer, damit ältere Anleitungen mit dem alten Namen weiter gehen.
+# Er steht in /etc/passwd hinter `nodvard-deck`, so zeigen `id` und `ps` den neuen Namen.
+RUN groupadd --gid 1000 nodvard-deck \
+    && useradd --uid 1000 --gid nodvard-deck --no-create-home --shell /usr/sbin/nologin nodvard-deck \
+    && groupadd --non-unique --gid 1000 lattice \
+    && useradd --non-unique --uid 1000 --gid 1000 --no-create-home --shell /usr/sbin/nologin lattice
 
 WORKDIR /app
 # Bewusst NUR die neuen Namen. Alte Namen zusätzlich im Image würden den Rückweg aufs
@@ -130,18 +133,18 @@ COPY --from=frontend-build /src/frontend/dist ./frontend/dist
 COPY THIRD_PARTY_LICENSES /app/THIRD_PARTY_LICENSES
 COPY LICENSE /app/LICENSE
 
-# Nur der Datenordner gehört `lattice`. Code, Erweiterungen und Oberfläche bleiben root-eigen und für
-# andere nur lesbar: Wer als `lattice` Code ausführt (Fehler in einer Erweiterung oder Abhängigkeit), kann
+# Nur der Datenordner gehört `nodvard-deck`. Code, Erweiterungen und Oberfläche bleiben root-eigen und für
+# andere nur lesbar: Wer als `nodvard-deck` Code ausführt (Fehler in einer Erweiterung oder Abhängigkeit), kann
 # unter /app nichts ablegen -- und so nichts einschleusen, das später als root startet (Healthcheck,
-# `docker compose exec`). `/app` selbst ist ebenfalls root-eigen: sonst könnte `lattice` dort z. B. ein Paket
+# `docker compose exec`). `/app` selbst ist ebenfalls root-eigen: sonst könnte `nodvard-deck` dort z. B. ein Paket
 # `http/` anlegen, das ein als root gestartetes Python statt des echten lädt. Vorher werden die
-# Erweiterungen und die Migrationen (lädt Alembic bei jedem Start) einmal übersetzt, weil `lattice` zur
+# Erweiterungen und die Migrationen (lädt Alembic bei jedem Start) einmal übersetzt, weil `nodvard-deck` zur
 # Laufzeit keine `__pycache__`-Ordner mehr anlegen darf; sonst übersetzt Python sie bei jedem Start neu.
 RUN python -m compileall -q /app/extensions /app/backend/migrations || true
 RUN mkdir -p /app/data \
     && chown -R root:root /app \
     && chmod -R go+rX,go-w /app \
-    && chown lattice:lattice /app/data \
+    && chown nodvard-deck:nodvard-deck /app/data \
     && chmod 700 /app/data
 # Docker initialisiert ein frisches BENANNTES Volume aus dem Inhalt (inkl. Ownership)
 # des Image-Pfads, an dem es zum ersten Mal gemountet wird -- deshalb reicht dieses
@@ -150,14 +153,14 @@ VOLUME /app/data
 
 # Ohne diesen Entrypoint startet uvicorn gegen ein unmigriertes Volume und stirbt sofort mit
 # "no such table: roles" -- siehe entrypoint.sh für die volle Begründung. Root-eigen;
-# world-readable/-executable reicht, der `lattice`-Nutzer braucht keinen Schreibzugriff darauf.
+# world-readable/-executable reicht, der Benutzer `nodvard-deck` braucht keinen Schreibzugriff darauf.
 #
 # Warum `chmod 755` statt `chmod +x`: `chmod +x`
 # (relativ, ohne u/g/o) ADDIERT nur das Execute-Bit auf die vorhandenen Rechte --
 # welche Rechte die kopierte Datei tatsächlich mitbringt, hängt vom Build-Kontext
 # ab (z. B. per `git archive | tar -x` auf einen Pi übertragen: andere Bit-Ausgangslage
 # als beim direkten Docker-Desktop-Build auf Windows). Mögliches Ergebnis: `rwxrwx--x`
-# -- für den `lattice`-Prozess (weder Owner noch Gruppe) bleibt nicht einmal Lesen
+# -- für den Prozess von `nodvard-deck` (weder Owner noch Gruppe) bleibt nicht einmal Lesen
 # erlaubt, `/bin/sh` kann das Skript nicht öffnen. `chmod 755` (absolut) setzt
 # die Rechte unabhängig vom Ausgangszustand fest, statt sie relativ draufzusatteln.
 COPY deploy/entrypoint.sh /entrypoint.sh
@@ -181,6 +184,8 @@ COPY --chmod=755 deploy/start.sh /usr/local/bin/nodvard-deck-start
 ARG VERSION=""
 ARG IMAGE=""
 ARG EDITION=""
+LABEL org.opencontainers.image.url="https://nodvard.com" \
+      org.opencontainers.image.documentation="https://github.com/nodvard/deck/blob/main/docs/README.md"
 RUN python -m nodvard_deck.image_info /app/image-info.json
 
 USER 0:0

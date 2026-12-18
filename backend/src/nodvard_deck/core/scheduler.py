@@ -10,12 +10,13 @@ from typing import Any
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from nodvard_sdk import Actor
-from nodvard_sdk.context import _JOB_ACTOR, _JOB_SHUTDOWN_CHECK, _JOB_TRIGGER
+from nodvard_sdk.context import _JOB_ACTOR, _JOB_LOG, _JOB_SHUTDOWN_CHECK, _JOB_TRIGGER
 from nodvard_sdk.errors import NodvardError
 
 from ..db import utcnow
 from ..db.session import session_scope
 from ..models import Job, JobRun
+from ..services import audit as audit_service
 from ..services import jobs as jobs_service
 from . import known_actors
 from .action_output import OUTPUT_PERMISSION
@@ -157,9 +158,18 @@ class SchedulerService:
     ) -> str:
         from .ws_hub import get_ws_hub
 
+        actor = _JOB_ACTOR.get() if trigger_kind == "manual" else None
         async with session_scope() as session:
-            run = await jobs_service.create_run(session, job_id=job_id, ext_id=ext_id, trigger=trigger_kind)
+            run = await jobs_service.create_run(
+                session, job_id=job_id, ext_id=ext_id, trigger=trigger_kind,
+                actor=actor.model_dump(mode="json") if actor else None,
+            )
             run_id = run.id
+            if actor is not None:
+                await audit_service.log(
+                    session, actor_type=actor.type.value, actor_id=actor.id, action="job.run.started", outcome="success",
+                    target_type="job_run", target_id=run_id, detail={"job_id": job_id, "ext_id": ext_id},
+                )
 
         hub = get_ws_hub()
         lines = [f"[{utcnow().isoformat()}] gestartet (trigger={trigger_kind}, Parameter: {_param_names(params)})"]
@@ -217,9 +227,11 @@ class SchedulerService:
         # nach Zeitplan oder von Hand läuft.
         token = _JOB_TRIGGER.set(trigger_kind)
         shutdown_token = _JOB_SHUTDOWN_CHECK.set(lambda: self._stopping)
+        log_token = _JOB_LOG.set(lambda message: lines.append(f"[{utcnow().isoformat()}] {message}"))
         try:
             task: asyncio.Task = asyncio.ensure_future(handler(**params))
         finally:
+            _JOB_LOG.reset(log_token)
             _JOB_SHUTDOWN_CHECK.reset(shutdown_token)
             _JOB_TRIGGER.reset(token)
         self._running_tasks[run_id] = task

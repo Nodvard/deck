@@ -11,11 +11,11 @@ Was passiert (alles oder nichts – vorher wird alles geprüft, erst dann geschr
    heutigen Datum (oder `--date`) und optional `--title`.
 2. Die Bruchstücke werden gelöscht (die README.md bleibt).
 3. Die Versionsnummer wird an allen Stellen angehoben: `backend/src/nodvard_deck/version.py`,
-   `deploy/nodvard-dock/compose.yml`,
    `backend/pyproject.toml`, `frontend/package.json`, die beiden Wurzel-Einträge in
    `frontend/package-lock.json` (sonst zeigt der nächste `npm install` einen Unterschied) und die
-   Version des Update-Helfers (`deploy/updater/nodvard_deck_updater/__init__.py`, er wird mit jedem
-   Release zusammen gebaut und meldet dieselbe Nummer wie das Dashboard).
+   Version des Update-Helfers (`deploy/updater/nodvard_deck_updater/__init__.py`) sowie den
+   Standard-Tag der Dock-Installationsvorlage (`deploy/nodvard-dock/compose.yml`).
+   Auch Dockerfile, Egg und beide Anleitungen für Pelican werden angehoben.
 4. `docs/release-notes/dock-<version>.md` wird aus den passenden Einträgen erzeugt.
    Vorhandene Dock-Release-Notes werden nicht überschrieben.
 
@@ -24,6 +24,7 @@ Bruchstücke gibt oder wenn die bisherigen Versionsnummern nicht im Gleichschrit
 (dafür gibt es auch einen Test). Eine schon vorhandene Versionsdatei fällt unter
 "nicht größer": die neueste Datei nennt immer die aktuelle Version. Abgelehnt wird auch ein
 Bruchstück, dessen Eintrag schon in einer Versionsdatei steht (etwa nach einem Patch vom Release-Zweig).
+Für die Umstellung einer Dock-Vorlage mit `dock:latest` muss die CI das lokale Image mit einem festen Tag starten.
 
 Versionsnummern: größere Funktionsrunden erhöhen die mittlere Zahl (0.5.0 -> 0.6.0),
 reine Fehlerkorrekturen die letzte (0.5.0 -> 0.5.1). Ein Patch bleibt in der Reihe der aktuellen
@@ -43,6 +44,7 @@ import tomllib
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from textwrap import dedent
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -134,11 +136,21 @@ class Tree:
 # --- Versionsstellen lesen und anheben -----------------------------------------------
 
 _VERSION_PY_RE = re.compile(r'^(__version__\s*=\s*")([^"]*)(")', re.MULTILINE)
+_DOCK_IMAGE_RE = re.compile(
+    r"(?m)^([ \t]*image: ghcr\.io/nodvard/dock:)"
+    r"(?:\$\{NODVARD_DOCK_VERSION:-([^}\s]+)\}|([^\s${}#]+))(?=[ \t]*(?:#|\r?$))"
+)
 _PYPROJECT_PROJECT_RE = re.compile(r"(?ms)^\[project\][^\n]*\n(.*?)(?=^\[|\Z)")
 _PYPROJECT_VERSION_RE = re.compile(r'(?m)^(version\s*=\s*")([^"]*)(")')
 _JSON_VERSION_RE = re.compile(r'(?m)^(  "version":\s*")([^"]*)(")')
 _LOCK_ROOT_RE = re.compile(r'(?s)("packages":\s*\{\s*"":\s*\{.*?"version":\s*")([^"]*)(")')
-_DOCK_IMAGE_RE = re.compile(r'(?m)^([ \t]*image: ghcr\.io/nodvard/dock:)([^\s]+)([ \t]*\r?)$')
+_PELICAN_VERSIONS = (
+    ("deploy/pelican/Dockerfile", "", re.compile(r"(?m)^(ARG BASIS=ghcr\.io/nodvard/deck:)(\d+\.\d+\.\d+)(\r?$)")),
+    ("deploy/pelican/egg-nodvard-deck.json", "", re.compile(r'("ghcr\.io/nodvard/deck-pelican:)(\d+\.\d+\.\d+)(")')),
+    ("deploy/pelican/egg-nodvard-deck.json", " (Name)", re.compile(r'("Nodvard Deck )(\d+\.\d+\.\d+)( für Pelican":)')),
+    ("docs/19-PELICAN.md", "", re.compile(r"(registry\.example/nodvard-deck-pelican:)(\d+\.\d+\.\d+)( \.)")),
+    ("docs/en/PELICAN.md", "", re.compile(r"(registry\.example/nodvard-deck-pelican:)(\d+\.\d+\.\d+)( \.)")),
+)
 
 
 def _read(path: Path) -> str:
@@ -174,6 +186,10 @@ def read_versions(tree: Tree) -> dict[str, str | None]:
     found["backend/src/nodvard_deck/version.py"] = match.group(2) if match else None
     match = _VERSION_PY_RE.search(_read(tree.updater_init))
     found["deploy/updater/nodvard_deck_updater/__init__.py"] = match.group(2) if match else None
+    match = _DOCK_IMAGE_RE.search(_read(tree.dock_compose))
+    # Die alte Vorlage mit `latest` hat keine Versionsnummer.
+    if match is None or match[3] != "latest":
+        found[DOCK_COMPOSE_PATH] = (match[2] or match[3]) if match else None
     found["backend/pyproject.toml"] = _pyproject_version(_read(tree.pyproject))
     try:
         found["frontend/package.json"] = json.loads(_read(tree.package_json)).get("version")
@@ -183,9 +199,10 @@ def read_versions(tree: Tree) -> dict[str, str | None]:
         top, root_pkg = _lock_versions(_read(tree.package_lock))
         found["frontend/package-lock.json"] = top
         found["frontend/package-lock.json (packages)"] = root_pkg
-    if tree.dock_compose.exists():
-        match = _DOCK_IMAGE_RE.search(_read(tree.dock_compose))
-        found[DOCK_COMPOSE_PATH] = match.group(2) if match else None
+    if (tree.root / "deploy/pelican").is_dir():
+        for relative, label, pattern in _PELICAN_VERSIONS:
+            match = pattern.search(_read(tree.root / relative))
+            found[relative + label] = match.group(2) if match else None
     return found
 
 
@@ -205,8 +222,6 @@ def released_versions(tree: Tree) -> list[Release]:
 def current_version(tree: Tree) -> str:
     """Alle Versionsangaben müssen dieselbe Version nennen. Älteres Dock-Compose nutzt `latest`."""
     found = read_versions(tree)
-    if found.get(DOCK_COMPOSE_PATH) == "latest":
-        del found[DOCK_COMPOSE_PATH]
     released = released_versions(tree)
     if released:
         newest = max(released, key=lambda r: parse_version(r.version))
@@ -231,6 +246,21 @@ def bumped_files(tree: Tree, version: str) -> dict[Path, str]:
 
     out[tree.version_py] = _sub_once(_VERSION_PY_RE, _read(tree.version_py), version, "version.py")
     out[tree.updater_init] = _sub_once(_VERSION_PY_RE, _read(tree.updater_init), version, "Update-Helfer (__init__.py)")
+    def bump_dock_tag(match: re.Match[str]) -> str:
+        if match[2] is not None or match[3] == "latest":
+            return f"{match[1]}${{NODVARD_DOCK_VERSION:-{version}}}"
+        return f"{match[1]}{version}"
+
+    dock, count = _DOCK_IMAGE_RE.subn(bump_dock_tag, _read(tree.dock_compose), count=1)
+    if count != 1:
+        raise ReleaseError("In Dock (compose.yml) wurde keine bekannte Image-Zeile gefunden.")
+    dock = re.sub(
+        r"https://raw\.githubusercontent\.com/nodvard/"
+        r"(?:dock/main|deck/(?:main|v\d+\.\d+\.\d+)/deploy/nodvard-dock)/compose\.yml",
+        f"https://raw.githubusercontent.com/nodvard/deck/v{version}/deploy/nodvard-dock/compose.yml",
+        dock,
+    )
+    out[tree.dock_compose] = dock
 
     pyproject = _read(tree.pyproject)
     block = _PYPROJECT_PROJECT_RE.search(pyproject)
@@ -246,8 +276,11 @@ def bumped_files(tree: Tree, version: str) -> dict[Path, str]:
         lock = _sub_once(_JSON_VERSION_RE, lock, version, "package-lock.json")
         out[tree.package_lock] = _sub_once(_LOCK_ROOT_RE, lock, version, "package-lock.json (packages)")
 
-    if tree.dock_compose.exists():
-        out[tree.dock_compose] = _sub_once(_DOCK_IMAGE_RE, _read(tree.dock_compose), version, "Dock-Compose")
+    if (tree.root / "deploy/pelican").is_dir():
+        for relative, label, pattern in _PELICAN_VERSIONS:
+            path = tree.root / relative
+            text = out[path] if path in out else _read(path)
+            out[path] = _sub_once(pattern, text, version, relative + label)
 
     # Gegenprobe im Speicher: jede Stelle muss danach die neue Nummer nennen.
     if _VERSION_PY_RE.search(out[tree.version_py]).group(2) != version:  # type: ignore[union-attr]
@@ -327,6 +360,75 @@ def _keeps_latest_on_newest(tree: Tree) -> bool:
     return "scripts/release_newest.py" in text and (tree.root / "scripts" / "release_newest.py").is_file()
 
 
+def _workflow_field(text: str, name: str) -> tuple[str, str] | None:
+    """Liest ein Feld auf der aktuellen Einrückungsebene des Workflows."""
+    key = re.escape(name)
+    match = re.search(rf"^(?:{key}|'{key}'|\"{key}\"):[ \t]*(.*)$", text, re.MULTILINE)
+    if match is None:
+        return None
+    body = re.split(r"(?m)^[^ \t\n-]", text[match.end():], maxsplit=1)[0]
+    return match[1].strip(), dedent(body)
+
+
+def _has_grossmengen_gate(tree: Tree) -> bool:
+    # Der Workflow nutzt eingerückte YAML-Blöcke für die Jobstruktur.
+    text = _read(tree.release_workflow).replace("\r\n", "\n")
+    text = re.sub(r"(?m)(?:^[ \t]*|[ \t]+)#.*$", "", text)
+    jobs = _workflow_field(text, "jobs")
+    if jobs is None or _workflow_field(jobs[1], "grossmengen") is None:
+        return False
+    image = _workflow_field(jobs[1], "image")
+    needs = _workflow_field(image[1], "needs") if image is not None else None
+    if needs is None:
+        return False
+    value, body = needs
+    if value.startswith("["):
+        sequence = (value + body).strip()
+        dependencies = sequence[1:-1].split(",") if sequence.endswith("]") else []
+    elif value:
+        dependencies = [value]
+    else:
+        dependencies = [line[2:] for line in body.splitlines() if line.startswith("- ")]
+    return any(dependency.strip() in ("grossmengen", "'grossmengen'", '"grossmengen"')
+               for dependency in dependencies)
+
+
+def _check_dock_ci_for_migration(tree: Tree) -> None:
+    image = _DOCK_IMAGE_RE.search(_read(tree.dock_compose))
+    if image is None or image[3] != "latest":
+        return
+
+    workflow = tree.root / ".github/workflows/ci.yml"
+    text = _read(workflow) if workflow.is_file() else ""
+    job = re.search(r"(?ms)^  dock-image:[^\n]*\n(.*?)(?=^  \S|\Z)", text)
+    if job is not None:
+        version = re.search(
+            r"""(?m)^    env:[ \t]*\r?\n(?:      [^\n]*\n)*?      NODVARD_DOCK_VERSION:[ \t]*(["']?)"""
+            r"([A-Za-z0-9_][A-Za-z0-9_.-]*)\1[ \t]*(?:#[^\n]*)?\r?$",
+            job[1],
+        )
+        build = re.search(r"(?m)^[ \t]*(?:-[ \t]+)?(?:run:[ \t]+)?docker build[ \t]+([^\r\n]+)", job[1])
+        start = re.search(r"(?m)^[ \t]*(?:run:[ \t]+)?docker compose up -d --pull never[ \t]*\r?$", job[1])
+        if version and build and start:
+            resolve_image = 'image="$(docker compose -f deploy/nodvard-dock/compose.yml config --images)"'
+            if resolve_image in job[1][:build.start()] and '-t "$image"' in build[1]:
+                return
+            tag = re.search(
+                r"""(?:^|[ \t])(?:-t[ \t]+|--tag(?:=|[ \t]+))(["']?)ghcr\.io/nodvard/dock:"""
+                r"([A-Za-z0-9_.$\{\}-]+)\1(?=[ \t]|$)",
+                build[1],
+            )
+            if tag and (
+                tag[2] == version[2]
+                or (tag[1] != "'" and tag[2] in ("$NODVARD_DOCK_VERSION", "${NODVARD_DOCK_VERSION}"))
+            ):
+                return
+    raise ReleaseError(
+        "Die Dock-CI muss vor der Umstellung von dock:latest das Image mit dem Tag aus NODVARD_DOCK_VERSION "
+        "bauen und mit --pull never starten. Dock-CI und Compose-Tests wie in docs/VEROEFFENTLICHEN.md übernehmen."
+    )
+
+
 def plan_release(tree: Tree, version: str, *, title: str | None = None, day: str | None = None) -> Plan:
     """Prüft alles und berechnet den neuen Stand – schreibt nichts."""
     try:
@@ -352,6 +454,12 @@ def plan_release(tree: Tree, version: str, *, title: str | None = None, day: str
             "Release-Werkzeuge zuerst von main per cherry-pick uebernehmen "
             "(git log HEAD..origin/main -- .github/workflows/release.yml scripts/)."
         )
+    if patch and not _has_grossmengen_gate(tree):
+        raise ReleaseError(
+            "Auf diesem Zweig hängt der Image-Bau nicht vom Großmengen-Lauf ab. Bitte vor dem Patch den "
+            "Release-Workflow und die zugehörigen Großmengen-Tests von main übernehmen."
+        )
+    _check_dock_ci_for_migration(tree)
 
     release_path = tree.versions_dir / f"{version}.toml"
     dock_notes_path = tree.release_notes_dir / f"dock-{version}.md"

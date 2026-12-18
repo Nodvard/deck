@@ -1008,7 +1008,7 @@ async def test_terminal_session_for_a_bot_needs_a_known_bot(client, db_session, 
     assert known.status_code == 200, known.text
     for ref in ("zwei", "nodvard-bot-eins"):
         refused = await client.post("/api/v1/terminal/sessions", headers=auth, json={**body, "ref": ref})
-        assert refused.status_code == 404 and "kein Modul" in refused.json()["detail"], refused.text
+        assert refused.status_code == 404 and refused.json()["code"] == "host_not_configured", refused.text
 
 
 # --- Laden und Namen -------------------------------------------------------------------------------------------------

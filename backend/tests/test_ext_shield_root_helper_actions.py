@@ -509,16 +509,17 @@ def test_status_uses_openrc_even_with_systemctl_on_path(tmp_path, service_code, 
 
 
 @pytest.mark.parametrize("python_exit", [0, 1], ids=["empty", "failed"])
-def test_hand_script_aborts_before_docker_if_command_generation_fails(tmp_path, python_exit):
+@pytest.mark.parametrize("operation", ["status", "clamav", "lynis", "signatures"])
+def test_hand_script_aborts_before_docker_if_command_generation_fails(tmp_path, python_exit, operation):
     bin_dir = _stubs(tmp_path, {
-        "python": f'[ "$2" = lynis ] && exit {python_exit}\necho "echo status"\n',
+        "python": f'[ "$1" = -c ] || exit 99\n[ "$3" = {operation} ] && exit {python_exit}\necho "echo status"\n',
         "docker": "echo 'Docker wurde aufgerufen'\n",
     })
     script = EXT_DIR.parents[1] / "tests" / "hand" / "shield-installation-nachstellen.sh"
     env = {"PATH": f"{bin_dir}:/usr/bin:/bin"}
     result = subprocess.run([SH, str(script)], env=env, capture_output=True, text=True, check=False, timeout=5)
     assert result.returncode != 0
-    assert "lynis" in result.stderr
+    assert f"Befehl für {operation} konnte nicht erzeugt werden." in result.stderr
     assert "Docker wurde aufgerufen" not in result.stdout
 
 
@@ -543,6 +544,7 @@ def test_hand_script_checks_step_codes_and_status(
     signature_diagnosis = _av().FRESHCLAM_NO_INIT if diagnosis == "expected" else diagnosis
     clamav_proof = "" if missing_version == "ClamAV" else "ClamAV 1.4.3"
     lynis_proof = "" if missing_version == "Lynis" else "3.1.4"
+    package_log = """awk 'BEGIN { for (i=0; i<20000; i++) print "Paket wird eingerichtet" }'; """ if expected == 0 else ""
     state = shlex.quote(str(tmp_path))
     bin_dir = _stubs(tmp_path, {
         "python": f'exec {shlex.quote(sys.executable)} "$@"\n',
@@ -557,8 +559,8 @@ def test_hand_script_checks_step_codes_and_status(
         fi
         printf '@@clam\\n%s\\n@@init\\nnone\\n@@fresh\\n@@lynis\\n%s\\n@@end\\n' "$clamav" "$lynis"
         ;;
-    exec:*"clamscan --version"*) printf '%s' {shlex.quote(clamav_proof)}; exit {clamav};;
-    exec:*"lynis --version"*) printf '%s' {shlex.quote(lynis_proof)}; exit {lynis};;
+    exec:*"clamscan --version"*) {package_log}printf '%s' {shlex.quote(clamav_proof)}; exit {clamav};;
+    exec:*"lynis --version"*) {package_log}printf '%s' {shlex.quote(lynis_proof)}; exit {lynis};;
     exec:*"freshclam --quiet"*) touch {state}/"$2-installiert"; printf '%s' {shlex.quote(signature_diagnosis)} >&2; exit {signatures};;
     run:*) echo Container-Start;;
     rm:*) echo Container-Entfernung >&2;;
@@ -568,7 +570,7 @@ esac
     })
     script = EXT_DIR.parents[1] / "tests" / "hand" / "shield-installation-nachstellen.sh"
     env = {"PATH": f"{bin_dir}:/usr/bin:/bin"}
-    result = subprocess.run([SH, str(script)], env=env, capture_output=True, text=True, check=False, timeout=5)
+    result = subprocess.run([SH, str(script)], env=env, capture_output=True, text=True, check=False, timeout=120)
     assert result.stdout.count("Container-Start") == 3
     assert result.stdout.count("@@end") == 6
     assert result.stderr.count("Container-Entfernung") == 3

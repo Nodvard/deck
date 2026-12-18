@@ -1,5 +1,5 @@
 // src/UptimeKumaPage.tsx
-import { useCallback, useEffect as useEffect3, useMemo, useRef as useRef2, useState as useState2 } from "react";
+import { useCallback, useEffect as useEffect2, useMemo, useRef as useRef2, useState } from "react";
 
 // ../../_shared/frontend/src/lifecycle.ts
 import { useEffect, useRef } from "react";
@@ -284,8 +284,7 @@ function LoadError({ what, error, onRetry, hint, compact = false }) {
   ] });
 }
 
-// ../../_shared/frontend/src/links.tsx
-import { useEffect as useEffect2, useState } from "react";
+// ../../_shared/frontend/src/SettingsLink.tsx
 import { jsx as jsx3 } from "react/jsx-runtime";
 function SettingsLink({
   to,
@@ -296,6 +295,8 @@ function SettingsLink({
   if (!deck().hasPermission(permission)) return null;
   return /* @__PURE__ */ jsx3("a", { href: to, className: buttonClass(variant), children });
 }
+
+// ../../_shared/frontend/src/safeHref.ts
 function safeHref(url) {
   const text = url?.trim();
   if (!text || !/^https?:\/\//i.test(text)) return void 0;
@@ -401,7 +402,7 @@ function MonitorRow({ monitor }) {
   ] });
 }
 function MonitorList({ monitors }) {
-  const [search, setSearch] = useState2("");
+  const [search, setSearch] = useState("");
   const shown = useMemo(() => {
     const q = search.trim().toLowerCase();
     if (!q) return monitors;
@@ -485,9 +486,9 @@ function ConnectionCard({ connection, onRetry }) {
 }
 function UptimeKumaPage() {
   const unmountSignal = useUnmountSignal();
-  const [data, setData] = useState2(null);
-  const [error, setError] = useState2(null);
-  const [loading, setLoading] = useState2(true);
+  const [data, setData] = useState(null);
+  const [error, setError] = useState(null);
+  const [loading, setLoading] = useState(true);
   const seq = useRef2(0);
   const load = useCallback((refresh) => {
     const mine = ++seq.current;
@@ -503,7 +504,7 @@ function UptimeKumaPage() {
       if (mine === seq.current) setLoading(false);
     });
   }, [unmountSignal]);
-  useEffect3(() => {
+  useEffect2(() => {
     load(false);
   }, [load]);
   const reload = useCallback(() => load(true), [load]);

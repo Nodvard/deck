@@ -18,6 +18,7 @@ from .infra import (
 from .platform import (
     ConnectorInstance,
     CustomApp,
+    DailyNotificationMarker,
     DashboardLayout,
     ExtensionRecord,
     Job,
@@ -34,5 +35,5 @@ __all__ = [
     "Host", "HostTag", "HostGroup", "HostMerge", "HostCredential", "KnownHostKey", "host_group_members",
     "Secret", "SecretUsage", "AuditEntry", "Action", "ActionFlapHistory",
     "ExtensionRecord", "ConnectorInstance", "CustomApp", "Job", "JobRun",
-    "Notification", "NotificationDelivery", "Setting", "DashboardLayout",
+    "Notification", "NotificationDelivery", "DailyNotificationMarker", "Setting", "DashboardLayout",
 ]

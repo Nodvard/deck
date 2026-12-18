@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
 import { SocPage, findingsLast30Days } from "./SocPage";
+import { ROOT_ACCESS_MESSAGE } from "./ServerSetupLink";
 
 /** Shield-Bedienung: Knöpfe oben nur, wo sie hingehören, eine Zahl je Kachel. */
 
@@ -139,6 +140,11 @@ describe("Ergebnis einer Aktion", () => {
   type Call = { url: string; method: string };
   const json = (data: unknown) => new Response(JSON.stringify(data), { status: 200 });
 
+  function findingsPage<T extends { status: string }>(rows: T[]) {
+    const items = rows.filter((row) => row.status === "detected" || row.status === "quarantined");
+    return json({ items, total: items.length });
+  }
+
   function deferred<T>() {
     let resolve!: (value: T) => void;
     const promise = new Promise<T>((r) => { resolve = r; });
@@ -153,8 +159,8 @@ describe("Ergebnis einer Aktion", () => {
       const url = typeof input === "string" ? input : input.toString();
       const method = init?.method ?? "GET";
       calls.push({ url, method });
-      const route = Object.keys(routes).find((suffix) => url.endsWith(suffix))
-        ?? Object.keys(routes).find((suffix) => url.split("?")[0].endsWith(suffix));
+      const path = new URL(url, window.location.origin).pathname;
+      const route = Object.keys(routes).find((suffix) => url.endsWith(suffix) || path.endsWith(suffix));
       if (route) return routes[route]();
       if (url.includes("/defender/overview")) return json(NO_CLAM);
       return base(input, init);
@@ -262,13 +268,36 @@ describe("Ergebnis einer Aktion", () => {
     expect(screen.queryByRole("link", { name: "Zugang einrichten" })).toBeNull();
   });
 
-  it("sperrt in der Quarantäne die Knöpfe des Fundes, solange er wiederhergestellt wird", async () => {
+  it("zeigt nach einer fehlgeschlagenen Lynis-Installation den Rechtefehler mit Einrichtungslink", async () => {
+    const calls = stubRoutes({
+      "/defender/overview": () => json({ ...OVERVIEW, hosts: [{ ...MINI, clamav_installed: true, lynis_installed: false }] }),
+      "/hosts/h-mini/install": () => json({ action_id: "a12", status: "proposed", risk: "medium" }),
+      "/actions/a12/approve": () => json({ id: "a12", status: "failed", result: { success: false, error: ROOT_ACCESS_MESSAGE } }),
+    });
+    render(<SocPage />);
+    const host = within(await screen.findByTestId("host-h-mini"));
+    fireEvent.click(host.getByRole("button", { name: "Lynis installieren" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(`Lynis installieren (mini): Fehlgeschlagen: ${ROOT_ACCESS_MESSAGE}`);
+    expect(within(alert).getByRole("link", { name: "Zugang einrichten" })).toHaveAttribute("href", "/settings/hosts");
+    expect(calls.filter(({ method }) => method === "POST").map(({ url }) => url)).toEqual([
+      expect.stringMatching(/\/hosts\/h-mini\/install$/),
+      expect.stringMatching(/\/actions\/a12\/approve$/),
+    ]);
+  });
+
+  it("sperrt den Fund beim Wiederherstellen und lädt danach die aktive Liste neu", async () => {
     openTab("quarantine");
+    let findings = FINDINGS;
     const approve = deferred<Response>();
     const calls = stubRoutes({
-      "/defender/findings/page": () => json({ items: FINDINGS, total: FINDINGS.length, next_cursor: null }),
+      "/defender/findings-page": () => findingsPage(findings),
       "/findings/f2/restore": () => json({ action_id: "a11", status: "proposed" }),
       "/actions/a11/approve": () => approve.promise,
+    });
+    const activeReads = () => calls.filter(({ method, url }) => {
+      const request = new URL(url, window.location.origin);
+      return method === "GET" && request.pathname.endsWith("/defender/findings-page") && request.searchParams.get("active") === "true";
     });
     render(<SocPage />);
     const rows = within(await screen.findByTestId("findings"));
@@ -283,17 +312,23 @@ describe("Ergebnis einer Aktion", () => {
     expect(confirmDialog).toHaveBeenCalledTimes(1);
     expect(confirmDialog.mock.calls[0][0]).toMatch(/^Die Datei zurücklegen\? Laut Fund lag sie in „\/home\/x\.sh“; zurückgelegt wird an den Ort, den Shield beim Verschieben auf dem Server hinterlegt hat\./);
     expect(calls.filter((c) => c.method === "POST" && c.url.endsWith("/findings/f2/restore"))).toHaveLength(1);
+    expect(activeReads()).toHaveLength(1);
 
-    await act(async () => { approve.resolve(json({ status: "succeeded", result: {} })); });
+    await act(async () => {
+      findings = [FINDINGS[0], { ...FINDINGS[1], status: "restored" }];
+      approve.resolve(json({ status: "succeeded", result: {} }));
+    });
     expect(await screen.findByText("„/home/x.sh“: Erledigt.")).toBeInTheDocument();
-    expect(rows.getByRole("button", { name: "Wiederherstellen" })).toBeEnabled();
+    await waitFor(() => expect(rows.queryByText("mini: /home/x.sh")).not.toBeInTheDocument());
+    expect(activeReads()).toHaveLength(2);
+    expect(rows.getByText("mini: /tmp/eicar.com")).toBeInTheDocument();
   });
 
   it("nennt nach dem Wiederherstellen den Ort, an den die Datei wirklich ging", async () => {
     openTab("quarantine");
     const note = "Zurückgelegt nach /srv/x.sh.";
     stubRoutes({
-      "/defender/findings/page": () => json({ items: FINDINGS, total: FINDINGS.length, next_cursor: null }),
+      "/defender/findings-page": () => findingsPage(FINDINGS),
       "/findings/f2/restore": () => json({ action_id: "a13", status: "proposed" }),
       "/actions/a13/approve": () => json({ status: "succeeded", result: { output: note, detail: { note, restored_to: "/srv/x.sh" } } }),
     });
@@ -308,7 +343,7 @@ describe("Ergebnis einer Aktion", () => {
   it("bricht einen langen Ort im Hinweis am Fund um", async () => {
     openTab("quarantine");
     const note = `Zurückgelegt an den hinterlegten Ort /srv/${"a".repeat(300)}.sh (laut Fund: /home/x.sh).`;
-    stubRoutes({ "/defender/findings/page": () => json({ items: [{ ...FINDINGS[1], note }], total: 1, next_cursor: null }) });
+    stubRoutes({ "/defender/findings-page": () => findingsPage([{ ...FINDINGS[1], note }]) });
     render(<SocPage />);
     expect(await screen.findByText(note)).toHaveClass("break-words");
   });
@@ -317,7 +352,7 @@ describe("Ergebnis einer Aktion", () => {
     openTab("quarantine");
     let findings = FINDINGS;
     stubRoutes({
-      "/defender/findings/page": () => json({ items: findings, total: findings.length, next_cursor: null }),
+      "/defender/findings-page": () => findingsPage(findings),
       "/findings/f2/restore": () => json({ action_id: "a12", status: "proposed" }),
       "/actions/a12/approve": () => json({ id: "a12", status: "executing" }),
       "/actions/a12": () => {
@@ -342,7 +377,7 @@ describe("Ergebnis einer Aktion", () => {
     openTab("quarantine");
     const approve = deferred<Response>();
     stubRoutes({
-      "/defender/findings/page": () => json({ items: FINDINGS, total: FINDINGS.length, next_cursor: null }),
+      "/defender/findings-page": () => findingsPage(FINDINGS),
       "/findings/f2/restore": () => json({ action_id: "a13", status: "proposed" }),
       "/actions/a13/approve": () => approve.promise,
     });

@@ -153,3 +153,13 @@ def test_window_sunday_covers_sunday_not_monday():
     # Werktags: Montag ja, Samstag nein.
     assert maintenance._window_covers_now("0 3 * * 1-5", 60, datetime(2026, 10, 5, 3, 30, tzinfo=berlin)) is True
     assert maintenance._window_covers_now("0 3 * * 1-5", 60, datetime(2026, 10, 3, 3, 30, tzinfo=berlin)) is False
+
+
+@pytest.mark.asyncio
+async def test_window_can_be_checked_at_the_actual_boot_time(db_session):
+    from window_helpers import WINDOW_NOW
+    from datetime import timedelta
+
+    await settings_service.set_global(db_session, "maintenance.windows", [window(minutes_ago=20, duration=10)])
+    assert await maintenance.is_in_window(db_session, host_id="host-1") is False
+    assert await maintenance.is_in_window(db_session, host_id="host-1", at=WINDOW_NOW - timedelta(minutes=15)) is True

@@ -10,12 +10,14 @@ import time
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
 from asyncssh import ChannelOpenError, ConnectionLost
 from nodvard_sdk import Notification, Severity, current_job_is_shutting_down
 from nodvard_sdk.errors import ActionBlocked, HostUnreachable
-from sqlalchemy import and_, delete, func, or_, select, text, update
+from sqlalchemy import and_, case, delete, func, or_, select, text, true, update
+from sqlalchemy.orm import aliased
 
 from . import antivirus as av
 from . import audit_job as aj
@@ -27,12 +29,15 @@ from .hostscope import host_scope
 from .ids import EXT_ID, LOGGER, SOC_PATH
 from .lynis_text import lynis_help
 from .models import (
+    ACTIVE_FINDING_STATUSES,
     AuditRecord,
     BaselineRecord,
     FindingRecord,
+    FindingRevisionRecord,
     IncidentRecord,
     ScanRecord,
     SecurityEventRecord,
+    _advance_finding_revision,
 )
 from .patching import (
     auto_update_hosts,
@@ -51,6 +56,7 @@ if TYPE_CHECKING:
 
 SCAN_TIMEOUTS = {"quick": 60 * 60, "deep": 4 * 60 * 60, "watch": 5 * 60, "custom": 60 * 60}
 STATUS_TIMEOUT = 20
+STATUS_CHECK_FAILED = "Statusabfrage fehlgeschlagen."
 # Härtungs-Audit (`audit_job.py`): Obergrenze je Lauf auf dem Server (`timeout` dort). Ist ein Lauf danach noch nicht zu
 # Ende (`timeout` fehlt oder half nicht), beendet ihn das Dashboard nach der Frist selbst (`audit_job.stop_command`).
 AUDIT_LIMIT_S = aj.LIMIT_S
@@ -137,9 +143,14 @@ NO_EXECUTE_NOTE = (
     "Nicht automatisch in die Quarantäne verschoben: Wer diesen Scan gestartet hat, darf keine Befehle auf Servern "
     "ausführen. Bitte von jemandem mit diesem Recht prüfen und verschieben lassen."
 )
+_REALTIME_UNCHECKED_REASON = "Der Fund aus dem Protokoll des Echtzeit-Wächters konnte nicht noch einmal geprüft werden."
+# Frühere Fassung, steht noch in gespeicherten Notizen.
+_REALTIME_UNCHECKED_REASONS = (
+    _REALTIME_UNCHECKED_REASON,
+    "clamd konnte den Fund aus dem Protokoll des Echtzeit-Wächters nicht noch einmal prüfen.",
+)
 REALTIME_UNCHECKED = (
-    "clamd konnte den Fund aus dem Protokoll des Echtzeit-Wächters nicht noch einmal prüfen. Es wurde nichts "
-    "automatisch verschoben – bitte auf dem Server nachsehen."
+    f"{_REALTIME_UNCHECKED_REASON} Ungeprüfte Funde werden nicht automatisch verschoben. Bitte auf dem Server nachsehen."
 )
 REALTIME_UNREADABLE = (
     "Im Protokoll des Echtzeit-Wächters stehen {count} Fund-Zeile(n), die Nodvard Deck nicht lesen kann. Bitte auf dem "
@@ -206,10 +217,18 @@ def _matching_folder(path: str, folders: tuple[str, ...]) -> str | None:
     return next((folder for folder in folders if path == folder or path.startswith(folder + "/")), None)
 
 
+def _is_path_unsure_note(part: str) -> bool:
+    if part.startswith((UNRELIABLE_NOTE, ABORTED_NOTE, REALTIME_LOG_BROKEN, *_REALTIME_UNCHECKED_REASONS)):
+        return True
+    scan_hints = (av.SCAN_CLAMD_INCOMPLETE_MESSAGE, av.SCAN_ROOT_UNAVAILABLE_MESSAGE, av.CLAMD_UNCONFIRMED_HINT)
+    # Ein Schnellscan kann den Abschnitt vor die gespeicherte Meldung setzen.
+    return part.startswith(scan_hints) or (
+        part.startswith("Ordner ") and any(hint in part for hint in scan_hints)
+    )
+
+
 def _path_unsure(note: str | None) -> bool:
-    return bool(note and any(hint in note for hint in (
-        UNRELIABLE_NOTE, ABORTED_NOTE, REALTIME_LOG_BROKEN, REALTIME_UNCHECKED, REALTIME_OUTSIDE,
-    )))
+    return bool(note and any(_is_path_unsure_note(part) for part in note.split(_NOTE_SEPARATOR)))
 
 
 KIND_LABEL = {"quick": "Schnellscan", "deep": "Tiefenscan", "watch": "Echtzeit-Wächter", "custom": "Scan"}
@@ -228,7 +247,6 @@ SCAN_ABORTED_BY_RESTART = f"{ABORTED_BY_RESTART} Der Scan auf dem Server kann no
 SCAN_START_ERROR_PREFIX = "Scan nicht gestartet. "
 SCAN_NOT_STARTED = f"{SCAN_START_ERROR_PREFIX}Der Server hat die SSH-Anfrage zum Start nicht bestätigt."
 SCAN_CONNECTION_NOT_STARTED = f"{SCAN_START_ERROR_PREFIX}{CONNECTION_REASON}"
-# Bereits gespeicherte Neustart-Abbrüche dürfen das Wächter-Fenster ebenfalls nicht verkürzen.
 _LEGACY_ABORTED_BY_RESTART = "Abgebrochen – Dashboard wurde neu gestartet"
 ABORTED_BY_USER = "Abgebrochen. Der Scan auf dem Server kann noch laufen."
 
@@ -255,13 +273,20 @@ def deep_scan_timeout_s(settings: dict[str, Any]) -> int:
 
 def _unreliable_hint(parsed: av.ScanResult) -> str:
     """Hinweistext zu ungeprüften Dateien oder unsicheren Funden."""
+    batch_saved = parsed.watch_batch is not None
     if parsed.hint:
-        return f"{parsed.hint} {av.skipped_message(parsed.skipped)}" if parsed.skipped else parsed.hint
+        if parsed.skipped:
+            skipped = av.skipped_message(
+                parsed.skipped, batch_saved=batch_saved, scan_failed=parsed.section_incomplete,
+            )
+            if skipped not in parsed.hint:
+                return f"{parsed.hint} {skipped}"
+        return parsed.hint
     if not parsed.skipped:
         return UNRELIABLE_HINT
     if not parsed.paths_unsure:
-        return av.skipped_message(parsed.skipped, moved=True)
-    return f"{av.skipped_message(parsed.skipped)} {UNRELIABLE_HINT}"
+        return av.skipped_message(parsed.skipped, moved=True, batch_saved=batch_saved)
+    return f"{av.skipped_message(parsed.skipped, batch_saved=batch_saved)} {UNRELIABLE_HINT}"
 
 
 def _section_reason(part: av.ScanResult) -> str:
@@ -286,6 +311,15 @@ def _without_scan_abort(note: str | None) -> str | None:
     if note and note.startswith(ABORTED_NOTE):
         return note.partition(_NOTE_SEPARATOR)[2] or None
     return note
+
+
+def _without_resolved_scan_notes(note: str | None) -> str | None:
+    if not note:
+        return None
+    return _NOTE_SEPARATOR.join(
+        part for part in note.split(_NOTE_SEPARATOR)
+        if part != REALTIME_OUTSIDE and not _is_path_unsure_note(part)
+    ) or None
 
 
 def _with_unclear_refind_warning(note: str | None, warning: str) -> str:
@@ -359,7 +393,7 @@ def scan_outcome(statuses: dict[str, int] | None) -> str | None:
     return "cleaned"
 
 
-def scan_out(r: ScanRecord, *, show_output: bool = True) -> dict[str, Any]:
+def scan_out(r: ScanRecord, *, show_output: bool) -> dict[str, Any]:
     return {
         "id": r.id, "host_id": r.host_id, "host_name": r.host_name, "kind": r.kind, "kind_label": KIND_LABEL.get(r.kind, r.kind),
         "paths": r.paths, "trigger": r.trigger, "status": r.status, "files_scanned": r.files_scanned,
@@ -378,11 +412,11 @@ def finding_out(r: FindingRecord) -> dict[str, Any]:
     }
 
 
-def audit_out(r: AuditRecord) -> dict[str, Any]:
+def audit_out(r: AuditRecord, *, show_output: bool) -> dict[str, Any]:
     return {
         "id": r.id, "host_id": r.host_id, "host_name": r.host_name, "status": r.status,
         "hardening_index": r.hardening_index, "warnings": r.warnings, "suggestions": r.suggestions,
-        "error": r.error, "created_at": _ts(r.created_at),
+        "error": r.error if show_output else None, "output_hidden": not show_output, "created_at": _ts(r.created_at),
         # Deutsche Texte zu den bekannten Lynis-Kennungen dieses Audits (lynis_text.py), nach Kennung.
         "help": lynis_help([*(r.warnings or []), *(r.suggestions or [])]),
     }
@@ -531,7 +565,7 @@ class Defender:
                 session.add(ScanRecord(
                     id=scan_id, host_id=host.id, host_name=host.display_name or host.name, kind=kind,
                     paths=list(paths), trigger=trigger, status="running", infected=0, started_at=_now(),
-                    watch_window_min=watch_window,
+                    watch_window_min=watch_window, watch_complete=False if kind == "watch" else None,
                 ))
                 self._running[host.id, kind] = scan_id
                 ids.append(scan_id)
@@ -573,31 +607,44 @@ class Defender:
         await self._ctx.ws.broadcast("defender", {"scans": [s for _, s in todo]})
 
     @staticmethod
-    async def _drop_previous_capped_watch_row(session: Any, host_id: str, scan_id: str) -> None:
-        """Ersetzt die Zeile des vorigen Wächter-Laufs, wenn auch sie nur wegen der Obergrenze unvollständig war, damit
-        solche Zeilen die echten Scans nicht verdrängen. Eine saubere Zeile, ein Fund oder ein anderer Fehler beendet
-        die Folge."""
+    async def _drop_previous_capped_watch_row(session: Any, scan: ScanRecord) -> None:
+        """Entfernt die vorige reine Limitmeldung, wenn kein Stapelfortschritt verloren geht."""
         previous = (await session.execute(
-            select(ScanRecord).where(ScanRecord.host_id == host_id, ScanRecord.kind == "watch", ScanRecord.id != scan_id)
+            select(ScanRecord).where(
+                ScanRecord.host_id == scan.host_id, ScanRecord.kind == "watch", ScanRecord.id != scan.id,
+            )
             .order_by(ScanRecord.started_at.desc()).limit(1)
         )).scalar_one_or_none()
-        if previous is not None and previous.status == "error" and (previous.error or "").startswith(av.SKIPPED_PREFIX):
+        if (previous is not None and previous.status == "error" and (previous.error or "").startswith(av.SKIPPED_PREFIX)
+                and (previous.watch_batch is None or scan.watch_batch is not None)):
             await session.delete(previous)
 
     async def _watch_minutes(self, host_id: str, scan_id: str, interval_min: int) -> int:
-        """Sucht ab dem letzten ausgeführten Lauf oder holt das erste ausgefallene Fenster nach."""
+        """Sucht ab dem letzten vollständigen Lauf oder holt das erste ausgefallene Fenster nach."""
         base = interval_min + 2
         lookback = 2
         history = select(ScanRecord.started_at).where(
             ScanRecord.host_id == host_id, ScanRecord.kind == "watch", ScanRecord.id != scan_id,
         )
+        incomplete = or_(
+            ScanRecord.error.in_((SCAN_ABORTED_BY_RESTART, _LEGACY_ABORTED_BY_RESTART,
+                                  ABORTED_BY_USER, WATCH_BLOCKED_MESSAGE)),
+            ScanRecord.error.startswith(SCAN_START_ERROR_PREFIX),
+            ScanRecord.error.startswith("Zeitüberschreitung:"),
+            ScanRecord.error.startswith("Der Scan wurde abgebrochen"),
+            ScanRecord.error.contains(av.SCAN_REST_UNCHECKED),
+            ScanRecord.error.contains(av.SKIPPED_PREFIX),
+            *(ScanRecord.error.contains(error) for error in av.SCAN_MEMORY_ERRORS),
+        )
         async with self._ctx.db.session() as session:
             last = (await session.execute(
-                history.where(ScanRecord.start_failed.is_(False), or_(ScanRecord.error.is_(None), (
-                    ScanRecord.error.not_in((SCAN_ABORTED_BY_RESTART, _LEGACY_ABORTED_BY_RESTART,
-                                             ABORTED_BY_USER, WATCH_BLOCKED_MESSAGE))
-                    & ~ScanRecord.error.startswith(SCAN_START_ERROR_PREFIX)
-                )))
+                history.where(
+                    ScanRecord.status != "running", ScanRecord.start_failed.is_(False),
+                    or_(
+                        ScanRecord.watch_complete.is_(True),
+                        and_(ScanRecord.watch_complete.is_(None), or_(ScanRecord.error.is_(None), ~incomplete)),
+                    ),
+                )
                 .order_by(ScanRecord.started_at.desc()).limit(1)
             )).scalar_one_or_none()
             if last is None:
@@ -617,6 +664,14 @@ class Defender:
             last = last.replace(tzinfo=UTC)
         since = int(max(0.0, (_now() - last).total_seconds()) // 60) + lookback
         return min(max(base, since), WATCH_MAX_WINDOW_MIN)
+
+    async def _watch_batch(self, host_id: str) -> str | None:
+        async with self._ctx.db.session() as session:
+            return (await session.execute(
+                select(ScanRecord.watch_batch).where(
+                    ScanRecord.host_id == host_id, ScanRecord.kind == "watch", ScanRecord.watch_batch.is_not(None),
+                ).order_by(ScanRecord.started_at.desc()).limit(1)
+            )).scalar_one_or_none()
 
     async def _recently_blocked(self, host_id: str, scan_id: str) -> bool:
         """Gab es für diesen Server in den letzten `WATCH_MAX_WINDOW_MIN` Minuten schon `WATCH_BLOCKED_MESSAGE`?"""
@@ -738,17 +793,18 @@ class Defender:
         binding = {"expected_ssh_identity": expected} if expected else {}
         try:
             with self._ctx.exec.read_access(host):
-                res = await self._ctx.exec.run(host, command, timeout_s=STATUS_TIMEOUT, **binding)
+                res = await self._ctx.exec.run(host, rt.encode_probe(command), timeout_s=STATUS_TIMEOUT, **binding)
         except Exception as exc:  # noqa: BLE001 - wie bei einem Scan: der Fehler steht sichtbar am Lauf
             if isinstance(exc, ActionBlocked) and exc.rule == "ssh_target_changed":
                 return None
             return av.ScanResult(status="error", error=_describe(exc, timeout_s=STATUS_TIMEOUT)), ""
-        stdout = res.stdout or ""
-        if av.NO_ROOT in stdout:
-            return av.ScanResult(status="error", error=av.no_root_message(stdout)), ""
+        stdout = rt.decode_probe(res.stdout or "")
         chunk = rt.parse_log(stdout)
         if chunk is None:
-            return av.ScanResult(status="error", error=REALTIME_LOG_BROKEN), stdout[-4000:]
+            display = rt.display_text(stdout)
+            if av.NO_ROOT in display.split("\n"):
+                return av.ScanResult(status="error", error=av.no_root_message(display)), ""
+            return av.ScanResult(status="error", error=REALTIME_LOG_BROKEN), display[-4000:]
         # Der Rückfall steht in einer eigenen Zeile (`DOWN_KIND`), nicht im Schalter: Schaltet jemand während des Laufs aus,
         # schriebe der Lauf sonst „eingeschaltet“ zurück. `changed_at` bindet ihn an genau dieses Einschalten.
         down = (await load_baseline(self._ctx, host.id, rt.DOWN_KIND)) or {}
@@ -763,15 +819,23 @@ class Defender:
         if chunk.active and down:
             await save_baseline(self._ctx, host.id, rt.DOWN_KIND, {})
         candidates = rt.found_lines(chunk.lines)
-        confirmed = await self._confirm_realtime(host, [path for path, _ in candidates], **binding) if candidates else {}
+        checkable: list[str] = []
+        unchecked_paths: set[str] = set()
+        for path, _ in candidates:
+            try:
+                rt.validate_confirm_paths([path])
+            except ValueError:
+                unchecked_paths.add(path)
+            else:
+                checkable.append(path)
+        confirmed, failed_paths = await self._confirm_realtime(host, checkable, **binding)
+        unchecked_paths.update(failed_paths)
         if expected and expected != await self._ctx.hosts.ssh_identity(host.id):
             return None
+        findings = [(path, rt.display_text(confirmed[path])) for path, _ in candidates if path in confirmed]
+        confirmed_paths = set(confirmed)
         outside_watch: set[str] = set()
-        if confirmed is None:
-            # Ohne Gegenprüfung bleibt jeder Fund aus dem Protokoll stehen, aber nur mit Notiz und ohne Quarantäne.
-            findings, hint = candidates, REALTIME_UNCHECKED
-        else:
-            findings = [(path, confirmed[path]) for path, _ in candidates if path in confirmed]
+        if confirmed:
             watch = settings.get("watch_paths") or av.WATCH_PATHS
             exclude_paths = list(settings.get("exclude_paths") or [])
             exclude_paths.extend(await self.pentest_tool_folders(host.id, ssh_identity=expected))
@@ -779,43 +843,54 @@ class Defender:
                 exclude_paths.extend(state.get("exclude") or [])
             exclude = [folder for path in exclude_paths if (folder := av.exclude_folder(path, allow_root=True)) is not None]
             outside_watch = {path for path, _ in findings if rt.outside_watch(path, watch, exclude)}
-            hint = None
+        findings.extend(
+            (path, rt.display_text(signature)) for path, signature in candidates if path in unchecked_paths
+        )
         await save_baseline(self._ctx, host.id, rt.POSITION_KIND, {"line": chunk.end})
-        unsure = hint is not None
+        unsure = bool(unchecked_paths)
         unreadable = rt.unreadable_found(chunk.lines)
         parsed = av.ScanResult(
             status="infected" if findings else ("error" if unreadable else "clean"), findings=findings,
-            infected=len(findings), unreliable=unsure, paths_unsure=unsure, hint=hint, outside_watch=outside_watch,
+            infected=len(findings), unreliable=unsure, paths_unsure=unsure, hint=REALTIME_UNCHECKED if unsure else None,
+            confirmed_paths=confirmed_paths, outside_watch=outside_watch,
             error=REALTIME_UNREADABLE.format(count=unreadable) if unreadable else None,
         )
-        checked = "nicht gegengeprüft" if confirmed is None else f"{len(findings)} bestätigt"
         summary = f"Protokoll des Echtzeit-Wächters, Zeilen {chunk.start + 1} bis {chunk.end}: "
-        summary += f"{len(candidates)} Fund-Zeile(n), {checked}"
-        return parsed, "\n".join([summary, *chunk.lines[-50:]])
+        summary += f"{len(candidates)} Fund-Zeile(n), {len(confirmed_paths)} bestätigt"
+        if unchecked_paths:
+            summary += f", {len(unchecked_paths)} nicht gegengeprüft"
+        return parsed, rt.display_text("\n".join([summary, *chunk.lines[-50:]]))
 
     async def _confirm_realtime(
         self, host: Host, paths: list[str], *, expected_ssh_identity: str | None = None,
-    ) -> dict[str, str] | None:
-        """Prüft die Pfade aus dem Protokoll noch einmal, weil ein Dateiname mit Zeilenumbruch dort einen Fund für eine
-        fremde, saubere Datei vortäuschen kann; nur was clamd wieder findet, gilt als Fund (`None`, wenn clamd nicht
-        prüfen konnte)."""
+    ) -> tuple[dict[str, str], set[str]]:
+        """Liefert die bestätigten Funde und die Pfade aus nicht auswertbaren Prüfgruppen."""
         confirmed: dict[str, str] = {}
+        unchecked: set[str] = set()
         binding = {"expected_ssh_identity": expected_ssh_identity} if expected_ssh_identity else {}
         for i in range(0, len(paths), rt.CONFIRM_BATCH):
             batch = paths[i:i + rt.CONFIRM_BATCH]
-            command = av.via_helper(["realtime-confirm", *batch], rt.confirm_command(batch),
-                                    version=av.HELPER_REALTIME_LOG_VERSION)
+            try:
+                command = rt.encode_probe(rt.confirm_probe(batch))
+            except ValueError:
+                unchecked.update(batch)
+                continue
             try:
                 with self._ctx.exec.read_access(host):
                     res = await self._ctx.exec.run(host, command, timeout_s=SCAN_TIMEOUTS["watch"], **binding)
             except Exception:  # noqa: BLE001 - dann gilt der Fund als nicht gegengeprüft
                 _log.warning("shield_realtime_confirm_failed host=%s", host.id, exc_info=True)
-                return None
-            found = rt.parse_confirm(res.stdout or "", batch)
+                unchecked.update(paths[i:])
+                break
+            if getattr(res, "connection_lost", False):
+                unchecked.update(paths[i:])
+                break
+            found = rt.parse_confirm(rt.decode_probe(res.stdout or ""), batch)
             if found is None:
-                return None
-            confirmed.update(found)
-        return confirmed
+                unchecked.update(batch)
+            else:
+                confirmed.update(found)
+        return confirmed, unchecked
 
     async def _scan_on_host(
         self, host: Host, scan_id: str, kind: str, paths: list[str], settings: dict[str, Any],
@@ -838,10 +913,11 @@ class Defender:
                 return av.ScanResult(status="error", busy=True), "", minutes
             # Die Einstellung gilt nur für den Wächter.
             use_clamd = bool(settings.get("watch_use_clamdscan", False))
+            resume = await self._watch_batch(host.id)
             command = av.build_watch_command(paths, minutes=minutes, max_filesize_mb=max_mb, use_clamd=use_clamd,
-                                             mark=mark, skip_folders=exclude)
+                                             mark=mark, skip_folders=exclude, resume=resume)
             args = av.watch_helper_args(paths, minutes=minutes, max_filesize_mb=max_mb, use_clamd=use_clamd, mark=mark,
-                                        skip_folders=exclude, limit_s=limit)
+                                        skip_folders=exclude, limit_s=limit, resume=resume)
         else:
             command = av.build_scan_command(paths, max_filesize_mb=max_mb, exclude=exclude, mark=mark,
                                             use_clamd=kind == "quick")
@@ -854,7 +930,9 @@ class Defender:
         if args is None:
             command = av.as_root(command, required=False)
         else:
-            version = av.HELPER_QUICK_SCAN_VERSION if kind == "quick" else av.HELPER_SCAN_VERSION
+            version = {
+                "quick": av.HELPER_QUICK_SCAN_VERSION, "watch": av.HELPER_WATCH_VERSION,
+            }.get(kind, av.HELPER_SCAN_VERSION)
             command = av.via_helper(args, command, version=version, required=False)
         try:
             binding = {"expected_ssh_identity": expected_ssh_identity} if expected_ssh_identity else {}
@@ -863,7 +941,15 @@ class Defender:
             output = (result.stdout or "") + (result.stderr or "")
             # Die Wurzeln sind genau die Pfade, die der Befehl gescannt hat: Funde außerhalb davon sind nie echt.
             abort_reason = CONNECTION_REASON if getattr(result, "connection_lost", False) else None
-            parsed = av.parse_scan_output(output, mark, roots=paths, limit_s=limit, abort_reason=abort_reason)
+            cut = abort_reason is not None or (result.exit_code or 0) < 0 or getattr(result, "truncated", False)
+            parsed = av.parse_scan_output(
+                av.complete_lines(output) if cut else output, mark, roots=paths, limit_s=limit,
+                abort_reason=abort_reason, kind=kind,
+            )
+            if getattr(result, "truncated", False) or abort_reason:
+                parsed.watch_batch = None
+                if kind == "watch":
+                    parsed.section_incomplete = True
             if result.exit_code == 127:
                 parsed = av.ScanResult(status="error", error=av.NOT_INSTALLED_MESSAGE)
         except Exception as exc:  # noqa: BLE001 - jeder Fehler landet sichtbar am Scan
@@ -879,10 +965,17 @@ class Defender:
                     f"Zeitüberschreitung: Deck hat nach {av.duration_text(limit)} aufgehört, auf den Scan zu warten. "
                     "Der Scan auf dem Server kann noch laufen."
                 )
+                output = "".join(getattr(exc, "partial_output", ()))
+                if output:
+                    partial = av.parse_scan_output(
+                        av.complete_lines(output), mark, roots=paths, limit_s=limit, abort_reason=error, kind=kind,
+                    )
+                    if partial.infected:
+                        return partial, output, minutes
             else:
                 error = _describe(exc, timeout_s=limit)
-            if kind == "quick" and isinstance(exc, TimeoutError) and not getattr(exc, "readable", False):
-                error += f" {av.SCAN_TIMEOUT_HELP}"
+            if isinstance(exc, TimeoutError) and not getattr(exc, "readable", False):
+                error += f" {av.scan_timeout_help(kind)}"
             parsed = av.ScanResult(
                 status="error", error=error,
                 start_failed=error.startswith(SCAN_START_ERROR_PREFIX)
@@ -1004,15 +1097,21 @@ class Defender:
                 scan.error = REALTIME_OUTSIDE
             scan.output_tail = output[-4000:] if output else None
             scan.finished_at = _now()
-            if kind == "watch" and minutes:
-                scan.watch_window_min = minutes
+            if kind == "watch":
+                scan.watch_complete = parsed.status in {"clean", "infected"} and not (
+                    parsed.skipped or parsed.unreliable or parsed.section_incomplete or parsed.aborted
+                )
+                scan.watch_batch = parsed.watch_batch
+                if minutes:
+                    scan.watch_window_min = minutes
             if kind == "watch" and parsed.status == "error" and parsed.skipped:
-                await self._drop_previous_capped_watch_row(session, host.id, scan_id)
+                await self._drop_previous_capped_watch_row(session, scan)
             if warn_gap and not busy:
                 session.add(ScanRecord(
                     id=_new_id("scan"), host_id=host_id, host_name=scan.host_name, kind=kind, paths=scan.paths,
                     trigger=scan.trigger, status="error", infected=0, error=WATCH_BLOCKED_MESSAGE,
                     started_at=scan.started_at, finished_at=scan.finished_at, watch_window_min=minutes,
+                    watch_complete=False,
                 ))
             for path, sig in parsed.findings:
                 confirmed = path in parsed.confirmed_paths
@@ -1020,15 +1119,19 @@ class Defender:
                 outside_watch = path in parsed.outside_watch
                 path_note = REALTIME_OUTSIDE if outside_watch else None if confirmed else unsure_note
                 note = path_note or held_note
-                folder = None if path_note else _matching_folder(path, folders)
+                shown_path = rt.display_text(path)
+                path_bytes = path.encode("utf-8", "surrogateescape") if shown_path != path else None
+                folder = None if path_note or path in folders else _matching_folder(path, folders)
                 if folder is not None:
                     excluded_findings.add((path, sig))
                 existing = (await session.execute(
                     select(FindingRecord).where(
-                        FindingRecord.host_id == host_id, FindingRecord.path == path, FindingRecord.status == "detected"
+                        FindingRecord.host_id == host_id, FindingRecord.path == shown_path,
+                        FindingRecord.path_bytes == path_bytes, FindingRecord.status == "detected",
                     ).order_by(FindingRecord.detected_at.desc())
                 )).scalars().first()
                 if existing is not None:
+                    was_unsure = _path_unsure(existing.note)
                     existing.scan_id = scan_id
                     if parsed.aborted and not confirmed:
                         existing.note = _unsure_note(parsed, _without_scan_abort(existing.note))
@@ -1036,7 +1139,15 @@ class Defender:
                         existing.note = _with_unclear_refind_warning(existing.note, _unsure_note(parsed))
                     else:
                         existing.signature = sig[:255]
-                        existing.note = _without_scan_abort(existing.note) or path_note or held_note
+                        previous_note = _without_resolved_scan_notes(existing.note)
+                        existing.note = (
+                            _with_unclear_refind_warning(previous_note, path_note)
+                            if path_note else previous_note or held_note
+                        )
+                    if folder is not None and was_unsure and can_move and not existing.reopened_while_excluded:
+                        existing.status = "ignored"
+                        existing.note = _with_folder_note(existing.note, FOLDER_EXCLUDED_NOTE.format(folder=folder))
+                        existing.status_changed_at = _now()
                     if folder is None and not outside_watch and can_move:
                         quarantine_ids.append(existing.id)
                     continue
@@ -1046,7 +1157,8 @@ class Defender:
                 if not path_note:
                     candidates = (await session.execute(
                         select(FindingRecord).where(
-                            FindingRecord.host_id == host_id, FindingRecord.path == path,
+                            FindingRecord.host_id == host_id, FindingRecord.path == shown_path,
+                            FindingRecord.path_bytes == path_bytes,
                             FindingRecord.signature == sig[:255], FindingRecord.status.in_(("ignored", "restored")),
                             or_(FindingRecord.note.is_(None), FindingRecord.note.not_in(PENTEST_EXCLUDED_NOTES)),
                         ).order_by(FindingRecord.detected_at.desc())
@@ -1063,10 +1175,10 @@ class Defender:
                     known.scan_id = scan_id
                     if known.status == "ignored" and known.note and _is_folder_note(known.note):
                         mark = known.note.rsplit("\n", 1)[-1]
-                        known.note = _with_folder_note(_without_scan_abort(_without_folder_note(known.note)), mark)
+                        known.note = _with_folder_note(_without_resolved_scan_notes(_without_folder_note(known.note)), mark)
                         excluded_findings.add((path, sig))
                     else:
-                        known.note = _without_scan_abort(known.note)
+                        known.note = _without_resolved_scan_notes(known.note)
                         known_findings.append((path, sig))
                     continue
                 moved = quarantined_matches.get((path, sig[:255]))
@@ -1082,7 +1194,8 @@ class Defender:
                 if folder is not None:
                     note = _with_folder_note(note, FOLDER_EXCLUDED_NOTE.format(folder=folder))
                 session.add(FindingRecord(
-                    id=fid, scan_id=scan_id, host_id=host_id, host_name=host.display_name or host.name, path=path,
+                    id=fid, scan_id=scan_id, host_id=host_id, host_name=host.display_name or host.name,
+                    path=shown_path, path_bytes=path_bytes,
                     signature=sig[:255], status="ignored" if folder is not None else "detected", detected_at=_now(),
                     status_changed_at=_now() if folder is not None else None, note=note,
                 ))
@@ -1098,7 +1211,7 @@ class Defender:
             await self._ctx.audit.log(
                 action=f"{EXT_ID}.malware_found", outcome="success", target_type="host", target_id=host_id,
                 reason=f"{parsed.infected} Fund(e) bei {KIND_LABEL.get(kind, kind)}",
-                detail={"scan_id": scan_id, "findings": [{"path": p, "signature": s} for p, s in parsed.findings[:20]],
+                detail={"scan_id": scan_id, "findings": [{"path": rt.display_text(p), "signature": s} for p, s in parsed.findings[:20]],
                         "unreliable": parsed.unreliable, "known": len(known_findings) + len(already_quarantined)},
                 correlation_id=scan_id,
             )
@@ -1114,6 +1227,8 @@ class Defender:
                 body = f"ClamAV meldet {parsed.infected} Fund(e). {hint}"
                 if quarantined:
                     body += f"\n{quarantined} in Quarantäne verschoben."
+                elif parsed.can_confirm_findings:
+                    body += "\n" + (held_note or "Noch nicht in Quarantäne – bitte prüfen.")
             else:
                 names = ", ".join(f"{p} ({s})" for p, s in fresh[:3])
                 body = (
@@ -1158,6 +1273,8 @@ class Defender:
             return False, "Unbekannter Fund."
         if finding.status != "detected":
             return False, "Dieser Fund ist nicht (mehr) offen."
+        if finding.path_bytes is not None:
+            return False, "Der Dateiname konnte nicht unverändert gelesen werden. Bitte auf dem Server nachsehen."
         if finding_id in self._quarantine_follow:
             return False, QUARANTINE_STILL_FOLLOWING.format(until=self._quarantine_follow[finding_id][1])
         if finding_id in self._quarantining:
@@ -1177,8 +1294,10 @@ class Defender:
         host = await self._ctx.hosts.get(finding.host_id)
         if host is None:
             return False, "Server nicht mehr bekannt."
+
         async def check_exclusion() -> None:
-            if _matching_folder(finding.path, _exclusion_folders(await self._settings())) is not None:
+            folders = _exclusion_folders(await self._settings())
+            if finding.path not in folders and _matching_folder(finding.path, folders) is not None:
                 raise _QuarantineExcluded("Der Ordner ist von den Scans ausgenommen.")
 
         if automatic:
@@ -1321,19 +1440,29 @@ class Defender:
                     update(FindingRecord).where(
                         FindingRecord.id == finding_id, FindingRecord.status == row.status,
                         FindingRecord.note == row.note,
-                    ).values(note=updated, status_changed_at=_now())
+                    ).values(note=updated, status_changed_at=_now()).returning(FindingRecord.host_id)
                 )
-                if result.rowcount:
+                host_id = result.scalar_one_or_none()
+                if host_id is not None:
+                    connection = await session.connection()
+                    await connection.run_sync(_advance_finding_revision, host_id, row.status in ACTIVE_FINDING_STATUSES)
                     return True
 
     async def drop_stale_follow_notes(self) -> int:
         """Beim Start: Eine Nachschau aus der Zeit vor dem Neustart läuft nicht mehr; ihr Versprechen am Fund wird ersetzt."""
-        stale = (FindingRecord.status == "detected", FindingRecord.note.contains(QUARANTINE_FOLLOWING_MARK))
+        stale = (
+            FindingRecord.status.in_(("detected", "ignored")),
+            FindingRecord.note.contains(QUARANTINE_FOLLOWING_MARK),
+        )
         async with self._ctx.db.session() as session:
             await session.execute(update(FindingRecord).where(*stale).values(id=FindingRecord.id))
             rows = (await session.execute(select(FindingRecord).where(*stale))).scalars().all()
             for row in rows:
-                row.note = _with_quarantine_follow_result(row.note, QUARANTINE_LATE_UNKNOWN)
+                previous = _without_folder_note(row.note)
+                note = _with_quarantine_follow_result(previous, QUARANTINE_LATE_UNKNOWN)
+                if row.note and previous != row.note:
+                    note = _with_folder_note(note, row.note.rsplit("\n", 1)[-1])
+                row.note = note
                 row.status_changed_at = _now()
             return len(rows)
 
@@ -1369,16 +1498,18 @@ class Defender:
             row.status_changed_at = _now()
             return True
 
-    async def sync_excluded_findings(self, *, reapply: str | None = None) -> None:
+    async def sync_excluded_findings(self, *, reapply: str | None = None, startup: bool = False) -> None:
         """Gleicht geänderte Ordnerausschlüsse ab und wendet auf Wunsch einen vorhandenen erneut an."""
         async with self._exclusions_lock:
             folders = _exclusion_folders(await self._settings())
-            await self._sync_folders(folders, reapply=reapply)
+            await self._sync_folders(folders, reapply=reapply, startup=startup)
 
-    async def _sync_folders(self, folders: tuple[str, ...], *, reapply: str | None = None) -> None:
+    async def _sync_folders(
+        self, folders: tuple[str, ...], *, reapply: str | None = None, startup: bool = False,
+    ) -> None:
         """Schreibt den gelesenen Stand unter der Ausschlusssperre."""
         previous = self._synced_folders
-        reapplied = (reapply,) if reapply is not None and reapply in folders else ()
+        reapplied = (reapply,) if not startup and reapply is not None and reapply in folders else ()
         if previous is not None and set(folders) == set(previous) and not reapplied:
             return
         async with self._ctx.db.session() as session:
@@ -1386,14 +1517,19 @@ class Defender:
                 select(FindingRecord).where(FindingRecord.status.in_(("detected", "ignored", "quarantined")))
                 .order_by(FindingRecord.detected_at.desc())
             )).scalars().all()
-            active = {(r.host_id, r.path) for r in rows if r.status in ACTIVE_FINDING_STATUSES}
+            active = {(r.host_id, r.path, r.path_bytes) for r in rows if r.status in ACTIVE_FINDING_STATUSES}
             for row in rows:
                 marked = row.status == "ignored" and row.note and _is_folder_note(row.note)
                 if row.status != "detected" and not marked:
                     continue
-                folder = None if _path_unsure(row.note) or row.path in folders else _matching_folder(row.path, folders)
+                covering_folder = _matching_folder(row.path, folders)
+                folder = None if _path_unsure(row.note) or row.path in folders else covering_folder
                 if folder is not None:
-                    already_covered = row.reopened_while_excluded or _matching_folder(row.path, previous or ()) is not None
+                    already_covered = (
+                        row.reopened_while_excluded
+                        or _matching_folder(row.path, previous or ()) is not None
+                        or REALTIME_OUTSIDE in (row.note or "").split(_NOTE_SEPARATOR)
+                    )
                     if not marked and already_covered and not _matching_folder(row.path, reapplied):
                         continue
                     note = _with_folder_note(_without_folder_note(row.note), FOLDER_EXCLUDED_NOTE.format(folder=folder))
@@ -1402,16 +1538,16 @@ class Defender:
                         row.note = note
                         row.reopened_while_excluded = False
                         row.status_changed_at = _now()
-                elif row.status == "detected" and row.reopened_while_excluded:
+                elif row.status == "detected" and row.reopened_while_excluded and covering_folder is None:
                     row.reopened_while_excluded = False
-                elif marked and (row.host_id, row.path) not in active:
+                elif marked and (row.host_id, row.path, row.path_bytes) not in active:
                     pentest = _matching_folder(row.path, tuple(await self.pentest_tool_folders(row.host_id)))
                     row.note = _without_folder_note(row.note)
                     if pentest is not None:
                         row.note = _with_folder_note(row.note, PENTEST_EXCLUDED_NOTE.format(folder=pentest))
                     else:
                         row.status = "detected"
-                        active.add((row.host_id, row.path))
+                        active.add((row.host_id, row.path, row.path_bytes))
                     row.status_changed_at = _now()
         self._synced_folders = folders
 
@@ -1488,8 +1624,10 @@ class Defender:
                     "Einstellungen, „Ausgenommene Ordner“.")
         return None
 
-    async def exclude_folder_for_findings(self, host_id: str, folder: str) -> tuple[str, int]:
-        """Nimmt den Ordner auf allen Servern aus und gibt Pfad und Zahl geschlossener Funde zurück."""
+    async def exclude_folder_for_findings(
+        self, host_id: str, folder: str, *, actor: Actor | None = None,
+    ) -> tuple[str, int, int]:
+        """Gibt Pfad, geschlossene und ungeprüfte Funde auf allen Servern zurück."""
         # Fundpfade sind wörtlich: Angenommen wird nur ein Pfad in Normalform ohne Sternchen, sonst gälte beim Scan ein anderer Ordner.
         normal = av.exclude_folder(folder)
         if normal is None or normal != folder or "*" in folder or av.exclude_folder(normal) != normal:
@@ -1502,13 +1640,9 @@ class Defender:
             raise ExcludeRefused(problem)
         prefix = normal + "/"
         # Erst die Ausnahme, dann die Funde: Scheitert das Speichern, bleiben die Funde offen.
-        already_excluded = False
-
         def add(current: Any) -> list[str]:
-            nonlocal already_excluded
             listed = [e for e in (current or []) if isinstance(e, str)]
             folders = _exclusion_folders({"exclude_paths": listed})
-            already_excluded = _matching_folder(normal, folders) is not None
             return listed if normal in folders else [*listed, normal]
 
         async with self._ctx.db.session() as session:
@@ -1519,18 +1653,28 @@ class Defender:
         if not any(r.host_id == host_id for r in inside):
             raise ExcludeRefused("In diesem Ordner ist kein Fund offen.")
         await self._ctx.settings.update("exclude_paths", add)
-        # Neue Ausschlüsse gleicht der Einstellungshook ab.
-        if already_excluded:
-            await self.sync_excluded_findings(reapply=normal)
+        # Nur die ausdrückliche Ordneraktion schließt auch Funde außerhalb des Echtzeit-Wächters.
+        await self.sync_excluded_findings(reapply=normal)
+        inside_ids = {row.id for row in inside}
         async with self._ctx.db.session() as session:
             rows = (await session.execute(
-                select(FindingRecord).where(FindingRecord.id.in_([r.id for r in inside]))
-            )).scalars()
-            closed = sum(
-                r.status == "ignored" and bool(r.note) and _is_folder_note(r.note)
-                for r in rows
+                select(FindingRecord).where(
+                    func.substr(FindingRecord.path, 1, len(prefix)) == prefix, FindingRecord.status == "ignored",
+                )
+            )).scalars().all()
+            closed = sum(r.id in inside_ids and bool(r.note) and _is_folder_note(r.note) for r in rows)
+        if actor is not None:
+            await self._ctx.audit.log(
+                action=f"{EXT_ID}.folder_excluded", outcome="success",
+                reason=f"{host_id}:{normal} ({closed} Funde)", actor=actor,
             )
-        return normal, closed
+        # Während des Audit-Eintrags können Scans weitere Funde speichern.
+        async with self._exclusions_lock, self._ctx.db.session() as session:
+            notes = await session.scalars(select(FindingRecord.note).where(
+                func.substr(FindingRecord.path, 1, len(prefix)) == prefix, FindingRecord.status == "detected",
+            ))
+            unchecked = sum(_path_unsure(note) for note in notes)
+        return normal, closed, unchecked
 
     async def set_pentest_tool_excludes(self, host_id: str, os_id: str, *, enabled: bool) -> tuple[list[str], int]:
         """Aktiviert Werkzeug-Ausnahmen für Pentest-Systeme oder nimmt gespeicherte Ausnahmen zurück."""
@@ -1629,6 +1773,8 @@ class Defender:
             if identity is None:
                 raise ExcludeRefused(_PENTEST_SSH_CHANGED)
             current = await self.host_status(host, refresh=True, expected_ssh_identity=identity)
+            if identity != await self._ctx.hosts.ssh_identity(host_id):
+                raise ExcludeRefused(_PENTEST_SSH_CHANGED)
             if current.get("os_id") != os_id:
                 raise ExcludeRefused("Das erkannte System passt nicht mehr. Bitte lade die Seite neu.")
             folders = []
@@ -1690,7 +1836,8 @@ class Defender:
                     # Eine ältere Quarantäne betrifft keine später neu angelegte Datei.
                     other = (await session.execute(
                         select(FindingRecord.id).where(
-                            FindingRecord.host_id == host_id, FindingRecord.path == row.path, FindingRecord.id != row.id,
+                            FindingRecord.host_id == host_id, FindingRecord.path == row.path,
+                            FindingRecord.path_bytes == row.path_bytes, FindingRecord.id != row.id,
                             or_(
                                 FindingRecord.status == "detected",
                                 and_(
@@ -1735,7 +1882,8 @@ class Defender:
                 # Je Datei höchstens ein offener Fund, wie bei `reopen`.
                 other = (await session.execute(
                     select(FindingRecord.id).where(
-                        FindingRecord.host_id == host_id, FindingRecord.path == row.path, FindingRecord.id != row.id,
+                        FindingRecord.host_id == host_id, FindingRecord.path == row.path,
+                        FindingRecord.path_bytes == row.path_bytes, FindingRecord.id != row.id,
                         FindingRecord.status.in_(("detected", "quarantined")),
                     ).limit(1)
                 )).scalar_one_or_none()
@@ -1759,7 +1907,8 @@ class Defender:
             # Je Datei höchstens ein offener Fund: Der Scan ordnet eine Meldung genau einem offenen Fund zu.
             other = (await session.execute(
                 select(FindingRecord.id).where(
-                    FindingRecord.host_id == row.host_id, FindingRecord.path == row.path, FindingRecord.id != row.id,
+                    FindingRecord.host_id == row.host_id, FindingRecord.path == row.path,
+                    FindingRecord.path_bytes == row.path_bytes, FindingRecord.id != row.id,
                     FindingRecord.status.in_(("detected", "quarantined")),
                 ).limit(1)
             )).scalar_one_or_none()
@@ -2060,16 +2209,20 @@ class Defender:
 
     async def _notify_audits(self, results: list[tuple[Host, av.LynisResult]], *, resumed: bool = False) -> None:
         warnings = sum(len(r.warnings) for _, r in results if r.status == "ok")
-        failed = [h.display_name or h.name for h, r in results if r.status != "ok"]
-        if results and (warnings or failed):
+        failed = sum(r.status != "ok" for _, r in results)
+        if warnings or failed:
             lines = [
-                f"- {h.display_name or h.name}: " + (f"Index {r.hardening_index}, {len(r.warnings)} Warnung(en)" if r.status == "ok" else f"Fehler ({r.error})")
+                f"- {h.display_name or h.name}: " + (
+                    f"Index {r.hardening_index}, {len(r.warnings)} Warnung(en)" if r.status == "ok" else "Audit fehlgeschlagen."
+                )
                 for h, r in results
             ]
+            if failed:
+                lines.append("Den Grund zeigt der Bereich „Härtung“, wenn du Serverbefehle ausführen darfst.")
             if resumed:
                 lines.append("Das Dashboard wurde währenddessen neu gestartet.")
             await self._ctx.notify.send(Notification(
-                title=f"Härtungs-Audit: {warnings} Warnung(en), {len(failed)} Fehler",
+                title=f"Härtungs-Audit: {warnings} Warnung(en), {failed} Fehler",
                 body="\n".join(lines), severity=Severity.WARNING,
                 payload={"notification_type": "shield.audit", "path": f"{SOC_PATH}?tab=hardening", "tags": ["shield"], **host_scope(h.id for h, _ in results)},
             ))
@@ -2093,6 +2246,10 @@ class Defender:
                     host, av.STATUS_COMMAND, timeout_s=STATUS_TIMEOUT, terminal_controls=True, **binding,
                 )
             st = av.parse_status(res.stdout or "")
+            if getattr(res, "exit_code", 0) != 0 or not st.complete:
+                self._status_cache.pop(host.id, None)
+                return {"reachable": False, "error": "Virenschutzstatus konnte nicht vollständig gelesen werden.",
+                        "clamav_installed": False, "lynis_installed": False}
             data = {
                 "reachable": True, "clamav_installed": st.clamav_installed, "clamav_version": st.clamav_version,
                 "signature_version": st.signature_version, "signature_date": st.signature_date,
@@ -2129,10 +2286,14 @@ class Defender:
         try:
             binding = {"expected_ssh_identity": expected_ssh_identity} if expected_ssh_identity else {}
             with self._ctx.exec.read_access(host):
-                res = await self._ctx.exec.run(host, rt.READINESS_COMMAND, timeout_s=STATUS_TIMEOUT, **binding)
+                res = await self._ctx.exec.run(
+                    host, rt.READINESS_COMMAND, timeout_s=STATUS_TIMEOUT, terminal_controls=True, **binding,
+                )
             data = {"reachable": True, **rt.readiness_dict(rt.parse_readiness(res.stdout or ""))}
         except Exception as exc:  # noqa: BLE001
-            reason = exc.detail if isinstance(exc, ActionBlocked) and exc.rule == "ssh_target_changed" else "Server nicht erreichbar."
+            reason = STATUS_CHECK_FAILED
+            if isinstance(exc, ActionBlocked) and exc.rule == "ssh_target_changed" and exc.detail:
+                reason = exc.detail
             data = {"reachable": False, "possible": False, "error": _describe(exc, timeout_s=STATUS_TIMEOUT),
                     "reasons": [reason], "notes": []}
         if expected_ssh_identity is None:
@@ -2141,7 +2302,7 @@ class Defender:
             self.forget_readiness(host.id)
         return data
 
-    async def overview(self, *, refresh: bool = False, show_output: bool = True) -> dict[str, Any]:
+    async def overview(self, *, refresh: bool = False, show_output: bool) -> dict[str, Any]:
         hosts = await self.target_hosts()
         known_ids = {h.id for h in await self._ctx.hosts.list()}
         hosts = [h for h in hosts if h.id in known_ids]
@@ -2170,14 +2331,16 @@ class Defender:
                 last_audits.setdefault(row.host_id, row)
                 if row.status == "ok" and row.hardening_index is not None:
                     last_ok_audits.setdefault(row.host_id, row)
-            counts = dict((await session.execute(
-                select(FindingRecord.status, func.count()).where(FindingRecord.host_id.in_(known_ids)).group_by(FindingRecord.status)
-            )).all())
-            # Dieselbe Quelle wie die Gesamtzahl oben (Funde samt Zustand, nicht das Ergebnis des letzten Scans), sonst
-            # widersprächen sich Kopf und Zeile nach Quarantäne oder Löschen, und offene Funde des Wächters fehlten.
-            open_by_host = dict((await session.execute(
-                select(FindingRecord.host_id, func.count()).where(FindingRecord.status == "detected").group_by(FindingRecord.host_id)
-            )).all())
+            counts: dict[str, int] = {}
+            open_by_host: dict[str, int] = {}
+            for host_id, status, count in (await session.execute(
+                select(FindingRecord.host_id, FindingRecord.status, func.count())
+                .where(FindingRecord.host_id.in_(known_ids))
+                .group_by(FindingRecord.host_id, FindingRecord.status)
+            )).all():
+                counts[status] = counts.get(status, 0) + count
+                if status == "detected":
+                    open_by_host[host_id] = count
             # Was aus den Funden des letzten befallenen Scans wurde. Ein späterer Lauf (etwa der Wächter) hängt
             # wiedergefundene Funde an sich selbst (`scan_id`); darum zählen alle Läufe des Servers ab dem Scanstart.
             infected_last = {s.host_id: s for s in last_scans.values() if s.status == "infected"}
@@ -2211,6 +2374,8 @@ class Defender:
         now = _now().timestamp()
         realtime_states = await load_baselines(self._ctx, rt.STATE_KIND)
         for host, st in zip(hosts, statuses, strict=True):
+            if not show_output and st.get("error"):
+                st = {**st, "error": STATUS_CHECK_FAILED}
             scan = last_scans.get(host.id)
             audit = last_audits.get(host.id)
             ok_audit = last_ok_audits.get(host.id)
@@ -2226,7 +2391,8 @@ class Defender:
                 "open_findings": int(open_by_host.get(host.id, 0)),
                 "last_scan_outcome": scan_outcome(scan_findings.get(host.id)) if scan and scan.status == "infected" else None,
                 "last_audit": {"status": audit.status, "hardening_index": audit.hardening_index, "warnings": len(audit.warnings),
-                               "created_at": _ts(audit.created_at), "error": audit.error} if audit else None,
+                               "created_at": _ts(audit.created_at), "error": audit.error if show_output else None,
+                               "output_hidden": not show_output} if audit else None,
                 # Letztes erfolgreiches Audit: bleibt sichtbar, wenn das neueste gescheitert ist.
                 "last_ok_audit": {"status": ok_audit.status, "hardening_index": ok_audit.hardening_index, "warnings": len(ok_audit.warnings),
                                   "created_at": _ts(ok_audit.created_at), "error": None} if ok_audit else None,
@@ -2262,6 +2428,7 @@ class Defender:
         reasons = protection.signature_reasons(rows) + _scan_reasons(rows) + reasons
         return {
             "hosts": rows,
+            "open_findings_by_host": dict(sorted(open_by_host.items())),
             "summary": {
                 # "hosts" sind nur die prüfbaren Server (Linux, verwaltet, mit SSH-Zugang, ggf. passende Markierung);
                 # "hosts_known" alle eingerichteten: Die Seite unterscheidet "keiner angelegt" von "keiner prüfbar".
@@ -2288,7 +2455,7 @@ class Defender:
         }
 
     async def send_briefing(self, updates: dict[str, Any] | None = None, guard: tuple[str | None, list[str]] | None = None) -> dict[str, Any]:
-        overview = await self.overview(refresh=True)
+        overview = await self.overview(refresh=True, show_output=False)
         waiting = await self._waiting_approvals()
         crashes = await self._container_crashes()
         title, body, level = build_briefing(overview, await self._ctx.hosts.list(), updates, guard, waiting=waiting, crashes=crashes)
@@ -2332,7 +2499,7 @@ class Defender:
     # --- Listen -----------------------------------------------------------------
 
     async def list_scans(
-        self, *, host: str | None = None, limit: int = 100, include_watch: bool = False, show_output: bool = True,
+        self, *, host: str | None = None, limit: int = 100, include_watch: bool = False, show_output: bool,
     ) -> list[dict[str, Any]]:
         ids = [h.id for h in await self._ctx.hosts.list()]
         stmt = select(ScanRecord).where(ScanRecord.host_id.in_(ids)).order_by(ScanRecord.started_at.desc()).limit(limit)
@@ -2362,8 +2529,13 @@ class Defender:
 
     async def findings_page(
         self, *, host: str | None = None, status: str | None = None, active_only: bool = False,
-        before: tuple[datetime, str] | None = None, limit: int = 5000,
+        before: tuple[datetime, str] | None = None, limit: int | None = None,
+        active: bool | None = None, offset: int = 0, cursor: str | None = None,
     ) -> dict[str, Any]:
+        if limit is None:
+            limit = 200 if active is not None else 5000
+        if active is not None:
+            return await self._active_findings_page(active=active, host=host, offset=offset, limit=limit, cursor=cursor)
         ids = [h.id for h in await self._ctx.hosts.list()]
         base = select(FindingRecord).where(FindingRecord.host_id.in_(ids))
         if host:
@@ -2388,7 +2560,62 @@ class Defender:
             next_cursor = f"{last.detected_at.astimezone(UTC).isoformat()}|{last.id}"
         return {"items": [finding_out(r) for r in rows[:limit]], "total": total, "next_cursor": next_cursor}
 
-    async def latest_audits(self) -> list[dict[str, Any]]:
+    async def _active_findings_page(
+        self, *, active: bool, host: str | None = None, offset: int = 0, limit: int = 200, cursor: str | None = None,
+    ) -> dict[str, Any]:
+        cursor_at = None
+        cursor_id = None
+        if cursor is not None:
+            try:
+                stamp, cursor_id = cursor.split("|", 1)
+                cursor_at = datetime.fromisoformat(stamp)
+                if cursor_at.tzinfo is None or not cursor_id or len(cursor_id) > 64:
+                    raise ValueError
+                cursor_at = cursor_at.astimezone(UTC)
+            except (ValueError, OverflowError) as exc:
+                raise ValueError("Ungültige Seitenmarke für die Funde. Bitte die Liste neu laden.") from exc
+        ids = [h.id for h in await self._ctx.hosts.list()]
+        if host:
+            ids = [host] if host in ids else []
+        where = [FindingRecord.host_id.in_(ids)]
+        if active:
+            where.append(FindingRecord.status.in_(ACTIVE_FINDING_STATUSES))
+        revision_column = FindingRevisionRecord.active_revision if active else FindingRevisionRecord.revision
+        counter = select(func.coalesce(func.sum(revision_column), 0)).where(
+            FindingRevisionRecord.host_key.in_(ids)
+        ).scalar_subquery()
+        totals = select(
+            func.count().label("total"), counter.label("counter"),
+        ).select_from(FindingRecord).where(*where).cte("finding_totals")
+        stmt = select(FindingRecord).where(*where).order_by(FindingRecord.detected_at.desc(), FindingRecord.id).limit(limit + 1)
+        if cursor_at is not None:
+            # Die Seitenmarke bleibt gültig, auch wenn der letzte geladene Fund inzwischen erledigt wurde.
+            stmt = stmt.where(or_(
+                FindingRecord.detected_at < cursor_at,
+                (FindingRecord.detected_at == cursor_at) & (FindingRecord.id > cursor_id),
+            ))
+        elif offset:
+            # Hinter dem Listenende überspringt LIMIT 0 die Seitensuche in SQLite.
+            total = select(totals.c.total).scalar_subquery()
+            stmt = stmt.limit(case((total > offset, limit + 1), else_=0)).offset(offset)
+        page = aliased(FindingRecord, stmt.cte())
+        order = (page.detected_at.desc(), page.id)
+        # Seite, Gesamtzahl und Revisionszähler stammen aus demselben SQLite-Stand.
+        query = select(page, totals.c.total, totals.c.counter).select_from(totals).outerjoin(page, true()).order_by(*order)
+        async with self._ctx.db.session() as session:
+            results = (await session.execute(query)).all()
+            first = results[0]
+            rows = [row for row, _, _ in results if row is not None]
+            has_more = len(rows) > limit
+            rows = rows[:limit]
+            next_cursor = f"{rows[-1].detected_at.isoformat()}|{rows[-1].id}" if has_more else None
+            revision = sha256(repr((active, sorted(set(ids)), first.total, first.counter)).encode()).hexdigest()
+            return {
+                "items": [finding_out(row) for row in rows], "total": int(first.total), "offset": offset, "limit": limit,
+                "next_cursor": next_cursor, "revision": revision,
+            }
+
+    async def latest_audits(self, *, show_output: bool) -> list[dict[str, Any]]:
         ids = [h.id for h in await self._ctx.hosts.list()]
         async with self._ctx.db.session() as session:
             rows = (await session.execute(select(AuditRecord).where(AuditRecord.host_id.in_(ids))
@@ -2396,15 +2623,14 @@ class Defender:
             latest: dict[str, AuditRecord] = {}
             for r in rows:
                 latest.setdefault(r.host_id, r)
-            return [audit_out(r) for r in latest.values()]
+            return [audit_out(r, show_output=show_output) for r in latest.values()]
 
     async def finding(self, finding_id: str) -> dict[str, Any] | None:
         row = await self._finding(finding_id)
         return finding_out(row) if row else None
 
 
-# Aktive Zustände und ihre Obergrenze je Abruf.
-ACTIVE_FINDING_STATUSES = ("detected", "quarantined")
+# Obergrenze für offene Funde und Quarantäne in der bisherigen Fundliste.
 ACTIVE_FINDINGS_LIMIT = 5000
 
 DEFAULT_CRONS = {"quick": "0 2 * * *", "deep": "30 3 * * 0", "audit": "0 1 * * *", "briefing": "0 7 * * *"}

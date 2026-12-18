@@ -4,18 +4,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import posixpath
+import re
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, unquote, urlsplit
+from xml.etree.ElementTree import Element, TreeBuilder
 
 import httpx
 from defusedxml import ElementTree as SafeET
-from nodvard_sdk.errors import TargetAddressBlocked
+from defusedxml.common import DefusedXmlException
+from nodvard_sdk.errors import FileSearchIncomplete, HttpResponseTooLarge, TargetAddressBlocked
 
 if TYPE_CHECKING:
     from nodvard_sdk import ExtensionContext
@@ -23,6 +27,24 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 _DAV = "{DAV:}"
+_MAX_PROPFIND_BYTES = 4 * 1024 * 1024
+_PROPFIND_TIMEOUT_S = 30.0
+_MAX_WRITE_RESPONSE_BYTES = 64 * 1024
+_MAX_AFFECTED_PATHS = 10
+_MAX_AFFECTED_STATUSES = 3
+_MAX_DISPLAY_PATH = 160
+_MULTISTATUS_WRITES = {"DELETE", "MOVE"}
+_HTML_START = re.compile(rb"<(?:!doctype\s+html|html|head|body|form)(?:\s|[/>])", re.IGNORECASE)
+_INVALID_DAV_RESPONSE = (
+    "Nextcloud hat keine gültige WebDAV-Antwort geschickt. Prüfe die Adresse in den Einstellungen "
+    "(die Adresse der Nextcloud, ohne /remote.php/dav)."
+)
+_COMPLETED_WRITE_STATUSES = {
+    "PUT": {200, 201, 204},
+    "MKCOL": {200, 201, 204},
+    "MOVE": {200, 201, 204},
+    "DELETE": {200, 201, 204},
+}
 
 
 class WebDavError(Exception):
@@ -30,6 +52,18 @@ class WebDavError(Exception):
     der Text wird der Person gezeigt und im Protokoll ohne Traceback vermerkt."""
 
     readable = True
+
+
+class WebDavMetadataTooLarge(WebDavError):
+    """Die Metadaten passen nicht in das Leselimit."""
+
+
+class WebDavMetadataTimeout(WebDavError):
+    """Beim Warten auf Metadaten ist eine Frist abgelaufen."""
+
+
+class WebDavEncodedFile(WebDavError):
+    """Die Datei wurde trotz Accept-Encoding: identity komprimiert übertragen."""
 
 
 def redirect_text(status_code: int | None = None) -> str:
@@ -129,14 +163,37 @@ def _connection_text(text: str) -> str:
     return "Die Nextcloud ist nicht erreichbar. Prüfe Adresse und Port und ob der Server läuft."
 
 
+def _display_path(path: str) -> str:
+    text = "".join(
+        char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
+        for char in path[:_MAX_DISPLAY_PATH]
+    )
+    return text if len(text) <= _MAX_DISPLAY_PATH and len(path) <= _MAX_DISPLAY_PATH else text[:_MAX_DISPLAY_PATH] + "…"
+
+
+def _is_html_response(response: Any) -> bool:
+    content_type = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+    if content_type in {"text/html", "application/xhtml+xml"}:
+        return response.status_code != 204 or bool(response.content)
+    sample = response.content[:1024].removeprefix(b"\xef\xbb\xbf").lstrip()
+    if sample.startswith(b"<?xml"):
+        sample = sample.partition(b"?>")[2].lstrip()
+    while sample.startswith(b"<!--"):
+        sample = sample.partition(b"-->")[2].lstrip()
+    return bool(_HTML_START.match(sample))
+
+
 def _status_problem(method: str, path: str, status_code: int) -> str | None:
-    """`None` bei 2xx, sonst ein fester Satz, nie der Antworttext: Der kommt vom Server und stünde sonst unverändert
-    im Dateimanager. Auch 3xx gilt nie als Erfolg, sonst sähen PUT, MKCOL, MOVE und DELETE erledigt aus."""
-    if 200 <= status_code < 300:
+    """`None` bei Erfolg, sonst ein fester Satz ohne Antworttext des Servers."""
+    completed = _COMPLETED_WRITE_STATUSES.get(method)
+    if 200 <= status_code < 300 and (completed is None or status_code in completed):
         return None
     if 300 <= status_code < 400:
         return redirect_text(status_code)
-    where = path if path.startswith("/") else f"/{path}"
+    where = _display_path(path if path.startswith("/") else f"/{path}")
+    if status_code == 207 and method in _MULTISTATUS_WRITES:
+        action = "löschen" if method == "DELETE" else "verschieben"
+        return f"Nextcloud konnte {where} nicht vollständig {action} (HTTP 207)."
     if status_code == 401:
         return "Nextcloud hat die Anmeldung abgelehnt (HTTP 401). Prüfe Benutzername und App-Passwort in den Einstellungen."
     if status_code == 403:
@@ -200,54 +257,89 @@ class WebDavEntry:
         self.mime = mime
 
 
+def _propfind_entry(response: Element, *, skip_href: str | None, strip_prefix: str) -> WebDavEntry | None:
+    href = response.findtext(f"{_DAV}href")
+    if not href:
+        return None
+    href = href.rstrip("/")
+    decoded_href = _unquote_path_segment(href)
+    if skip_href is not None and decoded_href == skip_href.rstrip("/"):
+        return None
+    prop = response.find(f"{_DAV}propstat/{_DAV}prop")
+    if prop is None:
+        return None
+
+    is_dir = prop.find(f"{_DAV}resourcetype/{_DAV}collection") is not None
+    size_text = prop.findtext(f"{_DAV}getcontentlength")
+    size = int(size_text) if size_text else None
+    modified_text = prop.findtext(f"{_DAV}getlastmodified")
+    modified_at = None
+    if modified_text:
+        try:
+            modified_at = parsedate_to_datetime(modified_text)
+        except (TypeError, ValueError):
+            pass
+
+    logical_path = decoded_href[len(strip_prefix):] if decoded_href.startswith(strip_prefix) else decoded_href
+    return WebDavEntry(
+        name=_unquote_path_segment(href.rsplit("/", 1)[-1]), path=logical_path or "/",
+        is_dir=is_dir, size=None if is_dir else size, modified_at=modified_at,
+        mime=None if is_dir else prop.findtext(f"{_DAV}getcontenttype") or None,
+    )
+
+
 def _parse_propfind(body: bytes, *, skip_href: str | None, strip_prefix: str) -> list[WebDavEntry]:
-    """Einträge einer PROPFIND-Antwort; `skip_href` lässt die angefragte Ressource weg (bei `Depth: 1` steht sie
-    zuerst), `strip_prefix` macht aus dem `href` den wurzel-relativen Pfad, den `list_dir()` und `stat()` annehmen."""
-    # defusedxml: Die Antwort kommt vom Server aus den Einstellungen, dem vertrauen wir nicht blind. Eine WebDAV-Antwort
-    # hat nie eine DTD oder Entitäten; so etwas (XXE, Entity-Bombe) lehnt der Parser ab, statt es aufzulösen.
     root = SafeET.fromstring(body, forbid_dtd=True)
-    entries: list[WebDavEntry] = []
-    for response in root.findall(f"{_DAV}response"):
-        href_el = response.find(f"{_DAV}href")
-        if href_el is None or href_el.text is None:
-            continue
-        href = href_el.text.rstrip("/")
-        decoded_href = _unquote_path_segment(href)
-        if skip_href is not None and decoded_href == skip_href.rstrip("/"):
-            continue
+    return [
+        entry for response in root.iterfind(f"{_DAV}response")
+        if (entry := _propfind_entry(response, skip_href=skip_href, strip_prefix=strip_prefix)) is not None
+    ]
 
-        propstat = response.find(f"{_DAV}propstat")
-        prop = propstat.find(f"{_DAV}prop") if propstat is not None else None
-        if prop is None:
-            continue
 
-        resourcetype = prop.find(f"{_DAV}resourcetype")
-        is_dir = resourcetype is not None and resourcetype.find(f"{_DAV}collection") is not None
+class _SearchPropfind:
+    """Behält nur die WebDAV-Einträge aus dem aktuellen Abschnitt der XML-Antwort."""
 
-        size_el = prop.find(f"{_DAV}getcontentlength")
-        size = int(size_el.text) if size_el is not None and size_el.text else None
+    def __init__(self, limit: int, skip_href: str) -> None:
+        self.remaining = limit
+        self.skip_href = skip_href
+        self.depth = 0
+        self.builder: TreeBuilder | None = None
+        self.rows: list[Element] = []
+        self.finished = 0
 
-        modified_el = prop.find(f"{_DAV}getlastmodified")
-        modified_at = None
-        if modified_el is not None and modified_el.text:
-            try:
-                modified_at = parsedate_to_datetime(modified_el.text)
-            except (TypeError, ValueError):
-                modified_at = None
+    def start(self, tag: str, attrs: dict[str, str]) -> None:
+        if self.depth == 1 and tag == f"{_DAV}response":
+            if self.remaining == 0 and not self.skip_href:
+                raise FileSearchIncomplete
+            self.builder = TreeBuilder()
+        if self.builder is not None:
+            self.builder.start(tag, attrs)
+        self.depth += 1
 
-        mime_el = prop.find(f"{_DAV}getcontenttype")
-        mime = mime_el.text if mime_el is not None else None
+    def data(self, data: str) -> None:
+        if self.builder is not None:
+            self.builder.data(data)
 
-        name = href.rsplit("/", 1)[-1]
-        logical_path = decoded_href[len(strip_prefix):] if decoded_href.startswith(strip_prefix) else decoded_href
-        entries.append(
-            WebDavEntry(
-                name=_unquote_path_segment(name), path=logical_path or "/",
-                is_dir=is_dir, size=None if is_dir else size, modified_at=modified_at,
-                mime=None if is_dir else mime,
-            )
-        )
-    return entries
+    def end(self, tag: str) -> None:
+        self.depth -= 1
+        if self.builder is None:
+            return
+        row = self.builder.end(tag)
+        if self.depth != 1:
+            return
+        self.builder = None
+        self.finished += 1
+        href = row.findtext(f"{_DAV}href") or ""
+        if self.skip_href and _unquote_path_segment(href.rstrip("/")) == self.skip_href:
+            self.skip_href = ""
+            return
+        if self.remaining == 0:
+            raise FileSearchIncomplete
+        self.remaining -= 1
+        self.rows.append(row)
+
+    def close(self) -> None:
+        pass
 
 
 def _unquote_path_segment(value: str) -> str:
@@ -260,10 +352,11 @@ class Download:
     """Geöffnete Datei aus `open_read()`; `aiter_bytes()` übersetzt Lesefehler hier in `WebDavError` und nicht im
     Context-Manager, sonst hinge die alte Ausnahme samt fremdem Antworttext als `__context__` an der neuen."""
 
-    def __init__(self, response: Any, path: str, url: str) -> None:
+    def __init__(self, response: Any, path: str, url: str, *, method: str = "GET") -> None:
         self._response = response
         self._path = path
         self._url = url
+        self._method = method
         self.status_code: int = response.status_code
         self.headers = response.headers
 
@@ -276,7 +369,7 @@ class Download:
             except StopAsyncIteration:
                 return
             except (httpx.HTTPError, TimeoutError) as exc:
-                problem = _transport_problem("GET", self._path, self._url, exc)
+                problem = _transport_problem(self._method, self._path, self._url, exc)
                 if not _quotes_the_answer(exc):
                     raise WebDavError(problem) from exc
             else:
@@ -317,9 +410,13 @@ class NextcloudConnector:
             raise InvalidPathError("Ungültiger Pfad.")
         return url
 
+    def validate_path(self, path: str) -> None:
+        self._dav_url(path)
+
     def _dav_prefix(self) -> str:
         """WebDAV-Präfix vor jedem logischen Pfad; `_parse_propfind()` rechnet ihn aus dem `href` wieder heraus."""
-        return f"/remote.php/dav/files/{self._username}"
+        base_path = unquote(urlsplit(self._base_url).path).rstrip("/")
+        return f"{base_path}/remote.php/dav/files/{self._username}"
 
     def _dav_href_path(self, path: str) -> str:
         """Der `href`, den Nextcloud für `path` in PROPFIND-Antworten liefert; daran erkennt das Parsen den Eintrag
@@ -327,8 +424,48 @@ class NextcloudConnector:
         clean = "/".join(_clean_segments(path))
         return f"{self._dav_prefix()}/{clean}".rstrip("/")
 
+    def _multistatus_details(self, body: bytes) -> str:
+        try:
+            root = SafeET.fromstring(body, forbid_dtd=True)
+        except (SafeET.ParseError, ValueError, LookupError, UnicodeError):
+            return ""
+        affected = []
+        prefix = self._dav_prefix()
+        for response in root.iterfind(f"{_DAV}response"):
+            href = response.findtext(f"{_DAV}href", "")
+            try:
+                path = unquote(urlsplit(href).path)
+            except ValueError:
+                continue
+            if path != prefix and not path.startswith(f"{prefix}/"):
+                continue
+            has_status = False
+            failed: list[int] = []
+            for status in response.iter(f"{_DAV}status"):
+                parts = (status.text or "").split(maxsplit=2)
+                code = parts[1] if len(parts) >= 2 and parts[0].startswith("HTTP/") else ""
+                if len(code) == 3 and code.isascii() and code.isdigit():
+                    has_status = True
+                    number = int(code)
+                    if not 200 <= number < 300 and number not in failed:
+                        failed.append(number)
+                        if len(failed) == _MAX_AFFECTED_STATUSES:
+                            break
+            if has_status and not failed:
+                continue
+            if len(affected) == _MAX_AFFECTED_PATHS:
+                affected.append("weitere Einträge")
+                break
+            entry = _display_path(path[len(prefix):] or "/")
+            if failed:
+                entry += " (HTTP " + ", ".join(str(code) for code in failed) + ")"
+            affected.append(entry)
+        return " Betroffen: " + ", ".join(affected) + "." if affected else ""
+
     async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
         url = self._dav_url(path)
+        if method in _MULTISTATUS_WRITES:
+            kwargs["max_response_bytes"] = _MAX_WRITE_RESPONSE_BYTES
         problem: str | None = None
         try:
             response = await self._ctx.http.request(
@@ -337,11 +474,28 @@ class NextcloudConnector:
         except WebDavError:
             raise
         except Exception as exc:  # noqa: BLE001 - jeder Netzwerkfehler wird hier vereinheitlicht (wie ProxmoxConnector)
+            if method == "PROPFIND" and isinstance(exc, HttpResponseTooLarge):
+                raise WebDavMetadataTooLarge(
+                    "Die Nextcloud-Antwort für diesen Ordner oder diese Datei ist zu groß. "
+                    "Öffne nach Möglichkeit einen kleineren Unterordner."
+                ) from exc
+            if method in _MULTISTATUS_WRITES and isinstance(exc, HttpResponseTooLarge):
+                raise WebDavError(
+                    "Die Nextcloud-Antwort zum Schreibvorgang ist zu groß. Prüfe das Ergebnis in Nextcloud."
+                ) from exc
             problem = _transport_problem(method, path, url, exc)
+            if method == "PROPFIND" and isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+                raise WebDavMetadataTimeout(problem) from exc
             if not _quotes_the_answer(exc):
                 raise WebDavError(problem) from exc
         else:
             problem = _status_problem(method, path, response.status_code)
+            if problem is None and method in _COMPLETED_WRITE_STATUSES and _is_html_response(response):
+                raise WebDavError(_INVALID_DAV_RESPONSE)
+            if problem is not None and response.status_code == 207 and method in _MULTISTATUS_WRITES:
+                problem += self._multistatus_details(response.content)
+            if problem is not None and method == "PROPFIND" and response.status_code == 504:
+                raise WebDavMetadataTimeout(problem)
         if problem is not None:
             # Außerhalb des `except`-Blocks: sonst hinge die Ausnahme von httpx (mit Teilen der fremden
             # Antwort im Text) als `__context__` an der Meldung.
@@ -362,18 +516,68 @@ class NextcloudConnector:
         # LookupError: unbekannte Kodierung im XML-Kopf (`encoding="..."`), UnicodeError: Bytes passen nicht dazu.
         except (SafeET.ParseError, ValueError, LookupError, UnicodeError) as exc:
             # Z. B. eine Anmeldeseite (HTML) oder ein Proxy-Fehler mit Status 200 statt der WebDAV-Antwort.
-            raise WebDavError(
-                "Nextcloud hat keine gültige WebDAV-Antwort geschickt. Prüfe die Adresse in den Einstellungen "
-                "(die Adresse der Nextcloud, ohne /remote.php/dav)."
-            ) from exc
+            raise WebDavError(_INVALID_DAV_RESPONSE) from exc
+
+    async def _propfind(self, path: str, *, depth: int) -> list[WebDavEntry]:
+        try:
+            async with asyncio.timeout(_PROPFIND_TIMEOUT_S):
+                response = await self._request(
+                    "PROPFIND", path, headers={"Depth": str(depth)}, content=self._PROPFIND_BODY,
+                    max_response_bytes=_MAX_PROPFIND_BYTES,
+                )
+        except TimeoutError:
+            raise WebDavMetadataTimeout(
+                "Nextcloud hat die Ordner- oder Dateiinformationen nicht rechtzeitig geliefert (Zeitüberschreitung)."
+            ) from None
+        skip_href = self._dav_href_path(path) if depth else None
+        return self._parsed(response.content, skip_href=skip_href, strip_prefix=self._dav_prefix())
 
     async def list_children(self, path: str) -> list[WebDavEntry]:
-        response = await self._request("PROPFIND", path, headers={"Depth": "1"}, content=self._PROPFIND_BODY)
-        return self._parsed(response.content, skip_href=self._dav_href_path(path), strip_prefix=self._dav_prefix())
+        return await self._propfind(path, depth=1)
+
+    async def search_children(self, path: str, *, limit: int, paged: bool = True) -> AsyncIterator[WebDavEntry | None]:
+        target = _SearchPropfind(limit, self._dav_href_path(path))
+        parser = SafeET.DefusedXMLParser(target=target, forbid_dtd=True)
+        prefix = self._dav_prefix()
+        size = stalled = 0
+        max_bytes = 128 * 1024 * 1024 if paged else _MAX_PROPFIND_BYTES
+        deadline = asyncio.get_running_loop().time() + _PROPFIND_TIMEOUT_S
+        headers = {"Depth": "1", "Accept-Encoding": "identity"}
+        async with AsyncExitStack() as stack:
+            async with asyncio.timeout_at(deadline):
+                listing = await stack.enter_async_context(
+                    self._stream("PROPFIND", path, headers=headers, content=self._PROPFIND_BODY)
+                )
+            chunks = listing.aiter_bytes(16 * 1024)
+            try:
+                while True:
+                    async with asyncio.timeout_at(deadline):
+                        chunk = await anext(chunks, None)
+                    if chunk is None:
+                        break
+                    size += len(chunk)
+                    stalled += len(chunk)
+                    if size > max_bytes or stalled > 1024 * 1024:
+                        raise FileSearchIncomplete
+                    finished = target.finished
+                    exhausted = False
+                    try:
+                        parser.feed(chunk)
+                    except FileSearchIncomplete:
+                        exhausted = True
+                    if target.finished != finished:
+                        stalled = 0
+                    for row in target.rows:
+                        yield _propfind_entry(row, skip_href=None, strip_prefix=prefix)
+                    target.rows.clear()
+                    if exhausted:
+                        raise FileSearchIncomplete
+                parser.close()
+            except (SafeET.ParseError, DefusedXmlException, ValueError, LookupError) as exc:
+                raise WebDavError("Nextcloud hat keine gültige WebDAV-Antwort geschickt.") from exc
 
     async def stat_one(self, path: str) -> WebDavEntry:
-        response = await self._request("PROPFIND", path, headers={"Depth": "0"}, content=self._PROPFIND_BODY)
-        parsed = self._parsed(response.content, skip_href=None, strip_prefix=self._dav_prefix())
+        parsed = await self._propfind(path, depth=0)
         if not parsed:
             raise WebDavError(f"'{path}' nicht gefunden.")
         return parsed[0]
@@ -382,28 +586,45 @@ class NextcloudConnector:
     async def open_read(self, path: str, *, offset: int = 0) -> AsyncIterator[Download]:
         """Streamt die Datei. Die Antwort wird erst geprüft, dann herausgegeben: eine Fehlerseite oder
         eine Weiterleitung wäre sonst der "Inhalt" der Datei. Fehler beim Lesen übersetzt `Download`."""
+        headers = {"Accept-Encoding": "identity"}
+        if offset:
+            headers["Range"] = f"bytes={offset}-"
+        async with self._stream("GET", path, headers=headers) as download:
+            yield download
+
+    @asynccontextmanager
+    async def _stream(self, method: str, path: str, **kwargs: Any) -> AsyncIterator[Download]:
         url = self._dav_url(path)
-        headers = {"Range": f"bytes={offset}-"} if offset else {}
         problem: str | None = None
         async with AsyncExitStack() as stack:
             try:
                 response = await stack.enter_async_context(
                     self._ctx.http.stream(
-                        "GET", url, auth=self._auth, headers=headers, insecure_tls=self._tls_insecure_skip_verify
+                        method, url, auth=self._auth, insecure_tls=self._tls_insecure_skip_verify, **kwargs
                     )
                 )
             except WebDavError:
                 raise
             except Exception as exc:  # noqa: BLE001 - wie in `_request`
-                problem = _transport_problem("GET", path, url, exc)
+                problem = _transport_problem(method, path, url, exc)
                 if not _quotes_the_answer(exc):
                     raise WebDavError(problem) from exc
             else:
-                problem = _status_problem("GET", path, response.status_code)
+                problem = _status_problem(method, path, response.status_code)
             if problem is not None:
                 # Außerhalb des `except`-Blocks, aus demselben Grund wie in `_request`.
                 raise WebDavError(problem)
-            yield Download(response, path, url)
+            if any(
+                encoding.strip().lower() not in ("", "identity")
+                for encoding in response.headers.get_list("content-encoding", split_commas=True)
+            ):
+                if method == "PROPFIND":
+                    raise FileSearchIncomplete
+                raise WebDavEncodedFile(
+                    "Nextcloud hat die Datei komprimiert übertragen. Prüfe, ob Nextcloud oder ein vorgeschalteter Proxy "
+                    "die Komprimierung erzwingt."
+                )
+            yield Download(response, path, url, method=method)
 
     async def upload(self, path: str, stream: AsyncIterator[bytes]) -> None:
         await self._request("PUT", path, content=stream)

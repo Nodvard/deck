@@ -3,15 +3,24 @@ zwischengespeichertes Token, erneute Anmeldung nach 401, das Auslesen der Antwor
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import sys
-from datetime import datetime, timezone
+import zlib
+from datetime import datetime, timedelta, timezone
+from http.cookiejar import CookieJar
+from io import BytesIO
 from pathlib import Path
 from typing import Any
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 import httpx
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519
+from cryptography.x509.oid import NameOID
 from raw_http_helpers import (
     BROKEN_ANSWERS,
     REDIRECT_ANSWERS,
@@ -71,6 +80,8 @@ class FakeHttp:
     """Steht fuer `ctx.http`: gleiche `request()`-Signatur (inkl. `insecure_tls`)."""
 
     def __init__(self, handler) -> None:
+        from nodvard_deck.ext.context import _NoCookies
+
         self.requests: list[httpx.Request] = []
         self.insecure: list[bool] = []
 
@@ -78,11 +89,19 @@ class FakeHttp:
             self.requests.append(request)
             return handler(request)
 
-        self._client = httpx.AsyncClient(transport=httpx.MockTransport(_record))
+        transport = httpx.MockTransport(_record)
+        self._client = httpx.AsyncClient(transport=transport)
+        self._cookie_free = httpx.AsyncClient(transport=transport, cookies=CookieJar(policy=_NoCookies()))
 
     async def request(self, method: str, url: str, *, insecure_tls: bool = False, use_cookie_jar: bool = True, **kwargs):
         self.insecure.append(insecure_tls)
-        return await self._client.request(method, url, **kwargs)
+        client = self._client if use_cookie_jar else self._cookie_free
+        return await client.request(method, url, **kwargs)
+
+    def stream(self, method: str, url: str, *, insecure_tls: bool = False, use_cookie_jar: bool = True, **kwargs):
+        self.insecure.append(insecure_tls)
+        assert not use_cookie_jar
+        return self._cookie_free.stream(method, url, **kwargs)
 
     def paths(self) -> list[str]:
         return [f"{r.method} {r.url.path}" for r in self.requests]
@@ -162,7 +181,8 @@ NOW = datetime(2026, 9, 29, 12, 0, tzinfo=timezone.utc)
 
 CERTS = [
     {"id": 1, "provider": "letsencrypt", "nice_name": "cloud.home.example", "domain_names": ["cloud.home.example"], "expires_on": "2026-12-01T10:00:00.000Z"},
-    {"id": 2, "provider": "letsencrypt", "nice_name": "", "domain_names": ["nas.home.example"], "expires_on": "2026-10-04 08:00:00"},
+    {"id": 2, "provider": "letsencrypt", "nice_name": "", "domain_names": ["nas.home.example"], "expires_on": "2026-10-04 08:00:00",
+     "meta": {"letsencrypt_certificate": {"dates": {"from": 1783324800, "to": 1791100800}}}},
     {"id": 3, "provider": "other", "nice_name": "Altes Zertifikat", "domain_names": ["alt.home.example"], "expires_on": "2026-09-20T00:00:00Z"},
     {"id": 4, "provider": "letsencrypt", "domain_names": ["x.home.example"], "expires_on": None},
 ]
@@ -266,6 +286,296 @@ def test_certificate_state_and_texts():
     assert days_text("expired", 0) == "seit heute"
     assert parse_datetime("2026-10-04 08:00:00") == datetime(2026, 10, 4, 8, 0, tzinfo=timezone.utc)
     assert parse_datetime("kaputt") is None
+
+
+def certificate_archive(start: datetime, end: datetime) -> bytes:
+    key = ed25519.Ed25519PrivateKey.generate()
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "nas.home.example")])
+    certificate = (
+        x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+        .serial_number(1).not_valid_before(start).not_valid_after(end).sign(key, None)
+    )
+    output = BytesIO()
+    with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
+        archive.writestr("fullchain.pem", certificate.public_bytes(serialization.Encoding.PEM))
+        archive.writestr("privkey.pem", "test-schlüssel")
+    return output.getvalue()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("lifetime", "remaining", "expected"), [
+    (6, 6, "ok"), (6, 5, "ok"), (6, 2.01, "ok"), (6, 2, "warn"), (6, 1, "warn"),
+    (6, 0, "expired"), (6, -1, "expired"), (0.25, 0.1, "ok"), (0.25, 0.05, "warn"),
+    (90, 15, "ok"), (90, 14, "warn"), (90, 5, "warn"), (365, 15, "ok"), (365, 14, "warn"),
+])
+@pytest.mark.parametrize("meta_key", ["letsencrypt_certificate", "certificate"])
+async def test_certificate_warning_uses_validity_from_api_metadata(lifetime, remaining, expected, meta_key):
+    end = NOW + timedelta(days=remaining)
+    start = end - timedelta(days=lifetime)
+    raw = {
+        "id": 1, "provider": "letsencrypt" if meta_key == "letsencrypt_certificate" else "other",
+        "created_on": "2020-01-01 00:00:00", "modified_on": NOW.isoformat(), "expires_on": end.isoformat(),
+        "meta": {meta_key: {"dates": {"from": start.timestamp(), "to": end.timestamp()}}},
+    }
+    fake = FakeNpm()
+
+    def handler(request):
+        if request.url.path == "/api/nginx/certificates":
+            return httpx.Response(200, json=[raw])
+        return fake(request)
+
+    client, http, _ = _npm(handler)
+    assert (await client.certificates(now=NOW))[0]["status"] == expected
+    assert http.paths() == ["POST /api/tokens", "GET /api/nginx/certificates"]
+
+
+@pytest.mark.asyncio
+async def test_export_without_explicit_cookie_does_not_inherit_the_login():
+    http = FakeHttp(FakeNpmPlus())
+    await http.request("POST", NPMPLUS + "/api/tokens", use_cookie_jar=False)
+    async with http.stream("GET", NPMPLUS + "/api/nginx/certificates/1/download", use_cookie_jar=False) as response:
+        assert "Cookie" not in response.request.headers
+        assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_cold_cache_checks_an_apparently_expired_certificate():
+    fake = FakeNpmPlus()
+    end = NOW + timedelta(hours=1)
+
+    def handler(request):
+        if request.url.path == "/api/nginx/certificates":
+            return httpx.Response(200, json=[{"id": 1, "expires_on": (NOW - timedelta(hours=1)).isoformat()}])
+        if request.url.path.endswith("/1/download"):
+            return httpx.Response(200, content=certificate_archive(end - timedelta(days=6), end))
+        return fake(request)
+
+    client, http, _ = _npm(handler, base_url=NPMPLUS)
+    cert = (await client.certificates(now=NOW))[0]
+    assert (cert["status"], cert["expires_at"]) == ("warn", end.isoformat())
+    assert (await client.certificates(now=end))[0]["status"] == "expired"
+    assert http.paths().count("GET /api/nginx/certificates/1/download") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offset", [-2, 0, 2])
+async def test_npmplus_reads_validity_once_and_again_after_renewal(offset):
+    fake = FakeNpmPlus()
+    end = NOW + timedelta(days=5)
+    start = end - timedelta(days=6)
+    raw = {
+        "id": 1, "provider": "letsencrypt", "created_on": "2020-01-01 00:00:00",
+        "expires_on": (end + timedelta(hours=offset)).isoformat(),
+    }
+
+    def handler(request):
+        if request.url.path == "/api/nginx/certificates":
+            return httpx.Response(200, json=[raw])
+        if request.url.path == "/api/nginx/certificates/1/download":
+            assert request.headers["Cookie"] == f"__Host-Http-token={fake.cookie}"
+            return httpx.Response(200, content=certificate_archive(start, end))
+        return fake(request)
+
+    client, http, _ = _npm(handler, base_url=NPMPLUS)
+    cert = (await client.certificates(now=NOW))[0]
+    assert (cert["status"], cert["expires_at"]) == ("ok", end.isoformat())
+    raw["modified_on"] = (NOW + timedelta(days=4)).isoformat()
+    assert (await client.certificates(now=NOW + timedelta(days=4)))[0]["status"] == "warn"
+    for moment, expected in [(end - timedelta(hours=1), "warn"), (end, "expired")]:
+        cert = (await client.certificates(now=moment))[0]
+        assert (cert["status"], cert["expires_at"]) == (expected, end.isoformat())
+    assert http.paths().count("GET /api/nginx/certificates/1/download") == 1
+
+    start = NOW + timedelta(days=4)
+    end = start + timedelta(days=6)
+    raw["expires_on"] = end.isoformat()
+    assert (await client.certificates(now=start))[0]["status"] == "ok"
+    assert http.paths().count("GET /api/nginx/certificates/1/download") == 2
+    assert list(client._certificate_dates.values()) == [(start, end)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("meta", [None, [], {"certificate": True}, {"certificate": {"dates": {"from": "defekt"}}},
+    {"letsencrypt_certificate": {"dates": {"from": 0, "to": 1}}},
+    {"certificate": {"dates": {"from": "inf", "to": 1791100800}}},
+])
+@pytest.mark.parametrize("download", [403, 404, 500, "invalid", "missing"])
+async def test_missing_or_unusable_validity_keeps_the_existing_warning(meta, download):
+    fake = FakeNpm()
+    end = NOW + timedelta(days=5)
+    raw = {"id": 1, "provider": "letsencrypt", "expires_on": end.isoformat(), "meta": meta}
+
+    def handler(request):
+        if request.url.path == "/api/nginx/certificates":
+            return httpx.Response(200, json=[raw])
+        if request.url.path.endswith("/download"):
+            if isinstance(download, int):
+                return httpx.Response(download)
+            output = BytesIO()
+            with ZipFile(output, "w") as archive:
+                archive.writestr("privkey.pem", "test-schlüssel")
+            content = output.getvalue() if download == "missing" else b"defekt"
+            return httpx.Response(200, content=content)
+        return fake(request)
+
+    client, http, _ = _npm(handler, base_url=NPMPLUS)
+    cert = (await client.certificates(now=NOW))[0]
+    assert (cert["status"], cert["days_left"]) == ("warn", 5)
+    assert http.paths().count("GET /api/nginx/certificates/1/download") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("url", "insecure_tls"), [(NPM, False), (NPMPLUS, True)])
+async def test_certificate_export_requires_verified_https(url, insecure_tls):
+    fake = FakeNpm()
+    end = NOW + timedelta(days=5)
+
+    def handler(request):
+        if request.url.path == "/api/nginx/certificates":
+            return httpx.Response(200, json=[{"id": 1, "provider": "letsencrypt", "expires_on": end.isoformat()}])
+        if request.url.path.endswith("/download"):
+            return httpx.Response(200, content=certificate_archive(end - timedelta(days=6), end))
+        return fake(request)
+
+    http = FakeHttp(handler)
+    client = NpmClient(
+        http, base_url=url, identity=fake.identity, password=Password(fake.secret),
+        insecure_tls=insecure_tls, clock=Clock(NOW.timestamp()),
+    )
+    assert (await client.certificates(now=NOW))[0]["status"] == "warn"
+    assert http.paths() == ["POST /api/tokens", "GET /api/nginx/certificates"]
+
+
+@pytest.mark.asyncio
+async def test_certificate_export_with_an_invalid_url_keeps_the_list_date():
+    fake = FakeNpm()
+    end = NOW + timedelta(days=5)
+
+    def handler(request):
+        if request.url.path == "/api/nginx/certificates":
+            return httpx.Response(200, json=[{"id": 1, "provider": "letsencrypt", "expires_on": end.isoformat()}])
+        if request.url.path.endswith("/download"):
+            raise httpx.InvalidURL("Ungültige Weiterleitungsadresse")
+        return fake(request)
+
+    client, http, _ = _npm(handler, base_url=NPMPLUS)
+    cert = (await client.certificates(now=NOW))[0]
+    assert (cert["status"], cert["expires_at"]) == ("warn", end.isoformat())
+    assert http.paths() == ["POST /api/tokens", "GET /api/nginx/certificates", "GET /api/nginx/certificates/1/download"]
+
+
+@pytest.mark.asyncio
+async def test_certificate_export_stops_at_the_total_deadline(monkeypatch):
+    from nodvard_deck_ext_npm import client as client_module
+
+    monkeypatch.setattr(client_module, "CERTIFICATE_EXPORT_BUDGET_S", 0.2)
+    fake = FakeNpm()
+    end = NOW + timedelta(days=5)
+    archive = certificate_archive(end - timedelta(days=6), end)
+
+    class ArchiveStream(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            yield archive[:1]
+            await asyncio.sleep(1)
+            yield archive[1:]
+
+        async def aclose(self):
+            self.closed = True
+
+    streams = []
+
+    def handler(request):
+        if request.url.path == "/api/nginx/certificates":
+            return httpx.Response(200, json=[
+                {"id": cert_id, "provider": "letsencrypt", "expires_on": end.isoformat()} for cert_id in range(1, 6)
+            ])
+        if request.url.path.endswith("/5/download"):
+            return httpx.Response(200, content=archive)
+        if request.url.path.endswith("/download"):
+            streams.append(ArchiveStream())
+            return httpx.Response(200, stream=streams[-1])
+        return fake(request)
+
+    client, http, _ = _npm(handler, base_url=NPMPLUS)
+    certs = await asyncio.wait_for(client.certificates(now=NOW), timeout=0.6)
+    assert [(cert["id"], cert["status"]) for cert in certs] == [
+        (1, "warn"), (2, "warn"), (3, "warn"), (4, "warn"), (5, "ok"),
+    ]
+    assert len(streams) == 4 and all(stream.closed for stream in streams)
+    assert sum(path.endswith("/download") for path in http.paths()) == 5
+
+
+@pytest.mark.asyncio
+async def test_oversized_certificate_export_stops_reading_the_body():
+    class ArchiveStream(httpx.AsyncByteStream):
+        chunks_read = 0
+        closed = False
+
+        async def __aiter__(self):
+            for _ in range(4):
+                self.chunks_read += 1
+                yield bytes(512 * 1024)
+
+        async def aclose(self):
+            self.closed = True
+
+    fake = FakeNpm()
+    stream = ArchiveStream()
+    end = NOW + timedelta(days=5)
+
+    def handler(request):
+        if request.url.path == "/api/nginx/certificates":
+            return httpx.Response(200, json=[{"id": 1, "provider": "letsencrypt", "expires_on": end.isoformat()}])
+        if request.url.path.endswith("/download"):
+            return httpx.Response(200, stream=stream)
+        return fake(request)
+
+    client, http, _ = _npm(handler, base_url=NPMPLUS)
+    assert (await client.certificates(now=NOW))[0]["status"] == "warn"
+    assert http.paths().count("GET /api/nginx/certificates/1/download") == 1
+    assert stream.chunks_read == 3 and stream.closed
+
+
+@pytest.mark.asyncio
+async def test_certificate_export_with_a_damaged_entry_leaves_other_certificates_intact(monkeypatch):
+    fake = FakeNpm()
+    end = NOW + timedelta(days=5)
+    start = end - timedelta(days=6)
+    valid = certificate_archive(start, end)
+    output = BytesIO()
+    with ZipFile(output, "w") as archive:
+        archive.writestr("fullchain.pem", "beschädigt")
+    damaged = output.getvalue()
+    open_entry = ZipFile.open
+
+    def open_with_damaged_entry(archive, name, *args, **kwargs):
+        entry = name if isinstance(name, ZipInfo) else archive.getinfo(name)
+        handle = open_entry(archive, name, *args, **kwargs)
+        if entry.file_size == len("beschädigt".encode()):
+            def fail_read(*_args):
+                raise zlib.error("Dekompression fehlgeschlagen")
+
+            monkeypatch.setattr(handle, "read", fail_read)
+        return handle
+
+    monkeypatch.setattr(ZipFile, "open", open_with_damaged_entry)
+
+    def handler(request):
+        if request.url.path == "/api/nginx/certificates":
+            return httpx.Response(200, json=[
+                {"id": cert_id, "provider": "letsencrypt", "expires_on": end.isoformat()} for cert_id in (1, 2)
+            ])
+        if request.url.path.endswith("/download"):
+            return httpx.Response(200, content=damaged if request.url.path.endswith("/1/download") else valid)
+        return fake(request)
+
+    client, http, _ = _npm(handler, base_url=NPMPLUS)
+    certs = await client.certificates(now=NOW)
+    assert [(cert["id"], cert["status"]) for cert in certs] == [(1, "warn"), (2, "ok")]
+    assert http.paths().count("GET /api/nginx/certificates/1/download") == 1
+    assert http.paths().count("GET /api/nginx/certificates/2/download") == 1
 
 
 @pytest.mark.asyncio
@@ -382,7 +692,9 @@ async def test_npmplus_uses_its_session_cookie_for_api_calls(malformed_cookie, m
         await http.aclose()
     assert requests[1].headers["Cookie"] == "__Host-Http-token=s:jwt-cookie.signatur"
     assert "Authorization" not in requests[1].headers
-    assert "Cookie" not in requests[2].headers
+    assert requests[2].url.path == "/api/nginx/certificates/3/download"
+    assert requests[2].headers["Cookie"] == requests[1].headers["Cookie"]
+    assert "Cookie" not in requests[3].headers
     assert fake.logins == 1
 
 
@@ -405,9 +717,10 @@ async def test_npmplus_keeps_a_valid_session_despite_an_invalid_cookie_value(inv
     assert len(await client.certificates(now=NOW)) == len(CERTS)
     await client.proxy_hosts()
     assert fake.logins == 1
-    assert [request.headers["Cookie"] for request in http.requests[1:]] == [
-        f"__Host-Http-token={fake.cookie}", f"__Host-Http-token={fake.cookie}",
+    assert http.paths()[1:] == [
+        "GET /api/nginx/certificates", "GET /api/nginx/certificates/3/download", "GET /api/nginx/proxy-hosts",
     ]
+    assert [request.headers["Cookie"] for request in http.requests[1:]] == [f"__Host-Http-token={fake.cookie}"] * 3
 
 
 @pytest.mark.parametrize("url", [NPM, "npm.test:81"])
@@ -457,7 +770,9 @@ async def test_npmplus_ignores_cookie_deletion_for_another_path(monkeypatch):
     finally:
         await http.aclose()
     assert requests[1].headers["Cookie"] == f"__Host-Http-token={fake.cookie}"
-    assert "Cookie" not in requests[2].headers
+    assert requests[2].url.path == "/api/nginx/certificates/3/download"
+    assert requests[2].headers["Cookie"] == requests[1].headers["Cookie"]
+    assert "Cookie" not in requests[3].headers
 
 
 @pytest.mark.asyncio
@@ -594,7 +909,7 @@ async def test_npmplus_ignores_an_inactive_challenge_cookie(challenge):
 
     client, http, _ = _npm(handler, base_url=NPMPLUS)
     assert len(await client.certificates(now=NOW)) == len(CERTS)
-    assert http.paths() == ["POST /api/tokens", "GET /api/nginx/certificates"]
+    assert http.paths() == ["POST /api/tokens", "GET /api/nginx/certificates", "GET /api/nginx/certificates/3/download"]
 
 
 @pytest.mark.asyncio

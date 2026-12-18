@@ -22,7 +22,7 @@ from .models import (
     UpdateItem,
 )
 from .parse import ParsedStates
-from .transport import TOTAL_TIMEOUT_S, HaError
+from .transport import TOTAL_TIMEOUT_S, HaError, RequestTimedOut, timeout_text
 
 if TYPE_CHECKING:
     from nodvard_sdk import ExtensionContext
@@ -44,8 +44,8 @@ MAX_UNAVAILABLE = 50
 _TOKEN_CHARS = re.compile(r"[A-Za-z0-9._~+/=-]+")
 
 
-def _clean(problem: Exception, token: str) -> str:
-    """Der Satz einer Meldung, ohne das Token, falls eine Ausnahme es zitiert."""
+def _clean(problem: Exception | str, token: str) -> str:
+    """Der Satz einer Meldung ohne das Token."""
     text = str(problem)
     return text.replace(token, "…") if token else text
 
@@ -186,7 +186,7 @@ class HomeAssistantService:
             return self._failed(cfg, "error", f"Bei der Abfrage von {cfg.name} ist ein unerwarteter Fehler aufgetreten.")
 
     async def _test_one(self, cfg: ConnectionConfig) -> dict[str, Any]:
-        """Prüft eine Verbindung mit `GET /api/`; das Ergebnis ist ein Eintrag für `HealthReport.details`."""
+        """Prüft Erreichbarkeit und Lesezugriff auf Entitäten."""
         def bad(text: str) -> dict[str, Any]:
             # `verbatim`: der Kern übersetzt den Satz nicht.
             return {"healthy": False, "error": text, "verbatim": True}
@@ -194,11 +194,18 @@ class HomeAssistantService:
         if cfg.problem or cfg.base_url is None:
             return bad(cfg.problem or f"Die Adresse von {cfg.name} fehlt.")
         token = ""
+        ping_ok = False
         try:
             if not await self._ctx.secrets.exists(token_label(cfg.name)):
                 return bad(f"Für {cfg.name} fehlt das Zugangs-Token. {SETTINGS_HINT}")
             token = await self.read_token(cfg.name)
-            await self.client(cfg, token, total_timeout_s=TEST_TIMEOUT_S).ping()
+            client = self.client(cfg, token, total_timeout_s=TEST_TIMEOUT_S)
+            async with asyncio.timeout(TEST_TIMEOUT_S):
+                await client.ping()
+                ping_ok = True
+                await client.states(after_ping=True)
+        except (RequestTimedOut, TimeoutError):
+            return bad(_clean(timeout_text(f"Home Assistant „{cfg.name}“", after_ping=ping_ok), token))
         except HaError as exc:
             return bad(_clean(exc, token))
         except Exception:  # "Verbindung testen" darf nie als 500 enden

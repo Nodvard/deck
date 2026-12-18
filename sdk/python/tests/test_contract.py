@@ -7,6 +7,36 @@ import pytest
 from pydantic import ValidationError
 
 import nodvard_sdk as sdk
+from nodvard_sdk.manifest import validate_permission
+
+
+@pytest.mark.parametrize("permission", ["net.outbound:", "net.outbound:not-a-network", "hosts.read:"])
+def test_manifest_sets_aside_unusable_scopes(permission):
+    manifest = sdk.ExtensionManifest(
+        id="sample", name="Sample", version="1", api_version="0.1",
+        entrypoint="sample:Extension", permissions=[permission, "hosts.read"],
+    )
+    assert manifest.permissions == ["hosts.read"]
+    assert manifest.ignored_permissions == [permission]
+    with pytest.raises(ValueError, match="Netzbereich|Geltungsbereich"):
+        validate_permission(permission)
+
+
+def test_manifest_never_takes_ignored_permissions_from_the_manifest():
+    manifest = sdk.ExtensionManifest(
+        id="sample", name="Sample", version="1", api_version="0.1", entrypoint="sample:Extension",
+        permissions=["hosts.read"], ignored_permissions=["frei erfundener Text"],
+    )
+    assert manifest.ignored_permissions == []
+    assert "ignored_permissions" not in manifest.model_dump()
+
+
+def test_manifest_still_rejects_unknown_permissions():
+    with pytest.raises(ValidationError, match="Unbekannte Permission"):
+        sdk.ExtensionManifest(
+            id="sample", name="Sample", version="1", api_version="0.1",
+            entrypoint="sample:Extension", permissions=["hosts.everything:"],
+        )
 
 
 @pytest.mark.asyncio
@@ -27,10 +57,8 @@ def test_sdk_exports_are_complete():
 
 @pytest.mark.parametrize("name", ["current_job_actor", "current_job_is_shutting_down", "current_job_trigger"])
 def test_job_context_functions_are_exported(name):
-    from nodvard_sdk import context
-
     assert name in sdk.__all__
-    assert getattr(sdk, name) is getattr(context, name)
+    assert getattr(sdk, name) is getattr(sdk.context, name)
 
 
 def test_job_spec_keeps_manual_permission_optional():

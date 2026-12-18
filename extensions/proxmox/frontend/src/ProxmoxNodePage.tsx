@@ -13,7 +13,7 @@ import { authedFetch, authedFetchConfirmed, errorFromBody, errorText } from "../
 import { formatBytes as formatSize } from "../../../_shared/frontend/src/format";
 import { useUnmountSignal } from "../../../_shared/frontend/src/lifecycle";
 import { errorMessage, fetchJson, LoadError } from "../../../_shared/frontend/src/loadError";
-import { SettingsLink } from "../../../_shared/frontend/src/links";
+import { SettingsLink } from "../../../_shared/frontend/src/SettingsLink";
 import { useUrlParams } from "../../../_shared/frontend/src/location";
 import { MoreMenu } from "../../../_shared/frontend/src/menu";
 import { fadeStyle, ScrollArrows, useScrollRow } from "../../../_shared/frontend/src/scrollRow";
@@ -65,6 +65,7 @@ interface GuestObservation {
 
 interface GuestListState extends GuestState {
   observation?: GuestObservation | null;
+  demo_fixture?: string;
 }
 
 interface GuestDetailState extends GuestState {
@@ -85,10 +86,12 @@ interface LiveGuestState {
 
 function currentDetailState(details: GuestDetailState, list: GuestListState, sameObservation: boolean): GuestDetailState | undefined {
   function isCurrent(observation?: GuestObservation): boolean {
-    if (observation && list.observation && observation.source === list.observation.source) {
-      return observation.order >= list.observation.order;
+    if (observation && list.observation) {
+      return observation.source === list.observation.source
+        ? observation.order >= list.observation.order
+        : sameObservation;
     }
-    if (!observation && !list.observation && details.observed_at != null && list.observed_at != null) {
+    if (details.observed_at != null && list.observed_at != null) {
       return details.observed_at >= list.observed_at;
     }
     return sameObservation;
@@ -271,11 +274,13 @@ const BAR_TONE: Record<string, string> = {
  */
 function SnapshotsPanel({
   hostId,
+  readOnly,
   refreshKey,
   onAction,
   isPending,
 }: {
   hostId: string;
+  readOnly: boolean;
   refreshKey: number;
   onAction: (actionType: string, snapname: string) => void;
   /** Läuft diese Aktion für diesen Snapshot schon? Dann ist der Knopf gesperrt. */
@@ -309,14 +314,14 @@ function SnapshotsPanel({
           <span className="opacity-60">{snap.snaptime ? new Date(snap.snaptime * 1000).toLocaleString("de-DE") : ""}</span>
           {snap.with_ram && <span className="rounded bg-white/10 px-1 text-[10px]">mit RAM</span>}
           {snap.description && <span className="opacity-60">-- {snap.description}</span>}
-          <span className="ml-auto flex gap-1.5">
+          {!readOnly && <span className="ml-auto flex gap-1.5">
             <button type="button" disabled={isPending("vm.snapshot_rollback", snap.name)} onClick={() => onAction("vm.snapshot_rollback", snap.name)} className="rounded bg-amber-500/20 px-2 py-0.5 text-amber-300 hover:bg-amber-500/30 disabled:opacity-40">
               Zurückrollen
             </button>
             <button type="button" disabled={isPending("vm.snapshot_delete", snap.name)} onClick={() => onAction("vm.snapshot_delete", snap.name)} className="px-2 py-0.5 border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition disabled:opacity-40">
               Löschen
             </button>
-          </span>
+          </span>}
         </li>
       ))}
     </ul>
@@ -324,8 +329,11 @@ function SnapshotsPanel({
 }
 
 interface NodeUpdates {
+  complete?: boolean;
+  total?: number | null;
   connection: string;
   node: string;
+  example?: boolean;
   error: string | null;
   count: number | null;
   summary: string;
@@ -383,9 +391,9 @@ function UpdatesSection({ nodes, shieldHref }: { nodes: NodeUpdates[]; shieldHre
         {nodes.map((n) => {
           const href = !n.error && (n.count ?? 0) > 0 ? shieldHref?.(n) : undefined;
           return (
-          <li key={n.node} className="text-sm" data-testid={`updates-${n.node}`}>
+          <li key={`${n.example ? "example" : "node"}:${n.node}`} className="text-sm" data-testid={`updates-${n.node}`}>
             <div className="flex flex-wrap items-center gap-2">
-              <span className="font-medium">{n.node}</span>
+              <span className="font-medium">{n.node}{n.example && " (Beispiel)"}</span>
               <span className={`rounded px-1.5 py-0.5 text-xs ${BADGE_TONE[n.tone] ?? BADGE_TONE.neutral}`}>{n.badge}</span>
               <span className="opacity-80">{n.summary}</span>
               {href && (
@@ -536,6 +544,7 @@ function StorageSection({ pools, focusNode = null }: { pools: StoragePool[]; foc
 interface TaskOut {
   connection: string;
   node: string;
+  example?: boolean;
   upid: string;
   type: string;
   type_label: string;
@@ -663,6 +672,7 @@ interface GuestDetails extends GuestDetailState {
   balloon_mb: number | null;
   swap_mb: number | null;
   os: string | null;
+  os_label?: string | null;
   onboot: boolean;
   startup_order: number | null;
   disks: GuestDisk[];
@@ -840,8 +850,9 @@ function GuestEditForm({ hostId, details, blocked, onDone }: {
 
 /** Hardware-Überblick eines Gasts, wie im Reiter „Hardware“ von Proxmox; ändern lässt sich nur, was `GuestEditForm`
  * anbietet. */
-function GuestDetailsPanel({ hostId, state, listState, refreshKey, onGuestState }: {
+function GuestDetailsPanel({ hostId, readOnly, state, listState, refreshKey, onGuestState }: {
   hostId: string;
+  readOnly: boolean;
   state: GuestState;
   listState: GuestListState;
   refreshKey: number;
@@ -912,12 +923,12 @@ function GuestDetailsPanel({ hostId, state, listState, refreshKey, onGuestState 
     <div className="mt-2 text-xs" data-testid={`details-${hostId}`}>
       {loadError}
       <GuestBadges {...state} />
-      {deck().hasPermission("hosts.execute") && !editing && (
+      {!readOnly && deck().hasPermission("hosts.execute") && !editing && (
         <button type="button" disabled={!!state.lock} onClick={() => { setEditMessage(null); setEditing(true); }} className="mb-2 px-2 py-1 border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition disabled:opacity-40">
           Hardware ändern
         </button>
       )}
-      {editing && (
+      {!readOnly && editing && (
         <GuestEditForm
           hostId={hostId}
           details={d}
@@ -942,7 +953,7 @@ function GuestDetailsPanel({ hostId, state, listState, refreshKey, onGuestState 
         <div>
           <dt className="opacity-60">System</dt>
           <dd>
-            {d.os ?? "?"}
+            {d.os_label ?? d.os ?? "?"}
             {d.kind === "qemu" ? ` · ${d.bios} · ${d.machine}` : d.unprivileged ? " · unprivilegiert" : " · privilegiert"}
           </dd>
         </div>
@@ -1685,7 +1696,7 @@ export function ProxmoxNodePage(): JSX.Element {
   const load = useCallback(() => {
     const request = ++latestHostRequest.current;
     setError(null);
-    return fetchJson<HostOut[]>("/hosts?tag=proxmox")
+    return fetchJson<HostOut[]>("/ext/proxmox/hosts")
       .then((rows) => {
         if (request !== latestHostRequest.current) return;
         setHosts((previous) => {
@@ -1696,6 +1707,7 @@ export function ProxmoxNodePage(): JSX.Element {
             const sameObservation = before !== undefined && before.metadata.observed_at === metadata.observed_at &&
               before.metadata.observation?.source === metadata.observation?.source &&
               before.metadata.observation?.order === metadata.observation?.order &&
+              before.metadata.demo_fixture === metadata.demo_fixture &&
               before.metadata.template === metadata.template && before.metadata.lock === metadata.lock;
             const details = before?.detailState;
             return {
@@ -1705,10 +1717,12 @@ export function ProxmoxNodePage(): JSX.Element {
             };
           });
         });
-        setGuestRefresh((n) => n + 1);
       })
       .catch((err: unknown) => {
         if (request === latestHostRequest.current) setError(errorMessage(err));
+      })
+      .finally(() => {
+        if (request === latestHostRequest.current) setGuestRefresh((n) => n + 1);
       });
   }, []);
 
@@ -1841,27 +1855,29 @@ export function ProxmoxNodePage(): JSX.Element {
   // Aufgabenverlauf nur für den Host, von dessen Server-Seite der Nutzer kommt.
   const taskHost = (hosts ?? []).find((h) => h.id === taskFocus) ?? null;
   const taskRef = taskHost ? parseProviderRef(taskHost.provider_ref) : null;
+  const taskExample = Boolean(taskHost?.metadata?.demo_fixture);
   function tasksFor(connection: string): TaskOut[] {
     const all = (tasks ?? []).filter((t) => t.connection === connection);
     if (!taskRef || taskRef.connection !== connection) return all;
-    return all.filter((t) => t.node === taskRef.node && (taskRef.vmid === null || t.guest_id === taskRef.vmid));
+    return all.filter((t) => Boolean(t.example) === taskExample && t.node === taskRef.node
+      && (taskRef.vmid === null || t.guest_id === taskRef.vmid));
   }
   const taskConnections = taskRef ? connections.filter((c) => c === taskRef.connection) : connections;
   // Speicher-Meldung mit `?tab=storage&host=<knoten>`: die Pools dieses Knotens markieren.
   const storageFocus = tab === "storage" && focusHost ? (hosts ?? []).find((h) => h.id === focusHost) : undefined;
   const storageRef = storageFocus ? parseProviderRef(storageFocus.provider_ref) : null;
 
+  const matchesUpdate = (node: HostOut, update: NodeUpdates) => {
+    const ref = parseProviderRef(node.provider_ref);
+    return ref.connection === update.connection && ref.node === update.node
+      && (node.metadata?.demo_fixture === "node") === Boolean(update.example);
+  };
   const shieldHrefFor = (u: NodeUpdates) => {
-    const node = nodes.find((h) => {
-      const ref = parseProviderRef(h.provider_ref);
-      return ref.connection === u.connection && ref.node === u.node;
-    });
+    if (u.example) return undefined;
+    const node = nodes.find((h) => matchesUpdate(h, u));
     return node ? shieldLinks[node.id] : undefined;
   };
-  const nodeUpdates = (node: HostOut) => {
-    const ref = parseProviderRef(node.provider_ref);
-    return updates?.find((u) => u.connection === ref.connection && u.node === ref.node);
-  };
+  const nodeUpdates = (node: HostOut) => updates?.find((u) => matchesUpdate(node, u));
   const ownUpdates = (updates ?? []).filter((u) => connections.includes(u.connection));
   const ownPools = (storage ?? []).filter((p) => connections.includes(p.connection));
 
@@ -1956,9 +1972,10 @@ export function ProxmoxNodePage(): JSX.Element {
                       .map((host) => {
                         const { node } = parseProviderRef(host.provider_ref);
                         const isExpanded = expanded === host.id;
+                        const readOnly = host.metadata?.demo_fixture === "guest";
                         const state = guestState(host);
                         const blocked = (actionType: string) => isGuestActionBlocked(state, actionType);
-                        const visible = state.template ? [] : VM_ACTIONS.filter((a) => !a.showWhen || a.showWhen(host.status));
+                        const visible = readOnly || state.template ? [] : VM_ACTIONS.filter((a) => !a.showWhen || a.showWhen(host.status));
                         const runAction = (action: (typeof VM_ACTIONS)[number]) =>
                           void trigger(host.id, host.display_name, action.type, action.confirm, {}, action.dangerConfirm);
                         const isBusy = (type: string) => pending.has(`${host.id}:${type}`);
@@ -1990,7 +2007,7 @@ export function ProxmoxNodePage(): JSX.Element {
                                   {/* Konsole: Bildschirm direkt in Nodvard Deck (Kern-Seite /console/:hostId) ohne
                                       Proxmox-Login, im neuen Tab. Eine gestoppte VM hat keinen Bildschirm, Proxmox
                                       würde den Aufruf ablehnen. */}
-                                  {host.status === "up" && !state.template ? (
+                                  {readOnly ? null : host.status === "up" && !state.template ? (
                                     <a
                                       href={`/console/${host.id}`}
                                       target="_blank"
@@ -2043,10 +2060,11 @@ export function ProxmoxNodePage(): JSX.Element {
                                 <td role="cell" className={`${CARD_CELL_PLAIN} min-w-0 [overflow-wrap:anywhere]`} />
                                 <td role="cell" colSpan={3} className={`${CARD_CELL_PLAIN} min-w-0 [overflow-wrap:anywhere] bg-black/20 sm:py-2`}>
                                   <MetricsPanel hostId={host.id} />
-                                  <GuestDetailsPanel hostId={host.id} state={state} listState={host.metadata} refreshKey={guestRefresh} onGuestState={rememberGuestState} />
+                                  <GuestDetailsPanel hostId={host.id} readOnly={readOnly} state={state} listState={host.metadata} refreshKey={guestRefresh} onGuestState={rememberGuestState} />
                                   <p className="mt-2 mb-1 text-xs font-medium opacity-60">Snapshots</p>
                                   <SnapshotsPanel
                                     hostId={host.id}
+                                    readOnly={readOnly}
                                     refreshKey={snapshotRefresh}
                                     isPending={(actionType, snapname) => blocked(actionType) || pending.has(pendingKey(host.id, actionType, snapname))}
                                     onAction={(actionType, snapname) =>
@@ -2311,7 +2329,7 @@ function Summary({ nodes, guests, connections, updates, pools, updatesIncomplete
   else {
     const count = updatesCount(updates);
     const reboot = updates.some((u) => u.reboot_pending);
-    const incomplete = updatesIncomplete || updates.some((u) => u.error)
+    const incomplete = updatesIncomplete || updates.some((u) => u.error || u.complete === false)
       || connections.some((c) => !updates.some((u) => u.connection === c));
     // Die Liste stammt aus dem Prüflauf von Proxmox: ist der gescheitert oder lange her, ist „aktuell“ nicht sicher.
     const outdated = updates.some((u) => !u.error && (u.last_check_ok === false || u.last_check_stale));
@@ -2322,9 +2340,11 @@ function Summary({ nodes, guests, connections, updates, pools, updatesIncomplete
     else updatesTile = { value: "aktuell", hint: "alles auf dem neuesten Stand", tone: "good" };
     if (count > 0 && reboot) updatesTile.hint += " · Neustart nötig";
     if ((count > 0 || reboot) && incomplete) updatesTile.hint += " · nicht alles abrufbar";
+    const coverage = updates.filter((u) => u.complete === false).map((u) => `${u.node}: ${u.summary}`);
+    if (coverage.length) updatesTile.hint += ` · ${coverage.join("; ")}`;
     const oldStamps = updates.filter((u) => u.stale && u.observed_at != null).map((u) => u.observed_at!);
     if (oldStamps.length) {
-      if (count === 0 && !reboot) updatesTile = { value: "0", tone: "warn", hint: "nicht alles abrufbar" };
+      if (count === 0 && !reboot) updatesTile.value = "0";
       updatesTile.tone = "warn";
       updatesTile.hint += ` · Stand von ${new Date(Math.min(...oldStamps) * 1000).toLocaleString("de-DE")}`;
     }

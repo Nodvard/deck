@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from .config import build_connectors
 from .connector import ProxmoxApiError
+from . import demo
 
 if TYPE_CHECKING:
     from nodvard_sdk import ExtensionContext
@@ -109,4 +110,8 @@ async def collect_tasks(ctx: "ExtensionContext", *, limit: int, include_console:
                     "duration_s": (end - start) if isinstance(start, int) and isinstance(end, int) else None,
                 })
     tasks.sort(key=lambda t: t["starttime"] or 0, reverse=True)
-    return {"tasks": tasks[:limit], "errors": errors}
+    tasks = tasks[:limit]
+    if (remaining := limit - len(tasks)) and (example := await demo.node(ctx)) is not None:
+        tasks.extend(demo.tasks(example.metadata["demo_time"])[:remaining])
+        tasks.sort(key=lambda t: t["starttime"] or 0, reverse=True)
+    return {"tasks": tasks, "errors": errors}

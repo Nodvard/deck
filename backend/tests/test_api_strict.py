@@ -106,7 +106,7 @@ async def test_gueltige_einstellungen_bleiben_gueltig(client, owner):
     }
     response = await client.patch("/api/v1/me/preferences", headers=owner, json=payload)
     assert response.status_code == 200, response.text
-    assert response.json() == payload
+    assert response.json() == {**payload, "vard_enabled": True}
 
 
 async def test_verschachtelte_felder_werden_geprueft(client, owner):
@@ -231,6 +231,7 @@ async def test_unbekannte_methoden_mit_allow(monkeypatch, test_settings, fronten
     ("/api/v1/hosts/{host_id}/metrics", "get", "503", "application/json"),
     ("/api/v1/extensions/{ext_id}/frontend/index.js", "get", "200", "application/javascript"),
     ("/api/v1/system/backups/download/{ticket}", "get", "200", "application/octet-stream"),
+    ("/api/v1/einrichtung/{token}", "get", "200", "text/plain"),
     ("/api/v1/system/restore/upload", "put", "415", "application/json"),
     ("/api/v1/hosts", "post", "409", "application/json"),
     ("/api/v1/hosts/{host_id}/credentials/{credential_id}/setup-with-password", "post", "504", "application/json"),

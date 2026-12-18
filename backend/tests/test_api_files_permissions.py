@@ -101,6 +101,10 @@ class _SpySftp:
         self.touched.append(f"readdir {path}")
         return [_Entry("shadow", len(SSH_FILES["/etc/shadow"]))]
 
+    async def scandir(self, path: str):
+        self.touched.append(f"scandir {path}")
+        yield _Entry("shadow", len(SSH_FILES["/etc/shadow"]))
+
     async def realpath(self, path: str) -> str:
         return path
 
@@ -686,3 +690,30 @@ async def test_failed_download_from_ssh_source_is_logged_as_failure_not_as_a_suc
     entries = [e for e in await _audit_actions(db_session) if e.action.startswith("files.")]
     assert [(e.action, e.outcome, e.target_id) for e in entries] == [("files.download", "failure", SSH_SOURCE)]
     assert entries[0].detail == {"path": BROKEN_PATH, "status": 502}
+
+@pytest.mark.asyncio
+async def test_paged_search_keeps_source_permissions_on_later_pages(client, db_session, setup_sources, touched, monkeypatch):
+    async def scandir(self, path):
+        self.touched.append(f"scandir {path}")
+        for i in range(501):
+            yield _Entry(f"treffer-{i:03}.txt", 1)
+
+    monkeypatch.setattr(_SpySftp, "scandir", scandir)
+    owner = await _owner(client)
+    search_url = f"/api/v1/files/search/page?q=treffer&sources={SSH_SOURCE}"
+    first = await client.get(search_url, headers=owner)
+    assert first.status_code == 200 and len(first.json()["items"]) == 500
+    cursor = first.json()["next_cursor"]
+    assert cursor and touched == ["scandir /"]
+    touched.clear()
+
+    headers = await _viewer(client, db_session)
+    initial = await client.get(search_url, headers=headers)
+    assert initial.status_code == 200 and initial.json()["items"] == []
+    assert (await client.get(f"{search_url}&cursor={cursor}", headers=headers)).status_code == 400
+    last = await client.get(f"{search_url}&cursor={cursor}", headers=owner)
+    assert last.status_code == 200 and len(last.json()["items"]) == 1
+    response = await client.get("/api/v1/files/search/page?q=notes", headers=headers)
+    assert response.status_code == 200
+    assert [hit["source_id"] for hit in response.json()["items"]] == ["offen"]
+    assert touched == []

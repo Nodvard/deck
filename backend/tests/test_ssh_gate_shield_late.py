@@ -134,7 +134,6 @@ async def test_shield_late_update_finishes_interrupted_action(
     monkeypatch.setattr(patch, "UPGRADE_TIMEOUT", 0)
     monkeypatch.setattr(patch, "RESUME_MIN_WAIT_S", 0)
     monkeypatch.setattr(patch, "LATE_FOLLOW_S", 3600)
-    monkeypatch.setattr(patch, "POLL_INTERVAL_S", 0)
     monkeypatch.setattr(patch, "LATE_POLL_INTERVAL_S", 0)
     poll_command = patch.poll_as_root(run_id)
     fake_probe[poll_command] = (0, "@@running\n@@tail\n", "")

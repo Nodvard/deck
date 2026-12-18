@@ -15,6 +15,8 @@ from types import SimpleNamespace
 import pytest
 from docker_stack_fakes import FakeSettings
 
+from extension_test_support import enable_module
+
 EXT_DIR = Path(__file__).resolve().parents[2] / "extensions" / "docker"
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "docker"
 DF = json.loads((FIXTURES / "system_df_v.json").read_text(encoding="utf-8"))
@@ -479,7 +481,7 @@ async def docker_on(client, db_session, test_settings, monkeypatch):
     await db_session.commit()
     test_settings.extensions_dir = EXT_DIR.parent
     await extensions_service.discover_and_sync(db_session, test_settings)
-    assert (await client.post("/api/v1/extensions/docker/enable", headers=headers)).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/docker/enable", headers=headers)).status_code == 200
     loaded = get_extension_runtime().loaded["docker"]
     fake = _Exec()
     monkeypatch.setattr(loaded.ctx.exec, "run", fake.run)

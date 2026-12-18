@@ -24,6 +24,12 @@ PINNED = {
     ("docker", 1): "6106247478608e47ce207d1e4788994e6d22cbaa06ffd6b87b0b910487db3798",
     ("docker", 2): "5f63ab05bc8dc3f55a3527363ab07cad9ff4863fcc0c3092e6e1e788db8cee36",
     ("docker", 3): "ef0679f8778cb9e8d9e0b2c90ea43e55fd0b4f79d73ab136a910d8a547fe1209",
+    ("docker", 4): "ec2dc296c37cf95391dd14d447285faa9d42b7bb8936c633ac051e3440204a92",
+    ("docker", 5): "c991c4369b51738a58fefc83794b42f902408750d87e74f56ce634477bf18920",
+    ("docker", 6): "116e1056dd41d18ab4b64f43ed931793753aa54c7813e3a9b24dc6e66cddc461",
+    ("docker", 7): "37d23adfedfc91e4f9e1d6fb27cba48b03f133f9b34ed17c7090fbbb4b288d4b",
+    ("docker", 8): "ae726a943ba83eefc57e0890a1935ae1dcd1fb10ad07222696b12c11e9aa6974",
+    ("docker", 9): "235fa1ddc7863f1db0a474f3c4f1a12141e51848ede7c394629029634752a1b1",
     ("shield", 1): "56f2bbd11188f6321d2ecca26d84db614bcf7c0814326f262d687b90264652ef",
     ("shield", 2): "06cbf646edf4ee9bc9e265b226b56d4d71822c2ee67d9a9d5d61c7f234c58d14",
     ("shield", 3): "40ba30ad425c6b28600a2838a844a122305911c9533f7df98784c4ae59ce004b",
@@ -67,6 +73,9 @@ PINNED = {
     ("shield", 42): "69d049ca85508508864e8803bbb97b0234efcb45239e18d6f6b1f16ceb245da4",
     ("shield", 43): "0148c39140979ee17f94a9450823393e102976f63807798c23592c80fbe238a7",
     ("shield", 44): "4e13b1940b2887d11732025ea872b2e17948a6b7e6d7c62d1d8b5994095d8e93",
+    ("shield", 45): "bdf4b3a233afd9b3a257b8578fa9c2df8efa2ff5a7127510a69eb21b83a0ac36",
+    ("shield", 46): "0fcb7c27613eefe7e0617a46c628a84adea94df7712b997c5da2b82a11d899b0",
+    ("shield", 47): "6203a24353f2ef5ec2d3c83f38cb6b51c8a8ea56cba840a4b155d7976c2833d3",
     ("system", 1): "dbae0a1432917b084dbe06cf43a155bfc0d7de38dfa06342267e545e09004368",
     ("system", 2): "116c19ce9b50057456f4cd1b35091564f6d7ce327aea086f9c965e3c2330c994",
     ("system", 3): "36ab4f91a5986b375570e7150b47be513c04ee588e70668a7a8bbf17523d051c",
@@ -75,7 +84,7 @@ PINNED = {
 würde dort nie als veraltet erkannt. Also: Text geändert → `HELPER_VERSION` im Skript und `version` in `extension.toml`
 um eins erhöhen und hier eine neue Zeile eintragen (alte Zeilen bleiben stehen)."""
 
-CALLS_ANY_VERSION_CHECKED = {"docker": 3}
+CALLS_ANY_VERSION_CHECKED: dict[str, int] = {}
 """Module mit `calls_any_version` und die Version, bis zu der geprüft ist, dass jede ältere Fassung alle ihre Aufrufe
 beantwortet. Neue Version mit neuem Unterbefehl: Merkmal überdenken, dann hier eintragen."""
 
@@ -93,6 +102,12 @@ def _helpers() -> dict[str, RootHelperFile]:
 def test_every_module_calling_any_version_was_checked_at_its_current_version():
     found = {ext_id: helper.version for ext_id, helper in _helpers().items() if helper.calls_any_version}
     assert found == CALLS_ANY_VERSION_CHECKED
+
+
+def test_docker_declares_partial_compatibility():
+    helper = _helpers()["docker"]
+    assert not helper.calls_any_version
+    assert helper.features_since == {"Boot-ID prüfen": 4, "Container stoppen": 7}
 
 
 def test_only_docker_works_without_the_full_rule_fallback():
@@ -132,19 +147,21 @@ def test_every_helper_is_pinned_to_its_version():
     (41, "de2d78fd5bef7812109634e2a50c83cf8821fcbe34764aac59eb9f0321c733bc"),
     (42, "69d049ca85508508864e8803bbb97b0234efcb45239e18d6f6b1f16ceb245da4"),
     (43, "0148c39140979ee17f94a9450823393e102976f63807798c23592c80fbe238a7"),
+    (44, "4e13b1940b2887d11732025ea872b2e17948a6b7e6d7c62d1d8b5994095d8e93"),
+    (45, "bdf4b3a233afd9b3a257b8578fa9c2df8efa2ff5a7127510a69eb21b83a0ac36"),
 ])
 def test_shield_keeps_released_helper_checksums(version, sha):
     assert PINNED[("shield", version)] == sha
 
 
 def test_shield_helper_has_no_intermediate_versions():
-    assert _helpers()["shield"].version == 44
-    assert {version for ext_id, version in PINNED if ext_id == "shield" and version > 32} == set(range(34, 45))
+    assert _helpers()["shield"].version == 47
+    assert {version for ext_id, version in PINNED if ext_id == "shield" and version > 32} == set(range(34, 48))
 
 
 def test_shield_helper_fits_the_installation_limit():
     script = REPO_EXTENSIONS_DIR / "shield" / "root-helper" / "shield-root.sh"
-    assert script.stat().st_size <= MAX_HELPER_BYTES
+    assert script.stat().st_size == len(_helpers()["shield"].text.encode("ascii")) <= MAX_HELPER_BYTES
 
 
 def test_shield_helper_replaces_version_35():
@@ -157,14 +174,21 @@ def test_shield_pins_only_released_helpers_and_the_bundled_version():
     assert versions == set(range(1, bundled_version + 1)) - {33}
 
 
-@pytest.mark.parametrize("installed", ["version-2", "current"])
-def test_docker_helper_upgrade_keeps_root_access(installed):
+@pytest.mark.parametrize(("installed", "sha"), [
+    *((version, PINNED[("docker", version)]) for version in range(2, 9)),
+    # Die Vorabfassungen aus PR #1020 hatten dieselben Versionsnummern wie die Helfer auf main.
+    (4, "694945a6870791def5b4af4fe6e28cc27b4dab60c9bb719d090c48977093d79b"),
+    (5, "4d37715f720086a09da7dcf1d692a5019b6a7c7df47d57ac603771a47d38db5f"),
+    ("current", None),
+])
+def test_docker_helper_upgrade_keeps_root_access(installed, sha):
     from nodvard_deck.services import host_check
 
     helper = _helpers()["docker"]
-    older = installed == "version-2"
-    version = 2 if older else helper.version
-    sha = PINNED[("docker", 2)] if older else helper.sha256
+    older = installed != "current"
+    version = installed if older else helper.version
+    if not older:
+        sha = helper.sha256
     output = (
         f"@@nd-path {helper.install_path}\n@@nd-version {version}\n@@nd-sha {sha}\n"
         f"@@nd-owner ok\n@@nd-sudo\n(root) NOPASSWD: {helper.install_path}\n"
@@ -182,9 +206,12 @@ def test_docker_helper_upgrade_keeps_root_access(installed):
     assert state.helper_stale == ({"docker": helper.version} if older else {})
     assert state.helper_still_used == (["docker"] if older else [])
     if older:
-        assert f"Veraltet: Version 2 auf dem Server, dieses Dashboard bringt Version {helper.version} mit." in (
+        assert f"Veraltet: Version {version} auf dem Server, dieses Dashboard bringt Version {helper.version} mit." in (
             state.items[0].detail
         )
+        assert ("teilweise nutzbar" in state.items[0].detail) is (version < 7)
+        assert ("Container stoppen ab Version 7" in state.items[0].detail) is (version < 7)
+        assert ("Boot-ID prüfen ab Version 4" in state.items[0].detail) is (version < 4)
 
 
 @pytest.mark.parametrize(("version", "sha"), [
@@ -199,6 +226,9 @@ def test_docker_helper_upgrade_keeps_root_access(installed):
     (41, PINNED[("shield", 41)]),
     (42, PINNED[("shield", 42)]),
     (43, PINNED[("shield", 43)]),
+    (44, PINNED[("shield", 44)]),
+    (45, PINNED[("shield", 45)]),
+    (46, PINNED[("shield", 46)]),
 ])
 def test_shield_helper_upgrade_replaces_older_versions(version, sha):
     from nodvard_deck.services import host_check
@@ -225,7 +255,7 @@ def test_shield_ssh_settings_helper_replaces_version_21():
     assert _helpers()["shield"].version > 21
 
 
-@pytest.mark.parametrize("installed_version", [28, 30, 32, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43])
+@pytest.mark.parametrize("installed_version", [28, 30, 32, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45])
 @pytest.mark.asyncio
 async def test_shield_upgrade_restores_a_dismissed_setup_hint(db_session, installed_version):
     from nodvard_deck.models import Host
@@ -239,7 +269,8 @@ async def test_shield_upgrade_restores_a_dismissed_setup_hint(db_session, instal
     def helpers_for(_host):
         return [helper]
 
-    await helper_hints.record(db_session, host.id, {"shield": 31}, without_root=True)
+    dismissed_version = 44 if installed_version == 44 else 31
+    await helper_hints.record(db_session, host.id, {"shield": dismissed_version}, without_root=True)
     assert await helper_hints.dismiss(db_session, host.id)
     assert await helper_hints.current_hints(db_session, helpers_for) == []
 

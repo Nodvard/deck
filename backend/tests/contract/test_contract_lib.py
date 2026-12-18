@@ -243,6 +243,13 @@ def test_veraltet_meldung_nennt_den_befehl():
     assert "python scripts/update_api_contract.py" in text and "GET /api/v1/neu" in text
 
 
+def test_modulfreigabe_hat_ausnahme_fuer_bedingte_bestaetigung():
+    change = cl.Break(
+        "/api/v1/extensions/{ext_id}/enable", "POST", "api_verhalten_geaendert", "confirmed_permissions",
+    )
+    assert cl.is_excepted(change, cl.load_exceptions())
+
+
 def test_ausnahmeliste_validierung(tmp_path):
     f = tmp_path / "e.toml"
     f.write_text('[[ausnahmen]]\npfad = "/x"\nmethode = "GET"\nart = "endpunkt_entfernt"\nbegruendung = ""\n')

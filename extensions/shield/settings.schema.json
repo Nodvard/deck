@@ -68,7 +68,7 @@
       "type": "boolean",
       "default": false,
       "title": "Echtzeit-Wächter mit clamdscan (wenn clamd läuft)",
-      "description": "Der Wächter fragt den laufenden ClamAV-Dienst (clamd), statt bei jedem Lauf die ganze Signaturdatenbank neu zu laden (spart je Lauf rund 20 Sekunden CPU und 1 GB Arbeitsspeicher). Läuft clamd nicht oder ist clamdscan nicht installiert, nimmt der Wächter wie bisher clamscan. Beachte: clamd hält die Datenbank dauerhaft im Speicher (rund 1 GB) – lohnt sich vor allem dort, wo der Dienst ohnehin läuft. Wichtig: Über clamd gelten dessen eigene Größengrenzen aus der clamd.conf (MaxFileSize, bei Debian/Proxmox 25 MB) – größere Dateien werden dann ohne Hinweis als sauber gewertet, auch wenn bei \"Maximale Dateigröße\" mehr eingestellt ist. Schnell- und Tiefenscan bleiben unverändert.",
+      "description": "Der Wächter fragt den laufenden ClamAV-Dienst (clamd), statt bei jedem Lauf die Signaturdatenbank neu zu laden. Läuft clamd nicht oder ist clamdscan nicht installiert, nimmt der Wächter nach einer Speicherprüfung clamscan. clamd hält die Datenbank dauerhaft im Speicher (rund 1 GB). Über clamd gelten dessen eigene Größengrenzen aus der clamd.conf (MaxFileSize, bei Debian/Proxmox 25 MB). Größere Dateien werden dort ohne Hinweis als sauber gewertet, auch wenn bei \"Maximale Dateigröße\" mehr eingestellt ist. Schnell- und Tiefenscans nutzen clamd unabhängig von dieser Einstellung.",
       "x-advanced": true
     },
     "watch_paths": {
@@ -369,7 +369,7 @@
         "type": "string"
       },
       "title": "Ausgenommene Ordner",
-      "description": "Gib volle Pfade wie /srv/medien ohne Platzhalter ein. Ein Ordner gilt samt Inhalt. Beim Speichern werden offene Funde in diesen Ordnern auf allen Servern geschlossen. Entfernst du eine Ausnahme, werden diese Funde wieder geöffnet, sofern sie unter keine andere Ausnahme fallen. Neue Ausnahmen übernimmt der Echtzeit-Wächter erst, nachdem du ihn aus- und wieder eingeschaltet hast.",
+      "description": "Gib volle Pfade wie /srv/medien ohne Platzhalter ein. Ein Ordner gilt samt Inhalt. Beim Speichern werden Funde mit bestätigten Pfaden in diesen Ordnern auf allen Servern geschlossen. Ungeprüfte Funde bleiben offen. Entfernst du eine Ausnahme, werden die dadurch geschlossenen Funde wieder geöffnet, sofern sie unter keine andere Ausnahme fallen. Neue Ausnahmen übernimmt der Echtzeit-Wächter erst, nachdem du ihn aus- und wieder eingeschaltet hast.",
       "x-advanced": true
     },
     "max_filesize_mb": {
@@ -378,7 +378,7 @@
       "minimum": 1,
       "maximum": 1000,
       "title": "Maximale Dateigröße (MB)",
-      "description": "Größere Dateien werden übersprungen.",
+      "description": "Größere Dateien werden übersprungen. Schnell- und Tiefenscans melden Dateien, die wegen der niedrigeren Grenzen des Virenschutzdienstes (MaxFileSize und MaxScanSize in clamd.conf) ungeprüft bleiben. Bei Archiven begrenzt MaxScanSize auch die insgesamt entpackte Datenmenge.",
       "x-advanced": true
     },
     "av_host_tag": {

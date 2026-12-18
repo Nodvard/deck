@@ -296,7 +296,8 @@ async def _expect_end(ws, *, within: float = 8.0) -> tuple[int, str]:
                     message = data["payload"]["title"]
     except ConnectionClosed as exc:
         return (exc.rcvd.code if exc.rcvd else -1), message
-    raise AssertionError("Verbindung wurde nicht beendet")
+    except TimeoutError as exc:
+        raise AssertionError("Verbindung wurde nicht beendet") from exc
 
 
 async def _events_until_pong(ws) -> list[dict]:
@@ -527,6 +528,50 @@ async def _open_and_subscribe(websockets, ws_base: str, token: str, channel: str
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stalled", [False, True], ids=["error", "timeout"])
+async def test_failed_access_recheck_disconnects_and_leaves_the_hub(running_app, monkeypatch, stalled):
+    import websockets
+    from starlette.websockets import WebSocket
+
+    from nodvard_deck.api.v1 import ws as ws_module
+    from nodvard_deck.core.ws_hub import get_ws_hub
+
+    monkeypatch.setattr(ws_module, "_PING_INTERVAL_S", 0.1)
+    monkeypatch.setattr(ws_module.session_guard, "RECHECK_TIMEOUT_S", 0.2, raising=False)
+    subscribers_at_close = []
+    real_close = WebSocket.close
+
+    async def close(self, *args, **kwargs):
+        subscribers_at_close.append(get_ws_hub().subscriber_count("notifications"))
+        return await real_close(self, *args, **kwargs)
+
+    monkeypatch.setattr(WebSocket, "close", close)
+    http_base, ws_base = running_app
+    token = await _bootstrap_owner(http_base)
+    ws = await _open_and_subscribe(websockets, ws_base, token, "notifications")
+    finish_cleanup = asyncio.Event()
+
+    async def recheck(*args, **kwargs):
+        if stalled:
+            try:
+                await asyncio.Future()
+            finally:
+                await finish_cleanup.wait()
+        raise RuntimeError("DB nicht erreichbar")
+
+    try:
+        monkeypatch.setattr(ws_module.session_guard.SessionWatch, "ended_reason", recheck)
+        code, message = await _expect_end(ws, within=3)
+        assert code == 4401
+        assert "nicht geprüft" in message
+        assert subscribers_at_close == [0]
+        assert get_ws_hub().subscriber_count("notifications") == 0
+    finally:
+        finish_cleanup.set()
+        await ws.close()
+
+
+@pytest.mark.asyncio
 async def test_deactivated_user_is_disconnected_on_recheck(running_app, db_session, pause_session_guard, monkeypatch):
     """Eine offene Verbindung prueft das Konto regelmaessig neu: wer deaktiviert wurde,
     wird mit 4401 getrennt und bekommt nichts mehr."""
@@ -668,27 +713,74 @@ async def _short_access_token(settings, http_base: str, username: str, *, ttl_se
 
 
 @pytest.mark.asyncio
-async def test_connection_closes_when_its_access_token_expires(running_app, db_session, test_settings):
-    """Konto und Anmeldung bleiben gueltig, aber das Token, mit dem sich die Verbindung angemeldet
-    hat, laeuft ab: sie wird mit 4401 geschlossen, auch wenn der naechste Ping (30 s) noch weit weg
-    ist -- wie bei HTTP. Die Seite verbindet sich dann mit dem erneuerten Token neu."""
+@pytest.mark.parametrize("stalled", [None, "check", "ping"], ids=["between_checks", "during_check", "during_ping"])
+async def test_connection_closes_when_its_access_token_expires(
+    running_app, db_session, test_settings, monkeypatch, stalled,
+):
+    import time
+    from types import SimpleNamespace
+
     import websockets
+    from starlette.websockets import WebSocket
 
     from nodvard_deck.api.v1 import ws as ws_module
+    from nodvard_deck.core.ws_hub import get_ws_hub
 
     assert ws_module._PING_INTERVAL_S >= 30  # die Prüfrunde allein würde hier nicht rechtzeitig schliessen
+    checking = asyncio.Event()
+    finish_check = asyncio.Event()
+    ping_started = asyncio.Event()
+    finish_ping = asyncio.Event()
+    expire = asyncio.Event()
+    real_check = ws_module.session_guard.SessionWatch.ended_reason
+    real_send = WebSocket.send_json
+
+    async def recheck(*args, **kwargs):
+        if stalled == "ping":
+            if ping_started.is_set():
+                checking.set()
+            return await real_check(*args, **kwargs)
+        checking.set()
+        await finish_check.wait()
+
+    async def send(self, data, *args, **kwargs):
+        if data.get("type") == "ping":
+            ping_started.set()
+            try:
+                await finish_ping.wait()
+            finally:
+                await finish_ping.wait()
+        return await real_send(self, data, *args, **kwargs)
+
+    if stalled:
+        monkeypatch.setattr(ws_module, "_PING_INTERVAL_S", 0.1)
+    if stalled == "ping":
+        monkeypatch.setattr(WebSocket, "send_json", send)
+        now = time.time()
+        monkeypatch.setattr(ws_module, "time", SimpleNamespace(time=lambda: now + (120 if expire.is_set() else 0)))
+
     http_base, ws_base = running_app
     await _make_viewer(db_session, "kurzes-token")
-    token = await _short_access_token(test_settings, http_base, "kurzes-token", ttl_seconds=2)
+    token = await _short_access_token(test_settings, http_base, "kurzes-token", ttl_seconds=60 if stalled == "ping" else 2)
 
     ws = await _open_and_subscribe(websockets, ws_base, token, "notifications")
     try:
-        await ws.send(json.dumps({"type": "ping"}))
-        assert json.loads(await asyncio.wait_for(ws.recv(), timeout=10)) == {"type": "pong"}  # vor Ablauf offen
-        code, message = await _expect_end(ws, within=10)
+        if stalled:
+            monkeypatch.setattr(ws_module.session_guard.SessionWatch, "ended_reason", recheck)
+            if stalled == "ping":
+                await asyncio.wait_for(ping_started.wait(), timeout=2)
+            await asyncio.wait_for(checking.wait(), timeout=2)
+            expire.set()
+        else:
+            await ws.send(json.dumps({"type": "ping"}))
+            assert json.loads(await asyncio.wait_for(ws.recv(), timeout=10)) == {"type": "pong"}
+        code, message = await _expect_end(ws, within=3)
         assert code == 4401
         assert message == ws_module.TOKEN_EXPIRED_MESSAGE
+        assert get_ws_hub().subscriber_count("notifications") == 0
     finally:
+        finish_check.set()
+        finish_ping.set()
         await ws.close()
 
 

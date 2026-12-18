@@ -5,11 +5,15 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import runpy
+import socket
 import stat
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
 from io import BytesIO
 from pathlib import Path
+from threading import Event, local
 from urllib.response import addinfourl
 
 import pytest
@@ -48,6 +52,36 @@ def _trusted(tool, key):
     return (tool.trust.TrustedKey("current", public),)
 
 
+def test_backend_release_keys_are_generated_from_trust(tool, tmp_path):
+    from nodvard_deck.core import release_keys, release_signing
+
+    generated = tmp_path / "release_keys.py"
+    tool.sync_keys(generated)
+    source = REPO_ROOT / "backend/src/nodvard_deck/core/release_keys.py"
+    assert generated.read_text(encoding="utf-8") == source.read_text(encoding="utf-8")
+    assert runpy.run_path(str(generated))["TRUSTED_KEYS"] == tuple(key.public for key in tool.trust.TRUSTED_KEYS)
+    assert release_signing.TRUSTED_KEYS is release_keys.TRUSTED_KEYS
+
+
+def test_key_sync_replaces_previous_backend_keys(tool, key, tmp_path):
+    path = tmp_path / "release_keys.py"
+    tool.sync_keys(path)
+    tool.sync_keys(path, keys=_trusted(tool, key))
+    assert runpy.run_path(str(path))["TRUSTED_KEYS"] == (_trusted(tool, key)[0].public,)
+    tool.sync_keys(path, keys=())
+    assert runpy.run_path(str(path))["TRUSTED_KEYS"] == ()
+
+
+def test_key_sync_cli_needs_no_private_key_or_registry(tool, tmp_path, monkeypatch):
+    monkeypatch.setattr(tool, "REPO_ROOT", tmp_path)
+    path = tmp_path / "backend/src/nodvard_deck/core/release_keys.py"
+    path.parent.mkdir(parents=True)
+    monkeypatch.setattr(tool, "_password", lambda *a, **kw: pytest.fail("nur öffentliche Schlüssel"))
+    monkeypatch.setattr(tool.subprocess, "run", lambda *a, **kw: pytest.fail("kein externer Befehl"))
+    assert tool.main(["sync-keys"]) == 0
+    assert runpy.run_path(str(path))["TRUSTED_KEYS"] == tuple(key.public for key in tool.trust.TRUSTED_KEYS)
+
+
 def test_a_signed_grant_passes_the_helper_and_the_dashboard(tool, key, tmp_path):
     data, sig = tool.sign("v0.12.0", key, digest=DIGEST, now=NOW, keys=_trusted(tool, key))
     grant = json.loads(data)
@@ -61,6 +95,320 @@ def test_a_signed_grant_passes_the_helper_and_the_dashboard(tool, key, tmp_path)
            "created_at": NOW + 3600, "digest": DIGEST, "grant": found["grant"], "sig": found["sig"]}
     request = tool.policy.parse_request(tool.policy.dumps(raw), now=NOW + 3600, keys=_trusted(tool, key))
     assert request.grant.digest == DIGEST
+
+
+def test_pelican_gets_a_separate_signed_grant(tool, key, tmp_path, monkeypatch):
+    from nodvard_deck.core import release_signing
+
+    keys = _trusted(tool, key)
+    monkeypatch.setattr(release_signing, "TRUSTED_KEYS", (keys[0].public,))
+    data, sig = tool.sign("v0.15.2", key, digest=DIGEST, now=NOW, keys=keys, image=tool.PELICAN_IMAGE)
+    grant = json.loads(data)
+    assert grant["repo"] == tool.PELICAN_IMAGE
+    assert release_signing.verify(grant, sig)
+    paths = tool.write_files(tmp_path, data, sig, image=tool.PELICAN_IMAGE)
+    assert [path.name for path in paths] == ["freigabe-pelican.json", "freigabe-pelican.json.sig"]
+    assert updates.parse_grant(data, sig.encode(), version="0.15.2", digest=DIGEST) is None
+    assert updates.parse_grant(data, sig.encode(), version="0.15.2", digest=DIGEST,
+                               repository=updates.PELICAN_REPOSITORY) == {"grant": grant, "sig": sig}
+    grant["digest"] = "sha256:" + "ac" * 32
+    assert not release_signing.verify(grant, sig)
+
+
+def test_pelican_registry_digest_uses_its_own_repository(tool, monkeypatch):
+    calls = []
+
+    def get(url, headers):
+        calls.append(url)
+        return (b'{"token":"t"}', {}) if "/token?" in url else (INDEX, {})
+
+    monkeypatch.setattr(tool, "_get", get)
+    assert tool.checked_digest("0.15.2", INDEX_DIGEST, image=tool.PELICAN_IMAGE) == INDEX_DIGEST
+    assert "nodvard%2Fdeck-pelican" in calls[0]
+    assert calls[1] == "https://ghcr.io/v2/nodvard/deck-pelican/manifests/0.15.2"
+
+
+def _pelican_grant(tool, key, directory, **changes):
+    grant = tool.build_grant("0.15.2", DIGEST, _trusted(tool, key)[0].key_id, NOW)
+    grant["repo"] = tool.PELICAN_IMAGE
+    grant.update(changes)
+    data = tool.policy.dumps(grant)
+    sig = key.sign(data).hex()
+    return tool.write_files(directory, data, sig, image=tool.PELICAN_IMAGE)
+
+
+def _promotion_commands(tool, monkeypatch, *, tags="v0.15.1\nv0.15.2\nv0.16.0-rc1\n"):
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        assert kwargs["timeout"] == 60 and kwargs["capture_output"] is True
+        return tool.subprocess.CompletedProcess(command, 0, stdout=tags if command[0] == "git" else "", stderr="")
+
+    monkeypatch.setattr(tool.subprocess, "run", run)
+    return calls
+
+
+@pytest.fixture
+def promotion_remote(tool, monkeypatch, tmp_path):
+    assets, manifests = {}, {}
+    monkeypatch.setattr(tool.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(tool.urllib.request, "getproxies", dict)
+
+    def respond(handler, request):
+        url = tool.urllib.parse.urlsplit(request.full_url)
+        if url.hostname == "ghcr.io":
+            body = b'{"token":"anon"}' if url.path == "/token" else manifests.get(url.path.rsplit("/", 1)[-1])
+        else:
+            assert url.hostname == "github.com"
+            assert not request.has_header("Authorization")
+            body = assets.get(tuple(url.path.split("/")[-2:]))
+        response = addinfourl(BytesIO(body or b""), Message(), request.full_url, 404 if body is None else 200)
+        response.msg = "Not Found" if body is None else "OK"
+        return response
+
+    monkeypatch.setattr(tool.urllib.request.HTTPSHandler, "https_open", respond)
+    return assets, manifests
+
+
+def _publish_pelican(assets, tag, paths):
+    assets.update({(tag, path.name): path.read_bytes() for path in paths})
+
+
+@pytest.mark.parametrize("publication", ["missing", "other_digest", "missing_signature"])
+def test_pelican_promotion_requires_public_matching_grant(tool, key, tmp_path, monkeypatch, promotion_remote, publication):
+    local = _pelican_grant(tool, key, tmp_path)
+    assets, _ = promotion_remote
+    if publication == "other_digest":
+        other = _pelican_grant(tool, key, tmp_path / "other", digest=INDEX_DIGEST)
+        _publish_pelican(assets, "v0.15.2", other)
+    elif publication == "missing_signature":
+        _publish_pelican(assets, "v0.15.2", local[:1])
+    calls = _promotion_commands(tool, monkeypatch)
+
+    with pytest.raises(tool.GrantError, match="öffentlich"):
+        tool.promote_pelican("v0.15.2", tmp_path, now=NOW, keys=_trusted(tool, key))
+    assert not any(command[0] == "docker" for command in calls)
+
+
+@pytest.mark.parametrize("higher_image_exists", [False, True])
+def test_pelican_promotion_considers_higher_built_and_approved_versions(
+    tool, key, tmp_path, monkeypatch, promotion_remote, higher_image_exists,
+):
+    assets, manifests = promotion_remote
+    local = _pelican_grant(tool, key, tmp_path)
+    higher = _pelican_grant(tool, key, tmp_path / "higher", version="0.16.0", digest=INDEX_DIGEST)
+    _publish_pelican(assets, "v0.15.2", local)
+    _publish_pelican(assets, "v0.16.0", higher)
+    if higher_image_exists:
+        manifests["0.16.0"] = INDEX
+    calls = _promotion_commands(tool, monkeypatch, tags="v0.15.2\nv0.16.0\n")
+
+    if higher_image_exists:
+        with pytest.raises(tool.GrantError):
+            tool.promote_pelican("v0.15.2", tmp_path, now=NOW, keys=_trusted(tool, key))
+        assert not any(command[0] == "docker" for command in calls)
+    else:
+        tool.promote_pelican("v0.15.2", tmp_path, now=NOW, keys=_trusted(tool, key))
+        assert calls[-1][-1] == f"{tool.PELICAN_IMAGE}@{DIGEST}"
+
+
+@pytest.mark.parametrize("separate_homes", [False, True])
+def test_parallel_pelican_promotions_keep_newer_stable(tool, key, tmp_path, monkeypatch, promotion_remote, separate_homes):
+    assets, manifests = promotion_remote
+    older, newer = tmp_path / "older", tmp_path / "newer"
+    old_index = INDEX
+    new_index = b'{"annotations":{"org.opencontainers.image.version":"0.16.0"}}'
+    new_digest = "sha256:" + hashlib.sha256(new_index).hexdigest()
+    _publish_pelican(assets, "v0.15.2", _pelican_grant(tool, key, older, digest=INDEX_DIGEST))
+    _publish_pelican(assets, "v0.16.0", _pelican_grant(tool, key, newer, version="0.16.0", digest=new_digest))
+    manifests.update({"0.15.2": old_index, "0.16.0": new_index})
+    old_writing, new_started, new_written = Event(), Event(), Event()
+    user = local()
+    monkeypatch.setattr(tool.Path, "home", lambda: user.home)
+
+    def run(command, **kwargs):
+        stdout = ""
+        if command[0] == "git":
+            stdout = "v0.15.2\nv0.16.0\n" if old_writing.is_set() else "v0.15.2\n"
+        elif command[-1].endswith(new_digest):
+            manifests["stable"] = new_index
+            new_written.set()
+        else:
+            old_writing.set()
+            assert new_started.wait(5)
+            new_written.wait(0.5)
+            manifests["stable"] = old_index
+        return tool.subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
+
+    def promote(tag, directory):
+        user.home = directory if separate_homes else tmp_path
+        if directory == newer:
+            new_started.set()
+        tool.promote_pelican(tag, directory, now=NOW, keys=_trusted(tool, key))
+
+    monkeypatch.setattr(tool.subprocess, "run", run)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(promote, "v0.15.2", older)
+        assert old_writing.wait(5)
+        second = pool.submit(promote, "v0.16.0", newer)
+        first.result(timeout=5)
+        second.result(timeout=5)
+    assert manifests["stable"] == new_index
+
+
+def test_pelican_cannot_replace_newer_stable_if_the_higher_tag_is_missing(
+    tool, key, tmp_path, monkeypatch, promotion_remote,
+):
+    assets, manifests = promotion_remote
+    _publish_pelican(assets, "v0.15.2", _pelican_grant(tool, key, tmp_path))
+    manifests["stable"] = b'{"annotations":{"org.opencontainers.image.version":"0.16.0"}}'
+    calls = _promotion_commands(tool, monkeypatch, tags="v0.15.2\n")
+
+    with pytest.raises(tool.GrantError, match="höhere Version"):
+        tool.promote_pelican("v0.15.2", tmp_path, now=NOW, keys=_trusted(tool, key))
+    assert not any(command[0] == "docker" for command in calls)
+
+
+def test_pelican_promotion_uses_exactly_the_signed_digest(tool, key, tmp_path, monkeypatch, promotion_remote):
+    _publish_pelican(promotion_remote[0], "v0.15.2", _pelican_grant(tool, key, tmp_path))
+    calls = _promotion_commands(tool, monkeypatch)
+    monkeypatch.setattr(tool, "registry_digest", lambda *a, **kw: pytest.fail("keinen Digest aus einem Tag übernehmen"))
+    tool.promote_pelican("v0.15.2", tmp_path, now=NOW, keys=_trusted(tool, key))
+    assert calls == [
+        ["git", "ls-remote", "--tags", "--refs", "https://github.com/nodvard/deck.git", "v*"],
+        ["docker", "buildx", "imagetools", "create", "--prefer-index=false", "--tag",
+         "ghcr.io/nodvard/deck-pelican:stable", f"ghcr.io/nodvard/deck-pelican@{DIGEST}"],
+    ]
+
+
+def test_pelican_promotion_does_not_need_a_free_tcp_port(tool, key, tmp_path, monkeypatch, promotion_remote):
+    _publish_pelican(promotion_remote[0], "v0.15.2", _pelican_grant(tool, key, tmp_path))
+    calls = _promotion_commands(tool, monkeypatch)
+    monkeypatch.setattr(tool, "PELICAN_LOCK_TIMEOUT_S", 0.05)
+
+    with socket.socket() as service:
+        service.bind(("127.0.0.1", 0))
+        service.listen()
+        monkeypatch.setattr(tool, "PELICAN_LOCK_PORT", service.getsockname()[1], raising=False)
+        tool.promote_pelican("v0.15.2", tmp_path, now=NOW, keys=_trusted(tool, key))
+
+    assert calls[-1][-1] == f"{tool.PELICAN_IMAGE}@{DIGEST}"
+
+
+def test_pelican_promotion_lock_is_shared_between_processes(tool):
+    child = (
+        "import runpy, sys\n"
+        "tool = runpy.run_path(sys.argv[1])\n"
+        "lock = tool['_pelican_promotion_lock']\n"
+        "lock.__globals__['PELICAN_LOCK_TIMEOUT_S'] = 0.05\n"
+        "try:\n"
+        "    with lock():\n"
+        "        print('frei')\n"
+        "except tool['GrantError']:\n"
+        "    print('belegt')\n"
+    )
+    command = [sys.executable, "-B", "-c", child, str(REPO_ROOT / "scripts" / "release_grant.py")]
+
+    with tool._pelican_promotion_lock():
+        held = tool.subprocess.run(command, capture_output=True, text=True, check=True, timeout=10)
+    released = tool.subprocess.run(command, capture_output=True, text=True, check=True, timeout=10)
+    assert held.stdout.strip() == "belegt"
+    assert released.stdout.strip() == "frei"
+
+
+@pytest.mark.parametrize("missing", ["freigabe-pelican.json", "freigabe-pelican.json.sig"])
+def test_pelican_promotion_requires_both_grant_files(tool, key, tmp_path, monkeypatch, missing):
+    _pelican_grant(tool, key, tmp_path)
+    (tmp_path / missing).unlink()
+    monkeypatch.setattr(tool.subprocess, "run", lambda *a, **kw: pytest.fail("ohne Freigabe nichts umhängen"))
+    with pytest.raises(tool.GrantError, match="Keine gültige Pelican-Freigabe"):
+        tool.promote_pelican("v0.15.2", tmp_path, now=NOW, keys=_trusted(tool, key))
+
+
+@pytest.mark.parametrize("changes", [
+    {"repo": "ghcr.io/nodvard/deck"}, {"version": "0.15.1"}, {"version": "0.16.0-rc1"},
+    {"issued_at": NOW - 3600, "expires_at": NOW}, {"issued_at": NOW + 61}, {"digest": "sha256:kaputt"},
+    {"key_id": "0" * 16}, {"fmt": 2},
+])
+def test_pelican_promotion_rejects_unsuitable_signed_grants(tool, key, tmp_path, monkeypatch, changes):
+    _pelican_grant(tool, key, tmp_path, **changes)
+    monkeypatch.setattr(tool.subprocess, "run", lambda *a, **kw: pytest.fail("ungültige Freigabe"))
+    with pytest.raises(tool.GrantError, match="Keine gültige Pelican-Freigabe"):
+        tool.promote_pelican("v0.15.2", tmp_path, now=NOW, keys=_trusted(tool, key))
+
+
+@pytest.mark.parametrize("damage", ["signatur", "digest", "json", "doppelt", "schlüssel"])
+def test_pelican_promotion_rejects_forged_grants(tool, key, tmp_path, monkeypatch, damage):
+    grant, sig = _pelican_grant(tool, key, tmp_path)
+    keys = _trusted(tool, key)
+    if damage == "signatur":
+        sig.write_text("00" * 64, encoding="ascii")
+    elif damage == "digest":
+        grant.write_bytes(grant.read_bytes().replace(DIGEST.encode(), ("sha256:" + "ab" * 32).encode()))
+    elif damage == "json":
+        grant.write_bytes(b"[]")
+    elif damage == "doppelt":
+        grant.write_bytes(grant.read_bytes().replace(b'{', b'{"fmt":1,', 1))
+    else:
+        keys = _trusted(tool, crypto_ed25519.Ed25519PrivateKey.generate())
+    monkeypatch.setattr(tool.subprocess, "run", lambda *a, **kw: pytest.fail("gefälschte Freigabe"))
+    with pytest.raises(tool.GrantError, match="Keine gültige Pelican-Freigabe"):
+        tool.promote_pelican("v0.15.2", tmp_path, now=NOW, keys=keys)
+
+
+@pytest.mark.parametrize("tags", ["v0.15.1\n", ""])
+def test_pelican_promotion_rejects_missing_release_tags(tool, key, tmp_path, monkeypatch, promotion_remote, tags):
+    _publish_pelican(promotion_remote[0], "v0.15.2", _pelican_grant(tool, key, tmp_path))
+    calls = _promotion_commands(tool, monkeypatch, tags=tags)
+    with pytest.raises(tool.GrantError):
+        tool.promote_pelican("v0.15.2", tmp_path, now=NOW, keys=_trusted(tool, key))
+    assert len(calls) == 1 and calls[0][0] == "git"
+
+
+@pytest.mark.parametrize("tag", ["0.15.2", "v0.16.0-rc1"])
+def test_pelican_promotion_rejects_non_release_tags(tool, tmp_path, monkeypatch, tag):
+    monkeypatch.setattr(tool.subprocess, "run", lambda *a, **kw: pytest.fail("kein fertiges Release"))
+    with pytest.raises(tool.GrantError, match="kein Tag einer fertigen Version"):
+        tool.promote_pelican(tag, tmp_path, now=NOW)
+
+
+@pytest.mark.parametrize("stage", ["git", "docker"])
+@pytest.mark.parametrize("failure", ["exit", "missing", "timeout"])
+def test_pelican_promotion_reports_command_failures(tool, key, tmp_path, monkeypatch, promotion_remote, stage, failure):
+    _publish_pelican(promotion_remote[0], "v0.15.2", _pelican_grant(tool, key, tmp_path))
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command[0])
+        if command[0] == stage:
+            if failure == "missing":
+                raise FileNotFoundError(stage)
+            if failure == "timeout":
+                raise tool.subprocess.TimeoutExpired(command, 60)
+            return tool.subprocess.CompletedProcess(command, 1, stdout="", stderr="abgelehnt")
+        return tool.subprocess.CompletedProcess(command, 0, stdout="v0.15.2\n", stderr="")
+
+    monkeypatch.setattr(tool.subprocess, "run", run)
+    with pytest.raises(tool.GrantError):
+        tool.promote_pelican("v0.15.2", tmp_path, now=NOW, keys=_trusted(tool, key))
+    assert calls == (["git"] if stage == "git" else ["git", "docker"])
+
+
+def test_pelican_promotion_cli_requires_a_grant(tool, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(tool.subprocess, "run", lambda *a, **kw: pytest.fail("ohne Freigabe nichts umhängen"))
+    assert tool.main(["promote-pelican", "v0.15.2", "--grant-dir", str(tmp_path)]) == 1
+    assert "Keine gültige Pelican-Freigabe" in capsys.readouterr().err
+
+
+def test_pelican_promotion_cli_uses_the_grant_directory(tool, key, tmp_path, monkeypatch, promotion_remote):
+    _publish_pelican(promotion_remote[0], "v0.15.2", _pelican_grant(tool, key, tmp_path))
+    calls = _promotion_commands(tool, monkeypatch)
+    promote = tool.promote_pelican
+    monkeypatch.setattr(tool.time, "time", lambda: NOW)
+    monkeypatch.setattr(tool, "promote_pelican", lambda *a, **kw: promote(*a, keys=_trusted(tool, key), **kw))
+    assert tool.main(["promote-pelican", "v0.15.2", "--grant-dir", str(tmp_path)]) == 0
+    assert calls[-1][-1] == f"ghcr.io/nodvard/deck-pelican@{DIGEST}"
 
 
 @pytest.mark.parametrize("duration", [0, 90 * 86400 + 1, 365 * 86400])
@@ -265,6 +613,18 @@ def test_the_grant_is_signed_when_ghcr_matches_the_expected_digest(tool, monkeyp
     assert grant["expires_at"] - grant["issued_at"] == 90 * 86400
     assert "90 Tage gültig." in capsys.readouterr().out
     assert len(asked) == 2 and len(prompts) == 1
+
+
+def test_pelican_cli_signs_and_uploads_its_own_grant(tool, monkeypatch, tmp_path):
+    uploaded = []
+    monkeypatch.setattr(tool, "upload", lambda tag, files: uploaded.append((tag, files)))
+    code, asked, prompts, out = _sign_cli(tool, monkeypatch, tmp_path, "--pelican", "--expect-digest", INDEX_DIGEST, "--upload")
+    assert code == 0 and len(prompts) == 1
+    assert "nodvard%2Fdeck-pelican" in asked[0][0]
+    assert asked[1][0] == "https://ghcr.io/v2/nodvard/deck-pelican/manifests/0.12.0"
+    assert json.loads((out / "freigabe-pelican.json").read_bytes())["repo"] == tool.PELICAN_IMAGE
+    assert uploaded == [("v0.12.0", (out / "freigabe-pelican.json", out / "freigabe-pelican.json.sig"))]
+    assert not (out / tool.GRANT_NAME).exists()
 
 
 def test_a_different_digest_on_ghcr_signs_nothing(tool, monkeypatch, tmp_path, capsys):

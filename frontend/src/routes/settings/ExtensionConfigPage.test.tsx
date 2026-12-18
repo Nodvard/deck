@@ -4,6 +4,7 @@ import { MemoryRouter, Route, RouterProvider, Routes, createMemoryRouter } from 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { GlobalDialogs } from "../../components/GlobalDialogs";
+import { guideUrl } from "../../lib/docs";
 import { useAuthStore } from "../../state/auth";
 import { ExtensionConfigPage } from "./ExtensionConfigPage";
 import { ExtensionsSettings } from "./ExtensionsSettings";
@@ -73,24 +74,64 @@ function renderConfig(extId = "demo") {
   );
 }
 
+const initialValues = { server_url: "https://x", topic: "t" };
+const newServer = "https://new.example";
+const targetConflict = "Das Ziel für diese Zugangsdaten wurde geändert. Bitte die Seite neu laden.";
+
+// SHA-256 der Zielbindung für die beiden Adressen.
+const targetRevisions: Record<string, string> = {
+  [initialValues.server_url]: "21898f3ea8fc505bdf9f112b931fed342015964aaecd453c137c9c389fc29b98",
+  [newServer]: "c5a773f943b51f59acbefe01c913cd24e8c9d26d14912f3e33670c597bdfd883",
+};
+
+function boundPasswordSettings(values: typeof initialValues, passwordSet: boolean, passwordCleared = false) {
+  const data = settings({ pw: passwordSet }, values);
+  return {
+    ...data,
+    schema: {
+      ...SCHEMA,
+      "x-secrets": SCHEMA["x-secrets"].map((slot) => slot.label === "pw" ? { ...slot, "x-secret-bound-to": ["server_url"] } : slot),
+    },
+    secrets: data.secrets.map((slot) => slot.label === "pw"
+      ? { ...slot, target_revision: targetRevisions[values.server_url] }
+      : slot),
+    secrets_cleared: passwordCleared ? ["pw"] : [],
+  };
+}
+
+function passwordConfirmationRequired() {
+  return new Response(JSON.stringify({ detail: "Passwort?", code: "confirm_required", two_factor: false }), { status: 403 });
+}
+
+async function confirmWithPassword() {
+  const dialog = await screen.findByTestId("identity-dialog");
+  fireEvent.change(within(dialog).getByLabelText("Aktuelles Passwort"), { target: { value: "testpasswort" } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Bestätigen" }));
+}
+
 it("behält die gespeicherten Einstellungen bei einer verspäteten Passwortantwort", async () => {
-  function snapshot(insecureTls: boolean, revision: string, passwordSet: boolean) {
-    const data = settings({ pw: passwordSet }, { server_url: "https://x", topic: "t", insecure_tls: insecureTls });
-    return {
-      ...data,
-      schema: {
-        ...SCHEMA,
-        properties: { ...SCHEMA.properties, insecure_tls: { type: "boolean", title: "Selbstsigniertes Zertifikat erlauben" } },
-      },
-      secrets: data.secrets.map((slot) => slot.label === "pw" ? { ...slot, target_revision: revision } : slot),
-    };
-  }
   const pendingPassword = held();
+  let storedValues = initialValues;
+  let passwordSet = false;
   const calls = mockApi({
     "GET /extensions/demo": () => ext(),
-    "GET /extensions/demo/settings": () => snapshot(false, "vorher", false),
-    "PUT /extensions/demo/secrets": () => pendingPassword.promise,
-    "PUT /extensions/demo/settings": () => snapshot(true, "nachher", true),
+    "GET /extensions/demo/settings": () => boundPasswordSettings(storedValues, passwordSet),
+    "PUT /extensions/demo/secrets": (body) => {
+      if ((body as { target_revision: string }).target_revision !== targetRevisions[storedValues.server_url]) {
+        return fail(409, targetConflict);
+      }
+      passwordSet = true;
+      return pendingPassword.promise;
+    },
+    "PUT /extensions/demo/settings": (body) => {
+      const { values, current_password } = body as { values: Partial<typeof initialValues>; current_password?: string };
+      const merged = { ...storedValues, ...values };
+      const cleared = passwordSet && merged.server_url !== storedValues.server_url;
+      if (cleared && !current_password) return passwordConfirmationRequired();
+      if (cleared) passwordSet = false;
+      storedValues = merged;
+      return boundPasswordSettings(storedValues, passwordSet, cleared);
+    },
   });
   renderConfig();
 
@@ -98,19 +139,20 @@ it("behält die gespeicherten Einstellungen bei einer verspäteten Passwortantwo
   fireEvent.change(within(row).getByLabelText("Passwort"), { target: { value: "testpasswort" } });
   fireEvent.click(within(row).getByRole("button", { name: "Speichern" }));
   await waitFor(() => expect(calls.find((call) => call.url === "/extensions/demo/secrets")?.body)
-    .toMatchObject({ label: "pw", target_revision: "vorher" }));
+    .toMatchObject({ label: "pw", target_revision: targetRevisions[initialValues.server_url] }));
 
-  const tls = screen.getByRole("switch", { name: "Selbstsigniertes Zertifikat erlauben" });
-  fireEvent.click(tls);
+  const server = screen.getByLabelText(/^Server/);
+  fireEvent.change(server, { target: { value: newServer } });
   const save = screen.getAllByRole("button", { name: "Speichern" })[0];
   fireEvent.click(save);
-  await screen.findByText("Einstellungen gespeichert.");
+  await confirmWithPassword();
+  await screen.findByText(/Einstellungen gespeichert.*Zugangsdaten gelöscht: Passwort/);
   expect(save).toBeDisabled();
 
   await releaseNow(pendingPassword, undefined);
-  expect(tls).toBeChecked();
+  expect(server).toHaveValue(newServer);
   expect(save).toBeDisabled();
-  expect(within(screen.getByTestId("secret-pw")).getByText("Hinterlegt")).toBeInTheDocument();
+  expect(within(screen.getByTestId("secret-pw")).getByText("Fehlt")).toBeInTheDocument();
 });
 
 describe("Anleitung zur Erweiterung", () => {
@@ -123,6 +165,17 @@ describe("Anleitung zur Erweiterung", () => {
     const link = await screen.findByTestId("extension-guide");
     expect(link).toHaveAttribute("href", `https://github.com/nodvard/deck/blob/main/docs/11-ERST-EINRICHTUNG.md#${anchor}`);
     expect(link.textContent).toContain("Anleitung zu „Das Modul“");
+  });
+
+  it("pihole: zeigt „Anleitung zu „Pi-hole““ mit der Adresse aus guideUrl", async () => {
+    mockApi({
+      "GET /extensions/pihole": () => ext({ id: "pihole", name: "Pi-hole" }),
+      "GET /extensions/pihole/settings": () => settings(),
+    });
+    renderConfig("pihole");
+    const link = await screen.findByTestId("extension-guide");
+    await waitFor(() => expect(link).toHaveTextContent("Anleitung zu „Pi-hole“"));
+    expect(link).toHaveAttribute("href", guideUrl("pihole"));
   });
 
   it("eine Erweiterung ohne eigenen Abschnitt bekommt keinen Link", async () => {
@@ -428,6 +481,89 @@ describe("Zugangsdaten in der Verbindungskarte", () => {
     expect(calls.find((c) => c.method === "DELETE")?.url).toBe(`/extensions/demo/secrets?label=pw${suffix}`);
     expect(within(pw).getByText("Fehlt")).toBeInTheDocument();
     expect(within(pw).getByLabelText("Passwort")).toBeInTheDocument(); // gleich neu eintragbar
+  });
+
+  it.each(["gleiches Ziel", "Löschfehler zuerst", "Speicherantwort zuerst"])("hält die Passwortanzeige beim Speichern und Entfernen konsistent (%s)", async (order) => {
+    const targetChanged = order !== "gleiches Ziel";
+    const saving = held();
+    const removing = held();
+    let storedValues = initialValues;
+    let passwordSet = true;
+    let settingsSaved = false;
+    const calls = mockApi({
+      "GET /extensions/demo": () => ext(),
+      "GET /extensions/demo/settings": () => boundPasswordSettings(storedValues, passwordSet),
+      "PUT /extensions/demo/settings": (body) => {
+        const { values, current_password } = body as { values: Partial<typeof initialValues>; current_password?: string };
+        const merged = { ...storedValues, ...values };
+        const cleared = passwordSet && merged.server_url !== storedValues.server_url;
+        if (cleared && !current_password) return passwordConfirmationRequired();
+        if (cleared) passwordSet = false;
+        storedValues = merged;
+        settingsSaved = true;
+        const response = boundPasswordSettings(storedValues, passwordSet, cleared);
+        return saving.promise.then(() => response);
+      },
+      "DELETE /extensions/demo/secrets": (body, url) => {
+        const revision = new URLSearchParams(url.split("?")[1]).get("target_revision");
+        if (revision?.length !== 64) return fail(422, "Ungültige Zielrevision.");
+        if (revision !== targetRevisions[storedValues.server_url]) {
+          return removing.promise.then(() => fail(409, targetConflict));
+        }
+        if (passwordSet && !(body as { current_password?: string } | undefined)?.current_password) {
+          return passwordConfirmationRequired();
+        }
+        passwordSet = false;
+        return undefined;
+      },
+    });
+    renderConfig();
+    const field = await screen.findByLabelText(targetChanged ? /^Server/ : /^Thema/);
+    fireEvent.change(field, { target: { value: targetChanged ? newServer : "neu" } });
+    fireEvent.click(screen.getAllByRole("button", { name: "Speichern" })[0]);
+    if (targetChanged) await confirmWithPassword();
+    await waitFor(() => expect(settingsSaved).toBe(true));
+
+    fireEvent.click(within(screen.getByTestId("secret-pw")).getByRole("button", { name: "Entfernen" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Entfernen" }));
+
+    if (targetChanged) {
+      await waitFor(() => expect(calls.find((call) => call.method === "DELETE")).toBeDefined());
+      if (order === "Speicherantwort zuerst") await releaseNow(saving, undefined);
+      await releaseNow(removing, undefined);
+      await screen.findByText(targetConflict);
+    } else {
+      await confirmWithPassword();
+      await within(screen.getByTestId("secret-pw")).findByText("Fehlt");
+    }
+    if (order !== "Speicherantwort zuerst") await releaseNow(saving, undefined);
+
+    expect(calls.find((call) => call.method === "DELETE")?.url)
+      .toBe(`/extensions/demo/secrets?label=pw&target_revision=${targetRevisions[initialValues.server_url]}`);
+    expect(within(screen.getByTestId("secret-pw")).getByText("Fehlt")).toBeInTheDocument();
+    if (targetChanged) expect(within(screen.getByTestId("secret-pw")).getByText(targetConflict)).toBeInTheDocument();
+    expect(screen.getByText(/Einstellungen gespeichert\./)).toBeInTheDocument();
+  });
+
+  it("zeigt den Löschfehler am Zugang und räumt ihn nach dem nächsten erfolgreichen Speichern auf", async () => {
+    mockApi({
+      "GET /extensions/demo": () => ext(),
+      "GET /extensions/demo/settings": () => boundPasswordSettings(initialValues, true),
+      "DELETE /extensions/demo/secrets": () => fail(409, targetConflict),
+      "PUT /extensions/demo/settings": () => boundPasswordSettings({ ...initialValues, topic: "neu" }, true),
+    });
+    renderConfig();
+    const row = await screen.findByTestId("secret-pw");
+    fireEvent.click(within(row).getByRole("button", { name: "Entfernen" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Entfernen" }));
+    await within(row).findByText(targetConflict);
+
+    fireEvent.change(screen.getByLabelText(/^Thema/), { target: { value: "neu" } });
+    fireEvent.click(screen.getAllByRole("button", { name: "Speichern" })[0]);
+    await screen.findByText("Einstellungen gespeichert.");
+    expect(screen.queryByText(targetConflict)).toBeNull();
   });
 
   it("entfernt nichts, wenn die Rückfrage abgebrochen wird", async () => {

@@ -370,7 +370,7 @@ ANY_VERSION = dataclasses.replace(SHIELD, calls_any_version=True)
 
 @pytest.fixture
 def any_version_modules(client):
-    """Wie `helper_modules`, aber `fake-a` ruft sein Skript in jeder Fassung auf (wie Docker)."""
+    """Wie `helper_modules`, aber `fake-a` ruft sein Skript in jeder Fassung auf."""
     yield from _fake_modules((("fake-a", ANY_VERSION), ("fake-b", OTHER)))
 
 

@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ...models import Notification, User
 from ...services import audit as audit_service
 from ...services import notifications as notifications_service
+from ...services import secret_expiry
 from ...services.actor_labels import may_see_other_users
 from ..deps import CurrentUser, SessionDep, require_permission
 from ..models import RequestModel
@@ -47,25 +48,15 @@ class NotificationOut(BaseModel):
     @classmethod
     def from_model(cls, n: Notification, viewer_id: str | None = None) -> "NotificationOut":
         body = notifications_service.body_for(n, viewer_id)
+        title = n.title
         payload = n.payload
-        # Tresor-Erinnerungen ohne Typ sind am Titel und den Schlüssel-Tags erkennbar.
-        legacy_secret_notice = (
-            "notification_type" not in payload
-            and n.title.startswith(("Zugang läuft bald ab: ", "Zugang abgelaufen: "))
-            and payload.get("tags") in (["key"], ["warning", "key"])
-        )
-        if (
-            n.source_ext_id is None
-            and (
-                payload.get("notification_type") in ("secret.soon", "secret.due", "secret.expired")
-                or legacy_secret_notice
-            )
-            and payload.get("path") != "/settings/vault"
-        ):
-            body = "Bitte den Ablauf dieses Zugangs im Tresor prüfen und den Zugang bei Bedarf ersetzen."
-            payload = {**payload, "path": "/settings/vault"}
+        expiry_message = secret_expiry.notice_message(n)
+        if expiry_message is not None:
+            title, body = expiry_message
+            payload = {k: v for k, v in payload.items() if k in ("notification_type", "tags")}
+            payload["path"] = secret_expiry.VAULT_PATH
         return cls(
-            id=n.id, ts=n.ts, severity=n.severity, title=n.title, body=body,
+            id=n.id, ts=n.ts, severity=n.severity, title=title, body=body,
             source_ext_id=n.source_ext_id, correlation_id=n.correlation_id,
             read_at=n.read_at, payload=payload,
         )

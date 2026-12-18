@@ -15,6 +15,7 @@ import { useExtensionLabel } from "../lib/extensionNames";
 import { useWsSubscription } from "../lib/ws";
 import { useAuthStore } from "../state/auth";
 import { confirmDialog } from "../state/dialogs";
+import { useEdition } from "../state/edition";
 
 export interface NotificationOut {
   id: string;
@@ -134,6 +135,7 @@ function NotificationItem({
 }
 
 export function NotificationsPage() {
+  const edition = useEdition();
   const queryClient = useQueryClient();
   // Der Lesestatus gilt für alle Nutzer gemeinsam; markieren und löschen dürfen nur Nutzer mit Schreibrecht.
   const canWrite = useAuthStore((s) => s.hasPermission)("notifications.write");
@@ -228,7 +230,11 @@ export function NotificationsPage() {
       {/* Nach einem Ladefehler ist eine leere (oder vom anderen Filter stehengebliebene) Liste keine Auskunft. */}
       {!error && data && notifications.length === 0 && !(onlyUnread && unreadTotal > 0) && (
         <p className="text-sm opacity-60">
-          {onlyUnread ? "Keine ungelesenen Meldungen." : "Noch keine Meldungen – hier landen z. B. Lageberichte und Warnungen der Module."}
+          {onlyUnread
+            ? "Keine ungelesenen Meldungen."
+            : edition.choose_modules
+              ? "Noch keine Meldungen – hier landen z. B. Lageberichte und Warnungen der Module."
+              : "Noch keine Meldungen. Hier erscheinen Hinweise zu Servern, Sicherungen und Container-Updates."}
         </p>
       )}
       {!error && data && notifications.length === 0 && onlyUnread && unreadTotal > 0 && (

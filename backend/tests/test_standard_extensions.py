@@ -13,6 +13,8 @@ from nodvard_deck.models import ExtensionRecord
 from nodvard_deck.services import extensions as extensions_service
 from sqlalchemy import select
 
+from extension_test_support import enable_module
+
 ROOT = Path(__file__).resolve().parents[2]
 OMITTED = {"network", "hello-world"}
 pytestmark = pytest.mark.skipif(shutil.which("sh") is None, reason="braucht eine POSIX-Shell")
@@ -104,7 +106,7 @@ async def test_explicit_network_build_remains_switchable(client, db_session, tes
     found = await extensions_service.discover_and_sync(db_session, test_settings)
     assert set(found) == {"network"}
 
-    enabled = await client.post("/api/v1/extensions/network/enable", headers=headers)
+    enabled = await enable_module(client, "/api/v1/extensions/network/enable", headers=headers)
     assert enabled.status_code == 200, enabled.text
     assert enabled.json()["state"] == "enabled"
     pages = (await client.get("/api/v1/pages", headers=headers)).json()

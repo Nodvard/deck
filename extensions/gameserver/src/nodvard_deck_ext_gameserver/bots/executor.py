@@ -49,6 +49,7 @@ def operation_specs() -> list[ActionSpec]:
     return [ActionSpec(
         action_type=f"gameserver.bot_{action}", label=label, default_risk=risk,
         permissions=["hosts.execute"], host_bound=False,
+        fingerprint_exclude_fields=["creation_id"] if action == "delete" else [],
         confirm_text="Der Bot wird gestoppt." if action == "stop" else (
             "Der Bot und seine eigenen Geheimnisse werden gelöscht. Manuell angelegte Tresor-Einträge bleiben erhalten. "
             "Die Auswahl bestimmt, ob Code und Daten erhalten bleiben."
@@ -124,6 +125,10 @@ class _Failed(Exception):
     pass
 
 
+class _Unconfirmed(_Failed):
+    pass
+
+
 class BotActionExecutor:
     action_types = frozenset({CREATE, *(f"gameserver.bot_{a}" for a in ACTIONS)})
 
@@ -179,12 +184,16 @@ class BotActionExecutor:
                     self._statuses.invalidate(name)
 
     async def _target(self, req: ActionRequest) -> tuple[str, dict[str, Any], Any]:
-        name = str((req.payload or {}).get("bot_id") or "")
+        payload = req.payload or {}
+        name = str(payload.get("bot_id") or "")
         if not commands.NAME_RE.fullmatch(name):
             raise _Failed("Ungültiger Bot-Name.")
         entry = (await self._store.bots()).get(name)
         if not entry or entry.get("host_id") != req.host_ref or entry.get("name") != name:
             raise _Failed("Bot und Server passen nicht mehr zum Vorschlag.")
+        if req.action_type == "gameserver.bot_delete" and (creation_id := payload.get("creation_id")) is not None:
+            if creation_id != entry.get("creation_id"):
+                raise _Failed("Die Anlegekennung passt nicht zum eingetragenen Bot.")
         host = await self._ctx.hosts.get(req.host_ref)
         if host is None:
             raise _Failed("Der Bot-Server ist nicht mehr vorhanden.")
@@ -337,17 +346,17 @@ class BotActionExecutor:
         try:
             name, template_id, memory, cpus, autostart = validate_request(req.payload or {})
         except ValueError as exc:
-            return ActionResult(success=False, error=str(exc))
+            return _create_failed(str(exc))
         host = await self._ctx.hosts.get(req.host_ref) if req.host_ref else None
         if host is None:
-            return ActionResult(success=False, error="Kein Server für den Bot gewählt.")
+            return _create_failed("Kein Server für den Bot gewählt.")
         try:
             check_host(host, tag_of(await self._ctx.settings.get()))
             if name in await self._store.bots():
                 raise HostProblem(f"Einen Bot „{name}“ gibt es schon.")
             found = await probe(self._ctx, host)
         except HostProblem as exc:
-            return ActionResult(success=False, error=str(exc))
+            return _create_failed(str(exc))
         template = TEMPLATES[template_id]
         created: list[tuple[str, str]] = []
         cleanup = {"container": False, "network": False}
@@ -361,12 +370,12 @@ class BotActionExecutor:
                 "host_id": host.id, "name": name, "template": template_id, "state": "ready",
                 "desired": {"memory_mb": memory, "cpus": cpus, "autostart": autostart},
                 "applied_hash": spec.spec_hash(), "secrets_version": 0, "applied_secrets_version": 0,
-                "secret_names": list(template.secret_names),
+                "secret_names": list(template.secret_names), "creation_id": run_id,
             })
         except Exception as exc:  # noqa: BLE001 - jeder Fehler endet im Rückbau und als Satz
             left = await asyncio.shield(self._undo(host, name, created, cleanup, run_id))
             text = str(exc) if isinstance(exc, (_Failed, HostProblem)) else "Der Bot ließ sich nicht anlegen. Prüfe die Verbindung zum Server."
-            return ActionResult(success=False, error=text + _leftover(left))
+            return _create_failed(text, left)
         except BaseException:
             # Auch bei einem Abbruch (Neustart von Deck, Zeitgrenze der Freigabe) nichts Halbes liegen lassen.
             await asyncio.shield(self._undo(host, name, created, cleanup, run_id))
@@ -380,14 +389,16 @@ class BotActionExecutor:
             log.warning("gameserver_bot_audit_failed bot=%s", name)
         return ActionResult(
             success=True, exit_code=0, output=f"Bot „{name}“ in {spec.folder} angelegt und gestartet.",
-            duration_ms=int((time.monotonic() - started) * 1000), detail={"created": True},
+            duration_ms=int((time.monotonic() - started) * 1000), detail={"created": True, "creation_id": run_id},
         )
 
     async def _run(self, host: Any, argv: list[str], what: str, *, stdin: str | None = None, timeout_s: int = 60) -> str:
         try:
             result = await self._ctx.exec.run_argv(host, argv, stdin=stdin, timeout_s=timeout_s)
         except Exception:
-            raise _Failed(f"{what} ist gescheitert. Prüfe die Verbindung zum Server.") from None
+            raise _Unconfirmed(f"{what} ist gescheitert. Prüfe die Verbindung zum Server.") from None
+        if result.exit_code == -1 or getattr(result, "connection_lost", False):
+            raise _Unconfirmed(f"{what} ist gescheitert. Der Server hat den Befehl nicht bestätigt.")
         if result.exit_code != 0:
             raise _Failed(f"{what} ist gescheitert (Exit-Code {result.exit_code}).")
         return result.stdout
@@ -406,7 +417,12 @@ class BotActionExecutor:
         return base
 
     async def _mkdir(self, host: Any, path: str, mode: str, created: list[tuple[str, str]]) -> None:
-        await self._run(host, commands.mkdir(path, mode), f"Den Ordner {path} anlegen")
+        try:
+            await self._run(host, commands.mkdir(path, mode), f"Den Ordner {path} anlegen")
+        except _Unconfirmed:
+            # Ohne Bestätigung ist unklar, ob dieser Lauf den Ordner angelegt hat.
+            created.append(("unconfirmed", path))
+            raise
         created.append(("dir", path))
 
     async def _file(self, host: Any, path: str, mode: str, content: str | None, created: list[tuple[str, str]]) -> None:
@@ -476,24 +492,43 @@ class BotActionExecutor:
         cleanup["container"] = True
         await self._run(host, commands.run_container(spec), "Der Start des Containers", timeout_s=_HEAVY_S)
 
-    async def _owned(self, host: Any, argv: list[str], name: str) -> bool:
-        """Prüft das erwartete Label vor dem Entfernen."""
+    async def _owned(self, host: Any, argv: list[str], run_id: str) -> bool | None:
+        """Prüft das Lauf-Label; bei einem unklaren Prüfergebnis kommt None zurück."""
         try:
             result = await self._ctx.exec.run_argv(host, argv, timeout_s=30)
-        except Exception:  # noqa: BLE001 - im Zweifel nichts entfernen
+        except Exception:
+            return None
+        if getattr(result, "connection_lost", False) or getattr(result, "truncated", False):
+            return None
+        if result.exit_code == 0:
+            return (result.stdout or "").strip() == run_id
+        kind, name = argv[1], argv[-1]
+        error = (result.stderr or "").strip().lower().removeprefix("error response from daemon: ").removeprefix("error: ")
+        if result.exit_code == 1 and not result.stdout.strip() and error in {
+            f"no such object: {name}", f"no such {kind}: {name}", f"{kind} {name} not found",
+        }:
             return False
-        return result.exit_code == 0 and (result.stdout or "").strip() == name
+        return None
 
     async def _undo(self, host: Any, name: str, created: list[tuple[str, str]], cleanup: dict[str, bool], run_id: str) -> list[str]:
         """Nimmt zurück, was dieser Lauf angelegt hat; gibt zurück, was stehen blieb."""
         left: list[str] = []
         steps: list[tuple[list[str], str]] = []
-        if cleanup["container"] and await self._owned(host, commands.container_owner(name, commands.RUN_LABEL), run_id):
-            steps.append((commands.container_remove(name), "Container"))
-        if cleanup["network"] and await self._owned(host, commands.network_owner(name, commands.RUN_LABEL), run_id):
-            steps.append((commands.network_remove(name), "Netz"))
+        for key, inspect, remove, label in (
+            ("container", commands.container_owner, commands.container_remove, "Container"),
+            ("network", commands.network_owner, commands.network_remove, "Netz"),
+        ):
+            if cleanup[key]:
+                owned = await self._owned(host, inspect(name, commands.RUN_LABEL), run_id)
+                if owned is None:
+                    left.append(f"{label} (nicht überprüfbar)")
+                elif owned:
+                    steps.append((remove(name), label))
         for kind, path in reversed(created):
-            steps.append((commands.remove_file(path) if kind == "file" else commands.remove_dir(path), path))
+            if kind == "unconfirmed":
+                left.append(f"{path} (nicht überprüfbar)")
+            else:
+                steps.append((commands.remove_file(path) if kind == "file" else commands.remove_dir(path), path))
         for argv, what in steps:
             try:
                 result = await self._ctx.exec.run_argv(host, argv, timeout_s=60)
@@ -504,7 +539,11 @@ class BotActionExecutor:
         return left
 
 
+def _create_failed(error: str, left: list[str] | None = None) -> ActionResult:
+    return ActionResult(success=False, error=error + _leftover(left or []), detail={"rollback_complete": not left})
+
+
 def _leftover(left: list[str]) -> str:
     if not left:
         return ""
-    return f" Beim Aufräumen blieb stehen: {', '.join(left)}. Prüfe es im Terminal und lösche es von Hand."
+    return f" Beim Aufräumen blieben Pfade oder Docker-Objekte übrig oder ungeklärt: {', '.join(left)}. Prüfe sie im Terminal."

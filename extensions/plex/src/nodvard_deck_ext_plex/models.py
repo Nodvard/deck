@@ -46,8 +46,10 @@ class Connection(BaseModel):
     server_name: str | None = Field(description="Name des Servers, so wie er in Plex eingetragen ist.")
     version: str | None = Field(description="Version von Plex Media Server, z. B. 1.41.3.9314-a0bfb8370.")
     playback_count: int | None = Field(description="Alle laufenden Wiedergaben; leer, wenn sie sich nicht lesen ließen.")
+    transcoding_count: int | None = Field(description="Alle transkodierten Wiedergaben; leer, wenn sie sich nicht lesen ließen.")
     playbacks: list[Playback] | None = Field(description="Laufende Wiedergaben, gekürzt; die Gesamtzahl steht in playback_count.")
     libraries: list[Library] | None = Field(description="Bibliotheken in der Reihenfolge von Plex, höchstens 30.")
+    libraries_hidden: int | None = Field(description="Wegen der Anzeigegrenze ausgeblendete Bibliotheken; leer, wenn die Liste nicht lesbar war.")
     latest: list[LatestItem] | None = Field(description="Zuletzt hinzugefügte Medien, neueste zuerst.")
     problems: list[str] = Field(description="Abschnitte, die sich nicht lesen ließen, als deutsche Sätze; sonst leer.")
 

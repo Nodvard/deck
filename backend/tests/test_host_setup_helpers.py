@@ -41,7 +41,7 @@ USER = "deck"
 
 def _helper_sandbox(
     tmp_path: Path, *, stat_values: dict[tuple[str, str], str] | None = None, writable: tuple[str, ...] = (),
-    acls: dict[str, str] | None = None, **kw
+    acls: dict[str, str] | None = None, create_parent: bool = True, **kw
 ):
     """Wie `_sandbox` mit Ordner für die Hilfsskripte und `captured/` für sudoers-Dateien; `stat` (sonst root, Gruppe root, 755),
     `runuser ... test -w` (der Test läuft womöglich als root) und `getfacl -c` antworten nach den Parametern."""
@@ -50,6 +50,7 @@ def _helper_sandbox(
     _stub(bin_dir / "runuser", f'''echo "runuser $*" >> "{log}"
 shift 2
 [ "$1" = "--" ] && shift
+export SUDO_LIST_AS_USER=1
 if [ "$1" = test ] && [ "$2" = -w ]; then
   case "$3" in
 {can_write}    *) exit 1;;
@@ -58,14 +59,16 @@ fi
 exec "$@"
 ''')
     helper_dir = tmp_path / "usr-local-lib" / "nodvard-deck"
+    if create_parent:
+        helper_dir.parent.mkdir()
     captured = tmp_path / "captured"
     captured.mkdir()
     _stub(bin_dir / "install", f'''echo "install $*" >> "{log}"
-if [ "$1" = "-d" ]; then for a in "$@"; do last=$a; done; mkdir -p "$last"; exit 0; fi
+if [ "$1" = "-d" ]; then for a in "$@"; do last=$a; done; mkdir -p "$last"; exit $?; fi
 for a in "$@"; do src=$dest; dest=$a; done
 case "$dest" in
-  /etc/sudoers.d/*) cp "$src" "{captured}/${{dest##*/}}";;
-  "{helper_dir}"/*) cp "$src" "$dest";;
+  /etc/sudoers.d/*|"{captured}"/*) cp "$src" "{captured}/${{dest##*/}}"; exit $?;;
+  "{helper_dir}"/*) cp "$src" "$dest" && chmod 0755 "$dest"; exit $?;;
 esac
 exit 0
 ''')
@@ -84,21 +87,37 @@ esac
   *) exit 0;;
 esac
 ''')
-    # `sudo -n -l` wie das klassische sudo: listet die Regeln aus `captured/`. Mit `sudo-ohne-pruefsumme` fehlen die
-    # Regeln mit Prüfsumme (sudo-rs übergeht sie), mit `sudo-kaputt` listet es nichts.
+    # `sudoers-main` ersetzt `captured/`, wenn die Hauptdatei das Verzeichnis nicht einbindet.
     _stub(bin_dir / "sudo", f'''echo "sudo $*" >> "{log}"
-[ "$1" = -n ] && [ "$2" = -l ] || exit 1
+[ "$1" = -n ] || exit 1
 [ ! -e "{tmp_path}/sudo-kaputt" ] || exit 1
-echo "User {USER} may run the following commands:"
-for f in "{captured}"/*; do
+command=$2
+arg=${{3:-}}
+if [ "$command" = -l ] && [ -e "{tmp_path}/sudo-listpw-always" ]; then
+  [ "$arg" = -U ] && [ "${{4:-}}" = {USER} ] && [ -z "${{SUDO_LIST_AS_USER:-}}" ] || exit 1
+fi
+[ "$command" != -l ] || echo "User {USER} may run the following commands:"
+set -- "{captured}"/*
+if [ -e "{tmp_path}/sudoers-main" ]; then
+  set -- "{tmp_path}/sudoers-main"
+fi
+for f do
   [ -e "$f" ] || continue
   rule=$(sed -n "s|^{USER} ALL=(root) NOPASSWD: ||p" "$f")
   case $rule in
     "") continue;;
     sha256:*) [ ! -e "{tmp_path}/sudo-ohne-pruefsumme" ] || continue;;
   esac
-  echo "    (root) NOPASSWD: $rule"
+  if [ "$command" = -l ]; then echo "    (root) NOPASSWD: $rule"; continue; fi
+  [ "$arg" = version ] || exit 1
+  case $rule in
+    ALL|"$command") exec sh "$command" version;;
+    sha256:*" $command")
+      digest=$(sha256sum "$command")
+      [ "${{rule%% *}}" = "sha256:${{digest%% *}}" ] && exec sh "$command" version;;
+  esac
 done
+[ "$command" = -l ]
 ''')
     acl_cases = "".join(f"  {shlex.quote(path)}) printf %s {shlex.quote(text)};;\n" for path, text in (acls or {}).items())
     _stub(bin_dir / "getfacl", f'''[ "$1" = -c ] || exit 2
@@ -232,7 +251,6 @@ def test_a_folder_another_group_may_write_skips_the_helpers_with_the_way_out(tmp
     bin_dir, _, helper_dir, captured = _helper_sandbox(
         tmp_path, stat_values={("%a", parent): "2775", ("%g", parent): "50", ("%G", parent): "staff"},
     )
-    helper_dir.parent.mkdir(parents=True)
     done = _run(_script(helper_dir, SHIELD), bin_dir)
     assert done.returncode == 0 and not (captured / "nodvard_shield_deck").exists(), done.stdout
     assert (captured / "nodvard-deck").exists() and "Fertig." in done.stdout
@@ -290,7 +308,6 @@ def test_a_folder_the_root_group_may_write_skips_the_helpers(tmp_path, getfacl):
     helper_dir = tmp_path / "usr-local-lib" / "nodvard-deck"
     parent = str(helper_dir.parent)
     bin_dir, _, helper_dir, captured = _helper_sandbox(tmp_path, stat_values={("%a", parent): "2775"})
-    helper_dir.parent.mkdir(parents=True)
     if not getfacl:
         _stub(bin_dir / "getfacl", "exit 127\n")
     done = _run(_script(helper_dir, SHIELD), bin_dir)
@@ -310,7 +327,6 @@ def test_a_symlinked_helper_folder_is_never_used(tmp_path):
     bin_dir, _, helper_dir, captured = _helper_sandbox(tmp_path)
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
-    helper_dir.parent.mkdir(parents=True)
     helper_dir.symlink_to(elsewhere, target_is_directory=True)
     done = _run(_script(helper_dir, SHIELD), bin_dir)
     assert done.returncode == 0
@@ -387,10 +403,8 @@ def test_with_helpers_the_script_keeps_its_shape():
     assert max(len(line.encode("utf-8")) for line in one_liner.splitlines()) <= 1000
     assert script.index("NOPASSWD: ALL") < script.index("HS shield-root") < script.index("HS system-root")
     assert script.index("HS system-root") < script.index('[ -z "$F" ]'), "vor der Schlussprüfung"
-    for done in (
-        subprocess.run(["sh", "-n", "-c", script], capture_output=True, text=True, timeout=20, check=False),
-        subprocess.run(["sh", "-n", "-c", one_liner], capture_output=True, text=True, timeout=20, check=False),
-    ):
+    for source in (script, one_liner):
+        done = subprocess.run(["sh", "-n"], input=source, capture_output=True, encoding="utf-8", timeout=20, check=False)
         assert done.returncode == 0, done.stderr
     assert 'D="/usr/local/lib/nodvard-deck"' in script and '"/etc/sudoers.d/nodvard_shield_$U"' in script
 

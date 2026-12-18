@@ -76,6 +76,26 @@ afterEach(() => {
 });
 
 describe("HostPage (Server-Seite, Plesk-Stil)", () => {
+  it("zeigt den gemeldeten Nodvard-OS-Update-Zustand", async () => {
+    const host = respond("/api/v1/hosts/g-valheim", "GET") as Record<string, unknown>;
+    vi.stubGlobal("fetch", mockFetch({
+      "/hosts/g-valheim": {
+        ...host,
+        os_update: {
+          current_version: "0.8.1",
+          available_update: { version: "0.9.0" },
+          last_update_attempt: { at: "2026-12-05T18:42:00Z", result: "failed", version: "0.9.0", message: "Prüfsumme stimmt nicht" },
+        },
+      },
+    }));
+    renderHost("g-valheim");
+
+    const update = await screen.findByRole("heading", { name: "Nodvard OS" });
+    expect(update.parentElement).toHaveTextContent("Aktuelle Version0.8.1");
+    expect(update.parentElement).toHaveTextContent("Verfügbares Update0.9.0");
+    expect(update.parentElement).toHaveTextContent("Fehlgeschlagen auf 0.9.0, Prüfsumme stimmt nicht");
+  });
+
   it("Markierungen bearbeiten: PATCH mit der Liste, danach Host neu laden", async () => {
     const calls: Call[] = [];
     vi.stubGlobal("fetch", mockFetch({}, calls));

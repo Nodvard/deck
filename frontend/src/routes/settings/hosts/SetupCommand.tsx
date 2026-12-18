@@ -3,6 +3,8 @@
  * private verlässt den Tresor nie), auf Wunsch Gruppe `docker` und sudo ohne Passwort. Die Erweiterungen belegen die
  * Haken vor. Reichen die Hilfsskripte der Module, erlaubt sudo nur sie; die volle Regel gibt es dann unter „Erweitert“,
  * ebenso das Entfernen einer alten. „Mit Passwort einrichten“ führt denselben Befehl selbst aus (`PasswordSetup`).
+ * Kennt Deck eine Adresse, unter der der Server es erreicht, steht oben der kurze Befehl (eine Zeile, lädt den langen
+ * als Skript und prüft die Prüfsumme); der lange bleibt unter „Ohne Verbindung zu Deck“.
  */
 import { useMemo, useRef, useState } from "react";
 
@@ -75,8 +77,6 @@ export function SetupCommand({
   // Entfernen geht nur, wo die Regeln der Hilfsskripte reichen und die volle Regel nicht gewollt ist.
   const canDrop = sudo && !fullChoice && !fullForced && offersHelpers && !host.sudo_full_wanted;
 
-  const area = useRef<HTMLTextAreaElement>(null);
-  const [copyFailed, setCopyFailed] = useState(false);
   const [way, setWay] = useState<Way>("command");
   const loading = !ready || setup.isLoading || setup.isFetching;
 
@@ -198,18 +198,40 @@ export function SetupCommand({
               <p className="text-xs text-white/55" data-testid="setup-guide">
                 Wofür die Rechte nötig sind und was sie erlauben: <GuideLink section="rootRights">Anleitung, Abschnitt „Root-Rechte ohne Passwort und Gruppe docker“</GuideLink>
               </p>
-              <textarea
-                ref={area} readOnly rows={4} aria-label="Einrichtungsbefehl" value={setup.data.one_liner}
-                onFocus={(e) => e.currentTarget.select()}
-                className="w-full resize-y rounded-lg border border-white/10 bg-black/30 px-3 py-2 font-mono text-xs break-all text-white/90 outline-none focus:border-[var(--color-accent)]"
-              />
-              <div className="flex flex-wrap items-center gap-3">
-                <CopyButton
-                  text={setup.data.one_liner}
-                  onFailed={() => { setCopyFailed(true); area.current?.focus(); area.current?.select(); }}
-                />
-                {copyFailed && <p role="alert" className="text-xs text-amber-200">{COPY_FAILED_TEXT}</p>}
-              </div>
+              {setup.data.short_command ? (
+                <>
+                  <CommandBox label="Einrichtungsbefehl" text={setup.data.short_command} rows={3} />
+                  {setup.data.short_command_wget && (
+                    <div className="space-y-2" data-testid="setup-wget">
+                      <p className="text-xs text-white/55">Ohne curl auf dem Server dieselbe Zeile mit wget:</p>
+                      <CommandBox label="Einrichtungsbefehl mit wget" text={setup.data.short_command_wget} rows={3} />
+                    </div>
+                  )}
+                  <p className="text-xs text-white/55" data-testid="setup-short-howto">
+                    {productText(
+                      `Der Befehl lädt das Einrichtungsskript von Nodvard Deck und führt es erst aus, wenn die Prüfsumme stimmt. Er gilt ${Math.round((setup.data.short_command_expires_in_s ?? 1800) / 60)} Minuten, danach diese Seite neu laden.`,
+                    )}
+                  </p>
+                  <details className="rounded-lg border border-white/[0.08] px-3 py-2" data-testid="setup-offline">
+                    <summary className="cursor-pointer text-sm text-white/70">Ohne Verbindung zu {productText("Nodvard Deck")}</summary>
+                    <p className="mt-2 text-xs text-white/55">
+                      Erreicht der Server {productText("Nodvard Deck")} nicht, geht der lange Befehl. Er bringt alles mit, hat kurze
+                      Zeilen mit höchstens 1000 Zeichen und ist mit den Hilfsskripten mehrere Kilobyte lang; manche Webkonsolen
+                      hängen beim Einfügen.
+                    </p>
+                    <div className="mt-2 space-y-3">
+                      <CommandBox label="Einrichtungsbefehl ohne Verbindung" text={setup.data.one_liner} rows={4} />
+                    </div>
+                  </details>
+                </>
+              ) : (
+                <>
+                  {setup.data.short_command_note && (
+                    <p className="text-xs text-amber-200" data-testid="setup-short-note">{setup.data.short_command_note}</p>
+                  )}
+                  <CommandBox label="Einrichtungsbefehl" text={setup.data.one_liner} rows={4} />
+                </>
+              )}
             </>
           ) : null}
           {!loading && setup.data && (
@@ -236,5 +258,27 @@ export function SetupCommand({
         </>
       )}
     </div>
+  );
+}
+
+/** Befehl zum Markieren und Kopieren; klappt das Kopieren nicht, ist er markiert. */
+function CommandBox({ label, text, rows }: { label: string; text: string; rows: number }) {
+  const area = useRef<HTMLTextAreaElement>(null);
+  const [copyFailed, setCopyFailed] = useState(false);
+  return (
+    <>
+      <textarea
+        ref={area} readOnly rows={rows} aria-label={label} value={text}
+        onFocus={(e) => e.currentTarget.select()}
+        className="w-full resize-y rounded-lg border border-white/10 bg-black/30 px-3 py-2 font-mono text-xs break-all text-white/90 outline-none focus:border-[var(--color-accent)]"
+      />
+      <div className="flex flex-wrap items-center gap-3">
+        <CopyButton
+          text={text}
+          onFailed={() => { setCopyFailed(true); area.current?.focus(); area.current?.select(); }}
+        />
+        {copyFailed && <p role="alert" className="text-xs text-amber-200">{COPY_FAILED_TEXT}</p>}
+      </div>
+    </>
   );
 }

@@ -722,7 +722,7 @@ class _Run:
 
 
 def _plain(value: Any) -> Any:
-    """Für das Protokoll: Listen (auch `_Created`) als einfache Listen."""
+    """Für das Protokoll: verschachtelte Listen und Wörterbücher kopieren."""
     if isinstance(value, list):
         return [_plain(v) for v in value]
     if isinstance(value, dict):
@@ -1024,24 +1024,22 @@ async def _resume_confirmation(
 # ---------------------------------------------------------------------------
 
 
-class _Created(list):
-    """Was in diesem Lauf in Proxmox angelegt wurde, als Sätze ("Rolle NodvardDeck", ...), damit auch eine Fehlermeldung
-    (und das Protokoll) sagt, was liegen blieb. Die Einträge eines Tokens verschwinden mit ihm: Proxmox nimmt seine
-    Berechtigungen mit."""
+@dataclass
+class _Created:
+    """Protokolleinträge zu einem Token entfallen, sobald es mit seinen Berechtigungen gelöscht wird."""
 
-    def __init__(self) -> None:
-        super().__init__()
-        self._by_token: dict[str, list[str]] = {}
+    entries: list[str] = field(default_factory=list)
+    _by_token: dict[str, list[str]] = field(default_factory=dict)
 
     def add(self, text: str, *, token: str | None = None) -> None:
-        self.append(text)
+        self.entries.append(text)
         if token is not None:
             self._by_token.setdefault(token, []).append(text)
 
     def drop_token(self, token: str) -> None:
         for text in self._by_token.pop(token, []):
-            if text in self:
-                self.remove(text)
+            if text in self.entries:
+                self.entries.remove(text)
 
 
 @dataclass
@@ -1588,7 +1586,7 @@ async def _set_up(
     Verbindung und Geheimnis ein. `backups`: `True` auch Proxmox-Backups verbinden (ist es aus, sagt die Antwort das),
     `None` nur, wenn es an ist (still, wenn nicht), `False` nicht."""
     created = _Created()
-    run.detail["created"] = created
+    run.detail["created"] = created.entries
     notes: list[str] = []
     roles: list[_Role] = []
 
@@ -1782,14 +1780,14 @@ async def _set_up(
     if old:
         run.detail["old_tokens"] = [t["token_id"] for t in old]
     discovery = _start_discovery(ctx)
-    run.detail.update({"replaced": bool(replaced), "created": list(created)})
+    run.detail.update({"replaced": bool(replaced), "created": list(created.entries)})
     return {
         "status": "connected",
         "connection": {
             "name": name, "base_url": target.base_url, "token_id": full_token_id, "tls_insecure_skip_verify": False,
             "tls_fingerprint_sha256": pin, "tls_fingerprint_invalid": False, "enabled": True, "has_token": True,
         },
-        "created": list(created),
+        "created": list(created.entries),
         "nodes": nodes,
         "access": access,
         "privileges": deck_role.privileges,

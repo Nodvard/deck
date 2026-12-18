@@ -28,7 +28,8 @@ from .stack_backup import (
     _STAMP_RE,
     BACKUP_IMAGE,
     CONTENTS_FILE,
-    MAX_CONTENTS_BYTES,
+    MAX_READ_CONTENTS_BYTES,
+    MAX_VOLUMES,
     PART_SUFFIX,
     STOP_TIMEOUT_S,
     _gb,
@@ -61,7 +62,6 @@ RESTORE_UNTIL_S = 2700
 CHECK_TIMEOUT_S = 900
 SPACE_MARGIN = 64 * 1024 * 1024
 MAX_BACKUPS = 50
-MAX_VOLUMES = 40
 # Vor dem Stoppen: Archiv ganz lesen (als tar und wie groß entpackt), freier Platz im Volume, keine Reste eines früheren Versuchs;
 # dazu Prüfsumme und Größe des Archivs, die das Zurückspielen gegenprüft. Gelesen wird wie beim Zurückspielen nur über einen
 # Griff, damit alle Angaben zu derselben Datei gehören.
@@ -276,7 +276,7 @@ async def _planned(sftp: Any, path: str) -> tuple[list[str] | None, str | None]:
         if not statmod.S_ISREG(attrs.permissions or 0):
             raise ValueError("keine normale Datei")
         async with sftp.open(path, "rb") as handle:
-            planned = parse_contents(bytes(await handle.read(MAX_CONTENTS_BYTES + 1)))
+            planned = parse_contents(bytes(await handle.read(MAX_READ_CONTENTS_BYTES + 1)))
     except Exception as exc:  # noqa: BLE001 - als Grund zeigen; die übrigen Sicherungen bleiben lesbar
         what = f"ließ sich nicht lesen ({str(exc) or type(exc).__name__})"
     else:

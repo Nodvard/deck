@@ -11,11 +11,13 @@ import { GlobalDialogs } from "../components/GlobalDialogs";
 import { LiveLimitNotice } from "../components/LiveLimitNotice";
 import { Icon } from "../components/Icon";
 import { NotificationBell } from "../components/NotificationBell";
+import { Vard } from "../components/Vard";
 import { useUnreadNotifications } from "./NotificationsPage";
 import { api } from "../lib/api";
 import { localImageUrl } from "../lib/branding";
 import { refreshExtensionQueries, useCapabilities, useCoreFeatures, usePages } from "../lib/catalog";
 import { useChangelogNotice } from "../lib/changelog";
+import { dispatchDeckEvent, findDeck } from "../lib/deckGlobal";
 import { setDeckTimezone } from "../lib/deckTimezone";
 import { usePreferences } from "../lib/firstSteps";
 import { applyTheme, currentTheme, isTheme } from "../lib/theme";
@@ -153,6 +155,14 @@ export function AppShell() {
   // -- das Token wird im sichtbaren Tab kurz vor Ablauf erneuert (lib/tokenRefresh.ts).
   useProactiveTokenRefresh();
 
+  useEffect(() => {
+    const shell = findDeck();
+    if (!shell) return;
+    shell.locale = user?.locale === "en" ? "en" : "de";
+    dispatchDeckEvent("locale");
+    return () => { delete shell.locale; };
+  }, [user?.locale]);
+
   // Zeitzone des Dashboards für die Zeitplan-Wähler (lib/deckTimezone.ts). GET /me darf
   // jeder Angemeldete, auch ohne `settings.write`; scheitert es, rechnen die Wähler in der
   // Zeit des Geräts.
@@ -170,7 +180,7 @@ export function AppShell() {
   }, []);
 
   const sections = groupPagesBySection(pages ?? []);
-  const productName = branding?.product_name ?? "Nodvard Deck";
+  const productName = branding?.product_name ?? edition.product_name;
   const logoUrl = localImageUrl(branding?.logo_url);
   // Ein leerer Anzeigename ("") ließe Kreis und Namen leer -- deshalb || statt ??.
   const userName = user?.display_name || user?.username || "";
@@ -293,6 +303,7 @@ export function AppShell() {
             <kbd className="hidden rounded border border-white/15 px-1.5 text-[10px] sm:inline">{isMac ? "⌘" : "Strg"} K</kbd>
           </button>
           <div className="ml-auto flex flex-none items-center gap-2 sm:gap-4">
+            <Vard />
             <Clock />
             {canReadNotifications && (
               <NotificationBell unread={unreadNotifications} />

@@ -206,14 +206,24 @@ async function settleAction(proposal, options = {}) {
   if (action.status === "proposed" && id && options.approve !== false) {
     const risk = action.risk ?? options.risk;
     if (risk && deck().hasPermission(`actions.approve:${risk}`)) {
-      const approveRes = await authedFetch(`/actions/${id}/approve`, { method: "POST" });
+      const path = `/actions/${encodeURIComponent(id)}`;
+      const approveRes = await authedFetch(`${path}/approve`, { method: "POST", signal: options.signal });
       const approveBody = await readJson(approveRes);
-      if (!approveRes.ok) throw new Error(errorFromBody(approveBody, approveRes.status));
-      action = { ...action, ...approveBody };
-      approved = true;
+      if (approveRes.ok) {
+        action = { ...action, ...approveBody };
+        approved = true;
+        options.onApproved?.();
+      } else {
+        const current = approveRes.status === 409 ? await authedFetch(path, { signal: options.signal }) : null;
+        const state = current?.ok ? await readJson(current) : null;
+        if (!state?.status || state.status === "proposed") {
+          throw new Error(errorFromBody(approveBody, approveRes.status));
+        }
+        action = { ...action, ...state };
+      }
     }
   }
-  if (id && isActionRunning(action.status)) {
+  if (id && options.poll !== false && isActionRunning(action.status)) {
     try {
       action = await waitForAction(id, action, {
         signal: options.signal,
@@ -629,6 +639,7 @@ function FailureCause({ jobRef, upid = null }) {
         " ",
         cause.what
       ] }),
+      cause.coverage_note && /* @__PURE__ */ jsx4("p", { className: "text-amber-300", children: cause.coverage_note }),
       /* @__PURE__ */ jsxs4("p", { children: [
         /* @__PURE__ */ jsx4("span", { className: "font-medium", children: "Was kannst du tun?" }),
         " ",
@@ -907,6 +918,9 @@ import { Fragment as Fragment5, jsx as jsx6, jsxs as jsxs6 } from "react/jsx-run
 function jobIdOf(job) {
   return job.job_id ?? job.job_ref.split("--")[1] ?? "";
 }
+function inventoryKey(row) {
+  return JSON.stringify([row.connection, row.vmid, row.read_only === true]);
+}
 function formatSize(bytes) {
   if (bytes >= 1e12) return `${(bytes / 1e12).toFixed(1).replace(/\.0$/, "")} TB`;
   if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1).replace(/\.0$/, "")} GB`;
@@ -919,7 +933,7 @@ function useInventory() {
   const reload = useCallback2(() => {
     setError(null);
     fetchJson("/ext/backups/inventory").then((body) => {
-      setInventory(new Map((body.guests ?? []).map((g) => [`${g.connection}/${g.vmid}`, g])));
+      setInventory(new Map((body.guests ?? []).map((g) => [inventoryKey(g), g])));
       setOrphans(body.orphans ?? []);
     }).catch((err) => setError(errorMessage(err)));
   }, []);
@@ -940,15 +954,21 @@ function NewJobForm({ guest, defaultStorage, onDone }) {
   const [keepLast, setKeepLast] = useState5(3);
   const [busy, setBusy] = useState5(false);
   async function create() {
+    const signal = unmountSignal();
     setBusy(true);
     try {
+      const confirmed = await deck().confirmDialog(
+        `Backup-Job f\xFCr \u201E${guest.name}\u201C anlegen? Nach der Aufbewahrungsregel k\xF6nnen beim n\xE4chsten erfolgreichen Lauf \xE4ltere Sicherungen dieses Gasts auf \u201E${storage}\u201C gel\xF6scht werden, auch manuelle und die anderer Jobs.`,
+        { danger: true, confirmLabel: "Anlegen" }
+      );
+      if (!confirmed || signal.aborted) return;
       const res = await postWithSpaceCheck(`/ext/backups/unprotected/${encodeURIComponent(guest.connection)}/${guest.vmid}/job`, {
         values: { schedule, storage, "keep-last": keepLast }
       });
       if (res === null) return;
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(errorFromBody(body, res.status));
-      const { action, approved } = await settleAction(body, { signal: unmountSignal() });
+      const { action, approved } = await settleAction(body, { signal });
       if (approved) {
         onDone(
           action.status === "succeeded" ? action.result?.output ?? "Angelegt." : isActionRunning(action.status) ? RUNNING_IN_BACKGROUND : `Fehlgeschlagen: ${action.result?.error ?? action.status}`
@@ -1026,13 +1046,13 @@ function UnprotectedSection({ inventory, defaultStorage = "", onChanged }) {
       "\xB7 ",
       g.kind,
       " ",
-      g.vmid,
+      g.display_vmid ?? g.vmid,
       " \xB7 ",
       g.connection
     ] }),
     inventory && /* @__PURE__ */ jsxs6("span", { className: "opacity-60", children: [
       " \xB7 ",
-      inventoryText(inventory.get(`${g.connection}/${g.vmid}`))
+      inventoryText(inventory.get(inventoryKey(g)))
     ] })
   ] });
   return /* @__PURE__ */ jsxs6(
@@ -1049,7 +1069,7 @@ function UnprotectedSection({ inventory, defaultStorage = "", onChanged }) {
         /* @__PURE__ */ jsx6("p", { className: "mb-2 text-xs opacity-70", children: "Diese G\xE4ste sichert kein Backup-Job in Proxmox. Geht die Disk verloren, sind sie weg." }),
         /* @__PURE__ */ jsx6("ul", { className: "space-y-0.5 text-sm", children: open.map((g) => /* @__PURE__ */ jsxs6("li", { children: [
           line(g),
-          canDecide && /* @__PURE__ */ jsx6(
+          canDecide && !g.read_only && /* @__PURE__ */ jsx6(
             "button",
             {
               type: "button",
@@ -1058,19 +1078,19 @@ function UnprotectedSection({ inventory, defaultStorage = "", onChanged }) {
               children: "Job anlegen"
             }
           ),
-          canDecide && /* @__PURE__ */ jsx6("button", { type: "button", onClick: () => void acknowledge(g), className: "ml-2 px-1.5 py-0.5 text-xs border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition", children: "Bewusst so lassen" }),
-          inventory && canRestore(inventory.get(`${g.connection}/${g.vmid}`)) && /* @__PURE__ */ jsx6(
+          canDecide && !g.read_only && /* @__PURE__ */ jsx6("button", { type: "button", onClick: () => void acknowledge(g), className: "ml-2 px-1.5 py-0.5 text-xs border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition", children: "Bewusst so lassen" }),
+          !g.read_only && inventory && canRestore(inventory.get(inventoryKey(g))) && /* @__PURE__ */ jsx6(
             RestoreButton,
             {
               open: restoring === `${g.connection}-${g.vmid}`,
               onClick: () => setRestoring(restoring === `${g.connection}-${g.vmid}` ? null : `${g.connection}-${g.vmid}`)
             }
           ),
-          restoring === `${g.connection}-${g.vmid}` && /* @__PURE__ */ jsx6("div", { className: "my-1", children: /* @__PURE__ */ jsx6(RestoreCopyPanel, { target: { connection: g.connection, vmid: g.vmid, name: g.name }, onDone: (text) => {
+          !g.read_only && restoring === `${g.connection}-${g.vmid}` && /* @__PURE__ */ jsx6("div", { className: "my-1", children: /* @__PURE__ */ jsx6(RestoreCopyPanel, { target: { connection: g.connection, vmid: g.vmid, name: g.name }, onDone: (text) => {
             setRestoring(null);
             if (text) setMessage(text);
           } }) }),
-          creating === `${g.connection}-${g.vmid}` && /* @__PURE__ */ jsx6(NewJobForm, { guest: g, defaultStorage, onDone: (text) => {
+          !g.read_only && creating === `${g.connection}-${g.vmid}` && /* @__PURE__ */ jsx6(NewJobForm, { guest: g, defaultStorage, onDone: (text) => {
             setCreating(null);
             if (text) {
               setMessage(text);
@@ -1078,7 +1098,7 @@ function UnprotectedSection({ inventory, defaultStorage = "", onChanged }) {
               onChanged?.();
             }
           } })
-        ] }, `${g.connection}-${g.vmid}`)) }),
+        ] }, inventoryKey(g))) }),
         accepted.length > 0 && /* @__PURE__ */ jsxs6("div", { className: "mt-2", "data-testid": "unprotected-accepted", children: [
           /* @__PURE__ */ jsxs6("p", { className: "text-xs font-medium opacity-60", children: [
             "Bewusst ohne Backup (",
@@ -1092,7 +1112,7 @@ function UnprotectedSection({ inventory, defaultStorage = "", onChanged }) {
               g.note,
               "\u201C"
             ] }) : null,
-            canDecide && /* @__PURE__ */ jsx6(
+            canDecide && !g.read_only && /* @__PURE__ */ jsx6(
               "button",
               {
                 type: "button",
@@ -1101,7 +1121,7 @@ function UnprotectedSection({ inventory, defaultStorage = "", onChanged }) {
                 children: "Wieder warnen"
               }
             )
-          ] }, `${g.connection}-${g.vmid}`)) })
+          ] }, inventoryKey(g))) })
         ] }),
         message && /* @__PURE__ */ jsx6("p", { className: "mt-1 text-xs text-red-400", children: message }),
         data.errors.map((e) => /* @__PURE__ */ jsxs6("p", { className: "mt-1 text-xs text-red-400", children: [
@@ -1114,6 +1134,7 @@ function UnprotectedSection({ inventory, defaultStorage = "", onChanged }) {
     }
   );
 }
+var GROUP_LOG_UNREADABLE = "Das Sammelprotokoll lie\xDF sich nicht lesen.";
 function historyLabel(h) {
   if (h.status === "ok" && h.warnings) return "OK, mit Warnungen";
   return STATUS_LABEL[h.status] ?? h.status;
@@ -1512,6 +1533,15 @@ function JobEditForm({ job, guests, onDone }) {
     ] })
   ] });
 }
+async function fetchHistory(jobRef, upid) {
+  const query = upid === void 0 ? "" : `?upid=${encodeURIComponent(upid)}`;
+  const response = await authedFetch(`/ext/backups/jobs/${encodeURIComponent(jobRef)}/history${query}`);
+  if (!response.ok) throw new Error(await errorText(response));
+  const entries = await response.json().catch(() => {
+    throw new Error(UNREADABLE_ANSWER_TEXT);
+  });
+  return { entries, note: response.headers.get("X-Deck-Coverage") };
+}
 function BackupsPage() {
   const unmountSignal = useUnmountSignal();
   const [urlParams, updateUrl] = useUrlParams();
@@ -1521,8 +1551,10 @@ function BackupsPage() {
   const [expanded, setExpanded] = useState5(null);
   const [history, setHistory] = useState5([]);
   const [historyError, setHistoryError] = useState5(null);
+  const [historyNote, setHistoryNote] = useState5(null);
   const expandedRef = useRef2(null);
-  const [causeFor, setCauseFor] = useState5(null);
+  const [selectedRun, setSelectedRun] = useState5(null);
+  const [groupLogError, setGroupLogError] = useState5(null);
   const [busy, setBusy] = useState5(null);
   const [message, setMessage] = useState5(null);
   const [editing, setEditing] = useState5(null);
@@ -1538,22 +1570,44 @@ function BackupsPage() {
   useEffect6(() => {
     load();
   }, [load]);
+  useEffect6(() => {
+    if (!expanded || !selectedRun?.checkGroup) return;
+    const { upid } = selectedRun;
+    let active = true;
+    fetchHistory(expanded, upid).then(({ entries: [run], note }) => {
+      if (!active) return;
+      if (!run) throw new Error(note ?? "Der Lauf ist nicht mehr verf\xFCgbar.");
+      setHistory((entries) => entries?.map((entry) => entry.upid === upid ? run : entry) ?? null);
+      if (run.log_readable === false) throw new Error(GROUP_LOG_UNREADABLE);
+      if (run.status === "failed") setSelectedRun({ upid, checkGroup: false });
+    }).catch((err) => {
+      if (active) setGroupLogError(errorMessage(err));
+    });
+    return () => {
+      active = false;
+    };
+  }, [expanded, selectedRun]);
   async function toggleHistory(job) {
     if (expanded === job.job_ref) {
       setExpanded(null);
       return;
     }
     setExpanded(job.job_ref);
-    setCauseFor(null);
+    setSelectedRun(null);
+    setGroupLogError(null);
     await loadHistory(job.job_ref);
   }
   async function loadHistory(jobRef) {
     expandedRef.current = jobRef;
     setHistory(null);
     setHistoryError(null);
+    setHistoryNote(null);
     try {
-      const entries = await fetchJson(`/ext/backups/jobs/${encodeURIComponent(jobRef)}/history`);
-      if (expandedRef.current === jobRef) setHistory(entries);
+      const { entries, note } = await fetchHistory(jobRef);
+      if (expandedRef.current === jobRef) {
+        setHistory(entries);
+        setHistoryNote(note);
+      }
     } catch (err) {
       if (expandedRef.current === jobRef) {
         setHistory([]);
@@ -1667,9 +1721,12 @@ function BackupsPage() {
               job.retention
             ] }) : null
           ] }),
-          /* @__PURE__ */ jsx6("td", { "data-label": "Letzter Status", role: "cell", className: `${CARD_CELL} min-w-0 [overflow-wrap:anywhere] py-1 sm:py-1.5`, children: /* @__PURE__ */ jsx6("span", { className: `rounded border px-1.5 py-0.5 text-xs ${STATUS_CLASS[job.last_status] ?? STATUS_CLASS.unknown}`, children: STATUS_LABEL[job.last_status] ?? job.last_status }) }),
+          /* @__PURE__ */ jsxs6("td", { "data-label": "Letzter Status", role: "cell", className: `${CARD_CELL} min-w-0 [overflow-wrap:anywhere] py-1 sm:py-1.5`, children: [
+            /* @__PURE__ */ jsx6("span", { className: `rounded border px-1.5 py-0.5 text-xs ${STATUS_CLASS[job.last_status] ?? STATUS_CLASS.unknown}`, children: STATUS_LABEL[job.last_status] ?? job.last_status }),
+            job.coverage_note && /* @__PURE__ */ jsx6("div", { className: "text-xs text-amber-300", children: job.coverage_note })
+          ] }),
           /* @__PURE__ */ jsx6("td", { "data-label": "Letzter Lauf", role: "cell", className: `${CARD_CELL} min-w-0 [overflow-wrap:anywhere] py-1 sm:py-1.5 opacity-70`, children: formatEpoch(job.last_run_at) }),
-          /* @__PURE__ */ jsx6("td", { "data-label": "Vorhanden", role: "cell", className: `${CARD_CELL} min-w-0 [overflow-wrap:anywhere] py-1 sm:py-1.5 text-xs opacity-70`, "data-testid": `inventory-${job.job_ref}`, children: inventory ? inventoryText(inventory.get(`${job.connection}/${job.vmid}`)) : inventoryError ? "gerade nicht lesbar" : "\u2026" }),
+          /* @__PURE__ */ jsx6("td", { "data-label": "Vorhanden", role: "cell", className: `${CARD_CELL} min-w-0 [overflow-wrap:anywhere] py-1 sm:py-1.5 text-xs opacity-70`, "data-testid": `inventory-${job.job_ref}`, children: inventory ? inventoryText(inventory.get(inventoryKey(job))) : inventoryError ? "gerade nicht lesbar" : "\u2026" }),
           /* @__PURE__ */ jsx6("td", { role: "cell", className: `${CARD_CELL_PLAIN} min-w-0 [overflow-wrap:anywhere] py-1 sm:py-1.5`, children: /* @__PURE__ */ jsxs6("div", { className: "flex flex-wrap gap-1.5", children: [
             /* @__PURE__ */ jsx6("button", { type: "button", onClick: () => void toggleHistory(job), className: "px-2 py-1 text-xs border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition", children: expanded === job.job_ref ? "Verlauf ausblenden" : "Verlauf" }),
             job.last_status !== "running" && /* @__PURE__ */ jsx6(
@@ -1694,7 +1751,7 @@ function BackupsPage() {
                 children: "Job bearbeiten"
               }
             ),
-            !job.read_only && inventory && canRestore(inventory.get(`${job.connection}/${job.vmid}`)) && /* @__PURE__ */ jsx6(
+            !job.read_only && inventory && canRestore(inventory.get(inventoryKey(job))) && /* @__PURE__ */ jsx6(
               "button",
               {
                 type: "button",
@@ -1724,30 +1781,46 @@ function BackupsPage() {
           }
         ) }) }),
         expanded === job.job_ref && /* @__PURE__ */ jsx6("tr", { role: "row", className: CARD_ROW, children: /* @__PURE__ */ jsxs6("td", { role: "cell", colSpan: 7, className: `${CARD_CELL_PLAIN} min-w-0 [overflow-wrap:anywhere] bg-black/20 sm:py-2`, children: [
-          (job.last_status === "failed" || causeFor) && /* @__PURE__ */ jsx6(FailureCause, { jobRef: job.job_ref, upid: causeFor }, causeFor ?? "neuester"),
+          !selectedRun?.checkGroup && (job.last_status === "failed" || selectedRun) && /* @__PURE__ */ jsx6(FailureCause, { jobRef: job.job_ref, upid: selectedRun?.upid }, selectedRun?.upid ?? "neuester"),
           historyError && /* @__PURE__ */ jsx6(LoadError, { compact: true, what: "Die Liste der L\xE4ufe", error: historyError, onRetry: () => void loadHistory(job.job_ref) }),
           /* @__PURE__ */ jsxs6("ul", { className: "text-xs opacity-80", children: [
+            historyNote && /* @__PURE__ */ jsx6("li", { className: "text-amber-300", children: historyNote }),
             history === null && /* @__PURE__ */ jsx6("li", { children: "Lade \u2026" }),
-            !historyError && history?.length === 0 && /* @__PURE__ */ jsx6("li", { children: "Keine L\xE4ufe bekannt." }),
-            (history ?? []).map((h) => /* @__PURE__ */ jsxs6("li", { children: [
-              formatEpoch(h.started_at),
-              " \u2013 ",
-              historyLabel(h),
-              " (",
-              h.node ?? "?",
-              ")",
-              h.status === "failed" && /* @__PURE__ */ jsx6(
-                "button",
-                {
-                  type: "button",
-                  onClick: () => setCauseFor(h.upid),
-                  "aria-label": `Warum ist der Lauf vom ${formatEpoch(h.started_at)} fehlgeschlagen?`,
-                  "aria-pressed": causeFor === h.upid,
-                  className: "ml-2 rounded bg-white/10 px-1.5 py-0.5 hover:bg-white/20",
-                  children: "Warum?"
-                }
-              )
-            ] }, h.upid))
+            !historyError && !historyNote && history?.length === 0 && /* @__PURE__ */ jsx6("li", { children: "Keine L\xE4ufe bekannt." }),
+            (history ?? []).map((h) => {
+              const selected = selectedRun?.upid === h.upid;
+              const groupSelected = selected && selectedRun.checkGroup;
+              const checkGroup = h.log_unchecked === true || h.log_readable === false;
+              const checking = groupSelected && checkGroup && !groupLogError;
+              const started = formatEpoch(h.started_at);
+              return /* @__PURE__ */ jsxs6("li", { children: [
+                started,
+                " \u2013 ",
+                historyLabel(h),
+                " (",
+                h.node ?? "?",
+                ")",
+                h.coverage_note && /* @__PURE__ */ jsx6("span", { className: "ml-2 text-amber-300", children: h.coverage_note }),
+                (h.status === "failed" || checkGroup) && /* @__PURE__ */ jsx6(
+                  "button",
+                  {
+                    type: "button",
+                    disabled: checking,
+                    onClick: () => {
+                      setGroupLogError(null);
+                      setSelectedRun({ upid: h.upid, checkGroup });
+                    },
+                    "aria-label": checkGroup ? `Sammelprotokoll pr\xFCfen (Lauf vom ${started})` : `Warum ist der Lauf vom ${started} fehlgeschlagen?`,
+                    "aria-pressed": selected,
+                    className: "ml-2 rounded bg-white/10 px-1.5 py-0.5 hover:bg-white/20",
+                    children: checking ? "Pr\xFCfe \u2026" : checkGroup ? "Sammelprotokoll pr\xFCfen" : "Warum?"
+                  }
+                ),
+                groupSelected && groupLogError && /* @__PURE__ */ jsx6("p", { role: "alert", className: "text-red-300", children: groupLogError }),
+                !groupSelected && h.log_readable === false && /* @__PURE__ */ jsx6("p", { children: GROUP_LOG_UNREADABLE }),
+                h.log_readable === true && h.status === "job_error" && !h.coverage_note && /* @__PURE__ */ jsx6("p", { children: "In den gelesenen Protokollzeilen steht kein Ergebnis f\xFCr diesen Gast." })
+              ] }, h.upid);
+            })
           ] })
         ] }) })
       ] }, job.job_ref)) })

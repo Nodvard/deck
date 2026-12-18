@@ -18,10 +18,12 @@ if (args.includes('sh')) {
   const command = args[args.indexOf('sh') + 2];
   const id = [
     'id() {',
-    '  if [ "$2" = lattice ]; then',
-    '    echo 1000',
-    '  else',
+    '  if [ "$#" = 1 ]; then',
     '    [ "$1" = -u ] && echo "$TEST_UID" || echo "$TEST_GID"',
+    '  elif [ "$2" = nodvard-deck ] && [ -n "$TEST_APP_UID" ]; then',
+    '    [ "$1" = -u ] && echo "$TEST_APP_UID" || echo "$TEST_APP_GID"',
+    '  else',
+    '    return 1',
     '  fi',
     '}',
   ].join('\n');
@@ -33,7 +35,7 @@ if (args.includes('sh')) {
 if (args.includes('nodvard_deck.core.updater_signing')) console.log('ab'.repeat(32));
 `;
 
-function withSetup(args, ids, check) {
+function withSetup(args, ids, check, applicationIds = []) {
   const temporary = mkdtempSync(path.join(root, '.setup-updater-test-'));
   try {
     const driver = path.join(temporary, 'docker.cjs');
@@ -44,6 +46,7 @@ function withSetup(args, ids, check) {
       ...process.env, TEST_NODE: process.execPath, TEST_DOCKER: driver,
       TEST_SCRIPT: path.join(root, 'deploy/setup-updater.sh'), TEST_CALLS: log, TEST_BIN: temporary,
       TEST_UID: String(ids[0]), TEST_GID: String(ids[1]),
+      TEST_APP_UID: String(applicationIds[0] ?? ''), TEST_APP_GID: String(applicationIds[1] ?? ''),
     };
     delete env.MSYS_NO_PATHCONV;
     delete env.MSYS2_ARG_CONV_EXCL;
@@ -89,4 +92,10 @@ for (const args of modes) {
       });
     });
   }
+  test(`${mode}: Root verwendet UID und GID von nodvard-deck`, { skip: !bash }, () => {
+    withSetup(args, [0, 0], calls => {
+      const key = calls().find(call => call.includes('nodvard_deck.core.updater_signing'));
+      assert.equal(key[key.indexOf('--user') + 1], '1234:2345');
+    }, [1234, 2345]);
+  });
 }

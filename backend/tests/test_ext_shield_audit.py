@@ -253,7 +253,8 @@ async def test_at_the_limit_the_dashboard_ends_lynis_on_the_server(clock, stop_p
     assert clock.t - T0 >= AUDIT_LIMIT_S + AUDIT_STOP_GRACE_S
     assert (audit.status, audit.error) == ("error", "Das Audit hat länger als 3 Stunden gedauert und wurde auf dem Server beendet.")
     assert await _states(ctx) == []
-    assert "länger als 3 Stunden" in ctx.notes[-1].body
+    assert "Audit fehlgeschlagen." in ctx.notes[-1].body
+    assert "länger als 3 Stunden" not in ctx.notes[-1].body
 
     # Lynis ist genau beim Beenden fertig geworden: dann gilt sein Ergebnis.
     ctx.server.started, ctx.server.stopped, ctx.server.stop_reply = None, False, "@@notrunning\n"

@@ -24,10 +24,15 @@ router = APIRouter(prefix="/extensions", tags=["extensions"])
 
 
 async def refuse_stale_twin_address(session, ext_id: str) -> None:
-    """409, wenn unter der alten Kennung `ext_id` noch ein verwaister Zwilling liegt (`is_stale_twin_address`).
-    Wer die Adresse benutzt, meint womöglich dessen Stand, deshalb ändert sie weder ihn noch die Erweiterung."""
+    """409, wenn unter `ext_id` eine weiterhin gespeicherte, ungenutzte Registry-Zeile liegt."""
     if await extensions_service.is_stale_twin_address(session, ext_id):
-        canonical = get_extension_runtime().canonical(ext_id)
+        runtime = get_extension_runtime()
+        if selected := runtime.missing_bundled_twins.get(ext_id):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Unter „{ext_id}“ liegt ein ungenutzter Stand. Verwende „{selected}“.",
+            )
+        canonical = runtime.canonical(ext_id)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=(
@@ -59,20 +64,6 @@ def _has_settings(ext_id: str) -> bool:
     return any(not p.get("x-hidden") for p in (schema.get("properties") or {}).values())
 
 
-def _unavailable(runtime, record: ExtensionRecord) -> bool:  # noqa: ANN001
-    """Eine eingeschaltete mitgelieferte Erweiterung, die dieses Image nicht mehr enthält."""
-    name = runtime.canonical(record.id)
-    found = runtime.discovered.get(name)
-    return (
-        record.source == "bundled"
-        and record.state == "enabled"
-        and (found is None or not found.ok)
-        and name not in runtime.refused
-        and record.id not in runtime.refused_old
-        and not extensions_service.takeover_requests(record)
-    )
-
-
 def _effective_state(record: ExtensionRecord) -> str:
     """Der gemeldete Zustand berücksichtigt Ladefehler."""
     if record.state == "enabled" and record.last_error:
@@ -81,14 +72,8 @@ def _effective_state(record: ExtensionRecord) -> str:
 
 
 def _left_over(runtime, record: ExtensionRecord) -> bool:  # noqa: ANN001
-    """Ausgeschalteter Rest eines Moduls, das dieses Image nicht mehr mitbringt: nichts, was man einschalten könnte."""
-    name = runtime.canonical(record.id)
-    found = runtime.discovered.get(name)
-    if record.source != "bundled" or record.state == "enabled" or (found is not None and found.ok):
-        return False
-    # Ein abgelehntes Modul oder eine Zeile, an der eine Übernahme hängt, ist kein Rest.
-    return not (name in runtime.refused or record.id in runtime.refused_old
-                or extensions_service.takeover_requests(record))
+    """Eine fehlende mitgelieferte Erweiterung ohne aktive Einschaltentscheidung."""
+    return record.state not in ("enabled", "error") and extensions_service.is_missing_bundled(runtime, record)
 
 
 class TakeoverRequestOut(BaseModel):
@@ -114,12 +99,18 @@ class ExtensionOut(BaseModel):
     state: str
     """`enabled`, `disabled`, `error` oder `incompatible`."""
     unavailable: bool = False
-    """Eine eingeschaltete mitgelieferte Erweiterung fehlt im Image; Daten und Zustand bleiben erhalten."""
+    """Eine aktive mitgelieferte Erweiterung fehlt im Image; ihre Daten bleiben erhalten."""
+    manifest_id: str | None = None
+    """Bei `unavailable` die Kennung im zuletzt gespeicherten Manifest."""
+    removal_reported: bool = False
+    """Deck hat das Fehlen dieser Erweiterung bereits gemeldet."""
     source: str
     name: str | None
     description: str | None
     icon: str | None
     granted_permissions: list[str]
+    pending_permissions: list[str] = []
+    """Im installierten Manifest angeforderte Rechte, die noch nicht bestätigt sind."""
     last_error: str | None
     category: str | None = None
     """Gruppe in der Modul-Auswahl (aus dem Manifest, siehe `ExtensionManifest.category`)."""
@@ -154,17 +145,20 @@ class ExtensionOut(BaseModel):
         runtime = get_extension_runtime()
         ext_id = runtime.canonical(record.id)
         manifest = record.manifest or {}
+        unavailable = record.state in ("enabled", "error") and extensions_service.is_gone_bundled(runtime, record)
         return cls(
             id=ext_id,
             version=record.version,
             api_version=record.api_version,
             state=_effective_state(record),
-            unavailable=_unavailable(runtime, record),
+            unavailable=unavailable,
+            manifest_id=extensions_service.stored_manifest_id(record) if unavailable else None,
             source=record.source,
             name=manifest.get("name"),
             description=manifest.get("description"),
             icon=manifest.get("icon"),
-            granted_permissions=list(record.granted_permissions or []),
+            granted_permissions=extensions_service.valid_grants(record.granted_permissions),
+            pending_permissions=extensions_service.pending_permissions(record),
             last_error=record.last_error,
             category=manifest.get("category") or None,
             sort_order=manifest.get("sort_order") if isinstance(manifest.get("sort_order"), int) else 100,
@@ -184,11 +178,13 @@ async def _with_setup(
 
     labels = await extension_setup.present_secret_labels(session)
     tests = await extension_setup.load_last_tests(session)
+    removal_notified = await extensions_service.removal_notified_ids(session)
     # Der Text eines Testergebnisses nennt Adressen und Fehlergründe: nur für Verwalter.
     can_manage = user_has_permission(user, "extensions.manage")
     out: list[ExtensionOut] = []
     for record in records:
         item = ExtensionOut.from_model(record)
+        item.removal_reported = item.unavailable and record.id in removal_notified
         if can_manage:
             item.takeover_requests = [
                 TakeoverRequestOut(
@@ -225,12 +221,11 @@ async def _audit_toggle(session, user: User, action: str, ext_id: str, record: E
 
 @router.get("", responses=error_responses(401, 403, 404, 507))
 async def list_extensions(session: SessionDep, user: CurrentUser, settings: SettingsDep) -> list[ExtensionOut]:
-    """Alle Erweiterungen der Registry, je einmal unter ihrer heutigen Kennung. Ein verwaister Zwilling
-    (Zeile einer alten Kennung, die die umbenannte Erweiterung nicht nutzt) fehlt, ebenso der ausgeschaltete Rest eines
-    mitgelieferten Moduls, das dieses Image nicht mehr enthält (nicht, wenn es abgelehnt wurde oder eine Übernahme wartet)."""
+    """Erweiterungen unter ihrer heutigen Kennung, ohne Zwillinge und ausgeschaltete entfallene Module."""
     runtime = get_extension_runtime()
     result = await session.execute(select(ExtensionRecord).order_by(ExtensionRecord.id))
     records = [r for r in result.scalars().all() if not runtime.is_stale_twin(r.id)
+               and r.id not in runtime.missing_bundled_twins
                and (of(settings).choose_modules or runtime.canonical(r.id) in runtime.discovered)
                and not _left_over(runtime, r)]
     items = await _with_setup(session, records, user)
@@ -246,19 +241,29 @@ async def get_extension(ext_id: str, session: SessionDep, user: CurrentUser, set
     return (await _with_setup(session, [record], user))[0]
 
 
+class EnableExtensionIn(RequestModel):
+    confirmed_permissions: list[str] = []
+
+
 @router.post(
     "/{ext_id}/enable",
     dependencies=[Depends(require_permission("extensions.manage"))],
     responses=error_responses(401, 403, 404, 409, 507),
 )
 async def enable_extension(
-    ext_id: str, request: Request, session: SessionDep, settings: SettingsDep, user: CurrentUser
+    ext_id: str, request: Request, session: SessionDep, settings: SettingsDep, user: CurrentUser,
+    payload: EnableExtensionIn | None = None,
 ) -> ExtensionOut:
     # Fehlt die Zeile, meldet das Einschalten selbst den Grund (404 mit Text aus dem Dienst).
     await refuse_stale_twin_address(session, ext_id)
     canonical = get_extension_runtime().canonical(ext_id)
     try:
-        await extensions_service.enable_extension(request.app, session, settings, canonical)
+        await extensions_service.enable_extension(
+            request.app, session, settings, canonical,
+            confirmed_permissions=payload.confirmed_permissions if payload is not None else [],
+        )
+    except extensions_service.PermissionConfirmationRequired as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except extensions_service.ExtensionLoadError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 

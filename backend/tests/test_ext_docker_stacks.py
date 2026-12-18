@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -349,6 +352,110 @@ async def test_the_list_through_the_core(client, docker_on):
     assert len(docker_on.exec.calls) == 2, "ein Aufruf für die Liste, einer für alle Prüfsummen"
     assert (await client.get(f"/api/v1/ext/docker/hosts/{docker_on.other}/stacks", headers=docker_on.owner)).status_code == 404
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_batch", [None, 0, 1])
+@pytest.mark.parametrize("long_paths", [False, True])
+async def test_stack_list_checks_batches_up_to_the_first_error(failed_batch, long_paths):
+    st = _st()
+    projects = [f"stack-{n:03}" for n in range(200)]
+    rows = [row(project=p, name=f"{p}-web-1") for p in projects]
+    if long_paths:
+        for item in rows:
+            item["config_files"] = ",".join(f"/opt/{'a' * 150}{n}.yaml" for n in range(8))
+    rows += [row(project="alt", working_dir=""), row(project="portainer", working_dir="/data/compose/3")]
+    batches = []
+
+    async def run(host, command, timeout_s=60):
+        if command.startswith("docker ps"):
+            return result(ps(*rows))
+        assert len(shlex.split(command)[2].encode()) < 128 * 1024
+        sections = re.findall(r"#([0-9a-f]{16}) hashes ([a-z0-9-]+)", command)
+        batches.append([project for _, project in sections])
+        if len(batches) - 1 == failed_batch:
+            raise TimeoutError
+        return result("".join(
+            f"#{marker} hashes {project}\nweb {row()['hash']}\n#{marker} rc 0\n"
+            f"#{marker} services {project}\nweb\n#{marker} rc 0\n"
+            for marker, project in sections
+        ))
+
+    docker = st.DockerStacks(SimpleNamespace(exec=SimpleNamespace(run=run)))
+    overview = await docker.overview(SimpleNamespace(id="h1"))
+    attempted = [project for batch in batches for project in batch]
+    assert attempted == projects[:len(attempted)]
+    if failed_batch is None:
+        assert attempted == projects
+    else:
+        assert len(batches) == failed_batch + 1
+    if not long_paths and failed_batch is None:
+        assert [len(batch) for batch in batches] == [60, 60, 60, 20]
+    checked = [s for s in overview["stacks"] if s["project"] in projects and s["changed"] is not None]
+    expected = attempted if failed_batch is None else attempted[:-len(batches[-1])]
+    assert [s["project"] for s in checked] == expected
+    assert all(s["changed"] is False and s["check_error"] is None for s in checked)
+    assert bool(overview["check_error"]) == (failed_batch is not None)
+
+
+@pytest.mark.asyncio
+async def test_stack_list_only_waits_for_one_hash_batch():
+    st = _st()
+    rows = [row(project=f"stack-{n:03}", name=f"stack-{n:03}-web-1") for n in range(200)]
+    timeouts = []
+
+    async def run(host, command, timeout_s=60):
+        if command.startswith("docker ps"):
+            return result(ps(*rows))
+        timeouts.append(timeout_s)
+        raise TimeoutError
+
+    docker = st.DockerStacks(SimpleNamespace(exec=SimpleNamespace(run=run)))
+    overview = await docker.overview(SimpleNamespace(id="h1"))
+    assert timeouts == [st.HASH_TIMEOUT_S]
+    assert "abgebrochen" in overview["check_error"]
+    assert len(overview["stacks"]) == 200
+    assert all(stack["changed"] is None and stack["check_error"] for stack in overview["stacks"])
+
+
+@pytest.mark.asyncio
+async def test_stack_list_uses_one_deadline_for_all_hash_batches(monkeypatch):
+    st = _st()
+    rows = [row(project=f"stack-{n:03}", name=f"stack-{n:03}-web-1") for n in range(3)]
+    monkeypatch.setattr(st, "MAX_STACKS", 1)
+    deadline = asyncio.timeout(None)
+    monkeypatch.setattr(st, "asyncio", SimpleNamespace(timeout=lambda seconds: deadline))
+    batches = []
+
+    async def run(host, command, timeout_s=60):
+        if command.startswith("docker ps"):
+            return result(ps(*rows))
+        [(marker, project)] = re.findall(r"#([0-9a-f]{16}) hashes ([a-z0-9-]+)", command)
+        batches.append(project)
+        if len(batches) == 2:
+            deadline.reschedule(asyncio.get_running_loop().time())
+            await asyncio.sleep(0)
+        return result(f"#{marker} hashes {project}\nweb {row()['hash']}\n#{marker} rc 0\n"
+                      f"#{marker} services {project}\nweb\n#{marker} rc 0\n")
+
+    docker = st.DockerStacks(SimpleNamespace(exec=SimpleNamespace(run=run)))
+    overview = await docker.overview(SimpleNamespace(id="h1"))
+    assert batches == ["stack-000", "stack-001"]
+    assert "insgesamt" in overview["check_error"]
+    assert [stack["changed"] for stack in overview["stacks"]] == [False, None, None]
+    assert all(stack["check_error"] for stack in overview["stacks"][1:])
+
+
+@pytest.mark.asyncio
+async def test_the_stack_list_can_load_before_the_hash_checks(client, docker_on):  # noqa: F811
+    base = f"/api/v1/ext/docker/hosts/{docker_on.host}/stacks"
+    response = await client.get(f"{base}?check=false", headers=docker_on.owner)
+    assert response.status_code == 200
+    assert any(stack["project"] == "shop" and stack["changed"] is None for stack in response.json()["stacks"])
+    assert len(docker_on.exec.calls) == 1
+    checks = await client.get(f"{base}/checks", headers=docker_on.owner)
+    assert checks.status_code == 200
+    assert checks.json()["checks"]["shop"]["changed"] is True
+    assert checks.json()["next_after"] is None
 
 @pytest.mark.asyncio
 async def test_usage_and_file_through_the_core(client, docker_on):

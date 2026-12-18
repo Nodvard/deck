@@ -52,8 +52,8 @@ if ! deck_user="$("${deck_exec[@]}" "$deck_target" sh -ec '
 uid="$(id -u)"
 gid="$(id -g)"
 if [ "$uid" = 0 ]; then
-    uid="$(id -u lattice 2>/dev/null || echo 1000)"
-    gid="$(id -g lattice 2>/dev/null || echo 1000)"
+    uid="$(id -u nodvard-deck 2>/dev/null || echo 1000)"
+    gid="$(id -g nodvard-deck 2>/dev/null || echo 1000)"
 fi
 printf "%s:%s\n" "$uid" "$gid"
 ')" || [[ ! "$deck_user" =~ ^[0-9]+:[0-9]+$ ]]; then

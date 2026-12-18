@@ -8,6 +8,7 @@ import { kindLabel } from "../../../extensions/_shared/frontend/src/hostKind";
 import { ButtonLink, EmptyState } from "../components/EmptyState";
 import { Icon } from "../components/Icon";
 import { LoadError } from "../components/LoadError";
+import { OsUpdateState } from "../components/OsUpdateState";
 import {
   type ActionOutcome,
   type ActionOutcomeSource,
@@ -545,6 +546,8 @@ function HostView({ hostId }: { hostId: string }) {
       )}
 
       {canWriteHosts && <AccessCard host={h} />}
+
+      {h.os_update && <div className="mt-4"><OsUpdateState state={h.os_update} /></div>}
 
       <div className="mt-4">
         <Metrics host={h} canWriteHosts={canWriteHosts} canManageExtensions={canManageExtensions} />

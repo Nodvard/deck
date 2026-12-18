@@ -43,6 +43,138 @@ async def started_app(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True])
+async def test_removal_push_is_bounded_after_startup(started_app, monkeypatch, restart):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from httpx import ASGITransport, AsyncClient
+    from nodvard_deck.db.session import session_scope
+    from nodvard_deck.ext.runtime import get_extension_runtime, reset_extension_runtime
+    from nodvard_deck.main import app
+    from nodvard_deck.models import ExtensionRecord, NotificationDelivery
+    from nodvard_deck.services import extensions, notifications
+    from nodvard_sdk.capabilities import NotificationChannel
+    from sqlalchemy import select
+
+    make, data = started_app
+    bundled = data / "extensions" / "other-ext"
+    bundled.mkdir(parents=True)
+    (bundled / "extension.toml").write_text(
+        '[extension]\nid = "other-ext"\nname = "Anderes Modul"\nversion = "0.1.0"\n'
+        'api_version = "0.1"\nentrypoint = "other:Extension"\n', encoding="utf-8",
+    )
+    async with session_scope() as session:
+        session.add(ExtensionRecord(
+            id="old-ext", version="0.1.0", api_version="0.1", state="enabled", source="bundled",
+            manifest={"id": "old-ext"}, settings={},
+        ))
+
+    cancelled = asyncio.Event()
+    started = asyncio.Event()
+    resumed = asyncio.Event()
+    received = []
+
+    async def send_first(message):
+        received.append(("first", message.payload["notification_type"]))
+
+    async def send_slow(message):
+        if cancelled.is_set():
+            received.append(("slow", message.payload["notification_type"]))
+            resumed.set()
+            return
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    async def check_startup():
+        async with make():
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                assert (await client.get("/api/v1/health")).json()["status"] == "ok"
+            async with session_scope() as session:
+                assert len(await notifications.list_notifications(session)) == 1
+            await started.wait()
+            if not restart:
+                await cancelled.wait()
+            assert received == [("first", "deck.extension_removed")]
+
+    def register_channels():
+        reset_extension_runtime()
+        for channel_id, send in [("first", send_first), ("slow", send_slow)]:
+            channel = SimpleNamespace(channel_id=channel_id, label=channel_id, send=send, test=AsyncMock())
+            get_extension_runtime().capabilities.provide(channel_id, NotificationChannel, channel)
+
+    register_channels()
+    if not restart:
+        monkeypatch.setattr(extensions, "REMOVAL_DELIVERY_TIMEOUT_S", 0.1)
+    try:
+        await asyncio.wait_for(check_startup(), timeout=6)
+        assert cancelled.is_set()
+        if restart:
+            register_channels()
+            async with make():
+                await asyncio.wait_for(resumed.wait(), timeout=2)
+                async with asyncio.timeout(2):
+                    while True:
+                        async with session_scope() as session:
+                            logs = (await session.scalars(select(NotificationDelivery))).all()
+                            if len(logs) >= 2:
+                                assert sorted((row.channel_id, row.status) for row in logs) == [
+                                    ("first", "sent"), ("slow", "sent"),
+                                ]
+                                assert len(await notifications.list_notifications(session)) == 1
+                                break
+                        await asyncio.sleep(0.01)
+            assert received == [("first", "deck.extension_removed"), ("slow", "deck.extension_removed")]
+    finally:
+        reset_extension_runtime()
+
+
+@pytest.mark.asyncio
+async def test_pending_push_starts_when_the_boot_lock_is_released(started_app, monkeypatch):
+    import asyncio
+
+    from nodvard_deck import main
+
+    make, _ = started_app
+    queued = ["extension.removal_delivery.meldung"]
+    sent = asyncio.Event()
+    retried = asyncio.Event()
+    occupied = True
+    lock = bootstate.Lock(None, False)
+
+    async def load(*_args):
+        return queued
+
+    async def dispatch(notices):
+        assert notices == queued
+        assert lock.held
+        sent.set()
+
+    def acquire(*_args, wait_s=0, **_kwargs):
+        if occupied:
+            if wait_s == 0:
+                retried.set()
+            raise bootstate.LockHeld
+        lock.held = True
+        return lock
+
+    monkeypatch.setattr(main, "load_enabled_from_registry", load)
+    monkeypatch.setattr(main, "dispatch_removal_notices", dispatch)
+    monkeypatch.setattr(bootstate, "acquire_lock", acquire)
+    async with make():
+        await asyncio.wait_for(retried.wait(), timeout=3)
+        assert not sent.is_set()
+        occupied = False
+        await asyncio.wait_for(sent.wait(), timeout=3)
+    assert not lock.held
+
+
+@pytest.mark.asyncio
 async def test_a_good_start_sets_started_ok_and_holds_the_lock_while_running(started_app):
     make, data = started_app
     bootstate.write_state(data, {"app_version": "0.6.0", "started_ok": False})

@@ -20,6 +20,8 @@ from nodvard_sdk import ServiceCatalog
 from nodvard_sdk.types import ExecResult
 from sqlalchemy import select
 
+from extension_test_support import enable_module
+
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 
 OLD_ID = "service-matrix"
@@ -102,11 +104,14 @@ async def _stop_process(db_session) -> None:
 
 async def _state_before(db_session, test_settings) -> dict:
     """Eine Installation vor dem Umzug: eingeschaltete Zeile mit Einstellungen, Zeitplan, Datenordner, offener Vorschlag."""
+    from nodvard_sdk import load_manifest
+
+    granted = load_manifest(REPO_EXTENSIONS_DIR / "docker" / "extension.toml").permissions
     host = await hosts_service.create_host(db_session, name="pi-host", address="10.0.0.5", tags=["box"])
     db_session.add(ExtensionRecord(
         id=OLD_ID, version="0.1.0", api_version="0.1.0", state="enabled", source="bundled",
         settings=json.loads(json.dumps(SETTINGS_BEFORE)), manifest={"id": OLD_ID, "name": "Service-Matrix"},
-        granted_permissions=[],
+        granted_permissions=granted,
     ))
     job = await jobs_service.upsert_job(
         db_session, ext_id=OLD_ID, ext_job_key="image-updates", name="Image-Updates prüfen", kind="ext",
@@ -206,21 +211,24 @@ async def test_an_existing_installation_keeps_settings_job_data_and_proposals(
     assert await find_executor("container.stop") is not None
     shown = (await client.get(f"/api/v1/actions/{state['proposal']}", headers=headers)).json()
     assert (shown["ext_id"], shown["ext_name"], shown["action_label"]) == (OLD_ID, "Docker", "Container stoppen")
+    from nodvard_deck_ext_docker.commands import guarded_container_verb
+
+    container_id = "0123456789ab" + "a" * 52
     commands: list[str] = []
 
     async def fake_run(host, command, **_kwargs):
         commands.append(command)
         if "--type container" in command:
-            out = '[{"Config": {"Image": "nginx:1"}}]\n'
+            out = json.dumps([{"Id": container_id, "Config": {"Image": "nginx:1"}}]) + "\n"
         else:
-            out = "0123456789ab\n" if "inspect" in command else "web\n"
+            out = container_id + "\n" if "inspect" in command else "web\n"
         return ExecResult(exit_code=0, stdout=out, stderr="", duration_ms=1)
 
     monkeypatch.setattr(loaded.ctx.exec, "run", fake_run)
     approved = await client.post(f"/api/v1/actions/{state['proposal']}/approve", headers=headers)
     assert approved.status_code == 200, approved.text
     assert approved.json()["status"] == "succeeded"
-    assert commands[-1] == "docker stop web"
+    assert commands[-1] == guarded_container_verb("stop", container_id)
 
     await _stop_process(db_session)
     await _boot(db_session, test_settings, REPO_EXTENSIONS_DIR)
@@ -243,7 +251,7 @@ async def test_changes_under_the_new_id_land_in_the_old_row(client, db_session, 
     assert saved.status_code == 200, saved.text
     assert (await client.post("/api/v1/extensions/docker/disable", headers=headers)).status_code == 200
     assert (await _rows(db_session))[OLD_ID].state == "disabled"
-    assert (await client.post("/api/v1/extensions/docker/enable", headers=headers)).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/docker/enable", headers=headers)).status_code == 200
     await _assert_same_state(db_session, state, settings=changed)
 
     # Ein Tab von vor dem Update lädt das Bundle über die alte Adresse und fragt nach dem alten Komponentennamen.
@@ -305,7 +313,7 @@ async def test_a_new_installation_stores_under_docker_and_the_old_addresses_stil
     rows = await _rows(db_session)
     assert "docker" in rows and OLD_ID not in rows
 
-    enabled = await client.post("/api/v1/extensions/docker/enable", headers=headers)
+    enabled = await enable_module(client, "/api/v1/extensions/docker/enable", headers=headers)
     assert enabled.status_code == 200, enabled.text
     assert get_extension_runtime().loaded["docker"].store_id == "docker"
     saved = await client.put(

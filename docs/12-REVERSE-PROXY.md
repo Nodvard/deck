@@ -283,7 +283,8 @@ deines Proxys begrenzt du das Vertrauen auf diesen Rechner (Abschnitt 6).
   vom Rechner selbst ebenfalls mit der Adresse des Gateways; das betrifft dann nur Programme auf diesem Rechner.
 - Der erste Proxy überschreibt `X-Forwarded-For` mit der IP-Adresse des Clients und `X-Forwarded-Proto` mit dem
   Protokoll der Client-Verbindung. Jeder nachgelagerte Proxy hängt die IP-Adresse seiner direkten Gegenstelle an
-  `X-Forwarded-For` an und gibt das vom ersten Proxy gesetzte `X-Forwarded-Proto` weiter. Trag nur die beteiligten
+  `X-Forwarded-For` an und übernimmt `X-Forwarded-Proto` nur von seinem vertrauenswürdigen Vorgänger. Bei direkten
+  Client-Verbindungen muss er beide Header selbst setzen oder die Verbindung ablehnen. Trag nur die beteiligten
   Proxys als vertrauenswürdig ein. Nodvard Deck liest die Adresskette von rechts bis zur ersten Adresse außerhalb
   dieser Liste. Trägst du ein ganzes Netz ein, gilt jede Adresse darin beim Lesen der Kette als Proxy.
 - Das Anmelde-Cookie bekommt `Secure` automatisch, sobald die Anfrage über HTTPS kam. Die Umgebungsvariable

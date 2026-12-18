@@ -1,6 +1,11 @@
 # syntax=docker/dockerfile:1
-ARG BASIS=ghcr.io/nodvard/deck:0.14.3
+# Der Release-Bau übergibt den Digest des Deck-Abbilds, ein Bau aus dem Checkout nodvard-deck:pelican-base
+# (docs/19-PELICAN.md). Die Vorgabe hebt scripts/release.py mit jeder Version an.
+ARG BASIS=ghcr.io/nodvard/deck:0.16.0
 FROM ${BASIS}
+
+LABEL org.opencontainers.image.url="https://nodvard.com" \
+      org.opencontainers.image.documentation="https://github.com/nodvard/deck/blob/main/docs/en/PELICAN.md"
 
 USER 0:0
 RUN groupadd --gid 1001 container \
@@ -13,6 +18,7 @@ COPY --chmod=755 deploy/pelican/entrypoint.sh /pelican-entrypoint.sh
 COPY --chmod=755 deploy/start.sh /usr/local/bin/nodvard-deck-start
 
 ENV HOME=/home/container \
+    NODVARD_DECK_HOSTING=pelican \
     NODVARD_DECK_DATA_DIR=/home/container/data \
     NODVARD_DECK_EXT_DATA_DIR=/home/container/data/ext \
     NODVARD_DECK_DATABASE_URL=sqlite+aiosqlite:////home/container/data/lattice.db \

@@ -3,13 +3,15 @@
 [Deutsch](../BAUSTEINLISTE.md)
 
 Each [GitHub release](https://github.com/nodvard/deck/releases) lists the digests for Deck, Dock and the update
-helper. Its assets include component lists (SBOMs) and signed provenance bundles.
+helper. If the release includes a Pelican image, it lists that digest too. Its assets include component lists (SBOMs)
+and signed provenance bundles for the published images.
 
 | Image | File prefix |
 |---|---|
 | `ghcr.io/nodvard/deck` | `deck` |
 | `ghcr.io/nodvard/dock` | `dock` |
 | `ghcr.io/nodvard/deck-updater` | `updater` |
+| `ghcr.io/nodvard/deck-pelican` | `pelican` |
 
 Choose your installation's architecture: `amd64` for typical PCs and NAS devices, `arm64` for devices such as
 a Raspberry Pi running a 64-bit system. Both formats describe the same scan, for example
@@ -40,7 +42,7 @@ docker buildx imagetools inspect ghcr.io/nodvard/deck:<version>
 
 Compare the entire top-level `Digest:` value with the Deck digest in the release notes. This identifies the image
 index covering both architectures. Entries under `Manifests` have separate platform digests and are different
-values. For Dock or the helper, use its image name from the table. A digest starts with `sha256:` followed by
+values. For Dock, the helper, or Pelican, use its image name from the table. A digest starts with `sha256:` followed by
 64 hexadecimal characters. If it differs, check the version and image name first, then report the release.
 
 ## Verify provenance
@@ -60,8 +62,8 @@ This binds the digest to the repository, release workflow and tag:
 gh attestation verify oci://ghcr.io/nodvard/deck@<digest> --repo nodvard/deck --signer-workflow nodvard/deck/.github/workflows/release.yml --source-ref refs/tags/v<version>
 ```
 
-For Dock and the helper, substitute their image names and digests. The release also includes signed bundles:
-`deck.sigstore.json`, `dock.sigstore.json` and `updater.sigstore.json`. Add `--bundle deck.sigstore.json` to
+For Dock, the helper, and Pelican, substitute their image names and digests. The release also includes signed bundles
+named `<file prefix>.sigstore.json`. Add `--bundle deck.sigstore.json` to
 `gh attestation verify` to use the downloaded bundle. Successful verification confirms the image's provenance.
 Buildx build information alone does not prove a signature. The manual update grant in `freigabe.json` and
 `freigabe.json.sig` is still checked separately.

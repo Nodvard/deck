@@ -8,6 +8,7 @@ from typing import Any
 from nodvard_sdk import Host as SdkHost
 from nodvard_sdk import HostStatus
 from nodvard_sdk.actions import ActionStatus
+from nodvard_sdk.capabilities import HostReachabilityProvider
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -54,7 +55,23 @@ SUDO_FULL_WANTED_KEY = "sudo_full_wanted"
 """Schlüssel in `Host.host_metadata`: Die volle sudo-Regel ist hier gewollt (eigene Befehle), „Verbindung prüfen“ und
 die Übersicht raten dann nicht, sie zu entfernen."""
 
-CORE_METADATA_KEYS = (LOGIN_OK_KEY, SETUP_RUN_KEY, SUDO_FULL_WANTED_KEY, "manual_entry")
+MANUAL_REACHABILITY_ADDRESS_KEY = "manual_reachability_address"
+"""Die von Hand bestätigte Adresse eines Anbieter-Hosts für die Erreichbarkeitsprüfung."""
+
+MANUAL_REACHABILITY_CONFIRMATION_KEY = "manual_reachability_confirmation"
+"""Kennung der erneuten Adressbestätigung für die vom Anbieter gemeldete Verbindung."""
+
+OS_UPDATE_KEY = "nodvard_os_update"
+
+CORE_METADATA_KEYS = (
+    LOGIN_OK_KEY,
+    SETUP_RUN_KEY,
+    SUDO_FULL_WANTED_KEY,
+    OS_UPDATE_KEY,
+    "manual_entry",
+    MANUAL_REACHABILITY_ADDRESS_KEY,
+    MANUAL_REACHABILITY_CONFIRMATION_KEY,
+)
 """Was dem Kern gehört und beim Abgleich (`upsert_discovered`) nicht mit den Angaben des Anbieters überschrieben wird."""
 
 
@@ -65,6 +82,17 @@ def full_sudo_wanted(host: Host) -> bool:
 def set_full_sudo_wanted(host: Host, wanted: bool) -> None:
     rest = {k: v for k, v in (host.host_metadata or {}).items() if k != SUDO_FULL_WANTED_KEY}
     host.host_metadata = {**rest, SUDO_FULL_WANTED_KEY: True} if wanted else rest
+
+
+def set_os_update(host: Host, state: dict[str, Any] | None) -> None:
+    metadata = dict(host.host_metadata or {})
+    if state is not None:
+        metadata[OS_UPDATE_KEY] = state
+    elif OS_UPDATE_KEY in metadata:
+        del metadata[OS_UPDATE_KEY]
+    else:
+        return
+    host.host_metadata = metadata
 
 
 def record_setup_run(
@@ -128,6 +156,7 @@ async def forget_address_bound_access(session: AsyncSession, host: Host, *, spar
     die Zahl der gelöschten Passwörter zurück."""
     from ..db import refresh_relationships
 
+    set_os_update(host, None)
     removed = 0
     # Ein Passwort gehört zu dem Server, bei dem es eingegeben wurde; unter einer neuen Adresse landete es sonst bei
     # jemand anderem. Schlüssel bleiben (der Server prüft ihn, das Dashboard verrät ihn nicht). Mit `spare_pinned`
@@ -147,6 +176,7 @@ async def forget_address_bound_access(session: AsyncSession, host: Host, *, spar
 def host_to_sdk(host: Host) -> SdkHost:
     """Kern-ORM -> SDK-Vertragstyp, die einzige Stelle, die das tut."""
     status = HostStatus(host.status) if host.status in _HOST_STATUS_VALUES else HostStatus.UNKNOWN
+    credential = next((c for c in host.credentials if c.is_default), None)
     return SdkHost(
         id=host.id,
         name=host.name,
@@ -163,12 +193,13 @@ def host_to_sdk(host: Host) -> SdkHost:
         # `host.credentials` ist wie `host.tags` `lazy="selectin"`, der Zugriff braucht keine neue Query. Erweiterungen
         # sehen nie den Wert eines Zugangs, nur ob einer existiert (damit z. B. eine Datei- oder Terminal-Quelle vorab
         # entscheiden kann, ob sie nutzbar ist).
-        has_credential=any(c.is_default for c in host.credentials),
+        has_credential=credential is not None,
         # Nur der Benutzername (kein Geheimnis): z. B. erlischt eine Dauerfreigabe der
         # Skripte, wenn ein Server danach unter einem anderen Konto angesprochen wird.
-        credential_username=next((c.username for c in host.credentials if c.is_default), None),
+        credential_username=credential.username if credential is not None else None,
         # Ebenso der Port: ein anderer Port ist ein anderer Dienst (gleiche Adresse, anderes Ziel).
-        credential_port=next((c.port for c in host.credentials if c.is_default), None),
+        credential_port=credential.port if credential is not None else None,
+        credential_kind=credential.kind if credential is not None else None,
     )
 
 
@@ -181,6 +212,7 @@ async def create_host(
     os_family: str = "linux",
     kind: str | None = None,
     tags: list[str] | None = None,
+    metadata: dict[str, Any] | None = None,
 ) -> Host:
     existing = await session.execute(select(Host.id).where(Host.name == name))
     if existing.first() is not None:
@@ -188,7 +220,7 @@ async def create_host(
 
     host = Host(
         name=name, display_name=display_name or name, address=address,
-        os_family=os_family, kind=kind,
+        os_family=os_family, kind=kind, host_metadata=metadata or {},
     )
     session.add(host)
     await session.flush()
@@ -220,7 +252,23 @@ async def list_hosts(
     return list(result.scalars().unique().all())
 
 
-async def update_host(session: AsyncSession, host_id: str, **fields: object) -> Host | None:
+def supports_reachability_confirmation(host: Host, *, kind: str | None = None) -> bool:
+    from ..ext.runtime import get_extension_runtime
+
+    if host.provider_ext_id is None:
+        return False
+    provider = get_extension_runtime().capabilities.provided_by(HostReachabilityProvider, host.provider_ext_id)
+    if provider is None:
+        return False
+    candidate = host_to_sdk(host)
+    if kind is not None:
+        candidate = candidate.model_copy(update={"kind": kind})
+    return provider.supports_reachability_confirmation(candidate)
+
+
+async def update_host(
+    session: AsyncSession, host_id: str, *, confirm_reachability_address: bool = False, **fields: object,
+) -> Host | None:
     from ..core.demo_seed import clear_adopted_demo_metadata
     from ..db import refresh_relationships
 
@@ -234,6 +282,21 @@ async def update_host(session: AsyncSession, host_id: str, **fields: object) -> 
             setattr(host, key, value)
     address_changed = host.address != old_address
     clear_adopted_demo_metadata(host)
+    metadata = host.host_metadata or {}
+    if address_changed and MANUAL_REACHABILITY_CONFIRMATION_KEY in metadata:
+        metadata = {k: v for k, v in metadata.items() if k != MANUAL_REACHABILITY_CONFIRMATION_KEY}
+        host.host_metadata = metadata
+    if (
+        fields.get("address") is not None and (address_changed or confirm_reachability_address)
+        and supports_reachability_confirmation(host)
+    ):
+        address = host.address.strip()
+        metadata = {**metadata, MANUAL_REACHABILITY_ADDRESS_KEY: address}
+        candidate = metadata.get("reachability_reconfirmation")
+        if confirm_reachability_address and isinstance(candidate, dict) and candidate.get("address") == address:
+            if isinstance(confirmation := candidate.get("id"), str) and confirmation:
+                metadata[MANUAL_REACHABILITY_CONFIRMATION_KEY] = confirmation
+        host.host_metadata = metadata
     if tags is not None:
         await refresh_relationships(session, host, "tags")
         wanted = set(tags)  # type: ignore[arg-type]
@@ -480,6 +543,10 @@ async def clear_known_host_key(session: AsyncSession, host_id: str, key_type: st
         return False
     for row in rows:
         await session.delete(row)
+    await session.flush()
+    host = await session.get(Host, host_id, populate_existing=True)
+    if host is not None:
+        set_os_update(host, None)
     # Ab jetzt darf kein Hintergrunddienst den nächsten Schlüssel still merken, auch wenn die Einstellung es sonst erlaubt;
     # erst die Bestätigung nimmt den Merker weg. Im selben Commit wie das Löschen.
     await require_host_key_confirmation(session, host_id)

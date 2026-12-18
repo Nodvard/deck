@@ -1,0 +1,19 @@
+Debian-Quelltext für Nodvard Deck, Nodvard Dock und den Update-Helfer
+
+Einige Debian-Systempakete stehen unter der GNU GPL oder LGPL. Ihre Lizenzen
+stehen im jeweiligen Image unter /usr/share/doc/<paket>/copyright.
+Den Quelltext der mitgelieferten Debian-Pakete schicke ich auf Anfrage an
+kontakt@nodvard.com für drei Jahre ab Veröffentlichung des jeweiligen Images zu.
+Bitte Image-Name, Digest des Image-Index (sha256:…) und Architektur angeben.
+
+So ermitteln Sie auf dem Docker-Host für ein Binärpaket im konkreten Image
+Quellpaket und Quellversion. Setzen Sie IMAGE auf den Namen samt @sha256:…
+und PAKET auf den Paketnamen. Für arm64 ersetzen Sie amd64 durch arm64.
+
+  docker run --rm --platform linux/amd64 --network none --entrypoint dpkg-query \
+    "$IMAGE" -W --showformat='${source:Package} ${source:Version}\n' "$PAKET"
+
+Setzen Sie die beiden Werte einschließlich einer etwaigen Epochennummer in
+https://snapshot.debian.org/package/<Quellpaket>/<Quellversion>/ ein.
+Laden Sie unter „Source Files“ die .dsc-Datei und alle darin genannten Dateien
+in denselben Ordner. Dafür brauchen Sie keine APT-Paketlisten im Image.

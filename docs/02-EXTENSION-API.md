@@ -120,14 +120,24 @@ der Erweiterung) mit dem Hinweis, dass das Modul funktioniert, aber noch nicht s
 Die Erweiterung selbst muss dafür nichts tun. Ein unbekannter Wert (Tippfehler oder ein Reifegrad, den erst ein
 neuerer Kern kennt) gilt als `beta`; die Erweiterung lädt trotzdem.
 
-**`enable_on` (optional):** Anlässe, bei denen der Kern die Erweiterung von selbst einschaltet,
-damit sie für Einsteiger nicht erst in den Einstellungen gesucht werden muss. Bekannt ist
-`host_credential` (ein Server hat einen SSH-Zugang bekommen; so schaltet sich Terminal ein). Der
-Kern kennt dafür keine Erweiterung beim Namen, er liest nur diese Kennzeichnung. Eingeschaltet
-wird **nur, wenn niemand die Erweiterung je bewusst ein- oder ausgeschaltet hat** – ein
-Nutzer, der sie ausgeschaltet hat, bleibt unangetastet. Das Protokoll hält
-`extension.auto_enabled` fest. Bei Installationen, die es schon vor dieser Funktion gab, bleiben
-bereits angelegte Erweiterungen unberührt; nur neu hinzugekommene zählen als „unberührt“.
+**`enable_on` (optional):** Anlässe, bei denen der Kern die Erweiterung von selbst einschaltet.
+`host_credential` bedeutet, dass ein Server einen SSH-Zugang bekommen hat. Der Kern schaltet
+ein Modul nur automatisch ein, wenn es als unberührt vorgemerkt ist und seine angeforderten
+Rechte bereits bestätigt sind. Eine bewusste Ein- oder Ausschaltentscheidung entfernt den
+Vermerk. Das Protokoll hält `extension.auto_enabled` fest. Terminal wird unter
+**Einstellungen → Erweiterungen** eingeschaltet. Dort bestätigt der Admin die SSH-Rechte.
+
+**Neue Rechte nach einem Update:** Fordert ein eingeschaltetes Modul beim Start Rechte an, die noch nicht bestätigt
+sind, unterscheidet der Kern nach der Herkunft. Ein mitgeliefertes Modul (`source = "bundled"`, dessen Zeile schon vor
+dem Start ihm gehörte) läuft weiter: Die neuen Rechte aus seinem Manifest im Image gelten mit dem Update als bestätigt,
+das Protokoll hält `extension.permissions_updated` mit der Liste fest. Ein selbst installiertes Paket, auch mit dem
+Namen oder der Kennung eines mitgelieferten Moduls, bleibt eingeschaltet, lädt aber erst nach der Bestätigung unter
+**Einstellungen → Erweiterungen**. Deck legt dazu eine Meldung an (`deck.extension_permissions`).
+
+**Rechte ohne Wirkung:** Ein Eintrag, dessen Bereich nichts freigeben kann, macht das Manifest nicht ungültig. Das
+gilt für `net.outbound:` mit einem Hostnamen statt eines IP-Netzes und für einen leeren Bereich wie `hosts.read:`.
+Das SDK nennt ihn in `ignored_permissions` (nur aus `permissions` berechnet), der Kern gewährt ihn nie, fragt nicht nach ihm und warnt einmal je
+Liste im Protokoll und mit einer Meldung. Für Namen gehört `net.outbound` ohne Bereich ins Manifest.
 
 **`editions` (optional):** Feste Ausgaben, in denen das Modul mitläuft (heute `dock` für Nodvard Dock). Eine feste
 Ausgabe bedient nur Module, die sie hier nennen: Einstellungen, Test, Oberfläche und die Routen unter
@@ -473,7 +483,7 @@ permission-geprüft und schreibt bei Bedarf ins Audit-Log.
 | `ctx.ws` | `broadcast(channel, payload)` auf `ext.<id>.*` (nach einer Umbenennung nur unter der neuen Kennung); empfangen nur Konten, die eine Kachel mit diesem `refresh.ws_channel` sehen dürfen, ohne Kachel nur `*` | — |
 | `ctx.spawn` | überwachter Hintergrundtask mit Neustart-Politik; er kennt keinen Menschen, auch wenn er in einer Anfrage gestartet wurde (§3, „Wer vorschlägt“) | — |
 | `ctx.logger` | strukturierter Logger, vorgetaggt mit der Extension-ID | — |
-| `ctx.data_dir` | eigener, beschreibbarer Ordner der Extension (im Image `/app/data/ext/<id>/`, nach einer Umbenennung der Ordner der Speicher-Kennung, siehe §1). Dateien gehören hierher: Der Code im Image gehört root und ist schreibgeschützt, auch der eigene Paketordner. Neue Dateien sind nur für den Benutzer `lattice` lesbar | — |
+| `ctx.data_dir` | eigener, beschreibbarer Ordner der Extension (im Image `/app/data/ext/<id>/`, nach einer Umbenennung der Ordner der Speicher-Kennung, siehe §1). Dateien gehören hierher: Der Code im Image gehört root und ist schreibgeschützt, auch der eigene Paketordner. Neue Dateien sind nur für den Benutzer `nodvard-deck` lesbar | — |
 | `ctx.instance_file` | Pfad der Kennungsdatei einer Installation ohne Docker (Einstellung `NODVARD_DECK_INSTANCE_FILE`, auch aus der `.env`, immer absolut, Vorgabe `/etc/nodvard-deck/instance`). Module lesen den Pfad nur hier, nie selbst aus der Umgebung; derselbe Pfad gilt auf fremden Servern, wenn ein Modul dort nach Deck sucht | — |
 
 Nicht am Kontext und bewusst nicht verfügbar: direkter Zugriff auf Kern-Tabellen, das
@@ -538,6 +548,11 @@ with ctx.exec.read_access(host, timeout_s=30):
 
 Die Frist begrenzt neue Aufrufe; sie bricht einen bereits gestarteten SSH-Befehl
 nicht ab. Dessen Laufzeit begrenzt `timeout_s` an `run()` oder `run_argv()`.
+Mit `run(..., dedicated_connection=True)` bekommt ein Aufruf eine eigene SSH-Verbindung, die auch bei
+Zeitüberschreitung oder Abbruch geschlossen wird.
+Mit `read_access(..., dedicated_connection=True)` teilen sich `run()` und `run_argv()` im selben Task eine eigene
+Verbindung bis zum Ende des Blocks. Aufrufe mit eigener Verbindung oder expliziter SSH-Zielbindung folgen ihren
+jeweiligen Verbindungsregeln.
 Ältere Kerne verlangten diesen Freigabekontext nicht. Die Laufzeitänderung ist in
 `backend/tests/contract/breaking_exceptions.toml` verzeichnet; der SDK-Schnappschuss
 allein erkennt sie nicht.
@@ -651,6 +666,16 @@ ohne zu wissen, wer sie erfüllt.
 ```python
 ctx.capabilities.provide(ProxmoxHostProvider(ctx))
 ```
+
+Bei `ctx.capabilities.provide()` benötigt ein `NotificationChannel` das Recht `notify.send`.
+`ActionExecutor` (auch über HTTP), `CommandRunner`, `TerminalTarget`, `ScopedTerminalTarget` und
+`ConsoleTarget` benötigen `hosts.execute`. Fehlt ein Recht, wirft der Aufruf `PermissionDenied`,
+bevor der Kern ein Protokoll registriert. `query()` liefert Push-Kanäle aus `requires` nur,
+wenn das aufrufende Modul selbst `notify.send` hat. Die Ausführungsprotokolle bleiben dem Kern vorbehalten.
+
+Ergänze bei bestehenden Paketen die benötigten Rechte in `[extension].permissions` der
+`extension.toml`, installiere die aktualisierte Version und bestätige die Rechte beim
+Einschalten unter Einstellungen → Erweiterungen.
 
 | Protokoll | Wer implementiert es | Was der Kern damit baut |
 |---|---|---|
@@ -1302,10 +1327,12 @@ Tag, nicht ein JSON-Eintrag, der unbemerkt veraltet.
   Anweisung (Autorisierer), auch bei SQL-Text aus `text()` und schon ab dem Ausleihen der Verbindung (auch über
   `get_raw_connection()`). Der Wächter ist eine zusätzliche Schicht gegen Fehler und eingeschleustes SQL, keine
   Sandbox: Extension-Code läuft im selben Prozess wie der Kern und kommt daran vorbei, wenn er es darauf anlegt, etwa
-  mit `session.bind.execution_options(nodvard_table_guard=None)`, das eine Engine ohne Wächter liefert. Ein Präfix ist
-  der Anfang eines Namens: Neben einer Erweiterung `inventory` kommt eine Erweiterung `inventory-x` nicht an
-  `ext_inventory_*`, `inventory` aber an `ext_inventory_x_*`. Eine neue Kennung deshalb nicht aus einer bestehenden
-  plus Bindestrich bilden. Abgelehnt werden auch Tabellenfunktionen wie `json_each` oder `pragma_table_info` (für
+  mit `session.bind.execution_options(nodvard_table_guard=None)`, das eine Engine ohne Wächter liefert.
+  Vorrang hat die gespeicherte Zuordnung aus Migration oder Registry. Ohne Zuordnung gilt das
+  längste bekannte Präfix. Damit gehört `ext_inventory_x_*` im Regelfall zu `inventory-x`,
+  und `inventory` darf darauf nicht zugreifen. Bleibt die Herkunft einer Bestandstabelle
+  ungeklärt, sperrt der Wächter diese Tabelle für alle Module.
+  Abgelehnt werden auch Tabellenfunktionen wie `json_each` oder `pragma_table_info` (für
   SQLite ein Lesen fremder Tabellen; `json_extract` geht), rekursive `WITH`-Abfragen ohne den eigenen Präfix im Namen
   (`WITH RECURSIVE ext_<id>_n(...)` geht) und Fremdschlüssel von eigenen auf Kern-Tabellen (etwa auf `hosts.id`):
   SQLite liest beim Prüfen die Kern-Tabelle mit, Einfügen und Löschen scheitern dann. Verknüpfungen mit `USING (…)`

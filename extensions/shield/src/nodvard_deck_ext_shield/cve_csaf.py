@@ -11,6 +11,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote
 
 from .cve import (
+    _SOURCE_AUDIT,
     _SOURCE_NOTICES,
     SOURCE_SCAN_SECONDS,
     Inventory,
@@ -78,6 +79,8 @@ async def _advisory_pages(ctx: Any, major: str, started: float) -> AsyncIterator
         try:
             async with _source_scan_step("RHEL-CSAF-Laufzeit", started, SOURCE_SCAN_SECONDS, time.monotonic):
                 rows = _list(await cache.load(ctx, page, source_json))
+            if audit := _SOURCE_AUDIT.get():
+                audit.measure("CSAF-Seiten", page, MAX_PAGES)
         except _SourceScanTimeout as exc:
             source_notice(str(exc))
             return
@@ -108,14 +111,19 @@ async def _advisory_pages(ctx: Any, major: str, started: float) -> AsyncIterator
                 raise SourceError("Der RHEL-CSAF-Index enthält ungültige Paketnamen.")
             seen.add(advisory)
             if any(release.search(package) for package in packages):
+                if audit := _SOURCE_AUDIT.get():
+                    audit.measure("CSAF-Sicherheitsmeldungen", selected + 1, MAX_ADVISORIES)
                 if selected >= MAX_ADVISORIES:
                     over_limit = True
                     break
                 selected += 1
                 identifiers.append(advisory)
         final_page = len(rows) < PAGE_SIZE
-        if final_page and not incomplete and not over_limit:
-            await cache.complete(page)
+        if final_page and not over_limit:
+            if incomplete and not seen:
+                await cache.discard()
+            else:
+                await cache.complete(page)
         if identifiers:
             yield sorted(identifiers)
         if over_limit:
@@ -229,18 +237,21 @@ def _installed(product: Product, packages: tuple[Package, ...]) -> list[tuple[Pa
     return [(package, package.version) for package in packages if package.name == product.name and package.arch == product.arch]
 
 
-def _severity(vulnerability: dict, identifier: str, fallback: Any) -> Any:
+def _severities(vulnerability: dict, fallback: Any) -> tuple[Any, dict[str, Any]]:
     general = fallback
-    scoped = None
+    scoped: dict[str, Any] = {}
     for value in _list(vulnerability.get("threats", [])):
         threat = _mapping(value)
         if threat.get("category") != "impact":
             continue
         if "product_ids" not in threat:
             general = threat.get("details")
-        elif identifier in _list(threat["product_ids"]):
-            scoped = threat.get("details")
-    return scoped if scoped is not None else general
+        else:
+            for identifier in _list(threat["product_ids"]):
+                if not isinstance(identifier, str):
+                    raise SourceError("Eine RHEL-CSAF-Einstufung enthält eine ungültige Produktkennung.")
+                scoped[identifier] = threat.get("details")
+    return general, scoped
 
 
 def match_advisory(inventory: Inventory, data: Any) -> tuple[list[dict], bool]:
@@ -251,6 +262,8 @@ def match_advisory(inventory: Inventory, data: Any) -> tuple[list[dict], bool]:
     vulnerabilities = _list(data.get("vulnerabilities"))
     if not vulnerabilities:
         raise SourceError("Das RHEL-CSAF-Sicherheitsupdate enthält keine Schwachstellenangaben.")
+    audit = _SOURCE_AUDIT.get()
+    covered = covered and audit is None
     findings = []
     for value in vulnerabilities:
         vulnerability = _mapping(value)
@@ -261,18 +274,26 @@ def match_advisory(inventory: Inventory, data: Any) -> tuple[list[dict], bool]:
         fixed = _list(status.get("fixed", []))
         if not fixed:
             raise SourceError("Das RHEL-CSAF-Sicherheitsupdate enthält keine zugeordneten korrigierten Pakete.")
+        levels = None
         for identifier in fixed:
             if not isinstance(identifier, str) or identifier not in products:
                 raise SourceError("Eine CVE aus den RHEL-CSAF-Daten verweist auf ein unbekanntes Produkt.")
             product = products[identifier]
             if product.scope == "excluded":
                 continue
+            if levels is None:
+                levels = _severities(vulnerability, fallback)
+            general, scoped = levels
+            level = scoped.get(identifier)
+            if audit:
+                # Eine Hauptversionsprüfung umfasst auch Produkte für konkrete Unterversionen.
+                covered = True
             for package, installed in _installed(product, inventory.packages):
                 if rpm_compare(installed, product.version) >= 0:
                     continue
                 if product.scope == "unsupported":
                     raise Unsupported("Für dieses RHEL-Paket ist der EUS- oder Versionskanal aus der Paketliste nicht eindeutig prüfbar.")
-                findings.append(finding(package, cve, _severity(vulnerability, identifier, fallback), product.version))
+                findings.append(finding(package, cve, level if level is not None else general, product.version))
     return findings, covered
 
 
@@ -295,6 +316,8 @@ async def check_rhel(ctx: Any, inventory: Inventory) -> list[dict]:
                 document = _mapping(_mapping(data).get("document"))
                 if _mapping(document.get("tracking")).get("id") != advisory:
                     raise SourceError("Das RHEL-CSAF-Dokument gehört nicht zur angeforderten Sicherheitsmeldung.")
+                if audit := _SOURCE_AUDIT.get():
+                    audit.entry(data)
                 rows, supported = await asyncio.to_thread(match_advisory, inventory, data)
             return rows, supported, None
         except SourceError as exc:

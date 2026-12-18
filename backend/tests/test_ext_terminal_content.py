@@ -8,10 +8,11 @@ import os
 import stat
 import sys
 from contextlib import asynccontextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
 import pytest
+from nodvard_sdk.errors import FileSearchIncomplete
 
 
 @pytest.fixture
@@ -104,34 +105,52 @@ async def test_content_search_skips_a_fifo_without_a_writer(terminal_module, tmp
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["stat", "open", "read"])
-async def test_content_search_times_out(terminal_module, tmp_path, monkeypatch, stage):
-    path = tmp_path / "README"
-    path.write_bytes(b"quetzalcoatl")
-    monkeypatch.setattr(terminal_module, "_CONTENT_TIMEOUT_S", 0.01, raising=False)
-    blocked = asyncio.Event()
+async def test_content_search_times_out(terminal_module, monkeypatch, stage):
+    monkeypatch.setattr(terminal_module, "_CONTENT_TIMEOUT_S", 0.01)
+    blocked = []
     closed = []
 
-    class Sftp(_LocalSftp):
+    async def block_at(step):
+        if stage == step:
+            blocked.append(step)
+            await asyncio.Event().wait()
+
+    class Sftp:
+        async def scandir(self, path):
+            for name in ("README", "quetzalcoatl.txt"):
+                yield SimpleNamespace(filename=name, attrs=SimpleNamespace(permissions=stat.S_IFREG, size=12))
+
         async def stat(self, path):
-            if stage == "stat":
-                await blocked.wait()
-            return await super().stat(path)
+            await block_at("stat")
+            return SimpleNamespace(permissions=stat.S_IFREG)
 
         @asynccontextmanager
         async def open(self, path, mode):
-            if stage == "open":
-                await blocked.wait()
+            await block_at("open")
             try:
                 yield self
             finally:
                 closed.append(path)
 
         async def read(self, size):
-            await blocked.wait()
+            await block_at("read")
+            return b""
 
-    source = terminal_module._SshFileSource(None, "test")
+    async def get_host(host_id):
+        return host_id
 
-    result = await asyncio.wait_for(source._content_matches(Sftp(), str(path), "quetzalcoatl"), timeout=1)
+    @asynccontextmanager
+    async def sftp(host):
+        yield Sftp()
 
-    assert result is False
-    assert closed == ([str(path)] if stage == "read" else [])
+    ctx = SimpleNamespace(hosts=SimpleNamespace(get=get_host), exec=SimpleNamespace(sftp=sftp))
+    source = terminal_module._SshFileSource(ctx, "test")
+    hits = []
+    async with asyncio.timeout(1):
+        with pytest.raises(FileSearchIncomplete):
+            async for entry in source.search("quetzalcoatl", root=PurePosixPath("/")):
+                hits.append(entry.path)
+
+    assert blocked == [stage]
+    assert closed == (["/README"] if stage == "read" else [])
+    assert hits == ["/quetzalcoatl.txt"]

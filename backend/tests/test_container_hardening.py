@@ -47,14 +47,14 @@ def test_dockerfile_runtime_rules():
     handover = '\nexec /usr/local/bin/nodvard-deck-start "$data" "$@"'
     assert entrypoint.index(switch) < entrypoint.index(data) < entrypoint.index(handover)
     assert "\npython -m nodvard_deck.boot" in start and "COPY --chmod=755 deploy/start.sh /usr/local/bin/nodvard-deck-start" in runtime
-    assert 'uid="$(id -u lattice 2>/dev/null || echo 1000)"' in entrypoint
-    assert 'gid="$(id -g lattice 2>/dev/null || echo 1000)"' in entrypoint
-    assert "--uid 1000 --gid lattice" in runtime and "--gid 1000 lattice" in runtime
+    assert 'uid="$(id -u nodvard-deck 2>/dev/null || echo 1000)"' in entrypoint
+    assert 'gid="$(id -g nodvard-deck 2>/dev/null || echo 1000)"' in entrypoint
+    assert "--uid 1000 --gid nodvard-deck" in runtime and "--gid 1000 nodvard-deck" in runtime
     for instruction in ("CMD", "ENTRYPOINT"):
         [value] = re.findall(rf"^{instruction} (.+)$", runtime, re.MULTILINE)
         assert isinstance(json.loads(value), list), "DL3025: JSON-Form verwenden"
     assert "HOME=/app" in runtime and "PYTHONDONTWRITEBYTECODE=1" in runtime
-    assert "chown lattice:lattice /app/data" in runtime
+    assert "chown nodvard-deck:nodvard-deck /app/data" in runtime
     assert "chmod 700 /app/data" in runtime
     assert "HEALTHCHECK " in runtime
     assert "COPY --chmod=755 deploy/migrate-data.sh /usr/local/bin/migrate-data" in runtime

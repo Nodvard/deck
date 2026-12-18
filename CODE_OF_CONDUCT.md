@@ -1,9 +1,8 @@
 # Code of Conduct
 
-## Our pledge
+## Participation
 
-We want Nodvard Deck to be a friendly place for everyone, regardless of experience, background
-or identity. We pledge to make participation in this project a harassment-free experience.
+Discussions and issue reports are open to everyone, regardless of experience, background or identity.
 
 ## Expected behavior
 
@@ -20,11 +19,10 @@ or identity. We pledge to make participation in this project a harassment-free e
 
 ## Enforcement
 
-Maintainers may remove, edit or reject comments, commits, code, issues and other
-contributions that do not follow this code of conduct, and may temporarily or permanently
-ban contributors for behavior they deem harmful.
+The maintainer may remove comments or issues that violate these rules and may temporarily
+or permanently exclude participants who harass others or disrupt discussions.
 
-Report unacceptable behavior to the maintainers by e-mail to
+Report unacceptable behavior to the maintainer by e-mail to
 **kontakt@nodvard.com**.
 Reports are handled confidentially.
 

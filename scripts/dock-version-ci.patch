@@ -1,0 +1,135 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -81,25 +81,27 @@
+   # gebaut, damit die Compose-Datei genau dieses Image startet und nichts zieht.
+   dock-image:
+     runs-on: ubuntu-latest
++    env:
++      NODVARD_DOCK_VERSION: ci
+     steps:
+       - uses: actions/checkout@v4
+       - name: Image bauen
+-        run: docker build -f deploy/Dockerfile --build-arg NODVARD_DECK_EXTENSIONS=docker --build-arg EDITION=dock -t ghcr.io/nodvard/dock:latest .
++        run: docker build -f deploy/Dockerfile --build-arg NODVARD_DECK_EXTENSIONS=docker --build-arg EDITION=dock -t ghcr.io/nodvard/dock:ci .
+       - name: Nur das Modul docker im Image
+         run: |
+-          found="$(docker run --rm --entrypoint sh ghcr.io/nodvard/dock:latest -c 'cd /app/extensions && ls -d */ | tr -d / | tr "\n" " "')"
++          found="$(docker run --rm --entrypoint sh ghcr.io/nodvard/dock:ci -c 'cd /app/extensions && ls -d */ | tr -d / | tr "\n" " "')"
+           if [ "$found" != "_shared docker " ]; then
+             echo "Im Image liegen andere Module: $found" >&2
+             exit 1
+           fi
+-          if docker run --rm --entrypoint sh ghcr.io/nodvard/dock:latest -c 'command -v tesseract'; then
++          if docker run --rm --entrypoint sh ghcr.io/nodvard/dock:ci -c 'command -v tesseract'; then
+             echo "Tesseract gehört nur zum Modul documents." >&2
+             exit 1
+           fi
+       - name: Start mit der Compose-Datei
+         working-directory: deploy/nodvard-dock
+         run: |
+-          docker compose up -d
++          docker compose up -d --pull never
+           for i in $(seq 1 60); do
+             curl -fsS http://127.0.0.1:8080/api/v1/health 2>/dev/null | grep -q '"status":"ok"' && break
+             if [ "$i" = 60 ]; then
+@@ -148,7 +150,7 @@
+       # nur in der Zusammenfassung; er schwankt mit dem Runner und taugt nicht als Grenze.
+       - name: Größe unter 350 MB, Speicher nach dem Start
+         run: |
+-          out="$(docker run --rm --network none --cap-drop ALL --cap-add DAC_READ_SEARCH --entrypoint du ghcr.io/nodvard/dock:latest -sxb /)"
++          out="$(docker run --rm --network none --cap-drop ALL --cap-add DAC_READ_SEARCH --entrypoint du ghcr.io/nodvard/dock:ci -sxb /)"
+           size="${out%%[[:space:]]*}"
+           case "$size" in
+             ''|*[!0-9]*) echo "Größe des Images nicht messbar: $out" >&2; exit 1 ;;
+diff --git a/backend/tests/test_deploy_dock.py b/backend/tests/test_deploy_dock.py
+--- a/backend/tests/test_deploy_dock.py
++++ b/backend/tests/test_deploy_dock.py
+@@ -33,7 +33,9 @@
+     data = _load(COMPOSE)
+     assert list(data["services"]) == ["nodvard-dock"]
+     service = _service()
+-    assert service["image"] == "ghcr.io/nodvard/dock:latest"
++    from nodvard_deck.version import __version__
++
++    assert service["image"] == f"ghcr.io/nodvard/dock:${{NODVARD_DOCK_VERSION:-{__version__}}}"
+     assert "build" not in service
+     assert service["restart"] == "unless-stopped"
+ 
+@@ -66,9 +68,12 @@
+ 
+ 
+ def test_header_explains_the_three_steps():
++    from nodvard_deck.version import __version__
++
+     head = "\n".join(COMPOSE.read_text(encoding="utf-8").splitlines()[:12])
+     assert head.startswith("# Nodvard Dock")
+-    assert f"curl -fsSL -o compose.yml {RAW_URL}" in head
++    tagged_url = f"https://raw.githubusercontent.com/nodvard/deck/v{__version__}/deploy/nodvard-dock/compose.yml"
++    assert f"curl -fsSL -o compose.yml {tagged_url}" in head
+     assert "docker compose up -d" in head
+     assert "docker compose logs nodvard-dock" in head
+     assert "NODVARD_DOCK_PORT" in head
+@@ -142,8 +147,12 @@
+ def test_ci_job_starts_the_image_of_this_file():
+     job = _load(CI)["jobs"]["dock-image"]
+     runs = "\n".join(step.get("run", "") for step in job["steps"])
+-    assert f"--build-arg NODVARD_DECK_EXTENSIONS=docker --build-arg EDITION=dock -t {_service()['image']} ." in runs
+-    assert any(step.get("working-directory") == "deploy/nodvard-dock" for step in job["steps"])
++    tag = job["env"]["NODVARD_DOCK_VERSION"]
++    image = re.sub(r"\$\{NODVARD_DOCK_VERSION:-[^}]+\}", tag, _service()["image"])
++    assert f"--build-arg NODVARD_DECK_EXTENSIONS=docker --build-arg EDITION=dock -t {image} ." in runs
++    start, = [step for step in job["steps"] if "docker compose up" in step.get("run", "")]
++    assert start["working-directory"] == "deploy/nodvard-dock"
++    assert "docker compose up -d --pull never" in start["run"].splitlines()
+ 
+ 
+ def _config(tmp_path, env=None):
+@@ -163,9 +172,15 @@
+ 
+ 
+ @pytest.mark.skipif(shutil.which("docker") is None, reason="docker wird gebraucht")
+-@pytest.mark.parametrize(("env", "port"), [({}, "8080"), ({"NODVARD_DOCK_PORT": "9100"}, "9100")])
++@pytest.mark.parametrize(("env", "port"), [
++    ({}, "8080"),
++    ({"NODVARD_DOCK_PORT": "9100", "NODVARD_DOCK_VERSION": "ci"}, "9100"),
++])
+ def test_docker_compose_accepts_the_file_alone(tmp_path, env, port):
++    from nodvard_deck.version import __version__
++
+     config = _config(tmp_path, env)
+     service = config["services"]["nodvard-dock"]
++    assert service["image"] == f"ghcr.io/nodvard/dock:{env.get('NODVARD_DOCK_VERSION', __version__)}"
+     assert service["ports"][0]["published"] == port and service["ports"][0]["target"] == 8080
+     assert config["volumes"]["nodvard_dock_data"]["name"] == "nodvard-dock-data"
+diff --git a/backend/tests/test_release_workflow.py b/backend/tests/test_release_workflow.py
+--- a/backend/tests/test_release_workflow.py
++++ b/backend/tests/test_release_workflow.py
+@@ -803,6 +803,8 @@
+ 
+ 
+ def test_dock_image_name_sits_next_to_the_dashboard_name():
++    from nodvard_deck.version import __version__
++
+     yaml = pytest.importorskip("yaml")
+     env = _workflow()["env"]
+     assert env["DOCK_IMAGE_NAME"] == "ghcr.io/nodvard/dock"
+@@ -811,7 +813,7 @@
+     _, meta = _dock_step("docker/metadata-action")
+     assert meta["with"]["images"] == "${{ env.DOCK_IMAGE_NAME }}"
+     compose = yaml.safe_load(DOCK_COMPOSE.read_text(encoding="utf-8"))
+-    assert compose["services"]["nodvard-dock"]["image"] == env["DOCK_IMAGE_NAME"] + ":latest"
++    assert compose["services"]["nodvard-dock"]["image"] == f"{env['DOCK_IMAGE_NAME']}:${{NODVARD_DOCK_VERSION:-{__version__}}}"
+ 
+ 
+ def test_dock_image_waits_for_the_dashboard_image():
+@@ -840,7 +842,8 @@
+         "NODVARD_DECK_EXTENSIONS": "docker",
+     }
+     ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+-    assert "--build-arg NODVARD_DECK_EXTENSIONS=docker --build-arg EDITION=dock -t ghcr.io/nodvard/dock:latest" in ci
++    ci_tag = pytest.importorskip("yaml").safe_load(ci)["jobs"]["dock-image"]["env"]["NODVARD_DOCK_VERSION"]
++    assert f"--build-arg NODVARD_DECK_EXTENSIONS=docker --build-arg EDITION=dock -t ghcr.io/nodvard/dock:{ci_tag} ." in ci
+ 
+ 
+ def test_dock_image_reads_the_dashboard_cache_but_writes_its_own():

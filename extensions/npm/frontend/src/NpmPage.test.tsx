@@ -104,11 +104,36 @@ describe("Seite „Nginx Proxy Manager“", () => {
     expect(screen.getByTestId("host-2").className).toContain("bg-amber");
     expect(screen.getByTestId("host-3").className).toContain("bg-red");
     expect(screen.getByTestId("host-1").className).not.toContain("bg-");
+    expect(screen.getByText("Laufen bald ab")).toBeInTheDocument();
+    expect(screen.getByText("Abgelaufen")).toBeInTheDocument();
 
     const urgent = within(screen.getByTestId("urgent-certificates"));
     expect(urgent.getByText("Altes Zertifikat")).toBeInTheDocument();
     expect(urgent.getByText("abgelaufen · seit 3 Tagen")).toBeInTheDocument();
     expect(urgent.queryByText("cloud.home.example")).not.toBeInTheDocument();
+  });
+
+  it("zeigt Proxy-Hosts und den Grund für die fehlende Zertifikatsprüfung", async () => {
+    const message = "Nginx Proxy Manager hat mehr als 1000 Zertifikate geliefert.";
+    const calls: Call[] = [];
+    const npm: NpmStatus = {
+      ...NPM,
+      certificate_error: message,
+      hosts: NPM.hosts.map((host) => ({ ...host, certificate: null })),
+      certificates: [],
+      summary: { hosts: 3, hosts_enabled: 2, certificates: 0, certificates_warn: 0, certificates_expired: 0 },
+      proxy_summary: { hosts: 3, hosts_enabled: 2 },
+    };
+    vi.stubGlobal("fetch", mockFetch(calls, { npm }));
+    render(<NpmPage />);
+
+    const host = within(await screen.findByTestId("host-2"));
+    expect(host.getByText("Zertifikat nicht geprüft")).toBeInTheDocument();
+    expect(screen.getByText(message)).toBeInTheDocument();
+    expect(screen.getByText("2 / 3")).toBeInTheDocument();
+    expect(screen.queryByText("Laufen bald ab")).not.toBeInTheDocument();
+    expect(screen.queryByText("Abgelaufen")).not.toBeInTheDocument();
+    expect(calls.some(({ url }) => url.endsWith("/ext/npm/address-check"))).toBe(true);
   });
 
   it.each([
@@ -159,6 +184,22 @@ describe("Seite „Nginx Proxy Manager“", () => {
     expect(host.getByText("gültig bis 01.12.2026")).toBeInTheDocument();
     expect(host.queryByText(/abgelaufen|läuft bald ab/)).not.toBeInTheDocument();
     expect(screen.queryByTestId("cert-11")).not.toBeInTheDocument();
+  });
+
+  it("verspricht für ein kurzes gültiges Zertifikat keine feste Restlaufzeit", async () => {
+    const certificate = { ...CERT_OK, days_left: 5, days_text: "noch 5 Tage" };
+    const npm = {
+      ...NPM,
+      certificates: [certificate],
+      hosts: [{ ...NPM.hosts[0], certificate }],
+      summary: { hosts: 1, hosts_enabled: 1, certificates: 1, certificates_warn: 0, certificates_expired: 0 },
+    };
+    vi.stubGlobal("fetch", mockFetch([], { npm }));
+    render(<NpmPage />);
+
+    await screen.findByTestId("host-1");
+    expect(screen.queryAllByText(/14 Tage/)).toHaveLength(0);
+    expect(screen.getByText("Aktuell gibt es keine Ablaufwarnungen.")).toBeInTheDocument();
   });
 
   it("Ausschalten eines Proxy-Hosts warnt, dass die Seite offline geht, und wartet ohne Recht auf Freigabe", async () => {

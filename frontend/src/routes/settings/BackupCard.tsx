@@ -138,7 +138,7 @@ export function BackupCard(): JSX.Element {
         <p className="mb-4 text-sm text-white/55">Sicherungen einrichten, herunterladen oder löschen kann nur der Inhaber (Owner) dieser Installation.</p>
       )}
 
-      <KeySection overview={overview} isOwner={isOwner} onChanged={reload} />
+      <KeySection overview={overview} isOwner={isOwner} twoFactor={twoFactor} onChanged={reload} />
       {isOwner && <ScheduleSection overview={overview} onSaved={setOverview} />}
       <StorageHint overview={overview} />
       <BackupList overview={overview} isOwner={isOwner} twoFactor={twoFactor} onChanged={reload} />
@@ -151,36 +151,55 @@ export function BackupCard(): JSX.Element {
 // Sicherungspasswort
 // ---------------------------------------------------------------------------
 
-function KeySection({ overview, isOwner, onChanged }: { overview: BackupOverview; isOwner: boolean; onChanged: () => Promise<void> }) {
+function KeySection({ overview, isOwner, twoFactor, onChanged }: {
+  overview: BackupOverview; isOwner: boolean; twoFactor: boolean; onChanged: () => Promise<void>;
+}) {
   const [open, setOpen] = useState(false);
   const [password, setPassword] = useState("");
   const [repeat, setRepeat] = useState("");
   const [accountPassword, setAccountPassword] = useState("");
+  const [code, setCode] = useState("");
+  const [askedForCode, setAskedForCode] = useState(false);
   const [understood, setUnderstood] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
   const [result, setResult] = useState<KeyResult | null>(null);
+  const dismissed = useRef(false);
   const min = overview.limits.password_min_length;
   const problem = newPasswordProblem(password, repeat, min);
+  const needsCode = twoFactor || askedForCode;
+  const ready = !problem && understood && !!accountPassword && (!needsCode || !!code.trim()) && !busy;
 
   function clear() {
     setPassword("");
     setRepeat("");
     setAccountPassword("");
+    setCode("");
     setUnderstood(false);
   }
 
   async function submit() {
+    const current = accountPassword;
+    const totp = code.trim();
+    dismissed.current = false;
+    setAccountPassword("");
+    setCode("");
     setBusy(true);
     setNotice(null);
     try {
-      const out = await api.put<KeyResult>("/system/backups/key", { current_password: accountPassword, password });
+      const out = await api.put<KeyResult>("/system/backups/key", {
+        current_password: current, password, ...(totp ? { totp_code: totp } : {}),
+      });
       clear();
       setOpen(false);
       setResult(out);
       await onChanged();
     } catch (err) {
-      setAccountPassword("");
+      if (dismissed.current) return;
+      if (isTotpMissing(err) || isTotpRejected(err)) {
+        setAskedForCode(true);
+        setAccountPassword(current);
+      }
       setNotice({ kind: "error", text: errorText(err) });
     } finally {
       setBusy(false);
@@ -213,7 +232,7 @@ function KeySection({ overview, isOwner, onChanged }: { overview: BackupOverview
       {isOwner && open && (
         <form
           className="mt-3 space-y-3 rounded-lg border border-white/10 bg-black/20 p-4"
-          onSubmit={(e) => { e.preventDefault(); if (!problem && understood && accountPassword) void submit(); }}
+          onSubmit={(e) => { e.preventDefault(); if (ready) void submit(); }}
         >
           <div role="note" className="flex gap-2 rounded-lg border border-amber-400/40 bg-amber-400/10 px-3 py-2 text-sm text-amber-100">
             <AlertTriangle size={16} className="mt-0.5 flex-none" />
@@ -247,9 +266,15 @@ function KeySection({ overview, isOwner, onChanged }: { overview: BackupOverview
             <input type="password" autoComplete="current-password" value={accountPassword} onChange={(e) => setAccountPassword(e.target.value)}
               aria-label="Anmeldepasswort zur Bestätigung" className={inputClass} />
           </Field>
+          {needsCode && <SecondFactorField value={code} onChange={setCode} allowRecovery={false} />}
           <div className="flex flex-wrap justify-end gap-2">
-            <Button variant="ghost" onClick={() => { clear(); setOpen(false); setNotice(null); }}>Abbrechen</Button>
-            <Button type="submit" variant="primary" busy={busy} disabled={Boolean(problem) || !understood || !accountPassword}>
+            <Button variant="ghost" onClick={() => {
+              dismissed.current = true;
+              clear();
+              setOpen(false);
+              setNotice(null);
+            }}>Abbrechen</Button>
+            <Button type="submit" variant="primary" busy={busy} disabled={!ready}>
               Passwort festlegen
             </Button>
           </div>

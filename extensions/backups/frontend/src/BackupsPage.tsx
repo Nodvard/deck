@@ -12,7 +12,7 @@ import { authedFetch, authedFetchConfirmed, errorFromBody, errorText } from "../
 import { CertificateStatus, ConnectionCertificate } from "../../../_shared/frontend/src/certificate";
 import { dropConnectionToken } from "../../../_shared/frontend/src/connectionToken";
 import { useUnmountSignal } from "../../../_shared/frontend/src/lifecycle";
-import { errorMessage, fetchJson, LoadError } from "../../../_shared/frontend/src/loadError";
+import { errorMessage, fetchJson, LoadError, UNREADABLE_ANSWER_TEXT } from "../../../_shared/frontend/src/loadError";
 import { useUrlParams } from "../../../_shared/frontend/src/location";
 import { deck } from "../../../_shared/frontend/src/deck";
 
@@ -49,6 +49,7 @@ interface JobOut {
   schedule: string | null;
   enabled: boolean;
   last_status: string;
+  coverage_note?: string | null;
   last_run_at: number | null;
   next_run_at?: number | null;
   retention?: string | null;
@@ -59,6 +60,7 @@ interface JobOut {
 interface InventoryEntry {
   connection: string;
   vmid: string;
+  read_only?: boolean;
   count: number;
   total_size: number;
   newest_at: number | null;
@@ -67,6 +69,10 @@ interface InventoryEntry {
 }
 
 type Inventory = Map<string, InventoryEntry>;
+
+function inventoryKey(row: Pick<InventoryEntry, "connection" | "vmid" | "read_only">): string {
+  return JSON.stringify([row.connection, row.vmid, row.read_only === true]);
+}
 
 interface OrphanEntry extends InventoryEntry {
   kind: string | null;
@@ -88,7 +94,7 @@ function useInventory(): { inventory: Inventory | null; orphans: OrphanEntry[]; 
     setError(null);
     fetchJson<{ guests: InventoryEntry[]; orphans?: OrphanEntry[] }>("/ext/backups/inventory")
       .then((body) => {
-        setInventory(new Map((body.guests ?? []).map((g) => [`${g.connection}/${g.vmid}`, g])));
+        setInventory(new Map((body.guests ?? []).map((g) => [inventoryKey(g), g])));
         setOrphans(body.orphans ?? []);
       })
       .catch((err: unknown) => setError(errorMessage(err)));
@@ -109,6 +115,8 @@ function inventoryText(entry: InventoryEntry | undefined): string {
 interface UnprotectedGuest {
   connection: string;
   vmid: string;
+  display_vmid?: string;
+  read_only?: boolean;
   name: string;
   host_id: string | null;
   kind: string;
@@ -116,7 +124,7 @@ interface UnprotectedGuest {
   note?: string | null;
 }
 
-/** Neuer Backup-Job für einen ungesicherten Gast, über das Gate mit niedrigem Risiko. */
+/** Neuer Backup-Job mit eigener Aufbewahrung für einen ungesicherten Gast. */
 function NewJobForm({ guest, defaultStorage, onDone }: { guest: UnprotectedGuest; defaultStorage: string; onDone: (message: string | null) => void }): JSX.Element {
   const unmountSignal = useUnmountSignal();
   const [schedule, setSchedule] = useState("sun 02:00");
@@ -125,15 +133,21 @@ function NewJobForm({ guest, defaultStorage, onDone }: { guest: UnprotectedGuest
   const [busy, setBusy] = useState(false);
 
   async function create() {
+    const signal = unmountSignal();
     setBusy(true);
     try {
+      const confirmed = await deck().confirmDialog(
+        `Backup-Job für „${guest.name}“ anlegen? Nach der Aufbewahrungsregel können beim nächsten erfolgreichen Lauf ältere Sicherungen dieses Gasts auf „${storage}“ gelöscht werden, auch manuelle und die anderer Jobs.`,
+        { danger: true, confirmLabel: "Anlegen" },
+      );
+      if (!confirmed || signal.aborted) return;
       const res = await postWithSpaceCheck(`/ext/backups/unprotected/${encodeURIComponent(guest.connection)}/${guest.vmid}/job`, {
         values: { schedule, storage, "keep-last": keepLast },
       });
       if (res === null) return;
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(errorFromBody(body, res.status));
-      const { action, approved } = await settleAction(body, { signal: unmountSignal() });
+      const { action, approved } = await settleAction(body, { signal });
       if (approved) {
         onDone(
           action.status === "succeeded" ? action.result?.output ?? "Angelegt."
@@ -229,8 +243,8 @@ function UnprotectedSection({ inventory, defaultStorage = "", onChanged }: { inv
   const accepted = data.guests.filter((g) => g.acknowledged);
   const line = (g: UnprotectedGuest) => (
     <>
-      {g.name} <span className="opacity-60">· {g.kind} {g.vmid} · {g.connection}</span>
-      {inventory && <span className="opacity-60"> · {inventoryText(inventory.get(`${g.connection}/${g.vmid}`))}</span>}
+      {g.name} <span className="opacity-60">· {g.kind} {g.display_vmid ?? g.vmid} · {g.connection}</span>
+      {inventory && <span className="opacity-60"> · {inventoryText(inventory.get(inventoryKey(g)))}</span>}
     </>
   );
   return (
@@ -242,26 +256,26 @@ function UnprotectedSection({ inventory, defaultStorage = "", onChanged }: { inv
       <p className="mb-2 text-xs opacity-70">Diese Gäste sichert kein Backup-Job in Proxmox. Geht die Disk verloren, sind sie weg.</p>
       <ul className="space-y-0.5 text-sm">
         {open.map((g) => (
-          <li key={`${g.connection}-${g.vmid}`}>
+          <li key={inventoryKey(g)}>
             {line(g)}
-            {canDecide && (
+            {canDecide && !g.read_only && (
               <button type="button" onClick={() => setCreating(creating === `${g.connection}-${g.vmid}` ? null : `${g.connection}-${g.vmid}`)}
                 className="ml-2 rounded bg-emerald-500/20 px-1.5 py-0.5 text-xs text-emerald-300 hover:bg-emerald-500/30">
                 Job anlegen
               </button>
             )}
-            {canDecide && (
+            {canDecide && !g.read_only && (
               <button type="button" onClick={() => void acknowledge(g)} className="ml-2 px-1.5 py-0.5 text-xs border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition">
                 Bewusst so lassen
               </button>
             )}
-            {inventory && canRestore(inventory.get(`${g.connection}/${g.vmid}`)) && (
+            {!g.read_only && inventory && canRestore(inventory.get(inventoryKey(g))) && (
               <RestoreButton
                 open={restoring === `${g.connection}-${g.vmid}`}
                 onClick={() => setRestoring(restoring === `${g.connection}-${g.vmid}` ? null : `${g.connection}-${g.vmid}`)}
               />
             )}
-            {restoring === `${g.connection}-${g.vmid}` && (
+            {!g.read_only && restoring === `${g.connection}-${g.vmid}` && (
               <div className="my-1">
                 <RestoreCopyPanel target={{ connection: g.connection, vmid: g.vmid, name: g.name }} onDone={(text) => {
                   setRestoring(null);
@@ -269,7 +283,7 @@ function UnprotectedSection({ inventory, defaultStorage = "", onChanged }: { inv
                 }} />
               </div>
             )}
-            {creating === `${g.connection}-${g.vmid}` && (
+            {!g.read_only && creating === `${g.connection}-${g.vmid}` && (
               <NewJobForm guest={g} defaultStorage={defaultStorage} onDone={(text) => {
                 setCreating(null);
                 if (text) {
@@ -287,10 +301,10 @@ function UnprotectedSection({ inventory, defaultStorage = "", onChanged }: { inv
           <p className="text-xs font-medium opacity-60">Bewusst ohne Backup ({accepted.length}) – warnt nicht auf dem Dashboard</p>
           <ul className="space-y-0.5 text-xs opacity-70">
             {accepted.map((g) => (
-              <li key={`${g.connection}-${g.vmid}`}>
+              <li key={inventoryKey(g)}>
                 {line(g)}
                 {g.note ? <span className="italic"> · „{g.note}“</span> : null}
-                {canDecide && (
+                {canDecide && !g.read_only && (
                   <button
                     type="button"
                     onClick={() => void setAcknowledged(g, { method: "DELETE" })}
@@ -315,14 +329,19 @@ function UnprotectedSection({ inventory, defaultStorage = "", onChanged }: { inv
 }
 
 interface HistoryEntry {
+  coverage_note?: string | null;
   upid: string;
   node: string | null;
   status: string;
   started_at: number | null;
   finished_at: number | null;
+  log_unchecked?: boolean;
+  log_readable?: boolean;
   /** Geklappt, aber mit so vielen Warnungen (`status` ist dann "ok"). */
   warnings?: number;
 }
+
+const GROUP_LOG_UNREADABLE = "Das Sammelprotokoll ließ sich nicht lesen.";
 
 function historyLabel(h: HistoryEntry): string {
   if (h.status === "ok" && h.warnings) return "OK, mit Warnungen";
@@ -754,6 +773,14 @@ function JobEditForm({ job, guests, onDone }: { job: JobOut; guests: string[]; o
   );
 }
 
+async function fetchHistory(jobRef: string, upid?: string) {
+  const query = upid === undefined ? "" : `?upid=${encodeURIComponent(upid)}`;
+  const response = await authedFetch(`/ext/backups/jobs/${encodeURIComponent(jobRef)}/history${query}`);
+  if (!response.ok) throw new Error(await errorText(response));
+  const entries = await response.json().catch(() => { throw new Error(UNREADABLE_ANSWER_TEXT); });
+  return { entries: entries as HistoryEntry[], note: response.headers.get("X-Deck-Coverage") };
+}
+
 export function BackupsPage(): JSX.Element {
   const unmountSignal = useUnmountSignal();
   // Sprung von der Server-Seite des Kerns (`?host=`): nur die Jobs dieses Hosts. Der Filter
@@ -767,9 +794,10 @@ export function BackupsPage(): JSX.Element {
   // `null`: wird geladen. Scheitert das Laden, steht der Grund da statt "Keine Läufe bekannt.".
   const [history, setHistory] = useState<HistoryEntry[] | null>([]);
   const [historyError, setHistoryError] = useState<string | null>(null);
+  const [historyNote, setHistoryNote] = useState<string | null>(null);
   const expandedRef = useRef<string | null>(null);
-  // Für welchen fehlgeschlagenen Lauf der Grund gezeigt wird (null: der neueste).
-  const [causeFor, setCauseFor] = useState<string | null>(null);
+  const [selectedRun, setSelectedRun] = useState<{ upid: string; checkGroup: boolean } | null>(null);
+  const [groupLogError, setGroupLogError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
@@ -791,13 +819,32 @@ export function BackupsPage(): JSX.Element {
     load();
   }, [load]);
 
+  useEffect(() => {
+    if (!expanded || !selectedRun?.checkGroup) return;
+    const { upid } = selectedRun;
+    let active = true;
+    fetchHistory(expanded, upid)
+      .then(({ entries: [run], note }) => {
+        if (!active) return;
+        if (!run) throw new Error(note ?? "Der Lauf ist nicht mehr verfügbar.");
+        setHistory((entries) => entries?.map((entry) => entry.upid === upid ? run : entry) ?? null);
+        if (run.log_readable === false) throw new Error(GROUP_LOG_UNREADABLE);
+        if (run.status === "failed") setSelectedRun({ upid, checkGroup: false });
+      })
+      .catch((err: unknown) => {
+        if (active) setGroupLogError(errorMessage(err));
+      });
+    return () => { active = false; };
+  }, [expanded, selectedRun]);
+
   async function toggleHistory(job: JobOut) {
     if (expanded === job.job_ref) {
       setExpanded(null);
       return;
     }
     setExpanded(job.job_ref);
-    setCauseFor(null);
+    setSelectedRun(null);
+    setGroupLogError(null);
     await loadHistory(job.job_ref);
   }
 
@@ -805,9 +852,13 @@ export function BackupsPage(): JSX.Element {
     expandedRef.current = jobRef;
     setHistory(null);
     setHistoryError(null);
+    setHistoryNote(null);
     try {
-      const entries = await fetchJson<HistoryEntry[]>(`/ext/backups/jobs/${encodeURIComponent(jobRef)}/history`);
-      if (expandedRef.current === jobRef) setHistory(entries);
+      const { entries, note } = await fetchHistory(jobRef);
+      if (expandedRef.current === jobRef) {
+        setHistory(entries);
+        setHistoryNote(note);
+      }
     } catch (err) {
       // Inzwischen einen anderen Job aufgeklappt: diese Antwort gehört nicht mehr zur Anzeige.
       if (expandedRef.current === jobRef) {
@@ -927,10 +978,11 @@ export function BackupsPage(): JSX.Element {
                     <span className={`rounded border px-1.5 py-0.5 text-xs ${STATUS_CLASS[job.last_status] ?? STATUS_CLASS.unknown}`}>
                       {STATUS_LABEL[job.last_status] ?? job.last_status}
                     </span>
+                    {job.coverage_note && <div className="text-xs text-amber-300">{job.coverage_note}</div>}
                   </td>
                   <td data-label="Letzter Lauf" role="cell" className={`${CARD_CELL} min-w-0 [overflow-wrap:anywhere] py-1 sm:py-1.5 opacity-70`}>{formatEpoch(job.last_run_at)}</td>
                   <td data-label="Vorhanden" role="cell" className={`${CARD_CELL} min-w-0 [overflow-wrap:anywhere] py-1 sm:py-1.5 text-xs opacity-70`} data-testid={`inventory-${job.job_ref}`}>
-                    {inventory ? inventoryText(inventory.get(`${job.connection}/${job.vmid}`)) : inventoryError ? "gerade nicht lesbar" : "…"}
+                    {inventory ? inventoryText(inventory.get(inventoryKey(job))) : inventoryError ? "gerade nicht lesbar" : "…"}
                   </td>
                   <td role="cell" className={`${CARD_CELL_PLAIN} min-w-0 [overflow-wrap:anywhere] py-1 sm:py-1.5`}>
                     <div className="flex flex-wrap gap-1.5">
@@ -957,7 +1009,7 @@ export function BackupsPage(): JSX.Element {
                           Job bearbeiten
                         </button>
                       )}
-                      {!job.read_only && inventory && canRestore(inventory.get(`${job.connection}/${job.vmid}`)) && (
+                      {!job.read_only && inventory && canRestore(inventory.get(inventoryKey(job))) && (
                         <button type="button" onClick={() => setRestoring(restoring === job.job_ref ? null : job.job_ref)}
                           className="px-2 py-1 text-xs border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] rounded-lg transition">
                           {restoring === job.job_ref ? "Wiederherstellen schließen" : "Als Kopie wiederherstellen"}
@@ -996,31 +1048,51 @@ export function BackupsPage(): JSX.Element {
                 {expanded === job.job_ref && (
                   <tr role="row" className={CARD_ROW}>
                     <td role="cell" colSpan={7} className={`${CARD_CELL_PLAIN} min-w-0 [overflow-wrap:anywhere] bg-black/20 sm:py-2`}>
-                      {(job.last_status === "failed" || causeFor) && (
-                        <FailureCause key={causeFor ?? "neuester"} jobRef={job.job_ref} upid={causeFor} />
+                      {!selectedRun?.checkGroup && (job.last_status === "failed" || selectedRun) && (
+                        <FailureCause key={selectedRun?.upid ?? "neuester"} jobRef={job.job_ref} upid={selectedRun?.upid} />
                       )}
                       {historyError && (
                         <LoadError compact what="Die Liste der Läufe" error={historyError} onRetry={() => void loadHistory(job.job_ref)} />
                       )}
                       <ul className="text-xs opacity-80">
+                        {historyNote && <li className="text-amber-300">{historyNote}</li>}
                         {history === null && <li>Lade …</li>}
-                        {!historyError && history?.length === 0 && <li>Keine Läufe bekannt.</li>}
-                        {(history ?? []).map((h) => (
-                          <li key={h.upid}>
-                            {formatEpoch(h.started_at)} – {historyLabel(h)} ({h.node ?? "?"})
-                            {h.status === "failed" && (
-                              <button
-                                type="button"
-                                onClick={() => setCauseFor(h.upid)}
-                                aria-label={`Warum ist der Lauf vom ${formatEpoch(h.started_at)} fehlgeschlagen?`}
-                                aria-pressed={causeFor === h.upid}
-                                className="ml-2 rounded bg-white/10 px-1.5 py-0.5 hover:bg-white/20"
-                              >
-                                Warum?
-                              </button>
-                            )}
-                          </li>
-                        ))}
+                        {!historyError && !historyNote && history?.length === 0 && <li>Keine Läufe bekannt.</li>}
+                        {(history ?? []).map((h) => {
+                          const selected = selectedRun?.upid === h.upid;
+                          const groupSelected = selected && selectedRun.checkGroup;
+                          const checkGroup = h.log_unchecked === true || h.log_readable === false;
+                          const checking = groupSelected && checkGroup && !groupLogError;
+                          const started = formatEpoch(h.started_at);
+                          return (
+                            <li key={h.upid}>
+                              {started} – {historyLabel(h)} ({h.node ?? "?"})
+                              {h.coverage_note && <span className="ml-2 text-amber-300">{h.coverage_note}</span>}
+                              {(h.status === "failed" || checkGroup) && (
+                                <button
+                                  type="button"
+                                  disabled={checking}
+                                  onClick={() => {
+                                    setGroupLogError(null);
+                                    setSelectedRun({ upid: h.upid, checkGroup });
+                                  }}
+                                  aria-label={checkGroup
+                                    ? `Sammelprotokoll prüfen (Lauf vom ${started})`
+                                    : `Warum ist der Lauf vom ${started} fehlgeschlagen?`}
+                                  aria-pressed={selected}
+                                  className="ml-2 rounded bg-white/10 px-1.5 py-0.5 hover:bg-white/20"
+                                >
+                                  {checking ? "Prüfe …" : checkGroup ? "Sammelprotokoll prüfen" : "Warum?"}
+                                </button>
+                              )}
+                              {groupSelected && groupLogError && <p role="alert" className="text-red-300">{groupLogError}</p>}
+                              {!groupSelected && h.log_readable === false && <p>{GROUP_LOG_UNREADABLE}</p>}
+                              {h.log_readable === true && h.status === "job_error" && !h.coverage_note && (
+                                <p>In den gelesenen Protokollzeilen steht kein Ergebnis für diesen Gast.</p>
+                              )}
+                            </li>
+                          );
+                        })}
                       </ul>
                     </td>
                   </tr>

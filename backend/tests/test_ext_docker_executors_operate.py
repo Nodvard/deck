@@ -1,15 +1,17 @@
 from __future__ import annotations
 
+import json
 import re
 import sys
 from unittest.mock import AsyncMock
 
+import docker_stack_fakes as fakes
 import pytest
-from docker_stack_fakes import EXT_DIR, docker_on  # noqa: F401 - Fixture
+from docker_stack_fakes import EXT_DIR, result
+from nodvard_deck.models import AuditEntry
 from sqlalchemy import select
 
-from nodvard_deck.models import AuditEntry
-
+docker_on = fakes.docker_on
 FOLDER = "/opt/stacks/shop"
 ADOPT = {"working_dir": FOLDER, "config_files": [f"{FOLDER}/compose.yaml"]}
 
@@ -122,6 +124,7 @@ EVERY_ACTION = {
     "docker.stack_git_apply": {"project": "shop"},
     "docker.stack_git_rollback": {"project": "shop"},
     "docker.stack_git_restart": {"project": "shop", "services": ["web"]},
+    "docker.compose_install": {"command": "sudo -n apt-get install -y docker-compose-plugin"},
 }
 HELPER_VERBS = {"container.start", "container.stop", "container.restart"}
 MODES = {"nur-bedienen": ["docker-bedienen"], "ohne-markierung": ["nas"]}
@@ -198,12 +201,39 @@ async def test_a_server_that_is_no_docker_server_anymore_runs_nothing(client, db
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("verb", ["start", "stop", "restart"])
-async def test_starting_and_stopping_still_go_through_the_helper(client, db_session, docker_on, verb):
-    action_id = await _propose(client, docker_on, f"container.{verb}", {"container": "shop-web-1"})
+async def test_starting_and_stopping_still_go_through_the_helper(client, db_session, docker_on, monkeypatch, verb):
+    from nodvard_deck_ext_docker import capabilities
+
+    name, container_id = "shop-web-1", "a" * 64
+    helper = "sudo -n /usr/local/lib/nodvard-deck/docker-root"
+    if verb == "stop":
+        monkeypatch.setattr(capabilities, "_own_container_identity", lambda: ("b" * 64, True))
+        responses = {
+            f"{helper} id {name}": container_id + "\n",
+            f"{helper} version": "7\n",
+            f"{helper} inspect {container_id}": json.dumps([{
+                "Id": container_id,
+                "Config": {"Image": "nginx:1.27", "Labels": {"org.opencontainers.image.title": None}},
+            }]),
+            f"{helper} stop-id {container_id}": container_id + "\n",
+        }
+    else:
+        responses = {
+            f"{helper} {verb} {name}": name + "\n",
+            f"{helper} state {name}": json.dumps({"name": f"/{name}", "status": "running", "health": "healthy"}) + "\n",
+        }
+
+    async def run(host, command, timeout_s=60):
+        docker_on.exec.calls.append(command)
+        return result(responses[command])
+
+    action_id = await _propose(client, docker_on, f"container.{verb}", {"container": name})
     await _tags(db_session, docker_on.host, ["docker-bedienen"])
-    await _approve(client, docker_on, action_id)
-    calls = docker_on.exec.calls
-    assert calls and all(call.startswith("sudo -n ") and call.endswith(" shop-web-1") for call in calls), calls
+    monkeypatch.setattr(docker_on.handle, "run", run)
+    done = await _approve(client, docker_on, action_id)
+    assert done["status"] == "succeeded", done
+    assert docker_on.exec.calls == list(responses)
+    assert docker_on.exec.argv_calls == []
 
 
 @pytest.mark.asyncio

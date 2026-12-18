@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..core.timezone import get_timezone
 from ..db import utcnow
 from ..db.session import session_scope
-from ..models import Secret
+from ..models import Notification, Secret
 
 logger = logging.getLogger("nodvard_deck.secret_expiry")
 
@@ -74,34 +74,36 @@ def already_sent(metadata: Any, expires_at: datetime, stage: Stage) -> bool:
     return _RANKS.get(notice.get("stage"), 0) >= stage.rank
 
 
-def _when(left: int) -> str:
-    if left <= 0:
-        return "heute"
-    if left == 1:
-        return "morgen"
-    return f"in {left} Tagen"
+_EXPIRED_TITLE = "Zugang abgelaufen"
+_UPCOMING_TITLE = "Zugang läuft bald ab"
 
 
-def _date(expires_at: datetime, zone: ZoneInfo) -> str:
-    return _utc(expires_at).astimezone(zone).strftime("%d.%m.%Y")
+def message(stage: Stage) -> tuple[str, str]:
+    title = _EXPIRED_TITLE if stage is EXPIRED else _UPCOMING_TITLE
+    return title, "Bitte den Ablauf der Zugänge im Tresor prüfen und betroffene Zugänge ersetzen."
 
 
-def message(secret: Secret, stage: Stage, now: datetime, zone: ZoneInfo) -> tuple[str, str]:
-    """(Titel, Text) der Meldung, nur mit Name und Ablaufdatum: Meldungen lesen auch Konten ohne Tresor-Recht."""
-    assert secret.expires_at is not None
-    name = f"„{secret.label}“"
-    left = days_left(secret.expires_at, now, zone)
-    if stage is EXPIRED:
-        title = f"Zugang abgelaufen: {secret.label}"
-        when = "ist heute abgelaufen" if left == 0 else f"ist seit dem {_date(secret.expires_at, zone)} abgelaufen"
-        text = f"{name} {when}. Bitte einen neuen Zugang erzeugen und im Dashboard ersetzen."
-    else:
-        title = f"Zugang läuft bald ab: {secret.label}"
-        text = (
-            f"{name} läuft {_when(left)} ab (am {_date(secret.expires_at, zone)}). "
-            "Bitte vorher einen neuen Zugang erzeugen und im Dashboard ersetzen."
-        )
-    return title, text
+def legacy_notice_message(title: str) -> tuple[str, str] | None:
+    """Neutraler Text für den alten Titel mit Zugangsname."""
+    if title.startswith(f"{_EXPIRED_TITLE}: "):
+        return message(EXPIRED)
+    if title.startswith(f"{_UPCOMING_TITLE}: "):
+        return message(SOON)
+    return None
+
+
+def notice_message(note: Notification) -> tuple[str, str] | None:
+    """Erkennt Ablauf-Erinnerungen anhand des Typs oder der alten Kombination aus Titel und Tags."""
+    if note.source_ext_id is not None:
+        return None
+    payload = note.payload or {}
+    kind = payload.get("notification_type")
+    if kind in ("secret.soon", "secret.due", "secret.expired"):
+        expired = kind == "secret.expired" or note.title.startswith(_EXPIRED_TITLE)
+        return message(EXPIRED if expired else SOON)
+    if "notification_type" not in payload and payload.get("tags") in (["key"], ["warning", "key"]):
+        return legacy_notice_message(note.title)
+    return None
 
 
 VAULT_PATH = "/settings/vault"
@@ -117,7 +119,7 @@ async def remind_one(session: AsyncSession, secret_id: str, *, now: datetime, zo
     stage = stage_for(secret.expires_at, now, zone)
     if stage is None or already_sent(secret.secret_metadata, secret.expires_at, stage):
         return None
-    title, body = message(secret, stage, now, zone)
+    title, body = message(stage)
     payload: dict[str, Any] = {"tags": ["warning", "key"] if stage.rank >= DUE.rank else ["key"], "path": VAULT_PATH}
     # Merker vor der Meldung: `deliver` speichert beides zusammen, so kommt nie eine doppelte.
     # Neues dict zuweisen, Änderungen im JSON-Feld bemerkt SQLAlchemy sonst nicht.

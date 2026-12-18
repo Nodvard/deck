@@ -2,19 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
-from collections.abc import Awaitable, Callable, Collection
-from typing import Any
+from collections.abc import Awaitable, Callable
+from functools import partial
+from typing import Any, Literal
 
 from nodvard_sdk import ActionResult, Actor, DryRunReport, Risk
 from nodvard_sdk.actions import ActionRequest
 from nodvard_sdk.errors import NodvardError
 
 from . import demo
-from .connector import ProxmoxBackupApiError, ProxmoxBackupConnector
-from .failure_text import explain, relevant_lines
+from .connector import (
+    READ_SECONDS,
+    ProxmoxBackupApiError,
+    ProxmoxBackupConnector,
+    ReadResult,
+)
+from .failure_text import explain
+from .inventory import list_backup_files, retention_label, summarize
 from .job_edit import (
     JobEditError,
     build_job_create,
@@ -25,10 +33,10 @@ from .job_edit import (
     vzdump_options,
 )
 from .job_edit import describe as describe_job_diff
-from .inventory import list_backup_files, retention_label, summarize
 
 ConnectorFactory = Callable[[str], Awaitable[ProxmoxBackupConnector]]
 ConnectorsFactory = Callable[[], Awaitable[dict[str, ProxmoxBackupConnector]]]
+FailureCause = Callable[[], Awaitable[dict[str, Any]]]
 
 
 class RetryGuestMismatch(NodvardError):
@@ -122,6 +130,8 @@ CAUSE_CACHE_SIZE = 64
 """So viele Protokolle fehlgeschlagener Läufe bleiben im Speicher (nur die Zeilen für `explain`); ein beendeter Lauf
 ändert sein Protokoll nicht mehr."""
 LOG_FAILURE_CACHE_SECONDS = 60
+CAUSE_CACHE_BYTES = 16 * 1024 * 1024
+GROUP_LOG_LIMIT = 16
 GUEST_FINISHED_RE = re.compile(r"^INFO: Finished Backup of VM (\d+)\b")
 GUEST_FAILED_RE = re.compile(r"^ERROR: Backup of VM (\d+) failed\b")
 
@@ -150,55 +160,89 @@ class ProxmoxBackupProvider:
 
     async def _task_log(
         self, connection: str, connector: ProxmoxBackupConnector, task: dict[str, Any],
+        *, deadline: float | None = None, retry_failed: bool = False,
     ) -> list[str] | None:
         upid, node = str(task.get("upid") or ""), str(task.get("node") or "")
         if not upid or not node:
             return None
         key = (connection, upid)
         cached = self._logs.get(key)
-        if cached is not None and (cached[0] is None or cached[0] > time.monotonic()):
-            return cached[1]
         if cached is not None:
+            expires_at, lines = cached
+            if expires_at is None or (not retry_failed and expires_at > time.monotonic()):
+                return lines
             del self._logs[key]
-        if key not in self._logs:
-            try:
-                lines = relevant_lines(await connector.task_log(node, upid))
-            except ProxmoxBackupApiError:
-                self._remember_log(key, time.monotonic() + LOG_FAILURE_CACHE_SECONDS, None)
-                return None
-            self._remember_log(key, None, lines)
-        return self._logs[key][1]
+        try:
+            lines = await connector.task_log(node, upid, deadline=deadline)
+        except ProxmoxBackupApiError:
+            cached = self._logs.get(key)
+            if cached is not None and cached[0] is None:
+                return cached[1]
+            self._remember_log(key, time.monotonic() + LOG_FAILURE_CACHE_SECONDS, None)
+            return None
+        expires = None if getattr(lines, "complete", True) else time.monotonic() + LOG_FAILURE_CACHE_SECONDS
+        cached = self._logs.get(key)
+        if expires is not None and cached is not None and cached[0] is None:
+            return cached[1]
+        if expires is None or deadline is None or time.monotonic() < deadline:
+            self._remember_log(key, expires, lines)
+        return lines
 
     def _remember_log(self, key: tuple[str, str], expires_at: float | None, lines: list[str] | None) -> None:
-        if len(self._logs) >= CAUSE_CACHE_SIZE:
+        size = sum(len(line) * 4 + 128 for line in lines or [])
+        if size > CAUSE_CACHE_BYTES:
+            return
+        self._logs.pop(key, None)
+        used = sum(sum(len(line) * 4 + 128 for line in saved or []) for _, saved in self._logs.values())
+        while self._logs and (len(self._logs) >= CAUSE_CACHE_SIZE or used + size > CAUSE_CACHE_BYTES):
+            _, saved = self._logs[next(iter(self._logs))]
+            used -= sum(len(line) * 4 + 128 for line in saved or [])
             self._logs.pop(next(iter(self._logs)))
         self._logs[key] = (expires_at, lines)
 
     async def _guest_tasks(
-        self, connection: str, connector: ProxmoxBackupConnector, tasks: list[dict[str, Any]], vmid: str,
+        self, connection: str, connector: ProxmoxBackupConnector, tasks: ReadResult, vmid: str,
         *, group_job: dict[str, Any] | None = None,
-        results: dict[tuple[str, str], dict[str, str]] | None = None,
-    ) -> list[dict[str, Any]]:
+        results: dict[tuple[str, str], tuple[dict[str, str], bool | None, str | None]] | None = None,
+        stop_after: Literal["ok", "failed"] | None = None,
+        group_log_limit: int | None = None,
+        retry_failed_log: bool = False,
+        deadline: float | None = None,
+    ) -> ReadResult:
         if results is None:
             results = {}
-        matching = _vzdump_tasks(tasks, vmid, group_job=group_job)
-        resolved = []
-        found_ok = False
-        for task in matching:
-            if task.get("id") or _task_status(task) != "failed" or found_ok:
-                resolved.append(task)
-                found_ok = found_ok or _task_status(task) == "ok"
-                continue
-            key = (str(task.get("node") or ""), str(task.get("upid") or ""))
-            if key not in results:
-                statuses: dict[str, str] = {}
-                for line in await self._task_log(connection, connector, task) or []:
-                    if match := GUEST_FINISHED_RE.search(line):
-                        statuses.setdefault(match.group(1), "ok")
-                    if match := GUEST_FAILED_RE.search(line):
-                        statuses[match.group(1)] = "failed"
-                results[key] = statuses
-            resolved.append({**task, "guest_status": results[key].get(str(vmid), "job_error")})
+        resolved = ReadResult(coverage=tasks)
+        for task in _vzdump_tasks(tasks, vmid, group_job=group_job):
+            if not task.get("id") and _task_status(task) == "failed":
+                key = (str(task.get("node") or ""), str(task.get("upid") or ""))
+                if key not in results and (group_log_limit is None or len(results) < group_log_limit):
+                    statuses: dict[str, str] = {}
+                    lines = await self._task_log(
+                        connection, connector, task, deadline=deadline, retry_failed=retry_failed_log,
+                    )
+                    log_complete = lines is not None and getattr(lines, "complete", True)
+                    for line in lines or []:
+                        if log_complete and (match := GUEST_FINISHED_RE.search(line)):
+                            statuses.setdefault(match.group(1), "ok")
+                        if match := GUEST_FAILED_RE.search(line):
+                            statuses[match.group(1)] = "failed"
+                    results[key] = (
+                        statuses, log_complete or bool(getattr(lines, "loaded", 0)), getattr(lines, "note", None),
+                    )
+                elif key not in results:
+                    if stop_after == "failed":
+                        raise NodvardError(
+                            "Die Suche ist unvollständig. Das Limit für Sammelprotokolle ist erreicht. Wähle im Verlauf einen Lauf aus."
+                        )
+                    task = {**task, "log_unchecked": True}
+                statuses, log_readable, note = results.get(key, ({}, None, None))
+                task = {
+                    **task, "guest_status": statuses.get(str(vmid), "job_error"),
+                    "log_readable": log_readable, "coverage_note": note,
+                }
+            resolved.append(task)
+            if stop_after is not None and _task_status(task) == stop_after:
+                break
         return resolved
 
     async def _vm_name_and_host(self, connection: str, vmid: str) -> tuple[str, str | None]:
@@ -213,34 +257,66 @@ class ProxmoxBackupProvider:
                 return host.display_name or host.name, host.id
         return f"VM {vmid}", None
 
-    async def list_jobs(self) -> list[dict[str, Any]]:
+    async def list_summary_jobs(self, *, timeout: float) -> list[dict[str, Any]]:
+        return await self.list_jobs(timeout=timeout)
+
+    async def list_jobs(
+        self, *, timeout: float = READ_SECONDS, watch_causes: dict[str, FailureCause] | None = None,
+    ) -> list[dict[str, Any]]:
         """Je Gast und Job eine Zeile; eine nicht erreichbare Verbindung steht als eigene Zeile
         `last_status="unreachable"` (ohne `job_ref`), damit sie weder Jobs versteckt noch den Wächter lahmlegt."""
         rows: list[dict[str, Any]] = []
-        for connection, connector in (await self._connectors_factory()).items():
+        deadline = time.monotonic() + timeout
+        connectors = await self._connectors_factory()
+        for index, (connection, connector) in enumerate(connectors.items()):
+            now = time.monotonic()
+            share = max(0.0, deadline - now) / (len(connectors) - index)
+            task_deadline = now + share * 0.75
+            log_deadline = now + share
             try:
-                jobs = await connector.list_jobs()
-                tasks = await connector.list_tasks()
-                needs_resources = any(not str(job.get("vmid") or "").strip() for job in jobs)
-                resources = await connector.guest_resources() if needs_resources else []
+                if not share:
+                    raise TimeoutError
+                async with asyncio.timeout(task_deadline - time.monotonic()):
+                    jobs = await connector.list_jobs()
+                    needs_resources = any(not str(job.get("vmid") or "").strip() for job in jobs)
+                    resources = await connector.guest_resources() if needs_resources else []
+                tasks = await connector.list_tasks(deadline=task_deadline, verify_archive=watch_causes is not None)
+            except TimeoutError:
+                rows.append(unreachable_row(connection, "Zeitlimit für Backup-Abfragen erreicht."))
+                continue
             except ProxmoxBackupApiError as exc:
                 rows.append(unreachable_row(connection, str(exc)))
                 continue
 
-            results: dict[tuple[str, str], dict[str, str]] = {}
+            results: dict[tuple[str, str], tuple[dict[str, str], bool | None, str | None]] = {}
             for job in jobs:
                 vmids = job_vmids(job, resources)
                 group = job if len(vmids) > 1 else None
                 for vmid in vmids:
                     name, host_id = await self._vm_name_and_host(connection, vmid)
-                    latest = await self._guest_tasks(connection, connector, tasks, vmid, group_job=group, results=results)
+                    latest = await self._guest_tasks(
+                        connection, connector, tasks, vmid, group_job=group, results=results,
+                        deadline=log_deadline, stop_after="ok",
+                    )
                     latest_task = latest[0] if latest else None
+                    job_ref = _job_ref(connection, str(job.get("id")), vmid)
+                    status = _task_status(latest_task)
+                    node = job.get("node")
+                    # Nach einem Knotenwechsel bleibt ein Lauf auf dem anderen Knoten sichtbar.
+                    scope = node if isinstance(node, str) and (latest_task is None or latest_task.get("node") == node) else None
+                    coverage = tasks.coverage_for(scope)
+                    task_note = coverage.note
+                    latest_known = tasks.latest_known(latest_task, node=scope)
+                    if watch_causes is not None and latest_task is not None and status == "failed" and latest_known:
+                        watch_causes[job_ref] = partial(self._explain_failure, connection, connector, vmid, latest_task)
                     # Letzter erfolgreicher Lauf (der letzte kann fehlgeschlagen sein), Grundlage für „Backup zu alt“
                     # im Wächter; als Zeitpunkt zählt das Ende des Laufs, sonst sein Beginn.
-                    latest_ok = next((t for t in latest if _task_status(t) == "ok"), None)
+                    latest_ok = None
+                    if watch_causes is None or coverage.order_known:
+                        latest_ok = next((t for t in latest if _task_status(t) == "ok"), None)
                     rows.append(
                         {
-                            "job_ref": _job_ref(connection, str(job.get("id")), vmid),
+                            "job_ref": job_ref,
                             "job_id": str(job.get("id")),
                             "vmid": vmid,
                             "name": name,
@@ -250,7 +326,13 @@ class ProxmoxBackupProvider:
                             "storage": job.get("storage"),
                             "schedule": job.get("schedule"),
                             "enabled": bool(int(job.get("enabled", 1))),
-                            "last_status": _task_status(latest_task),
+                            "last_status": status,
+                            "coverage_note": task_note or next((t["coverage_note"] for t in latest if t.get("coverage_note")), None),
+                            "task_coverage_note": task_note,
+                            "latest_task_known": latest_known,
+                            "age_incomplete": not coverage.complete or any(
+                                _task_status(t) == "job_error" and t.get("coverage_note") for t in latest
+                            ),
                             "last_run_at": latest_task.get("starttime") if latest_task else None,
                             "last_ok_at": (latest_ok.get("endtime") or latest_ok.get("starttime")) if latest_ok else None,
                             # Beides steht schon in der Job-Definition, kein Extra-Aufruf.
@@ -323,10 +405,12 @@ class ProxmoxBackupProvider:
         errors: list[dict[str, str]] = []
         for connection, connector in (await self._connectors_factory()).items():
             try:
-                tasks = await connector.list_tasks()
+                tasks = await connector.list_tasks(active_only=True)
             except ProxmoxBackupApiError as exc:
                 errors.append({"connection": connection, "error": str(exc)})
                 continue
+            if note := getattr(tasks, "note", None):
+                errors.append({"connection": connection, "error": note})
             running.extend(
                 {"connection": connection, "vmid": str(task["id"]), "started_at": task.get("starttime")}
                 for task in tasks
@@ -370,54 +454,93 @@ class ProxmoxBackupProvider:
 
     async def _job_tasks(
         self, connection: str, connector: ProxmoxBackupConnector, job_id: str, vmid: str,
-    ) -> list[dict[str, Any]]:
+        *, deadline: float, upid: str | None = None, stop_after: Literal["ok", "failed"] | None = None,
+        group_log_limit: int | None = None,
+    ) -> ReadResult:
         """Die Läufe eines Jobs für diesen Gast, neueste zuerst."""
-        tasks = await connector.list_tasks()
-        job = next((j for j in await connector.list_jobs() if str(j.get("id")) == job_id), None)
-        # „Alle Gäste“- und Pool-Jobs haben keine VMID-Liste; ohne Ressourcen bliebe der Verlauf leer (wie in list_jobs).
-        needs_resources = job is not None and not str(job.get("vmid") or "").strip()
-        resources = await connector.guest_resources() if needs_resources else []
+        try:
+            async with asyncio.timeout(deadline - time.monotonic()):
+                job = next((j for j in await connector.list_jobs() if str(j.get("id")) == job_id), None)
+                # „Alle Gäste“- und Pool-Jobs haben keine VMID-Liste; ohne Ressourcen bliebe der Verlauf leer.
+                needs_resources = job is not None and not str(job.get("vmid") or "").strip()
+                resources = await connector.guest_resources() if needs_resources else []
+        except TimeoutError as exc:
+            raise ProxmoxBackupApiError("Zeitlimit für Backup-Abfragen erreicht.") from exc
+        if upid is None:
+            tasks = await connector.list_tasks(deadline=deadline)
+        else:
+            now = time.monotonic()
+            tasks = await connector.list_tasks(deadline=now + (deadline - now) * 0.75, upid=upid)
         group = job if job is not None and len(job_vmids(job, resources)) > 1 else None
-        return await self._guest_tasks(connection, connector, tasks, vmid, group_job=group)
+        if upid is not None:
+            tasks = ReadResult((t for t in tasks if t.get("upid") == upid), coverage=tasks)
+        return await self._guest_tasks(
+            connection, connector, tasks, vmid, group_job=group, deadline=deadline,
+            stop_after=stop_after, group_log_limit=group_log_limit, retry_failed_log=upid is not None,
+        )
 
-    async def job_history(self, job_ref: str) -> list[dict[str, Any]]:
+    async def job_history(self, job_ref: str, *, upid: str | None = None) -> list[dict[str, Any]]:
         if (job := await demo.find_job(self._ctx, job_ref)) is not None:
-            return demo.history(job)
-        connection, job_id, vmid = await self.resolve_job_ref(job_ref)
-        connector = await self._connector_for(connection)
-        return [
+            return [run for run in demo.history(job) if upid is None or run["upid"] == upid]
+        deadline = time.monotonic() + READ_SECONDS
+        connection, job_id, vmid, connector = await self.resolve_job(job_ref)
+        tasks = await self._job_tasks(
+            connection, connector, job_id, vmid, deadline=deadline, upid=upid,
+            group_log_limit=GROUP_LOG_LIMIT if upid is None else None,
+        )
+        return ReadResult((
             {
                 "upid": t.get("upid"),
                 "node": t.get("node"),
                 "status": _task_status(t),
                 "started_at": t.get("starttime"),
                 "finished_at": t.get("endtime"),
+                "coverage_note": t.get("coverage_note"),
+                **({"log_unchecked": True} if t.get("log_unchecked") else {}),
+                **({"log_readable": readable} if (readable := t.get("log_readable")) is not None else {}),
                 # Geklappt, aber mit Warnungen (Anzahl), sonst nicht gesetzt.
                 **({"warnings": warnings} if (warnings := _task_warnings(t)) is not None else {}),
             }
-            for t in await self._job_tasks(connection, connector, job_id, vmid)
-        ]
+            for t in tasks
+        ), coverage=tasks)
 
     async def failure_cause(self, job_ref: str, upid: str | None = None) -> dict[str, Any] | None:
-        """Grund für den neuesten fehlgeschlagenen Lauf des Jobs für den Gast (oder den Lauf `upid`), in Klartext.
-
-        `None` ohne solchen Lauf; ist das Protokoll nicht lesbar (Recht `Sys.Audit` fehlt), zählt nur der Status."""
+        """Fehlerursache für den Gast, `None` ohne Treffer oder `NodvardError` bei abgebrochener Suche."""
         if (job := await demo.find_job(self._ctx, job_ref)) is not None:
             return demo.failure(job, upid)
-        connection, job_id, vmid = await self.resolve_job_ref(job_ref)
-        connector = await self._connector_for(connection)
-        task = next(
-            (t for t in await self._job_tasks(connection, connector, job_id, vmid)
-             if _task_status(t) == "failed" and (upid is None or t.get("upid") == upid)),
-            None,
+        deadline = time.monotonic() + READ_SECONDS
+        connection, job_id, vmid, connector = await self.resolve_job(job_ref)
+        tasks = await self._job_tasks(
+            connection, connector, job_id, vmid, deadline=deadline, upid=upid,
+            stop_after="failed", group_log_limit=GROUP_LOG_LIMIT,
         )
+        task = next((t for t in tasks if _task_status(t) == "failed"), None)
+        notes = [tasks.note] if tasks.note else []
+        notes.extend(t["coverage_note"] for t in tasks if t.get("coverage_note") and _task_status(t) == "job_error")
         if task is None:
+            if notes:
+                raise ProxmoxBackupApiError(
+                    "Der fehlgeschlagene Lauf konnte nicht vollständig gesucht werden. " + " · ".join(dict.fromkeys(notes))
+                )
             return None
+        return await self._explain_failure(connection, connector, vmid, task, deadline=deadline, notes=notes)
+
+    async def _explain_failure(
+        self, connection: str, connector: ProxmoxBackupConnector, vmid: str, task: dict[str, Any],
+        *, deadline: float | None = None, notes: list[str] | None = None,
+    ) -> dict[str, Any]:
+        deadline = deadline if deadline is not None else time.monotonic() + READ_SECONDS
+        notes = [] if notes is None else notes
         task_upid, node = str(task.get("upid") or ""), str(task.get("node") or "")
-        lines = await self._task_log(connection, connector, task)
+        lines = await self._task_log(connection, connector, task, deadline=deadline)
+        if note := getattr(lines, "note", None):
+            notes.append(note)
+        if lines is not None and not getattr(lines, "complete", True) and not getattr(lines, "loaded", 0):
+            lines = None
         return {
             "upid": task_upid, "node": node, "started_at": task.get("starttime"), "finished_at": task.get("endtime"),
             "status": task.get("status"), "log_readable": lines is not None,
+            "coverage_note": " · ".join(dict.fromkeys(notes)) or None,
             **explain(vmid, task.get("status"), lines),
         }
 
@@ -449,7 +572,12 @@ class ProxmoxBackupProvider:
             node = next((r.get("node") for r in resources if str(r.get("vmid")) == vmid and r.get("node")), None)
             if not node:
                 group = job if len(job_vmids(job, resources)) > 1 else None
-                latest = _vzdump_tasks(await connector.list_tasks(), vmid, group_job=group)
+                deadline = time.monotonic() + READ_SECONDS
+                tasks = await connector.list_tasks(deadline=deadline, first_page_only=True)
+                latest = _vzdump_tasks(tasks, vmid, group_job=group)
+                if not tasks.latest_known(latest[0] if latest else None):
+                    tasks = await connector.list_tasks(deadline=deadline)
+                    latest = _vzdump_tasks(tasks, vmid, group_job=group)
                 node = latest[0].get("node") if latest else None
         if not node:
             raise NodvardError(f"Kein Proxmox-Knoten für VMID {vmid} bekannt -- Retry nicht möglich.")
@@ -555,6 +683,11 @@ class BackupActionExecutor:
             if connector is None:
                 return ActionResult(success=False, error=f"Backup-Verbindung '{connection}' ist nicht (mehr) konfiguriert.")
             params, text = build_job_create(req.payload.get("vmid"), req.payload.get("values"))
+            if req.risk not in (Risk.HIGH, Risk.CRITICAL):
+                return ActionResult(
+                    success=False,
+                    error="Die Aufbewahrung kann vorhandene Sicherungen löschen, wurde aber nicht mit hohem Risiko freigegeben. Bitte neu vorschlagen.",
+                )
             await connector.create_job(params)
         except JobEditError as exc:
             return ActionResult(success=False, error=str(exc))

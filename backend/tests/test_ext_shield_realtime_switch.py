@@ -273,6 +273,25 @@ def test_off_leaves_a_clamd_alone_that_ran_before(tmp_path):
 
 
 @needs_sh
+@pytest.mark.parametrize("keys", [("clamd_active", "clamd_enabled"), ("ca", "ce")])
+@pytest.mark.parametrize(("active", "enabled"), [("no", "no"), ("no", "yes"), ("yes", "no"), ("yes", "yes")])
+def test_off_restores_saved_active_and_enabled_states(tmp_path, keys, active, enabled):
+    units = ("active.clamav-daemon", "enabled.clamav-daemon")
+    for mode in ("module", "helper"):
+        side = _side(tmp_path / mode, units=units)
+        saved = side.base / "etc/clamav/nodvard-onaccess.state"
+        saved.write_text(f"{keys[0]}={active}\n{keys[1]}={enabled}\n")
+        if mode == "module":
+            result = _run_module(side, _rt().disable_command(etc=str(side.base / "etc")))
+        else:
+            result = _run_helper(side, "realtime-off")
+        assert result == (0, "@@realtime-off\n")
+        assert not saved.exists()
+        assert (side.units / units[0]).exists() == (active == "yes")
+        assert (side.units / units[1]).exists() == (enabled == "yes")
+
+
+@needs_sh
 def test_off_without_our_state_file_does_not_touch_clamd(tmp_path):
     results = _both(tmp_path, [("off",)], units=("active.clamav-daemon",))
     assert results[0][0] == 0

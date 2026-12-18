@@ -350,7 +350,16 @@ def test_a_fresh_installation_whose_first_migration_was_killed_starts_on_the_nex
     killed = subprocess.run([sys.executable, "-c", KILL_DURING_FIRST_MIGRATION], cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=240, check=False)
     assert killed.returncode == 137, killed.stdout + killed.stderr
     db = data / "lattice.db"
-    assert premigrate.read_live(db).has_data, "die halbe Migration hat schon Tabellen angelegt"
+    # Alle Migrationen laufen in einer Transaktion, SQLite nimmt den Abbruch ganz zurück.
+    assert not premigrate.read_live(db).has_data, "der Abbruch hinterlässt keine Tabellen"
+    # Ältere Stände legten Tabellen sofort an. Diesen halben Stand nachstellen, damit das Beiseitelegen geprüft bleibt.
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("CREATE TABLE action_flap_history (id INTEGER PRIMARY KEY)")
+        conn.commit()
+    finally:
+        conn.close()
+    assert premigrate.read_live(db).has_data
     again = run_boot(env, REPO_ROOT)
     assert again.returncode == 0, again.stdout + again.stderr
     assert premigrate.read_live(db).heads, "die Migration ist durchgelaufen"

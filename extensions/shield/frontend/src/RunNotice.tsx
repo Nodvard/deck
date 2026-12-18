@@ -1,6 +1,7 @@
 /** Hinweis oben auf einem Reiter: Ergebnis einer Aktion, mit Links zur nächsten Stelle. */
 import { Icon } from "../../../_shared/frontend/src/ui";
 import type { ActionResult } from "./api";
+import { RootAccessHint } from "./ServerSetupLink";
 
 /** Neben „ok“/„error“ gibt es „warn“ (erledigt, aber mit Einschränkung oder noch offen) und „info“ (läuft gerade). */
 export type PageNotice = ActionResult;
@@ -17,6 +18,7 @@ export function RunNotice({ notice, onClose }: { notice: PageNotice; onClose?: (
     <div role={notice.kind === "error" ? "alert" : "status"} className={`mb-4 flex items-start justify-between gap-3 rounded-lg border px-3 py-2 text-sm ${NOTICE_STYLE[notice.kind]}`}>
       <span className="min-w-0 break-words">
         {notice.text}
+        {notice.kind === "error" && <RootAccessHint text={notice.text} showLink={!notice.links?.some((link) => link.href === "/settings/hosts")} />}
         {notice.links?.map((l) => (
           <a key={l.href} href={l.href} className="ml-2 whitespace-nowrap underline underline-offset-2 hover:text-white">{l.label}</a>
         ))}

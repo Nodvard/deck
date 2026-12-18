@@ -8,7 +8,7 @@ import { useCallback, useContext, useEffect, useState } from "react";
 import { Badge, Button, Card, EmptyState, Icon, Notice, Stat, type Tone } from "../../../_shared/frontend/src/ui";
 import { ServerUnavailableError } from "../../../_shared/frontend/src/api";
 import { useUnmountSignal } from "../../../_shared/frontend/src/lifecycle";
-import { describeSchedule } from "../../../_shared/frontend/src/SchedulePicker";
+import { describeSchedule } from "../../../_shared/frontend/src/schedule";
 import { API, ago, call, count, HostFilter, proposeAndApprove, track, useForHost, usePageActions, useReloadWhenSettled, when } from "./api";
 import { deck } from "../../../_shared/frontend/src/deck";
 import { RunNotice, RunNotices, type PageNotice } from "./RunNotice";

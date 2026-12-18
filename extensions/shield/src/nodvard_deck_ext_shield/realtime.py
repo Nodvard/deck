@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import re
 import shlex
+from base64 import b64decode
 from dataclasses import asdict, dataclass, field
 from typing import Any
+
+from nodvard_sdk import strip_terminal_control_sequences
 
 from .antivirus import (
     HELPER,
@@ -14,6 +17,7 @@ from .antivirus import (
     REALTIME_NO_SYSTEMD,
     REALTIME_NOT_STARTED,
     helper_matches,
+    via_helper,
 )
 
 # clamd hält die Signaturen dauerhaft im Speicher (rund 1 GB), dazu kommen System und Dienste des Servers. Ein Server mit
@@ -79,6 +83,10 @@ READINESS_COMMAND = (
 
 _MEM_LINE = re.compile(r"^(MemTotal|MemAvailable):\s+(\d+)\s*kB", re.MULTILINE)
 _FANOTIFY_CONFIG = re.compile(r"^(?:# )?CONFIG_FANOTIFY(?:=(\S+)| is not set)\s*$", re.MULTILINE)
+_CONTAINER_TYPES = {
+    "docker", "lxc", "lxc-libvirt", "openvz", "podman", "systemd-nspawn", "wsl",
+    "proot", "pouch", "rkt", "container-other",
+}
 
 
 @dataclass
@@ -104,6 +112,7 @@ def _gb(mb: int) -> str:
 
 
 def _sections(output: str) -> dict[str, str]:
+    output = strip_terminal_control_sequences(output)
     sections: dict[str, str] = {}
     current = None
     for line in output.splitlines():
@@ -148,7 +157,7 @@ def parse_readiness(output: str) -> RealtimeReadiness:
     apt = _first_line(sections.get("apt", ""))
     r = RealtimeReadiness(
         possible=False,
-        container=None if virt in ("", "none") else virt,
+        container=virt if virt in _CONTAINER_TYPES else None,
         mem_total_mb=mem.get("MemTotal"),
         mem_available_mb=mem.get("MemAvailable"),
         fanotify=_fanotify(sections.get("fanotify", "")),
@@ -165,6 +174,8 @@ def parse_readiness(output: str) -> RealtimeReadiness:
 
     if r.container:
         r.reasons.append(f"Läuft in einem Container ({r.container}): Echtzeit braucht fanotify, das geht dort nicht.")
+    elif virt not in ("", "none"):
+        r.reasons.append("Der Container-Typ ließ sich nicht bestimmen.")
     if r.fanotify is False:
         r.reasons.append("Der Kernel des Servers bietet kein fanotify.")
     if r.mem_total_mb is None or r.mem_available_mb is None:
@@ -315,8 +326,8 @@ def _undo_lines() -> list[str]:
         'rmdir "${dropin%/*}" 2>/dev/null || true',
         "systemctl daemon-reload || true",
         # Ohne State-Datei ist unbekannt, wie clamd vorher war: dann bleibt er, wie er ist.
-        'if grep -qx clamd_active=no "$state" 2>/dev/null; then systemctl stop clamav-daemon || true; fi',
-        'if grep -qx clamd_enabled=no "$state" 2>/dev/null; then systemctl disable clamav-daemon || true; fi',
+        'if grep -qxE "(clamd_active|ca)=no" "$state" 2>/dev/null; then systemctl stop clamav-daemon || true; fi',
+        'if grep -qxE "(clamd_enabled|ce)=no" "$state" 2>/dev/null; then systemctl disable clamav-daemon || true; fi',
         'rm -f "$state"',
     ]
 
@@ -359,6 +370,34 @@ def log_command(line: int, *, log_path: str = LOG_PATH, batch: int = LOG_BATCH) 
     ])
 
 
+_PROBE_PREFIX = "@@realtime="
+_RAW_C1 = str.maketrans("\udc90\udc9b\udc9c\udc9d", "\x90\x9b\x9c\x9d")
+
+
+def encode_probe(command: str) -> str:
+    # SSH dekodiert Text. Die Pfade in der Antwort müssen bytegenau erhalten bleiben.
+    return f"printf '\\n{_PROBE_PREFIX}'; ( {command}\n) | base64 | tr -d '\\n'; printf '\\n'"
+
+
+def decode_probe(output: str) -> str:
+    for line in output.split("\n"):
+        if line.startswith(_PROBE_PREFIX):
+            try:
+                data = b64decode(line.removeprefix(_PROBE_PREFIX), validate=True)
+            except ValueError:
+                break
+            return data.decode("utf-8", "surrogateescape")
+    return ""
+
+
+def display_text(text: str) -> str:
+    return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+def _protocol_line(line: str) -> str:
+    return strip_terminal_control_sequences(line.translate(_RAW_C1))
+
+
 @dataclass
 class LogChunk:
     active: bool
@@ -371,22 +410,29 @@ _LINES_RE = re.compile(r"^@@lines=(\d{1,12})-(\d{1,12})$")
 
 
 def parse_log(output: str) -> LogChunk | None:
-    """Liest die Antwort von `log_command`; `None`, wenn sie nicht vollständig ist. Kopf sind die ersten beiden Zeilen,
-    Ende die letzte `@@end`: Eine Zeile im Protokoll (ein Dateiname) kann beides vortäuschen, aber nicht davor oder
-    dahinter stehen."""
+    """Liest den ersten Protokollkopf bis zur letzten `@@end` und prüft die Zeilenzahl."""
     lines = output.split("\n")
     while lines and lines[-1] == "":
         lines.pop()
-    if len(lines) < 3 or lines[-1] != "@@end" or lines[0] not in ("@@active=yes", "@@active=no"):
+    if len(lines) < 3 or _protocol_line(lines[-1]) != "@@end":
         return None
-    match = _LINES_RE.match(lines[1])
+    # Die erste Marke gehört zum Kopf. Eine spätere Marke kann aus einem Dateinamen stammen.
+    for head, line in enumerate(lines[:-2]):
+        active = _protocol_line(line)
+        if active.startswith("@@"):
+            break
+    else:
+        return None
+    if active not in ("@@active=yes", "@@active=no"):
+        return None
+    match = _LINES_RE.fullmatch(_protocol_line(lines[head + 1]))
     if match is None:
         return None
     start, end = int(match.group(1)), int(match.group(2))
-    body = lines[2:-1]
+    body = lines[head + 2:-1]
     if end < start or len(body) != end - start:
         return None
-    return LogChunk(active=lines[0] == "@@active=yes", start=start, end=end, lines=body)
+    return LogChunk(active=active == "@@active=yes", start=start, end=end, lines=body)
 
 
 # Zeile von clamonacc zu einem Fund: `<pfad>: <signatur> FOUND`, mit `LogTime` davor `<datum> -> `. Signaturnamen haben
@@ -411,30 +457,62 @@ def unreadable_found(lines: list[str]) -> int:
     return sum(1 for line in lines if line.rstrip().endswith(" FOUND") and not _FOUND_LINE_RE.match(line))
 
 
+def validate_confirm_paths(paths: list[str]) -> None:
+    """Prüft, ob die Pfade unverändert an clamd übergeben werden können."""
+    if clean_paths(paths) != paths:
+        raise ValueError("Die Pfade lassen sich nicht unverändert prüfen.")
+    for path in paths:
+        path.encode("utf-8")
+
+
 def confirm_command(paths: list[str]) -> str:
-    """Shell-Befehl (als root): prüft genau diese Dateien noch einmal über clamd. Dasselbe macht `shield-root
-    realtime-confirm`."""
-    paths = clean_paths(paths)
+    """Baut den Shell-Befehl für dieselbe Gegenprüfung wie `shield-root realtime-confirm`."""
+    validate_confirm_paths(paths)
     if not 1 <= len(paths) <= CONFIRM_BATCH:
         raise ValueError("Ungültige Zahl von Dateien für die Gegenprüfung.")
     return f"clamdscan --fdpass --no-summary {' '.join(shlex.quote(p) for p in paths)}\necho \"@@rc=$?\""
 
 
+_CONFIRM_START = "@@confirm"
 _CONFIRM_RC_RE = re.compile(r"^@@rc=(\d{1,3})$")
 
 
+def confirm_probe(paths: list[str]) -> str:
+    """Rahmt die Gegenprüfung unabhängig vom installierten Hilfsskript ein."""
+    command = via_helper(["realtime-confirm", *paths], confirm_command(paths), version=HELPER_REALTIME_LOG_VERSION)
+    return f"printf '\\n{_CONFIRM_START}\\n'\n{command}"
+
+
 def parse_confirm(output: str, paths: list[str]) -> dict[str, str] | None:
-    """Bestätigte Funde je Pfad aus `paths`; `None`, wenn clamd nicht prüfen konnte (Rückgabewert über 1)."""
-    lines = output.rstrip("\n").split("\n")
-    match = _CONFIRM_RC_RE.match(lines[-1]) if lines else None
-    if match is None or int(match.group(1)) > 1:
+    """Bestätigte Funde je Pfad aus `paths` oder `None` bei einer nicht auswertbaren Gegenprüfung."""
+    lines = iter(output.rstrip("\n").split("\n"))
+    if not any(_protocol_line(line) == _CONFIRM_START for line in lines):
+        return None
+    body = list(lines)
+    if not body:
+        return None
+    match = _CONFIRM_RC_RE.fullmatch(_protocol_line(body.pop()))
+    if match is None or (code := int(match.group(1))) > 1:
         return None
     wanted = set(paths)
     confirmed: dict[str, str] = {}
-    for line in lines[:-1]:
+    clean: set[str] = set()
+    for line in body:
+        plain = _protocol_line(line)
+        # Nur der Vorspann darf entfallen. Der Dateiname muss unverändert bleiben.
+        if not line.startswith("/") and line.endswith(plain):
+            line = plain
         found = _FOUND_LINE_RE.match(line)
-        if found and found.group("path") in wanted:
-            confirmed.setdefault(found.group("path"), found.group("sig"))
+        if found:
+            path = found.group("path")
+            if path in wanted:
+                confirmed.setdefault(path, found.group("sig"))
+        elif plain.rstrip().endswith(" FOUND"):
+            return None
+        elif line.endswith(": OK"):
+            clean.add(line.removesuffix(": OK"))
+    if code == 1 and (not confirmed or wanted.difference(confirmed, clean)):
+        return None
     return confirmed
 
 

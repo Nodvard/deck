@@ -11,8 +11,12 @@ from nodvard_sdk import ActionRequest, ActionResult, Actor, GateOutcome
 class ReadingExec(ExecHandle):
     def __init__(self, *, ext_id, run=None):
         super().__init__(_PermissionChecker(ext_id, ["hosts.read", "hosts.execute"]), settings=None)
-        if run is not None:
-            self.run = run
+        self._run_callback = run
+
+    async def run(self, *args, **kwargs):
+        if self._run_callback is not None:
+            return await self._run_callback(*args, **kwargs)
+        return await super().run(*args, **kwargs)
 
 
 async def execute_approved(session, callback, *, host_id=None):

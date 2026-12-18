@@ -47,6 +47,7 @@ KINDS: dict[str, str] = {
     "body_feld_entfernt": "Feld im Anfrage-Body entfernt oder umbenannt",
     "body_feld_pflicht": "Neues Pflichtfeld im Anfrage-Body (oder Feld jetzt Pflicht)",
     "body_pflicht": "Anfrage braucht jetzt einen Body, der vorher fehlte oder optional war",
+    "api_verhalten_geaendert": "API: Laufzeitverhalten geändert",
     "sdk_name_entfernt": "Öffentlicher SDK-Name entfernt oder umbenannt",
     "sdk_parameter_entfernt": "SDK: Parameter / Feld entfernt oder umbenannt",
     "sdk_parameter_pflicht": "SDK: neuer Parameter ohne Vorgabewert",

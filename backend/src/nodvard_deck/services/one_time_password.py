@@ -15,6 +15,7 @@ from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core import rate_limit, ssh
+from ..db.session import release_connection
 from ..models import Host
 from . import host_check
 
@@ -51,6 +52,10 @@ _ERRORS: dict[str, tuple[int, str]] = {
     "rate_limited": (429, "Zu viele Versuche mit Passwort. Bitte in {wait} erneut versuchen."),
     "invalid_password": (400, "Das Passwort enthält ein Zeichen, das sich nicht senden lässt."),
     "busy": (429, "Für diesen Server läuft gerade schon eine Einrichtung. Bitte warte, bis sie fertig ist."),
+    "target_changed": (
+        409,
+        "Das SSH-Ziel hat sich geändert. Dein Passwort wurde nicht gesendet. Bitte prüfe das Ziel und wähle den Server erneut aus.",
+    ),
     "host_key_unconfirmed": (
         409,
         (
@@ -141,6 +146,11 @@ def _throttle(user_id: str) -> None:
         raise _refused(wait, user_id)
 
 
+def remaining_attempts(user_id: str) -> int:
+    """Freie Versuche für den Nutzer, vor dem zusätzlichen Limit je SSH-Ziel."""
+    return min(_per_user.remaining(user_id), _requests_per_user.remaining(user_id))
+
+
 @contextmanager
 def _exclusive(host_id: str) -> Iterator[None]:
     if host_id in _busy:
@@ -165,13 +175,9 @@ def _key_info(status: str, key_type: str | None, fingerprint: str | None, expect
     return {"status": status, "key_type": key_type or "?", "fingerprint": fingerprint or "?", "expected": expected}
 
 
-async def _require_known_host_key(session: AsyncSession, host: Host, port: int, timeout_s: float) -> None:
-    # Ob ein gemerkter Schlüssel auch passt, prüft danach `ssh.connect` im Schlüsseltausch, bevor das Passwort geht.
-    known = await ssh.load_known_fingerprints(session, host.id)
-    if known:
-        return
+async def _report_unknown_host_key(host: Host, port: int, timeout_s: float) -> None:
     try:
-        report = await ssh.inspect_host_key(host.address, port, known, timeout_s=timeout_s)
+        report = await ssh.inspect_host_key(host.address, port, {}, timeout_s=timeout_s)
     except ssh.SshError:
         raise PasswordUseError("unreachable") from None
     host_check.remember_seen_key(host, port, report.key_type, report.fingerprint)
@@ -226,6 +232,7 @@ async def run_once(
     command_timeout_s: float | None = None,
     flags: Mapping[str, Callable[[str, str], bool]] | None = None,
     extract: Callable[[str], Any] | None = None,
+    expected_keys: dict[str, str] | None = None,
 ) -> RemoteResult:
     """Meldet sich einmal mit `login_user`/`password` an `host.address:port` an, führt `command` mit `stdin_payload`
     (bei `password_on_stdin` gefolgt von der Passwortzeile) auf der Standardeingabe aus und schließt wieder; ein zu
@@ -243,7 +250,13 @@ async def run_once(
         except UnicodeEncodeError:  # z. B. ein einzelnes Surrogat aus JSON („\ud800“)
             del secret
             raise PasswordUseError("invalid_password") from None
-        await _require_known_host_key(session, host, port, connect_timeout_s)
+        known = await ssh.load_known_fingerprints(session, host.id)
+        if expected_keys is not None and known != expected_keys:
+            raise PasswordUseError("target_changed")
+        if session is not None:
+            await release_connection(session)
+        if not known:
+            await _report_unknown_host_key(host, port, connect_timeout_s)
         claim_attempt(address=host.address, port=port, user_id=user_id)
         # Adresse und Port stammen vom gespeicherten Server, nie aus der Anfrage.
         target = ssh.ConnectionTarget(
@@ -256,14 +269,7 @@ async def run_once(
         try:
             # Bis hier ist kein Befehl gelaufen, ein neuer Versuch ist harmlos (`connection_failed`).
             try:
-                conn = await ssh.connect(session, target, connect_timeout_s=connect_timeout_s, tofu=False)
-            except ssh.HostKeyUnknown as exc:
-                # Nur wenn der gemerkte Schlüssel gerade erst vergessen wurde: wie oben, nichts gesendet.
-                if exc.key_type and exc.fingerprint:
-                    host_check.remember_seen_key(host, port, exc.key_type, exc.fingerprint)
-                raise PasswordUseError(
-                    "host_key_unconfirmed", host_key=_key_info("new", exc.key_type, exc.fingerprint, None)
-                ) from None
+                conn = await ssh.connect(None, target, connect_timeout_s=connect_timeout_s, pinned_fingerprints=known)
             except ssh.HostKeyMismatch as exc:
                 host_check.forget_seen_key(host.id)
                 raise PasswordUseError(

@@ -38,7 +38,7 @@ var UNITLESS = /* @__PURE__ */ new Set([
   "zIndex",
   "zoom"
 ]);
-function styleRef(values, ref) {
+function styleOnlyRef(values) {
   let style;
   return (node) => {
     style?.remove();
@@ -59,13 +59,11 @@ function styleRef(values, ref) {
         declaration.setProperty(name, `${value}${unit}`);
       }
     }
-    if (typeof ref === "function") ref(node);
-    else if (ref) ref.current = node;
   };
 }
 
 // src/PlexPage.tsx
-import { useCallback, useEffect as useEffect3, useRef as useRef2, useState as useState2 } from "react";
+import { useCallback, useEffect as useEffect2, useRef as useRef2, useState } from "react";
 
 // ../../_shared/frontend/src/lifecycle.ts
 import { useEffect, useRef } from "react";
@@ -343,8 +341,7 @@ function LoadError({ what, error, onRetry, hint, compact = false }) {
   ] });
 }
 
-// ../../_shared/frontend/src/links.tsx
-import { useEffect as useEffect2, useState } from "react";
+// ../../_shared/frontend/src/SettingsLink.tsx
 import { jsx as jsx3 } from "react/jsx-runtime";
 function SettingsLink({
   to,
@@ -355,6 +352,8 @@ function SettingsLink({
   if (!deck().hasPermission(permission)) return null;
   return /* @__PURE__ */ jsx3("a", { href: to, className: buttonClass(variant), children });
 }
+
+// ../../_shared/frontend/src/safeHref.ts
 function safeHref(url) {
   const text = url?.trim();
   if (!text || !/^https?:\/\//i.test(text)) return void 0;
@@ -462,7 +461,7 @@ function PlaybackRow({ playback }) {
         "aria-valuemax": 100,
         "aria-valuenow": playback.progress_percent,
         className: "h-1 w-full overflow-hidden rounded bg-white/10",
-        children: /* @__PURE__ */ jsx4("div", { className: "h-full rounded bg-[var(--color-accent)]", ref: styleRef({ width: `${playback.progress_percent}%` }) })
+        children: /* @__PURE__ */ jsx4("div", { className: "h-full rounded bg-[var(--color-accent)]", ref: styleOnlyRef({ width: `${playback.progress_percent}%` }) })
       }
     )
   ] });
@@ -495,6 +494,7 @@ function ConnectionCard({ connection, zone, onRetry }) {
   const playbacks = connection.playbacks;
   const hiddenPlaybacks = playbacks && connection.playback_count !== null ? connection.playback_count - playbacks.length : 0;
   const libraries = connection.libraries;
+  const hiddenLibraries = connection.libraries_hidden ?? 0;
   const ok = connection.state === "ok";
   const openHref = safeHref(connection.url);
   return /* @__PURE__ */ jsx4(
@@ -527,7 +527,15 @@ function ConnectionCard({ connection, zone, onRetry }) {
             " gezeigt)."
           ] })
         ] }) }),
-        ok && libraries && /* @__PURE__ */ jsx4(Section, { title: "Bibliotheken", children: libraries.length === 0 ? /* @__PURE__ */ jsx4("p", { "data-testid": "no-libraries", className: "text-sm text-white/50", children: "Noch keine Bibliotheken eingerichtet." }) : /* @__PURE__ */ jsx4("div", { "data-testid": "libraries", className: "grid grid-cols-2 gap-3 lg:grid-cols-4", children: libraries.map((lib, i) => /* @__PURE__ */ jsx4("div", { className: "min-w-0 break-words", children: /* @__PURE__ */ jsx4(Stat, { label: lib.title, value: lib.count === null ? "\u2013" : numberText(lib.count), hint: libraryHint(lib) }) }, `${i}-${lib.title}`)) }) }),
+        ok && libraries && /* @__PURE__ */ jsxs3(Section, { title: "Bibliotheken", children: [
+          libraries.length === 0 ? /* @__PURE__ */ jsx4("p", { "data-testid": "no-libraries", className: "text-sm text-white/50", children: "Noch keine Bibliotheken eingerichtet." }) : /* @__PURE__ */ jsx4("div", { "data-testid": "libraries", className: "grid grid-cols-2 gap-3 lg:grid-cols-4", children: libraries.map((lib, i) => /* @__PURE__ */ jsx4("div", { className: "min-w-0 break-words", children: /* @__PURE__ */ jsx4(Stat, { label: lib.title, value: lib.count === null ? "\u2013" : numberText(lib.count), hint: libraryHint(lib) }) }, `${i}-${lib.title}`)) }),
+          hiddenLibraries > 0 && /* @__PURE__ */ jsxs3("p", { className: "mt-2 text-xs text-white/45", children: [
+            numberText(hiddenLibraries),
+            " weitere ",
+            hiddenLibraries === 1 ? "Bibliothek" : "Bibliotheken",
+            " wegen der Anzeigegrenze ausgeblendet."
+          ] })
+        ] }),
         ok && connection.latest && /* @__PURE__ */ jsx4(Section, { title: "Zuletzt hinzugef\xFCgt", children: connection.latest.length === 0 ? /* @__PURE__ */ jsx4("p", { "data-testid": "no-latest", className: "text-sm text-white/50", children: "Noch nichts hinzugef\xFCgt." }) : /* @__PURE__ */ jsx4("ul", { "data-testid": "latest", className: "-mx-5 divide-y divide-white/[0.06] border-t border-white/[0.06]", children: connection.latest.map((item, i) => /* @__PURE__ */ jsx4(LatestRow, { item, zone }, `${i}-${item.title}`)) }) })
       ] })
     }
@@ -536,9 +544,9 @@ function ConnectionCard({ connection, zone, onRetry }) {
 function PlexPage() {
   const unmountSignal = useUnmountSignal();
   const zone = useDeckTimezone();
-  const [data, setData] = useState2(null);
-  const [error, setError] = useState2(null);
-  const [loading, setLoading] = useState2(true);
+  const [data, setData] = useState(null);
+  const [error, setError] = useState(null);
+  const [loading, setLoading] = useState(true);
   const seq = useRef2(0);
   const load = useCallback((refresh) => {
     const mine = ++seq.current;
@@ -554,7 +562,7 @@ function PlexPage() {
       if (mine === seq.current) setLoading(false);
     });
   }, [unmountSignal]);
-  useEffect3(() => {
+  useEffect2(() => {
     load(false);
   }, [load]);
   const reload = useCallback(() => load(true), [load]);

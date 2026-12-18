@@ -86,18 +86,20 @@ RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         r"broken pipe|connection reset|stale (nfs )?file handle|connection (was )?(lost|closed)|"
         r"transport endpoint is not connected|host is down|(write|read) error - (connection timed out|no route)", re.IGNORECASE)),
     ("storage_offline", re.compile(
-        r"storage '[^']*' (is not (online|available)|does not exist|is disabled)|(could not|unable to) activate storage|"
+        r"storage '[^']*+' (is not (online|available)|does not exist|is disabled)|(could not|unable to) activate storage|"
         r"is not mounted|mount error|can't mount|does not exist or is unreachable", re.IGNORECASE)),
+    # Pro Zeile reicht das erste Vorkommen des Präfixes für die Suche nach dem nachfolgenden Ende.
     ("locked", re.compile(
-        r"can't (lock|acquire lock)|unable to acquire lock|\b(VM|CT) is locked|lock .*got timeout|lock request timeout",
+        r"can't (lock|acquire lock)|unable to acquire lock|\b(VM|CT) is locked|(?m:(?>^.*?lock ).*got timeout)|lock request timeout",
         re.IGNORECASE)),
     ("guest_agent", re.compile(r"guest-fsfreeze|fs-?freeze|guest[- ]agent|qemu-guest-agent", re.IGNORECASE)),
-    ("vm_timeout", re.compile(r"qmp command .*(got timeout|timed out)", re.IGNORECASE)),
+    ("vm_timeout", re.compile(r"(?m:(?>^.*?qmp command ).*(got timeout|timed out))", re.IGNORECASE)),
     ("permission", re.compile(
         r"permission denied|operation not permitted|unable to create temporary directory|read-only file system", re.IGNORECASE)),
     ("io_error", re.compile(r"input/output error|\bI/O error|read error|write error", re.IGNORECASE)),
     ("guest_missing", re.compile(
-        r"configuration file .* does not exist|\b(VM|CT|guest) \d+ (does not exist|not found)|no such (VM|guest|container)|"
+        r"(?m:(?>^.*?configuration file ).* does not exist)|"
+        r"\b(VM|CT|guest) \d+ (does not exist|not found)|no such (VM|guest|container)|"
         r"unable to find (VM|CT|guest) '?\d+", re.IGNORECASE)),
     ("aborted", re.compile(r"interrupted by signal|received interrupt|\baborted\b|unexpected status|\bkilled\b", re.IGNORECASE)),
     ("unreachable", re.compile(
@@ -116,11 +118,16 @@ QUIET_SECOND_PASS = frozenset({"no_space", "permission", "target_lost", "io_erro
 dann nur "exit code 2"). Der Gast-Agent nicht: "skipping guest-agent 'fs-freeze'" steht auch bei Erfolg da."""
 
 RAW_LIMIT = 300
+LOG_LINE_LIMIT = 4096
 
 _START_RE = re.compile(r"Starting Backup of VM (\d+)\b")
 _FINISHED_RE = re.compile(r"Finished Backup of VM (\d+)\b")
 _ERROR_RE = re.compile(r"(^|\s)(TASK )?ERROR:", re.IGNORECASE)
 _JOB_ERRORS_RE = re.compile(r"\bjob errors\s*$", re.IGNORECASE)
+
+
+def _bounded_line(line: str) -> str:
+    return line if len(line) <= LOG_LINE_LIMIT else line[:LOG_LINE_LIMIT]
 
 
 def _section(lines: list[str], vmid: str) -> tuple[list[str], bool]:
@@ -143,7 +150,7 @@ def relevant_lines(lines: list[str]) -> list[str]:
     So viel wird zwischengespeichert, nicht das ganze Protokoll."""
     quiet = [RULES_BY_KEY[key] for key in QUIET_SECOND_PASS]
     return [
-        line for line in lines
+        line for line in map(_bounded_line, lines)
         if _START_RE.search(line) or _FINISHED_RE.search(line) or _ERROR_RE.search(line) or any(p.search(line) for p in quiet)
     ]
 
@@ -165,15 +172,16 @@ def _clean(line: str) -> str:
 def explain(vmid: str, task_status: str | None, log_lines: list[str] | None) -> dict[str, Any]:
     """-> `{"key", "what", "todo", "detail"}`. `detail` ist die beste Fehlerzeile von Proxmox (gekürzt, ohne "ERROR:"),
     sonst der Aufgabenstatus. `log_lines` ist `None`, wenn das Protokoll nicht lesbar war; dann zählt nur der Status."""
-    status = (task_status or "").strip()
-    section, found = _section(log_lines or [], str(vmid))
+    status = (task_status or "")[:LOG_LINE_LIMIT].strip()
+    section, found = _section([_bounded_line(line) for line in log_lines or []], str(vmid))
     errors = [line for line in section if _ERROR_RE.search(line)]
     if status and status.lower() not in ("job errors", "ok"):
         errors.append(status)
     own = [line for line in errors if re.search(rf"\b(VM|CT) {re.escape(str(vmid))}\b", line)]
-    quiet = [line for line in section if line not in errors]
+    error_lines = set(errors)
+    quiet = [line for line in section if line not in error_lines]
     finished = any((m := _FINISHED_RE.search(line)) and m.group(1) == str(vmid) for line in section)
-    if found and finished and not [line for line in errors if not _JOB_ERRORS_RE.search(line)]:
+    if found and finished and getattr(log_lines, "complete", True) and all(_JOB_ERRORS_RE.search(line) for line in errors):
         # Der eigene Abschnitt endet sauber, "job errors" kommt von einem anderen Gast im selben Lauf.
         text = TEXTS["backup.failure.other_guest"]
         return {"key": "other_guest", "what": text["what"], "todo": text["todo"], "detail": status or None}

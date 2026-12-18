@@ -6,13 +6,21 @@ import asyncio
 import math
 import re
 import time
+import zlib
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from http.cookies import CookieError, SimpleCookie
-from typing import Any
+from io import BytesIO
+from typing import Any, Protocol
 from urllib.parse import urlsplit
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
+
+import httpx
+from cryptography import x509
+from nodvard_sdk.errors import NodvardError
 
 from .config import NPMPLUS_HTTPS_HINT
 from .transport import (
@@ -28,9 +36,13 @@ from .transport import (
 )
 
 SERVICE = "Nginx Proxy Manager"
+MAX_CERTIFICATE_ARCHIVE_BYTES = 1024 * 1024
+CERTIFICATE_EXPORT_BUDGET_S = 10.0
+CERTIFICATE_EXPORT_PARALLELISM = 4
 
-# Ab so vielen Tagen vor dem Ablauf gilt ein Zertifikat als "läuft bald ab".
+# Obergrenze für die Warnfrist.
 WARN_DAYS = 14
+_MAX_CERTIFICATES = 1000
 # Nach einer abgelehnten Anmeldung so lange nicht erneut versuchen, sonst wäre jede Kachel-Aktualisierung ein Fehlversuch.
 LOGIN_RETRY_AFTER_S = 30.0
 _MAX_LOGIN_RETRY_AFTER_S = 15 * 60
@@ -43,6 +55,10 @@ _COOKIE_VALUE = re.compile(r"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]+")  # co
 
 class NpmError(ServiceError):
     state = "unreachable"
+
+
+class CertificateLimitExceeded(NpmError):
+    pass
 
 
 class NpmAuthError(NpmError):
@@ -120,7 +136,9 @@ CERT_STATUS_LABEL = {"ok": "gültig", "warn": "läuft bald ab", "expired": "abge
 CERT_STATUS_TONE = {"ok": "good", "warn": "warn", "expired": "danger", "unknown": "neutral"}
 
 
-def certificate_state(expires_at: datetime | None, now: datetime, *, warn_days: int = WARN_DAYS) -> tuple[str, int | None]:
+def certificate_state(
+    expires_at: datetime | None, now: datetime, *, starts_at: datetime | None = None, warn_days: int = WARN_DAYS,
+) -> tuple[str, int | None]:
     """(`ok`, `warn`, `expired` oder `unknown`; volle Tage bis zum Ablauf, negativ wenn schon abgelaufen)."""
     if expires_at is None:
         return "unknown", None
@@ -128,7 +146,10 @@ def certificate_state(expires_at: datetime | None, now: datetime, *, warn_days: 
     days = math.floor(seconds / 86400)
     if seconds <= 0:
         return "expired", days
-    if seconds <= warn_days * 86400:
+    warning_seconds = warn_days * 86400
+    if starts_at is not None and starts_at < expires_at:
+        warning_seconds = min(warning_seconds, (expires_at - starts_at).total_seconds() / 3)
+    if seconds <= warning_seconds:
         return "warn", days
     return "ok", days
 
@@ -155,7 +176,26 @@ def _domains(raw: Any) -> list[str]:
     return []
 
 
-def parse_certificate(raw: Any, now: datetime) -> dict[str, Any] | None:
+def _certificate_start(raw: dict[str, Any], expires_at: datetime | None) -> datetime | None:
+    meta = raw.get("meta")
+    if not isinstance(meta, dict):
+        return None
+    for key in ("letsencrypt_certificate", "certificate"):
+        info = meta.get(key)
+        dates = info.get("dates") if isinstance(info, dict) else None
+        if not isinstance(dates, dict):
+            continue
+        try:
+            start = datetime.fromtimestamp(float(dates["from"]), timezone.utc)
+            end = datetime.fromtimestamp(float(dates["to"]), timezone.utc)
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            continue
+        if end == expires_at and start < end:
+            return start
+    return None
+
+
+def parse_certificate(raw: Any, now: datetime, *, starts_at: datetime | None = None) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
     cert_id = as_int(raw.get("id"))
@@ -163,7 +203,7 @@ def parse_certificate(raw: Any, now: datetime) -> dict[str, Any] | None:
         return None
     domains = _domains(raw.get("domain_names"))
     expires_at = parse_datetime(raw.get("expires_on"))
-    status, days = certificate_state(expires_at, now)
+    status, days = certificate_state(expires_at, now, starts_at=starts_at or _certificate_start(raw, expires_at))
     provider = str(raw.get("provider") or "")
     return {
         "id": cert_id,
@@ -217,10 +257,23 @@ def parse_proxy_host(
     }
 
 
+class NpmHttp(HttpLike, Protocol):
+    def stream(self, method: str, url: str, **kwargs: Any) -> AbstractAsyncContextManager[httpx.Response]: ...
+
+
+def _auth_headers(token: str | None, cookie: str | None) -> dict[str, str]:
+    headers = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if cookie:
+        headers["Cookie"] = f"{SESSION_COOKIE}={cookie}"
+    return headers
+
+
 class NpmClient:
     def __init__(
         self,
-        http: HttpLike,
+        http: NpmHttp,
         *,
         base_url: str,
         identity: str,
@@ -244,6 +297,8 @@ class NpmClient:
         self._refresh_at = 0.0
         self._login_error: NpmError | None = None
         self._login_retry_at = 0.0
+        self._certificate_dates: dict[tuple[int, datetime], tuple[datetime, datetime]] = {}
+        self._certificate_lock = asyncio.Lock()
 
     @property
     def base_url(self) -> str:
@@ -252,11 +307,7 @@ class NpmClient:
     async def _send(
         self, method: str, path: str, *, token: str | None = None, cookie: str | None = None, json: Any = None
     ) -> Any:
-        headers = {"Accept": "application/json"}
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        if cookie:
-            headers["Cookie"] = f"{SESSION_COOKIE}={cookie}"
+        headers = {"Accept": "application/json", **_auth_headers(token, cookie)}
         kwargs: dict[str, Any] = {"headers": headers}
         if json is not None:
             kwargs["json"] = json
@@ -374,17 +425,20 @@ class NpmClient:
                 await self._login()
             return self._token, self._cookie
 
+    async def _renew_auth(self, token: str | None, cookie: str | None) -> tuple[str | None, str | None]:
+        async with self._lock:
+            if (self._token, self._cookie) == (token, cookie):
+                self._token = self._cookie = None
+            if self._token is None and self._cookie is None:
+                await self._login()
+            return self._token, self._cookie
+
     async def _api(self, method: str, path: str) -> Any:
         token, cookie = await self._current_auth()
         response = await self._send(method, path, token=token, cookie=cookie)
         if response.status_code == 401:
             # Sitzung abgelaufen oder widerrufen: genau einmal neu anmelden und wiederholen.
-            async with self._lock:
-                if (self._token, self._cookie) == (token, cookie):
-                    self._token = self._cookie = None
-                if self._token is None and self._cookie is None:
-                    await self._login()
-                token, cookie = self._token, self._cookie
+            token, cookie = await self._renew_auth(token, cookie)
             response = await self._send(method, path, token=token, cookie=cookie)
             if response.status_code == 401:
                 async with self._lock:
@@ -408,8 +462,100 @@ class NpmClient:
         body = await self._api_json("GET", "/api/nginx/certificates")
         if not isinstance(body, list):
             raise NpmError("Nginx Proxy Manager hat keine Zertifikatsliste geliefert.")
+        if len(body) > _MAX_CERTIFICATES:
+            raise CertificateLimitExceeded(f"Nginx Proxy Manager hat mehr als {_MAX_CERTIFICATES} Zertifikate geliefert.")
         moment = now or datetime.now(timezone.utc)
-        return [c for c in (parse_certificate(raw, moment) for raw in body) if c is not None]
+        async with self._certificate_lock:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + CERTIFICATE_EXPORT_BUDGET_S
+            certificates: list[dict[str, Any]] = []
+            to_check = []
+            current = set()
+            for raw in body:
+                cert = parse_certificate(raw, moment)
+                if cert is None:
+                    continue
+                certificates.append(cert)
+                expires = parse_datetime(cert["expires_at"])
+                if expires is None or _certificate_start(raw, expires) is not None:
+                    continue
+                key = (cert["id"], expires)
+                current.add(key)
+                if key in self._certificate_dates or cert["status"] in ("warn", "expired"):
+                    to_check.append((len(certificates) - 1, raw, key))
+            self._certificate_dates = {k: v for k, v in self._certificate_dates.items() if k in current}
+
+            # Nur tatsächlich fehlende Exporte teilen sich die verbleibende Zeit.
+            pending = [key for _, _, key in to_check if key not in self._certificate_dates]
+            size = CERTIFICATE_EXPORT_PARALLELISM
+            for offset in range(0, len(pending), size):
+                now_s = loop.time()
+                if now_s >= deadline:
+                    break
+                batches = math.ceil((len(pending) - offset) / size)
+                batch_deadline = now_s + (deadline - now_s) / batches
+                batch = pending[offset:offset + size]
+                results = await asyncio.gather(*(
+                    self._download_certificate_dates(cert_id, deadline=batch_deadline) for cert_id, _ in batch
+                ))
+                for key, dates in zip(batch, results, strict=True):
+                    if dates is not None:
+                        self._certificate_dates[key] = dates
+
+            for index, raw, key in to_check:
+                if key in self._certificate_dates:
+                    start, end = self._certificate_dates[key]
+                    updated = parse_certificate({**raw, "expires_on": end.isoformat()}, moment, starts_at=start)
+                    if updated is not None:
+                        certificates[index] = updated
+            return certificates
+
+    async def _read_certificate_archive(self, cert_id: int) -> bytearray | None:
+        url = f"{self._base}/api/nginx/certificates/{cert_id}/download"
+        token, cookie = await self._current_auth()
+        for attempt in range(2):
+            headers = {"Accept-Encoding": "identity", **_auth_headers(token, cookie)}
+            async with self._http.stream(
+                "GET", url, headers=headers, timeout=self._timeout_s, use_cookie_jar=False, follow_redirects=False,
+            ) as response:
+                if response.status_code == 200:
+                    if response.headers.get("content-encoding", "").strip().lower() not in ("", "identity"):
+                        return None
+                    content = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        if len(content) + len(chunk) > MAX_CERTIFICATE_ARCHIVE_BYTES:
+                            return None
+                        content.extend(chunk)
+                    return content
+                if response.status_code != 401:
+                    return None
+            if attempt == 0:
+                token, cookie = await self._renew_auth(token, cookie)
+        return None
+
+    async def _download_certificate_dates(self, cert_id: int, *, deadline: float) -> tuple[datetime, datetime] | None:
+        # Der Export kann den privaten Schlüssel enthalten.
+        if self._insecure_tls or urlsplit(self._base).scheme != "https":
+            return None
+        if asyncio.get_running_loop().time() >= deadline:
+            return None
+        try:
+            async with asyncio.timeout_at(deadline):
+                content = await self._read_certificate_archive(cert_id)
+            if content is None:
+                return None
+            with ZipFile(BytesIO(content)) as archive:
+                entry = archive.getinfo("fullchain.pem")
+                if entry.file_size > MAX_CERTIFICATE_ARCHIVE_BYTES or entry.compress_type not in (ZIP_STORED, ZIP_DEFLATED):
+                    return None
+                with archive.open(entry) as chain:
+                    certificate = x509.load_pem_x509_certificate(chain.read(MAX_CERTIFICATE_ARCHIVE_BYTES))
+            return certificate.not_valid_before_utc, certificate.not_valid_after_utc
+        except (
+            NpmError, NodvardError, httpx.HTTPError, httpx.InvalidURL,
+            BadZipFile, KeyError, ValueError, OSError, RuntimeError, zlib.error,
+        ):
+            return None
 
     async def proxy_hosts(
         self, certificates: list[dict[str, Any]] | None = None, *, require_known_state: bool = False

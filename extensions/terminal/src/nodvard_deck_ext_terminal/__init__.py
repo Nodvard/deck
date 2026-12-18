@@ -13,8 +13,9 @@ import secrets
 import stat as statmod
 import tempfile
 import unicodedata
+from collections import deque
 from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, aclosing
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
 from typing import Any
@@ -32,7 +33,7 @@ from nodvard_sdk import (
     Risk,
 )
 from nodvard_sdk.actions import ActionRequest
-from nodvard_sdk.errors import HostUnreachable
+from nodvard_sdk.errors import FileSearchIncomplete, HostUnreachable
 
 
 class _SshTerminalSession:
@@ -132,7 +133,9 @@ _BINARY_EXTENSIONS = {
     ".png", ".ppt", ".pptx", ".pyc", ".so", ".tar", ".webm", ".webp", ".xls", ".xlsx", ".xz", ".zip",
 }
 _MAX_CONTENT_BYTES_PER_FILE = 64 * 1024
-_MAX_CONTENT_READS = 50
+_MAX_CONTENT_READS = 200
+_MAX_SEARCH_DIRS = 2_000
+_MAX_SEARCH_ENTRIES = 200_000
 _CONTENT_TIMEOUT_S = 5.0
 
 
@@ -565,10 +568,6 @@ class _SshFileSource:
 
     `label` ist der Anzeigename des Hosts, damit die Seitenleiste mehrere unterscheidet (`_TerminalFileSourceProvider`)."""
 
-    _MAX_RESULTS = 200
-    _MAX_DIRS_VISITED = 500
-    _MAX_CONCURRENCY = 8
-
     def __init__(self, ctx: ExtensionContext, host_id: str, *, label: str | None = None) -> None:
         self.source_id = f"ssh-sftp:{host_id}"
         self.host_id = host_id  # optional laut SDK: der Dateimanager zeigt Status und System des Servers
@@ -758,77 +757,110 @@ class _SshFileSource:
             await sftp.rename(str(src), target)
             return await _entry_after_rename(sftp, dst)
 
-    async def _list_children_or_empty(self, sftp: Any, path: PurePosixPath) -> list[FileEntry]:
-        try:
-            return await self._list_children(sftp, path)
-        except Exception:  # noqa: BLE001 - ein einzelnes nicht lesbares Unterverzeichnis
-            # (z. B. Rechte) darf die Suche der anderen nicht abbrechen.
-            return []
-
     async def _content_matches(self, sftp: Any, path: str, needle: str) -> bool:
         """Liest höchstens `_MAX_CONTENT_BYTES_PER_FILE` über die Sitzung von `search()`; `open_read()` öffnete eine neue."""
         read = 0
         buf = bytearray()
-        try:
-            async with asyncio.timeout(_CONTENT_TIMEOUT_S):
-                attrs = await sftp.stat(path)
-                if attrs.permissions is None or not statmod.S_ISREG(attrs.permissions):
-                    return False
-                async with sftp.open(path, "rb") as f:
-                    while read < _MAX_CONTENT_BYTES_PER_FILE:
-                        chunk = await f.read(65536)
-                        if not chunk:
-                            break
-                        buf.extend(chunk)
-                        read += len(chunk)
-        except Exception:  # noqa: BLE001 - eine einzelne nicht lesbare Datei darf die Suche nicht abbrechen
-            return False
+        async with asyncio.timeout(_CONTENT_TIMEOUT_S):
+            attrs = await sftp.stat(path)
+            if attrs.permissions is None or not statmod.S_ISREG(attrs.permissions):
+                return False
+            async with sftp.open(path, "rb") as f:
+                while read < _MAX_CONTENT_BYTES_PER_FILE:
+                    chunk = await f.read(_MAX_CONTENT_BYTES_PER_FILE - read)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    read += len(chunk)
         if b"\x00" in buf:
             return False
         return needle in buf.decode("utf-8", errors="replace").lower()
 
+    async def _search_children(self, sftp: Any, path: PurePosixPath, *, limit: int) -> AsyncIterator[FileEntry]:
+        dots = {".", ".."}
+        async with aclosing(sftp.scandir(str(path))) as names:
+            async for name in names:
+                if name.filename in dots:
+                    dots.remove(name.filename)
+                    continue
+                if limit == 0 or name.filename in (".", ".."):
+                    raise FileSearchIncomplete
+                limit -= 1
+                child = path / name.filename
+                if not _is_symlink(name.attrs):
+                    yield _attrs_to_entry(child, name.attrs)
+                    continue
+                try:
+                    target = await sftp.stat(str(child))
+                except Exception:  # noqa: BLE001 - der Link bleibt für die Namenssuche sichtbar
+                    yield _broken_link_entry(child, name.attrs)
+                else:
+                    entry = _attrs_to_entry(child, target)
+                    entry.metadata["symlink"] = True
+                    yield entry
+
     async def search(self, query: str, *, root: PurePosixPath) -> AsyncIterator[FileEntry]:  # noqa: ANN201
-        """Sucht `query` in Dateinamen und (bei Textdateien) Inhalten, per begrenzter Breitensuche ab `root`."""
-        # SFTP kann nicht auf dem Server suchen, deshalb eine begrenzte Breitensuche (Grenzen wie bei Nextcloud) über eine
-        # einzige Sitzung; `asyncio.gather()` schickt mehrere `listdir`/`stat` gleichzeitig, SFTP erlaubt Pipelining.
-        # Dateien mit unbekannter Endung dürfen das Lesebudget für bekannte Textdateien nicht aufbrauchen.
+        """Sucht in Namen und Textdateien mit einem festen Arbeitslimit."""
         host = await self._host()
         needle = query.lower()
         async with self._ctx.exec.sftp(host) as sftp:
-            frontier: list[PurePosixPath] = [root]
-            visited_dirs = 0
-            results = 0
+            frontier = deque([root])
+            seen = {root}
+            scanned = 0
             remaining_reads = _MAX_CONTENT_READS
+            incomplete = False
             deferred: list[FileEntry] = []
-            while frontier and results < self._MAX_RESULTS and visited_dirs < self._MAX_DIRS_VISITED:
-                take = min(self._MAX_CONCURRENCY, self._MAX_DIRS_VISITED - visited_dirs)
-                batch, frontier = frontier[:take], frontier[take:]
-                listings = await asyncio.gather(*(self._list_children_or_empty(sftp, p) for p in batch))
-                visited_dirs += len(batch)
-                for entries in listings:
-                    for entry in entries:
-                        matched = needle in entry.name.lower()
-                        if not matched and not entry.is_dir and remaining_reads:
-                            suffix = PurePosixPath(entry.name).suffix.lower()
-                            if not suffix or suffix in _TEXT_EXTENSIONS:
-                                remaining_reads -= 1
-                                matched = await self._content_matches(sftp, entry.path, needle)
-                            elif suffix not in _BINARY_EXTENSIONS and len(deferred) < remaining_reads:
-                                deferred.append(entry)
-                        if matched:
-                            yield entry
-                            results += 1
-                            if results >= self._MAX_RESULTS:
-                                return
-                        if entry.is_dir:
-                            frontier.append(PurePosixPath(entry.path))
 
-            for entry in deferred[:remaining_reads]:
-                if await self._content_matches(sftp, entry.path, needle):
+            async def content_matches(entry: FileEntry) -> bool:
+                nonlocal remaining_reads, incomplete
+                if remaining_reads:
+                    remaining_reads -= 1
+                    try:
+                        return await self._content_matches(sftp, entry.path, needle)
+                    except Exception:  # noqa: BLE001 - die anderen Dateien bleiben durchsuchbar
+                        pass
+                incomplete = True
+                return False
+
+            while frontier:
+                path = frontier.popleft()
+                try:
+                    async with aclosing(self._search_children(sftp, path, limit=_MAX_SEARCH_ENTRIES - scanned)) as entries:
+                        async for entry in entries:
+                            scanned += 1
+                            matched = needle in entry.name.lower()
+                            if not matched and not entry.is_dir and not entry.metadata.get("broken"):
+                                suffix = PurePosixPath(entry.name).suffix.lower()
+                                if not suffix or suffix in _TEXT_EXTENSIONS:
+                                    matched = await content_matches(entry)
+                                elif suffix not in _BINARY_EXTENSIONS:
+                                    if len(deferred) < remaining_reads:
+                                        deferred.append(entry)
+                                    else:
+                                        incomplete = True
+                            if matched:
+                                yield entry
+                            if entry.is_dir and not entry.metadata.get("symlink"):
+                                folder = PurePosixPath(entry.path)
+                                if folder not in seen:
+                                    if len(seen) >= _MAX_SEARCH_DIRS:
+                                        incomplete = True
+                                    else:
+                                        seen.add(folder)
+                                        frontier.append(folder)
+                except FileSearchIncomplete:
+                    incomplete = True
+                    break
+                except Exception:
+                    if path == root:
+                        raise
+                    incomplete = True
+
+            for entry in deferred:
+                if await content_matches(entry):
                     yield entry
-                    results += 1
-                    if results >= self._MAX_RESULTS:
-                        return
+            if incomplete:
+                raise FileSearchIncomplete
 
     async def info(self):  # noqa: ANN201
         from nodvard_sdk import SourceInfo

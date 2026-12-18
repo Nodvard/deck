@@ -7,20 +7,27 @@ WebDAV-Mock (echtes HTTP auf einem echten TCP-Port, kein `respx`/Monkeypatch von
 from __future__ import annotations
 
 import asyncio
+import gzip
 import ipaddress
 import socket
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 
+import httpx
 import pytest
 import pytest_asyncio
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import Response as RawResponse
+from nodvard_sdk.errors import FileSearchIncomplete
 
+from nodvard_deck.ext import context
 from nodvard_deck.ext.runtime import get_extension_runtime
 from nodvard_deck.models import ExtensionRecord
 from nodvard_deck.services import extensions as extensions_service
+
+from extension_test_support import enable_module
 
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 _USERNAME = "alice"
@@ -36,6 +43,313 @@ def _cleanup_sys_path():
     for name in list(sys.modules):
         if name.startswith(("nodvard_deck_ext_", "lattice_ext_")):
             del sys.modules[name]
+
+
+@pytest.fixture
+def webdav_modules(monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO_EXTENSIONS_DIR / "nextcloud" / "src"))
+    from nodvard_deck_ext_nextcloud import capabilities, config, connector
+
+    return capabilities, config, connector
+
+
+def _webdav_http(monkeypatch, respond):
+    monkeypatch.setattr(context, "_direct_transport", lambda *args, **kwargs: httpx.MockTransport(respond))
+    permissions = ["net.outbound"]
+    return context.HttpHandle(context._PermissionChecker("nextcloud", permissions), permissions)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoding", ["gzip", "identity, gzip"])
+async def test_webdav_rejects_encoded_file_responses_before_reading(monkeypatch, webdav_modules, encoding):
+    _, _, dav = webdav_modules
+    requests = []
+    read = False
+
+    async def body():
+        nonlocal read
+        read = True
+        yield b""
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(206, headers={"Content-Encoding": encoding}, content=body())
+
+    http = _webdav_http(monkeypatch, respond)
+    connector = dav.NextcloudConnector(
+        SimpleNamespace(http=http), base_url="https://cloud.example.com", username=_USERNAME, password=_PASSWORD,
+    )
+    try:
+        with pytest.raises(dav.WebDavError, match="komprimiert"):
+            async with connector.open_read("/notes.txt", offset=1) as response:
+                async for _ in response.aiter_bytes():
+                    pass
+        (request,) = requests
+        assert request.headers["Accept-Encoding"] == "identity"
+        assert request.headers["Range"] == "bytes=1-"
+        assert not read
+    finally:
+        await http.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["list_children", "stat_one"])
+async def test_webdav_stops_reading_metadata_at_its_own_limit(monkeypatch, webdav_modules, method):
+    _, _, dav = webdav_modules
+    monkeypatch.setattr(dav, "_MAX_PROPFIND_BYTES", 64, raising=False)
+    read = []
+
+    async def body():
+        for chunk in (b" " * 64, b" ", b'<d:multistatus xmlns:d="DAV:"/>'):
+            read.append(chunk)
+            yield chunk
+
+    def respond(request):
+        assert request.method == "PROPFIND"
+        assert request.headers["Depth"] == ("1" if method == "list_children" else "0")
+        return httpx.Response(207, content=body())
+
+    http = _webdav_http(monkeypatch, respond)
+    try:
+        connector = dav.NextcloudConnector(
+            SimpleNamespace(http=http), base_url="https://cloud.example.com", username=_USERNAME, password=_PASSWORD,
+        )
+        with pytest.raises(dav.WebDavError, match="zu groß"):
+            await getattr(connector, method)("/")
+    finally:
+        await http.aclose()
+    assert list(map(len, read)) == [64, 1]
+
+
+@pytest.mark.asyncio
+async def test_webdav_provider_caps_concurrent_metadata_responses(monkeypatch, webdav_modules):
+    capabilities, config, dav = webdav_modules
+    release = asyncio.Event()
+    all_started = asyncio.Event()
+    started = 0
+    receiving = 0
+    peak_receiving = 0
+    count = 8
+
+    async def body():
+        nonlocal receiving, peak_receiving
+        receiving += 1
+        peak_receiving = max(peak_receiving, receiving)
+        try:
+            await release.wait()
+            yield b'<d:multistatus xmlns:d="DAV:"/>'
+        finally:
+            receiving -= 1
+
+    http = _webdav_http(monkeypatch, lambda request: httpx.Response(207, content=body()))
+    ctx = SimpleNamespace(http=http)
+
+    async def build_connector(ctx):
+        return dav.NextcloudConnector(ctx, base_url="https://cloud.example.com", username=_USERNAME, password=_PASSWORD)
+
+    monkeypatch.setattr(config, "build_connector", build_connector)
+    provider = capabilities.NextcloudFileSourceProvider(ctx)
+    sources = [source for _ in range(2) for source in await provider.file_sources()]
+
+    async def list_dir(index):
+        nonlocal started
+        started += 1
+        if started == count:
+            all_started.set()
+        return await sources[index % len(sources)].list_dir(PurePosixPath(f"/docs{index}"))
+
+    tasks = [asyncio.create_task(list_dir(index)) for index in range(count)]
+    try:
+        await asyncio.wait_for(all_started.wait(), timeout=2)
+        release.set()
+        pages = await asyncio.wait_for(asyncio.gather(*tasks), timeout=2)
+        assert [page.items for page in pages] == [[]] * count
+        assert peak_receiving == 4
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_webdav_uploads_leave_metadata_slots_free(monkeypatch, webdav_modules):
+    capabilities, _, dav = webdav_modules
+    count = capabilities._MAX_CONCURRENT_PROPFIND
+    all_started = asyncio.Event()
+    release = asyncio.Event()
+    started = 0
+
+    async def body():
+        nonlocal started
+        started += 1
+        if started == count:
+            all_started.set()
+        await release.wait()
+        yield b"test"
+
+    def respond(request):
+        if request.method == "PUT":
+            assert request.content == b"test"
+            return httpx.Response(201)
+        assert request.method == "PROPFIND"
+        href = request.url.path
+        if request.headers["Depth"] == "1":
+            href = f"{href.rstrip('/')}/notes.txt"
+        return httpx.Response(207, content=(
+            f'<d:multistatus xmlns:d="DAV:"><d:response><d:href>{href}</d:href>'
+            '<d:propstat><d:prop><d:resourcetype/></d:prop></d:propstat></d:response></d:multistatus>'
+        ).encode())
+
+    http = _webdav_http(monkeypatch, respond)
+    ctx = SimpleNamespace(http=http)
+    connector = dav.NextcloudConnector(ctx, base_url="https://cloud.example.com", username=_USERNAME, password=_PASSWORD)
+    source = capabilities.NextcloudFileSource(ctx, connector)
+    paths = [PurePosixPath(f"/upload-{i}.txt") for i in range(count)]
+    tasks = [asyncio.create_task(source.open_write(path, body())) for path in paths]
+    try:
+        await asyncio.wait_for(all_started.wait(), timeout=2)
+        with monkeypatch.context() as patch:
+            patch.setattr(capabilities, "_METADATA_SLOT_TIMEOUT_S", 0)
+            page = await source.list_dir(PurePosixPath("/"))
+        assert [entry.path for entry in page.items] == ["/notes.txt"]
+        release.set()
+        entries = await asyncio.wait_for(asyncio.gather(*tasks), timeout=2)
+        assert [entry.path for entry in entries] == list(map(str, paths))
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_webdav_metadata_has_a_total_deadline(monkeypatch, webdav_modules):
+    capabilities, _, dav = webdav_modules
+    monkeypatch.setattr(dav, "_PROPFIND_TIMEOUT_S", 0.05, raising=False)
+    closed = asyncio.Event()
+
+    async def body():
+        try:
+            await asyncio.Future()
+        finally:
+            closed.set()
+        yield b""
+
+    def respond(request):
+        if request.url.path.endswith("/slow"):
+            return httpx.Response(207, content=body())
+        return httpx.Response(207, content=b'<d:multistatus xmlns:d="DAV:"/>')
+
+    http = _webdav_http(monkeypatch, respond)
+    ctx = SimpleNamespace(http=http)
+    connector = dav.NextcloudConnector(ctx, base_url="https://cloud.example.com", username=_USERNAME, password=_PASSWORD)
+    slots = asyncio.Semaphore(1)
+    source = capabilities.NextcloudFileSource(ctx, connector, metadata_slots=slots)
+    try:
+        with pytest.raises(dav.WebDavError, match="Zeitüberschreitung"):
+            await asyncio.wait_for(source.list_dir(PurePosixPath("/slow")), timeout=1)
+        assert closed.is_set()
+        assert not slots.locked()
+        assert (await source.list_dir(PurePosixPath("/fast"))).items == []
+    finally:
+        await http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_webdav_metadata_slot_wait_has_a_deadline(monkeypatch, webdav_modules):
+    capabilities, _, dav = webdav_modules
+    monkeypatch.setattr(capabilities, "_METADATA_SLOT_TIMEOUT_S", 0, raising=False)
+    http = _webdav_http(monkeypatch, lambda request: httpx.Response(207, content=b'<d:multistatus xmlns:d="DAV:"/>'))
+    ctx = SimpleNamespace(http=http)
+    connector = dav.NextcloudConnector(ctx, base_url="https://cloud.example.com", username=_USERNAME, password=_PASSWORD)
+    slots = asyncio.Semaphore(1)
+    source = capabilities.NextcloudFileSource(ctx, connector, metadata_slots=slots)
+    try:
+        async with slots:
+            with pytest.raises(dav.WebDavError, match="Zu viele"):
+                await asyncio.wait_for(source.stat(PurePosixPath("/")), timeout=1)
+            assert slots.locked()
+        assert (await source.list_dir(PurePosixPath("/"))).items == []
+    finally:
+        await http.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["PUT", "MKCOL", "MOVE"])
+async def test_webdav_write_outcome_when_metadata_slots_are_busy(monkeypatch, webdav_modules, method):
+    capabilities, _, dav = webdav_modules
+    monkeypatch.setattr(capabilities, "_METADATA_SLOT_TIMEOUT_S", 0)
+    methods = []
+    path = PurePosixPath("/target")
+    original = PurePosixPath("/original")
+
+    def respond(request):
+        methods.append(request.method)
+        if request.method != "PROPFIND":
+            return httpx.Response(201)
+        return httpx.Response(207, content=(
+            f'<d:multistatus xmlns:d="DAV:"><d:response><d:href>{request.url.path}</d:href>'
+            '<d:propstat><d:prop><d:resourcetype/></d:prop></d:propstat></d:response></d:multistatus>'
+        ).encode())
+
+    async def upload_body():
+        yield b"test"
+
+    http = _webdav_http(monkeypatch, respond)
+    ctx = SimpleNamespace(http=http)
+    connector = dav.NextcloudConnector(ctx, base_url="https://cloud.example.com", username=_USERNAME, password=_PASSWORD)
+    slots = asyncio.Semaphore(1)
+    source = capabilities.NextcloudFileSource(ctx, connector, metadata_slots=slots)
+
+    async def change():
+        if method == "PUT":
+            return await source.open_write(path, upload_body())
+        if method == "MKCOL":
+            return await source.mkdir(path)
+        return await source.rename(original, path)
+
+    try:
+        async with slots:
+            entry = await asyncio.wait_for(change(), timeout=1)
+            assert entry.path == str(path)
+            assert entry.is_dir is (method == "MKCOL")
+            assert methods == [method]
+        methods.clear()
+        assert (await asyncio.wait_for(change(), timeout=1)).path == str(path)
+        assert methods == (["PROPFIND", method] if method == "MOVE" else [method, "PROPFIND"])
+        assert not slots.locked()
+    finally:
+        await http.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deadline", ["slot", "request", "transport"])
+async def test_nextcloud_marks_timed_out_search_listings_incomplete(monkeypatch, webdav_modules, deadline):
+    capabilities, _, dav = webdav_modules
+    monkeypatch.setattr(capabilities, "_METADATA_SLOT_TIMEOUT_S", 0)
+    if deadline == "request":
+        monkeypatch.setattr(dav, "_PROPFIND_TIMEOUT_S", 0)
+
+    async def respond(request):
+        assert request.method == "PROPFIND"
+        if deadline == "transport":
+            raise httpx.ReadTimeout("Ordnerliste", request=request)
+        if deadline == "request":
+            await asyncio.Future()
+        pytest.fail("Ohne freien Platz darf kein PROPFIND starten.")
+
+    http = _webdav_http(monkeypatch, respond)
+    ctx = SimpleNamespace(http=http)
+    connector = dav.NextcloudConnector(ctx, base_url="https://cloud.example.com", username=_USERNAME, password=_PASSWORD)
+    source = capabilities.NextcloudFileSource(ctx, connector, metadata_slots=asyncio.Semaphore(0 if deadline == "slot" else 1))
+
+    async def search():
+        return [entry async for entry in source.search("notes", root=PurePosixPath("/"))]
+
+    try:
+        with pytest.raises(FileSearchIncomplete):
+            await asyncio.wait_for(search(), timeout=1)
+    finally:
+        await http.aclose()
 
 
 def _norm(path: str) -> str:
@@ -69,6 +383,9 @@ def _build_mock_webdav_app() -> tuple[FastAPI, dict]:
             "/photos/receipt.pdf": {"is_dir": False, "content": b"pdfbytes quetzalcoatl", "mime": "application/pdf"},
         },
         "calls": [],
+        "unavailable_stats": set(),
+        "unavailable_listings": set(),
+        "unconfirmed_uploads": set(),
     }
     app = FastAPI()
 
@@ -107,11 +424,15 @@ def _build_mock_webdav_app() -> tuple[FastAPI, dict]:
     async def propfind(username: str, path: str, depth: str = Header(default="1", alias="depth"), _: None = Depends_check(_check_auth)) -> Response:
         p = _norm(path)
         state["calls"].append(("PROPFIND", p, depth))
+        if p in state.get("unreadable", set()):
+            raise HTTPException(status_code=403, detail="Gesperrt.")
+        if (depth == "0" and p in state["unavailable_stats"]) or (depth == "1" and p in state["unavailable_listings"]):
+            return RawResponse(status_code=504)
         if p not in state["fs"]:
             raise HTTPException(status_code=404, detail="Nicht gefunden.")
         parts = [_entry_xml(p)]
         if depth == "1" and state["fs"][p]["is_dir"]:
-            for child in _direct_children(p):
+            for child in _direct_children(p) + state.get("extra_children", {}).get(p, []):
                 parts.append(_entry_xml(child))
         body = '<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">' + "".join(parts) + "</d:multistatus>"
         return RawResponse(content=body, media_type="application/xml", status_code=207)
@@ -124,14 +445,20 @@ def _build_mock_webdav_app() -> tuple[FastAPI, dict]:
             raise HTTPException(status_code=404, detail="Nicht gefunden.")
         if entry.get("redirect_to"):  # nur Tests: PROPFIND kennt die Datei, das Lesen wird umgeleitet
             return RawResponse(status_code=302, headers={"Location": entry["redirect_to"]})
+        if entry.get("gzip"):
+            return RawResponse(
+                content=gzip.compress(entry["content"]), media_type=entry["mime"], headers={"Content-Encoding": "gzip"},
+            )
         return RawResponse(content=entry["content"], media_type=entry["mime"])
 
     @app.put("/remote.php/dav/files/{username}/{path:path}")
     async def put_file(username: str, path: str, request: Request, _: None = Depends_check(_check_auth)) -> Response:
         p = _norm(path)
         content = await request.body()
-        state["fs"][p] = {"is_dir": False, "content": content, "mime": "application/octet-stream"}
         state["calls"].append(("PUT", p))
+        if p in state["unconfirmed_uploads"]:
+            return RawResponse(status_code=202)
+        state["fs"][p] = {"is_dir": False, "content": content, "mime": "application/octet-stream"}
         return RawResponse(status_code=201)
 
     @app.api_route("/remote.php/dav/files/{username}/{path:path}", methods=["MKCOL"])
@@ -211,7 +538,7 @@ async def _setup_nextcloud(
     await extensions_service.discover_and_sync(db_session, test_settings)
 
     token = await _bootstrap_owner(client)
-    enabled = await client.post("/api/v1/extensions/nextcloud/enable", headers=_auth_header(token))
+    enabled = await enable_module(client, "/api/v1/extensions/nextcloud/enable", headers=_auth_header(token))
     assert enabled.status_code == 200, enabled.text
 
     record = await db_session.get(ExtensionRecord, "nextcloud")
@@ -446,29 +773,103 @@ async def test_nextcloud_upload_mkdir_rename_remove_over_the_real_files_api(clie
 
 
 @pytest.mark.asyncio
-async def test_nextcloud_transfer_from_itself_streams_over_the_real_files_api(client, db_session, test_settings, mock_webdav):
-    """`/files/transfer` (docs/04 Paragraph 3): serverseitiges `open_read(A) ->
-    open_write(B)` -- hier A=B=nextcloud (einfachster echter Fall ohne eine zweite
-    Quelle), beweist trotzdem den vollen Pfad inklusive Job/Run + WS-Fortschritt."""
+@pytest.mark.parametrize("action", ["upload", "mkdir", "rename"])
+@pytest.mark.parametrize("relative", [False, True])
+async def test_nextcloud_confirmed_write_succeeds_when_target_stat_fails(
+    client, db_session, test_settings, mock_webdav, action, relative,
+):
+    from nodvard_deck.services import audit as audit_service
+
+    base_url, state = mock_webdav
+    headers = _auth_header(await _setup_nextcloud(client, db_session, test_settings, base_url))
+    path = "/docs/target"
+    requested = path.lstrip("/") if relative else path
+    state["unavailable_stats"].add(path)
+    url = f"/api/v1/files/nextcloud/{action}"
+    if action == "upload":
+        result = await client.post(url, params={"path": requested}, headers=headers, content=b"test")
+    elif action == "mkdir":
+        result = await client.post(url, json={"path": requested}, headers=headers)
+    else:
+        state["fs"]["/docs/source"] = {"is_dir": True}
+        result = await client.post(url, json={"src": "/docs/source", "dst": requested}, headers=headers)
+
+    assert path in state["fs"]
+    assert result.status_code == 200, result.text
+    assert result.json()["name"] == "target"
+    assert result.json()["path"] == path
+    assert result.json()["is_dir"] is (action != "upload")
+    if action == "upload":
+        assert result.json()["size"] == len(b"test")
+    entries = await audit_service.list_entries(db_session, target_id="nextcloud")
+    assert [e.outcome for e in entries if e.action == f"files.{action}"] == ["success"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target_stat_fails", [False, True])
+async def test_nextcloud_rename_survives_failed_source_stat(client, db_session, test_settings, mock_webdav, target_stat_fails):
+    base_url, state = mock_webdav
+    headers = _auth_header(await _setup_nextcloud(client, db_session, test_settings, base_url))
+    src, dst = "/docs/notes.txt", "/docs/moved.txt"
+    state["unavailable_stats"].add(src)
+    if target_stat_fails:
+        state["unavailable_stats"].add(dst)
+
+    answer = await client.post("/api/v1/files/nextcloud/rename", json={"src": src, "dst": dst}, headers=headers)
+
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["path"] == dst
+    assert answer.json()["size"] == (None if target_stat_fails else len(b"hello world"))
+    assert src not in state["fs"]
+    assert state["fs"][dst]["content"] == b"hello world"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["DELETE", "MOVE"])
+async def test_webdav_stops_reading_oversized_write_responses(monkeypatch, webdav_modules, method):
+    _, _, dav = webdav_modules
+    monkeypatch.setattr(dav, "_MAX_WRITE_RESPONSE_BYTES", 128, raising=False)
+    consumed = []
+
+    async def body():
+        for _ in range(8):
+            consumed.append(96)
+            yield b" " * 96
+
+    http = _webdav_http(monkeypatch, lambda request: httpx.Response(207, content=body()))
+    connector = dav.NextcloudConnector(
+        SimpleNamespace(http=http), base_url="https://cloud.example.com", username=_USERNAME, password=_PASSWORD,
+    )
+    try:
+        with pytest.raises(dav.WebDavError, match="zu groß"):
+            if method == "DELETE":
+                await connector.remove("/docs")
+            else:
+                await connector.rename("/docs", "/target")
+    finally:
+        await http.aclose()
+    assert consumed == [96, 96]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_nextcloud_transfer_requires_confirmed_upload(client, db_session, test_settings, mock_webdav, confirmed):
     import asyncio as _asyncio
 
     base_url, state = mock_webdav
     token = await _setup_nextcloud(client, db_session, test_settings, base_url)
     headers = _auth_header(token)
+    target = "/docs/copy.txt"
+    if not confirmed:
+        state["unconfirmed_uploads"].add(target)
 
     transfer = await client.post(
         "/api/v1/files/transfer",
-        json={"from": {"source": "nextcloud", "path": "/docs/notes.txt"}, "to": {"source": "nextcloud", "path": "/docs/copy.txt"}},
+        json={"from": {"source": "nextcloud", "path": "/docs/notes.txt"}, "to": {"source": "nextcloud", "path": target}},
         headers=headers,
     )
     assert transfer.status_code == 200, transfer.text
     run_id = transfer.json()["run_id"]
-
-    for _ in range(100):
-        if "/docs/copy.txt" in state["fs"]:
-            break
-        await _asyncio.sleep(0.02)
-    assert state["fs"]["/docs/copy.txt"]["content"] == b"hello world"
 
     from nodvard_deck.models import JobRun
 
@@ -478,7 +879,26 @@ async def test_nextcloud_transfer_from_itself_streams_over_the_real_files_api(cl
         if run.status != "running":
             break
         await _asyncio.sleep(0.02)
-    assert run.status == "succeeded"
+    assert ("PUT", target) in state["calls"]
+    if confirmed:
+        assert run.status == "succeeded"
+        assert state["fs"][target]["content"] == b"hello world"
+    else:
+        assert run.status == "failed"
+        assert target not in state["fs"]
+
+
+@pytest.mark.asyncio
+async def test_nextcloud_search_marks_gateway_timeout_as_incomplete(client, db_session, test_settings, mock_webdav):
+    base_url, state = mock_webdav
+    headers = _auth_header(await _setup_nextcloud(client, db_session, test_settings, base_url))
+    state["unavailable_listings"].add("/")
+
+    search = await client.get("/api/v1/files/search", params={"q": "beach"}, headers=headers)
+
+    assert search.status_code == 200, search.text
+    assert search.json() == []
+    assert search.headers["X-File-Search-Limited"] == "1"
 
 
 @pytest.mark.asyncio
@@ -542,6 +962,21 @@ async def test_nextcloud_search_finds_a_word_that_exists_only_in_file_content(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("other_hit", [False, True])
+async def test_nextcloud_search_marks_encoded_files_as_skipped(client, db_session, test_settings, mock_webdav, other_hit):
+    base_url, state = mock_webdav
+    token = await _setup_nextcloud(client, db_session, test_settings, base_url)
+    state["fs"]["/photos/journal.log"]["gzip"] = True
+    if other_hit:
+        state["fs"]["/docs/notes.txt"]["content"] = b"quetzalcoatl"
+
+    result = await client.get("/api/v1/files/search", params={"q": "quetzalcoatl"}, headers=_auth_header(token))
+    assert result.status_code == 200, result.text
+    assert result.headers.get("X-File-Search-Limited") == "1"
+    assert [hit["entry"]["path"] for hit in result.json()] == (["/docs/notes.txt"] if other_hit else [])
+
+
+@pytest.mark.asyncio
 async def test_nextcloud_content_search_skips_binary_files(client, db_session, test_settings, mock_webdav):
     """receipt.pdf enthaelt "quetzalcoatl" ebenfalls im Inhalt -- muss trotzdem NICHT
     gefunden werden, weil `_looks_like_text()` application/pdf ausschliesst. Ohne
@@ -568,6 +1003,31 @@ async def test_nextcloud_search_returns_empty_list_not_an_error_when_nothing_mat
     res = await client.get("/api/v1/files/search?q=xyz-nichts-passt-hier", headers=headers)
     assert res.status_code == 200, res.text
     assert res.json() == []
+    assert "X-File-Search-Limited" not in res.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("large_folder", "expected"), [("/", []), ("/docs", ["/photos/vacation/beach.jpg"])])
+async def test_nextcloud_reports_a_folder_over_the_listing_limit(
+    client, db_session, test_settings, mock_webdav, monkeypatch, large_folder, expected,
+):
+    base_url, state = mock_webdav
+    token = await _setup_nextcloud(client, db_session, test_settings, base_url)
+    connector = sys.modules["nodvard_deck_ext_nextcloud.connector"]
+    monkeypatch.setattr(connector, "_MAX_PROPFIND_BYTES", 2048)
+    for i in range(10):
+        state["fs"][f"{large_folder.rstrip('/')}/file-{i}.txt"] = {
+            "is_dir": False, "content": b"", "mime": "text/plain",
+        }
+    headers = _auth_header(token)
+
+    listing = await client.get("/api/v1/files/nextcloud/list", params={"path": large_folder}, headers=headers)
+    search = await client.get("/api/v1/files/search", params={"q": "beach"}, headers=headers)
+    assert listing.status_code == 502
+    assert "zu groß" in listing.json()["detail"]
+    assert search.status_code == 200
+    assert search.headers["X-File-Search-Limited"] == "1"
+    assert [hit["entry"]["path"] for hit in search.json()] == expected
 
 
 def _write_self_signed_cert(tmp_path: Path) -> tuple[str, str]:
@@ -667,3 +1127,77 @@ async def test_nextcloud_https_self_signed_cert_succeeds_with_insecure_tls_setti
     loaded = runtime.loaded["nextcloud"]
     report = await loaded.instance.health(loaded.ctx)
     assert report.healthy is True
+
+@pytest.mark.asyncio
+async def test_nextcloud_search_reaches_all_100000_names_and_more_than_500_folders(client, db_session, test_settings, mock_webdav):
+    base_url, state = mock_webdav
+    token = await _setup_nextcloud(client, db_session, test_settings, base_url)
+    state["fs"] = {"/": {"is_dir": True}}
+    for i in range(600):
+        state["fs"][f"/ordner{i:03d}"] = {"is_dir": True}
+    for i in range(100_000):
+        state["fs"][f"/ordner{i % 600:03d}/treffer{i:06d}.bin"] = {"is_dir": False, "content": b"", "mime": "application/octet-stream"}
+    headers = _auth_header(token)
+    state["calls"].clear()
+    cursor = 0
+    for _ in range(2):
+        assert cursor is not None
+        response = await client.get("/api/v1/files/search/page", params={"q": "treffer", "sources": "nextcloud", "cursor": cursor}, headers=headers)
+        assert response.status_code == 200, response.text
+        page = response.json()
+        assert page["total"] == 100_000 and len(page["items"]) == 500
+        cursor = page["next_cursor"]
+        assert page["failed_sources"] == []
+    assert sum(method == "PROPFIND" for method, *_ in state["calls"]) == 601
+
+@pytest.mark.asyncio
+async def test_nextcloud_content_search_reaches_files_after_the_first_50(client, db_session, test_settings, mock_webdav):
+    base_url, state = mock_webdav
+    token = await _setup_nextcloud(client, db_session, test_settings, base_url)
+    state["fs"] = {"/": {"is_dir": True}}
+    for i in range(60):
+        state["fs"][f"/datei{i:03d}.txt"] = {"is_dir": False, "content": b"gesucht" if i == 59 else b"anderer Inhalt", "mime": "text/plain"}
+    response = await client.get("/api/v1/files/search/page?q=gesucht", headers=_auth_header(token))
+    assert response.status_code == 200, response.text
+    assert [hit["entry"]["path"] for hit in response.json()["items"]] == ["/datei059.txt"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unreadable", ["/", "/photos"])
+async def test_nextcloud_search_reports_unreadable_folders(client, db_session, test_settings, mock_webdav, unreadable):
+    base_url, state = mock_webdav
+    token = await _setup_nextcloud(client, db_session, test_settings, base_url)
+    state["unreadable"] = {unreadable}
+    response = await client.get("/api/v1/files/search/page?q=notes", headers=_auth_header(token))
+    assert response.status_code == 200
+    page = response.json()
+    assert page["failed_sources"] == ["nextcloud"]
+    assert [hit["entry"]["path"] for hit in page["items"]] == ([] if unreadable == "/" else ["/docs/notes.txt"])
+
+
+@pytest.mark.asyncio
+async def test_nextcloud_search_checks_each_folder_once(client, db_session, test_settings, mock_webdav):
+    base_url, state = mock_webdav
+    token = await _setup_nextcloud(client, db_session, test_settings, base_url)
+    state["extra_children"] = {"/docs": ["/photos"], "/photos": ["/docs"]}
+    state["calls"].clear()
+    response = await asyncio.wait_for(client.get("/api/v1/files/search/page?q=notes", headers=_auth_header(token)), timeout=5)
+    assert response.status_code == 200 and response.json()["failed_sources"] == []
+    assert [hit["entry"]["path"] for hit in response.json()["items"]] == ["/docs/notes.txt"]
+    assert sorted(path for method, path, *_ in state["calls"] if method == "PROPFIND") == ["/", "/docs", "/photos", "/photos/vacation"]
+
+
+@pytest.mark.asyncio
+async def test_nextcloud_search_reports_when_the_content_budget_runs_out(
+    client, db_session, test_settings, mock_webdav, monkeypatch, webdav_modules,
+):
+    capabilities, _, _ = webdav_modules
+    base_url, state = mock_webdav
+    token = await _setup_nextcloud(client, db_session, test_settings, base_url)
+    state["fs"]["/docs/notes.txt"]["content"] = b"beach"
+    monkeypatch.setattr(capabilities, "_MAX_CONTENT_READS", 0)
+    response = await client.get("/api/v1/files/search/page?q=beach", headers=_auth_header(token))
+    assert response.status_code == 200
+    page = response.json()
+    assert page["failed_sources"] == ["nextcloud"]
+    assert [hit["entry"]["path"] for hit in page["items"]] == ["/photos/vacation/beach.jpg"]

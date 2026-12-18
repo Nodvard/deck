@@ -123,7 +123,7 @@ class Extension(NodvardExtension):
             self._service.forget(name)
 
     async def health(self, ctx: ExtensionContext) -> HealthReport:
-        # "Verbindung testen" prüft jede Verbindung mit `GET /api/` und leert den Zwischenspeicher samt Pause.
+        # Der Verbindungstest leert den Zwischenspeicher samt Pause und prüft `/api/` und `/api/states`.
         try:
             results = await self._service.test_connections()
         except Exception as exc:  # noqa: BLE001 - Health darf nie werfen

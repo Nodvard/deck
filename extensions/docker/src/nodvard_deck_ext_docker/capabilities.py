@@ -3,13 +3,15 @@ Jeder Container eines getaggten Hosts erscheint von selbst und verschwindet wied
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 import re
 import socket
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -145,17 +147,75 @@ def parse_restart_counts(text: str) -> dict[str, int]:
     return counts
 
 
+_MOUNT_ID_RE = re.compile(r"(?:^|/)containers/([0-9a-f]{64})/(hostname|hosts|resolv\.conf)$")
+_BOOT_ID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def _own_container_identity() -> tuple[str, bool]:
+    """Liefert die eigene ID oder einen Hostnamen als Hinweis, samt Bestätigung aus /proc."""
+    try:
+        cgroup = Path("/proc/self/cgroup").read_text(encoding="ascii")
+    except (OSError, UnicodeError):
+        cgroup = ""
+    match = re.search(r"(?:/docker/|/docker-)([0-9a-f]{64})(?:\.scope)?(?:\n|$)", cgroup)
+    if match:
+        return match.group(1), True
+
+    # Bei privater cgroup bleiben Dockers Mounts für /etc/hostname, /etc/hosts und /etc/resolv.conf sichtbar.
+    try:
+        mountinfo = Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        mountinfo = ""
+    ids = set()
+    for line in mountinfo.splitlines():
+        fields = line.split(" ", 5)
+        if len(fields) >= 5 and (match := _MOUNT_ID_RE.search(fields[3])) and fields[4] == f"/etc/{match[2]}":
+            ids.add(match[1])
+    hostname = socket.gethostname()
+    if not ids:
+        return hostname, False
+    if len(ids) == 1:
+        mount_id = ids.pop()
+        # Ein Bind-Mount kann von einem anderen Container stammen. Der Kernel-Hostname muss die ID stützen.
+        if hostname in (mount_id[:12], mount_id):
+            return mount_id, True
+    return "", False
+
+
 def _own_container_id() -> str:
-    return socket.gethostname()
+    return _own_container_identity()[0]
 
 
 def is_own_container(container_id: str) -> bool:
-    """Läuft dieser Container Nodvard Deck selbst? Vergleich auf die kurze ID (12 Zeichen, Hostname-Vorgabe von Docker);
-    "Stoppen" darauf würde die Oberfläche abschalten, aus der man ihn wieder starten müsste."""
-    own = _own_container_id()
-    if not container_id or len(own) < 12:
+    """Vergleich mit der eigenen Container-ID, kurz oder vollständig."""
+    return _matches_container_id(container_id, _own_container_id())
+
+
+def _matches_container_id(container_id: str, own: str) -> bool:
+    if not DOCKER_ID_RE.fullmatch(container_id) or not DOCKER_ID_RE.fullmatch(own):
         return False
     return container_id.startswith(own) or own.startswith(container_id)
+
+
+async def _may_be_own_docker_host(ctx: ExtensionContext, host: Any, *, helper_version: int | None = None) -> bool:
+    """Prüft, ob der von docker-root angesprochene Host Decks Linux-Kernel teilen könnte."""
+    from .operate import BOOT_ID_MIN_VERSION, installed_helper_version
+
+    try:
+        local = Path(commands.HOST_BOOT_ID_PATH).read_text(encoding="ascii").strip()
+        if _BOOT_ID_RE.fullmatch(local):
+            if helper_version is None:
+                helper_version = await installed_helper_version(ctx, host)
+            if helper_version is None or helper_version < BOOT_ID_MIN_VERSION:
+                return True
+            result = await ctx.exec.run(host, commands.host_boot_id(), timeout_s=10)
+            remote = result.stdout.strip()
+            if result.exit_code == 0 and _BOOT_ID_RE.fullmatch(remote):
+                return local == remote
+    except Exception:  # noqa: BLE001 - eine fehlgeschlagene Abfrage schließt den eigenen Host nicht aus
+        return True
+    return True
+
 
 # Nur IPv4-Host-Bindungen (`0.0.0.0:8080->80/tcp`): `docker ps` listet denselben Port oft zusätzlich als IPv6-Zwilling
 # (`:::8080->80/tcp`). Gleich nummerierte Bindungen fasst Docker zu Bereichen zusammen (`0.0.0.0:80-81->80-81/tcp`),
@@ -354,7 +414,7 @@ def url_overrides(settings: dict[str, Any]) -> dict[str, str]:
 
 
 _PUBLISHED_RE = re.compile(
-    r"(?:^|[\s,])(\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-fA-F:]*\]|:*):(\d{1,5})(?:-(\d{1,5}))?->\d{1,5}(?:-\d{1,5})?/tcp"
+    r"(?:^|[\s,])(\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-fA-F:]*\]|::1|:*):(\d{1,5})(?:-(\d{1,5}))?->\d{1,5}(?:-\d{1,5})?/tcp"
 )
 
 
@@ -370,34 +430,73 @@ STOPPED_STATES = frozenset({"exited", "created", "dead", "restarting"})
 """Zustände, in denen `docker ps` keine Ports zeigt: die Zuordnung steht dann nur in der Container-Konfiguration
 (`restarting`: zwischen zwei Starts läuft der Container nicht)."""
 INSPECT_TIMEOUT_S = 5
+CATALOG_INSPECT_BUDGET_S = 10.0
+# Der Adress-Check wartet höchstens 45 Sekunden auf den Katalog.
+CATALOG_INSPECT_CUTOFF_S = 40.0
+NETWORK_MODE_RETRY_S = 60.0
 MAX_INSPECT_PER_HOST = 50
+INSPECT_PARALLELISM = 4
 
 
-def parse_port_bindings(stdout: str) -> dict[str, list[int]]:
-    """Zeilen `<volle ID>|<HostConfig.PortBindings als JSON>` (`docker inspect`) -> kurze ID (12 Zeichen) -> die TCP-Ports,
-    die der Container beim Start auf dem Server belegt. Ein leerer `HostPort` (Docker wählt den Port erst beim Start)
-    und eine Bindung nur an `127.0.0.1`/`::1` zählen nicht; kaputte Zeilen werden übersprungen."""
-    out: dict[str, list[int]] = {}
+@dataclass
+class _Ports:
+    published: set[int] = field(default_factory=set)
+    local_v4: set[int] = field(default_factory=set)
+    local_v6: set[int] = field(default_factory=set)
+
+    def add(self, host_ip: str, port: int) -> None:
+        ip = host_ip.strip("[]")
+        if not _loopback_bind(ip) and len(self.published) < MAX_PUBLISHED_PORTS:
+            self.published.add(port)
+        if ip in ("", "0.0.0.0", "127.0.0.1") and len(self.local_v4) < MAX_PUBLISHED_PORTS:
+            self.local_v4.add(port)
+        if ip in ("", "::", "::1") and len(self.local_v6) < MAX_PUBLISHED_PORTS:
+            self.local_v6.add(port)
+
+    def loopback(self) -> dict[str, list[int]]:
+        return {"127.0.0.1": sorted(self.local_v4), "::1": sorted(self.local_v6)}
+
+
+def parse_container_config(stdout: str) -> dict[str, tuple[list[int], str | None]]:
+    """Liest die auf dem Host erreichbaren TCP-Ports und den Netzwerkmodus je kurzer Container-ID."""
+    return {cid: (sorted(ports.published), mode) for cid, (ports, mode) in _container_bindings(stdout).items()}
+
+
+def _container_bindings(stdout: str) -> dict[str, tuple[_Ports, str | None]]:
+    out: dict[str, tuple[_Ports, str | None]] = {}
     for line in (stdout or "").splitlines():
         container_id, sep, raw = line.strip().partition("|")
+        mode_line = container_id.startswith("mode:")
+        container_id = container_id.removeprefix("mode:")
         if not sep or not DOCKER_ID_RE.match(container_id):
             continue
+        short_id = container_id[:12]
         try:
             bindings = json.loads(raw)
         except ValueError:
             continue
-        found: set[int] = set()
+        if mode_line:
+            if short_id in out and isinstance(bindings, str) and bindings:
+                out[short_id] = (out[short_id][0], bindings)
+            continue
+        mode = None
+        # Helfer 4 liefert beide Werte als Array, ältere nur das Port-Objekt.
+        if isinstance(bindings, list) and len(bindings) == 2:
+            bindings, raw_mode = bindings
+            if isinstance(raw_mode, str) and raw_mode:
+                mode = raw_mode
+        found = _Ports()
         if isinstance(bindings, dict):
             for key, binds in bindings.items():
                 if not isinstance(key, str) or not key.endswith("/tcp") or not isinstance(binds, list):
                     continue
                 for bind in binds:
-                    if not isinstance(bind, dict) or _loopback_bind(str(bind.get("HostIp") or "")):
+                    if not isinstance(bind, dict):
                         continue
                     host_port = bind.get("HostPort")
                     if isinstance(host_port, str) and host_port.isdigit() and 0 < int(host_port) <= 65535:
-                        found.add(int(host_port))
-        out[container_id[:12]] = sorted(found)[:MAX_PUBLISHED_PORTS]
+                        found.add(str(bind.get("HostIp") or ""), int(host_port))
+        out[short_id] = (found, mode)
     return out
 
 
@@ -405,19 +504,19 @@ def published_ports(ports: str) -> list[int]:
     """Alle TCP-Ports, die der Container auf dem Server veröffentlicht (IPv4 und IPv6, auch Bereiche), aufsteigend.
     Nicht gezählt: intern freigegebene Ports (`80/tcp` ohne `->`) und Bindungen nur an `127.0.0.1`/`::1`. Damit ordnet
     der Adress-Check der Netzwerk-Erweiterung ein Proxy-Ziel `server:port` dem Container zu, der den Port belegt."""
-    found: set[int] = set()
+    return sorted(_published_bindings(ports).published)
+
+
+def _published_bindings(ports: str) -> _Ports:
+    found = _Ports()
     for match in _PUBLISHED_RE.finditer(ports or ""):
-        if _loopback_bind(match.group(1)):
-            continue
         start = int(match.group(2))
         end = int(match.group(3)) if match.group(3) else start
         if not 0 < start <= end <= 65535:
             continue
         for port in range(start, min(end, start + MAX_PUBLISHED_PORTS - 1) + 1):
-            found.add(port)
-            if len(found) >= MAX_PUBLISHED_PORTS:
-                return sorted(found)
-    return sorted(found)
+            found.add(match.group(1), port)
+    return found
 
 
 def _error_tile(host: Any, message: str) -> dict[str, Any]:
@@ -456,9 +555,9 @@ class DockerServiceCatalog:
         """Host-ID -> (Zeitpunkt, Projekt -> Ordner): der Stand aus dem letzten `docker ps`, das `list_services()` ohnehin liest."""
         self._environments: dict[str, tuple[float, dict[str, Any]]] = {}
         """Host-ID -> (Zeitpunkt, `parse_environment`)."""
-        self._stopped_ports: dict[str, dict[str, list[int]]] = {}
-        """Host-ID -> kurze Container-ID -> Ports gestoppter Container. Ein gestoppter Container ändert seine Zuordnung nicht
-        (ein neu angelegter bekommt eine neue ID), deshalb fragt `list_services()` je Container nur einmal nach."""
+        self._container_config: dict[str, dict[str, tuple[_Ports, str | None]]] = {}
+        """Host-ID -> kurze Container-ID -> Port-Zuordnung und Netzwerkmodus."""
+        self._network_mode_retry_at: dict[str, float] = {}
 
     async def compose_dirs(self, host: Any) -> dict[str, str]:
         """Projektordner der Compose-Projekte eines Hosts, aus dem Stand vom letzten Lesen in `list_services()`.
@@ -489,11 +588,15 @@ class DockerServiceCatalog:
         erscheint als `tone="danger"`-Kachel statt zu fehlen."""
         from .operate import docker_hosts  # spät: operate braucht commands, das hier schon geladen ist
 
+        loop = asyncio.get_running_loop()
+        started = loop.time()
         settings = await self._ctx.settings.get()
         scheme = settings.get("url_scheme") or "http"
         overrides = url_overrides(settings)
 
+        own_id = _own_container_id()
         services: list[dict[str, Any]] = []
+        inspections: list[tuple[Any, list[tuple[dict[str, Any], str]]]] = []
         for host, operate in await docker_hosts(self._ctx):
             from .demo import containers, is_demo_host
 
@@ -512,7 +615,8 @@ class DockerServiceCatalog:
                 continue
 
             self._remember_compose_dirs(host.id, result.stdout)
-            stopped: list[tuple[dict[str, Any], str]] = []
+            to_inspect: list[tuple[dict[str, Any], str]] = []
+            own_host = None
             for line in result.stdout.splitlines():
                 # ID|Name|Zustand|Status|Image|Projekt|Ports|Ordner; ältere Ausgaben ohne Projekt (6 Felder) oder Ordner
                 # werden weiter gelesen.
@@ -528,7 +632,13 @@ class DockerServiceCatalog:
                 ports = (parts[6] if len(parts) > 6 else parts[5] if len(parts) > 5 else "").strip()
                 if not name:
                     continue
+                matches_own_id = _matches_container_id(container_id, own_id)
+                # Nur das Hilfsskript bindet Docker an den Rechner hinter SSH.
+                if matches_own_id and operate and own_host is None:
+                    with self._ctx.exec.read_access(host):
+                        own_host = await _may_be_own_docker_host(self._ctx, host)
                 detected = _guess_url(ports, host.address, scheme, image)
+                bindings = _published_bindings(ports)
                 custom = overrides.get(f"{host.id}:{name}")
                 row = {
                     "id": f"{host.id}:{name}",
@@ -537,7 +647,7 @@ class DockerServiceCatalog:
                     # Was die Seite für Aktionen (POST /hosts/{host_id}/actions/container.*) und Logs braucht.
                     "host_id": host.id,
                     "container": name,
-                    "is_self": is_own_container(container_id),
+                    "is_self": matches_own_id and (not operate or own_host is True),
                     "image": image,
                     "compose_project": project or None,
                     "state": state,
@@ -549,39 +659,67 @@ class DockerServiceCatalog:
                     "url_custom": custom is not None,
                     # Für den Adress-Check (Netzwerk-Erweiterung): Proxy-Ziel `adresse:port` -> Container.
                     "host_address": host.address,
-                    "published_ports": published_ports(ports),
+                    "published_ports": sorted(bindings.published),
+                    "loopback_ports": bindings.loopback(),
+                    "network_mode": None,
                     # Modus „Nur bedienen“: nur Ansehen, Logs, Starten, Stoppen und Neustarten.
                     "operate_only": operate,
                 }
                 services.append(row)
-                if state in STOPPED_STATES and DOCKER_ID_RE.match(container_id):
-                    stopped.append((row, container_id[:12]))
-            with self._ctx.exec.read_access(host):
-                await self._fill_stopped_ports(host, stopped)
+                if (state in STOPPED_STATES or not row["published_ports"]) and DOCKER_ID_RE.match(container_id):
+                    to_inspect.append((row, container_id[:12]))
+            if to_inspect:
+                inspections.append((host, to_inspect))
+            else:
+                self._container_config.pop(host.id, None)
+                self._network_mode_retry_at.pop(host.id, None)
+        deadline = min(started + CATALOG_INSPECT_CUTOFF_S, loop.time() + CATALOG_INSPECT_BUDGET_S)
+        # Auch die letzten Server bekommen einen Anteil der gemeinsamen Frist.
+        for offset in range(0, len(inspections), INSPECT_PARALLELISM):
+            batches = (len(inspections) - offset + INSPECT_PARALLELISM - 1) // INSPECT_PARALLELISM
+            now = loop.time()
+            batch_deadline = now + (deadline - now) / batches
+            await asyncio.gather(*(
+                self._fill_container_config(host, rows, batch_deadline)
+                for host, rows in inspections[offset:offset + INSPECT_PARALLELISM]
+            ))
         return services
 
-    async def _fill_stopped_ports(self, host: Any, stopped: list[tuple[dict[str, Any], str]]) -> None:
-        """Gestoppte Container zeigen in `docker ps` keine Ports; die Zuordnung kommt aus `docker inspect`.
-        Je Container wird nur beim ersten Mal gelesen. Scheitert das, bleibt `published_ports` leer und der nächste
-        Aufruf versucht es wieder."""
-        known = self._stopped_ports.get(host.id, {})
-        current = {short_id for _, short_id in stopped}
-        known = {cid: ports for cid, ports in known.items() if cid in current}
-        missing = [cid for cid in sorted(current) if cid not in known][:MAX_INSPECT_PER_HOST]
-        if missing:
+    async def _fill_container_config(self, host: Any, rows: list[tuple[dict[str, Any], str]], deadline: float) -> None:
+        """Liest fehlende Konfigurationen per `docker inspect`, mit Vorrang für die Ports gestoppter Container."""
+        known = self._container_config.get(host.id, {})
+        current = {short_id for _, short_id in rows}
+        known = {cid: config for cid, config in known.items() if cid in current}
+        stopped = {short_id for row, short_id in rows if row["state"] in STOPPED_STATES}
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        missing = current - known.keys()
+        if now >= self._network_mode_retry_at.get(host.id, 0):
+            missing.update(cid for cid, (_, mode) in known.items() if mode is None)
+        if missing and now < deadline:
+            requested = sorted(missing, key=lambda cid: (cid not in stopped, cid in known, cid))[:MAX_INSPECT_PER_HOST]
             try:
-                result = await self._ctx.exec.run(host, commands.port_bindings(missing), timeout_s=INSPECT_TIMEOUT_S)
+                async with asyncio.timeout_at(deadline):
+                    with self._ctx.exec.read_access(host):
+                        result = await self._ctx.exec.run(host, commands.port_bindings(requested), timeout_s=INSPECT_TIMEOUT_S)
             except Exception:  # noqa: BLE001 - die Liste der Container ist wichtiger als die Ports gestoppter
                 result = None
             if result is not None:
                 # Auch bei Exit != 0 (ein Container verschwand zwischen `ps` und `inspect`) gelten die lesbaren Zeilen;
                 # was fehlt, wird beim nächsten Aufruf wieder versucht.
-                parsed = parse_port_bindings(result.stdout)
-                known.update({cid: parsed[cid] for cid in missing if cid in parsed})
-        self._stopped_ports[host.id] = known
-        for row, short_id in stopped:
-            if short_id in known and not row.get("published_ports"):
-                row["published_ports"] = known[short_id]
+                parsed = _container_bindings(result.stdout)
+                known.update({cid: parsed[cid] for cid in requested if cid in parsed})
+            if any(cid in known and known[cid][1] is None for cid in requested):
+                self._network_mode_retry_at[host.id] = loop.time() + NETWORK_MODE_RETRY_S
+        if all(mode is not None for _, mode in known.values()):
+            self._network_mode_retry_at.pop(host.id, None)
+        self._container_config[host.id] = known
+        for row, short_id in rows:
+            if short_id in known:
+                ports, row["network_mode"] = known[short_id]
+                if row["state"] in STOPPED_STATES and not row["published_ports"]:
+                    row["published_ports"] = sorted(ports.published)
+                    row["loopback_ports"] = ports.loopback()
 
     async def measure(self) -> dict[str, Any]:
         """CPU/RAM je laufendem Container (`data`, Schlüssel wie in `list_services()`), Neustarts je Container (`restarts`)
@@ -860,24 +998,72 @@ class DockerContainerExecutor:
     def __init__(self, ctx: "ExtensionContext") -> None:
         self._ctx = ctx
 
-    async def _self_stop_refusal(self, host: Any, name: str) -> str | None:
-        """Der Grund, `name` nicht zu stoppen: Es ist Nodvard Deck selbst, oder das ließ sich nicht prüfen."""
-        from .image_apply import is_self_image
+    async def _check_stop(self, host: Any, name: str) -> tuple[str | None, str]:
+        """Liefert eine Ablehnung oder die volle ID des geprüften Containers."""
+        from .image_apply import (
+            LABEL_IMAGE_TITLE,
+            is_helper_image,
+            is_helper_labels,
+            is_self_image,
+        )
+        from .operate import STOP_MIN_VERSION, installed_helper_version, is_operate_host
 
-        unchecked = f"Ob '{name}' Nodvard Deck selbst ist, ließ sich nicht prüfen; gestoppt wurde nichts."
+        unchecked = f"Ob '{name}' Nodvard Deck oder sein Update-Helfer ist, ließ sich nicht prüfen. Gestoppt wurde nichts."
         found = await self._ctx.exec.run(host, commands.container_id(name), timeout_s=15)
-        if found.exit_code != 0:
-            return unchecked
-        if is_own_container(found.stdout.strip()):
-            return SELF_STOP_REFUSED.format(name=name)
-        details = await self._ctx.exec.run(host, commands.inspect_container(name), timeout_s=15)
+        container_id = found.stdout.strip()
+        if found.exit_code != 0 or not _CONTAINER_ID_RE.fullmatch(container_id):
+            return unchecked, ""
+        own_id, own_id_confirmed = _own_container_identity()
+        if container_id == own_id:
+            return SELF_STOP_REFUSED.format(name=name), ""
+        operate_only = is_operate_host(host, await self._ctx.settings.get())
+        helper_version = None
+        if operate_only:
+            helper_version = await installed_helper_version(self._ctx, host)
+            if helper_version is None:
+                return unchecked, ""
+            if helper_version < STOP_MIN_VERSION:
+                upgrade = (
+                    "Bitte aktualisiere docker-root auf diesem Server zum Stoppen von Containern "
+                    f"(ab Version {STOP_MIN_VERSION}). Gestoppt wurde nichts."
+                )
+                return upgrade, ""
+        matches_own_id = _matches_container_id(container_id, own_id)
+        if matches_own_id:
+            # Ein entfernter Docker-Kontext kann trotz fremder Boot-ID Decks Container erreichen.
+            if not operate_only or await _may_be_own_docker_host(self._ctx, host, helper_version=helper_version):
+                return SELF_STOP_REFUSED.format(name=name), ""
+        # Nur docker-root bindet den Docker-Daemon an den SSH-Host, dessen Boot-ID wir prüfen.
+        elif (
+            not own_id_confirmed
+            and (not own_id or Path("/.dockerenv").exists())
+            and (not operate_only or await _may_be_own_docker_host(self._ctx, host, helper_version=helper_version))
+        ):
+            return unchecked, ""
+
+        details = await self._ctx.exec.run(host, commands.inspect_container(container_id), timeout_s=15)
         if details.exit_code != 0:
-            return unchecked
+            return unchecked, ""
         try:
-            image = str(json.loads(details.stdout)[0]["Config"]["Image"])
+            detail, = json.loads(details.stdout)
+            if detail["Id"] != container_id:
+                return unchecked, ""
+            config = detail["Config"]
+            image = config["Image"]
         except (ValueError, LookupError, TypeError):
-            return unchecked
-        return SELF_STOP_REFUSED.format(name=name) if is_self_image(image) else None
+            return unchecked, ""
+        labels = config.get("Labels")
+        if not isinstance(image, str) or not image:
+            return unchecked, ""
+        if labels is not None and not isinstance(labels, dict):
+            return unchecked, ""
+        if is_helper_image(image) or is_helper_labels(labels):
+            return f"'{name}' ist der Update-Helfer von Nodvard Deck. Stoppen geht nur direkt auf dem Host.", ""
+        if not own_id_confirmed and not operate_only and is_self_image(image):
+            return unchecked, ""
+        if operate_only and LABEL_IMAGE_TITLE not in (labels or {}):
+            return "Bitte aktualisiere docker-root auf diesem Server, damit Deck den Update-Helfer erkennen kann. Gestoppt wurde nichts.", ""
+        return None, container_id
 
     async def execute(self, req: ActionRequest) -> ActionResult:
         from .operate import still_docker, still_full  # spät: operate hängt über image_apply an diesem Modul
@@ -898,28 +1084,29 @@ class DockerContainerExecutor:
         if why := await check(self._ctx, host):
             return ActionResult(success=False, error=why)
 
-        if verb == "stop":
-            if refusal := await self._self_stop_refusal(host, name):
-                return ActionResult(success=False, error=refusal)
         target = name
-        if verb == "rm":
-            refusal, container_id = await self._check_remove(host, name)
-            if refusal is not None:
-                return ActionResult(success=False, error=refusal)
-            # Die volle ID aus der Prüfung, nicht noch einmal der Name: ein Container, der inzwischen unter diesem Namen
-            # neu angelegt wurde, bleibt unberührt.
-            target = container_id
+        refusal = None
+        if verb == "stop":
+            refusal, target = await self._check_stop(host, name)
+        elif verb == "rm":
+            refusal, target = await self._check_remove(host, name)
+        if refusal is not None:
+            return ActionResult(success=False, error=refusal)
 
-        # `docker rm` ohne `-f` und ohne `-v`: Docker selbst lehnt einen laufenden Container ab (auch wenn er zwischen
-        # Prüfung und Befehl gestartet wurde), Volumes bleiben in jedem Fall stehen.
-        result = await self._ctx.exec.run(host, commands.container_verb(verb, target), timeout_s=120)
+        if verb in ("stop", "rm"):
+            result = await self._ctx.exec.run(host, commands.guarded_container_verb(verb, target), timeout_s=120)
+        else:
+            result = await self._ctx.exec.run(host, commands.container_verb(verb, target), timeout_s=120)
         if result.exit_code == 0 and verb in ("start", "restart"):
             return await _checked(self._ctx, host, [name], result.duration_ms, f"Container '{name}' "
                                   + ("gestartet." if verb == "start" else "neu gestartet."))
+        output = result.stdout
+        if result.exit_code == 0 and verb == "stop" and output.strip() == target:
+            output = f"{name}\n"
         return ActionResult(
             success=result.exit_code == 0,
             exit_code=result.exit_code,
-            output=result.stdout or None,
+            output=output or None,
             error=result.stderr.strip() or None,
             duration_ms=result.duration_ms,
         )
@@ -935,7 +1122,7 @@ class DockerContainerExecutor:
         state = state.strip()
         if not _CONTAINER_ID_RE.match(container_id):
             return f"Zustand von '{name}' nicht lesbar -- nichts gelöscht.", ""
-        if is_own_container(container_id):
+        if "dashboard" in getattr(host, "tags", ()) and is_own_container(container_id):
             return f"'{name}' ist der Container, in dem Nodvard Deck selbst läuft -- löschen geht nur direkt auf dem Host.", ""
         if state in ("running", "paused", "restarting"):
             return f"'{name}' läuft noch ({state}). Erst stoppen, dann löschen.", ""

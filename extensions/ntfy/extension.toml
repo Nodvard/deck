@@ -11,6 +11,7 @@ sort_order  = 10
 entrypoint  = "nodvard_deck_ext_ntfy:Extension"
 
 permissions = [
+  "notify.send",
   "net.outbound",
   "secrets.read:ntfy-token",
   "secrets.read:push-kanal:*",

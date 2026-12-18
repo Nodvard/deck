@@ -10,6 +10,65 @@ shown inside Nodvard Deck under *Settings → About Nodvard Deck*. This file is 
 
 ## [Unreleased]
 
+## [0.16.0] – 2026-12-18
+
+Deck warns about unusual and missing metrics, failed services and unplanned reboots, and can check servers by ping.
+Under Pelican, Deck can be updated from Deck, the server setup command is a single short line, and Shield, Docker
+and the modules get many fixes.
+
+### Added
+
+- Alert rules for CPU, load per core, RAM and swap with a ready-made Linux template, adjustable for each server, with alerts and all-clears.
+- Deck warns when a server sends no metrics for more than five minutes; the waiting time is configurable.
+- Deck also checks servers and standalone Proxmox nodes by ping, with separate alerts for packet loss, ping failures and the fallback port check.
+- Important services can be selected for regular checks on each server; Deck reports failures and all-clears.
+- Deck reports unplanned reboots of Linux servers and guests; planned reboots, including automatic reboots by Shield, stay silent.
+- Under Pelican, Deck shows the approved stable version and restarts the server through the panel to apply the update, with the owner's password and two-factor code.
+- Deck can install a missing Docker Compose v2 from the server's package sources after High risk approval.
+- Vard can be turned on or off for each account.
+
+### Improved
+
+- Large file lists and search results load page by page, and restore supports larger backups with many module files.
+- Users who may run server commands see the usage of up to 32 file systems; Proxmox guests with SSH access show Linux metrics in their original resolution.
+- Outdated helper scripts can be updated together in the cockpit.
+- Shield keeps earlier Ubuntu findings after a timeout, and the Fedora check detects missing updates.
+- Jellyfin shows up to twelve recently added items, and the Plex page shows when libraries are hidden by the display limit.
+- The demo shows more server and guest types, and the user in the container is now called `nodvard-deck`.
+- Every release builds the Pelican image for amd64 and arm64 and lists its digest, software bills of materials and signed provenance.
+- Deck applies all database changes of an update in a single step; an interrupted startup leaves the previous state, and the next startup tries again.
+
+### Fixed
+
+- The server setup command is a single short line that downloads the setup script from Deck and only runs it if the checksum matches (#23).
+- Shield virus scans use the running antivirus service and only start their own scan with enough free memory; the watcher keeps its progress after failed runs.
+- Shield keeps open findings visible and counts them correctly, loads more findings per server filter and keeps unchecked findings in excluded folders open until a rescan.
+- Shield detects root access with a login greeting, explains missing permissions and updates its database completely after updates from 0.14.4 or 0.15.0.
+- Deck recognizes its own Docker container by its ID, checks the target before stopping and supports stack updates with up to 1,000 services.
+- Long backup histories and large package lists load with a visible partial state; the update search time limit includes the SSH setup.
+- Nginx Proxy Manager detects NPMplus and private registries (#24), checks certificates hourly and warns at most 14 days before expiry (#25).
+- Self-installed modules that list a permission which cannot grant anything still load, and Deck points this out once.
+- Fixes for Jellyfin, Home Assistant, Nextcloud, Plex, the file manager, push delivery, module settings, Pelican and Nodvard Dock.
+
+### Security
+
+- Custom block patterns also apply to commands run by modules, and modules can no longer override other modules' action types.
+- Modules need their own permissions for push messages, server actions and terminals, and Deck asks about open module permissions before enabling a module.
+- Trusted proxies, block patterns and backup keys only change with the owner's password and, with two-factor sign-in, a current code.
+- An account permission with an empty scope grants no access; terminal, console and live connection end if permissions cannot be checked in time.
+- Deck limits the size of responses from connected services, and Shield only shows update and audit details to accounts that may run commands on servers.
+- The backup script checks settings and sources before stopping containers, and new backup jobs require High risk approval.
+- The Pelican image only gets the `stable` tag once its signed approval is publicly available.
+
+### Upgrade notes
+
+- If the server account may only use sudo for the Shield helper, run the server setup command again to update it to version 47.
+- Terminal no longer turns itself on with the first SSH access. Turn it on under Settings → Extensions and confirm the SSH permissions.
+- Self-installed modules that provide push channels or run commands on servers need the matching permissions in their manifest.
+- In operate-only Docker mode, stopping containers requires docker-root version 7 or later. Update outdated helper scripts in the cockpit.
+- Proposals with an unclear assignment must be created again after the update.
+- See the [German notes](docs/release-notes/0.16.0.md#hinweise-zum-update) or [English notes](docs/en/release-notes/0.16.0.md#upgrade-notes).
+
 ## [0.15.4] – 2026-12-17
 
 A maintenance release for the build tools and the login throttle.
@@ -21,21 +80,21 @@ A maintenance release for the build tools and the login throttle.
 
 ## [0.15.3] – 2026-12-14
 
-A bugfix release without new features. Shield's SSH hardening works in LXC containers, the CVE check no longer aborts
-on Ubuntu servers, and several modules get fixes.
+A bugfix release without new features. Shield's SSH hardening works in LXC containers, its CVE check processes more
+package entries per security advisory on Ubuntu, and several modules get fixes.
 
 ### Security
 
 - Modules need their own permission to send events under other module names; only the core sends core events, and an event can no longer reuse another action's server approval.
 - The login throttle protects its internal identifiers with keys that are created anew on every restart.
-- The bot live log masks known secret values even in split lines.
+- The bot live log masks known secret values one line at a time. It accounts for control characters and hides partial secret values in truncated lines.
 - The native installation is only reachable on the server itself by default and prints the matching SSH tunnel command.
-- Security warnings when applying from Git stay complete and show Docker build addresses without credentials.
+- Security warnings when applying from Git stay complete and show Docker build addresses without credentials. The update dismisses open Git apply proposals. Recreate any that you still need.
 
 ### Fixed
 
 - Shield only enables SSH hardening when it can check the SSH service through systemd; reverting works in LXC containers (#26).
-- The Shield CVE check no longer aborts on Ubuntu servers with too many JSON values and limits memory use.
+- On Ubuntu, the Shield CVE check skips oversized advisories, keeps usable findings and limits memory use. Findings from partially checked sources carry a warning. Shield reports an error if an incomplete check has no findings.
 - The Shield file watcher checks Debian programs against their package even with different paths and shows when root is missing.
 - The setup command uses short lines so it pastes completely into Proxmox web consoles and PuTTY (#23).
 - The ntfy QR code holds the topic address without credentials (#28).

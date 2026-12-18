@@ -1,6 +1,57 @@
 {
   "type": "object",
   "properties": {
+    "warn_services_enabled": {
+      "type": "boolean",
+      "default": true,
+      "title": "Ausgewählte Dienste prüfen",
+      "description": "Prüft die Dienste, die du je Server unter Server-Zustand, Zustand & Updates auswählst. Ohne Auswahl wird nichts geprüft. Ein Ausfall wird auch bei der ersten Prüfung gemeldet. Sobald der Dienst wieder aktiv ist, kommt eine Entwarnung. Im Wartungsfenster stehen Meldungen nur im Verlauf, ohne Push."
+    },
+    "warn_services_interval_min": {
+      "type": "integer",
+      "default": 2,
+      "minimum": 1,
+      "maximum": 30,
+      "enum": [1, 2, 5, 10, 15, 30],
+      "x-enum-labels": {"1": "jede Minute", "2": "alle 2 Minuten", "5": "alle 5 Minuten", "10": "alle 10 Minuten", "15": "alle 15 Minuten", "30": "alle 30 Minuten"},
+      "title": "Prüfabstand für Dienste",
+      "description": "Wie oft Deck die ausgewählten Dienste über SSH prüft. Zwei Minuten passen für die meisten Server. Ein anhaltender Ausfall wird nach 24 Stunden erneut gemeldet. Server ohne Warnungen werden auch hier ausgelassen."
+    },
+    "warn_services_severity": {
+      "type": "string",
+      "default": "critical",
+      "enum": ["info", "warning", "critical"],
+      "x-enum-labels": {"info": "Info", "warning": "Warnung", "critical": "Kritisch"},
+      "title": "Meldestufe bei Dienstausfall",
+      "description": "Kritisch passt für Dienste, die immer laufen müssen. Die Rückkehr wird als Info gemeldet. Welche Push-Kanäle Meldungen weitergeben, stellst du wie gewohnt in der Meldungszentrale ein."
+    },
+    "warn_services_by_host": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "maxItems": 50,
+        "items": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.@:\\\\-]{0,246}\\.service$"}
+      },
+      "title": "Überwachte Dienste je Server",
+      "description": "Die Auswahl pflegst du je Server auf der Seite Server-Zustand unter Zustand & Updates.",
+      "x-hidden": true
+    },
+    "warn_metrics_enabled": {
+      "type": "boolean",
+      "default": true,
+      "title": "Alarm-Regeln für CPU, Last, RAM und Swap",
+      "description": "Die Linux-Vorlage gilt für alle Linux-Server mit SSH-Zugang. Regeln unter Server-Zustand öffnen: Dort kannst du Grenzen, Mindestdauer, Meldestufe und Entwarnung für alle oder für einen Server ändern. Fehlende Messwerte lösen keinen Alarm aus. Jede ausgelöste Regel meldet auch Entwarnung."
+    },
+    "warn_metric_rules": {
+      "type": "object",
+      "title": "Linux-Vorlage",
+      "x-hidden": true
+    },
+    "warn_metric_by_host": {
+      "type": "object",
+      "title": "Eigene Alarm-Regeln je Server",
+      "x-hidden": true
+    },
     "warn_disk_enabled": {
       "type": "boolean",
       "default": true,
@@ -48,7 +99,7 @@
       "enum": [5, 6, 10, 12, 15, 20, 30],
       "x-enum-labels": {"5": "alle 5 Minuten", "6": "alle 6 Minuten", "10": "alle 10 Minuten", "12": "alle 12 Minuten", "15": "alle 15 Minuten", "20": "alle 20 Minuten", "30": "alle 30 Minuten"},
       "title": "Prüfabstand (Minuten)",
-      "description": "Wie oft Platten und Temperaturen geprüft werden. Dieselbe Warnung kommt nur einmal; wieder erst, wenn der Wert mindestens 5 darunter lag, oder als Erinnerung nach 24 Stunden."
+      "description": "Wie oft Messwerte, Platten und Temperaturen geprüft werden. Ein Alarm kommt frühestens nach seiner Mindestdauer bei einer Prüfung. Kurze Spitzen zwischen den Prüfungen sind nicht erkennbar. Ein anhaltendes Problem erinnert nach 24 Stunden. Platten und Temperaturen geben Entwarnung, wenn der Wert mindestens 5 unter der Grenze liegt."
     },
     "warn_skip_hosts": {
       "type": "array",

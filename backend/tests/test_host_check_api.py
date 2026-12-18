@@ -743,14 +743,17 @@ async def test_check_with_generated_key_against_the_key_server(client, db_sessio
 
 
 @pytest_asyncio.fixture
-async def dropbear_key_server():
+async def dropbear_key_server(request):
     """Wie `local_ssh_key_server`, meldet sich aber wie Dropbear; liefert `(port, authorized_keys)`."""
-    from conftest import _handle_ssh_process, _TestSshServer
+    from _wurzel_conftest import wurzel_conftest
+
+    conftest = wurzel_conftest(request.config)
 
     authorized: list[str] = []
     server = await asyncssh.listen(
         "127.0.0.1", 0, server_host_keys=[asyncssh.generate_private_key("ssh-ed25519")],
-        server_factory=lambda: _TestSshServer("lattice", "", authorized), process_factory=_handle_ssh_process,
+        server_factory=lambda: conftest._TestSshServer("lattice", "", authorized),
+        process_factory=conftest._handle_ssh_process,
         encoding=None, server_version="dropbear_2025.89",
     )
     try:

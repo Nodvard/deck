@@ -49,7 +49,7 @@ def test_the_command_has_the_helper_rule_but_no_full_rule():
     assert "'" not in script
     assert _command_script(one_liner) == "; ".join(script.split("\n"))
     for text in (script, one_liner):
-        done = subprocess.run(["sh", "-n", "-c", text], capture_output=True, text=True, timeout=20, check=False)
+        done = subprocess.run(["sh", "-n"], input=text, capture_output=True, encoding="utf-8", timeout=20, check=False)
         assert done.returncode == 0, done.stderr
 
 
@@ -122,12 +122,12 @@ def test_a_damaged_helper_is_an_error(tmp_path):
 @needs_sh
 def test_an_unsafe_folder_stops_before_anything_changes(tmp_path, stat_values, writable, reason):
     helper_dir = tmp_path / "usr-local-lib" / "nodvard-deck"
-    helper_dir.mkdir(parents=True)
     paths = {"PARENT": str(helper_dir.parent), "HELPERS": str(helper_dir), "/": "/"}
     bin_dir, log, helper_dir, captured = _helper_sandbox(
         tmp_path, stat_values={(fmt, paths[p]): v for (fmt, p), v in stat_values.items()},
         writable=tuple(paths[p] for p in writable),
     )
+    helper_dir.mkdir()
     done = _run(_narrow(helper_dir, DOCKER), bin_dir)
     _assert_blocked(done, log, captured, tmp_path)
     for name, path in paths.items():
@@ -137,10 +137,7 @@ def test_an_unsafe_folder_stops_before_anything_changes(tmp_path, stat_values, w
 
 
 def _folder_above(tmp_path: Path) -> str:
-    """Legt den Ordner über dem der Hilfsskripte an, wie `_helper_sandbox` ihn nennt."""
-    folder = tmp_path / "usr-local-lib"
-    folder.mkdir()
-    return str(folder)
+    return str(tmp_path / "usr-local-lib")
 
 
 def _new_user(bin_dir: Path, tmp_path: Path, log: Path) -> None:
@@ -316,7 +313,6 @@ def test_the_helper_folder_as_a_link_stops_it_with_the_way_out(tmp_path):
     bin_dir, log, helper_dir, captured = _helper_sandbox(tmp_path)
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
-    helper_dir.parent.mkdir(parents=True)
     helper_dir.symlink_to(elsewhere, target_is_directory=True)
     done = _run(_narrow(helper_dir, DOCKER), bin_dir)
     _assert_blocked(done, log, captured, tmp_path)
@@ -326,7 +322,7 @@ def test_the_helper_folder_as_a_link_stops_it_with_the_way_out(tmp_path):
 
 @needs_sh
 def test_a_link_further_up_is_never_offered_for_removal(tmp_path):
-    bin_dir, log, helper_dir, captured = _helper_sandbox(tmp_path)
+    bin_dir, log, helper_dir, captured = _helper_sandbox(tmp_path, create_parent=False)
     real = tmp_path / "real-lib"
     real.mkdir()
     helper_dir.parent.symlink_to(real, target_is_directory=True)
@@ -345,7 +341,7 @@ STRICT_DOCKER = RootHelperFile(**{**DOCKER.__dict__, "sudo_fallback": False})
 ], ids=["nur-docker", "mit-shield"])
 @needs_sh
 def test_full_rights_are_offered_only_to_modules_that_use_them(tmp_path, helpers, advice):
-    bin_dir, log, helper_dir, captured = _helper_sandbox(tmp_path)
+    bin_dir, log, helper_dir, captured = _helper_sandbox(tmp_path, create_parent=False)
     real = tmp_path / "real-lib"
     real.mkdir()
     helper_dir.parent.symlink_to(real, target_is_directory=True)
@@ -375,7 +371,8 @@ case "$2" in %u) echo 0;; %a) echo 755;; %G) echo root;; *) exit 2;; esac
 
 @needs_sh
 def test_a_missing_folder_above_is_named_with_mkdir(tmp_path):
-    bin_dir, log, helper_dir, captured = _helper_sandbox(tmp_path)
+    bin_dir, log, helper_dir, captured = _helper_sandbox(tmp_path, create_parent=False)
+    assert not helper_dir.parent.exists()
     _stat_like_the_real_one(bin_dir)
     done = _run(_narrow(helper_dir, DOCKER), bin_dir)
     _assert_blocked(done, log, captured, tmp_path)
@@ -386,7 +383,6 @@ def test_a_missing_folder_above_is_named_with_mkdir(tmp_path):
 @needs_sh
 def test_a_file_where_the_helper_folder_belongs_stops_it(tmp_path):
     bin_dir, log, helper_dir, captured = _helper_sandbox(tmp_path)
-    helper_dir.parent.mkdir(parents=True)
     helper_dir.write_text("kein Ordner")
     done = _run(_narrow(helper_dir, DOCKER), bin_dir)
     _assert_blocked(done, log, captured, tmp_path)
@@ -428,12 +424,12 @@ def test_the_lines_stay_readable_for_a_long_group_name():
 
 @needs_sh
 def test_real_tools_name_the_first_unsafe_folder(tmp_path):
-    # Mit echtem stat, id und runuser; der tmp-Ordner liegt immer unter einem, den nicht nur root ändern kann.
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     _stub(bin_dir / "visudo", "exit 0\n")
     helper_dir = tmp_path / "lib" / "nodvard-deck"
     helper_dir.parent.mkdir()
+    helper_dir.parent.chmod(0o777)
     script = _narrow(helper_dir, DOCKER)
     done = subprocess.run(
         ["sh", "-c", script], capture_output=True, text=True, timeout=30, check=False,
@@ -442,7 +438,7 @@ def test_real_tools_name_the_first_unsafe_folder(tmp_path):
     assert done.returncode == 1, done.stdout + done.stderr
     assert host_setup.HELPERS_BLOCKED in done.stdout.splitlines()
     first = done.stdout.splitlines()[0]
-    assert first.startswith("FEHLER: ") and "Abhilfe als root:" in first
+    assert str(helper_dir.parent) in first and first.startswith("FEHLER: ") and "Abhilfe als root:" in first
     assert host_setup.KEY_ADDED not in done.stdout and not helper_dir.exists()
 
 

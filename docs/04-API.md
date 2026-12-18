@@ -51,7 +51,7 @@ und liest kein Byte davon; ein Endpunkt, der ihn gar nicht liest (etwa ein Uploa
 schon scheitert), antwortet wie gewohnt. Ohne Längenangabe (`Transfer-Encoding: chunked`) zählt der Server mit und bricht
 beim Überschreiten mit `413` ab. `detail` nennt die erlaubte Größe
 („Die Anfrage ist zu groß (erlaubt sind höchstens 1 MB).“). Uploads haben eigene, höhere Grenzen: Sicherung hochladen
-4 GiB (`NODVARD_DECK_RESTORE_MAX_UPLOAD_BYTES`), Logo 2 MB, Dokumente (Erweiterung `documents`) 20 MB, Bilder im Inventar
+64 GiB (`NODVARD_DECK_RESTORE_MAX_UPLOAD_BYTES`), Logo 2 MB, Dokumente (Erweiterung `documents`) 20 MB, Bilder im Inventar
 (Erweiterung `inventory`) 5 MB; `POST /files/{source}/upload` ist standardmäßig unbegrenzt
 (`NODVARD_DECK_FILES_MAX_UPLOAD_BYTES`, siehe „Dateien“). Erweiterungen erklären eine höhere Grenze mit `max_body_bytes`
 aus dem SDK ([02 §2](02-EXTENSION-API.md#routen-und-anmeldung)).
@@ -168,9 +168,12 @@ POST /api/v1/auth/mfa            → {mfa_token, code} → wie 200 oben
                                    (`mfa.failed`, `auth.totp_check_failed`, ohne `via: recovery_code`; Zeitstempel
                                    bis 24 Stunden in der Zukunft zählen als „jetzt“, spätere gar nicht). Die Sperren
                                    je Adresse und Name und je `mfa_token` beginnen nach einem Neustart neu.
-GET  /api/v1/auth/bootstrap      → {needed}: gibt es noch keinen Nutzer? Solange keiner existiert, steht
-                                   zusätzlich `restore: {ok: false, message, at}` da, wenn eine Wiederherstellung
-                                   aus dem Assistenten NICHT geklappt hat (der Assistent erklärt dann warum).
+GET  /api/v1/auth/bootstrap      → {needed, insecure_connection}. `needed` ist wahr, solange es kein Konto gibt.
+                                   `insecure_connection` ist wahr, wenn Deck die HTTP-Verbindung nach Prüfung
+                                   der Proxy-Angaben nicht als lokal erkennt.
+                                   Nur unter Pelican enthält die Antwort zusätzlich `hosting: "pelican"`.
+                                   Ohne Konto meldet `restore: {ok: false, message, at}` eine fehlgeschlagene
+                                   Wiederherstellung aus dem Assistenten.
 POST /api/v1/auth/bootstrap      → {username, password, setup_code} → 201 {id, username, is_owner}
                                    Erstinbetriebnahme: legt den Owner an. Der `setup_code` steht im
                                    Container-Protokoll (oder `NODVARD_DECK_SETUP_CODE`). Fehlt/falsch: 403;
@@ -201,6 +204,14 @@ POST /api/v1/auth/refresh        → neuer Access-Token (+ rotierter Refresh-Tok
                                    ungültigen Tokens je Adresse (erfolgreiche zählen nur je Konto)
 POST /api/v1/auth/logout         → Refresh-Token widerrufen (bei Web: den des Cookies) und das Cookie löschen
 GET  /api/v1/capabilities        → was dieser Server kann
+GET  /api/v1/einrichtung/{token} → das Einrichtungsskript für den kurzen Einrichtungsbefehl als `text/plain`
+                                   (genau `one_liner` aus `GET /hosts/{id}/credentials/{cid}/setup` mit Zeilenende).
+                                   Das Token (256 Bit) ist die Berechtigung, liegt nur als SHA-256 im Speicher und gilt
+                                   30 Minuten, auch mehrmals. Danach, für ein unbekanntes oder falsch geformtes Token,
+                                   wenn der Zugang gelöscht, sein Schlüssel ersetzt oder der Zugang an einem anderen
+                                   Server ist, und wenn die Anmeldung, die den Befehl angezeigt hat, nicht mehr gilt
+                                   oder `hosts.write` verloren hat: immer dasselbe 404. Nur GET. Der Filter am
+                                   Zugriffsprotokoll (`core/log_filters.py`) ersetzt das Token durch `…`.
 ```
 
 Routen von Erweiterungen (`/api/v1/ext/<id>/…`) gehören nicht dazu: Sie verlangen eine Anmeldung, außer
@@ -271,7 +282,7 @@ GET    /me                          PATCH /me            POST /me/password
                                        eine Meldung wie bei DELETE /me/totp.
 GET    /me/preferences              PATCH /me/preferences
                                      → {first_steps_dismissed, theme, design_notice_dismissed, totp_setup_skipped,
-                                       totp_reminder_dismissed}, je Benutzer und auf jedem Gerät gleich.
+                                       totp_reminder_dismissed, vard_enabled}, je Benutzer und auf jedem Gerät gleich.
                                        `theme`: `classic` (Klassisch hell), `simple` (Schlicht dunkel,
                                        Standard), `pro` (Profi dunkel), `original` (Bisher, das Aussehen bis 0.8); ein
                                        unbekannter gespeicherter Wert liefert `simple`. `design_notice_dismissed`: der
@@ -282,6 +293,12 @@ GET    /me/preferences              PATCH /me/preferences
                                        durch bewusstes Ausblenden oder erfolgreiche Aktivierung von Zwei-Faktor.
                                        Beide beginnen mit `false`. PATCH ändert nur die mitgeschickten Felder,
                                        falsche Werte 422.
+                                       `vard_enabled`: Vard für das eigene Konto anzeigen, ohne gespeicherten Wert
+                                       `true`. PATCH speichert `true` oder `false`. Fehlt das Feld oder ist es `null`,
+                                       bleibt der bisherige Wert erhalten. Andere Werte ergeben 422.
+                                       Alle anderen Preferences bleiben erhalten. Ohne Anmeldung liefern GET und
+                                       PATCH 401. Die Oberfläche zeigt Vard erst nach bestätigter Ausgabe `deck`
+                                       und bestätigtem `true`; bei älteren Servern ohne Feld bleibt Vard aus.
 GET    /me/sessions                 DELETE /me/sessions/{id}
 GET    /me/tokens                   POST /me/tokens      DELETE /me/tokens/{id}
 POST   /me/totp/setup               POST /me/totp/confirm   DELETE /me/totp
@@ -404,6 +421,7 @@ POST   /hosts/{id}/credentials/{cid}/make-default     → Standard-Zugang umstel
 GET    /hosts/{id}/requirements      → was Erweiterungen auf dem Server brauchen
 POST   /hosts/{id}/check             → Verbindung prüfen (erreichbar, Server-Schlüssel, Anmeldung, Root, Erweiterungen, OS)
 POST   /hosts/{id}/helper-hint/dismiss → 204, Hinweis „Server neu einrichten“ in der Übersicht ausblenden (hosts.write)
+POST   /hosts/helpers/update         → Hilfsskripte mehrerer Server aktualisieren (hosts.write + hosts.execute)
 GET    /hosts/{id}/known-hosts       POST /hosts/{id}/known-hosts (Schlüssel bestätigen)
 DELETE /hosts/{id}/known-hosts/{key_type}
 GET    /host-groups   POST /host-groups   PATCH/DELETE /host-groups/{id}
@@ -483,6 +501,9 @@ GET    /branding/custom-css         PUT /branding/custom-css
 
 GET    /extensions                   GET /extensions/{id}
 POST   /extensions/{id}/enable       POST /extensions/{id}/disable
+                                     → Beim Einschalten offene `pending_permissions` aus GET als
+                                       `{"confirmed_permissions": [...]}` bestätigen. Bei fehlender oder veralteter
+                                       Bestätigung antwortet der Server mit `409`. Ohne offene Rechte ist kein Body nötig.
 PUT    /extensions/{id}/settings     PUT /extensions/{id}/permissions
 POST   /extensions/{id}/reload       DELETE /extensions/{id}
 GET    /extensions/{id}/frontend/index.js     → ESM-Bundle
@@ -547,6 +568,15 @@ Eintrag nur gelesen hat, steht allein in `used_by[]`. `POST /secrets` nimmt opti
 nur `PUT /secrets/{id}/value`. Der Zwei-Faktor-Schlüssel eines Kontos ergibt `409`, ein unbekannter Eintrag `404`.
 Das Ablaufdatum ist nur eine Angabe: Nach dem Ablauf wird nichts gesperrt.
 
+Bei einem zielgebundenen Eintrag enthält `target_extension_id` die Kennung der Erweiterung. Der Tresor liefert in
+`target` die prüfbaren Adressen ohne Zugangsdaten, Abfrageparameter und Fragmente (`addresses`), die Art der
+Zertifikatsprüfung (`tls_mode`), den gegebenenfalls gemerkten `fingerprint` und den Prüfwert `revision`.
+Bei freien Einträgen sind `target_extension_id` und `target` jeweils `null`. Wenn kein Ziel angezeigt werden kann,
+ist `target` ebenfalls `null`. Clients können den Prüfwert beim Ersetzen über `PUT /secrets/{id}/value` als
+`target_revision` mitsenden. Derselbe Prüfwert steht in `GET /extensions/{id}/settings`. Hat sich das Ziel geändert,
+antwortet der Tresor mit `409`.
+Bestehende Aufrufe mit Passwort und gegebenenfalls Zwei-Faktor-Code funktionieren weiterhin ohne Prüfwert.
+
 Ersetzen oder Löschen eines **schon gespeicherten** Geheimnisses verlangt dieselbe Bestätigung auf diesen Wegen:
 `PUT /secrets/{id}/value`, `DELETE /secrets/{id}`, `PUT`/`DELETE /extensions/{id}/secrets`, `PUT /extensions/{id}/settings`
 (wenn die Änderung gespeicherte Zugangsdaten löscht), `DELETE /hosts/{id}/credentials/{cid}`, `DELETE /hosts/{id}`
@@ -596,6 +626,16 @@ Protokoll):
   `PATCH` nimmt zusätzlich `current_password` und `totp_code` (Code aus der App, wenn Zwei-Faktor an ist). Nötig sind
   sie nur, wenn eine neue `address` gespeicherte SSH-Passwörter des Servers löscht; fehlt dann das Passwort, kommt
   `403 confirm_required` und nichts ist geändert (Antworten wie unter „Tresor“).
+  Bei einem Proxmox-Gast bestätigt `confirm_reachability_address: true` die mitgesendete `address` auch dann, wenn
+  sie gleich bleibt. Explizite Bestätigungen erscheinen in `host.updated` unter `detail.confirmed_reachability_address`.
+  Deck prüft die Adresse, sobald Proxmox sie ebenfalls meldet.
+- `GET /hosts/{id}/metrics/history` liefert den Verlauf für `range` (`1h`, `6h`, `24h`, `7d`, `30d`, Standard `1h`).
+  Scheitert der Abruf beim Anbieter, liefert `include_partial=true` vorhandene eigene Prüfdaten (Standard `false`,
+  dann kommt `502`). `unavailable_sources` nennt ausgefallene Quellen bei einer Teilantwort (`provider` für den
+  Anbieter, `lattice` für Decks eigene Messungen).
+  `ping_available_latest` nennt den letzten Ping-Zustand im Zeitraum (`-1` ausgeschaltet, `0` keine Messung möglich,
+  `1` gemessen, `null` unbekannt). Bei einer fehlenden Messung nennt `ping_error_latest` einen bekannten Grund
+  (`unresolved` Adresse nicht auflösbar, `timeout` Zeitlimit überschritten, sonst `null`).
 - `HostOut` enthält außerdem `credential` (der Standard-Zugang als `{id, kind, username, port}` oder `null`,
   nie ein Geheimnis), `managed_tags` (die von einer Erweiterung verwalteten Markierungen, Teilmenge von `tags`) und
   `login_ok_at`: wann sich Nodvard Deck mit dem aktuellen Standard-Zugang an dieser Adresse und diesem Port
@@ -625,6 +665,9 @@ Protokoll):
   Gastdetails bezieht sich auf die Statusabfrage. `order` zählt die Abfragen unabhängig von der Systemuhr und ist
   bei gleicher `source` vergleichbar. Die Gastdetails liefern `template_observation` und `lock_observation` im
   selben Format, jeweils für die Abfrage, aus der der Wert stammt. Interne Host-Metadaten werden nicht ausgeliefert.
+- `GET /api/v1/ext/proxmox/guests/{host_id}/details` liefert den Anzeigenamen des Gastbetriebssystems in
+  `os` und `os_label`. Beide Felder enthalten denselben Wert. Bei einem unbekannten Betriebssystemtyp
+  steht dort der von Proxmox gelieferte Typ, bei fehlender Angabe `null`.
 - `gone_since` in `HostOut`: seit wann der Anbieter den Server nicht mehr kennt (etwa ein in Proxmox gelöschter Gast),
   sonst `null`. Gesetzt über `ctx.hosts.mark_gone(provider_refs)` im SDK, das eine Erweiterung nur für Bereiche aufruft,
   die sie gerade vollständig gelesen hat (Proxmox: je Verbindung die Knotenliste, je Knoten die Gäste; eine nicht
@@ -669,9 +712,17 @@ Protokoll):
   Passwort) hat; sonst bleibt der bisherige Standard, bis `make-default` ihn umstellt. `username` und `port` werden wie
   bei `POST .../credentials` geprüft. Höchstens 10 Schlüssel je 5 Minuten und Nutzer, sonst `429` mit `Retry-After`.
   Protokoll `host.key_generated` (`credential_id`, `username`, `port`, `fingerprint`).
-- `GET /hosts/{id}/credentials/{cid}/setup?sudo=false&full_sudo=false&drop_full_rule=false&groups=` (`hosts.write`) →
-  `{username, public_key, fingerprint, one_liner, script, notes, groups, sudo, full_sudo, drop_full_rule, helpers}`: der
-  Befehl, den man auf dem
+- `GET /hosts/{id}/credentials/{cid}/setup?sudo=false&full_sudo=false&drop_full_rule=false&groups=&base=` (`hosts.write`) →
+  `{username, public_key, fingerprint, one_liner, script, notes, groups, sudo, full_sudo, drop_full_rule, helpers,
+  short_command, short_command_wget, short_command_note, short_command_expires_in_s}`. **Kurzer Befehl:**
+  `short_command` ist eine Zeile unter 300 Zeichen, `F=$(mktemp) && curl -fsS -o "$F" '<deck>/api/v1/einrichtung/<token>'
+  && echo '<sha256>  '"$F" | sha256sum -c - && sh "$F"; rm -f "$F"`, `short_command_wget` dieselbe mit `wget -qO`. Er
+  lädt `one_liner` als Skript, prüft die fest eingetragene SHA-256-Summe und führt es erst dann aus; so ist der Inhalt
+  auch über `http://` geschützt. `<deck>` ist `NODVARD_DECK_PUBLIC_URL`, sonst `base` (die Oberfläche schickt
+  `window.location.origin`), nur Schema, Rechner und Port. Ohne brauchbare Adresse oder mit localhost sind beide `null`,
+  `short_command_note` sagt warum, und Deck legt kein Skript ab. Mit Adresse legt jeder Aufruf das Skript für
+  `short_command_expires_in_s` (1800) Sekunden ab (`GET /einrichtung/{token}` in §2; höchstens 10 je Zugang und 200
+  insgesamt im Speicher, das älteste fällt zuerst heraus). `one_liner` ist der lange Befehl, den man auf dem
   Server ausführt (als root direkt, sonst über `sudo`; `script` ist dasselbe lesbar). Der öffentliche Schlüssel wird serverseitig aus dem Tresor abgeleitet, mit dem
   Kommentar `nodvard@<Kurzname>` (nie dem im Schlüssel eingetragenen). Der Befehl legt den Benutzer an (falls es ihn
   nicht gibt, ohne Passwort-Anmeldung), trägt den Schlüssel als `restrict,pty …` ein, bei einem laufenden Dropbear als
@@ -717,8 +768,8 @@ Protokoll):
   der Meldung von `visudo`. Lehnt `visudo` die sudo-Regel ab oder wird sie zurückgenommen,
   endet der Befehl mit Fehler statt „Fertig“, ebenso, wenn er die alte Regel wiederherstellen muss. Jeder Wert im Befehl wird streng
   geprüft bzw. mit `shlex.quote` gequotet. `422` für Passwort-Zugänge, nicht-Linux-Server, einen Benutzernamen, der kein
-  üblicher Linux-Name ist (`^[a-z_][a-z0-9_-]{0,31}$`), und einen nicht lesbaren Schlüssel. Ändert nichts (kein
-  Protokolleintrag).
+  üblicher Linux-Name ist (`^[a-z_][a-z0-9_-]{0,31}$`), und einen nicht lesbaren Schlüssel. Ändert nichts in der
+  Datenbank (kein Protokolleintrag).
 - `POST /hosts/{id}/credentials/{cid}/setup-with-password` `{password, login_user = "root", sudo = false,
   full_sudo = false, drop_full_rule = false, groups = [], sudo_password_same = true}` (`hosts.write` **und**
   `hosts.execute`) richtet den Server
@@ -848,22 +899,32 @@ Protokoll):
   `host.group_changed` (`change`: `created`, `renamed`, `description_changed`, `member_added`, `member_removed`,
   `deleted`).
 
-**Einstellungen** (`GET /settings`, `PUT /settings/{key}` mit `{"value": ...}`; beides `settings.write`). Verwaltete
-Schlüssel, Wert ungültig → `422`:
+**Einstellungen** (`GET /settings`, `PUT /settings/{key}` mit `{"value": ...}`; beides `settings.write`).
+`PUT /settings/security.deny_patterns` und `PUT /settings/system.trusted_proxies` darf nur der Inhaber (Owner)
+aufrufen. Der Body enthält neben `value` das aktuelle Kontopasswort (`current_password`) und bei aktivierter
+Zwei-Faktor-Anmeldung den aktuellen App-Code (`totp_code`). Fehlendes Passwort → `403` (`password_missing`).
+Für die übrigen Fehler bei der Bestätigung gelten die [PW]- und [2FA]-Antworten unter „System und Sicherungen“.
+Verwaltete Schlüssel, Wert ungültig → `422`:
 
 | Schlüssel | Wert | Vorgabe |
 |---|---|---|
 | `autonomy.mode` | `propose` oder `full` | `propose` |
 | `autonomy.max_risk` | `low`, `medium`, `high`, `critical` | `low` |
 | `security.deny_patterns` | Liste von Regex-Strings | `[]` |
-| `maintenance.windows` | Liste aus `{cron, duration_minutes, host_ids}` | `[]` |
+| `maintenance.windows` | Liste aus `{cron, duration_minutes, host_ids}`. Dauer größer als 0 und höchstens 366 Tage. | `[]` |
 | `system.timezone` | IANA-Name aus der Zonendatenbank (`Europe/Berlin`) | `NODVARD_DECK_TIMEZONE`, sonst `TZ`, sonst `Europe/Berlin` |
 | `audit.retention_days` | ganze Zahl 7 bis 3650 | `NODVARD_DECK_AUDIT_RETENTION_DAYS` (90) |
 | `jobs.run_retention_days` | ganze Zahl 1 bis 3650 | `30` |
 | `notifications.retention_days` | ganze Zahl 1 bis 3650 | `90` |
 | `notifications.push_types` | Objekt mit Push-Regeln je Meldungsart, siehe unten | alle eingeschaltet, bisherige Prioritäten |
+| `hosts.metrics_alerts.enabled` | `true` oder `false` (nur echte Wahrheitswerte) | `true` |
+| `hosts.metrics_alerts.timeout_minutes` | ganze Zahl 1 bis 60 | `5` |
 | `hosts.reachability.enabled` | `true` oder `false` (nur echte Wahrheitswerte) | `true` |
 | `hosts.reachability.interval_minutes` | ganze Zahl 1 bis 60 | `2` |
+| `hosts.reachability.ping_enabled` | `true` oder `false` (nur echte Wahrheitswerte) | `true` |
+| `hosts.reachability.loss_percent` | ganze Zahl 1 bis 99, Warnschwelle für Paketverlust in Prozent | `25` |
+| `hosts.reboots.enabled` | `true` oder `false` (nur echte Wahrheitswerte) | `true` |
+| `hosts.reboots.severity` | Meldestufe für ungeplante Neustarts: `info`, `warning` oder `critical` | `warning` |
 | `system.update_check.enabled` | `true` oder `false` | `true` |
 | `system.update_check.channel` | `stable` (nur fertige Versionen) oder `beta` (auch Vorabversionen) | `stable` |
 | `system.update_check.auto_security` | `true` oder `false` | `false` |
@@ -894,8 +955,9 @@ Schlüssel, Wert ungültig → `422`:
   Einstellungen → Benachrichtigungen verwendet diese Liste. `enabled` ist ein echter Wahrheitswert;
   `priority` ist `min`, `low`, `default`, `high`, `urgent` oder `null`. Fehlende Arten und Felder erhalten
   `enabled: true` und `priority: null`; `GET /settings` und die PUT-Antwort liefern den vollständigen Stand.
-  PUT ersetzt die Zuordnung. Unbekannte Arten, zusätzliche Felder und ungültige Werte ergeben `422`, ohne
-  den gespeicherten Stand zu ändern. Beispiel:
+  PUT ersetzt die Zuordnung. Bereits gespeicherte Arten können auch ohne Eintrag im aktuellen Katalog zurückgeschrieben
+  werden. In Dock gelten zusätzlich die Meldungsarten des Deck-Katalogs für die installierten Module und den Kern.
+  Unbekannte Arten, zusätzliche Felder und ungültige Werte ergeben `422`, ohne den gespeicherten Stand zu ändern. Beispiel:
   `PUT /settings/notifications.push_types` mit `{"value": {"host.down": {"enabled": false, "priority": "urgent"}}}`.
   Die Absender kennzeichnen ihre Art mit `payload.notification_type`. Eine ausgeschaltete Art wird am Kanal
   für Push-Nachrichten einschließlich seiner weiteren Push-Kanäle übersprungen (`skipped`), bleibt aber im Meldungsverlauf.
@@ -916,14 +978,25 @@ Schlüssel, Wert ungültig → `422`:
   kein `VACUUM` (siehe docs/03-DATA-MODEL.md §7). Der Lauf meldet `{retention_days, deleted, chunks}`. Ein
   gespeicherter Wert außerhalb von 1 bis 3650 zählt als nicht gesetzt (Vorgabe 90). Wer Meldungen länger behalten
   will, stellt die Zahl hoch; ein einmal gelöschtes lässt sich nicht zurückholen.
-- `hosts.reachability.*`: Schalter und Abstand des Kern-Jobs `host-reachability` (Erreichbarkeitsprüfung, siehe
-  docs/11-ERST-EINRICHTUNG.md, Anhang G.1). Jede Änderung plant den Job sofort neu (`Job.schedule` = `*/N * * * *` ab
+- `hosts.reachability.*`: Einstellungen des Kern-Jobs `host-reachability` (siehe docs/11-ERST-EINRICHTUNG.md,
+  Anhang G.1). Änderungen an Schalter oder Intervall planen den Job neu (`Job.schedule` = `*/N * * * *` ab
   voller Stunde, 60 = stündlich; aus = der Job ist abgemeldet, die Zustände der Server bleiben stehen). Der Job gehört
-  der Einstellung: `PATCH`/`DELETE /jobs/{id}` auf ihn antworten mit `409`. Geprüft werden nur Server, deren Zustand
-  kein Modul pflegt (`provider_ext_id` leer), nie Beispiel-Server. Ein Wechsel erzeugt das Ereignis
+  der Einstellung: `PATCH`/`DELETE /jobs/{id}` auf ihn antworten mit `409`. Bei eigenen Servern (`provider_ext_id`
+  leer) bestimmt die Port-Prüfung den Serverzustand. Ein Wechsel erzeugt das Ereignis
   `host.status_changed` (`{host_id, status, previous}`, WS-Kanal `events`, sichtbar mit `hosts.read`) und, bei
-  Ausfall und Rückkehr, eine Meldung mit `payload.path = /hosts/{id}`. Der interne Merker
-  `hosts.reachability.state` (welche Ausfälle schon gemeldet sind) steht nicht in `GET /settings`.
+  Ausfall und Rückkehr, eine Meldung mit `payload.path = /hosts/{id}`. Deck prüft eigene Server und freigegebene
+  Proxmox-Adressen zusätzlich per Ping. Bei Proxmox gibt es eine Port-Prüfung mit eingerichtetem Standard-SSH-Zugang.
+  Proxmox liefert weiterhin den Serverzustand. Beispiel-Server werden übersprungen.
+  Bei eigenen Servern steht vollständiger Ping-Verlust im Verlauf. Ausfall und Rückkehr meldet die Port-Prüfung
+  (`host.down`, `host.up`).
+  Die Meldungsarten `host.ping_down` und `host.ping_up` stehen für einen Ping-Ausfall oder ersatzweise Port-Ausfall
+  und dessen Ende. `host.packet_loss` und `host.packet_loss_up` stehen für Paketverlust ab der Warnschwelle und
+  dessen Ende. Wird Ping ausgeschaltet oder fällt die Messung aus, bleiben offene Ping-Alarme bestehen.
+  Eine Entwarnung folgt erst nach einer passenden neuen Ping-Messung.
+  Die internen Merker `hosts.reachability.state` und `hosts.reachability.ping_state` fehlen in `GET /settings`.
+- `hosts.metrics_alerts.*` steuert Warnungen bei fehlenden Messwerten unabhängig von der Portprüfung. Nach Ablauf
+  der Wartezeit meldet Deck den Ausfall als `host.metrics_missing`, bei neuen Messwerten folgt `host.metrics_recovered`.
+  In Wartungsfenstern werden Meldungen im Verlauf gespeichert. Der Versand wird für den Zustand nach dem Fenster nachgeholt.
 - `system.update_check.*`: Schalter des täglichen Kern-Jobs `system-update-check` („Nach Updates suchen“, 04:41 Uhr in
   der eingestellten Zone) und welche Versionen zählen. Der Schalter plant den Job sofort neu; `PATCH`/`DELETE /jobs/{id}`
   und `POST /jobs/{id}/run` auf ihn → `409` (Knopf „Jetzt suchen“ = `POST /system/updates/check`, mit Minuten-Drossel; ein Weg
@@ -945,7 +1018,7 @@ Schlüssel, Wert ungültig → `422`:
 - `system.trusted_proxies`: Nur von diesen Gegenstellen gelten `X-Forwarded-For` (rechteste Adresse, die selbst kein
   eingetragener Proxy ist; trägt man ein ganzes Netz ein, kann jedes Gerät darin eine Adresse vorgeben) und
   `X-Forwarded-Proto`, für HTTP und WebSocket; sonst bleiben sie unbeachtet. Gilt sofort. Ändern darf nur der Inhaber
-  (Owner); andere bekommen `403`, der Versuch steht als `denied` im Protokoll.
+  mit der oben beschriebenen Bestätigung. Andere bekommen `403`, der Versuch steht als `denied` im Protokoll.
   Gespeichert wird die einheitliche Schreibweise. Ist `NODVARD_DECK_TRUSTED_PROXIES` gesetzt (Komma-getrennt), meldet
   `GET /settings` deren Liste, und `PUT` antwortet mit `409`. Anleitung: docs/12-REVERSE-PROXY.md.
 - Alle Änderungen dieser Tabelle ab `system.timezone` stehen mit altem und neuem Wert im Protokoll
@@ -967,16 +1040,17 @@ zusätzlich `totp_code`, den aktuellen sechsstelligen Code aus der App (Wiederhe
 | Methode, Pfad | Recht | Zweck |
 |---|---|---|
 | `GET /system/info` | `system.read` | `version`, `build` (genaue Version des Release-Images bzw. `NODVARD_DECK_BUILD`, sonst `null`), `image` (Herkunft ohne Tag, aus der Datei `/app/image-info.json` im Image bzw. `NODVARD_DECK_IMAGE`; `null` bei einem selbst gebauten Image), `install_kind` (`image` für Docker, `native` für eine Installation ohne Docker; aus `kind` in der Datei zur Herkunft bzw. `NODVARD_DECK_INSTALL_KIND`, ohne Angabe `image`), `timezone`, `data_dir`, `data_free_bytes`, `database` (`sqlite`/`postgresql`), `updater_available` (ein Update-Helfer ist eingerichtet und antwortet; dieselbe Quelle wie `present` in `GET /system/updates/helper`), `pre_update_copies[]` (die neuesten, höchstens drei **Kopien der Datenbank von vor einer Migration**, neueste zuerst: `name`, `created_at`, `from_version`, `to_version`, `size`; ohne Pfade; leer, solange es noch keine gibt) |
-| `GET /system/updates` | `system.read` | Stand von „Nach Updates suchen“, **ohne** Anfrage ins Netz (aus `<Datenordner>/update_check.json`): `current` (laufende Version: beim offiziellen Image dessen genaue Version aus `/app/image-info.json`, auch eine Vorabversion wie `0.6.0-rc1`; sonst `version`), `latest` (neueste Version im Kanal laut letzter gelungener Prüfung; `null`, wenn noch nie geprüft oder geprüft, aber keine passende Version gefunden; dann ist `checked_at` gesetzt), `latest_digest` (sha256 des Manifests, wenn bekannt), `available` (`latest` neuer als `current`, Semver), `auto_security` (Einstellung `system.update_check.auto_security`), `kinds` (Arten der Änderungen aller Versionen nach `current` bis `latest`, Teilmenge von `sicherheit`, `behoben`, `verbessert`, `neu`, `dokumentation` in dieser Reihenfolge; für ältere Deck-Versionen wird `dokumentation` bei der Veröffentlichung als `verbessert` in die Image-Annotation geschrieben; leer ohne Update), `kinds_complete` (`false`, wenn für mindestens eine dieser Versionen die Arten unbekannt sind: ältere Images ohne Annotation, Abruf gescheitert, mehr als 10 Versionen, oder seit der Suche läuft eine andere Version; `kinds` sagt dann nicht, dass nichts Wichtiges dabei ist), `channel` (`stable`/`beta`), `enabled` (tägliche Prüfung an), `checked_at` (letzte gelungene Prüfung), `attempted_at` (letzter Versuch), `source` (`cache`; `offline`, wenn der letzte Versuch scheiterte), `error` (dann „Konnte nicht prüfen (offline?).“; `latest`, `checked_at`, `attempted_at` und `error` gelten nur für den eingestellten Kanal), `official_image` (das Image stammt laut `image` genau aus `ghcr.io/nodvard/deck`), `image`, `official_image_name`, `helper` (wie `updater_available` in `GET /system/info`), `release_notes_url` (`https://github.com/nodvard/deck/blob/v<latest>/CHANGELOG.md`), `approved` (zu `latest` und `latest_digest` liegt eine Freigabe in gültiger Form am Release, nur dann gibt es das Update per Knopf; die Signatur prüft der Update-Helfer), `approved_key` (Kennung des Schlüssels, den sie nennt) |
+| `GET /system/updates` | `system.read` | Stand von „Nach Updates suchen“, **ohne** Anfrage ins Netz (aus `<Datenordner>/update_check.json`): `current` (laufende Version: beim offiziellen Image dessen genaue Version aus `/app/image-info.json`, auch eine Vorabversion wie `0.6.0-rc1`; sonst `version`), `latest` (neueste Version im Kanal laut letzter gelungener Prüfung; `null`, wenn noch nie geprüft oder geprüft, aber keine passende Version gefunden; dann ist `checked_at` gesetzt), `latest_digest` (sha256 des Manifests, wenn bekannt), `available` (`latest` neuer als `current`, Semver), `auto_security` (Einstellung `system.update_check.auto_security`), `kinds` (Arten der Änderungen aller Versionen nach `current` bis `latest`, Teilmenge von `sicherheit`, `behoben`, `verbessert`, `neu`, `dokumentation` in dieser Reihenfolge; für ältere Deck-Versionen wird `dokumentation` bei der Veröffentlichung als `verbessert` in die Image-Annotation geschrieben; leer ohne Update), `kinds_complete` (`false`, wenn für mindestens eine dieser Versionen die Arten unbekannt sind: ältere Images ohne Annotation, Abruf gescheitert, mehr als 10 Versionen, oder seit der Suche läuft eine andere Version; `kinds` sagt dann nicht, dass nichts Wichtiges dabei ist), `channel` (`stable`/`beta`), `enabled` (tägliche Prüfung an), `checked_at` (letzte gelungene Prüfung), `attempted_at` (letzter Versuch), `source` (`cache`; `offline`, wenn der letzte Versuch scheiterte), `error` (dann „Konnte nicht prüfen (offline?).“; `latest`, `checked_at`, `attempted_at` und `error` gelten nur für den eingestellten Kanal), `official_image` (das Image stammt laut `image` genau aus `ghcr.io/nodvard/deck`), `image`, `official_image_name`, `helper` (wie `updater_available` in `GET /system/info`), `release_notes_url` (`https://github.com/nodvard/deck/blob/v<latest>/CHANGELOG.md`), `approved` (zu `latest` und `latest_digest` liegt eine Freigabe in gültiger Form am Release, nur dann gibt es das Update per Knopf; die Signatur prüft der Update-Helfer), `approved_key` (Kennung des Schlüssels, den sie nennt). Nur unter Pelican gibt es `pelican` (sonst `null`): `configured` (ein Client-API-Schlüssel ist hinterlegt), `panel` (HTTPS-Adresse des Panels), `pending` (ein Neustart ist angefordert und hat noch kein Ergebnis), `pending_id` (dessen `request_id`), `last_result` (`request_id`, `from`, `to`, `current`, `success`; `true` nur, wenn nach dem Neustart genau `to` läuft). `approved` und `approved_key` beziehen sich dann auf die Freigabe des Pelican-Abbilds (`freigabe-pelican.json`), deren Signatur Deck selbst prüft; `approved_key` ist nur bei `approved: true` gesetzt |
 | `POST /system/updates/check` | `system.read` | Jetzt nachsehen; Antwort wie `GET`, mit `source: live`. Scheitert die Abfrage (offline, `401`/`429`/`5xx` der Registry, kaputtes JSON, Zeitlimit), kommt **kein** Fehlercode, sondern der letzte Stand mit `source: offline` und `error`. Höchstens **einmal pro Minute** für alle zusammen, sonst `429` „Gerade erst nachgesehen …“ mit `Retry-After` |
 | `GET /system/updates/helper` | `system.read` | Zustand des Update-Helfers, ohne Anfrage ins Netz (siehe „Update-Helfer“ unten): `present` (eingerichtet und antwortet, Herzschlag höchstens 90 s alt), `reason` (warum nicht: `missing` nicht eingerichtet, `stale` antwortet nicht, `unsafe` Kanal nicht sicher, `proto` andere Protokollversion, `invalid` unlesbarer Status; sonst `null`), `ready` (könnte jetzt ein Update einspielen), `ready_reason` (fester Bezeichner des Helfers: warum er nicht bereit ist, oder ein Hinweis wie `channel_cluttered`; `finishing`: der letzte Vorgang ist entschieden, der Helfer räumt nur noch auf, `ready` ist dann `false` und `busy` `null`), `state` (`idle`/`busy`/`unsafe`/`error`), `helper_version`, `heartbeat_at`, `target` (`current_version`, `floating_tag` = `latest` oder `X.Y`, `null` bei fester Version; `pinned`: die Version steht fest in der Compose-Datei, `X.Y.Z` oder Digest), `busy` (`id`, `action` `update`/`rollback`, `step`, `since`), `previous` (Rückweg: `version`, `until`; nur solange er gilt; dazu `data_revert`: `true` = die laufende Version hat beim Start die Datenbank umgebaut, beim Rückweg geht alles seit `data_since` verloren und `accept_data_loss` ist Pflicht, `false` = die Daten bleiben, `null` = unklar, der Rückweg wird dann mit `data_unclear` abgelehnt – dieselbe Entscheidung wie bei `POST /system/updates/rollback`; `data_since`: Unix-Zeit des Umbaus, nur bei `data_revert: true`), `last_result` (`id`, `action`, `from`, `to`, `outcome`, `code`, `finished_at`), `pending` (eigene Anforderung ohne Ergebnis, höchstens 30 Minuten alt: `id`, `action`, `to`, `at`), `request_options` (was der Helfer in einer Anforderung zusätzlich annimmt; `["digest"]`: ein Update geht nur mit `latest_digest` aus `GET /system/updates`, ohne ihn zeigt die Oberfläche keinen Knopf, sondern bittet, erneut nach Updates zu suchen), `request_versions` (Versionen der Anforderung, die der Helfer versteht; mit `2` prüft er die Freigabe samt Signatur, sonst zeigt die Oberfläche den Hinweis, den Helfer zu erneuern). Zeiten als Unix-Zeit in Sekunden, Gründe und Codes nur feste Bezeichner, nie Freitext. Ist `present` `false`, ist `ready` `false`, `request_options` und `request_versions` leer und alle übrigen Felder außer `reason` sind `null`; nur `last_result` (bei `stale`) und `pending` können trotzdem gesetzt sein. Hält nebenbei neue Ergebnisse des Helfers im Protokoll fest |
-| `POST /system/updates/apply` | Owner [PW] [2FA] | `{version, current_password, totp_code?}`: Update auf `version` beim Update-Helfer anfordern → `202` `{request_id, action: "update", from, to, data_revert: false, digest, signed}` (`Cache-Control: no-store`); das Ergebnis steht danach in `GET /system/updates/helper`. `version` muss die neueste gefundene sein (`latest` aus `GET /system/updates`) und neuer als die laufende. Kann der Helfer einen Digest prüfen (sein Status nennt `request_options: ["digest"]`), schickt Deck den Digest aus der letzten Update-Suche mit. Der Helfer löst das bewegliche Tag trotzdem selbst auf und zieht nur, wenn es noch genau auf diesen Digest zeigt, sonst lehnt er mit `digest_changed` ab (erneut nach Updates suchen); so wird nie still etwas anderes eingespielt als das, was die Suche gezeigt hat. `digest` in der Antwort und im Protokoll (`system.update.requested`) nennt ihn, bei einem älteren Helfer ist er `null`. Die Freigabe aus der Update-Suche geht als Anforderung `v: 2` mit, wenn der Helfer sie kennt (`request_versions` enthält `2`); dann ist `signed` `true`. `409`: Helfer fehlt oder antwortet nicht (`helper_missing`), räumt noch auf (`helper_finishing`), ist beschäftigt (`helper_busy`) oder nicht bereit (`helper_not_ready`), Kanal nicht sicher (`channel_unsafe`), schon eine Anforderung offen (`request_pending`), nicht das offizielle Image (`not_official_image`), Version in der Compose-Datei fest eingetragen (`pinned`), kein Digest aus der Update-Suche, obwohl der Helfer einen ziehen könnte (`no_digest`, erneut nach Updates suchen), keine gültige Freigabe für diese Version am Release (`not_released`, von Hand geht das Update trotzdem); `422`: keine gültige Version (`bad_version`), Vorabversion (`prerelease`), nicht die neueste gefundene (`not_latest`), nicht neuer als die laufende (`not_newer`), passt nicht zum Tag der Compose-Datei (`tag_mismatch`); `429` (`rate_limited`) mit `Retry-After` |
+| `POST /system/updates/apply` | Owner [PW] [2FA] | `{version, current_password, totp_code?}`: Update auf `version` beim Update-Helfer anfordern → `202` `{request_id, action: "update", from, to, data_revert: false, digest, signed}` (`Cache-Control: no-store`); das Ergebnis steht danach in `GET /system/updates/helper`. `version` muss die neueste gefundene sein (`latest` aus `GET /system/updates`) und neuer als die laufende. Kann der Helfer einen Digest prüfen (sein Status nennt `request_options: ["digest"]`), schickt Deck den Digest aus der letzten Update-Suche mit. Der Helfer löst das bewegliche Tag trotzdem selbst auf und zieht nur, wenn es noch genau auf diesen Digest zeigt, sonst lehnt er mit `digest_changed` ab (erneut nach Updates suchen); so wird nie still etwas anderes eingespielt als das, was die Suche gezeigt hat. `digest` in der Antwort und im Protokoll (`system.update.requested`) nennt ihn, bei einem älteren Helfer ist er `null`. Die Freigabe aus der Update-Suche geht als Anforderung `v: 2` mit, wenn der Helfer sie kennt (`request_versions` enthält `2`); dann ist `signed` `true`. `409`: Helfer fehlt oder antwortet nicht (`helper_missing`), räumt noch auf (`helper_finishing`), ist beschäftigt (`helper_busy`) oder nicht bereit (`helper_not_ready`), Kanal nicht sicher (`channel_unsafe`), schon eine Anforderung offen (`request_pending`), nicht das offizielle Image (`not_official_image`), Version in der Compose-Datei fest eingetragen (`pinned`), kein Digest aus der Update-Suche, obwohl der Helfer einen ziehen könnte (`no_digest`, erneut nach Updates suchen), keine gültige Freigabe für diese Version am Release (`not_released`, von Hand geht das Update trotzdem); `422`: keine gültige Version (`bad_version`), Vorabversion (`prerelease`), nicht die neueste gefundene (`not_latest`), nicht neuer als die laufende (`not_newer`), passt nicht zum Tag der Compose-Datei (`tag_mismatch`); `429` (`rate_limited`) mit `Retry-After`. **Unter Pelican** ([Pelican-Anleitung](19-PELICAN.md)) fordert Deck statt beim Helfer über die Client-API des Panels einen Neustart an; das Ergebnis steht dann nicht in `GET /system/updates/helper`, sondern in `pelican.last_result` von `GET /system/updates`. `202` wie oben mit `signed: true`. `409` zusätzlich `pelican_uuid_missing` (die Server-UUID von Wings fehlt), `pelican_key_missing` (kein Client-API-Schlüssel), `pelican_server_mismatch` (die Serverzuordnung im Panel passt nicht), `pelican_image_pinned` (im Panel ist nicht die freigegebene Digest-Referenz gewählt), `pelican_stable_changed` (`stable` passt nicht mehr zur signierten Freigabe); `422` `pelican_panel_url`; `502` mit `code`: `pelican_api_failed` (das Panel hat abgelehnt, bei der Serverabfrage auch jede andere Fehlerantwort; nichts angefordert), `pelican_redirect` (das Panel leitet die Serverabfrage weiter), `pelican_response` (ungültige Antwort), `pelican_timeout`, `pelican_connection` (keine Verbindung zum Panel, nichts gesendet; ein neuer Versuch geht sofort), `pelican_restart_unclear` (der Neustart-Aufruf bekam weder `204` noch eine Ablehnung, etwa `502` oder `504` von einem Proxy, oder die Verbindung brach nach dem Senden ab). Als Ablehnung des Neustarts gelten nur `400`, `401`, `403`, `404`, `409`, `422` und `429`. Scheitert erst der Neustart-Aufruf ohne Ablehnung, nachdem er gesendet ist (`pelican_restart_unclear`, `pelican_timeout`), enthält die Antwort `request_id`: Der Auftrag bleibt offen (`pelican.pending`), weil der Neustart trotzdem laufen kann, und eine neue Anforderung bekommt bis dahin `409` `request_pending`. Sein Ergebnis steht nach dem nächsten Start in `pelican.last_result`; startet Deck 30 Minuten lang nicht neu, gilt er als gescheitert |
+| `PUT /system/updates/pelican` | Owner [PW] [2FA] | Nur unter Pelican: `{panel, api_key, current_password, totp_code?}`: HTTPS-Adresse des Panels (ohne Pfad, Zugangsdaten und Query) und Client-API-Schlüssel (16 bis 512 Zeichen aus `A-Z`, `a-z`, `0-9`, `_`, `.`, `-`) speichern. Der Schlüssel liegt verschlüsselt im Tresor, ein vorhandener wird ersetzt, keine Antwort enthält ihn → `200` `{panel, configured: true}` (`Cache-Control: no-store`). Bestätigung wie bei `apply` (`403`, `400`, `429`); `409` `pelican_missing` (läuft nicht unter Pelican); `422` `pelican_panel_url`, `pelican_api_key` |
 | `POST /system/updates/rollback` | Owner [PW] [2FA] | `{current_password, accept_data_loss?, totp_code?}`: Rückweg auf die Version vor dem letzten Update (`previous` in `GET /system/updates/helper`) anfordern → `202` wie bei `apply`, mit `action: "rollback"`. Hat die laufende Version beim Start die Datenbank umgebaut, gehen die Daten mit zurück (`data_revert: true`: alles seit dem Update geht für das Dashboard verloren, der ersetzte Stand liegt danach im Datenordner unter `restore/replaced-…`): dann ist `accept_data_loss: true` Pflicht (sonst `422` `accept_data_loss`), und vor der Anforderung wird die Vormerkung `.boot/rollback.json` geschrieben; scheitert danach das Schreiben der Anforderung oder endet der Rückweg mit `refused` oder `aborted`, wird sie wieder gelöscht. `409` wie bei `apply` außer `not_official_image` und `pinned`, dazu `no_previous` (kein Rückweg, oder er gilt nicht mehr), `data_unclear` (die Datenbank wurde umgebaut, aber der Eintrag passt nicht genau zu diesem Rückweg oder die Kopie fehlt), `marker_failed` (die Vormerkung ließ sich nicht speichern, nichts angefordert); `429` wie bei `apply` |
 | `GET /system/connection` | `system.read` | Wie diese Anfrage ankommt: `peer` (direkte Gegenstelle), `client` (verwendete Adresse), `scheme` (`http`/`https`), `via_trusted_proxy`, `forwarded_headers` (Anfrage trug `X-Forwarded-*`), `trusted_proxies`, `trusted_proxies_source` (`setting`/`env`), `untrusted_proxies` (`[{address, last_seen}]`: Gegenstellen aus dem Heimnetz, über die in den letzten 7 Tagen eine Anmeldung des Inhabers mit richtigem Passwort und `X-Forwarded-For` kam und die nicht eingetragen sind, zuletzt gesehene zuerst; nur Adresse und Zeit, höchstens 8, nur im Speicher; nur für den Inhaber gefüllt, sonst leer) |
 | `GET /system/openapi.json` | `system.read` | Das vollständige OpenAPI-Dokument (alle Endpunkte samt mitgelieferter Erweiterungen); ersetzt das öffentliche `/openapi.json`, das es nur im Entwicklungsmodus oder mit `NODVARD_DECK_API_DOCS=1` gibt |
 | `GET /system/backups` | `system.read` | `config`, `key` (`key_id`, `created_at` – nie Schlüssel oder Passwort), `target` (`dir`, `default_dir`, `external_root`, `external_available`, `same_storage_as_data`, `free_bytes`, `error`), `backups[]` (`name`, `size`, `created_at`, `app_version`, `key_id`, `mode`, `status` `ok`/`ungeprueft`/`beschaedigt`, `checked_at`, `check_ok`, `key_current`), `last_run`, `running`, `sqlite`, `limits` |
 | `PUT /system/backups/config` | Owner, [PW] nur bei gefährlicher Änderung | `{enabled, schedule, keep, dir, include_runs, current_password?}`; `current_password` ist **optional** und nur nötig, wenn `keep` kleiner wird als bisher, `enabled` von an auf aus geht oder `dir` sich ändert (sonst `403` mit Text, welche Änderung das Passwort braucht; falsch `400`, zu oft `429` wie bei den anderen [PW]-Endpunkten; geprüft **vor** der Eingabeprüfung, ohne dass ein Ordner angelegt wird); `keep` 1–60, `schedule` Cron, `dir` nur `<Datenordner>/backups` oder `/backups` bzw. darunter (absolut, kein `..`, kein Symlink, `realpath` gleich, beschreibbar) → sonst `422`; `enabled` ohne Sicherungspasswort → `409`. Antwort wie `GET /system/backups` |
-| `PUT /system/backups/key` | Owner [PW] | `{current_password, password}` (≥ 12 Zeichen, sonst `422`). Antwort **einmalig** `{key_id, recipient, recovery_key}` (`Cache-Control: no-store`) |
+| `PUT /system/backups/key` | Owner [PW] [2FA] | `{current_password, password, totp_code?}`. Ein Sicherungspasswort unter 12 Zeichen ergibt `422`, bevor der App-Code geprüft wird. Antwort **einmalig** `{key_id, recipient, recovery_key}` (`Cache-Control: no-store`) |
 | `POST /system/backups/run` | Owner | Jetzt sichern, als Kern-Job `system-backup` im Hintergrund → `202`; läuft schon eine Sicherung oder fehlt der Schlüssel → `409` |
 | `POST /system/backups/download` | Owner [PW] [2FA] | `{current_password, mode: "schluessel"\|"passwort", password?, totp_code?}` (der Code, weil die Datei alle Schlüssel enthält, auch den der Zwei-Faktor-Anmeldung) → `202` mit Ticket `{ticket, job_id, status, filename, size, error, expires_in, url}`; baut die Datei im Hintergrund (kein Job: dessen Protokoll enthielte die Parameter). `409` bei laufender Sicherung, fehlendem Schlüssel (`schluessel`) oder ohne SQLite-Datei; `507` bei zu wenig Platz |
 | `GET /system/backups/download-jobs/{job_id}` | Owner, nur eigener Download | Stand `building`/`ready`/`failed`, Antwort wie beim Ticket (`404` für fremde, unbekannte oder schon abgeholte Downloads). `job_id` ist eine eigene Zufalls-ID und taugt **nicht** zum Herunterladen: die Oberfläche fragt sie jede Sekunde ab, sie steht also in der Adresse (und im Zugriffsprotokoll), das Ticket nicht |
@@ -1126,6 +1200,13 @@ zusätzlich `totp_code`, den aktuellen sechsstelligen Code aus der App (Wiederhe
   schon eingetragen sind, steht in `<Datenordner>/updater_seen.json` (außerhalb der Datenbank, übersteht also das Zurückspielen
   einer Kopie). Bei `applied`, `reverted`, `rolled_back`, `failed_manual` und `external_change` kommt zusätzlich eine Meldung
   (`payload.path` = `/settings/system`).
+- Protokoll unter Pelican: `system.update.requested` steht zweimal, einmal vom System (Akteur `system`/`pelican-updates`,
+  `detail.via` `pelican`) vor dem Neustart-Aufruf und einmal vom Inhaber nach `202`. Bleibt der Ausgang des Neustart-Aufrufs
+  offen (Antwort mit `request_id`), steht statt `system.update.request_refused` `system.update.request_unclear` mit
+  `detail.code` und `detail.request_id`. Das Ergebnis steht genau einmal je Auftrag als `system.update.applied` oder
+  `system.update.failed` (Akteur `system`/`pelican-updates`, `target_id` = Auftrag), ein unlesbarer Auftrag als
+  `system.update.failed` mit `reason` `pelican_pending_invalid`. Der Zugang steht als `system.pelican.configured`, eine
+  Ablehnung bei der Bestätigung als `system.pelican.config_refused`.
 - Den Kern-Job `system-backup` steuert nur diese Karte: `PATCH`/`DELETE /jobs/{id}` auf ihn → `409`
   (sonst könnte ein Admin über `jobs.write` die automatischen Sicherungen still abschalten).
 
@@ -1134,8 +1215,8 @@ wird beim Start, **vor** der Migration. Der Zwischenstand liegt unter `<Datenord
 
 | Endpunkt | Recht | Zweck |
 |---|---|---|
-| `GET /system/restore/status` | `system.read` | `{pending, staged, result, replaced, limits, busy}`: Vormerkung, Zwischenstand (**nur der Owner**), Ergebnis des letzten Einspielens (ohne IP-Adressen), alter Stand (`replaced`: Name, Größe, `expires_at` = wann er von selbst gelöscht wird), Grenzen |
-| `PUT /system/restore/upload` | Owner [PW im Kopf] | Roher Strom (`Content-Type: application/octet-stream`, **kein** multipart; sonst `415`). Kopf `X-Confirm-Password`: Anmeldepasswort **prozentkodiert** (UTF-8, `encodeURIComponent`; Kopfzeilen kennen kein Unicode). Owner und Passwort werden geprüft, **bevor** der Body gelesen wird (`403` fehlt, `400` falsch, `429` zu oft). `Content-Length` über `restore_max_upload_bytes` (4 GiB, `NODVARD_DECK_RESTORE_MAX_UPLOAD_BYTES`) → `413` ohne Lesen, ebenso bei Überschreitung mitten im Strom; zu wenig Platz → `507` vor dem Lesen; läuft schon ein Upload/eine Prüfung → `409`; ist etwas vorgemerkt → `409`; keine Sicherung (Kopf) → `422`. `201` `{id, state: "uploaded", size, header: {mode, created_at, app_version}, expires_in}` |
+| `GET /system/restore/status` | `system.read` | `{pending, staged, result, replaced, limits, busy}`: Vormerkung, Zwischenstand (**nur der Owner**), Ergebnis des letzten Einspielens (ohne IP-Adressen), alter Stand (`replaced`: Name, Größe, `expires_at` = wann er von selbst gelöscht wird), Grenzen. Nur unter Pelican enthält die Antwort zusätzlich `hosting: "pelican"`. |
+| `PUT /system/restore/upload` | Owner [PW im Kopf] | Roher Strom (`Content-Type: application/octet-stream`, **kein** multipart; sonst `415`). Kopf `X-Confirm-Password`: Anmeldepasswort **prozentkodiert** (UTF-8, `encodeURIComponent`; Kopfzeilen kennen kein Unicode). Owner und Passwort werden geprüft, **bevor** der Body gelesen wird (`403` fehlt, `400` falsch, `429` zu oft). `Content-Length` über `restore_max_upload_bytes` (64 GiB, `NODVARD_DECK_RESTORE_MAX_UPLOAD_BYTES`) → `413` ohne Lesen, ebenso bei Überschreitung mitten im Strom; zu wenig Platz → `507` vor dem Lesen; läuft schon ein Upload/eine Prüfung → `409`; ist etwas vorgemerkt → `409`; keine Sicherung (Kopf) → `422`. `201` `{id, state: "uploaded", size, header: {mode, created_at, app_version}, expires_in}` |
 | `POST /system/restore/{id}/inspect` | Owner | `{password}` **oder** `{recovery_key}` (genau eines, sonst `422`). Entschlüsselt in den Staging-Ordner und prüft alles. `200` `{id, state: "ready", summary}`; `summary`: `created_at`, `app_version`, `instance_id`, `mode`, `owner_name`, `users`, `hosts`, `extensions[]`, `includes`, `warnings[]` (u. a. andere Installation, ältere/neuere Version, fehlende Erweiterungen, kein Konto in der Sicherung, übersprungene Git-Einstellungen). Falsches Geheimnis `400` (Upload bleibt, noch ein Versuch), zu wenig Platz `507` (bleibt), `409` bei laufender Arbeit; jeder andere Fehler (beschädigt, zu neu, Erweiterung fehlt, zu groß `413`, nicht einspielbar) `422` und der Zwischenstand ist gelöscht; unbekannte oder fremde `id` `404`. Entschlüsselt wird immer nur **eine** Sicherung zugleich (teilt die Sperre mit den Sicherungen) |
 | `POST /system/restore/{id}/schedule` | Owner [PW] [2FA] | `{current_password, sign_out_all: true, totp_code?}` → `200` Vormerkung `{id, source, scheduled_at, expires_in, sign_out_all, backup}`; `restore/pending.json`. Vorher nicht geprüft oder schon etwas vorgemerkt → `409`. Gilt eine Stunde |
 | `DELETE /system/restore/pending` | Owner | Verwirft Vormerkung **und** jeden Zwischenstand → `204` |
@@ -1152,8 +1233,8 @@ wird beim Start, **vor** der Migration. Der Zwischenstand liegt unter `<Datenord
   abgelehnt, sondern **übersprungen**: gelesen und per sha256 gegen das Manifest geprüft, aber nicht geschrieben. Ihre Zahl
   steht in `summary.warnings` („3 Git-Einstellungen aus der Sicherung wurden nicht übernommen, der Verlauf bleibt.“), bis zu
   fünf Namen im Log (`restore_skipped_vcs_entries`).
-  Grenzen am **entpackten** Strom: Einträge (`…_MAX_ENTRIES`, 200 000), Einzeldatei und Gesamtmenge
-  (`…_MAX_UNPACKED_BYTES`, 16 GiB, nie mehr als der freie Platz abzüglich 128 MiB) – gegen gzip-Bomben.
+  Grenzen am **entpackten** Strom: Einträge (`…_MAX_ENTRIES`, 500 000), Einzeldatei und Gesamtmenge
+  (`…_MAX_UNPACKED_BYTES`, 128 GiB, nie mehr als der freie Platz abzüglich 128 MiB) – gegen gzip-Bomben.
   Bei **jedem** Fehler wird der Staging-Ordner gelöscht. Kopf und Manifest müssen zusammenpassen, sha256 jeder Datei.
 - **Die SQLite-Datei ist nicht vertrauenswürdig:** nur lesend und unveränderlich geöffnet (`mode=ro&immutable=1`),
   `trusted_schema=OFF`, ein Autorisierer, der nur Lesen zulässt, keine Trigger, Ansichten oder virtuellen Tabellen
@@ -1236,6 +1317,11 @@ Grenzen: Inhalt höchstens 4 KiB (sonst `413`), Anfragezeile und Kopfzeilen zusa
 - Jeder Eintrag von `GET /extensions` enthält zusätzlich `bundled` (`true` bei Erweiterungen, die mit Nodvard Deck
   ausgeliefert werden, also `source == "bundled"`) und `display_version` (bei mitgelieferten die Programmversion,
   sonst die eigene `version`). `version` bleibt die Version aus `extension.toml`. `/capabilities` ist unverändert.
+- `GET /extensions` und `GET /extensions/{id}` liefern `removal_reported: true`, wenn Deck das Fehlen einer
+  aktiven mitgelieferten Erweiterung bereits gemeldet hat. Sie bleibt einschließlich ihres Zustands abrufbar.
+  Bei `unavailable: true` nennt `manifest_id` ihre Kennung im zuletzt gespeicherten Manifest, die nach einer
+  Umbenennung von `id` abweichen kann. Adressen für diesen Eintrag verwenden weiterhin `id`.
+  `POST /extensions/{id}/disable` schaltet sie auch für den Fall aus, dass sie in einer anderen Version wiederkehrt.
 - Jeder Eintrag von `GET /extensions` (und `GET /extensions/{id}`) enthält zusätzlich `stage` (`stable` oder `beta`, aus
   `stage` im Manifest, siehe [02](02-EXTENSION-API.md#1-anatomie-einer-extension); fehlt es dort, steht `stable`). Auch jeder
   Eintrag von `GET /pages` trägt `stage` seiner Erweiterung. Die Oberfläche kennzeichnet `beta` mit einem Abzeichen; für
@@ -1453,6 +1539,76 @@ Dauerfreigabe vom <Datum> durch <Benutzername>“. Hat das Gate sie nicht anerka
 dem Grund in `reason` und in `gate_decision.standing_approval_rejected` (Felder:
 [03 §5](03-DATA-MODEL.md#5-aktionen--das-gate-journal)).
 
+### Compose nachinstallieren (Erweiterung `docker`)
+
+`POST /ext/docker/hosts/{host_id}/compose-install` braucht `hosts.execute` und einen vollständig verwaltbaren
+Docker-Server. Die Anfrage hat keinen Body. Sie schlägt `docker.compose_install` mit Risiko `high` vor und liefert
+`202 {action_id, status, risk, detail}`. Auch bei Vollautonomie braucht jede Installation eine Freigabe über
+`POST /actions/{action_id}/approve` mit `actions.approve:high`. Vorschlag, Freigabe und Ergebnis stehen im Audit.
+
+Die Aktion installiert Compose ausschließlich aus den vorhandenen Paketquellen: bei apt `docker-compose-plugin`
+oder `docker-compose-v2`, bei dnf `docker-compose-plugin`, bei apk `docker-cli-compose`, bei pacman `docker-compose`.
+Paketmanager, Paket und Installationsbefehl werden vor der Ausführung erneut geprüft. Direkt vor der Installation prüft
+Deck auch die Vollverwaltungsmarkierung erneut.
+
+Die Installation braucht root oder passwortloses `sudo`. Der Paketmanager steht direkt hinter `sudo -n`, ohne `env` und
+ohne Shell. Empfohlen ist eine Regel für genau den Installationsbefehl, in einer Datei unter `/etc/sudoers.d/`. sudo lässt
+damit nur diesen einen Aufruf zu. Den Befehl zeigt der Vorschlag unter „Aktionen“, das Update-Fenster zeigt ihn nicht. In
+sudoers brauchen `:` und `=` einen `\` davor. Je nach Paketmanager und Paket lautet die Zeile:
+
+```
+deck ALL=(root) NOPASSWD: /usr/bin/apt-get -y --no-remove -o Dpkg\:\:Options\:\:\=--force-confdef -o Dpkg\:\:Options\:\:\=--force-confold install docker-compose-plugin
+deck ALL=(root) NOPASSWD: /usr/bin/apt-get -y --no-remove -o Dpkg\:\:Options\:\:\=--force-confdef -o Dpkg\:\:Options\:\:\=--force-confold install docker-compose-v2
+deck ALL=(root) NOPASSWD: /usr/bin/dnf -y install docker-compose-plugin
+deck ALL=(root) NOPASSWD: /sbin/apk add docker-cli-compose
+deck ALL=(root) NOPASSWD: /usr/bin/pacman -S --needed --noconfirm docker-compose
+```
+
+`deck` steht für den SSH-Benutzer. Fehlt die Regel, nennt die Fehlermeldung die fertige Zeile mit dem SSH-Benutzer des
+Servers. Eine Regel nur auf den Paketmanager ohne Argumente reicht auch, etwa `deck ALL=(root) NOPASSWD: /usr/bin/apt-get`,
+bei dnf mit `/usr/bin/dnf`, bei apk mit `/sbin/apk`, bei pacman mit `/usr/bin/pacman`. Sie erlaubt aber jeden Aufruf des
+Paketmanagers und ist damit praktisch root, bei apt-get etwa über `-o APT::Update::Pre-Invoke::=…`.
+
+Ist `sudo` auf dem Server gar nicht installiert, sagt die Fehlermeldung genau das: Dann hilft nur, sudo zu installieren
+oder für den Server einen Zugang als root zu nutzen. Verlangt sudo ein Terminal (`Defaults requiretty`), nennt die Meldung
+die Zeile `Defaults:deck !requiretty`, denn Deck arbeitet ohne Terminal.
+
+Rückfragen gibt es auch ohne `env` nicht. Die Eingabe des Befehls ist geschlossen und es gibt kein Terminal, debconf kann
+darum nicht fragen und nimmt die Vorgaben. apt läuft mit `-y` und `--no-remove`, entfernt also nie ein Paket. `--force-confdef` und
+`--force-confold` behalten eine geänderte Konfigurationsdatei, die neue Fassung legt dpkg als `.dpkg-dist` daneben.
+dnf läuft mit `-y`, pacman mit `--needed --noconfirm`, apk fragt ohne Terminal nicht nach.
+
+Der Vorschlag setzt einen bestätigten SSH-Schlüssel voraus. Die Freigabe gilt nur für das SSH-Ziel des Vorschlags.
+Ändert es sich, muss die Installation erneut vorgeschlagen werden. Ein unbekannter Paketmanager oder ein fehlendes Paket ergibt `409` mit Hinweis auf die Docker-Doku.
+Andere Server ergeben `404`, der Modus „Nur bedienen“ ergibt `409`.
+Gründe aus der Vorprüfung selbst, etwa ein geändertes SSH-Ziel oder ein Sperrmuster, ergeben ebenfalls `409`. Scheitert die
+Vorprüfung an SSH, antwortet die Route mit `502`: bei einem SSH-Fehler des Kerns mit „Die Vorprüfung für die
+Compose-Installation kam nicht zustande.“ und dem Satz des Kerns, etwa dass der Server nicht antwortet. Bei einem
+Zeitlimit eines Befehls meldet sie das Zeitlimit, bei einer abgebrochenen Verbindung den Abbruch. Es entsteht dann kein Vorschlag.
+
+Nach der Installation prüft `docker compose version --short`, ob Compose v2 oder neuer verfügbar ist. Ein Installationsfehler
+oder eine gescheiterte Nachprüfung ergibt eine fehlgeschlagene Aktion. Bricht die Aktion ab, sagt die Meldung je Schritt,
+was feststeht. „Es wurde nichts installiert“ steht nur dort, wo der Installationsbefehl nachweislich nicht gesendet war.
+Alle SSH-Fehler des Kerns entstehen vor dem Senden: Server antwortet nicht, Verbindung abgelehnt, Anmeldung abgelehnt,
+Server-Schlüssel unbekannt oder geändert, zu viele wartende SSH-Kanäle. Der fertige Satz des Kerns wird angehängt. Die
+bis dahin gelesene Ausgabe bleibt unter „Aktionen“ sichtbar.
+
+| Ursache | Vorprüfung | Installation | Nachprüfung |
+|---|---|---|---|
+| SSH-Fehler des Kerns, Server oder Zugang fehlt, Sperrmuster, Modus „Nur bedienen“, SSH-Kanal verweigert | „Es wurde nichts installiert.“ und der Grund | „Es wurde nichts installiert.“ und der Grund | „Die Installation ist durchgelaufen, aber die Nachprüfung kam nicht zustande.“ und der Grund |
+| SSH-Ziel geändert | nichts installiert, neu vorschlagen | nichts installiert, neu vorschlagen | durchgelaufen, Nachprüfung gestoppt |
+| Grund der Vorprüfung (kein Paketmanager, kein Paket, Rechte unklar) | nichts installiert und der Grund | – | – |
+| Zeitlimit eines Befehls | nichts installiert | nach 10 Minuten: Paketmanager kann noch laufen oder abgebrochen sein, keine Teilausgabe | durchgelaufen, Nachprüfung im Zeitlimit |
+| SSH-Verbindung bricht ab | nichts installiert | offen, ob der Paketmanager gelaufen ist oder noch läuft | durchgelaufen, Nachprüfung kam nicht zustande |
+| anderer Fehler | nichts installiert | offen, ob der Paketmanager gelaufen ist | durchgelaufen, Nachprüfung abgebrochen |
+
+Scheitert der Installationsbefehl an sudo, gelten die Meldungen oben. Bei `compose_missing` bietet die Docker-Seite die
+Installation mit Rückfrage an.
+Das offene Fenster prüft den Stand bis zu 60 Sekunden ab der Antwort auf den Vorschlag oder die eigene Freigabe. Ist die
+Aktion dann noch offen oder läuft sie noch, steht der weitere Stand unter „Aktionen“. Der Knopf zum Installieren bleibt
+dann gesperrt, bis die Übersicht neu geladen ist. So entsteht kein zweiter Vorschlag für eine laufende Installation.
+Zeigt das Fenster einen Erfolg, kann der Update-Plan dort erneut geladen werden.
+
 ### Dauerfreigabe für geplante Skripte (Erweiterung `scripts`)
 
 ```
@@ -1481,6 +1637,22 @@ Skripten mit Zeitplan `standing_preview` (die Server, die eine Freigabe jetzt de
 (warum sie nicht mehr gilt), `granted_by_label`, `granted_at`, `hosts` (wie bei `standing_preview`) und `new_hosts`
 (Namen neuer Zielserver, für die sie nicht gilt). Einträge von `GET /ext/scripts/scripts/{id}/runs` tragen
 zusätzlich `standing_approval` (lief ohne Klick) und `reason`.
+
+### Funde seitenweise laden (Erweiterung `shield`)
+
+`GET /ext/shield/defender/findings-page` braucht `soc.read` und liefert
+`{items, total, offset, limit, next_cursor, revision}`. `active=true` (Standard) zeigt offene Funde und Quarantäne,
+`active=false` alle Zustände; `host` schränkt auf einen vorhandenen Server ein. `limit` ist 1 bis 500 (Standard 200),
+`offset` mindestens 0 (Standard 0). Gelöschte Server fehlen in Liste und Gesamtzahl.
+
+Zum Nachladen `next_cursor` unverändert als optionalen Parameter `cursor` übergeben, mit denselben Filtern.
+Die Marke verwendet Fundzeit und ID und bleibt gültig, wenn ein bereits geladener Fund inzwischen ignoriert wird.
+Mit `cursor` wird `offset` nicht zum Überspringen verwendet; ohne Marke funktioniert die bisherige Offset-Abfrage weiter.
+`next_cursor: null` bedeutet Listenende. `total` zählt die aktuell passenden Funde; schon geladene Einträge können
+inzwischen einen anderen Zustand haben. Eine ungültige Marke liefert `422`. Neue Funde vor der Marke erscheinen
+beim erneuten Laden der ersten Seite. `revision` ist ein undurchsichtiger Vergleichswert für die gefilterte Liste.
+Unterschiedliche Werte bei gleichen Filtern weisen auf Änderungen an Funden (einschließlich Scan-Zuordnung und
+Warnnotizen) oder der Serverauswahl hin.
 
 ### Update-Vorschläge für viele Server und Härtungs-Audit (Erweiterung `shield`)
 
@@ -1718,12 +1890,41 @@ deutscher Satz, nie Text von Proxmox.
 | `save_failed` | 500 | Speichern in Nodvard Deck gescheitert; neue Tokens wieder entfernt |
 | `rate_limited`, `busy` | 429 | zu viele Versuche (`retry_after`) bzw. läuft schon |
 
+### Paket-Updates (Erweiterung `proxmox`)
+
+`GET /ext/proxmox/updates` (`hosts.read`) liefert Paketlisten je Knoten in `nodes`.
+`count` zählt die gelieferten Pakete. `complete` ist `false`, wenn nur ein Teil der Liste verfügbar ist.
+`total` ist die bekannte Gesamtzahl oder `null`. `packages_observed_at` gibt den Zeitpunkt der Paketliste
+in Unix-Sekunden an, bei fehlender Liste kann das Feld `null` sein oder fehlen. Bei `stale: true` kann die
+gespeicherte Paketliste älter sein als die Zusammenfassung oder der separat erfasste Kernel-Stand.
+`kernel_observed_at` gibt den Zeitpunkt der letzten Erfassung des Kernel-Stands in Unix-Sekunden an.
+Ohne erfassten Kernel-Stand kann das Feld fehlen.
+Fehlen bei einem Fehler sämtliche Lesedaten, können auch `complete` und `total` fehlen.
+
 ### Proxmox-Backups: Wiederherstellen als Kopie und Fehlerursache (Erweiterung `backups`)
 
 `GET /ext/backups/jobs` und `GET /ext/backups/jobs/{job_ref}/history` liefern in `last_status` beziehungsweise `status`
 die Werte `ok`, `failed`, `running`, `unknown` und `job_error`. `job_error` bedeutet, dass der Proxmox-Sammeljob mit
-Fehlern endete, das Aufgabenprotokoll aber keinen Fehlschlag für diesen Gast belegt. Das gilt auch, wenn das Recht
+Fehlern endete und das Ergebnis für diesen Gast unklar ist. Das gilt auch, wenn das Recht
 `Sys.Audit` zum Lesen des Protokolls fehlt. Dieser unklare Zustand löst keine Meldung für einen bestimmten Gast aus.
+Im Verlauf steht `log_unchecked: true`, wenn das Sammelprotokoll wegen des Leselimits übersprungen wurde.
+Nach einer Prüfung steht dort `log_readable: true` oder `false`. Die Prüfung liest Protokolle seitenweise
+innerhalb des Zeit- und Größenlimits.
+Mit `GET /ext/backups/jobs/{job_ref}/history?upid=…` enthält die Liste nur den gewählten Lauf oder ist leer,
+wenn der Lauf fehlt. Nach einem Lesefehler versucht die Einzelabfrage sofort erneut, das Protokoll zu lesen.
+
+Job-Zeilen können folgende Angaben enthalten:
+
+| Feld | Bedeutung |
+|---|---|
+| `coverage_note` | Hinweis auf einen teilweise gelesenen Verlauf oder ein teilweise gelesenes Protokoll, sonst `null` |
+| `task_coverage_note` | Hinweis zum Aufgabenarchiv, sonst `null` |
+| `latest_task_known` | Die Lesedaten reichen aus, um einen angezeigten Lauf als neuesten zu bestätigen. Bei vollständig gelesenem Archiv ist das Feld auch ohne Lauf `true`. |
+| `age_incomplete` | Die Lesedaten reichen für eine Meldung „Backup zu alt“ nicht aus. |
+
+`GET /ext/backups/jobs/{job_ref}/history` liefert die lesbaren Läufe weiterhin als Liste mit Status 200.
+Bei unvollständigem Archiv steht der Hinweis im Antwort-Header `X-Deck-Coverage`. Eine Verlaufszeile oder die Antwort
+von `GET /ext/backups/jobs/{job_ref}/failure` kann einen zusätzlichen Hinweis in `coverage_note` enthalten.
 
 ```
 GET  /ext/backups/restore/backups?connection=&vmid=&kind=   → 200 {vmid, name, kind, exists, backups[], errors[]}   Recht: hosts.execute
@@ -1813,8 +2014,13 @@ Aufgabenprotokoll gelesen werden konnte; ohne das Proxmox-Recht `Sys.Audit` zäh
 den Fehler am besten beschreibt, auf 300 Zeichen gekürzt, sonst der Status; `null`, wenn nichts da ist). `key` ist einer von
 `no_space`, `target_lost`, `storage_offline`, `locked`, `pbs_auth`, `guest_agent`, `vm_timeout`, `missing_right`,
 `permission`, `io_error`, `guest_missing`, `aborted`, `unreachable`, `other_guest` (fehlgeschlagen ist ein anderer Gast im
-selben Job) oder `unknown` (keine Erklärung bekannt, es bleibt `detail`). `404`: `job_ref` ungültig oder kein
-fehlgeschlagener Lauf gefunden; `409`: Verbindung nicht (mehr) eingetragen oder Proxmox nicht lesbar.
+selben Job) oder `unknown` (keine Erklärung bekannt, es bleibt `detail`).
+
+Ohne `upid` prüft die Suche höchstens 16 Sammelprotokolle. Erreicht sie das Limit und müsste vor einem Treffer
+noch ein Sammelprotokoll lesen, antwortet die API mit `409` und einem Hinweis in `detail`. Das Ergebnis eines Gasts in
+einem bestimmten Sammellauf liefert `/history?upid=…`. `409` wird auch bei fehlender Verbindung oder nicht lesbaren
+Proxmox-Daten verwendet.
+`404` steht für eine ungültige `job_ref` oder eine Suche, die ohne Treffer abgeschlossen wurde.
 
 ### Adress-Check für Proxy-Hosts (Erweiterung `npm`)
 
@@ -1866,10 +2072,24 @@ den Aktionsweg des Servers: `POST /hosts/{docker_host_id}/actions/container.star
 
 ### Viren-Wächter in Echtzeit (Erweiterung `shield`)
 
-`GET /ext/shield/defender/scans` und `GET /ext/shield/defender/overview` liefern gespeicherte Scans mit `soc.read`.
-Die Felder `error` und `output_tail` enthalten möglicherweise Servertexte und sind deshalb nur mit `hosts.execute`
-gefüllt. Ohne dieses Recht sind beide
-Felder `null` und `output_hidden` ist `true`.
+Die folgenden Abfragen sind mit `soc.read` verfügbar. Für ausführliche Fehlertexte und Ausgaben braucht das Konto
+zusätzlich `hosts.execute`. Für Konten ohne dieses Recht gelten die folgenden Einschränkungen.
+
+- `GET /ext/shield/defender/scans` und `GET /ext/shield/defender/overview` liefern in Scan-Einträgen `error`,
+  `output_tail` und `progress` als `null` und `output_hidden` als `true`.
+- `GET /ext/shield/defender/audits` und das Feld `last_audit` in `/overview` liefern `error` als `null`
+  und `output_hidden` als `true`.
+- `GET /ext/shield/defender/updates` liefert kurze, feste Texte in `hosts[].status.error` und
+  `hosts[].status.refresh_error`, falls ein Fehler vorliegt. In `hosts[].last_run` und `runs[]` wird eine vorhandene
+  `summary` durch einen festen Statustext ersetzt. `output_tail` ist `null`, `output_hidden` ist `true`.
+  Spezifische Hinweise wie ein Abbruch durch einen Neustart setzen eine gespeicherte Ursache voraus.
+- `GET /ext/shield/defender/guests/runs` liefert in `runs[]` einen festen Statustext in `summary`.
+  Er unterscheidet einen unklaren Update-Ausgang, einen unbekannten Gastzustand und einen gestoppten Gast.
+  Das Feld `output_hidden` ist `true`, wenn das Konto nur den Statustext erhält, und `false` mit `hosts.execute`.
+- `GET /ext/shield/defender/overview` und `GET /ext/shield/defender/realtime/readiness` liefern bei einer
+  fehlgeschlagenen Statusabfrage im Feld `hosts[].error` den Text „Statusabfrage fehlgeschlagen.“
+
+Fehlerdetails zu einem fehlgeschlagenen Scan oder Gast-Update kann ein Konto mit `hosts.execute` nachsehen.
 
 ```
 GET  /ext/shield/defender/realtime/readiness?refresh=   → 200 {hosts[]}                       Recht: soc.read
@@ -1886,13 +2106,14 @@ noch einmal über clamd. Eine Oberfläche dafür gibt es noch nicht, nur diese S
 - `host_id`, `host_name`, `reachable` und `possible`.
 - `reasons[]`: warum nicht möglich, deutsche Sätze.
 - `notes[]`: Hinweise.
-- `container`: Art der Virtualisierung, wenn der Server ein Container ist. Dann geht Echtzeit nicht.
+- `container`: erkannter Container-Typ, sonst `null`. Bei einem unbekannten Typ bleibt `possible` auf `false`.
+  In `reasons[]` steht dann ein fester Hinweis ohne die Serverausgabe.
 - `mem_total_mb` und `mem_available_mb`.
 - `fanotify`.
 - `clamd_installed`, `clamonacc_installed`, `clamd_active` und `clamonacc_active`. `false` auch bei einem Neustart in Schleife, `null` heißt unbekannt.
 - `root`: `root`, `helper`, `sudo` oder `none`.
 - `apt`.
-- `error`, wenn der Server nicht erreichbar ist.
+- `error`, wenn die Statusabfrage fehlgeschlagen ist.
 
 Dazu der gemerkte Stand:
 
@@ -2114,6 +2335,8 @@ Felder: `id, source, name, url, host, host_id, state, tone, image, icon, color, 
 (`null`, wo es für die Art nichts gibt). Wird ein Server gelöscht, bleibt seine App stehen, nur ohne `host_id`.
 Ebenfalls neu: `services[].unreachable` (`true` bei der Platzhalterkachel eines Servers, dessen Container nicht gelesen werden
 konnten – sie ist kein Dienst und zählt nicht als „läuft nicht“) und `services_unreachable_hosts` (Namen dieser Server, sonst leer).
+Das Feld `coverage_notes` unter `backups` enthält bis zu fünf unterschiedliche Hinweise zu teilweise lesbaren
+Backup-Verläufen oder Protokollen. Ohne solche Hinweise ist die Liste leer.
 Der Platzhalter kommt auch, wenn der Server antwortet, Docker aber nicht (Dienst aus, keine Rechte).
 `services[].url` (und damit `url` der erkannten Apps) prüft der Server nach derselben Regel wie die Adresse einer eigenen
 App: nur `http://` oder `https://` mit Rechnername oder IP-Adresse, sonst `null` (kein `javascript:`, `data:` oder `//…`).
@@ -2126,15 +2349,31 @@ laufen: `[{host_id, host_name, modules: [Anzeigename], checked_at, without_root,
 Linux-Server Hilfsskripte ausführen lässt (volle Regel `NOPASSWD: ALL`, auch mit weiteren Angaben wie
 `NOPASSWD: SETENV: ALL`, oder die eigene Regel mindestens eines Skripts) und mindestens ein Hilfsskript eines eingeschalteten
 Moduls fehlt oder nicht das mitgelieferte ist (älter, verändert, unlesbar); nie für root und nie für Windows.
-`without_root` ist `true`, wenn dort keine volle Regel steht: Diese Module haben dann gerade gar kein root (sonst laufen
-sie über die volle Regel). Ausnahme sind die Module in `still_used` (Teil von `modules`, sonst leer): Diese Module rufen
-ihr Skript in jeder Fassung auf (`calls_any_version` im Manifest, derzeit Docker) und laufen dort mit einer älteren
-weiter, solange deren Version lesbar ist, nur root sie ändern kann und sudo sie erlaubt. `no_fallback` (Teil von
+`without_root` ist `true`, wenn dort keine volle Regel steht. Von den gemeldeten Modulen behalten dann nur die Einträge
+in `still_used` root-Rechte für die mit dem alten Skript kompatiblen Funktionen.
+`still_used` (Teil von `modules`, sonst leer) enthält Module, die eine ältere Fassung ihres
+Skripts weiterverwenden (`calls_any_version` oder `features_since` im Manifest). Bei `features_since` können einzelne
+Funktionen eine neuere Fassung benötigen. Die installierte Version muss lesbar sein, nur root darf das Skript ändern
+und sudo muss es ausführen dürfen. `no_fallback` (Teil von
 `modules`, sonst leer; fehlt bei älteren Kernen) nennt die Module, die ohne ihr Skript auch mit der vollen Regel kein root
 haben (`sudo_fallback = false` im Manifest, derzeit Docker); außer denen in `still_used` fehlt ihnen root also auch,
 wenn `without_root` `false` ist. Der Stand
 stammt aus „Verbindung prüfen“ (nur mit dem Standard-Zugang) und dem Kern-Job `helper-hints` (alle 6 Stunden ein
 lesender Befehl je Server, derselbe wie bei der Prüfung); `GET /overview` selbst fragt keinen Server ab.
+`POST /hosts/helpers/update` nimmt `{host_ids, targets, login_user = "root", password, sudo_password_same = true}` an.
+`targets` enthält je ausgewählter Host-ID das bestätigte SSH-Ziel `{address, port, known_keys, credential_id, username}` mit
+`known_keys` als Zuordnung von Schlüsseltyp zu Fingerabdruck. `GET /overview` liefert es je Hinweis als `update_target`.
+Deck prüft Adresse, Port, Zugangs-ID, Benutzername und Server-Schlüssel. Fehlt für einen Server ein bestätigter Wert
+oder hat er sich geändert, bricht Deck für diesen Server vor der Passwortanmeldung ab.
+Es aktualisiert nur Hilfsskripte und deren sudo-Regeln über eine einmalige Passwortanmeldung mit bereits bestätigtem
+SSH-Server-Schlüssel. Konten, Gruppen und SSH-Schlüssel bleiben erhalten. Die Antwort enthält je Server
+`{host_id, updated, detail}`; ein Fehler hält die übrigen Server nicht auf. Der Standard-Zugang muss die neuen
+Hilfsskripte starten können, und sudo muss die neue Regel auflisten. Scheitert eine Prüfung, stellt das Skript die
+vorherigen Dateien wieder her und der Hinweis bleibt erhalten. Sind Prüfsummenregeln weiterer Zugänge betroffen,
+bricht das Update vor dem Austausch ab. Es gelten dieselben Versuchslimits wie bei `setup-with-password`.
+`GET /overview` liefert mit `helper_update_attempts_remaining` die freien Versuche des Nutzers vor der zusätzlichen
+Grenze je SSH-Ziel (`null` ohne beide Rechte). Das Passwort wird nicht gespeichert.
+
 `POST /hosts/{id}/helper-hint/dismiss` (`hosts.write`, 204, 404 ohne Server) blendet den Hinweis für diesen Server aus,
 bis sich die fehlenden Skripte oder ihre mitgelieferten Versionen ändern (etwa durch ein Update).
 
@@ -2167,7 +2406,7 @@ POST   /demo/seed                    → wie GET, dazu {created}; legt Beispield
 DELETE /demo                         → {removed_hosts, kept_hosts, removed_notifications, layout_restored, removed_apps, kept_apps}
 ```
 
-„Mit Beispieldaten ansehen“: fünf Beispiel-Server (Adressen aus `192.0.2.0/24`, RFC 5737, ohne
+„Mit Beispieldaten ansehen“: elf Beispiel-Server (Adressen aus `192.0.2.0/24`, RFC 5737, ohne
 Zugang, damit nie etwas angefragt wird), vier Meldungen unterschiedlicher Schwere mit `payload.path`
 drei Beispiel-Apps (eigene Kacheln mit Adressen aus `192.0.2.0/24`, die mit den Beispieldaten wieder verschwinden;
 eine, die jemand auf eine echte Adresse umgestellt hat, bleibt stehen: `kept_apps`; sie kommen hinter schon vorhandene eigene Apps) und, falls Module Widgets mitbringen,
@@ -2183,15 +2422,15 @@ Rechte: `GET` braucht `hosts.read`; `POST` und `DELETE` brauchen `hosts.write` *
 Dashboard). `POST` antwortet `409`, sobald es echte Server gibt (außer Beispielen); ein zweiter
 `POST` ändert nichts (`created: false`). `DELETE` ohne Beispieldaten ist ein harmloses Nichts;
 läuft gerade eine Aktion auf einem Beispiel-Server, antwortet er `409` und ändert nichts.
-Protokoll: `system.demo.seeded`, `system.demo.removed`. `NODVARD_DECK_DEMO_MODE=1` ruft beim Start
-dieselbe Funktion auf (Akteur `system`).
+Protokoll: `system.demo.seeded`, `system.demo.removed`. Mit `NODVARD_DECK_DEMO_MODE=1` legt der Start
+Beispieldaten an (Akteur `system`) und ergänzt Bestände mit dem älteren Satz von Beispielservern einmalig.
 
 ### Dateien
 
 ```
 GET    /files/sources                            → alle FileSources aller Extensions (ohne gesperrte, s. u.)
 GET    /files/places?host_id=                     → wichtige Orte eines Servers: [{label, path, icon, hint}]
-GET    /files/{source}/list?path=&cursor=
+GET    /files/{source}/list?path=&cursor=&paged=
 GET    /files/{source}/stat?path=
 GET    /files/{source}/info                       → SourceInfo (Quota, Health, Deep-Link)
 GET    /files/{source}/download?path=             → Streaming, Range-fähig
@@ -2200,7 +2439,14 @@ POST   /files/{source}/mkdir | /rename | /remove
 POST   /files/transfer                            → {from:{source,path}, to:{source,path}}
                                                     → job_run-ID, Fortschritt über WS
 GET    /files/search?q=&sources=                  → Fan-out, Ergebnisse gemischt
+GET    /files/search/page?q=&sources=&cursor=     → 500 Treffer, Fortsetzung und Gesamtzahl
 ```
+
+`/files/{source}/list` liefert `{items, next_cursor, total}`. `total` ist die Gesamtzahl, soweit die Quelle sie kennt, sonst `null`. Standardmäßig bestimmt die Quelle die Seitengröße. Bot-Ordner liefern dabei bis zu 2.000 Einträge je Seite aus einem festen Listenstand. Auch ohne `paged=true` müssen Clients `next_cursor` bis `null` weiterverfolgen, wenn sie alle Einträge brauchen. Mit `paged=true` liefert Deck für unpaginierte Quellen und Bot-Ordner bis zu 500 Einträge je Seite aus einem festen Listenstand. Den Cursor unverändert mit denselben Parametern weitergeben. Nach der letzten Seite wird der Listenstand freigegeben. Bei ausgeschöpftem Speicher für Listenstände kann eine neue paginierte Anfrage mit HTTP 429 abgewiesen werden.
+
+`/files/search/page` liefert `{items, next_cursor, total, failed_sources}`. Quellen werden nach Berechtigung und `sources` gefiltert. `total` zählt die Treffer des festen Ergebnisstands. `failed_sources` nennt Quellen, bei denen ein Fehler oder eine Arbeitsgrenze die Suche eingeschränkt oder verhindert hat. Deck durchsucht bis zu vier Quellen gleichzeitig, mit bis zu 45 Sekunden pro Quelle und 90 Sekunden insgesamt. Den Cursor als unveränderte Zeichenkette mit demselben Suchbegriff und derselben Quellenauswahl weitergeben. `/files/search` liefert eine Liste mit bis zu 200 Treffern pro Quelle. `X-File-Search-Incomplete: true` meldet, dass ein Fehler oder eine Arbeitsgrenze die Suche eingeschränkt hat. In diesem Fall setzt Deck auch `X-File-Search-Limited: 1`, etwa wenn Nextcloud-Ordnerlisten zu groß sind oder nicht rechtzeitig geladen werden oder Dateiinhalte komprimiert übertragen werden. Die JSON-Liste enthält die verfügbaren Treffer.
+
+Deck prüft die Berechtigungen bei jeder Folgeseite. Die von Deck gespeicherten Listen- und Suchstände bleiben bis zu fünf Minuten verfügbar. Bei einer abgelaufenen oder ungültigen Fortsetzung antwortet Deck mit `400`. Zu viele gleichzeitige Dateisuchen beantwortet Deck mit `429`.
 
 `/files/places` sammelt bei allen `FilePlaceProvider` ([02 §3](02-EXTENSION-API.md#3-capabilities--der-kern-der-entkopplung))
 die Abkürzungen für einen Server. Jeder Anbieter hat sechs Sekunden und läuft gleichzeitig mit den anderen; scheitert
@@ -2405,6 +2651,8 @@ Container als dessen Standard-Benutzer (oft root) und öffnet sich nie im Contai
 Scheitert das Öffnen, kommt vor dem Close-Frame `{"type":"error","message":…}`. `message` nennt den Grund
 und ist nie leer, bei Netzfehlern ein deutscher Satz („Server antwortet nicht (Zeitüberschreitung bei …). Ist er
 eingeschaltet und im Netz?“); derselbe Grund steht in `terminal.open` mit Ergebnis `failure` (in `reason`).
+Ein Fehler kann zusätzlich `code` und den genaueren `reason_code` enthalten. Bei `code: "container_stopped"`
+kennzeichnet `reason_code` mit `container_paused` einen pausierten und mit `container_dead` einen defekten Container.
 
 Auf dem Socket: **binäre** Frames = rohe PTY-Bytes in beide Richtungen.
 **Text**-Frames = JSON-Steuerung:
@@ -2517,6 +2765,13 @@ unter `/api/v1/ext/<id>/…`): nur abwärtskompatible Änderungen.
 das sie früher nicht brauchten (sonst könnte eine gestohlene Sitzung allein Zwei-Faktor ab- oder mit einem eigenen
 Authenticator einschalten). Bei `DELETE /me/totp` ist der Body dadurch Pflicht (Eintrag in `breaking_exceptions.toml`),
 bei `POST /me/totp/setup` bleibt er im Vertrag optional; ohne Passwort gibt es dort `400` statt `422` (siehe §3).
+
+Auch `POST /extensions/{id}/enable` ist strenger. Ein Aufruf ohne Body konnte bisher beim Einschalten neue Rechte
+erteilen. Damit dies nur nach Bestätigung geschieht, liefert der Server bei offenen Rechten jetzt `409`, wenn die
+Bestätigung fehlt oder veraltet ist. Bestehende Clients lesen `pending_permissions` über `GET /extensions/{id}`, zeigen
+die Liste zur Bestätigung an und senden sie anschließend als `{"confirmed_permissions": [...]}`. Bei `409` lesen sie
+die Liste erneut. Ist sie leer, funktioniert der Aufruf weiterhin ohne Body. Deshalb bleibt der Body in OpenAPI optional.
+
 Ebenso bei Erweiterungsrouten: Was eine Erweiterung ohne `permission=` einhängt, verlangt eine Anmeldung und antwortet
 ohne Token mit `401` (früher war es ohne Anmeldung erreichbar). Ohne Anmeldung geht nur, was sie ausdrücklich mit
 `public=True` und der Manifest-Berechtigung `api.public` einhängt
@@ -2544,6 +2799,11 @@ den App-Code, wenn der Admin Zwei-Faktor an hat. Im Vertrag ist das Feld optiona
 z. B. eine ältere Android-App, bekommen `403` mit `code: "totp_missing"` und können diese Aktionen erst nach einem Update
 ausführen; beim Passwort ändern erklärt das `detail` selbst, dass die App zuerst zu aktualisieren ist. Fehler beim Code
 tragen zusätzlich `code` (`totp_wrong`, `totp_used`), auch bei Update und Rückweg.
+Für `PUT /settings/security.deny_patterns` und `PUT /settings/system.trusted_proxies` braucht der Inhaber
+`current_password` und bei eingeschalteter Zwei-Faktor-Anmeldung `totp_code` aus der App. Für
+`PUT /system/backups/key` kommt bei eingeschalteter Zwei-Faktor-Anmeldung der App-Code zum bisherigen Passwort
+hinzu. Die Bestätigungsfelder bleiben im Schema optional. Ältere Clients mit einem gültigen Wert erhalten ohne
+die erforderliche Bestätigung `403` (siehe „Einstellungen“ und „System und Sicherungen“ in §3).
 Ebenso brauchen alle Wege, die ein schon gespeichertes Geheimnis ersetzen oder löschen, `current_password` und bei
 Zwei-Faktor `totp_code`: `PUT /secrets/{id}/value`, `DELETE /secrets/{id}`, `PUT`/`DELETE /extensions/{id}/secrets`,
 `PUT /extensions/{id}/settings` (wenn die Änderung Zugangsdaten löscht), `DELETE /hosts/{id}/credentials/{cid}`,
@@ -2560,8 +2820,8 @@ Und bei Erweiterungen: `ctx.http` folgt keiner Weiterleitung mehr, auch nicht mi
 `ctx.audit.log()` schreibt keine Kern-Einträge (`mfa.*`, `auth.*`, `login.*`, `system.*`, `user.*`); beides in
 [02 §2](02-EXTENSION-API.md#2-der-extensioncontext).
 
-Die [Inventur alter Namen](ALTE-NAMEN.md) nennt für beibehaltene technische Werte den Grund und das Ausbauziel
-1.0 oder 1.1. Diese Planung hebt keine Vertragszusage auf: Alte API-Adressen bleiben wie unten beschrieben in allen
+Die [Übersicht alter Namen](01-ARCHITECTURE.md#alte-und-neue-namen) erklärt beibehaltene technische Werte.
+Alte API-Adressen bleiben wie unten beschrieben in allen
 1.x erhalten, bestehende Daten und offene Aktionen brauchen vor jeder Umstellung eine eigene Migration.
 
 **Umbenennen** geht nur so: Der alte Name bleibt mehrere Releases parallel bestehen und ist
@@ -2620,6 +2880,13 @@ Routen der Erweiterung, jede auch unter `/api/v1/ext/docker/…`) und `/api/v1/e
 die Aktionsarten `container.*` und `docker.*`. Auf bestehenden Installationen filtert
 `GET /jobs?ext_id=service-matrix` den Zeitplan der Image-Prüfung ([01 „Alte und neue Namen“](01-ARCHITECTURE.md#alte-und-neue-namen)).
 
+Unter `/api/v1/ext/docker/hosts/{host_id}/stacks/{project}` liefert `GET /update` je Dienst
+`image_key` zum Vergleich gleichwertiger Image-Namen. `POST /update/volume-backup` prüft mit
+`{"services": […]}` die Volume-Sicherung für diese Auswahl samt Diensten mit demselben Image.
+Die Antwort hat dieselben Felder wie `volume_backup` in der Übersicht. Bei `POST /update` und
+`POST /rollback` kann `expected_services` alle bestätigten Dienste nennen. Weicht die inzwischen
+ermittelte Liste davon ab, antwortet Deck mit 409 und legt keinen Vorschlag an.
+
 **Automatischer Schutz:** `backend/tests/contract/api_v1.json` ist ein eingecheckter
 Schnappschuss des Vertrags (je Pfad und Methode: Parameter, Body-Felder mit Pflicht-Kennzeichen
 und Typ, Felder der 2xx-Antwort samt Enum-Werten). Die Tests in `backend/tests/contract/`
@@ -2641,8 +2908,8 @@ Die folgenden Routen bleiben für externe Clients und als SDK-Beispiele erhalten
 stehen auch an den Handlern beziehungsweise den Alias-Angaben der Erweiterungen.
 
 Die Alias-Zeilen umfassen sämtliche Methode-Pfad-Paare unter dem jeweiligen Präfix.
-Der aktuelle Schnappschuss `backend/tests/contract/api_v1.json` enthält dort 62 Docker-, 59 Shield- und
-9 Netzwerk-Routen. Zusammen mit den elf Einzelrouten sind das 141 Vertragsrouten. Der Suchbericht
+Der aktuelle Schnappschuss `backend/tests/contract/api_v1.json` enthält dort 65 Docker-, 61 Shield- und
+9 Netzwerk-Routen. Zusammen mit den elf Einzelrouten sind das 146 Vertragsrouten. Der Suchbericht
 vom 2. November 2026 zählte noch 112. Externe Nutzung lässt sich aus den lokalen Aufrufern nicht ableiten.
 
 **Entfernt:** keine. Die bereits veralteten Adressen bleiben in 1.x erhalten und können frühestens

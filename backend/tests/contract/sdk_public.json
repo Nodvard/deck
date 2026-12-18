@@ -357,6 +357,7 @@
     "frontend": false,
     "icon": false,
     "id": true,
+    "ignored_permissions": false,
     "legacy_ids": false,
     "name": true,
     "permissions": false,
@@ -570,6 +571,7 @@
    "art": "klasse",
    "params": {
     "address": true,
+    "credential_kind": false,
     "credential_port": false,
     "credential_username": false,
     "display_name": true,
@@ -595,6 +597,18 @@
     },
     "host_status": {
      "provider_ref": true
+    }
+   }
+  },
+  "nodvard_sdk.HostReachabilityProvider": {
+   "art": "klasse",
+   "methoden": {
+    "reachability_targets": {
+     "hosts": true,
+     "settings": true
+    },
+    "supports_reachability_confirmation": {
+     "host": true
     }
    }
   },
@@ -761,7 +775,8 @@
   "nodvard_sdk.NotificationNotDelivered": {
    "art": "klasse",
    "params": {
-    "failures": true
+    "failures": true,
+    "notification_id": false
    }
   },
   "nodvard_sdk.NotificationSkipped": {
@@ -839,6 +854,7 @@
    "art": "klasse",
    "params": {
     "calls_any_version": false,
+    "features_since": false,
     "file": true,
     "sudo_fallback": false,
     "version": true
@@ -1340,6 +1356,18 @@
     }
    }
   },
+  "nodvard_sdk.capabilities.HostReachabilityProvider": {
+   "art": "klasse",
+   "methoden": {
+    "reachability_targets": {
+     "hosts": true,
+     "settings": true
+    },
+    "supports_reachability_confirmation": {
+     "host": true
+    }
+   }
+  },
   "nodvard_sdk.capabilities.MetricsProvider": {
    "art": "klasse",
    "methoden": {
@@ -1557,15 +1585,19 @@
      "rows": true
     },
     "read_access": {
+     "deadline": false,
+     "dedicated_connection": false,
      "host": true,
      "timeout_s": false
     },
     "run": {
      "before_send": false,
      "command": true,
+     "dedicated_connection": false,
      "expected_ssh_identity": false,
      "host": true,
      "log_command": false,
+     "max_output_bytes": false,
      "terminal_controls": false,
      "timeout_s": false,
      "user": false
@@ -1662,6 +1694,14 @@
     },
     "request": {
      "insecure_tls": false,
+     "max_response_bytes": false,
+     "method": true,
+     "pinned_sha256": false,
+     "url": true,
+     "use_cookie_jar": false
+    },
+    "stream": {
+     "insecure_tls": false,
      "method": true,
      "pinned_sha256": false,
      "url": true,
@@ -1689,9 +1729,21 @@
   "nodvard_sdk.context.NotifyHandle": {
    "art": "klasse",
    "methoden": {
+    "retry": {
+     "body": false,
+     "correlation_id": false,
+     "notification_id": true,
+     "raise_on_failure": false
+    },
     "send": {
      "notification": true,
-     "raise_on_failure": false
+     "raise_on_failure": false,
+     "retry_notification_id": false
+    },
+    "send_once_per_day": {
+     "day": true,
+     "key": true,
+     "notification": true
     },
     "would_suppress": {
      "host_id": false,
@@ -1753,6 +1805,7 @@
      "schema": true
     },
     "get": {},
+    "locked": {},
     "save_test_result": {
      "actor": true,
      "kind": false,
@@ -1765,6 +1818,11 @@
     "update": {
      "key": true,
      "transform": true
+    },
+    "update_for_host": {
+     "host_id": true,
+     "key": true,
+     "transform": true
     }
    }
   },
@@ -1773,6 +1831,7 @@
    "methoden": {
     "run": {
      "command": true,
+     "terminal_controls": false,
      "timeout_s": false
     },
     "verify_key": {}
@@ -1833,6 +1892,12 @@
    "art": "funktion",
    "params": {}
   },
+  "nodvard_sdk.context.log_job_message": {
+   "art": "funktion",
+   "params": {
+    "message": true
+   }
+  },
   "nodvard_sdk.current_job_actor": {
    "art": "funktion",
    "params": {}
@@ -1859,7 +1924,13 @@
     "expected": true
    }
   },
+  "nodvard_sdk.errors.FileSearchIncomplete": {
+   "art": "klasse"
+  },
   "nodvard_sdk.errors.HostUnreachable": {
+   "art": "klasse"
+  },
+  "nodvard_sdk.errors.HttpResponseTooLarge": {
    "art": "klasse"
   },
   "nodvard_sdk.errors.IncompatibleExtension": {
@@ -1879,7 +1950,8 @@
   "nodvard_sdk.errors.NotificationNotDelivered": {
    "art": "klasse",
    "params": {
-    "failures": true
+    "failures": true,
+    "notification_id": false
    }
   },
   "nodvard_sdk.errors.NotificationSkipped": {
@@ -1973,6 +2045,12 @@
     "path": true
    }
   },
+  "nodvard_sdk.log_job_message": {
+   "art": "funktion",
+   "params": {
+    "message": true
+   }
+  },
   "nodvard_sdk.manifest.AdoptSpec": {
    "art": "klasse",
    "params": {
@@ -1997,6 +2075,7 @@
     "frontend": false,
     "icon": false,
     "id": true,
+    "ignored_permissions": false,
     "legacy_ids": false,
     "name": true,
     "permissions": false,
@@ -2034,6 +2113,7 @@
    "art": "klasse",
    "params": {
     "calls_any_version": false,
+    "features_since": false,
     "file": true,
     "sudo_fallback": false,
     "version": true
@@ -2045,10 +2125,22 @@
     "path": true
    }
   },
+  "nodvard_sdk.manifest.permission_scope_error": {
+   "art": "funktion",
+   "params": {
+    "permission": true
+   }
+  },
   "nodvard_sdk.manifest.root_helper_path": {
    "art": "funktion",
    "params": {
     "ext_id": true
+   }
+  },
+  "nodvard_sdk.manifest.validate_permission": {
+   "art": "funktion",
+   "params": {
+    "permission": true
    }
   },
   "nodvard_sdk.max_body_bytes": {
@@ -2243,6 +2335,7 @@
    "art": "klasse",
    "params": {
     "address": true,
+    "credential_kind": false,
     "credential_port": false,
     "credential_username": false,
     "display_name": true,
@@ -2327,6 +2420,12 @@
   },
   "nodvard_sdk.types.T": {
    "art": "konstante"
+  },
+  "nodvard_sdk.types.public_guest_metadata": {
+   "art": "funktion",
+   "params": {
+    "metadata": true
+   }
   },
   "nodvard_sdk.types.strip_terminal_control_sequences": {
    "art": "funktion",

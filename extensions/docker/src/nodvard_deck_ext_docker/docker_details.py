@@ -34,10 +34,10 @@ def _ports(raw_ports: dict[str, Any] | None) -> list[dict[str, Any]]:
     return ports
 
 
-# Was `docker-root inspect` im Modus „Nur bedienen“ ausgibt: genau die Felder, die `summarize_inspect` liest, Umgebungsvariablen
-# nur mit Namen. Das Skript hat dieselbe Zeichenkette, ein Test vergleicht beide.
+# `docker-root inspect` liefert nur Felder für die Anzeige und die Stopp-Prüfung, Umgebungsvariablen nur mit Namen.
+# Das Skript verwendet dasselbe Format.
 DETAILS_FORMAT = (
-    '[{"Name":{{json .Name}},"Image":{{json .Image}},"Created":{{json .Created}},'
+    '[{"Id":{{json .Id}},"Name":{{json .Name}},"Image":{{json .Image}},"Created":{{json .Created}},'
     '"RestartCount":{{json .RestartCount}},"State":{{with .State}}{"Running":{{json .Running}},'
     '"StartedAt":{{json .StartedAt}},"FinishedAt":{{json .FinishedAt}},"ExitCode":{{json .ExitCode}},'
     '"OOMKilled":{{json .OOMKilled}},'
@@ -54,8 +54,9 @@ DETAILS_FORMAT = (
     '"Env":[{{range $i, $e := .Config.Env}}{{if $i}},{{end}}{{json (index (split . "=") 0)}}{{end}}],'
     '"Labels":{{with .Config.Labels}}{"com.docker.compose.project":{{json (index . "com.docker.compose.project")}},'
     '"com.docker.compose.service":{{json (index . "com.docker.compose.service")}},'
-    '"com.docker.compose.project.working_dir":{{json (index . "com.docker.compose.project.working_dir")}}}'
-    '{{else}}{}{{end}}}}]'
+    '"com.docker.compose.project.working_dir":{{json (index . "com.docker.compose.project.working_dir")}},'
+    '"org.opencontainers.image.title":{{json (index . "org.opencontainers.image.title")}}}'
+    '{{else}}{"org.opencontainers.image.title":null}{{end}}}}]'
 )
 
 

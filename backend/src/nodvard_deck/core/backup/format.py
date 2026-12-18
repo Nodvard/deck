@@ -34,7 +34,7 @@ NAME_RE = re.compile(r"^nodvard-deck-sicherung-\d{8}-\d{6}\.ndbak$")
 ARC_MANIFEST = "manifest.json"
 ARC_DB = "db/lattice.db"
 ARC_FILES = "files/"
-MAX_MANIFEST_BYTES = 32 * 1024 * 1024
+MAX_MANIFEST_BYTES = 128 * 1024 * 1024
 
 # Nie in der Sicherung: die Ablage der Sicherungen selbst, der Arbeitsordner der Wiederherstellung, der Startzustand,
 # der Einrichtungscode, SQLite-Nebendateien (die Datenbank kommt als Online-Kopie) und temporäre Dateien.

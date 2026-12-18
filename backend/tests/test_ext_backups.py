@@ -26,6 +26,8 @@ from nodvard_deck.ext.runtime import get_extension_runtime
 from nodvard_deck.models import ExtensionRecord
 from nodvard_deck.services import extensions as extensions_service
 
+from extension_test_support import enable_module
+
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 _TOKEN_ID = "root@pam!lattice"
 _TOKEN_SECRET = "test-secret-uuid"
@@ -202,13 +204,25 @@ def _build_mock_backup_app() -> tuple[FastAPI, dict]:
         `typefilter` gefiltert, neueste zuerst; `source=archive` (Default) zeigt nur
         abgeschlossene Tasks."""
         params = request.query_params
+        if status := state.get("task_node_errors", {}).get(node):
+            raise HTTPException(status_code=status, detail="Task list unavailable")
         rows = [t for t in state["tasks"] if t["node"] == node]
         if params.get("typefilter"):
             rows = [t for t in rows if t["type"] == params["typefilter"]]
         if params.get("source", "archive") == "archive":
             rows = [t for t in rows if "endtime" in t]
+        elif params.get("source") == "active":
+            rows = [t for t in rows if "endtime" not in t]
         rows.sort(key=lambda t: t.get("starttime", 0), reverse=True)
-        return {"data": rows[: int(params.get("limit", 50))]}
+        start = int(params.get("start", 0))
+        limit = min(int(params.get("limit", 50)), state.get("task_page_size", 500))
+        state.setdefault("task_reads", []).append((node, start, limit))
+        if start and state.get("task_page_error"):
+            state.setdefault("task_page_errors", []).append(start)
+            raise HTTPException(status_code=500, detail="Task archive unavailable")
+        if start:
+            rows = state.get("task_archive_rows", rows)
+        return {"data": rows[start:start + limit], "total": len(rows)}
 
     @app.get("/api2/json/nodes/{node}/tasks/{upid}/log")
     async def task_log(node: str, upid: str, request: Request, _: None = Depends(_check_auth)) -> dict:
@@ -218,7 +232,15 @@ def _build_mock_backup_app() -> tuple[FastAPI, dict]:
         if state.get("log_status"):
             raise HTTPException(status_code=state["log_status"], detail="Permission check failed (/nodes/pve2, Sys.Audit)")
         lines = state.setdefault("logs", {}).get(upid, [])
-        return {"data": [{"n": i + 1, "t": line} for i, line in enumerate(lines)], "total": len(lines)}
+        start = int(request.query_params.get("start", 0))
+        limit = int(request.query_params.get("limit", 50))
+        state.setdefault("log_starts", []).append(start)
+        if start and state.get("log_page_error"):
+            raise HTTPException(status_code=500, detail="Log page unavailable")
+        return {
+            "data": [{"n": i + 1, "t": line} for i, line in enumerate(lines[start:start + limit], start)],
+            "total": len(lines),
+        }
 
     @app.get("/api2/json/cluster/tasks")
     async def list_tasks(request: Request, _: None = Depends(_check_auth)) -> dict:
@@ -296,7 +318,7 @@ async def _setup_backups_connections(client, db_session, test_settings, connecti
     await extensions_service.discover_and_sync(db_session, test_settings)
 
     token = await _bootstrap_owner(client)
-    enabled = await client.post("/api/v1/extensions/backups/enable", headers=_auth_header(token))
+    enabled = await enable_module(client, "/api/v1/extensions/backups/enable", headers=_auth_header(token))
     assert enabled.status_code == 200, enabled.text
 
     record = await db_session.get(ExtensionRecord, "backups")
@@ -942,6 +964,22 @@ async def test_job_edit_with_retention_object_through_the_gate(client, db_sessio
 
 
 @pytest.mark.asyncio
+async def test_create_job_rejects_demo_guest(client, db_session, test_settings, mock_backup_api):
+    base_url, state = mock_backup_api
+    token = await _setup_backups(client, db_session, test_settings, base_url)
+    from nodvard_deck_ext_backups import demo
+
+    connection, vmid = demo.UNPROTECTED_GUEST
+    response = await client.post(
+        f"/api/v1/ext/backups/unprotected/{connection}/{vmid}/job", headers=_auth_header(token),
+        json={"values": {"schedule": "daily", "storage": "backup-pve1", "keep-last": 3}},
+    )
+    assert response.status_code == 404, response.text
+    assert response.json()["detail"] == "Beispieldaten können nur angesehen werden."
+    assert "job_creates" not in state
+
+
+@pytest.mark.asyncio
 async def test_create_job_for_an_unprotected_guest_through_the_gate(client, db_session, test_settings, mock_backup_api):
     base_url, state = mock_backup_api
     token = await _setup_backups(client, db_session, test_settings, base_url)
@@ -950,7 +988,7 @@ async def test_create_job_for_an_unprotected_guest_through_the_gate(client, db_s
     values = {"schedule": "sun 02:00", "storage": "backup-pve1", "keep-last": 3}
     r = await client.post(f"/api/v1/ext/backups/unprotected/{connection}/104/job", json={"values": values}, headers=headers)
     assert r.status_code == 200, r.text
-    assert (r.json()["status"], r.json()["risk"]) == ("proposed", "low")
+    assert (r.json()["status"], r.json()["risk"]) == ("proposed", "high")
     assert "job_creates" not in state
     # D-15: vorgeschlagen hat der klickende Nutzer, nicht "die Extension".
     proposed = (await client.get(f"/api/v1/actions/{r.json()['action_id']}", headers=headers)).json()
@@ -968,11 +1006,55 @@ async def test_create_job_for_an_unprotected_guest_through_the_gate(client, db_s
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("retention", [{}, {"keep-last": 0}, {"keep-last": 1}, {"keep-daily": 7}])
+async def test_create_job_with_retention_requires_high_risk(
+    client, db_session, test_settings, mock_backup_api, retention,
+):
+    base_url, state = mock_backup_api
+    token = await _setup_backups(client, db_session, test_settings, base_url)
+    headers = _auth_header(token)
+    registered = get_extension_runtime().actions.get("backup.job_create")
+    assert registered is not None and registered[1].default_risk.value == "high"
+    response = await client.post(
+        "/api/v1/ext/backups/unprotected/primary/104/job", headers=headers,
+        json={"values": {"schedule": "daily", "storage": "backup-pve1", **retention}},
+    )
+    assert response.status_code == 200, response.text
+    assert (response.json()["status"], response.json()["risk"]) == ("proposed", "high")
+    action = (await client.get(f"/api/v1/actions/{response.json()['action_id']}", headers=headers)).json()
+    assert "vorhandene Sicherungen" in action["reason"]
+    assert "job_creates" not in state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retention", [{}, {"keep-last": 1}])
+async def test_job_create_executor_rejects_an_old_low_risk_approval(retention):
+    from nodvard_sdk import Actor, Risk
+    from nodvard_sdk.actions import ActionRequest
+
+    calls: list = []
+    executor = _executor_with_fake_http(None, calls)
+    request = ActionRequest(
+        action_type="backup.job_create",
+        payload={"connection": "primary", "vmid": "104", "values": {
+            "schedule": "daily", "storage": "backup-pve1", **retention,
+        }},
+        risk=Risk.LOW, proposed_by=Actor.extension("backups"), reason="Sicherung anlegen",
+    )
+    result = await executor.execute(request)
+    assert not result.success and "hohem Risiko" in result.error
+    assert calls == []
+    for risk in (Risk.HIGH, Risk.CRITICAL):
+        assert (await executor.execute(request.model_copy(update={"risk": risk}))).success
+    assert [method for method, _path, _data in calls] == ["POST", "POST"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("path", "payload", "risk"), [
     ("jobs/{job_ref}/edit", {"changes": {"schedule": "sun 03:00"}}, "medium"),
     ("unprotected/primary/104/job", {"values": {
         "schedule": "sun 02:00", "storage": "backup-pve1", "keep-last": 3,
-    }}, "low"),
+    }}, "high"),
 ])
 async def test_job_configuration_uses_settings_write(client, db_session, test_settings, mock_backup_api, path, payload, risk):
     from nodvard_deck.core import security
@@ -1066,7 +1148,7 @@ async def test_empty_backups_have_no_success_badge(client, db_session, test_sett
         assert overview.status_code == 200, overview.text
         assert overview.json()["backups"] == {
             "total": 0, "ok": 0, "failed": 0, "running": 0, "unknown": 0,
-            "failed_names": [], "unreachable_names": [],
+            "failed_names": [], "unreachable_names": [], "coverage_notes": [],
         }
     finally:
         overview_api.reset_cache()
@@ -1288,7 +1370,7 @@ async def test_connections_crud_full_round_trip(client, db_session, test_setting
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     token = await _bootstrap_owner(client)
-    enabled = await client.post("/api/v1/extensions/backups/enable", headers=_auth_header(token))
+    enabled = await enable_module(client, "/api/v1/extensions/backups/enable", headers=_auth_header(token))
     assert enabled.status_code == 200, enabled.text
     headers = _auth_header(token)
 
@@ -1338,7 +1420,7 @@ async def test_add_connection_rejects_duplicate_name(client, db_session, test_se
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     token = await _bootstrap_owner(client)
-    await client.post("/api/v1/extensions/backups/enable", headers=_auth_header(token))
+    await enable_module(client, "/api/v1/extensions/backups/enable", headers=_auth_header(token))
     headers = _auth_header(token)
     payload = {"name": "pve1", "base_url": "https://192.168.1.63:8006", "token_id": _TOKEN_ID}
 
@@ -1357,7 +1439,7 @@ async def test_token_ersetzen_ueber_einstellungs_endpunkt(client, db_session, te
     await extensions_service.discover_and_sync(db_session, test_settings)
     token = await _bootstrap_owner(client)
     headers = _auth_header(token)
-    await client.post("/api/v1/extensions/backups/enable", headers=headers)
+    await enable_module(client, "/api/v1/extensions/backups/enable", headers=headers)
     payload = {"name": "pve1", "base_url": "https://192.168.1.63:8006", "token_id": _TOKEN_ID}
     assert (await client.post("/api/v1/ext/backups/connections", json=payload, headers=headers)).status_code == 201
 
@@ -1403,7 +1485,7 @@ async def test_no_token_is_taken_while_two_connections_share_the_name(client, db
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     headers = _auth_header(await _bootstrap_owner(client))
-    await client.post("/api/v1/extensions/backups/enable", headers=headers)
+    await enable_module(client, "/api/v1/extensions/backups/enable", headers=headers)
     twice = [{"name": "pve1", "base_url": url, "token_id": _TOKEN_ID} for url in ("https://eins.test:8006", "https://zwei.test:8006")]
     saved = await client.put("/api/v1/extensions/backups/settings", json={"values": {"connections": twice}}, headers=headers)
     assert saved.status_code == 200, saved.text
@@ -1418,7 +1500,7 @@ async def test_update_and_delete_unknown_connection_return_404(client, db_sessio
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     token = await _bootstrap_owner(client)
-    await client.post("/api/v1/extensions/backups/enable", headers=_auth_header(token))
+    await enable_module(client, "/api/v1/extensions/backups/enable", headers=_auth_header(token))
     headers = _auth_header(token)
 
     update = await client.put("/api/v1/ext/backups/connections/ghost", json={"enabled": False}, headers=headers)

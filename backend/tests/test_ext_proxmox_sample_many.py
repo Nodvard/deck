@@ -83,6 +83,205 @@ async def test_one_query_per_connection_and_empty_values_for_stopped_offline_or_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status, qmpstatus", [("stopped", None), ("paused", None), ("running", "paused")])
+async def test_guest_stopped_since_discovery_does_not_alarm(monkeypatch, db_session, tmp_path, status, qmpstatus):
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from nodvard_deck.core import metrics_history
+    from nodvard_deck.models import Host, Notification
+    from nodvard_deck.services import metrics_alerts, settings
+    from sqlalchemy import select
+
+    guest = _guest("qemu", 100, "running", 0.25, 1.0, 2.0, 60)
+    lab = _Connection([guest])
+    host = Host(name="guest", address="", provider_ext_id="proxmox", provider_ref="lab/qemu/pve1/100",
+                host_metadata={"power_state": "running"})
+    db_session.add(host)
+    await settings.set_global(db_session, metrics_alerts.KEY_MINUTES, 1)
+    await db_session.commit()
+    collector = metrics_history.MetricsCollector(
+        metrics_history.MetricsStore(tmp_path / "metrics.db"), interval_s=30,
+        raw_retention_s=3600, rollup_retention_s=86400,
+    )
+    provider = _provider(monkeypatch, {"lab": lab})
+    monkeypatch.setattr(metrics_history, "resolve_metrics_provider", AsyncMock(return_value=provider))
+    clock = [1_760_000_000]
+    monkeypatch.setattr(metrics_history, "time", SimpleNamespace(time=lambda: clock[0], monotonic=time.monotonic))
+    try:
+        await collector.collect_once()
+        guest.update(status=status, qmpstatus=qmpstatus)
+        guest.pop("cpu")
+        clock[0] += 61
+        await collector.collect_once()
+        assert collector.current([host.id], clock[0], max_age_s=600) == {}
+        assert list((await db_session.execute(select(Notification))).scalars()) == []
+        await db_session.refresh(host)
+        assert host.host_metadata["power_state"] == "running"
+        assert lab.calls == 2
+    finally:
+        await collector.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("newer_discovery", [False, True])
+async def test_guest_alarm_uses_latest_power_observation(monkeypatch, db_session, tmp_path, newer_discovery):
+    import asyncio
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from nodvard_deck.core import metrics_history
+    from nodvard_deck.models import Host, Notification
+    from nodvard_deck.services import metrics_alerts, settings
+    from nodvard_deck_ext_proxmox import capabilities
+    from sqlalchemy import select
+
+    clock = [1_760_000_000]
+    timer = SimpleNamespace(time=lambda: clock[0], monotonic=time.monotonic)
+    monkeypatch.setattr(metrics_history, "time", timer)
+    monkeypatch.setattr(capabilities, "time", timer)
+    lab = _Connection([_guest("qemu", 100, "running", 0.25, 1.0, 2.0, 60)])
+    host = Host(name="guest", address="", provider_ext_id="proxmox", provider_ref="lab/qemu/pve1/100",
+                host_metadata={"power_state": "stopped", "guest_state_observed_at": clock[0] - 1})
+    db_session.add(host)
+    await settings.set_global(db_session, metrics_alerts.KEY_MINUTES, 1)
+    await db_session.commit()
+    store = metrics_history.MetricsStore(tmp_path / "metrics.db")
+    collector = metrics_history.MetricsCollector(store, interval_s=30, raw_retention_s=3600, rollup_retention_s=86400)
+    provider = _provider(monkeypatch, {"lab": lab})
+    monkeypatch.setattr(metrics_history, "resolve_metrics_provider", AsyncMock(return_value=provider))
+    try:
+        await collector.collect_once()
+    finally:
+        await collector.stop()
+
+    if newer_discovery:
+        host.host_metadata = {"power_state": "stopped", "guest_state_observed_at": clock[0] + 1}
+        await db_session.commit()
+    lab.error = capabilities.ProxmoxApiError("Keine Antwort")
+    clock[0] += 61
+    restarted = metrics_history.MetricsCollector(store, interval_s=30, raw_retention_s=3600, rollup_retention_s=86400)
+    try:
+        await restarted.collect_once()
+        if restarted._delivery_task is not None:
+            await asyncio.wait_for(asyncio.shield(restarted._delivery_task), timeout=2)
+        assert len((await db_session.scalars(select(Notification))).all()) == (0 if newer_discovery else 1)
+    finally:
+        await restarted.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("placeholder", [None, False])
+async def test_placeholders_are_missing_but_numeric_zero_is_a_measurement(monkeypatch, placeholder):
+    lab = _Connection([
+        {"type": "qemu", "vmid": 100, "status": "running", "cpu": placeholder, "maxmem": placeholder},
+        {"type": "qemu", "vmid": 101, "status": "running", "cpu": 0, "maxmem": None, "uptime": False},
+    ])
+    got = await _provider(monkeypatch, {"lab": lab}).sample_many(
+        [_host("missing", "lab/qemu/pve/100"), _host("zero", "lab/qemu/pve/101")],
+    )
+    assert got == {"missing": {}, "zero": {"cpu_percent": 0.0}}
+
+
+@pytest.mark.asyncio
+async def test_reply_inside_maintenance_stays_muted_when_another_connection_finishes_later(
+    monkeypatch, db_session, tmp_path, window_clock,
+):
+    import asyncio
+    import time
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from nodvard_deck.core import maintenance, metrics_history
+    from nodvard_deck.ext.runtime import get_extension_runtime
+    from nodvard_deck.models import Host
+    from nodvard_deck.services import settings
+    from nodvard_deck_ext_proxmox import capabilities
+    from nodvard_sdk.capabilities import NotificationChannel
+    from window_helpers import window
+
+    first_replied, release = asyncio.Event(), asyncio.Event()
+    inside = int(window_clock.timestamp())
+    outside = inside + 120
+    clock = [inside - 302]
+
+    class EarlyConnection(_Connection):
+        async def cluster_resources(self):
+            rows = await super().cluster_resources()
+            if rows:
+                first_replied.set()
+            return rows
+
+    class LateConnection(_Connection):
+        async def cluster_resources(self):
+            if clock[0] >= inside:
+                await release.wait()
+            return await super().cluster_resources()
+
+    early = EarlyConnection()
+    late = LateConnection([_guest("qemu", 200, "running", 0.2, 1.0, 2.0, 1)])
+    provider = _provider(monkeypatch, {"early": early, "late": late})
+    first = Host(name="early", address="", provider_ext_id="proxmox", provider_ref="early/qemu/pve/100")
+    second = Host(name="late", address="", provider_ext_id="proxmox", provider_ref="late/qemu/pve/200")
+    db_session.add_all([first, second])
+    # Geprüft werden Messwert-Warnungen; die gleichbleibende Laufzeit der Attrappen wäre zu Recht ein Neustart.
+    await settings.set_global(db_session, "hosts.reboots.enabled", False)
+    await db_session.commit()
+    monkeypatch.setattr(metrics_history, "resolve_metrics_provider", AsyncMock(return_value=provider))
+    clock_source = SimpleNamespace(time=lambda: clock[0], monotonic=time.monotonic)
+    monkeypatch.setattr(metrics_history, "time", clock_source)
+    monkeypatch.setattr(capabilities, "time", clock_source)
+    monkeypatch.setattr(maintenance, "utcnow", lambda: datetime.fromtimestamp(clock[0], UTC))
+    channel = SimpleNamespace(channel_id="test-push", send=AsyncMock())
+    registry = get_extension_runtime().capabilities
+    registry.provide("metrics-push", NotificationChannel, channel)
+    collector = metrics_history.MetricsCollector(
+        metrics_history.MetricsStore(tmp_path / "metrics.db"), interval_s=30,
+        raw_retention_s=3600, rollup_retention_s=86400,
+    )
+    try:
+        await collector.collect_once()
+        clock[0] = inside - 1
+        await collector.collect_once()
+        await asyncio.wait_for(asyncio.shield(collector._delivery_task), timeout=2)
+        assert [call.args[0].severity.value for call in channel.send.await_args_list] == ["warning"]
+
+        await settings.set_global(db_session, "maintenance.windows", [window(host_ids=[first.id], duration=6)])
+        await db_session.commit()
+        clock[0] = inside
+        early.rows = [_guest("qemu", 100, "running", 0.1, 1.0, 2.0, 1)]
+        collecting = asyncio.create_task(collector.collect_once())
+        try:
+            await asyncio.wait_for(first_replied.wait(), timeout=2)
+            await asyncio.sleep(0)
+            clock[0] = outside
+        finally:
+            release.set()
+            await asyncio.wait_for(collecting, timeout=2)
+        await asyncio.wait_for(asyncio.shield(collector._delivery_task), timeout=2)
+        assert [call.args[0].severity.value for call in channel.send.await_args_list] == ["warning"]
+        current = collector.current([first.id, second.id], outside, max_age_s=600)
+        assert current[first.id]["cpu_percent"] == (inside, 10.0)
+        assert current[second.id]["cpu_percent"] == (outside, 20.0)
+
+        clock[0] += 1
+        early.rows = []
+        await collector.collect_once()
+        assert channel.send.await_count == 1
+        clock[0] += 1
+        early.rows = [_guest("qemu", 100, "running", 0.1, 1.0, 2.0, 1)]
+        await collector.collect_once()
+        await asyncio.wait_for(asyncio.shield(collector._delivery_task), timeout=2)
+        assert [call.args[0].severity.value for call in channel.send.await_args_list] == ["warning", "info"]
+    finally:
+        await collector.stop()
+        registry.clear_extension("metrics-push")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["qemu", "lxc"])
 @pytest.mark.parametrize("unreachable", [False, True])
 async def test_migration_and_discovery_clear_the_old_hosts_metrics(monkeypatch, db_session, tmp_path, kind, unreachable):
@@ -99,6 +298,8 @@ async def test_migration_and_discovery_clear_the_old_hosts_metrics(monkeypatch, 
     guest["node"] = "pve1"
     lab = _Connection([guest])
     lab.host = "192.0.2.1"
+    lab.endpoint_fingerprint = "lab-endpoint"
+    lab.legacy_endpoint_fingerprint = "lab-endpoint"
     lab.list_nodes = AsyncMock(return_value=[
         {"node": node, "status": "online"} for node in ("pve1", "pve2")
     ])

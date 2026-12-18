@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 from weakref import WeakValueDictionary
 from zoneinfo import ZoneInfo
 
-from nodvard_deck.core.ssh import SshError
+from nodvard_deck.core.ssh import SshError, SshTimeout
 from nodvard_sdk import ActionResult, ActionStatus, Notification, Severity, current_job_trigger
 from nodvard_sdk.errors import (
     ActionBlocked,
@@ -81,6 +81,8 @@ REBOOT_ALREADY_PENDING = "Der Server hat bereits einen Neustart vorgemerkt."
 LOST_MESSAGE = ("Der Update-Lauf wurde auf dem Server abgebrochen (Neustart oder Absturz?). "
                 "Bitte dort „sudo dpkg --configure -a“ ausführen und neu prüfen.")
 MISSING_RUN_MESSAGE = "Der Update-Lauf wurde auf dem Server nicht gefunden."
+_NO_UPDATE_REPLY = "Der Update-Lauf hat keine Rückmeldung geliefert."
+_UPDATE_REPLY_TIMEOUT = "Keine Rückmeldung mehr – der Lauf kann auf dem Server noch weiterlaufen."
 MAX_PARALLEL = 4
 # Der Zeitplaner überspringt einen Lauf, wenn das Dashboard dann nicht lief. Ausgeblieben ist eine Prüfung, wenn der
 # letzte Versuch vor dem zuletzt fälligen Zeitpunkt (`last_due`) liegt.
@@ -106,6 +108,8 @@ def _check_error(host_id: str, exc: Exception) -> up.UpdateStatus:
     connection = (isinstance(exc, (ConnectionError, SshError, HostUnreachable))
                   or any(cls.__module__.split(".")[0] == "asyncssh" for cls in type(exc).__mro__))
     message = up.STATUS_ERRORS[kind] if kind else CHECK_CONNECTION_MESSAGE if connection else CHECK_FAILED_MESSAGE
+    if isinstance(exc, SshTimeout):
+        message = str(exc)
     return up.UpdateStatus(manager=None, error=message, error_kind=kind)
 
 
@@ -228,12 +232,31 @@ def _sum_reasons(counts: Iterable[dict[str, int]]) -> dict[str, int]:
     return total
 
 
-def run_out(r: UpdateRunRecord) -> dict[str, Any]:
+_RUN_SUMMARIES = {
+    "running": "Update läuft.",
+    "ok": "Update abgeschlossen.",
+    "error": "Update fehlgeschlagen.",
+}
+_CHECK_UPDATE_OUTCOME = "Der Ausgang ist unklar. Prüfe den Update-Stand auf dem Server."
+_HIDDEN_ERROR_SUMMARIES = {
+    "no_reply": f"{_NO_UPDATE_REPLY} {_CHECK_UPDATE_OUTCOME}",
+    "lost": f"Der Update-Lauf wurde auf dem Server abgebrochen. {_CHECK_UPDATE_OUTCOME}",
+    "missing": f"{MISSING_RUN_MESSAGE} {_CHECK_UPDATE_OUTCOME}",
+    "restart": "Update-Lauf nach einem Neustart von Nodvard Deck abgebrochen. Prüfe den Update-Stand auf dem Server.",
+}
+
+
+def run_out(r: UpdateRunRecord, *, show_output: bool) -> dict[str, Any]:
     from .defender import _ts
 
+    summary = r.summary
+    if not show_output and summary is not None:
+        default = _RUN_SUMMARIES.get(r.status, "Update-Status unbekannt.")
+        summary = _HIDDEN_ERROR_SUMMARIES.get(r.error_kind, default) if r.status == "error" else default
     return {
         "id": r.id, "host_id": r.host_id, "host_name": r.host_name, "mode": r.mode, "mode_label": up.MODE_LABEL.get(r.mode, r.mode),
-        "trigger": r.trigger, "status": r.status, "upgraded": r.upgraded, "summary": r.summary, "output_tail": r.output_tail,
+        "trigger": r.trigger, "status": r.status, "upgraded": r.upgraded, "summary": summary,
+        "output_tail": r.output_tail if show_output else None, "output_hidden": not show_output,
         "started_at": _ts(r.started_at), "finished_at": _ts(r.finished_at),
     }
 
@@ -424,7 +447,7 @@ class UpdateCenter:
                 update(UpdateRunRecord)
                 .where(UpdateRunRecord.status == "running", UpdateRunRecord.remote_id.is_(None),
                        UpdateRunRecord.started_at < self._started_at)
-                .values(status="error", summary=ABORTED_BY_RESTART, finished_at=_now())
+                .values(status="error", error_kind="restart", summary=ABORTED_BY_RESTART, finished_at=_now())
             )
             return result.rowcount or 0
 
@@ -626,7 +649,8 @@ class UpdateCenter:
         try:
             host = await self._ctx.hosts.get(host_id)
             if host is None:
-                if await self._close_run(run_id, up.UpgradeResult(ok=False, summary=ABORTED_BY_RESTART), ""):
+                result = up.UpgradeResult(ok=False, summary=ABORTED_BY_RESTART, error_kind="restart")
+                if await self._close_run(run_id, result, ""):
                     await self._ctx.ws.broadcast("defender", {"update_run": run_id, "status": "error"})
                 return
             await self._ctx.ws.broadcast("defender", {"update_run": run_id, "status": "running"})
@@ -677,11 +701,13 @@ class UpdateCenter:
                 self._release_run(host_id, run_id)
 
     async def _settle(self, host: Host, run_id: str, mode: str, trigger: str, result: up.UpgradeResult, output: str, *,
-                      action_result: ActionResult | None = None, restore_action_id: str | None = None) -> tuple[bool, dict[str, Any] | None]:
+                      action_result: ActionResult | None = None, restore_action_id: str | None = None,
+                      reboot_audited: bool = False) -> tuple[bool, dict[str, Any] | None]:
         """Schließt den Lauf ab und fragt nach einem Zeitablauf im Hintergrund weiter nach."""
         if not result.timed_out:
             return await self._finish(host, run_id, mode, trigger, result, output,
-                                      action_result=action_result, restore_action_id=restore_action_id)
+                                      action_result=action_result, restore_action_id=restore_action_id,
+                                      reboot_audited=reboot_audited)
         self._provisional.add(run_id)
         following = False
         try:
@@ -783,8 +809,8 @@ class UpdateCenter:
             )
         async with self._ctx.db.session() as session:
             saved = await session.execute(statement.values(
-                late_until=None, finished_at=_now(), status="error",
-                summary=func.coalesce(UpdateRunRecord.summary, "Der Update-Lauf hat keine Rückmeldung geliefert."),
+                late_until=None, finished_at=_now(), status="error", error_kind="no_reply",
+                summary=func.coalesce(UpdateRunRecord.summary, _NO_UPDATE_REPLY),
             ))
         return bool(saved.rowcount)
 
@@ -815,20 +841,20 @@ class UpdateCenter:
         try:
             docker_data = {}
             try:
-                async with asyncio.timeout(CHECK_TIMEOUT):
-                    with self._ctx.exec.read_access(host):
+                async with asyncio.timeout(CHECK_TIMEOUT) as limit:
+                    with self._ctx.exec.read_access(host, dedicated_connection=True, deadline=limit.when()):
                         res = await self._ctx.exec.run(
                             host, up.status_command(refresh=refresh), timeout_s=CHECK_TIMEOUT, terminal_controls=True,
                         )
-                    status = up.parse_status(res.stdout or "", stderr=res.stderr or "", exit_code=res.exit_code)
-                    if status.error_kind == "detection":
-                        name = host.display_name or host.name or host.id
-                        step = up.detection_step(res.stdout or "")
-                        status.error = f"Server {name}, Schritt {step}: {status.error}"
-                    if not status.error:
-                        docker = up.docker_packages(status.as_dict().get("packages") or [])
-                        if docker["all"]:
-                            docker_data = {"docker_packages": docker, "deck_host": await self._is_dashboard_host(host)}
+                        status = up.parse_status(res.stdout or "", stderr=res.stderr or "", exit_code=res.exit_code)
+                        if status.error_kind == "detection":
+                            name = host.display_name or host.name or host.id
+                            step = up.detection_step(res.stdout or "")
+                            status.error = f"Server {name}, Schritt {step}: {status.error}"
+                        if not status.error:
+                            docker = up.docker_packages(status.as_dict().get("packages") or [])
+                            if docker["all"]:
+                                docker_data = {"docker_packages": docker, "deck_host": await self._is_dashboard_host(host)}
             except Exception as exc:  # noqa: BLE001 - Fehler landet sichtbar am Server
                 status = _check_error(host.id, exc)
             now = _now().timestamp()
@@ -1003,13 +1029,13 @@ class UpdateCenter:
 
     # --- Übersicht ---------------------------------------------------------------
 
-    async def overview(self) -> dict[str, Any]:
+    async def overview(self, *, show_output: bool) -> dict[str, Any]:
         from .defender import _now
 
         hosts = await self._defender.target_hosts()
         states, reboot_times = await load_update_states(self._ctx)
         async with self._ctx.db.session() as session:
-            runs = [run_out(r) for r in (await session.execute(
+            runs = [run_out(r, show_output=show_output) for r in (await session.execute(
                 select(UpdateRunRecord).order_by(UpdateRunRecord.started_at.desc()).limit(30)
             )).scalars()]
         rows = []
@@ -1024,6 +1050,20 @@ class UpdateCenter:
             # Bis zur ersten Paketprüfung bleibt der Paketstand leer.
             if st and st.keys() == {"reboot_pending_since"}:
                 st = None
+            if st and not show_output:
+                st = st.copy()
+                if st.get("error"):
+                    kind = st.get("error_kind")
+                    message = up.STATUS_ERRORS.get(kind) if isinstance(kind, str) else None
+                    if st.get("unsupported"):
+                        message = up.UNSUPPORTED_MESSAGE
+                    elif st["error"] == CHECK_CONNECTION_MESSAGE:
+                        message = CHECK_CONNECTION_MESSAGE
+                    st["error"] = message or CHECK_FAILED_MESSAGE
+                if st.get("refresh_error") and st["refresh_error"] not in (
+                    up.REFRESH_PERMISSION_MESSAGE, up.REFRESH_ENTERPRISE_MESSAGE,
+                ):
+                    st["refresh_error"] = "Nicht alle Paketquellen erreichbar."
             rows.append({
                 "host_id": h.id, "host_name": h.display_name or h.name, "host_status": h.status.value,
                 "status": st, "checking": h.id in self._checking, "busy": self._busy.get(h.id),
@@ -1214,6 +1254,7 @@ class UpdateCenter:
         output, exit_code = "", None
         late = False
         finishing_reboot = False
+        reboot_audited = False
         try:
             try:
                 if mode == "reboot" and trigger == "schedule" and not await last_run_ok(self._ctx, host.id):
@@ -1245,7 +1286,16 @@ class UpdateCenter:
                     exit_code = res.exit_code
                     if exit_code == 0 and NO_ROOT not in output:
                         result = up.UpgradeResult(ok=True, summary="Neustart in einer Minute.")
-                        await self._settle_reboot_marker(host.id, since, confirmed_at=answered_at)
+
+                        async def confirm_planned_reboot() -> None:
+                            nonlocal reboot_audited
+                            await self._audit_run(host, run_id, mode, trigger, result, reboot_confirmed_at=answered_at)
+                            reboot_audited = True
+
+                        await self._settle_reboot_marker(
+                            host.id, since, confirmed_at=answered_at,
+                            before_confirm=confirm_planned_reboot if trigger == "schedule" else None,
+                        )
                     elif NO_ROOT in output:
                         result = up.UpgradeResult(ok=False, summary=no_root_message(output))
                     else:
@@ -1266,7 +1316,10 @@ class UpdateCenter:
         if detached and action_id and (exit_code is not None or result.aborted):
             action_result = _action_result(result, output, exit_code)
         try:
-            _, checked = await self._settle(host, run_id, mode, trigger, result, output, action_result=action_result)
+            _, checked = await self._settle(
+                host, run_id, mode, trigger, result, output, action_result=action_result,
+                reboot_audited=reboot_audited,
+            )
         except OperationalError as exc:
             if action_result is None:
                 raise
@@ -1375,11 +1428,13 @@ class UpdateCenter:
                             res.exit_code == 0 or (res.exit_code == 1 and "\n@@tail\n" in stdout)
                         )
                         if lost and previous_lost:
-                            return up.UpgradeResult(ok=False, summary=LOST_MESSAGE, aborted=True), poll.output, None
+                            return up.UpgradeResult(ok=False, summary=LOST_MESSAGE, aborted=True, error_kind="lost"), poll.output, None
                         if poll.state == "unknown" and time.monotonic() >= unknown_until:
                             unknown = res.exit_code == 0
                             if not confirm_unknown or (unknown and previous_unknown):
-                                return up.UpgradeResult(ok=False, summary=unknown_summary, aborted=confirm_unknown), "", None
+                                return up.UpgradeResult(
+                                    ok=False, summary=unknown_summary, aborted=confirm_unknown, error_kind="missing",
+                                ), "", None
             previous_unknown = unknown
             previous_lost = lost
             now = time.monotonic()
@@ -1388,7 +1443,7 @@ class UpdateCenter:
                     final_probe = False
                     await asyncio.sleep(POLL_INTERVAL_S)
                     continue
-                summary = (f"Keine Rückmeldung mehr – der Lauf kann auf dem Server noch weiterlaufen. "
+                summary = (f"{_UPDATE_REPLY_TIMEOUT} "
                            f"Bei Bedarf den Stand auf dem Server prüfen (Protokoll: {dt.paths(remote_id)['log']}).")
                 if last_error:
                     summary += f" Letzter Fehler: {last_error}"
@@ -1408,6 +1463,7 @@ class UpdateCenter:
 
         values = {
             "status": "ok" if result.ok else "error", "upgraded": result.upgraded, "summary": result.summary,
+            "error_kind": "no_reply" if result.timed_out else result.error_kind,
             "output_tail": output[-6000:] if output else None, "finished_at": _now(),
             "late_until": _now() + timedelta(seconds=LATE_FOLLOW_S) if result.timed_out else None,
         }
@@ -1420,7 +1476,8 @@ class UpdateCenter:
         return bool(saved.rowcount)
 
     async def _finish(self, host: Host, run_id: str, mode: str, trigger: str, result: up.UpgradeResult, output: str, *,
-                      action_result: ActionResult | None = None, restore_action_id: str | None = None) -> tuple[bool, dict[str, Any] | None]:
+                      action_result: ActionResult | None = None, restore_action_id: str | None = None,
+                      reboot_audited: bool = False) -> tuple[bool, dict[str, Any] | None]:
         if action_result is None:
             saved = await self._close_run(run_id, result, output)
         else:
@@ -1429,18 +1486,29 @@ class UpdateCenter:
             return False, None
         if action_result is not None and restore_action_id:
             await self._retry_restore_action(run_id, restore_action_id, action_result)
-        checked = await self._report_finished(host, run_id, mode, trigger, result, confirmed=action_result is not None)
+        checked = await self._report_finished(host, run_id, mode, trigger, result, confirmed=action_result is not None,
+                                              reboot_audited=reboot_audited)
         return True, checked
 
-    async def _report_finished(self, host: Host, run_id: str, mode: str, trigger: str, result: up.UpgradeResult, *,
-                               confirmed: bool = False) -> dict[str, Any] | None:
+    async def _audit_run(self, host: Host, run_id: str, mode: str, trigger: str, result: up.UpgradeResult, *,
+                         reboot_confirmed_at: float | None = None) -> None:
+        from nodvard_deck.services.reboots import PLANNED_REBOOT_AT
+
         name = host.display_name or host.name
-        with _finish_step(run_id, "audit", confirmed=confirmed):
-            await self._ctx.audit.log(
-                action=f"{EXT_ID}.updates_{mode}", outcome="success" if result.ok else "failure", target_type="host",
-                target_id=host.id, reason=f"{up.MODE_LABEL.get(mode, mode)} auf {name}: {result.public}",
-                detail={"run_id": run_id, "trigger": trigger, "upgraded": result.upgraded}, correlation_id=run_id,
-            )
+        detail = {"run_id": run_id, "trigger": trigger, "upgraded": result.upgraded}
+        if reboot_confirmed_at is not None:
+            detail[PLANNED_REBOOT_AT] = reboot_confirmed_at
+        await self._ctx.audit.log(
+            action=f"{EXT_ID}.updates_{mode}", outcome="success" if result.ok else "failure", target_type="host",
+            target_id=host.id, reason=f"{up.MODE_LABEL.get(mode, mode)} auf {name}: {result.public}",
+            detail=detail, correlation_id=run_id,
+        )
+
+    async def _report_finished(self, host: Host, run_id: str, mode: str, trigger: str, result: up.UpgradeResult, *,
+                               confirmed: bool = False, reboot_audited: bool = False) -> dict[str, Any] | None:
+        if not reboot_audited:
+            with _finish_step(run_id, "audit", confirmed=confirmed):
+                await self._audit_run(host, run_id, mode, trigger, result)
         checked = None
         if mode == "reboot":
             if result.ok:
@@ -1470,12 +1538,19 @@ class UpdateCenter:
         async with self._status_locks[host_id]:
             await save_baseline(self._ctx, host_id, REBOOT_PENDING, {"since": since, "confirmed_at": None})
 
-    async def _settle_reboot_marker(self, host_id: str, since: float, *, confirmed_at: float | None = None) -> None:
+    async def _settle_reboot_marker(
+        self, host_id: str, since: float, *, confirmed_at: float | None = None,
+        before_confirm: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         """Speichert die bekannte SSH-Antwort erneut, solange der Merker noch gelten kann."""
         from .defender import _now
 
         while _now().timestamp() - since < REBOOT_PENDING_MAX_S:
             try:
+                # Der Kern muss die Bestätigung auch nach einem Abbruch des direkten Laufs finden.
+                if before_confirm is not None:
+                    await before_confirm()
+                    before_confirm = None
                 async with self._status_locks[host_id], self._ctx.db.session() as session:
                     row = await session.get(BaselineRecord, f"{host_id}:{REBOOT_PENDING}")
                     if row is not None and row.data.get("since") == since:

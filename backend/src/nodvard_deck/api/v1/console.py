@@ -160,7 +160,8 @@ async def console_ws(
             return await watch.ended_reason(db_session, permission="hosts.execute")
 
     try:
-        close_code = _WS_ACCESS_ENDED if await _access_ended() is not None else None
+        ended = await session_guard.recheck_with_timeout(_access_ended(), session_guard.RECHECK_TIMEOUT_S)
+        close_code = _WS_ACCESS_ENDED if ended is not None else None
     except Exception:  # noqa: BLE001
         close_code = _WS_OPEN_FAILED
     if close_code is not None:
@@ -178,12 +179,11 @@ async def console_ws(
 
     async def _watchdog() -> int | None:
         """Beendet die Konsole bei entzogenem Zugriff oder fehlgeschlagener Rechteprüfung."""
-        # Wird nie abgebrochen, sondern über `stop_watchdog` gestoppt: eine mitten in der Datenbankabfrage
-        # abgebrochene Aufgabe risse deren Verbindung mit.
         interval = max(0.05, settings.terminal_recheck_interval_s)
         while True:
             try:
-                if await _access_ended() is not None:
+                ended = await session_guard.recheck_with_timeout(_access_ended(), session_guard.RECHECK_TIMEOUT_S)
+                if ended is not None:
                     return _WS_ACCESS_ENDED
             except Exception:  # noqa: BLE001
                 return _WS_OPEN_FAILED

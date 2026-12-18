@@ -86,6 +86,36 @@ async def test_own_tables_can_be_read_and_written(db):
     assert names == ["Lüfter"] and tags == 0
 
 
+@pytest.mark.parametrize("foreign_id", ["demo-tools", "old-tools"])
+@pytest.mark.parametrize("operation", ["SELECT id FROM", "INSERT INTO", "UPDATE", "DELETE FROM"])
+async def test_overlapping_module_prefix_cannot_be_read_or_written(db, tmp_path, test_settings, foreign_id, operation):
+    from nodvard_deck.ext.context import build_context
+    from nodvard_deck.ext.runtime import ExtensionRuntime, LoadedExtension
+    from nodvard_sdk import ExtensionManifest
+
+    manifest = ExtensionManifest(
+        id="demo", name="Demo", version="1", api_version="0.1", entrypoint="demo:Extension", legacy_ids=["old"],
+    )
+    runtime = ExtensionRuntime()
+    prefix = f"ext_{foreign_id.replace('-', '_')}_"
+    runtime.table_prefixes = {prefix}
+    loaded = LoadedExtension(manifest=manifest, instance=None, ctx=None, granted_permissions=[])
+    ctx = build_context(runtime, loaded, manifest, [], tmp_path / "data", test_settings)
+    table = prefix + "items"
+    async with session_scope() as core:
+        await core.execute(text(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY)"))
+        await core.execute(text(f"INSERT INTO {table} (id) VALUES (7)"))
+    suffix = {"INSERT INTO": " (id) VALUES (8)", "UPDATE": " SET id = 8"}.get(operation, "")
+
+    with pytest.raises(DatabaseError, match=DENIED):
+        async with ctx.db.session() as session:
+            await session.execute(text(f"{operation} {table}{suffix}"))
+
+    async with session_scope() as core:
+        assert (await core.execute(text(f"SELECT id FROM {table}"))).scalars().all() == [7]
+    await ctx.http.aclose()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sql", [
     "SELECT password_hash FROM users",

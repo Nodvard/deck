@@ -8,7 +8,9 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from nodvard_sdk import max_body_bytes
-from pydantic import Field, field_validator
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.background import BackgroundTask
 
 from ...config import Settings, get_settings
@@ -16,9 +18,11 @@ from ...core import restart as restart_service
 from ...core import setup_code, untrusted_proxies
 from ...core.trusted_proxies import parse_address
 from ...db import utcnow
+from ...models import User
 from ...services import audit as audit_service
 from ...services import auth as auth_service
 from ...services import restore as restore_service
+from ...services import session_guard
 from ..deps import SessionDep, SettingsDep
 from ..models import RequestModel
 from ..responses import error_responses
@@ -42,6 +46,13 @@ COOKIE_PATH = "/api/v1/auth"
 
 # Web bekommt den Refresh-Token nur als Cookie, Android/CLI nur im Body; ohne Angabe gilt "web" (der sichere Standard).
 ClientType = Literal["web", "android", "cli"]
+
+
+class BootstrapStatus(BaseModel):
+    needed: bool
+    insecure_connection: bool
+    hosting: Literal["pelican"] | None = None
+    restore: dict | None = None
 
 
 class BootstrapRequest(RequestModel):
@@ -183,6 +194,27 @@ async def confirm_current_password(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
+async def recheck_owner_confirmation(
+    request: Request,
+    session: AsyncSession,
+    user_id: str,
+    password_hash: str,
+) -> User:
+    """Lädt den Sicherheitsstand unter der SQLite-Schreibsperre neu."""
+    await session.execute(update(User).where(User.id == user_id).values(updated_at=User.updated_at))
+    user = await session.get(User, user_id, populate_existing=True)
+    if (
+        user is None or not user.is_active or not user.is_owner or user.password_hash != password_hash
+        or not await session_guard.login_is_live(session, user_id, request.state.login_id)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Bitte neu anmelden.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return user
+
+
 class TotpMissing(CodedHTTPException):
     """403 mit `code: "totp_missing"`: Zwei-Faktor ist an, aber es kam kein Code. `response()` liefert dieselbe
     Antwort wie das Werfen, für Endpunkte, die Fehler selbst beantworten."""
@@ -250,12 +282,14 @@ async def confirm_stored_secret_change(
     return await confirm_password_and_code(request, session, settings, user, password, code, action)
 
 
-@router.get("/bootstrap", responses=error_responses(507))
+@router.get("/bootstrap", response_model=BootstrapStatus, response_model_exclude_unset=True, responses=error_responses(507))
 async def bootstrap_status(request: Request, session: SessionDep, settings: SettingsDep) -> dict:
     """Ob die Erstinbetriebnahme noch offen ist (`needed`), ohne Anmeldung erreichbar; ohne Konto zusätzlich `restore`
     mit dem Ergebnis einer fehlgeschlagenen Wiederherstellung aus dem Assistenten."""
     needed = await auth_service.needs_bootstrap(session)
     body: dict = {"needed": needed, "insecure_connection": is_insecure_connection(request)}
+    if settings.hosting == "pelican":
+        body["hosting"] = "pelican"
     if needed:
         result = await restore_service.failed_result(settings)
         if result is not None:

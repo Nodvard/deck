@@ -33,6 +33,9 @@ PART_SUFFIX = ".tar.gz.part"
 CONTENTS_FILE = "inhalt.json"
 """Liegt vor dem ersten Archiv im Zeitordner und nennt die Volumes, die hineingehören; so fällt ein fehlendes Archiv später auf."""
 MAX_CONTENTS_BYTES = 64 * 1024
+# Vorhandene Sicherungen können mehr Volumes enthalten, als Deck heute auf einmal sichert.
+MAX_READ_CONTENTS_BYTES = 1024 * 1024
+MAX_VOLUMES = 256
 NO_VOLUMES = "Die Dienste mit Update haben keine benannten Volumes; ihre Daten liegen in Ordnern auf dem Server."
 _STAMP_RE = re.compile(r"^[0-9]{8}-[0-9]{6}\Z")
 _OWNER_RE = re.compile(r"^[0-9]{1,10}:[0-9]{1,10}\Z")
@@ -107,16 +110,30 @@ def cmd_start_services(stack: Stack, services: list[str]) -> list[str]:
     return _in_folder(stack, "start", *_checked_services(services))
 
 
+def _encoded_contents(volumes: list[str]) -> bytes:
+    return json.dumps({"volumes": volumes}).encode()
+
+
+def contents_size_problem(volumes: list[str]) -> str | None:
+    if len(volumes) > MAX_VOLUMES:
+        return f"Die Inhaltsliste erlaubt höchstens {MAX_VOLUMES} Volumes pro Sicherung, ausgewählt sind {len(volumes)}."
+    if len(_encoded_contents(volumes)) > MAX_CONTENTS_BYTES:
+        return f"Die Namen der ausgewählten Volumes ergeben eine Inhaltsliste über {MAX_CONTENTS_BYTES // 1024} KiB."
+    return None
+
+
 def contents(volumes: list[str]) -> bytes:
     """Der Inhalt der Inhaltsliste für diese Volumes."""
     if not all(VOLUME_NAME_RE.match(v) for v in volumes):
         raise ValueError(f"Ungültige Volumes: {volumes!r}")
-    return json.dumps({"volumes": volumes}).encode()
+    if problem := contents_size_problem(volumes):
+        raise ValueError(problem)
+    return _encoded_contents(volumes)
 
 
 def parse_contents(raw: bytes) -> list[str] | None:
     """Die Volumes aus einer Inhaltsliste; `None`, wenn sie nicht dieser Form entspricht."""
-    if len(raw) > MAX_CONTENTS_BYTES:
+    if len(raw) > MAX_READ_CONTENTS_BYTES:
         return None
     try:
         data = json.loads(raw)
@@ -159,6 +176,9 @@ class VolumeBackup:
         out: dict[str, Any] = {"volumes": sizes, "free_bytes": None, "folder": None, "error": None}
         if not volumes:
             out["error"] = NO_VOLUMES
+            return out
+        if problem := contents_size_problem(volumes):
+            out["error"] = problem
             return out
         found = await self.home(host)
         if found is None:

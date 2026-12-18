@@ -17,6 +17,10 @@ CHECKLISTS = (
     ("ABNAHME-HOME-ASSISTANT.md", "home-assistant"),
 )
 
+CORE_TEXT_SOURCES = {
+    ("home-assistant", "Verbindung funktioniert."): REPO_ROOT / "backend/src/nodvard_deck/services/extension_test.py",
+}
+
 TOPIC_KEYWORDS: dict[str, tuple[str, ...]] = {
     "leere Einrichtung": ("nicht eingerichtet", "Jetzt einrichten"),
     "falscher Zugang": ("Anmeldung fehlgeschlagen",),
@@ -103,12 +107,14 @@ def test_backticked_ui_texts_exist_in_module_source(filename: str, ext: str) -> 
     text = (DOCS_DIR / filename).read_text(encoding="utf-8")
     source = _module_source(ext)
     assert source, f"Kein Quelltext für Erweiterung '{ext}' gefunden"
-    missing = [
-        token
-        for token in dict.fromkeys(_BACKTICK_RE.findall(text))
-        if not _is_non_ui_token(token) and token not in source
-    ]
-    assert not missing, f"{filename}: Backtick-Texte fehlen im Quelltext von '{ext}': {missing}"
+    missing = []
+    for token in dict.fromkeys(_BACKTICK_RE.findall(text)):
+        if _is_non_ui_token(token) or token in source:
+            continue
+        core_source = CORE_TEXT_SOURCES.get((ext, token))
+        if core_source is None or token not in core_source.read_text(encoding="utf-8"):
+            missing.append(token)
+    assert not missing, f"{filename}: Backtick-Texte für '{ext}' fehlen im Quelltext: {missing}"
 
 
 def test_english_readme_lists_all_three_checklists() -> None:

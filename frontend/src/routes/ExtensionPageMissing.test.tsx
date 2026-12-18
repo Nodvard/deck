@@ -1,8 +1,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { GlobalDialogs } from "../components/GlobalDialogs";
 import { useAuthStore } from "../state/auth";
 import { ExtensionPage } from "./ExtensionPage";
 
@@ -12,7 +13,7 @@ vi.mock("../lib/catalog", async (importOriginal) => ({
   usePages: () => ({ data: [], isLoading: false }),
 }));
 
-let extension: { id: string; name: string; state: string; unavailable?: boolean; last_error?: string } | null;
+let extension: { id: string; name: string; state: string; unavailable?: boolean; last_error?: string; pending_permissions?: string[] } | null;
 let enableCalls: string[];
 /** Antwort auf `POST /extensions/<id>/enable`: das Backend setzt den Zustand dabei selbst. */
 let enableResult: "enabled" | "error" | "forbidden";
@@ -33,6 +34,7 @@ function renderAt(path: string) {
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[path]}>
+        <GlobalDialogs />
         <Routes>
           <Route path="/ext/:extId/*" element={<ExtensionPage />} />
         </Routes>
@@ -81,6 +83,22 @@ describe("ExtensionPage: Seite gibt es nicht", () => {
     // Auch nachdem der neue Zustand („error“) geladen ist, bleibt der Grund stehen.
     await screen.findByTestId("module-broken");
     expect(screen.getByRole("alert").textContent).toContain("Start gescheitert");
+  });
+
+  it("bestätigt die neuen Modulrechte auch beim Einschalten über ein Lesezeichen", async () => {
+    extension = { id: "proxmox", name: "Proxmox VE", state: "disabled", pending_permissions: ["hosts.execute"] };
+    renderAt("/ext/proxmox/nodes");
+    fireEvent.click(await screen.findByRole("button", { name: "Einschalten" }));
+
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("hosts.execute");
+    expect(enableCalls).toEqual([]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Einschalten" }));
+    await waitFor(() => expect(enableCalls).toEqual(["/extensions/proxmox/enable"]));
+    expect(fetch).toHaveBeenCalledWith(
+      "/api/v1/extensions/proxmox/enable",
+      expect.objectContaining({ body: JSON.stringify({ confirmed_permissions: ["hosts.execute"] }) }),
+    );
   });
 
   it("Einschalten abgelehnt: zeigt die Meldung des Servers", async () => {

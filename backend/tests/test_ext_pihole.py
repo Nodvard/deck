@@ -24,6 +24,8 @@ from nodvard_deck.models import (
 from nodvard_deck.services import extensions as extensions_service
 from sqlalchemy import select
 
+from extension_test_support import enable_module
+
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "pihole"
 PIHOLE_URL = "http://pihole.test"
@@ -122,7 +124,7 @@ async def _enable(client, db_session, test_settings) -> tuple[dict, FakePihole]:
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     headers = await _login(client)
-    enabled = await client.post("/api/v1/extensions/pihole/enable", headers=headers)
+    enabled = await enable_module(client, "/api/v1/extensions/pihole/enable", headers=headers)
     assert enabled.status_code == 200, enabled.text
     fake = FakePihole()
     _mock(fake)

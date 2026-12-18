@@ -62,6 +62,17 @@ export interface SetupOut {
   drop_full_rule?: boolean;
   /** Fehlt bei älteren Servern. */
   helpers?: SetupHelper[];
+  /**
+   * Der kurze Befehl in einer Zeile (curl): lädt `one_liner` als Skript von Nodvard Deck, prüft die Prüfsumme und führt
+   * es erst dann aus. `null` ohne Adresse, unter der der Server Deck erreicht (Grund in `short_command_note`); fehlt bei
+   * älteren Servern.
+   */
+  short_command?: string | null;
+  /** Derselbe kurze Befehl mit wget. */
+  short_command_wget?: string | null;
+  short_command_note?: string | null;
+  /** So lange lädt der kurze Befehl das Skript. */
+  short_command_expires_in_s?: number | null;
 }
 
 /** Antwort von `POST /hosts/{id}/credentials/{cid}/setup-with-password`. */
@@ -253,6 +264,8 @@ export function useSetup(
   if (fullSudo) query.set("full_sudo", "true");
   if (dropFullRule) query.set("drop_full_rule", "true");
   for (const g of groups) query.append("groups", g);
+  // Über diese Adresse erreicht der Server Deck meist auch; sie kommt in den kurzen Befehl.
+  query.set("base", window.location.origin);
   return useQuery({
     queryKey: ["hosts", hostId, "credentials", credentialId, "setup", options.sudo, fullSudo, dropFullRule, groups],
     queryFn: () => api.get<SetupOut>(`/hosts/${hostId}/credentials/${credentialId}/setup?${query.toString()}`),

@@ -56,6 +56,19 @@ def _saved() -> dict:
     return json.loads(cl.API_SNAPSHOT.read_text(encoding="utf-8"))
 
 
+def test_dokumentierte_aliaszahlen_passen_zum_schnappschuss():
+    manifest = tomllib.loads((REPO_EXTENSIONS_DIR / "shield" / "extension.toml").read_text(encoding="utf-8"))
+    [shield_alias] = manifest["extension"]["legacy_ids"]
+    endpoints = _saved()["endpoints"]
+    counts = [
+        sum(f"/api/v1/ext/{prefix}/" in key for key in endpoints)
+        for prefix in ("docker", shield_alias, "network")
+    ]
+    doc = (REPO_EXTENSIONS_DIR.parent / "docs" / "04-API.md").read_text(encoding="utf-8")
+    assert f"{counts[0]} Docker-, {counts[1]} Shield- und\n{counts[2]} Netzwerk-Routen." in doc
+    assert f"sind das {sum(counts) + 11} Vertragsrouten." in doc
+
+
 def test_ausnahmeliste_ist_gueltig():
     cl.load_exceptions()
 
@@ -65,9 +78,28 @@ async def test_api_bricht_die_abwaertskompatibilitaet_nicht(current):
     assert not breaks, "\n\n" + cl.format_breaks(breaks)
 
 
+async def test_bootstrap_status_beschreibt_pelican(current):
+    fields = current["endpoints"]["GET /api/v1/auth/bootstrap"]["responses"]["200"]["fields"]
+    assert fields["hosting"] == {"type": "null|string", "enum": ["pelican"]}
+    assert fields["needed"] == {"type": "boolean"}
+    assert fields["insecure_connection"] == {"type": "boolean"}
+
+
 async def test_api_schnappschuss_ist_aktuell(current):
     saved = _saved()
     assert cl.dump_json(current) == cl.dump_json(saved), "\n\n" + cl.stale_message("API", saved, current, "endpoints")
+
+
+async def test_dateisuche_beschreibt_quellenfehler(current):
+    endpoint = "GET /api/v1/files/search"
+    for snapshot in (current, _saved()):
+        assert snapshot["endpoints"][endpoint]["response_content_types"]["502"] == ["application/json"]
+
+
+async def test_temperaturgrenze_beschreibt_unbekannten_host(current):
+    endpoint = "GET /api/v1/ext/system/hosts/{host_id}/temp-limit"
+    for snapshot in (current, _saved()):
+        assert snapshot["endpoints"][endpoint]["response_content_types"]["404"] == ["application/json"]
 
 
 async def test_wochenbericht_enthaelt_pruefergebnisse_auch_unter_alter_adresse(current):
@@ -191,6 +223,12 @@ async def test_verbindungsrouten_beschreiben_fehlerantworten(current, method, pa
     responses = current["endpoints"][f"{method} /api/v1/ext/{path}"]["response_content_types"]
     for code in codes:
         assert "application/json" in responses[code]
+
+
+@pytest.mark.parametrize("method", ["GET", "PUT"])
+async def test_server_alarmregeln_beschreiben_unbekannten_server(current, method):
+    endpoint = f"{method} /api/v1/ext/system/hosts/{{host_id}}/alarm-rules"
+    assert "application/json" in current["endpoints"][endpoint]["response_content_types"].get("404", ())
 
 
 @pytest.mark.parametrize("method,path,codes", [

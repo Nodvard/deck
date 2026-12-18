@@ -1,18 +1,28 @@
-# Nodvard Dock (Beta): Container-Verwaltung für Docker, ohne das Repository installieren.
+# Nodvard Dock (Beta): Container-Verwaltung für Docker, ohne Klonen des Repositorys.
 # Schnellstart: https://github.com/nodvard/dock/blob/main/README.md#loslegen
 # Quick start: https://github.com/nodvard/dock/blob/main/README.en.md#getting-started
+#   1. Für eine Installation per Tag diese Vorlage in einen leeren Ordner laden:
+#        curl -fsSL -o compose.yml https://raw.githubusercontent.com/nodvard/deck/v0.16.0/deploy/nodvard-dock/compose.yml
+#   2. In diesem Ordner:  docker compose up -d
+#   3. Über das Netz einen Reverse-Proxy mit HTTPS oder einen SSH-Tunnel verwenden:
+#        ssh -N -L 127.0.0.1:8080:127.0.0.1:8080 BENUTZER@SERVER
+#      Im Tunnel oder direkt auf dem Docker-Rechner http://127.0.0.1:8080 öffnen.
+#      Der Einrichtungscode steht im Protokoll: docker compose logs nodvard-dock
 #
-# Aktualisieren: image-Zeile aus der gewünschten Release-Datei übernehmen, dann docker compose pull && docker compose up -d
+# Aktualisieren: Bei einer Vorlage mit Tag NODVARD_DOCK_VERSION in .env wählen.
+# Bei einer Installation per Digest die image-Zeile aus dem gewünschten Release übernehmen.
+# Danach: docker compose pull && docker compose up -d.
 # Anderer Port: Umgebungsvariable NODVARD_DOCK_PORT setzen (z. B. in einer Datei .env neben dieser Datei).
-# Kein Docker-Socket: Nodvard Dock verwaltet auch diesen Rechner über SSH. Warum, steht im README daneben.
-# Portainer: Unter Stacks -> Add stack den Inhalt dieser Datei in den "Web editor" einfügen.
+# Kein Docker-Socket: Nodvard Dock verwaltet auch diesen Rechner über SSH.
+# Verwaltung über SSH: https://github.com/nodvard/dock#was-dock-ist
+# Portainer: Stacks -> Add stack -> Web editor; den Inhalt dieser Datei einfügen.
 
 # Fester Projektname: Der Ordnername bestimmt sonst den Namen des Datenspeichers.
 name: nodvard-dock
 
 services:
   nodvard-dock:
-    image: ghcr.io/nodvard/dock:0.15.4
+    image: ghcr.io/nodvard/dock:${NODVARD_DOCK_VERSION:-0.16.0}
     restart: unless-stopped
     user: "1000:1000"
     read_only: true

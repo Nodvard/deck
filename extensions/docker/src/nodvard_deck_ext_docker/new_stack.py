@@ -221,19 +221,20 @@ class NewStacks:
         """Wohin neue Stacks kommen, was dort gerade liegt und wo der Zugang zu Hause ist (für einen Vorschlag)."""
         settings = await self._ctx.settings.get()
         root, setting_problem = root_setting(settings, host.id)
-        state, refusal, home = "unknown", None, None
-        with contextlib.suppress(Exception):  # ohne Verbindung bleiben die Angaben offen
+        place = {
+            "root": root, "default": stack_root({**settings, "stack_roots": {}}, host.id),
+            "root_state": "unknown", "root_problem": None, "setting_problem": setting_problem, "home": None,
+        }
+        with contextlib.suppress(Exception):  # Ohne Verbindung bleiben die Angaben offen.
             async with self._ctx.exec.sftp(host) as sftp:
                 with contextlib.suppress(Exception):
                     home = str(await sftp.realpath("."))
+                    if home and valid_root(f"{home}/stacks"):
+                        place["home"] = home
                 attrs = await _exists(sftp, root)
-                state = _kind(attrs)
-                refusal = await _root_refusal(sftp, root, attrs)
-        return {
-            "root": root, "default": stack_root({**settings, "stack_roots": {}}, host.id), "root_state": state,
-            "root_problem": refusal, "setting_problem": setting_problem,
-            "home": home if home and valid_root(f"{home}/stacks") else None,
-        }
+                place["root_state"] = _kind(attrs)
+                place["root_problem"] = await _root_refusal(sftp, root, attrs)
+        return place
 
     async def conflict(self, host: Any, name: str, root: str) -> str | None:
         """Warum es diesen Stack nicht neu geben kann, oder `None`."""

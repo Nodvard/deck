@@ -24,33 +24,33 @@ describe("helperHintText", () => {
 
   it("sagt bei einem Modul, das sein altes Skript weiter aufruft, nicht „kein root“", () => {
     expect(helperHintText({ ...hint, modules: ["Docker"], still_used: ["Docker"] })).toBe(
-      "Heimserver: Server neu einrichten, denn Docker nutzt dort noch ein älteres Hilfsskript",
+      "Heimserver: Hilfsskripte aktualisieren, denn Docker nutzt dort noch ein älteres Hilfsskript",
     );
   });
 
   it("trennt Module ohne root von denen mit alter Fassung", () => {
     expect(helperHintText({ ...hint, modules: ["Nodvard Shield", "Docker"], still_used: ["Docker"] })).toBe(
-      "Heimserver: Server neu einrichten, sonst hat Nodvard Shield dort kein root, und Docker nutzt dort noch ein älteres Hilfsskript",
+      "Heimserver: Hilfsskripte aktualisieren, sonst hat Nodvard Shield dort kein root, und Docker nutzt dort noch ein älteres Hilfsskript",
     );
     expect(helperHintText({ ...hint, modules: ["Nodvard Shield", "Server-Zustand"] })).toBe(
-      "Heimserver: Server neu einrichten, sonst haben Nodvard Shield und Server-Zustand dort kein root",
+      "Heimserver: Hilfsskripte aktualisieren, sonst haben Nodvard Shield und Server-Zustand dort kein root",
     );
   });
 
   it("bleibt mit voller sudo-Regel bei „mit engen Rechten“", () => {
     expect(helperHintText({ ...hint, without_root: false, modules: ["Docker"], still_used: ["Docker"] })).toBe(
-      "Heimserver: Server neu einrichten, damit Docker mit engen Rechten läuft",
+      "Heimserver: Hilfsskripte aktualisieren, damit Docker mit engen Rechten läuft",
     );
   });
 
   it("sagt mit voller sudo-Regel „kein root“ für ein Modul, das nur sein Skript nutzt", () => {
     const full = { ...hint, without_root: false, no_fallback: ["Docker"] };
-    expect(helperHintText({ ...full, modules: ["Docker"] })).toBe("Heimserver: Server neu einrichten, sonst hat Docker dort kein root");
+    expect(helperHintText({ ...full, modules: ["Docker"] })).toBe("Heimserver: Hilfsskripte aktualisieren, sonst hat Docker dort kein root");
     expect(helperHintText({ ...full, modules: ["Nodvard Shield", "Docker"] })).toBe(
-      "Heimserver: Server neu einrichten, damit Nodvard Shield mit engen Rechten läuft, sonst hat Docker dort kein root",
+      "Heimserver: Hilfsskripte aktualisieren, damit Nodvard Shield mit engen Rechten läuft, sonst hat Docker dort kein root",
     );
     expect(helperHintText({ ...full, modules: ["Docker"], still_used: ["Docker"] })).toBe(
-      "Heimserver: Server neu einrichten, damit Docker mit engen Rechten läuft",
+      "Heimserver: Hilfsskripte aktualisieren, damit Docker mit engen Rechten läuft",
     );
   });
 
@@ -60,7 +60,7 @@ describe("helperHintText", () => {
       "Heimserver: die volle sudo-Regel ist dort nicht nötig, die Hilfsskripte reichen",
     );
     expect(helperHintText({ ...removable, modules: ["Docker"], still_used: ["Docker"] })).toBe(
-      "Heimserver: Server neu einrichten, damit Docker mit engen Rechten läuft; die volle sudo-Regel ist dort nicht nötig, die Hilfsskripte reichen",
+      "Heimserver: Hilfsskripte aktualisieren, damit Docker mit engen Rechten läuft; die volle sudo-Regel ist dort nicht nötig, die Hilfsskripte reichen",
     );
   });
 

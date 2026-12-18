@@ -13,6 +13,8 @@ from nodvard_deck.ext.runtime import get_extension_runtime
 from nodvard_deck.models import ExtensionRecord
 from nodvard_deck.services import extensions as extensions_service
 
+from extension_test_support import enable_module
+
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "vaultwarden"
 URL = "https://vault.example.org"
@@ -79,7 +81,7 @@ async def _enable(client, db_session, test_settings) -> tuple[dict, FakeVaultwar
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     headers = await _login(client)
-    enabled = await client.post("/api/v1/extensions/vaultwarden/enable", headers=headers)
+    enabled = await enable_module(client, "/api/v1/extensions/vaultwarden/enable", headers=headers)
     assert enabled.status_code == 200, enabled.text
     fake = FakeVaultwarden()
     http = get_extension_runtime().loaded["vaultwarden"].ctx.http

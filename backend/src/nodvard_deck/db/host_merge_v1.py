@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import ipaddress
 import json
+from collections.abc import Collection
 from datetime import UTC, datetime
 
 import sqlalchemy as sa
+from nodvard_sdk._system_warning_settings import AlarmRulesIn, valid_temp_limit
+from pydantic import ValidationError
 
 from ..core.ssh_identity import ssh_identity
 
@@ -52,7 +55,60 @@ def _confirmed_realtime_endpoint(state: dict) -> str | None:
     return endpoint if login else None
 
 
-def merge_matches(connection, identities: dict[str, list[str]] | None = None) -> dict[str, str]:
+def _system_host_settings(connection, table, key: str) -> tuple[dict, dict]:
+    settings = connection.scalar(sa.select(table.c.settings).where(table.c.id == "system"))
+    if not isinstance(settings, dict):
+        return {}, {}
+    by_host = settings.get(key)
+    return settings, by_host if isinstance(by_host, dict) else {}
+
+
+def _merge_alarm_rules(connection, table, source_id: str, host_id: str) -> dict | None:
+    settings, by_host = _system_host_settings(connection, table, "warn_metric_by_host")
+    source_rules = by_host.get(source_id)
+    if not isinstance(source_rules, dict):
+        return None
+    before = {key: by_host[key] for key in (source_id, host_id) if key in by_host}
+    target_before = by_host.get(host_id)
+    target_rules = target_before if isinstance(target_before, dict) else {}
+    imported = {}
+    for metric, rule in source_rules.items():
+        if metric in target_rules:
+            continue
+        try:
+            AlarmRulesIn(rules={metric: rule})
+        except ValidationError:
+            continue
+        imported[metric] = rule
+    merged = dict(by_host)
+    del merged[source_id]
+    if imported or not source_rules:
+        merged[host_id] = {**imported, **target_rules}
+    connection.execute(table.update().where(table.c.id == "system").values(
+        settings={**settings, "warn_metric_by_host": merged},
+    ))
+    return {"table": table.name, "alarm_rules_before": before, "alarm_rules_imported": list(imported)}
+
+
+def _merge_temp_limit(connection, table, source_id: str, host_id: str) -> dict | None:
+    settings, by_host = _system_host_settings(connection, table, "warn_temp_by_host")
+    if source_id not in by_host:
+        return None
+    before = {key: by_host[key] for key in (source_id, host_id) if key in by_host}
+    merged = dict(by_host)
+    source_limit = merged.pop(source_id)
+    imported = valid_temp_limit(source_limit) and not valid_temp_limit(merged.get(host_id))
+    if imported:
+        merged[host_id] = source_limit
+    connection.execute(table.update().where(table.c.id == "system").values(
+        settings={**settings, "warn_temp_by_host": merged},
+    ))
+    return {"table": table.name, "temp_limits_before": before, "temp_limit_imported": imported}
+
+
+def merge_matches(
+    connection, identities: dict[str, list[str]] | None = None, *, excluded_host_ids: Collection[str] = (),
+) -> dict[str, str]:
     schema = sa.MetaData()
     schema.reflect(connection)
     hosts = schema.tables["hosts"]
@@ -61,7 +117,7 @@ def merge_matches(connection, identities: dict[str, list[str]] | None = None) ->
         row for row in connection.execute(sa.select(hosts).order_by(hosts.c.id)).mappings()
         if not (row["metadata"] or {}).get("gone_since")
     ]
-    manual = [row for row in rows if row["provider_ext_id"] is None]
+    manual = [row for row in rows if row["provider_ext_id"] is None and row["id"] not in excluded_host_ids]
     discovered = [row for row in rows if row["provider_ext_id"] is not None]
     addresses = {}
     for row in discovered:
@@ -216,6 +272,12 @@ def merge_matches(connection, identities: dict[str, list[str]] | None = None) ->
                     connection.execute(jobs.update().where(_where(jobs, key)).values(
                         target={**row["target"], "host_id": host["id"]},
                     ))
+        extensions = schema.tables.get("extensions")
+        if extensions is not None:
+            for merge_settings in (_merge_alarm_rules, _merge_temp_limit):
+                change = merge_settings(connection, extensions, source["id"], host["id"])
+                if change is not None:
+                    changes.append(change)
         metadata = {**(host["metadata"] or {}), **(source["metadata"] or {})}
         for name in ("login_ok", "setup_run", "sudo_full_wanted"):
             if name in (host["metadata"] or {}):
@@ -231,6 +293,45 @@ def merge_matches(connection, identities: dict[str, list[str]] | None = None) ->
         ))
         merged[source["id"]] = host["id"]
     return merged
+
+
+def _restore_alarm_rules(connection, table, source_id: str, host_id: str, change: dict, edited: set[str]) -> None:
+    before = change["alarm_rules_before"]
+    settings, by_host = _system_host_settings(connection, table, "warn_metric_by_host")
+    restored = {**by_host, source_id: before[source_id]}
+    source_rules = before[source_id]
+    target_before = before.get(host_id)
+    target_rules = target_before if isinstance(target_before, dict) else {}
+    imported = set(change.get("alarm_rules_imported", source_rules.keys() - target_rules.keys()))
+    merged_rules = {**target_rules, **{metric: source_rules[metric] for metric in imported}}
+    current = by_host.get(host_id)
+    if not (imported & edited) and current == merged_rules:
+        restored.pop(host_id)
+        if host_id in before:
+            restored[host_id] = target_before
+    elif isinstance(current, dict):
+        # Übernommene Regeln nur entfernen, solange sie seit der Zuordnung unverändert sind.
+        restored[host_id] = {
+            metric: rule for metric, rule in current.items()
+            if metric not in imported or metric in edited or rule != source_rules[metric]
+        }
+    connection.execute(table.update().where(table.c.id == "system").values(
+        settings={**settings, "warn_metric_by_host": restored},
+    ))
+
+
+def _restore_temp_limit(connection, table, source_id: str, host_id: str, change: dict, edited: bool) -> None:
+    before = change["temp_limits_before"]
+    settings, by_host = _system_host_settings(connection, table, "warn_temp_by_host")
+    restored = {**by_host, source_id: before[source_id]}
+    imported = change.get("temp_limit_imported", host_id not in before)
+    if not edited and imported and restored.get(host_id) == before[source_id]:
+        restored.pop(host_id, None)
+        if host_id in before:
+            restored[host_id] = before[host_id]
+    connection.execute(table.update().where(table.c.id == "system").values(
+        settings={**settings, "warn_temp_by_host": restored},
+    ))
 
 
 def restore_merges(connection) -> None:
@@ -249,7 +350,17 @@ def restore_merges(connection) -> None:
             table = schema.tables.get(change["table"])
             if table is None:
                 continue
-            if "deleted" in change:
+            if "alarm_rules_before" in change:
+                _restore_alarm_rules(
+                    connection, table, merge["source_id"], merge["host_id"], change,
+                    set(snapshot.get("alarm_rules_edited", ())),
+                )
+            elif "temp_limits_before" in change:
+                _restore_temp_limit(
+                    connection, table, merge["source_id"], merge["host_id"], change,
+                    snapshot.get("temp_limit_edited", False),
+                )
+            elif "deleted" in change:
                 connection.execute(table.insert().values(**_values(table, change["deleted"])))
             else:
                 connection.execute(table.update().where(_where(table, _values(table, change["key"]))).values(

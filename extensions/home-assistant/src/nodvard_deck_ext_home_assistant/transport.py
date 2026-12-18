@@ -21,7 +21,7 @@ _MIB = 1024 * 1024
 
 class HttpLike(Protocol):
     def stream(
-        self, method: str, url: str, *, insecure_tls: bool = False, **kwargs: Any
+        self, method: str, url: str, *, insecure_tls: bool = False, use_cookie_jar: bool = True, **kwargs: Any
     ) -> AbstractAsyncContextManager[Any]: ...
 
 
@@ -35,6 +35,10 @@ class Unreachable(HaError):
     """Zeitüberschreitung, Verbindung abgelehnt, Name nicht auflösbar."""
 
     state = "unreachable"
+
+
+class RequestTimedOut(Unreachable):
+    pass
 
 
 class AuthFailed(HaError):
@@ -85,6 +89,12 @@ def certificate_changed_text(service: str) -> str:
         "nicht das Token. Hat sich das Zertifikat geändert, vergleiche den neuen Fingerabdruck und trage ihn in den "
         "Einstellungen ein; sonst ist die Verbindung nicht sicher."
     )
+
+
+def timeout_text(service: str, *, after_ping: bool = False) -> str:
+    if after_ping:
+        return f"{service} antwortet. Der Abruf der Entitäten (/api/states) hat zu lange gedauert. Versuche es erneut."
+    return f"{service} antwortet nicht (Zeitüberschreitung). Prüfe Adresse und Port und ob Home Assistant läuft."
 
 
 def _chain(exc: BaseException) -> list[BaseException]:
@@ -146,7 +156,7 @@ def _transport_error(exc: BaseException, service: str) -> HaError:
             "Einstellungen http:// ein (und umgekehrt)."
         )
     if any(isinstance(link, (httpx.TimeoutException, TimeoutError)) for link in chain):
-        return Unreachable(f"{service} antwortet nicht (Zeitüberschreitung). Prüfe Adresse und Port und ob Home Assistant läuft.")
+        return RequestTimedOut(timeout_text(service))
     if any(marker in text for text in texts for marker in _DNS_MARKERS):
         return Unreachable(
             f"Der Name in der Adresse von {service} lässt sich nicht auflösen. Prüfe die Schreibweise und das Netzwerk."
@@ -192,11 +202,22 @@ async def get(
     tls: dict[str, Any] = {"pinned_sha256": pin} if pin else {"insecure_tls": insecure_tls}
     problem: HaError
     try:
+        request_headers = httpx.Headers(headers)
+        request_headers["Accept-Encoding"] = "identity"
         async with asyncio.timeout(total_timeout_s):
-            async with http.stream("GET", url, timeout=timeout_s, headers=headers or {}, **tls) as response:
+            async with http.stream(
+                "GET", url, timeout=timeout_s, headers=request_headers, use_cookie_jar=False, **tls,
+            ) as response:
                 status = response.status_code
                 if 300 <= status < 400:
                     problem = HaError(redirect_text(service, status))
+                elif status != 200:
+                    return Reply(status, b"")
+                elif any(
+                    encoding.strip().lower() not in ("", "identity")
+                    for encoding in response.headers.get_list("content-encoding", split_commas=True)
+                ):
+                    problem = HaError(f"{service} schickt trotz Anfrage eine komprimierte Antwort. Prüfe den Proxy vor Home Assistant.")
                 else:
                     return Reply(status, await _read_limited(response, max_bytes))
     except _TooLarge:
@@ -221,7 +242,7 @@ def _classify(exc: BaseException, url: str, service: str) -> HaError:
         # z. B. PermissionDenied von ctx.http (Ziel oder TLS-Ausnahme nicht erlaubt): fester Text des Kerns.
         return HaError(f"{service}: Verbindung vom Dashboard nicht erlaubt ({_short(str(exc))}).")
     if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
-        return Unreachable(f"{service} antwortet nicht (Zeitüberschreitung). Prüfe Adresse und Port und ob Home Assistant läuft.")
+        return RequestTimedOut(timeout_text(service))
     if isinstance(exc, (httpx.ProtocolError, httpx.DecodingError, httpx.InvalidURL, UnicodeError)) or (
         isinstance(exc, ValueError) and not isinstance(exc, OSError)
     ):

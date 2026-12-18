@@ -54,7 +54,7 @@ async def shield(monkeypatch, test_settings):
 async def test_fail2ban_requires_both_personal_permissions(
     shield, db_session, test_settings, tmp_path, monkeypatch, permissions, expected,
 ):
-    from nodvard_deck_ext_shield import fail2ban, intrusion
+    from nodvard_deck_ext_shield import fail2ban
     from nodvard_deck_ext_shield.defender import Defender
     from test_ext_shield_fail2ban_config import READ
 
@@ -89,7 +89,7 @@ async def test_fail2ban_requires_both_personal_permissions(
 
     async def run(connection, command, **kwargs):
         calls.append(command)
-        output = "203.0.113.9\n" if command == intrusion.DECK_ADDRESS_COMMAND else READ
+        output = "@@deck-address=203.0.113.9\n" if command == fail2ban.ADDRESS_COMMAND else READ
         return 0, output, ""
 
     monkeypatch.setattr(ctx.exec, "_connection", AsyncMock(return_value=object()))
@@ -128,6 +128,6 @@ async def test_fail2ban_requires_both_personal_permissions(
         assert actions[0].gate_decision["rule"] == "autonomy:full"
         assert actions[0].proposed_by_id == user.id
         assert calls == [
-            intrusion.DECK_ADDRESS_COMMAND, fail2ban.read_command(),
-            intrusion.DECK_ADDRESS_COMMAND, fail2ban.read_command(), actions[0].payload["command"],
+            fail2ban.ADDRESS_COMMAND, fail2ban.read_command(),
+            fail2ban.ADDRESS_COMMAND, fail2ban.read_command(), actions[0].payload["command"],
         ]

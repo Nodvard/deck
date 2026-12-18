@@ -15,6 +15,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+from nodvard_sdk import Actor
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 SRC = Path(__file__).resolve().parents[2] / "extensions" / "shield" / "src"
@@ -115,20 +118,65 @@ async def _status(defender) -> dict[str, str]:
     return {f["id"]: f["status"] for f in await defender.list_findings()}
 
 
+@pytest.mark.parametrize("other_bytes", [None, BIN.encode() + b"/file-\xff", BIN.encode() + b"/file-\xfe"])
+async def test_removing_folder_exclusion_reopens_each_path_identity(shield, other_bytes):
+    from nodvard_deck_ext_shield.defender import REALTIME_UNCHECKED
+    from nodvard_deck_ext_shield.models import FindingRecord
+
+    defender, stored = shield
+    path = f"{BIN}/file-\ufffd"
+    async with defender._ctx.db.session() as session:
+        row = await session.get(FindingRecord, "a")
+        row.path, row.path_bytes = path, BIN.encode() + b"/file-\xff"
+        session.add(FindingRecord(
+            id="unsure", host_id="h1", host_name="h1", path=path, path_bytes=other_bytes,
+            signature="X", status="detected", note=REALTIME_UNCHECKED, detected_at=datetime.now(UTC),
+        ))
+    stored["exclude_paths"] = [BIN]
+    await defender.sync_excluded_findings()
+    assert (await _status(defender))["a"] == "ignored"
+    assert (await _status(defender))["unsure"] == "detected"
+    stored["exclude_paths"] = []
+    await defender.sync_excluded_findings()
+    statuses = await _status(defender)
+    assert statuses["a"] == ("ignored" if other_bytes == BIN.encode() + b"/file-\xff" else "detected")
+    assert statuses["unsure"] == "detected"
+
+
+async def test_removing_folder_exclusion_reopens_colliding_confirmed_paths(shield):
+    from nodvard_deck_ext_shield.models import FindingRecord
+
+    defender, stored = shield
+    async with defender._ctx.db.session() as session:
+        for finding_id, suffix in (("a", b"\xff"), ("b", b"\xfe")):
+            row = await session.get(FindingRecord, finding_id)
+            row.path = f"{BIN}/file-\ufffd"
+            row.path_bytes = BIN.encode() + b"/file-" + suffix
+    stored["exclude_paths"] = [BIN]
+    await defender.sync_excluded_findings()
+    assert {key: value for key, value in (await _status(defender)).items() if key in {"a", "b"}} == {
+        "a": "ignored", "b": "ignored",
+    }
+    stored["exclude_paths"] = []
+    await defender.sync_excluded_findings()
+    statuses = await _status(defender)
+    assert statuses["a"] == statuses["b"] == "detected"
+
+
 async def test_parent_folder_with_findings_only_in_a_child_can_be_excluded(shield):
     defender, stored = shield
     async with defender._ctx.db.session() as session:
         from nodvard_deck_ext_shield.models import FindingRecord
 
         (await session.get(FindingRecord, "a")).path = f"{BIN}/sub/40990.zip"
-    assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 3)
+    assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 3, 0)
     assert (await _status(defender))["a"] == "ignored"
     assert stored["exclude_paths"] == ["/srv/medien", BIN]
 
 
 async def test_closes_findings_below_the_folder_and_adds_it_to_the_exclusions(shield):
     defender, stored = shield
-    assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 3)
+    assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 3, 0)
     assert await _status(defender) == {"a": "ignored", "b": "ignored", "c": "detected", "d": "ignored", "e": "detected", "f": "detected"}
     assert stored["exclude_paths"] == ["/srv/medien", BIN]
     assert stored["auto_quarantine"] is True
@@ -145,7 +193,7 @@ async def test_old_file_finding_at_the_folder_path_stays_open(shield, has_child_
             (await session.get(FindingRecord, "b")).status = "ignored"
 
     if has_child_finding:
-        assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 2)
+        assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 2, 0)
         assert (await _status(defender))["b"] == "ignored"
         assert stored["exclude_paths"] == ["/srv/medien", BIN]
     else:
@@ -238,7 +286,7 @@ async def test_folder_actions_close_distributed_findings_on_every_server(shield)
         ))
 
     for folder in folders:
-        assert await defender.exclude_folder_for_findings("h1", folder) == (folder, 3)
+        assert await defender.exclude_folder_for_findings("h1", folder) == (folder, 3, 0)
     status = await _status_all(defender)
     for i in range(len(folders)):
         assert status[f"bulk-{i}-direct"] == status[f"bulk-{i}-sub"] == "ignored"
@@ -251,7 +299,7 @@ async def test_folder_actions_close_distributed_findings_on_every_server(shield)
 async def test_a_folder_already_excluded_is_not_added_twice(shield):
     defender, stored = shield
     stored["exclude_paths"] = [BIN + "/"]
-    assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 3)
+    assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 3, 0)
     assert stored["exclude_paths"] == [BIN + "/"]
 
 
@@ -260,7 +308,7 @@ async def test_folder_action_closes_reopened_findings_inside_an_excluded_parent(
     stored["exclude_paths"] = ["/usr/share"]
     await defender.sync_excluded_findings()
     assert await defender.reopen("a") == (True, "")
-    assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 1)
+    assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 1, 0)
     assert (await _status_all(defender))["a"] == "ignored"
 
 
@@ -1041,7 +1089,7 @@ async def test_system_folders_and_their_first_level_are_refused(shield, folder):
 
 async def test_the_folder_from_the_user_report_is_still_accepted(shield):
     defender, stored = shield
-    assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 3)
+    assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 3, 0)
     assert stored["stat"]["argv"] == ["env", "LC_ALL=C", "stat", "-c", "%a %u %F", "--", *CHAIN]
 
 
@@ -1155,7 +1203,7 @@ async def test_the_count_only_includes_findings_closed_by_this_call(shield, monk
             yield s
 
     monkeypatch.setattr(defender._ctx.db, "session", session)
-    assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 2)
+    assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 2, 0)
 
 
 async def test_reopen_folder_reopens_every_finding_the_exclusion_closed(shield):
@@ -1186,7 +1234,7 @@ async def _assert_open_counts(defender, monkeypatch):
     monkeypatch.setattr(defender, "target_hosts", AsyncMock(return_value=hosts))
     monkeypatch.setattr(defender, "host_status", AsyncMock(return_value={}))
     rows = await defender.list_findings(status="detected")
-    overview = await defender.overview()
+    overview = await defender.overview(show_output=True)
     assert overview["summary"]["open_threats"] == len(rows)
     assert {h["host_id"]: h["open_findings"] for h in overview["hosts"]} == {
         h.id: sum(row["host_id"] == h.id for row in rows) for h in hosts
@@ -1202,7 +1250,7 @@ async def test_click_counts_findings_when_the_settings_hook_already_closed_them(
         await instance.on_settings_changed(ctx, await ctx.settings.get())
 
     monkeypatch.setattr(defender._ctx.settings, "update", save)
-    assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 3)
+    assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 3, 0)
     assert (await _status_all(defender))["d"] == "ignored"
 
 
@@ -1343,7 +1391,7 @@ async def test_a_mount_below_the_folder_blocks_the_exclusion(shield, sub):
 async def test_a_mount_beside_or_at_the_folder_does_not_block(shield):
     defender, stored = shield
     stored["stat"]["mounts"] = _mounted(BIN + "-alt") + _mounted(BIN)
-    assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 3)
+    assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 3, 0)
 
 
 @pytest.mark.parametrize("code,out", [(1, MOUNTINFO), (0, "")])
@@ -1444,18 +1492,26 @@ async def test_removing_an_exclusion_during_the_folder_action_keeps_findings_ope
     monkeypatch.setattr(defender._ctx.settings, "get", settings)
     action = asyncio.create_task(defender.exclude_folder_for_findings("h1", BIN))
     read = asyncio.create_task(stale_read.wait())
+    tasks = [action, read]
     try:
         await asyncio.wait((action, read), return_when=asyncio.FIRST_COMPLETED, timeout=5)
         assert action.done() or read.done()
         stored["exclude_paths"] = []
-        await instance.on_settings_changed(ctx, await get())
+        removal = asyncio.create_task(instance.on_settings_changed(ctx, await get()))
+        tasks.append(removal)
+        if defender._exclusions_lock.locked():
+            proceed.set()
+        await asyncio.wait_for(removal, timeout=5)
         proceed.set()
-        await action
-        assert (await _status_all(defender))["a"] == "detected"
+        await asyncio.wait_for(action, timeout=5)
+        assert stored["exclude_paths"] == []
+        assert await _status_all(defender) == dict.fromkeys("abcdef", "detected")
+        assert all("ausgenommen" not in (row["note"] or "") for row in await defender.list_findings())
+        await _assert_open_counts(defender, monkeypatch)
     finally:
-        for task in (action, read):
+        for task in tasks:
             task.cancel()
-        await asyncio.gather(action, read, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def test_failed_quarantine_keeps_the_folder_exclusion_reversible(shield, extension, monkeypatch):
@@ -1535,12 +1591,258 @@ async def test_start_applies_a_saved_exclusion(shield, extension, monkeypatch, r
         assert status["a"] == status["d"] == "ignored"
 
 
-async def _add_scan(defender, status):
+async def _add_scan(defender, status, *, kind="quick", host_id="h1"):
     from nodvard_deck_ext_shield.models import ScanRecord
 
     async with defender._ctx.db.session() as session:
-        session.add(ScanRecord(id="scan", host_id="h1", host_name="h1", kind="quick", paths=[BIN], trigger="manual",
+        session.add(ScanRecord(id="scan", host_id=host_id, host_name=host_id, kind=kind, paths=[BIN], trigger="manual",
                                status=status, infected=int(status == "infected"), started_at=datetime.now(UTC)))
+
+
+@pytest.mark.parametrize(
+    "hint", ["ABORTED_NOTE", "UNRELIABLE_NOTE", "REALTIME_UNCHECKED", "REALTIME_OUTSIDE"],
+)
+@pytest.mark.parametrize("all_unchecked", [False, True])
+async def test_folder_action_counts_unchecked_findings_on_all_servers(shield, hint, all_unchecked):
+    from nodvard_deck_ext_shield import defender as module
+    from nodvard_deck_ext_shield.models import FindingRecord
+
+    defender, _ = shield
+    async with defender._ctx.db.session() as session:
+        for key in ("a", "b", "c", "d"):
+            if all_unchecked or key != "b":
+                (await session.get(FindingRecord, key)).note = getattr(module, hint)
+        (await session.get(FindingRecord, "e")).status = "quarantined"
+        (await session.get(FindingRecord, "e")).path = f"{BIN}/quarantined.bin"
+        (await session.get(FindingRecord, "e")).note = getattr(module, hint)
+
+    unchecked = 0 if hint == "REALTIME_OUTSIDE" else 3 if all_unchecked else 2
+    assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 3 - unchecked, unchecked)
+    assert (await defender.finding("a"))["status"] == ("detected" if unchecked else "ignored")
+    assert (await defender.finding("d"))["status"] == ("detected" if unchecked else "ignored")
+
+
+async def test_folder_action_keeps_a_daemon_finding_the_fallback_did_not_confirm(shield):
+    from nodvard_deck_ext_shield import antivirus as av
+    from nodvard_deck_ext_shield import defender as module
+    from nodvard_deck_ext_shield.models import FindingRecord
+
+    mark = "@@scan-rc-0123456789abcdef="
+    output = (
+        f"{BIN}/40990.zip: Eicar-Signature FOUND\n@@scan-retry-0123456789abcdef\n"
+        f"Scanned files: 1\nInfected files: 0\n{mark}0\n"
+    )
+    parsed = av.parse_scan_output(output, mark, [BIN])
+    assert parsed.unreliable and not parsed.aborted
+    note = module._unsure_note(parsed)
+    assert note.startswith(av.CLAMD_UNCONFIRMED_HINT)
+    defender, _ = shield
+    async with defender._ctx.db.session() as session:
+        (await session.get(FindingRecord, "a")).note = note
+    assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 2, 1)
+    assert (await defender.finding("a"))["status"] == "detected"
+
+
+async def _record_confirmed_finding(defender, monkeypatch, path, *, host_id="h1"):
+    from nodvard_deck_ext_shield import antivirus as av
+
+    host = await defender._ctx.hosts.get(host_id)
+    host.name = host.display_name = host_id
+    for name, method in (("audit", "log"), ("notify", "send"), ("ws", "broadcast")):
+        monkeypatch.setattr(defender._ctx, name, SimpleNamespace(**{method: AsyncMock()}), raising=False)
+    await _add_scan(defender, "running", host_id=host_id)
+    parsed = av.ScanResult(status="infected", infected=1, findings=[(path, "Confirmed.Signature")])
+    await defender._record_scan(host, "scan", "quick", parsed, "", 0, await defender._settings())
+
+
+@pytest.mark.parametrize("auto_quarantine", [False, True])
+async def test_rescan_handles_a_file_at_an_excluded_folder_path(shield, monkeypatch, auto_quarantine):
+    from nodvard_deck_ext_shield import antivirus as av
+    from nodvard_deck_ext_shield.defender import UNRELIABLE_NOTE
+    from nodvard_deck_ext_shield.models import FindingRecord
+
+    defender, stored = shield
+    stored["auto_quarantine"] = auto_quarantine
+
+    async def run(_host, _command, *, timeout_s, before_send):
+        await before_send()
+        return SimpleNamespace(exit_code=0, stdout="@@mode=644", stderr="")
+
+    remote = AsyncMock(side_effect=run)
+    monkeypatch.setattr(defender._ctx.exec, "run", remote, raising=False)
+    async with defender._ctx.db.session() as session:
+        row = await session.get(FindingRecord, "d")
+        row.path, row.note = BIN, UNRELIABLE_NOTE
+
+    assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 2, 0)
+    assert (await defender.finding("d"))["status"] == "detected"
+    await _record_confirmed_finding(defender, monkeypatch, BIN, host_id="h2")
+
+    row = await defender.finding("d")
+    assert (row["note"], row["scan_id"]) == (None, "scan")
+    if auto_quarantine:
+        assert row["status"] == "quarantined"
+        assert row["quarantine_path"] == f"{av.QUARANTINE_DIR}/{av.quarantine_name('d', BIN)}"
+        remote.assert_awaited_once()
+        assert remote.await_args.args[0].id == "h2"
+    else:
+        assert row["status"] == "detected"
+        remote.assert_not_awaited()
+    defender._ctx.notify.send.assert_awaited_once()
+
+
+@pytest.mark.parametrize("hint", ["UNRELIABLE_NOTE", "REALTIME_UNCHECKED", "SCAN_CLAMD_INCOMPLETE_MESSAGE"])
+async def test_confirmed_rescan_allows_excluding_the_folder_again(shield, monkeypatch, hint):
+    from nodvard_deck_ext_shield import antivirus as av
+    from nodvard_deck_ext_shield import defender as module
+    from nodvard_deck_ext_shield.models import FindingRecord
+
+    defender, stored = shield
+    stored["auto_quarantine"] = False
+    async with defender._ctx.db.session() as session:
+        (await session.get(FindingRecord, "a")).note = getattr(module, hint, None) or getattr(av, hint)
+    assert (await defender.exclude_folder_for_findings("h1", BIN))[2] == 1
+    await defender._ctx.settings.update("exclude_paths", lambda current: [folder for folder in current if folder != BIN])
+    await _record_confirmed_finding(defender, monkeypatch, f"{BIN}/40990.zip")
+    assert (await defender.finding("a"))["note"] is None
+    assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 3, 0)
+
+
+async def test_other_exclusion_preserves_the_decision_to_reopen_an_unchecked_finding(shield, monkeypatch):
+    from nodvard_deck_ext_shield.defender import UNRELIABLE_NOTE
+    from nodvard_deck_ext_shield.models import FindingRecord
+
+    defender, stored = shield
+    stored["auto_quarantine"] = False
+    async with defender._ctx.db.session() as session:
+        (await session.get(FindingRecord, "a")).note = UNRELIABLE_NOTE
+    await defender.exclude_folder_for_findings("h1", BIN)
+    assert await defender.ignore("a")
+    assert await defender.reopen("a") == (True, "")
+    await defender._ctx.settings.update("exclude_paths", lambda current: [*current, "/srv/upload"])
+    await _record_confirmed_finding(defender, monkeypatch, f"{BIN}/40990.zip")
+    assert (await defender.finding("a"))["status"] == "detected"
+
+
+@pytest.mark.parametrize("includes_scan_hint", [False, True])
+async def test_closing_a_confirmed_finding_keeps_the_quarantine_failure(shield, monkeypatch, includes_scan_hint):
+    from nodvard_deck_ext_shield.antivirus import SCAN_ROOT_UNAVAILABLE_MESSAGE
+    from nodvard_deck_ext_shield.defender import ABORTED_NOTE, FOLDER_EXCLUDED_NOTE
+    from nodvard_deck_ext_shield.models import FindingRecord
+
+    defender, _ = shield
+    error = "Quarantäne fehlgeschlagen: Auf dem Server fehlt der Quarantäneordner."
+    if includes_scan_hint:
+        error = f"{error} {SCAN_ROOT_UNAVAILABLE_MESSAGE}"
+    async with defender._ctx.db.session() as session:
+        (await session.get(FindingRecord, "a")).note = f"{ABORTED_NOTE}\n\n{error}"
+    await defender.exclude_folder_for_findings("h1", BIN)
+    await _record_confirmed_finding(defender, monkeypatch, f"{BIN}/40990.zip")
+    row = await defender.finding("a")
+    assert (row["status"], row["note"]) == ("ignored", f"{error}\n{FOLDER_EXCLUDED_NOTE.format(folder=BIN)}")
+    assert await defender.reopen("a") == (True, "")
+    assert (await defender.finding("a"))["note"] == error
+
+
+async def test_exclusion_counts_unchecked_findings_recorded_while_saving(shield, monkeypatch):
+    from nodvard_deck_ext_shield import antivirus as av
+
+    defender, _ = shield
+    host = await defender._ctx.hosts.get("h1")
+    host.name = host.display_name = "h1"
+    for name, method in (("audit", "log"), ("notify", "send"), ("ws", "broadcast")):
+        monkeypatch.setattr(defender._ctx, name, SimpleNamespace(**{method: AsyncMock()}), raising=False)
+    await _add_scan(defender, "running")
+    output = f"{BIN}/new.zip: Test.Signature FOUND\n"
+    parsed = av.parse_scan_output(output, "@@scan-rc-0123456789abcdef=", [BIN])
+    update = defender._ctx.settings.update
+
+    async def update_during_scan(key, transform):
+        await update(key, transform)
+        await defender._record_scan(host, "scan", "quick", parsed, output, 0, {})
+
+    monkeypatch.setattr(defender._ctx.settings, "update", update_during_scan)
+    assert await defender.exclude_folder_for_findings("h1", BIN) == (BIN, 3, 1)
+
+
+async def test_exclusion_counts_unchecked_findings_recorded_during_audit(shield, monkeypatch):
+    from nodvard_deck_ext_shield import antivirus as av
+    from nodvard_deck_ext_shield.defender_api import build_routers
+
+    defender, _ = shield
+    ctx = defender._ctx
+    host = await ctx.hosts.get("h1")
+    host.name = host.display_name = "h1"
+    await _add_scan(defender, "running")
+    output = f"{BIN}/new.zip: Test.Signature FOUND\n"
+    parsed = av.parse_scan_output(output, "@@scan-rc-0123456789abcdef=", [BIN])
+
+    async def audit(*, action, **_kwargs):
+        if action == "shield.folder_excluded":
+            await defender._record_scan(host, "scan", "quick", parsed, output, 0, {})
+
+    monkeypatch.setattr(ctx, "api", SimpleNamespace(
+        current_actor=lambda: Actor.user("u1", "admin"), require_permission=lambda _permission: lambda: None,
+    ), raising=False)
+    monkeypatch.setattr(ctx, "audit", SimpleNamespace(log=audit), raising=False)
+    monkeypatch.setattr(ctx, "notify", SimpleNamespace(send=AsyncMock()), raising=False)
+    monkeypatch.setattr(ctx, "ws", SimpleNamespace(broadcast=AsyncMock()), raising=False)
+    app = FastAPI()
+    _, manage = build_routers(ctx, defender)
+    app.include_router(manage)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/defender/findings/exclude-folder", json={
+            "host_id": "h1", "folder": BIN, "all_servers": True,
+        })
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "folder": BIN, "closed": 3, "unchecked": 1}
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+@pytest.mark.parametrize("reopened", [False, True])
+@pytest.mark.parametrize("hint", ["ABORTED_NOTE", "UNRELIABLE_NOTE", "REALTIME_UNCHECKED"])
+async def test_confirmed_scan_applies_the_folder_exclusion_to_an_unchecked_finding(
+    shield, monkeypatch, confirmed, reopened, hint,
+):
+    from nodvard_deck_ext_shield import antivirus as av
+    from nodvard_deck_ext_shield import defender as module
+    from nodvard_deck_ext_shield.models import FindingRecord
+
+    defender, stored = shield
+    host = await defender._ctx.hosts.get("h1")
+    host.name = host.display_name = "h1"
+    async with defender._ctx.db.session() as session:
+        row = await session.get(FindingRecord, "a")
+        row.path = "/usr/share/adaptixc2/extenders/beacon_agent/objects_tcp/stub.x64.bin"
+        row.note = getattr(module, hint)
+    folder = "/usr/share/adaptixc2/extenders"
+    assert await defender.exclude_folder_for_findings("h1", folder) == (folder, 0, 1)
+    if reopened:
+        async with defender._ctx.db.session() as session:
+            (await session.get(FindingRecord, "a")).reopened_while_excluded = True
+    path = (await defender.finding("a"))["path"]
+    for name, method in (("audit", "log"), ("notify", "send"), ("ws", "broadcast")):
+        monkeypatch.setattr(defender._ctx, name, SimpleNamespace(**{method: AsyncMock()}), raising=False)
+    quarantine = AsyncMock()
+    monkeypatch.setattr(defender, "quarantine", quarantine)
+    await _add_scan(defender, "running")
+    parsed = av.ScanResult(
+        status="infected", infected=1, findings=[(path, "Confirmed.Signature")],
+        unreliable=not confirmed, paths_unsure=not confirmed,
+    )
+    await defender._record_scan(host, "scan", "quick", parsed, "", 0, dict(stored))
+
+    row = await defender.finding("a")
+    assert row["status"] == ("ignored" if confirmed and not reopened else "detected")
+    assert row["scan_id"] == "scan"
+    if confirmed and not reopened:
+        assert row["note"] == module.FOLDER_EXCLUDED_NOTE.format(folder=folder)
+        assert row["signature"] == "Confirmed.Signature"
+        assert row["status_changed_at"] is not None
+        assert await defender.reopen_folder("h1", folder) == 1
+    quarantine.assert_not_awaited()
 
 
 @pytest.mark.parametrize("existing", [False, True])
@@ -1574,12 +1876,12 @@ async def test_unsure_scan_path_in_an_excluded_folder_stays_detected(shield, mon
     assert finding["note"] == UNRELIABLE_NOTE
     async with defender._ctx.db.session() as session:
         assert (await session.get(ScanRecord, "scan")).status == "infected"
-    assert (await defender.overview())["hosts"][0]["last_scan_outcome"] == "open"
+    assert (await defender.overview(show_output=True))["hosts"][0]["last_scan_outcome"] == "open"
 
 
 @pytest.mark.parametrize("when", ["start", "settings", "reapply"])
 @pytest.mark.parametrize("hint", [
-    "UNRELIABLE_NOTE", "ABORTED_NOTE", "REALTIME_LOG_BROKEN", "REALTIME_UNCHECKED", "REALTIME_OUTSIDE",
+    "UNRELIABLE_NOTE", "ABORTED_NOTE", "REALTIME_LOG_BROKEN", "REALTIME_UNCHECKED",
 ])
 async def test_exclusion_sync_keeps_unsure_findings_open(shield, extension, monkeypatch, when, hint):
     from nodvard_deck_ext_shield import defender as module
@@ -1665,7 +1967,7 @@ async def test_scan_respects_a_new_exclusion_and_keeps_its_history(shield, exten
 
 
 @pytest.mark.parametrize("save_exclusion", [False, True])
-async def test_auto_quarantine_checks_exclusions_after_connecting(shield, extension, monkeypatch, save_exclusion):
+async def test_auto_quarantine_checks_exclusions_after_connecting(shield, extension, monkeypatch, save_exclusion, db_session):
     from exec_gate_helpers import ReadingExec
 
     defender, stored = shield
@@ -1674,14 +1976,16 @@ async def test_auto_quarantine_checks_exclusions_after_connecting(shield, extens
     host.os_family = "linux"
     connecting = asyncio.Event()
     connected = asyncio.Event()
-    remote = AsyncMock(return_value=SimpleNamespace(exit_status=0, stdout="", stderr=""))
+    channel = SimpleNamespace(write=MagicMock(), write_eof=MagicMock())
+    process = SimpleNamespace(wait=AsyncMock(return_value=SimpleNamespace(exit_status=0, stdout="", stderr="")))
+    remote = AsyncMock(return_value=(channel, process))
     audit = AsyncMock()
     executor = ReadingExec(ext_id="shield")
 
     async def connect(_host):
         connecting.set()
         await connected.wait()
-        return SimpleNamespace(run=remote)
+        return SimpleNamespace(create_session=remote)
 
     monkeypatch.setattr(executor, "_connection", connect)
     monkeypatch.setattr(defender._ctx, "exec", executor)
@@ -1698,10 +2002,12 @@ async def test_auto_quarantine_checks_exclusions_after_connecting(shield, extens
         row = await defender.finding("a")
         if save_exclusion:
             remote.assert_not_awaited()
+            process.wait.assert_not_awaited()
             audit.assert_not_awaited()
             assert not ok and row["status"] == "ignored" and "ausgenommen" in row["note"]
         else:
             remote.assert_awaited_once()
+            process.wait.assert_awaited_once()
             audit.assert_awaited_once()
             assert ok and row["status"] == "quarantined"
     finally:
@@ -1766,10 +2072,10 @@ async def test_overview_distinguishes_excluded_findings_from_manually_ignored_on
     else:
         stored["exclude_paths"] = [BIN]
         await instance.on_settings_changed(ctx, dict(stored))
-    assert (await defender.overview())["hosts"][0]["last_scan_outcome"] == "excluded"
+    assert (await defender.overview(show_output=True))["hosts"][0]["last_scan_outcome"] == "excluded"
     assert await defender.reopen("a") == (True, "")
     assert await defender.ignore("a")
-    assert (await defender.overview())["hosts"][0]["last_scan_outcome"] == "accepted"
+    assert (await defender.overview(show_output=True))["hosts"][0]["last_scan_outcome"] == "accepted"
 
 
 async def test_global_settings_changes_leave_pentest_exclusions_closed(shield, extension, monkeypatch):
@@ -1855,37 +2161,70 @@ async def test_quarantine_follow_up_preserves_a_global_exclusion(shield, extensi
     assert (row["status"], row["note"]) == ("detected", expected)
 
 
-@pytest.mark.parametrize("existing", [False, True])
-async def test_a_finding_outside_the_watcher_stays_open_in_an_excluded_folder(shield, monkeypatch, existing):
+@pytest.mark.parametrize("existing_status", [None, "ignored", "detected"])
+@pytest.mark.parametrize("stored_quarantine_setting", [False, True])
+async def test_a_finding_outside_the_watcher_stays_open_after_restart(
+    shield, extension, monkeypatch, existing_status, stored_quarantine_setting,
+):
     from nodvard_deck_ext_shield import antivirus as av
-    from nodvard_deck_ext_shield.defender import REALTIME_OUTSIDE
+    from nodvard_deck_ext_shield.defender import Defender, REALTIME_OUTSIDE, REALTIME_UNCHECKED
     from nodvard_deck_ext_shield.models import FindingRecord
 
     defender, stored = shield
     host = await defender._ctx.hosts.get("h1")
     host.name = host.display_name = "h1"
-    path = "/srv/medien/neu.zip"
-    if existing:
+    folder = "/srv/medien/archiv"
+    stored["exclude_paths"] = [folder]
+    path = f"{folder}/neu.zip"
+    error = "Quarantäne fehlgeschlagen: Kein Platz."
+    if existing_status:
         async with defender._ctx.db.session() as session:
             session.add(FindingRecord(
                 id="old", host_id=host.id, host_name=host.name, path=path, signature="X",
-                status="ignored", detected_at=datetime.now(UTC),
+                status=existing_status, detected_at=datetime.now(UTC),
+                note=f"{REALTIME_UNCHECKED}\n\n{error}" if existing_status == "detected" else None,
             ))
     for name, method in (("audit", "log"), ("notify", "send"), ("ws", "broadcast")):
         monkeypatch.setattr(defender._ctx, name, SimpleNamespace(**{method: AsyncMock()}), raising=False)
     quarantine = AsyncMock()
     monkeypatch.setattr(defender, "quarantine", quarantine)
-    await _add_scan(defender, "running")
-    parsed = av.ScanResult(status="infected", infected=1, findings=[(path, "X")], outside_watch={path})
+    await _add_scan(defender, "running", kind="watch")
+    parsed = av.ScanResult(status="infected", infected=1, findings=[(path, "X")], confirmed_paths={path}, outside_watch={path})
     await defender._record_scan(host, "scan", "watch", parsed, "", 1, dict(stored))
     finding, = [row for row in await defender.list_findings() if row["scan_id"] == "scan"]
-    assert (finding["status"], finding["note"]) == ("detected", REALTIME_OUTSIDE)
+    assert finding["status"] == "detected"
     quarantine.assert_not_awaited()
     defender._ctx.notify.send.assert_awaited_once()
+
+    instance, ctx = extension
+
+    def close_background(coro, **_kwargs):
+        if asyncio.iscoroutine(coro):
+            coro.close()
+
+    ctx.spawn = close_background
+    monkeypatch.setattr(instance, "_resume_open_incidents", AsyncMock())
+    if not stored_quarantine_setting:
+        stored.pop("auto_quarantine")
+    defender = instance._defender = Defender(defender._ctx)
+
+    async def update(key, transform):
+        stored[key] = transform(stored.get(key))
+        await instance.on_settings_changed(ctx, dict(stored))
+
+    monkeypatch.setattr(defender._ctx.settings, "update", update)
+    await instance.on_start(ctx)
+    row = await defender.finding(finding["id"])
+    expected_note = f"{REALTIME_OUTSIDE}\n\n{error}" if existing_status == "detected" else REALTIME_OUTSIDE
+    assert (row["status"], row["note"]) == ("detected", expected_note)
+
+    assert await defender.exclude_folder_for_findings("h1", folder) == (folder, 1, 0)
+    assert (await defender.finding(finding["id"]))["status"] == "ignored"
 
 
 def test_exclusion_help_explains_what_happens_to_open_findings():
     schema = json.loads((SRC.parent / "settings.schema.json").read_text(encoding="utf-8"))
     description = schema["properties"]["exclude_paths"]["description"]
-    assert "offene Funde in diesen Ordnern auf allen Servern geschlossen" in description
+    assert "Funde mit bestätigten Pfaden in diesen Ordnern auf allen Servern geschlossen" in description
+    assert "Ungeprüfte Funde bleiben offen" in description
     assert "wieder geöffnet" in description

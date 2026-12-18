@@ -17,7 +17,10 @@ from nodvard_deck.services.extension_setup import (
     secrets_to_clear,
     tls_weakened,
 )
+from nodvard_sdk import HealthReport
 from sqlalchemy import select, update
+
+from extension_test_support import enable_module
 
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 PASSWORD = "correct-horse-battery"
@@ -36,7 +39,7 @@ async def _owner_with(client, db_session, test_settings, *ext_ids: str) -> dict:
     login = await client.post("/api/v1/auth/login", json={"username": "owner1", "password": PASSWORD})
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
     for ext_id in ext_ids:
-        assert (await client.post(f"/api/v1/extensions/{ext_id}/enable", headers=headers)).status_code == 200
+        assert (await enable_module(client, f"/api/v1/extensions/{ext_id}/enable", headers=headers)).status_code == 200
     return headers
 
 
@@ -750,13 +753,29 @@ def test_token_under_the_stored_name_counts_as_present():
 
 
 @pytest.mark.asyncio
-async def test_token_under_the_stored_name_is_scrubbed_from_test_errors(client, db_session, test_settings):
-    from nodvard_deck.api.v1.extension_settings import _known_secret_values
+async def test_token_under_the_stored_name_is_scrubbed_from_test_errors(client, db_session, test_settings, monkeypatch):
+    from nodvard_deck.ext.runtime import get_extension_runtime
 
     headers = await _owner_with(client, db_session, test_settings, "proxmox")
-    await _with_token_named(client, db_session, headers, "proxmox", " pve1")
-    values = {"connections": await _connections(db_session, "proxmox")}
-    assert await _known_secret_values(db_session, test_settings, "proxmox", values) == ["tok"]
+    name = " pve1"
+    token = "fixture-value"
+    await _seed_connection(db_session, "proxmox", {**CONN, "name": name})
+    stored = await client.post(
+        f"/api/v1/ext/proxmox/connections/{quote(name)}/token", json={"value": token}, headers=headers,
+    )
+    assert stored.status_code == 204, stored.text
+
+    async def failed_health(_ctx):
+        return HealthReport(healthy=False, message=f"Prüfmeldung: {token}")
+
+    loaded = get_extension_runtime().loaded["proxmox"]
+    monkeypatch.setattr(loaded.instance, "health", failed_health)
+    tested = await client.post("/api/v1/extensions/proxmox/test", headers=headers)
+
+    assert tested.status_code == 200, tested.text
+    assert tested.json()["ok"] is False
+    assert "Prüfmeldung: ***" in tested.json()["message"]
+    assert token not in tested.text
 
 
 def test_secret_slot_for_takes_only_labels_of_the_schema():

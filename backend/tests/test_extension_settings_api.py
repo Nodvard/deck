@@ -28,6 +28,21 @@ SCHEMA = {
 }
 
 
+@pytest.mark.parametrize("edition, name", [("deck", "Deck"), ("dock", "Dock")])
+def test_settings_schema_uses_edition_name(edition, name):
+    from nodvard_deck.api.v1.extension_settings import _display_schema
+
+    schema = {
+        "title": "Nodvard Deck",
+        "properties": {"token": {"description": "Zugriff für Deck", "default": "Deck"}},
+    }
+    assert _display_schema(schema, SimpleNamespace(edition=edition)) == {
+        "title": f"Nodvard {name}",
+        "properties": {"token": {"description": f"Zugriff für {name}", "default": "Deck"}},
+    }
+    assert schema["properties"]["token"]["description"] == "Zugriff für Deck"
+
+
 @pytest.fixture
 def demo_extension():
     runtime = get_extension_runtime()
@@ -62,6 +77,20 @@ async def test_settings_roundtrip_keeps_internal_keys(client, db_session, demo_e
         "label": "demo-token:pve2", "title": "API-Token", "description": None, "item": "pve2",
         "is_set": False, "optional": False, "target_revision": None,
     }]
+
+
+@pytest.mark.asyncio
+async def test_settings_reject_null_connection_items(client, db_session, demo_extension):
+    db_session.add(ExtensionRecord(
+        id="demo", version="1", api_version="0.1.0", state="disabled", settings={},
+    ))
+    await db_session.commit()
+    headers = await _owner(client)
+    endpoint = "/api/v1/extensions/demo/settings"
+    response = await client.put(endpoint, json={"values": {"connections": [None]}}, headers=headers)
+    assert response.status_code == 422, response.text
+    assert "connections[1]" in response.json()["detail"]
+    assert (await client.get(endpoint, headers=headers)).json()["values"] == {}
 
 
 @pytest.mark.asyncio
@@ -888,7 +917,12 @@ def test_every_minute_interval_of_the_shipped_extensions_offers_only_divisors_of
             assert spec["default"] in spec["enum"], key
             assert (spec["minimum"], spec["maximum"]) == (min(spec["enum"]), max(spec["enum"])), key
             assert set(spec["x-enum-labels"]) == {str(v) for v in spec["enum"]}, key
-    assert sorted(found) == ["shield.guard_interval_min", "shield.watch_interval_min", "system.warn_interval_min"]
+    assert sorted(found) == [
+        "shield.guard_interval_min",
+        "shield.watch_interval_min",
+        "system.warn_interval_min",
+        "system.warn_services_interval_min",
+    ]
 
 
 @pytest.mark.asyncio

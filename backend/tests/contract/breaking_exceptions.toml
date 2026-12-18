@@ -104,3 +104,31 @@ methode = "SDK"
 art = "sdk_verhalten_geaendert"
 ziel = "broadcast"
 begruendung = "Live-Nachrichten gehen nach einer Erweiterungsumbenennung nur noch an ext.<heutige Kennung>.<Kanal>. Die zusätzliche Zustellung unter alten Kennungen entfällt beim beschlossenen Abbau alter Namen vor 1.0; eine parallele Zustellung würde genau diesen Übergang weiter erhalten. Bereits offene Seiten müssen neu geladen werden, eigene umbenannte Erweiterungen müssen ihre Kacheln auf die heutige Kennung im Live-Kanal umstellen. Gespeicherte Kennungen und Daten bleiben erhalten."
+
+[[ausnahmen]]
+pfad = "nodvard_sdk.context.CapabilitiesHandle"
+methode = "SDK"
+art = "sdk_verhalten_geaendert"
+ziel = "provide"
+begruendung = "Anbieter brauchen notify.send für NotificationChannel und hosts.execute für ActionExecutor, CommandRunner, TerminalTarget, ScopedTerminalTarget und ConsoleTarget. Ohne diese Prüfung könnten Module ohne Freigabe senden oder Aktionen ausführen. Bestehende Pakete müssen die Rechte im Manifest ergänzen und erneut bestätigt werden."
+
+[[ausnahmen]]
+pfad = "nodvard_sdk.context.CapabilitiesHandle"
+methode = "SDK"
+art = "sdk_verhalten_geaendert"
+ziel = "query"
+begruendung = "Ohne notify.send erhält ein Aufrufer keine Push-Kanäle, auch über andere Protokolle derselben Implementierung. Sonst könnte er ohne eigenes Senderecht über eine Abhängigkeit senden. Betroffene Pakete müssen notify.send im Manifest ergänzen und bestätigen lassen."
+
+[[ausnahmen]]
+pfad = "/api/v1/extensions/{ext_id}/enable"
+methode = "POST"
+art = "api_verhalten_geaendert"
+ziel = "confirmed_permissions"
+begruendung = "Beim Einschalten mit offenen Modulrechten liefert die API ohne aktuelle Bestätigung 409. Eine Übergangslösung ohne Bestätigung würde weiterhin Rechte still erteilen. Clients lesen pending_permissions, zeigen die Liste zur Zustimmung an und senden sie als confirmed_permissions. Ohne offene Rechte bleibt der Body optional."
+
+[[ausnahmen]]
+pfad = "nodvard_sdk.manifest.ExtensionManifest"
+methode = "SDK"
+art = "sdk_verhalten_geaendert"
+ziel = "permissions"
+begruendung = "Einträge, deren Bereich nichts freigeben kann (net.outbound: ohne IP-Netz, etwa ein Hostname, oder ein leerer Bereich wie hosts.read:), stehen nicht mehr in permissions, sondern in ignored_permissions. Ältere Versionen haben sie angenommen, aber nie wirksam freigegeben; als Recht weitergereicht ließ net.outbound mit Hostname den Aufruf an eine IP-Adresse scheitern. Das Manifest lädt weiter, der Kern gewährt diese Einträge nie und warnt einmal. Eine Übergangslösung, die sie in permissions lässt, würde sie in Freigaben und Bestätigungen weitertragen. Betroffene Module sollen ein IP-Netz oder net.outbound ohne Bereich eintragen."

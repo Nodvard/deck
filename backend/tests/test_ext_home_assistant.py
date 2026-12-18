@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import importlib
 import json
 import logging
@@ -20,6 +21,8 @@ from nodvard_deck.services import extensions as extensions_service
 from nodvard_sdk import CertificateMismatch
 from nodvard_sdk.errors import PermissionDenied
 from sqlalchemy import select
+
+from extension_test_support import enable_module
 
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 
@@ -261,9 +264,34 @@ class _Http:
         self._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         self.calls: list[dict[str, Any]] = []
 
-    def stream(self, method: str, url: str, *, insecure_tls: bool = False, pinned_sha256: str | None = None, **kwargs: Any):
+    def stream(
+        self, method: str, url: str, *, insecure_tls: bool = False, pinned_sha256: str | None = None,
+        use_cookie_jar: bool = True, **kwargs: Any,
+    ):
         self.calls.append({"insecure_tls": insecure_tls, "pinned_sha256": pinned_sha256, **kwargs})
         return self._client.stream(method, url, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_transport_refuses_compressed_response_without_reading_it():
+    read = False
+    requests = []
+
+    async def body():
+        nonlocal read
+        read = True
+        yield gzip.compress(b"{}")
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, headers={"Content-Encoding": "gzip"}, content=body())
+
+    http = _Http(respond)
+    async with http._client:
+        with pytest.raises(transport.HaError, match="komprimierte Antwort"):
+            await transport.get(http, f"{BASE}/api/", service="Home Assistant")
+    assert [request.headers["Accept-Encoding"] for request in requests] == ["identity"]
+    assert not read
 
 
 @pytest.mark.asyncio
@@ -300,7 +328,7 @@ async def test_transport_gives_up_after_the_total_time_limit():
 async def test_transport_passes_the_tls_choice_and_returns_other_status_codes():
     http = _Http(lambda request: httpx.Response(503, content=b"nope"))
     reply = await transport.get(http, "https://ha.example.com/api/", service="x", insecure_tls=True)
-    assert (reply.status_code, reply.body) == (503, b"nope")
+    assert (reply.status_code, reply.body) == (503, b"")
     assert http.calls[0]["insecure_tls"] is True and http.calls[0]["pinned_sha256"] is None
 
     # Mit Fingerabdruck geht nur er hinaus, nie zusammen mit dem Schalter (ctx.http lehnt beides zusammen ab).
@@ -426,13 +454,18 @@ async def _enable(client, db_session, test_settings) -> tuple[dict, FakeHa]:
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     headers = await _login(client)
-    enabled = await client.post(f"/api/v1/extensions/{EXT}/enable", headers=headers)
+    enabled = await enable_module(client, f"/api/v1/extensions/{EXT}/enable", headers=headers)
     assert enabled.status_code == 200, enabled.text
 
     fake = FakeHa()
     http = get_extension_runtime().loaded[EXT].ctx.http
-    http._client = httpx.AsyncClient(transport=httpx.MockTransport(fake.handler))
-    http._insecure_client = httpx.AsyncClient(transport=httpx.MockTransport(fake.insecure_handler))
+    for insecure_tls, handler in ((False, fake.handler), (True, fake.insecure_handler)):
+        for use_cookie_jar in (False, True):
+            http_client = http._client_for(
+                url=BASE, insecure_tls=insecure_tls, pinned_sha256=None, use_cookie_jar=use_cookie_jar,
+            )
+            await http_client._transport.aclose()
+            http_client._transport = httpx.MockTransport(handler)
     # Ein Client mit gemerktem Fingerabdruck wird je Fingerabdruck gebaut; hier steht der Nachbau schon bereit.
     http._pinned_clients[bytes.fromhex(PIN.replace(":", ""))] = httpx.AsyncClient(transport=httpx.MockTransport(fake.pinned_handler))
     return headers, fake
@@ -778,6 +811,29 @@ async def test_wrong_token_is_rejected_by_the_server_and_shown_as_auth_failed(cl
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403])
+async def test_compressed_auth_error_still_pauses_refresh(client, db_session, test_settings, status):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    read = False
+
+    async def body():
+        nonlocal read
+        read = True
+        yield gzip.compress(b"{}")
+
+    fake.overrides["/api/config"] = lambda request: httpx.Response(
+        status, headers={"Content-Encoding": "gzip"}, content=body(),
+    )
+
+    for query in ("", "?refresh=true"):
+        connection = _only(await _overview(client, headers, query))
+        assert connection["state"] == "auth_failed"
+    assert fake.paths() == ["/api/config"]
+    assert not read
+
+
+@pytest.mark.asyncio
 async def test_a_rejected_token_is_not_asked_again_for_half_an_hour(client, db_session, test_settings):
     assert ha_service.AUTH_FAILED_TTL_S == 1800.0
     headers, fake = await _enable(client, db_session, test_settings)
@@ -856,6 +912,32 @@ async def test_a_new_token_in_the_vault_is_used_at_once(client, db_session, test
     await _set_token(client, headers, "neu-neu-0000")
     assert _only(await _overview(client, headers))["state"] == "ok"
     assert fake.requests[-1].headers["Authorization"] == "Bearer neu-neu-0000"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owned", [True, False])
+async def test_replacing_token_in_central_vault_clears_last_test(client, db_session, test_settings, owned):
+    headers, _ = await _enable(client, db_session, test_settings)
+    label = "home-assistant-token:ha"
+    await _configure(client, headers, _connection(), token=TOKEN if owned else None)
+    if not owned:
+        created = await client.post("/api/v1/secrets", headers=headers, json={"label": label, "kind": "generic", "value": TOKEN})
+        assert created.status_code == 201, created.text
+    extension_url = f"/api/v1/extensions/{EXT}"
+    tested = await client.post(f"{extension_url}/test", headers=headers)
+    assert tested.status_code == 200 and tested.json()["ok"] is True
+    assert (await client.get(extension_url, headers=headers)).json()["last_test"]["ok"] is True
+    vault_items = await client.get("/api/v1/secrets", headers=headers)
+    item = next(item for item in vault_items.json() if item["label"] == label)
+
+    replaced = await client.put(
+        f"/api/v1/secrets/{item['id']}/value",
+        headers=headers,
+        json={"current_password": "correct-horse-battery", "value": "neu-neu-0000"},
+    )
+
+    assert replaced.status_code == 204, replaced.text
+    assert (await client.get(extension_url, headers=headers)).json()["last_test"] is None
 
 
 @pytest.mark.asyncio
@@ -1022,7 +1104,7 @@ async def test_answers_that_are_not_home_assistant(client, db_session, test_sett
         assert "Führt die Adresse wirklich zu Home Assistant?" in connection["message"]
 
     del fake.overrides["/api/config"]
-    for body in ('{"states": []}', "<html>", "7", "null"):
+    for body in ('{"states": []}', "<html>", "7", "null", "[null]"):
         service.clear()
         fake.overrides["/api/states"] = lambda request, body=body: httpx.Response(200, text=body)
         connection = _only(await _overview(client, headers))
@@ -1095,7 +1177,7 @@ async def test_a_fingerprint_goes_into_the_call_instead_of_the_switch(client, db
     assert fake.insecure_requests == [], "mit Fingerabdruck wird nie ungeprueft verbunden, auch wenn der Schalter an ist"
     health = await _health()
     assert health.healthy is True
-    assert [r.url.path for r in fake.pinned_requests][-1] == "/api/"
+    assert [r.url.path for r in fake.pinned_requests] == ["/api/config", "/api/states", "/api/", "/api/states"]
 
 
 @pytest.mark.asyncio
@@ -1379,12 +1461,14 @@ async def test_openapi_of_the_running_app_lists_the_route_with_its_model(client,
 
 
 @pytest.mark.asyncio
-async def test_testing_the_connection_checks_every_connection_with_the_api_root(client, db_session, test_settings):
+async def test_testing_the_connection_checks_every_connection_with_the_api_root_and_states(client, db_session, test_settings):
     headers, fake = await _enable(client, db_session, test_settings)
     await _configure(client, headers, _connection("eins"), _connection("zwei", url="http://zwei.example.com:8123"))
     health = await _health()
     assert health.healthy is True and health.message == "eins: in Ordnung; zwei: in Ordnung"
-    assert sorted(fake.paths()) == ["/api/", "/api/"], "nur die Erreichbarkeit und das Token, keine Listen"
+    assert sorted(fake.paths()) == ["/api/", "/api/", "/api/states", "/api/states"]
+    for host in ("ha.example.com", "zwei.example.com"):
+        assert [r.url.path for r in fake.requests if r.url.host == host] == ["/api/", "/api/states"]
     assert {r.headers["Authorization"] for r in fake.requests} == {f"Bearer {TOKEN}"}
     assert health.details == {"eins": {"healthy": True}, "zwei": {"healthy": True}}
 
@@ -1393,6 +1477,176 @@ async def test_testing_the_connection_checks_every_connection_with_the_api_root(
     assert tested.status_code == 200, tested.text
     assert tested.json()["ok"] is True and tested.json()["message"] == "Alle 2 Verbindungen funktionieren."
     assert TOKEN not in tested.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("insecure", [False, True])
+async def test_connection_test_does_not_reuse_response_cookies(client, db_session, test_settings, insecure):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection(url="https://ha.example.com", insecure=insecure))
+    fake.overrides["/api/"] = lambda request: httpx.Response(
+        200, json=fake.root, headers={"Set-Cookie": "theme=dark; Path=/"},
+    )
+
+    tested = await client.post(f"/api/v1/extensions/{EXT}/test", headers=headers)
+
+    assert tested.status_code == 200 and tested.json()["ok"] is True
+    assert fake.paths() == ["/api/", "/api/states"]
+    assert all("Cookie" not in request.headers for request in fake.requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["adresse-und-token", "nur-token", "nur-einstellungen"])
+async def test_connection_test_does_not_save_a_result_after_configuration_changed(
+    client, db_session, test_settings, change,
+):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def states(request: httpx.Request) -> httpx.Response:
+        entered.set()
+        await finish.wait()
+        return httpx.Response(200, json=[])
+
+    fake.overrides["/api/states"] = states
+    url = f"/api/v1/extensions/{EXT}"
+    pending = asyncio.create_task(client.post(f"{url}/test", headers=headers))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        if change == "adresse-und-token":
+            await _configure(client, headers, _connection(url="https://neu.example.com"), token=None)
+        if change == "nur-einstellungen":
+            await _configure(client, headers, _connection(entities=["sensor.neu"]), token=None)
+        else:
+            await _set_token(client, headers, TOKEN + "x")
+    finally:
+        finish.set()
+        tested = await asyncio.wait_for(pending, 3)
+
+    assert tested.status_code == 200 and tested.json()["ok"] is True
+    row = await client.get(url, headers=headers)
+    assert row.status_code == 200
+    assert row.json()["last_test"] is None
+
+
+@pytest.mark.asyncio
+async def test_connection_test_reports_forbidden_without_reading_the_body(client, db_session, test_settings):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    read_body = False
+
+    async def body():
+        nonlocal read_body
+        read_body = True
+        async with asyncio.timeout(0):
+            await asyncio.sleep(0)
+        yield b"Forbidden"
+
+    fake.overrides["/api/states"] = lambda request: httpx.Response(403, content=body())
+
+    tested = await client.post(f"/api/v1/extensions/{EXT}/test", headers=headers)
+
+    assert tested.status_code == 200 and tested.json()["ok"] is False
+    assert "kann die Entitäten nicht lesen (HTTP 403)" in tested.json()["message"]
+    assert read_body is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body", "fragments"),
+    [
+        (401, TOKEN, ("Entitäten", "nicht lesen (HTTP 401)", "Benutzerrechte", "Proxy")),
+        (403, TOKEN, ("Entitäten", "nicht lesen (HTTP 403)", "Benutzerrechte", "Proxy")),
+        (404, TOKEN, ("Entitäten", "/api/states", "HTTP 404", "Proxy")),
+        (429, TOKEN, ("bremst Anfragen gerade (HTTP 429)", "in einigen Minuten")),
+        (500, TOKEN, ("meldet einen Fehler (HTTP 500)", "Protokoll")),
+        (503, TOKEN, ("gerade nicht bereit (HTTP 503)", "gleich noch einmal")),
+        (200, "<html>" + TOKEN + "</html>", ("/api/states", "keine gültige Liste mit Entitäten", "Proxy")),
+        (200, json.dumps({"message": TOKEN}), ("/api/states", "keine gültige Liste mit Entitäten", "Proxy")),
+        (200, "[null]", ("/api/states", "keine gültige Liste mit Entitäten", "Proxy")),
+    ],
+    ids=["401", "403", "404", "429", "500", "503", "html", "json-object", "invalid-list"],
+)
+async def test_testing_the_connection_reports_unreadable_states(client, db_session, test_settings, caplog, status, body, fragments):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    fake.overrides["/api/states"] = lambda request: httpx.Response(status, text=body)
+
+    health = await _health()
+    assert health.healthy is False
+    assert health.details["ha"]["healthy"] is False
+    assert health.details["ha"]["verbatim"] is True
+    error = health.details["ha"]["error"]
+    for fragment in fragments:
+        assert fragment in error
+    for misleading in ("trage ein neues", "ip_bans.yaml", "läuft kein Home Assistant", "Führt die Adresse wirklich"):
+        assert misleading not in error
+    assert fake.paths() == ["/api/", "/api/states"]
+    assert all(r.headers["Authorization"] == f"Bearer {TOKEN}" for r in fake.requests)
+
+    tested = await client.post(f"/api/v1/extensions/{EXT}/test", headers=headers)
+    assert tested.status_code == 200, tested.text
+    assert tested.json()["ok"] is False
+    assert tested.json()["details"][0]["message"] == error
+    assert TOKEN not in tested.text + json.dumps(health.details) + health.message + caplog.text
+
+
+@pytest.mark.asyncio
+async def test_testing_the_connection_accepts_an_empty_states_list(client, db_session, test_settings):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+    fake.states = []
+
+    tested = await client.post(f"/api/v1/extensions/{EXT}/test", headers=headers)
+    assert tested.status_code == 200, tested.text
+    assert tested.json()["ok"] is True
+    assert fake.paths() == ["/api/", "/api/states"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("total_timeout", [True, False], ids=["gesamtfrist", "einzelaufruf"])
+@pytest.mark.parametrize("path", ["/api/", "/api/states"], ids=["api", "states"])
+async def test_testing_the_connection_explains_timeouts(client, db_session, test_settings, monkeypatch, path, total_timeout):
+    headers, fake = await _enable(client, db_session, test_settings)
+    await _configure(client, headers, _connection())
+
+    timeout = asyncio.timeout
+    test_timeout_s = 60.0
+    deadline: asyncio.Timeout | None = None
+
+    def capture_timeout(delay: float | None) -> asyncio.Timeout:
+        nonlocal deadline
+        limit = timeout(delay)
+        if delay == test_timeout_s and deadline is None:
+            deadline = limit
+        return limit
+
+    async def expire(request: httpx.Request) -> httpx.Response:
+        if not total_timeout:
+            raise httpx.ReadTimeout("timed out")
+        assert deadline is not None
+        deadline.reschedule(asyncio.get_running_loop().time())
+        return await asyncio.Future()
+
+    if total_timeout:
+        monkeypatch.setattr(sys.modules[type(_service()).__module__], "TEST_TIMEOUT_S", test_timeout_s)
+        monkeypatch.setattr(asyncio, "timeout", capture_timeout)
+    fake.overrides[path] = expire
+
+    health = await asyncio.wait_for(_health(), 3)
+    assert health.healthy is False
+    if path == "/api/states":
+        assert health.details["ha"]["error"] == (
+            "Home Assistant „ha“ antwortet. Der Abruf der Entitäten (/api/states) hat zu lange gedauert. "
+            "Versuche es erneut."
+        )
+        assert fake.paths() == ["/api/", "/api/states"]
+    else:
+        assert health.details["ha"]["error"] == (
+            "Home Assistant „ha“ antwortet nicht (Zeitüberschreitung). Prüfe Adresse und Port und ob Home Assistant läuft."
+        )
+        assert fake.paths() == ["/api/"]
 
 
 @pytest.mark.asyncio
@@ -1415,6 +1669,7 @@ async def test_testing_the_connection_names_each_problem_with_a_fixed_sentence(c
     assert health.details["kein-token"]["error"].startswith("Für kein-token fehlt das Zugangs-Token.")
     assert all(d["verbatim"] is True for d in health.details.values() if not d["healthy"])
     assert [r.url.host for r in fake.requests if r.url.host == "k.example.com"] == [], "ohne Token keine Anfrage"
+    assert [r.url.path for r in fake.requests if r.url.host == "alt.example.com"] == ["/api/"]
 
     tested = await client.post(f"/api/v1/extensions/{EXT}/test", headers=headers)
     body = tested.json()

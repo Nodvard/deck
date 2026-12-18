@@ -67,6 +67,43 @@ async def test_bootstrap_status_flips_after_first_user(client):
 
 
 @pytest.mark.asyncio
+async def test_bootstrap_status_reports_pelican_from_environment(client, test_settings, monkeypatch):
+    from nodvard_deck.config import Settings
+
+    monkeypatch.setenv("NODVARD_DECK_HOSTING", "pelican")
+    test_settings.hosting = Settings(_env_file=None).hosting
+    before = await client.get("/api/v1/auth/bootstrap")
+    assert before.json() == {"needed": True, "insecure_connection": True, "hosting": "pelican"}
+    assert "TEST-CODE-2345" not in before.text
+    await _bootstrap(client)
+    after = await client.get("/api/v1/auth/bootstrap")
+    assert after.json() == {"needed": False, "insecure_connection": True, "hosting": "pelican"}
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("NODVARD_DECK_HOSTING", "pelican"),
+    ("NODVARD_DECK_PELICAN", "1"),
+    ("P_SERVER_UUID", "8470e10b-6e59-4c8a-9b82-a151962bf14e"),
+])
+def test_setup_and_updates_detect_pelican_from_the_same_markers(monkeypatch, name, value):
+    from nodvard_deck.config import Settings
+    from nodvard_deck.services import pelican_updates
+
+    for marker in ("NODVARD_DECK_HOSTING", "NODVARD_DECK_PELICAN", "P_SERVER_UUID"):
+        monkeypatch.delenv(marker, raising=False)
+    assert Settings(_env_file=None).hosting == "" and not pelican_updates.detected()
+    monkeypatch.setenv(name, value)
+    assert Settings(_env_file=None).hosting == "pelican" and pelican_updates.detected()
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_status_does_not_publish_unknown_hosting(client, test_settings):
+    test_settings.hosting = "anders"
+    response = await client.get("/api/v1/auth/bootstrap")
+    assert response.json() == {"needed": True, "insecure_connection": True}
+
+
+@pytest.mark.asyncio
 async def test_bootstrap_second_time_is_rejected(client):
     await _bootstrap(client)
     r = await client.post(

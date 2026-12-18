@@ -7,9 +7,12 @@ Sicherheitslücken: Paketname, installierte Version, CVE, Schwere und die Versio
 Die Karte zählt hohe und kritische Funde. **Updates ansehen** öffnet die Update-Zentrale für diesen Server.
 Ein Fund installiert keine Updates. Eine fehlgeschlagene oder nicht unterstützte Prüfung gilt nicht als Entwarnung.
 
-Das mitgelieferte Shield-Hilfsskript Version 24 liest die Paketliste mit `dpkg-query` oder `rpm`. Ohne aktuelles
-Hilfsskript versucht Shield dieselbe Leseabfrage mit den vorhandenen Zugriffsrechten. Paketnamen und Versionen
-gehen nur vom verwalteten Server an Deck. Deck lädt öffentliche Sicherheitsdaten, speichert sie für 24 Stunden
+Bei einer Anmeldung ohne root liest Shield die Paketliste per Hilfsskript, wenn dessen Prüfsumme mit der des
+mitgelieferten Skripts übereinstimmt und `sudo -n` beim Aufruf `version` eine ausreichende Version meldet.
+Scheitert diese Vorprüfung, fragt Shield die Pakete direkt mit `dpkg-query` oder `rpm` ab, je nach Zugriffsrechten
+mit oder ohne `sudo`. Scheitert nach bestandener Vorprüfung der Helferaufruf `package-inventory`, meldet Shield
+einen Lesefehler. Paketnamen und Versionen gehen nur vom verwalteten Server an Deck.
+Deck lädt öffentliche Sicherheitsdaten, speichert sie für 24 Stunden
 und gleicht lokal ab. Es übermittelt keine Paketlisten, Paketnamen oder installierten Versionen an die Anbieter.
 Ein Konto bei einem externen Sicherheitsdienst ist nicht nötig. Berücksichtigt werden die Distribution und ihre
 Version sowie die Paketversionen einschließlich Epoch und Distributionszusätzen.
@@ -138,8 +141,8 @@ ein laufender oder fehlgeschlagener Paketlauf hält auch einen aufgeschobenen Ne
 Alle Shield-Jobs, einschließlich des Wochenberichts, brauchen beim Start über die Jobliste das Recht zur
 Shield-Verwaltung. Virenscans, der Echtzeit-Wächter und automatische Updates brauchen zusätzlich das Ausführungsrecht
 für Server. Für Helferaufrufe prüft Shield das installierte Hilfsskript gegen die Prüfsumme der mitgelieferten
-Version 39; Version 31 wird auch zum Abfragen laufender Updates nicht mehr angenommen. Darf das Serverkonto nur `sudo`
-für den Shield-Helfer nutzen, führe den Server-Einrichtungsbefehl erneut aus, um den Helfer auf Version 39 zu
+Version 42. Ältere Helfer werden auch zum Abfragen laufender Updates nicht mehr angenommen. Darf das Serverkonto nur `sudo`
+für den Shield-Helfer nutzen, führe den Server-Einrichtungsbefehl erneut aus, um den Helfer auf Version 42 zu
 aktualisieren.
 
 ## Portprüfung und Container-Portfreigaben
@@ -222,7 +225,7 @@ Vor dem Aktivieren führt es `fail2ban-client -t` aus. Nur nach erfolgreichem Te
 Bei einem fehlgeschlagenen Test oder Reload wird die vorherige Datei wiederhergestellt. Ein fehlgeschlagener
 Reload kann den laufenden Dienst bereits teilweise verändert haben; nach Behebung des Fehlers erneut übernehmen.
 
-Benötigt wird das mitgelieferte Shield-Hilfsskript ab Version 18. Bestehende Server nach dem Deck-Update erneut
+Benötigt wird das mitgelieferte Shield-Hilfsskript Version 42. Bestehende Server nach dem Deck-Update erneut
 einrichten, wenn Shield ein veraltetes Hilfsskript meldet. Die neuen Unterbefehle `fail2ban-config-read` und
 `fail2ban-config-write` haben feste Argumente und prüfen die erlaubten Inhalte; ein frei formulierter Root-Befehl
 wird dafür nicht verwendet.

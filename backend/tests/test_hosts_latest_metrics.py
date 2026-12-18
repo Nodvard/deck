@@ -5,7 +5,10 @@ Laden keinen Server anrufen und nicht langsamer werden, je mehr Server es gibt."
 
 from __future__ import annotations
 
+import sys
 import time
+from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from nodvard_deck.core import metrics_history
@@ -37,6 +40,22 @@ def store(tmp_path, monkeypatch):
     monkeypatch.setattr(metrics_history, "_collector", collector)
     yield collector.store
     reset_metrics_collector()
+
+
+@pytest.fixture
+def system_metrics_provider(monkeypatch):
+    from nodvard_sdk import ExtensionContext
+
+    modules_before = set(sys.modules)
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "extensions/system/src"))
+    try:
+        from nodvard_deck_ext_system import SshMetricsProvider
+
+        yield SshMetricsProvider(ctx=Mock(spec_set=ExtensionContext))
+    finally:
+        for name in sys.modules.keys() - modules_before:
+            if name == "nodvard_deck_ext_system" or name.startswith("nodvard_deck_ext_system."):
+                del sys.modules[name]
 
 
 def _full(cpu: float = 10.0, mem_gb: float = 2.0, root_gb: float = 50.0) -> dict[str, float]:
@@ -93,6 +112,53 @@ async def test_latest_returns_cpu_ram_disk_for_a_measured_server(client, db_sess
     assert m["uptime_s"] == 86400
     assert 9 <= m["age_s"] <= 20 and m["stale"] is False
     assert m["at"].startswith("20") and "T" in m["at"]
+
+
+@pytest.mark.asyncio
+async def test_latest_combines_demo_and_collected_metrics(client, db_session, store, system_metrics_provider):
+    from nodvard_deck.core.demo_seed import seed_demo_data, still_demo_hosts
+    from nodvard_deck.ext.runtime import get_extension_runtime
+    from nodvard_sdk.capabilities import MetricsProvider
+
+    get_extension_runtime().capabilities.provide("system", MetricsProvider, system_metrics_provider)
+    token = await _owner_token(client)
+    await seed_demo_data(db_session)
+    examples = {host.name: host.id for host in await still_demo_hosts(db_session)}
+    host_id = await _host(client, token, "real-server")
+    await db_session.commit()
+    now = int(time.time())
+    store.insert(host_id, now - 30, _full(cpu=10.0))
+    metrics_history.get_metrics_collector()._current[host_id] = (now, {"cpu_percent": 73.0})
+
+    response = await client.get("/api/v1/hosts/metrics/latest", headers=_auth(token))
+    assert response.status_code == 200, response.text
+    latest = response.json()["hosts"]
+    assert latest[host_id]["cpu"] == 73.0
+    assert latest[host_id]["mem"] == 25.0
+    assert latest[host_id]["disk"] == 25.0
+    assert latest[examples["demo-webserver"]]["cpu"] == 22.0
+    assert latest[examples["demo-lxc"]]["mem"] == 37.5
+    assert examples["demo-lxc-aus"] not in latest
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fresh_metric", ["cpu_percent", "uptime_s"])
+async def test_latest_does_not_show_old_values_as_fresh(client, db_session, store, fresh_metric):
+    token = await _owner_token(client)
+    host_id = await _host(client, token, "teilmessung")
+    await db_session.commit()
+    now = int(time.time())
+    store.insert(host_id, now - STALE_AFTER_S - 10, _full())
+    store.insert(host_id, now, {fresh_metric: 42.0})
+
+    response = await client.get("/api/v1/hosts/metrics/latest", headers=_auth(token))
+
+    assert response.status_code == 200
+    latest = response.json()["hosts"][host_id]
+    assert latest["stale"] is False
+    assert latest["disk"] is None and latest["disk_used_bytes"] is None and latest["disk_total_bytes"] is None
+    assert latest["mem"] is None and latest["mem_used_bytes"] is None and latest["mem_total_bytes"] is None
+    assert latest["cpu"] == (42.0 if fresh_metric == "cpu_percent" else None)
 
 
 @pytest.mark.asyncio

@@ -14,7 +14,7 @@ from sqlalchemy import select
 
 from nodvard_deck.core import flap, gate
 from nodvard_deck.ext.runtime import get_extension_runtime, reset_extension_runtime
-from nodvard_deck.models import Action, AuditEntry
+from nodvard_deck.models import Action, AuditEntry, Host
 from nodvard_deck.services import settings as settings_service
 
 
@@ -108,6 +108,95 @@ async def test_propose_denies_after_flap_limit_reached(db_session):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [
+    {"command": "uptime", "unused": "neu"},
+    {"command": "  uptime  "},
+    {"command": "uptime", "unused": {"counter": 4}},
+])
+async def test_flap_limit_ignores_extra_fields_and_command_spacing(db_session, payload):
+    host = Host(name="test-linux", address="linux.example", os_family="linux")
+    db_session.add(host)
+    await db_session.flush()
+    request = _request(host_ref=host.id)
+    for _ in range(flap.MAX_COUNT):
+        await gate.propose(db_session, ext_id="terminal", request=request, command_field="command")
+    request = request.model_copy(update={"payload": payload})
+    decision = await gate.propose(db_session, ext_id="terminal", request=request, command_field="command")
+    assert decision.outcome == GateOutcome.DENY
+    assert decision.rule == "flap_limit"
+    row = await db_session.get(Action, decision.action_id)
+    assert row.payload == payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_params", [False, True])
+async def test_flap_limit_ignores_undeclared_host_action_fields(db_session, with_params):
+    from nodvard_sdk.actions import ActionSpec
+
+    schema = {"type": "object", "properties": {"container": {"type": "string"}}} if with_params else None
+    get_extension_runtime().actions.register("docker", ActionSpec(
+        action_type="container.restart", label="Neu starten", params_schema=schema,
+    ))
+    payload = {"container": "web"} if with_params else {}
+    for _ in range(flap.MAX_COUNT):
+        await gate.propose(
+            db_session, ext_id="docker", command_field=None,
+            request=_request(action_type="container.restart").model_copy(update={"payload": payload}),
+        )
+    decision = await gate.propose(
+        db_session, ext_id="docker", command_field=None,
+        request=_request(action_type="container.restart").model_copy(update={"payload": {**payload, "unused": 4}}),
+    )
+    assert decision.rule == "flap_limit"
+    if with_params:
+        decision = await gate.propose(
+            db_session, ext_id="docker", command_field=None,
+            request=_request(action_type="container.restart").model_copy(update={"payload": {"container": "database"}}),
+        )
+        assert decision.outcome == GateOutcome.REQUIRE_CONFIRMATION
+
+
+@pytest.mark.asyncio
+async def test_flap_limit_keeps_explicit_fingerprint_exclusions(db_session):
+    for index in range(flap.MAX_COUNT + 1):
+        request = _request().model_copy(update={"payload": {"command": f"echo {index}", "token": index, "mode": "on"}})
+        decision = await gate.propose(
+            db_session, ext_id="terminal", request=request, command_field="command",
+            fingerprint_exclude_fields=["command", "token"],
+        )
+    assert decision.rule == "flap_limit"
+    request = request.model_copy(update={"payload": {"command": "echo off", "token": 5, "mode": "off"}})
+    decision = await gate.propose(
+        db_session, ext_id="terminal", request=request, command_field="command",
+        fingerprint_exclude_fields=["command", "token"],
+    )
+    assert decision.outcome == GateOutcome.REQUIRE_CONFIRMATION
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command_field", ["command", "script"])
+async def test_approve_rechecks_new_custom_deny_patterns(db_session, command_field):
+    executor = _register_executor()
+    request = _request().model_copy(update={"payload": {command_field: "uptime"}})
+    decision = await gate.propose(db_session, ext_id="terminal", request=request, command_field=command_field)
+    assert decision.outcome == GateOutcome.REQUIRE_CONFIRMATION
+    await settings_service.set_global(db_session, "security.deny_patterns", ["uptime"])
+    await db_session.commit()
+
+    row, moved = await gate.approve(db_session, decision.action_id, user_id="user-1")
+    assert moved is False
+    assert row.status == "denied"
+    assert row.gate_decision["rule"] == "deny_pattern:custom-0"
+    assert executor.calls == []
+    audit = await _last_audit(db_session, "action.denied")
+    assert audit.target_id == row.id
+    assert audit.detail["rule"] == "deny_pattern:custom-0"
+    _, moved_again = await gate.approve(db_session, row.id, user_id="user-2")
+    assert moved_again is False
+    assert executor.calls == []
+
+
+@pytest.mark.asyncio
 async def test_propose_default_mode_requires_confirmation_and_sets_expiry(db_session):
     decision = await gate.propose(
         db_session, ext_id="terminal", request=_request(), command_field="command"
@@ -159,6 +248,37 @@ async def test_propose_full_autonomy_above_risk_threshold_still_requires_confirm
         db_session, ext_id="terminal", request=_request(risk=Risk.HIGH), command_field="command"
     )
     assert decision.outcome == GateOutcome.REQUIRE_CONFIRMATION
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("require_confirmation", [False, True])
+async def test_require_confirmation_overrides_standing_approval(db_session, require_confirmation):
+    from nodvard_deck.db import utcnow
+    from nodvard_deck.models import User
+    from nodvard_deck.services.auth import ensure_builtin_roles
+    from nodvard_sdk.actions import StandingApproval
+
+    executor = _register_executor(succeed=True)
+    roles = await ensure_builtin_roles(db_session)
+    admin = User(username="freigabe-admin", password_hash="unused", is_active=True)
+    admin.roles.append(roles["admin"])
+    db_session.add(admin)
+    await db_session.flush()
+    request = _request(risk=Risk.HIGH).model_copy(update={
+        "proposed_by": Actor.user(admin.id),
+        "standing_approval": StandingApproval(granted_by_user_id=admin.id, granted_at=utcnow()),
+    })
+
+    decision = await gate.propose(
+        db_session, ext_id="terminal", request=request, command_field="command",
+        require_confirmation=require_confirmation,
+    )
+    if require_confirmation:
+        assert decision.outcome == GateOutcome.REQUIRE_CONFIRMATION and decision.rule == "autonomy:propose"
+        assert executor.calls == []
+    else:
+        assert decision.status.value == "succeeded" and decision.rule == "standing_approval"
+        assert len(executor.calls) == 1
 
 
 @pytest.mark.asyncio

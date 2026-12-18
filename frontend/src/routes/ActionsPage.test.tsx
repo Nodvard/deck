@@ -7,6 +7,7 @@ import { ACTION_POLL_INTERVAL_MS, ACTION_REQUEST_TIMEOUT_MS, isOverdue } from ".
 import { useWsSubscription } from "../lib/ws";
 import { useAuthStore } from "../state/auth";
 import { useDialogsStore } from "../state/dialogs";
+import { DECK_EDITION, useEditionStore } from "../state/edition";
 import { ActionsPage, expiryText, focusedActionId, RISK_LABEL } from "./ActionsPage";
 import { RequireAuth } from "./RequireAuth";
 
@@ -2120,5 +2121,34 @@ describe("ActionsPage: Ladefehler", () => {
     fireEvent.click(screen.getByRole("button", { name: "Erneut versuchen" }));
     expect(await screen.findByText("Proxmox-Knoten pve2")).toBeInTheDocument();
     expect(screen.queryByTestId("load-error")).toBeNull();
+  });
+
+  it("leerer Zustand erklärt Entstehung mit erstem Schritt und verwendet keine doppelten Bindestriche", async () => {
+    loginAsAdmin();
+    vi.stubGlobal("fetch", mockFetch(undefined, []));
+    render(<MemoryRouter><ActionsPage /></MemoryRouter>);
+    const empty = await screen.findByTestId("actions-empty");
+    expect(empty).toHaveTextContent("Keine Aktionen in diesem Filter.");
+    expect(empty).toHaveTextContent("Einträge entstehen");
+    expect(within(empty).getByRole("link")).toHaveAttribute("href", "/settings/automation");
+    expect(document.body.textContent).not.toContain("--");
+  });
+
+  it("Dock nennt auf der Aktionen-Seite keine fremden Module und verlinkt im Leerzustand auf Docker", async () => {
+    const previous = useEditionStore.getState();
+    useEditionStore.setState({
+      edition: { ...DECK_EDITION, id: "dock", product_name: "Nodvard Dock", choose_modules: false, repo_tools: false },
+      loaded: true,
+    });
+    try {
+      loginAsAdmin();
+      vi.stubGlobal("fetch", mockFetch(undefined, []));
+      render(<MemoryRouter><ActionsPage /></MemoryRouter>);
+      const empty = await screen.findByTestId("actions-empty");
+      expect(within(empty).getByRole("link", { name: "Docker öffnen" })).toHaveAttribute("href", "/ext/docker/matrix");
+      expect(document.body.textContent).not.toMatch(/Skripte|Nodvard KI|Nodvard Shield|Container-Wache|--/);
+    } finally {
+      useEditionStore.setState(previous);
+    }
   });
 });

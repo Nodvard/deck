@@ -18,14 +18,15 @@ from ...core import gate
 from ...core.error_text import describe_connection_error, is_expected_connection_error
 from ...core.terminal_sessions import TerminalSessionLimitError, get_terminal_session_registry
 from ...db.session import session_scope
+from ...edition import of
 from ...ext.runtime import get_extension_runtime
 from ...models import Host
 from ...services import audit as audit_service
 from ...services import hosts as hosts_service
 from ...services import session_guard
 from ...services.hosts import host_to_sdk
-from ...edition import of
 from ..deps import CurrentSessionId, CurrentUser, SessionDep, SettingsDep, require_permission
+from ..errors import CodedHTTPException
 from ..models import RequestModel
 from ..responses import error_responses
 
@@ -71,8 +72,9 @@ async def create_terminal_session(
     host = await session.get(Host, payload.host_id)
     if host is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unbekannter Host.")
-    if payload.scope is not None and await _find_scoped_target(host_to_sdk(host), payload.scope, payload.ref or "") is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Dafür bietet kein Modul eine Shell an.")
+    sdk_host = host_to_sdk(host)
+    if payload.scope is not None and await _find_scoped_target(sdk_host, payload.scope, payload.ref or "") is None:
+        raise await _scoped_target_unavailable(sdk_host, payload.scope, payload.ref or "")
 
     # Die Autorisierung läuft hier über die Bearer-Prüfung. Das Ticket ist einmalig und an den Nutzer gebunden,
     # der WebSocket braucht deshalb keinen zweiten Auth-Schritt und keine Tokens in der URL.
@@ -108,6 +110,42 @@ async def _find_scoped_target(host, scope: str, ref: str):  # noqa: ANN001, ANN2
     return None
 
 
+async def _scoped_target_unavailable(host, scope: str, ref: str) -> CodedHTTPException:  # noqa: ANN001
+    providers = [
+        candidate for candidate in get_extension_runtime().capabilities.query(ScopedTerminalTarget)
+        if getattr(candidate, "scope", None) == scope
+    ]
+    if not providers:
+        return CodedHTTPException(
+            status.HTTP_404_NOT_FOUND,
+            "Für diese Konsole ist derzeit kein Modul aktiv.",
+            code="shell_no_provider",
+        )
+    if not host.has_credential:
+        return CodedHTTPException(
+            status.HTTP_404_NOT_FOUND,
+            "Für diesen Server ist noch kein SSH-Zugang eingerichtet.",
+            code="host_no_credential",
+        )
+    for candidate in providers:
+        explain = getattr(candidate, "refusal_reason", None)
+        if not callable(explain):
+            continue
+        try:
+            explained = await explain(host, ref)
+        except Exception as exc:  # noqa: BLE001 - die Erklärung ist optional
+            logger.warning("terminal_refusal_reason_failed scope=%s type=%s", scope, type(exc).__name__)
+            continue
+        if explained is not None:
+            code, message = explained
+            return CodedHTTPException(status.HTTP_404_NOT_FOUND, message, code=code)
+    return CodedHTTPException(
+        status.HTTP_404_NOT_FOUND,
+        "Dieser Server ist für diese Konsole nicht eingerichtet.",
+        code="host_not_configured",
+    )
+
+
 @router.get(
     "/terminal/hosts",
     dependencies=[Depends(require_permission("hosts.read"))],
@@ -130,9 +168,12 @@ async def _access_ended(watch: session_guard.SessionWatch) -> str | None:
         return await watch.ended_reason(db_session, permission=_PERMISSION)
 
 
-async def _send_error(websocket: WebSocket, message: str) -> None:
+async def _send_error(websocket: WebSocket, message: str, *, code: str | None = None) -> None:
     try:
-        await websocket.send_text(json.dumps({"type": "error", "message": message[:300]}))
+        payload = {"type": "error", "message": message[:300]}
+        if code is not None:
+            payload["code"] = code
+        await websocket.send_text(json.dumps(payload))
     except Exception:  # noqa: BLE001 - der Client ist möglicherweise schon weg
         pass
 
@@ -209,6 +250,10 @@ async def terminal_ws(
             return
         opening = scoped.open_in(sdk_host, ticket.ref or "", cols=ticket.cols, rows=ticket.rows)
     else:
+        if not get_extension_runtime().capabilities.query(TerminalTarget):
+            await _send_error(websocket, "Für diese Konsole ist derzeit kein Modul aktiv.", code="shell_no_provider")
+            await websocket.close(code=_WS_NO_TARGET)
+            return
         target = await _find_terminal_target(sdk_host)
         if target is None:
             await websocket.close(code=_WS_NO_TARGET)
@@ -221,6 +266,8 @@ async def terminal_ws(
     except Exception as exc:  # noqa: BLE001 - dem Client sichtbar machen, nicht den Server crashen
         # Nie ein leerer Grund: `str(TimeoutError())` ist leer, die Seite zeigte dann nichts.
         reason = describe_connection_error(exc, address=sdk_host.address)
+        error_code = getattr(exc, "code", None)
+        reason_code = getattr(exc, "reason_code", None)
         if is_expected_connection_error(exc):
             # Server aus, falsche Adresse, Zugang abgelehnt: erwartbar, eine Zeile reicht (kein Traceback,
             # `deploy_pi.sh` wertet "Traceback" im Protokoll als gescheiterten Start).
@@ -229,8 +276,13 @@ async def terminal_ws(
             logger.warning("terminal_open_failed host=%s reason=%s", ticket.host_id, reason)
         await _audit(ticket, "terminal.open", "failure", reason=reason[:500])
         # Der Grund als Text vor dem Close-Frame: die Seite zeigt ihn an, statt nur "Verbindung getrennt (4500)".
+        payload: dict[str, str] = {"type": "error", "message": reason[:300]}
+        if isinstance(error_code, str) and error_code:
+            payload["code"] = error_code
+        if isinstance(reason_code, str) and reason_code:
+            payload["reason_code"] = reason_code
         try:
-            await websocket.send_text(json.dumps({"type": "error", "message": reason[:300]}))
+            await websocket.send_text(json.dumps(payload))
         except Exception:  # noqa: BLE001
             pass
         try:
@@ -295,8 +347,7 @@ async def terminal_ws(
     async def _watchdog() -> tuple[int, str, str] | None:
         """Endet die Sitzung bei Leerlauf oder wenn Konto, Berechtigung oder Anmeldung nicht mehr gelten.
         Rückgabe: (Close-Code, Grund für die Anzeige, Kennung fürs Protokoll), `None` bei anderem Ende."""
-        # Wird nie abgebrochen, sondern über `stop_watchdog` gestoppt: eine mitten in der Datenbankabfrage
-        # abgebrochene Aufgabe risse deren Verbindung mit.
+        # Bei normalem Schließen darf die Datenbankabfrage bis zu ihrer Frist fertig werden.
         recheck = max(0.05, settings.terminal_recheck_interval_s)
         idle_limit = settings.terminal_idle_timeout_s
         tick = min(recheck, idle_limit) if idle_limit > 0 else recheck
@@ -315,9 +366,11 @@ async def terminal_ws(
             if now >= next_check:
                 next_check = now + recheck
                 try:
-                    ended = await _access_ended(watch)
-                except Exception:  # noqa: BLE001 - ein Datenbank-Hänger beendet keine laufende Shell
-                    continue
+                    ended = await session_guard.recheck_with_timeout(
+                        _access_ended(watch), session_guard.RECHECK_TIMEOUT_S
+                    )
+                except Exception:  # noqa: BLE001
+                    return _WS_ACCESS_ENDED, "Die Zugriffsrechte konnten nicht geprüft werden.", "access_check_failed"
                 if ended is not None:
                     return _WS_ACCESS_ENDED, ended, "access_ended"
 
@@ -352,13 +405,13 @@ async def terminal_ws(
             # Der Grund als Text vor dem Close-Frame, nach dem "exit" der Lese-Aufgabe, damit die Seite ihn als
             # letzte Meldung zeigt.
             await _send_error(websocket, ended_reason)
+        try:
+            await websocket.close(code=close_code)
+        except Exception:  # noqa: BLE001 - möglicherweise schon zu
+            pass
         await _audit(
             ticket, "terminal.close", "success",
             detail={"duration_s": round(time.monotonic() - opened_at, 1), "exit_code": term_session.exit_code}
             | ({"ended_by": ended_by} if ended_by else {}),
             **({"reason": ended_reason} if ended_reason else {}),
         )
-        try:
-            await websocket.close(code=close_code)
-        except Exception:  # noqa: BLE001 - möglicherweise schon zu
-            pass

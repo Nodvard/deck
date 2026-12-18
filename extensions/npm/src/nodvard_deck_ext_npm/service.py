@@ -16,7 +16,7 @@ from nodvard_sdk import ServiceCatalog
 from nodvard_sdk.errors import SecretNotOwned, SecretUnavailable
 
 from .address_check import check_all, docker_hosts, problem_count
-from .client import LoginRateLimit, NpmClient, NpmError
+from .client import CertificateLimitExceeded, LoginRateLimit, NpmClient, NpmError
 from .config import (
     NPM_SECRET,
     SETTINGS_HINT,
@@ -131,35 +131,49 @@ class NpmService:
 
     # -- Zustände für Seite und Kacheln ----------------------------------------
 
-    async def npm_status(self, *, now: datetime | None = None) -> dict[str, Any]:
+    async def npm_status(
+        self, *, now: datetime | None = None, settings: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         empty = {"hosts": [], "certificates": [], "summary": None}
-        settings = await self._settings()
+        if settings is None:
+            settings = await self._settings()
         try:
             client = await self.npm_client(settings)
         except NotConfigured as exc:
             return {"state": "not_configured", "message": str(exc), "invalid": isinstance(exc, InvalidSetting), "url": None, **empty}
         url = shown_url(settings.get("url"), client.base_url)
+        certificate_error: CertificateLimitExceeded | None = None
         try:
-            certificates = await client.certificates(now=now or datetime.now(timezone.utc))
+            try:
+                certificates = await client.certificates(now=now or datetime.now(timezone.utc))
+            except CertificateLimitExceeded as exc:
+                certificates = []
+                certificate_error = exc
             hosts = await client.proxy_hosts(certificates)
         except NpmError as exc:
-            return {"state": exc.state, "message": str(exc), "url": url, **empty}
-        certificates.sort(key=lambda c: (c["days_left"] is None, c["days_left"] if c["days_left"] is not None else 0))
+            result = {"state": exc.state, "message": str(exc), "url": url, **empty}
+            if certificate_error is not None:
+                result["certificate_error"] = str(certificate_error)
+            return result
         hosts.sort(key=lambda h: (h["domains"][0].lower() if h["domains"] else ""))
-        return {
+        proxy_summary = {"hosts": len(hosts), "hosts_enabled": sum(1 for h in hosts if h["enabled"])}
+        certificates.sort(key=lambda c: (c["days_left"] is None, c["days_left"] if c["days_left"] is not None else 0))
+        result = {
             "state": "ok",
             "message": None,
             "url": url,
             "hosts": hosts,
             "certificates": certificates,
             "summary": {
-                "hosts": len(hosts),
-                "hosts_enabled": sum(1 for h in hosts if h["enabled"]),
+                **proxy_summary,
                 "certificates": len(certificates),
                 "certificates_warn": sum(1 for c in certificates if c["status"] == "warn"),
                 "certificates_expired": sum(1 for c in certificates if c["status"] == "expired"),
             },
         }
+        if certificate_error is not None:
+            result.update(proxy_summary=proxy_summary, certificate_error=str(certificate_error))
+        return result
 
     async def address_check(self) -> dict[str, Any]:
         """Je Proxy-Host: Zu welchem Container führt das Ziel, und läuft er? Wirft nie; Zustände wie bei

@@ -121,13 +121,23 @@ with a note that the module works but is not yet as thoroughly tested as the res
 have to do anything. An unknown value (a typo or a maturity level only a newer core knows) counts as `beta`; the extension still
 loads.
 
-**`enable_on` (optional):** Occasions on which the core switches the extension on by itself, so that
-beginners do not first have to look for it in the settings. Known is `host_credential` (a server has
-received an SSH login; this is how Terminal switches itself on). The core does not know any
-extension by name for this; it only reads this marker. The extension is switched on **only if nobody
-has ever switched it on or off on purpose** – a user who switched it off is left alone. The audit log
-records `extension.auto_enabled`. On installations that already existed before this feature,
-extensions that were already created stay untouched; only newly added ones count as "untouched".
+**`enable_on` (optional):** Events on which the core switches the extension on automatically.
+`host_credential` means that a server received an SSH login. The core only switches an extension
+on automatically if it is marked untouched and its requested permissions are already confirmed.
+Switching it on or off manually removes that marker. The audit log records `extension.auto_enabled`.
+Administrators enable Terminal and confirm its SSH permissions under **Settings → Extensions**.
+
+**New permissions after an update:** If an enabled module requests permissions at startup that are not confirmed
+yet, the core looks at where it comes from. A bundled module (`source = "bundled"`, whose row already belonged to it
+before the start) keeps running: the new permissions from its manifest in the image count as confirmed with the
+update, and the audit log records `extension.permissions_updated` with the list. A self-installed package, even with
+the name or id of a bundled module, stays enabled but only loads after confirmation under **Settings → Extensions**.
+Deck creates a notification for it (`deck.extension_permissions`).
+
+**Permissions without effect:** An entry whose scope cannot grant anything does not make the manifest invalid. This
+applies to `net.outbound:` with a host name instead of an IP network and to an empty scope such as `hosts.read:`.
+The SDK lists it in `ignored_permissions` (computed from `permissions` only), the core never grants it, never asks for it, and warns once per list in
+the log and with a notification. For names, the manifest needs `net.outbound` without a scope.
 
 **`editions` (optional):** Fixed editions that ship the module (today `dock` for Nodvard Dock). A fixed edition only
 serves modules that name it here: settings, test, interface and the routes under `/api/v1/ext/<id>/`. The core does not
@@ -466,7 +476,7 @@ permission-checked and writes to the audit log where needed.
 | `ctx.ws` | `broadcast(channel, payload)` on `ext.<id>.*` (after a rename only under the new identifier); received only by accounts allowed to see a widget with this `refresh.ws_channel`, without a widget only by `*` | — |
 | `ctx.spawn` | supervised background task with restart policy; it knows no person, even if it was started during a request (section 3, "Who proposes") | — |
 | `ctx.logger` | structured logger, pre-tagged with the extension ID | — |
-| `ctx.data_dir` | the extension's own writable folder (in the image `/app/data/ext/<id>/`; after a rename the folder of the storage ID, see section 1). Files belong here: the code in the image belongs to root and is read-only, including the extension's own package folder. New files are readable only by the user `lattice` | — |
+| `ctx.data_dir` | the extension's own writable folder (in the image `/app/data/ext/<id>/`; after a rename the folder of the storage ID, see section 1). Files belong here: the code in the image belongs to root and is read-only, including the extension's own package folder. New files are readable only by the user `nodvard-deck` | — |
 
 Deliberately not available on the context: direct access to core tables, the `asyncio`
 loop object, other extensions (only via `ctx.events` and declared `requires` +
@@ -648,6 +658,17 @@ who fulfills them.
 ```python
 ctx.capabilities.provide(ProxmoxHostProvider(ctx))
 ```
+
+When calling `ctx.capabilities.provide()`, a `NotificationChannel` needs `notify.send`.
+`ActionExecutor` (including HTTP implementations), `CommandRunner`, `TerminalTarget`,
+`ScopedTerminalTarget` and `ConsoleTarget` need `hosts.execute`. If a permission is missing,
+the call raises `PermissionDenied` before registering any protocol. `query()` only returns
+push channels from `requires` if the caller itself has `notify.send`. Execution protocols
+are reserved for the core.
+
+For existing packages, add the required permissions to `[extension].permissions` in
+`extension.toml`, install the updated version and confirm the permissions when enabling
+the module under Settings → Extensions.
 
 | Protocol | Who implements it | What the core builds with it |
 |---|---|---|
@@ -1292,9 +1313,11 @@ host with a tag, not a JSON entry that quietly goes stale.
   every statement (authorizer), also for SQL text from `text()`, from the moment the connection is checked out (also
   through `get_raw_connection()`). The guard is an extra layer against mistakes and injected SQL, not a sandbox:
   extension code runs in the same process as the core and can get around it if it sets out to, for example with
-  `session.bind.execution_options(nodvard_table_guard=None)`, which returns an engine without the guard. A prefix is
-  the start of a name: next to an extension `inventory`, an extension `inventory-x` cannot reach `ext_inventory_*`,
-  but `inventory` can reach `ext_inventory_x_*`. So do not build a new ID from an existing one plus a hyphen.
+  `session.bind.execution_options(nodvard_table_guard=None)`, which returns an engine without the guard.
+  The owner recorded by a migration or the registry takes precedence. Without a recorded owner,
+  the longest known prefix applies. For example, `ext_inventory_x_*` normally belongs to
+  `inventory-x`, so `inventory` cannot access it. If ownership of an existing table remains
+  unresolved, the guard denies all modules access to that table.
   Table-valued functions such as `json_each` or `pragma_table_info` are refused too (to SQLite they read other tables;
   `json_extract` works), as are recursive `WITH` queries without your own prefix in their name
   (`WITH RECURSIVE ext_<id>_n(...)` works) and foreign keys from your own tables to core tables (such as `hosts.id`):

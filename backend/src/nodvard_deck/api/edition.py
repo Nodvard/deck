@@ -36,6 +36,7 @@ DOCK_ROUTES = {
     "/api/v1/branding/logo": {"GET", "POST"},
     "/api/v1/capabilities": {"GET"},
     "/api/v1/edition": {"GET"},
+    "/api/v1/einrichtung/{token}": {"GET"},
     "/api/v1/extensions": {"GET"},
     "/api/v1/extensions/{ext_id}": {"GET"},
     "/api/v1/extensions/{ext_id}/enable": {"POST"},

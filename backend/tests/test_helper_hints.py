@@ -7,6 +7,8 @@ Gegen den lokalen SSH-Server aus `conftest.py` (`fake_probe` beantwortet die Abf
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from nodvard_sdk import ExtensionManifest, HostRequirementSpec
 from test_apps_api import _user_token
@@ -77,6 +79,19 @@ def test_stale_means_missing_or_not_the_bundled_script():
     assert helper_hints.stale_helpers([SHIELD, OTHER], seen) == {"fake-a": 2, "fake-b": 1}
     fine = host_check.parse_helper_check(_answer(_present(SHIELD), _present(OTHER)), [SHIELD, OTHER])
     assert helper_hints.stale_helpers([SHIELD, OTHER], fine) == {}
+
+
+@pytest.mark.parametrize("filename", ["docs/04-API.md", "docs/en/API.md"])
+def test_still_used_documents_both_helper_compatibility_modes(filename):
+    doc = (Path(__file__).resolve().parents[2] / filename).read_text(encoding="utf-8")
+    description = doc.split("`still_used` (", 1)[1].split("`no_fallback`", 1)[0]
+    assert "`calls_any_version`" in description
+    assert "`features_since`" in description
+
+
+def test_still_used_german_description():
+    doc = (Path(__file__).resolve().parents[2] / "docs/04-API.md").read_text(encoding="utf-8")
+    assert "nur die Einträge\nin `still_used` root-Rechte für die mit dem alten Skript kompatiblen Funktionen." in doc
 
 
 async def _overview_hints(client, headers) -> list[dict]:

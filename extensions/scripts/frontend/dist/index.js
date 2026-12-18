@@ -4,48 +4,7 @@ import { useCallback as useCallback2, useEffect as useEffect4, useRef as useRef2
 // ../../_shared/frontend/src/SchedulePicker.tsx
 import { useEffect, useState } from "react";
 
-// ../../../frontend/src/lib/deckTimezone.ts
-import { useSyncExternalStore } from "react";
-
-// ../../../frontend/src/lib/deckGlobal.ts
-var EVENT_PREFIX = "nodvard-deck:";
-function findDeck() {
-  if (typeof window === "undefined") return void 0;
-  return window.__nodvardDeck;
-}
-function deck() {
-  return findDeck();
-}
-function deckEventName(event) {
-  return EVENT_PREFIX + event;
-}
-
-// ../../../frontend/src/lib/deckTimezone.ts
-function browserTimeZone() {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-  } catch {
-    return "UTC";
-  }
-}
-function getDeckTimezone() {
-  const zone = findDeck()?.timezone;
-  return typeof zone === "string" && zone ? zone : null;
-}
-function subscribe(onChange) {
-  const name = deckEventName("timezone");
-  window.addEventListener(name, onChange);
-  return () => window.removeEventListener(name, onChange);
-}
-function useDeckTimezone() {
-  return useSyncExternalStore(subscribe, getDeckTimezone, () => null);
-}
-function foreignDeckTimezone(deck2) {
-  return deck2 && deck2 !== browserTimeZone() ? deck2 : null;
-}
-
-// ../../_shared/frontend/src/SchedulePicker.tsx
-import { jsx, jsxs } from "react/jsx-runtime";
+// ../../_shared/frontend/src/schedule.ts
 var DAY_SHORT = ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"];
 var DAY_LONG = ["Sonntag", "Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag"];
 var WEEK_ORDER = [1, 2, 3, 4, 5, 6, 0];
@@ -109,6 +68,49 @@ function describeSchedule(cron, offLabel = "Manuell") {
       return `Eigener Zeitplan (${cron})`;
   }
 }
+
+// ../../../frontend/src/lib/deckTimezone.ts
+import { useSyncExternalStore } from "react";
+
+// ../../../frontend/src/lib/deckGlobal.ts
+var EVENT_PREFIX = "nodvard-deck:";
+function findDeck() {
+  if (typeof window === "undefined") return void 0;
+  return window.__nodvardDeck;
+}
+function deck() {
+  return findDeck();
+}
+function deckEventName(event) {
+  return EVENT_PREFIX + event;
+}
+
+// ../../../frontend/src/lib/deckTimezone.ts
+function browserTimeZone() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  } catch {
+    return "UTC";
+  }
+}
+function getDeckTimezone() {
+  const zone = findDeck()?.timezone;
+  return typeof zone === "string" && zone ? zone : null;
+}
+function subscribe(onChange) {
+  const name = deckEventName("timezone");
+  window.addEventListener(name, onChange);
+  return () => window.removeEventListener(name, onChange);
+}
+function useDeckTimezone() {
+  return useSyncExternalStore(subscribe, getDeckTimezone, () => null);
+}
+function foreignDeckTimezone(deck2) {
+  return deck2 && deck2 !== browserTimeZone() ? deck2 : null;
+}
+
+// ../../_shared/frontend/src/SchedulePicker.tsx
+import { jsx, jsxs } from "react/jsx-runtime";
 var formatters = /* @__PURE__ */ new Map();
 function wallClock(date, timeZone) {
   let f = formatters.get(timeZone);

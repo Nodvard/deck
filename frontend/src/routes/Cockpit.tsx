@@ -21,7 +21,9 @@ import { DemoSeedButton } from "../components/DemoSeedButton";
 import { ButtonLink, EmptyState } from "../components/EmptyState";
 import { FirstStepsCard } from "../components/FirstStepsCard";
 import { Icon } from "../components/Icon";
+import { HelperUpdates } from "../components/HelperUpdates";
 import { LoadError } from "../components/LoadError";
+import { OsUpdateState } from "../components/OsUpdateState";
 import { ProviderBadge } from "../components/ProviderBadge";
 import { TotpReminder } from "../components/TotpReminder";
 import { useCoreFeatures, usePages } from "../lib/catalog";
@@ -71,12 +73,12 @@ function Panel({ title, right, children }: { title: string; right?: React.ReactN
   );
 }
 
-/** Unterzeile der Backup-Kachel. Eine Verbindung, die nicht antwortet, ist kein Job und
- * kein "noch ohne Lauf" -- sie steht als eigene Warnung da. */
-function backupSummary(total: number, failed: number, unreachable: number, unknown: number): string {
+/** Die Unterzeile der Backup-Kachel führt fehlgeschlagene Abrufe separat auf. */
+function backupSummary(total: number, failed: number, unreachable: number, unknown: number, partial: boolean): string {
   const parts: string[] = [];
   if (failed) parts.push(`${failed} fehlgeschlagen`);
-  if (unreachable) parts.push(unreachable === 1 ? "Verbindung nicht erreichbar" : `${unreachable} Verbindungen nicht erreichbar`);
+  if (unreachable) parts.push(unreachable === 1 ? "Eine Backup-Abfrage fehlgeschlagen" : `${unreachable} Backup-Abfragen fehlgeschlagen`);
+  if (partial) parts.push("Unvollständiger Stand");
   if (!failed && unknown) parts.push(`${unknown} noch ohne Lauf`);
   return parts.join(" · ") || (total > 0 ? "alle erfolgreich" : "Noch keine Sicherungen");
 }
@@ -214,6 +216,7 @@ function HostRow({ host, data, testId, canTerminal, provider }: { host: HostOut;
             {data.note}
           </span>
         )}
+        {host.os_update && <span className="mt-0.5 block text-[11px]"><OsUpdateState state={host.os_update} compact /></span>}
       </td>
       <td data-label="Adresse" role="cell" className={`${CARD_CELL} min-w-0 [overflow-wrap:anywhere] ${CELL} text-white/55 sm:hidden md:table-cell`}>
         <span className="block break-all tabular-nums">{host.address}</span>
@@ -305,6 +308,7 @@ function MachineRow({ host, canTerminal, hint, provider }: { host: HostOut; canT
             <Link to="/settings/hosts" className="underline underline-offset-2 hover:text-white">entfernen</Link>
           </span>
         ) : hint && <span className="mt-0.5 block text-[11px] text-white/45" data-testid={`machine-${host.id}-hint`}>{hint}</span>}
+        {host.os_update && <span className="mt-0.5 block text-[11px]"><OsUpdateState state={host.os_update} compact /></span>}
       </td>
       <td role="cell" data-label="Adresse" className={`${CARD_CELL} min-w-0 [overflow-wrap:anywhere] ${CELL} text-white/55 sm:hidden md:table-cell`}>
         <span className="block break-all tabular-nums">{host.address}</span>
@@ -410,6 +414,8 @@ export function Cockpit() {
   ].filter(Boolean).join(" · ");
   const backups = overview?.backups ?? null;
   const backupsUnreachable = backups?.unreachable_names ?? [];
+  const backupCoverageNotes = backups?.coverage_notes ?? [];
+  const backupsPartial = backupCoverageNotes.length > 0;
   // Platzhalter nicht erreichbarer Server (`unreachable`) sind keine Dienste: sie zählen weder als „läuft“ noch als „läuft nicht“.
   const services = (overview?.services ?? []).filter((s) => !s.unreachable);
   const unhealthyServices = services.filter((s) => s.state === "running" && s.tone === "warn");
@@ -428,7 +434,8 @@ export function Cockpit() {
   // Nur für den Inhaber, der die Liste ändern darf (das filtert schon `GET /overview`).
   const proxyAddresses = (overview?.untrusted_proxies ?? []).map((p) => p.address);
   const legacyEnv = overview?.legacy_env ?? [];
-  const issues = problemHosts.length + servicesDownExtra.length + unhealthyServices.length + (backups?.failed ?? 0) + backupsUnreachable.length + attention.length + (overview?.pending_actions ?? 0);
+  const issues = problemHosts.length + servicesDownExtra.length + unhealthyServices.length + (backups?.failed ?? 0)
+    + backupsUnreachable.length + backupCoverageNotes.length + attention.length + (overview?.pending_actions ?? 0);
 
   // Eigene Apps und erkannte Dienste in einer Liste (`services` bleibt für die Kennzahl „Dienste“).
   const apps = overview?.apps ?? [];
@@ -555,8 +562,8 @@ export function Cockpit() {
             <StatCard
               label="Backups"
               value={backups ? (backups.total === 0 && backupsUnreachable.length > 0 ? "–" : `${backups.ok}/${backups.total}`) : "…"}
-              sub={backups ? backupSummary(backups.total, backups.failed, backupsUnreachable.length, backups.unknown) : ""}
-              tone={backups?.failed ? "danger" : backupsUnreachable.length || backups?.unknown ? "warn" : backups?.total ? "good" : "neutral"}
+              sub={backups ? backupSummary(backups.total, backups.failed, backupsUnreachable.length, backups.unknown, backupsPartial) : ""}
+              tone={backups?.failed ? "danger" : backupsPartial || backupsUnreachable.length || backups?.unknown ? "warn" : backups?.total ? "good" : "neutral"}
             />
           )}
           <StatCard
@@ -678,7 +685,12 @@ export function Cockpit() {
                 ))}
                 {backupsUnreachable.map((name) => (
                   <p key={`backup-unreachable-${name}`} className="flex items-center gap-2 px-4 py-3 text-sm">
-                    <DatabaseBackup size={15} className="text-amber-300" /> Backup-Verbindung nicht erreichbar: {name}
+                    <DatabaseBackup size={15} className="text-amber-300" /> Backup-Daten nicht abrufbar: {name}
+                  </p>
+                ))}
+                {backupCoverageNotes.map((note) => (
+                  <p key={note} className="flex items-center gap-2 px-4 py-3 text-sm">
+                    <DatabaseBackup size={15} className="text-amber-300" /> {note}
                   </p>
                 ))}
                 {overview && overview.pending_actions > 0 && (
@@ -716,11 +728,17 @@ export function Cockpit() {
                     </span>
                   </div>
                 )}
+                {canWriteHosts && canExecute && (
+                  <HelperUpdates hosts={helperHints.filter((hint) => hint.modules.length > 0).map((hint) => ({
+                    id: hint.host_id, name: hint.host_name, target: hint.update_target,
+                  }))} attemptsRemaining={overview?.helper_update_attempts_remaining ?? 0}
+                    onFinished={async () => { await overviewQuery.refetch(); }} />
+                )}
                 {helperHints.map((hint) => (
                   <div key={`helper-hint-${hint.host_id}`} className="flex items-start gap-2 px-4 py-3 text-sm" data-testid="helper-hint">
                     <Info size={15} className="mt-0.5 flex-none text-white/45" aria-hidden />
                     <span className="min-w-0 flex-1 text-white/70">
-                      {canWriteHosts ? (
+                      {canWriteHosts && !hint.example_note ? (
                         <Link
                           to={helperHintTarget(hint)}
                           className="block break-words hover:underline"
@@ -730,9 +748,9 @@ export function Cockpit() {
                       ) : (
                         <span className="block break-words">{helperHintText(hint)}</span>
                       )}
-                      <span className="text-[11px] text-white/45">geprüft {relativeTime(hint.checked_at)}</span>
+                      {!hint.example_note && <span className="text-[11px] text-white/45">geprüft {relativeTime(hint.checked_at)}</span>}
                     </span>
-                    {canWriteHosts && (
+                    {canWriteHosts && !hint.example_note && (
                       <button
                         type="button"
                         onClick={() => dismissHint.mutate(hint.host_id)}

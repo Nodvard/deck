@@ -29,10 +29,18 @@ from ...models import Action, Notification
 from ...services import custom_apps as custom_apps_service
 from ...services import helper_hints as helper_hints_service
 from ...services import notifications as notifications_service
+from ...services import one_time_password
 from ...services.actor_labels import may_see_other_users
+from ...services.auth import user_has_permission
 from ..deps import CurrentUser, SessionDep, require_permission
 from ..responses import error_responses
-from .host_access import root_helpers_for, root_needs_helpers_only
+from .host_access import (
+    HelperUpdateTarget,
+    helper_update_targets,
+    root_helpers_for,
+    root_needs_helpers_only,
+)
+from .notifications import NotificationOut
 
 router = APIRouter(prefix="/overview", tags=["overview"])
 
@@ -40,6 +48,7 @@ router = APIRouter(prefix="/overview", tags=["overview"])
 # gleichzeitiges Neuladen. Zähler aus der eigenen Datenbank sind billig und immer frisch.
 CACHE_TTL_S = 30.0
 SOURCE_TIMEOUT_S = 12.0
+BACKUP_COVERAGE_LIMIT = 5
 
 _cache: dict[str, Any] = {"at": 0.0, "value": None}
 _lock = asyncio.Lock()
@@ -92,6 +101,7 @@ class BackupSummary(BaseModel):
     # Verbindungen ohne Antwort (z. B. ein ausgeschalteter Server) zählen nicht als Job, sonst wären sie ein
     # "unbekannter" Lauf; sie sind eine Warnung für sich.
     unreachable_names: list[str] = []
+    coverage_notes: list[str] = []
 
 
 class AttentionItem(BaseModel):
@@ -111,6 +121,8 @@ class HelperHintOut(BaseModel):
     modules: list[str]
     """Anzeigenamen der Module, deren Skript fehlt oder veraltet ist."""
     checked_at: datetime
+    update_target: HelperUpdateTarget | None = None
+    """SSH-Ziel für die Passwortfreigabe, nur mit Schreib- und Ausführungsrecht."""
     without_root: bool = False
     """`true`: Dort gibt es keine volle sudo-Regel, diese Module haben gerade gar kein root. Sonst laufen sie über die
     volle Regel, außer denen in `no_fallback`."""
@@ -122,6 +134,8 @@ class HelperHintOut(BaseModel):
     full_rule_removable: bool = False
     """`true`: Dort gibt es die volle sudo-Regel, nötig ist sie aber nicht, die Hilfsskripte reichen. `modules` ist dann
     leer, wenn kein Skript fehlt oder veraltet ist."""
+    example_note: str | None = None
+    """Anzeigetext für einen Beispielzustand ohne Hilfsskriptprüfung."""
 
 
 class UntrustedProxyOut(BaseModel):
@@ -172,6 +186,8 @@ class OverviewOut(BaseModel):
     helper_hints: list[HelperHintOut] = []
     """Server, die neu eingerichtet werden sollten, damit die Module mit engen Rechten laufen. Nur aus dem gemerkten
     Stand der letzten Prüfung, ohne SSH beim Abruf; weggeklickte fehlen."""
+    helper_update_attempts_remaining: int | None = None
+    """Freie Passwortversuche des Nutzers, vor der zusätzlichen Grenze je SSH-Ziel."""
     untrusted_proxies: list[UntrustedProxyOut] = []
     """Proxys, die nicht eingetragen sind: Hinter ihnen sieht Nodvard Deck die echten Adressen nicht. Nur für den
     Inhaber, der die Liste als Einziger ändern darf, sonst leer."""
@@ -261,7 +277,9 @@ async def _collect_backups(errors: list[str]) -> BackupSummary | None:
     summary = BackupSummary()
     for provider in providers:
         try:
-            jobs = await asyncio.wait_for(provider.list_jobs(), timeout=SOURCE_TIMEOUT_S)
+            summarize = getattr(provider, "list_summary_jobs", None)
+            request = summarize(timeout=SOURCE_TIMEOUT_S * 0.9) if callable(summarize) else provider.list_jobs()
+            jobs = await asyncio.wait_for(request, timeout=SOURCE_TIMEOUT_S)
         except Exception as exc:  # noqa: BLE001
             errors.append(f"Backups: {str(exc) or type(exc).__name__}")
             continue
@@ -272,6 +290,12 @@ async def _collect_backups(errors: list[str]) -> BackupSummary | None:
                 summary.unreachable_names.append(str(job.get("connection") or job.get("name") or "?"))
                 continue
             summary.total += 1
+            if len(summary.coverage_notes) < BACKUP_COVERAGE_LIMIT and (note := job.get("coverage_note")):
+                connection = job.get("connection")
+                name = connection if note == job.get("task_coverage_note") else job.get("name") or job.get("vmid")
+                entry = f"{name or connection or 'Backup'}: {note}"
+                if entry not in summary.coverage_notes:
+                    summary.coverage_notes.append(entry)
             if status == "ok":
                 summary.ok += 1
             elif status == "failed":
@@ -331,6 +355,9 @@ async def overview(session: SessionDep, user: CurrentUser) -> OverviewOut:
         .limit(6)
     )).scalars().all()
     services: list[ServiceOut] = expensive["services"]
+    hints = await helper_hints_service.current_hints(session, root_helpers_for, root_needs_helpers_only)
+    may_update_helpers = user_has_permission(user, "hosts.write") and user_has_permission(user, "hosts.execute")
+    targets = await helper_update_targets(session, [h.host_id for h in hints if h.modules]) if may_update_helpers else {}
     return OverviewOut(
         services=services,
         services_running=sum(1 for s in services if s.state == "running" and s.tone != "warn"),
@@ -340,17 +367,24 @@ async def overview(session: SessionDep, user: CurrentUser) -> OverviewOut:
         pending_actions=int(pending),
         unread_notifications=int(unread),
         attention=[
-            AttentionItem(id=n.id, ts=n.ts, severity=n.severity, title=n.title, source_ext_id=n.source_ext_id)
+            AttentionItem(
+                id=n.id, ts=n.ts, severity=n.severity, title=NotificationOut.from_model(n).title, source_ext_id=n.source_ext_id,
+            )
             for n in attention_rows
         ],
         helper_hints=[
             HelperHintOut(
                 host_id=h.host_id, host_name=h.host_name, modules=h.modules, checked_at=h.checked_at,
                 without_root=h.without_root, still_used=h.still_used, no_fallback=h.no_fallback,
-                full_rule_removable=h.full_rule_removable,
+                full_rule_removable=h.full_rule_removable, update_target=targets.get(h.host_id),
+                example_note=h.example_note,
             )
-            for h in await helper_hints_service.current_hints(session, root_helpers_for, root_needs_helpers_only)
+            for h in hints
         ],
+        helper_update_attempts_remaining=(
+            one_time_password.remaining_attempts(user.id)
+            if may_update_helpers else None
+        ),
         untrusted_proxies=untrusted_proxy_hints() if user.is_owner else [],
         legacy_env=legacy_env_hints() if user.is_owner else [],
         errors=expensive["errors"],

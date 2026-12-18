@@ -9,6 +9,92 @@ import { HostHistory } from "./HostHistory";
 
 const GB = 1024 ** 3;
 
+function renderPingHistory(series: Record<string, (number | null)[]>, extra: Record<string, unknown> = {}) {
+  const timestamps = Array.from({ length: 10 }, (_, index) => 120 + 30 * index);
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+    range: "1h", source: "lattice", step_s: 30, timestamps, max: {},
+    series: Object.fromEntries(
+      Object.entries(series).map(([key, values]) => [key, timestamps.map((_, index) =>
+        index % 4 === 0 ? values[index / 4] : null,
+      )]),
+    ),
+    ...extra,
+  }))));
+  useAuthStore.setState({ accessToken: "tok", status: "authenticated" } as never);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(<QueryClientProvider client={client}><HostHistory hostId="ping-host" /></QueryClientProvider>);
+}
+
+describe("Ping-Verlauf", () => {
+  it("zeigt Paketverlust und Ausfall getrennt von der Port-Prüfung", async () => {
+    renderPingHistory({
+      ping_loss_percent: [33.3, 100, 0], ping_down_percent: [0, 100, 0],
+      port_down_percent: [0, 0, 0], ping_available: [1, 1, 1],
+    });
+    const loss = await screen.findByTestId("chart-Paketverlust (Ping)");
+    expect(loss).toHaveTextContent("verlorene Pakete");
+    expect(loss.querySelectorAll("svg circle")).toHaveLength(3);
+    const outage = screen.getByTestId("chart-Ausfall");
+    expect(outage).toHaveTextContent("Ping ausgefallen");
+    expect(outage).toHaveTextContent("Port ausgefallen");
+    expect(outage.querySelectorAll("svg circle")).toHaveLength(6);
+    expect(screen.getByText(/Paketverlust zeigt den Anteil fehlender Ping-Antworten/)).toBeInTheDocument();
+  });
+
+  it("zeigt den Rückfall auf die Port-Prüfung ohne erfundene Ping-Werte", async () => {
+    renderPingHistory({ port_down_percent: [0, 100, 0], ping_available: [0, 0, 0] }, { ping_available_latest: 0 });
+    expect(await screen.findByText(/Ping ist hier nicht möglich oder wurde blockiert/)).toHaveTextContent("Paketverlust kann dabei nicht gemessen werden");
+    expect(screen.getByTestId("chart-Ausfall")).toHaveTextContent("Port ausgefallen");
+    expect(screen.queryByTestId("chart-Paketverlust (Ping)")).toBeNull();
+  });
+
+  it("unterscheidet ausgeschalteten Ping von fehlender Unterstützung", async () => {
+    renderPingHistory({ port_down_percent: [0, 0, 0], ping_available: [-1, -1, -1] }, { ping_available_latest: -1 });
+    expect(await screen.findByText("Ping ist ausgeschaltet.")).toBeInTheDocument();
+    expect(screen.queryByText(/Ping ist hier nicht möglich/)).toBeNull();
+  });
+
+  it.each([
+    ["unresolved", "Die Adresse für die Ping-Prüfung konnte nicht aufgelöst werden."],
+    ["timeout", "Die Ping-Prüfung hat zu lange gedauert."],
+  ])("zeigt den Grund für eine fehlende Messung (%s)", async (reason, message) => {
+    renderPingHistory({ ping_available: [0, 0, 0] }, { ping_available_latest: 0, ping_error_latest: reason });
+    expect(await screen.findByText(message, { exact: false })).toBeInTheDocument();
+    expect(screen.queryByText(/Deck nutzt die Port-Prüfung/)).toBeNull();
+    expect(screen.queryByTestId("chart-Paketverlust (Ping)")).toBeNull();
+  });
+
+  it("verwendet bei gemischten Messungen den letzten Ping-Zustand", async () => {
+    renderPingHistory({ port_down_percent: [0, 0, 0], ping_available: [1, 1, 0] }, { ping_available_latest: -1 });
+    expect(await screen.findByText(/Ping ist ausgeschaltet/)).toBeInTheDocument();
+    expect(screen.queryByText(/Ping ist hier nicht möglich/)).toBeNull();
+  });
+
+  it("zeigt verfügbare Kurven mit einem Hinweis auf die ausgefallene Quelle", async () => {
+    renderPingHistory(
+      { ping_loss_percent: [33.3, 0, 0] },
+      { unavailable_sources: ["provider"] },
+    );
+    expect(await screen.findByText("Der Verlauf vom Anbieter ist nicht abrufbar.")).toBeInTheDocument();
+    expect(screen.getByTestId("chart-Paketverlust (Ping)")).toBeInTheDocument();
+    expect(fetch).toHaveBeenCalledWith(
+      "/api/v1/hosts/ping-host/metrics/history?range=1h&include_partial=true", expect.anything(),
+    );
+  });
+
+  it("zeigt Ping und Dateisysteme samt Hinweisen im ergänzten Verlauf", async () => {
+    renderPingHistory({
+      ping_loss_percent: [33.3, 0, 0], "fs_used_percent:/srv": [40, 50, 60],
+    }, { ping_available_latest: -1, includes_provider_history: true });
+    expect(await screen.findByTestId("chart-Paketverlust (Ping)")).toBeInTheDocument();
+    expect(screen.getByTestId("chart-Dateisystem /srv")).toBeInTheDocument();
+    expect(screen.getByText("Ping ist ausgeschaltet.")).toBeInTheDocument();
+    expect(screen.getByText(/Paketverlust zeigt den Anteil fehlender Ping-Antworten/)).toBeInTheDocument();
+    expect(screen.getByText(/Wähle „7 Tage“ für den Wochenverlauf/)).toBeInTheDocument();
+    expect(screen.getByText(/Quelle: Eigene Messung und eingelesene Werte/)).toBeInTheDocument();
+  });
+});
+
 function history(range: string) {
   return {
     range, source: "lattice", step_s: 30, timestamps: [100, 130, 160, 190], max: {},
@@ -58,7 +144,7 @@ describe("HostHistory", () => {
     renderHistory(calls);
     await screen.findByTestId("chart-CPU");
     fireEvent.click(screen.getByRole("button", { name: "7 Tage" }));
-    await waitFor(() => expect(calls.some((c) => c.endsWith("/hosts/h-pi/metrics/history?range=7d"))).toBe(true));
+    await waitFor(() => expect(calls.some((c) => c.endsWith("/hosts/h-pi/metrics/history?range=7d&include_partial=true"))).toBe(true));
     expect(screen.getByRole("button", { name: "7 Tage" })).toHaveAttribute("aria-pressed", "true");
   });
 
@@ -132,13 +218,15 @@ describe("HostHistory", () => {
   describe("Quelle des Verlaufs vom Anbieter", () => {
     const host = { status: "up", last_seen_at: "2026-10-01T10:00:00Z", provider_ext_id: "proxmox" };
 
-    function renderProviderHistory(extensions: unknown, props: Partial<ComponentProps<typeof HostHistory>> = {}) {
+    function renderProviderHistory(extensions: unknown, props: Partial<ComponentProps<typeof HostHistory>> = {}, mixed = false) {
       vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         if (url.endsWith("/extensions")) {
           return extensions === null ? new Response(JSON.stringify({ detail: "kaputt" }), { status: 500 }) : new Response(JSON.stringify(extensions));
         }
-        return new Response(JSON.stringify({ ...history("1h"), source: "provider" }));
+        return new Response(JSON.stringify({
+          ...history("1h"), source: mixed ? "lattice" : "provider", includes_provider_history: mixed,
+        }));
       }));
       useAuthStore.setState({ accessToken: "tok", status: "authenticated" } as never);
       render(
@@ -152,6 +240,11 @@ describe("HostHistory", () => {
       renderProviderHistory([{ id: "proxmox", name: "Eigener Hypervisor", state: "enabled" }]);
       expect(await screen.findByText(/Quelle: Eigener Hypervisor · Auflösung 30 s/)).toBeInTheDocument();
       expect(screen.queryByText(/Quelle: Proxmox/)).toBeNull();
+    });
+
+    it("nennt bei einem ergänzten Verlauf beide Quellen", async () => {
+      renderProviderHistory([{ id: "proxmox", name: "Proxmox VE", state: "enabled" }], {}, true);
+      expect(await screen.findByText(/Quelle: Eigene Messung und Proxmox VE · Auflösung 30 s/)).toBeInTheDocument();
     });
 
     it("kennt auch ein ausgeschaltetes Modul beim Namen", async () => {
@@ -174,4 +267,42 @@ describe("HostHistory", () => {
     expect(stats([null, 2, null, 4])).toEqual({ current: 4, min: 2, avg: 3, max: 4 });
     expect(stats([null, null])).toEqual({ current: null, min: null, avg: null, max: null });
   });
+});
+
+it("zeigt den Füllstand wichtiger Dateisysteme über sieben Tage mit Messlücken", async () => {
+  const calls: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    calls.push(url);
+    if (new URL(url, "http://x").searchParams.get("range") !== "7d") {
+      return new Response(JSON.stringify(history("1h")));
+    }
+    return new Response(JSON.stringify({
+      ...history("7d"),
+      step_s: 1200,
+      timestamps: [1200, 2400, 3600, 4800],
+      series: {
+        "fs_used_percent:/": [80, 85, null, 91],
+        "fs_used_percent:/srv/Daten alt": [40, null, null, 60],
+        "fs_used_percent:/leer": [null, null, null, null],
+      },
+    }));
+  }));
+  useAuthStore.setState({ accessToken: "tok", status: "authenticated" } as never);
+  render(
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <HostHistory hostId="gast" />
+    </QueryClientProvider>,
+  );
+  await screen.findByTestId("chart-CPU");
+  expect(screen.queryByTestId("chart-Dateisystem /")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "7 Tage" }));
+  const root = await screen.findByTestId("chart-Dateisystem /");
+  expect(root.querySelector("tbody")?.textContent).toBe("belegt91 %80 %85 %91 %");
+  expect(screen.getByTestId("chart-Dateisystem /srv/Daten alt")).toBeInTheDocument();
+  expect(screen.queryByTestId("chart-Dateisystem /leer")).toBeNull();
+  expect(screen.getByText(/Wähle „7 Tage“ für den Wochenverlauf/)).toBeInTheDocument();
+  expect(root.querySelector('path[stroke-width="2"]')?.getAttribute("d")).toMatch(/^M[^ML]+L[^ML]+M[^ML]+$/);
+  expect(calls.some((url) => url.endsWith("/hosts/gast/metrics/history?range=7d&include_partial=true"))).toBe(true);
+  expect(screen.getByRole("button", { name: "7 Tage" })).toHaveAttribute("aria-pressed", "true");
 });

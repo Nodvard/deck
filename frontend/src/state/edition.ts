@@ -39,7 +39,7 @@ export const EDITION_WAIT_MS = 10_000;
 let pending: Promise<void> | null = null;
 
 export const useEditionStore = create<EditionState>((set) => ({
-  edition: DECK_EDITION,
+  edition: { ...DECK_EDITION },
   loaded: false,
 
   load() {
@@ -49,7 +49,12 @@ export const useEditionStore = create<EditionState>((set) => ({
     pending = (async () => {
       try {
         const res = await fetch("/api/v1/edition", { signal: controller.signal });
-        if (res.ok) set({ edition: { ...DECK_EDITION, ...((await res.json()) as Partial<Edition>) }, loaded: true });
+        if (res.ok) {
+          const edition = await res.json() as Partial<Edition> | null;
+          if (edition?.id === "deck" || edition?.id === "dock") {
+            set({ edition: { ...DECK_EDITION, ...edition }, loaded: true });
+          }
+        }
       } catch {
         // Ohne Antwort bleibt Nodvard Deck die Vorgabe.
       }
@@ -60,6 +65,11 @@ export const useEditionStore = create<EditionState>((set) => ({
     return pending;
   },
 }));
+
+export function resetEditionStore(): void {
+  pending = null;
+  useEditionStore.setState({ edition: { ...DECK_EDITION }, loaded: false });
+}
 
 /**
  * Die Ausgabe, sobald der Server geantwortet hat; ist die Abfrage beim Start gescheitert, fragt sie noch einmal.

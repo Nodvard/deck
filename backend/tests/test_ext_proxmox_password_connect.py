@@ -38,6 +38,8 @@ from nodvard_deck.models import ExtensionRecord
 from nodvard_deck.models.security import AuditEntry
 from nodvard_deck.services import extensions as extensions_service
 
+from extension_test_support import enable_module
+
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 PASSWORD = "Sehr-Geheim-Pw!7"
 OWNER_PASSWORD = "correct-horse-battery"
@@ -496,12 +498,12 @@ async def _owner_with_proxmox(
     )
     login = await client.post("/api/v1/auth/login", json={"username": "owner1", "password": "correct-horse-battery"})
     token = login.json()["access_token"]
-    enabled = await client.post("/api/v1/extensions/proxmox/enable", headers=_h(token))
+    enabled = await enable_module(client, "/api/v1/extensions/proxmox/enable", headers=_h(token))
     assert enabled.status_code == 200, enabled.text
     record = await db_session.get(ExtensionRecord, "proxmox")
     record.settings = {"connections": list(connections or [])}
     if backups is not None:
-        enabled = await client.post("/api/v1/extensions/backups/enable", headers=_h(token))
+        enabled = await enable_module(client, "/api/v1/extensions/backups/enable", headers=_h(token))
         assert enabled.status_code == 200, enabled.text
         backups_record = await db_session.get(ExtensionRecord, "backups")
         backups_record.settings = {"connections": list(backups)}
@@ -1376,7 +1378,7 @@ async def test_the_certificate_step_says_whether_backups_can_be_connected(client
     token = await _owner_with_proxmox(client, db_session, test_settings)
     r = await client.post("/api/v1/ext/proxmox/connect/certificate", json={"base_url": fake_pve["base_url"]}, headers=_h(token))
     assert r.json()["backups_available"] is False
-    enabled = await client.post("/api/v1/extensions/backups/enable", headers=_h(token))
+    enabled = await enable_module(client, "/api/v1/extensions/backups/enable", headers=_h(token))
     assert enabled.status_code == 200, enabled.text
     r = await client.post("/api/v1/ext/proxmox/connect/certificate", json={"base_url": fake_pve["base_url"]}, headers=_h(token))
     assert r.json()["backups_available"] is True
@@ -1498,7 +1500,7 @@ async def test_without_the_backups_module_or_when_switched_off_no_backup_access_
     assert any("Proxmox-Backups ist nicht eingeschaltet" in note for note in asked.json()["notes"])
     assert "nodvard-backup@pve" not in fake_pve["state"]["users"]
 
-    await client.post("/api/v1/extensions/backups/enable", headers=_h(token))
+    await enable_module(client, "/api/v1/extensions/backups/enable", headers=_h(token))
     off = await _connect(client, token, fake_pve["base_url"], fingerprint=fake_pve["fingerprint"], backups=False, current_password=OWNER_PASSWORD)
     assert off.status_code == 200, off.text
     assert off.json()["backups"] is None

@@ -43,8 +43,9 @@ deliberate, documented break, not an oversight.
 (`subprocess`, `paramiko`, Tesseract, ClamAV) runs via `asyncio.to_thread` / an explicit
 executor. This is why the SSH layer uses `asyncssh` (D-05).
 
-Go would have used fewer resources on a Raspberry Pi and allowed delivery as a single binary.
-The ability to reuse existing code and the available infrastructure libraries drove the choice of Python.
+**Language choice:** Go would have used fewer resources on a Raspberry Pi and allowed delivery as a single binary.
+The ability to reuse code from the predecessor system and the available Python libraries for infrastructure
+integrations drove the choice of Python. The backend therefore uses Python.
 
 **Delivery:** Deck ships as a multi-arch Docker image (D-10).
 
@@ -149,6 +150,9 @@ only as an *enhancement* on top of the declarative base, never as its replacemen
 **no widget without a declarative form.**
 
 The app will only be built once the API is stable.
+
+This decision describes a planned native interface. Mobile client source code is outside this repository.
+An embedded web view uses the web interface and inherits its limitations.
 
 ---
 

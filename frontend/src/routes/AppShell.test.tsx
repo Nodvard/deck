@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -12,6 +12,7 @@ import { useAuthStore } from "../state/auth";
 import { DECK_EDITION, useEditionStore } from "../state/edition";
 import type { PageOut } from "../widgets/types";
 import { AppShell, groupPagesBySection } from "./AppShell";
+import { AccountSettings } from "./settings/AccountSettings";
 import { AboutSettings } from "./settings/AboutSettings";
 
 vi.mock("../lib/ws", () => ({
@@ -41,6 +42,57 @@ describe("groupPagesBySection", () => {
     const sections = groupPagesBySection([page("soc", "Nodvard Shield", "Sicherheit", 20)]);
     expect([...sections.keys()]).toEqual(["Sicherheit"]);
   });
+});
+
+it("übernimmt die im Profil gespeicherte Sprache für Erweiterungshinweise", async () => {
+  const previousShell = window.__nodvardDeck;
+  const me = {
+    id: "u1", username: "nico", display_name: "Nico", email: null, is_owner: true, locale: "de",
+    permissions: ["*"], totp_enabled: false,
+  };
+  window.__nodvardDeck = {} as NodvardDeckShell;
+  const localeEvents = vi.fn(() => window.__nodvardDeck.locale);
+  window.addEventListener("nodvard-deck:locale", localeEvents);
+  const request = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input).replace(/^https?:\/\/[^/]+/, "");
+    const method = init?.method ?? "GET";
+    if (path === "/api/v1/me" && method === "PATCH") Object.assign(me, JSON.parse(init?.body as string));
+    const data = path === "/api/v1/me" ? me : respond(path, method) ?? {};
+    return new Response(JSON.stringify(data), { status: 200 });
+  });
+  vi.stubGlobal("fetch", request);
+  useAuthStore.setState({ accessToken: "tok", status: "authenticated", mfaToken: null, user: { ...me } });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const app = render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={["/konto"]}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route path="/konto" element={<AccountSettings />} />
+          </Route>
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  try {
+    const language = await screen.findByLabelText("Sprache für übersetzte Hinweise");
+    expect(language).toHaveValue("de");
+    expect(window.__nodvardDeck.locale).toBe("de");
+    for (const locale of ["en", "de"]) {
+      fireEvent.change(language, { target: { value: locale } });
+      fireEvent.click(screen.getByRole("button", { name: "Profil speichern" }));
+      await waitFor(() => {
+        expect(me.locale).toBe(locale);
+        expect(window.__nodvardDeck.locale).toBe(locale);
+        expect(localeEvents).toHaveLastReturnedWith(locale);
+      });
+    }
+  } finally {
+    app.unmount();
+    window.removeEventListener("nodvard-deck:locale", localeEvents);
+    window.__nodvardDeck = previousShell;
+    vi.unstubAllGlobals();
+  }
 });
 
 describe("AppShell: Token vorab erneuern", () => {
@@ -437,5 +489,45 @@ describe("AppShell: Serverzustand live", () => {
     events({ name: "host.status_changed", data: { host_id: "h1", status: "down" } });
     expect(client.getQueryState(["hosts", "all"])?.isInvalidated).toBe(true);
     expect(client.getQueryState(["overview"])?.isInvalidated).toBe(true);
+  });
+});
+
+describe("AppShell: fester Platz für Vard", () => {
+  afterEach(() => {
+    useEditionStore.setState({ edition: DECK_EDITION, loaded: false });
+    useAuthStore.setState({ user: null, status: "anonymous" });
+    vi.unstubAllGlobals();
+  });
+
+  it("wartet auf die bestätigte Ausgabe und setzt Vard neben die Bedienelemente im Header", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      const body = path === "/api/v1/me/preferences"
+        ? { first_steps_dismissed: false, vard_enabled: true }
+        : respond(path, init?.method ?? "GET") ?? {};
+      return new Response(JSON.stringify(body));
+    }));
+    useEditionStore.setState({ edition: DECK_EDITION, loaded: false });
+    useAuthStore.setState({ accessToken: "a", status: "authenticated", user: {
+      id: "vard", username: "anna", display_name: "Anna", email: null, locale: "de", permissions: [], is_owner: false,
+    } });
+    const client = new QueryClient();
+    const view = render(<QueryClientProvider client={client}><MemoryRouter><AppShell /></MemoryRouter></QueryClientProvider>);
+    try {
+      await screen.findByText("Anna");
+      await waitFor(() => expect(client.getQueryState(["me", "preferences"])?.status).toBe("success"));
+      expect(document.querySelector('img[src*="/vard/"]')).toBeNull();
+      act(() => useEditionStore.setState({ loaded: true }));
+      const trigger = await screen.findByRole("button", { name: "Vard-Hilfe öffnen" });
+      expect(trigger.closest("header")).toContainElement(screen.getByRole("button", { name: "Suchen oder springen" }));
+      expect(trigger.closest("header")).toHaveClass("flex-none");
+      expect(screen.queryByRole("dialog")).toBeNull();
+      act(() => useEditionStore.setState({ edition: { ...DECK_EDITION, id: "dock" } }));
+      expect(document.querySelector('img[src*="/vard/"]')).toBeNull();
+      expect(screen.queryByRole("button", { name: "Vard-Hilfe öffnen" })).toBeNull();
+    } finally {
+      view.unmount();
+      client.clear();
+    }
   });
 });

@@ -17,11 +17,11 @@ import tarfile
 import tempfile
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, BinaryIO, NamedTuple
@@ -43,6 +43,7 @@ MAX_FEDORA_PAGES = 1000
 MAX_FEDORA_DATA_BYTES = 64 * 1024 * 1024
 FEDORA_PAGE_SIZE = 100
 MAX_UBUNTU_DOWNLOAD = 512 * 1024 * 1024
+MAX_FEDORA_DISCOVERY_PAGES = 5000
 MAX_UBUNTU_TAR = 16 * 1024 * 1024 * 1024
 MAX_UBUNTU_MEMBER = 64 * 1024 * 1024
 MAX_UBUNTU_INDEX = 64 * 1024 * 1024
@@ -68,7 +69,7 @@ _LOCKS: dict[str, asyncio.Lock] = {}
 _UBUNTU_INDEX_LOCK = threading.RLock()
 _UBUNTU_INDEX: tuple[str, OrderedDict[str, _CachedUbuntuIndex]] | None = None
 # Releases ohne Meldungen haben einen eigenen Cache, damit geprüfte Stände erhalten bleiben.
-_UBUNTU_MISSING_RELEASES: OrderedDict[tuple[str, str], None] = OrderedDict()
+_UBUNTU_EMPTY_RELEASES: OrderedDict[tuple[str, str], tuple[tuple[str, int], ...]] = OrderedDict()
 _UBUNTU_UNSUPPORTED = "Für diese Ubuntu-Version enthält das CVE-Archiv keine Daten."
 _UBUNTU_DOWNLOADED: str | None = None
 _CVE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,}")
@@ -110,6 +111,45 @@ class Unsupported(SourceError):
     """Für diese Distribution fehlt eine passende Datenquelle."""
 
 
+@dataclass
+class SourceAudit:
+    download_bytes: int = 0
+    entries: int = 0
+    skipped: Counter[str] = field(default_factory=Counter)
+    largest_values: int = 0
+    largest_chars: int = 0
+    limits: dict[str, dict[str, Any]] = field(default_factory=dict)
+    complete: bool = False
+
+    def measure(self, name: str, value: int, limit: int, entry: str = "") -> None:
+        if name not in self.limits or value > self.limits[name]["value"]:
+            self.limits[name] = {"value": value, "limit": limit, "entry": entry}
+
+    def entry(self, value: Any) -> None:
+        values, chars = _json_size(value)
+        self.entries += 1
+        self.largest_values = max(self.largest_values, values)
+        self.largest_chars = max(self.largest_chars, chars)
+
+
+_SOURCE_AUDIT: ContextVar[SourceAudit | None] = ContextVar("cve_source_audit", default=None)
+
+
+def _json_size(value: Any) -> tuple[int, int]:
+    if isinstance(value, dict):
+        children = [part for pair in value.items() for part in pair]
+    elif isinstance(value, list):
+        children = value
+    else:
+        return 1, len(json.dumps(value, ensure_ascii=False)) - int(isinstance(value, str))
+    values, chars = 1, 0
+    for child in children:
+        count, length = _json_size(child)
+        values += count
+        chars += length
+    return values, chars
+
+
 class SourceLimitError(SourceError):
     """Ein Gesamtbudget der Quelle ist erreicht."""
 
@@ -125,6 +165,12 @@ class _SourceScanTimeout(SourceLimitError):
 def _limit(label: str, reached: float, limit: float, unit: str) -> SourceLimitError:
     value = reached if isinstance(reached, int) else round(reached, 3)
     return SourceLimitError(f"{label}: erreicht {value} {unit}, Grenze {limit} {unit}. Quelle unvollständig.")
+
+
+class _SourceDownloadSizeLimit(SourceLimitError):
+    def __init__(self, reached: int, limit: int) -> None:
+        super().__init__(str(_limit("CVE-Download", reached, limit, "Bytes")))
+        self.reached = reached
 
 
 @asynccontextmanager
@@ -220,8 +266,12 @@ class _UbuntuMemberError(SourceError):
     """Eine einzelne Ubuntu-Meldung überschreitet eine Parsergrenze."""
 
 
-class _UbuntuMemberFormatError(ValueError):
+class _UbuntuMemberFormatError(SourceError):
     """Eine Ubuntu-Meldung enthält ungültige Angaben."""
+
+
+class _UbuntuRecordError(SourceError):
+    """Eine Ubuntu-Meldung hat ein ungültiges Format oder eine ungültige Kennung."""
 
 
 @dataclass(frozen=True)
@@ -408,6 +458,17 @@ def finding(package: Package, cve: str, level: Any, fixed: str | None) -> dict[s
             "cve": cve, "severity": severity(level), "fixed_version": fixed}
 
 
+def _finding_key(row: dict[str, Any]) -> tuple[str, str, str]:
+    return row["package"], row["installed_version"], row["cve"]
+
+
+def _extend_ubuntu_findings(
+    rows: list[dict[str, Any]], previous: list[dict[str, Any]], withdrawn: set[str],
+) -> None:
+    current = {_finding_key(row) for row in rows}
+    rows.extend(row for row in previous if row["cve"] not in withdrawn and _finding_key(row) not in current)
+
+
 async def source_bytes(
     ctx: Any, url: str, *, max_bytes: int | None = None, reuse_on_timeout: bool = True,
 ) -> bytes:
@@ -465,27 +526,42 @@ class _SourcePages:
         self.stamp = 0
         self.count = 0
         self.marker: Path | None = None
+        self.limit = 0
+        self.oversized: dict[int, int] = {}
+        self.cached_gaps: dict[str, int] = {}
+        self.reusable = True
 
     def prepare(self, directory: Path, limit: int) -> None:
         if self.marker is not None:
             return
         self.marker = _source_path(directory, self.url(1)).with_suffix(".pages")
+        self.limit = limit
         # Die Seiten einer vollständigen Abfrage tragen denselben Zeitstempel.
-        # Eine fehlende oder ersetzte Seite macht den ganzen Satz ungültig.
         try:
             marker_stat = self.marker.stat()
-            if 0 < marker_stat.st_size <= 16 and 0 <= time.time() - marker_stat.st_mtime < CACHE_TTL:
-                count = int(self.marker.read_bytes())
+            if 0 < marker_stat.st_size <= 64 * 1024 and 0 <= time.time() - marker_stat.st_mtime < CACHE_TTL:
+                marker = json.loads(self.marker.read_bytes())
+                gaps = {}
+                if isinstance(marker, list) and len(marker) == 3 and marker[2] == limit:
+                    count, gaps, _ = marker
+                else:
+                    count = marker
                 stamp = marker_stat.st_mtime_ns
-                if 1 <= count <= self.max_pages:
+                if (type(count) is int and 1 <= count <= self.max_pages and isinstance(gaps, dict)
+                        and len(gaps) < count
+                        and all(type(value) is int and limit < value <= limit + 64 * 1024 for value in gaps.values())):
                     for page in range(1, count + 1):
+                        if str(page) in gaps:
+                            continue
                         stat = _source_path(directory, self.url(page)).stat()
                         if stat.st_mtime_ns != stamp or not 0 < stat.st_size <= limit:
                             break
                     else:
                         self.stamp, self.count = stamp, count
+                        self.cached_gaps = {self.url(page): gaps[str(page)] for page in range(1, count + 1)
+                                            if str(page) in gaps}
                         return
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             pass
         # Auf Windows speichert das Dateisystem Zeitstempel in Schritten von 100 ns.
         self.stamp = time.time_ns() // 100 * 100
@@ -494,13 +570,25 @@ class _SourcePages:
         token = _SOURCE_PAGES.set(self)
         try:
             return await loader(ctx, self.url(page))
+        except _SourceDownloadSizeLimit as exc:
+            self.oversized[page] = exc.reached
+            raise
+        except SourceLimitError:
+            self.reusable = False
+            raise
         finally:
             _SOURCE_PAGES.reset(token)
 
     async def complete(self, count: int) -> None:
-        if self.marker is not None and not self.count:
+        if self.marker is not None and not self.count and self.reusable:
+            marker = json.dumps([count, self.oversized, self.limit]) if self.oversized else str(count)
             with suppress(OSError):
-                await _store_source_file(self.marker, str(count).encode(), self.stamp)
+                await _store_source_file(self.marker, marker.encode(), self.stamp)
+
+    async def discard(self) -> None:
+        if self.marker is not None and self.count:
+            with suppress(OSError):
+                await asyncio.to_thread(self.marker.unlink, missing_ok=True)
 
 
 async def _source_file(
@@ -512,6 +600,8 @@ async def _source_file(
     pages = _SOURCE_PAGES.get()
     if pages is not None and pages.marker is None:
         await asyncio.to_thread(pages.prepare, directory, limit)
+    if pages is not None and url in pages.cached_gaps:
+        raise _SourceDownloadSizeLimit(pages.cached_gaps[url], limit)
     async with _LOCKS.setdefault(str(path), asyncio.Lock()):
         try:
             stat = path.stat()
@@ -525,17 +615,23 @@ async def _source_file(
             raise SourceLimitError("Der CVE-Seitensatz im Zwischenspeicher wurde während der Prüfung geändert.")
         started = time.monotonic()
         buffer = io.BytesIO()
+        audit = _SOURCE_AUDIT.get()
         deadline = asyncio.timeout(SOURCE_DOWNLOAD_SECONDS)
         try:
             async with deadline, ctx.http.stream("GET", url, timeout=60.0, follow_redirects=False) as response:
                 if response.status_code != 200:
                     raise SourceError(f"Die öffentliche CVE-Datenquelle antwortet mit HTTP {response.status_code}.")
-                async for chunk in response.aiter_bytes(64 * 1024):
+                async for chunk in response.aiter_bytes(min(64 * 1024, limit + 1)):
                     if time.monotonic() - started > SOURCE_DOWNLOAD_SECONDS:
                         raise _limit("CVE-Downloadzeit", time.monotonic() - started, SOURCE_DOWNLOAD_SECONDS, "Sekunden")
                     reached = buffer.tell() + len(chunk)
+                    if audit:
+                        audit.download_bytes += len(chunk)
+                        audit.measure("Download", reached, limit, url)
+                        if limit != MAX_SOURCE_BYTES:
+                            audit.measure("JSON-Download", reached, limit, url)
                     if reached > limit:
-                        raise _limit("CVE-Download", reached, limit, "Bytes")
+                        raise _SourceDownloadSizeLimit(reached, limit)
                     buffer.write(chunk)
         except (SourceLimitError, TimeoutError, httpx.TimeoutException) as exc:
             buffer.close()
@@ -622,6 +718,7 @@ async def ubuntu_source(
         except OSError:
             pass
         temp = path.with_suffix(".tmp")
+        audit = _SOURCE_AUDIT.get()
         total = 0
         started = time.monotonic()
         deadline = asyncio.timeout(UBUNTU_DOWNLOAD_SECONDS)
@@ -638,6 +735,9 @@ async def ubuntu_source(
                         if time.monotonic() - started > UBUNTU_DOWNLOAD_SECONDS:
                             raise _limit("Ubuntu-Downloadzeit", time.monotonic() - started, UBUNTU_DOWNLOAD_SECONDS, "Sekunden")
                         total += len(chunk)
+                        if audit:
+                            audit.download_bytes += len(chunk)
+                            audit.measure("Download", total, MAX_UBUNTU_DOWNLOAD, UBUNTU_OSV_URL)
                         if total > MAX_UBUNTU_DOWNLOAD:
                             raise _limit("Ubuntu-Download", total, MAX_UBUNTU_DOWNLOAD, "Bytes")
                         await asyncio.to_thread(stream.write, chunk)
@@ -680,11 +780,23 @@ async def ubuntu_source(
                 "Bitte die Internetverbindung prüfen und später erneut prüfen."
             ) from exc
         finally:
+            if audit:
+                audit.measure("Downloadzeit (ms)", round((time.monotonic() - started) * 1000),
+                              UBUNTU_DOWNLOAD_SECONDS * 1000)
             try:
                 temp.unlink(missing_ok=True)
             except OSError:
                 pass
         return path, False
+
+
+def _debian_fixed_version(release: dict[str, Any]) -> str | None:
+    fixed = release.get("fixed_version")
+    if fixed in (None, ""):
+        return None
+    if not _valid_deb_version(fixed):
+        raise SourceError("Die Debian-Sicherheitsdaten enthalten eine ungültige Korrekturversion.")
+    return fixed
 
 
 def match_debian(inventory: Inventory, data: Any, unrated: dict[str, int] | None = None) -> list[dict[str, Any]]:
@@ -713,11 +825,9 @@ def match_debian(inventory: Inventory, data: Any, unrated: dict[str, int] | None
             if not isinstance(release, dict):
                 continue
             status = release.get("status")
-            fixed = release.get("fixed_version")
+            fixed = _debian_fixed_version(release)
             if fixed == "0":
                 continue
-            if fixed and (not isinstance(fixed, str) or not _VERSION.fullmatch(fixed)):
-                raise SourceError("Die Debian-Sicherheitsdaten enthalten eine ungültige Korrekturversion.")
             key = (package.source, cve)
             if status not in {"resolved", "open"}:
                 bucket = "undetermined"
@@ -781,6 +891,10 @@ class _UbuntuReader:
 
 class _UbuntuTarInfo(tarfile.TarInfo):
     def _proc_member(self, archive: Any) -> Any:
+        if audit := _SOURCE_AUDIT.get():
+            audit.measure("Archivdatei", self.size, MAX_UBUNTU_MEMBER, self.name)
+            if self.size > MAX_UBUNTU_MEMBER:
+                raise SourceError("Eine Datei im Ubuntu-CVE-Archiv überschreitet 64 MiB.")
         if self.size > MAX_UBUNTU_TAR:
             raise _limit("Ubuntu-TAR-Datei", self.size, MAX_UBUNTU_TAR, "Bytes")
         if self.size > MAX_UBUNTU_MEMBER and self.type not in {tarfile.REGTYPE, tarfile.AREGTYPE}:
@@ -804,6 +918,7 @@ class _UbuntuTarInfo(tarfile.TarInfo):
 class _UbuntuJson:
     def __init__(
         self, stream: BinaryIO, reader: _UbuntuReader, reserve_work: Callable[[int, bool], bool] | None = None,
+        reserve: Callable[[int], bool] | None = None,
     ) -> None:
         self.stream = stream
         self.reader = reader
@@ -813,9 +928,21 @@ class _UbuntuJson:
         self.values_left = MAX_UBUNTU_JSON_VALUES
         self.chars_left = MAX_UBUNTU_JSON_CHARS
         self.reserve_work = reserve_work
+        self.reserve = reserve
         self.work = 0
         self.in_affected = False
         self.affected_error: _UbuntuMemberError | None = None
+        self.staged: tuple[list[_UbuntuEntry | dict[str, Any]], int] | None = None
+        self.staged_error: _UbuntuMemberError | None = None
+
+    def measure(self) -> None:
+        if audit := _SOURCE_AUDIT.get():
+            values = MAX_UBUNTU_JSON_VALUES - self.values_left
+            chars = MAX_UBUNTU_JSON_CHARS - self.chars_left
+            audit.largest_values = max(audit.largest_values, values)
+            audit.largest_chars = max(audit.largest_chars, chars)
+            audit.measure("JSON-Werte", values, MAX_UBUNTU_JSON_VALUES)
+            audit.measure("JSON-Zeichen", chars, MAX_UBUNTU_JSON_CHARS)
 
     def _fill(self) -> bool:
         self.reader.check_deadline()
@@ -842,6 +969,7 @@ class _UbuntuJson:
         self.offset += 1
 
     def _omit(self, message: str) -> bool:
+        self.measure()
         error = _UbuntuMemberError(message)
         if not self.in_affected:
             raise error
@@ -850,14 +978,34 @@ class _UbuntuJson:
             self.affected_error = error
         return False
 
+    def _fits_work(self, reached: int) -> bool:
+        if self.reserve_work is None or self.reserve_work(reached, True):
+            return True
+        if self.in_affected or self.staged is None:
+            return False
+        # Metadaten wie das Rückzugsdatum haben Vorrang vor vorgemerkten Paketen.
+        self._discard_staged()
+        self.staged_error = _UbuntuMemberError(
+            f"Eine Meldung überschreitet das gemeinsame Ubuntu-CVE-Speicherbudget ({MAX_UBUNTU_INDEX_CACHE} Bytes)."
+        )
+        return self.reserve_work(reached, True)
+
     def _grow(self, size: int) -> bool:
         reached = self.work + size
-        if self.reserve_work is not None and not self.reserve_work(reached, True):
+        if not self._fits_work(reached):
             return self._omit(
                 f"Eine Meldung überschreitet das gemeinsame Ubuntu-CVE-Speicherbudget ({MAX_UBUNTU_INDEX_CACHE} Bytes)."
             )
         self.work = reached
         return True
+
+    def _discard_staged(self) -> None:
+        if self.staged is not None:
+            entries, size = self.staged
+            entries.clear()
+            if self.reserve is not None:
+                self.reserve(-size)
+            self.staged = None
 
     def _count(self, *, key: bool = False) -> bool:
         self.values_left -= 1
@@ -903,7 +1051,7 @@ class _UbuntuJson:
                     f"Ein Eintrag enthält zu viel JSON-Text (erreicht: {length}, "
                     f"Grenze: {MAX_UBUNTU_JSON_CHARS} Zeichen)."
                 )
-            if not keep and not quoted and self.reserve_work is not None and not self.reserve_work(work + length * 12, True):
+            if not keep and not quoted and not self._fits_work(work + length * 12):
                 raise _UbuntuMemberError(
                     f"Ein JSON-Wert überschreitet das gemeinsame Ubuntu-CVE-Speicherbudget ({MAX_UBUNTU_INDEX_CACHE} Bytes)."
                 )
@@ -965,14 +1113,12 @@ class _UbuntuJson:
             return items
         return self._scalar(quoted=char == '"', keep=keep)
 
-    def _affected(
-        self, ecosystems: set[str], limit: int, reserve: Callable[[int], bool] | None,
-    ) -> list[_UbuntuEntry] | Exception:
+    def _affected(self, ecosystems: set[str] | None, limit: int) -> list[_UbuntuEntry | dict[str, Any]] | Exception:
         if self._peek() != "[":
             self._value(1, keep=False)
             return TypeError()
         self._expect("[")
-        result = []
+        result: list[_UbuntuEntry | dict[str, Any]] = []
         reserved = 0
         error = None
         size = 0
@@ -983,16 +1129,21 @@ class _UbuntuJson:
             while True:
                 self.values_left = MAX_UBUNTU_JSON_VALUES
                 self.chars_left = MAX_UBUNTU_JSON_CHARS
-                affected = self._value(2, keep=error is None, fields={
-                    "package": {"name": None, "ecosystem": None},
-                    "ranges": {"type": None, "events": None},
-                    "versions": None,
-                })
+                try:
+                    affected = self._value(2, keep=error is None, fields={
+                        "package": {"name": None, "ecosystem": None},
+                        "ranges": {"type": None, "events": None},
+                        "versions": None,
+                    })
+                finally:
+                    self.measure()
                 error = error or self.affected_error
                 package = affected.get("package", {}) if isinstance(affected, dict) else None
                 if error is None and not isinstance(package, dict):
                     error = TypeError()
-                if error is None and package.get("ecosystem") in ecosystems:
+                if error is None and ecosystems is None:
+                    result.append(affected)
+                elif error is None and package.get("ecosystem") in ecosystems:
                     name = package.get("name")
                     if not isinstance(name, str):
                         error = TypeError()
@@ -1008,7 +1159,7 @@ class _UbuntuJson:
                             error = _UbuntuMemberError(
                                 f"Eine Meldung überschreitet die Speichergrenze für den Ubuntu-CVE-Index ({limit} Bytes)."
                             )
-                        elif reserve is None or reserve(entry_size):
+                        elif self.reserve is None or self.reserve(entry_size):
                             result.append(entry)
                             reserved += entry_size
                         del entry
@@ -1016,8 +1167,8 @@ class _UbuntuJson:
                 self.work = work
                 if error is not None and result:
                     result.clear()
-                    if reserve is not None:
-                        reserve(-reserved)
+                    if self.reserve is not None:
+                        self.reserve(-reserved)
                     reserved = 0
                 if self._peek() == "]":
                     break
@@ -1026,11 +1177,11 @@ class _UbuntuJson:
         self.in_affected = False
         self.affected_error = None
         self.values_left, self.chars_left = values_left, chars_left
+        if result:
+            self.staged = result, reserved
         return result if error is None else error
 
-    def load(
-        self, ecosystems: set[str], limit: int, reserve: Callable[[int], bool] | None,
-    ) -> dict[str, Any]:
+    def load(self, ecosystems: set[str] | None, limit: int) -> dict[str, Any]:
         result = {}
         self._expect("{")
         if self._peek() != "}":
@@ -1041,12 +1192,15 @@ class _UbuntuJson:
                 key = self._scalar(quoted=True)
                 self._expect(":")
                 if key == "affected" and not result.get("withdrawn"):
-                    result[key] = self._affected(ecosystems, limit, reserve)
+                    self._discard_staged()
+                    self.staged_error = None
+                    result[key] = self._affected(ecosystems, limit)
                 else:
                     keep = key in {"id", "severity", "withdrawn"}
                     value = self._value(1, keep)
                     if key == "withdrawn":
                         _validate_ubuntu_withdrawn(value)
+                        self._discard_staged()
                     if keep:
                         result[key] = value
                 if self._peek() == "}":
@@ -1056,8 +1210,11 @@ class _UbuntuJson:
         if self._peek():
             raise ValueError
         affected = result.get("affected")
-        if isinstance(affected, Exception) and not result.get("withdrawn"):
-            raise affected
+        if not result.get("withdrawn"):
+            if self.staged_error is not None:
+                raise self.staged_error
+            if isinstance(affected, Exception):
+                raise affected
         return result
 
 
@@ -1073,7 +1230,8 @@ def _validate_ubuntu_withdrawn(value: Any) -> None:
 
 
 def _read_ubuntu_json(
-    stream: BinaryIO, size: int, reader: _UbuntuReader, ecosystems: set[str], limit: int,
+    stream: BinaryIO, size: int, reader: _UbuntuReader, ecosystems: set[str] | None = None,
+    limit: int = MAX_UBUNTU_INDEX,
     reserve: Callable[[int], bool] | None = None,
     reserve_work: Callable[[int, bool], bool] | None = None,
 ) -> Any:
@@ -1083,8 +1241,18 @@ def _read_ubuntu_json(
         result = json.loads(stream.read(size))
         if isinstance(result, dict) and "withdrawn" in result:
             _validate_ubuntu_withdrawn(result["withdrawn"])
+        if audit := _SOURCE_AUDIT.get():
+            values, chars = _json_size(result)
+            audit.largest_values = max(audit.largest_values, values)
+            audit.largest_chars = max(audit.largest_chars, chars)
+            audit.measure("JSON-Werte", values, MAX_UBUNTU_JSON_VALUES)
+            audit.measure("JSON-Zeichen", chars, MAX_UBUNTU_JSON_CHARS)
         return result
-    return _UbuntuJson(stream, reader, reserve_work).load(ecosystems, limit, reserve)
+    parser = _UbuntuJson(stream, reader, reserve_work, reserve)
+    try:
+        return parser.load(ecosystems, limit)
+    finally:
+        parser.measure()
 
 
 @contextmanager
@@ -1107,7 +1275,7 @@ _UbuntuRanges = tuple[tuple[tuple[str, str], ...], ...]
 class _UbuntuEntry(NamedTuple):
     cve: str
     level: str
-    package: str
+    package: str | None
     ranges: _UbuntuRanges
     versions: tuple[str, ...]
     error: str | None = None
@@ -1118,6 +1286,9 @@ class _CachedUbuntuIndex(NamedTuple):
     size: int
     skipped: tuple[tuple[str, int], ...] = ()
     checked_at: float = 0
+    file_stat: os.stat_result | None = None
+    archive_key: str | None = None
+    retained: tuple[_UbuntuEntry, ...] = ()
 
 
 def _ubuntu_ranges(ranges: Any) -> _UbuntuRanges:
@@ -1150,7 +1321,7 @@ def _ubuntu_ranges(ranges: Any) -> _UbuntuRanges:
     return tuple(intervals)
 
 
-def _valid_ubuntu_version(version: Any) -> bool:
+def _valid_deb_version(version: Any) -> bool:
     if not isinstance(version, str):
         return False
     try:
@@ -1167,7 +1338,7 @@ def _ubuntu_entry(cve: str, level: str, package: str, affected: dict[str, Any]) 
     try:
         ranges = _ubuntu_ranges(affected.get("ranges", []))
         versions = affected.get("versions", [])
-        if not isinstance(versions, list) or not all(_valid_ubuntu_version(version) for version in versions):
+        if not isinstance(versions, list) or not all(_valid_deb_version(version) for version in versions):
             raise SourceError("Das Ubuntu-CVE-Archiv enthält eine ungültige Versionsliste.")
     except SourceError as exc:
         return _UbuntuEntry(cve, level, package, (), (), str(exc))
@@ -1176,14 +1347,26 @@ def _ubuntu_entry(cve: str, level: str, package: str, affected: dict[str, Any]) 
     return _UbuntuEntry(cve, level, package, ranges, tuple(versions))
 
 
-def _ubuntu_record_entries(record: Any, ecosystems: set[str]) -> Iterator[_UbuntuEntry]:
+def _ubuntu_record_cve(record: Any, audit: SourceAudit | None = None) -> str | None:
     if not isinstance(record, dict):
-        raise TypeError
+        raise _UbuntuRecordError("Das Ubuntu-CVE-Archiv enthält einen ungültigen Eintrag.")
     identifier = record.get("id", "")
-    if not identifier.startswith("UBUNTU-CVE-") or record.get("withdrawn"):
-        return
+    if not isinstance(identifier, str):
+        raise _UbuntuRecordError("Das Ubuntu-CVE-Archiv enthält eine ungültige CVE-Kennung.")
     cve = identifier.removeprefix("UBUNTU-")
-    if not _CVE.fullmatch(cve):
+    if cve == identifier or not _CVE.fullmatch(cve):
+        if audit is not None:
+            audit.skipped["Keine CVE-Kennung"] += 1
+        return None
+    return cve
+
+
+def _ubuntu_record_entries(record: Any, ecosystems: set[str]) -> Iterator[_UbuntuEntry]:
+    cve = _ubuntu_record_cve(record)
+    if cve is None:
+        return
+    if record.get("withdrawn"):
+        yield _UbuntuEntry(cve, "unknown", None, (), ())
         return
     score = next((item.get("score") for item in record.get("severity", []) if item.get("type") == "Ubuntu"), None)
     level = severity(score) if isinstance(score, str) else "unknown"
@@ -1216,27 +1399,32 @@ def _ubuntu_entry_size(value: Any) -> int:
 
 def _ubuntu_cache_entry_size(release: str, index: _CachedUbuntuIndex) -> int:
     return (sys.getsizeof(release) + sys.getsizeof(index) + sys.getsizeof(index.size) + index.size
-            + _ubuntu_entry_size(index.skipped) + sys.getsizeof(index.checked_at))
+            + _ubuntu_entry_size(index.skipped) + sys.getsizeof(index.checked_at) + _ubuntu_entry_size(index.file_stat)
+            + (sys.getsizeof(index.archive_key) if index.archive_key is not None else 0))
 
 
-def _ubuntu_cache_size() -> int:
-    if _UBUNTU_INDEX is None:
+def _ubuntu_cache_size(cache: tuple[str, OrderedDict[str, _CachedUbuntuIndex]] | None = None) -> int:
+    cache = _UBUNTU_INDEX if cache is None else cache
+    if cache is None:
         return 0
-    key, cached = _UBUNTU_INDEX
+    key, cached = cache
     return (
-        sys.getsizeof(_UBUNTU_INDEX) + sys.getsizeof(key) + sys.getsizeof(cached)
+        sys.getsizeof(cache) + sys.getsizeof(key) + sys.getsizeof(cached)
         + sum(_ubuntu_cache_entry_size(version, entry) for version, entry in cached.items())
     )
 
 
-def _trim_ubuntu_cache(size: int, budget: int, *, keep: str | None = None) -> int:
+def _trim_ubuntu_cache(
+    size: int, budget: int, *, keep: str | None = None, evictable: set[str] | None = None,
+) -> int:
     global _UBUNTU_INDEX
 
     if _UBUNTU_INDEX is None:
         return 0
     cached = _UBUNTU_INDEX[1]
     while cached and size > budget:
-        version = next((version for version in cached if version != keep), None)
+        version = next((version for version in cached
+                        if version != keep and (evictable is None or version in evictable)), None)
         if version is None:
             break
         mapping_size = sys.getsizeof(cached)
@@ -1251,6 +1439,24 @@ def _trim_ubuntu_cache(size: int, budget: int, *, keep: str | None = None) -> in
 def _cache_ubuntu_index(key: str, release: str, index: _CachedUbuntuIndex) -> None:
     global _UBUNTU_INDEX
 
+    if _UBUNTU_INDEX is not None and all(entry.package is None for entry in index.records):
+        cached = _UBUNTU_INDEX[1]
+        previous = cached.get(release)
+        if previous is not None:
+            # Ältere Funde nur für den Rückfall behalten, niemals als aktuelle Archivdaten.
+            withdrawn = {entry.cve for entry in index.records}
+            retained = tuple(entry for group in (previous.records, previous.retained)
+                             for entry in group if entry.cve not in withdrawn)
+            if retained:
+                index = index._replace(retained=retained, size=index.size + _ubuntu_entry_size(retained),
+                                       checked_at=previous.checked_at)
+        if previous is not None or len(cached) < MAX_UBUNTU_INDEX_CACHE_ENTRIES:
+            updated = cached.copy()
+            updated[release] = index._replace(archive_key=key)
+            combined = _UBUNTU_INDEX[0], updated
+            if index.size <= MAX_UBUNTU_INDEX and _ubuntu_cache_size(combined) <= MAX_UBUNTU_INDEX_CACHE:
+                _UBUNTU_INDEX = combined
+        return
     candidate = key, OrderedDict(((release, index),))
     overhead = sys.getsizeof(candidate) + sys.getsizeof(key)
     size = _ubuntu_cache_entry_size(release, index)
@@ -1270,12 +1476,81 @@ def _cache_ubuntu_index(key: str, release: str, index: _CachedUbuntuIndex) -> No
         _UBUNTU_INDEX = candidate
 
 
+def _ubuntu_records(source: BinaryIO) -> Iterator[Any]:
+    audit = _SOURCE_AUDIT.get()
+    started = time.monotonic()
+    reader = _UbuntuReader(source, started + UBUNTU_PARSE_SECONDS)
+    try:
+        with tarfile.open(fileobj=reader, mode="r|", tarinfo=_UbuntuTarInfo) as archive:
+            for member in archive:
+                archive.members.clear()
+                if not member.isfile() or not member.name.endswith(".json"):
+                    if audit:
+                        audit.skipped["Keine JSON-Datei"] += 1
+                    continue
+                if member.size > MAX_UBUNTU_MEMBER:
+                    raise SourceError(
+                        "Eine Datei im Ubuntu-CVE-Archiv überschreitet 64 MiB. "
+                        "Bitte Deck aktualisieren und erneut prüfen."
+                    )
+                stream = archive.extractfile(member)
+                if stream is None:
+                    raise EOFError
+                try:
+                    record = _read_ubuntu_json(stream, member.size, reader)
+                finally:
+                    if audit:
+                        for name in ("JSON-Werte", "JSON-Zeichen"):
+                            if name in audit.limits and not audit.limits[name]["entry"]:
+                                audit.limits[name]["entry"] = member.name
+                yield record
+                del record
+            if archive.fileobj.tell() != archive.offset + 512 or archive.fileobj.read(512) != b"\0" * 512:
+                raise EOFError
+            while chunk := archive.fileobj.read(64 * 1024):
+                if chunk.strip(b"\0"):
+                    raise ValueError
+            padding = len(reader.decoder.unused_data)
+            if reader.decoder.unused_data.strip(b"\0"):
+                raise ValueError
+            while chunk := source.read(64 * 1024):
+                if chunk.strip(b"\0"):
+                    raise ValueError
+                reader.check_deadline()
+                padding += len(chunk)
+            if padding % 4:
+                raise ValueError
+    except lzma.LZMAError as exc:
+        if "Memory usage limit" in str(exc):
+            raise SourceError(
+                "Die Komprimierung des Ubuntu-CVE-Archivs benötigt zu viel Arbeitsspeicher. "
+                "Bitte Deck aktualisieren und erneut prüfen."
+            ) from exc
+        raise SourceError(
+            "Das Ubuntu-CVE-Archiv ist beschädigt oder unvollständig. Bitte später erneut prüfen."
+        ) from exc
+    except (tarfile.TarError, EOFError, OSError, ValueError, TypeError, AttributeError, RecursionError) as exc:
+        if isinstance(exc, SourceError):
+            raise
+        raise SourceError(
+            "Das Ubuntu-CVE-Archiv ist beschädigt oder unvollständig. Bitte später erneut prüfen."
+        ) from exc
+    finally:
+        if audit:
+            audit.measure("Entpacktes Archiv", reader.total, MAX_UBUNTU_TAR)
+            audit.measure("Entpackzeit (ms)", round((time.monotonic() - started) * 1000), UBUNTU_PARSE_SECONDS * 1000)
+
+
 def _ubuntu_index(
     body: bytes | Path, release: str, skipped: dict[str, int] | None = None, *,
     refresh_needed: list[os.stat_result] | None = None, downloaded: bool = False, remember: bool = True,
-) -> tuple[tuple[_UbuntuEntry, ...], os.stat_result | None]:
+    backup_source: Path | None = None, strict_record_format: bool = False,
+) -> tuple[tuple[_UbuntuEntry, ...], tuple[_UbuntuEntry, ...]]:
+    """Liest neue Einträge und liefert bei einem Abbruch ältere Einträge separat."""
     global _UBUNTU_DOWNLOADED, _UBUNTU_INDEX
 
+    # Sicherungskopien werden nur für den laufenden Abgleich eingelesen.
+    use_cache = not isinstance(body, Path) or body.suffix != ".good"
     with _UBUNTU_INDEX_LOCK, _ubuntu_archive(body) as (source, file_stat):
         digest = hashlib.sha256()
         size = 0
@@ -1285,35 +1560,48 @@ def _ubuntu_index(
                 error = _limit("Ubuntu-Archiveingang", size, MAX_UBUNTU_DOWNLOAD, "Bytes")
                 if skipped is None:
                     raise error
-                previous = _UBUNTU_INDEX[1].get(release) if _UBUNTU_INDEX is not None else None
+                previous = _UBUNTU_INDEX[1].get(release) if use_cache and _UBUNTU_INDEX is not None else None
                 if previous is None:
                     skipped[f"Quelle unvollständig: {error}"] = 1
-                    return (), file_stat
+                    return (), ()
                 skipped.update(previous.skipped)
                 age = max(0, time.time() - previous.checked_at)
                 skipped[f"Quelle unvollständig: {error} Letzter geprüfter Index vor {age:.0f} Sekunden."] = 1
-                return previous.records, file_stat
+                return (), previous.records + previous.retained
             digest.update(chunk)
         key = digest.hexdigest()
-        missing_key = key, release
-        if missing_key in _UBUNTU_MISSING_RELEASES:
-            _UBUNTU_MISSING_RELEASES.move_to_end(missing_key)
+        empty_key = key, release
+        # Bei strenger Prüfung müssen zuvor übersprungene Meldungen erneut geprüft werden.
+        warnings = _UBUNTU_EMPTY_RELEASES.get(empty_key) if use_cache else None
+        if warnings is not None and (not strict_record_format or not warnings):
+            _UBUNTU_EMPTY_RELEASES.move_to_end(empty_key)
             if downloaded:
                 _UBUNTU_DOWNLOADED = key
-            raise Unsupported(_UBUNTU_UNSUPPORTED)
-        if _UBUNTU_INDEX is not None and _UBUNTU_INDEX[0] == key and release in _UBUNTU_INDEX[1]:
+            if not warnings:
+                raise Unsupported(_UBUNTU_UNSUPPORTED)
+            if skipped is not None:
+                skipped.update(warnings)
+            return (), ()
+        index = _UBUNTU_INDEX[1].get(release) if use_cache and _UBUNTU_INDEX is not None else None
+        if (index is not None and _UBUNTU_INDEX is not None and (index.archive_key or _UBUNTU_INDEX[0]) == key
+                and (not strict_record_format or not index.skipped)):
             cached = _UBUNTU_INDEX[1]
             cached.move_to_end(release)
             if downloaded:
                 _UBUNTU_DOWNLOADED = key
             if skipped is not None:
-                skipped.update(cached[release].skipped)
-            if remember and isinstance(body, Path) and file_stat is not None and not cached[release].skipped:
+                skipped.update(index.skipped)
+            if remember and isinstance(body, Path) and file_stat is not None and not index.skipped:
                 _remember_ubuntu_archive(body, file_stat, release)
-            return cached[release].records, file_stat
+                extra = _ubuntu_entry_size(file_stat) - _ubuntu_entry_size(index.file_stat)
+                if extra <= 0 or _ubuntu_cache_size() + extra <= MAX_UBUNTU_INDEX_CACHE:
+                    cached[release] = index._replace(file_stat=file_stat)
+            return index.records, ()
+        del index
         source.seek(0)
         ecosystems = {f"Ubuntu:{release}", f"Ubuntu:{release}:LTS"}
         records = []
+        fallback: tuple[_UbuntuEntry, ...] = ()
         index_size = sys.getsizeof(())
         record_slot_size = sys.getsizeof((None,)) - index_size
         placeholder_size = 2 * sys.getsizeof("")
@@ -1325,12 +1613,21 @@ def _ubuntu_index(
             if previous is not None:
                 keep = release
                 # Nur vollständige Indizes können eine Sicherung auf der Platte haben.
-                if not previous.skipped and isinstance(body, Path):
+                if use_cache and not previous.skipped and isinstance(body, Path):
                     with suppress(OSError):
-                        good = body if body.suffix == ".good" else _ubuntu_good_archive(body, release)
-                        if good.is_file():
+                        if _ubuntu_good_archive(body, release).is_file():
                             keep = None
             del previous
+        evictable: set[str] | None = None
+        if not use_cache:
+            evictable = set()
+            if backup_source is not None and _UBUNTU_INDEX is not None:
+                for version, index in _UBUNTU_INDEX[1].items():
+                    if index.file_stat is None:
+                        continue
+                    with suppress(OSError):
+                        if _same_ubuntu_archive(_ubuntu_good_archive(backup_source, version).stat(), index.file_stat):
+                            evictable.add(version)
         omitted: dict[str, int] = {}
         index_skipped = index_peak = 0
         invalid_members = False
@@ -1342,7 +1639,7 @@ def _ubuntu_index(
             nonlocal cache_size, limited_by_previous
             remaining = max(0, MAX_UBUNTU_INDEX_CACHE - reached)
             if evict and cache_size > remaining and reached <= result_limit:
-                cache_size = _trim_ubuntu_cache(cache_size, remaining, keep=keep)
+                cache_size = _trim_ubuntu_cache(cache_size, remaining, keep=keep, evictable=evictable)
                 limited_by_previous |= cache_size > remaining
             if not cache_size:
                 return reached <= result_limit
@@ -1392,6 +1689,8 @@ def _ubuntu_index(
                         record = _read_ubuntu_json(
                             stream, member.size, reader, ecosystems, index_limit, reserve, reserve_work,
                         )
+                        if isinstance(record, dict) and record.get("withdrawn"):
+                            staged_skipped = staged_peak = 0
                         for entry in _ubuntu_record_entries(record, ecosystems):
                             entry_size = _ubuntu_entry_size(entry) + record_slot_size
                             if staged_size:
@@ -1405,10 +1704,13 @@ def _ubuntu_index(
                                 continue
                             index_size = reached
                             records.append(entry)
-                    except (_UbuntuMemberError, ValueError, TypeError, AttributeError, RecursionError) as exc:
+                    except (
+                        _UbuntuRecordError, _UbuntuMemberError, _UbuntuMemberFormatError,
+                        ValueError, TypeError, AttributeError, RecursionError,
+                    ) as exc:
                         del records[record_start:]
                         index_size = size_before_record
-                        if isinstance(exc, SourceError) and not isinstance(exc, _UbuntuMemberError):
+                        if isinstance(exc, _UbuntuRecordError) and strict_record_format:
                             raise
                         if not isinstance(exc, _UbuntuMemberError):
                             invalid_members = True
@@ -1418,9 +1720,8 @@ def _ubuntu_index(
                             reason += f" Datei: {member.name}."
                         _omit_ubuntu_member(omitted, reason)
                     else:
-                        if not record.get("withdrawn"):
-                            index_skipped += staged_skipped
-                            index_peak = max(index_peak, staged_peak)
+                        index_skipped += staged_skipped
+                        index_peak = max(index_peak, staged_peak)
                     finally:
                         del record
                 if archive.fileobj.tell() != archive.offset + 512 or archive.fileobj.read(512) != b"\0" * 512:
@@ -1444,15 +1745,15 @@ def _ubuntu_index(
             for reason, count in reader.omitted.items():
                 _omit_ubuntu_member(omitted, reason, count)
             reason = f"Quelle unvollständig: {exc} Archivintegrität nicht vollständig geprüft."
-            previous = _UBUNTU_INDEX[1].get(release) if _UBUNTU_INDEX is not None else None
+            previous = _UBUNTU_INDEX[1].get(release) if use_cache and _UBUNTU_INDEX is not None else None
             if previous is not None:
-                records = previous.records
-                omitted.update(previous.skipped)
-                index_skipped = 0
+                fallback = previous.records + previous.retained
+                for old_reason, count in previous.skipped:
+                    _omit_ubuntu_member(omitted, old_reason, count)
                 reason += f" Letzter geprüfter Index vor {max(0, time.time() - previous.checked_at):.0f} Sekunden."
             omitted[reason] = 1
         except lzma.LZMAError as exc:
-            if _UBUNTU_INDEX is not None and _UBUNTU_INDEX[0] != key:
+            if use_cache and _UBUNTU_INDEX is not None and _UBUNTU_INDEX[0] != key:
                 _UBUNTU_INDEX = None
             if "Memory usage limit" in str(exc):
                 raise SourceError(
@@ -1462,7 +1763,7 @@ def _ubuntu_index(
                 "Das Ubuntu-CVE-Archiv ist beschädigt oder unvollständig. Bitte später erneut prüfen."
             ) from exc
         except (tarfile.TarError, EOFError, OSError, ValueError, TypeError, AttributeError, RecursionError) as exc:
-            if _UBUNTU_INDEX is not None and _UBUNTU_INDEX[0] != key:
+            if use_cache and _UBUNTU_INDEX is not None and _UBUNTU_INDEX[0] != key:
                 _UBUNTU_INDEX = None
             if isinstance(exc, SourceError):
                 raise
@@ -1482,41 +1783,59 @@ def _ubuntu_index(
         if (refresh_needed is not None and invalid_members and archive_complete
                 and file_stat is not None and _UBUNTU_DOWNLOADED != key):
             refresh_needed.append(file_stat)
+        elif not any(entry.package is not None for entry in result) and not incomplete and not limited_by_previous:
+            if use_cache:
+                if omitted and result:
+                    _cache_ubuntu_index(key, release, _CachedUbuntuIndex(result, index_size, tuple(omitted.items()), time.time()))
+                elif len(release) <= 32:
+                    _UBUNTU_EMPTY_RELEASES[empty_key] = tuple(omitted.items())
+                    if len(_UBUNTU_EMPTY_RELEASES) > MAX_UBUNTU_INDEX_CACHE_ENTRIES:
+                        _UBUNTU_EMPTY_RELEASES.popitem(last=False)
+            if not omitted:
+                raise Unsupported(_UBUNTU_UNSUPPORTED)
         elif not omitted:
             if not result:
-                if len(release) <= 32:
-                    _UBUNTU_MISSING_RELEASES[missing_key] = None
-                    if len(_UBUNTU_MISSING_RELEASES) > MAX_UBUNTU_INDEX_CACHE_ENTRIES:
-                        _UBUNTU_MISSING_RELEASES.popitem(last=False)
                 raise Unsupported(_UBUNTU_UNSUPPORTED)
             if remember and isinstance(body, Path) and file_stat is not None:
                 _remember_ubuntu_archive(body, file_stat, release)
-            _cache_ubuntu_index(key, release, _CachedUbuntuIndex(result, index_size, checked_at=time.time()))
-        elif result and not incomplete and not limited_by_previous:
+            if use_cache:
+                _cache_ubuntu_index(key, release, _CachedUbuntuIndex(
+                    result, index_size, checked_at=time.time(), file_stat=file_stat,
+                ))
+        elif use_cache and result and not incomplete and not limited_by_previous:
             _cache_ubuntu_index(key, release, _CachedUbuntuIndex(result, index_size, tuple(omitted.items()), time.time()))
-        elif result and _UBUNTU_INDEX is not None and _UBUNTU_INDEX[0] != key and not any(
+        elif use_cache and result and _UBUNTU_INDEX is not None and _UBUNTU_INDEX[0] != key and not any(
             "Archivintegrität nicht vollständig geprüft" in reason for reason in omitted
         ):
             _UBUNTU_INDEX = None
         if skipped is not None:
             skipped.update(omitted)
-        return result, file_stat
+        return result, fallback
 
 
 def match_ubuntu_osv(
     inventory: Inventory, body: bytes | Path, skipped: dict[str, int] | None = None, *,
     refresh_needed: list[os.stat_result] | None = None, downloaded: bool = False, remember: bool = True,
+    backup_source: Path | None = None, withdrawn: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Gleicht Pakete mit dem für die Ubuntu-Version eingelesenen OSV-Archiv ab."""
     omitted = skipped if skipped is not None else {}
-    records, _ = _ubuntu_index(
+    records, fallback = _ubuntu_index(
         body, inventory.release, omitted, refresh_needed=refresh_needed, downloaded=downloaded, remember=remember,
+        backup_source=backup_source, strict_record_format=skipped is None,
     )
     if skipped is None:
         for reason in omitted:
             if reason.startswith("Quelle unvollständig:"):
                 raise SourceLimitError(reason)
-    return _match_ubuntu_packages(inventory, records)
+    rows = _match_ubuntu_packages(inventory, records)
+    current_withdrawals = {entry.cve for entry in records if entry.package is None}
+    if fallback:
+        _extend_ubuntu_findings(rows, _match_ubuntu_packages(inventory, fallback), current_withdrawals)
+    if withdrawn is not None:
+        withdrawn.update(current_withdrawals)
+        withdrawn.update(entry.cve for entry in fallback if entry.package is None)
+    return rows
 
 
 def _match_ubuntu_packages(inventory: Inventory, records: tuple[_UbuntuEntry, ...]) -> list[dict[str, Any]]:
@@ -1525,6 +1844,8 @@ def _match_ubuntu_packages(inventory: Inventory, records: tuple[_UbuntuEntry, ..
         packages.setdefault(package.source, []).append(package)
     findings = []
     for entry in records:
+        if entry.package is None:
+            continue
         for package in packages.get(entry.package, ()):
             affected_version, fixed = _osv_affected(package.source_version, entry.ranges, entry.versions)
             if affected_version:
@@ -1563,52 +1884,201 @@ def _child(element: Any, name: str) -> Any:
     return next((child for child in element if _local_name(child) == name), None)
 
 
+def _oval_pattern(wanted: str) -> re.Pattern[str] | None:
+    if len(wanted) > 1000:
+        return None
+    try:
+        return re.compile(wanted)
+    except (re.error, OverflowError, RecursionError):
+        return None
+
+
 def _entity(value: str, rule: Any, *, version: bool = False) -> bool | None:
     if rule is None or rule.get("var_ref"):
         return None
     wanted = rule.text or ""
     operation = rule.get("operation", "equals")
     if operation == "pattern match":
-        if len(wanted) > 1000:
-            return None
-        try:
-            return bool(re.search(wanted, value))
-        except re.error:
-            return None
+        pattern = _oval_pattern(wanted)
+        return bool(pattern.search(value)) if pattern is not None else None
     order = rpm_compare(value, wanted) if version else (value > wanted) - (value < wanted)
     return {"equals": order == 0, "not equal": order != 0, "less than": order < 0,
             "less than or equal": order <= 0, "greater than": order > 0,
             "greater than or equal": order >= 0}.get(operation)
 
 
+def _supported_oval_operator(operator: str) -> bool:
+    return operator in {"AND", "OR"}
+
+
 def _truth(values: list[bool | None], operator: str) -> bool | None:
-    if not values:
+    if not values or not _supported_oval_operator(operator):
         return None
     if operator == "AND":
         return False if False in values else None if None in values else True
-    if operator == "OR":
-        return True if True in values else None if None in values else False
-    return None
+    return True if True in values else None if None in values else False
+
+
+def _oval_cves(metadata: Any) -> dict[str, str | None]:
+    if metadata is None:
+        return {}
+    level = next((node.text for node in metadata.iter() if _local_name(node) == "severity"), None)
+    cves = {}
+    for node in metadata.iter():
+        identifier = node.get("ref_id", "") if _local_name(node) == "reference" else node.text or ""
+        if _CVE.fullmatch(identifier):
+            cves[identifier] = node.get("impact") or level
+    return cves
+
+
+def _oval_elements(root: Any) -> dict[str, Any]:
+    return {element.get("id"): element for element in root.iter() if element.get("id")}
+
+
+def _oval_test_references(node: Any, elements: dict[str, Any]) -> tuple[Any, list[Any]]:
+    obj_ref = _child(node, "object")
+    obj = elements.get(obj_ref.get("object_ref")) if obj_ref is not None else None
+    states = [elements.get(child.get("state_ref")) for child in node if _local_name(child) == "state"]
+    return obj, states
+
+
+def _oval_rpm_name(obj: Any) -> Any:
+    name = _child(obj, "name") if obj is not None else None
+    if name is None or name.get("var_ref") or not (name.text or "").strip():
+        return None
+    return name
+
+
+_OVAL_RPM_CHECKS = {"all": "AND", "at least one": "OR"}
+
+
+def _audit_oval_rules(body: bytes) -> None:
+    root = _oval_document(body)
+    elements = _oval_elements(root)
+    rules = [node for node in root.iter() if _local_name(node) == "definition" and _oval_cves(_child(node, "metadata"))]
+    if not rules:
+        raise SourceError("Die RHEL-OVAL-Daten enthalten keine auswertbaren CVE-Prüfregeln.")
+    error = "Die RHEL-OVAL-Regeln enthalten einen fehlenden oder ungültigen Verweis."
+    operator_error = "Die RHEL-OVAL-Regeln enthalten einen nicht unterstützten Operator."
+    checked: set[str] = set()
+
+    def check(node: Any, visiting: set[str], depth: int) -> None:
+        if node is None or depth > 80:
+            raise SourceError(error)
+        kind = _local_name(node)
+        if kind == "criterion":
+            ref = node.get("test_ref", "")
+            test = elements.get(ref)
+            if test is None or not _local_name(test).endswith("_test"):
+                raise SourceError(error)
+            if ref not in checked:
+                obj, states = _oval_test_references(test, elements)
+                if obj is None or any(state is None for state in states):
+                    raise SourceError(error)
+                if _local_name(test) == "rpminfo_test":
+                    if test.get("check", "all") not in _OVAL_RPM_CHECKS:
+                        raise SourceError(operator_error)
+                    if states and not _supported_oval_operator(test.get("state_operator", "AND")):
+                        raise SourceError(operator_error)
+                    if any(not _supported_oval_operator(state.get("operator", "AND")) for state in states):
+                        raise SourceError(operator_error)
+                    name = _oval_rpm_name(obj)
+                    if name is None:
+                        raise SourceError(error)
+                    if name.get("operation") == "pattern match" and _oval_pattern(name.text) is None:
+                        raise SourceError("Die RHEL-OVAL-Regeln enthalten ein ungültiges oder zu langes Paketnamensmuster.")
+                    if any(
+                        rule.get("operation") == "pattern match" and _oval_pattern(rule.text or "") is None
+                        for state in states for rule in state
+                    ):
+                        raise SourceError("Die RHEL-OVAL-Regeln enthalten ein ungültiges oder zu langes Zustandsmuster.")
+                checked.add(ref)
+        elif kind == "extend_definition":
+            ref = node.get("definition_ref", "")
+            definition = elements.get(ref)
+            if definition is None or _local_name(definition) != "definition" or ref in visiting:
+                raise SourceError(error)
+            if ref not in checked:
+                check(_child(definition, "criteria"), visiting | {ref}, depth + 1)
+                checked.add(ref)
+        elif kind == "criteria" and len(node):
+            if not _supported_oval_operator(node.get("operator", "AND")):
+                raise SourceError(operator_error)
+            for child in node:
+                check(child, visiting, depth + 1)
+        else:
+            raise SourceError(error)
+
+    for rule in rules:
+        check(_child(rule, "criteria"), set(), 0)
+
+
+def _oval_document(body: bytes) -> Any:
+    rules = _OvalRules(full=True)
+    parser = ElementTree.DefusedXMLParser(target=rules)
+    reader = _OvalReader(body)
+    try:
+        while chunk := reader.read(64 * 1024):
+            parser.feed(chunk)
+        root = parser.close()
+    except (ValueError, OSError, EOFError, ElementTree.ParseError) as exc:
+        if isinstance(exc, SourceError):
+            raise
+        raise SourceError("Die RHEL-Sicherheitsdaten enthalten kein gültiges OVAL-Dokument.") from exc
+    finally:
+        reader.stream.close()
+    if _local_name(root) != "oval_definitions":
+        raise SourceError("Die RHEL-Sicherheitsdaten haben ein unbekanntes Format.")
+    definitions = [node for node in root.iter() if _local_name(node) == "definition"]
+    if not definitions:
+        raise SourceError("Die RHEL-Sicherheitsdaten enthalten keine Prüfregeln.")
+    if audit := _SOURCE_AUDIT.get():
+        for node in definitions:
+            audit.entries += 1
+            values = list(node.iter())
+            audit.largest_values = max(audit.largest_values, len(values))
+            audit.largest_chars = max(audit.largest_chars, sum(
+                len(item.text or "") + len(item.tail or "")
+                + sum(len(key) + len(value) for key, value in item.attrib.items()) for item in values
+            ))
+            metadata = _child(node, "metadata")
+            if metadata is None:
+                audit.skipped["Keine Metadaten"] += 1
+            elif not _oval_cves(metadata):
+                audit.skipped["Keine CVE-Kennung"] += 1
+    return root
 
 
 class _OvalReader:
     def __init__(self, body: bytes) -> None:
-        self.stream = bz2.BZ2File(io.BytesIO(body))
+        self.stream = io.BytesIO(body)
+        self.decoder = bz2.BZ2Decompressor()
         self.total = 0
 
     def read(self, size: int) -> bytes:
-        data = self.stream.read(min(size, max(1, MAX_XML_BYTES - self.total)))
-        self.total += len(data)
-        if self.total > MAX_XML_BYTES:
-            raise _limit("RHEL-OVAL entpackt", self.total, MAX_XML_BYTES, "Bytes")
-        return data
+        while True:
+            if self.decoder.eof:
+                if self.decoder.unused_data or self.stream.read(1):
+                    raise SourceError("Die RHEL-Sicherheitsdaten sind unvollständig oder enthalten angehängte Daten.")
+                return b""
+            data = self.stream.read(64 * 1024) if self.decoder.needs_input else b""
+            if not data and self.decoder.needs_input:
+                raise SourceError("Die RHEL-Sicherheitsdaten sind unvollständig.")
+            chunk = self.decoder.decompress(data, max_length=min(size, max(1, MAX_XML_BYTES - self.total)))
+            self.total += len(chunk)
+            if audit := _SOURCE_AUDIT.get():
+                audit.measure("XML", self.total, MAX_XML_BYTES)
+            if self.total > MAX_XML_BYTES:
+                raise _limit("RHEL-OVAL entpackt", self.total, MAX_XML_BYTES, "Bytes")
+            if chunk:
+                return chunk
 
 
 class _OvalRules:
     _NEEDED = frozenset({("definitions", "definition"), ("tests", "rpminfo_test"),
                          ("objects", "rpminfo_object"), ("states", "rpminfo_state")})
 
-    def __init__(self) -> None:
+    def __init__(self, *, full: bool = False) -> None:
         self.elements: dict[str, Any] = {}
         self.definitions: list[Any] = []
         self._depth = 0
@@ -1616,9 +2086,12 @@ class _OvalRules:
         self._builder: TreeBuilder | None = None
         self._nodes = 0
         self._chars = 0
+        self._document = TreeBuilder() if full else None
 
     def _count_chars(self, count: int) -> None:
         self._chars += count
+        if audit := _SOURCE_AUDIT.get():
+            audit.measure("OVAL-Prüftexte", self._chars, MAX_OVAL_TEXT_CHARS)
         if self._chars > MAX_OVAL_TEXT_CHARS:
             raise _limit("RHEL-OVAL-Prüftexte", self._chars, MAX_OVAL_TEXT_CHARS, "Zeichen")
 
@@ -1633,15 +2106,21 @@ class _OvalRules:
             self._builder = TreeBuilder()
         if self._builder is not None:
             self._nodes += 1
+            if audit := _SOURCE_AUDIT.get():
+                audit.measure("OVAL-Prüfdaten", self._nodes, MAX_OVAL_ELEMENTS)
             if self._nodes > MAX_OVAL_ELEMENTS:
                 raise _limit("RHEL-OVAL-Prüfdaten", self._nodes, MAX_OVAL_ELEMENTS, "XML-Knoten")
             self._count_chars(sum(len(key) + len(value) for key, value in attributes.items()))
             self._builder.start(tag, attributes)
+        if self._document is not None:
+            self._document.start(tag, attributes)
 
     def data(self, text: str) -> None:
         if self._builder is not None:
             self._count_chars(len(text))
             self._builder.data(text)
+        if self._document is not None:
+            self._document.data(text)
 
     def end(self, tag: str) -> None:
         if self._builder is not None:
@@ -1653,6 +2132,11 @@ class _OvalRules:
                 if self._section == "definitions":
                     self.definitions.append(node)
         self._depth -= 1
+        if self._document is not None:
+            self._document.end(tag)
+
+    def close(self) -> Any:
+        return self._document.close() if self._document is not None else None
 
 
 def match_rhel_oval(inventory: Inventory, body: bytes) -> list[dict[str, Any]]:
@@ -1684,16 +2168,11 @@ def match_rhel_oval(inventory: Inventory, body: bytes) -> list[dict[str, Any]]:
         if test_id in tested:
             return tested[test_id]
         node = elements.get(test_id)
-        if node is None:
+        if node is None or _local_name(node) != "rpminfo_test":
             return None, set()
-        obj_ref = _child(node, "object")
-        obj = elements.get(obj_ref.get("object_ref")) if obj_ref is not None else None
-        if obj is None:
-            return None, set()
-        if _local_name(node) != "rpminfo_test":
-            return None, set()
-        name = _child(obj, "name")
-        if name is None or name.get("var_ref"):
+        obj, states = _oval_test_references(node, elements)
+        name = _oval_rpm_name(obj)
+        if name is None:
             return None, set()
         if name.get("operation", "equals") == "equals":
             candidates = package_map.get(name.text or "", [])
@@ -1707,7 +2186,6 @@ def match_rhel_oval(inventory: Inventory, body: bytes) -> list[dict[str, Any]]:
             return not candidates, set()
         if not candidates:
             return False, set()
-        states = [elements.get(child.get("state_ref")) for child in node if _local_name(child) == "state"]
         matches = set()
         verdicts = []
         for package in candidates:
@@ -1743,8 +2221,8 @@ def match_rhel_oval(inventory: Inventory, body: bytes) -> list[dict[str, Any]]:
             verdicts.append(passed)
             if passed:
                 matches.update((package, fixed) for fixed in fixes or [None])
-        check = node.get("check", "all")
-        verdict = _truth(verdicts, "OR" if check == "at least one" else "AND") if check in {"all", "at least one"} else None
+        operator = _OVAL_RPM_CHECKS.get(node.get("check", "all"))
+        verdict = _truth(verdicts, operator) if operator is not None else None
         tested[test_id] = verdict, matches
         return verdict, matches
 
@@ -1773,15 +2251,7 @@ def match_rhel_oval(inventory: Inventory, body: bytes) -> list[dict[str, Any]]:
             return []
         raise SourceError("Die RHEL-Sicherheitsdaten enthalten keine Prüfregeln.")
     for definition in rules.definitions:
-        metadata = _child(definition, "metadata")
-        if metadata is None:
-            continue
-        cves: dict[str, str] = {}
-        level = next((node.text for node in metadata.iter() if _local_name(node) == "severity"), None)
-        for node in metadata.iter():
-            cve = node.get("ref_id", "") if _local_name(node) == "reference" else node.text or ""
-            if _CVE.fullmatch(cve):
-                cves[cve] = node.get("impact") or level
+        cves = _oval_cves(_child(definition, "metadata"))
         if not cves:
             continue
         verdict, matches = evaluate(_child(definition, "criteria"))
@@ -1808,6 +2278,28 @@ def match_rhel_oval(inventory: Inventory, body: bytes) -> list[dict[str, Any]]:
     return findings
 
 
+def _fedora_cves(record: dict[str, Any]) -> set[str]:
+    cves = set(_CVE.findall(str(record.get("notes", ""))))
+    for bug in record.get("bugs", []):
+        cves.update(_CVE.findall(str(bug.get("title", ""))))
+    return cves
+
+
+def _fedora_fixes(record: dict[str, Any], release: str) -> Iterator[tuple[str, str]]:
+    for build in record.get("builds", []):
+        if build.get("type", "rpm") != "rpm":
+            continue
+        parts = str(build.get("nvr", "")).rsplit("-", 2)
+        if len(parts) != 3 or not re.search(rf"\.fc{re.escape(release)}(?:\.|$)", parts[2]):
+            continue
+        epoch = build.get("epoch")
+        if epoch is None:
+            epoch = 0
+        if type(epoch) is not int or epoch < 0:
+            raise SourceError("Die Fedora-Sicherheitsdaten enthalten eine ungültige Epoch-Angabe.")
+        yield parts[0], f"{epoch}:{parts[1]}-{parts[2]}"
+
+
 def match_fedora(inventory: Inventory, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     findings = []
     packages: dict[str, list[Package]] = {}
@@ -1818,21 +2310,10 @@ def match_fedora(inventory: Inventory, records: list[dict[str, Any]]) -> list[di
             continue
         if record.get("status") != "stable" or record.get("type") != "security":
             continue
-        cves = set(_CVE.findall(str(record.get("notes", ""))))
-        for bug in record.get("bugs", []):
-            cves.update(_CVE.findall(str(bug.get("title", ""))))
+        cves = _fedora_cves(record)
         level = "critical" if record.get("severity") == "urgent" else record.get("severity")
-        for build in record.get("builds", []):
-            if build.get("type", "rpm") != "rpm":
-                continue
-            parts = str(build.get("nvr", "")).rsplit("-", 2)
-            if len(parts) != 3 or not re.search(rf"\.fc{re.escape(inventory.release)}(?:\.|$)", parts[2]):
-                continue
-            epoch = build.get("epoch") or 0
-            if not isinstance(epoch, int) or epoch < 0:
-                raise SourceError("Die Fedora-Sicherheitsdaten enthalten eine ungültige Epoch-Angabe.")
-            fixed = f"{epoch}:{parts[1]}-{parts[2]}"
-            for package in packages.get(parts[0], []):
+        for name, fixed in _fedora_fixes(record, inventory.release):
+            for package in packages.get(name, []):
                 if rpm_compare(package.source_version, fixed) >= 0:
                     continue
                 if not cves:
@@ -1856,65 +2337,101 @@ def _fedora_page_size(updates: list[Any], budget: int) -> int:
     return size
 
 
-async def fedora_data(ctx: Any, release: str) -> list[dict[str, Any]]:
-    records = []
+async def fedora_data(ctx: Any, release: str | None) -> list[dict[str, Any]]:
+    return [record async for page in _fedora_pages(ctx, release) for record in page]
+
+
+async def _fedora_pages(
+    ctx: Any, release: str | None, *, overview: dict[str, set[str]] | None = None,
+) -> AsyncIterator[list[dict[str, Any]]]:
     size = 0
     seen = set()
     page = 1
     pages = None
     incomplete = False
     started = time.monotonic()
+    limit = MAX_FEDORA_PAGES if release is not None else MAX_FEDORA_DISCOVERY_PAGES
+    measurement = f"Seiten Fedora {release}" if release is not None else "Seiten Fedora-Übersicht"
+    selected = f"releases=F{release}&" if release is not None else ""
+    audit = _SOURCE_AUDIT.get()
 
     def page_url(page: int) -> str:
-        return f"{FEDORA_URL}?releases=F{release}&type=security&status=stable&rows_per_page={FEDORA_PAGE_SIZE}&page={page}"
+        return f"{FEDORA_URL}?{selected}type=security&status=stable&rows_per_page={FEDORA_PAGE_SIZE}&page={page}"
 
-    cache = _SourcePages(page_url, MAX_FEDORA_PAGES)
-    while page <= MAX_FEDORA_PAGES:
+    def fits(reached: int) -> bool:
+        if audit:
+            audit.measure("Fedora-Speicher", reached, MAX_FEDORA_DATA_BYTES)
+        if reached > MAX_FEDORA_DATA_BYTES:
+            source_notice(str(_limit("Fedora-Speichergrenze", reached, MAX_FEDORA_DATA_BYTES, "Bytes")))
+            return False
+        return True
+
+    cache = _SourcePages(page_url, limit)
+    while page <= limit:
         try:
             async with _source_scan_step("Fedora-Laufzeit", started, SOURCE_SCAN_SECONDS, time.monotonic):
                 data = await cache.load(ctx, page, source_json)
         except _SourceScanTimeout as exc:
             source_notice(str(exc))
-            return records
+            return
         except SourceLimitError as exc:
             source_notice(f"1 Fedora-Seite übersprungen (Seite {page}). {exc}", summary="Fedora-Seiten übersprungen.")
             incomplete = True
             if pages is not None and page >= pages:
-                return records
+                await cache.complete(page)
+                return
             page += 1
             continue
-        if not isinstance(data, dict) or not isinstance(data.get("updates"), list) or not isinstance(data.get("pages"), int):
+        if not isinstance(data, dict) or not isinstance(data.get("updates"), list) or type(data.get("pages")) is not int:
             raise SourceError("Die Fedora-Sicherheitsdaten haben ein unbekanntes Format.")
+        expected_pages = pages
         pages = data["pages"]
         updates = data["updates"]
+        if audit:
+            audit.measure(measurement, pages, limit)
+        if pages > limit:
+            source_notice(str(_limit("Fedora-Seitenzahl", pages, limit, "Seiten")))
+            incomplete = True
+        if not updates and page == 1 and pages in {0, 1}:
+            raise Unsupported("Für diese Fedora-Version enthält Bodhi keine Sicherheitsdaten.")
+        if pages < page or (expected_pages is not None and pages != expected_pages) or not updates:
+            raise SourceError("Die Fedora-Sicherheitsdaten sind unvollständig.")
         if len(updates) > FEDORA_PAGE_SIZE:
             error = _limit("Fedora-Seitengröße", len(updates), FEDORA_PAGE_SIZE, "Einträge")
             source_notice(f"1 Fedora-Seite übersprungen (Seite {page}). {error}", summary="Fedora-Seiten übersprungen.")
             incomplete = True
             if page >= pages:
-                return records
+                await cache.complete(page)
+                return
             page += 1
             continue
-        size += _fedora_page_size(updates, MAX_FEDORA_DATA_BYTES - size)
-        if size > MAX_FEDORA_DATA_BYTES:
-            source_notice(str(_limit("Fedora-Speichergrenze", size, MAX_FEDORA_DATA_BYTES, "Bytes")))
-            return records
+        reached = size + _fedora_page_size(updates, MAX_FEDORA_DATA_BYTES - size)
+        if overview is None:
+            size = reached
+            if not fits(size):
+                return
         for row in updates:
-            if not isinstance(row, dict) or not row.get("alias") or row["alias"] in seen:
+            alias = row.get("alias") if isinstance(row, dict) else None
+            if not isinstance(alias, str) or not alias or alias in seen:
                 raise SourceError("Die Fedora-Sicherheitsdaten enthalten unvollständige oder doppelte Einträge.")
-            seen.add(row["alias"])
-        records.extend(updates)
+            seen.add(alias)
+            if overview is not None:
+                size += sys.getsizeof(alias)
+        yield updates
+        if overview is not None:
+            # Nur die aktuelle Seite und die bisher gesammelten Kennungen bleiben im Speicher.
+            reached += sys.getsizeof(seen) + sys.getsizeof(overview)
+            reached += sum(sys.getsizeof(version) + sys.getsizeof(keys) for version, keys in overview.items())
+            if not fits(reached):
+                return
         if page >= pages:
-            if not incomplete:
-                await cache.complete(page)
-                if not seen:
-                    raise Unsupported("Für diese Fedora-Version enthält Bodhi keine Sicherheitsdaten.")
-            return records
-        if not updates:
-            raise SourceError("Die Fedora-Sicherheitsdaten sind unvollständig.")
+            await cache.complete(page)
+            if not incomplete and not seen:
+                raise Unsupported("Für diese Fedora-Version enthält Bodhi keine Sicherheitsdaten.")
+            return
+        del data, updates, row
         page += 1
-    source_notice(str(_limit("Fedora-Seitenzahl", page, MAX_FEDORA_PAGES, "Seiten")))
-    return records
+    source_notice(str(_limit("Fedora-Seitenzahl", page, limit, "Seiten")))
 
 
 async def rpm_findings(ctx: Any, inventory: Inventory) -> list[dict[str, Any]]:
@@ -1960,14 +2477,21 @@ async def rpm_findings(ctx: Any, inventory: Inventory) -> list[dict[str, Any]]:
     raise Unsupported("Für diese RHEL-Version ist keine aktuelle CVE-Datenquelle eingerichtet.")
 
 
-async def _ubuntu_findings(ctx: Any, inventory: Inventory, skipped: dict[str, int]) -> list[dict[str, Any]]:
+async def _ubuntu_findings(ctx: Any, inventory: Inventory | None, skipped: dict[str, int] | None = None) -> list[dict[str, Any]]:
+    if inventory is None:
+        path, _ = await ubuntu_source(ctx)
+        await asyncio.to_thread(_audit_ubuntu, path)
+        return []
+    if skipped is None:
+        skipped = {}
     refresh_needed: list[os.stat_result] = []
+    withdrawn: set[str] = set()
     for attempt in range(2):
         path, cached = await ubuntu_source(ctx)
         try:
             rows = await asyncio.to_thread(
                 match_ubuntu_osv, inventory, path, skipped,
-                refresh_needed=refresh_needed if cached else None, downloaded=not cached,
+                refresh_needed=refresh_needed if cached else None, downloaded=not cached, withdrawn=withdrawn,
             )
             break
         except FileNotFoundError as exc:
@@ -1984,6 +2508,7 @@ async def _ubuntu_findings(ctx: Any, inventory: Inventory, skipped: dict[str, in
                     pass
             raise
 
+    refresh_failed = bool(refresh_needed)
     if refresh_needed:
         refreshed_records: tuple[_UbuntuEntry, ...] = ()
         refreshed_skipped: dict[str, int] = {}
@@ -2001,31 +2526,212 @@ async def _ubuntu_findings(ctx: Any, inventory: Inventory, skipped: dict[str, in
         try:
             _, cached = await ubuntu_source(ctx, refresh=refresh_needed[0], verify=verify, release=inventory.release)
             if cached and not _same_ubuntu_archive(path.stat(), refresh_needed[0]):
-                refreshed_records, _ = await asyncio.to_thread(_ubuntu_index, path, inventory.release, refreshed_skipped)
+                refreshed_withdrawals: set[str] = set()
+                rows = await asyncio.to_thread(
+                    match_ubuntu_osv, inventory, path, refreshed_skipped, withdrawn=refreshed_withdrawals,
+                )
+                withdrawn = refreshed_withdrawals
                 cached = False
-            if not cached:
+            elif not cached:
                 rows = await asyncio.to_thread(_match_ubuntu_packages, inventory, refreshed_records)
+                withdrawn = {entry.cve for entry in refreshed_records if entry.package is None}
+            if not cached:
                 skipped.clear()
                 skipped.update(refreshed_skipped)
+                refresh_failed = False
         except SourceError as exc:
             source_notice(f"Ubuntu-Neuabruf fehlgeschlagen. {exc}")
         except OSError:
             source_notice("Ubuntu-Neuabruf fehlgeschlagen. Das Archiv ist nicht mehr verfügbar.")
 
-    if any("Archivintegrität nicht vollständig geprüft" in reason or reason.startswith(
+    if refresh_failed or any("Archivintegrität nicht vollständig geprüft" in reason or reason.startswith(
         "Quelle unvollständig: Ubuntu-Archiveingang"
     ) for reason in skipped):
-        for good in (_ubuntu_good_archive(path, inventory.release), path.with_suffix(".good")):
+        legacy = path.with_suffix(".good")
+        for good in (_ubuntu_good_archive(path, inventory.release), legacy):
             previous_skipped: dict[str, int] = {}
             try:
                 age = max(0, time.time() - good.stat().st_mtime)
-                previous = await asyncio.to_thread(match_ubuntu_osv, inventory, good, previous_skipped, remember=False)
+                previous = await asyncio.to_thread(
+                    match_ubuntu_osv, inventory, good, previous_skipped, remember=False, backup_source=path,
+                )
             except (OSError, SourceError):
                 continue
-            if not previous_skipped:
+            if not previous_skipped or (good == legacy and previous and not any(
+                reason.startswith("Quelle unvollständig:") for reason in previous_skipped
+            )):
+                for reason, count in previous_skipped.items():
+                    skipped[reason] = skipped.get(reason, 0) + count
                 source_notice(f"Ubuntu: letzter geprüfter Stand vor {age:.0f} Sekunden.")
-                return previous
+                if previous_skipped:
+                    source_notice("Ubuntu: Die Auslassungszahlen berücksichtigen beide Archive.")
+                _extend_ubuntu_findings(rows, previous, withdrawn)
+                break
     return rows
+
+
+def _audit_ubuntu(path: Path) -> None:
+    audit = _SOURCE_AUDIT.get()
+    assert audit is not None
+    sizes: dict[str, int] = {}
+    slot = sys.getsizeof((None,)) - sys.getsizeof(())
+    limit = min(MAX_UBUNTU_INDEX, MAX_UBUNTU_INDEX_CACHE)
+    withdrawal_size = 0
+
+    def measure(release: str) -> None:
+        size = sizes[release] + withdrawal_size
+        audit.measure(f"Index {release}", size, limit)
+        if size > limit:
+            raise _UbuntuIndexLimitError(
+                "Die Ubuntu-CVE-Daten für diese Version überschreiten die Speichergrenze. "
+                "Bitte Deck aktualisieren und erneut prüfen."
+            )
+
+    with _ubuntu_archive(path) as (source, _):
+        for record in _ubuntu_records(source):
+            audit.entries += 1
+            if _ubuntu_record_cve(record, audit) is None:
+                continue
+            if record.get("withdrawn"):
+                audit.skipped["Zurückgezogen"] += 1
+                withdrawal_size += _ubuntu_entry_size(next(_ubuntu_record_entries(record, set()))) + slot
+                continue
+            releases = {
+                item.get("package", {}).get("ecosystem", "").split(":")[1]
+                for item in record.get("affected", [])
+                if item.get("package", {}).get("ecosystem", "").startswith("Ubuntu:")
+            }
+            if not releases:
+                audit.skipped["Keine Ubuntu-Pakete"] += 1
+            for release in releases:
+                ecosystems = {f"Ubuntu:{release}", f"Ubuntu:{release}:LTS"}
+                for entry in _ubuntu_record_entries(record, ecosystems):
+                    if entry.error:
+                        raise SourceError(entry.error)
+                    sizes[release] = sizes.get(release, sys.getsizeof(())) + _ubuntu_entry_size(entry) + slot
+                    measure(release)
+    for release in sizes:
+        measure(release)
+    if not sizes:
+        raise SourceError("Das Ubuntu-CVE-Archiv enthält keine auswertbaren Pakete.")
+
+
+async def _debian_findings(ctx: Any, inventory: Inventory | None, unrated: dict | None = None) -> list[dict[str, Any]]:
+    data = await source_json(ctx, DEBIAN_URL)
+    if inventory is not None:
+        return await asyncio.to_thread(match_debian, inventory, data, unrated)
+    audit = _SOURCE_AUDIT.get()
+    assert audit is not None
+    if not isinstance(data, dict) or not data:
+        raise SourceError("Die Debian-Sicherheitsdaten sind leer oder ungültig.")
+    covered = False
+    for records in data.values():
+        if not isinstance(records, dict):
+            raise SourceError("Die Debian-Sicherheitsdaten haben ein unbekanntes Format.")
+        for identifier, record in records.items():
+            audit.entry(record)
+            if not _CVE.fullmatch(identifier):
+                audit.skipped["Keine CVE-Kennung"] += 1
+            elif not isinstance(record, dict) or not isinstance(record.get("releases"), dict):
+                raise SourceError("Die Debian-Sicherheitsdaten haben ein unbekanntes Format.")
+            else:
+                for release in record["releases"].values():
+                    if not isinstance(release, dict):
+                        raise SourceError("Die Debian-Sicherheitsdaten haben ein unbekanntes Format.")
+                    _debian_fixed_version(release)
+                    covered = True
+    if not covered:
+        raise Unsupported("Der Security Tracker enthält keine auswertbaren Debian-Versionen.")
+    return []
+
+
+async def _fedora_findings(ctx: Any, inventory: Inventory | None, unrated: dict | None = None) -> list[dict[str, Any]]:
+    if inventory is not None:
+        return match_fedora(inventory, await fedora_data(ctx, inventory.release))
+    audit = _SOURCE_AUDIT.get()
+    assert audit is not None
+    releases: dict[str, set[str]] = {}
+    async for rows in _fedora_pages(ctx, None, overview=releases):
+        for row in rows:
+            release = row.get("release")
+            if not isinstance(release, dict):
+                raise SourceError("Die Bodhi-Übersicht enthält einen Eintrag ohne gültige Fedora-Version.")
+            name = release.get("name")
+            if isinstance(name, str) and (name.startswith("EPEL-") or name == "ELN"):
+                continue
+            version = str(release.get("version", ""))
+            if not re.fullmatch(r"[0-9]+", version):
+                raise SourceError("Die Bodhi-Übersicht enthält einen Eintrag ohne gültige Fedora-Version.")
+            releases.setdefault(version, set()).add(row["alias"])
+        del rows, row, release
+    if not releases:
+        raise Unsupported("Bodhi enthält keine auswertbaren Fedora-Versionen.")
+    for release, overview_aliases in sorted(releases.items()):
+        release_aliases: set[str] = set()
+        usable = False
+        async for rows in _fedora_pages(ctx, release):
+            for row in rows:
+                audit.entry(row)
+                if str(row.get("release", {}).get("version")) != release:
+                    raise SourceError("Bodhi liefert Sicherheitsdaten für eine andere Fedora-Version.")
+                release_aliases.add(row["alias"])
+                if row.get("status") != "stable" or row.get("type") != "security":
+                    audit.skipped["Kein stabiles Sicherheitsupdate"] += 1
+                    continue
+                cves = _fedora_cves(row)
+                fixes = list(_fedora_fixes(row, release))
+                if not fixes:
+                    audit.skipped["Keine passende RPM-Korrektur"] += 1
+                    continue
+                if not cves:
+                    raise SourceError("Ein passendes Fedora-Sicherheitsupdate enthält keine auswertbare CVE-Kennung.")
+                usable = True
+        # Zwischen Übersicht und Versionsabfrage können weitere Updates stabil werden.
+        if not overview_aliases.issubset(release_aliases):
+            raise SourceError(f"Die Sicherheitsupdates für Fedora {release} weichen von der Bodhi-Übersicht ab.")
+        if not usable:
+            raise Unsupported(f"Bodhi enthält keine auswertbaren Sicherheitsupdates für Fedora {release}.")
+    return []
+
+
+async def _rhel_findings(ctx: Any, inventory: Inventory | None, unrated: dict | None = None) -> list[dict[str, Any]]:
+    if inventory is not None:
+        return await rpm_findings(ctx, inventory)
+    for major in ("8", "9"):
+        body = await _rhel_oval_data(ctx, major)
+        await asyncio.to_thread(_audit_oval_rules, body)
+    from .cve_csaf import check_rhel
+
+    await check_rhel(ctx, Inventory("rhel", "10", "", ()))
+    return []
+
+
+async def _rhel_oval_data(ctx: Any, major: str) -> bytes:
+    return await source_bytes(ctx, f"{RHEL_URL}/RHEL{major}/rhel-{major}-including-unpatched.oval.xml.bz2")
+
+
+SOURCE_READERS = {
+    "debian": _debian_findings,
+    "ubuntu": _ubuntu_findings,
+    "rhel": _rhel_findings,
+    "fedora": _fedora_findings,
+}
+
+
+async def audit_source(ctx: Any, name: str, audit: SourceAudit) -> None:
+    audit.complete = False
+    token = _SOURCE_AUDIT.set(audit)
+    notices_token = _SOURCE_NOTICES.set(None)
+    try:
+        await SOURCE_READERS[name](ctx, None)
+        if not audit.entries:
+            raise SourceError("Die CVE-Datenquelle enthält keine Einträge.")
+        audit.complete = True
+    except (TypeError, AttributeError, RecursionError) as exc:
+        raise SourceError("Die CVE-Datenquelle enthält ungültige Einträge.") from exc
+    finally:
+        _SOURCE_NOTICES.reset(notices_token)
+        _SOURCE_AUDIT.reset(token)
 
 
 async def check_host(ctx: Any, host_id: str) -> dict[str, Any]:
@@ -2045,17 +2751,12 @@ async def check_host(ctx: Any, host_id: str) -> dict[str, Any]:
         if response.exit_code != 0 or getattr(response, "truncated", False):
             raise SourceError("Die installierten Pakete konnten nicht vollständig gelesen werden.")
         inventory = parse_inventory(response.stdout or "")
-        if inventory.distro == "debian":
-            data = await source_json(ctx, DEBIAN_URL)
-            rows = await asyncio.to_thread(match_debian, inventory, data, unrated)
-        elif inventory.distro == "ubuntu":
-            rows = await _ubuntu_findings(ctx, inventory, skipped)
-        else:
-            rows = await rpm_findings(ctx, inventory)
+        details = skipped if inventory.distro == "ubuntu" else unrated
+        rows = await SOURCE_READERS[inventory.distro](ctx, inventory, details)
         unique: dict[tuple[str, str, str], dict[str, Any]] = {}
         compare = deb_compare if inventory.distro in {"debian", "ubuntu"} else rpm_compare
         for row in rows:
-            key = row["package"], row["installed_version"], row["cve"]
+            key = _finding_key(row)
             previous = unique.get(key)
             if previous is None:
                 unique[key] = dict(row)

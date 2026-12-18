@@ -295,15 +295,16 @@ async def test_vault_use_audit_survives_caller_session_rollback(tmp_path):
         class _CallerFailure(Exception):
             pass
 
-        with pytest.raises(_CallerFailure):
+        async def failing_caller():
             async with sessionmaker() as caller_session:
                 async with vault.vault_use(
                     caller_session, keyring, handle, actor_type="extension", actor_id="hello-world"
                 ) as value:
                     assert value == "wert"
-                    # Der Aufrufer scheitert NACH der Materialisierung an etwas voellig
-                    # anderem -- die Session wurde nie eigens committet.
                     raise _CallerFailure("Aufrufer-Code scheitert nach vault_use")
+
+        with pytest.raises(_CallerFailure):
+            await failing_caller()
 
         async with sessionmaker() as verify_session:
             entries = (

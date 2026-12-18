@@ -10,19 +10,12 @@ import sys
 from nodvard_sdk.http import MAX_BODY_ATTR
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from nodvard_deck.core.byte_size import byte_limit_detail, format_bytes
+
 
 NO_LIMIT = sys.maxsize
 """Für `max_body_bytes(...)`: keine eigene Obergrenze (nur für Routen, die den Körper als Strom weiterreichen und nie
 ganz in den Speicher lesen)."""
-
-
-def format_bytes(value: int) -> str:
-    """Lesbare Größe für die Fehlermeldung (1 MB, 20 MB, 4 GB)."""
-    for unit, size in (("GB", 1024**3), ("MB", 1024**2), ("KB", 1024)):
-        if value >= size:
-            number = value / size
-            return f"{number:.0f} {unit}" if number >= 10 or number == int(number) else f"{number:.1f} {unit}".replace(".", ",")
-    return f"{value} Bytes"
 
 
 def route_limit(scope: Scope) -> int | None:
@@ -45,8 +38,12 @@ def too_large_message(limit: int) -> str:
     return f"Die Anfrage ist zu groß (erlaubt sind höchstens {format_bytes(limit)})."
 
 
-async def _send_413(send: Send, limit: int) -> None:
-    body = json.dumps({"detail": too_large_message(limit)}, ensure_ascii=False).encode()
+async def _send_413(send: Send, limit: int, reached: int | None = None, *, declared: bool = False) -> None:
+    detail = too_large_message(limit)
+    if reached is not None:
+        label = "angegebene Größe" if declared else "bis zum Abbruch empfangen"
+        detail = f"Die Anfrage ist zu groß ({byte_limit_detail(limit, reached, label)})."
+    body = json.dumps({"detail": detail}, ensure_ascii=False).encode()
     await send(
         {
             "type": "http.response.start",
@@ -98,11 +95,12 @@ class BodyLimitMiddleware:
         started = False
         length_checked = False
 
-        async def reject() -> Message:
+        async def reject(reached: int, *, declared: bool = False) -> Message:
             nonlocal rejected
             rejected = True
             if not started:
-                await _send_413(send, effective_limit())
+                restore = scope.get("path") in ("/api/v1/system/restore/upload", "/api/v1/auth/bootstrap/restore/upload")
+                await _send_413(send, effective_limit(), reached if restore else None, declared=declared)
             return {"type": "http.disconnect"}
 
         async def guarded_receive() -> Message:
@@ -113,12 +111,12 @@ class BodyLimitMiddleware:
                 length_checked = True
                 # Länge laut Kopf zu groß: abweisen, ohne ein Byte des Körpers zu lesen.
                 if declared_length is not None and declared_length > default and declared_length > effective_limit():
-                    return await reject()
+                    return await reject(declared_length, declared=True)
             message = await receive()
             if message["type"] == "http.request":
                 seen += len(message.get("body", b""))
                 if seen > default and seen > effective_limit():
-                    return await reject()
+                    return await reject(seen)
             return message
 
         async def guarded_send(message: Message) -> None:

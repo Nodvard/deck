@@ -10,6 +10,8 @@ from nodvard_deck.models import ExtensionRecord, Secret
 from nodvard_deck.services import extensions as extensions_service
 from sqlalchemy import select
 
+from extension_test_support import enable_module
+
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 _TOKEN_ID = "root@pam!deck"
 
@@ -24,7 +26,7 @@ async def _owner_with(client, db_session, test_settings, *ext_ids: str) -> dict:
     login = await client.post("/api/v1/auth/login", json={"username": "owner1", "password": "correct-horse-battery"})
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
     for ext_id in ext_ids:
-        enabled = await client.post(f"/api/v1/extensions/{ext_id}/enable", headers=headers)
+        enabled = await enable_module(client, f"/api/v1/extensions/{ext_id}/enable", headers=headers)
         assert enabled.status_code == 200, enabled.text
     return headers
 

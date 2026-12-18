@@ -12,8 +12,9 @@ import { customCssDisabled, enableCustomCss, loadCustomCss } from "../../lib/cus
 import { THEMES, applyTheme, currentTheme, type ThemeId } from "../../lib/theme";
 import { useAuthStore } from "../../state/auth";
 import { useBrandingStore } from "../../state/branding";
+import { useVard } from "../../lib/vard";
+import { useEdition, useEditionStore, productText } from "../../state/edition";
 import { Button, Card, Field, NoticeLine, PageHeader, errorText, inputClass, type Notice } from "./ui";
-import { productText } from "../../state/edition";
 
 const LOGO_CONTENT_TYPES = ["image/png", "image/jpeg", "image/svg+xml", "image/webp"];
 const FAVICON_CONTENT_TYPES = ["image/png", "image/x-icon", "image/vnd.microsoft.icon", "image/svg+xml"];
@@ -35,9 +36,9 @@ function faviconType(file: File): string {
   return file.type || (file.name.toLowerCase().endsWith(".ico") ? "image/x-icon" : "");
 }
 
-/** Akzent-Vorlagen; die erste nimmt die Farbe des gewählten Themes. */
+/** Akzent-Vorlagen; die erste nimmt die Farbe des gewählten Farbschemas. */
 export const PRESETS: { name: string; accent: string; accent_strong: string }[] = [
-  { name: "Vom Theme", accent: DEFAULT_ACCENT, accent_strong: "#0369a1" },
+  { name: "Vom Farbschema", accent: DEFAULT_ACCENT, accent_strong: "#0369a1" },
   { name: "Rubin", accent: "#e11d48", accent_strong: "#7c3aed" },
   { name: "Smaragd", accent: "#10b981", accent_strong: "#0d9488" },
   { name: "Bernstein", accent: "#f59e0b", accent_strong: "#ea580c" },
@@ -48,14 +49,42 @@ export const PRESETS: { name: string; accent: string; accent_strong: string }[] 
 const HEX = /^#[0-9a-fA-F]{6}$/;
 
 export function AppearanceSettings(): JSX.Element {
+  const { product_name: product } = useEdition();
   const canBrand = useAuthStore((s) => s.hasPermission("branding.write"));
+  const deck = useEditionStore((s) => s.loaded && s.edition.id === "deck");
+  const userId = useAuthStore((s) => s.user?.id);
   return (
     <div>
-      <PageHeader title="Darstellung" description={productText("Wie Nodvard Deck aussieht: dein Theme und, für Admins, das Branding für alle.")} />
+      <PageHeader title="Darstellung" description={`Wie ${product} aussieht: dein Farbschema und, für Admins, das Branding für alle.`} />
       <ThemeCard />
+      {deck && userId && <VardCard key={userId} />}
       {canBrand && <BrandingSettings />}
       {canBrand && <CustomCssCard />}
     </div>
+  );
+}
+
+function VardCard(): JSX.Element {
+  const vard = useVard();
+  return (
+    <Card title="Vard" description="Gilt für dein Konto auf jedem Gerät.">
+      <label className="flex items-center gap-3 text-sm">
+        <input type="checkbox" role="switch" checked={vard.enabled} disabled={!vard.supported || vard.saving}
+          onChange={(event) => void vard.save(event.target.checked)} />
+        Vard anzeigen
+      </label>
+      <p className="mt-2 text-xs text-white/50">Vard hat seinen Platz oben neben der Suche. Die Hilfe öffnest du selbst.</p>
+      {vard.loading && <p className="mt-2 text-sm text-white/60">Lade Einstellung …</p>}
+      {vard.loadError && <div className="mt-3">
+        <NoticeLine notice={{ kind: "error", text: "Die Einstellung für Vard konnte nicht geladen werden." }} />
+        <Button onClick={vard.reload}>Erneut laden</Button>
+      </div>}
+      {!vard.loading && !vard.loadError && !vard.supported && <p className="mt-2 text-sm text-white/60">Dieser Server unterstützt die Vard-Einstellung noch nicht.</p>}
+      {vard.error && <div className="mt-3">
+        <NoticeLine notice={{ kind: "error", text: vard.error }} />
+        <Button onClick={vard.retry} disabled={!vard.supported} busy={vard.saving}>Erneut speichern</Button>
+      </div>}
+    </Card>
   );
 }
 
@@ -71,13 +100,13 @@ function ThemeCard(): JSX.Element {
     try {
       await api.patch("/me/preferences", { theme });
     } catch (err) {
-      setNotice({ kind: "error", text: `Nicht gespeichert, das Theme gilt nur in diesem Browser: ${errorText(err)}` });
+      setNotice({ kind: "error", text: `Nicht gespeichert, das Farbschema gilt nur in diesem Browser: ${errorText(err)}` });
     }
   }
 
   return (
-    <Card title="Theme" description="Gilt für dein Konto auf jedem Gerät.">
-      <div role="radiogroup" aria-label="Theme" className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+    <Card title="Farbschema" description="Gilt für dein Konto auf jedem Gerät.">
+      <div role="radiogroup" aria-label="Farbschema" className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         {THEMES.map((theme) => {
           const active = theme.id === selected;
           const [background, panel, accent] = theme.swatch;
@@ -112,6 +141,7 @@ function ThemeCard(): JSX.Element {
 }
 
 function BrandingSettings(): JSX.Element {
+  const edition = useEdition();
   const saved = useBrandingStore((s) => s.branding);
   const loaded = useBrandingStore((s) => s.loaded);
   const setAndApply = useBrandingStore((s) => s.setAndApply);
@@ -326,7 +356,7 @@ function BrandingSettings(): JSX.Element {
               rows={3}
               maxLength={200}
               value={draft.login_subtitle ?? ""}
-              placeholder="Die Verwaltungsoberfläche für deine Server, Dienste und Backups."
+              placeholder={edition.choose_modules ? "Die Verwaltungsoberfläche für deine Server, Dienste und Backups." : "Die Verwaltungsoberfläche für deine Docker-Container und Stacks."}
               onChange={(e) => set("login_subtitle", e.target.value)}
               className={`${inputClass} resize-none`}
             />
@@ -337,7 +367,7 @@ function BrandingSettings(): JSX.Element {
         </div>
       </Card>
 
-      <Card title="Akzentfarbe" description="Knöpfe, aktive Menüpunkte und Hervorhebungen, in allen Themes. „Vom Theme“ nimmt die Farbe des gewählten Themes.">
+      <Card title="Akzentfarbe" description="Knöpfe, aktive Menüpunkte und Hervorhebungen, in allen Farbschemata. „Vom Farbschema“ nimmt die Farbe des gewählten Farbschemas.">
         <div className="mb-5 grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6">
           {PRESETS.map((preset) => {
             const active = preset.accent === draft.colors.accent.toLowerCase();
@@ -423,7 +453,7 @@ function CustomCssCard(): JSX.Element {
   return (
     <Card
       title="Eigenes CSS"
-      description="Für alle Nutzer, nach dem Theme geladen. Am einfachsten überschreibst du Variablen der Themes, z. B. :root { --radius: 0px; } für eckige Panels."
+      description="Für alle Nutzer, nach dem Farbschema geladen. Am einfachsten überschreibst du Variablen der Farbschemata, z. B. :root { --radius: 0px; } für eckige Panels."
       footer={
         editing ? (
           <>

@@ -325,7 +325,6 @@ def test_duplicate_entry_and_entry_after_manifest_are_rejected(layout, tmp_path)
     path = craft_backup(tmp_path / "doppelt.ndbak", [tar_member("files/ext/a", b"1"), tar_member("files/ext/a", b"2")])
     with pytest.raises(DamagedBackup):
         stage(layout, path)
-    path = craft_backup(tmp_path / "nach.ndbak", [], manifest={"x": 1})
     # Ein Eintrag NACH dem Manifest: das Manifest muss der letzte sein.
     raw = io.BytesIO()
     with gzip.GzipFile(fileobj=raw, mode="wb") as gz, tarfile.open(fileobj=gz, mode="w|") as tar:
@@ -1288,3 +1287,119 @@ def test_many_empty_comments_do_not_take_exponential_time():
         assert restore._is_create_virtual(sql) is False
         assert restore._foreign_schema_object("table", 2, sql) is None
     assert time.monotonic() - started < 2.0
+
+
+@pytest.mark.asyncio
+async def test_large_backup_with_50_hosts_40_modules_and_history_roundtrips(layout, tmp_path, monkeypatch):
+    from nodvard_deck.config import Settings
+    from nodvard_deck.core.backup import snapshot
+    from nodvard_deck.services import restore as service
+    from restore_helpers import CREATED
+
+    settings = Settings()
+    db = make_db(tmp_path / "gross.db", hosts=50, extensions=[(f"modul{i:02d}", "0.1.0", "enabled") for i in range(40)])
+    payload = tmp_path / "inhalt"
+    payload.write_bytes(b"moduldaten")
+    entries = [
+        snapshot.Entry(f"files/ext/modul{module:02d}/server{host:02d}/datei{number:03d}-{'l' * 160}.dat", payload, 10)
+        for host in range(50) for module in range(40) for number in range(100)
+    ]
+    entries.extend(
+        snapshot.Entry(f"files/runs/server{host:02d}/lauf{number:04d}-{'h' * 120}.log", payload, 10)
+        for host in range(50) for number in range(1000)
+    )
+    header = fmt.build_header(created_at=CREATED, app_version="0.5.0", mode="passwort")
+    heads, extensions = snapshot.db_facts(db, None)
+    raw = tmp_path / "inhalt.tar.gz"
+    with raw.open("wb") as out:
+        manifest = snapshot.write_archive(
+            out, db_copy=db, entries=entries,
+            manifest_for=lambda db_info, files: fmt.build_manifest(
+                header=header, build="test", instance_id="inst-1", jwt_from_env=False,
+                db={**db_info, "alembic_heads": heads}, extensions=extensions, files=files,
+            ),
+        )
+    manifest_bytes = len(json.dumps(manifest, sort_keys=True, ensure_ascii=False, indent=1).encode())
+    assert 64 * 1024**2 < manifest_bytes <= fmt.MAX_MANIFEST_BYTES
+    assert len(entries) + 2 <= settings.restore_max_entries
+    path = craft_backup(tmp_path / "gross.ndbak", [], raw_gz=raw.read_bytes())
+    assert path.stat().st_size <= settings.restore_max_upload_bytes
+    scope = service.Scope(kind="owner", user_id="u1")
+    rid = restore.new_id()
+    directory = restore.make_private_dir(layout.restore_dir / rid)
+    path.replace(directory / restore.UPLOAD_NAME)
+    restore.write_meta(layout, rid, {"id": rid, "state": "uploaded", "scope": scope.key})
+    monkeypatch.setattr(service, "layout_for", lambda settings: layout)
+    checked = await service.inspect(settings, scope, rid, secret=PASSWORD, instance_id=None, has_accounts=False)
+    assert checked["state"] == "ready"
+    assert checked["summary"]["hosts"] == 50 and len(checked["summary"]["extensions"]) == 40
+    assert (directory / service.FILES_NAME).stat().st_size > 64 * 1024**2
+    await service.schedule(settings, scope, rid, sign_out_all=False)
+    assert (layout.restore_dir / restore.PENDING_NAME).stat().st_size > 64 * 1024**2
+    pending = restore.read_pending(layout)
+    assert pending["id"] == rid and len(pending["files"]) == 250_001
+    del pending, manifest
+    applied = _apply(layout)
+    assert applied is not None
+    applied.commit()
+    assert (layout.runs_dir / entries[-1].arcname.removeprefix("files/runs/")).read_bytes() == b"moduldaten"
+
+
+def test_restore_limits_cover_the_large_data_profile():
+    from nodvard_deck.config import Settings
+
+    settings = Settings()
+    assert 50 * 1024**3 < settings.restore_max_upload_bytes < 128 * 1024**3
+    assert 100 * 1024**3 < settings.restore_max_unpacked_bytes < 256 * 1024**3
+    assert 250_002 < settings.restore_max_entries <= 500_000
+    assert 64 * 1024**2 < fmt.MAX_MANIFEST_BYTES <= 128 * 1024**2
+
+
+def test_byte_limit_detail_shows_exact_sizes_across_units():
+    from nodvard_deck.core.byte_size import byte_limit_detail
+
+    detail = byte_limit_detail(1048575, 1048576, "Größe")
+    assert "1024 KB (1048575 Bytes)" in detail
+    assert "1 MB (1048576 Bytes)" in detail
+
+
+def test_small_restore_index_does_not_buffer_the_size_limit(tmp_path):
+    import tracemalloc
+
+    path = tmp_path / "files.json"
+    data = {"files": {fmt.ARC_DB: ["a" * 64, 4096]}}
+    restore.write_json_atomic(path, data)
+    tracemalloc.start()
+    try:
+        assert restore.read_json(path, max_bytes=restore.MAX_RESTORE_INDEX_BYTES) == data
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 2 * 1024**2
+
+
+@pytest.mark.parametrize("kind", ["entries", "file", "total", "space", "manifest"])
+def test_archive_limit_errors_include_limit_and_reached_value(layout, tmp_path, monkeypatch, kind):
+    from nodvard_deck.core.backup import snapshot
+
+    if kind == "entries":
+        path = craft_backup(tmp_path / "eintraege.ndbak", [tar_member(f"files/ext/d{i}", b"") for i in range(3)])
+        with pytest.raises(BackupTooLarge, match=r"mehr als 2 Einträge \(erreicht: 3\)"):
+            stage(layout, path, lim=limits(max_entries=2))
+    elif kind == "file":
+        path = craft_backup(tmp_path / "datei.ndbak", [tar_member("files/ext/gross", b"x" * 101)])
+        with pytest.raises(BackupTooLarge, match="erlaubt sind höchstens 100 Bytes, angegebene Größe: 101 Bytes"):
+            stage(layout, path, lim=limits(max_file_bytes=100))
+    elif kind in ("total", "space"):
+        reader = snapshot._CountingReader(io.BytesIO(b"x" * 101), limits(max_total_bytes=100, space_limited=kind == "space"))
+        with pytest.raises(
+            NotEnoughSpace if kind == "space" else BackupTooLarge,
+            match="erlaubt sind höchstens 100 Bytes, bis zum Abbruch entpackt: 101 Bytes",
+        ):
+            reader.read(101)
+    else:
+        monkeypatch.setattr(fmt, "MAX_MANIFEST_BYTES", 100)
+        path = craft_backup(tmp_path / "manifest.ndbak", [], manifest={"text": "x" * 101})
+        size = len(json.dumps({"text": "x" * 101}).encode())
+        with pytest.raises(DamagedBackup, match=f"erlaubt sind höchstens 100 Bytes, angegebene Größe: {size} Bytes"):
+            stage(layout, path)

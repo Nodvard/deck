@@ -11,7 +11,10 @@ from __future__ import annotations
 import asyncio
 import shutil
 import sys
+from contextlib import ExitStack
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import asyncssh
 import pytest
@@ -26,6 +29,317 @@ def _target(host, port, username, password, *, host_id="host-1") -> ssh.Connecti
         host_id=host_id, address=host, port=port, username=username,
         kind="ssh_password", secret_value=password,
     )
+
+
+@pytest.mark.parametrize("cause", ["timeout", "cancelled"])
+async def test_hanging_command_closes_only_its_channel(db_session, cause):
+    started = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def handle(process):
+        if process.command == "hang":
+            started.set()
+            await process.wait_closed()
+            closed.set()
+        else:
+            process.stdout.write(b"shell-ready\n")
+            async for line in process.stdin:
+                process.stdout.write(b"echo:" + line)
+
+    host = "127.0.0.1"
+    server = await asyncssh.listen(
+        host, 0, server_host_keys=[asyncssh.generate_private_key("ssh-ed25519")],
+        server_factory=_PasswordServer, process_factory=handle, encoding=None,
+    )
+    try:
+        conn = await ssh.connect(db_session, _target(host, server.sockets[0].getsockname()[1], "deck", "pw"))
+        async with conn, ssh.open_shell(conn) as shell, asyncio.timeout(3):
+            assert await shell.stdout.readline() == b"shell-ready\n"
+            if cause == "timeout":
+                with pytest.raises(TimeoutError):
+                    await ssh.run(conn, "hang", timeout_s=0.5)
+            else:
+                task = asyncio.create_task(ssh.run(conn, "hang"))
+                try:
+                    await started.wait()
+                finally:
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+            assert started.is_set()
+            await asyncio.wait_for(closed.wait(), 1)
+            shell.stdin.write(b"weiter\n")
+            assert await shell.stdout.readline() == b"echo:weiter\n"
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.parametrize("cause", ["timeout", "cancelled"])
+async def test_abort_before_channel_confirmation_keeps_pooled_terminal(db_session, cause):
+    opening = asyncio.Event()
+    confirm = asyncio.Event()
+    closed = asyncio.Event()
+    commands = []
+
+    class Session(asyncssh.SSHServerSession):
+        def connection_made(self, channel):
+            self.channel = channel
+
+        def shell_requested(self):
+            return True
+
+        def exec_requested(self, command):
+            commands.append(command)
+            return True
+
+        def data_received(self, data, datatype):
+            self.channel.write(data)
+
+        def connection_lost(self, exc):
+            closed.set()
+
+    class Server(_PasswordServer):
+        shell_open = False
+
+        def session_requested(self):
+            if not self.shell_open:
+                self.shell_open = True
+                return Session()
+
+            async def accept():
+                opening.set()
+                await confirm.wait()
+                return Session()
+
+            return accept()
+
+    address = "127.0.0.1"
+    pool = ssh.SshPool()
+    async with asyncssh.listen(
+        address, 0, server_host_keys=[asyncssh.generate_private_key("ssh-ed25519")],
+        server_factory=Server, encoding=None,
+    ) as server:
+        target = _target(address, server.get_port(), "deck", "pw")
+        conn = await pool.get(db_session, target, credential_id="cred")
+        try:
+            async with ssh.open_shell(conn) as shell, asyncio.timeout(3):
+                command = asyncio.create_task(ssh.run(conn, "abgebrochen", timeout_s=0.5 if cause == "timeout" else 3))
+                try:
+                    await opening.wait()
+                    if cause == "cancelled":
+                        command.cancel()
+                    with pytest.raises(TimeoutError if cause == "timeout" else asyncio.CancelledError):
+                        await command
+                    confirm.set()
+                    await asyncio.wait_for(closed.wait(), 1)
+                    assert not commands
+                    assert await pool.get(db_session, target, credential_id="cred") is conn
+                    shell.stdin.write(b"weiter\n")
+                    assert await shell.stdout.readline() == b"weiter\n"
+                finally:
+                    confirm.set()
+                    command.cancel()
+                    await asyncio.gather(command, return_exceptions=True)
+        finally:
+            await pool.close_all()
+
+
+def _client_channel():
+    channel = Mock(spec=asyncssh.SSHClientChannel)
+    channel.get_encoding.return_value = (None, "strict")
+    channel.get_read_datatypes.return_value = ()
+    channel.get_write_datatypes.return_value = ()
+    return channel
+
+
+@pytest.mark.parametrize("cause", ["timeout", "cancelled"])
+async def test_confirmation_during_abort_closes_channel_before_dispatch(monkeypatch, cause):
+    channel = _client_channel()
+    dispatch = Mock()
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    result = SimpleNamespace(exit_status=0, stdout=b"", stderr=b"")
+
+    async def create_session(factory, command, **kwargs):
+        # Die Sitzung wird bestätigt, bevor der wartende Aufrufer den Abbruch verarbeitet.
+        if cause == "cancelled":
+            caller.cancel()
+        else:
+            monkeypatch.setattr(loop, "time", lambda: clock() + 2)
+        factory().connection_made(channel)
+        dispatch(command)
+        return channel, SimpleNamespace(wait=AsyncMock(return_value=result))
+
+    conn = SimpleNamespace(create_session=create_session)
+    error = TimeoutError if cause == "timeout" else asyncio.CancelledError
+    caller = asyncio.create_task(ssh.run(conn, "true", timeout_s=1))
+    with pytest.raises(error):
+        await caller
+    dispatch.assert_not_called()
+    channel.abort.assert_called_once_with()
+
+
+async def test_pending_channel_opens_are_bounded_and_slots_are_reused(monkeypatch):
+    monkeypatch.setattr(ssh, "_MAX_PENDING_COMMAND_OPENS", 2)
+    confirm = asyncio.Event()
+    pending = []
+    result = SimpleNamespace(exit_status=0, stdout=b"ok", stderr=b"")
+
+    async def create_session(factory, _command, **kwargs):
+        channel = _client_channel()
+        if not confirm.is_set():
+            pending.append((asyncio.current_task(), channel))
+            await confirm.wait()
+        factory().connection_made(channel)
+        return channel, SimpleNamespace(wait=AsyncMock(return_value=result))
+
+    conn = SimpleNamespace(create_session=create_session)
+    independent = SimpleNamespace(
+        create_session=AsyncMock(return_value=(None, SimpleNamespace(wait=AsyncMock(return_value=result)))),
+    )
+    try:
+        for _ in range(2):
+            with pytest.raises(TimeoutError):
+                await ssh.run(conn, "true", timeout_s=0.02)
+        assert len(pending) == 2
+        with pytest.raises(ssh.SshTimeout, match="Bestätigung"):
+            await ssh.run(conn, "true", timeout_s=0.02)
+        assert len(pending) == 2
+        assert await ssh.run(independent, "true") == (0, "ok", "")
+    finally:
+        confirm.set()
+        await asyncio.gather(*(task for task, _ in pending), return_exceptions=True)
+
+    for _, channel in pending:
+        channel.abort.assert_called_once_with()
+    assert await ssh.run(conn, "true") == (0, "ok", "")
+
+
+async def test_pool_replaces_connections_with_unanswered_opens(db_session, monkeypatch):
+    monkeypatch.setattr(ssh, "_MAX_PENDING_COMMAND_OPENS", 2)
+    requests = asyncio.Queue()
+    release = asyncio.Event()
+    peers = []
+
+    class Session(asyncssh.SSHServerSession):
+        def connection_made(self, channel):
+            self.channel = channel
+
+        def shell_requested(self):
+            return True
+
+        def data_received(self, data, datatype):
+            self.channel.write(data)
+
+        def exec_requested(self, command):
+            return True
+
+        def session_started(self):
+            if self.channel.get_command():
+                self.channel.write(b"ok")
+                self.channel.exit(0)
+
+    class Peer(_PasswordServer):
+        def connection_made(self, conn):
+            peers.append(conn)
+            self.number = len(peers)
+            self.first_session = True
+
+        def session_requested(self):
+            if self.number >= 3 or (self.number == 1 and self.first_session):
+                self.first_session = False
+                return Session()
+
+            async def hold():
+                requests.put_nowait(self.number)
+                await release.wait()
+                raise asyncssh.ChannelOpenError(asyncssh.OPEN_CONNECT_FAILED, "Test beendet")
+
+            return hold()
+
+    async def leave_opens_unanswered(conn, peer_number):
+        for _ in range(2):
+            async with asyncio.timeout(3):
+                command = asyncio.create_task(ssh.run(conn, "true", timeout_s=0.25))
+                try:
+                    assert await requests.get() == peer_number
+                    with pytest.raises(TimeoutError):
+                        await command
+                finally:
+                    command.cancel()
+                    await asyncio.gather(command, return_exceptions=True)
+
+    address = "127.0.0.1"
+    pool = ssh.SshPool()
+    async with asyncssh.listen(
+        address, 0, server_host_keys=[asyncssh.generate_private_key("ssh-ed25519")],
+        server_factory=Peer, encoding=None,
+    ) as server:
+        target = _target(address, server.get_port(), "deck", "pw")
+        try:
+            first = await pool.get(db_session, target, credential_id="cred")
+            async with ssh.open_shell(first) as shell:
+                await leave_opens_unanswered(first, 1)
+                second = await pool.get(db_session, target, credential_id="cred")
+                assert second is not first
+                shell.stdin.write(b"weiter\n")
+                assert await asyncio.wait_for(shell.stdout.readline(), 1) == b"weiter\n"
+
+                await leave_opens_unanswered(second, 2)
+                third = await pool.get(db_session, target, credential_id="cred")
+                assert await ssh.run(third, "true", timeout_s=1) == (0, "ok", "")
+                await asyncio.wait_for(first.wait_closed(), 1)
+                assert not second.is_closed()
+        finally:
+            release.set()
+            await pool.close_all()
+        await asyncio.wait_for(asyncio.gather(*(peer.wait_closed() for peer in peers)), 2)
+
+
+@pytest.mark.parametrize("paused_at", ["remember_key", "reset_retry"])
+async def test_cancel_after_login_closes_unclaimed_connection(local_ssh_server, db_session, monkeypatch, paused_at):
+    host, port, username, password, _ = local_ssh_server
+    target = _target(host, port, username, password)
+    pool = ssh.SshPool()
+    opened = None
+    entered = asyncio.Event()
+    connect = asyncssh.connect
+
+    async def track_connection(**kwargs):
+        nonlocal opened
+        opened = await connect(**kwargs)
+        return opened
+
+    async def pause(*args, **kwargs):
+        entered.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(asyncssh, "connect", track_connection)
+    if paused_at == "remember_key":
+        monkeypatch.setattr(db_session, "flush", pause)
+        pending = ssh.connect(db_session, target)
+    else:
+        await ssh.ssh_retry.save(target.host_id, ssh.ssh_retry.RetryState(failures=1))
+        monkeypatch.setattr(ssh.ssh_retry, "save", pause)
+        pending = pool.get(db_session, target, credential_id="cred-1")
+
+    task = asyncio.create_task(pending)
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert opened is not None and not opened.is_closed()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.wait_for(opened.wait_closed(), 0.5)
+        assert not pool._connections
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if opened is not None:
+            opened.close()
+            await opened.wait_closed()
+        await pool.close_all()
 
 
 @pytest.mark.asyncio
@@ -129,6 +443,17 @@ async def test_pool_reuses_connection_for_same_host_and_credential(local_ssh_ser
         assert conn3 is not conn1
     finally:
         await pool.close_all()
+
+
+async def test_drop_host_closes_dedicated_connection(local_ssh_server, db_session):
+    host, port, username, password, _ = local_ssh_server
+    pool = ssh.SshPool()
+    target = _target(host, port, username, password)
+    with ExitStack() as cleanup:
+        conn = await pool.get(db_session, target, credential_id="cred-1", close_with=cleanup)
+        assert not conn.is_closed()
+        await pool.drop_host(target.host_id)
+        assert conn.is_closed()
 
 
 @pytest.mark.asyncio

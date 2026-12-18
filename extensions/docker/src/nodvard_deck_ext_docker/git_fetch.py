@@ -24,6 +24,7 @@ from collections.abc import Callable, Collection, Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
+from itertools import groupby
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
 from typing import Any
@@ -115,21 +116,47 @@ def _shown(text: str, limit: int | None = 120) -> str:
     return text if limit is None or len(text) <= limit else text[: limit - 1] + "…"
 
 
-def _shown_whitespace(match: re.Match[str]) -> str:
-    run = match[0]
-    count = len(run)
-    escape = r"\u0020" if run[0] == " " else ascii(run[0])[1:-1]
-    if count <= 2:
-        return escape * count
-    counted = f"\\{{{count}×{escape}}}"
-    return counted if len(counted) < len(escape) * count else escape * count
+# Druckbare Zeichen, die bei der Darstellung üblicherweise ausgeblendet werden.
+_INVISIBLE_PATH_CHAR = re.compile(
+    r"[\u034f\u115f-\u1160\u17b4-\u17b5\u180b-\u180d\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]"
+)
+
+
+def _needs_path_escape(char: str) -> bool:
+    return not char.isprintable() or _INVISIBLE_PATH_CHAR.fullmatch(char) is not None
+
+
+def _shown_run(run: str) -> str:
+    escapes = {char: {" ": r"\u0020", '"': r"\u0022"}.get(char) or ascii(char)[1:-1] for char in dict.fromkeys(run)}
+    if len(escapes) == 1:
+        escape = next(iter(escapes.values()))
+        count = len(run)
+        if count <= 2:
+            return escape * count
+        counted = f"\\{{{count}×{escape}}}"
+        return counted if len(counted) < len(escape) * count else escape * count
+
+    plain = "".join(escapes[char] for char in run)
+    # Hex-Indizes gleicher Breite verweisen auf die davor gezeigte Zeichenliste, beginnend bei 0.
+    width = len(format(len(escapes) - 1, "x"))
+    indices = {char: f"{i:0{width}x}" for i, char in enumerate(escapes)}
+    indexed = "\\{[" + "".join(escapes.values()) + "]:" + "".join(indices[char] for char in run) + "}"
+    codepoints = "\\{U+" + " ".join(f"{ord(char):x}" for char in run) + "}"
+    return min((plain, indexed, codepoints), key=len)
+
+
+def _shown_path_part(match: re.Match[str]) -> str:
+    text = match[0]
+    if text[0] in ' "':
+        return _shown_run(text)
+    parts = ((escape, "".join(chars)) for escape, chars in groupby(text, _needs_path_escape))
+    return "".join(_shown_run(part) if escape else part for escape, part in parts)
 
 
 def _shown_path(raw: str) -> str:
-    """Pfad mit sichtbaren Leerraumzeichen, wo Text und Oberfläche sie sonst zusammenziehen."""
+    """Zeigt ungewöhnliche Zeichen in Pfaden eindeutig und lange Wiederholungen kompakt."""
     text = raw.replace("\\", "\\\\")
-    text = re.sub(r" {2,}|^ | $|([^\S ])\1*", _shown_whitespace, text)
-    return _shown(text, None)
+    return re.sub(r' {2,}|^ | $|"{8,}|[^ -~]+', _shown_path_part, text)
 
 
 def shown_local_path(raw: str) -> str:

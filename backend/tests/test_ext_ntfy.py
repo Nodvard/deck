@@ -25,6 +25,8 @@ from raw_http_helpers import BROKEN_ANSWERS, REDIRECT_ANSWERS, raw_http_server
 from nodvard_deck.ext.context import build_context
 from nodvard_deck.ext.runtime import ExtensionRuntime, LoadedExtension
 
+from extension_test_support import enable_module
+
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 
 WRITE_ONLY_NOTE = (
@@ -67,7 +69,7 @@ async def _setup_ntfy_extension(db_session, tmp_path, settings, *, server_url: s
 
     manifest = ExtensionManifest(
         id="ntfy", name="ntfy", version="0.1.0", api_version="0.1.0",
-        entrypoint="nodvard_deck_ext_ntfy:Extension", permissions=["net.outbound", "secrets.read:ntfy-token"],
+        entrypoint="nodvard_deck_ext_ntfy:Extension", permissions=["notify.send", "net.outbound", "secrets.read:ntfy-token"],
     )
     runtime = ExtensionRuntime()
     loaded = LoadedExtension(manifest=manifest, instance=None, ctx=None, granted_permissions=manifest.permissions)
@@ -282,7 +284,7 @@ async def test_token_endpoint_requires_secrets_write_permission_and_is_idempoten
     await extensions_service.discover_and_sync(db_session, settings)
 
     owner_token = await _bootstrap_owner(client)
-    enabled = await client.post("/api/v1/extensions/ntfy/enable", headers=_auth_header(owner_token))
+    enabled = await enable_module(client, "/api/v1/extensions/ntfy/enable", headers=_auth_header(owner_token))
     assert enabled.status_code == 200, enabled.text
 
     unauthenticated = await client.post("/api/v1/ext/ntfy/token", json={"value": "x"})

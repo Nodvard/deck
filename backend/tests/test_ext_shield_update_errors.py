@@ -9,11 +9,12 @@ import shutil
 import subprocess
 import sys
 import time
-from contextlib import nullcontext
+from contextlib import AsyncExitStack, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
+import asyncssh
 import pytest
 from nodvard_deck.core.scheduler import SchedulerService
 from nodvard_sdk import Host
@@ -50,6 +51,266 @@ ERRORS = [
 ]
 
 
+@pytest.mark.parametrize("paused_at", ["connect_timeout", "check_deadline", "channel"])
+@pytest.mark.parametrize("saved", [False, True])
+async def test_hanging_ssh_setup_keeps_update_state_and_checks_other_hosts(
+    updates, updates_db, monkeypatch, paused_at, saved,
+):
+    from nodvard_deck.core import ssh
+    from nodvard_deck.ext.context import ExecHandle, _PermissionChecker
+    from nodvard_deck_ext_shield import patching
+
+    monkeypatch.setattr(patching, "CHECK_TIMEOUT", 3)
+    address = "127.0.0.1"
+    hosts = [Host(id=f"h{i}", name=f"Server {i}", display_name=f"Server {i}", address=address) for i in (1, 2)]
+    paused = asyncio.Event()
+    stopped = asyncio.Event()
+    resume = asyncio.Event()
+    pool = ssh.SshPool()
+    monkeypatch.setattr(ssh, "get_ssh_pool", lambda: pool)
+
+    async def silent_peer(reader, writer):
+        paused.set()
+        try:
+            await reader.read()
+        finally:
+            writer.close()
+            stopped.set()
+
+    class Peer(asyncssh.SSHServer):
+        def begin_auth(self, username):
+            return True
+
+        def password_auth_supported(self):
+            return True
+
+        def validate_password(self, username, password):
+            return (username, password) == ("test", "test")
+
+    class EchoShell(asyncssh.SSHServerSession):
+        def connection_made(self, channel):
+            self.channel = channel
+
+        def shell_requested(self):
+            return True
+
+        def data_received(self, data, datatype):
+            self.channel.write(data)
+
+    class StallingPeer(Peer):
+        stalling = False
+
+        async def hold_channel(self):
+            self.stalling = True
+            paused.set()
+            await resume.wait()
+            raise asyncssh.ChannelOpenError(asyncssh.OPEN_CONNECT_FAILED, "Test beendet")
+
+        def session_requested(self):
+            return self.hold_channel() if shell_open else EchoShell()
+
+        def connection_lost(self, exc):
+            if self.stalling:
+                stopped.set()
+
+    async def packages(process):
+        if process.command.startswith("__nd="):
+            await process.stdin.read()
+        process.stdout.write(b"@@pm\napt\n@@list\nrc list 0\n@@end\n")
+        process.exit(0)
+
+    async def resolve(host):
+        target = ssh.ConnectionTarget(
+            host_id=host.id, address=address, port=ports[host.id], username="test",
+            kind="ssh_password", secret_value="test",
+        )
+        timeout = 0.3 if host.id == "h1" and paused_at == "connect_timeout" else 10
+        return target, "cred", SimpleNamespace(ssh_connect_timeout_s=timeout)
+
+    handle = ExecHandle(_PermissionChecker("shield", ["hosts.read", "hosts.execute"]), settings=None)
+    monkeypatch.setattr(handle, "_resolve", resolve)
+    ctx = SimpleNamespace(
+        db=updates_db, exec=handle, ws=SimpleNamespace(broadcast=AsyncMock()),
+        notify=SimpleNamespace(send=AsyncMock()), settings=SimpleNamespace(get=AsyncMock(return_value={})),
+    )
+    center = patching.UpdateCenter(ctx, SimpleNamespace(target_hosts=AsyncMock(return_value=hosts)))
+    old = {"manager": "apt", "count": 1, "packages": [{"name": "openssl"}], "checked_at": 123.0}
+    if saved:
+        await patching.save_baseline(ctx, "h1", "updates", old)
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    shell_open = False
+    async with AsyncExitStack() as listeners:
+        working = await listeners.enter_async_context(asyncssh.listen(
+            address, 0, server_host_keys=[key], server_factory=Peer, process_factory=packages, encoding=None,
+        ))
+        if paused_at == "channel":
+            blocked = await listeners.enter_async_context(asyncssh.listen(
+                address, 0, server_host_keys=[key], server_factory=StallingPeer, encoding=None,
+            ))
+            blocked_port = blocked.get_port()
+        else:
+            blocked = await listeners.enter_async_context(await asyncio.start_server(silent_peer, address, 0))
+            blocked_port = blocked.sockets[0].getsockname()[1]
+        ports = {"h1": blocked_port, "h2": working.get_port()}
+        listeners.push_async_callback(pool.close_all)
+        shell = None
+        if paused_at == "channel":
+            target, credential_id, _ = await resolve(hosts[0])
+            shared = await pool.get(None, target, credential_id=credential_id)
+            shell = await shared.create_process(encoding=None)
+            shell_open = True
+
+        service = SchedulerService()
+        lines = []
+        task = asyncio.create_task(service._await_handler("check", "run", center.scheduled_check, {}, "manual", lines))
+        try:
+            await asyncio.wait_for(paused.wait(), timeout=4)
+            done, _ = await asyncio.wait({task}, timeout=5)
+            assert task in done, "Die Update-Suche wartet nach ihrem Zeitlimit weiter auf SSH."
+            status, code, error = task.result()
+            assert (status, code) == ("failed", 1)
+            state = await patching.load_baseline(ctx, "h1", "updates")
+            assert state["error_kind"] == "timeout" and "Zeitüberschreitung" in state["error"]
+            if paused_at == "connect_timeout":
+                assert state["error"] == (
+                    f"Server antwortet nicht (Zeitüberschreitung bei {address}:{blocked_port}). "
+                    "Ist er eingeschaltet und im Netz?"
+                )
+            if shell is not None:
+                shell.stdin.write(b"weiter\n")
+                assert await asyncio.wait_for(shell.stdout.readline(), 1) == b"weiter\n"
+                assert await pool.get(None, target, credential_id=credential_id) is shared
+            else:
+                assert ("h1", "cred") not in pool._connections
+            await asyncio.wait_for(stopped.wait(), timeout=1)
+            assert state["error"] in error and any(error in line for line in lines)
+            assert state["error"] in ctx.notify.send.await_args.args[0].body
+            if saved:
+                assert {key: state[key] for key in old} == old
+            else:
+                assert state["checked_at"] is None
+            other = await patching.load_baseline(ctx, "h2", "updates")
+            assert other["error"] is None and other["manager"] == "apt"
+            assert not center._checking and center._daily_running == 0
+            assert not pool._dedicated
+            assert all(not lock.locked() for lock in center._check_locks.values())
+            assert all(not lock.locked() for lock in center._status_locks.values())
+            assert all(not lock.locked() for lock in pool._locks.values())
+            assert all(not lock.locked() for lock in pool._auth_locks.values())
+        finally:
+            resume.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await service.shutdown()
+
+
+async def test_update_check_blocks_dispatch_after_total_deadline(updates, updates_db, monkeypatch):
+    from nodvard_deck.ext.context import ExecHandle, _PermissionChecker
+    from nodvard_deck_ext_shield import patching
+
+    monkeypatch.setattr(patching, "CHECK_TIMEOUT", 10)
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    elapsed = 0
+    monkeypatch.setattr(loop, "time", lambda: clock() + elapsed)
+    channel = Mock(spec=asyncssh.SSHClientChannel)
+    channel.get_encoding.return_value = (None, "strict")
+    channel.get_read_datatypes.return_value = ()
+    channel.get_write_datatypes.return_value = ()
+    dispatched = []
+    result = SimpleNamespace(exit_status=0, stdout=b"@@pm\napt\n@@list\nrc list 0\n@@end\n", stderr=b"")
+
+    async def create_session(factory, command, **kwargs):
+        nonlocal elapsed
+        # Die Bestätigung läuft vor dem fälligen Timeout-Callback.
+        elapsed = 11
+        try:
+            factory().connection_made(channel)
+            dispatched.append(command)
+        finally:
+            elapsed = 0
+        return channel, SimpleNamespace(wait=AsyncMock(return_value=result))
+
+    async def connection(host, *, close_with):
+        nonlocal elapsed
+        elapsed = 8
+        return SimpleNamespace(create_session=create_session)
+
+    handle = ExecHandle(_PermissionChecker("shield", ["hosts.read", "hosts.execute"]), settings=None)
+    monkeypatch.setattr(handle, "_connection", connection)
+    ctx = SimpleNamespace(db=updates_db, exec=handle)
+    host = Host(id="h1", name="Debian", display_name="Debian", address="192.0.2.1")
+    state = await patching.UpdateCenter(ctx, SimpleNamespace()).check_host(host)
+
+    assert not dispatched
+    channel.abort.assert_called_once_with()
+    assert state["error_kind"] == "timeout"
+
+
+async def test_docker_probe_reuses_the_package_connection(updates, updates_db, monkeypatch):
+    from nodvard_deck.core import ssh
+    from nodvard_deck.ext.context import ExecHandle, _PermissionChecker
+    from nodvard_deck_ext_shield import patching
+
+    monkeypatch.setattr(patching, "CHECK_TIMEOUT", 6)
+    monkeypatch.setattr(patching.socket, "gethostname", lambda: "deck")
+    address = "127.0.0.1"
+    host = Host(id="h1", name="Testserver", display_name="Testserver", address=address)
+    pool = ssh.SshPool()
+    monkeypatch.setattr(ssh, "get_ssh_pool", lambda: pool)
+    connections = []
+    commands = []
+
+    class Peer(asyncssh.SSHServer):
+        def connection_made(self, conn):
+            self.conn = conn
+            connections.append(conn)
+
+        async def begin_auth(self, username):
+            if len(connections) > 1:
+                await self.conn.wait_closed()
+            return False
+
+    async def serve(process):
+        command = process.command
+        if command.startswith("__nd="):
+            command = (await process.stdin.read()).decode()
+        if "@@pm" in command:
+            commands.append("packages")
+            process.stdout.write(b"@@pm\napt\n@@list\n|docker-ce/stable 2 amd64 [upgradable from: 1]\nrc list 0\n@@end\n")
+        elif "docker inspect" in command:
+            commands.append("docker")
+            process.stdout.write(b"@@own\n")
+        process.exit(0)
+
+    async with AsyncExitStack() as listeners:
+        server = await listeners.enter_async_context(asyncssh.listen(
+            address, 0, server_host_keys=[asyncssh.generate_private_key("ssh-ed25519")],
+            server_factory=Peer, process_factory=serve, encoding=None,
+        ))
+        listeners.push_async_callback(pool.close_all)
+
+        async def resolve(host):
+            target = ssh.ConnectionTarget(
+                host_id=host.id, address=address, port=server.get_port(), username="test",
+                kind="ssh_password", secret_value="test",
+            )
+            return target, "cred", SimpleNamespace(ssh_connect_timeout_s=3)
+
+        handle = ExecHandle(_PermissionChecker("shield", ["hosts.read", "hosts.execute"]), settings=None)
+        monkeypatch.setattr(handle, "_resolve", resolve)
+        ctx = SimpleNamespace(db=updates_db, exec=handle)
+        state = await patching.UpdateCenter(ctx, SimpleNamespace()).check_host(host)
+
+        assert commands[:1] == ["packages"]
+        assert state["error"] is None
+        assert state["deck_host"] is True and state["docker_packages"]["all"] == ["docker-ce"]
+        assert await patching.load_baseline(ctx, host.id, "updates") == state
+        assert commands == ["packages", "docker"] and len(connections) == 1
+        await asyncio.wait_for(connections[0].wait_closed(), 1)
+        assert not pool._dedicated and not pool._connections
+
+
 @pytest.mark.parametrize("paused_at", ["packages", "dashboard"])
 async def test_paused_server_finishes_the_update_check_job(updates, updates_db, monkeypatch, paused_at):
     from nodvard_deck_ext_shield import patching
@@ -72,7 +333,7 @@ async def test_paused_server_finishes_the_update_check_job(updates, updates_db, 
         )
 
     ctx = SimpleNamespace(
-        db=updates_db, exec=SimpleNamespace(read_access=lambda host: nullcontext(), run=run),
+        db=updates_db, exec=SimpleNamespace(read_access=lambda host, **kwargs: nullcontext(), run=run),
         ws=SimpleNamespace(broadcast=AsyncMock()), notify=SimpleNamespace(send=AsyncMock()),
         settings=SimpleNamespace(get=AsyncMock(return_value={})),
     )
@@ -113,7 +374,7 @@ async def test_dashboard_timeout_keeps_the_last_package_state(updates, updates_d
         stderr="", exit_code=0,
     )
     run = AsyncMock(side_effect=[response, TimeoutError()])
-    ctx = SimpleNamespace(db=updates_db, exec=SimpleNamespace(read_access=lambda host: nullcontext(), run=run))
+    ctx = SimpleNamespace(db=updates_db, exec=SimpleNamespace(read_access=lambda host, **kwargs: nullcontext(), run=run))
     old = {"manager": "apt", "count": 1, "packages": [{"name": "openssl"}], "checked_at": 123.0}
     await patching.save_baseline(ctx, host.id, "updates", old)
     monkeypatch.setattr(patching.socket, "gethostname", lambda: "deck")
@@ -147,7 +408,7 @@ async def test_auto_update_keeps_checking_other_servers_after_a_dashboard_timeou
         return SimpleNamespace(stdout="@@other\n", stderr="", exit_code=0)
 
     ctx = SimpleNamespace(
-        db=updates_db, exec=SimpleNamespace(read_access=lambda host: nullcontext(), run=run),
+        db=updates_db, exec=SimpleNamespace(read_access=lambda host, **kwargs: nullcontext(), run=run),
         notify=SimpleNamespace(send=AsyncMock()),
         settings=SimpleNamespace(get=AsyncMock(return_value={"auto_updates_enabled": True, "auto_updates_mode": "all"})),
     )
@@ -178,7 +439,7 @@ async def test_update_check_hides_foreign_errors(updates, updates_db, monkeypatc
     host = Host(id="h1", name="Testserver", display_name="Testserver", address="192.0.2.1")
     ctx = SimpleNamespace(
         db=updates_db,
-        exec=SimpleNamespace(read_access=lambda host: nullcontext(), run=AsyncMock(side_effect=errors[failure])),
+        exec=SimpleNamespace(read_access=lambda host, **kwargs: nullcontext(), run=AsyncMock(side_effect=errors[failure])),
         ws=SimpleNamespace(broadcast=AsyncMock()), notify=SimpleNamespace(send=AsyncMock()),
         settings=SimpleNamespace(get=AsyncMock(return_value={})),
     )
@@ -215,7 +476,7 @@ async def test_skipped_server_does_not_fail_the_current_job(updates, updates_db,
     hosts = [Host(id=f"h{i}", name=f"Server {i}", display_name=f"Server {i}", address=f"192.0.2.{i}") for i in (1, 2)]
     response = SimpleNamespace(stdout="@@pm\napt\n@@list\nrc list 0\n@@end\n", stderr="", exit_code=0)
     ctx = SimpleNamespace(
-        db=updates_db, exec=SimpleNamespace(read_access=lambda host: nullcontext(), run=AsyncMock(return_value=response)),
+        db=updates_db, exec=SimpleNamespace(read_access=lambda host, **kwargs: nullcontext(), run=AsyncMock(return_value=response)),
         ws=SimpleNamespace(broadcast=AsyncMock()), notify=SimpleNamespace(send=AsyncMock()),
         settings=SimpleNamespace(get=AsyncMock(return_value={})),
     )
@@ -242,6 +503,9 @@ async def test_skipped_server_does_not_fail_the_current_job(updates, updates_db,
     ("@@pm\napt\n@@refresh\nrc refresh 1\n@@end\n", "Paketlisten neu laden"),
     ("@@pm\napt\n@@list\n|rc list 0\n@@end\n", "Paketliste lesen"),
     ("@@pm\napt\n@@list\nrc list 0\n", "Ergebnis abschließen"),
+    ("@@pm\napt\n@@list\nrc list 0\n@@list\n", "Paketliste lesen"),
+    ("@@pm\napt\n@@list\nrc list 0\n@@phasing\n", "APT-Probeläufe ausführen"),
+    ("@@pm\napt\n@@list\nrc list 0\n@@phasing\nrc inst 0\n", "APT-Probeläufe ausführen"),
     ("@@pm\ndnf\n@@list\nrc list 100\n@@end\n", "Paketliste auswerten"),
     ("\x1b]3008;type=command\x07@@pm\napt\n@@list\nrc list 1\n@@end\n", "Paketliste lesen"),
 ])
@@ -322,7 +586,7 @@ async def test_list_filter_failure_keeps_the_last_success(updates, tmp_path, mon
         response = _run_package_shell(tmp_path, command, scripts | {"awk": awk})
         return SimpleNamespace(stdout=response.stdout.decode(), stderr=response.stderr.decode(), exit_code=response.returncode)
 
-    ctx = SimpleNamespace(exec=SimpleNamespace(read_access=lambda host: nullcontext(), run=run))
+    ctx = SimpleNamespace(exec=SimpleNamespace(read_access=lambda host, **kwargs: nullcontext(), run=run))
     host = SimpleNamespace(id="h1", name="web-1", display_name="Medienserver")
     state = await patching.UpdateCenter(ctx, SimpleNamespace()).check_host(host, refresh=False)
 
@@ -391,7 +655,7 @@ async def test_check_host_keeps_last_success_but_records_failure(updates, update
     from nodvard_deck_ext_shield import patching
 
     ctx = SimpleNamespace(
-        db=updates_db, exec=SimpleNamespace(read_access=lambda host: nullcontext(), run=AsyncMock(side_effect=failure)),
+        db=updates_db, exec=SimpleNamespace(read_access=lambda host, **kwargs: nullcontext(), run=AsyncMock(side_effect=failure)),
     )
     center = patching.UpdateCenter(ctx, SimpleNamespace())
     host = SimpleNamespace(id="h1")
@@ -419,7 +683,7 @@ async def test_unverified_list_keeps_last_success(updates, monkeypatch, list_cod
     save = AsyncMock()
     monkeypatch.setattr(patching, "save_baseline", save)
     result = SimpleNamespace(stdout=f"@@pm\napt\n@@list\n{list_code}@@end\n", stderr="", exit_code=0)
-    ctx = SimpleNamespace(exec=SimpleNamespace(read_access=lambda host: nullcontext(), run=AsyncMock(return_value=result)))
+    ctx = SimpleNamespace(exec=SimpleNamespace(read_access=lambda host, **kwargs: nullcontext(), run=AsyncMock(return_value=result)))
     host = SimpleNamespace(id="h1", display_name="Medienserver")
 
     state = await patching.UpdateCenter(ctx, SimpleNamespace()).check_host(host, refresh=False)
@@ -446,7 +710,7 @@ async def test_incomplete_result_names_server_and_step(updates, monkeypatch, out
     save = AsyncMock()
     monkeypatch.setattr(patching, "save_baseline", save)
     result = SimpleNamespace(stdout=output, stderr="", exit_code=0)
-    ctx = SimpleNamespace(exec=SimpleNamespace(read_access=lambda host: nullcontext(), run=AsyncMock(return_value=result)))
+    ctx = SimpleNamespace(exec=SimpleNamespace(read_access=lambda host, **kwargs: nullcontext(), run=AsyncMock(return_value=result)))
     host = SimpleNamespace(id="h1", name="web-1", display_name="Medienserver")
     state = await patching.UpdateCenter(ctx, SimpleNamespace()).check_host(host, refresh=False)
     assert state["error"].startswith(f"Server Medienserver, Schritt {step}:")
@@ -463,7 +727,7 @@ async def test_refresh_lock_keeps_the_package_manager_diagnostic(updates, monkey
                "rc refresh 100\n@@list\nrc list 0\n@@end\n",
         stderr="", exit_code=0,
     )
-    ctx = SimpleNamespace(exec=SimpleNamespace(read_access=lambda host: nullcontext(), run=AsyncMock(return_value=result)))
+    ctx = SimpleNamespace(exec=SimpleNamespace(read_access=lambda host, **kwargs: nullcontext(), run=AsyncMock(return_value=result)))
     host = SimpleNamespace(id="h1", name="web-1", display_name="Medienserver")
     state = await patching.UpdateCenter(ctx, SimpleNamespace()).check_host(host)
     assert state["error_kind"] == "locked"
@@ -514,7 +778,7 @@ async def test_failed_command_never_becomes_a_successful_empty_check(updates, up
 
     result = SimpleNamespace(stdout=f"@@pm\napt\n@@list\n{line}\nrc list 100\n@@end\n", stderr="", exit_code=0)
     ctx = SimpleNamespace(
-        db=updates_db, exec=SimpleNamespace(read_access=lambda host: nullcontext(), run=AsyncMock(return_value=result)),
+        db=updates_db, exec=SimpleNamespace(read_access=lambda host, **kwargs: nullcontext(), run=AsyncMock(return_value=result)),
     )
     host = SimpleNamespace(id="h1")
     if old is not None:
@@ -608,7 +872,7 @@ async def test_check_host_saves_new_packages_and_refresh_warning(updates, update
                              stderr="", exit_code=0)
     ctx = SimpleNamespace(
         db=updates_db,
-        exec=SimpleNamespace(read_access=lambda host: nullcontext(), run=AsyncMock(return_value=result)),
+        exec=SimpleNamespace(read_access=lambda host, **kwargs: nullcontext(), run=AsyncMock(return_value=result)),
     )
     host = SimpleNamespace(id="h1")
     if old is not None:
@@ -765,7 +1029,8 @@ def test_apt_list_and_trial_match_with_terminal_controls(updates, tmp_path, pref
         + b"openssl/stable-security 3.0 amd64 [upgradable from: 2.9]\nrc list 0\n"
         + result.stdout + b"@@end\n"
     )
-    conn = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(exit_status=0, stdout=stdout, stderr=b"")))
+    process = SimpleNamespace(wait=AsyncMock(return_value=SimpleNamespace(exit_status=0, stdout=stdout, stderr=b"")))
+    conn = SimpleNamespace(create_session=AsyncMock(return_value=(None, process)))
     code, output, stderr = asyncio.run(ssh.run(conn, "true", terminal_controls=True))
     status = updates.parse_status(output, stderr=stderr, exit_code=code)
 
@@ -784,7 +1049,8 @@ async def test_apt_list_matches_trial_packages_with_c1_color(updates, csi):
     details = b"/stable-security 3.0 amd64 [upgradable from: 2.9]\n"
     end = b"rc list 0\n@@phasing\nrc inst 0\ninst openssl\nrc all 0\nall openssl\n@@end\n"
     output = start + csi + b"33mopenssl" + csi + b"0m" + details + end
-    conn = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(exit_status=0, stdout=output, stderr=b"")))
+    process = SimpleNamespace(wait=AsyncMock(return_value=SimpleNamespace(exit_status=0, stdout=output, stderr=b"")))
+    conn = SimpleNamespace(create_session=AsyncMock(return_value=(None, process)))
 
     _, stdout, _ = await ssh.run(conn, "true", terminal_controls=True)
     status = updates.parse_status(stdout)
@@ -821,7 +1087,7 @@ async def test_check_host_keeps_baseline_for_invalid_status(updates, monkeypatch
     save = AsyncMock()
     monkeypatch.setattr(patching, "save_baseline", save)
     result = SimpleNamespace(stdout=stdout, stderr=stderr, exit_code=0)
-    ctx = SimpleNamespace(exec=SimpleNamespace(read_access=lambda host: nullcontext(), run=AsyncMock(return_value=result)))
+    ctx = SimpleNamespace(exec=SimpleNamespace(read_access=lambda host, **kwargs: nullcontext(), run=AsyncMock(return_value=result)))
     host = SimpleNamespace(id="h1", name="web-1", display_name="Medienserver")
     state = await patching.UpdateCenter(ctx, SimpleNamespace()).check_host(host)
     assert state["error_kind"] == "detection"

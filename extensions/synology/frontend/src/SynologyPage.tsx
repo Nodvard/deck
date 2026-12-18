@@ -1,11 +1,12 @@
 import { CARD_BODY, CARD_CELL, CARD_CELL_PLAIN, CARD_HEAD, CARD_ROW, CARD_TABLE } from "../../../_shared/frontend/src/cardTable";
 /** Synology-Seite (PageSpec `component="SynologyPage"`): Zustand eines oder mehrerer DSM mit Modell, Auslastung, Speicherpools, Volumes, Festplatten und Hyper Backup, nur lesend. */
-import { styleRef } from "../../../_shared/frontend/src/csp";
+import { styleOnlyRef } from "../../../_shared/frontend/src/csp";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 
 import { useUnmountSignal } from "../../../_shared/frontend/src/lifecycle";
 import { errorMessage, fetchJson, LoadError } from "../../../_shared/frontend/src/loadError";
-import { SettingsLink, safeHref } from "../../../_shared/frontend/src/links";
+import { SettingsLink } from "../../../_shared/frontend/src/SettingsLink";
+import { safeHref } from "../../../_shared/frontend/src/safeHref";
 import { useUrlParams } from "../../../_shared/frontend/src/location";
 import { Badge, Button, Card, EmptyState, Page, Stat, buttonClass, type Tone } from "../../../_shared/frontend/src/ui";
 import { deck } from "../../../_shared/frontend/src/deck";
@@ -230,7 +231,7 @@ function UsageBar({ volume }: { volume: Volume }) {
         role="progressbar" aria-label={`Belegung von ${volume.name}`} aria-valuemin={0} aria-valuemax={100}
         aria-valuenow={volume.percent} className="h-1.5 w-full overflow-hidden rounded bg-white/10"
       >
-        <div className={`h-full rounded ${full ? "bg-amber-400" : "bg-[var(--color-accent)]"}`} ref={styleRef({ width: `${volume.percent}%` })} />
+        <div className={`h-full rounded ${full ? "bg-amber-400" : "bg-[var(--color-accent)]"}`} ref={styleOnlyRef({ width: `${volume.percent}%` })} />
       </div>
       <p className={`text-xs ${full ? "text-amber-300" : "text-white/60"}`}>{usageText(volume)}</p>
     </div>

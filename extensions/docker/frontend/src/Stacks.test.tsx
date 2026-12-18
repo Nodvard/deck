@@ -43,7 +43,7 @@ function serve(over: Record<string, (init?: RequestInit) => Response | Promise<R
       if (url.includes(part)) return answer(init);
     }
     if (url.endsWith("/ext/docker/hosts")) return Response.json({ hosts: [{ id: "h1", name: "pi-host" }] });
-    if (url.endsWith("/stacks")) return Response.json({ host_id: "h1", stacks: STACKS, check_error: null });
+    if (url.endsWith("/stacks?check=false")) return Response.json({ host_id: "h1", stacks: STACKS, check_error: null });
     if (url.endsWith("/stacks/usage")) return Response.json({ host_id: "h1", usage: { shop: { cpu_percent: 1.75, mem_used: 2 * 1024 ** 2 }, media: { cpu_percent: 0.1, mem_used: null } } });
     if (url.endsWith("/stacks/shop/file")) {
       return Response.json({ project: "shop", working_dir: "/opt/stacks/shop", files: [
@@ -97,6 +97,55 @@ afterEach(() => {
 });
 
 describe("Reiter Stacks", () => {
+  it("zeigt die Liste und reicht die Prüfblöcke einzeln nach", async () => {
+    let first!: (response: Response) => void;
+    let second!: (response: Response) => void;
+    serve({
+      "/stacks?check=false": () => Response.json({
+        stacks: STACKS.slice(0, 2).map((stack) => ({ ...stack, changes: null, changed: null })),
+        check_error: null,
+      }),
+      "/stacks/checks?after=media": () => new Promise((resolve) => { second = resolve; }),
+      "/stacks/checks": () => new Promise((resolve) => { first = resolve; }),
+    });
+    render(<ContainersPage />);
+    const shop = await screen.findByTestId("stack-shop");
+    expect(await screen.findByTestId("stack-media")).toBeInTheDocument();
+    expect(within(shop).queryByText("Datei geändert, noch nicht angewendet")).toBeNull();
+    await act(async () => first(Response.json({
+      checks: { media: { changes: null, changed: null, check_error: "Nicht geprüft." } },
+      check_error: "Zeitlimit", next_after: "media",
+    })));
+    expect(await screen.findByText(/ließ sich nicht prüfen: Zeitlimit/)).toBeInTheDocument();
+    await act(async () => second(Response.json({
+      checks: { shop: { changes: STACKS[1].changes, changed: true, check_error: null } },
+      check_error: null, next_after: null,
+    })));
+    expect(within(shop).getByText("Datei geändert, noch nicht angewendet")).toBeInTheDocument();
+  });
+
+  it("kennzeichnet Stacks, die in den eingetroffenen Prüfblöcken fehlen", async () => {
+    serve({
+      "/stacks?check=false": () => Response.json({
+        stacks: [STACKS[0], STACKS[1], STACKS[6], STACKS[8]].map((stack) => ({
+          ...stack, changes: null, changed: null,
+        })),
+        check_error: null,
+      }),
+      "/stacks/checks": () => Response.json({
+        checks: { shop: { changes: STACKS[1].changes, changed: true, check_error: null } },
+        check_error: null, next_after: null,
+      }),
+    });
+    render(<ContainersPage />);
+
+    const media = await screen.findByTestId("stack-media");
+    expect(await within(media).findByText(/Nicht geprüft/)).toBeInTheDocument();
+    expect(within(screen.getByTestId("stack-shop")).getByText("Datei geändert, noch nicht angewendet")).toBeInTheDocument();
+    expect(within(screen.getByTestId("stack-leer")).queryByText(/Nicht geprüft/)).toBeNull();
+    expect(within(screen.getByTestId("stack-portainer")).queryByText(/Nicht geprüft/)).toBeNull();
+  });
+
   it("zeigt Zustand, Verbrauch und was noch nicht angewendet ist", async () => {
     serve();
     render(<ContainersPage />);
@@ -202,7 +251,7 @@ describe("Übernehmen", () => {
     expect(await screen.findByText("„media“ ist übernommen.")).toBeInTheDocument();
     expect(requests).toContain(`POST /api/v1/ext/docker/hosts/h1${adoptUrl("media")}`);
     expect(bodies[0]).toEqual({ working_dir: "/opt/stacks/media", config_files: ["/opt/stacks/media/compose.yaml"], env_files: [] });
-    expect(urls.filter((u) => u.endsWith("/stacks")).length).toBe(2);
+    expect(urls.filter((u) => u.endsWith("/stacks?check=false")).length).toBe(2);
   });
 
   it("mit Grund dagegen gibt es keinen Knopf", async () => {
@@ -429,7 +478,7 @@ describe("Stack-Aktionen", () => {
     fireEvent.click(within(panel).getByRole("button", { name: "Jetzt aktualisieren" }));
     expect(await screen.findByText(/Stack „app“ aktualisiert: web\./)).toBeInTheDocument();
     expect(String(confirm.mock.calls[0][0])).toMatch(/^Stack „app“ aktualisieren \(web\)\? /);
-    expect(bodies.at(-1)).toEqual({ services: ["web"], backup: false });
+    expect(bodies.at(-1)).toEqual({ services: ["web"], expected_services: ["web"], backup: false });
   });
 
   it("Update: Volumes vorher sichern, mit Größe, Platz und Grund, wenn es nicht geht", async () => {
@@ -456,7 +505,7 @@ describe("Stack-Aktionen", () => {
     fireEvent.click(tick);
     fireEvent.click(within(panel).getByRole("button", { name: "Jetzt aktualisieren" }));
     expect(await screen.findByText(/Volumes gesichert in/)).toBeInTheDocument();
-    expect(bodies.at(-1)).toEqual({ services: ["web", "cache"], backup: true });
+    expect(bodies.at(-1)).toEqual({ services: ["web", "cache"], expected_services: ["web", "cache"], backup: true });
   });
 
   it("Update: ohne Platz lässt sich die Sicherung nicht anhaken", async () => {
@@ -471,6 +520,57 @@ describe("Stack-Aktionen", () => {
     expect(within(panel).getByRole("checkbox", { name: /Volumes vorher sichern/ })).toBeDisabled();
     expect(panel.textContent).toContain("Zu wenig Platz");
   });
+
+  it("Update: meldet die Sicherungsmöglichkeit für die gewählte Teilmenge", async () => {
+    const web = { service: "web", container: "app-web-1", image: "nginx:1.27", status: "update", reason: null, data_store: false, backup: false, volumes: ["app_data"] };
+    const worker = { ...web, service: "worker", container: "app-worker-1", image: "busybox", volumes: ["app_cache"] };
+    const all = {
+      services: [web, worker], updates: ["web", "worker"], data_store: false, rollback: [],
+      volume_backup: { volumes: {}, free_bytes: null, folder: null, error: "Zu viele Volumes." },
+    };
+    serve({
+      "/update/volume-backup": (init) => {
+        expect(JSON.parse(String(init?.body))).toEqual({ services: ["web"] });
+        return Response.json({ volumes: { app_data: 2048 }, free_bytes: 4096, folder: "/backups/app/", error: null });
+      },
+      "/update": () => Response.json(all),
+    });
+    render(<ContainersPage />);
+    const app = await screen.findByTestId("stack-app");
+    fireEvent.click(within(app).getByRole("button", { name: "Update" }));
+    expect(await within(app).findByText("Zu viele Volumes.")).toBeInTheDocument();
+    const backup = within(app).getByRole("checkbox", { name: /Volumes vorher sichern/ });
+    expect(backup).toBeDisabled();
+    const choice = within(app).getByRole("checkbox", { name: "worker aktualisieren" });
+    fireEvent.click(choice);
+    await waitFor(() => expect(backup).toBeEnabled());
+    fireEvent.click(backup);
+    expect(backup).toBeChecked();
+    fireEvent.click(choice);
+    expect(backup).toBeDisabled();
+    expect(backup).not.toBeChecked();
+  });
+
+  it.each(["busybox:latest", "docker.io/library/busybox:latest", "index.docker.io/library/busybox"])(
+    "Update: nennt den Dienst mit dem gleichwertigen Namen %s in der Rückfrage", async (image) => {
+      vi.mocked(window.__nodvardDeck.confirmDialog).mockResolvedValue(true);
+      const web = { service: "web", container: "app-web-1", image: "busybox", image_key: "busybox:latest",
+        status: "update", reason: null, data_store: false, backup: false };
+      serve({ "/update": () => Response.json({
+        services: [web, { ...web, service: "worker", image, status: "current" },
+          { ...web, service: "other", image: "busybox:1", image_key: "busybox:1", status: "current" }],
+        updates: ["web"], rollback: [],
+      }) });
+      render(<ContainersPage />);
+      const app = await screen.findByTestId("stack-app");
+      fireEvent.click(within(app).getByRole("button", { name: "Update" }));
+      fireEvent.click(await within(app).findByRole("button", { name: "Jetzt aktualisieren" }));
+      expect(window.__nodvardDeck.confirmDialog).toHaveBeenCalledWith(
+        expect.stringContaining("(web, worker)"), expect.anything(),
+      );
+      await waitFor(() => expect(bodies.at(-1)).toMatchObject({ services: ["web"], expected_services: ["web", "worker"] }));
+    },
+  );
 
   it("Update: der Rückweg geht über die eigene Adresse", async () => {
     (window.__nodvardDeck.confirmDialog as ReturnType<typeof vi.fn>).mockResolvedValue(true);
@@ -525,7 +625,7 @@ describe("Stack-Aktionen", () => {
     expect(warning.textContent).toContain("nicht sauber gelaufen");
     expect(screen.queryByTestId("update-app")).toBeNull();
     expect(String(confirm.mock.calls[0][0])).toMatch(/^Stack „app“ aktualisieren \(web, web2\)\? /);
-    expect(bodies.at(-1)).toEqual({ services: ["web"], backup: false });
+    expect(bodies.at(-1)).toEqual({ services: ["web"], expected_services: ["web", "web2"], backup: false });
   });
 
   it("Umzug von Portainer: Ordner, Warnung und Freigabe", async () => {

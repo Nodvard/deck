@@ -1,10 +1,11 @@
 /** qBittorrent-Seite (PageSpec `component="QbittorrentPage"`): je Verbindung eine Karte, nur lesend. */
-import { styleRef } from "../../../_shared/frontend/src/csp";
+import { styleOnlyRef } from "../../../_shared/frontend/src/csp";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { useUnmountSignal } from "../../../_shared/frontend/src/lifecycle";
 import { errorMessage, fetchJson, LoadError } from "../../../_shared/frontend/src/loadError";
-import { SettingsLink, safeHref } from "../../../_shared/frontend/src/links";
+import { SettingsLink } from "../../../_shared/frontend/src/SettingsLink";
+import { safeHref } from "../../../_shared/frontend/src/safeHref";
 import { Badge, Button, Card, EmptyState, Page, Stat, buttonClass, type Tone } from "../../../_shared/frontend/src/ui";
 import { deck } from "../../../_shared/frontend/src/deck";
 
@@ -164,7 +165,7 @@ function TorrentRow({ torrent }: { torrent: Torrent }) {
         role="progressbar" aria-label={`Fortschritt von ${torrent.name}`} aria-valuemin={0} aria-valuemax={100}
         aria-valuenow={torrent.progress_percent} className="h-1 w-full overflow-hidden rounded bg-white/10"
       >
-        <div className="h-full rounded bg-[var(--color-accent)]" ref={styleRef({ width: `${torrent.progress_percent}%` })} />
+        <div className="h-full rounded bg-[var(--color-accent)]" ref={styleOnlyRef({ width: `${torrent.progress_percent}%` })} />
       </div>
     </li>
   );

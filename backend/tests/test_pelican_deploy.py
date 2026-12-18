@@ -16,7 +16,10 @@ import pytest
 ROOT = Path(__file__).parents[2]
 PELICAN = ROOT / "deploy" / "pelican"
 ENTRYPOINT = PELICAN / "entrypoint.sh"
-PELICAN_BASE_IMAGE = "ghcr.io/nodvard/deck:0.14.3"
+PELICAN_BASE_IMAGE = "nodvard-deck:pelican-base"
+PELICAN_IMAGE = "nodvard-deck-pelican:local"
+BUILD_BASE = f"docker build -f deploy/Dockerfile -t {PELICAN_BASE_IMAGE} ."
+BUILD_PELICAN = f"docker build -f deploy/pelican/Dockerfile --build-arg BASIS={PELICAN_BASE_IMAGE} -t {PELICAN_IMAGE} ."
 
 
 def test_entrypoint_has_lf_bytes():
@@ -50,9 +53,74 @@ def test_image_supplies_start_helper():
     assert helper.is_file()
 
 
-def test_image_pins_extension_data_directory(tmp_path):
+def test_image_pins_data_directories(tmp_path):
     environment, _ = _image_environment(tmp_path)
-    assert environment["NODVARD_DECK_EXT_DATA_DIR"] == str(tmp_path / "data" / "ext")
+    assert Path(environment["NODVARD_DECK_DATA_DIR"]) == tmp_path / "data"
+    assert Path(environment["NODVARD_DECK_EXT_DATA_DIR"]) == tmp_path / "data" / "ext"
+
+
+def test_image_serves_pelican_setup():
+    docker = _pelican_docker()
+    probe = r"""
+import re
+from fastapi.testclient import TestClient
+from nodvard_deck.main import app
+
+with TestClient(app) as client:
+    status = client.get("/api/v1/auth/bootstrap").raise_for_status().json()
+    assert status["needed"] is True and status["hosting"] == "pelican"
+    page = client.get("/setup").raise_for_status().text
+    scripts = re.findall(r'<script[^>]+src="(/assets/[^"]+\.js)"', page)
+    assert scripts, "Kein Startskript auf /setup"
+    bundle = "".join(client.get(src).raise_for_status().text for src in scripts)
+    assert "data/setup_code.txt" in bundle and "19-PELICAN.md" in bundle
+"""
+    environment = {**_egg_environment(), "SERVER_PORT": "30001", "STARTUP": shlex.join(["python", "-c", probe])}
+    result = subprocess.run(
+        [docker, "run", "--rm", "--pull=never", "--network=none",
+         *(arg for key, value in environment.items() for arg in ("-e", f"{key}={value}")), PELICAN_IMAGE],
+        # Der Einrichtungscode wird beim Start auf stdout ausgegeben.
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=90, check=False,
+    )
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+
+
+@pytest.mark.parametrize("guide", ["docs/19-PELICAN.md", "docs/en/PELICAN.md"])
+def test_pelican_guide_builds_both_images_from_checkout(guide):
+    from nodvard_deck.version import __version__
+
+    instructions = (ROOT / guide).read_text(encoding="utf-8")
+    build_pelican = BUILD_PELICAN.replace(PELICAN_IMAGE, f"registry.example/nodvard-deck-pelican:{__version__}")
+    assert BUILD_BASE in instructions and build_pelican in instructions
+    assert instructions.index(BUILD_BASE) < instructions.index(build_pelican)
+
+
+def test_pelican_dockerfile_defaults_to_the_published_deck_image():
+    from nodvard_deck.version import __version__
+
+    dockerfile = (PELICAN / "Dockerfile").read_text(encoding="utf-8")
+    assert re.findall(r"(?m)^ARG BASIS=(.+)$", dockerfile) == [f"ghcr.io/nodvard/deck:{__version__}"]
+    assert f"--build-arg BASIS={PELICAN_BASE_IMAGE} " in BUILD_PELICAN
+
+
+@pytest.mark.parametrize("guide", ["docs/04-API.md", "docs/en/API.md"])
+def test_bootstrap_docs_include_pelican_hosting(guide):
+    instructions = (ROOT / guide).read_text(encoding="utf-8")
+    status = instructions.split("GET  /api/v1/auth/bootstrap", 1)[1].split("POST /api/v1/auth/bootstrap", 1)[0]
+    assert 'hosting: "pelican"' in status
+    assert "insecure_connection" in status
+
+
+@pytest.mark.parametrize(("guide", "automatic", "default_dir"), [
+    ("docs/19-PELICAN.md", "automatisch erzeugt", "Standard-Datenordner"),
+    ("docs/en/PELICAN.md", "automatically generated", "default data directory"),
+])
+def test_pelican_guide_step_four_limits_setup_code_file_to_generated_codes(guide, automatic, default_dir):
+    instructions = (ROOT / guide).read_text(encoding="utf-8")
+    step = instructions.split("\n4. ", 1)[1].split("\n\n", 1)[0]
+    assert "`data/setup_code.txt`" in step
+    assert automatic in step and default_dir in step
+    assert "NODVARD_DECK_SETUP_CODE" in step and "NODVARD_DECK_DATA_DIR" in step
 
 
 def _image_environment(home: Path) -> tuple[dict[str, str], Path]:
@@ -78,24 +146,26 @@ def _egg_environment() -> dict[str, str]:
 
 
 @pytest.mark.parametrize(
-    ("guide", "security_link", "edge_rule", "chain_rule"),
+    ("guide", "security_link", "edge_rule", "chain_rule", "protocol_rule"),
     [
         (
             "docs/19-PELICAN.md",
             "12-REVERSE-PROXY.md#6-sicherheit-was-du-beachten-solltest",
             "überschreibt `X-Forwarded-For` mit der IP-Adresse des Clients",
             "hängt die IP-Adresse seiner direkten Gegenstelle",
+            "nur von seinem vertrauenswürdigen Vorgänger",
         ),
         (
             "docs/en/PELICAN.md",
             "REVERSE-PROXY.md#6-security-what-to-keep-in-mind",
             "overwrites `X-Forwarded-For` with the client's IP address",
             "appends the IP address of its immediate peer",
+            "only from its trusted upstream proxy",
         ),
     ],
     ids=["de", "en"],
 )
-def test_pelican_guide_documents_forwarded_headers(guide, security_link, edge_rule, chain_rule):
+def test_pelican_guide_documents_forwarded_headers(guide, security_link, edge_rule, chain_rule, protocol_rule):
     guide_path = ROOT / guide
     instructions = guide_path.read_text(encoding="utf-8")
     assert "`X-Forwarded-For`" in instructions
@@ -106,63 +176,129 @@ def test_pelican_guide_documents_forwarded_headers(guide, security_link, edge_ru
     guidance = " ".join(security_section.split())
     assert edge_rule in guidance
     assert chain_rule in guidance
+    assert protocol_rule in guidance
 
 
-@pytest.mark.parametrize("guide", ["docs/19-PELICAN.md", "docs/en/PELICAN.md"])
-def test_pelican_guide_documents_legacy_proxy_override(guide):
+@pytest.mark.parametrize(("guide", "obsolete_cookie", "obsolete_proxy"), [
+    ("docs/19-PELICAN.md", "übertrage die bisherige Einstellung", "Übertrage alte Vorgaben aus"),
+    ("docs/en/PELICAN.md", "copy its setting", "move any value from"),
+])
+def test_pelican_guide_keeps_effective_panel_values(guide, obsolete_cookie, obsolete_proxy, monkeypatch):
+    from nodvard_deck import config
+
     instructions = (ROOT / guide).read_text(encoding="utf-8")
-    assert "`LATTICE_TRUSTED_PROXIES`" in instructions
+    guidance = " ".join(instructions.split())
+    assert obsolete_cookie not in guidance
+    assert obsolete_proxy not in guidance
+    egg = json.loads((PELICAN / "egg-nodvard-deck.json").read_text(encoding="utf-8"))
+    fields = {item["env_variable"]: item["name"] for item in egg["variables"]}
+    monkeypatch.setattr(config, "_warned_legacy", set())
+    monkeypatch.setattr(config, "_shadowed_legacy", set())
+    migrated = {}
+    for key, current, legacy in [("COOKIE_SECURE", "1", "0"), ("TRUSTED_PROXIES", "192.0.2.10", "192.0.2.0/24")]:
+        name = f"NODVARD_DECK_{key}"
+        rows = [line for line in instructions.splitlines() if line.startswith(f"| **{fields[name]}** |")]
+        assert len(rows) == 1
+        new, old, keep = re.findall(r"`([^`]+)`", rows[0])
+        assert (new, old) == (f"{name}={current}", f"LATTICE_{key}={legacy}")
+        monkeypatch.setenv(name, current)
+        monkeypatch.setenv(f"LATTICE_{key}", legacy)
+        migrated[key] = keep
+
+    conflict = config.Settings(_env_file=None)
+    for key, value in migrated.items():
+        monkeypatch.delenv(f"LATTICE_{key}")
+        monkeypatch.setenv(f"NODVARD_DECK_{key}", value)
+    updated = config.Settings(_env_file=None)
+    assert updated.cookie_secure is conflict.cookie_secure is True
+    assert updated.trusted_proxies == conflict.trusted_proxies == "192.0.2.10"
 
 
-def test_egg_documents_legacy_proxy_override():
+@pytest.mark.parametrize(("guide", "section", "remove", "anchor", "empty_rule"), [
+    ("docs/19-PELICAN.md", "Alte Einstellungen übernehmen", "entferne", "alte-einstellungen-umbenennen",
+     "War der Wert unter `NODVARD_DECK_…` leer, galt der alte Wert aus derselben Quelle."),
+    ("docs/en/PELICAN.md", "Keep old settings", "remove", "rename-old-settings",
+     "If the value under `NODVARD_DECK_…` was empty, the old value from the same source was in effect."),
+])
+def test_pelican_guide_migrates_legacy_cookie_before_update(guide, section, remove, anchor, empty_rule):
+    instructions = (ROOT / guide).read_text(encoding="utf-8")
+    update = instructions.split(f"\n### {section}\n", 1)[1].strip().split("\n\n", 1)[0]
+    assert empty_rule in " ".join(update.split())
+    egg = json.loads((PELICAN / "egg-nodvard-deck.json").read_text(encoding="utf-8"))
+    field = next(item for item in egg["variables"] if item["env_variable"] == "NODVARD_DECK_COOKIE_SECURE")
+    assert "`LATTICE_COOKIE_SECURE`" in update
+    assert f'**{field["name"]}**' in update and remove in update.lower()
+    assert "`0`" in update and "`1`" in update
+    assert f"](release-notes/0.15.0.md#{anchor})" in update
+
+
+@pytest.mark.parametrize("key", ["COOKIE_SECURE", "TRUSTED_PROXIES"])
+def test_egg_keeps_effective_panel_value(key):
+    egg = json.loads((PELICAN / "egg-nodvard-deck.json").read_text(encoding="utf-8"))
+    field = next(item for item in egg["variables"] if item["env_variable"] == f"NODVARD_DECK_{key}")
+    description = field["description"]
+    assert "Übertrage alte Vorgaben aus" not in description
+    assert "Behalte den bisher wirksamen Wert" in description
+    assert f"Entferne danach LATTICE_{key}" in description
+
+
+def test_egg_names_the_public_contact():
+    egg = json.loads((PELICAN / "egg-nodvard-deck.json").read_text(encoding="utf-8"))
+    assert egg["author"] == "kontakt@nodvard.com"
+
+
+def test_english_guide_uses_the_panel_field_name():
     egg = json.loads((PELICAN / "egg-nodvard-deck.json").read_text(encoding="utf-8"))
     field = next(item for item in egg["variables"] if item["env_variable"] == "NODVARD_DECK_TRUSTED_PROXIES")
-    assert "LATTICE_TRUSTED_PROXIES" in field["description"]
+    assert f'**{field["name"]}**' in (ROOT / "docs/en/PELICAN.md").read_text(encoding="utf-8")
 
 
-def test_egg_base_image_uses_legacy_proxy_override():
+def test_ci_supplies_the_pelican_image_before_running_backend_tests():
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    setup, tests, config = workflow.partition("- run: pytest sdk/python/tests backend/tests\n")
+    assert tests and BUILD_BASE in setup and BUILD_PELICAN in setup
+    assert setup.index(BUILD_BASE) < setup.index(BUILD_PELICAN)
+    assert config.startswith('        env:\n          NODVARD_REQUIRE_PELICAN_IMAGE: "1"\n')
+
+
+@pytest.mark.parametrize("docker_available", [False, True])
+def test_missing_pelican_image_fails_when_required(monkeypatch, docker_available):
+    monkeypatch.setenv("NODVARD_REQUIRE_PELICAN_IMAGE", "1")
+    monkeypatch.setattr(shutil, "which", lambda _: "docker" if docker_available else None)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **_: subprocess.CompletedProcess(a[0], 1))
+
+    with pytest.raises(pytest.fail.Exception, match="Pelican-Abbild|Docker fehlt"):
+        _pelican_docker()
+
+
+def _pelican_docker() -> str:
+    missing = pytest.fail if os.environ.get("NODVARD_REQUIRE_PELICAN_IMAGE") == "1" else pytest.skip
     docker = shutil.which("docker")
     if docker is None:
-        pytest.skip("Docker fehlt")
+        missing("Docker fehlt")
     image = subprocess.run(
-        [docker, "image", "inspect", PELICAN_BASE_IMAGE], capture_output=True, timeout=10, check=False,
+        [docker, "image", "inspect", PELICAN_IMAGE], capture_output=True, timeout=10, check=False,
     )
     if image.returncode != 0:
-        pytest.skip("Das Pelican-Basisabbild ist lokal nicht verfügbar")
+        missing("Das Pelican-Abbild ist lokal nicht verfügbar")
+    return docker
+
+
+def test_egg_image_blocks_unmigrated_legacy_proxy_override():
+    docker = _pelican_docker()
 
     egg_value = _egg_environment()["NODVARD_DECK_TRUSTED_PROXIES"]
     assert egg_value == ""
     probe = """
-import asyncio
+from nodvard_deck.config import Settings, legacy_env_blocking
 
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-
-from nodvard_deck.config import Settings
-from nodvard_deck.core import trusted_proxies
-from nodvard_deck.models import Setting
-from nodvard_deck.services.settings import set_global
-
-
-async def check_proxy_list():
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    try:
-        async with engine.begin() as conn:
-            await conn.run_sync(Setting.__table__.create)
-        async with async_sessionmaker(engine)() as session:
-            await set_global(session, trusted_proxies.SETTING_KEY, ["192.0.2.1"])
-            configured = await trusted_proxies.load(session, Settings(_env_file=None))
-            assert configured.entries == ("192.0.2.2",), configured
-            assert configured.source == "env", configured
-    finally:
-        await engine.dispose()
-
-
-asyncio.run(check_proxy_list())
+Settings(_env_file=None)
+assert "LATTICE_TRUSTED_PROXIES" in legacy_env_blocking()
 """
     result = subprocess.run(
         [docker, "run", "--rm", "--pull=never", "--network=none", "--entrypoint", "python",
          "-e", f"NODVARD_DECK_TRUSTED_PROXIES={egg_value}", "-e", "LATTICE_TRUSTED_PROXIES=192.0.2.2",
-         PELICAN_BASE_IMAGE, "-c", probe],
+         PELICAN_IMAGE, "-c", probe],
         text=True, capture_output=True, timeout=30, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -198,6 +334,7 @@ async def test_egg_trusted_proxy_configuration(db_session, monkeypatch, override
 def _expand_startup(monkeypatch, data: Path) -> list[str]:
     source = ENTRYPOINT.read_text(encoding="utf-8").split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
     captured = []
+    monkeypatch.setenv("NODVARD_DECK_PELICAN", "")
     monkeypatch.setattr("sys.argv", ["-", str(data)])
     monkeypatch.setattr(os, "execvp", lambda executable, arguments: captured.extend(arguments))
     exec(compile(source, str(ENTRYPOINT), "exec"), {})  # noqa: S102 – echter Code aus dem Entrypoint
@@ -234,6 +371,7 @@ def test_egg_environment_loads_real_settings(tmp_path, monkeypatch, cookie, expe
     assert arguments[0] == "nodvard-deck-start"
     assert arguments[arguments.index("--port") + 1] == "30001"
     settings = Settings(_env_file=None)
+    assert settings.hosting == "pelican"
     assert settings.cookie_secure is expected
     assert settings.data_dir == home / "data"
     assert settings.ext_data_dir == home / "data" / "ext"
@@ -479,11 +617,56 @@ def test_egg_has_one_dynamic_port_and_expected_format():
 
 
 def test_pelican_image_is_non_root_and_uses_persistent_home():
+    from nodvard_deck.version import __version__
+
     dockerfile = (PELICAN / "Dockerfile").read_text(encoding="utf-8")
-    assert f"ARG BASIS={PELICAN_BASE_IMAGE}" in dockerfile
+    assert f"ARG BASIS=ghcr.io/nodvard/deck:{__version__}\n" in dockerfile
     assert "WORKDIR /app" in dockerfile
     assert "NODVARD_DECK_DATA_DIR=/home/container/data" in dockerfile
     assert "chmod 1777 /home/container /home/container/data" in dockerfile
     assert "USER container:container" in dockerfile
     assert "HEALTHCHECK NONE" in dockerfile
     assert "ENTRYPOINT [\"/pelican-entrypoint.sh\"]" in dockerfile
+
+
+def test_pelican_egg_image_matches_the_code_version():
+    from nodvard_deck.version import __version__
+
+    egg = json.loads((PELICAN / "egg-nodvard-deck.json").read_text(encoding="utf-8"))
+    assert egg["docker_images"] == {
+        "Nodvard Deck stable für Pelican": "ghcr.io/nodvard/deck-pelican:stable",
+        f"Nodvard Deck {__version__} für Pelican": f"ghcr.io/nodvard/deck-pelican:{__version__}",
+    }
+    assert next(iter(egg["docker_images"].values())) == "ghcr.io/nodvard/deck-pelican:stable"
+
+
+def test_entrypoint_marks_pelican_without_wings_variables(tmp_path, monkeypatch):
+    monkeypatch.delenv("P_SERVER_UUID", raising=False)
+    monkeypatch.delenv("NODVARD_DECK_PELICAN", raising=False)
+    with pytest.MonkeyPatch.context() as environment:
+        environment.setenv("STARTUP", "server")
+        _expand_startup(environment, tmp_path / "data")
+        assert os.environ["NODVARD_DECK_PELICAN"] == "1"
+    assert "NODVARD_DECK_PELICAN" not in os.environ
+
+
+@pytest.mark.parametrize("guide", ["docs/19-PELICAN.md", "docs/en/PELICAN.md"])
+def test_pelican_guide_uses_the_code_version(guide):
+    from nodvard_deck.version import __version__
+
+    text = (ROOT / guide).read_text(encoding="utf-8")
+    assert re.findall(r"registry\.example/nodvard-deck-pelican:([^ ]+)", text) == [__version__]
+
+
+@pytest.mark.parametrize("guide", ["docs/19-PELICAN.md", "docs/en/PELICAN.md"])
+def test_pelican_guides_explain_panel_updates_and_release_grants(guide):
+    text = (ROOT / guide).read_text(encoding="utf-8")
+    for required in (
+        "## Updates", "ghcr.io/nodvard/deck-pelican:stable", "control.restart", "P_SERVER_UUID",
+        "POST /api/client/servers/{uuid}/power", "freigabe-pelican.json.sig", "--pelican",
+        "release_grant.py promote-pelican v<VERSION> --grant-dir .",
+        "release_grant.py sync-keys",
+        "pelican-dev/wings/blob/main/environment/docker/power.go",
+        "pelican-dev/wings/blob/main/environment/docker/container.go",
+    ):
+        assert required in text

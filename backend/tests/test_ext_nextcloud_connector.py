@@ -346,12 +346,15 @@ async def test_every_source_method_rejects_paths_leaving_the_file_area_without_a
 
 
 @pytest.mark.asyncio
-async def test_search_never_requests_outside_the_file_area():
+@pytest.mark.parametrize("method", ["search", "search_page"])
+@pytest.mark.parametrize("bad", _BAD_PATHS)
+async def test_search_never_requests_outside_the_file_area(method, bad):
     from pathlib import PurePosixPath
 
     source, http = _source()
-    hits = [h async for h in source.search("x", root=PurePosixPath("../calendars"))]
-    assert hits == []
+    with pytest.raises(InvalidPathError):
+        async for _ in getattr(source, method)("x", root=PurePosixPath(bad)):
+            pytest.fail("Treffer außerhalb des Dateibereichs")
     assert http.requests == []
 
 

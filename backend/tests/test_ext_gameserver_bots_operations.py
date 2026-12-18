@@ -208,6 +208,19 @@ async def test_delete_requires_explicit_data_choice(tmp_path):
     assert not any(c[:2] == ["docker", "rm"] for c in ctx.exec.calls)
 
 
+async def test_delete_checks_creation_identity_before_running_commands(tmp_path):
+    ctx, _, _, executor, store = await _created(tmp_path)
+    await store.update("mein-bot", {"creation_id": "1" * 32})
+    result = await executor.execute(_operation("delete", remove_data=True, creation_id="2" * 32))
+    assert not result.success
+    assert ctx.exec.calls == []
+    assert (await store.bots())["mein-bot"]["creation_id"] == "1" * 32
+
+    result = await executor.execute(_operation("delete", remove_data=True, creation_id="1" * 32))
+    assert result.success, result.error
+    assert await store.bots() == {}
+
+
 @pytest.mark.parametrize("target,remove_data", [("bot.json", False), (".env", False), ("", True)])
 async def test_failed_file_deletion_keeps_secrets_and_entry(tmp_path, target, remove_data):
     ctx, home, _, executor, store = await _created(tmp_path)

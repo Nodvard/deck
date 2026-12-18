@@ -3,13 +3,13 @@
  * Adresse, neuer Port, geänderte Systemdatei), je Server SSH-Angriffe, Fail2ban, letzte Anmeldungen, offene Ports und
  * der Stand des Datei-Wächters. Daten: GET /ext/shield/defender/guard und /events.
  */
-import { useCallback, useContext, useEffect, useState } from "react";
+import { useCallback, useContext, useEffect, useRef, useState } from "react";
 
 import { Badge, Button, Card, EmptyState, Icon, Notice, Stat, inputClass, type Tone } from "../../../_shared/frontend/src/ui";
 import { API, HostFilter, ago, call, proposeAndApprove, track, useForHost, usePageActions, useReloadWhenSettled, when, type ActionResult } from "./api";
 import { deck } from "../../../_shared/frontend/src/deck";
 import { RunNotice, RunNotices, type PageNotice } from "./RunNotice";
-import { ServerSetupLink } from "./ServerSetupLink";
+import { RootAccessHint, ROOT_ACCESS_MESSAGE, ServerSetupLink } from "./ServerSetupLink";
 import { SshHardening } from "./SshHardening";
 import { Fail2banSettings } from "./Fail2banSettings";
 
@@ -52,8 +52,11 @@ interface GuardView {
   error?: string;
   is_root: boolean;
   ssh_log_found: boolean;
+  ssh_log_readable?: boolean | null;
+  ssh_journal_short?: boolean;
   ssh_window_uncertain?: boolean;
   ssh_window_error?: string | null;
+  ssh_window_error_code?: "log_unavailable" | "clock_unavailable" | null;
   failed_24h: number;
   attackers: Attacker[];
   attacker_count: number;
@@ -76,6 +79,7 @@ interface GuardView {
 interface GuardHost { host_id: string; host_name: string; host_status: string; view: GuardView | null; checking: boolean; open_events: number }
 
 export interface GuardOverview {
+  open_events_by_host?: Record<string, number>;
   hosts: GuardHost[];
   summary: { failed_24h: number; ssh_window_status?: "complete" | "partial" | "unavailable"; attackers: number; banned: number; open_events: number; fail2ban_running: number; fail2ban_unreadable?: number; hosts: number; new_ports: number; files_pending: number };
   config: { enabled: boolean; interval_min: number; threshold: number; file_watch: boolean };
@@ -132,6 +136,29 @@ function uniqueSshError(raw: string): string {
   return kept.join(" ") || raw.trim();
 }
 
+function sshLogReadable(view: GuardView): boolean | null {
+  if (view.ssh_log_readable !== undefined) return view.ssh_log_readable;
+  if (view.ssh_window_error_code === "log_unavailable") return false;
+  return view.ssh_log_found ? true : null;
+}
+
+function SshLogNotice({ view }: { view: GuardView }) {
+  const unavailable = "Keine SSH-Protokollquelle lesbar (journald/auth.log).";
+  const readable = sshLogReadable(view);
+  const error = readable === false ? unavailable : view.ssh_window_error;
+  if (error) return <p className="mb-2 text-xs text-amber-300">{error}</p>;
+  if (readable === null) return <p className="mb-2 text-xs text-amber-300">Lesbarkeit der SSH-Protokolle unbekannt. Erneut prüfen.</p>;
+  const short = view.ssh_journal_short;
+  return <>
+    {view.ssh_window_uncertain && (
+      <p className="mb-2 text-xs text-amber-300">{short ? "Das SSH-Journal deckt nur einen Teil der letzten 24 Stunden ab." : "Einige SSH-Einträge konnten nicht ausgewertet werden."}</p>
+    )}
+    {(!view.ssh_window_uncertain || short) && !view.failed_24h && !view.logins.length && (
+      <p className="mb-2 text-xs text-white/50">Keine SSH-Anmeldungen {short ? "im verfügbaren Zeitraum" : "in den letzten 24 Stunden"}</p>
+    )}
+  </>;
+}
+
 function SshErrorNotice({ error, isRoot }: { error?: string | null; isRoot: boolean }) {
   const raw = error ? uniqueSshError(error) : "";
   const noHostKeys = SSH_NO_HOSTKEYS.test(raw);
@@ -149,7 +176,10 @@ function SshErrorNotice({ error, isRoot }: { error?: string | null; isRoot: bool
       <p className="text-xs text-white/50">SSH-Einstellungen konnten nicht gelesen werden.</p>
       {explanation && <p className="mt-1 text-xs text-white/50">{explanation}</p>}
       {needsRoot && (
-        <p className="mt-1 text-xs text-white/50">Dafür braucht Nodvard Deck root oder sudo ohne Passwort.</p>
+        <>
+          <p className="mt-1 text-xs text-white/50">Dafür braucht Nodvard Deck root oder sudo ohne Passwort.</p>
+          <p className="mt-1 text-xs text-white/50">{ROOT_ACCESS_MESSAGE}<RootAccessHint text={ROOT_ACCESS_MESSAGE} /></p>
+        </>
       )}
       {raw && (
         <blockquote className="mt-1.5 border-l-2 border-white/15 pl-2 text-xs text-white/45">
@@ -330,7 +360,9 @@ function EventDetail({ ev, onBan, banning }: {
 }
 
 function hostSshSummary(view: GuardView | null): { status: "complete" | "partial" | "unavailable"; failed_24h: number; attackers: number } {
-  if (!view || view.error || view.ssh_window_error) return { status: "unavailable", failed_24h: 0, attackers: 0 };
+  if (!view || view.error || view.ssh_window_error || sshLogReadable(view) !== true) {
+    return { status: "unavailable", failed_24h: 0, attackers: 0 };
+  }
   return {
     status: view.ssh_window_uncertain ? "partial" : "complete",
     failed_24h: view.failed_24h,
@@ -344,27 +376,66 @@ export function GuardTab({ canManage }: { canManage: boolean }) {
   const [data, setData] = useState<GuardOverview | null>(null);
   const [events, setEvents] = useState<SecurityEvent[] | null>(null);
   const [showAll, setShowAll] = useState(false);
+  const hostFilter = useContext(HostFilter);
+  const [eventPage, setEventPage] = useState<{ hostId: string | null; event: SecurityEvent } | null>(null);
+  const before = eventPage?.hostId === hostFilter ? eventPage.event : null;
   const [open, setOpen] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<PageNotice | null>(null);
   const [checking, setChecking] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+  const latestLoad = useRef(0);
+  const pendingLoad = useRef<Promise<boolean> | null>(null);
 
   const load = useCallback(() => {
-    Promise.all([call<GuardOverview>(`${API}/guard`), call<SecurityEvent[]>(`${API}/events${showAll ? "?all=true" : ""}`)])
-      .then(([g, e]) => { setData(g); setEvents(e); setError(null); })
-      .catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)));
-  }, [showAll]);
+    const request = ++latestLoad.current;
+    const query = new URLSearchParams();
+    if (showAll) query.set("all", "true");
+    if (hostFilter) query.set("host", hostFilter);
+    if (before) {
+      query.set("before", String(before.created_at));
+      query.set("before_id", before.id);
+    }
+    const pending = Promise.allSettled([
+      call<GuardOverview>(`${API}/guard`), call<SecurityEvent[]>(`${API}/events${query.size ? `?${query}` : ""}`),
+    ]).then(([g, e]) => {
+      if (request !== latestLoad.current) return false;
+      if (g.status === "rejected" || e.status === "rejected") {
+        const err: unknown = g.status === "rejected" ? g.reason : e.status === "rejected" ? e.reason : null;
+        setError(err instanceof Error ? err.message : String(err));
+        return false;
+      }
+      setData(g.value);
+      setEvents(e.value);
+      setError(null);
+      return true;
+    });
+    pendingLoad.current = pending;
+    return pending;
+  }, [showAll, hostFilter, before]);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => { load(); }, [load, refresh]);
   useReloadWhenSettled(acting, load);
   const busy = checking || !!data?.hosts.some((h) => h.checking);
   useEffect(() => {
     if (!busy) return;
-    const t = setInterval(() => {
-      load();
-      setChecking(false);
-    }, 4000);
-    return () => clearInterval(t);
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    async function schedule() {
+      const request = latestLoad.current;
+      await pendingLoad.current;
+      if (!active) return;
+      if (request !== latestLoad.current) {
+        void schedule();
+        return;
+      }
+      timer = setTimeout(async () => {
+        if (request === latestLoad.current && await load() && active) setChecking(false);
+        if (active) void schedule();
+      }, 4000);
+    }
+    void schedule();
+    return () => { active = false; clearTimeout(timer); };
   }, [busy, load]);
 
   // `null`: Der Nutzer hat die Rückfrage abgelehnt, es gibt nichts zu melden.
@@ -376,7 +447,7 @@ export function GuardTab({ canManage }: { canManage: boolean }) {
     } catch (err) {
       setNotice({ kind: "error", text: `${label}: ${err instanceof Error ? err.message : String(err)}` });
     }
-    load();
+    setRefresh((n) => n + 1);
   }
 
   const checkNow = (hostIds: string[] | "all" = "all") =>
@@ -410,15 +481,17 @@ export function GuardTab({ canManage }: { canManage: boolean }) {
   // In der Ansicht eines Servers nur dessen Ereignisse: Die anderen hat hier niemand gesehen.
   const acknowledgeAll = (host: { id: string; name: string } | null) =>
     run("Ereignisse", async () => {
-      const eventIds = shownEvents.filter((e) => !e.acknowledged).map((e) => e.id);
+      const { through } = await call<{ through: string }>(`${API}/events/acknowledge-all/snapshot`);
       const ok = await deck().confirmDialog(
-        `Angezeigte offene Ereignisse${host ? ` von „${host.name}“` : ""} abhaken (${eventIds.length})? Neue Ports und geänderte Dateien gelten danach als bekannt. Die Freigabe gilt je Containerinstanz und Protokoll, auch für künftig geöffnete hohe Ports. Lokale Hinweise geben lokale Ports frei. Warnungen zu im Netz erreichbaren Containerports geben alle hohen Ports der jeweiligen Gruppe frei.`,
+        `Alle offenen Ereignisse${host ? ` von „${host.name}“` : ""} abhaken, auch ältere außerhalb der angezeigten Liste? Neue Ports und geänderte Dateien gelten danach als bekannt. Ereignisse zu Containerports bleiben offen und müssen einzeln bestätigt werden.`,
         { confirmLabel: "Alle abhaken" },
       );
       if (!ok) return null;
-      const scope = host ? `?host=${encodeURIComponent(host.id)}` : "";
-      const r = await call<{ acknowledged: number; kept_open?: number }>(`${API}/events/acknowledge-all${scope}`, {
-        method: "POST", body: JSON.stringify({ event_ids: eventIds }),
+      const query = new URLSearchParams();
+      if (host) query.set("host", host.id);
+      query.set("through", through);
+      const r = await call<{ acknowledged: number; kept_open?: number }>(`${API}/events/acknowledge-all?${query}`, {
+        method: "POST",
       });
       const kept = r.kept_open ?? 0;
       if (!kept) return { kind: "ok", text: `${r.acknowledged} abgehakt.` };
@@ -455,7 +528,7 @@ export function GuardTab({ canManage }: { canManage: boolean }) {
       recheck(hostId);
       return result;
     });
-    load();
+    setRefresh((n) => n + 1);
     return kind !== null && kind !== "error";
   }
 
@@ -471,23 +544,23 @@ export function GuardTab({ canManage }: { canManage: boolean }) {
       recheck(h.host_id);
       return result;
     });
-    load();
+    setRefresh((n) => n + 1);
   }
 
   const hosts = useForHost(data?.hosts ?? []);
   const shownEvents = useForHost(events ?? []);
-  const hostFilter = useContext(HostFilter);
   const shownHost = hostFilter ? { id: hostFilter, name: hosts[0]?.host_name ?? shownEvents[0]?.host_name ?? hostFilter } : null;
   if (error) return <Notice text={`Fehler: ${error}`} />;
   if (!data || !events) return <p className="text-sm text-white/50">Lade …</p>;
   const sm = data.summary;
+  const openEvents = hostFilter ? data.open_events_by_host?.[hostFilter] ?? hosts[0]?.open_events ?? 0 : sm.open_events;
 
-  if (hosts.length === 0) {
+  if (hosts.length === 0 && shownEvents.length === 0 && openEvents === 0 && !before && !showAll) {
     return <EmptyState icon="eye" title="Keine Server" text="Sobald Linux-Server mit SSH-Zugang angelegt sind, überwacht der Einbruchschutz ihre SSH-Anmeldungen, Ports und wichtigen Dateien." action={<ServerSetupLink className="text-sm" />} />;
   }
 
   const ssh = hostFilter
-    ? hostSshSummary(hosts[0].view)
+    ? hostSshSummary(hosts[0]?.view ?? null)
     : { status: sm.ssh_window_status ?? "complete", failed_24h: sm.failed_24h, attackers: sm.attackers };
   const sshUnavailable = ssh.status === "unavailable";
   const sshPartial = ssh.status === "partial";
@@ -507,7 +580,7 @@ export function GuardTab({ canManage }: { canManage: boolean }) {
         <Stat label="Fehlgeschlagene SSH-Anmeldungen" value={sshFailures} hint="letzte 24 Stunden" tone={sshUnavailable || sshPartial || ssh.failed_24h > 100 ? "warn" : undefined} />
         <Stat label="Angreifende Adressen" value={sshUnavailable ? "–" : ssh.attackers} hint={sshPartial ? "bestätigte Adressen" : undefined} />
         <Stat label="Von Fail2ban gesperrt" value={sm.banned} hint={`Fail2ban läuft auf ${sm.fail2ban_running}/${sm.hosts} Servern${sm.fail2ban_unreadable ? ` · bei ${sm.fail2ban_unreadable} nicht lesbar` : ""}`} tone={sm.fail2ban_running < sm.hosts ? "warn" : "good"} />
-        <Stat label="Offene Ereignisse" value={sm.open_events} tone={sm.open_events ? "bad" : "good"} />
+        <Stat label="Offene Ereignisse" value={openEvents} tone={openEvents ? "bad" : "good"} />
       </div>
 
       <div className="mb-4 flex flex-wrap items-center gap-2">
@@ -515,7 +588,7 @@ export function GuardTab({ canManage }: { canManage: boolean }) {
         <Badge>Warnung ab {data.config.threshold} Fehlversuchen</Badge>
         <Badge tone={data.config.file_watch ? "good" : "neutral"}>Datei-Wächter {data.config.file_watch ? "an" : "aus"}</Badge>
         <span className="flex-1" />
-        {canManage && <Button onClick={() => void checkNow()}><Icon name="refresh" size={14} /> Alle jetzt prüfen</Button>}
+        {canManage && hosts.length > 0 && <Button onClick={() => void checkNow()}><Icon name="refresh" size={14} /> Alle jetzt prüfen</Button>}
       </div>
 
       <Card
@@ -526,14 +599,16 @@ export function GuardTab({ canManage }: { canManage: boolean }) {
         actions={
           <div className="flex items-center gap-2">
             <label className="flex items-center gap-1.5 text-xs text-white/55">
-              <input type="checkbox" checked={showAll} onChange={(e) => setShowAll(e.target.checked)} /> auch erledigte
+              <input type="checkbox" checked={showAll} onChange={(e) => { setEventPage(null); setShowAll(e.target.checked); }} /> auch erledigte
             </label>
-            {canManage && shownEvents.some((e) => !e.acknowledged) && <Button small onClick={() => void acknowledgeAll(shownHost)}>Alle abhaken</Button>}
+            {canManage && openEvents > 0 && <Button small onClick={() => void acknowledgeAll(shownHost)}>Alle abhaken</Button>}
           </div>
         }
       >
         <ul className="divide-y divide-white/[0.05]" data-testid="events">
-          {shownEvents.length === 0 && <li className="px-5 py-6 text-sm text-emerald-300/80">Keine offenen Ereignisse – alles ruhig.</li>}
+          {shownEvents.length === 0 && <li className="px-5 py-6 text-sm text-emerald-300/80">
+            {before ? "Keine älteren Ereignisse." : "Keine offenen Ereignisse – alles ruhig."}
+          </li>}
           {shownEvents.map((ev) => {
             const sev = SEVERITY[ev.severity] ?? SEVERITY.info;
             return (
@@ -559,6 +634,15 @@ export function GuardTab({ canManage }: { canManage: boolean }) {
             );
           })}
         </ul>
+        {(before || shownEvents.length === 200) && (
+          <div className="flex flex-wrap gap-2 px-5 py-3">
+            {before && <Button small onClick={() => { setEvents(null); setEventPage(null); }}>Neueste Ereignisse</Button>}
+            {shownEvents.length === 200 && <Button small onClick={() => {
+              setEvents(null);
+              setEventPage({ hostId: hostFilter, event: shownEvents[shownEvents.length - 1] });
+            }}>Ältere Ereignisse</Button>}
+          </div>
+        )}
       </Card>
 
       <div className="grid gap-4 xl:grid-cols-2">
@@ -585,23 +669,21 @@ export function GuardTab({ canManage }: { canManage: boolean }) {
               <div data-testid={`guard-${h.host_id}`}>
                 <SshHardening hostId={h.host_id} canManage={canManage} />
                 {!v && <p className="text-sm text-white/50">Noch keine Daten – „Alle jetzt prüfen“ startet den ersten Blick.</p>}
-                {v?.error && <p className="text-sm text-amber-300">{v.error}</p>}
+                {v?.error && <p className="text-sm text-amber-300">{v.error}<RootAccessHint text={v.error} /></p>}
                 {v && !v.error && (
                   <div className="space-y-4 text-sm">
-                    {(!v.is_root || (!v.ssh_log_found && !v.ssh_window_error && !v.ssh_window_uncertain)) && (
+                    {!v.is_root && (
                       <p className="rounded-lg bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-                        {!v.is_root ? "Ohne root-Rechte sind SSH-Protokoll, Fail2ban und Programmnamen der Ports nur eingeschränkt lesbar. Zufällige UDP-Ports ohne Programmnamen zählen dann zusammen als ein Eintrag – ein neues Programm darunter fällt nicht auf." : "Kein SSH-Protokoll gefunden (journald/auth.log)."}
+                        Ohne root-Rechte sind SSH-Protokoll, Fail2ban und Programmnamen der Ports nur eingeschränkt lesbar. Zufällige UDP-Ports ohne Programmnamen zählen dann zusammen als ein Eintrag. Ein neues Programm darunter fällt nicht auf.
+                        <RootAccessHint text="root-Rechte" />
                       </p>
                     )}
 
                     <section>
                       <p className="mb-1.5 text-xs text-white/40">SSH – letzte 24 Stunden</p>
-                      {v.ssh_window_error && <p className="mb-2 text-xs text-amber-300">{v.ssh_window_error}</p>}
-                      {v.ssh_window_uncertain && (
-                        <p className="mb-2 text-xs text-amber-300">Einige SSH-Einträge konnten nicht ausgewertet werden.</p>
-                      )}
+                      <SshLogNotice view={v} />
                       <p className="mb-2">
-                        {v.ssh_window_error ? (
+                        {hostSshSummary(v).status === "unavailable" ? (
                           <span className="text-amber-300">Anzahl der Fehlversuche unbekannt</span>
                         ) : (
                           <>

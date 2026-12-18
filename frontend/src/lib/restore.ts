@@ -51,6 +51,7 @@ export interface RestoreResult {
 }
 
 export interface RestoreStatus {
+  hosting?: "pelican";
   pending: PendingRestore | null;
   staged: StagedRestore | null;
   result: RestoreResult | null;

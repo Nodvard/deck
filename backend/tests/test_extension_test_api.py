@@ -11,6 +11,7 @@ import pytest
 from nodvard_sdk import HealthReport
 from nodvard_sdk.capabilities import NotificationChannel
 from nodvard_sdk.types import ConnectorHealth
+from nodvard_sdk.version import API_VERSION
 
 from nodvard_deck.ext.runtime import get_extension_runtime
 from nodvard_deck.models import ExtensionRecord
@@ -68,7 +69,9 @@ class FakeChannel:
 @pytest.fixture
 def demo():
     runtime = get_extension_runtime()
-    runtime.discovered["demo"] = SimpleNamespace(manifest=SimpleNamespace(settings_schema=SCHEMA), ok=True)
+    runtime.discovered["demo"] = SimpleNamespace(
+        manifest=SimpleNamespace(settings_schema=SCHEMA, api_version=API_VERSION, permissions=[]), ok=True,
+    )
     yield runtime
     runtime.discovered.pop("demo", None)
     runtime.loaded.pop("demo", None)

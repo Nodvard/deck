@@ -1,5 +1,7 @@
 # Installation je Plattform
 
+Installer für Proxmox und Docker Compose: https://nodvard.com/scripts/
+
 > English version: [en/INSTALLATION.md](en/INSTALLATION.md)
 
 Der kurze Weg mit drei Befehlen steht in der [Erst-Einrichtung, Abschnitt 1](11-ERST-EINRICHTUNG.md#1-schnellstart).
@@ -519,17 +521,30 @@ Image erst geladen wird.
 #### Proxmox: Installation mit einem Befehl
 
 Das Installationsskript legt auf dem Proxmox-Knoten einen unprivilegierten Debian-13-Container an und installiert
-darin die aktuelle veröffentlichte Version von Nodvard Deck. Lade es zuerst herunter und sieh es vor dem Ausführen an:
+darin die gewählte veröffentlichte Version von Nodvard Deck. Öffne das gewünschte
+[Release im Repository](https://github.com/nodvard/deck/releases) direkt und übernimm dessen Version und die
+dort angegebene SHA256-Prüfsumme für `install-proxmox-lxc.sh`. Verwende nur Releases mit diesem Anhang und
+Prüfsumme. Der folgende Befehl lädt das Skript dieses Releases und führt es nur bei passender Prüfsumme aus:
 
 ```bash
-curl -fsSL -o install-deck-lxc.sh https://raw.githubusercontent.com/nodvard/deck/main/deploy/install-proxmox-lxc.sh
-less install-deck-lxc.sh
-bash install-deck-lxc.sh
+(
+set -euo pipefail
+read -r -p 'Version ohne v: ' VERSION
+read -r -p 'SHA256 aus dem Release: ' SHA256
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$SHA256" =~ ^[0-9a-f]{64}$ ]] || exit 1
+DIR=$(mktemp -d)
+trap 'rm -rf -- "$DIR"' EXIT
+curl --proto '=https' --proto-redir '=https' -fsSL -o "$DIR/install-deck-lxc.sh" "https://github.com/nodvard/deck/releases/download/v$VERSION/install-proxmox-lxc.sh"
+printf '%s  %s\n' "$SHA256" "$DIR/install-deck-lxc.sh" | sha256sum -c -
+bash "$DIR/install-deck-lxc.sh"
+)
 ```
 
-Mit `DECK_DRY_RUN=1 bash install-deck-lxc.sh` siehst du nur die geplanten Befehle. Für einen Lauf ohne Rückfragen
+Mit `export DECK_DRY_RUN=1` in einer eigenen Zeile vor dem Befehl siehst du nur die geplanten Befehle. Für einen Lauf ohne Rückfragen
 setzt du `DECK_CTID`, `DECK_HOSTNAME`, `DECK_TEMPLATE_STORAGE`, `DECK_STORAGE`, `DECK_CORES`, `DECK_MEMORY` und
-`DECK_DISK` sowie `DECK_BRIDGE`. Prüfe das Skript vor dem Einsatz auf einem wichtigen Knoten selbst.
+`DECK_DISK` sowie `DECK_BRIDGE` als exportierte Variablen. Das Release-Skript prüft auch die Compose-Datei
+gegen seine eingebettete SHA256-Prüfsumme, bevor es Docker startet. Übernimm Installationsbefehle und
+Prüfsummen nur aus dem offiziellen Repository. Eine Sichtprüfung des Skripts ist zusätzlich möglich.
 
 Die Installation liegt im Container unter `/opt/nodvard-deck`. Das Skript richtet kein Root-Passwort für
 die Container-Konsole ein. Öffne stattdessen als root die **Shell des Proxmox-Knotens** (Knoten auswählen

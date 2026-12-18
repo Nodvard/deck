@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from base64 import b64decode
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from nodvard_sdk import Actor
+from nodvard_sdk import Actor, strip_terminal_control_sequences
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import antivirus as av
@@ -46,14 +47,17 @@ SYSTEM_TREES = ("/proc", "/sys", "/dev", "/run", "/boot")
 """Auch nichts darunter: Kernel-, Geräte- und Laufzeit-Dateien."""
 SAMBA_SKIP_SECTIONS = frozenset({"global", "printers", "print$", "homes"})
 """Keine Upload-Ordner: Drucker-Warteschlangen und `[homes]` (liegt unter /home, das der Wächter ohnehin prüft)."""
-_OCTAL_RE = re.compile(r"\\([0-7]{3})")
+_OCTAL_RE = re.compile(rb"\\([0-7]{3})")
+_DETECT_PREFIX = "@@templates="
 
 _log = logging.getLogger(LOGGER)
 
 
 def detect_command() -> str:
     # Als root, wenn das geht (ohne Passwortabfrage); als normaler Benutzer fehlt meist die Nextcloud.
-    return av.via_helper(["detect-templates"], DETECT_SCRIPT, version=av.HELPER_READ_VERSION, required=False)
+    command = av.via_helper(["detect-templates"], DETECT_SCRIPT, version=av.HELPER_READ_VERSION, required=False)
+    # Base64 erhält ungültige UTF-8-Bytes bis zur Prüfung des Pfads.
+    return f"printf '\\n{_DETECT_PREFIX}'; ( {command} ) | base64 | tr -d '\\n'; printf '\\n'"
 
 
 def clean_path(raw: str) -> str | None:
@@ -61,7 +65,8 @@ def clean_path(raw: str) -> str | None:
 
     Wie bei `av.exclude_folder`, dazu: keine Samba-Platzhalter (`%U`), keine Systemordner, nicht `/`."""
     path = raw.strip().strip('"')
-    if "%" in path or any(ord(ch) < 32 for ch in path):
+    # surrogateescape markiert ungültige UTF-8-Bytes mit U+DC80 bis U+DCFF.
+    if "%" in path or any(ord(ch) < 32 or 0xDC80 <= ord(ch) <= 0xDCFF for ch in path):
         return None
     folder = av.exclude_folder(path)
     if folder is None or folder in SYSTEM_DIRS or len(folder) > 255:
@@ -90,15 +95,20 @@ def _nfs_paths(lines: list[str]) -> list[str]:
     """Das erste Feld jeder Zeile von /etc/exports, ggf. in Anführungszeichen, mit `\\ooo` (oktal) wie in exports(5)."""
     out: list[str] = []
     for line in lines:
-        text = line.strip()
-        if text.startswith('"'):
-            end = text.find('"', 1)
+        text = line.encode("utf-8", "surrogateescape").strip()
+        if text.startswith(b'"'):
+            end = text.find(b'"', 1)
             if end < 0:
                 continue  # kaputte Zeile: lieber nichts als einen falschen Ordner
             field = text[1:end]
         else:
-            field = text.split(None, 1)[0] if text else ""
-        out.append(_OCTAL_RE.sub(lambda m: chr(int(m.group(1), 8)), field))
+            field = text.split(None, 1)[0] if text else b""
+        try:
+            path = _OCTAL_RE.sub(lambda m: bytes([int(m.group(1), 8)]), field).decode("utf-8", "surrogateescape")
+        except ValueError:
+            continue
+        if path == path.strip().strip('"'):
+            out.append(path)
     return out
 
 
@@ -109,8 +119,8 @@ def parse_detection(output: str) -> tuple[list[tuple[str, str]], bool]:
     raw: dict[str, list[str]] = {kind: [] for kind in KINDS}
     kind: str | None = None
     complete = False
-    for line in output.splitlines():
-        marker = line.strip()
+    for line in output.split("\n"):
+        marker = strip_terminal_control_sequences(line).strip()
         if marker.startswith("@@"):
             complete = complete or marker == "@@end"
             kind = marker[2:] if marker[2:] in KINDS else None
@@ -128,6 +138,27 @@ def parse_detection(output: str) -> tuple[list[tuple[str, str]], bool]:
         if folder is not None and (kind_, folder) not in found:
             found.append((kind_, folder))
     return found, complete
+
+
+def _parse_ssh_detection(output: str) -> tuple[list[tuple[str, str]], bool]:
+    lines = output.split("\n")
+    for index, line in enumerate(lines):
+        if line.startswith(_DETECT_PREFIX):
+            encoded = line.removeprefix(_DETECT_PREFIX)
+            remainder = len(encoded) % 4 if index == len(lines) - 1 else 0
+            if remainder == 1:
+                encoded = encoded[:-1]
+            elif remainder:
+                encoded += "=" * (4 - remainder)
+            try:
+                data = b64decode(encoded, validate=True)
+            except ValueError:
+                break
+            # Auch an einer Base64-Grenze kann der letzte Pfad abgeschnitten sein.
+            complete_lines = data[:data.rfind(b"\n") + 1]
+            found, complete = parse_detection(complete_lines.decode("utf-8", "surrogateescape"))
+            return found, complete and remainder == 0
+    return [], False
 
 
 def covered_by(folder: str, watched: list[str]) -> str | None:
@@ -170,7 +201,7 @@ async def find_templates(ctx: ExtensionContext, defender: Defender) -> dict[str,
             except Exception:  # noqa: BLE001 - ein nicht erreichbarer Server kostet nur seine Vorschläge
                 _log.info("shield_watch_templates_failed host=%s", host.id, exc_info=True)
                 return host, None
-            return host, parse_detection(result.stdout or "")
+            return host, _parse_ssh_detection(result.stdout or "")
 
     by_path: dict[str, dict[str, Any]] = {}
     errors: list[str] = []

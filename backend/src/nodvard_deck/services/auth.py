@@ -581,7 +581,10 @@ async def verify_setup_code(
     try:
         attempt = _begin_attempt(ip, SETUP_ATTEMPT_KEY, setup=True)
     except TooManyAttempts as exc:
-        raise TooManyAttempts(f"{exc} {SETUP_RESTART_HINT}", retry_after=exc.retry_after) from None
+        hint = SETUP_RESTART_HINT
+        if settings.hosting == "pelican":
+            hint = "Oder den Server im Pelican-Panel neu starten. Dann kannst du es sofort erneut versuchen."
+        raise TooManyAttempts(f"{exc} {hint}", retry_after=exc.retry_after) from None
     # Fehlt der Code (z. B. nach einem abgebrochenen Start), wird einer angelegt und ausgegeben; die Anfrage scheitert
     # dann, denn der Anrufer kennt ihn nicht.
     created_code, created = setup_code.ensure(settings.data_dir, settings.setup_code)
@@ -601,9 +604,12 @@ async def verify_setup_code(
         )
         await _record_failure(session, attempt, actor_id=who, user_agent=user_agent)
         await _commit_before_raising(session)
+        hint = SETUP_CODE_HINT
+        if settings.hosting == "pelican":
+            hint = "Den gültigen Einrichtungscode siehst du beim Start in der Konsole des Servers."
         if code.strip():
-            raise InvalidSetupCode(f"Der Einrichtungscode stimmt nicht. {SETUP_CODE_HINT}")
-        raise InvalidSetupCode(f"Bitte den Einrichtungscode eingeben. {SETUP_CODE_HINT}")
+            raise InvalidSetupCode(f"Der Einrichtungscode stimmt nicht. {hint}")
+        raise InvalidSetupCode(f"Bitte den Einrichtungscode eingeben. {hint}")
     login_limit.succeeded(attempt)
 
 

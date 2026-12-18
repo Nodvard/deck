@@ -53,6 +53,7 @@ export function RestoreCard(): JSX.Element {
       {isOwner ? (
         <RestoreFlow
           mode="owner"
+          pelican={status.hosting === "pelican"}
           resume={{ staged: status.staged, pending: status.pending }}
           maxUploadBytes={status.limits.max_upload_bytes}
           onDone={() => undefined}

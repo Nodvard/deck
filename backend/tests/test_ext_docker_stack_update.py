@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from docker_stack_fakes import EXT_DIR, HASHES, FakeExec, FakeSettings, docker_on as docker_on, result, row
+from docker_stack_fakes import EXT_DIR, HASHES, MARKER, FakeExec, FakeSettings, docker_on as docker_on, result, row
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -55,6 +55,7 @@ class Docker:
         fake.hashes = result(APPLIED)
         self.images = {"busybox:1.37": OLD, "redis:7": OLD}
         self.remote = {"busybox:1.37": NEW, "redis:7": NEW2}
+        self.aliases: dict[str, str] = {}
         self.containers = {"web": ["shop-web-1", "busybox:1.37", OLD], "worker": ["shop-worker-1", "redis:7", OLD]}
         self.mounts = {"web": ["shop_data"], "worker": ["shop_cache"]}
         self.free_kb = 50 * 1024 * 1024
@@ -76,14 +77,14 @@ class Docker:
                     for service, (name, ref, iid) in self.containers.items() if name in names]
             return result("\n".join(json.dumps(r) for r in rows) + "\n")
         if argv[:3] == ["docker", "image", "inspect"]:
-            found = self.images.get(argv[-1])
+            found = self.images.get(self.aliases.get(argv[-1], argv[-1]))
             return result(f"{found}\n") if found else result(stderr=f"Error: No such image: {argv[-1]}\n", code=1)
         if argv[:2] == ["docker", "tag"]:
             source = argv[2] if argv[2].startswith("sha256:") else self.images.get(argv[2])
             failing = self.fail.get("tag") if "tag" in self.fail and argv[3].endswith(self.fail.get("tag_target", "")) else None
             if failing or source not in self.images.values():
                 return result(stderr=failing or f"Error response from daemon: No such image: {argv[2]}\n", code=1)
-            self.images[argv[3]] = source
+            self.images[self.aliases.get(argv[3], argv[3])] = source
             return result()
         if argv[:3] == ["docker", "image", "rm"]:
             return result() if self.images.pop(argv[3], None) else result(stderr="Error: No such image\n", code=1)
@@ -110,6 +111,7 @@ class Docker:
                 return result(stderr=self.fail["pull"], code=1)
             for service in argv[argv.index("pull") + 1:]:
                 ref = self.containers[service][1]
+                ref = self.aliases.get(ref, ref)
                 self.images[ref] = self.remote[ref]
             return result()
         if "up" in argv:
@@ -124,6 +126,7 @@ class Docker:
             services = argv[argv.index("--pull") + 2:] if never else argv[argv.index("--no-build") + 1:]
             for service in services:
                 ref = self.containers[service][1]
+                ref = self.aliases.get(ref, ref)
                 if service in self.pull_always and not never:
                     self.images[ref] = self.remote[ref]
                 if service not in self.stuck:
@@ -248,6 +251,12 @@ def test_reading_the_containers():
     assert su.with_sharers({"web": "a:1", "worker": "a:1"}, ["worker", "web"]) == ["worker", "web"]
 
 
+@pytest.mark.parametrize("ref", ["busybox:latest", "library/busybox", "docker.io/library/busybox:latest", "index.docker.io/library/busybox"])
+def test_stack_services_share_a_canonical_image_tag(ref):
+    images = {"web": "busybox", "worker": ref, "db": "example.org/library/busybox:latest"}
+    assert _mods().stack_update.with_sharers(images, ["web"]) == ["web", "worker"]
+
+
 @pytest.mark.asyncio
 async def test_the_backup_notes(tmp_path):
     su = _mods().stack_update
@@ -303,6 +312,157 @@ async def test_update_keeps_the_old_image(tmp_path, monkeypatch):
     assert (noted.ref, noted.before, noted.after) == ("busybox:1.37", OLD, NEW)
     plan = await env.update.plan(env.host, env.stack)
     assert plan["rollback"] == ["web"] and plan["services"][0]["backup_at"] == noted.at
+
+
+@pytest.mark.asyncio
+async def test_update_processes_all_services_of_a_large_stack(tmp_path, monkeypatch):
+    env = await _setup(tmp_path, monkeypatch)
+    services = [f"svc{n:03}" for n in range(200)]
+    env.fake.rows = [row(service=s, name=f"shop-{s}-1") for s in services]
+    env.fake.hashes = result(
+        f"#{MARKER} hashes shop\n" + "".join(f"{s} {row()['hash']}\n" for s in services)
+        + f"#{MARKER} rc 0\n#{MARKER} services shop\n" + "\n".join(services) + f"\n#{MARKER} rc 0\n"
+    )
+    env.docker.containers = {s: [f"shop-{s}-1", "busybox:1.37", OLD] for s in services}
+    env.docker.containers[services[-1]][1] = "alpine:3"
+    env.docker.images["alpine:3"] = OLD
+    env.docker.remote["alpine:3"] = NEW2
+    env.docker.mounts = {s: [] for s in services}
+    env.images.statuses = {f"shop-{s}-1": "update" for s in services}
+    plan = await env.update.plan(env.host, env.stack)
+    assert len(plan["services"]) == len(plan["updates"]) == 200
+    assert plan["updates"] == services
+    body = env.m.stack_update._UpdateIn(services=plan["updates"])
+    done = await env.executor.execute(_request(services=body.services))
+    assert done.success, done.error
+    assert done.detail["updated"] == services and len(done.detail["updated"]) == 200
+    assert [env.docker.containers[s][2] for s in services] == [NEW] * 199 + [NEW2]
+    pull, = [c for c in env.docker.calls if "pull" in c]
+    assert pull[pull.index("pull") + 1:] == services
+    up, = [c for c in env.docker.calls if "up" in c]
+    assert up[-200:] == services
+    assert len(env.checked[0]) == len(env.images.rechecked) == len(env.backups.get("h1", "shop")) == 200
+    assert set(env.checked[0]) == {f"shop-{s}-1" for s in services}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [False, True])
+@pytest.mark.parametrize("different", [False, True])
+async def test_rollback_of_a_shared_tag_requires_one_previous_image(tmp_path, monkeypatch, manual, different):
+    env = await _setup(tmp_path, monkeypatch, verdicts=(True,) if manual else (False, True))
+    env.docker.aliases = {"busybox": "busybox:latest", "index.docker.io/library/busybox:latest": "busybox:latest"}
+    env.docker.images["busybox:latest"] = OLD
+    env.docker.remote["busybox:latest"] = NEW
+    env.docker.images["alternate:1"] = NEW2
+    env.docker.containers["web"][1:] = ["busybox", OLD]
+    env.docker.containers["worker"][1:] = ["index.docker.io/library/busybox:latest", NEW2 if different else OLD]
+
+    services = ("web", "worker")
+    done = await env.executor.execute(_request(services=services))
+    if manual:
+        assert done.success, done.error
+        env.docker.calls.clear()
+        done = await env.executor.execute(_request("docker.stack_rollback", services=services, risk="high"))
+    assert done.success is (manual and not different)
+    ups = [call for call in env.docker.calls if "up" in call]
+    assert len(ups) == (0 if manual else 1) + (0 if different else 1)
+    assert {env.docker.containers[s][2] for s in services} == ({NEW} if different else {OLD})
+    if different:
+        assert "verschiedene alte Images" in done.error
+        assert "Sicherungen" in done.error
+        assert env.backups.get("h1", "shop")["worker"].before == NEW2
+    assert env.docker.pending() == []
+
+
+@pytest.mark.asyncio
+async def test_service_limit_reports_limit_and_count(tmp_path, monkeypatch):
+    from pydantic import ValidationError
+
+    env = await _setup(tmp_path, monkeypatch)
+    su, st = env.m.stack_update, env.m.stacks
+    services = [f"svc{n}" for n in range(st.MAX_SERVICES)]
+    assert len(su._UpdateIn(services=services).services) == 1000
+    assert su.cmd_stack_pull(env.stack, services)[-1000:] == services
+    services.append("extra")
+    message = "Zu viele Dienste: Grenze 1000, erreicht 1001."
+    with pytest.raises(ValidationError, match=message):
+        su._UpdateIn(services=services)
+    for command in (su.cmd_stack_pull, su.cmd_stack_up):
+        with pytest.raises(ValueError, match=message):
+            command(env.stack, services)
+    done = await env.executor.execute(_request(services=services))
+    assert not done.success and done.error == message
+    assert env.docker.changing() == []
+
+
+@pytest.mark.asyncio
+async def test_update_route_keeps_the_complete_service_selection(client, docker_on, monkeypatch):
+    docker = await _adopted(client, docker_on, monkeypatch)
+    services = [f"svc{n:03}" for n in range(200)]
+    docker_on.exec.rows = [row(service=s, name=f"shop-{s}-1") for s in services]
+    docker_on.exec.hashes = result(
+        f"#{MARKER} hashes shop\n" + "".join(f"{s} {row()['hash']}\n" for s in services)
+        + f"#{MARKER} rc 0\n#{MARKER} services shop\n" + "\n".join(services) + f"\n#{MARKER} rc 0\n"
+    )
+    docker.containers = {s: [f"shop-{s}-1", "busybox:1.37", OLD] for s in services}
+    docker.mounts = {s: [] for s in services}
+    _statuses(monkeypatch, {f"shop-{s}-1": "update" for s in services})
+    plan = await client.get(_url(docker_on), headers=docker_on.owner)
+    assert plan.status_code == 200 and len(plan.json()["updates"]) == 200
+    proposed = await client.post(_url(docker_on), json={"services": services[:1]}, headers=docker_on.owner)
+    assert proposed.status_code == 202, proposed.text
+    action = (await client.get(f"/api/v1/actions/{proposed.json()['action_id']}", headers=docker_on.owner)).json()
+    assert action["payload"]["services"] == services and len(action["payload"]["services"]) == 200
+    refused = await client.post(_url(docker_on), json={"services": [f"s{n}" for n in range(1001)]}, headers=docker_on.owner)
+    assert refused.status_code == 422
+    assert "Zu viele Dienste: Grenze 1000, erreicht 1001." in refused.json()["detail"][0]["msg"]
+
+
+@pytest.mark.asyncio
+async def test_the_expanded_update_selection_is_limited_before_proposal(client, docker_on, monkeypatch):
+    docker = await _adopted(client, docker_on, monkeypatch)
+    services = [f"svc{n:04}" for n in range(1001)]
+    docker_on.exec.rows = [row(service=s, name=f"shop-{s}-1") for s in services]
+    docker_on.exec.hashes = result(
+        f"#{MARKER} hashes shop\n" + "".join(f"{s} {row()['hash']}\n" for s in services)
+        + f"#{MARKER} rc 0\n#{MARKER} services shop\n" + "\n".join(services) + f"\n#{MARKER} rc 0\n"
+    )
+    docker.containers = {s: [f"shop-{s}-1", "busybox:1.37", OLD] for s in services}
+    docker.mounts = {s: [] for s in services}
+    _statuses(monkeypatch, {"shop-svc0000-1": "update"})
+    refused = await client.post(_url(docker_on), json={"services": services[:1]}, headers=docker_on.owner)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"] == "Zu viele Dienste: Grenze 1000, erreicht 1001."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tail", ["update", "rollback"])
+async def test_approval_refuses_a_service_that_started_sharing_the_image(client, docker_on, monkeypatch, tail):
+    docker = await _adopted(client, docker_on, monkeypatch)
+    docker_on.exec.hashes = result(APPLIED)
+    if tail == "rollback":
+        initial = await client.post(_url(docker_on), json={"services": ["web"]}, headers=docker_on.owner)
+        assert initial.status_code == 202, initial.text
+        applied = await client.post(f"/api/v1/actions/{initial.json()['action_id']}/approve", headers=docker_on.owner)
+        assert applied.json()["status"] == "succeeded", applied.json()
+    proposed = await client.post(_url(docker_on, tail), json={"services": ["web"]}, headers=docker_on.owner)
+    assert proposed.status_code == 202, proposed.text
+    docker.containers["worker"][1] = "busybox:1.37"
+    before = len(docker.changing())
+    approved = await client.post(f"/api/v1/actions/{proposed.json()['action_id']}/approve", headers=docker_on.owner)
+    assert approved.json()["status"] == "failed", approved.json()
+    assert "neuen Vorschlag" in str(approved.json())
+    assert docker.changing()[before:] == []
+
+
+@pytest.mark.asyncio
+async def test_stack_service_limits_are_in_openapi(client, docker_on, monkeypatch):
+    from nodvard_deck.main import app
+
+    monkeypatch.setattr(app, "openapi_schema", None)
+    schemas = (await client.get("/api/v1/system/openapi.json", headers=docker_on.owner)).json()["components"]["schemas"]
+    for model in ("_UpdateIn", "_RestartIn"):
+        assert schemas[model]["properties"]["services"]["maxItems"] == 1000
 
 
 @pytest.mark.asyncio
@@ -534,13 +694,13 @@ async def test_a_failed_hold_of_the_new_version_changes_nothing_on_the_way_back(
 
 
 @pytest.mark.asyncio
-async def test_services_with_the_same_image_go_together(tmp_path, monkeypatch):
+async def test_approved_services_with_the_same_image_go_together(tmp_path, monkeypatch):
     env = await _setup(tmp_path, monkeypatch, statuses={"shop-web-1": "update", "shop-worker-1": "current"})
     env.docker.containers["worker"][1] = "busybox:1.37"
-    done = await env.executor.execute(_request())
+    done = await env.executor.execute(_request(services=["web", "worker"]))
     assert done.success is True and done.output.startswith("Stack „shop“ aktualisiert: web, worker.")
     assert env.docker.containers["worker"][2] == NEW and sorted(env.backups.get("h1", "shop")) == ["web", "worker"]
-    back = await env.executor.execute(_request("docker.stack_rollback", risk="high"))
+    back = await env.executor.execute(_request("docker.stack_rollback", services=["web", "worker"], risk="high"))
     assert back.success is True and env.docker.containers["worker"][2] == OLD
 
 
@@ -842,6 +1002,20 @@ async def test_the_route_checks_the_file_risk_and_shared_images(client, docker_o
 
 
 @pytest.mark.asyncio
+async def test_proposal_refuses_a_service_missing_from_the_confirmation(client, docker_on, monkeypatch):
+    docker = await _adopted(client, docker_on, monkeypatch)
+    docker.containers["web"][1] = "busybox"
+    docker.containers["worker"][1] = "busybox:latest"
+    body = {"services": ["web"], "expected_services": ["web"]}
+    refused = await client.post(_url(docker_on), json=body, headers=docker_on.owner)
+    assert refused.status_code == 409
+    assert "dieselben Images" in refused.json()["detail"]
+    allowed = await client.post(_url(docker_on), json={**body, "expected_services": ["worker", "web"]}, headers=docker_on.owner)
+    assert allowed.status_code == 202, allowed.text
+    assert docker.changing() == []
+
+
+@pytest.mark.asyncio
 async def test_a_backup_of_a_shared_volume_is_refused_before_approval(client, docker_on, monkeypatch):
     docker = await _adopted(client, docker_on, monkeypatch)
     docker.mounts["worker"] = ["shop_data"]
@@ -935,12 +1109,15 @@ def test_backup_commands():
     name = sb.archive_name("shop_data", folder)
     assert re.fullmatch(r"nodvard-sicherung-[0-9a-f]{20}", name) and name != sb.archive_name("shop_cache", folder)
     assert len(sb.archive_name("v" * 250, folder)) == len(name)
+    script = (
+        'umask 077; tar czf "/backup/$1.part" --exclude ./.nodvard-zurueck --exclude ./.nodvard-vorher -C /data . '
+        '&& chown "$2" "/backup/$1.part" && chmod 600 "/backup/$1.part" '
+        '&& mv "/backup/$1.part" "/backup/$1" || { rc=$?; rm -f "/backup/$1.part"; exit "$rc"; }'
+    )
     assert sb.cmd_archive("shop_data", folder, "1000:1000") == [
         "docker", "run", "--rm", "--name", name, "--network", "none", "-v", "shop_data:/data:ro", "-v", f"{folder}:/backup",
         "busybox:1.37", "sh", "-c",
-        'umask 077; tar czf "/backup/$1.part" --exclude ./.nodvard-zurueck --exclude ./.nodvard-vorher -C /data . '
-        '&& chown "$2" "/backup/$1.part" && chmod 600 "/backup/$1.part" '
-        '&& mv "/backup/$1.part" "/backup/$1" || { rc=$?; rm -f "/backup/$1.part"; exit "$rc"; }', "sh", "shop_data.tar.gz",
+        script, "sh", "shop_data.tar.gz",
         "1000:1000",
     ]
     assert sb.cmd_stop_archive("shop_data", folder) == ["docker", "rm", "-f", name]
@@ -2239,21 +2416,15 @@ async def test_a_failed_archive_also_stops_its_container(tmp_path, monkeypatch):
     assert kinds == ["run", "rm", "start"]
 
 
-def test_the_check_before_approval_uses_the_chosen_services():
-    from nodvard_deck_ext_docker.stack_update import _plan_refusal
+def test_the_backup_refusal_uses_the_chosen_services():
+    from nodvard_deck_ext_docker.stack_update import backup_refusal
 
-    def row(service, volumes, stopped=False, image="busybox:1.37"):
-        return {"service": service, "volumes": volumes, "stopped": stopped, "image": image}
-
-    plan = {"services": [row("web", ["shop_data"]), row("worker", ["shop_data"], image="redis:7")], "updates": ["web", "worker"],
-            "volume_backup": {"error": None}}
-    assert _plan_refusal(plan, ["web", "worker"]) is None
-    assert _plan_refusal(plan, ["web"]).startswith("Das Volume shop_data nutzt auch der Dienst „worker“")
-    plan["services"][1]["stopped"] = True
-    assert _plan_refusal(plan, ["web"]) is None
-    plan["volume_backup"]["error"] = "Zu wenig Platz: …"
-    assert _plan_refusal(plan, ["web"]) == "Zu wenig Platz: …"
-    assert _plan_refusal({**plan, "services": [row("web", [])]}, ["web"]).startswith("Die Dienste mit Update haben keine benannten")
+    uses = {"web": (("shop_data",), True), "worker": (("shop_data",), True)}
+    assert backup_refusal(uses, ["web", "worker"]) is None
+    assert backup_refusal(uses, ["web"]).startswith("Das Volume shop_data nutzt auch der Dienst „worker“")
+    uses["worker"] = (("shop_data",), False)
+    assert backup_refusal(uses, ["web"]) is None
+    assert backup_refusal(uses, []).startswith("Die Dienste mit Update haben keine benannten")
 
 
 @pytest.mark.asyncio
@@ -2471,6 +2642,40 @@ async def test_the_reason_says_that_volumes_are_saved_first(client, docker_on, m
     assert action["payload"]["backup"] is True
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", ["count", "bytes", "space"])
+async def test_backup_preview_and_proposal_check_only_the_selected_services(client, docker_on, monkeypatch, limit):
+    docker = await _adopted(client, docker_on, monkeypatch)
+    _statuses(monkeypatch, {"shop-web-1": "update", "shop-worker-1": "update"})
+    volumes = {
+        "count": [f"data{n:03}" for n in range(256)],
+        "bytes": [f"data{n:03}{'x' * 248}" for n in range(255)],
+        "space": ["shop_cache"],
+    }[limit]
+    docker.mounts["worker"] = volumes
+    real_run = docker_on.exec.run
+
+    async def run(host, command, **kwargs):
+        if command.startswith("docker system df -v"):
+            return result(json.dumps({"Volumes": [
+                {"Name": "shop_data", "Size": "2GB"}, *({"Name": v, "Size": "100GB"} for v in volumes),
+            ]}))
+        return await real_run(host, command, **kwargs)
+
+    monkeypatch.setattr(docker_on.handle, "run", run)
+    url = _url(docker_on)
+    plan = await client.get(url, headers=docker_on.owner)
+    assert plan.json()["volume_backup"]["error"]
+    body = {"services": ["web"]}
+    preview = await client.post(f"{url}/volume-backup", json=body, headers=docker_on.owner)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["error"] is None
+    assert set(preview.json()["volumes"]) == {"shop_data"}
+    proposal = await client.post(url, json={**body, "backup": True}, headers=docker_on.owner)
+    assert proposal.status_code == 202, proposal.text
+    assert docker.changing() == []
+
+
 # --- Randfälle -----------------------------------------------------------------------------------------------------
 
 
@@ -2478,7 +2683,7 @@ async def test_the_reason_says_that_volumes_are_saved_first(client, docker_on, m
 async def test_service_lists_are_checked_before_any_command(tmp_path, monkeypatch):
     env = await _setup(tmp_path, monkeypatch)
     su = env.m.stack_update
-    for bad in ([], ["web;id"], ["web"] * (su.MAX_SERVICES + 1)):
+    for bad in ([], ["web;id"], ["web"] * (env.m.stacks.MAX_SERVICES + 1)):
         for build in (su.cmd_stack_pull, su.cmd_stack_up):
             with pytest.raises(ValueError):
                 build(env.stack, bad)

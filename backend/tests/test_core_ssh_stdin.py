@@ -10,6 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from exec_gate_helpers import execute_approved
@@ -47,9 +48,13 @@ class _Conn:
         self.stdout = stdout
         self.stderr = stderr
 
-    async def run(self, command, **kwargs):
+    async def create_session(self, _factory, command, **kwargs):
         self.calls.append((command, kwargs))
-        return SimpleNamespace(exit_status=0, stdout=self.stdout, stderr=self.stderr)
+        channel = SimpleNamespace(
+            write=lambda data: kwargs.update(input=data), write_eof=lambda: kwargs.update(eof=True),
+        )
+        result = SimpleNamespace(exit_status=0, stdout=self.stdout, stderr=self.stderr)
+        return channel, SimpleNamespace(wait=AsyncMock(return_value=result))
 
 
 async def _sent(command: str, **kwargs) -> tuple[str, dict]:
@@ -67,6 +72,34 @@ async def test_run_preserves_utf8_paths_without_normalizing_invalid_bytes():
 
     assert stdout == "/tmp/datei\ufffd.log"
     assert stderr == "/tmp/datei\x9d.log"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stderr", [b"!", b"!?", b"!!!"])
+async def test_run_limits_combined_output_and_closes_channel(stderr):
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+
+    stdout = asyncio.StreamReader()
+    stdout.feed_data("ö".encode())
+    stdout.feed_eof()
+    errors = asyncio.StreamReader()
+    errors.feed_data(stderr)
+    if len(stderr) == 1:
+        errors.feed_eof()
+    process = SimpleNamespace(
+        stdout=stdout, stderr=errors, exit_status=0, wait_closed=AsyncMock(), close=Mock(),
+    )
+    conn = SimpleNamespace(create_session=AsyncMock(return_value=(None, process)))
+
+    if len(stderr) == 1:
+        assert await ssh.run(conn, "true", max_output_bytes=3) == (0, "ö", "!")
+        process.wait_closed.assert_awaited_once()
+    else:
+        with pytest.raises(ValueError, match="3 Byte"):
+            await ssh.run(conn, "true", max_output_bytes=3)
+        process.wait_closed.assert_not_awaited()
+    process.close.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -92,11 +125,12 @@ async def test_exec_handle_preserves_partial_output_and_connection_state(
 
     seen = {}
 
-    async def run(command, **kwargs):
+    async def create_session(_factory, command, **kwargs):
         seen.update(kwargs)
-        return SimpleNamespace(exit_status=None, stdout=b"\x9d0;titel\x9cAusgabe\n", stderr="Grüße\n".encode())
+        result = SimpleNamespace(exit_status=None, stdout=b"\x9d0;titel\x9cAusgabe\n", stderr="Grüße\n".encode())
+        return None, SimpleNamespace(wait=AsyncMock(return_value=result))
 
-    conn = SimpleNamespace(run=run, is_closed=lambda: closed)
+    conn = SimpleNamespace(create_session=create_session, is_closed=lambda: closed)
 
     async def connection(_self, _host):
         return conn
@@ -108,7 +142,7 @@ async def test_exec_handle_preserves_partial_output_and_connection_state(
         db_session, lambda: handle.run(host, "true", terminal_controls=terminal_controls), host_id=host.id,
     )
 
-    assert seen == {"check": False, "encoding": None, "env": {"TERM": "dumb"}}
+    assert seen == {"encoding": None, "env": {"TERM": "dumb"}}
     assert result.exit_code == -1 and result.connection_lost is closed
     assert result.stderr == "Grüße\n"
     if terminal_controls:
@@ -133,10 +167,11 @@ async def test_exec_handle_preserves_partial_output_and_connection_state(
 async def test_the_limit_counts_utf8_bytes_of_the_original_command(command, inline):
     sent, options = await _sent(command)
     if inline:
-        assert (sent, options) == (command, {"check": False, "encoding": None, "env": {"TERM": "dumb"}})
+        assert (sent, options) == (command, {"encoding": None, "env": {"TERM": "dumb"}})
     else:
         wrapped = WRAPPED_RE.fullmatch(options["input"])
         assert sent != command and wrapped is not None and wrapped.group(2) == command.encode()
+        assert options["eof"]
 
 
 @pytest.mark.asyncio
@@ -198,8 +233,9 @@ async def test_exec_handle_tells_the_ssh_layer_whether_the_server_has_a_posix_sh
     monkeypatch.setattr(ssh, "run", run)
     handle = context.ExecHandle(context._PermissionChecker("test-ext", ["hosts.execute"]), settings=None)
     host = SdkHost(id="h1", name="h1", display_name="h1", address="192.0.2.1", os_family=os_family)
-    await execute_approved(db_session, lambda: handle.run(host, "true"), host_id=host.id)
+    await execute_approved(db_session, lambda: handle.run(host, "true", max_output_bytes=4096), host_id=host.id)
     assert (seen["conn"], seen["command"], seen["posix_shell"]) == ("verbindung", "true", posix)
+    assert seen["max_output_bytes"] == 4096
 
 
 # ---------------------------------------------------------------------------
@@ -208,7 +244,8 @@ async def test_exec_handle_tells_the_ssh_layer_whether_the_server_has_a_posix_sh
 
 
 @pytest.mark.asyncio
-async def test_probe_server_reads_compose_input_before_replying(local_ssh_server, db_session, fake_probe):
+@pytest.mark.parametrize("data", [b"", b"# Entwurf\n" * 100_000], ids=["leer", "gross"])
+async def test_probe_server_reads_compose_input_before_replying(local_ssh_server, db_session, fake_probe, data):
     host, port, username, password, _ = local_ssh_server
     target = ssh.ConnectionTarget(
         host_id="compose-input", address=host, port=port, username=username,
@@ -218,7 +255,7 @@ async def test_probe_server_reads_compose_input_before_replying(local_ssh_server
     fake_probe[command] = (0, '{"services": {}}\n', "")
     conn = await ssh.connect(db_session, target)
     try:
-        assert await ssh.run(conn, command, stdin=b"# Entwurf\n" * 100_000, timeout_s=5) == fake_probe[command]
+        assert await ssh.run(conn, command, stdin=data, timeout_s=5) == fake_probe[command]
     finally:
         conn.close()
         await conn.wait_closed()

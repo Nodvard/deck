@@ -31,6 +31,14 @@ function setupFixture(call: Call) {
   };
 }
 
+/** Die Abfrage ohne `base` (die Adresse, unter der die Seite offen ist, für den kurzen Befehl). */
+function withoutBase(query: string | undefined): string | undefined {
+  if (query === undefined) return undefined;
+  const q = new URLSearchParams(query);
+  q.delete("base");
+  return q.toString();
+}
+
 function Marker() {
   const location = useLocation();
   return <p data-testid="where">{location.pathname + location.search}</p>;
@@ -134,7 +142,8 @@ describe("Server-Detail: SSH-Schlüssel erzeugen und Einzeiler kopieren", () => 
     await waitFor(() => expect(area).toHaveValue(`${ONE_LINER} #sudo #docker`));
     expect(calls.find((c) => c.path === "/hosts/h1/credentials/generate-key")?.body).toEqual({ username: "nodvard", port: 22 });
     const setupCall = calls.filter((c) => c.path === "/hosts/h1/credentials/c1/setup").at(-1);
-    expect(setupCall?.query).toBe("sudo=true&groups=docker");
+    expect(withoutBase(setupCall?.query)).toBe("sudo=true&groups=docker");
+    expect(new URLSearchParams(setupCall?.query).get("base")).toBe(window.location.origin);
     expect(screen.getByText(/Das ist praktisch root/)).toBeInTheDocument();
     expect(screen.getByText(/nötig für: Updates einspielen, Quarantäne/)).toBeInTheDocument();
     expect(screen.getByText(/nötig für: Docker ohne sudo \(Container-Verwaltung\)/)).toBeInTheDocument();
@@ -170,7 +179,7 @@ describe("Server-Detail: SSH-Schlüssel erzeugen und Einzeiler kopieren", () => 
     await waitFor(() => expect(screen.getByLabelText("Einrichtungsbefehl")).toHaveValue(`${ONE_LINER} #docker`));
     fireEvent.click(screen.getByRole("checkbox", { name: /Zur Gruppe „docker“ hinzufügen/ }));
     await waitFor(() => expect(screen.getByLabelText("Einrichtungsbefehl")).toHaveValue(ONE_LINER));
-    const queries = calls.filter((c) => c.path === "/hosts/h1/credentials/c1/setup").map((c) => c.query);
+    const queries = calls.filter((c) => c.path === "/hosts/h1/credentials/c1/setup").map((c) => withoutBase(c.query));
     expect(queries).toContain("sudo=false&groups=docker");
     expect(queries).toContain("sudo=false");
     // Ohne sudo und ohne Gruppe entfällt der „praktisch root“-Hinweis.
@@ -294,7 +303,7 @@ describe("Server-Detail: nur die Hilfsskripte oder volle Rechte", () => {
     fireEvent.click(full);
     await waitFor(() => expect(screen.getByTestId("setup-sudo-note").textContent).toContain("sudo sh -c"));
     expect(screen.getByText(/Das ist praktisch root/)).toBeInTheDocument();
-    const queries = calls.filter((c) => c.path === "/hosts/h1/credentials/c1/setup").map((c) => c.query);
+    const queries = calls.filter((c) => c.path === "/hosts/h1/credentials/c1/setup").map((c) => withoutBase(c.query));
     expect(queries).toContain("sudo=true&groups=docker");
     expect(queries).toContain("sudo=true&full_sudo=true");
   });
@@ -321,7 +330,7 @@ describe("Server-Detail: nur die Hilfsskripte oder volle Rechte", () => {
     const drop = await within(advanced).findByRole("checkbox", { name: /Volle sudo-Regel entfernen/ });
     expect(drop).not.toBeChecked();
     fireEvent.click(drop);
-    const queries = () => calls.filter((c) => c.path === "/hosts/h1/credentials/c1/setup").map((c) => c.query);
+    const queries = () => calls.filter((c) => c.path === "/hosts/h1/credentials/c1/setup").map((c) => withoutBase(c.query));
     await waitFor(() => expect(queries()).toContain("sudo=true&drop_full_rule=true&groups=docker"));
     // Das Laden des neuen Befehls klappt „Erweitert“ nicht zu.
     expect(screen.getByTestId("setup-advanced")).toBe(advanced);
@@ -338,7 +347,7 @@ describe("Server-Detail: nur die Hilfsskripte oder volle Rechte", () => {
     const drop = await within(await screen.findByTestId("setup-advanced")).findByRole("checkbox", { name: /Volle sudo-Regel entfernen/ });
     expect(drop).toBeChecked();
     expect(drop).toBeVisible();
-    const queries = calls.filter((c) => c.path === "/hosts/h1/credentials/c1/setup").map((c) => c.query);
+    const queries = calls.filter((c) => c.path === "/hosts/h1/credentials/c1/setup").map((c) => withoutBase(c.query));
     expect(queries[0]).toBe("sudo=true&drop_full_rule=true&groups=docker");
   });
 
@@ -1019,4 +1028,61 @@ it("Dock bietet bei Hilfsskripten keine volle sudo-Regel an", async () => {
   } finally {
     useEditionStore.setState({ edition: DECK_EDITION });
   }
+});
+
+it("Dock verlinkt von der Server-Detailseite auf die gefilterte Container-Ansicht statt auf eine nicht vorhandene Server-Seite", async () => {
+  useEditionStore.setState({ edition: { ...DECK_EDITION, id: "dock", product_name: "Nodvard Dock", choose_modules: false } });
+  try {
+    mockHostsApi(routes({ "GET /hosts/h1/requirements": [REQUIREMENTS[1]] }));
+    renderDetail();
+    const link = await screen.findByRole("link", { name: "Container anzeigen" });
+    expect(link).toHaveAttribute("href", "/ext/docker/matrix?host=h1");
+    expect(screen.queryByRole("link", { name: /Server-Seite öffnen/ })).toBeNull();
+  } finally {
+    useEditionStore.setState({ edition: DECK_EDITION });
+  }
+});
+
+describe("Server-Detail: kurzer Einrichtungsbefehl (#23)", () => {
+  const SHORT = "F=$(mktemp) && curl -fsS -o \"$F\" 'http://192.168.1.10:8080/api/v1/einrichtung/tok' && echo 'abc  '\"$F\" | sha256sum -c - && sh \"$F\"; rm -f \"$F\"";
+  const WGET = SHORT.replace("curl -fsS -o", "wget -qO");
+
+  it("zeigt oben den kurzen Befehl, darunter wget, und den langen nur unter „Ohne Verbindung zu Nodvard Deck“", async () => {
+    const writeText = vi.fn(async () => undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const withShort = (call: Call) => ({
+      ...setupFixture(call), short_command: SHORT, short_command_wget: WGET, short_command_note: null, short_command_expires_in_s: 1800,
+    });
+    mockHostsApi(routes({ "GET /hosts/h1/credentials": [credentialFixture()], "GET /hosts/h1/credentials/c1/setup": withShort }));
+    renderDetail();
+    fireEvent.click(await screen.findByRole("button", { name: "Einrichtungsbefehl zeigen" }));
+    const area = await screen.findByLabelText("Einrichtungsbefehl");
+    expect(area).toHaveValue(SHORT);
+    const wget = screen.getByLabelText("Einrichtungsbefehl mit wget");
+    expect(wget).toHaveValue(WGET);
+    expect(area.compareDocumentPosition(wget) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByTestId("setup-short-howto").textContent).toContain("30 Minuten");
+
+    const offline = screen.getByTestId("setup-offline");
+    expect(offline.tagName).toBe("DETAILS");
+    expect(offline).not.toHaveAttribute("open");
+    expect(within(offline).getByText("Ohne Verbindung zu Nodvard Deck")).toBeInTheDocument();
+    expect(within(offline).getByLabelText("Einrichtungsbefehl ohne Verbindung")).toHaveValue(`${ONE_LINER} #sudo #docker`);
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Kopieren" })[0]);
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(SHORT));
+  });
+
+  it("ohne Adresse für den Server: Hinweis und der lange Befehl wie bisher", async () => {
+    const note = "Für den kurzen Befehl fehlt eine Adresse, unter der der Server Nodvard Deck erreicht.";
+    const withoutShort = (call: Call) => ({ ...setupFixture(call), short_command: null, short_command_wget: null, short_command_note: note });
+    mockHostsApi(routes({ "GET /hosts/h1/credentials": [credentialFixture()], "GET /hosts/h1/credentials/c1/setup": withoutShort }));
+    renderDetail();
+    fireEvent.click(await screen.findByRole("button", { name: "Einrichtungsbefehl zeigen" }));
+    const area = await screen.findByLabelText("Einrichtungsbefehl");
+    await waitFor(() => expect(area).toHaveValue(`${ONE_LINER} #sudo #docker`));
+    expect(screen.getByTestId("setup-short-note")).toHaveTextContent(note);
+    expect(screen.queryByTestId("setup-offline")).toBeNull();
+    expect(screen.queryByLabelText("Einrichtungsbefehl mit wget")).toBeNull();
+  });
 });

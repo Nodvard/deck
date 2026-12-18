@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from types import SimpleNamespace
@@ -227,7 +228,7 @@ async def test_detached_tofu_rechecks_trust_before_saving(monkeypatch, db_sessio
     error = ssh.HostKeyUnknown if change == "forgotten" else ssh.SshTargetChanged
     with pytest.raises(error):
         await ssh.connect(None, access)
-    assert connections[0].is_closed()
+    await asyncio.wait_for(connections[0].wait_closed(), timeout=2.0)
     assert (await db_session.execute(select(KnownHostKey))).scalars().all() == []
 
 

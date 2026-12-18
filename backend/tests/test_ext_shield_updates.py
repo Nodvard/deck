@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import shutil
 import subprocess
@@ -12,7 +13,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -383,7 +384,7 @@ async def test_the_automatic_run_leaves_a_server_with_only_kept_back_updates_alo
     ctx = _Ctx(sm, {"auto_updates_enabled": True, "auto_updates_mode": "all", "auto_updates_host_tag": "auto-update"})
     ok_run = ctx._run
 
-    async def kept_only(host, command, timeout_s=60, *, terminal_controls=False):
+    async def kept_only(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         if "@@pm" in command:
             ctx.commands.append(command)
             return SimpleNamespace(exit_code=0, stdout=KEPT_ONLY_STATUS, stderr="", duration_ms=5)
@@ -396,7 +397,7 @@ async def test_the_automatic_run_leaves_a_server_with_only_kept_back_updates_alo
 
     phased_only = KEPT_ONLY_STATUS.replace("rc all 0\n", "rc all 0\nall libcamera-ipa\nall librpicam-app1\nall rpicam-apps-core\n")
 
-    async def phased(host, command, timeout_s=60, *, terminal_controls=False):
+    async def phased(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         if "@@pm" in command:
             return SimpleNamespace(exit_code=0, stdout=phased_only, stderr="", duration_ms=5)
         return await ok_run(host, command, timeout_s)
@@ -408,7 +409,7 @@ async def test_the_automatic_run_leaves_a_server_with_only_kept_back_updates_alo
     security_unknown = (KEPT_ONLY_STATUS.replace("rc all 0", "rc all 100")
                         .replace("libcamera-ipa/stable", "libcamera-ipa/stable-security"))
 
-    async def unknown(host, command, timeout_s=60, *, terminal_controls=False):
+    async def unknown(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         if "@@pm" in command:
             return SimpleNamespace(exit_code=0, stdout=security_unknown, stderr="", duration_ms=5)
         ctx.commands.append(command)
@@ -450,7 +451,7 @@ async def test_before_a_security_run_the_server_is_checked_again():
         {"name": n, "security": False} for n in ("libcamera-ipa", "librpicam-app1", "rpicam-apps-core")]}
     await save_baseline(ctx, "h1", "updates", stale)
 
-    async def now_kept_back(host, command, timeout_s=60, *, terminal_controls=False):
+    async def now_kept_back(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         ctx.commands.append(command)
         return SimpleNamespace(exit_code=0, stdout=KEPT_ONLY_STATUS, stderr="", duration_ms=5)
 
@@ -461,13 +462,13 @@ async def test_before_a_security_run_the_server_is_checked_again():
 
     phased_only = KEPT_ONLY_STATUS.replace("rc all 0\n", "rc all 0\nall libcamera-ipa\n")
 
-    async def now_phased(host, command, timeout_s=60, *, terminal_controls=False):
+    async def now_phased(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         return SimpleNamespace(exit_code=0, stdout=phased_only, stderr="", duration_ms=5)
 
     ctx.exec = ReadingExec(ext_id="shield", run=now_phased)
     assert (await center.blocked_packages(ctx._host))["libcamera-ipa"] == "durch Phasing verzögert"
 
-    async def runs_fail(host, command, timeout_s=60, *, terminal_controls=False):
+    async def runs_fail(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         return SimpleNamespace(exit_code=0, stdout=KEPT_ONLY_STATUS.replace("rc all 0", "rc all 100"), stderr="", duration_ms=5)
 
     ctx.exec = ReadingExec(ext_id="shield", run=runs_fail)
@@ -481,7 +482,7 @@ async def test_before_a_security_run_the_server_is_checked_again():
     assert ctx.commands == []  # kein apt-get update mitten in einen laufenden Lauf
     center._busy.clear()
 
-    async def unreachable(host, command, timeout_s=60, *, terminal_controls=False):
+    async def unreachable(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         raise OSError("Verbindung abgelehnt")
 
     ctx.exec = ReadingExec(ext_id="shield", run=unreachable)
@@ -501,13 +502,13 @@ async def test_on_proxmox_with_dist_upgrade_held_back_updates_count_as_installab
     ctx = _Ctx(sm, {"proxmox_dist_upgrade": True})
     status = {"text": KEPT_ONLY_STATUS.replace("@@security", "@@pve\nyes\n@@security")}
 
-    async def run(host, command, timeout_s=60, *, terminal_controls=False):
+    async def run(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         return SimpleNamespace(exit_code=0, stdout=status["text"], stderr="", duration_ms=5)
 
     ctx.exec = ReadingExec(ext_id="shield", run=run)
     center = UpdateCenter(ctx, Defender(ctx))
     await center.check_host(ctx._host)
-    o = await center.overview()
+    o = await center.overview(show_output=True)
     assert o["hosts"][0]["full_upgrade"] is True
     assert (o["summary"]["packages"], o["summary"]["installable"]) == (3, 3)
     assert o["summary"]["not_installable"] == {"phased": 0, "kept_back": 0, "held": 0, "unknown": 0}
@@ -515,14 +516,14 @@ async def test_on_proxmox_with_dist_upgrade_held_back_updates_count_as_installab
 
     status["text"] = KEPT_ONLY_STATUS  # derselbe Kernel, aber ohne pveversion (etwa ein Backup Server): kein dist-upgrade
     await center.check_host(ctx._host)
-    o = await center.overview()
+    o = await center.overview(show_output=True)
     assert o["hosts"][0]["full_upgrade"] is False and o["summary"]["installable"] == 0
     assert o["summary"]["not_installable"] == {"phased": 0, "kept_back": 3, "held": 0, "unknown": 0}
 
     # Ohne Probeläufe: das Sicherheitsupdate ist offen, aber kein gezielter Lauf; die Kopfzahl sagt warum.
     status["text"] = KEPT_ONLY_STATUS.replace("rc all 0", "rc all 100").replace("libcamera-ipa/stable", "libcamera-ipa/stable-security")
     await center.check_host(ctx._host)
-    s = (await center.overview())["summary"]
+    s = (await center.overview(show_output=True))["summary"]
     assert (s["security"], s["installable_security"]) == (1, 0)
     assert s["not_installable_security"] == {"phased": 0, "kept_back": 0, "held": 0, "unknown": 1}
     assert _nothing_to_do(o["hosts"][0], "all") is not None
@@ -708,7 +709,7 @@ class _Ctx:
     async def _get(self, host_id):
         return self._host if host_id == "h1" else None
 
-    async def _run(self, host, command, timeout_s=60, *, terminal_controls=False):
+    async def _run(self, host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         self.commands.append(command)
         self.timeouts.append(timeout_s)
         if "@@launch" in command:
@@ -774,7 +775,7 @@ async def test_check_then_security_upgrade_is_recorded_and_rechecked():
 
     [st] = await center.check([host])
     assert (st["count"], st["security_count"]) == (3, 2)
-    o = await center.overview()
+    o = await center.overview(show_output=True)
     assert o["summary"] == {"hosts": 1, "checked": 1, "up_to_date": 0, "packages": 3, "security": 2, "installable": 3,
                             "installable_security": 2, "reboot": 1, "errors": 0,
                             "not_installable": {"phased": 0, "kept_back": 0, "held": 0, "unknown": 0},
@@ -789,7 +790,7 @@ async def test_check_then_security_upgrade_is_recorded_and_rechecked():
     [launch] = [c for c in ctx.commands if "@@launch" in c]
     assert "systemd-run --unit=lattice-upgrade-upd_" in launch and "only-upgrade" in launch
     assert sum("@@running" in c for c in ctx.commands) == 2
-    o = await center.overview()
+    o = await center.overview(show_output=True)
     assert o["hosts"][0]["status"]["security_count"] == 0
     assert o["runs"][0]["status"] == "ok" and o["runs"][0]["mode_label"] == "Sicherheitsupdates"
     assert ctx.audits[-1]["action"] == "shield.updates_security"
@@ -806,7 +807,7 @@ async def test_server_without_a_known_package_manager_is_unsupported_not_failed(
     engine, sm = await _engine()
     ctx = _Ctx(sm, {"auto_updates_enabled": True, "auto_updates_mode": "security", "auto_updates_host_tag": "auto-update"})
 
-    async def nas(host, command, timeout_s=60, *, terminal_controls=False):
+    async def nas(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         ctx.commands.append(command)
         return SimpleNamespace(exit_code=0, stdout="@@pm\nnone\n@@end\n", stderr="", duration_ms=5)
 
@@ -816,7 +817,7 @@ async def test_server_without_a_known_package_manager_is_unsupported_not_failed(
     assert st["unsupported"] is True and st["manager"] is None
     # "Kein Paketmanager" ist ein gültiges Ergebnis: geprüft, nicht "noch nie erfolgreich geprüft"
     assert isinstance(st["checked_at"], float) and st["attempted_at"] == st["checked_at"]
-    summary = (await center.overview())["summary"]
+    summary = (await center.overview(show_output=True))["summary"]
     assert (summary["errors"], summary["checked"], summary["hosts"]) == (0, 0, 1)
 
     assert await _run_job_handler(center.auto_update) == {"hosts": 1, "failed": 0}
@@ -836,7 +837,7 @@ async def test_update_search_limits_the_whole_transport_and_keeps_servers_indepe
     slow = Host(id="h2", name="slow", display_name="Langsam", address="10.0.0.3", tags=[])
     cancelled = asyncio.Event()
 
-    async def transport(host, command, timeout_s=60, *, terminal_controls=False):
+    async def transport(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         if host.id == "h1":
             try:
                 await asyncio.Event().wait()
@@ -868,7 +869,7 @@ async def test_a_server_that_turns_out_to_have_no_known_package_manager_replaces
     center = UpdateCenter(ctx, Defender(ctx))
     assert (await center.check_host(ctx._host))["count"] == 3
 
-    async def nas(host, command, timeout_s=60, *, terminal_controls=False):
+    async def nas(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         return SimpleNamespace(exit_code=0, stdout="@@pm\nnone\n@@end\n", stderr="", duration_ms=5)
 
     ctx.exec = ReadingExec(ext_id="shield", run=nas)
@@ -885,7 +886,7 @@ async def test_overview_config_tells_the_page_about_the_dist_upgrade_option():
     engine, sm = await _engine()
     for settings, want in (({}, False), ({"proxmox_dist_upgrade": True}, True), ({"proxmox_dist_upgrade": False}, False)):
         ctx = _Ctx(sm, settings)
-        assert (await UpdateCenter(ctx, Defender(ctx)).overview())["config"]["proxmox_dist_upgrade"] is want
+        assert (await UpdateCenter(ctx, Defender(ctx)).overview(show_output=True))["config"]["proxmox_dist_upgrade"] is want
     await engine.dispose()
 
 
@@ -911,7 +912,7 @@ async def test_auto_update_runs_only_on_tagged_hosts_and_reports():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dashboard", [False, True])
-async def test_registered_auto_update_authorizes_only_enabled_host_commands(monkeypatch, dashboard):
+async def test_registered_auto_update_authorizes_only_enabled_host_commands(monkeypatch, dashboard, db_session):
     from contextvars import copy_context
     from unittest.mock import AsyncMock, Mock
 
@@ -927,7 +928,7 @@ async def test_registered_auto_update_authorizes_only_enabled_host_commands(monk
     if dashboard:
         ctx._host.tags.append("dashboard")
     handle = ExecHandle(_PermissionChecker("shield", ["hosts.read", "hosts.execute"]), settings=None)
-    handle._connection = AsyncMock(side_effect=lambda host: host)
+    handle._connection = AsyncMock(side_effect=lambda host, **kwargs: host)
     ctx.exec = handle
     contexts = []
 
@@ -1157,7 +1158,7 @@ class _RebootCtx(_Ctx):
         self.back_online = asyncio.Event()
         self.back_online.set()
 
-    async def _run(self, host, command, timeout_s=60, *, terminal_controls=False):
+    async def _run(self, host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         if "shutdown -r" in command:
             self.commands.append(command)
             self.rebooted = True
@@ -1186,7 +1187,7 @@ async def test_a_check_before_the_server_went_down_keeps_the_reboot_note():
     center = UpdateCenter(ctx, Defender(ctx))
     host = ctx._host
     [st] = await center.check([host])
-    assert st["reboot_required"] and (await center.overview())["summary"]["reboot"] == 1
+    assert st["reboot_required"] and (await center.overview(show_output=True))["summary"]["reboot"] == 1
 
     # Neustart ausgeloest (shutdown -r +1), der Server laeuft aber noch -- eine Pruefung
     # in dieser Minute sieht noch den alten Kernel und eine lange Laufzeit.
@@ -1194,13 +1195,13 @@ async def test_a_check_before_the_server_went_down_keeps_the_reboot_note():
     await save_baseline(ctx, "h1", "updates", {**st, "reboot_pending_since": since})
     [st] = await center.check([host], refresh=False)
     assert st["reboot_required"] and st["reboot_pending_since"] == since
-    o = await center.overview()
+    o = await center.overview(show_output=True)
     assert o["summary"]["reboot"] == 0  # nicht mehr als "Neustart noetig" gezaehlt
     assert o["hosts"][0]["status"]["reboot_pending_since"] == since
 
     # Der alte Merker enthält keine Bestätigung und bleibt selbst bei kurzer Laufzeit erhalten.
     await center.forget_status(host, recheck=False)
-    [row] = (await center.overview())["hosts"]
+    [row] = (await center.overview(show_output=True))["hosts"]
     assert row["status"] is None and row["reboot_pending_since"] == since
     ctx.rebooted = True
     [st] = await center.check([host], refresh=False)
@@ -1210,7 +1211,7 @@ async def test_a_check_before_the_server_went_down_keeps_the_reboot_note():
     await save_baseline(ctx, "h1", REBOOT_PENDING, {"since": time.time() - 3 * 3600})
     [st] = await center.check([host], refresh=False)
     assert st["reboot_required"] and "reboot_pending_since" not in st
-    assert (await center.overview())["summary"]["reboot"] == 1
+    assert (await center.overview(show_output=True))["summary"]["reboot"] == 1
     assert await load_baseline(ctx, "h1", "updates") == st
     await engine.dispose()
 
@@ -1237,8 +1238,8 @@ async def test_reboot_is_rechecked_once_the_server_is_back(monkeypatch):
     assert ok and summary == "Neustart in einer Minute."
     st = await load_baseline(ctx, "h1", "updates")
     assert st["reboot_required"] and "reboot_pending_since" not in st
-    assert (await center.overview())["hosts"][0]["status"]["reboot_pending_since"]
-    assert (await center.overview())["summary"]["reboot"] == 0
+    assert (await center.overview(show_output=True))["hosts"][0]["status"]["reboot_pending_since"]
+    assert (await center.overview(show_output=True))["summary"]["reboot"] == 0
 
     now += timedelta(minutes=4)
     ctx.back_online.set()
@@ -1309,7 +1310,7 @@ async def test_daily_report_keeps_naming_a_server_that_is_down_after_one_good_ch
     clock = _pin_clock(monkeypatch, _berlin(6, day=1))
     await center.check_host(ctx._host)  # ein guter Lauf: 3 Updates, davon 2 Sicherheit
 
-    async def down(host, command, timeout_s=60, *, terminal_controls=False):
+    async def down(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         raise ConnectionError("Server nicht erreichbar")
 
     ctx.exec = ReadingExec(ext_id="shield", run=down)
@@ -1354,7 +1355,7 @@ async def test_a_failed_check_keeps_the_time_of_the_last_success_and_names_the_a
 
     ok_run = ctx._run
 
-    async def down(host, command, timeout_s=60, *, terminal_controls=False):
+    async def down(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         raise ConnectionError("Server nicht erreichbar")
 
     ctx.exec = ReadingExec(ext_id="shield", run=down)
@@ -1387,7 +1388,7 @@ async def test_a_server_that_never_got_a_good_check_has_no_success_time():
     engine, sm = await _engine()
     ctx = _Ctx(sm)
 
-    async def down(host, command, timeout_s=60, *, terminal_controls=False):
+    async def down(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         raise ConnectionError("keine Verbindung")
 
     ctx.exec = ReadingExec(ext_id="shield", run=down)
@@ -1409,17 +1410,17 @@ async def test_an_older_state_without_the_phasing_check_gets_it_with_the_next_ch
         del pkg["phased"]
     await save_baseline(ctx, "h1", "updates", {**older, "checked_at": 1.0, "attempted_at": 1.0})
     center = UpdateCenter(ctx, Defender(ctx))
-    shown = (await center.overview())["hosts"][0]["status"]
+    shown = (await center.overview(show_output=True))["hosts"][0]["status"]
     assert "phasing" not in shown and "phased_count" not in shown
 
     recording = (Path(__file__).parent / "fixtures" / "shield_apt" / "ubuntu-24.04.txt").read_text(encoding="utf-8")
 
-    async def ubuntu(host, command, timeout_s=60, *, terminal_controls=False):
+    async def ubuntu(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         return SimpleNamespace(exit_code=0, stdout=recording, stderr="", duration_ms=5)
 
     ctx.exec = ReadingExec(ext_id="shield", run=ubuntu)
     await center.check_host(ctx._host)
-    shown = (await center.overview())["hosts"][0]["status"]
+    shown = (await center.overview(show_output=True))["hosts"][0]["status"]
     assert (shown["phasing"], shown["phased_count"], shown["count"]) == ("checked", 4, 9)
     await engine.dispose()
 
@@ -1523,7 +1524,7 @@ async def test_overview_flags_a_server_whose_daily_check_did_not_happen(monkeypa
     await save_baseline(ctx, "h2", "updates", {"manager": "apt", "count": 0, "security_count": 0, "checked_at": _berlin(6, 1, day=1)})
 
     async def flags():
-        return {r["host_id"]: r["check_overdue"] for r in (await center.overview())["hosts"]}
+        return {r["host_id"]: r["check_overdue"] for r in (await center.overview(show_output=True))["hosts"]}
 
     assert await flags() == {"h1": False, "h2": True}
 
@@ -1690,7 +1691,7 @@ async def test_catch_up_leaves_servers_alone_that_the_running_daily_check_still_
     center = UpdateCenter(ctx, Defender(ctx))
     gate, seen, plain = asyncio.Event(), [], ctx._run
 
-    async def slow(host, command, timeout_s=60, *, terminal_controls=False):
+    async def slow(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         if "@@pm" in command:
             seen.append(host.id)
             if host.id == "h1":
@@ -1706,7 +1707,7 @@ async def test_catch_up_leaves_servers_alone_that_the_running_daily_check_still_
     assert seen == ["h1"]  # h2 wartet auf seine Reihe
 
     clock["t"] = _berlin(6, 30)  # ein langsamer Lauf, laenger als die Schonfrist der Seite
-    assert {r["host_id"]: r["check_overdue"] for r in (await center.overview())["hosts"]} == {"h1": False, "h2": False}
+    assert {r["host_id"]: r["check_overdue"] for r in (await center.overview(show_output=True))["hosts"]} == {"h1": False, "h2": False}
     center.schedule_catch_up()
     await center._catch_up
     assert seen == ["h1"]
@@ -1970,6 +1971,8 @@ async def test_a_run_that_died_on_the_server_is_reported_with_a_dpkg_hint():
     assert "dpkg --configure -a" in summary and "docker-ce" in out
     [run] = await _runs(ctx)
     assert run.status == "error" and "docker-ce" in run.output_tail
+    [hidden] = (await center.overview(show_output=False))["runs"]
+    assert hidden["summary"] == "Der Update-Lauf wurde auf dem Server abgebrochen. Der Ausgang ist unklar. Prüfe den Update-Stand auf dem Server."
     await engine.dispose()
 
 
@@ -2017,6 +2020,7 @@ async def test_a_run_that_finishes_after_the_wait_limit_is_corrected_and_reporte
     assert center._busy == {}
     [run] = await _runs(ctx)
     assert (run.status, run.summary, run.upgraded) == ("ok", "2 Paket(e) aktualisiert", 2)
+    assert run.error_kind is None
     assert [a["action"] for a in ctx.audits] == ["shield.updates_all"] * 2
     [note] = ctx.notes
     assert note.title == "Alle Updates auf Raspberry Pi: fertig" and "länger gedauert" in note.body
@@ -2064,6 +2068,8 @@ async def test_a_slow_start_without_pid_is_checked_on_the_server(monkeypatch):
     ctx.polls = [POLL_UNKNOWN]
     ok, summary, _out, _rc = await center.execute(ctx._host, "all", command=up.upgrade_command("apt", "all"), trigger="manual")
     assert not ok and "nicht gefunden" in summary and center._busy == {}
+    [missing] = [row for row in (await center.overview(show_output=False))["runs"] if row["status"] == "error"]
+    assert missing["summary"] == "Der Update-Lauf wurde auf dem Server nicht gefunden. Der Ausgang ist unklar. Prüfe den Update-Stand auf dem Server."
     await engine.dispose()
 
 
@@ -2305,7 +2311,7 @@ async def test_resumed_runs_save_package_checks_in_order(monkeypatch, _no_waitin
     package_reads = 0
     save_baseline = patching.save_baseline
 
-    async def run(host, command, timeout_s=60, *, terminal_controls=False):
+    async def run(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         nonlocal package_reads
         assert terminal_controls
         if "@@running" in command:
@@ -2367,7 +2373,7 @@ async def test_after_a_dashboard_restart_the_run_is_resumed_and_reported_once():
     assert note.body == "2 Paket(e) aktualisiert\nDas Dashboard wurde währenddessen neu gestartet."
     # Mit Server-Bezug, sonst kann ein Wartungsfenster die Meldung nie stummschalten.
     assert note.payload == {"notification_type": "shield.update_result", "path": "/ext/shield/soc?tab=updates", "tags": ["package"], "host_id": "h1"}
-    assert (await center.overview())["hosts"][0]["status"]["security_count"] == 0  # neu geprueft
+    assert (await center.overview(show_output=True))["hosts"][0]["status"]["security_count"] == 0  # neu geprueft
     await engine.dispose()
 
 
@@ -2413,6 +2419,10 @@ async def test_resume_without_a_run_on_the_server_or_without_the_server_marks_it
     assert await center.abort_interrupted_runs() == 1
     runs = {r.id: r for r in await _runs(ctx)}
     assert runs["upd_3333333333333333"].status == "error"
+    hidden = {row["id"]: row["summary"] for row in (await center.overview(show_output=False))["runs"]}
+    assert hidden[missing.id].startswith("Der Update-Lauf wurde auf dem Server nicht gefunden.")
+    assert hidden[deleted.id] == hidden["upd_3333333333333333"]
+    assert "Neustart von Nodvard Deck" in hidden[deleted.id]
     await engine.dispose()
 
 
@@ -2421,6 +2431,20 @@ async def test_resume_without_a_run_on_the_server_or_without_the_server_marks_it
 SERVER_LINE = "E: Unable to locate package GEHEIM-AUS-DER-AUSGABE"
 POLL_FAILED = f"@@rc=100\n@@summary\n@@tail\n{SERVER_LINE}\n@@upgrade-done\n"
 PUBLIC_FAILURE = "Fehlgeschlagen (Rückgabecode 100). Einzelheiten stehen in der Update-Zentrale."
+
+
+@pytest.mark.parametrize("line", [ABORTED_BY_RESTART, "Der Update-Lauf wurde auf dem Server nicht gefunden."])
+async def test_failed_update_output_cannot_determine_the_hidden_reason(line):
+    engine, ctx, center = await _center()
+    try:
+        ctx.polls = [f"@@rc=100\n@@summary\n@@tail\n{line}\n"]
+        await center.execute(ctx._host, "all", command=up.upgrade_command("apt", "all"), trigger="manual")
+        [detail] = (await center.overview(show_output=True))["runs"]
+        assert detail["status"] == "error" and detail["summary"] == line
+        [hidden] = (await center.overview(show_output=False))["runs"]
+        assert hidden["summary"] == "Update fehlgeschlagen."
+    finally:
+        await engine.dispose()
 
 
 def _nothing_from_the_server(ctx, secret="GEHEIM-AUS-DER-AUSGABE"):
@@ -2458,7 +2482,7 @@ async def test_a_start_error_line_is_not_written_to_the_log():
 
 
 class _FailingReboot(_Ctx):
-    async def _run(self, host, command, timeout_s=60, *, terminal_controls=False):
+    async def _run(self, host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         if "shutdown -r" in command:
             self.commands.append(command)
             return SimpleNamespace(exit_code=1, stdout="Failed to connect to bus: GEHEIM-AUS-DER-AUSGABE", stderr="", duration_ms=5)
@@ -2554,7 +2578,7 @@ async def test_scheduled_auto_update_restarts_dashboard_last():
     events: list[tuple[str, str]] = []
     run_orig, notify_orig = ctx.exec.run, ctx.notify.send
 
-    async def run(host, command, timeout_s=60, *, terminal_controls=False):
+    async def run(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         if "@@pm" in command:
             events.append(("check", host.id))
         if "shutdown" in command:
@@ -2607,7 +2631,7 @@ async def test_auto_update_never_reboots_a_server_from_the_no_reboot_list():
     reboots: list[str] = []
     run_orig = ctx.exec.run
 
-    async def run(host, command, timeout_s=60, *, terminal_controls=False):
+    async def run(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         if "shutdown" in command:
             reboots.append(host.id)
         res = await run_orig(host, command, timeout_s)
@@ -2623,7 +2647,7 @@ async def test_auto_update_never_reboots_a_server_from_the_no_reboot_list():
     assert reboots == ["h1"]
     body = ctx.notes[0].body
     assert "- nas-box: " in body and "Neustart nötig, für diesen Server aber ausgeschaltet – bitte selbst neu starten." in body
-    assert (await center.overview())["config"]["auto_reboot_skip"] == ["nas-box"]
+    assert (await center.overview(show_output=True))["config"]["auto_reboot_skip"] == ["nas-box"]
     await engine.dispose()
 
 
@@ -2647,7 +2671,7 @@ async def test_auto_update_treats_an_unknown_server_like_the_dashboard_host(prob
     events: list[tuple[str, str]] = []
     run_orig, notify_orig = ctx.exec.run, ctx.notify.send
 
-    async def run(host, command, timeout_s=60, *, terminal_controls=False):
+    async def run(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         if "@@pm" in command:
             events.append(("check", host.id))
         if "shutdown" in command:
@@ -2703,7 +2727,7 @@ async def test_the_sure_dashboard_host_reboots_after_the_unclear_ones():
     reboots: list[str] = []
     run_orig = ctx.exec.run
 
-    async def run(host, command, timeout_s=60, *, terminal_controls=False):
+    async def run(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         if "shutdown" in command:
             reboots.append(host.id)
         if "docker inspect" in command:
@@ -2745,7 +2769,7 @@ async def test_auto_update_never_reboots_after_an_unclean_run(monkeypatch, polls
     ctx.polls = polls
     run_orig = ctx.exec.run
 
-    async def run(host, command, timeout_s=60, *, terminal_controls=False):
+    async def run(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         if "docker inspect" in command:
             return SimpleNamespace(exit_code=0, stdout="@@other\n", stderr="", duration_ms=1)
         res = await run_orig(host, command, timeout_s)
@@ -2770,7 +2794,7 @@ def _pending_reboot(ctx):
 
     run_orig = ctx.exec.run
 
-    async def run(host, command, timeout_s=60, *, terminal_controls=False):
+    async def run(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         if "docker inspect" in command:
             return SimpleNamespace(exit_code=0, stdout="@@other\n", stderr="", duration_ms=1)
         res = await run_orig(host, command, timeout_s)
@@ -3094,7 +3118,7 @@ async def test_check_started_during_update_keeps_reboot_approval(update_job_modu
 
     monkeypatch.setattr(center, "_close_run", close)
 
-    async def run(host, command, timeout_s=60, *, terminal_controls=False):
+    async def run(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         nonlocal updated
         if "@@running" in command:
             polling.set()
@@ -3159,6 +3183,10 @@ async def test_reboot_approval_outlives_check_started_during_late_follow(update_
 
         now += timedelta(seconds=60)
         await center._end_late("upd1")
+        [run] = await _runs(ctx)
+        assert run.late_until is None and run.error_kind == "no_reply"
+        [hidden] = (await center.overview(show_output=False))["runs"]
+        assert "Ausgang ist unklar" in hidden["summary"]
         await center._clear_reboot_approval(host_id, check_started)
         assert await patching.load_baseline(ctx, host_id, patching.REBOOT_APPROVAL)
 
@@ -3210,7 +3238,7 @@ async def test_check_started_after_late_deadline_keeps_approval_until_saved(
                     raise OperationalError("Datenbank vorübergehend nicht verfügbar")
                 await finish_retry.wait()
 
-    async def remote(host, command, timeout_s=60, *, terminal_controls=False):
+    async def remote(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         if "@@running" in command and len(ctx.polls) == 1:
             last_request.set()
             await finish_poll.wait()
@@ -3383,7 +3411,7 @@ async def test_manual_update_job_submits_an_action(update_job_modules, monkeypat
         original_run = ctx.exec.run
         write_attempts = 0
 
-        async def read_only(host, command, timeout_s=60, *, terminal_controls=False):
+        async def read_only(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
             nonlocal write_attempts
             if "@@pm" not in command and "docker inspect" not in command:
                 write_attempts += 1
@@ -3440,7 +3468,7 @@ async def test_manual_job_persists_reboot_approval_across_scheduled_runs(update_
         assert "Neustart über die Update-Zentrale freigeben" in ctx.notes[0].body
         assert not any("shutdown" in command for command in ctx.commands)
 
-        async def after_reboot(host, command, timeout_s=60, *, terminal_controls=False):
+        async def after_reboot(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
             res = await original_run(host, command, timeout_s, terminal_controls=terminal_controls)
             res.stdout = res.stdout.replace("6.8.12-10-pve\n", "")
             return res
@@ -3474,7 +3502,7 @@ async def test_automatic_reboot_and_manual_approval_are_ordered_per_host(update_
             await continue_reboot.wait()
         await broadcast(channel, payload)
 
-    async def remote(host, command, timeout_s=60, *, terminal_controls=False):
+    async def remote(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         if "shutdown" in command:
             order.append("reboot")
         result = await run(host, command, timeout_s, terminal_controls=terminal_controls)
@@ -3538,7 +3566,7 @@ async def test_manual_job_does_not_install_after_concurrent_automatic_reboot(
     run, require_approval = ctx.exec.run, center._require_reboot_approval
     reboot_started, finish_reboot, manual_checked = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-    async def remote(host, command, timeout_s=60, *, terminal_controls=False):
+    async def remote(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         if "shutdown" in command:
             reboot_started.set()
             await finish_reboot.wait()
@@ -3587,7 +3615,7 @@ async def test_install_waits_for_a_queued_reboot_even_with_a_stale_check(update_
     check_started, finish_check = asyncio.Event(), asyncio.Event()
     run = ctx.exec.run
 
-    async def stale_check(host, command, timeout_s=60, *, terminal_controls=False):
+    async def stale_check(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         result = await run(host, command, timeout_s, terminal_controls=terminal_controls)
         if "@@pm" in command:
             check_started.set()
@@ -3629,7 +3657,7 @@ async def test_reboot_without_a_package_check_leaves_status_empty(update_job_mod
     center = patching.UpdateCenter(ctx, defender.Defender(ctx))
     monkeypatch.setattr(center, "_recheck_after_reboot", lambda host: None)
 
-    async def remote(host, command, timeout_s=60, *, terminal_controls=False):
+    async def remote(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         assert "shutdown" in command
         return SimpleNamespace(exit_code=reboot_exit, stdout="", stderr="")
 
@@ -3637,7 +3665,7 @@ async def test_reboot_without_a_package_check_leaves_status_empty(update_job_mod
     try:
         ok, *_ = await center.execute(ctx._host, "reboot", command=up.REBOOT_COMMAND, trigger="manual")
         assert ok is (reboot_exit == 0)
-        overview = await center.overview()
+        overview = await center.overview(show_output=True)
         [row] = overview["hosts"]
         assert row["status"] is None
         assert overview["summary"]["checked"] == 0
@@ -3656,7 +3684,7 @@ async def test_overview_ignores_legacy_status_without_packages(update_job_module
     center = patching.UpdateCenter(ctx, defender.Defender(ctx))
     try:
         await patching.save_baseline(ctx, ctx._host.id, "updates", legacy)
-        assert (await center.overview())["hosts"][0]["status"] is None
+        assert (await center.overview(show_output=True))["hosts"][0]["status"] is None
     finally:
         await engine.dispose()
 
@@ -3676,7 +3704,7 @@ async def test_boot_before_reboot_reply_does_not_unlock_installation(update_job_
     run = ctx.exec.run
     uptime = 10
 
-    async def remote(host, command, timeout_s=60, *, terminal_controls=False):
+    async def remote(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         nonlocal now
         if "shutdown" in command:
             now += timedelta(seconds=20)
@@ -3716,7 +3744,7 @@ async def test_boot_before_reboot_reply_does_not_unlock_installation(update_job_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["auth", "connection", "host-key"])
-async def test_ssh_failure_before_reboot_dispatch_allows_updates(update_job_modules, monkeypatch, failure):
+async def test_ssh_failure_before_reboot_dispatch_allows_updates(update_job_modules, monkeypatch, failure, db_session):
     from nodvard_deck.core import gate, ssh
 
     defender, _, patching = update_job_modules
@@ -3731,19 +3759,17 @@ async def test_ssh_failure_before_reboot_dispatch_allows_updates(update_job_modu
         "host-key": ssh.HostKeyUnknown(host.id, None, None),
     }
 
-    async def fail_connection(_host):
-        raise failures[failure]
-
     async def unexpected_dispatch(*args, **kwargs):
         pytest.fail("SSH-Befehl trotz fehlender Verbindung erreicht")
 
-    monkeypatch.setattr(exec_handle, "_connection", fail_connection)
+    monkeypatch.setattr(exec_handle, "_connection", AsyncMock(side_effect=failures[failure]))
     monkeypatch.setattr(ssh, "run", unexpected_dispatch)
     run = ctx.exec.run
     try:
         ctx.exec.run = exec_handle.run
         with gate.authorized_ssh(host.id, operations=frozenset({"command"}), ext_id="shield", timeout_s=60):
             assert not (await center.execute(host, "reboot", command=up.REBOOT_COMMAND, trigger="manual"))[0]
+        exec_handle._connection.assert_awaited_once_with(host)
         ctx.exec.run = run
         center = patching.UpdateCenter(ctx, defender.Defender(ctx))
         assert "reboot_pending_since" not in (await center.check_host(host))
@@ -3761,7 +3787,7 @@ async def test_install_after_reboot_depends_on_whether_the_server_rejected_it(up
     center = patching.UpdateCenter(ctx, defender.Defender(ctx))
     run = ctx.exec.run
 
-    async def remote(host, command, timeout_s=60, *, terminal_controls=False):
+    async def remote(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         if "shutdown" in command:
             return SimpleNamespace(exit_code=reboot_exit, stdout="", stderr="")
         return await run(host, command, timeout_s, terminal_controls=terminal_controls)
@@ -3814,7 +3840,7 @@ async def test_resume_retry_leaves_new_runs_to_their_own_tasks(update_job_module
         else:
             await sleep(delay)
 
-    async def remote(host, command, timeout_s=60, *, terminal_controls=False):
+    async def remote(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         if "@@running" in command and len(ctx.polls) == 1:
             poll_wait.set()
             await allow_poll.wait()
@@ -3919,6 +3945,70 @@ async def test_resume_keeps_a_result_saved_during_its_wait(update_job_modules, m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("confirmed", "interrupted"), [
+    (True, None), (False, None), (True, "before_audit"), (True, "after_audit"), (False, "after_audit"),
+])
+async def test_only_saved_reboot_confirmation_explains_the_next_boot(
+    update_job_modules, db_session, monkeypatch, confirmed, interrupted,
+):
+    from datetime import timedelta
+
+    from nodvard_deck.ext.context import AuditHandle, _PermissionChecker
+    from nodvard_deck.models import AuditEntry, Host, Notification
+    from nodvard_deck.services import reboots
+    from sqlalchemy import select
+
+    defender, _, patching = update_job_modules
+    engine, sm = await _engine()
+    ctx = _RebootCtx(sm)
+    ctx.audit = AuditHandle(_PermissionChecker("shield", ["audit.write"]), "shield")
+    center = patching.UpdateCenter(ctx, defender.Defender(ctx))
+    monkeypatch.setattr(center, "_recheck_after_reboot", lambda host: None)
+    if interrupted:
+        async def stop_run(*args, **kwargs):
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(center, "_audit_run" if interrupted == "before_audit" else "_settle", stop_run)
+    now = defender._now()
+    monkeypatch.setattr(defender, "_now", lambda: now)
+    host = Host(id=ctx._host.id, name=ctx._host.name, address=ctx._host.address)
+    db_session.add(host)
+    await db_session.commit()
+    if not confirmed:
+        async def fail(*args, **kwargs):
+            return SimpleNamespace(exit_code=1, stdout="", stderr="Neustart abgelehnt")
+
+        ctx.exec.run = fail
+    try:
+        t0 = int(now.timestamp())
+        await reboots.observe({host.id: (t0, 10000)})
+        if interrupted:
+            with pytest.raises(asyncio.CancelledError):
+                await center._scheduled_reboot(ctx._host)
+        else:
+            result = await center._scheduled_reboot(ctx._host)
+            assert result.ok is confirmed
+        if interrupted == "before_audit":
+            assert ctx.rebooted
+            marker = await patching.load_baseline(ctx, host.id, patching.REBOOT_PENDING)
+            assert marker["confirmed_at"] is None
+        saved = confirmed and interrupted != "before_audit"
+        confirmations = await db_session.scalars(select(AuditEntry).where(
+            AuditEntry.target_id == host.id, AuditEntry.detail[reboots.PLANNED_REBOOT_AT].as_float().is_not(None),
+        ))
+        assert len(confirmations.all()) == int(saved)
+        now += timedelta(seconds=90)
+        await reboots.observe({host.id: (t0 + 90, 30)})
+        notices = (await db_session.scalars(select(Notification))).all()
+        assert len(notices) == (0 if saved else 1)
+        if saved:
+            await reboots.observe({host.id: (t0 + 120, 10)})
+            assert len((await db_session.scalars(select(Notification))).all()) == 1
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failed_writes", [1, 2])
 async def test_confirmed_reboot_survives_database_write_failures(update_job_modules, monkeypatch, failed_writes):
     from datetime import timedelta
@@ -3992,7 +4082,7 @@ async def test_rejected_reboot_unlocks_updates_after_a_database_write_failure(up
             failed = True
             raise OperationalError("Datenbank vorübergehend nicht verfügbar")
 
-    async def remote(host, command, timeout_s=60, *, terminal_controls=False):
+    async def remote(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         nonlocal dispatched
         if "shutdown -r" in command:
             dispatched += 1
@@ -4105,7 +4195,7 @@ async def test_docker_probe_preserves_a_reboot_scheduled_during_the_check(monkey
     probe_started, release_probe = asyncio.Event(), asyncio.Event()
     run = ctx.exec.run
 
-    async def run_with_docker_packages(host, command, timeout_s=60, *, terminal_controls=False):
+    async def run_with_docker_packages(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         if "@@pm" in command:
             assert terminal_controls
             status = DOCKER_STATUS.replace("@@reboot\nno", "@@reboot\nyes")
@@ -4128,7 +4218,7 @@ async def test_docker_probe_preserves_a_reboot_scheduled_during_the_check(monkey
             assert ok
             marked = await patching.load_baseline(ctx, host.id, patching.REBOOT_PENDING)
             if not has_status:
-                overview = await center.overview()
+                overview = await center.overview(show_output=True)
                 assert overview["hosts"][0]["status"] is None
                 assert overview["summary"]["checked"] == 0
             release_probe.set()
@@ -4321,7 +4411,7 @@ async def test_the_check_notes_docker_packages_and_whether_deck_runs_on_that_ser
     ctx._host = ctx._host.model_copy(update={"tags": []})
     status = {"text": APT_STATUS}
 
-    async def run(host, command, timeout_s=60, *, terminal_controls=False):
+    async def run(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         ctx.commands.append(command)
         if "docker inspect" in command:
             return SimpleNamespace(exit_code=0, stdout=probe, stderr="", duration_ms=1)
@@ -4342,7 +4432,7 @@ async def test_the_check_notes_docker_packages_and_whether_deck_runs_on_that_ser
     assert st["deck_host"] is deck_host
     assert sum("docker inspect" in c for c in ctx.commands) == 1
     # Die Seite liest es aus der Übersicht.
-    row = (await center.overview())["hosts"][0]
+    row = (await center.overview(show_output=True))["hosts"][0]
     assert (row["status"]["docker_packages"]["all"], row["status"]["deck_host"]) == (["containerd.io", "docker-ce"], deck_host)
 
     # Nach dem Einspielen ist nichts mehr offen: Die Angaben fallen weg.
@@ -4360,7 +4450,7 @@ async def test_a_server_marked_as_dashboard_host_needs_no_probe():
     ctx = _Ctx(sm)
     ctx._host = ctx._host.model_copy(update={"tags": ["dashboard"]})
 
-    async def run(host, command, timeout_s=60, *, terminal_controls=False):
+    async def run(host, command, timeout_s=60, *, terminal_controls=False, dedicated_connection=False):
         ctx.commands.append(command)
         return SimpleNamespace(exit_code=0, stdout=DOCKER_STATUS if "@@pm" in command else "", stderr="", duration_ms=5)
 
@@ -4376,7 +4466,7 @@ _HELPER_SCRIPT = Path(__file__).resolve().parents[2] / "extensions/shield/root-h
 
 def _refresh_awk(source: str) -> str:
     """Das awk-Programm aus dem apt-Zweig von `refresh-packages` bzw. `REFRESH_COMMAND`."""
-    m = re.search(r"awk -v failed=\"\$refresh_rc\" '([^']*)'", source)
+    m = re.search(r"""awk\s+-v\s+failed="\$(?:[a-zA-Z_]\w*|\{[a-zA-Z_]\w*\})"\s+'([^']*)'""", source)
     assert m, "awk-Programm im apt-Zweig nicht gefunden"
     return m.group(1)
 
@@ -4400,7 +4490,7 @@ def test_refresh_awk_program_keeps_errors_and_drops_progress(source, tmp_path):
                  "W: Some index files failed to download.", "E: Fehler", "Reading package lists..."]),
     ]:
         out = subprocess.run(["awk", "-v", f"failed={failed}", "-f", str(program)], input=sample, capture_output=True,
-                             text=True, timeout=10, check=False)
+                             text=True, timeout=10, check=False, env={**os.environ, "LC_ALL": "C"})
         assert out.returncode == 0 and not out.stderr, out.stderr
         assert out.stdout.splitlines() == expected
 

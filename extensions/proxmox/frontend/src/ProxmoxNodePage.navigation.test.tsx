@@ -23,12 +23,12 @@ const TASKS = [
   { ...TASK, upid: "UPID:pve2:1", type: "startall", type_label: "Alle Gäste gestartet", guest_id: null, guest_name: null, starttime: 1790000100 },
 ];
 
-function mockFetch() {
+function mockFetch(hosts: unknown[] = HOSTS, tasks: unknown[] = TASKS) {
   return vi.fn(async (input: RequestInfo | URL) => {
     const url = typeof input === "string" ? input : input.toString();
     const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status });
-    if (url.includes("/hosts?tag=proxmox")) return json(HOSTS);
-    if (url.includes("/ext/proxmox/tasks?")) return json({ tasks: TASKS, errors: [] });
+    if (url.includes("/ext/proxmox/hosts")) return json(hosts);
+    if (url.includes("/ext/proxmox/tasks?")) return json({ tasks, errors: [] });
     if (url.endsWith("/ext/proxmox/storage")) return json({ pools: [], errors: [] });
     if (url.endsWith("/ext/proxmox/updates")) return json({ nodes: [], errors: [] });
     if (url.endsWith("/ext/proxmox/connections")) return json([]);
@@ -57,6 +57,24 @@ afterEach(async () => {
 });
 
 describe("Proxmox-Knoten in der echten Kern-Shell", () => {
+  it("trennt Aufgaben für echte und Beispielgäste bei gleicher VMID", async () => {
+    const exampleHost = { ...HOSTS[1], id: "h-demo", display_name: "Beispielgast", metadata: { demo_fixture: "guest" } };
+    const exampleTask = { ...TASKS[0], upid: "UPID:demo:1", example: true, guest_name: "Beispielgast" };
+    vi.stubGlobal("fetch", mockFetch([...HOSTS, exampleHost], [...TASKS, exampleTask]));
+    renderInShell({ ...LINKS, "Aufgabenverlauf Beispielgast": "/ext/proxmox/nodes?host=h-demo&tasks=1" }, bundle);
+    await tasksShown(3);
+
+    click("Aufgabenverlauf docker");
+    await tasksShown(1);
+    expect(screen.getByTestId("task-UPID:pve2:2")).toBeInTheDocument();
+    expect(screen.queryByTestId("task-UPID:demo:1")).not.toBeInTheDocument();
+
+    click("Aufgabenverlauf Beispielgast");
+    await waitFor(() => expect(screen.getByTestId("task-UPID:demo:1")).toBeInTheDocument());
+    await tasksShown(1);
+    expect(screen.queryByTestId("task-UPID:pve2:2")).not.toBeInTheDocument();
+  });
+
   it("Link, Filter entfernen, derselbe Link erneut: der Verlauf ist wieder nur für diesen Gast", async () => {
     renderInShell(LINKS, bundle);
     await tasksShown(2);

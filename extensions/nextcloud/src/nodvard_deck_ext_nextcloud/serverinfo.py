@@ -108,7 +108,7 @@ async def fetch(
 ) -> dict[str, Any]:
     """Holt `ocs.data` der App; wirft nur `ServerInfoError`."""
     url = f"{base_url.rstrip('/')}{INFO_PATH}?{INFO_QUERY}"
-    headers = {"OCS-APIRequest": "true", "Accept": "application/json"}
+    headers = {"OCS-APIRequest": "true", "Accept": "application/json", "Accept-Encoding": "identity"}
     kwargs: dict[str, Any] = {}
     # Mit Token nur der Header, ohne Basic-Anmeldung. Basic geht bei der App nur für Admin-Konten, sonst 401.
     if token:
@@ -129,6 +129,16 @@ async def fetch(
                 status = response.status_code
                 if 300 <= status < 400:
                     problem = ServerInfoError(redirect_text(status))
+                elif status in (401, 403):
+                    problem = AuthFailed(AUTH_TEXT)
+                elif any(
+                    encoding.strip().lower() not in ("", "identity")
+                    for encoding in response.headers.get_list("content-encoding", split_commas=True)
+                ):
+                    problem = ServerInfoError(
+                        f"{UNEXPECTED_PREFIX}Sie ist komprimiert. Prüfe, ob Nextcloud oder ein vorgeschalteter Proxy "
+                        "die Komprimierung erzwingt."
+                    )
                 else:
                     body = await _read_limited(response, max_bytes)
                     return _interpret(status, body)
@@ -173,8 +183,6 @@ def _json(body: bytes) -> Any:
 
 def _interpret(status: int, body: bytes) -> dict[str, Any]:
     """Macht aus Statuscode und Körper der Antwort `ocs.data` oder wirft ein `ServerInfoError`."""
-    if status in (401, 403):
-        raise AuthFailed(AUTH_TEXT)
     # Eine abgeschaltete App antwortet mit 404 (OCS-Status 998).
     if status == 404:
         raise AppInactive(APP_INACTIVE_TEXT)

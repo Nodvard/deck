@@ -145,6 +145,19 @@ def test_action_registry_re_register_same_action_type_overwrites():
     assert len(reg.all_host_bound()) == 1
 
 
+def test_action_registry_rejects_another_extensions_action_type():
+    reg = ActionRegistry()
+    original = ActionSpec(
+        action_type="shell.exec", label="Befehl", permissions=["hosts.execute"], command_field="command",
+    )
+    reg.register("terminal", original)
+    with pytest.raises(ValueError, match="shell.exec"):
+        reg.register("other", _spec("shell.exec", host_bound=False))
+    assert reg.get("shell.exec") == ("terminal", original)
+    reg.clear_extension("other")
+    assert reg.get("shell.exec") == ("terminal", original)
+
+
 @pytest.mark.asyncio
 async def test_supervised_task_runs_plain_coroutine_once():
     ran = []

@@ -49,6 +49,7 @@
     {
       "label": "jellyfin-key:{name}",
       "x-secret-bound-to": ["base_url"],
+      "x-secret-vault-target-revision": true,
       "per_item": "connections",
       "title": "API-Schlüssel",
       "description": "In Jellyfin unter Dashboard → API-Schlüssel mit „+“ einen neuen Schlüssel anlegen (Name z. B. „Nodvard Deck“) und hier einfügen. Jellyfin kann Schlüssel nicht auf „nur lesen“ beschränken: Jeder Schlüssel hat Verwaltungsrechte. Nodvard Deck benutzt ihn ausschließlich zum Lesen; lösche den Schlüssel in Jellyfin, wenn du das Modul nicht mehr brauchst."

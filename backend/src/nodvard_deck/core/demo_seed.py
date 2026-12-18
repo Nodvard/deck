@@ -6,7 +6,7 @@ from __future__ import annotations
 import ipaddress
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -38,7 +38,7 @@ _GRID_COLS = 12
 # Die Server sind ohne Zugang angelegt: Alles, was sich per SSH verbindet (Verbindungsprüfung, Sammler, Hintergrundjobs
 # der Module), braucht einen hinterlegten Zugang und fasst Beispiel-Server daher nie an. Adressen nur aus dem
 # Dokumentationsbereich.
-_DEMO_HOSTS: list[dict[str, Any]] = [
+_ORIGINAL_DEMO_HOSTS: list[dict[str, Any]] = [
     {"name": "demo-nas", "display_name": "Beispiel-NAS", "address": "192.0.2.10", "status": "up",
      "tags": ["demo", "speicher"]},
     {"name": "demo-webserver", "display_name": "Beispiel-Webserver", "address": "192.0.2.11", "status": "up",
@@ -50,6 +50,21 @@ _DEMO_HOSTS: list[dict[str, Any]] = [
     {"name": "demo-testrechner", "display_name": "Beispiel-Testrechner", "address": "192.0.2.14", "status": "unknown",
      "tags": ["demo", "test"]},
 ]
+_ADDITIONAL_DEMO_HOSTS: list[dict[str, Any]] = [
+    {"name": "demo-lxc", "display_name": "Beispiel-LXC", "address": "192.0.2.15", "status": "up",
+     "tags": ["demo"]},
+    {"name": "demo-vm-aus", "display_name": "Beispiel-VM ausgeschaltet", "address": "192.0.2.16", "status": "down",
+     "tags": ["demo"]},
+    {"name": "demo-lxc-aus", "display_name": "Beispiel-LXC ausgeschaltet", "address": "192.0.2.17", "status": "down",
+     "tags": ["demo"]},
+    {"name": "demo-vorlage", "display_name": "Beispiel-Vorlage", "address": "192.0.2.18", "status": "down",
+     "tags": ["demo"]},
+    {"name": "demo-pi", "display_name": "Beispiel-Pi", "address": "192.0.2.19", "status": "up",
+     "tags": ["demo"]},
+    {"name": "demo-helfer-alt", "display_name": "Beispiel mit altem Hilfsskript", "address": "192.0.2.20", "status": "up",
+     "tags": ["demo"]},
+]
+_DEMO_HOSTS = _ORIGINAL_DEMO_HOSTS + _ADDITIONAL_DEMO_HOSTS
 
 # (Name, Adresse, Symbol, Gruppe, Beispiel-Server als Bezug oder None), die Reihenfolge ist die Position. Nur eigene
 # Apps (von Hand angelegte Links, sie gehören dem Kern); erkannte Apps kommen von einem Modul. Das Dashboard ruft die
@@ -148,26 +163,62 @@ def _is_still_demo(host: Host) -> bool:
 def clear_adopted_demo_metadata(host: Host) -> None:
     if not (host.host_metadata or {}).get("demo_fixture") or _is_still_demo(host):
         return
+    keys = {"power_state", "template"} if host.name in ("demo-vm-aus", "demo-lxc-aus", "demo-vorlage") else set()
     host.host_metadata = {
         key: value for key, value in host.host_metadata.items()
-        if key not in ("demo_fixture", "demo_parent", "demo_time")
+        if not key.startswith("demo_") and key not in keys
     }
 
 
-def _set_demo_fixture(host: Host, timestamp: int) -> None:
-    if host.name == "demo-heimserver":
-        host.kind = "hypervisor"
+def _demo_fixture(name: str, timestamp: int) -> tuple[str, dict[str, Any]]:
+    if name == "demo-heimserver":
+        kind = "hypervisor"
         fixture = {"demo_fixture": "node", "demo_time": timestamp}
-    elif host.name == "demo-webserver":
-        host.kind = "vm"
+    elif name == "demo-webserver":
+        kind = "vm"
         fixture = {"demo_fixture": "guest", "demo_parent": "demo-heimserver", "demo_time": timestamp}
     else:
-        return
-    host.host_metadata = {**(host.host_metadata or {}), **fixture}
+        kinds = {"demo-lxc": "lxc", "demo-vm-aus": "vm", "demo-lxc-aus": "lxc", "demo-vorlage": "vm"}
+        kind = kinds.get(name, "server")
+        fixture = {"demo_fixture": "guest" if name in kinds else "server", "demo_time": timestamp}
+        if name in kinds:
+            fixture["demo_parent"] = "demo-heimserver"
+    if name in ("demo-vm-aus", "demo-lxc-aus", "demo-vorlage"):
+        fixture.update(power_state="stopped", template=name == "demo-vorlage")
+    if name in ("demo-testrechner", "demo-helfer-alt"):
+        fixture["demo_helper"] = "missing" if name == "demo-testrechner" else "outdated"
+    notes = {
+        "demo-lxc": "LXC meldet CPU gesamt und je Kern, aber keinen eigenen Takt und keine Temperatur.",
+        "demo-lxc-aus": "Ausgeschalteter LXC: keine aktuelle Auslastung, kein Takt und keine Temperatur.",
+        "demo-webserver": "VM ohne durchgereichte Sensoren: Temperatur und Takt sind nicht verfügbar.",
+        "demo-testrechner": "Hilfsskript fehlt. Lesende Systemabfragen sind ohne Hilfsskript möglich.",
+        "demo-helfer-alt": "Hilfsskript ist veraltet. Lesende Systemabfragen sind weiterhin möglich.",
+        "demo-sicherung": "Server offline: aktuelle Auslastung und Laufzeit sind nicht abrufbar.",
+    }
+    if name in notes:
+        fixture["demo_note"] = notes[name]
+    return kind, fixture
 
 
-async def _upgrade_demo_hosts(session: AsyncSession) -> None:
-    host_ids = _ids(await _record(session), "host_ids")
+async def _create_demo_host(session: AsyncSession, spec: dict[str, Any], now: datetime) -> Host:
+    from ..services import hosts as hosts_service
+
+    kind, metadata = _demo_fixture(spec["name"], int(now.timestamp()))
+    host = await hosts_service.create_host(
+        session, name=spec["name"], display_name=spec["display_name"], address=spec["address"], tags=list(spec["tags"]),
+        kind=kind, metadata=metadata,
+    )
+    host.status = spec["status"]
+    if spec["status"] == "up":
+        host.last_seen_at = now
+    return host
+
+
+async def _upgrade_demo_hosts(session: AsyncSession, *, add_hosts: bool) -> None:
+    from ..services import settings as settings_service
+
+    record = await _record(session) or {}
+    host_ids = _ids(record, "host_ids")
     if not host_ids:
         return
     specs = {spec["name"]: spec for spec in _DEMO_HOSTS}
@@ -179,17 +230,32 @@ async def _upgrade_demo_hosts(session: AsyncSession) -> None:
             or host.kind is not None or host.credentials or "demo_fixture" in (host.host_metadata or {})
         ):
             continue
-        _set_demo_fixture(host, int(host.created_at.timestamp()))
+        host.kind, fixture = _demo_fixture(host.name, int(host.created_at.timestamp()))
+        host.host_metadata = {**(host.host_metadata or {}), **fixture}
+    # Der Merker enthält weiterhin die IDs gelöschter Server.
+    if add_hosts and not record.get("expanded_hosts") and len(host_ids) == len(_ORIGINAL_DEMO_HOSTS):
+        existing = (await session.execute(select(Host.name, Host.address))).all()
+        names = {name for name, _ in existing}
+        addresses = {address.strip() for _, address in existing}
+        now = utcnow()
+        for spec in _ADDITIONAL_DEMO_HOSTS:
+            if spec["name"] not in names and spec["address"] not in addresses:
+                host_ids.append((await _create_demo_host(session, spec, now)).id)
+        await settings_service.set_global(session, DEMO_SETTING_KEY, {**record, "host_ids": host_ids, "expanded_hosts": True})
     await session.flush()
 
 
 async def still_demo_host_ids(session: AsyncSession) -> set[str]:
     """IDs der Server, die noch erkennbar Beispiele sind, damit Hintergrundaufträge sich nie mit ihnen verbinden."""
+    return {h.id for h in await still_demo_hosts(session)}
+
+
+async def still_demo_hosts(session: AsyncSession) -> list[Host]:
     host_ids = _ids(await _record(session), "host_ids")
     if not host_ids:
-        return set()
+        return []
     rows = (await session.execute(select(Host).where(Host.id.in_(host_ids)))).scalars().unique()
-    return {h.id for h in rows if _is_still_demo(h)}
+    return [h for h in rows if _is_still_demo(h)]
 
 
 async def demo_status(session: AsyncSession) -> DemoStatus:
@@ -252,17 +318,19 @@ async def seed_demo_data(
     widgets: Sequence[tuple[str, Any]] = (),
     actor_type: str = "system",
     actor_id: str = "demo-mode",
+    upgrade_existing: bool = False,
 ) -> tuple[DemoStatus, bool]:
     """Legt die Beispieldaten an und gibt `(Status, neu angelegt)` zurück, bei echten Servern wirft es
     `DemoBlockedError`."""
     from ..services import custom_apps as custom_apps_service
     from ..services import dashboard as dashboard_service
-    from ..services import hosts as hosts_service
     from ..services import settings as settings_service
 
     current = await demo_status(session)
     if current.active:
-        await _upgrade_demo_hosts(session)
+        if upgrade_existing:
+            await _upgrade_demo_hosts(session, add_hosts=current.hosts > 0)
+            current = await demo_status(session)
         return current, False
 
     if (await session.execute(select(Host.id).limit(1))).first() is not None:
@@ -278,14 +346,7 @@ async def seed_demo_data(
     host_ids: dict[str, str] = {}
     now = utcnow()
     for spec in _DEMO_HOSTS:
-        host = await hosts_service.create_host(
-            session, name=spec["name"], display_name=spec["display_name"], address=spec["address"],
-            tags=list(spec["tags"]),
-        )
-        host.status = spec["status"]
-        _set_demo_fixture(host, int(now.timestamp()))
-        if spec["status"] == "up":
-            host.last_seen_at = now
+        host = await _create_demo_host(session, spec, now)
         host_ids[spec["name"]] = host.id
     await session.flush()
 
@@ -331,7 +392,7 @@ async def seed_demo_data(
         session, DEMO_SETTING_KEY,
         {
             "host_ids": list(host_ids.values()), "notification_ids": notification_ids, "app_ids": app_ids,
-            "layout": layout_backup, "created_at": now.isoformat(),
+            "layout": layout_backup, "created_at": now.isoformat(), "expanded_hosts": True,
         },
         updated_by_user_id=user_id,
     )

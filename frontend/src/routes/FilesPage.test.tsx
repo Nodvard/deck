@@ -1,4 +1,5 @@
 import { act, fireEvent, render as renderPlain, screen, waitFor, within } from "@testing-library/react";
+import { useEffect } from "react";
 import type { ReactElement } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -19,7 +20,11 @@ function render(ui: ReactElement, initialEntry = "/files") {
 const wsHandlers = new Map<string, (payload: unknown) => void>();
 vi.mock("../lib/ws", () => ({
   useWsSubscription: (channel: string | null | undefined, handler: (payload: unknown) => void) => {
-    if (channel) wsHandlers.set(channel, handler);
+    useEffect(() => {
+      if (!channel) return;
+      wsHandlers.set(channel, handler);
+      return () => { wsHandlers.delete(channel); };
+    }, [channel]);
   },
 }));
 
@@ -59,6 +64,7 @@ let powerRoot: unknown[] = POWER_ROOT;
 let mkdirCalls: unknown[];
 let renameCalls: unknown[];
 let removeCalls: unknown[];
+let transferCount: number;
 
 function mockFetch(onTransfer?: (body: unknown) => void) {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -80,7 +86,7 @@ function mockFetch(onTransfer?: (body: unknown) => void) {
     if (url.endsWith("/api/v1/files/transfer") && method === "POST") {
       const body = JSON.parse(init!.body as string);
       onTransfer?.(body);
-      return new Response(JSON.stringify({ run_id: "run-1" }), { status: 200 });
+      return new Response(JSON.stringify({ run_id: `run-${++transferCount}` }), { status: 200 });
     }
     if (url.endsWith("/api/v1/files/ssh-sftp%3Apve2/mkdir") && method === "POST") {
       mkdirCalls.push(JSON.parse(init!.body as string));
@@ -99,16 +105,63 @@ function mockFetch(onTransfer?: (body: unknown) => void) {
 }
 
 beforeEach(() => {
-  useAuthStore.setState({ accessToken: "tok", user: null, status: "authenticated", mfaToken: null });
+  useAuthStore.setState({
+    accessToken: "tok", status: "authenticated", mfaToken: null,
+    user: { id: "owner", username: "test", display_name: null, email: null, is_owner: false, locale: "de", permissions: [] },
+  });
   useDialogsStore.setState({ confirmPending: null, promptPending: null });
   mkdirCalls = [];
   renameCalls = [];
   removeCalls = [];
+  transferCount = 0;
   powerRoot = POWER_ROOT;
   wsHandlers.clear();
 });
 
 describe("FilesPage Suche", () => {
+  it("sendet während einer Suche weder per Klick noch per Enter eine zweite Anfrage", async () => {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { finish = resolve; });
+    const fallback = mockFetch();
+    const search = vi.fn(() => pending);
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).includes("/files/search/page") ? search() : fallback(input, init));
+    render(<FilesPage />);
+    await screen.findByText("⠿ notes.txt", {}, { timeout: 5000 });
+    const input = screen.getByLabelText("Suchbegriff");
+    const button = screen.getByRole("button", { name: "Suchen" });
+    fireEvent.change(input, { target: { value: "notes" } });
+    fireEvent.click(button);
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.click(button);
+    expect(search).toHaveBeenCalledTimes(1);
+    await act(async () => finish(Response.json({ items: [], total: 0 })));
+    expect(button).toBeEnabled();
+  });
+
+  it.each([[], [{ source_id: "nextcloud", entry: POWER_ROOT[0] }]].map((hits) => ({ hits })))(
+    "kennzeichnet unvollständige Suchergebnisse ($hits.length Treffer)",
+    async ({ hits }) => {
+      const fallback = mockFetch();
+      vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+        String(input).includes("/files/search/page")
+          ? Promise.resolve(Response.json({ items: hits, total: hits.length, failed_sources: ["nextcloud"] }))
+          : fallback(input, init),
+      );
+      render(<FilesPage />);
+      const input = await screen.findByRole("textbox", { name: "Suchbegriff" }, { timeout: 5000 });
+      fireEvent.change(input, { target: { value: "notes" } });
+      fireEvent.click(screen.getByRole("button", { name: "Suchen" }));
+
+      expect(await screen.findByText(
+        "Die Suche ist unvollständig. Mindestens eine Ordnerliste oder ein Dateiinhalt konnte nicht gelesen werden.",
+        {}, { timeout: 5000 },
+      )).toBeInTheDocument();
+      expect(screen.queryByText("Keine Treffer.")).toBeNull();
+      if (hits.length) expect(screen.getByText("/notes.txt")).toBeInTheDocument();
+    },
+  );
+
   it("zeigt keine verspäteten Treffer nach einer leeren Suche", async () => {
     let resolveSearch!: (response: Response) => void;
     const pending = new Promise<Response>((resolve) => { resolveSearch = resolve; });
@@ -126,12 +179,40 @@ describe("FilesPage Suche", () => {
     fireEvent.keyDown(input, { key: "Enter" });
 
     await act(async () => {
-      resolveSearch(new Response(JSON.stringify([{ source_id: "nextcloud", entry: POWER_ROOT[0] }])));
+      resolveSearch(Response.json({ items: [{ source_id: "nextcloud", entry: POWER_ROOT[0] }], next_cursor: null, total: 1 }));
       await pending;
     });
     expect(screen.getByRole("alert")).toHaveTextContent("Bitte einen Suchbegriff eingeben.");
     expect(screen.queryByText(/Suchergebnisse für/)).toBeNull();
     expect(fetchMock.mock.calls.filter(([url]) => String(url).includes("/files/search"))).toHaveLength(1);
+  });
+
+  it("startet nach einer laufenden Anfrage die zuletzt mit Enter abgeschickte Suche", async () => {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { finish = resolve; });
+    const fallback = mockFetch();
+    const queries: string[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://deck");
+      if (!url.pathname.endsWith("/files/search/page")) return fallback(input, init);
+      const query = url.searchParams.get("q")!;
+      queries.push(query);
+      if (query === "alt") return pending;
+      const entry = { ...POWER_ROOT[0], name: "aktuell.pdf", path: "/aktuell.pdf" };
+      return Response.json({ items: [{ source_id: "nextcloud", entry }], total: 1 });
+    });
+    render(<FilesPage />);
+    await screen.findByRole("button", { name: "docs" });
+    const input = screen.getByLabelText("Suchbegriff");
+    for (const value of ["alt", "dazwischen", "aktuell"]) {
+      fireEvent.change(input, { target: { value } });
+      fireEvent.keyDown(input, { key: "Enter" });
+    }
+    expect(queries).toEqual(["alt"]);
+    await act(async () => finish(Response.json({ items: [{ source_id: "nextcloud", entry: POWER_ROOT[0] }], total: 1 })));
+    expect(queries).toEqual(["alt", "aktuell"]);
+    expect(await screen.findByText("/aktuell.pdf")).toBeInTheDocument();
+    expect(screen.queryByText("/notes.txt")).not.toBeInTheDocument();
   });
 
   it.each([
@@ -160,8 +241,8 @@ describe("FilesPage Suche", () => {
   it.each(["", "   "])("zeigt frühere Treffer nicht für die leere Eingabe %j", async (value) => {
     const fallback = mockFetch();
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).includes("/files/search?q=notes")) {
-        return new Response(JSON.stringify([{ source_id: "nextcloud", entry: POWER_ROOT[0] }]));
+      if (String(input).includes("/files/search/page?q=notes")) {
+        return Response.json({ items: [{ source_id: "nextcloud", entry: POWER_ROOT[0] }], next_cursor: null, total: 1 });
       }
       return fallback(input, init);
     });
@@ -564,6 +645,87 @@ describe("FilesPage Zielordner-Dialog", () => {
     return screen.findByRole("dialog");
   }
 
+  async function moveToDocs() {
+    const dialog = await openPickerFor("notes.txt");
+    fireEvent.click(await within(dialog).findByRole("button", { name: "docs" }));
+    fireEvent.click(within(dialog).getByLabelText("Verschieben"));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Hierher verschieben" }));
+  }
+
+  it.each(["Quelle", "Ordner"])("behält die aktuelle Liste bei, wenn sich während des Verschiebens %s ändert", async (changed) => {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { finish = resolve; });
+    const fallback = mockFetch();
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/rename")) return pending;
+      if (url.includes("/list?path=%2Fdocs")) return Promise.resolve(Response.json({ items: [] }));
+      return fallback(input, init);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<FilesPage />);
+    await moveToDocs();
+    await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/rename"))).toBe(true));
+    if (changed === "Quelle") {
+      fireEvent.click(screen.getByRole("button", { name: "Nextcloud" }));
+    } else {
+      fireEvent.click(screen.getByRole("button", { name: "docs" }));
+    }
+    await screen.findByText("Leer.");
+    finish(Response.json({}));
+    await screen.findByText("'notes.txt' verschoben.");
+    expect(await screen.findByText("Leer.")).toBeInTheDocument();
+    expect(screen.queryByText("⠿ notes.txt")).toBeNull();
+    expect(removeCalls).toEqual([]);
+  });
+
+  it.each([
+    ["gleiche Anmeldung", true, false],
+    ["neue Anmeldung desselben Kontos", false, false],
+    ["anderes Konto", false, true],
+  ])("wiederholt Verschieben nach 401 nur in derselben Anmeldung (%s)", async (_case, sameSession, differentUser) => {
+    const fallback = mockFetch();
+    const bearerTokens: (string | null)[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/rename")) {
+        bearerTokens.push(new Headers(init?.headers).get("Authorization"));
+        return bearerTokens.length === 1 ? Response.json({}, { status: 401 }) : Response.json({});
+      }
+      if (url.endsWith("/auth/refresh")) {
+        const user = useAuthStore.getState().user!;
+        return Response.json({
+          access_token: "tok-neu",
+          user: { ...user, id: differentUser ? "anderes-konto" : user.id },
+          same_session: sameSession,
+        });
+      }
+      return fallback(input, init);
+    });
+    render(<FilesPage />);
+    await moveToDocs();
+    await waitFor(() => expect(useAuthStore.getState().accessToken).toBe("tok-neu"));
+    if (sameSession) await screen.findByText("'notes.txt' verschoben.");
+    expect(bearerTokens).toEqual(sameSession ? ["Bearer tok", "Bearer tok-neu"] : ["Bearer tok"]);
+    expect(removeCalls).toEqual([]);
+  });
+
+  it("verfolgt zwei Transfers bis zum jeweiligen Abschluss", async () => {
+    vi.stubGlobal("fetch", mockFetch());
+    render(<FilesPage />);
+    for (const id of ["run-1", "run-2"]) {
+      const dialog = await openPickerFor("notes.txt");
+      fireEvent.click(within(dialog).getByRole("button", { name: "Nextcloud" }));
+      fireEvent.click(within(dialog).getByRole("button", { name: "Hierher kopieren" }));
+      await waitFor(() => expect(wsHandlers.has(`runs.${id}`)).toBe(true));
+    }
+    expect([...wsHandlers.keys()]).toEqual(["runs.run-1", "runs.run-2"]);
+    for (const id of ["run-2", "run-1"]) {
+      act(() => wsHandlers.get(`runs.${id}`)!({ status: "succeeded", bytes: 42 }));
+      await waitFor(() => expect(wsHandlers.has(`runs.${id}`)).toBe(false));
+    }
+  });
+
   it("Kopieren nach …: Quelle wählen, in einen Unterordner navigieren, dorthin kopieren", async () => {
     let transferBody: unknown = null;
     vi.stubGlobal("fetch", mockFetch((body) => (transferBody = body)));
@@ -581,73 +743,60 @@ describe("FilesPage Zielordner-Dialog", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("Verschieben löscht das Original erst NACH erfolgreichem Transfer", async () => {
+  it.each([42, null])("verschiebt in derselben Quelle mit einem einzigen Umbenennen (Größe %s)", async (size) => {
+    powerRoot = [{ ...POWER_ROOT[0], size }, POWER_ROOT[1]];
     let transferBody: unknown = null;
     vi.stubGlobal("fetch", mockFetch((body) => (transferBody = body)));
     render(<FilesPage />);
-
-    const dialog = await openPickerFor("notes.txt");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Nextcloud" }));
-    fireEvent.click(within(dialog).getByLabelText("Verschieben (Original danach löschen)"));
-    fireEvent.click(within(dialog).getByRole("button", { name: "Hierher verschieben" }));
-
-    await waitFor(() => expect(transferBody).toEqual({
-      from: { source: "ssh-sftp:pve2", path: "/notes.txt" },
-      to: { source: "nextcloud", path: "/notes.txt" },
-    }));
+    await moveToDocs();
+    await screen.findByText("'notes.txt' verschoben.");
+    expect(renameCalls).toEqual([{ src: "/notes.txt", dst: "/docs/notes.txt" }]);
+    expect(transferBody).toBeNull();
     expect(removeCalls).toEqual([]);
-
-    await waitFor(() => expect(wsHandlers.has("runs.run-1")).toBe(true));
-    act(() => wsHandlers.get("runs.run-1")!({ status: "succeeded", bytes: 42 }));
-    await waitFor(() => expect(removeCalls).toEqual([{ path: "/notes.txt", recursive: false }]));
-    expect(await screen.findByText(/'notes.txt' verschoben/)).toBeInTheDocument();
   });
 
-  it("Verschieben löscht das Original nicht, wenn weniger Bytes ankamen als die Quelle hat", async () => {
-    vi.stubGlobal("fetch", mockFetch());
+  it("zeigt einen Zielkonflikt beim Verschieben und versucht kein Kopieren oder Löschen", async () => {
+    const fallback = mockFetch();
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith("/rename")
+      ? Promise.resolve(Response.json({ detail: "Am Ziel liegt bereits eine Datei." }, { status: 409 }))
+      : fallback(input, init));
+    vi.stubGlobal("fetch", fetchMock);
     render(<FilesPage />);
-
-    const dialog = await openPickerFor("notes.txt");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Nextcloud" }));
-    fireEvent.click(within(dialog).getByLabelText("Verschieben (Original danach löschen)"));
-    fireEvent.click(within(dialog).getByRole("button", { name: "Hierher verschieben" }));
-
-    await waitFor(() => expect(wsHandlers.has("runs.run-1")).toBe(true));
-    act(() => wsHandlers.get("runs.run-1")!({ status: "succeeded", bytes: 0 }));
-    expect(await screen.findByText(/das Original bleibt/)).toBeInTheDocument();
+    await moveToDocs();
+    await screen.findByText("Fehler: Am Ziel liegt bereits eine Datei.");
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/transfer"))).toBe(false);
     expect(removeCalls).toEqual([]);
   });
 
-  it("Verschieben löscht das Original nicht, wenn die Größe der Quelle unbekannt war", async () => {
-    powerRoot = [{ name: "notes.txt", path: "/notes.txt", is_dir: false, size: null, modified_at: null, mime: null }];
-    vi.stubGlobal("fetch", mockFetch());
-    render(<FilesPage />);
-
-    const dialog = await openPickerFor("notes.txt");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Nextcloud" }));
-    fireEvent.click(within(dialog).getByLabelText("Verschieben (Original danach löschen)"));
-    fireEvent.click(within(dialog).getByRole("button", { name: "Hierher verschieben" }));
-
-    await waitFor(() => expect(wsHandlers.has("runs.run-1")).toBe(true));
-    act(() => wsHandlers.get("runs.run-1")!({ status: "succeeded", bytes: 42 }));
-    expect(await screen.findByText(/Größe der Quelle war nicht bekannt/)).toBeInTheDocument();
-    expect(removeCalls).toEqual([]);
-  });
-
-  it("Verschieben ohne Erfolg lässt das Original stehen", async () => {
-    vi.stubGlobal("fetch", mockFetch());
-    render(<FilesPage />);
-
-    const dialog = await openPickerFor("notes.txt");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Nextcloud" }));
-    fireEvent.click(within(dialog).getByLabelText("Verschieben (Original danach löschen)"));
-    fireEvent.click(within(dialog).getByRole("button", { name: "Hierher verschieben" }));
-
-    await waitFor(() => expect(wsHandlers.has("runs.run-1")).toBe(true));
-    act(() => wsHandlers.get("runs.run-1")!({ status: "failed", error: "Kein Platz" }));
-    expect(await screen.findByText(/Transfer fehlgeschlagen: Kein Platz/)).toBeInTheDocument();
-    expect(removeCalls).toEqual([]);
-  });
+  it.each(["Quelle ersetzt", "Ziel überschrieben", "Transfer fehlgeschlagen"])(
+    "behält die Datei bei verschiedenen Quellen (%s)", async (scenario) => {
+      powerRoot = [{ ...POWER_ROOT[0], size: 3 }, POWER_ROOT[1]];
+      const files = new Map([["Quelle", "abc"], ["Ziel", ""]]);
+      const fallback = mockFetch();
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith("/remove")) files.delete("Quelle");
+        if (String(input).endsWith("/transfer")) files.set("Ziel", files.get("Quelle")!);
+        return fallback(input, init);
+      });
+      render(<FilesPage />);
+      const dialog = await openPickerFor("notes.txt");
+      fireEvent.click(within(dialog).getByLabelText("Verschieben"));
+      fireEvent.click(within(dialog).getByRole("button", { name: "Nextcloud" }));
+      expect(within(dialog).queryByLabelText("Verschieben")).toBeNull();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Hierher kopieren" }));
+      await waitFor(() => expect(wsHandlers.has("runs.run-1")).toBe(true));
+      if (scenario === "Quelle ersetzt") files.set("Quelle", "neu");
+      if (scenario === "Ziel überschrieben") files.set("Ziel", "xyz");
+      const failed = scenario === "Transfer fehlgeschlagen";
+      act(() => wsHandlers.get("runs.run-1")!(failed
+        ? { status: "failed", error: "Kein Platz" }
+        : { status: "succeeded", bytes: 3 }));
+      await screen.findByText(failed ? "Transfer fehlgeschlagen: Kein Platz" : "'notes.txt' kopiert (3 B).");
+      expect(files.get("Quelle")).toBe(scenario === "Quelle ersetzt" ? "neu" : "abc");
+      expect(files.get("Ziel")).toBe(scenario === "Ziel überschrieben" ? "xyz" : "abc");
+      expect(removeCalls).toEqual([]);
+    },
+  );
 
   it("legt im Dialog einen neuen Zielordner an und wechselt hinein", async () => {
     vi.stubGlobal("fetch", mockFetch());
@@ -660,6 +809,25 @@ describe("FilesPage Zielordner-Dialog", () => {
 
     await waitFor(() => expect(mkdirCalls).toEqual([{ path: "/Archiv" }]));
     await waitFor(() => expect(within(dialog).getByText(/· \/Archiv\/notes\.txt/)).toBeInTheDocument());
+  });
+
+  it("wechselt bei einer verspäteten Ordneranlage nicht in einen anderen Zielpfad", async () => {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { finish = resolve; });
+    const fallback = mockFetch();
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).endsWith("/mkdir") ? pending : fallback(input, init),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    render(<FilesPage />);
+    const dialog = await openPickerFor("notes.txt");
+    fireEvent.click(within(dialog).getByRole("button", { name: "+ Neuer Ordner hier" }));
+    fireEvent.change(within(dialog).getByLabelText("Name des neuen Ordners"), { target: { value: "Archiv" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Anlegen" }));
+    await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/mkdir"))).toBe(true));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Nextcloud" }));
+    await act(async () => { finish(Response.json({})); await pending; });
+    expect(within(dialog).getByText("Ziel: Nextcloud · /notes.txt")).toBeInTheDocument();
   });
 });
 
@@ -840,7 +1008,7 @@ describe("FilesPage bei abgelaufener Anmeldung", () => {
     }));
   }
 
-  const refreshOk = () => new Response(JSON.stringify({ access_token: "tok-neu", user: USER }), { status: 200 });
+  const refreshOk = () => Response.json({ access_token: "tok-neu", user: USER, same_session: true });
 
   beforeEach(() => {
     refreshCalls = 0;
@@ -1100,4 +1268,153 @@ describe("FilesPage verspätete Listen", () => {
     expect(screen.queryByText("⠿ notes.txt")).not.toBeInTheDocument();
     expect(screen.queryAllByRole("button", { name: "Löschen" })).toHaveLength(0);
   });
+});
+
+it("lädt 100.000 Dateien über die normale Dateiseite bis zum Ende", async () => {
+  const requests: number[] = [];
+  const source = { source_id: "gross", label: "Großer Ordner", icon: "folder", caps: { write: false, rename: false, remove: false, mkdir: false, search: false, range_read: false } };
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), "http://deck");
+    if (url.pathname.endsWith("/files/sources")) return Response.json([source]);
+    if (url.pathname.endsWith("/files/gross/list")) {
+      const offset = Number(url.searchParams.get("cursor") ?? 0);
+      requests.push(offset);
+      const items = Array.from({ length: 500 }, (_, i) => ({ name: `f${String(offset + i).padStart(6, "0")}.bin`, path: `/f${String(offset + i).padStart(6, "0")}.bin`, is_dir: false, size: 1 }));
+      return Response.json({ items, next_cursor: offset + 500 < 100_000 ? String(offset + 500) : null, total: 100_000 });
+    }
+    throw new Error(url.href);
+  }));
+  render(<FilesPage />);
+  await screen.findByText(/500 von 100000 Einträgen geladen/);
+  const seen = new Set<string>();
+  const table = screen.getByRole("table");
+  const next = screen.getByRole("button", { name: "Weitere laden" });
+  for (let offset = 0; offset < 100_000; offset += 500) {
+    await waitFor(() => expect(table.querySelector("tbody tr td")?.textContent).toContain(`f${String(offset).padStart(6, "0")}.bin`));
+    const rows = table.querySelectorAll("tbody tr");
+    expect(rows.length).toBe(500);
+    rows.forEach((row) => seen.add(row.firstElementChild!.textContent!));
+    if (offset + 500 < 100_000) await act(async () => { fireEvent.click(next); });
+  }
+  expect(seen.size).toBe(100_000);
+  expect(requests).toEqual(Array.from({ length: 200 }, (_, i) => i * 500));
+  expect(screen.getByText(/100000 von 100000 Einträgen geladen. Noch 0 nicht geladen/)).toBeInTheDocument();
+  expect(screen.getByText("Anzeige: Einträge 99501 bis 100000.")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Weitere laden" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Vorherige Einträge" }));
+  expect(screen.getByText("⠿ f099000.bin")).toBeInTheDocument();
+}, 180000);
+
+it("zeigt alle 100.000 Suchtreffer über Weitere laden", async () => {
+  const fallback = mockFetch();
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), "http://deck");
+    if (!url.pathname.endsWith("/files/search/page")) return fallback(input, init);
+    const offset = Number(url.searchParams.get("cursor") ?? 0);
+    return Response.json({
+      items: Array.from({ length: 500 }, (_, i) => ({ source_id: "nextcloud", entry: { name: `treffer${offset + i}`, path: `/treffer${offset + i}`, is_dir: false } })),
+      next_cursor: offset + 500 < 100_000 ? String(offset + 500) : null, total: 100_000,
+    });
+  }));
+  render(<FilesPage />);
+  await screen.findByRole("button", { name: "docs" });
+  fireEvent.change(screen.getByLabelText("Suchbegriff"), { target: { value: "treffer" } });
+  fireEvent.click(screen.getByRole("button", { name: "Suchen" }));
+  await screen.findByText(/500 von 100000 Treffern/);
+  const seen = new Set<string>();
+  const list = screen.getByText(`Suchergebnisse für 'treffer'`).parentElement!.nextElementSibling!;
+  const next = screen.getByRole("button", { name: "Weitere Treffer laden" });
+  for (let offset = 0; offset < 100_000; offset += 500) {
+    await waitFor(() => expect(list.firstElementChild?.textContent).toBe(`nextcloud /treffer${offset}`));
+    expect(list.children.length).toBe(500);
+    Array.from(list.children).forEach((item) => seen.add(item.textContent!));
+    if (offset + 500 < 100_000) await act(async () => { fireEvent.click(next); });
+  }
+  expect(seen.size).toBe(100_000);
+  expect(screen.getByText(/100000 von 100000 Treffern geladen. Noch 0 nicht geladen/)).toBeInTheDocument();
+  expect(screen.getByText("Anzeige: Treffer 99501 bis 100000.")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Weitere Treffer laden" })).toBeNull();
+}, 180000);
+
+it("lädt den Ordner nach einer abgelaufenen Fortsetzung neu", async () => {
+  const fallback = mockFetch();
+  const cursors: (string | null)[] = [];
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), "http://deck");
+    if (!url.pathname.endsWith("/files/ssh-sftp%3Apve2/list")) return fallback(input, init);
+    const cursor = url.searchParams.get("cursor");
+    cursors.push(cursor);
+    if (cursor) return Response.json({ detail: "Fortsetzung abgelaufen" }, { status: 400 });
+    if (cursors.length === 1) return Response.json({ items: [POWER_ROOT[0]], next_cursor: "alt", total: 2 });
+    return Response.json({ items: [{ ...POWER_ROOT[0], name: "neu.txt", path: "/neu.txt" }], total: 1 });
+  });
+  render(<FilesPage />);
+  fireEvent.click(await screen.findByRole("button", { name: "Weitere laden" }));
+  expect(await screen.findByText("⠿ neu.txt")).toBeInTheDocument();
+  expect(screen.queryByText("⠿ notes.txt")).toBeNull();
+  expect(cursors).toEqual([null, "alt", null]);
+});
+
+it("behält geladene Dateien bei einem Seitenfehler und setzt kleine Seiten fort", async () => {
+  const fallback = mockFetch();
+  let moreCalls = 0;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), "http://deck");
+    if (!url.pathname.endsWith("/files/ssh-sftp%3Apve2/list")) return fallback(input, init);
+    if (!url.searchParams.has("cursor")) return Response.json({ items: [POWER_ROOT[0]], next_cursor: "weiter", total: 2 });
+    moreCalls++;
+    return moreCalls === 1 ? Response.json({ detail: "Verbindung weg" }, { status: 502 }) : Response.json({ items: [{ ...POWER_ROOT[0], name: "zweite.txt", path: "/zweite.txt" }], next_cursor: null, total: 2 });
+  }));
+  render(<FilesPage />);
+  await screen.findByText(/1 von 2 Einträgen/);
+  fireEvent.click(screen.getByRole("button", { name: "Weitere laden" }));
+  expect(await screen.findByText(/Verbindung weg/)).toBeInTheDocument();
+  expect(screen.getByText("⠿ notes.txt")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Weitere laden" }));
+  expect(await screen.findByText("⠿ zweite.txt")).toBeInTheDocument();
+  expect(screen.getByText("⠿ notes.txt")).toBeInTheDocument();
+  expect(screen.getByText(/2 von 2 Einträgen geladen. Noch 0/)).toBeInTheDocument();
+  expect(moreCalls).toBe(2);
+});
+
+it.each(["Quellenauswahl", "Schließen"])("verwirft eine laufende Suchseite nach %s", async (action) => {
+  const fallback = mockFetch();
+  let finish!: (response: Response) => void;
+  const held = new Promise<Response>((resolve) => { finish = resolve; });
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), "http://deck");
+    if (!url.pathname.endsWith("/files/search/page")) return fallback(input, init);
+    if (url.searchParams.has("cursor")) return held;
+    return Response.json({ items: [], next_cursor: "weiter", total: 1 });
+  }));
+  render(<FilesPage />);
+  await screen.findByRole("button", { name: "docs" });
+  fireEvent.change(screen.getByLabelText("Suchbegriff"), { target: { value: "treffer" } });
+  fireEvent.click(screen.getByRole("button", { name: "Suchen" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Weitere Treffer laden" }));
+  fireEvent.click(screen.getByRole("button", { name: action === "Schließen" ? "schließen" : "Nextcloud" }));
+  await act(async () => finish(Response.json({ items: [{ source_id: "nextcloud", entry: POWER_ROOT[0] }], total: 1 })));
+  expect(screen.queryByText("Suchergebnisse für 'treffer'")).not.toBeInTheDocument();
+});
+
+it("entfernt den Suchseitenfehler nach erfolgreichem Nachladen", async () => {
+  const fallback = mockFetch();
+  let attempts = 0;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), "http://deck");
+    if (!url.pathname.endsWith("/files/search/page")) return fallback(input, init);
+    if (!url.searchParams.has("cursor")) return Response.json({ items: [], next_cursor: "weiter", total: 1 });
+    if (++attempts === 1) return Response.json({ detail: "Verbindung weg" }, { status: 502 });
+    return Response.json({ items: [{ source_id: "nextcloud", entry: POWER_ROOT[0] }], total: 1 });
+  }));
+  render(<FilesPage />);
+  await screen.findByRole("button", { name: "docs" });
+  fireEvent.change(screen.getByLabelText("Suchbegriff"), { target: { value: "treffer" } });
+  fireEvent.click(screen.getByRole("button", { name: "Suchen" }));
+  const more = await screen.findByRole("button", { name: "Weitere Treffer laden" });
+  fireEvent.click(more);
+  expect(await screen.findByText(/Verbindung weg/)).toBeInTheDocument();
+  fireEvent.click(more);
+  await screen.findByText(/1 von 1 Treffern/);
+  expect(screen.queryByText(/Verbindung weg/)).not.toBeInTheDocument();
 });

@@ -12,10 +12,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import httpx
+import logging
+
 import pytest
 from fastapi import FastAPI
 from nodvard_sdk import ActionRequest, Actor, GateDecision, GateOutcome, Host, Risk
 from nodvard_sdk.actions import ActionStatus
+
+from extension_test_support import enable_module
 
 EXT_DIR = Path(__file__).resolve().parents[2] / "extensions" / "system"
 UNITS = ["lxcfs.service", "pve-cluster.service", "pveproxy.service", "pvedaemon.service"]
@@ -34,7 +38,23 @@ def system_ext(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_health_widget_shares_one_refresh(system_ext):
+async def test_partial_provider_updates_keep_names_and_coverage(system_ext):
+    from nodvard_deck_ext_system import apply_provider_updates
+
+    class Packages(list):
+        note = "Unvollständig, 1 von 10000 Paketen"
+
+    provider = SimpleNamespace(provider_id="proxmox", host_updates=AsyncMock(return_value=Packages(["paket"])))
+    ctx = SimpleNamespace(capabilities=SimpleNamespace(query=AsyncMock(return_value=[provider])))
+    host = SimpleNamespace(provider_ext_id="proxmox", provider_ref="lab/node/pve")
+    info = {"updates": []}
+    await apply_provider_updates(ctx, host, info)
+    assert info["updates"] == [{"package": "paket", "security": False}]
+    assert info["updates_error"] == "Unvollständig, 1 von 10000 Paketen"
+
+
+@pytest.mark.asyncio
+async def test_health_widget_shares_one_refresh(system_ext, tmp_path):
     host = Host(
         id="pve", name="pve", display_name="Proxmox", address="192.0.2.10",
         provider_ext_id="proxmox", provider_ref="lab/node/pve",
@@ -67,6 +87,8 @@ async def test_health_widget_shares_one_refresh(system_ext):
         capabilities=SimpleNamespace(provide=lambda _provider: None, query=AsyncMock(return_value=[provider])),
         actions=SimpleNamespace(register=lambda _spec: None),
         scheduler=SimpleNamespace(register_job=AsyncMock()),
+        data_dir=tmp_path,
+        logger=logging.getLogger("test"),
         settings=SimpleNamespace(get=AsyncMock(return_value={})),
         ui=Mock(),
     )
@@ -174,7 +196,7 @@ async def test_info_keeps_proxmox_services_without_restart(client, db_session, t
     login = await client.post("/api/v1/auth/login", json={"username": "owner1", "password": "correct-horse-battery"})
     assert login.status_code == 200, login.text
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
-    enabled = await client.post("/api/v1/extensions/system/enable", headers=headers)
+    enabled = await enable_module(client, "/api/v1/extensions/system/enable", headers=headers)
     assert enabled.status_code == 200, enabled.text
     created = await client.post("/api/v1/hosts", json={"name": "pve", "address": "192.0.2.10"}, headers=headers)
     assert created.status_code == 201, created.text

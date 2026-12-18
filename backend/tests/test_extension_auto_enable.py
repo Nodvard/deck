@@ -1,10 +1,9 @@
-"""Erste Schritte: Das Modul Terminal schaltet sich ein, sobald ein Server einen SSH-Zugang
-bekommt -- aber nur, solange niemand es je bewusst ein- oder ausgeschaltet hat. Der Kern kennt
-die Erweiterung nicht beim Namen, sondern liest `enable_on` im Manifest."""
+"""Automatisches Einschalten verlangt bestätigte Rechte und einen passenden Anlass im Manifest."""
 
 from __future__ import annotations
 
 import asyncio
+import shutil
 import sys
 from pathlib import Path
 
@@ -13,6 +12,8 @@ from sqlalchemy import select
 
 from nodvard_deck.models import Setting
 from nodvard_deck.services import extensions as extensions_service
+
+from extension_test_support import enable_module
 
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 GENERATE = "/api/v1/hosts/{}/credentials/generate-key"
@@ -35,12 +36,86 @@ async def _owner(client, username="owner1", password="correct-horse-battery") ->
     return {"Authorization": f"Bearer {login.json()['access_token']}"}
 
 
-async def _setup(client, db_session, test_settings) -> dict:
+async def _setup(client, db_session, test_settings, *, confirmed=False) -> dict:
     headers = await _owner(client)
-    test_settings.extensions_dir = REPO_EXTENSIONS_DIR
+    if not confirmed:
+        test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
+    if confirmed:
+        record = await extensions_service.get_record(db_session, "terminal")
+        assert record.manifest["enable_on"] == ["host_credential"]
+        record.granted_permissions = list(record.manifest["permissions"])
+        assert record.granted_permissions
     await db_session.commit()
     return headers
+
+
+@pytest.fixture
+def auto_enable_terminal(tmp_path, test_settings):
+    """Ein Modul mit Anlass im Manifest für Diensttests."""
+    directory = tmp_path / "extensions"
+    terminal = directory / "terminal"
+    shutil.copytree(REPO_EXTENSIONS_DIR / "terminal", terminal, ignore=shutil.ignore_patterns("frontend"))
+    manifest = terminal / "extension.toml"
+    manifest.write_text(manifest.read_text(encoding="utf-8") + '\nenable_on = ["host_credential"]\n', encoding="utf-8")
+    test_settings.extensions_dir = directory
+
+
+async def test_dock_auto_enable_leaves_module_without_dock_mark_alone(
+    db_session, test_settings, monkeypatch, auto_enable_terminal,
+):
+    from fastapi import FastAPI
+
+    app = FastAPI()
+    monkeypatch.setattr(test_settings, "edition", "dock")
+    await extensions_service.discover_and_sync(db_session, test_settings)
+    record = await extensions_service.get_record(db_session, "terminal")
+    assert record.manifest["enable_on"] == ["host_credential"]
+    record.granted_permissions = list(record.manifest["permissions"])
+    await db_session.commit()
+
+    assert await extensions_service.auto_enable_for(app, db_session, test_settings, "host_credential") == []
+    assert record.state == "disabled" and record.last_error is None
+    monkeypatch.setattr(test_settings, "edition", "deck")
+    assert await extensions_service.auto_enable_for(app, db_session, test_settings, "host_credential") == ["terminal"]
+    assert record.state == "enabled"
+    await extensions_service.disable_extension(app, db_session, "terminal")
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_service_auto_enable_requires_confirmed_permissions(db_session, test_settings, auto_enable_terminal, confirmed):
+    from fastapi import FastAPI
+
+    from nodvard_deck.ext.runtime import get_extension_runtime
+
+    await extensions_service.discover_and_sync(db_session, test_settings)
+    record = await extensions_service.get_record(db_session, "terminal")
+    granted = list(record.manifest["permissions"]) if confirmed else ["hosts.read"]
+    record.granted_permissions = granted
+    await db_session.commit()
+
+    app = FastAPI()
+    enabled = await extensions_service.auto_enable_for(app, db_session, test_settings, "host_credential")
+
+    assert record.granted_permissions == granted
+    if confirmed:
+        assert enabled == ["terminal"]
+        assert record.state == "enabled"
+        assert "terminal" in get_extension_runtime().loaded
+        await extensions_service.disable_extension(app, db_session, "terminal")
+    else:
+        assert enabled == []
+        assert record.state == "disabled"
+        assert "terminal" not in get_extension_runtime().loaded
+
+
+async def test_first_credential_keeps_unconfirmed_terminal_off(client, db_session, test_settings):
+    headers = await _setup(client, db_session, test_settings)
+    host_id = await _host(client, headers)
+
+    assert await _password(client, headers, host_id) == 201
+    assert await _terminal_state(client, headers) == "disabled"
+    assert await _audit(client, headers, "extension.auto_enabled") == []
 
 
 async def _host(client, headers, name="bastel-pi") -> str:
@@ -70,31 +145,31 @@ async def _audit(client, headers, action: str) -> list[dict]:
 
 
 @pytest.mark.asyncio
-async def test_password_credential_enables_untouched_terminal(client, db_session, test_settings):
+async def test_terminal_requires_manual_enable_after_first_ssh_credential(client, db_session, test_settings):
     headers = await _setup(client, db_session, test_settings)
     assert await _terminal_state(client, headers) == "disabled"
     host_id = await _host(client, headers)
 
     assert await _password(client, headers, host_id) == 201
+    assert await _terminal_state(client, headers) == "disabled"
+    assert await _audit(client, headers, "extension.auto_enabled") == []
 
+    result = await enable_module(client, "/api/v1/extensions/terminal/enable", headers=headers)
+    assert result.status_code == 200, result.text
+    assert result.json()["granted_permissions"] == ["hosts.read", "hosts.execute"]
     assert await _terminal_state(client, headers) == "enabled"
-    entries = await _audit(client, headers, "extension.auto_enabled")
-    assert len(entries) == 1
-    assert entries[0]["target_id"] == "terminal"
-    assert entries[0]["outcome"] == "success"
-    assert entries[0]["detail"] == {"trigger": "host_credential"}
-    assert entries[0]["actor_type"] == "user"
+    assert await db_session.get(Setting, (extensions_service.UNTOUCHED_KEY_PREFIX + "terminal", "global", "")) is None
 
 
 @pytest.mark.asyncio
-async def test_generated_key_enables_untouched_terminal(client, db_session, test_settings):
+async def test_generated_key_leaves_terminal_off(client, db_session, test_settings):
     headers = await _setup(client, db_session, test_settings)
     host_id = await _host(client, headers)
 
     r = await client.post(GENERATE.format(host_id), json={"username": "lattice"}, headers=headers)
     assert r.status_code == 201, r.text
 
-    assert await _terminal_state(client, headers) == "enabled"
+    assert await _terminal_state(client, headers) == "disabled"
 
 
 @pytest.mark.asyncio
@@ -104,16 +179,15 @@ async def test_other_extensions_without_enable_on_stay_off(client, db_session, t
     await _password(client, headers, host_id)
 
     states = {e["id"]: e["state"] for e in (await client.get("/api/v1/extensions", headers=headers)).json()}
-    assert states["terminal"] == "enabled"
+    assert states["terminal"] == "disabled"
     assert states["hello-world"] == "disabled"
     assert states["system"] == "disabled"
 
 
 @pytest.mark.asyncio
-async def test_stays_off_when_user_switched_it_off(client, db_session, test_settings):
-    """Eingeschaltet und bewusst wieder ausgeschaltet: der naechste Zugang schaltet nichts ein."""
-    headers = await _setup(client, db_session, test_settings)
-    assert (await client.post("/api/v1/extensions/terminal/enable", headers=headers)).status_code == 200
+async def test_stays_off_when_user_switched_it_off(client, db_session, test_settings, auto_enable_terminal):
+    headers = await _setup(client, db_session, test_settings, confirmed=True)
+    assert (await enable_module(client, "/api/v1/extensions/terminal/enable", headers=headers)).status_code == 200
     assert (await client.post("/api/v1/extensions/terminal/disable", headers=headers)).status_code == 200
     host_id = await _host(client, headers)
 
@@ -124,65 +198,45 @@ async def test_stays_off_when_user_switched_it_off(client, db_session, test_sett
 
 
 @pytest.mark.asyncio
-async def test_stays_off_when_user_switched_off_an_untouched_one(client, db_session, test_settings):
-    """Schon das ausdrueckliche „ausschalten“ eines nie eingeschalteten Moduls ist eine Entscheidung."""
-    headers = await _setup(client, db_session, test_settings)
+async def test_stays_off_when_user_switched_off_an_untouched_one(client, db_session, test_settings, auto_enable_terminal):
+    headers = await _setup(client, db_session, test_settings, confirmed=True)
     assert (await client.post("/api/v1/extensions/terminal/disable", headers=headers)).status_code == 200
     host_id = await _host(client, headers)
 
-    await _password(client, headers, host_id)
+    assert await _password(client, headers, host_id) == 201
 
     assert await _terminal_state(client, headers) == "disabled"
 
 
 @pytest.mark.asyncio
-async def test_installation_from_before_the_feature_is_left_alone(client, db_session, test_settings):
-    """Ohne den Vermerk „unberuehrt“ (Erweiterung gab es schon vor dieser Funktion) bleibt sie aus,
-    auch wenn niemand weiss, ob sie jemand ausgeschaltet hat."""
-    headers = await _setup(client, db_session, test_settings)
+async def test_installation_from_before_the_feature_is_left_alone(client, db_session, test_settings, auto_enable_terminal):
+    headers = await _setup(client, db_session, test_settings, confirmed=True)
     row = await db_session.get(Setting, (extensions_service.UNTOUCHED_KEY_PREFIX + "terminal", "global", ""))
     assert row is not None  # neu entdeckt -> unberuehrt
     await db_session.delete(row)
     await db_session.commit()
     host_id = await _host(client, headers)
 
-    await _password(client, headers, host_id)
+    assert await _password(client, headers, host_id) == 201
 
     assert await _terminal_state(client, headers) == "disabled"
 
 
 @pytest.mark.asyncio
-async def test_only_the_first_access_decides(client, db_session, test_settings):
-    """Schaltet der Nutzer Terminal nach dem automatischen Einschalten aus, kommt es beim
-    naechsten Zugang nicht zurueck."""
-    headers = await _setup(client, db_session, test_settings)
-    host_id = await _host(client, headers)
-    await _password(client, headers, host_id)
-    assert await _terminal_state(client, headers) == "enabled"
-
-    assert (await client.post("/api/v1/extensions/terminal/disable", headers=headers)).status_code == 200
-    other = await _host(client, headers, name="zweiter")
-    await _password(client, headers, other)
-
-    assert await _terminal_state(client, headers) == "disabled"
-    assert len(await _audit(client, headers, "extension.auto_enabled")) == 1
-
-
-@pytest.mark.asyncio
-async def test_api_token_credential_does_not_enable(client, db_session, test_settings):
-    """Nur SSH-Zugaenge (Schluessel, Passwort) machen ein Terminal moeglich."""
-    headers = await _setup(client, db_session, test_settings)
+@pytest.mark.parametrize(("kind", "state"), [("api_token", "disabled"), ("ssh_password", "enabled")])
+async def test_only_ssh_credential_enables_terminal(client, db_session, test_settings, auto_enable_terminal, kind, state):
+    headers = await _setup(client, db_session, test_settings, confirmed=True)
     host_id = await _host(client, headers)
 
-    assert await _password(client, headers, host_id, kind="api_token") == 201
+    assert await _password(client, headers, host_id, kind=kind) == 201
 
-    assert await _terminal_state(client, headers) == "disabled"
+    assert await _terminal_state(client, headers) == state
 
 
 @pytest.mark.asyncio
 async def test_manual_toggle_is_audited(client, db_session, test_settings):
     headers = await _setup(client, db_session, test_settings)
-    await client.post("/api/v1/extensions/terminal/enable", headers=headers)
+    await enable_module(client, "/api/v1/extensions/terminal/enable", headers=headers)
     await client.post("/api/v1/extensions/terminal/disable", headers=headers)
 
     enabled = await _audit(client, headers, "extension.enabled")
@@ -219,18 +273,20 @@ def test_manifest_enable_on_is_validated():
     with pytest.raises(ValidationError, match="Unbekannter Anlass"):
         ExtensionManifest(**base, enable_on=["immer"])
 
-    # Das mitgelieferte Terminal-Manifest nutzt es.
-    assert load_manifest(REPO_EXTENSIONS_DIR / "terminal" / "extension.toml").enable_on == ["host_credential"]
+    assert load_manifest(REPO_EXTENSIONS_DIR / "terminal" / "extension.toml").enable_on == []
 
 
 @pytest.mark.asyncio
-async def test_auto_enable_does_not_wait_for_the_module_lock_with_an_open_write(client, file_db, test_settings):
+async def test_auto_enable_does_not_wait_for_the_module_lock_with_an_open_write(
+    client, file_db, test_settings, auto_enable_terminal
+):
     from nodvard_deck.ext.runtime import get_extension_runtime
     from nodvard_deck.main import app
 
-    test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     async with file_db() as session:
         await extensions_service.discover_and_sync(session, test_settings)
+        record = await extensions_service.get_record(session, "terminal")
+        record.granted_permissions = list(record.manifest["permissions"])
         await session.commit()
 
     lock = get_extension_runtime().lock_for("terminal")
@@ -244,12 +300,13 @@ async def test_auto_enable_does_not_wait_for_the_module_lock_with_an_open_write(
         )
         await asyncio.sleep(0.3)  # wartet jetzt auf die Sperre
         try:
+            assert not task.done()
             async with file_db() as other:
                 other.add(Setting(key="test.andere-schreibung", scope="global", value={"v": 2}))
                 await asyncio.wait_for(other.commit(), timeout=2)  # die Sperre hält, wer sie braucht, muss schreiben können
         finally:
             lock.release()
-            await asyncio.wait_for(task, timeout=20)
+            assert await asyncio.wait_for(task, timeout=20) == ["terminal"]
 
 
 @pytest.mark.asyncio
@@ -307,11 +364,12 @@ async def test_waiting_enable_holds_no_pool_connection(client, file_db, test_set
 
 
 @pytest.mark.asyncio
-async def test_aborted_disable_leaves_no_untouched_disabled_module(client, file_db, test_settings, monkeypatch):
+async def test_aborted_disable_leaves_no_untouched_disabled_module(
+    client, file_db, test_settings, monkeypatch, auto_enable_terminal
+):
     from nodvard_deck.main import app
 
     headers = await _owner(client)
-    test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     async with file_db() as session:
         await extensions_service.discover_and_sync(session, test_settings)
         await session.commit()

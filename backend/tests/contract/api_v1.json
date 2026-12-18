@@ -199,6 +199,9 @@
     "403": [
      "application/json"
     ],
+    "404": [
+     "application/json"
+    ],
     "405": [
      "application/json"
     ],
@@ -2579,6 +2582,23 @@
    },
    "responses": {
     "200": {
+     "fields": {
+      "hosting": {
+       "enum": [
+        "pelican"
+       ],
+       "type": "null|string"
+      },
+      "insecure_connection": {
+       "type": "boolean"
+      },
+      "needed": {
+       "type": "boolean"
+      },
+      "restore": {
+       "type": "null|object"
+      }
+     },
      "type": "object"
     }
    }
@@ -3164,6 +3184,43 @@
     }
    }
   },
+  "GET /api/v1/einrichtung/{token}": {
+   "params": {
+    "path:token": {
+     "required": true,
+     "type": "string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "text/plain"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "string"
+    }
+   }
+  },
   "GET /api/v1/ext/backups/connections": {
    "response_content_types": {
     "200": [
@@ -3438,6 +3495,9 @@
     "path:job_ref": {
      "required": true,
      "type": "string"
+    },
+    "query:upid": {
+     "type": "null|string"
     }
    },
    "response_content_types": {
@@ -4180,6 +4240,9 @@
     "path:host_id": {
      "required": true,
      "type": "string"
+    },
+    "query:check": {
+     "type": "boolean"
     }
    },
    "response_content_types": {
@@ -4192,7 +4255,65 @@
     "403": [
      "application/json"
     ],
+    "404": [
+     "application/json"
+    ],
     "405": [
+     "application/json"
+    ],
+    "409": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "502": [
+     "application/json"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
+  "GET /api/v1/ext/docker/hosts/{host_id}/stacks/checks": {
+   "params": {
+    "path:host_id": {
+     "required": true,
+     "type": "string"
+    },
+    "query:after": {
+     "type": "null|string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "409": [
      "application/json"
     ],
     "413": [
@@ -5494,6 +5615,9 @@
         },
         "ok": {
          "type": "boolean"
+        },
+        "remaining": {
+         "type": "integer"
         },
         "too_large": {
          "items": {
@@ -7548,10 +7672,22 @@
    "params": {
     "query:all": {
      "type": "boolean"
+    },
+    "query:before": {
+     "type": "null|string"
+    },
+    "query:before_id": {
+     "type": "null|string"
+    },
+    "query:host": {
+     "type": "null|string"
     }
    },
    "response_content_types": {
     "200": [
+     "application/json"
+    ],
+    "400": [
      "application/json"
     ],
     "401": [
@@ -7583,6 +7719,37 @@
       "type": "object"
      },
      "type": "array"
+    }
+   }
+  },
+  "GET /api/v1/ext/nexus-soc/defender/events/acknowledge-all/snapshot": {
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
     }
    }
   },
@@ -7628,6 +7795,57 @@
       "type": "object"
      },
      "type": "array"
+    }
+   }
+  },
+  "GET /api/v1/ext/nexus-soc/defender/findings-page": {
+   "params": {
+    "query:active": {
+     "type": "boolean"
+    },
+    "query:cursor": {
+     "type": "null|string"
+    },
+    "query:host": {
+     "type": "null|string"
+    },
+    "query:limit": {
+     "type": "integer"
+    },
+    "query:offset": {
+     "type": "integer"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
     }
    }
   },
@@ -9034,6 +9252,9 @@
           },
           "type": "array|null"
          },
+         "libraries_hidden": {
+          "type": "integer|null"
+         },
          "message": {
           "type": "null|string"
          },
@@ -9104,6 +9325,9 @@
          },
          "state": {
           "type": "string"
+         },
+         "transcoding_count": {
+          "type": "integer|null"
          },
          "url": {
           "type": "null|string"
@@ -9407,6 +9631,40 @@
     }
    }
   },
+  "GET /api/v1/ext/proxmox/hosts": {
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "items": {
+      "type": "object"
+     },
+     "type": "array"
+    }
+   }
+  },
   "GET /api/v1/ext/proxmox/nodes/{host_id}/health": {
    "params": {
     "path:host_id": {
@@ -9552,6 +9810,9 @@
      "application/json"
     ],
     "403": [
+     "application/json"
+    ],
+    "404": [
      "application/json"
     ],
     "405": [
@@ -10930,6 +11191,9 @@
     "path:host_id": {
      "required": true,
      "type": "string"
+    },
+    "query:check": {
+     "type": "boolean"
     }
    },
    "response_content_types": {
@@ -10942,7 +11206,65 @@
     "403": [
      "application/json"
     ],
+    "404": [
+     "application/json"
+    ],
     "405": [
+     "application/json"
+    ],
+    "409": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "502": [
+     "application/json"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
+  "GET /api/v1/ext/service-matrix/hosts/{host_id}/stacks/checks": {
+   "params": {
+    "path:host_id": {
+     "required": true,
+     "type": "string"
+    },
+    "query:after": {
+     "type": "null|string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "409": [
      "application/json"
     ],
     "413": [
@@ -12155,10 +12477,22 @@
    "params": {
     "query:all": {
      "type": "boolean"
+    },
+    "query:before": {
+     "type": "null|string"
+    },
+    "query:before_id": {
+     "type": "null|string"
+    },
+    "query:host": {
+     "type": "null|string"
     }
    },
    "response_content_types": {
     "200": [
+     "application/json"
+    ],
+    "400": [
      "application/json"
     ],
     "401": [
@@ -12190,6 +12524,37 @@
       "type": "object"
      },
      "type": "array"
+    }
+   }
+  },
+  "GET /api/v1/ext/shield/defender/events/acknowledge-all/snapshot": {
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
     }
    }
   },
@@ -12235,6 +12600,57 @@
       "type": "object"
      },
      "type": "array"
+    }
+   }
+  },
+  "GET /api/v1/ext/shield/defender/findings-page": {
+   "params": {
+    "query:active": {
+     "type": "boolean"
+    },
+    "query:cursor": {
+     "type": "null|string"
+    },
+    "query:host": {
+     "type": "null|string"
+    },
+    "query:limit": {
+     "type": "integer"
+    },
+    "query:offset": {
+     "type": "integer"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
     }
    }
   },
@@ -14281,6 +14697,80 @@
     }
    }
   },
+  "GET /api/v1/ext/system/alarm-rules": {
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
+  "GET /api/v1/ext/system/hosts/{host_id}/alarm-rules": {
+   "params": {
+    "path:host_id": {
+     "required": true,
+     "type": "string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
   "GET /api/v1/ext/system/hosts/{host_id}/info": {
    "params": {
     "path:host_id": {
@@ -14385,6 +14875,49 @@
     }
    }
   },
+  "GET /api/v1/ext/system/hosts/{host_id}/service-watch": {
+   "params": {
+    "path:host_id": {
+     "required": true,
+     "type": "string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
   "GET /api/v1/ext/system/hosts/{host_id}/temp-limit": {
    "params": {
     "path:host_id": {
@@ -14400,6 +14933,9 @@
      "application/json"
     ],
     "403": [
+     "application/json"
+    ],
+    "404": [
      "application/json"
     ],
     "405": [
@@ -14782,10 +15318,22 @@
         },
         "type": "array"
        },
+       "manifest_id": {
+        "type": "null|string"
+       },
        "name": {
         "type": "null|string"
        },
        "needs_setup": {
+        "type": "boolean"
+       },
+       "pending_permissions": {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       "removal_reported": {
         "type": "boolean"
        },
        "setup_reasons": {
@@ -14933,10 +15481,22 @@
        },
        "type": "array"
       },
+      "manifest_id": {
+       "type": "null|string"
+      },
       "name": {
        "type": "null|string"
       },
       "needs_setup": {
+       "type": "boolean"
+      },
+      "pending_permissions": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "removal_reported": {
        "type": "boolean"
       },
       "setup_reasons": {
@@ -15225,6 +15785,9 @@
     "422": [
      "application/json"
     ],
+    "429": [
+     "application/json"
+    ],
     "500": [
      "application/json",
      "text/plain"
@@ -15276,6 +15839,118 @@
       "type": "object"
      },
      "type": "array"
+    }
+   }
+  },
+  "GET /api/v1/files/search/page": {
+   "params": {
+    "query:cursor": {
+     "type": "integer"
+    },
+    "query:q": {
+     "required": true,
+     "type": "string"
+    },
+    "query:sources": {
+     "type": "null|string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "400": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "429": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "502": [
+     "application/json"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "fields": {
+      "failed_sources": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "items": {
+       "items": {
+        "fields": {
+         "entry": {
+          "fields": {
+           "is_dir": {
+            "type": "boolean"
+           },
+           "metadata": {
+            "type": "object"
+           },
+           "mime": {
+            "type": "null|string"
+           },
+           "modified_at": {
+            "type": "null|string"
+           },
+           "name": {
+            "type": "string"
+           },
+           "path": {
+            "type": "string"
+           },
+           "size": {
+            "type": "integer|null"
+           },
+           "sync_status": {
+            "type": "null|string"
+           }
+          },
+          "type": "object"
+         },
+         "source_id": {
+          "type": "string"
+         }
+        },
+        "type": "object"
+       },
+       "type": "array"
+      },
+      "next_cursor": {
+       "type": "null|string"
+      },
+      "total": {
+       "type": "integer"
+      }
+     },
+     "type": "object"
     }
    }
   },
@@ -15499,12 +16174,18 @@
     "query:cursor": {
      "type": "null|string"
     },
+    "query:paged": {
+     "type": "boolean"
+    },
     "query:path": {
      "type": "string"
     }
    },
    "response_content_types": {
     "200": [
+     "application/json"
+    ],
+    "400": [
      "application/json"
     ],
     "401": [
@@ -15523,6 +16204,9 @@
      "application/json"
     ],
     "422": [
+     "application/json"
+    ],
+    "429": [
      "application/json"
     ],
     "500": [
@@ -15835,6 +16519,39 @@
        "os_family": {
         "type": "string"
        },
+       "os_update": {
+        "fields": {
+         "available_update": {
+          "fields": {
+           "version": {
+            "type": "string"
+           }
+          },
+          "type": "null|object"
+         },
+         "current_version": {
+          "type": "string"
+         },
+         "last_update_attempt": {
+          "fields": {
+           "at": {
+            "type": "string"
+           },
+           "message": {
+            "type": "null|string"
+           },
+           "result": {
+            "type": "string"
+           },
+           "version": {
+            "type": "null|string"
+           }
+          },
+          "type": "null|object"
+         }
+        },
+        "type": "null|object"
+       },
        "parent_label": {
         "type": "null|string"
        },
@@ -16058,6 +16775,39 @@
       "os_family": {
        "type": "string"
       },
+      "os_update": {
+       "fields": {
+        "available_update": {
+         "fields": {
+          "version": {
+           "type": "string"
+          }
+         },
+         "type": "null|object"
+        },
+        "current_version": {
+         "type": "string"
+        },
+        "last_update_attempt": {
+         "fields": {
+          "at": {
+           "type": "string"
+          },
+          "message": {
+           "type": "null|string"
+          },
+          "result": {
+           "type": "string"
+          },
+          "version": {
+           "type": "null|string"
+          }
+         },
+         "type": "null|object"
+        }
+       },
+       "type": "null|object"
+      },
       "parent_label": {
        "type": "null|string"
       },
@@ -16257,6 +17007,9 @@
      "required": true,
      "type": "string"
     },
+    "query:base": {
+     "type": "null|string"
+    },
     "query:drop_full_rule": {
      "type": "boolean"
     },
@@ -16361,6 +17114,18 @@
       },
       "script": {
        "type": "string"
+      },
+      "short_command": {
+       "type": "null|string"
+      },
+      "short_command_expires_in_s": {
+       "type": "integer|null"
+      },
+      "short_command_note": {
+       "type": "null|string"
+      },
+      "short_command_wget": {
+       "type": "null|string"
       },
       "sudo": {
        "type": "boolean"
@@ -16499,6 +17264,9 @@
      "required": true,
      "type": "string"
     },
+    "query:include_partial": {
+     "type": "boolean"
+    },
     "query:range": {
      "type": "string"
     }
@@ -16539,8 +17307,21 @@
    "responses": {
     "200": {
      "fields": {
+      "includes_provider_history": {
+       "type": "boolean"
+      },
       "max": {
        "type": "object"
+      },
+      "ping_available_latest": {
+       "type": "null|number"
+      },
+      "ping_error_latest": {
+       "enum": [
+        "timeout",
+        "unresolved"
+       ],
+       "type": "null|string"
       },
       "range": {
        "type": "string"
@@ -16561,6 +17342,16 @@
       "timestamps": {
        "items": {
         "type": "integer"
+       },
+       "type": "array"
+      },
+      "unavailable_sources": {
+       "items": {
+        "enum": [
+         "lattice",
+         "provider"
+        ],
+        "type": "string"
        },
        "type": "array"
       }
@@ -17195,6 +17986,9 @@
       },
       "totp_setup_skipped": {
        "type": "boolean"
+      },
+      "vard_enabled": {
+       "type": "boolean"
       }
      },
      "type": "object"
@@ -17493,6 +18287,12 @@
       },
       "backups": {
        "fields": {
+        "coverage_notes": {
+         "items": {
+          "type": "string"
+         },
+         "type": "array"
+        },
         "failed": {
          "type": "integer"
         },
@@ -17538,6 +18338,9 @@
          "checked_at": {
           "type": "string"
          },
+         "example_note": {
+          "type": "null|string"
+         },
          "full_rule_removable": {
           "type": "boolean"
          },
@@ -17565,6 +18368,26 @@
           },
           "type": "array"
          },
+         "update_target": {
+          "fields": {
+           "address": {
+            "type": "string"
+           },
+           "credential_id": {
+            "type": "null|string"
+           },
+           "known_keys": {
+            "type": "object"
+           },
+           "port": {
+            "type": "integer"
+           },
+           "username": {
+            "type": "null|string"
+           }
+          },
+          "type": "null|object"
+         },
          "without_root": {
           "type": "boolean"
          }
@@ -17572,6 +18395,9 @@
         "type": "object"
        },
        "type": "array"
+      },
+      "helper_update_attempts_remaining": {
+       "type": "integer|null"
       },
       "legacy_env": {
        "items": {
@@ -18003,6 +18829,35 @@
         "type": "null|string"
        },
        "rotated_at": {
+        "type": "null|string"
+       },
+       "target": {
+        "fields": {
+         "addresses": {
+          "items": {
+           "type": "string"
+          },
+          "type": "array"
+         },
+         "fingerprint": {
+          "type": "null|string"
+         },
+         "revision": {
+          "type": "string"
+         },
+         "tls_mode": {
+          "enum": [
+           "ca",
+           "locked",
+           "off",
+           "pin"
+          ],
+          "type": "null|string"
+         }
+        },
+        "type": "null|object"
+       },
+       "target_extension_id": {
         "type": "null|string"
        },
        "used_by": {
@@ -18556,6 +19411,43 @@
       },
       "official_image_name": {
        "type": "string"
+      },
+      "pelican": {
+       "fields": {
+        "configured": {
+         "type": "boolean"
+        },
+        "last_result": {
+         "fields": {
+          "current": {
+           "type": "string"
+          },
+          "from": {
+           "type": "string"
+          },
+          "request_id": {
+           "type": "null|string"
+          },
+          "success": {
+           "type": "boolean"
+          },
+          "to": {
+           "type": "string"
+          }
+         },
+         "type": "null|object"
+        },
+        "panel": {
+         "type": "null|string"
+        },
+        "pending": {
+         "type": "boolean"
+        },
+        "pending_id": {
+         "type": "null|string"
+        }
+       },
+       "type": "null|object"
       },
       "release_notes_url": {
        "type": "null|string"
@@ -20224,6 +21116,9 @@
       "address": {
        "type": "null|string"
       },
+      "confirm_reachability_address": {
+       "type": "boolean"
+      },
       "current_password": {
        "type": "string"
       },
@@ -20412,6 +21307,39 @@
       },
       "os_family": {
        "type": "string"
+      },
+      "os_update": {
+       "fields": {
+        "available_update": {
+         "fields": {
+          "version": {
+           "type": "string"
+          }
+         },
+         "type": "null|object"
+        },
+        "current_version": {
+         "type": "string"
+        },
+        "last_update_attempt": {
+         "fields": {
+          "at": {
+           "type": "string"
+          },
+          "message": {
+           "type": "null|string"
+          },
+          "result": {
+           "type": "string"
+          },
+          "version": {
+           "type": "null|string"
+          }
+         },
+         "type": "null|object"
+        }
+       },
+       "type": "null|object"
       },
       "parent_label": {
        "type": "null|string"
@@ -20657,6 +21585,9 @@
       },
       "totp_setup_skipped": {
        "type": "boolean|null"
+      },
+      "vard_enabled": {
+       "type": "boolean|null"
       }
      },
      "type": "object"
@@ -20711,6 +21642,9 @@
        "type": "boolean"
       },
       "totp_setup_skipped": {
+       "type": "boolean"
+      },
+      "vard_enabled": {
        "type": "boolean"
       }
      },
@@ -20828,6 +21762,35 @@
        "type": "null|string"
       },
       "rotated_at": {
+       "type": "null|string"
+      },
+      "target": {
+       "fields": {
+        "addresses": {
+         "items": {
+          "type": "string"
+         },
+         "type": "array"
+        },
+        "fingerprint": {
+         "type": "null|string"
+        },
+        "revision": {
+         "type": "string"
+        },
+        "tls_mode": {
+         "enum": [
+          "ca",
+          "locked",
+          "off",
+          "pin"
+         ],
+         "type": "null|string"
+        }
+       },
+       "type": "null|object"
+      },
+      "target_extension_id": {
        "type": "null|string"
       },
       "used_by": {
@@ -22854,6 +23817,55 @@
     }
    }
   },
+  "POST /api/v1/ext/docker/hosts/{host_id}/compose-install": {
+   "params": {
+    "path:host_id": {
+     "required": true,
+     "type": "string"
+    }
+   },
+   "response_content_types": {
+    "202": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "409": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "502": [
+     "application/json"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "202": {
+     "type": "object"
+    }
+   }
+  },
   "POST /api/v1/ext/docker/hosts/{host_id}/containers/{container}/to-stack": {
    "params": {
     "path:container": {
@@ -23901,6 +24913,12 @@
       "backup": {
        "type": "boolean"
       },
+      "expected_services": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array|null"
+      },
       "services": {
        "items": {
         "type": "string"
@@ -24058,6 +25076,12 @@
       "backup": {
        "type": "boolean"
       },
+      "expected_services": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array|null"
+      },
       "services": {
        "items": {
         "type": "string"
@@ -24120,6 +25144,76 @@
    },
    "responses": {
     "202": {
+     "type": "object"
+    }
+   }
+  },
+  "POST /api/v1/ext/docker/hosts/{host_id}/stacks/{project}/update/volume-backup": {
+   "body": {
+    "content_type": "application/json",
+    "required": true,
+    "schema": {
+     "additional_properties": false,
+     "fields": {
+      "services": {
+       "items": {
+        "type": "string"
+       },
+       "required": true,
+       "type": "array"
+      }
+     },
+     "type": "object"
+    }
+   },
+   "params": {
+    "path:host_id": {
+     "required": true,
+     "type": "string"
+    },
+    "path:project": {
+     "required": true,
+     "type": "string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "400": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "409": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "502": [
+     "application/json"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
      "type": "object"
     }
    }
@@ -24492,6 +25586,9 @@
         "ok": {
          "type": "boolean"
         },
+        "remaining": {
+         "type": "integer"
+        },
         "too_large": {
          "items": {
           "type": "string"
@@ -24616,6 +25713,11 @@
       }
      },
      "type": "object"
+    }
+   },
+   "params": {
+    "header:X-Action-Correlation-ID": {
+     "type": "null|string"
     }
    },
    "response_content_types": {
@@ -24768,6 +25870,9 @@
     "path:host_id": {
      "required": true,
      "type": "string"
+    },
+    "query:missing_base_ok": {
+     "type": "boolean"
     }
    },
    "response_content_types": {
@@ -24813,6 +25918,9 @@
     "schema": {
      "additional_properties": false,
      "fields": {
+      "creation_id": {
+       "type": "null|string"
+      },
       "remove_data": {
        "required": true,
        "type": "boolean"
@@ -24822,6 +25930,9 @@
     }
    },
    "params": {
+    "header:X-Action-Correlation-ID": {
+     "type": "null|string"
+    },
     "path:bot_id": {
      "required": true,
      "type": "string"
@@ -24865,6 +25976,9 @@
   },
   "POST /api/v1/ext/gameserver/bots/{bot_id}/{action}": {
    "params": {
+    "header:X-Action-Correlation-ID": {
+     "type": "null|string"
+    },
     "path:action": {
      "enum": [
       "apply",
@@ -26440,6 +27554,9 @@
    },
    "params": {
     "query:host": {
+     "type": "null|string"
+    },
+    "query:through": {
      "type": "null|string"
     }
    },
@@ -29094,6 +30211,55 @@
     }
    }
   },
+  "POST /api/v1/ext/service-matrix/hosts/{host_id}/compose-install": {
+   "params": {
+    "path:host_id": {
+     "required": true,
+     "type": "string"
+    }
+   },
+   "response_content_types": {
+    "202": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "409": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "502": [
+     "application/json"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "202": {
+     "type": "object"
+    }
+   }
+  },
   "POST /api/v1/ext/service-matrix/hosts/{host_id}/containers/{container}/to-stack": {
    "params": {
     "path:container": {
@@ -30141,6 +31307,12 @@
       "backup": {
        "type": "boolean"
       },
+      "expected_services": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array|null"
+      },
       "services": {
        "items": {
         "type": "string"
@@ -30298,6 +31470,12 @@
       "backup": {
        "type": "boolean"
       },
+      "expected_services": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array|null"
+      },
       "services": {
        "items": {
         "type": "string"
@@ -30360,6 +31538,76 @@
    },
    "responses": {
     "202": {
+     "type": "object"
+    }
+   }
+  },
+  "POST /api/v1/ext/service-matrix/hosts/{host_id}/stacks/{project}/update/volume-backup": {
+   "body": {
+    "content_type": "application/json",
+    "required": true,
+    "schema": {
+     "additional_properties": false,
+     "fields": {
+      "services": {
+       "items": {
+        "type": "string"
+       },
+       "required": true,
+       "type": "array"
+      }
+     },
+     "type": "object"
+    }
+   },
+   "params": {
+    "path:host_id": {
+     "required": true,
+     "type": "string"
+    },
+    "path:project": {
+     "required": true,
+     "type": "string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "400": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "409": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "502": [
+     "application/json"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
      "type": "object"
     }
    }
@@ -30915,6 +32163,9 @@
    },
    "params": {
     "query:host": {
+     "type": "null|string"
+    },
+    "query:through": {
      "type": "null|string"
     }
    },
@@ -32652,10 +33903,22 @@
        },
        "type": "array"
       },
+      "manifest_id": {
+       "type": "null|string"
+      },
       "name": {
        "type": "null|string"
       },
       "needs_setup": {
+       "type": "boolean"
+      },
+      "pending_permissions": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "removal_reported": {
        "type": "boolean"
       },
       "setup_reasons": {
@@ -32717,6 +33980,22 @@
    }
   },
   "POST /api/v1/extensions/{ext_id}/enable": {
+   "body": {
+    "content_type": "application/json",
+    "required": false,
+    "schema": {
+     "additional_properties": false,
+     "fields": {
+      "confirmed_permissions": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      }
+     },
+     "type": "null|object"
+    }
+   },
    "params": {
     "path:ext_id": {
      "required": true,
@@ -32801,10 +34080,22 @@
        },
        "type": "array"
       },
+      "manifest_id": {
+       "type": "null|string"
+      },
       "name": {
        "type": "null|string"
       },
       "needs_setup": {
+       "type": "boolean"
+      },
+      "pending_permissions": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "removal_reported": {
        "type": "boolean"
       },
       "setup_reasons": {
@@ -33727,6 +35018,39 @@
       "os_family": {
        "type": "string"
       },
+      "os_update": {
+       "fields": {
+        "available_update": {
+         "fields": {
+          "version": {
+           "type": "string"
+          }
+         },
+         "type": "null|object"
+        },
+        "current_version": {
+         "type": "string"
+        },
+        "last_update_attempt": {
+         "fields": {
+          "at": {
+           "type": "string"
+          },
+          "message": {
+           "type": "null|string"
+          },
+          "result": {
+           "type": "string"
+          },
+          "version": {
+           "type": "null|string"
+          }
+         },
+         "type": "null|object"
+        }
+       },
+       "type": "null|object"
+      },
       "parent_label": {
        "type": "null|string"
       },
@@ -33756,6 +35080,84 @@
       }
      },
      "type": "object"
+    }
+   }
+  },
+  "POST /api/v1/hosts/helpers/update": {
+   "body": {
+    "content_type": "application/json",
+    "required": true,
+    "schema": {
+     "additional_properties": false,
+     "fields": {
+      "host_ids": {
+       "items": {
+        "type": "string"
+       },
+       "required": true,
+       "type": "array"
+      },
+      "login_user": {
+       "type": "string"
+      },
+      "password": {
+       "required": true,
+       "type": "string"
+      },
+      "sudo_password_same": {
+       "type": "boolean"
+      },
+      "targets": {
+       "type": "object"
+      }
+     },
+     "type": "object"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "items": {
+      "fields": {
+       "detail": {
+        "type": "string"
+       },
+       "host_id": {
+        "type": "string"
+       },
+       "updated": {
+        "type": "boolean"
+       }
+      },
+      "type": "object"
+     },
+     "type": "array"
     }
    }
   },
@@ -35443,6 +36845,35 @@
       "rotated_at": {
        "type": "null|string"
       },
+      "target": {
+       "fields": {
+        "addresses": {
+         "items": {
+          "type": "string"
+         },
+         "type": "array"
+        },
+        "fingerprint": {
+         "type": "null|string"
+        },
+        "revision": {
+         "type": "string"
+        },
+        "tls_mode": {
+         "enum": [
+          "ca",
+          "locked",
+          "off",
+          "pin"
+         ],
+         "type": "null|string"
+        }
+       },
+       "type": "null|object"
+      },
+      "target_extension_id": {
+       "type": "null|string"
+      },
       "used_by": {
        "items": {
         "fields": {
@@ -36095,6 +37526,43 @@
       },
       "official_image_name": {
        "type": "string"
+      },
+      "pelican": {
+       "fields": {
+        "configured": {
+         "type": "boolean"
+        },
+        "last_result": {
+         "fields": {
+          "current": {
+           "type": "string"
+          },
+          "from": {
+           "type": "string"
+          },
+          "request_id": {
+           "type": "null|string"
+          },
+          "success": {
+           "type": "boolean"
+          },
+          "to": {
+           "type": "string"
+          }
+         },
+         "type": "null|object"
+        },
+        "panel": {
+         "type": "null|string"
+        },
+        "pending": {
+         "type": "boolean"
+        },
+        "pending_id": {
+         "type": "null|string"
+        }
+       },
+       "type": "null|object"
       },
       "release_notes_url": {
        "type": "null|string"
@@ -37160,6 +38628,9 @@
      "application/json"
     ],
     "403": [
+     "application/json"
+    ],
+    "404": [
      "application/json"
     ],
     "405": [
@@ -38524,6 +39995,174 @@
     }
    }
   },
+  "PUT /api/v1/ext/system/alarm-rules": {
+   "body": {
+    "content_type": "application/json",
+    "required": true,
+    "schema": {
+     "additional_properties": false,
+     "fields": {
+      "rules": {
+       "required": true,
+       "type": "null|object"
+      }
+     },
+     "type": "object"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
+  "PUT /api/v1/ext/system/hosts/{host_id}/alarm-rules": {
+   "body": {
+    "content_type": "application/json",
+    "required": true,
+    "schema": {
+     "additional_properties": false,
+     "fields": {
+      "rules": {
+       "required": true,
+       "type": "null|object"
+      }
+     },
+     "type": "object"
+    }
+   },
+   "params": {
+    "path:host_id": {
+     "required": true,
+     "type": "string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
+  "PUT /api/v1/ext/system/hosts/{host_id}/service-watch": {
+   "body": {
+    "content_type": "application/json",
+    "required": true,
+    "schema": {
+     "additional_properties": false,
+     "fields": {
+      "units": {
+       "items": {
+        "type": "string"
+       },
+       "required": true,
+       "type": "array"
+      }
+     },
+     "type": "object"
+    }
+   },
+   "params": {
+    "path:host_id": {
+     "required": true,
+     "type": "string"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "400": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "404": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "type": "object"
+    }
+   }
+  },
   "PUT /api/v1/ext/system/hosts/{host_id}/temp-limit": {
    "body": {
     "content_type": "application/json",
@@ -38553,6 +40192,9 @@
      "application/json"
     ],
     "403": [
+     "application/json"
+    ],
+    "404": [
      "application/json"
     ],
     "405": [
@@ -38906,6 +40548,9 @@
       "current_password": {
        "type": "string"
       },
+      "target_revision": {
+       "type": "null|string"
+      },
       "totp_code": {
        "type": "string"
       },
@@ -39069,8 +40714,14 @@
       "audit.retention_days",
       "autonomy.max_risk",
       "autonomy.mode",
+      "hosts.metrics_alerts.enabled",
+      "hosts.metrics_alerts.timeout_minutes",
       "hosts.reachability.enabled",
       "hosts.reachability.interval_minutes",
+      "hosts.reachability.loss_percent",
+      "hosts.reachability.ping_enabled",
+      "hosts.reboots.enabled",
+      "hosts.reboots.severity",
       "jobs.run_retention_days",
       "maintenance.windows",
       "notifications.push_types",
@@ -39233,6 +40884,9 @@
       "password": {
        "required": true,
        "type": "string"
+      },
+      "totp_code": {
+       "type": "string"
       }
      },
      "type": "object"
@@ -39341,6 +40995,81 @@
    "responses": {
     "201": {
      "type": "any"
+    }
+   }
+  },
+  "PUT /api/v1/system/updates/pelican": {
+   "body": {
+    "content_type": "application/json",
+    "required": true,
+    "schema": {
+     "additional_properties": false,
+     "fields": {
+      "api_key": {
+       "required": true,
+       "type": "string"
+      },
+      "current_password": {
+       "type": "string"
+      },
+      "panel": {
+       "required": true,
+       "type": "string"
+      },
+      "totp_code": {
+       "type": "string"
+      }
+     },
+     "type": "object"
+    }
+   },
+   "response_content_types": {
+    "200": [
+     "application/json"
+    ],
+    "400": [
+     "application/json"
+    ],
+    "401": [
+     "application/json"
+    ],
+    "403": [
+     "application/json"
+    ],
+    "405": [
+     "application/json"
+    ],
+    "409": [
+     "application/json"
+    ],
+    "413": [
+     "application/json"
+    ],
+    "422": [
+     "application/json"
+    ],
+    "429": [
+     "application/json"
+    ],
+    "500": [
+     "application/json",
+     "text/plain"
+    ],
+    "507": [
+     "application/json"
+    ]
+   },
+   "responses": {
+    "200": {
+     "fields": {
+      "configured": {
+       "type": "boolean"
+      },
+      "panel": {
+       "type": "string"
+      }
+     },
+     "type": "object"
     }
    }
   },

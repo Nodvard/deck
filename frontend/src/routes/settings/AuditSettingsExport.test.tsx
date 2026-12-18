@@ -72,6 +72,27 @@ async function clickExport() {
   fireEvent.click(screen.getByRole("button", { name: /Exportieren/ }));
 }
 
+it.each([
+  ["de", "31.02.2026", "TT.MM.JJJJ", "28.02.2026"],
+  ["en", "02/31/2026", "MM/DD/YYYY", "02/28/2026"],
+])("erklärt auf %s ein ungültiges Datum und übernimmt die Korrektur", async (locale, invalid, format, valid) => {
+  useAuthStore.setState({ user: { ...USER, locale } });
+  stubBackend(refreshOk, () => new Response(""));
+  render(<QueryClientProvider client={new QueryClient()}><MemoryRouter><AuditSettings /></MemoryRouter></QueryClientProvider>);
+  await screen.findByText("Keine Einträge gefunden.");
+  const date = screen.getByRole("textbox", { name: "Seit" });
+  fireEvent.change(date, { target: { value: invalid } });
+  expect(date).toBeInvalid();
+  expect(date).toHaveAccessibleDescription(`Datum nicht erkannt. Verwende ${format}. Der Datumsfilter ist inaktiv.`);
+
+  fireEvent.change(date, { target: { value: valid } });
+  expect(date).toBeValid();
+  expect(date).not.toHaveAccessibleDescription();
+  fireEvent.click(screen.getByRole("button", { name: /Exportieren/ }));
+  await waitFor(() => expect(exportUrls).toHaveLength(1));
+  expect(new URLSearchParams(exportUrls[0].split("?")[1]).get("since")).toBe("2026-02-28T00:00:00.000Z");
+});
+
 describe("Protokoll exportieren bei abgelaufener Anmeldung", () => {
   it("erste Antwort 401: erneuert einmal und lädt mit dem neuen Token", async () => {
     stubBackend(refreshOk);

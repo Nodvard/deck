@@ -17,6 +17,8 @@ from nodvard_deck.models import (
 from nodvard_sdk import GridSize, ListItem, ListView, WidgetSpec
 from sqlalchemy import func, select
 
+from extension_test_support import enable_module
+
 
 async def _bootstrap_owner(client, username="owner1", password="correct-horse-battery"):
     await client.post("/api/v1/auth/bootstrap", json={"username": username, "password": password, "setup_code": "TEST-CODE-2345"})
@@ -101,7 +103,7 @@ async def test_seed_creates_hosts_and_notifications_and_status_reports_them(clie
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["created"] is True and body["active"] is True
-    assert 3 <= body["hosts"] <= 5
+    assert body["hosts"] == 11
     assert body["notifications"] >= 3
 
     status_ = (await client.get("/api/v1/demo", headers=_auth(token))).json()
@@ -140,7 +142,7 @@ async def test_seed_does_not_deliver_to_channels(client, monkeypatch):
 async def test_docker_demo_endpoints_are_stable_and_use_no_transport(client, monkeypatch, docker_discovered):
     token = await _bootstrap_owner(client)
     headers = _auth(token)
-    assert (await client.post("/api/v1/extensions/docker/enable", headers=headers)).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/docker/enable", headers=headers)).status_code == 200
 
     first = await client.post("/api/v1/demo/seed", headers=headers)
     second = await client.post("/api/v1/demo/seed", headers=headers)
@@ -163,21 +165,23 @@ async def test_docker_demo_endpoints_are_stable_and_use_no_transport(client, mon
 
     assert [(row["name"], row["state"]) for row in containers] == [
         ("beispiel-web", "running"), ("beispiel-datenbank", "running"), ("beispiel-archiv", "exited"),
+        ("beispiel-warnung", "running"), ("beispiel-neustart", "restarting"),
+        ("beispiel-pause", "paused"), ("beispiel-neu", "created"),
     ]
     assert next(row for row in containers if row["update_available"])["image"] == "nginx:1.27-alpine"
     assert updates[f"{host['id']}:beispiel-web"]["status"] == "update"
     assert metrics[f"{host['id']}:beispiel-web"] == {
         "cpu_percent": 1.8, "mem_used": 96 * 1024**2, "mem_limit": 2 * 1024**3,
     }
-    assert stacks[0]["project"] == "beispiel-stack" and stacks[0]["total"] == 3
-    assert usage["beispiel-stack"] == {"cpu_percent": 2.5, "mem_used": 480 * 1024**2}
+    assert stacks[0]["project"] == "beispiel-stack" and stacks[0]["total"] == 7
+    assert usage["beispiel-stack"] == {"cpu_percent": 5.7, "mem_used": 640 * 1024**2}
 
 
 @pytest.mark.asyncio
 async def test_normal_mode_has_no_docker_demo_data(client, docker_discovered):
     token = await _bootstrap_owner(client)
     headers = _auth(token)
-    assert (await client.post("/api/v1/extensions/docker/enable", headers=headers)).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/docker/enable", headers=headers)).status_code == 200
     assert (await client.get("/api/v1/ext/docker/widgets/matrix", headers=headers)).json()["data"] == []
 
 

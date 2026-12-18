@@ -33,6 +33,16 @@ _STATUS_CONTROL_RE = re.compile(
     r"|(?:\x1bP|\x90)[^\x1b\x90\x9c\r\n]*(?:\x1b\\|\x9c)"
 )
 
+UNSUPPORTED_MESSAGE = "Kein unterstützter Paketmanager (apt, dnf, apk) gefunden."
+REFRESH_PERMISSION_MESSAGE = (
+    "Paketlisten konnten nicht neu geladen werden, weil root-Rechte fehlen. Unter „Server & Zugänge“ "
+    "den Server mit „Root-Rechte ohne Passwort“ neu einrichten und erneut prüfen."
+)
+REFRESH_ENTERPRISE_MESSAGE = (
+    "Die Proxmox-Enterprise-Paketquelle verlangt ein Abo (401). Ohne Abo die Quelle "
+    "„pve-no-subscription“ nutzen und die Enterprise-Quelle abschalten. Die übrigen Quellen wurden geladen."
+)
+
 STATUS_ERRORS = {
     "dpkg": ("Die Paketverwaltung meldet einen dpkg-Fehler. Auf dem Server „sudo dpkg --configure -a“ ausführen, "
              "die dort angezeigten Fehler beheben und anschließend erneut prüfen."),
@@ -49,14 +59,14 @@ STATUS_ERRORS = {
 
 def detection_step(output: str) -> str:
     output = strip_terminal_control_sequences(_STATUS_CONTROL_RE.sub("", output))
-    sections, _, _ = _sections(output)
+    sections, _, duplicate = _sections(output)
     manager = (sections.get("pm") or [None])[0]
     if manager not in {"apt", "dnf", "apk", "none"}:
         return "Paketmanager erkennen"
     list_lines = sections.get("list", [])
     list_codes = _exit_codes(list_lines, _LIST_RC_RE)
     list_lines = [line.removeprefix(_STATUS_DATA_PREFIX).strip() for line in list_lines]
-    if _package_list_failed(manager, list_lines, list_codes):
+    if (duplicate and "end" not in sections) or _package_list_failed(manager, list_lines, list_codes):
         return "Paketliste lesen"
     refresh_codes = _exit_codes(sections.get("refresh", []), _REFRESH_RC_RE)
     if (refresh_codes and refresh_codes != ["0"]) or ("refresh" in sections and "list" not in sections and not refresh_codes):
@@ -64,6 +74,8 @@ def detection_step(output: str) -> str:
     if not list_codes:
         return "Paketliste lesen"
     if "end" not in sections:
+        if manager == "apt" and "phasing" in sections and _trial_runs(sections["phasing"]) is None:
+            return "APT-Probeläufe ausführen"
         return "Ergebnis abschließen"
     return "Paketliste auswerten"
 
@@ -398,7 +410,7 @@ def parse_status(output: str, *, stderr: str = "", exit_code: int | None = 0) ->
         return UpdateStatus(manager=manager if manager in _PACKAGE_MANAGERS else None,
                             error=STATUS_ERRORS["detection"], error_kind="detection")
     if manager == "none":
-        return UpdateStatus(manager=None, error="Kein unterstützter Paketmanager (apt, dnf, apk) gefunden.", unsupported=True)
+        return UpdateStatus(manager=None, error=UNSUPPORTED_MESSAGE, unsupported=True)
     if not error_kind and not _list_ok(manager, sections.get("list", [])):
         return UpdateStatus(manager=manager, error=STATUS_ERRORS["detection"], error_kind="detection")
     refresh_codes = _exit_codes(sections.get("refresh", []), _REFRESH_RC_RE)
@@ -464,11 +476,9 @@ def parse_status(output: str, *, stderr: str = "", exit_code: int | None = 0) ->
         error_kind = "detection"
     bad.extend(ln for ln in s.get("list", []) if _SOURCE_ERROR_RE.match(ln))
     if any("Permission denied" in ln or "are you root" in ln for ln in bad):
-        refresh_error = ("Paketlisten konnten nicht neu geladen werden, weil root-Rechte fehlen. Unter „Server & Zugänge“ "
-                         "den Server mit „Root-Rechte ohne Passwort“ neu einrichten und erneut prüfen.")
+        refresh_error = REFRESH_PERMISSION_MESSAGE
     elif any(_names_host(ln, PROXMOX_ENTERPRISE_HOST) for ln in bad):
-        refresh_error = ("Die Proxmox-Enterprise-Paketquelle verlangt ein Abo (401). Ohne Abo die Quelle "
-                         "„pve-no-subscription“ nutzen und die Enterprise-Quelle abschalten. Die übrigen Quellen wurden geladen.")
+        refresh_error = REFRESH_ENTERPRISE_MESSAGE
     elif bad:
         refresh_error = f"Nicht alle Paketquellen erreichbar: {_URL_CREDENTIALS_RE.sub(r'\1', bad[0])[:200]}"
 
@@ -680,6 +690,7 @@ class UpgradeResult:
     # Pakete, die apt zurückhält, weil das Update andere ersetzen oder entfernen müsste.
     kept_back: list[str] = field(default_factory=list)
     aborted: bool = False  # Der Server hat den Abbruch ohne Rückgabecode bestätigt.
+    error_kind: str | None = None
 
     @property
     def public(self) -> str:

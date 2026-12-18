@@ -10,7 +10,7 @@ import { authedFetch, errorFromBody } from "../../../_shared/frontend/src/api";
 import { useUnmountSignal } from "../../../_shared/frontend/src/lifecycle";
 import { Badge, Button, Card, Field, Notice, Page, Stat, buttonClass, inputClass, type Tone } from "../../../_shared/frontend/src/ui";
 import { deck } from "../../../_shared/frontend/src/deck";
-import { safeHref } from "../../../_shared/frontend/src/links";
+import { safeHref } from "../../../_shared/frontend/src/safeHref";
 
 const API = "/ext/pihole";
 const SETTINGS_PATH = "/settings/extensions/pihole";

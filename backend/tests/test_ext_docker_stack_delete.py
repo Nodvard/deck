@@ -7,7 +7,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
-from docker_stack_fakes import EXT_DIR, FakeExec, docker_on, ps, real_sftp, result, row  # noqa: F401 - Fixtures
+from docker_stack_fakes import EXT_DIR, FakeExec, docker_on as docker_on, ps, real_sftp as real_sftp, result, row
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -611,6 +611,16 @@ async def _foreign(env, *sources, name="dateimanager"):
     env.fake.containers.append(_container(name, "", sources))
 
 
+async def _prepare(change, *args, **kwargs):
+    change(*args, **kwargs)
+
+
+async def _symlink(env):
+    env.sftp.modes[FOLDER] = 0o120777
+    env.sftp.dirs.discard(FOLDER)
+    env.sftp.files[FOLDER] = b""
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("prepare", "reason"),
@@ -618,23 +628,22 @@ async def _foreign(env, *sources, name="dateimanager"):
         (lambda env: env.store.add("h1", _stack(project="innen", working_dir=f"{FOLDER}/innen", config_files=f"{FOLDER}/innen/compose.yaml")),
          "Darin liegt noch ein anderer Stack."),
         (lambda env: env.ctx.settings.set({"stack_roots": {"h1": FOLDER}}), "Das ist der Ordner für neue Stacks."),
-        (lambda env: _async(_realpath(env, {".": f"{FOLDER}/home"})), "Darin liegt der Heimatordner des Zugangs von Nodvard Deck."),
-        (lambda env: _async(env.sftp.modes.__setitem__(FOLDER, 0o120777) or env.sftp.dirs.discard(FOLDER) or env.sftp.files.__setitem__(FOLDER, b"")),
-         "Er ist ein Verweis auf einen anderen Ort oder kein Ordner."),
-        (lambda env: _async(_server_files(env.sftp, passwd=PASSWD + f"pi2:x:1002:1002::{FOLDER}:/bin/sh\n")),
+        (lambda env: _prepare(_realpath, env, {".": f"{FOLDER}/home"}), "Darin liegt der Heimatordner des Zugangs von Nodvard Deck."),
+        (_symlink, "Er ist ein Verweis auf einen anderen Ort oder kein Ordner."),
+        (lambda env: _prepare(_server_files, env.sftp, passwd=PASSWD + f"pi2:x:1002:1002::{FOLDER}:/bin/sh\n"),
          f"Darin liegt der Heimatordner von „pi2“ ({FOLDER})."),
-        (lambda env: _async(_server_files(env.sftp, passwd=PASSWD + f"svc:x:1003:1003::{FOLDER}/daten/svc:/bin/sh\n")),
+        (lambda env: _prepare(_server_files, env.sftp, passwd=PASSWD + f"svc:x:1003:1003::{FOLDER}/daten/svc:/bin/sh\n"),
          f"Darin liegt der Heimatordner von „svc“ ({FOLDER}/daten/svc)."),
-        (lambda env: _async(_server_files(env.sftp, mountinfo=MOUNTINFO + f"60 22 0:50 / {FOLDER} rw - nfs nas:/stacks rw\n")),
+        (lambda env: _prepare(_server_files, env.sftp, mountinfo=MOUNTINFO + f"60 22 0:50 / {FOLDER} rw - nfs nas:/stacks rw\n"),
          f"Unter {FOLDER} ist ein Laufwerk oder eine Freigabe eingehängt. Hänge es zuerst aus oder lösche den Ordner selbst."),
-        (lambda env: _async(_server_files(env.sftp, mountinfo=MOUNTINFO + "60 22 0:50 / /opt/stacks/shop/mit\\040leer rw - nfs nas:/x rw\n")),
+        (lambda env: _prepare(_server_files, env.sftp, mountinfo=MOUNTINFO + "60 22 0:50 / /opt/stacks/shop/mit\\040leer rw - nfs nas:/x rw\n"),
          f"Unter {FOLDER}/mit leer ist ein Laufwerk oder eine Freigabe eingehängt. Hänge es zuerst aus oder lösche den Ordner selbst."),
-        (lambda env: _async(setattr(env.sftp, "open", _unreadable)), "Er ließ sich auf dem Server nicht prüfen (Keine Berechtigung)."),
-        (lambda env: _async(_realpath(env, {FOLDER: "/etc/shop"})), "Er führt über einen Verweis nach /etc/shop, und dort löscht Nodvard Deck nichts."),
-        (lambda env: _async(_realpath(env, {FOLDER: "/home/pi"})), "Darin liegt der Heimatordner von „pi“ (/home/pi)."),
+        (lambda env: _prepare(setattr, env.sftp, "open", _unreadable), "Er ließ sich auf dem Server nicht prüfen (Keine Berechtigung)."),
+        (lambda env: _prepare(_realpath, env, {FOLDER: "/etc/shop"}), "Er führt über einen Verweis nach /etc/shop, und dort löscht Nodvard Deck nichts."),
+        (lambda env: _prepare(_realpath, env, {FOLDER: "/home/pi"}), "Darin liegt der Heimatordner von „pi“ (/home/pi)."),
         (lambda env: _foreign(env, f"{FOLDER}/daten"), f"Der Container „dateimanager“ gehört nicht zu diesem Stack und nutzt {FOLDER}/daten daraus."),
         (lambda env: _foreign(env, FOLDER, name="nodvard-deck"), f"Der Container „nodvard-deck“ gehört nicht zu diesem Stack und nutzt {FOLDER} daraus."),
-        (lambda env: _async(setattr(env.fake, "rm_probe", result(stderr="rm: unrecognized option '--one-file-system'\n", code=1))),
+        (lambda env: _prepare(setattr, env.fake, "rm_probe", result(stderr="rm: unrecognized option '--one-file-system'\n", code=1)),
          "rm auf dem Server kennt die Option --one-file-system nicht (etwa bei BusyBox), ohne sie könnte es in eingehängte Laufwerke "
          "hinein löschen. Lösche den Stack ohne Ordner und den Ordner danach selbst."),
     ],

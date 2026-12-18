@@ -48,6 +48,14 @@ class _Server:
         code, out = self.reply(original)
         return SimpleNamespace(exit_status=code, stdout=out.encode(), stderr=b"")
 
+    async def create_session(self, _factory, command, **kwargs):
+        data = bytearray()
+
+        async def wait():
+            return await self.run(command, input=data)
+
+        return SimpleNamespace(write=data.extend, write_eof=lambda: None), SimpleNamespace(wait=wait)
+
     def close(self) -> None:
         pass
 
@@ -63,7 +71,7 @@ def assert_short(server: _Server) -> None:
 
 
 @pytest.fixture
-def server(monkeypatch):
+def server(monkeypatch, db_session):
     from nodvard_deck.ext import context
 
     fake = _Server()
@@ -171,18 +179,29 @@ async def test_shield_updates(server, db_session, mode, packages, dist):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("settings", [{}, {"watch_use_clamdscan": True}], ids=["clamscan", "clamd"])
-async def test_shield_virus_watch_every_few_minutes(server, settings):
+@pytest.mark.parametrize("exclude_count", [0, 80], ids=["vorgabe", "80-ausnahmen"])
+async def test_shield_virus_watch_every_few_minutes(server, settings, exclude_count):
     from nodvard_deck_ext_shield import antivirus as av
     from nodvard_deck_ext_shield import defender as df
 
+    settings = {**settings, "exclude_paths": [f"/opt/daten/ausnahme-{i:03d}" for i in range(exclude_count)]}
     shield = df.Defender(_ctx(settings))
 
     async def minutes(*_args):
         return 17
 
+    async def batch(*_args):
+        return "1234567890abcdef"
+
     shield._watch_minutes = minutes
+    shield._watch_batch = batch
     await shield._scan_on_host(HOST, "scan_0123456789abcdef", "watch", list(av.WATCH_PATHS), settings)
-    assert_short(server)
+    if settings.get("watch_use_clamdscan") or exclude_count:
+        assert_short(server)
+    else:
+        [(command, original)] = server.sent
+        assert command == original
+        assert len(command.encode()) <= ssh.INLINE_COMMAND_MAX
 
 
 @pytest.mark.asyncio
@@ -211,10 +230,15 @@ async def test_shield_intrusion_check(server, files):
 
 
 @pytest.mark.asyncio
-async def test_docker_stack_list_with_sixty_stacks(server):
+async def test_docker_stack_list_with_sixty_stacks(server, monkeypatch):
     from docker_stack_fakes import row
+    from nodvard_deck.db import session as db
     from nodvard_deck_ext_docker import stacks as st
 
+    def reject_default_database():
+        pytest.fail("Der Test braucht eine eigene Datenbank.")
+
+    monkeypatch.setattr(db, "get_engine", reject_default_database)
     rows = [
         row(project=f"stack{i:02d}", name=f"stack{i:02d}-web-1", working_dir=f"/opt/stacks/stack{i:02d}",
             config_files=f"/opt/stacks/stack{i:02d}/compose.yaml")

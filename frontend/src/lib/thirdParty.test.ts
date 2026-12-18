@@ -3,11 +3,10 @@ import { describe, expect, it } from "vitest";
 
 import { NOVNC_SOURCE_URL, NOVNC_VERSION, THIRD_PARTY_LICENSES_IMAGE_PATH, THIRD_PARTY_LICENSES_URL } from "./thirdParty";
 
-// Das Kern-Projekt hat keine Node-Typen, darum geht `fs` ueber einen Import mit zusammengesetztem Namen
-// (wie in styles/contract.test.ts).
+// Das Kern-Projekt hat keine Node-Typen.
 const nodeFs = "node:" + "fs";
-const { readFileSync } = (await import(/* @vite-ignore */ nodeFs)) as { readFileSync: (file: string, encoding: "utf-8") => string };
-const readFromHere = (relative: string) => readFileSync(decodeURIComponent(new URL(relative, import.meta.url).pathname), "utf-8");
+const { readFileSync } = (await import(/* @vite-ignore */ nodeFs)) as { readFileSync: (file: URL, encoding: "utf-8") => string };
+const readFromHere = (relative: string) => readFileSync(new URL(relative, import.meta.url), "utf-8");
 
 describe("Hinweise auf mitgelieferte Fremdsoftware", () => {
   it("die genannte noVNC-Version ist die, die package-lock.json wirklich einbaut", () => {

@@ -20,6 +20,7 @@ ADMIN_PW = "admin-passwort-123"
 PROTECTED = [
     ("autonomy.mode", "full"), ("autonomy.max_risk", "high"), ("ssh.confirm_new_host_keys", False),
     ("system.update_check.auto_security", True),
+    ("system.trusted_proxies", ["172.18.0.5"]), ("security.deny_patterns", ["shutdown"]),
 ]
 
 
@@ -129,6 +130,57 @@ async def test_a_wrong_value_is_refused_before_the_password_is_asked(client):
     assert r.status_code == 422, r.text
     r = await client.put("/api/v1/settings/autonomy", json={"mode": "full", "max_risk": "riesig"}, headers=_h(owner))
     assert r.status_code == 422, r.text
+
+
+@pytest.mark.asyncio
+async def test_invalid_deny_pattern_does_not_consume_the_code(client, clock):
+    owner = await _owner(client)
+    secret = await _enable_totp(client, owner)
+    url = "/api/v1/settings/security.deny_patterns"
+    confirmation = {"current_password": OWNER_PW, "totp_code": pyotp.TOTP(secret).at(clock[0])}
+
+    invalid = await client.put(url, json={**confirmation, "value": ["(?<name>shutdown)"]}, headers=_h(owner))
+    assert invalid.status_code == 422, invalid.text
+    assert (await _values(client, owner))["security.deny_patterns"] == []
+
+    value = ["(?P<name>shutdown)"]
+    valid = await client.put(url, json={**confirmation, "value": value}, headers=_h(owner))
+    assert valid.status_code == 200, valid.text
+    assert (await _values(client, owner))["security.deny_patterns"] == value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("path", "body", "setting"), [
+    ("/settings/system.trusted_proxies", {"value": ["172.18.0.5"]}, "system.trusted_proxies"),
+    ("/settings/security.deny_patterns", {"value": ["shutdown"]}, "security.deny_patterns"),
+    ("/system/backups/key", {"password": "test-sicherungspasswort"}, None),
+])
+@pytest.mark.parametrize("revoked", [False, True], ids=["current_login", "revoked_login"])
+async def test_owner_write_uses_current_security_state(client, monkeypatch, path, body, setting, revoked):
+    from nodvard_deck.db import utcnow
+    from nodvard_deck.db.session import session_scope
+    from nodvard_deck.services import backups, settings
+
+    owner = await _owner(client)
+    setup = await client.post("/api/v1/me/totp/setup", json={"current_password": OWNER_PW}, headers=_h(owner))
+    assert setup.status_code == 200, setup.text
+    verify = auth_service.require_current_password
+
+    async def verify_with_account_change(session, user, password, **kwargs):
+        await verify(session, user, password, **kwargs)
+        async with session_scope() as other:
+            current = await other.get(User, user.id)
+            current.totp_confirmed_at = utcnow()
+            if revoked:
+                await auth_service.revoke_refresh_tokens(other, user.id)
+
+    monkeypatch.setattr(auth_service, "require_current_password", verify_with_account_change)
+    response = await client.put(f"/api/v1{path}", json={**body, "current_password": OWNER_PW}, headers=_h(owner))
+    assert response.status_code == (401 if revoked else 403)
+    if not revoked:
+        assert response.json()["code"] == "totp_missing"
+    async with session_scope() as session:
+        assert await settings.get_global(session, setting or backups.SETTING_KEY) is None
 
 
 @pytest.mark.asyncio

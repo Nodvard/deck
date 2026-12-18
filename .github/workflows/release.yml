@@ -41,7 +41,58 @@ permissions:
   contents: read
 
 jobs:
+  shield-echtdaten:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Shield-Echtdaten prüfen
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/shield-echtdaten"
+          "$RUNNER_TEMP/shield-echtdaten/bin/python" -m pip install -c deploy/constraints.txt -e sdk/python -e backend
+          "$RUNNER_TEMP/shield-echtdaten/bin/python" scripts/shield_echtdaten_pruefen.py --json
+
+  grossmengen:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Testumgebung installieren
+        run: pip install -c deploy/constraints.txt -e sdk/python -e "backend[dev]"
+      - name: Großmengen im Backend prüfen
+        timeout-minutes: 30
+        run: python -m pytest -c backend/pyproject.toml --grossmengen backend/tests/grossmengen backend/tests/test_grossmengen_guard.py --junitxml=grossmengen.xml -q
+      - name: Antwortzeiten aufbewahren
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: grossmengen
+          path: grossmengen.xml
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
+        with:
+          node-version: "22"
+      - run: npm ci
+        working-directory: frontend
+      - name: Großmengen im Frontend prüfen
+        timeout-minutes: 10
+        working-directory: frontend
+        run: npx vitest run -c vitest.grossmengen.config.ts
+
   image:
+    needs: [shield-echtdaten, grossmengen]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -50,8 +101,19 @@ jobs:
       attestations: write
     outputs:
       digest: ${{ steps.build.outputs.digest }}
+      kinds_annotation: ${{ steps.kinds.outputs.annotation }}
+      pelican: ${{ steps.pelican.outputs.enabled }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+
+      - name: Pelican-Abbild im Quellcode prüfen
+        id: pelican
+        run: |
+          if [ -f deploy/pelican/Dockerfile ]; then
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+          fi
 
       # Version fuer das Label ohne fuehrendes "v" (v0.6.0 -> 0.6.0). Ueber eine Umgebungs-
       # variable uebergeben, nicht in die Shell eingesetzt.
@@ -114,6 +176,8 @@ jobs:
         with:
           images: ${{ env.IMAGE_NAME }}
           labels: |
+            org.opencontainers.image.url=https://nodvard.com
+            org.opencontainers.image.documentation=https://github.com/nodvard/deck/blob/main/docs/README.md
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.licenses=PolyForm-Noncommercial-1.0.0
             org.opencontainers.image.version=${{ env.VERSION }}
@@ -155,6 +219,17 @@ jobs:
         with:
           syft-version: v1.33.0
 
+      - name: Debian-Quellarchive zum Digest sichern
+        env:
+          IMAGE: ${{ env.IMAGE_NAME }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: python3 scripts/release_debian_sources.py "$IMAGE" "$DIGEST" "$RUNNER_TEMP/debian-sources.txt"
+
+      - name: Zuordnung von Image und Debian-Quellarchiv signieren
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a  # v3.0.0
+        with:
+          subject-path: ${{ runner.temp }}/debian-sources.txt
+
       - name: Bausteinlisten erzeugen
         env:
           IMAGE: ${{ env.IMAGE_NAME }}
@@ -184,6 +259,107 @@ jobs:
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: docker buildx imagetools create --tag "$IMAGE_NAME:$VERSION" "$IMAGE_NAME@$DIGEST"
+
+  pelican-image:
+    needs: image
+    if: ${{ needs.image.outputs.pelican == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+
+      - name: Version aus dem Tag
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: echo "VERSION=${REF_NAME#v}" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130  # v3.7.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3.12.0
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9  # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Labels festlegen
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051  # v5.10.0
+        with:
+          images: ${{ env.IMAGE_NAME }}-pelican
+          labels: |
+            org.opencontainers.image.title=Nodvard Deck für Pelican
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.licenses=PolyForm-Noncommercial-1.0.0
+            org.opencontainers.image.version=${{ env.VERSION }}
+
+      - name: Bauen und veröffentlichen
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6.19.2
+        with:
+          context: .
+          file: deploy/pelican/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          sbom: true
+          provenance: mode=max
+          outputs: type=image,name=${{ env.IMAGE_NAME }}-pelican,push-by-digest=true,name-canonical=true,push=true
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: |
+            ${{ needs.image.outputs.kinds_annotation }}
+            index:org.opencontainers.image.version=${{ env.VERSION }}
+          build-args: |
+            BASIS=${{ env.IMAGE_NAME }}@${{ needs.image.outputs.digest }}
+
+      - name: Herkunft signieren
+        id: attest
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a  # v3.0.0
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}-pelican
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Syft laden
+        id: syft
+        uses: anchore/sbom-action/download-syft@f8bdd1d8ac5e901a77a92f111440fdb1b593736b  # v0.20.6
+        with:
+          syft-version: v1.33.0
+
+      - name: Bausteinlisten erzeugen
+        env:
+          IMAGE: ${{ env.IMAGE_NAME }}-pelican
+          DIGEST: ${{ steps.build.outputs.digest }}
+          SYFT: ${{ steps.syft.outputs.cmd }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          out="$RUNNER_TEMP/sbom"
+          mkdir -p "$out"
+          for arch in amd64 arm64; do
+            "$SYFT" "registry:$IMAGE@$DIGEST" --platform "linux/$arch" \
+              -o "spdx-json=$out/pelican-linux-$arch.spdx.json" \
+              -o "cyclonedx-json=$out/pelican-linux-$arch.cdx.json"
+          done
+          cp "$BUNDLE" "$out/pelican.sigstore.json"
+
+      - name: Bausteinlisten ablegen
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: release-sbom-pelican
+          path: ${{ runner.temp }}/sbom/*
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Versions-Tag setzen
+        if: ${{ contains(github.ref_name, '-') }}
+        env:
+          IMAGE: ${{ env.IMAGE_NAME }}-pelican
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: docker buildx imagetools create --tag "$IMAGE:$VERSION" "$IMAGE@$DIGEST"
 
   # Image des Update-Helfers (deploy/updater), Name: IMAGE_NAME mit "-updater". Erst nach dem Dashboard-Image (`needs`):
   # So gibt es keinen Helfer zu einem Tag, das der Schritt "Tag passt zu version.py" oben abgelehnt hat.
@@ -255,6 +431,8 @@ jobs:
           images: ${{ env.IMAGE_NAME }}-updater
           labels: |
             org.opencontainers.image.title=Nodvard Deck Update-Helfer
+            org.opencontainers.image.url=https://nodvard.com
+            org.opencontainers.image.documentation=https://github.com/nodvard/deck/blob/main/docs/en/FIRST-SETUP.md
             org.opencontainers.image.description=Aktualisiert Nodvard Deck auf Wunsch aus dem Dashboard (Compose-Installationen).
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.licenses=PolyForm-Noncommercial-1.0.0
@@ -288,6 +466,17 @@ jobs:
         uses: anchore/sbom-action/download-syft@f8bdd1d8ac5e901a77a92f111440fdb1b593736b  # v0.20.6
         with:
           syft-version: v1.33.0
+
+      - name: Debian-Quellarchive zum Digest sichern
+        env:
+          IMAGE: ${{ env.IMAGE_NAME }}-updater
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: python3 scripts/release_debian_sources.py "$IMAGE" "$DIGEST" "$RUNNER_TEMP/debian-sources.txt"
+
+      - name: Zuordnung von Image und Debian-Quellarchiv signieren
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a  # v3.0.0
+        with:
+          subject-path: ${{ runner.temp }}/debian-sources.txt
 
       - name: Bausteinlisten erzeugen
         env:
@@ -374,6 +563,8 @@ jobs:
           images: ${{ env.DOCK_IMAGE_NAME }}
           labels: |
             org.opencontainers.image.title=Nodvard Dock
+            org.opencontainers.image.url=https://nodvard.com
+            org.opencontainers.image.documentation=https://github.com/nodvard/deck/blob/main/docs/dock/README.md
             org.opencontainers.image.description=Container-Verwaltung für Docker: Nodvard Deck nur mit dem Modul Docker.
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.licenses=PolyForm-Noncommercial-1.0.0
@@ -416,6 +607,17 @@ jobs:
         uses: anchore/sbom-action/download-syft@f8bdd1d8ac5e901a77a92f111440fdb1b593736b  # v0.20.6
         with:
           syft-version: v1.33.0
+
+      - name: Debian-Quellarchive zum Digest sichern
+        env:
+          IMAGE: ${{ env.DOCK_IMAGE_NAME }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: python3 scripts/release_debian_sources.py "$IMAGE" "$DIGEST" "$RUNNER_TEMP/debian-sources.txt"
+
+      - name: Zuordnung von Image und Debian-Quellarchiv signieren
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a  # v3.0.0
+        with:
+          subject-path: ${{ runner.temp }}/debian-sources.txt
 
       - name: Bausteinlisten erzeugen
         env:
@@ -475,8 +677,11 @@ jobs:
   # (`persist-credentials: false`). Titel und Text eines neuen Entwurfs kommen aus docs/release-notes/<version>.md im
   # Tag.
   helper-release:
-    needs: [image, updater-image, dock-image]
-    if: ${{ !contains(github.ref_name, '-') }}
+    needs: [image, pelican-image, updater-image, dock-image]
+    if: >-
+      ${{ !cancelled() && !contains(github.ref_name, '-')
+      && needs.image.result == 'success' && needs.updater-image.result == 'success' && needs.dock-image.result == 'success'
+      && (needs.pelican-image.result == 'success' || (needs.image.outputs.pelican == 'false' && needs.pelican-image.result == 'skipped')) }}
     runs-on: ubuntu-latest
     concurrency:
       group: release-assets-${{ github.ref }}
@@ -508,13 +713,22 @@ jobs:
           DECK_DIGEST: ${{ needs.image.outputs.digest }}
           DOCK_IMAGE: ${{ env.DOCK_IMAGE_NAME }}
           DOCK_DIGEST: ${{ needs.dock-image.outputs.digest }}
+          PELICAN_IMAGE: ${{ env.IMAGE_NAME }}-pelican
+          PELICAN_DIGEST: ${{ needs.pelican-image.outputs.digest }}
+          PELICAN_RESULT: ${{ needs.pelican-image.result }}
           REPOSITORY: ${{ github.repository }}
         run: |
           [ -f "docs/release-notes/$VERSION.md" ] || echo "::warning::docs/release-notes/$VERSION.md fehlt im Tag: Ein neuer Entwurf bekommt nur Titel und Digest."
+          images=(deck dock updater)
+          pelican_args=()
+          if [ "$PELICAN_RESULT" = success ]; then
+            images+=(pelican)
+            pelican_args=(--pelican-image "$PELICAN_IMAGE" --pelican-digest "$PELICAN_DIGEST")
+          fi
           python3 scripts/release_helper_assets.py files --version "$VERSION" --image "$IMAGE" --digest "$DIGEST" --out "$RUNNER_TEMP/release" \
             --deck-image "$DECK_IMAGE" --deck-digest "$DECK_DIGEST" --dock-image "$DOCK_IMAGE" --dock-digest "$DOCK_DIGEST" \
-            --dock-compose deploy/nodvard-dock/compose.yml --repository "$REPOSITORY"
-          for name in deck dock updater; do
+            --dock-compose deploy/nodvard-dock/compose.yml --repository "$REPOSITORY" "${pelican_args[@]}"
+          for name in "${images[@]}"; do
             for arch in amd64 arm64; do
               test -s "$RUNNER_TEMP/sbom/$name-linux-$arch.spdx.json"
               test -s "$RUNNER_TEMP/sbom/$name-linux-$arch.cdx.json"
@@ -536,14 +750,14 @@ jobs:
           if gh release view "$TAG" --json body,assets > "$out/current.json" 2> "$out/view.err"; then
             dock_asset="$(python3 scripts/release_helper_assets.py merge --release-json "$out/current.json" \
               --section "$out/helper-digest.md" --out "$out/release-notes.md" --dock-asset-status)"
-            gh release upload "$TAG" "${assets[@]}" --clobber
+            gh release upload "$TAG" "${assets[@]}" "$out/install-proxmox-lxc.sh" --clobber
             gh release edit "$TAG" --notes-file "$out/release-notes.md"
             if [ "$dock_asset" = missing ]; then
               gh release upload "$TAG" "$dock"
             fi
             echo "::notice::$TAG ergänzt: Datei angehängt, Abschnitt mit dem Digest gesetzt. Titel, übriger Text und Status bleiben."
           elif grep -q "release not found" "$out/view.err"; then
-            gh release create "$TAG" --draft --verify-tag --title "$(cat "$out/release-title.txt")" --notes-file "$out/release-notes.md" "$dock" "${assets[@]}"
+            gh release create "$TAG" --draft --verify-tag --title "$(cat "$out/release-title.txt")" --notes-file "$out/release-notes.md" "$dock" "${assets[@]}" "$out/install-proxmox-lxc.sh"
             echo "::notice::Entwurf für $TAG angelegt. Veröffentlichen: auf GitHub unter Releases den Entwurf prüfen, dann „Publish release“."
           else
             cat "$out/view.err" >&2
@@ -552,7 +766,8 @@ jobs:
 
   # Erst nach erfolgreichem helper-release dürfen sich die Registry-Tags einer fertigen Version bewegen.
   release-tags:
-    needs: [image, updater-image, dock-image, helper-release]
+    needs: [image, pelican-image, updater-image, dock-image, helper-release]
+    if: ${{ !cancelled() && needs.helper-release.result == 'success' }}
     runs-on: ubuntu-latest
     concurrency:
       group: release-image-tags
@@ -578,10 +793,14 @@ jobs:
       - name: Versions-Tags setzen
         env:
           DECK_DIGEST: ${{ needs.image.outputs.digest }}
+          PELICAN_DIGEST: ${{ needs.pelican-image.outputs.digest }}
           UPDATER_DIGEST: ${{ needs.updater-image.outputs.digest }}
           DOCK_DIGEST: ${{ needs.dock-image.outputs.digest }}
         run: |
           docker buildx imagetools create --tag "$IMAGE_NAME:$VERSION" --tag "$IMAGE_NAME:${VERSION%.*}" "$IMAGE_NAME@$DECK_DIGEST"
+          if [ -n "$PELICAN_DIGEST" ]; then
+            docker buildx imagetools create --tag "$IMAGE_NAME-pelican:$VERSION" --tag "$IMAGE_NAME-pelican:${VERSION%.*}" "$IMAGE_NAME-pelican@$PELICAN_DIGEST"
+          fi
           docker buildx imagetools create --tag "$IMAGE_NAME-updater:$VERSION" "$IMAGE_NAME-updater@$UPDATER_DIGEST"
           docker buildx imagetools create --tag "$DOCK_IMAGE_NAME:$VERSION" "$DOCK_IMAGE_NAME@$DOCK_DIGEST"
 

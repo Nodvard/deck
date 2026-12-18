@@ -53,7 +53,7 @@ class Connection(BaseModel):
     transcoding_count: int | None = Field(description="Alle laufenden Umrechnungen; leer, wenn sich die Wiedergaben nicht lesen ließen.")
     playbacks: list[Playback] | None = Field(description="Laufende Wiedergaben, gekürzt; die Gesamtzahl steht in playback_count.")
     counts: LibraryCounts | None
-    latest: list[LatestItem] | None = Field(description="Zuletzt hinzugefügte Filme und Folgen, neueste zuerst.")
+    latest: list[LatestItem] | None = Field(description="Zuletzt hinzugefügte Medien, neueste zuerst.")
     problems: list[str] = Field(description="Abschnitte, die sich nicht lesen ließen, als deutsche Sätze; sonst leer.")
 
 

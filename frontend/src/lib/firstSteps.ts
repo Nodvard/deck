@@ -17,6 +17,7 @@ export interface ExtensionInfo {
    * sie weiter; fehlt bei einem älteren Backend und ohne Umbenennung. */
   legacy_ids?: string[];
   state: string;
+  pending_permissions?: string[];
   unavailable?: boolean;
   has_settings?: boolean;
   needs_setup?: boolean;
@@ -24,6 +25,7 @@ export interface ExtensionInfo {
 }
 
 export interface Preferences {
+  vard_enabled?: boolean;
   first_steps_dismissed: boolean;
   /** Fehlt bei einem älteren Server. */
   theme?: string;

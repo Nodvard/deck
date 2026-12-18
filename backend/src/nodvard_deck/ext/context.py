@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import http.cookiejar
 import ipaddress
+import json
 import logging
 import re
 import shlex
@@ -18,10 +19,12 @@ import socket
 import ssl
 import time
 import unicodedata
+import zlib
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
+from datetime import date
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
@@ -58,18 +61,26 @@ from nodvard_sdk import (
 )
 from nodvard_sdk.actions import ActionRequest, ActionResult, ActionSpec
 from nodvard_sdk.context import SecretHandleRef
-from nodvard_sdk.errors import CertificateMismatch, HostUnreachable, PermissionDenied, TargetAddressBlocked
+from nodvard_sdk.errors import (
+    CertificateMismatch,
+    HostUnreachable,
+    HttpResponseTooLarge,
+    PermissionDenied,
+    TargetAddressBlocked,
+)
 from nodvard_sdk.http import sha256_fingerprint
 from nodvard_sdk.types import PeerCertificate
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from ..core import known_actors, rbac, ssh, vault
 from ..core.events import get_event_bus
 from ..core.ssh_identity import ssh_identity
 from ..db.base import refresh_relationships, utcnow
 from ..db.session import get_engine, release_connection, session_scope
-from ..models import Action, Host, HostMerge, HostTag, NotificationDelivery, Secret, Setting, User
+from ..edition import of as edition_of
+from ..models import Action, Host, HostMerge, HostTag, Secret, Setting, User
 from ..services import audit as audit_service
 from ..services import extension_settings
 from ..services.hosts import host_to_sdk as _host_to_sdk
@@ -361,13 +372,24 @@ class UiHandle:
 
 
 class CapabilitiesHandle:
-    def __init__(self, runtime: ExtensionRuntime, ext_id: str, requires: list[str]) -> None:
+    def __init__(
+        self, runtime: ExtensionRuntime, ext_id: str, requires: list[str], perm: _PermissionChecker | None = None,
+    ) -> None:
         self._runtime = runtime
         self._ext_id = ext_id
         self._allowed = {r.split(">=", 1)[0].split("==", 1)[0].strip() for r in requires}
+        self._perm = perm if perm is not None else _PermissionChecker(ext_id, [])
 
     def provide(self, implementation: Any) -> None:
         from nodvard_sdk import ALL_CAPABILITIES
+        from nodvard_sdk.capabilities import (
+            ActionExecutor,
+            CommandRunner,
+            ConsoleTarget,
+            NotificationChannel,
+            ScopedTerminalTarget,
+            TerminalTarget,
+        )
 
         matched = [proto for proto in ALL_CAPABILITIES if isinstance(implementation, proto)]
         if not matched:
@@ -377,16 +399,36 @@ class CapabilitiesHandle:
                 f"Extension '{self._ext_id}': {implementation!r} erfüllt kein bekanntes "
                 f"Capability-Protokoll (nodvard_sdk.ALL_CAPABILITIES)."
             )
+        permissions = {
+            NotificationChannel: "notify.send",
+            ActionExecutor: "hosts.execute",
+            CommandRunner: "hosts.execute",
+            TerminalTarget: "hosts.execute",
+            ScopedTerminalTarget: "hosts.execute",
+            ConsoleTarget: "hosts.execute",
+        }
+        for proto in matched:
+            if permission := permissions.get(proto):
+                self._perm.require(permission)
         for proto in matched:
             self._runtime.capabilities.provide(self._ext_id, proto, implementation)
 
     async def query(self, protocol: type) -> list[Any]:
         """Capabilities aus `requires`, ohne Ausführungszugriff des Kerns."""
         from nodvard_sdk.capabilities import (
-            ActionExecutor, CommandRunner, ConsoleTarget, GuestOps, ScopedTerminalTarget, ServiceCatalog, TerminalTarget,
+            ActionExecutor,
+            CommandRunner,
+            ConsoleTarget,
+            GuestOps,
+            NotificationChannel,
+            ScopedTerminalTarget,
+            ServiceCatalog,
+            TerminalTarget,
         )
 
         core_only = (ActionExecutor, CommandRunner, TerminalTarget, ScopedTerminalTarget, ConsoleTarget)
+        if not self._perm.allows("notify.send"):
+            core_only += (NotificationChannel,)
         if protocol in core_only:
             return []
         allowed = self._allowed | {self._runtime.canonical(ext_id) for ext_id in self._allowed}
@@ -712,10 +754,11 @@ class SshSession:
         self._handle._perm.require("hosts.execute")
         gate.require_execution(self._target.host_id, ext_id=self._handle._perm.ext_id)
 
-    async def run(self, command: str, *, timeout_s: int = 30) -> ExecResult:
+    async def run(self, command: str, *, timeout_s: int = 30, terminal_controls: bool = False) -> ExecResult:
         self._require_execution()
         await self._handle._reject_denied(command)
-        result = await ssh.run(self._conn, command, timeout_s=timeout_s)
+        self._require_execution()
+        result = await ssh.run(self._conn, command, timeout_s=timeout_s, terminal_controls=terminal_controls)
         code, out, err = result
         return ExecResult(
             exit_code=code, stdout=out, stderr=err, duration_ms=0,
@@ -733,6 +776,14 @@ class SshSession:
             await ssh._close_quietly(conn)
 
 
+@dataclass(frozen=True)
+class _ReadAccess:
+    host_id: str
+    task: asyncio.Task | None
+    connect: Callable[[], Awaitable[asyncssh.SSHClientConnection]] | None
+    deadline: float | None
+
+
 class ExecHandle:
     """Der gemeinsame SSH-Layer (`core/ssh.py`) für Extensions; der Klartext der Zugangsdaten lebt nur im
     Aufrufrahmen."""
@@ -740,9 +791,19 @@ class ExecHandle:
     def __init__(self, perm: _PermissionChecker, settings: Any) -> None:
         self._perm = perm
         self._settings = settings
+        self._read_access = contextvars.ContextVar[_ReadAccess | None]("read_access", default=None)
+
+    def _active_read_access(self, host: SdkHost) -> _ReadAccess | None:
+        access = self._read_access.get()
+        if access is not None and access.host_id == host.id and access.task is asyncio.current_task():
+            return access
+        return None
 
     @contextlib.contextmanager
-    def read_access(self, host: SdkHost, *, timeout_s: float = 30.0) -> Iterator[None]:
+    def read_access(
+        self, host: SdkHost, *, timeout_s: float = 30.0, dedicated_connection: bool = False,
+        deadline: float | None = None,
+    ) -> Iterator[None]:
         """Begrenzt Leseabfragen im Hintergrund auf diesen Server und höchstens 60 Sekunden."""
         from ..core import gate
 
@@ -753,7 +814,27 @@ class ExecHandle:
         with gate.authorized_ssh(
             host.id, operations=frozenset({"command"}), ext_id=self._perm.ext_id, timeout_s=timeout_s,
         ):
-            yield
+            if not dedicated_connection and deadline is None:
+                yield
+                return
+            parent = self._active_read_access(host)
+            if parent is not None and parent.deadline is not None:
+                deadline = parent.deadline if deadline is None else min(parent.deadline, deadline)
+            with contextlib.ExitStack() as cleanup:
+                conn: asyncssh.SSHClientConnection | None = None
+
+                async def connection() -> asyncssh.SSHClientConnection:
+                    nonlocal conn
+                    if conn is None:
+                        conn = await self._connection(host, close_with=cleanup)
+                    return conn
+
+                connect = connection if dedicated_connection else (parent.connect if parent is not None else None)
+                token = self._read_access.set(_ReadAccess(host.id, asyncio.current_task(), connect, deadline))
+                try:
+                    yield
+                finally:
+                    self._read_access.reset(token)
 
     async def _resolve(
         self, host: SdkHost, *, credential_id: str | None = None,
@@ -785,6 +866,7 @@ class ExecHandle:
 
     async def _connection(
         self, host: SdkHost, *, expected_ssh_identity: str | None = None,
+        close_with: contextlib.ExitStack | None = None,
     ) -> asyncssh.SSHClientConnection:
         from ..core import gate
         from ..services import hosts as hosts_service
@@ -802,7 +884,9 @@ class ExecHandle:
                     target = replace(target, pinned_fingerprints=tuple(sorted(keys.items())))
                     await release_connection(session)
                 conn = await ssh.get_ssh_pool().get(
-                    session, target, credential_id=credential_id, connect_timeout_s=settings.ssh_connect_timeout_s
+                    session if close_with is None else None, target, credential_id=credential_id,
+                    connect_timeout_s=settings.ssh_connect_timeout_s,
+                    close_with=close_with,
                 )
                 # Eine angemeldete Verbindung ist der Beleg, dass der Zugang klappt (für das Abzeichen „Zugang“).
                 # Geschrieben wird nur, wenn der Beleg noch fehlt, und nur für den Zugang, mit dem verbunden wurde.
@@ -855,7 +939,8 @@ class ExecHandle:
     async def run(
         self, host: SdkHost, command: str, *, timeout_s: int = 60, user: str | None = None,
         log_command: str | None = None, expected_ssh_identity: str | None = None, terminal_controls: bool = False,
-        before_send: Callable[[], Awaitable[None]] | None = None,
+        before_send: Callable[[], Awaitable[None]] | None = None, dedicated_connection: bool = False,
+        max_output_bytes: int | None = None,
     ) -> ExecResult:
         """Führt eine autorisierte Leseabfrage oder freigegebene Aktion aus; `log_command` maskiert die Audit-Zeile."""
         self._perm.require("hosts.execute")
@@ -869,7 +954,7 @@ class ExecHandle:
         return await self._run(
             host, command, timeout_s=timeout_s, log_command=log_command, stdin=None,
             expected_ssh_identity=expected_ssh_identity, terminal_controls=terminal_controls,
-            before_send=before_send,
+            before_send=before_send, dedicated_connection=dedicated_connection, max_output_bytes=max_output_bytes,
         )
 
     async def run_argv(
@@ -894,26 +979,34 @@ class ExecHandle:
     async def _run(
         self, host: SdkHost, command: str, *, timeout_s: int, log_command: str | None, stdin: bytes | None,
         expected_ssh_identity: str | None = None, terminal_controls: bool = False,
-        before_send: Callable[[], Awaitable[None]] | None = None,
+        before_send: Callable[[], Awaitable[None]] | None = None, dedicated_connection: bool = False,
+        max_output_bytes: int | None = None,
     ) -> ExecResult:
         from ..core import gate
 
         await self._reject_denied(command, log_command=log_command)
         gate.require_execution(host.id, ext_id=self._perm.ext_id)
 
-        import time
-
-        conn = (
-            await self._connection(host) if expected_ssh_identity is None
-            else await self._connection(host, expected_ssh_identity=expected_ssh_identity)
-        )
-        if before_send is not None:
-            await before_send()
-        started = time.monotonic()
-        result = await ssh.run(
-            conn, command, timeout_s=timeout_s, stdin=stdin, posix_shell=host.os_family != "windows",
-            terminal_controls=terminal_controls,
-        )
+        with contextlib.ExitStack() as cleanup:
+            connection_options: dict[str, Any] = {}
+            if expected_ssh_identity is not None:
+                connection_options["expected_ssh_identity"] = expected_ssh_identity
+            if dedicated_connection:
+                connection_options["close_with"] = cleanup
+            access = self._active_read_access(host)
+            if access is not None and access.connect is not None and not connection_options:
+                conn = await access.connect()
+            else:
+                conn = await self._connection(host, **connection_options)
+            if before_send is not None:
+                await before_send()
+            started = time.monotonic()
+            deadline_options = {"deadline": access.deadline} if access is not None and access.deadline is not None else {}
+            limits = {"max_output_bytes": max_output_bytes} if max_output_bytes is not None else {}
+            result = await ssh.run(
+                conn, command, timeout_s=timeout_s, stdin=stdin, posix_shell=host.os_family != "windows",
+                terminal_controls=terminal_controls, **deadline_options, **limits,
+            )
         exit_code, stdout, stderr = result
         return ExecResult(
             exit_code=exit_code, stdout=stdout, stderr=stderr,
@@ -922,25 +1015,32 @@ class ExecHandle:
         )
 
     async def _reject_denied(self, command: str, *, log_command: str | None = None) -> None:
-        from ..core import deny_patterns
-
-        matched = deny_patterns.match_deny_patterns(command)
-        if matched is None:
-            return
-        from ..core import gate
+        from ..core import deny_patterns, gate
         from ..services import audit as audit_service
 
+        try:
+            async with session_scope() as session:
+                extra = await gate._extra_deny_patterns(session)
+        except Exception as exc:
+            raise gate.blocked(
+                "deny_pattern:custom-load",
+                "Die eigenen Sperrmuster konnten nicht geladen werden. Der Befehl wurde nicht gesendet.",
+            ) from exc
+        denied = await deny_patterns.check_command(command, extra)
+        if denied is None:
+            return
+        rule, detail = denied
         async with session_scope() as session:
             await audit_service.log(
                 session, actor_type="extension", actor_id=self._perm.ext_id,
                 action="exec.denied", outcome="denied",
-                reason=f"Sperrmuster '{matched.id}' getroffen: {matched.description}",
+                reason=detail,
                 detail={
                     "command": command if log_command is None else log_command,
-                    "rule": f"deny_pattern:{matched.id}",
+                    "rule": rule,
                 },
             )
-        raise gate.blocked(f"deny_pattern:{matched.id}", matched.description)
+        raise gate.blocked(rule, detail)
 
     def stream(self, host: SdkHost, command: str) -> Any:
         """Wie `run()` (Berechtigung und Sperrliste beim Betreten geprüft), aber mit laufender Ausgabe; beim
@@ -1152,6 +1252,11 @@ class SecretsHandle:
                 owner_ext_id=self._ext_id,
                 description=description or "",
             )
+            await audit_service.log(
+                session, actor_type="extension", actor_id=self._ext_id, action="extension.secret_set",
+                outcome="success", target_type="extension", target_id=self._ext_id,
+                detail={"label": label, "replaced": False},
+            )
             return vault.SecretHandle(id=secret.id, label=secret.label, kind=secret.kind)
 
     async def exists(self, label: str) -> bool:
@@ -1277,28 +1382,75 @@ class SettingsHandle:
             record = await get_record(session, self._store_id)
             return dict(record.settings) if record else {}
 
+    @asynccontextmanager
+    async def locked(self) -> AsyncIterator[None]:
+        async with extension_settings.lock_for(self._store_id):
+            yield
+
     async def set(self, values: dict[str, Any]) -> None:
         """Speichert die Werte ohne Schema-Validierung (`declare()`) und ruft danach `on_settings_changed`."""
-        await self._change(lambda _: values)
+        async def change(_session: AsyncSession, _current: dict[str, Any]) -> dict[str, Any]:
+            return values
+
+        await self._change(change)
 
     async def update(self, key: str, transform: Callable[[Any], Any]) -> None:
         """Ändert einen Schlüssel unter der gemeinsamen Einstellungssperre."""
-        def change(values: dict[str, Any]) -> dict[str, Any]:
+        async def change(_session: AsyncSession, values: dict[str, Any]) -> dict[str, Any]:
             values[key] = transform(values.get(key))
             return values
 
         await self._change(change)
 
-    async def _change(self, transform: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
+    async def update_for_host(self, key: str, host_id: str, transform: Callable[[Any, str], Any]) -> str | None:
+        _PermissionChecker(self._ext_id, self._loaded.granted_permissions).require("hosts.read")
+        resolved_id = None
+
+        async def change(session: AsyncSession, values: dict[str, Any]) -> dict[str, Any] | None:
+            nonlocal resolved_id
+            query = select(Host.id)
+            resolved_id = await session.scalar(query.where(Host.id == host_id))
+            if resolved_id is None:
+                resolved_id = await session.scalar(query.join(HostMerge, HostMerge.host_id == Host.id).where(
+                    HostMerge.source_id == host_id,
+                ))
+            if resolved_id is None:
+                return None
+
+            previous = values.get(key)
+            values[key] = transform(previous, resolved_id)
+            if self._store_id == "system":
+                if key == "warn_metric_by_host":
+                    await extension_settings.record_alarm_rule_edits(session, resolved_id, previous, values[key])
+                elif key == "warn_temp_by_host":
+                    await extension_settings.record_temp_limit_edit(session, resolved_id, previous, values[key])
+            return values
+
+        await self._change(change, for_host=True)
+        return resolved_id
+
+    async def _change(
+        self, transform: Callable[[AsyncSession, dict[str, Any]], Awaitable[dict[str, Any] | None]],
+        *, for_host: bool = False,
+    ) -> None:
         from ..services.extensions import get_record
 
         async with extension_settings.lock_for(self._store_id):
             async with session_scope() as session:
+                await extension_settings.reserve_merge_settings_write(session, self._store_id, for_host=for_host)
                 record = await get_record(session, self._store_id)
-                values = transform(dict(record.settings or {}) if record else {})
+                current = dict(record.settings or {}) if record else {}
+                before = json.dumps(current, sort_keys=True)
+                values = await transform(session, current)
+                if values is None:
+                    return
                 if record is not None:
-                    record.settings = values
-                    await session.flush()
+                    # Der JSON-Speicher wandelt auch Zahlenschlüssel in Text um.
+                    stored = json.loads(json.dumps(values))
+                    if json.dumps(stored, sort_keys=True) != before:
+                        record.settings = values
+                        flag_modified(record, "settings")
+                        await session.flush()
 
         await self._notify_changed(values)
 
@@ -1460,12 +1612,14 @@ class NotifyHandle:
         self._perm = perm
         self._ext_id = ext_id
 
-    async def send(self, notification: SdkNotification, *, raise_on_failure: bool = False) -> NotifyResult:
+    async def send(
+        self, notification: SdkNotification, *, raise_on_failure: bool = False, retry_notification_id: str | None = None,
+    ) -> NotifyResult:
         from ..services import notifications as notifications_service
 
         self._perm.require("notify.send")
         async with session_scope() as session:
-            row, suppressed = await notifications_service.deliver(
+            row, suppressed, statuses = await notifications_service._deliver_attempt(
                 session,
                 title=notification.title,
                 body=notification.body,
@@ -1474,19 +1628,68 @@ class NotifyHandle:
                 correlation_id=notification.correlation_id,
                 payload=notification.payload,
                 raise_on_failure=raise_on_failure,
+                retry_notification_id=retry_notification_id,
             )
-            # `deliver()` hat die Zustellprotokolle gerade geschrieben; ein ausgefallener oder nicht eingerichteter
-            # Kanal steht dort als "failed" und darf nicht als "gesendet" durchgehen.
-            statuses = (
-                await session.execute(
-                    select(NotificationDelivery.status).where(NotificationDelivery.notification_id == row.id)
-                )
-            ).scalars().all()
+        return self._result_from_statuses(row.id, suppressed, statuses)
+
+    async def retry(
+        self, notification_id: str, *, correlation_id: str | None = None, raise_on_failure: bool = False,
+        body: str | None = None,
+    ) -> NotifyResult | None:
+        from ..models import Notification
+        from ..services import notification_types
+        from ..services import notifications as notifications_service
+        from ..services import settings as settings_service
+
+        self._perm.require("notify.send")
+        async with session_scope() as session:
+            row = await session.get(Notification, notification_id)
+            if row is None or row.source_ext_id != self._ext_id:
+                return None
+            if correlation_id is not None and row.correlation_id != correlation_id:
+                return None
+            previous = await self._delivery_result(session, row.id, False)
+            if previous.delivered:
+                return previous
+            if await notifications_service.would_suppress(session, row.payload):
+                return NotifyResult(notification_id=row.id, suppressed=True, delivered=False)
+            preferences = await settings_service.get_global(session, notification_types.SETTING_KEY, {})
+            delivery = notifications_service.PreparedDelivery(row, False, preferences)
+            if body is not None and body != row.body:
+                row.body = body
+                await session.commit()
+            else:
+                await release_connection(session)
+            statuses = await notifications_service.dispatch(
+                session, delivery, raise_on_failure=raise_on_failure, publish_notification=False,
+            )
+            return self._result_from_statuses(row.id, False, statuses)
+
+    @staticmethod
+    async def _delivery_result(session: AsyncSession, notification_id: str, suppressed: bool) -> NotifyResult:
+        from ..models import NotificationDelivery
+
+        statuses = (await session.scalars(
+            select(NotificationDelivery.status).where(NotificationDelivery.notification_id == notification_id)
+        )).all()
+        return NotifyHandle._result_from_statuses(notification_id, suppressed, statuses)
+
+    @staticmethod
+    def _result_from_statuses(notification_id: str, suppressed: bool, statuses: Sequence[str]) -> NotifyResult:
         delivered = any(s == "sent" for s in statuses)
         # "Übersprungen" nur, wenn das der ganze Grund ist: Ist daneben ein Kanal ausgefallen, wäre
         # `skipped=True` eine Entwarnung ("liegt nur unter der Mindest-Stufe"), die den Ausfall versteckt.
         skipped = not delivered and any(s == "skipped" for s in statuses) and not any(s == "failed" for s in statuses)
-        return NotifyResult(notification_id=row.id, suppressed=suppressed, delivered=delivered, skipped=skipped)
+        return NotifyResult(notification_id=notification_id, suppressed=suppressed, delivered=delivered, skipped=skipped)
+
+    async def send_once_per_day(self, notification: SdkNotification, *, day: date, key: str) -> bool:
+        from ..services import notifications as notifications_service
+
+        self._perm.require("notify.send")
+        async with session_scope() as session:
+            return await notifications_service.deliver_once_per_day(
+                session, notification, source_ext_id=self._ext_id, day=day, key=key,
+            )
 
     async def would_suppress(self, *, host_id: str | None = None, host_ids: Sequence[str] | None = None) -> bool:
         """Nur lesen: dieselbe Prüfung wie in `send()`, ohne Verlaufseintrag."""
@@ -1643,16 +1846,15 @@ class ActionsHandle:
 
     async def check_permissions(self, permissions: Sequence[str]) -> None:
         """Prüft die Rechte der Erweiterung und der Menschen im laufenden Aufruf."""
-        await self._check_permissions(permissions, permissions)
+        await self._check_permissions(permissions, () if self.execution_id() is not None else permissions)
 
     async def _check_permissions(self, extension_permissions: Sequence[str], caller_permissions: Sequence[str]) -> None:
+        from ..core import gate as gate_service
         from ..services.auth import user_has_permission
 
         for permission in extension_permissions:
             self._perm.require(permission)
-        if self.execution_id() is not None:
-            return
-        user_ids = known_actors.user_ids()
+        user_ids = gate_service.caller_user_ids()
         if not caller_permissions or not user_ids:
             return
         async with session_scope() as session:
@@ -2062,6 +2264,164 @@ async def _read_peer_certificate(
 _MAX_PINNED_CLIENTS = 8
 """So viele Clients mit gepinntem Zertifikat hält ein Handle offen (je Fingerabdruck einer); der älteste geht zu."""
 
+HTTP_MAX_RESPONSE_BYTES = 128 * 1024 * 1024
+"""Größte Antwort bei `ctx.http.get`, `post` und `request`, vor und nach dem Entpacken."""
+
+_LIMIT_HTTP_RESPONSE = "nodvard.limit_http_response"
+_HTTP_COMPRESSION = {"gzip": zlib.MAX_WBITS | 16, "deflate": zlib.MAX_WBITS}
+_HTTP_DECODE_CHUNK_BYTES = 16 * 1024
+_HTTP_MAX_GZIP_MEMBERS = 1024
+
+
+class _HttpResponseTooLarge(httpx.ProtocolError, HttpResponseTooLarge):
+    pass
+
+
+def _http_response_too_large(request: httpx.Request, limit: int) -> _HttpResponseTooLarge:
+    return _HttpResponseTooLarge(
+        f"Die HTTP-Antwort ist zu groß (höchstens {limit} Bytes).", request=request,
+    )
+
+
+class _BoundedHttpDecoder:
+    def __init__(self, encoding: str, request: httpx.Request, limit: int, *, wbits: int | None = None) -> None:
+        self._request = request
+        self._encoding = encoding
+        self._decoder = zlib.decompressobj(_HTTP_COMPRESSION[encoding] if wbits is None else wbits)
+        self._limit = limit
+        self._remaining = limit
+        self._gzip_members = 1
+
+    def decode(self, data: bytes) -> bytes:
+        try:
+            return self._decode_block(data)
+        except zlib.error as exc:
+            raise httpx.DecodingError(str(exc), request=self._request) from exc
+
+    def _decode_block(self, data: bytes) -> bytes:
+        parts: list[bytes] = []
+        remaining = memoryview(data)
+        # zlib kopiert die Bytes hinter jedem gzip-Abschnitt in unused_data.
+        while remaining:
+            chunk: bytes | memoryview = remaining[:_HTTP_DECODE_CHUNK_BYTES]
+            remaining = remaining[_HTTP_DECODE_CHUNK_BYTES:]
+            while chunk:
+                if self._decoder.eof:
+                    if self._encoding != "gzip":
+                        raise httpx.DecodingError(
+                            "Unerwartete Daten nach Ende der HTTP-Komprimierung.", request=self._request,
+                        )
+                    if self._gzip_members >= _HTTP_MAX_GZIP_MEMBERS:
+                        raise httpx.DecodingError(
+                            "Die HTTP-Antwort enthält zu viele gzip-Abschnitte.", request=self._request,
+                        )
+                    self._gzip_members += 1
+                    self._decoder = zlib.decompressobj(_HTTP_COMPRESSION["gzip"])
+                decoded = self._decode_chunk(chunk)
+                if decoded:
+                    parts.append(decoded)
+                chunk = self._decoder.unused_data
+        return b"".join(parts)
+
+    def finish(self) -> bytes:
+        if not self._decoder.eof:
+            raise httpx.DecodingError(
+                f"Unvollständiger {self._encoding}-Abschnitt in der HTTP-Antwort.", request=self._request,
+            )
+        return b""
+
+    def _decode_chunk(self, data: bytes | memoryview) -> bytes:
+        # Ein zusätzliches Byte erkennt eine Überschreitung, auch wenn das Budget schon null ist.
+        decoded = self._decoder.decompress(data, self._remaining + 1)
+        self._remaining -= len(decoded)
+        if self._remaining < 0:
+            raise _http_response_too_large(self._request, self._limit)
+        return decoded
+
+
+class _DeflateHttpDecoder:
+    def __init__(self, request: httpx.Request, limit: int) -> None:
+        self._decoder: _BoundedHttpDecoder | None = None
+        self._candidates = {
+            _BoundedHttpDecoder("deflate", request, limit): bytearray(),
+            _BoundedHttpDecoder("deflate", request, limit, wbits=-zlib.MAX_WBITS): bytearray(),
+        }
+
+    def decode(self, data: bytes) -> bytes:
+        if self._decoder is not None:
+            return self._decoder.decode(data)
+        return self._choose(data)
+
+    def finish(self) -> bytes:
+        if self._decoder is not None:
+            return self._decoder.finish()
+        return self._choose(None)
+
+    def _choose(self, data: bytes | None) -> bytes:
+        # Raw-Deflate kann auch nach dem ersten Teilstück wie zlib aussehen.
+        errors: list[Exception] = []
+        for decoder, buffered in list(self._candidates.items()):
+            try:
+                buffered.extend(decoder.finish() if data is None else decoder.decode(data))
+            except (httpx.DecodingError, _HttpResponseTooLarge) as exc:
+                errors.append(exc)
+                del self._candidates[decoder]
+        if not self._candidates:
+            raise errors[0]
+        if data is not None and len(self._candidates) > 1:
+            return b""
+        # Falls beide vollständig sind, hat das standardisierte zlib-Format Vorrang.
+        self._decoder, buffered = next(iter(self._candidates.items()))
+        self._candidates.clear()
+        return bytes(buffered)
+
+
+async def _read_limited_http_response(response: httpx.Response) -> None:
+    request = response.request
+    limit = request.extensions.get(_LIMIT_HTTP_RESPONSE)
+    if limit is None:
+        return
+    if response.is_stream_consumed:
+        if len(response.content) > limit:
+            raise _http_response_too_large(request, limit)
+        return
+
+    encodings = []
+    if request.method != "HEAD" and response.status_code >= 200 and response.status_code not in (204, 205, 304):
+        encodings = [
+            value for entry in response.headers.get_list("content-encoding", split_commas=True)
+            if (value := entry.strip().lower()) not in ("", "identity")
+        ]
+    # Auch ein Stapel von Decodern belegt Speicher, bevor das erste Byte entpackt ist.
+    if len(encodings) > 4 or any(value not in _HTTP_COMPRESSION for value in encodings):
+        raise httpx.DecodingError("Die HTTP-Antwort verwendet eine nicht unterstützte Kodierung.", request=request)
+    decoders = [
+        _DeflateHttpDecoder(request, limit) if value == "deflate" else _BoundedHttpDecoder(value, request, limit)
+        for value in reversed(encodings)
+    ]
+
+    received = 0
+    body = bytearray()
+    async for chunk in response.aiter_raw():
+        received += len(chunk)
+        if received > limit:
+            raise _http_response_too_large(request, limit)
+        for decoder in decoders:
+            if not chunk:
+                break
+            chunk = decoder.decode(chunk)
+        if len(body) + len(chunk) > limit:
+            raise _http_response_too_large(request, limit)
+        body.extend(chunk)
+    if received:
+        chunk = b""
+        for decoder in decoders:
+            if chunk:
+                chunk = decoder.decode(chunk)
+            chunk += decoder.finish()
+        body.extend(chunk)
+    response._content = bytes(body)
+
 
 class _NoCookies(http.cookiejar.DefaultCookiePolicy):
     # Cookies für eine einzelne Anfrage setzt der Aufrufer selbst.
@@ -2106,6 +2466,22 @@ _LOCAL_NETWORKS = tuple(
 """Deck selbst, link-lokal und unspezifiziert: nur mit einem Eintrag `net.outbound:<cidr>` innerhalb dieser Netze."""
 
 _IpAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+_IpNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def outbound_scope(permission: str) -> _IpNetwork | None:
+    """Liefert das Netz einer auf IP-Adressen beschränkten HTTP-Freigabe."""
+    base, _, scope = permission.partition(":")
+    if base != "net.outbound" or not scope:
+        return None
+    try:
+        return ipaddress.ip_network(scope, strict=False)
+    except ValueError:
+        return None
+
+
+def is_local_scope(network: _IpNetwork) -> bool:
+    return any(network.version == local.version and network.subnet_of(local) for local in _LOCAL_NETWORKS)
 
 
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
@@ -2215,11 +2591,21 @@ class HttpHandle:
         ]
         # Eigener Transport ohne Proxy aus der Umgebung: Die Zielprüfung sieht nur die URL, und ein Proxy bekäme
         # `Authorization` und das Ziel, ohne dass die Erweiterung dafür freigegeben wurde.
-        self._client = httpx.AsyncClient(transport=_direct_transport(self._checked_addresses))
+        self._client = self._new_client()
         self._insecure_client: httpx.AsyncClient | None = None
         self._cookie_free_clients: dict[bool, httpx.AsyncClient] = {}
         self._pinned_clients: OrderedDict[bytes, httpx.AsyncClient] = OrderedDict()
         self._closing: set[asyncio.Future[Any]] = set()
+
+    def _new_client(
+        self, *, verify: bool | ssl.SSLContext = True, cookies: http.cookiejar.CookieJar | None = None,
+    ) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            transport=_direct_transport(self._checked_addresses, verify=verify),
+            cookies=cookies,
+            # HTTPX kann Zwischenantworten einer Anmeldung schon vor der Rückgabe lesen.
+            event_hooks={"response": [_read_limited_http_response]},
+        )
 
     def _require_target_allowed(self, url: str) -> None:
         if not self._cidrs:
@@ -2289,8 +2675,8 @@ class HttpHandle:
             self._perm.require("net.outbound.insecure_tls")
         if not use_cookie_jar:
             if insecure_tls not in self._cookie_free_clients:
-                self._cookie_free_clients[insecure_tls] = httpx.AsyncClient(
-                    transport=_direct_transport(self._checked_addresses, verify=not insecure_tls),
+                self._cookie_free_clients[insecure_tls] = self._new_client(
+                    verify=not insecure_tls,
                     cookies=http.cookiejar.CookieJar(policy=_NoCookies()),
                 )
             return self._cookie_free_clients[insecure_tls]
@@ -2300,7 +2686,7 @@ class HttpHandle:
         # selbstsignierte Standardzertifikat von Proxmox). Die eigene Berechtigung macht das im Manifest sichtbar und
         # bestätigungspflichtig: `net.outbound` allein erlaubt nicht, die Zertifikatsprüfung abzuschalten.
         if self._insecure_client is None:
-            self._insecure_client = httpx.AsyncClient(transport=_direct_transport(self._checked_addresses, verify=False))
+            self._insecure_client = self._new_client(verify=False)
         return self._insecure_client
 
     @staticmethod
@@ -2326,8 +2712,8 @@ class HttpHandle:
         if client is not None:
             self._pinned_clients.move_to_end(expected)
             return client
-        client = httpx.AsyncClient(
-            transport=_direct_transport(self._checked_addresses, verify=_pinned_ssl_context(expected)),
+        client = self._new_client(
+            verify=_pinned_ssl_context(expected),
             cookies=http.cookiejar.CookieJar(policy=_NoCookies()),
         )
         self._pinned_clients[expected] = client
@@ -2353,25 +2739,29 @@ class HttpHandle:
         )
 
     async def get(self, url: str, *, insecure_tls: bool = False, pinned_sha256: str | None = None, **kwargs: Any) -> Any:
-        self._require_target_allowed(url)
-        self._refuse_redirects(kwargs)
-        return await self._client_for(insecure_tls=insecure_tls, pinned_sha256=pinned_sha256, url=url).get(url, **kwargs)
+        return await self.request("GET", url, insecure_tls=insecure_tls, pinned_sha256=pinned_sha256, **kwargs)
 
     async def post(self, url: str, *, insecure_tls: bool = False, pinned_sha256: str | None = None, **kwargs: Any) -> Any:
-        self._require_target_allowed(url)
-        self._refuse_redirects(kwargs)
-        return await self._client_for(insecure_tls=insecure_tls, pinned_sha256=pinned_sha256, url=url).post(url, **kwargs)
+        return await self.request("POST", url, insecure_tls=insecure_tls, pinned_sha256=pinned_sha256, **kwargs)
 
     async def request(
         self, method: str, url: str, *, insecure_tls: bool = False, pinned_sha256: str | None = None,
-        use_cookie_jar: bool = True, **kwargs: Any,
+        use_cookie_jar: bool = True, max_response_bytes: int | None = None, **kwargs: Any,
     ) -> Any:
         self._require_target_allowed(url)
         self._refuse_redirects(kwargs)
+        limit = HTTP_MAX_RESPONSE_BYTES
+        if max_response_bytes is not None:
+            if type(max_response_bytes) is not int or max_response_bytes <= 0:
+                raise ValueError("max_response_bytes muss eine positive ganze Zahl sein.")
+            limit = min(limit, max_response_bytes)
         client = self._client_for(
             insecure_tls=insecure_tls, pinned_sha256=pinned_sha256, url=url, use_cookie_jar=use_cookie_jar,
         )
-        return await client.request(method, url, **kwargs)
+        headers = httpx.Headers(kwargs.pop("headers", None))
+        headers.setdefault("Accept-Encoding", ", ".join(_HTTP_COMPRESSION))
+        extensions = {**(kwargs.pop("extensions", None) or {}), _LIMIT_HTTP_RESPONSE: limit}
+        return await client.request(method, url, headers=headers, extensions=extensions, **kwargs)
 
     async def peer_certificate(self, url: str, *, timeout_s: float = 10.0) -> PeerCertificate:
         """Liest das Zertifikat des Ziels ohne Anfrage: erst streng, sonst ohne Prüfung nur zum Lesen, direkt und
@@ -2393,13 +2783,17 @@ class HttpHandle:
             trusted = False
         return _describe_certificate(der, trusted=trusted)
 
-    def stream(  # noqa: ANN201 - httpx.AsyncClient.stream()s eigener Typ
-        self, method: str, url: str, *, insecure_tls: bool = False, pinned_sha256: str | None = None, **kwargs: Any
-    ):
+    def stream(
+        self, method: str, url: str, *, insecure_tls: bool = False, pinned_sha256: str | None = None,
+        use_cookie_jar: bool = True, **kwargs: Any,
+    ) -> contextlib.AbstractAsyncContextManager[httpx.Response]:
         """Streamt die Antwort statt sie ganz zu lesen (Wrapper um `AsyncClient.stream()`), etwa für große Dateien."""
         self._require_target_allowed(url)
         self._refuse_redirects(kwargs)
-        return self._client_for(insecure_tls=insecure_tls, pinned_sha256=pinned_sha256, url=url).stream(method, url, **kwargs)
+        client = self._client_for(
+            insecure_tls=insecure_tls, pinned_sha256=pinned_sha256, url=url, use_cookie_jar=use_cookie_jar,
+        )
+        return client.stream(method, url, **kwargs)
 
     def websocket(
         self,
@@ -2473,14 +2867,21 @@ class DbHandle:
 
     # Schutz vor Fehlern und eingeschleustem SQL, keine Sandbox: Extension-Code läuft im selben Prozess.
 
-    def __init__(self, ext_id: str, table_prefix: str | tuple[str, ...]) -> None:
+    def __init__(
+        self, ext_id: str, table_prefix: str | tuple[str, ...], *, known_prefixes: set[str] | None = None,
+        table_owners: dict[str, str] | None = None,
+    ) -> None:
         self._ext_id = ext_id
         self._table_prefix = table_prefix
+        self._known_prefixes = known_prefixes if known_prefixes is not None else set()
+        self._table_owners = table_owners if table_owners is not None else {}
 
     @asynccontextmanager
     async def session(self) -> AsyncIterator[AsyncSession]:
         prefixes = (self._table_prefix,) if isinstance(self._table_prefix, str) else tuple(self._table_prefix)
-        guard = TableGuard(self._ext_id, prefixes)
+        guard = TableGuard(
+            self._ext_id, prefixes, known_prefixes=self._known_prefixes, table_owners=self._table_owners,
+        )
         engine = get_engine().execution_options(**{GUARD_OPTION: guard})
         try:
             async with AsyncSession(engine, expire_on_commit=False) as session:
@@ -2496,7 +2897,10 @@ class DbHandle:
     def declare_tables(self, metadata: Any) -> None:
         """Prüft die `MetaData` der Extension gegen `ext_<id>_` und wirft bei Abweichung `TablePrefixViolation`,
         was das Laden verhindert."""
-        validate_table_prefix(self._ext_id, metadata.tables.keys(), expected_prefix=self._table_prefix)
+        validate_table_prefix(
+            self._ext_id, metadata.tables.keys(), expected_prefix=self._table_prefix,
+            known_prefixes=self._known_prefixes, table_owners=self._table_owners,
+        )
 
 
 @dataclass
@@ -2526,6 +2930,10 @@ class Context:
     _perm: _PermissionChecker
     _app_settings: Any
     """Die beim Laden aktiven `Settings`, nicht `config.get_settings()` (das ignorierte die des laufenden Hosts)."""
+
+    @property
+    def product_name(self) -> str:
+        return edition_of(self._app_settings).product_name
 
     def vault_use(self, handle: SecretHandleRef):  # noqa: ANN201
         @asynccontextmanager
@@ -2582,7 +2990,7 @@ def build_context(
         api=ApiHandle(loaded, perm),
         ui=UiHandle(runtime, manifest.id),
         connectors=ConnectorsHandle(manifest.id, own_ids=[store, *manifest.legacy_ids]),
-        capabilities=CapabilitiesHandle(runtime, manifest.id, manifest.requires),
+        capabilities=CapabilitiesHandle(runtime, manifest.id, manifest.requires, perm),
         actions=ActionsHandle(perm, manifest.id, runtime, settings, own_ids=[store, *manifest.legacy_ids]),
         hosts=HostsHandle(perm, manifest.id),
         exec=ExecHandle(perm, settings),
@@ -2598,7 +3006,10 @@ def build_context(
         notify=NotifyHandle(perm, manifest.id),
         audit=AuditHandle(perm, manifest.id),
         ws=WsHandle(manifest.id, lambda: [spec for ext_id, spec in runtime.ui.all_widgets() if ext_id == manifest.id]),
-        db=DbHandle(manifest.id, manifest.table_prefixes),
+        db=DbHandle(
+            manifest.id, manifest.table_prefixes, known_prefixes=runtime.table_prefixes,
+            table_owners=runtime.table_owners,
+        ),
         http=HttpHandle(perm, granted_permissions),
         logger=logging.getLogger(f"nodvard_deck.ext.{manifest.id}"),
         _loaded=loaded,

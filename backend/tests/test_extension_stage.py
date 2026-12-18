@@ -13,6 +13,8 @@ from nodvard_sdk import ExtensionManifest, load_manifest
 from nodvard_deck.ext import discovery
 from nodvard_deck.services import extensions as extensions_service
 
+from extension_test_support import enable_module
+
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 BASE = {"id": "demo", "name": "Demo", "version": "1", "api_version": "0.1.0", "entrypoint": "x:Y"}
 
@@ -146,7 +148,7 @@ async def test_pages_api_carries_the_stage_of_the_extension(client, db_session, 
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     for ext_id in ("gameserver", "network", "inventory", "backups"):
-        enabled = await client.post(f"/api/v1/extensions/{ext_id}/enable", headers=headers)
+        enabled = await enable_module(client, f"/api/v1/extensions/{ext_id}/enable", headers=headers)
         assert enabled.status_code == 200, enabled.text
         assert enabled.json()["state"] == "enabled", enabled.text
 

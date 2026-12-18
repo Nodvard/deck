@@ -181,6 +181,25 @@ describe("runAction", () => {
     await expect(pending).resolves.toMatchObject({ tone: "success", approved: false });
   });
 
+  it.each([
+    ["succeeded", { tone: "success", text: "Ausgeführt" }],
+    ["denied", { tone: "neutral", text: "Abgelehnt" }],
+    ["expired", { tone: "neutral", text: "Abgelaufen" }],
+  ])("übernimmt nach 409 den aktuellen Stand %s", async (status, outcome) => {
+    stubFetch({
+      "/ext/x/run": [{ status: 202, body: { action_id: "a1", status: "proposed", risk: "medium" } }],
+      "/actions/a1/approve": [{ status: 409, body: { detail: "Vorschlag wurde bereits entschieden." } }],
+      "/actions/a1": [{ status: 200, body: { id: "a1", status, gate_decision: { rule: "user:reject" } } }],
+    });
+
+    await expect(runAction("/ext/x/run", { method: "POST" })).resolves.toMatchObject({
+      ...outcome, approved: false, action: { id: "a1", status },
+    });
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      "POST /ext/x/run", "POST /actions/a1/approve", "GET /actions/a1",
+    ]);
+  });
+
   it("nimmt die Risikostufe aus den Optionen, wenn die Route keine nennt", async () => {
     stubFetch({
       "/ext/x/run": [{ status: 200, body: { action_id: "a1", status: "proposed" } }],

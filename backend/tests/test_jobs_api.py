@@ -66,6 +66,37 @@ async def _register_job(db_session, *, ext_id="test-ext", key="job-1", handler=N
     return job
 
 
+@pytest.mark.parametrize("fails", [False, True])
+async def test_manual_run_keeps_the_user_and_audits_the_start(client, db_session, fails):
+    from nodvard_deck.db.session import session_scope
+    from nodvard_deck.models import AuditEntry, JobRun, User
+    from sqlalchemy import select
+
+    token = await _bootstrap_owner(client)
+    owner = (await db_session.scalars(select(User).where(User.username == "owner1"))).one()
+    owner_id = owner.id
+    observed_targets = []
+
+    async def handler(**kwargs):
+        async with session_scope() as session:
+            targets = await session.scalars(select(AuditEntry.target_id).where(AuditEntry.action == "job.run.started"))
+            observed_targets.extend(targets)
+        if fails:
+            raise RuntimeError("Testfehler")
+
+    job = await _register_job(db_session, handler=handler)
+    response = await client.post(f"/api/v1/jobs/{job.id}/run", headers=_auth_header(token))
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == ("failed" if fails else "succeeded")
+    run = await db_session.get(JobRun, response.json()["id"], populate_existing=True)
+    assert run.actor == {"type": "user", "id": owner_id, "label": "owner1"}
+    assert observed_targets == [run.id]
+    entries = (await db_session.scalars(select(AuditEntry).where(AuditEntry.action == "job.run.started"))).all()
+    assert [(e.actor_type, e.actor_id, e.target_type, e.target_id, e.outcome, e.detail) for e in entries] == [
+        ("user", owner_id, "job_run", run.id, "success", {"job_id": job.id, "ext_id": "test-ext"}),
+    ]
+
+
 @pytest.mark.asyncio
 async def test_unauthenticated_request_is_rejected(client):
     assert (await client.get("/api/v1/jobs")).status_code == 401

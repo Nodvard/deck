@@ -24,13 +24,9 @@ logger = logging.getLogger(__name__)
 # Die Dateien kommen über die Dateiquelle der Nextcloud-Erweiterung (`FileSource`, `requires = ["nextcloud"]`);
 # ohne sie oder ohne eingestellten Ordner passiert nichts.
 SOURCE_ID = "nextcloud"
-# Nur der Ordner selbst, keine Unterordner; höchstens so viele Dateien je Lauf, der Rest kommt beim nächsten. Dateien, die
-# sich nicht lesen oder speichern ließen, kommen beim nächsten Lauf wieder dran und zählen nicht gegen diese Grenze
-# (sonst hielten sie neue Dateien auf); dafür begrenzt MAX_ATTEMPTS_PER_RUN die Versuche.
+# Lesefehler zählen nur gegen das Versuchslimit. Unversuchte Dateien kommen vor Wiederholungen.
 MAX_FILES_PER_RUN = 20
 MAX_ATTEMPTS_PER_RUN = 3 * MAX_FILES_PER_RUN
-# Höchstens so viele Seiten beim Auflisten des Ordners.
-MAX_PAGES = 100
 
 # Nur PDF, PNG, JPEG und WebP (Größe bis `MAX_DOCUMENT_BYTES`); der Inhalt muss zur Endung passen (`content_matches`).
 CONTENT_TYPES = {
@@ -59,6 +55,7 @@ class InboxResult:
     wrong_content: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
     more_waiting: bool = False
+    remaining: int = 0
 
     @property
     def notable(self) -> bool:
@@ -72,6 +69,7 @@ class InboxResult:
             "wrong_content": self.wrong_content,
             "failed": self.failed,
             "more_waiting": self.more_waiting,
+            "remaining": self.remaining,
         }
 
 
@@ -133,11 +131,15 @@ async def _read_limited(source: Any, path: PurePosixPath) -> bytes | None:
 async def _list_files(source: Any, folder: str) -> list[FileEntry]:
     entries: list[FileEntry] = []
     cursor: str | None = None
-    for _ in range(MAX_PAGES):
+    seen: set[str] = set()
+    while True:
         page = await source.list_dir(PurePosixPath(folder), cursor=cursor)
         entries.extend(e for e in page.items if not e.is_dir)
-        if not page.next_cursor or page.next_cursor == cursor:
+        if not page.next_cursor:
             break
+        if page.next_cursor in seen:
+            raise InboxError("Die Dateiquelle wiederholt eine Seite. Der Ordner wurde nicht vollständig gelesen.")
+        seen.add(page.next_cursor)
         cursor = page.next_cursor
     return entries
 
@@ -160,12 +162,14 @@ async def _remember_skipped(ctx: Any, entry: FileEntry) -> None:
         await _upsert(session, entry, None)
 
 
-async def fetch_inbox(ctx: Any, folder: str, store: StoreDocument) -> InboxResult:
+async def fetch_inbox(ctx: Any, folder: str, store: StoreDocument, *, failed_paths: dict[str, None]) -> InboxResult:
     source = await find_source(ctx)
     if source is None:
         raise InboxError("Nextcloud ist nicht eingerichtet. Bitte zuerst die Erweiterung „Nextcloud“ einrichten.")
     try:
         entries = await _list_files(source, folder)
+    except InboxError:
+        raise
     except Exception as exc:
         # Fehler der Nextcloud-Quelle sind lesbare Sätze (Ordner fehlt, Anmeldung falsch); alles andere bleibt kurz.
         if getattr(exc, "readable", False):
@@ -185,20 +189,26 @@ async def fetch_inbox(ctx: Any, folder: str, store: StoreDocument) -> InboxResul
             for row in (await session.execute(select(InboxFile).where(InboxFile.source_id == SOURCE_ID))).scalars()
         }
     # Neu ist eine Datei, wenn ihr Pfad in `InboxFile` fehlt oder sich Größe oder Änderungszeit geändert haben.
-    new = [
-        e for e in candidates
+    new = {
+        e.path: e for e in candidates
         if e.path not in known
         or known[e.path].size_bytes != e.size
         or not _same_time(known[e.path].modified_at, e.modified_at)
-    ]
+    }
+    for path in failed_paths.keys() - new.keys():
+        del failed_paths[path]
+    # Unversuchte Dateien zuerst, danach die Wiederholungen in der Reihenfolge ihrer letzten Fehlschläge.
+    pending = [entry for path, entry in new.items() if path not in failed_paths]
+    pending.extend(new[path] for path in failed_paths)
 
     result = InboxResult()
     handled = attempts = 0
-    for index, entry in enumerate(new):
+    for index, entry in enumerate(pending):
         if handled >= MAX_FILES_PER_RUN or attempts >= MAX_ATTEMPTS_PER_RUN:
-            result.more_waiting = index < len(new)
+            result.remaining = len(pending) - index
             break
         attempts += 1
+        failed_paths.pop(entry.path, None)
         content_type = CONTENT_TYPES[PurePosixPath(entry.name).suffix.lower()]
         if entry.size is not None and entry.size > MAX_DOCUMENT_BYTES:
             result.too_large.append(entry.name)
@@ -210,6 +220,7 @@ async def fetch_inbox(ctx: Any, folder: str, store: StoreDocument) -> InboxResul
         except Exception:
             logger.warning("Datei %s aus der Nextcloud ließ sich nicht lesen", entry.path, exc_info=True)
             result.failed.append(entry.name)
+            failed_paths[entry.path] = None
             continue
         if content is None:
             result.too_large.append(entry.name)
@@ -232,7 +243,9 @@ async def fetch_inbox(ctx: Any, folder: str, store: StoreDocument) -> InboxResul
         except Exception:
             logger.warning("Datei %s aus der Nextcloud ließ sich nicht speichern", entry.path, exc_info=True)
             result.failed.append(entry.name)
+            failed_paths[entry.path] = None
             continue
         result.imported.append(entry.name)
         handled += 1
+    result.more_waiting = result.remaining > 0
     return result

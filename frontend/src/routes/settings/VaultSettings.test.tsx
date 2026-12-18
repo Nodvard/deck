@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useAuthStore } from "../../state/auth";
@@ -83,6 +84,72 @@ describe("Seite „Tresor“", () => {
     ]);
   });
 
+  it("öffnet zum Ersetzen eines zielgebundenen Schlüssels die Moduleinstellungen", async () => {
+    const calls = api({
+      "GET /secrets": [
+        { ...entry({ label: "jellyfin-key:jf" }), target_extension_id: "jellyfin" },
+        entry({ id: "s4", label: "jellyfin-key:Archiv Notiz" }),
+      ],
+    });
+    render(<MemoryRouter><VaultSettings /></MemoryRouter>);
+    const attached = within(await screen.findByTestId("vault-jellyfin-key:jf"));
+    expect(attached.getByRole("link", { name: /ersetzen/i }))
+      .toHaveAttribute("href", "/settings/extensions/jellyfin");
+    const free = within(screen.getByTestId("vault-jellyfin-key:Archiv Notiz"));
+    expect(free.getByRole("button", { name: "Ersetzen" })).toBeEnabled();
+    expect(calls.some((call) => call.method === "PUT")).toBe(false);
+  });
+
+  it("prüft das Ziel beim Ersetzen im Tresor ohne Modulrecht", async () => {
+    setUser(["secrets.read", "secrets.write"], false);
+    const address = "https://jellyfin.example.com:8920";
+    const oldRevision = "a".repeat(64);
+    const newRevision = "b".repeat(64);
+    const oldFingerprint = "AB:".repeat(31) + "AB";
+    const newFingerprint = "CD:".repeat(31) + "CD";
+    let updated = false;
+    const calls = api({
+      "GET /secrets": () => [entry({
+        label: "jellyfin-key:jf",
+        target_extension_id: "jellyfin",
+        target: {
+          addresses: [address],
+          revision: updated ? newRevision : oldRevision,
+          tls_mode: "pin",
+          fingerprint: updated ? newFingerprint : oldFingerprint,
+        },
+      })],
+      "PUT /secrets/s1/value": () => {
+        if (updated) return undefined;
+        updated = true;
+        return reply(409, { detail: "Das Ziel für diese Zugangsdaten wurde geändert." });
+      },
+    });
+    render(<MemoryRouter><VaultSettings /></MemoryRouter>);
+    const row = within(await screen.findByTestId("vault-jellyfin-key:jf"));
+    fireEvent.click(row.getByRole("button", { name: "Ersetzen" }));
+
+    function submit(fingerprint: string) {
+      const form = within(screen.getByTestId("vault-confirm"));
+      expect(form.getByText(address)).toBeInTheDocument();
+      expect(form.getByText(fingerprint)).toBeInTheDocument();
+      fireEvent.change(form.getByLabelText("Neuer Wert"), { target: { value: "Ersatzwert" } });
+      fireEvent.change(form.getByLabelText("Anmeldepasswort zur Bestätigung"), { target: { value: "Beispielpasswort" } });
+      fireEvent.click(form.getByRole("button", { name: "Ersetzen" }));
+    }
+
+    submit(oldFingerprint);
+    expect(await row.findByText("Das Ziel für diese Zugangsdaten wurde geändert.")).toBeInTheDocument();
+    expect(screen.queryByTestId("vault-confirm")).not.toBeInTheDocument();
+    fireEvent.click(row.getByRole("button", { name: "Ersetzen" }));
+    submit(newFingerprint);
+    expect(await screen.findByText("„jellyfin-key:jf“ ersetzt.")).toBeInTheDocument();
+    expect(calls.filter(({ method }) => method === "PUT").map(({ body }) => body)).toEqual([
+      { value: "Ersatzwert", current_password: "Beispielpasswort", target_revision: oldRevision },
+      { value: "Ersatzwert", current_password: "Beispielpasswort", target_revision: newRevision },
+    ]);
+  });
+
   it("zeigt das Code-Feld gleich, wenn Zwei-Faktor an ist, und löscht mit Passwort und Code", async () => {
     const calls = api({ "DELETE /secrets/s1": undefined }, true);
     render(<VaultSettings />);
@@ -161,5 +228,23 @@ describe("Seite „Tresor“", () => {
   it("rechnet ein Datum auf Mittag in UTC", () => {
     expect(dateToIso("2027-01-31")).toBe("2027-01-31T12:00:00Z");
     expect(dateToIso("")).toBeNull();
+  });
+
+  it("zeigt den leeren Zustand auch ohne Router", async () => {
+    mockHostsApi({ "GET /me": { totp_enabled: false }, "GET /secrets": [] });
+    render(<VaultSettings />);
+    const empty = await screen.findByTestId("vault-empty");
+    expect(empty).toHaveTextContent("Noch nichts im Tresor.");
+    expect(empty).toHaveTextContent("Einträge entstehen automatisch");
+    expect(within(empty).queryByRole("link")).not.toBeInTheDocument();
+  });
+
+  it("leerer Zustand erklärt, wann Einträge entstehen, und verlinkt auf den ersten Schritt", async () => {
+    mockHostsApi({ "GET /me": { totp_enabled: false }, "GET /secrets": [] });
+    render(<MemoryRouter><VaultSettings /></MemoryRouter>);
+    const empty = await screen.findByTestId("vault-empty");
+    expect(empty).toHaveTextContent("Noch nichts im Tresor.");
+    expect(empty).toHaveTextContent("Einträge entstehen automatisch");
+    expect(within(empty).getByRole("link", { name: "Server & Zugänge einrichten" })).toHaveAttribute("href", "/settings/hosts");
   });
 });

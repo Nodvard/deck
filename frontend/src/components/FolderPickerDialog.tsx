@@ -1,8 +1,9 @@
 /** Beschreibbare Quelle und Zielordner für Transfers wählen; der Dateiname bleibt erhalten. */
 import * as Dialog from "@radix-ui/react-dialog";
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
-import { api, ApiError } from "../lib/api";
+import { api, ApiError, apiFetch } from "../lib/api";
+import { currentSessionGuard } from "../state/auth";
 
 export interface PickerSource {
   source_id: string;
@@ -14,6 +15,12 @@ interface DirEntry {
   name: string;
   path: string;
   is_dir: boolean;
+}
+
+interface DirPage {
+  items: DirEntry[];
+  next_cursor?: string | null;
+  total?: number | null;
 }
 
 export interface FolderChoice {
@@ -37,7 +44,8 @@ export function FolderPickerDialog({
   sources,
   fileName,
   initialSourceId,
-  allowMove,
+  moveSourceId,
+  isCurrentSession = currentSessionGuard(),
   onConfirm,
 }: {
   open: boolean;
@@ -45,8 +53,8 @@ export function FolderPickerDialog({
   sources: PickerSource[];
   fileName: string;
   initialSourceId: string | null;
-  /** Nur, wenn die Herkunftsquelle Löschen kann -- sonst wäre "Verschieben" gelogen. */
-  allowMove: boolean;
+  moveSourceId: string | null;
+  isCurrentSession?: () => boolean;
   onConfirm: (choice: FolderChoice) => void;
 }) {
   const writable = sources.filter((s) => s.caps.write);
@@ -56,6 +64,18 @@ export function FolderPickerDialog({
   const [error, setError] = useState<string | null>(null);
   const [newFolder, setNewFolder] = useState<string | null>(null);
   const [move, setMove] = useState(false);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState(0);
+  const [total, setTotal] = useState<number | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [start, setStart] = useState(0);
+  const [reload, setReload] = useState(0);
+  const requestId = useRef(0);
+  const view = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    view.current = open ? Symbol() : null;
+    return () => { view.current = null; };
+  }, [open, sourceId, path]);
 
   useEffect(() => {
     if (!open) return;
@@ -70,32 +90,80 @@ export function FolderPickerDialog({
   useEffect(() => {
     if (!open || !sourceId) return;
     let cancelled = false;
+    const startedIn = view.current;
+    const isCurrentView = () => !cancelled && view.current === startedIn;
+    requestId.current++;
     setDirs(null);
     setError(null);
+    setNextCursor(null);
+    setLoaded(0);
+    setTotal(null);
+    setStart(0);
+    setLoading(false);
     api
-      .get<{ items: DirEntry[] }>(`/files/${encodeURIComponent(sourceId)}/list?path=${encodeURIComponent(path)}`)
+      .get<DirPage>(`/files/${encodeURIComponent(sourceId)}/list?path=${encodeURIComponent(path)}&paged=true`)
       .then((res) => {
-        if (!cancelled) setDirs(res.items.filter((e) => e.is_dir).sort((a, b) => a.name.localeCompare(b.name)));
+        if (!isCurrentView()) return;
+        setDirs(res.items.filter((e) => e.is_dir).sort((a, b) => a.name.localeCompare(b.name)));
+        setNextCursor(res.next_cursor ?? null);
+        setLoaded(res.items.length);
+        setTotal(res.total ?? null);
       })
       .catch((err: unknown) => {
-        if (!cancelled) setError(err instanceof ApiError ? err.message : String(err));
+        if (isCurrentView()) setError(err instanceof ApiError ? err.message : String(err));
       });
     return () => {
       cancelled = true;
+      requestId.current++;
     };
-  }, [open, sourceId, path]);
+  }, [open, sourceId, path, reload]);
 
   const source = writable.find((s) => s.source_id === sourceId) ?? null;
+  const canMove = source !== null && sourceId === moveSourceId;
+  const moving = canMove && move;
+
+  async function loadMore() {
+    if (!sourceId || !nextCursor || loading) return;
+    const startedIn = view.current;
+    const request = ++requestId.current;
+    const isCurrentView = () => view.current === startedIn && request === requestId.current;
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await api.get<DirPage>(`/files/${encodeURIComponent(sourceId)}/list?path=${encodeURIComponent(path)}&paged=true&cursor=${encodeURIComponent(nextCursor)}`);
+      if (!isCurrentView()) return;
+      const folders = res.items.filter((entry) => entry.is_dir).sort((a, b) => a.name.localeCompare(b.name));
+      setDirs((previous) => [...(previous ?? []), ...folders]);
+      setLoaded((previous) => previous + res.items.length);
+      setNextCursor(res.next_cursor ?? null);
+      setTotal(res.total ?? null);
+    } catch (err) {
+      if (!isCurrentView()) return;
+      if (err instanceof ApiError && err.status === 400) {
+        setNextCursor(null);
+        setReload((value) => value + 1);
+      } else {
+        setError(err instanceof ApiError ? err.message : String(err));
+      }
+    } finally {
+      if (isCurrentView()) setLoading(false);
+    }
+  }
 
   async function createFolder() {
     if (!sourceId || !newFolder?.trim()) return;
+    const startedIn = view.current;
+    const isCurrentView = () => isCurrentSession() && view.current === startedIn;
     const target = joinPath(path, newFolder.trim());
     try {
-      await api.post(`/files/${encodeURIComponent(sourceId)}/mkdir`, { path: target });
+      await apiFetch(`/files/${encodeURIComponent(sourceId)}/mkdir`, {
+        method: "POST", body: JSON.stringify({ path: target }), isCurrentSession,
+      });
+      if (!isCurrentView()) return;
       setNewFolder(null);
       setPath(target);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : String(err));
+      if (isCurrentView()) setError(err instanceof ApiError ? err.message : String(err));
     }
   }
 
@@ -123,6 +191,10 @@ export function FolderPickerDialog({
                   <button
                     type="button"
                     onClick={() => {
+                      if (sourceId !== s.source_id) {
+                        setMove(false);
+                        setNewFolder(null);
+                      }
                       setSourceId(s.source_id);
                       setPath("/");
                     }}
@@ -156,8 +228,8 @@ export function FolderPickerDialog({
                 )}
                 {!dirs && !error && <li className="px-2 py-1 opacity-60">Lade …</li>}
                 {error && <li className="px-2 py-1 text-red-400">{error}</li>}
-                {dirs?.length === 0 && <li className="px-2 py-1 opacity-60">Keine Unterordner.</li>}
-                {dirs?.map((d) => (
+                {dirs?.length === 0 && <li className="px-2 py-1 opacity-60">{nextCursor ? "Bisher keine Unterordner geladen." : "Keine Unterordner."}</li>}
+                {dirs?.slice(start, start + 500).map((d) => (
                   <li key={d.path}>
                     <button type="button" onClick={() => setPath(d.path)} className="w-full break-words px-2 py-1 text-left hover:bg-white/5">
                       {d.name}
@@ -165,6 +237,10 @@ export function FolderPickerDialog({
                   </li>
                 ))}
               </ul>
+              {dirs && <p className="text-xs opacity-70">{total === null ? `${loaded} Einträge geladen.` : `${loaded} von ${total} Einträgen geladen. Noch ${Math.max(0, total - loaded)} nicht geladen.`}{nextCursor && total === null ? " Weitere Einträge vorhanden." : ""}</p>}
+              {start > 0 && <button type="button" onClick={() => setStart((value) => Math.max(0, value - 500))}>Vorherige Ordner</button>}
+              {dirs && start + 500 < dirs.length && <button type="button" onClick={() => setStart((value) => value + 500)}>Weitere Ordner zeigen</button>}
+              {nextCursor && <button type="button" disabled={loading} onClick={() => void loadMore()}>Weitere laden</button>}
               {source?.caps.mkdir && (
                 <div className="mt-2 flex items-center gap-2 text-xs">
                   {newFolder === null ? (
@@ -199,11 +275,14 @@ export function FolderPickerDialog({
             <p className="min-w-0 flex-1 break-all text-xs opacity-70">
               Ziel: {source?.label ?? "?"} · {joinPath(path, fileName)}
             </p>
-            {allowMove && (
+            {canMove && (
               <label className="flex items-center gap-1 text-xs">
                 <input type="checkbox" checked={move} onChange={(e) => setMove(e.target.checked)} />
-                Verschieben (Original danach löschen)
+                Verschieben
               </label>
+            )}
+            {moveSourceId && source && !canMove && (
+              <p className="text-xs opacity-70">Verschieben ist nur innerhalb derselben Quelle möglich.</p>
             )}
             <Dialog.Close asChild>
               <button type="button" className="rounded bg-white/10 px-3 py-1.5 hover:bg-white/20">
@@ -215,12 +294,12 @@ export function FolderPickerDialog({
               disabled={!sourceId}
               onClick={() => {
                 if (!sourceId) return;
-                onConfirm({ sourceId, dirPath: path, move });
+                onConfirm({ sourceId, dirPath: path, move: moving });
                 onOpenChange(false);
               }}
               className="rounded bg-[var(--color-accent)] px-3 py-1.5 font-medium text-[var(--color-background)] disabled:opacity-40"
             >
-              {move ? "Hierher verschieben" : "Hierher kopieren"}
+              {moving ? "Hierher verschieben" : "Hierher kopieren"}
             </button>
           </div>
         </Dialog.Content>

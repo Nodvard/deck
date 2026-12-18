@@ -1,8 +1,9 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
 import { HostFilter } from "./api";
 import { GuardTab, type GuardOverview, type SecurityEvent } from "./GuardTab";
+import { ROOT_ACCESS_MESSAGE } from "./ServerSetupLink";
 
 const now = Date.now() / 1000;
 
@@ -53,6 +54,9 @@ const EVENTS: SecurityEvent[] = [
 ];
 
 type Call = { url: string; method: string; body: unknown };
+const THROUGH = "2026-12-11T08:30:00Z";
+const ackPath = (host: string | null = null) =>
+  `/events/acknowledge-all?${host ? `host=${host}&` : ""}through=${encodeURIComponent(THROUGH)}`;
 
 function mockFetch(calls: Call[]) {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -61,6 +65,7 @@ function mockFetch(calls: Call[]) {
     calls.push({ url, method, body: init?.body ? JSON.parse(init.body as string) : null });
     const json = (data: unknown) => new Response(JSON.stringify(data), { status: 200 });
     if (url.endsWith("/defender/guard")) return json(OVERVIEW);
+    if (url.endsWith("/events/acknowledge-all/snapshot")) return json({ through: THROUGH });
     if (url.includes("/defender/events") && method === "GET") return json(EVENTS);
     if (url.endsWith("/guard/check")) return json({ hosts: 1 });
     if (url.endsWith("/events/ev1/acknowledge")) return json({ ok: true });
@@ -73,6 +78,8 @@ function mockFetch(calls: Call[]) {
 }
 
 let confirmDialog: Mock<(message: string) => Promise<boolean>>;
+const originalLanguage = document.documentElement.lang;
+afterEach(() => { document.documentElement.lang = originalLanguage; });
 beforeEach(() => {
   confirmDialog = vi.fn<(message: string) => Promise<boolean>>().mockResolvedValue(true);
   window.__nodvardDeck = {
@@ -82,6 +89,150 @@ beforeEach(() => {
 });
 
 describe("Einbruchschutz", () => {
+  it.each([
+    ["leere Quelle bei englischer Dokumentsprache", true, "Keine SSH-Anmeldungen in den letzten 24 Stunden"],
+    ["unlesbare Quelle bei geändertem Fehlertext", false, "Keine SSH-Protokollquelle lesbar (journald/auth.log)."],
+  ] as const)("zeigt einen deutschen Hinweis für %s", async (_fall, readable, text) => {
+    if (readable) document.documentElement.lang = "en-GB";
+    const [base] = OVERVIEW.hosts;
+    const view = {
+      ...base.view!, ssh_log_found: readable, failed_24h: 0, attackers: [], attacker_count: 0, logins: [],
+      ssh_window_error: readable ? undefined : "Das Lesen der Protokolle ist fehlgeschlagen.",
+      ssh_window_error_code: readable ? undefined : "log_unavailable",
+    };
+    const fallback = mockFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) =>
+      input.toString().endsWith("/defender/guard")
+        ? new Response(JSON.stringify({ ...OVERVIEW, hosts: [{ ...base, view }] }), { status: 200 })
+        : fallback(input, init),
+    ));
+    render(<GuardTab canManage />);
+    const host = within(await screen.findByTestId("guard-h-pve2"));
+    expect(host.getByText(text)).toHaveClass(readable ? "text-white/50" : "text-amber-300");
+    expect(host.queryByText("Kein SSH-Protokoll gefunden (journald/auth.log).")).toBeNull();
+    if (readable) {
+      expect(host.queryByText(/SSH-Protokollquelle/)).toBeNull();
+    } else {
+      expect(host.queryByText(/Keine SSH-Anmeldungen/)).toBeNull();
+      expect(host.getByText("Anzahl der Fehlversuche unbekannt")).toBeInTheDocument();
+    }
+  });
+
+  it.each(["attempt", "login", "partial", "missing"])("zeigt bei %s keinen leeren SSH-Zeitraum", async (state) => {
+    const [base] = OVERVIEW.hosts;
+    const view = {
+      ...base.view!, ssh_log_found: state !== "missing", failed_24h: state === "attempt" ? 1 : 0,
+      attackers: [], attacker_count: 0, logins: state === "login" ? base.view!.logins : [], ssh_window_uncertain: state === "partial",
+    };
+    const fallback = mockFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) =>
+      input.toString().endsWith("/defender/guard")
+        ? new Response(JSON.stringify({ ...OVERVIEW, hosts: [{ ...base, view }] }), { status: 200 })
+        : fallback(input, init),
+    ));
+    render(<HostFilter.Provider value="h-pve2"><GuardTab canManage /></HostFilter.Provider>);
+    const host = within(await screen.findByTestId("guard-h-pve2"));
+    expect(host.queryByText("Keine SSH-Anmeldungen in den letzten 24 Stunden")).toBeNull();
+    if (state === "missing") {
+      expect(host.getByText("Lesbarkeit der SSH-Protokolle unbekannt. Erneut prüfen.")).toHaveClass("text-amber-300");
+      expect(host.getByText("Anzahl der Fehlversuche unbekannt")).toBeInTheDocument();
+      const label = screen.getByText("Fehlgeschlagene SSH-Anmeldungen");
+      expect(within(label.parentElement!).getByText("unbekannt")).toBeInTheDocument();
+    }
+  });
+
+  it("bezieht eine leere SSH-Liste auf den verfügbaren Journalzeitraum", async () => {
+    const [base] = OVERVIEW.hosts;
+    const view = {
+      ...base.view!, failed_24h: 0, attackers: [], attacker_count: 0, logins: [],
+      ssh_window_uncertain: true, ssh_journal_short: true,
+    };
+    const fallback = mockFetch([]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) =>
+      input.toString().endsWith("/defender/guard")
+        ? new Response(JSON.stringify({ ...OVERVIEW, hosts: [{ ...base, view }] }), { status: 200 })
+        : fallback(input, init),
+    ));
+    render(<HostFilter.Provider value="h-pve2"><GuardTab canManage /></HostFilter.Provider>);
+    const host = within(await screen.findByTestId("guard-h-pve2"));
+    expect(host.getByText("Das SSH-Journal deckt nur einen Teil der letzten 24 Stunden ab.")).toBeInTheDocument();
+    expect(host.getByText("Keine SSH-Anmeldungen im verfügbaren Zeitraum")).toBeInTheDocument();
+    expect(host.queryByText("Keine SSH-Anmeldungen in den letzten 24 Stunden")).toBeNull();
+    const label = screen.getByText("Fehlgeschlagene SSH-Anmeldungen");
+    expect(within(label.parentElement!).getByText("mindestens 0")).toBeInTheDocument();
+  });
+
+  it("wartet beim Nachladen auf langsame Antworten und zeigt das Ende der Prüfung", async () => {
+    vi.useFakeTimers();
+    const fallback = mockFetch([]);
+    const running = { ...OVERVIEW, hosts: OVERVIEW.hosts.map((host) => ({ ...host, checking: true })) };
+    let finish!: (response: Response) => void;
+    const slow = new Promise<Response>((resolve) => { finish = resolve; });
+    let checks = 0;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).endsWith("/defender/guard")) return fallback(input, init);
+      return ++checks === 1 ? Promise.resolve(Response.json(running)) : slow;
+    }));
+    try {
+      const { unmount } = render(<GuardTab canManage />);
+      await act(async () => {});
+      expect(screen.getAllByText("prüft …")).toHaveLength(2);
+      await act(async () => { await vi.advanceTimersByTimeAsync(12_000); });
+      expect(checks).toBe(2);
+      await act(async () => { finish(Response.json(OVERVIEW)); });
+      expect(screen.queryByText("prüft …")).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(8000); });
+      expect(checks).toBe(2);
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([null, "h-pve2"])("zeigt offene Ereignisse eines nicht mehr überwachten Servers im Filter %s", async (host) => {
+    const overview = {
+      ...OVERVIEW, hosts: [OVERVIEW.hosts[1]], open_events_by_host: { "h-pve2": 2 },
+    };
+    const fallback = mockFetch([]);
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).endsWith("/defender/guard") ? Promise.resolve(Response.json(overview)) : fallback(input, init),
+    ));
+    render(<HostFilter.Provider value={host}><GuardTab canManage /></HostFilter.Provider>);
+    expect(await screen.findByTestId("event-ev1")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Alle abhaken" })).toBeInTheDocument();
+  });
+
+  it("lädt ältere Ereignisse des gewählten Servers und berücksichtigt offene Ereignisse außerhalb der Seite", async () => {
+    const calls: Call[] = [];
+    const fallback = mockFetch(calls);
+    const page = Array.from({ length: 200 }, (_, n) => ({
+      ...EVENTS[0], id: `closed-${n}`, acknowledged: true,
+    }));
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://test");
+      if (url.pathname.endsWith("/defender/events") && url.searchParams.get("host") === "h-pve2") {
+        return Response.json(url.searchParams.get("before_id") === "closed-199" ? [EVENTS[0]] : page);
+      }
+      return fallback(input, init);
+    }));
+    render(<HostFilter.Provider value="h-pve2"><GuardTab canManage /></HostFilter.Provider>);
+    expect(await screen.findByTestId("event-closed-199")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Alle abhaken" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Ältere Ereignisse" }));
+    expect(await screen.findByTestId("event-ev1")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Ist in Ordnung" })).toBeInTheDocument();
+  });
+
+  it("führt bei fehlenden Rechten zur Schlüsseleinrichtung und zeigt root keinen Rechtehinweis", async () => {
+    vi.stubGlobal("fetch", mockFetch([]));
+    render(<GuardTab canManage />);
+    const root = within(await screen.findByTestId("guard-h-pve2"));
+    const other = within(screen.getByTestId("guard-h-pi"));
+    expect(other.getByText(ROOT_ACCESS_MESSAGE)).toBeInTheDocument();
+    expect(other.getByRole("link", { name: "Zugang einrichten" })).toHaveAttribute("href", "/settings/hosts");
+    expect(root.queryByText(ROOT_ACCESS_MESSAGE)).not.toBeInTheDocument();
+  });
+
   it("kennzeichnet die eingeschränkte Dateiprüfung ohne Root-Rechte", async () => {
     vi.stubGlobal("fetch", mockFetch([]));
     render(<GuardTab canManage />);
@@ -235,7 +386,7 @@ describe("Einbruchschutz", () => {
 
   it.each([
     [null, true], [null, false], ["h-pve2", true], ["h-pve2", false],
-  ] as const)("erklärt Containerfreigaben bei „Alle abhaken“ (Server=%s, bestätigt=%s)", async (hostId, approved) => {
+  ] as const)("lässt Containerfreigaben bei „Alle abhaken“ offen (Server=%s, bestätigt=%s)", async (hostId, approved) => {
     const event: SecurityEvent = {
       ...EVENTS[0],
       detail: { ports: [{
@@ -248,7 +399,7 @@ describe("Einbruchschutz", () => {
     const visible = [event];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input.toString();
-      if (url.startsWith("/api/v1/ext/shield/defender/events") && (init?.method ?? "GET") === "GET") {
+      if (new URL(url, "http://test").pathname.endsWith("/defender/events") && (init?.method ?? "GET") === "GET") {
         calls.push({ url, method: "GET", body: null });
         return new Response(JSON.stringify(visible), { status: 200 });
       }
@@ -260,16 +411,19 @@ describe("Einbruchschutz", () => {
     await screen.findByTestId("event-ev1");
     fireEvent.click(screen.getByRole("button", { name: "Alle abhaken" }));
     await waitFor(() => expect(confirmDialog).toHaveBeenCalledTimes(1));
-    expect(confirmDialog.mock.calls[0][0]).toContain("Die Freigabe gilt je Containerinstanz und Protokoll, auch für künftig geöffnete hohe Ports.");
-    expect(confirmDialog.mock.calls[0][0]).toContain("Lokale Hinweise geben lokale Ports frei. Warnungen zu im Netz erreichbaren Containerports geben alle hohen Ports der jeweiligen Gruppe frei.");
+    expect(calls.some((c) => c.url.endsWith("/events/acknowledge-all/snapshot") && c.method === "GET")).toBe(true);
+    expect(confirmDialog.mock.calls[0][0]).toContain("auch ältere außerhalb der angezeigten Liste");
+    expect(confirmDialog.mock.calls[0][0]).toContain("Ereignisse zu Containerports bleiben offen und müssen einzeln bestätigt werden.");
     expect(calls.filter((c) => c.method === "POST")).toEqual([]);
     visible.push({ ...event, id: "ev-late" });
     fireEvent.click(screen.getByRole("checkbox", { name: /erledigte/i }));
     await screen.findByTestId("event-ev-late");
     await act(async () => { answer(approved); });
     expect(calls.filter((c) => c.method === "POST").map((c) => [c.url.split("/defender")[1], c.body])).toEqual(
-      approved ? [[`/events/acknowledge-all${hostId ? `?host=${hostId}` : ""}`, { event_ids: ["ev1"] }]] : [],
+      approved ? [[ackPath(hostId), null]] : [],
     );
+    const eventLoads = calls.filter((c) => new URL(c.url, "http://test").pathname.endsWith("/defender/events"));
+    expect(eventLoads.at(-1)?.url).toContain(`/defender/events?all=true${hostId ? `&host=${hostId}` : ""}`);
   });
 
   it("bindet die Einstellungskarte beim Server ein und lädt ihre Werte erst beim Öffnen", async () => {
@@ -319,7 +473,9 @@ describe("Einbruchschutz", () => {
   it("ohne Server: Hinweis mit Link zu „Server & Zugänge“ (nur mit dem Recht dafür)", async () => {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (url.endsWith("/defender/guard")) return new Response(JSON.stringify({ ...OVERVIEW, hosts: [] }), { status: 200 });
+      if (url.endsWith("/defender/guard")) return Response.json({
+        ...OVERVIEW, hosts: [], summary: { ...OVERVIEW.summary, hosts: 0, open_events: 0 },
+      });
       return new Response("[]", { status: 200 });
     }));
     const view = render(<GuardTab canManage />);
@@ -424,8 +580,17 @@ describe("Einbruchschutz", () => {
     expect(sshd.getByText(reason)).toHaveClass("font-mono");
     if (explanation) expect(sshd.getByText(explanation)).toBeInTheDocument();
     const hint = sshd.queryByText("Dafür braucht Nodvard Deck root oder sudo ohne Passwort.");
-    if (needsRoot) expect(hint).toBeInTheDocument();
-    else expect(hint).toBeNull();
+    const rootHint = sshd.queryByText(ROOT_ACCESS_MESSAGE);
+    const setupLink = sshd.queryByRole("link", { name: "Zugang einrichten" });
+    if (needsRoot) {
+      expect(hint).toBeInTheDocument();
+      expect(rootHint).toBeInTheDocument();
+      expect(setupLink).toHaveAttribute("href", "/settings/hosts");
+    } else {
+      expect(hint).toBeNull();
+      expect(rootHint).toBeNull();
+      expect(setupLink).toBeNull();
+    }
     expect(sshd.queryByText(/Sicher eingestellt/)).toBeNull();
   });
 
@@ -579,7 +744,7 @@ describe("Einbruchschutz", () => {
     await waitFor(() => expect(screen.getByText("Prüfung: 1 Server werden geprüft …")).toBeInTheDocument());
     fireEvent.click(screen.getByRole("button", { name: "Alle abhaken" }));
     await waitFor(() => expect(screen.getByText("Ereignisse: 2 abgehakt.")).toBeInTheDocument());
-    expect(calls.filter((c) => c.method === "POST" && c.url.includes("acknowledge-all")).map((c) => c.url.split("/defender")[1])).toEqual(["/events/acknowledge-all"]);
+    expect(calls.filter((c) => c.method === "POST" && c.url.includes("acknowledge-all")).map((c) => c.url.split("/defender")[1])).toEqual([ackPath()]);
   });
 
   it("in der Ansicht eines Servers hakt „Alle abhaken“ nur dessen Ereignisse ab", async () => {
@@ -589,8 +754,8 @@ describe("Einbruchschutz", () => {
     await screen.findByTestId("guard-h-pve2");
     fireEvent.click(screen.getByRole("button", { name: "Alle abhaken" }));
     await screen.findByText("Ereignisse: 2 abgehakt.");
-    expect(confirmDialog.mock.calls[0][0]).toMatch(/^Angezeigte offene Ereignisse von „pve2“ abhaken \(2\)\?/);
-    expect(calls.filter((c) => c.method === "POST").map((c) => c.url.split("/defender")[1])).toEqual(["/events/acknowledge-all?host=h-pve2"]);
+    expect(confirmDialog.mock.calls[0][0]).toMatch(/^Alle offenen Ereignisse von „pve2“ abhaken, auch ältere außerhalb der angezeigten Liste\?/);
+    expect(calls.filter((c) => c.method === "POST").map((c) => c.url.split("/defender")[1])).toEqual([ackPath("h-pve2")]);
   });
 
   it("„Ist in Ordnung“ sagt vorher, was übernommen wird; abgebrochen bleibt alles offen", async () => {
@@ -613,7 +778,7 @@ describe("Einbruchschutz", () => {
     const base = mockFetch([]);
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (url.includes("/events/acknowledge-all")) return new Response(JSON.stringify({ acknowledged: 1, kept_open: 1 }), { status: 200 });
+      if (url.includes("/events/acknowledge-all") && init?.method === "POST") return Response.json({ acknowledged: 1, kept_open: 1 });
       return base(input, init);
     }));
     render(<GuardTab canManage />);
@@ -622,6 +787,26 @@ describe("Einbruchschutz", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Ereignisse: 1 abgehakt, 1 bleibt offen. Bestätige die offenen Ereignisse einzeln, um den Grund zu sehen.",
     );
+  });
+
+  it.each([null, "h-pve2"])("zeigt die Gesamtzahlen der Sammelantwort (Server=%s)", async (hostId) => {
+    const calls: Call[] = [];
+    const base = mockFetch(calls);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input.toString().includes("/events/acknowledge-all") && init?.method === "POST") {
+        calls.push({ url: input.toString(), method: init?.method ?? "GET", body: init?.body ?? null });
+        return new Response(JSON.stringify({ acknowledged: 1203, kept_open: 1205 }), { status: 200 });
+      }
+      return base(input, init);
+    }));
+    render(<HostFilter.Provider value={hostId}><GuardTab canManage /></HostFilter.Provider>);
+    await screen.findByTestId("event-ev1");
+    fireEvent.click(screen.getByRole("button", { name: "Alle abhaken" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("1203 abgehakt, 1205 bleiben offen.");
+    expect(calls.filter((c) => c.method === "POST")).toEqual([{
+      url: `/api/v1/ext/shield/defender${ackPath(hostId)}`,
+      method: "POST", body: null,
+    }]);
   });
 
   it("zeigt den Grund, wenn ein Server beim Bestätigen nicht antwortet", async () => {

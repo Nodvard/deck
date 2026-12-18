@@ -175,6 +175,20 @@ def test_pihole_checklist_covers_redirect_message_prefixes():
     assert prefixes <= documented
 
 
+def test_home_assistant_checklist_covers_connection_test():
+    text = (ROOT / "docs/abnahme/ABNAHME-HOME-ASSISTANT.md").read_text(encoding="utf-8")
+    section = text.split("### 2. Adresse, Zugangs-Token im Tresor und Verbindungsprüfung\n", 1)[1].split("\n### ", 1)[0]
+    expected, failure = section.split("**Fehlerfall:**", 1)
+    connection_test = expected.split("**Erwartetes Verhalten:**", 1)[1].split("`Verbindung testen`", 1)[1]
+    assert "`GET /api/`" in connection_test
+    assert "`GET /api/states`" in connection_test.split("`GET /api/`", 1)[1]
+    assert "20 Sekunden" in connection_test
+    assert "Entitäten nicht lesen" in failure
+    assert "Dauert `GET /api/` zu lange, meldet Deck `antwortet nicht (Zeitüberschreitung)`" in failure
+    assert "Dauert `/api/states` nach erfolgreichem `GET /api/` zu lange" in failure
+    assert "`Der Abruf der Entitäten (/api/states) hat zu lange gedauert.`" in failure
+
+
 def _pihole_client_constants() -> dict[str, float | int]:
     tree = ast.parse(PIHOLE_CLIENT.read_text(encoding="utf-8"))
     return {

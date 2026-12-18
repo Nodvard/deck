@@ -75,3 +75,16 @@ def test_password_limit_ignores_local_networks():
     for i in range(60):
         login_limit.failed(login_limit.begin(f"10.42.0.{i + 1}", "demo", password_login=True))
     assert login_limit.begin("192.0.2.1", "demo", password_login=True).password_login
+
+
+def test_many_ipv6_networks_fill_the_foreign_password_window(reset_limit):
+    for i in range(login_limit.MAX_PASSWORD_FAILURES_PER_NAME):
+        ip = f"2001:db8:{i:x}::1"
+        login_limit.failed(login_limit.begin(ip, "demo", brake_name=True, password_login=True))
+    with pytest.raises(login_limit.Locked) as err:
+        login_limit.begin("198.51.100.9", "demo", brake_name=True, password_login=True)
+    assert err.value.retry_after == login_limit.WINDOW_SECONDS
+    login_limit.begin("192.168.1.9", "demo", brake_name=True, password_login=True)
+    login_limit.begin("198.51.100.9", "anderer", brake_name=True, password_login=True)
+    reset_limit[0] += login_limit.WINDOW_SECONDS
+    login_limit.begin("198.51.100.9", "demo", brake_name=True, password_login=True)

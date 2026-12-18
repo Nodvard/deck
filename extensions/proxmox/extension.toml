@@ -15,6 +15,7 @@ frontend    = "frontend/dist/index.js"
 requires    = ["backups"]
 
 permissions = [
+  "hosts.execute",
   "net.outbound",
   "net.outbound.insecure_tls",
   "secrets.read:proxmox-*",

@@ -68,6 +68,25 @@ def test_quick_scan_reports_when_all_paths_are_missing():
 
 
 @pytest.mark.parametrize("found", [False, True])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_quick_scan_reports_an_unreadable_directory(found, fallback):
+    from nodvard_deck_ext_shield import antivirus as av
+
+    hit = "/home/evil: Test.Signature FOUND\n" if found else ""
+    retry = "@@scan-retry-0123456789abcdef\n" if fallback else ""
+    mode = "fallback" if fallback else "standalone"
+    output = (
+        f"{retry}{hit}Scanned files: 1\nInfected files: {int(found)}\nTotal errors: 1\n"
+        f"@@scan-{mode}-0123456789abcdef\n{MARK}2\n"
+    )
+    result = av.parse_scan_output(output, MARK, ["/home"])
+    assert result.status == ("infected" if found else "error")
+    assert result.section_incomplete and result.unreliable and result.files_scanned == 1
+    assert "konnte es 1 Datei(en) oder Ordner nicht lesen" in result.error
+    assert result.findings == ([("/home/evil", "Test.Signature")] if found else [])
+
+
+@pytest.mark.parametrize("found", [False, True])
 def test_quick_scan_keeps_the_missing_path_notice_after_timeout(found):
     from nodvard_deck_ext_shield import antivirus as av
 
@@ -261,9 +280,9 @@ async def test_section_progress_is_saved_and_broadcast():
     ws.assert_awaited_once_with("defender", {"scan": "s1"})
     row.__dict__.update(id="s1", host_id="h1", host_name="server", kind="quick", paths=["/home"], trigger="manual",
                         infected=0, error=None, started_at=None, finished_at=None)
-    assert scan_out(row)["progress"] == row.output_tail
+    assert scan_out(row, show_output=True)["progress"] == row.output_tail
     row.status = "error"
-    assert scan_out(row)["progress"] is None
+    assert scan_out(row, show_output=True)["progress"] is None
 
 
 @pytest.mark.parametrize("show_output", [False, True])

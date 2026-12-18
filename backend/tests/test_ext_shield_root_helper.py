@@ -9,11 +9,14 @@ bisherige Befehl: Das prüfen die Gleichlauf-Tests, die beide in derselben Umgeb
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import time
 import tomllib
 from pathlib import Path
 
@@ -104,7 +107,13 @@ def test_the_command_tries_the_helper_first(monkeypatch):
     matches = f"[ -x {path} ] && [ \"$(sha256sum < {path} 2>/dev/null)\" = \"{av.HELPER_BUNDLED[1]}  -\" ]"
     assert av.helper_matches() == matches
     assert cmd == (
-        "if [ \"$(id -u)\" -eq 0 ]; then sh -c 'echo alt'; "
+        "U=$(id -u 2>/dev/null) || U='!failed'; "
+        "U=$(printf '%s\\n' \"$U\" | { R=; T=$(printf '\\t'); C=$(printf '\\r'); while IFS= read -r L; do "
+        'L=${L#"${L%%[! "$T"]*}"}; L=${L%"${L##*[! "$T$C"]}"}; '
+        '[ -z "$L" ] || R=$L; done; printf %s "$R"; }); '
+        'case "$U" in !failed) ;; "") U="!empty";; *[!0-9]*) U="!invalid";; '
+        '*) [ "${#U}" -le 10 ] || U="!invalid";; esac; '
+        'if [ "$U" = 0 ]; then sh -c \'echo alt\'; '
         f"elif {matches} && [ \"$(sudo -n {path} version 2>/dev/null)\" -ge 2 ] 2>/dev/null; then "
         f"sudo -n {path} guard /etc/passwd -- /usr/bin/sudo; "
         "elif sudo -n true 2>/dev/null; then sudo -n sh -c 'echo alt'; "
@@ -113,7 +122,8 @@ def test_the_command_tries_the_helper_first(monkeypatch):
     assert av.via_helper(["x"], "echo alt", version=2).endswith(
         f"else echo '@@noroot'; if [ -e {path} ] && ! {{ {matches}; }}; then if [ -r {path} ]; then "
         f"echo \"@@noroot-helper $(sed -n 's/^HELPER_VERSION=//p' {path} 2>/dev/null | head -n 1)\"; "
-        "else echo '@@noroot-helper-unreadable'; fi; fi; exit 126; fi"
+        "else echo '@@noroot-helper-unreadable'; fi; fi; "
+        'case "$U" in !empty|!invalid|!failed) echo "@@noroot-uid ${U#!}";; esac; exit 126; fi'
     )
 
 
@@ -125,11 +135,37 @@ def test_the_module_compares_against_the_file_the_setup_brings():
     assert _av().HELPER_BUNDLED == (manifest["root_helper"]["version"], hashlib.sha256(SCRIPT.read_bytes()).hexdigest())
 
 
+@needs_sh
+def test_inventory_uses_rpm_epoch_architecture_and_signature_tags(tmp_path):
+    fmt = (r"ii \t%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\t%{SOURCERPM}"
+           r"\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\t%{ARCH}\t%{RSAHEADER:pgpsig}\n")
+    package = "ii \tbeispiel\t2:1.0-1\tbeispiel-1.0-1.src.rpm\t2:1.0-1\tx86_64\tRSA/SHA256"
+    extra = f'''command() {{ [ "$*" = '-v rpm' ]; }}
+rpm() {{
+    [ "$#" -eq 3 ] && [ "$1:$2" = '-qa:--qf' ] && [ "$3" = {shlex.quote(fmt)} ] || return 1
+    printf '%s\\n' {shlex.quote(package)}
+}}
+'''
+    helper = _helper_copy(tmp_path, tmp_path, extra=extra)
+
+    result = _helper(helper, tmp_path, "package-inventory")
+
+    assert result.returncode == 0, result.stderr
+    assert f"@@packages\n{package}\n@@end\n" in result.stdout
+
+
 def test_helper_matches_uses_bundled_version_for_guard_package_paths():
     av = _av()
-    assert av.HELPER_BUNDLED[0] == 44
+    assert av.HELPER_SCAN_VERSION == av.HELPER_QUICK_SCAN_VERSION == av.HELPER_WATCH_VERSION == 47
+    assert av.HELPER_BUNDLED[0] == 47
+
+
+def test_helper_matches_rejects_an_older_checksum_for_guard_package_paths():
+    av = _av()
     assert av.HELPER_BUNDLED[1] in av.helper_matches()
+    assert "0148c39140979ee17f94a9450823393e102976f63807798c23592c80fbe238a7" not in av.helper_matches()
     assert "69d049ca85508508864e8803bbb97b0234efcb45239e18d6f6b1f16ceb245da4" not in av.helper_matches()
+    assert "4e13b1940b2887d11732025ea872b2e17948a6b7e6d7c62d1d8b5994095d8e93" not in av.helper_matches()
 
 
 def test_helper_matches_uses_the_bundled_checksum_for_signature_setup():
@@ -152,6 +188,52 @@ def test_helper_functions_keep_nested_blocks(name):
     assert done.returncode == 0, done.stderr
 
 
+@needs_sh
+def test_extracted_helper_functions_have_complete_shell_syntax():
+    names = [
+        *_av()._QUARANTINE_FUNCTIONS, "restore", "guard", "guard_owner_fds", "guard_ssh_tail", "refresh_packages",
+        "fail2ban_config_write", "scan_memory", "clamd_batch", "clamd_scan", "scan_cleanup", "scan_tmp", "scan_find",
+        "scan_files", "scan_quick", "watch_clamd", "watch_run", "freshclam_once_cleanup",
+    ]
+    text = _av()._helper_functions(names)
+    assert text is not None
+    assert 'command=$1' not in text
+    assert 'cmd=$1' not in text
+    done = subprocess.run([SH, "-n"], input=text, capture_output=True, text=True, timeout=30, check=False)
+    assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize("ending", ["}", ")"])
+def test_helper_functions_end_after_nested_blocks(tmp_path, monkeypatch, ending):
+    source = f'''first() {"{" if ending == "}" else "("}
+{{
+printf '%s\\n' before
+}}
+awk 'END {{
+print "after"
+}}
+'
+printf '%s\\n' finished
+{ending} # ende
+second() {{
+echo second
+}} # ende
+[ "$#" -ge 1 ]||die "Unterbefehl fehlt"
+'''
+    script = tmp_path / "helper"
+    script.write_text(source, encoding="ascii")
+    av = _av()
+    monkeypatch.setattr(av, "HELPER_FILE", script)
+    first, rest = source.split("second()", 1)
+    assert av._helper_functions(["first"]) == first
+    assert av._helper_functions(["second", "first"]) == "second()" + rest.split('[ "$#"', 1)[0] + first
+    assert av._helper_functions(["missing"]) is None
+    script.write_text(source.replace(" # ende", "", 1), encoding="ascii")
+    assert av._helper_functions(["first"]) is None
+    script.write_text(source.replace(f"\n{ending} # ende\nsecond()", "\nsecond()"), encoding="ascii")
+    assert av._helper_functions(["first"]) is None
+
+
 def test_without_the_shipped_file_only_the_old_way_is_left(monkeypatch):
     av = _av()
     monkeypatch.setattr(av, "HELPER_BUNDLED", None)
@@ -160,6 +242,24 @@ def test_without_the_shipped_file_only_the_old_way_is_left(monkeypatch):
     # Ein Lauf, den das mitgelieferte Skript nicht kann, geht auch nie an ein Skript auf dem Server.
     monkeypatch.setattr(av, "HELPER_BUNDLED", (2, "0" * 64))
     assert av.via_helper(["x"], "echo alt", version=3, required=False) == av.as_root("echo alt", required=False)
+
+
+@needs_sh
+@pytest.mark.parametrize("kind", ["scan", "scan-clamd", "watch"])
+def test_scans_with_helper_45_use_the_fallback(tmp_path, kind):
+    av = _av()
+    bin_dir, log = _routing_world(tmp_path, helper_version=45, full_rule=False)
+    av.HELPER_BUNDLED = av._bundled_helper(Path(av.HELPER))
+    version = {
+        "scan": av.HELPER_SCAN_VERSION,
+        "scan-clamd": av.HELPER_QUICK_SCAN_VERSION,
+        "watch": av.HELPER_WATCH_VERSION,
+    }[kind]
+
+    done = _sh(av.via_helper([kind], "echo alt", version=version, required=False), bin_dir)
+
+    assert done.returncode == 0 and done.stdout == "alt\n"
+    assert log.read_text().splitlines() == ["sudo -n true"]
 
 
 def test_the_needed_version_is_one_the_module_brings():
@@ -316,7 +416,7 @@ def test_helper_only_has_no_old_way_in_the_command():
     av = _av()
     cmd = av.via_helper(["ban", "203.0.113.9", "my jail"], None, version=2, helper_only=True)
     assert "sh -c" not in cmd and "sudo -n true" not in cmd
-    assert f"sudo -n {av.HELPER} ban 203.0.113.9 'my jail';" in cmd
+    assert f"sudo -n {shlex.quote(av.HELPER)} ban 203.0.113.9 'my jail';" in cmd
 
 
 @needs_sh
@@ -328,6 +428,65 @@ def test_helper_only_runs_the_shipped_helper(tmp_path, uid):
     assert (done.returncode, done.stdout) == (0, "2\n")
     sudo = [] if uid == 0 else [f"sudo -n {av.HELPER} version"] * 2
     assert log.read_text().splitlines() == sudo
+
+
+@needs_sh
+@pytest.mark.parametrize("route", ["direct", "helper", "helper-only"])
+def test_banner_before_uid_does_not_send_root_through_sudo(tmp_path, route):
+    av = _av()
+    bin_dir, log = _routing_world(tmp_path, helper_version=None, full_rule=False, uid=0)
+    _stub(bin_dir / "id", "printf 'Willkommen im LXC\\n0\\n'\n")
+    command = {
+        "direct": av.as_root("echo root"),
+        "helper": av.via_helper(["version"], "echo root", version=2),
+        "helper-only": av.via_helper(["version"], None, version=2, helper_only=True),
+    }[route]
+    done = _sh(command, bin_dir)
+    assert (done.returncode, done.stdout) == (0, "2\n" if route == "helper-only" else "root\n")
+    assert log.read_text() == ""
+
+
+@needs_sh
+@pytest.mark.parametrize("route", ["direct", "helper", "helper-only", "reboot"])
+@pytest.mark.parametrize("output", ["0\\n", "Willkommen\\n \\t0\\r\\n \\t\\n"])
+def test_root_without_awk_or_sudo_executes_the_action(tmp_path, route, output):
+    av = _av()
+    from nodvard_deck_ext_shield import patching, updates
+
+    bin_dir, log = _routing_world(tmp_path, helper_version=None, full_rule=False, uid=0)
+    (bin_dir / "sudo").unlink()
+    for tool in ("sh", "sha256sum"):
+        (bin_dir / tool).symlink_to(shutil.which(tool))
+    _stub(bin_dir / "id", f"printf '{output}'\n")
+    _stub(bin_dir / "shutdown", "echo root\n")
+    command = {
+        "direct": av.as_root("echo root"),
+        "helper": av.via_helper(["version"], "echo root", version=2),
+        "helper-only": av.via_helper(["version"], None, version=2, helper_only=True),
+        "reboot": patching.reboot_as_root(updates.REBOOT_COMMAND),
+    }[route]
+    done = subprocess.run([SH, "-c", command], env={"PATH": str(bin_dir), "LC_ALL": "C"},
+                          capture_output=True, text=True, timeout=10, check=False)
+    assert (done.returncode, done.stdout, done.stderr) == (0, "2\n" if route == "helper-only" else "root\n", "")
+    assert log.read_text() == ""
+
+
+@needs_sh
+@pytest.mark.parametrize("body,detail", [
+    ("exit 0", "Ausgabe war leer"),
+    ("echo vertraulicher-Banner; echo root", "keine gültige UID"),
+    ("echo 0; exit 1", "mit einem Fehler beendet"),
+])
+@pytest.mark.parametrize("route", ["direct", "helper"])
+def test_failed_uid_is_reported_without_running_the_command(tmp_path, body, detail, route):
+    av = _av()
+    bin_dir, _ = _routing_world(tmp_path, helper_version=None, full_rule=False)
+    _stub(bin_dir / "id", body + "\n")
+    command = av.as_root("echo ausgeführt") if route == "direct" else av.via_helper(["version"], "echo ausgeführt", version=2)
+    done = _sh(command, bin_dir)
+    message = av.no_root_message(done.stdout)
+    assert done.returncode == 126 and "ausgeführt" not in done.stdout
+    assert "id -u" in message and detail in message and "vertraulich" not in message
 
 
 @needs_sh
@@ -403,8 +562,13 @@ def test_every_helper_message_fits_into_200_characters(line):
 def _guard_world(tmp_path: Path) -> tuple[Path, list[str]]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    _stub(bin_dir / "journalctl", 'printf "%s\\n" "1700000000.0 host sshd[1]: Failed password for root from 203.0.113.9 port 22 ssh2" '
-          '"1700000001.0 host sshd[1]: Accepted publickey for deck from 198.51.100.7 port 22 ssh2" "kein Treffer"\n')
+    failure = _journal_row("Failed password for root from 203.0.113.9 port 22 ssh2", timestamp=1700000000)
+    login = _journal_row("Accepted publickey for deck from 198.51.100.7 port 22 ssh2", timestamp=1700000001)
+    _stub(bin_dir / "journalctl", f'''case " $* " in
+        *" --since "*) printf '%s\\n' {shlex.join([failure, login])} ;;
+        *) echo '1699800000 host systemd[1]: Started services' ;;
+    esac
+    ''')
     _stub(bin_dir / "fail2ban-client", '''case "$1 $2" in
   "ping ") echo pong;;
   "status ") printf "Status\\n|- Number of jail:\\t1\\n\\`- Jail list:\\tsshd\\n";;
@@ -862,10 +1026,13 @@ def test_sshd_error_is_short():
 def test_guard_keeps_twenty_thousand_journal_lines(tmp_path, extra):
     ix = _ix()
     bin_dir, patterns = _guard_world(tmp_path)
-    _stub(bin_dir / "journalctl", rf"""awk -v extra={extra} 'BEGIN {{
+    _stub(bin_dir / "journalctl", rf"""case " $* " in
+    *" --until "*) echo '1699800000 host systemd[1]: Started services'; exit 0 ;;
+esac
+awk -v extra={extra} 'BEGIN {{
         for (i = 0; i < 20000 + extra; i++) {{
-            ip = i < extra ? "203.0.113.9" : "198.51.100.7"
-            printf "%d host sshd[%d]: Failed password for root from %s port 22 ssh2\n", 1700000000 + i, i, ip
+            ip = i < extra ? "::2" : "::"
+            printf "{{\"MESSAGE\":\"Invalid user u from %s\",\"SYSLOG_IDENTIFIER\":\"sshd\",\"__REALTIME_TIMESTAMP\":\"%d000000\"}}\n", ip, 70000000 + i
         }}
     }}'
     """)
@@ -873,10 +1040,41 @@ def test_guard_keeps_twenty_thousand_journal_lines(tmp_path, extra):
     for done in (_sh(ix.guard_command(patterns), bin_dir), _helper(helper, bin_dir, *ix.guard_args(patterns))):
         assert done.returncode == 0, done.stderr
         snap = ix.parse_guard(done.stdout)
-        assert set(snap.failures) == {"198.51.100.7"}
+        assert set(snap.failures) == {"::"}
         assert snap.failed_total == 20_000
-        assert snap.failures["198.51.100.7"].last_ts == 1700019999 + extra
+        assert snap.failures["::"].last_ts == 70019999 + extra
         assert snap.ssh_window_uncertain is bool(extra)
+
+
+@needs_sh
+@pytest.mark.parametrize("old_journalctl", [False, True], ids=["aktuell", "ohne-output-fields"])
+def test_guard_keeps_realistic_journal_rows_within_the_byte_budget(tmp_path, old_journalctl):
+    bin_dir, patterns = _guard_world(tmp_path)
+    record = json.dumps({
+        "__CURSOR": "s=" + "a" * 32 + ";i=1732;b=" + "b" * 32 + ";m=75bcd15;t=65efe7c320000;x=1234567890abcdef",
+        "__MONOTONIC_TIMESTAMP": "123456789",
+        "_BOOT_ID": "b" * 32,
+        "__REALTIME_TIMESTAMP": "1792977200000000",
+        "SYSLOG_IDENTIFIER": "sshd-session",
+        "_SYSTEMD_UNIT": "ssh.service",
+        "MESSAGE": "Failed password for guest from 192.0.2.1 port 43123 ssh2",
+    })
+    reject_output_fields = 'case "$*" in *--output-fields=*) exit 1 ;; esac' if old_journalctl else ":"
+    _stub(bin_dir / "journalctl", f'''
+case " $* " in
+    *" --until "*) echo '1699800000 host systemd[1]: Started services'; exit 0 ;;
+    *" --since "*" -o json "*) ;;
+    *) exit 1 ;;
+esac
+{reject_output_fields}
+awk -v record={shlex.quote(record)} 'BEGIN {{ for (i = 0; i < 10000; i++) print record }}'
+''')
+    for done in _guard_with_auth_logs(tmp_path, bin_dir, patterns):
+        assert done.returncode == 0, done.stderr
+        snap = _ix().parse_guard(done.stdout)
+        assert snap.ssh_log_found
+        assert snap.failed_total == 10_000
+        assert not snap.ssh_window_uncertain
 
 
 @needs_sh
@@ -887,7 +1085,7 @@ def test_guard_bounds_ssh_output_without_losing_other_checks(tmp_path, source):
     if source == "journal":
         _stub(bin_dir / "journalctl", r"""awk 'BEGIN {
             for (i = 0; i < 20000; i++)
-                printf "1792894200 host sshd[1]: Failed password for root from 192.0.2.1 port 22 %180s\n", ""
+                printf "{\"MESSAGE\":\"Failed password for root from 192.0.2.1 port 22 %180s\",\"SYSLOG_IDENTIFIER\":\"sshd\",\"__REALTIME_TIMESTAMP\":\"1792894200000000\"}\n", ""
         }'
         """)
     else:
@@ -915,7 +1113,8 @@ def _guard_with_auth_logs(tmp_path, bin_dir, patterns):
     command = ix.guard_command(patterns).replace("/var/log/", f"{tmp_path}/")
     helper = _helper_copy(tmp_path, bin_dir)
     helper.write_text(helper.read_text().replace("/var/log/", f"{tmp_path}/"))
-    return _sh(command, bin_dir), _helper(helper, bin_dir, *ix.guard_args(patterns))
+    yield _sh(command, bin_dir)
+    yield _helper(helper, bin_dir, *ix.guard_args(patterns))
 
 
 def _guard_stub_date(bin_dir, offset_probe="exit 1"):
@@ -951,14 +1150,19 @@ def test_guard_excludes_ambiguous_entries_when_offset_search_fails(tmp_path, pro
 
 @needs_sh
 @pytest.mark.parametrize(("journal", "auth_readable"), [
-    ("missing", False), ("missing", True), ("system", False), ("user-only", False), ("user-only", True),
+    ("missing", False), ("missing", True), ("failed-with-output", False),
+    ("system", False), ("user-only", False), ("user-only", True),
 ])
 def test_guard_distinguishes_unreadable_logs_from_empty_logs(tmp_path, journal, auth_readable):
     bin_dir, patterns = _guard_world(tmp_path)
     _stub(bin_dir / "journalctl", {
         "missing": "exit 1\n",
+        "failed-with-output": (
+            "printf %s " + shlex.quote(_journal_row("Failed password for guest from 192.0.2.1 port 43123 ssh2"))
+            + "\nexit 1\n"
+        ),
         "system": """case " $* " in
-    *" -t "*) exit 0 ;;
+    *" --since "*) exit 0 ;;
     *" --system "*) echo "1792977299 host systemd[1]: Started service" ;;
     *) exit 1 ;;
 esac
@@ -977,8 +1181,177 @@ esac
         assert done.returncode == 0, done.stderr
         snap = _ix().parse_guard(done.stdout)
         assert bool(snap.ssh_window_error) == (journal != "system" and not auth_readable)
+        assert snap.ssh_log_found is (journal == "system" or auth_readable)
+        assert not snap.ssh_window_uncertain
         assert snap.failed_total == 0
         assert snap.fail2ban == "running"
+
+
+@needs_sh
+@pytest.mark.parametrize("match", [
+    "SYSLOG_IDENTIFIER=sshd", "SYSLOG_IDENTIFIER=sshd-session", "SYSLOG_IDENTIFIER=sshd-auth",
+    "_SYSTEMD_UNIT=ssh.service", "_SYSTEMD_UNIT=sshd.service",
+])
+def test_guard_reads_ssh_journal_identifiers_and_units(tmp_path, match):
+    bin_dir, patterns = _guard_world(tmp_path)
+    calls = tmp_path / "journal-args"
+    key, value = match.split("=", 1)
+    program = value if key == "SYSLOG_IDENTIFIER" else "openssh"
+    unit = value if key == "_SYSTEMD_UNIT" else None
+    messages = ["Failed password for root from 192.0.2.1 port 22 ssh2",
+                "Accepted publickey for deck from 192.0.2.2 port 22 ssh2"]
+    records = [_journal_row(msg, program=program, unit=unit) for msg in messages]
+    short_rows = [f"1792977200 host {program}[1]: {msg}" for msg in messages]
+    _stub(bin_dir / "journalctl", f'''
+case " $* " in *" --system "*) ;; *) exit 1 ;; esac
+case " $* " in *" --until "*) echo '1792800000 host systemd[1]: Started service'; exit 0 ;; esac
+printf '%s\\n' "$@" > '{calls}'
+found=no
+for arg do [ "$arg" != '{match}' ] || found=yes; done
+[ "$found" = yes ] || exit 0
+case " $* " in
+    *" -o json "*) printf '%s\\n' {shlex.join(records)} ;;
+    *) printf '%s\\n' {shlex.join(short_rows)} ;;
+esac
+''')
+    for done in _guard_with_auth_logs(tmp_path, bin_dir, patterns):
+        assert done.returncode == 0, done.stderr
+        snap = _ix().parse_guard(done.stdout)
+        assert snap.ssh_log_found and snap.ssh_window_error is None
+        assert snap.failed_total == 1
+        assert [(login.user, login.ip) for login in snap.logins] == [("deck", "192.0.2.2")]
+        args = calls.read_text().splitlines()
+        calls.unlink()
+        assert args[args.index("--since") + 1] == "24 hours ago"
+        assert not any(arg.startswith(("--directory", "--file")) for arg in args)
+        matches = args[args.index("SYSLOG_IDENTIFIER=sshd"):]
+        assert matches == [
+            "SYSLOG_IDENTIFIER=sshd", "SYSLOG_IDENTIFIER=sshd-session", "SYSLOG_IDENTIFIER=sshd-auth",
+            "+", "_SYSTEMD_UNIT=ssh.service", "_SYSTEMD_UNIT=sshd.service",
+        ]
+
+
+@needs_sh
+@pytest.mark.parametrize("storage", ["run/log/journal", "var/log/journal"])
+def test_guard_reads_real_system_journal(tmp_path, storage):
+    journalctl = shutil.which("journalctl")
+    remote = shutil.which("systemd-journal-remote")
+    if not remote and Path("/usr/lib/systemd/systemd-journal-remote").is_file():
+        remote = "/usr/lib/systemd/systemd-journal-remote"
+    if not journalctl or not remote:
+        pytest.skip("braucht journalctl und systemd-journal-remote")
+
+    root = tmp_path / "root"
+    machine = "0123456789abcdef0123456789abcdef"
+    boot = "123456789abcdef0123456789abcdef0"
+    journal = root / storage / machine / "system.journal"
+    journal.parent.mkdir(parents=True)
+    (root / "etc").mkdir()
+    (root / "etc" / "machine-id").write_text(f"{machine}\n")
+    now = int(time.time())
+    rows = [
+        (now - 90_000, "systemd", "init.scope", "Started services"),
+        (now - 89_999, "sshd", "ssh.service", "Accepted publickey for old from 192.0.2.7 port 22 ssh2"),
+        (now - 60, "sshd-auth", "other.service", "Failed password for root from 192.0.2.1 port 22 ssh2"),
+        (now - 59, "openssh", "ssh.service", "Accepted publickey for deck from 192.0.2.2 port 22 ssh2"),
+    ]
+    exported = "".join(
+        f"__REALTIME_TIMESTAMP={ts * 1_000_000}\n__MONOTONIC_TIMESTAMP={(i + 1) * 1_000_000}\n"
+        f"_BOOT_ID={boot}\n_MACHINE_ID={machine}\n_HOSTNAME=host\n"
+        f"SYSLOG_IDENTIFIER={program}\n_SYSTEMD_UNIT={unit}\nMESSAGE={msg}\n\n"
+        for i, (ts, program, unit, msg) in enumerate(rows)
+    )
+    created = subprocess.run(
+        [remote, "--split-mode=none", f"--output={journal}", "-"],
+        input=exported, text=True, capture_output=True, check=False, timeout=30,
+    )
+    assert created.returncode == 0, created.stderr
+    bin_dir, patterns = _guard_world(tmp_path)
+    _stub(bin_dir / "journalctl", f'exec {shlex.quote(journalctl)} --root={shlex.quote(str(root))} "$@"\n')
+    for done in _guard_with_auth_logs(tmp_path, bin_dir, patterns):
+        assert done.returncode == 0, done.stderr
+        snap = _ix().parse_guard(done.stdout)
+        assert snap.ssh_log_found and snap.ssh_window_error is None and not snap.ssh_window_uncertain
+        assert snap.failed_total == 1
+        assert [(login.user, login.ip) for login in snap.logins] == [("deck", "192.0.2.2")]
+
+
+@needs_sh
+def test_guard_marks_a_short_empty_journal_as_partial(tmp_path):
+    bin_dir, patterns = _guard_world(tmp_path)
+    _stub(bin_dir / "journalctl", '''case " $* " in
+    *" --since "*|*" --until "*) exit 0 ;;
+    *" --system "*) echo '1792977299 host systemd[1]: Started service' ;;
+    *) exit 1 ;;
+esac
+''')
+    assert not (tmp_path / "auth.log").exists()
+    for done in _guard_with_auth_logs(tmp_path, bin_dir, patterns):
+        assert done.returncode == 0, done.stderr
+        snap = _ix().parse_guard(done.stdout)
+        assert snap.ssh_log_found
+        assert snap.ssh_window_error is None and snap.ssh_window_uncertain
+        assert snap.ssh_journal_short
+        assert snap.failed_total == 0 and snap.logins == []
+
+
+@needs_sh
+def test_guard_uses_auth_log_when_ssh_unit_only_logged_a_service_message(tmp_path):
+    bin_dir, patterns = _guard_world(tmp_path)
+    _guard_stub_date(bin_dir, "echo +0100")
+    message = "Server listening on 0.0.0.0 port 22."
+    record = _journal_row(message, program="openssh", unit="ssh.service")
+    _stub(bin_dir / "journalctl", f'''case " $* " in
+        *" -o json "*) printf '%s\\n' {shlex.quote(record)} ;;
+        *) echo '1792977200 host openssh[1]: {message}' ;;
+    esac
+    ''')
+    (tmp_path / "auth.log").write_text(
+        "2026-10-25T02:25:00+0100 host sshd[1]: Accepted publickey for deck from 192.0.2.2 port 22 ssh2\n"
+    )
+    for done in _guard_with_auth_logs(tmp_path, bin_dir, patterns):
+        assert done.returncode == 0, done.stderr
+        snap = _ix().parse_guard(done.stdout)
+        assert [login.ip for login in snap.logins] == ["192.0.2.2"]
+
+
+def _journal_row(message, *, program="sshd", unit=None, timestamp=1792977200):
+    row = {"MESSAGE": message, "SYSLOG_IDENTIFIER": program, "__REALTIME_TIMESTAMP": str(timestamp * 1_000_000)}
+    if unit is not None:
+        row["_SYSTEMD_UNIT"] = unit
+    return json.dumps(row)
+
+
+def test_guard_accepts_journal_logins_by_unit_and_preserves_the_time():
+    message = "Accepted publickey for deck from 192.0.2.2 port 22 ssh2"
+    trusted = _journal_row(message, program="openssh", unit="ssh.service")
+    unrelated = _journal_row(message, program="openssh", unit="other.service")
+    embedded = _journal_row(f"User message: {message}", program="openssh", unit="ssh.service")
+    snap = _ix().parse_guard(f"@@ssh\n{trusted}\n{unrelated}\n{embedded}\n@@end\n")
+    assert [(login.ip, login.ts) for login in snap.logins] == [("192.0.2.2", 1792977200)]
+
+
+@needs_sh
+@pytest.mark.parametrize("program", ["sshd", "sshd-session"])
+@pytest.mark.parametrize("timestamp", ["Oct 25 02:25:00", "2026-10-25T02:25:00+0100"])
+@pytest.mark.parametrize("recent", [False, True])
+def test_guard_reads_rsyslog_ssh_without_a_system_journal(tmp_path, program, timestamp, recent):
+    bin_dir, patterns = _guard_world(tmp_path)
+    _stub(bin_dir / "journalctl", "exit 1\n")
+    _guard_stub_date(bin_dir, "echo +0100")
+    if not recent:
+        timestamp = timestamp.replace("25", "24", 1)
+    (tmp_path / "auth.log").write_text(
+        f"{timestamp} host {program}[1]: Failed password for root from 192.0.2.1 port 22 ssh2\n"
+        f"{timestamp} host {program}[2]: Accepted publickey for deck from 192.0.2.2 port 22 ssh2\n"
+    )
+    for done in _guard_with_auth_logs(tmp_path, bin_dir, patterns):
+        assert done.returncode == 0, done.stderr
+        snap = _ix().parse_guard(done.stdout)
+        assert snap.ssh_log_found and snap.ssh_window_error is None
+        assert not snap.ssh_window_uncertain
+        assert snap.failed_total == int(recent)
+        assert [login.user for login in snap.logins] == (["deck"] if recent else [])
 
 
 @needs_sh

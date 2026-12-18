@@ -7,7 +7,7 @@ import { useCallback, useEffect, useState } from "react";
 import { authedFetch, errorFromBody } from "../../../_shared/frontend/src/api";
 import { Badge, Button, Card, Notice, Page, Stat, buttonClass, type Tone } from "../../../_shared/frontend/src/ui";
 import { deck } from "../../../_shared/frontend/src/deck";
-import { safeHref } from "../../../_shared/frontend/src/links";
+import { safeHref } from "../../../_shared/frontend/src/safeHref";
 
 const API = "/ext/vaultwarden";
 const SETTINGS_PATH = "/settings/extensions/vaultwarden";

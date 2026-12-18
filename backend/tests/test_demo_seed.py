@@ -12,10 +12,11 @@ import pytest
 from nodvard_deck.core import demo_seed
 from nodvard_deck.core.demo_seed import DemoBlockedError, remove_demo_data, seed_demo_data
 from nodvard_deck.core.demo_seed import demo_status as demo_status_of
-from nodvard_deck.models import AuditEntry, CustomApp, Host, Notification
+from nodvard_deck.models import AuditEntry, CustomApp, Host, HostMerge, Notification
 from nodvard_deck.services import custom_apps as custom_apps_service
 from nodvard_deck.services import hosts as hosts_service
 from nodvard_deck.services import settings as settings_service
+from nodvard_deck.services.host_merge import merge_discovered
 from sqlalchemy import select
 
 
@@ -23,11 +24,11 @@ from sqlalchemy import select
 async def test_seeds_generic_demo_hosts_into_an_empty_database(db_session):
     status, created = await seed_demo_data(db_session)
     assert created is True
-    assert status.active and status.hosts == 5
+    assert status.active and status.hosts == 11
 
     rows = (await db_session.execute(select(Host))).scalars().all()
     names = {h.name for h in rows}
-    assert names == {"demo-nas", "demo-webserver", "demo-heimserver", "demo-sicherung", "demo-testrechner"}
+    assert names == {"demo-nas", "demo-webserver", "demo-heimserver", "demo-sicherung", "demo-testrechner", "demo-lxc", "demo-vm-aus", "demo-lxc-aus", "demo-vorlage", "demo-pi", "demo-helfer-alt"}
     assert {h.status for h in rows} == {"up", "down", "unknown"}
     for h in rows:
         # Dokumentationsbereich (RFC 5737): nie ein echtes Netz.
@@ -61,9 +62,9 @@ async def test_seeding_twice_does_not_duplicate(db_session):
 
     status, second = await seed_demo_data(db_session)
     assert second is False  # bereits befuellt, kein zweiter Seed-Lauf
-    assert status.hosts == 5
+    assert status.hosts == 11
 
-    assert len((await db_session.execute(select(Host))).scalars().all()) == 5
+    assert len((await db_session.execute(select(Host))).scalars().all()) == 11
     assert len((await db_session.execute(select(Notification))).scalars().all()) == status.notifications
 
 
@@ -79,7 +80,7 @@ async def test_existing_demo_gets_fixture_metadata_without_new_rows(db_session):
     })
     await db_session.commit()
 
-    status, created = await seed_demo_data(db_session)
+    status, created = await seed_demo_data(db_session, upgrade_existing=True)
     await db_session.commit()
     assert created is False and status.hosts == 2
     node, guest = hosts
@@ -92,14 +93,49 @@ async def test_existing_demo_gets_fixture_metadata_without_new_rows(db_session):
     assert guest.host_metadata == {
         "own_note": "behalten", "demo_fixture": "guest", "demo_parent": "demo-heimserver",
         "demo_time": int(guest.created_at.timestamp()),
+        "demo_note": "VM ohne durchgereichte Sensoren: Temperatur und Takt sind nicht verfügbar.",
     }
     before = [dict(host.host_metadata) for host in hosts]
-    await seed_demo_data(db_session)
+    await seed_demo_data(db_session, upgrade_existing=True)
     assert [host.host_metadata for host in hosts] == before
     assert {host.id for host in (await db_session.execute(select(Host))).scalars()} == {host.id for host in hosts}
     assert (await db_session.execute(select(AuditEntry))).scalars().all() == []
     assert (await db_session.execute(select(Notification))).scalars().all() == []
     assert (await db_session.execute(select(CustomApp))).scalars().all() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("discovered_before_upgrade", [True, False])
+async def test_demo_upgrade_keeps_discovered_hosts_with_matching_identity(db_session, discovered_before_upgrade):
+    original = [
+        await hosts_service.create_host(db_session, name=spec["name"], address=spec["address"])
+        for spec in demo_seed._ORIGINAL_DEMO_HOSTS
+    ]
+    await settings_service.set_global(db_session, demo_seed.DEMO_SETTING_KEY, {"host_ids": [h.id for h in original]})
+    real = Host(
+        name="entdeckter-gast", address="198.51.100.15", provider_ext_id="example", provider_ref="node/105",
+        host_metadata={"identity_addresses": ["198.51.100.15", "192.0.2.15"]},
+    )
+    if discovered_before_upgrade:
+        db_session.add(real)
+        await db_session.flush()
+    await seed_demo_data(db_session, upgrade_existing=True)
+    if not discovered_before_upgrade:
+        manual = Host(name="manueller-server", address="198.51.100.20")
+        other = Host(
+            name="entdeckter-server", address=manual.address, provider_ext_id="example", provider_ref="node/110",
+            host_metadata={"identity_addresses": [manual.address]},
+        )
+        db_session.add_all([real, manual, other])
+        await db_session.flush()
+        assert await merge_discovered(db_session) == {other.id: manual.id}
+
+    rows = {host.name: host for host in (await db_session.execute(select(Host))).scalars()}
+    assert rows["entdeckter-gast"].id == real.id
+    assert rows["entdeckter-gast"].address == "198.51.100.15"
+    assert rows["demo-lxc"].address == "192.0.2.15"
+    assert rows["demo-lxc"].provider_ext_id is None
+    assert (await db_session.execute(select(HostMerge).where(HostMerge.host_id == rows["demo-lxc"].id))).scalar_one_or_none() is None
 
 
 @pytest.mark.asyncio
@@ -124,14 +160,14 @@ async def test_existing_demo_upgrade_preserves_changed_or_unregistered_hosts(db_
         "host_ids": [] if change == "unregistered" else [host.id], "notification_ids": [note.id],
     })
     before = (host.kind, dict(host.host_metadata))
-    await seed_demo_data(db_session)
+    await seed_demo_data(db_session, upgrade_existing=True)
     await db_session.flush()
     await db_session.refresh(host)
     assert (host.kind, host.host_metadata) == before
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["demo-heimserver", "demo-webserver"])
+@pytest.mark.parametrize("name", ["demo-heimserver", "demo-webserver", "demo-lxc", "demo-vm-aus", "demo-vorlage"])
 @pytest.mark.parametrize("through_update", [False, True])
 async def test_adopted_demo_hosts_lose_only_fixture_metadata(db_session, name, through_update):
     await seed_demo_data(db_session)
@@ -162,7 +198,7 @@ async def test_demo_data_marks_only_its_own_rows(db_session):
     assert sorted(record["app_ids"]) == sorted(a.id for a in apps)
 
     removal = await remove_demo_data(db_session)
-    assert removal.removed_hosts == 5 and removal.removed_notifications == 4 and removal.removed_apps == 3
+    assert removal.removed_hosts == 11 and removal.removed_notifications == 4 and removal.removed_apps == 3
     assert (await demo_seed.demo_status(db_session)).active is False
 
 
@@ -224,7 +260,7 @@ async def test_demo_mode_seeds_on_startup_and_second_start_changes_nothing(tmp_p
             async with lifespan(app):
                 pass
         async with async_sessionmaker(engine, expire_on_commit=False)() as verify:
-            assert len((await verify.execute(select(Host))).scalars().all()) == 5
+            assert len((await verify.execute(select(Host))).scalars().all()) == 11
             assert len((await verify.execute(select(Notification))).scalars().all()) == 4
             actions = [r.action for r in (await verify.execute(select(AuditEntry))).scalars().all()]
             assert actions.count("system.demo.seeded") == 1
@@ -390,5 +426,5 @@ async def test_demo_apps_are_skipped_when_the_maximum_is_already_reached(db_sess
     await db_session.flush()
 
     status, created = await seed_demo_data(db_session)
-    assert created is True and status.hosts == 5 and status.apps == 0
+    assert created is True and status.hosts == 11 and status.apps == 0
     assert len((await db_session.execute(select(CustomApp))).scalars().all()) == custom_apps_service.MAX_APPS

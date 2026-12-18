@@ -13,7 +13,7 @@ describe("Anleitung zum geschützten Zugriff", () => {
     ["11-ERST-EINRICHTUNG.md", "Verbindung absichern", "12-REVERSE-PROXY.md"],
     ["en/FIRST-SETUP.md", "Secure your connection", "REVERSE-PROXY.md"],
   ])("erklärt HTTPS und VPN in %s", (file, heading, proxyGuide) => {
-    const guide = fs.readFileSync(here(`../../../docs/${file}`), "utf-8");
+    const guide = fs.readFileSync(here(`../../../docs/${file}`), "utf-8").replace(/\r\n/g, "\n");
     expect(guide).toContain(`### ${heading}\n`);
     const section = guide.split(`### ${heading}\n`)[1].split("\n##")[0];
     for (const term of ["HTTPS", "Nginx Proxy Manager", "Caddy", "Tailscale", "VPN", "system.trusted_proxies", proxyGuide]) {

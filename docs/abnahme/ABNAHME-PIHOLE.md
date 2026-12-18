@@ -2,23 +2,25 @@
 
 Diese Checkliste dient als Arbeitsliste für den Test des Moduls Pi-hole am echten Gerät (Hardware oder Container mit Pi-hole ab Version 6). Jeder Prüfpunkt beschreibt Schritt, erwartetes Verhalten und den Fehlerfall.
 
+Alle Adressen und Messwerte sind Beispiele; verwende die Werte deiner Installation.
+
 ### 1. Ausgangszustand ohne Einrichtung und Konfigurationshinweis
 * **Schritt:** Rufe das Modul im Dashboard auf, ohne zuvor Einstellungen für Pi-hole hinterlegt zu haben.
 * **Erwartetes Verhalten:** Das Backend liefert den Zustand `not_configured`. Die Oberfläche zeigt eine Informationskarte mit dem neutralen Abzeichen `nicht eingerichtet`, dem deutschen Hinweistext und für berechtigte Konten die Schaltfläche `Jetzt einrichten` mit Verweis auf `/settings/extensions/pihole`. Die Übersichtskachel meldet ebenfalls `nicht eingerichtet` und blendet sich in der Übersicht automatisch aus.
 * **Fehlerfall:** Die Seite stürzt ab, zeigt eine leere Ansicht oder meldet Verbindungsfehler statt des Hinweises auf die fehlende Einrichtung.
 
 ### 2. Adressbereinigung, Tresor-Passwort und Sitzungsverwaltung
-* **Schritt:** Trage in den Einstellungen eine Weboberflächen-Adresse mit Pfadbestandteilen ein (zum Beispiel `http://pi.hole/admin` oder `http://192.168.1.2/api/docs`, Beispiel, dein Wert weicht ab) und hinterlege dein Kennwort.
+* **Schritt:** Trage in den Einstellungen eine Weboberflächen-Adresse mit Pfadbestandteilen ein (zum Beispiel `http://pi.hole/admin` oder `http://192.168.1.2/api/docs`) und hinterlege dein Kennwort.
 * **Erwartetes Verhalten:** Pfade wie `/admin` oder `/api/docs` werden automatisch abgeschnitten. Das Kennwort oder App-Passwort wird ausschließlich im Tresor unter `network-pihole-password` abgelegt und erscheint zu keinem Zeitpunkt im Klartext im Protokoll. Die Authentifizierung erfolgt über `POST /api/auth`. Die erhaltene Sitzungskennung (`sid`) wird für nachfolgende Anfragen im Header `X-FTL-SID` geführt. Beim Stoppen der Erweiterung wird die Sitzung über `DELETE /api/auth` freigegeben, um die begrenzten API-Plätze von Pi-hole nicht zu blockieren.
 * **Fehlerfall:** Pfade werden nicht bereinigt und erzeugen fehlerhafte Doppelpfade, das Passwort taucht im Klartext im Protokoll auf oder die Sitzung wird beim Beenden nicht freigegeben.
 
 ### 3. Statistische Kennzahlen und Plausibilitätsprüfung
 * **Schritt:** Rufe nach erfolgreicher Verbindung die Modulseite auf und prüfe die vier Hauptstatistiken.
 * **Erwartetes Verhalten:**
-  1. `Anfragen (24 Std.)`: Gesamtzahl der DNS-Anfragen formatiert mit Tausenderpunkt (zum Beispiel `12.450`, Beispiel, dein Wert weicht ab). Der Zusatzhinweis nennt die Anzahl aktiver Geräte.
-  2. `Blockiert`: Anzahl der abgewehrten Anfragen (zum Beispiel `1.820`, Beispiel, dein Wert weicht ab).
-  3. `Anteil blockiert`: Prozentualer Anteil mit einer Nachkommastelle und Komma formatiert (zum Beispiel `14,6 %`, Beispiel, dein Wert weicht ab).
-  4. `Domains auf der Sperrliste`: Anzahl geblockter Domains aus der Gravity-Datenbank (zum Beispiel `120.000`, Beispiel, dein Wert weicht ab). Der Text nennt den relativen Aktualisierungszeitpunkt.
+  1. `Anfragen (24 Std.)`: Gesamtzahl der DNS-Anfragen formatiert mit Tausenderpunkt (zum Beispiel `12.450`). Der Zusatzhinweis nennt die Anzahl aktiver Geräte.
+  2. `Blockiert`: Anzahl der abgewehrten Anfragen (zum Beispiel `1.820`).
+  3. `Anteil blockiert`: Prozentualer Anteil mit einer Nachkommastelle und Komma formatiert (zum Beispiel `14,6 %`).
+  4. `Domains auf der Sperrliste`: Anzahl geblockter Domains aus der Gravity-Datenbank (zum Beispiel `120.000`). Der Text nennt den relativen Aktualisierungszeitpunkt.
 * **Fehlerfall:** Zahlen werden ohne Tausenderpunkte dargestellt, Prozentwerte verwenden einen englischen Punkt statt eines Kommas oder Werte fehlen ganz und bleiben bei null stehen.
 
 ### 4. Blockierungszustand und Pausieren über das Aktions-Gate
@@ -41,7 +43,7 @@ Diese Checkliste dient als Arbeitsliste für den Test des Moduls Pi-hole am echt
 
 ### 7. Liste der aktivsten Geräte (Top Clients)
 * **Schritt:** Kontrolliere die Karte `Aktivste Geräte` auf der Modulseite.
-* **Erwartetes Verhalten:** Es werden bis zu 5 Geräte angezeigt. Zu jedem Eintrag erscheinen Name, IP-Adresse und die formatierte Anzahl der Anfragen (Beispiel, deine Gerätewerte weichen ab). Falls Name und IP-Adresse identisch sind, wird der Wert nicht doppelt ausgegeben.
+* **Erwartetes Verhalten:** Es werden bis zu 5 Geräte angezeigt. Zu jedem Eintrag erscheinen Name, IP-Adresse und die formatierte Anzahl der Anfragen. Falls Name und IP-Adresse identisch sind, wird der Wert nicht doppelt ausgegeben.
 * **Fehlerfall:** Es werden mehr als 5 Geräte aufgeführt, Name und IP-Adresse stehen redundant doppelt nebeneinander oder Geräte ohne Hostnamen erzeugen Darstellungsfehler.
 
 ### 8. Aktualisierung der Sperrlisten (Gravity) mit Frist
@@ -50,7 +52,7 @@ Diese Checkliste dient als Arbeitsliste für den Test des Moduls Pi-hole am echt
 * **Fehlerfall:** Die Aktion bricht vorzeitig wegen einer zu kurzen Frist ab, ANSI-Steuerzeichen verunreinigen die Ausgabe oder der Text überschreitet 2.000 Zeichen und sprengt das Layout.
 
 ### 9. Domain erlauben oder sperren mit Validierung
-* **Schritt:** Trage eine gültige Domain (etwa `test.example.com`, Beispiel, dein Wert weicht ab) sowie ungültige Werte (zum Beispiel mit vorangestelltem `http://` oder mit Leerzeichen) ein.
+* **Schritt:** Trage eine gültige Domain (etwa `test.example.com`) sowie ungültige Werte (zum Beispiel mit vorangestelltem `http://` oder mit Leerzeichen) ein.
 * **Erwartetes Verhalten:** Ungültige Domains werden sofort abgewiesen mit dem Hinweistext `Bitte eine Domain wie werbung.example.com eintragen (ohne http:// und ohne Pfad).` Gültige Domains werden mit dem festen Kommentar `Über Nodvard Deck eingetragen` hinzugefügt. Existiert der Eintrag bereits, meldet das System keinen Fehler, sondern die Erfolgsmeldung `„<Domain>“ stand schon auf der Liste (erlaubt).` beziehungsweise `„<Domain>“ stand schon auf der Liste (gesperrt).`
 * **Fehlerfall:** Ungültige Domains werden ungeprüft an Pi-hole gesendet, rohe API-Fehlermeldungen erscheinen im Dialog oder bereits vorhandene Domains lösen einen Fehlerabbruch aus.
 

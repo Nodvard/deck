@@ -722,9 +722,17 @@ async def test_what_the_file_alone_cannot_tell_compose_checks_after_the_approval
     def unreadable(config, **_):
         raise TypeError("unerwartet")
 
-    monkeypatch.setattr(ga, "iter_risky_findings", unreadable)
     url, commit = await _source(client, docker_on, tmp_path, {"compose.yaml": NEW})
-    assert (await client.post(f"{url}/apply", headers=docker_on.owner, json={"commit": commit})).status_code == 202
+    with monkeypatch.context() as patch:
+        patch.setattr(ga, "iter_risky_findings", unreadable)
+        proposed = await client.post(f"{url}/apply", headers=docker_on.owner, json={"commit": commit})
+    assert proposed.status_code == 202, proposed.text
+    before = len(docker_on.exec.argv_calls)
+
+    approved = await _approve(client, docker_on, proposed)
+
+    assert approved["status"] == "succeeded", approved
+    assert any("compose" in argv and "config" in argv for argv in docker_on.exec.argv_calls[before:])
 
 
 @pytest.mark.asyncio
@@ -986,11 +994,43 @@ async def test_the_restart_executor_checks_the_names_itself(client, docker_on, t
                                proposed_by=SimpleNamespace(type="user"))
 
     before = len(docker_on.exec.argv_calls)
-    for bad in (["web; rm -rf /"], ["web", "web"], "web", [], [f"s{n}" for n in range(51)]):
+    for bad in (["web; rm -rf /"], ["web", "web"], "web", []):
         assert (await executor.execute(restart(bad))).error == "Ungültige Dienstnamen.", bad
+    too_many = [f"s{n}" for n in range(ga.MAX_SERVICES + 1)]
+    assert (await executor.execute(restart(too_many))).error == "Zu viele Dienste: Grenze 1000, erreicht 1001."
     with _instance(docker_on)._git_apply.actions.locks.hold(docker_on.host, "shop", "Anwenden"):
         assert "Anwenden" in (await executor.execute(restart(["web"]))).error
     assert docker_on.exec.argv_calls[before:] == []
+
+
+@pytest.mark.asyncio
+async def test_restart_processes_all_services_of_a_large_stack(client, docker_on, tmp_path, monkeypatch):
+    from nodvard_deck_ext_docker.image_apply import Verdict
+
+    ga = _ga()
+    url, _ = await _source(client, docker_on, tmp_path, {"compose.yaml": NEW})
+    services = [f"svc{n:03}" for n in range(200)]
+    _running_before(docker_on, monkeypatch, {s: (f"shop-{s}-1",) for s in services})
+    checked = _check_says(monkeypatch, Verdict(ok=True, text="läuft stabil"))
+    proposed = await client.post(f"{url}/restart", headers=docker_on.owner, json={"services": services})
+    assert proposed.status_code == 202, proposed.text
+    action = (await client.get(f"/api/v1/actions/{proposed.json()['action_id']}", headers=docker_on.owner)).json()
+    assert action["payload"]["services"] == services
+    assert len(action["payload"]["services"]) == 200
+    done = await _approve(client, docker_on, proposed)
+    assert done["status"] == "succeeded", done
+    restarted, = [argv for argv in docker_on.exec.argv_calls if "restart" in argv]
+    assert restarted[-200:] == services
+    assert len(checked[0]) == 200 and set(checked[0]) == {f"shop-{s}-1" for s in services}
+
+    maximum = [f"svc{n}" for n in range(ga.MAX_SERVICES)]
+    assert ga.valid_service_names(maximum)
+    assert len(ga._RestartIn(services=maximum).services) == 1000
+    too_many = maximum + ["extra"]
+    assert not ga.valid_service_names(too_many)
+    refused = await client.post(f"{url}/restart", headers=docker_on.owner, json={"services": too_many})
+    assert refused.status_code == 422
+    assert "Zu viele Dienste: Grenze 1000, erreicht 1001." in refused.json()["detail"][0]["msg"]
 
 
 @pytest.mark.asyncio
@@ -1277,6 +1317,29 @@ async def _upgrade_git_proposals(db_session):
 
 
 @pytest.mark.asyncio
+async def test_old_warning_format_explains_why_a_new_proposal_is_needed(client, docker_on, tmp_path, monkeypatch):
+    old = docker_on.exec.files[COMPOSE_PATH]
+    path = "/etc/shop\u200bone"
+    compose = COMPOSE + f"    volumes: [{path}:/data:ro]\n".encode()
+    url, commit = await _source(client, docker_on, tmp_path, {"compose.yaml": compose})
+    with monkeypatch.context() as patch:
+        patch.setattr(_ga(), "shown_local_path", lambda raw: raw.replace("\u200b", "?"))
+        proposed = await client.post(f"{url}/apply", headers=docker_on.owner, json={"commit": commit})
+    assert proposed.status_code == 202, proposed.text
+    action = await client.get(f"/api/v1/actions/{proposed.json()['action_id']}", headers=docker_on.owner)
+    old_warning = "„web“ bindet /etc/shop?one vom Server ein (nur lesend)."
+    assert old_warning in action.json()["reason"]
+    assert action.json()["payload"]["risky"] == [old_warning]
+    assert action.json()["payload"]["risky_paths_shown"] is True
+
+    approved = await _approve(client, docker_on, proposed)
+
+    assert approved["status"] == "failed"
+    assert "Darstellung der Sicherheitshinweise" in approved["result"]["error"]
+    assert docker_on.exec.files[COMPOSE_PATH] == old
+
+
+@pytest.mark.asyncio
 async def test_an_upgrade_discards_an_old_proposal_with_a_valid_draft(client, docker_on, tmp_path, db_session):
     from nodvard_deck.models import Action, AuditEntry
     from sqlalchemy import select
@@ -1387,9 +1450,14 @@ async def test_upgrade_cleans_closed_git_proposals(client, docker_on, tmp_path, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("blank", [" ", "\t"])
-async def test_long_whitespace_runs_fit_in_the_saved_approval(client, docker_on, tmp_path, blank):
-    paths = [f"/etc/app{i}{blank * 100}settings.env" for i in range(7)]
+@pytest.mark.parametrize(("char", "count", "paths_count", "escape"), [
+    (" ", 100, 7, r"\u0020"),
+    ("\t", 100, 7, r"\t"),
+    ('"', 180, 12, r"\u0022"),
+    ("\u200b", 100, 7, r"\u200b"),
+])
+async def test_long_character_runs_fit_in_the_saved_approval(client, docker_on, tmp_path, char, count, paths_count, escape):
+    paths = [f"/etc/app{i}{char * count}settings.env" for i in range(paths_count)]
     compose = COMPOSE + ("    env_file: " + json.dumps(paths) + "\n").encode()
     url, commit = await _source(client, docker_on, tmp_path, {"compose.yaml": compose})
     preview = await client.post(f"{url}/fetch", headers=docker_on.owner)
@@ -1400,9 +1468,40 @@ async def test_long_whitespace_runs_fit_in_the_saved_approval(client, docker_on,
     action = await client.get(f"/api/v1/actions/{proposed.json()['action_id']}", headers=docker_on.owner)
     reason = action.json()["reason"]
     assert warning in reason and len(reason) <= _ga().REASON_LIMIT
-    escape = r"\u0020" if blank == " " else r"\t"
+    for i in range(paths_count):
+        assert f"/etc/app{i}\\{{{count}×{escape}}}settings.env" in warning
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("run", "shown"), [
+    ("\u200b\u200c" * 75, r"\{[\u200b\u200c]:" + "01" * 75 + "}"),
+    ("\a\b" * 74 + "\b\a", r"\{[\x07\x08]:" + "01" * 74 + "10}"),
+    (
+        "".join(chr(code) for code in range(0xe0100, 0xe0111)) * 9,
+        r"\{[" + "".join(ascii(chr(code))[1:-1] for code in range(0xe0100, 0xe0111))
+        + "]:" + "".join(f"{i:02x}" for i in range(17)) * 9 + "}",
+    ),
+    (0xe0020, None),
+    (0xe0100, None),
+], ids=["format-characters", "control-characters", "repeated-variation-selectors", "tags", "variation-selectors"])
+async def test_mixed_character_runs_fit_in_the_saved_approval(client, docker_on, tmp_path, run, shown):
+    if isinstance(run, int):
+        codes = [*range(run, run + 60, 2), *range(run + 1, run + 60, 2)]
+        run = "".join(map(chr, codes))
+        shown = r"\{U+" + " ".join(f"{code:x}" for code in codes) + "}"
+    paths = [f"/etc/app{i}{run}settings.env" for i in range(7)]
+    compose = COMPOSE + ("    env_file: " + json.dumps(paths, ensure_ascii=False) + "\n").encode()
+    url, commit = await _source(client, docker_on, tmp_path, {"compose.yaml": compose})
+    preview = await client.post(f"{url}/fetch", headers=docker_on.owner)
+    assert preview.status_code == 200, preview.text
+    [warning] = preview.json()["warnings"]
+    proposed = await client.post(f"{url}/apply", headers=docker_on.owner, json={"commit": commit})
+    assert proposed.status_code == 202, proposed.text
+    action = await client.get(f"/api/v1/actions/{proposed.json()['action_id']}", headers=docker_on.owner)
+    reason = action.json()["reason"]
+    assert warning in reason and len(reason) <= _ga().REASON_LIMIT
     for i in range(7):
-        assert f"/etc/app{i}\\{{100×{escape}}}settings.env" in warning
+        assert f"/etc/app{i}{shown}settings.env" in warning
 
 
 @pytest.mark.asyncio
@@ -1413,6 +1512,9 @@ async def test_long_whitespace_runs_fit_in_the_saved_approval(client, docker_on,
     (["/etc/a, /etc/b.env"], '"/etc/a, /etc/b.env"'),
     (["/etc/a", "/etc/b.env"], "/etc/a, /etc/b.env"),
     (['/etc/a", b.env'], r'"/etc/a\", b.env"'),
+    (["/etc/shop\u200bone.env", "/etc/shop?one.env"], r"/etc/shop\u200bone.env, /etc/shop?one.env"),
+    (["/etc/shop\aone.env", "/etc/shop?one.env"], r"/etc/shop\x07one.env, /etc/shop?one.env"),
+    (["/etc/shop\u034fone.env", "/etc/shopone.env"], r"/etc/shop\u034fone.env, /etc/shopone.env"),
 ])
 async def test_env_file_warnings_show_unambiguous_paths(client, docker_on, tmp_path, paths, shown):
     compose = COMPOSE + ("    env_file: " + json.dumps(paths) + "\n").encode()

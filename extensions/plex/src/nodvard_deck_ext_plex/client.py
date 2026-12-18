@@ -50,6 +50,7 @@ def _json(reply: Reply) -> Any:
 class LibraryReading:
     libraries: list[Library]
     count_error: PlexError | None  # erster Fehler eines Zählers; die Bibliothek bleibt dann ohne Zahl
+    hidden: int
 
 
 class PlexClient:
@@ -172,7 +173,7 @@ class PlexClient:
         if rejected is not None:
             raise rejected
         libraries = [library_of(s, n) for s, (n, _) in zip(sections, counted, strict=True)]
-        return LibraryReading(libraries, errors[0] if errors else None)
+        return LibraryReading(libraries, errors[0] if errors else None, len(parsed) - len(sections))
 
     async def latest(self) -> list[LatestItem]:
         """`GET /library/recentlyAdded`, neueste zuerst."""

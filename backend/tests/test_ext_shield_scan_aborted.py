@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
@@ -108,6 +109,35 @@ def test_findings_without_any_ending_name_the_abort_without_a_duration(mods):
     assert "Grund ist unbekannt" in res.hint
 
 
+@pytest.mark.parametrize("attempt", ["no-finding", "finding", "fallback"])
+async def test_watch_window_retries_after_server_timeout(mods, scan_store, monkeypatch, attempt):
+    ctx, host, session = scan_store
+    av, df = mods.av, mods.defender
+    started = datetime(2026, 12, 3, 10, 10, tzinfo=UTC)
+    monkeypatch.setattr(df, "_now", lambda: started)
+    async with session() as db:
+        scan = await db.get(df.ScanRecord, "scan")
+        scan.kind = "watch"
+        scan.started_at = started
+        db.add(df.ScanRecord(
+            id="previous", host_id=host.id, host_name=host.name, kind="watch", paths=["/tmp"],
+            trigger="schedule", status="clean", started_at=started - timedelta(minutes=10),
+        ))
+    defender = df.Defender(ctx)
+    output = "/tmp/fund: Test.Signature FOUND\n" if attempt != "no-finding" else ""
+    if attempt == "fallback":
+        output += "@@scan-retry-0123456789abcdef\n"
+    output += TIMEOUT + "\n"
+    parsed = av.parse_scan_output(output, MARK, ["/tmp"], df.SCAN_TIMEOUTS["watch"])
+    await defender._record_scan(host, "scan", "watch", parsed, output, 12, {})
+
+    restarted = df.Defender(ctx)
+    monkeypatch.setattr(df, "_now", lambda: started + timedelta(minutes=10))
+    assert await restarted._watch_minutes(host.id, "next", 10) == 22
+    monkeypatch.setattr(df, "_now", lambda: started + timedelta(hours=7))
+    assert await restarted._watch_minutes(host.id, "next", 10) == df.WATCH_MAX_WINDOW_MIN
+
+
 @pytest.fixture
 async def scan_store(mods):
     df = mods.defender
@@ -131,6 +161,7 @@ async def scan_store(mods):
         async with engine.begin() as conn:
             await conn.run_sync(df.ScanRecord.__table__.create)
             await conn.run_sync(df.FindingRecord.__table__.create)
+            await conn.run_sync(df.FindingRevisionRecord.__table__.create)
             await conn.run_sync(df.BaselineRecord.__table__.create)
         async with session() as db:
             db.add(df.ScanRecord(
@@ -210,6 +241,9 @@ async def test_deep_scan_uses_the_configured_timeout(mods, scan_store, monkeypat
     assert helper.call_args.kwargs["limit_s"] == limit
     assert guard.call_args.kwargs["limit_s"] == limit
     assert av.duration_text(limit) in parsed.error
+    assert "Zeitlimit für den Tiefenscan" in parsed.error
+    assert "168 Stunden" in parsed.error
+    assert "Schnellscan" not in parsed.error
 
     spec = json.loads((SRC.parent / "settings.schema.json").read_text(encoding="utf-8"))["properties"]
     assert spec["deep_scan_timeout_hours"]["default"] == 4
@@ -221,13 +255,44 @@ async def test_deep_scan_uses_the_configured_timeout(mods, scan_store, monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["quick", "deep", "custom", "watch"])
+@pytest.mark.parametrize("with_findings", [False, True])
+@pytest.mark.parametrize("fallback", [False, True])
+async def test_timeout_help_matches_the_scan_kind(mods, scan_store, monkeypatch, kind, with_findings, fallback):
+    ctx, host, _session = scan_store
+    monkeypatch.setattr(mods.av, "new_rc_mark", lambda: MARK)
+    output = (FOUND if with_findings else "") + TIMEOUT + "\n"
+    if fallback:
+        output = "@@scan-clamd-fallback-0123456789abcdef\n" + output
+    ctx.exec = SimpleNamespace(
+        read_access=lambda _host: nullcontext(),
+        run=AsyncMock(return_value=SimpleNamespace(stdout=output, stderr="", exit_code=0)),
+    )
+    parsed, _output, _minutes = await mods.defender.Defender(ctx)._scan_on_host(
+        host, "scan", kind, ["/"], {"deep_scan_timeout_hours": 6},
+    )
+    text = " ".join(filter(None, (parsed.error, parsed.hint, parsed.abort_reason)))
+    if kind == "deep":
+        assert "Zeitlimit für den Tiefenscan“ auf bis zu 168 Stunden" in text
+        assert "6 Stunden" in text
+        assert "Schnellscan" not in text
+    elif kind == "quick":
+        assert "Zeitlimit für den Schnellscan" in text
+        assert "Ordner für den Schnellscan" in text
+    else:
+        assert "kleinere Ordner einzeln" in text
+        assert "Schnellscan" not in text and "Tiefenscan" not in text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("connect_timeout", [False, True], ids=["command", "connect"])
-async def test_deep_scan_reports_where_ssh_timed_out(mods, scan_store, connect_timeout):
+async def test_deep_scan_reports_where_ssh_timed_out(mods, scan_store, connect_timeout, db_session):
     ctx, host, session = scan_store
     df = mods.defender
     ctx.settings = SimpleNamespace(get=AsyncMock(return_value={"deep_scan_timeout_hours": 8}))
     ctx.exec = ReadingExec(ext_id="shield")
-    conn = SimpleNamespace(run=AsyncMock(side_effect=TimeoutError()))
+    process = SimpleNamespace(wait=AsyncMock(side_effect=TimeoutError()))
+    conn = SimpleNamespace(create_session=AsyncMock(return_value=(None, process)))
     unreachable = ssh.SshTimeout("Der Server antwortet nicht.")
     ctx.exec._connection = (
         AsyncMock(side_effect=unreachable) if connect_timeout else AsyncMock(return_value=conn)
@@ -239,12 +304,15 @@ async def test_deep_scan_reports_where_ssh_timed_out(mods, scan_store, connect_t
         scan = await db.get(df.ScanRecord, "scan")
         assert scan.status == "error"
         if connect_timeout:
-            conn.run.assert_not_awaited()
+            process.wait.assert_not_awaited()
             assert scan.error == str(unreachable)
         else:
-            conn.run.assert_awaited_once()
+            process.wait.assert_awaited_once()
             assert "8 Stunden" in scan.error
             assert "Der Scan auf dem Server kann noch laufen." in scan.error
+            assert "Zeitlimit für den Tiefenscan" in scan.error
+            assert "168 Stunden" in scan.error
+            assert "Schnellscan" not in scan.error
 
 
 def test_deep_scan_setting_explains_the_server_timeout_prerequisite():
@@ -297,7 +365,7 @@ async def test_a_readable_forged_path_keeps_the_warning(mods, scan_store, existi
     pytest.param("watch", "command", False, id="first-watch-window"),
     pytest.param("watch", "connection", False, id="first-watch-window-connection"),
 ])
-async def test_a_failed_ssh_start_records_its_cause(mods, scan_store, monkeypatch, kind, failure, previous_watch):
+async def test_a_failed_ssh_start_records_its_cause(mods, scan_store, monkeypatch, kind, failure, previous_watch, db_session):
     ctx, host, session = scan_store
     df = mods.defender
     now = datetime(2026, 11, 26, 12, tzinfo=UTC)
@@ -369,11 +437,15 @@ async def test_a_failed_ssh_start_records_its_cause(mods, scan_store, monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["stdin", "command"])
 @pytest.mark.parametrize("ending", ["signal", "channel", "connection"])
 @pytest.mark.parametrize("partial_output", [FOUND, ""], ids=["findings", "empty"])
-async def test_ssh_scan_records_the_abort_reason(mods, scan_store, ending, partial_output):
+async def test_ssh_scan_records_the_abort_reason(
+    mods, scan_store, monkeypatch, transport, ending, partial_output, db_session,
+):
     ctx, host, session = scan_store
     df = mods.defender
+    monkeypatch.setattr(ssh, "INLINE_COMMAND_MAX", 1000 if transport == "stdin" else 1_000_000)
 
     class Server(asyncssh.SSHServer):
         def begin_auth(self, username):
@@ -384,6 +456,13 @@ async def test_ssh_scan_records_the_abort_reason(mods, scan_store, ending, parti
             process.stdout.write(b"alive\n")
             process.exit(0)
             return
+        if transport == "stdin":
+            assert process.command.startswith("__nd=$(cat)")
+            payload = await process.stdin.read()
+            assert len(payload) > ssh.INLINE_COMMAND_MAX
+            assert re.fullmatch(rb"(@@nodvard-ende-[0-9a-f]{32})(.*)\1", payload, re.DOTALL)
+        else:
+            assert "@@scan-rc-" in process.command
         process.stdout.write(partial_output.encode())
         await process.stdout.drain()
         if ending == "signal":
@@ -424,6 +503,10 @@ async def test_ssh_scan_records_the_abort_reason(mods, scan_store, ending, parti
         assert reason in scan.error
         if partial_output:
             assert scan.status == "infected" and scan.infected == len(findings) == 2
+            assert {(finding.path, finding.signature) for finding in findings} == {
+                ("/var/tmp/payload.bin", "Unix.Trojan.Mirai-9798316-0"),
+                ("/home/kali/Downloads/x.sh", "Unix.Trojan.Agent-7437455-0"),
+            }
             assert parsed.aborted and reason in parsed.hint
             assert all(reason in finding.note for finding in findings)
             ctx.notify.send.assert_awaited_once()
@@ -605,6 +688,35 @@ async def test_quarantine_follow_preserves_an_abort_from_a_later_scan(mods, scan
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("active", [True, False], ids=["active", "all"])
+async def test_findings_page_revision_tracks_quarantine_follow_note(mods, scan_store, active):
+    ctx, host, session = scan_store
+    df = mods.defender
+    ctx.hosts.list = AsyncMock(return_value=[host])
+    defender = df.Defender(ctx)
+    pending = (
+        f"{df.QUARANTINE_NO_ANSWER.format(duration='5 Minuten')} {df.QUARANTINE_FOLLOWING.format(until='12:00')}"
+    )
+    async with session() as db:
+        db.add(df.FindingRecord(
+            id="f1", host_id=host.id, host_name=host.display_name, path="/tmp/rest",
+            signature="Test.Signature", status="detected", detected_at=datetime.now(UTC), note=pending,
+        ))
+
+    before = await defender.findings_page(active=active, host=host.id)
+    assert before["items"][0]["note"] == pending
+    assert before["items"][0]["status_changed_at"] is None
+
+    assert await defender._note_quarantine_failure("f1", df.QUARANTINE_LATE_UNKNOWN)
+
+    after = await defender.findings_page(active=active, host=host.id)
+    assert after["total"] == before["total"] == 1
+    assert after["items"][0]["note"] == df.QUARANTINE_LATE_UNKNOWN
+    assert after["items"][0]["status_changed_at"] is not None
+    assert after["revision"] != before["revision"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("previous_abort", [False, True])
 async def test_confirmed_refind_outside_watch_keeps_the_scope_note(mods, scan_store, previous_abort):
     ctx, host, session = scan_store
@@ -656,6 +768,14 @@ async def test_quarantine_failure_preserves_abort_and_tool_exclusion(mods, scan_
         finding = await db.get(df.FindingRecord, "f1")
         assert finding.status == ("ignored" if excluded else "detected")
         assert finding.note == (original if excluded else f"{original}\n\n{failure}")
+
+    ctx.hosts.list = AsyncMock(return_value=[host])
+    active = await defender.findings_page(active=True, host=host.id)
+    assert active["total"] == (0 if excluded else 1)
+    assert [row["id"] for row in active["items"]] == ([] if excluded else ["f1"])
+    history = await defender.findings_page(active=False, host=host.id)
+    assert history["total"] == 1
+    assert history["items"][0]["note"] == (original if excluded else f"{original}\n\n{failure}")
 
 
 @pytest.mark.asyncio
@@ -748,6 +868,7 @@ async def test_refound_files_update_abort_notes_and_preserve_other_notes(mods, f
         async with engine.begin() as conn:
             await conn.run_sync(df.ScanRecord.__table__.create)
             await conn.run_sync(df.FindingRecord.__table__.create)
+            await conn.run_sync(df.FindingRevisionRecord.__table__.create)
         first_ids = None
         first_ending = "timeout" if first_timeout else "unknown"
         endings = [first_ending, second_ending]
@@ -785,7 +906,7 @@ async def test_refound_files_update_abort_notes_and_preserve_other_notes(mods, f
                     assert ids == first_ids
                 if ending == "completed":
                     assert scan.error is None
-                    expected_note = None if note_kind in ("generated", "legacy") else saved_note
+                    expected_note = saved_note if note_kind in ("quarantine", "held") else None
                     assert all(finding.note == expected_note for finding in findings)
                     continue
                 notes = [finding.note for finding in findings]
@@ -851,6 +972,7 @@ def test_aborted_scan_counts_findings_with_unreadable_paths(mods, ending, readab
     hint = mods.defender._unreliable_hint(result)
     assert "nicht eindeutig lesbar" in hint
     assert result.aborted and result.ambiguous_output
+    assert "abgebrochen" in hint
     assert ("Grund ist unbekannt" in hint) is (not ending)
     assert ("nach etwa 4 Stunden abgebrochen" in hint) is bool(ending)
     if result.findings:
@@ -951,4 +1073,98 @@ async def test_watch_start_failure_is_saved_without_changing_the_error(mods, sca
         else:
             assert "Der Scan auf dem Server kann noch laufen." in scan.error
     restarted = df.Defender(ctx)
-    assert await restarted._watch_minutes(host.id, "next", 10) == (62 if failure != "command" else 12)
+    assert await restarted._watch_minutes(host.id, "next", 10) == 62
+
+
+@pytest.mark.parametrize("output", [
+    "Scanned files: 1\nInfected files: 0\nTotal errors: 1\n"
+    f"@@scan-fallback-0123456789abcdef\nSkipped files: 1\n{MARK}2\n",
+    f"{MARK}2\n",
+])
+async def test_failed_watch_keeps_the_window_after_restart(mods, scan_store, monkeypatch, output):
+    ctx, host, session = scan_store
+    df = mods.defender
+    now = datetime(2026, 12, 3, 12, tzinfo=UTC)
+    monkeypatch.setattr(df, "_now", lambda: now)
+    async with session() as db:
+        scan = await db.get(df.ScanRecord, "scan")
+        scan.kind = "watch"
+        scan.started_at = now
+        db.add(df.ScanRecord(
+            id="previous", host_id=host.id, host_name=host.name, kind="watch", paths=["/tmp"],
+            trigger="schedule", status="clean", started_at=now - timedelta(hours=1),
+        ))
+
+    result = mods.av.parse_scan_output(output, MARK, ["/tmp"])
+    assert result.status == "error"
+    await df.Defender(ctx)._record_scan(host, "scan", "watch", result, output, 62, {})
+    assert await df.Defender(ctx)._watch_minutes(host.id, "next", 10) == 62
+
+
+@pytest.mark.parametrize("mode", ["watch-standalone", "fallback", "fallback-after-finding"])
+@pytest.mark.parametrize("skipped", [0, 1, 7])
+async def test_watch_read_error_records_the_file_limit(mods, scan_store, mode, skipped):
+    ctx, host, session = scan_store
+    av, df = mods.av, mods.defender
+    async with session() as db:
+        scan = await db.get(df.ScanRecord, "scan")
+        scan.kind = "watch"
+
+    has_finding = mode == "fallback-after-finding"
+    first = "/tmp/match: Test.Signature FOUND\n" if has_finding else ""
+    if mode != "watch-standalone":
+        first += "@@scan-retry-0123456789abcdef\n"
+        mode = "fallback"
+    output = (
+        f"{first}ERROR: Can't access file /tmp/readme\n"
+        "Scanned files: 1999\nInfected files: 0\nTotal errors: 1\n"
+        f"@@scan-{mode}-0123456789abcdef\nSkipped files: {skipped}\n{MARK}2\n"
+    )
+    parsed = av.parse_scan_output(output, MARK, ["/tmp"])
+    await df.Defender(ctx)._record_scan(host, "scan", "watch", parsed, output, 12, {})
+
+    async with session() as db:
+        scan = await db.get(df.ScanRecord, "scan")
+        assert scan.status == ("infected" if has_finding else "error")
+        assert scan.watch_complete is False
+        assert "Can't access file /tmp/readme" in scan.error
+        assert scan.error.count("Wegen des Dateilimits") == bool(skipped)
+        if skipped:
+            assert f"{skipped} weitere" in scan.error and "ungeprüft" in scan.error
+            assert av.SKIPPED_PREFIX not in scan.error
+
+
+@pytest.mark.parametrize("outcome", ["failed", "invalid-batch", "replacement", "complete"])
+async def test_watch_keeps_the_previous_batch_until_a_valid_replacement(mods, scan_store, outcome):
+    ctx, host, session = scan_store
+    av, df = mods.av, mods.defender
+    previous_batch = "fedcba9876543210"
+    async with session() as db:
+        scan = await db.get(df.ScanRecord, "scan")
+        scan.kind = "watch"
+        db.add(df.ScanRecord(
+            id="previous", host_id=host.id, host_name=host.name, kind="watch", paths=["/tmp"],
+            trigger="schedule", status="error", started_at=scan.started_at - timedelta(minutes=10),
+            error=av.skipped_message(7), watch_complete=False, watch_batch=previous_batch,
+        ))
+
+    if outcome == "failed":
+        output = ("Scanned files: 1999\nInfected files: 0\nTotal errors: 1\n"
+                  f"@@scan-watch-standalone-0123456789abcdef\nSkipped files: 7\n{MARK}2\n")
+    elif outcome in {"replacement", "invalid-batch"}:
+        batch_size = 2000 if outcome == "replacement" else 1999
+        output = ("Scanned files: 2000\nInfected files: 0\nSkipped files: 7\n"
+                  f"@@scan-watch-batch-0123456789abcdef={batch_size}\n{MARK}0\n")
+    else:
+        output = f"Scanned files: 0\nInfected files: 0\n{MARK}0\n"
+    parsed = av.parse_scan_output(output, MARK, ["/tmp"])
+    await df.Defender(ctx)._record_scan(host, "scan", "watch", parsed, output, 12, {})
+
+    restarted = df.Defender(ctx)
+    assert await restarted._watch_batch(host.id) == (
+        "0123456789abcdef" if outcome == "replacement" else previous_batch
+    )
+    async with session() as db:
+        scan = await db.get(df.ScanRecord, "scan")
+        assert scan.watch_batch == ("0123456789abcdef" if outcome == "replacement" else None)
+        assert (await db.get(df.ScanRecord, "previous") is None) == (outcome == "replacement")

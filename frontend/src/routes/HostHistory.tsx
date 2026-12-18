@@ -16,7 +16,21 @@ interface HistoryOut {
   timestamps: number[];
   series: Record<string, (number | null)[]>;
   max: Record<string, (number | null)[]>;
+  ping_available_latest?: number | null;
+  ping_error_latest?: keyof typeof PING_ERRORS | null;
+  unavailable_sources?: HistoryOut["source"][];
+  includes_provider_history?: boolean;
 }
+
+const PING_ERRORS = {
+  unresolved: "Die Adresse für die Ping-Prüfung konnte nicht aufgelöst werden.",
+  timeout: "Die Ping-Prüfung hat zu lange gedauert.",
+};
+
+const HISTORY_SOURCE_ERRORS = {
+  provider: "Der Verlauf vom Anbieter ist nicht abrufbar.",
+  "lattice": "Der Verlauf der eigenen Messungen ist nicht abrufbar.",
+};
 
 const RANGES = [
   { value: "1h", label: "1 Std.", seconds: 3600 },
@@ -46,6 +60,8 @@ interface Panel {
 }
 
 const PANELS: Panel[] = [
+  { title: "Paketverlust (Ping)", keys: [{ key: "ping_loss_percent", label: "verlorene Pakete", color: C2 }], format: pct, yMax: 100 },
+  { title: "Ausfall", keys: [{ key: "ping_down_percent", label: "Ping ausgefallen", color: C2 }, { key: "port_down_percent", label: "Port ausgefallen", color: C1 }], format: pct, yMax: 100 },
   { title: "CPU", keys: [{ key: "cpu_percent", label: "Auslastung", color: C1 }, { key: "cpu_iowait_percent", label: "Warten auf I/O", color: C2 }], format: pct, yMax: 100 },
   { title: "Arbeitsspeicher", keys: [{ key: "mem_used_bytes", label: "belegt", color: C1 }], format: bytes, yMaxKey: "mem_total_bytes" },
   { title: "Auslagerung (Swap)", keys: [{ key: "swap_used_bytes", label: "belegt", color: C2 }], format: bytes, yMaxKey: "swap_total_bytes" },
@@ -117,20 +133,26 @@ export function HostHistory({ hostId, host, canCheck = false }: {
   const selected = RANGES.find((r) => r.value === range) ?? RANGES[0];
   const { data, isLoading, error } = useQuery({
     queryKey: ["hosts", hostId, "history", range],
-    queryFn: () => api.get<HistoryOut>(`/hosts/${hostId}/metrics/history?range=${range}`),
+    queryFn: () => api.get<HistoryOut>(`/hosts/${hostId}/metrics/history?range=${range}&include_partial=true`),
     refetchInterval: range === "1h" ? 30_000 : 120_000,
     retry: false,
   });
 
   // Bei Verlauf vom Anbieter steht dessen Name da (das Modul, das den Server eingelesen hat), nicht fest „Proxmox“.
-  const providerId = data?.source === "provider" ? host?.provider_ext_id ?? null : null;
+  const providerId = data?.source === "provider" || data?.includes_provider_history ? host?.provider_ext_id ?? null : null;
   const { data: extensions } = useExtensions(Boolean(providerId));
   const providerName = providerId ? findExtension(extensions, providerId)?.name : undefined;
+  let sourceLabel = "Eigene Messung";
+  if (data?.source === "provider") sourceLabel = providerName ?? "eingelesen";
+  if (data?.includes_provider_history) sourceLabel += ` und ${providerName ?? "eingelesene Werte"}`;
 
   if (error && (error as { status?: number }).status === 404) return null; // kein Anbieter für diesen Host
 
   const panels = data
-    ? PANELS.map((panel) => {
+    ? [...PANELS, ...Object.keys(data.series).filter((key) => key.startsWith("fs_used_percent:/")).sort().map((key): Panel => ({
+        title: `Dateisystem ${key.slice("fs_used_percent:".length)}`,
+        keys: [{ key, label: "belegt", color: C1 }], format: pct, yMax: 100,
+      }))].map((panel) => {
         const series: ChartSeries[] = panel.keys
           .filter((k) => data.series[k.key]?.some((v) => v !== null))
           .map((k) => ({ ...k, values: data.series[k.key] }));
@@ -158,13 +180,31 @@ export function HostHistory({ hostId, host, canCheck = false }: {
         </div>
         {data && (
           <span className="text-[11px] text-white/40">
-            {data.source === "provider" ? `Quelle: ${providerName ?? "eingelesen"}` : "Quelle: Eigene Messung"} · Auflösung {data.step_s < 120 ? `${data.step_s} s` : `${Math.round(data.step_s / 60)} min`}
+            Quelle: {sourceLabel} · Auflösung {data.step_s < 120 ? `${data.step_s} s` : `${Math.round(data.step_s / 60)} min`}
           </span>
         )}
       </div>
       {isLoading && <p className="text-sm text-white/50">Lade Verlauf …</p>}
       {error && (error as { status?: number }).status !== 404 && <p className="text-sm text-red-400">Verlauf nicht abrufbar: {(error as Error).message}</p>}
+      {data?.unavailable_sources?.map((source) => (
+        <p key={source} role="status" className="mb-3 text-sm text-red-400">{HISTORY_SOURCE_ERRORS[source]}</p>
+      ))}
       {data && panels.length === 0 && <EmptyHistory source={data.source} host={host} canCheck={canCheck} />}
+      {data?.ping_available_latest === 0 && (
+        <p className="mb-3 text-xs text-white/60">
+          {data.ping_error_latest ? PING_ERRORS[data.ping_error_latest] : "Ping ist hier nicht möglich oder wurde blockiert."}
+          {" Paketverlust kann dabei nicht gemessen werden."}
+        </p>
+      )}
+      {data?.ping_available_latest === -1 && (
+        <p className="mb-3 text-xs text-white/60">Ping ist ausgeschaltet.</p>
+      )}
+      {data?.series.ping_loss_percent && (
+        <p className="mb-3 text-xs text-white/60">100 % Ausfall bedeutet, dass keine Antwort kam. Paketverlust zeigt den Anteil fehlender Ping-Antworten.</p>
+      )}
+      {panels.some(({ panel }) => panel.title.startsWith("Dateisystem ")) && (
+        <p className="mb-3 text-xs text-white/60">Die Belegung der wichtigen Dateisysteme wird regelmäßig gespeichert. Wähle „7 Tage“ für den Wochenverlauf. Fehlende Messungen bleiben als Lücken sichtbar.</p>
+      )}
       <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
         {panels.map(({ panel, series, yMax }) => (
           <TimeSeriesChart

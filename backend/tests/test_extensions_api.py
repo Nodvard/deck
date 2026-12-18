@@ -12,6 +12,8 @@ import pytest
 
 from nodvard_deck.services import extensions as extensions_service
 
+from extension_test_support import enable_module
+
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 
 
@@ -54,6 +56,59 @@ async def _discover_real_hello_world(db_session, test_settings) -> None:
     await extensions_service.discover_and_sync(db_session, test_settings)
 
 
+async def test_extensions_show_new_permissions_until_confirmed(client, db_session, test_settings):
+    headers = _auth_header(await _bootstrap_owner(client))
+    await _discover_real_hello_world(db_session, test_settings)
+    record = await extensions_service.get_record(db_session, "hello-world")
+    record.granted_permissions = ["secrets.read", "hosts.read", "schedule.register", "audit.write"]
+    await db_session.commit()
+
+    listed = await client.get("/api/v1/extensions", headers=headers)
+    assert listed.status_code == 200
+    item = next(e for e in listed.json() if e["id"] == "hello-world")
+    assert item["pending_permissions"] == ["notify.send", "events.publish:hello.tick"]
+    assert item["granted_permissions"] == record.granted_permissions
+
+    path = "/api/v1/extensions/hello-world/enable"
+    assert (await client.post(path, headers=headers)).status_code == 409
+    stale = await client.post(path, headers=headers, json={"confirmed_permissions": ["hosts.read"]})
+    assert stale.status_code == 409
+    unchanged = (await client.get("/api/v1/extensions/hello-world", headers=headers)).json()
+    assert unchanged["state"] == "disabled"
+    assert unchanged["granted_permissions"] == item["granted_permissions"]
+    enabled = await client.post(path, headers=headers, json={"confirmed_permissions": item["pending_permissions"]})
+    assert enabled.status_code == 200
+    assert enabled.json()["pending_permissions"] == []
+    assert (await client.post("/api/v1/extensions/hello-world/disable", headers=headers)).status_code == 200
+    assert (await client.post(path, headers=headers)).status_code == 200
+
+
+@pytest.mark.parametrize("invalid", [[25, "notify.send"], 25, "notify.send"])
+async def test_boot_isolates_invalid_stored_permissions(client, db_session, test_settings, invalid):
+    from nodvard_deck.ext.runtime import get_extension_runtime
+    from nodvard_deck.main import app
+
+    headers = _auth_header(await _bootstrap_owner(client))
+    await _discover_real_hello_world(db_session, test_settings)
+    record = await extensions_service.get_record(db_session, "hello-world")
+    record.state = "enabled"
+    record.granted_permissions = invalid
+    await db_session.commit()
+
+    await extensions_service.load_enabled_from_registry(app, db_session, test_settings)
+    assert "hello-world" not in get_extension_runtime().loaded
+    response = await client.get("/api/v1/extensions/hello-world", headers=headers)
+    assert response.status_code == 200
+    assert response.json()["granted_permissions"] == []
+    assert response.json()["pending_permissions"] == record.manifest["permissions"]
+    confirmed = await client.post(
+        "/api/v1/extensions/hello-world/enable", headers=headers,
+        json={"confirmed_permissions": response.json()["pending_permissions"]},
+    )
+    assert confirmed.status_code == 200
+    assert confirmed.json()["state"] == "enabled"
+
+
 @pytest.mark.asyncio
 async def test_capabilities_is_public_and_starts_without_extensions(client):
     r = await client.get("/api/v1/capabilities")
@@ -86,7 +141,11 @@ async def test_capabilities_follow_terminal_and_file_providers(client, db_sessio
         return response.json()["feature_flags"]
 
     async def toggle(ext_id, action):
-        response = await client.post(f"/api/v1/extensions/{ext_id}/{action}", headers=headers)
+        path = f"/api/v1/extensions/{ext_id}/{action}"
+        if action == "enable":
+            response = await enable_module(client, path, headers=headers)
+        else:
+            response = await client.post(path, headers=headers)
         assert response.status_code == 200, response.text
         assert response.json()["state"] == ("enabled" if action == "enable" else "disabled")
 
@@ -143,7 +202,7 @@ async def test_full_enable_disable_cycle_changes_nav_widgets_and_routes_without_
     route_before = await client.get("/api/v1/ext/hello-world/widgets/hello", headers=_auth_header(token))
     assert route_before.status_code == 404
 
-    enabled = await client.post("/api/v1/extensions/hello-world/enable", headers=_auth_header(token))
+    enabled = await enable_module(client, "/api/v1/extensions/hello-world/enable", headers=_auth_header(token))
     assert enabled.status_code == 200, enabled.text
     assert enabled.json()["state"] == "enabled"
 
@@ -206,7 +265,7 @@ async def test_include_router_permission_param_protects_route_default_needs_logi
     `hosts.read`."""
     await _discover_real_hello_world(db_session, test_settings)
     token = await _bootstrap_owner(client)
-    await client.post("/api/v1/extensions/hello-world/enable", headers=_auth_header(token))
+    await enable_module(client, "/api/v1/extensions/hello-world/enable", headers=_auth_header(token))
 
     unauthenticated = await client.get("/api/v1/ext/hello-world/protected-widget")
     assert unauthenticated.status_code == 401
@@ -235,7 +294,7 @@ async def test_sdk_example_loads_and_serves_fixed_data_with_required_permission(
 
     await _discover_real_hello_world(db_session, test_settings)
     owner_token = await _bootstrap_owner(client)
-    await client.post(
+    await enable_module(client,
         "/api/v1/extensions/hello-world/enable", headers=_auth_header(owner_token)
     )
 
@@ -283,7 +342,7 @@ async def test_notify_test_endpoint_creates_a_real_notification(client, db_sessi
     Notification-Center selbst ist absichtlich nur lesend ueber die API erreichbar."""
     token = await _bootstrap_owner(client)
     await _discover_real_hello_world(db_session, test_settings)
-    await client.post("/api/v1/extensions/hello-world/enable", headers=_auth_header(token))
+    await enable_module(client, "/api/v1/extensions/hello-world/enable", headers=_auth_header(token))
 
     # Ohne Anmeldung kommt nichts an und es entsteht keine Meldung.
     anonymous = await client.post("/api/v1/ext/hello-world/notify-test")
@@ -308,7 +367,7 @@ async def test_vault_use_isolation_survives_a_real_extension_request_failure(
     stehen bleiben."""
     token = await _bootstrap_owner(client)
     await _discover_real_hello_world(db_session, test_settings)
-    await client.post("/api/v1/extensions/hello-world/enable", headers=_auth_header(token))
+    await enable_module(client, "/api/v1/extensions/hello-world/enable", headers=_auth_header(token))
 
     assert (await client.post("/api/v1/ext/hello-world/vault-use-and-fail")).status_code == 401
 
@@ -340,7 +399,7 @@ async def test_frontend_bundle_is_served_regardless_of_enabled_state(client, db_
     assert b"HelloPage" in before_enable.content
 
     token = await _bootstrap_owner(client)
-    await client.post("/api/v1/extensions/hello-world/enable", headers=_auth_header(token))
+    await enable_module(client, "/api/v1/extensions/hello-world/enable", headers=_auth_header(token))
     after_enable = await client.get("/api/v1/extensions/hello-world/frontend/index.js")
     assert after_enable.status_code == 200
     assert after_enable.content == before_enable.content
@@ -398,8 +457,7 @@ async def test_enable_unknown_extension_returns_404(client, db_session, test_set
 
 
 @pytest.mark.asyncio
-async def test_bundled_extension_missing_at_boot_reports_unavailable_but_stays_enabled(client, db_session, test_settings):
-    """Fehlende mitgelieferte Module bleiben intern eingeschaltet und laden bei ihrer Rückkehr wieder."""
+async def test_bundled_extension_missing_at_boot_is_reported_and_loads_if_restored(client, db_session, test_settings):
     from sqlalchemy import select
 
     from nodvard_deck.ext.runtime import reset_extension_runtime
@@ -408,7 +466,9 @@ async def test_bundled_extension_missing_at_boot_reports_unavailable_but_stays_e
 
     token = await _bootstrap_owner(client)
     await _discover_real_hello_world(db_session, test_settings)
-    (await db_session.get(ExtensionRecord, "hello-world")).state = "enabled"
+    record = await db_session.get(ExtensionRecord, "hello-world")
+    record.state = "enabled"
+    record.granted_permissions = list(record.manifest["permissions"])
     await db_session.commit()
 
     async def stored() -> tuple[str, str | None]:
@@ -420,9 +480,13 @@ async def test_bundled_extension_missing_at_boot_reports_unavailable_but_stays_e
         ).one()
         return row.state, row.last_error
 
-    # Start ohne die Erweiterung: nichts gefunden, nichts geladen.
+    # Das Image enthält nur das andere Modul.
+    network_manifest = test_settings.extensions_dir / "network" / "extension.toml"
+    network = test_settings.data_dir / "ext" / "network"
+    network.mkdir(parents=True)
+    (network / "extension.toml").write_bytes(network_manifest.read_bytes())
     reset_extension_runtime()
-    test_settings.extensions_dir = Path(test_settings.data_dir) / "leer"
+    test_settings.extensions_dir = network.parent
     await extensions_service.discover_and_sync(db_session, test_settings)
     await extensions_service.load_enabled_from_registry(app, db_session, test_settings)
     await db_session.commit()
@@ -437,23 +501,22 @@ async def test_bundled_extension_missing_at_boot_reports_unavailable_but_stays_e
     assert one.json()["last_error"] == last_error
     assert one.json()["needs_setup"] is False
     listed = await client.get("/api/v1/extensions", headers=_auth_header(token))
-    listed_one = next(e for e in listed.json() if e["id"] == "hello-world")
-    assert listed_one["state"] == "enabled"
-    assert listed_one["unavailable"] is True
+    row = next(e for e in listed.json() if e["id"] == "hello-world")
+    assert (row["state"], row["removal_reported"]) == ("enabled", True)
     assert (await client.get("/api/v1/pages", headers=_auth_header(token))).json() == []
     assert (
         await client.get("/api/v1/ext/hello-world/widgets/hello", headers=_auth_header(token))
     ).status_code == 404
 
     # Ausdrücklich einschalten: weiter 404, der gespeicherte Zustand bleibt.
-    again = await client.post("/api/v1/extensions/hello-world/enable", headers=_auth_header(token))
+    again = await enable_module(client, "/api/v1/extensions/hello-world/enable", headers=_auth_header(token))
     assert again.status_code == 404
     assert await stored() == (state, last_error)
     after = await client.get("/api/v1/extensions/hello-world", headers=_auth_header(token))
     assert after.json()["state"] == "enabled"
     assert after.json()["unavailable"] is True
 
-    # Die Erweiterung ist zurück: der nächste Start lädt sie ohne Zutun.
+    # Sobald das Modul zurück ist, greift die gespeicherte Einschaltentscheidung.
     reset_extension_runtime()
     await _discover_real_hello_world(db_session, test_settings)
     await extensions_service.load_enabled_from_registry(app, db_session, test_settings)
@@ -463,6 +526,8 @@ async def test_bundled_extension_missing_at_boot_reports_unavailable_but_stays_e
     back = await client.get("/api/v1/extensions/hello-world", headers=_auth_header(token))
     assert back.json()["state"] == "enabled" and back.json()["last_error"] is None
     assert back.json()["unavailable"] is False
+    assert back.json()["removal_reported"] is False
+
     assert [p["id"] for p in (await client.get("/api/v1/pages", headers=_auth_header(token))).json()] == ["hello"]
     assert (
         await client.get("/api/v1/ext/hello-world/widgets/hello", headers=_auth_header(token))
@@ -473,8 +538,8 @@ async def test_bundled_extension_missing_at_boot_reports_unavailable_but_stays_e
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source, effective_state", [("bundled", "enabled"), ("pip", "error")])
-async def test_disabling_a_missing_extension_clears_the_error(client, db_session, test_settings, source, effective_state):
+@pytest.mark.parametrize("source", ["bundled", "pip"])
+async def test_disabling_a_missing_extension_clears_the_error(client, db_session, test_settings, source):
     """Bewusstes Ausschalten einer fehlenden Erweiterung entfernt auch ihren Fehlerzustand."""
     from nodvard_deck.ext.runtime import reset_extension_runtime
     from nodvard_deck.main import app
@@ -492,12 +557,9 @@ async def test_disabling_a_missing_extension_clears_the_error(client, db_session
     await extensions_service.load_enabled_from_registry(app, db_session, test_settings)
     await db_session.commit()
     missing = await client.get("/api/v1/extensions/hello-world", headers=_auth_header(token))
-    assert missing.json()["state"] == effective_state
-    assert missing.json()["unavailable"] is (source == "bundled")
-    if source == "pip":
-        assert "nicht gefunden" in missing.json()["last_error"]
-    else:
-        assert missing.json()["last_error"] is None
+    assert missing.json()["state"] == "error"
+    assert missing.json()["unavailable"] is False
+    assert "nicht gefunden" in missing.json()["last_error"]
 
     disabled = await client.post("/api/v1/extensions/hello-world/disable", headers=_auth_header(token))
 

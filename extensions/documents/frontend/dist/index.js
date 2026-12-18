@@ -372,7 +372,7 @@ function inboxSummary(run) {
   if (run.too_large.length) parts.push(`Zu gro\xDF (\xFCber 20 MB), \xFCbersprungen: ${run.too_large.join(", ")}.`);
   if (run.wrong_content.length) parts.push(`Inhalt passt nicht zur Endung, \xFCbersprungen: ${run.wrong_content.join(", ")}.`);
   if (run.failed.length) parts.push(`Nicht lesbar, beim n\xE4chsten Abruf neuer Versuch: ${run.failed.join(", ")}.`);
-  if (run.more_waiting) parts.push("Weitere Dateien folgen beim n\xE4chsten Abruf.");
+  if (run.more_waiting) parts.push(run.remaining === void 0 ? "Weitere Dateien folgen beim n\xE4chsten Abruf." : `Noch ${run.remaining} Dateien warten. Mit \u201EWeitere laden\u201C fortsetzen.`);
   return parts.join(" ");
 }
 var POLL_MS = 1500;
@@ -456,7 +456,7 @@ function InboxPanel({ status, onFetched }) {
     status.folder && status.nextcloud_ready && /* @__PURE__ */ jsxs3(Button, { onClick: () => void fetchNow(), disabled: busy, children: [
       /* @__PURE__ */ jsx3(Icon, { name: "download", size: 14 }),
       " ",
-      busy ? "Holt ab \u2026" : "Jetzt abholen"
+      busy ? "Holt ab \u2026" : last?.more_waiting ? "Weitere laden" : "Jetzt abholen"
     ] })
   ] });
 }

@@ -1088,6 +1088,27 @@ def test_the_system_packages_of_the_image_come_from_the_dockerfile():
     assert "\n".join(tpl._system_lines()) + "\n" in LICENSES_FILE.read_text(encoding="utf-8")
 
 
+def test_debian_source_offer_identifies_the_exact_source_in_the_image():
+    section = "\n".join(tpl._system_lines())
+    assert "--entrypoint dpkg-query" in section and "${source:Package}" in section and "${source:Version}" in section
+    assert "https://snapshot.debian.org/package/<Quellpaket>/<Quellversion>/" in section
+    assert ".dsc" in section and "apt-get source <paket>" not in section
+    assert "drei Jahre ab Veröffentlichung des jeweiligen Images" in " ".join(section.split())
+
+
+def test_license_guard_scope_in_header_and_publishing_guide():
+    header = tpl.render([], []).split("\nInhalt\n")[0]
+    assert LICENSES_FILE.read_text(encoding="utf-8").startswith(header + "\nInhalt\n")
+    guide = REPO / "docs/VEROEFFENTLICHEN.md"
+    texts = [header]
+    if guide.exists():
+        texts.append(guide.read_text(encoding="utf-8").split("## Lizenzen der Abhängigkeiten")[1].split("\n## ")[0])
+    for text in texts:
+        assert all(term in text for term in ("check_licenses.py", "Python", "npm", "Wheels"))
+        assert "Debian-Systempakete prüft er nicht" in " ".join(text.split())
+        assert "Erlaubt sind nur freizügige Lizenzen" not in text
+
+
 def test_a_system_package_without_a_module_branch_is_in_every_image(tmp_path):
     dockerfile = tmp_path / "Dockerfile"
     dockerfile.write_text(

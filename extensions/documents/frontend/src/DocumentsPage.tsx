@@ -120,6 +120,7 @@ interface InboxRun {
   wrong_content: string[];
   failed: string[];
   more_waiting: boolean;
+  remaining?: number;
 }
 
 interface InboxStatus {
@@ -139,7 +140,7 @@ export function inboxSummary(run: InboxRun): string {
   if (run.too_large.length) parts.push(`Zu groß (über 20 MB), übersprungen: ${run.too_large.join(", ")}.`);
   if (run.wrong_content.length) parts.push(`Inhalt passt nicht zur Endung, übersprungen: ${run.wrong_content.join(", ")}.`);
   if (run.failed.length) parts.push(`Nicht lesbar, beim nächsten Abruf neuer Versuch: ${run.failed.join(", ")}.`);
-  if (run.more_waiting) parts.push("Weitere Dateien folgen beim nächsten Abruf.");
+  if (run.more_waiting) parts.push(run.remaining === undefined ? "Weitere Dateien folgen beim nächsten Abruf." : `Noch ${run.remaining} Dateien warten. Mit „Weitere laden“ fortsetzen.`);
   return parts.join(" ");
 }
 
@@ -229,7 +230,7 @@ function InboxPanel({ status, onFetched }: { status: InboxStatus; onFetched: () 
       </div>
       {status.folder && status.nextcloud_ready && (
         <Button onClick={() => void fetchNow()} disabled={busy}>
-          <Icon name="download" size={14} /> {busy ? "Holt ab …" : "Jetzt abholen"}
+          <Icon name="download" size={14} /> {busy ? "Holt ab …" : last?.more_waiting ? "Weitere laden" : "Jetzt abholen"}
         </Button>
       )}
     </div>

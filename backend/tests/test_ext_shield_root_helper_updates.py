@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -315,44 +316,83 @@ def test_the_helper_only_gets_a_plan_that_matches_the_approved_command(monkeypat
         pa.poll_as_root("upd_x; id")
 
 
-@pytest.mark.parametrize(("bundled_version", "accepts_poll"), [(35, True), (36, True), (37, True), (38, False), (39, False), (40, False), (41, False), (42, False), (43, False)])
+def test_update_poll_accepts_only_the_bundled_helper_checksum():
+    av, _, pa, _ = _mods()
+    command = pa.poll_as_root(RID)
+    assert set(re.findall(r"\b[0-9a-f]{64}\b", command)) == {av.HELPER_BUNDLED[1]}
+
+
+@pytest.mark.parametrize(("bundled_version", "accepts_poll"), [
+    (35, True), (36, True), (37, True), (38, False), (39, False), (40, False), (41, False), (42, False), (43, False),
+    (44, False),
+    pytest.param(None, False, id="bundled"),
+])
+@pytest.mark.parametrize("legacy_version", [31, 35, 36, 42, 43])
 @pytest.mark.parametrize(("args", "helper_only", "accepts_legacy"), [
     (["upgrade-poll", RID], False, True),
     (["upgrade-start", RID, "apt", "all", "plain"], False, False),
     (["install", "clamav"], True, False),
     (["upgrade-poll", RID], True, False),
 ])
-def test_version_31_is_accepted_only_for_update_polls(
-    monkeypatch, bundled_version, accepts_poll, args, helper_only, accepts_legacy,
+def test_old_helper_versions_are_accepted_only_for_update_polls(
+    monkeypatch, bundled_version, accepts_poll, legacy_version, args, helper_only, accepts_legacy,
 ):
     av, _, _, _ = _mods()
-    monkeypatch.setattr(av, "HELPER_BUNDLED", (bundled_version, av.HELPER_BUNDLED[1]))
+    if bundled_version is not None:
+        monkeypatch.setattr(av, "HELPER_BUNDLED", (bundled_version, "bundled"))
     command = av.via_helper(args, None if helper_only else "true", version=av.HELPER_UPDATE_VERSION,
                             helper_only=helper_only)
-    assert (av.HELPER_UPDATE_POLL_V31_SHA256 in command) is (accepts_legacy and accepts_poll)
+    legacy = {31: "97b957bc450f0c9fec6db3f4a4f6618e39994fa35242e1c56a0b4486d6a13724",
+              35: "84912122584917a3bdc2879db7149e6617229594ed18e00cfffc6d6bc555cf48",
+              36: "c59c629a0fbbb447beedf58c0c58e74b6f48335479e94cb48296cd00b7d32272",
+              42: "69d049ca85508508864e8803bbb97b0234efcb45239e18d6f6b1f16ceb245da4",
+              43: "0148c39140979ee17f94a9450823393e102976f63807798c23592c80fbe238a7"}
+    expected = accepts_legacy and accepts_poll and legacy_version == 31
+    assert (legacy[legacy_version] in command) is expected
     assert av.HELPER_BUNDLED[1] in command
 
 
+@pytest.mark.parametrize("version", [35, 36])
+def test_released_versions_keep_their_update_poll_checksums(monkeypatch, version):
+    av, _, _, _ = _mods()
+    monkeypatch.setattr(av, "HELPER_BUNDLED", (version, "bundled"))
+    matches = av.helper_matches(update_poll=True)
+    assert '"bundled  -"' in matches
+    assert av.HELPER_UPDATE_POLL_V31_SHA256 in matches
+    assert av.HELPER_UPDATE_POLL_V35_SHA256 not in matches
+    assert av.HELPER_UPDATE_POLL_V36_SHA256 not in matches
+    assert av.helper_matches() == (
+        f'[ -x {av.HELPER} ] && [ "$(sha256sum < {av.HELPER} 2>/dev/null)" = "bundled  -" ]'
+    )
+
+
 @needs_sh
-@pytest.mark.parametrize(("bundled_version", "accepts_poll"), [(35, True), (36, True), (37, True), (38, False), (39, False), (40, False), (41, False), (42, False), (43, False)])
-def test_version_31_helper_can_poll_but_cannot_start_an_update(tmp_path, monkeypatch, bundled_version, accepts_poll):
+@pytest.mark.parametrize(("bundled_version", "accepts_poll"), [
+    (35, True), (36, True), (37, True), (38, False), (39, False), (40, False), (41, False), (42, False), (43, False),
+    (44, False),
+    pytest.param(None, False, id="bundled"),
+])
+@pytest.mark.parametrize("version", [31, 35, 36, 42, 43])
+def test_old_helper_can_poll_but_cannot_start_an_update(tmp_path, monkeypatch, bundled_version, accepts_poll, version):
     av, dt, pa, up = _mods()
-    monkeypatch.setattr(av, "HELPER_BUNDLED", (bundled_version, av.HELPER_BUNDLED[1]))
+    if bundled_version is not None:
+        monkeypatch.setattr(av, "HELPER_BUNDLED", (bundled_version, av.HELPER_BUNDLED[1]))
     helper = tmp_path / "bin" / "shield-root"
     bin_dir = _stubs(tmp_path, {
         "id": "echo 1000\n",
         "sudo": f'[ "$1" = -n ] && [ "$2" = {shlex.quote(str(helper))} ] || exit 1\nshift\nexec "$@"\n',
-        "shield-root": 'HELPER_VERSION=31\ncase "$1" in\nversion) echo "$HELPER_VERSION";;\n'
+        "shield-root": f'HELPER_VERSION={version}\ncase "$1" in\nversion) echo "$HELPER_VERSION";;\n'
                        f'upgrade-poll) [ "$2" = {RID} ] && printf "@@rc=0\\n@@tail\\n";;\n'
                        'upgrade-start) echo gestartet;;\nesac\n',
     })
     path = f"{bin_dir}:/usr/bin:/bin"
     monkeypatch.setattr(av, "HELPER", str(helper))
-    monkeypatch.setattr(av, "HELPER_UPDATE_POLL_V31_SHA256", hashlib.sha256(helper.read_bytes()).hexdigest())
+    monkeypatch.setattr(av, f"HELPER_UPDATE_POLL_V{version}_SHA256",
+                        hashlib.sha256(helper.read_bytes()).hexdigest(), raising=False)
 
     poll = pa.poll_as_root(RID)
     code, stdout = _sh([SH, "-c", poll], path)
-    if accepts_poll:
+    if accepts_poll and version == 31:
         assert (code, dt.parse_poll(stdout).rc) == (0, 0)
     else:
         assert code == 126 and stdout.splitlines()[0] == av.NO_ROOT

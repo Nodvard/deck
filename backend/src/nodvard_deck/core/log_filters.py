@@ -1,4 +1,4 @@
-"""Entfernt Download- und WebSocket-Tickets aus den Uvicorn-Protokollen."""
+"""Entfernt Download- und WebSocket-Tickets und die Tokens der Einrichtungsskripte aus den Uvicorn-Protokollen."""
 
 from __future__ import annotations
 
@@ -13,13 +13,16 @@ REDACTED = "…"
 # Download-Aufruf und die alte Status-Adresse ab, unabhängig vom Präfix (hinter einem Proxy kann `/api/v1` anders heißen).
 _TICKET_PATH = re.compile(r"^(?P<head>[^?#]*/system/backups/download/)(?P<ticket>[^/?#]+)(?P<rest>/[^?#]*)?(?:[?#].*)?$")
 _WS_TICKET_PATH = re.compile(r"^(?P<head>[^?#]*/ws/(?:terminal|console)/)[^/?#]+(?:[?#].*)?$")
+# Kurzer Einrichtungsbefehl (`GET .../einrichtung/{token}`): Der Server lädt das Skript ohne Anmeldung, das Token ist die
+# Berechtigung. Gekürzt wird alles nach dem Präfix, auch weitere Pfadteile und die Abfrage.
+_SETUP_SCRIPT_PATH = re.compile(r"^(?P<head>[^?#]*?/einrichtung/).+$", re.DOTALL)
 
 
 def redact_path(path: str) -> str:
     """Ersetzt Einmal-Tickets durch `…`."""
     match = _TICKET_PATH.match(path)
     if match is None:
-        match = _WS_TICKET_PATH.match(path)
+        match = _WS_TICKET_PATH.match(path) or _SETUP_SCRIPT_PATH.match(path)
         return f"{match['head']}{REDACTED}" if match else path
     return f"{match['head']}{REDACTED}{match['rest'] or ''}"
 

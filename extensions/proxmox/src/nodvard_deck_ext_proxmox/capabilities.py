@@ -10,14 +10,18 @@ import re
 import time
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
+from uuid import uuid4
 
 from nodvard_sdk.actions import ActionRequest, ActionResult, ActionSpec, DryRunReport
-from nodvard_sdk.types import DiscoveredHost, Host as SdkHost, HostStatus, Risk
+from nodvard_sdk.types import DiscoveredHost, HostStatus, Risk
+from nodvard_sdk.types import Host as SdkHost
 
 from .config import ConnectionMissing, build_connector, build_connectors
-from .connector import ProxmoxApiError, ProxmoxConnector
+from .connector import ProxmoxApiError, ProxmoxConnector, fingerprint_endpoint, legacy_endpoint_fingerprint
 from .guest_config import guest_observation
 from .guest_edit import ConfigEditError, build_update, describe, pending_keys
+from .package_list import INCOMPLETE, PackageList
 from .transport import task_outcome
 
 if TYPE_CHECKING:
@@ -54,6 +58,8 @@ _VM_ACTION_SPECS = [
     ActionSpec(
         action_type="vm.snapshot", label="Snapshot erstellen", icon="camera",
         default_risk=Risk.MEDIUM, host_bound=True,
+        # Leere Werte stehen für einen automatisch vergebenen Namen.
+        params_schema={"type": "object", "properties": {"snapname": {"x-fingerprint-optional-string": True}}},
     ),
     ActionSpec(
         action_type="vm.snapshot_rollback", label="Snapshot zurückrollen", icon="history",
@@ -114,7 +120,7 @@ def _power_state(guest: dict[str, Any]) -> str | None:
     status = guest.get("status")
     if status == "running" and guest.get("qmpstatus") == "paused":
         return "paused"
-    return status if status in ("running", "stopped") else None
+    return status if status in ("running", "stopped", "paused") else None
 
 
 # Schnittstellen, über die man den Gast im Heimnetz nicht erreicht (Docker-Brücken, VPNs); nur für den Fall ohne
@@ -252,6 +258,61 @@ _SHUTDOWN_WAIT_S = 180.0
 _SHUTDOWN_GRACE_S = 10.0
 
 
+def _reachability_endpoints(settings: dict[str, Any]) -> dict[str, tuple[str, str, str]]:
+    connections = settings.get("connections")
+    if not isinstance(connections, list):
+        return {}
+    endpoints = {}
+    for connection in connections:
+        if not isinstance(connection, dict) or connection.get("enabled") is False:
+            continue
+        name, url, token_id = (connection.get(key) for key in ("name", "base_url", "token_id"))
+        if not all(isinstance(value, str) and value for value in (name, url, token_id)):
+            continue
+        try:
+            address = urlsplit(url).hostname
+            endpoint = fingerprint_endpoint(url)
+        except ValueError:
+            continue
+        if address:
+            endpoints[name] = (address, endpoint, legacy_endpoint_fingerprint(url))
+    return endpoints
+
+
+def _approved_endpoint(metadata: dict[str, Any], endpoint: str, legacy_endpoint: str) -> str | None:
+    saved = metadata.get("reachability_endpoint")
+    if isinstance(saved, str) and (
+        saved in (endpoint, legacy_endpoint) or metadata.get("reachability_endpoint_canonical") == endpoint
+    ):
+        return saved
+    return None
+
+
+def _manually_entered(metadata: dict[str, Any], address: str) -> bool:
+    return bool(metadata.get("manual_entry")) or metadata.get("manual_reachability_address") == address
+
+
+def _guest_reconfirmation(
+    previous: SdkHost | None, address: str | None, approved: str | None, node_address: str,
+) -> dict[str, str] | None:
+    if previous is None or address is not None:
+        return None
+    metadata = previous.metadata
+    saved_address = previous.address.strip()
+    if not saved_address or saved_address == node_address or not _manually_entered(metadata, saved_address):
+        return None
+    pending = metadata.get("reachability_reconfirmation")
+    same_address = isinstance(pending, dict) and pending.get("address") == saved_address
+    if approved is not None:
+        return pending if same_address else None
+    if not metadata.get("reachability_endpoint") or metadata.get("reachability_endpoint_canonical"):
+        return None
+    # Ein alter Fingerabdruck ohne Vergleichswert lässt sich der aktuellen Verbindung nicht sicher zuordnen.
+    if metadata.get("reachability_address") == saved_address:
+        return {"address": saved_address, "id": uuid4().hex}
+    return None
+
+
 class ProxmoxHostProvider:
     """Erfüllt `nodvard_sdk.capabilities.HostProvider`."""
 
@@ -270,6 +331,36 @@ class ProxmoxHostProvider:
         self.connections: set[str] = set()
         """Verbindungen, die der letzte `discover_hosts()` abgefragt hat; deaktivierte und unvollständige fehlen."""
 
+    def supports_reachability_confirmation(self, host: SdkHost) -> bool:
+        return host.kind in ("vm", "lxc")
+
+    def reachability_targets(self, hosts: list[SdkHost], settings: dict[str, Any]) -> dict[str, str | None]:
+        endpoints = _reachability_endpoints(settings)
+        targets = {}
+        for host in hosts:
+            address = host.address.strip()
+            metadata = host.metadata
+            connection = metadata.get("connection")
+            endpoint = endpoints.get(connection) if isinstance(connection, str) else None
+            if endpoint is None:
+                continue
+            node_address, fingerprint, legacy = endpoint
+            verified = metadata.get("reachability_address") == address
+            if host.kind == "hypervisor" and verified and address == node_address:
+                targets[host.id] = None
+                continue
+            if not self.supports_reachability_confirmation(host) or not _manually_entered(metadata, address):
+                continue
+            approved = _approved_endpoint(metadata, fingerprint, legacy)
+            pending = metadata.get("reachability_reconfirmation")
+            confirmed = (
+                isinstance(pending, dict) and pending.get("address") == address
+                and bool(pending.get("id")) and pending["id"] == metadata.get("manual_reachability_confirmation")
+            )
+            if approved is not None and (verified or confirmed):
+                targets[host.id] = approved
+        return targets
+
     async def host_updates(self, provider_ref: str) -> list[str] | None:
         connection, kind, node, _vmid = _parse_ref(provider_ref)
         if kind != "node":
@@ -281,7 +372,11 @@ class ProxmoxHostProvider:
             if exc.status_code == 403:  # „Nur ansehen“ hat für die Paketliste kein Sys.Modify.
                 return None
             raise
-        return [p["Package"] for p in packages]
+        names = PackageList(p["Package"] for p in packages)
+        names.complete = getattr(packages, "complete", True)
+        names.total = getattr(packages, "total", len(packages))
+        names.problem = getattr(packages, "problem", INCOMPLETE)
+        return names
 
     async def discover_hosts(self) -> list[DiscoveredHost]:
         discovered: list[DiscoveredHost] = []
@@ -290,16 +385,13 @@ class ProxmoxHostProvider:
         # beim Anlegen); für neue wird die einheitliche Form nur genommen, wenn sie noch frei ist, sonst die bisherige.
         known = await self._ctx.hosts.list()
         taken = {h.name for h in known}
-        name_by_ref = {
-            h.provider_ref: h.name for h in known if h.provider_ref and h.provider_ext_id == self._ctx.ext_id
-        }
-        address_by_ref = {
-            h.provider_ref: h.address for h in known if h.provider_ref and h.provider_ext_id == self._ctx.ext_id
+        known_by_ref = {
+            h.provider_ref: h for h in known if h.provider_ref and h.provider_ext_id == self._ctx.ext_id
         }
 
         def free_name(provider_ref: str, wanted: str, fallback: str) -> str:
-            if provider_ref in name_by_ref:
-                return name_by_ref[provider_ref]
+            if provider_ref in known_by_ref:
+                return known_by_ref[provider_ref].name
             chosen = wanted if wanted not in taken else fallback
             # Sind beide Formen schon vergeben (z. B. Verbindung „a“ + Knoten „b-c“ neben „a-b“ + „c“),
             # hängt eine Zahl an: ein doppelter Name würde sonst den ganzen Abgleich abbrechen.
@@ -323,6 +415,8 @@ class ProxmoxHostProvider:
                 self.unreachable[conn_name] = _no_answer(exc)
                 self.unread += [f"{conn_name}/qemu/", f"{conn_name}/lxc/"]
                 continue
+            endpoint = connector.endpoint_fingerprint
+            legacy_endpoint = connector.legacy_endpoint_fingerprint
             self.covered.append(f"{conn_name}/node/")
             for node in nodes:
                 node_name = node["node"]
@@ -339,6 +433,7 @@ class ProxmoxHostProvider:
                         metadata={
                             "connection": conn_name, "node": node_name,
                             "identity_addresses": [connector.host, node_name],
+                            "reachability_address": connector.host if len(nodes) == 1 else None,
                             "cpu": node.get("cpu"), "maxmem": node.get("maxmem"),
                         },
                     )
@@ -346,12 +441,13 @@ class ProxmoxHostProvider:
                 # LXC liefert dieselben Felder wie QEMU (vmid/name/status/cpu/maxmem). Ein offline Knoten im Cluster
                 # antwortet mit 595: dann nur seine Gäste auslassen.
                 try:
+                    qemu_observation = guest_observation()
                     qemu = await connector.list_qemu(node_name)
                     qemu_observed_at = time.time()
-                    qemu_observation = guest_observation()
+                    lxc_observation = guest_observation()
                     lxc = await connector.list_lxc(node_name)
                     observed_at = {"qemu": qemu_observed_at, "lxc": time.time()}
-                    observations = {"qemu": qemu_observation, "lxc": guest_observation()}
+                    observations = {"qemu": qemu_observation, "lxc": lxc_observation}
                     guests: list[tuple[str, dict[str, Any]]] = [
                         *(("qemu", vm) for vm in qemu),
                         *(("lxc", ct) for ct in lxc),
@@ -375,8 +471,18 @@ class ProxmoxHostProvider:
                     vmid = str(guest["vmid"])
                     short = "vm" if kind == "qemu" else "lxc"
                     guest_ref = f"{conn_name}/{kind}/{node_name}/{vmid}"
-                    remembered = address_by_ref.get(guest_ref)
+                    previous = known_by_ref.get(guest_ref)
+                    remembered = previous.address if previous else None
                     identity_address = address or (remembered if remembered != connector.host else None)
+                    # Nach einer abweichenden Gast-IP darf eine ausbleibende Antwort die alte Freigabe nicht erneuern.
+                    approved = _approved_endpoint(previous.metadata, endpoint, legacy_endpoint) if previous else None
+                    probe_address = address
+                    if address is None and previous and approved is not None:
+                        probe_address = previous.metadata.get("reachability_address")
+                    template = str(guest.get("template")) == "1"
+                    reconfirmation = (
+                        None if template else _guest_reconfirmation(previous, address, approved, connector.host)
+                    )
                     discovered.append(
                         DiscoveredHost(
                             provider_ref=guest_ref,
@@ -395,10 +501,16 @@ class ProxmoxHostProvider:
                             tags=["proxmox", short],
                             metadata={
                                 "connection": conn_name, "node": node_name, "vmid": vmid,
-                                "template": str(guest.get("template")) == "1", "lock": guest.get("lock") or None,
+                                "template": template, "lock": guest.get("lock") or None,
                                 "guest_state_observed_at": observed_at[kind],
                                 "guest_state_observation": observations[kind],
                                 "identity_addresses": [value for value in (identity_address, guest.get("name")) if value],
+                                "reachability_endpoint": approved or endpoint,
+                                "reachability_endpoint_canonical": endpoint,
+                                "reachability_address": probe_address if (
+                                    probe_address != connector.host and not template
+                                ) else None,
+                                "reachability_reconfirmation": reconfirmation,
                                 "cpu": guest.get("cpu"), "maxmem": guest.get("maxmem"),
                                 "address_source": ("guest-agent" if kind == "qemu" else "container") if address else "placeholder",
                             },
@@ -504,8 +616,31 @@ class ProxmoxMetricsProvider:
         """Dasselbe wie `sample()` für viele Hosts, mit einer Abfrage von `/cluster/resources` je Verbindung, alle
         gleichzeitig; ein gestoppter, fehlender oder nicht verbundener Host bekommt `{}`, eine Verbindung ohne Antwort
         gar nichts."""
+        values, _ = await self.sample_many_with_power_state(hosts)
+        return values
+
+    async def sample_many_with_power_state(
+        self, hosts: list[SdkHost],
+    ) -> tuple[dict[str, dict[str, float]], dict[str, str]]:
+        """Liefert Messwerte und beobachtete Gastzustände aus derselben Abfrage."""
+        values, power_states, _ = await self.sample_many_with_timestamps(hosts)
+        return values, power_states
+
+    async def sample_many_with_timestamps(
+        self, hosts: list[SdkHost],
+    ) -> tuple[dict[str, dict[str, float]], dict[str, str], dict[str, int]]:
+        """Liefert Messwerte, Gastzustände und den Antwortzeitpunkt je Host."""
+        found, states, observed_at = await self.sample_many_with_observations(hosts)
+        return found, states, {host_id: int(observed_at[host_id]) for host_id, values in found.items() if values}
+
+    async def sample_many_with_observations(
+        self, hosts: list[SdkHost],
+    ) -> tuple[dict[str, dict[str, float]], dict[str, str], dict[str, float]]:
+        """Liefert den Antwortzeitpunkt auch für Gastzustände ohne Messwerte."""
         wanted: dict[str, list[tuple[SdkHost, tuple[str, str]]]] = {}
         found: dict[str, dict[str, float]] = {}
+        power_states: dict[str, str] = {}
+        timestamps: dict[str, float] = {}
         for host in hosts:
             if host.metadata.get("gone_since"):
                 found[host.id] = {}
@@ -517,14 +652,15 @@ class ProxmoxMetricsProvider:
             # Gäste über die VMID, die im Cluster eindeutig ist: So findet sich auch ein umgezogener Gast.
             wanted.setdefault(connection, []).append((host, (kind, node if vmid is None else vmid)))
         if not wanted:
-            return found
+            return found, power_states, timestamps
         connectors = await build_connectors(self._ctx)
         asked = [(entries, connectors[connection], connection) for connection, entries in wanted.items()
                  if connection in connectors]
         answers = await asyncio.gather(*(_cluster_rows(connector, connection) for _, connector, connection in asked))
-        for (entries, _, connection), rows in zip(asked, answers, strict=True):
-            if rows is None:
+        for (entries, _, connection), answer in zip(asked, answers, strict=True):
+            if answer is None:
                 continue
+            rows, sampled_at = answer
             by_key: dict[tuple[str, str], dict[str, Any]] = {}
             for row in rows:
                 if not isinstance(row, dict):
@@ -536,14 +672,20 @@ class ProxmoxMetricsProvider:
                     by_key[(kind, str(row["vmid"]))] = row
             for host, key in entries:
                 row = by_key.get(key) or {}
-                # Ein ausgefallener Knoten meldet nur seinen Status, ein gestoppter Gast lauter Nullen.
-                measured = row.get("status") in ("online", "running") and "cpu" in row and "maxmem" in row
+                status = row.get("status")
+                power_state = _power_state(row) if key[0] in ("qemu", "lxc") else None
+                if power_state is not None:
+                    power_states[host.id] = power_state
+                    timestamps[host.id] = sampled_at
+                measured = status in ("online", "running") and power_state != "paused"
                 try:
                     found[host.id] = _sample_values(row, key[0]) if measured else {}
+                    if found[host.id]:
+                        timestamps[host.id] = sampled_at
                 except (TypeError, ValueError, OverflowError):
                     _log.info("Proxmox: unlesbare Messwerte für '%s' in der Verbindung '%s'", host.id, connection)
                     found[host.id] = {}
-        return found
+        return found, power_states, timestamps
 
     async def metric_names(self) -> list[str]:
         return list(self._METRIC_NAMES)
@@ -559,7 +701,7 @@ class ProxmoxMetricsProvider:
         return rrd_to_series(rows, RANGE_SECONDS[range_name], now=int(datetime.now(UTC).timestamp()))
 
 
-async def _cluster_rows(connector: ProxmoxConnector, connection: str) -> list[dict[str, Any]] | None:
+async def _cluster_rows(connector: ProxmoxConnector, connection: str) -> tuple[list[dict[str, Any]], float] | None:
     try:
         rows = await asyncio.wait_for(connector.cluster_resources(), timeout=SAMPLE_MANY_TIMEOUT_S)
     except (ProxmoxApiError, TimeoutError) as exc:
@@ -568,24 +710,31 @@ async def _cluster_rows(connector: ProxmoxConnector, connection: str) -> list[di
     if not isinstance(rows, list):
         _log.info("Proxmox: Messwerte der Verbindung '%s' nicht lesbar: keine Liste", connection)
         return None
-    return rows
+    return rows, time.time()
 
 
 def _sample_values(data: dict[str, Any], kind: str) -> dict[str, float]:
     # Knoten melden RAM und Wurzel-Dateisystem im Status als memory/rootfs, Gäste und `/cluster/resources` als
     # mem/maxmem und disk/maxdisk.
     memory = data.get("memory") if isinstance(data.get("memory"), dict) else {}
-    values = {
-        "cpu_percent": round(float(data.get("cpu") or 0.0) * 100, 1),
-        "mem_used_bytes": float(data.get("mem") or memory.get("used") or 0),
-        "mem_total_bytes": float(data.get("maxmem") or memory.get("total") or 0),
-        "uptime_s": float(data.get("uptime") or 0),
+    raw = {
+        "cpu_percent": data.get("cpu"),
+        "mem_used_bytes": data.get("mem", memory.get("used")),
+        "mem_total_bytes": data.get("maxmem", memory.get("total")),
+        "uptime_s": data.get("uptime"),
     }
+    values = {}
+    for metric, value in raw.items():
+        if value is None or isinstance(value, bool):
+            continue
+        if not isinstance(value, (int, float)):
+            raise ValueError("Ungültiger Proxmox-Messwert")
+        values[metric] = round(float(value) * 100, 1) if metric == "cpu_percent" else float(value)
     # Bei VMs meldet Proxmox 0 als belegten Platz, das wäre eine falsche Null; ein gestoppter Container ebenso.
     if kind != "qemu" and data.get("status") != "stopped":
         rootfs = data.get("rootfs") if isinstance(data.get("rootfs"), dict) else {}
         used, total = data.get("disk", rootfs.get("used")), data.get("maxdisk", rootfs.get("total"))
-        if isinstance(used, (int, float)) and isinstance(total, (int, float)) and total > 0:
+        if type(used) in (int, float) and type(total) in (int, float) and total > 0:
             values["root_used_bytes"] = float(used)
             values["root_total_bytes"] = float(total)
     if any(not math.isfinite(value) or value < 0 for value in values.values()):

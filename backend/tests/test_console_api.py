@@ -270,7 +270,6 @@ async def _deactivate(http_base: str, owner_token: str, user_id: str) -> None:
 @pytest.mark.asyncio
 async def test_open_console_ends_when_the_account_is_deactivated(running_app, db_session, test_settings, pause_session_guard):
     import websockets
-    from websockets.exceptions import ConnectionClosed
 
     test_settings.terminal_recheck_interval_s = 0.2
     http_base, ws_base = running_app
@@ -291,11 +290,8 @@ async def test_open_console_ends_when_the_account_is_deactivated(running_app, db
             async with lock:  # siehe conftest.py `pause_session_guard`
                 await _deactivate(http_base, owner_token, user_id)
                 await db_session.commit()
-            with pytest.raises(ConnectionClosed) as closed:
-                async with asyncio.timeout(8):
-                    while True:
-                        await ws.recv()
-    assert closed.value.rcvd.code == 4401
+            await asyncio.wait_for(ws.wait_closed(), timeout=8)
+            assert ws.close_code == 4401
     for _ in range(100):
         if target.opened[0].closed:
             break
@@ -318,14 +314,10 @@ async def test_console_ticket_of_a_deactivated_account_is_refused(running_app, d
     await db_session.commit()
 
     import websockets
-    from websockets.exceptions import ConnectionClosed
 
     async with websockets.connect(f"{ws_base}{ws_url}") as ws:
-        with pytest.raises(ConnectionClosed) as closed:
-            async with asyncio.timeout(8):
-                while True:
-                    await ws.recv()
-    assert closed.value.rcvd.code == 4401
+        await asyncio.wait_for(ws.wait_closed(), timeout=8)
+        assert ws.close_code == 4401
     for _ in range(100):
         if target.opened[0].closed:
             break
@@ -399,11 +391,12 @@ async def test_console_waits_for_access_check(running_app, db_session, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_console_closes_when_recheck_fails(running_app, db_session, monkeypatch):
+@pytest.mark.parametrize("stalled", [False, True], ids=["error", "timeout"])
+async def test_console_closes_when_recheck_fails(running_app, db_session, monkeypatch, stalled):
     import websockets
     from websockets.exceptions import ConnectionClosed
 
-    from nodvard_deck.services.session_guard import SessionWatch
+    from nodvard_deck.services import session_guard
 
     http_base, ws_base = running_app
     host = await hosts_service.create_host(db_session, name="vm-1", address="10.0.0.5")
@@ -415,24 +408,33 @@ async def test_console_closes_when_recheck_fails(running_app, db_session, monkey
     assert created.status_code == 200, created.text
     await db_session.commit()
     fail = asyncio.Event()
-    original = SessionWatch.ended_reason
+    original = session_guard.SessionWatch.ended_reason
+    finish_cleanup = asyncio.Event()
     checked = False
 
     async def check(self, session, **kwargs):
         nonlocal checked
         if checked:
             await fail.wait()
+            if stalled:
+                try:
+                    await asyncio.Future()
+                finally:
+                    await finish_cleanup.wait()
             raise RuntimeError("Datenbank nicht erreichbar")
         checked = True
         return await original(self, session, **kwargs)
 
-    monkeypatch.setattr(SessionWatch, "ended_reason", check)
+    monkeypatch.setattr(session_guard, "RECHECK_TIMEOUT_S", 0.4)
+    monkeypatch.setattr(session_guard.SessionWatch, "ended_reason", check)
     async with websockets.connect(f"{ws_base}{created.json()['ws_url']}") as ws:
         try:
             assert await asyncio.wait_for(ws.recv(), timeout=5) == b"RFB 003.008\n"
+            fail.set()
+            with pytest.raises(ConnectionClosed) as closed:
+                await asyncio.wait_for(ws.recv(), timeout=2)
+            assert closed.value.rcvd.code == 4500
+            assert target.opened[0].closed
         finally:
             fail.set()
-        with pytest.raises(ConnectionClosed) as closed:
-            await asyncio.wait_for(ws.recv(), timeout=5)
-        assert closed.value.rcvd.code == 4500
-        assert target.opened[0].closed
+            finish_cleanup.set()

@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,10 +31,10 @@ from nodvard_sdk import (
 )
 from nodvard_sdk.actions import ActionStatus
 
-REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
-sys.path.insert(0, str(REPO_EXTENSIONS_DIR / "shield" / "src"))
+from extension_test_support import enable_module, extension_path
 
-from nodvard_deck_ext_shield import updates as up
+REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
+_extension_path = extension_path("shield")
 
 SECURITY = ["libssl3", "openssl"]
 NOW = datetime.now(UTC)
@@ -129,7 +128,8 @@ class _Updates:
         self.plan_errors: dict[str, Exception] = {}
         self.planned: list[tuple[str, str]] = []
 
-    async def overview(self):
+    async def overview(self, *, show_output):
+        assert show_output is True
         return {"hosts": self.rows}
 
     async def plan(self, host, mode):
@@ -291,6 +291,8 @@ async def test_only_all_and_security_are_modes_of_the_batch_cleanup_and_reboot_s
 
 @pytest.mark.asyncio
 async def test_each_proposal_is_exactly_what_the_single_route_proposes(soc):
+    from nodvard_deck_ext_shield import updates as up
+
     for mode in ("security", "all"):
         soc.ctx.proposals.clear()
         single = {}
@@ -508,15 +510,8 @@ async def test_open_proposals_are_looked_up_by_host_and_type(soc):
 @pytest.fixture
 async def shield_tables(db_session):
     """Die Tabellen der Erweiterung (die Test-Datenbank legt nur die Kern-Tabellen an) -- ihr Modul, fuer Zeilen."""
-    import importlib.util
+    from nodvard_deck_ext_shield import models as module
 
-    name = "_shield_models_for_propose_all_tests"
-    module = sys.modules.get(name)
-    if module is None:
-        spec = importlib.util.spec_from_file_location(name, REPO_EXTENSIONS_DIR / "shield" / "src" / "nodvard_deck_ext_shield" / "models.py")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module  # SQLAlchemy loest `Mapped[...]` ueber sys.modules auf
-        spec.loader.exec_module(module)
     conn = await db_session.connection()
     await conn.run_sync(module.Base.metadata.create_all)
     return module
@@ -544,7 +539,7 @@ async def _real_app(client, db_session, test_settings, shield_tables, monkeypatc
     await extensions_service.discover_and_sync(db_session, test_settings)
     await client.post("/api/v1/auth/bootstrap", json={"username": "owner1", "password": "correct-horse-battery", "setup_code": "TEST-CODE-2345"})
     owner = await _login(client, "owner1")
-    enabled = await client.post("/api/v1/extensions/shield/enable", headers=owner)
+    enabled = await enable_module(client, "/api/v1/extensions/shield/enable", headers=owner)
     assert enabled.status_code == 200, enabled.text
 
     roles = await auth_service.ensure_builtin_roles(db_session)
@@ -591,6 +586,8 @@ async def _upgrade_actions(db_session) -> list:
 
 @pytest.mark.asyncio
 async def test_real_app_proposes_through_the_gate_and_finds_its_own_open_proposals(client, db_session, test_settings, shield_tables, monkeypatch):
+    from nodvard_deck_ext_shield import updates as up
+
     app = await _real_app(client, db_session, test_settings, shield_tables, monkeypatch)
     url = "/api/v1/ext/shield/defender/updates/propose-all"
 

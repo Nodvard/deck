@@ -4,12 +4,13 @@ gegen den bestätigten Stand und speichert und meldet Auffälligkeiten als Siche
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
+from weakref import WeakSet
 
 from nodvard_sdk import Notification, Severity
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 
 from . import antivirus as av
 from . import intrusion as ix
@@ -57,11 +58,33 @@ class GuardUnreadableFiles(GuardUnavailable):
     """Der Server antwortet, liefert aber die betroffenen Dateien ohne Root-Rechte nicht."""
 
 
+class GuardFileChangedAgain(GuardUnavailable):
+    """Der gemeldete Dateistand lässt sich bei der Sammelbestätigung nicht übernehmen."""
+
+
+class GuardStaleFiles(GuardUnavailable):
+    """Der bestätigte Dateistand hat sich seit der Abfrage geändert."""
+
+
 @dataclass(frozen=True)
 class _FileSnapshot:
     host_name: str
     is_root: bool
     files: dict[str, Any]
+
+
+@dataclass(eq=False)
+class _FileAcknowledgment:
+    host_id: str
+    accepted: dict[str, Any]
+    snapshot: _FileSnapshot | None = None
+    needs_refresh: bool = False
+    changed_paths: set[str] = field(default_factory=set)
+    changed_legacy_paths: set[str] = field(default_factory=set)
+
+
+def _file_state(entry: dict[str, Any] | None) -> dict[str, str] | None:
+    return {field: entry[field] for field in ("sha256", "mode", "owner")} if entry is not None else None
 
 
 def guard_as_root(watch_files: list[str] | None) -> str:
@@ -199,6 +222,8 @@ class Guard:
         # Je Server: Prüfung und Bestätigen lesen und schreiben dieselben Grundlagen, keiner darf den Stand des anderen
         # mit einem älteren überschreiben.
         self._locks: dict[str, asyncio.Lock] = {}
+        self._event_write_lock = asyncio.Lock()
+        self._file_acknowledgments: WeakSet[_FileAcknowledgment] = WeakSet()
 
     async def _settings(self) -> dict[str, Any]:
         return await self._ctx.settings.get()
@@ -220,7 +245,7 @@ class Guard:
             oversized = False
             try:
                 with self._ctx.exec.read_access(host):
-                    res = await self._ctx.exec.run(host, guard_as_root(files), timeout_s=GUARD_TIMEOUT)
+                    res = await self._ctx.exec.run(host, guard_as_root(files), timeout_s=GUARD_TIMEOUT, terminal_controls=True)
                 output = res.stdout or ""
                 # Abgeschnitten sähen die fehlenden Dateien wie gelöscht aus.
                 oversized = len(output) > ix.MAX_GUARD_OUTPUT_CHARS
@@ -232,6 +257,7 @@ class Guard:
                     error = None
                     snap = ix.parse_guard(output, settings.get("guard_dynamic_processes"),
                                           ix.port_ranges(settings.get("guard_port_ranges")))
+                    error = snap.root_error
             except Exception as exc:  # noqa: BLE001
                 error = _describe(exc)
             if error is not None:
@@ -360,7 +386,14 @@ class Guard:
                         if isinstance(pending, list):
                             setup_paths.update(dict.fromkeys(pending, run))
                     elif isinstance(last_check, (int, float)) and last_check <= run.end:
-                        paths = run.files.keys() | run.sudoers.keys() | run.legacy_sudoers.keys() | run.removed_sudoers.keys()
+                        changed_files = {
+                            path for path, state in run.files.items()
+                            if isinstance(state, dict) and {"before", "after"} <= state.keys()
+                            and state["before"] != state["after"]
+                        }
+                        paths = changed_files | run.sudoers.keys() | run.removed_sudoers.keys()
+                        if "legacy_rule_removed" in run.actions:
+                            paths |= run.legacy_sudoers.keys()
                         setup_paths.update(dict.fromkeys(paths, run))
                 by_setup: dict[float, list[ix.Change]] = {}
                 for ch in changes:
@@ -393,6 +426,7 @@ class Guard:
                         + ", ".join(ix.file_path(c.path) for c in report[:3]),
                         "detail": {"changes": [
                             {"path": ix.file_path(c.path), "file_key": c.path, "change": c.change,
+                             "file_state": _file_state(ix.file_entry_dict(entry)) if (entry := snap.files.get(c.path)) else None,
                              "severity": c.severity, "note": c.note} for c in report
                         ]},
                     })
@@ -424,10 +458,11 @@ class Guard:
                     saved["paths"].append(path)
             files["raw_paths"] = True
             files["checked_at"] = now
+            files.pop("ack_revisions", None)
             await save_baseline(self._ctx, host.id, "files", files)
 
         if events:
-            async with self._ctx.db.session() as session:
+            async with self._event_write_lock, self._ctx.db.session() as session:
                 from .defender import _new_id
 
                 for ev in events:
@@ -444,6 +479,22 @@ class Guard:
                 )
         return events
 
+    async def _scope_saved_ports(self, host_id: str, ports: dict[str, Any]) -> None:
+        known = set(ports.get("known", []))
+        unscoped = set(ports.get("unscoped_ports", known))
+        if not unscoped:
+            ports["unscoped_ports"] = []
+            return
+        previous = await load_baseline(self._ctx, host_id, "guard") or {}
+        bindings = {p["key"]: p for p in previous.get("ports", [])
+                    if not p.get("container") and isinstance(p.get("public"), bool)}
+        identified = unscoped & bindings.keys()
+        local = {key for key in identified if not bindings[key]["public"]}
+        if local:
+            ports["known"] = sorted(known - local)
+            ports["known_local"] = sorted(set(ports.get("known_local", [])) | local)
+        ports["unscoped_ports"] = sorted(unscoped - identified)
+
     async def _compare_ports(self, host_id: str, snap: ix.GuardSnapshot) -> dict[str, Any] | None:
         if snap.ports_unavailable:
             return None
@@ -458,18 +509,14 @@ class Guard:
                                   if p.container_id is not None and p.public_socket_ids}:
                 ports["initial_public_sockets"] = initial_public
         else:
+            await self._scope_saved_ports(host_id, ports)
             known = set(ports.get("known", []))
-            unscoped = set(ports.get("unscoped_ports", known))
+            unscoped = set(ports["unscoped_ports"])
             listener_keys = {key for p in snap.ports for key in p.listener_keys}
             public_keys = {key for p in snap.ports for key in p.public_listener_keys}
             standalone_approvals = {p.approval_key for p in snap.ports if p.container_id is None}
             public_keys.update(p.approval_key for p in snap.ports if p.container_id is None and p.public)
             local = unscoped & ((listener_keys | standalone_approvals) - public_keys)
-            if unscoped:
-                previous = await load_baseline(self._ctx, host_id, "guard") or {}
-                # Ein zuvor lokal gebundener Port kann beim ersten Vergleich bereits im Netz erreichbar sein.
-                local.update(unscoped & {p["key"] for p in previous.get("ports", [])
-                                         if p.get("public") is False and not p.get("container")})
             if local:
                 ports["known"] = sorted(known - local)
                 ports["known_local"] = sorted(set(ports.get("known_local", [])) | local)
@@ -535,8 +582,11 @@ class Guard:
         return {
             "is_root": snap.is_root,
             "ssh_log_found": snap.ssh_log_found,
+            "ssh_log_readable": snap.ssh_log_found,
+            "ssh_journal_short": snap.ssh_journal_short,
             "ssh_window_uncertain": snap.ssh_window_uncertain,
             "ssh_window_error": snap.ssh_window_error,
+            "ssh_window_error_code": snap.ssh_window_error_code,
             "failed_24h": snap.failed_total,
             "attackers": [{"ip": a.ip, "count": a.count, "users": sorted(a.users)[:8], "last_ts": a.last_ts, "banned": a.ip in banned}
                           for a in attackers[:15]],
@@ -590,13 +640,22 @@ class Guard:
             )).all())
         rows = []
         for h in hosts:
+            view = views.get(h.id)
+            if view is not None and "ssh_log_readable" not in view:
+                # Ein leerer älterer Prüfstand kann von einem lesbaren Journal stammen.
+                readable = None
+                if view.get("ssh_window_error_code") == "log_unavailable":
+                    readable = False
+                elif view.get("ssh_log_found"):
+                    readable = True
+                view = {**view, "ssh_log_readable": readable}
             rows.append({
                 "host_id": h.id, "host_name": h.display_name or h.name, "host_status": h.status.value,
-                "view": views.get(h.id), "checking": h.id in self._running, "open_events": int(open_by_host.get(h.id, 0)),
+                "view": view, "checking": h.id in self._running, "open_events": int(open_by_host.get(h.id, 0)),
             })
         inspected = [r["view"] for r in rows if r["view"]]
         checked = [v for v in inspected if not v.get("error")]
-        window_errors = sum(1 for v in inspected if v.get("error") or v.get("ssh_window_error"))
+        window_errors = sum(1 for v in inspected if v.get("error") or v.get("ssh_window_error") or v.get("ssh_log_readable") is not True)
         window_errors += len(rows) - len(inspected)
         window_status = "complete"
         if rows and window_errors == len(rows):
@@ -606,12 +665,13 @@ class Guard:
         settings = await self._settings()
         return {
             "hosts": rows,
+            "open_events_by_host": open_by_host,
             "summary": {
                 "failed_24h": sum(v.get("failed_24h", 0) for v in checked),
                 "ssh_window_status": window_status,
                 "attackers": sum(v.get("attacker_count", 0) for v in checked),
                 "banned": sum(v.get("banned_count", 0) for v in checked),
-                "open_events": sum(r["open_events"] for r in rows),
+                "open_events": sum(open_by_host.values()),
                 "fail2ban_running": sum(1 for v in checked if v.get("fail2ban") == "running"),
                 "fail2ban_unreadable": sum(1 for v in checked if v.get("fail2ban") == "noaccess"),
                 "hosts": len(rows),
@@ -628,16 +688,53 @@ class Guard:
         }
 
     async def list_events(self, *, include_acknowledged: bool = False, limit: int = 200,
-                          host_id: str | None = None, event_ids: set[str] | None = None) -> list[dict[str, Any]]:
-        stmt = select(SecurityEventRecord).order_by(SecurityEventRecord.created_at.desc()).limit(limit)
+                          host_id: str | None = None, event_ids: set[str] | None = None,
+                          before: tuple[datetime, str] | None = None) -> list[dict[str, Any]]:
+        rows = await self._event_rows(include_acknowledged=include_acknowledged, limit=limit, host_id=host_id,
+                                      event_ids=event_ids, before=before)
+        return [event_out(row) for row in rows]
+
+    async def event_cutoff(self) -> datetime:
+        from .defender import _now
+
+        # Erst nach dem Speichern der laufenden Prüfung den Stand für die Rückfrage festhalten.
+        async with self._event_write_lock:
+            return _now()
+
+    async def _event_rows(self, *, include_acknowledged: bool = False, limit: int = 1000,
+                          host_id: str | None = None, event_ids: set[str] | None = None,
+                          before: tuple[datetime, str] | None = None, through: datetime | None = None) -> list[SecurityEventRecord]:
+        stmt = select(SecurityEventRecord).order_by(SecurityEventRecord.created_at.desc(), SecurityEventRecord.id.desc()).limit(limit)
         if not include_acknowledged:
             stmt = stmt.where(SecurityEventRecord.acknowledged.is_(False))
         if host_id is not None:
             stmt = stmt.where(SecurityEventRecord.host_id == host_id)
         if event_ids is not None:
             stmt = stmt.where(SecurityEventRecord.id.in_(event_ids))
+        if through is not None:
+            stmt = stmt.where(SecurityEventRecord.created_at < through)
+        if before is not None:
+            created_at, event_id = before
+            stmt = stmt.where(or_(SecurityEventRecord.created_at < created_at, and_(
+                SecurityEventRecord.created_at == created_at, SecurityEventRecord.id < event_id,
+            )))
         async with self._ctx.db.session() as session:
-            return [event_out(r) for r in (await session.execute(stmt)).scalars()]
+            return list((await session.execute(stmt)).scalars())
+
+    async def _has_newer_file_event(self, host_id: str, paths: set[str], through: datetime) -> bool:
+        if not paths:
+            return False
+        display_paths = {ix.file_path(path) for path in paths}
+        stmt = select(SecurityEventRecord.detail).where(
+            SecurityEventRecord.host_id == host_id, SecurityEventRecord.kind == "file_changed",
+            SecurityEventRecord.created_at >= through,
+        )
+        async with self._ctx.db.session() as session:
+            async for detail in await session.stream_scalars(stmt):
+                if any(c.get("file_key") in paths or ("file_key" not in c and c["path"] in display_paths)
+                       for c in (detail or {}).get("changes", [])):
+                    return True
+        return False
 
     async def acknowledge(self, event_id: str, actor: Actor | None = None) -> bool:
         """Erledigt ein Ereignis und übernimmt je nach Art den neuen Stand als bekannt.
@@ -646,7 +743,8 @@ class Guard:
         return bool(await self._acknowledge(event_id, actor))
 
     async def _acknowledge(self, event_id: str, actor: Actor | None, event_ids: set[str] | None = None,
-                           *, file_snapshots: dict[str, _FileSnapshot | None] | None = None) -> int:
+                           *, file_snapshots: dict[str, _FileAcknowledgment] | None = None,
+                           through: datetime | None = None) -> int:
         acknowledged = [event_id]
         known: set[str] = set()
         known_local: set[str] = set()
@@ -656,30 +754,43 @@ class Guard:
             if row is None or row.acknowledged:
                 return 0
             host_id, kind, detail = row.host_id, row.kind, dict(row.detail or {})
-        current = None
+        file_check = None
         changes = detail.get("changes", [])
-        if kind == "file_changed" and await load_baseline(self._ctx, host_id, "files") is not None:
-            paths = {c.get("file_key", c["path"]) for c in changes}
-            if file_snapshots is not None and host_id in file_snapshots:
-                snapshot = file_snapshots[host_id]
-            else:
-                snapshot = await self._current_files(host_id)
-                if file_snapshots is not None:
-                    file_snapshots[host_id] = snapshot
-            if snapshot is not None:
-                current = snapshot.files
-                if not snapshot.is_root and paths - current.keys():
-                    raise GuardUnreadableFiles(
-                        f"{snapshot.host_name} hat die betroffenen Dateien ohne Root-Rechte nicht vollständig geliefert. "
-                        "Das Ereignis bleibt offen. Richte den Server erneut ein und versuche es noch einmal."
-                    )
+        paths = {c.get("file_key", c["path"]) for c in changes} if kind == "file_changed" else set()
+        if kind == "file_changed":
+            if file_snapshots is not None:
+                file_check = file_snapshots.get(host_id)
+                # Nach paralleler Bestätigung neu lesen. Bei alten Pfaden ohne eindeutigen Schlüssel
+                # muss die ursprüngliche Abfrage für den Vergleich erhalten bleiben.
+                if file_check is not None and file_check.needs_refresh and not file_check.changed_legacy_paths:
+                    file_check.needs_refresh = False
+                    file_check.snapshot = await self._current_files(host_id)
+            if file_check is None:
+                async with self._lock(host_id):
+                    baseline = await load_baseline(self._ctx, host_id, "files")
+                    if baseline is not None:
+                        file_check = _FileAcknowledgment(host_id, dict(baseline["accepted"]))
+                        self._file_acknowledgments.add(file_check)
+                if file_check is not None:
+                    file_check.snapshot = await self._current_files(host_id)
+                    if file_snapshots is not None:
+                        file_snapshots[host_id] = file_check
+            snapshot = file_check.snapshot if file_check is not None else None
+            if snapshot is not None and not snapshot.is_root and paths - snapshot.files.keys():
+                raise GuardUnreadableFiles(
+                    f"{snapshot.host_name} hat die betroffenen Dateien ohne Root-Rechte nicht vollständig geliefert. "
+                    "Das Ereignis bleibt offen. Richte den Server erneut ein und versuche es noch einmal."
+                )
         async with self._lock(host_id):
             async with self._ctx.db.session() as session:
                 row = await session.get(SecurityEventRecord, event_id)
                 if row is None or row.acknowledged:
                     return 0
+            if kind == "file_changed" and through is not None and await self._has_newer_file_event(host_id, paths, through):
+                raise GuardFileChangedAgain("Für die Datei ist inzwischen eine weitere Änderung gemeldet worden.")
             if kind == "new_port":
                 ports = await load_baseline(self._ctx, host_id, "ports") or {"known": [], "alerted": []}
+                await self._scope_saved_ports(host_id, ports)
                 keys, local_keys = set(), set()
                 for port in detail.get("ports", []):
                     key = _port_approval_key(port)
@@ -691,7 +802,7 @@ class Guard:
                     else:
                         keys.add(key)
                 known = set(ports.get("known", []))
-                unscoped = set(ports.get("unscoped_ports", known))
+                unscoped = set(ports["unscoped_ports"])
                 known = (known - (unscoped & local_keys)) | keys
                 known_local = (set(ports.get("known_local", [])) | local_keys) - known
                 if initial_public := ports.get("initial_public_sockets"):
@@ -707,9 +818,9 @@ class Guard:
                     alerted -= local_alerts - warned
                 ports["alerted"] = sorted(alerted)
                 await save_baseline(self._ctx, host_id, "ports", ports)
-            elif current is not None:
+            elif file_check is not None and file_check.snapshot is not None:
+                current = file_check.snapshot.files
                 files = await load_baseline(self._ctx, host_id, "files")
-                view = await load_baseline(self._ctx, host_id, "guard") or {}
                 if files is not None:
                     legacy = ix.legacy_file_keys(current)
                     if any("file_key" not in c and c["path"] in legacy for c in changes):
@@ -717,16 +828,60 @@ class Guard:
                             "Mindestens ein Dateiname ist in diesem älteren Ereignis nicht eindeutig. "
                             "Das Ereignis bleibt offen. Prüfe die Dateien erneut auf dem Server."
                         )
-                    for p in paths:
-                        if p in current:
-                            files["accepted"][p] = current[p]
-                        else:
-                            files["accepted"].pop(p, None)
-                        files["alerted"].pop(p, None)
-                    await save_baseline(self._ctx, host_id, "files", files)
-                    display_paths = {ix.file_path(p) for p in paths}
-                    view["files_pending"] = [p for p in view.get("files_pending", []) if p not in display_paths]
-                    await save_baseline(self._ctx, host_id, "guard", view)
+                    accepted = files["accepted"]
+                    changed_aliases = {
+                        key for path, keys in ix.legacy_file_keys(paths).items()
+                        if path in file_check.changed_legacy_paths for key in keys
+                    }
+                    to_accept = {
+                        p for p in paths - file_check.changed_paths - changed_aliases
+                        if accepted.get(p) == file_check.accepted.get(p)
+                    }
+                    if any(accepted.get(p) != current.get(p) for p in paths - to_accept):
+                        if file_snapshots is not None:
+                            file_snapshots.pop(host_id, None)
+                        raise GuardStaleFiles(
+                            "Der bestätigte Dateistand hat sich während der Abfrage geändert. "
+                            "Das Ereignis bleibt offen. Bitte versuche es noch einmal."
+                        )
+                    if file_snapshots is not None:
+                        for change in changes:
+                            path = change.get("file_key", change["path"])
+                            # Parallel bestätigte Pfade werden hier nicht übernommen und brauchen keinen Abgleich.
+                            if path not in to_accept:
+                                continue
+                            if "file_state" not in change:
+                                if through is not None:
+                                    raise GuardFileChangedAgain("Das ältere Ereignis enthält keinen überprüfbaren Dateistand.")
+                                continue
+                            if change["file_state"] != _file_state(current.get(path)):
+                                raise GuardFileChangedAgain("Der aktuelle Dateistand weicht von der gemeldeten Änderung ab.")
+                    if to_accept:
+                        view = await load_baseline(self._ctx, host_id, "guard") or {}
+                        for p in to_accept:
+                            if p in current:
+                                accepted[p] = current[p]
+                            else:
+                                accepted.pop(p, None)
+                            files["alerted"].pop(p, None)
+                        files.pop("ack_revisions", None)
+                        await save_baseline(self._ctx, host_id, "files", files)
+                        for p in to_accept:
+                            if p in current:
+                                file_check.accepted[p] = current[p]
+                            else:
+                                file_check.accepted.pop(p, None)
+                    # Erst nach dem Speichern, auch bei erneut bestätigter Abwesenheit.
+                    legacy_paths = {c["path"] for c in changes if "file_key" not in c}
+                    for pending in self._file_acknowledgments:
+                        if pending is not file_check and pending.host_id == host_id:
+                            pending.needs_refresh = True
+                            pending.changed_paths.update(paths)
+                            pending.changed_legacy_paths.update(legacy_paths)
+                    if to_accept:
+                        display_paths = {ix.file_path(p) for p in to_accept}
+                        view["files_pending"] = [p for p in view.get("files_pending", []) if p not in display_paths]
+                        await save_baseline(self._ctx, host_id, "guard", view)
             # Erst jetzt abhaken: Scheitert das Speichern davor, bleibt das Ereignis offen und lässt sich wiederholen.
             async with self._ctx.db.session() as session:
                 row = await session.get(SecurityEventRecord, event_id)
@@ -756,28 +911,39 @@ class Guard:
         return len(acknowledged)
 
     async def acknowledge_all(self, actor: Actor | None = None, host_id: str | None = None,
-                              *, event_ids: set[str] | None = None) -> tuple[int, int]:
+                              *, event_ids: set[str] | None = None, through: datetime | None = None) -> tuple[int, int]:
         """Erledigt die ausgewählten offenen Ereignisse und zählt erledigte sowie nicht prüfbare Fälle."""
-        done = kept = 0
-        file_snapshots: dict[str, _FileSnapshot | None] = {}
+        done = 0
+        kept: list[str] = []
+        file_snapshots: dict[str, _FileAcknowledgment] = {}
         silent: set[str] = set()  # nach dem ersten Fehlschlag nicht für jedes Ereignis erneut auf den Server warten
-        for event in await self.list_events(limit=1000, host_id=host_id, event_ids=event_ids):
-            if event_ids is None and event["kind"] == "new_port" and any(
-                port.get("container") for port in (event["detail"] or {}).get("ports", [])
-            ):
-                kept += 1
-                continue
-            if event["kind"] == "file_changed" and event["host_id"] in silent:
-                kept += 1
-                continue
-            try:
-                done += await self._acknowledge(event["id"], actor, event_ids, file_snapshots=file_snapshots)
-            except (GuardAmbiguousFiles, GuardUnreadableFiles):
-                kept += 1
-            except GuardUnavailable:
-                kept += 1
-                silent.add(event["host_id"])
-        return done, kept
+        before = None
+        while rows := await self._event_rows(host_id=host_id, event_ids=event_ids, before=before, through=through):
+            before = rows[-1].created_at, rows[-1].id
+            for event in rows:
+                if event_ids is None and event.kind == "new_port" and any(
+                    port.get("container") for port in (event.detail or {}).get("ports", [])
+                ):
+                    kept.append(event.id)
+                    continue
+                if event.kind == "file_changed" and event.host_id in silent:
+                    kept.append(event.id)
+                    continue
+                try:
+                    done += await self._acknowledge(event.id, actor, event_ids, file_snapshots=file_snapshots, through=through)
+                except (GuardAmbiguousFiles, GuardUnreadableFiles, GuardFileChangedAgain, GuardStaleFiles):
+                    kept.append(event.id)
+                except GuardUnavailable:
+                    kept.append(event.id)
+                    silent.add(event.host_id)
+        still_open = 0
+        async with self._ctx.db.session() as session:
+            for start in range(0, len(kept), 500):
+                stmt = select(func.count()).select_from(SecurityEventRecord).where(
+                    SecurityEventRecord.id.in_(kept[start:start + 500]), SecurityEventRecord.acknowledged.is_(False),
+                )
+                still_open += (await session.execute(stmt)).scalar_one()
+        return done, still_open
 
     async def _current_files(self, host_id: str) -> _FileSnapshot | None:
         """Liest den Dateistand zum Bestätigen erneut; `None`, wenn es den Server nicht mehr gibt."""

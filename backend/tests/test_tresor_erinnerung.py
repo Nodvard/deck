@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -59,6 +60,28 @@ def _day(n: int, hour: int = 12) -> datetime:
     return (datetime(local.year, local.month, local.day, hour, tzinfo=BERLIN) + timedelta(days=n)).astimezone(UTC)
 
 
+@pytest.mark.parametrize("days", [14, 3, -1])
+async def test_expiry_delivery_contains_no_vault_details(db_session, monkeypatch, days):
+    secret = await _secret(db_session, "interner-zugang", expires_at=_day(days), owner="internes-modul", description="interne-beschreibung")
+    sent = []
+    deliver = notifications_service.deliver
+
+    async def capture(session, **kwargs):
+        sent.append(kwargs)
+        return await deliver(session, **kwargs)
+
+    monkeypatch.setattr(notifications_service, "deliver", capture)
+    assert (await secret_expiry.run_check(now=NOW))["sent"] == 1
+    assert len(sent) == 1
+    shown = str(sent[0])
+    for hidden in (secret.label, secret.description, secret.owner_ext_id, secret.id,
+                   secret.expires_at.isoformat(), secret.expires_at.astimezone(BERLIN).strftime("%d.%m.%Y"),
+                   "14 Tagen", "3 Tagen"):
+        assert hidden not in shown
+    assert sent[0]["payload"]["path"] == "/settings/vault"
+    assert "Tresor" in sent[0]["body"]
+
+
 def test_stages_count_calendar_days_in_the_dashboard_zone():
     assert secret_expiry.stage_for(_day(15), NOW, BERLIN) is None
     assert secret_expiry.stage_for(_day(14, hour=23), NOW, BERLIN) is secret_expiry.SOON
@@ -73,26 +96,15 @@ def test_stages_count_calendar_days_in_the_dashboard_zone():
     assert secret_expiry.stage_for(late, NOW, BERLIN) is None
 
 
-def test_message_names_the_day_and_the_date_in_the_zone():
-    secret = Secret(label="proxmox-token", description="Token für Proxmox", expires_at=_day(1, hour=0))
-    title, body = secret_expiry.message(secret, secret_expiry.DUE, NOW, BERLIN)
-    assert title == "Zugang läuft bald ab: proxmox-token"
-    assert body == (
-        "„proxmox-token“ läuft morgen ab (am 13.10.2026). "
-        "Bitte vorher einen neuen Zugang erzeugen und im Dashboard ersetzen."
+@pytest.mark.parametrize("stage,title", [
+    (secret_expiry.SOON, "Zugang läuft bald ab"),
+    (secret_expiry.DUE, "Zugang läuft bald ab"),
+    (secret_expiry.EXPIRED, "Zugang abgelaufen"),
+])
+def test_message_points_to_the_vault_without_entry_details(stage, title):
+    assert secret_expiry.message(stage) == (
+        title, "Bitte den Ablauf der Zugänge im Tresor prüfen und betroffene Zugänge ersetzen.",
     )
-
-    secret.expires_at = _day(14)
-    assert "läuft in 14 Tagen ab (am 26.10.2026)" in secret_expiry.message(secret, secret_expiry.SOON, NOW, BERLIN)[1]
-    secret.expires_at = _day(0, hour=23)
-    assert "läuft heute ab" in secret_expiry.message(secret, secret_expiry.DUE, NOW, BERLIN)[1]
-
-    secret.expires_at, secret.description = _day(-2), ""
-    title, body = secret_expiry.message(secret, secret_expiry.EXPIRED, NOW, BERLIN)
-    assert title == "Zugang abgelaufen: proxmox-token"
-    assert body == "„proxmox-token“ ist seit dem 10.10.2026 abgelaufen. Bitte einen neuen Zugang erzeugen und im Dashboard ersetzen."
-    secret.expires_at = NOW - timedelta(minutes=5)
-    assert secret_expiry.message(secret, secret_expiry.EXPIRED, NOW, BERLIN)[1].startswith("„proxmox-token“ ist heute abgelaufen.")
 
 
 @pytest.mark.asyncio
@@ -111,11 +123,11 @@ async def test_each_stage_comes_once_and_far_or_missing_dates_stay_quiet(db_sess
 
     notes = await _notes(db_session)
     assert [(n.severity, n.title) for n in notes] == [
-        ("info", "Zugang läuft bald ab: proxmox-token"),
-        ("warning", "Zugang läuft bald ab: proxmox-token"),
-        ("warning", "Zugang abgelaufen: proxmox-token"),
+        ("info", "Zugang läuft bald ab"),
+        ("warning", "Zugang läuft bald ab"),
+        ("warning", "Zugang abgelaufen"),
     ]
-    assert "in 14 Tagen" in notes[0].body and "in 3 Tagen" in notes[1].body
+    assert all(n.body == "Bitte den Ablauf der Zugänge im Tresor prüfen und betroffene Zugänge ersetzen." for n in notes)
     assert [n.payload["tags"] for n in notes] == [["key"], ["warning", "key"], ["warning", "key"]]
     assert [n.payload["notification_type"] for n in notes] == ["secret.soon", "secret.due", "secret.expired"]
     assert all(n.source_ext_id is None for n in notes)
@@ -132,7 +144,7 @@ async def test_a_missed_window_sends_only_the_most_urgent_stage(db_session):
     assert [n.severity for n in await _notes(db_session)] == ["warning"]  # keine nachgeholte 14-Tage-Meldung
 
     await secret_expiry.run_check(now=NOW + timedelta(days=3))
-    assert [n.title for n in await _notes(db_session)][-1] == "Zugang abgelaufen: proxmox-token"
+    assert [n.title for n in await _notes(db_session)][-1] == "Zugang abgelaufen"
     assert len(await _notes(db_session)) == 2
 
 
@@ -150,7 +162,7 @@ async def test_a_new_expiry_date_starts_the_reminders_again(db_session):
     assert len(await _notes(db_session)) == 1
     await secret_expiry.run_check(now=NOW + timedelta(days=16))
     notes = await _notes(db_session)
-    assert len(notes) == 2 and notes[-1].severity == "info" and "in 14 Tagen" in notes[-1].body
+    assert len(notes) == 2 and notes[-1].severity == "info" and notes[-1].title == "Zugang läuft bald ab"
 
     await db_session.refresh(secret)
     assert secret.secret_metadata["expiry_notice"]["stage"] == "soon"
@@ -195,21 +207,18 @@ async def _bound_secrets(db_session, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_the_notice_names_only_the_entry_and_the_date(db_session, monkeypatch):
+async def test_the_notice_leaves_out_the_entry_and_the_date(db_session, monkeypatch):
     await _bound_secrets(db_session, monkeypatch)
 
     await secret_expiry.run_check(now=NOW)
 
-    notes = {n.title.split(": ", 1)[1]: n for n in await _notes(db_session)}
-    assert set(notes) == {"modul-token", "altes-modul-token", "server-schluessel", "geteilter-schluessel", "frei"}
-    for label, note in notes.items():
-        if label == "geteilter-schluessel":
-            assert note.body == f"„{label}“ ist seit dem 11.10.2026 abgelaufen. Bitte einen neuen Zugang erzeugen und im Dashboard ersetzen."
-        else:
-            assert note.body == (
-                f"„{label}“ läuft morgen ab (am 13.10.2026). "
-                "Bitte vorher einen neuen Zugang erzeugen und im Dashboard ersetzen."
-            )
+    notes = await _notes(db_session)
+    assert len(notes) == 5
+    assert sorted(n.title for n in notes) == ["Zugang abgelaufen", *["Zugang läuft bald ab"] * 4]
+    for note in notes:
+        assert note.body == "Bitte den Ablauf der Zugänge im Tresor prüfen und betroffene Zugänge ersetzen."
+        for hidden in ("modul-token", "server-schluessel", "geteilter-schluessel", "frei", "11.10.2026", "13.10.2026"):
+            assert hidden not in f"{note.title} {note.body} {note.payload}"
 
 
 @pytest.mark.asyncio
@@ -246,7 +255,7 @@ async def test_the_notice_links_to_the_vault_page(db_session, monkeypatch):
 
 
 @pytest.fixture
-async def viewer_headers(client):
+async def notice_accounts(client):
     password = "correct-horse-battery"
 
     async def login(username: str, secret: str) -> dict:
@@ -265,11 +274,16 @@ async def viewer_headers(client):
         headers=owner,
     )
     assert created.status_code in (200, 201), created.text
-    return await login("leser", password)
+    return owner, await login("leser", password)
+
+
+@pytest.fixture
+def viewer_headers(notice_accounts):
+    return notice_accounts[1]
 
 
 @pytest.mark.asyncio
-async def test_a_viewer_reads_only_name_and_date(client, db_session, monkeypatch, viewer_headers):
+async def test_a_viewer_reads_no_vault_details(client, db_session, monkeypatch, viewer_headers):
     await _bound_secrets(db_session, monkeypatch)
     await secret_expiry.run_check(now=NOW)
 
@@ -277,8 +291,8 @@ async def test_a_viewer_reads_only_name_and_date(client, db_session, monkeypatch
 
     assert response.status_code == 200, response.text
     text = response.text
-    assert "modul-token" in text and "13.10.2026" in text
-    for hidden in ("Beschreibung", "Proxmox Modul", "zeta-intern", "Alpha-Anzeige", "Gehört", "/settings/hosts", "/settings/extensions"):
+    assert len(response.json()) == 5 and "Tresor" in text
+    for hidden in ("modul-token", "13.10.2026", "Beschreibung", "Proxmox Modul", "zeta-intern", "Alpha-Anzeige", "Gehört", "/settings/hosts", "/settings/extensions"):
         assert hidden not in text, hidden
 
 
@@ -289,8 +303,8 @@ async def test_a_viewer_reads_only_name_and_date(client, db_session, monkeypatch
 async def test_a_viewer_cannot_read_details_in_old_notices(client, db_session, viewer_headers, kind, read, typed):
     assert (await client.get("/api/v1/secrets", headers=viewer_headers)).status_code == 403
     notes = []
-    for path in (None, "/settings/extensions/proxmox", "/settings/hosts/old-host-id"):
-        payload = {"tags": ["key"] if kind == "secret.soon" else ["warning", "key"]}
+    for path in (None, "/settings/vault", "/settings/extensions/proxmox", "/settings/hosts/old-host-id"):
+        payload = {"tags": ["key"] if kind == "secret.soon" else ["warning", "key"], "secret_id": "alter-zugang"}
         if typed:
             payload["notification_type"] = kind
         if path is not None:
@@ -317,12 +331,71 @@ async def test_a_viewer_cannot_read_details_in_old_notices(client, db_session, v
         assert detail.status_code == 200, detail.text
         assert detail.json() == listed[note.id]
         shown = detail.json()
-        assert shown["title"] == note.title
+        assert shown["title"] == ("Zugang abgelaufen" if kind == "secret.expired" else "Zugang läuft bald ab")
         assert (shown["read_at"] is not None) == read
-        assert shown["payload"] == {**note.payload, "path": "/settings/vault"}
+        assert shown["payload"] == {k: v for k, v in {**note.payload, "path": "/settings/vault"}.items() if k != "secret_id"}
         assert "Tresor" in shown["body"]
-        for hidden in ("Interne Beschreibung", "Proxmox Modul", "interner-server", "/settings/hosts", "/settings/extensions"):
+        for hidden in ("alter-zugang", "13.10.2026", "morgen", "Interne Beschreibung", "Proxmox Modul", "interner-server", "/settings/hosts", "/settings/extensions"):
             assert hidden not in detail.text, hidden
+
+
+@pytest.mark.parametrize("typed", [False, True])
+async def test_old_expiry_titles_stay_out_of_the_start_page(client, db_session, viewer_headers, typed):
+    from nodvard_deck.api.v1 import overview as overview_api
+
+    payload = {"tags": ["warning", "key"], "path": "/settings/vault"}
+    if typed:
+        payload["notification_type"] = "secret.expired"
+    db_session.add(Notification(
+        title="Zugang abgelaufen: interner-zugang", body="Interne Beschreibung", severity="warning", payload=payload,
+    ))
+    await db_session.commit()
+    overview_api.reset_cache()
+    try:
+        response = await client.get("/api/v1/overview", headers=viewer_headers)
+    finally:
+        overview_api.reset_cache()
+    assert response.status_code == 200, response.text
+    assert [item["title"] for item in response.json()["attention"]] == ["Zugang abgelaufen"]
+    assert "interner-zugang" not in response.text
+
+
+@pytest.mark.parametrize("typed", [False, True])
+async def test_deleting_an_old_expiry_notice_records_a_neutral_title(client, db_session, notice_accounts, typed):
+    from nodvard_deck.models import AuditEntry
+
+    owner, _ = notice_accounts
+    note = Notification(
+        title="Zugang läuft bald ab: interner-zugang",
+        body="Bitte Zugang ersetzen.",
+        payload={"tags": ["key"], **({"notification_type": "secret.soon"} if typed else {})},
+    )
+    db_session.add(note)
+    await db_session.commit()
+    response = await client.delete(f"/api/v1/notifications/{note.id}", headers=owner)
+    assert response.status_code == 204, response.text
+    entry = (await db_session.scalars(select(AuditEntry).where(AuditEntry.target_id == note.id))).one()
+    assert entry.action == "notifications.deleted"
+    assert entry.detail["title"] == "Zugang läuft bald ab"
+
+
+async def test_an_old_delete_title_is_neutral_in_the_audit_list_and_export(client, db_session, notice_accounts):
+    from nodvard_deck.services import audit
+
+    owner, viewer = notice_accounts
+    for title in ("Zugang abgelaufen: interner-zugang", "Allgemeine Meldung"):
+        await audit.log(
+            db_session, actor_type="system", actor_id="test", action="notifications.deleted",
+            outcome="success", target_type="notification", detail={"title": title},
+        )
+    await db_session.commit()
+
+    for headers in (viewer, owner):
+        listed = await client.get("/api/v1/audit", headers=headers, params={"action": "notifications.deleted"})
+        exported = await client.get("/api/v1/audit/export", headers=headers, params={"action": "notifications.deleted"})
+        assert listed.status_code == exported.status_code == 200
+        for entries in (listed.json(), [json.loads(line) for line in exported.text.splitlines()]):
+            assert {entry["detail"]["title"] for entry in entries} == {"Zugang abgelaufen", "Allgemeine Meldung"}
 
 
 @pytest.mark.asyncio
@@ -375,7 +448,7 @@ async def test_the_last_hour_of_the_fourteenth_day_is_within_the_window(db_sessi
 
     assert (await secret_expiry.run_check(now=NOW))["sent"] == 1
     (note,) = await _notes(db_session)
-    assert note.title == "Zugang läuft bald ab: proxmox-token" and "in 14 Tagen" in note.body
+    assert (note.title, note.body) == secret_expiry.message(secret_expiry.SOON)
 
 
 @pytest.mark.asyncio
@@ -399,7 +472,8 @@ async def test_a_failing_entry_does_not_stop_the_others_and_is_tried_again(db_se
     real = notifications_service.deliver
 
     async def deliver(session, **kwargs):
-        if "kaputt" in kwargs["title"]:
+        current = await session.get(Secret, broken.id)
+        if current.secret_metadata.get("expiry_notice"):
             raise RuntimeError("Datenbank gesperrt")
         return await real(session, **kwargs)
 
@@ -415,7 +489,7 @@ async def test_a_failing_entry_does_not_stop_the_others_and_is_tried_again(db_se
     monkeypatch.setattr(notifications_service, "deliver", real)
     assert await secret_expiry.run_check(now=NOW + timedelta(hours=1)) == {"checked": 2, "sent": 1, "failed": 0}
     assert sorted(n.title for n in await _notes(db_session)) == [
-        "Zugang läuft bald ab: heil", "Zugang läuft bald ab: kaputt",
+        "Zugang läuft bald ab", "Zugang läuft bald ab",
     ]
 
 
@@ -438,7 +512,7 @@ async def test_an_expired_entry_shows_on_the_start_page(client, db_session):
     finally:
         overview_api.reset_cache()
     assert response.status_code == 200, response.text
-    assert [a["title"] for a in response.json()["attention"]] == ["Zugang abgelaufen: proxmox-token"]
+    assert [a["title"] for a in response.json()["attention"]] == ["Zugang abgelaufen"]
 
 
 @pytest.mark.asyncio

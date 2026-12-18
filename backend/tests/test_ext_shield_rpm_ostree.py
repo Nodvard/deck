@@ -35,14 +35,21 @@ def av(monkeypatch):
 
 
 @pytest.mark.parametrize("marker, expected", [("yes", True), ("no", False), ("", False)])
-async def test_host_status_exposes_rpm_ostree(av, marker, expected):
+@pytest.mark.parametrize("exit_code", [0, 1])
+async def test_host_status_exposes_rpm_ostree(av, marker, expected, exit_code):
     from nodvard_deck_ext_shield.defender import Defender
 
     output = f"@@clam\nnone\n@@lynis\nnone\n@@os\nfedora\n@@rpm_ostree\n{marker}\n@@end\n"
-    run = AsyncMock(return_value=SimpleNamespace(stdout=output))
-    status = await Defender(SimpleNamespace(exec=ReadingExec(ext_id="shield", run=run))).host_status(SimpleNamespace(id="h1"))
-    assert status["reachable"] is True
-    assert status["rpm_ostree"] is expected
+    run = AsyncMock(return_value=SimpleNamespace(stdout=output, exit_code=exit_code))
+    defender = Defender(SimpleNamespace(exec=ReadingExec(ext_id="shield", run=run)))
+    status = await defender.host_status(SimpleNamespace(id="h1"))
+    assert status["reachable"] is (exit_code == 0)
+    if exit_code == 0:
+        assert status["rpm_ostree"] is expected
+    else:
+        assert "rpm_ostree" not in status
+        assert status["error"] == "Virenschutzstatus konnte nicht vollständig gelesen werden."
+    assert ("h1" in defender._status_cache) is (exit_code == 0)
     assert status["clamav_installed"] is False
     assert status["lynis_installed"] is False
     assert "sudo" not in run.call_args.args[1]

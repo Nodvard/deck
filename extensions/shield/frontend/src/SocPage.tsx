@@ -3,14 +3,14 @@
  * Härtung (Lynis) und Container-Wache, alles über `/ext/shield/defender/...`.
  */
 import { styleRef } from "../../../_shared/frontend/src/csp";
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { Badge, Button, Card, EmptyState, Icon, Notice, Page, Stat, buttonClass, inputClass, type Tone } from "../../../_shared/frontend/src/ui";
 import { CARD_BODY, CARD_CELL, CARD_CELL_PLAIN, CARD_HEAD, CARD_ROW, CARD_TABLE } from "../../../_shared/frontend/src/cardTable";
 import { useUnmountSignal } from "../../../_shared/frontend/src/lifecycle";
 import { useUrlParams } from "../../../_shared/frontend/src/location";
-import { describeSchedule } from "../../../_shared/frontend/src/SchedulePicker";
-import { API, HostFilter, ago, call, clock, count, PageActionsContext, proposeAndApprove, track, useActionNotices, useBusyKeys, useForHost, usePageActions, useReloadWhenSettled, when, type ActionResult } from "./api";
+import { describeSchedule } from "../../../_shared/frontend/src/schedule";
+import { API, HostFilter, ago, call, clock, count, PageActionsContext, proposeAndApprove, track, useActionNotices, useBusyKeys, useForHost, usePageActions, when, type ActionResult } from "./api";
 import { deck } from "../../../_shared/frontend/src/deck";
 import { ContainerWatch } from "./ContainerWatch";
 import { EXT_ID } from "./ids";
@@ -21,6 +21,7 @@ import { SecurityChecks } from "./SecurityChecks";
 import { UpdatesTab } from "./UpdatesTab";
 import { WatchTemplates } from "./WatchTemplates";
 import { WeeklyReports } from "./WeeklyReports";
+import { folderExclusionResult, scanMessage, useScanLanguage } from "./scanMessages";
 
 interface ScanRow {
   id: string;
@@ -147,6 +148,7 @@ interface HostRow {
 
 interface Overview {
   hosts: HostRow[];
+  open_findings_by_host?: Record<string, number>;
   summary: {
     hosts: number; hosts_known?: number; protected: number; open_threats: number; quarantined: number; neutralized_total: number;
     findings_30d: number; avg_hardening: number | null; score: number; score_reasons?: string[]; stale_signatures?: number;
@@ -446,6 +448,13 @@ function ScoreRing({ score, reasons = [] }: { score: number; reasons?: string[] 
   );
 }
 
+function openThreatCount(overview: Overview, hostId: string | null): number {
+  if (!hostId) return overview.summary.open_threats;
+  const counts = overview.open_findings_by_host;
+  if (counts && Object.hasOwn(counts, hostId) && typeof counts[hostId] === "number") return counts[hostId];
+  return overview.hosts.find((host) => host.host_id === hostId)?.open_findings ?? 0;
+}
+
 export function SocPage(): JSX.Element {
   const unmountSignal = useUnmountSignal();
   // Reiter und Server-Filter kommen aus der Adresszeile (`?tab=`, `?host=`) und folgen ihr: ein Link auf die schon offene
@@ -457,6 +466,9 @@ export function SocPage(): JSX.Element {
   const reportsTab = tab === "reports";
   const setTab = useCallback((t: Tab) => updateUrl({ tab: t === "overview" ? null : t }), [updateUrl]);
   const [overview, setOverview] = useState<Overview | null>(null);
+  const overviewRequest = useRef(0);
+  const overviewPending = useRef(false);
+  const [findingsRevision, setFindingsRevision] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<PageNotice | null>(null);
   const [briefingBusy, setBriefingBusy] = useState(false);
@@ -469,13 +481,28 @@ export function SocPage(): JSX.Element {
   );
   const canManage = deck().hasPermission("soc.manage");
   const hostFilter = urlParams.get("host") || null;
+  const openThreats = overview ? openThreatCount(overview, hostFilter) : 0;
   const showAllHosts = () => updateUrl({ host: null });
 
-  const loadOverview = useCallback((refresh = false) => {
-    call<Overview>(`${API}/overview${refresh ? "?refresh=true" : ""}`)
-      .then((o) => { setOverview(o); setError(null); })
-      .catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)));
+  const loadOverview = useCallback(async (refresh = false) => {
+    const id = ++overviewRequest.current;
+    overviewPending.current = true;
+    try {
+      const result = await call<Overview>(`${API}/overview${refresh ? "?refresh=true" : ""}`);
+      if (id !== overviewRequest.current) return;
+      setOverview(result);
+      setError(null);
+    } catch (err: unknown) {
+      if (id === overviewRequest.current) setError(errorText(err));
+    } finally {
+      if (id === overviewRequest.current) overviewPending.current = false;
+    }
   }, []);
+
+  const refreshFindings = useCallback(() => {
+    setFindingsRevision((revision) => revision + 1);
+    loadOverview();
+  }, [loadOverview]);
 
   useEffect(() => { if (!reportsTab) loadOverview(); }, [loadOverview, reportsTab]);
 
@@ -499,7 +526,9 @@ export function SocPage(): JSX.Element {
   const auditing = !!overview?.hosts.some((h) => h.auditing);
   useEffect(() => {
     if (reportsTab || (!scanning && !auditing)) return;
-    const t = setInterval(() => loadOverview(), scanning ? 5000 : 15_000);
+    const t = setInterval(() => {
+      if (!overviewPending.current) void loadOverview();
+    }, scanning ? 5000 : 15_000);
     return () => clearInterval(t);
   }, [scanning, auditing, loadOverview, reportsTab]);
 
@@ -622,8 +651,8 @@ export function SocPage(): JSX.Element {
             }`}
           >
             {t.label}
-            {t.id === "quarantine" && overview && overview.summary.open_threats > 0 && (
-              <span className="ml-1.5 rounded-full bg-red-500/80 px-1.5 text-[10px] text-on-accent">{overview.summary.open_threats}</span>
+            {t.id === "quarantine" && openThreats > 0 && (
+              <span className="ml-1.5 rounded-full bg-red-500/80 px-1.5 text-[10px] text-on-accent">{openThreats}</span>
             )}
             {t.id === "updates" && !!side.updates?.security && (
               <span className="ml-1.5 rounded-full bg-red-500/80 px-1.5 text-[10px] text-on-accent" title="Sicherheitsupdates">{side.updates.security}</span>
@@ -654,7 +683,7 @@ export function SocPage(): JSX.Element {
       )}
       {tab === "overview" && !overview && !error && <p className="text-sm text-white/50">Lade …</p>}
       {tab === "scans" && <ScansTab hosts={overview?.hosts ?? []} canManage={canManage} onStarted={() => loadOverview()} />}
-      {tab === "quarantine" && <QuarantineTab canManage={canManage} hosts={overview?.hosts ?? []} onChanged={() => loadOverview()} />}
+      {tab === "quarantine" && <QuarantineTab canManage={canManage} hosts={overview?.hosts ?? []} revision={findingsRevision} onRefresh={refreshFindings} />}
       {tab === "hardening" && <HardeningTab canManage={canManage} hosts={overview?.hosts ?? []} onAudit={(ids) => void (ids === "all" ? confirmAll("audit") : startAudit(ids))} />}
       {tab === "updates" && <UpdatesTab canManage={canManage} />}
       {tab === "guard" && <GuardTab canManage={canManage} />}
@@ -800,9 +829,11 @@ function OverviewTab({
   const s = overview.summary;
   const c = overview.config;
   const hosts = useForHost(overview.hosts);
+  const selectedHost = useContext(HostFilter);
+  const openThreats = openThreatCount(overview, selectedHost);
   const attention = useForHost(overview.attention ?? []);
   const noServers = s.hosts === 0;
-  const step = nextStep(hosts, s.open_threats, canManage, {
+  const step = nextStep(hosts, openThreats, canManage, {
     threats: onOpenThreats, install: onInstall, scan: onScan,
   });
   const realtime = coverageBadge(c.realtime_enabled, "Echtzeit-Wächter", "aktiv", s.protected, s.hosts, ` (alle ${c.watch_interval_min} Min.)`);
@@ -848,10 +879,10 @@ function OverviewTab({
         <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
           <Stat label="Geschützte Server" value={`${s.protected} / ${s.hosts}`} hint="mit Virenscanner (ClamAV)" tone={noServers ? undefined : s.protected < s.hosts ? "warn" : "good"} />
           <button type="button" onClick={onOpenThreats} className="text-left [&>div]:h-full">
-            <Stat label="Offene Bedrohungen" value={s.open_threats} hint={s.open_threats ? "Jetzt prüfen →" : "keine"} tone={s.open_threats ? "bad" : "good"} />
+            <Stat label="Offene Bedrohungen" value={openThreats} hint={openThreats ? "Jetzt prüfen →" : "keine"} tone={openThreats ? "bad" : "good"} />
           </button>
           {/* Eine Zahl je Kachel: Quarantäne und Gelöschtes werden nicht zusammengezählt. */}
-          <Stat label="In Quarantäne" value={s.quarantined} hint={findingsLast30Days(s.findings_30d)} />
+          <Stat label={selectedHost ? "In Quarantäne (alle Server)" : "In Quarantäne"} value={s.quarantined} hint={findingsLast30Days(s.findings_30d)} />
           <Stat label="Härtung (Ø)" value={s.avg_hardening ?? "–"} hint="von 100 · wie sicher die Server eingestellt sind (Lynis)" tone={s.avg_hardening == null ? undefined : s.avg_hardening >= 70 ? "good" : "warn"} />
         </div>
       </div>
@@ -979,6 +1010,7 @@ function OverviewTab({
                             {h.signature_stale === true && <span className="text-amber-300"> · {ageText(h.signature_age_days ?? 0)} alt</span>}
                             {h.signature_stale == null && <span className="text-amber-300"> · Alter unbekannt</span>}
                             {h.freshclam_active === false && <span className="text-amber-300"> · Auto-Update aus</span>}
+                            {h.freshclam_active === true && h.init_system === "openrc" && <span> · Auto-Update läuft</span>}
                             {h.freshclam_active == null && h.init_system === "openrc" && (
                               <span className="text-amber-300"> · Status der Auto-Updates unbekannt</span>
                             )}
@@ -1056,6 +1088,7 @@ function confirmOnAllServers(kind: "deep" | "audit", n: number): Promise<boolean
 }
 
 function ScansTab({ hosts, canManage, onStarted }: { hosts: HostRow[]; canManage: boolean; onStarted: () => void }) {
+  const language = useScanLanguage();
   const [scans, setScans] = useState<ScanRow[] | null>(null);
   const [showWatch, setShowWatch] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
@@ -1156,7 +1189,7 @@ function ScansTab({ hosts, canManage, onStarted }: { hosts: HostRow[]; canManage
                     <span className="ml-auto text-xs text-white/40">{when(s.started_at)} · {s.trigger === "schedule" ? "Zeitplan" : "manuell"}</span>
                   </button>
                   {s.status === "running" && s.progress && <p role="status" className="ml-6 mt-1 text-xs text-white/60">{s.progress}</p>}
-                  {s.error && <p className="ml-6 mt-1 text-xs text-amber-300">{s.error}</p>}
+                  {s.error && <p className="ml-6 mt-1 text-xs text-amber-300">{scanMessage(s.error, language)}</p>}
                   {isOpen && (
                     <div className="ml-6 mt-2 space-y-2">
                       <p className="text-xs text-white/45">Ordner: <span className="font-mono">{s.paths.join(", ")}</span>{s.finished_at ? ` · Dauer ${Math.max(1, Math.round((s.finished_at - s.started_at) / 60))} Min.` : ""}</p>
@@ -1199,6 +1232,13 @@ const MANY_IN_FOLDER = 10;
 
 // So viele Funde liefert die Liste höchstens (Vorgabe im Backend); danach sind alle Zahlen hier nur Untergrenzen.
 const FINDINGS_LIST_LIMIT = 200;
+
+interface FindingsPage {
+  items: Finding[];
+  total: number;
+  next_cursor?: string | null;
+  revision?: string;
+}
 
 interface CrowdedFolder { host_id: string; host_name: string; folder: string; n: number; atLeast: boolean }
 
@@ -1249,49 +1289,95 @@ function crowdedFolders(findings: Finding[], listed: number = findings.length): 
   return crowded.sort((a, b) => b.n - a.n);
 }
 
-function QuarantineTab({ canManage, hosts, onChanged }: { canManage: boolean; hosts: HostRow[]; onChanged: () => void }) {
-  const hostFilter = useContext(HostFilter);
+function QuarantineTab({ canManage, hosts, revision, onRefresh }: { canManage: boolean; hosts: HostRow[]; revision: number; onRefresh: () => void }) {
+  const language = useScanLanguage();
   const page = usePageActions();
   const { keys: { busy }, signal: unmountSignal } = page;
   const [items, setItems] = useState<Finding[] | null>(null);
   const [filter, setFilter] = useState<"active" | "all">("active");
-  const [loadError, setLoadError] = useState<{ message: string; cursor: string | null } | null>(null);
-  const [total, setTotal] = useState<number | null>(null);
+  const [total, setTotal] = useState(0);
+  const [nextOffset, setNextOffset] = useState(0);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [stale, setStale] = useState(false);
+  const loadedRevision = useRef<string>();
+  const pendingPage = useRef(false);
+  const requestedPages = useRef(1);
   const request = useRef(0);
+  const [loadError, setLoadError] = useState<{ message: string; offset: number; cursor: string | null } | null>(null);
+  const host = useContext(HostFilter);
 
-  const loadPage = useCallback(async (cursor: string | null = null) => {
-    const current = ++request.current;
-    const params = new URLSearchParams({ limit: "1000", active_only: String(filter === "active") });
-    if (hostFilter) params.set("host", hostFilter);
-    if (cursor !== null) params.set("cursor", cursor);
+  const load = useCallback(async (offset = 0, cursor: string | null = null, retry = false) => {
+    if (offset && pendingPage.current) return;
+    const id = ++request.current;
+    pendingPage.current = true;
     setLoading(true);
-    setLoadError(null);
+    // Nach Änderungen kann sich die Seitengrenze verschieben. Deshalb folgen wir den neuen Seitenmarken.
+    const append = offset > 0;
+    if (append && !retry) requestedPages.current += 1;
+    const pagesToLoad = append ? 1 : requestedPages.current;
+    const findings: Finding[] = [];
+    let pageOffset = offset;
+    let pageCursor = cursor;
+    let pageTotal = 0;
+    let firstRevision = loadedRevision.current;
+    let changed = false;
+    let more = true;
+    let pages = 0;
     try {
-      const result = await call<{ items: Finding[]; total: number; next_cursor: string | null } | Finding[]>(`${API}/findings/page?${params}`);
-      if (current !== request.current) return;
-      const rows = Array.isArray(result) ? result : result.items;
-      setItems((previous) => cursor !== null ? [...new Map([...(previous ?? []), ...rows].map((row) => [row.id, row])).values()] : rows);
-      setTotal(Array.isArray(result) ? null : result.total);
-      setNextCursor(Array.isArray(result) ? null : result.next_cursor);
-    } catch (err) {
-      if (current === request.current) setLoadError({ message: errorText(err), cursor });
+      for (; pages < pagesToLoad && more; pages++) {
+        const query = new URLSearchParams({ active: String(filter === "active"), offset: String(pageOffset), limit: String(FINDINGS_LIST_LIMIT) });
+        if (pageCursor) query.set("cursor", pageCursor);
+        if (host) query.set("host", host);
+        const result = await call<FindingsPage | Finding[]>(`${API}/findings-page?${query}`);
+        if (id !== request.current) return;
+        const page: FindingsPage = Array.isArray(result) ? { items: result, total: result.length } : result;
+        if (!append && pages === 0) firstRevision = page.revision;
+        if (page.revision !== firstRevision) changed = true;
+        findings.push(...page.items);
+        pageOffset += page.items.length;
+        pageCursor = page.next_cursor ?? null;
+        pageTotal = page.total;
+        more = page.next_cursor === undefined ? pageOffset < pageTotal : pageCursor !== null;
+      }
+      if (!append) requestedPages.current = pages;
+      loadedRevision.current = firstRevision;
+      setStale((previous) => changed || (append && previous));
+      setItems((old) => [...new Map([...(append ? old ?? [] : []), ...findings].map((f) => [f.id, f])).values()]);
+      setNextOffset(pageOffset);
+      setNextCursor(pageCursor);
+      setHasMore(more);
+      setTotal(pageTotal);
+      setLoadError(null);
+    } catch (err: unknown) {
+      if (id === request.current) setLoadError({ message: errorText(err), offset, cursor });
     } finally {
-      if (current === request.current) setLoading(false);
+      if (id === request.current) {
+        pendingPage.current = false;
+        setLoading(false);
+      }
     }
-  }, [hostFilter, filter]);
-  const load = useCallback(() => { void loadPage(); }, [loadPage]);
-  useEffect(() => {
-    setItems(null);
-    setTotal(null);
-    setNextCursor(null);
+  }, [filter, host]);
+  const previousLoad = useRef<typeof load>();
+  useLayoutEffect(() => {
+    if (previousLoad.current !== load) {
+      // Bei einer neuen Auswahl gehören Fundzeilen und Seitenmarken zum alten Filter.
+      previousLoad.current = load;
+      requestedPages.current = 1;
+      setItems(null);
+      setTotal(0);
+      setNextOffset(0);
+      setNextCursor(null);
+      setHasMore(false);
+      setStale(false);
+      setLoadError(null);
+    }
     load();
-    return () => { request.current++; };
-  }, [load]);
-  useReloadWhenSettled(busy, load);
+    return () => { ++request.current; pendingPage.current = false; };
+  }, [load, revision]);
 
-  const hostItems = useForHost(items ?? []);
+  const hostItems = items ?? [];
   const hostRows = useForHost(hosts);
   const visible = useMemo(
     () => hostItems.filter((f) => filter === "all" || f.status === "detected" || f.status === "quarantined"),
@@ -1316,8 +1402,7 @@ function QuarantineTab({ canManage, hosts, onChanged }: { canManage: boolean; ho
       }
       return proposeAndApprove(`${API}/findings/${f.id}/${action}`, {}, "medium", unmountSignal());
     });
-    load();
-    onChanged();
+    onRefresh();
   }
 
   async function excludeFolder(g: CrowdedFolder) {
@@ -1333,10 +1418,10 @@ function QuarantineTab({ canManage, hosts, onChanged }: { canManage: boolean; ho
     }
     g = { ...g, folder, n: hostItems.filter((f) => f.status === "detected" && f.host_id === g.host_id && f.path.startsWith(`${folder}/`)).length };
     const ok = await deck().confirmDialog(
-      `Den Ordner „${g.folder}“ samt Unterordnern auf ALLEN Servern von den Scans ausnehmen und die ${folderCount(g, "offenen Fund", "offenen Funde")} auf ${g.host_name} darin schließen? `
+      `Den Ordner „${g.folder}“ samt Unterordnern auf ALLEN Servern von den Scans ausnehmen? Auf ${g.host_name} gibt es darin ${folderCount(g, "offenen Fund", "offenen Funde")}. `
       + "Der Ordner wird dann nirgends mehr geprüft, auch nicht vom Echtzeit-Wächter (der übernimmt es erst, wenn er neu eingeschaltet wird). "
-      + "Offene Funde in diesem Ordner werden auf allen Servern geschlossen. Entfernst du den Ausschluss unter Einstellungen, „Ausgenommene Ordner“, "
-      + "erscheinen sie sofort wieder als offen, ohne neuen Scan.",
+      + "Funde mit bestätigten Pfaden werden geschlossen. Ungeprüfte Funde bleiben offen. "
+      + "Entfernst du den Ausschluss unter Einstellungen, „Ausgenommene Ordner“, werden dadurch geschlossene Funde wieder geöffnet, sofern keine andere Ausnahme greift.",
       { danger: true, confirmLabel: "Ordner ausnehmen" },
     );
     if (!ok) return;
@@ -1346,11 +1431,10 @@ function QuarantineTab({ canManage, hosts, onChanged }: { canManage: boolean; ho
     );
     if (!sure) return;
     await track(page, `exclude:${g.host_id}:${g.folder}`, `„${g.folder}“`, "Der Ordner wird ausgenommen …", async (): Promise<ActionResult> => {
-      const done = await call<{ closed: number }>(`${API}/findings/exclude-folder`, { method: "POST", body: JSON.stringify({ host_id: g.host_id, folder: g.folder, all_servers: true }) });
-      return { kind: "ok", text: `ausgenommen, ${count(done.closed, "Fund", "Funde")} geschlossen.` };
+      const done = await call<{ closed: number; unchecked: number }>(`${API}/findings/exclude-folder`, { method: "POST", body: JSON.stringify({ host_id: g.host_id, folder: g.folder, all_servers: true }) });
+      return folderExclusionResult(done.closed, done.unchecked);
     });
-    load();
-    onChanged();
+    onRefresh();
   }
 
   async function reopenFolder(folder: string, hostId: string, hostName: string) {
@@ -1364,8 +1448,7 @@ function QuarantineTab({ canManage, hosts, onChanged }: { canManage: boolean; ho
       const done = await call<{ reopened: number }>(`${API}/findings/reopen-folder`, { method: "POST", body: JSON.stringify({ host_id: hostId, folder }) });
       return { kind: "ok", text: `${count(done.reopened, "Fund", "Funde")} wieder offen.` };
     });
-    load();
-    onChanged();
+    onRefresh();
   }
 
   async function setPentestFolders(host: HostRow, enabled: boolean) {
@@ -1378,8 +1461,7 @@ function QuarantineTab({ canManage, hosts, onChanged }: { canManage: boolean; ho
       const done = await call<{ changed: number }>(`${API}/findings/pentest-folders`, { method: "POST", body: JSON.stringify({ host_id: host.host_id, os_id: host.os_id ?? "", enabled }) });
       return { kind: "ok", text: `${count(done.changed, "Fund", "Funde")} ${enabled ? "geschlossen" : "wieder geöffnet"}.` };
     });
-    load();
-    onChanged();
+    onRefresh();
   }
 
   async function switchRealtime(host: HostRow, enable: boolean) {
@@ -1391,7 +1473,7 @@ function QuarantineTab({ canManage, hosts, onChanged }: { canManage: boolean; ho
     await track(page, `realtime:${host.host_id}`, host.host_name, "Der Viren-Wächter wird umgestellt …", () =>
       proposeAndApprove(`${API}/realtime/${encodeURIComponent(host.host_id)}`, { enable }, "medium", unmountSignal()),
     );
-    onChanged();
+    onRefresh();
   }
 
   async function resetRealtimeBinding(host: HostRow, changedAt: string | null) {
@@ -1407,22 +1489,13 @@ function QuarantineTab({ canManage, hosts, onChanged }: { canManage: boolean; ho
       });
       return { kind: "ok", text: "Die Wächter-Bindung wurde gelöst." };
     });
-    onChanged();
+    onRefresh();
   }
 
-  const failed = loadError ? <LoadError
-    what={loadError.cursor === null ? "Die Liste der Funde" : "Die nächste Seite der Fundliste"}
-    error={loadError.message}
-    onRetry={() => void loadPage(loadError.cursor)}
-  /> : null;
-  if (!items) return failed ?? <p className="text-sm text-white/50">Lade …</p>;
-  if (failed && loadError?.cursor === null) {
-    return <>{failed}{items.length > 0 && <p className="text-xs text-white/45">Zuletzt geladener Stand: {count(items.length, "Eintrag", "Einträge")}.</p>}</>;
-  }
   const mayExecute = canManage && deck().hasPermission("hosts.execute");
   const maySwitchRealtime = mayExecute;
-  const mayExclude = mayExecute && deck().hasPermission("extensions.manage");
-  const crowded = mayExclude ? crowdedFolders(hostItems, items.length) : [];
+  const mayExclude = maySwitchRealtime && deck().hasPermission("extensions.manage");
+  const crowded = mayExclude && items && !loadError ? crowdedFolders(items, total) : [];
   const reopenShown = new Set<string>();
   const findingFolder = (f: Finding) => f.path.slice(0, f.path.lastIndexOf("/"));
   // Der Sammel-Knopf steht nur beim ersten sichtbaren Fund je Ordner und Server.
@@ -1434,12 +1507,6 @@ function QuarantineTab({ canManage, hosts, onChanged }: { canManage: boolean; ho
     reopenShown.add(key);
     return true;
   };
-  const filterSelect = (
-    <select aria-label="Filter" value={filter} onChange={(e) => setFilter(e.target.value as typeof filter)} className={`${inputClass} w-auto py-1 text-xs`}>
-      <option value="active">Offen &amp; in Quarantäne</option>
-      <option value="all">Alle, inkl. erledigt</option>
-    </select>
-  );
   return (
     <>
       {hostRows.filter((h) => h.pentest_system || h.pentest_tools_excluded || h.realtime_configured).map((host) => {
@@ -1479,69 +1546,92 @@ function QuarantineTab({ canManage, hosts, onChanged }: { canManage: boolean; ho
             Prüfe vorher, ob die Dateien wirklich harmlos sind: Auch ein echter Befall kann viele Funde in einem Ordner haben.
           </p>
           <div className="mt-2">
-            <Button small disabled={busy.has(`exclude:${g.host_id}:${g.folder}`)} onClick={() => void excludeFolder(g)}>Ordner ausnehmen und Funde schließen</Button>
+            <Button small disabled={busy.has(`exclude:${g.host_id}:${g.folder}`)} onClick={() => void excludeFolder(g)}>Diesen Ordner ausnehmen</Button>
           </div>
         </Card>
       ))}
-      {items.length === 0 ? (
-        <>
-          <div className="mb-3 flex justify-end">{filterSelect}</div>
-          <EmptyState icon="package" title="Keine Funde" text="Für diesen Filter sind keine Funde vorhanden." />
-        </>
-      ) : <Card
+      <Card
         title="Funde & Quarantäne"
         description="Dateien in Quarantäne sind unlesbar und nicht ausführbar (Rechte 000) im Tresor auf dem Server, auf dem sie gefunden wurden."
         padded={false}
-        actions={filterSelect}
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <select aria-label="Filter" value={filter} onChange={(e) => setFilter(e.target.value as typeof filter)} className={`${inputClass} w-auto py-1 text-xs`}>
+              <option value="active">Offen &amp; in Quarantäne</option>
+              <option value="all">Alle, inkl. erledigt</option>
+            </select>
+            <Button small disabled={loading} onClick={onRefresh}>Liste aktualisieren</Button>
+          </div>
+        }
       >
-        {failed && <div className="px-5 pt-3">{failed}</div>}
-        {nextCursor !== null && <div className="flex items-center justify-between gap-3 px-5 py-3 text-sm" role="status">
-          <span>{items.length.toLocaleString("de-DE")}{total !== null && total > items.length ? ` von ${total.toLocaleString("de-DE")}` : ""} angezeigt</span>
-          {!failed && <Button small disabled={loading} onClick={() => void loadPage(nextCursor)}>{loading ? "Lade …" : "Weitere Funde laden"}</Button>}
-        </div>}
-        <ul className="divide-y divide-white/[0.05]" data-testid="findings">
-          {visible.length === 0 && <li className="px-5 py-6 text-sm text-white/50">Nichts offen.</li>}
-          {visible.map((f) => {
-            const st = FINDING_STATUS[f.status] ?? { label: f.status, tone: "neutral" as Tone };
-            const running = FINDING_ACTIONS.find((a) => busy.has(findingKey(f.id, a)));
-            const label = (action: FindingAction, text: string) => (running === action ? FINDING_RUNNING_LABEL[action] : text);
-            return (
-              <li key={f.id} className="flex flex-wrap items-center gap-3 px-5 py-3 text-sm">
-                <div className="min-w-0 flex-[1_1_14rem]" data-testid={`finding-text-${f.id}`}>
-                  <p className="flex flex-wrap items-center gap-2">
-                    <Badge tone={st.tone}>{st.label}</Badge>
-                    <span className="font-medium text-red-200">{f.signature}</span>
-                  </p>
-                  <p className="mt-0.5 truncate font-mono text-xs text-white/70">{f.host_name}: {f.path}</p>
-                  <p className="text-xs text-white/40">gefunden {when(f.detected_at)}{f.status_changed_at ? ` · geändert ${when(f.status_changed_at)}` : ""}</p>
-                  {f.note && <p className="break-words text-xs text-amber-300">{f.note}</p>}
-                  {reopenFolderOffer(f) && (
-                    <p className="mt-1"><Button small disabled={busy.has(`reopen-folder:${f.host_id}:${excludedFolder(f)}`)} onClick={() => void reopenFolder(excludedFolder(f)!, f.host_id, f.host_name)}>Alle Funde dieses Ordners wieder beachten</Button></p>
-                  )}
-                </div>
-                {canManage && (
-                  <div className="flex gap-1">
-                    {f.status === "detected" && mayExclude && isExcludableFolder(findingFolder(f)) && (
-                      <Button small disabled={busy.has(`exclude:${f.host_id}:${findingFolder(f)}`)} onClick={() => void excludeFolder({
-                        host_id: f.host_id,
-                        host_name: f.host_name,
-                        folder: findingFolder(f),
-                        n: hostItems.filter((item) => item.status === "detected" && item.host_id === f.host_id && item.path.startsWith(`${findingFolder(f)}/`)).length,
-                        atLeast: items.length >= FINDINGS_LIST_LIMIT,
-                      })}>Ordner ausnehmen</Button>
+        {loadError && (
+          <div className="px-5 py-4">
+            <LoadError what="Die Liste der Funde" error={loadError.message} onRetry={() => load(loadError.offset, loadError.cursor, true)} />
+            {loadError.offset === 0 && !!items?.length && <p className="text-xs text-white/45">Zuletzt geladener Stand: {count(items.length, "Eintrag", "Einträge")}.</p>}
+          </div>
+        )}
+        {!items && !loadError && <p className="px-5 py-4 text-sm text-white/50">Lade …</p>}
+        {items && (!loadError || loadError.offset > 0) && (
+          <>
+            <p className="px-5 py-2 text-xs text-white/50">{stale || items.length > total
+              ? `${items.length.toLocaleString("de-DE")} geladen · aktuell ${total.toLocaleString("de-DE")} Funde`
+              : `${items.length.toLocaleString("de-DE")} von ${total.toLocaleString("de-DE")} angezeigt`}</p>
+            <ul className="divide-y divide-white/[0.05]" data-testid="findings">
+              {visible.length === 0 && <li className="px-5 py-6 text-sm text-white/50">
+                {total > 0 ? "Es sind Funde vorhanden, aber diese Seite konnte keinen davon anzeigen. Lade die Liste erneut."
+                  : filter === "active" ? "Keine offenen Funde und keine Dateien in Quarantäne. Erledigte Funde findest du unter „Alle, inkl. erledigt“."
+                  : "Keine Funde vorhanden."}
+              </li>}
+              {visible.map((f) => {
+                const st = FINDING_STATUS[f.status] ?? { label: f.status, tone: "neutral" as Tone };
+                const running = FINDING_ACTIONS.find((a) => busy.has(findingKey(f.id, a)));
+                const label = (action: FindingAction, text: string) => (running === action ? FINDING_RUNNING_LABEL[action] : text);
+                return (
+                  <li key={f.id} className="flex flex-wrap items-center gap-3 px-5 py-3 text-sm">
+                    <div className="min-w-0 flex-[1_1_14rem]" data-testid={`finding-text-${f.id}`}>
+                      <p className="flex flex-wrap items-center gap-2">
+                        <Badge tone={st.tone}>{st.label}</Badge>
+                        <span className="font-medium text-red-200">{f.signature}</span>
+                      </p>
+                      <p className="mt-0.5 truncate font-mono text-xs text-white/70">{f.host_name}: {f.path}</p>
+                      <p className="text-xs text-white/40">gefunden {when(f.detected_at)}{f.status_changed_at ? ` · geändert ${when(f.status_changed_at)}` : ""}</p>
+                      {f.note && <p className="break-words text-xs text-amber-300">{scanMessage(f.note, language)}</p>}
+                      {reopenFolderOffer(f) && (
+                        <p className="mt-1"><Button small disabled={busy.has(`reopen-folder:${f.host_id}:${excludedFolder(f)}`)} onClick={() => void reopenFolder(excludedFolder(f)!, f.host_id, f.host_name)}>Alle Funde dieses Ordners wieder beachten</Button></p>
+                      )}
+                    </div>
+                    {canManage && (
+                      <div className="flex gap-1">
+                        {f.status === "detected" && mayExclude && isExcludableFolder(findingFolder(f)) && (
+                          <Button small disabled={busy.has(`exclude:${f.host_id}:${findingFolder(f)}`)} onClick={() => void excludeFolder({
+                            host_id: f.host_id,
+                            host_name: f.host_name,
+                            folder: findingFolder(f),
+                            n: hostItems.filter((item) => item.status === "detected" && item.host_id === f.host_id && item.path.startsWith(`${findingFolder(f)}/`)).length,
+                            atLeast: items.length >= FINDINGS_LIST_LIMIT,
+                          })}>Ordner ausnehmen</Button>
+                        )}
+                        {f.status === "detected" && mayExecute && <Button small variant="primary" disabled={!!running} onClick={() => void act(f, "quarantine")}>{label("quarantine", "In Quarantäne")}</Button>}
+                        {f.status === "detected" && <Button small variant="ghost" disabled={!!running} onClick={() => void act(f, "ignore")}>{label("ignore", "Ignorieren")}</Button>}
+                        {f.status === "quarantined" && mayExecute && <Button small disabled={!!running} onClick={() => void act(f, "restore")}>{label("restore", "Wiederherstellen")}</Button>}
+                        {f.status === "quarantined" && mayExecute && <Button small variant="danger" disabled={!!running} onClick={() => void act(f, "delete")}>{label("delete", "Endgültig löschen")}</Button>}
+                        {(f.status === "ignored" || f.status === "restored") && <Button small variant="ghost" disabled={!!running} onClick={() => void act(f, "reopen")}>{label("reopen", "Wieder beachten")}</Button>}
+                      </div>
                     )}
-                    {f.status === "detected" && mayExecute && <Button small variant="primary" disabled={!!running} onClick={() => void act(f, "quarantine")}>{label("quarantine", "In Quarantäne")}</Button>}
-                    {f.status === "detected" && <Button small variant="ghost" disabled={!!running} onClick={() => void act(f, "ignore")}>{label("ignore", "Ignorieren")}</Button>}
-                    {f.status === "quarantined" && mayExecute && <Button small disabled={!!running} onClick={() => void act(f, "restore")}>{label("restore", "Wiederherstellen")}</Button>}
-                    {f.status === "quarantined" && mayExecute && <Button small variant="danger" disabled={!!running} onClick={() => void act(f, "delete")}>{label("delete", "Endgültig löschen")}</Button>}
-                    {(f.status === "ignored" || f.status === "restored") && <Button small variant="ghost" disabled={!!running} onClick={() => void act(f, "reopen")}>{label("reopen", "Wieder beachten")}</Button>}
-                  </div>
-                )}
-              </li>
-            );
-          })}
-        </ul>
-      </Card>}
+                  </li>
+                );
+              })}
+            </ul>
+            {hasMore && !loadError && <div className="px-5 py-3"><Button small disabled={loading} onClick={() => load(nextOffset, nextCursor)}>Ältere anzeigen</Button></div>}
+            {(stale || (!hasMore && items.length < total)) && (
+              <div className="flex flex-wrap items-center gap-2 px-5 py-3">
+                <p className="text-sm text-white/55" role="status">{stale ? "Die Liste kann veraltet sein." : "Die Liste ist unvollständig."}</p>
+                <Button small disabled={loading} onClick={onRefresh}>Liste aktualisieren</Button>
+              </div>
+            )}
+          </>
+        )}
+      </Card>
     </>
   );
 }

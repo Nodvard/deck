@@ -22,6 +22,7 @@ import { StackStopDialog } from "./StackStopDialog";
 
 interface StackContainer { name: string; service: string | null; state: string; status: string }
 interface Changes { changed: string[]; added: string[]; removed: string[] }
+type StackChecks = Record<string, Pick<StackOut, "changes" | "changed" | "check_error">>;
 export interface StackOut {
   project: string;
   state: "running" | "partial" | "stopped";
@@ -351,17 +352,24 @@ function PortainerPanel({ hostId, project, onDone }: { hostId: string; project: 
   );
 }
 
+interface VolumeBackupPlan {
+  volumes: Record<string, number | null>;
+  free_bytes: number | null;
+  folder: string | null;
+  error: string | null;
+}
+
 interface UpdatePlan {
   services: {
     service: string; container: string; image: string; status: string | null; reason: string | null; data_store: boolean; backup: boolean;
-    stopped?: boolean; mixed?: boolean; backup_at?: string | null; volumes?: string[];
+    image_key?: string; stopped?: boolean; mixed?: boolean; backup_at?: string | null; volumes?: string[];
   }[];
   updates: string[];
   data_store: boolean;
   rollback: string[];
   unapplied?: string[];
   unapplied_error?: string | null;
-  volume_backup?: { volumes: Record<string, number | null>; free_bytes: number | null; folder: string | null; error: string | null } | null;
+  volume_backup?: VolumeBackupPlan | null;
 }
 
 const IMAGE_STATUS: Record<string, string> = {
@@ -370,8 +378,10 @@ const IMAGE_STATUS: Record<string, string> = {
 
 /** Die gewählten Dienste und alle, die denselben Image-Namen nutzen: Ein Update verschiebt den Namen für alle zugleich. */
 function withSharers(plan: UpdatePlan, services: string[]): string[] {
-  const images = new Set(plan.services.filter((s) => services.includes(s.service)).map((s) => s.image));
-  return [...services, ...plan.services.filter((s) => !services.includes(s.service) && images.has(s.image)).map((s) => s.service)];
+  const selected = new Set(services);
+  const images = new Set(plan.services.filter((s) => selected.has(s.service)).map((s) => s.image_key ?? s.image));
+  const sharers = plan.services.filter((s) => !selected.has(s.service) && images.has(s.image_key ?? s.image));
+  return [...services, ...sharers.map((s) => s.service).sort()];
 }
 
 function backupDate(plan: UpdatePlan): string | null {
@@ -387,12 +397,18 @@ function UpdatePanel({ hostId, project, onDone, onPull, busyAction }: {
   const [error, setError] = useState<string | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   const [chosen, setChosen] = useState<string[]>([]);
+  const [backupPreview, setBackupPreview] = useState<{ selection: string; plan?: VolumeBackupPlan; error?: string } | null>(null);
   const [saveVolumes, setSaveVolumes] = useState(false);
   const [sending, setSending] = useState(false);
   const busy = sending || busyAction !== null;
   const pulling = busyAction === `${project}:pull`;
   const [reload, setReload] = useState(0);
   const base = `/ext/docker/hosts/${encodeURIComponent(hostId)}/stacks/${encodeURIComponent(project)}`;
+  const together = plan ? withSharers(plan, chosen) : [];
+  const selectedServices = new Set(together);
+  const volumes = [...new Set(plan?.services.filter((s) => selectedServices.has(s.service)).flatMap((s) => s.volumes ?? []))].sort();
+  const backupSelection = plan && chosen.length !== plan.updates.length && volumes.length > 0
+    ? JSON.stringify({ services: [...chosen].sort() }) : null;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -408,14 +424,31 @@ function UpdatePanel({ hostId, project, onDone, onPull, busyAction }: {
     return () => controller.abort();
   }, [base, reload]);
 
-  async function send(path: "update" | "rollback", services: string[], question: string, label: string, backup = false) {
+  useEffect(() => {
+    setBackupPreview(null);
+    if (!backupSelection) return;
+    const controller = new AbortController();
+    fetchJson<VolumeBackupPlan>(`${base}/update/volume-backup`, {
+      method: "POST", headers: JSON_HEADERS, body: backupSelection, signal: controller.signal,
+    })
+      .then((body) => {
+        if (!controller.signal.aborted) setBackupPreview({ selection: backupSelection, plan: body });
+      })
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted) setBackupPreview({ selection: backupSelection, error: errorMessage(err) });
+      });
+    return () => controller.abort();
+  }, [base, backupSelection]);
+
+  async function send(path: "update" | "rollback", services: string[], expectedServices: string[], question: string, label: string, backup = false) {
     if (!(await deck().confirmDialog(question, { confirmLabel: label }))) return;
     setSending(true);
     setFailed(null);
     let submitted = false;
     try {
       const proposal = await fetchJson<ActionState>(`${base}/${path}`, {
-        method: "POST", headers: JSON_HEADERS, body: JSON.stringify(path === "update" ? { services, backup } : { services }),
+        method: "POST", headers: JSON_HEADERS,
+        body: JSON.stringify({ services, expected_services: expectedServices, ...(path === "update" ? { backup } : {}) }),
       });
       submitted = true;
       const run = await settleAction(proposal);
@@ -442,7 +475,6 @@ function UpdatePanel({ hostId, project, onDone, onPull, busyAction }: {
   );
   if (error) return <div className="flex flex-col gap-2">{pull}<LoadError what="Die Übersicht" error={error} onRetry={() => setReload((n) => n + 1)} compact /></div>;
   if (!plan) return <div className="flex flex-col gap-2">{pull}<p className="text-xs opacity-60">Lade die Übersicht …</p></div>;
-  const together = withSharers(plan, chosen);
   const sharers = together.filter((s) => !chosen.includes(s));
   const stored = plan.services.filter((s) => together.includes(s.service) && s.data_store).map((s) => s.service);
   const unapplied = plan.unapplied ?? [];
@@ -451,8 +483,10 @@ function UpdatePanel({ hostId, project, onDone, onPull, busyAction }: {
   const checkError = plan.unapplied_error ?? null;
   const since = backupDate(plan);
   const pause = "Die gewählten Dienste werden neu erstellt und sind dabei kurz nicht erreichbar.";
-  const volumePlan = plan.volume_backup;
-  const volumes = [...new Set(plan.services.filter((s) => together.includes(s.service)).flatMap((s) => s.volumes ?? []))].sort();
+  const preview = backupPreview?.selection === backupSelection ? backupPreview : null;
+  const volumePlan = backupSelection ? preview?.plan : plan.volume_backup;
+  const backupError = preview?.error ?? volumePlan?.error;
+  const backupLoading = backupSelection !== null && !preview;
   const sizes = volumes.map((v) => volumePlan?.volumes[v]);
   const size = sizes.every((v) => v != null) ? formatBytes(sizes.reduce<number>((sum, v) => sum + (v ?? 0), 0)) : "Größe unbekannt";
   const canSave = !!volumePlan && !volumePlan.error && volumes.length > 0;
@@ -508,7 +542,8 @@ function UpdatePanel({ hostId, project, onDone, onPull, busyAction }: {
               Volumes vorher sichern ({volumes.join(", ")}: {size}{volumePlan?.free_bytes != null ? `, frei ${formatBytes(volumePlan.free_bytes)}` : ""})
             </span>
           </label>
-          {volumePlan?.error ? <p className="opacity-70">{volumePlan.error}</p> : (
+          {backupLoading ? <p className="opacity-70">Prüfe die Sicherung für diese Auswahl …</p> :
+            backupError ? <p className="opacity-70">{backupError}</p> : (
             <p className="opacity-70">
               Die Dienste sind während der Sicherung gestoppt. Die Archive kommen nach {volumePlan?.folder ?? "…"}; nur sie bringen auch Daten zurück,
               die die neue Version umbaut.
@@ -520,15 +555,15 @@ function UpdatePanel({ hostId, project, onDone, onPull, busyAction }: {
       {failed && <p className="break-words text-red-400" role="alert">{failed}</p>}
       <div className="flex flex-wrap gap-1.5">
         {plan.updates.length > 0 && (
-          <Button small variant="primary" disabled={busy || chosen.length === 0 || blockedUpdate.length > 0 || checkError !== null}
-            onClick={() => void send("update", chosen, `Stack „${project}“ aktualisieren (${together.join(", ")})? ${pause}${
+          <Button small variant="primary" disabled={busy || chosen.length === 0 || blockedUpdate.length > 0 || checkError !== null || (saveVolumes && backupLoading)}
+            onClick={() => void send("update", chosen, together, `Stack „${project}“ aktualisieren (${together.join(", ")})? ${pause}${
               withBackup ? " Vorher werden die Volumes gesichert; die Dienste sind dabei gestoppt." : ""}`, "Aktualisieren", withBackup)}>
             {busy ? "…" : "Jetzt aktualisieren"}
           </Button>
         )}
         {plan.rollback.length > 0 && (
           <Button small disabled={busy || blockedBack.length > 0 || checkError !== null}
-            onClick={() => void send("rollback", plan.rollback, `${plan.rollback.join(", ")} von „${project}“ auf die Version vor dem letzten Update zurücksetzen? ${pause} Daten, die die neue Version schon umgebaut hat, bleiben so.`, "Zurücksetzen")}>
+            onClick={() => void send("rollback", plan.rollback, plan.rollback, `${plan.rollback.join(", ")} von „${project}“ auf die Version vor dem letzten Update zurücksetzen? ${pause} Daten, die die neue Version schon umgebaut hat, bleiben so.`, "Zurücksetzen")}>
             Zurück zur vorigen Version ({plan.rollback.join(", ")}{since ? `, Sicherung vom ${since}` : ""})
           </Button>
         )}
@@ -562,6 +597,7 @@ function usageText(usage: Usage | undefined, measured: boolean, running: number)
 export function StackList({ hostId }: { hostId: string }): JSX.Element {
   const [stacks, setStacks] = useState<StackOut[] | null>(null);
   const [checkError, setCheckError] = useState<string | null>(null);
+  const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [usage, setUsage] = useState<Record<string, Usage>>({});
   const [measured, setMeasured] = useState(false);
@@ -577,13 +613,47 @@ export function StackList({ hostId }: { hostId: string }): JSX.Element {
     const controller = new AbortController();
     const base = `/ext/docker/hosts/${encodeURIComponent(hostId)}/stacks`;
     setStacks(null);
+    setCheckError(null);
+    setChecking(false);
     setError(null);
     setMeasured(false);
-    fetchJson<{ stacks: StackOut[]; check_error: string | null }>(base, { signal: controller.signal })
+
+    async function loadChecks(missing: Set<string>) {
+      setChecking(true);
+      let after: string | null = null;
+      try {
+        do {
+          const query: string = after === null ? "" : `?after=${encodeURIComponent(after)}`;
+          const body = await fetchJson<{ checks: StackChecks; check_error: string | null; next_after: string | null }>(
+            `${base}/checks${query}`, { signal: controller.signal },
+          );
+          if (controller.signal.aborted) return;
+          for (const project of Object.keys(body.checks)) missing.delete(project);
+          setStacks((current) => current?.map((stack) => Object.hasOwn(body.checks, stack.project)
+            ? { ...stack, ...body.checks[stack.project] } : stack) ?? null);
+          if (body.check_error) setCheckError((previous) => previous ?? body.check_error);
+          after = body.next_after;
+        } while (after !== null);
+      } catch (err) {
+        if (!controller.signal.aborted) setCheckError(errorMessage(err));
+      } finally {
+        if (!controller.signal.aborted) {
+          setStacks((current) => current?.map((stack) => missing.has(stack.project)
+            ? { ...stack, check_error: "Nicht geprüft: Für diesen Stack kam kein Prüfergebnis zurück." } : stack) ?? null);
+          setChecking(false);
+        }
+      }
+    }
+
+    fetchJson<{ stacks: StackOut[]; check_error: string | null }>(`${base}?check=false`, { signal: controller.signal })
       .then((body) => {
         if (controller.signal.aborted) return;
         setStacks(body.stacks);
         setCheckError(body.check_error);
+        const missing = new Set(body.stacks
+          .filter((stack) => stack.source === "compose" && stack.total > 0 && stack.changed === null && !stack.check_error)
+          .map((stack) => stack.project));
+        if (missing.size > 0) void loadChecks(missing);
       })
       .catch((err: unknown) => { if (!controller.signal.aborted) setError(errorMessage(err)); });
     fetchJson<{ usage: Record<string, Usage> }>(`${base}/usage`, { signal: controller.signal })
@@ -660,6 +730,7 @@ export function StackList({ hostId }: { hostId: string }): JSX.Element {
         <div className="mb-2"><Button small onClick={() => setCreating(true)}>Neuer Stack</Button></div>
       )}
       {checkError && <p className="mb-2 text-xs text-amber-300">Ob Dateien seit dem letzten Start geändert wurden, ließ sich nicht prüfen: {checkError}</p>}
+      {checking && <p className="mb-2 text-xs opacity-70">Prüfe Compose-Dateien auf Änderungen …</p>}
       {stacks.length === 0 && <p className="text-sm opacity-70">Auf diesem Server läuft kein Compose-Projekt.</p>}
       <ul className={CARD_LIST}>
         {stacks.map((stack) => {

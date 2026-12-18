@@ -64,7 +64,7 @@ afterEach(() => {
 });
 
 function renderCard(
-  items: unknown[],
+  items: unknown[] | null,
   onRows: (rows: number) => void,
   { widget = WIDGET, draggable = false, fixedRows = null, edit }: { widget?: WidgetOut; draggable?: boolean; fixedRows?: number | null; edit?: ReactNode } = {},
 ) {
@@ -75,7 +75,9 @@ function renderCard(
         { ext_id: "npm", path: "/proxy", title: "NPM", icon: null, nav_section: "x", nav_order: 1, show_in_nav: true, permissions: [], component: "X" },
       ]), { status: 200 });
     }
-    if (url.endsWith(`/api/v1/ext/npm/${widget.data_endpoint}`)) return new Response(JSON.stringify({ data: items, meta: {} }), { status: 200 });
+    if (url.endsWith(`/api/v1/ext/npm/${widget.data_endpoint}`)) {
+      return Response.json(items === null ? null : { data: items, meta: {} });
+    }
     throw new Error(`Unerwarteter Fetch: ${url}`);
   }));
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -156,6 +158,13 @@ describe("WidgetCard: gewählte Größe", () => {
     expect(screen.queryByTestId("widget-more")).not.toBeInTheDocument();
     await waitFor(() => expect(onRows).toHaveBeenLastCalledWith(5));
   });
+});
+
+it("meldet eine leere Modulantwort und misst die Fehlermeldung", async () => {
+  const onRows = vi.fn();
+  renderCard(null, onRows);
+  expect(await screen.findByText("Fehler im Modul: Die Antwort enthält keine Daten.")).toBeInTheDocument();
+  await waitFor(() => expect(onRows).toHaveBeenCalled());
 });
 
 describe("WidgetCard: Bearbeiten", () => {

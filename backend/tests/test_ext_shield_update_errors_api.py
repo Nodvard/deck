@@ -33,7 +33,8 @@ def shield_api(monkeypatch):
 @pytest.mark.parametrize("mode", ["all", "security"])
 def test_failed_check_skips_bulk_proposals(shield_api, kind, count, message, mode):
     class Updates:
-        async def overview(self):
+        async def overview(self, *, show_output):
+            assert show_output is True
             return {"hosts": [{
                 "host_id": "h1", "host_name": "Server", "busy": None,
                 "status": {"manager": "apt", "count": count, "security_count": count,
@@ -69,7 +70,8 @@ def test_failed_check_skips_bulk_proposals(shield_api, kind, count, message, mod
 @pytest.mark.parametrize("checked", [0, 1])
 def test_security_widget_shows_failed_update_checks(shield_api, checked):
     class Updates:
-        async def overview(self):
+        async def overview(self, *, show_output):
+            assert show_output is False
             return {"summary": {
                 "checked": checked, "hosts": checked + 1, "up_to_date": checked,
                 "packages": 0, "security": 0, "reboot": 0, "errors": 1,

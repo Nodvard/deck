@@ -112,6 +112,11 @@ async def test_unknown_ticket_is_rejected(running_app):
 
 @pytest.mark.asyncio
 async def test_ticket_is_single_use(running_app, db_session, test_settings):
+    import json
+
+    import websockets
+    from websockets.exceptions import ConnectionClosed
+
     http_base, ws_base = running_app
     host = await hosts_service.create_host(db_session, name="a", address="1.1.1.1")
     await db_session.commit()
@@ -125,10 +130,12 @@ async def test_ticket_is_single_use(running_app, db_session, test_settings):
         )
     session_id = created.json()["session_id"]
 
-    # Erster Verbindungsversuch verbraucht das Ticket (schlaegt fehl, weil keine
-    # Extension eine TerminalTarget-Capability anbietet -- das ist hier irrelevant,
-    # wichtig ist NUR, dass das Ticket danach weg ist).
-    await _connect_and_get_close_code(f"{ws_base}/api/v1/ws/terminal/{session_id}")
+    async with websockets.connect(f"{ws_base}/api/v1/ws/terminal/{session_id}") as socket:
+        problem = json.loads(await socket.recv())
+        assert problem["type"] == "error" and problem["code"] == "shell_no_provider"
+        with pytest.raises(ConnectionClosed) as closed:
+            await socket.recv()
+        assert closed.value.rcvd.code == 4501
 
     second_code = await _connect_and_get_close_code(f"{ws_base}/api/v1/ws/terminal/{session_id}")
     assert second_code == 4404
@@ -305,7 +312,8 @@ async def _expect_end(ws, *, within: float = 8.0) -> tuple[int, str]:
                         message = data["message"]
     except ConnectionClosed as exc:
         return (exc.rcvd.code if exc.rcvd else -1), message
-    raise AssertionError("Sitzung wurde nicht beendet")
+    except TimeoutError as exc:
+        raise AssertionError("Sitzung wurde nicht beendet") from exc
 
 
 async def _audit_close(db_session):
@@ -321,6 +329,74 @@ async def _audit_close(db_session):
             return rows[0]
         await asyncio.sleep(0.05)
     raise AssertionError("kein terminal.close")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("stalled", "stalled_audit"), [
+    (False, False), (True, False), (True, True),
+], ids=["error", "timeout", "timeout_and_audit"])
+async def test_terminal_closes_ssh_when_access_recheck_fails(
+    running_app, db_session, test_settings, local_ssh_server, monkeypatch, stalled, stalled_audit,
+):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    import websockets
+
+    from nodvard_deck.api.v1 import terminal as terminal_api
+
+    test_settings.terminal_idle_timeout_s = 0
+    test_settings.terminal_recheck_interval_s = 0.1
+    monkeypatch.setattr(terminal_api.session_guard, "RECHECK_TIMEOUT_S", 0.2, raising=False)
+    http_base, ws_base = running_app
+    host = await _enable_terminal_with_ssh_host(db_session, test_settings, local_ssh_server)
+    token = await _bootstrap_owner(http_base)
+    ws_url = await _open_ws_session(http_base, token, host.id)
+    target = await terminal_api._find_terminal_target(terminal_api.host_to_sdk(host))
+    assert target is not None
+    real_open = target.open
+    sessions = []
+
+    async def open_session(*args, **kwargs):
+        session = await real_open(*args, **kwargs)
+        session.close = AsyncMock(wraps=session.close)
+        sessions.append(session)
+        return session
+
+    monkeypatch.setattr(target, "open", open_session)
+    finish_cleanup = asyncio.Event()
+    finish_audit = asyncio.Event()
+    real_log = terminal_api.audit_service.log
+
+    async def log(session, *, action, **kwargs):
+        if action == "terminal.close":
+            await finish_audit.wait()
+        return await real_log(session, action=action, **kwargs)
+
+    if stalled_audit:
+        monkeypatch.setattr(terminal_api.audit_service, "log", log)
+
+    async def recheck(*args, **kwargs):
+        if stalled:
+            try:
+                await asyncio.Future()
+            finally:
+                await finish_cleanup.wait()
+        raise RuntimeError("DB nicht erreichbar")
+
+    async with websockets.connect(f"{ws_base}{ws_url}") as ws:
+        assert await ws.recv() == b"shell-ready\n"
+        monkeypatch.setattr(terminal_api.session_guard.SessionWatch, "ended_reason", recheck)
+        try:
+            code, message = await _expect_end(ws, within=3)
+        finally:
+            finish_cleanup.set()
+            finish_audit.set()
+    assert code == 4401
+    assert "nicht geprüft" in message
+    assert len(sessions) == 1
+    sessions[0].close.assert_awaited_once()
+    assert (await _audit_close(db_session)).detail["ended_by"] == "access_check_failed"
 
 
 @pytest.mark.asyncio
@@ -643,3 +719,44 @@ async def test_terminal_session_survives_token_renewal_and_ends_on_logout_of_the
             code, message = await _expect_end(ws)
     assert code == 4401
     assert "abgemeldet" in message
+
+
+@pytest.mark.asyncio
+async def test_scoped_session_explains_missing_access_and_missing_tag(running_app, db_session, test_settings):
+    http_base, _ = running_app
+    settings = test_settings.model_copy(update={"extensions_dir": REPO_EXTENSIONS_DIR})
+    no_access = await hosts_service.create_host(db_session, name="ohne-ssh", address="10.0.0.10", tags=["docker"])
+    no_tag = await hosts_service.create_host(db_session, name="ohne-tag", address="10.0.0.11", tags=[])
+    await hosts_service.add_credential(
+        db_session, settings, host_id=no_tag.id, kind="ssh_password",
+        username="demo", port=22, secret_value="secret",
+    )
+    await db_session.commit()
+
+    from nodvard_deck.main import app
+
+    await extensions_service.discover_and_sync(db_session, settings)
+    await extensions_service.enable_extension(app, db_session, settings, "docker")
+
+    token = await _bootstrap_owner(http_base)
+    async with AsyncClient(base_url=http_base) as ac:
+        r_access = await ac.post(
+            "/api/v1/terminal/sessions",
+            json={"host_id": no_access.id, "scope": "container", "ref": "web"},
+            headers=_bearer(token),
+        )
+        r_tag = await ac.post(
+            "/api/v1/terminal/sessions",
+            json={"host_id": no_tag.id, "scope": "container", "ref": "web"},
+            headers=_bearer(token),
+        )
+
+    assert r_access.status_code == 404
+    assert r_access.json()["code"] == "host_no_credential"
+    assert "SSH-Zugang" in r_access.json()["detail"]
+    assert "kein Modul eine Shell" not in r_access.json()["detail"]
+
+    assert r_tag.status_code == 404
+    assert r_tag.json()["code"] == "host_not_configured"
+    assert "Markierung" in r_tag.json()["detail"]
+    assert "kein Modul eine Shell" not in r_tag.json()["detail"]

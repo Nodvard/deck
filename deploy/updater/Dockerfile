@@ -5,7 +5,7 @@
 #
 # Der Helfer bekommt den Docker-Socket und darf damit so viel wie root auf dem Rechner. Darum ist das Image bewusst
 # klein: nur Python aus dem Basis-Image, dazu das Paket nodvard_deck_updater (nur Standardbibliothek, keine
-# pip-Pakete) und die Lizenz. Kein Shell-Skript, kein apt-get, kein pip.
+# pip-Pakete), Lizenz und Quelltexthinweis. Kein Shell-Skript, kein apt-get, kein pip.
 
 # Basis per Digest festgelegt: ein verschobenes Tag kann keinen fremden Code in ein Image mit Zugriff auf Docker
 # bringen. Der Digest ist der der Manifest-LISTE (linux/amd64 und linux/arm64). Erneuern ist ein Einzeiler:
@@ -17,10 +17,11 @@ FROM python:3.12-slim@sha256:dddfd7e07f9d15aeeca61529320492139d21cac7f0070c00609
 # Variablen nicht liest; er schreibt seine Zeilen ohnehin sofort (flush), und Bytecode liegt schon im Image (unten).
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 
-# Nur diese zwei Quellen, nichts sonst aus dem Repository (keine Tests, keine Aufnahmen, kein Werkzeug).
+# Nur Paket, Lizenz und Quelltexthinweis aus dem Repository.
 # site-packages, weil `python -I` weder den aktuellen Ordner noch PYTHONPATH in den Suchpfad nimmt.
 COPY deploy/updater/nodvard_deck_updater /usr/local/lib/python3.12/site-packages/nodvard_deck_updater
 COPY LICENSE /usr/share/doc/nodvard-deck-updater/LICENSE
+COPY deploy/DEBIAN_SOURCES /usr/share/doc/nodvard-deck-updater/DEBIAN_SOURCES
 
 # Rechte unabhaengig vom Build-Rechner festlegen (root-eigen, fuer andere nur lesbar) und den Bytecode einmal hier
 # erzeugen: Der Container laeuft nur lesbar (read_only), Python koennte ihn zur Laufzeit nicht ablegen und uebersetzte
@@ -31,6 +32,8 @@ RUN chmod -R u=rwX,go=rX /usr/local/lib/python3.12/site-packages/nodvard_deck_up
 # Version kommt aus .github/workflows/release.yml (VERSION, z. B. 0.7.0); ein eigener Build laesst sie leer.
 ARG VERSION=""
 LABEL org.opencontainers.image.title="Nodvard Deck Update-Helfer" \
+      org.opencontainers.image.url="https://nodvard.com" \
+      org.opencontainers.image.documentation="https://github.com/nodvard/deck/blob/main/docs/en/FIRST-SETUP.md" \
       org.opencontainers.image.description="Aktualisiert Nodvard Deck auf Wunsch aus dem Dashboard (Compose-Installationen)." \
       org.opencontainers.image.source="https://github.com/nodvard/deck" \
       org.opencontainers.image.licenses="PolyForm-Noncommercial-1.0.0" \

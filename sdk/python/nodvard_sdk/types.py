@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import enum
+import math
 import re
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Any, Generic, TypeVar
 
@@ -105,6 +107,26 @@ class Host(BaseModel):
     credential_port: int | None = None
     """SSH-Port, über den `ctx.exec.run()` auf diesem Host anmeldet (Port des Standard-Zugangs,
     meist 22); None ohne Zugang oder bei älteren Kernen."""
+    credential_kind: str | None = None
+    """Art des Standard-Zugangs, ohne seinen Wert."""
+
+
+def public_guest_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """Projiziert den öffentlichen Gastzustand aus den Metadaten des Anbieters."""
+    observed_at = metadata.get("guest_state_observed_at")
+    stamp = metadata.get("guest_state_observation")
+    observation = None
+    if isinstance(stamp, dict):
+        source, order = stamp.get("source"), stamp.get("order")
+        if isinstance(source, str) and source and type(order) is int and 0 < order < 2**53:
+            observation = {"source": source, "order": order}
+    lock = metadata.get("lock")
+    return {
+        "template": metadata.get("template") is True,
+        "lock": lock if isinstance(lock, str) and lock else None,
+        "observed_at": observed_at if isinstance(observed_at, float) and math.isfinite(observed_at) else None,
+        "observation": observation,
+    }
 
 
 class DiscoveredHost(BaseModel):

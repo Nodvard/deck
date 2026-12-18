@@ -236,6 +236,33 @@ async def test_routes_propose_bot_actions_with_bound_host(client, db_session, te
         assert "DISCORD_TOKEN" in proposals[0].reason and "behalten" in proposals[0].reason
 
 
+@pytest.mark.parametrize("operation", ["create", "stop", "delete"])
+async def test_bot_proposal_keeps_request_identity_in_journal(client, db_session, test_settings, operation):
+    host, auth, _ = await _setup(client, db_session, test_settings)
+    await db_session.commit()
+    prefix = "/api/v1/ext/gameserver/bots"
+    correlation_id = "12345678-1234-4234-8234-123456789abc"
+    creation_id = "1" * 32
+    headers = {**auth, "X-Action-Correlation-ID": correlation_id}
+    if operation == "create":
+        response = await client.post(prefix, headers=headers, json={"name": "neu", "template": "python", "host_id": host.id})
+    elif operation == "delete":
+        response = await client.post(f"{prefix}/eins/delete", headers=headers, json={"remove_data": True, "creation_id": creation_id})
+    else:
+        response = await client.post(f"{prefix}/eins/stop", headers=headers)
+    assert response.status_code == 202, response.text
+    assert response.json()["status"] == "proposed"
+    action_id = response.json()["action_id"]
+    response = await client.get(f"/api/v1/actions/{action_id}", headers=auth)
+    assert response.status_code == 200, response.text
+    row = response.json()
+    assert row["action_type"] == f"gameserver.bot_{operation}" and row["host_id"] == host.id
+    assert row["correlation_id"] == correlation_id and row["proposed_by_type"] == "user"
+    assert row["proposed_by_id"] == (await client.get("/api/v1/me", headers=auth)).json()["id"]
+    if operation == "delete":
+        assert row["payload"]["creation_id"] == creation_id
+
+
 async def test_config_validates_limits_and_preserves_other_settings(client, db_session, test_settings, monkeypatch):
     from nodvard_deck.ext.context import ExecHandle
 
@@ -326,6 +353,38 @@ async def test_search_is_read_only_and_import_rereads_metadata(client, db_sessio
     assert "darf-nicht-in-settings" not in json.dumps(record.settings)
     assert record.settings["host_tag"] == "spiele"
     assert all(c[0] in {"find", "head", "stat"} for c in calls)
+
+
+@pytest.mark.parametrize(("exit_code", "kind", "stderr", "expected"), [
+    (1, "", "stat: cannot statx '/home/u/bots': No such file or directory\n", 200),
+    (1, "", "SSH-Hinweis\nstat: cannot statx '/home/u/bots': No such file or directory\nSSH-Warnung\n", 200),
+    (1, "", "stat: cannot statx '/home/u/bots': Permission denied\n", 422),
+    (1, "", "stat: cannot statx '/home/u/bots': Permission denied\nSSH-Warnung: No such file or directory\n", 422),
+    (1, "", "stat: cannot statx '/home/u/bots': Permission denied\n"
+     "stat: cannot stat '/home/u/anderer-ordner': No such file or directory\n", 422),
+    (1, "", "stat: cannot statx '/home/u/bots': Permission denied\n"
+     "stat: cannot stat '/home/u/bots': No such file or directory\n", 422),
+    (1, "", "stat: cannot statx '/home/u/bots': Not a directory\n", 422),
+    (0, "symbolic link", "", 422),
+    (0, "regular file", "", 422),
+])
+async def test_search_can_allow_a_missing_base_only(client, db_session, test_settings, monkeypatch,
+                                                   exit_code, kind, stderr, expected):
+    from nodvard_deck.ext.context import ExecHandle
+
+    host, auth, _ = await _setup(client, db_session, test_settings)
+
+    async def run(self, host, argv, **kw):
+        assert argv[-5:] == ["stat", "-c", "%u %a %F", "--", "/home/u/bots"]
+        return SimpleNamespace(exit_code=exit_code, stdout=f"1000 700 {kind}", stderr=stderr)
+
+    monkeypatch.setattr(ExecHandle, "run_argv", run)
+    route = f"/api/v1/ext/gameserver/bots/hosts/{host.id}/search"
+    assert (await client.post(route, headers=auth)).status_code == 422
+    response = await client.post(route, headers=auth, params={"missing_base_ok": "true"})
+    assert response.status_code == expected, response.text
+    if expected == 200:
+        assert response.json() == {"found": []}
 
 
 def _discovery(*, name="neu", metadata_name="neu", metadata_kind="regular file", base_kind="directory", secrets=("TOKEN",)):

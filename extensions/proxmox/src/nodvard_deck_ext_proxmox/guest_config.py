@@ -119,6 +119,7 @@ def summarize_config(kind: str, config: dict[str, Any]) -> dict[str, Any]:
     nets = [parse_net(k, v, kind=kind) for k, v in config.items() if NET_RE.match(k)]
     slot_order = lambda d: (re.sub(r"\d+$", "", d["slot"]), _int(re.sub(r"^\D+", "", d["slot"])) or 0)  # noqa: E731
     startup = split_property(str(config.get("startup") or ""))[1]
+    os = OS_LABEL.get(str(config.get("ostype")), config.get("ostype"))
     summary: dict[str, Any] = {
         "kind": kind,
         "name": config.get("name") or config.get("hostname"),
@@ -129,7 +130,8 @@ def summarize_config(kind: str, config: dict[str, Any]) -> dict[str, Any]:
         # qemu: Ballooning-Minimum (0 = aus); lxc: Swap.
         "balloon_mb": _int(config.get("balloon")) if kind == "qemu" else None,
         "swap_mb": _int(config.get("swap")) if kind == "lxc" else None,
-        "os": OS_LABEL.get(str(config.get("ostype")), config.get("ostype")),
+        "os": os,
+        "os_label": os,
         "template": str(config.get("template")) == "1",
         "lock": _lock_text(config.get("lock")),
         "onboot": str(config.get("onboot")) == "1",
@@ -168,9 +170,10 @@ def _attach_ips(networks: list[dict[str, Any]], interfaces: list[tuple[str | Non
 
 
 async def collect_guest_details(connector: Any, kind: str, node: str, vmid: str) -> dict[str, Any]:
-    config = await connector.guest_config(node, kind, vmid)
     config_observation = guest_observation()
+    config = await connector.guest_config(node, kind, vmid)
     details = summarize_config(kind, config)
+    status_observation = guest_observation()
     status = await (connector.qemu_status(node, vmid) if kind == "qemu" else connector.lxc_status(node, vmid))
     details["observed_at"] = time.time()
     status_lock = _lock_text(status.get("lock"))
@@ -178,7 +181,7 @@ async def collect_guest_details(connector: Any, kind: str, node: str, vmid: str)
     details["lock_observation"] = config_observation
     if status_lock is not None:
         details["lock"] = status_lock
-        details["lock_observation"] = guest_observation()
+        details["lock_observation"] = status_observation
     running = status.get("status") == "running"
     details["running"] = running
     details["other_ips"] = []

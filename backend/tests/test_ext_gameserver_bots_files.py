@@ -11,6 +11,8 @@ import pytest
 from fastapi import HTTPException
 from test_ext_gameserver_bots import EXT_SRC, _auth_header, _enable, _Settings
 
+from extension_test_support import enable_module
+
 SECRET = "TOKEN=wert-aus-der-env"
 
 
@@ -235,7 +237,7 @@ async def test_download_has_a_size_limit(client, db_session, test_settings, loca
     assert (await _download(client, env, "/eins/data/gross.bin")).status_code == 413
 
 
-async def test_folder_has_an_entry_limit(client, db_session, test_settings, local_ssh_server, monkeypatch):
+async def test_folder_continues_after_the_page_limit(client, db_session, test_settings, local_ssh_server, monkeypatch):
     env = await _setup(client, db_session, test_settings, local_ssh_server)
     monkeypatch.setattr(_files(), "MAX_ENTRIES", 3)
     for index in range(3):
@@ -243,7 +245,24 @@ async def test_folder_has_an_entry_limit(client, db_session, test_settings, loca
     assert len(await _names(client, env, "/eins/data")) == 3
     (env.bot / "data" / "d3").write_text("x")
     response = await client.get(f"{env.base}/list", params={"path": "/eins/data"}, headers=env.auth)
-    assert response.status_code == 413 and "mehr als 3" in response.json()["detail"]
+    assert response.status_code == 200
+    page = response.json()
+    assert [entry["name"] for entry in page["items"]] == ["d0", "d1", "d2"]
+    assert page["total"] == 4 and page["next_cursor"]
+    (env.bot / "data" / "aaa").write_text("x")
+    response = await client.get(
+        f"{env.base}/list", params={"path": "/eins/data", "cursor": page["next_cursor"]}, headers=env.auth,
+    )
+    assert response.status_code == 200
+    assert [entry["name"] for entry in response.json()["items"]] == ["d3"]
+    assert response.json()["next_cursor"] is None
+    assert response.json()["total"] == 4
+    response = await client.get(
+        f"{env.base}/list", params={"path": "/eins/data", "paged": "true"}, headers=env.auth,
+    )
+    assert response.status_code == 200
+    assert response.json()["total"] == 5
+    assert [entry["name"] for entry in response.json()["items"]] == ["aaa", "d0", "d1", "d2", "d3"]
 
 
 @pytest.mark.parametrize("swap,status", [("device", 403), ("bigger", 413)])
@@ -837,9 +856,10 @@ def test_name_length_counts_bytes():
 
 async def test_huge_folder_is_not_read_to_the_end(client, db_session, test_settings, local_ssh_server, monkeypatch):
     import asyncssh
+    from nodvard_deck.api.v1 import files
 
     env = await _setup(client, db_session, test_settings, local_ssh_server)
-    monkeypatch.setattr(_files(), "MAX_ENTRIES", 3)
+    monkeypatch.setattr(files, "_MAX_LIST_ENTRIES", 3)
     for index in range(400):
         (env.bot / "data" / f"d{index:04}").write_text("x")
     scandir, seen = asyncssh.SFTPClient.scandir, []
@@ -1158,7 +1178,7 @@ async def test_extension_loads_with_the_file_source(client, db_session, test_set
 
 async def _with_terminal(client, db_session, test_settings, local_ssh_server):
     env = await _setup(client, db_session, test_settings, local_ssh_server)
-    assert (await client.post("/api/v1/extensions/terminal/enable", headers=env.auth)).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/terminal/enable", headers=env.auth)).status_code == 200
     env.ssh = f"ssh-sftp:{env.host.id}"
     return env
 
@@ -1326,3 +1346,44 @@ async def test_folder_filled_after_the_check_is_not_removed(client, db_session, 
     response = await _post(client, env, "remove", path="/eins/code/leer")
     assert response.status_code == 409 and response.json()["detail"] == "Der Ordner ist nicht leer."
     assert (env.bot / "code" / "leer" / "neu.py").exists() and not _trash(env)
+
+@pytest.mark.parametrize("paged, page_size", [(True, 500), (False, 2000)])
+async def test_bot_folder_with_100000_files_is_complete_and_stably_ordered(client, db_session, test_settings, local_ssh_server, monkeypatch, paged, page_size):
+    import asyncssh
+
+    env = await _setup(client, db_session, test_settings, local_ssh_server)
+    original = asyncssh.SFTPClient.scandir
+    read = 0
+
+    async def scandir(sftp, path):
+        nonlocal read
+        if path == b"/bots/eins/data":
+            for i in reversed(range(100_000)):
+                read += 1
+                yield SimpleNamespace(filename=f"datei{i:06d}".encode(), attrs=SimpleNamespace(permissions=stat.S_IFREG | 0o644, size=1, mtime=None))
+            for name in (b".env", b"bot.json", b".", b"..", b"\xff"):
+                yield SimpleNamespace(filename=name, attrs=SimpleNamespace(permissions=stat.S_IFREG | 0o644, size=1, mtime=None))
+        else:
+            async for entry in original(sftp, path):
+                yield entry
+
+    monkeypatch.setattr(asyncssh.SFTPClient, "scandir", scandir)
+    seen = []
+    cursor = None
+    for _ in range(100_000 // page_size):
+        params = {"path": "/eins/data"}
+        if paged:
+            params["paged"] = "true"
+        if cursor:
+            params["cursor"] = cursor
+        response = await client.get(f"{env.base}/list", params=params, headers=env.auth)
+        assert response.status_code == 200, response.text
+        page = response.json()
+        assert len(page["items"]) == page_size and page["total"] == 100_000
+        seen.extend(entry["name"] for entry in page["items"])
+        cursor = page["next_cursor"]
+    assert cursor is None
+    assert seen == [f"datei{i:06d}" for i in range(100_000)]
+    assert read == 100_000
+    response = await client.get(f"{env.base}/list", params={"path": "/eins/data", "cursor": '["/zwei/data", true, "x"]'}, headers=env.auth)
+    assert response.status_code == 400

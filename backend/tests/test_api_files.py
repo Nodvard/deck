@@ -8,6 +8,7 @@ Quellen gemeinsam ist.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
 
@@ -855,3 +856,268 @@ async def test_upload_below_the_default_limit_still_reaches_the_source(client, d
     uploaded = await client.post("/api/v1/files/fake/upload?path=/gross.bin", headers=_auth_header(token), content=b"d" * (3 * 1024 * 1024))
     assert uploaded.status_code == 200, uploaded.text
     assert source.open_write_calls == 1
+
+@pytest.mark.asyncio
+async def test_unpaged_source_lists_100000_files_in_pages(client, db_session):
+    class Counted(_FakeFileSource):
+        scans = 0
+
+        async def list_dir(self, path, *, cursor=None):
+            page = await super().list_dir(path, cursor=cursor)
+            self.scans += 1
+            return page
+
+    source = Counted()
+    source.files = {f"/datei{i:06d}": b"x" for i in reversed(range(100_000))}
+    _register(source)
+    headers = _auth_header(await _bootstrap_owner(client))
+    seen = []
+    cursor = None
+    while True:
+        params = {"path": "/", "paged": "true"}
+        if cursor is not None:
+            params["cursor"] = cursor
+        response = await client.get("/api/v1/files/fake/list", params=params, headers=headers)
+        assert response.status_code == 200, response.text
+        page = response.json()
+        assert page["total"] == 100_000 and len(page["items"]) <= 500
+        seen.extend(entry["path"] for entry in page["items"])
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert seen == [f"/datei{i:06d}" for i in range(100_000)]
+    assert source.scans == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry_limit", [100, 8])
+async def test_page_cache_keeps_other_users_cursors(monkeypatch, entry_limit):
+    from nodvard_deck.api.v1 import files
+
+    monkeypatch.setattr(files, "_PAGE_SIZE", 2)
+    monkeypatch.setattr(files, "_MAX_CACHED_PAGE_ENTRIES", entry_limit, raising=False)
+    cache = files._PageCache[int]()
+    first_scope = ("anna", "/")
+    _, first = cache.start(first_scope, [0, 1, 2, 3], [])
+    for i in range(8):
+        other_scope = ("ben", f"/{i}")
+        _, other = cache.start(other_scope, [4, 5, 6, 7], [])
+        assert cache.resume(other_scope, int(other))[0] == [6, 7]
+    _, third = cache.start(("carla", "/"), [8, 9, 10, 11], [])
+    assert cache.resume(("carla", "/"), int(third))[0] == [10, 11]
+    assert cache.resume(first_scope, int(first))[0] == [2, 3]
+    assert not cache.snapshots
+
+
+@pytest.mark.asyncio
+async def test_page_cache_reserves_entry_space_for_another_account(monkeypatch):
+    from nodvard_deck.api.v1 import files
+
+    monkeypatch.setattr(files, "_PAGE_SIZE", 2)
+    monkeypatch.setattr(files, "_MAX_CACHED_PAGE_ENTRIES", 8, raising=False)
+    monkeypatch.setattr(files, "_MAX_USER_PAGE_ENTRIES", 4, raising=False)
+    cache = files._PageCache[int]()
+    for folder in ("/eins", "/zwei"):
+        cache.start(("anna", folder), [0, 1, 2, 3], [])
+    _, cursor = cache.start(("ben", "/"), [4, 5, 6, 7], [])
+    assert cache.resume(("ben", "/"), int(cursor))[0] == [6, 7]
+    assert sum(len(snapshot.items) for snapshot in cache.snapshots.values()) == 4
+
+
+@pytest.mark.asyncio
+async def test_list_keeps_old_clients_and_the_order_of_an_open_list(client, db_session):
+    class Native(_FakeFileSource):
+        async def list_dir(self, path, *, cursor=None):
+            assert cursor == "deck:550"
+            return Page(items=[FileEntry(name="native", path="/native", is_dir=False)])
+
+    source = _FakeFileSource()
+    source.files = {f"/datei{i:04d}": b"x" for i in range(502)}
+    _register(source, Native("native"))
+    headers = _auth_header(await _bootstrap_owner(client))
+    legacy = await client.get("/api/v1/files/fake/list", headers=headers)
+    assert len(legacy.json()["items"]) == 502 and legacy.json()["next_cursor"] is None
+    native = await client.get("/api/v1/files/native/list", params={"cursor": "deck:550"}, headers=headers)
+    assert [entry["path"] for entry in native.json()["items"]] == ["/native"]
+    first = await client.get("/api/v1/files/fake/list", params={"paged": "true"}, headers=headers)
+    assert len(first.json()["items"]) == 500
+    del source.files["/datei0000"]
+    second = await client.get("/api/v1/files/fake/list", params={"paged": "true", "cursor": first.json()["next_cursor"]}, headers=headers)
+    assert [entry["path"] for entry in second.json()["items"]] == ["/datei0500", "/datei0501"]
+    wrong_folder = await client.get("/api/v1/files/fake/list", params={
+        "path": "/anderer", "paged": "true", "cursor": first.json()["next_cursor"],
+    }, headers=headers)
+    assert wrong_folder.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_search_pages_keep_results_when_another_source_recovers(client, db_session):
+    class Intermittent(_FakeFileSource):
+        broken = True
+
+        async def search(self, query, *, root):
+            if self.broken:
+                raise ConnectionError
+            yield FileEntry(name="datei", path="/datei", is_dir=False)
+
+    broken = Intermittent("anfang")
+    source = _FakeFileSource("ende")
+    source.files = {f"/datei{i:04d}": b"x" for i in range(502)}
+    _register(broken, source)
+    headers = _auth_header(await _bootstrap_owner(client))
+    first = (await client.get("/api/v1/files/search/page?q=datei", headers=headers)).json()
+    assert first["failed_sources"] == ["anfang"]
+    broken.broken = False
+    params = {"q": "datei", "cursor": first["next_cursor"]}
+    second = (await client.get("/api/v1/files/search/page", params=params, headers=headers)).json()
+    assert second["failed_sources"] == ["anfang"]
+    assert [hit["entry"]["path"] for hit in second["items"]] == ["/datei0500", "/datei0501"]
+    assert second["next_cursor"] is None
+    retry = await client.get("/api/v1/files/search/page", params=params, headers=headers)
+    assert retry.status_code == 200
+    assert retry.json() == second
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["search", "search/page"])
+async def test_search_reaches_later_sources_while_earlier_ones_wait(client, db_session, monkeypatch, route):
+    from nodvard_deck.api.v1 import files
+    from nodvard_sdk.errors import FileSearchIncomplete
+
+    release = asyncio.Event()
+
+    class HeldSource(_FakeFileSource):
+        async def search(self, query, *, root):
+            await release.wait()
+            yield FileEntry(name="treffer", path="/treffer", is_dir=False)
+
+    class LaterSource(_FakeFileSource):
+        async def search(self, query, *, root):
+            release.set()
+            yield FileEntry(name="treffer", path="/treffer", is_dir=False)
+
+    class PartialSource(_FakeFileSource):
+        async def search(self, query, *, root):
+            yield FileEntry(name="treffer", path="/treffer", is_dir=False)
+            raise FileSearchIncomplete
+
+    monkeypatch.setattr(files, "_SEARCH_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(files, "_SOURCE_SEARCH_TIMEOUT_S", 0.1)
+    _register(HeldSource("a"), HeldSource("b"), LaterSource("c"), PartialSource("d"))
+    headers = _auth_header(await _bootstrap_owner(client))
+    response = await client.get(f"/api/v1/files/{route}?q=treffer", headers=headers)
+    assert response.status_code == 200
+    body = response.json()
+    assert [hit["source_id"] for hit in (body if isinstance(body, list) else body["items"])] == ["a", "b", "c", "d"]
+    if route == "search":
+        assert response.headers["X-File-Search-Incomplete"] == "true"
+    else:
+        assert body["failed_sources"] == ["d"]
+
+
+@pytest.mark.asyncio
+async def test_search_accepts_async_iterators_and_closes_on_early_stop(client, db_session, monkeypatch):
+    from nodvard_deck.api.v1 import files
+
+    class Entries:
+        def __init__(self, count):
+            self.count = count
+            self.read = 0
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self.read == self.count:
+                raise StopAsyncIteration
+            self.read += 1
+            return FileEntry(name=str(self.read), path=f"/{self.read}", is_dir=False)
+
+    class Closable(Entries):
+        closed = False
+
+        async def aclose(self):
+            self.closed = True
+
+    complete, overflowing = Entries(1), Closable(20)
+
+    class IteratorSource(_FakeFileSource):
+        def search(self, query, *, root):
+            return complete if self.source_id == "a" else overflowing
+
+    monkeypatch.setattr(files, "_MAX_SEARCH_HITS", 5, raising=False)
+    _register(IteratorSource("a"), IteratorSource("b"))
+    headers = _auth_header(await _bootstrap_owner(client))
+    response = await client.get("/api/v1/files/search/page?q=datei", headers=headers)
+    assert response.status_code == 200
+    page = response.json()
+    assert len(page["items"]) == 5 and page["failed_sources"] == ["b"]
+    assert overflowing.closed and overflowing.read == 5
+
+
+@pytest.mark.asyncio
+async def test_legacy_search_limits_results_and_concurrent_searches(client, db_session, monkeypatch):
+    from nodvard_deck.api.v1 import files
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class HeldSource(_FakeFileSource):
+        async def search(self, query, *, root):
+            started.set()
+            await release.wait()
+            for i in range(201):
+                yield FileEntry(name=str(i), path=f"/{i}", is_dir=False)
+
+    monkeypatch.setattr(files, "_search_slots", asyncio.Semaphore(1))
+    _register(HeldSource())
+    headers = _auth_header(await _bootstrap_owner(client))
+    first = asyncio.create_task(client.get("/api/v1/files/search?q=datei", headers=headers))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        busy = await asyncio.wait_for(client.get("/api/v1/files/search/page?q=datei", headers=headers), timeout=5)
+        assert busy.status_code == 429
+    finally:
+        release.set()
+        response = await first
+    assert response.status_code == 200 and len(response.json()) == 200
+
+
+@pytest.mark.asyncio
+async def test_search_pages_count_all_hits_and_filter_sources(client, db_session):
+    source = _FakeFileSource()
+    source.files = {f"/datei{i:06d}": b"x" for i in range(100_000)}
+    blocked = _FakeFileSource("gesperrt")
+    blocked.files = {"/datei-andere-quelle": b"x"}
+    _register(source, blocked)
+    headers = _auth_header(await _bootstrap_owner(client))
+    cursor = 0
+    for offset in range(0, 100_000, 500):
+        response = await client.get("/api/v1/files/search/page", params={"q": "datei", "sources": "fake", "cursor": cursor}, headers=headers)
+        assert response.status_code == 200, response.text
+        page = response.json()
+        assert page["total"] == 100_000 and page["failed_sources"] == []
+        assert [hit["entry"]["path"] for hit in page["items"]] == [f"/datei{i:06d}" for i in range(offset, offset + 500)]
+        cursor = page["next_cursor"]
+        assert (cursor is None) == (offset == 99_500)
+    assert (await client.get("/api/v1/files/search/page", params={"q": "datei", "cursor": -1}, headers=headers)).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_search_page_reports_failed_sources_and_closes_streams(client, db_session):
+    closed = []
+
+    class Broken(_FakeFileSource):
+        async def search(self, query, *, root):
+            try:
+                yield FileEntry(name="eins", path="/eins", is_dir=False)
+                raise ConnectionError("Verbindung weg")
+            finally:
+                closed.append(self.source_id)
+
+    _register(Broken("kaputt"), _FakeFileSource("lesbar"))
+    headers = _auth_header(await _bootstrap_owner(client))
+    response = await client.get("/api/v1/files/search/page?q=notes", headers=headers)
+    page = response.json()
+    assert response.status_code == 200 and page["failed_sources"] == ["kaputt"]
+    assert {hit["source_id"] for hit in page["items"]} == {"kaputt", "lesbar"}
+    assert closed == ["kaputt"]

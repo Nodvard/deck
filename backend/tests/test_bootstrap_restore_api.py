@@ -149,6 +149,15 @@ async def test_wizard_status_reports_a_failed_restore_only_without_accounts(clie
 
 
 @pytest.mark.asyncio
+async def test_wizard_status_keeps_empty_restore_fields(client, rapi):  # noqa: F811
+    restore.make_private_dir(rapi.layout.restore_dir)
+    restore.write_result(rapi.layout, {"ok": False, "message": 42, "source": "bootstrap", "actor": {}, "backup": {}})
+    assert (await client.get(BASE)).json() == {
+        "needed": True, "insecure_connection": True, "restore": {"ok": False, "message": None, "at": None},
+    }
+
+
+@pytest.mark.asyncio
 async def test_wizard_status_hides_file_paths_in_the_error(client, rapi):
     restore.make_private_dir(rapi.layout.restore_dir)
     msg = "Einspielen gescheitert: [Errno 13] Permission denied: '/app/data/restore/staging-abc/db/lattice.db'"

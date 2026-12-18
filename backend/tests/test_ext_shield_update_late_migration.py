@@ -19,6 +19,11 @@ REVISION = "e1f2a3b4c5d6"
 ACTION_REVISION = "f2a3b4c5d6e7"
 WATCH_WINDOW_REVISION = "a3b4c5d6e7f8"
 SCAN_START_REVISION = "b4c5d6e7f8a9"
+FINDINGS_REVISION = "c5d6e7f8a9b0"
+PATH_BYTES_REVISION = "f3c7b8d029a1"
+FINDINGS_REPAIR_REVISION = "8e2c6a9d104b"
+ERROR_KIND_REVISION = "62dae7015fb8"
+WATCH_PROGRESS_REVISION = "35c82f7d1a64"
 REOPENED_FINDINGS_REVISION = "24a91c739e62"
 TABLE = "ext_nexus_soc_update_runs"
 
@@ -45,8 +50,16 @@ def test_reopened_findings_follow_the_watch_window_on_the_shield_branch():
     assert script.get_revision(WATCH_WINDOW_REVISION).down_revision == ACTION_REVISION
     assert script.get_revision(REOPENED_FINDINGS_REVISION).down_revision == WATCH_WINDOW_REVISION
     assert script.get_revision(SCAN_START_REVISION).down_revision == REOPENED_FINDINGS_REVISION
+    assert script.get_revision(FINDINGS_REVISION).down_revision == SCAN_START_REVISION
+    assert script.get_revision(PATH_BYTES_REVISION).down_revision == FINDINGS_REVISION
+    assert script.get_revision(FINDINGS_REPAIR_REVISION).down_revision == PATH_BYTES_REVISION
+    assert script.get_revision(ERROR_KIND_REVISION).down_revision == FINDINGS_REPAIR_REVISION
+    assert script.get_revision(WATCH_PROGRESS_REVISION).down_revision == ERROR_KIND_REVISION
     heads = [script.get_revision(head) for head in script.get_heads()]
-    assert [head.revision for head in heads if labels & head.branch_labels] == [SCAN_START_REVISION]
+    [head] = [head.revision for head in heads if labels & head.branch_labels]
+    assert head == WATCH_PROGRESS_REVISION
+    assert SCAN_START_REVISION in {rev.revision for rev in script.iterate_revisions(head, REOPENED_FINDINGS_REVISION)}
+    assert REVISION in {rev.revision for rev in script.iterate_revisions(head, PREVIOUS)}
 
 
 def test_column_matches_the_model_and_keeps_runs(tmp_path, monkeypatch):
@@ -76,7 +89,7 @@ def test_column_matches_the_model_and_keeps_runs(tmp_path, monkeypatch):
             columns = {row[1]: bool(row[3]) for row in db.execute(f"PRAGMA table_info({TABLE})")}
             expected = {
                 column.name: not column.nullable
-                for column in UpdateRunRecord.__table__.columns if column.name not in {"action_id", "action_result"}
+                for column in UpdateRunRecord.__table__.columns if column.name not in {"action_id", "action_result", "error_kind"}
             }
             assert columns == expected
             assert db.execute(f"SELECT * FROM {TABLE}").fetchall() == [(*before[0], None)]

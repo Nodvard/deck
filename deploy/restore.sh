@@ -8,8 +8,8 @@
 # zurücklassen. Der `trap` startet den Dienst in jedem Fall
 # wieder; die Migration läuft dann beim normalen Start über /entrypoint.sh.
 #
-# `--user 1000:1000`: Der Hilfscontainer umgeht den Entrypoint (der sonst von root zu `lattice` wechselt)
-# und läuft deshalb ausdrücklich als `lattice`; eingespielte Dateien gehören so nicht root.
+# `--user 1000:1000`: Der Hilfscontainer umgeht den Entrypoint (der sonst von root zu `nodvard-deck` wechselt)
+# und läuft deshalb ausdrücklich als `nodvard-deck`; eingespielte Dateien gehören so nicht root.
 #
 # Die Sicherungsdatei (tar.gz) wird NICHT in den Container eingebunden, sondern über die Standardeingabe
 # hineingereicht (`tar xzf -`, `< Datei`, dazu `-T`: kein Pseudo-Terminal). Gelesen wird sie also von DIESER

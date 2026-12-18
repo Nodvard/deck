@@ -4,12 +4,16 @@ import manifest from "../../package.json";
 import lockfile from "../../package-lock.json";
 
 it("bindet React Router ab der Sicherheitskorrektur 7.18.5", () => {
+  const packages = Object.entries(lockfile.packages)
+    .filter(([path]) => /(^|\/)node_modules\/react-router(-dom)?$/.test(path));
+  for (const name of ["react-router", "react-router-dom"]) {
+    expect(packages.some(([path]) => path.endsWith(`/${name}`)), name).toBe(true);
+  }
+
   const versions = [
     manifest.dependencies["react-router-dom"].replace(/^[~^]/, ""),
     lockfile.packages[""].dependencies["react-router-dom"].replace(/^[~^]/, ""),
-    ...Object.entries(lockfile.packages)
-      .filter(([path]) => /(^|\/)node_modules\/react-router(-dom)?$/.test(path))
-      .map(([, pkg]) => pkg.version),
+    ...packages.map(([, pkg]) => pkg.version),
   ];
 
   for (const version of versions) {

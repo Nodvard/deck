@@ -102,6 +102,30 @@ async def test_setup_without_code_is_forbidden(client, real_code_settings, db_se
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["", "falsch"])
+async def test_pelican_setup_error_points_to_server_console(client, test_settings, code):
+    test_settings.hosting = "pelican"
+    response = await client.post(URL, json={**BODY, "setup_code": code})
+    assert response.status_code == 403
+    detail = response.json()["detail"]
+    assert "Konsole des Servers" in detail
+    assert "Container" not in detail
+
+
+@pytest.mark.asyncio
+async def test_pelican_setup_limit_points_to_panel(client, test_settings):
+    test_settings.hosting = "pelican"
+    for _ in range(login_limit.MAX_FAILURES_PER_USER):
+        assert (await client.post(URL, json=BODY)).status_code == 403
+    response = await client.post(URL, json=BODY)
+    assert response.status_code == 429
+    assert int(response.headers["Retry-After"]) > 0
+    detail = response.json()["detail"]
+    assert "Server im Pelican-Panel neu starten" in detail
+    assert "Container" not in detail
+
+
+@pytest.mark.asyncio
 async def test_setup_with_wrong_code_is_forbidden_and_audited(client, real_code_settings, db_session):
     setup_code.ensure(real_code_settings.data_dir)
     r = await client.post(URL, json={**BODY, "setup_code": "AAAA-BBBB-CCCC"})

@@ -23,7 +23,11 @@ function mockFetch(calls: Call[]) {
     calls.push({ url, method, body: init?.body ? JSON.parse(init.body as string) : null });
     const json = (data: unknown) => new Response(JSON.stringify(data), { status: 200 });
     if (url.includes("/defender/overview")) return json(OVERVIEW);
-    if (url.includes("/defender/findings") && method === "GET") return json(FINDINGS);
+    const findingUrl = new URL(url, window.location.origin);
+    if (findingUrl.pathname.endsWith("/defender/findings-page") && method === "GET") {
+      const items = findingUrl.searchParams.get("active") === "false" ? FINDINGS : FINDINGS.filter((f) => f.status === "detected");
+      return json({ items, total: items.length, next_cursor: null });
+    }
     if ((url.includes("/defender/scans") || url.includes("/defender/audits")) && method === "GET") return json([]);
     if (url.includes("/defender/scans") && method === "POST") return json({ scans: ["s1"] });
     if (url.includes("/defender/audits") && method === "POST") return json({ hosts: 1, started: ["h1"], running: [], audits: [] });
@@ -115,7 +119,9 @@ describe("Ignorieren und der Weg zurück", () => {
     await screen.findByText(/\/tmp\/eicar\.com/);
     expect(screen.queryByText(/\/srv\/tool\.sh/)).toBeNull();
     fireEvent.change(screen.getByLabelText("Filter"), { target: { value: "all" } });
-    const row = (await screen.findByText(/\/srv\/tool\.sh/)).closest("li") as HTMLElement;
+    const row = (await screen.findByText(/\/srv\/tool\.sh/)).closest("li")!;
+    const loads = calls.filter((c) => c.method === "GET" && c.url.includes("/defender/findings-page"));
+    expect(new URL(loads.at(-1)!.url, window.location.origin).searchParams.get("active")).toBe("false");
     fireEvent.click(within(row).getByRole("button", { name: "Wieder beachten" }));
     await waitFor(() => expect(posts(calls, "/findings/f2/reopen")).toHaveLength(1));
     expect(confirmDialog.mock.calls[0][0]).toContain("Der nächste Scan meldet die Datei wieder und verschiebt sie");

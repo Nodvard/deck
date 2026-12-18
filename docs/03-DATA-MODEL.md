@@ -240,7 +240,7 @@ für **alle** Extensions, weil es im Kern sitzt.
 ### `extensions`
 | Spalte | Anmerkung |
 |---|---|
-| id | = Manifest-ID, PK. Neue Installationen nutzen die heutige Kennung, z. B. `shield` für Nodvard Shield. Nach einer Umbenennung (`legacy_ids`, [02 §1](02-EXTENSION-API.md#erweiterung-umbenennen-legacy_ids)) bleibt eine bestehende Zeile unter ihrer **Speicher-Kennung** erhalten (bei Nodvard Shield vor 0.7: `nexus-soc`); Begründung und Ausbauziel stehen in der [Inventur](ALTE-NAMEN.md) |
+| id | = Manifest-ID, PK. Neue Installationen nutzen die heutige Kennung, z. B. `shield` für Nodvard Shield. Nach einer Umbenennung (`legacy_ids`, [02 §1](02-EXTENSION-API.md#erweiterung-umbenennen-legacy_ids)) bleibt eine bestehende Zeile unter ihrer **Speicher-Kennung** erhalten (bei Nodvard Shield vor 0.7: `nexus-soc`); siehe [Alte und neue Namen](01-ARCHITECTURE.md#alte-und-neue-namen) |
 | version, api_version | |
 | state | `enabled` \| `disabled` \| `error` \| `incompatible` \| `uninstalling` |
 | source | `bundled` \| `local` \| `pip` \| `marketplace` |
@@ -334,6 +334,7 @@ system.trusted_proxies
 backup.config              backup.key              backup.last_run
 system.instance_id         hosts.reachability.enabled
 hosts.reachability.interval_minutes                hosts.reachability.state
+hosts.reboots.enabled      hosts.reboots.severity  hosts.reboots.state
 ssh.confirm_new_host_keys  ssh.host_key_confirm_required
 demo.seeded_ids
 ui.custom_css              ui.theme                ui.first_steps_dismissed
@@ -372,6 +373,11 @@ ist ein interner Merker `{host_id: {"muted": bool}}` für Server, deren Ausfall 
 Wartungsfenster nur im Verlauf, wird danach einmal hörbar nachgeholt); er steht nicht in `GET /settings`.
 Der Kern-Job `host-reachability` hängt wie die anderen Kern-Jobs in `jobs` (`ext_id` null); seine Läufe in `job_runs`
 bleiben nur 24 Stunden, weil er bis zu 1440 mal am Tag läuft.
+
+Die Neustarterkennung (`services/reboots.py`) lässt sich über `PUT /settings/{key}` einstellen.
+`hosts.reboots.enabled` ist ein Wahrheitswert (Vorgabe `true`).
+`hosts.reboots.severity` ist `info`, `warning` oder `critical` (Vorgabe `warning`).
+`hosts.reboots.state` speichert intern die letzte Beobachtung und den Meldestand je Server.
 
 Server-Schlüssel (`services/hosts.py`): `ssh.confirm_new_host_keys` (global, Vorgabe `true`) legt fest, ob neue
 Server-Schlüssel erst nach Bestätigung gemerkt werden; das Anlegen des ersten Kontos speichert `true`, ohne gespeicherten

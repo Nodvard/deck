@@ -14,11 +14,12 @@ from typing import Any
 
 from nodvard_sdk.types import Risk
 
+from . import commands
 from .capabilities import CONTAINER_NAME_RE
 from .compose_errors import UNSET_VAR_RE, scrub_compose_output
 from .detached import busy_check_command
 from .env_values import valid_env_names, with_saved_env
-from .image_updates import _IMAGE_ID_RE, canonical_repo, classify_registry_error, is_valid_ref, split_ref
+from .image_updates import OCI_MEDIA_TYPE_REASON, _IMAGE_ID_RE, canonical_repo, classify_registry_error, is_valid_ref, split_ref
 
 # --- Etiketten und strenge Prüfung ------------------------------------------------------
 
@@ -203,6 +204,10 @@ def is_self_image(image: str) -> bool:
     if parts is None:
         return False
     return parts[-1] in SELF_IMAGE_NAMES or tuple(parts[-2:]) in SELF_IMAGE_PATHS
+
+
+def is_helper_image(image: str) -> bool:
+    return tuple((_repo_parts(image) or [])[-2:]) == HELPER_IMAGE_PATH
 
 
 def is_helper_labels(labels: dict[str, str] | None) -> bool:
@@ -398,7 +403,7 @@ def cmd_probe(t: ComposeTarget) -> str:
     q = shlex.quote
     files = " ".join(q(f) for f in (*t.config_files, *t.env_files))
     script = (
-        f'v=$(docker compose version --short 2>/dev/null) && echo "@@compose=$v"; '
+        f'v=$({shlex.join(commands.compose_version())} 2>/dev/null) && echo "@@compose=$v"; '
         f"[ -d {q(t.working_dir)} ] && echo @@dir; "
         f'for f in {files}; do if [ -r "$f" ]; then echo "@@ok=$f"; elif [ -e "$f" ]; then echo "@@noread=$f"; '
         f'else echo "@@missing=$f"; fi; done'
@@ -410,7 +415,7 @@ def cmd_probe(t: ComposeTarget) -> str:
 
 
 def parse_probe(text: str, t: ComposeTarget) -> NotUpdatable | None:
-    major: int | None = None
+    has_compose = False
     have_dir = False
     noread: list[str] = []
     missing: list[str] = []
@@ -421,8 +426,7 @@ def parse_probe(text: str, t: ComposeTarget) -> NotUpdatable | None:
         if line == "@@busy":
             busy = True
         elif line.startswith("@@compose="):
-            m = re.match(r"v?(\d+)\.", line[len("@@compose="):].strip() + ".")
-            major = int(m.group(1)) if m else None
+            has_compose = commands.has_compose_v2(line[len("@@compose="):])
         elif line == "@@dir":
             have_dir = True
         elif line.startswith("@@noread="):
@@ -433,7 +437,7 @@ def parse_probe(text: str, t: ComposeTarget) -> NotUpdatable | None:
             env_noread = True
     if busy:
         return _why("busy", BUSY_TEXT)
-    if major is None or major < 2:
+    if not has_compose:
         return _why("compose_missing", "Docker Compose v2 („docker compose“) fehlt auf dem Host.")
     if not have_dir:
         return _why("dir", f"Projektordner {t.working_dir} fehlt auf dem Host.")
@@ -804,7 +808,9 @@ def describe_pull_failure(log: str, *, public: bool = False) -> str:
         reason = "Kein Platz mehr auf dem Host – „Docker-Speicher“ aufräumen."
     else:
         problem = classify_registry_error(recent)
-        if problem.kind == "error":
+        if problem.kind == "docker_old":
+            reason = f"{OCI_MEDIA_TYPE_REASON} Registry oder Mirror prüfen, bei Bedarf Docker aktualisieren und das Image erneut laden."
+        elif problem.kind == "error":
             if public:
                 reason = f"Herunterladen fehlgeschlagen – {DETAILS_HINT}"
             else:

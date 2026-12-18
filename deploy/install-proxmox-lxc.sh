@@ -3,6 +3,7 @@ set -euo pipefail
 
 readonly REPO="https://github.com/nodvard/deck"
 readonly RAW="https://raw.githubusercontent.com/nodvard/deck"
+readonly COMPOSE_SHA256="0f1af6ac1a68e5dfd008dbcfe3581cb247158608243fa0e799c4cdfbf2309edd"
 DRY_RUN="${DECK_DRY_RUN:-0}"
 CREATED=0
 
@@ -88,7 +89,7 @@ release_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "$REPO/releases/lat
 version="${release_url##*/tag/v}"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Die aktuelle veröffentlichte Version konnte nicht bestimmt werden."
 compose_url="$RAW/v$version/deploy/compose.standalone.yml"
-install_cmd="set -euo pipefail; export DEBIAN_FRONTEND=noninteractive TMPDIR=/tmp LC_ALL=C.UTF-8 LANG=C.UTF-8; apt-get update; apt-get install -y ca-certificates curl docker.io docker-compose; install -d -m 0755 /opt/nodvard-deck; curl -fsSL -o /opt/nodvard-deck/compose.yml '$compose_url'; grep -Fqx '    image: ghcr.io/nodvard/deck:latest' /opt/nodvard-deck/compose.yml; sed -i 's|ghcr.io/nodvard/deck:latest|ghcr.io/nodvard/deck:$version|' /opt/nodvard-deck/compose.yml; cd /opt/nodvard-deck; docker compose up -d"
+install_cmd="set -euo pipefail; export DEBIAN_FRONTEND=noninteractive TMPDIR=/tmp LC_ALL=C.UTF-8 LANG=C.UTF-8; apt-get update; apt-get install -y ca-certificates curl docker.io docker-compose; install -d -m 0755 /opt/nodvard-deck; curl --proto '=https' --proto-redir '=https' -fsSL -o /opt/nodvard-deck/compose.yml '$compose_url'; printf '%s  %s\\n' '$COMPOSE_SHA256' /opt/nodvard-deck/compose.yml | sha256sum -c -; grep -Fqx '    image: ghcr.io/nodvard/deck:latest' /opt/nodvard-deck/compose.yml; sed -i 's|ghcr.io/nodvard/deck:latest|ghcr.io/nodvard/deck:$version|' /opt/nodvard-deck/compose.yml; cd /opt/nodvard-deck; docker compose up -d"
 run pct exec "$DECK_CTID" -- bash -c "$install_cmd"
 
 if [[ "$DRY_RUN" == 1 ]]; then

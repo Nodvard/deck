@@ -1,10 +1,4 @@
-"""Der Waechter `scripts/check_core_purity.py`: der Kern kennt keine Extension.
-
-Geprueft werden die Sperrliste (Woerter wie Proxmox oder Ollama), das Wort "Shield" (mit den belegten Ausnahmen
-`asyncio.shield(` und Icon-Namen wie "shield-check") und der Paket-Praefix `nodvard_deck_ext_` der Extensions. Die Beispiele
-laufen gegen `check_file()` mit kleinen Dateien im tmp-Ordner; der echte Kern ist sauber, und die Ausnahmen darin sind genau die
-bekannten vier.
-"""
+"""Prüft die Sperrliste des Kern-Wächters samt den belegten Ausnahmen für `shield`."""
 
 from __future__ import annotations
 
@@ -55,8 +49,16 @@ def test_the_exceptions_for_shield_in_the_core_are_exactly_the_known_ones():
             stripped = purity._strip_comments(line)
             if re.search(r"\bshield\b(?=[-(])", stripped, re.IGNORECASE):
                 exempted.setdefault(path.relative_to(CORE_ROOT).as_posix(), []).append(stripped.strip())
-    assert sorted(exempted) == ["core/demo_seed.py", "core/gate.py", "services/custom_apps.py", "services/restore.py"], exempted
+    assert sorted(exempted) == [
+        "api/v1/ws.py",
+        "core/demo_seed.py", "core/gate.py", "core/ssh.py",
+        "services/custom_apps.py", "services/notifications.py", "services/restore.py",
+    ], exempted
+    assert exempted["api/v1/ws.py"] == ["await asyncio.wait_for(asyncio.shield(cleanup), timeout=SEND_TIMEOUT_S)"]
     assert exempted["core/gate.py"] == ["res = await asyncio.shield(task)"]
+    assert exempted["core/ssh.py"] == ["channel, running = await asyncio.shield(opening)"]
+    # Bestätigte Zustellungen werden vor dem Abbruch gespeichert.
+    assert exempted["services/notifications.py"] == ["await asyncio.shield(task)"]
     assert "asyncio.shield(" in exempted["services/restore.py"][0]
     assert '"shield-check"' in exempted["core/demo_seed.py"][0]
     assert '"shield-check"' in exempted["services/custom_apps.py"][0]

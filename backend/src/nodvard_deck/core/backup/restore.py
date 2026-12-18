@@ -21,10 +21,12 @@ from typing import Any
 
 from sqlalchemy.engine import make_url
 
+from ..byte_size import byte_limit_detail
 from . import container, snapshot, store
 from . import format as fmt
 from .errors import (
     BackupError,
+    BackupTooLarge,
     DamagedBackup,
     NotEnoughSpace,
     NotSqlite,
@@ -43,9 +45,14 @@ UPLOAD_NAME = "upload.ndbak"
 STAGING_NAME = "staging"
 META_NAME = "meta.json"
 PENDING_NAME = "pending.json"
+_PENDING_HEADER_BYTES = 256 * 1024
+_PENDING_HEADER_PREFIX = b'{"version":1,'
 JOURNAL_NAME = "journal.json"
 RESULT_NAME = "result.json"
 REPLACED_PREFIX = "replaced-"
+
+# Die neu formatierte Prüfliste braucht neben den Manifestdaten Platz für ihre eigenen Metadaten.
+MAX_RESTORE_INDEX_BYTES = 2 * fmt.MAX_MANIFEST_BYTES
 
 REPLACED_TTL_S = 30 * 24 * 3600
 """So lange bleibt der alte Stand unter `restore/replaced-...` liegen (Konten, Schlüssel im Klartext!), dann löscht ihn
@@ -161,7 +168,7 @@ def _fsync_dir(path: Path) -> None:
             os.close(fd)
 
 
-def write_json_atomic(path: Path, data: Any) -> None:
+def write_json_atomic(path: Path, data: Any, *, max_bytes: int | None = None, trailing_key: str | None = None) -> None:
     """Schreibt `path` ganz oder gar nicht (0600): erst eine Nachbardatei, dann `rename`."""
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     with contextlib.suppress(FileNotFoundError):
@@ -169,8 +176,19 @@ def write_json_atomic(path: Path, data: Any) -> None:
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, sort_keys=True, indent=1, ensure_ascii=False)
+            if trailing_key is None:
+                json.dump(data, fh, sort_keys=True, indent=1, ensure_ascii=False)
+            else:
+                header = json.dumps(
+                    {key: value for key, value in data.items() if key != trailing_key},
+                    separators=(",", ":"), ensure_ascii=False,
+                )
+                fh.write(header[:-1] + ",\n" + json.dumps(trailing_key) + ":")
+                json.dump(data[trailing_key], fh, sort_keys=True, indent=1, ensure_ascii=False)
+                fh.write("}")
             fh.flush()
+            if max_bytes is not None and (size := os.fstat(fd).st_size) > max_bytes:
+                raise BackupTooLarge(f"Die Prüfliste ist zu groß ({byte_limit_detail(max_bytes, size, 'Größe')}).")
             os.fsync(fh.fileno())
         os.replace(tmp, path)
     except BaseException:
@@ -188,10 +206,15 @@ def read_json(path: Path, *, max_bytes: int = 64 * 1024 * 1024) -> Any | None:
         return None
     try:
         with os.fdopen(fd, "rb") as fh:
-            raw = fh.read(max_bytes + 1)
-        if len(raw) > max_bytes:
+            size = os.fstat(fd).st_size
+            if size > max_bytes:
+                return None
+            raw = fh.read(size + 1)
+        if len(raw) > size:
             return None
-        return json.loads(raw)
+        text = raw.decode(json.detect_encoding(raw), "surrogatepass")
+        del raw
+        return json.loads(text)
     except (OSError, ValueError, RecursionError):
         return None
 
@@ -613,14 +636,22 @@ def list_ids(layout: Layout) -> list[str]:
         return []
 
 
-def validate_pending(raw: Any) -> dict[str, Any] | None:
-    """Prüft eine gelesene Vormerkung streng; `None`, wenn irgendetwas nicht stimmt."""
+def _validate_pending_metadata(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict) or raw.get("version") != 1:
         return None
     rid, source, at = raw.get("id"), raw.get("source"), raw.get("scheduled_at")
     if not isinstance(rid, str) or not ID_RE.fullmatch(rid) or source not in SOURCES:
         return None
     if not isinstance(at, (int, float)) or isinstance(at, bool) or not isinstance(raw.get("sign_out_all"), bool):
+        return None
+    if not isinstance(raw.get("actor"), dict) or not isinstance(raw.get("backup"), dict):
+        return None
+    return raw
+
+
+def validate_pending(raw: Any) -> dict[str, Any] | None:
+    """Prüft eine Vormerkung einschließlich der Prüfliste."""
+    if _validate_pending_metadata(raw) is None:
         return None
     files = raw.get("files")
     if not isinstance(files, dict) or fmt.ARC_DB not in files:
@@ -631,8 +662,6 @@ def validate_pending(raw: Any) -> dict[str, Any] | None:
         if not (isinstance(value, list) and len(value) == 2 and isinstance(value[0], str) and _SHA_RE.fullmatch(value[0])
                 and isinstance(value[1], int) and not isinstance(value[1], bool) and value[1] >= 0):
             return None
-    if not isinstance(raw.get("actor"), dict) or not isinstance(raw.get("backup"), dict):
-        return None
     return raw
 
 
@@ -643,7 +672,31 @@ def pending_fresh(pending: dict[str, Any], now: float) -> bool:
 
 
 def read_pending(layout: Layout) -> dict[str, Any] | None:
-    return validate_pending(read_json(layout.restore_dir / PENDING_NAME))
+    return validate_pending(read_json(layout.restore_dir / PENDING_NAME, max_bytes=MAX_RESTORE_INDEX_BYTES))
+
+
+def _read_pending_metadata(layout: Layout) -> dict[str, Any] | None:
+    path = layout.restore_dir / PENDING_NAME
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as fh:
+            if os.fstat(fd).st_size > MAX_RESTORE_INDEX_BYTES:
+                return None
+            prefix = fh.read(len(_PENDING_HEADER_PREFIX))
+            if prefix == _PENDING_HEADER_PREFIX:
+                line = fh.readline(_PENDING_HEADER_BYTES)
+                if line.endswith(b"\n"):
+                    header = prefix + line.rstrip(b"\r\n")
+                    if not header.endswith(b",") or fh.read(len(b'"files":{')) != b'"files":{':
+                        return None
+                    return _validate_pending_metadata(json.loads(header[:-1] + b"}"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    # Ältere Vormerkungen und große Metadaten bleiben lesbar.
+    pending = read_pending(layout)
+    if pending is not None:
+        pending.pop("files")
+    return pending
 
 
 def pending_exists(layout: Layout) -> bool:
@@ -662,7 +715,8 @@ def write_pending(
     }
     if validate_pending(pending) is None:
         raise ValueError("Vormerkung ungueltig")
-    write_json_atomic(layout.restore_dir / PENDING_NAME, pending)
+    # Der Status kann die erste Zeile lesen. Beim Start zählt weiterhin das ganze JSON.
+    write_json_atomic(layout.restore_dir / PENDING_NAME, pending, max_bytes=MAX_RESTORE_INDEX_BYTES, trailing_key="files")
     return pending
 
 
@@ -769,11 +823,21 @@ def cleanup_restore_dir(layout: Layout, *, keep: set[str] = frozenset()) -> None
 def sweep(layout: Layout, *, now: float | None = None, keep: set[str] | frozenset[str] = frozenset()) -> list[str]:
     """Räumt Aufgegebenes weg: ID-Ordner, die älter als `STAGING_TTL_S` sind, eine abgelaufene Vormerkung und den alten
     Stand nach 30 Tagen (`sweep_replaced`)."""
-    # Ausgenommen sind ID-Ordner einer noch gültigen Vormerkung, eines laufenden Einspielens und die in `keep` (gerade in
-    # Arbeit, z. B. eine laufende Prüfung).
     now = time.time() if now is None else now
+    return _sweep(layout, read_pending(layout), now=now, keep=keep)
+
+
+def sweep_status(layout: Layout, *, keep: set[str] | frozenset[str]) -> dict[str, Any] | None:
+    now = time.time()
+    pending = _read_pending_metadata(layout)
+    _sweep(layout, pending, now=now, keep=keep)
+    return pending if pending is not None and pending_fresh(pending, now) else None
+
+
+def _sweep(
+    layout: Layout, pending: dict[str, Any] | None, *, now: float, keep: set[str] | frozenset[str],
+) -> list[str]:
     removed: list[str] = []
-    pending = read_pending(layout)
     journal = read_json(layout.restore_dir / JOURNAL_NAME)
     protected: set[str] = set(keep)
     if pending is not None and pending_fresh(pending, now):
@@ -804,12 +868,10 @@ def sweep(layout: Layout, *, now: float | None = None, keep: set[str] | frozense
     return removed
 
 
-def hash_tree(root: Path) -> dict[str, list]:
+def _iter_tree_hashes(root: Path) -> Iterator[tuple[str, list]]:
     """Alle Dateien unter `root` mit sha256 und Größe; alles außer normalen Dateien und Ordnern (Links, Geräte ...)
     oder ein nicht erlaubter Name ist ein Fehler."""
-    found: dict[str, list] = {}
-
-    def walk(directory: Path, rel: PurePosixPath) -> None:
+    def walk(directory: Path, rel: PurePosixPath) -> Iterator[tuple[str, list]]:
         with os.scandir(directory) as it:
             entries = sorted(it, key=lambda e: e.name)
         for entry in entries:
@@ -818,17 +880,29 @@ def hash_tree(root: Path) -> dict[str, list]:
             if stat.S_ISDIR(st.st_mode):
                 if not fmt.is_restore_dir(child.as_posix()):
                     raise DamagedBackup("unerwarteter Ordner im Staging")
-                walk(Path(entry.path), child)
+                yield from walk(Path(entry.path), child)
             elif stat.S_ISREG(st.st_mode):
                 if not fmt.is_restore_file(child.as_posix()) or child.as_posix() == fmt.ARC_MANIFEST:
                     raise DamagedBackup("unerwartete Datei im Staging")
                 digest, size = snapshot.sha256_file(Path(entry.path))
-                found[child.as_posix()] = [digest, size]
+                yield child.as_posix(), [digest, size]
             else:
                 raise DamagedBackup("unerwarteter Eintrag im Staging")
 
-    walk(root, PurePosixPath())
-    return found
+    return walk(root, PurePosixPath())
+
+
+def hash_tree(root: Path) -> dict[str, list]:
+    return dict(_iter_tree_hashes(root))
+
+
+def _matches_tree(root: Path, expected: dict[str, list]) -> bool:
+    count = 0
+    for path, digest in _iter_tree_hashes(root):
+        if expected.get(path) != digest:
+            return False
+        count += 1
+    return count == len(expected)
 
 
 @dataclass
@@ -980,8 +1054,7 @@ def apply_pending(
     now = time.time() if now is None else now
     if not layout.restore_dir.is_dir() or not pending_exists(layout):
         return None
-    raw = read_json(layout.restore_dir / PENDING_NAME)
-    pending = validate_pending(raw)
+    pending = read_pending(layout)
     if pending is None:
         clear_pending(layout)
         finish_failed(layout, None, "Die Vormerkung war beschädigt und wurde verworfen.")
@@ -1008,10 +1081,10 @@ def _apply(layout: Layout, pending: dict[str, Any], *, known: set[str] | None, c
     try:
         if not stat.S_ISDIR(os.lstat(staging).st_mode):
             raise FileNotFoundError
-        actual = hash_tree(staging)
+        matches = _matches_tree(staging, pending["files"])
     except (OSError, DamagedBackup):
         raise fail("Die vorbereiteten Daten fehlen oder wurden verändert. Bitte die Sicherung noch einmal hochladen.") from None
-    if actual != pending["files"]:
+    if not matches:
         raise fail("Die vorbereiteten Daten wurden verändert. Bitte die Sicherung noch einmal hochladen.")
     if pending["source"] == "bootstrap":
         accounts = _has_users(layout.db_path)

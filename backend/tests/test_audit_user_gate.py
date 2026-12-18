@@ -66,6 +66,43 @@ async def test_creating_a_user_is_audited_with_name_and_roles(client, db_session
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["", "low"], ids=["empty_scope", "valid_scope"])
+async def test_account_visibility_requires_a_valid_approval_scope(client, db_session, scope):
+    from nodvard_deck.core import security
+    from nodvard_deck.models import Role, RolePermission, User
+    from nodvard_deck.services import audit, notifications
+
+    _, owner_id = await _owner(client)
+    role = Role(name="protokoll", permissions=[
+        RolePermission(permission=permission)
+        for permission in ("audit.read", "notifications.read", f"actions.approve:{scope}")
+    ])
+    db_session.add(User(username="gast", password_hash=security.hash_password(PASSWORD), roles=[role]))
+    await audit.log(
+        db_session, actor_type="system", actor_id="test", action="user.updated", outcome="success",
+        target_type="user", target_id=owner_id, detail={"username": "chef", "roles": ["owner"]},
+    )
+    notice = await notifications.send(
+        db_session, title="Kontomeldung", body="Das Konto wurde geändert.",
+        payload={"notification_type": "account.changed", "account_id": owner_id},
+    )
+    await db_session.commit()
+    login = await client.post("/api/v1/auth/login", json={"username": "gast", "password": PASSWORD})
+    assert login.status_code == 200, login.text
+    headers = _h(login.json()["access_token"])
+
+    result = await client.get("/api/v1/audit", params={"action": "user.updated"}, headers=headers)
+    assert result.status_code == 200, result.text
+    (entry,) = result.json()
+    assert ("username" in entry["detail"]) == bool(scope)
+    assert ("roles" in entry["detail"]) == bool(scope)
+
+    result = await client.get("/api/v1/notifications", headers=headers)
+    assert result.status_code == 200, result.text
+    assert (notice.id in {row["id"] for row in result.json()}) == bool(scope)
+
+
+@pytest.mark.asyncio
 async def test_a_refused_user_creation_leaves_no_audit_row(client, db_session):
     token, _ = await _owner(client)
     again = await client.post("/api/v1/users", json={"username": "chef", "password": NEW_PASSWORD}, headers=_h(token))
@@ -232,7 +269,9 @@ async def test_a_very_long_pattern_list_is_logged_by_count_only(client):
     """Sperrmuster haben keine Obergrenze; eine einzelne Protokollzeile soll davon nicht beliebig wachsen."""
     token, _ = await _owner(client)
     patterns = [f"muster-{i:04d}-" + "x" * 40 for i in range(500)]
-    r = await client.put("/api/v1/settings/security.deny_patterns", json={"value": patterns}, headers=_h(token))
+    r = await client.put(
+        "/api/v1/settings/security.deny_patterns", json={"value": patterns, "current_password": PASSWORD}, headers=_h(token),
+    )
     assert r.status_code == 200, r.text
 
     entries = (await client.get("/api/v1/audit?action=system.settings.changed", headers=_h(token))).json()

@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from dataclasses import dataclass
 from hashlib import sha256
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import urlsplit, urlunsplit
 
 from nodvard_sdk import sha256_fingerprint
 from nodvard_sdk.addresses import same_target, target_form
@@ -143,9 +145,10 @@ def secrets_to_clear(schema: dict[str, Any] | None, old: dict[str, Any], new: di
 
 SKIP_VERIFY_FIELD = "tls_insecure_skip_verify"
 PIN_FIELD = "tls_fingerprint_sha256"
+TlsMode = Literal["ca", "pin", "off", "locked"]
 
 
-def _tls_state(values: Any, pin_known: bool = True) -> tuple[str, str | None]:
+def _tls_state(values: Any, pin_known: bool = True) -> tuple[TlsMode, str | None]:
     """Was die Verbindung wirklich prüft, wie die Module es auswerten: ein Fingerabdruck geht vor dem Schalter."""
     values = values if isinstance(values, dict) else {}
     raw = values.get(PIN_FIELD) if pin_known else None
@@ -236,8 +239,52 @@ def secret_target_missing(schema: dict[str, Any] | None, values: dict[str, Any],
 
 def secret_target_revision(schema: dict[str, Any] | None, values: dict[str, Any], slot: dict[str, Any]) -> str | None:
     """Prüfwert für Ziel, Zertifikatsprüfung und Anmeldeart eines gebundenen Geheimnisses."""
-    targets = _secret_targets(schema, values, slot, include_transport=True)
-    return sha256(json.dumps(targets, sort_keys=True).encode()).hexdigest() if targets else None
+    snapshot = _secret_targets(schema, values, slot, include_transport=True)
+    return _target_revision(snapshot) if snapshot else None
+
+
+def _target_revision(snapshot: dict[str, Any]) -> str:
+    return sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class VaultSecretTarget:
+    addresses: list[str]
+    revision: str
+    tls_mode: TlsMode | None
+    fingerprint: str | None
+
+
+def _vault_address(value: str) -> str | None:
+    try:
+        parts = urlsplit(value)
+        _ = parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None:
+        return None
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+
+
+def vault_secret_target(
+    schema: dict[str, Any] | None, values: dict[str, Any], slot: dict[str, Any],
+) -> VaultSecretTarget | None:
+    """Zeigt nur die Angaben an, die man zum Prüfen des Ziels im Tresor braucht."""
+    snapshot = _secret_targets(schema, values, slot, include_transport=True)
+    targets = snapshot.get("targets")
+    tls_mode, fingerprint = snapshot.get("tls", (None, None)) if isinstance(targets, dict) else (None, None)
+    targets = targets if isinstance(targets, dict) else snapshot
+    addresses = []
+    for value in targets.values():
+        if not value:
+            continue
+        address = _vault_address(value) if isinstance(value, str) else None
+        if address is None:
+            return None
+        addresses.append(address)
+    if not addresses or tls_mode == "locked" or secret_name_twice(values, slot):
+        return None
+    return VaultSecretTarget(addresses, _target_revision(snapshot), tls_mode, fingerprint)
 
 
 def secrets_exposed_over_http(schema: dict[str, Any] | None, old: dict[str, Any], new: dict[str, Any]) -> list[str]:
@@ -357,10 +404,12 @@ async def clear_last_test(session: AsyncSession, ext_id: str) -> None:
 
 async def record_test(
     session: AsyncSession, ext_id: str, *, ok: bool, message: str, actor_id: str, mode: str, kind: str,
+    save_result: bool = True,
 ) -> None:
     from . import audit
 
-    await save_last_test(session, ext_id, ok=ok, message=message)
+    if save_result:
+        await save_last_test(session, ext_id, ok=ok, message=message)
     await audit.log(
         session, actor_type="user", actor_id=actor_id, action="extension.test",
         outcome="success" if ok else "failure", target_type="extension", target_id=ext_id,

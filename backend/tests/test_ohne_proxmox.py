@@ -18,6 +18,8 @@ from nodvard_deck.services import extensions as extensions_service
 from nodvard_deck.services import hosts as hosts_service
 from nodvard_deck.services.hosts import host_to_sdk
 
+from extension_test_support import enable_module
+
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 SSH_MODULES = ("terminal", "system", "docker", "shield", "scripts")
 
@@ -54,7 +56,7 @@ async def _setup(client, db_session, test_settings, *, enable: tuple[str, ...]) 
     await extensions_service.discover_and_sync(db_session, test_settings)
     headers = await _owner_token(client)
     for ext_id in enable:
-        res = await client.post(f"/api/v1/extensions/{ext_id}/enable", headers=headers)
+        res = await enable_module(client, f"/api/v1/extensions/{ext_id}/enable", headers=headers)
         assert res.status_code == 200 and res.json()["state"] == "enabled", res.text
     return headers
 
@@ -108,7 +110,7 @@ async def test_manual_server_gets_metrics_over_ssh_only_with_the_system_module(c
         assert res.status_code == 404, path
     assert await resolve_metrics_provider(host_to_sdk(host), None) is None
 
-    assert (await client.post("/api/v1/extensions/system/enable", headers=headers)).status_code == 200
+    assert (await enable_module(client, "/api/v1/extensions/system/enable", headers=headers)).status_code == 200
     provider = await resolve_metrics_provider(host_to_sdk(host), None)
     assert type(provider).__name__ == "SshMetricsProvider"
     # Kein eigener Verlauf des Anbieters: der Kern führt ihn selbst (alle 30 s), unabhängig von Proxmox.

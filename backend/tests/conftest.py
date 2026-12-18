@@ -28,6 +28,28 @@ from sqlalchemy.pool import StaticPool
 from nodvard_deck.models import Base
 from nodvard_deck.db.session import reset_engine_cache, set_engine_for_testing
 
+GROSSMENGEN_DIR = Path(__file__).parent / "grossmengen"
+
+
+def pytest_addoption(parser):
+    parser.addoption("--grossmengen", action="store_true", help="Großmengen vor dem Release prüfen")
+
+
+def pytest_ignore_collect(collection_path, config):
+    if collection_path == GROSSMENGEN_DIR and not config.getoption("--grossmengen"):
+        return True
+    return None
+
+
+def pytest_collection_modifyitems(config, items):
+    if config.getoption("--grossmengen"):
+        return
+    # Bei direkt angegebenen Pfaden übergeht pytest pytest_ignore_collect.
+    deselected = [item for item in items if item.path.is_relative_to(GROSSMENGEN_DIR)]
+    if deselected:
+        items[:] = [item for item in items if not item.path.is_relative_to(GROSSMENGEN_DIR)]
+        config.hook.pytest_deselected(items=deselected)
+
 
 @pytest.fixture(autouse=True)
 def _reset_event_bus():

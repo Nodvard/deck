@@ -1,8 +1,8 @@
 /** Dateimanager für registrierte Quellen: Ordner und Breadcrumbs sind direkte Kopierziele, andere Quellen nutzen die Ordnerauswahl.
- * Nur lesbare Einzeldateien sind übertragbar; Verschieben löscht das Original erst nach erfolgreichem Transfer mit Größenprüfung.
+ * Einzeldateien lassen sich zwischen Quellen kopieren und innerhalb einer Quelle verschieben.
  * source/path oder host/path in der Adresse wählen den Ordner; ungültige Werte zeigen den Start mit Hinweis. */
 import { styleRef } from "../../../extensions/_shared/frontend/src/csp";
-import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent } from "react";
 import { useSearchParams } from "react-router-dom";
 
 import { osLabel, StatusDot } from "../../../extensions/_shared/frontend/src/HostPicker";
@@ -12,10 +12,10 @@ import { CARD_BODY, CARD_CELL, CARD_CELL_PLAIN, CARD_HEAD, CARD_ROW, CARD_TABLE 
 import { Icon } from "../components/Icon";
 import { FilePreview, previewKind, type PreviewKind } from "../components/FilePreview";
 import { FolderPickerDialog, type FolderChoice } from "../components/FolderPickerDialog";
-import { api, ApiError, apiErrorFromBody, apiErrorFromResponse, apiFetchResponse, refreshAfterUnauthorized } from "../lib/api";
+import { api, ApiError, apiErrorFromBody, apiErrorFromResponse, apiFetch, apiFetchResponse, refreshAfterUnauthorized } from "../lib/api";
 import { saveFile } from "../lib/download";
 import { useWsSubscription } from "../lib/ws";
-import { useAuthStore } from "../state/auth";
+import { currentSessionGuard, useAuthStore } from "../state/auth";
 import { confirmDialog, promptDialog } from "../state/dialogs";
 
 interface FileSourceOut {
@@ -65,6 +65,27 @@ interface FileEntryOut {
 interface SearchHit {
   source_id: string;
   entry: FileEntryOut;
+}
+
+interface FilePage<T> {
+  items: T[];
+  next_cursor?: string | null;
+  total?: number | null;
+  failed_sources?: string[];
+}
+
+interface FileLocation { sourceId: string; path: string }
+type TransferFile = FileLocation & { name: string };
+type TransferRun = FileLocation & { id: string; name: string; isCurrentSession: () => boolean };
+type TransferEvent = { status?: string; bytes?: number; error?: string };
+
+function TransferSubscription({ run, onEvent }: { run: TransferRun; onEvent: (run: TransferRun, data: TransferEvent) => void }) {
+  useWsSubscription(`runs.${run.id}`, (payload) => onEvent(run, payload as TransferEvent));
+  return null;
+}
+
+function postFileChange<T = unknown>(path: string, body: object, isCurrentSession: () => boolean) {
+  return apiFetch<T>(path, { method: "POST", body: JSON.stringify(body), isCurrentSession });
 }
 
 function joinPath(base: string, name: string): string {
@@ -126,9 +147,11 @@ function sendUpload(
  * wiederholt -- der Fortschritt beginnt dann bei 0. Bei anderen Fehlern gibt es keinen
  * zweiten Versuch.
  */
-async function uploadWithProgress(sourceId: string, dirPath: string, file: File, onProgress: (percent: number) => void): Promise<string | null> {
+async function uploadWithProgress(
+  sourceId: string, dirPath: string, file: File, onProgress: (percent: number) => void, isCurrentSession: () => boolean,
+): Promise<string | null> {
   let res = await sendUpload(sourceId, dirPath, file, onProgress);
-  if (res.status === 401 && (await refreshAfterUnauthorized())) {
+  if (res.status === 401 && isCurrentSession() && (await refreshAfterUnauthorized()) && isCurrentSession()) {
     onProgress(0);
     res = await sendUpload(sourceId, dirPath, file, onProgress);
   }
@@ -153,7 +176,12 @@ export function FilesPage(): JSX.Element {
   const [sourceHosts, setSourceHosts] = useState<Record<string, SourceHost>>({});
   const [sourceId, setSourceId] = useState<string | null>(null);
   const [path, setPath] = useState("/");
-  const [entries, setEntries] = useState<FileEntryOut[] | null>(null);
+  const [listing, setListing] = useState<(FileLocation & { items: FileEntryOut[] }) | null>(null);
+  const entries = listing?.sourceId === sourceId && listing.path === path ? listing.items : null;
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [total, setTotal] = useState<number | null>(null);
+  const [listStart, setListStart] = useState(0);
+  const [listLoading, setListLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -164,13 +192,33 @@ export function FilesPage(): JSX.Element {
   const [query, setQuery] = useState("");
   const [searchError, setSearchError] = useState<string | null>(null);
   const [searchHits, setSearchHits] = useState<SearchHit[] | null>(null);
+  const [searchWarning, setSearchWarning] = useState<string | null>(null);
+  const [searchCursor, setSearchCursor] = useState<string | null>(null);
+  const [searchTotal, setSearchTotal] = useState<number | null>(null);
+  const [searchStart, setSearchStart] = useState(0);
+  const [searchLoading, setSearchLoading] = useState(false);
   const searchRequest = useRef(0);
-  const [transferRunId, setTransferRunId] = useState<string | null>(null);
+  const activeSearchRequest = useRef<number | null>(null);
+  const pendingSearch = useRef<string | null>(null);
+  const clearSearch = useCallback(() => {
+    searchRequest.current++;
+    pendingSearch.current = null;
+    setSearchHits(null);
+    setSearchWarning(null);
+    setSearchCursor(null);
+    setSearchTotal(null);
+    setSearchStart(0);
+    setSearchError(null);
+  }, []);
+  const [transferRuns, setTransferRuns] = useState<TransferRun[]>([]);
   const [uploadProgress, setUploadProgress] = useState<{ name: string; percent: number } | null>(null);
   const [draggingPath, setDraggingPath] = useState<string | null>(null);
   const [dropTargetKey, setDropTargetKey] = useState<string | null>(null);
-  const [picker, setPicker] = useState<{ fromSourceId: string; entry: { path: string; name: string; size?: number | null }; targetSourceId: string | null } | null>(null);
-  const [pendingMove, setPendingMove] = useState<{ runId: string; sourceId: string; path: string; name: string; size: number | null } | null>(null);
+  const [picker, setPicker] = useState<{
+    file: TransferFile;
+    targetSourceId: string | null;
+    isCurrentSession: () => boolean;
+  } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [searchParams, setSearchParams] = useSearchParams();
   const addressKey = searchParams.toString();
@@ -223,10 +271,10 @@ export function FilesPage(): JSX.Element {
       problem = `Der Ordner „${want.path}“ ist ungültig: Ein Pfad beginnt mit „/“. Du siehst den Hauptordner.`;
     }
     setNotice(problem);
+    clearSearch();
     if (target) {
       setSourceId(target.source_id);
       setPath(folder ?? "/");
-      setSearchHits(null);
     } else if (!sourceId && sources.length > 0) {
       setSourceId(sources[0].source_id);
       setPath(asksForSource ? "/" : folder ?? "/");
@@ -263,63 +311,65 @@ export function FilesPage(): JSX.Element {
   // Nur die zuletzt angeforderte Liste zählt: Eine verspätete Antwort einer anderen Quelle oder eines anderen Ordners
   // zeigte sonst deren Pfade, und Umbenennen oder Löschen träfe sie auf der jetzt gewählten Quelle.
   const listRequest = useRef(0);
-  const loadDir = useCallback((sid: string, p: string) => {
+  const currentView = useRef<FileLocation | null>(null);
+  useLayoutEffect(() => {
+    currentView.current = sourceId ? { sourceId, path } : null;
+    return () => { currentView.current = null; };
+  }, [sourceId, path]);
+
+  const loadDir = useCallback((sid: string, p: string, cursor?: string, start = 0) => {
+    const isCurrentView = () => currentView.current?.sourceId === sid && currentView.current.path === p;
+    if (!isCurrentView()) return;
     const request = ++listRequest.current;
     setError(null);
-    setEntries(null);
+    setListLoading(true);
+    if (!cursor) {
+      setListing(null);
+      setNextCursor(null);
+      setTotal(null);
+      setListStart(0);
+    }
     api
-      .get<{ items: FileEntryOut[] }>(`/files/${encodeURIComponent(sid)}/list?path=${encodeURIComponent(p)}`)
+      .get<FilePage<FileEntryOut>>(`/files/${encodeURIComponent(sid)}/list?path=${encodeURIComponent(p)}&paged=true${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`)
       .then((res) => {
-        if (request === listRequest.current) setEntries(res.items);
+        if (request !== listRequest.current || !isCurrentView()) return;
+        setListing((previous) => ({
+          sourceId: sid, path: p,
+          items: cursor && previous?.sourceId === sid && previous.path === p ? [...previous.items, ...res.items] : res.items,
+        }));
+        setNextCursor(res.next_cursor ?? null);
+        setTotal(res.total ?? null);
+        setListStart(start);
       })
       .catch((err: unknown) => {
-        if (request === listRequest.current) setError(err instanceof ApiError ? err.message : String(err));
-      });
+        if (request !== listRequest.current || !isCurrentView()) return;
+        if (cursor && err instanceof ApiError && err.status === 400) {
+          loadDir(sid, p);
+          return;
+        }
+        setError(err instanceof ApiError ? err.message : String(err));
+      })
+      .finally(() => { if (request === listRequest.current && isCurrentView()) setListLoading(false); });
   }, []);
 
   useEffect(() => {
     if (sourceId) loadDir(sourceId, path);
   }, [sourceId, path, loadDir]);
 
-  useWsSubscription(transferRunId ? `runs.${transferRunId}` : null, (payload) => {
-    const data = payload as { status?: string; bytes?: number; error?: string };
+  function onTransferEvent(run: TransferRun, data: TransferEvent) {
+    const isCurrentSession = run.isCurrentSession();
+    const finished = data.status === "succeeded" || data.status === "failed";
+    if (finished || !isCurrentSession) setTransferRuns((runs) => runs.filter(({ id }) => id !== run.id));
+    if (!isCurrentSession) return;
     if (data.status === "succeeded") {
-      setMessage(`Transfer abgeschlossen (${formatSize(data.bytes ?? 0)}).`);
-      setTransferRunId(null);
-      if (pendingMove && pendingMove.runId === transferRunId) {
-        const move = pendingMove;
-        setPendingMove(null);
-        // Das Original nur löschen, wenn genau so viele Bytes angekommen sind, wie die Quelle beim
-        // Anzeigen hatte -- sonst wäre nach einer leeren oder halben Kopie alles weg.
-        if (move.size === null || data.bytes !== move.size) {
-          setMessage(
-            move.size === null
-              ? `'${move.name}' kopiert, aber das Original bleibt: Die Größe der Quelle war nicht bekannt, ob alles angekommen ist, lässt sich nicht prüfen.`
-              : `'${move.name}' kopiert, aber das Original bleibt: Es kamen ${formatSize(data.bytes ?? 0)} an, die Quelle hat ${formatSize(move.size)}. Bitte prüfe die Kopie.`,
-          );
-          if (sourceId) loadDir(sourceId, path);
-          return;
-        }
-        void api
-          .post(`/files/${encodeURIComponent(move.sourceId)}/remove`, { path: move.path, recursive: false })
-          .then(() => {
-            setMessage(`'${move.name}' verschoben (${formatSize(data.bytes ?? 0)}).`);
-            if (sourceId) loadDir(sourceId, path);
-          })
-          .catch((err: unknown) =>
-            setMessage(`Kopiert, aber Original nicht gelöscht: ${err instanceof ApiError ? err.message : String(err)}`),
-          );
-        return;
-      }
-      if (sourceId) loadDir(sourceId, path);
+      setMessage(`'${run.name}' kopiert (${formatSize(data.bytes ?? 0)}).`);
+      loadDir(run.sourceId, run.path);
     } else if (data.status === "failed") {
       setMessage(`Transfer fehlgeschlagen: ${data.error ?? "unbekannter Fehler"}`);
-      setTransferRunId(null);
-      setPendingMove(null);
     } else if (typeof data.bytes === "number") {
-      setMessage(`Transfer läuft … (${formatSize(data.bytes)})`);
+      setMessage(`Kopiere '${run.name}' … (${formatSize(data.bytes)})`);
     }
-  });
+  }
 
   function breadcrumbs(): { label: string; path: string }[] {
     const parts = path.split("/").filter(Boolean);
@@ -349,11 +399,15 @@ export function FilesPage(): JSX.Element {
 
   async function upload(file: File) {
     if (!sourceId) return;
+    const isCurrentSession = currentSessionGuard();
     setBusy(true);
     setMessage(null);
     setUploadProgress({ name: file.name, percent: 0 });
     try {
-      const notice = await uploadWithProgress(sourceId, path, file, (percent) => setUploadProgress({ name: file.name, percent }));
+      const notice = await uploadWithProgress(sourceId, path, file, (percent) => {
+        if (isCurrentSession()) setUploadProgress({ name: file.name, percent });
+      }, isCurrentSession);
+      if (!isCurrentSession()) return;
       setMessage(notice ? `'${file.name}' hochgeladen. ${notice}` : `'${file.name}' hochgeladen.`);
       loadDir(sourceId, path);
     } catch (err) {
@@ -366,40 +420,43 @@ export function FilesPage(): JSX.Element {
 
   async function mkdir() {
     if (!sourceId) return;
+    const isCurrentSession = currentSessionGuard();
     const name = await promptDialog("Name des neuen Ordners:");
     if (!name) return;
     try {
-      await api.post(`/files/${encodeURIComponent(sourceId)}/mkdir`, { path: joinPath(path, name) });
-      loadDir(sourceId, path);
+      await postFileChange(`/files/${encodeURIComponent(sourceId)}/mkdir`, { path: joinPath(path, name) }, isCurrentSession);
+      if (isCurrentSession()) loadDir(sourceId, path);
     } catch (err) {
-      setMessage(`Fehler: ${err instanceof ApiError ? err.message : String(err)}`);
+      if (isCurrentSession()) setMessage(`Fehler: ${err instanceof ApiError ? err.message : String(err)}`);
     }
   }
 
   async function rename(entry: FileEntryOut) {
     if (!sourceId) return;
+    const isCurrentSession = currentSessionGuard();
     const newName = await promptDialog(`Neuer Name für '${entry.name}':`, entry.name);
     if (!newName || newName === entry.name) return;
     try {
-      await api.post(`/files/${encodeURIComponent(sourceId)}/rename`, { src: entry.path, dst: joinPath(path, newName) });
-      loadDir(sourceId, path);
+      await postFileChange(`/files/${encodeURIComponent(sourceId)}/rename`, { src: entry.path, dst: joinPath(path, newName) }, isCurrentSession);
+      if (isCurrentSession()) loadDir(sourceId, path);
     } catch (err) {
-      setMessage(`Fehler: ${err instanceof ApiError ? err.message : String(err)}`);
+      if (isCurrentSession()) setMessage(`Fehler: ${err instanceof ApiError ? err.message : String(err)}`);
     }
   }
 
   async function remove(entry: FileEntryOut) {
     if (!sourceId) return;
+    const isCurrentSession = currentSessionGuard();
     const ok = await confirmDialog(`'${entry.name}' wirklich löschen?`, { danger: true, confirmLabel: "Löschen" });
     if (!ok) return;
     try {
       // Ein Link auf einen Ordner ist auch ein Ordner (`is_dir`), wird aber nur als Link
       // entfernt: rekursives Löschen lehnt die Quelle bei Links ab, das Ziel bleibt.
       const recursive = entry.is_dir && entry.metadata?.symlink !== true;
-      await api.post(`/files/${encodeURIComponent(sourceId)}/remove`, { path: entry.path, recursive });
-      loadDir(sourceId, path);
+      await postFileChange(`/files/${encodeURIComponent(sourceId)}/remove`, { path: entry.path, recursive }, isCurrentSession);
+      if (isCurrentSession()) loadDir(sourceId, path);
     } catch (err) {
-      setMessage(`Fehler: ${err instanceof ApiError ? err.message : String(err)}`);
+      if (isCurrentSession()) setMessage(`Fehler: ${err instanceof ApiError ? err.message : String(err)}`);
     }
   }
 
@@ -408,7 +465,7 @@ export function FilesPage(): JSX.Element {
   function onEntryDragStart(e: DragEvent, entry: FileEntryOut) {
     if (!sourceId || !canTransfer(entry)) return; // Ordner (siehe Modul-Docstring) und Links ins Leere sind keine Transfer-Quelle
     e.dataTransfer.effectAllowed = "copy";
-    e.dataTransfer.setData(DRAG_MIME, JSON.stringify({ sourceId, path: entry.path, name: entry.name, size: entry.size }));
+    e.dataTransfer.setData(DRAG_MIME, JSON.stringify({ sourceId, path: entry.path, name: entry.name }));
     setDraggingPath(entry.path);
   }
 
@@ -429,35 +486,51 @@ export function FilesPage(): JSX.Element {
   }
 
   async function startTransfer(
-    dragged: { sourceId: string; path: string; name: string; size?: number | null },
+    file: TransferFile,
     targetSourceId: string,
     targetDirPath: string,
     move = false,
+    isCurrentSession = currentSessionGuard(),
   ) {
-    const destPath = joinPath(targetDirPath, dragged.name);
-    if (dragged.sourceId === targetSourceId && destPath === dragged.path) {
+    if (!isCurrentSession()) return;
+    const sameSource = file.sourceId === targetSourceId;
+    const destPath = joinPath(targetDirPath, file.name);
+    if (sameSource && destPath === file.path) {
       setMessage("Ziel ist identisch mit der Quelle, nichts zu tun.");
       return;
     }
     try {
-      const res = await api.post<{ run_id: string }>("/files/transfer", {
-        from: { source: dragged.sourceId, path: dragged.path },
+      if (move) {
+        if (!sameSource) return;
+        await postFileChange(`/files/${encodeURIComponent(file.sourceId)}/rename`, {
+          src: file.path, dst: destPath,
+        }, isCurrentSession);
+        if (!isCurrentSession()) return;
+        setMessage(`'${file.name}' verschoben.`);
+        loadDir(targetSourceId, targetDirPath);
+        loadDir(file.sourceId, file.path.substring(0, file.path.lastIndexOf("/")) || "/");
+        return;
+      }
+      const res = await postFileChange<{ run_id: string }>("/files/transfer", {
+        from: { source: file.sourceId, path: file.path },
         to: { source: targetSourceId, path: destPath },
-      });
-      setTransferRunId(res.run_id);
-      if (move) setPendingMove({ runId: res.run_id, sourceId: dragged.sourceId, path: dragged.path, name: dragged.name, size: dragged.size ?? null });
+      }, isCurrentSession);
+      if (!isCurrentSession()) return;
+      setTransferRuns((runs) => [...runs, {
+        id: res.run_id, name: file.name, sourceId: targetSourceId, path: targetDirPath, isCurrentSession,
+      }]);
       const targetLabel = sources?.find((s) => s.source_id === targetSourceId)?.label ?? targetSourceId;
-      setMessage(`${move ? "Verschiebe" : "Kopiere"} '${dragged.name}' nach ${targetLabel} · ${destPath} …`);
+      setMessage(`Kopiere '${file.name}' nach ${targetLabel} · ${destPath} …`);
     } catch (err) {
-      setMessage(`Fehler: ${err instanceof ApiError ? err.message : String(err)}`);
+      if (isCurrentSession()) setMessage(`Fehler: ${err instanceof ApiError ? err.message : String(err)}`);
     }
   }
 
-  function readDragged(e: DragEvent): { sourceId: string; path: string; name: string; size?: number | null } | null {
+  function readDragged(e: DragEvent): TransferFile | null {
     e.preventDefault();
     setDropTargetKey(null);
     const raw = e.dataTransfer.getData(DRAG_MIME);
-    return raw ? (JSON.parse(raw) as { sourceId: string; path: string; name: string; size?: number | null }) : null;
+    return raw ? (JSON.parse(raw) as TransferFile) : null;
   }
 
   async function handleDrop(e: DragEvent, targetSourceId: string, targetDirPath: string) {
@@ -469,33 +542,65 @@ export function FilesPage(): JSX.Element {
    * statt blind in deren Wurzel zu kopieren. */
   function handleSourceDrop(e: DragEvent, targetSourceId: string) {
     const dragged = readDragged(e);
-    if (dragged) setPicker({ fromSourceId: dragged.sourceId, entry: dragged, targetSourceId });
+    if (dragged) setPicker({ file: dragged, targetSourceId, isCurrentSession: currentSessionGuard() });
   }
 
   function onPicked(choice: FolderChoice) {
     if (!picker) return;
-    void startTransfer({ sourceId: picker.fromSourceId, ...picker.entry }, choice.sourceId, choice.dirPath, choice.move);
+    void startTransfer(picker.file, choice.sourceId, choice.dirPath, choice.move, picker.isCurrentSession);
   }
 
-  async function runSearch() {
-    const request = ++searchRequest.current;
-    if (!query.trim()) {
+  async function runSearch(term: string, cursor?: string) {
+    if (!term.trim()) {
+      clearSearch();
       setSearchError("Bitte einen Suchbegriff eingeben.");
-      setSearchHits(null);
       return;
     }
-    setSearchError(null);
-    try {
-      const hits = await api.get<SearchHit[]>(`/files/search?q=${encodeURIComponent(query)}`);
-      if (request === searchRequest.current) setSearchHits(hits);
-    } catch (err) {
-      if (request === searchRequest.current) setMessage(`Fehler: ${err instanceof ApiError ? err.message : String(err)}`);
+    if (activeSearchRequest.current !== null) {
+      if (!cursor && activeSearchRequest.current !== searchRequest.current) pendingSearch.current = term;
+      return;
     }
+    if (!cursor) clearSearch();
+    const request = ++searchRequest.current;
+    activeSearchRequest.current = request;
+    setSearchError(null);
+    setSearchLoading(true);
+    try {
+      const page = await api.get<FilePage<SearchHit>>(`/files/search/page?q=${encodeURIComponent(term)}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
+      if (request === searchRequest.current) {
+        setSearchHits((previous) => cursor ? [...(previous ?? []), ...page.items] : page.items);
+        setSearchCursor(page.next_cursor ?? null);
+        setSearchTotal(page.total ?? null);
+        if (cursor && searchHits && searchStart + 500 < searchHits.length + page.items.length) {
+          setSearchStart((start) => start + 500);
+        }
+        setSearchWarning(page.failed_sources?.length ? `Diese Quellen konnten nicht vollständig durchsucht werden: ${page.failed_sources.join(", ")}.` : null);
+      }
+    } catch (err) {
+      if (request === searchRequest.current) setSearchError(err instanceof ApiError ? err.message : String(err));
+    } finally {
+      activeSearchRequest.current = null;
+      if (pendingSearch.current !== null) void runSearch(pendingSearch.current);
+      else setSearchLoading(false);
+    }
+  }
+
+  function showMoreEntries() {
+    if (!entries || !sourceId) return;
+    if (listStart + 500 < entries.length) setListStart((start) => start + 500);
+    else if (nextCursor) loadDir(sourceId, path, nextCursor, Math.floor(entries.length / 500) * 500);
+  }
+
+  function showMoreHits() {
+    if (!searchHits) return;
+    if (searchStart + 500 < searchHits.length) setSearchStart((start) => start + 500);
+    else if (searchCursor) void runSearch(query, searchCursor);
   }
 
   return (
     // Handy: Quellen über der Liste statt fest 192 px daneben.
     <div className="flex h-full flex-col gap-4 p-4 sm:p-6 lg:flex-row">
+      {transferRuns.map((run) => <TransferSubscription key={run.id} run={run} onEvent={onTransferEvent} />)}
       <div className={`w-full shrink-0 ${sources?.length === 0 ? "lg:max-w-xl" : "lg:w-48"}`}>
         <h2 className="mb-2 text-lg font-semibold">Dateien</h2>
         {notice && (
@@ -534,7 +639,7 @@ export function FilesPage(): JSX.Element {
                 onClick={() => {
                   setSourceId(s.source_id);
                   setPath("/");
-                  setSearchHits(null);
+                  clearSearch();
                   setNotice(null);
                 }}
                 onDragOver={canDropAt(s.source_id, `side:${s.source_id}`)}
@@ -558,7 +663,7 @@ export function FilesPage(): JSX.Element {
                     type="button"
                     onClick={() => {
                       setPath(place.path);
-                      setSearchHits(null);
+                      clearSearch();
                       setMessage(null);
                     }}
                     title={place.hint ? `${place.hint} (${place.path})` : place.path}
@@ -603,14 +708,12 @@ export function FilesPage(): JSX.Element {
             aria-invalid={Boolean(searchError)}
             value={query}
             onChange={(e) => {
-              searchRequest.current++;
               setQuery(e.target.value);
-              setSearchError(null);
-              setSearchHits(null);
+              clearSearch();
             }}
-            onKeyDown={(e) => e.key === "Enter" && void runSearch()}
+            onKeyDown={(e) => e.key === "Enter" && void runSearch(query)}
           />
-          <button type="button" onClick={() => void runSearch()} className="rounded bg-white/10 px-2 py-1 text-xs hover:bg-white/20">
+          <button type="button" disabled={searchLoading} onClick={() => void runSearch(query)} className="rounded bg-white/10 px-2 py-1 text-xs hover:bg-white/20">
             Suchen
           </button>
           {activeSource?.caps.mkdir && (
@@ -658,18 +761,33 @@ export function FilesPage(): JSX.Element {
           <div className="mb-4">
             <div className="mb-1 flex items-center justify-between">
               <h3 className="text-sm font-semibold opacity-80">Suchergebnisse für '{query}'</h3>
-              <button type="button" onClick={() => setSearchHits(null)} className="text-xs opacity-60 hover:opacity-100">
+              <button type="button" onClick={clearSearch} className="text-xs opacity-60 hover:opacity-100">
                 schließen
               </button>
             </div>
+            {searchWarning && <>
+              <p role="status" className="mb-1 text-sm text-amber-300">
+                Die Suche ist unvollständig. Mindestens eine Ordnerliste oder ein Dateiinhalt konnte nicht gelesen werden.
+              </p>
+              <p className="mb-1 text-sm text-amber-300">{searchWarning}</p>
+            </>}
             <ul className="text-sm">
-              {searchHits.length === 0 && <li className="opacity-60">Keine Treffer.</li>}
-              {searchHits.map((hit) => (
+              {searchHits.length === 0 && !searchError && !searchWarning && <li className="opacity-60">Keine Treffer.</li>}
+              {searchHits.slice(searchStart, searchStart + 500).map((hit) => (
                 <li key={`${hit.source_id}:${hit.entry.path}`} className="py-0.5">
                   <span className="opacity-50">{hit.source_id}</span> {hit.entry.path}
                 </li>
               ))}
             </ul>
+            <p className="text-xs opacity-70">
+              {searchTotal === null ? `${searchHits.length} Treffer geladen.` : `${searchHits.length} von ${searchTotal} Treffern geladen. Noch ${Math.max(0, searchTotal - searchHits.length)} nicht geladen.`}
+              {searchCursor && searchTotal === null ? " Weitere Treffer vorhanden." : ""}
+            </p>
+            {searchHits.length > 0 && <p className="text-xs opacity-70">Anzeige: Treffer {searchStart + 1} bis {Math.min(searchStart + 500, searchHits.length)}.</p>}
+            {searchStart > 0 && <button type="button" onClick={() => setSearchStart((start) => Math.max(0, start - 500))}>Vorherige Treffer</button>}
+            {(searchStart + 500 < searchHits.length || searchCursor) && (
+              <button type="button" disabled={searchLoading} onClick={showMoreHits}>Weitere Treffer laden</button>
+            )}
           </div>
         )}
 
@@ -697,7 +815,7 @@ export function FilesPage(): JSX.Element {
                 </tr>
               </thead>
               <tbody role="rowgroup" className={CARD_BODY}>
-                {entries.map((entry) => (
+                {entries.slice(listStart, listStart + 500).map((entry) => (
                   <tr role="row"
                     key={entry.path}
                     draggable={canTransfer(entry)}
@@ -758,7 +876,11 @@ export function FilesPage(): JSX.Element {
                           {canTransfer(entry) && sourceId && (
                             <button
                               type="button"
-                              onClick={() => setPicker({ fromSourceId: sourceId, entry: { path: entry.path, name: entry.name, size: entry.size }, targetSourceId: null })}
+                              onClick={() => setPicker({
+                                file: { sourceId, path: entry.path, name: entry.name },
+                                targetSourceId: null,
+                                isCurrentSession: currentSessionGuard(),
+                              })}
                               className="rounded bg-white/10 px-1.5 py-0.5 text-xs hover:bg-white/20"
                             >
                               Kopieren nach …
@@ -783,14 +905,28 @@ export function FilesPage(): JSX.Element {
             </table>
           </div>
         )}
+        {entries && (
+          <div className="mt-2 flex flex-wrap gap-3 text-sm">
+            <p>
+              {total === null ? `${entries.length} Einträge geladen.` : `${entries.length} von ${total} Einträgen geladen. Noch ${Math.max(0, total - entries.length)} nicht geladen.`}
+              {nextCursor && total === null ? " Weitere Einträge vorhanden." : ""}
+            </p>
+            {entries.length > 0 && <p>Anzeige: Einträge {listStart + 1} bis {Math.min(listStart + 500, entries.length)}.</p>}
+            {listStart > 0 && <button type="button" onClick={() => setListStart((start) => Math.max(0, start - 500))}>Vorherige Einträge</button>}
+            {(listStart + 500 < entries.length || nextCursor) && (
+              <button type="button" disabled={listLoading} onClick={showMoreEntries}>Weitere laden</button>
+            )}
+          </div>
+        )}
       </div>
       <FolderPickerDialog
         open={picker !== null}
         onOpenChange={(open) => !open && setPicker(null)}
         sources={sources ?? []}
-        fileName={picker?.entry.name ?? ""}
+        fileName={picker?.file.name ?? ""}
         initialSourceId={picker?.targetSourceId ?? null}
-        allowMove={Boolean(sources?.find((s) => s.source_id === picker?.fromSourceId)?.caps.remove)}
+        moveSourceId={sources?.find((s) => s.source_id === picker?.file.sourceId && s.caps.rename)?.source_id ?? null}
+        isCurrentSession={picker?.isCurrentSession}
         onConfirm={onPicked}
       />
     </div>

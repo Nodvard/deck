@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 
 @pytest.mark.asyncio
-async def test_schema_has_28_core_tables(db_session: AsyncSession) -> None:
+async def test_schema_has_29_core_tables(db_session: AsyncSession) -> None:
     def _table_names(sync_conn) -> set[str]:
         return set(inspect(sync_conn).get_table_names())
 
@@ -19,7 +19,8 @@ async def test_schema_has_28_core_tables(db_session: AsyncSession) -> None:
     names = await names.run_sync(_table_names)
     assert "secret_grants" not in names
     assert "host_merges" in names
-    assert len(names) == 28, names
+    assert "daily_notification_markers" in names
+    assert len(names) == 29, names
 
 
 @pytest.mark.asyncio

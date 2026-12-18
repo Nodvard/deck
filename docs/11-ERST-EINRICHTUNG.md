@@ -290,9 +290,28 @@ Was du eintippst oder einfügst, wird beim Abschicken aus dem Formular gelöscht
 
 ### 3.3 Einrichtungsbefehl auf dem Server ausführen
 
-Der Befehl besteht aus **kurzen Zeilen mit höchstens 1000 Zeichen**. Mit **Kopieren** (geht auch auf `http://`, ohne
-sicheren Kontext) in die Zwischenablage, auf dem Server anmelden (per `ssh`, am Bildschirm oder über die
-Konsole deiner VM-Verwaltung), vollständig einfügen, Enter. Die Zeilenumbrüche gehören zum Befehl. Er
+Oben steht der **kurze Befehl**: eine einzige Zeile mit weniger als 300 Zeichen, etwa
+
+```sh
+F=$(mktemp) && curl -fsS -o "$F" 'http://192.168.1.10:8080/api/v1/einrichtung/<token>' && echo '<prüfsumme>  '"$F" | sha256sum -c - && sh "$F"; rm -f "$F"
+```
+
+Mit **Kopieren** (geht auch auf `http://`, ohne sicheren Kontext) in die Zwischenablage, auf dem Server anmelden (per
+`ssh`, am Bildschirm oder über die Konsole deiner VM-Verwaltung), einfügen, Enter. Der Befehl lädt das
+Einrichtungsskript von Nodvard Deck in eine eigene Datei, prüft dessen SHA-256-Prüfsumme, die fest im Befehl steht,
+und führt es erst dann aus. Ein verändertes Skript läuft nicht, auch nicht über `http://` im Heimnetz. Die Datei wird
+danach gelöscht. Fehlt `curl`, nimm die Zeile darunter mit `wget`. Die Adresse im Befehl gilt **30 Minuten**, danach
+die Seite neu laden. Sie gilt nur für diesen Server und Schlüssel und nur, solange du angemeldet bist.
+
+Die Adresse von Nodvard Deck im Befehl ist die, unter der du die Seite gerade geöffnet hast. Erreicht der Server
+Nodvard Deck unter einer anderen Adresse, setze `NODVARD_DECK_PUBLIC_URL` (nur Schema, Rechner und Port, etwa
+`http://192.168.1.10:8080`). Ist die Seite über `localhost` offen und die Variable nicht gesetzt, zeigt Nodvard Deck
+einen Hinweis und gleich den langen Befehl.
+
+**Ohne Verbindung zu Nodvard Deck** (aufklappbar unter dem kurzen Befehl): Der lange Befehl bringt alles mit und
+braucht keine Verbindung zurück. Er besteht aus **kurzen Zeilen mit höchstens 1000 Zeichen**, ist mit den
+Hilfsskripten aber mehrere Kilobyte lang; manche Webkonsolen hängen beim Einfügen. Vollständig einfügen, Enter. Die
+Zeilenumbrüche gehören zum Befehl. Beide Befehle tun dasselbe. Er
 
 - legt den Benutzer an, falls nötig (ohne Passwort, Anmeldung nur mit dem Schlüssel),
 - trägt den öffentlichen Schlüssel in `~/.ssh/authorized_keys` ein (mit `restrict,pty`: Terminal, Dateien und Befehle
@@ -376,19 +395,15 @@ Ab der Liste geht es auch schneller: **Prüfen** neben jedem Server zeigt das Er
 Wann das Abzeichen des Zugangs grün wird und wie neue Server-Schlüssel gemerkt werden: [Anhang E.6](#e6-server-schlüssel-und-grüner-zugang).
 Zugang ersetzen oder löschen, Gruppen, Server löschen: [Anhang E.7](#e7-zugang-ersetzen-löschen-gruppen).
 
-**Testen:** Im Menü „Terminal“ taucht der Server jetzt auf (die Terminal-Erweiterung schaltet sich mit dem
-ersten SSH-Zugang ein, falls du sie nicht selbst ausgeschaltet hattest).
+**Testen:** Schalte Terminal unter **Einstellungen → Erweiterungen** ein und bestätige die SSH-Rechte.
+Im Menü „Terminal“ taucht der Server dann auf.
 Eine Sitzung öffnen – klappt die Anmeldung, klappt sie auch für alle anderen Erweiterungen. Eine
 Terminal-Sitzung ohne Eingabe und Ausgabe schließt sich nach 30 Minuten von selbst.
 
 ## 4. Erweiterungen einschalten
 
-Bei einer frischen Installation sind **alle Erweiterungen aus** – bis auf eine Ausnahme: **Terminal
-schaltet sich von selbst ein**, sobald du dem ersten Server einen SSH-Zugang gibst (Schlüssel
-erzeugen, Passwort oder eigener Schlüssel; siehe [3.2](#32-ssh-zugang-einrichten--drei-wege)). Das
-Protokoll hält es fest („Erweiterung automatisch eingeschaltet“). Das passiert nur, solange
-niemand Terminal je selbst ein- oder ausgeschaltet hat: Wer es bewusst ausschaltet, bei dem bleibt
-es aus. Bereits bestehende Installationen sind davon nicht betroffen.
+Bei einer frischen Installation sind **alle Erweiterungen aus**. Schalte Terminal ein und bestätige
+die SSH-Rechte, wenn du Server im Web-Terminal öffnen möchtest.
 
 Im Einrichtungsassistenten (Schritt 3, siehe [2.](#2-einrichtungsassistent-setup)) schaltest du die Module,
 die du nutzen willst, per Klick ein. Später geht das jederzeit unter Einstellungen →
@@ -401,13 +416,21 @@ Nodvard Shield und Push-Nachrichten, dazu das Modul Docker, wenn auf einem Serve
 Gameserver, wenn dort ein Spieleserver steht. **Proxmox VE und Proxmox-Backups brauchst du nur, wenn du Proxmox
 nutzt** – sonst lass sie aus (siehe [4.1](#41-ohne-proxmox)). Der Rest nach Bedarf.
 
-**Serverrechte nachziehen und Prüfsummen setzen:** Das Einschalten allein ergänzt keine Rechte auf dem Server.
+**Serverrechte nach der Modulaktivierung ergänzen:** Das Einschalten allein ergänzt keine Rechte auf dem Server.
 Schaltest du Docker oder Nodvard Shield erst nach der SSH-Einrichtung ein, können Docker-Gruppe und Hilfsskripte fehlen.
-Zudem führt sudo die Hilfsskripte ab Version 0.13.0 nur noch mit geprüfter Prüfsumme aus. Wiederhole die
-Server-Einrichtung nach der Aktualisierung auf 0.13.0 einmal auf jedem Server: Öffne unter
-**Einstellungen → Server & Zugänge** den vorhandenen Zugang und führe für jeden betroffenen Server mit bestehendem Schlüsselzugang
-den neu angezeigten Einrichtungsbefehl erneut aus ([3.3](#33-einrichtungsbefehl-auf-dem-server-ausführen)). Bis zur
-Wiederholung laufen die Server wie bisher. Prüfe danach die Verbindung erneut ([3.4](#34-verbindung-prüfen)).
+Öffne unter **Einstellungen → Server & Zugänge** den vorhandenen Zugang und führe
+für jeden betroffenen Server mit bestehendem Schlüsselzugang den neu angezeigten Einrichtungsbefehl erneut aus
+([3.3](#33-einrichtungsbefehl-auf-dem-server-ausführen)). Prüfe danach die Verbindung erneut ([3.4](#34-verbindung-prüfen)).
+
+**Hilfsskripte nach Deck-Updates aktualisieren:** Das Cockpit meldet fehlende oder veraltete Hilfsskripte.
+Mit **Hilfsskripte aktualisieren** wählst du mehrere Server aus und gibst einmal das gemeinsame Administratorkonto
+und dessen Passwort ein. Für unterschiedliche Konten wählst du die passenden Server getrennt aus. Dafür brauchst
+du die Rechte zum Ändern und Ausführen auf Servern sowie bereits bestätigte SSH-Server-Schlüssel.
+Das Formular zeigt den Standardzugang, für den die sudo-Regeln gelten. Ändert sich dieser nach der Auswahl,
+musst du den Server erneut auswählen.
+Die Aktualisierung ersetzt nur die Hilfsskripte und ihre geprüften sudo-Regeln. Konten, SSH-Schlüssel, Gruppen
+und volle sudo-Regeln bleiben erhalten. Das Ergebnis erscheint je Server; fehlgeschlagene Server kannst du erneut
+auswählen. Die Server-Einrichtung muss nach Deck-Updates dafür nicht erneut ausgeführt werden.
 
 **„Beta“:** Gameserver, Home Assistant, Jellyfin, Netzwerk, Nginx Proxy Manager, Pi-hole, Plex, qBittorrent, Synology DSM,
 Uptime Kuma und Vaultwarden tragen das Kennzeichen „Beta“ (in den Einstellungen, im Assistenten, im Menü und über der Seite
@@ -614,7 +637,7 @@ Anmeldepasswort) oder, auf einer **frischen Installation**, im Einrichtungsassis
 Protokoll des Containers – wie beim Anlegen des ersten Kontos).
 
 1. **Datei wählen** (`.ndbak`) und hochladen. Es gibt eine Fortschrittsanzeige; die Datei geht als Strom
-   auf die Platte, nicht in den Speicher. Obergrenze 4 GiB (`NODVARD_DECK_RESTORE_MAX_UPLOAD_BYTES`).
+   auf die Platte, nicht in den Speicher. Obergrenze 64 GiB (`NODVARD_DECK_RESTORE_MAX_UPLOAD_BYTES`).
 2. **Passwort oder Wiederherstellungsschlüssel** eingeben (bei einer Datei „mit eigenem Einmal-Passwort“ nur
    das Einmal-Passwort). Nodvard Deck entschlüsselt und prüft alles in einem getrennten Zwischenordner;
    die Datenbank der Sicherung wird dabei nur gelesen und nie ausgeführt.
@@ -970,7 +993,8 @@ Drei unabhängige Schalter, standardmäßig aus. „Das wird gesendet“ zeigt d
 „Weiter ohne Teilen“ geht ohne Zustimmung weiter. „Teilen“ speichert die ausdrückliche Auswahl.
 Bis Empfänger und Datenschutzfreigabe konfiguriert sind, bleibt das Teilen gesperrt.
 [Alle Angaben und der Löschknopf](18-NUTZUNGSDATEN.md).
-Bei Nodvard Dock entfällt die Modul-Auswahl, der Assistent hat dort sechs Schritte.
+Bei Nodvard Dock schaltet der Assistent Docker automatisch ein, wenn alle Rechte schon bestätigt sind. Sind Rechte
+offen oder schlägt der Start fehl, zeigt er den Modulschritt. Die Einrichtung geht weiter, sobald Docker läuft.
 
 **Schritt 7 von 7: Fertig**
 
@@ -1267,17 +1291,26 @@ Einrichtung meldet: **[Root-Rechte und Hilfsskripte](14-ROOT-RECHTE.md)**.
 
 - **Zustand (online/offline):** Nodvard Deck prüft von Hand angelegte Server **von selbst alle 2 Minuten**
   (Einstellungen → Server & Zugänge → „Erreichbarkeit prüfen“; Schalter und Abstand von 1 bis 60 Minuten).
-  Geprüft wird nur, ob der SSH-Port des Servers (Standard 22, sonst der Port des Zugangs) eine Verbindung annimmt:
+  Für den Zustand prüft Deck, ob der SSH-Port des Servers (Standard 22, sonst der Port des Zugangs) eine Verbindung annimmt:
   ohne Anmeldung, auch für Server ohne Zugang. Ein Server gilt erst nach **zwei Fehlversuchen hintereinander** als
   „nicht erreichbar“, „wieder da“ gilt sofort. Fällt ein Server aus (oder kommt wieder), gibt es **eine Meldung**
   mit Link zur Server-Seite, auf Wunsch auch als Push; das Cockpit zeigt ihn unter „Braucht Aufmerksamkeit“. Im
   **Wartungsfenster** gibt es keinen Push (nur den Verlauf); dauert der Ausfall nach dem Fenster an, kommt die Meldung
   einmal nach. Ein Server, der **noch nie geantwortet hat** (zum Beispiel ein Tippfehler in der Adresse), steht
-  einfach auf „nicht erreichbar“, ohne Meldung. Nicht geprüft werden Server, die ein Modul selbst einliest
-  (etwa Proxmox-Gäste), Beispiel-Server, Server im Zustand „Wartung“ und Server, deren Standard-Zugang kein SSH ist.
+  einfach auf „nicht erreichbar“, ohne Meldung. Deck überspringt Beispiel-Server, Server im Zustand „Wartung“ und
+  Server, deren Standard-Zugang kein SSH ist.
   Ein Server ohne SSH-Dienst (zum Beispiel ein Gerät, auf dem SSH aus ist) zeigt deshalb dauerhaft „nicht
   erreichbar“; wer das nicht will, schaltet ihn auf seiner Seite aus. „Verbindung prüfen“ gibt es weiter für den
   genauen Test mit Anmeldung. Das Cockpit zeigt bei ungeprüften Servern „noch nicht geprüft“.
+- **Ping:** Standardmäßig misst Deck zusätzlich die Ping-Antworten und zeigt sie im Verlauf. Teilweiser
+  Paketverlust ab der Warnschwelle (Standard 25 %) kann eine Meldung auslösen. Bei eigenen Servern zeigt Deck
+  vollständigen Ping-Verlust im Verlauf. Ausfall und Rückkehr meldet dort die SSH-Port-Prüfung.
+  Deck prüft auch Proxmox-Einzelknoten und laufende Proxmox-Gäste, deren von Hand eingetragene Adresse Proxmox
+  ebenfalls meldet. Bei ihnen kann ein Ping-Ausfall eine Meldung auslösen. Fällt die Ping-Messung aus, gibt es mit
+  einem Standard-SSH-Zugang eine ersatzweise Port-Prüfung. Proxmox liefert weiterhin den Serverzustand.
+  Meldet der Verlauf unter Linux „Ping ist hier nicht möglich oder wurde blockiert“, prüfe, ob
+  `net.ipv4.ping_group_range` im Netzwerk-Namensraum von Deck die Gruppen-ID des Deck-Prozesses einschließt.
+  Bei Host-Netzwerk gilt die Einstellung des Hosts.
 - **Auslastung und Verlauf** (CPU, Arbeitsspeicher, Platte, Netz, Temperatur) kommen vom Modul **Server-Zustand** (bis Version 0.8.0 hieß es „System“)
   per SSH, nur für Linux-Server mit SSH-Zugang. Ohne dieses Modul zeigt die Server-Seite einen Hinweis statt
   der Ringe und Kurven. Der Verlauf wird alle 30 Sekunden gemessen und ist die ersten Minuten noch leer. Hat der
@@ -1436,8 +1469,11 @@ beim Speichern gelöscht und muss neu eingetragen werden. Laut den Hinweisen in 
 Jellyfin-Schlüssel Verwaltungsrechte und lassen sich nicht auf Lesen beschränken. Das Modul verwendet den Schlüssel
 nur zum Lesen. Lösche ihn auch in Jellyfin, wenn du das Modul nicht mehr brauchst.
 
-Das Modul liest Name und Version des Servers sowie die Anzahl der Medien je Bibliotheksart. Dazu kommen bis zu zehn
-zuletzt hinzugefügte Filme und Folgen mit Titel, Angaben zum Medium und Hinzufügedatum. Laufende Wiedergaben werden
+Das Modul liest Name und Version des Servers sowie die Anzahl der Medien je Bibliotheksart. Dazu kommen bis zu zwölf
+zuletzt hinzugefügte Filme, Serien, Alben und weitere Medien mit Hinzufügedatum. Für den Abruf liest Deck die
+Jellyfin-Konten und ihre Einstellungen zum Bibliothekszugriff, zur Anzeige bereits abgespielter Titel und zu Filtern
+nach Altersfreigabe oder Schlagwörtern. Wenn kein Konto alle Titel sehen kann, ruft Deck die Liste ohne Konto ab.
+Laufende Wiedergaben werden
 mit Benutzernamen, Gerätenamen, verwendeter App, Medientitel, Abspielmethode, Fortschritt und Pausenzustand abgefragt.
 Die Anfragen gehen nur an die eingetragene Serveradresse; Weiterleitungen werden abgewiesen.
 
@@ -1486,6 +1522,64 @@ Alle Benutzer mit Leserecht für Server (`hosts.read`), darunter die Rolle Viewe
 der angezeigten aktiven Torrents sehen. Vergib dieses Recht nur an Personen, die diese Angaben sehen dürfen.
 Wiederholte falsche Anmeldungen können die Adresse des Dashboards in qBittorrent sperren. Nach einer abgelehnten
 Anmeldung wartet Nodvard Deck deshalb 30 Minuten bis zur nächsten Abfrage; „Verbindung testen“ hebt die Pause auf.
+
+### G.10 Pi-hole (Beta)
+
+#### Datenschutz
+
+Für die Verbindung zu Pi-hole (ab Version 6) hinterlegst du ein Passwort oder App-Passwort, das Nodvard Deck verschlüsselt im Tresor speichert.
+Es gehört zur eingetragenen Serveradresse. Änderst du das Ziel in den Einstellungen, wird das hinterlegte Passwort beim Speichern gelöscht und muss neu eingetragen werden.
+Bei Zwei-Faktor-Anmeldung in Pi-hole brauchst du ein App-Passwort. Verlangt Pi-hole kein Passwort, kann das Feld leer bleiben.
+
+Das Modul liest die Zahl der DNS-Anfragen, den Anteil blockierter Anfragen, die Zahl blockierter Domains auf den Sperrlisten, den Zeitpunkt der letzten Sperrlisten-Aktualisierung, die Zahl aktiver Geräte und den Blockierungszustand samt laufender Pause.
+Für bis zu fünf der aktivsten Geräte liest es die Zahl der Anfragen sowie Gerätename und IP-Adresse, soweit vorhanden.
+Über die Freigabe kann das Modul die Blockierung für 5, 15 oder 60 Minuten pausieren oder wieder einschalten, Sperrlisten neu laden sowie einzelne Domains erlauben oder sperren.
+Die Anfragen gehen nur an die eingetragene Serveradresse; Weiterleitungen werden abgewiesen. Nach einer abgelehnten Anmeldung wartet Nodvard Deck 30 Sekunden bis zum nächsten Versuch; „Verbindung testen“ prüft das aktuell hinterlegte Passwort sofort.
+
+Alle Benutzer mit Leserecht für Server (`hosts.read`), darunter die Rolle Viewer, sehen im Dashboard die Statistiken, den Blockierungszustand und die genannten Angaben zu den aktivsten Geräten.
+Änderungen vorschlagen dürfen nur Benutzer mit dem Recht `hosts.execute`. Vergib diese Rechte nur an Personen, die diese Angaben sehen oder steuern dürfen.
+
+### G.11 Uptime Kuma (Beta, nur lesend)
+
+#### Datenschutz
+
+Für jede Verbindung kannst du einen API-Schlüssel hinterlegen, den Nodvard Deck verschlüsselt im Tresor speichert.
+Er gehört zur eingetragenen Serveradresse. Änderst du das Ziel in den Einstellungen, wird der hinterlegte Schlüssel beim Speichern gelöscht und muss neu eingetragen werden.
+Zusätzlich oder stattdessen lässt sich der Kurzname einer öffentlichen Status-Seite aus Uptime Kuma eintragen, die ohne Anmeldung gelesen wird; mindestens eines von beidem ist nötig.
+
+Mit API-Schlüssel liest das Modul über `/metrics` für alle Monitore Name, Art, Zieladresse, Zustand, Antwortzeit sowie Gültigkeit und Restlaufzeit von Zertifikaten.
+Nodvard Deck entfernt Benutzernamen, Passwörter, Suchteile und Anker aus den angezeigten Zieladressen. Der URL-Pfad bleibt sichtbar und kann Zugriffsschlüssel enthalten.
+Mit einer eingetragenen Status-Seite liest es zusätzlich die dort aufgeführten Monitore, deren Verfügbarkeit der letzten 24 Stunden und bis zu zehn letzte Ausfälle mit Monitorname, Zeitpunkt und Meldung.
+Die Anfragen gehen ausschließlich lesend an die eingetragene Serveradresse; Weiterleitungen werden abgewiesen. Das Modul ändert in Uptime Kuma nichts.
+
+Alle Benutzer mit Leserecht für Server (`hosts.read`), darunter die Rolle Viewer, können im Dashboard die Namen, Zieladressen, Zustände und letzten Ausfallmeldungen der überwachten Dienste sehen. Vergib dieses Recht nur an Personen, die diese Angaben sehen dürfen.
+
+### G.12 Home Assistant (Beta, nur lesend)
+
+#### Datenschutz
+
+Für jede Verbindung hinterlegst du ein langlebiges Zugangs-Token, das Nodvard Deck verschlüsselt im Tresor speichert.
+Es gehört zur eingetragenen Serveradresse. Änderst du das Ziel in den Einstellungen, wird das hinterlegte Token beim Speichern gelöscht und muss neu eingetragen werden.
+Ein solches Token hat die Rechte des Home-Assistant-Kontos, für das es erstellt wurde; lege dafür am besten ein eigenes Konto ohne Verwaltungsrechte an, da das Modul nur liest.
+Bei HTTPS mit einem selbst erstellten Zertifikat lässt sich der SHA-256-Fingerabdruck des Zertifikats eintragen, sodass Nodvard Deck nur mit diesem Server spricht.
+
+Das Modul liest Version und Standortname von Home Assistant sowie über die Zustandsliste die Gesamtzahl der Entitäten, bereitstehende Updates (bis zu 50 angezeigt, mit Name, installierter und verfügbarer Version), nicht verfügbare Entitäten (bis zu 50 angezeigt, mit Name und Kennung) sowie Zustand und Einheit von bis zu 30 in den Einstellungen gewählten Entitäten.
+Die Anfragen gehen ausschließlich lesend an die eingetragene Serveradresse; Weiterleitungen werden abgewiesen. Das Modul ändert in Home Assistant nichts.
+Nach einem abgelehnten Token wartet Nodvard Deck 30 Minuten bis zur nächsten Abfrage, damit Home Assistant die Adresse des Dashboards nicht sperrt; „Verbindung testen“ oder ein neues Token hebt die Pause auf.
+
+Alle Benutzer mit Leserecht für Server (`hosts.read`), darunter die Rolle Viewer, können im Dashboard Standortname, Version, bereitstehende Updates, nicht verfügbare Geräte und die ausgewählten Entitätswerte sehen. Vergib dieses Recht nur an Personen, die diese Angaben sehen dürfen.
+
+### G.13 Vaultwarden (Beta)
+
+#### Datenschutz
+
+Das Modul braucht weder Passwort noch Token und meldet sich nie an Vaultwarden an; im Tresor werden keine Zugangsdaten abgelegt.
+Die Bitwarden-Apps verbinden sich direkt mit Vaultwarden. Nodvard Deck sieht nie ein Master-Passwort und keinen Tresoreintrag.
+
+Das Modul liest nur die öffentlichen Endpunkte `/alive`, `/api/config` und `/api/version` an der eingetragenen Adresse: ob Vaultwarden erreichbar ist, ob die eingetragene Adresse HTTPS nutzt, Servername, Programm- und Schnittstellenversion, die in Vaultwarden hinterlegte Adresse im Vergleich zur eingetragenen sowie ob die Registrierung neuer Benutzer als abgeschaltet gemeldet wird.
+Die Anfragen gehen ausschließlich lesend an die eingetragene Serveradresse; Weiterleitungen werden abgewiesen. Das Modul ändert in Vaultwarden nichts.
+
+Alle Benutzer mit Leserecht für Server (`hosts.read`), darunter die Rolle Viewer, können im Dashboard Erreichbarkeit, Version, HTTPS-Status, hinterlegte Adresse und Registrierungsstatus von Vaultwarden sehen. Vergib dieses Recht nur an Personen, die diese Angaben sehen dürfen.
 
 ## H. Automatik und Wartungsfenster
 
@@ -1936,6 +2030,7 @@ weil bestehende Einrichtungen und der Weg zurück auf eine ältere Version daran
 | Name | Wo | Aktueller Stand und Übergang |
 |---|---|---|
 | Benutzer `lattice` | SSH-Zugänge, die eine ältere Version angelegt hat | Die Server sind so eingerichtet, die Zugänge laufen unverändert weiter. Für neue Schlüssel schlägt die Seite `nodvard` vor |
+| Benutzer `lattice` im Container | ältere Anleitungen mit `docker compose exec -u lattice` | Der Benutzer im Container heißt jetzt `nodvard-deck`. Der alte Name gilt als zweiter Name für dieselbe Nummer weiter (bis 2.0), alte Befehle gehen also unverändert. Nimm für neue Befehle `-u nodvard-deck` |
 | Kommentar `lattice@…` | ältere Schlüssel in `~/.ssh/authorized_keys` | Der Einrichtungsbefehl erkennt ihn und trägt den Schlüssel nicht doppelt ein. Neue Schlüssel bekommen `nodvard@…` |
 | `/etc/sudoers.d/lattice-<benutzer>` | ältere volle sudo-Regel auf Servern | Der Einrichtungsbefehl ersetzt sie durch `nodvard-<benutzer>`, wenn sie genau die früher von Nodvard Deck angelegte ist ([Root-Rechte](14-ROOT-RECHTE.md#die-volle-sudo-regel)) |
 | systemd-Einheiten `lattice-upgrade-…` | Updates von Nodvard Shield auf deinen Servern | Weiterhin der aktuelle Name, auch für neue Läufe. Fortsetzen und Zurückrollen von Updates hängen daran |

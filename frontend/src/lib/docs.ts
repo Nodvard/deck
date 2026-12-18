@@ -2,7 +2,7 @@ import { useEditionStore } from "../state/edition";
 
 /**
  * Adressen der Anleitung im öffentlichen Quellcode. Alle Links der Oberfläche zur Doku laufen hierüber, damit sich
- * die Adresse an einer Stelle ändern lässt. Verlinkt wird nur die deutsche Doku (docs/11-ERST-EINRICHTUNG.md).
+ * die Adresse an einer Stelle ändern lässt. Verlinkt wird nur die deutsche Doku.
  */
 
 /** Der öffentliche Quellcode. */
@@ -42,6 +42,24 @@ export const GUIDE_SECTIONS = {
   proxmox: "42-proxmox-verbinden",
   /** 5. Push-Nachrichten (ntfy) */
   ntfy: "5-push-nachrichten-ntfy",
+  /** G.4 Adress-Check (Nginx Proxy Manager) */
+  npm: "g4-adress-check-nginx-proxy-manager",
+  /** G.5 Synology DSM */
+  synology: "g5-synology-dsm",
+  /** G.7 Jellyfin (Beta, nur lesend) */
+  jellyfin: "g7-jellyfin-beta-nur-lesend",
+  /** G.8 Plex (Beta, nur lesend) */
+  plex: "g8-plex-beta-nur-lesend",
+  /** G.9 qBittorrent (Beta, nur lesend) */
+  qbittorrent: "g9-qbittorrent-beta-nur-lesend",
+  /** G.10 Pi-hole (Beta) */
+  pihole: "g10-pi-hole-beta",
+  /** G.11 Uptime Kuma (Beta, nur lesend) */
+  uptimeKuma: "g11-uptime-kuma-beta-nur-lesend",
+  /** G.12 Home Assistant (Beta, nur lesend) */
+  homeAssistant: "g12-home-assistant-beta-nur-lesend",
+  /** G.13 Vaultwarden (Beta) */
+  vaultwarden: "g13-vaultwarden-beta",
   /** H. Automatik und Wartungsfenster (Anhang) */
   automation: "h-automatik-und-wartungsfenster",
   /** 6.1 In der Oberfläche (empfohlen) */
@@ -56,10 +74,11 @@ export const GUIDE_SECTIONS = {
   locked: "73-ausgesperrt-notfall-befehle",
 } as const;
 
-export type GuideSection = keyof typeof GUIDE_SECTIONS;
+export type GuideSection = keyof typeof GUIDE_SECTIONS | "pelican";
 
 /** Adresse der Anleitung, ohne Angabe ganz oben, sonst direkt am passenden Abschnitt. */
 export function guideUrl(section?: GuideSection): string {
+  if (section === "pelican") return repoFile("docs/19-PELICAN.md", "einrichtungscode");
   if (!useEditionStore.getState().edition.choose_modules) {
     const anchors: Partial<Record<GuideSection, string>> = {
       servers: "3-server-verbinden-auch-den-eigenen", assistant: "2-einrichten",
@@ -73,7 +92,16 @@ export function guideUrl(section?: GuideSection): string {
 
 /** Zu welchem Abschnitt der Anleitung die Einstellungen einer Erweiterung gehören (Kennung des Moduls). Module ohne
  * eigenen Abschnitt fehlen hier. */
-export const EXTENSION_GUIDE: Record<string, GuideSection> = {
+export const EXTENSION_GUIDE: Record<string, keyof typeof GUIDE_SECTIONS> = {
   proxmox: "proxmox",
   ntfy: "ntfy",
+  npm: "npm",
+  synology: "synology",
+  jellyfin: "jellyfin",
+  plex: "plex",
+  qbittorrent: "qbittorrent",
+  pihole: "pihole",
+  "uptime-kuma": "uptimeKuma",
+  "home-assistant": "homeAssistant",
+  vaultwarden: "vaultwarden",
 };

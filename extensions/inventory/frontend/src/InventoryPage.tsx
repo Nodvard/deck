@@ -2,7 +2,7 @@
  * Inventar-Seite (Inventar-Modul im Stil von Homebox, PageSpec `component="InventoryPage"`) über die
  * `/ext/inventory/...`-Endpunkte, dazu `GET /hosts` für die Auswahl „Gehört zu Server“.
  */
-import { styleRef } from "../../../_shared/frontend/src/csp";
+import { styleOnlyRef } from "../../../_shared/frontend/src/csp";
 import { useCallback, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 
@@ -11,7 +11,7 @@ import { AuthImage } from "../../../_shared/frontend/src/AuthImage";
 import { LoadError, errorMessage, fetchJson } from "../../../_shared/frontend/src/loadError";
 import { Badge, Button, Card, EmptyState, Field, Icon, Loading, Notice, Page, SearchInput, Stat, buttonClass, inputClass, type Tone } from "../../../_shared/frontend/src/ui";
 import { deck } from "../../../_shared/frontend/src/deck";
-import { safeHref } from "../../../_shared/frontend/src/links";
+import { safeHref } from "../../../_shared/frontend/src/safeHref";
 import { MoreMenu } from "../../../_shared/frontend/src/menu";
 
 import { type ImportResult, type ImportRow, MAX_IMPORT_BYTES, decodeCsv, rowsFromCsv } from "./importCsv";
@@ -503,7 +503,7 @@ function RacksPanel({ items, onChanged }: { items: Item[]; onChanged: () => void
                 <li
                   key={`d-${row.item.id}`}
                   className="flex items-center gap-2 border-b border-white/[0.06] bg-[color-mix(in_srgb,var(--color-accent)_14%,transparent)] px-2 text-xs"
-                  ref={styleRef({ minHeight: `${(row.top - row.bottom + 1) * 1.75}rem` })}
+                  ref={styleOnlyRef({ minHeight: `${(row.top - row.bottom + 1) * 1.75}rem` })}
                   data-testid={`rack-device-${row.item.id}`}
                 >
                   <span className="w-14 flex-none tabular-nums text-white/45">{row.top === row.bottom ? `HE ${row.top}` : `HE ${row.bottom}–${row.top}`}</span>

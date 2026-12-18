@@ -28,6 +28,8 @@ from nodvard_deck.services import extensions as extensions_service
 from nodvard_deck.services import hosts as hosts_service
 from nodvard_deck.services import settings as settings_service
 
+from extension_test_support import enable_module
+
 REPO_EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "extensions"
 
 _PERMISSIONS = [
@@ -1307,7 +1309,7 @@ async def _enable_scripts(client, db_session, test_settings) -> str:
     test_settings.extensions_dir = REPO_EXTENSIONS_DIR
     await extensions_service.discover_and_sync(db_session, test_settings)
     token = await _bootstrap_owner(client)
-    enabled = await client.post("/api/v1/extensions/scripts/enable", headers=_auth_header(token))
+    enabled = await enable_module(client, "/api/v1/extensions/scripts/enable", headers=_auth_header(token))
     assert enabled.status_code == 200, enabled.text
     assert enabled.json()["state"] == "enabled"
     return token

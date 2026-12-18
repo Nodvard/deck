@@ -16,6 +16,7 @@ from ..core.audit import write_entry
 from ..db import utcnow
 from ..models import AuditEntry, HostMerge, User
 from .notifications import ACCOUNT_TITLE_PREFIXES, is_foreign_account_notice
+from .secret_expiry import legacy_notice_message
 
 __all__ = [
     "RETENTION_KEY", "RETENTION_MAX_DAYS", "RETENTION_MIN_DAYS",
@@ -148,6 +149,22 @@ def hide_other_accounts(entries: list[AuditEntry], viewer_id: str) -> list[Audit
             copy.detail = {k: v for k, v in (e.detail or {}).items() if k not in hidden}
             e = copy  # type: ignore[assignment]
         out.append(e)
+    return out
+
+
+def hide_legacy_expiry_titles(entries: list[AuditEntry]) -> list[AuditEntry]:
+    """Neutralisiert Titel gelöschter Ablauf-Erinnerungen im Protokoll und Export."""
+    out: list[AuditEntry] = []
+    for entry in entries:
+        detail = entry.detail or {}
+        title = detail.get("title")
+        if entry.action == "notifications.deleted" and isinstance(title, str):
+            message = legacy_notice_message(title)
+            if message is not None:
+                copy = SimpleNamespace(**{c.name: getattr(entry, c.name) for c in AuditEntry.__table__.columns})
+                copy.detail = {**detail, "title": message[0]}
+                entry = copy  # type: ignore[assignment]
+        out.append(entry)
     return out
 
 

@@ -168,12 +168,12 @@ bereich = "shield"
 
 [[entries]]
 kind = "behoben"
-text = "Für den Shield-Helfer 43 musst du den Einrichtungsbefehl für den Server erneut ausführen, wenn das Serverkonto nur sudo für den Shield-Helfer nutzen darf. Auch bei laufenden Update-Abfragen prüft Shield die Prüfsumme des mitgelieferten Helfers."
+text = "Für den Shield-Helfer 44 musst du den Einrichtungsbefehl für den Server erneut ausführen, wenn das Serverkonto nur sudo für den Shield-Helfer nutzen darf. Auch bei laufenden Update-Abfragen prüft Shield die Prüfsumme des mitgelieferten Helfers."
 bereich = "shield"
 
 [[entries]]
 kind = "behoben"
-text = "Der Shield-Datei-Wächter prüft Programme unter Debian auch bei unterschiedlichen Pfaden für dieselbe Datei gegen ihr Paket. Änderungen an Dateirechten oder Besitzern meldet er weiterhin. Für den Shield-Helfer 43 musst du den Einrichtungsbefehl für den Server erneut ausführen, wenn das Serverkonto nur sudo für den Shield-Helfer nutzen darf."
+text = "Der Shield-Datei-Wächter prüft Programme unter Debian auch bei unterschiedlichen Pfaden für dieselbe Datei gegen ihr Paket. Änderungen an Dateirechten oder Besitzern meldet er weiterhin."
 bereich = "shield"
 
 [[entries]]
@@ -198,11 +198,6 @@ bereich = "shield"
 
 [[entries]]
 kind = "behoben"
-text = "Für den Shield-Helfer 44 musst du den Einrichtungsbefehl für den Server erneut ausführen, wenn das Serverkonto nur sudo für den Shield-Helfer nutzen darf. Auch bei laufenden Update-Abfragen prüft Shield die Prüfsumme des mitgelieferten Helfers. Der Datei-Wächter prüft Programme unter Debian auch bei unterschiedlichen Pfaden für dieselbe Datei gegen ihr Paket."
-bereich = "shield"
-
-[[entries]]
-kind = "behoben"
 text = "Shield aktiviert die SSH-Härtung nur, wenn es den SSH-Dienst und seine Standardkonfiguration über systemd prüfen kann. Abweichende Startoptionen, weitere SSH-Listener oder ein nicht eindeutig zugeordneter Dienst verhindern die Härtung. Bei Lesefehlern zeigt die Serverkarte „Zustand unbekannt“. Shield bietet die Rücknahme einer verwalteten Härtung weiterhin an."
 bereich = "shield"
 
@@ -213,7 +208,7 @@ bereich = "shield"
 
 [[entries]]
 kind = "behoben"
-text = "Shield-Helfer 44. Bei Root-Anmeldung erkennt Deck fehlende oder veraltete Shield-Hilfsskripte auch bei farbiger Ausgabe. Scheitert die Konfigurationsprüfung bei der Rücknahme einer bestätigten Härtung, meldet Deck, dass Shield die Härtungsdatei wiederhergestellt hat. Die Härtung kann weiter aktiv sein. Technische Details stehen im Container-Protokoll."
+text = "Bei Root-Anmeldung erkennt Deck fehlende oder veraltete Shield-Hilfsskripte auch bei farbiger Ausgabe. Scheitert die Konfigurationsprüfung bei der Rücknahme einer bestätigten Härtung, meldet Deck, dass Shield die Härtungsdatei wiederhergestellt hat. Die Härtung kann weiter aktiv sein. Technische Details stehen im Container-Protokoll."
 bereich = "shield"
 
 [[entries]]

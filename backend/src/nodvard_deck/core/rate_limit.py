@@ -30,13 +30,7 @@ class SlidingWindow:
         with self._lock:
             now = _now()
             cutoff = now - self.window_s
-            hits = self._hits.get(key)
-            if hits is not None:
-                while hits and hits[0] <= cutoff:
-                    hits.popleft()
-                if not hits:
-                    del self._hits[key]
-                    hits = None
+            hits = self._active_hits(key, cutoff)
             if hits is not None and len(hits) >= self.limit:
                 return max(1, math.ceil(hits[0] + self.window_s - now))
             if hits is None:
@@ -51,13 +45,26 @@ class SlidingWindow:
         with self._lock:
             now = _now()
             cutoff = now - self.window_s
-            hits = self._hits.get(key)
-            if hits is not None:
-                while hits and hits[0] <= cutoff:
-                    hits.popleft()
-                if len(hits) >= self.limit:
-                    return max(1, math.ceil(hits[0] + self.window_s - now))
+            hits = self._active_hits(key, cutoff)
+            if hits is not None and len(hits) >= self.limit:
+                return max(1, math.ceil(hits[0] + self.window_s - now))
             return 0
+
+    def remaining(self, key: str) -> int:
+        """Freie Aufrufe im aktuellen Zeitfenster, ohne selbst einen zu zählen."""
+        with self._lock:
+            hits = self._active_hits(key, _now() - self.window_s)
+            return self.limit - len(hits or ())
+
+    def _active_hits(self, key: str, cutoff: float) -> deque[float] | None:
+        hits = self._hits.get(key)
+        if hits is not None:
+            while hits and hits[0] <= cutoff:
+                hits.popleft()
+            if not hits:
+                del self._hits[key]
+                return None
+        return hits
 
     def _sweep(self, cutoff: float) -> None:
         for key, hits in list(self._hits.items()):

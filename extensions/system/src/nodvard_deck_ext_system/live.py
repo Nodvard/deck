@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import re
+from fractions import Fraction
 from typing import Any
 
 from .sysinfo import (
@@ -13,6 +15,7 @@ from .sysinfo import (
     cpu_deltas,
     df_state,
     has_lxcfs_cpu,
+    important_disks,
     is_lxc,
     is_pve_config_fs,
     parse_network_mounts,
@@ -21,7 +24,7 @@ from .sysinfo import (
 # Raten (CPU, Platten- und Netz-Durchsatz, Prozess-CPU) brauchen zwei Messpunkte: Das Skript liest die Zähler, schläft 1
 # s und liest sie erneut. Die echte Zeitspanne kommt aus `/proc/uptime`, nicht aus der Annahme „genau 1 s“.
 _SNAPSHOT = r"""echo @@t{n}; cut -d' ' -f1 /proc/uptime
-read_cpu stat{n} grep '^cpu'
+read_cpu stat{n} grep -E '^(cpu|btime )'
 echo @@net{n}; tail -n +3 /proc/net/dev
 echo @@dsk{n}; cat /proc/diskstats
 echo @@proc{n}; cat /proc/[0-9]*/stat 2>/dev/null
@@ -48,6 +51,12 @@ echo @@end
 """.replace("{DF_CMD}", DF_CMD)
 )
 
+BOOT_TIME_SCRIPT = (
+    VIRT_CMD + CPU_SAMPLE_CMD
+    + "echo @@uptime; cut -d' ' -f1 /proc/uptime\n"
+    + "read_cpu stat grep '^btime ' || :\n"
+)
+
 _KB = 1024
 _SECTOR = 512
 _PHYSICAL_DISK = re.compile(r"^(sd[a-z]+|vd[a-z]+|xvd[a-z]+|hd[a-z]+|nvme\d+n\d+|mmcblk\d+)$")
@@ -72,11 +81,40 @@ def _sections(text: str) -> dict[str, list[str]]:
     return sections
 
 
+def _boot_time(sections: dict[str, list[str]], section: str, *, lxc: bool, samples: int) -> int | None:
+    sources = sections.get("cpu_source", [])
+    if lxc and (len(sources) != samples or not re.fullmatch(r"fuse\.lxcfs /proc/stat [0-9]+", sources[-1])):
+        return None
+    for line in sections.get(section, []):
+        if match := re.fullmatch(r"btime ([0-9]{1,12})", line):
+            return int(match[1]) or None
+    return None
+
+
+def parse_boot_sample(text: str, host: Any) -> tuple[float | None, float | None] | None:
+    sections = _sections(text)
+    lxc = is_lxc(sections, host)
+    started = _boot_time(sections, "stat", lxc=lxc, samples=1)
+    uptime = _uptime(next(iter(sections.get("uptime", ())), None))
+    if started is None and (lxc or uptime is None):
+        return None
+    return started, uptime
+
+
 def _float(value: str | None) -> float | None:
     try:
         return float(value) if value is not None else None
     except ValueError:
         return None
+
+
+def _uptime(value: str | None) -> float | None:
+    seconds = _float(value)
+    return seconds if seconds is not None and math.isfinite(seconds) and seconds >= 0 else None
+
+
+def _proc_counter(value: str) -> bool:
+    return len(value) <= 20 and value.isascii() and value.isdecimal()
 
 
 def _cpu_lines(lines: list[str]) -> dict[str, list[int]]:
@@ -152,9 +190,9 @@ def _meminfo(lines: list[str]) -> dict[str, int]:
     mem: dict[str, int] = {}
     for line in lines:
         key, _, rest = line.partition(":")
-        number = rest.strip().split(" ")[0]
-        if number.isdigit():
-            mem[key.strip()] = int(number) * _KB
+        fields = rest.split(maxsplit=1)
+        if fields and _proc_counter(fields[0]):
+            mem[key.strip()] = int(fields[0]) * _KB
     return mem
 
 
@@ -200,7 +238,7 @@ def _throttled(lines: list[str]) -> dict[str, Any] | None:
 def parse_live(text: str, *, host: Any = None) -> dict[str, Any]:
     s = _sections(text)
     lxc = is_lxc(s, host)
-    t0, t1 = _float((s.get("t0") or [None])[0]), _float((s.get("t1") or [None])[0])
+    t0, t1 = _uptime((s.get("t0") or [None])[0]), _uptime((s.get("t1") or [None])[0])
     dt = (t1 - t0) if t0 is not None and t1 is not None and t1 > t0 else 1.0
     sysconf = s.get("sys", [])
     page_size = int(sysconf[0]) if sysconf and sysconf[0].isdigit() else 4096
@@ -313,10 +351,13 @@ def parse_live(text: str, *, host: Any = None) -> dict[str, Any]:
         if len(chunks) == 3 and chunks[2].strip().isdigit():
             fans.append({"label": f"{chunks[0]} {chunks[1]}".strip(), "rpm": int(chunks[2])})
 
+    boot_time = _boot_time(s, "stat1", lxc=lxc, samples=2)
     uptime = t1 if t1 is not None else t0
     return {
         "complete": "end" in s,
         "interval_s": round(dt, 2),
+        "boot_time_s": boot_time,
+        "boot_uptime_s": uptime if not lxc or boot_time is not None else None,
         "uptime_s": int(uptime) if uptime is not None else None,
         "cpu": {
             "model": model_line.split(":", 1)[1].strip() if ":" in model_line else None,
@@ -331,6 +372,7 @@ def parse_live(text: str, *, host: Any = None) -> dict[str, Any]:
         "disks": [] if lxc else disks,
         "network": network,
         "filesystems": filesystems,
+        "filesystems_complete": "dfcomplete" in s,
         "network_mounts": parse_network_mounts(s.get("netmounts", [])),
         **df_state(s),
         "processes": processes[:25],
@@ -369,6 +411,38 @@ def metrics_from_live(live: dict[str, Any]) -> dict[str, float]:
     if root:
         values["root_used_bytes"] = float(root["used"])
         values["root_total_bytes"] = float(root["size"])
+    # Nur eine vollständige Liste erlaubt dem Verlauf, fehlende Einhängepunkte zu ersetzen.
+    if live.get("filesystems_complete"):
+        for disk in important_disks(live["filesystems"]):
+            values[f"fs_used_percent:{disk['mount']}"] = float(disk["percent"])
     if live.get("uptime_s") is not None:
         values["uptime_s"] = float(live["uptime_s"])
+    return values
+
+
+def alarm_values(text: str, *, host: Any = None) -> dict[str, float | Fraction]:
+    s = _sections(text)
+    c0, c1 = _cpu_lines(s.get("stat0", [])), _cpu_lines(s.get("stat1", []))
+    values: dict[str, float | Fraction] = {}
+    if not is_lxc(s, host):
+        a, b = c0.get("cpu", []), c1.get("cpu", [])
+        if len(a) >= 5 and len(b) >= 5 and all(y >= x for x, y in zip(a, b)):
+            usage = _cpu_usage(a, b)
+            if usage:
+                values["cpu"] = usage["percent"]
+        cores = sum(name != "cpu" for name in c1)
+        load = _float((s.get("load") or [""])[0].split(" ")[0])
+        if cores and load is not None and load >= 0 and math.isfinite(load / cores * 100):
+            # /proc/loadavg liefert zwei Dezimalstellen; der Grenzvergleich bleibt exakt.
+            values["load"] = Fraction(str(load)) * 100 / cores
+    mem = _meminfo(s.get("mem", []))
+    available = mem.get("MemAvailable", mem.get("MemFree"))
+    total = mem.get("MemTotal", 0)
+    if total > 0 and available is not None and 0 <= available <= total:
+        values["ram"] = Fraction(100 * (total - available), total)
+    total, free = mem.get("SwapTotal"), mem.get("SwapFree")
+    if total == 0:
+        values["swap"] = 0
+    elif total is not None and free is not None and 0 <= free <= total:
+        values["swap"] = Fraction(100 * (total - free), total)
     return values

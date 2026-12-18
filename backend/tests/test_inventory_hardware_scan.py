@@ -24,9 +24,9 @@ from nodvard_deck_ext_inventory.hardware import (
 )
 from test_ext_inventory import (  # noqa: F401
     _auth_header,
-    _cleanup_sys_path,
     _create_inventory_tables,
     _enable_inventory,
+    _extension_path,
 )
 
 LSCPU_AMD = """Architecture:            x86_64

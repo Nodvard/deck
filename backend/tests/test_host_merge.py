@@ -1,8 +1,16 @@
 from __future__ import annotations
 
+import asyncio
+import sqlite3
+import sys
 import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
+from nodvard_deck.api.v1 import hosts as hosts_api
 from nodvard_deck.api.v1.hosts import (
     HostOut,
     get_host_metrics,
@@ -10,10 +18,11 @@ from nodvard_deck.api.v1.hosts import (
     get_hosts_latest_metrics,
 )
 from nodvard_deck.core import maintenance, metrics_history, ssh
-from nodvard_deck.ext.runtime import get_extension_runtime
-from nodvard_deck.models import Action, AuditEntry, HostMerge, KnownHostKey
+from nodvard_deck.ext.runtime import ExtensionRuntime
+from nodvard_deck.models import Action, AuditEntry, Host, HostMerge, KnownHostKey, User
 from nodvard_deck.services import audit, hosts, settings
 from nodvard_deck.services.host_merge import merge_discovered
+from nodvard_deck.services.icmp import PingError
 from nodvard_sdk import DiscoveredHost, HostStatus
 from nodvard_sdk.capabilities import MetricsProvider
 from sqlalchemy import select
@@ -287,8 +296,237 @@ class _ProviderMetrics:
         return {"cpu_percent": 99.0}
 
 
+class _GuestMetrics(_ProviderMetrics):
+    power_state = "running"
+
+    async def sample_many_with_observations(self, guests):
+        values = {guest.id: await self.sample(guest) if self.power_state == "running" else {} for guest in guests}
+        return values, dict.fromkeys(values, self.power_state), dict.fromkeys(values, time.time())
+
+    async def history(self, host, range_name):
+        return {"step_s": 60, "timestamps": [], "series": {}, "max": {}}
+
+
+@pytest.fixture
+def metrics_runtime(monkeypatch):
+    runtime = ExtensionRuntime()
+    monkeypatch.setattr("nodvard_deck.ext.runtime._runtime", runtime)
+    return runtime
+
+
+@pytest.fixture
+def metrics_owner():
+    return User(is_owner=True)
+
+
+@pytest.fixture
+def ssh_metrics_provider(monkeypatch):
+    modules_before = set(sys.modules)
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "extensions/system/src"))
+    try:
+        from nodvard_deck_ext_system import SshMetricsProvider
+
+        yield SshMetricsProvider
+    finally:
+        for name in sys.modules.keys() - modules_before:
+            if name == "nodvard_deck_ext_system" or name.startswith("nodvard_deck_ext_system."):
+                del sys.modules[name]
+
+
+@pytest.mark.parametrize("mode", ["provider_only", "combined", "provider_unavailable", "provider_slow"])
+async def test_guest_history_keeps_provider_values(db_session, test_settings, tmp_path, monkeypatch, metrics_runtime, metrics_owner, mode):
+    _, _, ctx = _build(tmp_path, permissions=["hosts.write", "hosts.read"])
+    guest = (await ctx.hosts.upsert_discovered([_discovered(kind="lxc")]))[0]
+    await hosts.add_credential(
+        db_session, test_settings, host_id=guest.id, kind="ssh_password", username="admin", port=22,
+        secret_value="test-password",
+    )
+    await db_session.commit()
+    now = 1_800_000_000
+    monkeypatch.setattr(time, "time", lambda: now)
+    cancelled = asyncio.Event()
+    monkeypatch.setattr(hosts_api, "_HISTORY_FALLBACK_TIMEOUT_S", 0.02, raising=False)
+
+    class _ProviderWithHistory(_ProviderMetrics):
+        async def history(self, host, range_name):
+            assert host.id == guest.id and range_name == "1h"
+            if mode == "provider_unavailable":
+                raise TimeoutError
+            if mode == "provider_slow":
+                try:
+                    await asyncio.Future()
+                finally:
+                    cancelled.set()
+            return {
+                "step_s": 60, "timestamps": [now - 240, now - 180, now - 120, now - 60, now],
+                "series": {"cpu_percent": [5.0, 6.0, 9.0, 10.0, 11.0], "disk_read_bps": [20.0] * 5},
+                "max": {},
+            }
+
+    metrics_runtime.capabilities.provide("system", MetricsProvider, _SshMetrics())
+    metrics_runtime.capabilities.provide("test-ext", MetricsProvider, _ProviderWithHistory())
+    store = metrics_history.MetricsStore(tmp_path / "metrics.db")
+    collector = metrics_history.MetricsCollector(store, interval_s=30, raw_retention_s=3600, rollup_retention_s=86400)
+    monkeypatch.setattr(metrics_history, "_collector", collector)
+    try:
+        if mode != "provider_only":
+            for ts, value in [(now - 120, 30.0), (now - 90, 50.0), (now, 70.0)]:
+                store.insert(guest.id, ts, {
+                    "cpu_percent": value, "fs_used_percent:/": 80.0,
+                    "ping_available": 0.0, "ping_error": 2.0, "port_down_percent": 0.0,
+                })
+        if mode == "provider_slow":
+            history = await asyncio.wait_for(get_host_metrics_history(guest.id, db_session, metrics_owner), timeout=1)
+            assert cancelled.is_set()
+        else:
+            history = await get_host_metrics_history(guest.id, db_session, metrics_owner)
+        if mode == "provider_only":
+            assert history.source == "provider"
+            assert history.series["cpu_percent"] == [5.0, 6.0, 9.0, 10.0, 11.0]
+        elif mode in ("provider_unavailable", "provider_slow"):
+            assert history.source == "lattice"
+            assert history.step_s == 30
+            assert history.series["cpu_percent"][-5:] == [30.0, 50.0, None, None, 70.0]
+        else:
+            assert history.source == "lattice"
+            assert history.includes_provider_history
+            assert history.step_s == 30
+            assert history.series["cpu_percent"][-9:] == [5.0, 5.0, 6.0, 6.0, 30.0, 50.0, None, None, 70.0]
+            assert history.max["cpu_percent"][-5:] == [30.0, 50.0, None, None, 70.0]
+            assert history.series["disk_read_bps"][-9:] == [20.0] * 9
+            assert history.series["fs_used_percent:/"][-5:] == [80.0, 80.0, None, None, 80.0]
+        if mode != "provider_only":
+            assert history.ping_available_latest == 0.0
+            assert history.ping_error_latest == "timeout"
+            assert history.series["port_down_percent"][-5:] == [0.0, 0.0, None, None, 0.0]
+            assert "ping_error" not in history.series
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("local, provider_result", [
+    ("ping_timeout", "available"),
+    ("ping_disabled", "available"),
+    ("unreadable", "available"),
+    ("unreadable", "empty"),
+    ("unreadable", "failed"),
+])
+async def test_guest_history_falls_back_without_local_series(
+    db_session, test_settings, tmp_path, monkeypatch, metrics_runtime, metrics_owner, local, provider_result,
+):
+    _, _, ctx = _build(tmp_path, permissions=["hosts.write", "hosts.read"])
+    guest = (await ctx.hosts.upsert_discovered([_discovered(kind="lxc")]))[0]
+    await hosts.add_credential(
+        db_session, test_settings, host_id=guest.id, kind="ssh_password", username="admin", port=22,
+        secret_value="test-password",
+    )
+    await db_session.commit()
+    now = 1_800_000_060
+    monkeypatch.setattr(time, "time", lambda: now)
+    calls = []
+
+    class Provider(_ProviderMetrics):
+        async def history(self, host, range_name):
+            calls.append((host.id, range_name))
+            if provider_result == "failed":
+                raise TimeoutError
+            return {
+                "step_s": 1800, "timestamps": [now - 60],
+                "series": {} if provider_result == "empty" else {"cpu_percent": [12.0]},
+                "max": {},
+            }
+
+    metrics_runtime.capabilities.provide("system", MetricsProvider, _SshMetrics())
+    metrics_runtime.capabilities.provide("test-ext", MetricsProvider, Provider())
+    path = tmp_path / "metrics.db"
+    store = metrics_history.MetricsStore(path)
+    collector = metrics_history.MetricsCollector(store, interval_s=30, raw_retention_s=3600, rollup_retention_s=86400)
+    monkeypatch.setattr(metrics_history, "_collector", collector)
+    state, reason = None, None
+    if local == "unreadable":
+        path.write_bytes(b"keine SQLite-Datenbank")
+    else:
+        state, code, reason = (0.0, PingError.TIMEOUT.value, "timeout") if local == "ping_timeout" else (-1.0, 0.0, None)
+        store.insert(guest.id, now - 1, {"ping_available": state, "ping_error": code})
+    try:
+        if provider_result != "available":
+            with pytest.raises(sqlite3.DatabaseError):
+                await get_host_metrics_history(guest.id, db_session, metrics_owner, range="7d", include_partial=True)
+            assert calls == [(guest.id, "7d")]
+            return
+        history = await get_host_metrics_history(guest.id, db_session, metrics_owner, range="7d", include_partial=True)
+        assert calls == [(guest.id, "7d")]
+        assert history.source == "provider"
+        assert history.series == {"cpu_percent": [12.0]}
+        assert (history.ping_available_latest, history.ping_error_latest) == (state, reason)
+        assert history.unavailable_sources == (["lattice"] if local == "unreadable" else [])
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("metadata", [{"power_state": "stopped"}, {"power_state": "paused"}, {"gone_since": "2026-12-01T00:00:00Z"}])
+async def test_off_guest_is_absent_from_latest_metrics(db_session, test_settings, tmp_path, monkeypatch, metadata):
+    _, _, ctx = _build(tmp_path, permissions=["hosts.write", "hosts.read"])
+    guest = (await ctx.hosts.upsert_discovered([_discovered(kind="lxc")]))[0]
+    host = await db_session.get(Host, guest.id)
+    db_session.add(HostMerge(source_id="old-host", host_id=guest.id, snapshot={}))
+    await db_session.commit()
+    store = metrics_history.MetricsStore(tmp_path / "metrics.db")
+    collector = metrics_history.MetricsCollector(store, interval_s=30, raw_retention_s=3600, rollup_retention_s=86400)
+    monkeypatch.setattr(metrics_history, "_collector", collector)
+    try:
+        now = int(time.time())
+        store.insert(guest.id, now, {"cpu_percent": 12.0})
+        store.insert("old-host", now, {"mem_used_bytes": 30.0, "mem_total_bytes": 100.0})
+        latest = await get_hosts_latest_metrics(db_session)
+        assert latest.hosts[guest.id].cpu == 12.0
+        assert latest.hosts[guest.id].mem == 30.0
+        host.host_metadata = {**host.host_metadata, **metadata}
+        await db_session.commit()
+        assert guest.id not in (await get_hosts_latest_metrics(db_session)).hosts
+        assert store.latest([guest.id], now, max_age_s=600)[guest.id]["cpu_percent"][1] == 12.0
+    finally:
+        store.close()
+
+
+async def test_latest_metrics_uses_newest_guest_state(db_session, test_settings, tmp_path, monkeypatch, metrics_runtime):
+    _, _, ctx = _build(tmp_path, permissions=["hosts.write", "hosts.read"])
+    guest = (await ctx.hosts.upsert_discovered([_discovered(kind="lxc")]))[0]
+    host = await db_session.get(Host, guest.id)
+    now = 1_800_000_000
+    monkeypatch.setattr(time, "time", lambda: now)
+    host.host_metadata = {**host.host_metadata, "power_state": "stopped", "guest_state_observed_at": now - 1}
+    await db_session.commit()
+
+    class _ProviderWithHistory(_ProviderMetrics):
+        async def sample_many_with_observations(self, guests):
+            assert [item.id for item in guests] == [guest.id]
+            return {guest.id: {"cpu_percent": 25.0}}, {guest.id: "running"}, {guest.id: now + 0.25}
+
+        async def history(self, host, range_name):
+            raise AssertionError("Der Abruf darf keine Historie anfordern.")
+
+    metrics_runtime.capabilities.provide("test-ext", MetricsProvider, _ProviderWithHistory())
+    collector = metrics_history.MetricsCollector(
+        metrics_history.MetricsStore(tmp_path / "metrics.db"), interval_s=30,
+        raw_retention_s=3600, rollup_retention_s=86400,
+    )
+    monkeypatch.setattr(metrics_history, "_collector", collector)
+    try:
+        assert guest.id not in (await get_hosts_latest_metrics(db_session)).hosts
+        await collector.collect_once()
+        assert (await get_hosts_latest_metrics(db_session)).hosts[guest.id].cpu == 25.0
+
+        await db_session.refresh(host)
+        host.host_metadata = {**host.host_metadata, "power_state": "paused", "guest_state_observed_at": now + 0.5}
+        await db_session.commit()
+        assert guest.id not in (await get_hosts_latest_metrics(db_session)).hosts
+    finally:
+        await collector.stop()
+
+
 async def test_linked_host_shows_provider_state_with_ssh_metrics_and_existing_history(
-    db_session, test_settings, tmp_path, monkeypatch,
+    db_session, test_settings, tmp_path, monkeypatch, metrics_runtime, metrics_owner,
 ):
     host = await hosts.create_host(db_session, name="von-hand", address="192.0.2.20")
     await hosts.add_credential(
@@ -296,15 +534,14 @@ async def test_linked_host_shows_provider_state_with_ssh_metrics_and_existing_hi
     )
     host_id = host.id
     await db_session.commit()
-    runtime = get_extension_runtime()
     ssh, provider = _SshMetrics(), _ProviderMetrics()
-    runtime.capabilities.provide("system", MetricsProvider, ssh)
-    runtime.capabilities.provide("test-ext", MetricsProvider, provider)
+    metrics_runtime.capabilities.provide("system", MetricsProvider, ssh)
+    metrics_runtime.capabilities.provide("test-ext", MetricsProvider, provider)
     _, _, ctx = _build(tmp_path, permissions=["hosts.write", "hosts.read"])
     await ctx.hosts.upsert_discovered([_discovered()])
     await db_session.refresh(host)
     assert HostOut.from_model(host).power_state == "running"
-    assert (await get_host_metrics(host_id, db_session)).values == {"cpu_percent": 12.0}
+    assert (await get_host_metrics(host_id, db_session, metrics_owner)).values == {"cpu_percent": 12.0}
 
     collector = metrics_history.MetricsCollector(
         metrics_history.MetricsStore(tmp_path / "metrics.db"), interval_s=30, raw_retention_s=3600, rollup_retention_s=86400,
@@ -315,7 +552,7 @@ async def test_linked_host_shows_provider_state_with_ssh_metrics_and_existing_hi
     source_id = (await db_session.execute(select(HostMerge.source_id))).scalar_one()
     collector.store.insert(source_id, now - 60, {"cpu_percent": 5.0, "root_used_bytes": 20.0, "root_total_bytes": 100.0})
     assert await collector.collect_once() == 1
-    history = await get_host_metrics_history(host_id, db_session)
+    history = await get_host_metrics_history(host_id, db_session, metrics_owner)
     assert history.source == "lattice"
     assert 7.0 in history.series["cpu_percent"]
     assert 5.0 in history.series["cpu_percent"]
@@ -327,3 +564,216 @@ async def test_linked_host_shows_provider_state_with_ssh_metrics_and_existing_hi
     sdk_host.has_credential = False
     assert await metrics_history.resolve_metrics_provider(sdk_host, "test-ext") is provider
     collector.store.close()
+
+
+@pytest.mark.parametrize("kind", ["vm", "lxc"])
+async def test_guest_with_existing_access_uses_linux_metrics(
+    db_session, test_settings, tmp_path, monkeypatch, metrics_runtime, metrics_owner, ssh_metrics_provider, kind,
+):
+    _, _, ctx = _build(tmp_path, permissions=["hosts.write", "hosts.read"])
+    guest = (await ctx.hosts.upsert_discovered([_discovered(kind=kind)]))[0]
+    credential = await hosts.add_credential(
+        db_session, test_settings, host_id=guest.id, kind="ssh_password", username="admin", port=22,
+        secret_value="test-password",
+    )
+    await db_session.commit()
+    host = await db_session.get(Host, guest.id)
+    assert "manual_entry" not in host.host_metadata
+    output = "@@fs\n/dev/vda1 ext4 1000 910 90 91% /\n/dev/vdb1 ext4 1000 600 400 60% /srv\n@@dfstatus\nok\n@@dfcomplete\n@@end\n"
+    run = AsyncMock(return_value=SimpleNamespace(stdout=output))
+    provider = _ProviderMetrics()
+    linux = ssh_metrics_provider(SimpleNamespace(exec=SimpleNamespace(run=run)))
+    metrics_runtime.capabilities.provide("test-ext", MetricsProvider, provider)
+    metrics_runtime.capabilities.provide("system", MetricsProvider, linux)
+    assert await metrics_history.resolve_metrics_provider(hosts.host_to_sdk(host), "test-ext") is linux
+    values = (await get_host_metrics(host.id, db_session, metrics_owner)).values
+    assert values["fs_used_percent:/"] == 91.0
+    assert values["fs_used_percent:/srv"] == 60.0
+
+    @asynccontextmanager
+    async def same_session():
+        yield db_session
+
+    monkeypatch.setattr("nodvard_deck.db.session.session_scope", same_session)
+    collector = metrics_history.MetricsCollector(
+        metrics_history.MetricsStore(tmp_path / "metrics.db"), interval_s=30,
+        raw_retention_s=48 * 3600, rollup_retention_s=35 * 86400,
+    )
+    monkeypatch.setattr(metrics_history, "_collector", collector)
+    now = 1_800_000_000
+    monkeypatch.setattr(time, "time", lambda: now)
+    try:
+        assert await collector.collect_once() == 1
+        assert collector.store.latest([host.id], now, max_age_s=600)[host.id]["root_used_bytes"] == (now, 910 * 1024)
+        now += metrics_history.ROLLUP_S
+        collector.store.maintain(now, raw_retention_s=collector.raw_retention_s, rollup_retention_s=collector.rollup_retention_s)
+        history = await get_host_metrics_history(host.id, db_session, metrics_owner, range="7d")
+        assert history.source == "lattice"
+        assert [(ts, value) for ts, value in zip(history.timestamps, history.series["fs_used_percent:/"]) if value is not None] == [
+            (now - metrics_history.ROLLUP_S, 91.0),
+        ]
+        assert [(ts, value) for ts, value in zip(history.timestamps, history.series["fs_used_percent:/srv"]) if value is not None] == [
+            (now - metrics_history.ROLLUP_S, 60.0),
+        ]
+        assert all(call.args[0].id == guest.id for call in run.await_args_list)
+        assert host.credentials[0].id == credential.id and len(host.credentials) == 1
+        sdk_host = hosts.host_to_sdk(host)
+        sdk_host.has_credential = False
+        assert await metrics_history.resolve_metrics_provider(sdk_host, "test-ext") is provider
+    finally:
+        collector.store.close()
+
+
+@pytest.mark.parametrize("role", ["viewer", "operator"])
+async def test_filesystem_metrics_require_hosts_execute(client, db_session, test_settings, tmp_path, monkeypatch, metrics_runtime, role):
+    from nodvard_deck.core import security
+    from nodvard_deck.services import auth
+
+    roles = await auth.ensure_builtin_roles(db_session)
+    password = "metrics-test-password"
+    user = User(username=f"metrics-{role}", password_hash=security.hash_password(password), is_active=True)
+    user.roles.append(roles[role])
+    db_session.add(user)
+    host = await hosts.create_host(db_session, name="messwerte", address="192.0.2.20")
+    await hosts.add_credential(
+        db_session, test_settings, host_id=host.id, kind="ssh_password",
+        username="admin", port=22, secret_value="test-password",
+    )
+    await db_session.commit()
+    login = await client.post("/api/v1/auth/login", json={"username": user.username, "password": password})
+    assert login.status_code == 200
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    class _FilesystemMetrics(_SshMetrics):
+        async def sample(self, host):
+            return {"cpu_percent": 12.0, "fs_used_percent:/srv/example": 30.0}
+
+    metrics_runtime.capabilities.provide("system", MetricsProvider, _FilesystemMetrics())
+    collector = metrics_history.MetricsCollector(
+        metrics_history.MetricsStore(tmp_path / "metrics.db"), interval_s=30, raw_retention_s=3600, rollup_retention_s=86400,
+    )
+    monkeypatch.setattr(metrics_history, "_collector", collector)
+    try:
+        collector.store.insert(host.id, int(time.time()), {"cpu_percent": 12.0, "fs_used_percent:/srv/old-example": 45.0})
+        url = f"/api/v1/hosts/{host.id}/metrics"
+        live = await client.get(url, headers=headers)
+        history = await client.get(f"{url}/history", headers=headers)
+        assert live.status_code == history.status_code == 200
+        live_keys = {"cpu_percent", "fs_used_percent:/srv/example"} if role == "operator" else {"cpu_percent"}
+        history_keys = {"cpu_percent", "fs_used_percent:/srv/old-example"} if role == "operator" else {"cpu_percent"}
+        assert (set(live.json()["values"]), set(history.json()["series"]), set(history.json()["max"])) == (
+            live_keys, history_keys, history_keys,
+        )
+    finally:
+        await collector.stop()
+
+
+@pytest.mark.parametrize("credential_kind", ["api_token", "ssh_password"])
+async def test_guest_uses_provider_when_ssh_is_unavailable(
+    db_session, test_settings, tmp_path, monkeypatch, metrics_runtime, metrics_owner, ssh_metrics_provider, credential_kind,
+):
+    _, _, ctx = _build(tmp_path, permissions=["hosts.write", "hosts.read"])
+    guest = (await ctx.hosts.upsert_discovered([_discovered(kind="lxc")]))[0]
+    await hosts.add_credential(
+        db_session, test_settings, host_id=guest.id, kind=credential_kind, username="admin", port=22,
+        secret_value="test-password",
+    )
+    await db_session.commit()
+    run = AsyncMock(side_effect=ssh.SshAuthError("Anmeldung abgelehnt"))
+    metrics_runtime.capabilities.provide("system", MetricsProvider, ssh_metrics_provider(SimpleNamespace(exec=SimpleNamespace(run=run))))
+    metrics_runtime.capabilities.provide("test-ext", MetricsProvider, _GuestMetrics())
+    collector = metrics_history.MetricsCollector(
+        metrics_history.MetricsStore(tmp_path / "metrics.db"), interval_s=30, raw_retention_s=3600, rollup_retention_s=86400,
+    )
+    monkeypatch.setattr(metrics_history, "_collector", collector)
+    try:
+        await collector.collect_once()
+        assert (await get_hosts_latest_metrics(db_session)).hosts[guest.id].cpu == 99.0
+        assert (await get_host_metrics(guest.id, db_session, metrics_owner)).values == {"cpu_percent": 99.0}
+        assert run.await_count == (0 if credential_kind == "api_token" else 2)
+    finally:
+        await collector.stop()
+
+
+@pytest.fixture
+async def stopped_guest_with_ssh(
+    db_session, test_settings, tmp_path, monkeypatch, metrics_runtime, ssh_metrics_provider,
+):
+    _, _, ctx = _build(tmp_path, permissions=["hosts.write", "hosts.read"])
+    discovered = _discovered(kind="lxc")
+    discovered.power_state, discovered.status = "stopped", HostStatus.DOWN
+    guest = (await ctx.hosts.upsert_discovered([discovered]))[0]
+    await hosts.add_credential(
+        db_session, test_settings, host_id=guest.id, kind="ssh_password", username="admin", port=22, secret_value="test-password",
+    )
+    await db_session.commit()
+    run = AsyncMock(return_value=SimpleNamespace(stdout="@@t1\n120.0\n@@end\n"))
+    metrics_runtime.capabilities.provide("system", MetricsProvider, ssh_metrics_provider(SimpleNamespace(exec=SimpleNamespace(run=run))))
+    provider = _GuestMetrics()
+    metrics_runtime.capabilities.provide("test-ext", MetricsProvider, provider)
+    collector = metrics_history.MetricsCollector(
+        metrics_history.MetricsStore(tmp_path / "metrics.db"), interval_s=30, raw_retention_s=3600, rollup_retention_s=86400,
+    )
+    monkeypatch.setattr(metrics_history, "_collector", collector)
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    try:
+        yield guest, run, provider, collector
+    finally:
+        await collector.stop()
+
+
+async def test_guest_latest_combines_partial_ssh_values_with_provider_metrics(db_session, stopped_guest_with_ssh):
+    guest, run, provider, collector = stopped_guest_with_ssh
+    await collector.collect_once()
+    latest = (await get_hosts_latest_metrics(db_session)).hosts[guest.id]
+    assert latest.uptime_s == 120.0
+    assert latest.cpu == 99.0
+    provider.power_state = "stopped"
+    await collector.collect_once()
+    assert guest.id not in (await get_hosts_latest_metrics(db_session)).hosts
+    run.assert_awaited_once()
+
+
+async def test_guest_live_metrics_follow_power_state_without_discovery(db_session, metrics_owner, stopped_guest_with_ssh):
+    guest, run, provider, collector = stopped_guest_with_ssh
+    assert (await get_host_metrics(guest.id, db_session, metrics_owner)).values == {}
+    run.assert_not_awaited()
+
+    await collector.collect_once()
+    assert (await get_host_metrics(guest.id, db_session, metrics_owner)).values == {"uptime_s": 120.0}
+
+    provider.power_state = "stopped"
+    await collector.collect_once()
+    assert (await get_host_metrics(guest.id, db_session, metrics_owner)).values == {}
+    run.assert_awaited_once()
+
+
+async def test_latest_switches_to_newer_provider_values_after_ssh_removal(
+    db_session, test_settings, tmp_path, monkeypatch, metrics_runtime,
+):
+    _, _, ctx = _build(tmp_path, permissions=["hosts.write", "hosts.read"])
+    guest = (await ctx.hosts.upsert_discovered([_discovered(kind="lxc")]))[0]
+    credential = await hosts.add_credential(
+        db_session, test_settings, host_id=guest.id, kind="ssh_password", username="admin", port=22, secret_value="test-password",
+    )
+    await db_session.commit()
+    metrics_runtime.capabilities.provide("system", MetricsProvider, _SshMetrics())
+    metrics_runtime.capabilities.provide("test-ext", MetricsProvider, _GuestMetrics())
+    collector = metrics_history.MetricsCollector(
+        metrics_history.MetricsStore(tmp_path / "metrics.db"), interval_s=30, raw_retention_s=3600, rollup_retention_s=86400,
+    )
+    monkeypatch.setattr(metrics_history, "_collector", collector)
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+    try:
+        await collector.collect_once()
+        assert (await get_hosts_latest_metrics(db_session)).hosts[guest.id].cpu == 12.0
+        assert await hosts.delete_credential(db_session, guest.id, credential.id)
+        await db_session.commit()
+        now += 30
+        await collector.collect_once()
+        latest = (await get_hosts_latest_metrics(db_session)).hosts[guest.id]
+        assert latest.cpu == 99.0 and latest.age_s == 0
+    finally:
+        await collector.stop()

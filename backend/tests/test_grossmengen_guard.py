@@ -60,6 +60,34 @@ def test_docker_event_limit_is_documented():
     assert columns[4] == "Typ- und Aktionsfilter vor Kürzung; `oldest` aus allen gültigen Rohereignissen"
 
 
+@pytest.mark.parametrize("name,route,selection", [
+    ("get_alarm_rules", "/alarm-rules",
+     "Standardwerte, dann gültige `warn_metric_rules`"),
+    ("get_host_alarm_rules", "/hosts/{host_id}/alarm-rules",
+     "Hostprüfung, dann Standardwerte, gültige `warn_metric_rules` und gültige `warn_metric_by_host[host_id]`"),
+])
+def test_alarm_rule_limits_are_documented(name, route, selection):
+    source = f"extensions/system/src/nodvard_deck_ext_system/__init__.py::{name}"
+    rows = [line for line in INVENTORY.read_text(encoding="utf-8").splitlines() if f"`{source}`" in line]
+    assert len(rows) == 1
+    columns = [column.strip() for column in rows[0].strip("|").split("|")]
+    assert columns == [
+        f"`{source}`", f"`{route}`",
+        "feste Reihenfolge aus `alarm.template()`: `cpu`, `load`, `ram`, `swap`",
+        "genau vier Regeln aus `alarm.rules_for()`; kein Nachladen",
+        f"{selection}; keine Filter oder Kürzung; abgeschaltete Regeln bleiben enthalten",
+        "kein eigener Zähler; `own` und `enabled` sind Statusfelder",
+    ]
+
+
+def test_service_watch_limits_are_documented():
+    source = "extensions/system/src/nodvard_deck_ext_system/__init__.py::get_service_watch"
+    rows = [line for line in INVENTORY.read_text(encoding="utf-8").splitlines() if f"`{source}`" in line]
+    assert len(rows) == 1
+    assert "höchstens 50 Dienste aus `dienste.selected_units()`; kein Nachladen" in rows[0]
+    assert "Hostprüfung, dann gültige Dienstnamen" in rows[0]
+
+
 @pytest.mark.parametrize("decorator", ['router.get("/widgets/history")', 'router.post("/history")'])
 def test_object_widgets_and_writes_are_not_list_candidates(tmp_path, monkeypatch, decorator):
     monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)

@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { useAuthStore } from "../../state/auth";
+import { DECK_EDITION, useEditionStore } from "../../state/edition";
 import { mockHostsApi, reply, type Call } from "../../test/hostsMock";
 import { TelemetrySettings } from "./TelemetrySettings";
 
@@ -151,4 +152,51 @@ it("bietet beim Einrichten gleich große Knöpfe und geht ohne Zustimmung weiter
   await waitFor(() => expect(next).toHaveBeenCalledOnce());
   expect(calls.find((call) => call.method === "PUT")?.body).toEqual(OFF);
   expect(calls.some((call) => call.path === "/telemetry/send")).toBe(false);
+});
+
+it.each([
+  ["privacy", /Datenschutzerklärung veröffentlicht.*Freigabe konfiguriert/],
+  ["endpoint", /keine gültige Empfängeradresse/],
+])("nennt in Deck bei %s den konkreten Sperrgrund", async (reason, message) => {
+  backend(reason);
+  render(<TelemetrySettings />);
+  expect(await screen.findByRole("status")).toHaveTextContent(message);
+});
+
+it.each([
+  ["privacy", "Das Teilen von Nutzungsdaten ist in dieser Version nicht freigeschaltet."],
+  ["endpoint", "Für diese Installation ist kein Empfänger eingerichtet."],
+])("erklärt in Dock die Sperre %s mit einem allgemeinen Hinweis", async (reason, message) => {
+  const previous = useEditionStore.getState();
+  useEditionStore.setState({
+    edition: { ...DECK_EDITION, id: "dock", product_name: "Nodvard Dock", choose_modules: false, repo_tools: false },
+    loaded: true,
+  });
+  try {
+    backend(reason);
+    render(<TelemetrySettings />);
+    expect(await screen.findByRole("status")).toHaveTextContent(message);
+    expect(document.body.textContent).toContain("Dock-Sicherungen");
+    expect(document.body.textContent).not.toContain("Deck-Sicherungen");
+  } finally {
+    useEditionStore.setState(previous);
+  }
+});
+
+it("erklärt in Dock die Anzahl fremder Module aus der Nutzungsvorschau", async () => {
+  const previous = useEditionStore.getState();
+  useEditionStore.setState({
+    edition: { ...DECK_EDITION, id: "dock", product_name: "Nodvard Dock", choose_modules: false, repo_tools: false },
+    loaded: true,
+  });
+  try {
+    backend();
+    render(<TelemetrySettings />);
+    const usage = await screen.findByRole("switch", { name: "Stufe 2: Nutzung" });
+    fireEvent.click(usage);
+    await waitFor(() => expect(screen.getByLabelText("JSON-Vorschau")).toHaveTextContent('"fremd": "0"'));
+    expect(usage.closest("label")).toHaveTextContent("Anzahl fremder Module als Klasse");
+  } finally {
+    useEditionStore.setState(previous);
+  }
 });

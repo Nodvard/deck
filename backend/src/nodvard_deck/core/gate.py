@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -16,9 +15,11 @@ from typing import Any
 from nodvard_sdk import (
     ActionRequest,
     ActionResult,
+    ActionSpec,
     Actor,
     GateDecision,
     GateOutcome,
+    HostProvider,
     Risk,
     StandingApproval,
 )
@@ -26,13 +27,13 @@ from nodvard_sdk.actions import REQUEST_WAIT_S, ActionStatus
 from nodvard_sdk.capabilities import ActionExecutor
 from nodvard_sdk.errors import error_message
 from nodvard_sdk.types import Event
-from sqlalchemy import or_, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db import utcnow
-from ..db.session import session_scope
-from ..models import Action
+from ..db.session import release_connection, session_scope
+from ..models import Action, Host
 from . import deny_patterns, known_actors
 from .action_output import audit_result
 from .events import get_event_bus
@@ -84,23 +85,30 @@ async def _extra_deny_patterns(session: AsyncSession) -> tuple[deny_patterns.Den
     from ..services import settings as settings_service
 
     raw = await settings_service.get_global(session, "security.deny_patterns", [])
+    if not isinstance(raw, list):
+        logger.warning("gate_invalid_deny_patterns")
+        return ()
     out = []
-    for i, pattern_text in enumerate(raw or []):
+    for i, pattern_text in enumerate(raw):
+        if not isinstance(pattern_text, str):
+            logger.warning("gate_invalid_deny_pattern index=%d", i + 1)
+            continue
         try:
-            compiled = re.compile(pattern_text, re.IGNORECASE)
-        except re.error:
-            logger.warning("gate_invalid_deny_pattern pattern=%r", pattern_text)
+            compiled = deny_patterns.compile_custom_pattern(pattern_text)
+        except ValueError:
+            logger.warning("gate_invalid_deny_pattern index=%d", i + 1)
             continue
         out.append(deny_patterns.DenyPattern(f"custom-{i}", compiled, pattern_text, origin="added"))
     return tuple(out)
 
 
-async def find_executor(action_type: str) -> ActionExecutor | None:
-    """Sucht den ActionExecutor ohne Beschränkung auf eine Extension (Kern-Code, keine Extension)."""
+async def find_executor(action_type: str, *, ext_id: str | None = None) -> ActionExecutor | None:
+    """Sucht den ActionExecutor optional innerhalb der zuständigen Erweiterung."""
     from ..ext.runtime import get_extension_runtime
 
     runtime = get_extension_runtime()
-    for impl in runtime.capabilities.query(ActionExecutor, allowed_ext_ids=None):
+    allowed = {ext_id} if ext_id is not None else None
+    for impl in runtime.capabilities.query(ActionExecutor, allowed_ext_ids=allowed):
         if action_type in impl.action_types:
             return impl
     return None
@@ -141,6 +149,7 @@ class _Execution:
     action_type: str
     risk: Risk
     active: bool = True
+    caller_user_ids: frozenset[str] = frozenset()
 
 
 _execution: ContextVar[_Execution | None] = ContextVar("nodvard_action_execution", default=None)
@@ -149,6 +158,12 @@ _execution: ContextVar[_Execution | None] = ContextVar("nodvard_action_execution
 def current_execution_id() -> str | None:
     execution = _execution.get()
     return execution.action_id if execution is not None and execution.active else None
+
+
+def caller_user_ids() -> frozenset[str]:
+    execution = _execution.get()
+    origin = execution.caller_user_ids if execution is not None else frozenset()
+    return known_actors.user_ids() | origin
 
 
 def guest_ops_problem(host_id: str, *, rollback: bool = False) -> str | None:
@@ -338,10 +353,12 @@ async def shutdown_running(timeout: float = 5.0) -> None:
 
 async def _execute(
     executor: ActionExecutor, request: ActionRequest, people: list[tuple[str, str]], action_id: str,
+    caller_ids: frozenset[str] = frozenset(),
 ) -> ActionResult:
     with known_actors.known_while(people):
         execution = _Execution(
             action_id=action_id, host_id=request.host_ref, action_type=request.action_type, risk=request.risk,
+            caller_user_ids=caller_ids,
         )
         token = _execution.set(execution)
         access_token = _ssh_access.set(None)
@@ -378,20 +395,25 @@ async def _run_action(action_id: str) -> None:
             if action is None or action.status != ActionStatus.EXECUTING.value:
                 return
             request = _request_from_row(action)
+            executor_ext_id = action.gate_decision.get("executor_ext_id")
             people = [(action.proposed_by_type, action.proposed_by_id)]
+            caller_ids = frozenset(action.gate_decision.get("caller_user_ids", ()))
             if action.approved_by_user_id:
                 people.append(("user", action.approved_by_user_id))
             # So ist auch während einer langen Ausführung sichtbar, seit wann sie läuft.
             action.executed_at = utcnow()
 
-        executor = await find_executor(request.action_type)
+        executor = (
+            await find_executor(request.action_type, ext_id=executor_ext_id)
+            if executor_ext_id is not None else await find_executor(request.action_type)
+        )
         if executor is None:
             error = f"Kein ActionExecutor für '{request.action_type}'."
             outcome = ActionStatus.FAILED, {"success": False, "error": error}, error
         else:
             deadline = asyncio.timeout(EXECUTE_TIMEOUT_S)
             task = asyncio.create_task(
-                _execute(executor, request, people, action_id), name=f"nodvard-deck-executor-{action_id}",
+                _execute(executor, request, people, action_id, caller_ids), name=f"nodvard-deck-executor-{action_id}",
             )
             try:
                 async with deadline:
@@ -518,7 +540,8 @@ async def _start_and_wait(session: AsyncSession, action: Action, wait_s: float |
 
 
 async def _persist_denied(
-    session: AsyncSession, *, ext_id: str, request: ActionRequest, rule: str, detail: str | None
+    session: AsyncSession, *, ext_id: str, request: ActionRequest, rule: str, detail: str | None,
+    action_source: dict[str, str],
 ) -> GateDecision:
     from ..services import audit as audit_service
 
@@ -532,7 +555,7 @@ async def _persist_denied(
         proposed_by_type=request.proposed_by.type.value,
         proposed_by_id=request.proposed_by.id,
         reason=request.reason,
-        gate_decision={"rule": rule, "detail": detail},
+        gate_decision={"rule": rule, "detail": detail, **action_source},
         correlation_id=request.correlation_id,
         idempotency_key=request.idempotency_key,
     )
@@ -621,6 +644,8 @@ async def _standing_note(session: AsyncSession, granted_by_user_id: str, granted
 async def propose(
     session: AsyncSession, *, ext_id: str, request: ActionRequest, command_field: str | None,
     wait_s: float | None = None, fingerprint_exclude_fields: Sequence[str] = (),
+    spec: ActionSpec | None = None,
+    executor_ext_id: str | None = None,
     require_confirmation: bool = False,
 ) -> GateDecision:
     """Prüft Sperrliste, Anti-Flapping, Autonomie und Audit für einen Vorschlag; die Berechtigungen prüft der
@@ -628,25 +653,56 @@ async def propose(
     from ..services import settings as settings_service
 
     now = utcnow()
+    action_source: dict[str, str] = {}
+    if executor_ext_id is not None:
+        action_source["executor_ext_id"] = executor_ext_id
+        if spec is not None:
+            action_source["action_label"] = spec.label
 
     command = request.payload.get(command_field) if command_field else None
     if isinstance(command, str) and command.strip():
         extra = await _extra_deny_patterns(session)
-        matched = deny_patterns.match_deny_patterns(command, extra)
-        if matched is not None:
+        denied = await deny_patterns.check_command(command, extra)
+        if denied is not None:
+            rule, detail = denied
             return await _persist_denied(
                 session, ext_id=ext_id, request=request,
-                rule=f"deny_pattern:{matched.id}", detail=matched.description,
+                rule=rule, detail=detail, action_source=action_source,
             )
 
+    fingerprint_payload = {
+        key: value for key, value in request.payload.items() if key not in fingerprint_exclude_fields
+    }
+    if command_field is None:
+        if spec is None:
+            from ..ext.runtime import get_extension_runtime
+
+            entry = get_extension_runtime().actions.get(request.action_type)
+            spec = entry[1] if entry is not None else None
+        if spec is not None and (spec.host_bound or spec.params_schema is not None):
+            properties = {} if spec.params_schema is None else spec.params_schema.get("properties")
+            if isinstance(properties, dict):
+                fingerprint_payload = {key: value for key, value in fingerprint_payload.items() if key in properties}
+                for key, definition in properties.items():
+                    if isinstance(definition, dict) and definition.get("x-fingerprint-optional-string") is True:
+                        value = fingerprint_payload.pop(key, None)
+                        if value:
+                            fingerprint_payload[key] = str(value)
+
+    os_family = None
+    if isinstance(command, str) and request.host_ref is not None:
+        os_family = await session.scalar(select(Host.os_family).where(Host.id == request.host_ref))
+    # SSH setzt für hinterlegte Nicht-Windows-Hosts eine POSIX-Shell voraus.
     fingerprint, blocked = await _flap_check_and_record(
         session, host_id=request.host_ref, action_type=request.action_type,
-        payload={key: value for key, value in request.payload.items() if key not in fingerprint_exclude_fields},
+        payload=fingerprint_payload,
+        command_field=command_field, posix_shell=os_family is not None and os_family != "windows",
     )
     if blocked:
         return await _persist_denied(
             session, ext_id=ext_id, request=request, rule="flap_limit",
             detail=f"Bereits mehrfach in kurzer Zeit versucht (Fingerprint {fingerprint[:12]}...).",
+            action_source=action_source,
         )
 
     mode = await settings_service.get_global(session, "autonomy.mode", "propose")
@@ -695,7 +751,11 @@ async def propose(
                 # Läuft sie trotzdem an (Automatik "Selbstständig handeln"), wartet sie auf keinen Klick, also nicht
                 # dazu auffordern.
                 reason += " Bitte selbst freigeben."
-    gate_decision = {"rule": rule, **gate_decision}
+    gate_decision = {"rule": rule, **gate_decision, **action_source}
+    if command_field is not None:
+        gate_decision["command_field"] = command_field
+    if user_ids := caller_user_ids():
+        gate_decision["caller_user_ids"] = sorted(user_ids)
 
     row = Action(
         ext_id=ext_id,
@@ -773,6 +833,25 @@ def proposal_expired(action: Action, now: datetime) -> bool:
     return action.status == ActionStatus.PROPOSED.value and action.expires_at is not None and action.expires_at < now
 
 
+async def _legacy_host_action_conflict(session: AsyncSession, action: Action) -> bool:
+    if action.ext_id != "core" or action.host_id is None or "executor_ext_id" in action.gate_decision:
+        return False
+    from ..ext.runtime import get_extension_runtime
+
+    runtime = get_extension_runtime()
+    entry = runtime.actions.get(action.action_type)
+    if entry is None:
+        return False
+    host = await session.get(Host, action.host_id)
+    if host is None or host.provider_ext_id is None or host.provider_ext_id == entry[0]:
+        return False
+    provider = runtime.capabilities.provided_by(HostProvider, host.provider_ext_id)
+    if provider is None:
+        return False
+    await release_connection(session)
+    return any(spec.action_type == action.action_type for spec in await provider.host_actions(host.provider_ref))
+
+
 async def approve(
     session: AsyncSession, action_id: str, *, user_id: str, wait_s: float | None = None
 ) -> tuple[Action | None, bool]:
@@ -790,6 +869,40 @@ async def approve(
         if expired and action is not None:
             await _audit_expired(session, action)
         return action, False
+
+    if action.status == ActionStatus.PROPOSED.value:
+        from ..ext.runtime import get_extension_runtime
+        from ..services import audit as audit_service
+
+        denied = None
+        if await _legacy_host_action_conflict(session, action):
+            denied = (
+                "host_action_owner_conflict",
+                "Für diesen älteren Vorschlag ist der Anbieter nicht eindeutig. Bitte die Aktion erneut vorschlagen.",
+            )
+        else:
+            command_field = action.gate_decision.get("command_field")
+            if command_field is None and "executor_ext_id" not in action.gate_decision:
+                entry = get_extension_runtime().actions.get(action.action_type)
+                command_field = entry[1].command_field if entry is not None else None
+            command = action.payload.get(command_field) if command_field else None
+            if isinstance(command, str) and command.strip():
+                denied = await deny_patterns.check_command(command, await _extra_deny_patterns(session))
+        if denied is not None:
+            rule, detail = denied
+            decision = {**action.gate_decision, "rule": rule, "detail": detail}
+            action, moved = await _atomic_transition(
+                session, action_id, from_status=ActionStatus.PROPOSED.value, to_status=ActionStatus.DENIED.value,
+                gate_decision=decision,
+            )
+            if moved and action is not None:
+                await audit_service.log(
+                    session, actor_type="user", actor_id=user_id, action="action.denied", outcome="denied",
+                    target_type="action", target_id=action.id, reason=action.reason,
+                    detail={"rule": rule, "gate_detail": detail},
+                    correlation_id=action.correlation_id,
+                )
+            return action, False
 
     action, moved = await _atomic_transition(
         session, action_id, from_status=ActionStatus.PROPOSED.value, to_status=ActionStatus.EXECUTING.value,
@@ -852,8 +965,6 @@ INTERRUPTED_ERROR = "Durch Neustart unterbrochen – Ausgang unbekannt, bitte au
 
 async def fail_interrupted_on_boot(session: AsyncSession) -> int:
     """Setzt beim Start noch `executing` stehende Aktionen auf `failed`; muss vor dem Laden der Extensions laufen."""
-    from sqlalchemy import select
-
     from ..services import audit as audit_service
 
     rows = (
@@ -912,8 +1023,6 @@ async def _audit_expired(session: AsyncSession, action: Action) -> None:
 
 async def expire_stale(session: AsyncSession) -> int:
     """Markiert unbestätigte Vorschläge nach `expires_at` (Standard 24 h) als `expired`, je mit einer Audit-Zeile."""
-    from sqlalchemy import select
-
     now = utcnow()
     rows = (
         await session.execute(

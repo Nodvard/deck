@@ -10,16 +10,16 @@ set -eu
 
 # Neue Dateien und Ordner sind nur für den Besitzer lesbar (Datenbank, Dokumente, Zwischendateien): Wird /app/data
 # als Ordner vom Host eingebunden, kommen andere Benutzer dieses Rechners so nicht an die Daten. Die Einstellung
-# gilt für alles, was dieses Skript startet (Migration, Anwendung, Notseite), auch nach dem Wechsel zu `lattice`.
+# gilt für alles, was dieses Skript startet (Migration, Anwendung, Notseite), auch nach dem Wechsel zu `nodvard-deck`.
 umask 077
 
-# --- Besitzrechte am Datenordner, dann vom Benutzer root zu `lattice` wechseln ----------------------
+# --- Besitzrechte am Datenordner, dann vom Benutzer root zu `nodvard-deck` wechseln -----------------
 #
 # Das Image startet als root und wechselt vor Migration und Anwendung zu UID 1000.
 #
 # Sicherheit:
 #  - chown NUR auf /app/data (fest eingetragen, nicht aus einer Umgebungsvariable), und nur auf
-#    das, was dort nicht schon `lattice` gehört. `find` folgt keinen Links und bleibt mit -xdev auf
+#    das, was dort nicht schon `nodvard-deck` gehört. `find` folgt keinen Links und bleibt mit -xdev auf
 #    dem Dateisystem des Ordners; `chown -h` ändert bei einem Link den Link selbst, nie sein Ziel.
 #    Ein Link aus dem Datenordner heraus kann root also nicht auf andere Dateien lenken.
 #  - Der Wechsel geschieht VOR `python -m nodvard_deck.boot` und vor dem `exec` der Anwendung.
@@ -31,17 +31,17 @@ umask 077
 #    geändert: kein chown, kein Wechsel, Verhalten wie bisher.
 if [ "$(id -u)" = "0" ]; then
   # Nummern des Image-Benutzers; der Rückfall 1000 ist die feste UID/GID aus dem Dockerfile.
-  uid="$(id -u lattice 2>/dev/null || echo 1000)"
-  gid="$(id -g lattice 2>/dev/null || echo 1000)"
+  uid="$(id -u nodvard-deck 2>/dev/null || echo 1000)"
+  gid="$(id -g nodvard-deck 2>/dev/null || echo 1000)"
   case "$uid$gid" in
-    *[!0-9]*) echo "FEHLER: ungueltige Benutzernummer fuer lattice ($uid:$gid)." >&2; exit 1 ;;
+    *[!0-9]*) echo "FEHLER: ungueltige Benutzernummer fuer nodvard-deck ($uid:$gid)." >&2; exit 1 ;;
   esac
   if [ "$uid" = "0" ] || [ "$gid" = "0" ]; then
-    echo "FEHLER: Der Benutzer lattice darf nicht root sein ($uid:$gid)." >&2
+    echo "FEHLER: Der Benutzer nodvard-deck darf nicht root sein ($uid:$gid)." >&2
     exit 1
   fi
   if [ "${NODVARD_DECK_PRIV_DROPPED:-}" = "1" ]; then
-    echo "FEHLER: Der Wechsel vom Benutzer root zu lattice hat nicht gewirkt; ich laufe nicht als root weiter." >&2
+    echo "FEHLER: Der Wechsel vom Benutzer root zu nodvard-deck hat nicht gewirkt; ich laufe nicht als root weiter." >&2
     exit 1
   fi
 
@@ -54,13 +54,13 @@ if [ "$(id -u)" = "0" ]; then
 
   # Probelauf: Wechsel möglich? Sonst klar abbrechen, nie als root weitermachen.
   if ! setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs true; then
-    echo "FEHLER: Der Wechsel zum Benutzer lattice ist nicht moeglich (fehlen dem Container Rechte, z. B. durch cap_drop?)." >&2
+    echo "FEHLER: Der Wechsel zum Benutzer nodvard-deck ist nicht moeglich (fehlen dem Container Rechte, z. B. durch cap_drop?)." >&2
     echo "        Starte den Container stattdessen direkt als dieser Benutzer: in der Compose-Datei user: \"$uid:$gid\" eintragen" >&2
     echo "        (und dem Ordner /app/data selbst diesem Benutzer zuweisen)." >&2
     exit 1
   fi
   # HOME passend zum neuen Benutzer: sonst erbt der Prozess HOME=/root, und Bibliotheken, die in ~ nachsehen
-  # (asyncssh prüft z. B. ~/.ssh/crt), scheitern als lattice am fehlenden Leserecht auf /root -- jede
+  # (asyncssh prüft z. B. ~/.ssh/crt), scheitern als nodvard-deck am fehlenden Leserecht auf /root -- jede
   # SSH-Verbindung brach dann mit "Permission denied: '/root/.ssh/crt'" ab. Ohne eigenes Verzeichnis: /app.
   home="$(getent passwd "$uid" 2>/dev/null | cut -d: -f6)"
   [ -n "$home" ] && [ -d "$home" ] || home=/app
@@ -94,6 +94,6 @@ print(of(Settings()).service)
   exit 1
 fi
 
-# Ab hier läuft alles als `lattice`: Rechte im Datenordner, boot, Notseite und Anwendung übernimmt das gemeinsame
+# Ab hier läuft alles als `nodvard-deck`: Rechte im Datenordner, boot, Notseite und Anwendung übernimmt das gemeinsame
 # Startskript (`deploy/start.sh`), das auch die Installation ohne Docker nutzt.
 exec /usr/local/bin/nodvard-deck-start "$data" "$@"
