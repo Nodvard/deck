@@ -41,9 +41,12 @@ permissions:
   contents: read
 
 jobs:
+  # Nur für 0.16.0 Warnung statt Sperre (Nico 18.12.), ab 0.16.1 wieder Sperre, siehe Befund zum Shield-CVE-Abgleich.
+  # Bis dahin wartet `image` nicht auf diesen Job, ein Fehlschlag erscheint als Warnung im Lauf.
   shield-echtdaten:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    continue-on-error: true
     permissions:
       contents: read
     steps:
@@ -57,7 +60,19 @@ jobs:
       - name: Shield-Echtdaten prüfen
         run: |
           python -m pip install -c deploy/constraints.txt -e sdk/python -e backend
-          python scripts/shield_echtdaten_pruefen.py --json
+          bericht="$RUNNER_TEMP/shield-echtdaten.json"
+          status=0
+          python scripts/shield_echtdaten_pruefen.py --json > "$bericht" || status=$?
+          cat "$bericht"
+          if [ "$status" -eq 0 ]; then
+            exit 0
+          fi
+          python -c 'import json, sys
+          for quelle in json.load(open(sys.argv[1], encoding="utf-8"))["sources"]:
+              if not quelle["ok"]:
+                  grund = " ".join(str(quelle["error"] or "Quelle unvollständig oder Grenze über 80 %").split())
+                  print("::warning title=Shield-Echtdaten " + quelle["source"] + "::" + grund.replace("%", "%25"))' "$bericht" || true
+          echo "::warning title=Shield-Echtdaten::Prüfung mit echten CVE-Daten fehlgeschlagen (Exitcode $status). Nur für 0.16.0 Warnung statt Sperre, ab 0.16.1 wieder Sperre."
 
   grossmengen:
     runs-on: ubuntu-latest
@@ -95,7 +110,7 @@ jobs:
         run: npx vitest run -c vitest.grossmengen.config.ts
 
   image:
-    needs: [shield-echtdaten, grossmengen]
+    needs: [grossmengen]
     runs-on: ubuntu-latest
     permissions:
       contents: read

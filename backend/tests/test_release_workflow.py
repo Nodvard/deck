@@ -139,13 +139,111 @@ def test_shield_probe_runs_without_publication_permissions():
     name, job, probe_step = probe_steps[0]
     assert name != "image"
     assert job["permissions"] == {"contents": "read"}
-    assert set(jobs["image"]["needs"]) == {name, "grossmengen"}
     assert "if" not in jobs["image"]
     for level in (job, probe_step):
         assert "if" not in level
-        assert level.get("continue-on-error", False) is False
+    assert "continue-on-error" not in probe_step
     checkout = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@"))
     assert checkout["with"]["persist-credentials"] is False
+
+
+def _shield_probe() -> tuple[dict, str]:
+    job = _workflow()["jobs"]["shield-echtdaten"]
+    run = next(step["run"] for step in job["steps"] if "scripts/shield_echtdaten_pruefen.py --json" in step.get("run", ""))
+    return job, run
+
+
+def test_shield_probe_only_warns_for_0_16_0_and_blocks_again_from_0_16_1():
+    """Nico 18.12.: Im Release-Lauf von 0.16.0 ist die Echtdaten-Prüfung eine Warnung, ab 0.16.1 wieder Sperre.
+
+    Hebt release.py die Version an, schlägt dieser Test fehl, bis `image` wieder auf den Job wartet."""
+    from nodvard_deck.version import __version__
+
+    job, run = _shield_probe()
+    jobs = _workflow()["jobs"]
+    needs = jobs["image"]["needs"]
+    text = RELEASE.read_text(encoding="utf-8")
+    if __version__ == "0.16.0":
+        assert "Nur für 0.16.0 Warnung statt Sperre (Nico 18.12.), ab 0.16.1 wieder Sperre" in text
+        assert job["continue-on-error"] is True
+        assert needs == ["grossmengen"]
+        assert "::warning" in run
+        # Kein Image-Job und kein Release-Entwurf hängt am Ergebnis, weder über `needs` noch über eine Bedingung.
+        for name, other in jobs.items():
+            assert "shield-echtdaten" not in json.dumps(other.get("needs", [])), name
+            assert "needs.shield-echtdaten" not in json.dumps(other), name
+    else:
+        assert "Warnung statt Sperre" not in text
+        assert job.get("continue-on-error", False) is False
+        assert set(needs) == {"shield-echtdaten", "grossmengen"}
+        assert "::warning" not in run
+
+
+@pytest.mark.parametrize("outcome", ["ok", "fehler", "abbruch"])
+def test_shield_probe_step_keeps_the_report_and_warns_per_source(tmp_path, outcome):
+    """Führt den Schritt mit nachgebildetem Prüfskript aus: Bericht im Protokoll, je fehlerhafter Quelle eine Warnung."""
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    from nodvard_deck.version import __version__
+
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("braucht bash (wie der Runner von GitHub)")
+    fails = outcome != "ok"
+    report = {"ok": not fails, "sources": [
+        {"source": "debian", "ok": not fails,
+         "error": "SourceError: Die Debian-Sicherheitsdaten enthalten eine ungültige Korrekturversion." if fails else None},
+        {"source": "rhel", "ok": not fails,
+         "error": "SourceLimitError: erreicht 500001 XML-Knoten,\nGrenze 500000 XML-Knoten. 100 %" if fails else None},
+        {"source": "fedora", "ok": True, "error": None},
+    ]}
+    output = "" if outcome == "abbruch" else json.dumps(report, ensure_ascii=False) + "\n"
+    (tmp_path / "bericht.json").write_text(output, encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "python"
+    stub.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1 $2" = "-m pip" ]; then exit 0; fi\n'
+        'if [ "$1" = scripts/shield_echtdaten_pruefen.py ]; then cat "$BERICHT"; exit "$EXITCODE"; fi\n'
+        f'exec "{sys.executable}" "$@"\n',
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    env = {
+        **os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": str(tmp_path),
+        "BERICHT": str(tmp_path / "bericht.json"), "EXITCODE": {"ok": "0", "fehler": "1", "abbruch": "2"}[outcome],
+    }
+    done = subprocess.run([bash, "-e", "-c", _shield_probe()[1]], cwd=tmp_path, env=env, capture_output=True,
+                          text=True, encoding="utf-8", check=False)
+    lines = done.stdout.splitlines()
+    warnings = [line for line in lines if line.startswith("::warning")]
+    if output:
+        assert lines[0] == output.strip()
+    else:
+        assert all(line.startswith("::warning") for line in lines)
+    if outcome == "ok":
+        assert done.returncode == 0, done.stderr
+        assert warnings == []
+    elif __version__ != "0.16.0":
+        assert done.returncode == int(env["EXITCODE"])
+        assert warnings == []
+    else:
+        assert done.returncode == 0, done.stderr
+        per_source = [
+            ("::warning title=Shield-Echtdaten debian::SourceError: Die Debian-Sicherheitsdaten enthalten eine ungültige "
+             "Korrekturversion."),
+            ("::warning title=Shield-Echtdaten rhel::SourceLimitError: erreicht 500001 XML-Knoten, Grenze 500000 "
+             "XML-Knoten. 100 %25"),
+        ]
+        summary = (
+            f"::warning title=Shield-Echtdaten::Prüfung mit echten CVE-Daten fehlgeschlagen (Exitcode {env['EXITCODE']}). "
+            "Nur für 0.16.0 Warnung statt Sperre, ab 0.16.1 wieder Sperre."
+        )
+        assert warnings == [*(per_source if outcome == "fehler" else []), summary]
 
 
 def test_python_comes_from_setup_python_not_from_the_runner_image():
