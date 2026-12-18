@@ -178,7 +178,7 @@ npx vitest run -c vitest.grossmengen.config.ts
 | `/api/v1/files/gross/list` | Vertragstest der Kernroute mit zwei Seiten; die Route übernimmt den Cursor der Quelle, nach dem Abbruch liefert derselbe Cursor die zweite Seite | 5 s |
 | `/api/v1/ext/system/hosts/{host_id}/info` | 10.000 Pakete, darunter 1.000 Sicherheitsupdates, exakte Paketnamen | 5 s |
 | `/api/v1/ext/shield/defender/findings/page` | 5.000 gespeicherte Funde mit gleichem Zeitstempel auf 50 Hosts; Abbruch bei offener Datenbanktransaktion, Freigabe der Session, alle Cursor-Seiten, Hostfilter und vollständiges `total` | 5 s |
-| `/api/v1/ext/backups/jobs/{job_ref}/history` | 10.000 Läufe aus 20 Proxmox-Knoten; der Connector fragt höchstens 500 je Knoten ohne Folgeseite ab. Die Prüfung erwartet alle abgefragten Kennungen, neueste zuerst | 5 s |
+| `/api/v1/ext/backups/jobs/{job_ref}/history` | 10.000 Läufe aus 20 Proxmox-Knoten, jeder zweite mit 750 Läufen; der Connector liest Seiten zu höchstens 500 Läufen und lädt die Folgeseite nach. Die Prüfung erwartet alle Kennungen genau einmal, neueste zuerst, und die gelesenen Seiten je Knoten | 5 s |
 
 `test_sicherung.py` sichert 50 Hosts, 500 Gäste und 5.000 Shield-Funde aus der Datei-Datenbank sowie
 100.000 Dateien und drei künstliche JSON-Dateien mit 2.000, 10.000 und 10.000 Einträgen als Archivlast.

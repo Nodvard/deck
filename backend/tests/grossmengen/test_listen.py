@@ -268,32 +268,45 @@ async def test_10000_backup_laeufe(extension_api, measured_get):
     from nodvard_deck_ext_backups.capabilities import _job_ref
     from nodvard_deck_ext_backups.connector import ProxmoxBackupConnector
 
+    # Jeder zweite Knoten hat mehr Läufe als eine Seite (500), damit auch die Folgeseiten durchlaufen werden.
     tasks_by_node = {
         f"pve-{node:02}": [
             {"upid": f"UPID:pve-{node:02}:{i:08x}", "type": "vzdump", "id": "100", "status": "OK",
              "starttime": 1_760_000_000 + node + i * 20, "endtime": 1_760_000_100 + node + i * 20}
-            for i in range(500, -1, -1)
+            for i in range(749 if node % 2 else 249, -1, -1)
         ]
         for node in range(20)
     }
+    reads: dict[str, list[int]] = {}
 
     async def request(method, url, *, params=None, **kwargs):
         assert method == "GET"
         path = url.removeprefix("https://pve.invalid/api2/json")
         if path == "/nodes":
             return Response(200, json={"data": [{"node": node} for node in tasks_by_node]})
-        if path == "/cluster/backup":
-            return Response(200, json={"data": [{"id": "nacht", "vmid": "100"}]})
-        _, _, node, endpoint = path.split("/")
-        assert endpoint == "tasks"
-        assert params == {"limit": 500, "source": "all", "typefilter": "vzdump"}
-        return Response(200, json={"data": tasks_by_node[node][:params["limit"]]})
+        assert path == "/cluster/backup"
+        return Response(200, json={"data": [{"id": "nacht", "vmid": "100"}]})
 
-    ctx.http = SimpleNamespace(request=request)
+    @asynccontextmanager
+    async def stream(method, url, *, params, **kwargs):
+        # Wie Proxmox: `start` und `limit` wählen den Ausschnitt, `total` zählt alle Läufe des Knotens.
+        assert method == "GET"
+        _, _, node, endpoint = url.removeprefix("https://pve.invalid/api2/json").split("/")
+        assert endpoint == "tasks"
+        page = dict(params)
+        start = page.pop("start")
+        assert page == {"limit": 500, "source": "all", "typefilter": "vzdump"}
+        reads.setdefault(node, []).append(start)
+        rows = tasks_by_node[node]
+        yield Response(200, json={"data": rows[start:start + page["limit"]], "total": len(rows)})
+
+    ctx.http = SimpleNamespace(request=request, stream=stream)
     connector = ProxmoxBackupConnector(ctx, base_url="https://pve.invalid", token_id="test", token_secret="test")
     instance._provider._connectors_factory = AsyncMock(return_value={"test": connector})
     rows = await measured_get(api, f"/api/v1/ext/backups/jobs/{_job_ref('test', 'nacht', '100')}/history")
-    tasks = [task for per_node in tasks_by_node.values() for task in per_node[:-1]]
-    assert len(rows) == len({row["upid"] for row in rows}) == 10_000
+    tasks = [task for per_node in tasks_by_node.values() for task in per_node]
+    assert len(tasks) == len(rows) == len({row["upid"] for row in rows}) == 10_000
     assert {row["upid"] for row in rows} == {task["upid"] for task in tasks}
     assert [row["started_at"] for row in rows] == sorted((task["starttime"] for task in tasks), reverse=True)
+    # Eine Folgeseite beginnt beim zuletzt gelesenen Lauf, der Connector gleicht ihn ab.
+    assert reads == {node: [0, 499] if len(per_node) > 500 else [0] for node, per_node in tasks_by_node.items()}

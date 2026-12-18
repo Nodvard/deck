@@ -50,11 +50,14 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           persist-credentials: false
+      # Das System-Python von `ubuntu-latest` wechselt mit dem Abbild (ubuntu-26.04 hat kein python3.12).
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
       - name: Shield-Echtdaten prüfen
         run: |
-          python3.12 -m venv "$RUNNER_TEMP/shield-echtdaten"
-          "$RUNNER_TEMP/shield-echtdaten/bin/python" -m pip install -c deploy/constraints.txt -e sdk/python -e backend
-          "$RUNNER_TEMP/shield-echtdaten/bin/python" scripts/shield_echtdaten_pruefen.py --json
+          python -m pip install -c deploy/constraints.txt -e sdk/python -e backend
+          python scripts/shield_echtdaten_pruefen.py --json
 
   grossmengen:
     runs-on: ubuntu-latest

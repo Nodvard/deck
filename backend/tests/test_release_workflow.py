@@ -148,6 +148,26 @@ def test_shield_probe_runs_without_publication_permissions():
     assert checkout["with"]["persist-credentials"] is False
 
 
+def test_python_comes_from_setup_python_not_from_the_runner_image():
+    """`python3.12` hing am System-Python von `ubuntu-latest`, ubuntu-26.04 hat keins mehr (Release 0.16.0).
+
+    Wer `python` oder `pip` aufruft, richtet die Version vorher mit `actions/setup-python` ein. `python3` bleibt für
+    kurze Hilfsaufrufe ohne feste Version erlaubt."""
+    import re
+
+    yaml = pytest.importorskip("yaml")
+    command = re.compile(r"^\s*(?:sudo\b.*\s)?(?:python|pip)\s", re.MULTILINE)
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        for name, job in yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"].items():
+            setup = False
+            for step in job.get("steps", []):
+                where = f"{path.name}: {name}: {step.get('name') or step.get('run') or step.get('uses')}"
+                setup = setup or str(step.get("uses", "")).split("@")[0] == "actions/setup-python"
+                run = step.get("run", "")
+                assert not re.search(r"\bpython3\.\d+", run), where
+                assert setup or not command.search(run), where
+
+
 def test_every_action_is_pinned_to_a_commit_sha_with_the_version_as_comment():
     import re
 
