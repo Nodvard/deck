@@ -10,6 +10,20 @@ shown inside Nodvard Deck under *Settings → About Nodvard Deck*. This file is 
 
 ## [Unreleased]
 
+## [0.16.1] – 2026-12-19
+
+A bug fix release. Shield’s CVE matching reads the current Debian data completely again and handles Fedora’s
+duplicate updates and updates without a CVE number, and ClamAV, Lynis and Fail2ban install reliably. Servers whose account may only use sudo for the Shield helper need the setup
+command again for helper 48.
+
+### Fixed
+
+- The Debian CVE matching no longer stops at an incomplete fixed version in the Security Tracker; the package counts as affected without a known fix.
+- The Fedora CVE matching handles updates listed twice and updates without a CVE number, and has room for all current Fedora releases.
+- ClamAV, Lynis and Fail2ban install even when a package source is unreachable; Shield reports “Done” for ClamAV and Lynis only after finding the program and names the reason when an installation fails (#19).
+- On Alpine Linux, the package check names the unreachable mirror (#19).
+- The provenance check command in the software bill of materials spells the release workflow the way GitHub expects.
+
 ## [0.16.0] – 2026-12-18
 
 Deck warns about unusual and missing metrics, failed services and unplanned reboots, and can check servers by ping.

@@ -39,6 +39,8 @@ from release_newest import tag_versions  # noqa: E402
 
 REGISTRY = "ghcr.io"
 REPOSITORY = policy.REPOSITORY.removeprefix(f"{REGISTRY}/")
+# gh vergleicht den Workflow mit der Schreibweise im Sigstore-Zertifikat, also mit dem Repo-Namen auf GitHub.
+SIGNER_WORKFLOW = "Nodvard/deck/.github/workflows/release.yml"
 PELICAN_IMAGE = "ghcr.io/nodvard/deck-pelican"
 PELICAN_GRANT_NAME = "freigabe-pelican.json"
 ASSET_HOSTS = {"github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"}
@@ -170,7 +172,7 @@ def verify_attestation(version: str, digest: str, *, image: str = policy.REPOSIT
                              "Nichts signiert. Eine aktuelle GitHub CLI installieren oder ohne --verify-attestation "
                              "signieren.")
         command = ["gh", "attestation", "verify", f"oci://{image}@{digest}", "--repo", REPOSITORY,
-                   "--signer-workflow", f"{REPOSITORY}/.github/workflows/release.yml",
+                   "--signer-workflow", SIGNER_WORKFLOW,
                    "--source-ref", f"refs/tags/v{version}", "--deny-self-hosted-runners"]
         done = subprocess.run(command, **options)
     except FileNotFoundError:

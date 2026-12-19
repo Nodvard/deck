@@ -21,7 +21,7 @@ spec.loader.exec_module(antivirus)
 operation = sys.argv[1]
 if operation == "status":
     print(antivirus.STATUS_COMMAND)
-elif operation in ("status-before", "status-after"):
+elif operation in ("status-before", "status-after", "status-after-clamav"):
     output = "\n" + sys.stdin.read().rstrip("\n") + "\n"
     if "\n@@init\nnone\n" not in output or not output.endswith("\n@@end\n"):
         sys.exit("Die Statusabfrage muss vollständig sein und den Init-Typ none melden.")
@@ -30,8 +30,8 @@ elif operation in ("status-before", "status-after"):
             sys.exit("Vor der Installation dürfen ClamAV und Lynis nicht vorhanden sein.")
     else:
         status = antivirus.parse_status(output)
-        missing = [name for name, installed in (("ClamAV", status.clamav_installed), ("Lynis", status.lynis_installed))
-                   if not installed]
+        wanted = (("ClamAV", status.clamav_installed), ("Lynis", status.lynis_installed))
+        missing = [name for name, installed in wanted[:1 if operation == "status-after-clamav" else 2] if not installed]
         if missing:
             sys.exit("In der Nachprüfung fehlt der Nachweis für: " + ", ".join(missing))
 elif operation in ("install-clamav", "install-lynis"):
@@ -101,9 +101,16 @@ for image in alpine:3.20 debian:12 ubuntu:24.04; do
     fi
     run_step "$name" 'Erkennung vor der Installation' "$status" 0 status-before || failed=1
     run_step "$name" 'ClamAV installieren und nachweisen' "$clamav" 0 install-clamav || failed=1
-    run_step "$name" 'Lynis installieren und nachweisen' "$lynis" 0 install-lynis || failed=1
+    if [ "${image%%:*}" = alpine ]; then
+        # Alpine führt Lynis in keiner stabilen Paketquelle: Die Installation endet mit 1.
+        run_step "$name" 'Lynis ist für Alpine nicht verfügbar' "$lynis" 1 || failed=1
+        after=status-after-clamav
+    else
+        run_step "$name" 'Lynis installieren und nachweisen' "$lynis" 0 install-lynis || failed=1
+        after=status-after
+    fi
     run_step "$name" 'Signaturen aktualisieren und Auto-Update einschalten' "$signatures" 2 signatures-no-init || failed=1
-    run_step "$name" 'Nachprüfung' "$status" 0 status-after || failed=1
+    run_step "$name" 'Nachprüfung' "$status" 0 "$after" || failed=1
     docker rm -f "$name" >/dev/null || failed=1
 done
 exit "$failed"

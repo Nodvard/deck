@@ -102,6 +102,15 @@ Shield reports ClamAV and Lynis as installed only with valid version output and 
 including automatic signature updates under OpenRC. If a signature update fails, Shield shows its own error message. On
 servers with OpenRC or without a supported system service, Shield shows how to update signatures manually.
 
+Installing ClamAV, Lynis and Fail2ban also continues when the package lists cannot be loaded completely, for example
+because of an unreachable extra source; on Alpine Linux Shield loads the package index first. For ClamAV and Lynis,
+Shield reports "done" only when the status query finds the program afterwards. If the installation fails, Shield names
+the reason when it knows it: if the package is missing from the server's package sources, for example Lynis on Alpine
+Linux (only in "edge/testing"), Shield says so. If the package lists are empty because the sources are unreachable, the
+general message stays. The helper script is version 48 for this. Run the setup command again only for servers whose
+account may use sudo for the Shield helper alone; with root or full sudo, Deck's own command runs directly with the new
+logic.
+
 ## Update search, Update Center and daily report
 
 The update search uses fixed messages for connection errors. Its time limit also covers the extra check of the Deck

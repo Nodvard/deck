@@ -1,0 +1,26 @@
+version = "0.16.1"
+date = "2026-12-19"
+
+[[entries]]
+kind = "behoben"
+text = "Der Befehl zum Prüfen der Herkunft eines Images in der Bausteinliste schreibt den Release-Ablauf jetzt so, wie GitHub ihn erwartet. Mit der bisherigen Schreibweise schlug die Prüfung fehl."
+
+[[entries]]
+kind = "behoben"
+text = "ClamAV, Lynis und Fail2ban lassen sich auch auf Servern installieren, deren Paketlisten sich nicht ganz laden lassen, etwa wegen einer unerreichbaren Zusatzquelle. Auf Alpine Linux lädt Shield vorher den Paketindex. Bei ClamAV und Lynis meldet Shield „Erledigt“ erst, wenn es das Programm nach der Installation auch findet. Scheitert eine Installation, nennt Shield den Grund, etwa dass Alpine Linux Lynis in den stabilen Paketquellen nicht anbietet. Sind die Paketlisten leer, weil die Quellen nicht erreichbar sind, bleibt es bei der allgemeinen Meldung (#19). Für den Shield-Helfer 48 musst du den Einrichtungsbefehl für den Server erneut ausführen, wenn das Serverkonto nur sudo für den Shield-Helfer nutzen darf."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Die Paketprüfung nennt bei Alpine Linux den Spiegelserver, den sie nicht erreicht, statt zu melden, das Ergebnis sei nicht lesbar (#19)."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Der Sicherheitsabgleich für Debian bricht nicht mehr ab, wenn der Security Tracker bei einer Lücke eine unvollständige Korrekturversion nennt. Das Paket gilt dann als betroffen, eine behobene Version ist nicht bekannt."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Der Sicherheitsabgleich für Fedora bricht nicht mehr ab, wenn dasselbe Update auf zwei Seiten der Abfrage steht oder wenn Updates keine CVE-Nummer nennen. Solche Updates erscheinen unter ihrer Update-Nummer, und die Fundliste weist darauf hin, dass es keine CVE-Nummer ist. Der Abgleich hat jetzt genug Platz für alle Updates der aktuellen Fedora-Versionen und ignoriert Module, Flatpaks, Container, EPEL und EL."
+bereich = "shield"

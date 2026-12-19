@@ -237,3 +237,15 @@ it("zeigt keinen Korrektur-Hinweis, wenn kein Fund eine Korrekturversion hat", a
   expect(screen.getByText("Noch keine behobene Version bekannt.")).toBeInTheDocument();
   expect(screen.queryByText(/eine Korrektur/)).toBeNull();
 });
+
+it("weist bei Fedora-Update-Kennungen darauf hin, dass es keine CVE-Nummer ist", async () => {
+  const update = { package: "chromium", installed_version: "159.0-1", cve: "FEDORA-2026-ad3ac5373d", severity: "high", fixed_version: "0:159.1-1.fc44" };
+  vi.stubGlobal("fetch", vi.fn(async () => json({ hosts: [{ ...HOST,
+    cve: { ...HOST.cve, findings: [update, HOST.cve.findings[0]], counts: { high: 1, critical: 1 } },
+  }] })));
+  render(<SecurityChecks canManage />);
+  const host = within(await screen.findByTestId("checks-server/1"));
+  expect(host.getByText("FEDORA-2026-ad3ac5373d")).toBeInTheDocument();
+  expect(host.getAllByText("Update-Kennung von Fedora, keine CVE-Nummer.")).toHaveLength(1);
+  expect(host.getByText("CVE-2026-1234").parentElement).not.toHaveTextContent("Update-Kennung");
+});

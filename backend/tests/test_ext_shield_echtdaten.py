@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bz2
+import hashlib
 import importlib.util
 import io
 import json
@@ -379,12 +380,16 @@ async def test_debian_rejects_feed_without_releases(probe, tmp_path):
         await audit_bytes(probe, tmp_path, "debian", lambda request: httpx.Response(200, json=data))
 
 
-async def test_debian_audit_rejects_malformed_fixed_version(probe, tmp_path):
-    data = {"example": {"CVE-2026-1001": {"releases": {"bookworm": {
-        "status": "resolved", "fixed_version": "not-a-version",
-    }}}}}
-    with pytest.raises(probe.cve.SourceError, match="Korrekturversion"):
-        await audit_bytes(probe, tmp_path, "debian", lambda request: httpx.Response(200, json=data))
+async def test_debian_audit_counts_unreadable_fixed_versions_without_failing(probe, tmp_path):
+    data = {"example": {"CVE-2026-1001": {"releases": {
+        "bookworm": {"status": "resolved", "fixed_version": "not-a-version"},
+        "trixie": {"status": "open", "fixed_version": "2.0.37-"},
+        "forky": {"status": "undetermined", "fixed_version": "1:0.23.0+dfsg-"},
+        "sid": {"status": "resolved", "fixed_version": "2.0.37-1"},
+    }}}}
+    audit = await audit_bytes(probe, tmp_path, "debian", lambda request: httpx.Response(200, json=data))
+    assert audit.complete and audit.entries == 1
+    assert audit.skipped == {"Ungültige Korrekturversion, gilt als betroffen ohne bekannte Korrektur": 2}
 
 
 async def test_download_stops_reading_when_size_limit_is_exceeded(probe, tmp_path, monkeypatch):
@@ -409,7 +414,7 @@ async def test_download_stops_reading_when_size_limit_is_exceeded(probe, tmp_pat
 
 def fedora_update(version, number, **changes):
     return {
-        "alias": f"FEDORA-{version}-{number}", "release": {"version": version, "name": f"F{version}"},
+        "alias": "FEDORA-2026-" + hashlib.sha1(f"{version}-{number}".encode()).hexdigest()[:10], "release": {"version": version, "name": f"F{version}"},
         "status": "stable", "type": "security", "notes": "CVE-2026-1234",
         "builds": [{"nvr": f"example-1.0-2.fc{version}", "epoch": 0}],
         **changes,
@@ -510,6 +515,50 @@ async def test_fedora_discovers_release_by_version_without_name(probe, tmp_path)
     audit = await audit_bytes(probe, tmp_path, "fedora", respond)
     assert queried == ["F43", "F44"]
     assert audit.complete and audit.entries == 2
+
+
+async def test_fedora_discovers_only_regular_fedora_releases(probe, tmp_path):
+    queried = []
+
+    def respond(request):
+        release = request.url.params.get("releases")
+        if release is None:
+            rows = [fedora_update("43", 1)] + [
+                fedora_update(version, 2, release={"version": version, "name": name})
+                for version, name in (("43", "F43F"), ("28", "F28M"), ("29", "F29C"), ("6", "EL-6"), ("eln", "ELN"))
+            ]
+        else:
+            queried.append(release)
+            rows = [fedora_update("43", 1)]
+        return httpx.Response(200, json={"pages": 1, "updates": rows})
+
+    audit = await audit_bytes(probe, tmp_path, "fedora", respond)
+    assert queried == ["F43"]
+    assert audit.complete and audit.entries == 1
+
+
+async def test_fedora_audit_rejects_update_without_cve_and_without_wellformed_id(probe, tmp_path):
+    row = fedora_update("43", 1, notes="Update auf 1.0", alias="FEDORA-2026-zz")
+    with pytest.raises(probe.cve.SourceError, match="unvollständige oder doppelte Einträge"):
+        await audit_bytes(probe, tmp_path, "fedora", lambda request: httpx.Response(200, json={"pages": 1, "updates": [row]}))
+
+
+async def test_fedora_audit_counts_repeated_rows_and_updates_without_cve(probe, tmp_path):
+    rows = [fedora_update("43", number, notes="Update auf 1.0" if number == 2 else "CVE-2026-1234") for number in (1, 2, 3)]
+
+    def respond(request):
+        if request.url.params.get("releases"):
+            return httpx.Response(200, json={"pages": 1, "updates": rows})
+        page = int(request.url.params["page"])
+        return httpx.Response(200, json={"pages": 2, "updates": rows[:2] if page == 1 else rows[1:]})
+
+    audit = await audit_bytes(probe, tmp_path, "fedora", respond)
+    assert audit.complete and audit.entries == 3
+    assert audit.skipped == {
+        "Doppelt gelieferte Updates (identisch)": 1,
+        "Sicherheitsupdate ohne CVE-Kennung, unter der Update-Kennung gemeldet": 1,
+    }
+    assert probe.summarize("fedora", audit, 1, 100)["ok"]
 
 
 @pytest.mark.parametrize("release", [None, {}, {"name": "F44"}, {"version": "rawhide"}])

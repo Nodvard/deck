@@ -157,7 +157,7 @@ rpm() {{
 def test_helper_matches_uses_bundled_version_for_guard_package_paths():
     av = _av()
     assert av.HELPER_SCAN_VERSION == av.HELPER_QUICK_SCAN_VERSION == av.HELPER_WATCH_VERSION == 47
-    assert av.HELPER_BUNDLED[0] == 47
+    assert av.HELPER_BUNDLED[0] == 48
 
 
 def test_helper_matches_rejects_an_older_checksum_for_guard_package_paths():

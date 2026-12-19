@@ -7,7 +7,7 @@ export LC_ALL
 IFS=' 	
 '
 umask 022
-HELPER_VERSION=47
+HELPER_VERSION=48
 SCAN_CLAMD=0
 WNEXT=
 QDIR=/var/lib/nexus-quarantine
@@ -784,10 +784,11 @@ if command -v rpm-ostree >/dev/null 2>&1||[ -f /run/ostree-booted ];then
 echo '@@msg=rpm_ostree'
 exit 2
 fi
-if command -v apt-get >/dev/null;then DEBIAN_FRONTEND=noninteractive apt-get update -q&&
+if command -v apt-get >/dev/null;then DEBIAN_FRONTEND=noninteractive apt-get update -q
 DEBIAN_FRONTEND=noninteractive apt-get install -y -q $1
 elif command -v dnf >/dev/null;then dnf install -y $2
-elif command -v apk >/dev/null;then apk add $3
+elif command -v apk >/dev/null;then apk update
+apk add $3
 else echo 'Kein bekannter Paketmanager';exit 2;fi
 }
 freshclam_once_cleanup() {

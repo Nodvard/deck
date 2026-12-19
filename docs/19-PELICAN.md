@@ -52,7 +52,7 @@ lokalen Basis. Ersetze `registry.example` durch deine Registry:
 
 ```sh
 docker build -f deploy/Dockerfile -t nodvard-deck:pelican-base .
-docker build -f deploy/pelican/Dockerfile --build-arg BASIS=nodvard-deck:pelican-base -t registry.example/nodvard-deck-pelican:0.16.0 .
+docker build -f deploy/pelican/Dockerfile --build-arg BASIS=nodvard-deck:pelican-base -t registry.example/nodvard-deck-pelican:0.16.1 .
 ```
 
 Lade das Abbild mit `docker push` in die Registry des Panels hoch, trage Name und Tag im Egg ein und importiere es.

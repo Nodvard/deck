@@ -76,6 +76,7 @@ PINNED = {
     ("shield", 45): "bdf4b3a233afd9b3a257b8578fa9c2df8efa2ff5a7127510a69eb21b83a0ac36",
     ("shield", 46): "0fcb7c27613eefe7e0617a46c628a84adea94df7712b997c5da2b82a11d899b0",
     ("shield", 47): "6203a24353f2ef5ec2d3c83f38cb6b51c8a8ea56cba840a4b155d7976c2833d3",
+    ("shield", 48): "7ae58a5e01fbac9e567df5384d4639a7ce4f45e927d19e958d9660bce0fe00bc",
     ("system", 1): "dbae0a1432917b084dbe06cf43a155bfc0d7de38dfa06342267e545e09004368",
     ("system", 2): "116c19ce9b50057456f4cd1b35091564f6d7ce327aea086f9c965e3c2330c994",
     ("system", 3): "36ab4f91a5986b375570e7150b47be513c04ee588e70668a7a8bbf17523d051c",
@@ -155,8 +156,8 @@ def test_shield_keeps_released_helper_checksums(version, sha):
 
 
 def test_shield_helper_has_no_intermediate_versions():
-    assert _helpers()["shield"].version == 47
-    assert {version for ext_id, version in PINNED if ext_id == "shield" and version > 32} == set(range(34, 48))
+    assert _helpers()["shield"].version == 48
+    assert {version for ext_id, version in PINNED if ext_id == "shield" and version > 32} == set(range(34, 49))
 
 
 def test_shield_helper_fits_the_installation_limit():
@@ -229,6 +230,7 @@ def test_docker_helper_upgrade_keeps_root_access(installed, sha):
     (44, PINNED[("shield", 44)]),
     (45, PINNED[("shield", 45)]),
     (46, PINNED[("shield", 46)]),
+    (47, PINNED[("shield", 47)]),
 ])
 def test_shield_helper_upgrade_replaces_older_versions(version, sha):
     from nodvard_deck.services import host_check

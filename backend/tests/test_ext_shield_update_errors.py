@@ -1315,3 +1315,30 @@ async def test_clean_poll_status_requires_confirmation(updates, monkeypatch, mar
     assert not result.timed_out
     assert rc == (0 if interrupted else None)
     assert run.await_count == (4 if interrupted else 2)
+
+
+def _alpine_status(warning: str, *, update_code: int) -> str:
+    """Aufbau der Antwort wie von einem Alpine-Container, dessen Spiegelserver nicht antwortet."""
+    return (
+        f"@@pm\napk\n@@refresh\n|{warning}\nrc refresh {update_code}\n@@list\n|{warning}\n"
+        "|Installed:                                Available:\nrc list 0\n@@phasing\n@@held\n@@pve\nno\n@@security\n"
+        "@@reboot\nno\n@@kernel\n|6.8.0\n@@kernels\n@@uptime\n|33375.87\n@@unattended\nn/a\n@@end\n"
+    )
+
+
+@pytest.mark.parametrize(("warning", "update_code"), [
+    # apk-tools 3.0.12 (Alpine 3.25)
+    ("WARNING: updating and opening http://127.0.0.1:9/alpine/main/x86_64/APKINDEX.tar.gz: Connection refused", 1),
+    # apk-tools 2.14.4 (Alpine 3.20)
+    ("WARNING: updating and opening http://127.0.0.1:9/alpine/main: could not connect to server (check repositories file)", 2),
+    ("WARNING: updating and opening http://mirror.invalid/alpine/main: DNS lookup error", 2),
+    ("WARNING: updating and opening https://mirror.example/alpine/main: Operation timed out", 2),
+    ("WARNING: opening from cache https://mirror.example/alpine/main: No such file or directory", 2),
+])
+def test_apk_refresh_failure_names_the_unreachable_source(updates, warning, update_code):
+    """Meldet `apk update` einen Spiegelserver als WARNING, ist das ein Quellenfehler und kein unlesbares Ergebnis, bei dem
+    es hieß, die Verbindung zum Server sei zu prüfen."""
+    status = updates.parse_status(_alpine_status(warning, update_code=update_code))
+    assert status.error is None and status.error_kind is None and not status.unsupported
+    assert status.refresh_error == f"Nicht alle Paketquellen erreichbar: {warning}"
+    assert status.manager == "apk"

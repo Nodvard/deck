@@ -51,7 +51,7 @@ def pin_compose(text: str, image: str, digest: str, *, tag_pattern: str = "1", f
 
 
 def section(version: str, image: str, digest: str, *, images: tuple[tuple[str, str, str], ...] = (),
-            repository: str = "nodvard/deck") -> str:
+            repository: str = "Nodvard/deck") -> str:
     part = (
         f"{MARKER}\n"
         "## Update-Helfer / Update helper\n\n"
@@ -139,7 +139,7 @@ def _check(version: str, image: str, digest: str) -> None:
 
 
 def write_files(version: str, image: str, digest: str, out: Path, *,
-                images: tuple[tuple[str, str, str], ...] = (), repository: str = "nodvard/deck",
+                images: tuple[tuple[str, str, str], ...] = (), repository: str = "Nodvard/deck",
                 dock_compose: Path | None = None) -> None:
     _check(version, image, digest)
     for _, source, sha in images:
@@ -205,7 +205,7 @@ def main(argv: list[str] | None = None) -> int:
     files.add_argument("--pelican-image")
     files.add_argument("--pelican-digest")
     files.add_argument("--dock-compose", type=Path)
-    files.add_argument("--repository", default="nodvard/deck")
+    files.add_argument("--repository", default="Nodvard/deck")
     combine = commands.add_parser("merge")
     current = combine.add_mutually_exclusive_group(required=True)
     current.add_argument("--existing", type=Path)

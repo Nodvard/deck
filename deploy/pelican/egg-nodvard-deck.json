@@ -11,7 +11,7 @@
     "features": null,
     "docker_images": {
         "Nodvard Deck stable für Pelican": "ghcr.io/nodvard/deck-pelican:stable",
-        "Nodvard Deck 0.16.0 für Pelican": "ghcr.io/nodvard/deck-pelican:0.16.0"
+        "Nodvard Deck 0.16.1 für Pelican": "ghcr.io/nodvard/deck-pelican:0.16.1"
     },
     "file_denylist": [],
     "startup": "uvicorn nodvard_deck.main:app --host 0.0.0.0 --port {{SERVER_PORT}} --ws-max-size 1048576 --no-proxy-headers",

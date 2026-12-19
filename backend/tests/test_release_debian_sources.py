@@ -162,8 +162,8 @@ def test_only_the_signed_archive_digest_can_be_used(tmp_path, monkeypatch, moved
             assert args[-2:] == ["--format", "{{json .Manifest}}"]
             return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"digest": candidate}))
         assert args[:3] == ["gh", "attestation", "verify"]
-        assert args[args.index("--repo") + 1] == "nodvard/deck"
-        assert args[args.index("--signer-workflow") + 1] == "nodvard/deck/.github/workflows/release.yml"
+        assert args[args.index("--repo") + 1] == "Nodvard/deck"
+        assert args[args.index("--signer-workflow") + 1] == "Nodvard/deck/.github/workflows/release.yml"
         assert args[args.index("--source-ref") + 1] == "refs/tags/v1.2.3"
         assert "--deny-self-hosted-runners" in args
         verified.append(Path(args[3]).read_bytes())

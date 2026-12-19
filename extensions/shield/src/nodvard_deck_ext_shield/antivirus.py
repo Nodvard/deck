@@ -1945,28 +1945,33 @@ _VERIFY_CLAMAV = _verify_version("clamscan", _CLAMAV_VERSION_PATTERN, CLAMAV_NOT
 _VERIFY_LYNIS = _verify_version("lynis", _VERSION_TRIPLET, LYNIS_NOT_INSTALLED)
 
 
+INSTALL_PACKAGES = {
+    "clamav": ("clamav clamav-freshclam", "clamav clamav-update", "clamav clamav-libunrar"),
+    "lynis": ("lynis", "lynis", "lynis"),
+    "fail2ban": ("fail2ban", "fail2ban", "fail2ban"),
+}
+"""Paketnamen je Paketmanager (apt, dnf, apk), wie im Root-Helfer."""
+
+
+def _package_install(package: str, *, after_apt: str = "") -> str:
+    """Installiert `package` mit dem Paketmanager des Servers. Scheitert das Neuladen der Paketlisten, geht es mit den
+    vorhandenen weiter: Eine unerreichbare Zusatzquelle soll die Installation nicht verhindern."""
+    apt, dnf, apk = INSTALL_PACKAGES[package]
+    return (
+        "if command -v apt-get >/dev/null; then DEBIAN_FRONTEND=noninteractive apt-get update -q; "
+        f"DEBIAN_FRONTEND=noninteractive apt-get install -y -q {apt}{after_apt}; "
+        f"elif command -v dnf >/dev/null; then dnf install -y {dnf}; "
+        f"elif command -v apk >/dev/null; then apk update; apk add {apk}; "
+        f"else echo {shlex.quote(NO_PACKAGE_MANAGER)}; exit 2; fi"
+    )
+
+
 INSTALL_COMMANDS = {
-    "clamav": RPM_OSTREE_GUARD + (
-        "if command -v apt-get >/dev/null; then DEBIAN_FRONTEND=noninteractive apt-get update -q && "
-        "DEBIAN_FRONTEND=noninteractive apt-get install -y -q clamav clamav-freshclam && "
-        f"{FRESHCLAM_ONCE_CLEANUP}; "
-        "elif command -v dnf >/dev/null; then dnf install -y clamav clamav-update; "
-        "elif command -v apk >/dev/null; then apk add clamav clamav-libunrar; "
-        f"else echo {shlex.quote(NO_PACKAGE_MANAGER)}; exit 2; fi || exit $?; {_VERIFY_CLAMAV}"
-    ),
-    "lynis": RPM_OSTREE_GUARD + (
-        "if command -v apt-get >/dev/null; then DEBIAN_FRONTEND=noninteractive apt-get update -q && "
-        "DEBIAN_FRONTEND=noninteractive apt-get install -y -q lynis; "
-        "elif command -v dnf >/dev/null; then dnf install -y lynis; "
-        "elif command -v apk >/dev/null; then apk add lynis; "
-        f"else echo {shlex.quote(NO_PACKAGE_MANAGER)}; exit 2; fi || exit $?; {_VERIFY_LYNIS}"
-    ),
+    "clamav": RPM_OSTREE_GUARD + _package_install("clamav", after_apt=f" && {FRESHCLAM_ONCE_CLEANUP}")
+    + f" || exit $?; {_VERIFY_CLAMAV}",
+    "lynis": RPM_OSTREE_GUARD + _package_install("lynis") + f" || exit $?; {_VERIFY_LYNIS}",
     "fail2ban": RPM_OSTREE_GUARD + (
-        "if command -v apt-get >/dev/null; then DEBIAN_FRONTEND=noninteractive apt-get update -q && "
-        "DEBIAN_FRONTEND=noninteractive apt-get install -y -q fail2ban; "
-        "elif command -v dnf >/dev/null; then dnf install -y fail2ban; "
-        "elif command -v apk >/dev/null; then apk add fail2ban; "
-        f"else echo {shlex.quote(NO_PACKAGE_MANAGER)}; exit 2; fi; "
+        _package_install("fail2ban") + "; "
         # Debian 12 hat kein /var/log/auth.log mehr; ohne systemd-Backend startet der sshd-Jail nicht.
         "if [ ! -f /etc/fail2ban/jail.d/nodvard.local ]; then mkdir -p /etc/fail2ban/jail.d; "
         "printf '[sshd]\\nenabled = true\\nbackend = systemd\\n' > /etc/fail2ban/jail.d/nodvard.local; fi; "
@@ -1994,3 +1999,60 @@ INSTALL_COMMANDS = {
         f"echo {shlex.quote(FRESHCLAM_NOT_STARTED)}; [ \"$R\" -ne 0 ] || R=1; fi; fi; exit $R"
     ),
 }
+
+
+PACKAGE_UNAVAILABLE = (
+    "In den Paketquellen dieses Servers gibt es das Paket nicht. Bitte die Paketquellen des Servers prüfen "
+    "und es danach erneut versuchen."
+)
+PACKAGE_UNAVAILABLE_APT = (
+    "In den Paketquellen dieses Servers gibt es das Paket nicht. Bitte die Paketquellen des Servers prüfen "
+    "(bei Ubuntu muss „universe“ aktiv sein) und es danach erneut versuchen."
+)
+LYNIS_NOT_FOR_ALPINE = (
+    "Auf diesem Alpine-Server findet apk Lynis in den eingetragenen Paketquellen nicht. In den stabilen Alpine-Quellen gibt es Lynis derzeit nicht."
+)
+
+
+def _install_facts_command(package: str) -> str:
+    """Fragt lesend, ob die Paketquellen das Paket führen: yes, no oder unknown.
+
+    Ein leerer oder unvollständiger Paketindex (Quellen unerreichbar) gilt als unknown, denn dann fehlt jedes Paket."""
+    apt, _, apk = INSTALL_PACKAGES[package]
+    candidate = "awk '$1 == \"Candidate:\" && $2 != \"(none)\" { found = 1 } END { exit !found }'"
+    # Ohne geladene Listen kennt apt nur die Datei von dpkg; mit Listen stehen die Quellen mit Adresse darin.
+    sources = "awk '$1 ~ /^[0-9]+$/ && $2 ~ /^(https?|ftp|file|cdrom):/ { found = 1 } END { exit !found }'"
+    # busybox steht in jedem Alpine-Index; fehlt es oder meldet apk beim Suchen Fehler, ist der Index nicht brauchbar.
+    apk_index = 'apk search -e busybox'
+    return (
+        'PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"; echo @@manager; '
+        "if command -v apt-get >/dev/null 2>&1; then echo apt; echo @@available; "
+        f"if LC_ALL=C apt-cache policy 2>/dev/null | {sources}; then found=yes; "
+        f'for name in {apt}; do LC_ALL=C apt-cache policy "$name" 2>/dev/null | {candidate} || found=no; done; '
+        'echo "$found"; else echo unknown; fi; '
+        "elif command -v dnf >/dev/null 2>&1; then echo dnf; echo @@available; echo unknown; "
+        "elif command -v apk >/dev/null 2>&1; then echo apk; echo @@available; found=yes; "
+        f'for name in {apk}; do [ -n "$(apk search -e "$name" 2>/dev/null)" ] || found=no; done; '
+        f'if [ "$found" = no ] && {{ [ -z "$({apk_index} 2>/dev/null)" ] || [ -n "$({apk_index} 2>&1 >/dev/null)" ]; }}; '
+        'then found=unknown; fi; echo "$found"; '
+        "else echo none; echo @@available; echo unknown; fi; echo @@end"
+    )
+
+
+INSTALL_FACTS_COMMANDS = {package: _install_facts_command(package) for package in INSTALL_PACKAGES}
+"""Nach einer gescheiterten Installation lesend gefragt, ob die Paketquellen das Paket überhaupt führen."""
+
+
+def install_failure_reason(package: str, output: str) -> str | None:
+    """Fester Grund, warum sich `package` nicht installieren ließ, aus der Antwort von `INSTALL_FACTS_COMMANDS`."""
+    lines = [line.strip() for line in strip_terminal_control_sequences(output).splitlines()]
+    try:
+        manager = lines[lines.index("@@manager") + 1]
+        available = lines[lines.index("@@available") + 1]
+    except (ValueError, IndexError):
+        return None
+    if "@@end" not in lines or available != "no":
+        return None
+    if manager == "apk" and package == "lynis":
+        return LYNIS_NOT_FOR_ALPINE
+    return PACKAGE_UNAVAILABLE_APT if manager == "apt" else PACKAGE_UNAVAILABLE

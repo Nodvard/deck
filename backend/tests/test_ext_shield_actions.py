@@ -43,6 +43,8 @@ class _Ctx:
         # Die Gegenstelle der SSH-Verbindung, wie der Server sie sieht; None: der Server antwortet nicht.
         self.deck_address: str | None = "10.0.0.9"
         self.next_result: SimpleNamespace | None = None
+        # Antworten für einzelne Befehle; sie gehen `next_result` vor. Eine Ausnahme statt der Antwort wird geworfen.
+        self.replies: dict[str, SimpleNamespace | Exception] = {}
         self._host = Host(id="h1", name="pi", display_name="Raspberry Pi", address="10.0.0.2")
         self.api = SimpleNamespace(
             current_actor=lambda: Actor.user("u1", "nico"), require_permission=lambda permission: lambda: None,
@@ -70,7 +72,10 @@ class _Ctx:
                 raise ConnectionError("Server antwortet nicht")
             return SimpleNamespace(exit_code=0, stdout=f"{self.deck_address}\n", stderr="", duration_ms=1)
         self.commands.append(command)
-        return self.next_result or SimpleNamespace(exit_code=0, stdout="ok\n", stderr="", duration_ms=5)
+        reply = self.replies.get(command)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply or self.next_result or SimpleNamespace(exit_code=0, stdout="ok\n", stderr="", duration_ms=5)
 
     @asynccontextmanager
     async def _session(self):
@@ -400,16 +405,29 @@ async def test_unban_runs_without_the_check_on_the_server(soc):
     ]
 
 
+TOOLS_STATUS = SimpleNamespace(
+    exit_code=0, stderr="", duration_ms=5,
+    stdout="@@clam\nClamAV 1.4.3\n@@init\nnone\n@@fresh\n@@lynis\n3.1.4\n@@quarantine\n0\n@@os\ndebian\n"
+           "@@rpm_ostree\nno\n@@end\n",
+)
+NO_TOOLS_STATUS = SimpleNamespace(
+    exit_code=0, stderr="", duration_ms=5,
+    stdout="@@clam\nnone\n@@init\nnone\n@@fresh\n@@lynis\nnone\n@@quarantine\n0\n@@os\ndebian\n@@rpm_ostree\nno\n@@end\n",
+)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("package", ["clamav", "lynis", "fail2ban"])
 async def test_install_click_uses_the_package_key(soc, package):
+    soc.ctx.replies[av.STATUS_COMMAND] = TOOLS_STATUS
     req = await _click(soc, "/defender/hosts/h1/install", {"package": package})
     assert req.payload == {"package": package, "command": av.INSTALL_COMMANDS[package]}
     assert (await soc.executor.execute(req)).success
-    assert soc.ctx.commands == [
+    assert soc.ctx.commands[0] == (
         av.RPM_OSTREE_GUARD
         + av.via_helper(["install", package], av.INSTALL_COMMANDS[package], version=av.HELPER_INSTALL_VERIFY_VERSION)
-    ]
+    )
+    assert soc.ctx.commands[1:] == ([av.STATUS_COMMAND] if package != "fail2ban" else [])
     sig = await _click(soc, "/defender/hosts/h1/install", {"package": "signatures"})
     assert sig.risk == Risk.LOW and sig.payload["command"] == av.INSTALL_COMMANDS["signatures"]
 
@@ -553,6 +571,7 @@ async def test_host_status_keeps_init_system_and_ssh_binding(soc, monkeypatch, o
 @pytest.mark.asyncio
 @pytest.mark.parametrize("exit_code", [0, 1])
 async def test_install_result_only_returns_fixed_messages(soc, exit_code):
+    soc.ctx.replies[av.STATUS_COMMAND] = TOOLS_STATUS
     req = await _click(soc, "/defender/hosts/h1/install", {"package": "lynis"})
     mirror_password = "fixture-only-password"
     soc.ctx.next_result = SimpleNamespace(
@@ -576,10 +595,95 @@ async def test_install_forgets_the_remembered_state_of_the_server(soc):
     obwohl die Installation geklappt hatte. Jetzt fragt die naechste Abfrage den Server neu."""
     soc.defender._status_cache["h1"] = (9e18, {"lynis_installed": False})
     soc.defender._status_cache["other"] = (9e18, {"lynis_installed": False})
+    soc.ctx.replies[av.STATUS_COMMAND] = TOOLS_STATUS
     req = await _click(soc, "/defender/hosts/h1/install", {"package": "lynis"})
     assert (await soc.executor.execute(req)).success
     assert "h1" not in soc.defender._status_cache
     assert "other" in soc.defender._status_cache, "nur der Server der Installation"
+
+
+# Echte Ausgaben aus Containern: Alpine 3.25 (`apk add lynis`) und Ubuntu 24.04 ohne die Quelle „universe“.
+APK_NO_LYNIS = "ERROR: unable to select packages:\n  lynis (no such package):\n    required by: world[lynis]\n"
+FACTS_ALPINE_NO_LYNIS = "@@manager\napk\n@@available\nno\n@@end\n"
+FACTS_APT_NO_PACKAGE = "@@manager\napt\n@@available\nno\n@@end\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("package", "status", "found"), [
+    ("clamav", TOOLS_STATUS, True),
+    ("lynis", TOOLS_STATUS, True),
+    ("clamav", NO_TOOLS_STATUS, False),
+    ("lynis", NO_TOOLS_STATUS, False),
+])
+async def test_install_is_only_done_when_the_status_finds_the_program(soc, package, status, found):
+    """Beendet sich die Installation ohne Fehler, meldet Shield nur dann „installiert“, wenn die Statusabfrage das Programm
+    danach auch findet; sonst bliebe der Server in der Tabelle „nicht installiert“, obwohl „Erledigt“ dasteht."""
+    soc.ctx.replies[av.STATUS_COMMAND] = status
+    req = await _click(soc, "/defender/hosts/h1/install", {"package": package})
+    result = await soc.executor.execute(req)
+    assert result.success is found
+    name = "ClamAV" if package == "clamav" else "Lynis"
+    if found:
+        assert result.output == f"{name} wurde installiert."
+    else:
+        assert result.output is None and result.exit_code == 0
+        assert f"Shield findet {name} danach aber nicht" in result.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [
+    SimpleNamespace(exit_code=0, stdout="@@clam\nClamAV 1.4.3\n@@init\nnone\n", stderr="", duration_ms=5),
+    SimpleNamespace(exit_code=255, stdout="", stderr="", duration_ms=5),
+    ConnectionError("Server antwortet nicht"),
+], ids=["unvollstaendig", "fehler", "ausnahme"])
+async def test_install_without_a_readable_check_is_not_reported_as_done(soc, reply):
+    soc.ctx.replies[av.STATUS_COMMAND] = reply
+    req = await _click(soc, "/defender/hosts/h1/install", {"package": "clamav"})
+    result = await soc.executor.execute(req)
+    assert not result.success and result.output is None
+    assert "ließ sich aber nicht prüfen" in result.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("package", "install_output", "facts", "message"), [
+    ("lynis", APK_NO_LYNIS, FACTS_ALPINE_NO_LYNIS, av.LYNIS_NOT_FOR_ALPINE),
+    ("lynis", "E: Package 'lynis' has no installation candidate\n", FACTS_APT_NO_PACKAGE, av.PACKAGE_UNAVAILABLE_APT),
+    ("clamav", APK_NO_LYNIS, FACTS_ALPINE_NO_LYNIS, av.PACKAGE_UNAVAILABLE),
+    # Leerer Paketindex ohne Netz: Das Paket fehlt nur scheinbar, also bleibt es bei der allgemeinen Meldung.
+    ("lynis", APK_NO_LYNIS, "@@manager\napk\n@@available\nunknown\n@@end\n", "Die Installation ist fehlgeschlagen."),
+    ("lynis", "E: Unable to locate package lynis\n", "@@manager\napt\n@@available\nunknown\n@@end\n",
+     "Die Installation ist fehlgeschlagen."),
+    ("lynis", "E: Sperre\n", "@@manager\napt\n@@available\nyes\n@@end\n", "Die Installation ist fehlgeschlagen."),
+    ("lynis", "E: Sperre\n", "", "Die Installation ist fehlgeschlagen."),
+])
+async def test_failed_install_names_a_missing_package_source(soc, package, install_output, facts, message):
+    req = await _click(soc, "/defender/hosts/h1/install", {"package": package})
+    soc.ctx.replies[av.INSTALL_FACTS_COMMANDS[package]] = SimpleNamespace(exit_code=0, stdout=facts, stderr="", duration_ms=5)
+    soc.ctx.next_result = SimpleNamespace(exit_code=1, stdout=install_output, stderr="", duration_ms=5)
+    result = await soc.executor.execute(req)
+    assert not result.success and result.error == message
+    assert soc.ctx.commands[-1] == av.INSTALL_FACTS_COMMANDS[package]
+
+
+@pytest.mark.asyncio
+async def test_failed_install_without_an_answer_to_the_facts_keeps_the_general_message(soc):
+    req = await _click(soc, "/defender/hosts/h1/install", {"package": "lynis"})
+    soc.ctx.replies[av.INSTALL_FACTS_COMMANDS["lynis"]] = ConnectionError("Server antwortet nicht")
+    soc.ctx.next_result = SimpleNamespace(exit_code=1, stdout=APK_NO_LYNIS, stderr="", duration_ms=5)
+    result = await soc.executor.execute(req)
+    assert not result.success and result.error == "Die Installation ist fehlgeschlagen."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("controls", ["\x1b[0m", "\x1b]3008;type=command\x07", "\x1b[0m\x1b[1m"])
+async def test_install_message_is_found_behind_terminal_controls(soc, controls):
+    """Schreibt die Shell beim Start eine Steuersequenz, steht sie vor der ersten Zeile; der feste Satz gilt trotzdem."""
+    req = await _click(soc, "/defender/hosts/h1/install", {"package": "lynis"})
+    soc.ctx.next_result = SimpleNamespace(
+        exit_code=2, stdout=f"{controls}{av.NO_PACKAGE_MANAGER}\n", stderr="", duration_ms=5,
+    )
+    result = await soc.executor.execute(req)
+    assert not result.success and result.error == av.NO_PACKAGE_MANAGER
 
 
 @pytest.mark.asyncio

@@ -17,7 +17,7 @@ from .ids import LOGGER
 log = logging.getLogger(f"{LOGGER}.ssh_hardening")
 
 ACTION = "shield.ssh_hardening"
-VERSION = 47
+VERSION = 48
 NO_KEY = "Der Deck-Zugang nutzt nur ein Passwort. Bitte zuerst einen SSH-Schlüssel hinterlegen."
 ROOT_WARNING = "Deck meldet sich als root an. Root bleibt mit Schlüssel erlaubt (PermitRootLogin prohibit-password)."
 ROOT_KEYS_NOTE = ("Für root sind Schlüssel eingetragen. Damit niemand ausgesperrt wird, bleibt root mit Schlüssel erlaubt "

@@ -35,6 +35,7 @@ from . import updates as up
 from .defender import (
     DEFAULT_CRONS,
     STATUS_CHECK_FAILED,
+    STATUS_TIMEOUT,
     Defender,
     ExcludeRefused,
     _describe,
@@ -81,6 +82,17 @@ _INSTALL_SUCCESS = {
     "fail2ban": "Fail2ban wurde eingerichtet.",
     "unattended": "Automatische Systemupdates wurden eingerichtet.",
     "signatures": "Die Virensignaturen wurden aktualisiert.",
+}
+_CHECKED_AFTER_INSTALL = ("clamav", "lynis")
+_INSTALL_NOT_FOUND = {
+    "clamav": "Die Installation lief ohne Fehler, Shield findet ClamAV danach aber nicht. Bitte den Status neu prüfen.",
+    "lynis": "Die Installation lief ohne Fehler, Shield findet Lynis danach aber nicht. Bitte den Status neu prüfen.",
+}
+_INSTALL_UNCHECKED = {
+    "clamav": "Die Installation lief ohne Fehler, ob ClamAV danach vorhanden ist, ließ sich aber nicht prüfen. "
+              "Bitte den Status neu prüfen.",
+    "lynis": "Die Installation lief ohne Fehler, ob Lynis danach vorhanden ist, ließ sich aber nicht prüfen. "
+             "Bitte den Status neu prüfen.",
 }
 _INSTALL_DIAGNOSTICS = {
     "clamav": (av.RPM_OSTREE_MESSAGE, av.NO_PACKAGE_MANAGER, av.CLAMAV_NOT_INSTALLED),
@@ -542,16 +554,19 @@ class DefenderExecutor:
         if req.action_type == ACTION_INSTALL:
             package = req.payload["package"]
             if ok:
-                return ActionResult(success=True, exit_code=result.exit_code, output=_INSTALL_SUCCESS[package],
-                                    duration_ms=result.duration_ms)
+                return await self._confirm_install(host, package, result)
             # Die Aktionshistorie darf keine freien Ausgaben vom Server speichern.
-            lines = set((stdout or "").splitlines())
+            lines = {av.strip_terminal_control_sequences(line) for line in (stdout or "").splitlines()}
             fallback = (
                 "Die Aktualisierung der Virensignaturen ist fehlgeschlagen."
                 if package == "signatures" else "Die Installation ist fehlgeschlagen."
             )
-            error = next((msg for msg in _INSTALL_DIAGNOSTICS[package] if msg in lines), fallback)
-            return ActionResult(success=False, exit_code=result.exit_code, error=error, duration_ms=result.duration_ms)
+            error = next((msg for msg in _INSTALL_DIAGNOSTICS[package] if msg in lines), None)
+            if error is None and package in av.INSTALL_FACTS_COMMANDS:
+                error = await self._unavailable_reason(host, package)
+            return ActionResult(
+                success=False, exit_code=result.exit_code, error=error or fallback, duration_ms=result.duration_ms,
+            )
         if req.action_type == ACTION_REALTIME:
             return await self._finish_realtime(host.id, req.payload, realtime_identity, result, stdout or "")
         if req.action_type == ACTION_BAN and req.payload["unban"] and ix.was_not_banned(
@@ -573,6 +588,39 @@ class DefenderExecutor:
         return ActionResult(
             success=ok, exit_code=result.exit_code, output=stdout, error=result.stderr or None, duration_ms=result.duration_ms,
         )
+
+    async def _confirm_install(self, host: Any, package: str, result: Any) -> ActionResult:
+        """Meldet ClamAV und Lynis erst als installiert, wenn die Statusabfrage sie danach auch findet."""
+        if package in _CHECKED_AFTER_INSTALL:
+            message = await self._missing_after_install(host, package)
+            if message is not None:
+                return ActionResult(
+                    success=False, exit_code=result.exit_code, error=message, duration_ms=result.duration_ms,
+                )
+        return ActionResult(success=True, exit_code=result.exit_code, output=_INSTALL_SUCCESS[package],
+                            duration_ms=result.duration_ms)
+
+    async def _missing_after_install(self, host: Any, package: str) -> str | None:
+        """Feste Meldung, wenn die Statusabfrage das gerade installierte Programm nicht findet oder nicht antwortet."""
+        try:
+            res = await self._ctx.exec.run(host, av.STATUS_COMMAND, timeout_s=STATUS_TIMEOUT, terminal_controls=True)
+        except Exception:  # noqa: BLE001 - die Installation lief durch, nur die Nachprüfung scheiterte
+            return _INSTALL_UNCHECKED[package]
+        status = av.parse_status(res.stdout or "")
+        if res.exit_code != 0 or not status.complete:
+            return _INSTALL_UNCHECKED[package]
+        found = status.clamav_installed if package == "clamav" else status.lynis_installed
+        return None if found else _INSTALL_NOT_FOUND[package]
+
+    async def _unavailable_reason(self, host: Any, package: str) -> str | None:
+        """Fester Grund aus den Paketquellen des Servers, warum sich `package` dort nicht installieren lässt."""
+        try:
+            res = await self._ctx.exec.run(
+                host, av.INSTALL_FACTS_COMMANDS[package], timeout_s=STATUS_TIMEOUT, terminal_controls=True,
+            )
+        except Exception:  # noqa: BLE001 - ohne Antwort bleibt es bei der allgemeinen Meldung
+            return None
+        return av.install_failure_reason(package, res.stdout or "") if res.exit_code == 0 else None
 
     async def _finish_realtime(
         self, host_id: str, payload: dict, identity: str | None, result: Any, stdout: str,

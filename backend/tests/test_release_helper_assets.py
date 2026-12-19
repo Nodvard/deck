@@ -154,10 +154,11 @@ def test_provenance_extends_the_helper_section_and_names_each_digest():
     assert part.count(assets.MARKER) == part.count(assets.MARKER_END) == 1
     for name, source, digest in (*images, ("updater", IMAGE, DIGEST)):
         assert f"`{source}@{digest}`" in part
-        assert f"https://github.com/nodvard/deck/releases/download/v{VERSION}/{name}.sigstore.json" in part
+        assert f"https://github.com/Nodvard/deck/releases/download/v{VERSION}/{name}.sigstore.json" in part
         assert f"docker buildx imagetools inspect {source}@{digest} --format '{{{{ json .Provenance }}}}'" in part
-        assert f"gh attestation verify oci://{source}@{digest} --repo nodvard/deck" in part
+        assert f"gh attestation verify oci://{source}@{digest} --repo Nodvard/deck" in part
     assert f"--source-ref refs/tags/v{VERSION}" in part
+    assert "--signer-workflow Nodvard/deck/.github/workflows/release.yml" in part
     assert assets.merge("Oben.\n\n" + original + "\nUnten.", part) == "Oben.\n\n" + part + "\nUnten."
 
 

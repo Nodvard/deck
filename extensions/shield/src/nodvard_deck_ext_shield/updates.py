@@ -22,7 +22,8 @@ _STATUS_DATA_PREFIX = "|"
 _PACKAGE_MANAGERS = {"apt", "dnf", "apk"}
 _REFRESH_RC_RE = re.compile(r"rc refresh (\d+)")
 _SOURCE_ERROR_RE = re.compile(
-    r"^(?:[EW]: Failed to fetch |Err:\d+\s+https?://|Error: Failed to download metadata for repo |ERROR:\s+https?://)",
+    r"^(?:[EW]: Failed to fetch |Err:\d+\s+https?://|Error: Failed to download metadata for repo |ERROR:\s+https?://"
+    r"|WARNING:\s+(?:updating and opening|opening from cache|Ignoring)\s+https?://)",
     re.IGNORECASE,
 )
 _URL_CREDENTIALS_RE = re.compile(r"(https?://)[^/\s]*@", re.IGNORECASE)

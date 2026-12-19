@@ -99,7 +99,7 @@ def test_login_uses_only_the_github_token_and_least_privilege():
     text = RELEASE.read_text(encoding="utf-8")
     # Jede Erwaehnung von `secrets` ausser `secrets.GITHUB_TOKEN`, auch `secrets['X']` und `toJSON(secrets)`.
     assert re.findall(r"\bsecrets\b(?!\.GITHUB_TOKEN\b)", text) == []
-    read_only_jobs = {"shield-echtdaten", "grossmengen"}
+    read_only_jobs = {"shield-echtdaten", "grossmengen"} | ({"shield-echtdaten-hinweis"} & workflow["jobs"].keys())
     assert text.count("secrets.GITHUB_TOKEN") == len(workflow["jobs"]) - len(read_only_jobs)
     for name, other in workflow["jobs"].items():
         token_uses = json.dumps(other).count("secrets.GITHUB_TOKEN")
@@ -135,16 +135,47 @@ def test_shield_probe_runs_without_publication_permissions():
         (name, job, step) for name, job in jobs.items() for step in job.get("steps", [])
         if "scripts/shield_echtdaten_pruefen.py --json" in step.get("run", "")
     ]
-    assert len(probe_steps) == 1
-    name, job, probe_step = probe_steps[0]
-    assert name != "image"
-    assert job["permissions"] == {"contents": "read"}
+    assert {name for name, _, _ in probe_steps} <= {"shield-echtdaten", "shield-echtdaten-hinweis"}
+    assert "shield-echtdaten" in {name for name, _, _ in probe_steps}
     assert "if" not in jobs["image"]
-    for level in (job, probe_step):
-        assert "if" not in level
-    assert "continue-on-error" not in probe_step
-    checkout = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@"))
-    assert checkout["with"]["persist-credentials"] is False
+    for name, job, probe_step in probe_steps:
+        assert job["permissions"] == {"contents": "read"}
+        assert "if" not in job
+        # Die Hinweis-Schritte laufen mit `always()` auch nach einer gescheiterten Quelle, die Sperre nie bedingt.
+        assert probe_step.get("if") == ("always()" if name == "shield-echtdaten-hinweis" else None)
+        assert "continue-on-error" not in probe_step
+        checkout = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@"))
+        assert checkout["with"]["persist-credentials"] is False
+
+
+def _probe_sources(run: str) -> set[str]:
+    words = run.split()
+    return {words[i + 1] for i, word in enumerate(words[:-1]) if word == "--quelle"}
+
+
+def test_only_debian_blocks_until_0_16_2():
+    """Vor 0.16.2 sperrt nur Debian; Fedora, Ubuntu und RHEL laufen als Hinweis in einem eigenen Job.
+
+    Ab Version 0.16.2 schlägt der Test fehl, bis alle vier Quellen wieder sperren und der Hinweis-Job entfernt ist."""
+    from nodvard_deck.version import __version__
+
+    jobs = _workflow()["jobs"]
+    _, run = _shield_probe()
+    sources = {"debian", "fedora", "ubuntu", "rhel"}
+    if tuple(int(part) for part in __version__.split("-")[0].split(".")[:3]) < (0, 16, 2):
+        hint = jobs["shield-echtdaten-hinweis"]
+        hint_runs = [step["run"] for step in hint["steps"] if "shield_echtdaten_pruefen.py" in step.get("run", "")]
+        assert _probe_sources(run) == {"debian"}
+        assert [_probe_sources(hint_run) for hint_run in hint_runs] == [{"fedora"}, {"ubuntu"}, {"rhel"}]
+        assert hint["continue-on-error"] is True
+        summary = hint["steps"][-1]
+        assert summary.get("if") == "always()" and "::warning" in summary["run"]
+        assert set(summary["env"]) == {"FEDORA", "UBUNTU", "RHEL"}
+        for other in jobs.values():
+            assert "shield-echtdaten-hinweis" not in json.dumps(other.get("needs", []))
+    else:
+        assert "shield-echtdaten-hinweis" not in jobs
+        assert _probe_sources(run) in (set(), sources)
 
 
 def _shield_probe() -> tuple[dict, str]:
@@ -153,41 +184,23 @@ def _shield_probe() -> tuple[dict, str]:
     return job, run
 
 
-def test_shield_probe_only_warns_for_0_16_0_and_blocks_again_from_0_16_1():
-    """Nico 18.12.: Im Release-Lauf von 0.16.0 ist die Echtdaten-Prüfung eine Warnung, ab 0.16.1 wieder Sperre.
-
-    Hebt release.py die Version an, schlägt dieser Test fehl, bis `image` wieder auf den Job wartet."""
-    from nodvard_deck.version import __version__
-
+def test_shield_probe_blocks_the_images():
+    """`image` wartet auf `shield-echtdaten`, der Job läuft nicht mit `continue-on-error`."""
     job, run = _shield_probe()
-    jobs = _workflow()["jobs"]
-    needs = jobs["image"]["needs"]
-    text = RELEASE.read_text(encoding="utf-8")
-    if __version__ == "0.16.0":
-        assert "Nur für 0.16.0 Warnung statt Sperre (Nico 18.12.), ab 0.16.1 wieder Sperre" in text
-        assert job["continue-on-error"] is True
-        assert needs == ["grossmengen"]
-        assert "::warning" in run
-        # Kein Image-Job und kein Release-Entwurf hängt am Ergebnis, weder über `needs` noch über eine Bedingung.
-        for name, other in jobs.items():
-            assert "shield-echtdaten" not in json.dumps(other.get("needs", [])), name
-            assert "needs.shield-echtdaten" not in json.dumps(other), name
-    else:
-        assert "Warnung statt Sperre" not in text
-        assert job.get("continue-on-error", False) is False
-        assert set(needs) == {"shield-echtdaten", "grossmengen"}
-        assert "::warning" not in run
+    needs = _workflow()["jobs"]["image"]["needs"]
+    assert "Warnung statt Sperre" not in RELEASE.read_text(encoding="utf-8")
+    assert job.get("continue-on-error", False) is False
+    assert set(needs) == {"shield-echtdaten", "grossmengen"}
+    assert "::warning" not in run
 
 
 @pytest.mark.parametrize("outcome", ["ok", "fehler", "abbruch"])
-def test_shield_probe_step_keeps_the_report_and_warns_per_source(tmp_path, outcome):
-    """Führt den Schritt mit nachgebildetem Prüfskript aus: Bericht im Protokoll, je fehlerhafter Quelle eine Warnung."""
+def test_shield_probe_step_keeps_the_report_and_fails_with_the_probe(tmp_path, outcome):
+    """Führt den Schritt mit nachgebildetem Prüfskript aus: Bericht im Protokoll, Exitcode des Prüfskripts."""
     import os
     import shutil
     import subprocess
     import sys
-
-    from nodvard_deck.version import __version__
 
     bash = shutil.which("bash")
     if bash is None:
@@ -196,9 +209,6 @@ def test_shield_probe_step_keeps_the_report_and_warns_per_source(tmp_path, outco
     report = {"ok": not fails, "sources": [
         {"source": "debian", "ok": not fails,
          "error": "SourceError: Die Debian-Sicherheitsdaten enthalten eine ungültige Korrekturversion." if fails else None},
-        {"source": "rhel", "ok": not fails,
-         "error": "SourceLimitError: erreicht 500001 XML-Knoten,\nGrenze 500000 XML-Knoten. 100 %" if fails else None},
-        {"source": "fedora", "ok": True, "error": None},
     ]}
     output = "" if outcome == "abbruch" else json.dumps(report, ensure_ascii=False) + "\n"
     (tmp_path / "bericht.json").write_text(output, encoding="utf-8")
@@ -219,31 +229,8 @@ def test_shield_probe_step_keeps_the_report_and_warns_per_source(tmp_path, outco
     }
     done = subprocess.run([bash, "-e", "-c", _shield_probe()[1]], cwd=tmp_path, env=env, capture_output=True,
                           text=True, encoding="utf-8", check=False)
-    lines = done.stdout.splitlines()
-    warnings = [line for line in lines if line.startswith("::warning")]
-    if output:
-        assert lines[0] == output.strip()
-    else:
-        assert all(line.startswith("::warning") for line in lines)
-    if outcome == "ok":
-        assert done.returncode == 0, done.stderr
-        assert warnings == []
-    elif __version__ != "0.16.0":
-        assert done.returncode == int(env["EXITCODE"])
-        assert warnings == []
-    else:
-        assert done.returncode == 0, done.stderr
-        per_source = [
-            ("::warning title=Shield-Echtdaten debian::SourceError: Die Debian-Sicherheitsdaten enthalten eine ungültige "
-             "Korrekturversion."),
-            ("::warning title=Shield-Echtdaten rhel::SourceLimitError: erreicht 500001 XML-Knoten, Grenze 500000 "
-             "XML-Knoten. 100 %25"),
-        ]
-        summary = (
-            f"::warning title=Shield-Echtdaten::Prüfung mit echten CVE-Daten fehlgeschlagen (Exitcode {env['EXITCODE']}). "
-            "Nur für 0.16.0 Warnung statt Sperre, ab 0.16.1 wieder Sperre."
-        )
-        assert warnings == [*(per_source if outcome == "fehler" else []), summary]
+    assert done.stdout == output
+    assert done.returncode == int(env["EXITCODE"]), done.stderr
 
 
 def test_python_comes_from_setup_python_not_from_the_runner_image():
@@ -566,10 +553,15 @@ def _updater_named(name: str) -> tuple[int, dict]:
 
 
 def test_jobs_build_the_images_prepare_the_release_and_tag_images():
-    assert list(_workflow()["jobs"]) == [
+    from nodvard_deck.version import __version__
+
+    expected = [
         "shield-echtdaten", "grossmengen", "image", "pelican-image", "updater-image", "dock-image",
         "helper-release", "release-tags",
     ]
+    if tuple(int(part) for part in __version__.split("-")[0].split(".")[:3]) < (0, 16, 2):
+        expected.insert(1, "shield-echtdaten-hinweis")
+    assert list(_workflow()["jobs"]) == expected
 
 
 def _pelican_step(uses_prefix: str) -> dict:

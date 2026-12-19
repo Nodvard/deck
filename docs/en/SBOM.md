@@ -59,7 +59,7 @@ To verify signed provenance, use a current GitHub CLI (`gh`) with GitHub and reg
 This binds the digest to the repository, release workflow and tag:
 
 ```bash
-gh attestation verify oci://ghcr.io/nodvard/deck@<digest> --repo nodvard/deck --signer-workflow nodvard/deck/.github/workflows/release.yml --source-ref refs/tags/v<version>
+gh attestation verify oci://ghcr.io/nodvard/deck@<digest> --repo Nodvard/deck --signer-workflow Nodvard/deck/.github/workflows/release.yml --source-ref refs/tags/v<version>
 ```
 
 For Dock, the helper, and Pelican, substitute their image names and digests. The release also includes signed bundles

@@ -546,7 +546,7 @@ async def test_status_reports_password_and_root_without_mutation(setup, ssh_modu
 def test_helper_only_and_version(ssh_module):
     cmd = ssh_module.command("apply", "deck", "a" * 32)
     assert "ssh-hardening apply deck" in cmd
-    assert f"-ge {ssh_module.VERSION}" in cmd and ssh_module.VERSION == 47
+    assert f"-ge {ssh_module.VERSION}" in cmd and ssh_module.VERSION == 48
     assert ssh_module.VERSION == ssh_module.av.HELPER_BUNDLED[0]
     assert "sudo -n sh -c" not in cmd
     assert not ssh_module.SPEC.host_bound and ssh_module.SPEC.command_field == "command"

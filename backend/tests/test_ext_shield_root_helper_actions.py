@@ -443,7 +443,9 @@ def test_install_and_status_agree_on_version_output(tmp_path, route, package, pr
 @pytest.mark.parametrize("route", ["direct", "helper"])
 def test_package_manager_failure_is_not_hidden(tmp_path, route):
     av = _av()
-    bin_dir = _stubs(tmp_path, {"apk": "echo Paketfehler; exit 1\n", "clamscan": "echo darf-nicht-laufen; exit 0\n"})
+    bin_dir = _stubs(tmp_path, {
+        "apk": '[ "$1" = add ] || exit 0\necho Paketfehler\nexit 1\n', "clamscan": "echo darf-nicht-laufen; exit 0\n",
+    })
     result = (_run_old(av.INSTALL_COMMANDS["clamav"], env_path=str(bin_dir)) if route == "direct"
               else _run_new(_helper(tmp_path, path=str(bin_dir)), "install", "clamav"))
     assert result == (1, "Paketfehler\n")
@@ -560,7 +562,7 @@ def test_hand_script_checks_step_codes_and_status(
         printf '@@clam\\n%s\\n@@init\\nnone\\n@@fresh\\n@@lynis\\n%s\\n@@end\\n' "$clamav" "$lynis"
         ;;
     exec:*"clamscan --version"*) {package_log}printf '%s' {shlex.quote(clamav_proof)}; exit {clamav};;
-    exec:*"lynis --version"*) {package_log}printf '%s' {shlex.quote(lynis_proof)}; exit {lynis};;
+    exec:*"lynis --version"*) case "$2" in *alpine*) exit 1;; esac; {package_log}printf '%s' {shlex.quote(lynis_proof)}; exit {lynis};;
     exec:*"freshclam --quiet"*) touch {state}/"$2-installiert"; printf '%s' {shlex.quote(signature_diagnosis)} >&2; exit {signatures};;
     run:*) echo Container-Start;;
     rm:*) echo Container-Entfernung >&2;;
@@ -576,7 +578,8 @@ esac
     assert result.stderr.count("Container-Entfernung") == 3
     assert result.returncode == expected
     if missing_version:
-        assert result.stderr.count(f"Versionsnachweis für {missing_version} fehlt.") == 3
+        # Alpine hat kein Lynis-Paket: Dort endet die Installation mit 1 und es gibt keinen Nachweis.
+        assert result.stderr.count(f"Versionsnachweis für {missing_version} fehlt.") == (2 if missing_version == "Lynis" else 3)
     if diagnosis != "expected":
         assert result.stderr.count("Begründung für den Abbruch ohne systemd fehlt") == 3
 
@@ -1622,3 +1625,95 @@ def test_restore_trusts_the_record_only_in_folders_of_root_alone(tmp_path, monke
         result = _run_old(av.restore_command(str(q / "f1_evil.sh")))
     assert result == (5, av.QUARANTINE_DIR_UNSAFE + "\n")
     assert not Path(original).exists() and list(cron.iterdir()) == [] and (q / "f1_evil.sh").exists()
+
+
+def _install(tmp_path: Path, route: str, package: str, bin_dir: Path) -> tuple[int, str]:
+    av = _av()
+    return (_run_old(av.INSTALL_COMMANDS[package], env_path=str(bin_dir)) if route == "direct"
+            else _run_new(_helper(tmp_path, path=str(bin_dir)), "install", package))
+
+
+@pytest.mark.parametrize("route", ["direct", "helper"])
+@pytest.mark.parametrize(("package", "program", "version"), [
+    ("clamav", "clamscan", "ClamAV 1.4.3"),
+    ("lynis", "lynis", "3.1.4"),
+])
+def test_install_goes_on_when_the_apt_package_lists_cannot_be_refreshed(tmp_path, route, package, program, version):
+    """Eine einzige unerreichbare Zusatzquelle lässt `apt-get update` mit 100 enden, etwa die Enterprise-Quelle eines
+    Proxmox-Knotens ohne Abo. Mit den vorhandenen Listen lässt sich trotzdem installieren."""
+    calls = tmp_path / "calls"
+    apt = f'echo "$1" >> "{calls}"\n[ "$1" = update ] && exit 100\nexit 0\n'
+    bin_dir = _stubs(tmp_path, {"apt-get": apt, program: f"echo '{version}'\n"})
+    assert _install(tmp_path, route, package, bin_dir) == (0, f"{version}\n")
+    assert calls.read_text().split() == ["update", "install"]
+
+
+@pytest.mark.parametrize("route", ["direct", "helper"])
+@pytest.mark.parametrize("update_code", [0, 1, 2])
+def test_install_refreshes_the_apk_index_before_adding(tmp_path, route, update_code):
+    """Ohne frischen Index sucht `apk add` Dateien, die der Spiegelserver nicht mehr hat; ein Index, der sich nicht laden
+    lässt, verhindert die Installation aus dem vorhandenen nicht."""
+    calls = tmp_path / "calls"
+    apk = f'echo "$*" >> "{calls}"\n[ "$1" = update ] && exit {update_code}\nexit 0\n'
+    bin_dir = _stubs(tmp_path, {"apk": apk, "clamscan": "echo 'ClamAV 1.4.3'\n"})
+    assert _install(tmp_path, route, "clamav", bin_dir) == (0, "ClamAV 1.4.3\n")
+    assert calls.read_text().splitlines() == ["update", "add clamav clamav-libunrar"]
+
+
+_APK_SEARCH = """[ "$1 $2" = "search -e" ] || exit 1
+{warning}case $3 in {found}) echo "$3-1.0-r0";; esac
+exit {code}
+"""
+_APK_WARNING = "echo 'WARNING: updating and opening https://mirror.example/main: DNS: transient error' >&2\n"
+_APT_CACHE = """if [ "$#" -eq 1 ]; then
+    echo "Package files:"
+    echo " 100 /var/lib/dpkg/status"
+    echo "     release a=now"
+    {sources}exit 0
+fi
+echo "$2:"
+echo "  Installed: (none)"
+case $2 in {found}) echo "  Candidate: 1.0";; *) echo "  Candidate: (none)";; esac
+"""
+_APT_SOURCES = 'echo " 500 http://deb.example/debian bookworm/main amd64 Packages"\n    '
+_NOTHING = "__nichts__"
+
+
+@pytest.mark.parametrize(("manager", "package", "found", "index", "expected"), [
+    ("apk", "lynis", "clamav|clamav-libunrar", "ok", "no"),
+    ("apk", "clamav", "clamav|clamav-libunrar", "ok", "yes"),
+    ("apk", "clamav", "clamav", "ok", "no"),
+    ("apk", "lynis", _NOTHING, "leer", "unknown"),
+    ("apk", "clamav", _NOTHING, "leer", "unknown"),
+    ("apk", "lynis", "clamav|clamav-libunrar", "teilweise", "unknown"),
+    ("apk", "clamav", "clamav|clamav-libunrar", "teilweise", "yes"),
+    ("apt-get", "lynis", "clamav|clamav-freshclam", "ok", "no"),
+    ("apt-get", "clamav", "clamav|clamav-freshclam", "ok", "yes"),
+    ("apt-get", "clamav", "clamav", "ok", "no"),
+    ("apt-get", "lynis", _NOTHING, "leer", "unknown"),
+    ("apt-get", "clamav", _NOTHING, "leer", "unknown"),
+])
+def test_install_facts_report_whether_the_package_sources_have_the_package(
+    tmp_path, manager, package, found, index, expected,
+):
+    """Ein leerer Paketindex (Quellen unerreichbar) führt kein Paket: Das heißt „unbekannt“, nicht „gibt es nicht“."""
+    av = _av()
+    tools = {manager: "exit 0\n"}
+    if manager == "apk":
+        names = _NOTHING if index == "leer" else f"{found}|busybox"
+        tools["apk"] = _APK_SEARCH.format(
+            found=names, warning=_APK_WARNING if index != "ok" else "", code=1 if index == "leer" else 0,
+        )
+    else:
+        tools["apt-cache"] = _APT_CACHE.format(found=found, sources="" if index == "leer" else _APT_SOURCES)
+    bin_dir = _stubs(tmp_path, tools)
+    (bin_dir / "awk").symlink_to(shutil.which("awk"))
+    code, output = _run_old(av.INSTALL_FACTS_COMMANDS[package], env_path=str(bin_dir))
+    shown = "apt" if manager == "apt-get" else manager
+    assert (code, output) == (0, f"@@manager\n{shown}\n@@available\n{expected}\n@@end\n")
+    reason = None
+    if expected == "no":
+        reason = av.PACKAGE_UNAVAILABLE_APT if manager == "apt-get" else av.PACKAGE_UNAVAILABLE
+        if (manager, package) == ("apk", "lynis"):
+            reason = av.LYNIS_NOT_FOR_ALPINE
+    assert av.install_failure_reason(package, output) == reason

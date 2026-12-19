@@ -40,7 +40,7 @@ MAX_XML_BYTES = 320 * 1024 * 1024
 MAX_OVAL_ELEMENTS = 500_000
 MAX_OVAL_TEXT_CHARS = 64 * 1024 * 1024
 MAX_FEDORA_PAGES = 1000
-MAX_FEDORA_DATA_BYTES = 64 * 1024 * 1024
+MAX_FEDORA_DATA_BYTES = 192 * 1024 * 1024
 FEDORA_PAGE_SIZE = 100
 MAX_UBUNTU_DOWNLOAD = 512 * 1024 * 1024
 MAX_FEDORA_DISCOVERY_PAGES = 5000
@@ -85,6 +85,10 @@ _OSV_TIMESTAMP = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
     r"(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
 )
+# Bodhi-Veröffentlichungen, die nicht die RPM-Updates einer Fedora-Version sind (EPEL, EL, ELN, Module, Flatpak, Container).
+_FEDORA_OTHER = re.compile(r"(?:EPEL-|EL-|ELN$|F[0-9]+[A-Z]+$)")
+_FEDORA_ALIAS = re.compile(r"FEDORA(?:-[A-Z]{1,12}){0,3}-[0-9]{4}-[0-9a-f]{4,10}")
+_FEDORA_ROWS_ERROR = "Die Fedora-Sicherheitsdaten enthalten unvollständige oder doppelte Einträge."
 _FOREIGN_VERSION = re.compile(r"[-+~.](?:pve|pmx)[0-9]")
 _SEVERITY = {"critical": 4, "high": 3, "medium": 2, "low": 1, "unknown": 0}
 
@@ -790,17 +794,18 @@ async def ubuntu_source(
         return path, False
 
 
-def _debian_fixed_version(release: dict[str, Any]) -> str | None:
+def _debian_fixed_version(release: dict[str, Any]) -> tuple[str | None, bool]:
+    """Korrekturversion und ob der Wert lesbar war; Unlesbares gilt als unbekannte Korrektur."""
     fixed = release.get("fixed_version")
     if fixed in (None, ""):
-        return None
-    if not _valid_deb_version(fixed):
-        raise SourceError("Die Debian-Sicherheitsdaten enthalten eine ungültige Korrekturversion.")
-    return fixed
+        return None, True
+    if _valid_deb_version(fixed):
+        return fixed, True
+    return None, False
 
 
 def match_debian(inventory: Inventory, data: Any, unrated: dict[str, int] | None = None) -> list[dict[str, Any]]:
-    """Meldet nur Einträge, deren Korrekturversion neuer ist als die installierte.
+    """Meldet Einträge, deren Korrekturversion neuer ist als die installierte oder nicht lesbar ist.
 
     Den Rest zählt `unrated`: no_fix, unimportant, undetermined und foreign (Pakete nicht aus Debian).
     """
@@ -825,12 +830,15 @@ def match_debian(inventory: Inventory, data: Any, unrated: dict[str, int] | None
             if not isinstance(release, dict):
                 continue
             status = release.get("status")
-            fixed = _debian_fixed_version(release)
+            fixed, readable = _debian_fixed_version(release)
             if fixed == "0":
                 continue
             key = (package.source, cve)
+            unimportant = str(release.get("urgency") or "").lower().startswith("unimportant")
             if status not in {"resolved", "open"}:
                 bucket = "undetermined"
+            elif not readable and not unimportant:
+                bucket = "finding"
             elif not fixed:
                 bucket = "no_fix"
             elif deb_compare(package.source_version, fixed) < 0:
@@ -843,7 +851,7 @@ def match_debian(inventory: Inventory, data: Any, unrated: dict[str, int] | None
                 findings.append(finding(package, cve, release.get("urgency"), fixed))
             else:
                 seen[bucket].add(key)
-                if bucket == "no_fix" and str(release.get("urgency") or "").lower().startswith("unimportant"):
+                if bucket == "no_fix" and unimportant:
                     seen["unimportant"].add(key)
     if unrated is not None:
         unrated.update({name: len(keys) for name, keys in seen.items()})
@@ -2316,11 +2324,34 @@ def match_fedora(inventory: Inventory, records: list[dict[str, Any]]) -> list[di
             for package in packages.get(name, []):
                 if rpm_compare(package.source_version, fixed) >= 0:
                     continue
-                if not cves:
-                    raise SourceError("Ein passendes Fedora-Sicherheitsupdate enthält keine auswertbare CVE-Kennung.")
-                for cve in sorted(cves):
+                # Viele Sicherheitsupdates nennen keine CVE-Kennung; sie erscheinen dann unter der Update-Kennung.
+                for cve in sorted(cves or {_fedora_alias_id(record)}):
                     findings.append(finding(package, cve, level, fixed))
     return findings
+
+
+def _fedora_alias_id(record: dict[str, Any]) -> str:
+    alias = record.get("alias")
+    if not isinstance(alias, str) or not _FEDORA_ALIAS.fullmatch(alias):
+        raise SourceError(_FEDORA_ROWS_ERROR)
+    return alias
+
+
+def _fedora_digest(row: dict[str, Any]) -> bytes:
+    """Prüfsumme der Felder, die den Abgleich bestimmen; Karma, Kommentare und Datumsfelder zählen nicht."""
+
+    def pick(value: Any, *keys: str) -> Any:
+        return {key: value.get(key) for key in keys} if isinstance(value, dict) else value
+
+    def each(value: Any, *keys: str) -> Any:
+        return [pick(item, *keys) for item in value] if isinstance(value, list) else value
+
+    relevant = [
+        row.get("alias"), pick(row.get("release"), "name", "version"), row.get("status"), row.get("type"),
+        row.get("severity"), row.get("notes"), each(row.get("bugs"), "title"),
+        each(row.get("builds"), "type", "nvr", "epoch"),
+    ]
+    return hashlib.blake2b(json.dumps(relevant, sort_keys=True).encode(), digest_size=16).digest()
 
 
 def _fedora_page_size(updates: list[Any], budget: int) -> int:
@@ -2346,6 +2377,7 @@ async def _fedora_pages(
 ) -> AsyncIterator[list[dict[str, Any]]]:
     size = 0
     seen = set()
+    previous: dict[str, bytes] = {}
     page = 1
     pages = None
     incomplete = False
@@ -2410,13 +2442,29 @@ async def _fedora_pages(
             size = reached
             if not fits(size):
                 return
+        fresh = []
+        digests: dict[str, bytes] = {}
         for row in updates:
             alias = row.get("alias") if isinstance(row, dict) else None
-            if not isinstance(alias, str) or not alias or alias in seen:
-                raise SourceError("Die Fedora-Sicherheitsdaten enthalten unvollständige oder doppelte Einträge.")
-            seen.add(alias)
-            if overview is not None:
-                size += sys.getsizeof(alias)
+            if not isinstance(alias, str) or not alias:
+                raise SourceError(_FEDORA_ROWS_ERROR)
+            digest = _fedora_digest(row)
+            if alias in seen:
+                # Ein neu stabiles Update verschiebt die Seitengrenzen: dieselbe Zeile steht dann auf zwei Seiten.
+                if alias in digests or previous.get(alias) != digest:
+                    raise SourceError(_FEDORA_ROWS_ERROR)
+                if audit:
+                    audit.skipped["Doppelt gelieferte Updates (identisch)"] += 1
+            else:
+                seen.add(alias)
+                fresh.append(row)
+                if overview is not None:
+                    size += sys.getsizeof(alias)
+            digests[alias] = digest
+        if not fresh:
+            raise SourceError(_FEDORA_ROWS_ERROR)
+        updates[:] = fresh
+        previous = digests
         yield updates
         if overview is not None:
             # Nur die aktuelle Seite und die bisher gesammelten Kennungen bleiben im Speicher.
@@ -2638,7 +2686,8 @@ async def _debian_findings(ctx: Any, inventory: Inventory | None, unrated: dict 
                 for release in record["releases"].values():
                     if not isinstance(release, dict):
                         raise SourceError("Die Debian-Sicherheitsdaten haben ein unbekanntes Format.")
-                    _debian_fixed_version(release)
+                    if not _debian_fixed_version(release)[1] and release.get("status") in {"resolved", "open"}:
+                        audit.skipped["Ungültige Korrekturversion, gilt als betroffen ohne bekannte Korrektur"] += 1
                     covered = True
     if not covered:
         raise Unsupported("Der Security Tracker enthält keine auswertbaren Debian-Versionen.")
@@ -2657,7 +2706,7 @@ async def _fedora_findings(ctx: Any, inventory: Inventory | None, unrated: dict 
             if not isinstance(release, dict):
                 raise SourceError("Die Bodhi-Übersicht enthält einen Eintrag ohne gültige Fedora-Version.")
             name = release.get("name")
-            if isinstance(name, str) and (name.startswith("EPEL-") or name == "ELN"):
+            if isinstance(name, str) and _FEDORA_OTHER.match(name):
                 continue
             version = str(release.get("version", ""))
             if not re.fullmatch(r"[0-9]+", version):
@@ -2684,7 +2733,8 @@ async def _fedora_findings(ctx: Any, inventory: Inventory | None, unrated: dict 
                     audit.skipped["Keine passende RPM-Korrektur"] += 1
                     continue
                 if not cves:
-                    raise SourceError("Ein passendes Fedora-Sicherheitsupdate enthält keine auswertbare CVE-Kennung.")
+                    _fedora_alias_id(row)
+                    audit.skipped["Sicherheitsupdate ohne CVE-Kennung, unter der Update-Kennung gemeldet"] += 1
                 usable = True
         # Zwischen Übersicht und Versionsabfrage können weitere Updates stabil werden.
         if not overview_aliases.issubset(release_aliases):

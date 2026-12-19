@@ -842,9 +842,11 @@ def test_unreleased_shield_helper_notes_match_the_bundled_version(changelog_stat
     for entry in notes:
         assert entry.bereich == "shield"
         assert {int(number) for number in re.findall(r"Shield-Helfer (\d+)", entry.text)} == {version}
-    scan, = [entry for entry in entries if entry.text.startswith(f"Shield-Helfer {version} enthält die Scans")]
-    assert "laufenden Virenschutzdienst" in scan.text
-    assert "Update-Abfragen akzeptieren nur die Prüfsumme des mitgelieferten Helfers" in scan.text
+    # Ein Patch-Release muss den Hinweis zu den Scans nicht wiederholen; steht er in der Gruppe, nennt er die Version.
+    for scan in (entry for entry in entries if "enthält die Scans" in entry.text):
+        assert scan.text.startswith(f"Shield-Helfer {version} enthält die Scans")
+        assert "laufenden Virenschutzdienst" in scan.text
+        assert "Update-Abfragen akzeptieren nur die Prüfsumme des mitgelieferten Helfers" in scan.text
 
 
 def test_shield_helper_calls_check_the_bundled_checksum_for_update_polls(changelog_state):

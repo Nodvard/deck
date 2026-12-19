@@ -1766,7 +1766,9 @@ mit `ok` und einem Hinweis auf die unvollständige Prüfung in `error`.
 Ein CVE-Fund enthält `{package, installed_version, cve, severity, fixed_version}`.
 `severity` ist `critical`, `high`, `medium`, `low` oder `unknown`; `fixed_version` ist ohne bekannte Behebung `null`.
 `counts` enthält `high` und `critical` als Anzahl der Paket/CVE-Funde dieser Schwere.
-`findings` enthält bei Debian und Proxmox nur Lücken, für die Debian eine neuere Korrekturversion kennt als die installierte.
+`findings` enthält bei Debian und Proxmox nur Lücken, für die Debian eine neuere Korrekturversion kennt als die installierte,
+dazu Lücken, deren Korrekturversion Debian unlesbar angibt (`fixed_version` ist dann `null`).
+Bei Fedora steht für ein Sicherheitsupdate ohne CVE-Nummer dessen Update-Kennung (`FEDORA-…`) in `cve`.
 `unrated` zählt, was nicht gemeldet wird: `no_fix` (keine Korrektur verfügbar), davon `unimportant` (von Debian als unbedeutend
 eingestuft), `undetermined` (noch nicht bewertet) und `foreign` (Pakete, deren Version nicht aus Debian stammt, etwa `pve` oder `pmx`; nur offene, unbewertete und solche mit neuerer Korrektur).
 Das Feld ist `null`, wenn die Quelle keine solche Zählung liefert.

@@ -132,10 +132,39 @@ def archive(*records):
     return out.getvalue()
 
 
-def test_debian_malformed_fixed_version_cannot_report_clean(cve):
-    data = {"example": {"CVE-2026-1001": {"releases": {"bookworm": {"status": "resolved", "fixed_version": "not-a-version"}}}}}
-    with pytest.raises(cve.SourceError):
-        cve.match_debian(inventory(cve), data)
+@pytest.mark.parametrize("fixed", ["not-a-version", "2.0.37-", "1:0.23.0+dfsg-", 5])
+def test_debian_unreadable_fixed_version_is_reported_without_known_fix(cve, fixed):
+    data = {"example": {
+        "CVE-2026-1001": {"releases": {"bookworm": {"status": "resolved", "fixed_version": fixed, "urgency": "high"}}},
+        "CVE-2026-1002": {"releases": {"bookworm": {"status": "resolved", "fixed_version": "0.5-1"}}},
+    }}
+    unrated: dict = {}
+    findings = cve.match_debian(inventory(cve), data, unrated)
+    assert [(row["cve"], row["severity"], row["fixed_version"]) for row in findings] == [("CVE-2026-1001", "high", None)]
+    assert unrated == {"no_fix": 0, "unimportant": 0, "undetermined": 0, "foreign": 0}
+
+
+def test_debian_unreadable_fixed_version_follows_the_unimportant_rule_of_missing_fixes(cve):
+    data = {"example": {
+        "CVE-2026-1001": {"releases": {"bookworm": {"status": "resolved", "fixed_version": "2.0-", "urgency": "unimportant"}}},
+        "CVE-2026-1002": {"releases": {"bookworm": {"status": "open", "urgency": "unimportant"}}},
+    }}
+    unrated: dict = {}
+    assert cve.match_debian(inventory(cve), data, unrated) == []
+    assert unrated == {"no_fix": 2, "unimportant": 2, "undetermined": 0, "foreign": 0}
+
+
+def test_debian_unreadable_fixed_version_keeps_status_and_foreign_buckets(cve):
+    data = {"example": {
+        "CVE-2026-1001": {"releases": {"bookworm": {"status": "undetermined", "fixed_version": "2.0-"}}},
+        "CVE-2026-1002": {"releases": {"bookworm": {"status": "resolved", "fixed_version": "2.0-"}}},
+    }}
+    unrated: dict = {}
+    assert [row["cve"] for row in cve.match_debian(inventory(cve), data, unrated)] == ["CVE-2026-1002"]
+    assert unrated["undetermined"] == 1
+    unrated = {}
+    assert cve.match_debian(inventory(cve, version="1.0-1+pve1"), data, unrated) == []
+    assert unrated == {"no_fix": 0, "unimportant": 0, "undetermined": 0, "foreign": 2}
 
 
 @pytest.mark.parametrize(("release", "expected"), [
@@ -1623,6 +1652,85 @@ async def test_fedora_repeated_pages_are_not_a_complete_result(cve, tmp_path):
     ctx = context(tmp_path, json.dumps({"updates": [{"alias": "same"}], "pages": 2}).encode())
     with pytest.raises(cve.SourceError):
         await cve.fedora_data(ctx, "43")
+
+
+def fedora_pages(*pages):
+    return [open_response(public_response(json.dumps({"updates": rows, "pages": len(pages)}).encode())) for rows in pages]
+
+
+async def test_fedora_identical_row_on_two_pages_is_read_once(cve, tmp_path):
+    shared = {"alias": "FEDORA-2", "notes": "CVE-2026-1001", "builds": [{"nvr": "a-1-1.fc43"}]}
+    ctx = context(tmp_path)
+    ctx.http.stream.side_effect = fedora_pages([{"alias": "FEDORA-1"}, shared], [dict(shared), {"alias": "FEDORA-3"}])
+    rows = await cve.fedora_data(ctx, "43")
+    assert [row["alias"] for row in rows] == ["FEDORA-1", "FEDORA-2", "FEDORA-3"]
+
+
+async def test_fedora_row_repeated_with_changed_karma_and_dates_is_read_once(cve, tmp_path):
+    first = {"alias": "FEDORA-2", "karma": 1, "date_modified": "2026-12-01", "comments": [{"text": "gut"}],
+             "release": {"name": "F43", "version": "43", "id_prefix": "FEDORA"}, "builds": [{"nvr": "a-1-1.fc43", "signed": False}]}
+    changed = {**first, "karma": 3, "date_modified": "2026-12-02", "comments": [], "builds": [{"nvr": "a-1-1.fc43", "signed": True}]}
+    ctx = context(tmp_path)
+    ctx.http.stream.side_effect = fedora_pages([{"alias": "FEDORA-1"}, first], [changed, {"alias": "FEDORA-3"}])
+    rows = await cve.fedora_data(ctx, "43")
+    assert rows == [{"alias": "FEDORA-1"}, first, {"alias": "FEDORA-3"}]
+
+
+@pytest.mark.parametrize("field", [
+    ("status", "testing"), ("type", "bugfix"), ("severity", "urgent"), ("notes", "anders"),
+    ("release", {"name": "F43", "version": "44"}), ("bugs", [{"title": "CVE-2026-1"}]),
+    ("builds", [{"type": "rpm", "nvr": "a-1-2.fc43", "epoch": 0}]),
+])
+async def test_fedora_repeated_row_with_changed_result_fields_is_an_error(cve, tmp_path, field):
+    first = {"alias": "FEDORA-2", "status": "stable", "type": "security", "severity": "high", "notes": "CVE-2026-1001",
+             "release": {"name": "F43", "version": "43"}, "bugs": [], "builds": [{"type": "rpm", "nvr": "a-1-1.fc43", "epoch": 0}]}
+    ctx = context(tmp_path)
+    ctx.http.stream.side_effect = fedora_pages([{"alias": "FEDORA-1"}, first], [{**first, field[0]: field[1]}, {"alias": "FEDORA-3"}])
+    with pytest.raises(cve.SourceError, match="doppelte Einträge"):
+        await cve.fedora_data(ctx, "43")
+
+
+@pytest.mark.parametrize("pages", [
+    [[{"alias": "a"}, {"alias": "b", "notes": "alt"}], [{"alias": "b", "notes": "neu"}, {"alias": "c"}]],
+    [[{"alias": "a"}], [{"alias": "b"}], [{"alias": "a"}, {"alias": "c"}]],
+    [[{"alias": "a"}, {"alias": "a"}]],
+    [[{"alias": "a"}], [{"alias": "a"}]],
+])
+async def test_fedora_conflicting_or_repeated_rows_are_not_a_complete_result(cve, tmp_path, pages):
+    ctx = context(tmp_path)
+    ctx.http.stream.side_effect = fedora_pages(*pages)
+    with pytest.raises(cve.SourceError, match="doppelte Einträge"):
+        await cve.fedora_data(ctx, "43")
+
+
+def test_fedora_update_without_cve_is_reported_under_its_update_id(cve):
+    row = {"alias": "FEDORA-2026-abcdef0123", "release": {"version": "43"}, "type": "security", "status": "stable",
+           "severity": "medium", "notes": "Update to 1.0-2", "builds": [{"nvr": "example-1.0-2.fc43", "epoch": 0}]}
+    rows = cve.match_fedora(inventory(cve, "fedora", "43", "", "0:1.0-1.fc43"), [row])
+    assert [(item["cve"], item["fixed_version"]) for item in rows] == [("FEDORA-2026-abcdef0123", "0:1.0-2.fc43")]
+    assert cve.match_fedora(inventory(cve, "fedora", "43", "", "0:1.0-2.fc43"), [row]) == []
+
+
+@pytest.mark.parametrize("alias", [
+    "FEDORA-2026-abc", "FEDORA-2026-ABCDEF0123", "FEDORA-2026-abcdef01234", "FEDORA-A-B-C-D-2026-abcd", "fedora-2026-abcdef0123", "FEDORA-2026-abcdef0123 ", "FEDORA-2026-abcdef0123\n<b>", "x" * 200, "", None, 5,
+])
+def test_fedora_update_without_cve_needs_a_well_formed_update_id(cve, alias):
+    row = {"alias": alias, "release": {"version": "43"}, "type": "security", "status": "stable",
+           "notes": "Update to 1.0-2", "builds": [{"nvr": "example-1.0-2.fc43", "epoch": 0}]}
+    with pytest.raises(cve.SourceError, match="unvollständige oder doppelte Einträge"):
+        cve.match_fedora(inventory(cve, "fedora", "43", "", "0:1.0-1.fc43"), [row])
+    assert cve.match_fedora(inventory(cve, "fedora", "43", "", "0:1.0-2.fc43"), [row]) == []
+    assert [item["cve"] for item in cve.match_fedora(inventory(cve, "fedora", "43", "", "0:1.0-1.fc43"), [{**row, "notes": "CVE-2026-1001"}])] == ["CVE-2026-1001"]
+
+
+@pytest.mark.parametrize("alias", [
+    "FEDORA-2026-ad3ac5373d", "FEDORA-EPEL-2026-a9671a9b0f", "FEDORA-FLATPAK-2024-421df9d0b8", "FEDORA-2015-16456",
+    "FEDORA-EPEL-2013-9978", "FEDORA-EPEL-MODULAR-2022-97f1274380", "FEDORA-CONTAINER-2019-8b04b1c212",
+])
+def test_fedora_update_ids_in_the_known_formats_are_accepted(cve, alias):
+    row = {"alias": alias, "release": {"version": "43"}, "type": "security", "status": "stable",
+           "notes": "Update", "builds": [{"nvr": "example-1.0-2.fc43", "epoch": 0}]}
+    assert [item["cve"] for item in cve.match_fedora(inventory(cve, "fedora", "43", "", "0:1.0-1.fc43"), [row])] == [alias]
 
 
 @pytest.mark.parametrize("expired_page", [0, 1])

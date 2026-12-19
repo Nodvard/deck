@@ -97,7 +97,7 @@ function CveResults({ check }: { check: CveCheck | null }) {
                 return (
                   <li key={`${finding.package}:${finding.installed_version}:${finding.cve}`} className="py-2 text-sm">
                     <div className="flex flex-wrap items-center gap-2"><strong className="break-all font-medium">{finding.package}</strong><Badge tone={severity.tone}>{severity.label}</Badge></div>
-                    <p className="mt-1 break-all">{finding.cve}</p>
+                    <p className="mt-1 break-all">{finding.cve}{finding.cve.startsWith("FEDORA-") && <span className="block text-xs text-white/55">Update-Kennung von Fedora, keine CVE-Nummer.</span>}</p>
                     <p className="mt-1 break-all text-xs text-white/55">Installiert: {finding.installed_version}</p>
                     <p className="break-all text-xs text-white/55">{finding.fixed_version ? `Behoben ab: ${finding.fixed_version}` : "Noch keine behobene Version bekannt."}</p>
                   </li>

@@ -59,7 +59,7 @@ Zum Prüfen der signierten Herkunft brauchst du eine aktuelle GitHub CLI (`gh`) 
 und der Registry. Der Befehl bindet den Digest an das Repository, den Release-Workflow und das Tag:
 
 ```bash
-gh attestation verify oci://ghcr.io/nodvard/deck@<digest> --repo nodvard/deck --signer-workflow nodvard/deck/.github/workflows/release.yml --source-ref refs/tags/v<version>
+gh attestation verify oci://ghcr.io/nodvard/deck@<digest> --repo Nodvard/deck --signer-workflow Nodvard/deck/.github/workflows/release.yml --source-ref refs/tags/v<version>
 ```
 
 Für Dock, den Helfer und Pelican gilt derselbe Befehl mit ihrem Image und Digest. Die signierten Nachweise liegen

@@ -222,8 +222,8 @@ def verified_archive(image: str, digest: str, version_tag: str) -> str:
         binding = Path(work) / "debian-sources.txt"
         write_binding(binding, image, digest, source_digest)
         subprocess.run([
-            "gh", "attestation", "verify", str(binding), "--repo", "nodvard/deck",
-            "--signer-workflow", "nodvard/deck/.github/workflows/release.yml",
+            "gh", "attestation", "verify", str(binding), "--repo", "Nodvard/deck",
+            "--signer-workflow", "Nodvard/deck/.github/workflows/release.yml",
             "--source-ref", f"refs/tags/{version_tag}", "--deny-self-hosted-runners",
         ], check=True, stdout=sys.stderr)
     return f"{image}@{source_digest}"

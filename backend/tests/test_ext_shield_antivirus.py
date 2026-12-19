@@ -30,7 +30,7 @@ MARK = "@@scan-rc-0123456789abcdef="
 
 def test_antivirus_reads_the_bundled_helper_version_and_checksum():
     raw = av.HELPER_FILE.read_bytes()
-    expected = (47, hashlib.sha256(raw).hexdigest())
+    expected = (48, hashlib.sha256(raw).hexdigest())
 
     assert re.findall(rb"^HELPER_VERSION=([0-9]+)$", raw, re.MULTILINE) == [str(expected[0]).encode()]
     assert av._bundled_helper(av.HELPER_FILE) == expected
@@ -5471,3 +5471,37 @@ async def test_a_scan_survives_two_open_findings_for_one_file():
         assert (await session.get(ScanRecord, scan_id)).status == "infected"
         assert (await session.get(FindingRecord, "f-b")).scan_id == scan_id
     await engine.dispose()
+
+
+def test_install_package_names_match_the_root_helper():
+    script = av.HELPER_FILE.read_text(encoding="ascii")
+    for names in av.INSTALL_PACKAGES.values():
+        assert f"pkg_install {' '.join(shlex.quote(name) for name in names)}" in script
+
+
+@pytest.mark.parametrize(("package", "output", "reason"), [
+    ("lynis", "@@manager\napk\n@@available\nno\n@@end\n", av.LYNIS_NOT_FOR_ALPINE),
+    ("clamav", "@@manager\napk\n@@available\nno\n@@end\n", av.PACKAGE_UNAVAILABLE),
+    ("lynis", "@@manager\napt\n@@available\nno\n@@end\n", av.PACKAGE_UNAVAILABLE_APT),
+    ("lynis", "\x1b[0m@@manager\napt\n@@available\nno\n@@end\n", av.PACKAGE_UNAVAILABLE_APT),
+    ("lynis", "@@manager\napt\n@@available\nunknown\n@@end\n", None),
+    ("lynis", "@@manager\napk\n@@available\nunknown\n@@end\n", None),
+    ("lynis", "@@manager\napk\n@@available\nyes\n@@end\n", None),
+    ("lynis", "@@manager\ndnf\n@@available\nunknown\n@@end\n", None),
+    ("lynis", "@@manager\napk\n@@available\nno\n", None),
+    ("lynis", "@@available\nno\n@@end\n", None),
+    ("lynis", "", None),
+])
+def test_install_failure_reason_reads_the_package_source_facts(package, output, reason):
+    assert av.install_failure_reason(package, output) == reason
+
+
+def test_install_facts_commands_only_read():
+    for command in av.INSTALL_FACTS_COMMANDS.values():
+        assert match_deny_patterns(command) is None
+        assert not re.search(r"apt-get (?:update|install)|apk (?:add|update)|dnf install|sudo", command)
+
+
+def test_only_the_apt_message_mentions_universe():
+    assert "universe" in av.PACKAGE_UNAVAILABLE_APT
+    assert "universe" not in av.PACKAGE_UNAVAILABLE and "Ubuntu" not in av.PACKAGE_UNAVAILABLE

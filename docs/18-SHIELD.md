@@ -119,6 +119,15 @@ an, unter OpenRC auch für automatische Signaturupdates. Schlägt ein Signaturup
 Fehlermeldung. Auf Servern mit OpenRC oder ohne unterstützten Systemdienst zeigt Shield, wie du die Signaturen von Hand
 aktualisierst.
 
+Die Installation von ClamAV, Lynis und Fail2ban läuft auch weiter, wenn sich die Paketlisten nicht ganz laden lassen,
+etwa wegen einer unerreichbaren Zusatzquelle; auf Alpine Linux lädt Shield vorher den Paketindex. Bei ClamAV und Lynis
+meldet Shield „Erledigt“ erst, wenn die Statusabfrage das Programm danach auch findet. Scheitert die Installation, nennt
+Shield den Grund, wenn es ihn kennt: Fehlt das Paket in den Paketquellen des Servers, etwa Lynis bei Alpine Linux (dort
+nur in „edge/testing“), zeigt Shield das an. Sind die Paketlisten leer, weil die Quellen nicht erreichbar sind, bleibt es
+bei der allgemeinen Meldung. Das Hilfsskript hat dafür die Version 48. Den Einrichtungsbefehl führst du nur für Server
+erneut aus, deren Konto sudo ausschließlich für den Shield-Helfer nutzen darf; bei root oder vollem sudo läuft der Befehl
+von Deck direkt mit der neuen Logik.
+
 ## Update-Suche, Update-Zentrale und Tagesbericht
 
 Die Update-Suche verwendet feste Meldungen für Verbindungsfehler. Ihre Zeitgrenze umfasst auch die zusätzliche Prüfung

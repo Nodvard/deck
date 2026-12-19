@@ -52,7 +52,7 @@ first and then the Pelican image on that local base, both from the root of the s
 
 ```sh
 docker build -f deploy/Dockerfile -t nodvard-deck:pelican-base .
-docker build -f deploy/pelican/Dockerfile --build-arg BASIS=nodvard-deck:pelican-base -t registry.example/nodvard-deck-pelican:0.16.0 .
+docker build -f deploy/pelican/Dockerfile --build-arg BASIS=nodvard-deck:pelican-base -t registry.example/nodvard-deck-pelican:0.16.1 .
 ```
 
 Push the image to the panel's registry with `docker push`, set its name and tag in the egg, and import it. Give each

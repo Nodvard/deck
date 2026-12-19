@@ -690,7 +690,7 @@ def test_attestation_check_uses_the_digest_workflow_and_tag(tool, monkeypatch, t
     assert calls == [
         ["gh", "attestation", "verify", "--help"],
         ["gh", "attestation", "verify", f"oci://ghcr.io/nodvard/deck@{INDEX_DIGEST}", "--repo", "nodvard/deck",
-         "--signer-workflow", "nodvard/deck/.github/workflows/release.yml", "--source-ref", "refs/tags/v0.12.0",
+         "--signer-workflow", "Nodvard/deck/.github/workflows/release.yml", "--source-ref", "refs/tags/v0.12.0",
          "--deny-self-hosted-runners"],
     ]
     assert "Herkunft geprüft:" in capsys.readouterr().out

@@ -2129,7 +2129,10 @@ function CveResults({ check }) {
               /* @__PURE__ */ jsx9("strong", { className: "break-all font-medium", children: finding.package }),
               /* @__PURE__ */ jsx9(Badge, { tone: severity.tone, children: severity.label })
             ] }),
-            /* @__PURE__ */ jsx9("p", { className: "mt-1 break-all", children: finding.cve }),
+            /* @__PURE__ */ jsxs9("p", { className: "mt-1 break-all", children: [
+              finding.cve,
+              finding.cve.startsWith("FEDORA-") && /* @__PURE__ */ jsx9("span", { className: "block text-xs text-white/55", children: "Update-Kennung von Fedora, keine CVE-Nummer." })
+            ] }),
             /* @__PURE__ */ jsxs9("p", { className: "mt-1 break-all text-xs text-white/55", children: [
               "Installiert: ",
               finding.installed_version
