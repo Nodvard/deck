@@ -119,6 +119,9 @@ There are two ways to protect the connection:
   use the Tailscale or VPN address. When using HTTP inside the tunnel, the warning remains visible
   because Deck cannot detect the VPN protection.
 
+If other web services run on the same machine, it is best to give Deck a name of its own or an address of its own:
+browsers separate cookies by host name, not by port.
+
 ## 2. Setup wizard (/setup)
 
 As long as there is no user yet, the login page automatically redirects to `/setup`. The wizard has seven steps; only the

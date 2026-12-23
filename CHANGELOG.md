@@ -10,6 +10,23 @@ shown inside Nodvard Deck under *Settings → About Nodvard Deck*. This file is 
 
 ## [Unreleased]
 
+## [0.16.2] – 2026-12-23
+
+A security release without new features. Signing in from a browser now consists of two parts: the sign-in cookie
+and a second value that only the Nodvard Deck page itself knows. A session is only extended with both. After the
+update, sign in again once in every browser and in Nodvard Link.
+
+### Security
+
+- Browser sign-in needs the cookie and a second value to extend or end a session. Scripts that sign in as a command-line program or app (`client_type` `cli` or `android`) stay signed in. Scripts that sign in like a browser must sign in again and send the second value (`refresh_key`) when extending and signing out.
+- If other web services run on the same machine, the setup and reverse proxy guides now recommend a name or address of its own for Nodvard.
+- Shield events about changed files no longer contain the file checksum in the API and in new log entries.
+
+### Fixed
+
+- Acknowledging Shield events in bulk leaves events after the cut-off date open, even when the cut-off date is given in another time zone.
+- Timestamps with another time zone are converted to UTC before they are stored and compared, so time filters with such values match the right period.
+
 ## [0.16.1] – 2026-12-19
 
 A bug fix release. Shield’s CVE matching reads the current Debian data completely again and handles Fedora’s

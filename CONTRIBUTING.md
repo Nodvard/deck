@@ -39,9 +39,11 @@ See the *Development* section of the [README](README.en.md). In short:
 ```bash
 python -m venv .venv
 .venv/bin/pip install -c deploy/constraints.txt -e sdk/python -e "backend[dev]"
-git config core.hooksPath .githooks   # pre-commit hook: rebuilds changed extension frontends
-cd frontend && npm ci
+cd frontend && npm ci && cd ..
 ```
+
+Review the pre-commit hook and quality checker, then install both as described
+in the “Lokal” section of `docs/CODEQUALITAET.md` in the source tree.
 
 ## Checks for your own changes
 

@@ -59,7 +59,7 @@ jobs:
           python -m pip install -c deploy/constraints.txt -e sdk/python -e backend
           python scripts/shield_echtdaten_pruefen.py --json --quelle debian
 
-  # Fedora, Ubuntu und RHEL sperren vor 0.16.2 nicht: Ubuntu und RHEL passen noch nicht in die Grenzen, Fedora
+  # Fedora, Ubuntu und RHEL sperren vor 0.16.3 nicht: Ubuntu und RHEL passen noch nicht in die Grenzen, Fedora
   # braucht bei Bodhi länger als das Zeitlimit. Kein Job wartet auf diesen. Jede Quelle hat einen eigenen Schritt mit
   # eigener Zeitgrenze, der letzte Schritt meldet jede nicht erfolgreiche Quelle als Warnung, auch nach einem Abbruch.
   shield-echtdaten-hinweis:

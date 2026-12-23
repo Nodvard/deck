@@ -48,7 +48,9 @@ GET  /api/v1/branding/custom.css → the admins' own CSS as `text/css` (empty if
                                    stored value that fails the check is not served (empty
                                    response); each value is checked only once.
 POST /api/v1/auth/login          → {username, password}
-                                   → 200 {access_token, expires_in, refresh_token?, user}
+                                   → 200 {access_token, expires_in, refresh_token?, refresh_key?, user}
+                                   (`refresh_token` only for `client_type` `android` and `cli`, `refresh_key` only
+                                   for `web`, see "Second value of a web sign-in" below)
                                    → 202 {mfa_required: true, mfa_token}
                                    → 401 „Ungültiger Benutzername oder Passwort.“ (Invalid username or password.), also for a
                                    deactivated account and for overlong input (name over 64, password over 1024
@@ -149,12 +151,17 @@ PUT/POST/DELETE /api/v1/auth/bootstrap/restore/…, POST /api/v1/auth/bootstrap/
                                    ONLY with the setup code in the `X-Setup-Code` header, on EVERY call,
                                    checked **before** the body is read, throttled like `POST /auth/bootstrap`
                                    (403 wrong/missing, 429 too often; same counters per IP and across all addresses).
-POST /api/v1/auth/refresh        → new access token (+ rotated refresh token; within the 30 s after
+POST /api/v1/auth/refresh        → {refresh_token?, refresh_key?, previous_session_id?}
+                                   → new access token (+ rotated refresh token; within the 30 s after
                                    a rotation, the same old token returns only an access token,
                                    without a cookie and without `refresh_token` in the body; if it comes
                                    back after that, even once expired, it counts as a copy: 401, the
-                                   login at the end of its chain ends, log entry `auth.refresh_reused`)
-POST /api/v1/auth/logout         → revoke the refresh token (on web: the token in the cookie) and delete the cookie
+                                   login at the end of its chain ends, log entry `auth.refresh_reused`).
+                                   A web sign-in also needs `refresh_key`: if it is missing or wrong, the
+                                   answer is 401 and the sign-in stays unchanged
+POST /api/v1/auth/logout         → {refresh_token?, refresh_key?}
+                                   → revoke the refresh token (on web: the token in the cookie, only with the
+                                   matching `refresh_key`) and delete the cookie; the answer is always 204
 GET  /api/v1/capabilities        → what this server can do
 GET  /api/v1/einrichtung/{token} → the setup script for the short setup command as `text/plain`
                                    (exactly `one_liner` from `GET /hosts/{id}/credentials/{cid}/setup` plus a line end).
@@ -168,7 +175,7 @@ GET  /api/v1/einrichtung/{token} → the setup script for the short setup comman
 
 Extension routes (`/api/v1/ext/<id>/…`) are not included: they require signing in, unless an extension explicitly offers them without it with the permission `api.public` ([Extension interface, section 2](EXTENSION-API.md#routes-and-login)).
 
-Web receives the refresh token as an `HttpOnly; Secure; SameSite=Strict` cookie and **not** in the body. Android receives it in the body and stores it in `flutter_secure_storage`. The access-token path is identical for both; that is the core of the "one API" promise.
+Web receives the refresh token as an `HttpOnly; SameSite=Strict` cookie (with `Secure` over HTTPS) and **not** in the body. Android receives it in the body and stores it in `flutter_secure_storage`. The access-token path is identical for both; that is the core of the "one API" promise.
 
 **Access token and session.** Every access token carries in the `sid` claim the session (refresh-token row) it belongs to. On every request, the server checks whether that session is still valid; it follows a renewal (`replaced_by_id`), so an older token from another tab stays valid. If the session has ended (logout, „überall abmelden“ (sign out everywhere), expired), the result is 401, even if the token itself hasn't expired yet; the client gets a new one via `POST /auth/refresh` as usual or signs in again. A token without `sid` (from older versions) is valid as long as the account has any valid session, and one with the `sid` of another account never is. `POST /auth/logout` ends the session at the end of the chain, even with an already renewed refresh token, as long as its row still exists: the nightly cleanup deletes it one refresh lifetime after the renewal. The access-token check follows at most 50 renewals (beyond that 401), logout and signing out the other sessions (password change, turning 2FA on or off) at most 10,000; if the chain is even longer, all sessions of the account end for safety, including the current one. The chain is read in a single database query each time.
 
@@ -179,6 +186,26 @@ refresh issues a new token. During the grace period described above no new token
 attributes. A `refresh_token` in the body (Android/CLI) applies on its own and the cookie is not read. Nodvard Deck
 has neither read nor written the former `lattice_refresh` cookie since 0.12; anyone who only had that cookie signs in
 again once.
+
+**Second value of a web sign-in.** A cookie is valid for a host name with all its ports. So that the cookie alone is not
+enough, the answer to `POST /auth/login` and `POST /auth/mfa` also contains `refresh_key` when `client_type` is `web`. The
+interface keeps it in `localStorage` (separate per scheme, name, and port) and sends it in the body of
+`POST /auth/refresh` and `POST /auth/logout`. The server stores neither of the two values, only one hash over both of them
+in `refresh_tokens.token_hash`, so a web sign-in can only be found with both. The second value stays the same with every
+renewal so that several tabs can share one sign-in, which is why the answer to
+`/auth/refresh` does not repeat it. Whether it is required depends on the stored type of the sign-in, not on how the token
+arrives (cookie or body): only `android` and `cli` work without it. Next to the current value, the interface keeps the
+one of the sign-in before it: if two tabs sign in at almost the same time, the shared cookie may belong to the other
+sign-in. If `/auth/refresh` answers the current value with 401, the interface tries the other one exactly once; signing out
+removes both. If you open the same installation under one host name
+on two ports, each port has its own second value but both share one cookie: signing in on one port ends the sign-in on the
+other as soon as that one tries to renew. Without the matching value nothing changes:
+`/auth/refresh` answers 401, `/auth/logout` only deletes the cookie. A client of your own with `client_type` `web` has to
+store the value; for scripts, `cli` is the simpler way. Web sign-ins from older versions have no such value and are no
+longer valid. The first start after the update records its time (`auth.web_key_since`) and revokes all web sign-ins from
+before it once (marker `auth.old_web_logins_ended`; both are in the settings, not part of `GET /settings`). If the cookie
+of such an old sign-in still turns up later, for example after switching back to an older version, `/auth/refresh` and
+`/auth/logout` revoke exactly that one.
 
 `capabilities` lists enabled extensions, available view types, API version, and feature flags. The Android app queries it when connecting and hides what the server doesn't have; this way **one** APK works against differently equipped installations: a generic client, its own server URL per user.
 
@@ -1325,6 +1352,7 @@ The dashboard is called „Nodvard Deck“. All Nodvard products are eventually 
 
 Shield jobs require `soc.manage` when started manually. Quick scans, deep scans, the real-time watcher, and automatic updates also require `hosts.execute`. Manually started update jobs follow the Update Center's approval rules.
 Likewise, `sudo=true` on `GET .../setup` and `POST .../setup-with-password` sets up only the helper script rules if those suffice; the full sudo rule is only granted with `full_sudo=true` (see §3).
+`POST /auth/refresh` and `POST /auth/logout` require `refresh_key` from the sign-in answer for web sign-ins (see section 2). The field stays optional in the schema; `android` and `cli` do not need it.
 Likewise, `POST /me/password`, `DELETE /me/totp`, and `POST /me/recovery-codes` with two-factor sign-in enabled additionally require `totp_code` (app code or recovery code); `POST /system/backups/download`, `POST /system/backups/{name}/ticket`, and `POST /system/restore/{id}/schedule` require the app code. Likewise, `PATCH /users/{id}` with `password` or management roles and `POST /users` with management roles require the admin's own `current_password` (missing: `403` with `code: "password_missing"`), and `POST /users/{id}/reset-2fa` additionally requires the app code if the admin has two-factor turned on. In the contract, the field is optional (no schema break). Older clients, e.g. an older Android app, receive `403` with `code: "totp_missing"` and can execute these actions only after updating; when changing passwords, `detail` itself explains that the app must be updated first. Code errors additionally carry `code` (`totp_wrong`, `totp_used`), including during update and rollback.
 Likewise, all paths that replace or delete an already stored secret require `current_password` and, with two-factor, `totp_code`: `PUT /secrets/{id}/value`, `DELETE /secrets/{id}`, `PUT`/`DELETE /extensions/{id}/secrets`, `PUT /extensions/{id}/settings` (if the change deletes credentials), `DELETE /hosts/{id}/credentials/{cid}`, `DELETE /hosts/{id}` (if the server has stored credentials), `PATCH /hosts/{id}` with a new address (if SSH passwords are removed), `make-default` with `delete_previous`, and `POST /ext/proxmox/connect` (if a stored token would be replaced or deleted). Without a password, `403` with `code: "confirm_required"` follows (see „Vault“ in §3); initial creation remains without prompt.
 Likewise, `PUT /branding` no longer accepts external addresses for `logo_url` and `favicon_url` (`422`), because the page should load images only from its own server; an already stored value may remain unchanged, and `POST /branding/favicon` is available for the favicon (see §3).

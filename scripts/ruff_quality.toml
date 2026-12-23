@@ -1,0 +1,7 @@
+target-version = "py312"
+
+[lint]
+select = ["B018", "B015", "F841", "S110", "PLW0127", "PLW0128", "SIM115", "RET503", "B904"]
+
+[lint.flake8-bandit]
+check-typed-exception = true

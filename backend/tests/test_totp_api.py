@@ -164,7 +164,7 @@ async def _two_sessions(client):
         json={"username": "nico", "password": "correct-horse-battery", "client_type": "android"},
     )
     web = await client.post("/api/v1/auth/login", json={"username": "nico", "password": "correct-horse-battery"})
-    return phone.json(), web.json()["access_token"]
+    return phone.json(), web.json()["access_token"], {"refresh_key": web.json()["refresh_key"]}
 
 
 async def _start(client, token):
@@ -176,7 +176,7 @@ async def _start(client, token):
 
 @pytest.mark.asyncio
 async def test_enabling_2fa_signs_out_other_sessions(client):
-    phone, web = await _two_sessions(client)
+    phone, web, _ = await _two_sessions(client)
     secret = await _start(client, web)
     confirm = await client.post(
         "/api/v1/me/totp/confirm", json={"code": setup_confirm_code(secret)}, headers=_auth_header(web)
@@ -189,11 +189,11 @@ async def test_enabling_2fa_signs_out_other_sessions(client):
 
 @pytest.mark.asyncio
 async def test_enabling_2fa_keeps_the_current_session(client):
-    _, web = await _two_sessions(client)
+    _, web, key = await _two_sessions(client)
     secret = await _start(client, web)
     await client.post("/api/v1/me/totp/confirm", json={"code": setup_confirm_code(secret)}, headers=_auth_header(web))
     assert (await client.get("/api/v1/me", headers=_auth_header(web))).status_code == 200
-    assert (await client.post("/api/v1/auth/refresh", json={})).status_code == 200
+    assert (await client.post("/api/v1/auth/refresh", json=key)).status_code == 200
 
 
 @pytest.mark.asyncio
@@ -201,7 +201,7 @@ async def test_enabling_2fa_logs_the_signed_out_sessions(client, db_session):
     from nodvard_deck.models import AuditEntry
     from sqlalchemy import select
 
-    _, web = await _two_sessions(client)
+    _, web, _ = await _two_sessions(client)
     secret = await _start(client, web)
     await client.post("/api/v1/me/totp/confirm", json={"code": setup_confirm_code(secret)}, headers=_auth_header(web))
     entry = (
@@ -214,7 +214,7 @@ async def test_enabling_2fa_logs_the_signed_out_sessions(client, db_session):
 
 @pytest.mark.asyncio
 async def test_failed_2fa_confirm_signs_out_nobody(client):
-    phone, web = await _two_sessions(client)
+    phone, web, _ = await _two_sessions(client)
     await _start(client, web)
     wrong = await client.post("/api/v1/me/totp/confirm", json={"code": "000000"}, headers=_auth_header(web))
     assert wrong.status_code == 400

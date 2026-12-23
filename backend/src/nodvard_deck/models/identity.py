@@ -80,7 +80,7 @@ class RefreshToken(Base, IdMixin):
         String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True
     )
     token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
-    """SHA-256 des opaken Werts. Der Wert selbst wird nie gespeichert."""
+    """SHA-256 des opaken Werts, bei `web` über Cookie-Wert und zweiten Wert. Der Wert selbst wird nie gespeichert."""
 
     client_type: Mapped[str] = mapped_column(String(16), default="web")
     """web | android | cli: entscheidet Cookie oder Body. Der Access-Token-Pfad ist für alle Clients gleich."""

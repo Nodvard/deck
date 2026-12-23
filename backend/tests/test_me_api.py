@@ -77,7 +77,7 @@ async def test_change_password_signs_out_other_sessions_but_keeps_the_current_on
 
     stolen = await client.post("/api/v1/auth/refresh", json={"refresh_token": phone_refresh})
     assert stolen.status_code == 401
-    current = await client.post("/api/v1/auth/refresh", json={})
+    current = await client.post("/api/v1/auth/refresh", json={"refresh_key": web.json()["refresh_key"]})
     assert current.status_code == 200, current.text
 
 
@@ -159,7 +159,9 @@ async def test_totp_reminder_preferences_reject_invalid_values(client, field):
 async def test_vard_preferences_are_personal_and_persist_after_login(client):
     from nodvard_deck.main import app
 
-    owner = await _login(client)
+    await _login(client)
+    login = await client.post("/api/v1/auth/login", json={"username": "owner1", "password": "correct-horse-battery"})
+    owner, key = {"Authorization": f"Bearer {login.json()['access_token']}"}, {"refresh_key": login.json()["refresh_key"]}
     baseline = (await client.get("/api/v1/me/preferences", headers=owner)).json()
     assert baseline["vard_enabled"] is True
     changed = await client.patch(
@@ -194,7 +196,7 @@ async def test_vard_preferences_are_personal_and_persist_after_login(client):
         assert enabled.json() == other_baseline
         assert (await client.get("/api/v1/me/preferences", headers=owner)).json() == {**baseline, "vard_enabled": False}
 
-        assert (await client.post("/api/v1/auth/logout", json={})).status_code == 204
+        assert (await client.post("/api/v1/auth/logout", json=key)).status_code == 204
         assert (await client.get("/api/v1/me/preferences", headers=owner)).status_code == 401
         assert (await other_client.get("/api/v1/me/preferences", headers=other)).status_code == 200
 

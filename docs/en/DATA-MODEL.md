@@ -57,7 +57,7 @@ Evaluation happens in `core/rbac.py`, pure functions, testable without a DB.
 | Column | Notes |
 |---|---|
 | id, user_id | |
-| token_hash | SHA-256 of the opaque value; the value itself is never stored |
+| token_hash | SHA-256 of the opaque value, for `web` the hash over the cookie value and the second value together; the value itself is never stored |
 | client_type | `web` \| `android` \| `cli`, controls cookie vs. bearer |
 | device_name, user_agent, ip | for "Active sessions" („Aktive Sitzungen“) in the settings |
 | expires_at, revoked_at, last_used_at | |

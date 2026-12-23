@@ -153,16 +153,16 @@ def _probe_sources(run: str) -> set[str]:
     return {words[i + 1] for i, word in enumerate(words[:-1]) if word == "--quelle"}
 
 
-def test_only_debian_blocks_until_0_16_2():
-    """Vor 0.16.2 sperrt nur Debian; Fedora, Ubuntu und RHEL laufen als Hinweis in einem eigenen Job.
+def test_only_debian_blocks_until_0_16_3():
+    """Vor 0.16.3 sperrt nur Debian; Fedora, Ubuntu und RHEL laufen als Hinweis in einem eigenen Job.
 
-    Ab Version 0.16.2 schlägt der Test fehl, bis alle vier Quellen wieder sperren und der Hinweis-Job entfernt ist."""
+    Ab Version 0.16.3 schlägt der Test fehl, bis alle vier Quellen wieder sperren und der Hinweis-Job entfernt ist."""
     from nodvard_deck.version import __version__
 
     jobs = _workflow()["jobs"]
     _, run = _shield_probe()
     sources = {"debian", "fedora", "ubuntu", "rhel"}
-    if tuple(int(part) for part in __version__.split("-")[0].split(".")[:3]) < (0, 16, 2):
+    if tuple(int(part) for part in __version__.split("-")[0].split(".")[:3]) < (0, 16, 3):
         hint = jobs["shield-echtdaten-hinweis"]
         hint_runs = [step["run"] for step in hint["steps"] if "shield_echtdaten_pruefen.py" in step.get("run", "")]
         assert _probe_sources(run) == {"debian"}
@@ -559,7 +559,7 @@ def test_jobs_build_the_images_prepare_the_release_and_tag_images():
         "shield-echtdaten", "grossmengen", "image", "pelican-image", "updater-image", "dock-image",
         "helper-release", "release-tags",
     ]
-    if tuple(int(part) for part in __version__.split("-")[0].split(".")[:3]) < (0, 16, 2):
+    if tuple(int(part) for part in __version__.split("-")[0].split(".")[:3]) < (0, 16, 3):
         expected.insert(1, "shield-echtdaten-hinweis")
     assert list(_workflow()["jobs"]) == expected
 

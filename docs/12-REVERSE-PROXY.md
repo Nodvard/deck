@@ -289,6 +289,8 @@ deines Proxys begrenzt du das Vertrauen auf diesen Rechner (Abschnitt 6).
   dieser Liste. Trägst du ein ganzes Netz ein, gilt jede Adresse darin beim Lesen der Kette als Proxy.
 - Das Anmelde-Cookie bekommt `Secure` automatisch, sobald die Anfrage über HTTPS kam. Die Umgebungsvariable
   `NODVARD_DECK_COOKIE_SECURE` (`true`/`false`) erzwingt es weiter, falls du das brauchst.
+- Laufen auf demselben Rechner weitere Webdienste, gib Nodvard Deck am besten einen eigenen Namen (zum Beispiel
+  `deck.example.org`) oder eine eigene Adresse. Browser trennen Cookies nach Rechnernamen, nicht nach Ports.
 - Über HTTPS schickt Nodvard Deck `Strict-Transport-Security` mit. Der Browser merkt sich das ein Jahr lang für den
   Rechnernamen, egal mit welchem Port. Laufen unter demselben Namen noch andere Dienste nur über http (zum Beispiel
   Deck unter `https://name:8443` und ein anderer Dienst unter `http://name:8081`), erreicht der Browser sie danach

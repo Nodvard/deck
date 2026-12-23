@@ -126,7 +126,7 @@ async def test_purge_takes_only_the_front_of_a_chain_and_logout_still_reaches_it
     issued = [now - (steps - i) * 5 * DAY + DAY / 2 for i in range(steps + 1)]
     rows = [
         RefreshToken(
-            user_id=user.id, token_hash=security.hash_opaque_token(f"k{i}"), expires_at=at + ttl,
+            user_id=user.id, token_hash=security.hash_opaque_token(f"k{i}"), client_type="android", expires_at=at + ttl,
             revoked_at=issued[i + 1] if i < steps else None,
         )
         for i, at in enumerate(issued)

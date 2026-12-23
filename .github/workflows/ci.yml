@@ -206,8 +206,37 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: node --version && npm --version
       - run: node --test scripts/test_build_node.mjs
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ruff==0.17.3
       - run: npm ci
         working-directory: frontend
+      - run: node --test scripts/test_code_quality.mjs
+      - name: Codequalität der geänderten Zeilen
+        id: quality
+        continue-on-error: true
+        env:
+          QUALITY_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          QUALITY_FORCED: ${{ github.event.forced }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            base="$(git merge-base HEAD "$QUALITY_BASE_SHA")"
+          elif [ "$QUALITY_BASE_SHA" = 0000000000000000000000000000000000000000 ]; then
+            echo "Erster Push auf main, der aktuelle Stand bildet die Ausgangsbasis."
+            exit 0
+          else
+            base="$QUALITY_BASE_SHA"
+            if ! git cat-file -e "$base^{commit}" 2>/dev/null &&
+               ! git fetch --no-tags --depth=1 origin "$base"; then
+              if [[ "$QUALITY_FORCED" == true && "$base" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "::warning::Vorgänger nach Force-Push nicht abrufbar. Die Prüfung der geänderten Zeilen entfällt."
+                exit 0
+              fi
+              exit 1
+            fi
+          fi
+          node scripts/check_code_quality.mjs --base "$base"
       - run: npm run typecheck
         working-directory: frontend
       - run: node scripts/check_ui_texts.mjs
@@ -238,3 +267,6 @@ jobs:
       # aber nicht neu gebaut+committet wurde. Aendert das Arbeitsverzeichnis nicht
       # (siehe Skript-Docstring).
       - run: node scripts/build_extension_frontends.mjs --check
+      - name: Fehler der Codequalitätsprüfung übernehmen
+        if: steps.quality.outcome == 'failure'
+        run: exit 1

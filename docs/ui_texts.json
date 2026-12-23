@@ -20894,8 +20894,7 @@
     [76,40,"literal","\"Server gerade nicht erreichbar, bitte gleich noch einmal versuchen.\"","sichtbar"],
     [112,80,"template","`HTTP ${res.status}`","sichtbar"],
     [173,63,"literal","\"web\"","sichtbar"],
-    [206,47,"literal","\"Kein MFA-Vorgang aktiv.\"","sichtbar"],
-    [282,113,"literal","\"{}\"","sichtbar"]
+    [206,47,"literal","\"Kein MFA-Vorgang aktiv.\"","sichtbar"]
   ],
   "frontend/src/widgets/WidgetCard.tsx": [
     [177,25,"template","`${widget.title} öffnen`","sichtbar"],

@@ -127,6 +127,20 @@ ziel = "confirmed_permissions"
 begruendung = "Beim Einschalten mit offenen Modulrechten liefert die API ohne aktuelle Bestätigung 409. Eine Übergangslösung ohne Bestätigung würde weiterhin Rechte still erteilen. Clients lesen pending_permissions, zeigen die Liste zur Zustimmung an und senden sie als confirmed_permissions. Ohne offene Rechte bleibt der Body optional."
 
 [[ausnahmen]]
+pfad = "/api/v1/auth/refresh"
+methode = "POST"
+art = "api_verhalten_geaendert"
+ziel = "refresh_key"
+begruendung = "Web-Anmeldungen (client_type web) erneuern nur noch mit refresh_key aus der Antwort von POST /auth/login oder /auth/mfa, sonst 401. Das Cookie gilt je Rechnername für alle Ports und kommt damit auch bei anderen Diensten an; eine Übergangszeit ohne den zweiten Wert ließe es weiter allein genügen. Clients mit client_type android und cli sind nicht betroffen, das Feld bleibt im Schema optional. Eigene Clients speichern refresh_key oder melden sich mit client_type cli an."
+
+[[ausnahmen]]
+pfad = "/api/v1/auth/logout"
+methode = "POST"
+art = "api_verhalten_geaendert"
+ziel = "refresh_key"
+begruendung = "Wie /auth/refresh: Ohne passenden refresh_key bleibt eine Web-Anmeldung auf dem Server bestehen. Die Antwort ist weiter 204 und löscht das Cookie."
+
+[[ausnahmen]]
 pfad = "nodvard_sdk.manifest.ExtensionManifest"
 methode = "SDK"
 art = "sdk_verhalten_geaendert"

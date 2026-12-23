@@ -119,6 +119,9 @@ Du kannst die Verbindung auf zwei Wegen schützen:
   Verwende anschließend die Tailscale- oder VPN-Adresse. Bei HTTP innerhalb des Tunnels bleibt der
   Warnbalken sichtbar, weil Deck den Schutz durch das VPN nicht erkennen kann.
 
+Laufen auf demselben Rechner weitere Webdienste, gib Deck am besten einen eigenen Namen oder eine eigene Adresse:
+Browser trennen Cookies nach Rechnernamen, nicht nach Ports.
+
 ## 2. Einrichtungsassistent (/setup)
 
 Solange es noch keinen Benutzer gibt, leitet die Anmeldeseite automatisch auf `/setup` um. Der Assistent hat sieben

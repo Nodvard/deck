@@ -35,6 +35,11 @@ def _browser_holds(client, value: str) -> None:
     client.cookies.set("nodvard_deck_refresh", value)
 
 
+def _key(login) -> dict:
+    """Der zweite Wert der Web-Anmeldung, wie ihn die Oberfläche mitschickt."""
+    return {"refresh_key": login.json()["refresh_key"]}
+
+
 async def _login_web(client):
     await _bootstrap(client)
     login = await client.post(
@@ -162,7 +167,7 @@ async def test_refresh_cookie_not_secure_over_http_even_in_prod(client, test_set
     login = await _login(client, "http://test/api/v1/auth/login")
     assert not _is_secure(login.headers["set-cookie"])
 
-    refreshed = await client.post("http://test/api/v1/auth/refresh", json={})
+    refreshed = await client.post("http://test/api/v1/auth/refresh", json=_key(login))
     assert refreshed.status_code == 200
     assert not _is_secure(refreshed.headers["set-cookie"])
 
@@ -174,11 +179,11 @@ async def test_refresh_cookie_secure_over_https(client):
     login = await _login(client, "https://test/api/v1/auth/login")
     assert _is_secure(login.headers["set-cookie"])
 
-    refreshed = await client.post("https://test/api/v1/auth/refresh", json={})
+    refreshed = await client.post("https://test/api/v1/auth/refresh", json=_key(login))
     assert refreshed.status_code == 200
     assert _is_secure(refreshed.headers["set-cookie"])
 
-    logout = await client.post("https://test/api/v1/auth/logout", json={})
+    logout = await client.post("https://test/api/v1/auth/logout", json=_key(login))
     assert logout.status_code == 204
     assert "nodvard_deck_refresh" in logout.headers["set-cookie"]
     assert _is_secure(logout.headers["set-cookie"])
@@ -276,7 +281,7 @@ async def test_refresh_rotation_and_reuse_detection(client, db_session):
     )
     old_cookie = login.cookies["nodvard_deck_refresh"]
 
-    r1 = await client.post("/api/v1/auth/refresh", json={})
+    r1 = await client.post("/api/v1/auth/refresh", json=_key(login))
     assert r1.status_code == 200
     new_cookie = r1.cookies["nodvard_deck_refresh"]
     assert new_cookie != old_cookie
@@ -286,16 +291,16 @@ async def test_refresh_rotation_and_reuse_detection(client, db_session):
     # Gnadenfrist ist das ein Fehlschlag (siehe `test_refresh_grace_*` unten).
     await _age_revocations(db_session)
     _browser_holds(client, new_cookie)
-    r2 = await client.post("/api/v1/auth/refresh", json={})
+    r2 = await client.post("/api/v1/auth/refresh", json=_key(login))
     assert r2.status_code == 200
     newest_cookie = r2.cookies["nodvard_deck_refresh"]
 
     _browser_holds(client, old_cookie)
-    r3 = await client.post("/api/v1/auth/refresh", json={})
+    r3 = await client.post("/api/v1/auth/refresh", json=_key(login))
     assert r3.status_code == 401
     # Wer den alten Token nach der Gnadenfrist noch hat, hält eine Kopie: Die Kette endet.
     _browser_holds(client, newest_cookie)
-    assert (await client.post("/api/v1/auth/refresh", json={})).status_code == 401
+    assert (await client.post("/api/v1/auth/refresh", json=_key(login))).status_code == 401
 
 
 @pytest.mark.asyncio
@@ -311,10 +316,10 @@ async def test_logout_revokes_refresh_token(client):
         "/api/v1/auth/login",
         json={"username": "nico", "password": "correct-horse-battery"},
     )
-    assert (await client.post("/api/v1/auth/logout", json={})).status_code == 204
+    assert (await client.post("/api/v1/auth/logout", json=_key(login))).status_code == 204
 
     _browser_holds(client, login.cookies["nodvard_deck_refresh"])
-    r = await client.post("/api/v1/auth/refresh", json={})
+    r = await client.post("/api/v1/auth/refresh", json=_key(login))
     assert r.status_code == 401
 
 
@@ -335,12 +340,12 @@ async def test_refresh_grace_parallel_tab_gets_access_token_without_new_refresh(
     login = await _login_web(client)
     old_cookie = login.cookies["nodvard_deck_refresh"]
 
-    first = await client.post("/api/v1/auth/refresh", json={})
+    first = await client.post("/api/v1/auth/refresh", json=_key(login))
     assert first.status_code == 200
     new_cookie = first.cookies["nodvard_deck_refresh"]
 
     _browser_holds(client, old_cookie)
-    second = await client.post("/api/v1/auth/refresh", json={})
+    second = await client.post("/api/v1/auth/refresh", json=_key(login))
     assert second.status_code == 200
     assert "set-cookie" not in second.headers
     assert "refresh_token" not in second.json()
@@ -367,7 +372,7 @@ async def test_refresh_grace_parallel_tab_gets_access_token_without_new_refresh(
 
     # Der neue Refresh-Token aus dem ersten Aufruf bleibt der einzig gueltige.
     _browser_holds(client, new_cookie)
-    assert (await client.post("/api/v1/auth/refresh", json={})).status_code == 200
+    assert (await client.post("/api/v1/auth/refresh", json=_key(login))).status_code == 200
 
 
 @pytest.mark.asyncio
@@ -394,11 +399,11 @@ async def test_refresh_grace_body_client_gets_no_new_refresh_token(client):
 async def test_refresh_grace_expires_after_30_seconds(client, db_session):
     login = await _login_web(client)
     old_cookie = login.cookies["nodvard_deck_refresh"]
-    assert (await client.post("/api/v1/auth/refresh", json={})).status_code == 200
+    assert (await client.post("/api/v1/auth/refresh", json=_key(login))).status_code == 200
 
     await _age_revocations(db_session, seconds=31)
     _browser_holds(client, old_cookie)
-    assert (await client.post("/api/v1/auth/refresh", json={})).status_code == 401
+    assert (await client.post("/api/v1/auth/refresh", json=_key(login))).status_code == 401
 
 
 @pytest.mark.asyncio
@@ -406,10 +411,10 @@ async def test_refresh_grace_does_not_apply_to_logout(client):
     """Abmelden widerruft ohne Nachfolger -> auch innerhalb der 30 s nie mehr gueltig."""
     login = await _login_web(client)
     old_cookie = login.cookies["nodvard_deck_refresh"]
-    assert (await client.post("/api/v1/auth/logout", json={})).status_code == 204
+    assert (await client.post("/api/v1/auth/logout", json=_key(login))).status_code == 204
 
     _browser_holds(client, old_cookie)
-    assert (await client.post("/api/v1/auth/refresh", json={})).status_code == 401
+    assert (await client.post("/api/v1/auth/refresh", json=_key(login))).status_code == 401
 
 
 @pytest.mark.asyncio
@@ -418,12 +423,12 @@ async def test_refresh_grace_rejected_when_successor_was_logged_out(client):
     die abgemeldete Sitzung nicht wieder beleben."""
     login = await _login_web(client)
     old_cookie = login.cookies["nodvard_deck_refresh"]
-    first = await client.post("/api/v1/auth/refresh", json={})
+    first = await client.post("/api/v1/auth/refresh", json=_key(login))
     assert first.status_code == 200
-    assert (await client.post("/api/v1/auth/logout", json={})).status_code == 204
+    assert (await client.post("/api/v1/auth/logout", json=_key(login))).status_code == 204
 
     _browser_holds(client, old_cookie)
-    assert (await client.post("/api/v1/auth/refresh", json={})).status_code == 401
+    assert (await client.post("/api/v1/auth/refresh", json=_key(login))).status_code == 401
 
 
 @pytest.mark.asyncio
@@ -434,7 +439,7 @@ async def test_refresh_grace_does_not_apply_to_password_change(client, db_sessio
 
     login = await _login_web(client)
     old_cookie = login.cookies["nodvard_deck_refresh"]
-    first = await client.post("/api/v1/auth/refresh", json={})
+    first = await client.post("/api/v1/auth/refresh", json=_key(login))
     assert first.status_code == 200
     user_id = login.json()["user"]["id"]
 
@@ -442,9 +447,9 @@ async def test_refresh_grace_does_not_apply_to_password_change(client, db_sessio
     assert revoked == 1
 
     _browser_holds(client, old_cookie)
-    assert (await client.post("/api/v1/auth/refresh", json={})).status_code == 401
+    assert (await client.post("/api/v1/auth/refresh", json=_key(login))).status_code == 401
     _browser_holds(client, first.cookies["nodvard_deck_refresh"])
-    assert (await client.post("/api/v1/auth/refresh", json={})).status_code == 401
+    assert (await client.post("/api/v1/auth/refresh", json=_key(login))).status_code == 401
 
 
 @pytest.mark.asyncio
@@ -454,14 +459,14 @@ async def test_refresh_grace_rejected_for_deactivated_user(client, db_session):
 
     login = await _login_web(client)
     old_cookie = login.cookies["nodvard_deck_refresh"]
-    assert (await client.post("/api/v1/auth/refresh", json={})).status_code == 200
+    assert (await client.post("/api/v1/auth/refresh", json=_key(login))).status_code == 200
 
     user = (await db_session.execute(select(User))).scalars().one()
     user.is_active = False
     await db_session.flush()
 
     _browser_holds(client, old_cookie)
-    assert (await client.post("/api/v1/auth/refresh", json={})).status_code == 401
+    assert (await client.post("/api/v1/auth/refresh", json=_key(login))).status_code == 401
 
 
 @pytest.mark.asyncio
@@ -476,23 +481,17 @@ async def test_refresh_rotation_is_atomic_loser_falls_into_grace(client, db_sess
 
     login = await _login_web(client)
     old_cookie = login.cookies["nodvard_deck_refresh"]
-    assert (await client.post("/api/v1/auth/refresh", json={})).status_code == 200
-
-    from nodvard_deck.core import security
+    assert (await client.post("/api/v1/auth/refresh", json=_key(login))).status_code == 200
 
     row = (
-        await db_session.execute(
-            select(RefreshToken).where(
-                RefreshToken.token_hash == security.hash_opaque_token(old_cookie)
-            )
-        )
+        await db_session.execute(select(RefreshToken).where(RefreshToken.replaced_by_id.is_not(None)))
     ).scalar_one()
     assert row.revoked_at is not None
     # Veralteter Lesestand, wie ihn ein ueberlappender Aufruf haette.
     set_committed_value(row, "revoked_at", None)
 
     result = await auth_service.refresh_access_token(
-        db_session, test_settings, raw_refresh_token=old_cookie
+        db_session, test_settings, raw_refresh_token=old_cookie, refresh_key=_key(login)["refresh_key"]
     )
     assert result.refresh_token is None
     total = (await db_session.execute(select(RefreshToken))).scalars().all()
@@ -506,7 +505,7 @@ async def test_refresh_grace_does_not_apply_after_own_password_change(client):
     Token, dessen Nachfolger sie ist, bekommt keine Gnadenfrist mehr."""
     login = await _login_web(client)
     old_cookie = login.cookies["nodvard_deck_refresh"]
-    first = await client.post("/api/v1/auth/refresh", json={})
+    first = await client.post("/api/v1/auth/refresh", json=_key(login))
     assert first.status_code == 200
     headers = {"Authorization": f"Bearer {first.json()['access_token']}"}
 
@@ -518,9 +517,9 @@ async def test_refresh_grace_does_not_apply_after_own_password_change(client):
     assert ok.status_code == 204, ok.text
 
     _browser_holds(client, first.cookies["nodvard_deck_refresh"])
-    assert (await client.post("/api/v1/auth/refresh", json={})).status_code == 200
+    assert (await client.post("/api/v1/auth/refresh", json=_key(login))).status_code == 200
     _browser_holds(client, old_cookie)
-    assert (await client.post("/api/v1/auth/refresh", json={})).status_code == 401
+    assert (await client.post("/api/v1/auth/refresh", json=_key(login))).status_code == 401
 
 
 @pytest.mark.asyncio
@@ -531,7 +530,7 @@ async def test_password_change_with_stale_session_keeps_the_current_browser_logg
     login = await _login_web(client)
     stale_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
     # Tab B erneuert: der Cookie zeigt danach auf S2, S1 ist durch Rotation widerrufen.
-    rotated = await client.post("/api/v1/auth/refresh", json={})
+    rotated = await client.post("/api/v1/auth/refresh", json=_key(login))
     assert rotated.status_code == 200
     current_cookie = rotated.cookies["nodvard_deck_refresh"]
 
@@ -543,7 +542,7 @@ async def test_password_change_with_stale_session_keeps_the_current_browser_logg
     assert ok.status_code == 204, ok.text
 
     _browser_holds(client, current_cookie)
-    assert (await client.post("/api/v1/auth/refresh", json={})).status_code == 200
+    assert (await client.post("/api/v1/auth/refresh", json=_key(login))).status_code == 200
 
 
 @pytest.mark.asyncio
@@ -559,7 +558,7 @@ async def test_password_change_with_stale_session_still_signs_out_other_devices(
     web = await client.post("/api/v1/auth/login", json={"username": "nico", "password": "correct-horse-battery"})
     old_cookie = web.cookies["nodvard_deck_refresh"]
     stale_headers = {"Authorization": f"Bearer {web.json()['access_token']}"}
-    rotated = await client.post("/api/v1/auth/refresh", json={})
+    rotated = await client.post("/api/v1/auth/refresh", json=_key(web))
     current_cookie = rotated.cookies["nodvard_deck_refresh"]
 
     ok = await client.post(
@@ -571,9 +570,9 @@ async def test_password_change_with_stale_session_still_signs_out_other_devices(
 
     assert (await client.post("/api/v1/auth/refresh", json={"refresh_token": phone_refresh})).status_code == 401
     _browser_holds(client, current_cookie)
-    assert (await client.post("/api/v1/auth/refresh", json={})).status_code == 200
+    assert (await client.post("/api/v1/auth/refresh", json=_key(web))).status_code == 200
     _browser_holds(client, old_cookie)
-    assert (await client.post("/api/v1/auth/refresh", json={})).status_code == 401
+    assert (await client.post("/api/v1/auth/refresh", json=_key(web))).status_code == 401
 
 
 @pytest.mark.asyncio
@@ -598,4 +597,4 @@ async def test_password_change_after_fresh_login_ends_a_rotated_foreign_chain(cl
     assert ok.status_code == 204, ok.text
 
     assert (await client.post("/api/v1/auth/refresh", json={"refresh_token": foreign_refresh})).status_code == 401
-    assert (await client.post("/api/v1/auth/refresh", json={})).status_code == 200  # die frische bleibt
+    assert (await client.post("/api/v1/auth/refresh", json=_key(fresh))).status_code == 200  # die frische bleibt

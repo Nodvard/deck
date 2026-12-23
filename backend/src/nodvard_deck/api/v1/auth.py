@@ -86,9 +86,14 @@ class RefreshRequest(RequestModel):
     previous_session_id: str | None = Field(default=None, min_length=1, max_length=36)
     """Der sid-Claim des bisherigen Access-Tokens für den Vergleich der Sitzungskette."""
 
+    refresh_key: str | None = None
+    """Der zweite Wert aus der Antwort der Web-Anmeldung, dort Pflicht; Android/CLI haben keinen."""
+
 
 class LogoutRequest(RequestModel):
     refresh_token: str | None = None
+    refresh_key: str | None = None
+    """Wie bei `RefreshRequest`; ohne ihn bleibt eine Web-Anmeldung auf dem Server bestehen."""
 
 
 def _user_out(user) -> dict:
@@ -122,6 +127,8 @@ def _tokens_response(tokens: auth_service.IssuedTokens, *, secure: bool, same_se
     }
     if tokens.client_type != "web" and tokens.refresh_token is not None:
         body["refresh_token"] = tokens.refresh_token
+    if tokens.refresh_key is not None:
+        body["refresh_key"] = tokens.refresh_key
     if same_session is not None:
         body["same_session"] = same_session
 
@@ -417,7 +424,9 @@ async def refresh(
             detail="Kein Refresh-Token angegeben (weder Cookie noch Body).",
         )
     try:
-        tokens = await auth_service.refresh_access_token(session, settings, raw_refresh_token=raw_token, ip=_client_ip(request))
+        tokens = await auth_service.refresh_access_token(
+            session, settings, raw_refresh_token=raw_token, refresh_key=payload.refresh_key, ip=_client_ip(request),
+        )
     except auth_service.TooManyAttempts as exc:
         raise _too_many_attempts(exc) from exc
     except auth_service.InvalidCredentials as exc:
@@ -437,7 +446,7 @@ async def logout(
 ) -> Response:
     raw_token = _refresh_token(request, payload.refresh_token)
     if raw_token:
-        await auth_service.logout(session, raw_refresh_token=raw_token)
+        await auth_service.logout(session, raw_refresh_token=raw_token, refresh_key=payload.refresh_key)
 
     response = Response(status_code=status.HTTP_204_NO_CONTENT)
     # Mit denselben Attributen wie beim Setzen, sonst überschreibt der Browser das bestehende Cookie u. U. nicht.

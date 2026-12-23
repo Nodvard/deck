@@ -22878,6 +22878,9 @@
     "schema": {
      "additional_properties": false,
      "fields": {
+      "refresh_key": {
+       "type": "null|string"
+      },
       "refresh_token": {
        "type": "null|string"
       }
@@ -22971,6 +22974,9 @@
      "additional_properties": false,
      "fields": {
       "previous_session_id": {
+       "type": "null|string"
+      },
+      "refresh_key": {
        "type": "null|string"
       },
       "refresh_token": {

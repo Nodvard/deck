@@ -113,7 +113,7 @@ async function refreshFailure(res: Response): Promise<ServerUnavailableError> {
 }
 
 /**
- * So lange wartet `refresh()` höchstens auf die Antwort: Schweigt der Server, hinge sonst alles daran (Wiederholung,
+ * So lange wartet `refresh()` höchstens auf eine Antwort: Schweigt der Server, hinge sonst alles daran (Wiederholung,
  * "Lade ..." in RequireAuth, 401-Retry). Bewusst großzügig: Der Server rotiert das Cookie schon beim Einlösen, ein zu
  * knapper Abbruch könnte eines verbrauchen, dessen Antwort nie ankommt.
  */
@@ -137,6 +137,77 @@ let sessionGeneration = 0;
 
 export function getSessionGeneration(): number {
   return sessionGeneration;
+}
+
+/** Zweiter Wert der Anmeldung (`refresh_key`): Der Server verlangt ihn zum Erneuern und Abmelden neben dem Cookie. */
+export const REFRESH_KEY_STORAGE = "nodvard-deck.refreshKey";
+/** Der Wert davor: Überlappen sich zwei Tabs, gehört das gemeinsame Cookie am Ende womöglich noch zu ihm. */
+export const PREVIOUS_REFRESH_KEY_STORAGE = "nodvard-deck.previousRefreshKey";
+/**
+ * So lange nach der Anmeldung liest der Tab seinen Wert einmal zurück. Nicht sofort, denn ein anderer Tab, der im selben
+ * Augenblick schreibt, kann ihn auch kurz danach noch überschreiben.
+ */
+export const REFRESH_KEY_CHECK_MS = 1_000;
+
+interface RefreshKeys {
+  current?: string;
+  previous?: string;
+}
+
+/** Ersatz, wenn der Browser den Speicher sperrt oder er voll ist: Die Anmeldung hält dann bis zum Neuladen. */
+let refreshKeysInMemory: RefreshKeys | undefined;
+let refreshKeyCheck: ReturnType<typeof setTimeout> | undefined;
+
+function readRefreshKeys(): RefreshKeys {
+  if (refreshKeysInMemory) return refreshKeysInMemory;
+  try {
+    return {
+      current: window.localStorage.getItem(REFRESH_KEY_STORAGE) ?? undefined,
+      previous: window.localStorage.getItem(PREVIOUS_REFRESH_KEY_STORAGE) ?? undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+function writeRefreshKeys(keys: RefreshKeys): void {
+  refreshKeysInMemory = undefined;
+  try {
+    for (const [name, key] of [[REFRESH_KEY_STORAGE, keys.current], [PREVIOUS_REFRESH_KEY_STORAGE, keys.previous]] as const) {
+      if (key === undefined) window.localStorage.removeItem(name);
+      else window.localStorage.setItem(name, key);
+    }
+  } catch {
+    refreshKeysInMemory = keys;
+  }
+}
+
+/** Merkt sich den Wert einer neuen Anmeldung und rückt den bisherigen nach hinten; ohne Wert entfallen beide. */
+function storeRefreshKey(key: string | undefined): void {
+  clearTimeout(refreshKeyCheck);
+  if (key === undefined) {
+    writeRefreshKeys({});
+    return;
+  }
+  writeRefreshKeys({ current: key, previous: readRefreshKeys().current });
+  refreshKeyCheck = setTimeout(() => {
+    const { current, previous } = readRefreshKeys();
+    // Ohne aktuellen Wert hat sich inzwischen ein anderer Tab abgemeldet.
+    if (current !== undefined && current !== key && previous !== key) writeRefreshKeys({ current, previous: key });
+  }, REFRESH_KEY_CHECK_MS);
+}
+
+/** Der andere gemerkte Wert, wenn der Server `rejected` ablehnt; frisch gelesen, falls ein Tab gerade geschrieben hat. */
+function otherRefreshKey(rejected: string | undefined): string | undefined {
+  const { current, previous } = readRefreshKeys();
+  if (current === undefined) return undefined;
+  return [current, previous].find((key) => key !== rejected);
+}
+
+/** Tauscht die Plätze, wenn das Cookie zum vorigen Wert gehört. */
+function preferRefreshKey(key: string): void {
+  const { current, previous } = readRefreshKeys();
+  if (key === previous) writeRefreshKeys({ current: previous, previous: current });
 }
 
 function accessTokenSessionId(token: string | null): string | undefined {
@@ -182,7 +253,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       set({ status: "anonymous" });
       return { ok: false, error };
     }
-    const body = await parseJsonResponse<{ access_token: string; user: CurrentUser }>(res);
+    const body = await parseJsonResponse<{ access_token: string; refresh_key?: string; user: CurrentUser }>(res);
+    storeRefreshKey(body.refresh_key);
     useConnectionWarningStore.getState().reset();
     sessionGeneration += 1;
     set({ accessToken: body.access_token, user: body.user, status: "authenticated", mfaToken: null });
@@ -216,7 +288,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       if (res.status === 429) set({ mfaToken: null });
       return { ok: false, error };
     }
-    const body = await parseJsonResponse<{ access_token: string; user: CurrentUser }>(res);
+    const body = await parseJsonResponse<{ access_token: string; refresh_key?: string; user: CurrentUser }>(res);
+    storeRefreshKey(body.refresh_key);
     useConnectionWarningStore.getState().reset();
     sessionGeneration += 1;
     set({ accessToken: body.access_token, user: body.user, status: "authenticated", mfaToken: null });
@@ -230,17 +303,19 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
     const generation = sessionGeneration;
     const previousSessionId = accessTokenSessionId(get().accessToken);
+    const refreshKey = readRefreshKeys().current;
     inFlightRefresh = (async () => {
-      // Abbruch nach REFRESH_TIMEOUT_MS, gilt auch fürs Lesen der Antwort (unten).
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), REFRESH_TIMEOUT_MS);
-      try {
-        let res: Response;
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      const send = async (key: string | undefined) => {
+        // Abbruch nach REFRESH_TIMEOUT_MS je Anfrage, gilt auch fürs Lesen der Antwort (unten).
+        clearTimeout(timeout);
+        timeout = setTimeout(() => controller.abort(), REFRESH_TIMEOUT_MS);
         try {
-          res = await fetch("/api/v1/auth/refresh", {
+          return await fetch("/api/v1/auth/refresh", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ previous_session_id: previousSessionId }),
+            body: JSON.stringify({ previous_session_id: previousSessionId, refresh_key: key }),
             signal: controller.signal,
           });
         } catch {
@@ -248,8 +323,18 @@ export const useAuthStore = create<AuthState>((set, get) => ({
           // keine Aussage über das Cookie, Zustand behalten, der Aufrufer versucht es später.
           throw new ServerUnavailableError();
         }
+      };
+      try {
+        let res = await send(refreshKey);
         if (generation !== sessionGeneration) return get().status === "authenticated";
+        // Höchstens ein zweiter Versuch, denn der Server zählt jede Ablehnung und bremst dann die ganze Adresse.
+        const otherKey = res.status === 401 ? otherRefreshKey(refreshKey) : undefined;
+        if (otherKey !== undefined) {
+          res = await send(otherKey);
+          if (generation !== sessionGeneration) return get().status === "authenticated";
+        }
         if (REFRESH_REJECTED_STATUS.has(res.status)) {
+          // Beide Werte bleiben: Lehnt nur ein Proxy davor ab, gilt die Anmeldung noch und ein Neuladen genügt.
           sessionGeneration += 1;
           set({ accessToken: null, user: null, status: "anonymous" });
           return false;
@@ -265,6 +350,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         }
         if (!body.access_token || !body.user) throw new ServerUnavailableError();
         if (generation !== sessionGeneration) return get().status === "authenticated";
+        if (otherKey !== undefined) preferRefreshKey(otherKey);
         if (body.same_session !== true || get().user?.id !== body.user.id) sessionGeneration += 1;
         set({ accessToken: body.access_token, user: body.user, status: "authenticated" });
         return true;
@@ -279,7 +365,14 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
   async logout() {
     sessionGeneration += 1;
-    await fetch("/api/v1/auth/logout", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
+    const refreshKey = readRefreshKeys().current;
+    // Vor der Anfrage: Auch ohne Antwort des Servers ist dieser Browser damit abgemeldet.
+    storeRefreshKey(undefined);
+    await fetch("/api/v1/auth/logout", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ refresh_key: refreshKey }),
+    }).catch(() => {});
     sessionGeneration += 1;
     set({ accessToken: null, user: null, status: "anonymous", mfaToken: null });
   },

@@ -86,7 +86,7 @@ async def test_tokens_and_account_data_are_not_stored(client, test_settings):
     )
     assert setup.status_code == 200
     assert bool(setup.json().get("secret"))
-    refresh = await client.post("/api/v1/auth/refresh", json={})
+    refresh = await client.post("/api/v1/auth/refresh", json={"refresh_key": login.json()["refresh_key"]})
     assert refresh.status_code == 200
     assert bool(refresh.json().get("access_token"))
     for response in (bootstrap, login, account, setup, refresh):

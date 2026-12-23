@@ -288,3 +288,107 @@ async def test_the_start_remembers_the_place_of_the_module_data(started_app, mon
     monkeypatch.setattr(main, "_log_legacy_ext_data_dir", lambda s: order.append(("hinweis", s)))
     async with make():
         assert order == [("merken", config.get_settings()), ("hinweis", config.get_settings())]
+
+
+async def _open_logins() -> set[str]:
+    from nodvard_deck.db.session import session_scope
+    from nodvard_deck.models import RefreshToken
+    from sqlalchemy import select
+
+    async with session_scope() as session:
+        return set(await session.scalars(select(RefreshToken.token_hash).where(RefreshToken.revoked_at.is_(None))))
+
+
+async def _add_logins(*logins: tuple[str, str]) -> None:
+    from datetime import timedelta
+
+    from nodvard_deck.db import utcnow
+    from nodvard_deck.db.session import session_scope
+    from nodvard_deck.models import RefreshToken, User
+
+    async with session_scope() as session:
+        user = User(username=f"konto-{logins[0][0]}", password_hash="x")
+        session.add(user)
+        await session.flush()
+        session.add_all(
+            RefreshToken(user_id=user.id, token_hash=name, client_type=kind, expires_at=utcnow() + timedelta(days=9))
+            for name, kind in logins
+        )
+
+
+@pytest.mark.asyncio
+async def test_old_web_logins_end_at_the_first_start_only(started_app):
+    make, _ = started_app
+    await _add_logins(("alt", "web"), ("app", "android"), ("skript", "cli"))
+
+    async with make():
+        assert await _open_logins() == {"app", "skript"}
+        await _add_logins(("neu", "web"))
+    async with make():
+        assert await _open_logins() == {"app", "skript", "neu"}
+
+
+async def _web_key_since() -> str | None:
+    from nodvard_deck.db.session import session_scope
+    from nodvard_deck.services import settings as settings_service
+
+    async with session_scope() as session:
+        return await settings_service.get_global(session, "auth.web_key_since")
+
+
+@pytest.mark.asyncio
+async def test_a_late_end_of_old_web_logins_spares_the_new_ones(started_app, monkeypatch):
+    from nodvard_deck.db.session import session_scope
+    from nodvard_deck.services import auth as auth_service
+    from nodvard_deck.services import settings as settings_service
+
+    make, _ = started_app
+    settings = config.get_settings()
+    account = {"username": "nico", "password": "correct-horse-battery"}
+    async with session_scope() as session:
+        await auth_service.bootstrap_owner(session, **account)
+    await _add_logins(("alt", "web"), ("app", "android"), ("skript", "cli"))
+    set_global = settings_service.set_global
+
+    async def broken(session, key, value, **kwargs):
+        if key == "auth.old_web_logins_ended":
+            raise RuntimeError("Datenbank gesperrt")
+        await set_global(session, key, value, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(settings_service, "set_global", broken)
+        async with make():
+            assert await _open_logins() == {"alt", "app", "skript"}
+            async with session_scope() as session:
+                new = await auth_service.login(session, settings, **account)
+            since = await _web_key_since()
+    async with make():
+        async with session_scope() as session:
+            renewed = await auth_service.refresh_access_token(
+                session, settings, raw_refresh_token=new.refresh_token, refresh_key=new.refresh_key,
+            )
+        assert renewed.refresh_token
+        still_open = await _open_logins()
+        assert len(still_open) == 3 and still_open > {"app", "skript"}
+        assert since is not None and await _web_key_since() == since
+
+
+@pytest.mark.asyncio
+async def test_a_web_login_from_a_downgrade_ends_when_it_is_shown(started_app):
+    from nodvard_deck.core import security
+    from nodvard_deck.db.session import session_scope
+    from nodvard_deck.services import auth as auth_service
+
+    make, _ = started_app
+    async with make():
+        pass
+    cookie = security.generate_opaque_token()
+    stored = security.hash_opaque_token(cookie)
+    await _add_logins((stored, "web"), ("andere", "web"))
+
+    async with make():
+        assert await _open_logins() == {stored, "andere"}
+        with pytest.raises(auth_service.InvalidCredentials):
+            async with session_scope() as session:
+                await auth_service.refresh_access_token(session, config.get_settings(), raw_refresh_token=cookie)
+        assert await _open_logins() == {"andere"}

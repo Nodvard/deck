@@ -86,6 +86,17 @@ REFRESH_GRACE_SECONDS = 30
 """Gnadenfrist: Ein gerade durch Rotation widerrufener Refresh-Token bekommt noch einen frischen Access-Token (zwei
 Tabs)."""
 
+KEYLESS_CLIENTS = frozenset({"android", "cli"})
+"""Arten ohne zweiten Wert. Bei allen anderen verlangen Erneuern und Abmelden ihn: Ein Cookie gilt für alle Ports eines
+Rechnernamens und kommt damit auch bei anderen Diensten an."""
+
+OLD_WEB_LOGINS_ENDED_KEY = "auth.old_web_logins_ended"
+"""Interner Merker: Die Web-Anmeldungen ohne zweiten Wert aus älteren Versionen sind widerrufen."""
+
+WEB_KEY_SINCE_KEY = "auth.web_key_since"
+"""Interner Merker: Zeitpunkt des ersten Starts mit zweitem Wert (UTC). Spätere Anmeldungen fasst der einmalige Widerruf
+nicht an, auch wenn ihn erst ein weiterer Start nachholt."""
+
 SESSION_CHAIN_MAX_HOPS = 50
 """So viele Erneuerungen verfolgt die Prüfung eines Zugangs-Tokens höchstens; dahinter gilt es als abgelaufen."""
 
@@ -348,6 +359,8 @@ class IssuedTokens:
     """Vom Aufrufer durchgereicht: Ob Cookie oder Body, entscheidet die API-Schicht allein daraus."""
     session_id: str | None = None
     """Kennung der neu angelegten Refresh-Token-Zeile (= `sid` im Access-Token)."""
+    refresh_key: str | None = None
+    """Zweiter Wert einer neuen Web-Anmeldung, nur einmal im Klartext; beim Erneuern bleibt er gleich und fehlt hier."""
 
 
 # Ein neuer Weg mit Code schreibt je Fehlversuch einen dieser Einträge mit dem Konto als `target_id` und ohne
@@ -674,7 +687,9 @@ async def _issue_tokens(
     device_name: str | None,
     user_agent: str | None,
     ip: str | None,
+    refresh_key: str | None = None,
 ) -> IssuedTokens:
+    """Neue Anmeldung oder, mit `refresh_key`, die Erneuerung einer Web-Anmeldung."""
     # `sid` im Access-Token = Kennung der Anmeldung (Refresh-Token-Zeile), zu der es gehört. Damit weiß z. B. der
     # Passwortwechsel, welche Sitzung die aktuelle ist und angemeldet bleiben darf; der Refresh-Cookie kommt dort nicht
     # an (Cookie-Pfad /api/v1/auth), und die App hat gar keinen.
@@ -682,12 +697,19 @@ async def _issue_tokens(
     access_token = _create_access_token(settings, user, refresh_id)
 
     raw_refresh = security.generate_opaque_token()
+    new_key = None
+    if client_type in KEYLESS_CLIENTS:
+        token_hash = security.hash_opaque_token(raw_refresh)
+    else:
+        if refresh_key is None:
+            refresh_key = new_key = security.generate_opaque_token()
+        token_hash = _web_token_hash(raw_refresh, refresh_key)
     expires_at = utcnow() + timedelta(days=settings.refresh_token_ttl_days)
     session.add(
         RefreshToken(
             id=refresh_id,
             user_id=user.id,
-            token_hash=security.hash_opaque_token(raw_refresh),
+            token_hash=token_hash,
             client_type=client_type,
             device_name=device_name,
             user_agent=user_agent,
@@ -707,6 +729,7 @@ async def _issue_tokens(
         user=user,
         client_type=client_type,
         session_id=refresh_id,
+        refresh_key=new_key,
     )
 
 
@@ -1138,8 +1161,78 @@ def _check_refresh_account_limit(user_id: str) -> None:
         raise TooManyAttempts(login_limit.lockout_message(wait), retry_after=wait)
 
 
+def _web_token_hash(raw_token: str, refresh_key: str) -> str:
+    """Hash über beide Werte einer Web-Anmeldung; die Einzelhashes haben eine feste Länge und trennen sie eindeutig."""
+    return security.hash_opaque_token(security.hash_opaque_token(raw_token) + security.hash_opaque_token(refresh_key))
+
+
+async def _find_login(session: AsyncSession, raw_token: str, refresh_key: str | None) -> RefreshToken | None:
+    """Die Anmeldung zu einem Refresh-Token; eine Web-Anmeldung findet nur, wer auch ihren zweiten Wert kennt."""
+    if not _storable(raw_token):
+        return None
+    by_hash = select(RefreshToken).where(RefreshToken.token_hash == bindparam("token_hash"))
+    row = await session.scalar(by_hash, {"token_hash": security.hash_opaque_token(raw_token)})
+    if row is not None:
+        # Es zählt die gespeicherte Art, nicht die Anfrage.
+        if row.client_type in KEYLESS_CLIENTS:
+            return row
+        # Eine Web-Zeile, die der Token allein findet, stammt aus einer älteren Version und gilt nicht mehr. Nur beide
+        # Einzelhashes hintereinander treffen auch eine neue Zeile; die bleibt.
+        if len(raw_token) != 2 * len(row.token_hash):
+            await _end_old_web_login(session, row)
+        return None
+    if refresh_key is None or not _storable(refresh_key):
+        return None
+    return await session.scalar(by_hash, {"token_hash": _web_token_hash(raw_token, refresh_key)})
+
+
+async def _end_old_web_login(session: AsyncSession, row: RefreshToken) -> None:
+    """Widerruft genau diese Zeile; ihre Kette bleibt, denn das Cookie allein beweist nichts."""
+    now = utcnow()
+    if row.revoked_at is not None or row.expires_at <= now:
+        return
+    await session.execute(
+        update(RefreshToken)
+        .where(RefreshToken.id == row.id, RefreshToken.revoked_at.is_(None))
+        .values(revoked_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    await _commit_before_raising(session)
+
+
+async def web_key_since(session: AsyncSession) -> datetime:
+    """Zeitpunkt des ersten Starts mit zweitem Wert; einmal festgehalten, verschiebt er sich nie."""
+    stored = await settings_service.get_global(session, WEB_KEY_SINCE_KEY)
+    if stored is None:
+        stored = utcnow().isoformat()
+        await settings_service.set_global(session, WEB_KEY_SINCE_KEY, stored)
+    return datetime.fromisoformat(stored)
+
+
+async def end_old_web_logins(session: AsyncSession, *, created_before: datetime) -> int:
+    """Widerruft einmalig alle offenen Web-Anmeldungen von vor `created_before` (`web_key_since`); sonst stünden sie bis
+    zum Ablauf als aktive Sitzungen in der Liste."""
+    if await settings_service.get_global(session, OLD_WEB_LOGINS_ENDED_KEY):
+        return 0
+    now = utcnow()
+    ended = await session.execute(
+        update(RefreshToken)
+        .where(
+            RefreshToken.client_type.not_in(KEYLESS_CLIENTS),
+            RefreshToken.created_at < created_before,
+            RefreshToken.revoked_at.is_(None),
+            RefreshToken.expires_at > now,
+        )
+        .values(revoked_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    await settings_service.set_global(session, OLD_WEB_LOGINS_ENDED_KEY, True)
+    return ended.rowcount or 0
+
+
 async def refresh_access_token(
-    session: AsyncSession, settings: Settings, *, raw_refresh_token: str, ip: str | None = None,
+    session: AsyncSession, settings: Settings, *, raw_refresh_token: str, refresh_key: str | None = None,
+    ip: str | None = None,
 ) -> IssuedTokens:
     """Rotation: Der eingelöste Refresh-Token wird sofort widerrufen und ein neuer ausgegeben, ein zweiter
     Einlösungsversuch scheitert. Die Adressgrenze zählt nur fehlgeschlagene Einlösungen, damit ungültige Tokens
@@ -1149,23 +1242,19 @@ async def refresh_access_token(
     if wait:
         raise TooManyAttempts(login_limit.lockout_message(wait), retry_after=wait)
     try:
-        return await _redeem_refresh_token(session, settings, raw_refresh_token=raw_refresh_token)
+        return await _redeem_refresh_token(
+            session, settings, raw_refresh_token=raw_refresh_token, refresh_key=refresh_key,
+        )
     except InvalidCredentials:
         _refresh_address_window.hit(bucket)
         raise
 
 
 async def _redeem_refresh_token(
-    session: AsyncSession, settings: Settings, *, raw_refresh_token: str,
+    session: AsyncSession, settings: Settings, *, raw_refresh_token: str, refresh_key: str | None = None,
 ) -> IssuedTokens:
     invalid = InvalidCredentials("Refresh-Token ungültig, widerrufen oder abgelaufen.")
-    if not _storable(raw_refresh_token):
-        raise invalid
-    token_hash = security.hash_opaque_token(raw_refresh_token)
-    result = await session.execute(
-        select(RefreshToken).where(RefreshToken.token_hash == token_hash)
-    )
-    token_row = result.scalar_one_or_none()
+    token_row = await _find_login(session, raw_refresh_token, refresh_key)
 
     now = utcnow()
     if token_row is None:
@@ -1210,6 +1299,7 @@ async def _redeem_refresh_token(
         device_name=token_row.device_name,
         user_agent=token_row.user_agent,
         ip=token_row.ip,
+        refresh_key=refresh_key,
     )
     await session.execute(
         update(RefreshToken)
@@ -1364,7 +1454,7 @@ async def session_chain_end(
 ) -> ChainEnd | None:
     """Folgt den Erneuerungen ab `token_id` innerhalb des Kontos in einer einzigen Abfrage; `None`, wenn `token_id`
     fehlt oder einem anderen Konto gehört."""
-    # Bekannte Grenze: Die Kette sagt nicht, wer erneuert hat. Hat jemand mit einem abgegriffenen Cookie die Kette
+    # Bekannte Grenze: Die Kette sagt nicht, wer erneuert hat. Hat jemand mit abgegriffenen Zugangswerten die Kette
     # weitergedreht, bleibt dessen Sitzung erhalten, solange der Wechsel noch mit dem alten Zugangs-Token kommt
     # (höchstens `access_token_ttl_seconds`); sie endet, sobald der eigene, überholte Token wieder auftaucht.
     # Eine Abfrage statt einer je Schritt: Abmelden braucht nur den Refresh-Token und hat keine Bremse, eine lange
@@ -1434,15 +1524,10 @@ async def revoke_refresh_tokens(
     return result.rowcount or 0
 
 
-async def logout(session: AsyncSession, *, raw_refresh_token: str) -> None:
-    """Kein Fehler, wenn der Token schon widerrufen oder unbekannt ist: Abmelden gelingt aus Client-Sicht immer."""
-    if not _storable(raw_refresh_token):
-        return
-    token_hash = security.hash_opaque_token(raw_refresh_token)
-    result = await session.execute(
-        select(RefreshToken).where(RefreshToken.token_hash == token_hash)
-    )
-    token_row = result.scalar_one_or_none()
+async def logout(session: AsyncSession, *, raw_refresh_token: str, refresh_key: str | None = None) -> None:
+    """Kein Fehler, wenn der Token schon widerrufen oder unbekannt ist oder der zweite Wert fehlt: Abmelden gelingt aus
+    Client-Sicht immer."""
+    token_row = await _find_login(session, raw_refresh_token, refresh_key)
     if token_row is None:
         return
     user_id = token_row.user_id

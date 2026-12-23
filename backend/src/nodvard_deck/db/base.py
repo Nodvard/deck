@@ -40,18 +40,17 @@ def utcnow() -> datetime:
 
 
 class UTCDateTime(TypeDecorator):
-    """`DateTime(timezone=True)`, das auch unter SQLite aware zurückkommt."""
+    """`DateTime(timezone=True)`, das auch unter SQLite in UTC speichert, vergleicht und aware zurückkommt."""
 
-    # SQLite hat keinen timestamptz: ein aware geschriebener Wert käme beim nächsten Lesen naiv zurück, und der
-    # Vergleich mit datetime.now(UTC) würde mit TypeError scheitern. Auf Postgres tun beide Methoden nichts, dort
-    # kommen aware Werte an.
+    # SQLite hat keinen timestamptz: Der Offset fiele beim Binden weg, darum wird vorher in UTC umgerechnet. Beim Lesen
+    # kommt der Wert naiv zurück, und der Vergleich mit datetime.now(UTC) würde ohne UTC mit TypeError scheitern.
     impl = DateTime(timezone=True)
     cache_ok = True
 
     def process_bind_param(self, value: datetime | None, dialect: object) -> datetime | None:
-        if value is not None and value.tzinfo is None:
-            value = value.replace(tzinfo=UTC)
-        return value
+        if value is None:
+            return None
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
     def process_result_value(self, value: datetime | None, dialect: object) -> datetime | None:
         if value is not None and value.tzinfo is None:

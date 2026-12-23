@@ -1,6 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { REFRESH_TIMEOUT_MS, SERVER_UNAVAILABLE_TEXT, ServerUnavailableError, useAuthStore } from "./auth";
+import {
+  PREVIOUS_REFRESH_KEY_STORAGE,
+  REFRESH_KEY_CHECK_MS,
+  REFRESH_KEY_STORAGE,
+  REFRESH_TIMEOUT_MS,
+  SERVER_UNAVAILABLE_TEXT,
+  ServerUnavailableError,
+  useAuthStore,
+} from "./auth";
 
 const SUCCESS_BODY = {
   access_token: "tok-1",
@@ -408,6 +416,411 @@ describe("useAuthStore.refresh() -- überholte Antworten", () => {
     const state = useAuthStore.getState();
     expect(state.status).toBe("authenticated");
     expect(state.accessToken).toBe("tok-neu");
+  });
+});
+
+/** Der gespeicherte aktuelle und der vorige Wert. */
+function stored(): (string | null)[] {
+  return [REFRESH_KEY_STORAGE, PREVIOUS_REFRESH_KEY_STORAGE].map((name) => localStorage.getItem(name));
+}
+
+function store([current, previous]: (string | null)[]): void {
+  for (const [name, key] of [[REFRESH_KEY_STORAGE, current], [PREVIOUS_REFRESH_KEY_STORAGE, previous]] as const) {
+    if (key === null) localStorage.removeItem(name);
+    else localStorage.setItem(name, key);
+  }
+}
+
+describe("zweiter Wert der Anmeldung (refresh_key)", () => {
+  type Answer = () => Response | Promise<Response>;
+  const signedIn = (refreshKey: string) => () => new Response(JSON.stringify({ ...SUCCESS_BODY, refresh_key: refreshKey }));
+
+  /** Beantwortet die Auth-Routen und hält fest, was die Oberfläche geschickt hat. */
+  function stubAuth(answers: Partial<Record<"login" | "mfa" | "refresh" | "logout", Answer>>) {
+    const sent: { route: string; body: Record<string, unknown> }[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const route = String(input).replace("/api/v1/auth/", "") as keyof typeof answers;
+      sent.push({ route, body: JSON.parse(String(init?.body)) });
+      return (answers[route] ?? (() => new Response(null, { status: 204 })))();
+    }));
+    return sent;
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    localStorage.clear();
+  });
+
+  it("Login merkt sich den Wert, Erneuern und Abmelden schicken ihn mit", async () => {
+    const sent = stubAuth({ login: signedIn("wert-1"), refresh: () => new Response(JSON.stringify(SUCCESS_BODY)) });
+
+    await useAuthStore.getState().login("nico", "geheim-123");
+    expect(localStorage.getItem(REFRESH_KEY_STORAGE)).toBe("wert-1");
+    await useAuthStore.getState().refresh();
+    expect(localStorage.getItem(REFRESH_KEY_STORAGE)).toBe("wert-1");
+    await useAuthStore.getState().logout();
+
+    expect(sent[1]).toMatchObject({ route: "refresh", body: { refresh_key: "wert-1" } });
+    expect(sent[2]).toEqual({ route: "logout", body: { refresh_key: "wert-1" } });
+    expect(localStorage.getItem(REFRESH_KEY_STORAGE)).toBeNull();
+  });
+
+  it("Zwei-Faktor-Anmeldung merkt sich den Wert", async () => {
+    stubAuth({ mfa: signedIn("wert-mfa") });
+    useAuthStore.setState({ mfaToken: "mfa" });
+
+    await useAuthStore.getState().submitMfa("123456");
+
+    expect(localStorage.getItem(REFRESH_KEY_STORAGE)).toBe("wert-mfa");
+  });
+
+  it.each([400, 401, 403])("HTTP %i beim Erneuern meldet ab, behält aber den Wert", async (status) => {
+    localStorage.setItem(REFRESH_KEY_STORAGE, "alt");
+    stubAuth({ refresh: () => new Response("{}", { status }) });
+
+    expect(await useAuthStore.getState().refresh()).toBe(false);
+
+    expect(useAuthStore.getState().status).toBe("anonymous");
+    expect(localStorage.getItem(REFRESH_KEY_STORAGE)).toBe("alt");
+  });
+
+  it("nach der Ablehnung eines Proxys gelingt das Erneuern später mit demselben Wert", async () => {
+    localStorage.setItem(REFRESH_KEY_STORAGE, "wert-1");
+    const answers = [new Response("<html>", { status: 403 }), new Response(JSON.stringify(SUCCESS_BODY))];
+    const sent = stubAuth({ refresh: () => answers.shift()! });
+
+    expect(await useAuthStore.getState().refresh()).toBe(false);
+    expect(await useAuthStore.getState().refresh()).toBe(true);
+
+    expect(sent.map(({ body }) => body.refresh_key)).toEqual(["wert-1", "wert-1"]);
+    expect(useAuthStore.getState().status).toBe("authenticated");
+  });
+
+  it.each([429, 500, 503])("HTTP %i beim Erneuern behält den Wert", async (status) => {
+    localStorage.setItem(REFRESH_KEY_STORAGE, "alt");
+    stubAuth({ refresh: () => new Response("{}", { status }) });
+
+    await expect(useAuthStore.getState().refresh()).rejects.toBeInstanceOf(ServerUnavailableError);
+
+    expect(localStorage.getItem(REFRESH_KEY_STORAGE)).toBe("alt");
+  });
+
+  it.each([
+    ["ablehnt", 401, false],
+    ["annimmt", 200, true],
+  ])("der zweite Versuch nimmt den Wert, den ein anderer Tab inzwischen gespeichert hat, auch wenn der Server ihn %s", async (_name, status, renewed) => {
+    localStorage.setItem(REFRESH_KEY_STORAGE, "alt");
+    const answers = [401, status];
+    const sent = stubAuth({
+      refresh: () => {
+        localStorage.setItem(REFRESH_KEY_STORAGE, "neu");
+        localStorage.setItem(PREVIOUS_REFRESH_KEY_STORAGE, "alt");
+        return new Response(JSON.stringify(SUCCESS_BODY), { status: answers.shift() });
+      },
+    });
+
+    expect(await useAuthStore.getState().refresh()).toBe(renewed);
+
+    expect(sent.map(({ body }) => body.refresh_key)).toEqual(["alt", "neu"]);
+    expect(stored()).toEqual(["neu", "alt"]);
+  });
+
+  it.each([
+    ["mit einem anderen vorigen Wert", ["neu", "alt"], ["neu", "alt"]],
+    ["ohne vorigen Wert", ["neu", null], ["neu"]],
+    ["mit zweimal demselben Wert", ["neu", "neu"], ["neu"]],
+  ])("abgelaufene Anmeldung %s: danach abgemeldet, die Werte bleiben", async (_name, keys, attempts) => {
+    store(keys);
+    const sent = stubAuth({ refresh: () => new Response("{}", { status: 401 }) });
+
+    expect(await useAuthStore.getState().refresh()).toBe(false);
+
+    expect(sent.map(({ body }) => body.refresh_key)).toEqual(attempts);
+    expect(useAuthStore.getState().status).toBe("anonymous");
+    expect(stored()).toEqual(keys);
+  });
+
+  it.each([
+    ["HTTP 400", () => new Response("{}", { status: 400 })],
+    ["HTTP 403", () => new Response("{}", { status: 403 })],
+    ["HTTP 429", () => new Response("{}", { status: 429 })],
+    ["einem Netzfehler", () => Promise.reject(new TypeError("Failed to fetch"))],
+  ])("kein zweiter Versuch bei %s", async (_name, refresh) => {
+    store(["neu", "alt"]);
+    const sent = stubAuth({ refresh });
+
+    await useAuthStore.getState().refresh().catch(() => {});
+
+    expect(sent.map(({ body }) => body.refresh_key)).toEqual(["neu"]);
+    expect(stored()).toEqual(["neu", "alt"]);
+  });
+
+  it.each([
+    ["kein zweiter Versuch nach einer Zeitüberschreitung", [], ["neu"]],
+    ["kein dritter Versuch nach einer Zeitüberschreitung im zweiten", [401], ["neu", "alt"]],
+  ])("%s", async (_name, statuses, attempts) => {
+    store(["neu", "alt"]);
+    const sent: unknown[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+      sent.push(JSON.parse(String(init.body)).refresh_key);
+      const status = statuses.shift();
+      if (status !== undefined) return new Response("{}", { status });
+      return new Promise<Response>((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => reject(new DOMException("Abgebrochen", "AbortError")));
+      });
+    }));
+
+    const outcome = useAuthStore.getState().refresh().catch((err: unknown) => err);
+    await vi.advanceTimersByTimeAsync(3 * REFRESH_TIMEOUT_MS);
+
+    expect(await outcome).toBeInstanceOf(ServerUnavailableError);
+    expect(sent).toEqual(attempts);
+    expect(stored()).toEqual(["neu", "alt"]);
+  });
+
+  it("der zweite Versuch bekommt das ganze Zeitlimit", async () => {
+    store(["neu", "alt"]);
+    const answers = [new Response("{}", { status: 401 }), new Response(JSON.stringify(SUCCESS_BODY))];
+    vi.stubGlobal("fetch", vi.fn((_url: string, init: RequestInit) => new Promise<Response>((resolve, reject) => {
+      init.signal?.addEventListener("abort", () => reject(new DOMException("Abgebrochen", "AbortError")));
+      setTimeout(() => resolve(answers.shift()!), REFRESH_TIMEOUT_MS - 1);
+    })));
+
+    const renewed = useAuthStore.getState().refresh();
+    await vi.advanceTimersByTimeAsync(2 * REFRESH_TIMEOUT_MS);
+
+    expect(await renewed).toBe(true);
+    expect(stored()).toEqual(["alt", "neu"]);
+  });
+
+  it("jede Anmeldung rückt den bisherigen Wert nach hinten, Abmelden schickt den aktuellen und entfernt beide", async () => {
+    store(["wert-1", "wert-0"]);
+    const sent = stubAuth({ login: signedIn("wert-2"), mfa: signedIn("wert-3") });
+
+    await useAuthStore.getState().login("nico", "geheim-123");
+    expect(stored()).toEqual(["wert-2", "wert-1"]);
+    useAuthStore.setState({ mfaToken: "mfa" });
+    await useAuthStore.getState().submitMfa("123456");
+    expect(stored()).toEqual(["wert-3", "wert-2"]);
+    await useAuthStore.getState().logout();
+
+    expect(sent.at(-1)).toEqual({ route: "logout", body: { refresh_key: "wert-3" } });
+    expect(stored()).toEqual([null, null]);
+  });
+
+  it("Abmelden ohne Verbindung entfernt den Wert trotzdem", async () => {
+    localStorage.setItem(REFRESH_KEY_STORAGE, "alt");
+    stubAuth({ logout: () => Promise.reject(new TypeError("Failed to fetch")) });
+
+    await useAuthStore.getState().logout();
+
+    expect(localStorage.getItem(REFRESH_KEY_STORAGE)).toBeNull();
+  });
+
+  it.each([
+    ["gesperrtem", ["getItem", "setItem", "removeItem"]],
+    ["vollem", ["setItem"]],
+  ] as const)("bei %s Speicher hält die Anmeldung bis zum Neuladen", async (_name, methods) => {
+    for (const method of methods) {
+      vi.spyOn(Storage.prototype, method).mockImplementation(() => {
+        throw new DOMException("geht nicht", "SecurityError");
+      });
+    }
+    const sent = stubAuth({ login: signedIn("wert-2"), refresh: () => new Response(JSON.stringify(SUCCESS_BODY)) });
+
+    await useAuthStore.getState().login("nico", "geheim-123");
+    await useAuthStore.getState().refresh();
+    await useAuthStore.getState().logout();
+    await useAuthStore.getState().refresh();
+
+    expect(sent.map((request) => request.body.refresh_key)).toEqual([undefined, "wert-2", "wert-2", undefined]);
+  });
+
+  it("auch ohne Speicher hilft der vorige Wert im selben Tab", async () => {
+    for (const method of ["getItem", "setItem", "removeItem"] as const) {
+      vi.spyOn(Storage.prototype, method).mockImplementation(() => {
+        throw new DOMException("geht nicht", "SecurityError");
+      });
+    }
+    const keys = ["wert-1", "wert-2"];
+    const sent = stubAuth({
+      login: () => signedIn(keys.shift()!)(),
+      refresh: () => new Response(JSON.stringify(SUCCESS_BODY), { status: sent.at(-1)?.body.refresh_key === "wert-1" ? 200 : 401 }),
+    });
+
+    await useAuthStore.getState().login("nico", "geheim-123");
+    await useAuthStore.getState().login("nico", "geheim-123");
+    expect(await useAuthStore.getState().refresh()).toBe(true);
+    expect(await useAuthStore.getState().refresh()).toBe(true);
+    await useAuthStore.getState().logout();
+
+    expect(sent.slice(2).map((request) => request.body.refresh_key)).toEqual(["wert-2", "wert-1", "wert-1", "wert-1"]);
+  });
+});
+
+describe("mehrere Tabs mit einem Cookie, ohne sicheren Kontext", () => {
+  type Tab = ReturnType<typeof useAuthStore.getState>;
+
+  /** Der Server nimmt zum Cookie nur den Wert derselben Anmeldung an; das Cookie heißt hier wie dieser Wert. */
+  function stubBrowser() {
+    let logins = 0;
+    const held: Partial<Record<string, Promise<void>>> = {};
+    const browser = {
+      cookie: "",
+      sent: [] as string[],
+      /** Hält die nächste Antwort der Route auf: beim Login erst nach dem Cookie, beim Erneuern schon davor. */
+      hold(route: "login" | "refresh") {
+        let release!: () => void;
+        held[route] = new Promise((resolve) => { release = resolve; });
+        return release;
+      },
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const route = String(input).replace("/api/v1/auth/", "");
+      const wait = held[route];
+      delete held[route];
+      if (route === "login") {
+        const refresh_key = `wert-${++logins}`;
+        browser.cookie = refresh_key;
+        const answer = new Response(JSON.stringify({ ...SUCCESS_BODY, refresh_key }));
+        const read = answer.text.bind(answer);
+        answer.text = async () => {
+          await wait;
+          return read();
+        };
+        return answer;
+      }
+      if (route === "logout") return new Response(null, { status: 204 });
+      const { refresh_key } = JSON.parse(String(init?.body));
+      browser.sent.push(refresh_key);
+      if (refresh_key !== browser.cookie) return new Response("{}", { status: 401 });
+      await wait;
+      browser.cookie = refresh_key;
+      return new Response(JSON.stringify(SUCCESS_BODY));
+    }));
+    return browser;
+  }
+
+  /** Eigenes Modul mit eigenem Zustand, aber demselben Speicher. */
+  async function openTab(): Promise<Tab> {
+    vi.resetModules();
+    return (await import("./auth")).useAuthStore.getState();
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    // Über http im Heimnetz gibt es beides nicht.
+    vi.stubGlobal("crypto", { subtle: undefined });
+    vi.stubGlobal("navigator", { locks: undefined });
+    expect([window.crypto.subtle, window.navigator.locks]).toEqual([undefined, undefined]);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    localStorage.clear();
+  });
+
+  it("zwei Anmeldungen, deren Antworten in vertauschter Reihenfolge fertig werden", async () => {
+    const browser = stubBrowser();
+    const [tab, other] = [await openTab(), await openTab()];
+    const release = browser.hold("login");
+    const first = tab.login("nico", "geheim-123");
+    await other.login("nico", "geheim-123");
+    release();
+    await first;
+    expect(browser.cookie).toBe("wert-2");
+    expect(localStorage.getItem(REFRESH_KEY_STORAGE)).toBe("wert-1");
+
+    expect(await tab.refresh()).toBe(true);
+
+    expect(browser.sent).toEqual(["wert-1", "wert-2"]);
+    expect(stored()).toEqual(["wert-2", "wert-1"]);
+    expect(await other.refresh()).toBe(true);
+    expect(browser.sent.slice(2)).toEqual(["wert-2"]);
+  });
+
+  it("das erneuerte Cookie der alten Anmeldung gewinnt gegen eine neue", async () => {
+    const browser = stubBrowser();
+    const [tab, other] = [await openTab(), await openTab()];
+    await tab.login("nico", "geheim-123");
+    const release = browser.hold("refresh");
+    const renewal = tab.refresh();
+    await other.login("nico", "geheim-123");
+    release();
+    expect(await renewal).toBe(true);
+    expect(browser.cookie).toBe("wert-1");
+
+    expect(await other.refresh()).toBe(true);
+
+    expect(browser.sent).toEqual(["wert-1", "wert-2", "wert-1"]);
+    expect(stored()).toEqual(["wert-1", "wert-2"]);
+  });
+
+  it("ein anderer Tab schreibt zwischen Lesen und Schreiben: beide neuen Werte bleiben", async () => {
+    stubBrowser();
+    store(["alt", null]);
+    const [tab, other] = [await openTab(), await openTab()];
+    await other.login("nico", "geheim-123");
+    // Dieser Tab hat gelesen, bevor der andere geschrieben hat.
+    vi.spyOn(Storage.prototype, "getItem").mockReturnValueOnce("alt").mockReturnValueOnce(null);
+    await tab.login("nico", "geheim-123");
+    expect(stored()).toEqual(["wert-2", "alt"]);
+
+    await vi.advanceTimersByTimeAsync(REFRESH_KEY_CHECK_MS);
+
+    expect(stored()).toEqual(["wert-2", "wert-1"]);
+  });
+
+  it("ein anderer Tab schreibt zwischen die beiden Werte: beide neuen bleiben", async () => {
+    stubBrowser();
+    store(["alt", null]);
+    const tab = await openTab();
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(function (this: Storage, name, key) {
+      setItem.call(this, name, key);
+      store(["fremd", key]);
+    });
+    await tab.login("nico", "geheim-123");
+    expect(stored()).toEqual(["fremd", "alt"]);
+
+    await vi.advanceTimersByTimeAsync(REFRESH_KEY_CHECK_MS);
+
+    expect(stored()).toEqual(["fremd", "wert-1"]);
+  });
+
+  it("nachgetragen wird nur einmal, spätere Anmeldungen in anderen Tabs verdrängen den Wert", async () => {
+    stubBrowser();
+    const tab = await openTab();
+    await tab.login("nico", "geheim-123");
+    await vi.advanceTimersByTimeAsync(REFRESH_KEY_CHECK_MS);
+    store(["fremd-2", "fremd-1"]);
+
+    await vi.advanceTimersByTimeAsync(10 * REFRESH_KEY_CHECK_MS);
+
+    expect(stored()).toEqual(["fremd-2", "fremd-1"]);
+  });
+
+  it.each([
+    ["in einem anderen Tab", async () => store([null, null]), [null, null]],
+    ["im selben Tab, während ein anderer sich anmeldet", async (tab: Tab) => {
+      await tab.logout();
+      store(["fremd", null]);
+    }, ["fremd", null]],
+  ])("nach dem Abmelden %s wird nichts nachgetragen", async (_name, logout, expected) => {
+    stubBrowser();
+    const tab = await openTab();
+    await tab.login("nico", "geheim-123");
+    await logout(tab);
+
+    await vi.advanceTimersByTimeAsync(REFRESH_KEY_CHECK_MS);
+
+    expect(stored()).toEqual(expected);
   });
 });
 

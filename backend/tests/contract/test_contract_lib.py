@@ -250,6 +250,12 @@ def test_modulfreigabe_hat_ausnahme_fuer_bedingte_bestaetigung():
     assert cl.is_excepted(change, cl.load_exceptions())
 
 
+@pytest.mark.parametrize("route", ["refresh", "logout"])
+def test_zweiter_wert_der_web_anmeldung_hat_eine_ausnahme(route):
+    change = cl.Break(f"/api/v1/auth/{route}", "POST", "api_verhalten_geaendert", "refresh_key")
+    assert cl.is_excepted(change, cl.load_exceptions())
+
+
 def test_ausnahmeliste_validierung(tmp_path):
     f = tmp_path / "e.toml"
     f.write_text('[[ausnahmen]]\npfad = "/x"\nmethode = "GET"\nart = "endpunkt_entfernt"\nbegruendung = ""\n')

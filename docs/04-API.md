@@ -90,7 +90,9 @@ GET  /api/v1/branding/custom.css → das eigene CSS der Admins als `text/css` (l
                                    gespeicherter Wert, der die Prüfung nicht besteht, wird nicht ausgeliefert (leere
                                    Antwort); geprüft wird je Wert nur einmal.
 POST /api/v1/auth/login          → {username, password}
-                                   → 200 {access_token, expires_in, refresh_token?, user}
+                                   → 200 {access_token, expires_in, refresh_token?, refresh_key?, user}
+                                   (`refresh_token` nur bei `client_type` `android` und `cli`, `refresh_key` nur
+                                   bei `web`, siehe „Zweiter Wert der Web-Anmeldung“ unten)
                                    → 202 {mfa_required: true, mfa_token}
                                    → 401 „Ungültiger Benutzername oder Passwort.“, auch bei deaktiviertem Konto
                                    und zu langer Eingabe (Name über 64, Passwort über 1024 Zeichen). An der
@@ -195,14 +197,19 @@ PUT/POST/DELETE /api/v1/auth/bootstrap/restore/…, POST /api/v1/auth/bootstrap/
                                    NUR mit dem Einrichtungscode im Kopf `X-Setup-Code` – bei JEDEM Aufruf,
                                    geprüft **vor** dem Lesen des Bodys, gedrosselt wie `POST /auth/bootstrap`
                                    (403 falsch/fehlt, 429 zu oft; gleiche Zähler je IP und über alle Adressen).
-POST /api/v1/auth/refresh        → neuer Access-Token (+ rotierter Refresh-Token; in den 30 s nach
+POST /api/v1/auth/refresh        → {refresh_token?, refresh_key?, previous_session_id?}
+                                   → neuer Access-Token (+ rotierter Refresh-Token; in den 30 s nach
                                    einer Rotation liefert derselbe alte Token nur einen Access-Token,
                                    ohne Cookie und ohne `refresh_token` im Body; kommt er danach noch
                                    einmal, auch nach seinem Ablauf, gilt er als Kopie: 401, die
                                    Anmeldung am Ende seiner Kette endet, Protokoll `auth.refresh_reused`);
                                    429 mit `Retry-After` bei zu vielen Erneuerungen je Konto oder zu vielen
-                                   ungültigen Tokens je Adresse (erfolgreiche zählen nur je Konto)
-POST /api/v1/auth/logout         → Refresh-Token widerrufen (bei Web: den des Cookies) und das Cookie löschen
+                                   ungültigen Tokens je Adresse (erfolgreiche zählen nur je Konto).
+                                   Eine Web-Anmeldung braucht dazu `refresh_key`: Fehlt er oder stimmt er nicht,
+                                   401, und die Anmeldung bleibt unverändert
+POST /api/v1/auth/logout         → {refresh_token?, refresh_key?}
+                                   → Refresh-Token widerrufen (bei Web: den des Cookies, nur mit passendem
+                                   `refresh_key`) und das Cookie löschen; die Antwort ist immer 204
 GET  /api/v1/capabilities        → was dieser Server kann
 GET  /api/v1/einrichtung/{token} → das Einrichtungsskript für den kurzen Einrichtungsbefehl als `text/plain`
                                    (genau `one_liner` aus `GET /hosts/{id}/credentials/{cid}/setup` mit Zeilenende).
@@ -218,7 +225,7 @@ Routen von Erweiterungen (`/api/v1/ext/<id>/…`) gehören nicht dazu: Sie verla
 eine Erweiterung bietet sie mit der Berechtigung `api.public` ausdrücklich ohne an
 ([02 §2](02-EXTENSION-API.md#routen-und-anmeldung)).
 
-Web erhält den Refresh-Token als `HttpOnly; Secure; SameSite=Strict`-Cookie und **nicht**
+Web erhält den Refresh-Token als `HttpOnly; SameSite=Strict`-Cookie (über HTTPS mit `Secure`) und **nicht**
 im Body. Android erhält ihn im Body und legt ihn in `flutter_secure_storage`. Der
 Access-Token-Pfad ist für beide identisch — das ist der Kern der „eine API"-Zusage.
 
@@ -243,6 +250,26 @@ Token; in der Gnadenfrist (siehe oben) gibt es keinen neuen Token, dann kommt **
 nichts gelöscht. Abmelden widerruft den Token des Cookies und löscht es mit denselben Attributen. Ein `refresh_token` im
 Body (Android/CLI) gilt allein, das Cookie wird dann nicht gelesen. Das alte Cookie `lattice_refresh` liest und schreibt
 Nodvard Deck seit 0.12 nicht mehr; wer bis dahin nur dieses hatte, meldet sich einmal neu an.
+
+**Zweiter Wert der Web-Anmeldung.** Ein Cookie gilt für einen Rechnernamen mit allen seinen Ports. Damit das Cookie allein
+nicht genügt, enthält die Antwort auf `POST /auth/login` und `POST /auth/mfa` bei `client_type` `web` zusätzlich
+`refresh_key`. Die Oberfläche hält ihn im `localStorage` (getrennt nach Schema, Name und Port) und schickt ihn bei
+`POST /auth/refresh` und `POST /auth/logout` im Body mit. Der Server speichert keinen der beiden Werte, sondern in
+`refresh_tokens.token_hash` einen Hash über beide zusammen; gefunden wird eine Web-Anmeldung damit nur mit beiden. Der
+zweite Wert bleibt bei jeder Erneuerung gleich, damit mehrere Tabs dieselbe Anmeldung nutzen können, und steht deshalb in
+der Antwort auf `/auth/refresh` nicht noch einmal. Ob er nötig ist, entscheidet die gespeicherte Art der Anmeldung, nicht
+der Weg des Tokens (Cookie oder Body): Nur `android` und `cli` kommen ohne ihn aus.
+Neben dem aktuellen Wert hält die Oberfläche den der Anmeldung davor. Melden sich zwei Tabs fast gleichzeitig an, kann das
+gemeinsame Cookie nämlich zur anderen Anmeldung gehören. Antwortet `/auth/refresh` auf den aktuellen Wert mit 401, versucht
+sie es genau einmal mit dem anderen; Abmelden entfernt beide.
+Wer dieselbe Installation unter einem Rechnernamen auf zwei Ports öffnet, hat je Port einen eigenen zweiten Wert, aber nur
+ein gemeinsames Cookie: Die Anmeldung auf dem einen Port beendet die auf dem anderen, sobald diese sich verlängern will.
+Ohne passenden Wert ändert sich nichts: `/auth/refresh` antwortet 401, `/auth/logout` löscht nur das Cookie. Ein eigener
+Client mit `client_type` `web` muss den Wert speichern; für Skripte ist `cli` der einfachere Weg. Web-Anmeldungen aus
+älteren Versionen haben keinen solchen Wert und gelten nicht mehr. Der erste Start nach dem Update hält seinen Zeitpunkt
+fest (`auth.web_key_since`) und widerruft einmalig alle Web-Anmeldungen von davor (Merker `auth.old_web_logins_ended`; beide
+stehen in den Einstellungen, nicht in `GET /settings`). Kommt später noch das Cookie einer solchen alten Anmeldung, etwa
+nach einem Rückwechsel auf eine ältere Version, widerrufen `/auth/refresh` und `/auth/logout` genau diese eine.
 
 `capabilities` listet aktivierte Extensions, verfügbare View-Typen, API-Version und
 Feature-Flags. Die Android-App fragt das beim Verbinden ab und blendet aus, was der
@@ -2806,6 +2833,8 @@ Für `PUT /settings/security.deny_patterns` und `PUT /settings/system.trusted_pr
 `PUT /system/backups/key` kommt bei eingeschalteter Zwei-Faktor-Anmeldung der App-Code zum bisherigen Passwort
 hinzu. Die Bestätigungsfelder bleiben im Schema optional. Ältere Clients mit einem gültigen Wert erhalten ohne
 die erforderliche Bestätigung `403` (siehe „Einstellungen“ und „System und Sicherungen“ in §3).
+`POST /auth/refresh` und `POST /auth/logout` verlangen bei Web-Anmeldungen `refresh_key` aus der Antwort der Anmeldung
+(siehe §2). Das Feld bleibt im Schema optional, `android` und `cli` brauchen es nicht.
 Ebenso brauchen alle Wege, die ein schon gespeichertes Geheimnis ersetzen oder löschen, `current_password` und bei
 Zwei-Faktor `totp_code`: `PUT /secrets/{id}/value`, `DELETE /secrets/{id}`, `PUT`/`DELETE /extensions/{id}/secrets`,
 `PUT /extensions/{id}/settings` (wenn die Änderung Zugangsdaten löscht), `DELETE /hosts/{id}/credentials/{cid}`,

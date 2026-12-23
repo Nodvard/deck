@@ -52,7 +52,13 @@ from .core.ssh import SshError
 from .db.session import get_engine, session_scope
 from .ext.context import CallerPermissionDenied, OutboundLocalDenied
 from .services import update_helper
-from .services.auth import ensure_builtin_roles, prepare_setup_code, restore_code_limits
+from .services.auth import (
+    end_old_web_logins,
+    ensure_builtin_roles,
+    prepare_setup_code,
+    restore_code_limits,
+    web_key_since,
+)
 from .services.extensions import discover_and_sync, dispatch_removal_notices, load_enabled_from_registry
 from .services.jobs import mark_interrupted_on_boot
 from .services.restore import record_result as record_restore_result
@@ -295,6 +301,23 @@ async def _restore_code_limits() -> None:
         _boot_logger.info("code_limits_restored entries=%d", restored)
 
 
+async def _end_old_web_logins() -> None:
+    # Scheitert das, fehlt auch der Merker, und der nächste Start holt es nach. Abgelehnt werden die alten Anmeldungen
+    # unabhängig davon.
+    try:
+        # Eigene Transaktion: Scheitert erst der Widerruf, bleibt der Zeitpunkt stehen.
+        async with session_scope() as session:
+            since = await web_key_since(session)
+        async with session_scope() as session:
+            ended = await end_old_web_logins(session, created_before=since)
+    except Exception as exc:  # noqa: BLE001 - nie ein Grund, nicht zu starten
+        first_line = next(iter(str(exc).splitlines()), "")[:200]
+        _boot_logger.warning("old_web_logins_end_failed error=%s: %s", type(exc).__name__, first_line)
+        return
+    if ended:
+        _boot_logger.info("old_web_logins_ended count=%d", ended)
+
+
 async def _record_pelican_result(settings) -> None:
     # Scheitert das, etwa an einer kurz gesperrten Datenbank, bleibt der Neustartauftrag stehen, und der nächste Abruf
     # von `GET /system/updates` hält das Ergebnis fest. Eine Zeile ohne Traceback wie bei `_restore_code_limits`.
@@ -367,6 +390,8 @@ async def _lifespan_body(app: FastAPI, *, boot_lock_occupied: bool):
 
     # Die Grenzen für falsche Zwei-Faktor-Codes gelten über einen Neustart hinweg (vor der ersten Anfrage).
     await _restore_code_limits()
+
+    await _end_old_web_logins()
 
     # Ergebnis einer Wiederherstellung (von `nodvard_deck.boot` vor dem Start geschrieben) ins Audit-Protokoll
     # der jetzt gültigen Datenbank eintragen und Aufgegebenes in restore/ wegräumen.

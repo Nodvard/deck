@@ -61,7 +61,7 @@ def upgrade() -> None:
         return
 
     if context.dialect.name == "sqlite":
-        if not connection.scalar(sa.text(f"SELECT {SQLITE_SCHEMA_OK}")):
+        if not connection.scalar(sa.select(sa.literal_column(SQLITE_SCHEMA_OK))):
             raise RuntimeError(SCHEMA_ERROR)
         return
 

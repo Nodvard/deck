@@ -289,6 +289,8 @@ proxy limits trust to that host (section 6).
   every address in that network counts as a proxy when Deck reads the chain.
 - The sign-in cookie gets `Secure` automatically as soon as the request came over HTTPS. The environment variable
   `NODVARD_DECK_COOKIE_SECURE` (`true`/`false`) still forces it if you need that.
+- If other web services run on the same machine, it is best to give Nodvard Deck a name of its own (for example
+  `deck.example.org`) or an address of its own. Browsers separate cookies by host name, not by port.
 - Over HTTPS, Nodvard Deck sends `Strict-Transport-Security`. The browser remembers it for one year for the host
   name, whatever the port. If other services run under the same name over plain http (for example Deck at
   `https://name:8443` and another service at `http://name:8081`), the browser can no longer reach them afterwards.

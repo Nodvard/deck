@@ -195,11 +195,13 @@ async def test_token_is_bound_to_server_credential_and_key(client, db_session):
 
 @pytest.mark.asyncio
 async def test_token_ends_with_the_login_that_showed_the_command(client):
-    token = await _bootstrap_owner(client)
-    _, _, body = await _shown(client, token)
+    await _bootstrap_owner(client)
+    login = await client.post("/api/v1/auth/login", json={"username": "owner1", "password": "correct-horse-battery"})
+    _, _, body = await _shown(client, login.json()["access_token"])
     _, link_token, _ = _parts(body["short_command"])
     assert (await client.get(f"/api/v1/einrichtung/{link_token}")).status_code == 200
-    assert (await client.post("/api/v1/auth/logout", json={})).status_code == 204
+    left = await client.post("/api/v1/auth/logout", json={"refresh_key": login.json()["refresh_key"]})
+    assert left.status_code == 204
     assert (await client.get(f"/api/v1/einrichtung/{link_token}")).status_code == 404
 
 

@@ -87,6 +87,13 @@ def _file_state(entry: dict[str, Any] | None) -> dict[str, str] | None:
     return {field: entry[field] for field in ("sha256", "mode", "owner")} if entry is not None else None
 
 
+def _public_detail(detail: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Kopie ohne den Dateistand: Den braucht nur der Server beim Sammelbestätigen."""
+    if not detail or "changes" not in detail:
+        return detail
+    return {**detail, "changes": [{k: v for k, v in change.items() if k != "file_state"} for change in detail["changes"]]}
+
+
 def guard_as_root(watch_files: list[str] | None) -> str:
     """Abfrage für Einbruchschutz und Datei-Wächter, als root, wenn das geht: über das Hilfsskript, sonst direkt."""
     return av.via_helper(
@@ -118,7 +125,7 @@ def event_out(r: SecurityEventRecord) -> dict[str, Any]:
 
     return {
         "id": r.id, "host_id": r.host_id, "host_name": r.host_name, "kind": r.kind, "kind_label": EVENT_LABEL.get(r.kind, r.kind),
-        "severity": r.severity, "title": r.title, "detail": r.detail, "acknowledged": r.acknowledged, "created_at": _ts(r.created_at),
+        "severity": r.severity, "title": r.title, "detail": _public_detail(r.detail), "acknowledged": r.acknowledged, "created_at": _ts(r.created_at),
     }
 
 
@@ -475,7 +482,7 @@ class Guard:
             for ev in events:
                 await self._ctx.audit.log(
                     action=f"{EXT_ID}.guard_{ev['kind']}", outcome="success", target_type="host", target_id=host.id,
-                    reason=ev["title"][:500], detail=ev["detail"], correlation_id=ev["id"],
+                    reason=ev["title"][:500], detail=_public_detail(ev["detail"]), correlation_id=ev["id"],
                 )
         return events
 

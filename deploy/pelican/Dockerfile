@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Der Release-Bau übergibt den Digest des Deck-Abbilds, ein Bau aus dem Checkout nodvard-deck:pelican-base
 # (docs/19-PELICAN.md). Die Vorgabe hebt scripts/release.py mit jeder Version an.
-ARG BASIS=ghcr.io/nodvard/deck:0.16.1
+ARG BASIS=ghcr.io/nodvard/deck:0.16.2
 FROM ${BASIS}
 
 LABEL org.opencontainers.image.url="https://nodvard.com" \

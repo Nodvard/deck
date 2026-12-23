@@ -2,7 +2,7 @@
 # Schnellstart: https://github.com/nodvard/dock/blob/main/README.md#loslegen
 # Quick start: https://github.com/nodvard/dock/blob/main/README.en.md#getting-started
 #   1. Für eine Installation per Tag diese Vorlage in einen leeren Ordner laden:
-#        curl -fsSL -o compose.yml https://raw.githubusercontent.com/nodvard/deck/v0.16.1/deploy/nodvard-dock/compose.yml
+#        curl -fsSL -o compose.yml https://raw.githubusercontent.com/nodvard/deck/v0.16.2/deploy/nodvard-dock/compose.yml
 #   2. In diesem Ordner:  docker compose up -d
 #   3. Über das Netz einen Reverse-Proxy mit HTTPS oder einen SSH-Tunnel verwenden:
 #        ssh -N -L 127.0.0.1:8080:127.0.0.1:8080 BENUTZER@SERVER
@@ -22,7 +22,7 @@ name: nodvard-dock
 
 services:
   nodvard-dock:
-    image: ghcr.io/nodvard/dock:${NODVARD_DOCK_VERSION:-0.16.1}
+    image: ghcr.io/nodvard/dock:${NODVARD_DOCK_VERSION:-0.16.2}
     restart: unless-stopped
     user: "1000:1000"
     read_only: true

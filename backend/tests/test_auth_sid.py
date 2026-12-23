@@ -32,6 +32,13 @@ async def _login(client, **extra) -> str:
     return r.json()["access_token"]
 
 
+async def _web_login(client) -> tuple[str, dict]:
+    """Access-Token und der Body, mit dem die Oberfläche das Cookie einlöst."""
+    r = await client.post("/api/v1/auth/login", json={"username": "nico", "password": PASSWORD})
+    assert r.status_code == 200, r.text
+    return r.json()["access_token"], {"refresh_key": r.json()["refresh_key"]}
+
+
 async def _me(client, token: str) -> int:
     return (await client.get("/api/v1/me", headers={"Authorization": f"Bearer {token}"})).status_code
 
@@ -65,43 +72,43 @@ async def _app_login(client) -> dict:
 @pytest.mark.asyncio
 async def test_logout_ends_the_access_token_at_once(client):
     await _bootstrap(client)
-    token = await _login(client)
+    token, key = await _web_login(client)
     assert await _me(client, token) == 200
 
-    assert (await client.post("/api/v1/auth/logout", json={})).status_code == 204
+    assert (await client.post("/api/v1/auth/logout", json=key)).status_code == 204
     assert await _me(client, token) == 401
 
 
 @pytest.mark.asyncio
 async def test_rotation_in_another_tab_keeps_the_older_access_token(client):
     await _bootstrap(client)
-    older = await _login(client)
-    rotated = await client.post("/api/v1/auth/refresh", json={})
+    older, key = await _web_login(client)
+    rotated = await client.post("/api/v1/auth/refresh", json=key)
     assert rotated.status_code == 200
 
     assert await _me(client, older) == 200
     assert await _me(client, rotated.json()["access_token"]) == 200
     # Abmelden am Ende der Kette beendet auch das ältere Token.
-    assert (await client.post("/api/v1/auth/logout", json={})).status_code == 204
+    assert (await client.post("/api/v1/auth/logout", json=key)).status_code == 204
     assert await _me(client, older) == 401
 
 
 @pytest.mark.asyncio
 async def test_refresh_checks_continuity_of_the_previous_session(client, test_settings):
     await _bootstrap(client)
-    older = await _login(client)
+    older, key = await _web_login(client)
     previous = {"previous_session_id": _sid(test_settings, older)}
-    unbound = await client.post("/api/v1/auth/refresh", json={})
+    unbound = await client.post("/api/v1/auth/refresh", json=key)
     assert unbound.status_code == 200
     assert "same_session" not in unbound.json()
-    renewed = await client.post("/api/v1/auth/refresh", json=previous)
+    renewed = await client.post("/api/v1/auth/refresh", json={**previous, **key})
     assert renewed.status_code == 200
     assert renewed.json()["same_session"] is True
 
-    assert (await client.post("/api/v1/auth/logout", json={})).status_code == 204
+    assert (await client.post("/api/v1/auth/logout", json=key)).status_code == 204
     assert await _me(client, older) == 401
-    await _login(client)
-    renewed = await client.post("/api/v1/auth/refresh", json=previous)
+    _, key = await _web_login(client)
+    renewed = await client.post("/api/v1/auth/refresh", json={**previous, **key})
     assert renewed.status_code == 200
     assert renewed.json()["user"]["username"] == "nico"
     assert renewed.json()["same_session"] is False
@@ -263,9 +270,9 @@ async def test_logout_never_ends_a_login_of_another_account(client, db_session, 
 async def test_password_change_from_an_older_tab_keeps_both_tabs(client):
     await _bootstrap(client)
     login = await client.post("/api/v1/auth/login", json={"username": "nico", "password": PASSWORD})
-    older = login.json()["access_token"]
+    older, key = login.json()["access_token"], {"refresh_key": login.json()["refresh_key"]}
     old_cookie = login.cookies["nodvard_deck_refresh"]
-    rotated = await client.post("/api/v1/auth/refresh", json={})
+    rotated = await client.post("/api/v1/auth/refresh", json=key)
     current_cookie = rotated.cookies["nodvard_deck_refresh"]
 
     r = await client.post(
@@ -277,10 +284,10 @@ async def test_password_change_from_an_older_tab_keeps_both_tabs(client):
     assert await _me(client, older) == 200
     assert await _me(client, rotated.json()["access_token"]) == 200
     _browser_holds(client, current_cookie)
-    assert (await client.post("/api/v1/auth/refresh", json={})).status_code == 200
+    assert (await client.post("/api/v1/auth/refresh", json=key)).status_code == 200
     # Die Gnadenfrist des alten Refresh-Tokens ist trotzdem vorbei.
     _browser_holds(client, old_cookie)
-    assert (await client.post("/api/v1/auth/refresh", json={})).status_code == 401
+    assert (await client.post("/api/v1/auth/refresh", json=key)).status_code == 401
 
 
 @pytest.mark.asyncio
@@ -346,11 +353,11 @@ async def test_reactivated_account_needs_a_new_login(client):
 @pytest.mark.asyncio
 async def test_access_token_without_sid_needs_a_live_login(client, test_settings):
     user_id = await _bootstrap(client)
-    await _login(client)
+    _, key = await _web_login(client)
     old_style = _token(test_settings, user_id)
     assert await _me(client, old_style) == 200
 
-    assert (await client.post("/api/v1/auth/logout", json={})).status_code == 204
+    assert (await client.post("/api/v1/auth/logout", json=key)).status_code == 204
     assert await _me(client, old_style) == 401
 
 
@@ -390,6 +397,7 @@ def _chain(user_id: str, renewals: int, name: str) -> list[RefreshToken]:
             id=new_id(),
             user_id=user_id,
             token_hash=security.hash_opaque_token(f"{name}-{i}"),
+            client_type="android",
             expires_at=now + timedelta(days=1),
         )
         for i in range(renewals + 1)

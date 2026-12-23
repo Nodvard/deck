@@ -55,7 +55,7 @@ Vergleich. Auswertung in `core/rbac.py`, reine Funktionen, ohne DB testbar.
 | Spalte | Anmerkung |
 |---|---|
 | id, user_id | |
-| token_hash | SHA-256 des opaken Werts; der Wert selbst wird nie gespeichert |
+| token_hash | SHA-256 des opaken Werts, bei `web` der Hash über Cookie-Wert und zweiten Wert zusammen; der Wert selbst wird nie gespeichert |
 | client_type | `web` \| `android` \| `cli` — steuert Cookie vs. Bearer |
 | device_name, user_agent, ip | für „Aktive Sitzungen" in den Einstellungen |
 | expires_at, revoked_at, last_used_at | |

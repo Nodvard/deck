@@ -518,7 +518,7 @@ async def test_new_environment_names_keep_proxy_session_protection(client, test_
             assert _is_secure(login.headers["set-cookie"])
             assert login.headers["strict-transport-security"] == "max-age=31536000"
             refresh = await proxy.post(
-                "https://test/api/v1/auth/refresh", json={},
+                "https://test/api/v1/auth/refresh", json={"refresh_key": login.json()["refresh_key"]},
                 headers={"X-Forwarded-Proto": "https", "X-Forwarded-For": "192.168.2.40"},
             )
             assert refresh.status_code == 200

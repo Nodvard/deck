@@ -1,7 +1,7 @@
 {
   "name": "nodvard-deck-frontend",
   "private": true,
-  "version": "0.16.1",
+  "version": "0.16.2",
   "license": "PolyForm-Noncommercial-1.0.0",
   "type": "module",
   "scripts": {
@@ -13,6 +13,7 @@
     "test": "vitest run",
     "test:mobile": "node ../scripts/test_mobile_cards.mjs",
     "test:csp": "node ../scripts/test_csp_browser.mjs",
+    "test:login-ports": "node ../scripts/test_login_ports_browser.mjs",
     "test:csp:install": "playwright install chromium",
     "test:extensions": "vitest run -c vitest.extensions.config.ts"
   },

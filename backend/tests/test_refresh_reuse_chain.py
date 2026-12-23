@@ -39,10 +39,9 @@ async def _me(client, access: str) -> int:
     return (await client.get("/api/v1/me", headers={"Authorization": f"Bearer {access}"})).status_code
 
 
-async def _age(db_session, raw: str, seconds: int = 31) -> None:
-    row = (
-        await db_session.execute(select(RefreshToken).where(RefreshToken.token_hash == security.hash_opaque_token(raw)))
-    ).scalar_one()
+async def _age(db_session, raw: str, seconds: int = 31, *, refresh_key: str | None = None) -> None:
+    stored = auth_service._web_token_hash(raw, refresh_key) if refresh_key else security.hash_opaque_token(raw)
+    row = (await db_session.execute(select(RefreshToken).where(RefreshToken.token_hash == stored))).scalar_one()
     row.revoked_at = row.revoked_at - timedelta(seconds=seconds)
     await db_session.flush()
 
@@ -155,11 +154,12 @@ async def test_copied_cookie_turned_further_ends_with_the_owners_change(client, 
     login = await client.post("/api/v1/auth/login", json={"username": "nico", "password": PASSWORD})
     owner_access = login.json()["access_token"]
     owner_cookie = login.cookies[COOKIE]
-    copied = await client.post("/api/v1/auth/refresh", json={})
+    key = {"refresh_key": login.json()["refresh_key"]}
+    copied = await client.post("/api/v1/auth/refresh", json=key)
     assert copied.status_code == 200
     thief_cookie = copied.cookies[COOKIE]
     thief_access = copied.json()["access_token"]
-    await _age(db_session, owner_cookie)
+    await _age(db_session, owner_cookie, **key)
 
     headers = {"Authorization": f"Bearer {owner_access}"}
     if route == "password":
@@ -171,10 +171,10 @@ async def test_copied_cookie_turned_further_ends_with_the_owners_change(client, 
     assert r.status_code == 204, r.text
 
     client.cookies.set(COOKIE, owner_cookie)
-    assert (await client.post("/api/v1/auth/refresh", json={})).status_code == 401
+    assert (await client.post("/api/v1/auth/refresh", json=key)).status_code == 401
 
     client.cookies.set(COOKIE, thief_cookie)
-    assert (await client.post("/api/v1/auth/refresh", json={})).status_code == 401
+    assert (await client.post("/api/v1/auth/refresh", json=key)).status_code == 401
     assert await _me(client, thief_access) == 401
 
 
@@ -276,8 +276,9 @@ async def test_cookie_turned_twice_ends_with_the_owners_change_within_grace(clie
     login = await client.post("/api/v1/auth/login", json={"username": "nico", "password": PASSWORD})
     owner_access = login.json()["access_token"]
     owner_cookie = login.cookies[COOKIE]
-    assert (await client.post("/api/v1/auth/refresh", json={})).status_code == 200
-    copied = await client.post("/api/v1/auth/refresh", json={})
+    key = {"refresh_key": login.json()["refresh_key"]}
+    assert (await client.post("/api/v1/auth/refresh", json=key)).status_code == 200
+    copied = await client.post("/api/v1/auth/refresh", json=key)
     assert copied.status_code == 200
     thief_cookie = copied.cookies[COOKIE]
     thief_access = copied.json()["access_token"]
@@ -292,10 +293,10 @@ async def test_cookie_turned_twice_ends_with_the_owners_change_within_grace(clie
     assert r.status_code == 204, r.text
 
     client.cookies.set(COOKIE, owner_cookie)
-    assert (await client.post("/api/v1/auth/refresh", json={})).status_code == 401
+    assert (await client.post("/api/v1/auth/refresh", json=key)).status_code == 401
 
     client.cookies.set(COOKIE, thief_cookie)
-    assert (await client.post("/api/v1/auth/refresh", json={})).status_code == 401
+    assert (await client.post("/api/v1/auth/refresh", json=key)).status_code == 401
     assert await _me(client, thief_access) == 401
     [entry] = await _reuse_entries(db_session)
     assert entry.detail == {"signed_out_sessions": 1}

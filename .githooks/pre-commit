@@ -6,14 +6,18 @@
 # frontend/src/**` aendert, kann kein veraltetes `dist/index.js` mehr enthalten,
 # weil dieser Hook es vorher selbst neu baut und dem Commit hinzufuegt.
 #
-# Einmalige Einrichtung pro Klon (macht `git commit` NICHT automatisch scharf --
-# Git fuehrt Hooks nur aus .git/hooks/, nicht aus einem versionierten Ordner):
-#   git config core.hooksPath .githooks
-# (CONTRIBUTING.md dokumentiert das als Setup-Schritt.)
+# Hook und Prüfer nach Durchsicht gemeinsam installieren (docs/CODEQUALITAET.md).
 set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
+
+checker="$(git rev-parse --git-common-dir)/deck-hooks/check_code_quality.mjs"
+if [ ! -f "$checker" ]; then
+  echo "pre-commit: Prüfer fehlt. Bitte Hook und Prüfer nach docs/CODEQUALITAET.md installieren." >&2
+  exit 2
+fi
+node --input-type=module - --staged < "$checker"
 
 staged_ext_frontend_files="$(git diff --cached --name-only --diff-filter=ACM -- 'extensions/*/frontend/src/*' || true)"
 
