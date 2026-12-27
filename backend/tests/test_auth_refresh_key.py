@@ -232,6 +232,63 @@ async def test_logout_with_the_key(client, db_session, way, state):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("state", STATES)
+@pytest.mark.parametrize("way", WAYS)
+async def test_logout_finds_the_login_of_the_cookie_with_the_previous_key(client, db_session, way, state):
+    # Zwei Tabs haben sich fast gleichzeitig angemeldet: Das Cookie gehört zur ersten Anmeldung, der aktuelle Wert zur
+    # zweiten.
+    await _bootstrap(client)
+    raw, key = await _login(client)
+    other, other_key = await _login(client)
+    await _put_in_state(client, db_session, state, raw, key)
+
+    r = await _send(client, "logout", way, raw, {"refresh_key": other_key, "previous_refresh_key": key})
+
+    assert r.status_code == 204, r.text
+    assert await _live(db_session) == 1
+    assert (await _row(db_session, other, other_key)).revoked_at is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("current", "previous"), [
+    ("fehlt", "falsch"), ("falsch", "andere Anmeldung"), ("andere Anmeldung", "der Token selbst"), ("leer", "Surrogat"),
+])
+@pytest.mark.parametrize("state", STATES)
+@pytest.mark.parametrize("way", WAYS)
+async def test_logout_with_two_wrong_keys_ends_nothing(client, db_session, way, state, current, previous):
+    await _bootstrap(client)
+    raw, key = await _login(client)
+    _, other_key = await _login(client)
+    await _put_in_state(client, db_session, state, raw, key)
+    before = await _stored(db_session)
+    sent = _sent(current, raw, key, other_key)
+    sent["previous_refresh_key"] = _sent(previous, raw, key, other_key)["refresh_key"]
+
+    r = await _send(client, "logout", way, raw, sent)
+
+    assert r.status_code == 204, r.text
+    assert await _stored(db_session) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize("client_type", ["android", "cli"])
+@pytest.mark.parametrize("extra", [
+    {"previous_refresh_key": "überflüssig"},
+    {"refresh_key": "überflüssig", "previous_refresh_key": "auch überflüssig"},
+])
+async def test_app_and_cli_log_out_as_before_even_with_a_previous_key(client, db_session, client_type, way, extra):
+    await _bootstrap(client)
+    raw, _ = await _login(client, client_type)
+    other, _ = await _login(client, client_type)
+
+    assert (await _send(client, "logout", way, raw, extra)).status_code == 204
+
+    assert (await _row(db_session, raw, None)).revoked_at is not None
+    assert (await _row(db_session, other, None)).revoked_at is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("way", WAYS)
 @pytest.mark.parametrize("client_type", ["android", "cli"])
 @pytest.mark.parametrize("extra", [{}, {"refresh_key": "überflüssig"}])
@@ -387,7 +444,8 @@ async def test_old_web_logins_end_exactly_once(client, db_session):
 @pytest.mark.parametrize("zone", ["UTC", "Pacific/Auckland", "America/Los_Angeles"])
 async def test_the_old_web_logins_are_compared_in_utc(client, db_session, monkeypatch, zone):
     monkeypatch.setenv("TZ", zone)
-    time.tzset()
+    if hasattr(time, "tzset"):
+        time.tzset()
     await _bootstrap(client)
     app, _ = await _login(client, "android")
     user_id = (await _row(db_session, app, None)).user_id

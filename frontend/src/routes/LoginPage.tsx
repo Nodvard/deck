@@ -25,7 +25,7 @@ const FEATURES = [
 const UNREACHABLE = "Server nicht erreichbar, bitte gleich noch einmal versuchen.";
 
 const inputClass =
-  "w-full rounded-lg border border-white/10 bg-black/30 py-2.5 pl-10 pr-3 text-sm text-white placeholder:text-white/30 transition";
+  "w-full rounded-lg border border-white/10 bg-black/30 py-2.5 pl-10 text-sm text-white placeholder:text-white/30 transition";
 
 export function LoginPage() {
   const status = useAuthStore((s) => s.status);
@@ -50,6 +50,10 @@ export function LoginPage() {
   const [missingFields, setMissingFields] = useState({ username: false, password: false });
   const usernameRef = useRef<HTMLInputElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (error && !mfaToken && !pending) passwordRef.current?.focus();
+  }, [error, mfaToken, pending]);
 
   useEffect(() => {
     fetch("/api/v1/auth/bootstrap")
@@ -86,7 +90,10 @@ export function LoginPage() {
     setPending(true);
     try {
       const result = await login(username.trim().toLowerCase(), password);
-      if (!result.ok && "error" in result) setError(result.error);
+      if (!result.ok && "error" in result) {
+        setError(result.error);
+        setPassword("");
+      }
     } catch {
       // fetch wirft ohne Antwort (z. B. Container startet nach einem Deploy neu) --
       // sonst bliebe der Knopf für immer auf "Bitte warten …".
@@ -105,7 +112,10 @@ export function LoginPage() {
       if (!result.ok) setError(result.error);
       // Zu viele falsche Codes: der Store ist schon zurück beim Passwort-Schritt,
       // der Hinweis bleibt dort stehen, der alte Code soll nicht wieder auftauchen.
-      if (!useAuthStore.getState().mfaToken) setCode("");
+      if (!useAuthStore.getState().mfaToken) {
+        setCode("");
+        if (!result.ok) setPassword("");
+      }
     } catch {
       setError(UNREACHABLE);
     } finally {
@@ -194,7 +204,7 @@ export function LoginPage() {
                         onChange={(e) => { setCode(e.target.value.toUpperCase()); setError(null); }}
                         aria-invalid={Boolean(error)}
                         aria-describedby={error ? "mfa-error" : undefined}
-                        className={`${inputClass} font-mono tracking-widest`}
+                        className={`${inputClass} pr-3 font-mono tracking-widest`}
                       />
                     ) : (
                       <input
@@ -208,7 +218,7 @@ export function LoginPage() {
                         onChange={(e) => { setCode(e.target.value); setError(null); }}
                         aria-invalid={Boolean(error)}
                         aria-describedby={error ? "mfa-error" : undefined}
-                        className={`${inputClass} font-mono tracking-[0.3em]`}
+                        className={`${inputClass} pr-3 font-mono tracking-[0.3em]`}
                       />
                     )}
                   </span>
@@ -239,6 +249,7 @@ export function LoginPage() {
                     <input
                       id="login-username"
                       ref={usernameRef}
+                      readOnly={pending}
                       autoFocus
                       autoComplete="username"
                       autoCapitalize="none"
@@ -251,7 +262,7 @@ export function LoginPage() {
                       }}
                       aria-invalid={Boolean(usernameError || error)}
                       aria-describedby={usernameError ? "login-username-error" : error ? "login-error" : undefined}
-                      className={inputClass}
+                      className={`${inputClass} pr-3`}
                     />
                   </span>
                   {usernameError && <ErrorBox id="login-username-error" text={usernameError} />}
@@ -263,6 +274,7 @@ export function LoginPage() {
                     <input
                       id="login-password"
                       ref={passwordRef}
+                      readOnly={pending}
                       type={showPassword ? "text" : "password"}
                       autoComplete="current-password"
                       value={password}

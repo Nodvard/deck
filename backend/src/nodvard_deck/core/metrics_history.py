@@ -165,8 +165,8 @@ class MetricsStore:
     @staticmethod
     def _filesystem_metrics(db: sqlite3.Connection, table: str, host_id: str, since: int = 0) -> set[str]:
         return {name for (name,) in db.execute(
-            f"SELECT DISTINCT metric FROM {table} WHERE host_id = ? AND metric > ? AND metric < ? "
-            "AND ts >= ? AND length(CAST(metric AS BLOB)) <= ? ORDER BY metric LIMIT ?",
+            f"SELECT DISTINCT metric FROM {table} WHERE host_id = ? "  # nosec B608 - feste Tabellennamen
+            "AND metric > ? AND metric < ? AND ts >= ? AND length(CAST(metric AS BLOB)) <= ? ORDER BY metric LIMIT ?",
             (host_id, _ROOT_FS, _FS_TREE_END, since, _MAX_FS_NAME_BYTES, _MAX_EXTRA_FILESYSTEMS),
         )}
 
@@ -205,7 +205,10 @@ class MetricsStore:
                         replaceable = ((host_id, name) for last_seen, name in sorted(absent) if last_seen < ts)
                         replaced = list(islice(replaceable, len(new_names) - free))
                         for table in ("raw", "rollup"):
-                            db.executemany(f"DELETE FROM {table} WHERE host_id = ? AND metric = ?", replaced)
+                            db.executemany(
+                                f"DELETE FROM {table} WHERE host_id = ? AND metric = ?",  # nosec B608 - feste Tabellennamen
+                                replaced,
+                            )
                         free += len(replaced)
                     admitted = known.intersection(filesystems) | set(new_names[:free])
                     rows.extend((host_id, name, ts, filesystems[name]) for name in admitted)
@@ -282,7 +285,8 @@ class MetricsStore:
             filesystems = [_ROOT_FS, *self._filesystem_metrics(db, table, host_id, since)]
             placeholders = ", ".join("?" for _ in filesystems)
             rows = db.execute(
-                f"SELECT metric, ts - ts % ?, {stats} FROM {table} WHERE host_id = ? AND ts >= ? "
+                f"SELECT metric, ts - ts % ?, {stats} FROM {table} "  # nosec B608 - feste Bezeichner
+                "WHERE host_id = ? AND ts >= ? "
                 f"AND metric != 'ping_error' AND (metric < ? OR metric >= ? OR metric IN ({placeholders})) "
                 "GROUP BY metric, ts - ts % ?",
                 (step, host_id, since, _FS_PREFIX, _FS_END, *filesystems, step),

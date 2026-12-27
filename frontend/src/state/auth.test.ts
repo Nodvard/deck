@@ -598,7 +598,7 @@ describe("zweiter Wert der Anmeldung (refresh_key)", () => {
     expect(stored()).toEqual(["alt", "neu"]);
   });
 
-  it("jede Anmeldung rückt den bisherigen Wert nach hinten, Abmelden schickt den aktuellen und entfernt beide", async () => {
+  it("jede Anmeldung rückt den bisherigen Wert nach hinten, Abmelden schickt beide in einer Anfrage und entfernt sie", async () => {
     store(["wert-1", "wert-0"]);
     const sent = stubAuth({ login: signedIn("wert-2"), mfa: signedIn("wert-3") });
 
@@ -609,7 +609,9 @@ describe("zweiter Wert der Anmeldung (refresh_key)", () => {
     expect(stored()).toEqual(["wert-3", "wert-2"]);
     await useAuthStore.getState().logout();
 
-    expect(sent.at(-1)).toEqual({ route: "logout", body: { refresh_key: "wert-3" } });
+    expect(sent.filter(({ route }) => route === "logout")).toEqual([
+      { route: "logout", body: { refresh_key: "wert-3", previous_refresh_key: "wert-2" } },
+    ]);
     expect(stored()).toEqual([null, null]);
   });
 
@@ -673,6 +675,8 @@ describe("mehrere Tabs mit einem Cookie, ohne sicheren Kontext", () => {
     const browser = {
       cookie: "",
       sent: [] as string[],
+      /** Die Anmeldungen, die der Server beim Abmelden beendet hat. */
+      ended: [] as string[],
       /** Hält die nächste Antwort der Route auf: beim Login erst nach dem Cookie, beim Erneuern schon davor. */
       hold(route: "login" | "refresh") {
         let release!: () => void;
@@ -695,7 +699,13 @@ describe("mehrere Tabs mit einem Cookie, ohne sicheren Kontext", () => {
         };
         return answer;
       }
-      if (route === "logout") return new Response(null, { status: 204 });
+      if (route === "logout") {
+        // Wie der Server: Die Anmeldung des Cookies endet nur mit einem ihrer Werte, das Cookie ist danach immer weg.
+        const { refresh_key, previous_refresh_key } = JSON.parse(String(init?.body));
+        if ([refresh_key, previous_refresh_key].includes(browser.cookie)) browser.ended.push(browser.cookie);
+        browser.cookie = "";
+        return new Response(null, { status: 204 });
+      }
       const { refresh_key } = JSON.parse(String(init?.body));
       browser.sent.push(refresh_key);
       if (refresh_key !== browser.cookie) return new Response("{}", { status: 401 });
@@ -821,6 +831,35 @@ describe("mehrere Tabs mit einem Cookie, ohne sicheren Kontext", () => {
     await vi.advanceTimersByTimeAsync(REFRESH_KEY_CHECK_MS);
 
     expect(stored()).toEqual(expected);
+  });
+
+  it("meldet sich ein anderer Tab ab und wieder an, kommt der alte Wert nicht zurück", async () => {
+    stubBrowser();
+    const [tab, other] = [await openTab(), await openTab()];
+    await tab.login("nico", "geheim-123");
+    await other.logout();
+    await other.login("nico", "geheim-123");
+    expect(stored()).toEqual(["wert-2", null]);
+
+    await vi.advanceTimersByTimeAsync(REFRESH_KEY_CHECK_MS);
+
+    expect(stored()).toEqual(["wert-2", null]);
+  });
+
+  it("Abmelden beendet die Anmeldung des Cookies auch dann, wenn es zum vorigen Wert gehört", async () => {
+    const browser = stubBrowser();
+    const [tab, other] = [await openTab(), await openTab()];
+    const release = browser.hold("login");
+    const first = tab.login("nico", "geheim-123");
+    await other.login("nico", "geheim-123");
+    release();
+    await first;
+    expect([browser.cookie, ...stored()]).toEqual(["wert-2", "wert-1", "wert-2"]);
+
+    await tab.logout();
+
+    expect(browser.ended).toEqual(["wert-2"]);
+    expect(stored()).toEqual([null, null]);
   });
 });
 

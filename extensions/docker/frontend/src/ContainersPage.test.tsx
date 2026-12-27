@@ -15,11 +15,11 @@ const SERVICES = [
   { id: "h2:__error__", name: "⚠ docker-lxc", host: "docker-lxc", state: "error", status: "Nicht erreichbar: timeout", tone: "danger", url: null },
 ];
 
-function mockFetch() {
+function mockFetch(data = SERVICES) {
   return vi.fn(async (input: RequestInfo | URL) => {
     const url = typeof input === "string" ? input : input.toString();
     if (url.includes("/ext/docker/widgets/matrix")) {
-      return new Response(JSON.stringify({ data: SERVICES, meta: {} }), { status: 200 });
+      return new Response(JSON.stringify({ data, meta: {} }), { status: 200 });
     }
     throw new Error(`Unerwarteter Fetch in diesem Test: ${url}`);
   });
@@ -57,6 +57,14 @@ describe("ContainersPage", () => {
     await screen.findByText("nginx");
     expect(screen.getByText("Läuft seit 2 Stunden")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Öffnen" })).toHaveAttribute("href", "http://10.0.0.5:8080");
+  });
+
+  it("zeigt fehlende Portangaben nur beim betroffenen Container", async () => {
+    const worker = { ...SERVICES[1], ports_unknown: true };
+    vi.stubGlobal("fetch", mockFetch([SERVICES[0], worker]));
+    render(<ContainersPage />);
+    const notice = await screen.findByText("Ports unbekannt");
+    expect(notice.closest("tr")).toHaveTextContent("worker");
   });
 
   it("macht aus einer Adresse ohne http oder https keinen Link", async () => {

@@ -423,6 +423,7 @@ export function ScriptsPage(): JSX.Element {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [draft, setDraft] = useState<ScriptOut>(() => emptyDraft(hostFilter));
   const [isNew, setIsNew] = useState(true);
+  const [editorOpen, setEditorOpen] = useState(false);
   const [idTouched, setIdTouched] = useState(false);
   const [busy, setBusy] = useState(false);
   // Zählt die Läufe hoch: ein spätes Ergebnis eines längst abgelösten Laufs (oder nach Verlassen der Seite) überschreibt
@@ -430,6 +431,7 @@ export function ScriptsPage(): JSX.Element {
   const runSeq = useRef(0);
   useEffect(() => () => { runSeq.current += 1; }, []);
   const unmountSignal = useUnmountSignal();
+  const loadSeq = useRef(0);
   const [message, setMessage] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
   const [runs, setRuns] = useState<Listed<RunOut>>(NOTHING);
   const [executions, setExecutions] = useState<Listed<ExecutionOut>>(NOTHING);
@@ -469,6 +471,7 @@ export function ScriptsPage(): JSX.Element {
   }, []);
 
   const load = useCallback(() => {
+    const seq = ++loadSeq.current;
     setError(null);
     Promise.all([
       fetchJson<ScriptOut[]>("/ext/scripts/scripts"),
@@ -479,12 +482,15 @@ export function ScriptsPage(): JSX.Element {
       ),
     ])
       .then(([s, j]) => {
+        if (loadSeq.current !== seq) return;
         // Zusammen setzen: scheitert die Skriptliste, bleibt der alte Stand der Zeitpläne samt Fehler stehen.
         setScripts(s);
         setJobs(j.list);
         setJobsError(j.error);
       })
-      .catch((err: unknown) => setError(errorMessage(err)));
+      .catch((err: unknown) => {
+        if (loadSeq.current === seq) setError(errorMessage(err));
+      });
   }, []);
 
   const loadTargets = useCallback(() => {
@@ -503,6 +509,7 @@ export function ScriptsPage(): JSX.Element {
     setSelectedId(script.id);
     setDraft(script);
     setIsNew(false);
+    setEditorOpen(false);
     setMessage(null);
     runSeq.current += 1;
     // Ein anderes Skript: bis die Antworten da sind "Lade …". Dasselbe noch einmal: die Listen bleiben stehen.
@@ -517,7 +524,7 @@ export function ScriptsPage(): JSX.Element {
     loadHistory(script.id);
   }
 
-  function selectNew() {
+  function resetDraft() {
     setSelectedId(null);
     setDraft(emptyDraft(hostFilter));
     setIsNew(true);
@@ -528,6 +535,11 @@ export function ScriptsPage(): JSX.Element {
     setRuns(NOTHING);
     setExecutions(NOTHING);
     setHistory(NOTHING);
+  }
+
+  function selectNew() {
+    resetDraft();
+    setEditorOpen(true);
   }
 
   async function save() {
@@ -547,7 +559,7 @@ export function ScriptsPage(): JSX.Element {
     // Während des Speicherns ein anderes Skript gewählt: danach nichts mehr an Auswahl und Entwurf ändern.
     const seq = runSeq.current;
     try {
-      const res = await authedFetch(`/ext/scripts/scripts/${draft.id}${isNew ? "?create=true" : ""}`, {
+      const saved = await fetchJson<ScriptOut>(`/ext/scripts/scripts/${draft.id}${isNew ? "?create=true" : ""}`, {
         method: "PUT",
         body: JSON.stringify({
           name: draft.name || draft.id,
@@ -559,27 +571,30 @@ export function ScriptsPage(): JSX.Element {
           enabled: draft.enabled,
         }),
       });
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(errorFromBody(body, res.status));
-      if (runSeq.current !== seq) {
-        load();
-        return;
-      }
+      // Die bestätigte Version bleibt auch bei einem Fehler beim Nachladen auswählbar.
+      setScripts((prev) => {
+        const list = prev ?? [];
+        return list.some((s) => s.id === saved.id)
+          ? list.map((s) => s.id === saved.id ? saved : s)
+          : [...list, saved];
+      });
+      load();
+      if (runSeq.current !== seq) return;
       // Speichern kann die Dauerfreigabe aufheben -- den neuen Stand gleich anzeigen.
       setDraft((prev) => ({
         ...prev,
-        fingerprint: body.fingerprint,
-        standing_approval: body.standing_approval ?? null,
-        standing_preview: body.standing_preview ?? null,
-        targets_fingerprint: body.targets_fingerprint ?? null,
+        fingerprint: saved.fingerprint,
+        standing_approval: saved.standing_approval ?? null,
+        standing_preview: saved.standing_preview ?? null,
+        targets_fingerprint: saved.targets_fingerprint ?? null,
       }));
       setMessage({ kind: "ok", text: "Gespeichert." });
       setIsNew(false);
+      setEditorOpen(false);
       setSelectedId(draft.id);
       shownId.current = draft.id;
       // Jedes Speichern ist eine neue Version.
       loadHistory(draft.id);
-      load();
     } catch (err) {
       setMessage({ kind: "error", text: `Fehler: ${err instanceof Error ? err.message : String(err)}` });
     } finally {
@@ -595,7 +610,11 @@ export function ScriptsPage(): JSX.Element {
     try {
       const res = await authedFetch(`/ext/scripts/scripts/${selectedId}`, { method: "DELETE" });
       if (!res.ok && res.status !== 204) throw new Error(errorFromBody(await res.json().catch(() => ({})), res.status));
-      selectNew();
+      setScripts((prev) => prev?.filter((s) => s.id !== selectedId) ?? null);
+      if (shownId.current === selectedId) {
+        resetDraft();
+        setEditorOpen(false);
+      }
       load();
     } catch (err) {
       setMessage({ kind: "error", text: `Fehler: ${err instanceof Error ? err.message : String(err)}` });
@@ -621,6 +640,11 @@ export function ScriptsPage(): JSX.Element {
     }
   }
 
+  function updateStandingInList(scriptId: string, approval: StandingOut | null) {
+    setScripts((prev) => prev?.map((s) => s.id === scriptId ? { ...s, standing_approval: approval } : s) ?? null);
+    load();
+  }
+
   async function grantStanding() {
     if (!selectedId) return;
     const servers = (draft.standing_preview ?? []).map(describeStandingHost).join(", ") || "–";
@@ -641,9 +665,11 @@ export function ScriptsPage(): JSX.Element {
       const body = await res.json().catch(() => ({}));
       if (res.status === 409) void refreshPreview(selectedId);
       if (!res.ok) throw new Error(errorFromBody(body, res.status));
-      setDraft((prev) => ({ ...prev, standing_approval: body.standing_approval ?? null }));
+      const approval = body.standing_approval ?? null;
+      updateStandingInList(selectedId, approval);
+      if (shownId.current !== selectedId) return;
+      setDraft((prev) => ({ ...prev, standing_approval: approval }));
       setMessage({ kind: "ok", text: "Dauerfreigabe erteilt – die geplanten Läufe brauchen keinen Klick mehr." });
-      load();
     } catch (err) {
       setMessage({ kind: "error", text: `Fehler: ${err instanceof Error ? err.message : String(err)}` });
     } finally {
@@ -661,9 +687,10 @@ export function ScriptsPage(): JSX.Element {
         const body = await res.json().catch(() => ({}));
         throw new Error(errorFromBody(body, res.status));
       }
+      updateStandingInList(selectedId, null);
+      if (shownId.current !== selectedId) return;
       setDraft((prev) => ({ ...prev, standing_approval: null }));
       setMessage({ kind: "ok", text: "Freigabe zurückgezogen – geplante Läufe warten wieder auf deine Freigabe." });
-      load();
     } catch (err) {
       setMessage({ kind: "error", text: `Fehler: ${err instanceof Error ? err.message : String(err)}` });
     } finally {
@@ -750,7 +777,7 @@ export function ScriptsPage(): JSX.Element {
   const savedScript = scripts?.find((s) => s.id === selectedId) ?? null;
   const dirty = savedScript ? approvalRelevant(savedScript) !== approvalRelevant(draft) : true;
   const missingTarget = targetHint(draft.target);
-  const showEditor = !isNew || selectedId !== null || (scripts?.length ?? 0) > 0 || draft.id !== "" || draft.name !== "";
+  const showEditor = editorOpen || selectedId !== null || (scripts?.length ?? 0) > 0;
 
   return (
     <Page
@@ -810,7 +837,7 @@ export function ScriptsPage(): JSX.Element {
               icon="code"
               title="Noch keine Skripte"
               text="Lege z. B. ein Update-, Aufräum- oder Prüfskript an und starte es per Klick auf einem oder allen Servern – oder plane es: Dann erscheint jeder Lauf zur Freigabe unter „Aktionen“."
-              action={<Button variant="primary" onClick={() => setDraft({ ...emptyDraft(hostFilter), name: "Neues Skript", id: "neues-skript" })}><Icon name="plus" size={14} /> Erstes Skript anlegen</Button>}
+              action={<Button variant="primary" onClick={selectNew}><Icon name="plus" size={14} /> Erstes Skript anlegen</Button>}
             />
           ) : (
             <>

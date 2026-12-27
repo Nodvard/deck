@@ -17,7 +17,18 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * Baut der Browser den Pfad zu einer anderen Route um? Er löst `.` und `..` auf (auch als `%2e`), nimmt `\` als
+ * Trenner, verwirft Tabulator und Zeilenumbruch und schneidet Leerzeichen am Ende ab.
+ */
+function isRewrittenPath(path: string): boolean {
+  const [route] = path.split("?", 1);
+  if (/[\\#\u0000-\u001f]/.test(route) || (route === path && path.endsWith(" "))) return true;
+  return route.split("/").some((part) => /^(?:\.|%2e){1,2}$/i.test(part));
+}
+
 async function doFetch(path: string, init: RequestInit): Promise<Response> {
+  if (isRewrittenPath(path)) throw new ApiError(400, "Die Adresse der Abfrage ist ungültig.");
   const token = useAuthStore.getState().accessToken;
   const headers = new Headers(init.headers);
   if (token) headers.set("Authorization", `Bearer ${token}`);

@@ -17,6 +17,9 @@ from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_TIMEOUT_SECONDS = 20 * 60
+# Bleibt unter den Zeitgrenzen der Workflows, damit statt eines Abbruchs ein Bericht herauskommt.
+UBUNTU_TIMEOUT_SECONDS = 45 * 60
+MEMORY_LIMITS = {"ubuntu": 384 * 1024 * 1024}
 for directory in ("sdk/python", "backend/src", "extensions/shield/src"):
     sys.path.insert(0, str(ROOT / directory))
 
@@ -106,6 +109,8 @@ async def check_source(name: str, cache_dir: str | None = None) -> dict:
     except OSError as exc:
         memory = 0
         error = error or str(exc)
+    if name in MEMORY_LIMITS:
+        audit.measure("Speicherspitze", memory, MEMORY_LIMITS[name])
     return summarize(name, audit, time.monotonic() - started, memory, error)
 
 
@@ -113,7 +118,7 @@ def run_source(name: str) -> dict:
     started = time.monotonic()
     timeout = SOURCE_TIMEOUT_SECONDS
     if name == "ubuntu":
-        timeout = cve.UBUNTU_DOWNLOAD_SECONDS + cve.UBUNTU_PARSE_SECONDS + 60
+        timeout = UBUNTU_TIMEOUT_SECONDS
     try:
         with tempfile.TemporaryDirectory(prefix="shield-cve-") as directory:
             process = subprocess.run(

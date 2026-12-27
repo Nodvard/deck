@@ -395,8 +395,9 @@ class WeeklyReports:
                 "cve": ({"status": cve.get("status", "unknown"), "checked_at": cve.get("checked_at") or _ts(checks.updated_at),
                          "high": cve.get("counts", {}).get("high", 0) if cve_complete else None,
                          "critical": cve.get("counts", {}).get("critical", 0) if cve_complete else None,
-                         "findings": len(cve.get("findings", [])) if cve_complete else None,
-                         "error": cve.get("error"), "unrated": cve.get("unrated") if cve_complete else None} if cve else None),
+                         "findings": (len(cve.get("findings", [])) + sum(row["count"] for row in cve.get("truncated", []))
+                                      if cve_complete else None),
+                         "error": cve.get("error"), "unrated": cve.get("unrated")} if cve else None),
                 "external": ({"status": external.get("status", "unknown"),
                               "checked_at": external.get("checked_at") or _ts(checks.updated_at),
                                "open_ports": external.get("open_ports") or ([] if keep_empty_ports else None),

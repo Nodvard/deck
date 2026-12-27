@@ -7,6 +7,11 @@ known vulnerabilities, including installed version, CVE, severity and the fixed 
 The card counts high and critical findings. **View updates** ("Updates ansehen") opens the Update Center
 for that server. Findings do not install updates. Failed or unsupported checks do not mean a server is safe.
 
+Shield lists at most 100 findings per source package, the most severe first. Below the list it states how many more
+there are and in which packages; the numbers of high and critical findings include all of them. Tens of thousands of
+findings at once usually come from old kernel packages that are still installed. They disappear with the next check
+after you have removed these packages.
+
 For non-root logins, Shield reads the installed package list through the helper if its checksum matches
 that of the bundled helper and `sudo -n` reports a sufficient version when it runs `version`.
 If this initial check fails, Shield queries packages directly with `dpkg-query` or `rpm`, using `sudo` when permitted.
@@ -21,14 +26,27 @@ Sources are the [Debian Security Tracker](https://security-tracker.debian.org/tr
 [Red Hat security data](https://access.redhat.com/security/data).
 Fedora uses public Bodhi security advisories because no official OVAL/CSAF feed is available. These cover
 published security updates; unpublished fixes and advisories without identifiable CVEs are not fully covered.
-Debian matches use the distribution codename; Ubuntu uses the official JSON data in the OSV archive.
-Ubuntu Pro/ESM data is kept separate from regular Ubuntu packages. Releases for which only Pro data remains
-are reported as unsupported. For Ubuntu, Shield also processes larger security archives and limits the memory used by
-individual entries. If data for an Ubuntu release is missing, exceeds its memory limit or takes too long to unpack, the
-archive remains available for other servers; on an abort, Shield states the reason and what you can do. If a cached
-archive contains invalid advisories, Shield tries downloading it again during the same check. If the download fails,
-Shield keeps the readable findings. If a newly downloaded archive still contains invalid advisories, Shield uses the
-readable data until the next regular refresh. Shield downloads a damaged archive again on the next check.
+Debian matches use the distribution codename; Ubuntu uses the official JSON data in the OSV archive. For both, Shield
+only reports vulnerabilities for which an update is available. For vulnerabilities without an available fix, the card
+only shows their number, because no update helps against them yet.
+
+Shield reports Ubuntu releases as unsupported if no or hardly any fixes for them are published without Ubuntu Pro. This
+applies to releases whose standard support has ended, currently 20.04 and older as well as 25.04 and 25.10. The archive
+still lists new vulnerabilities for some of them, but the fixes only appear in the Ubuntu Pro (ESM) data, which Shield
+does not evaluate. Shield therefore cannot assess the state of such a server, even with Ubuntu Pro enabled, and does not
+show older vulnerabilities there either for which a free update still exists. To let Shield check the server again,
+upgrade to an Ubuntu release that still receives standard security updates.
+
+The Ubuntu archive is about 75 MB compressed and about 14 GiB unpacked. Shield asks for a new version at most once a day
+and only reads the archive if it has changed. It stores the result as an index of about 10 MB in the Deck data folder,
+which all Ubuntu servers share; the archive itself is then deleted. Building the index takes a few minutes, longer on
+small machines, and the first check of the day waits for it. Size, time and memory are limited. Shield leaves out
+individual advisories that are invalid or too large and states how many; where available, the information from the last
+complete version applies to them. If the archive as a whole cannot be read or the source is unreachable, Shield uses the
+last checked version and states its age. Shield reads the same unreadable archive again only after an hour. A damaged
+index is rebuilt during the same check. If the archive has listed no new fixes for 90 days, it is considered outdated
+and the check incomplete.
+
 RHEL 8 and 9 use OVAL including unfixed vulnerabilities; RHEL 10 and later use
 published CSAF security advisories. Those advisories do not fully cover unfixed vulnerabilities.
 OVAL rules that cannot be evaluated from package inventory and ambiguous product variants are reported as

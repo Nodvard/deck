@@ -6,6 +6,7 @@ import base64
 import contextlib
 import json
 import sys
+from timeit import repeat
 from types import SimpleNamespace
 
 import pytest
@@ -142,6 +143,51 @@ def test_colour_codes_inside_a_secret_do_not_hide_it():
     assert _lines(reader, raw) == ["x *** y"]
 
 
+@pytest.mark.parametrize("prefix", [b"\x1b[", b"\x9b"])
+@pytest.mark.parametrize("noise", [b"\xff", b"\xef\xbf\xbd", b"\x81", b"\x00", b"\x9b", b"\x1b"])
+def test_interrupted_csi_inside_a_secret_is_masked(prefix, noise):
+    logs = _mods().logs
+    sequence = prefix + b"31m"
+    for at in range(1, len(sequence)):
+        reader = logs.LineReader(logs.Redactor([TOKEN]))
+        start = b"x " + TOKEN[:5].encode() + sequence[:at]
+        end = sequence[at:] + TOKEN[5:].encode() + b" y\n"
+        assert _lines(reader, start + noise[:1], noise[1:] + end) == ["x *** y"], at
+
+
+@pytest.mark.parametrize("noise", [b"\x00", b"\xff", b"\x81"])
+def test_standalone_c1_before_interrupted_escape(noise):
+    logs = _mods().logs
+    reader = logs.LineReader(logs.Redactor([TOKEN]))
+    value = TOKEN.encode()
+    assert _lines(reader, b"x " + value[:5] + b"\x9b\x1b", noise + b"[31m" + value[5:] + b" y\n") == ["x *** y"]
+
+
+@pytest.mark.parametrize("noise", [b"\x00", b"\xff", b"\x81", b"\r", b"\x1b"])
+def test_interrupted_escape_before_literal_bracket(noise):
+    logs = _mods().logs
+    reader = logs.LineReader(logs.Redactor(["abc[31mdef"]))
+    assert _lines(reader, b"x abc\x1b" + noise, b"[31mdef y\n") == ["x *** y"]
+
+
+def test_literal_bracket_after_another_interrupted_colour():
+    logs = _mods().logs
+    reader = logs.LineReader(logs.Redactor(["abc[31mdef"]))
+    assert _lines(reader, b"x ab\x1b\x00[36mc\x1b\x00[31mdef y\n") == ["x *** y"]
+
+
+def test_rejected_csi_scales_linearly():
+    logs = _mods().logs
+    redactor = logs.Redactor([TOKEN])
+
+    def duration(count):
+        chunk = b"\x9b1" * count + b"\t" + b"x" * logs.MAX_LINE
+        return min(repeat(lambda: logs.LineReader(redactor).split(chunk), number=1, repeat=3))
+
+    # 16-mal so viele Starts, quadratische Suche bräuchte etwa die 256-fache Zeit.
+    assert duration(2048) < 64 * duration(128)
+
+
 @pytest.mark.parametrize("prefix", [b"\xc2\x9b", b"\x9b"], ids=["utf8", "einbyte"])
 @pytest.mark.parametrize("sequence", [b"31m", b"0m", b"38:2::1:2:3m", b"?25l"])
 def test_short_csi_codes_inside_a_secret_do_not_hide_it(prefix, sequence):
@@ -159,6 +205,73 @@ def test_standalone_csi_leaves_no_secret_fragment(prefix, ending):
     reader = m.logs.LineReader(m.logs.Redactor([TOKEN]))
     value = f"{TOKEN[:5]}\x1b[31m{TOKEN[5:]}\x1b[0m".encode()
     assert _lines(reader, b"x " + prefix[:1], prefix[1:] + value + b" y" + ending) == ["x *** y"]
+
+
+@pytest.mark.parametrize("prefix", [b"\xc2\x9b", b"\x9b"], ids=["utf8", "einbyte"])
+@pytest.mark.parametrize("cut", [False, True], ids=["ganz", "gekuerzt"])
+@pytest.mark.parametrize("sequence", [b"31m", b"?1;2:3 /m"])
+def test_mixed_csi_preserves_redaction(prefix, cut, sequence):
+    m = _mods()
+    reader = m.logs.LineReader(m.logs.Redactor([TOKEN]))
+    start = b"a" * (m.logs.MAX_LINE - 6) + b" " if cut else b"x "
+    value = TOKEN.encode()
+    out = _lines(reader, start + value[:3] + prefix[:1],
+                 prefix[1:] + sequence + value[3:7] + prefix + value[7:] + (b"z" * 100 if cut else b" y\n"))
+    assert out == [start.decode() + "***" + (m.logs.CUT if cut else " y")]
+
+
+@pytest.mark.parametrize("controls", [
+    (b"\x81", b"\x9b31m", b"\x9b"),
+    (b"\xc2\x81", b"\xc2\x9b31m", b"\xc2\x9b"),
+    (b"\xef\xbf\xbd", b"\x9b31m", b"\xef\xbf\xbd"),
+    (b"\xff", b"\x9b31m", b"\xff"),
+    (b"", b"", b""),
+], ids=["roh", "utf8", "ersatzzeichen", "ungueltig", "ohne-steuerbytes"])
+@pytest.mark.parametrize("split", [False, True], ids=["block", "einzelbytes"])
+@pytest.mark.parametrize("cut", [False, True], ids=["ganz", "gekuerzt"])
+def test_mixed_c1_bytes_preserve_redaction(controls, split, cut):
+    m = _mods()
+    reader = m.logs.LineReader(m.logs.Redactor([TOKEN]))
+    start = b"a" * (m.logs.MAX_LINE - 6) + b" " if cut else b"x "
+    value = TOKEN.encode()
+    value = value[:3] + controls[0] + value[3:7] + controls[1] + value[7:10] + controls[2] + value[10:]
+    ending = b"z" * 100 if cut else b" y\n"
+    chunks = [bytes([byte]) for byte in value] if split else [value]
+    assert _lines(reader, start, *chunks, ending) == [start.decode() + "***" + (m.logs.CUT if cut else " y")]
+
+
+@pytest.mark.parametrize("code", range(0x80, 0xA0))
+@pytest.mark.parametrize("utf8", [False, True], ids=["einbyte", "utf8"])
+def test_c1_bytes_inside_a_secret_do_not_hide_it(code, utf8):
+    m = _mods()
+    reader = m.logs.LineReader(m.logs.Redactor([TOKEN]))
+    control = chr(code).encode() if utf8 else bytes([code])
+    value = TOKEN.encode()
+    assert _lines(reader, b"x " + value[:5] + control[:1], control[1:] + value[5:] + b" y\n") == ["x *** y"]
+
+
+@pytest.mark.parametrize("secret", ["abc\x81de", "abc\x9b31mdef", "abc\x9bHallo", "abc\x9bdef"])
+def test_literal_secret_with_c1_is_masked(secret):
+    logs = _mods().logs
+    reader = logs.LineReader(logs.Redactor([secret]))
+    raw = f"x {secret} y\n".encode()
+    assert _lines(reader, raw[:6], raw[6:]) == ["x *** y"]
+
+
+@pytest.mark.parametrize("final", ["H", "J", "K", "m"])
+def test_literal_short_csi_at_secret_end_before_digit(final):
+    logs = _mods().logs
+    secret = "abcde-\x9b" + final
+    reader = logs.LineReader(logs.Redactor([secret]))
+    assert _lines(reader, f"x {secret}".encode(), b"7 y\n") == ["x ***7 y"]
+
+
+@pytest.mark.parametrize("replacement", [b"\xff", b"\xef\xbf\xbd"])
+def test_replacement_bytes_inside_a_secret_do_not_hide_it(replacement):
+    m = _mods()
+    reader = m.logs.LineReader(m.logs.Redactor([TOKEN]))
+    value = TOKEN.encode()
+    assert _lines(reader, b"x " + value[:5] + replacement[:1], replacement[1:] + value[5:] + b" y\n") == ["x *** y"]
 
 
 @pytest.mark.parametrize("prefix", [b"\xc2\x9b", b"\x9b"], ids=["utf8", "einbyte"])
@@ -180,13 +293,22 @@ def test_excessive_csi_ambiguity_hides_the_line():
 @pytest.mark.parametrize("line", [
     b"Info\n", b"Warning", b"Debug\tweiter\n", b" Info\n", b"42 Versuche\n", b"I am ready\n",
     b"Keine Verbindung\n", b"Hallo\n", b"Jetzt bereit\n", b"mehr Text\n",
+    b"12:00 Uhr", b"Keep\n", b" Debug\tweiter\n",
 ])
-def test_standalone_csi_preserves_normal_log_text(prefix, line):
+@pytest.mark.parametrize("secrets", [[], [TOKEN]], ids=["ohne-geheimwert", "mit-geheimwert"])
+def test_standalone_csi_preserves_normal_log_text(prefix, line, secrets):
     m = _mods()
-    reader = m.logs.LineReader(m.logs.Redactor([TOKEN]))
+    reader = m.logs.LineReader(m.logs.Redactor(secrets))
     assert _lines(reader, b"x \x1b[31m" + prefix[:1], prefix[1:] + line) == [
         "x " + line.decode().removesuffix("\n"),
     ]
+
+
+@pytest.mark.parametrize("prefix", [b"\xc2\x9b", b"\x9b"], ids=["utf8", "einbyte"])
+def test_isolated_erase_code_leaves_no_log_text(prefix):
+    m = _mods()
+    reader = m.logs.LineReader(m.logs.Redactor([]))
+    assert _lines(reader, b"text" + prefix + b"K\n") == ["text"]
 
 
 @pytest.mark.parametrize("prefix", [b"\x1b[", b"\xc2\x9b", b"\x9b"], ids=["esc", "utf8", "einbyte"])
@@ -209,6 +331,13 @@ def test_log_decoding_keeps_utf8_continuation_bytes_and_marks_invalid_text():
     m = _mods()
     reader = m.logs.LineReader(m.logs.Redactor([]))
     assert _lines(reader, b"\xc5", b"\x9b\n\xff") == ["ś", "�"]
+
+
+def test_replacement_characters_preserve_normal_log_text():
+    m = _mods()
+    reader = m.logs.LineReader(m.logs.Redactor([TOKEN]))
+    assert _lines(reader, b"x \xff31m keine Verbindung \xef\xbf\xbdnext\n") == ["x �31m keine Verbindung �next"]
+    assert _lines(reader, b"\xffInfo " * 20 + b"\n") == ["�Info " * 20]
 
 
 @pytest.mark.parametrize("prefix", ["\x1b[", "\x9b"])
@@ -273,6 +402,33 @@ def test_complete_long_line_is_cut_too():
     assert out == ["a" * m.logs.MAX_LINE + m.logs.CUT, "next"]
 
 
+def test_long_line_with_replacements_keeps_text_across_chunks():
+    logs = _mods().logs
+    redactor = logs.Redactor([TOKEN])
+    raw = b"Start " + b"\xff" * (logs.MAX_LINE + redactor.longest)
+    expected = ["Start " + "�" * (logs.MAX_LINE - 6) + logs.CUT, "weiter"]
+    assert _lines(logs.LineReader(redactor), raw + b"\nweiter\n") == expected
+    assert _lines(logs.LineReader(redactor), raw, b"\nweiter\n") == expected
+
+
+@pytest.mark.parametrize("secrets", [[], [TOKEN]])
+def test_hidden_c1_parameters_keep_text_across_chunks(secrets):
+    logs = _mods().logs
+    redactor = logs.Redactor(secrets)
+    raw = b"Start " + b"\x9b!1m" * ((logs.MAX_LINE + redactor.longest) // 3)
+    rest = b"Ende\nweiter\n"
+    expected = ["Start Ende", "weiter"]
+    assert _lines(logs.LineReader(redactor), raw + rest) == expected
+    assert _lines(logs.LineReader(redactor), raw, rest) == expected
+
+
+def test_open_c1_parameters_keep_text_across_chunks():
+    logs = _mods().logs
+    reader = logs.LineReader(logs.Redactor([]))
+    start = b"Start \x9b!" + b"1" * logs.MAX_LINE
+    assert _lines(reader, start, b"mEnde\n") == ["Start Ende"]
+
+
 @pytest.mark.parametrize("before", [3980, 3990, 3995, 3999, 4000, 4005])
 @pytest.mark.parametrize("split", [True, False])
 def test_secret_at_the_cut_never_shows_a_part(before, split):
@@ -329,6 +485,17 @@ def test_split_csi_body_does_not_count_towards_a_safe_cut(at_raw_cap):
     else:
         assert reader.feed(chunk) == []
         assert reader.feed(rest) == [prefix.decode() + "***" + m.logs.CUT, "next"]
+
+
+@pytest.mark.parametrize("noise", [b"\xff", b"\x81"])
+def test_interrupted_csi_stays_open_across_chunks(noise):
+    logs = _mods().logs
+    redactor = logs.Redactor([TOKEN])
+    reader = logs.LineReader(redactor)
+    prefix = b"a" * (logs.MAX_LINE - 5)
+    chunk = prefix + TOKEN[:6].encode() + b"\x1b[3" + noise + b"1" * redactor.longest
+    assert reader.feed(chunk) == []
+    assert reader.feed(b"m" + TOKEN[6:].encode() + b"\nnext\n") == [prefix.decode() + "***" + logs.CUT, "next"]
 
 
 @pytest.mark.parametrize("csi", [b"\x1b[", b"\xc2\x9b", b"\x9b"], ids=["esc", "utf8", "einbyte"])

@@ -297,7 +297,7 @@ class NpmClient:
         self._refresh_at = 0.0
         self._login_error: NpmError | None = None
         self._login_retry_at = 0.0
-        self._certificate_dates: dict[tuple[int, datetime], tuple[datetime, datetime]] = {}
+        self._certificate_dates: dict[tuple[int, datetime, datetime | None], tuple[datetime, datetime]] = {}
         self._certificate_lock = asyncio.Lock()
 
     @property
@@ -479,7 +479,8 @@ class NpmClient:
                 expires = parse_datetime(cert["expires_at"])
                 if expires is None or _certificate_start(raw, expires) is not None:
                     continue
-                key = (cert["id"], expires)
+                # Ein ersetztes Zertifikat kann zum selben Zeitpunkt ablaufen wie das alte; NPM ändert dabei immer `modified_on`.
+                key = (cert["id"], expires, parse_datetime(raw.get("modified_on")))
                 current.add(key)
                 if key in self._certificate_dates or cert["status"] in ("warn", "expired"):
                     to_check.append((len(certificates) - 1, raw, key))
@@ -496,7 +497,7 @@ class NpmClient:
                 batch_deadline = now_s + (deadline - now_s) / batches
                 batch = pending[offset:offset + size]
                 results = await asyncio.gather(*(
-                    self._download_certificate_dates(cert_id, deadline=batch_deadline) for cert_id, _ in batch
+                    self._download_certificate_dates(cert_id, deadline=batch_deadline) for cert_id, _, _ in batch
                 ))
                 for key, dates in zip(batch, results, strict=True):
                     if dates is not None:

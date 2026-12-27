@@ -321,6 +321,29 @@ describe("Adress-Check", () => {
     expect(screen.getByTestId("address-summary").className).toContain("text-emerald-300");
   });
 
+  it("fehlende Portangaben nehmen auch bei einem laufenden Treffer die Entwarnung", async () => {
+    const checks: AddressCheckResult = {
+      ...CHECKS, problems: 0, checks: [CHECKS.checks[0], {
+        ...CHECKS.checks[2], tone: "warn", docker_host: "docker", text: "Port 8006 ließ sich nicht prüfen.",
+      }],
+    };
+    vi.stubGlobal("fetch", mockFetch([], { npm: NPM, checks }));
+    render(<NpmPage />);
+    await screen.findByText("Port 8006 ließ sich nicht prüfen.");
+    const summary = screen.getByTestId("address-summary");
+    expect(summary).toHaveTextContent("1 von 2 Zielen zugeordnet, 1 nicht prüfbar");
+    expect(summary.className).not.toContain("text-emerald-300");
+  });
+
+  it("fehlende Portangaben allein melden keinen Serverausfall", async () => {
+    const checks: AddressCheckResult = {
+      ...CHECKS, problems: 0, checks: [{ ...CHECKS.checks[2], tone: "warn", docker_host: "docker" }],
+    };
+    vi.stubGlobal("fetch", mockFetch([], { npm: NPM, checks }));
+    render(<NpmPage />);
+    await waitFor(() => expect(screen.getByTestId("address-summary")).toHaveTextContent("Kein Ziel ließ sich einem Container zuordnen."));
+  });
+
   it("ein gestoppter Container hinter einem ausgeschalteten oder unsicheren Ziel nimmt die Entwarnung", async () => {
     const unsure: AddressCheckResult = {
       ...CHECKS, problems: 0, checks: [CHECKS.checks[0], { ...CHECKS.checks[1], tone: "neutral", can_start: false }],

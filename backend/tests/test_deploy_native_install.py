@@ -500,7 +500,7 @@ def test_cli_only_opens_all_interfaces_explicitly(inst, monkeypatch, capsys, hos
 @pytest.mark.parametrize("status", ["ok", "rescue"])
 def test_ready_message_uses_the_chosen_address(inst, monkeypatch, options, netloc, local_only, status):
     lines = []
-    monkeypatch.setattr(inst.Installer, "_setup_code", lambda self: None)
+    monkeypatch.setattr(inst.Installer, "_setup_code", lambda self: "Beispielcode")
     installer = inst.Installer(NATIVE, port=9000, health=lambda host, port: status, out=lines.append, **options)
     if status == "ok":
         assert installer._wait_until_ready() == 0
@@ -509,9 +509,13 @@ def test_ready_message_uses_the_chosen_address(inst, monkeypatch, options, netlo
         assert installer._wait_until_ready() == 1
         assert any("Notseite" in line for line in lines)
         assert any("journalctl" in line for line in lines)
-    assert any("nur auf diesem Rechner erreichbar" in line for line in lines) is local_only
+    assert ("Einrichtungscode für das erste Konto: Beispielcode" in lines) == (status == "ok")
+    page = "Deck" if status == "ok" else "Die Notseite"
+    assert (f"{page} ist nur auf diesem Rechner erreichbar." in lines) is local_only
     commands = [line for line in lines if line.lstrip().startswith("ssh -N -L ")]
     assert commands == ([f"  ssh -N -L '127.0.0.1:9000:{netloc}:9000' BENUTZER@SERVER"] if local_only else [])
+    if local_only:
+        assert "Öffne danach http://127.0.0.1:9000 auf deinem Rechner." in lines
 
 
 def test_port_check_finds_a_busy_port(inst):

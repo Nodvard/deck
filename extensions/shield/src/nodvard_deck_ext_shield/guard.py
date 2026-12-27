@@ -4,6 +4,7 @@ gegen den bestätigten Stand und speichert und meldet Auffälligkeiten als Siche
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -15,7 +16,7 @@ from sqlalchemy import and_, func, or_, select
 from . import antivirus as av
 from . import intrusion as ix
 from .hostscope import host_scope
-from .ids import EXT_ID, SOC_PATH
+from .ids import EXT_ID, LOGGER, SOC_PATH
 from .models import SecurityEventRecord
 from .patching import load_baseline, load_baselines, save_baseline, schedule_zone
 from .steps import minute_step
@@ -29,6 +30,8 @@ GUARD_TIMEOUT = 90
 GUARD_HELPER_VERSION = 37
 MAX_PARALLEL = 4
 REALERT_S = 24 * 3600
+# Überbrückt den Neustart eines Servers, in dem Fail2ban kurz aus ist.
+F2B_GRACE_S = 4 * 60
 
 EVENT_LABEL = {
     "bruteforce": "Angriff auf SSH",
@@ -357,10 +360,17 @@ class Guard:
             })
             for a in attackers:
                 bf_alerted[a.ip] = now
-        # Fail2ban installiert, aber gestoppt -> einmal am Tag erinnern
-        if snap.fail2ban == "stopped" and (state.get("f2b_down") or 0) < now - REALERT_S:
-            events.append({"kind": "fail2ban_down", "severity": "warning", "title": "Fail2ban ist installiert, läuft aber nicht", "detail": {}})
-            state["f2b_down"] = now
+        # Fail2ban installiert, aber gestoppt -> melden, wenn es dabei bleibt, dann einmal am Tag erinnern
+        if snap.fail2ban == "stopped":
+            since = state.setdefault("f2b_since", now)
+            if now - since >= F2B_GRACE_S and (state.get("f2b_down") or 0) < now - REALERT_S:
+                events.append({"kind": "fail2ban_down", "severity": "warning",
+                               "title": "Fail2ban ist installiert, läuft aber nicht", "detail": {}})
+                state["f2b_down"] = now
+        else:
+            state.pop("f2b_since", None)
+            if snap.fail2ban == "running":
+                state.pop("f2b_down", None)
         state["bruteforce"] = bf_alerted
         await save_baseline(self._ctx, host.id, "alerts", state)
 
@@ -484,7 +494,32 @@ class Guard:
                     action=f"{EXT_ID}.guard_{ev['kind']}", outcome="success", target_type="host", target_id=host.id,
                     reason=ev["title"][:500], detail=_public_detail(ev["detail"]), correlation_id=ev["id"],
                 )
+        # Erst nach den neuen Ereignissen: deren Stand ist schon gemerkt, sie kämen sonst nie wieder.
+        if snap.fail2ban == "running":
+            try:
+                await self._close_fail2ban_events(host.id)
+            except Exception:  # bleibt offen, die nächste Prüfung holt es nach
+                logging.getLogger(LOGGER).exception("shield_fail2ban_close_failed")
         return events
+
+    async def _close_fail2ban_events(self, host_id: str) -> None:
+        stmt = select(SecurityEventRecord).where(
+            SecurityEventRecord.host_id == host_id, SecurityEventRecord.kind == "fail2ban_down",
+            SecurityEventRecord.acknowledged.is_(False),
+        )
+        closed: list[str] = []
+        async with self._event_write_lock, self._ctx.db.session() as session:
+            for row in (await session.execute(stmt)).scalars():
+                row.acknowledged = True
+                closed.append(row.id)
+        for event_id in closed:
+            try:
+                await self._ctx.audit.log(
+                    action=f"{EXT_ID}.guard_acknowledged", outcome="success", target_type="host", target_id=host_id,
+                    reason="Fail2ban läuft wieder", correlation_id=event_id,
+                )
+            except Exception:  # erledigt ist gespeichert; ein fehlender Protokolleintrag hält die anderen nicht auf
+                logging.getLogger(LOGGER).exception("shield_fail2ban_close_log_failed")
 
     async def _scope_saved_ports(self, host_id: str, ports: dict[str, Any]) -> None:
         known = set(ports.get("known", []))

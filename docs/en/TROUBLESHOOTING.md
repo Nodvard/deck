@@ -133,9 +133,9 @@ Nodvard Deck is licensed under PolyForm Noncommercial: source-available, free fo
 * **Solution:** Open the server's quarantine view as an admin, clear the previous binding by confirming that the old guard is no longer running, and turn on real-time scanning again.
 
 ## 27. Shield: Ubuntu CVE check aborted
-* **Symptom:** The CVE check for an Ubuntu server aborts and displays the reason along with what you can do.
-* **Cause:** Data for that Ubuntu version is missing from the security archive, entries exceed the memory limit, unpacking took too long, or the archive was damaged or contained invalid version data for an installed package.
-* **Solution:** Follow the displayed hint and run the check again. If the security archive is damaged or has invalid version data for an installed package, Shield downloads it again on the next check; other servers remain unaffected.
+* **Symptom:** The CVE check for an Ubuntu server aborts, is unavailable or is marked as incomplete and states the reason.
+* **Cause:** The security archive contains no or hardly any new fixes for that Ubuntu release that are available without Ubuntu Pro (unsupported), the source was unreachable, the archive was damaged or exceeded a size or reading time limit, individual advisories were invalid, or the Deck data folder is out of space.
+* **Solution:** Follow the displayed hint. If the release is unsupported, Shield cannot assess the state of the server; upgrade it to an Ubuntu release that still receives standard security updates. After a network error you can run the check again right away. Shield reads an unreadable archive again only after an hour unless Ubuntu provides a new one before that. Until then the last checked version applies, and its age is shown. Shield rebuilds a damaged index in the data folder on its own.
 
 ## 28. Pi-hole not configured, unreachable, outdated, or login failed
 * **Symptom:** The Pi-hole beta module shows “not configured”, “unreachable”, “outdated”, or “login failed” on its page or tile, with messages such as “Pi-hole v5 is not supported”, “Pi-hole requires a password”, “Pi-hole rejected the password. With two-factor authentication, use an app password.”, or “Pi-hole does not allow a login right now (too many attempts or all API slots busy). Try again later.”.

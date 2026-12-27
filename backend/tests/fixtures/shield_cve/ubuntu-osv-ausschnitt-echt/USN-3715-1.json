@@ -1,0 +1,62 @@
+{
+  "schema_version": "1.9.2",
+  "id": "USN-3715-1",
+  "summary": "dns-root-data update",
+  "details": "This update adds the latest DNSSEC validation trust anchor required for the\nupcoming Root Zone KSK Rollover and refreshes the list of root hints.\n",
+  "aliases": [],
+  "upstream": [],
+  "related": [],
+  "published": "2018-07-12T15:06:08Z",
+  "modified": "2026-11-24T09:37:02Z",
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "Ubuntu:16.04:LTS",
+        "name": "dns-root-data",
+        "purl": "pkg:deb/ubuntu/dns-root-data@2018013001~16.04.1?arch=source&distro=xenial"
+      },
+      "ranges": [
+        {
+          "type": "ECOSYSTEM",
+          "events": [
+            {
+              "introduced": "0"
+            },
+            {
+              "fixed": "2018013001~16.04.1"
+            }
+          ]
+        }
+      ],
+      "versions": [
+        "2014060201+2",
+        "2015052300+h+1"
+      ],
+      "ecosystem_specific": {
+        "binaries": [
+          {
+            "binary_name": "dns-root-data",
+            "binary_version": "2018013001~16.04.1"
+          }
+        ],
+        "availability": "No subscription required"
+      },
+      "database_specific": {
+        "cves_map": {
+          "ecosystem": "Ubuntu:16.04:LTS",
+          "cves": []
+        }
+      }
+    }
+  ],
+  "references": [
+    {
+      "type": "ADVISORY",
+      "url": "https://ubuntu.com/security/notices/USN-3715-1"
+    },
+    {
+      "type": "REPORT",
+      "url": "https://launchpad.net/bugs/1721129"
+    }
+  ]
+}

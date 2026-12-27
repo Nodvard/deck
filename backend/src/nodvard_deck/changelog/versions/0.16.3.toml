@@ -1,0 +1,147 @@
+version = "0.16.3"
+date = "2026-12-27"
+
+[[entries]]
+kind = "sicherheit"
+text = "Abmelden beendet die Anmeldung auf dem Server jetzt in der Regel auch dann, wenn du dich in zwei Tabs fast gleichzeitig angemeldet hattest. Bisher konnte sie in diesem Fall bis zu ihrem Ablauf bestehen bleiben. Die zweite, dabei verdrängte Anmeldung bleibt weiter bis zu ihrem Ablauf bestehen. Meldest du dich innerhalb etwa einer Sekunde nach der Anmeldung wieder ab oder waren es drei Anmeldungen zugleich, kann auch die eigene bis zu ihrem Ablauf bestehen bleiben."
+bereich = "kern"
+
+[[entries]]
+kind = "sicherheit"
+text = "Der Update-Helfer erhält die aktuellen Debian-Sicherheitsupdates für seine Systempakete."
+bereich = "deck"
+
+[[entries]]
+kind = "sicherheit"
+text = "Das Live-Protokoll von Bots schwärzt Geheimwerte auch bei unterbrochenen Farbcodes und bei Steuerzeichen oder eckigen Klammern im Geheimwert selbst."
+bereich = "gameserver"
+
+[[entries]]
+kind = "behoben"
+text = "Das Live-Protokoll von Bots kürzt Zeilen mit vielen Ersatzzeichen oder Steuerfolgen nicht mehr vorzeitig. Lange, fehlerhafte Steuerfolgen lassen sich schneller verarbeiten."
+bereich = "gameserver"
+
+[[entries]]
+kind = "sicherheit"
+text = "Adressen mit einer ungültigen Server- oder Erweiterungskennung zeigen jetzt „Seite nicht gefunden“ und lösen dafür keine Abfrage mehr aus. Abfragen mit einem ungültigen Pfad schickt die Oberfläche nicht mehr ab."
+bereich = "kern"
+
+[[entries]]
+kind = "sicherheit"
+text = "Die Seite „Server-Zustand“ übernimmt aus der Adresse nur noch gültige Serverkennungen. Bei einer ungültigen Kennung ist kein Server ausgewählt."
+bereich = "system"
+
+[[entries]]
+kind = "sicherheit"
+text = "Die Seite „Aktionen“ zeigt vor der Freigabe bei jeder Aktion das Ziel und alle Angaben, auch in der Rückfrage zur Sammel-Freigabe. Als Befehl erscheint nur, was die Aktion wirklich als Befehl ausführt. Die Rückfrage nennt jede Aktion mit ihrem Server. Aktionen für einen Server mit nicht vorgesehenen Feldern lehnt Deck ab, bei offenen Vorschlägen auch noch bei der Freigabe."
+bereich = "kern"
+
+[[entries]]
+kind = "behoben"
+text = "Ein kurzer Neustart eines Servers löst nicht mehr sofort die Meldung aus, dass Fail2ban nicht läuft. Läuft Fail2ban wieder, erledigt sich eine offene Meldung von selbst."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Sperrt Deck eine Aktion erst beim Freigeben, steht jetzt auch der Grund dabei."
+
+[[entries]]
+kind = "behoben"
+text = "Schlägt beim Verlauf eines Gasts der Abruf von Proxmox fehl, sagt Deck das jetzt, statt den kürzeren Verlauf wie einen vollständigen zu zeigen."
+bereich = "proxmox"
+
+[[entries]]
+kind = "sicherheit"
+text = "Beim Umbenennen über SFTP prüft der Dateimanager auch den Quellpfad. Er bricht bei fremden Verknüpfungen, austauschbaren Einträgen oder fehlenden Zugriffsrechten für einen durchlaufenen Ordner ab. Zum Schutz des Startverzeichnisses weist er leere Quellpfade und einen einzelnen Punkt ab. Bei geprüften SFTP-Pfaden und Verknüpfungszielen auf Windows-Servern ist der Schrägstrich (/) der einzige Pfadtrenner."
+bereich = "terminal"
+
+[[entries]]
+kind = "behoben"
+text = "Beim Umbenennen über SFTP ist die Pfadprüfung zeitlich begrenzt. Eine fehlende Quelle wird als „Datei nicht gefunden“ gemeldet. Beim Anlegen von Ordnern und beim Umbenennen meldet der Dateimanager Zeitüberschreitungen und Verbindungsabbrüche bei der Pfadprüfung verständlich."
+bereich = "terminal"
+
+[[entries]]
+kind = "behoben"
+text = "Der Dateimanager räumt SFTP-Probeordner auch bei kurz verspäteter Bestätigung auf. Wenn der Server das Anlegen von Ordnern sperrt, ermittelt Deck das angemeldete Konto über eine exklusiv angelegte Probedatei. Damit bleiben Uploads und Verschiebungen in eigenen Ordnern möglich. Langsame Antworten beim Schließen einer Probe blockieren Dateiaktionen in eigenen Ordnern nicht mehr. Wird eine Verknüpfung in den Ordner verschoben, auf den sie zeigt, meldet Deck den tatsächlichen Zielpfad auch bei Linkzielen mit doppeltem führendem Schrägstrich auf Linux zurück."
+bereich = "terminal"
+
+[[entries]]
+kind = "behoben"
+text = "Antworten einzelne Docker-Server langsam, fehlen die Ports gestoppter Container nicht mehr gleich auf allen Servern. Die Container-Liste liest jetzt bis zu vier Server gleichzeitig und ist damit bei langsamen Servern schneller da."
+bereich = "docker"
+
+[[entries]]
+kind = "behoben"
+text = "Beim Stack-Update bleibt der Haken bei „Volumes vorher sichern“ stehen, auch wenn sich die gewählten Dienste so nicht sichern lassen oder die Prüfung scheitert. Das Update ist dann gesperrt, bis die Sicherung möglich ist oder du den Haken herausnimmst. Über „Erneut prüfen“ startest du die Prüfung neu."
+bereich = "docker"
+
+[[entries]]
+kind = "behoben"
+text = "Die Container-Liste gibt die verfügbare Zeit für Portabfragen an die Server, die sie brauchen. Fehlen Portangaben, zeigt die Liste das beim betroffenen Container an."
+bereich = "docker"
+
+[[entries]]
+kind = "behoben"
+text = "Fehlen auf einem Docker-Server Portangaben, weist der Adress-Check darauf hin, wenn sich ein Port deshalb nicht zuordnen lässt."
+bereich = "npm"
+
+[[entries]]
+kind = "behoben"
+text = "Sind beim Stack-Update alle angebotenen Dienste angehakt, zeigt „Erneut prüfen“ auch neu gefundene Updates an, ohne sie anzuhaken."
+bereich = "docker"
+
+[[entries]]
+kind = "behoben"
+text = "Ersetzt du im Nginx Proxy Manager ein Zertifikat durch eines mit demselben Ablaufdatum, richtet sich die Warnfrist jetzt nach der Gültigkeitsdauer des neuen Zertifikats."
+bereich = "npm"
+
+[[entries]]
+kind = "behoben"
+text = "Hat ein Servername mehrere Adressen, meldet die Ping-Prüfung erst dann einen Ausfall, wenn keine davon antwortet. Bisher zählte nur die erste Adresse, das konnte zum Beispiel bei Proxmox-Knoten zu Fehlalarmen führen."
+
+[[entries]]
+kind = "behoben"
+text = "Bricht unter Linux eine Ping-Prüfung nach einer Antwort wegen eines Socketfehlers ab, bleibt der Server erreichbar. Deck wertet nur die abgeschlossenen Messungen aus. So können ungesendete Pings keinen Fehlalarm wegen Paketverlusts mehr auslösen."
+
+[[entries]]
+kind = "behoben"
+text = "Die VM-Konsole berücksichtigt die beim Verbinden gewählte Größe und passt sich auf schmalen Bildschirmen beim Drehen an."
+bereich = "proxmox"
+
+[[entries]]
+kind = "behoben"
+text = "Auf schmalen Bildschirmen zeigt die Übersicht Ladezustände und Fehler direkt in den betroffenen Kacheln. Meldungen und Freigaben bleiben auch bei Ladefehlern erreichbar. Kleine Texte und Tippflächen sind größer. Links im Satz behalten ihre Zeilenhöhe und Tabellen lassen mehr Platz für ganze Wörter."
+
+[[entries]]
+kind = "behoben"
+text = "Während der Anmeldung bleiben Benutzername und Passwort vorübergehend gesperrt. Lehnt der Server die Anmeldung ab oder gibst du zu viele falsche Zwei-Faktor-Codes ein, ist das Passwortfeld leer und bereit für die neue Eingabe. Bei einem Verbindungsabbruch kannst du es erneut versuchen, ohne das Passwort noch einmal einzugeben."
+
+[[entries]]
+kind = "behoben"
+text = "Der CVE-Abgleich für Ubuntu wertet das Sicherheitsarchiv vollständig aus. Bisher war es für die vorgesehenen Grenzen zu groß, sodass viele Meldungen fehlten. Shield legt daraus einen kleinen Index an, den alle Ubuntu-Server nutzen und der einen Neustart übersteht. Solange die Quelle bestätigt, dass sich das Archiv nicht geändert hat, verwendet Shield ihn weiter."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Bei Ubuntu meldet der CVE-Abgleich wie bei Debian nur Lücken, für die ein Update bereitsteht. Lücken ohne verfügbare Korrektur erscheinen als Zahl unter dem Ergebnis. Ubuntu-Versionen, für die neue Korrekturen nur noch über Ubuntu Pro erscheinen, zum Beispiel 20.04 und älter, gelten als nicht unterstützt statt als unauffällig. Shield nennt dazu den Grund und was du tun kannst."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Lange CVE-Listen zeigen zunächst die 100 schwersten Funde und die Gesamtzahl. Über „Weitere anzeigen“ blendest du die nächsten ein. Je Quellpaket führt Shield höchstens 100 Funde einzeln auf und nennt darunter, wie viele weitere es in welchen Paketen gibt. So bleibt die Seite auch dann schnell, wenn auf einem Server noch alte Kernel installiert sind."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Der Verbindungstest von Nodvard KI und ihre Statusanzeige erkennen jetzt auch Modelle, die vor der Antwort erst nachdenken. Bisher meldete Deck bei solchen Modellen, der KI-Server liefere keinen Antworttext, und zeigte Nodvard KI als nicht erreichbar an, obwohl Anfragen funktionierten. Lehnt ein Server die Begrenzung der Antwortlänge ab, die der Test mitschickt, wiederholt Deck den Test einmal ohne diese Begrenzung."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "Beim Ausnehmen eines Ordners erklärt Shield jetzt richtig, dass es auf dem gewählten Server auch die Eigentümer und Schreibrechte der Unterordner und Dateien prüft."
+bereich = "shield"
+
+[[entries]]
+kind = "behoben"
+text = "„Neues Skript“ öffnet den Editor auch bei leerer Liste. Nach dem Speichern bleibt der Editor offen. Die Liste zeigt gespeicherte Skripte und Änderungen an Dauerfreigaben sofort an, auch wenn das Nachladen fehlschlägt. Nach dem Löschen des letzten Skripts erscheint wieder „Noch keine Skripte“."
+bereich = "scripts"

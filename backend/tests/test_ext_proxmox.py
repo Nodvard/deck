@@ -1547,6 +1547,9 @@ async def test_snapshot_names_have_separate_flap_limits(client, db_session, test
     result = await client.post(
         url, json={"payload": {"snapname": "daily", "note": "Test"}, "reason": "Test"}, headers=headers,
     )
+    assert result.status_code == 422, result.text
+
+    result = await client.post(url, json={"payload": {"snapname": "daily"}, "reason": "Test"}, headers=headers)
     assert result.status_code == 403, result.text
     assert result.json()["gate_decision"]["rule"] == "flap_limit"
 
@@ -2835,6 +2838,34 @@ async def test_node_actions_refresh_packages_and_reboot_only_for_nodes(client, d
         assert approved["status"] == "succeeded", approved
     node_name = node.provider_ref.split("/")[2]
     assert state["node_calls"] == [("apt_update", node_name), ("reboot", node_name)]
+
+
+@pytest.mark.asyncio
+async def test_every_guest_and_node_action_rejects_undeclared_fields(client, db_session, test_settings, mock_proxmox):
+    base_url, _ = mock_proxmox
+    token = await _setup_proxmox(client, db_session, test_settings, base_url)
+    await _run_discovery()
+    node = (await db_session.scalars(select(Host).where(Host.kind == "hypervisor"))).first()
+    vm = (await db_session.scalars(select(Host).where(Host.name == "proxmox-primary-vm-100"))).one()
+    headers = _auth_header(token)
+    needed = {
+        "vm.snapshot_rollback": {"snapname": "vor-update"}, "vm.snapshot_delete": {"snapname": "vor-update"},
+        "vm.config_set": {"changes": {"cores": 4}},
+    }
+
+    seen = set()
+    for host in (vm, node):
+        for spec in (await client.get(f"/api/v1/hosts/{host.id}/actions", headers=headers)).json():
+            action = spec["action_type"]
+            seen.add(action)
+            url = f"/api/v1/hosts/{host.id}/actions/{action}"
+            payload = needed.get(action, {})
+            extra = await client.post(url, json={"payload": {**payload, "command": "x"}, "reason": "Test"}, headers=headers)
+            assert extra.status_code == 422, (action, extra.text)
+            assert "„command“ ist hier nicht vorgesehen" in extra.json()["detail"], action
+            plain = await client.post(url, json={"payload": payload, "reason": "Test"}, headers=headers)
+            assert plain.status_code == 202, (action, plain.text)
+    assert {"vm.snapshot_rollback", "vm.start", "node.reboot"} <= seen
 
 
 @pytest.mark.asyncio

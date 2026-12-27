@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi import HTTPException
 from nodvard_deck.api.v1 import hosts as hosts_api
 from nodvard_deck.api.v1.hosts import (
     HostOut,
@@ -333,8 +334,11 @@ def ssh_metrics_provider(monkeypatch):
                 del sys.modules[name]
 
 
+@pytest.mark.parametrize("include_partial", [False, True])
 @pytest.mark.parametrize("mode", ["provider_only", "combined", "provider_unavailable", "provider_slow"])
-async def test_guest_history_keeps_provider_values(db_session, test_settings, tmp_path, monkeypatch, metrics_runtime, metrics_owner, mode):
+async def test_guest_history_keeps_provider_values(
+    db_session, test_settings, tmp_path, monkeypatch, metrics_runtime, metrics_owner, mode, include_partial,
+):
     _, _, ctx = _build(tmp_path, permissions=["hosts.write", "hosts.read"])
     guest = (await ctx.hosts.upsert_discovered([_discovered(kind="lxc")]))[0]
     await hosts.add_credential(
@@ -375,11 +379,14 @@ async def test_guest_history_keeps_provider_values(db_session, test_settings, tm
                     "cpu_percent": value, "fs_used_percent:/": 80.0,
                     "ping_available": 0.0, "ping_error": 2.0, "port_down_percent": 0.0,
                 })
+        request = get_host_metrics_history(guest.id, db_session, metrics_owner, include_partial=include_partial)
         if mode == "provider_slow":
-            history = await asyncio.wait_for(get_host_metrics_history(guest.id, db_session, metrics_owner), timeout=1)
+            history = await asyncio.wait_for(request, timeout=1)
             assert cancelled.is_set()
         else:
-            history = await get_host_metrics_history(guest.id, db_session, metrics_owner)
+            history = await request
+        failed = mode in ("provider_unavailable", "provider_slow")
+        assert history.unavailable_sources == (["provider"] if failed else [])
         if mode == "provider_only":
             assert history.source == "provider"
             assert history.series["cpu_percent"] == [5.0, 6.0, 9.0, 10.0, 11.0]
@@ -460,6 +467,101 @@ async def test_guest_history_falls_back_without_local_series(
         assert history.series == {"cpu_percent": [12.0]}
         assert (history.ping_available_latest, history.ping_error_latest) == (state, reason)
         assert history.unavailable_sources == (["lattice"] if local == "unreadable" else [])
+    finally:
+        store.close()
+
+
+# Der Gast hat SSH, Proxmox ergänzt nur: Fällt es aus, kommt auch ohne include_partial kein 502.
+# Den 502 ohne eigene Messung als Hauptquelle prüft test_reachability.py.
+# Beide Fälle am selben Gast stellt test_failed_provider_is_502_only_as_main_source gegenüber.
+@pytest.mark.parametrize("include_partial", [False, True])
+@pytest.mark.parametrize("local_values, local_sources, provider_result, unavailable", [
+    ([], None, "failed", ["provider"]),
+    ([30.0], None, "empty", []),
+    ([30.0], None, "nothing_new", []),
+    ([30.0], ["lattice"], "failed", ["provider", "lattice"]),
+    ([30.0], ["provider"], "failed", ["provider"]),
+])
+async def test_guest_history_names_only_a_failed_provider(
+    db_session, test_settings, tmp_path, monkeypatch, metrics_runtime, metrics_owner,
+    local_values, local_sources, provider_result, unavailable, include_partial,
+):
+    _, _, ctx = _build(tmp_path, permissions=["hosts.write", "hosts.read"])
+    guest = (await ctx.hosts.upsert_discovered([_discovered(kind="lxc")]))[0]
+    await hosts.add_credential(
+        db_session, test_settings, host_id=guest.id, kind="ssh_password", username="admin", port=22,
+        secret_value="test-password",
+    )
+    await db_session.commit()
+    now = 1_800_000_000
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    class Provider(_ProviderMetrics):
+        async def history(self, host, range_name):
+            if provider_result == "failed":
+                raise TimeoutError
+            series = {} if provider_result == "empty" else {"cpu_percent": [None]}
+            return {"step_s": 60, "timestamps": [now - 60], "series": series, "max": {}}
+
+    metrics_runtime.capabilities.provide("system", MetricsProvider, _SshMetrics())
+    metrics_runtime.capabilities.provide("test-ext", MetricsProvider, Provider())
+    store = metrics_history.MetricsStore(tmp_path / "metrics.db")
+    collector = metrics_history.MetricsCollector(store, interval_s=30, raw_retention_s=3600, rollup_retention_s=86400)
+    monkeypatch.setattr(metrics_history, "_collector", collector)
+    if local_sources:
+        query = store.query_hosts
+        monkeypatch.setattr(
+            store, "query_hosts",
+            lambda *args, **kwargs: {**query(*args, **kwargs), "unavailable_sources": local_sources},
+        )
+    try:
+        for value in local_values:
+            store.insert(guest.id, now, {"cpu_percent": value})
+        history = await get_host_metrics_history(guest.id, db_session, metrics_owner, include_partial=include_partial)
+        assert history.source == "lattice"
+        assert not history.includes_provider_history
+        assert [v for v in history.series.get("cpu_percent", []) if v is not None] == local_values
+        assert history.unavailable_sources == unavailable
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("has_ssh", [True, False])
+async def test_failed_provider_is_502_only_as_main_source(
+    db_session, test_settings, tmp_path, monkeypatch, metrics_runtime, metrics_owner, has_ssh,
+):
+    _, _, ctx = _build(tmp_path, permissions=["hosts.write", "hosts.read"])
+    guest = (await ctx.hosts.upsert_discovered([_discovered(kind="lxc")]))[0]
+    if has_ssh:
+        await hosts.add_credential(
+            db_session, test_settings, host_id=guest.id, kind="ssh_password", username="admin", port=22,
+            secret_value="test-password",
+        )
+    await db_session.commit()
+    now = 1_800_000_000
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    class Provider(_ProviderMetrics):
+        async def history(self, host, range_name):
+            raise TimeoutError
+
+    metrics_runtime.capabilities.provide("system", MetricsProvider, _SshMetrics())
+    metrics_runtime.capabilities.provide("test-ext", MetricsProvider, Provider())
+    store = metrics_history.MetricsStore(tmp_path / "metrics.db")
+    collector = metrics_history.MetricsCollector(store, interval_s=30, raw_retention_s=3600, rollup_retention_s=86400)
+    monkeypatch.setattr(metrics_history, "_collector", collector)
+    try:
+        store.insert(guest.id, now, {"cpu_percent": 30.0})
+        request = get_host_metrics_history(guest.id, db_session, metrics_owner, include_partial=False)
+        if has_ssh:
+            history = await request
+            assert history.source == "lattice"
+            assert [v for v in history.series["cpu_percent"] if v is not None] == [30.0]
+            assert history.unavailable_sources == ["provider"]
+        else:
+            with pytest.raises(HTTPException) as failed:
+                await request
+            assert failed.value.status_code == 502
     finally:
         store.close()
 

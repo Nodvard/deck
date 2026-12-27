@@ -2081,6 +2081,7 @@ function TopIssues({ issues }) {
 // src/SecurityChecks.tsx
 import { useCallback as useCallback6, useEffect as useEffect7, useState as useState8 } from "react";
 import { Fragment as Fragment5, jsx as jsx9, jsxs as jsxs9 } from "react/jsx-runtime";
+var FINDINGS_PER_STEP = 100;
 var SEVERITIES = {
   critical: { label: "Kritisch", tone: "bad" },
   high: { label: "Hoch", tone: "bad" },
@@ -2095,9 +2096,13 @@ function CheckedAt({ value, previous = false }) {
   ] });
 }
 function CveResults({ check }) {
+  const [visible, setVisible] = useState8(FINDINGS_PER_STEP);
   if (!check) return /* @__PURE__ */ jsx9("p", { className: "text-sm text-white/55", children: "Noch keine CVE-Pr\xFCfung. Bekannte Sicherheitsl\xFCcken wurden noch nicht abgeglichen." });
   const hasResults = check.status === "ok";
   const partial = hasResults && Boolean(check.error);
+  const truncated = check.truncated ?? [];
+  const shown = Math.min(visible, check.findings.length);
+  const total = truncated.reduce((sum, { count: count2 }) => sum + count2, check.findings.length);
   return /* @__PURE__ */ jsxs9(Fragment5, { children: [
     !hasResults && /* @__PURE__ */ jsxs9("p", { className: "text-sm text-amber-200", children: [
       check.status === "unsupported" ? "CVE-Pr\xFCfung f\xFCr dieses System nicht verf\xFCgbar." : "CVE-Pr\xFCfung nicht abgeschlossen.",
@@ -2122,7 +2127,7 @@ function CveResults({ check }) {
       !partial && check.findings.length === 0 && /* @__PURE__ */ jsx9("p", { className: "text-sm text-white/55", children: "Keine L\xFCcken, f\xFCr die es eine Korrektur gibt." }),
       check.findings.length > 0 && /* @__PURE__ */ jsxs9(Fragment5, { children: [
         check.findings.some((finding) => finding.fixed_version) && /* @__PURE__ */ jsx9("p", { className: "mb-2 text-xs text-white/50", children: "F\xFCr Funde mit Korrekturversion gilt: Es gibt beim Hersteller der Distribution eine Korrektur, installiert ist eine \xE4ltere Version: aktualisieren oder, bei Altpaketen ohne Quelle, entfernen." }),
-        /* @__PURE__ */ jsx9("ul", { className: "divide-y divide-white/[0.06]", children: check.findings.map((finding) => {
+        /* @__PURE__ */ jsx9("ul", { className: "divide-y divide-white/[0.06]", children: check.findings.slice(0, visible).map((finding) => {
           const severity = SEVERITIES[finding.severity.toLowerCase()] ?? { label: "Unbekannt", tone: "neutral" };
           return /* @__PURE__ */ jsxs9("li", { className: "py-2 text-sm", children: [
             /* @__PURE__ */ jsxs9("div", { className: "flex flex-wrap items-center gap-2", children: [
@@ -2139,10 +2144,18 @@ function CveResults({ check }) {
             ] }),
             /* @__PURE__ */ jsx9("p", { className: "break-all text-xs text-white/55", children: finding.fixed_version ? `Behoben ab: ${finding.fixed_version}` : "Noch keine behobene Version bekannt." })
           ] }, `${finding.package}:${finding.installed_version}:${finding.cve}`);
-        }) })
+        }) }),
+        total > shown && /* @__PURE__ */ jsxs9("div", { className: "mt-2 flex flex-wrap items-center gap-3", children: [
+          /* @__PURE__ */ jsx9("p", { className: "text-xs text-white/55", children: `${shown.toLocaleString("de-DE")} von ${total.toLocaleString("de-DE")} Funden angezeigt, die schwersten zuerst.` }),
+          check.findings.length > shown && /* @__PURE__ */ jsx9(Button, { small: true, onClick: () => setVisible((count2) => count2 + FINDINGS_PER_STEP), children: "Weitere anzeigen" })
+        ] }),
+        truncated.length > 0 && /* @__PURE__ */ jsxs9("div", { className: "mt-2 text-xs text-white/55", children: [
+          /* @__PURE__ */ jsx9("p", { children: "Shield listet je Quellpaket nur die schwersten Funde einzeln auf. Dazu kommen:" }),
+          /* @__PURE__ */ jsx9("ul", { className: "mt-1 space-y-1", children: truncated.map(({ source, packages, count: count2 }) => /* @__PURE__ */ jsx9("li", { className: "break-words", children: `${source}: ${count2.toLocaleString("de-DE")} ${count2 === 1 ? "weiterer Fund" : "weitere Funde"} (${packages.join(", ")})` }, source)) })
+        ] })
       ] })
     ] }),
-    hasResults && check.unrated && (check.unrated.no_fix > 0 || check.unrated.undetermined > 0 || (check.unrated.foreign ?? 0) > 0) && /* @__PURE__ */ jsxs9("p", { className: "mt-3 text-xs text-white/50", children: [
+    check.unrated && (check.unrated.no_fix > 0 || check.unrated.undetermined > 0 || (check.unrated.foreign ?? 0) > 0) && /* @__PURE__ */ jsxs9("p", { className: "mt-3 text-xs text-white/50", children: [
       "Nicht gemeldet:",
       check.unrated.no_fix > 0 ? ` ${check.unrated.no_fix} L\xFCcken ohne verf\xFCgbare Korrektur${check.unrated.unimportant > 0 ? ` (davon ${check.unrated.unimportant} von Debian als unbedeutend eingestuft)` : ""}.` : "",
       check.unrated.undetermined > 0 ? ` ${check.unrated.undetermined} L\xFCcken noch nicht bewertet.` : "",
@@ -2284,7 +2297,7 @@ function SecurityChecks({ canManage }) {
       ] }),
       actionErrors[host.host_id] && /* @__PURE__ */ jsx9(Notice, { text: `Sicherheitspr\xFCfung: ${actionErrors[host.host_id]}` }),
       /* @__PURE__ */ jsxs9("div", { className: "grid grid-cols-1 gap-3 lg:grid-cols-2", children: [
-        /* @__PURE__ */ jsx9(Card, { title: "Bekannte Sicherheitsl\xFCcken (CVE)", description: "Abgleich der installierten Pakete mit bekannten Schwachstellen.", actions: /* @__PURE__ */ jsx9("a", { className: buttonClass("secondary", true), href: `/ext/${EXT_ID}/soc?tab=updates&host=${encodeURIComponent(host.host_id)}`, children: "Updates ansehen" }), children: /* @__PURE__ */ jsx9(CveResults, { check: host.cve }) }),
+        /* @__PURE__ */ jsx9(Card, { title: "Bekannte Sicherheitsl\xFCcken (CVE)", description: "Abgleich der installierten Pakete mit bekannten Schwachstellen.", actions: /* @__PURE__ */ jsx9("a", { className: buttonClass("secondary", true), href: `/ext/${EXT_ID}/soc?tab=updates&host=${encodeURIComponent(host.host_id)}`, children: "Updates ansehen" }), children: /* @__PURE__ */ jsx9(CveResults, { check: host.cve }, host.cve?.checked_at) }),
         /* @__PURE__ */ jsx9(Card, { title: "Externe Pr\xFCfung", description: "Erreichbare TCP-Ports und HTTPS-Zertifikate, gepr\xFCft aus dem Heimnetz (von Deck aus), nicht aus dem Internet.", actions: canManage ? /* @__PURE__ */ jsxs9("label", { className: "flex items-center gap-2 text-xs", children: [
           /* @__PURE__ */ jsx9("input", { type: "checkbox", role: "switch", "aria-label": `Externe Pr\xFCfung f\xFCr ${host.host_name}`, checked: host.external_enabled, disabled: busy.has(host.host_id) || host.running, onChange: (event) => void change(host, event.target.checked) }),
           "Aktiv"
@@ -3193,8 +3206,8 @@ function Findings({ title, rows }) {
   ] });
 }
 function HostReport({ host: h }) {
-  const unrated = h.cve?.status === "ok" ? h.cve.unrated : null;
-  const listedFindings = h.cve?.findings ?? 0;
+  const unrated = h.cve?.unrated;
+  const totalFindings = h.cve?.findings ?? 0;
   const externalSucceeded = h.external?.status === "ok" || h.external?.status === "warning";
   const portScanComplete = h.external?.ports_complete === true;
   const externalProblem = h.external && (!externalSucceeded || !portScanComplete) ? h.external.status === "unavailable" || externalSucceeded ? "Pr\xFCfung unvollst\xE4ndig" : "Pr\xFCfung fehlgeschlagen" : null;
@@ -3239,7 +3252,7 @@ function HostReport({ host: h }) {
       ] }),
       /* @__PURE__ */ jsxs14("div", { children: [
         /* @__PURE__ */ jsx14("dt", { children: "CVE-Abgleich" }),
-        /* @__PURE__ */ jsx14("dd", { children: h.cve ? h.cve.status === "ok" ? `${listedFindings} Fund${listedFindings === 1 ? "" : "e"} in der Fundliste, davon ${h.cve.critical} kritisch und ${h.cve.high} hoch` : h.cve.status === "unsupported" ? "Nicht unterst\xFCtzt" : "Pr\xFCfung fehlgeschlagen" : h.cve === void 0 || h.checks_recorded === false ? "In diesem \xE4lteren Bericht nicht erfasst" : "Noch kein gespeicherter CVE-Abgleich" }),
+        /* @__PURE__ */ jsx14("dd", { children: h.cve ? h.cve.status === "ok" ? `${totalFindings} Fund${totalFindings === 1 ? "" : "e"} insgesamt, davon ${h.cve.critical} kritisch und ${h.cve.high} hoch` : h.cve.status === "unsupported" ? "Nicht unterst\xFCtzt" : "Pr\xFCfung fehlgeschlagen" : h.cve === void 0 || h.checks_recorded === false ? "In diesem \xE4lteren Bericht nicht erfasst" : "Noch kein gespeicherter CVE-Abgleich" }),
         unrated && (unrated.no_fix > 0 || unrated.undetermined > 0) && /* @__PURE__ */ jsxs14("dd", { className: "text-xs text-white/50", children: [
           unrated.no_fix > 0 && `${unrated.no_fix} L\xFCcken ohne verf\xFCgbare Korrektur${unrated.unimportant > 0 ? ` (davon ${unrated.unimportant} von Debian als unbedeutend eingestuft)` : ""}. `,
           unrated.undetermined > 0 && `${unrated.undetermined} L\xFCcken noch nicht bewertet.`
@@ -4599,7 +4612,7 @@ function QuarantineTab({ canManage, hosts, revision, onRefresh }) {
     );
     if (!ok) return;
     const sure = await deck().confirmDialog(
-      `Letzte Frage: Die Ausnahme f\xFCr \u201E${g.folder}\u201C samt Unterordnern gilt auf allen Servern, nicht nur auf ${g.host_name}. Shield pr\xFCft die Rechte des Ordners nur auf ${g.host_name}, einschlie\xDFlich seiner Unterordner. Die Rechte der Dateien darin werden nicht gepr\xFCft. Auch in Ordner von root k\xF6nnen fremde Dateien gelangen, etwa durch Container. Auf den anderen Servern wird nicht gepr\xFCft, ob dort andere Konten in den Ordner schreiben d\xFCrfen. Wirklich f\xFCr alle Server ausnehmen?`,
+      `Letzte Frage: Die Ausnahme f\xFCr \u201E${g.folder}\u201C samt Unterordnern gilt auf allen Servern, nicht nur auf ${g.host_name}. Shield pr\xFCft die Rechte des Ordners nur auf ${g.host_name}. Dort pr\xFCft Shield auch die Eigent\xFCmer und Schreibrechte der Unterordner und regul\xE4ren Dateien. Auch in Ordner von root k\xF6nnen fremde Dateien gelangen, etwa durch Container. Auf den anderen Servern wird nicht gepr\xFCft, ob dort andere Konten in den Ordner schreiben d\xFCrfen. Wirklich f\xFCr alle Server ausnehmen?`,
       { danger: true, confirmLabel: "Ja, f\xFCr alle Server" }
     );
     if (!sure) return;

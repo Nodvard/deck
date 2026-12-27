@@ -207,9 +207,10 @@ POST /api/v1/auth/refresh        → {refresh_token?, refresh_key?, previous_ses
                                    ungültigen Tokens je Adresse (erfolgreiche zählen nur je Konto).
                                    Eine Web-Anmeldung braucht dazu `refresh_key`: Fehlt er oder stimmt er nicht,
                                    401, und die Anmeldung bleibt unverändert
-POST /api/v1/auth/logout         → {refresh_token?, refresh_key?}
+POST /api/v1/auth/logout         → {refresh_token?, refresh_key?, previous_refresh_key?}
                                    → Refresh-Token widerrufen (bei Web: den des Cookies, nur mit passendem
-                                   `refresh_key`) und das Cookie löschen; die Antwort ist immer 204
+                                   `refresh_key` oder `previous_refresh_key`) und das Cookie löschen; die Antwort
+                                   ist immer 204
 GET  /api/v1/capabilities        → was dieser Server kann
 GET  /api/v1/einrichtung/{token} → das Einrichtungsskript für den kurzen Einrichtungsbefehl als `text/plain`
                                    (genau `one_liner` aus `GET /hosts/{id}/credentials/{cid}/setup` mit Zeilenende).
@@ -261,7 +262,11 @@ der Antwort auf `/auth/refresh` nicht noch einmal. Ob er nötig ist, entscheidet
 der Weg des Tokens (Cookie oder Body): Nur `android` und `cli` kommen ohne ihn aus.
 Neben dem aktuellen Wert hält die Oberfläche den der Anmeldung davor. Melden sich zwei Tabs fast gleichzeitig an, kann das
 gemeinsame Cookie nämlich zur anderen Anmeldung gehören. Antwortet `/auth/refresh` auf den aktuellen Wert mit 401, versucht
-sie es genau einmal mit dem anderen; Abmelden entfernt beide.
+sie es genau einmal mit dem anderen. Zum Abmelden schickt sie beide in einem einzigen Aufruf von `/auth/logout`, den
+aktuellen als `refresh_key` und den davor als `previous_refresh_key`, und entfernt beide. Der Server sucht die Anmeldung
+des Cookies zuerst mit dem aktuellen, dann mit dem vorigen Wert und beendet die gefundene. Zwei Aufrufe nacheinander helfen
+nicht, denn schon die erste Antwort löscht das Cookie. Das Cookie allein beendet nie eine Web-Anmeldung, sonst könnte ein
+Dienst auf einem anderen Port desselben Rechnernamens sie beenden.
 Wer dieselbe Installation unter einem Rechnernamen auf zwei Ports öffnet, hat je Port einen eigenen zweiten Wert, aber nur
 ein gemeinsames Cookie: Die Anmeldung auf dem einen Port beendet die auf dem anderen, sobald diese sich verlängern will.
 Ohne passenden Wert ändert sich nichts: `/auth/refresh` antwortet 401, `/auth/logout` löscht nur das Cookie. Ein eigener
@@ -657,9 +662,11 @@ Protokoll):
   sie gleich bleibt. Explizite Bestätigungen erscheinen in `host.updated` unter `detail.confirmed_reachability_address`.
   Deck prüft die Adresse, sobald Proxmox sie ebenfalls meldet.
 - `GET /hosts/{id}/metrics/history` liefert den Verlauf für `range` (`1h`, `6h`, `24h`, `7d`, `30d`, Standard `1h`).
-  Scheitert der Abruf beim Anbieter, liefert `include_partial=true` vorhandene eigene Prüfdaten (Standard `false`,
-  dann kommt `502`). `unavailable_sources` nennt ausgefallene Quellen bei einer Teilantwort (`provider` für den
-  Anbieter, `lattice` für Decks eigene Messungen).
+  Ist der Anbieter die Hauptquelle und sein Abruf scheitert, liefert `include_partial=true` vorhandene eigene
+  Prüfdaten (Standard `false`, dann kommt `502`). Ergänzt der Anbieter nur Decks eigene Messungen (Linux-Gast mit
+  SSH-Zugang), kommt bei seinem Ausfall unabhängig von `include_partial` `200` mit den eigenen Messungen, solange
+  diese lesbar sind, und `provider` steht in `unavailable_sources`. Das Feld nennt ausgefallene Quellen bei einer
+  Teilantwort (`provider` für den Anbieter, `lattice` für Decks eigene Messungen).
   `ping_available_latest` nennt den letzten Ping-Zustand im Zeitraum (`-1` ausgeschaltet, `0` keine Messung möglich,
   `1` gemessen, `null` unbekannt). Bei einer fehlenden Messung nennt `ping_error_latest` einen bekannten Grund
   (`unresolved` Adresse nicht auflösbar, `timeout` Zeitlimit überschritten, sonst `null`).
@@ -1019,7 +1026,8 @@ Verwaltete Schlüssel, Wert ungültig → `422`:
   Die Meldungsarten `host.ping_down` und `host.ping_up` stehen für einen Ping-Ausfall oder ersatzweise Port-Ausfall
   und dessen Ende. `host.packet_loss` und `host.packet_loss_up` stehen für Paketverlust ab der Warnschwelle und
   dessen Ende. Wird Ping ausgeschaltet oder fällt die Messung aus, bleiben offene Ping-Alarme bestehen.
-  Eine Entwarnung folgt erst nach einer passenden neuen Ping-Messung.
+  Eine Entwarnung folgt erst nach einer passenden neuen Ping-Messung. Hat ein Name mehrere Adressen, gilt die erste,
+  die auf Ping antwortet; `100` % Verlust heißt, dass keine geantwortet hat.
   Die internen Merker `hosts.reachability.state` und `hosts.reachability.ping_state` fehlen in `GET /settings`.
 - `hosts.metrics_alerts.*` steuert Warnungen bei fehlenden Messwerten unabhängig von der Portprüfung. Nach Ablauf
   der Wartezeit meldet Deck den Ausfall als `host.metrics_missing`, bei neuen Messwerten folgt `host.metrics_recovered`.
@@ -1482,7 +1490,13 @@ Ein `POST` auf eine zustandsverändernde Ressource antwortet:
   Satz, der das Feld nennt und sagt, was nicht stimmt. Es entsteht dann keine Aktion und nichts geht ans Gate. Die
   Prüfung deckt `type`, `enum`, `pattern`, `minLength`/`maxLength`, `minimum`/`maximum`, `properties`, `required`,
   `additionalProperties`, `items` und `minItems`/`maxItems` ab; andere Schlüsselwörter werden nicht geprüft (nicht
-  abgelehnt). Verbindlich prüft weiterhin der Ausführer der Aktion.
+  abgelehnt). Verbindlich prüft weiterhin der Ausführer der Aktion. Ebenso `422` gibt es für ein Feld, das weder in
+  `properties` oder `required` des `params_schema` steht (auch in Zweigen von `allOf`, `anyOf` und `oneOf`) noch das
+  `command_field` der Aktion ist, auch wenn die Aktion kein `params_schema` hat. `$ref`, `patternProperties` und
+  `if`/`then` werden dafür nicht aufgelöst. Erlaubt das Schema weitere Felder mit `additionalProperties` (`true` oder ein
+  Schema), bleibt es dabei. Mit `additionalProperties: false` gelten nur die Schlüssel aus `properties`, auch das
+  `command_field` muss dann dort stehen. Einen offenen Vorschlag mit einem nicht vorgesehenen Feld lehnt das Gate bei der
+  Freigabe mit `409` ab.
 
 Dass `202` der Normalfall ist, folgt aus dem Aktions-Gate
 ([01 §4](01-ARCHITECTURE.md#4-das-aktions-gate)): Vorschlagen und Ausführen sind getrennte
@@ -1784,7 +1798,7 @@ Der Serverstand enthält:
 | `host_id`, `host_name` | Kennung und Anzeigename |
 | `running` | Ob ein manueller oder geplanter Lauf aktiv ist |
 | `external_enabled` | Wirksamer Schalter für die Außenprüfung |
-| `cve` | `null` vor der ersten Prüfung, sonst `{status, checked_at, findings[], counts, error, unrated}` |
+| `cve` | `null` vor der ersten Prüfung, sonst `{status, checked_at, findings[], truncated[], counts, error, unrated}` |
 | `external` | `null` vor der ersten Außenprüfung, sonst `{status, checked_at, open_ports[], new_ports[], certificates[], warnings[], error}` |
 
 Zeitangaben sind Unix-Sekunden. `cve.status` ist `ok`, `error` oder `unsupported`.
@@ -1792,9 +1806,12 @@ Bei einer unvollständigen Prüfung ohne Funde ist der Status `error`. Liegen be
 mit `ok` und einem Hinweis auf die unvollständige Prüfung in `error`.
 Ein CVE-Fund enthält `{package, installed_version, cve, severity, fixed_version}`.
 `severity` ist `critical`, `high`, `medium`, `low` oder `unknown`; `fixed_version` ist ohne bekannte Behebung `null`.
-`counts` enthält `high` und `critical` als Anzahl der Paket/CVE-Funde dieser Schwere.
-`findings` enthält bei Debian und Proxmox nur Lücken, für die Debian eine neuere Korrekturversion kennt als die installierte,
-dazu Lücken, deren Korrekturversion Debian unlesbar angibt (`fixed_version` ist dann `null`).
+`findings` ist nach Schwere sortiert und enthält je Quellpaket höchstens 100 Funde. Gibt es mehr, nennt `truncated` für
+dieses Quellpaket `{source, packages[], count}`: seinen Namen, die installierten Pakete mit nicht aufgeführten Funden und
+deren Anzahl. Sonst ist `truncated` leer. Alle Funde zusammen sind die Länge von `findings` plus die Summe der `count`.
+`counts` enthält `high` und `critical` als Anzahl aller Paket/CVE-Funde dieser Schwere, auch der nicht aufgeführten.
+Bei Debian, Proxmox und Ubuntu meldet Shield nur Lücken, für die die Distribution eine neuere Korrekturversion kennt als die
+installierte, bei Debian dazu Lücken, deren Korrekturversion unlesbar angegeben ist (`fixed_version` ist dann `null`).
 Bei Fedora steht für ein Sicherheitsupdate ohne CVE-Nummer dessen Update-Kennung (`FEDORA-…`) in `cve`.
 `unrated` zählt, was nicht gemeldet wird: `no_fix` (keine Korrektur verfügbar), davon `unimportant` (von Debian als unbedeutend
 eingestuft), `undetermined` (noch nicht bewertet) und `foreign` (Pakete, deren Version nicht aus Debian stammt, etwa `pve` oder `pmx`; nur offene, unbewertete und solche mit neuerer Korrektur).
@@ -2078,8 +2095,8 @@ Außer bei `ok` ist `checks` leer und `problems` `0`. Ein Eintrag von `checks[]`
 | Feld | Bedeutung |
 |---|---|
 | `proxy_id` | ID des Proxy-Hosts (`hosts[].id` in `GET /ext/npm/summary`) |
-| `status` | mit Container: sein Zustand (`running`, `stopped`, `restarting`, `paused`, `removing`; ein anderer Docker-Zustand steht wörtlich da, `unknown`, wenn er fehlt). Ohne Container: `unknown` (kein Ziel, kein Docker-Ziel oder nichts gefunden), `ambiguous` (mehrere Container passen) oder `unreachable` (der Server war nicht erreichbar, nicht geprüft) |
-| `tone` | `good` (läuft), `bad` (Container gestoppt), `warn` (startet ständig neu, ist angehalten, wird entfernt oder hat einen anderen Zustand; auch: Server nicht erreichbar), sonst `neutral` |
+| `status` | mit Container: sein Zustand (`running`, `stopped`, `restarting`, `paused`, `removing`; ein anderer Docker-Zustand steht wörtlich da, `unknown`, wenn er fehlt). Ohne Container: `unknown` (kein Ziel, kein Docker-Ziel, nichts gefunden oder fehlende Portangaben), `ambiguous` (mehrere Container passen) oder `unreachable` (der Server war nicht erreichbar, nicht geprüft) |
+| `tone` | `good` (läuft), `bad` (Container gestoppt), `warn` (startet ständig neu, ist angehalten, wird entfernt oder hat einen anderen Zustand; auch bei unerreichbarem Server oder fehlenden Portangaben, die die Zuordnung verhindern), sonst `neutral` |
 | `text` | fertiger deutscher Satz |
 | `container` | Name des zugeordneten Containers oder `null` |
 | `docker_host` | Name des Servers oder `null` |
@@ -2094,8 +2111,10 @@ Treffer (ein Containername passt, aber der Server des Proxy Managers ist unbekan
 Container auf diesem Server, der `forward_port` veröffentlicht; läuft von mehreren genau einer, gewinnt er. (2)
 `host.docker.internal` und Docker-Gateways (`172.17.0.1` usw.) gelten als der Server, auf dem der Nginx Proxy Manager läuft;
 `localhost` nur, wenn er im Host-Netz läuft. (3) Sonst gilt das Ziel als Containername (oder Compose-Dienst) auf dem Server
-des Proxy Managers. Mehrere Treffer ergeben `ambiguous`, keiner `unknown`; das ist kein Fehler, das Ziel kann ein Dienst
-außerhalb von Docker sein. Zusätzliche Orte (`locations`) eines Proxy-Hosts werden nicht geprüft. Starten kann ein Client über
+des Proxy Managers. Mehrere Treffer ergeben `ambiguous`. Fehlen bei der Portprüfung auf dem Zielserver Portangaben
+und gibt es keinen oder nur einen gestoppten Treffer, liefert der Check `unknown` mit `warn` und `can_start` auf `false`.
+Bei sonst fehlendem Treffer ist `unknown` neutral. Das Ziel kann ein Dienst außerhalb von Docker sein.
+Zusätzliche Orte (`locations`) eines Proxy-Hosts werden nicht geprüft. Starten kann ein Client über
 den Aktionsweg des Servers: `POST /hosts/{docker_host_id}/actions/container.start` mit `{"payload": {"container": …},
 "reason": …}`, wie jede Aktion durch das Gate.
 
@@ -2800,6 +2819,11 @@ erteilen. Damit dies nur nach Bestätigung geschieht, liefert der Server bei off
 Bestätigung fehlt oder veraltet ist. Bestehende Clients lesen `pending_permissions` über `GET /extensions/{id}`, zeigen
 die Liste zur Bestätigung an und senden sie anschließend als `{"confirmed_permissions": [...]}`. Bei `409` lesen sie
 die Liste erneut. Ist sie leer, funktioniert der Aufruf weiterhin ohne Body. Deshalb bleibt der Body in OpenAPI optional.
+
+Ebenso `POST /hosts/{id}/actions/{action}`: Felder im `payload`, die die Aktion nicht nennt, ergeben jetzt `422` (früher
+wurden sie angenommen, siehe §3). Clients senden nur Felder, die `params_schema` oder `command_field` aus
+`GET /hosts/{id}/actions` nennt. `POST /actions/{id}/approve` antwortet mit `409`, wenn ein älterer Vorschlag aus dieser
+Route ein solches Feld enthält; er muss neu angelegt werden.
 
 Ebenso bei Erweiterungsrouten: Was eine Erweiterung ohne `permission=` einhängt, verlangt eine Anmeldung und antwortet
 ohne Token mit `401` (früher war es ohne Anmeldung erreichbar). Ohne Anmeldung geht nur, was sie ausdrücklich mit

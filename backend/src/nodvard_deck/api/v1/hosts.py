@@ -23,6 +23,7 @@ from sqlalchemy.exc import IntegrityError
 from ...core import gate as gate_service
 from ...core import ssh, ssh_retry
 from ...core.error_text import describe_connection_error, is_expected_connection_error
+from ...core.host_actions import provider_action_specs, undeclared_field
 from ...core.metrics_history import (
     get_metrics_collector,
     guest_metrics_fallback,
@@ -974,12 +975,14 @@ async def get_host_metrics_history(
                 return response("lattice", {**local, "unavailable_sources": ["provider"]})
             raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=error_message(exc, "Verlauf nicht abrufbar.")) from None
         return provider_response(data, local)
+    fallback_failed = False
     if fallback is not None:
         try:
             async with asyncio.timeout(_HISTORY_FALLBACK_TIMEOUT_S):
                 provider_data = await fallback(sdk_host, range)
         except Exception:  # noqa: BLE001 - eigene Messungen bleiben verfügbar
             logger.debug("host_metrics_history_fallback_unavailable host=%s", host_id)
+            fallback_failed = True
         else:
             if provider_data["series"]:
                 if local is None or not any(value is not None for series in local["series"].values() for value in series):
@@ -992,6 +995,10 @@ async def get_host_metrics_history(
         raise local_error
     if provider is None and not local["series"] and local["ping_available_latest"] is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Kein MetricsProvider für diesen Host registriert.")
+    if fallback_failed:
+        # `local` ist hier immer gesetzt: Ohne lesbare eigene Messungen endet die Anfrage schon oben mit `local_error`.
+        missing = {*local.get("unavailable_sources", []), "provider"}
+        local = {**local, "unavailable_sources": [name for name in ("provider", "lattice") if name in missing]}
     return response("lattice", local)
 
 
@@ -1032,19 +1039,10 @@ def _merge_reachability_history(data: dict, local: dict) -> None:
         columns.update({metric: [values.get(ts) for ts in axis] for metric, values in local_values.items()})
 
 
-async def _provider_action_specs(host: Host) -> list[ActionSpec]:
-    if host.provider_ext_id is None:
-        return []
-    provider = get_extension_runtime().capabilities.provided_by(HostProvider, host.provider_ext_id)
-    if provider is None:
-        return []
-    return [spec for spec in await provider.host_actions(host.provider_ref) if spec.host_bound]
-
-
 async def _resolve_action_spec(host: Host, action_type: str) -> tuple[str, ActionSpec] | None:
     owner = host.provider_ext_id
     if owner is not None:
-        for spec in await _provider_action_specs(host):
+        for spec in await provider_action_specs(host):
             if spec.action_type == action_type:
                 return owner, spec
     entry = get_extension_runtime().actions.get(action_type)
@@ -1076,7 +1074,7 @@ async def list_host_actions(host_id: str, session: SessionDep) -> list[ActionSpe
     provider_specs: list[ActionSpec] = []
     if host.provider_ext_id is not None:
         await release_connection(session)
-        provider_specs = await _provider_action_specs(host)
+        provider_specs = await provider_action_specs(host)
     provider_types = {spec.action_type for spec in provider_specs}
     specs = [
         ActionSpecOut.from_spec(spec) for spec in runtime.actions.all_host_bound()
@@ -1179,6 +1177,12 @@ async def trigger_host_action(
                 status_code=422,
                 detail=f"Ungültige Angaben für „{spec.label}“: {exc}",
             ) from exc
+    # Ein Feld, das kein Ausführer liest, könnte bei der Freigabe ein anderes Ziel vortäuschen.
+    if (unknown := undeclared_field(payload.payload, spec)) is not None:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Ungültige Angaben für „{spec.label}“: Das Feld „{unknown}“ ist hier nicht vorgesehen.",
+        )
 
     request = ActionRequest(
         action_type=action_type,

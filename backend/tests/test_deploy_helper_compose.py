@@ -321,8 +321,10 @@ def test_helper_base_image_is_pinned_by_digest():
 
 def test_helper_uses_the_python_of_the_dashboard_image_and_its_site_packages():
     dashboard_from = next(rest for kw, rest in _instructions(DASHBOARD_DOCKERFILE) if kw == "FROM" and "AS runtime" in rest)
-    tag = dashboard_from.split()[0].split("@", 1)[0]
-    assert _dockerfile("FROM")[0].split("@")[0] == tag
+    base = dashboard_from.split()[0]
+    # Samt Digest: Der Helfer spielt keine Debian-Updates ein, sein Paketstand kommt allein aus der Basis.
+    assert _dockerfile("FROM")[0] == base
+    tag = base.split("@", 1)[0]
     version = re.fullmatch(r"python:(\d+\.\d+)-slim", tag)[1]
     for rest in _dockerfile("COPY"):
         if "nodvard_deck_updater" in rest:

@@ -110,6 +110,28 @@ it("startet genau eine lesende Prüfung und übernimmt ihr Ergebnis", async () =
   expect(screen.getByRole("button", { name: "Jetzt prüfen" })).toBeEnabled();
 });
 
+it("beginnt nach einer neuen CVE-Prüfung desselben Servers wieder mit 100 Funden", async () => {
+  const findings = Array.from({ length: 201 }, (_, index) => ({
+    ...HOST.cve.findings[0], cve: `CVE-2026-${1000 + index}`,
+  }));
+  const host = { ...HOST, cve: { ...HOST.cve, findings, counts: { high: 0, critical: 201 } } };
+  const updated = { ...host, cve: { ...host.cve, checked_at: host.cve.checked_at + 1 } };
+  vi.stubGlobal("fetch", vi.fn()
+    .mockResolvedValueOnce(json({ hosts: [host] }))
+    .mockResolvedValueOnce(json({ ...host, running: true }, 202))
+    .mockResolvedValueOnce(json({ hosts: [updated] })));
+  render(<SecurityChecks canManage />);
+  fireEvent.click(await screen.findByRole("button", { name: "Weitere anzeigen" }));
+  expect(screen.getAllByText(/^CVE-2026-/)).toHaveLength(200);
+  vi.useFakeTimers();
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Jetzt prüfen" })));
+  expect(screen.getAllByText(/^CVE-2026-/)).toHaveLength(200);
+  await act(async () => vi.advanceTimersByTimeAsync(5000));
+  expect(screen.getByRole("button", { name: "Jetzt prüfen" })).toBeEnabled();
+  expect(screen.getAllByText(/^CVE-2026-/)).toHaveLength(100);
+  expect(screen.getByRole("button", { name: "Weitere anzeigen" })).toBeInTheDocument();
+});
+
 it("schaltet nur die externe Prüfung aus und kennzeichnet das letzte Ergebnis", async () => {
   const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => init?.method === "PATCH" ? json({ ...HOST, external_enabled: false }) : json({ hosts: [HOST] }));
   vi.stubGlobal("fetch", fetch);
@@ -207,6 +229,62 @@ it("zeigt Einträge ohne Korrektur und unbewertete Einträge dezent unter dem Er
   const note = screen.getByText(/Nicht gemeldet:/);
   expect(note.textContent).toMatch(/12 Lücken ohne verfügbare Korrektur \(davon 5 von Debian als unbedeutend eingestuft\)\. 3 Lücken noch nicht bewertet\. 2 Lücken bei Paketen, die nicht aus Debian stammen/);
   expect(screen.getByText("Keine Lücken, für die es eine Korrektur gibt.")).toBeInTheDocument();
+});
+
+it("nennt Lücken ohne Korrektur auch bei einer unvollständigen Prüfung", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => json({ hosts: [{ ...HOST,
+    cve: { ...HOST.cve, status: "error", findings: [], counts: { high: 0, critical: 0 }, error: "1 Meldung übersprungen.", unrated: { no_fix: 12, unimportant: 0, undetermined: 0 } },
+  }] })));
+  render(<SecurityChecks canManage />);
+  await screen.findByTestId("checks-server/1");
+  expect(screen.getByText(/CVE-Prüfung nicht abgeschlossen/)).toBeInTheDocument();
+  expect(screen.getByText(/Nicht gemeldet:/)).toHaveTextContent("12 Lücken ohne verfügbare Korrektur.");
+  expect(screen.queryByText(/Keine Lücken, für die es eine Korrektur gibt/)).toBeNull();
+});
+
+it("begrenzt eine sehr lange Fundliste und zeigt auf Wunsch weitere Einträge", async () => {
+  const findings = Array.from({ length: 20_000 }, (_, index) => ({
+    package: "linux-image-generic", installed_version: "6.8.0-31.31", cve: `CVE-2026-${10_000 + index}`, severity: "high", fixed_version: "6.8.0-140.140",
+  }));
+  vi.stubGlobal("fetch", vi.fn(async () => json({ hosts: [{ ...HOST, cve: { ...HOST.cve, findings, counts: { high: 20_000, critical: 0 } } }] })));
+  render(<SecurityChecks canManage />);
+  const host = within(await screen.findByTestId("checks-server/1"));
+  expect(host.getAllByText(/^CVE-2026-/)).toHaveLength(100);
+  expect(host.getByText("100 von 20.000 Funden angezeigt, die schwersten zuerst.")).toBeInTheDocument();
+  expect(host.getByText("20000 hoch")).toBeInTheDocument();
+  fireEvent.click(host.getByRole("button", { name: "Weitere anzeigen" }));
+  expect(host.getAllByText(/^CVE-2026-/)).toHaveLength(200);
+  expect(host.getByText("200 von 20.000 Funden angezeigt, die schwersten zuerst.")).toBeInTheDocument();
+});
+
+it("blendet die Schaltfläche für weitere Einträge am Ende der Fundliste aus", async () => {
+  const findings = Array.from({ length: 101 }, (_, index) => ({ ...HOST.cve.findings[0], cve: `CVE-2026-${10_000 + index}` }));
+  vi.stubGlobal("fetch", vi.fn(async () => json({ hosts: [{ ...HOST, cve: { ...HOST.cve, findings } }] })));
+  render(<SecurityChecks canManage />);
+  const host = within(await screen.findByTestId("checks-server/1"));
+  fireEvent.click(host.getByRole("button", { name: "Weitere anzeigen" }));
+  expect(host.getAllByText(/^CVE-2026-/)).toHaveLength(101);
+  expect(host.queryByRole("button", { name: "Weitere anzeigen" })).toBeNull();
+  expect(host.queryByText(/Funden angezeigt/)).toBeNull();
+});
+
+it("nennt je Quellpaket die nicht aufgeführten Funde und zählt sie mit", async () => {
+  const findings = Array.from({ length: 101 }, (_, index) => ({ ...HOST.cve.findings[0], cve: `CVE-2026-${10_000 + index}` }));
+  const truncated = [
+    { source: "linux", packages: ["linux-headers-5.15.0-25", "linux-libc-dev"], count: 61_451 },
+    { source: "openssl", packages: ["libssl3"], count: 1 },
+  ];
+  vi.stubGlobal("fetch", vi.fn(async () => json({ hosts: [{ ...HOST, cve: { ...HOST.cve, findings, truncated } }] })));
+  render(<SecurityChecks canManage />);
+  const host = within(await screen.findByTestId("checks-server/1"));
+  expect(host.getByText("100 von 61.553 Funden angezeigt, die schwersten zuerst.")).toBeInTheDocument();
+  expect(host.getByText(/je Quellpaket nur die schwersten Funde/)).toBeInTheDocument();
+  expect(host.getByText("linux: 61.451 weitere Funde (linux-headers-5.15.0-25, linux-libc-dev)")).toBeInTheDocument();
+  expect(host.getByText("openssl: 1 weiterer Fund (libssl3)")).toBeInTheDocument();
+  fireEvent.click(host.getByRole("button", { name: "Weitere anzeigen" }));
+  expect(host.getAllByText(/^CVE-2026-/)).toHaveLength(101);
+  expect(host.getByText("101 von 61.553 Funden angezeigt, die schwersten zuerst.")).toBeInTheDocument();
+  expect(host.queryByRole("button", { name: "Weitere anzeigen" })).toBeNull();
 });
 
 it("nennt bei Funden den Hersteller der Distribution statt Debian", async () => {

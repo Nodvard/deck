@@ -1,7 +1,8 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { isNarrowViewport } from "../lib/useNarrowViewport";
 import { useAuthStore } from "../state/auth";
 import { ConsolePage, LAYOUT_STORAGE_KEY, consoleSocketUrl } from "./ConsolePage";
 
@@ -15,6 +16,7 @@ import { ConsolePage, LAYOUT_STORAGE_KEY, consoleSocketUrl } from "./ConsolePage
 class FakeRfb extends EventTarget {
   static instances: FakeRfb[] = [];
   scaleViewport = false;
+  resizeSession = false;
   background = "";
   constructor(
     public target: Element,
@@ -35,6 +37,8 @@ class FakeRfb extends EventTarget {
 }
 
 vi.mock("@novnc/novnc", () => ({ default: FakeRfb }));
+
+afterEach(() => vi.unstubAllGlobals());
 
 function mockFetch(opts: { consoleStatus?: number; onOpen?: (body: unknown) => void } = {}) {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -77,6 +81,74 @@ beforeEach(() => {
 });
 
 describe("ConsolePage", () => {
+  it.each([
+    { width: 767, narrow: true, resized: 768 },
+    { width: 768, narrow: false, resized: 767 },
+  ])("nutzt bei $width px dieselbe Grenze beim Verbinden und beim Anpassen", async ({ width, narrow, resized }) => {
+    vi.stubGlobal("innerWidth", width);
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    vi.stubGlobal("fetch", mockFetch());
+    renderPage();
+    await waitFor(() => expect(FakeRfb.instances).toHaveLength(1));
+    const rfb = FakeRfb.instances[0];
+    expect(isNarrowViewport()).toBe(narrow);
+    expect(rfb.resizeSession).toBe(narrow);
+    vi.stubGlobal("innerWidth", resized);
+    fireEvent(window, new Event("resize"));
+    expect(rfb.resizeSession).toBe(!narrow);
+    expect(FakeRfb.instances).toHaveLength(1);
+  });
+
+  it("übernimmt die während des Verbindungsaufbaus gewählte Originalgröße", async () => {
+    vi.stubGlobal("innerWidth", 390);
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    const request = mockFetch();
+    vi.stubGlobal("fetch", request);
+    renderPage();
+    fireEvent.click(screen.getByRole("button", { name: "Originalgröße" }));
+    expect(FakeRfb.instances).toHaveLength(0);
+    await waitFor(() => expect(FakeRfb.instances).toHaveLength(1));
+    expect(FakeRfb.instances[0]).toMatchObject({ scaleViewport: false, resizeSession: false });
+    expect(request.mock.calls.filter(([url]) => String(url).endsWith("/console/sessions"))).toHaveLength(1);
+  });
+
+  it("passt kleine Flächen nach Größenänderung und Drehen an", async () => {
+    vi.stubGlobal("innerWidth", 390);
+    const observers = new Map<Element, (bounds: DOMRect) => void>();
+    const disconnect = vi.fn();
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(private callback: ResizeObserverCallback) {}
+      observe(target: Element) {
+        observers.set(target, (contentRect) => {
+          const size = [{ inlineSize: contentRect.width, blockSize: contentRect.height }];
+          this.callback([{ target, contentRect, borderBoxSize: size, contentBoxSize: size, devicePixelContentBoxSize: size }], this);
+        });
+      }
+      unobserve(target: Element) { observers.delete(target); }
+      disconnect = disconnect;
+    });
+    vi.stubGlobal("fetch", mockFetch());
+    const view = renderPage();
+    await waitFor(() => expect(FakeRfb.instances).toHaveLength(1));
+    const rfb = FakeRfb.instances[0];
+    expect(rfb.scaleViewport).toBe(true);
+    expect(rfb.resizeSession).toBe(true);
+    const target = screen.getByTestId("console-screen");
+    const resize = observers.get(target);
+    expect(resize).toBeDefined();
+    rfb.scaleViewport = rfb.resizeSession = false;
+    act(() => resize!(new DOMRect(0, 0, 320, 480)));
+    expect(rfb).toMatchObject({ scaleViewport: true, resizeSession: true });
+    rfb.scaleViewport = false;
+    fireEvent(window, new Event("orientationchange"));
+    expect(rfb.scaleViewport).toBe(true);
+    vi.stubGlobal("innerWidth", 768);
+    fireEvent(window, new Event("resize"));
+    expect(rfb.resizeSession).toBe(false);
+    expect(disconnect).toHaveBeenCalled();
+    expect(FakeRfb.instances).toHaveLength(1);
+    view.unmount();
+  });
   it("öffnet die Sitzung über Nodvard Deck und übergibt noVNC nur dessen URL + Einmal-Kennwort", async () => {
     const opened: unknown[] = [];
     vi.stubGlobal("fetch", mockFetch({ onOpen: (b) => opened.push(b) }));

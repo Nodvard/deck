@@ -187,6 +187,7 @@ async def test_approve_keeps_denial_when_a_pattern_was_added(client, file_db):
 
     response = await client.post(f"/api/v1/actions/{action.id}/approve", headers=_auth_header(token))
     assert response.status_code == 409, response.text
+    assert response.json()["detail"] == "Vorschlag ist nicht mehr im Zustand 'proposed' (jetzt: 'denied'). Grund: ^true$"
     async with file_db() as verify:
         stored = await verify.get(Action, action.id)
         assert stored.status == "denied"
@@ -199,6 +200,24 @@ async def test_approve_keeps_denial_when_a_pattern_was_added(client, file_db):
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "denied"
     assert response.json()["gate_decision"]["rule"] == "deny_pattern:custom-0"
+
+
+@pytest.mark.asyncio
+async def test_approve_after_reject_names_no_reason(client, file_db):
+    token = await _bootstrap_owner(client)
+    action = await _file_action(file_db)
+    async with file_db() as session:
+        stored = await session.get(Action, action.id)
+        stored.gate_decision = {**stored.gate_decision, "detail": "aus der Prüfung beim Vorschlagen"}
+        await session.commit()
+    headers = _auth_header(token)
+    response = await client.post(f"/api/v1/actions/{action.id}/reject", headers=headers, json={"reason": "nein"})
+    assert response.status_code == 200, response.text
+
+    response = await client.post(f"/api/v1/actions/{action.id}/approve", headers=headers)
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == "Vorschlag ist nicht mehr im Zustand 'proposed' (jetzt: 'denied')."
 
 
 @pytest.mark.asyncio

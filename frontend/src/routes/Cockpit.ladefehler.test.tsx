@@ -15,12 +15,12 @@ vi.mock("../state/dialogs", () => ({ confirmDialog: vi.fn(async () => true), pro
 const CALM = { ...(respond("/api/v1/overview", "GET") as object), pending_actions: 0, attention: [] };
 
 /** Liefert die Vorschau-Daten; Pfade in `failing` antworten mit 500 und einem Grund. */
-function fetchWith(failing: Set<string>) {
+function fetchWith(failing: Set<string>, responses: Record<string, unknown> = {}) {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = (typeof input === "string" ? input : input.toString()).replace(/^https?:\/\/[^/]+/, "");
     const key = path.replace(/^\/api\/v1/, "");
     if (failing.has(key)) return new Response(JSON.stringify({ detail: "Datenbank gesperrt" }), { status: 500 });
-    const body = key === "/overview" ? CALM : respond(path, init?.method ?? "GET");
+    const body = key in responses ? await responses[key] : key === "/overview" ? CALM : respond(path, init?.method ?? "GET");
     if (body === undefined) throw new Error(`Unerwarteter Fetch: ${path}`);
     return new Response(JSON.stringify(body), { status: 200 });
   });
@@ -38,7 +38,10 @@ function renderCockpit() {
   return client;
 }
 
-afterEach(() => onlineManager.setOnline(true));
+afterEach(() => {
+  onlineManager.setOnline(true);
+  vi.unstubAllGlobals();
+});
 
 beforeEach(() => {
   useAuthStore.setState({
@@ -56,6 +59,124 @@ beforeEach(() => {
 });
 
 describe("Cockpit bei Ladefehlern", () => {
+  it("zeigt die leere Serverliste schon vor der Übersicht", async () => {
+    vi.stubGlobal("innerWidth", 390);
+    vi.stubGlobal("fetch", fetchWith(new Set(), { "/hosts": [], "/overview": new Promise(() => {}) }));
+    const client = renderCockpit();
+    const card = screen.getByTestId("stat-Server");
+    await waitFor(() => expect(card).toHaveAttribute("aria-busy", "false"));
+    expect(within(card).getByText("0")).toBeInTheDocument();
+    expect(card).toHaveTextContent("noch keiner angelegt");
+    expect(screen.getByTestId("cockpit-no-hosts")).toBeInTheDocument();
+    expect(screen.getByTestId("stat-Dienste")).toHaveAttribute("aria-busy", "true");
+    client.clear();
+  });
+
+  it("zeigt die Serveranzahl und kennzeichnet noch ausstehende Messwerte", async () => {
+    vi.stubGlobal("innerWidth", 390);
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    const hosts = respond("/api/v1/hosts", "GET") as { id: string }[];
+    vi.stubGlobal("fetch", fetchWith(new Set(), {
+      "/hosts": hosts.filter((host) => host.id === "h-pi"),
+      "/hosts/metrics/latest": pending.then(() => respond("/api/v1/hosts/metrics/latest", "GET")),
+    }));
+    const client = renderCockpit();
+    await waitFor(() => expect(screen.getByTestId("stat-Server")).toHaveTextContent("1/1"));
+    const panel = screen.getByRole("region", { name: "Server" });
+    expect(within(panel).getByRole("status")).toHaveTextContent("Lade Messwerte");
+    await act(async () => { finish(); });
+    expect(await within(panel).findByTestId("server-h-pi")).toBeInTheDocument();
+    expect(within(panel).queryByRole("status")).toBeNull();
+    client.clear();
+  });
+
+  it("blendet Backups ohne Anbieter aus, während die Serverliste noch lädt", async () => {
+    vi.stubGlobal("innerWidth", 390);
+    vi.stubGlobal("fetch", fetchWith(new Set(), {
+      "/hosts": new Promise(() => {}), "/overview": { ...CALM, backups: null },
+    }));
+    const client = renderCockpit();
+    await waitFor(() => expect(screen.getByTestId("stat-Dienste")).toHaveTextContent("13/14"));
+    expect(screen.getByTestId("stat-Server")).toHaveAttribute("aria-busy", "true");
+    expect(screen.queryByTestId("stat-Backups")).toBeNull();
+    client.clear();
+  });
+
+  it("behält bei Ladefehlern Links und Wiederholen als getrennte Ziele", async () => {
+    vi.stubGlobal("innerWidth", 390);
+    vi.stubGlobal("fetch", fetchWith(new Set(["/overview"])));
+    renderCockpit();
+    await screen.findByRole("link", { name: "Meldungen" });
+    expect(screen.queryByTestId("cockpit-load-error")).toBeNull();
+    for (const [label, path] of [["Meldungen", "/notifications"], ["Freigaben", "/actions"]]) {
+      const card = within(screen.getByTestId(`stat-${label}`));
+      const retry = card.getByRole("button", { name: "Erneut versuchen" });
+      expect(card.getByRole("link", { name: label })).toHaveAttribute("href", path);
+      expect(retry.closest("a")).toBeNull();
+    }
+  });
+
+  it("verwendet in den Fehlertexten der Kacheln die Einzahl", async () => {
+    vi.stubGlobal("innerWidth", 390);
+    vi.stubGlobal("fetch", fetchWith(new Set(["/hosts", "/overview"])));
+    renderCockpit();
+    for (const [label, subject] of Object.entries({
+      Server: "Die Serverliste", Dienste: "Die Diensteliste", Backups: "Die Backup-Übersicht",
+      Meldungen: "Die Meldungsliste", Freigaben: "Die Freigabeliste",
+    })) {
+      const alert = await within(screen.getByTestId(`stat-${label}`)).findByRole("alert");
+      expect(alert).toHaveTextContent(`${subject} ließ sich gerade nicht laden: Datenbank gesperrt`);
+    }
+  });
+
+  it("zeigt schmal Ladezustände je Kachel und Server vor der Übersicht", async () => {
+    vi.stubGlobal("innerWidth", 390);
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    const normal = fetchWith(new Set());
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/overview")) await pending;
+      return normal(input, init);
+    }));
+    const client = renderCockpit();
+    for (const label of ["Server", "Dienste", "Backups", "Meldungen", "Freigaben"]) {
+      const card = screen.getByTestId(`stat-${label}`);
+      expect(card).toHaveAttribute("aria-busy", "true");
+      expect(within(card).getByRole("status", { name: label })).toBeInTheDocument();
+    }
+    await waitFor(() => expect(screen.getByTestId("stat-Server")).toHaveTextContent("3/3"));
+    expect(screen.getByTestId("stat-Dienste")).toHaveAttribute("aria-busy", "true");
+    await act(async () => { finish(); });
+    await waitFor(() => expect(screen.getByTestId("stat-Dienste")).toHaveAttribute("aria-busy", "false"));
+    client.clear();
+  });
+
+  it("zeigt schmal Fehler mit Wiederholen während die Serverliste wartet", async () => {
+    vi.stubGlobal("innerWidth", 390);
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    const failing = new Set(["/overview"]);
+    const normal = fetchWith(failing);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/hosts")) await pending;
+      return normal(input, init);
+    }));
+    const client = renderCockpit();
+    for (const label of ["Dienste", "Backups", "Meldungen", "Freigaben"]) {
+      const card = screen.getByTestId(`stat-${label}`);
+      await waitFor(() => expect(within(card).getByRole("alert")).toHaveTextContent("Datenbank gesperrt"));
+      expect(card).toHaveAttribute("aria-busy", "false");
+    }
+    failing.clear();
+    fireEvent.click(within(screen.getByTestId("stat-Dienste")).getByRole("button", { name: "Erneut versuchen" }));
+    const services = screen.getByTestId("stat-Dienste");
+    await waitFor(() => expect(services).toHaveTextContent("13/14"));
+    expect(services).toHaveAttribute("aria-busy", "false");
+    expect(within(services).queryByRole("alert")).toBeNull();
+    await act(async () => { finish(); });
+    client.clear();
+  });
   it("Serverliste kommt nicht an: keine Entwarnung, sondern der Grund und „Erneut versuchen“", async () => {
     const failing = new Set(["/hosts"]);
     vi.stubGlobal("fetch", fetchWith(failing));
@@ -95,7 +216,8 @@ describe("Cockpit bei Ladefehlern", () => {
     expect(screen.getByTestId("attention").textContent).not.toContain("Nichts offen");
   });
 
-  it("Nachladen scheitert: die letzten Werte bleiben, aber als „nicht aktuell“", async () => {
+  it.each([390, 1024])("Nachladen scheitert bei %i px: die letzten Werte bleiben, aber als „nicht aktuell“", async (width) => {
+    vi.stubGlobal("innerWidth", width);
     const failing = new Set<string>();
     vi.stubGlobal("fetch", fetchWith(failing));
     const client = renderCockpit();

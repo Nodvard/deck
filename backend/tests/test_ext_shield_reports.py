@@ -319,6 +319,18 @@ async def test_report_api_reads_old_fail2ban_counts(reports, ctx, status, expect
         assert (await db.get(WeeklyReportRecord, saved["id"])).data["hosts"][0]["fail2ban"] == old_result
 
 
+async def test_snapshot_counts_findings_left_out_of_the_list(reports, ctx):
+    from nodvard_deck_ext_shield.models import BaselineRecord
+
+    cve = {"status": "ok", "checked_at": NOW.timestamp(), "counts": {"high": 2, "critical": 1}, "error": None,
+           "findings": [{"cve": "CVE-2026-1000"}],
+           "truncated": [{"source": "linux", "packages": ["linux-libc-dev"], "count": 40},
+                         {"source": "openssl", "packages": ["openssl"], "count": 2}]}
+    async with ctx.db.session() as db:
+        db.add(BaselineRecord(id="pi:checks", host_id="pi", kind="checks", updated_at=NOW, data={"cve": cve}))
+    assert (await reports.WeeklyReports(ctx).generate(now=NOW))["hosts"][0]["cve"]["findings"] == 43
+
+
 async def test_snapshot_contains_cve_and_external_check_results(reports, ctx):
     from nodvard_deck_ext_shield.models import BaselineRecord
 
@@ -604,13 +616,14 @@ async def test_saved_report_restores_empty_port_lists_for_complete_scan(reports,
     assert response.json()["hosts"][0]["external"] == {k: v for k, v in expected.items() if k != "checked_ports"}
 
 
-async def test_report_api_keeps_unrated_cves_even_without_listed_findings(reports, ctx):
+@pytest.mark.parametrize("status", ["ok", "error"])
+async def test_report_api_keeps_unrated_cves_even_without_listed_findings(reports, ctx, status):
     from functools import partial
 
     from nodvard_deck_ext_shield.models import BaselineRecord
 
     unrated = {"no_fix": 2, "unimportant": 1, "undetermined": 3, "foreign": 4}
-    check = {"status": "ok", "findings": [], "counts": {"high": 0, "critical": 0}, "unrated": unrated}
+    check = {"status": status, "findings": [], "counts": {"high": 0, "critical": 0}, "unrated": unrated}
     async with ctx.db.session() as db:
         db.add(BaselineRecord(id="pi:checks", host_id="pi", kind="checks", updated_at=NOW, data={"cve": check}))
     service = reports.WeeklyReports(ctx)
@@ -622,8 +635,8 @@ async def test_report_api_keeps_unrated_cves_even_without_listed_findings(report
         response = await client.get(f"/reports/{saved['id']}")
     assert response.status_code == 200
     assert response.json()["hosts"][0]["cve"] == {
-        "status": "ok", "checked_at": NOW.timestamp(), "high": 0, "critical": 0,
-        "findings": 0, "error": None, "unrated": unrated,
+        "status": status, "checked_at": NOW.timestamp(), "error": None, "unrated": unrated,
+        **dict.fromkeys(("high", "critical", "findings"), 0 if status == "ok" else None),
     }
 
 

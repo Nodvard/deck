@@ -66,10 +66,10 @@ def test_refusal_only_accepts_fixed_codes_and_identifiers():
     exc = Refusal(policy.BAD_REQUEST)
     assert exc.code == "bad_request" and exc.detail is None and str(exc) == "bad_request"
     assert str(Refusal(policy.CHANNEL_UNSAFE, "root_owner")) == "channel_unsafe:root_owner"
-    with pytest.raises(ValueError):
-        Refusal("Fehler: Docker antwortet nicht")
-    with pytest.raises(ValueError):
-        Refusal(policy.BAD_REQUEST, "Freitext mit Leerzeichen")
+    pytest.raises(ValueError, Refusal, "Fehler: Docker antwortet nicht").match("unbekannter Code")
+    pytest.raises(ValueError, Refusal, policy.BAD_REQUEST, "Freitext mit Leerzeichen").match(
+        "detail muss ein fester Bezeichner sein"
+    )
 
 
 def test_protocol_vector_matches_the_constants():

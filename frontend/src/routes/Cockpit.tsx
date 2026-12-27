@@ -57,6 +57,7 @@ import {
   useTerminalHosts,
 } from "../lib/overview";
 import { useAuthStore } from "../state/auth";
+import { useNarrowViewport } from "../lib/useNarrowViewport";
 
 /** Grund, wenn eine Abfrage ohne Fehler wartet: das Gerät hat gerade kein Netz. */
 const OFFLINE_TEXT = "Dieses Gerät ist gerade offline. Sobald es wieder Netz hat, lädt die Seite von selbst.";
@@ -84,20 +85,26 @@ function backupSummary(total: number, failed: number, unreachable: number, unkno
 }
 
 function StatCard({
-  to, label, value, extra, sub, tone = "neutral",
-}: { to?: string; label: string; value: string; extra?: string; sub: string; tone?: "good" | "warn" | "danger" | "neutral" }) {
+  to, label, subject, value, extra, sub, tone = "neutral", loading = false, error, onRetry,
+}: { to?: string; label: string; subject: string; value: string; extra?: string; sub: string; tone?: "good" | "warn" | "danger" | "neutral"; loading?: boolean; error?: unknown; onRetry?: () => void }) {
   const toneClass = { good: "text-emerald-300", warn: "text-amber-300", danger: "text-red-300", neutral: "text-white/55" }[tone];
   const body = (
-    <div className="panel panel-hover h-full px-4 py-3" data-testid={`stat-${label}`}>
-      <p className="text-sm text-white/55">{label}</p>
-      <p className={`mt-1 text-2xl font-semibold tabular-nums ${tone === "neutral" ? "" : toneClass}`}>
-        {value}
-        {extra && <span className="ml-1.5 inline-block whitespace-nowrap text-sm font-normal text-white/55" data-testid={`stat-${label}-extra`}>+ {extra}</span>}
+    <div className="panel panel-hover h-full max-md:min-w-0 px-4 py-3" data-testid={`stat-${label}`} aria-busy={loading}>
+      <p className="text-sm text-white/55">
+        {to && error != null ? <Link to={to} className="touch-target inline-flex items-center underline underline-offset-2">{label}</Link> : label}
       </p>
-      <p className={`mt-0.5 text-xs ${tone === "neutral" ? "text-white/55" : toneClass}`}>{sub}</p>
+      {loading ? <div role="status" aria-label={label} className="mt-2 h-12 animate-pulse rounded bg-white/10 motion-reduce:animate-none" /> : error != null ? (
+        <LoadError what={subject} error={error} onRetry={onRetry} compact />
+      ) : <>
+        <p className={`mt-1 text-2xl font-semibold tabular-nums ${tone === "neutral" ? "" : toneClass}`}>
+          {value}
+          {extra && <span className="ml-1.5 inline-block whitespace-nowrap text-sm font-normal text-white/55" data-testid={`stat-${label}-extra`}>+ {extra}</span>}
+        </p>
+        <p className={`mt-0.5 text-xs ${tone === "neutral" ? "text-white/55" : toneClass}`}>{sub}</p>
+      </>}
     </div>
   );
-  return to ? <Link to={to} className="block">{body}</Link> : body;
+  return to && error == null ? <Link to={to} className="block max-md:min-w-0">{body}</Link> : body;
 }
 
 function loadColor(pct: number): string {
@@ -172,7 +179,7 @@ interface CardData {
 }
 
 function HostActions({ host, canTerminal, console }: { host: HostOut; canTerminal: boolean; console: boolean }) {
-  const linkClass = "rounded-md p-1.5 text-white/55 hover:bg-white/10 hover:text-white";
+  const linkClass = "touch-target max-md:inline-flex max-md:items-center max-md:justify-center rounded-md p-1.5 text-white/55 hover:bg-white/10 hover:text-white";
   return (
     <td role="cell" className={`${CARD_CELL_PLAIN} mt-2 sm:mt-0 sm:w-px sm:whitespace-nowrap sm:px-2 sm:text-right`}>
       {console && (
@@ -340,6 +347,7 @@ function metricsHint(host: HostOut, systemModuleOn: boolean | null): string | nu
 }
 
 export function Cockpit() {
+  const narrow = useNarrowViewport();
   const canReadHosts = useAuthStore((s) => s.hasPermission("hosts.read"));
   const canExecute = useAuthStore((s) => s.hasPermission("hosts.execute"));
   const features = useCoreFeatures();
@@ -444,7 +452,7 @@ export function Cockpit() {
   const loading = canReadHosts && (hostsLoading || overviewLoading);
   // Ohne einen einzigen Server gibt es nichts, was "rund laufen" könnte -- stattdessen zeigt das
   // Cockpit, was als Nächstes zu tun ist.
-  const noHosts = canReadHosts && !loading && hosts !== undefined && allHosts.length === 0;
+  const noHosts = canReadHosts && hosts?.length === 0;
   // Eine gescheiterte Abfrage ist keine Auskunft: ohne Serverliste kein „Alles läuft rund“, ohne Übersicht
   // (Dienste, Backups, Meldungen, Freigaben) kein „Nichts offen“. Scheitert nur das Nachladen, bleiben die
   // letzten Werte stehen, aber als „nicht aktuell“ gekennzeichnet. „Ohne Daten und lädt nicht“ ist auch
@@ -516,7 +524,7 @@ export function Cockpit() {
         )}
       </div>
 
-      {canReadHosts && !loading && loadFailure != null && (
+      {canReadHosts && (narrow ? stale : !loading) && loadFailure != null && (
         <div className="px-4 pt-3 sm:px-6" data-testid="cockpit-load-error">
           <LoadError
             what={hostsFailed ? "Die Server-Liste" : overviewFailed ? "Die Übersicht (Dienste, Backups, Meldungen)" : "Der aktuelle Stand"}
@@ -532,8 +540,12 @@ export function Cockpit() {
       {canReadHosts && (
         <div className="grid grid-cols-2 gap-3 px-4 pt-4 sm:px-6 md:grid-cols-3 xl:grid-cols-5">
           <StatCard
-            label="Server" value={loading ? "…" : hostsFailed ? "–" : noHosts ? "0" : `${countedOnline}/${counted.length}`}
-            extra={loading || hostsFailed ? undefined : guestText || undefined}
+            loading={narrow && hostsLoading}
+            error={narrow && hostsFailed ? hostsQuery.error ?? OFFLINE_TEXT : undefined}
+            onRetry={() => void hostsQuery.refetch()}
+            label="Server" subject="Die Serverliste"
+            value={hostsLoading ? "…" : hostsFailed ? "–" : noHosts ? "0" : `${countedOnline}/${counted.length}`}
+            extra={guestText || undefined}
             sub={
               hostsFailed ? unavailable
                 : noHosts ? "noch keiner angelegt"
@@ -542,7 +554,10 @@ export function Cockpit() {
             tone={hostsFailed ? "warn" : problemHosts.length ? "danger" : noHosts || unknownHosts.length ? "neutral" : "good"}
           />
           <StatCard
-            label="Dienste"
+            loading={narrow && overviewLoading}
+            error={narrow && overviewFailed ? overviewQuery.error ?? OFFLINE_TEXT : undefined}
+            onRetry={() => void overviewQuery.refetch()}
+            label="Dienste" subject="Die Diensteliste"
             value={overview ? (services.length === 0 ? "–" : `${overview.services_running}/${services.length}`) : overviewFailed ? "–" : "…"}
             sub={
               overviewFailed ? unavailable
@@ -558,20 +573,29 @@ export function Cockpit() {
                 : overview && overview.services_running < services.length ? "warn" : "good"
             }
           />
-          {(backups || loading) && (
+          {(backups || overviewLoading || (narrow && overviewFailed)) && (
             <StatCard
-              label="Backups"
+              loading={narrow && overviewLoading}
+              error={narrow && overviewFailed ? overviewQuery.error ?? OFFLINE_TEXT : undefined}
+              onRetry={() => void overviewQuery.refetch()}
+              label="Backups" subject="Die Backup-Übersicht"
               value={backups ? (backups.total === 0 && backupsUnreachable.length > 0 ? "–" : `${backups.ok}/${backups.total}`) : "…"}
               sub={backups ? backupSummary(backups.total, backups.failed, backupsUnreachable.length, backups.unknown, backupsPartial) : ""}
               tone={backups?.failed ? "danger" : backupsPartial || backupsUnreachable.length || backups?.unknown ? "warn" : backups?.total ? "good" : "neutral"}
             />
           )}
           <StatCard
-            to="/notifications" label="Meldungen" value={overview ? String(overview.unread_notifications) : overviewFailed ? "–" : "…"}
+            to="/notifications" loading={narrow && overviewLoading}
+            error={narrow && overviewFailed ? overviewQuery.error ?? OFFLINE_TEXT : undefined}
+            onRetry={() => void overviewQuery.refetch()}
+            label="Meldungen" subject="Die Meldungsliste" value={overview ? String(overview.unread_notifications) : overviewFailed ? "–" : "…"}
             sub={overviewFailed ? unavailable : "ungelesen"} tone={overviewFailed || attention.length ? "warn" : "neutral"}
           />
           <StatCard
-            to="/actions" label="Freigaben" value={overview ? String(overview.pending_actions) : overviewFailed ? "–" : "…"}
+            to="/actions" loading={narrow && overviewLoading}
+            error={narrow && overviewFailed ? overviewQuery.error ?? OFFLINE_TEXT : undefined}
+            onRetry={() => void overviewQuery.refetch()}
+            label="Freigaben" subject="Die Freigabeliste" value={overview ? String(overview.pending_actions) : overviewFailed ? "–" : "…"}
             sub={overviewFailed ? unavailable : overview?.pending_actions ? "warten auf dich" : "nichts offen"}
             tone={overviewFailed || overview?.pending_actions ? "warn" : "neutral"}
           />
@@ -616,7 +640,8 @@ export function Cockpit() {
                 </table>
               </div>
             )}
-            {loading && <p className="px-4 py-3 text-sm text-white/50">Lade Server …</p>}
+            {hostsLoading && <p role="status" className="px-4 py-3 text-sm text-white/50">Lade Server …</p>}
+            {latestLoading && machines.length > 0 && <p role="status" className="px-4 py-3 text-sm text-white/50">Lade Messwerte …</p>}
             </Panel>
             )}
             {noHosts && (

@@ -54,7 +54,7 @@ RUN for build_script in extensions/*/frontend/build.mjs; do \
 # ---------------------------------------------------------------------------
 # Stufe 2: Laufzeit-Image
 # ---------------------------------------------------------------------------
-FROM python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b AS runtime
+FROM python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14 AS runtime
 
 # Kein root-Prozess für den Anwendungscode. Feste UID/GID (nicht `useradd` ohne -u/-g)
 # für reproduzierbare Ownership -- relevant für den Volume-Trick unten.

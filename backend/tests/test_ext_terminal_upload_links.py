@@ -122,6 +122,54 @@ def _one_hop_readlink(monkeypatch) -> None:
     monkeypatch.setattr(asyncssh.SFTPServer, "readlink", readlink)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Symbolische Links brauchen unter Windows zusätzliche Rechte")
+@pytest.mark.asyncio
+async def test_rename_through_a_trusted_source_parent_link(local_ssh_server, db_session, tmp_path, test_settings, monkeypatch):
+    source = await _source(db_session, test_settings, local_ssh_server, tmp_path)
+    root = local_ssh_server[4]
+    (root / "ordner").mkdir()
+    original = root / "ordner" / "datei.txt"
+    original.write_bytes(b"Inhalt")
+    link = root / "verknuepfung"
+    link.symlink_to("ordner", target_is_directory=True)
+    _owners(monkeypatch, root, {})
+    _one_hop_readlink(monkeypatch)
+
+    entry = await source.rename(PurePosixPath("/verknuepfung/datei.txt"), PurePosixPath("/neu.txt"))
+
+    assert entry.path == "/neu.txt"
+    assert (root / "neu.txt").read_bytes() == b"Inhalt"
+    assert not original.exists()
+    assert link.is_symlink()
+
+
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 0)() == 0, reason="Braucht ein POSIX-Konto ohne root")
+@pytest.mark.asyncio
+async def test_rename_checks_search_permission_before_resolving_parent(
+    local_ssh_server, db_session, tmp_path, test_settings, monkeypatch
+):
+    source = await _source(db_session, test_settings, local_ssh_server, tmp_path)
+    root = local_ssh_server[4]
+    original = root / "datei.txt"
+    original.write_bytes(b"Inhalt")
+    folder = root / "ordner"
+    folder.mkdir()
+    _owners(monkeypatch, root, {folder: os.geteuid()}, login=os.geteuid())
+    _physical_paths(monkeypatch)
+
+    folder.chmod(0o600)
+    try:
+        with pytest.raises(PermissionError):
+            os.lstat(f"{folder}/.")
+        with pytest.raises(Exception, match="ließ sich auf dem Server nicht prüfen"):
+            await source.rename(PurePosixPath("/ordner/../datei.txt"), PurePosixPath("/neu.txt"))
+    finally:
+        folder.chmod(0o700)
+
+    assert original.read_bytes() == b"Inhalt"
+    assert not (root / "neu.txt").exists()
+
+
 @pytest.mark.asyncio
 async def test_upload_onto_a_foreign_link_leaves_its_target_alone(
     local_ssh_server, db_session, tmp_path, test_settings, monkeypatch
@@ -439,7 +487,7 @@ async def test_folder_link_the_server_cannot_resolve_is_not_followed(
     monkeypatch.setattr(asyncssh.SFTPServer, "readlink", unresolvable)
     monkeypatch.setattr(asyncssh.SFTPServer, "realpath", unresolvable)
 
-    with pytest.raises(Exception, match="Ziel einer Verknüpfung im Zielpfad nicht Schritt für Schritt"):
+    with pytest.raises(Exception, match="Eine Verknüpfung im Pfad lässt sich nicht prüfen"):
         await source.open_write(PurePosixPath("/upload/ziel/crontab"), _stream(b"neu"))
 
     assert (root / "etc" / "crontab").read_bytes() == b"alt"
@@ -447,10 +495,15 @@ async def test_folder_link_the_server_cannot_resolve_is_not_followed(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "error", [asyncssh.SFTPPermissionDenied("verweigert"), asyncssh.SFTPFailure("kaputt"), asyncssh.SFTPConnectionLost("weg")]
+    ("error", "message"),
+    [
+        (asyncssh.SFTPPermissionDenied("verweigert"), "nicht prüfen"),
+        (asyncssh.SFTPFailure("kaputt"), "nicht prüfen"),
+        (asyncssh.SFTPConnectionLost("weg"), "weg"),
+    ],
 )
 async def test_part_of_the_path_that_cannot_be_read_is_not_treated_as_missing(
-    local_ssh_server, db_session, tmp_path, test_settings, monkeypatch, error
+    local_ssh_server, db_session, tmp_path, test_settings, monkeypatch, error, message
 ):
     source = await _source(db_session, test_settings, local_ssh_server, tmp_path)
     root = local_ssh_server[4]
@@ -466,7 +519,7 @@ async def test_part_of_the_path_that_cannot_be_read_is_not_treated_as_missing(
 
     monkeypatch.setattr(asyncssh.SFTPServer, "lstat", lstat)
 
-    with pytest.raises(Exception, match="nicht prüfen") as caught:
+    with pytest.raises(Exception, match=message) as caught:
         await source.open_write(PurePosixPath("/upload/ziel/crontab"), _stream(b"neu"))
 
     assert str(error.reason) in str(caught.value)
@@ -552,8 +605,8 @@ def _swap_folder_after_check(monkeypatch, folder: Path, target: str) -> None:
 
     checked = terminal._write_target
 
-    async def check_then_swap(sftp, path):
-        result = await checked(sftp, path)
+    async def check_then_swap(sftp, path, **kwargs):
+        result = await checked(sftp, path, **kwargs)
         folder.rename(folder.with_name(folder.name + ".alt"))
         folder.symlink_to(target)
         return result
@@ -687,7 +740,7 @@ async def test_folder_of_the_file_owner_cannot_be_swapped_when_logged_in_as_root
     })
     _swap_folder_after_check(monkeypatch, root / "home" / "u" / "d", "../../etc")
 
-    with pytest.raises(Exception, match="Verbinde den Server mit dem Konto, dem der Ordner gehört"):
+    with pytest.raises(Exception, match="dem der betroffene Pfadteil gehört"):
         await source.open_write(PurePosixPath("/home/u/d/crontab"), _stream(b"neu"))
 
     assert (root / "etc" / "crontab").read_bytes() == b"alt"
@@ -978,8 +1031,8 @@ async def test_missing_folder_in_a_sticky_folder_is_not_used(
     _owners(monkeypatch, root, {})
     checked = terminal._write_target
 
-    async def check_then_create(sftp, path):
-        result = await checked(sftp, path)
+    async def check_then_create(sftp, path, **kwargs):
+        result = await checked(sftp, path, **kwargs)
         (root / "tmp" / "d").symlink_to("../etc")
         return result
 

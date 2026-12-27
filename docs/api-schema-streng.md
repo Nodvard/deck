@@ -6,7 +6,7 @@ Folgende Nutzdaten bleiben offen:
 
 * `SettingIn.value`: Der Einstellungsschlüssel bestimmt den Typ; die Prüfung erfolgt in der Einstellungsroute.
 * `ExtensionSettingsIn.values`: Feldnamen und Werte bestimmt das Schema der jeweiligen Erweiterung.
-* `TriggerActionIn.payload`: Aktionsparameter bestimmt das registrierte `params_schema`.
+* `TriggerActionIn.payload`: Aktionsparameter bestimmt das registrierte `params_schema`. Die Route lehnt Felder mit 422 ab, die weder dort in `properties` oder `required` stehen (auch in Zweigen von `allOf`, `anyOf` und `oneOf`) noch das `command_field` der Aktion sind, auch ohne `params_schema`. Bei der Freigabe prüft das Gate solche Vorschläge noch einmal. Eigene Module nennen weitere Felder in `properties` oder erlauben sie mit `additionalProperties`.
 * `LayoutPatch.items`: Widgets bringen eigene Konfigurationen mit. Der Kern kennt deren Felder nicht.
 * Freie JSON-Objekte der Erweiterungsrouten, etwa Skriptparameter, Spielserver-Einstellungen und Proxmox-Konfigurationen: Die jeweilige Erweiterung prüft sie nach Aktion oder Profil. Eigene Erweiterungen übernehmen nicht automatisch die Konfiguration der Kernmodelle.
 * Antwortmodelle und gespeicherte Daten: Die Verschärfung betrifft Eingaben. Zusätzliche gespeicherte Felder dürfen das Lesen weiterhin nicht verhindern.

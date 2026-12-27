@@ -17,6 +17,7 @@ interface CveCheck {
   status: string;
   checked_at: number;
   findings: CveFinding[];
+  truncated?: { source: string; packages: string[]; count: number }[];
   counts: { high: number; critical: number };
   error: string | null;
   unrated?: { no_fix: number; unimportant: number; undetermined: number; foreign?: number } | null;
@@ -58,6 +59,8 @@ interface HostChecks {
   external: ExternalCheck | null;
 }
 
+const FINDINGS_PER_STEP = 100;
+
 const SEVERITIES: Record<string, { label: string; tone: Tone }> = {
   critical: { label: "Kritisch", tone: "bad" },
   high: { label: "Hoch", tone: "bad" },
@@ -70,9 +73,13 @@ function CheckedAt({ value, previous = false }: { value: number; previous?: bool
 }
 
 function CveResults({ check }: { check: CveCheck | null }) {
+  const [visible, setVisible] = useState(FINDINGS_PER_STEP);
   if (!check) return <p className="text-sm text-white/55">Noch keine CVE-Prüfung. Bekannte Sicherheitslücken wurden noch nicht abgeglichen.</p>;
   const hasResults = check.status === "ok";
   const partial = hasResults && Boolean(check.error);
+  const truncated = check.truncated ?? [];
+  const shown = Math.min(visible, check.findings.length);
+  const total = truncated.reduce((sum, { count }) => sum + count, check.findings.length);
   return (
     <>
       {!hasResults && <p className="text-sm text-amber-200">{check.status === "unsupported" ? "CVE-Prüfung für dieses System nicht verfügbar." : "CVE-Prüfung nicht abgeschlossen."} {check.error}</p>}
@@ -92,7 +99,7 @@ function CveResults({ check }: { check: CveCheck | null }) {
               <p className="mb-2 text-xs text-white/50">Für Funde mit Korrekturversion gilt: Es gibt beim Hersteller der Distribution eine Korrektur, installiert ist eine ältere Version: aktualisieren oder, bei Altpaketen ohne Quelle, entfernen.</p>
             )}
             <ul className="divide-y divide-white/[0.06]">
-              {check.findings.map((finding) => {
+              {check.findings.slice(0, visible).map((finding) => {
                 const severity = SEVERITIES[finding.severity.toLowerCase()] ?? { label: "Unbekannt", tone: "neutral" as Tone };
                 return (
                   <li key={`${finding.package}:${finding.installed_version}:${finding.cve}`} className="py-2 text-sm">
@@ -104,11 +111,27 @@ function CveResults({ check }: { check: CveCheck | null }) {
                 );
               })}
             </ul>
+            {total > shown && (
+              <div className="mt-2 flex flex-wrap items-center gap-3">
+                <p className="text-xs text-white/55">{`${shown.toLocaleString("de-DE")} von ${total.toLocaleString("de-DE")} Funden angezeigt, die schwersten zuerst.`}</p>
+                {check.findings.length > shown && <Button small onClick={() => setVisible((count) => count + FINDINGS_PER_STEP)}>Weitere anzeigen</Button>}
+              </div>
+            )}
+            {truncated.length > 0 && (
+              <div className="mt-2 text-xs text-white/55">
+                <p>Shield listet je Quellpaket nur die schwersten Funde einzeln auf. Dazu kommen:</p>
+                <ul className="mt-1 space-y-1">
+                  {truncated.map(({ source, packages, count }) => (
+                    <li key={source} className="break-words">{`${source}: ${count.toLocaleString("de-DE")} ${count === 1 ? "weiterer Fund" : "weitere Funde"} (${packages.join(", ")})`}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
             </>
           )}
         </>
       )}
-      {hasResults && check.unrated && (check.unrated.no_fix > 0 || check.unrated.undetermined > 0 || (check.unrated.foreign ?? 0) > 0) && (
+      {check.unrated && (check.unrated.no_fix > 0 || check.unrated.undetermined > 0 || (check.unrated.foreign ?? 0) > 0) && (
         <p className="mt-3 text-xs text-white/50">
           Nicht gemeldet:
           {check.unrated.no_fix > 0 ? ` ${check.unrated.no_fix} Lücken ohne verfügbare Korrektur${check.unrated.unimportant > 0 ? ` (davon ${check.unrated.unimportant} von Debian als unbedeutend eingestuft)` : ""}.` : ""}
@@ -209,7 +232,7 @@ export function SecurityChecks({ canManage }: { canManage: boolean }) {
           {actionErrors[host.host_id] && <Notice text={`Sicherheitsprüfung: ${actionErrors[host.host_id]}`} />}
           <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
             <Card title="Bekannte Sicherheitslücken (CVE)" description="Abgleich der installierten Pakete mit bekannten Schwachstellen." actions={<a className={buttonClass("secondary", true)} href={`/ext/${EXT_ID}/soc?tab=updates&host=${encodeURIComponent(host.host_id)}`}>Updates ansehen</a>}>
-              <CveResults check={host.cve} />
+              <CveResults key={host.cve?.checked_at} check={host.cve} />
             </Card>
             <Card title="Externe Prüfung" description="Erreichbare TCP-Ports und HTTPS-Zertifikate, geprüft aus dem Heimnetz (von Deck aus), nicht aus dem Internet." actions={canManage ? <label className="flex items-center gap-2 text-xs"><input type="checkbox" role="switch" aria-label={`Externe Prüfung für ${host.host_name}`} checked={host.external_enabled} disabled={busy.has(host.host_id) || host.running} onChange={(event) => void change(host, event.target.checked)} />Aktiv</label> : <Badge>{host.external_enabled ? "Aktiv" : "Ausgeschaltet"}</Badge>}>
               <ExternalResults check={host.external} enabled={host.external_enabled} />

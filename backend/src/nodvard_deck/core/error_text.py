@@ -33,7 +33,9 @@ def describe_connection_error(
         return f"Der Server lehnt die Verbindung ab{_where(address, port)}. Läuft dort der Dienst?"
     if isinstance(exc, socket.gaierror):
         return f"Den Namen {address} kennt das Netz nicht." if address else "Der Servername ist dem Netz unbekannt."
-    if isinstance(exc, (asyncssh.ConnectionLost, asyncssh.DisconnectError, ConnectionError)):
+    if isinstance(
+        exc, (asyncssh.DisconnectError, asyncssh.SFTPNoConnection, asyncssh.SFTPConnectionLost, ConnectionError)
+    ):
         return error_message(exc, "Die Verbindung zum Server ist abgebrochen.")
     if isinstance(exc, OSError) and exc.errno in _NO_ROUTE:
         return f"Kein Weg zum Server{_where(address, port)}. Stimmt die Adresse, und ist er im selben Netz?"

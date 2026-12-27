@@ -33,17 +33,21 @@ CHANGED = "Die Geheimnisse des Bots wurden geändert. Wähle erst „Anwenden“
 _MAX_AMBIGUOUS_CSI = 4
 _CSI_START = r"(?:\x1b\[|\x9b)"
 _CSI_PREFIX = r"[\x30-\x3f]*[\x20-\x2f]*"
+_LOG_C1_PREFIX = r"[\x21-\x3f][\x30-\x3f]*[\x21-\x2f]*"
 _CSI_FINAL = r"[\x40-\x7e]"
 _CSI_BODY = _CSI_PREFIX + _CSI_FINAL
+_C1_BYTES = {0xDC00 + code: code for code in range(0x80, 0xA0)}
 _CONTROL_CHARS = "".join(map(chr, (
     *range(0x00, 0x09), *range(0x0A, 0x20), *range(0x7F, 0xA0), *range(0x200B, 0x2010),
 ))) + "\u00ad\u2060\ufeff"
 _CONTROL_CHAR = "[" + re.escape(_CONTROL_CHARS) + "]"
-_CONTROL_RE = re.compile(_CSI_START + _CSI_BODY + r"|" + _CONTROL_CHAR)
-_CSI_TAIL_RE = re.compile(_CSI_START + _CSI_PREFIX + r"\Z")
+_CONTROL_RE = re.compile(_CSI_START + _CSI_BODY + r"|\ufffd|" + _CONTROL_CHAR)
+_CSI_TAIL_RE = re.compile(rf"(?:{_CSI_START}{_CSI_PREFIX}|\x9b{_LOG_C1_PREFIX})\Z")
+_NOISE = _CONTROL_CHARS + "\ufffd"
+_DROP_NOISE = str.maketrans("", "", _NOISE)
 _LOG_CONTROL_RE = re.compile(
     r"\x1b\[" + _CSI_BODY
-    + r"|\x9b(?:[\x21-\x3f][\x30-\x3f]*[\x21-\x2f]*" + _CSI_FINAL + r"|(?P<short>[HJKm]))"
+    + rf"|\x9b(?:{_LOG_C1_PREFIX}{_CSI_FINAL}|(?P<short>[HJKm]))"
     + r"|" + _CONTROL_CHAR
 )
 
@@ -98,12 +102,69 @@ def _lower(text: str) -> str:
     return low if len(low) == len(text) else "".join(c.lower() if len(c.lower()) == 1 else c for c in text)
 
 
-def _strip_csi_tail(raw: str) -> str:
-    # Wagenrückläufe können auch innerhalb einer offenen CSI-Folge stehen.
-    return _CSI_TAIL_RE.sub("", raw.replace("\r", "").rstrip(_CONTROL_CHARS))
+def _csi_runs(raw: str) -> Iterator[tuple[int, int]]:
+    """Erkennt auch unterbrochene CSI-Folgen, ohne bei jedem C1 den Rest erneut zu lesen."""
+    start = esc = c1 = None
+    intermediate = False
+    for pos, char in enumerate(raw):
+        if char in _NOISE:
+            if char == "\x1b" and esc is None:
+                esc = pos
+            elif char == "\x9b":
+                c1 = pos
+            continue
+
+        # ESC und Klammer beginnen auch innerhalb eines offenen CSI eine neue Folge.
+        if char == "[" and esc is not None:
+            start = esc
+            intermediate = False
+            esc = c1 = None
+            continue
+
+        parameter = "0" <= char <= "?"
+        if start is None or (intermediate and parameter):
+            # Nach einem Zwischenbyte darf nur ein neuer CSI wieder Parameter haben.
+            start = c1
+            intermediate = False
+        esc = c1 = None
+        if start is None or parameter:
+            continue
+        if " " <= char <= "/":
+            intermediate = True
+            continue
+        if "@" <= char <= "~":
+            yield start, pos + 1
+        start = None
+    if start is not None:
+        yield start, len(raw)
+    elif c1 is not None:
+        yield c1, len(raw)
 
 
-def _log_controls(raw: str) -> Iterator[tuple[int, int]]:
+def _clean_line(raw: str, *, complete: bool) -> tuple[str, set[int]]:
+    """Merkt zusammengesetzte ESC-Folgen, deren Klammer zum Geheimwert gehören könnte."""
+    joined: set[int] = set()
+    if "\x1b" in raw or "\x9b" in raw:
+        parts: list[str] = []
+        pos = length = 0
+        for start, stop in _csi_runs(raw):
+            before = raw[pos:start].replace("\r", "")
+            run = raw[start] + raw[start + 1:stop].translate(_DROP_NOISE)
+            if raw[start] == "\x1b" and len(run) < stop - start:
+                joined.add(length + len(before))
+            parts.extend((before, run))
+            length += len(before) + len(run)
+            pos = stop
+        parts.append(raw[pos:].replace("\r", ""))
+        raw = "".join(parts)
+    else:
+        raw = raw.replace("\r", "")
+    if not complete:
+        raw = _CSI_TAIL_RE.sub("", raw.rstrip(_CONTROL_CHARS))
+    return raw, joined
+
+
+def _log_controls(raw: str, *, suffix: str = "") -> Iterator[tuple[int, int]]:
     """Lässt bei mehrdeutigem Kurz-CSI den Anfang eines sichtbaren Wortes stehen."""
     pos = 0
     previous = ""
@@ -112,7 +173,7 @@ def _log_controls(raw: str) -> Iterator[tuple[int, int]]:
         if start > pos:
             previous = raw[start - 1]
         if match["short"] and not (previous.isalnum() or previous == "_"):
-            following = raw[stop:stop + 1]
+            following = raw[stop:stop + 1] or suffix
             if following.isalnum() or following == "_":
                 stop -= 1
         yield start, stop
@@ -139,7 +200,17 @@ class Redactor:
     def __init__(self, values: list[str]) -> None:
         usable = sorted({v for v in values if len(v) >= MIN_SECRET_LEN}, key=lambda v: (-len(v), v))[:MAX_SECRETS]
         self.count = len(usable)
-        self._patterns = sorted({_lower(form) for value in usable for form in _variants(value)}, key=lambda p: (-len(p), p))
+        patterns = {_lower(form) for value in usable for form in _variants(value)}
+        for value in usable:
+            raw, _ = _clean_line(value, complete=True)
+            visible, _ = _log_view(raw, _log_controls(raw))
+            patterns.update(_lower(form) for form in (visible, _CONTROL_RE.sub("", raw)) if form)
+            if raw[-2:-1] == "\x9b":
+                # Direkt vor einem Wort kann der letzte Buchstabe sichtbar bleiben.
+                literal, _ = _log_view(raw, _log_controls(raw, suffix="a"))
+                if literal:
+                    patterns.add(_lower(literal))
+        self._patterns = sorted(patterns, key=lambda p: (-len(p), p))
         self.longest = len(self._patterns[0]) if self._patterns else 0
 
     def _spans(self, text: str, end: int) -> Iterator[tuple[int, int]]:
@@ -180,8 +251,8 @@ class LineReader:
         self._skipping = False
 
     def _decode(self, chunk: bytes, *, final: bool = False) -> str:
-        # Gültiges UTF-8 hat Vorrang. Ein einzelnes CSI-Byte bleibt für die Bereinigung erhalten.
-        text = self._decoder.decode(chunk, final=final).replace("\udc9b", "\x9b")
+        # Gültiges UTF-8 hat Vorrang. Einzelne C1-Bytes bleiben für die Bereinigung erhalten.
+        text = self._decoder.decode(chunk, final=final).translate(_C1_BYTES)
         return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
     def feed(self, chunk: bytes) -> list[str]:
@@ -199,16 +270,20 @@ class LineReader:
                 lines.append((raw, True))
         if self._skipping:
             self._buffer = ""
-        elif self._buffer:
-            raw = _strip_csi_tail(self._buffer)
-            if "\x9b" in raw:
-                size = len(raw) - sum(stop - start for start, stop in _log_controls(raw))
-            else:
-                size = len(_LOG_CONTROL_RE.sub("", raw))
-            if size >= MAX_LINE + self._redactor.longest or len(self._buffer) > _RAW_CAP:
-                lines.append((self._buffer, False))
-                self._buffer, self._skipping = "", True
+        elif len(self._buffer) > _RAW_CAP or self._ready_to_cut():
+            lines.append((self._buffer, False))
+            self._buffer, self._skipping = "", True
         return lines
+
+    def _ready_to_cut(self) -> bool:
+        threshold = MAX_LINE + self._redactor.longest
+        if len(self._buffer) < threshold:
+            return False
+        raw, _ = _clean_line(self._buffer, complete=False)
+        if len(_CONTROL_RE.sub("", raw)) < threshold:
+            return False
+        # Manche C1-Folgen sind nur in der Anzeige kürzer als in der Suchfassung.
+        return "\x9b" not in raw or len(raw) - sum(stop - start for start, stop in _log_controls(raw)) >= threshold
 
     def flush(self) -> list[str]:
         return [self.render(line) for line in self.rest()]
@@ -221,9 +296,9 @@ class LineReader:
 
     def render(self, line: tuple[str, bool]) -> str:
         raw, complete = line
-        raw = raw.replace("\r", "") if complete else _strip_csi_tail(raw)
+        raw, joined = _clean_line(raw, complete=complete)
         visible: list[int] = []
-        if "\x9b" in raw:
+        if joined or "\x9b" in raw or "\ufffd" in raw:
             text, visible = _log_view(raw, _log_controls(raw))
         else:
             text = _LOG_CONTROL_RE.sub("", raw)
@@ -232,14 +307,16 @@ class LineReader:
         if not complete:
             limit = min(limit, max(0, len(text) - self._redactor.longest + 1))
         rendered = (
-            self._redact_csi(raw, text, visible, limit, complete)
+            self._redact_csi(raw, text, visible, limit, complete, joined)
             if self._redactor.count and visible and limit else self._redactor.redact(text, limit)
         )
         return rendered + CUT if not complete or len(text) > MAX_LINE else rendered
 
-    def _redact_csi(self, raw: str, text: str, visible: list[int], limit: int, complete: bool) -> str:
+    def _redact_csi(self, raw: str, text: str, visible: list[int], limit: int, complete: bool, joined: set[int]) -> str:
         controls = [match.span() for match in _CONTROL_RE.finditer(raw)]
-        ambiguous = [start for start, stop in controls if stop > start + 1 and raw[start] == "\x9b"]
+        ambiguous = [
+            start for start, stop in controls if stop > start + 1 and (raw[start] == "\x9b" or start in joined)
+        ]
         # Die Zahl der Lesarten verdoppelt sich mit jeder mehrdeutigen Folge.
         if len(ambiguous) > _MAX_AMBIGUOUS_CSI:
             return MASK

@@ -163,10 +163,22 @@ def assert_guards_in_ci(source):
         ),
         ("frontend", "node scripts/check_text_catalogs.mjs", None),
     ):
-        assert any(
-            step.get("run") == command and step.get("if") == condition
-            for step in jobs[job]["steps"]
-        ), f"{job}: {command}"
+        steps = [
+            step for step in jobs[job]["steps"]
+            if step.get("run") == command and step.get("if") == condition
+        ]
+        assert steps, f"{job}: {command}"
+        for step in steps:
+            assert step.get("continue-on-error", False) is False, f"{job}: {command}: continue-on-error"
+            if "$PR_BASE_SHA" in command:
+                expected = "${{ github.event.pull_request.base.sha }}"
+                assert (step.get("env") or {}).get("PR_BASE_SHA") == expected, f"{job}: PR_BASE_SHA muss {expected} sein"
+    checkouts = [
+        step for step in jobs["frontend"]["steps"] if step.get("uses", "").startswith("actions/checkout@")
+    ]
+    assert checkouts and all(step.get("with", {}).get("fetch-depth") == 0 for step in checkouts), (
+        "frontend: actions/checkout braucht fetch-depth: 0"
+    )
 
 
 def test_guards_are_in_ci():
@@ -185,6 +197,57 @@ def test_ci_requires_an_active_catalog_step():
     assert commented != workflow
     with pytest.raises(AssertionError, match=command):
         assert_guards_in_ci(commented)
+
+
+CI_GUARD = "node scripts/check_ui_texts.mjs"
+CI_PR_GUARD = 'node scripts/check_ui_texts.mjs --base "$(git merge-base HEAD "$PR_BASE_SHA")"'
+CI_PR_BASE = "          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n"
+
+
+@pytest.mark.parametrize(("old", "new", "message"), [
+    *[
+        (f"      - run: {command}\n", f"      - run: {command}\n        continue-on-error: true\n", message)
+        for command, message in (
+            ("python scripts/check_ui_texts.py", r"backend: python scripts/check_ui_texts\.py"),
+            (f"{CI_GUARD}\n        if: github.event_name != 'pull_request'", r"frontend: node scripts/check_ui_texts\.mjs"),
+            ("node scripts/check_text_catalogs.mjs", r"frontend: node scripts/check_text_catalogs\.mjs"),
+        )
+    ],
+    (f"        run: {CI_PR_GUARD}\n", f"        continue-on-error: true\n        run: {CI_PR_GUARD}\n",
+     r"frontend: .*--base"),
+    ("          fetch-depth: 0\n", "          fetch-depth: 1\n", "frontend: .*fetch-depth"),
+    ("        with:\n          fetch-depth: 0\n", "", "frontend: .*fetch-depth"),
+    (CI_PR_BASE, "", "frontend: .*PR_BASE_SHA"),
+    (CI_PR_BASE, "          PR_BASE_SHA: ${{ github.sha }}\n", "frontend: .*PR_BASE_SHA"),
+], ids=[
+    "backend-weich", "push-weich", "katalog-weich", "pr-weich",
+    "tiefe-1", "tiefe-fehlt", "basis-fehlt", "basis-falsch",
+])
+def test_ci_rejects_a_weakened_text_guard(old, new, message):
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert workflow.count(old) == 1
+    with pytest.raises(AssertionError, match=message):
+        assert_guards_in_ci(workflow.replace(old, new))
+
+
+@pytest.mark.parametrize(("file", "expression", "count"), [
+    ("backend/src/nodvard_deck/api/v1/terminal.py", '""', 1),
+    ("extensions/docker/src/nodvard_deck_ext_docker/shell.py", '"own_container"', 1),
+    ("extensions/docker/src/nodvard_deck_ext_docker/shell.py", '"container_stopped"', 3),
+    ("extensions/docker/src/nodvard_deck_ext_docker/shell.py", '"container_paused"', 1),
+    ("extensions/docker/src/nodvard_deck_ext_docker/shell.py", '"container_dead"', 1),
+    ("extensions/shield/src/nodvard_deck_ext_shield/intrusion.py", '"MESSAGE"', 1),
+    ("extensions/shield/src/nodvard_deck_ext_shield/intrusion.py", '"echo @@uid; id -u; "', 1),
+], ids=[
+    "ersatzwert", "eigener-container", "gestoppt", "pausiert", "defekt",
+    "journalfeld", "shell-befehl",
+])
+def test_internal_values_are_technical_in_inventory(file, expression, count):
+    inventory = json.loads((ROOT / "docs/ui_texts.json").read_text(encoding="utf-8"))
+    command = expression.startswith('"echo ')
+    rows = [row for row in inventory[file] if (row[3].startswith(expression) if command else row[3] == expression)]
+    assert len(rows) == count
+    assert all(row[4] == "technischer Wert" and len(row) > 5 and row[5].strip() for row in rows)
 
 
 def test_inventory_has_all_three_classifications():

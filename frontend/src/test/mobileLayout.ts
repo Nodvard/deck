@@ -104,11 +104,11 @@ export async function cardTable(table: Element, labels: string[], breakpoint = "
   await mobileLayout(table, undefined, breakpoint === "min-[900px]" ? 900 : breakpoint === "md" ? 768 : 640, checkViewport);
 }
 
-async function withAppShellPage(
+export async function withAppShellPage(
   element: Element,
   width: number,
   check: (page: Page) => Promise<void>,
-  options: { settings?: boolean } = {},
+  options: { settings?: boolean; fullShell?: boolean } = {},
 ) {
   const name = "playwright";
   const { chromium } = await import(/* @vite-ignore */ name);
@@ -122,7 +122,7 @@ async function withAppShellPage(
   const inner = options.settings
     ? `<div class="mx-auto flex w-full max-w-6xl flex-col gap-6 p-4 sm:p-6 lg:flex-row"><div class="hidden lg:block lg:w-60 lg:flex-none"></div><div class="min-w-0 flex-1">${element.outerHTML}</div></div>`
     : element.outerHTML;
-  const body = `<div class="flex"><aside class="hidden w-60 flex-none min-[900px]:block"></aside><main class="min-w-0 flex-1">${inner}</main></div>`;
+  const body = options.fullShell ? inner : `<div class="flex"><aside class="hidden w-60 flex-none min-[900px]:block"></aside><main class="min-w-0 flex-1">${inner}</main></div>`;
   const { css } = await postcss([tailwindcss({ ...config, content: [{ raw: body }] })]).process(indexCss, { from: undefined });
   const browser = await chromium.launch();
   try {

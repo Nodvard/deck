@@ -1426,7 +1426,7 @@ function QuarantineTab({ canManage, hosts, revision, onRefresh }: { canManage: b
     );
     if (!ok) return;
     const sure = await deck().confirmDialog(
-      `Letzte Frage: Die Ausnahme für „${g.folder}“ samt Unterordnern gilt auf allen Servern, nicht nur auf ${g.host_name}. Shield prüft die Rechte des Ordners nur auf ${g.host_name}, einschließlich seiner Unterordner. Die Rechte der Dateien darin werden nicht geprüft. Auch in Ordner von root können fremde Dateien gelangen, etwa durch Container. Auf den anderen Servern wird nicht geprüft, ob dort andere Konten in den Ordner schreiben dürfen. Wirklich für alle Server ausnehmen?`,
+      `Letzte Frage: Die Ausnahme für „${g.folder}“ samt Unterordnern gilt auf allen Servern, nicht nur auf ${g.host_name}. Shield prüft die Rechte des Ordners nur auf ${g.host_name}. Dort prüft Shield auch die Eigentümer und Schreibrechte der Unterordner und regulären Dateien. Auch in Ordner von root können fremde Dateien gelangen, etwa durch Container. Auf den anderen Servern wird nicht geprüft, ob dort andere Konten in den Ordner schreiben dürfen. Wirklich für alle Server ausnehmen?`,
       { danger: true, confirmLabel: "Ja, für alle Server" },
     );
     if (!sure) return;

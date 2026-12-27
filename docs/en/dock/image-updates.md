@@ -36,7 +36,9 @@ To start them with the current image, first choose **Images holen** (pull images
 **Anwenden** alone can reuse the old local image when the tag has not changed.
 
 Optionally choose **Volumes vorher sichern** (back up volumes first). Dock checks space and stops affected services
-during the backup. Compose then applies the stack. Archives live on the Docker host, outside Dock's data volume.
+during the backup. After the backup, Compose applies the stack. Archives live on the Docker host, outside Dock's data volume.
+If the box is checked and the selected services cannot be backed up, the update stays blocked until the check succeeds or you clear the checkbox.
+**Erneut prüfen** (check again) runs the check once more.
 
 Restore or delete stack backups under **Stacks → Sicherungen** (backups).
 Bind mounts and data outside the backed-up volumes need their own backups.

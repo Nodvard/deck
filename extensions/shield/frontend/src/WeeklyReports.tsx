@@ -62,8 +62,8 @@ function Findings({ title, rows }: { title: string; rows: ReportFinding[] }) {
 }
 
 function HostReport({ host: h }: { host: ReportHost }) {
-  const unrated = h.cve?.status === "ok" ? h.cve.unrated : null;
-  const listedFindings = h.cve?.findings ?? 0;
+  const unrated = h.cve?.unrated;
+  const totalFindings = h.cve?.findings ?? 0;
   const externalSucceeded = h.external?.status === "ok" || h.external?.status === "warning";
   const portScanComplete = h.external?.ports_complete === true;
   const externalProblem = h.external && (!externalSucceeded || !portScanComplete)
@@ -99,7 +99,7 @@ function HostReport({ host: h }: { host: ReportHost }) {
           <div>
             <dt>CVE-Abgleich</dt>
             <dd>{h.cve
-              ? h.cve.status === "ok" ? `${listedFindings} Fund${listedFindings === 1 ? "" : "e"} in der Fundliste, davon ${h.cve.critical} kritisch und ${h.cve.high} hoch`
+              ? h.cve.status === "ok" ? `${totalFindings} Fund${totalFindings === 1 ? "" : "e"} insgesamt, davon ${h.cve.critical} kritisch und ${h.cve.high} hoch`
                 : h.cve.status === "unsupported" ? "Nicht unterstützt" : "Prüfung fehlgeschlagen"
               : h.cve === undefined || h.checks_recorded === false ? "In diesem älteren Bericht nicht erfasst" : "Noch kein gespeicherter CVE-Abgleich"}</dd>
             {unrated && (unrated.no_fix > 0 || unrated.undetermined > 0) && <dd className="text-xs text-white/50">

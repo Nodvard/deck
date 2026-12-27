@@ -1166,8 +1166,9 @@ def _web_token_hash(raw_token: str, refresh_key: str) -> str:
     return security.hash_opaque_token(security.hash_opaque_token(raw_token) + security.hash_opaque_token(refresh_key))
 
 
-async def _find_login(session: AsyncSession, raw_token: str, refresh_key: str | None) -> RefreshToken | None:
-    """Die Anmeldung zu einem Refresh-Token; eine Web-Anmeldung findet nur, wer auch ihren zweiten Wert kennt."""
+async def _find_login(session: AsyncSession, raw_token: str, *refresh_keys: str | None) -> RefreshToken | None:
+    """Die Anmeldung zu einem Refresh-Token; eine Web-Anmeldung findet nur, wer auch ihren zweiten Wert kennt. Mehrere
+    Werte werden der Reihe nach versucht."""
     if not _storable(raw_token):
         return None
     by_hash = select(RefreshToken).where(RefreshToken.token_hash == bindparam("token_hash"))
@@ -1181,9 +1182,13 @@ async def _find_login(session: AsyncSession, raw_token: str, refresh_key: str | 
         if len(raw_token) != 2 * len(row.token_hash):
             await _end_old_web_login(session, row)
         return None
-    if refresh_key is None or not _storable(refresh_key):
-        return None
-    return await session.scalar(by_hash, {"token_hash": _web_token_hash(raw_token, refresh_key)})
+    for refresh_key in refresh_keys:
+        if refresh_key is None or not _storable(refresh_key):
+            continue
+        row = await session.scalar(by_hash, {"token_hash": _web_token_hash(raw_token, refresh_key)})
+        if row is not None:
+            return row
+    return None
 
 
 async def _end_old_web_login(session: AsyncSession, row: RefreshToken) -> None:
@@ -1524,10 +1529,14 @@ async def revoke_refresh_tokens(
     return result.rowcount or 0
 
 
-async def logout(session: AsyncSession, *, raw_refresh_token: str, refresh_key: str | None = None) -> None:
-    """Kein Fehler, wenn der Token schon widerrufen oder unbekannt ist oder der zweite Wert fehlt: Abmelden gelingt aus
-    Client-Sicht immer."""
-    token_row = await _find_login(session, raw_refresh_token, refresh_key)
+async def logout(
+    session: AsyncSession, *, raw_refresh_token: str, refresh_key: str | None = None,
+    previous_refresh_key: str | None = None,
+) -> None:
+    """Kein Fehler, wenn der Token schon widerrufen oder unbekannt ist oder kein passender zweiter Wert dabei ist:
+    Abmelden gelingt aus Client-Sicht immer. Mit `previous_refresh_key` findet es auch die Anmeldung davor, zu der das
+    Cookie gehört, wenn sich zwei Tabs fast gleichzeitig angemeldet haben."""
+    token_row = await _find_login(session, raw_refresh_token, refresh_key, previous_refresh_key)
     if token_row is None:
         return
     user_id = token_row.user_id

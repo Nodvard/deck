@@ -7,13 +7,10 @@ import sys
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
+import asyncssh
 import pytest
 
 TERMINAL_SRC = Path(__file__).resolve().parents[2] / "extensions" / "terminal" / "src"
-
-
-class _NoSuchFile(Exception):
-    code = 2
 
 
 def _attrs(perm: int, uid: int = 0):
@@ -43,13 +40,14 @@ class _FakeWindowsSftp:
         return "/C:/Users/Administrator"
 
     async def lstat(self, path):
+        path = path.removesuffix("/.") or "/"
         if path in self.folders:
             return self.folders[path]
-        raise _NoSuchFile()
+        raise asyncssh.SFTPNoSuchFile("Eintrag fehlt")
 
     async def open(self, path, mode="r"):
         if path.startswith("/tmp") or self.no_probe:
-            raise _NoSuchFile()
+            raise asyncssh.SFTPNoSuchFile("Ordner fehlt")
         return _Probe()
 
     async def remove(self, path):
@@ -171,7 +169,7 @@ class _Stop(Exception):
 async def test_only_exact_windows_family_relaxes_the_check(terminal, monkeypatch, os_family, relaxed):
     seen = []
 
-    async def fake_target(sftp, path, windows=False):
+    async def fake_target(sftp, path, *, windows=False, **kwargs):
         seen.append(windows)
         raise _Stop
 
@@ -230,7 +228,7 @@ async def test_link_loop_is_reported_as_loop(terminal, windows):
 async def test_mkdir_and_rename_use_the_server_family(terminal, monkeypatch, os_family, action):
     seen = []
 
-    async def fake_target(sftp, path, windows=False, follow_last=True):
+    async def fake_target(sftp, path, *, windows=False, **kwargs):
         seen.append(windows)
         raise _Stop
 

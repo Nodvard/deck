@@ -292,7 +292,7 @@ def translate(
         return Translation("server_error", f"Der Server meldet einen Fehler (HTTP {code}) – später erneut versuchen.")
     if code is not None and code >= 400:
         return Translation("http", f"Unerwartete Antwort vom Server (HTTP {code}) – Einstellungen prüfen.")
-    if code is not None and 300 <= code < 400:
+    if code is not None and code >= 300:
         return Translation("redirect", redirect_message(code))
     unexpected_format = _UNEXPECTED_FORMAT.search(text)
     if unexpected_format:

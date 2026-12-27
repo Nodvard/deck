@@ -162,6 +162,14 @@ def test_image_guide_separates_checks_deployment_and_data_restore(folder):
 
 
 @pytest.mark.parametrize("folder", GUIDES, ids=["deutsch", "englisch"])
+def test_image_guide_requires_a_checked_box_to_block_the_update(folder):
+    text = _read(folder / "image-updates.md")
+    condition = "Ist der Haken gesetzt" if folder == GUIDES[0] else "If the box is checked"
+    blocked = "bleibt das Update gesperrt" if folder == GUIDES[0] else "the update stays blocked"
+    assert condition in next(line for line in text.splitlines() if blocked in line)
+
+
+@pytest.mark.parametrize("folder", GUIDES, ids=["deutsch", "englisch"])
 def test_stopped_services_require_pulling_images_before_applying(folder):
     text = _read(folder / "image-updates.md")
     paragraph = next(

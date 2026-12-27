@@ -69,9 +69,14 @@ import json, sys, tokenize
 tokens = tokenize.generate_tokens(sys.stdin.readline)
 print(json.dumps([t.start[0] for t in tokens if t.type == tokenize.COMMENT and t.string[1:].strip()]))
 `;
-  return JSON.parse(execFileSync(python, ["-I", "-X", "utf8", "-c", script], {
-    input: source, encoding: "utf8",
-  }));
+  try {
+    return JSON.parse(execFileSync(python, ["-I", "-X", "utf8", "-c", script], {
+      input: source, encoding: "utf8",
+    }));
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    throw new Error("Python fehlt: Richte .venv nach docs/CODEQUALITAET.md ein.");
+  }
 }
 
 function pythonFindings(base, changes, ruff) {
@@ -130,7 +135,15 @@ export function checkCodeQuality(repo = root, { base, staged = false, ruff } = {
           process.platform === "win32" ? "junction" : "dir");
       }
     }
-    return [...pythonFindings(snapshot ?? repo, changes, ruff), ...typescriptFindings(snapshot ?? repo, changes)];
+    // Nur ältere Zweige dürfen ohne Konfiguration auskommen, eine vorgemerkte Löschung nicht.
+    const unconfigured = staged && [...changes.keys()].some(file => /\.pyi?$/.test(file))
+      && !fs.existsSync(path.join(snapshot, "scripts/ruff_quality.toml"))
+      && !git("diff", "--cached", "--no-renames", "--name-only", "--diff-filter=D", "--", "scripts/ruff_quality.toml");
+    if (unconfigured) console.error("Hinweis: scripts/ruff_quality.toml fehlt in diesem Zweig, Python wurde nicht geprüft.");
+    return [
+      ...(unconfigured ? [] : pythonFindings(snapshot ?? repo, changes, ruff)),
+      ...typescriptFindings(snapshot ?? repo, changes),
+    ];
   } finally {
     // Nur den eigenen Baum entfernen. Dabei werden Links selbst entfernt, ohne ihnen zu folgen.
     if (snapshot) fs.rmSync(snapshot, { recursive: true, force: true });

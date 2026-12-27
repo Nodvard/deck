@@ -286,6 +286,22 @@ async def test_api_contract_validates_settings_and_restricts_host_scope(checks, 
     }
 
 
+async def test_api_names_the_findings_left_out_of_the_list(checks, ctx, probes):
+    truncated = [{"source": "linux", "packages": ["linux-headers-5.15.0-25", "linux-libc-dev"], "count": 61451}]
+    probes[0].return_value["truncated"] = truncated
+    app = FastAPI()
+    service = checks.ServerChecks(ctx, ctx.defender)
+    for router in checks.build_routers(service):
+        app.include_router(router)
+    await service.run_host(ctx.host)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.get("/defender/checks")).json()["hosts"][0]["cve"]["truncated"] == truncated
+        # Vor dieser Angabe gespeicherte Ergebnisse enthalten die ganze Liste.
+        del probes[0].return_value["truncated"]
+        await service.run_host(ctx.host)
+        assert (await client.get("/defender/checks")).json()["hosts"][0]["cve"]["truncated"] == []
+
+
 async def test_background_start_is_immediate_and_stopping_cancels_it(checks, ctx, probes):
     entered, release = asyncio.Event(), asyncio.Event()
 

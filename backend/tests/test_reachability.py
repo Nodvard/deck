@@ -8,15 +8,17 @@ und Neuplanen. Kein Zugriff auf echte Netze: die Pruefung wird, wo noetig, durch
 from __future__ import annotations
 
 import asyncio
+import errno
 import socket
 import sqlite3
+import struct
 import sys
 import time
 from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from nodvard_deck.core import demo_seed, metrics_history
@@ -855,6 +857,74 @@ async def test_ping_alarm_and_recovery_survive_restarts(
     assert len(await _notes(db_session)) == len(channel.received) == 2
 
 
+@pytest.fixture
+async def named_node(db_session, proxmox_connection, monkeypatch):
+    name = "pve.example.test"
+    record = await db_session.get(ExtensionRecord, "proxmox")
+    record.settings = {"connections": [{"name": "pve", "base_url": f"https://{name}:8006", "token_id": "test"}]}
+    await _host(
+        db_session, name="pve-pve-node", address=name, status="up", kind="hypervisor",
+        provider_ext_id="proxmox", provider_ref="pve/node/node",
+        host_metadata={"connection": "pve", "node": "node", "reachability_address": name},
+    )
+
+    async def resolve(address, port, *, type):
+        assert address == name
+        return [(socket.AF_INET, type, 0, "", (ip, 0)) for ip in ("192.0.2.1", "192.0.2.2")]
+
+    monkeypatch.setattr(icmp, "probe", probe_icmp)
+    monkeypatch.setattr(icmp.sys, "platform", "linux")
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other_loss,expected", [(0.0, []), (100.0, ["host.ping_down"])], ids=["answers", "silent"])
+async def test_name_with_a_silent_first_address_alarms_only_if_all_are_silent(
+    db_session, reach, channel, named_node, monkeypatch, other_loss, expected,
+):
+    losses = {"192.0.2.1": 100.0, "192.0.2.2": other_loss}
+    monkeypatch.setattr(icmp, "_datagram", AsyncMock(side_effect=lambda _family, endpoint: losses[endpoint[0]]))
+    for _ in range(2):
+        await reachability.run_once()
+    assert [n.payload["notification_type"] for n in await _notes(db_session)] == expected
+
+
+@pytest.mark.asyncio
+async def test_reply_before_send_error_keeps_the_host_up_without_loss(
+    db_session, reach, channel, named_node, monkeypatch,
+):
+    loop = asyncio.get_running_loop()
+    packets = {}
+
+    async def connect(sock, endpoint):
+        sock.address = endpoint[0]
+
+    async def send(sock, packet):
+        if sock.address == "192.0.2.2" and sock in packets:
+            raise PermissionError(errno.EPERM, "EPERM")
+        packets[sock] = packet
+
+    async def receive(sock, size):
+        if sock.address == "192.0.2.1":
+            raise TimeoutError
+        return struct.pack("!BBHHH", 0, 0, 0, 123, 0) + packets[sock][8:]
+
+    monkeypatch.setattr(icmp.socket, "socket", lambda *_: MagicMock())
+    monkeypatch.setattr(loop, "sock_connect", connect)
+    monkeypatch.setattr(loop, "sock_sendall", send)
+    monkeypatch.setattr(loop, "sock_recv", receive)
+    for _ in range(2):
+        await reachability.run_once()
+    assert await _notes(db_session) == []
+    assert channel.received == []
+    host_id = await db_session.scalar(select(Host.id).where(Host.name == "pve-pve-node"))
+    data = metrics_history.get_metrics_collector().store.latest(
+        [host_id], int(utcnow().timestamp()), max_age_s=600, metrics=("ping_loss_percent", "ping_down_percent"),
+    )[host_id]
+    assert data["ping_loss_percent"][1] == 0.0
+    assert data["ping_down_percent"][1] == 0.0
+
+
 @pytest.mark.asyncio
 async def test_loss_and_outage_have_separate_recoveries(db_session, reach, channel, proxmox_connection):
     await _host(db_session, status="up", **_guest_fields())
@@ -1665,6 +1735,30 @@ async def test_history_keeps_ping_state_before_rollup(
     assert body["series"] == {}
     assert body["unavailable_sources"] == (["provider"] if has_provider else [])
     assert (body["ping_available_latest"], body["ping_error_latest"]) == (availability, reason)
+
+
+@pytest.mark.asyncio
+async def test_many_addresses_leave_time_for_the_next_server(monkeypatch):
+    targets = [reachability.Target(str(n), f"pve{n:02}", f"pve{n:02}.example", None) for n in range(11)]
+    started = asyncio.Event()
+
+    async def resolve(name, port, *, type):
+        if name == targets[-1].address:
+            return [(socket.AF_INET, type, 0, "", ("192.0.2.21", 0))]
+        return [(socket.AF_INET, type, 0, "", (f"192.0.2.{n}", 0)) for n in range(1, 21)]
+
+    async def datagram(family, endpoint):
+        if endpoint[0] not in ("192.0.2.1", "192.0.2.21"):
+            started.set()
+            await asyncio.sleep(30)
+        return 100.0
+
+    monkeypatch.setattr(icmp, "probe", probe_icmp)
+    monkeypatch.setattr(icmp.sys, "platform", "linux")
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
+    monkeypatch.setattr(icmp, "_datagram", datagram)
+    assert await reachability._probe_pings(targets, budget_s=0.1) == {targets[-1].host_id: 100.0}
+    assert started.is_set()
 
 
 @pytest.mark.asyncio

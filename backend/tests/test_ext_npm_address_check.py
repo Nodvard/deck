@@ -216,6 +216,28 @@ def test_a_port_without_container_is_neutral_not_an_error():
     assert "Auf docker belegt kein Container den Port 8006" in out["text"]
 
 
+@pytest.mark.parametrize("state", ["exited", "created"])
+def test_missing_bindings_make_a_stopped_match_uncertain(state):
+    proxy = _p("10.0.0.85", 8080)
+    rows = [_c("web", state, ports=[8080]), {**_c("old", "exited"), "ports_unknown": True}]
+    out = _one(proxy, rows)
+    assert not out["can_start"]
+    assert (out["status"], out["tone"], out["container"]) == ("unknown", "warn", None)
+    rows[1] = _c("old", "exited", ports=[8080])
+    assert _one(proxy, rows)["status"] == "ambiguous"
+    assert not _one(proxy, rows)["can_start"]
+
+
+def test_missing_ports_only_affect_the_target_server_and_unknown_ports():
+    rows = [_c("web", ports=[8080]), {**_c("db", "exited"), "ports_unknown": True}]
+    rows.append(_c("other", host="mini", host_id="h2", address="10.0.0.65"))
+    out = _one(_p("10.0.0.85", 8006), rows)
+    assert out["status"] == "unknown" and out["tone"] == "warn"
+    assert "Port 8006" in out["text"] and "kein Container" not in out["text"]
+    assert _one(_p("10.0.0.85", 8080), rows)["container"] == "web"
+    assert "kein Container" in _one(_p("10.0.0.65", 8006), rows)["text"]
+
+
 def test_localhost_means_the_server_the_proxy_manager_runs_on():
     npm_host_net = _c("npm", image="jc21/nginx-proxy-manager:latest", network_mode="host")
     others = [_c("app", "exited", ports=[3000]), _c("app", ports=[3000], host="mini", host_id="h2", address="10.0.0.65")]
@@ -316,6 +338,20 @@ def test_foreign_ip_and_missing_target_stay_neutral():
 def test_a_disabled_proxy_host_is_never_red_and_offers_no_start():
     out = _one(_p("10.0.0.85", 2283, enabled=False), [_c("immich_server", "exited", ports=[2283])])
     assert out["status"] == "stopped" and out["tone"] == "neutral" and out["can_start"] is False
+
+
+@pytest.mark.parametrize(("file", "ports", "assignment"), [
+    ("04-API.md", "Portangaben", "**Zuordnung**"),
+    ("en/API.md", "port bindings", "**Assignment**"),
+])
+def test_api_describes_incomplete_port_bindings(file, ports, assignment):
+    docs = SRC.parents[2] / "docs" / file
+    section = docs.read_text(encoding="utf-8").split("GET /ext/npm/address-check", 1)[1].split("\n### ", 1)[0]
+    for field in ("status", "tone"):
+        line = next(line for line in section.splitlines() if line.startswith(f"| `{field}` |"))
+        assert ports in line
+    rule = section.split(assignment, 1)[1].split("POST /hosts/", 1)[0]
+    assert ports in rule and "`unknown`" in rule and "`warn`" in rule and "`can_start`" in rule
 
 
 # ---------------------------------------------------------------------------

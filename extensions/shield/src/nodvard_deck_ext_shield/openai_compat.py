@@ -193,18 +193,24 @@ async def _completion(ctx: "ExtensionContext", base: str, model: str, prompt: st
         raise ProviderUnavailable("Die Serveradresse enthält den API-Schlüssel. Entferne ihn aus der Adresse.", "configuration")
     messages = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
     payload: dict[str, Any] = {"model": model, "messages": messages, "stream": False}
-    if probe:
-        payload["max_tokens"] = 8
-    status, content = await _request(ctx, "POST", f"{base}/chat/completions", token, timeout, json=payload)
+    url = f"{base}/chat/completions"
+    status, content = await _request(ctx, "POST", url, token, timeout, json={**payload, "max_tokens": 8} if probe else payload)
+    # Manche Server kennen nur max_completion_tokens und lehnen max_tokens ab.
+    if probe and status in (400, 422):
+        status, content = await _request(ctx, "POST", url, token, timeout, json=payload)
     _check_status(status)
     body = _json(content)
     choices = body.get("choices")
     first = choices[0] if isinstance(choices, list) and choices else None
     message = first.get("message") if isinstance(first, dict) else None
     content = message.get("content") if isinstance(message, dict) else None
-    if not isinstance(content, str) or not content.strip():
-        raise ProviderUnavailable("Der KI-Server liefert keinen Antworttext. Prüfe das gespeicherte Modell.", "invalid_response")
-    return _clean(content, token)
+    if isinstance(content, str) and content.strip():
+        return _clean(content, token)
+    # Denkende Modelle können die kleine Grenze des Tests vor dem ersten Antwortzeichen aufbrauchen.
+    finish = first.get("finish_reason") if isinstance(first, dict) else None
+    if probe and finish == "length" and isinstance(message, dict) and (content is None or isinstance(content, str)):
+        return ""
+    raise ProviderUnavailable("Der KI-Server liefert keinen Antworttext. Prüfe das gespeicherte Modell.", "invalid_response")
 
 
 async def _models(ctx: "ExtensionContext", base: str, token: str) -> dict[str, Any]:

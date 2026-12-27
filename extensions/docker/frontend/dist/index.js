@@ -10958,8 +10958,10 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
   const [plan, setPlan] = useState21(null);
   const [error, setError] = useState21(null);
   const [failed, setFailed] = useState21(null);
-  const [chosen, setChosen] = useState21([]);
+  const [selection, setSelection] = useState21(null);
+  const chosen = selection ?? [];
   const [backupPreview, setBackupPreview] = useState21(null);
+  const [backupCheck, setBackupCheck] = useState21(0);
   const [saveVolumes, setSaveVolumes] = useState21(false);
   const [sending, setSending] = useState21(false);
   const busy = sending || busyAction !== null;
@@ -10977,7 +10979,7 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
     fetchJson(`${base}/update`, { signal: controller.signal }).then((body) => {
       if (controller.signal.aborted) return;
       setPlan(body);
-      setChosen(body.updates);
+      setSelection((previous) => previous === null ? body.updates : previous.filter((s) => body.updates.includes(s)));
     }).catch((err) => {
       if (!controller.signal.aborted) setError(errorMessage(err));
     });
@@ -10998,7 +11000,7 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
       if (!controller.signal.aborted) setBackupPreview({ selection: backupSelection, error: errorMessage(err) });
     });
     return () => controller.abort();
-  }, [base, backupSelection]);
+  }, [base, backupSelection, backupCheck]);
   async function send(path, services, expectedServices, question, label, backup = false) {
     if (!await deck().confirmDialog(question, { confirmLabel: label })) return;
     setSending(true);
@@ -11046,13 +11048,15 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
   const since = backupDate(plan);
   const pause = "Die gew\xE4hlten Dienste werden neu erstellt und sind dabei kurz nicht erreichbar.";
   const preview = backupPreview?.selection === backupSelection ? backupPreview : null;
-  const volumePlan = backupSelection ? preview?.plan : plan.volume_backup;
+  const volumePlan = volumes.length === 0 ? void 0 : backupSelection ? preview?.plan : plan.volume_backup;
   const backupError = preview?.error ?? volumePlan?.error;
   const backupLoading = backupSelection !== null && !preview;
   const sizes = volumes.map((v) => volumePlan?.volumes[v]);
   const size2 = sizes.every((v) => v != null) ? formatBytes(sizes.reduce((sum, v) => sum + (v ?? 0), 0)) : "Gr\xF6\xDFe unbekannt";
   const canSave = !!volumePlan && !volumePlan.error && volumes.length > 0;
   const withBackup = saveVolumes && canSave;
+  const backupBlocked = saveVolumes && !canSave;
+  const noVolumes = saveVolumes && volumes.length === 0 && chosen.length > 0;
   return /* @__PURE__ */ jsxs22("div", { className: "flex flex-col gap-2 text-xs", "data-testid": `update-${project}`, children: [
     pull,
     /* @__PURE__ */ jsx23("p", { className: "opacity-70", children: "Das Update holt die neuen Images, beh\xE4lt die alten als Sicherung und erstellt nur die gew\xE4hlten Dienste neu. Startet einer danach nicht, geht es von selbst zur alten Version zur\xFCck, au\xDFer bei Datenbanken und anderen Datenspeichern." }),
@@ -11064,7 +11068,7 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
           "aria-label": `${s.service} aktualisieren`,
           checked: chosen.includes(s.service),
           disabled: busy,
-          onChange: (e) => setChosen((all) => e.target.checked ? [...all, s.service] : all.filter((x) => x !== s.service))
+          onChange: (e) => setSelection(e.target.checked ? [...chosen, s.service] : chosen.filter((x) => x !== s.service))
         }
       ) : /* @__PURE__ */ jsx23("span", { className: "w-[13px]" }),
       /* @__PURE__ */ jsx23("span", { className: "font-mono", children: s.service }),
@@ -11101,23 +11105,25 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
       [.../* @__PURE__ */ new Set([...blockedUpdate, ...blockedBack])].join(", "),
       " etwas anderes, als gerade l\xE4uft. Ein Update oder der R\xFCckweg w\xFCrde das mit anwenden. Wende den Stack zuerst an oder nimm die \xC4nderung zur\xFCck."
     ] }),
-    plan.updates.length > 0 && volumes.length > 0 && /* @__PURE__ */ jsxs22("div", { className: "flex flex-col gap-1", children: [
+    plan.updates.length > 0 && (volumes.length > 0 || noVolumes) && /* @__PURE__ */ jsxs22("div", { className: "flex flex-col gap-1", children: [
       /* @__PURE__ */ jsxs22("label", { className: "flex items-start gap-2", children: [
-        /* @__PURE__ */ jsx23("input", { type: "checkbox", checked: withBackup, disabled: busy || !canSave, onChange: (e) => setSaveVolumes(e.target.checked) }),
-        /* @__PURE__ */ jsxs22("span", { className: "break-all", children: [
+        /* @__PURE__ */ jsx23("input", { type: "checkbox", checked: saveVolumes, disabled: busy || !canSave && !saveVolumes, onChange: (e) => setSaveVolumes(e.target.checked) }),
+        /* @__PURE__ */ jsx23("span", { className: "break-all", children: noVolumes ? "Volumes vorher sichern" : /* @__PURE__ */ jsxs22(Fragment9, { children: [
           "Volumes vorher sichern (",
           volumes.join(", "),
           ": ",
           size2,
           volumePlan?.free_bytes != null ? `, frei ${formatBytes(volumePlan.free_bytes)}` : "",
           ")"
-        ] })
+        ] }) })
       ] }),
-      backupLoading ? /* @__PURE__ */ jsx23("p", { className: "opacity-70", children: "Pr\xFCfe die Sicherung f\xFCr diese Auswahl \u2026" }) : backupError ? /* @__PURE__ */ jsx23("p", { className: "opacity-70", children: backupError }) : /* @__PURE__ */ jsxs22("p", { className: "opacity-70", children: [
+      noVolumes ? /* @__PURE__ */ jsx23("p", { className: "text-amber-300", role: "alert", children: "Die gew\xE4hlten Dienste haben keine benannten Volumes. Nimm den Haken heraus, wenn du ohne Sicherung aktualisieren willst." }) : backupLoading ? /* @__PURE__ */ jsx23("p", { className: "opacity-70", children: "Pr\xFCfe die Sicherung f\xFCr diese Auswahl \u2026" }) : backupError ? /* @__PURE__ */ jsx23("p", { className: "opacity-70", children: backupError }) : /* @__PURE__ */ jsxs22("p", { className: "opacity-70", children: [
         "Die Dienste sind w\xE4hrend der Sicherung gestoppt. Die Archive kommen nach ",
         volumePlan?.folder ?? "\u2026",
         "; nur sie bringen auch Daten zur\xFCck, die die neue Version umbaut."
-      ] })
+      ] }),
+      backupBlocked && !noVolumes && !backupLoading && (preview?.error ? /* @__PURE__ */ jsx23("p", { className: "text-amber-300", role: "alert", children: "Die Pr\xFCfung der Sicherung ist gescheitert. Starte sie mit \u201EErneut pr\xFCfen\u201C neu oder nimm den Haken heraus, wenn du ohne Sicherung aktualisieren willst." }) : /* @__PURE__ */ jsx23("p", { className: "text-amber-300", role: "alert", children: "So lassen sich die Volumes nicht sichern. Nimm den Haken heraus, wenn du ohne Sicherung aktualisieren willst." })),
+      backupError && /* @__PURE__ */ jsx23("div", { children: /* @__PURE__ */ jsx23(Button, { small: true, disabled: busy, onClick: () => backupSelection ? setBackupCheck((n) => n + 1) : setReload((n) => n + 1), children: "Erneut pr\xFCfen" }) })
     ] }),
     checkError && /* @__PURE__ */ jsx23("p", { className: "text-amber-300", role: "alert", children: checkError }),
     failed && /* @__PURE__ */ jsx23("p", { className: "break-words text-red-400", role: "alert", children: failed }),
@@ -11127,7 +11133,7 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
         {
           small: true,
           variant: "primary",
-          disabled: busy || chosen.length === 0 || blockedUpdate.length > 0 || checkError !== null || saveVolumes && backupLoading,
+          disabled: busy || chosen.length === 0 || blockedUpdate.length > 0 || checkError !== null || backupBlocked,
           onClick: () => void send("update", chosen, together, `Stack \u201E${project}\u201C aktualisieren (${together.join(", ")})? ${pause}${withBackup ? " Vorher werden die Volumes gesichert; die Dienste sind dabei gestoppt." : ""}`, "Aktualisieren", withBackup),
           children: busy ? "\u2026" : "Jetzt aktualisieren"
         }
@@ -12513,6 +12519,7 @@ function ContainerList({ tabs }) {
               /* @__PURE__ */ jsx25("td", { role: "cell", className: "px-2 py-1.5 max-xl:px-0 max-xl:py-0", children: /* @__PURE__ */ jsx25("span", { className: `inline-block whitespace-nowrap rounded border px-1.5 py-0.5 text-xs ${TONE_CLASS[s.tone] ?? TONE_CLASS.neutral}`, children: STATE_LABEL[s.state] ?? s.state }) }),
               /* @__PURE__ */ jsxs24("td", { role: "cell", className: "px-2 py-1.5 break-words opacity-70 max-xl:min-w-0 max-xl:flex-1 max-xl:px-0 max-xl:py-0 max-xl:text-xs", title: s.status !== statusText(s.status) ? s.status : void 0, children: [
                 statusText(s.status),
+                s.ports_unknown && /* @__PURE__ */ jsx25("span", { className: "block text-amber-300", children: "Ports unbekannt" }),
                 restarts[s.id] > 0 && /* @__PURE__ */ jsxs24(
                   "span",
                   {

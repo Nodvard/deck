@@ -138,7 +138,7 @@ pfad = "/api/v1/auth/logout"
 methode = "POST"
 art = "api_verhalten_geaendert"
 ziel = "refresh_key"
-begruendung = "Wie /auth/refresh: Ohne passenden refresh_key bleibt eine Web-Anmeldung auf dem Server bestehen. Die Antwort ist weiter 204 und löscht das Cookie."
+begruendung = "Wie /auth/refresh: Ohne passenden refresh_key oder previous_refresh_key bleibt eine Web-Anmeldung auf dem Server bestehen. Die Antwort ist weiter 204 und löscht das Cookie."
 
 [[ausnahmen]]
 pfad = "nodvard_sdk.manifest.ExtensionManifest"
@@ -146,3 +146,10 @@ methode = "SDK"
 art = "sdk_verhalten_geaendert"
 ziel = "permissions"
 begruendung = "Einträge, deren Bereich nichts freigeben kann (net.outbound: ohne IP-Netz, etwa ein Hostname, oder ein leerer Bereich wie hosts.read:), stehen nicht mehr in permissions, sondern in ignored_permissions. Ältere Versionen haben sie angenommen, aber nie wirksam freigegeben; als Recht weitergereicht ließ net.outbound mit Hostname den Aufruf an eine IP-Adresse scheitern. Das Manifest lädt weiter, der Kern gewährt diese Einträge nie und warnt einmal. Eine Übergangslösung, die sie in permissions lässt, würde sie in Freigaben und Bestätigungen weitertragen. Betroffene Module sollen ein IP-Netz oder net.outbound ohne Bereich eintragen."
+
+[[ausnahmen]]
+pfad = "/api/v1/ext/shield/defender/events"
+methode = "GET"
+art = "api_verhalten_geaendert"
+ziel = "file_state"
+begruendung = "Seit 0.16.2 enthalten die Ereignisse des Datei-Wächters in detail.changes kein file_state mehr, also weder Prüfsumme noch Dateimodus noch Eigentümer der geänderten Datei. Diese Angaben braucht nur der Server beim Sammelbestätigen. Er liest sie aus der Datenbank, dort bleiben sie stehen. Die Oberfläche liest das Feld nicht. Ein Übergang mit dem alten Feld gäbe die Prüfsummen weiter an alle aus, die Ereignisse lesen dürfen. Der Vertrag beschreibt die Ereignisse nur als Liste allgemeiner Objekte, deshalb sieht der Vertragstest den Wegfall nicht selbst. Das gilt genauso für die Route unter der alten Adresse aus legacy_ids von Shield."

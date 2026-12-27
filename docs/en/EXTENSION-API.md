@@ -1146,6 +1146,18 @@ When someone triggers an action that has a `params_schema` via `POST /hosts/{id}
 `items`, `minItems`/`maxItems`); other keywords pass through. The executor therefore still validates on its own,
 and that is the binding check.
 
+On the same path the core answers any field the action doesn't name with `422`. Named fields are the keys from
+`properties` and `required` of the `params_schema`, including the branches of `allOf`, `anyOf` and `oneOf`, plus the
+`command_field`. The core does not resolve other keywords such as `$ref`, `patternProperties` or `if`/`then` for this.
+Without a `params_schema` only the `command_field` is allowed. If your action takes more fields, name them in
+`properties` or set `additionalProperties` at the top level to `true` or a schema. With `additionalProperties: false` only
+the keys from `properties` count, so the `command_field` must be listed there too.
+
+On approval the gate checks the fields of such proposals again against the current action type. If it does not (or no
+longer) name a field, the gate denies the proposal (`host_action_undeclared_field`, `409`). Neither check affects
+proposals via `ctx.actions.propose`. The "Actions" page („Aktionen“) shows every field of the `payload` before approval;
+only the `command_field` appears as a command.
+
 ### Loading the frontend bundle
 
 The bundle is an **ESM module**, built with React, ReactDOM and the SDK as `external`.
@@ -1439,6 +1451,10 @@ fails there) and have no general limit.
 The same goes for redirects: `ctx.http` refuses `follow_redirects=True` with `ValueError` (see section 2); older cores pass
 it on to httpx and then follow the redirect. And for the audit log: `ctx.audit.log()` refuses actions starting with
 `mfa.`, `auth.`, `login.`, `system.` or `user.`; older cores write them.
+
+The same goes for actions triggered via `POST /hosts/{id}/actions/{type}`: the core rejects fields that neither the
+`params_schema` nor the `command_field` names (see section 5). Older cores pass them on to the executor. If your action
+takes such fields, name them in `properties` or set `additionalProperties`; older cores understand both.
 
 The same goes for the network: `ctx.http` does not use a proxy from the environment (see section 2). A target that the
 machine can only reach through such a proxy is therefore out of reach for the extension. Older cores use a proxy from

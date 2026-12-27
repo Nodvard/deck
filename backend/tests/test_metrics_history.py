@@ -334,6 +334,28 @@ def test_filesystem_series_limit_survives_rollup_and_restart(tmp_path):
     store.close()
 
 
+@pytest.mark.parametrize("range_name", ["1h", "24h"])
+def test_sql_in_host_and_filesystem_names_stays_plain_data(tmp_path, range_name):
+    hostile_host = "x' OR '1'='1"
+    hostile_fs = "fs_used_percent:/a') OR 1=1; DROP TABLE raw; --"
+    store = MetricsStore(tmp_path / "m.db")
+    store.insert("other", T0, {"cpu_percent": 99.0, "fs_used_percent:/other": 98.0})
+    store.insert(hostile_host, T0, {"cpu_percent": 10.0, hostile_fs: 20.0})
+    # Voll belegt: Die nächste Einhängung verdrängt eine alte und läuft damit durch das Löschen.
+    store.insert(hostile_host, T0 + 30, {f"fs_used_percent:/b{n:02}": 30.0 for n in range(30)})
+    store.insert(hostile_host, T0 + 60, {"fs_used_percent:/neu": 40.0})
+    now = T0 + 2 * ROLLUP_S
+    store.maintain(now, raw_retention_s=3600, rollup_retention_s=86400)
+
+    own = store.query(hostile_host, range_name, now, interval_s=30, raw_retention_s=3600)["series"]
+    assert [v for v in own["cpu_percent"] if v is not None] == [10.0]
+    assert hostile_fs not in own and "fs_used_percent:/other" not in own
+    assert "fs_used_percent:/neu" in own
+    other = store.query("other", range_name, now, interval_s=30, raw_retention_s=3600)["series"]
+    assert set(other) == {"cpu_percent", "fs_used_percent:/other"}
+    store.close()
+
+
 def test_new_filesystem_replaces_the_least_recent_unmounted_one(tmp_path):
     store = MetricsStore(tmp_path / "m.db")
     mount = "fs_used_percent:/srv/"

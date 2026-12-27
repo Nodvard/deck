@@ -44,6 +44,12 @@ class CveUnrated(BaseModel):
     foreign: int = 0
 
 
+class CveTruncated(BaseModel):
+    source: str
+    packages: list[str]
+    count: int
+
+
 class CveResult(BaseModel):
     status: Literal["ok", "error", "unsupported"]
     checked_at: float
@@ -51,6 +57,7 @@ class CveResult(BaseModel):
     counts: CveCounts
     error: str | None
     unrated: CveUnrated | None = None
+    truncated: list[CveTruncated] = []
 
 
 class CertificateOut(BaseModel):

@@ -34,6 +34,36 @@ beforeEach(() => {
 });
 
 describe("LoginPage", () => {
+  it("sperrt die Zugangsdaten nur während des laufenden Versuchs", async () => {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { finish = resolve; });
+    renderLogin(async (input) => String(input).endsWith("/login") ? pending : Response.json({ needed: false }));
+    const username = screen.getByLabelText("Benutzername");
+    const password = screen.getByLabelText("Passwort");
+    fireEvent.change(username, { target: { value: "demo" } });
+    fireEvent.change(password, { target: { value: "test" } });
+    fireEvent.click(screen.getByRole("button", { name: "Anmelden" }));
+    expect(username).toHaveAttribute("readonly");
+    expect(password).toHaveAttribute("readonly");
+    await act(async () => { finish(Response.json({ detail: "Abgelehnt" }, { status: 401 })); });
+    expect(username).not.toHaveAttribute("readonly");
+    expect(password).not.toHaveAttribute("readonly");
+    expect(password).toHaveValue("");
+    expect(password).toHaveFocus();
+  });
+
+  it("leert und fokussiert das Passwort nach abgelehnter Anmeldung", async () => {
+    useAuthStore.setState({ login: vi.fn().mockResolvedValue({ ok: false, error: "Ungültiger Benutzername oder Passwort." }) });
+    renderLogin();
+    const password = screen.getByLabelText("Passwort");
+    fireEvent.change(screen.getByLabelText("Benutzername"), { target: { value: "demo" } });
+    fireEvent.change(password, { target: { value: "geheim" } });
+    fireEvent.click(screen.getByRole("button", { name: "Anmelden" }));
+    await screen.findByRole("alert");
+    expect(password).toHaveValue("");
+    expect(password).toHaveFocus();
+    expect(screen.getByLabelText("Benutzername")).toHaveValue("demo");
+  });
   it("benennt das Passwortfeld unabhängig vom Knopf zum Anzeigen", () => {
     renderLogin();
     const password = screen.getByLabelText("Passwort", { exact: true });
@@ -235,14 +265,22 @@ describe("LoginPage", () => {
     throw new TypeError("Failed to fetch");
   };
 
-  it("Server nicht erreichbar: Hinweis statt endlos „Bitte warten …“", async () => {
-    renderLogin(offline);
+  it("erlaubt nach einem Netzfehler einen neuen Versuch ohne erneute Eingabe", async () => {
+    let reachable = false;
+    renderLogin(async (input) => reachable ? Response.json({ detail: "Abgelehnt" }, { status: 401 }) : offline(input));
     fireEvent.change(screen.getByLabelText("Benutzername"), { target: { value: "admin" } });
     fireEvent.change(screen.getByLabelText("Passwort"), { target: { value: "geheim" } });
     fireEvent.click(screen.getByRole("button", { name: "Anmelden" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent("Server nicht erreichbar, bitte gleich noch einmal versuchen.");
     expect(screen.getByRole("button", { name: "Anmelden" })).toBeEnabled();
+    const password = screen.getByLabelText("Passwort");
+    expect(password).toHaveFocus();
+    expect(password).toHaveValue("geheim");
+    reachable = true;
+    fireEvent.click(screen.getByRole("button", { name: "Anmelden" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Abgelehnt");
+    expect(password).toHaveValue("");
   });
 
   it("zweiter Faktor bei nicht erreichbarem Server: Hinweis, Knopf wieder frei", async () => {
@@ -272,14 +310,20 @@ describe("LoginPage", () => {
   });
 
   it("zu viele falsche Codes: zurück zum Passwort, Hinweis bleibt stehen", async () => {
-    useAuthStore.setState({ mfaToken: "mfa" });
-    renderLogin(tooMany("Zu viele falsche Zwei-Faktor-Codes. Bitte melde dich erneut an."));
-    fireEvent.change(screen.getByLabelText("Sechsstelliger Code"), { target: { value: "123456" } });
+    const rejected = tooMany("Zu viele falsche Zwei-Faktor-Codes. Bitte melde dich erneut an.");
+    renderLogin(async (input) => String(input).endsWith("/login")
+      ? Response.json({ mfa_token: "challenge" }, { status: 202 }) : rejected(input));
+    fireEvent.change(screen.getByLabelText("Benutzername"), { target: { value: "demo" } });
+    fireEvent.change(screen.getByLabelText("Passwort"), { target: { value: "test" } });
+    fireEvent.click(screen.getByRole("button", { name: "Anmelden" }));
+    fireEvent.change(await screen.findByLabelText("Sechsstelliger Code"), { target: { value: "123456" } });
     fireEvent.click(screen.getByRole("button", { name: "Bestätigen" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent("Zu viele falsche Zwei-Faktor-Codes. Bitte melde dich erneut an.");
     expect(useAuthStore.getState().mfaToken).toBeNull();
-    expect(screen.getByLabelText("Benutzername")).toBeInTheDocument();
+    expect(screen.getByLabelText("Benutzername")).toHaveValue("demo");
+    expect(screen.getByLabelText("Passwort")).toHaveValue("");
+    expect(screen.getByLabelText("Passwort")).toHaveFocus();
   });
 
   it("„Passwort vergessen?“ erklärt Wiederherstellungs-Code, Admin-Zurücksetzen und den Notfall-Befehl", () => {

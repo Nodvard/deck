@@ -8,6 +8,7 @@ import subprocess
 import sys
 from base64 import b64encode
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
@@ -1657,7 +1658,7 @@ async def test_unreadable_sshd_config_is_not_shown_as_safe():
     ("none", "critical", False),
     ("running", "warning", False),
 ])
-async def test_unreadable_fail2ban_raises_no_false_alarm(f2b, bruteforce_severity, f2b_down):
+async def test_unreadable_fail2ban_raises_no_false_alarm(monkeypatch, f2b, bruteforce_severity, f2b_down):
     """Ohne root ist der Fail2ban-Zustand nur unbekannt -- kein taegliches
     "Fail2ban laeuft nicht" und kein "kritisch" fuer Fehlversuche deswegen."""
     from nodvard_deck_ext_shield.defender import Defender
@@ -1667,8 +1668,10 @@ async def test_unreadable_fail2ban_raises_no_false_alarm(f2b, bruteforce_severit
     engine, sm = await _engine()
     ctx = _Ctx(sm, [_output(f2b=f2b), _output(f2b=f2b, ssh=attempts)])
     guard = Guard(ctx, Defender(ctx))
+    clock = _clock(monkeypatch)
 
     await guard.inspect(ctx._host)
+    clock["now"] += timedelta(minutes=15)
     await guard.inspect(ctx._host)
     kinds = {e["kind"]: e for e in await guard.list_events()}
     assert kinds["bruteforce"]["severity"] == bruteforce_severity
@@ -1677,6 +1680,171 @@ async def test_unreadable_fail2ban_raises_no_false_alarm(f2b, bruteforce_severit
     assert o["hosts"][0]["view"]["fail2ban"] == f2b
     assert o["summary"]["fail2ban_running"] == (1 if f2b == "running" else 0)
     assert o["summary"]["fail2ban_unreadable"] == (1 if f2b == "noaccess" else 0)
+    await engine.dispose()
+
+
+def _clock(monkeypatch) -> dict:
+    from nodvard_deck_ext_shield import defender
+
+    clock = {"now": datetime(2026, 1, 1, 3, 0, tzinfo=UTC)}
+    monkeypatch.setattr(defender, "_now", lambda: clock["now"])
+    return clock
+
+
+async def _f2b_run(monkeypatch, *steps: tuple[int, str]):
+    from nodvard_deck_ext_shield.defender import Defender
+    from nodvard_deck_ext_shield.guard import Guard
+
+    engine, sm = await _engine()
+    ctx = _Ctx(sm, [_output(f2b=state) for _, state in steps] + [_output()])
+    guard = Guard(ctx, Defender(ctx))
+    clock = _clock(monkeypatch)
+    for seconds, _ in steps:
+        clock["now"] += timedelta(seconds=seconds)
+        await guard.inspect(ctx._host)
+    events = [e for e in await guard.list_events(include_acknowledged=True) if e["kind"] == "fail2ban_down"]
+    await engine.dispose()
+    return ctx, events
+
+
+@pytest.mark.asyncio
+async def test_short_fail2ban_stop_stays_silent(monkeypatch):
+    ctx, events = await _f2b_run(monkeypatch, (0, "stopped"), (900, "running"))
+    assert events == [] and ctx.notes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("gap", "count"), [(60, 0), (239, 0), (240, 1), (900, 1)])
+async def test_fail2ban_has_to_stay_stopped(monkeypatch, gap, count):
+    ctx, events = await _f2b_run(monkeypatch, (0, "stopped"), (gap, "stopped"))
+    assert len(events) == count and len(ctx.notes) == count
+
+
+@pytest.mark.asyncio
+async def test_lasting_fail2ban_stop_is_reported_once_a_day(monkeypatch):
+    _, events = await _f2b_run(monkeypatch, (0, "stopped"), (300, "stopped"), (3600, "stopped"), (86_401, "stopped"))
+    assert len(events) == 2
+
+
+@pytest.mark.asyncio
+async def test_running_fail2ban_closes_the_event_and_a_new_stop_is_reported(monkeypatch):
+    ctx, events = await _f2b_run(monkeypatch, (0, "stopped"), (300, "stopped"), (300, "running"))
+    assert [e["acknowledged"] for e in events] == [True]
+    closed = [a for a in ctx.audits if a["action"] == "shield.guard_acknowledged"]
+    assert [(a["correlation_id"], a["target_id"], a["reason"]) for a in closed] == [
+        (events[0]["id"], "h1", "Fail2ban läuft wieder"),
+    ]
+    assert len(ctx.notes) == 1
+
+    ctx, events = await _f2b_run(
+        monkeypatch, (0, "stopped"), (300, "stopped"), (300, "running"), (300, "stopped"), (300, "stopped"),
+    )
+    assert sorted(e["acknowledged"] for e in events) == [False, True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["noaccess", "none"])
+async def test_unknown_fail2ban_keeps_the_event_and_ends_the_streak(monkeypatch, state):
+    _, events = await _f2b_run(monkeypatch, (0, "stopped"), (300, "stopped"), (300, state))
+    assert [e["acknowledged"] for e in events] == [False]
+
+    _, events = await _f2b_run(monkeypatch, (0, "stopped"), (300, state), (300, "stopped"))
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_running_fail2ban_closes_only_its_own_events(monkeypatch):
+    from nodvard_deck_ext_shield.defender import Defender
+    from nodvard_deck_ext_shield.guard import Guard
+    from nodvard_deck_ext_shield.models import SecurityEventRecord
+
+    engine, sm = await _engine()
+    ctx = _Ctx(sm, [_output(f2b="running")])
+    guard = Guard(ctx, Defender(ctx))
+    _clock(monkeypatch)
+    rows = [("old", "h1", "fail2ban_down"), ("other-host", "h2", "fail2ban_down"), ("other-kind", "h1", "bruteforce")]
+    async with ctx.db.session() as session:
+        for event_id, host_id, kind in rows:
+            session.add(SecurityEventRecord(
+                id=event_id, host_id=host_id, host_name=host_id, kind=kind, severity="warning", title=kind,
+                detail={}, acknowledged=False, created_at=datetime(2025, 12, 31, tzinfo=UTC),
+            ))
+
+    await guard.inspect(ctx._host)
+
+    events = await guard.list_events(include_acknowledged=True)
+    assert {e["id"]: e["acknowledged"] for e in events} == {"old": True, "other-host": False, "other-kind": False}
+    await engine.dispose()
+
+
+async def _f2b_open_events(monkeypatch, *ids: str):
+    from nodvard_deck_ext_shield.defender import Defender
+    from nodvard_deck_ext_shield.guard import Guard
+    from nodvard_deck_ext_shield.models import SecurityEventRecord
+
+    engine, sm = await _engine()
+    ctx = _Ctx(sm, [_output(f2b="running"), _output(f2b="running", ssh=SSH_LINES.splitlines()[5])])
+    guard = Guard(ctx, Defender(ctx))
+    clock = _clock(monkeypatch)
+    await guard.inspect(ctx._host)
+    async with ctx.db.session() as session:
+        for event_id in ids:
+            session.add(SecurityEventRecord(
+                id=event_id, host_id="h1", host_name="pve2", kind="fail2ban_down", severity="warning",
+                title="fail2ban_down", detail={}, acknowledged=False, created_at=datetime(2025, 12, 31, tzinfo=UTC),
+            ))
+    clock["now"] += timedelta(minutes=15)
+    return engine, ctx, guard
+
+
+@pytest.mark.asyncio
+async def test_failed_closing_audit_keeps_new_events_and_the_other_entries(monkeypatch):
+    engine, ctx, guard = await _f2b_open_events(monkeypatch, "first", "second")
+    audit = ctx.audit.log
+    failed: list[str] = []
+
+    async def failing(**kw):
+        if kw["action"] == "shield.guard_acknowledged" and not failed:
+            failed.append(kw["correlation_id"])
+            raise RuntimeError("Protokoll nicht erreichbar")
+        await audit(**kw)
+
+    ctx.audit.log = failing
+
+    assert await guard.inspect(ctx._host) == {"events": 1}
+    events = {e["id"]: e for e in await guard.list_events(include_acknowledged=True)}
+    assert [e["acknowledged"] for e in events.values() if e["kind"] == "new_login_ip"] == [False]
+    assert events["first"]["acknowledged"] and events["second"]["acknowledged"]
+    assert len(ctx.notes) == 1
+    written = [a["correlation_id"] for a in ctx.audits if a["action"] == "shield.guard_acknowledged"]
+    assert len(failed) == 1 and written == [i for i in ("first", "second") if i != failed[0]]
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_failed_closing_write_keeps_the_event_for_the_next_check(monkeypatch):
+    from nodvard_deck_ext_shield.models import SecurityEventRecord
+
+    engine, ctx, guard = await _f2b_open_events(monkeypatch, "open")
+    session_factory = ctx.db.session
+
+    @asynccontextmanager
+    async def failing():
+        async with session_factory() as session:
+            yield session
+            if any(isinstance(row, SecurityEventRecord) and row.acknowledged for row in session.dirty):
+                raise RuntimeError("Datenbank gesperrt")
+
+    ctx.db.session = failing
+
+    assert await guard.inspect(ctx._host) == {"events": 1}
+    events = {e["id"]: e for e in await guard.list_events(include_acknowledged=True)}
+    assert events["open"]["acknowledged"] is False and len(ctx.notes) == 1
+
+    ctx.db.session = session_factory
+    await guard.inspect(ctx._host)
+    events = {e["id"]: e for e in await guard.list_events(include_acknowledged=True)}
+    assert events["open"]["acknowledged"] is True
     await engine.dispose()
 
 
@@ -3438,7 +3606,7 @@ def test_sections_split_only_at_newline(ix, sep):
 
 
 @pytest.mark.asyncio
-async def test_a_push_names_the_kind_of_each_event_only_once():
+async def test_a_push_names_the_kind_of_each_event_only_once(monkeypatch):
     """Bisher stand vor jedem Titel noch einmal die Art: „Neuer offener Port: Neuer offener Port: …“, „Datei geändert:
     Wichtige Datei geändert: …“. Jetzt nur dort, wo der Titel sie nicht selbst nennt. Alle Arten in einer Meldung."""
     from nodvard_deck_ext_shield.defender import Defender
@@ -3446,7 +3614,7 @@ async def test_a_push_names_the_kind_of_each_event_only_once():
 
     base_ports = 'tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))'
     accepted = "1758800100.1 pve2 sshd[1]: Accepted publickey for root from 192.168.1.20 port 1 ssh2"
-    first = _output(ports=base_ports, files=f"{SHA_A} 644 root 1 10 - /etc/passwd", ssh=accepted)
+    first = _output(f2b="stopped", ports=base_ports, files=f"{SHA_A} 644 root 1 10 - /etc/passwd", ssh=accepted)
     second = _output(
         f2b="stopped",
         ports=base_ports + '\ntcp LISTEN 0 128 0.0.0.0:4444 0.0.0.0:* users:(("nc",pid=66,fd=3))',
@@ -3460,7 +3628,9 @@ async def test_a_push_names_the_kind_of_each_event_only_once():
     engine, sm = await _engine()
     ctx = _Ctx(sm, [first, second])
     guard = Guard(ctx, Defender(ctx))
+    clock = _clock(monkeypatch)
     await guard.inspect(ctx._host)
+    clock["now"] += timedelta(minutes=15)
     await guard.inspect(ctx._host)
 
     assert {e["kind"] for e in await guard.list_events()} == set(EVENT_LABEL), "jede Art kommt vor"

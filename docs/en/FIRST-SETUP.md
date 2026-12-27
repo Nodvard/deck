@@ -1271,6 +1271,10 @@ after the setup: **[Root rights and helper scripts](ROOT-RIGHTS.md)**.
 - **Ping:** Deck measures ping replies by default and shows them in the history. Partial packet loss at or above
   the warning threshold (25% by default) can trigger a notification. For servers created by hand, Deck records
   complete ping loss in the history. The SSH port check reports outages and recoveries for those servers.
+  If a name has several addresses, Deck starts with the first one. If it does not answer, Deck measures the others
+  too. Only when no address answers does it count as a ping outage. If ping is unavailable or blocked for one address
+  and Deck has no route to the others, for example without IPv6, this counts as an unavailable ping measurement and
+  not as a ping outage.
   Deck also checks standalone Proxmox nodes and running Proxmox guests whose manually entered address is also
   reported by Proxmox. A ping outage can trigger a notification for these hosts. If ping measurement is unavailable
   and a default SSH credential is configured, Deck falls back to a port check. Proxmox continues to supply their status.

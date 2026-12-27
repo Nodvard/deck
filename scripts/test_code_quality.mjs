@@ -322,14 +322,143 @@ test("Lokales Beispiel verwendet die gemeinsame Basis", t => {
   assert.equal(local.status, 0, local.stderr);
 });
 
-function installHook(f) {
+const gitConfigDir = fs.mkdtempSync(path.join(os.tmpdir(), "deck-quality-config-"));
+process.on("exit", () => fs.rmSync(gitConfigDir, { recursive: true, force: true }));
+const emptyConfig = path.join(gitConfigDir, "leer");
+fs.writeFileSync(emptyConfig, "");
+const isolated = { GIT_CONFIG_GLOBAL: emptyConfig };
+
+function runSetup(f, variables = isolated) {
   f.write(checker, read(checker));
   f.write(".githooks/pre-commit", read(".githooks/pre-commit"));
   const setup = read("docs/CODEQUALITAET.md").split("```bash\n")[1].split("```")[0];
-  const result = runShell(f, setup);
-  assert.equal(result.status, 0, result.stderr);
-  return () => runShell(f, "git hook run pre-commit");
+  return runShell(f, setup, variables);
 }
+
+function installHook(f) {
+  const result = runSetup(f);
+  assert.equal(result.status, 0, result.stderr);
+  return () => runShell(f, "git hook run pre-commit", isolated);
+}
+
+test("Verschobenes Projektverzeichnis behält den Hook", t => {
+  const f = fixture(t);
+  installHook(f);
+  const moved = `${f.repo}-verschoben`;
+  fs.renameSync(f.repo, moved);
+  // Die Fixture räumt nur den alten Pfad auf, `force` übergeht dort, dass er nach dem Umbenennen fehlt.
+  t.after(() => fs.rmSync(moved, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(moved, "sample.py"), pythonCases.F841);
+  execFileSync("git", ["add", "sample.py"], { cwd: moved });
+  const result = runShell({ repo: moved }, "git hook run pre-commit", isolated);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /F841/);
+});
+
+test("Installation ersetzt den bisherigen Eintrag und ist wiederholbar", t => {
+  const f = fixture(t);
+  f.git("config", "core.hooksPath", path.join(f.repo, ".git/deck-hooks"));
+  const run = installHook(f);
+  assert.throws(() => f.git("config", "--local", "--get", "core.hooksPath"));
+  f.write("sample.py", pythonCases.F841);
+  f.git("add", "sample.py");
+  const result = run();
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /F841/);
+  installHook(f);
+});
+
+test("Installation meldet ein global gesetztes core.hooksPath", t => {
+  const f = fixture(t);
+  const config = path.join(gitConfigDir, "global");
+  fs.writeFileSync(config, "[core]\n\thooksPath = /tmp/andere-hooks\n");
+  const result = runSetup(f, { GIT_CONFIG_GLOBAL: config });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /core\.hooksPath/);
+});
+
+test("Abgebrochene Installation lässt den bisherigen Hook unverändert", t => {
+  const f = fixture(t);
+  const local = path.join(f.repo, ".git/deck-hooks");
+  f.git("config", "core.hooksPath", local);
+  const config = path.join(gitConfigDir, "global-bisher");
+  fs.writeFileSync(config, "[core]\n\thooksPath = /tmp/andere-hooks\n");
+  const result = runSetup(f, { GIT_CONFIG_GLOBAL: config });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /core\.hooksPath/);
+  assert.equal(f.git("config", "--local", "--get", "core.hooksPath").trim(), local);
+  assert.equal(fs.existsSync(path.join(f.repo, ".git/hooks/pre-commit")), false);
+  assert.equal(fs.existsSync(local), false);
+});
+
+test("Ohne Ruff-Konfiguration im Index lässt der Hook Python aus", t => {
+  const f = fixture(t);
+  f.git("rm", "-q", "scripts/ruff_quality.toml");
+  f.git("commit", "--no-gpg-sign", "-qm", "Ohne Konfiguration");
+  const run = installHook(f);
+  f.write("sample.py", pythonCases.F841);
+  f.git("add", "sample.py");
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /ruff_quality\.toml.*Python wurde nicht geprüft/);
+  assert.throws(() => f.check({ base: "HEAD" }), /ruff_quality\.toml/);
+
+  f.write("scripts/ruff_quality.toml", read("scripts/ruff_quality.toml"));
+  const untracked = run();
+  assert.equal(untracked.status, 0, untracked.stderr);
+  assert.match(untracked.stderr, /Python wurde nicht geprüft/);
+
+  f.git("restore", "--staged", "sample.py");
+  const withoutPython = run();
+  assert.equal(withoutPython.status, 0, withoutPython.stderr);
+  assert.doesNotMatch(withoutPython.stderr, /ruff_quality/);
+});
+
+test("Eine vorgemerkte Löschung der Ruff-Konfiguration blockiert Python", t => {
+  const f = fixture(t);
+  const run = installHook(f);
+  f.git("rm", "-q", "scripts/ruff_quality.toml");
+  f.write("sample.py", pythonCases.F841);
+  f.git("add", "sample.py");
+  const result = run();
+  assert.equal(result.status, 2, result.stderr);
+  assert.match(result.stderr, /ruff_quality\.toml/);
+  assert.doesNotMatch(result.stderr, /Python wurde nicht geprüft/);
+});
+
+test("Ein fehlendes Git-Objekt gilt nicht als Zweig ohne Ruff-Konfiguration", t => {
+  const f = fixture(t);
+  const id = f.git("rev-parse", "HEAD:scripts/ruff_quality.toml").trim();
+  f.git("rm", "-q", "scripts/ruff_quality.toml");
+  fs.rmSync(path.join(f.repo, ".git/objects", id.slice(0, 2), id.slice(2)), { force: true });
+  f.write("sample.py", pythonCases.F841);
+  f.git("add", "sample.py");
+  assert.throws(() => f.check({ staged: true }), /ruff_quality\.toml/);
+});
+
+test("Vor dem ersten Commit entfällt Python ohne Ruff-Konfiguration", t => {
+  const f = fixture(t, {}, { initial: true });
+  f.git("rm", "-q", "--cached", "scripts/ruff_quality.toml");
+  f.write("sample.py", pythonCases.F841);
+  f.git("add", "sample.py");
+  assert.deepEqual(f.check({ staged: true }), []);
+});
+
+test("Ohne Ruff-Konfiguration läuft die TypeScript-Prüfung weiter", t => {
+  const file = "frontend/src/sample.ts";
+  const f = fixture(t, {
+    "frontend/tsconfig.json": JSON.stringify({ compilerOptions: { target: "ES2022", noEmit: true }, include: ["**/*"] }),
+    [file]: "export function run() {\n  return 2;\n}\n",
+  });
+  f.git("rm", "-q", "scripts/ruff_quality.toml");
+  f.git("commit", "--no-gpg-sign", "-qm", "Ohne Konfiguration");
+  f.write(file, "export function run() {\n  const added = 3;\n  return 2;\n}\n");
+  f.write("sample.py", pythonCases.F841);
+  f.git("add", file, "sample.py");
+  const findings = f.check({ staged: true });
+  assert.equal(findings.length, 1, findings.join("\n"));
+  assert.match(findings[0], /sample\.ts:2:.*TS6133/);
+});
 
 test("Hook erlaubt eine README als einzigen Inhalt des ersten Commits", t => {
   const f = fixture(t, { "README.md": "Test\n" }, { initial: true });
@@ -400,4 +529,22 @@ test("CLI liefert für Altbestand 0 und für einen neuen Befund 1", t => {
   const result = run();
   assert.equal(result.status, 1);
   assert.match(result.stderr, /F841/);
+});
+
+test("CLI nennt fehlendes Python verständlich", { skip: process.platform === "win32" }, t => {
+  const f = fixture(t, { [checker]: read(checker) });
+  const tools = fs.mkdtempSync(path.join(os.tmpdir(), "deck-quality-path-"));
+  t.after(() => fs.rmSync(tools, { recursive: true, force: true }));
+  for (const name of ["git", "ruff"]) {
+    const found = env[pathKey].split(path.delimiter).map(dir => path.join(dir, name)).find(file => fs.existsSync(file));
+    assert.ok(found, `${name} fehlt`);
+    fs.symlinkSync(found, path.join(tools, name));
+  }
+  f.write("sample.py", "try:\n    work()\nexcept ValueError:\n    # Absicht\n    pass\n");
+  f.git("add", "sample.py");
+  const result = spawnSync(process.execPath, [path.join(f.repo, checker), "--staged"], {
+    cwd: f.repo, encoding: "utf8", env: { ...env, [pathKey]: tools },
+  });
+  assert.equal(result.status, 2, result.stderr);
+  assert.match(result.stderr, /Python.*docs\/CODEQUALITAET\.md/);
 });

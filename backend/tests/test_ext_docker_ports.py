@@ -220,6 +220,26 @@ async def test_slow_inspects_leave_time_for_later_servers(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_late_listings_keep_a_share_of_the_inspect_budget(monkeypatch):
+    caps = _caps()
+    monkeypatch.setattr(caps, "CATALOG_INSPECT_BUDGET_S", 1.0)
+    hosts = [_FakeHost(f"h{i}", f"docker-{i}", f"10.0.0.{i}") for i in range(1, 10)]
+
+    class _Staggered(_SlowPs):
+        async def run(self, host, command: str, *, timeout_s: int = 60):
+            if command.startswith("docker inspect"):
+                await asyncio.sleep(0.15 if host == hosts[-1] else 0.47)
+            elif host in hosts[4:]:
+                await asyncio.sleep(0.55)
+            return await super().run(host, command, timeout_s=timeout_s)
+
+    ctx = _FakeCtx(settings={}, hosts=hosts, outputs={})
+    ctx.exec = _Staggered(slow=set(), delay=0)
+    rows = await caps.DockerServiceCatalog(ctx).list_services()
+    assert rows[-1]["published_ports"] == [8080]
+
+
+@pytest.mark.asyncio
 async def test_slow_inspects_leave_the_list_of_all_servers_readable(monkeypatch):
     caps = _caps()
     monkeypatch.setattr(caps, "CATALOG_INSPECT_BUDGET_S", 0.04, raising=False)
@@ -241,6 +261,158 @@ async def test_slow_inspects_leave_the_list_of_all_servers_readable(monkeypatch)
     assert all(row["name"] == "proxy" and row["network_mode"] is None for row in rows)
 
 
+class _SlowPs(_CountingExec):
+    """`docker ps` dauert auf den genannten Servern `delay` Sekunden."""
+
+    def __init__(self, *, slow: set[str], delay: float) -> None:
+        super().__init__(
+            _ps_line("web", "exited", "Exited", container_id=ID_STOP),
+            f"{ID_STOP}|" + json.dumps({"80/tcp": [{"HostPort": "8080"}]}),
+        )
+        self.slow = slow
+        self.delay = delay
+        self.inspected: set[str] = set()
+
+    async def run(self, host, command: str, *, timeout_s: int = 60):
+        if command.startswith("docker inspect"):
+            self.inspected.add(host.id)
+        elif host.id in self.slow:
+            await asyncio.sleep(self.delay)
+        return await super().run(host, command, timeout_s=timeout_s)
+
+
+@pytest.mark.asyncio
+async def test_slow_listings_do_not_add_up_against_the_port_lookup(monkeypatch):
+    """Vier langsame Server verbrauchen nicht die Frist der anderen."""
+    caps = _caps()
+    monkeypatch.setattr(caps, "CATALOG_INSPECT_CUTOFF_S", 2.0)
+    hosts = [_FakeHost(f"h{i}", f"docker-{i}", f"10.0.0.{i}") for i in range(1, 7)]
+    ctx = _FakeCtx(settings={}, hosts=hosts, outputs={})
+    ctx.exec = _SlowPs(slow={"h1", "h2", "h3", "h4"}, delay=0.55)
+    rows = await caps.DockerServiceCatalog(ctx).list_services()
+    assert [(row["host_id"], row["published_ports"]) for row in rows] == [(host.id, [8080]) for host in hosts]
+
+
+@pytest.mark.asyncio
+async def test_a_listing_past_the_cutoff_only_loses_its_own_ports(monkeypatch):
+    caps = _caps()
+    monkeypatch.setattr(caps, "CATALOG_INSPECT_CUTOFF_S", 1.0)
+    hosts = [_FakeHost(f"h{i}", f"docker-{i}", f"10.0.0.{i}") for i in range(1, 7)]
+    ctx = _FakeCtx(settings={}, hosts=hosts, outputs={})
+    ctx.exec = _SlowPs(slow={"h1"}, delay=1.2)
+    rows = await caps.DockerServiceCatalog(ctx).list_services()
+    assert [(row["host_id"], row["published_ports"]) for row in rows] == [
+        ("h1", []), *((host.id, [8080]) for host in hosts[1:]),
+    ]
+    assert ctx.exec.inspected == {host.id for host in hosts[1:]}
+
+
+@pytest.mark.asyncio
+async def test_servers_that_were_slow_are_read_last(monkeypatch):
+    caps = _caps()
+    monkeypatch.setattr(caps, "CATALOG_INSPECT_CUTOFF_S", 0.5)
+    hosts = [_FakeHost(f"h{i}", f"docker-{i}", f"10.0.0.{i}") for i in range(1, 11)]
+    ctx = _FakeCtx(settings={}, hosts=hosts, outputs={})
+    ctx.exec = _SlowPs(slow={f"h{i}" for i in range(1, 9)}, delay=0.3)
+    catalog = caps.DockerServiceCatalog(ctx)
+    await catalog.list_services()
+    rows = await catalog.list_services()
+    assert [row["host_id"] for row in rows] == [host.id for host in hosts]
+    assert [row["published_ports"] for row in rows[-2:]] == [[8080], [8080]]
+
+
+class _OneOpenInspect(_CountingExec):
+    """Nur h1 hat etwas nachzulesen, und sein `docker inspect` dauert `delay` Sekunden."""
+
+    def __init__(self, delay: float) -> None:
+        super().__init__(
+            _ps_line("web", "running", "Up", ports="0.0.0.0:80->80/tcp", container_id=ID_RUN),
+            f"{ID_STOP}|" + json.dumps({"80/tcp": [{"HostPort": "8080"}]}),
+        )
+        self.delay = delay
+
+    async def run(self, host, command: str, *, timeout_s: int = 60):
+        if host.id != "h1":
+            return await super().run(host, command, timeout_s=timeout_s)
+        if command.startswith("docker inspect"):
+            await asyncio.sleep(self.delay)
+            return _FakeExecResult(0, self.inspect)
+        return _FakeExecResult(0, _ps_line("db", "exited", "Exited", container_id=ID_STOP))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("count", "delay"), [(9, 0.5), (40, 0.25)])
+async def test_one_slow_inspect_gets_the_time_the_other_servers_leave(monkeypatch, count, delay):
+    caps = _caps()
+    monkeypatch.setattr(caps, "CATALOG_INSPECT_BUDGET_S", 1.0)
+    hosts = [_FakeHost(f"h{i}", f"docker-{i}", f"10.0.0.{i}") for i in range(1, count + 1)]
+    ctx = _FakeCtx(settings={}, hosts=hosts, outputs={})
+    ctx.exec = _OneOpenInspect(delay)
+    rows = await caps.DockerServiceCatalog(ctx).list_services()
+    assert (rows[0]["host_id"], rows[0]["published_ports"]) == ("h1", [8080])
+    assert all(row["published_ports"] == [80] for row in rows[1:])
+
+
+@pytest.mark.asyncio
+async def test_slow_listings_without_inspects_do_not_shorten_the_only_lookup(monkeypatch):
+    caps = _caps()
+    monkeypatch.setattr(caps, "CATALOG_INSPECT_BUDGET_S", 0.3)
+
+    class _SlowLists(_OneOpenInspect):
+        async def run(self, host, command: str, *, timeout_s: int = 60):
+            if host.id != "h1":
+                await asyncio.sleep(0.18)
+            return await super().run(host, command, timeout_s=timeout_s)
+
+    hosts = [_FakeHost(f"h{i}", f"docker-{i}", f"10.0.0.{i}") for i in range(1, 10)]
+    ctx = _FakeCtx(settings={}, hosts=hosts, outputs={})
+    ctx.exec = _SlowLists(0.15)
+    rows = await caps.DockerServiceCatalog(ctx).list_services()
+    assert rows[0]["published_ports"] == [8080]
+
+
+@pytest.mark.asyncio
+async def test_first_listing_reaches_the_last_server_before_the_cutoff(monkeypatch):
+    caps = _caps()
+    monkeypatch.setattr(caps, "CATALOG_INSPECT_CUTOFF_S", 0.82)
+    hosts = [_FakeHost(f"h{i}", f"docker-{i}", f"10.0.0.{i}") for i in range(1, 18)]
+
+    class _SlowPorts(_SlowPs):
+        async def run(self, host, command: str, *, timeout_s: int = 60):
+            if command.startswith("docker inspect") and host.id in self.slow:
+                await asyncio.sleep(0.06)
+            return await super().run(host, command, timeout_s=timeout_s)
+
+    ctx = _FakeCtx(settings={}, hosts=hosts, outputs={})
+    ctx.exec = _SlowPorts(slow={host.id for host in hosts[:-1]}, delay=0.18)
+    rows = await caps.DockerServiceCatalog(ctx).list_services()
+    assert rows[-1]["host_id"] == "h17" and rows[-1]["published_ports"] == [8080]
+    assert all(row["published_ports"] == [8080] for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_inspect_budget_includes_the_last_partial_group(monkeypatch):
+    caps = _caps()
+    monkeypatch.setattr(caps, "CATALOG_INSPECT_BUDGET_S", 3.0)
+    hosts = [_FakeHost(f"h{i}", f"docker-{i}", f"10.0.0.{i}") for i in range(1, 14)]
+
+    class _ThreeGroups(_SlowPs):
+        async def run(self, host, command: str, *, timeout_s: int = 60):
+            if host in hosts[:4]:
+                return _FakeExecResult(0, _ps_line("web", "running", "Up", ports="0.0.0.0:80->80/tcp"))
+            if command.startswith("docker inspect"):
+                self.inspected.add(host.id)
+                await asyncio.sleep(1.05)
+            return await super().run(host, command, timeout_s=timeout_s)
+
+    ctx = _FakeCtx(settings={}, hosts=hosts, outputs={})
+    ctx.exec = _ThreeGroups(slow=set(), delay=0)
+    rows = await caps.DockerServiceCatalog(ctx).list_services()
+    assert ctx.exec.inspected == {host.id for host in hosts[4:]}
+    assert rows[-1]["published_ports"] == []
+    assert rows[-1]["ports_unknown"] is True
+
+
 @pytest.mark.asyncio
 async def test_a_failing_inspect_keeps_the_listing_and_is_retried():
     ps = _ps_line("immich", "exited", "Exited (0) 1 hour ago", container_id=ID_STOP)
@@ -258,6 +430,16 @@ async def test_a_failing_inspect_keeps_the_listing_and_is_retried():
     assert [r["name"] for r in rows] == ["immich"] and rows[0]["published_ports"] == []
     await catalog.list_services()
     assert sum(c.startswith("docker inspect") for c in exec_handle.commands) == 2, "nichts gemerkt, also neuer Versuch"
+
+
+@pytest.mark.asyncio
+async def test_missing_network_mode_keeps_known_loopback_ports():
+    ps = _ps_line("web", "running", "Up", ports="127.0.0.1:3000->80/tcp", container_id=ID_RUN)
+    catalog = _caps().DockerServiceCatalog(_ctx(_CountingExec(ps, "")))
+    row, = await catalog.list_services()
+    assert row["loopback_ports"]["127.0.0.1"] == [3000]
+    assert row["network_mode"] is None
+    assert not row.get("ports_unknown")
 
 
 @pytest.mark.asyncio
@@ -286,6 +468,9 @@ async def test_readable_lines_count_even_if_one_container_vanished():
     assert rows["immich"]["published_ports"] == [2283]
     assert rows["loop"]["published_ports"] == [8088], "auch ein Container, der staendig neu startet, zeigt in ps keine Ports"
     assert rows["weg"]["published_ports"] == []
+    assert rows["weg"]["ports_unknown"] is True
+    assert not rows["immich"].get("ports_unknown")
+    assert not rows["loop"].get("ports_unknown")
     await catalog.list_services()
     inspects = [c for c in exec_handle.commands if c.startswith("docker inspect")]
     assert len(inspects) == 2 and inspects[-1].endswith(ID_NEW), "nur der fehlende wird erneut gelesen"

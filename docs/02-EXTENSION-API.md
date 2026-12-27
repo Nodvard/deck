@@ -1161,6 +1161,18 @@ Fehler); es entsteht dann keine Aktion. Die Prüfung ist bewusst schmal (`core/s
 `minItems`/`maxItems`); andere Schlüsselwörter lässt sie durch. Der Executor prüft deshalb weiter selbst, das ist die
 verbindliche Prüfung.
 
+Auf demselben Weg lehnt der Kern jedes Feld mit `422` ab, das die Aktion nicht nennt. Genannt sind die Schlüssel aus
+`properties` und `required` des `params_schema`, auch in den Zweigen von `allOf`, `anyOf` und `oneOf`, und das
+`command_field`. Andere Schlüsselwörter wie `$ref`, `patternProperties` oder `if`/`then` löst der Kern dafür nicht auf.
+Ohne `params_schema` ist nur das `command_field` erlaubt. Nimmt deine Aktion weitere Felder an, nenne sie in
+`properties` oder setze `additionalProperties` auf der obersten Ebene auf `true` oder ein Schema. Mit
+`additionalProperties: false` gelten nur die Schlüssel aus `properties`, auch das `command_field` muss dann dort stehen.
+
+Bei der Freigabe prüft das Gate die Felder solcher Vorschläge noch einmal gegen die heutige Aktionsart. Nennt sie ein Feld
+nicht (mehr), lehnt es den Vorschlag ab (`host_action_undeclared_field`, `409`). Vorschläge über `ctx.actions.propose`
+betrifft beides nicht. Die Seite „Aktionen“ zeigt vor der Freigabe alle Felder des `payload`; als Befehl erscheint nur das
+`command_field`.
+
 ### Frontend-Bundle laden
 
 Das Bundle ist ein **ESM-Modul**, gebaut mit React, ReactDOM und dem SDK als
@@ -1456,6 +1468,10 @@ Import scheitert dort) und haben keine allgemeine Grenze.
 Ebenso bei Weiterleitungen: `ctx.http` lehnt `follow_redirects=True` mit `ValueError` ab (siehe §2); ältere Kerne reichen
 die Angabe an httpx weiter und folgen dann der Weiterleitung. Und beim Protokoll: `ctx.audit.log()` lehnt Aktionen mit
 `mfa.`, `auth.`, `login.`, `system.` oder `user.` am Anfang ab; ältere Kerne schreiben sie.
+
+Ebenso bei Aktionen, die jemand per `POST /hosts/{id}/actions/{typ}` auslöst: Der Kern lehnt Felder ab, die weder das
+`params_schema` noch das `command_field` nennt (siehe §5). Ältere Kerne reichen sie an den Executor weiter. Nimmt deine
+Aktion solche Felder an, nenne sie in `properties` oder setze `additionalProperties`; beides verstehen auch ältere Kerne.
 
 Ebenso beim Netz: `ctx.http` benutzt keinen Proxy aus der Umgebung (siehe §2). Ein Ziel, das der Rechner nur über so
 einen Proxy erreicht, erreicht die Erweiterung damit nicht. Ältere Kerne nehmen bei `get()`, `post()`, `request()` und

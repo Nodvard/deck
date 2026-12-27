@@ -6,10 +6,13 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import math
 import re
 import socket
 import time
 import unicodedata
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -435,7 +438,64 @@ CATALOG_INSPECT_BUDGET_S = 10.0
 CATALOG_INSPECT_CUTOFF_S = 40.0
 NETWORK_MODE_RETRY_S = 60.0
 MAX_INSPECT_PER_HOST = 50
-INSPECT_PARALLELISM = 4
+CATALOG_PARALLELISM = 4
+"""So viele Server liest der Katalog gleichzeitig."""
+
+
+class _InspectBudget:
+    """Parallele Abfragen zählen nur einmal. Die Restzeit teilen sich die anstehenden Gruppen."""
+
+    def __init__(self, cutoff: float, hosts: int) -> None:
+        self.cutoff = cutoff
+        self._slots = asyncio.Semaphore(CATALOG_PARALLELISM)
+        self._remaining = CATALOG_INSPECT_BUDGET_S
+        self._pending = hosts
+        self._inspects = 0
+        self._settled = asyncio.Event()
+        self._running: set[asyncio.Timeout] = set()
+        self._last = asyncio.get_running_loop().time()
+
+    def _deadline(self) -> float:
+        now = asyncio.get_running_loop().time()
+        if self._running:
+            self._remaining -= now - self._last
+        self._last = now
+        groups = max(1, math.ceil(self._pending / CATALOG_PARALLELISM))
+        deadline = min(self.cutoff, now + self._remaining / groups)
+        for timeout in self._running:
+            if not timeout.expired():
+                timeout.reschedule(deadline)
+        return deadline
+
+    def release(self) -> None:
+        self._pending -= 1
+        if self._pending <= 1:
+            self._settled.set()
+        self._deadline()
+
+    @asynccontextmanager
+    async def window(self) -> AsyncIterator[asyncio.Timeout]:
+        self._inspects += 1
+        if self._inspects > 1:
+            self._settled.set()
+        async with self._slots:
+            deadline = self._deadline()
+            if deadline <= self._last:
+                raise TimeoutError
+            async with asyncio.timeout_at(deadline) as timeout:
+                self._running.add(timeout)
+                try:
+                    yield timeout
+                finally:
+                    self._deadline()
+                    self._running.remove(timeout)
+
+    async def retry(self) -> bool:
+        # Nur die einzige Abfrage darf den freigewordenen Anteil nachholen.
+        if self._pending <= 1 or self._inspects != 1:
+            return False
+        await self._settled.wait()
+        return self._inspects == 1 and asyncio.get_running_loop().time() < self.cutoff
 
 
 @dataclass
@@ -448,7 +508,7 @@ class _Ports:
         ip = host_ip.strip("[]")
         if not _loopback_bind(ip) and len(self.published) < MAX_PUBLISHED_PORTS:
             self.published.add(port)
-        if ip in ("", "0.0.0.0", "127.0.0.1") and len(self.local_v4) < MAX_PUBLISHED_PORTS:
+        if ip in ("", "0.0.0.0", "127.0.0.1") and len(self.local_v4) < MAX_PUBLISHED_PORTS:  # nosec B104 - Vergleichswert, kein Lauschen
             self.local_v4.add(port)
         if ip in ("", "::", "::1") and len(self.local_v6) < MAX_PUBLISHED_PORTS:
             self.local_v6.add(port)
@@ -558,6 +618,8 @@ class DockerServiceCatalog:
         self._container_config: dict[str, dict[str, tuple[_Ports, str | None]]] = {}
         """Host-ID -> kurze Container-ID -> Port-Zuordnung und Netzwerkmodus."""
         self._network_mode_retry_at: dict[str, float] = {}
+        self._read_s: dict[str, float] = {}
+        """Host-ID -> Sekunden für das letzte `docker ps`."""
 
     async def compose_dirs(self, host: Any) -> dict[str, str]:
         """Projektordner der Compose-Projekte eines Hosts, aus dem Stand vom letzten Lesen in `list_services()`.
@@ -588,104 +650,116 @@ class DockerServiceCatalog:
         erscheint als `tone="danger"`-Kachel statt zu fehlen."""
         from .operate import docker_hosts  # spät: operate braucht commands, das hier schon geladen ist
 
-        loop = asyncio.get_running_loop()
-        started = loop.time()
+        started = asyncio.get_running_loop().time()
         settings = await self._ctx.settings.get()
         scheme = settings.get("url_scheme") or "http"
         overrides = url_overrides(settings)
 
         own_id = _own_container_id()
-        services: list[dict[str, Any]] = []
-        inspections: list[tuple[Any, list[tuple[dict[str, Any], str]]]] = []
-        for host, operate in await docker_hosts(self._ctx):
-            from .demo import containers, is_demo_host
+        hosts = await docker_hosts(self._ctx)
+        slots = asyncio.Semaphore(CATALOG_PARALLELISM)
+        budget = _InspectBudget(cutoff=started + CATALOG_INSPECT_CUTOFF_S, hosts=len(hosts))
+        rows: list[list[dict[str, Any]]] = [[] for _ in hosts]
 
-            if is_demo_host(host):
-                services.extend(containers(host, operate_only=operate))
-                continue
+        async def read(index: int) -> None:
+            host, operate = hosts[index]
+            try:
+                rows[index] = await self._host_services(
+                    host, operate, scheme=scheme, overrides=overrides, own_id=own_id, slots=slots, budget=budget,
+                )
+            finally:
+                budget.release()
+
+        # Wer zuletzt lange für `docker ps` brauchte, kommt zuletzt dran und hält die schnellen Server nicht auf.
+        order = sorted(range(len(hosts)), key=lambda index: self._read_s.get(hosts[index][0].id, 0.0))
+        await asyncio.gather(*(read(index) for index in order))
+        return [row for host_rows in rows for row in host_rows]
+
+    async def _host_services(
+        self, host: Any, operate: bool, *, scheme: str, overrides: dict[str, str], own_id: str | None,
+        slots: asyncio.Semaphore, budget: _InspectBudget,
+    ) -> list[dict[str, Any]]:
+        """Die Zeilen eines Servers; die Zeit für `docker inspect` kommt aus `budget`."""
+        from .demo import containers, is_demo_host
+
+        if is_demo_host(host):
+            return containers(host, operate_only=operate)
+        async with slots:
+            begun = time.monotonic()
             try:
                 with self._ctx.exec.read_access(host):
                     result = await self._ctx.exec.run(host, commands.ps_all(), timeout_s=10)
             except Exception as exc:  # noqa: BLE001 - ein nicht erreichbarer Host darf die anderen nicht verstecken
-                services.append(_error_tile(host, f"Nicht erreichbar: {exc}"))
-                continue
-            if result.exit_code != 0:
-                detail = result.stderr.strip() or f"Exit-Code {result.exit_code}"
-                services.append(_error_tile(host, f"docker ps fehlgeschlagen: {detail}"))
-                continue
+                return [_error_tile(host, f"Nicht erreichbar: {exc}")]
+            finally:
+                self._read_s[host.id] = time.monotonic() - begun
+        if result.exit_code != 0:
+            detail = result.stderr.strip() or f"Exit-Code {result.exit_code}"
+            return [_error_tile(host, f"docker ps fehlgeschlagen: {detail}")]
 
-            self._remember_compose_dirs(host.id, result.stdout)
-            to_inspect: list[tuple[dict[str, Any], str]] = []
-            own_host = None
-            for line in result.stdout.splitlines():
-                # ID|Name|Zustand|Status|Image|Projekt|Ports|Ordner; ältere Ausgaben ohne Projekt (6 Felder) oder Ordner
-                # werden weiter gelesen.
-                parts = line.split("|", 7)
-                if len(parts) < 5:
-                    continue
-                container_id = parts[0].strip()
-                name = parts[1].strip()
-                state = parts[2].strip().lower()
-                status_str = parts[3].strip()
-                image = parts[4].strip()
-                project = parts[5].strip() if len(parts) > 6 else ""
-                ports = (parts[6] if len(parts) > 6 else parts[5] if len(parts) > 5 else "").strip()
-                if not name:
-                    continue
-                matches_own_id = _matches_container_id(container_id, own_id)
-                # Nur das Hilfsskript bindet Docker an den Rechner hinter SSH.
-                if matches_own_id and operate and own_host is None:
-                    with self._ctx.exec.read_access(host):
-                        own_host = await _may_be_own_docker_host(self._ctx, host)
-                detected = _guess_url(ports, host.address, scheme, image)
-                bindings = _published_bindings(ports)
-                custom = overrides.get(f"{host.id}:{name}")
-                row = {
-                    "id": f"{host.id}:{name}",
-                    "name": name,
-                    "host": host.display_name or host.name,
-                    # Was die Seite für Aktionen (POST /hosts/{host_id}/actions/container.*) und Logs braucht.
-                    "host_id": host.id,
-                    "container": name,
-                    "is_self": matches_own_id and (not operate or own_host is True),
-                    "image": image,
-                    "compose_project": project or None,
-                    "state": state,
-                    "status": status_str,
-                    "tone": _tone_for_state(state, status_str),
-                    "url": custom or detected,
-                    # Was Nodvard Deck selbst erkannt hat, und ob der Nutzer die Adresse überschrieben hat.
-                    "url_detected": detected,
-                    "url_custom": custom is not None,
-                    # Für den Adress-Check (Netzwerk-Erweiterung): Proxy-Ziel `adresse:port` -> Container.
-                    "host_address": host.address,
-                    "published_ports": sorted(bindings.published),
-                    "loopback_ports": bindings.loopback(),
-                    "network_mode": None,
-                    # Modus „Nur bedienen“: nur Ansehen, Logs, Starten, Stoppen und Neustarten.
-                    "operate_only": operate,
-                }
-                services.append(row)
-                if (state in STOPPED_STATES or not row["published_ports"]) and DOCKER_ID_RE.match(container_id):
-                    to_inspect.append((row, container_id[:12]))
-            if to_inspect:
-                inspections.append((host, to_inspect))
-            else:
-                self._container_config.pop(host.id, None)
-                self._network_mode_retry_at.pop(host.id, None)
-        deadline = min(started + CATALOG_INSPECT_CUTOFF_S, loop.time() + CATALOG_INSPECT_BUDGET_S)
-        # Auch die letzten Server bekommen einen Anteil der gemeinsamen Frist.
-        for offset in range(0, len(inspections), INSPECT_PARALLELISM):
-            batches = (len(inspections) - offset + INSPECT_PARALLELISM - 1) // INSPECT_PARALLELISM
-            now = loop.time()
-            batch_deadline = now + (deadline - now) / batches
-            await asyncio.gather(*(
-                self._fill_container_config(host, rows, batch_deadline)
-                for host, rows in inspections[offset:offset + INSPECT_PARALLELISM]
-            ))
+        self._remember_compose_dirs(host.id, result.stdout)
+        services: list[dict[str, Any]] = []
+        to_inspect: list[tuple[dict[str, Any], str]] = []
+        own_host = None
+        for line in result.stdout.splitlines():
+            # ID|Name|Zustand|Status|Image|Projekt|Ports|Ordner; ältere Ausgaben ohne Projekt (6 Felder) oder Ordner
+            # werden weiter gelesen.
+            parts = line.split("|", 7)
+            if len(parts) < 5:
+                continue
+            container_id = parts[0].strip()
+            name = parts[1].strip()
+            state = parts[2].strip().lower()
+            status_str = parts[3].strip()
+            image = parts[4].strip()
+            project = parts[5].strip() if len(parts) > 6 else ""
+            ports = (parts[6] if len(parts) > 6 else parts[5] if len(parts) > 5 else "").strip()
+            if not name:
+                continue
+            matches_own_id = _matches_container_id(container_id, own_id)
+            # Nur das Hilfsskript bindet Docker an den Rechner hinter SSH.
+            if matches_own_id and operate and own_host is None:
+                with self._ctx.exec.read_access(host):
+                    own_host = await _may_be_own_docker_host(self._ctx, host)
+            detected = _guess_url(ports, host.address, scheme, image)
+            bindings = _published_bindings(ports)
+            custom = overrides.get(f"{host.id}:{name}")
+            row = {
+                "id": f"{host.id}:{name}",
+                "name": name,
+                "host": host.display_name or host.name,
+                # Was die Seite für Aktionen (POST /hosts/{host_id}/actions/container.*) und Logs braucht.
+                "host_id": host.id,
+                "container": name,
+                "is_self": matches_own_id and (not operate or own_host is True),
+                "image": image,
+                "compose_project": project or None,
+                "state": state,
+                "status": status_str,
+                "tone": _tone_for_state(state, status_str),
+                "url": custom or detected,
+                # Was Nodvard Deck selbst erkannt hat, und ob der Nutzer die Adresse überschrieben hat.
+                "url_detected": detected,
+                "url_custom": custom is not None,
+                # Für den Adress-Check (Netzwerk-Erweiterung): Proxy-Ziel `adresse:port` -> Container.
+                "host_address": host.address,
+                "published_ports": sorted(bindings.published),
+                "loopback_ports": bindings.loopback(),
+                "network_mode": None,
+                # Modus „Nur bedienen“: nur Ansehen, Logs, Starten, Stoppen und Neustarten.
+                "operate_only": operate,
+            }
+            services.append(row)
+            if (state in STOPPED_STATES or not row["published_ports"]) and DOCKER_ID_RE.match(container_id):
+                to_inspect.append((row, container_id[:12]))
+        if to_inspect:
+            await self._fill_container_config(host, to_inspect, budget)
+        else:
+            self._container_config.pop(host.id, None)
+            self._network_mode_retry_at.pop(host.id, None)
         return services
 
-    async def _fill_container_config(self, host: Any, rows: list[tuple[dict[str, Any], str]], deadline: float) -> None:
+    async def _fill_container_config(self, host: Any, rows: list[tuple[dict[str, Any], str]], budget: _InspectBudget) -> None:
         """Liest fehlende Konfigurationen per `docker inspect`, mit Vorrang für die Ports gestoppter Container."""
         known = self._container_config.get(host.id, {})
         current = {short_id for _, short_id in rows}
@@ -696,14 +770,21 @@ class DockerServiceCatalog:
         missing = current - known.keys()
         if now >= self._network_mode_retry_at.get(host.id, 0):
             missing.update(cid for cid, (_, mode) in known.items() if mode is None)
-        if missing and now < deadline:
+        if missing and now < budget.cutoff:
             requested = sorted(missing, key=lambda cid: (cid not in stopped, cid in known, cid))[:MAX_INSPECT_PER_HOST]
-            try:
-                async with asyncio.timeout_at(deadline):
-                    with self._ctx.exec.read_access(host):
-                        result = await self._ctx.exec.run(host, commands.port_bindings(requested), timeout_s=INSPECT_TIMEOUT_S)
-            except Exception:  # noqa: BLE001 - die Liste der Container ist wichtiger als die Ports gestoppter
-                result = None
+            result = None
+            while True:
+                timeout = None
+                try:
+                    async with budget.window() as timeout:
+                        with self._ctx.exec.read_access(host):
+                            result = await self._ctx.exec.run(host, commands.port_bindings(requested), timeout_s=INSPECT_TIMEOUT_S)
+                except TimeoutError:
+                    if timeout is not None and timeout.expired() and await budget.retry():
+                        continue
+                except Exception:  # noqa: BLE001 - die Liste der Container ist wichtiger als die Ports gestoppter
+                    pass
+                break
             if result is not None:
                 # Auch bei Exit != 0 (ein Container verschwand zwischen `ps` und `inspect`) gelten die lesbaren Zeilen;
                 # was fehlt, wird beim nächsten Aufruf wieder versucht.
@@ -717,7 +798,10 @@ class DockerServiceCatalog:
         for row, short_id in rows:
             if short_id in known:
                 ports, row["network_mode"] = known[short_id]
-                if row["state"] in STOPPED_STATES and not row["published_ports"]:
+            if short_id in stopped and not row["published_ports"]:
+                if short_id not in known:
+                    row["ports_unknown"] = True
+                else:
                     row["published_ports"] = sorted(ports.published)
                     row["loopback_ports"] = ports.loopback()
 

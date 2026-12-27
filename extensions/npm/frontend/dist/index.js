@@ -461,10 +461,11 @@ function addressSummary(result, loading) {
   if (result.problems === 1) return { text: "Adress-Check: Eine Adresse f\xFChrt zu einem gestoppten Container.", className: "text-red-300" };
   if (result.problems > 1) return { text: `Adress-Check: ${result.problems} Adressen f\xFChren zu gestoppten Containern.`, className: "text-red-300" };
   const assigned = result.checks.filter((c) => c.container).length;
-  const unchecked = result.checks.filter((c) => c.status === "unreachable").length;
+  const missingPorts = result.checks.filter((c) => c.status === "unknown" && c.tone === "warn").length;
+  const unchecked = missingPorts + result.checks.filter((c) => c.status === "unreachable").length;
   if (assigned === 0) {
     return {
-      text: unchecked ? "Adress-Check: Die Docker-Server sind gerade nicht erreichbar, es lie\xDF sich nichts pr\xFCfen." : "Adress-Check: Kein Ziel lie\xDF sich einem Container zuordnen.",
+      text: unchecked && !missingPorts ? "Adress-Check: Die Docker-Server sind gerade nicht erreichbar, es lie\xDF sich nichts pr\xFCfen." : "Adress-Check: Kein Ziel lie\xDF sich einem Container zuordnen.",
       className: "text-white/45"
     };
   }

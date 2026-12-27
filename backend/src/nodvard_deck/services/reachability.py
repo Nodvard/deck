@@ -226,13 +226,7 @@ async def _probe_all(targets: list[Target], budget_s: float) -> dict[str, bool]:
 
 
 async def _probe_pings(targets: list[Target], budget_s: float) -> dict[str, icmp.ProbeResult]:
-    semaphore = asyncio.Semaphore(MAX_PARALLEL)
-
-    async def one(target: Target) -> icmp.ProbeResult:
-        async with semaphore:
-            return await icmp.probe(target.address)
-
-    tasks = {asyncio.create_task(one(target)): target for target in targets}
+    tasks = {asyncio.create_task(icmp.probe(target.address)): target for target in targets}
     if not tasks:
         return {}
     done: set[asyncio.Task[icmp.ProbeResult]] = set()

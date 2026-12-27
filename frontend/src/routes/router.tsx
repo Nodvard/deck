@@ -16,6 +16,7 @@ import { RequireAuth } from "./RequireAuth";
 import { TerminalPage } from "./TerminalPage";
 import { SetupPage } from "./SetupPage";
 import { UsersPage } from "./UsersPage";
+import { ValidIds } from "./ValidIds";
 import { AboutSettings } from "./settings/AboutSettings";
 import { AccountSettings } from "./settings/AccountSettings";
 import { AppearanceSettings } from "./settings/AppearanceSettings";
@@ -62,10 +63,10 @@ export const routes: RouteObject[] = [
                   { path: "/actions", element: <ActionsPage /> },
                   // Konsole: Bildschirm einer VM/eines Containers, Kern-Seite ohne PageSpec (kennt keinen Hypervisor,
                   // nur die ConsoleTarget-Capability).
-                  { path: "/console/:hostId", element: <ConsolePage /> },
+                  { path: "/console/:hostId", element: <ValidIds><ConsolePage /></ValidIds> },
                   // Server-Seite (Plesk-Stil): alles zu einem Host; Werkzeug-Kacheln kommen aus GET /hosts/{id}/tools,
                   // der Kern kennt keine Extension namentlich.
-                  { path: "/hosts/:hostId", element: <HostPage /> },
+                  { path: "/hosts/:hostId", element: <ValidIds><HostPage /></ValidIds> },
                   // Terminal-Seite: Host wählen, echte Sitzung, mehrere Tabs.
                   { path: "/terminal", element: <TerminalPage /> },
                   // Benachrichtigungs-Center: Meldungen aus api/v1/notifications.py.
@@ -78,12 +79,12 @@ export const routes: RouteObject[] = [
                       { path: "appearance", element: <AppearanceSettings /> },
                       { path: "users", element: <UsersPage /> },
                       { path: "hosts", element: <HostsSettings /> },
-                      { path: "hosts/:hostId", element: <HostDetailSettings /> },
+                      { path: "hosts/:hostId", element: <ValidIds><HostDetailSettings /></ValidIds> },
                       { path: "automation", element: <AutomationSettings /> },
                       { path: "system", element: <SystemSettings /> },
                       { path: "notifications", element: <NotificationSettings /> },
                       { path: "extensions", element: <ExtensionsSettings /> },
-                      { path: "extensions/:extId", element: <ExtensionConfigPage /> },
+                      { path: "extensions/:extId", element: <ValidIds><ExtensionConfigPage /></ValidIds> },
                       { path: "vault", element: <VaultSettings /> },
                       { path: "audit", element: <AuditSettings /> },
                       { path: "about", element: <AboutSettings /> },
@@ -91,7 +92,7 @@ export const routes: RouteObject[] = [
                     ],
                   },
                   // PageSpec.path (docs/02-EXTENSION-API.md) wird zu /ext/<ext_id><path>.
-                  { path: "/ext/:extId/*", element: <ExtensionPage /> },
+                  { path: "/ext/:extId/*", element: <ValidIds><ExtensionPage /></ValidIds> },
                   // Alles andere: freundliche Seite statt einer englischen Fehlermeldung.
                   { path: "*", element: <NotFoundPage /> },
                 ],

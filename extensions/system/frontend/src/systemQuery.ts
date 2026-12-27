@@ -8,7 +8,7 @@ export class SystemQueryError extends Error {
 }
 
 export async function fetchSystem<T>(id: string, view: "live" | "info"): Promise<T> {
-  const res = await authedFetch(`/ext/system/hosts/${id}/${view}`);
+  const res = await authedFetch(`/ext/system/hosts/${encodeURIComponent(id)}/${view}`);
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new SystemQueryError(errorFromBody(body, res.status), res.status);

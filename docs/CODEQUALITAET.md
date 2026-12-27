@@ -45,15 +45,23 @@ cd frontend && npm ci && cd ..
 
 Vor der Installation `.githooks/pre-commit` und `scripts/check_code_quality.mjs`
 prüfen. Dann im Projektverzeichnis in Bash (unter Windows Git Bash) ausführen.
-Das gilt auch beim Wechsel von `core.hooksPath .githooks` und nach geprüften
-Änderungen an einer der beiden Dateien.
+Das gilt auch nach geprüften Änderungen an einer der beiden Dateien. Wer nach
+der bisherigen Anleitung installiert hat, führt den Block einmal neu aus.
+
+Der Block überschreibt einen eigenen `pre-commit` im Verzeichnis `hooks` des
+Git-Verzeichnisses. Sichere ihn vorher. Andere Hooks in diesem Verzeichnis sind
+danach wieder aktiv. Der Block entfernt ein lokal gesetztes `core.hooksPath`.
+Ist der Eintrag an anderer Stelle gesetzt, bricht er mit einer Meldung ab, ohne
+etwas zu ändern.
 
 ```bash
-hooks="$(git rev-parse --path-format=absolute --git-common-dir)/deck-hooks" &&
-{ test -d "$hooks" || mkdir "$hooks"; } &&
-install -m 644 scripts/check_code_quality.mjs "$hooks/check_code_quality.mjs" &&
-install -m 755 .githooks/pre-commit "$hooks/pre-commit" &&
-git config --local core.hooksPath "$hooks"
+{ ! git config --show-scope --get-all core.hooksPath | grep -qv '^local[[:space:]]' || { echo "core.hooksPath ist außerhalb dieses Repositorys gesetzt, nichts geändert." >&2; false; }; } &&
+common="$(git rev-parse --path-format=absolute --git-common-dir)" &&
+mkdir -p "$common/deck-hooks" "$common/hooks" &&
+install -m 644 scripts/check_code_quality.mjs "$common/deck-hooks/check_code_quality.mjs" &&
+install -m 755 .githooks/pre-commit "$common/hooks/pre-commit" &&
+{ git config --local --unset-all core.hooksPath || test $? -eq 5; } &&
+{ ! git config --get core.hooksPath || { echo "core.hooksPath ist noch gesetzt, der Hook läuft so nicht." >&2; false; }; }
 ```
 
 Git startet die ausführbare Kopie im Git-Verzeichnis. Der Hook verwendet nur
@@ -64,6 +72,10 @@ vorübergehend in ein temporäres Verzeichnis ausgecheckt und anschließend entf
 Node wird für alle Prüfungen benötigt, die Frontend-Abhängigkeiten erst bei
 betroffenen TypeScript-Dateien. Eine lokale
 Ruff-Installation unter `.venv` wird bevorzugt, sonst wird `ruff` aus dem PATH genutzt.
+Für die Auswertung von S110 braucht der Prüfer einen Python-Interpreter aus
+`.venv` oder dem PATH, auch wenn Ruff selbst aus dem PATH kommt.
+Fehlt `scripts/ruff_quality.toml` im Index und im letzten Commit, lässt der Hook
+Python mit einem Hinweis aus.
 
 ```sh
 node scripts/check_code_quality.mjs --staged

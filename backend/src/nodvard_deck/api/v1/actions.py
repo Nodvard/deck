@@ -229,10 +229,12 @@ async def approve_action(
         if result.status in ("expired", "denied"):
             # Den neuen Endstatus auch bei einer Antwort mit 409 speichern.
             await session.commit()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Vorschlag ist nicht mehr im Zustand 'proposed' (jetzt: '{result.status}').",
-        )
+        detail = f"Vorschlag ist nicht mehr im Zustand 'proposed' (jetzt: '{result.status}')."
+        decision = result.gate_decision or {}
+        reason = decision.get("detail")
+        if result.status == "denied" and decision.get("rule") != "user:reject" and isinstance(reason, str) and reason:
+            detail += f" Grund: {reason}"
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
     mark_running(response, result)
     return await action_out(session, result, user)
 

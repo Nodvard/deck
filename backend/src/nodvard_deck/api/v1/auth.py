@@ -93,7 +93,12 @@ class RefreshRequest(RequestModel):
 class LogoutRequest(RequestModel):
     refresh_token: str | None = None
     refresh_key: str | None = None
-    """Wie bei `RefreshRequest`; ohne ihn bleibt eine Web-Anmeldung auf dem Server bestehen."""
+    """Wie bei `RefreshRequest`."""
+
+    previous_refresh_key: str | None = None
+    """Der Wert der Anmeldung davor, falls das Cookie noch zu ihr gehört (zwei Tabs fast gleichzeitig angemeldet). Ohne
+    einen der beiden passenden Werte bleibt eine Web-Anmeldung auf dem Server bestehen, das Cookie allein beendet sie
+    nie."""
 
 
 def _user_out(user) -> dict:
@@ -446,7 +451,10 @@ async def logout(
 ) -> Response:
     raw_token = _refresh_token(request, payload.refresh_token)
     if raw_token:
-        await auth_service.logout(session, raw_refresh_token=raw_token, refresh_key=payload.refresh_key)
+        await auth_service.logout(
+            session, raw_refresh_token=raw_token, refresh_key=payload.refresh_key,
+            previous_refresh_key=payload.previous_refresh_key,
+        )
 
     response = Response(status_code=status.HTTP_204_NO_CONTENT)
     # Mit denselben Attributen wie beim Setzen, sonst überschreibt der Browser das bestehende Cookie u. U. nicht.

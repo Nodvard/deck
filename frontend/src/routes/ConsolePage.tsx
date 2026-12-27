@@ -7,6 +7,7 @@ import { useNavigate, useParams } from "react-router-dom";
 import type RFB from "@novnc/novnc";
 
 import { api, ApiError } from "../lib/api";
+import { isNarrowViewport, useNarrowViewport } from "../lib/useNarrowViewport";
 import { LAYOUT_LABEL, textToKeySteps, type LayoutId } from "../lib/keyboardLayouts";
 
 interface ConsoleSessionOut {
@@ -159,6 +160,7 @@ export function consoleSocketUrl(wsPath: string, loc: Pick<Location, "protocol" 
 }
 
 export function ConsolePage() {
+  const narrow = useNarrowViewport();
   const { hostId } = useParams();
   const navigate = useNavigate();
   const screenRef = useRef<HTMLDivElement | null>(null);
@@ -167,6 +169,7 @@ export function ConsolePage() {
   const [status, setStatus] = useState<Status>("connecting");
   const [message, setMessage] = useState<string | null>(null);
   const [scale, setScale] = useState(true);
+  const scaleRef = useRef(scale);
   const [attempt, setAttempt] = useState(0);
   const [typeOpen, setTypeOpen] = useState(false);
 
@@ -196,7 +199,8 @@ export function ConsolePage() {
           wsProtocols: ["binary"],
         });
         rfbRef.current = rfb;
-        rfb.scaleViewport = scale;
+        rfb.scaleViewport = scaleRef.current;
+        rfb.resizeSession = isNarrowViewport() && scaleRef.current;
         rfb.background = "#000";
         // Nur die AKTUELLE Sitzung darf den Status setzen: nach "Neu verbinden"
         // meldet die alte ihr `disconnect` erst asynchron, wenn die neue schon läuft.
@@ -231,14 +235,27 @@ export function ConsolePage() {
       rfbRef.current?.disconnect();
       rfbRef.current = null;
     };
-    // `scale` absichtlich NICHT: Umschalten darf die Sitzung nicht neu aufbauen,
-    // siehe eigener Effekt unten.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hostId, attempt]);
 
   useEffect(() => {
-    if (rfbRef.current) rfbRef.current.scaleViewport = scale;
-  }, [scale]);
+    // Die Auswahl kann sich schon vor dem Öffnen der Sitzung ändern.
+    scaleRef.current = scale;
+    const screen = screenRef.current;
+    const update = () => {
+      if (!rfbRef.current) return;
+      rfbRef.current.scaleViewport = scale;
+      rfbRef.current.resizeSession = narrow && scale;
+    };
+    update();
+    if (!narrow || !screen) return;
+    const observer = new ResizeObserver(update);
+    observer.observe(screen);
+    window.addEventListener("orientationchange", update);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("orientationchange", update);
+    };
+  }, [scale, narrow]);
 
   const reconnect = useCallback(() => setAttempt((n) => n + 1), []);
 
@@ -250,7 +267,7 @@ export function ConsolePage() {
   const connected = status === "connected";
 
   return (
-    <div className="flex h-full flex-col p-4">
+    <div className="console-page flex h-full flex-col p-4">
       <div className="mb-3 flex flex-wrap items-center gap-2">
         <button type="button" onClick={() => navigate(-1)} className="text-sm opacity-60 hover:opacity-100">
           ← Zurück

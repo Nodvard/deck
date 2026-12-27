@@ -1308,6 +1308,10 @@ Einrichtung meldet: **[Root-Rechte und Hilfsskripte](14-ROOT-RECHTE.md)**.
 - **Ping:** Standardmäßig misst Deck zusätzlich die Ping-Antworten und zeigt sie im Verlauf. Teilweiser
   Paketverlust ab der Warnschwelle (Standard 25 %) kann eine Meldung auslösen. Bei eigenen Servern zeigt Deck
   vollständigen Ping-Verlust im Verlauf. Ausfall und Rückkehr meldet dort die SSH-Port-Prüfung.
+  Gehören zu einem Namen mehrere Adressen, beginnt Deck mit der ersten. Antwortet sie nicht, misst Deck auch die
+  übrigen. Als Ping-Ausfall zählt nur, wenn keine Adresse antwortet. Ist Ping für eine Adresse nicht möglich oder
+  blockiert und hat Deck zu den übrigen keine Route, etwa ohne IPv6, gilt das als ausgefallene Ping-Messung und
+  nicht als Ping-Ausfall.
   Deck prüft auch Proxmox-Einzelknoten und laufende Proxmox-Gäste, deren von Hand eingetragene Adresse Proxmox
   ebenfalls meldet. Bei ihnen kann ein Ping-Ausfall eine Meldung auslösen. Fällt die Ping-Messung aus, gibt es mit
   einem Standard-SSH-Zugang eine ersatzweise Port-Prüfung. Proxmox liefert weiterhin den Serverzustand.

@@ -145,6 +145,22 @@ async def test_the_table_names_every_action_of_the_module(docker_on):
 
 
 @pytest.mark.asyncio
+async def test_every_host_action_rejects_undeclared_fields(client, docker_on):
+    from nodvard_deck.ext.runtime import get_extension_runtime
+
+    actions = [spec.action_type for spec in get_extension_runtime().actions.all_host_bound() if spec.action_type in EVERY_ACTION]
+    assert {"docker.volume_remove", "container.remove", "docker.stack_down", "docker.prune_images"} <= set(actions)
+    for action in actions:
+        url = f"/api/v1/hosts/{docker_on.host}/actions/{action}"
+        payload = EVERY_ACTION[action]
+        extra = await client.post(url, json={"payload": {**payload, "command": "x"}, "reason": "Test"}, headers=docker_on.owner)
+        assert extra.status_code == 422, (action, extra.text)
+        assert "„command“ ist hier nicht vorgesehen" in extra.json()["detail"], action
+        plain = await client.post(url, json={"payload": payload, "reason": "Test"}, headers=docker_on.owner)
+        assert plain.status_code == 202, (action, plain.text)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("action", "mode"), CASES, ids=[f"{action}-{mode}" for action, mode in CASES])
 async def test_every_executor_checks_the_mode_before_its_first_command(client, db_session, docker_on, monkeypatch, action, mode):
     from types import SimpleNamespace

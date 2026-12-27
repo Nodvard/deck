@@ -159,9 +159,10 @@ POST /api/v1/auth/refresh        → {refresh_token?, refresh_key?, previous_ses
                                    login at the end of its chain ends, log entry `auth.refresh_reused`).
                                    A web sign-in also needs `refresh_key`: if it is missing or wrong, the
                                    answer is 401 and the sign-in stays unchanged
-POST /api/v1/auth/logout         → {refresh_token?, refresh_key?}
+POST /api/v1/auth/logout         → {refresh_token?, refresh_key?, previous_refresh_key?}
                                    → revoke the refresh token (on web: the token in the cookie, only with the
-                                   matching `refresh_key`) and delete the cookie; the answer is always 204
+                                   matching `refresh_key` or `previous_refresh_key`) and delete the cookie; the
+                                   answer is always 204
 GET  /api/v1/capabilities        → what this server can do
 GET  /api/v1/einrichtung/{token} → the setup script for the short setup command as `text/plain`
                                    (exactly `one_liner` from `GET /hosts/{id}/credentials/{cid}/setup` plus a line end).
@@ -196,8 +197,12 @@ renewal so that several tabs can share one sign-in, which is why the answer to
 `/auth/refresh` does not repeat it. Whether it is required depends on the stored type of the sign-in, not on how the token
 arrives (cookie or body): only `android` and `cli` work without it. Next to the current value, the interface keeps the
 one of the sign-in before it: if two tabs sign in at almost the same time, the shared cookie may belong to the other
-sign-in. If `/auth/refresh` answers the current value with 401, the interface tries the other one exactly once; signing out
-removes both. If you open the same installation under one host name
+sign-in. If `/auth/refresh` answers the current value with 401, the interface tries the other one exactly once. To sign
+out, it sends both in a single call to `/auth/logout`, the current one as `refresh_key` and the one before as
+`previous_refresh_key`, and removes both. The server looks up the sign-in of the cookie with the current value first,
+then with the previous one, and ends the one it finds. Two calls in a row would not help, because the first answer
+already deletes the cookie. The cookie alone never ends a web sign-in; otherwise a service on another port of the same
+host name could end it. If you open the same installation under one host name
 on two ports, each port has its own second value but both share one cookie: signing in on one port ends the sign-in on the
 other as soon as that one tries to renew. Without the matching value nothing changes:
 `/auth/refresh` answers 401, `/auth/logout` only deletes the cookie. A client of your own with `client_type` `web` has to
@@ -523,9 +528,11 @@ The core job `secret-expiry-reminder` („Erinnerung an ablaufende Zugänge“ (
   Explicit confirmations appear in the `host.updated` audit entry as `detail.confirmed_reachability_address`.
   Deck checks the address once Proxmox reports it as well.
 - `GET /hosts/{id}/metrics/history` returns the history for `range` (`1h`, `6h`, `24h`, `7d`, `30d`, default `1h`).
-  If the provider fails, `include_partial=true` returns the available measurements from Deck (default `false`, which
-  returns `502` in that case). For a partial response, `unavailable_sources` lists the failed sources
-  (`provider` for the provider and `lattice` for Deck's own measurements).
+  If the provider is the main source and fails, `include_partial=true` returns the available measurements from Deck
+  (default `false`, which returns `502` in that case). If the provider only supplements Deck's own measurements (a
+  Linux guest with SSH access), its failure returns `200` with Deck's measurements regardless of `include_partial`,
+  as long as those are readable, and `provider` is listed in `unavailable_sources`. That field lists the failed
+  sources of a partial response (`provider` for the provider and `lattice` for Deck's own measurements).
   `ping_available_latest` reports the latest ping state in the range (`-1` disabled, `0` measurement unavailable,
   `1` measured, `null` unknown). When a measurement is unavailable, `ping_error_latest` reports a known reason
   (`unresolved` for a DNS lookup failure, `timeout` for a timeout, otherwise `null`).
@@ -586,7 +593,8 @@ The core job `secret-expiry-reminder` („Erinnerung an ablaufende Zugänge“ (
   They get a port check if a default SSH credential is configured. `host.ping_down` and `host.ping_up` report
   a ping outage or fallback port outage and its recovery. `host.packet_loss` and `host.packet_loss_up` report
   partial packet loss at or above the warning threshold and its recovery. Disabling ping or missing a ping
-  measurement leaves existing ping alerts open until a matching recovery is measured.
+  measurement leaves existing ping alerts open until a matching recovery is measured. If a name has several
+  addresses, the first one that answers ping counts; `100` % loss means that none of them answered.
   `GET /settings` omits the internal markers `hosts.reachability.state` and `hosts.reachability.ping_state`.
 - `system.update_check.*`: Switch of the daily core job `system-update-check` („Nach Updates suchen“ (Check for updates), 04:41 in the configured zone) and which versions count. The switch reschedules the job immediately; `PATCH`/`DELETE /jobs/{id}` and `POST /jobs/{id}/run` on it → `409` (the button „Jetzt suchen“ (Search now) = `POST /system/updates/check`, with a per-minute throttle; a route via the jobs would bypass it). Privacy: ghcr.io belongs to GitHub, which sees the IP address and the time on every check, nothing else (the user agent `nodvard-deck` names no version); the daily check can be turned off. See „System and backups“.
 - The update check reads image data from ghcr.io and the signed release approval from github.com. Release downloads
@@ -720,7 +728,7 @@ A `POST` to a state-changing resource answers:
 - `202`: **created as a proposal**, the body contains the `action` resource
 - `403`: rejected by the gate, the body names the rule that applied
 - `409`: proposal expired
-- `422`: only for `POST /hosts/{id}/actions/{action}`: the values in `payload` don't match the action's `params_schema` (wrong type, required field missing, value outside `enum`, pattern, or limits). `detail` is a German sentence that names the field and says what is wrong. No action is created then and nothing goes to the gate. The check covers `type`, `enum`, `pattern`, `minLength`/`maxLength`, `minimum`/`maximum`, `properties`, `required`, `additionalProperties`, `items`, and `minItems`/`maxItems`; other keywords are not checked (not rejected). The action's executor still checks bindingly.
+- `422`: only for `POST /hosts/{id}/actions/{action}`: the values in `payload` don't match the action's `params_schema` (wrong type, required field missing, value outside `enum`, pattern, or limits). `detail` is a German sentence that names the field and says what is wrong. No action is created then and nothing goes to the gate. The check covers `type`, `enum`, `pattern`, `minLength`/`maxLength`, `minimum`/`maximum`, `properties`, `required`, `additionalProperties`, `items`, and `minItems`/`maxItems`; other keywords are not checked (not rejected). The action's executor still checks bindingly. A field that is neither in `properties` or `required` of the `params_schema` (including branches of `allOf`, `anyOf`, and `oneOf`) nor the action's `command_field` also gets `422`, even if the action has no `params_schema`. `$ref`, `patternProperties`, and `if`/`then` are not resolved for this. If the schema allows more fields with `additionalProperties` (`true` or a schema), they are accepted. With `additionalProperties: false` only the keys from `properties` count, so the `command_field` must be listed there too. The gate denies an open proposal with an undeclared field on approval with `409`.
 
 That `202` is the normal case follows from the action gate ([Architecture, section 4](ARCHITECTURE.md#4-the-action-gate)): proposing and executing are separate steps. Clients must handle `202`, the Flutter app just like the web.
 
@@ -823,8 +831,11 @@ PATCH /ext/shield/defender/checks/{host_id}       → 200 {host state}    permis
 
 `GET` reads stored results only. `POST` starts both checks in the background and needs no body. `PATCH` accepts only
 `{"external_enabled": true|false}`. The host state contains `host_id`, `host_name`, `running`, `external_enabled`,
-`cve`, and `external`. A CVE result contains `status`, `checked_at`, `findings`, `counts`, `error`, and `unrated`; each
-finding contains `package`, `installed_version`, `cve`, `severity`, and `fixed_version`. An external result contains
+`cve`, and `external`. A CVE result contains `status`, `checked_at`, `findings`,
+`truncated`, `counts`, `error`, and `unrated`; each finding contains `package`, `installed_version`, `cve`, `severity`,
+and `fixed_version`. `findings` is sorted by severity and holds at most 100 findings per source package. If there are more,
+`truncated` holds `{source, packages[], count}` for that source package: its name, the installed packages with findings
+left out of the list, and their number. `counts` includes all findings. An external result contains
 `status`, `checked_at`, `open_ports`, `new_ports`, `certificates`, `warnings`, and `error`. Certificate entries include
 host, port, issuer, expiry, hostname and trust checks, negotiated protocol, weak protocols, warnings, and errors.
 
@@ -974,8 +985,8 @@ Except for `ok`, `checks` is empty and `problems` is `0`. An entry of `checks[]`
 | Field | Meaning |
 |---|---|
 | `proxy_id` | ID of the proxy host (`hosts[].id` in `GET /ext/npm/summary`) |
-| `status` | with a container: its state (`running`, `stopped`, `restarting`, `paused`, `removing`; another Docker state appears verbatim, `unknown` if it is missing). Without a container: `unknown` (no target, no Docker target, or nothing found), `ambiguous` (several containers match), or `unreachable` (the server was not reachable, not checked) |
-| `tone` | `good` (running), `bad` (container stopped), `warn` (restarts constantly, is paused, is being removed, or has a different state; also: server not reachable), otherwise `neutral` |
+| `status` | with a container: its state (`running`, `stopped`, `restarting`, `paused`, `removing`; another Docker state appears verbatim, `unknown` if it is missing). Without a container: `unknown` (no target, no Docker target, nothing found or missing port bindings), `ambiguous` (several containers match), or `unreachable` (the server was not reachable, not checked) |
+| `tone` | `good` (running), `bad` (container stopped), `warn` (restarts constantly, is paused, is being removed, or has a different state, or the server is unreachable or missing port bindings prevent assignment), otherwise `neutral` |
 | `text` | finished German sentence |
 | `container` | Name of the assigned container or `null` |
 | `docker_host` | Name of the server or `null` |
@@ -984,7 +995,7 @@ Except for `ok`, `checks` is empty and `problems` is `0`. An entry of `checks[]`
 
 `problems` counts the entries with `tone` `bad`. A switched-off proxy host is still assigned but is never `bad` or `warn` and offers no starting: that nothing runs behind it is then usually intended. Likewise for a merely presumed match (a container name matches, but the Proxy Manager's server is unknown; the sentence begins „Führt vermutlich …“ (Probably leads to …)).
 
-**Assignment**, in this order: (1) If the target (`forward_host`) is the address or name of a Docker server, the container on that server that publishes `forward_port` counts; if exactly one of several is running, it wins. (2) `host.docker.internal` and Docker gateways (`172.17.0.1` etc.) count as the server Nginx Proxy Manager runs on; `localhost` only if it runs in the host network. (3) Otherwise the target counts as a container name (or Compose service) on the Proxy Manager's server. Several matches give `ambiguous`, none `unknown`; that is not an error, the target can be a service outside Docker. Additional locations (`locations`) of a proxy host are not checked. A client can start via the server's action path: `POST /hosts/{docker_host_id}/actions/container.start` with `{"payload": {"container": …}, "reason": …}`, going through the gate like any action.
+**Assignment**, in this order: (1) If the target (`forward_host`) is the address or name of a Docker server, the container on that server that publishes `forward_port` counts; if exactly one of several is running, it wins. (2) `host.docker.internal` and Docker gateways (`172.17.0.1` etc.) count as the server Nginx Proxy Manager runs on; `localhost` only if it runs in the host network. (3) Otherwise the target counts as a container name (or Compose service) on the Proxy Manager's server. Several matches give `ambiguous`. If port bindings are missing on the target server and the port check finds no match or only one stopped container, it returns `unknown` with `warn` and `can_start` set to `false`. Otherwise, a missing match gives neutral `unknown`. The target may be a service outside Docker. Additional locations (`locations`) of a proxy host are not checked. A client can start via the server's action path: `POST /hosts/{docker_host_id}/actions/container.start` with `{"payload": {"container": …}, "reason": …}`, going through the gate like any action.
 
 ### Antivirus watcher in real time (extension `shield`)
 
@@ -1348,6 +1359,8 @@ The dashboard is called „Nodvard Deck“. All Nodvard products are eventually 
 | Remove a value from a fixed value list (enum) | **no** |
 
 **Deliberately stricter for security reasons:** `DELETE /me/totp` and `POST /me/totp/setup` require `current_password`, which they previously did not require (otherwise a stolen session alone could turn off two-factor or enable it with an attacker's own authenticator). For `DELETE /me/totp`, the body is therefore mandatory (entry in `breaking_exceptions.toml`); for `POST /me/totp/setup`, it remains optional in the contract; without a password, `400` is returned there instead of `422` (see §3). Likewise for extension routes: whatever an extension mounts without `permission=` requires authentication and answers `401` without a token (previously it was reachable without signing in). Without signing in, only what it explicitly mounts with `public=True` and the manifest permission `api.public` is accessible ([Extension interface, section 2](EXTENSION-API.md#routes-and-login)). In hello-world, `POST /notify-test` and `POST /vault-use-and-fail` additionally require `extensions.manage`. Likewise, `POST /notifications/read` and `POST /notifications/read-all` require `notifications.write` (previously `notifications.read` was sufficient), and whoever lacks both `hosts.execute` and `actions.approve:<risk>` for an action's risk gets its `payload` truncated (`payload_hidden`, see §3). Likewise for request size: an endpoint that reads a body larger than 1 MiB (see §1) answers `413` (previously there was no global limit); uploads have their own, higher limits. Likewise, `POST /jobs/{id}/run` rejects a disabled job with `409` (previously it ran anyway; for instance, Nodvard Shield's disabled update automation could be started with `jobs.run`); the automation itself applies nothing without `auto_updates_enabled` anyway. Scripts without an enabled schedule continue to be started via `POST /ext/scripts/scripts/{id}/run`.
+Likewise `POST /hosts/{id}/actions/{action}`: fields in `payload` that the action doesn't name now get `422` (previously they were accepted, see §3). Clients send only fields named by `params_schema` or `command_field` from `GET /hosts/{id}/actions`. `POST /actions/{id}/approve` answers `409` if an older proposal from this route contains such a field; it has to be created again.
+
 `POST /extensions/{id}/enable` also applies a stricter rule. A request without a body used to grant new permissions when enabling a module. To require explicit confirmation, the server now returns `409` when permissions are pending and confirmation is missing or stale. Existing clients should read `pending_permissions` from `GET /extensions/{id}`, show the list for confirmation, and then send it as `{"confirmed_permissions": [...]}`. On `409`, fetch the list again. A request without a body still works when the list is empty, so the body remains optional in OpenAPI.
 
 Shield jobs require `soc.manage` when started manually. Quick scans, deep scans, the real-time watcher, and automatic updates also require `hosts.execute`. Manually started update jobs follow the Update Center's approval rules.

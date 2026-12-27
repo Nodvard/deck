@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 from pathlib import PurePosixPath
 from typing import Any
 
+import asyncssh
 from nodvard_sdk import (
     ActionResult,
     ActionSpec,
@@ -168,13 +169,13 @@ def _broken_link_entry(path: PurePosixPath, attrs: Any) -> FileEntry:
     )
 
 
-async def _entry_after_rename(sftp: Any, path: PurePosixPath) -> FileEntry:
+async def _entry_after_rename(sftp: Any, target: str, path: PurePosixPath) -> FileEntry:
     """Eintrag nach dem Umbenennen; bei einem toten Link zählt der Link selbst (`lstat()`)."""
     # `stat()` folgt Links und wirft bei einem toten Link SFTPNoSuchFile, obwohl die Aktion schon geklappt hat.
     try:
-        attrs = await sftp.stat(str(path))
+        attrs = await sftp.stat(target)
     except Exception:  # nur ein toter Link ist hier kein Fehler, alles andere wird weitergereicht
-        link_attrs = await sftp.lstat(str(path))
+        link_attrs = await sftp.lstat(target)
         if not _is_symlink(link_attrs):
             raise
         return _broken_link_entry(path, link_attrs)
@@ -196,15 +197,15 @@ class _UntrustedLink(Exception):
     def __init__(self, login_known: bool = True, windows: bool = False) -> None:
         if windows:
             super().__init__(
-                "Im Zielpfad liegt eine Verknüpfung, deren Besitzer sich auf diesem Windows-Server nicht als vertraut "
-                "einstufen lässt. Zum Schutz des Ziels wird ihr nicht gefolgt. Es wurde nichts geändert. Wähle den echten Ort "
-                "oder entferne die Verknüpfung." + ("" if login_known else _LOGIN_UNKNOWN_WINDOWS)
+                "Im Pfad liegt eine Verknüpfung, deren Besitzer sich auf diesem Windows-Server nicht als vertraut "
+                "einstufen lässt. Deck folgt ihr nicht. Es wurde nichts geändert. Wähle den Pfad ohne die Verknüpfung."
+                + ("" if login_known else _LOGIN_UNKNOWN_WINDOWS)
             )
             return
         super().__init__(
-            "Im Zielpfad liegt eine Verknüpfung, die weder root noch dem Konto gehört, mit dem Deck auf dem Server "
-            "angemeldet ist. Zum Schutz des Ziels wird ihr nicht gefolgt. Es wurde nichts geändert. Wähle den echten Ort "
-            "oder entferne die Verknüpfung." + ("" if login_known else _LOGIN_UNKNOWN)
+            "Im Pfad liegt eine Verknüpfung, die weder root noch dem Konto gehört, mit dem Deck auf dem Server "
+            "angemeldet ist. Deck folgt ihr nicht. Es wurde nichts geändert. Wähle den Pfad ohne die Verknüpfung."
+            + ("" if login_known else _LOGIN_UNKNOWN)
         )
 
 
@@ -213,8 +214,8 @@ class _LinkLoop(Exception):
 
     def __init__(self) -> None:
         super().__init__(
-            "Eine Verknüpfung im Zielpfad führt im Kreis oder über zu viele Stufen. Es wurde nichts geändert. "
-            "Wähle den echten Ort oder entferne die Verknüpfung."
+            "Eine Verknüpfung im Pfad führt im Kreis oder über zu viele Stufen. Es wurde nichts geändert. "
+            "Wähle den Pfad ohne die Verknüpfung."
         )
 
 
@@ -223,8 +224,8 @@ class _UncheckableLink(Exception):
 
     def __init__(self) -> None:
         super().__init__(
-            "Der Server zeigt das Ziel einer Verknüpfung im Zielpfad nicht Schritt für Schritt an, so lässt sie sich nicht "
-            "prüfen. Zum Schutz des Ziels wird ihr nicht gefolgt. Es wurde nichts geändert. Wähle den echten Ort."
+            "Eine Verknüpfung im Pfad lässt sich nicht prüfen, weil der Server ihr Ziel nicht Schritt für Schritt anzeigt. "
+            "Es wurde nichts geändert. Wähle den Pfad ohne die Verknüpfung."
         )
 
 
@@ -239,16 +240,15 @@ class _SwappableFolder(Exception):
     def __init__(self, login_known: bool = True, windows: bool = False, drive_path: bool = False) -> None:
         if windows:
             super().__init__(
-                "Ein Ordner im Zielpfad gehört einem anderen Konto oder lässt sich auf diesem Windows-Server nicht als sicher einstufen (Rechte fehlen oder sind zu weit offen). "
-                "Deshalb wird dort nichts geändert. Wähle einen anderen Ordner, "
-                "z. B. den Benutzerordner des angemeldeten Kontos."
+                "Der Eintrag oder ein Ordner im Pfad lässt sich auf diesem Windows-Server anhand von Besitzer und Rechten "
+                "nicht als sicher einstufen. Es wurde nichts geändert. Prüfe Besitzer und Rechte des betroffenen Pfads."
                 + ("" if login_known else _LOGIN_UNKNOWN_WINDOWS)
             )
             return
         super().__init__(
-            "Ein Ordner im Zielpfad gehört einem anderen Konto als root oder dem Konto, mit dem Deck angemeldet ist, oder "
-            "ein anderes Konto darf ihn ändern. Er ließe sich während der Änderung austauschen, deshalb ändert Deck das "
-            "Ziel nicht. Verbinde den Server mit dem Konto, dem der Ordner gehört, oder wähle einen Ordner von root."
+            "Ein fremdes Konto könnte den Eintrag oder einen Ordner im Pfad während der Änderung austauschen. "
+            "Es wurde nichts geändert. Prüfe Besitzer und Rechte. Verbinde den Server bei Bedarf mit dem Konto, "
+            "dem der betroffene Pfadteil gehört."
             + ("" if login_known else _LOGIN_UNKNOWN)
             + (_WINDOWS_HINT if drive_path else "")
         )
@@ -258,20 +258,25 @@ class _NotAFolder(Exception):
     readable = True
 
     def __init__(self) -> None:
-        super().__init__("Ein Teil des Zielpfads ist kein Ordner, der Pfad lässt sich nicht auflösen. Es wurde nichts geändert.")
+        super().__init__("Ein Teil des Pfads ist kein Ordner. Es wurde nichts geändert.")
+
+
+class _InvalidRenameSource(Exception):
+    readable = True
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"{reason} Gib den Namen der Datei oder des Ordners direkt an.")
 
 
 _MAX_LINK_HOPS = 40
+_RENAME_CHECK_TIMEOUT_S = 15.0
+_PROBE_CLEANUP_TIMEOUT_S = 2.0
 
 # Steht im Gang für ein abschließendes `/` oder `/.` im Linkziel: Der Teil davor muss ein vorhandener Ordner sein. Kein
 # Dateiname kann so heißen.
 _FOLDER_REQUIRED = "/."
 
 _WRITABLE_FOR_OTHERS = statmod.S_IWGRP | statmod.S_IWOTH
-
-
-# SFTP-Statuscode „nicht vorhanden“ (`SSH_FX_NO_SUCH_FILE`).
-_SFTP_NO_SUCH_FILE = 2
 
 
 # So viel vom Fehlertext des Servers erscheint in einer Meldung.
@@ -290,8 +295,8 @@ class _UnreadablePath(Exception):
 
     def __init__(self, reason: str) -> None:
         super().__init__(
-            f"Ein Teil des Zielpfads ließ sich auf dem Server nicht prüfen ({_server_reason(reason)}). Zum Schutz des Ziels wurde nichts "
-            "geändert. Prüfe die Rechte der Ordner im Zielpfad oder wähle einen anderen Ort."
+            f"Ein Teil des Pfads ließ sich auf dem Server nicht prüfen ({_server_reason(reason)}). "
+            "Es wurde nichts geändert. Prüfe die Rechte des betroffenen Eintrags und seiner Ordner."
         )
 
 
@@ -299,11 +304,84 @@ async def _lstat_or_none(sftp: Any, path: str) -> Any | None:
     """Die Attribute von `path` ohne Links zu folgen, `None` nur, wenn es den Eintrag nicht gibt."""
     try:
         return await sftp.lstat(path)
-    except Exception as exc:
-        if getattr(exc, "code", None) == _SFTP_NO_SUCH_FILE:
-            return None
+    except asyncssh.SFTPNoSuchFile:
+        return None
+    except (asyncssh.SFTPNoConnection, asyncssh.SFTPConnectionLost):
+        raise
+    except asyncssh.SFTPError as exc:
         # Nicht lesbar heißt nicht „fehlt“: Der Rest des Pfads würde sonst ungeprüft angehängt.
-        raise _UnreadablePath(getattr(exc, "reason", None) or str(exc) or type(exc).__name__) from exc
+        raise _UnreadablePath(exc.reason or str(exc) or type(exc).__name__) from exc
+
+
+async def _discard_probe(sftp: Any, probe: str) -> None:
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(_PROBE_CLEANUP_TIMEOUT_S):
+            await _discard(sftp, probe)
+
+
+async def _discard_probe_folder(sftp: Any, folder: str) -> None:
+    with contextlib.suppress(Exception):
+        async with asyncio.timeout(_PROBE_CLEANUP_TIMEOUT_S):
+            await sftp.rmdir(folder)
+
+
+async def _make_probe_folder(sftp: Any, folder: str) -> None:
+    request = asyncio.create_task(sftp.mkdir(folder, asyncssh.SFTPAttrs(permissions=0o700)))
+    try:
+        await asyncio.shield(request)
+    except asyncio.CancelledError:
+        # Der Server kann den Ordner bereits angelegt haben. Entfernt wird er erst nach bestätigter Anlage.
+        with contextlib.suppress(Exception):
+            async with asyncio.timeout(_PROBE_CLEANUP_TIMEOUT_S):
+                await request
+            await _discard_probe_folder(sftp, folder)
+        raise
+
+
+async def _probe_file_uid(sftp: Any, probe: str, *, private: bool) -> int | None:
+    async def _open() -> Any:
+        # asyncssh liefert für sftp.open einen Wrapper für async with, keine Coroutine; create_task braucht eine.
+        return await sftp.open(probe, "xb")
+
+    request = asyncio.create_task(_open())
+    try:
+        f = await asyncio.shield(request)
+    except asyncio.CancelledError:
+        try:
+            async with asyncio.timeout(_PROBE_CLEANUP_TIMEOUT_S):
+                f = await asyncio.shield(request)
+        except Exception:
+            request.cancel()
+            if private:
+                await _discard_probe(sftp, probe)
+        else:
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout(_PROBE_CLEANUP_TIMEOUT_S):
+                    async with f:
+                        pass
+            await _discard_probe(sftp, probe)
+        raise
+    except Exception:  # noqa: BLE001 - die Probe ließ sich nicht anlegen
+        return None
+
+    cleanup = AsyncExitStack()
+    try:
+        await cleanup.enter_async_context(f)
+        attrs = await f.stat()
+    except Exception:  # noqa: BLE001 - nicht lesbar heißt unbekannt
+        attrs = None
+    finally:
+        # Auch nach einem Abbruch dürfen Schließen und Entfernen jeweils nur kurz warten.
+        try:
+            async with asyncio.timeout(_PROBE_CLEANUP_TIMEOUT_S):
+                await cleanup.aclose()
+        except TimeoutError:
+            pass  # Frist abgelaufen, das Schließen wartet nicht länger
+        except Exception:  # noqa: BLE001 - eine nicht geschlossene Probe gilt nicht
+            attrs = None
+        finally:
+            await _discard_probe(sftp, probe)
+    return getattr(attrs, "uid", None)
 
 
 async def _login_uid(sftp: Any) -> int | None:
@@ -312,23 +390,28 @@ async def _login_uid(sftp: Any) -> int | None:
     # SFTP nennt die eigene UID nicht, und der Startordner kann root gehören. Eine neue Datei gehört immer dem angemeldeten
     # Konto; gelesen wird am offenen Griff, damit ein Tausch des Namens nichts ändert. Befehle sind bei Dateiaufrufen
     # nicht freigegeben, `id -u` scheidet also aus.
-    places = ["/tmp"]  # nosec B108 - Probe mit Zufallsnamen, nur neu angelegt (xb)
+    places = ["/tmp"]  # nosec B108 - Probe mit Zufallsnamen und exklusiver Anlage
     with contextlib.suppress(Exception):
         places.append(str(await sftp.realpath(".")))
+    file_only_places = []
     for place in places:
-        probe = posixpath.join(place, f".nodvard-konto-{secrets.token_hex(6)}")
+        folder = posixpath.join(place, f".nodvard-konto-{secrets.token_hex(6)}")
         try:
-            f = await sftp.open(probe, "xb")
-        except Exception:  # noqa: BLE001, S112 - dort nicht beschreibbar oder der Name ist belegt
+            await _make_probe_folder(sftp, folder)
+        except Exception:  # noqa: BLE001 - auch wenn kein neuer Ordner möglich ist, kann eine Datei erlaubt sein
+            file_only_places.append(place)
             continue
+        probe = posixpath.join(folder, f"uid-{secrets.token_hex(6)}")
         try:
-            async with f:
-                attrs = await f.stat()
-        except Exception:  # noqa: BLE001 - nicht lesbar heißt unbekannt
-            attrs = None
+            uid = await _probe_file_uid(sftp, probe, private=True)
         finally:
-            await _discard(sftp, probe)
-        uid = getattr(attrs, "uid", None)
+            await _discard_probe_folder(sftp, folder)
+        if uid is not None:
+            return uid
+
+    for place in file_only_places:
+        probe = posixpath.join(place, f".nodvard-konto-uid-{secrets.token_hex(6)}")
+        uid = await _probe_file_uid(sftp, probe, private=False)
         if uid is not None:
             return uid
     return None
@@ -361,8 +444,19 @@ def _check_folder(
 _DRIVE = re.compile(r"[A-Za-z]:")
 
 
+def _check_path_separators(path: str, windows: bool) -> None:
+    if windows and "\\" in path:
+        raise _UnreadablePath("Windows-Pfade müssen Schrägstriche (/) als Trenner verwenden")
+
+
 async def _write_target(
-    sftp: Any, path: PurePosixPath, windows: bool = False, follow_last: bool = True
+    sftp: Any,
+    path: PurePosixPath,
+    windows: bool = False,
+    follow_last: bool = True,
+    *,
+    trusted_uids: tuple[frozenset[int], bool] | None = None,
+    traversed: set[str] | None = None,
 ) -> tuple[str, Any | None]:
     """Der vollständig aufgelöste Pfad, auf den geschrieben wird, Teil für Teil von `/` aus geprüft, mit den bei der
     Prüfung gelesenen Attributen des Ziels (`None`, wenn es fehlt). Mit `follow_last=False` bleibt ein Link als letzter
@@ -370,9 +464,12 @@ async def _write_target(
     # Der Zugang ist oft root, und SFTP kennt kein Öffnen relativ zu einem geprüften Ordner: Jeder Schreibzugriff löst den
     # Pfad neu auf. Darum muss jeder Ordner, durch den der Gang führt, vor dem Lesen seiner Einträge feststehen, also root
     # oder dem angemeldeten Konto gehören und für niemanden sonst austauschbar sein.
-    trusted, login_known = await _trusted_uids(sftp)
+    if trusted_uids is None:
+        trusted_uids = await _trusted_uids(sftp)
+    trusted, login_known = trusted_uids
     if not path.is_absolute():
         path = PurePosixPath(str(await sftp.realpath("."))) / path
+    _check_path_separators(str(path), windows)
     pending = list(reversed(path.parts[1:]))
     # OpenSSH für Windows meldet als `/` eine virtuelle Wurzel mit den Laufwerken (uid 0, Rechte 0o777), in der sich nichts
     # anlegen oder austauschen lässt. Nur auf Servern, die in Deck als Windows geführt sind, und nur für den Schritt von `/`
@@ -387,6 +484,9 @@ async def _write_target(
         if part in ("", ".", _FOLDER_REQUIRED):
             continue
         if part == "..":
+            # Erst der Zugriff auf „.“ im Ordner prüft das Suchrecht für den Durchgang.
+            if resolved != "/" and await _lstat_or_none(sftp, posixpath.join(resolved, ".")) is None:
+                raise _NotAFolder()
             resolved = posixpath.dirname(resolved)
             continue
         if windows and resolved == "/" and _DRIVE.fullmatch(part):
@@ -394,6 +494,8 @@ async def _write_target(
         else:
             shared = _check_folder(folders[resolved], trusted, login_known, windows, drive_path)
         candidate = posixpath.join(resolved, part)
+        if pending and traversed is not None:
+            traversed.add(candidate)
         attrs = await _lstat_or_none(sftp, candidate)
         if attrs is None:
             if _FOLDER_REQUIRED in pending:
@@ -418,8 +520,15 @@ async def _write_target(
             raise _UntrustedLink(login_known, windows)
         try:
             link = str(await sftp.readlink(candidate))
+        except (
+            TimeoutError, ConnectionError, asyncssh.DisconnectError, asyncssh.SFTPConnectionLost, asyncssh.SFTPNoConnection
+        ):
+            raise
         except Exception as exc:  # `realpath` spränge über weitere Links der Kette, ohne dass sie geprüft würden
             raise _UncheckableLink() from exc
+        _check_path_separators(link, windows)
+        if not windows and link.startswith("//"):
+            link = "/" + link.lstrip("/")
         if link.startswith("/"):
             resolved = "/"
         # `PurePosixPath` lässt ein abschließendes `/` oder `/.` fallen, das Ziel muss dann aber ein Ordner sein.
@@ -510,8 +619,7 @@ async def _write_in_place_from_copy(sftp: Any, target: str, stream: Any) -> None
 # SFTP-Statuscode „Zugriff verweigert“ (`SSH_FX_PERMISSION_DENIED`).
 _SFTP_PERMISSION_DENIED = 3
 
-# SFTP-Statuscode „Vorgang nicht unterstützt“ (`SSH_FX_OP_UNSUPPORTED`). Die Erweiterung kennt asyncssh nicht und erkennt den
-# Fall am Code der Ausnahme.
+# SFTP-Statuscode „Vorgang nicht unterstützt“ (`SSH_FX_OP_UNSUPPORTED`).
 _SFTP_OP_UNSUPPORTED = 8
 
 
@@ -643,12 +751,22 @@ class _SshFileSource:
 
     @staticmethod
     async def _target(
-        host: Any, sftp: Any, path: PurePosixPath, *, follow_last: bool = True
+        host: Any,
+        sftp: Any,
+        path: PurePosixPath,
+        *,
+        follow_last: bool = True,
+        trusted_uids: tuple[frozenset[int], bool] | None = None,
+        traversed: set[str] | None = None,
     ) -> tuple[str, Any | None]:
-        options: dict[str, bool] = {} if follow_last else {"follow_last": False}
-        if host.os_family == "windows":
-            options["windows"] = True
-        return await _write_target(sftp, path, **options)
+        return await _write_target(
+            sftp,
+            path,
+            windows=host.os_family == "windows",
+            follow_last=follow_last,
+            trusted_uids=trusted_uids,
+            traversed=traversed,
+        )
 
     async def open_write(self, path: PurePosixPath, stream, *, size: int | None = None) -> FileEntry:  # noqa: ANN001
         """Schreibt in eine temporäre Datei im Zielordner und ersetzt das Ziel erst, wenn alles fehlerfrei angekommen ist."""
@@ -751,11 +869,26 @@ class _SshFileSource:
                 await sftp.remove(str(path))
 
     async def rename(self, src: PurePosixPath, dst: PurePosixPath) -> FileEntry:
+        if not src.name:
+            raise _InvalidRenameSource("Der Quellpfad enthält keinen Namen.")
+        if src.name == "..":
+            raise _InvalidRenameSource("Der Quellpfad endet mit „..“.")
         host = await self._host()
         async with self._ctx.exec.sftp(host) as sftp:
-            target, _old = await self._target(host, sftp, dst, follow_last=False)
-            await sftp.rename(str(src), target)
-            return await _entry_after_rename(sftp, dst)
+            async with asyncio.timeout(_RENAME_CHECK_TIMEOUT_S):
+                trusted_uids = await _trusted_uids(sftp)
+                source, src_attrs = await self._target(host, sftp, src, follow_last=False, trusted_uids=trusted_uids)
+                if src_attrs is None:
+                    raise FileNotFoundError("Die Quelle zum Umbenennen fehlt.")
+                traversed: set[str] = set()
+                target, _old = await self._target(
+                    host, sftp, dst, follow_last=False, trusted_uids=trusted_uids, traversed=traversed
+                )
+            await sftp.rename(source, target)
+            # War die Quelle ein Zwischenstück des Zielpfads, kann dieser Pfad nach dem Verschieben fehlen.
+            if source != target and source in traversed:
+                dst = PurePosixPath(target)
+            return await _entry_after_rename(sftp, target, dst)
 
     async def _content_matches(self, sftp: Any, path: str, needle: str) -> bool:
         """Liest höchstens `_MAX_CONTENT_BYTES_PER_FILE` über die Sitzung von `search()`; `open_read()` öffnete eine neue."""

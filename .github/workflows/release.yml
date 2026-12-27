@@ -59,7 +59,7 @@ jobs:
           python -m pip install -c deploy/constraints.txt -e sdk/python -e backend
           python scripts/shield_echtdaten_pruefen.py --json --quelle debian
 
-  # Fedora, Ubuntu und RHEL sperren vor 0.16.3 nicht: Ubuntu und RHEL passen noch nicht in die Grenzen, Fedora
+  # Fedora, Ubuntu und RHEL sperren vor 0.16.4 nicht: RHEL passt noch nicht in die Grenzen, Fedora
   # braucht bei Bodhi länger als das Zeitlimit. Kein Job wartet auf diesen. Jede Quelle hat einen eigenen Schritt mit
   # eigener Zeitgrenze, der letzte Schritt meldet jede nicht erfolgreiche Quelle als Warnung, auch nach einem Abbruch.
   shield-echtdaten-hinweis:
@@ -118,9 +118,32 @@ jobs:
           python-version: "3.12"
       - name: Testumgebung installieren
         run: pip install -c deploy/constraints.txt -e sdk/python -e "backend[dev]"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
+        with:
+          node-version: "22"
+      - run: npm ci
+        working-directory: frontend
+      - name: Großmengen-Zeitmessung starten
+        shell: python
+        run: |
+          import os, time
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print(f"GROSSMENGEN_START={time.monotonic()}", file=env)
       - name: Großmengen im Backend prüfen
         timeout-minutes: 30
         run: python -m pytest -c backend/pyproject.toml --grossmengen backend/tests/grossmengen backend/tests/test_grossmengen_guard.py --junitxml=grossmengen.xml -q
+      - name: Großmengen im Frontend prüfen
+        timeout-minutes: 10
+        working-directory: frontend
+        run: npx vitest run -c vitest.grossmengen.config.ts
+      - name: Großmengen-Zeitgrenze prüfen
+        shell: python
+        run: |
+          import os, time
+          seconds = time.monotonic() - float(os.environ["GROSSMENGEN_START"])
+          print(f"Großmengen im Backend und Frontend zusammen: {seconds:.2f} s")
+          if seconds >= 300:
+              raise SystemExit("Die Großmengenprüfung muss unter fünf Minuten bleiben.")
       - name: Antwortzeiten aufbewahren
         if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
@@ -129,15 +152,6 @@ jobs:
           path: grossmengen.xml
           if-no-files-found: error
           overwrite: true
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
-        with:
-          node-version: "22"
-      - run: npm ci
-        working-directory: frontend
-      - name: Großmengen im Frontend prüfen
-        timeout-minutes: 10
-        working-directory: frontend
-        run: npx vitest run -c vitest.grossmengen.config.ts
 
   image:
     needs: [shield-echtdaten, grossmengen]

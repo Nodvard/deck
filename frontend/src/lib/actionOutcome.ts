@@ -12,7 +12,7 @@ export interface ActionOutcomeSource {
   /** `true`: dem Nutzer fehlen die Server-Rechte, Ausgabe und Fehlertext sind leer (api/v1/actions.py). */
   output_hidden?: boolean | null;
   result?: { success?: boolean; error?: string | null } | null;
-  gate_decision?: { rule?: string | null; detail?: string | null; user_reason?: string | null; dismiss_reason?: string | null } | null;
+  gate_decision?: { rule?: string | null; detail?: string | null; user_reason?: string | null; dismiss_reason?: string | null; command_field?: string | null } | null;
 }
 
 export type OutcomeTone = "success" | "error" | "pending" | "neutral";

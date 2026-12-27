@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from collections.abc import Iterator, Sequence
@@ -38,6 +39,7 @@ from . import deny_patterns, known_actors
 from .action_output import audit_result
 from .events import get_event_bus
 from .flap import check_and_record as _flap_check_and_record
+from .host_actions import provider_action_specs, undeclared_field
 
 logger = logging.getLogger("nodvard_deck.gate")
 
@@ -852,6 +854,26 @@ async def _legacy_host_action_conflict(session: AsyncSession, action: Action) ->
     return any(spec.action_type == action.action_type for spec in await provider.host_actions(host.provider_ref))
 
 
+async def _undeclared_host_action_field(session: AsyncSession, action: Action) -> str | None:
+    """Prüft Vorschläge der Server-Route gegen die heutige Aktionsart; ohne auffindbare Aktionsart `None`."""
+    if action.ext_id != "core" or action.host_id is None or not action.payload:
+        return None
+    host = await session.get(Host, action.host_id)
+    if host is None:
+        return None
+    from ..ext.runtime import get_extension_runtime
+
+    owner = action.gate_decision.get("executor_ext_id")
+    spec: ActionSpec | None = None
+    if host.provider_ext_id is not None and owner in (None, host.provider_ext_id):
+        await release_connection(session)
+        spec = next((s for s in await provider_action_specs(host) if s.action_type == action.action_type), None)
+    entry = get_extension_runtime().actions.get(action.action_type)
+    if spec is None and entry is not None and owner in (None, entry[0]):
+        spec = entry[1]
+    return undeclared_field(action.payload, spec) if spec is not None else None
+
+
 async def approve(
     session: AsyncSession, action_id: str, *, user_id: str, wait_s: float | None = None
 ) -> tuple[Action | None, bool]:
@@ -879,6 +901,13 @@ async def approve(
             denied = (
                 "host_action_owner_conflict",
                 "Für diesen älteren Vorschlag ist der Anbieter nicht eindeutig. Bitte die Aktion erneut vorschlagen.",
+            )
+        elif (unknown := await _undeclared_host_action_field(session, action)) is not None:
+            # Der Feldname kommt vom Vorschlagenden, der Satz geht an den Freigebenden.
+            shown = unknown if unknown.isprintable() else json.dumps(unknown)
+            denied = (
+                "host_action_undeclared_field",
+                f"Das Feld „{shown}“ ist für diese Aktion nicht vorgesehen. Bitte die Aktion erneut vorschlagen.",
             )
         else:
             command_field = action.gate_decision.get("command_field")

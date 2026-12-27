@@ -313,6 +313,124 @@ describe("ScriptsPage Ziel", () => {
 });
 
 describe("ScriptsPage neues Skript", () => {
+  it.each(["Speichern", "Auswählen"])("lässt bei leer nachgeladener Liste nach dem %s den Editor offen", async (step) => {
+    const fetch = mockFetch([]);
+    let saved = false;
+    let finishLoad!: (scripts: typeof SCRIPT[]) => void;
+    const reloaded = new Promise<typeof SCRIPT[]>((resolve) => { finishLoad = resolve; });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input.toString();
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/ext/scripts/scripts") && method === "GET") {
+        return new Response(JSON.stringify(saved ? await reloaded : [SCRIPT]), { status: 200 });
+      }
+      if (url.includes("/ext/scripts/scripts/") && method === "PUT") {
+        saved = true;
+        return new Response(JSON.stringify({ ...SCRIPT, ...JSON.parse(init?.body as string), id: "aufraeumen" }), { status: 200 });
+      }
+      return fetch(input, init);
+    }));
+    render(<ScriptsPage />);
+    await screen.findByRole("button", { name: /Uptime/ });
+    fireEvent.click(screen.getByRole("button", { name: "Neues Skript" }));
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Aufräumen" } });
+    fireEvent.change(screen.getByLabelText("Ziel-Art"), { target: { value: "all" } });
+    fireEvent.click(screen.getByRole("button", { name: "Speichern" }));
+    await screen.findByText("Gespeichert.");
+    if (step === "Auswählen") {
+      fireEvent.click(screen.getByRole("button", { name: "Neues Skript" }));
+      fireEvent.click(screen.getByRole("button", { name: /Uptime/ }));
+    }
+    await act(async () => { finishLoad([]); });
+
+    expect(await screen.findByText("Noch keine Skripte.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Erstes Skript anlegen" })).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Kennung")).toBeDisabled();
+    expect(screen.getByLabelText("Name")).toHaveValue(step === "Auswählen" ? "Uptime" : "Aufräumen");
+  });
+
+  it("zeigt nach dem Löschen des letzten Skripts wieder den Leerzustand", async () => {
+    const fetch = mockFetch([]);
+    let deleted = false;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/v1/ext/scripts/scripts/uptime" && method === "DELETE") {
+        deleted = true;
+        return new Response(null, { status: 204 });
+      }
+      if (deleted && url === "/api/v1/ext/scripts/scripts" && method === "GET") {
+        return new Response("[]", { status: 200 });
+      }
+      return fetch(input, init);
+    }));
+    render(<ScriptsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: /Uptime/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Löschen" }));
+
+    await screen.findByText("Noch keine Skripte");
+    expect(screen.queryByLabelText("Skript-Inhalt")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Erstes Skript anlegen" }));
+    expect(screen.getByLabelText("Name")).toHaveValue("");
+  });
+
+  it.each([
+    ["Neues Skript", null],
+    ["Neues Skript", "h-pi"],
+    ["Erstes Skript anlegen", null],
+    ["Erstes Skript anlegen", "h-pi"],
+  ])("öffnet mit „%s“ bei leerer Liste den Editor (Server: %s)", async (button, host) => {
+    window.history.replaceState({}, "", `/ext/scripts/scripts${host ? `?host=${host}` : ""}`);
+    try {
+      const calls: { url: string; method: string }[] = [];
+      const fetch = mockFetch(calls);
+      const scripts: typeof SCRIPT[] = [];
+      vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = input.toString();
+        const method = init?.method ?? "GET";
+        if (url.endsWith("/ext/scripts/scripts") && method === "GET") {
+          calls.push({ url, method });
+          return new Response(JSON.stringify(scripts), { status: 200 });
+        }
+        if (url.includes("/ext/scripts/scripts/uptime") && method === "PUT") {
+          calls.push({ url, method });
+          scripts.splice(0, scripts.length, { ...SCRIPT, ...JSON.parse(init?.body as string) });
+          return new Response(JSON.stringify(scripts[0]), { status: 200 });
+        }
+        return fetch(input, init);
+      }));
+      render(<ScriptsPage />);
+      await screen.findByText("Noch keine Skripte");
+      expect(screen.queryByLabelText("Skript-Inhalt")).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: button }));
+      expect(screen.getByLabelText("Name")).toHaveValue("");
+      expect(screen.getByLabelText("Kennung")).toHaveValue("");
+      expect(screen.getByLabelText("Skript-Inhalt")).toHaveValue("#!/bin/sh\n");
+      expect(screen.getByLabelText("Ziel-Art")).toHaveValue("host");
+      expect(screen.getByLabelText("Server")).toHaveValue(host ?? "");
+      expect(calls.filter((c) => c.method !== "GET")).toEqual([]);
+
+      fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Uptime" } });
+      fireEvent.change(screen.getByLabelText("Skript-Inhalt"), { target: { value: "uptime\n" } });
+      await screen.findByRole("option", { name: "Raspberry Pi" });
+      if (!host) fireEvent.change(screen.getByLabelText("Server"), { target: { value: "h-pi" } });
+      fireEvent.click(screen.getByRole("button", { name: "Speichern" }));
+      await screen.findByText("Gespeichert.");
+      fireEvent.click(await screen.findByRole("button", { name: /Uptime/ }));
+      expect(screen.getByLabelText("Kennung")).toBeDisabled();
+      fireEvent.change(screen.getByLabelText("Skript-Inhalt"), { target: { value: "uptime -p\n" } });
+      fireEvent.click(screen.getByRole("button", { name: "Speichern" }));
+      await waitFor(() => expect(calls.filter((c) => c.method === "PUT").map((c) => c.url)).toEqual([
+        "/api/v1/ext/scripts/scripts/uptime?create=true",
+        "/api/v1/ext/scripts/scripts/uptime",
+      ]));
+      expect(scripts[0].content).toBe("uptime -p\n");
+    } finally {
+      window.history.replaceState({}, "", "/");
+    }
+  });
+
   it("überschreibt kein bestehendes Skript mit gleicher Kennung", async () => {
     const calls: { url: string; method: string }[] = [];
     vi.stubGlobal("fetch", mockFetch(calls));
@@ -332,8 +450,11 @@ describe("ScriptsPage neues Skript", () => {
     const calls: { url: string; method: string }[] = [];
     vi.stubGlobal("fetch", mockFetch(calls));
     render(<ScriptsPage />);
-    await screen.findByText("Uptime");
+    fireEvent.click(await screen.findByRole("button", { name: /Uptime/ }));
+    expect(screen.getByLabelText("Kennung")).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: /Neues Skript/ }));
+    expect(screen.getByLabelText("Name")).toHaveValue("");
+    expect(screen.getByLabelText("Kennung")).not.toBeDisabled();
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Aufräumen" } });
     fireEvent.change(screen.getByLabelText("Ziel-Art"), { target: { value: "all" } });
     fireEvent.click(screen.getByRole("button", { name: "Speichern" }));

@@ -912,6 +912,7 @@ function ScriptsPage() {
   const [selectedId, setSelectedId] = useState3(null);
   const [draft, setDraft] = useState3(() => emptyDraft(hostFilter));
   const [isNew, setIsNew] = useState3(true);
+  const [editorOpen, setEditorOpen] = useState3(false);
   const [idTouched, setIdTouched] = useState3(false);
   const [busy, setBusy] = useState3(false);
   const runSeq = useRef2(0);
@@ -919,6 +920,7 @@ function ScriptsPage() {
     runSeq.current += 1;
   }, []);
   const unmountSignal = useUnmountSignal();
+  const loadSeq = useRef2(0);
   const [message, setMessage] = useState3(null);
   const [runs, setRuns] = useState3(NOTHING);
   const [executions, setExecutions] = useState3(NOTHING);
@@ -953,6 +955,7 @@ function ScriptsPage() {
     show(job ? await listed(fetchJson(`/jobs/${job.id}/runs?limit=10`)) : NOTHING);
   }, []);
   const load = useCallback2(() => {
+    const seq = ++loadSeq.current;
     setError(null);
     Promise.all([
       fetchJson("/ext/scripts/scripts"),
@@ -962,10 +965,13 @@ function ScriptsPage() {
         (err) => ({ list: [], error: errorMessage(err) })
       )
     ]).then(([s, j]) => {
+      if (loadSeq.current !== seq) return;
       setScripts(s);
       setJobs(j.list);
       setJobsError(j.error);
-    }).catch((err) => setError(errorMessage(err)));
+    }).catch((err) => {
+      if (loadSeq.current === seq) setError(errorMessage(err));
+    });
   }, []);
   const loadTargets = useCallback2(() => {
     setTargetsError(null);
@@ -981,6 +987,7 @@ function ScriptsPage() {
     setSelectedId(script.id);
     setDraft(script);
     setIsNew(false);
+    setEditorOpen(false);
     setMessage(null);
     runSeq.current += 1;
     if (shownId.current !== script.id) {
@@ -993,7 +1000,7 @@ function ScriptsPage() {
     loadExecutions(script.id);
     loadHistory(script.id);
   }
-  function selectNew() {
+  function resetDraft() {
     setSelectedId(null);
     setDraft(emptyDraft(hostFilter));
     setIsNew(true);
@@ -1004,6 +1011,10 @@ function ScriptsPage() {
     setRuns(NOTHING);
     setExecutions(NOTHING);
     setHistory(NOTHING);
+  }
+  function selectNew() {
+    resetDraft();
+    setEditorOpen(true);
   }
   async function save() {
     if (!draft.id.trim()) {
@@ -1019,7 +1030,7 @@ function ScriptsPage() {
     runSeq.current += 1;
     const seq = runSeq.current;
     try {
-      const res = await authedFetch(`/ext/scripts/scripts/${draft.id}${isNew ? "?create=true" : ""}`, {
+      const saved = await fetchJson(`/ext/scripts/scripts/${draft.id}${isNew ? "?create=true" : ""}`, {
         method: "PUT",
         body: JSON.stringify({
           name: draft.name || draft.id,
@@ -1031,25 +1042,25 @@ function ScriptsPage() {
           enabled: draft.enabled
         })
       });
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(errorFromBody(body, res.status));
-      if (runSeq.current !== seq) {
-        load();
-        return;
-      }
+      setScripts((prev) => {
+        const list = prev ?? [];
+        return list.some((s) => s.id === saved.id) ? list.map((s) => s.id === saved.id ? saved : s) : [...list, saved];
+      });
+      load();
+      if (runSeq.current !== seq) return;
       setDraft((prev) => ({
         ...prev,
-        fingerprint: body.fingerprint,
-        standing_approval: body.standing_approval ?? null,
-        standing_preview: body.standing_preview ?? null,
-        targets_fingerprint: body.targets_fingerprint ?? null
+        fingerprint: saved.fingerprint,
+        standing_approval: saved.standing_approval ?? null,
+        standing_preview: saved.standing_preview ?? null,
+        targets_fingerprint: saved.targets_fingerprint ?? null
       }));
       setMessage({ kind: "ok", text: "Gespeichert." });
       setIsNew(false);
+      setEditorOpen(false);
       setSelectedId(draft.id);
       shownId.current = draft.id;
       loadHistory(draft.id);
-      load();
     } catch (err) {
       setMessage({ kind: "error", text: `Fehler: ${err instanceof Error ? err.message : String(err)}` });
     } finally {
@@ -1064,7 +1075,11 @@ function ScriptsPage() {
     try {
       const res = await authedFetch(`/ext/scripts/scripts/${selectedId}`, { method: "DELETE" });
       if (!res.ok && res.status !== 204) throw new Error(errorFromBody(await res.json().catch(() => ({})), res.status));
-      selectNew();
+      setScripts((prev) => prev?.filter((s) => s.id !== selectedId) ?? null);
+      if (shownId.current === selectedId) {
+        resetDraft();
+        setEditorOpen(false);
+      }
       load();
     } catch (err) {
       setMessage({ kind: "error", text: `Fehler: ${err instanceof Error ? err.message : String(err)}` });
@@ -1082,6 +1097,10 @@ function ScriptsPage() {
       );
     } catch {
     }
+  }
+  function updateStandingInList(scriptId, approval) {
+    setScripts((prev) => prev?.map((s) => s.id === scriptId ? { ...s, standing_approval: approval } : s) ?? null);
+    load();
   }
   async function grantStanding() {
     if (!selectedId) return;
@@ -1101,9 +1120,11 @@ function ScriptsPage() {
       const body = await res.json().catch(() => ({}));
       if (res.status === 409) void refreshPreview(selectedId);
       if (!res.ok) throw new Error(errorFromBody(body, res.status));
-      setDraft((prev) => ({ ...prev, standing_approval: body.standing_approval ?? null }));
+      const approval = body.standing_approval ?? null;
+      updateStandingInList(selectedId, approval);
+      if (shownId.current !== selectedId) return;
+      setDraft((prev) => ({ ...prev, standing_approval: approval }));
       setMessage({ kind: "ok", text: "Dauerfreigabe erteilt \u2013 die geplanten L\xE4ufe brauchen keinen Klick mehr." });
-      load();
     } catch (err) {
       setMessage({ kind: "error", text: `Fehler: ${err instanceof Error ? err.message : String(err)}` });
     } finally {
@@ -1120,9 +1141,10 @@ function ScriptsPage() {
         const body = await res.json().catch(() => ({}));
         throw new Error(errorFromBody(body, res.status));
       }
+      updateStandingInList(selectedId, null);
+      if (shownId.current !== selectedId) return;
       setDraft((prev) => ({ ...prev, standing_approval: null }));
       setMessage({ kind: "ok", text: "Freigabe zur\xFCckgezogen \u2013 geplante L\xE4ufe warten wieder auf deine Freigabe." });
-      load();
     } catch (err) {
       setMessage({ kind: "error", text: `Fehler: ${err instanceof Error ? err.message : String(err)}` });
     } finally {
@@ -1192,7 +1214,7 @@ function ScriptsPage() {
   const savedScript = scripts?.find((s) => s.id === selectedId) ?? null;
   const dirty = savedScript ? approvalRelevant(savedScript) !== approvalRelevant(draft) : true;
   const missingTarget = targetHint(draft.target);
-  const showEditor = !isNew || selectedId !== null || (scripts?.length ?? 0) > 0 || draft.id !== "" || draft.name !== "";
+  const showEditor = editorOpen || selectedId !== null || (scripts?.length ?? 0) > 0;
   return /* @__PURE__ */ jsxs4(
     Page,
     {
@@ -1243,7 +1265,7 @@ function ScriptsPage() {
                 icon: "code",
                 title: "Noch keine Skripte",
                 text: "Lege z. B. ein Update-, Aufr\xE4um- oder Pr\xFCfskript an und starte es per Klick auf einem oder allen Servern \u2013 oder plane es: Dann erscheint jeder Lauf zur Freigabe unter \u201EAktionen\u201C.",
-                action: /* @__PURE__ */ jsxs4(Button, { variant: "primary", onClick: () => setDraft({ ...emptyDraft(hostFilter), name: "Neues Skript", id: "neues-skript" }), children: [
+                action: /* @__PURE__ */ jsxs4(Button, { variant: "primary", onClick: selectNew, children: [
                   /* @__PURE__ */ jsx4(Icon, { name: "plus", size: 14 }),
                   " Erstes Skript anlegen"
                 ] })

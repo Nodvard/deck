@@ -223,7 +223,7 @@ def _matches_port(container: dict[str, Any], target: str, port: int) -> bool:
     bindings = container.get("loopback_ports") or {}
     if target == "localhost":
         return any(port in ports for ports in bindings.values())
-    return port in bindings.get("127.0.0.1" if target == "0.0.0.0" else target, [])
+    return port in bindings.get("127.0.0.1" if target == "0.0.0.0" else target, [])  # nosec B104 - Vergleichswert, kein Lauschen
 
 
 def check_proxy_host(
@@ -267,11 +267,19 @@ def check_proxy_host(
         found = [(server, c) for c in server.containers if _matches_port(c, target, port)]
         running = [(h, c) for h, c in found if str(c.get("state") or "").lower() == RUNNING]
         if len(running) == 1:
-            found = running  # alte gestoppte Container mit derselben Port-Zuordnung sind häufig und zählen nicht mit
-        if len(found) == 1:
-            return _container_result(*found[0])
+            return _container_result(*running[0])
         if len(found) > 1:
             return _result("ambiguous", "neutral", f"Mehrere Container belegen Port {port}: {_names(found)}. Nicht eindeutig.", host=server)
+        if found and str(found[0][1].get("state") or "").lower() not in STOPPED_STATES:
+            return _container_result(*found[0])
+        if any(c.get("ports_unknown") for c in server.containers):
+            return _result(
+                "unknown", "warn",
+                f"Auf {server.name} fehlen Portangaben. Ob ein Container Port {port} belegt, ließ sich nicht prüfen.",
+                host=server,
+            )
+        if found:
+            return _container_result(*found[0])
         return _result(
             "unknown", "neutral",
             f"Auf {server.name} belegt kein Container den Port {port}. Vielleicht ein Dienst außerhalb von Docker.",

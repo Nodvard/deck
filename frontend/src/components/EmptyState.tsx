@@ -50,7 +50,7 @@ export function ButtonLink({
   return (
     <Link
       to={to}
-      className={`inline-flex items-center justify-center gap-1.5 rounded-lg font-medium transition ${
+      className={`touch-target inline-flex items-center justify-center gap-1.5 rounded-lg font-medium transition ${
         small ? "px-2.5 py-1 text-xs" : "px-3 py-1.5 text-sm"
       } ${LINK_STYLES[variant]}`}
     >

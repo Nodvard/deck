@@ -384,3 +384,25 @@ input:-webkit-autofill:focus {
   left: 0;
 }
 .clipboard-copy-field { position: fixed; top: 0; left: -9999px; opacity: 0; }
+
+@media (max-width: 767px) {
+  :where(main, .login-page, [role="dialog"]) :where(p, td, th, label, input, select, textarea, button, a, .text-xs, .text-sm, [class*="text-[1"]) {
+    overflow-wrap: break-word;
+  }
+  :where(main, .login-page, [role="dialog"]) .text-xs { font-size: max(15px, 0.75rem); }
+  :where(main, .login-page, [role="dialog"]) .text-sm { font-size: max(15px, 0.875rem); }
+  :where(main, .login-page, [role="dialog"]) :is(
+    [class~="text-[10px]"], [class~="text-[11px]"], [class~="text-[12px]"], [class~="text-[13px]"], [class~="text-[14px]"]
+  ) {
+    font-size: 15px;
+  }
+  #login-password { padding-right: calc(44px + 0.75rem); }
+  .app-header > button, #hauptmenue > button,
+  :is(main, .login-page, [role="dialog"]) :is(button, a.touch-target, select, input:not([type="checkbox"]):not([type="radio"]), textarea, label:has(input[type="checkbox"]), label:has(input[type="radio"])) {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .console-page { min-width: 0; }
+  .console-page [data-testid="console-screen"] { position: relative; overflow: hidden; }
+  .console-page [data-testid="console-screen"] > div { position: absolute; inset: 0; }
+}

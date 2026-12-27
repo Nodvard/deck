@@ -194,6 +194,37 @@ gehören ebenfalls zum Pflichtlauf. Die Zeiten der Backend-Anfragen werden in `g
 Die übrigen Routen oben bleiben Bestandteil des Inventar-Wächters. Dieser Pflichtlauf ersetzt keine eigenen
 Verhaltenstests für Gameserver, Synology oder weitere Listenrouten.
 
+## Pentest-Server
+
+`grossmengen/test_pentest_server.py` und `frontend/grossmengen/pentest-server.release.tsx` gehören durch
+die bestehenden Verzeichnisaufrufe zum Pflichtlauf. Die Tests bilden den Kali-Server `kali-test`
+mit künstlichen Werkzeugfunden nach. Es werden keine Pentest-Werkzeuge oder echten Server gestartet.
+
+Der Backendtest verarbeitet 1.253 Fundzeilen über den regulären Parser, Scanablauf, SQLite und die Fundrouten.
+1.250 Pfade liegen unter `/usr/share/exploitdb-bin-sploits`, drei Kontrollpfade außerhalb, darunter ein ähnlich
+benannter Nachbarordner. Der Tiefenscan endet mit der Zeitlimit-Marke statt einer Endmarke. Alle Funde bleiben
+offen und nennen den Abbruchgrund. Die selbst auf den Werkzeugordner gekürzte Ausnahme meldet null geschlossene
+und 1.250 ungeprüfte Funde. Ein Quarantänefehler wegen fehlenden Speicherplatzes bleibt am Fund sichtbar.
+Die Übersicht erkennt Kali und unterscheidet den Server von einem Debian-Kontrollserver. Die Echtzeit-Route
+wertet die nachgebildete Eignungsprüfung aus. Der Aktionsausführer erhält den daraus erzeugten Vorschlag.
+Beide Tiefenscans starten über die Scanroute. Vor dem Nachscan entfernt der Test die Ausnahme über die
+Einstellungsroute und schaltet die automatische Quarantäne aus. Der Nachscan bestätigt dieselben Fundkennungen.
+Nach Wiederherstellen der Ausnahme werden nur die Werkzeugfunde geschlossen. Die Kontrollpfade bleiben offen.
+Weitere Fälle prüfen, ob Zeitlimit-Hinweise die Einstellung des Tiefenscans, Schnellscans oder die Ordnerwahl nennen.
+
+Das Frontend bedient denselben Ablauf mit 205 Funden auf zwei Seiten. Es prüft Bestätigungen, gekürzten Pfad,
+Abbruchhilfe, Ergebnis mit Begründung, freigegebene Wächter-Aktion und erneutes Nachladen aller Fundseiten.
+Der Verlauf zeigt den laufenden Nachscan und lädt dessen Ergebnis automatisch nach. Für die zweite Fundseite
+muss die Oberfläche die zuvor gelieferte Seitenmarke mitsenden. Das Backend prüft beide Fundrouten, darunter
+`/api/v1/ext/shield/defender/findings-page` mit Aktivfilter, Seitenmarke und Revision.
+Der Backendablauf ist auf 120 Sekunden begrenzt, der Frontendablauf auf 60 Sekunden. Die Stundenfrist des
+Tiefenscans wird durch eine Ausgabe ausgelöst. Die Backenddauer steht als Eigenschaft in `grossmengen.xml`.
+Im Release müssen alle Großmengentests zusammen unter fünf Minuten bleiben. Die Zeit läuft direkt vor dem
+Backend-Testschritt an und endet direkt nach dem Frontend-Testschritt. Installation und Hochladen des
+Berichts liegen außerhalb der Messung. Ab 300 Sekunden scheitert der Job vor dem Bau der Images.
+
+Die [Prüfanleitung](PENTEST-SERVER.md) beschreibt den lokalen Lauf.
+
 ## Große Dateibestände und Deck-Sicherungen
 
 Die Oberflächentests durchlaufen 100.000 Dateien und Suchtreffer in Seiten. Die Zielordnerwahl erreicht einen Ordner hinter 100.000 Dateien. Der Dokumenteingang liest 200 Seiten mit je 500 Einträgen. Als wartend zählt er die Dateien, die im Lauf noch nicht versucht wurden. Ein wiederholter Cursor gilt als unvollständiger Abruf.

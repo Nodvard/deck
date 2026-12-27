@@ -30,6 +30,7 @@
   "include": [
     "*/frontend/src/**/*.ts",
     "*/frontend/src/**/*.tsx",
+    "../frontend/grossmengen/pentest-server.release.tsx",
     "../frontend/src/global.d.ts",
     "../frontend/src/test/setup.ts"
   ]

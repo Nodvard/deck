@@ -10,6 +10,38 @@ shown inside Nodvard Deck under *Settings → About Nodvard Deck*. This file is 
 
 ## [Unreleased]
 
+## [0.16.3] – 2026-12-27
+
+A bug fix release without new features. Shield's CVE matching now reads the current security data for Ubuntu completely. The file manager, the live log of bots, the Actions page, addresses with invalid IDs, signing out and the update helper get security fixes. If you use the update helper, renew it by hand after the update.
+
+### Security
+
+- Renaming over SFTP also checks the source path and stops at foreign links, replaceable entries or missing access rights for a folder on the way. Empty source paths and a single dot are rejected. For checked paths on Windows servers, the forward slash is the only path separator.
+- The live log of bots redacts secret values even with interrupted colour codes and with control characters or square brackets inside the secret value.
+- The Actions page shows the target and all details of every action before approval, also when approving several at once. Deck rejects actions for a server with fields that are not intended.
+- Addresses with an invalid server or extension ID show the not found page without sending a request. The server status page only takes valid server IDs from the address and shows the not found page instead of the server chosen last.
+- Signing out usually also ends the session on the server when two tabs signed in at almost the same time. The displaced second session still stays open until it expires, and so can your own after a sign-out within about a second or with three sign-ins at once.
+- The update helper gets the current Debian security updates for its system packages. It does not renew itself: take the `image:` line from this version's `compose.standalone-mit-helfer.yml` and run `docker compose up -d updater` (see `deploy/README.md`).
+
+### Fixed
+
+- Shield's CVE matching for Ubuntu reads the complete security archive through a small shared index, reports only vulnerabilities with an available update as for Debian, and shows Ubuntu releases that only get fixes through Ubuntu Pro as not supported.
+- Long CVE lists show the 100 most severe findings first, also again after a new check. Per source package, Shield lists at most 100 findings and counts the rest, and the weekly report gives the total number of CVE findings.
+- A short server restart no longer reports that Fail2ban is not running, and the notice resolves itself once Fail2ban runs again.
+- Excluding a folder in Shield now explains correctly that owners and write permissions below it are still checked.
+- The connection test of Nodvard AI recognises models that think before they answer and no longer shows Nodvard AI as unreachable for them.
+- The file manager limits the path check when renaming, reports missing sources, timeouts and lost connections clearly, cleans up probe folders reliably and reports the real target when a link is moved into the folder it points to.
+- The VM console keeps the size chosen when connecting and adapts when a narrow screen is rotated. On narrow screens, the overview shows loading states and errors in the tiles, and small text and tap targets are larger.
+- The history of a Proxmox guest says when fetching it from Proxmox failed instead of showing the shorter history as a complete one.
+- While signing in, user name and password are locked. After a rejection or too many wrong two-factor codes the password field is empty, and after a lost connection you can retry without typing it again.
+- If Deck blocks an action only at approval, the reason is shown.
+- The ping check reports an outage only when none of the addresses of a server name answers, and on Linux a socket error after an answer no longer causes a false packet loss alarm.
+- The container list reads up to four Docker servers at the same time and no longer loses the ports of stopped containers when single servers answer slowly. On stack updates, the box to back up volumes first stays ticked and blocks the update until the backup is possible.
+- The container list gives the time for port queries to the servers that need them and marks containers with missing port details, and the address check of Nginx Proxy Manager points this out. With all offered services selected, checking a stack update again also shows newly found updates without selecting them.
+- “Neues Skript” (new script) opens the editor even when the list is empty, and the list shows changes right away.
+- Nginx Proxy Manager: after a certificate is replaced by one with the same expiry date, the warning period follows the new certificate.
+- The live log of bots no longer cuts lines with many replacement characters or control sequences short.
+
 ## [0.16.2] – 2026-12-23
 
 A security release without new features. Signing in from a browser now consists of two parts: the sign-in cookie

@@ -45,6 +45,7 @@ interface ServiceEntry {
   compose_project?: string | null;
   state: string;
   status: string;
+  ports_unknown?: boolean;
   tone: string;
   url: string | null;
   /** Von Nodvard Deck erkannte Adresse; `url` ist die eigene, wenn `url_custom`. */
@@ -1189,6 +1190,7 @@ function ContainerList({ tabs }: { tabs: ReactNode }): JSX.Element {
                       </td>
                       <td role="cell" className="px-2 py-1.5 break-words opacity-70 max-xl:min-w-0 max-xl:flex-1 max-xl:px-0 max-xl:py-0 max-xl:text-xs" title={s.status !== statusText(s.status) ? s.status : undefined}>
                         {statusText(s.status)}
+                        {s.ports_unknown && <span className="block text-amber-300">Ports unbekannt</span>}
                         {restarts[s.id] > 0 && (
                           <span className={`ml-1 whitespace-nowrap ${restartsAreAProblem(restarts[s.id], s.status) ? "text-amber-300" : ""}`}
                             data-testid={`restarts-${s.id}`} title="So oft hat Docker den Container nach seinem Ende von selbst wieder gestartet.">

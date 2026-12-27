@@ -23,6 +23,8 @@ import { ServiceWatch } from "./ServiceWatch";
 import { AlarmRules } from "./AlarmRules";
 import { fetchSystem, SystemQueryError } from "./systemQuery";
 
+const HOST_ID = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
 interface HostOut {
   id: string;
   name: string;
@@ -281,7 +283,14 @@ export function SystemPage(): JSX.Element {
   // Der gewählte Server steht in der Adresszeile (`?host=`) und folgt ihr (location.ts): ein Link von der Server-Seite
   // wirkt auch auf die schon offene Seite, nachdem man hier umgeschaltet hat.
   const [urlParams, updateUrl] = useUrlParams();
-  const hostId = urlParams.get("host") || null;
+  const hostId = urlParams.get("host");
+  if (hostId !== null && !HOST_ID.test(hostId)) {
+    return <EmptyState icon="search" title="Seite nicht gefunden" />;
+  }
+  return <SystemView hostId={hostId} onSelect={(id) => updateUrl({ host: id })} />;
+}
+
+function SystemView({ hostId, onSelect }: { hostId: string | null; onSelect: (id: string) => void }): JSX.Element {
   // `null`: noch nicht geladen, sonst gäbe es kurz den Leerzustand „kein Server“.
   const [hosts, setHosts] = useState<HostOut[] | null>(null);
   // Serverliste nicht abrufbar: nicht "Noch kein Linux-Server" zeigen, sondern den Grund.
@@ -445,7 +454,7 @@ export function SystemPage(): JSX.Element {
       )}
       {(hosts === null || hosts.length > 0) && (
         <div className="mb-4">
-          <HostPicker hosts={tiles} value={hostId} onChange={(id) => updateUrl({ host: id })} storageKey="system" />
+          <HostPicker hosts={tiles} value={hostId} onChange={onSelect} storageKey="system" />
         </div>
       )}
       {!hostId && hosts !== null && hosts.length === 0 && !hostsError && (

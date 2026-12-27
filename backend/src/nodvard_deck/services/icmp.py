@@ -16,11 +16,21 @@ import sys
 from enum import Enum
 
 PACKETS = 3
+MAX_PARALLEL = 10  # Einzelne Adressmessungen über alle Server hinweg.
+ADDRESS_BUDGET_S = 20
+
+_slots: tuple[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None
 
 
 class PingError(Enum):
     UNRESOLVED = 1.0
     TIMEOUT = 2.0
+
+
+class _Route(Enum):
+    """Der Deck-Rechner hat schon beim Verbinden keine Route zur Adresse, gemessen wurde also nichts."""
+
+    MISSING = 0
 
 
 type ProbeResult = float | PingError | None
@@ -34,19 +44,21 @@ def _packet(kind: int, sequence: int, payload: bytes) -> bytes:
     return packet[:2] + struct.pack("!H", (~total) & 0xFFFF) + packet[4:]
 
 
-async def _datagram(family: int, address: tuple) -> float | None:
+async def _datagram(family: int, address: tuple) -> float | _Route | None:
     protocol = socket.IPPROTO_ICMP if family == socket.AF_INET else socket.IPPROTO_ICMPV6
     kind, reply = (8, 0) if family == socket.AF_INET else (128, 129)
     loop = asyncio.get_running_loop()
-    received = 0
+    measured = received = 0
     try:
         with socket.socket(family, socket.SOCK_DGRAM, protocol) as sock:
             sock.setblocking(False)
             await loop.sock_connect(sock, address)
             for sequence in range(PACKETS):
                 payload = secrets.token_bytes(8)
+                sent = False
                 try:
                     await loop.sock_sendall(sock, _packet(kind, sequence, payload))
+                    sent = True
                     async with asyncio.timeout(1):
                         while True:
                             answer = await loop.sock_recv(sock, 1024)
@@ -59,29 +71,33 @@ async def _datagram(family: int, address: tuple) -> float | None:
                     pass
                 except OSError as exc:
                     if exc.errno not in (errno.ECONNREFUSED, errno.ENETUNREACH, errno.EHOSTUNREACH):
+                        if received:
+                            break
                         raise
-        return round(100 * (PACKETS - received) / PACKETS, 1)
+                if sent:
+                    measured += 1
+        if not measured:
+            return 100.0
+        return round(100 * (measured - received) / measured, 1)
     except PermissionError:
         return None
     except OSError as exc:
-        if exc.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH):
+        if exc.errno == errno.ENETUNREACH:
+            return _Route.MISSING
+        if exc.errno == errno.EHOSTUNREACH:
             return 100.0
         return None
 
 
-async def probe(address: str) -> ProbeResult:
+async def _measure(family: int, endpoint: tuple) -> ProbeResult | _Route:
     process = None
     try:
-        addresses = await asyncio.wait_for(
-            asyncio.get_running_loop().getaddrinfo(address, None, type=socket.SOCK_DGRAM), timeout=3,
-        )
         if sys.platform == "linux":
-            family, _, _, _, endpoint = addresses[0]
             return await _datagram(family, endpoint)
         executable = shutil.which("ping")
         if executable is None:
             return None
-        target = str(ipaddress.ip_address(addresses[0][4][0]))
+        target = str(ipaddress.ip_address(endpoint[0]))
         if sys.platform == "win32":
             if ":" in target:
                 return None
@@ -106,8 +122,6 @@ async def probe(address: str) -> ProbeResult:
         if match and int(match[1]) == PACKETS and 0 <= int(match[2]) <= PACKETS:
             return round(100 * (PACKETS - int(match[2])) / PACKETS, 1)
         return None
-    except socket.gaierror:
-        return PingError.UNRESOLVED
     except TimeoutError:
         return PingError.TIMEOUT
     except (OSError, ValueError):
@@ -117,3 +131,79 @@ async def probe(address: str) -> ProbeResult:
             with contextlib.suppress(ProcessLookupError):
                 process.kill()
             await process.communicate()
+
+
+def _semaphore() -> asyncio.Semaphore:
+    global _slots
+    loop = asyncio.get_running_loop()
+    if _slots is None or _slots[0] is not loop:
+        _slots = (loop, asyncio.Semaphore(MAX_PARALLEL))
+    return _slots[1]
+
+
+def _answered(result: ProbeResult | _Route) -> bool:
+    return isinstance(result, float) and result < 100
+
+
+async def _resolve(address: str) -> list[tuple[int, tuple]] | PingError | None:
+    try:
+        found = await asyncio.wait_for(
+            asyncio.get_running_loop().getaddrinfo(address, None, type=socket.SOCK_DGRAM), timeout=3,
+        )
+    except socket.gaierror:
+        return PingError.UNRESOLVED
+    except TimeoutError:
+        return PingError.TIMEOUT
+    except (OSError, ValueError):
+        return None
+    if not found:
+        return PingError.UNRESOLVED
+    return list(dict.fromkeys((family, endpoint) for family, _, _, _, endpoint in found))
+
+
+async def probe(address: str) -> ProbeResult:
+    """Paketverlust in Prozent. Ein Name mit mehreren Adressen gilt erst als stumm, wenn keine davon antwortet."""
+    slots = _semaphore()
+    async with slots:
+        addresses = await _resolve(address)
+        if not isinstance(addresses, list):
+            return addresses
+        first, *others = addresses
+        result = await _measure(*first)
+    if _answered(result) or not others:
+        return 100.0 if result is _Route.MISSING else result
+
+    results = [result]
+    remaining = iter(others)
+
+    async def measure_next() -> ProbeResult | _Route:
+        for endpoint in remaining:
+            async with slots:
+                loss = await _measure(*endpoint)
+            if _answered(loss):
+                return loss
+            results.append(loss)
+        return None
+
+    # Jeder Server reiht höchstens zwei Folgemessungen gleichzeitig ein.
+    tasks = [asyncio.create_task(measure_next()) for _ in range(min(2, len(others)))]
+    try:
+        for finished in asyncio.as_completed(tasks, timeout=ADDRESS_BUDGET_S):
+            loss = await finished
+            if _answered(loss):
+                return loss
+    except TimeoutError:
+        return PingError.TIMEOUT
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    # Eine abgebrochene Messung kann noch eine Antwort verdeckt haben, also steht kein Ausfall fest.
+    if PingError.TIMEOUT in results:
+        return PingError.TIMEOUT
+    # Eine hier nicht messbare Adresse (z. B. Ping blockiert) verdeckt den Ausfall der gemessenen nicht.
+    measured = next((loss for loss in results if isinstance(loss, float)), None)
+    if measured is not None:
+        return measured
+    # Ohne Route wurde nichts gemessen, neben einer nicht messbaren Adresse steht damit kein Ausfall fest.
+    return None if None in results else 100.0

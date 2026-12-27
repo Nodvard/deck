@@ -396,8 +396,10 @@ function UpdatePanel({ hostId, project, onDone, onPull, busyAction }: {
   const [plan, setPlan] = useState<UpdatePlan | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
-  const [chosen, setChosen] = useState<string[]>([]);
+  const [selection, setSelection] = useState<string[] | null>(null);
+  const chosen = selection ?? [];
   const [backupPreview, setBackupPreview] = useState<{ selection: string; plan?: VolumeBackupPlan; error?: string } | null>(null);
+  const [backupCheck, setBackupCheck] = useState(0);
   const [saveVolumes, setSaveVolumes] = useState(false);
   const [sending, setSending] = useState(false);
   const busy = sending || busyAction !== null;
@@ -418,7 +420,7 @@ function UpdatePanel({ hostId, project, onDone, onPull, busyAction }: {
       .then((body) => {
         if (controller.signal.aborted) return;
         setPlan(body);
-        setChosen(body.updates);
+        setSelection((previous) => previous === null ? body.updates : previous.filter((s) => body.updates.includes(s)));
       })
       .catch((err: unknown) => { if (!controller.signal.aborted) setError(errorMessage(err)); });
     return () => controller.abort();
@@ -438,7 +440,7 @@ function UpdatePanel({ hostId, project, onDone, onPull, busyAction }: {
         if (!controller.signal.aborted) setBackupPreview({ selection: backupSelection, error: errorMessage(err) });
       });
     return () => controller.abort();
-  }, [base, backupSelection]);
+  }, [base, backupSelection, backupCheck]);
 
   async function send(path: "update" | "rollback", services: string[], expectedServices: string[], question: string, label: string, backup = false) {
     if (!(await deck().confirmDialog(question, { confirmLabel: label }))) return;
@@ -484,13 +486,17 @@ function UpdatePanel({ hostId, project, onDone, onPull, busyAction }: {
   const since = backupDate(plan);
   const pause = "Die gewählten Dienste werden neu erstellt und sind dabei kurz nicht erreichbar.";
   const preview = backupPreview?.selection === backupSelection ? backupPreview : null;
-  const volumePlan = backupSelection ? preview?.plan : plan.volume_backup;
+  const volumePlan = volumes.length === 0 ? undefined : backupSelection ? preview?.plan : plan.volume_backup;
   const backupError = preview?.error ?? volumePlan?.error;
   const backupLoading = backupSelection !== null && !preview;
   const sizes = volumes.map((v) => volumePlan?.volumes[v]);
   const size = sizes.every((v) => v != null) ? formatBytes(sizes.reduce<number>((sum, v) => sum + (v ?? 0), 0)) : "Größe unbekannt";
   const canSave = !!volumePlan && !volumePlan.error && volumes.length > 0;
   const withBackup = saveVolumes && canSave;
+  // Der Wunsch bleibt stehen, auch während der Prüfung, wenn sie scheitert oder die Auswahl keine Volumes hat:
+  // Ohne Sicherung geht es erst nach dem Abwählen.
+  const backupBlocked = saveVolumes && !canSave;
+  const noVolumes = saveVolumes && volumes.length === 0 && chosen.length > 0;
   return (
     <div className="flex flex-col gap-2 text-xs" data-testid={`update-${project}`}>
       {pull}
@@ -503,7 +509,7 @@ function UpdatePanel({ hostId, project, onDone, onPull, busyAction }: {
           <li key={s.service} className="flex flex-wrap items-center gap-2">
             {s.status === "update" && !s.stopped && !s.mixed ? (
               <input type="checkbox" aria-label={`${s.service} aktualisieren`} checked={chosen.includes(s.service)} disabled={busy}
-                onChange={(e) => setChosen((all) => (e.target.checked ? [...all, s.service] : all.filter((x) => x !== s.service)))} />
+                onChange={(e) => setSelection(e.target.checked ? [...chosen, s.service] : chosen.filter((x) => x !== s.service))} />
             ) : <span className="w-[13px]" />}
             <span className="font-mono">{s.service}</span>
             <span className="break-all opacity-60">{s.image}</span>
@@ -534,20 +540,40 @@ function UpdatePanel({ hostId, project, onDone, onPull, busyAction }: {
           würde das mit anwenden. Wende den Stack zuerst an oder nimm die Änderung zurück.
         </p>
       )}
-      {plan.updates.length > 0 && volumes.length > 0 && (
+      {plan.updates.length > 0 && (volumes.length > 0 || noVolumes) && (
         <div className="flex flex-col gap-1">
           <label className="flex items-start gap-2">
-            <input type="checkbox" checked={withBackup} disabled={busy || !canSave} onChange={(e) => setSaveVolumes(e.target.checked)} />
+            <input type="checkbox" checked={saveVolumes} disabled={busy || (!canSave && !saveVolumes)} onChange={(e) => setSaveVolumes(e.target.checked)} />
             <span className="break-all">
-              Volumes vorher sichern ({volumes.join(", ")}: {size}{volumePlan?.free_bytes != null ? `, frei ${formatBytes(volumePlan.free_bytes)}` : ""})
+              {noVolumes ? "Volumes vorher sichern" : (
+                <>Volumes vorher sichern ({volumes.join(", ")}: {size}{volumePlan?.free_bytes != null ? `, frei ${formatBytes(volumePlan.free_bytes)}` : ""})</>
+              )}
             </span>
           </label>
-          {backupLoading ? <p className="opacity-70">Prüfe die Sicherung für diese Auswahl …</p> :
+          {noVolumes ? (
+            <p className="text-amber-300" role="alert">
+              Die gewählten Dienste haben keine benannten Volumes. Nimm den Haken heraus, wenn du ohne Sicherung aktualisieren willst.
+            </p>
+          ) : backupLoading ? <p className="opacity-70">Prüfe die Sicherung für diese Auswahl …</p> :
             backupError ? <p className="opacity-70">{backupError}</p> : (
             <p className="opacity-70">
               Die Dienste sind während der Sicherung gestoppt. Die Archive kommen nach {volumePlan?.folder ?? "…"}; nur sie bringen auch Daten zurück,
               die die neue Version umbaut.
             </p>
+          )}
+          {backupBlocked && !noVolumes && !backupLoading && (preview?.error ? (
+            <p className="text-amber-300" role="alert">
+              Die Prüfung der Sicherung ist gescheitert. Starte sie mit „Erneut prüfen“ neu oder nimm den Haken heraus, wenn du ohne Sicherung
+              aktualisieren willst.
+            </p>
+          ) : (
+            <p className="text-amber-300" role="alert">
+              So lassen sich die Volumes nicht sichern. Nimm den Haken heraus, wenn du ohne Sicherung aktualisieren willst.
+            </p>
+          ))}
+          {/* Für die volle Auswahl kommt die Prüfung mit dem Plan; dort lädt der Knopf den Plan neu. */}
+          {backupError && (
+            <div><Button small disabled={busy} onClick={() => (backupSelection ? setBackupCheck((n) => n + 1) : setReload((n) => n + 1))}>Erneut prüfen</Button></div>
           )}
         </div>
       )}
@@ -555,7 +581,7 @@ function UpdatePanel({ hostId, project, onDone, onPull, busyAction }: {
       {failed && <p className="break-words text-red-400" role="alert">{failed}</p>}
       <div className="flex flex-wrap gap-1.5">
         {plan.updates.length > 0 && (
-          <Button small variant="primary" disabled={busy || chosen.length === 0 || blockedUpdate.length > 0 || checkError !== null || (saveVolumes && backupLoading)}
+          <Button small variant="primary" disabled={busy || chosen.length === 0 || blockedUpdate.length > 0 || checkError !== null || backupBlocked}
             onClick={() => void send("update", chosen, together, `Stack „${project}“ aktualisieren (${together.join(", ")})? ${pause}${
               withBackup ? " Vorher werden die Volumes gesichert; die Dienste sind dabei gestoppt." : ""}`, "Aktualisieren", withBackup)}>
             {busy ? "…" : "Jetzt aktualisieren"}

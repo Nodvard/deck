@@ -364,7 +364,7 @@ async def test_npmplus_reads_validity_once_and_again_after_renewal(offset):
     end = NOW + timedelta(days=5)
     start = end - timedelta(days=6)
     raw = {
-        "id": 1, "provider": "letsencrypt", "created_on": "2020-01-01 00:00:00",
+        "id": 1, "provider": "letsencrypt", "created_on": "2020-01-01 00:00:00", "modified_on": "2026-09-28 12:00:00",
         "expires_on": (end + timedelta(hours=offset)).isoformat(),
     }
 
@@ -379,7 +379,6 @@ async def test_npmplus_reads_validity_once_and_again_after_renewal(offset):
     client, http, _ = _npm(handler, base_url=NPMPLUS)
     cert = (await client.certificates(now=NOW))[0]
     assert (cert["status"], cert["expires_at"]) == ("ok", end.isoformat())
-    raw["modified_on"] = (NOW + timedelta(days=4)).isoformat()
     assert (await client.certificates(now=NOW + timedelta(days=4)))[0]["status"] == "warn"
     for moment, expected in [(end - timedelta(hours=1), "warn"), (end, "expired")]:
         cert = (await client.certificates(now=moment))[0]
@@ -392,6 +391,36 @@ async def test_npmplus_reads_validity_once_and_again_after_renewal(offset):
     assert (await client.certificates(now=start))[0]["status"] == "ok"
     assert http.paths().count("GET /api/nginx/certificates/1/download") == 2
     assert list(client._certificate_dates.values()) == [(start, end)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("lifetime", "replacement", "before", "after"), [
+    (6, 90, "ok", "warn"), (90, 6, "warn", "ok"), (6, 6, "ok", "ok"), (6, None, "ok", "warn"),
+])
+async def test_replaced_certificate_with_the_same_expiry_gets_its_own_warning_period(lifetime, replacement, before, after):
+    fake = FakeNpmPlus()
+    end = NOW + timedelta(days=5)
+    raw = {"id": 1, "provider": "other", "modified_on": "2026-09-28 12:00:00", "expires_on": end.isoformat()}
+    exported = lifetime
+
+    def handler(request):
+        if request.url.path == "/api/nginx/certificates":
+            return httpx.Response(200, json=[raw])
+        if request.url.path.endswith("/1/download"):
+            if exported is None:
+                return httpx.Response(500)
+            return httpx.Response(200, content=certificate_archive(end - timedelta(days=exported), end))
+        return fake(request)
+
+    client, http, _ = _npm(handler, base_url=NPMPLUS)
+    for _ in range(2):
+        assert (await client.certificates(now=NOW))[0]["status"] == before
+    assert http.paths().count("GET /api/nginx/certificates/1/download") == 1
+
+    raw["modified_on"], exported = "2026-09-29 11:00:00", replacement
+    assert (await client.certificates(now=NOW))[0]["status"] == after
+    assert http.paths().count("GET /api/nginx/certificates/1/download") == 2
+    assert len(client._certificate_dates) == (0 if replacement is None else 1)
 
 
 @pytest.mark.asyncio

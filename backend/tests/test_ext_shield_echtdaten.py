@@ -32,6 +32,13 @@ def probe(monkeypatch):
             del sys.modules[name]
 
 
+@pytest.fixture
+def ubuntu(probe):
+    from nodvard_deck_ext_shield import cve_ubuntu
+
+    return cve_ubuntu
+
+
 @pytest.mark.parametrize(("value", "expected"), [(0, True), (79, True), (80, True), (81, False), (101, False)])
 def test_percent_and_warning_exit_code(probe, value, expected):
     audit = probe.cve.SourceAudit(entries=1, complete=True)
@@ -95,9 +102,10 @@ def test_failed_worker_is_reported(probe, monkeypatch):
     assert probe.exit_code([result]) == 1
 
 
-def test_ubuntu_worker_allows_both_source_deadlines(probe, monkeypatch):
+def test_ubuntu_worker_ends_before_the_workflow_limits(probe, monkeypatch):
     def run(command, **kwargs):
-        assert kwargs["timeout"] > probe.cve.UBUNTU_DOWNLOAD_SECONDS + probe.cve.UBUNTU_PARSE_SECONDS
+        # Der Ubuntu-Schritt beim Release endet nach 65 Minuten, der wöchentliche Lauf aller Quellen nach 90.
+        assert probe.SOURCE_TIMEOUT_SECONDS < kwargs["timeout"] <= 60 * 60
         raise probe.subprocess.TimeoutExpired(command, kwargs["timeout"])
 
     monkeypatch.setattr(probe.subprocess, "run", run)
@@ -184,7 +192,7 @@ def archive(records, *, extra=False):
     with tarfile.open(fileobj=stream, mode="w:xz") as tar:
         for index, record in enumerate(records):
             body = json.dumps(record, ensure_ascii=False).encode()
-            info = tarfile.TarInfo(f"{index}.json")
+            info = tarfile.TarInfo(f"{index}-cve.json")
             info.size = len(body)
             tar.addfile(info, io.BytesIO(body))
         if extra:
@@ -213,28 +221,30 @@ async def audit_bytes(probe, tmp_path, name, handler):
 
 async def test_ubuntu_reads_whole_archive_and_reports_skips(probe, tmp_path):
     withdrawn = osv(withdrawn="2026-01-01T00:00:00Z")
-    body = archive([osv(), withdrawn, {"id": "USN-1"}], extra=True)
+    body = archive([osv(), withdrawn, {"id": "USN-1", "details": "x" * 1000}], extra=True)
     audit = await audit_bytes(probe, tmp_path, "ubuntu", lambda request: httpx.Response(200, content=body))
     assert audit.complete
     assert audit.entries == 3
     assert audit.download_bytes == len(body)
     assert audit.skipped == {"Zurückgezogen": 1, "Keine CVE-Kennung": 1, "Keine JSON-Datei": 1}
-    assert audit.limits["JSON-Werte"]["value"] == probe.cve._json_size(withdrawn)[0]
-    assert audit.limits["JSON-Werte"]["entry"] == "1.json"
-    assert "Index 24.04" in audit.limits
+    assert (audit.largest_values, audit.largest_chars) == probe.cve._json_size(withdrawn)
+    assert audit.limits["CVE-Datei"]["value"] == len(json.dumps(withdrawn, ensure_ascii=False).encode())
+    assert audit.limits["CVE-Datei"]["entry"] == "1-cve.json"
+    assert audit.limits["Paketeinträge"]["value"] == 1
+    assert set(audit.limits) == {"Download", "Downloadzeit (ms)", "Entpacktes Archiv", "Entpackzeit (ms)",
+                                 "CVE-Datei", "Paketeinträge", "Index 24.04", "Index gesamt"}
     assert probe.summarize("ubuntu", audit, 1, 100)["ok"]
 
 
 @pytest.mark.parametrize(("phase", "fraction", "expected"), [
     ("Download", 0.8, 0), ("Download", 0.95, 1), ("Entpacken", 0.8, 0), ("Entpacken", 0.95, 1),
 ])
-async def test_ubuntu_time_limits_affect_exit_code(probe, tmp_path, monkeypatch, phase, fraction, expected):
+async def test_ubuntu_time_limits_affect_exit_code(probe, ubuntu, tmp_path, monkeypatch, phase, fraction, expected):
     body = archive([osv()])
     elapsed = 0
-    cve = probe.cve
-    seconds = fraction * (cve.UBUNTU_DOWNLOAD_SECONDS if phase == "Download" else cve.UBUNTU_PARSE_SECONDS)
-    monkeypatch.setattr(cve, "time", SimpleNamespace(time=cve.time.time, monotonic=lambda: elapsed))
-    parse = cve._read_ubuntu_json
+    seconds = fraction * (ubuntu.UBUNTU_DOWNLOAD_SECONDS if phase == "Download" else ubuntu.UBUNTU_PARSE_SECONDS)
+    monkeypatch.setattr(ubuntu, "time", SimpleNamespace(time=ubuntu.time.time, monotonic=lambda: elapsed))
+    read = ubuntu._read_member
 
     def respond(request):
         nonlocal elapsed
@@ -242,66 +252,50 @@ async def test_ubuntu_time_limits_affect_exit_code(probe, tmp_path, monkeypatch,
             elapsed += seconds
         return httpx.Response(200, content=body)
 
-    def read_record(*args):
+    def read_member(*args):
         nonlocal elapsed
-        record = parse(*args)
+        read(*args)
         if phase == "Entpacken":
             elapsed += seconds
-        return record
 
-    monkeypatch.setattr(cve, "_read_ubuntu_json", read_record)
+    monkeypatch.setattr(ubuntu, "_read_member", read_member)
     audit = await audit_bytes(probe, tmp_path, "ubuntu", respond)
     assert audit.complete
     assert probe.exit_code([probe.summarize("ubuntu", audit, seconds, 100)]) == expected
 
 
-def test_ubuntu_index_releases_raw_record_before_parsing_the_next(probe, monkeypatch):
+def test_ubuntu_index_releases_raw_record_before_parsing_the_next(ubuntu, tmp_path, monkeypatch):
     class Record(dict):
         pass
 
-    cve = probe.cve
-    parse = cve._read_ubuntu_json
     records = []
 
-    def read_record(*args):
+    def load(data):
         assert all(record() is None for record in records)
-        record = Record(parse(*args))
+        record = Record(json.loads(data))
         records.append(weakref.ref(record))
         return record
 
-    monkeypatch.setattr(cve, "_read_ubuntu_json", read_record)
-    monkeypatch.setattr(cve, "_UBUNTU_INDEX", None)
-    cve._ubuntu_index(archive([osv(), osv(id="UBUNTU-CVE-2026-1235")]), "24.04")
+    monkeypatch.setattr(ubuntu, "json", SimpleNamespace(loads=load, dumps=json.dumps))
+    path = tmp_path / "archiv.tar.xz"
+    path.write_bytes(archive([osv(), osv(id="UBUNTU-CVE-2026-1235")]))
+    ubuntu.build_ubuntu_index(path, tmp_path)
     assert len(records) == 2
 
 
-async def test_ubuntu_uses_real_json_limits_and_keeps_partial_metrics(probe, tmp_path, monkeypatch):
-    monkeypatch.setattr(probe.cve, "MAX_UBUNTU_JSON_VALUES", 30)
-    oversized = osv()
-    oversized["affected"][0]["versions"] = ["1"] * 100
+async def test_ubuntu_uses_real_file_limit_and_keeps_partial_metrics(probe, ubuntu, tmp_path, monkeypatch):
+    monkeypatch.setattr(ubuntu, "MAX_UBUNTU_MEMBER", 500)
+    oversized = osv(details="x" * 500)
+    size = len(json.dumps(oversized).encode())
     body = archive([osv(), oversized])
     audit = probe.cve.SourceAudit()
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(200, content=body))) as http:
-        with pytest.raises(probe.cve.SourceError, match="zu viele JSON-Werte"):
+        with pytest.raises(probe.cve.SourceError, match=f"{size} Bytes, Grenze 500 Bytes. Datei: 1-cve.json"):
             await probe.cve.audit_source(SimpleNamespace(data_dir=tmp_path, http=http), "ubuntu", audit)
     assert not audit.complete
-    assert audit.entries == 1
-    assert audit.limits["JSON-Werte"]["value"] == 31
+    assert audit.entries == 2
+    assert audit.limits["CVE-Datei"]["value"] == size
     assert probe.exit_code([probe.summarize("ubuntu", audit, 1, 100)]) == 1
-
-
-async def test_ubuntu_audit_uses_each_packages_json_budget(probe, tmp_path, monkeypatch):
-    cve = probe.cve
-    monkeypatch.setattr(cve, "MAX_UBUNTU_JSON_VALUES", 64)
-    monkeypatch.setattr(cve, "MAX_UBUNTU_JSON_CHARS", 512)
-    record = osv(details="x" * 1024)
-    record["affected"] *= 10
-    body = archive([record])
-    audit = await audit_bytes(probe, tmp_path, "ubuntu", lambda request: httpx.Response(200, content=body))
-    assert audit.complete and audit.entries == 1
-    assert audit.limits["JSON-Werte"]["value"] < 64
-    assert audit.limits["JSON-Zeichen"]["value"] < 512
-    assert audit.limits["Index 24.04"]["value"] > 0
 
 
 @pytest.mark.parametrize("value", [None, "2026-02-30"])
@@ -311,37 +305,38 @@ async def test_ubuntu_audit_keeps_withdrawn_date_validation(probe, tmp_path, val
         await audit_bytes(probe, tmp_path, "ubuntu", lambda request: httpx.Response(200, content=body))
 
 
-@pytest.mark.parametrize("first", [True, False])
-async def test_ubuntu_audit_counts_withdrawals_for_every_release(probe, tmp_path, monkeypatch, first):
-    cve = probe.cve
-    withdrawn = osv(id="UBUNTU-CVE-2026-9999", withdrawn="2026-01-01T00:00:00Z", affected=[])
-    other = osv()
-    other["affected"][0]["package"]["ecosystem"] = "Ubuntu:26.04:LTS"
-    records = [osv(), other]
-    records.insert(0 if first else 2, withdrawn)
-    body = archive(records)
-    audit = await audit_bytes(probe, tmp_path, "ubuntu", lambda request: httpx.Response(200, content=body))
-    for version in ("24.04", "26.04"):
-        entries, _ = cve._ubuntu_index(body, version, {})
-        size = sys.getsizeof(entries) + sum(map(cve._ubuntu_entry_size, entries))
-        assert audit.limits[f"Index {version}"]["value"] == size
-    monkeypatch.setattr(cve, "MAX_UBUNTU_INDEX", size - 1)
-    with pytest.raises(cve.SourceError, match="Speichergrenze"):
-        await audit_bytes(probe, tmp_path, "ubuntu", lambda request: httpx.Response(200, content=body))
+async def test_ubuntu_audit_reads_the_written_index_back(probe, ubuntu, tmp_path, monkeypatch):
+    checksum = ubuntu._checksum
+    monkeypatch.setattr(ubuntu, "_checksum", lambda path: checksum(path)[::-1])
+    with pytest.raises(probe.cve.SourceError, match="Index für Ubuntu 24.04 ist nicht lesbar"):
+        await audit_bytes(probe, tmp_path, "ubuntu", lambda request: httpx.Response(200, content=archive([osv()])))
 
 
-async def test_ubuntu_reports_index_limits_for_all_releases(probe, tmp_path, monkeypatch):
+@pytest.mark.parametrize(("share", "expected"), [(0.8, True), (0.9, False)])
+async def test_ubuntu_memory_peak_affects_the_result(probe, monkeypatch, share, expected):
+    async def read(ctx, inventory):
+        probe.cve._SOURCE_AUDIT.get().entries += 1
+
+    limit = probe.MEMORY_LIMITS["ubuntu"]
+    monkeypatch.setitem(probe.cve.SOURCE_READERS, "ubuntu", read)
+    monkeypatch.setattr(probe, "memory_peak", lambda: int(share * limit))
+    result = await probe.check_source("ubuntu")
+    assert result["limits"]["Speicherspitze"]["limit"] == limit == 384 * 1024 * 1024
+    assert result["ok"] is expected
+
+
+async def test_ubuntu_reports_index_limits_for_all_releases(probe, ubuntu, tmp_path, monkeypatch):
     record = osv()
     other = osv()
     other["affected"][0]["package"]["ecosystem"] = "Ubuntu:26.04:LTS"
-    entry = next(probe.cve._ubuntu_record_entries(record, {"Ubuntu:24.04"}))
-    size = sys.getsizeof((None,)) + probe.cve._ubuntu_entry_size(entry)
-    monkeypatch.setattr(probe.cve, "MAX_UBUNTU_INDEX", int(size / 0.9))
+    size = len('["example",[[[[["introduced","0"],["fixed","2"]]],[],"unknown",["CVE-2026-1234"]]]]\n')
+    monkeypatch.setattr(ubuntu, "MAX_UBUNTU_INDEX", int(size / 0.9))
     body = archive([record, other])
     audit = await audit_bytes(probe, tmp_path, "ubuntu", lambda request: httpx.Response(200, content=body))
     assert audit.complete
     assert audit.limits["Index 24.04"]["value"] == size
     assert audit.limits["Index 26.04"]["value"] == size
+    assert audit.limits["Index gesamt"]["value"] >= 2 * size
     assert probe.exit_code([probe.summarize("ubuntu", audit, 1, 100)]) == 1
 
 
@@ -351,16 +346,16 @@ async def test_ubuntu_detects_invalid_late_entry_and_archive_tail(probe, tmp_pat
             await audit_bytes(probe, tmp_path / str(index), "ubuntu", lambda request: httpx.Response(200, content=body))
 
 
-async def test_ubuntu_reports_oversized_member_before_reading_it(probe, tmp_path):
-    info = tarfile.TarInfo("groß.json")
-    info.size = probe.cve.MAX_UBUNTU_MEMBER + 1
-    body = lzma.compress(info.tobuf(format=tarfile.USTAR_FORMAT) + b"\0" * 1024)
+async def test_ubuntu_reports_oversized_member_before_reading_it(probe, ubuntu, tmp_path):
+    info = tarfile.TarInfo("CVE-2026-1234-groß.json")
+    info.size = ubuntu.MAX_UBUNTU_MEMBER + 1
+    body = lzma.compress(info.tobuf(format=tarfile.USTAR_FORMAT) + b" " * (64 * 1024))
     audit = probe.cve.SourceAudit()
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(200, content=body))) as http:
-        with pytest.raises(probe.cve.SourceError, match="64 MiB"):
+        with pytest.raises(probe.cve.SourceError, match=f"{info.size} Bytes, Grenze"):
             await probe.cve.audit_source(SimpleNamespace(data_dir=tmp_path, http=http), "ubuntu", audit)
-    assert audit.limits["Archivdatei"]["value"] == info.size
-    assert audit.limits["Archivdatei"]["entry"] == "groß.json"
+    assert audit.limits["CVE-Datei"]["value"] == info.size
+    assert audit.limits["CVE-Datei"]["entry"] == info.name
     assert not audit.complete
 
 
@@ -650,13 +645,8 @@ async def test_ubuntu_rejects_archive_without_usable_entries(probe, tmp_path):
 
 async def test_ubuntu_rejects_non_text_cve_id_in_mixed_archive(probe, tmp_path):
     body = archive([osv(), osv(id=1234)])
-    cve = probe.cve
-    inventory = cve.Inventory("ubuntu", "24.04", "noble", (cve.Package("example", "1", "example", "1", "amd64"),))
-    with pytest.raises(cve.SourceError) as host_error:
-        cve.match_ubuntu_osv(inventory, body)
-    with pytest.raises(cve.SourceError, match="ungültige CVE-Kennung") as audit_error:
+    with pytest.raises(probe.cve.SourceError, match="ungültige CVE-Kennung. Datei: 1-cve.json"):
         await audit_bytes(probe, tmp_path, "ubuntu", lambda request: httpx.Response(200, content=body))
-    assert str(host_error.value) == str(audit_error.value)
 
 
 OVAL = b"""<oval_definitions>

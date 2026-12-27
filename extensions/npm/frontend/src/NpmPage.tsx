@@ -184,10 +184,11 @@ function addressSummary(result: AddressCheckResult | null, loading: boolean): { 
   if (result.problems > 1) return { text: `Adress-Check: ${result.problems} Adressen führen zu gestoppten Containern.`, className: "text-red-300" };
   // Entwarnung nur für das, was wirklich geprüft wurde: ohne zugeordnetes Ziel kein grünes Häkchen.
   const assigned = result.checks.filter((c) => c.container).length;
-  const unchecked = result.checks.filter((c) => c.status === "unreachable").length;
+  const missingPorts = result.checks.filter((c) => c.status === "unknown" && c.tone === "warn").length;
+  const unchecked = missingPorts + result.checks.filter((c) => c.status === "unreachable").length;
   if (assigned === 0) {
     return {
-      text: unchecked
+      text: unchecked && !missingPorts
         ? "Adress-Check: Die Docker-Server sind gerade nicht erreichbar, es ließ sich nichts prüfen."
         : "Adress-Check: Kein Ziel ließ sich einem Container zuordnen.",
       className: "text-white/45",

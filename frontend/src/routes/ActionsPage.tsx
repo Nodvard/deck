@@ -36,7 +36,7 @@ interface ActionOut {
   /** Name der Erweiterung zu `ext_id`. Fehlt, wenn es sie nicht (mehr) gibt: dann gilt `ext_id`. */
   ext_name?: string | null;
   host_id: string | null;
-  /** Befehl (`command`) und weitere Einzelheiten; ohne Server-Rechte nur Kennungen, siehe `payload_hidden`. */
+  /** Befehl (Feld laut `gate_decision.command_field`) und weitere Einzelheiten; ohne Server-Rechte nur Kennungen, siehe `payload_hidden`. */
   payload: Record<string, unknown>;
   /** Befehl und Parameter fehlen, weil dem Nutzer die Server-Rechte fehlen. */
   payload_hidden?: boolean;
@@ -64,6 +64,7 @@ interface ActionOut {
 
 interface HostOut {
   id: string;
+  name: string;
   display_name: string;
 }
 
@@ -94,18 +95,53 @@ const STATUS_CLASS: Record<string, string> = {
   expired: "bg-white/10 opacity-70",
 };
 
+const GIT_APPLY_ACTION_TYPE = "docker.stack_git_apply";
+
 /** Aktionen mit diesem Risiko lassen sich nicht in der Sammel-Freigabe bestätigen, nur einzeln. */
 const SINGLE_APPROVAL_RISKS = ["high", "critical"];
 
-/** Der Befehl (Shell-Befehl bzw. aufgelöster Skript-Inhalt), den die Aktion ausführen würde. */
+/** Der Befehl, den die Aktion ausführen würde: nur aus dem Feld, das die Aktionsart selbst als Befehl nennt. */
 function commandOf(a: ActionOut): string | null {
-  const command = a.payload?.command;
+  const field = a.gate_decision?.command_field;
+  const command = field ? a.payload?.[field] : null;
   return typeof command === "string" && command.trim() !== "" ? command : null;
+}
+
+/** Kennzeichnet Zahlen, die beim Lesen der Antwort gerundet wurden. */
+function markRounded(_key: string, value: unknown): unknown {
+  if (typeof value !== "number" || Number.isSafeInteger(value) || (Number.isFinite(value) && !Number.isInteger(value))) {
+    return value;
+  }
+  return `${String(value).replace("Infinity", "∞")} (gerundet, genauer Wert nicht darstellbar)`;
+}
+
+/** Einzeiliger Text; ein Zeilenumbruch darf keinen weiteren Eintrag vortäuschen. */
+function visibleValue(value: unknown): string {
+  const shown = markRounded("", value);
+  return visibleCommand(typeof shown === "string" && !shown.includes("\n") ? shown : JSON.stringify(shown, markRounded));
+}
+
+/** Anzeigename je Server; bei gleichen Anzeigenamen steht der eindeutige Kurzname dabei. */
+function hostLabels(hosts: HostOut[]): Record<string, string> {
+  const shown = hosts.map((h) => visibleValue(h.display_name));
+  // Die Tabelle fasst Leerzeichen zusammen, deshalb zählen sie beim Vergleich nicht.
+  const keys = shown.map((label) => label.trim().replace(/\s+/g, " "));
+  return Object.fromEntries(hosts.map((h, i) =>
+    [h.id, keys.indexOf(keys[i]!) === keys.lastIndexOf(keys[i]!) ? shown[i]! : `${shown[i]} (${h.name})`]));
+}
+
+/** Alle Angaben der Aktion außer dem Befehl. `skip` nennt ein Feld, das schon anders dargestellt ist. */
+function payloadEntries(a: ActionOut, skip?: string): { field: string; name: string; value: string }[] {
+  if (a.payload_hidden) return [];
+  const command = commandOf(a) !== null ? a.gate_decision.command_field : undefined;
+  return Object.entries(a.payload ?? {})
+    .filter(([field]) => field !== command && field !== skip)
+    .map(([field, value]) => ({ field, name: visibleValue(field), value: visibleValue(value) }));
 }
 
 function gitSourceOf(a: ActionOut): { url: string; ref: string; path: string } | null {
   const source = a.payload?.source;
-  if (a.action_type !== "docker.stack_git_apply" || a.payload_hidden || !source || typeof source !== "object") return null;
+  if (a.action_type !== GIT_APPLY_ACTION_TYPE || a.payload_hidden || !source || typeof source !== "object") return null;
   const { url, ref, path } = source as Record<string, unknown>;
   return typeof url === "string" && typeof ref === "string" && typeof path === "string" ? { url, ref, path } : null;
 }
@@ -483,7 +519,7 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
   useEffect(() => {
     api
       .get<HostOut[]>("/hosts")
-      .then((hosts) => setHostNames(Object.fromEntries(hosts.map((h) => [h.id, h.display_name]))))
+      .then((hosts) => setHostNames(hostLabels(hosts)))
       .catch(() => {
         // Host-Namen sind nur eine Anzeige-Annehmlichkeit -- schlaegt das fehl, zeigt
         // die Tabelle einfach die rohe host_id weiter (siehe hostLabel() unten).
@@ -561,15 +597,19 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
     setLateErrors((prev) => (prev.some((item) => feedbackKey(item) === key) ? prev : [...prev, late].slice(-MAX_LATE_ERRORS)));
   }
 
-  /** Die Befehle der Aktionen, damit die Rückfrage zeigt, was wirklich läuft. */
-  function describeCommands(batch: ActionOut[]): string {
-    const lines = batch.flatMap((a) => {
+  /** Ein Eintrag je Aktion, damit die Rückfrage zeigt, was wirklich auf welchem Server läuft. */
+  function describeDetails(batch: ActionOut[]): string {
+    const entries = batch.map((a) => {
       const command = commandOf(a);
-      if (command === null) return [];
-      // Ungekürzt: wer freigibt, soll genau den Befehl lesen, der läuft (der Dialog scrollt).
-      return [`${actionLabel(a)} auf ${hostLabel(a.host_id)}:\n${visibleCommand(command)}`];
+      // Ungekürzt: wer freigibt, soll genau lesen, was läuft (der Dialog scrollt).
+      const details = [
+        ...(command === null ? [] : [visibleCommand(command)]),
+        ...payloadEntries(a).map(({ name, value }) => `• ${name}: ${value}`),
+      ];
+      if (details.length === 0) details.push(a.payload_hidden ? COMMAND_HIDDEN_HINT : "Keine weiteren Angaben");
+      return `${actionLabel(a)} auf ${hostLabel(a.host_id)}:\n${details.join("\n")}`;
     });
-    return lines.length > 0 ? `\n\nBefehle:\n${lines.join("\n\n")}` : "";
+    return `\n\nAktionen im Einzelnen:\n${entries.join("\n\n")}`;
   }
 
   /** Kurze Aufzählung für die Rückfrage: Typ x Anzahl und betroffene Server. */
@@ -696,7 +736,7 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
     setBulkBusy(true);
     try {
       const ok = await confirmDialog(
-        `${batch.length} ausgewählte ${batch.length === 1 ? "Aktion" : "Aktionen"} bestätigen und jetzt ausführen? (${describeBatch(batch)})${describeCommands(batch)}`,
+        `${batch.length} ausgewählte ${batch.length === 1 ? "Aktion" : "Aktionen"} bestätigen und jetzt ausführen? (${describeBatch(batch)})${describeDetails(batch)}`,
         { confirmLabel: "Freigeben" },
       );
       if (!ok || !isCurrentSession()) return;
@@ -714,7 +754,9 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
           if (err instanceof ApiError && err.status === 409 && /jetzt: '(approved|executing)'/.test(err.message)) {
             tally.running.push({ ...action, status: "executing" });
           } else if (err instanceof ApiError && err.status === 409) {
-            tally.stale += 1;
+            const reason = /jetzt: 'denied'\)\. Grund: ([\s\S]+)$/.exec(err.message)?.[1];
+            if (reason) tally.blocked.push(reason);
+            else tally.stale += 1;
           } else if (err instanceof ApiError && err.status === 403) {
             tally.blocked.push(`${actionTitle(action)}: ${err.message}`);
           } else if (isUncertainRequestError(err)) {
@@ -847,7 +889,7 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
 
       {hasSingleOnly && (
         <p className="mb-3 text-xs opacity-70">
-          Aktionen mit hohem oder kritischem Risiko gibt „Ausgewählte freigeben“ nicht mit frei. Bestätige sie einzeln, so siehst du jeden Befehl, bevor er läuft.
+          Aktionen mit hohem oder kritischem Risiko gibt „Ausgewählte freigeben“ nicht mit frei. Bestätige sie einzeln, so siehst du Ziel, Angaben und jeden Befehl, bevor etwas läuft.
         </p>
       )}
 
@@ -902,7 +944,7 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
                 <th role="columnheader" className="py-1">Risiko</th>
                 <th role="columnheader" className="py-1">Status</th>
                 <th role="columnheader" className="py-1">Vorgeschlagen von</th>
-                <th role="columnheader" className="py-1">Begründung</th>
+                <th role="columnheader" className="py-1">Begründung des Vorschlagenden</th>
                 <th role="columnheader" className="py-1">Aktionen</th>
               </tr>
             </thead>
@@ -910,6 +952,9 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
               {rows.map((a) => {
                 const canDecide = hasPermission(`actions.approve:${a.risk}`);
                 const source = canDecide && a.status === "proposed" ? gitSourceOf(a) : null;
+                // Die Git-Quelle steht im eigenen Block oder ist nur für Personen mit Freigaberecht gedacht.
+                const skipSource = a.action_type === GIT_APPLY_ACTION_TYPE && (source !== null || !canDecide);
+                const entries = payloadEntries(a, skipSource ? "source" : undefined);
                 const why = actionReason(a);
                 const decided = a.status === "proposed" ? null : decidedByText(a);
                 const overdue = isOverdue(a, nowMs);
@@ -927,23 +972,25 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
                       }
                     } : undefined}
                   >
-                    <td role="cell" className="absolute right-2 top-2 py-1.5 pr-2 sm:static">
+                    <td role="cell" className="absolute right-0 top-0 sm:static sm:py-1.5 sm:pr-2">
                       {/* Nur Zeilen aus der Liste: die angeheftete Aktion aus dem Link zählt die Sammel-Freigabe nicht mit. */}
                       {a.status === "proposed" && canDecide && listedIds.has(a.id) && (
-                        <input
-                          type="checkbox"
-                          checked={selected.has(a.id)}
-                          disabled={anyBusy}
-                          onChange={() => toggleSelected(a.id)}
-                          aria-label={`Auswählen: ${actionTitle(a)} auf ${hostLabel(a.host_id)}`}
-                          className="h-4 w-4"
-                        />
+                        <label className="inline-flex items-center justify-center">
+                          <input
+                            type="checkbox"
+                            checked={selected.has(a.id)}
+                            disabled={anyBusy}
+                            onChange={() => toggleSelected(a.id)}
+                            aria-label={`Auswählen: ${actionTitle(a)} auf ${hostLabel(a.host_id)}`}
+                            className="h-4 w-4"
+                          />
+                        </label>
                       )}
                     </td>
                     <td role="cell" data-label="Zeit" className={`${CARD_CELL} py-1.5 opacity-70`}>{new Date(a.created_at).toLocaleString("de-DE")}</td>
-                    <td role="cell" className={`${CARD_CELL_PLAIN} order-first py-1.5`}>
+                    <td role="cell" className={`${CARD_CELL_PLAIN} order-first py-1.5 pr-10 sm:pr-0`}>
                       {/* Die rohen Kennungen bleiben als Tooltip erreichbar, sobald Namen dastehen. */}
-                      <span className="pr-7 font-medium sm:pr-0 sm:font-normal" title={actionTitle(a) !== rawActionTitle(a) ? rawActionTitle(a) : undefined}>{actionTitle(a)}</span>
+                      <span className="font-medium sm:font-normal" title={actionTitle(a) !== rawActionTitle(a) ? rawActionTitle(a) : undefined}>{actionTitle(a)}</span>
                       {commandOf(a) !== null ? (
                         <pre
                           data-testid={`command-${a.id}`}
@@ -953,6 +1000,16 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
                         </pre>
                       ) : (
                         a.payload_hidden && <p className="mt-1 max-w-xs break-words text-xs opacity-70">{COMMAND_HIDDEN_HINT}</p>
+                      )}
+                      {entries.length > 0 && (
+                        <dl data-testid={`payload-${a.id}`} className="mt-1 max-w-md space-y-1 text-xs">
+                          {entries.map(({ field, name, value }) => (
+                            <div key={field}>
+                              <dt className="max-h-40 overflow-auto break-all opacity-70">{name}</dt>
+                              <dd className="max-h-40 overflow-auto whitespace-pre-wrap break-all">{value}</dd>
+                            </div>
+                          ))}
+                        </dl>
                       )}
                       {source && (
                         <dl className="mt-1 max-w-md space-y-1 text-xs">
@@ -1004,7 +1061,7 @@ function ActionsContent({ search }: { search?: string }): JSX.Element {
                         {proposedByText(a)}
                       </span>
                     </td>
-                    <td role="cell" data-label="Begründung" className={`${CARD_CELL} py-1.5 opacity-70`}>{a.reason}</td>
+                    <td role="cell" data-label="Begründung des Vorschlagenden" className={`${CARD_CELL} py-1.5 opacity-70`}>{visibleCommand(a.reason)}</td>
                     <td role="cell" className={`${CARD_CELL_PLAIN} py-1.5`}>
                       {a.status === "proposed" && (
                         <div className="flex flex-wrap gap-1.5">

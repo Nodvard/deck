@@ -8,10 +8,11 @@
 # pip-Pakete), Lizenz und Quelltexthinweis. Kein Shell-Skript, kein apt-get, kein pip.
 
 # Basis per Digest festgelegt: ein verschobenes Tag kann keinen fremden Code in ein Image mit Zugriff auf Docker
-# bringen. Der Digest ist der der Manifest-LISTE (linux/amd64 und linux/arm64). Erneuern ist ein Einzeiler:
+# bringen. Der Digest ist der der Manifest-LISTE (linux/amd64 und linux/arm64) und derselbe wie in deploy/Dockerfile:
+# Ohne apt-get kommen Debian-Sicherheitsupdates hier nur mit einer neuen Basis an. Erneuern, in beiden Dateien:
 #   docker buildx imagetools inspect python:3.12-slim   (Zeile "Digest:" oben, nicht die einer einzelnen Plattform)
 # Python-Version wie das Dashboard-Image (deploy/Dockerfile); der Pfad unten nennt sie mit.
-FROM python:3.12-slim@sha256:dddfd7e07f9d15aeeca61529320492139d21cac7f0070c00609243e51e4e0016
+FROM python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14
 
 # Gelten fuer Aufrufe ohne `-I` (z. B. `docker exec ... python`). Der Helfer selbst startet mit `-I`, das diese
 # Variablen nicht liest; er schreibt seine Zeilen ohnehin sofort (flush), und Bytecode liegt schon im Image (unten).

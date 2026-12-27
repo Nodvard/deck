@@ -894,7 +894,7 @@ var SystemQueryError = class extends Error {
   status;
 };
 async function fetchSystem(id, view) {
-  const res = await authedFetch(`/ext/system/hosts/${id}/${view}`);
+  const res = await authedFetch(`/ext/system/hosts/${encodeURIComponent(id)}/${view}`);
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new SystemQueryError(errorFromBody(body, res.status), res.status);
@@ -1506,6 +1506,7 @@ function AlarmRules({ hostId }) {
 
 // src/SystemPage.tsx
 import { jsx as jsx10, jsxs as jsxs9 } from "react/jsx-runtime";
+var HOST_ID = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 function tileState(row) {
   if (!row || row.tone === "neutral") return { extra: null, hint: null };
   const load = [
@@ -1638,7 +1639,13 @@ function InfoView({ info, canRestart, busyUnit, onRestart, onTempLimitChanged })
 }
 function SystemPage() {
   const [urlParams, updateUrl] = useUrlParams();
-  const hostId = urlParams.get("host") || null;
+  const hostId = urlParams.get("host");
+  if (hostId !== null && !HOST_ID.test(hostId)) {
+    return /* @__PURE__ */ jsx10(EmptyState, { icon: "search", title: "Seite nicht gefunden" });
+  }
+  return /* @__PURE__ */ jsx10(SystemView, { hostId, onSelect: (id) => updateUrl({ host: id }) });
+}
+function SystemView({ hostId, onSelect }) {
   const [hosts, setHosts] = useState7(null);
   const [hostsError, setHostsError] = useState7(null);
   const [health, setHealth] = useState7({});
@@ -1778,7 +1785,7 @@ function SystemPage() {
     ] }),
     hostsError && /* @__PURE__ */ jsx10(LoadError, { what: "Die Server-Liste", error: hostsError, onRetry: loadHosts }),
     !hostId && hosts !== null && hosts.length > 0 && /* @__PURE__ */ jsx10("p", { className: "mb-2 text-sm opacity-60", children: "Einen Linux-Server w\xE4hlen \u2013 oder auf dessen Server-Seite die Kachel \u201EServer-Zustand\u201C \xF6ffnen." }),
-    (hosts === null || hosts.length > 0) && /* @__PURE__ */ jsx10("div", { className: "mb-4", children: /* @__PURE__ */ jsx10(HostPicker, { hosts: tiles, value: hostId, onChange: (id) => updateUrl({ host: id }), storageKey: "system" }) }),
+    (hosts === null || hosts.length > 0) && /* @__PURE__ */ jsx10("div", { className: "mb-4", children: /* @__PURE__ */ jsx10(HostPicker, { hosts: tiles, value: hostId, onChange: onSelect, storageKey: "system" }) }),
     !hostId && hosts !== null && hosts.length === 0 && !hostsError && /* @__PURE__ */ jsx10(
       EmptyState,
       {

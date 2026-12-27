@@ -148,6 +148,11 @@ export const PREVIOUS_REFRESH_KEY_STORAGE = "nodvard-deck.previousRefreshKey";
  * Augenblick schreibt, kann ihn auch kurz danach noch überschreiben.
  */
 export const REFRESH_KEY_CHECK_MS = 1_000;
+/**
+ * Zählt die Abmeldungen aller Tabs. Hat er sich bis zum Zurücklesen geändert, schreibt der Tab nichts mehr: Sonst käme
+ * ein alter Wert zurück, wenn sich ein anderer Tab inzwischen ab- und wieder angemeldet hat.
+ */
+export const LOGOUT_COUNT_STORAGE = "nodvard-deck.logoutCount";
 
 interface RefreshKeys {
   current?: string;
@@ -182,6 +187,22 @@ function writeRefreshKeys(keys: RefreshKeys): void {
   }
 }
 
+function readLogoutCount(): string | null {
+  try {
+    return window.localStorage.getItem(LOGOUT_COUNT_STORAGE);
+  } catch {
+    return null;
+  }
+}
+
+function countLogout(): void {
+  try {
+    window.localStorage.setItem(LOGOUT_COUNT_STORAGE, String((Number(readLogoutCount()) || 0) + 1));
+  } catch {
+    // Gesperrter oder voller Speicher: Das Abmelden geht trotzdem weiter.
+  }
+}
+
 /** Merkt sich den Wert einer neuen Anmeldung und rückt den bisherigen nach hinten; ohne Wert entfallen beide. */
 function storeRefreshKey(key: string | undefined): void {
   clearTimeout(refreshKeyCheck);
@@ -190,7 +211,10 @@ function storeRefreshKey(key: string | undefined): void {
     return;
   }
   writeRefreshKeys({ current: key, previous: readRefreshKeys().current });
+  const logouts = readLogoutCount();
   refreshKeyCheck = setTimeout(() => {
+    // Nach einer Abmeldung, auch in einem anderen Tab, gehört der Wert zu keiner Anmeldung dieses Browsers mehr.
+    if (readLogoutCount() !== logouts) return;
     const { current, previous } = readRefreshKeys();
     // Ohne aktuellen Wert hat sich inzwischen ein anderer Tab abgemeldet.
     if (current !== undefined && current !== key && previous !== key) writeRefreshKeys({ current, previous: key });
@@ -365,13 +389,16 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
   async logout() {
     sessionGeneration += 1;
-    const refreshKey = readRefreshKeys().current;
+    const { current, previous } = readRefreshKeys();
     // Vor der Anfrage: Auch ohne Antwort des Servers ist dieser Browser damit abgemeldet.
+    countLogout();
     storeRefreshKey(undefined);
+    // Beide Werte in einer Anfrage: Gehört das Cookie zur Anmeldung davor, findet der Server sie über den vorigen. Eine
+    // zweite Anfrage käme ohne Cookie an, denn schon die erste Antwort löscht es.
     await fetch("/api/v1/auth/logout", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ refresh_key: refreshKey }),
+      body: JSON.stringify({ refresh_key: current, previous_refresh_key: previous }),
     }).catch(() => {});
     sessionGeneration += 1;
     set({ accessToken: null, user: null, status: "anonymous", mfaToken: null });

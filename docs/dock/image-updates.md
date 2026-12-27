@@ -37,6 +37,8 @@ Um sie mit dem aktuellen Image zu starten, wähle beim Stack zuerst **Images hol
 
 Optional **Volumes vorher sichern** wählen. Dock prüft den Platz und stoppt die betroffenen Dienste während der Sicherung.
 Danach wendet Compose den Stack an. Die Archive liegen auf dem Docker-Host, nicht im Dock-Datenspeicher.
+Ist der Haken gesetzt und die Sicherung für deine Auswahl nicht möglich, bleibt das Update gesperrt, bis die Prüfung klappt oder du den Haken herausnimmst.
+Mit **Erneut prüfen** startest du die Prüfung neu.
 
 Die Stack-Sicherungen stehen unter **Stacks → Sicherungen** zum Wiederherstellen oder Löschen bereit.
 Bind-Mounts und Daten außerhalb der gesicherten Volumes brauchen eine eigene Sicherung.

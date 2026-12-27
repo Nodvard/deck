@@ -8,10 +8,12 @@ import json
 
 import asyncssh
 import pytest
-from nodvard_sdk import ActionResult, ActionSpec, DryRunReport, HostStatus, Risk
+from nodvard_sdk import ActionRequest, ActionResult, ActionSpec, Actor, DryRunReport, HostStatus, Risk
 from nodvard_sdk.capabilities import ActionExecutor, HostProvider, MetricsProvider
 from sqlalchemy import update
 
+from nodvard_deck.core import gate
+from nodvard_deck.core.gate import GateOutcome
 from nodvard_deck.ext.runtime import get_extension_runtime
 
 
@@ -1030,24 +1032,251 @@ async def test_trigger_host_action_accepts_params_that_match_the_schema(client, 
     token, host_id = await _params_host(client)
     _register_params_spec()
 
-    for payload in ({"container": "web"}, {"container": "web-2", "mode": "hard", "retries": 5}, {"container": "web", "extra": 1}):
+    for payload in ({"container": "web"}, {"container": "web-2", "mode": "hard", "retries": 5}):
         r = await _trigger_demo(client, token, host_id, payload)
         assert r.status_code == 202, r.text
         assert r.json()["status"] == "proposed"
         assert r.json()["payload"] == payload
-    assert await _action_count(db_session) == 3
+    assert await _action_count(db_session) == 2
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("schema", [None, {}])
-async def test_trigger_host_action_without_params_schema_takes_any_payload(client, db_session, schema):
+async def test_trigger_host_action_without_params_schema_takes_no_fields(client, db_session, schema):
     token, host_id = await _params_host(client)
     _register_params_spec(schema)
 
-    r = await _trigger_demo(client, token, host_id, {"container": 7, "irgendwas": [1, 2]})
+    r = await _trigger_demo(client, token, host_id, {"irgendwas": [1, 2]})
+    assert r.status_code == 422, r.text
+    assert r.json()["detail"] == "Ungültige Angaben für „Dienst neu starten“: Das Feld „irgendwas“ ist hier nicht vorgesehen."
+    assert await _action_count(db_session) == 0
+
+    r = await _trigger_demo(client, token, host_id, {})
+    assert r.status_code == 202, r.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "schema",
+    [_PARAMS_SCHEMA, {**_PARAMS_SCHEMA, "additionalProperties": False}, {"required": ["container"]}],
+    ids=["schema", "zusatzfelder-verboten", "nur-pflichtfelder"],
+)
+async def test_trigger_host_action_rejects_fields_the_schema_does_not_name(client, db_session, schema):
+    token, host_id = await _params_host(client)
+    _register_params_spec(schema)
+
+    r = await _trigger_demo(client, token, host_id, {"container": "web", "command": "docker rm test"})
+    assert r.status_code == 422, r.text
+    assert r.json()["detail"] == "Ungültige Angaben für „Dienst neu starten“: Das Feld „command“ ist hier nicht vorgesehen."
+    assert await _action_count(db_session) == 0
+
+    r = await _trigger_demo(client, token, host_id, {"container": "web"})
+    assert r.status_code == 202, r.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", [True, {}, {"type": "integer"}], ids=["true", "leeres-schema", "schema"])
+async def test_trigger_host_action_accepts_extra_fields_the_schema_allows(client, db_session, extra):
+    token, host_id = await _params_host(client)
+    _register_params_spec({**_PARAMS_SCHEMA, "additionalProperties": extra})
+    payload = {"container": "web", "extra": 1}
+
+    r = await _trigger_demo(client, token, host_id, payload)
 
     assert r.status_code == 202, r.text
-    assert await _action_count(db_session) == 1
+    assert r.json()["payload"] == payload
+
+
+_COMPOSED_SCHEMAS = {
+    "oneOf": {"oneOf": [{"properties": {"ziel": {"type": "string"}}}, {"required": ["ziel"]}]},
+    "anyOf": {"anyOf": [{"required": ["ziel"]}]},
+    "allOf": {"properties": {"container": {"type": "string"}}, "allOf": [{"properties": {"ziel": {"type": "string"}}}]},
+    "verschachtelt": {"oneOf": [{"allOf": [{"anyOf": [{"properties": {"ziel": {"type": "string"}}}]}]}]},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("schema", _COMPOSED_SCHEMAS.values(), ids=_COMPOSED_SCHEMAS.keys())
+async def test_trigger_host_action_accepts_fields_named_in_schema_branches(client, db_session, schema):
+    token, host_id = await _params_host(client)
+    _register_params_spec(schema)
+
+    bad = await _trigger_demo(client, token, host_id, {"ziel": "nas", "command": "docker rm test"})
+    assert bad.status_code == 422, bad.text
+    assert "Das Feld „command“ ist hier nicht vorgesehen." in bad.json()["detail"]
+    assert await _action_count(db_session) == 0
+
+    ok = await _trigger_demo(client, token, host_id, {"ziel": "nas"})
+    assert ok.status_code == 202, ok.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("schema", [
+    {"$ref": "#/$defs/a", "$defs": {"a": {"properties": {"ziel": {}}}}},
+    {"patternProperties": {"^ziel$": {}}},
+    {"if": {"properties": {"ziel": {}}}, "then": {"required": ["ziel"]}},
+], ids=["ref", "patternProperties", "if-then"])
+async def test_trigger_host_action_does_not_resolve_other_schema_keywords(client, schema):
+    token, host_id = await _params_host(client)
+    _register_params_spec(schema)
+    r = await _trigger_demo(client, token, host_id, {"ziel": "nas"})
+    assert r.status_code == 422, r.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("properties,status_code", [({}, 422), ({"command": {"type": "string"}}, 202)])
+async def test_trigger_host_action_closed_schema_must_name_the_command_field(client, properties, status_code):
+    token, host_id = await _params_host(client)
+    get_extension_runtime().actions.register("demo-ext", ActionSpec(
+        action_type="demo.restart", label="Dienst neu starten", permissions=["hosts.execute"], command_field="command",
+        params_schema={"type": "object", "properties": properties, "additionalProperties": False},
+    ))
+    r = await _trigger_demo(client, token, host_id, {"command": "uptime"})
+    assert r.status_code == status_code, r.text
+
+
+@pytest.fixture
+def stored_proposal(client, file_db):
+    """Legt eine Aktion mit Ausführer an und dazu einen offenen Vorschlag direkt in der Datenbank."""
+    calls = []
+    spec = ActionSpec(
+        action_type="demo.remove", label="Volume löschen", host_tags=["docker"],
+        params_schema={"type": "object", "properties": {"volume": {"type": "string"}}},
+    )
+
+    class _Executor(_FakeShellExecutor):
+        action_types = frozenset({"demo.remove"})
+
+        async def execute(self, req) -> ActionResult:
+            calls.append(req.payload)
+            return ActionResult(success=True)
+
+    class _Provider(_FakeHostProvider):
+        async def host_actions(self, provider_ref: str) -> list[ActionSpec]:
+            return [spec]
+
+    async def create(payload, *, source, ext_id="core", pinned=True):
+        from nodvard_deck.models import Action
+
+        runtime = get_extension_runtime()
+        owner = "fake-provider" if source == "provider" else "demo-ext"
+        if source == "provider":
+            runtime.capabilities.provide(owner, HostProvider, _Provider())
+        elif source == "registry":
+            runtime.actions.register(owner, spec)
+        runtime.capabilities.provide(owner, ActionExecutor, _Executor())
+        async with file_db.begin() as session:
+            ctx = await _host_with_provider(client, session)
+            action = Action(
+                ext_id=ext_id, action_type="demo.remove", host_id=ctx["host"]["id"], payload=payload,
+                risk=Risk.HIGH.value, status="proposed", proposed_by_type="user", proposed_by_id="test-owner",
+                reason="Aufräumen",
+                gate_decision={"rule": "autonomy:propose", **({"executor_ext_id": owner} if pinned else {})},
+            )
+            session.add(action)
+            await session.flush()
+            return action.id, _auth_header(ctx["token"])
+
+    return create, calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pinned", [True, False], ids=["mit-anbieter", "ohne-anbieter"])
+@pytest.mark.parametrize("source", ["registry", "provider"])
+async def test_approval_denies_stored_proposal_with_undeclared_field(client, stored_proposal, source, pinned):
+    create, calls = stored_proposal
+    action_id, headers = await create({"volume": "daten", "command": "docker volume rm test"}, source=source, pinned=pinned)
+
+    result = await client.post(f"/api/v1/actions/{action_id}/approve", headers=headers)
+
+    assert result.status_code == 409, result.text
+    assert "Das Feld „command“ ist für diese Aktion nicht vorgesehen. Bitte die Aktion erneut vorschlagen." in result.json()["detail"]
+    assert calls == []
+    action = (await client.get(f"/api/v1/actions/{action_id}", headers=headers)).json()
+    assert action["status"] == "denied"
+    assert action["gate_decision"]["rule"] == "host_action_undeclared_field"
+    assert "„command“" in action["gate_decision"]["detail"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload,options", [
+    ({"volume": "daten"}, {"source": "registry"}),
+    ({"volume": "daten"}, {"source": "provider"}),
+    ({}, {"source": "provider"}),
+    ({"volume": "daten", "command": "x"}, {"source": "registry", "ext_id": "demo-ext"}),
+    ({"volume": "daten", "command": "x"}, {"source": "unbekannt"}),
+], ids=["registry", "anbieter", "ohne-felder", "modul-mit-zusatzfeld", "aktionsart-weg"])
+async def test_approval_still_runs_other_stored_proposals(client, stored_proposal, payload, options):
+    create, calls = stored_proposal
+    action_id, headers = await create(payload, **options)
+    result = await client.post(f"/api/v1/actions/{action_id}/approve", headers=headers)
+    assert result.status_code == 200, result.text
+    assert calls == [payload]
+
+
+@pytest.mark.asyncio
+async def test_approval_checks_the_action_type_of_the_stored_executor(client, stored_proposal):
+    """Bietet der Anbieter inzwischen dieselbe Aktionsart an, gilt weiter die der gespeicherten Erweiterung."""
+    class _OtherProvider(_FakeHostProvider):
+        async def host_actions(self, provider_ref: str) -> list[ActionSpec]:
+            return [ActionSpec(action_type="demo.remove", label="Anders", command_field="command")]
+
+    create, calls = stored_proposal
+    get_extension_runtime().capabilities.provide("fake-provider", HostProvider, _OtherProvider())
+    action_id, headers = await create({"command": "x"}, source="registry")
+    result = await client.post(f"/api/v1/actions/{action_id}/approve", headers=headers)
+    assert result.status_code == 409, result.text
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_approval_ignores_the_same_action_type_of_another_extension(client, stored_proposal):
+    create, calls = stored_proposal
+    get_extension_runtime().actions.register("other-ext", ActionSpec(action_type="demo.remove", label="Anders"))
+    action_id, headers = await create({"volume": "daten"}, source="unbekannt")
+    result = await client.post(f"/api/v1/actions/{action_id}/approve", headers=headers)
+    assert result.status_code == 200, result.text
+    assert calls == [{"volume": "daten"}]
+
+
+@pytest.mark.asyncio
+async def test_approval_escapes_hidden_characters_in_the_field_name(client, stored_proposal):
+    create, _ = stored_proposal
+    action_id, headers = await create({"a\n\u202eb": 1}, source="registry")
+    result = await client.post(f"/api/v1/actions/{action_id}/approve", headers=headers)
+    assert result.status_code == 409, result.text
+    assert r'Das Feld „"a\n\u202eb"“' in result.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_approval_asks_the_provider_only_for_proposals_with_fields(client, stored_proposal, monkeypatch):
+    create, calls = stored_proposal
+    action_id, headers = await create({}, source="provider")
+
+    async def unexpected(_host):
+        raise AssertionError("Anbieter gefragt")
+
+    monkeypatch.setattr(gate, "provider_action_specs", unexpected)
+    result = await client.post(f"/api/v1/actions/{action_id}/approve", headers=headers)
+    assert result.status_code == 200, result.text
+    assert calls == [{}]
+
+
+@pytest.mark.asyncio
+async def test_trigger_host_action_accepts_only_the_command_field_besides_the_schema(client, db_session):
+    token, host_id = await _params_host(client)
+    _register_shell_exec_spec()
+    url = f"/api/v1/hosts/{host_id}/actions/shell.exec"
+
+    bad = await client.post(
+        url, json={"payload": {"command": "uptime", "ziel": "nas"}, "reason": "Test"}, headers=_auth_header(token),
+    )
+    assert bad.status_code == 422, bad.text
+    assert "Das Feld „ziel“ ist hier nicht vorgesehen." in bad.json()["detail"]
+    assert await _action_count(db_session) == 0
+
+    ok = await client.post(url, json={"payload": {"command": "uptime"}, "reason": "Test"}, headers=_auth_header(token))
+    assert ok.status_code == 202, ok.text
 
 
 @pytest.mark.asyncio
@@ -1075,6 +1304,11 @@ async def test_trigger_host_action_checks_params_of_provider_specific_specs(clie
     bad = await client.post(url, json={"payload": {}, "reason": "Test"}, headers=_auth_header(token))
     assert bad.status_code == 422, bad.text
     assert "„snapname“ fehlt" in bad.json()["detail"]
+    extra = await client.post(
+        url, json={"payload": {"snapname": "vor-update", "note": "x"}, "reason": "Test"}, headers=_auth_header(token),
+    )
+    assert extra.status_code == 422, extra.text
+    assert "Das Feld „note“ ist hier nicht vorgesehen." in extra.json()["detail"]
     assert await _action_count(db_session) == 0
 
     ok = await client.post(url, json={"payload": {"snapname": "vor-update"}, "reason": "Test"}, headers=_auth_header(token))
@@ -1091,25 +1325,39 @@ async def test_provider_action_fingerprint_uses_its_spec(client, db_session):
         provider_id = "status-provider"
 
         async def host_actions(self, provider_ref):
-            return [ActionSpec(action_type="demo.refresh", label="Status aktualisieren")]
+            return [ActionSpec(
+                action_type="demo.refresh", label="Status aktualisieren",
+                params_schema={"properties": {"note": {"type": "string", "x-fingerprint-optional-string": True}}},
+            )]
 
     token, host_id = await _params_host(client)
     host = await db_session.get(Host, host_id)
     host.provider_ext_id = _StatusProvider.provider_id
     await db_session.flush()
     get_extension_runtime().capabilities.provide(_StatusProvider.provider_id, HostProvider, _StatusProvider())
-    url = f"/api/v1/hosts/{host_id}/actions/demo.refresh"
-
-    for payload in ({}, {"note": "Statustafel"}):
-        response = await client.post(url, json={"payload": payload, "reason": "Test"}, headers=_auth_header(token))
+    for payload in ({}, {"note": ""}):
+        response = await client.post(
+            f"/api/v1/hosts/{host_id}/actions/demo.refresh", json={"payload": payload, "reason": "Test"},
+            headers=_auth_header(token),
+        )
         assert response.status_code == 202, response.text
-        assert response.json()["payload"] == payload
+
+    # Die Route lehnt Zusatzfelder ab, Module dürfen sie über das Gate mitgeben.
+    [spec] = await _StatusProvider().host_actions("")
+    decision = await gate.propose(
+        db_session, ext_id=_StatusProvider.provider_id, command_field=None, spec=spec,
+        request=ActionRequest(
+            action_type="demo.refresh", payload={"anzeige": "Statustafel"}, host_ref=host_id, risk=spec.default_risk,
+            proposed_by=Actor.extension(_StatusProvider.provider_id), reason="Test",
+        ),
+    )
+    assert decision.outcome == GateOutcome.REQUIRE_CONFIRMATION
 
     fingerprints = (await db_session.scalars(
         select(ActionFlapHistory.fingerprint).where(ActionFlapHistory.host_id == host_id)
     )).all()
-    assert len(fingerprints) == 2
-    assert fingerprints[0] == fingerprints[1]
+    assert len(fingerprints) == 3
+    assert len(set(fingerprints)) == 1
 
 
 @pytest.mark.asyncio

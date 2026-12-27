@@ -61,6 +61,11 @@ def _answer(text="Alles gut."):
     return {"choices": [{"message": {"role": "assistant", "content": text}}]}
 
 
+def _thinking(finish_reason="length", content=None, reasoning="Ich denke noch nach."):
+    return {"choices": [{"index": 0, "finish_reason": finish_reason,
+                         "message": {"role": "assistant", "content": content, "reasoning": reasoning}}]}
+
+
 class _ResponseStream(httpx.AsyncByteStream):
     def __init__(self, body, *, delay=0):
         self.body = body
@@ -375,6 +380,133 @@ async def test_non_json_completion_is_rejected():
     async with _context(lambda request: httpx.Response(200, text="kein JSON")) as ctx:
         result = await test_connection(ctx)
     assert result["error_code"] == "invalid_response"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["test", "health", "cached_health"])
+@pytest.mark.parametrize("content", [None, "", " \n"])
+async def test_probe_accepts_reasoning_model_that_used_up_the_limit(operation, content, caplog):
+    from nodvard_deck_ext_shield.ai import ConfiguredAIProvider
+    from nodvard_deck_ext_shield.openai_compat import OpenAICompatProvider, test_connection
+
+    key = _token()
+    caplog.set_level(logging.DEBUG)
+    posts = []
+
+    def answer(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": [{"id": "hauptmodell"}]})
+        posts.append(json.loads(request.content))
+        return httpx.Response(200, json=_thinking(content=content, reasoning=f"Prüfe {key}"))
+
+    async with _context(answer, key=key) as ctx:
+        if operation == "test":
+            result = await test_connection(ctx)
+            assert result["ok"] is True and result["error_code"] is None
+            assert result["models"] == [{"value": "hauptmodell", "label": "hauptmodell"}]
+            shown = json.dumps(result)
+        else:
+            health = await (OpenAICompatProvider(ctx).health() if operation == "health"
+                            else ConfiguredAIProvider(ctx).cached_health())
+            assert health.ok is True and health.message == "KI-Server erreichbar."
+            shown = health.message
+    assert len(posts) == 1 and posts[0]["max_tokens"] == 8
+    assert key not in shown + caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [
+    _thinking("stop"), _thinking(None), _thinking("content_filter", ""),
+    {"choices": [{"finish_reason": "length"}]},
+    {"choices": [{"finish_reason": "length", "message": {"content": 3}}]},
+    {"choices": [], "finish_reason": "length"},
+])
+async def test_probe_still_rejects_other_empty_answers(body):
+    from nodvard_deck_ext_shield.openai_compat import OpenAICompatProvider, test_connection
+
+    async with _context(lambda request: httpx.Response(200, json=body)) as ctx:
+        result = await test_connection(ctx)
+        health = await OpenAICompatProvider(ctx).health()
+    assert result["ok"] is False and result["error_code"] == "invalid_response"
+    assert health.ok is False and "keinen Antworttext" in health.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("primary", ["leer", 400, 422])
+@pytest.mark.parametrize("failover", [False, True])
+async def test_real_calls_keep_requiring_text_without_retry(primary, failover):
+    from nodvard_deck_ext_shield.openai_compat import UNAVAILABLE_TEXT, OpenAICompatProvider
+
+    calls = []
+
+    def answer(request):
+        calls.append((request.url.host, json.loads(request.content)))
+        if request.url.host == "fallback.test":
+            return httpx.Response(200, json=_answer("Ersatzantwort"))
+        return httpx.Response(200, json=_thinking()) if primary == "leer" else httpx.Response(primary)
+
+    settings = {"openai_compat_url": "https://primary.test", "openai_compat_model": "haupt"}
+    if failover:
+        settings.update(openai_compat_failover_url="https://fallback.test", openai_compat_failover_model="ersatz")
+    async with _context(answer, settings) as ctx:
+        result = await OpenAICompatProvider(ctx).complete("Frage")
+    assert result == ("[Failover-Modell] Ersatzantwort" if failover else UNAVAILABLE_TEXT)
+    assert [host for host, _ in calls] == (["primary.test", "fallback.test"] if failover else ["primary.test"])
+    assert all("max_tokens" not in payload for _, payload in calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["test", "health"])
+@pytest.mark.parametrize("status", [400, 422])
+@pytest.mark.parametrize("retry", [200, 400])
+async def test_probe_repeats_rejected_limit_once_without_it(operation, status, retry, caplog):
+    from nodvard_deck_ext_shield.openai_compat import OpenAICompatProvider, test_connection
+
+    key = _token()
+    caplog.set_level(logging.DEBUG)
+    posts = []
+
+    def answer(request):
+        if request.method == "GET":
+            return httpx.Response(404)
+        posts.append(request)
+        if "max_tokens" in json.loads(request.content):
+            return httpx.Response(status, json={"error": f"max_tokens wird nicht unterstützt {key}"})
+        return httpx.Response(200, json=_answer("OK")) if retry == 200 else httpx.Response(retry, json={"error": key})
+
+    async with _context(answer, key=key) as ctx:
+        if operation == "test":
+            result = await test_connection(ctx)
+            ok, shown = result["ok"], json.dumps(result)
+            if retry != 200:
+                assert result["error_code"] == "http" and "HTTP 400" in result["message"]
+        else:
+            health = await OpenAICompatProvider(ctx).health()
+            ok, shown = health.ok, health.message
+    assert ok is (retry == 200)
+    probe = {"model": "hauptmodell", "messages": [{"role": "user", "content": "Antworte nur mit OK."}], "stream": False}
+    assert [json.loads(request.content) for request in posts] == [{**probe, "max_tokens": 8}, probe]
+    assert {str(request.url) for request in posts} == {"https://primary.test/v1/chat/completions"}
+    assert {request.headers["authorization"] for request in posts} == {f"Bearer {key}"}
+    assert key not in shown + caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "code"), [(401, "auth"), (403, "auth"), (404, "http"), (429, "http"),
+                                              (500, "http"), (503, "http")])
+async def test_probe_does_not_repeat_other_errors(status, code):
+    from nodvard_deck_ext_shield.openai_compat import OpenAICompatProvider, test_connection
+
+    calls = []
+
+    def answer(request):
+        calls.append(request)
+        return httpx.Response(status)
+
+    async with _context(answer) as ctx:
+        result = await test_connection(ctx)
+        assert result["ok"] is False and result["error_code"] == code and len(calls) == 1
+        assert (await OpenAICompatProvider(ctx).health()).ok is False and len(calls) == 2
 
 
 @pytest.mark.asyncio

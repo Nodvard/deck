@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -39,6 +40,29 @@ def test_release_prueft_grossmengen_vor_dem_bauen():
     for step in (steps[backend], steps[frontend]):
         assert "continue-on-error" not in step
         assert "if" not in step
+
+
+@pytest.mark.parametrize("seconds,expected", [(299, 0), (300, 1)])
+def test_grossmengen_zeitgrenze(tmp_path, seconds, expected):
+    yaml = pytest.importorskip("yaml")
+    workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["grossmengen"]["steps"]
+    names = [step.get("name") for step in steps]
+    start = names.index("Großmengen-Zeitmessung starten")
+    assert names[start + 1:start + 4] == [
+        "Großmengen im Backend prüfen", "Großmengen im Frontend prüfen", "Großmengen-Zeitgrenze prüfen",
+    ]
+    env_file = tmp_path / "env"
+    env = {**os.environ, "GITHUB_ENV": str(env_file)}
+    for step, now, code in [(steps[start], 100, 0), (steps[start + 3], 100 + seconds, expected)]:
+        assert step["shell"] == "python"
+        assert "continue-on-error" not in step and "if" not in step
+        script = f"import time\ntime.monotonic = lambda: {now}\n" + step["run"]
+        result = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, check=False, timeout=10)
+        assert result.returncode == code, result.stderr
+        assert b"Traceback" not in result.stderr
+        env.update(line.split("=", 1) for line in env_file.read_text().splitlines())
+
 
 def _pruefe_anleitungen(root, commands):
     interne_anleitung = root / "docs/VEROEFFENTLICHEN.md"

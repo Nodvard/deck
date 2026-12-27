@@ -7,6 +7,11 @@ Sicherheitslücken: Paketname, installierte Version, CVE, Schwere und die Versio
 Die Karte zählt hohe und kritische Funde. **Updates ansehen** öffnet die Update-Zentrale für diesen Server.
 Ein Fund installiert keine Updates. Eine fehlgeschlagene oder nicht unterstützte Prüfung gilt nicht als Entwarnung.
 
+Je Quellpaket führt Shield höchstens 100 Funde einzeln auf, die schwersten zuerst. Darunter steht, wie viele weitere es
+in welchen Paketen gibt; die Zahlen für hohe und kritische Funde zählen alle mit. Zehntausende Funde auf einmal
+stammen meist von alten Kernelpaketen, die noch installiert sind. Sie verschwinden mit der nächsten Prüfung, nachdem du
+diese Pakete entfernt hast.
+
 Bei einer Anmeldung ohne root liest Shield die Paketliste per Hilfsskript, wenn dessen Prüfsumme mit der des
 mitgelieferten Skripts übereinstimmt und `sudo -n` beim Aufruf `version` eine ausreichende Version meldet.
 Scheitert diese Vorprüfung, fragt Shield die Pakete direkt mit `dpkg-query` oder `rpm` ab, je nach Zugriffsrechten
@@ -23,15 +28,27 @@ den [Red-Hat-Sicherheitsdaten](https://access.redhat.com/security/data).
 Für Fedora werden öffentliche Bodhi-Sicherheitsmeldungen verwendet, da kein offizieller OVAL-/CSAF-Feed
 verfügbar ist. Sie erfassen veröffentlichte Sicherheitsupdates; noch nicht veröffentlichte Behebungen und
 Meldungen ohne zuordenbare CVE sind damit nicht vollständig abgedeckt.
-Debian wird nach Distributionscodename abgeglichen, Ubuntu über die offiziellen JSON-Daten im OSV-Archiv.
-Ubuntu-Pro-/ESM-Daten werden nicht mit dem normalen Ubuntu-Paketbestand vermischt. Ein Stand, für den nur noch
-Pro-Daten vorliegen, wird als nicht unterstützt angezeigt. Bei Ubuntu verarbeitet Shield auch größere
-Sicherheitsarchive und begrenzt den Speicherbedarf einzelner Einträge. Fehlen Daten für eine Ubuntu-Version,
-überschreiten sie deren Speichergrenze oder dauert das Entpacken zu lange, bleibt das Archiv für andere Server
-verfügbar; bei einem Abbruch nennt Shield den Grund und was du tun kannst. Bei ungültigen Meldungen in einem
-zwischengespeicherten Archiv versucht Shield den Neuabruf noch während derselben Prüfung. Schlägt er fehl, bleiben die
-lesbaren Funde erhalten. Enthält ein neu geladenes Archiv weiterhin ungültige Meldungen, verwendet Shield die lesbaren
-Daten daraus bis zur nächsten regulären Aktualisierung. Ein beschädigtes Archiv lädt Shield bei der nächsten Prüfung neu.
+Debian wird nach Distributionscodename abgeglichen, Ubuntu über die offiziellen JSON-Daten im OSV-Archiv. Bei beiden
+meldet Shield nur Lücken, für die ein Update bereitsteht. Lücken ohne verfügbare Korrektur nennt die Karte als Zahl,
+denn gegen sie hilft noch kein Update.
+
+Ubuntu-Versionen, für die keine oder kaum noch Korrekturen ohne Ubuntu Pro erscheinen, zeigt Shield als nicht unterstützt
+an. Das betrifft Versionen nach dem Ende der allgemeinen Unterstützung, derzeit 20.04 und älter sowie 25.04 und 25.10.
+Das Archiv nennt für sie teils weiter neue Lücken, die Korrekturen stehen aber nur in den Daten von Ubuntu Pro (ESM), und
+diese wertet Shield nicht aus. Shield kann den Stand eines solchen Servers deshalb nicht bewerten, auch nicht mit aktivem
+Ubuntu Pro, und zeigt dort auch keine älteren Lücken an, für die es noch ein freies Update gibt. Damit Shield den Server
+wieder prüfen kann, wechsle auf eine Ubuntu-Version, die noch allgemeine Sicherheitsupdates erhält.
+
+Das Ubuntu-Archiv ist komprimiert rund 75 MB und entpackt rund 14 GiB groß. Shield fragt höchstens einmal am Tag nach
+einem neuen Stand und liest das Archiv nur, wenn es sich geändert hat. Daraus entsteht im Deck-Datenordner ein Index von
+rund 10 MB, den alle Ubuntu-Server gemeinsam nutzen; das Archiv selbst wird danach gelöscht. Der Aufbau dauert einige
+Minuten, auf kleinen Rechnern länger, und die erste Prüfung des Tages wartet darauf. Größe, Zeit und Arbeitsspeicher sind
+dabei begrenzt. Einzelne ungültige oder zu große Meldungen lässt Shield aus und nennt ihre Anzahl; soweit vorhanden,
+gelten für sie die Angaben aus dem letzten vollständigen Stand. Ist das Archiv als Ganzes nicht lesbar oder die Quelle
+nicht erreichbar, verwendet Shield den letzten geprüften Stand und nennt dessen Alter. Dasselbe unlesbare Archiv liest
+Shield erst nach einer Stunde erneut. Einen beschädigten Index baut Shield noch während derselben Prüfung neu auf.
+Nennt das Archiv seit 90 Tagen keine neuen Korrekturen, gilt es als veraltet und die Prüfung als unvollständig.
+
 RHEL 8 und 9 verwenden OVAL einschließlich noch
 nicht behobener Lücken, RHEL ab Version 10 die veröffentlichten CSAF-Sicherheitsmeldungen. Noch nicht behobene
 Lücken sind in diesen CSAF-Meldungen nicht vollständig enthalten. Nicht mit der Paketliste prüfbare OVAL-Regeln

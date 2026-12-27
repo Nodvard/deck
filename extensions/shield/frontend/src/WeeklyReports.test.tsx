@@ -47,6 +47,36 @@ beforeEach(() => {
 });
 
 describe("Wochenberichte", () => {
+  it("nennt im Wochenbericht die Gesamtzahl einschließlich ausgelassener CVE-Funde", async () => {
+    const fallback = fetchReports();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input.toString().endsWith("/reports/w1")) return json({ ...REPORT, hosts: [{
+        ...REPORT.hosts[0], cve: { ...REPORT.hosts[0].cve, findings: 501, critical: 201, high: 0 },
+      }] });
+      return fallback(input, init);
+    }));
+    render(<WeeklyReports />);
+    const host = within(await screen.findByTestId("report-host-pi"));
+    expect(host.getByText("501 Funde insgesamt, davon 201 kritisch und 0 hoch")).toBeInTheDocument();
+  });
+
+  it("nennt CVEs ohne Korrektur auch nach einer unvollständigen Prüfung", async () => {
+    const fallback = fetchReports();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input.toString().endsWith("/reports/w1")) return json({ ...REPORT, hosts: [{
+        ...REPORT.hosts[0], cve: {
+          ...REPORT.hosts[0].cve, status: "error", findings: null, critical: null, high: null,
+          unrated: { no_fix: 2, unimportant: 0, undetermined: 0 },
+        },
+      }] });
+      return fallback(input, init);
+    }));
+    render(<WeeklyReports />);
+    const host = within(await screen.findByTestId("report-host-pi"));
+    expect(host.getByText("Prüfung fehlgeschlagen")).toBeInTheDocument();
+    expect(host.getByText(/2 Lücken ohne verfügbare Korrektur/)).toBeInTheDocument();
+  });
+
   it("zeigt CVEs ohne Korrektur oder Bewertung getrennt von der Fundliste", async () => {
     const fallback = fetchReports();
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -60,7 +90,7 @@ describe("Wochenberichte", () => {
     }));
     render(<WeeklyReports />);
     const host = within(await screen.findByTestId("report-host-pi"));
-    expect(host.getByText("0 Funde in der Fundliste, davon 0 kritisch und 0 hoch")).toBeInTheDocument();
+    expect(host.getByText("0 Funde insgesamt, davon 0 kritisch und 0 hoch")).toBeInTheDocument();
     expect(host.queryByText("5 Funde, davon 0 kritisch und 0 hoch")).toBeNull();
     expect(host.getByText(/2 Lücken ohne verfügbare Korrektur.*1 von Debian als unbedeutend.*3 Lücken noch nicht bewertet/)).toBeInTheDocument();
     expect(host.getByText(/4 Lücken bei Paketen, die nicht aus Debian stammen/)).toBeInTheDocument();
@@ -139,7 +169,7 @@ describe("Wochenberichte", () => {
     expect(external.getByText(externalText)).toBeInTheDocument();
     expect(external.getByText("Anzahl offener Ports unbekannt")).toBeInTheDocument();
     expect(cve.getByText("Abgebrochen")).toBeInTheDocument();
-    expect(cve.queryByText(/0 Funde in der Fundliste/)).toBeNull();
+    expect(cve.queryByText(/0 Funde insgesamt/)).toBeNull();
     expect(external.queryByText("0 offene Ports")).toBeNull();
   });
 
@@ -264,7 +294,7 @@ describe("Wochenberichte", () => {
     expect(pi.getByText(/Bedrohung gefunden: 1 Fund/)).toBeInTheDocument();
     expect(pi.getByText("2 gesperrte Adressen")).toBeInTheDocument();
     expect(pi.getByText("78 / 100")).toBeInTheDocument();
-    expect(pi.getByText("3 Funde in der Fundliste, davon 1 kritisch und 2 hoch")).toBeInTheDocument();
+    expect(pi.getByText("3 Funde insgesamt, davon 1 kritisch und 2 hoch")).toBeInTheDocument();
     expect(pi.getByText("2 offene Ports, davon 1 neu")).toBeInTheDocument();
     expect(pi.getByText("Zertifikat läuft bald ab.")).toBeInTheDocument();
     expect(pi.getByText("/tmp/test.txt")).toBeInTheDocument();
