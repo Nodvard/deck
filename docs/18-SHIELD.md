@@ -141,9 +141,11 @@ etwa wegen einer unerreichbaren Zusatzquelle; auf Alpine Linux lädt Shield vorh
 meldet Shield „Erledigt“ erst, wenn die Statusabfrage das Programm danach auch findet. Scheitert die Installation, nennt
 Shield den Grund, wenn es ihn kennt: Fehlt das Paket in den Paketquellen des Servers, etwa Lynis bei Alpine Linux (dort
 nur in „edge/testing“), zeigt Shield das an. Sind die Paketlisten leer, weil die Quellen nicht erreichbar sind, bleibt es
-bei der allgemeinen Meldung. Das Hilfsskript hat dafür die Version 48. Den Einrichtungsbefehl führst du nur für Server
-erneut aus, deren Konto sudo ausschließlich für den Shield-Helfer nutzen darf; bei root oder vollem sudo läuft der Befehl
-von Deck direkt mit der neuen Logik.
+bei der allgemeinen Meldung. Das Hilfsskript hat dafür die Version 49. Für diese Installation führst du den
+Einrichtungsbefehl nur auf Servern erneut aus, deren Konto sudo ausschließlich für den Shield-Helfer nutzen darf; bei root
+oder vollem sudo läuft der Befehl von Deck direkt mit der neuen Logik. Die [SSH-Härtung](18-SSH-HAERTUNG.md) und die
+Fail2ban-Einstellungen brauchen das Hilfsskript in Version 49 dagegen auch bei vollem sudo. Führe den Einrichtungsbefehl
+dafür nach dem Update erneut aus. Meldet sich Deck als root an, ist nichts zu tun.
 
 ## Update-Suche, Update-Zentrale und Tagesbericht
 
@@ -167,9 +169,9 @@ ein laufender oder fehlgeschlagener Paketlauf hält auch einen aufgeschobenen Ne
 Alle Shield-Jobs, einschließlich des Wochenberichts, brauchen beim Start über die Jobliste das Recht zur
 Shield-Verwaltung. Virenscans, der Echtzeit-Wächter und automatische Updates brauchen zusätzlich das Ausführungsrecht
 für Server. Für Helferaufrufe prüft Shield das installierte Hilfsskript gegen die Prüfsumme der mitgelieferten
-Version 42. Ältere Helfer werden auch zum Abfragen laufender Updates nicht mehr angenommen. Darf das Serverkonto nur `sudo`
-für den Shield-Helfer nutzen, führe den Server-Einrichtungsbefehl erneut aus, um den Helfer auf Version 42 zu
-aktualisieren.
+Version 49. Ältere Helfer werden auch zum Abfragen laufender Updates nicht mehr angenommen. Darf das Serverkonto nur `sudo`
+für den Shield-Helfer nutzen, führe den Server-Einrichtungsbefehl erneut aus, um den Helfer auf Version 49 zu
+aktualisieren. Für die SSH-Härtung und die Fail2ban-Einstellungen gilt das auch bei vollem `sudo`.
 
 ## Portprüfung und Container-Portfreigaben
 
@@ -251,7 +253,7 @@ Vor dem Aktivieren führt es `fail2ban-client -t` aus. Nur nach erfolgreichem Te
 Bei einem fehlgeschlagenen Test oder Reload wird die vorherige Datei wiederhergestellt. Ein fehlgeschlagener
 Reload kann den laufenden Dienst bereits teilweise verändert haben; nach Behebung des Fehlers erneut übernehmen.
 
-Benötigt wird das mitgelieferte Shield-Hilfsskript Version 42. Bestehende Server nach dem Deck-Update erneut
+Benötigt wird das mitgelieferte Shield-Hilfsskript Version 49. Bestehende Server nach dem Deck-Update erneut
 einrichten, wenn Shield ein veraltetes Hilfsskript meldet. Die neuen Unterbefehle `fail2ban-config-read` und
 `fail2ban-config-write` haben feste Argumente und prüfen die erlaubten Inhalte; ein frei formulierter Root-Befehl
 wird dafür nicht verwendet.

@@ -125,9 +125,11 @@ because of an unreachable extra source; on Alpine Linux Shield loads the package
 Shield reports "done" only when the status query finds the program afterwards. If the installation fails, Shield names
 the reason when it knows it: if the package is missing from the server's package sources, for example Lynis on Alpine
 Linux (only in "edge/testing"), Shield says so. If the package lists are empty because the sources are unreachable, the
-general message stays. The helper script is version 48 for this. Run the setup command again only for servers whose
-account may use sudo for the Shield helper alone; with root or full sudo, Deck's own command runs directly with the new
-logic.
+general message stays. The helper script is version 49 for this. For this installation, run the setup command again only
+on servers whose account may use sudo for the Shield helper alone; with root or full sudo, Deck's own command runs
+directly with the new logic. [SSH hardening](18-SSH-HARDENING.md) and the Fail2ban settings, however, need helper script
+version 49 even with full sudo. Run the setup command again for them after the update. If Deck logs in as root, there is
+nothing to do.
 
 ## Update search, Update Center and daily report
 
@@ -148,9 +150,10 @@ checks the latest package run again; a running or failed package run also pauses
 
 All Shield jobs, including the weekly report, require the Shield management permission when started from the job list.
 Virus scans, the real-time watcher and automatic updates additionally require the server execution permission. For
-helper calls, Shield verifies the installed helper script against the checksum of bundled version 42. Older helpers
+helper calls, Shield verifies the installed helper script against the checksum of bundled version 49. Older helpers
 are not accepted, including when querying running updates. If the server account is only allowed to use `sudo` for the Shield
-helper, run the server setup command again to update the helper to version 42.
+helper, run the server setup command again to update the helper to version 49. For SSH hardening and the Fail2ban
+settings, this also applies with full `sudo`.
 
 ## Port checks and container port approvals
 
@@ -229,7 +232,7 @@ It runs `fail2ban-client -t` before activation and only runs `fail2ban-client re
 If testing or reloading fails, the previous file is restored. A failed reload may already have partially changed
 the running service; fix the error and apply again.
 
-The bundled Shield helper version 42 is required. Run server setup again after updating Deck if Shield
+The bundled Shield helper version 49 is required. Run server setup again after updating Deck if Shield
 reports an outdated helper. The new `fail2ban-config-read` and `fail2ban-config-write` subcommands accept fixed
 arguments and validate allowed content instead of accepting an arbitrary root command.
 

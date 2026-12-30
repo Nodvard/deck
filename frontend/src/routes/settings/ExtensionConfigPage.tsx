@@ -9,9 +9,10 @@ import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 
 import { GuideLink } from "../../components/GuideLink";
 import { Icon } from "../../components/Icon";
-import { api } from "../../lib/api";
+import { api, ApiError } from "../../lib/api";
 import { CANCELLED, withConfirmation } from "../../lib/confirmation";
 import { EXTENSION_GUIDE } from "../../lib/docs";
+import { confirmExtensionPermissions, extensionEnablePayload } from "../../lib/extensionPermissions";
 import { sameTarget } from "../../lib/targetAddress";
 import { confirmDialog } from "../../state/dialogs";
 import { useAuthStore } from "../../state/auth";
@@ -56,6 +57,7 @@ interface ExtInfo {
   description: string | null;
   icon: string | null;
   state: string;
+  pending_permissions?: string[];
   unavailable?: boolean;
   version: string;
   needs_setup?: boolean;
@@ -220,7 +222,7 @@ export function ExtensionConfigPage(): JSX.Element {
   here.current = location;
 
   const refreshInfo = () => {
-    api.get<ExtInfo>(`/extensions/${extId}`)
+    return api.get<ExtInfo>(`/extensions/${extId}`)
       .then((loaded) => {
         if (!stillOpen(extId)) return;
         // Die Adresse nennt eine alte Kennung der Erweiterung (Lesezeichen, alter Link): die Seite lebt unter der
@@ -307,10 +309,13 @@ export function ExtensionConfigPage(): JSX.Element {
   }
 
   async function enableModule() {
+    if (!info || !(await confirmExtensionPermissions(name, info.pending_permissions)) || !stillOpen(extId)) return;
     setEnabling(true);
     setNotice(null);
     try {
-      const updated = await api.post<ExtInfo>(`/extensions/${encodeURIComponent(extId)}/enable`);
+      const updated = await api.post<ExtInfo>(
+        `/extensions/${encodeURIComponent(extId)}/enable`, extensionEnablePayload(info.pending_permissions),
+      );
       if (!stillOpen(extId)) return;
       if (updated?.state) setInfo((current) => (current ? { ...current, ...updated } : updated));
       if (updated?.state === "enabled") {
@@ -320,7 +325,9 @@ export function ExtensionConfigPage(): JSX.Element {
       }
       refreshInfo();
     } catch (err) {
-      if (stillOpen(extId)) setNotice({ kind: "error", text: errorText(err) });
+      if (!stillOpen(extId)) return;
+      setNotice({ kind: "error", text: errorText(err) });
+      if (err instanceof ApiError && err.status === 409) await refreshInfo();
     } finally {
       setEnabling(false);
     }

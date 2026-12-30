@@ -30,7 +30,7 @@ MARK = "@@scan-rc-0123456789abcdef="
 
 def test_antivirus_reads_the_bundled_helper_version_and_checksum():
     raw = av.HELPER_FILE.read_bytes()
-    expected = (48, hashlib.sha256(raw).hexdigest())
+    expected = (49, hashlib.sha256(raw).hexdigest())
 
     assert re.findall(rb"^HELPER_VERSION=([0-9]+)$", raw, re.MULTILINE) == [str(expected[0]).encode()]
     assert av._bundled_helper(av.HELPER_FILE) == expected

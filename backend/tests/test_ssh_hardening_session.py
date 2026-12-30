@@ -28,6 +28,53 @@ async def session_scope():
     yield object()
 
 
+HANGS = 1000  # länger als jede Frist
+
+
+@pytest.fixture
+async def clock(monkeypatch):
+    """Ruht alles, springt die Uhr sofort zur nächsten Frist; Fristen und Abbrüche bleiben echt."""
+    loop = asyncio.get_running_loop()
+    clock = SimpleNamespace(now=0.0)
+    select = loop._selector.select
+
+    def jump(timeout):
+        clock.now = round(clock.now + (timeout or 0), 3)
+        return select(0)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(loop, "time", lambda: clock.now)
+        patch.setattr(loop._selector, "select", jump)
+        yield clock
+
+
+def slow_server(monkeypatch, clock, *attempts, close_s=0, close_error=None):
+    """Je Versuch die Sekunden bis zur Anmeldung und bis zum Rückgabecode; liefert Startzeiten und Verbindungen."""
+    starts, connections = [], []
+
+    async def log_in(*args, connect_timeout_s, **kwargs):
+        starts.append(clock.now)
+        try:
+            await asyncio.wait_for(asyncio.sleep(attempts[len(starts) - 1][0]), connect_timeout_s)
+        except TimeoutError as exc:
+            raise ssh.SshTimeout("Zeitlimit") from exc
+        connections.append(Mock(wait_closed=AsyncMock(side_effect=close)))
+        return connections[-1]
+
+    async def run(*args, timeout_s, **kwargs):
+        await asyncio.wait_for(asyncio.sleep(attempts[len(starts) - 1][1]), timeout_s)
+        return 0, "", ""
+
+    async def close():
+        await asyncio.sleep(close_s)
+        if close_error is not None:
+            raise close_error
+
+    monkeypatch.setattr(ssh, "connect", log_in)
+    monkeypatch.setattr(ssh, "run", run)
+    return starts, connections
+
+
 async def test_session_keeps_connection_and_verifies_on_a_new_one(monkeypatch):
     monkeypatch.setattr(context, "session_scope", session_scope)
     old, fresh = Mock(), Mock()
@@ -51,6 +98,131 @@ async def test_session_keeps_connection_and_verifies_on_a_new_one(monkeypatch):
     fresh.wait_closed.assert_awaited_once()
     old.close.assert_not_called()
     assert handle._reject_denied.await_count == 2
+
+
+@pytest.mark.parametrize("error", [
+    ssh.SshUnreachable("Verbindung abgewiesen"),
+    ssh.SshTimeout("Zeitlimit"),
+    ssh.SshError("Getrennt"),
+])
+async def test_probe_retries_connection_errors(monkeypatch, error):
+    if type(error) is ssh.SshError:
+        error.__cause__ = asyncssh.ConnectionLost("Getrennt")
+    fresh = Mock(wait_closed=AsyncMock())
+    connect = AsyncMock(side_effect=[error, fresh])
+    monkeypatch.setattr(ssh, "connect", connect)
+    monkeypatch.setattr(ssh, "run", AsyncMock(return_value=(0, "", "")))
+    await context.SshSession(Mock(), Mock(), target(), 10).verify_key()
+    assert connect.await_count == 2
+    fresh.close.assert_called_once()
+
+
+async def test_probe_doubles_wait_after_each_refused_connection(monkeypatch):
+    connect = AsyncMock(side_effect=ssh.SshUnreachable("Verbindung abgewiesen"))
+    sleep = AsyncMock()
+    monkeypatch.setattr(ssh, "connect", connect)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+    with pytest.raises(ssh.SshUnreachable):
+        await context.SshSession(Mock(), Mock(), target(), 10).verify_key()
+
+    assert connect.await_count == 5
+    assert [call.args[0] for call in sleep.await_args_list] == [0.3, 0.6, 1.2, 2.4]
+
+
+@pytest.mark.parametrize("error", [
+    ssh.SshAuthError("Anmeldung abgelehnt"),
+    ssh.HostKeyMismatch("h1", "ed25519", "alt", "neu"),
+    ssh.SshError("Protokollfehler"),
+])
+async def test_probe_does_not_repeat_permanent_errors(monkeypatch, error):
+    connect = AsyncMock(side_effect=error)
+    monkeypatch.setattr(ssh, "connect", connect)
+    with pytest.raises(type(error)):
+        await context.SshSession(Mock(), Mock(), target(), 10).verify_key()
+    connect.assert_awaited_once()
+
+
+async def test_probe_retries_disconnected_command(monkeypatch):
+    fresh = Mock(wait_closed=AsyncMock())
+    monkeypatch.setattr(ssh, "connect", AsyncMock(return_value=fresh))
+    run = AsyncMock(side_effect=[ssh.DisconnectedRun((-1, "", "")), (0, "", "")])
+    monkeypatch.setattr(ssh, "run", run)
+    await context.SshSession(Mock(), Mock(), target(), 10).verify_key()
+    assert run.await_count == fresh.close.call_count == 2
+
+
+async def test_probe_limits_total_time_even_if_connect_hangs(monkeypatch, clock):
+    starts, _ = slow_server(monkeypatch, clock, *[(HANGS, 0)] * 5)
+    with pytest.raises(ssh.SshTimeout):
+        await context.SshSession(Mock(), Mock(), target(), 30).verify_key()
+    assert starts == [0, 10.3, 20.9]
+    assert clock.now == 30.9
+
+
+@pytest.mark.parametrize(("login_s", "session_s"), [(6, 0), (0, 5), (0, 9), (9, 5), (9, 6), (0, 15.9)])
+async def test_probe_waits_for_a_slow_login_and_session_start(monkeypatch, clock, login_s, session_s):
+    starts, connections = slow_server(monkeypatch, clock, (login_s, session_s))
+    await context.SshSession(Mock(), Mock(), target(), 10).verify_key()
+    assert starts == [0]
+    connections[0].close.assert_called_once()
+    assert clock.now == login_s + session_s
+
+
+async def test_connecting_for_over_ten_seconds_counts_as_a_connection_error(monkeypatch, clock):
+    starts = []
+    fresh = Mock(wait_closed=AsyncMock())
+
+    async def connect(*args, **kwargs):
+        starts.append(clock.now)
+        if len(starts) == 1:
+            await asyncio.sleep(11)
+        return fresh
+
+    monkeypatch.setattr(ssh, "connect", connect)
+    monkeypatch.setattr(ssh, "run", AsyncMock(return_value=(0, "", "")))
+    await context.SshSession(Mock(), Mock(), target(), 30).verify_key()
+    assert starts == [0, 10.3]
+    fresh.close.assert_called_once()
+
+
+async def test_hanging_channel_leaves_time_for_a_second_full_attempt(monkeypatch, clock):
+    starts, connections = slow_server(monkeypatch, clock, (1, HANGS), (9, 6.9), close_s=2)
+    await context.SshSession(Mock(), Mock(), target(), 10).verify_key()
+    assert starts == [0, 16.3]
+    assert [connection.close.call_count for connection in connections] == [1, 1]
+
+
+async def test_total_limit_also_covers_hanging_channels(monkeypatch, clock):
+    starts, connections = slow_server(monkeypatch, clock, (9, HANGS), (9, HANGS))
+    with pytest.raises(ssh.SshTimeout):
+        await context.SshSession(Mock(), Mock(), target(), 10).verify_key()
+    assert starts == [0, 16.3]
+    assert clock.now == 32.3
+    assert [connection.close.call_count for connection in connections] == [1, 1]
+
+
+@pytest.mark.parametrize(("session_s", "close_error"), [(5, None), (6.9, None), (6.9, OSError("Getrennt"))])
+async def test_slow_or_failing_close_does_not_undo_a_success(monkeypatch, clock, session_s, close_error):
+    starts, connections = slow_server(monkeypatch, clock, (9, session_s), close_s=2, close_error=close_error)
+    await context.SshSession(Mock(), Mock(), target(), 10).verify_key()
+    assert starts == [0]
+    connections[0].wait_closed.assert_awaited_once()
+
+
+async def test_fourth_attempt_is_usable_after_three_connect_timeouts(monkeypatch, clock):
+    starts, _ = slow_server(monkeypatch, clock, *[(HANGS, 0)] * 3, (1, 4))
+    await context.SshSession(Mock(), Mock(), target(), 4).verify_key()
+    assert starts == [0, 4.3, 8.9, 14.1]
+    assert clock.now == 19.1
+
+
+async def test_pause_shrinks_to_leave_five_seconds_for_the_next_attempt(monkeypatch, clock):
+    starts, _ = slow_server(monkeypatch, clock, *[(HANGS, 0)] * 3, (1, HANGS))
+    with pytest.raises(ssh.SshTimeout):
+        await context.SshSession(Mock(), Mock(), target(), 9).verify_key()
+    assert starts == [0, 9.3, 18.9, 28]
+    assert clock.now == 33
 
 
 async def test_probe_closes_failed_connection(monkeypatch):

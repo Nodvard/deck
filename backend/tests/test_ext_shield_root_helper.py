@@ -77,6 +77,7 @@ def _helper_copy(
 
 def _copy_text(bin_dir: Path, version: int | None) -> str:
     text = SCRIPT.read_text(encoding="ascii").replace(FIXED_PATH, f"PATH={bin_dir}:/usr/bin:/bin")
+    text = text.replace("TMPRUN=/run\n", f"TMPRUN={bin_dir.parent}/run\n")
     if version is not None:
         text = re.sub(r"(?m)^HELPER_VERSION=\d+$", f"HELPER_VERSION={version}", text)
     return text
@@ -157,7 +158,7 @@ rpm() {{
 def test_helper_matches_uses_bundled_version_for_guard_package_paths():
     av = _av()
     assert av.HELPER_SCAN_VERSION == av.HELPER_QUICK_SCAN_VERSION == av.HELPER_WATCH_VERSION == 47
-    assert av.HELPER_BUNDLED[0] == 48
+    assert av.HELPER_BUNDLED[0] == 49
 
 
 def test_helper_matches_rejects_an_older_checksum_for_guard_package_paths():
@@ -980,6 +981,23 @@ def test_guard_rejects_failed_sshd_output(tmp_path, partial):
         assert snap.sshd == {} and snap.ssh_findings == []
         assert "Invalid configuration" in snap.sshd_error
         assert ix.guard_complete(done.stdout)
+
+
+@needs_sh
+@pytest.mark.parametrize("as_root", [False, True])
+def test_guard_names_the_missing_runtime_directory(tmp_path, as_root):
+    """Mit Hilfsskript und bei Anmeldung als root ohne: gleiche Meldung, und der Ordner bleibt, wie er ist."""
+    ix = _ix()
+    bin_dir, patterns = _guard_world(tmp_path)
+    runtime = tmp_path / "run/sshd"
+    _stub(bin_dir / "sshd", f"[ -d '{runtime}' ] || {{ echo 'Missing privilege separation directory: /run/sshd' >&2; exit 255; }}\n")
+    if as_root:
+        done = subprocess.run(["sh", "-c", ix.guard_command(patterns)], capture_output=True, text=True, timeout=60,
+                              check=False, env={"PATH": f"{bin_dir}:/usr/bin:/bin", "LC_ALL": "C"})
+    else:
+        done = _helper(_helper_copy(tmp_path, bin_dir), bin_dir, *ix.guard_args(patterns))
+    assert ix.parse_guard(done.stdout).sshd_error == ix.SSHD_RUNTIME_MISSING
+    assert not runtime.exists()
 
 
 @needs_sh

@@ -10,6 +10,18 @@ shown inside Nodvard Deck under *Settings → About Nodvard Deck*. This file is 
 
 ## [Unreleased]
 
+## [0.16.4] – 2026-12-30
+
+A bug fix release without new features. Shield can harden SSH on servers that start SSH through a socket and undo it there again, and Jellyfin shows recently added films again. If the server account uses sudo, including full sudo, run the setup command for the server again after the update.
+
+### Fixed
+
+- Shield hardens SSH and undoes the hardening on servers that start SSH through a socket. Open SSH sessions stay open. Shield stops hardening and undoing beforehand if it detects that SSH could not start again after a restart, for example because of the file `sshd_not_to_be_run`.
+- SSH hardening that got stuck can be removed with “Härtung zurücknehmen” (undo hardening) after the update, also with an `ssh.socket` that uses `Accept=yes`, as shipped with Debian 11 and Ubuntu 22.04. Shield refuses to harden SSH there while this socket is turned on. Shield helper 49 needs the setup command once more if the server account uses sudo, including full sudo.
+- After hardening, Deck waits for the SSH service and tries the connection again before it undoes the change.
+- For Jellyfin, “Zuletzt hinzugefügt” (recently added) shows new films from existing film series and new single films again, sorted by the date the film was added.
+- Nodvard Dock asks for your consent when a module that needs new permissions is turned on in the module settings, instead of only showing an error message.
+
 ## [0.16.3] – 2026-12-27
 
 A bug fix release without new features. Shield's CVE matching now reads the current security data for Ubuntu completely. The file manager, the live log of bots, the Actions page, addresses with invalid IDs, signing out and the update helper get security fixes. If you use the update helper, renew it by hand after the update.

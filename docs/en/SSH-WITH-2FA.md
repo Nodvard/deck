@@ -26,11 +26,10 @@ Match User nodvard
     AuthenticationMethods publickey
 ```
 
-Verify syntax and reload the SSH service:
+Keep a second SSH session open until you have successfully logged in with the new configuration. First use `systemctl show -p KillMode ssh` to check that it shows `KillMode=process`. Otherwise the restart also ends your second session. If the service is called `sshd` on your system, use that name here and for the restart. Then check the configuration and restart the SSH service.
 
 ```bash
-sudo sshd -t
-sudo systemctl reload ssh   # on some distributions: sudo systemctl reload sshd
+sudo sshd -t && sudo systemctl restart ssh   # on some distributions the service is called sshd
 ```
 
 Human users must still supply both public key and 2FA credentials. User `nodvard` can authenticate immediately using its public key.
@@ -77,7 +76,7 @@ Match User nodvard
     ForceCommand none
 ```
 
-Validate with `sudo sshd -t` and reload the SSH service.
+Keep a second SSH session open. First use `systemctl show -p KillMode ssh` to check that it shows `KillMode=process`. Otherwise the restart also ends your second session. If the service is called `sshd` on your system, use that name here and for the restart. Then run `sudo sshd -t && sudo systemctl restart ssh`.
 
 ## 4. Keycloak or Authentik (SSO via PAM)
 

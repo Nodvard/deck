@@ -311,8 +311,14 @@ def parse_latest_entries(body: Any, *, limit: int | None = None) -> list[RawLate
         return None
     return [
         _latest_entry(item) for item in _entries(body[:limit])
-        if item.get("LocationType") != "Virtual" and item.get("IsVirtualItem") is not True
+        if item.get("Type") != "BoxSet"
+        and item.get("LocationType") != "Virtual" and item.get("IsVirtualItem") is not True
     ]
+
+
+def has_box_set(body: Any) -> bool:
+    """Ob in einer Antwort von `GET /Items/Latest` eine Sammlung statt ihrer Filme steht."""
+    return any(item.get("Type") == "BoxSet" for item in _entries(body))
 
 
 def parse_items_entries(body: Any, *, limit: int | None = None) -> list[RawLatest] | None:

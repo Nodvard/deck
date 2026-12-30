@@ -28,6 +28,7 @@ if [ -f '{tmp_path}/match-block' ]; then
     echo "debug3: checking syntax for 'Match User legacy' on line 1" >&2
 fi
 if [ "$1" = -t ]; then
+    case "$*" in *Unknown*) exit 255 ;; esac
     if [ -f '{tmp_path}/needs-runtime' ] && [ ! -d '{tmp_path}/run/sshd' ]; then
         echo 'Missing privilege separation directory: /run/sshd' >&2
         exit 1
@@ -44,7 +45,9 @@ else
     echo 'passwordauthentication yes'
 fi
 ''',
-        "ss": f'''[ ! -f '{tmp_path}/listeners' ] || cat '{tmp_path}/listeners'
+        "ss": f'''[ ! -f '{tmp_path}/listeners-fail' ] || exit 1
+if [ -f '{tmp_path}/listeners' ]; then cat '{tmp_path}/listeners'
+elif [ -f '{tmp_path}/socket-active' ]; then echo 'LISTEN 0 4096 *:22 *:* users:(("systemd",pid=1,fd=25))'; fi
 ''',
         "ps": f'''[ "$*" = '-p 121 -o lstart=' ] && [ ! -f '{tmp_path}/start-time-unavailable' ] || exit 1
 echo 'Sat Jan 1 00:00:00 2000'
@@ -72,15 +75,17 @@ exec /usr/bin/stat "$@"
         ssh.service) [ -f '{tmp_path}/standalone-ssh-active' ] ;;
         sshd.service)
             [ -f '{tmp_path}/standalone-sshd-active' ] ||
-                {{ [ ! -f '{tmp_path}/socket-active' ] && [ ! -f '{tmp_path}/standalone-ssh-active' ] &&
+                {{ [ ! -f '{tmp_path}/socket-active' ] && [ ! -f '{tmp_path}/socket-failed' ] &&
+                   [ ! -f '{tmp_path}/standalone-ssh-active' ] &&
                    [ ! -f '{tmp_path}/no-standalone' ]; }}
             ;;
         *) return 1 ;;
     esac
 }}
 if [ "$1" = --job-mode=ignore-dependencies ]; then
+    echo "systemctl $*" >> '{log}'
     shift
-elif [ "$1" = reload ] && [ -f '{tmp_path}/reload-waits-for-boot-unit' ]; then
+elif [ -f '{tmp_path}/reload-waits-for-boot-unit' ] && {{ [ "$1" = reload ] || [ "$1" = restart ]; }}; then
     exit 1
 fi
 if [ "$1" = is-active ]; then
@@ -98,6 +103,15 @@ if [ "$1" = show ]; then
         LoadState:ssh.socket)
             if [ -f '{tmp_path}/socket-configured' ] || [ -f '{tmp_path}/socket-active' ]; then echo loaded; else echo not-found; fi
             ;;
+        Listen:ssh.socket)
+            if [ -f '{tmp_path}/socket-listen' ]; then cat '{tmp_path}/socket-listen'; else echo '[::]:22 (Stream)'; fi
+            ;;
+        BindToDevice:ssh.socket)
+            if [ -f '{tmp_path}/socket-device' ]; then cat '{tmp_path}/socket-device'; else echo; fi
+            ;;
+        Accept:ssh.socket)
+            if [ -f '{tmp_path}/socket-accept' ]; then echo yes; else echo no; fi
+            ;;
         Triggers:ssh.socket)
             [ ! -f '{tmp_path}/triggers-query-fails' ] || exit 1
             if [ -f '{tmp_path}/socket-target' ]; then cat '{tmp_path}/socket-target'; else echo ssh.service; fi
@@ -106,7 +120,9 @@ if [ "$1" = show ]; then
             [ ! -f '{tmp_path}/execstart-query-fails' ] || exit 1
             options=-D
             if [ -f '{tmp_path}/start-options' ]; then options=$(cat '{tmp_path}/start-options'); fi
-            echo "{{ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd $options ; ignore_errors=no ; }}"
+            program=/usr/sbin/sshd
+            if [ -f '{tmp_path}/start-program' ]; then program=$(cat '{tmp_path}/start-program'); fi
+            echo "{{ path=$program ; argv[]=$program $options ; ignore_errors=no ; }}"
             ;;
         Environment:*.service|PassEnvironment:*.service)
             [ ! -f '{tmp_path}/'"$3" ] || cat '{tmp_path}/'"$3"
@@ -117,7 +133,20 @@ if [ "$1" = show ]; then
         MainPID:*.service)
             if [ -f '{tmp_path}/pid-'"$5" ]; then cat '{tmp_path}/pid-'"$5"; else echo 120; fi
             ;;
+        KillMode:*.service)
+            if [ -f '{tmp_path}/kill-mode-sticky' ] && [ -f '{tmp_path}/kill-mode-at-restart' ]; then echo process
+            elif [ -f '{tmp_path}/kill-mode-changes' ] && [ -f '{conf}' ]; then echo control-group
+            elif [ -f '{tmp_path}/kill-mode-loaded' ] && [ ! -f '{tmp_path}/kill-mode-locked' ]; then echo process
+            elif [ -f '{tmp_path}/kill-mode' ]; then cat '{tmp_path}/kill-mode'
+            else echo process; fi
+            ;;
+        ActiveState:ssh.socket)
+            if [ -f '{tmp_path}/socket-failed' ]; then echo failed
+            elif [ -f '{tmp_path}/socket-active' ]; then echo active
+            else echo inactive; fi
+            ;;
         ActiveState:*.service)
+            if [ -f '{tmp_path}/state-'"$5" ]; then cat '{tmp_path}/state-'"$5"; exit; fi
             if [ -f '{tmp_path}/service-query-fails' ]; then
                 if [ -f '{tmp_path}/start-during-apply' ] && [ -f '{conf}' ]; then
                     cp '{conf}' '{tmp_path}/loaded-configuration'
@@ -142,7 +171,67 @@ if [ "$1" = show ]; then
     esac
     exit $?
 fi
-echo "reload $*" >> '{log}'
+case "$1" in
+    daemon-reload)
+        echo "$*" >> '{log}'
+        rm -f '{tmp_path}/kill-mode-loaded'
+        [ ! -f '{tmp_path}/start-options-on-disk' ] || mv '{tmp_path}/start-options-on-disk' '{tmp_path}/start-options'
+        if grep -qsx KillMode=process '{tmp_path}'/run/systemd/system/*.service.d/*.conf; then
+            touch '{tmp_path}/kill-mode-loaded'
+        fi
+        exit ;;
+    stop)
+        echo "$*" >> '{log}'
+        echo inactive > '{tmp_path}/state-'"$2"
+        exit ;;
+    reset-failed)
+        echo "$*" >> '{log}'
+        rm -f '{tmp_path}/starts' '{tmp_path}/state-'"$2"
+        [ "${3:-}" != ssh.socket ] || rm -f '{tmp_path}/socket-failed'
+        exit ;;
+    start)
+        echo "$*" >> '{log}'
+        [ "$2" = ssh.socket ] && [ ! -f '{tmp_path}/socket-start-fails' ] || exit 1
+        touch '{tmp_path}/socket-active'
+        exit ;;
+    restart)
+        echo "$*" >> '{log}'
+        systemctl show -p KillMode --value "$2" > '{tmp_path}/kill-mode-at-restart'
+        echo start >> '{tmp_path}/starts'
+        if [ "$(wc -l < '{tmp_path}/starts')" -gt 5 ]; then
+            rm -f '{tmp_path}/socket-active'
+            touch '{tmp_path}/socket-failed'
+            exit 1
+        fi
+        if [ -f '{tmp_path}/port-in-use' ]; then
+            rmdir '{tmp_path}/run/sshd'
+            echo failed > '{tmp_path}/state-'"$2"
+            exit 1
+        fi
+        if [ -f '{tmp_path}/restart-inactive' ]; then
+            echo inactive > '{tmp_path}/state-'"$2"
+            exit 0
+        fi
+        if [ -f '{tmp_path}/start-fails' ]; then
+            echo activating > '{tmp_path}/state-'"$2"
+            exit 0
+        fi
+        if [ -f '{tmp_path}/recover' ] || [ -f '{tmp_path}/reload-kills-sshd' ] ||
+           [ -f '{tmp_path}/recover-service' ]; then
+            echo active > '{tmp_path}/state-'"$2"
+        fi ;;
+    reload)
+        echo "reload $*" >> '{log}'
+        if [ -f '{tmp_path}/socket-active' ] && [ -f '{tmp_path}/reload-kills-sshd' ]; then
+            echo failed > '{tmp_path}/state-'"$2"
+            exit 1
+        fi
+        if [ -f '{tmp_path}/reload-kills-sshd' ]; then
+            touch '{tmp_path}/dies-after-reload'
+            exit 0
+        fi ;;
+    *) exit 1 ;;
+esac
 [ ! -f '{tmp_path}/reload-fails' ] && [ ! -f '{tmp_path}/reload-fails-'"$2" ] || exit 1
 case "$2" in *.service) unit=$2 ;; *) unit=$2.service ;; esac
 if [ -f '{conf}' ]; then
@@ -169,7 +258,18 @@ fi
 """,
         "runuser": 'shift 3\nexec "$@"\n',
         "ssh-keygen": "exit 0\n",
-        "sleep": "exit 0\n",
+        "sleep": f'''if [ "$1" = 1 ] && [ -f '{tmp_path}/dies-after-reload' ]; then
+    echo failed > '{tmp_path}/state-sshd.service'
+    rm -f '{tmp_path}/dies-after-reload'
+    [ ! -f '{tmp_path}/needs-runtime' ] || rmdir '{tmp_path}/run/sshd'
+fi
+if [ "$1" = 10 ]; then
+    echo retry >> '{tmp_path}/retries'
+    if [ -f '{tmp_path}/recover' ] && [ "$(wc -l < '{tmp_path}/retries')" = 5 ]; then
+        rm -f '{tmp_path}/restart-inactive'
+    fi
+fi
+''',
         "rm": f'''for file do
     if [ "$file" = '{conf}' ] && [ -f '{tmp_path}/delete-fails' ]; then
         echo 'cannot remove configuration' >&2
@@ -282,7 +382,7 @@ def test_missing_sshd_runtime_directory_is_created(server, tmp_path, op):
 
 @pytest.mark.parametrize("active", [False, True])
 @pytest.mark.parametrize("op", ["off", "rollback", "expire"])
-def test_socket_activation_reloads_only_a_running_service(server, tmp_path, active, op):
+def test_socket_activation_restarts_only_a_running_service(server, tmp_path, active, op):
     run, conf, _, log = server
     (tmp_path / "socket-active").touch()
     if active:
@@ -293,8 +393,266 @@ def test_socket_activation_reloads_only_a_running_service(server, tmp_path, acti
     assert not conf.exists()
     calls = log.read_text().splitlines()
     assert "systemctl is-active --quiet ssh.socket" in calls
-    assert [line for line in calls if line.startswith("reload ")] == (["reload reload ssh.service"] * 2 if active else [])
-    assert not any("restart" in line or "start " in line for line in calls)
+    actions = [line for line in calls if line.startswith(("reload ", "reset-failed ", "restart ", "start "))]
+    assert actions == (["reset-failed ssh.service", "restart ssh.service"] * 2 if active else [])
+    for index, call in enumerate(calls):
+        if call.startswith("restart "):
+            assert "sshd -t" in calls[:index]
+
+
+def test_socket_survives_twelve_hardenings_and_removals(server, tmp_path):
+    run, conf, _, log = server
+    for flag in ("socket-active", "service-active", "reload-kills-sshd"):
+        (tmp_path / flag).touch()
+    for _ in range(12):
+        assert run("apply", TOKEN).returncode == 0
+        assert run("confirm", TOKEN).returncode == 0
+        assert run("off").returncode == 0
+        assert (tmp_path / "socket-active").exists()
+    assert log.read_text().splitlines().count("restart ssh.service") == 24
+    _assert_no_hardening_files(conf, tmp_path)
+
+
+@pytest.mark.parametrize("op", ["rollback", "off", "expire", "boot-revert"])
+@pytest.mark.parametrize("connect", [False, True])
+def test_recovery_after_failed_socket_start(server, tmp_path, op, connect):
+    run, conf, _, log = server
+    for flag in ("socket-active", "service-active", "start-fails"):
+        (tmp_path / flag).touch()
+    assert run("apply", TOKEN).returncode != 0
+    assert (tmp_path / "state-ssh.service").read_text().strip() == "activating"
+    assert "@@reload=pending" in run("status").stdout
+    (tmp_path / "start-fails").unlink()
+    (tmp_path / "recover-service").touch()
+    if connect:
+        (tmp_path / "socket-active").unlink()
+        (tmp_path / "socket-failed").touch()
+        (tmp_path / "socket-configured").touch()
+        (tmp_path / "state-ssh.service").write_text("failed\n")
+    if op == "boot-revert":
+        _reboot(tmp_path)
+    before = len(log.read_text().splitlines())
+    result = run(op, *([TOKEN] if op in ("rollback", "expire") else []))
+    assert result.returncode == 0, result.stderr
+    assert "@@socket=inactive" not in result.stdout
+    calls = log.read_text().splitlines()[before:]
+    if connect:
+        assert "stop ssh.service" not in calls
+        assert calls.index("sshd -t") < calls.index("reset-failed ssh.service ssh.socket")
+        assert calls.index("reset-failed ssh.service ssh.socket") < calls.index("start ssh.socket")
+        assert calls.index("start ssh.socket") < calls.index("restart ssh.service")
+    assert (tmp_path / "socket-active").exists()
+    assert (tmp_path / "state-ssh.service").read_text().strip() == "active"
+    _assert_no_hardening_files(conf, tmp_path)
+    assert "@@managed=yes" not in run("status").stdout
+
+
+@pytest.mark.parametrize("op", ["apply", "off", "rollback"])
+@pytest.mark.parametrize("options", ["", "-o Unknown=yes"], ids=["runtime directory", "start options"])
+def test_reload_succeeds_but_sshd_dies(server, tmp_path, op, options):
+    """Mit dem Dienst räumt systemd auch /run/sshd ab. Läuft SSH nicht mehr, darf keine Prüfung den Neustart verhindern."""
+    run, conf, _, log = server
+    (tmp_path / "needs-runtime").touch()
+    defaults = tmp_path / "etc/default/ssh"
+    defaults.parent.mkdir(parents=True)
+    defaults.write_text(f'SSHD_OPTS="{options}"\n')
+    if op != "apply":
+        assert run("apply", TOKEN).returncode == 0
+    if op == "off":
+        assert run("confirm", TOKEN).returncode == 0
+    (tmp_path / "reload-kills-sshd").touch()
+    result = run(op, *([] if op == "off" else [TOKEN]))
+    assert result.returncode == (1 if op == "apply" else 0)
+    assert "restart sshd.service" in log.read_text().splitlines()
+    assert (tmp_path / "state-sshd.service").read_text().strip() == "active"
+    _assert_no_hardening_files(conf, tmp_path)
+
+
+@pytest.mark.parametrize("recover", [False, True])
+def test_expire_retries_inactive_restart(server, tmp_path, recover):
+    run, conf, _, log = server
+    for flag in ("socket-active", "service-active", "restart-inactive"):
+        (tmp_path / flag).touch()
+    assert run("apply", TOKEN).returncode != 0
+    assert run("off").returncode != 0
+    assert "@@reload=pending" in run("status").stdout
+    if recover:
+        (tmp_path / "recover").touch()
+    before = len(log.read_text().splitlines())
+    result = run("expire", TOKEN)
+    assert (tmp_path / "retries").read_text().splitlines() == ["retry"] * 5
+    assert log.read_text().splitlines()[before:].count("restart ssh.service") == 6
+    if recover:
+        assert result.returncode == 0
+        _assert_no_hardening_files(conf, tmp_path)
+    else:
+        assert result.returncode != 0
+        assert "@@reload=pending" in run("status").stdout
+
+
+def test_socket_apply_refuses_to_restart_when_sshd_is_disabled(server, tmp_path):
+    run, conf, _, log = server
+    (tmp_path / "socket-active").touch()
+    (tmp_path / "service-active").touch()
+    disabled = conf.parent.parent / "sshd_not_to_be_run"
+    disabled.parent.mkdir(parents=True)
+    disabled.touch()
+
+    result = run("apply", TOKEN)
+
+    assert result.returncode != 0
+    assert "cannot verify SSH service" in result.stderr
+    assert "@@pending=yes" not in result.stdout
+    assert disabled.exists() and not conf.parent.exists()
+    _assert_no_hardening_files(conf, tmp_path)
+    assert "restart " not in log.read_text()
+    assert run("rollback", TOKEN).returncode == 0
+    assert "restart " not in log.read_text()
+
+    disabled.unlink()
+    assert run("apply", TOKEN).returncode == 0
+    assert conf.exists()
+    assert "restart ssh.service" in log.read_text().splitlines()
+
+
+@pytest.mark.parametrize("op", ["off", "rollback", "expire"])
+@pytest.mark.parametrize(("block", "text"), [
+    ("ssh/sshd_not_to_be_run", ""),
+    ("default/ssh", 'SSHD_OPTS="-o Unknown=yes"\n'),
+    ("default/ssh", "\tSSHD_OPTS\t= -o Unknown=yes\n"),
+    # Für systemd gehört ein Kommentar hinter dem Wert zu den Optionen.
+    ("default/ssh", 'SSHD_OPTS="-4" # Unknown\n'),
+    ("../start-options", "-D $SSHD_OPTS -o Unknown=yes"),
+    ("../start-program", "/usr/sbin/sshd-missing"),
+], ids=["disabled", "options", "unquoted", "comment", "start command", "program"])
+def test_removal_keeps_ssh_running_if_it_could_not_start_again(server, tmp_path, block, text, op):
+    """Mit Startsperre, falschem Startbefehl oder falschen Startoptionen bliebe SSH nach einem Neustart aus."""
+    run, conf, _, log = server
+    for flag in ("socket-active", "service-active", "recover-service"):
+        (tmp_path / flag).touch()
+    assert run("apply", TOKEN).returncode == 0
+    if op == "off":
+        assert run("confirm", TOKEN).returncode == 0
+    blocker = tmp_path / "etc" / block
+    blocker.parent.mkdir(exist_ok=True)
+    blocker.write_text(text)
+    before = len(log.read_text().splitlines())
+    args = [] if op == "off" else [TOKEN]
+
+    result = run(op, *args)
+
+    assert result.returncode != 0
+    assert "sshd_not_to_be_run, SSHD_OPTS or ExecStart blocks SSH" in result.stderr
+    assert not any(line.startswith(("restart ", "stop ")) for line in log.read_text().splitlines()[before:])
+    assert conf.exists() == (op == "off")
+    assert "@@managed=yes" in run("status").stdout
+
+    blocker.unlink()
+    assert run(op, *args).returncode == 0
+    _assert_no_hardening_files(conf, tmp_path)
+
+
+def test_removal_checks_the_start_command_after_reloading_units(server, tmp_path):
+    """Für KillMode=process lädt das Skript die Dienstdateien neu. Eine kaputte wirkt erst danach."""
+    run, conf, _, log = server
+    for flag in ("socket-active", "service-active", "recover-service"):
+        (tmp_path / flag).touch()
+    assert run("apply", TOKEN).returncode == 0
+    assert run("confirm", TOKEN).returncode == 0
+    (tmp_path / "kill-mode").write_text("control-group")
+    (tmp_path / "start-options-on-disk").write_text("-D -o Unknown=yes")
+    before = len(log.read_text().splitlines())
+
+    result = run("off")
+
+    assert result.returncode != 0
+    assert "ExecStart blocks SSH" in result.stderr
+    assert not any(line.startswith(("restart ", "stop ")) for line in log.read_text().splitlines()[before:])
+    assert conf.exists()
+    assert not (tmp_path / "run/systemd/system/ssh.service.d").exists()
+
+
+@pytest.mark.parametrize(("path", "text"), [
+    ("default/ssh", '# nur IPv4\nSSHD_OPTS="-4"\n'),
+    ("default/ssh", "SSHD_OPTS=-4\n"),
+    ("default/ssh", "SSHD_OPTS='-o Unknown=yes'\nSSHD_OPTS='-4'\r\n"),
+    ("../start-options", "-D -4 $SSHD_OPTS"),
+], ids=["quoted", "unquoted", "last line", "start command"])
+def test_removal_restarts_ssh_with_changed_valid_options(server, tmp_path, path, text):
+    """Gelesen wird wie bei systemd: ohne Shell, die letzte Zeile gilt."""
+    run, conf, _, log = server
+    for flag in ("socket-active", "service-active", "recover-service"):
+        (tmp_path / flag).touch()
+    assert run("apply", TOKEN).returncode == 0
+    assert run("confirm", TOKEN).returncode == 0
+    changed = tmp_path / "etc" / path
+    changed.parent.mkdir(exist_ok=True)
+    changed.write_text(text)
+
+    result = run("off")
+
+    assert result.returncode == 0, result.stderr
+    assert "sshd -t -D -4" in log.read_text().splitlines()
+    _assert_no_hardening_files(conf, tmp_path)
+
+
+@pytest.mark.parametrize("mode", ["control-group", "mixed"])
+def test_unsafe_kill_mode_blocks_apply(server, tmp_path, mode):
+    run, conf, _, log = server
+    (tmp_path / "socket-active").touch()
+    (tmp_path / "service-active").touch()
+    (tmp_path / "kill-mode").write_text(mode)
+    result = run("apply", TOKEN)
+    assert result.returncode != 0
+    assert "@@unsafe-kill-mode=yes" in result.stdout
+    assert not conf.parent.exists()
+    _assert_no_hardening_files(conf, tmp_path)
+    assert "restart " not in log.read_text()
+
+
+@pytest.mark.parametrize("op", ["off", "rollback", "expire", "boot-revert"])
+@pytest.mark.parametrize("mode", ["control-group", "mixed"])
+def test_removal_keeps_open_sessions_with_any_kill_mode(server, tmp_path, mode, op):
+    """Nur KillMode=process lässt offene Sitzungen einen Neustart überleben. Für dessen Dauer setzt das Skript es selbst."""
+    run, conf, _, log = server
+    for flag in ("socket-active", "service-active", "recover-service"):
+        (tmp_path / flag).touch()
+    assert run("apply", TOKEN).returncode == 0
+    if op == "off":
+        assert run("confirm", TOKEN).returncode == 0
+    elif op == "boot-revert":
+        _reboot(tmp_path)
+    loaded = tmp_path / "loaded-ssh.service"
+    assert loaded.exists()
+    (tmp_path / "kill-mode").write_text(mode)
+    before = len(log.read_text().splitlines())
+
+    result = run(op, *([TOKEN] if op in ("rollback", "expire") else []))
+
+    assert result.returncode == 0, result.stderr
+    assert "@@unsafe-kill-mode=yes" not in result.stdout
+    calls = [line for line in log.read_text().splitlines()[before:] if line in ("daemon-reload", "restart ssh.service")]
+    assert calls == ["daemon-reload", "restart ssh.service", "daemon-reload"]
+    assert (tmp_path / "kill-mode-at-restart").read_text().strip() == "process"
+    assert not (tmp_path / "run/systemd/system/ssh.service.d").exists()
+    assert (tmp_path / "socket-active").exists()
+    assert (tmp_path / "state-ssh.service").read_text().strip() == "active"
+    assert not loaded.exists()
+    _assert_no_hardening_files(conf, tmp_path)
+    assert "@@managed=yes" not in run("status").stdout
+
+
+def test_boot_revert_leaves_inactive_units_alone(server, tmp_path):
+    run, conf, _, log = server
+    (tmp_path / "socket-active").touch()
+    assert run("apply", TOKEN).returncode == 0
+    _reboot(tmp_path)
+    (tmp_path / "socket-active").unlink()
+    (tmp_path / "socket-configured").touch()
+    (tmp_path / "no-standalone").touch()
+    assert run("boot-revert").returncode == 0
+    assert not any(line.startswith(("start ", "restart ", "reload ")) for line in log.read_text().splitlines())
+    _assert_no_hardening_files(conf, tmp_path)
 
 
 @pytest.mark.parametrize("failure", ["service-query-fails", "later-query-fails"])
@@ -349,8 +707,9 @@ def test_removal_keeps_its_socket_target_when_another_service_starts(server, tmp
 
     assert result.returncode == 0, result.stderr
     _assert_no_hardening_files(conf, tmp_path)
-    expected = ["reload reload sshd-custom.service"] * 2 + ["reload reload sshd.service"]
-    assert [line for line in log.read_text().splitlines() if line.startswith("reload ")] == expected
+    second = "reload reload sshd-custom.service" if op == "off" else "restart sshd-custom.service"
+    expected = ["restart sshd-custom.service", second, "reload reload sshd.service"]
+    assert [line for line in log.read_text().splitlines() if line.startswith(("reload ", "restart "))] == expected
 
 
 def test_rollback_waits_for_reload_if_service_started_during_apply(server, tmp_path):
@@ -419,7 +778,7 @@ def test_socket_service_alias_does_not_count_as_another_service(server, tmp_path
     result = run("apply", TOKEN)
 
     assert result.returncode == 0, result.stderr
-    assert [line for line in log.read_text().splitlines() if line.startswith("reload ")] == ["reload reload ssh.service"]
+    assert [line for line in log.read_text().splitlines() if line.startswith(("reload ", "restart "))] == ["restart ssh.service"]
 
 
 @pytest.mark.parametrize("aliases", [False, True])
@@ -458,7 +817,7 @@ def test_socket_activation_reloads_its_configured_service(server, tmp_path):
     result = run("apply", TOKEN)
     assert result.returncode == 0, result.stderr
     calls = log.read_text().splitlines()
-    assert [line for line in calls if line.startswith("reload ")] == ["reload reload sshd-custom.service"]
+    assert [line for line in calls if line.startswith(("reload ", "restart "))] == ["restart sshd-custom.service"]
 
 
 @pytest.mark.parametrize("socket", [False, True])
@@ -558,6 +917,66 @@ def test_apply_checks_ssh_session_listener(
         assert "@@pending=yes" not in result.stdout.splitlines()
         _assert_no_hardening_files(conf, tmp_path)
         assert not any(line.startswith("reload ") for line in log.read_text().splitlines())
+
+
+SECOND_SSHD = "sshd: /usr/sbin/sshd -f /etc/ssh/other [listener] 0 of 10-100 startups"
+
+
+def _add_process(tmp_path, pid, parent, uid, title):
+    directory = tmp_path / f"proc/{pid}"
+    directory.mkdir(exist_ok=True)
+    (directory / "cmdline").write_bytes(title.encode() + b"\0")
+    (directory / "status").write_text(f"PPid:\t{parent}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+    if pid != 120:
+        (directory / "exe").hardlink_to(tmp_path / "proc/120/exe")
+
+
+@pytest.mark.parametrize(("title", "uid", "child", "allowed"), [
+    ("sshd: deck [priv]", 0, True, True),
+    ("sshd: root@notty", 0, False, True),
+    ("sshd: deck@notty", 1000, False, False),
+    (SECOND_SSHD, 0, False, False),
+    (SECOND_SSHD, 0, True, False),
+    ("/usr/sbin/sshd -D -p 2222", 0, False, False),
+], ids=["user", "root", "without root", "second sshd", "session of a second sshd", "unnamed sshd"])
+def test_forwarded_port_of_a_session_from_before_a_restart(server, tmp_path, title, uid, child, allowed):
+    """Startet der SSH-Dienst neu, bleiben offene Sitzungen bestehen und hängen danach an PID 1."""
+    run, conf, _, _ = server
+    (tmp_path / "proc/120/exe").touch()
+    _add_process(tmp_path, 121, 1, uid, title)
+    _add_process(tmp_path, 122, 121, 1000, "sshd: deck@notty")
+    (tmp_path / "listeners").write_text(
+        'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=120,fd=3))\n'
+        f'LISTEN 0 128 127.0.0.1:9022 0.0.0.0:* users:(("sshd",pid={122 if child else 121},fd=9))\n'
+    )
+
+    result = run("apply", TOKEN)
+
+    assert (result.returncode == 0) == allowed, result.stderr
+    assert conf.exists() == allowed
+
+
+def test_confirmation_accepts_a_forwarded_port_after_the_restart(server, tmp_path):
+    run, conf, _, _ = server
+    for flag in ("socket-active", "service-active", "recover-service"):
+        (tmp_path / flag).touch()
+    (tmp_path / "proc/120/exe").touch()
+    _add_process(tmp_path, 121, 120, 0, "sshd: root@notty")
+    (tmp_path / "listeners").write_text(
+        'LISTEN 0 4096 *:22 *:* users:(("sshd",pid=120,fd=3),("systemd",pid=1,fd=25))\n'
+        'LISTEN 0 128 127.0.0.1:6010 0.0.0.0:* users:(("sshd",pid=121,fd=9))\n'
+    )
+    assert run("apply", TOKEN).returncode == 0
+    _add_process(tmp_path, 130, 1, 0, "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups")
+    (tmp_path / "pid-ssh.service").write_text("130\n")
+    (tmp_path / "proc/121/status").write_text("PPid:\t1\nUid:\t0\t0\t0\t0\n")
+    listeners = (tmp_path / "listeners").read_text()
+    (tmp_path / "listeners").write_text(listeners.replace("pid=120", "pid=130"))
+
+    result = run("confirm", TOKEN)
+
+    assert result.returncode == 0, result.stderr
+    assert conf.exists()
 
 
 @pytest.mark.parametrize("old_active", [False, True])
@@ -753,7 +1172,8 @@ def test_off_reloads_only_services_using_the_managed_configuration(server, tmp_p
 
     calls = log.read_text().splitlines()[before:]
     needs_reload = include in ("direct", "nested", "symlink")
-    assert ("reload reload ssh.service" in calls) is needs_reload
+    action = "restart ssh.service" if target == "socket" else "reload reload ssh.service"
+    assert (action in calls) is needs_reload
     assert "reload reload sshd.service" in calls
     if needs_reload:
         assert result.returncode != 0
@@ -846,7 +1266,8 @@ def test_apply_without_systemd_cannot_confirm_a_custom_configuration(server, tmp
     assert "cannot verify SSH service" in result.stderr
     assert "@@pending=yes" not in result.stdout
     _assert_no_hardening_files(conf, tmp_path)
-    assert not any(line.startswith("service ") for line in log.read_text().splitlines())
+    calls = log.read_text().splitlines() if log.exists() else []
+    assert not any(line.startswith("service ") for line in calls)
 
 
 def test_existing_hardening_without_systemd_can_still_be_removed(server, tmp_path):
@@ -977,7 +1398,7 @@ def test_failed_validation_leaves_unconfirmed_hardening_removed(server, tmp_path
     assert not conf.exists()
     assert original.read_bytes() == b"# original\nPasswordAuthentication yes\n"
     after = [line for line in log.read_text().splitlines() if line != "watchdog"]
-    assert after == before + ["sshd -t"]
+    assert after == before + ["sshd -t"] * (6 if op == "expire" else 1)
     (tmp_path / "invalid-without-conf").unlink()
     assert run(op, *([] if op == "off" else [TOKEN])).returncode == 0
     assert not conf.exists()
@@ -1121,7 +1542,8 @@ def test_watchdog_rolls_back_without_confirmation(server, tmp_path):
     done = tmp_path / "done"
     (tmp_path / "automatic-rollback").touch()
     stubs(tmp_path, {
-        "sleep": f'''printf '%s\\n' "$*" > '{waiting}'
+        "sleep": f'''[ "$1" = 60 ] || exit 0
+printf '%s\\n' "$*" > '{waiting}'
 while [ ! -f '{release}' ]; do /bin/sleep 0.05; done
 ''',
     })
@@ -1344,6 +1766,7 @@ def test_root_status_leaves_no_files(server, tmp_path, condition):
     calls = log.read_text().splitlines() if log.exists() else []
     expected = [] if condition in ("unmanaged", "invalid-key") else [
         "systemctl is-active --quiet ssh.socket",
+        "systemctl show -p ActiveState --value ssh.socket",
         "systemctl is-active --quiet ssh.service",
         "systemctl is-active --quiet sshd.service",
         "systemctl show -p Id --value sshd.service",
@@ -1497,7 +1920,7 @@ def test_boot_revert_keeps_state_if_the_running_service_cannot_reload(server, tm
     _assert_no_hardening_files(conf, tmp_path)
 
 
-def test_boot_revert_can_reload_a_running_ordered_service(server, tmp_path):
+def test_boot_revert_can_restart_a_running_ordered_service(server, tmp_path):
     run, conf, _, _ = server
     (tmp_path / "socket-active").touch()
     (tmp_path / "socket-target").write_text("sshd-custom.service\n")
@@ -1511,6 +1934,7 @@ def test_boot_revert_can_reload_a_running_ordered_service(server, tmp_path):
     result = run("boot-revert", user="root")
 
     assert result.returncode == 0, result.stderr
+    assert "systemctl --job-mode=ignore-dependencies restart sshd-custom.service" in (tmp_path / "calls").read_text()
     assert not loaded.exists()
     _assert_no_hardening_files(conf, tmp_path)
 
@@ -1555,3 +1979,301 @@ def test_authentication_methods_with_a_code_count_as_two_factor(server, tmp_path
     assert "@@two_factor=yes" in run("status").stdout
     cfg.write_text("AuthenticationMethods publickey\n")
     assert "@@two_factor=yes" not in run("status").stdout
+
+
+@pytest.mark.parametrize("op", ["off", "rollback", "expire", "boot-revert"])
+@pytest.mark.parametrize("triggers", ["", "ssh@0-192.0.2.1:22-192.0.2.2:50000.service\n"], ids=["no session", "open session"])
+@pytest.mark.parametrize("socket", ["inactive", "failed", "active"])
+def test_removal_with_a_socket_that_starts_one_sshd_per_connection(server, tmp_path, socket, triggers, op):
+    """Ältere Systeme liefern ssh.socket mit Accept=yes aus. Triggers nennt dort keinen Dienst, sondern offene Verbindungen."""
+    run, conf, _, log = server
+    for flag in ("socket-configured", "socket-accept", "standalone-ssh-active"):
+        (tmp_path / flag).touch()
+    (tmp_path / "socket-target").write_text(triggers)
+    assert run("apply", TOKEN).returncode == 0
+    if op == "off":
+        assert run("confirm", TOKEN).returncode == 0
+    if socket != "inactive":
+        (tmp_path / f"socket-{socket}").touch()
+    if socket == "active":
+        (tmp_path / "standalone-ssh-active").unlink()
+    if op == "boot-revert":
+        _reboot(tmp_path)
+    before = len(log.read_text().splitlines())
+
+    result = run(op, *([TOKEN] if op in ("rollback", "expire") else []))
+
+    assert result.returncode == 0, result.stderr
+    assert ("@@socket=inactive" in result.stdout) == (socket == "failed")
+    changed = [line for line in log.read_text().splitlines()[before:] if line.startswith(("reload ", "restart ", "start ", "stop "))]
+    assert changed == ([] if socket == "active" else ["reload reload ssh.service"])
+    _assert_no_hardening_files(conf, tmp_path)
+
+
+@pytest.mark.parametrize("service", [False, True])
+@pytest.mark.parametrize("triggers", ["", "ssh@0-192.0.2.1:22-192.0.2.2:50000.service\n"], ids=["no session", "open session"])
+def test_apply_refuses_an_active_socket_that_starts_one_sshd_per_connection(server, tmp_path, triggers, service):
+    run, conf, _, _ = server
+    for flag in ("socket-active", "socket-accept", *(["standalone-ssh-active"] if service else [])):
+        (tmp_path / flag).touch()
+    (tmp_path / "socket-target").write_text(triggers)
+
+    assert run("apply", TOKEN).returncode != 0
+    _assert_no_hardening_files(conf, tmp_path)
+    assert not conf.parent.exists()
+
+
+def _fail_socket(run, tmp_path, op, service, configured):
+    """Härtet einen Server mit Socket. Danach ist der Socket ausgefallen und startet nicht mehr."""
+    for flag in ("socket-active", "service-active", "recover-service"):
+        (tmp_path / flag).touch()
+    assert run("apply", TOKEN).returncode == 0
+    if op == "off":
+        assert run("confirm", TOKEN).returncode == 0
+    (tmp_path / "socket-active").unlink()
+    for flag in ("socket-failed", "socket-start-fails", *(["socket-configured"] if configured else [])):
+        (tmp_path / flag).touch()
+    (tmp_path / "state-ssh.service").write_text(service)
+
+
+@pytest.mark.parametrize("op", ["off", "rollback", "expire"])
+@pytest.mark.parametrize("mode", ["process", "control-group", "mixed"])
+@pytest.mark.parametrize("configured", [False, True])
+def test_removal_only_reloads_ssh_running_without_its_failed_socket(server, tmp_path, configured, mode, op):
+    """Nach einem stop bliebe SSH aus, wenn der Socket nicht startet oder die eigene Sitzung mit dem Dienst endet."""
+    run, conf, _, log = server
+    _fail_socket(run, tmp_path, op, "active", configured)
+    (tmp_path / "kill-mode").write_text(mode)
+    before = len(log.read_text().splitlines())
+
+    result = run(op, *([] if op == "off" else [TOKEN]))
+
+    calls = log.read_text().splitlines()[before:]
+    assert result.returncode == 0, result.stderr
+    assert "@@socket=inactive" in result.stdout
+    assert not any(line.startswith(("stop ", "start ", "restart ")) for line in calls)
+    assert any(line.startswith("reload ") for line in calls)
+    assert (tmp_path / "state-ssh.service").read_text().strip() == "active"
+    assert not (tmp_path / "loaded-ssh.service").exists()
+    _assert_no_hardening_files(conf, tmp_path)
+
+
+@pytest.mark.parametrize("op", ["off", "rollback", "expire"])
+@pytest.mark.parametrize("configured", [False, True])
+def test_removal_starts_ssh_even_if_the_socket_stays_down(server, tmp_path, configured, op):
+    run, conf, _, log = server
+    _fail_socket(run, tmp_path, op, "failed", configured)
+    before = len(log.read_text().splitlines())
+
+    result = run(op, *([] if op == "off" else [TOKEN]))
+
+    calls = log.read_text().splitlines()[before:]
+    assert result.returncode == 0, result.stderr
+    assert "@@socket=inactive" in result.stdout
+    assert "stop ssh.service" not in calls
+    assert ("start ssh.socket" in calls) == configured
+    assert "restart ssh.service" in calls
+    assert (tmp_path / "state-ssh.service").read_text().strip() == "active"
+    assert not (tmp_path / "socket-active").exists()
+    _assert_no_hardening_files(conf, tmp_path)
+
+
+@pytest.mark.parametrize("op", ["off", "rollback", "expire"])
+@pytest.mark.parametrize("mode", ["process", "control-group"])
+def test_failed_start_leaves_a_running_sshd_its_runtime_directory(server, tmp_path, mode, op):
+    """Ein sshd ohne Dienst hält den Port, der Start scheitert. Ohne /run/sshd nähme er keine Verbindung mehr an."""
+    run, _, _, log = server
+    _fail_socket(run, tmp_path, op, "failed", True)
+    (tmp_path / "port-in-use").touch()
+    (tmp_path / "kill-mode").write_text(mode)
+
+    result = run(op, *([] if op == "off" else [TOKEN]))
+
+    assert result.returncode != 0
+    assert "@@socket=inactive" not in result.stdout, "der nächste Versuch kann den Socket noch starten"
+    assert "restart ssh.service" in log.read_text().splitlines()
+    assert (tmp_path / "run/sshd").is_dir()
+    assert not (tmp_path / "run/systemd/system/ssh.service.d").exists()
+    assert "@@managed=yes" in run("status").stdout
+
+
+@pytest.mark.parametrize("op", ["off", "rollback"])
+@pytest.mark.parametrize("mode", ["control-group", "mixed"])
+def test_removal_leaves_ssh_alone_if_open_sessions_cannot_be_kept(server, tmp_path, mode, op):
+    run, _, _, log = server
+    for flag in ("socket-active", "service-active", "recover-service"):
+        (tmp_path / flag).touch()
+    assert run("apply", TOKEN).returncode == 0
+    if op == "off":
+        assert run("confirm", TOKEN).returncode == 0
+    (tmp_path / "kill-mode").write_text(mode)
+    (tmp_path / "kill-mode-locked").touch()
+    before = len(log.read_text().splitlines())
+
+    result = run(op, *([] if op == "off" else [TOKEN]))
+
+    assert result.returncode != 0
+    assert "restart ssh.service" not in log.read_text().splitlines()[before:]
+    assert not (tmp_path / "run/systemd/system/ssh.service.d").exists()
+    assert "@@managed=yes" in run("status").stdout
+
+
+@pytest.mark.parametrize("op", ["off", "rollback", "expire"])
+@pytest.mark.parametrize("marked", [False, True])
+def test_only_a_marked_restart_starts_a_failed_service_without_a_saved_target(server, tmp_path, marked, op):
+    """Ältere Härtungen haben kein gespeichertes Ziel. Ein ausgefallener Dienst gehört dann nicht sicher dazu."""
+    run, _, _, log = server
+    assert run("apply", TOKEN).returncode == 0
+    if op == "off":
+        assert run("confirm", TOKEN).returncode == 0
+    (tmp_path / "etc/ssh/nodvard-haertung.reload-target").unlink()
+    for flag in ("no-standalone", "recover-service"):
+        (tmp_path / flag).touch()
+    for unit in ("ssh.service", "sshd.service"):
+        (tmp_path / f"state-{unit}").write_text("failed")
+    if marked:
+        (tmp_path / "run/nodvard-shield-ssh/restart-ssh.service").touch()
+    before = len(log.read_text().splitlines())
+
+    result = run(op, *([] if op == "off" else [TOKEN]))
+
+    calls = log.read_text().splitlines()[before:]
+    assert (result.returncode == 0) == marked
+    assert ("restart ssh.service" in calls) == marked
+    assert "restart sshd.service" not in calls
+
+
+def test_kill_mode_changed_after_writing_is_not_reported_as_an_early_refusal(server, tmp_path):
+    run, conf, _, _ = server
+    for flag in ("socket-active", "service-active", "recover-service", "kill-mode-changes"):
+        (tmp_path / flag).touch()
+    result = run("apply", TOKEN)
+    assert result.returncode != 0
+    assert "@@unsafe-kill-mode=yes" not in result.stdout
+    assert "cannot verify SSH service" in result.stderr
+    _assert_no_hardening_files(conf, tmp_path)
+
+
+SOCKET_LINE = 'LISTEN 0 4096 *:22 *:* users:(("systemd",pid=1,fd=25))\n'
+
+
+@pytest.mark.parametrize("listeners", [
+    'LISTEN 0 4096 *:22 *:* users:(("sshd",pid=303,fd=3),("systemd",pid=1,fd=25))\n',
+    "",
+    None,
+], ids=["shared", "empty", "query fails"])
+def test_removal_fails_unless_systemd_holds_the_socket_alone(server, tmp_path, listeners):
+    """systemd hält den Dienst für beendet. Ein sshd daneben nimmt weiter Verbindungen mit den alten Werten an."""
+    run, conf, _, _ = server
+    (tmp_path / "socket-active").touch()
+    assert run("apply", TOKEN).returncode == 0
+    assert run("confirm", TOKEN).returncode == 0
+    if listeners is None:
+        (tmp_path / "listeners-fail").touch()
+    else:
+        (tmp_path / "listeners").write_text(listeners)
+
+    assert run("off").returncode != 0
+    assert conf.exists()
+
+
+@pytest.mark.parametrize("other", [
+    'LISTEN 0 4096 *:2222 *:* users:(("sshd",pid=404,fd=3),("systemd",pid=1,fd=30))\n',
+    'LISTEN 0 128 127.0.0.1:8022 0.0.0.0:* users:(("sshd",pid=505,fd=8))\n',
+], ids=["second sshd", "forwarded port"])
+def test_listeners_on_other_ports_do_not_block_the_removal(server, tmp_path, other):
+    run, conf, _, _ = server
+    (tmp_path / "socket-active").touch()
+    assert run("apply", TOKEN).returncode == 0
+    assert run("confirm", TOKEN).returncode == 0
+    (tmp_path / "listeners").write_text(SOCKET_LINE + other)
+
+    result = run("off")
+
+    assert result.returncode == 0, result.stderr
+    _assert_no_hardening_files(conf, tmp_path)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("owners", [
+    '("sshd",pid=606,fd=3)', '("sshd",pid=606,fd=3),("systemd",pid=1,fd=31)',
+], ids=["independent sshd", "independent socket"])
+@pytest.mark.parametrize(("listen", "device", "local", "other"), [
+    ("192.0.2.10:22", "", "192.0.2.10:22", "192.0.2.11:22"),
+    ("[::]:22", "wg0", "*%wg0:22", "*%eth0:22"),
+    ("192.0.2.10:22", "wg0", "192.0.2.10%wg0:22", "192.0.2.10:22"),
+    ("[fe80::1]:22%wg0", "", "[fe80::1]%wg0:22", "[fe80::1]%eth0:22"),
+], ids=["address", "interface", "address on interface", "link-local"])
+def test_only_the_ssh_socket_itself_counts(server, tmp_path, listen, device, local, other, owners, shared):
+    """Ein unabhängiger sshd darf auf derselben Portnummer an einer anderen Adresse oder Schnittstelle lauschen."""
+    run, conf, _, _ = server
+    (tmp_path / "socket-active").touch()
+    assert run("apply", TOKEN).returncode == 0
+    assert run("confirm", TOKEN).returncode == 0
+    (tmp_path / "socket-listen").write_text(f"{listen} (Stream)\n")
+    (tmp_path / "socket-device").write_text(f"{device}\n")
+    own = '("sshd",pid=303,fd=3),("systemd",pid=1,fd=25)' if shared else '("systemd",pid=1,fd=25)'
+    (tmp_path / "listeners").write_text(f"LISTEN 0 128 {other} *:* users:({owners})\nLISTEN 0 4096 {local} *:* users:({own})\n")
+
+    result = run("off")
+
+    assert (result.returncode != 0) == shared, result.stderr
+    assert conf.exists() == shared
+
+
+@pytest.mark.parametrize("sticky", [False, True])
+def test_removal_reports_a_kill_mode_it_could_not_restore(server, tmp_path, sticky):
+    run, conf, _, _ = server
+    for flag in ("socket-active", "service-active", "recover-service"):
+        (tmp_path / flag).touch()
+    assert run("apply", TOKEN).returncode == 0
+    assert run("confirm", TOKEN).returncode == 0
+    (tmp_path / "kill-mode").write_text("control-group")
+    (tmp_path / "kill-mode-at-restart").unlink()
+    if sticky:
+        (tmp_path / "kill-mode-sticky").touch()
+
+    result = run("off")
+
+    assert result.returncode == 0, result.stderr
+    assert ("@@kill-mode=process" in result.stdout) == sticky
+    _assert_no_hardening_files(conf, tmp_path)
+
+
+@pytest.mark.parametrize("op", ["off", "rollback"])
+def test_unknown_kill_mode_leaves_ssh_running_as_it_is(server, tmp_path, op):
+    run, _, _, log = server
+    for flag in ("socket-active", "service-active", "recover-service"):
+        (tmp_path / flag).touch()
+    assert run("apply", TOKEN).returncode == 0
+    if op == "off":
+        assert run("confirm", TOKEN).returncode == 0
+    (tmp_path / "kill-mode").write_text("")
+    before = len(log.read_text().splitlines())
+
+    result = run(op, *([] if op == "off" else [TOKEN]))
+
+    assert result.returncode != 0
+    assert "restart ssh.service" not in log.read_text().splitlines()[before:]
+    assert "@@managed=yes" in run("status").stdout
+
+
+@pytest.mark.parametrize("mode", ["process", "control-group"])
+def test_drop_in_of_an_interrupted_run_is_cleaned_up(server, tmp_path, mode):
+    run, _, _, _ = server
+    for flag in ("socket-active", "service-active", "recover-service"):
+        (tmp_path / flag).touch()
+    assert run("apply", TOKEN).returncode == 0
+    assert run("confirm", TOKEN).returncode == 0
+    (tmp_path / "kill-mode").write_text(mode)
+    drop_in = tmp_path / "run/systemd/system/ssh.service.d/zzz-nodvard-killmode.conf"
+    drop_in.parent.mkdir(parents=True)
+    drop_in.write_text("[Service]\nKillMode=process\n")
+    (tmp_path / "kill-mode-loaded").touch()
+
+    result = run("off")
+
+    assert result.returncode == 0, result.stderr
+    assert "@@kill-mode=process" not in result.stdout
+    assert not drop_in.exists()
+    assert (tmp_path / "kill-mode-at-restart").read_text().strip() == "process"

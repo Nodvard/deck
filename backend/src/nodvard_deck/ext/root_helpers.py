@@ -15,7 +15,7 @@ from .discovery import DiscoveredExtension
 
 logger = logging.getLogger("nodvard_deck.ext")
 
-MAX_HELPER_BYTES = 68 * 1024
+MAX_HELPER_BYTES = 73 * 1024
 """Maximale Rohgröße je Hilfsskript. Die Einrichtung prüft zusätzlich die Länge des gesamten Befehls."""
 SHEBANG = "#!/bin/sh"
 _ALLOWED_BYTES = frozenset(range(0x20, 0x7F)) | {0x0A, 0x09}

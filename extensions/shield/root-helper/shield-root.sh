@@ -7,7 +7,7 @@ export LC_ALL
 IFS=' 	
 '
 umask 022
-HELPER_VERSION=48
+HELPER_VERSION=49
 SCAN_CLAMD=0
 WNEXT=
 QDIR=/var/lib/nexus-quarantine
@@ -1803,9 +1803,8 @@ set +e
 clamdscan --fdpass --no-summary "$@"
 echo "@@rc=$?"
 }
-ssh_validate() {
-mkdir -p -m 755 "$TMPRUN/sshd" && sshd -t
-}
+ssh_runtime() { mkdir -p -m 755 "$TMPRUN/sshd"; }
+ssh_validate() { ssh_runtime && sshd -t; }
 ssh_service_name() {
 case $1 in
 -* | *[!a-zA-Z0-9:_.@-]* | *@.service) return 1 ;;
@@ -1814,54 +1813,64 @@ case $1 in
 esac
 }
 ssh_service_status() {
-ssh_service_state=$(systemctl show -p ActiveState --value "$1") || return 1
-case $ssh_service_state in
-inactive | active | reloading) ;;
-*) return 1 ;;
-esac
+service_state=$(systemctl show -p ActiveState --value "$1") || return 1
+case $service_state in inactive|active|reloading|failed|activating) :;; *) return 1;; esac
 }
 ssh_unit_id() {
-ssh_id=$(systemctl show -p Id --value "$1") && ssh_service_name "$ssh_id"
+id=$(systemctl show -p Id --value "$1") && ssh_service_name "$id"
 }
 ssh_active_services() {
-ssh_rc=0
-for ssh_other in ssh.service sshd.service; do
-if systemctl is-active --quiet "$ssh_other"; then
-echo "$ssh_other"
+rc=0
+for other in ssh.service sshd.service; do
+if systemctl is-active --quiet "$other"; then
+echo "$other"
 else
-case $? in 3 | 4) ;; *) ssh_rc=1 ;; esac
+case $? in 3 | 4) ;; *) rc=1 ;; esac
 fi
 done
-return "$ssh_rc"
+return "$rc"
 }
 ssh_socket_target() {
-ssh_service=
+service=
+socket=active
 systemctl is-active --quiet ssh.socket || {
 case $? in 3 | 4) ;; *) return 1 ;; esac
-[ "$1" = configured ] || return 0
-ssh_load=$(systemctl show -p LoadState --value ssh.socket) || return 1
-case $ssh_load in
+socket=$(systemctl show -p ActiveState --value ssh.socket) || return 1
+case $socket in
+inactive) [ "$1" = configured ] || return 0 ;;
+failed | activating) [ "$1" != apply ] || return 1 ;;
+*) return 1 ;;
+esac
+if [ "$socket" != activating ]; then
+load=$(systemctl show -p LoadState --value ssh.socket) || return 1
+case $load in
 not-found | masked) return 0 ;;
 loaded) ;;
 *) return 1 ;;
 esac
+fi
 }
-ssh_service=$(systemctl show -p Triggers --value ssh.socket) && ssh_service_name "$ssh_service" &&
-ssh_unit_id "$ssh_service" && ssh_service=$ssh_id
+# Mit Accept=yes startet jede Verbindung einen eigenen sshd. Er liest die Konfiguration selbst, neu zu laden ist nichts.
+if [ "$(systemctl show -p Accept --value ssh.socket)" = yes ]; then
+[ "$1" != apply ]
+return
+fi
+service=$(systemctl show -p Triggers --value ssh.socket) && ssh_service_name "$service" &&
+ssh_unit_id "$service" && service=$id
 }
 ssh_standard_start() {
-ssh_start=$(systemctl show -p ExecStart --value "$ssh_service") || return 1
-case $ssh_start in
+start=$(systemctl show -p ExecStart --value "$service") || return 1
+case $start in
 *'} {'* | *"$RT_NL"*) return 1 ;;
 '{ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -D ; '*'}') return 0 ;;
 '{ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -D $SSHD_OPTS ; '*'}') ;;
 *) return 1 ;;
 esac
-for ssh_property in Environment PassEnvironment; do
-ssh_env=$(systemctl show -p "$ssh_property" --value "$ssh_service") && [ -z "$ssh_env" ] || return 1
+for property in Environment PassEnvironment; do
+env=$(systemctl show -p "$property" --value "$service") && [ -z "$env" ] || return 1
 done
-ssh_env=$(systemctl show -p EnvironmentFiles --value "$ssh_service") || return 1
-case $ssh_env in
+env=$(systemctl show -p EnvironmentFiles --value "$service") || return 1
+case $env in
 '') return 0 ;;
 '/etc/default/ssh (ignore_errors=yes)') ;;
 *) return 1 ;;
@@ -1870,50 +1879,67 @@ esac
 awk '!/^[[:space:]]*(#|$)/ && !/^SSHD_OPTS=(""|\047\047)?$/ { exit 1 }' "$ETCDIR/default/ssh"
 }
 ssh_running_args() {
-ssh_pid=$(systemctl show -p MainPID --value "$1") || return 1
-case $ssh_pid in '' | 0* | *[!0-9]*) return 1 ;; esac
-ssh_args=$(tr '\000' ' ' < "$PROCDIR/$ssh_pid/cmdline")
+pid=$(systemctl show -p MainPID --value "$1") || return 1
+case $pid in '' | 0* | *[!0-9]*) return 1 ;; esac
+args=$(tr '\000' ' ' < "$PROCDIR/$pid/cmdline")
 }
 ssh_session_listener() (
-[ "$ssh_pid" != 0 ] && [ "$PROCDIR/$1/exe" -ef "$PROCDIR/$ssh_pid/exe" ] || return 1
-ssh_parent=$(awk '/^PPid:/ { print $2 }' "$PROCDIR/$1/status") || return 1
-case $ssh_parent in '' | 0* | *[!0-9]*) return 1 ;; esac
-[ "$ssh_parent" != "$ssh_pid" ] || return 0
+[ "$pid" != 0 ] && [ "$PROCDIR/$1/exe" -ef "$PROCDIR/$pid/exe" ] || return 1
+parent=$(awk '/^PPid:/ { print $2 }' "$PROCDIR/$1/status") || return 1
+case $parent in '' | 0* | *[!0-9]*) return 1 ;; esac
+[ "$parent" != "$pid" ] || return 0
+session=$1
+if [ "$parent" != 1 ]; then
 # Bei Privilegientrennung ist der root-eigene Sitzungsprozess der direkte Elternprozess.
-[ "$PROCDIR/$ssh_parent/exe" -ef "$PROCDIR/$ssh_pid/exe" ] || return 1
-awk -v pid="$ssh_pid" '
-/^PPid:/ { child = ($2 == pid) }
+[ "$PROCDIR/$parent/exe" -ef "$PROCDIR/$pid/exe" ] || return 1
+session=$parent
+fi
+parent=$(awk '
+/^PPid:/ { parent = $2 }
 /^Uid:/ { root = ($2 == 0 && $3 == 0) }
-END { exit !(child && root) }
-' "$PROCDIR/$ssh_parent/status"
+END { if (root) print parent }
+' "$PROCDIR/$session/status") || return 1
+[ "$parent" != "$pid" ] || return 0
+# Nach einem Neustart des Dienstes haengen aeltere Sitzungen an PID 1. Ein zweiter sshd nennt sich dort [listener].
+[ "$parent" = 1 ] || return 1
+case $(tr '\000' ' ' < "$PROCDIR/$session/cmdline") in *'[listener]'*) ;; 'sshd: '*) return 0 ;; esac
+return 1
 )
 ssh_prepare_apply() {
-ssh_service=
 [ -d "$SDMARK" ] || return 1
-ssh_socket_target active || return 1
-ssh_socket_service=$ssh_service
-ssh_seen=$ssh_service
-ssh_others=$(ssh_active_services) || return 1
-for ssh_other in $ssh_others; do
-[ "$ssh_other" != "$ssh_seen" ] || continue
-ssh_unit_id "$ssh_other" || return 1
-[ "${ssh_seen:-$ssh_id}" = "$ssh_id" ] || return 1
-ssh_seen=$ssh_id
+ssh_socket_target apply || return 1
+socket_service=$service
+if [ "$op" = apply ] && [ -n "$service" ]; then
+[ ! -e "$ETCDIR/ssh/sshd_not_to_be_run" ] || return 1
+[ "$(systemctl show -p KillMode --value "$service")" = process ] || {
+# Die Marke heisst: abgelehnt, bevor etwas geaendert ist.
+[ -e "$conf" ] || echo @@unsafe-kill-mode=yes
+return 1
+}
+fi
+seen=$service
+others=$(ssh_active_services) || return 1
+for other in $others; do
+[ "$other" != "$seen" ] || continue
+ssh_unit_id "$other" || return 1
+[ "${seen:-$id}" = "$id" ] || return 1
+seen=$id
 done
-ssh_service=$ssh_seen
-[ -n "$ssh_service" ] && ssh_standard_start && ssh_service_status "$ssh_service" || return 1
-if [ "$ssh_service_state" = inactive ]; then
-[ -n "$ssh_socket_service" ] || return 1
-ssh_pid=0
+service=$seen
+[ -n "$service" ] && ssh_standard_start && ssh_service_status "$service" || return 1
+case $service_state in failed | activating) return 1 ;; esac
+if [ "$service_state" = inactive ]; then
+[ -n "$socket_service" ] || return 1
+pid=0
 else
-ssh_running_args "$ssh_service" || return 1
-case $ssh_args in
+ssh_running_args "$service" || return 1
+case $args in
 '/usr/sbin/sshd -D ' | 'sshd: /usr/sbin/sshd -D [listener] '*) ;;
 *) return 1 ;;
 esac
 fi
-ssh_listeners=$(ss -H -ltnp) || return 1
-ssh_listener_owners=$(printf '%s\n' "$ssh_listeners" | awk '
+listeners=$(ss -H -ltnp) || return 1
+listener_owners=$(printf '%s\n' "$listeners" | awk '
 {
 while (match($0, /\("(sshd|dropbear)",/)) {
 name = substr($0, RSTART + 2, RLENGTH - 4)
@@ -1922,31 +1948,31 @@ if ($0 !~ /^pid=[0-9]+,/) exit 1
 print name, substr($0, 5, index($0, ",") - 5)
 }
 }') || return 1
-[ -n "$ssh_listener_owners" ] || return 0
-while read -r ssh_owner ssh_owner_pid; do
-[ "$ssh_owner" = sshd ] || return 1
-[ "$ssh_owner_pid" = "$ssh_pid" ] || ssh_session_listener "$ssh_owner_pid" || return 1
+[ -n "$listener_owners" ] || return 0
+while read -r owner owner_pid; do
+[ "$owner" = sshd ] || return 1
+[ "$owner_pid" = "$pid" ] || ssh_session_listener "$owner_pid" || return 1
 done <<EOF
-$ssh_listener_owners
+$listener_owners
 EOF
 }
 ssh_unchanged_path() (
 # Auch Verzeichnisse erfassen, damit entfernte Dateien und ausgetauschte Pfade auffallen.
 [ "$(readlink -f -- "$1")" = "$1" ] || return 1
-ssh_path=$1
-while [ "$ssh_path" != / ]; do
-ssh_path=${ssh_path%/*}
-ssh_path=${ssh_path:-/}
-set -- "$@" "$ssh_path"
+path=$1
+while [ "$path" != / ]; do
+path=${path%/*}
+path=${path:-/}
+set -- "$@" "$path"
 done
-ssh_times=$(stat -c %Z -- "$@") && [ -n "$ssh_times" ] || return 1
-for ssh_changed in $ssh_times; do
-[ "$ssh_changed" -lt "$ssh_started" ] || return 1
+times=$(stat -c %Z -- "$@") && [ -n "$times" ] || return 1
+for changed in $times; do
+[ "$changed" -lt "$started" ] || return 1
 done
 )
 ssh_independent_config() (
-[ "$2" -le 16 ] && [ "$1" != "$ssh_conf" ] && [ -f "$1" ] && ssh_unchanged_path "$1" || return 1
-ssh_includes=$(awk '
+[ "$2" -le 16 ] && [ "$1" != "$conf" ] && [ -f "$1" ] && ssh_unchanged_path "$1" || return 1
+includes=$(awk '
 /^[[:space:]]*(#|$)/ { next }
 {
 if (!match($0, /^[ \t]*[a-zA-Z][a-zA-Z0-9]*([ \t=]|$)/)) exit 1
@@ -1963,125 +1989,232 @@ if (path !~ /^[a-zA-Z0-9_.\/*?+-]+$/) exit 1
 print path
 }
 }' "$1") || return 1
-while IFS= read -r ssh_pattern; do
-[ -n "$ssh_pattern" ] || continue
-case $ssh_pattern in /*) ;; *) ssh_pattern=$ETCDIR/ssh/$ssh_pattern ;; esac
-ssh_parent=${ssh_pattern%/*}
-if [ "$ssh_parent" = "$ssh_dir" ]; then
-case ${ssh_conf##*/} in ${ssh_pattern##*/}) return 1 ;; esac
+while IFS= read -r pattern; do
+[ -n "$pattern" ] || continue
+case $pattern in /*) ;; *) pattern=$ETCDIR/ssh/$pattern ;; esac
+parent=${pattern%/*}
+if [ "$parent" = "$dir" ]; then
+case ${conf##*/} in ${pattern##*/}) return 1 ;; esac
 fi
-case $ssh_parent in *'*'* | *'?'*) return 1 ;; esac
-[ -d "${ssh_parent:-/}" ] || return 1
-for ssh_file in $ssh_pattern; do
-[ -e "$ssh_file" ] || [ -L "$ssh_file" ] || continue
-ssh_independent_config "$ssh_file" "$(($2 + 1))" || return 1
+case $parent in *'*'* | *'?'*) return 1 ;; esac
+[ -d "${parent:-/}" ] || return 1
+for file in $pattern; do
+[ -e "$file" ] || [ -L "$file" ] || continue
+ssh_independent_config "$file" "$(($2 + 1))" || return 1
 done
-ssh_unchanged_path "${ssh_parent:-/}" || return 1
+ssh_unchanged_path "${parent:-/}" || return 1
 done <<SHIELD_SSH_INCLUDES
-$ssh_includes
+$includes
 SHIELD_SSH_INCLUDES
 ssh_unchanged_path "$1"
 )
 ssh_independent_service() (
 ssh_running_args "$1" || return 1
-case $ssh_args in
+case $args in
 'sshd: /usr/sbin/sshd -D -f'*' [listener] '*)
-ssh_custom=${ssh_args#'sshd: /usr/sbin/sshd -D -f'}
-ssh_custom=${ssh_custom%%' [listener] '*}
+custom=${args#'sshd: /usr/sbin/sshd -D -f'}
+custom=${custom%%' [listener] '*}
 ;;
 '/usr/sbin/sshd -D -f'*' ')
-ssh_custom=${ssh_args#'/usr/sbin/sshd -D -f'}
-ssh_custom=${ssh_custom% }
+custom=${args#'/usr/sbin/sshd -D -f'}
+custom=${custom% }
 ;;
 *) return 1 ;;
 esac
-ssh_custom=${ssh_custom# }
-case $ssh_custom in
+custom=${custom# }
+case $custom in
 *[!a-zA-Z0-9_./-]*) return 1 ;;
 /*) ;;
 *) return 1 ;;
 esac
-[ "$PROCDIR/$ssh_pid/root" -ef "$PROCDIR/self/root" ] &&
-[ "$PROCDIR/$ssh_pid/ns/mnt" -ef "$PROCDIR/self/ns/mnt" ] || return 1
-ssh_checked_pid=$ssh_pid
-ssh_checked_args=$ssh_args
+[ "$PROCDIR/$pid/root" -ef "$PROCDIR/self/root" ] &&
+[ "$PROCDIR/$pid/ns/mnt" -ef "$PROCDIR/self/ns/mnt" ] || return 1
+checked_pid=$pid
+checked_args=$args
 # Der Prozessstart ist die Untergrenze der letzten Ladezeit.
-ssh_start=$(TZ=UTC0 ps -p "$ssh_pid" -o lstart=) && [ -n "$ssh_start" ] &&
-ssh_started=$(TZ=UTC0 date -d "$ssh_start" +%s) || return 1
-ssh_independent_config "$ssh_custom" 0 &&
-ssh_running_args "$1" && [ "$ssh_pid:$ssh_args" = "$ssh_checked_pid:$ssh_checked_args" ]
+start=$(TZ=UTC0 ps -p "$pid" -o lstart=) && [ -n "$start" ] &&
+started=$(TZ=UTC0 date -d "$start" +%s) || return 1
+ssh_independent_config "$custom" 0 &&
+ssh_running_args "$1" && [ "$pid:$args" = "$checked_pid:$checked_args" ]
 )
 ssh_reload_service() {
-ssh_service_status "$1" || return 1
-[ "$ssh_service_state" != inactive ] || return 0
-ssh_reload_active "$1"
+ssh_service_status "$1" && ssh_reload_active "$1"
 }
-ssh_reload_active() {
-ssh_reloads="${ssh_reloads:-} $1"
-if [ "$ssh_op" = boot-revert ]; then
-# Reload darf nicht auf die Boot-Unit warten.
-systemctl --job-mode=ignore-dependencies reload "$1"
-else
-systemctl reload "$1"
+ssh_kill_mode() { systemctl show -p KillMode --value "$1"; }
+# Nur mit KillMode=process ueberleben offene Sitzungen einen Neustart. Ist etwas anderes eingestellt,
+# gilt process fuer die Dauer des Neustarts. Laesst sich das nicht setzen, bleibt SSH unangetastet.
+ssh_keep_sessions() {
+keep=$TMPRUN/systemd/system/$1.d/zzz-nodvard-killmode.conf
+if [ -e "$keep" ]; then
+# Rest eines abgebrochenen Laufs.
+rm -f "$keep" && systemctl daemon-reload || return 1
 fi
-}
-ssh_reload_removed() {
-ssh_reloads=
-[ -d "$SDMARK" ] || { ssh_service=; ssh_reload; return; }
-ssh_saved=
-if [ -f "$ssh_target" ]; then
-ssh_saved=$(cat "$ssh_target") && ssh_service_name "$ssh_saved" || return 1
-fi
-ssh_mode=active
-[ -z "$ssh_saved" ] && [ "$ssh_op" != boot-revert ] || ssh_mode=configured
-ssh_rc=0
-ssh_socket_target "$ssh_mode" || { ssh_service=; ssh_rc=1; }
-ssh_others=$(ssh_active_services) || ssh_rc=1
-for ssh_other in $ssh_saved $ssh_service $ssh_others; do
-ssh_service_status "$ssh_other" || { ssh_rc=1; continue; }
-[ "$ssh_service_state" != inactive ] || continue
-ssh_unit_id "$ssh_other" || { ssh_rc=1; continue; }
-case "$ssh_reloads " in *" $ssh_id "*) continue ;; esac
-ssh_independent_service "$ssh_id" && continue
-ssh_reload_active "$ssh_id" || ssh_rc=1
-done
-if [ "$ssh_op" != boot-revert ] && [ -z "$ssh_saved$ssh_service$ssh_others" ] && [ "$ssh_rc" = 0 ]; then
-ssh_reload
+kill_mode=$(ssh_kill_mode "$1") && [ -n "$kill_mode" ] || return 1
+if [ "$kill_mode" = process ]; then
+keep=
 return
 fi
-return "$ssh_rc"
+mkdir -p "${keep%/*}" && printf '[Service]\nKillMode=process\n' > "$keep" && systemctl daemon-reload &&
+[ "$(ssh_kill_mode "$1")" = process ] && return
+ssh_keep_done "$1"
+return 1
+}
+ssh_keep_done() {
+[ -n "$keep" ] || return 0
+rm -f "$keep"
+rmdir "${keep%/*}" 2>/dev/null || :
+# Ist die Einstellung des Servers danach nicht nachweislich zurueck, weist Deck darauf hin.
+systemctl daemon-reload && [ ! -e "$keep" ] && [ "$(ssh_kill_mode "$1")" = "$kill_mode" ] || echo @@kill-mode=process
+}
+# Kennt systemd einen laufenden sshd nicht mehr, haelt er den SSH-Socket neben systemd und nutzt die alten Werte.
+# Erfolg nur, wenn systemd die Adressen von ssh.socket nachweislich allein haelt. Andere Listener zaehlen nicht.
+ssh_socket_alone() {
+listen=$(systemctl show -p Listen --value ssh.socket) && device=$(systemctl show -p BindToDevice --value ssh.socket) &&
+listeners=$(ss -H -ltnp) || return 1
+printf '%s\n' "$device" "$listen" @@ "$listeners" | awk '
+NR == 1 { device = $0; next }
+$0 == "@@" { second = 1; next }
+!second {
+if (sub(/ \(Stream\)$/, "")) {
+# Eine Schnittstelle nennt systemd hinter dem Port oder einzeln, ss hinter der Adresse.
+split($0 "%" device, part, "%")
+local = part[1]
+if (part[2] != "") sub(/:[0-9]+$/, "%" part[2] "&", local)
+own[local] = 1
+# ss schreibt einen Socket fuer IPv4 und IPv6 als *.
+if (sub(/^\[::\]/, "*", local)) own[local] = 1
+}
+next
+}
+($4 in own) && index($0, "\"systemd\"") {
+if (index($0, "\"sshd\"")) exit bad = 1
+alone = 1
+}
+END { exit bad || !alone }'
+}
+ssh_restart() {
+ssh_keep_sessions "$1" || return 1
+restarted=yes
+ssh_restart_kept "$1" || restarted=no
+ssh_keep_done "$1"
+[ "$restarted" = yes ]
+}
+ssh_restart_kept() {
+# Mit Startsperre, falschem Startbefehl oder falschen Startoptionen bliebe SSH nach dem Stoppen aus.
+# ssh_keep_sessions kann die Dienstdatei neu geladen haben, deshalb erst hier. Laeuft SSH nicht, den Neustart immer versuchen.
+case $service_state in active | reloading)
+start=$(systemctl show -p ExecStart --value "$1") || return 1
+program=${start#*path=}
+program=${program%% ;*}
+[ ! -e "$ETCDIR/ssh/sshd_not_to_be_run" ] && { [ "$program" = /usr/sbin/sshd ] || [ -x "$program" ]; } &&
+sshd -t $(printf '%s\n' "$start" |
+sed -n 's|\$[^ ]*||g;s|.* argv\[]=/usr/sbin/sshd \([^;]*\);.*|\1|p') \
+$(sed -n 's/^[ \t]*SSHD_OPTS[ \t]*=[ \t]*//p' "$ETCDIR/default/ssh" 2>/dev/null | tail -n 1 |
+sed "s/^\([\"']\)\(.*\)\1[[:space:]]*$/\2/") || {
+echo 'shield-root: sshd_not_to_be_run, SSHD_OPTS or ExecStart blocks SSH' >&2
+return 1
+}
+;; esac
+touch "$state/restart-$1" || return 1
+if [ "$1" = "$socket_service" ] && [ "$socket" = failed ]; then
+systemctl reset-failed "$1" ssh.socket || :
+# Startet der Socket nicht, laeuft SSH ohne ihn.
+systemctl $job start ssh.socket || socket_service=
+else
+systemctl reset-failed "$1" || :
+fi
+systemctl $job restart "$1" && sleep 1 && ssh_service_status "$1" &&
+[ "$service_state" = active ] || {
+# Nach einem gescheiterten Start raeumt systemd /run/sshd ab. Ein sshd ohne Dienst braucht es weiter.
+ssh_runtime
+return 1
+}
+[ "$1" != "$socket_service" ] || systemctl is-active --quiet ssh.socket || return 1
+rm -f "$state/restart-$1"
+}
+ssh_reload_active() {
+if [ "$service_state" = inactive ] && [ ! -f "$state/restart-$1" ]; then
+[ "$1" = "$socket_service" ] || return 0
+if [ "$socket" = active ]; then
+ssh_socket_alone && systemctl is-active --quiet ssh.socket
+return
+fi
+fi
+# Laeuft SSH ohne den ausgefallenen Socket, genuegt reload.
+if [ "$socket:$service_state" = failed:active ]; then
+systemctl reset-failed ssh.socket || :
+socket_service=
+fi
+reloads="${reloads:-} $1"
+if [ "$1" = "$socket_service" ] || [ -f "$state/restart-$1" ] || [ "$service_state" = failed ] ||
+[ "$service_state" = activating ]; then
+ssh_restart "$1"
+return
+fi
+systemctl $job reload "$1" && sleep 1 && ssh_service_status "$1" &&
+[ "$service_state" = active ] && return 0
+[ "$op" != apply ] && ssh_service_status "$1" &&
+[ "$service_state" != active ] && ssh_restart "$1"
+}
+ssh_reload_removed() {
+reloads=
+[ -d "$SDMARK" ] || { service sshd reload 2>/dev/null || service ssh reload; return; }
+saved=
+if [ -f "$target" ]; then
+saved=$(cat "$target") && ssh_service_name "$saved" || return 1
+fi
+mode=configured
+[ -n "$saved" ] || mode=active
+rc=0
+ssh_socket_target "$mode" || { service=$saved; rc=1; }
+socket_before=$socket
+socket_service=$service
+[ "$socket" != inactive ] || socket_service=
+live=no
+[ "$socket:$service" != active: ] || live=yes
+others=$(ssh_active_services) || rc=1
+[ -n "$saved$service$others" ] || others="ssh.service sshd.service"
+for other in $saved $service $others; do
+ssh_service_status "$other" || { rc=1; continue; }
+# Gestartet wird nur, was zur Haertung gehoert: das gespeicherte Ziel, der Dienst des Sockets oder ein vermerkter Neustart.
+case $service_state in
+active | reloading) ;;
+inactive) [ "$other" = "$socket_service" ] || [ -f "$state/restart-$other" ] || continue ;;
+*) [ "$other" = "$saved" ] || [ "$other" = "$socket_service" ] || [ -f "$state/restart-$other" ] || continue ;;
+esac
+ssh_unit_id "$other" || { rc=1; continue; }
+case "$reloads " in *" $id "*) continue ;; esac
+[ "$service_state" != active ] || ! ssh_independent_service "$id" || { live=yes; continue; }
+ssh_reload_active "$id" || rc=1
+live=yes
+done
+[ "$op" = boot-revert ] || [ "$live" = yes ] || return 1
+# SSH laeuft, der ausgefallene Socket aber nicht. Deck weist darauf hin. Nach einem Fehler versucht es Deck noch einmal.
+[ "$rc:$socket_before" != 0:failed ] || systemctl is-active --quiet ssh.socket || echo @@socket=inactive
+return "$rc"
 }
 ssh_confirm_target() {
-[ ! -f "$ssh_state/unknown" ] || return 2
+[ ! -f "$state/unknown" ] || return 2
 ssh_prepare_apply || return 2
-if [ -f "$ssh_target" ]; then
-ssh_expected=$(cat "$ssh_target") && [ "$ssh_expected" = "$ssh_service" ] || return 2
+if [ -f "$target" ]; then
+expected=$(cat "$target") && [ "$expected" = "$service" ] || return 2
 fi
 ssh_effective
 }
-ssh_reload() {
-if [ -n "$ssh_service" ]; then
-ssh_reload_service "$ssh_service"
-elif [ -d "$SDMARK" ]; then
-systemctl reload sshd 2>/dev/null || systemctl reload ssh
-else
-service sshd reload 2>/dev/null || service ssh reload
-fi
-}
 ssh_effective() {
-ssh_output=$(sshd -T -ddd 2>&1) || return 2
-printf '%s\n' "$ssh_output" | grep -q '^debug[123]:' || return 2
-if printf '%s\n' "$ssh_output" | grep -qi "^debug3: checking syntax for 'Match[[:space:]]"; then return 1; fi
-for setting in 'passwordauthentication no' 'kbdinteractiveauthentication no' 'maxauthtries 3' "permitrootlogin $ssh_root"; do
-printf '%s\n' "$ssh_output" | grep -qxE "$setting" || return 1
+output=$(sshd -T -ddd 2>&1) || return 2
+printf '%s\n' "$output" | grep -q '^debug[123]:' || return 2
+if printf '%s\n' "$output" | grep -qi "^debug3: checking syntax for 'Match[[:space:]]"; then return 1; fi
+for setting in 'passwordauthentication no' 'kbdinteractiveauthentication no' 'maxauthtries 3' "permitrootlogin $root"; do
+printf '%s\n' "$output" | grep -qxE "$setting" || return 1
 done
 }
 ssh_root_keys() {
-ssh_root_home=$(getent passwd root | cut -d: -f6)
-case $ssh_root_home in /*) ;; *) return 1 ;; esac
-for ssh_keys in "$ssh_root_home/.ssh/authorized_keys" "$ssh_root_home/.ssh/authorized_keys2"; do
-[ -f "$ssh_keys" ] || continue
-grep -Eq '^[^#]*(^|[[:space:]])(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)(-cert-v01@openssh\.com)?[[:space:]]+[A-Za-z0-9+/]' "$ssh_keys" && return 0
+root_home=$(getent passwd root | cut -d: -f6)
+case $root_home in /*) ;; *) return 1 ;; esac
+for keys in "$root_home/.ssh/authorized_keys" "$root_home/.ssh/authorized_keys2"; do
+[ -f "$keys" ] || continue
+grep -Eq '^[^#]*(^|[[:space:]])(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)(-cert-v01@openssh\.com)?[[:space:]]+[A-Za-z0-9+/]' "$keys" && return 0
 done
 return 1
 }
@@ -2090,24 +2223,24 @@ grep -rqsEi '^[[:space:]]*AuthenticationMethods[[:space:]].*keyboard-interactive
 grep -qsE '^[^#]*pam_(google_authenticator|oath|duo|yubico|radius_auth)' "$ETCDIR/pam.d/sshd"
 }
 ssh_pending() {
-[ -f "$ssh_state/pending" ] || [ -f "$ssh_mark" ]
+[ -f "$state/pending" ] || [ -f "$mark" ]
 }
 ssh_remove() {
-ssh_backup=
-if [ -f "$ssh_conf" ] && ! ssh_pending; then
-ssh_backup=$(mktemp "$ssh_state/ssh-conf.XXXXXX") || return 1
-if ! cp -p "$ssh_conf" "$ssh_backup"; then
-rm -f "$ssh_backup"
+backup=
+if [ -f "$conf" ] && ! ssh_pending; then
+backup=$(mktemp "$state/ssh-conf.XXXXXX") || return 1
+if ! cp -p "$conf" "$backup"; then
+rm -f "$backup"
 return 1
 fi
 fi
-if ! rm -f "$ssh_conf"; then
-[ -z "$ssh_backup" ] || rm -f "$ssh_backup"
+if ! rm -f "$conf"; then
+[ -z "$backup" ] || rm -f "$backup"
 return 1
 fi
 if ! ssh_validate; then
-if [ -n "$ssh_backup" ]; then
-if mv -f "$ssh_backup" "$ssh_conf"; then
+if [ -n "$backup" ]; then
+if mv -f "$backup" "$conf"; then
 printf '@@restored=hardening\n@@reload=skipped\n'
 echo 'shield-root: original configuration failed validation; hardening kept' >&2
 fi
@@ -2118,57 +2251,56 @@ echo 'shield-root: original configuration restored' >&2
 return 1
 fi
 if ssh_reload_removed; then
-[ -z "$ssh_backup" ] || rm -f "$ssh_backup"
-rm -f "$ssh_target" "$ssh_state/unknown"
+[ -z "$backup" ] || rm -f "$backup"
+rm -f "$target" "$state/unknown" "$state"/restart-*
 return
 fi
-if [ -n "$ssh_backup" ] && mv -f "$ssh_backup" "$ssh_conf"; then
-for ssh_unit in $ssh_reloads; do
-ssh_reload_service "$ssh_unit" || touch "$ssh_state/unknown"
+if [ -n "$backup" ] && mv -f "$backup" "$conf"; then
+for unit in $reloads; do
+ssh_validate && ssh_reload_service "$unit" || touch "$state/unknown"
 done
 fi
 echo 'shield-root: SSH reload not confirmed' >&2
 return 1
 }
 ssh_pending_set() {
-echo "$1" > "$ssh_state/pending" && echo "$1" > "$ssh_mark" || return 1
+echo "$1" > "$state/pending" && echo "$1" > "$mark" || return 1
 if [ -d "$SDMARK" ]; then
-mkdir -p "$ssh_unit_dir/multi-user.target.wants" || return 1
-ssh_boot_before='ssh.socket ssh.service sshd.service shutdown.target'
-case $ssh_apply_service in
+wants=$unit_dir/multi-user.target.wants
+mkdir -p "$wants" || return 1
+boot_before='ssh.socket ssh.service sshd.service shutdown.target'
+case $apply_service in
 '' | ssh.service | sshd.service) ;;
-*) ssh_boot_before="$ssh_boot_before $ssh_apply_service" ;;
+*) boot_before="$boot_before $apply_service" ;;
 esac
 # Start vor sockets.target.
 printf '%s\n' '[Unit]' 'Description=Nodvard Shield: unbestaetigte SSH-Haertung zuruecknehmen' \
-'DefaultDependencies=no' 'After=local-fs.target' "Before=$ssh_boot_before" 'Conflicts=shutdown.target' \
+'DefaultDependencies=no' 'After=local-fs.target' "Before=$boot_before" 'Conflicts=shutdown.target' \
 '' '[Service]' 'Type=oneshot' "ExecStart=$SELF ssh-hardening boot-revert root" \
-'' '[Install]' 'WantedBy=multi-user.target' > "$ssh_unit_dir/nodvard-ssh-revert.service" || return 1
-ln -sf "../nodvard-ssh-revert.service" "$ssh_unit_dir/multi-user.target.wants/nodvard-ssh-revert.service"
+'' '[Install]' 'WantedBy=multi-user.target' > "$unit_dir/nodvard-ssh-revert.service" || return 1
+ln -sf ../nodvard-ssh-revert.service "$wants/nodvard-ssh-revert.service"
 fi
 }
 ssh_pending_clear() {
-rm -f "$ssh_state/pending" "$ssh_mark" "$ssh_unit_dir/nodvard-ssh-revert.service" "$ssh_unit_dir/multi-user.target.wants/nodvard-ssh-revert.service"
+rm -f "$state/pending" "$mark" "$unit_dir/nodvard-ssh-revert.service" "$unit_dir/multi-user.target.wants/nodvard-ssh-revert.service"
 }
 ssh_expire_start() {
 if [ -d "$SDMARK" ] && command -v systemd-run >/dev/null 2>&1 &&
-systemd-run --unit="nodvard-ssh-expire-$1" --collect --quiet /bin/sh "$SELF" ssh-hardening expire "$ssh_user" "$1" </dev/null >/dev/null 2>&1 9>&-; then
+systemd-run --unit="nodvard-ssh-expire-$1" --collect --quiet /bin/sh "$SELF" ssh-hardening expire "$user" "$1" </dev/null >/dev/null 2>&1 9>&-; then
 return 0
 fi
-if command -v setsid >/dev/null 2>&1; then
-nohup setsid "$SELF" ssh-hardening expire "$ssh_user" "$1" </dev/null >/dev/null 2>&1 9>&- &
-else
-nohup "$SELF" ssh-hardening expire "$ssh_user" "$1" </dev/null >/dev/null 2>&1 9>&- &
-fi
+runner=
+if command -v setsid >/dev/null; then runner=setsid; fi
+nohup $runner "$SELF" ssh-hardening expire "$user" "$1" </dev/null >/dev/null 2>&1 9>&- &
 }
 ssh_hardening() {
 [ "$#" -ge 2 ] || die "ssh-hardening: operation user"
-ssh_op=$1
-ssh_user=$2
+op=$1
+user=$2
 shift 2
-case $ssh_user in '' | -* | *[!a-zA-Z0-9_.-]*) die "invalid user" ;; esac
-[ -z "${SUDO_USER:-}" ] || [ "$SUDO_USER" = root ] || [ "$SUDO_USER" = "$ssh_user" ] || die "wrong user"
-case $ssh_op in
+case $user in '' | -* | *[!a-zA-Z0-9_.-]*) die "invalid user" ;; esac
+[ -z "${SUDO_USER:-}" ] || [ "$SUDO_USER" = root ] || [ "$SUDO_USER" = "$user" ] || die "wrong user"
+case $op in
 status) [ "$#" -eq 0 ] || [ "$#" -eq 2 ] || die "status: optional public key" ;;
 add-key) [ "$#" -eq 2 ] || die "add-key: public key" ;;
 apply | confirm | rollback | expire)
@@ -2176,57 +2308,66 @@ apply | confirm | rollback | expire)
 case $1 in *[!0-9a-f]* | '') die "invalid token" ;; esac
 [ "${#1}" -eq 32 ] || die "invalid token"
 ;;
-off | boot-revert) [ "$#" -eq 0 ] || die "$ssh_op: no arguments" ;;
+off | boot-revert) [ "$#" -eq 0 ] || die "$op: no arguments" ;;
 *) die "invalid operation" ;;
 esac
-if [ "$ssh_op" = expire ]; then
+if [ "$op" = expire ]; then
 sleep 60
+for retry in 1 2 3 4 5; do
+(ssh_locked "$@") && return 0
+sleep 10
+done
 fi
-ssh_dir=$ETCDIR/ssh/sshd_config.d
-ssh_conf=$ssh_dir/nodvard-haertung.conf
-ssh_state=$TMPRUN/nodvard-shield-ssh
-ssh_mark=$ETCDIR/ssh/nodvard-haertung.pending
-ssh_target=$ETCDIR/ssh/nodvard-haertung.reload-target
-ssh_unit_dir=$ETCDIR/systemd/system
-[ ! -L "$ETCDIR/ssh" ] && [ ! -L "$ssh_dir" ] && [ ! -L "$ssh_conf" ] && [ ! -L "$ssh_state" ] &&
-[ ! -L "$ssh_target" ] || die "unsafe path"
-if [ "$ssh_op" = status ]; then
-if [ -f "$ssh_state/lock" ]; then
-exec 9< "$ssh_state/lock"
+ssh_locked "$@"
+}
+ssh_locked() {
+job=
+[ "$op" != boot-revert ] || job=--job-mode=ignore-dependencies
+dir=$ETCDIR/ssh/sshd_config.d
+conf=$dir/nodvard-haertung.conf
+state=$TMPRUN/nodvard-shield-ssh
+mark=$ETCDIR/ssh/nodvard-haertung.pending
+target=$ETCDIR/ssh/nodvard-haertung.reload-target
+unit_dir=$ETCDIR/systemd/system
+[ ! -L "$ETCDIR/ssh" ] && [ ! -L "$dir" ] && [ ! -L "$conf" ] && [ ! -L "$state" ] &&
+[ ! -L "$target" ] || die "unsafe path"
+if [ "$op" = status ]; then
+if [ -f "$state/lock" ]; then
+exec 9< "$state/lock"
 flock -s -w 10 9 || die "busy"
 fi
 else
-mkdir -p "$ssh_state"
-chmod 700 "$ssh_state"
-exec 9> "$ssh_state/lock"
+mkdir -p "$state"
+chmod 700 "$state"
+exec 9> "$state/lock"
 flock -w 10 9 || die "busy"
 fi
-if [ "$ssh_op" = boot-revert ]; then
-if [ -f "$ssh_mark" ] && [ ! -f "$ssh_state/pending" ]; then
+if [ "$op" = boot-revert ]; then
+if [ -f "$mark" ] && [ ! -f "$state/pending" ]; then
 ssh_remove || return 1
 ssh_pending_clear
 fi
 return 0
 fi
-ssh_root_config=no
-if [ "$ssh_user" = root ]; then
-ssh_root_config=prohibit-password
-elif [ "$ssh_op" = apply ]; then
-! ssh_root_keys || ssh_root_config=prohibit-password
-elif [ -f "$ssh_conf" ] && grep -qx 'PermitRootLogin prohibit-password' "$ssh_conf"; then
-ssh_root_config=prohibit-password
+root_config=no
+if [ "$user" = root ]; then
+root_config=prohibit-password
+elif [ "$op" = apply ]; then
+! ssh_root_keys || root_config=prohibit-password
+elif [ -f "$conf" ] && grep -qx 'PermitRootLogin prohibit-password' "$conf"; then
+root_config=prohibit-password
 fi
-ssh_root=no
-[ "$ssh_root_config" = no ] || ssh_root='(without-password|prohibit-password)'
-if [ "$ssh_op" = status ] || [ "$ssh_op" = add-key ]; then
+root=no
+[ "$root_config" = no ] || root='(without-password|prohibit-password)'
+if [ "$op" = status ] || [ "$op" = add-key ]; then
 if [ "$#" -eq 2 ]; then
 case $1 in ssh-ed25519 | ssh-rsa | ecdsa-sha2-nistp256 | ecdsa-sha2-nistp384 | ecdsa-sha2-nistp521) ;; *) die "invalid key" ;; esac
 case $2 in '' | *[!A-Za-z0-9+/=]*) die "invalid public key" ;; esac
 [ "${#2}" -le 16384 ] || die "key too long"
 echo "$1 $2" | ssh-keygen -l -f /dev/stdin >/dev/null || die "invalid public key"
-ssh_home=$(getent passwd "$ssh_user" | cut -d: -f6)
-case $ssh_home in /*) ;; *) die "missing home" ;; esac
-runuser -u "$ssh_user" -- sh -s -- "$ssh_home" "$ssh_op" "$1" "$2" "$ssh_user" <<'SHIELD_AUTHORIZED_KEYS' || die "authorized_keys failed"
+home=$(getent passwd "$user" | cut -d: -f6)
+case $home in /*) ;; *) die "missing home" ;; esac
+runuser -u "$user" -- sh -s -- "$home" "$op" "$1" "$2" "$user" <<'SHIELD_AUTHORIZED_KEYS' || die "authorized_keys failed"
 cd "$1" || exit 1
 if [ "$2" = add-key ]; then
 umask 077
@@ -2246,7 +2387,7 @@ echo "@@authorized=no"
 fi
 SHIELD_AUTHORIZED_KEYS
 fi
-if [ ! -f "$ssh_conf" ] || ssh_pending; then
+if [ ! -f "$conf" ] || ssh_pending; then
 echo @@hardened=no
 elif ssh_confirm_target; then
 echo @@hardened=yes
@@ -2255,43 +2396,39 @@ echo @@hardened=unknown
 else
 echo @@hardened=no
 fi
-if [ -f "$ssh_conf" ] || ssh_pending; then echo '@@managed=yes'; fi
-if [ ! -f "$ssh_conf" ] && ssh_pending; then
+if [ -f "$conf" ] || ssh_pending; then echo '@@managed=yes'; fi
+if [ ! -f "$conf" ] && ssh_pending; then
 printf '@@reload=pending\n@@unconfirmed=yes\n'
-elif [ -f "$ssh_mark" ] && [ ! -f "$ssh_state/pending" ]; then
+elif [ -f "$mark" ] && [ ! -f "$state/pending" ]; then
 echo '@@unconfirmed=yes'
 fi
-[ "$ssh_user" = root ] || ! ssh_root_keys || echo '@@root_keys=yes'
+[ "$user" = root ] || ! ssh_root_keys || echo '@@root_keys=yes'
 ! ssh_two_factor || echo '@@two_factor=yes'
 [ -d "$SDMARK" ] || echo '@@systemd=no'
 return
 fi
-case $ssh_op in
+case $op in
 apply)
-[ ! -e "$ssh_conf" ] && ! ssh_pending || die "already configured"
+[ ! -e "$conf" ] && ! ssh_pending || die "already configured"
 [ -x "$SELF" ] && { command -v nohup >/dev/null || { [ -d "$SDMARK" ] && command -v systemd-run >/dev/null; }; } || die "rollback unavailable"
-ssh_validate || { echo 'shield-root: invalid current configuration' >&2; return 1; }
 ! ssh_two_factor || { echo 'shield-root: two-factor login' >&2; return 1; }
 ssh_prepare_apply || { echo 'shield-root: cannot verify SSH service' >&2; return 1; }
-mkdir -p "$ssh_dir"
-ssh_apply_service=$ssh_service
-if [ -n "$ssh_apply_service" ]; then
-printf '%s\n' "$ssh_apply_service" > "$ssh_target"
-else
-rm -f "$ssh_target"
-fi
+ssh_validate || { echo 'shield-root: invalid current configuration' >&2; return 1; }
+mkdir -p "$dir"
+apply_service=$service
+echo "$apply_service" > "$target"
 if ! ssh_pending_set "$1"; then
 ssh_pending_clear
-rm -f "$ssh_target"
+rm -f "$target"
 die "cannot schedule boot rollback"
 fi
 ssh_expire_start "$1"
-printf 'PasswordAuthentication no\nPermitRootLogin %s\nKbdInteractiveAuthentication no\nMaxAuthTries 3\n' "$ssh_root_config" > "$ssh_conf"
+printf 'PasswordAuthentication no\nPermitRootLogin %s\nKbdInteractiveAuthentication no\nMaxAuthTries 3\n' "$root_config" > "$conf"
 if ! ssh_validate || ! ssh_effective; then
 echo 'shield-root: validation failed' >&2
-elif ! ssh_prepare_apply || [ "$ssh_service" != "$ssh_apply_service" ]; then
+elif ! ssh_prepare_apply || [ "$service" != "$apply_service" ]; then
 echo 'shield-root: cannot verify SSH service' >&2
-elif ! ssh_reload; then
+elif ! ssh_reload_service "$service"; then
 echo 'shield-root: reload failed' >&2
 else
 echo '@@pending=yes'
@@ -2301,18 +2438,18 @@ ssh_remove && ssh_pending_clear
 return 1
 ;;
 confirm)
-[ -f "$ssh_state/pending" ] && [ "$(cat "$ssh_state/pending")" = "$1" ] || die "confirmation expired"
-[ -f "$ssh_conf" ] && ssh_confirm_target || die "configuration changed"
+[ -f "$state/pending" ] && [ "$(cat "$state/pending")" = "$1" ] || die "confirmation expired"
+[ -f "$conf" ] && ssh_confirm_target || die "configuration changed"
 ssh_pending_clear
 echo '@@hardened=yes'
 ;;
 rollback | expire)
-if [ -f "$ssh_state/pending" ] && [ "$(cat "$ssh_state/pending")" = "$1" ]; then
+if [ -f "$state/pending" ] && [ "$(cat "$state/pending")" = "$1" ]; then
 ssh_remove || return 1
 ssh_pending_clear
-elif [ "$ssh_op" = expire ]; then
+elif [ "$op" = expire ]; then
 return
-elif [ -e "$ssh_conf" ] || ssh_pending; then
+elif [ -e "$conf" ] || ssh_pending; then
 die "rollback not confirmed"
 fi
 echo '@@rollback=yes'

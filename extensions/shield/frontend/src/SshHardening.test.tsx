@@ -144,6 +144,10 @@ describe("SSH-Härtung", () => {
     expect(await screen.findByText("SSH: gehärtet")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Härtung zurücknehmen" }));
     await waitFor(() => expect(propose).toHaveBeenCalledWith(expect.any(String), { mode: "off", credential_id: "c1", key_credential_id: "c1" }, "high", expect.any(AbortSignal)));
+    expect(window.__nodvardDeck.confirmDialog).toHaveBeenCalledWith(
+      "Die Härtungsdatei entfernen und SSH neu laden oder neu starten? Offene SSH-Sitzungen bleiben bestehen. Danach gelten wieder die übrigen SSH-Einstellungen.",
+      expect.any(Object),
+    );
   });
 
   it("sperrt die Härtung ohne systemd", async () => {

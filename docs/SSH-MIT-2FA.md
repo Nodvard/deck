@@ -26,11 +26,10 @@ Match User nodvard
     AuthenticationMethods publickey
 ```
 
-Konfiguration prüfen und SSH-Dienst neu laden:
+Lass eine zweite SSH-Sitzung offen, bis du dich mit der neuen Konfiguration erfolgreich angemeldet hast. Prüfe zuerst mit `systemctl show -p KillMode ssh`, dass dort `KillMode=process` steht. Sonst beendet der Neustart auch deine zweite Sitzung. Heißt der Dienst bei dir `sshd`, nimm hier und beim Neustart diesen Namen. Prüfe danach die Konfiguration und starte den SSH-Dienst neu.
 
 ```bash
-sudo sshd -t
-sudo systemctl reload ssh   # auf manchen Systemen: sudo systemctl reload sshd
+sudo sshd -t && sudo systemctl restart ssh   # auf manchen Systemen heißt der Dienst sshd
 ```
 
 Alle anderen Nutzer müssen weiterhin Schlüssel und Einmalcode eingeben. Der Nutzer `nodvard` meldet sich direkt mit seinem Schlüssel an.
@@ -77,7 +76,7 @@ Match User nodvard
     ForceCommand none
 ```
 
-Prüfe die Konfiguration mit `sudo sshd -t` und lade den Dienst neu.
+Lass eine zweite SSH-Sitzung offen. Prüfe zuerst mit `systemctl show -p KillMode ssh`, dass dort `KillMode=process` steht. Sonst beendet der Neustart auch deine zweite Sitzung. Heißt der Dienst bei dir `sshd`, nimm hier und beim Neustart diesen Namen. Führe danach `sudo sshd -t && sudo systemctl restart ssh` aus.
 
 ## 4. Keycloak oder Authentik (SSO per PAM)
 

@@ -78,7 +78,7 @@ export function SshHardening({ hostId, canManage }: { hostId: string; canManage:
     const description = mode === "on"
       ? `Passwortanmeldungen ausschalten und höchstens drei Anmeldeversuche erlauben? Wer sich bisher mit Passwort anmeldet, braucht danach einen Schlüssel. Du kommst danach nur noch mit einem Schlüssel auf den Server. Hast du einen eigenen Schlüssel oder einen Konsolenzugang (zum Beispiel über Proxmox)? ${state?.root ? state.warning : state?.root_keys ? rootKeysNote : "Root-Anmeldungen werden gesperrt."} Deck prüft danach eine neue Schlüsselverbindung und nimmt die Änderung bei einem Fehler zurück.`
       : mode === "off"
-        ? "Die Härtungsdatei entfernen und SSH neu laden? Danach gelten wieder die übrigen SSH-Einstellungen."
+        ? "Die Härtungsdatei entfernen und SSH neu laden oder neu starten? Offene SSH-Sitzungen bleiben bestehen. Danach gelten wieder die übrigen SSH-Einstellungen."
         : "Den öffentlichen Deck-Schlüssel in authorized_keys des Zugangsnutzers eintragen?";
     if (!await deck().confirmDialog(description, { confirmLabel: labels[mode], danger: true })) return;
     const selection = mode === "on" ? {} : { credential_id: credentialId, ...(keyId ? { key_credential_id: keyId } : {}) };

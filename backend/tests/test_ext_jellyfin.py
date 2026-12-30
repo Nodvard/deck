@@ -505,7 +505,7 @@ class FakeJellyfin:
                 "Id": "3c4d5e6f708192a3b4c5d6e7f8091a2b",
                 "Name": "anna",
                 "Policy": {"IsAdministrator": True, "IsDisabled": False, "EnableAllFolders": True},
-                "Configuration": {"HidePlayedInLatest": False},
+                "Configuration": {"HidePlayedInLatest": True},
             }
         ]
         self.media_folders: dict[str, Any] = {
@@ -515,8 +515,12 @@ class FakeJellyfin:
             ]
         }
         self.latest_by_parent: dict[str, list[dict[str, Any]]] | None = None
+        self.box_sets: dict[str, dict[str, Any]] = {}
         self.overrides: dict[str, Callable[[httpx.Request], Any]] = {}
         self.error: Exception | None = None
+
+    def show_played(self) -> None:
+        self.users[0]["Configuration"]["HidePlayedInLatest"] = False
 
     def _latest_reply(self, request: httpx.Request) -> Any:
         parent_id = request.url.params.get("ParentId")
@@ -530,6 +534,18 @@ class FakeJellyfin:
                 items = [i for i in items if isinstance(i, dict) and i.get("Type") != "Movie"]
         if not isinstance(items, list):
             return items
+        if (
+            self.box_sets
+            and request.url.path == "/Items"
+            and self.info["Version"].startswith("12.")
+            and request.url.params.get("CollapseBoxSetItems") != "false"
+        ):
+            collapsed = {}
+            for item in items:
+                box_set = self.box_sets.get(item.get("Id")) if item.get("Type") == "Movie" else None
+                entry = box_set or item
+                collapsed[entry["Id"]] = entry
+            items = sorted(collapsed.values(), key=lambda item: item["DateCreated"], reverse=True)
         start = int(request.url.params.get("StartIndex", 0))
         limit = int(request.url.params.get("Limit", len(items)))
         return items[start:start + limit]
@@ -745,6 +761,7 @@ async def test_widget_meta_says_not_configured_only_without_any_set_up_connectio
 async def test_full_overview_shows_server_playbacks_libraries_and_new_media(client, db_session, test_settings, caplog):
     caplog.set_level(logging.DEBUG)
     headers, fake = await _enable(client, db_session, test_settings)
+    fake.show_played()
     await _configure(client, headers, _connection())
 
     res = await client.get(f"{API}/overview", headers=headers)
@@ -802,6 +819,7 @@ async def test_full_overview_shows_server_playbacks_libraries_and_new_media(clie
 @pytest.mark.asyncio
 async def test_latest_media_are_asked_per_library_with_grouping_and_music(client, db_session, test_settings):
     headers, fake = await _enable(client, db_session, test_settings)
+    fake.show_played()
     await _configure(client, headers, _connection())
     await _overview(client, headers)
     latest_requests = [r for r in fake.requests if r.url.path == "/Items/Latest"]
@@ -825,6 +843,7 @@ async def test_latest_media_are_asked_per_library_with_grouping_and_music(client
 @pytest.mark.asyncio
 async def test_a_base_path_in_the_address_is_kept(client, db_session, test_settings):
     headers, fake = await _enable(client, db_session, test_settings)
+    fake.show_played()
     await _configure(client, headers, _connection(url=f"{BASE}/jellyfin/"))
     fake.overrides.update({
         "/jellyfin/System/Info": lambda r: httpx.Response(200, json=fake.info),
@@ -1058,6 +1077,7 @@ async def test_latest_combines_multiple_libraries_with_movies_series_and_music(c
 @pytest.mark.asyncio
 async def test_latest_falls_back_to_user_latest_route_and_items_on_404(client, db_session, test_settings):
     headers, fake = await _enable(client, db_session, test_settings)
+    fake.show_played()
     await _configure(client, headers, _connection())
     fake.overrides["/Items/Latest"] = lambda r: httpx.Response(404, text="Not Found")
 
@@ -1123,6 +1143,7 @@ async def test_latest_deduplicates_across_libraries_and_groups_music_tracks(clie
 @pytest.mark.parametrize("status", [403, 404, 500, 200])
 async def test_failed_latest_discovery_keeps_the_available_ids(client, db_session, test_settings, path, status):
     headers, fake = await _enable(client, db_session, test_settings)
+    fake.show_played()
     await _configure(client, headers, _connection())
     fake.overrides[path] = lambda request: httpx.Response(status, content=b"kein JSON")
     connection = _only(await _overview(client, headers))
@@ -1208,12 +1229,116 @@ async def test_latest_includes_played_titles(configuration):
 
 
 @pytest.mark.asyncio
+async def test_latest_shows_new_movies_instead_of_box_sets_on_jellyfin_12():
+    fake = FakeJellyfin()
+    fake.info["Version"] = "12.4"
+    movies = [
+        {"Id": "new", "Name": "Adler Drei", "Type": "Movie", "DateCreated": "2026-12-27T20:57:43Z"},
+        {"Id": "single", "Name": "Einzelfilm", "Type": "Movie", "DateCreated": "2026-12-27T20:57:42Z"},
+    ]
+    for i in range(12):
+        movies.append({"Id": f"old{i}", "Name": f"Film {i}", "Type": "Movie", "DateCreated": "2025-01-01T00:00:00Z"})
+        fake.box_sets[f"old{i}"] = {
+            "Id": f"set{i}", "Name": f"Filmreihe {i}", "Type": "BoxSet", "DateCreated": "2026-12-28T00:56:44Z",
+        }
+    fake.box_sets["new"] = fake.box_sets["old0"]
+    fake.latest_by_parent = {"lib-movies": movies}
+
+    jellyfin = jf_client.JellyfinClient(_Http(fake.handler), name="jf", base_url=BASE, api_key=KEY)
+    items = await jellyfin.latest()
+    assert [item.title for item in items[:2]] == ["Adler Drei", "Einzelfilm"]
+    assert items[0].added_at.isoformat() == "2026-12-27T20:57:43+00:00"
+    assert len(items) == 12
+    assert all(item.kind == "movie" for item in items)
+    assert "/Items/Latest" not in fake.paths()
+    assert all(r.url.params["CollapseBoxSetItems"] == "false" for r in fake.requests if r.url.path == "/Items")
+
+
+@pytest.mark.asyncio
+async def test_latest_sends_the_collapse_parameter_to_jellyfin_10_11_and_lists_what_it_returns():
+    fake = FakeJellyfin()
+    fake.info["Version"] = "10.11.11"
+    fake.media_folders = {"Items": [{"Id": "lib-movies"}]}
+    template = [item for item in fake.latest["Items"] if item["Type"] == "Movie"]
+
+    jellyfin = jf_client.JellyfinClient(_Http(fake.handler), name="jf", base_url=BASE, api_key=KEY)
+    items = await jellyfin.latest()
+    assert [r.url.params["CollapseBoxSetItems"] for r in fake.requests if r.url.path == "/Items"] == ["false"]
+    assert [(item.title, item.year, item.added_at.isoformat()[:19]) for item in items] == [
+        (movie["Name"], movie["ProductionYear"], movie["DateCreated"][:19]) for movie in template
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("older", [0, 12])
+async def test_latest_finds_the_new_movie_behind_a_box_set(legacy, older):
+    fake = FakeJellyfin()
+    fake.info["Version"] = "12.4"
+    fake.show_played()
+    fake.media_folders = {"Items": [{"Id": "lib-movies"}]}
+    box_set = {"Id": "set", "Name": "Adler Filmreihe", "Type": "BoxSet", "DateCreated": "2026-12-28T00:56:44Z"}
+    single = {"Id": "single", "Name": "Einzelfilm", "Type": "Movie", "DateCreated": "2025-03-02T00:00:00Z"}
+    films = [{"Id": f"old{i}", "Name": f"Film {i}", "Type": "Movie", "DateCreated": "2025-01-01T00:00:00Z"} for i in range(12)]
+    fake.box_sets["new"] = box_set
+    fake.latest_by_parent = {"lib-movies": [
+        {"Id": "new", "Name": "Adler Drei", "Type": "Movie", "DateCreated": "2026-12-27T20:57:43Z"},
+        single,
+        *films,
+    ]}
+    routes = ["/Items/Latest"]
+    if legacy:
+        fake.overrides["/Items/Latest"] = lambda request: httpx.Response(404)
+        routes.append(f"/Users/{fake.users[0]['Id']}/Items/Latest")
+    fake.overrides[routes[-1]] = lambda request: httpx.Response(200, json=[box_set, single, *films[:older]])
+
+    jellyfin = jf_client.JellyfinClient(_Http(fake.handler), name="jf", base_url=BASE, api_key=KEY)
+    items, error = await jellyfin.latest_section()
+    assert error is None
+    assert items is not None
+    assert [item.title for item in items] == ["Adler Drei", "Einzelfilm", *(f"Film {i}" for i in range(10))]
+    assert fake.paths()[2:] == [*routes, "/Items"]
+
+
+@pytest.mark.asyncio
+async def test_latest_asks_items_only_for_the_library_with_a_box_set():
+    fake = FakeJellyfin()
+    fake.show_played()
+    fake.latest_by_parent = {
+        "lib-movies": [
+            {"Id": "set", "Name": "Adler Filmreihe", "Type": "BoxSet", "DateCreated": "2026-12-28T00:56:44Z"},
+            {"Id": "single", "Name": "Einzelfilm", "Type": "Movie", "DateCreated": "2025-03-02T00:00:00Z"},
+        ],
+        "lib-tv": [{"Id": "pilot", "Name": "Pilot", "Type": "Episode", "DateCreated": "2025-03-01T00:00:00Z"}],
+    }
+    jellyfin = jf_client.JellyfinClient(_Http(fake.handler), name="jf", base_url=BASE, api_key=KEY)
+    assert [item.title for item in await jellyfin.latest()] == ["Einzelfilm", "Pilot"]
+    assert [r.url.params["ParentId"] for r in fake.requests if r.url.path == "/Items"] == ["lib-movies"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_user", [False, True])
+async def test_latest_ignores_box_sets_on_both_routes(with_user):
+    fake = FakeJellyfin()
+    if with_user:
+        fake.show_played()
+    fake.latest_by_parent = {"lib-movies": [
+        {"Id": "set", "Name": "Adler", "Type": "BoxSet", "DateCreated": "2026-12-28T00:56:44Z"},
+        {"Id": "film", "Name": "Adler Drei", "Type": "Movie", "DateCreated": "2026-12-27T20:57:43Z"},
+    ]}
+    jellyfin = jf_client.JellyfinClient(_Http(fake.handler), name="jf", base_url=BASE, api_key=KEY)
+    assert [item.title for item in await jellyfin.latest()] == ["Adler Drei"]
+    assert ("/Items/Latest" if with_user else "/Items") in fake.paths()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("restriction", [
     {"MaxParentalRating": 0}, {"BlockedTags": ["grusel"]},
     {"AllowedTags": ["familie"]}, {"BlockUnratedItems": ["Movie"]},
 ])
 async def test_latest_skips_restricted_accounts(restriction):
     fake = FakeJellyfin()
+    fake.show_played()
     fake.users[0]["Policy"].update(restriction)
     fake.media_folders = {"Items": [{"Id": "lib-movies"}]}
     movie = {"Name": "Neuer Film", "Type": "Movie", "DateCreated": "2026-10-13T00:00:00Z"}
@@ -1233,6 +1358,7 @@ async def test_latest_skips_restricted_accounts(restriction):
 @pytest.mark.parametrize("latest_status, latest_only", [(200, False), (200, True), (404, False)])
 async def test_latest_reads_past_a_page_full_of_episodes(latest_status, latest_only):
     fake = FakeJellyfin()
+    fake.show_played()
     fake.media_folders = {"Items": [{"Id": "lib-tv"}]}
     entries = [
         {"Id": f"e{i}", "Name": f"Folge {i}", "Type": "Episode", "SeriesId": "s1", "SeriesName": "Serie"}
@@ -1267,6 +1393,7 @@ async def test_latest_reads_past_a_page_full_of_episodes(latest_status, latest_o
 @pytest.mark.parametrize("with_user", [True, False])
 async def test_latest_queries_all_libraries_before_backfill(monkeypatch, with_user):
     fake = FakeJellyfin()
+    fake.show_played()
     parents = [f"lib-{i}" for i in range(7)]
     fake.media_folders = {"Items": [{"Id": parent} for parent in parents]}
     monkeypatch.setattr(sys.modules[jf_client.JellyfinClient.__module__], "MEDIA_TIMEOUT_S", 0.5)
@@ -1315,6 +1442,7 @@ async def test_latest_queries_all_libraries_before_backfill(monkeypatch, with_us
 @pytest.mark.asyncio
 async def test_empty_latest_queues_items_behind_waiting_libraries():
     fake = FakeJellyfin()
+    fake.show_played()
     parents = [f"lib-{i}" for i in range(7)]
     fake.media_folders = {"Items": [{"Id": parent} for parent in parents]}
     fallback_started = asyncio.Event()
@@ -1343,6 +1471,7 @@ async def test_empty_latest_queues_items_behind_waiting_libraries():
 @pytest.mark.asyncio
 async def test_legacy_latest_queues_behind_waiting_libraries():
     fake = FakeJellyfin()
+    fake.show_played()
     parents = [f"lib-{i}" for i in range(7)]
     fake.media_folders = {"Items": [{"Id": parent} for parent in parents]}
     legacy_path = f"/Users/{fake.users[0]['Id']}/Items/Latest"
@@ -1390,6 +1519,7 @@ def test_latest_groups_by_id_even_when_a_name_is_missing(kind, id_field, name_fi
 @pytest.mark.parametrize("failure", ["http", "timeout"])
 async def test_latest_keeps_completed_libraries_and_waits_for_cleanup(client, db_session, test_settings, monkeypatch, failure):
     headers, fake = await _enable(client, db_session, test_settings)
+    fake.show_played()
     await _configure(client, headers, _connection())
     monkeypatch.setattr(sys.modules[jf_client.JellyfinClient.__module__], "MEDIA_TIMEOUT_S", 0.2, raising=False)
     monkeypatch.setattr(sys.modules[type(_service()).__module__], "CONNECTION_TIMEOUT_S", 1.0)
@@ -1425,6 +1555,7 @@ async def test_latest_keeps_completed_libraries_and_waits_for_cleanup(client, db
 @pytest.mark.parametrize("status", [200, 500])
 async def test_empty_latest_section_requires_every_library_to_succeed(client, db_session, test_settings, status):
     headers, fake = await _enable(client, db_session, test_settings)
+    fake.show_played()
     await _configure(client, headers, _connection())
     fake.latest_by_parent = {}
 
@@ -1444,6 +1575,7 @@ async def test_empty_latest_section_requires_every_library_to_succeed(client, db
 @pytest.mark.asyncio
 async def test_latest_ranks_old_series_by_its_newest_episode(client, db_session, test_settings):
     headers, fake = await _enable(client, db_session, test_settings)
+    fake.show_played()
     await _configure(client, headers, _connection())
     fake.latest_by_parent = {
         "lib-movies": [
@@ -1486,6 +1618,7 @@ async def test_invalid_child_count_keeps_the_overview_available(client, db_sessi
 @pytest.mark.parametrize("legacy", [False, True])
 async def test_latest_excludes_virtual_episodes(client, db_session, test_settings, legacy):
     headers, fake = await _enable(client, db_session, test_settings)
+    fake.show_played()
     await _configure(client, headers, _connection())
     if legacy:
         fake.overrides["/Items/Latest"] = lambda request: httpx.Response(404)
@@ -1512,6 +1645,7 @@ async def test_latest_limits_each_library_response_and_the_number_of_parsed_item
 
     monkeypatch.setattr(sys.modules[make_entry.__module__], "_latest_entry", count_entry)
     fake = FakeJellyfin()
+    fake.show_played()
 
     def latest(request):
         if request.url.params["ParentId"] == "lib-movies":
@@ -1528,6 +1662,7 @@ async def test_latest_limits_each_library_response_and_the_number_of_parsed_item
 @pytest.mark.parametrize("with_user", [True, False])
 async def test_latest_retries_an_oversized_page_and_continues_at_the_next_item(with_user):
     fake = FakeJellyfin()
+    fake.show_played()
     fake.media_folders = {"Items": [{"Id": "lib-tv"}]}
     if not with_user:
         fake.users = []
@@ -1551,6 +1686,7 @@ async def test_latest_retries_an_oversized_page_and_continues_at_the_next_item(w
 @pytest.mark.asyncio
 async def test_empty_latest_retry_uses_the_items_fallback():
     fake = FakeJellyfin()
+    fake.show_played()
     fake.media_folders = {"Items": [{"Id": "lib-movies"}]}
     fake.latest_by_parent = {"lib-movies": [{"Id": "movie", "Name": "Film", "Type": "Movie"}]}
 
@@ -1571,6 +1707,7 @@ async def test_empty_latest_retry_uses_the_items_fallback():
 @pytest.mark.asyncio
 async def test_latest_explains_response_budget():
     fake = FakeJellyfin()
+    fake.show_played()
     fake.media_folders = {"Items": [{"Id": f"lib-{i}"} for i in range(30)]}
     fake.overrides["/Items/Latest"] = lambda request: httpx.Response(200, json=[
         {"Name": request.url.params["ParentId"], "Unused": "x" * (240 * 1024)},
@@ -1607,6 +1744,7 @@ async def test_latest_explains_page_limit():
 @pytest.mark.asyncio
 async def test_latest_prioritizes_first_responses():
     fake = FakeJellyfin()
+    fake.show_played()
     fake.media_folders = {"Items": [{"Id": name} for name in ("lib-large-1", "lib-large-2", "lib-movies")]}
 
     async def oversized():
@@ -1663,6 +1801,7 @@ async def test_latest_continues_a_library_while_another_is_waiting(retry, monkey
 @pytest.mark.asyncio
 async def test_latest_falls_back_after_a_large_not_found_response():
     fake = FakeJellyfin()
+    fake.show_played()
     fake.media_folders = {"Items": []}
     legacy = f"/Users/{fake.users[0]['Id']}/Items/Latest"
     fake.overrides["/Items/Latest"] = lambda request: httpx.Response(404, content=b" " * (256 * 1024 + 1))
@@ -1744,6 +1883,7 @@ def test_parse_users_folders_and_grouped_series_defensively():
 @pytest.mark.asyncio
 async def test_one_failing_part_does_not_hide_the_others(client, db_session, test_settings):
     headers, fake = await _enable(client, db_session, test_settings)
+    fake.show_played()
     await _configure(client, headers, _connection())
     fake.overrides["/Sessions"] = lambda request: httpx.Response(500, text="kaputt")
     connection = _only(await _overview(client, headers))
@@ -2019,6 +2159,7 @@ async def test_redirects_are_reported_never_followed_and_never_show_the_foreign_
 @pytest.mark.asyncio
 async def test_a_redirect_in_one_part_is_a_problem_of_that_part_only(client, db_session, test_settings):
     headers, fake = await _enable(client, db_session, test_settings)
+    fake.show_played()
     await _configure(client, headers, _connection())
     fake.overrides["/Items/Latest"] = lambda request: httpx.Response(307, headers={"Location": "https://angreifer.example/"})
     connection = _only(await _overview(client, headers))
@@ -2152,6 +2293,7 @@ async def test_tls_exception_is_used_only_when_the_connection_asks_for_it(client
 @pytest.mark.asyncio
 async def test_a_fingerprint_goes_into_the_call_instead_of_the_switch(client, db_session, test_settings):
     headers, fake = await _enable(client, db_session, test_settings)
+    fake.show_played()
     await _configure(client, headers, _connection(url="https://jellyfin.example.com", pin="ab" * 32, insecure=True))
     connection = _only(await _overview(client, headers))
     assert connection["state"] == "ok", connection["message"]
@@ -2250,6 +2392,7 @@ async def test_results_are_cached_for_a_short_time_and_the_key_is_read_only_when
 @pytest.mark.asyncio
 async def test_concurrent_refreshes_share_a_result_and_observe_the_minimum_interval(client, db_session, test_settings):
     headers, fake = await _enable(client, db_session, test_settings)
+    fake.show_played()
     await _configure(client, headers, _connection())
     service = _service()
     now = [1000.0]
@@ -2558,6 +2701,7 @@ async def test_two_connections_are_independent_and_asked_at_the_same_time(client
 @pytest.mark.asyncio
 async def test_the_three_parts_of_one_connection_are_asked_at_the_same_time(client, db_session, test_settings):
     headers, fake = await _enable(client, db_session, test_settings)
+    fake.show_played()
     await _configure(client, headers, _connection())
     barrier = asyncio.Barrier(3)
 

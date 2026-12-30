@@ -16,6 +16,7 @@ import pytest
 import test_ext_shield_root_helper_ssh as root_helper_ssh
 from fastapi import FastAPI
 from nodvard_sdk import ActionRequest, Actor, Host, Risk
+from shield_helper_kit import stubs
 from shield_test_helpers import FakeActions, legacy_helper_only
 
 KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest"
@@ -294,6 +295,30 @@ async def test_failure_uses_old_session_for_rollback(setup, failure):
     assert ctx.audit.log.call_args.kwargs["outcome"] == "failure"
 
 
+async def test_probe_error_is_logged_before_rollback(setup, caplog):
+    service, session, _ = setup
+    session.verify_key = AsyncMock(side_effect=ConnectionRefusedError("Verbindung abgewiesen"))
+    result = await service.execute(request(session))
+    assert not result.success and "zurückgenommen" in result.error
+    assert "Verbindung abgewiesen" in caplog.text
+    assert "Verbindung abgewiesen" not in result.error
+
+
+async def test_unsafe_kill_mode_explains_rejection(setup):
+    service, session, _ = setup
+    original = session.run
+
+    async def run(cmd, **kwargs):
+        if " apply " in cmd:
+            return SimpleNamespace(exit_code=1, stdout="@@unsafe-kill-mode=yes\n", stderr="")
+        return await original(cmd, **kwargs)
+
+    session.run = run
+    result = await service.execute(request(session))
+    assert not result.success and "KillMode" in result.error
+    session.verify_key.assert_not_awaited()
+
+
 async def test_failed_rollback_is_not_reported_as_success(setup):
     service, session, _ = setup
     session.verify_key = AsyncMock(side_effect=ConnectionError())
@@ -301,6 +326,100 @@ async def test_failed_rollback_is_not_reported_as_success(setup):
     result = await service.execute(request(session))
     assert not result.success
     assert "nicht bestätigt" in result.error
+
+
+SOCKET_DOWN = ("Der SSH-Socket ist ausgefallen, SSH läuft gerade ohne ihn. Prüfe vor dem nächsten Neustart des Servers mit "
+               "„systemctl is-enabled ssh.service“, ob SSH von selbst startet.")
+
+
+@pytest.mark.parametrize("socket_down", [False, True])
+async def test_removal_names_a_failed_socket(setup, socket_down):
+    service, session, _ = setup
+    out = "\x1b[32m@@socket=inactive\x1b[0m\n@@hardened=no\n" if socket_down else "@@hardened=no\n"
+    session.run = AsyncMock(return_value=SimpleNamespace(exit_code=0, stdout=out, stderr=""))
+    result = await service.execute(request(session, "off"))
+    assert result.success
+    assert result.detail["note"] == "Härtung zurücknehmen: erledigt." + (f" {SOCKET_DOWN}" if socket_down else "")
+
+
+async def test_removal_names_a_kill_mode_that_is_still_changed(setup, ssh_module):
+    service, session, _ = setup
+    out = "@@kill-mode=process\n@@socket=inactive\n@@hardened=no\n"
+    session.run = AsyncMock(return_value=SimpleNamespace(exit_code=0, stdout=out, stderr=""))
+    result = await service.execute(request(session, "off"))
+    assert result.success
+    assert result.detail["note"] == f"Härtung zurücknehmen: erledigt. {SOCKET_DOWN} {ssh_module.KILL_MODE_LEFT}"
+
+
+@pytest.mark.parametrize("restored", ["", "@@restored=yes\n@@reload=skipped\n"], ids=["unconfirmed", "restored"])
+@pytest.mark.parametrize("mode", ["on", "off"])
+async def test_failed_removal_names_a_kill_mode_that_is_still_changed(setup, ssh_module, mode, restored):
+    service, session, _ = setup
+    session.fail = "verify"
+    plain = session.run
+
+    async def run(cmd, *, terminal_controls=False):
+        result = await plain(cmd)
+        if cmd.split()[1] in ("off", "rollback"):
+            result.exit_code, result.stdout = 1, f"@@kill-mode=process\n{restored}"
+        return result
+
+    session.run = run
+    result = await service.execute(request(session, mode))
+    assert not result.success
+    assert result.error.endswith(f" {ssh_module.KILL_MODE_LEFT}")
+
+
+@pytest.mark.parametrize(("failure", "source"), [("verify", "rollback"), ("confirm", "rollback"), ("apply", "apply")])
+async def test_failed_hardening_names_a_failed_socket_after_the_rollback(setup, failure, source):
+    """Scheitert schon das Härten, nimmt das Hilfsskript selbst zurück und meldet den Socket in dieser Ausgabe."""
+    service, session, ctx = setup
+    session.fail = failure
+    plain = session.run
+
+    async def run(cmd, *, terminal_controls=False):
+        result = await plain(cmd)
+        if cmd.split()[1] == source:
+            result.stdout = f"@@socket=inactive\n{result.stdout}"
+        return result
+
+    session.run = run
+    result = await service.execute(request(session))
+    assert not result.success
+    assert result.error == f"Die SSH-Härtung ist fehlgeschlagen und wurde zurückgenommen. {SOCKET_DOWN}"
+    assert ctx.audit.log.call_args.kwargs["reason"] == result.error
+
+
+@pytest.mark.skipif(sys.platform == "win32" or not shutil.which("sh"), reason="braucht eine POSIX-Shell")
+@pytest.mark.parametrize("lost", ["while hardening", "after hardening"])
+async def test_socket_lost_on_the_server_is_named(setup, helper_server, tmp_path, lost):
+    service, session, _ = setup
+    run, conf, _, _ = helper_server
+    assert run("add-key", *KEY.split()).returncode == 0
+    for flag in ("socket-active", "socket-configured", "service-active", "recover-service"):
+        (tmp_path / flag).touch()
+
+    async def run_helper(cmd, *, terminal_controls=False):
+        parts = cmd.split()
+        done = run(parts[1], *parts[3:], user=parts[2])
+        return SimpleNamespace(exit_code=done.returncode, stdout=done.stdout, stderr=done.stderr)
+
+    session.run = run_helper
+    if lost == "while hardening":
+        stubs(tmp_path, {"systemctl": f'''if [ "$1" = restart ] && [ ! -f '{tmp_path}/socket-failed' ]; then
+    mv '{tmp_path}/socket-active' '{tmp_path}/socket-failed'
+    exit 1
+fi
+''' + (tmp_path / "bin/systemctl").read_text()})
+        result = await service.execute(request(session))
+        assert result.error == f"Die SSH-Härtung ist fehlgeschlagen und wurde zurückgenommen. {SOCKET_DOWN}"
+    else:
+        assert (await service.execute(request(session))).success
+        (tmp_path / "socket-active").unlink()
+        (tmp_path / "socket-failed").touch()
+        result = await service.execute(request(session, "off"))
+        assert result.detail["note"] == f"Härtung zurücknehmen: erledigt. {SOCKET_DOWN}"
+    assert not conf.exists()
 
 
 @pytest.mark.skipif(sys.platform == "win32" or not shutil.which("sh"), reason="braucht eine POSIX-Shell")
@@ -546,7 +665,7 @@ async def test_status_reports_password_and_root_without_mutation(setup, ssh_modu
 def test_helper_only_and_version(ssh_module):
     cmd = ssh_module.command("apply", "deck", "a" * 32)
     assert "ssh-hardening apply deck" in cmd
-    assert f"-ge {ssh_module.VERSION}" in cmd and ssh_module.VERSION == 48
+    assert f"-ge {ssh_module.VERSION}" in cmd and ssh_module.VERSION == 49
     assert ssh_module.VERSION == ssh_module.av.HELPER_BUNDLED[0]
     assert "sudo -n sh -c" not in cmd
     assert not ssh_module.SPEC.host_bound and ssh_module.SPEC.command_field == "command"
@@ -749,6 +868,19 @@ async def test_proposal_reason_warns_about_the_lockout(setup):
         assert (await client.post("/defender/hosts/h1/ssh-hardening", json={"mode": "on"})).status_code == 200
     reason = ctx.actions.propose.call_args.args[0].reason
     assert "nur noch mit einem SSH-Schlüssel" in reason and "Konsolenzugang" in reason
+
+
+@pytest.mark.parametrize("mode", ["on", "off", "add-key"])
+async def test_proposal_names_the_reload_or_restart(setup, ssh_module, mode):
+    service, _, ctx = setup
+    app = FastAPI()
+    app.include_router(service.routers()[1])
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.post("/defender/hosts/h1/ssh-hardening", json={"mode": mode})).status_code == 200
+    expected = "SSH wird dafür neu geladen oder neu gestartet, offene Sitzungen bleiben bestehen."
+    reason = ctx.actions.propose.call_args.args[0].reason
+    assert reason.startswith(f"{ssh_module.LABELS[mode]} auf Pi. {expected}") is (mode != "add-key")
+    assert (expected in reason) is (mode != "add-key")
 
 
 MARKER = "dummy-geheimnis-aus-der-ausnahme"

@@ -17,13 +17,14 @@ from .ids import LOGGER
 log = logging.getLogger(f"{LOGGER}.ssh_hardening")
 
 ACTION = "shield.ssh_hardening"
-VERSION = 48
+VERSION = 49
 NO_KEY = "Der Deck-Zugang nutzt nur ein Passwort. Bitte zuerst einen SSH-Schlüssel hinterlegen."
 ROOT_WARNING = "Deck meldet sich als root an. Root bleibt mit Schlüssel erlaubt (PermitRootLogin prohibit-password)."
 ROOT_KEYS_NOTE = ("Für root sind Schlüssel eingetragen. Damit niemand ausgesperrt wird, bleibt root mit Schlüssel erlaubt "
                   "(PermitRootLogin prohibit-password); gesperrt wird nur die Anmeldung mit Passwort.")
 LOCKOUT_NOTE = ("Du kommst danach nur noch mit einem SSH-Schlüssel auf den Server. Halte einen eigenen Schlüssel "
                 "oder einen Konsolenzugang (zum Beispiel über Proxmox) bereit.")
+RELOAD_NOTE = "SSH wird dafür neu geladen oder neu gestartet, offene Sitzungen bleiben bestehen."
 PASSWORD_LOGIN = ("Deck meldet sich an diesem Server noch mit Passwort an und würde sich selbst aussperren. "
                   "Bitte unter Einstellungen → Server & Zugänge zuerst den Schlüssel als Standard setzen.")
 TWO_FACTOR = ("Dieser Server verlangt beim SSH-Login einen zweiten Faktor (PAM oder AuthenticationMethods). "
@@ -37,6 +38,12 @@ RESTORED_NOT_RELOADED = ("Die ursprüngliche SSH-Konfiguration wurde auf dem Ser
                         "Bitte „SSH-Zustand prüfen“ ausführen.")
 HARDENING_RESTORED = ("Shield hat die Härtungsdatei wiederhergestellt, weil die SSH-Konfiguration ohne sie die Prüfung "
                      "nicht bestanden hat. Die Härtung kann weiterhin aktiv sein. Bitte „SSH-Zustand prüfen“ ausführen.")
+SOCKET_INACTIVE = "@@socket=inactive"
+SOCKET_DOWN = ("Der SSH-Socket ist ausgefallen, SSH läuft gerade ohne ihn. Prüfe vor dem nächsten Neustart des Servers mit "
+               "„systemctl is-enabled ssh.service“, ob SSH von selbst startet.")
+KILL_MODE_LEFT = ("Für den SSH-Dienst gilt noch KillMode=process statt der Einstellung des Servers. "
+                  "Das endet mit dem nächsten Neustart des Servers.")
+SERVER_NOTES = {SOCKET_INACTIVE: SOCKET_DOWN, "@@kill-mode=process": KILL_MODE_LEFT}
 LABELS = {"on": "SSH härten", "off": "Härtung zurücknehmen", "add-key": "Deck-Schlüssel eintragen"}
 SPEC = ActionSpec(action_type=ACTION, label="SSH-Härtung", default_risk=Risk.HIGH,
                   permissions=["hosts.execute"], host_bound=False, command_field="command",
@@ -72,14 +79,20 @@ def build(payload: dict) -> str:
 
 
 class HelperProblem(ValueError):
-    """Das Hilfsskript hat abgelehnt; `shown` ist der Text für die Oberfläche, ohne Ausgabe des Servers."""
+    """Das Hilfsskript hat abgelehnt; `shown` ist der Text für die Oberfläche, ohne Ausgabe des Servers.
+    `notes`: Hinweise zum Zustand des Servers, wenn es dabei schon zurückgenommen hat."""
 
-    def __init__(self, message: str, *, shown: str) -> None:
+    def __init__(self, message: str, *, shown: str, notes: str = "") -> None:
         super().__init__(message)
         self.shown = shown
+        self.notes = notes
 
 
 class RootRequired(HelperProblem):
+    pass
+
+
+class UnsafeKillMode(HelperProblem):
     pass
 
 
@@ -89,6 +102,11 @@ class RestoreProblem(HelperProblem):
 
 def log_helper_problem(host_ref: str | None, exc: HelperProblem) -> None:
     log.warning("ssh_hardening_helper_failed host=%r error=%r", host_ref, str(exc))
+
+
+def server_notes(out: str) -> str:
+    lines = out.splitlines()
+    return "".join(f" {text}" for marker, text in SERVER_NOTES.items() if marker in lines)
 
 
 async def checked(deck_ssh, cmd: str, marker: str | None = None, *, use: av.HelperUse | None = None,
@@ -104,6 +122,10 @@ async def checked(deck_ssh, cmd: str, marker: str | None = None, *, use: av.Help
         message = av.no_root_message(out)
         raise RootRequired(message, shown=message)
     if no_root or result.exit_code != 0 or (marker and marker not in lines):
+        if "@@unsafe-kill-mode=yes" in lines:
+            message = ("Shield kann SSH nicht härten, weil der Neustart offene Sitzungen beenden könnte. "
+                       "Für den SSH-Dienst muss KillMode=process eingestellt sein.")
+            raise UnsafeKillMode(message, shown=message)
         message = UNCONFIRMED
         if "@@reload=skipped" in lines:
             if "@@restored=hardening" in lines:
@@ -112,7 +134,7 @@ async def checked(deck_ssh, cmd: str, marker: str | None = None, *, use: av.Help
                 message = RESTORED_NOT_RELOADED
         diagnostics = av.strip_terminal_control_sequences(result.stderr or out).strip()[-1000:]
         problem = RestoreProblem if message != UNCONFIRMED else HelperProblem
-        raise problem(f"{message} {diagnostics}", shown=f"{message} {IN_LOG}")
+        raise problem(f"{message} {diagnostics}", shown=f"{message} {IN_LOG}", notes=server_notes(out))
     return out
 
 
@@ -194,8 +216,9 @@ class SshHardening:
                     or ("login_public_key" in req.payload and deck_ssh.public_key != req.payload["login_public_key"])):
                     raise ValueError("Der SSH-Zugang hat sich geändert. Bitte neu auslösen.")
                 use.root = deck_ssh.username == "root"
+                notes = ""
                 if mode == "off":
-                    await checked(deck_ssh, cmd, "@@hardened=no", use=use)
+                    notes = server_notes(await checked(deck_ssh, cmd, "@@hardened=no", use=use))
                 elif mode == "add-key":
                     await checked(deck_ssh, cmd, "@@authorized=yes", use=use)
                 else:
@@ -212,32 +235,39 @@ class SshHardening:
                     try:
                         await checked(deck_ssh, cmd, "@@pending=yes")
                         applied = True
-                        await deck_ssh.verify_key()
+                        try:
+                            await deck_ssh.verify_key()
+                        except Exception as exc:
+                            log.warning("ssh_hardening_verify_failed host=%r error=%r", req.host_ref, str(exc)[:1000])
+                            raise
                         await checked(deck_ssh, command("confirm", deck_ssh.username, token), "@@hardened=yes")
                     except BaseException as exc:
                         if isinstance(exc, HelperProblem):
                             log_helper_problem(req.host_ref, exc)
-                        if isinstance(exc, RootRequired) and not applied:
+                        if isinstance(exc, (RootRequired, UnsafeKillMode)) and not applied:
                             return ActionResult(success=False, error=exc.shown)
                         try:
-                            await asyncio.shield(checked(deck_ssh, command("rollback", deck_ssh.username, token), "@@rollback=yes"))
+                            out = await asyncio.shield(checked(deck_ssh, command("rollback", deck_ssh.username, token), "@@rollback=yes"))
                             error = "Die SSH-Härtung ist fehlgeschlagen und wurde zurückgenommen."
+                            # Nur nach bestätigtem Rückweg steht fest, wie der Server jetzt läuft.
+                            error += server_notes(out) or (exc.notes if isinstance(exc, HelperProblem) else "")
                         except RestoreProblem as rollback:
                             log_helper_problem(req.host_ref, rollback)
-                            error = rollback.shown
+                            error = rollback.shown + rollback.notes
                         except Exception as rollback:
+                            error = "Die SSH-Härtung ist fehlgeschlagen. Der Rückweg konnte nicht bestätigt werden. Bitte „SSH-Zustand prüfen“ ausführen."
                             if isinstance(rollback, HelperProblem):
                                 log_helper_problem(req.host_ref, rollback)
-                            error = "Die SSH-Härtung ist fehlgeschlagen. Der Rückweg konnte nicht bestätigt werden. Bitte „SSH-Zustand prüfen“ ausführen."
+                                error += rollback.notes
                         if isinstance(exc, asyncio.CancelledError):
                             raise
                         if isinstance(exc, RootRequired):
                             error = f"{exc.shown} {error}"
                         return ActionResult(success=False, error=error)
-                return ActionResult(success=True, detail={"note": f"{LABELS[mode]}: erledigt."})
+                return ActionResult(success=True, detail={"note": f"{LABELS[mode]}: erledigt." + notes})
         except HelperProblem as exc:
             log_helper_problem(req.host_ref, exc)
-            return ActionResult(success=False, error=exc.shown)
+            return ActionResult(success=False, error=exc.shown + exc.notes)
         except ValueError as exc:
             return ActionResult(success=False, error=str(exc))
 
@@ -305,6 +335,8 @@ class SshHardening:
                     reason = f"{LABELS[change.mode]} auf {host.display_name}."
                     if change.mode == "add-key":
                         reason += f" Anmeldung mit Zugang {deck_ssh.credential_id}; Schlüssel {deck_ssh.key_credential_id} für {deck_ssh.username}."
+                    else:
+                        reason += " " + RELOAD_NOTE
                     if change.mode == "on":
                         reason += " " + LOCKOUT_NOTE
                     if change.mode == "on" and deck_ssh.username == "root":

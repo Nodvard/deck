@@ -1205,6 +1205,8 @@ def parse_guard(output: str, dynamic_processes: list[str] | None = None, ranges:
     sshd, ssh_findings = check_sshd(s.get("sshd", []))
     sshd_error_lines = (line[1:].strip() for line in s.get("sshderror", []) if line.startswith("!"))
     sshd_error = " ".join(dict.fromkeys(sshd_error_lines))[:300]
+    if "Missing privilege separation directory: /run/sshd" in sshd_error:
+        sshd_error = SSHD_RUNTIME_MISSING
     containers = s.get("containers", [])
     ports = s.get("ports", [])
     cgroups64 = s.get("cgroups64", [])
@@ -1450,6 +1452,9 @@ BROWSER_SELF_REFUSED = ("Von dieser Adresse aus nutzt du gerade Nodvard Deck. Ei
                         "aussperren, deshalb sperrt Shield sie nicht. Muss sie trotzdem gesperrt werden, dann von "
                         "einem anderen Rechner aus.")
 NOT_BANNED_NOTE = "Die Adresse war schon nicht mehr gesperrt."
+# systemd legt den Ordner beim Start des SSH-Dienstes an. Die Prüfung liest nur, sie nennt den Grund und legt nichts an.
+SSHD_RUNTIME_MISSING = ("Auf dem Server fehlt der Ordner /run/sshd, deshalb ließ sich SSH nicht prüfen. "
+                        "Meist läuft der SSH-Dienst gerade nicht. Prüfe ihn mit „systemctl status ssh“.")
 JAILS_UNKNOWN = ("Shield weiß noch nicht, welche Jails Fail2ban auf diesem Server hat. Bitte zuerst "
                  "„Alle jetzt prüfen“, dann sperren.")
 JAILS_NONE = "Fail2ban hat auf diesem Server keinen Jail eingeschaltet und kann deshalb nichts sperren."

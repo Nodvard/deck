@@ -90,6 +90,12 @@ from .tables import GUARD_OPTION, TableGuard, validate_table_prefix
 logger = logging.getLogger("nodvard_deck.ext")
 
 _SFTP_CLOSE_TIMEOUT_S = 2.0
+# Gegenprobe nach dem SSH-Härten: Zwei volle Versuche passen hinein, und bis zum Rückweg des Servers nach 60 Sekunden
+# bleibt genug Abstand.
+_PROBE_TOTAL_S = 33.0
+_PROBE_ATTEMPT_S = 16.0
+_PROBE_CONNECT_S = 10.0
+_PROBE_MIN_ATTEMPT_S = 5.0
 _guest_ops_caller: contextvars.ContextVar[tuple[str, str] | None] = contextvars.ContextVar(
     "nodvard_guest_ops_caller", default=None,
 )
@@ -766,14 +772,43 @@ class SshSession:
         )
 
     async def verify_key(self) -> None:
-        self._require_execution()
-        conn = await ssh.connect(None, self._target, connect_timeout_s=self._timeout_s, tofu=False, key_only=True)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _PROBE_TOTAL_S
+        closing: list[asyncio.Task[None]] = []
         try:
-            code, _, _ = await ssh.run(conn, "true", timeout_s=15)
-            if code != 0:
-                raise ssh.SshAuthError("Die SSH-Gegenprobe ist fehlgeschlagen.")
+            for attempt in range(5):
+                try:
+                    return await self._verify_key_once(min(deadline, loop.time() + _PROBE_ATTEMPT_S), closing)
+                except (ssh.SshUnreachable, ConnectionError, TimeoutError, asyncssh.ConnectionLost):
+                    spare = deadline - loop.time() - _PROBE_MIN_ATTEMPT_S
+                    if attempt == 4 or spare < 0:
+                        raise
+                    await asyncio.sleep(min(0.3 * 2**attempt, spare))
+        except TimeoutError as exc:
+            raise ssh.SshTimeout("Zeitlimit bei der SSH-Gegenprobe.") from exc
         finally:
-            await ssh._close_quietly(conn)
+            # Das Schließen zählt zu keiner Frist und ändert am Ergebnis nichts.
+            await asyncio.gather(*closing, return_exceptions=True)
+
+    async def _verify_key_once(self, deadline: float, closing: list[asyncio.Task[None]]) -> None:
+        self._require_execution()
+        async with asyncio.timeout_at(deadline):
+            try:
+                async with asyncio.timeout(_PROBE_CONNECT_S):
+                    conn = await ssh.connect(None, self._target, connect_timeout_s=self._timeout_s, tofu=False, key_only=True)
+            except ssh.SshError as exc:
+                if isinstance(exc.__cause__, asyncssh.ConnectionLost):
+                    raise ssh.SshUnreachable(str(exc)) from exc
+                raise
+            try:
+                result = await ssh.run(conn, "true", timeout_s=None)
+            finally:
+                closing.append(asyncio.create_task(ssh._close_quietly(conn)))
+        if isinstance(result, ssh.DisconnectedRun):
+            raise ssh.SshUnreachable("Die SSH-Verbindung wurde bei der Gegenprobe getrennt.")
+        code, _, _ = result
+        if code != 0:
+            raise ssh.SshAuthError("Die SSH-Gegenprobe ist fehlgeschlagen.")
 
 
 @dataclass(frozen=True)

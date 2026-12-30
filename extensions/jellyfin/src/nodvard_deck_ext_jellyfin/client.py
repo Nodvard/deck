@@ -11,6 +11,7 @@ from .models import LatestItem, LibraryCounts, Playback
 from .parse import (
     RawLatest,
     ServerInfo,
+    has_box_set,
     merge_latest,
     parse_counts,
     parse_items_entries,
@@ -55,7 +56,7 @@ _LATEST_PARAMS = (
 LATEST_QUERY = (
     f"?SortBy=DateCreated&SortOrder=Descending&Recursive=true&IncludeItemTypes={LATEST_ITEM_TYPES}"
     "&ExcludeLocationTypes=Virtual&Fields=DateCreated&EnableImages=false&EnableUserData=false"
-    "&EnableTotalRecordCount=false"
+    "&EnableTotalRecordCount=false&CollapseBoxSetItems=false"
 )
 
 _INVALID = object()
@@ -194,8 +195,11 @@ class JellyfinClient:
 
     async def _latest_for_user(
         self, user_id: str, parent_id: str | None, limit: int, budget: ResponseBudget, *, legacy: bool,
-    ) -> tuple[list[RawLatest], bool] | None:
-        """Liefert bei HTTP 404 am aktuellen Endpunkt `None`, damit der ältere eingereiht wird."""
+    ) -> tuple[list[RawLatest], bool, bool] | None:
+        """Liefert bei HTTP 404 am aktuellen Endpunkt `None`, damit der ältere eingereiht wird.
+
+        Sonst die Titel, ob die Seite voll war und ob eine Sammlung darin stand.
+        """
         source = f"/Users/{user_id}/Items/Latest" if legacy else "/Items/Latest"
         parent = f"&ParentId={parent_id}" if parent_id else ""
         user = "" if legacy else f"userId={user_id}&"
@@ -203,13 +207,13 @@ class JellyfinClient:
         try:
             body = await self._media_json(f"{source}?{query}", budget, allow_missing=True)
         except AuthFailed:
-            return [], False
+            return [], False, False
         if body is _NOT_FOUND:
-            return ([], False) if legacy else None
+            return ([], False, False) if legacy else None
         parsed = parse_latest_entries(body, limit=limit)
         if parsed is None:
             raise self._bad_format(source)
-        return parsed, len(body) >= limit
+        return parsed, len(body) >= limit, has_box_set(body)
 
     async def latest(self) -> list[LatestItem]:
         """Neueste Medien über alle Bibliotheken, neueste zuerst."""
@@ -269,7 +273,7 @@ class JellyfinClient:
                                 index, parent_id, user_id, limit=limit, after_first=after_first, legacy=True,
                             ))
                             return
-                        latest, full = result
+                        latest, full, hidden = result
                         if not latest:
                             first_continues = True
                             if not after_first:
@@ -277,7 +281,8 @@ class JellyfinClient:
                             queries.create_task(fetch(index, parent_id, limit=limit, after_first=after_first))
                             return
                         batches[index] = latest
-                        if full and len(merge_latest([latest], limit=MAX_LATEST)) < MAX_LATEST:
+                        # Eine Sammlung verdeckt Filme, die neuer als alles Sichtbare sein können; erst `/Items` nennt sie.
+                        if hidden or (full and len(merge_latest([latest], limit=MAX_LATEST)) < MAX_LATEST):
                             queries.create_task(fetch(index, parent_id, limit=limit, after_first=True))
                         return
 

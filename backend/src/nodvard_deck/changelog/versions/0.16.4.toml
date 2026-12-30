@@ -1,0 +1,17 @@
+version = "0.16.4"
+date = "2026-12-30"
+
+[[entries]]
+kind = "behoben"
+text = "Unter „Zuletzt hinzugefügt“ siehst du in Jellyfin wieder neue Filme aus bestehenden Filmreihen und neue Einzelfilme. Für die Reihenfolge zählt das Hinzufügedatum des Films."
+bereich = "jellyfin"
+
+[[entries]]
+kind = "behoben"
+text = "Wenn ein Modul neue Rechte braucht, fragt Dock beim Einschalten in den Moduleinstellungen jetzt nach deiner Zustimmung. Bisher erschien dort nur eine Fehlermeldung."
+bereich = "dock"
+
+[[entries]]
+kind = "behoben"
+text = "Du kannst SSH jetzt auch härten und die Härtung zurücknehmen, wenn der Server SSH über einen Socket startet. Ist ein Socket mit Accept=yes eingeschaltet, wie ihn Debian 11 und Ubuntu 22.04 mitbringen, lehnt Shield das Härten ab. Offene SSH-Sitzungen bleiben beim Härten und beim Zurücknehmen bestehen. Sperrt die Datei sshd_not_to_be_run den SSH-Start, bricht Shield die Härtung vor dem Neustart ab. Deck wartet auf den SSH-Dienst und versucht die Verbindung erneut, wenn der Dienst kurzzeitig nicht erreichbar ist. Ist eine Härtung hängen geblieben, kannst du sie nach dem Update über „Härtung zurücknehmen“ aufheben. Für den Shield-Helfer 49 musst du den Einrichtungsbefehl für den Server erneut ausführen, wenn das Serverkonto nur sudo für den Shield-Helfer nutzen darf. Für die SSH-Härtung gilt das auch bei vollem sudo."
+bereich = "shield"

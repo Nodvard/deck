@@ -1,11 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, RouterProvider, Routes, createMemoryRouter } from "react-router-dom";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { GlobalDialogs } from "../../components/GlobalDialogs";
 import { guideUrl } from "../../lib/docs";
 import { useAuthStore } from "../../state/auth";
+import { DECK_EDITION, resetEditionStore, useEditionStore } from "../../state/edition";
 import { ExtensionConfigPage } from "./ExtensionConfigPage";
 import { ExtensionsSettings } from "./ExtensionsSettings";
 
@@ -615,6 +616,102 @@ function renderAt(entries: string[]) {
 }
 
 const where = (router: ReturnType<typeof renderAt>) => router.state.location.pathname + router.state.location.search + router.state.location.hash;
+
+describe("Modul in Dock einschalten", () => {
+  const permissions = ["docker.read", "docker.manage"];
+  const conflict = "Bitte prüfe und bestätige die aktuellen Modulrechte.";
+
+  beforeEach(() => {
+    useEditionStore.setState({
+      edition: { ...DECK_EDITION, id: "dock", product_name: "Nodvard Dock", choose_modules: false, repo_tools: false },
+      loaded: true,
+    });
+  });
+  afterEach(resetEditionStore);
+
+  function mockModule(pending = permissions, changed?: string[]) {
+    let enabled = false;
+    const calls = mockApi({
+      "GET /extensions/demo": () => enabled ? ext() : ext({ state: "disabled", pending_permissions: pending }),
+      "GET /extensions/demo/settings": () => settings(),
+      "GET /extensions/other": () => ext({ id: "other", name: "Anderes Modul" }),
+      "GET /extensions/other/settings": () => settings(),
+      "POST /extensions/demo/enable": (body) => {
+        if (changed) {
+          pending = changed;
+          changed = undefined;
+        }
+        const confirmed = (body as { confirmed_permissions?: string[] } | undefined)?.confirmed_permissions ?? [];
+        if (confirmed.join(",") !== pending.join(",")) return fail(409, conflict);
+        enabled = true;
+        return ext();
+      },
+    });
+    return () => calls.filter((call) => call.method === "POST").map((call) => call.body);
+  }
+
+  async function askForPermissions(rights: string[]) {
+    fireEvent.click(await screen.findByRole("button", { name: "Einschalten" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent(rights.join(", "));
+    return within(dialog);
+  }
+
+  it("fragt beide offenen Rechte ab und schaltet das Modul mit genau diesen Rechten ein", async () => {
+    const posts = mockModule();
+    renderConfig();
+    const dialog = await askForPermissions(permissions);
+    expect(posts()).toEqual([]);
+    fireEvent.click(dialog.getByRole("button", { name: "Einschalten" }));
+    await screen.findByText("„Demo“ eingeschaltet.");
+    expect(posts()).toEqual([{ confirmed_permissions: permissions }]);
+    expect(screen.queryByRole("button", { name: "Einschalten" })).toBeNull();
+  });
+
+  it("sendet nach Abbruch nichts und bietet das Einschalten erneut an", async () => {
+    const posts = mockModule();
+    renderConfig();
+    const dialog = await askForPermissions(permissions);
+    await act(async () => { fireEvent.click(dialog.getByRole("button", { name: "Abbrechen" })); });
+    expect(posts()).toEqual([]);
+    expect(screen.getByRole("button", { name: "Einschalten" })).toBeEnabled();
+  });
+
+  it("zeigt nach 409 die Servermeldung und fragt beim nächsten Klick die aktuellen Rechte ab", async () => {
+    const changed = ["docker.logs"];
+    const posts = mockModule(permissions, changed);
+    renderConfig();
+    const first = await askForPermissions(permissions);
+    fireEvent.click(first.getByRole("button", { name: "Einschalten" }));
+    await screen.findByText(conflict);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Einschalten" })).toBeEnabled());
+    expect(screen.getByRole("alert")).toHaveTextContent(conflict);
+    const second = await askForPermissions(changed);
+    expect(second.queryByText(/docker.read|docker.manage/)).toBeNull();
+    fireEvent.click(second.getByRole("button", { name: "Einschalten" }));
+    await screen.findByText("„Demo“ eingeschaltet.");
+    expect(posts()).toEqual([{ confirmed_permissions: permissions }, { confirmed_permissions: changed }]);
+  });
+
+  it("schaltet ohne offene Rechte direkt und ohne Body ein", async () => {
+    const posts = mockModule([]);
+    renderConfig();
+    fireEvent.click(await screen.findByRole("button", { name: "Einschalten" }));
+    await screen.findByText("„Demo“ eingeschaltet.");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(posts()).toEqual([undefined]);
+  });
+
+  it("schaltet nach einem Modulwechsel im offenen Dialog das erste Modul nicht ein", async () => {
+    const posts = mockModule();
+    const router = renderAt(["/settings/extensions/demo"]);
+    const dialog = await askForPermissions(permissions);
+    await act(async () => { await router.navigate("/settings/extensions/other"); });
+    await screen.findByText("Anderes Modul");
+    await act(async () => { fireEvent.click(dialog.getByRole("button", { name: "Einschalten" })); });
+    expect(posts()).toEqual([]);
+  });
+});
 
 /** Eine Antwort, die erst kommt, wenn der Test sie freigibt. */
 function held() {
