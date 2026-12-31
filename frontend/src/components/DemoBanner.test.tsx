@@ -19,7 +19,7 @@ let deleteFails: boolean;
 function installFetch() {
   calls = [];
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input).replace("/api/v1", "");
+    const url = String(input).replace(/^\/api\/v1(?=\/|$)/, "");
     const method = init?.method ?? "GET";
     calls.push(`${method} ${url}`);
     if (url === "/demo" && method === "GET") return new Response(JSON.stringify(status));

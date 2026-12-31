@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GlobalDialogs } from "../../components/GlobalDialogs";
 import { guideUrl } from "../../lib/docs";
 import { useAuthStore } from "../../state/auth";
+import { useDialogsStore } from "../../state/dialogs";
 import { DECK_EDITION, resetEditionStore, useEditionStore } from "../../state/edition";
 import { ExtensionConfigPage } from "./ExtensionConfigPage";
 import { ExtensionsSettings } from "./ExtensionsSettings";
@@ -668,6 +669,20 @@ describe("Modul in Dock einschalten", () => {
     expect(screen.queryByRole("button", { name: "Einschalten" })).toBeNull();
   });
 
+  it("schließt den Dialog beim sofortigen Verlassen der Seite und sendet nichts", async () => {
+    const posts = mockModule();
+    const router = renderAt(["/settings/extensions/demo"]);
+    const button = await screen.findByRole("button", { name: "Einschalten" });
+
+    fireEvent.click(button);
+    expect(screen.getByRole("dialog")).toHaveTextContent(permissions.join(", "));
+    await act(() => router.navigate("/settings/extensions"));
+
+    expect(screen.getByText("Liste")).toBeInTheDocument();
+    expect(useDialogsStore.getState().confirmPending).toBeNull();
+    expect(posts()).toEqual([]);
+  });
+
   it("sendet nach Abbruch nichts und bietet das Einschalten erneut an", async () => {
     const posts = mockModule();
     renderConfig();
@@ -702,14 +717,79 @@ describe("Modul in Dock einschalten", () => {
     expect(posts()).toEqual([undefined]);
   });
 
-  it("schaltet nach einem Modulwechsel im offenen Dialog das erste Modul nicht ein", async () => {
-    const posts = mockModule();
+  it("fragt nach dem Modulwechsel erst mit den Angaben des neuen Moduls nach den gleichen Rechten", async () => {
+    const loading = held();
+    const disabled = { state: "disabled", pending_permissions: permissions };
+    const other = ext({ ...disabled, id: "other", name: "Anderes Modul" });
+    const enabled = ext({ id: other.id, name: other.name });
+    let active = false;
+    const calls = mockApi({
+      "GET /extensions/demo": () => ext(disabled),
+      "GET /extensions/demo/settings": () => settings(),
+      "GET /extensions/other": () => active ? enabled : loading.promise,
+      "GET /extensions/other/settings": () => settings(),
+      "POST /extensions/other/enable": () => {
+        active = true;
+        return enabled;
+      },
+    });
+    const router = renderAt(["/settings/extensions/demo"]);
+    await screen.findByRole("button", { name: "Einschalten" });
+
+    await act(() => router.navigate("/settings/extensions/other"));
+    const test = await screen.findByRole("button", { name: "Verbindung testen" });
+    expect(test).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Testnachricht senden" })).toBeDisabled();
+    const button = screen.queryByRole("button", { name: "Einschalten" });
+    if (button) fireEvent.click(button);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("heading", { name: /Demo/ })).toBeNull();
+
+    await releaseNow(loading, other);
+    expect(test).toBeDisabled();
+    const dialog = await askForPermissions(permissions);
+    expect(dialog.getByText(/Anderes Modul/)).toBeInTheDocument();
+    expect(dialog.queryByText(/Demo/)).toBeNull();
+    fireEvent.click(dialog.getByRole("button", { name: "Einschalten" }));
+    await screen.findByText("„Anderes Modul“ eingeschaltet.");
+    expect(test).toBeEnabled();
+    expect(calls.filter((call) => call.method === "POST")).toEqual([
+      { method: "POST", url: "/extensions/other/enable", body: { confirmed_permissions: permissions } },
+    ]);
+  });
+
+  it("schließt den offenen Dialog beim Wechsel und ignoriert eine Bestätigung während des Ladens", async () => {
+    const loading = held();
+    const nextRights = ["docker.logs"];
+    const other = ext({ id: "other", name: "Anderes Modul", state: "disabled", pending_permissions: nextRights });
+    const calls = mockApi({
+      "GET /extensions/demo": () => ext({ state: "disabled", pending_permissions: permissions }),
+      "GET /extensions/demo/settings": () => settings(),
+      "GET /extensions/other": () => loading.promise,
+      "GET /extensions/other/settings": () => settings(),
+      "POST /extensions/other/enable": () => ext({ ...other, state: "enabled" }),
+    });
     const router = renderAt(["/settings/extensions/demo"]);
     const dialog = await askForPermissions(permissions);
-    await act(async () => { await router.navigate("/settings/extensions/other"); });
-    await screen.findByText("Anderes Modul");
-    await act(async () => { fireEvent.click(dialog.getByRole("button", { name: "Einschalten" })); });
-    expect(posts()).toEqual([]);
+    expect(dialog.getByText(/Demo/)).toBeInTheDocument();
+    const confirm = dialog.getByRole("button", { name: "Einschalten" });
+
+    await act(() => router.navigate("/settings/extensions/other"));
+    const visibleDialog = screen.queryByRole("dialog");
+    await act(async () => { fireEvent.click(confirm); });
+    expect(calls.filter((call) => call.method === "POST")).toEqual([]);
+    expect(visibleDialog).toBeNull();
+    expect(screen.queryByRole("button", { name: "Einschalten" })).toBeNull();
+
+    await releaseNow(loading, other);
+    const next = await askForPermissions(nextRights);
+    expect(next.getByText(/Anderes Modul/)).toBeInTheDocument();
+    expect(next.queryByText(/Demo|docker.read|docker.manage/)).toBeNull();
+    await act(async () => { fireEvent.click(next.getByRole("button", { name: "Einschalten" })); });
+    await screen.findByText("„Anderes Modul“ eingeschaltet.");
+    expect(calls.filter((call) => call.method === "POST")).toEqual([
+      { method: "POST", url: "/extensions/other/enable", body: { confirmed_permissions: nextRights } },
+    ]);
   });
 });
 
@@ -825,6 +905,105 @@ describe("alte Adresse einer umbenannten Erweiterung", () => {
 
 describe("Antworten, die erst nach einem Wechsel der Erweiterung ankommen", () => {
   const OTHER_VALUES = { server_url: "https://y", topic: "andere" };
+
+  it.each(["aktiv", "Ladefehler", "ausgeschaltet"])("wartet mit Tests und QR-Link auf den Modulstatus (%s)", async (status) => {
+    const loading = held();
+    const retry = held();
+    const state = status === "ausgeschaltet" ? "disabled" : "enabled";
+    const other = ext({ id: "other", state });
+    const responses = [loading.promise, retry.promise, other];
+    const path = "/ext/other/link";
+    const calls = mockApi({
+      "GET /extensions/demo": () => ext(),
+      "GET /extensions/demo/settings": () => settings(),
+      "GET /extensions/other": () => responses.shift(),
+      "GET /extensions/other/settings": () => ({ ...settings(), schema: { ...SCHEMA, "x-qr-url": path } }),
+      [`GET ${path}`]: () => ({ url: "https://example.com" }),
+    });
+    const router = renderAt(["/settings/extensions/demo"]);
+    await screen.findByRole("heading", { name: /Demo/ });
+    await act(() => router.navigate("/settings/extensions/other"));
+    const test = await screen.findByRole("button", { name: "Verbindung testen" });
+    const message = screen.getByRole("button", { name: "Testnachricht senden" });
+    const linkCalls = () => calls.filter((call) => call.url === path);
+    const expectUnknown = () => {
+      expect(linkCalls()).toHaveLength(0);
+      expect(test).toBeDisabled();
+      expect(message).toBeDisabled();
+      expect(screen.queryByText(/Erst die Erweiterung einschalten/)).toBeNull();
+      expect(screen.queryByText(/sobald die Erweiterung eingeschaltet ist/)).toBeNull();
+    };
+    if (status === "aktiv") {
+      expectUnknown();
+      await releaseNow(loading, other);
+    } else {
+      await releaseNow(loading, fail(500, "Modulstatus fehlt"));
+      expect(screen.getByRole("alert")).toHaveTextContent("Modulstatus fehlt");
+      expectUnknown();
+      fireEvent.click(screen.getByRole("button", { name: "Erneut versuchen" }));
+      expectUnknown();
+      await releaseNow(retry, fail(503, "Dienst nicht verfügbar"));
+      expect(screen.getByRole("alert")).toHaveTextContent("Dienst nicht verfügbar");
+      fireEvent.click(screen.getByRole("button", { name: "Erneut versuchen" }));
+      await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+      expect(calls.filter((call) => call.url === "/extensions/other/settings")).toHaveLength(1);
+    }
+
+    if (state === "disabled") {
+      expect(screen.getByText(/Erst die Erweiterung einschalten/)).toBeInTheDocument();
+      expect(screen.getByText(/sobald die Erweiterung eingeschaltet ist/)).toBeInTheDocument();
+      expect(test).toBeDisabled();
+      expect(message).toBeDisabled();
+      expect(linkCalls()).toHaveLength(0);
+    } else {
+      expect(test).toBeEnabled();
+      expect(message).toBeEnabled();
+      await screen.findByTestId("qr-link");
+      expect(linkCalls()).toHaveLength(1);
+    }
+  });
+
+  it("behält beim erneuten Abruf des Modulstatus den Entwurf und die Fehlermeldung zu den Einstellungen", async () => {
+    let active = false;
+    mockApi({
+      "GET /extensions/demo": () => active ? ext() : fail(500, "Status fehlt"),
+      "GET /extensions/demo/settings": () => settings(),
+      "PUT /extensions/demo/settings": () => fail(500, "Speichern fehlgeschlagen"),
+    });
+    renderConfig();
+    fireEvent.change(await screen.findByLabelText(/^Thema/), { target: { value: "Entwurf" } });
+    fireEvent.click(screen.getAllByRole("button", { name: "Speichern" })[0]);
+    await screen.findByText("Speichern fehlgeschlagen");
+    active = true;
+    fireEvent.click(screen.getByRole("button", { name: "Erneut versuchen" }));
+    await screen.findByRole("heading", { name: /Demo/ });
+    expect(screen.getByLabelText(/^Thema/)).toHaveValue("Entwurf");
+    expect(screen.getByText("Speichern fehlgeschlagen")).toBeInTheDocument();
+    expect(screen.queryByText(/Status fehlt/)).toBeNull();
+  });
+
+  it("entfernt das alte Formular beim Wechsel und zeigt es auch bei einem Ladefehler nicht wieder", async () => {
+    const loading = held();
+    mockApi({
+      "GET /extensions/demo": () => ext(),
+      "GET /extensions/demo/settings": () => settings(),
+      "GET /extensions/missing": () => fail(404, "Modul fehlt"),
+      "GET /extensions/missing/settings": () => loading.promise,
+    });
+    const router = renderAt(["/settings/extensions/demo"]);
+    fireEvent.change(await screen.findByLabelText(/^Thema/), { target: { value: "Entwurf" } });
+    expect(screen.getAllByRole("button", { name: "Speichern" })[0]).toBeEnabled();
+
+    await act(() => router.navigate("/settings/extensions/missing"));
+    expect(screen.queryByLabelText(/^Thema/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Speichern" })).toBeDisabled();
+    await releaseNow(loading, fail(404, "Modul fehlt"));
+    expect(await screen.findByText("Modul fehlt")).toBeInTheDocument();
+    expect(screen.getByTestId("load-error")).toHaveTextContent("Modul fehlt");
+    expect(screen.queryByLabelText(/^Thema/)).toBeNull();
+    expect(screen.queryByTestId("secret-pw")).toBeNull();
+    expect(screen.queryByRole("heading", { name: /Demo/ })).toBeNull();
+  });
 
   it("die Einstellungen der vorher offenen Erweiterung überschreiben das Formular nicht", async () => {
     const gate = held();

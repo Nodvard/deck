@@ -9,12 +9,13 @@ import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 
 import { GuideLink } from "../../components/GuideLink";
 import { Icon } from "../../components/Icon";
+import { LoadError } from "../../components/LoadError";
 import { api, ApiError } from "../../lib/api";
 import { CANCELLED, withConfirmation } from "../../lib/confirmation";
 import { EXTENSION_GUIDE } from "../../lib/docs";
 import { confirmExtensionPermissions, extensionEnablePayload } from "../../lib/extensionPermissions";
 import { sameTarget } from "../../lib/targetAddress";
-import { confirmDialog } from "../../state/dialogs";
+import { confirmDialog, useDialogsStore } from "../../state/dialogs";
 import { useAuthStore } from "../../state/auth";
 import { useEdition } from "../../state/edition";
 import { QrLinkCard } from "./QrLinkCard";
@@ -198,12 +199,19 @@ function secretsWithoutTarget(schema: (JsonSchema & { "x-secrets"?: unknown }) |
 }
 
 export function ExtensionConfigPage(): JSX.Element {
+  const { extId = "" } = useParams();
+  return <ExtensionConfig key={extId} extId={extId} />;
+}
+
+function ExtensionConfig({ extId }: { extId: string }) {
   const edition = useEdition();
   const canManage = useAuthStore((s) => s.hasPermission("extensions.manage"));
-  const { extId = "" } = useParams();
   const navigate = useNavigate();
   const location = useLocation();
-  const [info, setInfo] = useState<ExtInfo | null>(null);
+  const [loadedInfo, setInfo] = useState<ExtInfo | null>(null);
+  const info = loadedInfo?.id === extId ? loadedInfo : null;
+  const [infoError, setInfoError] = useState<string | null>(null);
+  const infoRequest = useRef(0);
   const [data, setData] = useState<ExtSettings | null>(null);
   const [values, setValues] = useState<Record<string, unknown>>({});
   const [busy, setBusy] = useState(false);
@@ -215,6 +223,7 @@ export function ExtensionConfigPage(): JSX.Element {
   // Die Erweiterung, deren Seite gerade offen ist (`null`: Seite verlassen). Eine Antwort, die erst nach dem Verlassen
   // oder nach dem Wechsel auf eine andere Erweiterung ankommt, ändert nichts mehr und leitet vor allem nicht mehr um.
   const openExt = useRef<string | null>(null);
+  const enableDialog = useRef<ReturnType<typeof useDialogsStore.getState>["confirmPending"]>(null);
   const pendingSecretChanges = useRef<Map<string, { slot: SecretSlot; isSet: boolean }> | null>(null);
   const stillOpen = (id: string) => openExt.current === id;
   // Die Adresse von jetzt, nicht die vom Zeitpunkt der Anfrage (Abfrage und Anker für die Weiterleitung).
@@ -222,9 +231,11 @@ export function ExtensionConfigPage(): JSX.Element {
   here.current = location;
 
   const refreshInfo = () => {
+    const request = ++infoRequest.current;
+    setInfoError(null);
     return api.get<ExtInfo>(`/extensions/${extId}`)
       .then((loaded) => {
-        if (!stillOpen(extId)) return;
+        if (!stillOpen(extId) || request !== infoRequest.current) return;
         // Die Adresse nennt eine alte Kennung der Erweiterung (Lesezeichen, alter Link): die Seite lebt unter der
         // heutigen. Ersetzend, damit „Zurück“ nicht wieder auf die alte Adresse führt; alle Aufrufe darunter laufen
         // dann mit der heutigen Kennung.
@@ -235,7 +246,11 @@ export function ExtensionConfigPage(): JSX.Element {
           setInfo(loaded);
         }
       })
-      .catch(() => {});
+      .catch((err: unknown) => {
+        if (!stillOpen(extId) || request !== infoRequest.current) return;
+        setInfo(null);
+        setInfoError(errorText(err));
+      });
   };
 
   useEffect(() => {
@@ -245,7 +260,11 @@ export function ExtensionConfigPage(): JSX.Element {
     api.get<ExtSettings>(`/extensions/${extId}/settings`)
       .then((d) => { if (stillOpen(extId)) { setData(d); setValues(d.values); } })
       .catch((err: unknown) => { if (stillOpen(extId)) setNotice({ kind: "error", text: errorText(err) }); });
-    return () => { openExt.current = null; };
+    return () => {
+      openExt.current = null;
+      const dialogs = useDialogsStore.getState();
+      if (enableDialog.current && dialogs.confirmPending === enableDialog.current) dialogs.settleConfirm(false);
+    };
   }, [extId]);
 
   const dirty = data !== null && JSON.stringify(values) !== JSON.stringify(data.values);
@@ -309,7 +328,12 @@ export function ExtensionConfigPage(): JSX.Element {
   }
 
   async function enableModule() {
-    if (!info || !(await confirmExtensionPermissions(name, info.pending_permissions)) || !stillOpen(extId)) return;
+    if (!info) return;
+    const confirmation = confirmExtensionPermissions(name, info.pending_permissions);
+    if (info.pending_permissions?.length) enableDialog.current = useDialogsStore.getState().confirmPending;
+    const confirmed = await confirmation;
+    enableDialog.current = null;
+    if (!confirmed || !stillOpen(extId)) return;
     setEnabling(true);
     setNotice(null);
     try {
@@ -368,6 +392,7 @@ export function ExtensionConfigPage(): JSX.Element {
         </div>
       </div>
       <NoticeLine notice={notice} />
+      {infoError !== null && <LoadError what="Der Modulstatus" error={infoError} onRetry={refreshInfo} />}
       {info?.needs_setup && info.state === "enabled" && <SetupBanner reasons={info.setup_reasons ?? []} />}
       {pendingMoved.length > 0 && (
         <p role="status" className="mb-4 flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-100">
@@ -397,15 +422,15 @@ export function ExtensionConfigPage(): JSX.Element {
           <Card title="Einstellungen">
             <SchemaFields schema={data.schema} values={values} onChange={setValues} />
           </Card>
-          {data.schema["x-qr-url"] && (
-            <QrLinkCard path={data.schema["x-qr-url"]} enabled={(info?.state ?? "enabled") === "enabled"} reloadKey={saves} unsaved={dirty} />
+          {info?.state && data.schema["x-qr-url"] && (
+            <QrLinkCard path={data.schema["x-qr-url"]} enabled={info.state === "enabled"} reloadKey={saves} unsaved={dirty} />
           )}
           <ConnectionCard
             extId={extId}
             slots={data.secrets}
             schema={data.schema}
             values={values}
-            state={info?.state ?? "enabled"}
+            state={info?.state}
             dirty={dirty}
             pendingClears={pendingClears}
             noTarget={noTarget}
@@ -457,7 +482,7 @@ function ConnectionCard({
   slots: SecretSlot[];
   schema: JsonSchema;
   values: Record<string, unknown>;
-  state: string;
+  state: string | undefined;
   dirty: boolean;
   pendingClears: Map<string, ClearReason>;
   noTarget: Set<string>;
@@ -482,7 +507,8 @@ function ConnectionCard({
   });
   useEffect(() => { setResult(null); setFailure(null); }, [values, slots]);
   const shown = dirty ? null : result ?? (lastTest && !failure ? { ok: lastTest.ok, message: lastTest.message, details: null, earlier: true } : null);
-  const blocked = state !== "enabled" ? "Erst die Erweiterung einschalten, dann lässt sich testen." : dirty ? "Erst speichern, dann testen: Getestet wird der gespeicherte Stand." : !validTestUrl ? "Die Testadresse der Erweiterung ist ungültig." : null;
+  const blocked = !state ? null : state !== "enabled" ? "Erst die Erweiterung einschalten, dann lässt sich testen." : dirty ? "Erst speichern, dann testen: Getestet wird der gespeicherte Stand." : !validTestUrl ? "Die Testadresse der Erweiterung ist ungültig." : null;
+  const disabled = !state || blocked !== null || running !== null;
 
   async function run(mode: "connection" | "message") {
     setRunning(mode);
@@ -534,11 +560,11 @@ function ConnectionCard({
               </select>
             </label>
           )}
-          <Button variant="primary" busy={running === "connection"} disabled={blocked !== null || running !== null} onClick={() => void run("connection")}>
+          <Button variant="primary" busy={running === "connection"} disabled={disabled} onClick={() => void run("connection")}>
             <Zap size={14} /> Verbindung testen
           </Button>
           {canSendMessage && (
-            <Button busy={running === "message"} disabled={blocked !== null || running !== null} onClick={() => void run("message")}>
+            <Button busy={running === "message"} disabled={disabled} onClick={() => void run("message")}>
               <Send size={14} /> Testnachricht senden
             </Button>
           )}

@@ -655,6 +655,10 @@ Protokoll):
   geschrieben und muss `[a-z0-9][a-z0-9_-]{0,63}` entsprechen; die Adresse ist eine IP-Adresse (nicht `0.0.0.0`/`::`,
   keine Multicast-Adresse) oder ein Rechnername nach RFC 1123 – ohne Schema, `user@`, Pfad oder Port (ein einzelner Punkt am Ende wird entfernt); `tags` folgen
   den Markierungsregeln (höchstens 20). Ungültig → `422` mit deutscher Meldung. Der Kurzname lässt sich nicht ändern.
+  Für den Anzeigenamen (`display_name`) gilt bei `POST` der Kurzname, wenn das Feld fehlt oder `""` ist.
+  Bei `PATCH` bleibt der bisherige Name erhalten, wenn das Feld fehlt oder `null` ist. Ein leerer String ergibt
+  hier `422`. Beide Routen antworten mit `422`, wenn der Name ausschließlich aus Leerraum, Steuerzeichen,
+  Formatzeichen oder unsichtbaren Füllzeichen besteht, etwa nur aus U+200B.
   `PATCH` nimmt zusätzlich `current_password` und `totp_code` (Code aus der App, wenn Zwei-Faktor an ist). Nötig sind
   sie nur, wenn eine neue `address` gespeicherte SSH-Passwörter des Servers löscht; fehlt dann das Passwort, kommt
   `403 confirm_required` und nichts ist geändert (Antworten wie unter „Tresor“).
@@ -2859,6 +2863,9 @@ hinzu. Die Bestätigungsfelder bleiben im Schema optional. Ältere Clients mit e
 die erforderliche Bestätigung `403` (siehe „Einstellungen“ und „System und Sicherungen“ in §3).
 `POST /auth/refresh` und `POST /auth/logout` verlangen bei Web-Anmeldungen `refresh_key` aus der Antwort der Anmeldung
 (siehe §2). Das Feld bleibt im Schema optional, `android` und `cli` brauchen es nicht.
+Bei `POST /hosts` und `PATCH /hosts/{id}` muss `display_name` jetzt mindestens ein sichtbares Zeichen enthalten,
+sonst kommt `422` (siehe §3). Für den Kurznamen bei `POST` das Feld weglassen oder `""` senden.
+Um bei `PATCH` den bisherigen Namen zu behalten, das Feld weglassen oder `null` senden.
 Ebenso brauchen alle Wege, die ein schon gespeichertes Geheimnis ersetzen oder löschen, `current_password` und bei
 Zwei-Faktor `totp_code`: `PUT /secrets/{id}/value`, `DELETE /secrets/{id}`, `PUT`/`DELETE /extensions/{id}/secrets`,
 `PUT /extensions/{id}/settings` (wenn die Änderung Zugangsdaten löscht), `DELETE /hosts/{id}/credentials/{cid}`,

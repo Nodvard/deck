@@ -56,7 +56,7 @@ beforeEach(() => {
   getFails = null;
   login();
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const path = String(input).replace("/api/v1", "");
+    const path = String(input).replace(/^\/api\/v1(?=\/|$)/, "");
     const method = init?.method ?? "GET";
     if (method === "GET" && path === getFails) return json({ detail: "Nicht erreichbar" }, 500);
     if (path === "/me/preferences" && method === "GET") return json(preferences);

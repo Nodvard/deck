@@ -208,7 +208,9 @@ async def _collect_services(
         provider_type = type(provider)
         try:
             catalog_id = getattr(provider, "catalog_id", None)
-            rows = await asyncio.wait_for(provider.list_services(), timeout=SOURCE_TIMEOUT_S)
+            timed = getattr(provider, "list_services_with_timeout", None)
+            request = timed(timeout=SOURCE_TIMEOUT_S * 0.9) if callable(timed) else provider.list_services()
+            rows = await asyncio.wait_for(request, timeout=SOURCE_TIMEOUT_S)
         except Exception as exc:  # noqa: BLE001 - eine Quelle darf die anderen nicht verdecken
             errors.append(f"Dienste: {str(exc) or type(exc).__name__}")
             if failed is not None and ext_id not in failed:
@@ -218,6 +220,9 @@ async def _collect_services(
             provider_type.__module__, provider_type.__qualname__,
         )
         for row in rows:
+            # Die App-Vorschläge brauchen auch bei Teilergebnissen den Hinweis auf fehlende Dienste.
+            if row.get("source_incomplete") is True and failed is not None and ext_id not in failed:
+                failed.append(ext_id)
             if not row.get("name"):
                 continue  # Fehlerkacheln einer Erweiterung ("Host nicht erreichbar") sind keine Dienste
             url = row.get("url")

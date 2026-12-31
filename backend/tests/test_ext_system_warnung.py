@@ -253,9 +253,198 @@ async def test_disk_warning_message_severity_and_path(system, tmp_path, clock):
     assert note.severity is Severity.WARNING
     assert note.payload["path"] == "/ext/system/system?host=h-ki"
     assert note.payload["host_id"] == "h-ki" and note.payload["tags"]
-    assert "Warnung ab 85 %" in note.body
+    assert "Warnung ab 85 % und unter 100 GB frei" in note.body
     # Nur EIN Befehl pro Host, und der ist das lesende Warn-Skript.
     assert ctx.runs == [("h-ki", system.warnung.WARN_SCRIPT)]
+
+
+def _disk_gb(size: float, free: float) -> str:
+    return f"@@disks\n/dev/sdb1 ext4 {int(size * GB)} {int((size - free) * GB)} {int(free * GB)} 0% /mnt/extern2\n@@end\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("size", "free", "percent", "settings", "warn"), [
+    (3635.5, 529, 85, {}, False),
+    (3635.5, 90, 98, {}, True),
+    (32, 4.5, 86, {}, True),
+    (20480, 400, 98, {"warn_disk_percent": 99}, True),
+    (3635.5, 529, 85, {"warn_disk_free_gb": 0}, True),
+    (1000, 100, 90, {}, False),
+    (1000, 99, 90, {}, True),
+    (1000, 99.99, 90, {}, True),
+    (1000, 95, 91, {"warn_disk_free_gb": 90}, False),
+])
+async def test_disk_reserve(system, tmp_path, clock, size, free, percent, settings, warn):
+    output = _disk_gb(size, free)
+    ctx = FakeCtx(tmp_path, [_host("h", "x")], {"h": output}, settings)
+    disk = system.warnung.parse_warn_output(output)["disks"][0]
+    assert system.warnung.whole(disk["percent"]) == percent
+    if free == 529:
+        assert system.warnung._bytes(disk["size"]) == "3,6 TB"
+    await system.warnung.run_warnungen(ctx)
+    assert len(ctx.sent) == int(warn)
+    if warn:
+        assert f"bei {percent} %" in ctx.sent[0].title
+        assert ("unter 100 GB frei" in ctx.sent[0].body) == (settings.get("warn_disk_free_gb") != 0)
+        if free == 99.99:
+            assert "noch < 100 GB frei" in ctx.sent[0].body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("raw", "percent"), [("85", 85), ("98", 98), ("100", 100), ("0098", 98), ("98.0", 98)])
+async def test_disk_reserve_missing_free_space(system, tmp_path, clock, raw, percent):
+    output = f"@@disks\n/dev/sdb1 ext4 1000 {percent * 10} -   {raw}% /mnt/extern2\n@@end\n"
+    ctx = FakeCtx(tmp_path, [_host("h", "x")], {"h": output})
+    await system.warnung.run_warnungen(ctx)
+    (note,) = ctx.sent
+    assert f"bei {percent} %" in note.title
+    assert note.body.endswith("Warnung ab 85 %.") and "frei" not in note.body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reminder", [False, True])
+async def test_disk_reserve_after_missing_free_space(system, tmp_path, clock, reminder):
+    unknown = _disk_gb(1050, 105).replace(f" {105 * GB} 0%", " - 90%")
+    ctx = FakeCtx(tmp_path, [_host("h", "x")], {"h": _disk_gb(1050, 95) if reminder else unknown})
+    assert (await system.warnung.run_warnungen(ctx))["notified"] == 1
+    if reminder:
+        clock["now"] += 86400
+        ctx.outputs["h"] = unknown
+        assert (await system.warnung.run_warnungen(ctx))["notified"] == 1
+        assert "Erinnerung" in ctx.sent[-1].body
+    ctx.outputs["h"] = _disk_gb(1050, 105)
+    assert (await system.warnung.run_warnungen(ctx))["notified"] == 0
+    ctx.outputs["h"] = _disk_gb(1050, 110)
+    assert (await system.warnung.run_warnungen(ctx))["notified"] == 1
+    assert ctx.sent[-1].severity is Severity.INFO
+    assert "110 GB frei" in ctx.sent[-1].body
+
+
+@pytest.mark.asyncio
+async def test_disk_reserve_recovers_without_free_space(system, tmp_path, clock):
+    ctx = FakeCtx(tmp_path, [_host("h", "x")], {"h": _disk_gb(1000, 95)})
+    assert (await system.warnung.run_warnungen(ctx))["notified"] == 1
+    for percent, expected in ((81, 0), (80, 1), (80, 0)):
+        ctx.outputs["h"] = f"@@disks\n/dev/sdb1 ext4 1000 {percent * 10} - {percent}% /mnt/extern2\n@@end\n"
+        assert (await system.warnung.run_warnungen(ctx))["notified"] == expected
+    assert ctx.sent[-1].severity is Severity.INFO
+
+
+def test_disk_reserve_missing_free_space_skips_invalid_percent(system):
+    invalid = ("101%", "-", "100.1%", "-1%", "nan%", "inf%", "1e2%", "9_8%")
+    lines = [f"/dev/x ext4 1000 850 - {raw} /x" for raw in invalid]
+    output = "\n".join(["@@disks", *lines, "@@end"])
+    assert system.warnung.parse_warn_output(output)["disks"] == []
+
+
+@pytest.mark.asyncio
+async def test_oversized_disk_does_not_stop_warning_for_next_host(system, tmp_path, clock):
+    output = f"@@disks\n/dev/a ext4 {'9' * 309} 980 - 98% /var\n@@end\n"
+    ctx = FakeCtx(tmp_path, [_host("a", "alpha"), _host("b", "beta")], {"a": output, "b": _disk_output(91)})
+
+    await system.warnung.run_warnungen(ctx)
+
+    assert ctx.titles() == ["Speicher fast voll: /var auf beta bei 91 %"]
+    state = json.loads((tmp_path / "warnung-state.json").read_text())
+    assert state["b|disk|/var"]["alerting"] is True
+
+
+@pytest.mark.parametrize("column", [0, 1, 2])
+def test_disk_block_counts_fit_unsigned_64_bits(system, column):
+    counts = ["1000", "980", "20"]
+    counts[column] = str(2**64 - 1)
+    valid = f"/dev/a ext4 {' '.join(counts)} 98% /valid"
+    counts[column] = str(2**64)
+    invalid = f"/dev/b ext4 {' '.join(counts)} 98% /invalid"
+    disks = system.sysinfo.parse_disks([invalid, valid])
+    assert [disk["mount"] for disk in disks] == ["/valid"]
+
+
+@pytest.mark.asyncio
+async def test_disk_reserve_no_recovery_at_98_percent(system, tmp_path, clock):
+    ctx = FakeCtx(tmp_path, [_host("h", "x")], {"h": _disk_gb(20000, 400)}, {"warn_disk_percent": 99})
+    path = tmp_path / "warnung-state.json"
+    for free, percent, notified, alerting in (
+        (400, 98, 1, True), (400, 98, 0, True), (600, 97, 1, False), (600, 97, 0, False),
+        (400, 98, 1, True), (600, 97, 1, False),
+    ):
+        ctx.outputs["h"] = _disk_gb(20000, free)
+        assert (await system.warnung.run_warnungen(ctx))["notified"] == notified
+        assert json.loads(path.read_text()) == {"h|disk|/mnt/extern2": {
+            "alerting": alerting, "last_sent": clock["now"], "muted": False, "heard": alerting,
+            "ok_pending": False, "value": percent,
+        }}
+    assert [note.severity for note in ctx.sent] == [Severity.WARNING, Severity.INFO] * 2
+    assert "600 GB frei" in ctx.sent[-1].body
+
+
+@pytest.mark.asyncio
+async def test_disk_reserve_hysteresis_and_reminder(system, tmp_path, clock):
+    ctx = FakeCtx(tmp_path, [_host("h", "x")], {"h": _disk_gb(1000, 95)})
+    assert (await system.warnung.run_warnungen(ctx))["notified"] == 1
+    clock["now"] += 86400
+    assert (await system.warnung.run_warnungen(ctx))["notified"] == 1
+    warning, reminder = ctx.sent
+    assert reminder.severity is Severity.WARNING
+    assert reminder.title == warning.title
+    assert "Erinnerung nach 24 Stunden" in reminder.body
+    for free in (105, 95, 105):
+        ctx.outputs["h"] = _disk_gb(1000, free)
+        assert (await system.warnung.run_warnungen(ctx))["notified"] == 0
+    clock["now"] += 86400
+    assert (await system.warnung.run_warnungen(ctx))["notified"] == 0
+    ctx.outputs["h"] = _disk_gb(1000, 95)
+    assert (await system.warnung.run_warnungen(ctx))["notified"] == 1
+    assert "Erinnerung nach 24 Stunden" in ctx.sent[-1].body
+    ctx.outputs["h"] = _disk_gb(1000, 110)
+    assert (await system.warnung.run_warnungen(ctx))["notified"] == 1
+    assert "110 GB frei" in ctx.sent[-1].body
+    assert "nur noch zu" not in ctx.sent[-1].body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_reserve", [None, 150])
+async def test_disk_reserve_hysteresis_for_old_warning_or_changed_reserve(system, tmp_path, clock, old_reserve):
+    ctx = FakeCtx(tmp_path, [_host("h", "x")], {"h": _disk_gb(1100, 100)})
+    old = {"alerting": True, "heard": True, "last_sent": clock["now"], "value": 91}
+    if old_reserve is not None:
+        old["reserve"] = old_reserve
+    (tmp_path / "warnung-state.json").write_text(json.dumps({"h|disk|/mnt/extern2": old}))
+    for free in (100, 109, 110, 110):
+        ctx.outputs["h"] = _disk_gb(1100, free)
+        await system.warnung.run_warnungen(ctx)
+        assert len(ctx.sent) == int(free == 110)
+    assert ctx.sent[0].severity is Severity.INFO
+    assert "110 GB frei" in ctx.sent[0].body
+
+
+@pytest.mark.asyncio
+async def test_disk_reserve_disabled_during_warning(system, tmp_path, clock):
+    settings = {"warn_disk_free_gb": 100}
+    ctx = FakeCtx(tmp_path, [_host("h", "x")], {"h": _disk_gb(1000, 95)}, settings)
+    await system.warnung.run_warnungen(ctx)
+    settings["warn_disk_free_gb"] = 0
+    for free, count in ((150, 1), (200, 2)):
+        ctx.outputs["h"] = _disk_gb(1000, free)
+        await system.warnung.run_warnungen(ctx)
+        assert len(ctx.sent) == count
+    assert ctx.sent[-1].severity is Severity.INFO
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("size", "free"), [(3635.5, 529), (750, 110)])
+async def test_disk_reserve_recovers_old_warning_once(system, tmp_path, clock, size, free):
+    ctx = FakeCtx(tmp_path, [_host("h", "x")], {"h": _disk_gb(size, free)})
+    old = {"alerting": True, "heard": True, "last_sent": clock["now"], "value": 85}
+    (tmp_path / "warnung-state.json").write_text(json.dumps({"h|disk|/mnt/extern2": old}))
+    ctx.send_error = RuntimeError("Push fehlgeschlagen")
+    assert (await system.warnung.run_warnungen(ctx))["notified"] == 0
+    ctx.send_error = None
+    for _ in range(2):
+        await system.warnung.run_warnungen(ctx)
+    (note,) = ctx.sent
+    assert note.severity is Severity.INFO
+    assert f"{free} GB frei" in note.body and "nur noch zu" not in note.body
 
 
 @pytest.mark.asyncio
@@ -829,6 +1018,8 @@ async def test_job_is_registered_and_follows_changed_settings(system, client, db
 
     props = json.loads((REPO_EXTENSIONS_DIR / "system" / "settings.schema.json").read_text(encoding="utf-8"))["properties"]
     assert props["warn_disk_percent"]["default"] == system.warnung.DEFAULT_DISK_PERCENT == 85
+    reserve = props["warn_disk_free_gb"]
+    assert (reserve["type"], reserve["default"], reserve["minimum"], reserve["maximum"]) == ("integer", 100, 0, 100000)
     assert props["warn_temp_c"]["default"] == system.warnung.DEFAULT_TEMP_C == 75
     limits = {"minimum": system.warnung.TEMP_LIMIT_MIN, "maximum": system.warnung.TEMP_LIMIT_MAX}
     assert {k: props["warn_temp_c"][k] for k in limits} == limits

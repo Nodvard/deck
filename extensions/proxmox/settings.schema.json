@@ -58,7 +58,15 @@
       "minimum": 50,
       "maximum": 99,
       "title": "Speicher: Warnung ab Belegung (%)",
-      "description": "Ab dieser Belegung meldet Nodvard Deck einen Speicher, z. B. „Speicher local-lvm auf pve1 fast voll: 92 %“. Ab 98 % ist die Meldung „kritisch“. Wieder in Ordnung gilt der Speicher erst, wenn er mindestens 5 Prozentpunkte darunter liegt."
+      "description": "Deck warnt ab dieser Belegung, wenn zugleich weniger als die eingestellte Reserve frei ist. Fehlt der freie Platz in der Messung, zählt nur die Belegung. Ab 98 % warnt Deck immer, dann mit der Stufe „kritisch“."
+    },
+    "storage_warn_free_gb": {
+      "type": "integer",
+      "default": 100,
+      "minimum": 0,
+      "maximum": 100000,
+      "title": "Nur warnen, wenn weniger frei ist als (GB)",
+      "description": "Bei 0 zählt nur die Belegung. Unter 98 % Belegung gibt Deck Entwarnung, wenn die Belegung mindestens 5 Prozentpunkte unter der Grenze liegt oder mindestens 10 % mehr Platz frei ist als hier eingestellt."
     },
     "disk_temp_warn_c": {
       "type": "integer",

@@ -20,7 +20,7 @@ function installFetch() {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     calls.push({
       method: init?.method ?? "GET",
-      url: String(input).replace("/api/v1", ""),
+      url: String(input).replace(/^\/api\/v1(?=\/|$)/, ""),
       body: typeof init?.body === "string" ? JSON.parse(init.body) : null,
     });
     return fail ?? new Response(JSON.stringify([]), { status: 200 });
@@ -352,7 +352,7 @@ describe("AppsSection: mit Schreibrecht", () => {
       return <AppsSection apps={apps} hosts={HOSTS} canWrite />;
     }
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const call = { method: init?.method ?? "GET", url: String(input).replace("/api/v1", ""), body: typeof init?.body === "string" ? JSON.parse(init.body) : null };
+      const call = { method: init?.method ?? "GET", url: String(input).replace(/^\/api\/v1(?=\/|$)/, ""), body: typeof init?.body === "string" ? JSON.parse(init.body) : null };
       calls.push(call);
       // Die Liste aendert sich mit der Antwort (wie im Cockpit, wo der Zwischenspeicher sofort angepasst wird).
       return new Promise<Response>((resolve) => {

@@ -10954,15 +10954,13 @@ function backupDate(plan) {
   if (dates.length === 0) return null;
   return new Date(Math.max(...dates.map((d) => d.getTime()))).toLocaleDateString("de-DE");
 }
-function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
+function UpdatePanel2({ hostId, project, onDone, onPull, busyAction, choice, setChoice }) {
   const [plan, setPlan] = useState21(null);
   const [error, setError] = useState21(null);
   const [failed, setFailed] = useState21(null);
-  const [selection, setSelection] = useState21(null);
-  const chosen = selection ?? [];
+  const { saveVolumes = false, selection } = choice;
+  const chosen = plan ? selection?.filter((s) => plan.updates.includes(s)) ?? plan.updates : [];
   const [backupPreview, setBackupPreview] = useState21(null);
-  const [backupCheck, setBackupCheck] = useState21(0);
-  const [saveVolumes, setSaveVolumes] = useState21(false);
   const [sending, setSending] = useState21(false);
   const busy = sending || busyAction !== null;
   const pulling = busyAction === `${project}:pull`;
@@ -10979,12 +10977,16 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
     fetchJson(`${base}/update`, { signal: controller.signal }).then((body) => {
       if (controller.signal.aborted) return;
       setPlan(body);
-      setSelection((previous) => previous === null ? body.updates : previous.filter((s) => body.updates.includes(s)));
     }).catch((err) => {
       if (!controller.signal.aborted) setError(errorMessage(err));
     });
     return () => controller.abort();
   }, [base, reload]);
+  useEffect16(() => {
+    if (plan && selection && selection.length !== chosen.length) {
+      setChoice({ ...choice, selection: chosen });
+    }
+  }, [plan, selection, chosen, choice, setChoice]);
   useEffect16(() => {
     setBackupPreview(null);
     if (!backupSelection) return;
@@ -11000,7 +11002,7 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
       if (!controller.signal.aborted) setBackupPreview({ selection: backupSelection, error: errorMessage(err) });
     });
     return () => controller.abort();
-  }, [base, backupSelection, backupCheck]);
+  }, [base, backupSelection]);
   async function send(path, services, expectedServices, question, label, backup = false) {
     if (!await deck().confirmDialog(question, { confirmLabel: label })) return;
     setSending(true);
@@ -11017,8 +11019,10 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
       const action = await withResult(run.action);
       const outcome = describeActionOutcome(action);
       if (action.status === "proposed") onDone("Vorgeschlagen. Es fehlt noch die Freigabe durch einen Admin, siehe \u201EAktionen\u201C.");
-      else if (outcome.tone === "success") onDone(action.result?.output ?? outcome.text);
-      else if (outcome.tone === "pending") onDone(run.text);
+      else if (outcome.tone === "success") {
+        if (path === "update") setChoice({});
+        onDone(action.result?.output ?? outcome.text);
+      } else if (outcome.tone === "pending") onDone(run.text);
       else if (action.result) onDone(action.result.error ?? outcome.text, true);
       else setFailed(outcome.text);
     } catch (err) {
@@ -11068,7 +11072,10 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
           "aria-label": `${s.service} aktualisieren`,
           checked: chosen.includes(s.service),
           disabled: busy,
-          onChange: (e) => setSelection(e.target.checked ? [...chosen, s.service] : chosen.filter((x) => x !== s.service))
+          onChange: (e) => {
+            const next = e.target.checked ? [...chosen, s.service] : chosen.filter((x) => x !== s.service);
+            setChoice({ ...choice, selection: next });
+          }
         }
       ) : /* @__PURE__ */ jsx23("span", { className: "w-[13px]" }),
       /* @__PURE__ */ jsx23("span", { className: "font-mono", children: s.service }),
@@ -11107,7 +11114,15 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
     ] }),
     plan.updates.length > 0 && (volumes.length > 0 || noVolumes) && /* @__PURE__ */ jsxs22("div", { className: "flex flex-col gap-1", children: [
       /* @__PURE__ */ jsxs22("label", { className: "flex items-start gap-2", children: [
-        /* @__PURE__ */ jsx23("input", { type: "checkbox", checked: saveVolumes, disabled: busy || !canSave && !saveVolumes, onChange: (e) => setSaveVolumes(e.target.checked) }),
+        /* @__PURE__ */ jsx23(
+          "input",
+          {
+            type: "checkbox",
+            checked: saveVolumes,
+            disabled: busy || !canSave && !saveVolumes,
+            onChange: (e) => setChoice({ ...choice, saveVolumes: e.target.checked })
+          }
+        ),
         /* @__PURE__ */ jsx23("span", { className: "break-all", children: noVolumes ? "Volumes vorher sichern" : /* @__PURE__ */ jsxs22(Fragment9, { children: [
           "Volumes vorher sichern (",
           volumes.join(", "),
@@ -11123,7 +11138,10 @@ function UpdatePanel2({ hostId, project, onDone, onPull, busyAction }) {
         "; nur sie bringen auch Daten zur\xFCck, die die neue Version umbaut."
       ] }),
       backupBlocked && !noVolumes && !backupLoading && (preview?.error ? /* @__PURE__ */ jsx23("p", { className: "text-amber-300", role: "alert", children: "Die Pr\xFCfung der Sicherung ist gescheitert. Starte sie mit \u201EErneut pr\xFCfen\u201C neu oder nimm den Haken heraus, wenn du ohne Sicherung aktualisieren willst." }) : /* @__PURE__ */ jsx23("p", { className: "text-amber-300", role: "alert", children: "So lassen sich die Volumes nicht sichern. Nimm den Haken heraus, wenn du ohne Sicherung aktualisieren willst." })),
-      backupError && /* @__PURE__ */ jsx23("div", { children: /* @__PURE__ */ jsx23(Button, { small: true, disabled: busy, onClick: () => backupSelection ? setBackupCheck((n) => n + 1) : setReload((n) => n + 1), children: "Erneut pr\xFCfen" }) })
+      backupError && /* @__PURE__ */ jsx23("div", { children: /* @__PURE__ */ jsx23(Button, { small: true, disabled: busy, onClick: () => {
+        setChoice({ ...choice, selection: chosen });
+        setReload((n) => n + 1);
+      }, children: "Erneut pr\xFCfen" }) })
     ] }),
     checkError && /* @__PURE__ */ jsx23("p", { className: "text-amber-300", role: "alert", children: checkError }),
     failed && /* @__PURE__ */ jsx23("p", { className: "break-words text-red-400", role: "alert", children: failed }),
@@ -11176,7 +11194,7 @@ function usageText(usage2, measured, running) {
   const cpu = usage2.cpu_percent != null ? `${usage2.cpu_percent.toFixed(1)} %` : "n.\xA0v.";
   return `CPU ${cpu} \xB7 RAM ${usage2.mem_used != null ? formatBytes(usage2.mem_used) : "n.\xA0v."}`;
 }
-function StackList({ hostId }) {
+function StackList({ hostId, choices, setChoice }) {
   const [stacks, setStacks] = useState21(null);
   const [checkError, setCheckError] = useState21(null);
   const [checking, setChecking] = useState21(false);
@@ -11376,6 +11394,8 @@ function StackList({ hostId }) {
             project: stack.project,
             onPull: () => void act(stack, "pull"),
             busyAction: busy,
+            choice: choices[stack.project] ?? {},
+            setChoice: (choice) => setChoice(stack.project, choice),
             onDone: (text, warn2) => {
               setOpen(null);
               note(text, warn2);
@@ -11419,7 +11439,19 @@ function StackList({ hostId }) {
   ] });
 }
 function StacksSection({ hostId, onHost, empty }) {
-  return /* @__PURE__ */ jsx23(HostSection, { hostId, onHost, empty, children: (id) => /* @__PURE__ */ jsx23(StackList, { hostId: id }, id) });
+  const [choices, setChoices] = useState21({});
+  return /* @__PURE__ */ jsx23(HostSection, { hostId, onHost, empty, children: (id) => /* @__PURE__ */ jsx23(
+    StackList,
+    {
+      hostId: id,
+      choices: choices[id] ?? {},
+      setChoice: (project, choice) => setChoices((current) => ({
+        ...current,
+        [id]: { ...current[id], [project]: choice }
+      }))
+    },
+    id
+  ) });
 }
 
 // src/ToStack.tsx

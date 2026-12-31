@@ -2460,6 +2460,242 @@ def test_backup_that_cannot_ask_for_the_key_stops_nothing(machine, backup_env, t
     assert machine.containers[NEW_C]["running"] is True
 
 
+# Ohne Sicherungsschlüssel fragt backup.sh am Terminal nach, bevor es etwas anhält. Ohne Terminal sichert es mit Warnung.
+
+UNENCRYPTED_QUESTION = "Trotzdem unverschlüsselt sichern? [j/N] "
+needs_terminal = pytest.mark.skipif(shutil.which("setsid") is None, reason="braucht setsid (util-linux) für ein echtes Terminal")
+
+
+def _backup_at_terminal(
+    machine: Machine, tmp_path: Path, *args: str, answer: str = "\x04", redirect: str = "", **env: str,
+) -> tuple[int, str]:
+    """backup.sh an einem Pseudo-Terminal; `answer` wird getippt, sobald die Frage dasteht. Zurück kommen Exit-Code und
+    Bildschirm. Ohne Angabe beendet Strg+D eine unerwartete Frage, damit der Test nicht hängt."""
+    import select
+
+    master, slave = os.openpty()
+    proc = subprocess.Popen(
+        ["setsid", "-c", "-w", "bash", "-c", f'exec bash "$0" "$@" {redirect}', str(_script_copy(tmp_path, "backup.sh")), *args],
+        stdin=slave, stdout=slave, stderr=slave, env=machine.env(**env),
+    )
+    os.close(slave)
+    screen, answered, deadline = b"", False, time.time() + 60
+    try:
+        while time.time() < deadline:
+            if not select.select([master], [], [], 0.1)[0]:
+                continue
+            try:
+                screen += os.read(master, 4096)
+            except OSError:  # Das Skript ist zu Ende, niemand hält das Terminal mehr.
+                break
+            if not answered and UNENCRYPTED_QUESTION.encode() in screen:
+                os.write(master, answer.encode())
+                answered = True
+    finally:
+        os.close(master)
+    return proc.wait(timeout=60), screen.decode().replace("\r\n", "\n")
+
+
+def _assert_nothing_backed_up(machine: Machine, out: Path) -> None:
+    assert not out.exists(), "auch der eben angelegte Zielordner ist wieder weg"
+    assert not any(c.startswith(("container stop", "container start")) or "--entrypoint tar" in c for c in machine.calls), machine.calls
+    assert machine.containers[NEW_C]["running"] is True
+
+
+@needs_bash
+@needs_terminal
+@pytest.mark.parametrize("answer", ["j\n", "Ja\n", "y\n"], ids=["j", "ja", "y"])
+@pytest.mark.parametrize(("key", "advice"), [
+    ("", "Lege in Nodvard Deck unter Einstellungen -> System -> Sicherung ein Sicherungspasswort fest."),
+    ("alt", "Sichere in Nodvard Deck unter Einstellungen -> System -> Sicherung"),
+], ids=["ohne-schluessel", "altes-image"])
+def test_backup_at_a_terminal_writes_an_unencrypted_file_only_after_a_yes(machine, tmp_path, key, advice, answer):
+    _up(machine)
+    out = tmp_path / "sicherungen"
+    rc, screen = _backup_at_terminal(machine, tmp_path, str(out), answer=answer, STUB_BACKUP_KEY=key)
+    assert rc == 0, screen
+    (backup,) = _backups_in(out)
+    assert tarfile.is_tarfile(backup)
+    steps = ["NICHT verschluesselt", advice, UNENCRYPTED_QUESTION, "Stoppe den nodvard-deck-Dienst", f"Fertig: {backup}\n"]
+    assert all(step in screen for step in steps), screen
+    assert sorted(steps, key=screen.index) == steps, screen
+
+
+@needs_bash
+@needs_terminal
+@pytest.mark.parametrize(("answer", "code"), [
+    ("n\n", 6), ("\n", 6), ("jein\n", 6), ("\x04", 6), ("j\x04\x04", 6), ("\x03", -signal.SIGINT),
+], ids=["nein", "leer", "unklar", "strg-d", "ja-ohne-enter", "strg-c"])
+def test_backup_at_a_terminal_changes_nothing_without_a_clear_yes(machine, tmp_path, answer, code):
+    _up(machine)
+    out = tmp_path / "sicherungen"
+    rc, screen = _backup_at_terminal(machine, tmp_path, str(out), answer=answer)
+    assert UNENCRYPTED_QUESTION in screen and rc == code, screen
+    assert code != 6 or "nichts gesichert und nichts angehalten" in screen
+    _assert_nothing_backed_up(machine, out)
+
+
+@needs_bash
+@needs_terminal
+def test_backup_question_reaches_the_terminal_when_the_output_goes_to_a_file(machine, tmp_path):
+    _up(machine)
+    out, log = tmp_path / "sicherungen", tmp_path / "sicherung.log"
+    out.mkdir()
+    rc, screen = _backup_at_terminal(machine, tmp_path, str(out), answer="n\n", redirect='> "$STUB_LOG" 2>&1', STUB_LOG=str(log))
+    assert rc == 6 and UNENCRYPTED_QUESTION in screen, screen
+    assert "NICHT verschluesselt" in log.read_text(encoding="utf-8")
+    assert list(out.iterdir()) == [], "ein vorhandener Zielordner bleibt"
+
+
+@needs_bash
+@needs_terminal
+def test_backup_after_a_no_still_hands_the_new_folder_to_the_sudo_user(machine, backup_env, tmp_path):
+    _up(machine)
+    _fake_uid(machine)
+    _executable(machine.bin / "chown", '#!/usr/bin/env bash\necho "$*" >> "$STUB_STATE.chown"\n')
+    sudo = {"STUB_ID_U": "0", "SUDO_UID": "12345", "SUDO_GID": "23456"}
+    parent = tmp_path / "sicherungen"
+    parent.mkdir()
+    parent.chmod(0o755)
+    rc, screen = _backup_at_terminal(machine, tmp_path, str(parent / "neu"), answer="n\n", **sudo)
+    assert rc == 6, screen
+    result = backup_env("backup.sh", str(parent / "neu"), STUB_BACKUP_KEY="0123456789abcdef", **sudo)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "-h 12345:23456 ." in Path(str(machine.state_file) + ".chown").read_text(encoding="utf-8").splitlines()
+
+
+@needs_bash
+@needs_terminal
+def test_backup_after_a_no_removes_only_the_folder_it_created(machine, tmp_path):
+    # Zwischen Prüfen und Löschen tauscht jemand einen Ordner weiter oben im Pfad aus. Die rmdir-Attrappe spielt das nach:
+    # Gelöscht werden darf dann nur der eben angelegte Ordner, kein gleichnamiger leerer an anderer Stelle.
+    _up(machine)
+    own, foreign, way = tmp_path / "eigen", tmp_path / "fremd", tmp_path / "weg"
+    own.mkdir()
+    (foreign / "neu").mkdir(parents=True)
+    way.symlink_to(own)
+    _wrap(machine, "rmdir", 'case "${!#}" in */neu) ln -sfn "$STUB_FOREIGN" "$STUB_WAY" ;; esac')
+    rc, screen = _backup_at_terminal(
+        machine, tmp_path, str(way / "neu"), answer="n\n", STUB_FOREIGN=str(foreign), STUB_WAY=str(way),
+    )
+    assert rc == 6, screen
+    assert (foreign / "neu").is_dir(), "ein fremder leerer Ordner ist weg"
+    assert not (own / "neu").exists(), "der eben angelegte Zielordner ist wieder weg"
+
+
+@needs_bash
+@needs_terminal
+def test_backup_question_left_open_counts_as_no(machine, tmp_path, monkeypatch):
+    _up(machine)
+    copy = _script_copy
+
+    def impatient(folder: Path, name: str) -> Path:
+        script = copy(folder, name)
+        text = script.read_text(encoding="utf-8")
+        assert text.count("read -r -t 300 ") == 1
+        script.write_text(text.replace("read -r -t 300 ", "read -r -t 1 "), encoding="utf-8")
+        return script
+
+    monkeypatch.setattr(sys.modules[__name__], "_script_copy", impatient)
+    out = tmp_path / "sicherungen"
+    rc, screen = _backup_at_terminal(machine, tmp_path, str(out), answer="")
+    assert rc == 6 and "nichts gesichert und nichts angehalten" in screen, screen
+    _assert_nothing_backed_up(machine, out)
+
+
+@needs_bash
+def test_backup_at_a_terminal_that_cannot_be_asked_changes_nothing(machine, tmp_path):
+    # Wie bei `su - <Benutzer> -c`: Die Eingabe ist ein Terminal, aber /dev/tty lässt sich nicht öffnen. Python führt die
+    # Sitzung, weil Bash sich das freie Terminal beim Start selbst zum Steuerterminal machen würde.
+    _up(machine)
+    out = tmp_path / "sicherungen"
+    leader = [sys.executable, "-c", "import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:]))"]
+    master, slave = os.openpty()
+    try:
+        result = subprocess.run(
+            [*leader, "bash", str(_script_copy(tmp_path, "backup.sh")), str(out)], env=machine.env(), stdin=slave,
+            start_new_session=True, capture_output=True, text=True, timeout=60, check=False,
+        )
+    finally:
+        os.close(slave)
+        os.close(master)
+    assert result.returncode == 6 and "--unverschluesselt" in result.stderr, result.stdout + result.stderr
+    _assert_nothing_backed_up(machine, out)
+
+
+@needs_bash
+@needs_terminal
+@pytest.mark.parametrize("args", [
+    ("--unverschluesselt", "ziel"), ("ziel", "--unverschluesselt"), ("--unverschluesselt",),
+], ids=["vor-dem-ziel", "nach-dem-ziel", "ohne-ziel"])
+def test_backup_switch_skips_the_question_but_not_the_warning(machine, tmp_path, args):
+    _up(machine)
+    rc, screen = _backup_at_terminal(machine, tmp_path, *args)
+    assert rc == 0 and UNENCRYPTED_QUESTION not in screen, screen
+    assert screen.count("NICHT verschluesselt") == 2
+    folder = tmp_path / "skript-kopie"
+    (backup,) = (folder / "ziel" if "ziel" in args else folder).glob("nodvard-deck-backup-*")
+    assert tarfile.is_tarfile(backup)
+
+
+@needs_bash
+@needs_terminal
+@pytest.mark.parametrize("args", [(), ("--unverschluesselt",)], ids=["ohne-schalter", "mit-schalter"])
+def test_backup_at_a_terminal_with_a_key_stays_encrypted_and_never_asks(machine, tmp_path, args):
+    _up(machine)
+    out = tmp_path / "sicherungen"
+    rc, screen = _backup_at_terminal(machine, tmp_path, *args, str(out), STUB_BACKUP_KEY="0123456789abcdef")
+    assert rc == 0 and UNENCRYPTED_QUESTION not in screen and "WARNUNG" not in screen, screen
+    (backup,) = _backups_in(out)
+    assert backup.suffix == ".ndbak" and not any("--entrypoint tar" in c for c in machine.calls)
+
+
+@needs_bash
+@needs_terminal
+def test_backup_with_redirected_input_does_not_wait_at_the_terminal(machine, tmp_path):
+    _up(machine)
+    out = tmp_path / "sicherungen"
+    rc, screen = _backup_at_terminal(machine, tmp_path, str(out), redirect="< /dev/null")
+    assert rc == 0 and UNENCRYPTED_QUESTION not in screen, screen
+    assert screen.count("NICHT verschluesselt") == 2 and len(_backups_in(out)) == 1
+
+
+@needs_bash
+@pytest.mark.parametrize("args", [(), ("--unverschluesselt",)], ids=["ohne-schalter", "mit-schalter"])
+def test_backup_from_cron_writes_the_file_and_warns_without_a_question(machine, tmp_path, args):
+    _up(machine)
+    out = tmp_path / "sicherungen"
+    result = subprocess.run(
+        ["bash", str(_script_copy(tmp_path, "backup.sh")), *args, str(out)], env=machine.env(), stdin=subprocess.DEVNULL,
+        start_new_session=True, capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    (backup,) = _backups_in(out)
+    assert result.stdout == (
+        "Stoppe den nodvard-deck-Dienst (fuer eine konsistente Kopie) ...\n"
+        f"Sichere /app/data nach {backup} ...\n"
+        f"Fertig: {backup}\n"
+        "Starte den nodvard-deck-Dienst wieder ...\n"
+    )
+    assert result.stderr == 2 * (
+        "WARNUNG: Diese Sicherung ist NICHT verschluesselt. In Nodvard Deck ist kein Sicherungsschluessel eingerichtet. "
+        "Sie enthaelt den Master-Key: Wer die Datei hat, kann alle gespeicherten Zugangsdaten entschluesseln. Bewahre sie "
+        "wie ein Passwort auf. Mit einem Sicherungsschluessel (Einstellungen -> Sicherung) verschluesselt backup.sh automatisch.\n"
+    )
+
+
+@needs_bash
+@pytest.mark.parametrize("switch", ["--unverschlüsselt", "-unverschluesselt", "--help"])
+def test_backup_refuses_an_unknown_switch_instead_of_using_it_as_a_folder(machine, backup_env, tmp_path, switch):
+    _up(machine)
+    out = tmp_path / "sicherungen"
+    result = backup_env("backup.sh", switch, str(out))
+    assert result.returncode == 1 and "Fertig" not in result.stdout, result.stdout + result.stderr
+    assert switch in result.stderr and "./backup.sh [--unverschluesselt] [zielverzeichnis]" in result.stderr
+    assert not any(_is_run_call(c) for c in machine.calls)
+    assert not out.exists() and not (tmp_path / "skript-kopie" / switch).exists()
+
+
 @needs_bash
 @pytest.mark.parametrize("fault", ["STUB_NDBAK_FAILS_HALFWAY", "STUB_NDBAK_NOISE"])
 def test_encrypted_backup_that_goes_wrong_leaves_no_file_and_starts_the_service(machine, backup_env, tmp_path, fault):

@@ -1517,6 +1517,48 @@ async def test_create_host_rejects_invalid_names(client, name):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "value",
+    [
+        " ", "\t", "\n", "\u200b", " \u202e\u2800\t", "\x00", "\u115f\u1160\u3164\uffa0",
+        "\u034f", "\u17b4", "\u180b", "\u2065", "\ufe0f", "\ufff8", "\U000e0000", "\U000e0fff",
+    ],
+)
+async def test_host_rejects_invisible_display_name(client, value):
+    headers = _auth_header(await _bootstrap_owner(client))
+    data = {"name": "nas", "address": "10.0.0.6", "display_name": value}
+    resp = await client.post("/api/v1/hosts", json=data, headers=headers)
+    assert resp.status_code == 422, resp.text
+    assert "Anzeigename" in _error_text(resp) and "sichtbares Zeichen" in _error_text(resp)
+
+    created = await client.post("/api/v1/hosts", json={**data, "display_name": "NAS"}, headers=headers)
+    assert created.status_code == 201, created.text
+    url = f"/api/v1/hosts/{created.json()['id']}"
+    resp = await client.patch(url, json={"display_name": value}, headers=headers)
+    assert resp.status_code == 422, resp.text
+    assert "Anzeigename" in _error_text(resp) and "sichtbares Zeichen" in _error_text(resp)
+    assert (await client.get(url, headers=headers)).json()["display_name"] == "NAS"
+
+
+@pytest.mark.asyncio
+async def test_host_empty_display_name_defaults_only_on_create(client):
+    headers = _auth_header(await _bootstrap_owner(client))
+    resp = await client.post(
+        "/api/v1/hosts", json={"name": "NAS", "address": "10.0.0.6", "display_name": ""}, headers=headers
+    )
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["display_name"] == "nas"
+    url = f"/api/v1/hosts/{resp.json()['id']}"
+    resp = await client.patch(url, json={"display_name": ""}, headers=headers)
+    assert resp.status_code == 422, resp.text
+    assert (await client.get(url, headers=headers)).json()["display_name"] == "nas"
+    for changes in ({}, {"display_name": None}):
+        resp = await client.patch(url, json=changes, headers=headers)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["display_name"] == "nas"
+
+
+@pytest.mark.asyncio
 async def test_create_host_normalises_the_name_and_address(client):
     token = await _bootstrap_owner(client)
     resp = await client.post(

@@ -1577,8 +1577,19 @@ describe("statusText (Docker-Status auf Deutsch)", () => {
     ["Restarting (1) 5 seconds ago", "Startet neu (Code 1), zuletzt vor 5 Sekunden"],
     ["Created", "Angelegt, noch nicht gestartet"],
     ["Paused", "Pausiert"],
+    ["Keine Antwort innerhalb des Zeitlimits. Prüfe, ob der Server läuft und erreichbar ist.", "Keine Antwort innerhalb des Zeitlimits. Prüfe, ob der Server läuft und erreichbar ist."],
+    ["Die Abfrage der Container wurde abgebrochen. Lade die Liste erneut.", "Die Abfrage der Container wurde abgebrochen. Lade die Liste erneut."],
   ])("%s", (raw, expected) => {
     expect(statusText(raw)).toBe(expected);
+  });
+
+  it("zeigt die Meldungen des Servers auch im englischen Profil unverändert", () => {
+    window.__nodvardDeck.locale = "en";
+    for (const message of [
+      "Keine Antwort innerhalb des Zeitlimits. Prüfe, ob der Server läuft und erreichbar ist.",
+      "Die Abfrage der Container wurde abgebrochen. Lade die Liste erneut.",
+      "Die Abfrage kam vor Ablauf des Zeitlimits nicht an die Reihe. Lade die Liste erneut.",
+    ]) expect(statusText(message)).toBe(message);
   });
 
   it("was nicht passt, bleibt wie es ist (z. B. die Meldung eines nicht erreichbaren Servers)", () => {

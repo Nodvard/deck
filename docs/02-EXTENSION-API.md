@@ -103,9 +103,10 @@ hat, nimmt den neuen Namen.
 `nodvard-sdk` (Importname `nodvard_sdk`), die Entry-Point-Gruppe `nodvard_deck.extensions`. Den alten
 Importnamen `lattice_sdk` (samt `LatticeExtension` und `LatticeError`), das alte Kern-Paket `lattice`
 und die alte Gruppe `lattice.extensions` gibt es seit 0.12 nicht mehr: Eine Erweiterung, die sie noch
-nutzt, wird nicht geladen, und die Erweiterungsliste nennt den Grund und den neuen Namen. Wer in seiner
-`pyproject.toml` `lattice-sdk` als Abhängigkeit einträgt, stellt sie auf `nodvard-sdk` um (oder lässt
-sie weg: das SDK bringt der Kern ohnehin mit).
+nutzt, wird nicht geladen, und die Erweiterungsliste nennt den Grund und den neuen Namen. Trag das SDK
+nicht als Abhängigkeit in deine `pyproject.toml` ein, auch nicht unter dem alten Namen `lattice-sdk`:
+Deck bringt es mit. Zum Entwickeln installierst du es aus dem Quellbaum der Deck-Version, für die dein
+Modul gedacht ist: `pip install ./sdk/python`.
 
 **`category` und `sort_order` (optional):** Der Einrichtungsassistent zeigt die installierten Module
 als Kacheln, gruppiert nach `category` (bekannt: `servers`, `security`, `tools`, `connections`,

@@ -12,7 +12,7 @@ let patchFails: boolean;
 function installFetch() {
   patches = [];
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input).replace("/api/v1", "");
+    const url = String(input).replace(/^\/api\/v1(?=\/|$)/, "");
     const method = init?.method ?? "GET";
     if (url === "/me/preferences" && method === "GET") return new Response(JSON.stringify(preferences));
     if (url === "/me/preferences" && method === "PATCH") {

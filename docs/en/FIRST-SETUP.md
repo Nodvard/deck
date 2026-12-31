@@ -1388,7 +1388,8 @@ Proxmox backups" on, step 3 below is not needed. By hand:
 4. After 5 minutes at the latest, nodes, VMs and containers are there. VMs without a guest agent get the Proxmox
    address as a placeholder – enter the correct IP under Settings → Servers & access
    („Einstellungen → Server & Zugänge“) ([3.1](#31-create-a-server)).
-5. The modules also raise an alert on their own when a storage is almost full (Proxmox VE, from 90 %, adjustable) and
+5. The modules also raise an alert on their own when a storage is almost full (Proxmox VE, at 90 % or more with less
+   than 100 GB free, or always at 98 % or more, then critical) and
    when the last successful backup of a VM is older than 3 days (Backups, adjustable, at least 2 days); both under
    "Configure" („Konfigurieren“) of the module. If the backup job of a VM runs less often (for example only on
    Saturdays), the gap between its runs applies automatically when it is longer; 6 hours of slack are added, and

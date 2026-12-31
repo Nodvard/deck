@@ -236,6 +236,7 @@ class JellyfinClient:
         followups_running = 0
         reply_budget = _MEDIA_RESPONSE_BYTES + 1
         batches: dict[int, list[RawLatest]] = {}
+        item_pages: dict[int, list[RawLatest]] = {}
         errors: list[JellyfinError] = []
         targets: list[str | None] = [None]
         library_count = 1
@@ -287,7 +288,8 @@ class JellyfinClient:
                         return
 
                     page, full = await self._latest_via_items(parent_id, start, limit, budget)
-                    entries = batches.setdefault(index, [])
+                    # Ältere Titel aus /Items/Latest können noch ungelesene Filme verdecken.
+                    entries = item_pages.setdefault(index, [])
                     entries.extend(page)
                     if not full or len(merge_latest([entries], limit=MAX_LATEST)) == MAX_LATEST:
                         return
@@ -339,6 +341,8 @@ class JellyfinClient:
         rejected = next((error for error in errors if isinstance(error, AuthFailed)), None)
         if rejected is not None:
             return None, rejected
+        for index, entries in item_pages.items():
+            batches.setdefault(index, []).extend(entries)
         error = errors[0] if errors else None
         if library_count > MAX_LIBRARIES:
             limit_note = f"Deck prüft höchstens {MAX_LIBRARIES} Bibliotheken pro Jellyfin-Server."

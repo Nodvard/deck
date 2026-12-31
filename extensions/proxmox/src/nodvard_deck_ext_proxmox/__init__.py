@@ -195,6 +195,7 @@ class Extension(NodvardExtension):
                         },
                     },
                     "storage_warn_percent": {"type": "integer", "minimum": 50, "maximum": 99, "default": 90},
+                    "storage_warn_free_gb": {"type": "integer", "minimum": 0, "maximum": 100000, "default": 100},
                     "storage_skip": {"type": "array", "items": {"type": "string"}},
                     "disk_temp_warn_c": {"type": "integer", "minimum": 40, "maximum": 95},
                 },

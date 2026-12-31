@@ -64,7 +64,15 @@
       "minimum": 50,
       "maximum": 99,
       "title": "Warnung ab Plattenbelegung (%)",
-      "description": "Ab dieser Belegung kommt die Meldung, z. B. „Speicher fast voll: /var auf server1 bei 91 %“. Wichtig etwa für Server, deren Platte sich schnell füllt (Datenbanken, Downloads, Sicherungen)."
+      "description": "Deck warnt ab dieser Belegung, wenn zugleich weniger als die eingestellte Reserve frei ist. Fehlt der freie Platz in der Messung, zählt nur die Belegung. Ab 98 % warnt Deck immer."
+    },
+    "warn_disk_free_gb": {
+      "type": "integer",
+      "default": 100,
+      "minimum": 0,
+      "maximum": 100000,
+      "title": "Nur warnen, wenn weniger frei ist als (GB)",
+      "description": "Bei 0 zählt nur die Belegung. Unter 98 % Belegung gibt Deck Entwarnung, wenn die Belegung mindestens 5 Prozentpunkte unter der Grenze liegt oder mindestens 10 % mehr Platz frei ist als hier eingestellt."
     },
     "warn_temp_enabled": {
       "type": "boolean",
@@ -99,7 +107,7 @@
       "enum": [5, 6, 10, 12, 15, 20, 30],
       "x-enum-labels": {"5": "alle 5 Minuten", "6": "alle 6 Minuten", "10": "alle 10 Minuten", "12": "alle 12 Minuten", "15": "alle 15 Minuten", "20": "alle 20 Minuten", "30": "alle 30 Minuten"},
       "title": "Prüfabstand (Minuten)",
-      "description": "Wie oft Messwerte, Platten und Temperaturen geprüft werden. Ein Alarm kommt frühestens nach seiner Mindestdauer bei einer Prüfung. Kurze Spitzen zwischen den Prüfungen sind nicht erkennbar. Ein anhaltendes Problem erinnert nach 24 Stunden. Platten und Temperaturen geben Entwarnung, wenn der Wert mindestens 5 unter der Grenze liegt."
+      "description": "Wie oft Messwerte, Platten und Temperaturen geprüft werden. Ein Alarm kommt frühestens nach seiner Mindestdauer bei einer Prüfung. Kurze Spitzen zwischen den Prüfungen sind nicht erkennbar. Ein anhaltendes Problem erinnert nach 24 Stunden. Bei Temperaturen gibt Deck 5 °C unter der Grenze Entwarnung. Bei Platten gilt unter 98 % Belegung ein Abstand von 5 Prozentpunkten oder mindestens 10 % mehr freier Platz als die Reserve."
     },
     "warn_skip_hosts": {
       "type": "array",

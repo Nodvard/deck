@@ -48,6 +48,8 @@ ZFS_FORGET_SECONDS = 7 * 86400
 
 PAGE_PATH = "/ext/proxmox/nodes"
 STORAGE_WARN_DEFAULT = 90
+STORAGE_FREE_DEFAULT = 100
+GB = 1024**3
 STORAGE_WARN_MIN = 50
 STORAGE_WARN_MAX = 99
 STORAGE_CRITICAL = 98  # ab hier "kritisch" statt "Warnung"
@@ -256,11 +258,24 @@ def _pool_reading(pool: dict[str, Any]) -> tuple[int, float, float] | None:
     return _whole(100.0 * used / total), used, total
 
 
+def _pool_free(pool: dict[str, Any], total: float) -> float | None:
+    try:
+        free = float(pool.get("avail"))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return free if 0 <= free <= total else None
+
+
 def _pool_alert(
-    name: str, where: str, percent: int, used: float, total: float, warn: int
+    name: str, where: str, percent: int, used: float, total: float, free: float | None, limit: str, reserve: int,
 ) -> tuple[Severity, str, str]:
-    free = format_bytes(max(total - used, 0))
-    detail = f"{format_bytes(used)} von {format_bytes(total)} belegt, noch {free} frei. Warnung ab {warn} %."
+    detail = f"{format_bytes(used)} von {format_bytes(total)} belegt"
+    if free is not None:
+        space = format_bytes(free)
+        if free < reserve * GB and space in (f"{reserve} GB", format_bytes(reserve * GB)):
+            space = f"< {reserve} GB"
+        detail += f", noch {space} frei"
+    detail += f". {limit}."
     if percent >= STORAGE_CRITICAL:
         return (
             Severity.CRITICAL, f"Speicher {name} {where} kritisch voll: {percent} %",
@@ -277,6 +292,7 @@ async def run_watch(ctx: "ExtensionContext") -> dict[str, int]:
     state = AlertState(Path(str(ctx.data_dir)) / "watch-state.json")
     settings = await ctx.settings.get()
     storage_warn = _setting_int(settings.get("storage_warn_percent"), STORAGE_WARN_DEFAULT, STORAGE_WARN_MIN, STORAGE_WARN_MAX)
+    reserve = _setting_int(settings.get("storage_warn_free_gb"), STORAGE_FREE_DEFAULT, 0, 100000)
     storage_skip = _skip_names(settings.get("storage_skip"))
     temp_setting = temperature_setting(settings.get("disk_temp_warn_c"))
     now = _now()
@@ -287,6 +303,7 @@ async def run_watch(ctx: "ExtensionContext") -> dict[str, int]:
     async def handle(
         key: str, bad: bool, threshold: int, alert: tuple[Severity, str, str], ok_title: str, host_id: str | None,
         late_body: str | None = None, ok_note: str | None = None, path: str | None = None,
+        *, late_warning: bool = True,
     ) -> None:
         """Verbucht eine Prüfung und meldet den Wechsel. Fällt eine Meldung in ein Wartungsfenster, ist sie stumm (nur im
         Verlauf) und kommt nach dem Fenster einmal hörbar nach, wenn der Zustand noch besteht. `late_body`: Text dafür,
@@ -311,7 +328,7 @@ async def run_watch(ctx: "ExtensionContext") -> dict[str, int]:
                 # damit der Alarm nicht offen bleibt.
                 state.set_ok_pending(key, scope)
             sent += 1
-        elif bad and was_muted and not await _still_silenced(ctx, state.muted_host(key) or host_id):
+        elif bad and late_warning and was_muted and not await _still_silenced(ctx, state.muted_host(key) or host_id):
             # Im Wartungsfenster nur still gemeldet, Fenster vorbei, Zustand noch da: jetzt einmal hörbar. Fällt auch das in
             # ein Fenster, bleibt es "stumm".
             state.set_muted(key, await _send(
@@ -328,22 +345,34 @@ async def run_watch(ctx: "ExtensionContext") -> dict[str, int]:
 
     async def check_pool(
         conn_name: str, node_name: str, node_host_id: str | None, key: str, name: str, shared: bool,
-        reading: tuple[int, float, float],
+        reading: tuple[int, float, float], free: float | None,
     ) -> None:
         percent, used, total = reading
         where = f"(geteilt, {conn_name})" if shared else f"auf {node_name}"
-        # Einmal gemeldet, gilt der Speicher erst als in Ordnung, wenn er STORAGE_HYSTERESIS Punkte unter der Schwelle liegt
-        # (sonst Meldungsflut um die Grenze). Dazwischen bleibt er "schlecht", ohne neue Meldung.
         was_alerted = state.alerted(key)
-        bad = percent >= storage_warn or (was_alerted and percent > storage_warn - STORAGE_HYSTERESIS)
+        check_free = reserve > 0 and free is not None
+        warning = percent >= storage_warn and (not check_free or free < reserve * GB)
+        recovered = percent <= storage_warn - STORAGE_HYSTERESIS
+        limit = f"Warnung ab {storage_warn} %"
+        if check_free:
+            limit += f" und unter {reserve} GB frei"
+            recovered |= free * 10 >= reserve * GB * 11
+        if check_free or storage_warn > STORAGE_CRITICAL:
+            limit += f". Ab {STORAGE_CRITICAL} % immer"
+        warning |= percent >= STORAGE_CRITICAL
+        bad = warning or (was_alerted and not recovered)
         was_critical = state.critical(key)
         critical = percent >= STORAGE_CRITICAL or (was_critical and percent > STORAGE_CRITICAL - STORAGE_HYSTERESIS)
-        if was_alerted and critical and not was_critical:
+        if was_alerted and bad and critical and not was_critical:
             state.rearm(key, STORAGE_STREAK)  # schon gemeldet, jetzt kritisch: noch einmal, diesmal als "kritisch"
+        if check_free and free >= reserve * GB:
+            ok_note = f"Wieder {format_bytes(free)} frei."
+        else:
+            ok_note = f"Nur noch zu {percent} % belegt ({limit})."
         await handle(
-            key, bad, STORAGE_STREAK, _pool_alert(name, where, percent, used, total, storage_warn),
+            key, bad, STORAGE_STREAK, _pool_alert(name, where, percent, used, total, free, limit, reserve),
             f"Speicher {name} {where} wieder im grünen Bereich: {percent} %", node_host_id,
-            ok_note=f"Nur noch zu {percent} % belegt (Warnung ab {storage_warn} %).",
+            ok_note=ok_note, late_warning=warning,
             path=f"{PAGE_PATH}?tab=storage&host={node_host_id}" if node_host_id else f"{PAGE_PATH}?tab=storage",
         )
         state.set_critical(key, critical)
@@ -470,7 +499,7 @@ async def run_watch(ctx: "ExtensionContext") -> dict[str, int]:
                     continue
                 if shared:
                     shared_done.add(pool_key)  # derselbe Speicher steht bei jedem Knoten, nur einmal zählen
-                await check_pool(conn_name, node_name, node_host_id, pool_key, name, shared, reading)
+                await check_pool(conn_name, node_name, node_host_id, pool_key, name, shared, reading, _pool_free(pool, reading[2]))
             try:
                 disks = await collect_disks(connector, conn_name, node_name, temp_setting)
             except ProxmoxApiError:

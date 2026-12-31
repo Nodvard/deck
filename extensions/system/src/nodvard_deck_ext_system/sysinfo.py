@@ -224,18 +224,39 @@ def important_disks(disks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(best.values(), key=lambda disk: disk["mount"])
 
 
-def parse_disks(lines: list[str]) -> list[dict[str, Any]]:
+def _block_bytes(text: str) -> int | None:
+    if len(text) > 20 or not _ascii_digits(text):
+        return None
+    blocks = int(text)
+    if blocks >= 2**64:
+        return None
+    return blocks * _KB
+
+
+def parse_disks(lines: list[str], *, allow_unknown_free: bool = False) -> list[dict[str, Any]]:
     """Zeilen von `df -P -T` (ohne Kopfzeile) -> Dateisysteme mit Belegung und Ton."""
     disks = []
     for line in lines:
         parts = line.split()
         # `df -P -T`: Gerät, Typ, Größe, belegt, frei, Prozent, Einhängepunkt (in 1K-Blöcken)
-        if len(parts) < 7 or not all(_ascii_digits(parts[i]) for i in (2, 3, 4)):
+        if len(parts) < 7:
             continue
         if is_pve_config_fs(parts[1], " ".join(parts[6:])):
             continue
-        size, used, avail = (int(parts[i]) * _KB for i in (2, 3, 4))
-        percent = round(100.0 * used / (used + avail), 1) if used + avail else 0.0
+        size, used, avail = map(_block_bytes, parts[2:5])
+        if size is None or used is None:
+            continue
+        if avail is not None:
+            percent = round(100.0 * used / (used + avail), 1) if used + avail else 0.0
+        elif allow_unknown_free and parts[4] == "-" and parts[5].endswith("%"):
+            raw = parts[5][:-1]
+            if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", raw):
+                continue
+            percent = float(raw)
+            if percent > 100:
+                continue
+        else:
+            continue
         disks.append({
             "device": parts[0], "fstype": parts[1], "mount": " ".join(parts[6:]),
             "size": size, "used": used, "available": avail, "percent": percent, "tone": _disk_tone(percent),

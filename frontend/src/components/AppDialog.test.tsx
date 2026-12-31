@@ -16,7 +16,7 @@ function installFetch() {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const call: Call = {
       method: init?.method ?? "GET",
-      url: String(input).replace("/api/v1", ""),
+      url: String(input).replace(/^\/api\/v1(?=\/|$)/, ""),
       body: typeof init?.body === "string" ? JSON.parse(init.body) : null,
     };
     calls.push(call);

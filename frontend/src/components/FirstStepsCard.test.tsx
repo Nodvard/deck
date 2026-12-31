@@ -41,7 +41,7 @@ function json(body: unknown, status = 200) {
 
 function installFetch() {
   fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input).replace("/api/v1", "");
+    const url = String(input).replace(/^\/api\/v1(?=\/|$)/, "");
     const method = init?.method ?? "GET";
     if (world.failing.some((f) => url.startsWith(f))) return json({ detail: "kaputt" }, 500);
     if (url === "/demo" && method === "GET") {

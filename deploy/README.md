@@ -371,7 +371,7 @@ Der Dienst heißt in Compose `nodvard-deck`. Für einen Stand von vor 0.6 (Conta
 
 ```bash
 cd deploy
-./backup.sh [zielverzeichnis]              # nodvard-deck-backup-<timestamp>.ndbak (mit Sicherungsschlüssel) oder .tar.gz
+./backup.sh [--unverschluesselt] [zielverzeichnis]    # nodvard-deck-backup-<timestamp>.ndbak (mit Sicherungsschlüssel) oder .tar.gz
 ./restore.sh /pfad/zu/nodvard-deck-backup-*.ndbak     # fragt Sicherungspasswort oder Wiederherstellungsschlüssel ab
 ./restore.sh /pfad/zu/nodvard-deck-backup-*.tar.gz    # auch ältere lattice-backup-*.tar.gz
 ```
@@ -388,6 +388,13 @@ kann alle gespeicherten Zugangsdaten entschlüsseln. Bewahre es auf wie ein Pass
 unverschlüsselte Mails), oder richte den Sicherungsschlüssel ein. Lässt sich gar nicht feststellen, ob es einen Schlüssel
 gibt (Datenbank unlesbar), bricht `backup.sh` ab, bevor es etwas anhält. Bei Erfolg steht in der Ausgabe die Zeile
 `Fertig: <Pfad der Sicherung>`.
+
+**Rückfrage ohne Schlüssel:** Am Terminal schreibt `backup.sh` eine unverschlüsselte Sicherung nur nach deinem Ja auf
+„Trotzdem unverschlüsselt sichern? [j/N]“. Bei jeder anderen Antwort endet es mit Exit-Code 6, bevor es etwas anhält
+oder eine Sicherung schreibt. Besser legst du einmal ein Sicherungspasswort fest (Einstellungen → System → Sicherung):
+Damit richtest du den Schlüssel ein, und das Skript verschlüsselt von selbst, auch per cron. Der Schalter
+`--unverschluesselt` überspringt nur die Frage; gibt es einen Schlüssel, bleibt die Sicherung verschlüsselt. Ohne
+Terminal, etwa per cron, fragt das Skript nicht und sichert mit der Warnung, damit keine Sicherung ausfällt.
 
 Liegt noch ein Stand von vor 0.6 auf dem Rechner (`deploy-lattice-1` läuft, oder `nodvard-deck:latest` fehlt), brechen
 beide Skripte ab, bevor sie etwas anlegen oder anhalten (siehe [Stand von vor 0.6](#stand-von-vor-06)).

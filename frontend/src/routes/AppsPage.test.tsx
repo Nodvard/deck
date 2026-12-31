@@ -40,7 +40,7 @@ const SUGGESTIONS = {
 function installFetch() {
   calls = [];
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input).replace("/api/v1", "");
+    const url = String(input).replace(/^\/api\/v1(?=\/|$)/, "");
     calls.push({ method: init?.method ?? "GET", url, body: typeof init?.body === "string" ? JSON.parse(init.body) : null });
     if (url.startsWith("/overview")) return new Response(JSON.stringify({ apps: APPS, services: [], services_running: 0, backups: null, pending_actions: 0, unread_notifications: 0, attention: [], errors: [], generated_at: 0 }), { status: 200 });
     if (url.startsWith("/hosts")) return new Response("[]", { status: 200 });

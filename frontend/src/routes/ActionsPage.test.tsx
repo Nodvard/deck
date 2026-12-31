@@ -1415,7 +1415,7 @@ describe("ActionsPage", () => {
         }
         if (url.includes("/api/v1/actions") && method === "GET") return new Response(JSON.stringify(ROWS), { status: 200 });
         if (method === "POST") {
-          calls.push(url.replace("/api/v1", ""));
+          calls.push(url.replace(/^\/api\/v1(?=\/|$)/, ""));
           const m = /\/actions\/(b\d)\/approve\?wait=0$/.exec(url);
           if (m) return approve[m[1]!]!();
           const d = /\/actions\/(b\d)\/dismiss$/.exec(url);
@@ -1705,7 +1705,7 @@ describe("ActionsPage", () => {
         const method = init?.method ?? "GET";
         if (url.includes("/api/v1/hosts")) return new Response(JSON.stringify(HOSTS), { status: 200 });
         if (method === "POST") {
-          calls.push(url.replace("/api/v1", ""));
+          calls.push(url.replace(/^\/api\/v1(?=\/|$)/, ""));
           return new Response(JSON.stringify({ ...rows[0], status: "succeeded" }), { status: 200 });
         }
         return new Response(JSON.stringify(rows), { status: 200 });
@@ -1816,6 +1816,86 @@ describe("ActionsPage", () => {
       expect(entries).toEqual(shown.map((name) => `vm.shutdown auf ${name}:\nKeine weiteren Angaben`));
       expect(screen.getByText("nas (srv-2)", { selector: "td" })).toBeInTheDocument();
       expect(screen.getByText("nas (srv-3)", { selector: "td" })).toBeInTheDocument();
+    });
+
+    it("unterscheidet NAS mit Kurzname storage vom Anzeigenamen NAS (storage)", async () => {
+      const hosts = [
+        { id: "h1", name: "storage", display_name: "NAS" },
+        { id: "h2", name: "backup", display_name: "NAS" },
+        { id: "h3", name: "archive", display_name: "NAS (storage)" },
+      ];
+      const rows = hosts.map(({ id }) => ({ ...ROWS[0]!, id: `a-${id}`, host_id: id, action_type: "vm.shutdown", payload: {} }));
+      const { text, entries } = await openDetails(rows, hosts);
+
+      const shown = ["NAS (storage)", "NAS (backup)", "NAS (storage) (archive)"];
+      const cells = document.querySelectorAll('td[data-label="Server"]');
+      expect([...cells].map((cell) => cell.textContent)).toEqual(shown);
+      expect(text).toContain(`; Server: ${shown.join(", ")})`);
+      expect(entries).toEqual(shown.map((name) => `vm.shutdown auf ${name}:\nKeine weiteren Angaben`));
+    });
+
+    it("verwendet bei leeren Anzeigenamen den Kurznamen vor dem Vergleich", async () => {
+      const hosts = [
+        { id: "h1", name: "nas", display_name: "" },
+        { id: "h2", name: "backup", display_name: "nas" },
+        { id: "h3", name: "web", display_name: "   " },
+      ];
+      const rows = hosts.map(({ id }) => ({ ...ROWS[0]!, id: `a-${id}`, host_id: id, action_type: "vm.shutdown", payload: {} }));
+      const { text, entries } = await openDetails(rows, hosts);
+
+      const shown = ["nas (nas)", "nas (backup)", "web"];
+      const cells = document.querySelectorAll('td[data-label="Server"]');
+      expect([...cells].map((cell) => cell.textContent)).toEqual(shown);
+      expect(text).toContain(`; Server: ${shown.join(", ")})`);
+      expect(entries).toEqual(shown.map((name) => `vm.shutdown auf ${name}:\nKeine weiteren Angaben`));
+    });
+
+    it.each([
+      {
+        fall: "unsichtbares Zeichen im Kurznamen",
+        names: ["proxmox-lab-vm-100", "proxmox-lab-vm-100\u200B"],
+        display: ["NAS", "NAS"],
+        shown: ["NAS (proxmox-lab-vm-100)", "NAS (proxmox-lab-vm-100⟦U+200B⟧)"],
+      },
+      {
+        fall: "gleiche Darstellung von Zeichen und Marke",
+        names: ["vm-100\u200B", "vm-100⟦U+200B⟧"],
+        display: ["NAS", "NAS"],
+        shown: ["NAS (vm-100⟦U+200B⟧) [h1]", "NAS (vm-100⟦U+200B⟧) [h2]"],
+      },
+      {
+        fall: "nur unsichtbare Zeichen im Anzeigenamen",
+        names: ["nas", "backup"],
+        display: ["\u200B", "nas"],
+        shown: ["nas (nas)", "nas (backup)"],
+      },
+      {
+        fall: "nur einem unsichtbaren Kombinationszeichen",
+        names: ["nas", "backup"],
+        display: ["\u034F", "nas"],
+        shown: ["nas (nas)", "nas (backup)"],
+      },
+      {
+        fall: "einem zusätzlichen Variationszeichen",
+        names: ["nas", "backup"],
+        display: ["NAS", "NAS\uFE0F"],
+        shown: ["NAS (nas)", "NAS\uFE0F (backup)"],
+      },
+      {
+        fall: "zusammengesetzten und zerlegten Umlauten",
+        names: ["pc", "backup"],
+        display: ["Büro", "Bu\u0308ro"],
+        shown: ["Büro (pc)", "Bu\u0308ro (backup)"],
+      },
+    ])("unterscheidet Server bei $fall", async ({ names, display, shown }) => {
+      const hosts = names.map((name, i) => ({ id: `h${i + 1}`, name, display_name: display[i] }));
+      const rows = hosts.map(({ id }) => ({ ...ROWS[0]!, id: `a-${id}`, host_id: id, action_type: "vm.shutdown", payload: {} }));
+      const { text, entries } = await openDetails(rows, hosts);
+
+      const cells = document.querySelectorAll('td[data-label="Server"]');
+      expect([...cells].map((cell) => cell.textContent)).toEqual(shown);
+      expect(text).toContain(`; Server: ${shown.join(", ")})`);
+      expect(entries).toEqual(shown.map((name) => `vm.shutdown auf ${name}:\nKeine weiteren Angaben`));
     });
 
     it("behauptet bei ausgeblendeten Angaben nicht, es gebe keine", async () => {

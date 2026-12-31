@@ -33,6 +33,9 @@ PAGE_PATH = "/ext/system/system"
 STATE_FILE = "warnung-state.json"
 
 DEFAULT_DISK_PERCENT = 85
+DEFAULT_DISK_FREE_GB = 100
+DISK_CRITICAL = 98
+GB = 1024**3
 DEFAULT_TEMP_C = 75
 DEFAULT_INTERVAL_MIN = 10
 HYSTERESIS = 5  # Prozentpunkte bzw. Grad, die der Wert wieder darunter liegen muss
@@ -79,7 +82,7 @@ def _plausible(celsius: float) -> bool:
 def parse_warn_output(text: str, *, host: Any = None) -> dict[str, Any]:
     """Ausgabe von `WARN_SCRIPT` als {"complete", "disks", "temps"}; fehlende oder unsinnige Werte fallen weg."""
     s = _sections(text)
-    disks = important_disks(parse_disks(s.get("disks", [])))
+    disks = important_disks(parse_disks(s.get("disks", []), allow_unknown_free=True))
 
     temps: list[dict[str, Any]] = []
     for line in s.get("thermal", []):
@@ -115,22 +118,28 @@ def whole(value: float) -> int:
     return int(value + 0.5)
 
 
+def _limits(value: float | Fraction, threshold: float, recovery: float | None, hysteresis: float = HYSTERESIS) -> tuple[bool, bool]:
+    return value >= threshold, value <= (threshold - hysteresis if recovery is None else recovery)
+
+
 def decide(
     entry: dict[str, Any] | None, value: float | Fraction, threshold: float, now: float, *, confirm: int = 1,
     recovery: float | None = None, hysteresis: float = HYSTERESIS,
+    limits: tuple[bool, bool] | None = None,
 ) -> str | None:
     """Was tun bei diesem Messwert? "warn", "remind", "recover", "wait" (über der Grenze, aber noch nicht `confirm`
     Messungen in Folge) oder None."""
     # Hysterese: Nach einer Warnung gilt das Problem erst als behoben, wenn der Wert mindestens `HYSTERESIS` unter der
     # Schwelle liegt; ein pendelnder Wert meldet so nicht jedes Mal neu. Ein anhaltendes Problem erinnert nach `REMIND_S`.
     entry = entry or {}
+    warning, recovered = limits or _limits(value, threshold, recovery, hysteresis)
     if not entry.get("alerting"):
-        if value < threshold:
+        if not warning:
             return None
         return "warn" if _above_in_a_row(entry, threshold, now) + 1 >= confirm else "wait"
-    if value <= (threshold - hysteresis if recovery is None else recovery):
+    if recovered:
         return "recover"
-    if value >= threshold and now - float(entry.get("last_sent") or 0) >= REMIND_S:
+    if warning and now - float(entry.get("last_sent") or 0) >= REMIND_S:
         return "remind"
     return None
 
@@ -186,18 +195,35 @@ def _bytes(n: int) -> str:
     return f"{n} B"
 
 
-def disk_notification(kind: str, name: str, host_id: str, disk: dict[str, Any], threshold: int, *, note: str = "") -> Notification:
+def disk_notification(
+    kind: str, name: str, host_id: str, disk: dict[str, Any], threshold: int,
+    *, reserve: int = DEFAULT_DISK_FREE_GB, note: str = "",
+) -> Notification:
     percent = whole(disk["percent"])
+    available = disk.get("available")
+    limit = f"Warnung ab {threshold} %"
+    if reserve and available is not None:
+        limit += f" und unter {reserve} GB frei"
+    if (reserve and available is not None) or threshold > DISK_CRITICAL:
+        limit += f". Ab {DISK_CRITICAL} % immer"
     if kind == "recover":
         title = f"Speicher wieder im grünen Bereich: {disk['mount']} auf {name} bei {percent} %"
-        body = f"{disk['mount']} ist nur noch zu {percent} % belegt (Warnung ab {threshold} %)."
+        if reserve and available is not None and available >= reserve * GB:
+            body = f"Auf {disk['mount']} sind wieder {_bytes(available)} frei."
+        else:
+            body = f"{disk['mount']} ist nur noch zu {percent} % belegt ({limit})."
         severity = Severity.INFO
     else:
         title = f"Speicher fast voll: {disk['mount']} auf {name} bei {percent} %"
         body = (
-            f"{disk['mount']} ({disk['device']}, {disk['fstype']}): {_bytes(disk['used'])} von {_bytes(disk['size'])} belegt, "
-            f"noch {_bytes(disk['available'])} frei. Warnung ab {threshold} %."
+            f"{disk['mount']} ({disk['device']}, {disk['fstype']}): {_bytes(disk['used'])} von {_bytes(disk['size'])} belegt"
         )
+        if available is not None:
+            space = _bytes(available)
+            if available < reserve * GB and space in (f"{reserve} GB", _bytes(reserve * GB)):
+                space = f"< {reserve} GB"
+            body += f", noch {space} frei"
+        body += f". {limit}."
         severity = Severity.WARNING
     return Notification(
         title=title, body=f"{body}\n{note}" if note else body, severity=severity,
@@ -349,6 +375,7 @@ async def _window_over(ctx: "ExtensionContext", host_id: str) -> bool:
 async def _step(
     ctx: ExtensionContext, state: dict[str, Any], key: str, host_id: str, value: float | Fraction, threshold: int, now: float, build: Any,
     *, confirm: int = 1, recovery: float | None = None, rule_version: list[int | bool] | None = None,
+    limits: tuple[bool, bool] | None = None,
 ) -> int:
     """Prüft einen Messwert gegen seinen Zustand, liefert die Zahl gesendeter Meldungen; `build(kind, note)` baut sie."""
     # Eine im Wartungsfenster stumm geschaltete Meldung (`muted`) wird nur still vermerkt; ist das Fenster vorbei und
@@ -361,14 +388,15 @@ async def _step(
         if retry.setdefault("rule", [entry.get("above_limit")]) != rule_version:
             entry = state[key] = {}
             retries = {}
-    action = decide(entry, value, threshold, now, confirm=confirm, recovery=recovery)
+    warning, recovered = limits or _limits(value, threshold, recovery)
+    action = decide(entry, value, threshold, now, confirm=confirm, limits=(warning, recovered))
     stored_value = float(value) if isinstance(value, Fraction) else value
-    if entry and value >= threshold and "warn" in retries:
+    if entry and warning and "warn" in retries:
         entry["value"] = stored_value
         if not await _window_over(ctx, host_id):
             return 0
         action = "warn"
-    if "recover" in retries and value <= (threshold - HYSTERESIS if recovery is None else recovery):
+    if "recover" in retries and recovered:
         action = "recover"
     sent = 0
     if action == "wait":
@@ -418,7 +446,7 @@ async def _step(
         retries.pop("warn", None)
         if not retries:
             entry.pop("retries", None)
-    if entry.get("alerting") and value >= threshold and entry.get("muted") and await _window_over(ctx, host_id):
+    if entry.get("alerting") and warning and entry.get("muted") and await _window_over(ctx, host_id):
         # Im Fenster nur still gemeldet, Fenster vorbei, Problem besteht noch: einmal hörbar.
         note = "Das begann im Wartungsfenster (dort nur im Verlauf, ohne Push) und hält noch an."
         muted = await _send(ctx, state, key, "unmute_warn", build("warn", note), rule_version=rule_version)
@@ -467,6 +495,9 @@ async def _run_warnungen(ctx: ExtensionContext, path: Path) -> dict[str, int]:
     temp_on = settings.get("warn_temp_enabled", True) is not False
     metrics_on = settings.get("warn_metrics_enabled", True) is not False
     disk_limit = int(settings.get("warn_disk_percent") or DEFAULT_DISK_PERCENT)
+    reserve = settings.get("warn_disk_free_gb")
+    if type(reserve) is not int or not 0 <= reserve <= 100000:
+        reserve = DEFAULT_DISK_FREE_GB
     state = _load(path, ctx.logger)
     all_hosts = await ctx.hosts.list()
     hosts = warn_hosts(all_hosts, settings.get("warn_skip_hosts") or [])
@@ -509,9 +540,20 @@ async def _run_warnungen(ctx: ExtensionContext, path: Path) -> dict[str, int]:
             ctx.logger.warning("system-Warnungen: %s: Plattenbelegung nicht lesbar (%s), keine Platten-Prüfung", name, reading["df_status"])
         if disk_on:
             for disk in reading["disks"]:
+                key = f"{host.id}|disk|{disk['mount']}"
+                percent = whole(disk["percent"])
+                free = disk.get("available")
+                check_free = reserve > 0 and free is not None
+                critical = percent >= DISK_CRITICAL
+                warning, recovered = _limits(percent, disk_limit, None)
+                if check_free:
+                    warning &= free < reserve * GB
+                    recovered |= free * 10 >= reserve * GB * 11
+                recovered &= not critical
                 sent += await _step(
-                    ctx, state, f"{host.id}|disk|{disk['mount']}", host.id, whole(disk["percent"]), disk_limit, now,
-                    lambda kind, note, d=disk: disk_notification(kind, name, host.id, d, disk_limit, note=note),
+                    ctx, state, key, host.id, percent, disk_limit, now,
+                    lambda kind, note, d=disk: disk_notification(kind, name, host.id, d, disk_limit, reserve=reserve, note=note),
+                    limits=(critical or warning, recovered),
                 )
         if temp_on:
             several = len(reading["temps"]) > 1

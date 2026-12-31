@@ -23,7 +23,7 @@ vi.mock("/api/v1/extensions/kaputt/frontend/index.js?v=dev", () => {
 
 function renderAt(path: string) {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
-    const url = String(input).replace("/api/v1", "");
+    const url = String(input).replace(/^\/api\/v1(?=\/|$)/, "");
     if (url === "/extensions") return new Response(JSON.stringify([{ id: "kaputt", name: "Kaputtes Modul", state: "enabled" }]));
     return new Response(JSON.stringify({ detail: "Unbekannt." }), { status: 404 });
   }));

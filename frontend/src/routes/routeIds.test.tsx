@@ -36,8 +36,16 @@ function paramRoutes(tree: RouteObject[], base = ""): string[] {
 
 const PATHS = paramRoutes(routes);
 
+function address(path: string, id: string) {
+  return path.replace(/:\w+/g, () => id).replaceAll("*", "seite");
+}
+
+it("ersetzt jedes Sternchen im Pfad", () => {
+  expect(address("/ext/:extId/*/*", "h1")).toBe("/ext/h1/seite/seite");
+});
+
 function open(path: string, id: string) {
-  const entry = path.replace(/:\w+/g, () => id).replace("*", "seite");
+  const entry = address(path, id);
   render(
     <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
       <RouterProvider router={createMemoryRouter(routes, { initialEntries: [entry] })} />

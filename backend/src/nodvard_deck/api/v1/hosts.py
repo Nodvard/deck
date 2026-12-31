@@ -7,6 +7,7 @@ import ipaddress
 import logging
 import re
 import sqlite3
+import unicodedata
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
@@ -264,6 +265,23 @@ def _validate_name(value: str) -> str:
     return name
 
 
+# Ergänzt die Kategorien Cc und Cf um Füllzeichen und die übrigen Default_Ignorable_Code_Point.
+_INVISIBLE_NAME_CHARS = re.compile(
+    r"[\u034f\u115f\u1160\u17b4-\u17b5\u180b-\u180f\u2065\u2800\u3164"
+    r"\ufe00-\ufe0f\uffa0\ufff0-\ufff8\U000e0000-\U000e0fff]"
+)
+
+
+def _validate_display_name(value: str) -> str:
+    if not any(
+        unicodedata.category(ch) not in {"Cc", "Cf", "Zs", "Zl", "Zp"}
+        and not _INVISIBLE_NAME_CHARS.fullmatch(ch)
+        for ch in value
+    ):
+        raise ValueError("Der Anzeigename ist leer oder unsichtbar. Bitte mindestens ein sichtbares Zeichen eingeben.")
+    return value
+
+
 def _validate_address(value: str) -> str:
     """IP-Adresse (nicht `0.0.0.0`/`::`, keine Multicast-Adresse) oder Rechnername nach RFC 1123 (Labels aus Buchstaben,
     Ziffern, `-`, zusammen höchstens 253 Zeichen). Kein Schema, kein `user@`, kein Pfad, kein Leerzeichen, kein Port."""
@@ -300,6 +318,11 @@ class HostCreate(RequestModel):
     def _check_name(cls, value: str) -> str:
         return _validate_name(value)
 
+    @field_validator("display_name")
+    @classmethod
+    def _check_display_name(cls, value: str) -> str:
+        return _validate_display_name(value) if value else value
+
     @field_validator("address")
     @classmethod
     def _check_address(cls, value: str) -> str:
@@ -326,6 +349,11 @@ class HostUpdate(RequestModel):
     current_password: str = Field(default="", max_length=1024)
     """Nur nötig, wenn eine neue Adresse gespeicherte SSH-Passwörter löscht (sonst 403 `confirm_required`)."""
     totp_code: str = Field(default="", max_length=64)
+
+    @field_validator("display_name")
+    @classmethod
+    def _check_display_name(cls, value: str | None) -> str | None:
+        return None if value is None else _validate_display_name(value)
 
     @field_validator("address")
     @classmethod

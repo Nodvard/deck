@@ -390,17 +390,21 @@ function backupDate(plan: UpdatePlan): string | null {
   return new Date(Math.max(...dates.map((d) => d.getTime()))).toLocaleDateString("de-DE");
 }
 
-function UpdatePanel({ hostId, project, onDone, onPull, busyAction }: {
+interface UpdateChoice {
+  saveVolumes?: boolean;
+  selection?: string[];
+}
+
+function UpdatePanel({ hostId, project, onDone, onPull, busyAction, choice, setChoice }: {
   hostId: string; project: string; onDone: (message: string, warn?: boolean) => void; onPull: () => void; busyAction: string | null;
+  choice: UpdateChoice; setChoice: (choice: UpdateChoice) => void;
 }): JSX.Element {
   const [plan, setPlan] = useState<UpdatePlan | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
-  const [selection, setSelection] = useState<string[] | null>(null);
-  const chosen = selection ?? [];
+  const { saveVolumes = false, selection } = choice;
+  const chosen = plan ? selection?.filter((s) => plan.updates.includes(s)) ?? plan.updates : [];
   const [backupPreview, setBackupPreview] = useState<{ selection: string; plan?: VolumeBackupPlan; error?: string } | null>(null);
-  const [backupCheck, setBackupCheck] = useState(0);
-  const [saveVolumes, setSaveVolumes] = useState(false);
   const [sending, setSending] = useState(false);
   const busy = sending || busyAction !== null;
   const pulling = busyAction === `${project}:pull`;
@@ -420,11 +424,16 @@ function UpdatePanel({ hostId, project, onDone, onPull, busyAction }: {
       .then((body) => {
         if (controller.signal.aborted) return;
         setPlan(body);
-        setSelection((previous) => previous === null ? body.updates : previous.filter((s) => body.updates.includes(s)));
       })
       .catch((err: unknown) => { if (!controller.signal.aborted) setError(errorMessage(err)); });
     return () => controller.abort();
   }, [base, reload]);
+
+  useEffect(() => {
+    if (plan && selection && selection.length !== chosen.length) {
+      setChoice({ ...choice, selection: chosen });
+    }
+  }, [plan, selection, chosen, choice, setChoice]);
 
   useEffect(() => {
     setBackupPreview(null);
@@ -440,7 +449,7 @@ function UpdatePanel({ hostId, project, onDone, onPull, busyAction }: {
         if (!controller.signal.aborted) setBackupPreview({ selection: backupSelection, error: errorMessage(err) });
       });
     return () => controller.abort();
-  }, [base, backupSelection, backupCheck]);
+  }, [base, backupSelection]);
 
   async function send(path: "update" | "rollback", services: string[], expectedServices: string[], question: string, label: string, backup = false) {
     if (!(await deck().confirmDialog(question, { confirmLabel: label }))) return;
@@ -457,7 +466,10 @@ function UpdatePanel({ hostId, project, onDone, onPull, busyAction }: {
       const action = await withResult(run.action);
       const outcome = describeActionOutcome(action);
       if (action.status === "proposed") onDone("Vorgeschlagen. Es fehlt noch die Freigabe durch einen Admin, siehe „Aktionen“.");
-      else if (outcome.tone === "success") onDone(action.result?.output ?? outcome.text);
+      else if (outcome.tone === "success") {
+        if (path === "update") setChoice({});
+        onDone(action.result?.output ?? outcome.text);
+      }
       else if (outcome.tone === "pending") onDone(run.text);
       // Gelaufen, aber nicht sauber: Stack und Übersicht haben sich geändert, also neu laden und als Warnung zeigen.
       else if (action.result) onDone(action.result.error ?? outcome.text, true);
@@ -509,7 +521,10 @@ function UpdatePanel({ hostId, project, onDone, onPull, busyAction }: {
           <li key={s.service} className="flex flex-wrap items-center gap-2">
             {s.status === "update" && !s.stopped && !s.mixed ? (
               <input type="checkbox" aria-label={`${s.service} aktualisieren`} checked={chosen.includes(s.service)} disabled={busy}
-                onChange={(e) => setSelection(e.target.checked ? [...chosen, s.service] : chosen.filter((x) => x !== s.service))} />
+                onChange={(e) => {
+                  const next = e.target.checked ? [...chosen, s.service] : chosen.filter((x) => x !== s.service);
+                  setChoice({ ...choice, selection: next });
+                }} />
             ) : <span className="w-[13px]" />}
             <span className="font-mono">{s.service}</span>
             <span className="break-all opacity-60">{s.image}</span>
@@ -543,7 +558,8 @@ function UpdatePanel({ hostId, project, onDone, onPull, busyAction }: {
       {plan.updates.length > 0 && (volumes.length > 0 || noVolumes) && (
         <div className="flex flex-col gap-1">
           <label className="flex items-start gap-2">
-            <input type="checkbox" checked={saveVolumes} disabled={busy || (!canSave && !saveVolumes)} onChange={(e) => setSaveVolumes(e.target.checked)} />
+            <input type="checkbox" checked={saveVolumes} disabled={busy || (!canSave && !saveVolumes)}
+              onChange={(e) => setChoice({ ...choice, saveVolumes: e.target.checked })} />
             <span className="break-all">
               {noVolumes ? "Volumes vorher sichern" : (
                 <>Volumes vorher sichern ({volumes.join(", ")}: {size}{volumePlan?.free_bytes != null ? `, frei ${formatBytes(volumePlan.free_bytes)}` : ""})</>
@@ -571,9 +587,13 @@ function UpdatePanel({ hostId, project, onDone, onPull, busyAction }: {
               So lassen sich die Volumes nicht sichern. Nimm den Haken heraus, wenn du ohne Sicherung aktualisieren willst.
             </p>
           ))}
-          {/* Für die volle Auswahl kommt die Prüfung mit dem Plan; dort lädt der Knopf den Plan neu. */}
           {backupError && (
-            <div><Button small disabled={busy} onClick={() => (backupSelection ? setBackupCheck((n) => n + 1) : setReload((n) => n + 1))}>Erneut prüfen</Button></div>
+            <div>
+              <Button small disabled={busy} onClick={() => {
+                setChoice({ ...choice, selection: chosen });
+                setReload((n) => n + 1);
+              }}>Erneut prüfen</Button>
+            </div>
           )}
         </div>
       )}
@@ -620,7 +640,9 @@ function usageText(usage: Usage | undefined, measured: boolean, running: number)
   return `CPU ${cpu} · RAM ${usage.mem_used != null ? formatBytes(usage.mem_used) : "n.\u00a0v."}`;
 }
 
-export function StackList({ hostId }: { hostId: string }): JSX.Element {
+function StackList({ hostId, choices, setChoice }: {
+  hostId: string; choices: Record<string, UpdateChoice>; setChoice: (project: string, choice: UpdateChoice) => void;
+}): JSX.Element {
   const [stacks, setStacks] = useState<StackOut[] | null>(null);
   const [checkError, setCheckError] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
@@ -841,6 +863,7 @@ export function StackList({ hostId }: { hostId: string }): JSX.Element {
                       onClose={(text) => { editorDirty.current = false; setOpen(null); if (text) { note(text); setReload((n) => n + 1); } }} />
                   ) : open.panel === "update" ? (
                     <UpdatePanel hostId={hostId} project={stack.project} onPull={() => void act(stack, "pull")} busyAction={busy}
+                      choice={choices[stack.project] ?? {}} setChoice={(choice) => setChoice(stack.project, choice)}
                       onDone={(text, warn) => { setOpen(null); note(text, warn); setReload((n) => n + 1); }} />
                   ) : open.panel === "portainer" ? (
                     <PortainerPanel hostId={hostId} project={stack.project} onDone={(text, warn) => { setOpen(null); note(text, warn); setReload((n) => n + 1); }} />
@@ -866,9 +889,13 @@ export function StackList({ hostId }: { hostId: string }): JSX.Element {
 }
 
 export function StacksSection({ hostId, onHost, empty }: { hostId: string | null; onHost: (id: string) => void; empty: ReactNode }): JSX.Element {
+  const [choices, setChoices] = useState<Record<string, Record<string, UpdateChoice>>>({});
   return (
     <HostSection hostId={hostId} onHost={onHost} empty={empty}>
-      {(id) => <StackList key={id} hostId={id} />}
+      {(id) => <StackList key={id} hostId={id} choices={choices[id] ?? {}}
+        setChoice={(project, choice) => setChoices((current) => ({
+          ...current, [id]: { ...current[id], [project]: choice },
+        }))} />}
     </HostSection>
   );
 }

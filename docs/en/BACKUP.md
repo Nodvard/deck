@@ -99,8 +99,16 @@ cd ~/deck/deploy
 sudo ./backup.sh ~/nodvard-deck-backups
 ```
 
+**Set a backup password first** („Sicherungspasswort festlegen“) under Settings → System → Backup („Einstellungen → System
+→ Sicherung“), see [first setup, 6.1](FIRST-SETUP.md#61-in-the-interface-recommended). After that `backup.sh` encrypts by
+itself, also from cron, and the file ends in `.ndbak`. Without a backup password you get an unencrypted `.tar.gz` that
+contains the key to all stored credentials. In a terminal the script therefore asks "Back up unencrypted anyway?"
+(„Trotzdem unverschlüsselt sichern? [j/N]“); answer `j` or `y` for yes. It cancels if you press Enter or give no answer
+for five minutes, then nothing is stopped and nothing is backed up. The switch `--unverschluesselt` skips the question.
+Without a terminal, for example from cron, the script backs up without asking, and the warning is in the log.
+
 To restore: `sudo ./restore.sh ~/nodvard-deck-backups/nodvard-deck-backup-<timestamp>.tar.gz`
-(asks first).
+(asks first), for an encrypted backup with the ending `.ndbak`.
 
 If your user is in the `docker` group, leave out `sudo`. Without access to Docker, both scripts abort before they stop
 or change anything (`backup.sh` reports "Docker is not responding" („Docker antwortet nicht …“)). Started with `sudo`,
@@ -122,7 +130,7 @@ Important:
   tokens stored in Nodvard Deck can be decrypted – so lock the file away as carefully as the passwords themselves. Conversely:
   without these key files, the secrets are gone.
 - The backup does **not** belong only on the same machine (an SD card can die). Fetch it from your PC:
-  `scp admin@192.168.1.10:~/nodvard-deck-backups/*.tar.gz .`
+  `scp admin@192.168.1.10:~/nodvard-deck-backups/nodvard-deck-backup-* .`
 - Regularly, e.g. Sundays at 04:30 (via `sudo crontab -e`, one line):
 
   ```

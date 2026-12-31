@@ -506,6 +506,8 @@ describe("Stack-Aktionen", () => {
     fireEvent.click(within(panel).getByRole("button", { name: "Jetzt aktualisieren" }));
     expect(await screen.findByText(/Volumes gesichert in/)).toBeInTheDocument();
     expect(bodies.at(-1)).toEqual({ services: ["web", "cache"], expected_services: ["web", "cache"], backup: true });
+    fireEvent.click(within(await screen.findByTestId("stack-app")).getByRole("button", { name: "Update" }));
+    expect(await screen.findByRole("checkbox", { name: /Volumes vorher sichern/ })).not.toBeChecked();
   });
 
   it("Update: ohne Platz lässt sich die Sicherung nicht anhaken", async () => {
@@ -595,11 +597,15 @@ describe("Stack-Aktionen", () => {
       expect(update).toBeDisabled();
       broken = false;
       fireEvent.click(within(app).getByRole("button", { name: "Erneut prüfen" }));
-      await waitFor(() => expect(update).toBeEnabled());
-      expect(backup).toBeChecked();
-      fireEvent.click(update);
+      const retry = await within(app).findByRole("button", { name: "Jetzt aktualisieren" });
+      await waitFor(() => expect(retry).toBeEnabled());
+      expect(within(app).getByRole("checkbox", { name: /Volumes vorher sichern/ })).toBeChecked();
+      fireEvent.click(retry);
       expect(await screen.findByText("Stack „app“ aktualisiert: web.")).toBeInTheDocument();
       expect(bodies.at(-1)).toEqual({ services: ["web"], expected_services: ["web"], backup: true });
+      fireEvent.click(within(await screen.findByTestId("stack-app")).getByRole("button", { name: "Update" }));
+      expect(await screen.findByRole("checkbox", { name: "worker aktualisieren" })).toBeChecked();
+      expect(screen.getByRole("checkbox", { name: /Volumes vorher sichern/ })).not.toBeChecked();
     });
 
     it("ohne Sicherung geht es erst nach dem Abwählen", async () => {
@@ -895,6 +901,251 @@ describe("Stack-Aktionen", () => {
     expect(await screen.findByText(/^Stack „app“, Images holen: vorgeschlagen/)).toBeInTheDocument();
     expect(String((window.__nodvardDeck.confirmDialog as ReturnType<typeof vi.fn>).mock.calls[0][0])).toMatch(/^Images für den Stack „app“ neu holen\? /);
     expect(bodies[0]).toEqual({ payload: { project: "app" }, reason: "Stack „app“ über die Docker-Seite: Images holen." });
+  });
+
+  it("Images holen lässt den Sicherungswunsch für diesen Stack stehen", async () => {
+    (window.__nodvardDeck.confirmDialog as ReturnType<typeof vi.fn>).mockResolvedValue(true);
+    (window.__nodvardDeck.hasPermission as ReturnType<typeof vi.fn>).mockImplementation((p: string) => !p.startsWith("actions.approve"));
+    let first = true;
+    let reload!: (response: Response) => void;
+    serve({
+      "/stacks?check=false": () => {
+        if (!first) return new Promise<Response>((resolve) => { reload = resolve; });
+        first = false;
+        return Response.json({ stacks: STACKS, check_error: null });
+      },
+      "/actions/docker.stack_pull": () => Response.json({ id: "a2", status: "proposed", risk: "medium" }, { status: 202 }),
+      "/stacks/app/update": (init) => init?.method === "POST"
+        ? Response.json({ action_id: "u2", status: "proposed", risk: "high" }, { status: 202 })
+        : Response.json({
+          services: [{ service: "web", image: "nginx", status: "update", volumes: ["app_data"] }],
+          updates: ["web"], rollback: [],
+          volume_backup: { volumes: { app_data: 2048 }, free_bytes: 4096, folder: "/backups/app/", error: null },
+        }),
+    });
+    render(<ContainersPage />);
+    const backup = () => screen.findByRole("checkbox", { name: /Volumes vorher sichern/ });
+    fireEvent.click(within(await screen.findByTestId("stack-app")).getByRole("button", { name: "Update" }));
+    fireEvent.click(await backup());
+    fireEvent.click(screen.getByRole("button", { name: "Images holen" }));
+    await screen.findByText("Lade die Stacks …");
+    reload(Response.json({ stacks: STACKS, check_error: null }));
+    expect(await backup()).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "Jetzt aktualisieren" }));
+    await waitFor(() => expect(bodies.at(-1)).toMatchObject({ backup: true }));
+  });
+
+  describe("Update nach einer Stack-Aktion", () => {
+    const services = ["web", "worker", "db", "cache"].map((service) => ({
+      service, image: service, status: "update", volumes: [service + "_data"],
+    }));
+    const backup = { volumes: { web_data: 2048, db_data: 1024 }, free_bytes: 4096, folder: "/backups/app/", error: null };
+    const plan = (updates: string[], error: string | null = null) => Response.json({
+      services: services.map((s) => updates.includes(s.service) ? s : { ...s, status: "current" }),
+      updates, rollback: [], volume_backup: { ...backup, error },
+    });
+
+    async function openUpdate(updates: () => string[], approve = false, backupError: () => string | null = () => null) {
+      vi.mocked(window.__nodvardDeck.confirmDialog).mockResolvedValue(true);
+      vi.mocked(window.__nodvardDeck.hasPermission).mockImplementation((p) => approve || !p.startsWith("actions.approve"));
+      let first = true;
+      let reload!: (response: Response) => void;
+      serve({
+        "/stacks?check=false": () => {
+          if (!first) return new Promise<Response>((resolve) => { reload = resolve; });
+          first = false;
+          return Response.json({ stacks: STACKS, check_error: null });
+        },
+        "/actions/docker.stack_": () => Response.json({ id: "a1", status: "proposed", risk: "medium" }, { status: 202 }),
+        "/actions/a1/approve": () => Response.json({ id: "a1", status: "succeeded", result: { output: "Angewendet." } }),
+        "/actions/u1/approve": () => Response.json({ id: "u1", status: "succeeded", result: { output: "Stack „app“ aktualisiert: web." } }),
+        "/update/volume-backup": () => Response.json(backup),
+        "/stacks/app/update": (init) => init?.method === "POST"
+          ? Response.json({ action_id: "u1", status: "proposed", risk: "medium" }, { status: 202 })
+          : plan(updates(), backupError()),
+      });
+      render(<ContainersPage />);
+      fireEvent.click(within(await screen.findByTestId("stack-app")).getByRole("button", { name: "Update" }));
+      return async (action?: string) => {
+        if (action) fireEvent.click(screen.getByRole("button", { name: action }));
+        await screen.findByText("Lade die Stacks …");
+        reload(Response.json({ stacks: STACKS, check_error: null }));
+      };
+    }
+
+    it.each(["gelaufen", "vorgeschlagen"])("Anwenden bei einem anderen Stack, %s, erhält den Sicherungswunsch", async (state) => {
+      const reload = await openUpdate(() => ["web"], state === "gelaufen");
+      fireEvent.click(await screen.findByRole("checkbox", { name: /Volumes vorher sichern/ }));
+      await reload("Anwenden: leer");
+      await screen.findByText(state === "gelaufen" ? /Angewendet[.]/ : /Stack „leer“, Anwenden: vorgeschlagen/);
+      expect(await screen.findByRole("checkbox", { name: /Volumes vorher sichern/ })).toBeChecked();
+      fireEvent.click(screen.getByRole("button", { name: "Jetzt aktualisieren" }));
+      await waitFor(() => expect(bodies.at(-1)).toMatchObject({ services: ["web"], backup: true }));
+    });
+
+    it.each([true, false])("nach dem Vorschlag für web mit direkter Freigabe %s", async (approve) => {
+      let updates = ["web", "worker"];
+      const reload = await openUpdate(() => updates, approve);
+      fireEvent.click(await screen.findByRole("checkbox", { name: /Volumes vorher sichern/ }));
+      fireEvent.click(screen.getByRole("checkbox", { name: "worker aktualisieren" }));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Jetzt aktualisieren" })).toBeEnabled());
+      fireEvent.click(screen.getByRole("button", { name: "Jetzt aktualisieren" }));
+      await screen.findByText(approve ? "Stack „app“ aktualisiert: web." : /^Vorgeschlagen[.]/);
+      expect(requests.includes("POST /api/v1/actions/u1/approve")).toBe(approve);
+      expect(bodies.at(-1)).toMatchObject({ services: ["web"], backup: true });
+
+      updates = ["worker"];
+      await reload();
+      fireEvent.click(within(await screen.findByTestId("stack-app")).getByRole("button", { name: "Update" }));
+      const worker = await screen.findByRole("checkbox", { name: "worker aktualisieren" });
+      if (approve) {
+        expect(worker).toBeChecked();
+        expect(screen.getByRole("checkbox", { name: /Volumes vorher sichern/ })).not.toBeChecked();
+      } else {
+        expect(worker).not.toBeChecked();
+        expect(screen.getByRole("button", { name: "Jetzt aktualisieren" })).toBeDisabled();
+        fireEvent.click(worker);
+        expect(screen.getByRole("checkbox", { name: /Volumes vorher sichern/ })).toBeChecked();
+      }
+    });
+
+    it("Erneut prüfen erhält den Sicherungswunsch, wenn das letzte gewählte Update entfällt", async () => {
+      let updates = ["web", "worker"];
+      serve({
+        "/update/volume-backup": () => Response.json({ detail: "Der Stand hat sich geändert (web)." }, { status: 409 }),
+        "/stacks/app/update": () => plan(updates),
+      });
+      render(<ContainersPage />);
+      fireEvent.click(within(await screen.findByTestId("stack-app")).getByRole("button", { name: "Update" }));
+      fireEvent.click(await screen.findByRole("checkbox", { name: /Volumes vorher sichern/ }));
+      updates = ["worker"];
+      fireEvent.click(screen.getByRole("checkbox", { name: "worker aktualisieren" }));
+      await screen.findByText(/Der Stand hat sich geändert/);
+      fireEvent.click(screen.getByRole("button", { name: "Erneut prüfen" }));
+      await waitFor(() => expect(screen.queryByRole("checkbox", { name: "web aktualisieren" })).toBeNull());
+      const worker = await screen.findByRole("checkbox", { name: "worker aktualisieren" });
+      expect(worker).not.toBeChecked();
+      expect(screen.getByRole("button", { name: "Jetzt aktualisieren" })).toBeDisabled();
+      fireEvent.click(worker);
+      expect(screen.getByRole("checkbox", { name: /Volumes vorher sichern/ })).toBeChecked();
+    });
+
+    it("Images holen erhält die leere Auswahl nach der erneuten Prüfung des einzigen Updates", async () => {
+      let updates = ["web"];
+      let error: string | null = null;
+      const reload = await openUpdate(() => updates, false, () => error);
+      fireEvent.click(await screen.findByRole("checkbox", { name: /Volumes vorher sichern/ }));
+      error = "Zu wenig Platz";
+      await reload("Images holen");
+      const retry = await screen.findByRole("button", { name: "Erneut prüfen" });
+      expect(screen.getByRole("checkbox", { name: "web aktualisieren" })).toBeChecked();
+      updates = ["worker"];
+      error = null;
+      fireEvent.click(retry);
+      expect(await screen.findByRole("checkbox", { name: "worker aktualisieren" })).not.toBeChecked();
+
+      await reload("Images holen");
+      const worker = await screen.findByRole("checkbox", { name: "worker aktualisieren" });
+      expect(worker).not.toBeChecked();
+      expect(screen.getByRole("button", { name: "Jetzt aktualisieren" })).toBeDisabled();
+      fireEvent.click(worker);
+      expect(screen.getByRole("checkbox", { name: /Volumes vorher sichern/ })).toBeChecked();
+    });
+
+    it("eine bewusst leere Auswahl bleibt beim Neuladen leer", async () => {
+      const reload = await openUpdate(() => ["web"]);
+      fireEvent.click(await screen.findByRole("checkbox", { name: "web aktualisieren" }));
+      await reload("Images holen");
+      expect(await screen.findByRole("checkbox", { name: "web aktualisieren" })).not.toBeChecked();
+    });
+
+    it("Images holen wählt ohne eigene Dienstauswahl auch neue Updates aus", async () => {
+      let updates = ["web"];
+      const reload = await openUpdate(() => updates);
+      fireEvent.click(await screen.findByRole("checkbox", { name: /Volumes vorher sichern/ }));
+      updates = ["web", "worker"];
+      await reload("Images holen");
+      expect(await screen.findByRole("checkbox", { name: "worker aktualisieren" })).toBeChecked();
+      expect(screen.getByRole("checkbox", { name: "web aktualisieren" })).toBeChecked();
+    });
+
+    it.each(["Images holen", "Anwenden: leer"])("%s erhält die geänderte Auswahl", async (action) => {
+      let updates = ["web", "worker"];
+      const reload = await openUpdate(() => updates);
+      fireEvent.click(await screen.findByRole("checkbox", { name: "worker aktualisieren" }));
+      await waitFor(() => expect(screen.getByRole("checkbox", { name: /Volumes vorher sichern/ })).toBeEnabled());
+      updates = ["web", "worker", "cache"];
+      await reload(action);
+      expect(await screen.findByRole("checkbox", { name: "worker aktualisieren" })).not.toBeChecked();
+      expect(screen.getByRole("checkbox", { name: "cache aktualisieren" })).not.toBeChecked();
+      fireEvent.click(screen.getByRole("button", { name: "Jetzt aktualisieren" }));
+      await waitFor(() => expect(bodies.at(-1)).toEqual({ services: ["web"], expected_services: ["web"], backup: false }));
+    });
+
+    it.each(["neu", "aktuell"])("Erneut prüfen lädt den Plan bei einem Dienst mit Status %s", async (state) => {
+      let updates = ["web", "worker", "db"];
+      const checks = vi.fn((init?: RequestInit) => {
+        const selected = JSON.parse(String(init?.body)).services;
+        if (selected.some((s: string) => !updates.includes(s))) {
+          return Response.json({ detail: "Der Stand hat sich geändert (db); bitte neu laden." }, { status: 409 });
+        }
+        if (updates.length === 3) return Response.json({ detail: "Der Server antwortet nicht." }, { status: 502 });
+        return Response.json(backup);
+      });
+      serve({ "/update/volume-backup": checks, "/stacks/app/update": () => plan(updates) });
+      render(<ContainersPage />);
+      fireEvent.click(within(await screen.findByTestId("stack-app")).getByRole("button", { name: "Update" }));
+      const worker = await screen.findByRole("checkbox", { name: "worker aktualisieren" });
+      if (state === "aktuell") updates = ["web", "worker"];
+      fireEvent.click(worker);
+      await screen.findByText(state === "aktuell" ? /Der Stand hat sich geändert/ : "Der Server antwortet nicht.");
+      if (state === "neu") updates = [...updates, "cache"];
+      fireEvent.click(screen.getByRole("button", { name: "Erneut prüfen" }));
+      await waitFor(() => expect(checks).toHaveBeenCalledTimes(2));
+      expect(JSON.parse(String(checks.mock.calls[1][0]?.body))).toEqual({ services: state === "neu" ? ["db", "web"] : ["web"] });
+      expect(screen.getByRole("checkbox", { name: "web aktualisieren" })).toBeChecked();
+      expect(screen.getByRole("checkbox", { name: "worker aktualisieren" })).not.toBeChecked();
+      if (state === "neu") expect(screen.getByRole("checkbox", { name: "cache aktualisieren" })).not.toBeChecked();
+      else expect(screen.queryByRole("checkbox", { name: "db aktualisieren" })).toBeNull();
+      await waitFor(() => expect(screen.getByRole("checkbox", { name: /Volumes vorher sichern/ })).toBeEnabled());
+    });
+  });
+
+  it("der Sicherungswunsch gehört zu Server und Stack", async () => {
+    const stacks = [
+      base({ project: "app", adopted: true, working_dir: "/opt/stacks/app", config_files: ["/opt/stacks/app/compose.yaml"],
+        containers: [{ name: "app-web-1", service: "web", state: "running", status: "Up" }] }),
+      base({ project: "wiki", adopted: true, working_dir: "/opt/stacks/wiki", config_files: ["/opt/stacks/wiki/compose.yaml"],
+        containers: [{ name: "wiki-db-1", service: "db", state: "running", status: "Up" }] }),
+    ];
+    serve({
+      "/stacks?check=false": () => Response.json({ stacks, check_error: null }),
+      "/stacks/usage": () => Response.json({ usage: {} }),
+      "/stacks/app/update": () => Response.json({
+        services: [{ service: "web", container: "app-web-1", image: "nginx", status: "update", volumes: ["app_data"] }],
+        updates: ["web"], rollback: [],
+        volume_backup: { volumes: { app_data: 2048 }, free_bytes: 4096, folder: "/backups/app/", error: null },
+      }),
+      "/stacks/wiki/update": () => Response.json({
+        services: [{ service: "db", container: "wiki-db-1", image: "postgres", status: "update", volumes: ["wiki_data"] }],
+        updates: ["db"], rollback: [],
+        volume_backup: { volumes: { wiki_data: 1024 }, free_bytes: 4096, folder: "/backups/wiki/", error: null },
+      }),
+      "/ext/docker/hosts": () => Response.json({ hosts: [{ id: "h1", name: "pi" }, { id: "h2", name: "nas" }] }),
+    });
+    render(<ContainersPage />);
+    async function openUpdate(project: string) {
+      fireEvent.click(within(await screen.findByTestId(`stack-${project}`)).getByRole("button", { name: "Update" }));
+      return screen.findByRole("checkbox", { name: new RegExp(`Volumes vorher sichern.*${project}_data`) });
+    }
+    fireEvent.click(await openUpdate("app"));
+    expect(await openUpdate("wiki")).not.toBeChecked();
+    expect(await openUpdate("app")).toBeChecked();
+    const server = screen.getByRole("combobox", { name: "Server" });
+    fireEvent.change(server, { target: { value: "h2" } });
+    expect(await openUpdate("app")).not.toBeChecked();
+    fireEvent.change(server, { target: { value: "h1" } });
+    expect(await openUpdate("app")).toBeChecked();
   });
 
   it("Images holen wartet auch auf eine laufende Aktion eines anderen Stacks", async () => {

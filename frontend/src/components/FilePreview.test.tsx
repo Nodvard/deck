@@ -71,7 +71,7 @@ describe("readHead", () => {
 describe("FilePreview", () => {
   function stubDownload(body: BodyInit, status = 200, seen: RequestInit[] = []) {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      expect(String(input)).toBe("/api/v1/files/ssh-sftp%3Apve2/download?path=%2Fetc%2Fnginx.conf".replace("nginx.conf", seenName));
+      expect(String(input)).toBe(`/api/v1/files/ssh-sftp%3Apve2/download?path=%2Fetc%2F${seenName}`);
       seen.push(init ?? {});
       return new Response(body, { status });
     }));

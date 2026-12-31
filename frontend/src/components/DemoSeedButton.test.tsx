@@ -28,7 +28,7 @@ beforeEach(() => {
   seedStatus = 200;
   login(["*"]);
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    calls.push(`${init?.method ?? "GET"} ${String(input).replace("/api/v1", "")}`);
+    calls.push(`${init?.method ?? "GET"} ${String(input).replace(/^\/api\/v1(?=\/|$)/, "")}`);
     if (seedStatus === 409) {
       return new Response(JSON.stringify({ detail: "Beispieldaten gibt es nur auf einer frischen Installation ohne Server." }), { status: 409 });
     }

@@ -1301,6 +1301,35 @@ async def test_latest_finds_the_new_movie_behind_a_box_set(legacy, older):
 
 
 @pytest.mark.asyncio
+async def test_latest_finds_hidden_movie_after_a_full_page_of_episodes():
+    fake = FakeJellyfin()
+    fake.show_played()
+    fake.media_folders = {"Items": [{"Id": "lib-mixed"}]}
+    episodes = [
+        {
+            "Id": f"e{i}", "Name": f"Folge {i}", "Type": "Episode", "SeriesId": "s1",
+            "SeriesName": "Serie", "DateCreated": "2026-12-28T00:00:00Z",
+        }
+        for i in range(50)
+    ]
+    movie = {"Id": "new", "Name": "Adler Drei", "Type": "Movie", "DateCreated": "2026-12-27T00:00:00Z"}
+    older = [
+        {"Id": f"old{i}", "Name": f"Film {i}", "Type": "Movie", "DateCreated": "2025-01-01T00:00:00Z"}
+        for i in range(12)
+    ]
+    fake.latest_by_parent = {"lib-mixed": [*episodes, movie, *older]}
+    box_set = {"Id": "set", "Name": "Adler Filmreihe", "Type": "BoxSet"}
+    fake.overrides["/Items/Latest"] = lambda request: httpx.Response(200, json=[box_set, *older])
+
+    jellyfin = jf_client.JellyfinClient(_Http(fake.handler), name="jf", base_url=BASE, api_key=KEY)
+    items, error = await jellyfin.latest_section()
+    assert error is None
+    assert items is not None
+    assert [item.title for item in items[:2]] == ["Serie (50 Folgen)", "Adler Drei"]
+    assert any(r.url.params.get("StartIndex") == "50" for r in fake.requests if r.url.path == "/Items")
+
+
+@pytest.mark.asyncio
 async def test_latest_asks_items_only_for_the_library_with_a_box_set():
     fake = FakeJellyfin()
     fake.show_played()

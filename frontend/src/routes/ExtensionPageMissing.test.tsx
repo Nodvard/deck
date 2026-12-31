@@ -20,7 +20,7 @@ let enableResult: "enabled" | "error" | "forbidden";
 
 function renderAt(path: string) {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input).replace("/api/v1", "");
+    const url = String(input).replace(/^\/api\/v1(?=\/|$)/, "");
     if (init?.method === "POST" && extension && url === `/extensions/${extension.id}/enable`) {
       enableCalls.push(url);
       if (enableResult === "forbidden") return new Response(JSON.stringify({ detail: "Dafür fehlt dir das Recht." }), { status: 403 });

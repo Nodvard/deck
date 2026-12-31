@@ -10,6 +10,23 @@ shown inside Nodvard Deck under *Settings → About Nodvard Deck*. This file is 
 
 ## [Unreleased]
 
+## [0.16.5] – 2026-12-31
+
+A bug fix release without new modules. Disk space warnings take the free space into account, stack updates keep the selected backup, and a slow Docker server no longer hides the others in the overview.
+
+### Fixed
+
+- “Server-Zustand” (server status) and Proxmox VE only warn about full disks when less than 100 GB are free as well. From 98% usage they always warn. The reserve can be changed or turned off.
+- During a stack update, the backup tick and the selected services stay set after other stack actions, and “Erneut prüfen” (check again) reloads the plan.
+- The overview shows the services of all Docker servers that answered and names the ones it could not read. Slow servers share the remaining time for their ports.
+- The “Aktionen” (Actions) page tells servers with the same or almost the same name apart, also in the question before a bulk approval.
+- For Jellyfin, a new film appears under “Zuletzt hinzugefügt” (recently added) even if a full page of episodes was added after it.
+- The dialog for turning on a module always shows the name and the permissions of the selected module.
+
+### Security
+
+- For installations from the repository, `backup.sh` asks at the terminal before it creates an unencrypted backup. `--unverschluesselt` skips the question, runs without a terminal are not affected.
+
 ## [0.16.4] – 2026-12-30
 
 A bug fix release without new features. Shield can harden SSH on servers that start SSH through a socket and undo it there again, and Jellyfin shows recently added films again. If the server account uses sudo, including full sudo, run the setup command for the server again after the update.

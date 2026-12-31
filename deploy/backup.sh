@@ -8,6 +8,8 @@
 # create-backup` im Hilfscontainer). restore.sh spielt sie ein und fragt dabei das Sicherungspasswort oder den
 # Wiederherstellungsschlüssel ab. Ohne Schlüssel bleibt es beim unverschlüsselten tar.gz, ebenso bei der Standarddatenbank
 # mit einem Image ohne den Befehl. Die Warnung weist auf den enthaltenen Master-Key hin.
+# Am Terminal fragt das Skript davor nach (Vorgabe Nein), `--unverschluesselt` überspringt die Frage. Ohne Terminal (cron)
+# kann niemand antworten: Dann sichert es mit Warnung, damit keine Sicherung ausfällt.
 #
 # Stoppt den Dienst kurz für eine garantiert konsistente Kopie -- für die in D-02
 # beschriebene Last (eine Handvoll Nutzer, ein paar Dutzend Hosts) ist das einfacher
@@ -44,9 +46,10 @@
 #   abgewiesen, ohne etwas zu verändern. Deskriptor 9 bleibt Docker verschlossen (`9>&-`): ein hängender Hilfsprozess hält
 #   die Sperre sonst über das Skript hinaus. Fehlt `flock` (Paket util-linux), gibt es eine Warnung, und es läuft ohne Sperre.
 #
-# Exit-Codes (3 bis 5: es wurde nichts gesichert, nichts angehalten und nichts gestartet): 0 fertig, 1 Fehler (je nach Meldung),
+# Exit-Codes (3 bis 6: es wurde nichts gesichert, nichts angehalten und nichts gestartet): 0 fertig, 1 Fehler (je nach Meldung),
 # 3 ein unterbrochenes Einspielen liegt noch (Marke; erst mit restore.sh abschließen), 4 es läuft schon eine Sicherung oder
-# ein Einspielen (Sperre), 5 die Marke ist leer oder beschädigt (die Meldung nennt den Weg von Hand).
+# ein Einspielen (Sperre), 5 die Marke ist leer oder beschädigt (die Meldung nennt den Weg von Hand), 6 die Frage nach der
+# unverschlüsselten Sicherung wurde nicht mit Ja beantwortet.
 #
 # Mit `sudo` gehört die fertige Datei dem Aufrufer (SUDO_UID). Einen neuen Zielordner erhält er nur,
 # wenn allein root Einträge im Elternordner ändern darf. Als root ohne sudo bekommt die Datei der Besitzer
@@ -56,7 +59,7 @@
 # `deploy_lattice_data`. Ältere Sicherungen (`lattice-backup-*.tar.gz`) sind einfache
 # tar.gz des Datenordners und lassen sich mit restore.sh unverändert einspielen.
 #
-# Nutzung (aus deploy/):  ./backup.sh [zielverzeichnis]      (auch:  sudo ./backup.sh ~/nodvard-deck-backups)
+# Nutzung (aus deploy/):  ./backup.sh [--unverschluesselt] [zielverzeichnis]      (auch:  sudo ./backup.sh ~/nodvard-deck-backups)
 # Auf der Standardausgabe steht bei Erfolg die Zeile `Fertig: <Pfad der Sicherung>`.
 set -euo pipefail
 IFS= read -r -d '' deploy_dir < <(dirname -z -- "$0")
@@ -122,7 +125,7 @@ if [ -n "$pre_rename_status" ] \
   exit 1
 fi
 
-OUT_DIR="${1:-$PWD}"
+NEW_DIR=0
 HAND_OVER_DIR=0
 TMP_ROOT="/proc/$$/fd/7"
 TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
@@ -139,6 +142,18 @@ fail() {
   echo "FEHLER: $*" >&2
   exit "$code"
 }
+
+ASK_UNENCRYPTED=1
+targets=()
+for arg in "$@"; do
+  case "$arg" in
+    --unverschluesselt) ASK_UNENCRYPTED=0 ;;
+    # Sonst landete die Sicherung nach einem Tippfehler in einem Ordner, der wie der Schalter heißt.
+    -*) fail "Den Schalter ${arg} gibt es nicht. Nutzung: ./backup.sh [--unverschluesselt] [zielverzeichnis]. Es wurde nichts angehalten." ;;
+    *) targets+=("$arg") ;;
+  esac
+done
+OUT_DIR="${targets[0]:-$PWD}"
 
 # uid:gid, dem die fertige Datei (bzw. ein neu angelegter Zielordner) gehören soll; leer = nichts ändern.
 # Nur als root gibt es etwas zu tun, sonst gehört alles ohnehin dem Aufrufer.
@@ -298,6 +313,7 @@ else
     protected_parent=1
   fi
   if mkdir -- "./$out_name"; then
+    NEW_DIR=1
     HAND_OVER_DIR=$protected_parent
   elif [[ ! -d "./$out_name" ]]; then
     fail "In ${OUT_DIR} laesst sich nicht schreiben. Es wurde nichts angehalten."
@@ -394,6 +410,7 @@ fi
 # des Hilfscontainers in `key_err`. Der Rückfall für ältere Images gilt nur bei der Standarddatenbank.
 ENCRYPT=0
 UNENCRYPTED_REASON=""
+UNENCRYPTED_ADVICE=""
 key_rc=0
 key_err="$(run_helper python -m nodvard_deck.admin backup-key 2>&1 > "$TMP_CONTENT")" || key_rc=$?
 key_line="$(head -n 1 "$TMP_CONTENT" 2>/dev/null || true)"
@@ -406,6 +423,7 @@ case "$key_rc:$key_line" in
     ;;
   "0:kein-schluessel")
     UNENCRYPTED_REASON="In Nodvard Deck ist kein Sicherungsschluessel eingerichtet."
+    UNENCRYPTED_ADVICE="Empfohlen: Lege in Nodvard Deck unter Einstellungen -> System -> Sicherung ein Sicherungspasswort fest. Danach verschlüsselt dieses Skript von selbst, auch per cron."
     ;;
   *)
     database_url="${service_settings[NODVARD_DECK_DATABASE_URL]#*=}"
@@ -415,6 +433,7 @@ case "$key_rc:$key_line" in
         || "$key_err" == *": No module named nodvard_deck.admin" \
         || "$key_err" == *"Error while finding module specification for 'nodvard_deck.admin' (ModuleNotFoundError: No module named 'nodvard_deck')" ) ]]; then
       UNENCRYPTED_REASON="Das Image nodvard-deck:latest kennt die verschluesselte Sicherung noch nicht (aeltere Version)."
+      UNENCRYPTED_ADVICE="Empfohlen: Sichere in Nodvard Deck unter Einstellungen -> System -> Sicherung, dort ist jede Sicherung verschlüsselt."
     else
       key_err="$(printf '%s' "$key_err" | tail -n 3 | tr '\n' ' ')"
       fail "Ob ein Sicherungsschluessel eingerichtet ist, liess sich nicht feststellen (${key_err:-keine Meldung}). Es wurde nichts angehalten."
@@ -424,7 +443,37 @@ esac
 warn_unencrypted() {
   echo "WARNUNG: Diese Sicherung ist NICHT verschluesselt. ${UNENCRYPTED_REASON} Sie enthaelt den Master-Key: Wer die Datei hat, kann alle gespeicherten Zugangsdaten entschluesseln. Bewahre sie wie ein Passwort auf. Mit einem Sicherungsschluessel (Einstellungen -> Sicherung) verschluesselt backup.sh automatisch." >&2 || true
 }
-[ "$ENCRYPT" = 1 ] || warn_unencrypted
+
+# Frage und Antwort laufen über /dev/tty, damit die Frage auch zu sehen ist, wenn die Ausgabe in eine Datei geht. Eine vergessene
+# Frage gilt nach fünf Minuten als Nein, sonst hielte sie die Sperre und jede Sicherung per cron schlüge fehl.
+confirm_unencrypted() {
+  local answer=""
+  printf '\n%s\n%s\n' "Diese Sicherung wäre nicht verschlüsselt und enthält den Schlüssel zu allen gespeicherten Zugangsdaten." \
+    "$UNENCRYPTED_ADVICE" > /dev/tty || return 1
+  if ! read -r -t 300 -p "Trotzdem unverschlüsselt sichern? [j/N] " answer < /dev/tty 2> /dev/tty; then
+    echo > /dev/tty
+    return 1
+  fi
+  [[ "$answer" =~ ^([jJyY]|[jJ][aA])$ ]]
+}
+
+# Nach einem Nein bleibt kein neuer leerer Zielordner liegen: Der nächste Lauf übergäbe ihn sonst nicht mehr dem sudo-Aufrufer.
+# Gelöscht wird über den Elternordner des aktuellen Verzeichnisses: Ein später ausgetauschter Pfad zeigt sonst auf einen fremden Ordner.
+remove_new_dir() {
+  if [[ "$NEW_DIR" = 1 && "../$out_name" -ef . ]]; then rmdir -- "../$out_name" 2>/dev/null || true; fi
+}
+
+if [ "$ENCRYPT" = 0 ]; then
+  warn_unencrypted
+  # Maßgeblich ist die Standardeingabe: /dev/tty haben auch ferngesteuerte Läufe, bei denen niemand antwortet.
+  if [ "$ASK_UNENCRYPTED" = 1 ] && [ -t 0 ]; then
+    trap 'cleanup_partial; remove_new_dir' EXIT
+    if ! confirm_unencrypted; then
+      echo "Abgebrochen. Es wurde nichts gesichert und nichts angehalten. Ohne Rückfrage geht es mit --unverschluesselt." >&2
+      exit 6
+    fi
+  fi
+fi
 
 restart_services() {
   # Die Meldung darf den Start nicht verhindern (z. B. wenn das Terminal schon weg ist).

@@ -256,6 +256,12 @@ def test_zweiter_wert_der_web_anmeldung_hat_eine_ausnahme(route):
     assert cl.is_excepted(change, cl.load_exceptions())
 
 
+@pytest.mark.parametrize("route,method", [("hosts", "POST"), ("hosts/{host_id}", "PATCH")])
+def test_anzeigename_ohne_sichtbare_zeichen_hat_eine_ausnahme(route, method):
+    change = cl.Break(f"/api/v1/{route}", method, "api_verhalten_geaendert", "display_name")
+    assert cl.is_excepted(change, cl.load_exceptions())
+
+
 def test_ausnahmeliste_validierung(tmp_path):
     f = tmp_path / "e.toml"
     f.write_text('[[ausnahmen]]\npfad = "/x"\nmethode = "GET"\nart = "endpunkt_entfernt"\nbegruendung = ""\n')

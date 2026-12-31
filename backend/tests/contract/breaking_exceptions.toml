@@ -141,6 +141,20 @@ ziel = "refresh_key"
 begruendung = "Wie /auth/refresh: Ohne passenden refresh_key oder previous_refresh_key bleibt eine Web-Anmeldung auf dem Server bestehen. Die Antwort ist weiter 204 und löscht das Cookie."
 
 [[ausnahmen]]
+pfad = "/api/v1/hosts"
+methode = "POST"
+art = "api_verhalten_geaendert"
+ziel = "display_name"
+begruendung = "Ein Anzeigename aus ausschließlich Leerraum oder unsichtbaren Zeichen lässt das Ziel in Rückfragen leer erscheinen. POST lehnt solche Namen mit 422 ab. Für den Kurznamen als Vorgabe lassen Clients das Feld weg oder senden den leeren String."
+
+[[ausnahmen]]
+pfad = "/api/v1/hosts/{host_id}"
+methode = "PATCH"
+art = "api_verhalten_geaendert"
+ziel = "display_name"
+begruendung = "PATCH weist leere und rein unsichtbare Anzeigenamen mit 422 zurück, damit ein Server in Rückfragen erkennbar bleibt. Clients senden einen sichtbaren Namen oder lassen das Feld weg beziehungsweise senden null, um den bisherigen Namen zu behalten."
+
+[[ausnahmen]]
 pfad = "nodvard_sdk.manifest.ExtensionManifest"
 methode = "SDK"
 art = "sdk_verhalten_geaendert"

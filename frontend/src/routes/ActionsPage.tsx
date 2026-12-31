@@ -21,7 +21,7 @@ import {
 } from "../lib/actions";
 import { actionLabel, actionTitle, rawActionTitle } from "../lib/actionNames";
 import { api, ApiError, apiFetch } from "../lib/api";
-import { visibleCommand } from "../lib/visibleCommand";
+import { hasVisibleText, visibleCommand } from "../lib/visibleCommand";
 import { useWsSubscription } from "../lib/ws";
 import { confirmDialog, promptDialog } from "../state/dialogs";
 import { currentSessionGuard, useAuthStore } from "../state/auth";
@@ -121,13 +121,46 @@ function visibleValue(value: unknown): string {
   return visibleCommand(typeof shown === "string" && !shown.includes("\n") ? shown : JSON.stringify(shown, markRounded));
 }
 
-/** Anzeigename je Server; bei gleichen Anzeigenamen steht der eindeutige Kurzname dabei. */
+/** Bei gleichen Beschriftungen ergänzt die Seite den Kurznamen und bei Bedarf die Host-ID. */
 function hostLabels(hosts: HostOut[]): Record<string, string> {
-  const shown = hosts.map((h) => visibleValue(h.display_name));
-  // Die Tabelle fasst Leerzeichen zusammen, deshalb zählen sie beim Vergleich nicht.
-  const keys = shown.map((label) => label.trim().replace(/\s+/g, " "));
-  return Object.fromEntries(hosts.map((h, i) =>
-    [h.id, keys.indexOf(keys[i]!) === keys.lastIndexOf(keys[i]!) ? shown[i]! : `${shown[i]} (${h.name})`]));
+  const shown = hosts.map((h) => visibleValue(hasVisibleText(h.display_name) ? h.display_name : h.name));
+  // Nur beim Vergleich unsichtbare Zeichen auslassen, Umlaute vereinheitlichen und Leerraum zusammenfassen.
+  const keyOf = (label: string) =>
+    label.replace(/\p{Default_Ignorable_Code_Point}/gu, "").normalize("NFC").trim().replace(/\s+/g, " ");
+  const keys = shown.map(keyOf);
+  const groups = new Map<string, number[]>();
+  const duplicates = new Set<string>();
+  keys.forEach((key, i) => {
+    const group = groups.get(key) ?? [];
+    group.push(i);
+    groups.set(key, group);
+    if (group.length === 2) duplicates.add(key);
+  });
+
+  for (const key of duplicates) {
+    for (const i of groups.get(key)!) {
+      const suffix = ` (${visibleValue(hosts[i]!.name)})`;
+      shown[i] += suffix;
+      const label = keyOf(shown[i]!);
+      if (groups.has(label)) duplicates.add(label);
+    }
+  }
+  // Auch eine sichtbare Marke kann wörtlich im Kurznamen stehen.
+  const used = new Set<string>();
+  const collisions = new Set<string>();
+  for (const label of shown.map(keyOf)) {
+    if (used.has(label)) collisions.add(label);
+    used.add(label);
+  }
+  shown.forEach((label, i) => {
+    if (!collisions.has(keyOf(label))) return;
+    const suffix = ` [${hosts[i]!.id}]`;
+    do {
+      shown[i] += suffix;
+    } while (used.has(keyOf(shown[i]!)));
+    used.add(keyOf(shown[i]!));
+  });
+  return Object.fromEntries(hosts.map((h, i) => [h.id, shown[i]!]));
 }
 
 /** Alle Angaben der Aktion außer dem Befehl. `skip` nennt ein Feld, das schon anders dargestellt ist. */

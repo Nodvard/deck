@@ -98,8 +98,16 @@ cd ~/deck/deploy
 sudo ./backup.sh ~/nodvard-deck-backups
 ```
 
+**Lege vorher ein Sicherungspasswort fest** (Einstellungen → System → Sicherung, siehe
+[Erst-Einrichtung, 6.1](11-ERST-EINRICHTUNG.md#61-in-der-oberfläche-empfohlen)). Danach verschlüsselt `backup.sh` von
+selbst, auch per cron, und die Datei endet auf `.ndbak`. Ohne Sicherungspasswort entsteht eine unverschlüsselte `.tar.gz`
+mit dem Schlüssel zu allen gespeicherten Zugangsdaten. Am Terminal fragt das Skript deshalb nach: „Trotzdem
+unverschlüsselt sichern? [j/N]“. Mit Enter oder nach fünf Minuten ohne Antwort bricht es ab, dann wird nichts angehalten
+und nichts gesichert. Der Schalter `--unverschluesselt` überspringt die Frage. Ohne Terminal, etwa per cron, sichert das
+Skript ohne Frage, und die Warnung steht im Log.
+
 Wiederherstellen: `sudo ./restore.sh ~/nodvard-deck-backups/nodvard-deck-backup-<Zeitstempel>.tar.gz`
-(fragt vorher nach).
+(fragt vorher nach), bei einer verschlüsselten Sicherung mit der Endung `.ndbak`.
 
 Ist dein Benutzer in der Gruppe `docker`, lässt du `sudo` weg. Ohne Zugriff auf Docker brechen beide Skripte ab,
 bevor sie etwas anhalten oder ändern (`backup.sh` meldet „Docker antwortet nicht …“). Mit `sudo` gestartet gehört
@@ -124,7 +132,7 @@ Wichtig:
   entschlüsseln – die Datei also so gut wegschließen wie die Passwörter selbst. Umgekehrt:
   Ohne diese Schlüsseldateien sind die Geheimnisse weg.
 - Die Sicherung gehört **nicht nur auf denselben Rechner** (eine SD-Karte kann sterben). Vom PC
-  aus abholen: `scp admin@192.168.1.10:~/nodvard-deck-backups/*.tar.gz .`
+  aus abholen: `scp admin@192.168.1.10:~/nodvard-deck-backups/nodvard-deck-backup-* .`
 - Regelmäßig, z. B. sonntags 04:30 (per `sudo crontab -e`, eine Zeile):
 
   ```

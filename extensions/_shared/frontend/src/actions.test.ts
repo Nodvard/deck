@@ -12,7 +12,7 @@ function stubFetch(routes: Record<string, Reply[]>) {
   const counters: Record<string, number> = {};
   calls = [];
   vi.stubGlobal("fetch", vi.fn(async (input: string, init: RequestInit = {}) => {
-    const url = String(input).replace("/api/v1", "");
+    const url = String(input).replace(/^\/api\/v1(?=\/|$)/, "");
     calls.push({ url, method: init.method ?? "GET" });
     const list = routes[url];
     if (!list) return new Response(JSON.stringify({ detail: "unbekannt" }), { status: 404 });

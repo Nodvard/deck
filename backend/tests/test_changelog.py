@@ -130,6 +130,15 @@ def test_update_grant_lifetime_is_listed_as_a_security_change(changelog_state, e
     ) is listed
 
 
+def test_docker_stack_backup_and_port_lookups_are_documented(changelog_state):
+    entries = [entry.text for entry in _entries("dock") if entry.bereich == "docker" and entry.kind == "behoben"]
+    assert any("Images holen" in text and "Sicherung" in text for text in entries)
+    assert any(
+        all(part in text for part in ("Portabfragen", "Übersicht", "nicht abrufbar", "Docker-Seite"))
+        for text in entries
+    )
+
+
 def test_docker_oci_manifest_hint_is_documented(changelog_state):
     entries = _entries()
     assert any(

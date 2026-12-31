@@ -104,9 +104,10 @@ ever imported a module of a bundled extension directly, use the new name.
 `nodvard-sdk` (import name `nodvard_sdk`), the entry point group `nodvard_deck.extensions`. The old
 import name `lattice_sdk` (including `LatticeExtension` and `LatticeError`), the old core package
 `lattice` and the old group `lattice.extensions` are gone since 0.12: an extension that still uses them
-is not loaded, and the extension list names the reason and the new name. If your `pyproject.toml`
-lists `lattice-sdk` as a dependency, switch it to `nodvard-sdk` (or drop it: the core brings the SDK
-along anyway).
+is not loaded, and the extension list names the reason and the new name. Do not list the SDK as a
+dependency in your `pyproject.toml`, not even under the old name `lattice-sdk`: Deck brings it along.
+For development, install it from the source tree of the Deck version your module is made for:
+`pip install ./sdk/python`.
 
 **`category` and `sort_order` (optional):** The setup wizard shows the installed modules as tiles,
 grouped by `category` (known: `servers`, `security`, `tools`, `connections`, `example`; anything

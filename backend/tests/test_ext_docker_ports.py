@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from exec_gate_helpers import ReadingExec
 from docker_stack_fakes import EXT_DIR
-from test_ext_docker import _FakeCtx, _FakeExecResult, _FakeHost, _ps_line
+from test_ext_docker import _FakeCtx, _FakeExecResult, _FakeHost, _auth_header, _bootstrap_owner, _ps_line
 
 ID_RUN = "aaaaaaaaaaaa"
 ID_STOP = "bbbbbbbbbbbb"
@@ -321,22 +321,28 @@ async def test_servers_that_were_slow_are_read_last(monkeypatch):
     assert [row["published_ports"] for row in rows[-2:]] == [[8080], [8080]]
 
 
-class _OneOpenInspect(_CountingExec):
-    """Nur h1 hat etwas nachzulesen, und sein `docker inspect` dauert `delay` Sekunden."""
+class _OpenInspects(_CountingExec):
+    """Nur die genannten Server brauchen ein `docker inspect`."""
 
-    def __init__(self, delay: float) -> None:
+    def __init__(self, delay: float, *, inspect_hosts: set[str] | None = None, list_delay: float = 0) -> None:
         super().__init__(
             _ps_line("web", "running", "Up", ports="0.0.0.0:80->80/tcp", container_id=ID_RUN),
             f"{ID_STOP}|" + json.dumps({"80/tcp": [{"HostPort": "8080"}]}),
         )
         self.delay = delay
+        self.inspect_hosts = inspect_hosts or {"h1"}
+        self.inspected_hosts: list[str] = []
+        self.list_delay = list_delay
 
     async def run(self, host, command: str, *, timeout_s: int = 60):
-        if host.id != "h1":
+        if host.id not in self.inspect_hosts:
+            if self.list_delay:
+                await asyncio.sleep(self.list_delay)
             return await super().run(host, command, timeout_s=timeout_s)
         if command.startswith("docker inspect"):
             await asyncio.sleep(self.delay)
-            return _FakeExecResult(0, self.inspect)
+            self.inspected_hosts.append(host.id)
+            return await super().run(host, command, timeout_s=timeout_s)
         return _FakeExecResult(0, _ps_line("db", "exited", "Exited", container_id=ID_STOP))
 
 
@@ -347,7 +353,7 @@ async def test_one_slow_inspect_gets_the_time_the_other_servers_leave(monkeypatc
     monkeypatch.setattr(caps, "CATALOG_INSPECT_BUDGET_S", 1.0)
     hosts = [_FakeHost(f"h{i}", f"docker-{i}", f"10.0.0.{i}") for i in range(1, count + 1)]
     ctx = _FakeCtx(settings={}, hosts=hosts, outputs={})
-    ctx.exec = _OneOpenInspect(delay)
+    ctx.exec = _OpenInspects(delay)
     rows = await caps.DockerServiceCatalog(ctx).list_services()
     assert (rows[0]["host_id"], rows[0]["published_ports"]) == ("h1", [8080])
     assert all(row["published_ports"] == [80] for row in rows[1:])
@@ -358,17 +364,196 @@ async def test_slow_listings_without_inspects_do_not_shorten_the_only_lookup(mon
     caps = _caps()
     monkeypatch.setattr(caps, "CATALOG_INSPECT_BUDGET_S", 0.3)
 
-    class _SlowLists(_OneOpenInspect):
-        async def run(self, host, command: str, *, timeout_s: int = 60):
-            if host.id != "h1":
-                await asyncio.sleep(0.18)
-            return await super().run(host, command, timeout_s=timeout_s)
-
     hosts = [_FakeHost(f"h{i}", f"docker-{i}", f"10.0.0.{i}") for i in range(1, 10)]
     ctx = _FakeCtx(settings={}, hosts=hosts, outputs={})
-    ctx.exec = _SlowLists(0.15)
+    ctx.exec = _OpenInspects(0.15, list_delay=0.18)
     rows = await caps.DockerServiceCatalog(ctx).list_services()
     assert rows[0]["published_ports"] == [8080]
+
+
+class _RetryInspects(_OpenInspects):
+    def __init__(self) -> None:
+        super().__init__(0.6, inspect_hosts={"h1", "h2"})
+        self.started: set[str] = set()
+        self.expired: set[str] = set()
+        self.listings = asyncio.Event()
+
+    async def run(self, host, command: str, *, timeout_s: int = 60):
+        if host.id not in self.inspect_hosts:
+            await self.listings.wait()
+        elif command.startswith("docker inspect") and host.id not in self.started:
+            # Die übrigen Listen kommen erst nach beiden Zeitüberschreitungen zurück.
+            self.started.add(host.id)
+            try:
+                await self.listings.wait()
+            except asyncio.CancelledError:
+                self.expired.add(host.id)
+                if self.expired == self.inspect_hosts:
+                    self.listings.set()
+                raise
+        return await super().run(host, command, timeout_s=timeout_s)
+
+
+@pytest.mark.asyncio
+async def test_two_slow_inspects_share_the_time_left_by_ten_listings(monkeypatch):
+    caps = _caps()
+    monkeypatch.setattr(caps, "CATALOG_INSPECT_BUDGET_S", 3.0)
+    hosts = [_FakeHost(f"h{i}", f"docker-{i}", f"10.0.0.{i}") for i in range(1, 13)]
+
+    ctx = _FakeCtx(settings={}, hosts=hosts, outputs={})
+    ctx.exec = _RetryInspects()
+    rows = await asyncio.wait_for(caps.DockerServiceCatalog(ctx).list_services(), timeout=10)
+    assert ctx.exec.expired == {"h1", "h2"}
+    assert [row["published_ports"] for row in rows] == [[8080], [8080]] + [[80]] * 10
+
+
+@pytest.mark.asyncio
+async def test_overview_keeps_services_when_more_than_four_listings_hang(client, monkeypatch):
+    from nodvard_deck.api.v1 import overview
+    from nodvard_deck.ext.runtime import get_extension_runtime
+    from nodvard_sdk import ServiceCatalog
+
+    monkeypatch.setattr(overview, "_cache", {"at": 0.0, "value": None})
+    monkeypatch.setattr(overview, "SOURCE_TIMEOUT_S", 0.5)
+    hosts = [_FakeHost(f"h{i}", f"docker-{i}", f"10.0.0.{i}") for i in range(1, 8)]
+    ctx = _FakeCtx(settings={}, hosts=hosts, outputs={})
+    ctx.exec = _SlowPs(slow={host.id for host in hosts[2:]}, delay=10)
+    ctx.exec.ps = _ps_line("web", "running", "Up", ports="0.0.0.0:80->80/tcp")
+    catalog = _caps().DockerServiceCatalog(ctx)
+    get_extension_runtime().capabilities.provide("docker", ServiceCatalog, catalog)
+    token = await _bootstrap_owner(client)
+
+    response = await client.get("/api/v1/overview", headers=_auth_header(token))
+    assert response.status_code == 200
+    body = response.json()
+    assert not any(error.startswith("Dienste:") for error in body["errors"])
+    assert {row["host_id"] for row in body["services"] if not row["unreachable"]} == {"h1", "h2"}
+    assert set(body["services_unreachable_hosts"]) == {host.name for host in hosts[2:]}
+
+    suggestions = await client.get("/api/v1/apps/suggestions", headers=_auth_header(token))
+    assert suggestions.status_code == 200
+    result = suggestions.json()
+    assert {item["host"] for item in result["suggestions"] if item["name"] == "web"} == {"docker-1", "docker-2"}
+    assert any("dienste von „docker“" in error.lower() for error in result["errors"])
+
+
+@pytest.mark.asyncio
+async def test_app_suggestions_warn_when_docker_ps_times_out_before_catalog_deadline(client, monkeypatch):
+    from nodvard_deck.api.v1 import overview
+    from nodvard_deck.core.ssh import CommandTimeout
+    from nodvard_deck.ext.runtime import get_extension_runtime
+    from nodvard_sdk import ServiceCatalog
+
+    monkeypatch.setattr(overview, "_cache", {"at": 0.0, "value": None})
+    monkeypatch.setattr(overview, "SOURCE_TIMEOUT_S", 12.0)
+    hosts = [_FakeHost("h1", "docker-1", "10.0.0.1"), _FakeHost("h2", "docker-2", "10.0.0.2")]
+    ctx = _FakeCtx(settings={}, hosts=hosts, outputs={
+        "h1": _FakeExecResult(0, _ps_line("web", "running", "Up", ports="0.0.0.0:80->80/tcp")),
+        "h2": CommandTimeout("", ""),
+    })
+    get_extension_runtime().capabilities.provide("docker", ServiceCatalog, _caps().DockerServiceCatalog(ctx))
+    token = await _bootstrap_owner(client)
+
+    response = await client.get("/api/v1/apps/suggestions", headers=_auth_header(token))
+    assert response.status_code == 200
+    result = response.json()
+    assert any(item["name"] == "web" and item["host"] == "docker-1" for item in result["suggestions"])
+    assert any("dienste von „docker“" in error.lower() for error in result["errors"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timed", [False, True])
+async def test_catalog_keeps_the_reason_for_exec_timeouts(timed):
+    from nodvard_deck.core.ssh import CommandTimeout, SshTimeout
+
+    hosts = [_FakeHost(f"h{i}", f"docker-{i}", f"10.0.0.{i}") for i in range(1, 4)]
+    ctx = _FakeCtx(settings={}, hosts=hosts, outputs={
+        "h1": SshTimeout("Der Server antwortet nicht."), "h2": CommandTimeout("", ""), "h3": OSError(),
+    })
+    catalog = _caps().DockerServiceCatalog(ctx)
+    rows = await catalog.list_services_with_timeout(timeout=10) if timed else await catalog.list_services()
+    assert all(row["unreachable"] for row in rows)
+    assert [row["status"] for row in rows] == [
+        "Nicht erreichbar: Der Server antwortet nicht.",
+        "Nicht erreichbar: Der Docker-Befehl hat das Zeitlimit überschritten. Prüfe, ob Docker auf dem Server reagiert.",
+        "Nicht erreichbar: Die Abfrage ist fehlgeschlagen. Prüfe die Verbindung zum Server.",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_timed_catalog_keeps_rows_waiting_for_retry_and_marks_unfinished_hosts(monkeypatch):
+    caps = _caps()
+    monkeypatch.setattr(caps, "CATALOG_INSPECT_BUDGET_S", 0.1)
+    hosts = [_FakeHost(f"h{i}", f"docker-{i}", f"10.0.0.{i}") for i in range(1, 8)]
+
+    started = set()
+
+    class _HangingPs(_OpenInspects):
+        async def run(self, host, command: str, *, timeout_s: int = 60):
+            started.add(host.id)
+            if host.id == "h2":
+                raise asyncio.CancelledError
+            if host.id != "h1":
+                await asyncio.sleep(10)
+            return await super().run(host, command, timeout_s=timeout_s)
+
+    ctx = _FakeCtx(settings={}, hosts=hosts, outputs={})
+    ctx.exec = _HangingPs(10)
+    rows = await asyncio.wait_for(caps.DockerServiceCatalog(ctx).list_services_with_timeout(timeout=0.3), timeout=1)
+    assert rows[0]["name"] == "db" and rows[0]["ports_unknown"]
+    assert rows[1]["unreachable"] and rows[1]["status"] == "Die Abfrage der Container wurde abgebrochen. Lade die Liste erneut."
+    assert started == {host.id for host in hosts[:6]}
+    assert [(row["host"], row["status"]) for row in rows[2:] if row["unreachable"]] == [
+        (host.name, "Keine Antwort innerhalb des Zeitlimits. Prüfe, ob der Server läuft und erreichbar ist.")
+        for host in hosts[2:6]
+    ] + [(hosts[6].name, "Die Abfrage kam vor Ablauf des Zeitlimits nicht an die Reihe. Lade die Liste erneut.")]
+
+
+@pytest.mark.asyncio
+async def test_timed_catalog_keeps_own_container_when_host_check_hangs(monkeypatch):
+    caps = _caps()
+    monkeypatch.setattr(caps, "_own_container_id", lambda: ID_RUN)
+
+    async def hang(*args):
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(caps, "_may_be_own_docker_host", hang)
+    host = _FakeHost("h1", "docker", "10.0.0.1", tags=("docker-bedienen",))
+    ps = _ps_line("deck", "running", "Up", ports="0.0.0.0:80->80/tcp", container_id=ID_RUN)
+    ctx = _FakeCtx(settings={}, hosts=[host], outputs={"h1": _FakeExecResult(0, ps)})
+    rows = await asyncio.wait_for(caps.DockerServiceCatalog(ctx).list_services_with_timeout(timeout=0.1), timeout=0.5)
+    assert rows[0]["name"] == "deck" and rows[0]["is_self"]
+
+
+@pytest.mark.asyncio
+async def test_retry_stops_at_cutoff_even_if_other_servers_are_still_pending():
+    budget = _caps()._InspectBudget(cutoff=asyncio.get_running_loop().time() + 0.1, hosts=5)
+    assert not await asyncio.wait_for(budget.retry(), timeout=0.5)
+
+
+@pytest.mark.asyncio
+async def test_overview_keeps_all_services_when_two_port_lookups_retry(client, monkeypatch):
+    from nodvard_deck.api.v1 import overview
+    from nodvard_deck.ext.runtime import get_extension_runtime
+    from nodvard_sdk import ServiceCatalog
+
+    caps = _caps()
+    monkeypatch.setattr(overview, "_cache", {"at": 0.0, "value": None})
+    monkeypatch.setattr(overview, "SOURCE_TIMEOUT_S", 12.0)
+    monkeypatch.setattr(caps, "CATALOG_INSPECT_BUDGET_S", 3.0)
+    hosts = [_FakeHost(f"h{i}", f"docker-{i}", f"10.0.0.{i}") for i in range(1, 10)]
+    ctx = _FakeCtx(settings={}, hosts=hosts, outputs={})
+    ctx.exec = _RetryInspects()
+    token = await _bootstrap_owner(client)
+    get_extension_runtime().capabilities.provide("docker", ServiceCatalog, caps.DockerServiceCatalog(ctx))
+
+    response = await client.get("/api/v1/overview", headers=_auth_header(token))
+    assert response.status_code == 200
+    body = response.json()
+    assert ctx.exec.expired == {"h1", "h2"}
+    assert sorted(ctx.exec.inspected_hosts) == ["h1", "h2"]
+    assert {row["host_id"] for row in body["services"]} == {host.id for host in hosts}
+    assert not any(error.startswith("Dienste:") for error in body["errors"])
 
 
 @pytest.mark.asyncio

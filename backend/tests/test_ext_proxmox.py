@@ -4227,6 +4227,7 @@ async def test_watch_runs_against_an_older_core_without_the_new_answers(
 def _pool_used(state, used: int, index: int = 0) -> None:
     """Belegung eines Pools im Mock (Groesse 1000, also `used` / 10 Prozent)."""
     state["storage"][index]["used"] = used
+    state["storage"][index]["avail"] = 1000 - used
 
 
 async def _proxmox_settings(db_session, **values) -> None:
@@ -4345,7 +4346,7 @@ async def test_storage_watch_reports_a_full_pool_once_and_the_all_clear_only_5_p
     from nodvard_deck.models import Notification as NotificationRow
 
     body = (await db_session.execute(select(NotificationRow.body).where(NotificationRow.title == title))).scalar_one()
-    assert "920 B von 1000 B belegt, noch 80 B frei. Warnung ab 90 %." in body
+    assert "920 B von 1000 B belegt, noch 80 B frei. Warnung ab 90 % und unter 100 GB frei." in body
 
     # Knapp unter der Schwelle (und bis 86 %) ist es noch keine Entwarnung.
     for used in (890, 870, 860):
@@ -4370,6 +4371,216 @@ async def test_storage_watch_reports_a_full_pool_once_and_the_all_clear_only_5_p
     _pool_used(state, 930)
     await _run_watch()
     assert (await _run_watch())["notified"] == 1
+
+
+def _pool_gb(state, size, free):
+    gb = 1024**3
+    state["storage"][0].update(total=size * gb, used=(size - free) * gb, avail=free * gb)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("size", "free", "percent", "settings", "severity"), [
+    (3635.5, 529, 85, {}, None),
+    (3635.5, 90, 98, {}, "critical"),
+    (32, 4.5, 86, {}, "warning"),
+    (20480, 400, 98, {"storage_warn_percent": 99}, "critical"),
+    (3635.5, 529, 85, {"storage_warn_free_gb": 0}, "warning"),
+    (1000, 100, 90, {}, None),
+    (1000, 99, 90, {}, "warning"),
+    (1000, 99.99, 90, {}, "warning"),
+    (1000, 95, 91, {"storage_warn_free_gb": 90}, None),
+])
+async def test_storage_watch_reserve(client, db_session, test_settings, mock_proxmox, size, free, percent, settings, severity):
+    from nodvard_deck.models import Notification as NotificationRow
+
+    settings.setdefault("storage_warn_percent", 85)
+    state, _ = await _storage_watch(client, db_session, test_settings, mock_proxmox, **settings)
+    _pool_gb(state, size, free)
+    assert [(await _run_watch())["notified"] for _ in range(2)] == [0, int(severity is not None)]
+    notifications = await _watch_notifications(db_session)
+    if severity is None:
+        assert notifications == []
+        return
+    status = "kritisch voll" if severity == "critical" else "fast voll"
+    title = f"Speicher local-lvm auf pve1 {status}: {percent} %"
+    assert notifications == [(severity, title)]
+    body = (await db_session.execute(select(NotificationRow.body).where(NotificationRow.title == title))).scalar_one()
+    limit = f"Warnung ab {settings['storage_warn_percent']} %"
+    if settings.get("storage_warn_free_gb") != 0:
+        limit += " und unter 100 GB frei. Ab 98 % immer"
+    assert f"{limit}." in body
+    assert ("Schaffe jetzt Platz." if severity == "critical" else "was den Platz belegt.") in body
+    if free == 529:
+        assert "3,6 TB belegt, noch 529 GB frei" in body
+    if free == 99.99:
+        assert "noch < 100 GB frei" in body
+
+
+@pytest.mark.asyncio
+async def test_storage_watch_reserve_no_late_warning_in_hysteresis(
+    client, db_session, test_settings, mock_proxmox, window_clock,
+):
+    state, node_id = await _storage_watch(client, db_session, test_settings, mock_proxmox, storage_warn_percent=99)
+    channel = _RecordingChannel()
+    get_extension_runtime().capabilities.provide("test-ext", NotificationChannel, channel)
+    await settings_service.set_global(db_session, "maintenance.windows", _window_now([node_id]))
+    _pool_gb(state, 4000, 80)
+    assert [(await _run_watch())["notified"] for _ in range(2)] == [0, 1]
+    assert channel.received == []
+    await settings_service.set_global(db_session, "maintenance.windows", _window_over([node_id]))
+    _pool_gb(state, 4000, 105)
+    assert (await _run_watch())["notified"] == 0
+    assert channel.received == []
+    _pool_gb(state, 4000, 110)
+    assert (await _run_watch())["notified"] == 1
+    assert [level for level, _ in await _watch_notifications(db_session)] == ["critical", "info"]
+
+
+@pytest.mark.asyncio
+async def test_storage_watch_reserve_missing_free_space_after_window(
+    client, db_session, test_settings, mock_proxmox, window_clock,
+):
+    state, node_id = await _storage_watch(client, db_session, test_settings, mock_proxmox)
+    channel = _RecordingChannel()
+    get_extension_runtime().capabilities.provide("test-ext", NotificationChannel, channel)
+    await settings_service.set_global(db_session, "maintenance.windows", _window_now([node_id]))
+    _pool_gb(state, 1050, 95)
+    assert [(await _run_watch())["notified"] for _ in range(2)] == [0, 1]
+    assert channel.received == []
+
+    await settings_service.set_global(db_session, "maintenance.windows", _window_over([node_id]))
+    _pool_gb(state, 1050, 105)
+    assert (await _run_watch())["notified"] == 0
+    assert channel.received == []
+    del state["storage"][0]["avail"]
+    assert [(await _run_watch())["notified"] for _ in range(2)] == [1, 0]
+    (late,) = channel.received
+    assert late.title == "Speicher local-lvm auf pve1 fast voll: 90 % (seit dem Wartungsfenster)"
+    assert "Warnung ab 90 %." in late.body and "GB frei" not in late.body
+
+    _pool_gb(state, 1050, 110)
+    assert [(await _run_watch())["notified"] for _ in range(2)] == [1, 0]
+    assert [n.title for n in channel.received] == [
+        late.title, "Speicher local-lvm auf pve1 wieder im grünen Bereich: 90 %",
+    ]
+    assert "110 GB frei" in channel.received[-1].body
+
+
+@pytest.mark.asyncio
+async def test_storage_watch_reserve_missing_free_space(client, db_session, test_settings, mock_proxmox):
+    from nodvard_deck.models import Notification as NotificationRow
+
+    state, _ = await _storage_watch(client, db_session, test_settings, mock_proxmox, storage_warn_percent=85)
+    _pool_gb(state, 3635.5, 529)
+    del state["storage"][0]["avail"]
+    assert [(await _run_watch())["notified"] for _ in range(2)] == [0, 1]
+    body = (await db_session.execute(select(NotificationRow.body).where(NotificationRow.severity == "warning"))).scalar_one()
+    assert "Warnung ab 85 %." in body and "GB frei" not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial_free", [25, 600])
+async def test_storage_watch_reserve_free_exceeds_total(client, db_session, test_settings, mock_proxmox, initial_free):
+    from nodvard_deck.models import Notification as NotificationRow
+
+    state, _ = await _storage_watch(client, db_session, test_settings, mock_proxmox)
+    _pool_gb(state, 500, 25)
+    pool = state["storage"][0]
+    pool["avail"] = initial_free * 1024**3
+    assert [(await _run_watch())["notified"] for _ in range(2)] == [0, 1]
+    body = (await db_session.execute(select(NotificationRow.body).where(NotificationRow.severity == "warning"))).scalar_one()
+    if initial_free == 600:
+        assert "GB frei" not in body
+    pool["avail"] = 600 * 1024**3
+    assert (await _run_watch())["notified"] == 0
+    _pool_gb(state, 500, 110)
+    assert (await _run_watch())["notified"] == 1
+
+
+@pytest.mark.asyncio
+async def test_storage_watch_reserve_after_missing_free_space(client, db_session, test_settings, mock_proxmox):
+    state, _ = await _storage_watch(client, db_session, test_settings, mock_proxmox)
+    _pool_gb(state, 1050, 105)
+    del state["storage"][0]["avail"]
+    assert [(await _run_watch())["notified"] for _ in range(2)] == [0, 1]
+    _pool_gb(state, 1050, 105)
+    assert (await _run_watch())["notified"] == 0
+    _pool_gb(state, 1050, 110)
+    assert (await _run_watch())["notified"] == 1
+    assert [level for level, _ in await _watch_notifications(db_session)] == ["warning", "info"]
+
+
+@pytest.mark.asyncio
+async def test_storage_watch_reserve_recovers_without_free_space(client, db_session, test_settings, mock_proxmox):
+    state, _ = await _storage_watch(client, db_session, test_settings, mock_proxmox, storage_warn_percent=85)
+    _pool_gb(state, 1000, 95)
+    assert [(await _run_watch())["notified"] for _ in range(2)] == [0, 1]
+    pool = state["storage"][0]
+    del pool["avail"]
+    for percent, expected in ((81, 0), (80, 1), (80, 0)):
+        pool["used"] = pool["total"] * percent // 100
+        assert (await _run_watch())["notified"] == expected
+    assert [level for level, _ in await _watch_notifications(db_session)] == ["warning", "info"]
+
+
+@pytest.mark.asyncio
+async def test_storage_watch_reserve_no_recovery_at_98_percent(client, db_session, test_settings, mock_proxmox):
+    state, _ = await _storage_watch(client, db_session, test_settings, mock_proxmox)
+    path = Path(str(get_extension_runtime().loaded["proxmox"].ctx.data_dir)) / "watch-state.json"
+    key = "storage:primary/pve1/local-lvm"
+    for free, notified, streak in ((400, 0, 1), (400, 1, 2), (400, 0, 3), (640, 1, 0), (640, 0, 0),
+                                   (400, 0, 1), (400, 1, 2), (640, 1, 0)):
+        _pool_gb(state, 20480, free)
+        assert (await _run_watch())["notified"] == notified
+        entry = json.loads(path.read_text()).get(key)
+        if streak == 0:
+            assert entry is None
+        elif streak == 1:
+            assert entry == {"streak": 1, "alerted": False}
+        else:
+            assert entry == {"streak": streak, "alerted": True, "muted": False, "crit": True}
+    assert await _watch_notifications(db_session) == [
+        ("critical", "Speicher local-lvm auf pve1 kritisch voll: 98 %"),
+        ("info", "Speicher local-lvm auf pve1 wieder im grünen Bereich: 97 %"),
+    ] * 2
+
+
+@pytest.mark.asyncio
+async def test_storage_watch_reserve_hysteresis(client, db_session, test_settings, mock_proxmox):
+    from nodvard_deck.models import Notification as NotificationRow
+
+    state, _ = await _storage_watch(client, db_session, test_settings, mock_proxmox)
+    for free in (95, 105, 95, 105):
+        _pool_gb(state, 1100, free)
+        await _run_watch()
+        await _run_watch()
+    assert len(await _watch_notifications(db_session)) == 1
+    _pool_gb(state, 1100, 110)
+    assert (await _run_watch())["notified"] == 1
+    body = (await db_session.execute(select(NotificationRow.body).where(NotificationRow.severity == "info"))).scalar_one()
+    assert "110 GB frei" in body and "Nur noch zu" not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_reserve", [None, 150])
+async def test_storage_watch_reserve_recovers_old_warning_once(client, db_session, test_settings, mock_proxmox, old_reserve):
+    from nodvard_deck.models import Notification as NotificationRow
+
+    state, _ = await _storage_watch(client, db_session, test_settings, mock_proxmox, storage_warn_percent=85)
+    path = Path(str(get_extension_runtime().loaded["proxmox"].ctx.data_dir)) / "watch-state.json"
+    entry = {"streak": 2, "alerted": True, "muted": False}
+    if old_reserve is not None:
+        entry["reserve"] = old_reserve
+    path.write_text(json.dumps({"storage:primary/pve1/local-lvm": entry}))
+    for free in (100, 109):
+        _pool_gb(state, 1100, free)
+        assert (await _run_watch())["notified"] == 0
+    _pool_gb(state, 1100, 110)
+    assert [(await _run_watch())["notified"] for _ in range(2)] == [1, 0]
+    (level, title), = await _watch_notifications(db_session)
+    assert level == "info"
+    body = (await db_session.execute(select(NotificationRow.body).where(NotificationRow.title == title))).scalar_one()
+    assert "110 GB frei" in body and "Nur noch zu" not in body
 
 
 @pytest.mark.asyncio
@@ -4546,7 +4757,7 @@ async def test_storage_watch_follows_a_valid_threshold_and_names_it(client, db_s
     from nodvard_deck.models import Notification as NotificationRow
 
     row = (await db_session.execute(select(NotificationRow).where(NotificationRow.source_ext_id == "proxmox"))).scalar_one()
-    assert (row.title, "Warnung ab 70 %." in row.body) == ("Speicher local-lvm auf pve1 fast voll: 72 %", True)
+    assert (row.title, "Warnung ab 70 % und unter 100 GB frei." in row.body) == ("Speicher local-lvm auf pve1 fast voll: 72 %", True)
     _pool_used(state, 660)
     assert (await _run_watch())["notified"] == 0, "65 % ist die Entwarnung, 66 % noch nicht"
     _pool_used(state, 650)

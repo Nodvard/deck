@@ -1,0 +1,51 @@
+version = "0.16.5"
+date = "2026-12-31"
+
+[[entries]]
+kind = "behoben"
+text = "Die Seite „Aktionen“ unterscheidet gleichnamige Server in der Tabelle und bei der Sammel-Freigabe durch ihre Kurznamen. Das gilt auch, wenn sich die Namen nur durch unsichtbare Zeichen oder die Schreibweise eines Umlauts unterscheiden. Die Seite kennzeichnet versteckte Steuerzeichen und ergänzt bei Bedarf die Server-ID. Ist der Anzeigename leer oder unsichtbar, steht dort der Kurzname. Unsichtbare Anzeigenamen lassen sich nicht mehr speichern. Lässt du beim Anlegen den Anzeigenamen leer, heißt der Server wie sein Kurzname."
+bereich = "kern"
+
+[[entries]]
+kind = "behoben"
+text = "Beim Modulwechsel verschwinden das bisherige Formular und ein offener Dialog „Einschalten“. Der Dialog zeigt jetzt den Namen und die offenen Rechte des gewählten Moduls."
+bereich = "dock"
+
+[[entries]]
+kind = "behoben"
+text = "Beim Modulwechsel kannst du die Verbindung erst testen und eine Testnachricht senden, sobald Deck das Modul als eingeschaltet erkannt hat. Auch den QR-Code lädt Deck erst dann."
+bereich = "dock"
+
+[[entries]]
+kind = "behoben"
+text = "Wenn sich der Modulstatus nicht laden lässt, zeigen die Einstellungen den Fehler an und du kannst den Status erneut abrufen."
+
+[[entries]]
+kind = "behoben"
+text = "Beim Stack-Update bleiben die Dienstauswahl und der Haken für die Sicherung der Volumes nach „Images holen“ und anderen Stack-Aktionen erhalten. „Erneut prüfen“ lädt den Update-Plan neu. Entfallen alle gewählten Updates, wählst du die Dienste neu aus. Bestätigt das Fenster den Erfolg des Updates, beginnt die Auswahl von vorn."
+bereich = "docker"
+
+[[entries]]
+kind = "behoben"
+text = "Wartende Portabfragen teilen sich die übrige Zeit. Die Übersicht zeigt die bereits gelesenen Dienste und nennt die Docker-Server, deren Container nicht abrufbar waren. Bei Zeitüberschreitungen weisen die App-Vorschläge auf fehlende Dienste hin. Die Docker-Seite nennt bei fehlgeschlagenen Abfragen den Grund."
+bereich = "docker"
+
+[[entries]]
+kind = "behoben"
+text = "Unter „Zuletzt hinzugefügt“ erscheint ein neuer Film auch dann, wenn nach ihm eine ganze Seite neuer Folgen einer Serie dazugekommen ist."
+bereich = "jellyfin"
+
+[[entries]]
+kind = "sicherheit"
+text = "Bei Installationen aus dem Repository fragt das Sicherungsskript am Terminal jetzt nach, bevor es eine unverschlüsselte Sicherung schreibt. So eine Datei enthält den Schlüssel zu allen gespeicherten Zugangsdaten. Ohne ein klares Ja endet das Skript, ohne Deck anzuhalten. Zeitgesteuerte Läufe sichern weiter wie bisher mit einer Warnung. Lege am besten unter Einstellungen, System, Sicherung ein Sicherungspasswort fest: Danach verschlüsselt das Skript von selbst, auch zeitgesteuert."
+bereich = "deck"
+
+[[entries]]
+kind = "behoben"
+text = "Speicherwarnungen berücksichtigen jetzt auch den freien Platz: Eine große Platte mit 529 GB frei meldet Deck nicht mehr als fast voll. Die Reserve von 100 GB kannst du ändern oder mit 0 abschalten, ab 98 % warnt Deck immer. Die Farbe auf der Seite richtet sich weiter nach der Belegung. Entwarnung gibt es erst, wenn mindestens 10 % mehr als die Reserve frei ist oder die Belegung 5 Prozentpunkte unter der Grenze liegt."
+bereich = "system"
+
+[[entries]]
+kind = "behoben"
+text = "Speicherwarnungen in Proxmox VE berücksichtigen jetzt auch den freien Platz. Deck warnt ab 90 % Belegung erst, wenn weniger als 100 GB frei sind. Die Reserve kannst du ändern, ab 98 % ist die Meldung immer kritisch."
+bereich = "proxmox"

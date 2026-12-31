@@ -10,6 +10,10 @@
 const HIDDEN_CHARS =
   /(?![\n\t])\p{Cc}|\p{Cf}|\p{Zl}|\p{Zp}|(?! )\p{Zs}|[\u115F\u1160\u2800\u3164\uFFA0]/gu;
 
+export function hasVisibleText(value: string): boolean {
+  return value.replace(HIDDEN_CHARS, "").replace(/\p{Default_Ignorable_Code_Point}/gu, "").trim().length > 0;
+}
+
 export function visibleCommand(command: string): string {
   return command.replace(HIDDEN_CHARS, (ch) => {
     const code = ch.codePointAt(0) ?? 0;

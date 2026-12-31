@@ -450,7 +450,7 @@ class _InspectBudget:
         self._slots = asyncio.Semaphore(CATALOG_PARALLELISM)
         self._remaining = CATALOG_INSPECT_BUDGET_S
         self._pending = hosts
-        self._inspects = 0
+        self._waiting = 0
         self._settled = asyncio.Event()
         self._running: set[asyncio.Timeout] = set()
         self._last = asyncio.get_running_loop().time()
@@ -460,7 +460,7 @@ class _InspectBudget:
         if self._running:
             self._remaining -= now - self._last
         self._last = now
-        groups = max(1, math.ceil(self._pending / CATALOG_PARALLELISM))
+        groups = max(1, math.ceil((self._pending - self._waiting) / CATALOG_PARALLELISM))
         deadline = min(self.cutoff, now + self._remaining / groups)
         for timeout in self._running:
             if not timeout.expired():
@@ -469,15 +469,12 @@ class _InspectBudget:
 
     def release(self) -> None:
         self._pending -= 1
-        if self._pending <= 1:
+        if self._pending == self._waiting:
             self._settled.set()
         self._deadline()
 
     @asynccontextmanager
     async def window(self) -> AsyncIterator[asyncio.Timeout]:
-        self._inspects += 1
-        if self._inspects > 1:
-            self._settled.set()
         async with self._slots:
             deadline = self._deadline()
             if deadline <= self._last:
@@ -491,11 +488,19 @@ class _InspectBudget:
                     self._running.remove(timeout)
 
     async def retry(self) -> bool:
-        # Nur die einzige Abfrage darf den freigewordenen Anteil nachholen.
-        if self._pending <= 1 or self._inspects != 1:
+        if self._settled.is_set() or self._pending <= CATALOG_PARALLELISM:
             return False
-        await self._settled.wait()
-        return self._inspects == 1 and asyncio.get_running_loop().time() < self.cutoff
+        self._waiting += 1
+        if self._waiting == self._pending:
+            self._settled.set()
+        try:
+            async with asyncio.timeout_at(self.cutoff):
+                await self._settled.wait()
+        except TimeoutError:
+            return False
+        finally:
+            self._waiting -= 1
+        return self._remaining > 0 and asyncio.get_running_loop().time() < self.cutoff
 
 
 @dataclass
@@ -579,7 +584,7 @@ def _published_bindings(ports: str) -> _Ports:
     return found
 
 
-def _error_tile(host: Any, message: str) -> dict[str, Any]:
+def _error_tile(host: Any, message: str, *, incomplete: bool = False) -> dict[str, Any]:
     """Platzhalter-Kachel für einen Server, der sich nicht lesen ließ."""
     return {
         "id": f"{host.id}:__error__",
@@ -592,6 +597,7 @@ def _error_tile(host: Any, message: str) -> dict[str, Any]:
         "url": None,
         # Marker für Leser (Cockpit): Platzhalter eines Servers, den wir nicht lesen konnten, kein Container.
         "unreachable": True,
+        "source_incomplete": incomplete,
         # Für den Adress-Check: ein Ziel `adresse:port` dieses Servers heißt dann "nicht erreichbar", nicht "unbekannt".
         "host_address": host.address,
     }
@@ -646,6 +652,14 @@ class DockerServiceCatalog:
         return dirs
 
     async def list_services(self) -> list[dict[str, Any]]:
+        services, _ = await self.collect_services()
+        return services
+
+    async def list_services_with_timeout(self, *, timeout: float) -> list[dict[str, Any]]:
+        services, _ = await self.collect_services(timeout=timeout)
+        return services
+
+    async def collect_services(self, *, timeout: float | None = None) -> tuple[list[dict[str, Any]], list[str]]:
         """Alle Container der Docker-Hosts als lose Dicts; ein Host ohne laufenden Docker-Daemon oder ganz unerreichbar
         erscheint als `tone="danger"`-Kachel statt zu fehlen."""
         from .operate import docker_hosts  # spät: operate braucht commands, das hier schon geladen ist
@@ -658,45 +672,76 @@ class DockerServiceCatalog:
         own_id = _own_container_id()
         hosts = await docker_hosts(self._ctx)
         slots = asyncio.Semaphore(CATALOG_PARALLELISM)
-        budget = _InspectBudget(cutoff=started + CATALOG_INSPECT_CUTOFF_S, hosts=len(hosts))
-        rows: list[list[dict[str, Any]]] = [[] for _ in hosts]
+        cutoff = started + (timeout if timeout is not None else CATALOG_INSPECT_CUTOFF_S)
+        budget = _InspectBudget(cutoff=min(cutoff, started + CATALOG_INSPECT_CUTOFF_S), hosts=len(hosts))
+        read_cutoff = cutoff if timeout is not None else None
+        rows: list[tuple[list[dict[str, Any]], bool]] = [([], False) for _ in hosts]
 
         async def read(index: int) -> None:
             host, operate = hosts[index]
             try:
                 rows[index] = await self._host_services(
                     host, operate, scheme=scheme, overrides=overrides, own_id=own_id, slots=slots, budget=budget,
+                    read_cutoff=read_cutoff,
                 )
+            except TimeoutError:
+                rows[index] = [_error_tile(
+                    host, "Keine Antwort innerhalb des Zeitlimits. Prüfe, ob der Server läuft und erreichbar ist.",
+                    incomplete=True,
+                )], False
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+                rows[index] = [_error_tile(host, "Die Abfrage der Container wurde abgebrochen. Lade die Liste erneut.")], False
             finally:
                 budget.release()
 
         # Wer zuletzt lange für `docker ps` brauchte, kommt zuletzt dran und hält die schnellen Server nicht auf.
         order = sorted(range(len(hosts)), key=lambda index: self._read_s.get(hosts[index][0].id, 0.0))
         await asyncio.gather(*(read(index) for index in order))
-        return [row for host_rows in rows for row in host_rows]
+        services = [row for host_rows, _ in rows for row in host_rows]
+        empty_host_ids = [hosts[index][0].id for index, (_, empty) in enumerate(rows) if empty]
+        return services, empty_host_ids
 
     async def _host_services(
         self, host: Any, operate: bool, *, scheme: str, overrides: dict[str, str], own_id: str | None,
-        slots: asyncio.Semaphore, budget: _InspectBudget,
-    ) -> list[dict[str, Any]]:
+        slots: asyncio.Semaphore, budget: _InspectBudget, read_cutoff: float | None,
+    ) -> tuple[list[dict[str, Any]], bool]:
         """Die Zeilen eines Servers; die Zeit für `docker inspect` kommt aus `budget`."""
         from .demo import containers, is_demo_host
 
         if is_demo_host(host):
-            return containers(host, operate_only=operate)
-        async with slots:
-            begun = time.monotonic()
-            try:
-                with self._ctx.exec.read_access(host):
-                    result = await self._ctx.exec.run(host, commands.ps_all(), timeout_s=10)
-            except Exception as exc:  # noqa: BLE001 - ein nicht erreichbarer Host darf die anderen nicht verstecken
-                return [_error_tile(host, f"Nicht erreichbar: {exc}")]
-            finally:
-                self._read_s[host.id] = time.monotonic() - begun
+            return containers(host, operate_only=operate), False
+        try:
+            async with asyncio.timeout_at(read_cutoff):
+                await slots.acquire()
+        except TimeoutError:
+            return [_error_tile(
+                host, "Die Abfrage kam vor Ablauf des Zeitlimits nicht an die Reihe. Lade die Liste erneut.",
+                incomplete=True,
+            )], False
+        begun = time.monotonic()
+        try:
+            async with asyncio.timeout_at(read_cutoff):
+                try:
+                    with self._ctx.exec.read_access(host):
+                        result = await self._ctx.exec.run(host, commands.ps_all(), timeout_s=10)
+                except Exception as exc:  # noqa: BLE001 - ein nicht erreichbarer Host darf die anderen nicht verstecken
+                    reason = str(exc).strip()
+                    if not reason:
+                        if isinstance(exc, TimeoutError):
+                            reason = "Der Docker-Befehl hat das Zeitlimit überschritten. Prüfe, ob Docker auf dem Server reagiert."
+                        else:
+                            reason = "Die Abfrage ist fehlgeschlagen. Prüfe die Verbindung zum Server."
+                    return [_error_tile(host, f"Nicht erreichbar: {reason}", incomplete=isinstance(exc, TimeoutError))], False
+        finally:
+            slots.release()
+            self._read_s[host.id] = time.monotonic() - begun
         if result.exit_code != 0:
             detail = result.stderr.strip() or f"Exit-Code {result.exit_code}"
-            return [_error_tile(host, f"docker ps fehlgeschlagen: {detail}")]
+            return [_error_tile(host, f"docker ps fehlgeschlagen: {detail}")], False
 
+        empty = not result.stdout.strip()
         self._remember_compose_dirs(host.id, result.stdout)
         services: list[dict[str, Any]] = []
         to_inspect: list[tuple[dict[str, Any], str]] = []
@@ -719,8 +764,12 @@ class DockerServiceCatalog:
             matches_own_id = _matches_container_id(container_id, own_id)
             # Nur das Hilfsskript bindet Docker an den Rechner hinter SSH.
             if matches_own_id and operate and own_host is None:
-                with self._ctx.exec.read_access(host):
-                    own_host = await _may_be_own_docker_host(self._ctx, host)
+                try:
+                    async with asyncio.timeout_at(read_cutoff):
+                        with self._ctx.exec.read_access(host):
+                            own_host = await _may_be_own_docker_host(self._ctx, host)
+                except TimeoutError:
+                    own_host = True
             detected = _guess_url(ports, host.address, scheme, image)
             bindings = _published_bindings(ports)
             custom = overrides.get(f"{host.id}:{name}")
@@ -757,7 +806,7 @@ class DockerServiceCatalog:
         else:
             self._container_config.pop(host.id, None)
             self._network_mode_retry_at.pop(host.id, None)
-        return services
+        return services, empty
 
     async def _fill_container_config(self, host: Any, rows: list[tuple[dict[str, Any], str]], budget: _InspectBudget) -> None:
         """Liest fehlende Konfigurationen per `docker inspect`, mit Vorrang für die Ports gestoppter Container."""
